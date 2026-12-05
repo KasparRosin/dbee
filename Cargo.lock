@@ -1156,6 +1156,7 @@ dependencies = [
  "dbee-config",
  "dbee-testkit",
  "proptest",
+ "rustix 1.1.5",
 ]
 
 [[package]]

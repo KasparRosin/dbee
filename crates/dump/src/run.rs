@@ -577,20 +577,12 @@ impl Canceller {
     }
 }
 
-/// Sends `SIGTERM` to `pid` through the system's `kill` program (std has no call for it, and
-/// this crate uses no `unsafe` and no new dependency); `false` when it could not be sent, and the
-/// caller kills instead. Called only under the [`Proc`] lock with the child not reaped.
+/// Sends `SIGTERM` to `pid`; `false` when it could not be sent, and the caller kills instead.
+/// Called only under the [`Proc`] lock with the child not reaped, so `pid` is still the tool's.
 #[cfg(unix)]
 fn terminate(pid: u32) -> bool {
-    let Some(kill) = ["/bin/kill", "/usr/bin/kill"].into_iter().map(std::path::Path::new).find(|p| p.is_file()) else { return false };
-    Command::new(kill)
-        .env_clear()
-        .args(["-s", "TERM", &pid.to_string()])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
+    let Some(pid) = i32::try_from(pid).ok().and_then(rustix::process::Pid::from_raw) else { return false };
+    rustix::process::kill_process(pid, rustix::process::Signal::TERM).is_ok()
 }
 
 #[cfg(not(unix))]
