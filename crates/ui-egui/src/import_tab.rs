@@ -135,6 +135,11 @@ fn names(list: &[String]) -> String {
     }
 }
 
+/// A line of the page as drawn: each name in backticks in the data face, the backticks dropped.
+pub(crate) fn line_words(line: &str) -> Words {
+    crate::app::warning_words(None, line)
+}
+
 fn count(n: u64, one: &str, many: &str) -> String {
     if n == 1 { format!("1 {one}") } else { format!("{} {many}", thousands(n)) }
 }
@@ -449,7 +454,7 @@ pub(crate) fn show(app: &mut DbeeApp, ui: &mut egui::Ui, id: TabId) -> bool {
                     let by_name_w = if said.match_by_name { TextButton::new("Match by name").width(ui) + PAIR_GAP } else { 0.0 };
                     if let Some((line, danger)) = &said.note {
                         let colour = if *danger { t.danger } else { t.text_muted };
-                        let words = Words::from(line.as_str());
+                        let words = line_words(line);
                         let r = ui
                             .scope(|ui| {
                                 ui.set_max_width((ui.available_width() - by_name_w).max(0.0));
@@ -558,7 +563,7 @@ fn bottom_bar(
             }
         }
         KeyLine::Line(line) => {
-            let r = ui.label(Text::Small.rich(line.as_str()).color(t.text_muted));
+            let r = ui.label(line_words(line).small_job(t.text_muted));
             tags.tag_value("import-key-line", &r, line.as_str());
         }
     }
@@ -864,6 +869,14 @@ mod tests {
         let s = said(&draft(j));
         assert_eq!(s.note, Some(("`prices.csv` isn't UTF-8 (line 3): choose its encoding.".to_owned(), true)));
         assert_eq!(s.off.as_deref(), Some("Choose the file's encoding."));
+    }
+
+    /// The note line and the key line draw their names in the data face, without the backticks.
+    #[test]
+    fn a_line_draws_its_names_without_backticks() {
+        assert_eq!(line_words("Not imported: `note`."), Words::from("Not imported: ").name("note").plain("."));
+        assert_eq!(line_words("`id` isn't in the file: every row is added.").to_string(), "id isn't in the file: every row is added.");
+        assert_eq!(line_words("No key: every row is added."), Words::from("No key: every row is added."));
     }
 
     /// The scan stopped before the end: the rows are not counted; past the preview, the bottom
