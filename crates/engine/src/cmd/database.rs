@@ -24,7 +24,9 @@ use super::{
     CommandSpec, always, bad, comes_later, connected, connection_param, dialog_param, needed_connection, needed_path, needs_db, p, transfer_path,
     writable,
 };
-use crate::transfers::Words;
+pub use dbee_dump::run::Cause;
+
+use crate::transfers::{ServerError, Words};
 use crate::{ConnectionId, EngineError, Json, Outcome, Session, UiRequest, Which};
 
 pub(crate) const SPECS: &[CommandSpec] = &[
@@ -136,9 +138,8 @@ pub struct ToolState {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Refusal {
-    /// A stable id for the case, for agents and tests (`verifyFullWithoutCa`, `sandboxed`).
-    pub code: String,
-    /// The first line, as the dialog shows it.
+    /// The first line, as the dialog shows it; its `code` names the case for agents and tests
+    /// (`verifyFullWithoutCa`, `sandboxed`).
     pub why: Words,
     /// The second line: what the user can do about it.
     pub what_to_do: Words,
@@ -221,8 +222,8 @@ pub enum DatabaseError {
     /// `toolFailed`: a tool ended non-zero.
     ToolFailed(ToolFailed),
     /// `server`: the server rejected a statement of the file during a database import (dbee's
-    /// executor); nothing is committed.
-    Server(StatementRejected),
+    /// executor); nothing is committed. The same `data` as a table import's `server`.
+    Server(ServerError),
     /// `dumpMismatch`: a file that cannot work on this connection.
     #[serde(rename_all = "camelCase")]
     DumpMismatch {
@@ -285,7 +286,7 @@ impl DatabaseError {
             DatabaseError::ToolFailed(ToolFailed { object, .. }) => cut(object.as_mut(), OBJECT_MAX),
             DatabaseError::Server(r) => {
                 cut(r.object.as_mut(), OBJECT_MAX);
-                cut(Some(&mut r.statement), STATEMENT_MAX);
+                cut(r.statement.as_mut(), STATEMENT_MAX);
             }
             DatabaseError::DumpRefused { object, statement, .. } => {
                 cut(object.as_mut(), OBJECT_MAX);
@@ -311,32 +312,6 @@ pub const OBJECT_MAX: usize = 256;
 /// The most characters of an error's `statement`: its first words.
 pub const STATEMENT_MAX: usize = 120;
 
-/// `server`'s `data` for a statement the server rejected during a database import: where it is
-/// in the file, and the server's own words. `known` and
-/// `object` are classified from the server's error code, with `toolFailed`'s vocabulary.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct StatementRejected {
-    /// The file's line the statement starts on (1-based).
-    pub line: u64,
-    /// The statement's first [`STATEMENT_MAX`] characters.
-    pub statement: String,
-    /// The server's error code (Postgres SQLSTATE `42704`, MySQL's number `1146`).
-    pub server_code: String,
-    /// The server's message.
-    pub message: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub detail: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub hint: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub known: Option<Known>,
-    /// What `known` is about: the role, the table waited for, the unknown setting. Never a cell
-    /// value.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub object: Option<String>,
-}
-
 /// `toolFailed`'s `data`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -349,7 +324,7 @@ pub struct ToolFailed {
     pub first_line: String,
     /// What the failure was, when the matcher knows it.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub known: Option<Known>,
+    pub known: Option<Cause>,
     /// What `known` is about, from the same matcher: the role, the definer, the table waited for,
     /// the constraint, the unknown setting or collation. Never a cell value.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -357,25 +332,6 @@ pub struct ToolFailed {
     /// The file's and the server's versions, which the first line names.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub versions: Option<Versions>,
-}
-
-/// A `toolFailed` the matcher recognised.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub enum Known {
-    ConnectionLost,
-    DiskFull,
-    RoleMissing,
-    DefinerMissing,
-    LockTimeout,
-    ArchiveTooNew,
-    AuthPlugin,
-    Deadlock,
-    OlderTarget,
-    /// The server refused the login's password (`object`: the user).
-    PasswordWrong,
-    /// The database to dump is not there (`object`: its name).
-    DatabaseMissing,
 }
 
 /// Where a file comes from and where it goes: `{file: "PostgreSQL 18", server: "PostgreSQL 14"}`.
@@ -587,7 +543,7 @@ fn export(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
             "database": database,
             "tables": tables,
             "tool": tool,
-            "suggested": Json::Null,
+            "suggested": suggested_name(database.as_deref()),
             "folder": load_folder(s.config_dir.as_deref(), Folder::Export),
             "nonTransactional": [],
             "needsTool17": needs_tool17,
@@ -664,6 +620,14 @@ fn export(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
         items,
     };
     export::start(s, plan)
+}
+
+/// The file name the dialog proposes inside `folder`: `<database>-YYYY-MM-DD-HHMM.dump` (the
+/// archive is the default format), the name encoded as the table exports' files are.
+fn suggested_name(database: Option<&str>) -> String {
+    use super::export::{file_name_part, not_a_device, stamp};
+    let stem = database.filter(|d| !d.is_empty()).unwrap_or("database");
+    format!("{}-{}.dump", not_a_device(file_name_part(stem)), stamp())
 }
 
 /// The dialog's `needsTool17`: the file will need a tool of 17 or newer to read it.
@@ -858,7 +822,7 @@ mod tests {
             let d = e.data();
             assert_eq!(
                 (&d["code"], &d["why"]["code"], &d["whatToDo"]["code"]),
-                (&json!("passwordUnfit"), &json!("passwordUnfit"), &json!("changePassword"))
+                (&Json::Null, &json!("passwordUnfit"), &json!("changePassword"))
             );
             assert!(!e.to_string().contains(unfit));
             assert!(!s.busy());
@@ -951,7 +915,7 @@ mod tests {
         let refusal = &state["refusal"];
         assert_eq!(
             (&refusal["code"], &refusal["why"]["code"], &refusal["whatToDo"]["code"]),
-            (&json!("verifyFullWithoutCa"), &json!("verifyFullWithoutCa"), &json!("setCaFile")),
+            (&Json::Null, &json!("verifyFullWithoutCa"), &json!("setCaFile")),
             "{state}"
         );
         assert!(refusal["why"]["message"].as_str().unwrap().contains("16"), "{refusal}");
@@ -997,7 +961,7 @@ mod tests {
         let refusal = &state["refusal"];
         assert_eq!(
             (&refusal["code"], &refusal["why"]["code"], &refusal["whatToDo"]["code"]),
-            (&json!("sandboxed"), &json!("sandboxed"), &json!("useAnotherBuild"))
+            (&Json::Null, &json!("sandboxed"), &json!("useAnotherBuild"))
         );
         assert!(refusal["whatToDo"]["message"].as_str().unwrap().contains(".deb, .rpm or AppImage"), "{refusal}");
         assert!(!mark.exists(), "nothing was run");
