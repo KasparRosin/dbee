@@ -947,6 +947,10 @@ impl DbeeApp {
     /// With none left the window closes, once the work the closes stopped has ended, or after
     /// [`QUIT_WAIT`].
     fn quit_pending(&mut self, ctx: &egui::Context) {
+        // A quit goes on only in a frame, and the window draws one only on input or when asked.
+        if self.quitting.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
         let waiting = self.view.dialog.is_some() || self.session.running(connections::CLOSE) || self.session.running(dialogs::TAB_CLOSE);
         let state = self.session.state();
         let Some(quitting) = self.quitting.as_mut().filter(|_| !waiting) else { return };

@@ -501,8 +501,9 @@ fn transfer_of<'a>(app: &'a DbeeApp, rerun: &Rerun) -> Option<&'a Transfer> {
 
 /// A close waiting for its stopped transfer: once the transfer has ended it runs again unforced
 /// (its other questions still asked); past [`AfterStop::until`] forced. The quit's waiting prompt
-/// closes then.
-fn after_stop(app: &mut DbeeApp) {
+/// closes then. A rerun asks for the next frame: the window draws one only on input or when asked,
+/// and a quit goes on only in a frame.
+fn after_stop(app: &mut DbeeApp, ctx: &egui::Context) {
     let ended = |app: &DbeeApp, after: &AfterStop| {
         let gone = !app.session.state().transfers.iter().any(|t| t.job == after.job);
         (gone || Instant::now() >= after.until).then_some(!gone)
@@ -514,6 +515,7 @@ fn after_stop(app: &mut DbeeApp) {
     if let Some(late) = waiting {
         if let Some(Dialog::Waiting { after, .. }) = app.view.dialog.take() {
             rerun_after(app, after.rerun, late);
+            ctx.request_repaint();
         }
         return;
     }
@@ -521,6 +523,9 @@ fn after_stop(app: &mut DbeeApp) {
         && let Some(after) = app.view.after_stop.take()
     {
         rerun_after(app, after.rerun, late);
+        ctx.request_repaint();
+    } else if app.view.after_stop.is_some() {
+        ctx.request_repaint_after(Duration::from_millis(100));
     }
 }
 
@@ -645,7 +650,7 @@ enum Act {
 
 /// Draws the dialog, if any, and acts on its buttons.
 pub(crate) fn show(app: &mut DbeeApp, ctx: &egui::Context) {
-    after_stop(app);
+    after_stop(app, ctx);
     if matches!(app.view.dialog, Some(Dialog::Export(_))) {
         export(app, ctx);
         return;
