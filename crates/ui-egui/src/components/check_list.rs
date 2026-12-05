@@ -4,7 +4,8 @@
 //! The list sits on `card` in a 1 px `line_strong` edge with corners of 2. Its rows are 26 tall:
 //! 12 in, a checkbox's box, 8, the name in `data` as written (a schema before it in `text_muted`).
 //! All stays at the top; the names scroll under it past [`CHECK_LIST_ROWS`] rows, or past
-//! [`CHECK_LIST_SHORT_ROWS`] in a small window ([`CheckList::rows`]). All is ticked when every name
+//! [`CHECK_LIST_SHORT_ROWS`] in a small window ([`CheckList::rows`]), their scroll handle drawn
+//! then even with the pointer away (in `line_strong`), as a sign that more names follow. All is ticked when every name
 //! is, off when none is, mixed between; a click on it ticks every name unless every name is
 //! ticked, which unticks them all.
 //!
@@ -180,6 +181,11 @@ impl<'a> CheckList<'a> {
             .max_height(names.height());
         let mut child = ui.new_child(UiBuilder::new().max_rect(names).layout(Layout::top_down(Align::Min)));
         child.set_clip_rect(names.intersect(ui.clip_rect()));
+        // The handle stays drawn while there are more names than rows: rows that fit exactly
+        // would otherwise give no sign that more follow (egui's floating bar shows only under
+        // the pointer), at rest in the list's own edge colour.
+        child.spacing_mut().scroll.dormant_handle_opacity = 1.0;
+        child.visuals_mut().widgets.inactive.bg_fill = t.line_strong;
         area.show(&mut child, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             for i in 0..n {
@@ -472,5 +478,40 @@ mod tests {
         h.run_steps(2);
         assert!(!h.state().ticked[11], "Space on the twelfth unticks it");
         assert!(h.state().ticked.iter().filter(|t| **t).count() == 19);
+    }
+
+    /// The handles drawn at the names' right edge (within 12 of it), seen (filled and not clear),
+    /// and their colours.
+    fn handles(h: &egui_kittest::Harness<'static, State>) -> Vec<(Rect, egui::Color32)> {
+        let view = h.state().view;
+        crate::components::flat(&h.output().shapes)
+            .into_iter()
+            .filter_map(|s| match s {
+                egui::Shape::Rect(r)
+                    if r.fill.a() > 0 && view.contains_rect(r.rect) && r.rect.left() > view.right() - 12.0 && r.rect.width() < 12.0 =>
+                {
+                    Some((r.rect, r.fill))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn more_names_than_rows_show_a_standing_handle() {
+        // Rows that fit exactly give no sign that more names follow, and egui's floating bar
+        // shows only under the pointer: past its rows the list keeps its handle drawn in
+        // `line_strong`, as tall as the share of the names in view; a list that fits draws none.
+        for (theme, t) in both() {
+            let h = list(theme, vec![false; 20], CHECK_LIST_ROWS);
+            let view = h.state().view;
+            let drawn = handles(&h);
+            assert_eq!(drawn.len(), 1, "{theme:?}: one handle, the pointer away: {drawn:?}");
+            let (handle, colour) = drawn[0];
+            assert_eq!(colour, t.line_strong, "{theme:?}: in line_strong");
+            let share = handle.height() / view.height();
+            assert!((0.15..0.4).contains(&share), "{theme:?}: about 5 of 20 names tall: {share}");
+            assert!(handles(&list(theme, vec![false; 3], CHECK_LIST_ROWS)).is_empty(), "{theme:?}: three names fit, no handle");
+        }
     }
 }
