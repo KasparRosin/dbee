@@ -4,6 +4,8 @@
 //! Safety, as this starts programs found on disk:
 //! - only absolute folders are searched (a relative `PATH` entry such as `.` follows whatever
 //!   folder dbee runs in), and a relative pick is ignored;
+//! - a candidate another user could have replaced (writable by others, or in a folder they could
+//!   change: [`not_trusted`]) is listed but never run;
 //! - a candidate is run only with `--version`, with no environment but `LC_ALL=C` (and Windows's
 //!   `SystemRoot`), its own folder as the working folder, no stdin and stderr dropped;
 //! - at most [`MAX_CANDIDATES`] are run, each for at most [`PROBE_LIMIT`], and only the first
@@ -99,6 +101,11 @@ pub struct Found {
     pub reported: Option<Reported>,
     /// The user's pick.
     pub picked: bool,
+    /// Why another user could have replaced it (`/opt/x/bin is writable by others`): such a
+    /// tool is listed but never run, so [`Found::reported`] is `None`.
+    pub not_trusted: Option<String>,
+    /// [`Found::tool`]'s real file, links resolved, as the search checked it.
+    real: PathBuf,
     suffix: &'static str,
 }
 
@@ -107,6 +114,13 @@ impl Found {
     /// (`pg_restore`).
     pub fn path_of(&self, tool: &str) -> PathBuf {
         self.folder.join(format!("{tool}{}", self.suffix))
+    }
+
+    /// The program a run starts: the real file of [`Found::tool`] that the search checked (in an
+    /// isolated run, that it lies in the run's folders), so a link re-pointed since cannot change
+    /// what runs.
+    pub fn program(&self) -> &Path {
+        &self.real
     }
 }
 
@@ -163,17 +177,21 @@ pub fn search(env: &ToolEnv, family: ToolFamily) -> Search {
             if !confined_in(env, &real) {
                 continue;
             }
+            let mut reals = vec![real.clone()];
             if family == ToolFamily::Postgres {
                 let restore = source.folder.join(format!("{}{suffix}", PG_SET[1]));
-                if !runnable(&restore).is_some_and(|r| confined_in(env, &r)) {
-                    continue;
+                match runnable(&restore).filter(|r| confined_in(env, r)) {
+                    Some(r) => reals.push(r),
+                    None => continue,
                 }
             }
-            if !seen_files.insert(real) {
+            if !seen_files.insert(real.clone()) {
                 continue;
             }
-            let reported = probe(&file, &source.folder);
-            found.push(Found { tool: name, folder: source.folder.clone(), reported, picked: source.picked, suffix });
+            // A program another user could have replaced is never run, not even for its version.
+            let not_trusted = reals.iter().find_map(|r| not_trusted(r));
+            let reported = if not_trusted.is_some() { None } else { probe(&file, &source.folder) };
+            found.push(Found { tool: name, folder: source.folder.clone(), reported, picked: source.picked, not_trusted, real, suffix });
         }
     }
     Search { found, sandboxed: false }
@@ -247,6 +265,43 @@ fn runnable(file: &Path) -> Option<PathBuf> {
         return None;
     }
     Some(real)
+}
+
+/// Why another user could have replaced the program at `real` (its path with links resolved),
+/// or `None`: on Unix, when the file is writable by others, or the folder holding it is (with
+/// the sticky bit or without: a sticky folder still lets others put a file under a name not yet
+/// taken), or a folder above it is writable by others without the sticky bit (anyone could then
+/// rename the folders below). A folder whose metadata cannot be read counts as writable.
+///
+/// Group-writable files and folders, and their owners, are not checked: a private group (each
+/// user's own, as Ubuntu gives home folders 0775) cannot be told from a shared one without the
+/// group database, and a shared Homebrew is group-writable by design. A member of such a group
+/// can still replace the program; so can anyone on a system without Unix modes.
+#[cfg(unix)]
+fn not_trusted(real: &Path) -> Option<String> {
+    use std::os::unix::fs::PermissionsExt;
+    const OTHERS_WRITE: u32 = 0o002;
+    const STICKY: u32 = 0o1000;
+    let mode = |p: &Path| std::fs::metadata(p).map(|m| m.permissions().mode());
+    match mode(real) {
+        Ok(m) if m & OTHERS_WRITE == 0 => {}
+        Ok(_) => return Some(format!("{} is writable by others", real.display())),
+        Err(e) => return Some(format!("{} could not be checked: {e}", real.display())),
+    }
+    for (depth, folder) in real.ancestors().skip(1).enumerate() {
+        match mode(folder) {
+            Ok(m) if m & OTHERS_WRITE == 0 => {}
+            Ok(m) if depth > 0 && m & STICKY != 0 => {}
+            Ok(_) => return Some(format!("{} is writable by others", folder.display())),
+            Err(e) => return Some(format!("{} could not be checked: {e}", folder.display())),
+        }
+    }
+    None
+}
+
+#[cfg(not(unix))]
+fn not_trusted(_real: &Path) -> Option<String> {
+    None
 }
 
 #[cfg(unix)]
