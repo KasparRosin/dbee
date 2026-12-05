@@ -76,12 +76,19 @@ const CONNECTING: [&str; 2] = [OPEN, RECONNECT];
 /// How often a busy session repaints.
 const BUSY_REPAINT: Duration = Duration::from_millis(100);
 
-/// How long a notice shows, in seconds.
+/// How long a plain notice shows, in seconds.
 const NOTICE_SECS: f64 = 4.0;
+/// How long a notice with an action shows, in seconds: time to read it and reach the action.
+const NOTICE_ACTION_SECS: f64 = 8.0;
 /// Most toasts on screen at once; another notice waits until one goes.
 const MAX_TOASTS: usize = 3;
-/// The tags of the toasts on screen and of their closes, the oldest first.
-const TOAST_TAGS: [(&str, &str); MAX_TOASTS] = [("notice", "notice-close"), ("notice-2", "notice-close-2"), ("notice-3", "notice-close-3")];
+/// The tags of the toasts on screen, of their closes, their actions, their warning lines and
+/// their DETAILS, the oldest first.
+const TOAST_TAGS: [[&str; 5]; MAX_TOASTS] = [
+    ["notice", "notice-close", "notice-action", "notice-warnings", "notice-details"],
+    ["notice-2", "notice-close-2", "notice-action-2", "notice-warnings-2", "notice-details-2"],
+    ["notice-3", "notice-close-3", "notice-action-3", "notice-warnings-3", "notice-details-3"],
+];
 
 /// Most control requests handled in one frame; the rest wait for the next.
 const REQUESTS_PER_FRAME: usize = 64;
@@ -279,6 +286,8 @@ pub(crate) struct View {
     pub dialog: Option<Dialog>,
     /// Notices, oldest first; the first [`MAX_TOASTS`] show.
     pub notices: VecDeque<Notice>,
+    /// The window's file picker and the answer it gave this frame ([`crate::picker`]).
+    pub pick: crate::picker::Pickers,
     /// The connection screen's form, lists and jobs.
     pub conn: ConnScreen,
     /// When the window first saw each job it shows waiting for, for both screens: nothing shows a
@@ -304,6 +313,7 @@ impl View {
             quick_refocus: None,
             dialog: None,
             notices: VecDeque::new(),
+            pick: crate::picker::Pickers::default(),
             conn: ConnScreen::new(has_store),
             quiet: crate::quiet::Quiet::default(),
             query_cursor: None,
@@ -315,13 +325,100 @@ impl View {
 /// Most notices kept; older ones are dropped.
 const MAX_NOTICES: usize = 8;
 
-/// A notice: what it says (its names marked), whether it reports a result or a failure, and when
-/// it goes (on egui's clock; `None` until it first shows).
+/// A notice: what it says (its names marked), whether it reports a result or a failure, its
+/// action, and how long it stays: [`NOTICE_SECS`], [`NOTICE_ACTION_SECS`] with an action, or
+/// until its close is clicked ([`Notice::stays`]). Its clock (`until`, on egui's clock) starts
+/// when it first shows and stands still while the pointer is on it (`held`: the seconds it had
+/// left then).
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Notice {
     pub text: Words,
     pub kind: Kind,
+    pub action: Option<NoticeAction>,
+    pub warnings: Vec<NoticeWarning>,
+    pub details: Option<NoticeAction>,
+    pub stays: bool,
     pub until: Option<f64>,
+    pub held: Option<f64>,
+}
+
+/// A warning's line: `message` with the first `object` in it (bare or in backticks) marked as a
+/// name; the engine's other backticks are dropped from around it.
+fn warning_words(object: Option<&str>, message: &str) -> Words {
+    let found = object.filter(|o| !o.is_empty()).and_then(|o| {
+        let ticked = format!("`{o}`");
+        message.find(&ticked).map(|at| (at, ticked.len())).or_else(|| message.find(o).map(|at| (at, o.len()))).map(|(at, len)| (at, len, o))
+    });
+    match found {
+        Some((at, len, o)) => {
+            let (before, after) = (message.get(..at).unwrap_or_default(), message.get(at + len..).unwrap_or_default());
+            Words::from(before).name(o).plain(after)
+        }
+        None => Words::from(message),
+    }
+}
+
+/// A warning on a notice: its code (what `notice-warnings` reports) and its line.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct NoticeWarning {
+    pub code: String,
+    pub words: Words,
+}
+
+/// A notice's action: its label (drawn in capitals) and the command a click runs, as the user's,
+/// once: a UI-only command or the engine's.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct NoticeAction {
+    pub label: String,
+    pub command: &'static str,
+    pub params: Json,
+}
+
+impl Notice {
+    /// A notice of `kind` saying `text`, with no action, for [`NOTICE_SECS`].
+    pub(crate) fn new(kind: Kind, text: impl Into<Words>) -> Notice {
+        Notice { text: text.into(), kind, action: None, warnings: Vec::new(), details: None, stays: false, until: None, held: None }
+    }
+
+    /// With one more warning (a result's `{code, object?, message}`): `message` as a line under
+    /// the text, `object` in it marked as a name.
+    #[cfg_attr(not(test), expect(dead_code, reason = "the transfer screens post these (ui-work S6, S10, S13)"))]
+    pub(crate) fn warning(mut self, code: impl Into<String>, object: Option<&str>, message: &str) -> Notice {
+        self.warnings.push(NoticeWarning { code: code.into(), words: warning_words(object, message) });
+        self
+    }
+
+    /// What DETAILS after `and N more` warnings runs: `command` with `params`.
+    #[cfg_attr(not(test), expect(dead_code, reason = "the transfer screens post these (ui-work S6, S10, S13)"))]
+    pub(crate) fn details(mut self, command: &'static str, params: Json) -> Notice {
+        self.details = Some(NoticeAction { label: "Details".into(), command, params });
+        self
+    }
+
+    /// With an action: `label`, which runs `command` with `params`. It then shows for
+    /// [`NOTICE_ACTION_SECS`].
+    #[cfg_attr(not(test), expect(dead_code, reason = "the transfer screens post these (ui-work S2, S13, S16)"))]
+    pub(crate) fn action(mut self, label: impl Into<String>, command: &'static str, params: Json) -> Notice {
+        self.action = Some(NoticeAction { label: label.into(), command, params });
+        self
+    }
+
+    /// Stays until its close (or its action) is clicked: a failure that needs reading, an UNDO.
+    #[cfg_attr(not(test), expect(dead_code, reason = "the transfer screens post these (ui-work S2, S13, S16)"))]
+    pub(crate) fn stays(mut self) -> Notice {
+        self.stays = true;
+        self
+    }
+
+    /// How long it shows once it shows, in seconds; `None` until it is closed (a warning is
+    /// something to read).
+    fn secs(&self) -> Option<f64> {
+        match (self.stays || !self.warnings.is_empty(), &self.action) {
+            (true, _) => None,
+            (false, Some(_)) => Some(NOTICE_ACTION_SECS),
+            (false, None) => Some(NOTICE_SECS),
+        }
+    }
 }
 
 impl std::fmt::Debug for DbeeApp {
@@ -585,15 +682,19 @@ impl DbeeApp {
 
     /// Shows `text` as a notice of `kind` (a result or a failure) for a few seconds.
     pub(crate) fn notice(&mut self, kind: Kind, text: impl Into<Words>) {
-        let text = text.into();
-        // The same text waiting or showing already (a button clicked twice): once is enough.
-        if self.view.notices.iter().any(|n| n.text == text) {
+        self.post(Notice::new(kind, text));
+    }
+
+    /// Shows `notice` (with its action and its hold), unless the same text is waiting or showing
+    /// already (a button clicked twice): once is enough.
+    pub(crate) fn post(&mut self, notice: Notice) {
+        if self.view.notices.iter().any(|n| n.text == notice.text) {
             return;
         }
         if self.view.notices.len() >= MAX_NOTICES {
             self.view.notices.pop_front();
         }
-        self.view.notices.push_back(Notice { text, kind, until: None });
+        self.view.notices.push_back(notice);
     }
 
     /// [`DbeeApp::notice`], except that the same text waiting or showing already starts its time
@@ -851,8 +952,11 @@ impl DbeeApp {
         // 5. Forget the jobs that no longer run, so the next starts its own 300 ms; draw, then the
         // cell editor's key.
         self.forget_ended_jobs();
+        crate::picker::poll(&mut self.view.pick, &mut self.view.conn, &ctx);
         self.tags.begin_frame();
         self.draw(ui);
+        crate::picker::tag(&self.view.pick, &mut self.tags);
+        self.view.pick.end_frame();
         editors::after_draw(self, &ctx);
         // 6. Dialogs and notices for the next frame.
         let requests = self.session.take_ui_requests();
@@ -916,13 +1020,22 @@ impl DbeeApp {
     }
 
     /// The oldest [`MAX_TOASTS`] notices as toasts, bottom right (above the workspace's status bar
-    /// and a table tab's paging bar), the oldest lowest, each for [`NOTICE_SECS`] from when it
-    /// first showed or until its close is clicked. Tagged `notice`, `notice-2` and `notice-3` with
-    /// their texts, their closes `notice-close`, `notice-close-2` and `notice-close-3`.
+    /// and a table tab's paging bar), the oldest lowest, each for its own time from when it first
+    /// showed ([`Notice::secs`]; the clock stands still while the pointer is on it) or until its
+    /// close is clicked. A click on its action closes it and runs the action's command once.
+    /// Tagged `notice`, `notice-2` and `notice-3` with their texts, their closes `notice-close`,
+    /// `notice-close-2` and `notice-close-3`, their actions `notice-action`, `notice-action-2` and
+    /// `notice-action-3` with their labels.
     fn notices(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         let now = ctx.input(|i| i.time);
-        // Only the notices shown have a clock; each goes when its own runs out.
+        // Only the notices shown have a clock; each goes when its own runs out. One under the
+        // pointer keeps the time it had left.
+        for n in &mut self.view.notices {
+            if let Some(left) = n.held {
+                n.until = Some(now + left);
+            }
+        }
         self.view.notices.retain(|n| n.until.is_none_or(|until| now < until));
         // Above the bars at the window's bottom: the status bar, and a table tab's paging bar (its
         // Apply and Reset); on the connection screen the version bar, and the form's bar (its TEST
@@ -934,28 +1047,71 @@ impl DbeeApp {
             (Screen::Connections, _) => theme::size::SLIM_BAR_H,
         };
         let mut soonest = f64::INFINITY;
-        let mut toasts = Vec::with_capacity(MAX_TOASTS);
         for notice in self.view.notices.iter_mut().take(MAX_TOASTS) {
-            soonest = soonest.min(*notice.until.get_or_insert(now + NOTICE_SECS));
-            toasts.push(Toast::new(notice.kind, notice.text.clone()));
+            if let Some(secs) = notice.secs() {
+                soonest = soonest.min(*notice.until.get_or_insert(now + secs));
+            }
+        }
+        let lines: Vec<Vec<Words>> =
+            self.view.notices.iter().take(MAX_TOASTS).map(|n| n.warnings.iter().map(|w| w.words.clone()).collect()).collect();
+        let mut toasts = Vec::with_capacity(MAX_TOASTS);
+        for (notice, lines) in self.view.notices.iter().zip(&lines) {
+            let toast = Toast::new(notice.kind, notice.text.clone()).warnings(lines, notice.details.as_ref().map(|d| d.label.as_str()));
+            toasts.push(match &notice.action {
+                Some(a) => toast.action(&a.label),
+                None => toast,
+            });
         }
         if toasts.is_empty() {
             return;
         }
         let shown = toast::show(&ctx, &toasts, lift);
-        for (((tag, close_tag), notice), (r, close)) in
-            TOAST_TAGS.iter().zip(self.view.notices.iter()).zip(shown.toasts.iter().zip(shown.closes.iter()))
+        drop(toasts);
+        for (i, ([tag, close_tag, action_tag, warnings_tag, details_tag], notice)) in TOAST_TAGS.iter().zip(self.view.notices.iter_mut()).enumerate()
         {
+            let (Some(r), Some(close)) = (shown.toasts.get(i), shown.closes.get(i)) else { break };
             self.tags.tag_value(tag, r, notice.text.to_string());
             self.tags.tag(close_tag, close);
+            if let (Some(Some(action)), Some(a)) = (shown.actions.get(i), &notice.action) {
+                self.tags.tag_value(action_tag, action, a.label.clone());
+            }
+            if let Some(Some(warned)) = shown.warnings.get(i) {
+                self.tags.tag_value(warnings_tag, warned, notice.warnings.iter().map(|w| w.code.clone()).collect::<Vec<_>>());
+            }
+            if let (Some(Some(details)), Some(d)) = (shown.details.get(i), &notice.details) {
+                self.tags.tag_value(details_tag, details, d.label.clone());
+            }
+            notice.held = match (r.contains_pointer(), notice.until) {
+                (true, Some(until)) => Some(notice.held.unwrap_or(until - now)),
+                _ => None,
+            };
         }
-        if let Some((i, Act::Close)) = shown.act {
-            self.view.notices.remove(i);
-            ctx.request_repaint();
-            return;
+        match shown.act {
+            Some((i, Act::Close)) => {
+                self.view.notices.remove(i);
+                ctx.request_repaint();
+                return;
+            }
+            Some((i, Act::Details)) => {
+                if let Some(NoticeAction { command, params, .. }) = self.view.notices.get(i).and_then(|n| n.details.clone()) {
+                    self.run_from_ui(command, params);
+                }
+                ctx.request_repaint();
+                return;
+            }
+            Some((i, Act::Action)) => {
+                if let Some(NoticeAction { command, params, .. }) = self.view.notices.remove(i).and_then(|n| n.action) {
+                    self.run_from_ui(command, params);
+                }
+                ctx.request_repaint();
+                return;
+            }
+            None => {}
         }
-        let left = Duration::try_from_secs_f64((soonest - now).clamp(0.05, NOTICE_SECS)).unwrap_or(Duration::from_millis(50));
-        ctx.request_repaint_after(left);
+        if soonest.is_finite() {
+            let left = Duration::try_from_secs_f64((soonest - now).clamp(0.05, NOTICE_ACTION_SECS)).unwrap_or(Duration::from_millis(50));
+            ctx.request_repaint_after(left);
+        }
     }
 }
 
@@ -1104,7 +1260,7 @@ mod tests {
         let home = temp_home(None, None);
         let session = Session::new(SessionOptions { config_dir: Some(home.home.join("config")), ..SessionOptions::default() }).unwrap();
         let mut app = DbeeApp::new(session, None);
-        let copied = |until| Notice { text: "Copied 2 rows".into(), kind: Kind::Success, until };
+        let copied = |until| Notice { until, ..Notice::new(Kind::Success, "Copied 2 rows") };
         app.notice_again(Kind::Success, "Copied 2 rows");
         app.view.notices[0].until = Some(10.0);
         app.notice(Kind::Success, "Copied 2 rows");
@@ -1216,6 +1372,161 @@ mod tests {
         h.input_mut().time = Some(until);
         frame(&mut h);
         assert!(h.state().view.notices.is_empty() && h.state().tags.value("notice").is_none(), "gone at four seconds");
+    }
+
+    /// A notice with an action, OPEN FOLDER, which flips the value panel's wrap: a command whose
+    /// running twice would show.
+    fn with_action(text: &str) -> Notice {
+        Notice::new(Kind::Success, text.to_owned()).action("Open folder", "ui.toggleValueWrap", json!({}))
+    }
+
+    /// Clicks `id` through the control channel and waits for the answer.
+    fn click(h: &mut Harness<'_, DbeeApp>, tx: &mpsc::Sender<ControlRequest>, id: &str) {
+        let (req, reply) = ControlRequest::new("ui.click", json!({ "id": id }));
+        tx.send(req).unwrap();
+        let mut answer = None;
+        for _ in 0..10 {
+            frame(h);
+            if let Ok(r) = reply.try_recv() {
+                answer = Some(r);
+                break;
+            }
+        }
+        assert_eq!(answer.map(|a| a["ok"].clone()), Some(json!(true)), "`{id}` was clicked");
+        frame(h);
+    }
+
+    #[test]
+    fn a_notice_with_an_action_shows_eight_seconds_and_a_failure_that_stays_until_closed() {
+        let (mut h, tx, _home) = window();
+        h.state_mut().post(with_action("Exported 3 rows"));
+        h.state_mut().post(Notice::new(Kind::Error, "The export failed.").stays());
+        h.state_mut().notice(Kind::Success, "Copied 2 rows");
+        frame(&mut h);
+        let first = h.ctx.input(|i| i.time);
+        let untils: Vec<_> = h.state().view.notices.iter().map(|n| n.until).collect();
+        assert_eq!(untils, [Some(first + 8.0), None, Some(first + 4.0)], "8 s with an action, until closed, 4 s plain");
+        h.input_mut().time = Some(first + 8.0);
+        for _ in 0..3 {
+            frame(&mut h);
+        }
+        assert_eq!(toasts_shown(&h), ["The export failed."], "both timed ones gone");
+        h.input_mut().time = Some(first + 3600.0);
+        frame(&mut h);
+        assert_eq!(toasts_shown(&h), ["The export failed."], "the failure still there an hour on");
+        click(&mut h, &tx, "notice-close");
+        assert!(h.state().view.notices.is_empty(), "gone once closed");
+    }
+
+    #[test]
+    fn a_notice_under_the_pointer_keeps_its_time() {
+        let (mut h, _tx, _home) = window();
+        h.state_mut().notice(Kind::Success, "Copied 2 rows");
+        until_shown(&mut h);
+        let until = h.state().view.notices.front().and_then(|n| n.until).unwrap_or_else(|| panic!("the notice showed"));
+        let now = h.ctx.input(|i| i.time);
+        let toast = h.state().tags.rect("notice").unwrap_or_else(|| panic!("the toast"));
+        h.input_mut().events.push(egui::Event::PointerMoved(toast.center()));
+        frame(&mut h);
+        h.input_mut().time = Some(until + 60.0);
+        for _ in 0..3 {
+            frame(&mut h);
+        }
+        assert_eq!(toasts_shown(&h), ["Copied 2 rows"], "held a minute past its time while the pointer is on it");
+        h.input_mut().events.push(egui::Event::PointerMoved(egui::pos2(10.0, 10.0)));
+        frame(&mut h);
+        let left = h.state().view.notices.front().and_then(|n| n.until).map(|u| u - (until + 60.0));
+        assert!(left.is_some_and(|l| (l - (until - now)).abs() < 0.5), "the time it had left when the pointer came: {left:?}");
+        h.input_mut().time = Some(until + 60.0 + (until - now));
+        for _ in 0..3 {
+            frame(&mut h);
+        }
+        assert!(toasts_shown(&h).is_empty(), "gone once that time has run out");
+    }
+
+    #[test]
+    fn a_notice_action_runs_its_command_once_and_closes_it() {
+        let (mut h, tx, _home) = window();
+        h.state_mut().notice(Kind::Error, "The count failed.");
+        h.state_mut().post(with_action("Exported 3 rows"));
+        until_shown(&mut h);
+        assert_eq!(toasts_shown(&h), ["The count failed.", "Exported 3 rows"]);
+        assert!(h.state().tags.rect("notice-action").is_none(), "the first has no action");
+        assert_eq!(h.state().tags.value("notice-action-2"), Some(&json!("Open folder")), "the second's action, by its label");
+        let wrap = h.state().view.value_wrap;
+        click(&mut h, &tx, "notice-action-2");
+        frame(&mut h);
+        assert_eq!(h.state().view.value_wrap, !wrap, "its command ran, once");
+        assert_eq!(toasts_shown(&h), ["The count failed."], "its notice closed, the other stays");
+    }
+
+    #[test]
+    fn the_same_notice_with_an_action_shows_once() {
+        let (mut h, _tx, _home) = window();
+        h.state_mut().post(with_action("Exported 3 rows"));
+        h.state_mut().post(with_action("Exported 3 rows"));
+        until_shown(&mut h);
+        assert_eq!(toasts_shown(&h), ["Exported 3 rows"]);
+        assert!(h.state().tags.rect("notice-action-2").is_none());
+    }
+
+    /// A success with `n` warnings, the first naming a sequence, and DETAILS flipping the value
+    /// panel's wrap (a command whose running twice would show).
+    fn with_warnings(n: usize) -> Notice {
+        let mut notice = Notice::new(Kind::Success, "Imported 1,204 rows into prices").details("ui.toggleValueWrap", json!({}));
+        for i in 0..n {
+            notice = match i {
+                0 => notice.warning("sequenceNotAdvanced", Some("prices_id_seq"), "`prices_id_seq` wasn't moved past the new ids."),
+                _ => notice.warning(format!("code{i}"), None, &format!("Warning {i}.")),
+            };
+        }
+        notice
+    }
+
+    #[test]
+    fn a_warning_marks_its_object_as_a_name() {
+        let notice = with_warnings(2);
+        let lines: Vec<_> = notice.warnings.iter().map(|w| (w.code.as_str(), w.words.clone())).collect();
+        assert_eq!(
+            lines,
+            [
+                ("sequenceNotAdvanced", Words::default().name("prices_id_seq").plain(" wasn't moved past the new ids.")),
+                ("code1", Words::from("Warning 1.")),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_success_with_warnings_stays_until_closed_and_tags_its_codes() {
+        let (mut h, tx, _home) = window();
+        h.state_mut().post(with_warnings(2));
+        until_shown(&mut h);
+        assert_eq!(h.state().view.notices.front().map(|n| n.until), Some(None), "no clock");
+        assert_eq!(h.state().tags.value("notice-warnings"), Some(&json!(["sequenceNotAdvanced", "code1"])), "the codes");
+        assert!(h.state().tags.rect("notice-details").is_none(), "two need no DETAILS");
+        let now = h.ctx.input(|i| i.time);
+        h.input_mut().time = Some(now + 3600.0);
+        frame(&mut h);
+        assert_eq!(toasts_shown(&h), ["Imported 1,204 rows into prices"], "still there an hour on");
+        click(&mut h, &tx, "notice-close");
+        assert!(h.state().view.notices.is_empty(), "gone once closed");
+    }
+
+    #[test]
+    fn details_after_more_warnings_runs_its_command_and_the_notice_stays() {
+        let (mut h, tx, _home) = window();
+        h.state_mut().notice(Kind::Success, "Copied 2 rows");
+        h.state_mut().post(with_warnings(5));
+        until_shown(&mut h);
+        assert!(h.state().tags.value("notice-warnings").is_none(), "the first has none");
+        let codes = h.state().tags.value("notice-warnings-2").cloned();
+        assert_eq!(codes, Some(json!(["sequenceNotAdvanced", "code1", "code2", "code3", "code4"])), "every code, the unshown too");
+        assert_eq!(h.state().tags.value("notice-details-2"), Some(&json!("Details")));
+        let wrap = h.state().view.value_wrap;
+        click(&mut h, &tx, "notice-details-2");
+        frame(&mut h);
+        assert_eq!(h.state().view.value_wrap, !wrap, "its command ran, once");
+        assert_eq!(toasts_shown(&h), ["Copied 2 rows", "Imported 1,204 rows into prices"], "DETAILS leaves it up");
     }
 
     /// The text each toast's tag says, the oldest first (`notice`, `notice-2`, `notice-3`).

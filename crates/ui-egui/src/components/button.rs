@@ -9,6 +9,7 @@ use egui::epaint::TextShape;
 use egui::{Color32, CornerRadius, Galley, Rect, Response, Sense, Stroke, StrokeKind, Ui, Vec2, Widget, WidgetInfo, WidgetType, pos2, vec2};
 
 use super::icon::Icon;
+use super::spinner::Spinner;
 use super::{Look, focus, painter};
 use crate::theme::size::{
     BAR_BUTTON_DIVIDER, BAR_BUTTON_GAP, BAR_BUTTON_H, BAR_BUTTON_PAD_X, BAR_CELL_H, BUTTON_GAP, BUTTON_H, BUTTON_PAD_X, ICON_BUTTON, RADIUS_CONTROL,
@@ -276,6 +277,9 @@ impl Widget for IconButton {
     }
 }
 
+/// What a running [`BarButton`] says: a click cancels what it runs.
+const RUNNING: &str = "Cancel";
+
 /// A cell of a bar (`button/bar`), 36 tall: an icon with words, or an icon alone in a 36 square.
 /// Off when added with `ui.add_enabled(false, …)`.
 pub struct BarButton<'a> {
@@ -289,6 +293,8 @@ pub struct BarButton<'a> {
     words: bool,
     height: f32,
     min_width: f32,
+    /// Running, with the share done when known: [`BarButton::running`].
+    running: Option<Option<f32>>,
     look: Option<Look>,
 }
 
@@ -304,6 +310,7 @@ impl<'a> BarButton<'a> {
             words: true,
             height: BAR_BUTTON_H,
             min_width: 0.0,
+            running: None,
             look: None,
         }
     }
@@ -356,6 +363,15 @@ impl<'a> BarButton<'a> {
         self
     }
 
+    /// Running what it started (an export): the spinner in its icon's place and CANCEL for its
+    /// words, as wide as it is ready so nothing in the bar moves; its ground `fill` from its left
+    /// edge to `share` (0 to 1) of its width, none without a share. A click cancels.
+    pub fn running(mut self, share: Option<f32>) -> BarButton<'a> {
+        // A share that is no number draws as none.
+        self.running = Some(share.filter(|s| s.is_finite()).map(|s| s.clamp(0.0, 1.0)));
+        self
+    }
+
     /// Draws it with `look` whatever its response says (the showcase only).
     pub fn look(mut self, look: Look) -> BarButton<'a> {
         self.look = Some(look);
@@ -373,9 +389,22 @@ impl<'a> BarButton<'a> {
         let Some(label) = self.label.filter(|_| self.words || self.icon.is_none()) else {
             return (None, BAR_BUTTON_H);
         };
-        let words = ui.painter().layout_job(Text::Label.job(label, Color32::PLACEHOLDER));
         // egui puts the letter spacing after the last letter too; the button's width counts none there.
-        let words_w = words.size().x - Text::Label.spacing();
+        let measure = |words: &str| {
+            let g = ui.painter().layout_job(Text::Label.job(words, Color32::PLACEHOLDER));
+            let w = g.size().x - Text::Label.spacing();
+            (g, w)
+        };
+        let (words, mut words_w) = measure(label);
+        // Running, it says CANCEL, and keeps the wider of the two widths: nothing in the bar moves.
+        let words = match self.running {
+            Some(_) => {
+                let (cancel, cancel_w) = measure(RUNNING);
+                words_w = words_w.max(cancel_w);
+                cancel
+            }
+            None => words,
+        };
         let icon_w = self.icon.map_or(0.0, |i| i.size().x + BAR_BUTTON_GAP);
         let width = (2.0 * BAR_BUTTON_PAD_X + icon_w + words_w).ceil();
         (Some(words), width.max(self.min_width))
@@ -386,7 +415,7 @@ impl Widget for BarButton<'_> {
     fn ui(self, ui: &mut Ui) -> Response {
         let (words, width) = self.parts(ui);
         let (rect, r) = ui.allocate_exact_size(vec2(width, self.height), Sense::click());
-        let name = self.label.or(self.icon.map(Icon::name)).unwrap_or_default();
+        let name = if self.running.is_some() { Some(RUNNING) } else { self.label }.or(self.icon.map(Icon::name)).unwrap_or_default();
         r.widget_info(|| WidgetInfo::selected(WidgetType::Button, ui.is_enabled(), self.on, name));
         let look = self.look.unwrap_or_else(|| Look::of(ui, &r));
         if !ui.is_rect_visible(rect) {
@@ -404,6 +433,11 @@ impl Widget for BarButton<'_> {
         if let Some(ground) = ground {
             p.rect_filled(rect, CornerRadius::ZERO, ground);
         }
+        if let Some(Some(share)) = self.running.filter(|_| !self.on)
+            && share > 0.0
+        {
+            p.rect_filled(Rect::from_min_size(rect.min, vec2(rect.width() * share, rect.height())), CornerRadius::ZERO, t.fill);
+        }
         let colour = if look.disabled {
             t.text_faint
         } else if self.done {
@@ -418,16 +452,19 @@ impl Widget for BarButton<'_> {
                 let held = lead + words.size().x - Text::Label.spacing();
                 let natural = (2.0 * BAR_BUTTON_PAD_X + held).ceil();
                 let x = if rect.width() > natural { rect.center().x - held / 2.0 } else { rect.left() + BAR_BUTTON_PAD_X };
-                if let Some(icon) = self.icon {
-                    icon.paint(&p, pos2(x + icon_w / 2.0, rect.center().y), colour);
+                let icon_at = pos2(x + icon_w / 2.0, rect.center().y);
+                match self.icon {
+                    Some(_) if self.running.is_some() => Spinner::new().paint(ui, icon_at),
+                    Some(icon) => icon.paint(&p, icon_at, colour),
+                    None => {}
                 }
                 p.galley(pos2(x + lead, rect.center().y - words.size().y / 2.0), words, colour);
             }
-            None => {
-                if let Some(icon) = self.icon {
-                    icon.paint(&p, rect.center(), colour);
-                }
-            }
+            None => match self.icon {
+                Some(_) if self.running.is_some() => Spinner::new().paint(ui, rect.center()),
+                Some(icon) => icon.paint(&p, rect.center(), colour),
+                None => {}
+            },
         }
         if self.divider {
             p.rect_filled(Rect::from_min_size(rect.min, vec2(BAR_BUTTON_DIVIDER, rect.height())), CornerRadius::ZERO, t.line);
@@ -452,6 +489,19 @@ mod tests {
 
     fn close(a: f32, b: f32) -> bool {
         (a - b).abs() <= 0.5
+    }
+
+    /// What `add` paints, ROOM in from the window's corner, and the rect it reports.
+    fn drawn_in(theme: Theme, mut add: impl FnMut(&mut Ui, &mut Rect)) -> (Vec<egui::epaint::ClippedShape>, Rect) {
+        let mut at = Rect::NOTHING;
+        let shapes = painted(theme, |ui| {
+            ui.add_space(ROOM);
+            ui.horizontal(|ui| {
+                ui.add_space(ROOM);
+                add(ui, &mut at);
+            });
+        });
+        (shapes, at)
     }
 
     #[test]
@@ -891,5 +941,58 @@ mod tests {
         h.run();
         assert!(*h.state());
         assert_eq!(toggled(&h, "panel"), Some(Toggled::True), "clicked on, it says so");
+    }
+
+    #[test]
+    fn a_running_bar_button_keeps_its_width_and_fills_to_its_share() {
+        // Running: the spinner (`text_muted`) in the icon's 14 slot, CANCEL in `text` where EXPORT
+        // was, the cell as wide as when ready (nothing in the bar moves); its ground `fill` from
+        // its left edge to the share, the rest clear; without a share, no fill. Icon-only: the
+        // spinner alone in the 36 square, with the fill.
+        let at = |words: bool, running: Option<Option<f32>>| {
+            move |ui: &mut Ui, rect: &mut Rect| {
+                let b = BarButton::label(Icon::Export, "Export").words(words);
+                *rect = ui
+                    .add(match running {
+                        Some(share) => b.running(share),
+                        None => b,
+                    })
+                    .rect;
+            }
+        };
+        for (theme, t) in both() {
+            for words in [true, false] {
+                let (_, ready) = drawn_in(theme, at(words, None));
+                for share in [Some(0.0), Some(0.41), Some(1.0), None] {
+                    let at_ = format!("{theme:?} words {words} share {share:?}");
+                    let (shapes, rect) = drawn_in(theme, at(words, Some(share)));
+                    assert_eq!(rect.size(), ready.size(), "{at_}: as wide as ready");
+                    let drawn = texts(&shapes);
+                    if words {
+                        let cancel = drawn.iter().find(|(w, _, _)| w == "CANCEL").map(|(_, _, c)| *c);
+                        assert_eq!(cancel, Some(t.text), "{at_}: CANCEL in text: {drawn:?}");
+                    }
+                    assert!(drawn.iter().all(|(w, _, _)| w != "EXPORT"), "{at_}: no EXPORT: {drawn:?}");
+                    let slot_x = if words { rect.left() + 12.0 + 7.0 } else { rect.center().x };
+                    let slot = Rect::from_center_size(pos2(slot_x, rect.center().y), vec2(14.0, 14.0));
+                    let (colours, _) = icon_in(&shapes, slot.expand(2.0));
+                    assert_eq!(colours, [t.text_muted], "{at_}: the spinner in the icon's slot");
+                    // The 1 px divider at its left is `line`, which is `fill` in light: not the share.
+                    let fill: Vec<_> =
+                        fills_in(&shapes, rect).into_iter().filter(|(r, c)| *c == t.fill && r.width() > BAR_BUTTON_DIVIDER).map(|(r, _)| r).collect();
+                    match share.filter(|s| *s > 0.0) {
+                        Some(s) => {
+                            let [f] = fill.as_slice() else { panic!("{at_}: one fill: {fill:?}") };
+                            assert!(
+                                (f.left() - rect.left()).abs() < 0.5 && (f.width() - s * rect.width()).abs() < 1.0,
+                                "{at_}: to the share: {f:?} of {rect:?}"
+                            );
+                            assert!((f.height() - rect.height()).abs() < 0.5, "{at_}: the cell's height");
+                        }
+                        None => assert!(fill.is_empty(), "{at_}: no fill: {fill:?}"),
+                    }
+                }
+            }
+        }
     }
 }

@@ -23,13 +23,23 @@ pub struct Dropdown<'a> {
     list_h: Option<f32>,
     muted: bool,
     note: Option<&'a str>,
+    error: bool,
     look: Option<Look>,
 }
 
 impl<'a> Dropdown<'a> {
     /// `selected_text` is drawn as written, cut short with `…` when it doesn't fit.
     pub fn new(id_salt: impl std::hash::Hash + std::fmt::Debug, selected_text: &'a str) -> Dropdown<'a> {
-        Dropdown { id_salt: Id::new(id_salt), selected: selected_text, width: f32::INFINITY, list_h: None, muted: false, note: None, look: None }
+        Dropdown {
+            id_salt: Id::new(id_salt),
+            selected: selected_text,
+            width: f32::INFINITY,
+            list_h: None,
+            muted: false,
+            note: None,
+            error: false,
+            look: None,
+        }
     }
 
     /// This wide, or as wide as there is room for (the default fills the row).
@@ -54,6 +64,14 @@ impl<'a> Dropdown<'a> {
     /// Said on hover, after the chosen text when that is cut short (an operator's note).
     pub fn note(mut self, note: Option<&'a str>) -> Dropdown<'a> {
         self.note = note;
+        self
+    }
+
+    /// Its edge is a field error's (1 px `danger`, as [`super::input::Input::error`]), open,
+    /// closed or focused: what it chose can't be used (a column needing a value, an encoding
+    /// that reads the file wrong).
+    pub fn error(mut self, error: bool) -> Dropdown<'a> {
+        self.error = error;
         self
     }
 
@@ -85,7 +103,9 @@ impl<'a> Dropdown<'a> {
             let p = painter(ui);
             let radius = CornerRadius::same(RADIUS_CONTROL);
             p.rect_filled(rect, radius, t.card);
-            if look.focused {
+            if self.error {
+                p.rect_stroke(rect, radius, Stroke::new(1.0, t.danger), StrokeKind::Inside);
+            } else if look.focused {
                 focus::own_edge(&p, rect, RADIUS_CONTROL);
             } else {
                 p.rect_stroke(rect, radius, Stroke::new(1.0, t.line_strong), StrokeKind::Inside);
@@ -294,6 +314,43 @@ mod tests {
             let at = h.state().1;
             let words = texts(&h.output().shapes).into_iter().next().map_or(Rect::NOTHING, |(_, r, _)| r);
             assert!(at.contains_rect(words), "{theme:?}: {words:?} in {at:?}");
+        }
+    }
+
+    #[test]
+    fn an_error_edge_shows_closed_open_and_focused() {
+        // A 1 px `danger` edge, as a field's error, whatever else the edge would say: closed,
+        // focused (it wins over the 2 px `ink`), and open with its list showing.
+        let focused = Look { focused: true, ..Look::default() };
+        for (theme, t) in both() {
+            let red = |at| Edge { outer: at, width: 1.0, colour: t.danger, radius: CornerRadius::same(2) };
+            for state in ["closed", "focus"] {
+                let mut at = Rect::NOTHING;
+                let shapes = painted(theme, |ui| {
+                    ui.add_space(ROOM);
+                    let d = Dropdown::new("from", "unit_price").width(160.0).error(true);
+                    at = if state == "focus" { d.look(focused) } else { d }.show(ui, |_| ()).response.rect;
+                });
+                assert_eq!(edges_in(&shapes, at, 0.0), [red(at)], "{theme:?} {state}: the error edge");
+            }
+            let mut h = harness(theme, Rect::NOTHING, |ui, at| {
+                ui.add_space(ROOM);
+                *at = Dropdown::new("from", "unit_price")
+                    .width(160.0)
+                    .error(true)
+                    .show(ui, |ui| {
+                        ui.add(Item::new("price").choice(Some(false)));
+                    })
+                    .response
+                    .rect;
+            });
+            h.run();
+            h.get_by_role(Role::ComboBox).click();
+            h.run();
+            h.run();
+            assert!(h.query_by_label("price").is_some(), "{theme:?}: open");
+            let at = *h.state();
+            assert_eq!(edges_in(&h.output().shapes, at, 0.0), [red(at)], "{theme:?} open: the error edge");
         }
     }
 }

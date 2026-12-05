@@ -709,7 +709,7 @@ fn draw_row(
     let hovered = look.hovered || menu_row || expand.as_ref().is_some_and(Response::hovered);
     let chevron_focused = expand.as_ref().is_some_and(|e| focus::shown(ui, e));
     let draw = |kind: TreeKind, name: &str, right: Option<&str>, open: Option<bool>| {
-        let drawn = TreeRow { level, kind, name, right, open, selected: is_selected, focused: focus_shown, chevron_focused, hovered };
+        let drawn = TreeRow { level, kind, name, right, open, selected: is_selected, focused: focus_shown, chevron_focused, hovered, running: false };
         let cut = drawn.paint(ui, rect);
         r.widget_info(|| drawn.widget_info());
         if let Some(e) = &expand {

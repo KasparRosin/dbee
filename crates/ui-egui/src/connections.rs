@@ -86,7 +86,7 @@ use crate::components::toast;
 use crate::components::tooltip::Hint;
 use crate::conn_form::{self, Form};
 use crate::dialogs::{self, Dialog};
-use crate::picker::{self, Pick, Picker};
+use crate::picker::{self, Pick};
 use crate::quiet::Watch;
 use crate::theme::{
     self, Text, connection_color,
@@ -249,7 +249,9 @@ pub(crate) struct ConnScreen {
     pub running: Option<(JobId, Running)>,
     pub message: Option<Message>,
     pub key: KeyLine,
-    pub picker: Option<Picker>,
+    /// The field whose picker the form waits for (the window's picker, [`crate::picker`]), unless
+    /// the user stopped waiting.
+    pub waiting: Option<Pick>,
     /// The Database field's list.
     pub databases: DatabaseList,
     /// The session has a secret store (`document.inspect`'s `secretStore`).
@@ -282,7 +284,7 @@ impl ConnScreen {
             running: None,
             message: None,
             key: KeyLine::default(),
-            picker: None,
+            waiting: None,
             databases: DatabaseList::default(),
             has_store,
             switch: None,
@@ -655,7 +657,7 @@ pub(crate) enum Act {
 /// The connection screen (step 5 of the frame).
 pub(crate) fn screen(app: &mut DbeeApp, ui: &mut egui::Ui) {
     let ctx = ui.ctx().clone();
-    tick(app, &ctx);
+    tick(app);
     if app.view.dialog.is_some() || app.view.quick.open {
         // The dialog or the quick search has the keyboard: its Enter and Escape are its own.
         app.view.conn.databases.open = false;
@@ -693,9 +695,9 @@ pub(crate) fn screen(app: &mut DbeeApp, ui: &mut egui::Ui) {
     }
 }
 
-/// Before drawing: the picker's answer, and the key line's question when the login changed.
-fn tick(app: &mut DbeeApp, ctx: &egui::Context) {
-    picker::poll(&mut app.view.conn, ctx);
+/// Before drawing: the key line's question when the login changed (the picker's answer came in
+/// the window's step 5, [`crate::picker::poll`]).
+fn tick(app: &mut DbeeApp) {
     let conn = &mut app.view.conn;
     if !conn.form.ssh_on || !conn.form.kind.takes_ssh() || conn.step != Step::Form {
         return;
@@ -773,8 +775,8 @@ fn apply(app: &mut DbeeApp, act: Act, ctx: &egui::Context) {
             let kinds = url_kinds(&app.view.conn.form, &app.session.kinds());
             app.view.dialog = Some(Dialog::fill_from_url(kinds));
         }
-        Act::Pick(target) => picker::start(&mut app.view.conn, target, ctx),
-        Act::StopPicking => picker::stop(&mut app.view.conn),
+        Act::Pick(target) => picker::start(&mut app.view.pick, &mut app.view.conn, target, ctx),
+        Act::StopPicking => picker::stop(&mut app.view.pick, &mut app.view.conn),
         Act::ClearCa => app.view.conn.form.ca_file = None,
         Act::AutoKey => app.view.conn.form.ssh_key = None,
     }
@@ -1115,6 +1117,7 @@ mod tests {
     use egui::Key;
 
     use super::*;
+    use crate::picker::{Picker, Target};
 
     /// A context whose fonts are loaded, as the app's second frame has them.
     fn themed_ctx() -> egui::Context {
@@ -1206,12 +1209,12 @@ mod tests {
         let (mut app, _home) = app();
         let ctx = themed_ctx();
         with_key_line(&mut app);
-        let (tx, picker) = Picker::for_test(Pick::Key, app.view.conn.generation);
-        app.view.conn.picker = Some(picker);
+        let (tx, picker) = Picker::for_test(Target::Form { pick: Pick::Key, generation: app.view.conn.generation }, "Choose an SSH key");
+        app.view.pick.open = Some(picker);
         tx.send(None).unwrap();
         frame(&mut app, &ctx);
         frame(&mut app, &ctx);
-        assert!(app.view.conn.picker.is_none());
+        assert!(app.view.pick.open.is_none());
         assert_eq!(app.tags().value("conn-ssh-key"), Some(&Json::from("Uses /k/id_ed25519")));
         assert_eq!(app.tags().value("conn-error"), None, "nothing failed");
         if cfg!(not(any(target_os = "macos", target_os = "windows"))) {
@@ -1225,28 +1228,28 @@ mod tests {
         let (mut app, _home) = app();
         let ctx = themed_ctx();
         with_key_line(&mut app);
-        let (tx, picker) = Picker::for_test(Pick::Key, app.view.conn.generation);
-        app.view.conn.picker = Some(picker);
+        let (tx, picker) = Picker::for_test(Target::Form { pick: Pick::Key, generation: app.view.conn.generation }, "Choose an SSH key");
+        app.view.pick.open = Some(picker);
         apply(&mut app, Act::StopPicking, &ctx);
-        assert!(app.view.conn.picker.as_ref().is_some_and(|p| p.stopped), "Stop keeps the picker's answer coming");
+        assert!(app.view.pick.open.as_ref().is_some_and(|p| p.stopped), "Stop keeps the picker's answer coming");
         // While it is open, another picker does not start.
         apply(&mut app, Act::Pick(Pick::Ca), &ctx);
-        assert_eq!(app.view.conn.picker.as_ref().map(|p| p.target), Some(Pick::Key));
+        assert!(matches!(app.view.pick.open.as_ref().map(|p| p.target), Some(Target::Form { pick: Pick::Key, .. })));
         let note = app.view.conn.message.clone().unwrap();
         assert!(note.kind == Kind::Note && note.text.contains("already open"), "{note:?}");
         // A late choice still lands.
         tx.send(Some(PathBuf::from("/k/other"))).unwrap();
         frame(&mut app, &ctx);
         assert_eq!(app.view.conn.form.ssh_key, Some(PathBuf::from("/k/other")));
-        assert!(app.view.conn.picker.is_none());
+        assert!(app.view.pick.open.is_none());
         // A choice for a connection the form no longer shows is dropped.
-        let (tx, picker) = Picker::for_test(Pick::Ca, app.view.conn.generation);
-        app.view.conn.picker = Some(picker);
+        let (tx, picker) = Picker::for_test(Target::Form { pick: Pick::Ca, generation: app.view.conn.generation }, "Choose a CA certificate");
+        app.view.pick.open = Some(picker);
         apply(&mut app, Act::New, &ctx);
         tx.send(Some(PathBuf::from("/k/ca.pem"))).unwrap();
         frame(&mut app, &ctx);
         assert_eq!(app.view.conn.form.ca_file, None);
-        assert!(app.view.conn.picker.is_none());
+        assert!(app.view.pick.open.is_none());
     }
 
     #[test]
@@ -1256,11 +1259,11 @@ mod tests {
         apply(&mut app, Act::ChooseKind(DbKind::Sqlite), &ctx);
         let file = home.home.join("new.sqlite");
         let pick = |app: &mut DbeeApp, target: Pick| {
-            let (tx, picker) = Picker::for_test(target, app.view.conn.generation);
-            app.view.conn.picker = Some(picker);
+            let (tx, picker) = Picker::for_test(Target::Form { pick: target, generation: app.view.conn.generation }, "Choose a database file");
+            app.view.pick.open = Some(picker);
             tx.send(Some(file.clone())).unwrap();
             frame(app, &ctx);
-            assert!(app.view.conn.picker.is_none());
+            assert!(app.view.pick.open.is_none());
         };
         let asks = |app: &DbeeApp| app.view.conn.form.create_file;
         // CHOOSE takes a file as it is; NEW FILE asks for it to be made; another type forgets it.
