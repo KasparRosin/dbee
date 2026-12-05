@@ -304,6 +304,8 @@ pub(crate) struct View {
     /// A close the user let stop a transfer (STOP EXPORT): it runs again once the transfer has
     /// ended ([`crate::dialogs::AfterStop`]).
     pub after_stop: Option<crate::dialogs::AfterStop>,
+    /// Why Export Database…'s search for the tool could not run, while its dialog shows.
+    pub tool_search_failed: Option<String>,
 }
 
 impl View {
@@ -318,6 +320,7 @@ impl View {
             quick_refocus: None,
             dialog: None,
             after_stop: None,
+            tool_search_failed: None,
             notices: VecDeque::new(),
             pick: crate::picker::Pickers::default(),
             conn: ConnScreen::new(has_store),
@@ -837,6 +840,33 @@ impl DbeeApp {
         crate::export_dialog::ExportForm::query(data, &title, q.map_or("", |q| q.title.as_str()), seen).within(self.allowed_dirs())
     }
 
+    /// Export Database…'s form for `database.export`'s dialog data: the connection's engine,
+    /// name and database (SQLite: the file's stem).
+    fn database_form(&self, data: &Json) -> crate::database_dialogs::DatabaseForm {
+        let state = self.session.state();
+        let id = data["connection"].as_u64().map(dbee_engine::ConnectionId);
+        let c = id.and_then(|id| state.connection(Which::Id(id))).or_else(|| state.connection(Which::Active));
+        let kind = c.map(|c| c.config.kind);
+        let name = c.map(|c| c.config.display_name()).unwrap_or_default();
+        crate::database_dialogs::DatabaseForm::new(data, kind, &name, &self.database_name(data), self.allowed_dirs())
+    }
+
+    /// The database a transfer's `params` act on, by name: the param, else the connection's
+    /// (SQLite: its file's stem).
+    pub(crate) fn database_name(&self, params: &Json) -> String {
+        if let Some(d) = params["database"].as_str().filter(|d| !d.is_empty()) {
+            return d.to_owned();
+        }
+        let state = self.session.state();
+        let id = params["connection"].as_u64().map(dbee_engine::ConnectionId);
+        let Some(c) = id.and_then(|id| state.connection(Which::Id(id))).or_else(|| state.connection(Which::Active)) else { return String::new() };
+        match (&c.config.file, c.config.database.is_empty()) {
+            (Some(file), _) if c.config.kind.uses_file() => file.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(),
+            (_, false) => c.config.database.clone(),
+            _ => c.config.display_name(),
+        }
+    }
+
     /// The folders an isolated run may write in, for a dialog that looks at paths.
     pub(crate) fn allowed_dirs(&self) -> Option<Vec<PathBuf>> {
         self.session.allowed_dirs().map(<[PathBuf]>::to_vec)
@@ -887,7 +917,7 @@ impl DbeeApp {
         }
         // A transfer's job that ended says how in its own notice.
         if job.is_some()
-            && let Some(notice) = crate::transfers::ended(command, &result)
+            && let Some(notice) = crate::transfers::ended(command, &params, &result, &self.database_name(&params))
         {
             if let Some(notice) = notice {
                 self.post(notice);
@@ -1049,6 +1079,11 @@ impl DbeeApp {
                         if t.table.schema == data["schema"].as_str().unwrap_or_default() && t.table.name == data["table"].as_str().unwrap_or_default());
                     let form = crate::export_dialog::ExportForm::new(&data, on_tab).within(self.allowed_dirs());
                     self.view.dialog = Some(Dialog::Export(Box::new(form)));
+                }
+                dbee_engine::UiRequest::Dialog { name: "exportDatabase", data } => {
+                    let form = self.database_form(&data);
+                    self.view.tool_search_failed = None;
+                    self.view.dialog = Some(Dialog::ExportDatabase(Box::new(form)));
                 }
                 dbee_engine::UiRequest::Dialog { name: "exportTables", data } => {
                     let form = crate::export_dialog::ExportForm::tables(&data).within(self.allowed_dirs());

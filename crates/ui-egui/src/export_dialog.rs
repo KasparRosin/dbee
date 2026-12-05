@@ -87,23 +87,23 @@ const OPTIONS_H: f32 = 46.0;
 /// DELIMITER's width, TABLE NAME's, and FILE's least (it takes the row less CHOOSE).
 const DELIMITER_W: f32 = 140.0;
 const SQL_TABLE_W: f32 = 240.0;
-const FILE_W: f32 = 324.0;
+pub(crate) const FILE_W: f32 = 324.0;
 /// Under this window height the options row takes only what its format needs (flows §6).
-const SHORT_WINDOW: f32 = 480.0;
+pub(crate) const SHORT_WINDOW: f32 = 480.0;
 
 /// What the dialog says when the folder FILE names is not there.
-const NO_FOLDER: &str = "This folder doesn't exist.";
+pub(crate) const NO_FOLDER: &str = "This folder doesn't exist.";
 /// What it says under FILE when the file is there.
-const REPLACES: &str = "Replaces the file there.";
+pub(crate) const REPLACES: &str = "Replaces the file there.";
 /// What it says under FOLDER once the engine has said some of the files are there: the next
 /// EXPORT replaces them (`force`).
 const REPLACES_FILES: &str = "Some of these files are there already: EXPORT replaces them.";
 /// Why EXPORT is off with no table ticked.
-const TICK_ONE: &str = "Tick at least one table.";
+pub(crate) const TICK_ONE: &str = "Tick at least one table.";
 /// SQL's grey line for several tables, in TABLE NAME's place.
 const SQL_EACH: &str = "Each file's INSERTs name its own table.";
 /// What it says when FILE is not a whole path.
-const NOT_WHOLE: &str = "Give the file's whole path, from the top folder.";
+pub(crate) const NOT_WHOLE: &str = "Give the file's whole path, from the top folder.";
 
 /// What the dialog exports: a table (`table.export`'s `export`), a query tab's result
 /// (`query.export`'s `queryExport`), or a schema's tables, one file each into a folder
@@ -480,19 +480,19 @@ impl ExportForm {
 }
 
 /// `schema.table`, SQLite's `main.` left out.
-fn qualified(schema: &str, table: &str) -> String {
+pub(crate) fn qualified(schema: &str, table: &str) -> String {
     if schema.is_empty() || schema == "main" { table.to_owned() } else { format!("{schema}.{table}") }
 }
 
 /// The folder FILE starts in without a last export folder: Downloads, else the home.
-fn default_folder() -> Option<PathBuf> {
+pub(crate) fn default_folder() -> Option<PathBuf> {
     let home = dbee_config::home_dir()?;
     let downloads = home.join("Downloads");
     Some(if downloads.is_dir() { downloads } else { home })
 }
 
 /// `text` as a path, a leading `~` being the home.
-fn untilde(text: &str) -> PathBuf {
+pub(crate) fn untilde(text: &str) -> PathBuf {
     match (text.strip_prefix('~'), dbee_config::home_dir()) {
         (Some(rest), Some(home)) if rest.is_empty() || rest.starts_with(['/', '\\']) => home.join(rest.trim_start_matches(['/', '\\'])),
         _ => PathBuf::from(text),
@@ -501,7 +501,7 @@ fn untilde(text: &str) -> PathBuf {
 
 /// `2026-12-05-1432`: now, in UTC, as the engine stamps a suggested file name (it reads no time
 /// zone yet). The several tables' dialog data has no suggested folder name, so the window makes it.
-fn stamp() -> String {
+pub(crate) fn stamp() -> String {
     let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     civil(secs)
 }
@@ -644,35 +644,12 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut ExportForm, pickers: &mut pic
             let several = form.several();
             let (what, field_id) = if several { ("Folder", "dialog-folder") } else { ("File", "dialog-file") };
             label(ui, what, |_| {});
-            ui.horizontal_top(|ui| {
-                ui.spacing_mut().item_spacing.x = BUTTON_GAP;
-                // FILE takes the row less CHOOSE, so CHOOSE ends where EXPORT does.
-                let choose_w = BoxButton::outline("Choose").width(ui);
-                let width = (ui.available_width() - BUTTON_GAP - choose_w).clamp(0.0, FILE_W.max(ui.available_width()));
-                let input = Input::data(&mut form.file).id(egui::Id::new(field_id)).desired_width(width).error(form.error.is_some());
-                let field = Field::unlabelled(input).error(form.error.as_deref()).show(ui);
-                if field.input.changed() {
-                    form.typed_file();
-                }
-                // Tab into a body that scrolls brings the field into view.
-                if field.input.gained_focus() {
-                    field.input.scroll_to_me(None);
-                }
-                entered = field.input.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-                let whole = form.file.clone();
-                let r = field.input.hint(whole.as_str());
-                tags.tag_value(field_id, &r, whole.as_str());
-                if let (Some(e), Some(line)) = (&form.error, &field.error) {
-                    tags.tag_value(&format!("{field_id}-error"), line, e.as_str());
-                    if form.error_seen.as_ref() != Some(e) {
-                        ui.scroll_to_rect(line.rect, None);
-                    }
-                }
-                form.error_seen.clone_from(&form.error);
-                let r = ui.add(BoxButton::outline("Choose"));
-                tags.tag("dialog-choose", &r);
-                choose = r.clicked();
-            });
+            let row = file_row(ui, &mut form.file, field_id, form.error.as_deref(), &mut form.error_seen, tags);
+            if row.changed {
+                form.typed_file();
+            }
+            entered = row.entered;
+            choose = row.choose;
             if form.error.is_none() {
                 let note = if several { form.replace.then_some(REPLACES_FILES) } else { there.then_some(REPLACES) };
                 note_line(ui, note, short, &format!("{field_id}-note"), tags);
@@ -709,6 +686,57 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut ExportForm, pickers: &mut pic
         _ if enter && live => export(form),
         _ => Act::None,
     }
+}
+
+/// What FILE's row saw this frame.
+pub(crate) struct FileRow {
+    pub changed: bool,
+    /// Enter in the field.
+    pub entered: bool,
+    /// CHOOSE was clicked.
+    pub choose: bool,
+}
+
+/// FILE's row (FOLDER's too), tagged `field_id`: the field, as wide as the row less CHOOSE, its
+/// `error` under it (`<field_id>-error`), scrolled into view when it is new (`error_seen` the one
+/// last scrolled to) and the field when the keyboard reaches it; then CHOOSE (`dialog-choose`).
+pub(crate) fn file_row(
+    ui: &mut Ui,
+    file: &mut String,
+    field_id: &str,
+    error: Option<&str>,
+    error_seen: &mut Option<String>,
+    tags: &mut Tags,
+) -> FileRow {
+    let mut row = FileRow { changed: false, entered: false, choose: false };
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = BUTTON_GAP;
+        // FILE takes the row less CHOOSE, so CHOOSE ends where EXPORT does.
+        let choose_w = BoxButton::outline("Choose").width(ui);
+        let width = (ui.available_width() - BUTTON_GAP - choose_w).clamp(0.0, FILE_W.max(ui.available_width()));
+        let input = Input::data(file).id(egui::Id::new(field_id)).desired_width(width).error(error.is_some());
+        let field = Field::unlabelled(input).error(error).show(ui);
+        row.changed = field.input.changed();
+        // Tab into a body that scrolls brings the field into view.
+        if field.input.gained_focus() {
+            field.input.scroll_to_me(None);
+        }
+        row.entered = field.input.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+        let whole = file.clone();
+        let r = field.input.hint(whole.as_str());
+        tags.tag_value(field_id, &r, whole.as_str());
+        if let (Some(e), Some(line)) = (error, &field.error) {
+            tags.tag_value(&format!("{field_id}-error"), line, e);
+            if error_seen.as_deref() != Some(e) {
+                ui.scroll_to_rect(line.rect, None);
+            }
+        }
+        *error_seen = error.map(str::to_owned);
+        let r = ui.add(BoxButton::outline("Choose"));
+        tags.tag("dialog-choose", &r);
+        row.choose = r.clicked();
+    });
+    row
 }
 
 /// The `differs` list (flows §2.3): its heading and one line per item, each its `message`, in
@@ -814,7 +842,7 @@ fn options(ui: &mut Ui, form: &mut ExportForm, short: bool, tags: &mut Tags) {
 /// The grey line under FILE (`Replaces the file there.`) or FOLDER, tagged `tag`, or its room
 /// kept; in a short window no room is kept (flows-db §7), so the body need not scroll for a line
 /// that isn't there.
-fn note_line(ui: &mut Ui, note: Option<&str>, short: bool, tag: &str, tags: &mut Tags) {
+pub(crate) fn note_line(ui: &mut Ui, note: Option<&str>, short: bool, tag: &str, tags: &mut Tags) {
     match note {
         Some(words) => {
             ui.add_space(FIELD_GAP);

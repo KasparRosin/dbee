@@ -616,6 +616,162 @@ fn a_quit_closes_after_ten_seconds_if_the_export_never_ends() {
     assert!((9.0..30.0).contains(&waited), "about 10 s: {waited:.1}");
 }
 
+// ---- S10: export a database (Postgres, the first checkpoint's form) --------------------------------
+
+/// File ▸ Export Database… on pg14, and frames until its tool line has been looked for.
+fn database_dialog(ui: &mut Ui) {
+    menu(ui, "File", "database.export");
+    ui.until("the database export's dialog", |ui| ui.tag("dialog-file").is_some());
+    ui.until("the tool looked for", |ui| ui.tag("dialog-tool").is_some_and(|t| t["value"]["state"] != "asking"));
+}
+
+/// The file name FILE ends in.
+fn file_name(ui: &mut Ui) -> String {
+    let file = ui.value("dialog-file");
+    file.as_str().and_then(|f| f.rsplit('/').next()).unwrap_or_default().to_owned()
+}
+
+/// `name` with its `-YYYY-MM-DD-HHMM` stamp taken out: `dbee-2026-12-05-1432.dump` → `dbee.dump`.
+fn unstamped(name: &str) -> String {
+    let (stem, ext) = name.rsplit_once('.').unwrap_or((name, ""));
+    let cut = stem.len().saturating_sub("-2026-12-05-1432".len());
+    format!("{}.{ext}", &stem[..cut])
+}
+
+fn enabled(ui: &mut Ui, id: &str) -> bool {
+    ui.tag(id).is_some_and(|t| t.get("enabled") != Some(&json!(false)))
+}
+
+#[test]
+fn the_database_export_dialog_opens_on_postgres() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = on_orders(db);
+    ui.execute("test.fakeTransfer", json!({}));
+    database_dialog(&mut ui);
+    assert_eq!(dialog(&mut ui), json!("exportDatabase"));
+    let text = ui.value("dialog-text");
+    assert!(text.as_str().is_some_and(|t| t.starts_with("pg14 · dbee, ") && t.ends_with(" tables")), "{text}");
+    assert_eq!((ui.value("dialog-what"), ui.value("dialog-scope"), ui.value("dialog-format")), (json!("both"), json!("whole"), json!("archive")));
+    assert!(ui.tag("dialog-keep-owners").is_none(), "Keep owners only with SQL");
+    assert!(ui.tag("dialog-tables-all").is_none(), "no list for the whole database");
+    assert_eq!(unstamped(&file_name(&mut ui)), "dbee.dump");
+    let tool = ui.value("dialog-tool");
+    assert_eq!((tool["state"].clone(), tool["tool"].clone()), (json!("found"), json!("pg_dump")), "{tool}");
+    assert!(tool["path"].as_str().is_some_and(|p| p.ends_with("/pg_dump")), "{tool}");
+    assert!(ui.texts().iter().any(|(_, g)| g.text().starts_with("Runs pg_dump ") && g.text().contains("/usr/lib/postgresql/")), "the tool line");
+    assert!(ui.tag("dialog-needs-tool17").is_none());
+    assert!(enabled(&mut ui, "dialog-ok"), "EXPORT on");
+}
+
+#[test]
+fn sql_and_what_name_the_file_and_show_keep_owners() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = on_orders(db);
+    ui.execute("test.fakeTransfer", json!({}));
+    database_dialog(&mut ui);
+    ui.click("dialog-format-sql");
+    ui.frame();
+    assert_eq!(ui.value("dialog-keep-owners"), json!(false), "off at first");
+    assert_eq!(unstamped(&file_name(&mut ui)), "dbee.sql");
+    ui.click("dialog-what-structure");
+    ui.frame();
+    assert_eq!(unstamped(&file_name(&mut ui)), "dbee-structure.sql");
+    ui.click("dialog-what-data");
+    ui.frame();
+    assert_eq!(unstamped(&file_name(&mut ui)), "dbee-data.sql");
+    ui.click("dialog-format-archive");
+    ui.frame();
+    assert!(ui.tag("dialog-keep-owners").is_none());
+    assert_eq!(unstamped(&file_name(&mut ui)), "dbee-data.dump");
+}
+
+#[test]
+fn tables_open_with_none_ticked_and_name_the_file() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = on_orders(db);
+    ui.execute("test.fakeTransfer", json!({}));
+    database_dialog(&mut ui);
+    ui.click("dialog-scope-tables");
+    ui.frame();
+    assert_eq!(ui.value("dialog-tables-all"), json!("none"), "TABLES opens with none ticked");
+    assert!(!enabled(&mut ui, "dialog-ok"), "EXPORT off");
+    let ok = ui.drawn("dialog-ok").center();
+    ui.rest(ok);
+    assert!(ui.texts().iter().any(|(_, g)| g.text() == "Tick at least one table."), "its reason on hover");
+    ui.hover_away();
+    let first = drawn_tables(&mut ui).first().cloned().unwrap_or_default();
+    assert!(first.contains('.'), "schema.table: {first}");
+    ui.click(&format!("dialog-tables-{first}"));
+    ui.frame();
+    assert_eq!(unstamped(&file_name(&mut ui)), format!("{first}.dump"), "one table: its name");
+    let second = drawn_tables(&mut ui).get(1).cloned().unwrap_or_default();
+    ui.click(&format!("dialog-tables-{second}"));
+    ui.frame();
+    assert_eq!(unstamped(&file_name(&mut ui)), "dbee-2-tables.dump");
+    assert!(enabled(&mut ui, "dialog-ok"));
+}
+
+#[test]
+fn a_tool_of_17_or_newer_says_what_the_file_needs() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = on_orders(db);
+    ui.execute("test.fakeTransfer", json!({ "dialogs": { "exportDatabase": { "needsTool17": true } } }));
+    database_dialog(&mut ui);
+    assert_eq!(ui.value("dialog-needs-tool17"), json!("The file will need PostgreSQL tools 17 or newer to read it."));
+}
+
+#[test]
+fn a_missing_or_refused_tool_turns_export_off() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = on_orders(db);
+    ui.execute("test.fakeTransfer", json!({ "tools": "missing" }));
+    database_dialog(&mut ui);
+    assert_eq!(ui.value("dialog-tool")["state"], json!("missing"));
+    assert!(!enabled(&mut ui, "dialog-ok"), "EXPORT off without a tool");
+    ui.key("Escape");
+    ui.frame();
+    ui.execute("test.fakeTransfer", json!({ "tools": "refused" }));
+    database_dialog(&mut ui);
+    let refused = ui.value("dialog-refused");
+    assert!(refused["why"].as_str().is_some_and(|w| !w.is_empty()) && refused["whatToDo"].as_str().is_some(), "{refused}");
+    assert!(!enabled(&mut ui, "dialog-ok"), "EXPORT off with the refusal");
+}
+
+#[test]
+fn a_database_export_runs_in_the_footer_and_says_its_outcome() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = on_orders(db);
+    ui.execute("test.fakeTransfer", json!({ "ms": 1500 }));
+    database_dialog(&mut ui);
+    let path = ui.home.home.join("shop.dump");
+    type_file(&mut ui, &path);
+    ui.click("dialog-ok");
+    ui.frame();
+    assert!(dialog(&mut ui).is_null(), "EXPORT started it");
+    ui.until("12 OF 48 in the footer", |ui| ui.tag("status-transfer-share").is_some_and(|t| t["value"].as_str().is_some_and(|s| s.contains(" of "))));
+    assert!(ui.tag("status-transfer-object").is_some(), "the table being written");
+    ui.until("the notice", |ui| ui.tag("notice").is_some());
+    assert_eq!(ui.value("notice"), json!("Exported dbee to shop.dump."));
+    assert_eq!(ui.value("notice-action"), json!("Open folder"));
+    assert!(path.exists());
+}
+
+#[test]
+fn a_failed_database_export_says_so_until_closed() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = on_orders(db);
+    ui.execute("test.fakeTransfer", json!({ "ms": 400, "fail": { "code": "toolFailed", "known": null, "object": null } }));
+    database_dialog(&mut ui);
+    let path = ui.home.home.join("failed.dump");
+    type_file(&mut ui, &path);
+    ui.click("dialog-ok");
+    ui.until("the notice", |ui| ui.tag("notice").is_some());
+    assert_eq!(ui.value("notice"), json!("The export of dbee failed. No file was written."));
+    ui.frames_while(|_| true, 10.0, |_, _| {});
+    assert!(ui.tag("notice").is_some(), "a failure stays until closed");
+    assert!(!path.exists());
+}
+
 // ---- S3: every format, and a query result's export ------------------------------------------------
 
 /// A query tab on pg14 that ran `sql`, its result shown.

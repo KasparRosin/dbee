@@ -133,16 +133,33 @@ fn hover(t: &Transfer, export: bool, object: Option<&str>, rows: Option<u64>, to
     }
 }
 
-/// The commands whose job is one export: a file, or a folder of files (several tables).
-const EXPORTS: &[&str] = &["table.export", "query.export", "schema.exportTables"];
+/// The commands whose job is one export: a file, a folder of files (several tables), or a
+/// database's file.
+const EXPORTS: &[&str] = &["table.export", "query.export", "schema.exportTables", "database.export"];
 
-/// The notice for the end of `command`'s job with `result`, when the command is an export:
-/// `Some(None)` says nothing (a cancel), `None` is not an export's.
-pub(crate) fn ended(command: &str, result: &Result<Json, EngineError>) -> Option<Option<Notice>> {
+/// The notice for the end of `command`'s job, run with `params`, with `result`, when the command
+/// is an export (`database` names the database a database export wrote): `Some(None)` says
+/// nothing (a cancel), `None` is not an export's.
+pub(crate) fn ended(command: &str, params: &Json, result: &Result<Json, EngineError>, database: &str) -> Option<Option<Notice>> {
     if !EXPORTS.contains(&command) {
         return None;
     }
     Some(match result {
+        // `Exported shop to shop-2026-12-05-1432.dump.`, or with tables picked `Exported 3
+        // tables of shop to …` (flows-db §5.1).
+        Ok(done) if command == "database.export" => {
+            let path = done["path"].as_str().unwrap_or_default();
+            let name = std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let text = match params["tables"].as_array().map(Vec::len) {
+                Some(1) => Words::from("Exported 1 table of ").name(database).plain(" to "),
+                Some(n) => Words::from(format!("Exported {} tables of ", thousands(n as u64))).name(database).plain(" to "),
+                None => Words::from("Exported ").name(database).plain(" to "),
+            };
+            Some(Notice::new(Kind::Success, text.name(name).plain(".")).action("Open folder", "ui.showInFolder", json!({ "path": path })))
+        }
+        Err(e) if command == "database.export" && e.code() != "cancelled" => {
+            Some(Notice::new(Kind::Error, Words::from("The export of ").name(database).plain(" failed. No file was written.")).stays())
+        }
         Ok(done) if command == "schema.exportTables" => {
             // `Exported 3 tables, 61,904 rows, to shop-2026-12-05-1432` (flows §3.3).
             let folder = done["folder"].as_str().unwrap_or_default();

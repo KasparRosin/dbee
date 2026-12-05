@@ -359,6 +359,8 @@ pub(crate) enum Dialog {
     /// The export of one table or a query result (`table.export`'s `export`, `query.export`'s
     /// `queryExport`: [`crate::export_dialog`]).
     Export(Box<crate::export_dialog::ExportForm>),
+    /// Export Database… (`database.export`'s `exportDatabase`: [`crate::database_dialogs`]).
+    ExportDatabase(Box<crate::database_dialogs::DatabaseForm>),
     /// A dialog a command asked for (`UiRequest::Dialog`) that this window does not draw.
     Requested { name: &'static str },
 }
@@ -383,6 +385,7 @@ impl Dialog {
             Dialog::EndTransaction { .. } => "transactionEnd",
             Dialog::DeleteConnection { .. } => "deleteConnection",
             Dialog::Export(form) => form.name(),
+            Dialog::ExportDatabase(_) => "exportDatabase",
             Dialog::Requested { name } => name,
         }
     }
@@ -655,6 +658,10 @@ pub(crate) fn show(app: &mut DbeeApp, ctx: &egui::Context) {
         export(app, ctx);
         return;
     }
+    if matches!(app.view.dialog, Some(Dialog::ExportDatabase(_))) {
+        export_database(app, ctx);
+        return;
+    }
     let act = {
         let DbeeApp { view, tags, .. } = app;
         let Some(dialog) = view.dialog.as_mut() else { return };
@@ -724,6 +731,67 @@ fn export(app: &mut DbeeApp, ctx: &egui::Context) {
             Err(e) => {
                 let kept = match app.view.dialog.as_mut() {
                     Some(Dialog::Export(form)) => form.refused(&e),
+                    _ => false,
+                };
+                if !kept {
+                    app.view.dialog = None;
+                    app.notice(Kind::Error, crate::app::notice_text(&e));
+                }
+            }
+        },
+    }
+}
+
+/// Export Database… ([`crate::database_dialogs`]): the tool as the session knows it (its search
+/// started when the dialog opens), then EXPORT starts the export; an
+/// error it answers at once about the file keeps the dialog.
+fn export_database(app: &mut DbeeApp, ctx: &egui::Context) {
+    use crate::database_dialogs::{Act as Asked, Tool, tool_of};
+    let Some(Dialog::ExportDatabase(form)) = app.view.dialog.as_ref() else { return };
+    let connection = form.connection().clone();
+    let (looking, searched) = (form.looking, form.searched);
+    let running = looking.is_some_and(|job| app.session.job_running(job));
+    let state = app.session.state();
+    let mut tool = tool_of(form, state, running, app.view.tool_search_failed.as_deref());
+    if !searched && tool != Tool::None {
+        tool = Tool::Asking;
+        let ran = app.run("database.findTools", json!({ "connection": connection }));
+        if let Some(Dialog::ExportDatabase(form)) = app.view.dialog.as_mut() {
+            form.searched = true;
+            if let Ok(Outcome::Started(job)) = &ran {
+                form.looking = Some(*job);
+            }
+        }
+        match ran {
+            Ok(Outcome::Started(_)) => {}
+            Ok(Outcome::Done(_)) => {}
+            Err(e) => {
+                app.view.tool_search_failed = Some(reason(&e));
+                tool = Tool::Failed(reason(&e));
+            }
+        }
+    } else if tool == Tool::Asking && looking.is_some() && !running {
+        // The search ended without a `ToolState` (it failed).
+        let why = "the search for the tool did not finish".to_owned();
+        app.view.tool_search_failed = Some(why.clone());
+        tool = Tool::Failed(why);
+    }
+    let asked = {
+        let DbeeApp { view, tags, .. } = app;
+        let Some(Dialog::ExportDatabase(form)) = view.dialog.as_mut() else { return };
+        crate::database_dialogs::draw(ctx, form, &tool, &mut view.pick, tags)
+    };
+    match asked {
+        Asked::None => {}
+        Asked::Cancel => {
+            app.view.dialog = None;
+            app.view.tool_search_failed = None;
+        }
+        Asked::Export(params) => match app.start_or_refused("database.export", params) {
+            Ok(()) => app.view.dialog = None,
+            Err(e) => {
+                let kept = match app.view.dialog.as_mut() {
+                    Some(Dialog::ExportDatabase(form)) => form.refused(&e),
                     _ => false,
                 };
                 if !kept {
@@ -925,8 +993,8 @@ fn draw(ctx: &egui::Context, dialog: &mut Dialog, tags: &mut Tags) -> Act {
                 None => Act::None,
             }
         }
-        // Drawn by `export` above.
-        Dialog::Export(_) => Act::None,
+        // Drawn by `export` and `export_database` above.
+        Dialog::Export(_) | Dialog::ExportDatabase(_) => Act::None,
         Dialog::Requested { name } => {
             let text = Words::from("A command asked for the “").name(*name).plain("” dialog, which this version of dbee does not have.");
             // Its one button, Close, is its cancel too: Escape presses it.
