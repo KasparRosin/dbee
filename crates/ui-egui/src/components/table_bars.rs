@@ -90,6 +90,8 @@ pub enum TableAsked {
     Value,
     /// EXPORT: the export dialog when ready, the export's cancel while it runs.
     Export,
+    /// IMPORT: the import page for the table.
+    Import,
 }
 
 /// The table bar as drawn: each part shown, the form it took for its room, and what a click
@@ -243,8 +245,14 @@ impl TableBar {
         self.show_with(ui, Cell::Off)
     }
 
-    /// [`TableBar::show`], with EXPORT as `export` says.
+    /// [`TableBar::show`], with EXPORT as `export` says; IMPORT off as a later version's.
     pub fn show_with(self, ui: &mut Ui, export_cell: Cell) -> TableShown {
+        self.show_io(ui, export_cell, None)
+    }
+
+    /// [`TableBar::show_with`], with IMPORT on or off as `import` says (`None`: off as a later
+    /// version's, its hover saying so); the caller says why it is off.
+    pub fn show_io(self, ui: &mut Ui, export_cell: Cell, import_on: Option<bool>) -> TableShown {
         let t = tokens(ui.ctx());
         let (bar, cell) = bar_ground(ui, Line::Bottom);
         let clip = ui.clip_rect().intersect(cell);
@@ -316,7 +324,10 @@ impl TableBar {
             right.set_clip_rect(clip);
             let (import, export) = if io {
                 (
-                    Some(right.add_enabled(false, import).hint_disabled(IMPORT_LATER)),
+                    Some(match import_on {
+                        Some(on) => right.add_enabled(on, import),
+                        None => right.add_enabled(false, import).hint_disabled(IMPORT_LATER),
+                    }),
                     Some(match export_cell {
                         Cell::Off => right.add_enabled(false, export),
                         Cell::Ready => right.add(export),
@@ -341,6 +352,8 @@ impl TableBar {
             asked = Some(TableAsked::Value);
         } else if clicked(&export) {
             asked = Some(TableAsked::Export);
+        } else if clicked(&import) {
+            asked = Some(TableAsked::Import);
         }
         TableShown { refresh, cancel, add, count, facts: shown_facts, import, export, value, fit, asked }
     }

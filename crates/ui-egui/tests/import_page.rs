@@ -238,3 +238,18 @@ fn the_small_window_keeps_the_read_as_row_and_the_bottom_bar_apart() {
     let ticked: Vec<String> = texts.iter().map(|(_, g)| g.text().to_owned()).filter(|t| t.contains('`')).collect();
     assert!(ticked.is_empty(), "no backticks drawn: {ticked:?}");
 }
+
+/// The table bar's IMPORT (real, unarmed) opens the import page for its table and focuses it.
+#[test]
+fn the_table_bars_import_opens_the_page() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = on_orders(db);
+    assert!(enabled(&mut ui, "table-import"), "IMPORT is on: {:?}", ui.tag("table-import"));
+    ui.click("table-import");
+    ui.frame();
+    ui.frame();
+    let tabs = import_tabs(&mut ui);
+    assert_eq!(tabs.len(), 1, "{tabs:?}");
+    assert_eq!(tabs[0]["title"], json!("Import into orders"));
+    assert_eq!(ui.document()["active"], tabs[0]["id"], "the page is the active tab");
+}
