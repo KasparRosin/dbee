@@ -20,7 +20,9 @@
 //!
 //! The MySQL protocol starts TLS after a plain greeting and an SSLRequest, so for each connection
 //! ([`Bridge::start`] accepts exactly one, on `127.0.0.1` only, through `dbee_ssh::serve`: the
-//! dump tools open one connection, so a second could only be another local process's):
+//! dump tools open one connection, so a second could only be another local process's; on Linux a
+//! connection the tool does not hold is closed and leaves the accept to the tool,
+//! [`Bridge::admit_only`]):
 //!
 //! 1. the server's greeting is read (at most [`GREETING_MAX`] bytes, its length checked before
 //!    anything is allocated) and must offer `CLIENT_SSL`, else the bridge closes with
@@ -68,6 +70,8 @@ pub const GREETING_MAX: usize = 64 * 1024;
 pub const SSL_REQUEST_LEN: usize = 32;
 /// The capability flag of a server that offers TLS, and of a client that asks for it.
 const CLIENT_SSL: u32 = 0x0800;
+/// The capability flag of a client that speaks protocol 4.1, as every tool dbee runs does.
+const CLIENT_PROTOCOL_41: u32 = 0x0200;
 /// The first byte of a server's error packet.
 const ERR_PACKET: u8 = 0xFF;
 /// The handshake protocol the greeting must speak.
@@ -192,6 +196,7 @@ pub struct Bridge {
     pub addr: SocketAddr,
     task: JoinHandle<()>,
     error: Arc<Mutex<Option<BridgeError>>>,
+    gate: Arc<dbee_ssh::Gate>,
 }
 
 impl std::fmt::Debug for Bridge {
@@ -240,8 +245,22 @@ impl Bridge {
         );
         let error = Arc::new(Mutex::new(None));
         let shared = Arc::new(Shared { upstream, tls, error: Arc::clone(&error) });
-        let task = runtime.spawn(dbee_ssh::serve(listener, 1, move |tool| bridge_one(Arc::clone(&shared), tool)));
-        Ok(Bridge { addr, task, error })
+        let gate = Arc::new(dbee_ssh::Gate::default());
+        let task = runtime.spawn(dbee_ssh::serve(listener, 1, Arc::clone(&gate), move |tool| bridge_one(Arc::clone(&shared), tool)));
+        Ok(Bridge { addr, task, error, gate })
+    }
+
+    /// Serves only a connection held by process `pid`, the tool started for this bridge
+    /// (`dbee_ssh::Gate`: checked on Linux). Until it is called a connection waits a few seconds
+    /// for it, then is closed without a byte read or sent.
+    pub fn admit_only(&self, pid: u32) {
+        self.gate.admit_only(pid);
+    }
+
+    /// Serves any local process: for a program dbee did not start itself
+    /// (`dbee_ssh::Gate::admit_any_process`).
+    pub fn admit_any_process(&self) {
+        self.gate.admit_any_process();
     }
 
     /// The port the tool's `--port` names.
@@ -329,6 +348,19 @@ async fn tls_relay(tls: &Tls, tool: TcpStream, mut server: tokio_rustls::client:
         Ok(Err(e)) => return Err(BridgeError::ToolTls(tls_text(&e))),
         Ok(Ok(tool)) => tool,
     };
+    // After TLS the tool speaks first (its login). A tool that checks the certificate only after
+    // the handshake (MariaDB's GnuTLS client) and refuses it closes here, or sends an alert.
+    let mut first = [0u8; 4096];
+    let n = match tokio::time::timeout(HANDSHAKE_LIMIT, tool.read(&mut first)).await {
+        Err(_) => return Err(BridgeError::Timeout),
+        Ok(Ok(0)) => return Err(BridgeError::ToolTls(
+            "the export tool closed its connection right after TLS, before it logged in, as a tool that does not trust the bridge's certificate does"
+                .into(),
+        )),
+        Ok(Err(e)) => return Err(BridgeError::ToolTls(e.to_string())),
+        Ok(Ok(n)) => n,
+    };
+    server.write_all(first.get(..n).unwrap_or_default()).await.map_err(|e| BridgeError::Connect(format!("the server closed the connection: {e}")))?;
     if let Err(e) = tokio::io::copy_bidirectional(&mut tool, &mut server).await {
         log::debug!("dump: the bridge's TLS connection ended: {e}");
     }
@@ -356,7 +388,16 @@ async fn read_ssl_request(tool: &mut TcpStream) -> Result<[u8; 4 + SSL_REQUEST_L
 pub fn is_ssl_request(packet: &[u8]) -> bool {
     let Some(header) = packet.get(..4) else { return false };
     let Some(&[a, b, c, d]) = packet.get(4..8) else { return false };
-    packet.len() == 4 + SSL_REQUEST_LEN && payload_len(header) == SSL_REQUEST_LEN && u32::from_le_bytes([a, b, c, d]) & CLIENT_SSL != 0
+    let caps = u32::from_le_bytes([a, b, c, d]);
+    // The packet after the greeting (sequence 1), protocol 4.1, and a filler of zeros: its last
+    // 4 bytes are MariaDB's extended capabilities.
+    let filler_zero = packet.get(13..32).is_some_and(|f| f.iter().all(|b| *b == 0));
+    packet.len() == 4 + SSL_REQUEST_LEN
+        && payload_len(header) == SSL_REQUEST_LEN
+        && header.get(3) == Some(&1)
+        && caps & CLIENT_SSL != 0
+        && caps & CLIENT_PROTOCOL_41 != 0
+        && filler_zero
 }
 
 /// A MySQL packet header's payload length (3 bytes, little-endian); 0 for a short header.
@@ -553,6 +594,27 @@ mod tests {
         assert!(!is_ssl_request(&long), "a 33-byte payload");
         assert!(!is_ssl_request(&p[..20]));
         assert!(!is_ssl_request(&[]));
+    }
+
+    /// More than the length and `CLIENT_SSL`: sequence 1, protocol 4.1, the filler zero but for
+    /// MariaDB's extended capabilities in its last 4 bytes.
+    #[test]
+    fn an_ssl_request_has_its_sequence_protocol_41_and_zero_filler() {
+        let mut p = vec![32, 0, 0, 1];
+        p.extend_from_slice(&(0x0800u32 | 0x0200).to_le_bytes());
+        p.extend_from_slice(&[0; 28]);
+        let mut mariadb = p.clone();
+        mariadb[35] = 0x0f;
+        assert!(is_ssl_request(&mariadb), "MariaDB's extended capabilities");
+        let mut seq0 = p.clone();
+        seq0[3] = 0;
+        assert!(!is_ssl_request(&seq0), "sequence 0");
+        let mut old = p.clone();
+        old[5] = 0x08;
+        assert!(!is_ssl_request(&old), "no CLIENT_PROTOCOL_41");
+        let mut filler = p.clone();
+        filler[20] = b'x';
+        assert!(!is_ssl_request(&filler), "bytes in the filler");
     }
 
     proptest! {
