@@ -623,37 +623,28 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut ExportForm, pickers: &mut pic
         .text(text.clone())
         .body(|ui, buttons| {
             ui.spacing_mut().item_spacing.y = 0.0;
-            differs(ui, &form.differs, tags);
-            label(ui, "Format", |_| {});
-            let mut format = form.format;
-            let seg = Segmented::caps(&mut format, &FORMATS).show(ui);
-            tags.tag_value("dialog-format", &seg.row, form.format.id());
-            for ((f, _), r) in FORMATS.iter().zip(&seg.segments) {
-                tags.tag(&format!("dialog-format-{}", f.id()), r);
-            }
-            form.set_format(format);
-            ui.add_space(DIALOG_BODY_GAP);
-            options(ui, form, short, tags);
-            ui.add_space(DIALOG_BODY_GAP);
-            if let Target::Tables { names, ticked, .. } = &mut form.target {
-                let items: Vec<ListItem<'_>> = names.iter().map(|n| ListItem { schema: None, name: n }).collect();
-                let rows = if short { CHECK_LIST_SHORT_ROWS } else { CHECK_LIST_ROWS };
-                let list = CheckList::new("export-tables", "Tables", &items, ticked).rows(rows).show(ui);
-                check_list::tag(tags, "dialog-tables", &items, ticked, &list);
+            // In a short window one file's FILE comes first, under the text line: a cut result's
+            // text takes two lines there and would push it under the body's edge (flows §6).
+            let file_first = short && !form.several();
+            if file_first {
+                let row = file_part(ui, form, short, there, tags);
+                (entered, choose) = (row.entered, row.choose);
                 ui.add_space(DIALOG_BODY_GAP);
-            }
-            let several = form.several();
-            let (what, field_id) = if several { ("Folder", "dialog-folder") } else { ("File", "dialog-file") };
-            label(ui, what, |_| {});
-            let row = file_row(ui, &mut form.file, field_id, form.error.as_deref(), &mut form.error_seen, tags);
-            if row.changed {
-                form.typed_file();
-            }
-            entered = row.entered;
-            choose = row.choose;
-            if form.error.is_none() {
-                let note = if several { form.replace.then_some(REPLACES_FILES) } else { there.then_some(REPLACES) };
-                note_line(ui, note, short, &format!("{field_id}-note"), tags);
+                format_part(ui, form, short, tags);
+                differs_line(ui, &form.differs, tags);
+            } else {
+                differs(ui, &form.differs, tags);
+                format_part(ui, form, short, tags);
+                ui.add_space(DIALOG_BODY_GAP);
+                if let Target::Tables { names, ticked, .. } = &mut form.target {
+                    let items: Vec<ListItem<'_>> = names.iter().map(|n| ListItem { schema: None, name: n }).collect();
+                    let rows = if short { CHECK_LIST_SHORT_ROWS } else { CHECK_LIST_ROWS };
+                    let list = CheckList::new("export-tables", "Tables", &items, ticked).rows(rows).show(ui);
+                    check_list::tag(tags, "dialog-tables", &items, ticked, &list);
+                    ui.add_space(DIALOG_BODY_GAP);
+                }
+                let row = file_part(ui, form, short, there, tags);
+                (entered, choose) = (row.entered, row.choose);
             }
             buttons[0].enabled = !form.file.trim().is_empty()
                 && match &form.target {
@@ -687,6 +678,53 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut ExportForm, pickers: &mut pic
         _ if enter && live => export(form),
         _ => Act::None,
     }
+}
+
+/// FORMAT and the format's options.
+fn format_part(ui: &mut Ui, form: &mut ExportForm, short: bool, tags: &mut Tags) {
+    label(ui, "Format", |_| {});
+    let mut format = form.format;
+    let seg = Segmented::caps(&mut format, &FORMATS).show(ui);
+    tags.tag_value("dialog-format", &seg.row, form.format.id());
+    for ((f, _), r) in FORMATS.iter().zip(&seg.segments) {
+        tags.tag(&format!("dialog-format-{}", f.id()), r);
+    }
+    form.set_format(format);
+    ui.add_space(DIALOG_BODY_GAP);
+    options(ui, form, short, tags);
+}
+
+/// FILE (FOLDER) with its label, its row and the grey line under it.
+fn file_part(ui: &mut Ui, form: &mut ExportForm, short: bool, there: bool, tags: &mut Tags) -> FileRow {
+    let several = form.several();
+    let (what, field_id) = if several { ("Folder", "dialog-folder") } else { ("File", "dialog-file") };
+    label(ui, what, |_| {});
+    let row = file_row(ui, &mut form.file, field_id, form.error.as_deref(), &mut form.error_seen, tags);
+    if row.changed {
+        form.typed_file();
+    }
+    if form.error.is_none() {
+        let note = if several { form.replace.then_some(REPLACES_FILES) } else { there.then_some(REPLACES) };
+        note_line(ui, note, short, &format!("{field_id}-note"), tags);
+    }
+    row
+}
+
+/// The `differs` list folded into one line, for a short window: its heading and first item, `and
+/// 2 more`, cut with `…`; the whole list on hover. After the body's gap; nothing without items.
+fn differs_line(ui: &mut Ui, items: &[(String, String)], tags: &mut Tags) {
+    let Some((_, first)) = items.first() else { return };
+    ui.add_space(DIALOG_BODY_GAP);
+    let t = theme::tokens(ui.ctx());
+    let more = match items.len() {
+        1 => String::new(),
+        n => format!(" and {} more", n - 1),
+    };
+    let line = format!("{} {first}{more}.", DIFFERS.trim_end_matches(':'));
+    let whole: Vec<String> = std::iter::once(DIFFERS.to_owned()).chain(items.iter().map(|(_, m)| format!("·  {m}"))).collect();
+    let r = ui.add(egui::Label::new(Text::Small.rich(line).color(t.text_muted)).truncate()).hint(whole.join("\n"));
+    let value: Vec<Json> = items.iter().map(|(code, message)| json!({ "code": code, "message": message })).collect();
+    tags.tag_value("dialog-differs", &r, Json::Array(value));
 }
 
 /// What FILE's row saw this frame.

@@ -873,6 +873,42 @@ fn export_waits_for_the_query_to_finish() {
     ui.execute("query.cancel", json!({}));
 }
 
+/// At 640 × 420 FILE shows whole when the query export dialog opens, whatever its text says: a
+/// cut result's two-line text, and the `differs` list (folded to one line there, the whole on
+/// hover), never push it under the body's edge.
+#[test]
+fn a_cut_results_dialog_shows_file_in_the_small_window() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = Ui::connected_in(db, egui::vec2(640.0, 420.0));
+    ui.execute("tab.newQuery", json!({ "text": "select id from shop.orders order by id limit 3" }));
+    ui.execute("query.run", json!({}));
+    ui.until("the result", |ui| {
+        ui.document()["query"]["running"].is_null() && ui.document()["query"]["results"].as_array().is_some_and(|r| !r.is_empty())
+    });
+    let item = |code: &str, message: &str| json!({ "code": code, "message": message });
+    let differs = json!([
+        item("transactionOpen", "the changes not yet committed in this tab"),
+        item("temporaryTable", "the temporary table tmp_totals"),
+        item("sessionSettingsUnknown", "some of this tab's settings (dbee couldn't read them all)"),
+    ]);
+    let mut cases = vec![("rerun with 3 differs".to_owned(), json!({ "complete": false, "rerun": true, "differs": differs }))];
+    for code in ["changesData", "locksRows", "databaseUnknown", "settingsUnreadable", "userVariableUnreadable"] {
+        let why = json!({ "code": code, "message": "dbee can't copy @since from this tab" });
+        cases.push((code.to_owned(), json!({ "complete": false, "rerun": false, "why": why })));
+    }
+    for (case, data) in cases {
+        ui.execute("test.fakeTransfer", json!({ "dialogs": { "queryExport": data } }));
+        ui.execute("query.export", json!({ "dialog": true }));
+        ui.until("the query export dialog", |ui| ui.tag("dialog-file").is_some());
+        ui.frame();
+        let (file, ok) = (rect(&mut ui, "dialog-file"), rect(&mut ui, "dialog-ok"));
+        assert!(file.height() >= 27.0, "{case}: FILE whole, not {:.1} px of it: {file:?}", file.height());
+        assert!(file.bottom() <= ok.top() - 20.0, "{case}: FILE above the buttons' gap: {file:?}, {ok:?}");
+        ui.key("Escape");
+        ui.frame();
+    }
+}
+
 #[test]
 fn the_options_row_keeps_its_height_across_formats() {
     let db = dbee_testkit::require_testdb!();
