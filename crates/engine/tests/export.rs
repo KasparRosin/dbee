@@ -291,7 +291,11 @@ fn export_to_an_unwritable_folder_is_a_file_error() {
     assert_eq!(keys(&e.data()), ["os", "path"]);
     assert_eq!(e.data()["path"], json!(path));
     assert!(!e.to_string().contains('\n'), "{e}");
-    assert_eq!(e.to_string(), format!("dbee can't write {}: its folder is not there.", path.display()), "plain words");
+    let said = match std::env::var_os("HOME").and_then(|h| path.strip_prefix(h).ok().map(Path::to_path_buf)) {
+        Some(rest) => format!("~/{}", rest.display()),
+        None => path.display().to_string(),
+    };
+    assert_eq!(e.to_string(), format!("dbee can't write {said}: its folder is not there."), "plain words, the home as ~");
     assert_eq!(s.inspect()["transfers"], json!([]));
     // A folder where a file goes is not replaced, even with force.
     std::fs::create_dir(folder.0.join("dir.csv")).unwrap();

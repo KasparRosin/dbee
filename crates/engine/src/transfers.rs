@@ -501,7 +501,8 @@ pub(crate) fn cancelled() -> EngineError {
 /// the message says it in plain words ([`plain_reason`]).
 pub(crate) fn file_failed(path: &std::path::Path, os: impl Into<String>) -> EngineError {
     let os = os.into();
-    let message = format!("dbee can't write {}: {}.", path.display(), plain_reason(&os));
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let message = format!("dbee can't write {}: {}.", as_said(path, home.as_deref()), plain_reason(&os));
     TransferError::File { path: path.to_owned(), os }.into_error(message)
 }
 
@@ -541,6 +542,15 @@ pub(crate) fn blocking<T: Send + 'static>(
 ) -> impl std::future::Future<Output = Result<T, EngineError>> + Send {
     let thread = tokio::task::spawn_blocking(f);
     async move { thread.await.map_err(|e| EngineError::Internal { id: "export".into(), msg: e.to_string() }) }
+}
+
+/// `path` as a message says it: inside the home folder `home`, from `~`.
+pub(crate) fn as_said(path: &std::path::Path, home: Option<&std::path::Path>) -> String {
+    match home.filter(|h| !h.as_os_str().is_empty()).and_then(|h| path.strip_prefix(h).ok()) {
+        Some(rest) if rest.as_os_str().is_empty() => "~".to_owned(),
+        Some(rest) => format!("~/{}", rest.display()),
+        None => path.display().to_string(),
+    }
 }
 
 /// What the system said about a file, in plain words. A system error is named by its kind (Rust

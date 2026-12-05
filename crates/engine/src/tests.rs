@@ -1066,6 +1066,18 @@ fn a_file_that_cannot_be_written_is_said_in_plain_words() {
     // A reason of dbee's own stays as it is.
     let e = crate::transfers::file_failed(path, "it is not a folder");
     assert_eq!(e.to_string(), "dbee can't write /home/someone/ro/x.csv: it is not a folder.");
+    // Inside the home folder the words say `~`; the data keeps the whole path.
+    use crate::transfers::as_said;
+    let home = std::path::Path::new("/home/someone");
+    assert_eq!(as_said(path, Some(home)), "~/ro/x.csv");
+    assert_eq!(as_said(home, Some(home)), "~");
+    assert_eq!(as_said(std::path::Path::new("/home/someone2/x.csv"), Some(home)), "/home/someone2/x.csv");
+    assert_eq!(as_said(path, None), "/home/someone/ro/x.csv");
+    if let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from).filter(|h| h.is_absolute()) {
+        let e = crate::transfers::file_failed(&home.join("ro/x.csv"), "it is not a folder");
+        assert_eq!(e.to_string(), "dbee can't write ~/ro/x.csv: it is not a folder.");
+        assert_eq!(e.data()["path"], json!(home.join("ro/x.csv")));
+    }
 }
 
 /// A file name over 255 bytes is refused as too long, also in an isolated run, whose folder
