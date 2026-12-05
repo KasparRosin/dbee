@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use common::*;
 use dbee_testkit::{TestDb, unique};
+use dbee_ui_egui::tree::thousands;
 use egui::{Event, Modifiers, PointerButton, Pos2};
 use egui_kittest::Harness;
 use serde_json::{Value as Json, json};
@@ -1713,19 +1714,6 @@ fn column_lines_are_one_pixel_wide() {
     ui.hover(egui::pos2(head.right(), cell.center().y));
     ui.frame();
     assert_eq!(ui.harness.output().platform_output.cursor_icon, egui::CursorIcon::ResizeColumn, "the boundary resizes the column");
-}
-
-/// `n` with a comma between thousands, as the app writes counts.
-fn thousands(n: u64) -> String {
-    let digits = n.to_string();
-    let mut out = String::new();
-    for (i, c) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(c);
-    }
-    out
 }
 
 /// The tab's page has loaded, with rows.

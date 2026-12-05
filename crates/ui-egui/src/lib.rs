@@ -6,6 +6,7 @@
 pub mod app;
 pub mod automation;
 pub mod browser;
+pub mod close_prompt;
 pub mod components;
 pub mod conn_form;
 pub mod connections;
@@ -18,6 +19,7 @@ pub mod export_dialog;
 pub mod filter_bar;
 pub mod grid;
 pub mod menu;
+pub mod output_dialog;
 pub mod paging;
 pub mod picker;
 pub mod query_tab;

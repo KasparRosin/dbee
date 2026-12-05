@@ -105,6 +105,9 @@ const SQL_EACH: &str = "Each file's INSERTs name its own table.";
 /// What it says when FILE is not a whole path.
 pub(crate) const NOT_WHOLE: &str = "Give the file's whole path, from the top folder.";
 
+/// The key of the folder FOLDER starts in, in `exportTables`' data.
+const TABLES_FOLDER: &str = "suggestedFolder";
+
 /// What the dialog exports: a table (`table.export`'s `export`), a query tab's result
 /// (`query.export`'s `queryExport`), or a schema's tables, one file each into a folder
 /// (`schema.exportTables`' `exportTables`).
@@ -135,23 +138,14 @@ pub(crate) struct ExportForm {
     delimiter: String,
     header: bool,
     sql_table: String,
-    /// FILE (FOLDER for several tables) as shown and typed (`~` for the home).
-    file: String,
-    /// An extension of another format was typed: FORMAT no longer changes it.
-    typed: bool,
-    error: Option<String>,
-    /// The error last scrolled into view: a new one is, once (the body may scroll).
-    error_seen: Option<String>,
-    /// FILE as last looked at, and whether a file is there.
-    checked: Option<(String, bool)>,
-    /// The ticket of CHOOSE's picker while it is open.
-    ticket: Option<u64>,
-    /// The only folders an isolated run may write in (`Session::allowed_dirs`): the dialog asks
-    /// the file system about no path outside them. `None`: no limit.
-    allowed: Option<Vec<PathBuf>>,
+    /// FILE (FOLDER for several tables); `typed`: an extension of another format was typed, so
+    /// FORMAT no longer changes it.
+    file: FileField,
     /// The engine said some of the files in FOLDER are there (`overwriteFiles`): the next EXPORT
     /// replaces them.
     replace: bool,
+    /// Frames drawn since it opened, up to 2: the first frames put the keyboard on FORMAT.
+    opening: u8,
 }
 
 /// What the dialog asked for this frame.
@@ -168,52 +162,46 @@ impl ExportForm {
     pub(crate) fn new(data: &Json, on_tab: bool) -> ExportForm {
         let text = |key: &str| data[key].as_str().unwrap_or_default().to_owned();
         let (schema, table) = (text("schema"), text("table"));
-        let options = &data["options"];
-        let format = options["format"].as_str().and_then(Format::from_id).unwrap_or(Format::Csv);
-        let delimiter = options["delimiter"].as_str().filter(|d| DELIMITERS.iter().any(|(c, ..)| c == d)).unwrap_or(",").to_owned();
-        let header = options["header"].as_bool().unwrap_or(true);
-        let folder = data["folder"].as_str().map(PathBuf::from).or_else(default_folder).unwrap_or_default();
-        let name = data["suggested"]
-            .as_str()
-            .filter(|s| !s.is_empty() && !s.contains(['/', '\\']))
-            .map_or_else(|| format!("{}.{}", qualified(&schema, &table), format.id()), str::to_owned);
-        let file = tilde(&folder.join(name).display().to_string());
+        let options = Options::from(&data["options"]);
+        let name = suggested(data, || format!("{}.{}", qualified(&schema, &table), options.format.id()));
         // `staged` is the tab's count of staged edits, 0 for none.
         let staged = data["staged"].as_u64().unwrap_or(0);
         let scope = scope(&qualified(&schema, &table), on_tab, data["filtered"] == true, data["total"].as_u64(), staged);
+        ExportForm::of(data["connection"].clone(), Target::Table { schema, table: table.clone(), tab: on_tab }, scope, options)
+            .with(table, start_folder(data, "folder").join(name))
+    }
+
+    /// The form's common start: the options as the engine kept them, nothing typed yet.
+    fn of(connection: Json, target: Target, scope: Words, options: Options) -> ExportForm {
         ExportForm {
-            connection: data["connection"].clone(),
-            sql_table: table.clone(),
-            target: Target::Table { schema, table, tab: on_tab },
+            connection,
+            target,
             scope,
             differs: Vec::new(),
-            format,
-            delimiter,
-            header,
-            file,
-            typed: false,
-            error: None,
-            error_seen: None,
-            checked: None,
-            ticket: None,
-            allowed: None,
+            format: options.format,
+            delimiter: options.delimiter,
+            header: options.header,
+            sql_table: String::new(),
+            file: FileField::default(),
             replace: false,
+            opening: 0,
         }
+    }
+
+    /// TABLE NAME `sql_table` and FILE `file`.
+    fn with(mut self, sql_table: String, file: PathBuf) -> ExportForm {
+        self.sql_table = sql_table;
+        self.file = FileField::new(tilde(&file.display().to_string()));
+        self
     }
 
     /// The form for `query.export`'s dialog data `data` (`queryExport`): the result's name as its
     /// result tab's title reads (`title`), the query tab's title (`tab_title`, TABLE NAME's start:
     /// `Query 1` → `query_1`) and the rows the server sent (`seen`, for a cut result).
     pub(crate) fn query(data: &Json, title: &str, tab_title: &str, seen: Option<u64>) -> ExportForm {
-        let options = &data["options"];
-        let format = options["format"].as_str().and_then(Format::from_id).unwrap_or(Format::Csv);
-        let delimiter = options["delimiter"].as_str().filter(|d| DELIMITERS.iter().any(|(c, ..)| c == d)).unwrap_or(",").to_owned();
+        let options = Options::from(&data["options"]);
         let sql_table = sql_name(tab_title);
-        let folder = data["folder"].as_str().map(PathBuf::from).or_else(default_folder).unwrap_or_default();
-        let name = data["suggested"]
-            .as_str()
-            .filter(|s| !s.is_empty() && !s.contains(['/', '\\']))
-            .map_or_else(|| format!("{sql_table}.{}", format.id()), str::to_owned);
+        let name = suggested(data, || format!("{sql_table}.{}", options.format.id()));
         let shown = data["shown"].as_u64().unwrap_or(0);
         let complete = data["complete"] != false;
         let rerun = data["rerun"] == true;
@@ -227,28 +215,12 @@ impl ExportForm {
         } else {
             data["differs"].as_array().map(|items| items.iter().map(Differ::of).collect()).unwrap_or_default()
         };
-        ExportForm {
-            connection: Json::Null,
-            target: Target::Query {
-                tab: data["tab"].as_u64().unwrap_or(0),
-                result: data["result"].as_u64().unwrap_or(0),
-                shown: !complete && !rerun,
-            },
-            scope: query_scope(title, shown, complete, rerun, seen, why),
-            differs,
-            format,
-            delimiter,
-            header: options["header"].as_bool().unwrap_or(true),
-            sql_table,
-            file: tilde(&folder.join(name).display().to_string()),
-            typed: false,
-            error: None,
-            error_seen: None,
-            checked: None,
-            ticket: None,
-            allowed: None,
-            replace: false,
-        }
+        let target =
+            Target::Query { tab: data["tab"].as_u64().unwrap_or(0), result: data["result"].as_u64().unwrap_or(0), shown: !complete && !rerun };
+        let mut form = ExportForm::of(Json::Null, target, query_scope(title, shown, complete, rerun, seen, why), options)
+            .with(sql_table, start_folder(data, "folder").join(name));
+        form.differs = differs;
+        form
     }
 
     /// The form for `schema.exportTables`' dialog data `data` (`exportTables`): every
@@ -258,29 +230,10 @@ impl ExportForm {
         let schema = data["schema"].as_str().unwrap_or_default().to_owned();
         let names: Vec<String> =
             data["tables"].as_array().map(|t| t.iter().filter_map(|t| t["name"].as_str().map(str::to_owned)).collect()).unwrap_or_default();
-        let options = &data["options"];
-        let format = options["format"].as_str().and_then(Format::from_id).unwrap_or(Format::Csv);
-        let delimiter = options["delimiter"].as_str().filter(|d| DELIMITERS.iter().any(|(c, ..)| c == d)).unwrap_or(",").to_owned();
-        let base = data["suggestedFolder"].as_str().map(PathBuf::from).or_else(default_folder).unwrap_or_default();
-        let folder = data["suggested"].as_str().filter(|s| !s.is_empty() && !s.contains(['/', '\\'])).unwrap_or(&schema).to_owned();
-        ExportForm {
-            connection: data["connection"].clone(),
-            scope: Words::from("One file per table from ").name(schema.as_str()).plain(", into a folder."),
-            target: Target::Tables { schema, ticked: vec![true; names.len()], names },
-            differs: Vec::new(),
-            format,
-            delimiter,
-            header: options["header"].as_bool().unwrap_or(true),
-            sql_table: String::new(),
-            file: tilde(&base.join(folder).display().to_string()),
-            typed: false,
-            error: None,
-            error_seen: None,
-            checked: None,
-            ticket: None,
-            allowed: None,
-            replace: false,
-        }
+        let folder = start_folder(data, TABLES_FOLDER).join(suggested(data, || schema.clone()));
+        let scope = Words::from("One file per table from ").name(schema.as_str()).plain(", into a folder.");
+        let target = Target::Tables { schema, ticked: vec![true; names.len()], names };
+        ExportForm::of(data["connection"].clone(), target, scope, Options::from(&data["options"])).with(String::new(), folder)
     }
 
     /// Several tables into a folder.
@@ -291,17 +244,8 @@ impl ExportForm {
     /// The form, asking the file system only about paths inside `allowed` (an isolated run's
     /// folders); outside them FILE's checks are left to the engine, which refuses the path.
     pub(crate) fn within(mut self, allowed: Option<Vec<PathBuf>>) -> ExportForm {
-        self.allowed = allowed;
+        self.file.allowed = allowed;
         self
-    }
-
-    /// Whether the dialog may ask the file system about `path`: always without a limit, else only
-    /// inside one of the allowed folders (a path with `..` never counts as inside).
-    fn may_look(&self, path: &Path) -> bool {
-        match &self.allowed {
-            None => true,
-            Some(dirs) => !path.components().any(|c| matches!(c, std::path::Component::ParentDir)) && dirs.iter().any(|d| path.starts_with(d)),
-        }
     }
 
     /// The name `ui.inspect` reports for the dialog.
@@ -328,52 +272,27 @@ impl ExportForm {
             return;
         }
         let old = format!(".{}", self.format.id());
-        if !self.typed
-            && let Some(stem) = self.file.strip_suffix(&old)
+        if !self.file.typed
+            && let Some(stem) = self.file.text.strip_suffix(&old)
         {
-            self.file = format!("{stem}.{}", format.id());
+            self.file.text = format!("{stem}.{}", format.id());
         }
         self.format = format;
     }
 
     /// FILE was typed: an extension of no format, or of another than FORMAT's, is the user's.
     fn typed_file(&mut self) {
-        let ext = Path::new(&self.file).extension().and_then(|e| e.to_str()).unwrap_or_default().to_owned();
-        self.typed = ext != self.format.id();
-        self.error = None;
+        let ext = Path::new(&self.file.text).extension().and_then(|e| e.to_str()).unwrap_or_default().to_owned();
+        self.file.typed = ext != self.format.id();
+        self.file.error = None;
         self.replace = false;
-    }
-
-    /// FILE as a path: `~` the home.
-    fn path(&self) -> PathBuf {
-        untilde(self.file.trim())
-    }
-
-    /// Whether a file is at FILE now (asked once per text typed).
-    fn there(&mut self) -> bool {
-        let text = self.file.trim().to_owned();
-        match &self.checked {
-            Some((t, there)) if *t == text => *there,
-            _ => {
-                let path = self.path();
-                let there = !text.is_empty() && self.may_look(&path) && path.is_file();
-                self.checked = Some((text, there));
-                there
-            }
-        }
     }
 
     /// The params EXPORT runs `table.export` with, or why it cannot run yet (said under FILE).
     fn params(&mut self) -> Result<Json, &'static str> {
-        let path = self.path();
-        if !path.is_absolute() {
-            return Err(NOT_WHOLE);
-        }
-        if self.may_look(&path) && !path.parent().is_some_and(Path::is_dir) {
-            return Err(NO_FOLDER);
-        }
+        let path = self.file.whole()?;
         let several = self.several();
-        let force = if several { self.replace } else { self.there() };
+        let force = if several { self.replace } else { self.file.there() };
         let mut params = json!({ "format": self.format.id(), "force": force });
         params[if several { "folder" } else { "path" }] = json!(path);
         match &self.target {
@@ -415,27 +334,18 @@ impl ExportForm {
     /// dialog's (`false`).
     pub(crate) fn refused(&mut self, e: &EngineError) -> bool {
         match e {
-            EngineError::Needs { need: Need::Confirm { what }, .. } if what == "overwriteFile" => {
-                self.checked = Some((self.file.trim().to_owned(), true));
-                true
-            }
             EngineError::Needs { need: Need::Confirm { what }, .. } if what == "overwriteFiles" => {
                 self.replace = true;
                 true
             }
-            EngineError::Db { code: "config" | "file", .. } | EngineError::BadParams { .. } => {
-                self.error = Some(crate::app::notice_text(e));
-                self.error_seen = None;
-                true
-            }
-            _ => false,
+            _ => self.file.refused(e),
         }
     }
 
     /// What CHOOSE's picker asks for: FILE's folder and name, this format's files first; for
     /// several tables a folder, starting in FOLDER's parent.
     fn ask(&self) -> Ask {
-        let path = self.path();
+        let path = self.file.path();
         if self.several() {
             return Ask { title: "Export into", wanted: Wanted::Folder, dir: path.parent().map(Path::to_path_buf), filters: Vec::new() };
         }
@@ -597,19 +507,11 @@ const DIFFERS: &str = "Runs again in a fresh session, without:";
 
 /// Draws the dialog for `form` and acts on it; `pickers` is the window's picker.
 pub(crate) fn draw(ctx: &egui::Context, form: &mut ExportForm, pickers: &mut picker::Pickers, tags: &mut Tags) -> Act {
-    // CHOOSE's answer, in the frame it came.
-    if let Some(answer) = form.ticket.and_then(|t| pickers.take(t)) {
-        form.ticket = None;
-        match &answer {
-            Answer::Picked(path) => {
-                form.file = tilde(&path.display().to_string());
-                form.typed_file();
-            }
-            other => form.error = picker::said(other).map(str::to_owned),
-        }
+    if form.file.picked(pickers) {
+        form.typed_file();
     }
     let short = ctx.content_rect().height() < SHORT_WINDOW;
-    let there = form.there();
+    let there = form.file.there();
     let mut choose = false;
     let mut entered = false;
     let id = egui::Id::new("dbee-dialog").with(form.name());
@@ -618,36 +520,34 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut ExportForm, pickers: &mut pic
         .text(text.clone())
         .body(|ui, buttons| {
             ui.spacing_mut().item_spacing.y = 0.0;
-            // In a short window one file's FILE comes first, under the text line: a cut result's
-            // text takes two lines there and would push it under the body's edge.
-            let file_first = short && !form.several();
-            if file_first {
+            // In a short window FILE (FOLDER) comes first, under the text line: a cut result's
+            // text takes two lines there, and several tables' list, and either would push it
+            // under the body's edge.
+            if short {
                 let row = file_part(ui, form, short, there, tags);
                 (entered, choose) = (row.entered, row.choose);
                 ui.add_space(DIALOG_BODY_GAP);
                 format_part(ui, form, short, tags);
                 differs_line(ui, &form.differs, tags);
+                tables_part(ui, form, short, tags);
             } else {
                 differs(ui, &form.differs, tags);
                 format_part(ui, form, short, tags);
                 ui.add_space(DIALOG_BODY_GAP);
-                if let Target::Tables { names, ticked, .. } = &mut form.target {
-                    let items: Vec<ListItem<'_>> = names.iter().map(|n| ListItem { schema: None, name: n }).collect();
-                    let rows = if short { CHECK_LIST_SHORT_ROWS } else { CHECK_LIST_ROWS };
-                    let list = CheckList::new("export-tables", "Tables", &items, ticked).rows(rows).show(ui);
-                    check_list::tag(tags, "dialog-tables", &items, ticked, &list);
+                if tables_part(ui, form, short, tags) {
                     ui.add_space(DIALOG_BODY_GAP);
                 }
                 let row = file_part(ui, form, short, there, tags);
                 (entered, choose) = (row.entered, row.choose);
             }
-            buttons[0].enabled = !form.file.trim().is_empty()
+            buttons[0].enabled = !form.file.text.trim().is_empty()
                 && match &form.target {
                     Target::Tables { ticked, .. } => ticked.contains(&true),
                     _ => form.format != Format::Sql || !form.sql_table.trim().is_empty(),
                 };
         })
         .buttons([Button::primary("Export", "dialog-ok"), Button::outline("Cancel", "dialog-cancel")])
+        .enter_presses_main()
         .show(ctx);
     if let Some(r) = &shown.text {
         tags.tag_value_as("dialog-text", r, text.to_string(), true);
@@ -658,14 +558,10 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut ExportForm, pickers: &mut pic
         tags.tag_value_as(button.tag, &r, button.label, button.enabled);
     }
     let live = shown.buttons.first().is_some_and(|(b, _)| b.enabled);
-    // Enter from anywhere but a focused button (which Enter presses itself): FILE's own Enter, or
-    // none focused.
-    let enter = entered || (ctx.memory(|m| m.focused().is_none()) && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Enter)));
+    let enter = entered || shown.entered;
     if choose {
-        match picker::open(pickers, form.ask(), ctx) {
-            Ok(ticket) => form.ticket = Some(ticket),
-            Err(words) => form.error = Some(words),
-        }
+        let ask = form.ask();
+        form.file.choose(pickers, ask, ctx);
     }
     match shown.pressed {
         Some(1) => Act::Cancel,
@@ -675,12 +571,33 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut ExportForm, pickers: &mut pic
     }
 }
 
+/// Several tables' TABLES list; `false` (nothing drawn) for one file.
+fn tables_part(ui: &mut Ui, form: &mut ExportForm, short: bool, tags: &mut Tags) -> bool {
+    let Target::Tables { names, ticked, .. } = &mut form.target else { return false };
+    if short {
+        ui.add_space(DIALOG_BODY_GAP);
+    }
+    let items: Vec<ListItem<'_>> = names.iter().map(|n| ListItem { schema: None, name: n }).collect();
+    let rows = if short { CHECK_LIST_SHORT_ROWS } else { CHECK_LIST_ROWS };
+    let list = CheckList::new("export-tables", "Tables", &items, ticked).rows(rows).show(ui);
+    check_list::tag(tags, "dialog-tables", &items, ticked, &list);
+    true
+}
+
 /// FORMAT and the format's options.
 fn format_part(ui: &mut Ui, form: &mut ExportForm, short: bool, tags: &mut Tags) {
     label(ui, "Format", |_| {});
     let mut format = form.format;
     let seg = Segmented::caps(&mut format, &FORMATS).show(ui);
     tags.tag_value("dialog-format", &seg.row, form.format.id());
+    // The keyboard starts on the chosen format; asked again in the frame after the one that
+    // opened the dialog, whose click may take it away.
+    if form.opening < 2 {
+        form.opening += 1;
+        if let Some(r) = FORMATS.iter().position(|(f, _)| *f == form.format).and_then(|i| seg.segments.get(i)) {
+            r.request_focus();
+        }
+    }
     for ((f, _), r) in FORMATS.iter().zip(&seg.segments) {
         tags.tag(&format!("dialog-format-{}", f.id()), r);
     }
@@ -694,11 +611,11 @@ fn file_part(ui: &mut Ui, form: &mut ExportForm, short: bool, there: bool, tags:
     let several = form.several();
     let (what, field_id) = if several { ("Folder", "dialog-folder") } else { ("File", "dialog-file") };
     label(ui, what, |_| {});
-    let row = file_row(ui, &mut form.file, field_id, form.error.as_deref(), &mut form.error_seen, tags);
+    let row = form.file.row(ui, field_id, tags);
     if row.changed {
         form.typed_file();
     }
-    if form.error.is_none() {
+    if form.file.error.is_none() {
         let note = if several { form.replace.then_some(REPLACES_FILES) } else { there.then_some(REPLACES) };
         note_line(ui, note, short, &format!("{field_id}-note"), tags);
     }
@@ -725,6 +642,167 @@ fn differs_line(ui: &mut Ui, items: &[Differ], tags: &mut Tags) {
 /// What `dialog-differs` reports: the items as the engine sent them.
 fn differs_value(items: &[Differ]) -> Json {
     Json::Array(items.iter().map(|d| d.item.clone()).collect())
+}
+
+/// The FILE field of a dialog that names a file (or a folder) on this machine: the text as shown
+/// and typed (`~` for the home), the error said under it, whether a file is there, and CHOOSE's
+/// picker while it is open. It asks the file system only about paths inside `allowed` (an
+/// isolated run's folders); outside them the engine's refusal says what is wrong.
+#[derive(Debug, Default)]
+pub(crate) struct FileField {
+    pub(crate) text: String,
+    /// The user typed or picked the name, so the dialog no longer names the file itself (what
+    /// counts is the form's: an export of one file counts only an extension of another format).
+    pub(crate) typed: bool,
+    pub(crate) error: Option<String>,
+    /// The error last scrolled into view: a new one is, once (the body may scroll).
+    error_seen: Option<String>,
+    /// FILE as last looked at, and whether a file is there.
+    checked: Option<(String, bool)>,
+    /// The ticket of CHOOSE's picker while it is open.
+    ticket: Option<u64>,
+    /// The only folders an isolated run may write in (`Session::allowed_dirs`). `None`: no limit.
+    allowed: Option<Vec<PathBuf>>,
+}
+
+impl FileField {
+    pub(crate) fn new(text: String) -> FileField {
+        FileField { text, ..FileField::default() }
+    }
+
+    /// The field, asking the file system only about paths inside `allowed`.
+    pub(crate) fn within(mut self, allowed: Option<Vec<PathBuf>>) -> FileField {
+        self.allowed = allowed;
+        self
+    }
+
+    /// FILE as a path: `~` the home.
+    pub(crate) fn path(&self) -> PathBuf {
+        untilde(self.text.trim())
+    }
+
+    /// Whether the dialog may ask the file system about `path`: always without a limit, else only
+    /// inside one of the allowed folders (a path with `..` never counts as inside).
+    fn may_look(&self, path: &Path) -> bool {
+        match &self.allowed {
+            None => true,
+            Some(dirs) => !path.components().any(|c| matches!(c, std::path::Component::ParentDir)) && dirs.iter().any(|d| path.starts_with(d)),
+        }
+    }
+
+    /// Whether a file is at FILE now (asked once per text typed).
+    pub(crate) fn there(&mut self) -> bool {
+        let text = self.text.trim().to_owned();
+        match &self.checked {
+            Some((t, there)) if *t == text => *there,
+            _ => {
+                let path = self.path();
+                let there = !text.is_empty() && self.may_look(&path) && path.is_file();
+                self.checked = Some((text, there));
+                there
+            }
+        }
+    }
+
+    /// FILE changed under the dialog (it named the file anew): ask the file system again.
+    pub(crate) fn forget(&mut self) {
+        self.checked = None;
+    }
+
+    /// FILE as a whole path whose folder is there (looked at only where the dialog may look),
+    /// or why not.
+    pub(crate) fn whole(&self) -> Result<PathBuf, &'static str> {
+        let path = self.path();
+        if !path.is_absolute() {
+            return Err(NOT_WHOLE);
+        }
+        if self.may_look(&path) && !path.parent().is_some_and(Path::is_dir) {
+            return Err(NO_FOLDER);
+        }
+        Ok(path)
+    }
+
+    /// Says `why` under FILE, scrolled into view even when the words are the same as before (the
+    /// user may have scrolled away since).
+    pub(crate) fn say(&mut self, why: String) {
+        self.error = Some(why);
+        self.error_seen = None;
+    }
+
+    /// The command was refused at once with `e`: a file found there meanwhile (`overwriteFile`)
+    /// shows its note; an error about the path (`config`, `file`, bad params) shows under FILE.
+    /// `false`: not FILE's.
+    pub(crate) fn refused(&mut self, e: &EngineError) -> bool {
+        match e {
+            EngineError::Needs { need: Need::Confirm { what }, .. } if what == "overwriteFile" => {
+                self.checked = Some((self.text.trim().to_owned(), true));
+                true
+            }
+            EngineError::Db { code: "config" | "file", .. } | EngineError::BadParams { .. } => {
+                self.say(crate::app::notice_text(e));
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// CHOOSE's answer, in the frame it came: `true` when a path was picked (now in FILE).
+    pub(crate) fn picked(&mut self, pickers: &mut picker::Pickers) -> bool {
+        let Some(answer) = self.ticket.and_then(|t| pickers.take(t)) else { return false };
+        self.ticket = None;
+        match &answer {
+            Answer::Picked(path) => {
+                self.text = tilde(&path.display().to_string());
+                self.error = None;
+                true
+            }
+            other => {
+                self.error = picker::said(other).map(str::to_owned);
+                false
+            }
+        }
+    }
+
+    /// CHOOSE was clicked: open the picker on `ask`, or say why it did not open.
+    pub(crate) fn choose(&mut self, pickers: &mut picker::Pickers, ask: Ask, ctx: &egui::Context) {
+        match picker::open(pickers, ask, ctx) {
+            Ok(ticket) => self.ticket = Some(ticket),
+            Err(words) => self.error = Some(words),
+        }
+    }
+
+    /// FILE's row, tagged `field_id` ([`file_row`]).
+    pub(crate) fn row(&mut self, ui: &mut Ui, field_id: &str, tags: &mut Tags) -> FileRow {
+        file_row(ui, &mut self.text, field_id, self.error.as_deref(), &mut self.error_seen, tags)
+    }
+}
+
+/// The options every export dialog's data carries (`options`): FORMAT's id, the delimiter and
+/// the header row, each as the engine last kept them, else the defaults.
+struct Options {
+    format: Format,
+    delimiter: String,
+    header: bool,
+}
+
+impl Options {
+    fn from(options: &Json) -> Options {
+        Options {
+            format: options["format"].as_str().and_then(Format::from_id).unwrap_or(Format::Csv),
+            delimiter: options["delimiter"].as_str().filter(|d| DELIMITERS.iter().any(|(c, ..)| c == d)).unwrap_or(",").to_owned(),
+            header: options["header"].as_bool().unwrap_or(true),
+        }
+    }
+}
+
+/// The engine's suggested name in `data` (`suggested`) when it is a bare name, else `fallback`.
+fn suggested(data: &Json, fallback: impl FnOnce() -> String) -> String {
+    data["suggested"].as_str().filter(|s| !s.is_empty() && !s.contains(['/', '\\'])).map_or_else(fallback, str::to_owned)
+}
+
+/// The folder FILE starts in: the engine's `key` (the last export folder), else the default.
+fn start_folder(data: &Json, key: &str) -> PathBuf {
+    data[key].as_str().map(PathBuf::from).or_else(default_folder).unwrap_or_default()
 }
 
 /// What FILE's row saw this frame.
@@ -804,8 +882,7 @@ fn export(form: &mut ExportForm) -> Act {
     match form.params() {
         Ok(params) => Act::Export(form.command(), params),
         Err(why) => {
-            form.error = Some(why.to_owned());
-            form.error_seen = None;
+            form.file.say(why.to_owned());
             Act::None
         }
     }
@@ -980,7 +1057,7 @@ mod tests {
             let mut form = ExportForm::query(&data(complete, rerun), "select 1", "Query 1", Some(9));
             assert_eq!((form.name(), form.command()), ("queryExport", "query.export"));
             assert_eq!(form.differs.len(), differs, "differs only for a re-run");
-            form.file = home.home.join("q.json").display().to_string();
+            form.file.text = home.home.join("q.json").display().to_string();
             let p = form.params().unwrap();
             assert_eq!((p["tab"].clone(), p["result"].clone(), p["format"].clone()), (json!(7), json!(1), json!("json")));
             assert_eq!(p.get("rows").and_then(Json::as_str), rows, "complete {complete}, rerun {rerun}");
@@ -991,13 +1068,13 @@ mod tests {
     #[test]
     fn the_extension_follows_format_unless_typed() {
         let mut form = ExportForm::new(&data(), true);
-        assert_eq!(form.file, "/tmp/x/shop.orders-2026-12-05-1432.csv");
+        assert_eq!(form.file.text, "/tmp/x/shop.orders-2026-12-05-1432.csv");
         form.set_format(Format::Jsonl);
-        assert_eq!(form.file, "/tmp/x/shop.orders-2026-12-05-1432.jsonl");
-        form.file = "/tmp/x/mine.txt".into();
+        assert_eq!(form.file.text, "/tmp/x/shop.orders-2026-12-05-1432.jsonl");
+        form.file.text = "/tmp/x/mine.txt".into();
         form.typed_file();
         form.set_format(Format::Sql);
-        assert_eq!(form.file, "/tmp/x/mine.txt", "a typed extension stays");
+        assert_eq!(form.file.text, "/tmp/x/mine.txt", "a typed extension stays");
     }
 
     /// An isolated run may write only in its folders: the dialog asks the file system nothing
@@ -1009,22 +1086,22 @@ mod tests {
         let there = outside.home.join("there.csv");
         std::fs::write(&there, "x").unwrap();
         let mut form = ExportForm::new(&data(), true).within(Some(vec![home.home.clone()]));
-        form.file = there.display().to_string();
-        assert!(!form.there(), "a file outside the run's folders is not looked at");
+        form.file.text = there.display().to_string();
+        assert!(!form.file.there(), "a file outside the run's folders is not looked at");
         assert_eq!(form.params().map(|p| p["force"].clone()), Ok(json!(false)));
-        form.file = outside.home.join("nowhere").join("o.csv").display().to_string();
+        form.file.text = outside.home.join("nowhere").join("o.csv").display().to_string();
         assert!(form.params().is_ok(), "no folder check outside: the engine refuses the path");
         // Inside, both checks as before.
         let inside = home.home.join("in.csv");
         std::fs::write(&inside, "x").unwrap();
-        form.file = inside.display().to_string();
-        assert!(form.there());
-        form.file = home.home.join("nowhere").join("o.csv").display().to_string();
+        form.file.text = inside.display().to_string();
+        assert!(form.file.there());
+        form.file.text = home.home.join("nowhere").join("o.csv").display().to_string();
         assert_eq!(form.params(), Err(NO_FOLDER));
         // No limit: every path is checked.
         let mut free = ExportForm::new(&data(), true).within(None);
-        free.file = there.display().to_string();
-        assert!(free.there());
+        free.file.text = there.display().to_string();
+        assert!(free.file.there());
     }
 
     /// Several tables: the ticked names into FOLDER, the engine's suggested new folder in the last
@@ -1038,9 +1115,9 @@ mod tests {
         let mut form = ExportForm::tables(&data);
         assert_eq!((form.name(), form.command()), ("exportTables", "schema.exportTables"));
         assert_eq!(form.scope.to_string(), "One file per table from shop, into a folder.");
-        assert_eq!(form.file, "/tmp/x/shop-2026-12-05-1432", "the engine's name, not one of the window's own");
+        assert_eq!(form.file.text, "/tmp/x/shop-2026-12-05-1432", "the engine's name, not one of the window's own");
         let folder = home.home.join("out");
-        form.file = folder.display().to_string();
+        form.file.text = folder.display().to_string();
         if let Target::Tables { ticked, .. } = &mut form.target {
             ticked[1] = false;
         }
@@ -1062,10 +1139,10 @@ mod tests {
     #[test]
     fn every_refusal_is_scrolled_into_view() {
         let mut form = ExportForm::new(&data(), true);
-        form.file = "/nowhere-dbee-test/x/o.csv".into();
-        form.error_seen = Some(NO_FOLDER.into());
+        form.file.text = "/nowhere-dbee-test/x/o.csv".into();
+        form.file.error_seen = Some(NO_FOLDER.into());
         assert!(matches!(export(&mut form), Act::None));
-        assert_eq!((form.error.as_deref(), form.error_seen.as_deref()), (Some(NO_FOLDER), None), "to be scrolled to again");
+        assert_eq!((form.file.error.as_deref(), form.file.error_seen.as_deref()), (Some(NO_FOLDER), None), "to be scrolled to again");
     }
 
     /// From a table tab the params name no table, so the engine exports the active tab's rows
@@ -1075,7 +1152,7 @@ mod tests {
         let home = dbee_testkit::temp_home(None, None);
         for (on_tab, named) in [(true, false), (false, true)] {
             let mut form = ExportForm::new(&data(), on_tab);
-            form.file = home.home.join("o.csv").display().to_string();
+            form.file.text = home.home.join("o.csv").display().to_string();
             let p = form.params().unwrap();
             assert_eq!((p.get("schema").is_some(), p.get("table").is_some()), (named, named), "on_tab {on_tab}: {p}");
         }
@@ -1085,7 +1162,7 @@ mod tests {
     fn export_params_follow_the_format() {
         let home = dbee_testkit::temp_home(None, None);
         let mut form = ExportForm::new(&data(), true);
-        form.file = home.home.join("o.csv").display().to_string();
+        form.file.text = home.home.join("o.csv").display().to_string();
         let p = form.params().unwrap();
         assert_eq!(
             (p["format"].clone(), p["delimiter"].clone(), p["header"].clone(), p["force"].clone()),
@@ -1095,9 +1172,9 @@ mod tests {
         form.set_format(Format::Sql);
         let p = form.params().unwrap();
         assert_eq!((p["sqlTable"].clone(), p.get("delimiter").cloned()), (json!("orders"), None));
-        form.file = home.home.join("nowhere").join("o.sql").display().to_string();
+        form.file.text = home.home.join("nowhere").join("o.sql").display().to_string();
         assert_eq!(form.params(), Err(NO_FOLDER));
-        form.file = "o.sql".into();
+        form.file.text = "o.sql".into();
         assert_eq!(form.params(), Err(NOT_WHOLE));
     }
 }

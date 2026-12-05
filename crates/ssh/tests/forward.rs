@@ -37,6 +37,13 @@ fn pgnew(db: &TestDb) -> (&str, u16) {
     (&s.name, s.service_port)
 }
 
+/// A forward to `host:port` that serves this test's own connections.
+async fn own(tunnel: &Arc<Tunnel>, host: &str, port: u16, max_accepts: usize) -> Forward {
+    let forward = tunnel.forward(host, port, max_accepts).await.unwrap();
+    forward.admit_only(std::process::id());
+    forward
+}
+
 /// Sends a Postgres SSLRequest and reads the one-byte answer: the connection reached Postgres.
 async fn ssl_request(s: &mut TcpStream) {
     s.write_all(&[0, 0, 0, 8, 4, 210, 22, 47]).await.unwrap();
@@ -73,7 +80,7 @@ async fn forward_carries_a_postgres_login() {
     let psql = dbee_testkit::require_tool!(dbee_testkit::on_path("psql"), "psql");
     let tunnel = open(db).await;
     let (host, port) = pgnew(db);
-    let forward = tunnel.forward(host, port, 2).await.unwrap();
+    let forward = tunnel.forward(host, port, 1).await.unwrap();
     let conninfo = format!(
         "host={host} hostaddr=127.0.0.1 port={} user=postgres dbname=dbee sslmode=verify-full sslrootcert={} connect_timeout=15",
         forward.addr.port(),
@@ -88,7 +95,10 @@ async fn forward_carries_a_postgres_login() {
     psql.env("PGPASSWORD", &db.password).args(["-X", "-w", "-A", "-t", "-v", "ON_ERROR_STOP=1", "-c"]);
     psql.arg("select current_setting('server_version_num')::int / 10000, current_user, ssl from pg_stat_ssl where pid = pg_backend_pid()");
     psql.arg(conninfo);
-    let out = tokio::task::spawn_blocking(move || psql.output()).await.unwrap().unwrap();
+    psql.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+    let psql = psql.spawn().unwrap();
+    forward.admit_only(psql.id());
+    let out = tokio::task::spawn_blocking(move || psql.wait_with_output()).await.unwrap().unwrap();
     assert!(out.status.success(), "psql: {}", String::from_utf8_lossy(&out.stderr));
     let major = db.server("pgnew").unwrap().major();
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), format!("{major}|postgres|t"));
@@ -102,7 +112,7 @@ async fn forward_closes_after_max_accepts() {
     let db = require_testdb!();
     let tunnel = open(db).await;
     let (host, port) = pgnew(db);
-    let forward = tunnel.forward(host, port, 2).await.unwrap();
+    let forward = own(&tunnel, host, port, 2).await;
     let mut a = TcpStream::connect(forward.addr).await.unwrap();
     let mut b = TcpStream::connect(forward.addr).await.unwrap();
     ssl_request(&mut a).await;
@@ -112,7 +122,7 @@ async fn forward_closes_after_max_accepts() {
     assert_eq!(forward.error(), None);
 
     // A forward for no connection accepts none.
-    let none = tunnel.forward(host, port, 0).await.unwrap();
+    let none = own(&tunnel, host, port, 0).await;
     refuses(none.addr).await;
 }
 
@@ -122,7 +132,7 @@ async fn dropping_the_forward_closes_its_channels() {
     let db = require_testdb!();
     let tunnel = open(db).await;
     let (host, port) = pgnew(db);
-    let forward = tunnel.forward(host, port, 2).await.unwrap();
+    let forward = own(&tunnel, host, port, 2).await;
     let addr = forward.addr;
     let mut a = TcpStream::connect(addr).await.unwrap();
     ssl_request(&mut a).await;
@@ -130,7 +140,7 @@ async fn dropping_the_forward_closes_its_channels() {
     closed(&mut a).await;
     refuses(addr).await;
     assert!(!tunnel.is_closed());
-    let again = tunnel.forward(host, port, 2).await.unwrap();
+    let again = own(&tunnel, host, port, 2).await;
     let mut s = TcpStream::connect(again.addr).await.unwrap();
     ssl_request(&mut s).await;
     // Dropped off the runtime, on a plain thread, it closes too.
@@ -148,7 +158,7 @@ async fn forward_binds_only_127_0_0_1() {
     let db = require_testdb!();
     let tunnel = open(db).await;
     let (host, port) = pgnew(db);
-    let forward = tunnel.forward(host, port, 1).await.unwrap();
+    let forward = own(&tunnel, host, port, 1).await;
     assert_eq!(forward.addr.ip(), IpAddr::V4(Ipv4Addr::LOCALHOST));
     assert_ne!(forward.addr.port(), 0);
     let mut others = vec![IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)), IpAddr::V6(Ipv6Addr::LOCALHOST)];
@@ -174,7 +184,7 @@ async fn forward_binds_only_127_0_0_1() {
 async fn forward_to_a_target_the_sshd_refuses_fails_cleanly() {
     let db = require_testdb!();
     let tunnel = open(db).await;
-    let forward = tunnel.forward("pgnew", 22, 2).await.unwrap();
+    let forward = own(&tunnel, "pgnew", 22, 2).await;
     let mut s = TcpStream::connect(forward.addr).await.unwrap();
     closed(&mut s).await;
     match forward.error() {
@@ -183,7 +193,7 @@ async fn forward_to_a_target_the_sshd_refuses_fails_cleanly() {
     }
     assert!(!tunnel.is_closed());
     let (host, port) = pgnew(db);
-    let working = tunnel.forward(host, port, 1).await.unwrap();
+    let working = own(&tunnel, host, port, 1).await;
     let mut ok = TcpStream::connect(working.addr).await.unwrap();
     ssl_request(&mut ok).await;
     drop((ok, working));
@@ -199,4 +209,54 @@ async fn forward_to_a_target_the_sshd_refuses_fails_cleanly() {
 fn forward_is_send_and_sync() {
     fn send_sync<T: Send + Sync>() {}
     send_sync::<Forward>();
+}
+
+/// With one accept, the listener is closed once the tool's connection is taken: a second connect
+/// is refused.
+#[tokio::test]
+async fn forward_with_one_accept_is_closed_after_it() {
+    let db = require_testdb!();
+    let tunnel = open(db).await;
+    let (host, port) = pgnew(db);
+    let forward = own(&tunnel, host, port, 1).await;
+    let mut a = TcpStream::connect(forward.addr).await.unwrap();
+    ssl_request(&mut a).await;
+    refuses(forward.addr).await;
+    assert_eq!(forward.error(), None);
+}
+
+/// On Linux a connection the tool does not hold is closed without being carried, and leaves the
+/// accept to the tool: another local process connecting first gets nothing, the tool after it is
+/// carried.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn forward_refuses_a_peer_that_is_not_the_tool() {
+    let db = require_testdb!();
+    let tunnel = open(db).await;
+    let (host, port) = pgnew(db);
+    let forward = tunnel.forward(host, port, 1).await.unwrap();
+    // The tool: a child that connects when told and sends an SSLRequest; Postgres answers one byte.
+    let mut tool = Command::new("bash")
+        .arg("-c")
+        .arg(format!(
+            "read go; exec 3<>/dev/tcp/127.0.0.1/{}; printf '\\000\\000\\000\\010\\004\\322\\026\\057' >&3; head -c 1 <&3",
+            forward.addr.port()
+        ))
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    forward.admit_only(tool.id());
+    // This test is the other process: closed without a byte, and the accept is still there.
+    let mut intruder = TcpStream::connect(forward.addr).await.unwrap();
+    let _ = intruder.write_all(&[0, 0, 0, 8, 4, 210, 22, 47]).await;
+    closed(&mut intruder).await;
+    let mut go = tool.stdin.take().unwrap();
+    std::io::Write::write_all(&mut go, b"go\n").unwrap();
+    drop(go);
+    let out = tokio::task::spawn_blocking(move || tool.wait_with_output()).await.unwrap().unwrap();
+    let answer = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(answer == "S" || answer == "N", "the tool was not carried: {answer:?}");
+    refuses(forward.addr).await;
+    assert_eq!(forward.error(), None);
 }

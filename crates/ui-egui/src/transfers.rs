@@ -18,6 +18,7 @@
 
 use dbee_engine::cmd::query::NO_RESULT;
 use dbee_engine::cmd::{LOST, NOT_CONNECTED, READ_ONLY};
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use dbee_engine::transfers::{EXPORT_RUNNING, IMPORT_RUNNING, Transfer};
@@ -109,28 +110,20 @@ pub(crate) fn whole(state: &State, t: &Transfer) -> Option<Whole> {
 /// caller), and the command its CANCEL runs: none while it undoes. `whole` names
 /// a database export's database and tool in the hover.
 pub(crate) fn activity(t: &Transfer, whole: Option<&Whole>, elapsed: Duration) -> (Activity, Option<&'static str>) {
-    let s = t.summary();
-    let count = |key: &str| s[key].as_u64();
-    let share = match (count("itemsDone"), count("itemsTotal")) {
-        (Some(done), Some(total)) => Some(Share::Items { done, total }),
-        _ => s["share"].as_f64().map(|part| Share::Part(part as f32)),
+    let p = &t.progress;
+    let share = match (p.items_done.load(Ordering::Relaxed), p.items_total()) {
+        (done, Some(total)) => Some(Share::Items { done, total }),
+        _ => p.share().map(|part| Share::Part(part as f32)),
     };
-    let step = s["step"].as_str().and_then(|code| match code {
-        "committing" => Some(Step::Committing),
-        "swapping" => Some(Step::Swapping),
-        "undoing" => Some(Step::Undoing),
-        "cleaning" => Some(Step::Cleaning),
-        _ => None,
-    });
-    let object = s["object"].as_str().map(str::to_owned);
+    let (object, step) = p.words();
     let export = t.kind.is_export();
     let shown = status::Transfer {
         elapsed: Some(elapsed),
         share,
         object: object.clone(),
         step,
-        stopping: s["stopping"] == true,
-        sentence: hover(t, whole, object.as_deref(), count("rows"), count("total"), share),
+        stopping: t.stopping(),
+        sentence: hover(t, whole, object.as_deref(), Some(p.rows.load(Ordering::Relaxed)), p.total(), share),
         step_hover: String::new(),
     };
     let cancel = (step != Some(Step::Undoing)).then(|| cancel_command(export));
@@ -176,7 +169,7 @@ const EXPORTS: &[&str] = &["table.export", "query.export", "schema.exportTables"
 /// The notice for the end of `command`'s job, run with `params`, with `result`, when the command
 /// is an export (`database` names the database a database export wrote): `Some(None)` says
 /// nothing (a cancel), `None` is not an export's.
-pub(crate) fn ended(command: &str, params: &Json, result: &Result<Json, EngineError>, database: &str) -> Option<Option<Notice>> {
+pub(crate) fn ended(command: &str, params: &Json, result: &Result<Json, EngineError>, database: &str, last: Option<&Json>) -> Option<Option<Notice>> {
     if !EXPORTS.contains(&command) {
         return None;
     }
@@ -191,11 +184,12 @@ pub(crate) fn ended(command: &str, params: &Json, result: &Result<Json, EngineEr
                 Some(n) => Words::from(format!("Exported {} tables of ", thousands(n as u64))).name(database).plain(" to "),
                 None => Words::from("Exported ").name(database).plain(" to "),
             };
-            Some(Notice::new(Kind::Success, text.name(name).plain(".")).action("Open folder", "ui.showInFolder", json!({ "path": path })))
+            Some(warned(
+                Notice::new(Kind::Success, text.name(name).plain(".")).action("Open folder", "ui.showInFolder", json!({ "path": path })),
+                done,
+            ))
         }
-        Err(e) if command == "database.export" && e.code() != "cancelled" => {
-            Some(Notice::new(Kind::Error, Words::from("The export of ").name(database).plain(" failed. No file was written.")).stays())
-        }
+        Err(e) if command == "database.export" && e.code() != "cancelled" => Some(database_failed(e, database, last)),
         Ok(done) if command == "schema.exportTables" => {
             // `Exported 3 tables, 61,904 rows, to shop-2026-12-05-1432`.
             let folder = done["folder"].as_str().unwrap_or_default();
@@ -205,7 +199,7 @@ pub(crate) fn ended(command: &str, params: &Json, result: &Result<Json, EngineEr
             let rows = done["rows"].as_u64().unwrap_or(0);
             let rows = if rows == 1 { "1 row".to_owned() } else { format!("{} rows", thousands(rows)) };
             let text = Words::from(format!("Exported {tables}, {rows}, to ")).name(name);
-            Some(Notice::new(Kind::Success, text).action("Open folder", "ui.showInFolder", json!({ "path": folder })))
+            Some(warned(Notice::new(Kind::Success, text).action("Open folder", "ui.showInFolder", json!({ "path": folder })), done))
         }
         Ok(done) => {
             let path = done["path"].as_str().unwrap_or_default();
@@ -213,15 +207,98 @@ pub(crate) fn ended(command: &str, params: &Json, result: &Result<Json, EngineEr
             let rows = done["rows"].as_u64().unwrap_or(0);
             let count = if rows == 1 { "1 row".to_owned() } else { format!("{} rows", thousands(rows)) };
             let text = Words::from(format!("Exported {count} to ")).name(name);
-            Some(Notice::new(Kind::Success, text).action("Open folder", "ui.showInFolder", json!({ "path": path })))
+            Some(warned(Notice::new(Kind::Success, text).action("Open folder", "ui.showInFolder", json!({ "path": path })), done))
         }
         Err(e) if e.code() == "cancelled" => None,
         Err(e) => {
-            let why = e.to_string();
+            let why = crate::connections::tilde_in(&e.to_string());
             let why = why.trim().trim_end_matches('.');
             Some(Notice::new(Kind::Error, format!("The export failed: {}. No file was written.", lower_first(why))).stays())
         }
     })
+}
+
+/// `notice` with the warnings of a finished export's result (`warnings`: `{code, object?,
+/// message}`), one line each under its text; a notice with warnings stays until closed.
+fn warned(notice: Notice, done: &Json) -> Notice {
+    done["warnings"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .fold(notice, |n, w| n.warning(w["code"].as_str().unwrap_or_default(), w["object"].as_str(), w["message"].as_str().unwrap_or_default()))
+}
+
+/// What every failed export's line ends with.
+const NONE_WRITTEN: &str = " No file was written.";
+
+/// A failed database export's notice, until closed: why, in [`database_failure`]'s words, and
+/// DETAILS when a tool ran for it: the session's `lastTransfer` (`last`) for this failure holds
+/// its command line and output, which DETAILS opens ([`crate::output_dialog`]). The notice keeps
+/// them, so a later transfer's outcome does not change what its DETAILS shows.
+fn database_failed(e: &EngineError, database: &str, last: Option<&Json>) -> Notice {
+    let text = database_failure(e.code(), &e.data(), &e.to_string(), database);
+    let mut notice = Notice::new(Kind::Error, text.clone()).stays();
+    let ran = last.filter(|l| l["code"] == e.code() && (l["command"].is_string() || l["output"].is_string()));
+    if let Some(last) = ran {
+        let params = json!({ "title": "The export failed", "text": text.to_string(), "command": last["command"], "output": last["output"] });
+        notice = notice.action("Details", crate::output_dialog::SHOW_OUTPUT, params);
+    }
+    notice
+}
+
+/// Why a database export failed, from the engine's error `code`, `data` and `message`: a tool
+/// failure whose cause the engine knows (`known`, about `object`) in its own words, else the
+/// tool's first line; a tool gone since the dialog, or refused, as the dialog says it; any other
+/// error its message.
+fn database_failure(code: &str, data: &Json, message: &str, database: &str) -> Words {
+    let text = |key: &str| data[key].as_str().map(str::trim).filter(|s| !s.is_empty());
+    match code {
+        "toolFailed" => {
+            let tool = text("tool").unwrap_or("The tool");
+            let object = text("object");
+            match (text("known"), object) {
+                (Some("connectionLost"), _) => Words::default().name(tool).plain(" lost the connection to the server.").plain(NONE_WRITTEN),
+                (Some("diskFull"), _) => Words::from("The disk is full.").plain(NONE_WRITTEN),
+                (Some("lockTimeout"), Some(table)) => Words::default().name(table).plain(" is in use by another session.").plain(NONE_WRITTEN),
+                (Some("lockTimeout"), None) => Words::from("A table is in use by another session.").plain(NONE_WRITTEN),
+                (Some("deadlock"), _) => {
+                    Words::from("The export ran into another session's changes (a deadlock).").plain(NONE_WRITTEN).plain(" Try again.")
+                }
+                (Some("authPlugin"), _) => {
+                    Words::default().name(tool).plain(" can't log in to this server with its authentication method.").plain(NONE_WRITTEN)
+                }
+                (Some("passwordWrong"), Some(user)) => Words::from("The server refused the password of ").name(user).plain(".").plain(NONE_WRITTEN),
+                (Some("passwordWrong"), None) => Words::from("The server refused the password.").plain(NONE_WRITTEN),
+                (Some("databaseMissing"), named) => {
+                    Words::from("The database ").name(named.unwrap_or(database)).plain(" isn't on the server.").plain(NONE_WRITTEN)
+                }
+                _ => {
+                    let line = text("firstLine").unwrap_or(message.trim());
+                    failed_with(database, line)
+                }
+            }
+        }
+        "toolMissing" => {
+            let tool = data["needs"]["tool"].as_str().filter(|t| !t.is_empty()).unwrap_or("the tool");
+            let at_least = data["needs"]["atLeast"].as_str().map(|v| format!(" {v}")).unwrap_or_default();
+            Words::from("dbee can't find ").name(tool).plain(format!("{at_least} any more.")).plain(NONE_WRITTEN)
+        }
+        "toolRefused" => {
+            let (why, what) =
+                (data["why"]["message"].as_str().unwrap_or(message).trim(), data["whatToDo"]["message"].as_str().unwrap_or_default().trim());
+            crate::app::warning_words(None, if what.is_empty() { why.to_owned() } else { format!("{why} {what}") }.as_str())
+        }
+        _ => failed_with(database, &lower_first(message.trim())),
+    }
+}
+
+/// `The export of `shop` failed: <why>. No file was written.`
+fn failed_with(database: &str, why: &str) -> Words {
+    let why = why.trim().trim_end_matches('.');
+    if why.is_empty() {
+        return Words::from("The export of ").name(database).plain(" failed.").plain(NONE_WRITTEN);
+    }
+    Words::from("The export of ").name(database).plain(format!(" failed: {why}.")).plain(NONE_WRITTEN)
 }
 
 /// `text` with its first letter lowered when it starts a sentence (`The file …` → `the file …`),
@@ -259,7 +336,7 @@ impl ExportCell {
 
     /// Running export `t`, which the cell's `command` started; off while it stops.
     pub(crate) fn running(t: &Transfer, command: &'static str) -> ExportCell {
-        if t.summary()["stopping"] == true {
+        if t.stopping() {
             return ExportCell::off(STOPPING.into());
         }
         let (shown, _) = activity(t, None, Duration::ZERO);
@@ -325,6 +402,91 @@ pub(crate) fn running(state: &State) -> Option<&Transfer> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What a failed `database.export` of `shop` posts for the error `code` with `data`, and the
+    /// session's `lastTransfer` then.
+    fn failed(code: &'static str, message: &str, data: Json, last: Option<Json>) -> Notice {
+        let e = EngineError::Db { code, message: message.into(), data };
+        let notice = ended("database.export", &json!({}), &Err(e), "shop", last.as_ref());
+        notice.flatten().unwrap_or_else(|| panic!("a notice for {code}"))
+    }
+
+    fn tool_failed(known: Option<&str>, object: Option<&str>) -> Json {
+        json!({ "tool": "pg_dump", "exit": 1, "firstLine": "pg_dump: error: the server said no", "known": known, "object": object })
+    }
+
+    /// A failed database export says why: the known causes in their own words, a tool's first
+    /// line or the engine's message otherwise; it stays until closed.
+    #[test]
+    fn a_failed_database_export_says_why() {
+        let said = |code, message: &str, data| failed(code, message, data, None).text.to_string();
+        let tool = |known, object| said("toolFailed", "pg_dump: error: the server said no", tool_failed(known, object));
+        assert_eq!(tool(Some("connectionLost"), None), "pg_dump lost the connection to the server. No file was written.");
+        assert_eq!(tool(Some("diskFull"), None), "The disk is full. No file was written.");
+        assert_eq!(tool(Some("lockTimeout"), Some("public.orders")), "public.orders is in use by another session. No file was written.");
+        assert_eq!(tool(Some("lockTimeout"), None), "A table is in use by another session. No file was written.");
+        assert_eq!(tool(Some("deadlock"), None), "The export ran into another session's changes (a deadlock). No file was written. Try again.");
+        assert_eq!(tool(Some("authPlugin"), None), "pg_dump can't log in to this server with its authentication method. No file was written.");
+        assert_eq!(tool(Some("passwordWrong"), Some("app")), "The server refused the password of app. No file was written.");
+        assert_eq!(tool(Some("databaseMissing"), Some("shop")), "The database shop isn't on the server. No file was written.");
+        assert_eq!(tool(None, None), "The export of shop failed: pg_dump: error: the server said no. No file was written.", "the tool's first line");
+        let missing = json!({ "family": "postgres", "needs": { "tool": "pg_dump", "atLeast": "18" }, "found": [] });
+        assert_eq!(said("toolMissing", "no pg_dump", missing), "dbee can't find pg_dump 18 any more. No file was written.");
+        let refusal = json!({ "why": { "code": "verifyFullWithoutCa", "message": "pg_dump 15.4 can't check the server's certificate without a CA file." },
+                              "whatToDo": { "code": "setCaFile", "message": "Set a CA file in the connection." } });
+        assert_eq!(
+            said("toolRefused", "refused", refusal),
+            "pg_dump 15.4 can't check the server's certificate without a CA file. Set a CA file in the connection."
+        );
+        assert_eq!(
+            said("file", "The folder is not writable.", json!({})),
+            "The export of shop failed: the folder is not writable. No file was written."
+        );
+        assert!(failed("toolFailed", "x", tool_failed(None, None), None).stays, "a failure stays until closed");
+    }
+
+    /// DETAILS shows only when the tool ran: it carries the toast's line, the command and the
+    /// output the session kept for this failure (`lastTransfer`).
+    #[test]
+    fn details_open_the_tools_command_and_output() {
+        let last = json!({ "code": "toolFailed", "message": "m", "command": "pg_dump --file=/x shop", "output": "pg_dump: a\npg_dump: error: b" });
+        let notice = failed("toolFailed", "pg_dump: error: b", tool_failed(None, None), Some(last));
+        let action = notice.action.unwrap_or_else(|| panic!("DETAILS"));
+        assert_eq!((action.label.as_str(), action.command), ("Details", crate::output_dialog::SHOW_OUTPUT));
+        assert_eq!(action.params["command"], json!("pg_dump --file=/x shop"));
+        assert_eq!(action.params["output"], json!("pg_dump: a\npg_dump: error: b"));
+        assert_eq!(action.params["text"], json!(notice.text.to_string()));
+        let no_tool = failed("toolMissing", "m", json!({ "needs": { "tool": "pg_dump", "atLeast": "18" } }), Some(json!({ "code": "toolMissing" })));
+        assert!(no_tool.action.is_none(), "nothing ran: no DETAILS");
+        let other = Some(json!({ "code": "file", "command": "pg_dump", "output": "x" }));
+        assert!(failed("toolFailed", "m", tool_failed(None, None), other).action.is_none(), "another failure's output is not this one's");
+    }
+
+    /// A finished export with warnings lists them under its line and stays until closed.
+    #[test]
+    fn a_finished_exports_warnings_are_listed_and_it_stays() {
+        let done = json!({ "path": "/tmp/q.csv", "rows": 3, "warnings": [
+            { "code": "sessionSettingsUnknown", "message": "dbee can't tell which session settings this tab changed." },
+            { "code": "temporaryTable", "object": "tmp_x", "message": "The re-run can't see tmp_x." },
+        ] });
+        let notice = ended("query.export", &json!({}), &Ok(done), "", None).flatten().unwrap_or_else(|| panic!("a notice"));
+        let codes: Vec<_> = notice.warnings.iter().map(|w| w.code.as_str()).collect();
+        assert_eq!(codes, ["sessionSettingsUnknown", "temporaryTable"]);
+        assert_eq!(notice.warnings.get(1).map(|w| w.words.name_letters()), Some("tmp_x".len()), "the object is a name");
+        let several = json!({ "folder": "/tmp/f", "files": ["a.csv"], "rows": 1, "warnings": [{ "code": "c", "message": "m." }] });
+        let notice = ended("schema.exportTables", &json!({}), &Ok(several), "", None).flatten().unwrap_or_else(|| panic!("a notice"));
+        assert_eq!(notice.warnings.len(), 1, "several tables list theirs too");
+    }
+
+    /// A failed export names a file in the home folder with `~`, as the dialog's FILE does.
+    #[test]
+    fn a_failed_exports_path_is_written_with_a_tilde() {
+        let Some(home) = dbee_config::home_dir() else { return };
+        let path = home.join("ro").join("x.csv");
+        let e = EngineError::Db { code: "file", message: format!("{} cannot be written: Permission denied", path.display()), data: json!({}) };
+        let notice = ended("table.export", &json!({}), &Err(e), "", None).flatten().unwrap_or_else(|| panic!("a notice"));
+        assert_eq!(notice.text.to_string(), "The export failed: ~/ro/x.csv cannot be written: Permission denied. No file was written.");
+    }
 
     #[test]
     fn engine_reasons_read_as_m4_sentences() {

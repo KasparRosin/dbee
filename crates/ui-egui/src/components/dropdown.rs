@@ -151,7 +151,12 @@ impl<'a> Dropdown<'a> {
                     })
                     .inner
             })
-            .map(|shown| shown.inner);
+            .map(|shown| {
+                // The list stays above whatever it opened in: egui raises an area only when it is
+                // new or clicked, so a dialog clicked since the list last showed would cover it.
+                ui.ctx().move_to_top(shown.response.layer_id);
+                shown.inner
+            });
         InnerResponse::new(inner, r)
     }
 }

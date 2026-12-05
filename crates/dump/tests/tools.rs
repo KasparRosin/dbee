@@ -327,7 +327,7 @@ fn isolated_search_reads_only_the_listed_folders() {
     let listed = root.join("listed");
     pg_set(&listed, "14.20", Some(&log));
     pg_set(&listed.join("18"), "18.1", Some(&log));
-    let mut e = ToolEnv::listed_only(vec![listed.clone(), listed.join("18")], Vec::new());
+    let mut e = ToolEnv::listed_only(vec![listed.clone(), listed.join("18")], Vec::new(), &[]);
     e.path = Vec::new();
     let found = search(&e, ToolFamily::Postgres);
     assert_eq!(found.found.iter().map(|f| f.folder.clone()).collect::<Vec<_>>(), [listed.clone(), listed.join("18")]);
@@ -338,6 +338,31 @@ fn isolated_search_reads_only_the_listed_folders() {
     assert_eq!(dbee_dump::tools::found_major(&found, ToolFamily::Postgres, 14).map(|f| f.folder), Some(listed.clone()));
     assert_eq!(dbee_dump::tools::found_major(&found, ToolFamily::Postgres, 16), None);
     assert_eq!(dbee_dump::tools::found_major(&found, ToolFamily::Mysql, 14), None);
+}
+
+/// An isolated run starts no program outside its folders, also not through a link in a listed
+/// folder or through the saved pick: candidates are checked by their real files.
+#[test]
+fn isolated_search_checks_canonical_paths_and_the_pick() {
+    let root = scratch("confined");
+    let log = root.join("ran.log");
+    let outside = root.join("outside");
+    pg_set(&outside, "18.1", Some(&log));
+    let listed = root.join("listed");
+    std::fs::create_dir_all(&listed).unwrap();
+    for tool in ["pg_dump", "pg_restore"] {
+        std::os::unix::fs::symlink(outside.join(tool), listed.join(tool)).unwrap();
+    }
+    let allowed = root.join("home");
+    std::fs::create_dir_all(&allowed).unwrap();
+    let inside = allowed.join("bin");
+    pg_set(&inside, "18.2", Some(&log));
+    let picks = vec![(ToolFamily::Postgres, outside.join("pg_dump"))];
+    let mut e = ToolEnv::listed_only(vec![listed.clone(), inside.clone()], picks, std::slice::from_ref(&allowed));
+    e.path = Vec::new();
+    let found = search(&e, ToolFamily::Postgres);
+    assert_eq!(found.found.iter().map(|f| f.folder.clone()).collect::<Vec<_>>(), std::slice::from_ref(&inside), "{:?}", found.found);
+    assert!(log_lines(&log).iter().all(|l| !l.contains("outside")), "ran outside the run's folders: {:?}", log_lines(&log));
 }
 
 #[test]
@@ -493,4 +518,42 @@ fn real_tools_in_the_dev_image_are_found() {
     let i = choose(&ma, &Need::Export { family: ToolFamily::Mariadb, server: v(13, 0) }).chosen.unwrap();
     assert_eq!(ma[i].path_of("mariadb-dump"), Path::new("/usr/bin/mariadb-dump"));
     assert_eq!(ma[i].reported.as_ref().map(|r| r.text.as_str()), Some("13.0.2"));
+}
+
+/// A plain-SQL export needs a `pg_dump` whose minor has the `\restrict` fix (a hostile server's
+/// names cannot run psql meta-commands when the file is restored): 17.6, 16.10, 15.14, 14.19, 13.22
+/// and every 18. Older minors are misfits that say the version needed; an archive takes any.
+#[test]
+fn plain_sql_needs_the_restrict_fix() {
+    let root = scratch("restrict");
+    for (major, version) in [("13", "13.21"), ("14", "14.19"), ("16", "16.9"), ("17", "17.5")] {
+        pg_set(&root.join(format!("usr/lib/postgresql/{major}/bin")), version, None);
+    }
+    let found = search(&env(&root), ToolFamily::Postgres).found;
+    assert_eq!(found.len(), 4, "{found:?}");
+    let at = |version: &str| found.iter().position(|f| f.reported.as_ref().is_some_and(|r| r.text == version)).unwrap();
+    let sql = |major: u32| Need::PgPlainExport { server: v(major, 0) };
+    // A 16 server: 16.9 lacks the fix, and so does 17.5; nothing fits.
+    let verdict = choose(&found, &sql(16));
+    assert_eq!(verdict.chosen, None);
+    assert_eq!(verdict.misfits[at("16.9")], Some(Misfit::OlderThan("16.10".into())));
+    assert_eq!(verdict.misfits[at("17.5")], Some(Misfit::OlderThan("17.6".into())));
+    assert_eq!(verdict.misfits[at("14.19")], Some(Misfit::OlderThan("16.10".into())));
+    // A 14 server: 14.19 has it.
+    assert_eq!(choose(&found, &sql(14)).chosen, Some(at("14.19")));
+    assert_eq!(choose(&found, &sql(13)).misfits[at("13.21")], Some(Misfit::OlderThan("13.22".into())));
+    assert_eq!(
+        (sql(16).tool(), sql(16).at_least(), sql(18).at_least(), sql(12).at_least()),
+        ("pg_dump", "16.10".into(), "18".into(), "13.22".into())
+    );
+    assert!(!choose(&found, &sql(14)).needs_tool17);
+    // The archive of the same 16 server takes 16.9.
+    assert_eq!(choose(&found, &Need::Export { family: ToolFamily::Postgres, server: v(16, 0) }).chosen, Some(at("16.9")));
+    // The fixed minors fit.
+    for fixed in ["17.6", "16.10", "15.14", "14.19", "13.22", "18.0"] {
+        let mut one = found[0].clone();
+        one.reported = parse_version_line(&format!("pg_dump (PostgreSQL) {fixed}"));
+        let major: u32 = fixed.split('.').next().unwrap().parse().unwrap();
+        assert_eq!(choose(&[one], &sql(major)).chosen, Some(0), "{fixed}");
+    }
 }

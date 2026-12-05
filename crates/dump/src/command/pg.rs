@@ -23,19 +23,31 @@ pub struct PgTarget<'a> {
 /// How long libpq waits for the connection, in seconds (dbee's own connect timeout).
 const CONNECT_TIMEOUT: u32 = 15;
 
-/// Adds `--dbname=<conninfo>` to `cmd` and `PGPASSFILE` (the password file, written now) to its
-/// environment.
+/// Adds `--no-password` and `--dbname=<conninfo>` to `cmd`, and `PGPASSFILE` (the password file,
+/// written now) to its environment. `--no-password`: a server that asks for a password the file
+/// does not give (an empty one is not given) fails the run at once; without it the tool would ask
+/// on the terminal dbee was started from and wait there.
 pub fn connect(cmd: &mut ToolCommand, run: &RunDir, target: &PgTarget<'_>, password: &str, tls: &LibpqTls) -> Result<(), CommandError> {
     let info = conninfo(run, target, tls)?;
     let pgpass = run.pgpass(password)?;
+    cmd.flag("--no-password");
     cmd.option("--dbname", info)?;
     cmd.env("PGPASSFILE", pgpass);
     cmd.hide.push(password.to_owned());
     Ok(())
 }
 
+/// How many connections libpq opens through an SSH forward under `tls`: one, except under
+/// `prefer`, where a login over TLS that fails is tried once more without TLS. Measured with a
+/// counting relay in front of the forward: one connection under `require`, `verify-full` and
+/// `disable`, and for a successful `pg_dump` under `prefer`; two under `prefer` with a wrong
+/// password. Under `prefer` the second one only changes which error the tool reports.
+pub fn forward_accepts(tls: &LibpqTls) -> usize {
+    if tls.sslmode == "prefer" { 2 } else { 1 }
+}
+
 /// The conninfo string: `key='value'` pairs, each value quoted with `\` and `'` escaped.
-pub fn conninfo(run: &RunDir, target: &PgTarget<'_>, tls: &LibpqTls) -> Result<String, CommandError> {
+pub(crate) fn conninfo(run: &RunDir, target: &PgTarget<'_>, tls: &LibpqTls) -> Result<String, CommandError> {
     let path = |p: std::path::PathBuf| p.to_str().map(str::to_owned).ok_or(CommandError::NotUtf8);
     let root = match &tls.root {
         Root::Ca(ca) => path(ca.clone())?,
@@ -96,6 +108,30 @@ mod tests {
 
     fn tls(sslmode: &'static str, root: Root, cert_mode: bool) -> LibpqTls {
         LibpqTls { sslmode, root, cert_mode, via: Via::Direct }
+    }
+
+    /// `--no-password`: a server that asks for a password the file does not hold fails the run
+    /// at once instead of the tool asking on the terminal. An empty password is written like any
+    /// other.
+    #[test]
+    fn pg_dump_args_say_no_password() {
+        for password in ["", "secret"] {
+            let run = RunDir::create(&crate::secrets::test_base()).unwrap();
+            let mut cmd = ToolCommand::new("/usr/bin/pg_dump", &run);
+            connect(&mut cmd, &run, &target(None), password, &tls("require", Root::Unused, true)).unwrap();
+            let args: Vec<String> = cmd.args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
+            assert!(args.contains(&"--no-password".to_owned()), "{args:?}");
+            assert!(cmd.env.iter().any(|(k, _)| k == "PGPASSFILE"), "{password:?}");
+        }
+    }
+
+    /// libpq connects once whenever its mode has TLS or none at all; only `prefer` retries
+    /// (without TLS, after a TLS login failed), so only it gets a second accept.
+    #[test]
+    fn forward_accepts_once_on_the_tls_path() {
+        for (mode, accepts) in [("disable", 1), ("prefer", 2), ("require", 1), ("verify-ca", 1), ("verify-full", 1)] {
+            assert_eq!(forward_accepts(&tls(mode, Root::Unused, true)), accepts, "{mode}");
+        }
     }
 
     fn pairs(conninfo: &str) -> Vec<(String, String)> {
@@ -177,8 +213,9 @@ mod tests {
         let run = RunDir::create(&crate::secrets::test_base()).unwrap();
         let mut cmd = ToolCommand::new("/usr/lib/postgresql/18/bin/pg_dump", &run);
         connect(&mut cmd, &run, &target(None), "s3cr3t:pw", &tls("require", Root::Unused, true)).unwrap();
-        assert_eq!(cmd.args.len(), 1);
-        assert!(cmd.args[0].to_str().unwrap().starts_with("--dbname="));
+        assert_eq!(cmd.args.len(), 2);
+        assert_eq!(cmd.args[0].to_str(), Some("--no-password"));
+        assert!(cmd.args[1].to_str().unwrap().starts_with("--dbname="));
         let all = format!("{:?} {:?}", cmd.args, cmd.env);
         assert!(!all.contains("s3cr3t"), "{all}");
         let pgpass = cmd.env.iter().find(|(n, _)| n == "PGPASSFILE").map(|(_, v)| std::path::PathBuf::from(v)).unwrap();

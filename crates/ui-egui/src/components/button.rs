@@ -86,11 +86,31 @@ impl<'a> BoxButton<'a> {
     }
 }
 
+/// Where the button that has the keyboard notes its id.
+fn focus_key() -> egui::Id {
+    egui::Id::new("dbee-button-focused")
+}
+
+/// Notes `r`, a button, as the one with the keyboard when it has it: Enter presses it, not its
+/// dialog's main button ([`button_has_focus`]).
+fn note_focus(ui: &Ui, r: &Response) {
+    if r.has_focus() {
+        ui.ctx().data_mut(|d| d.insert_temp(focus_key(), r.id));
+    }
+}
+
+/// A button has the keyboard: the widget focused now is the last one a button noted.
+pub fn button_has_focus(ctx: &egui::Context) -> bool {
+    let focused = ctx.memory(|m| m.focused());
+    focused.is_some() && ctx.data(|d| d.get_temp::<egui::Id>(focus_key())) == focused
+}
+
 impl Widget for BoxButton<'_> {
     fn ui(self, ui: &mut Ui) -> Response {
         let (words, keys, width) = self.parts(ui);
         let (rect, r) = ui.allocate_exact_size(vec2(width, BUTTON_H), Sense::click());
         r.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), self.label));
+        note_focus(ui, &r);
         let look = self.look.unwrap_or_else(|| Look::of(ui, &r));
         if !ui.is_rect_visible(rect) {
             return r;
@@ -179,6 +199,7 @@ impl Widget for TextButton<'_> {
         let (words, width) = self.parts(ui);
         let (rect, r) = ui.allocate_exact_size(vec2(width, BUTTON_H), Sense::click());
         r.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), self.label));
+        note_focus(ui, &r);
         let look = self.look.unwrap_or_else(|| Look::of(ui, &r));
         if !ui.is_rect_visible(rect) {
             return r;
@@ -417,6 +438,7 @@ impl Widget for BarButton<'_> {
         let (rect, r) = ui.allocate_exact_size(vec2(width, self.height), Sense::click());
         let name = if self.running.is_some() { Some(RUNNING) } else { self.label }.or(self.icon.map(Icon::name)).unwrap_or_default();
         r.widget_info(|| WidgetInfo::selected(WidgetType::Button, ui.is_enabled(), self.on, name));
+        note_focus(ui, &r);
         let look = self.look.unwrap_or_else(|| Look::of(ui, &r));
         if !ui.is_rect_visible(rect) {
             return r;

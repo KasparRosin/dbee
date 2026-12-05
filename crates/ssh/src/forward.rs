@@ -3,9 +3,10 @@
 //! [`TunnelStream`](crate::TunnelStream).
 //!
 //! It carries database passwords and data, so who can connect and for how long is kept tight: it
-//! binds `127.0.0.1` only, on a port the OS picks; it accepts at most `max_accepts` connections and
-//! closes its listener as it takes the last one; dropping it closes the listener and every
-//! connection it carries.
+//! binds `127.0.0.1` only, on a port the OS picks; it serves only the program it is for
+//! ([`Forward::admit_only`], checked on Linux: [`Gate`]); it accepts at most `max_accepts` of that
+//! program's connections and closes its listener as it takes the last one; dropping it closes the
+//! listener and every connection it carries.
 //!
 //! Accepting ([`serve`]) knows nothing of what a connection carries: [`relay`] is one way to handle
 //! a connection, copying bytes both ways; `dbee-dump`'s TLS bridge is another, on the same loop.
@@ -17,7 +18,12 @@ use std::sync::{Arc, Mutex};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::{JoinHandle, JoinSet};
 
+use crate::peer::Gate;
 use crate::{SshError, Tunnel, address};
+
+/// The most connections from other processes a listener closes before it closes itself: a
+/// program's connection behind that many is not waited for.
+const REFUSED_MAX: usize = 16;
 
 /// A listener on `127.0.0.1:<addr.port()>` that a [`Tunnel`] forwards to one `host:port`.
 ///
@@ -28,9 +34,22 @@ pub struct Forward {
     pub addr: SocketAddr,
     task: JoinHandle<()>,
     error: Arc<Mutex<Option<SshError>>>,
+    gate: Arc<Gate>,
 }
 
 impl Forward {
+    /// Serves only connections held by process `pid`, the program started for this forward
+    /// ([`Gate`]). Until it is called a connection waits a few seconds for it, then is closed.
+    pub fn admit_only(&self, pid: u32) {
+        self.gate.admit_only(pid);
+    }
+
+    /// Serves any local process: for a program dbee did not start itself
+    /// (`dbee_ssh::Gate::admit_any_process`).
+    pub fn admit_any_process(&self) {
+        self.gate.admit_any_process();
+    }
+
     /// Why the first connection that could not be carried was closed (the SSH server refused or
     /// could not reach the target, or the tunnel had closed); `None` while every one was carried.
     /// The program sees only a closed connection; this is what to tell the user.
@@ -71,34 +90,51 @@ impl Tunnel {
         let error = Arc::new(Mutex::new(None));
         let (tunnel, host, first_error) = (Arc::clone(self), Arc::<str>::from(host), Arc::clone(&error));
         let handle = move |client| relay(Arc::clone(&tunnel), Arc::clone(&host), port, client, Arc::clone(&first_error));
-        let task = runtime.spawn(serve(listener, max_accepts, handle));
-        Ok(Forward { addr, task, error })
+        let gate = Arc::new(Gate::default());
+        let task = runtime.spawn(serve(listener, max_accepts, Arc::clone(&gate), handle));
+        Ok(Forward { addr, task, error, gate })
     }
 }
 
-/// Accepts up to `max_accepts` connections and hands each to `handle` on a task of its own. The
-/// listener is closed as the last one is taken, before it is handled. A failed accept counts too,
-/// so a broken listener cannot spin. Ends when every handler has ended; cancelling it cancels them.
-/// Public for the other handlers of a loopback listener (`dbee-dump`'s TLS bridge), so the limit
-/// and the lifetime are kept in one place.
-pub async fn serve<F, H>(listener: TcpListener, max_accepts: usize, handle: H)
+/// Accepts up to `max_accepts` connections that `gate` admits and hands each to `handle` on a task
+/// of its own; a connection the gate refuses is closed at once and uses up no accept (after
+/// [`REFUSED_MAX`] of them the listener closes). The listener is closed as the last one is taken,
+/// before it is handled. A failed accept counts too, so a broken listener cannot spin. Ends when
+/// every handler has ended; cancelling it cancels them. Public for the other handlers of a
+/// loopback listener (`dbee-dump`'s TLS bridge), so the limit, the gate and the lifetime are kept
+/// in one place.
+pub async fn serve<F, H>(listener: TcpListener, max_accepts: usize, gate: Arc<Gate>, handle: H)
 where
     H: Fn(TcpStream) -> F,
     F: Future<Output = ()> + Send + 'static,
 {
     let mut handlers = JoinSet::new();
     let mut listener = Some(listener);
-    for left in (0..max_accepts).rev() {
+    let (mut taken, mut refused) = (0usize, 0usize);
+    while taken < max_accepts {
         let Some(open) = listener.as_ref() else { break };
         let accepted = open.accept().await;
-        if left == 0 {
+        let client = match accepted {
+            Ok((client, _)) if gate.admits(&client).await => Some(client),
+            Ok(_) => {
+                refused = refused.saturating_add(1);
+                if refused >= REFUSED_MAX {
+                    log::warn!("ssh: a loopback listener closed after {REFUSED_MAX} connections from other processes");
+                    break;
+                }
+                continue;
+            }
+            Err(e) => {
+                log::warn!("ssh: the forward could not accept a connection: {e}");
+                None
+            }
+        };
+        taken = taken.saturating_add(1);
+        if taken >= max_accepts {
             listener = None;
         }
-        match accepted {
-            Ok((client, _)) => {
-                handlers.spawn(handle(client));
-            }
-            Err(e) => log::warn!("ssh: the forward could not accept a connection: {e}"),
+        if let Some(client) = client {
+            handlers.spawn(handle(client));
         }
     }
     drop(listener);

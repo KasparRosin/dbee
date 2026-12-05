@@ -161,38 +161,16 @@ impl Share {
     }
 }
 
-/// The step a transfer is in, as the engine names it (its `step`); the footer words it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Step {
-    /// The COMMIT: it can't be stopped now, so CANCEL is off.
-    Committing,
-    /// MySQL / MariaDB's swap: CANCEL stays on (a cancel now is an undo).
-    Swapping,
-    /// A MySQL undo: no CANCEL (STOPPING after a cancel).
-    Undoing,
-    /// Helper databases being dropped: CANCEL stays on.
-    Cleaning,
-}
+pub use dbee_engine::transfers::Step;
 
-impl Step {
-    /// The engine's code for it, as tagged.
-    pub fn code(self) -> &'static str {
-        match self {
-            Step::Committing => "committing",
-            Step::Swapping => "swapping",
-            Step::Undoing => "undoing",
-            Step::Cleaning => "cleaning",
-        }
-    }
-
-    /// Its words in the footer, before `label` puts them in capitals.
-    pub fn words(self) -> &'static str {
-        match self {
-            Step::Committing => "committing",
-            Step::Swapping => "swapping tables",
-            Step::Undoing => "undoing",
-            Step::Cleaning => "cleaning up",
-        }
+/// A transfer's step in the footer's words, before `label` puts them in capitals: committing
+/// (CANCEL off), swapping tables and cleaning up (CANCEL on), undoing (no CANCEL).
+pub fn step_words(step: Step) -> &'static str {
+    match step {
+        Step::Committing => "committing",
+        Step::Swapping => "swapping tables",
+        Step::Undoing => "undoing",
+        Step::Cleaning => "cleaning up",
     }
 }
 
@@ -524,7 +502,7 @@ fn show_activity(ui: &mut Ui, t: &Tokens, id: Id, activity: &Activity, right: f3
                 if object {
                     match (transfer.step, transfer.object.as_deref()) {
                         (Some(step), _) => {
-                            let fact = Piece::new(ui, Text::Label.job(step.words(), t.text_muted), step.words());
+                            let fact = Piece::new(ui, Text::Label.job(step_words(step), t.text_muted), step_words(step));
                             let hover = Some(transfer.step_hover.as_str()).filter(|h| !h.is_empty());
                             parts.push((STATUS_FACT_GAP, Part::Fact(fact, "step", hover)));
                         }
@@ -1245,11 +1223,6 @@ mod tests {
                 None => assert!(texts(&shapes).iter().all(|(w, _, _)| w != "CANCEL" && w != "STOPPING"), "{step:?}: no CANCEL"),
             }
         }
-        assert_eq!(
-            [Step::Committing, Step::Swapping, Step::Undoing, Step::Cleaning].map(Step::code),
-            ["committing", "swapping", "undoing", "cleaning"],
-            "the engine's codes"
-        );
     }
 
     #[test]
