@@ -1436,9 +1436,10 @@ fn close_with_end_still_asks_transfer_running() {
     }
 }
 
-/// Words as `{code, message}` on the wire (`why`, `whatToDo`, each `differs` item, each warning),
-/// `inspectFile.tool` always present, the cut `statement` of `dumpRefused`, the warnings' codes,
-/// and a running transfer's `step` with `cancellable`.
+/// The shapes of words as `{code, message}` (`why`, `whatToDo`, each
+/// `differs` item, each warning), `inspectFile.tool`, a running transfer's `step`, the results'
+/// `warnings` with the old-damage codes, and a statement the server rejected during a database
+/// import.
 #[test]
 fn words_warnings_and_step_shapes() {
     use crate::cmd::database::{DatabaseError, FileFacts, Refusal, ToolFound, ToolState};
