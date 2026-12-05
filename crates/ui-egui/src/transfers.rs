@@ -499,6 +499,8 @@ pub(crate) struct ExportCell {
     hover: Option<String>,
     job: Option<dbee_engine::JobId>,
     command: &'static str,
+    /// A click on the running cell cancels its export: not while it commits or undoes.
+    cancellable: bool,
 }
 
 /// Why EXPORT is off while its export stops.
@@ -506,11 +508,11 @@ const STOPPING: &str = "The export is stopping.";
 
 impl ExportCell {
     pub(crate) fn off(why: String) -> ExportCell {
-        ExportCell { cell: Cell::Off, why: Some(why), hover: None, job: None, command: "" }
+        ExportCell { cell: Cell::Off, why: Some(why), hover: None, job: None, command: "", cancellable: false }
     }
 
     pub(crate) fn ready(command: &'static str) -> ExportCell {
-        ExportCell { cell: Cell::Ready, why: None, hover: None, job: None, command }
+        ExportCell { cell: Cell::Ready, why: None, hover: None, job: None, command, cancellable: false }
     }
 
     /// Running export `t`, which the cell's `command` started; off while it stops.
@@ -518,7 +520,7 @@ impl ExportCell {
         if t.stopping() {
             return ExportCell::off(STOPPING.into());
         }
-        let (shown, _) = activity(t, None, Duration::ZERO);
+        let (shown, cancel) = activity(t, None, Duration::ZERO);
         let (share, hover) = match shown {
             Activity::Exporting(shown) => (
                 shown.share.and_then(|s| match s {
@@ -529,14 +531,22 @@ impl ExportCell {
             ),
             _ => (None, String::new()),
         };
-        ExportCell { cell: Cell::Running(share), why: None, hover: Some(hover), job: Some(t.job), command }
+        ExportCell {
+            cell: Cell::Running(share),
+            why: None,
+            hover: Some(hover),
+            job: Some(t.job),
+            command,
+            cancellable: cancel.is_some() && t.cancellable(),
+        }
     }
 
-    /// What a click runs: CANCEL while running, else the command with `params` (its dialog).
+    /// What a click runs: CANCEL while running (nothing while it commits or undoes), else the
+    /// command with `params` (its dialog).
     pub(crate) fn click(&self, params: Json) -> Option<(&'static str, Json)> {
         match (self.cell, self.job) {
             (Cell::Off, _) => None,
-            (_, Some(job)) => Some(("export.cancel", json!({ "job": job }))),
+            (_, Some(job)) => self.cancellable.then(|| ("export.cancel", json!({ "job": job }))),
             (_, None) => Some((self.command, params)),
         }
     }
@@ -596,6 +606,21 @@ mod tests {
 
     /// A failed database export says why: the known causes in their own words, a tool's first
     /// line or the engine's message otherwise; it stays until closed.
+    #[test]
+    fn a_running_export_cell_does_not_cancel_while_it_commits() {
+        let committing = ExportCell {
+            cell: Cell::Running(Some(0.9)),
+            why: None,
+            hover: Some("Exporting 9 of 10 rows to orders.csv.".into()),
+            job: Some(dbee_engine::JobId(4)),
+            command: "table.export",
+            cancellable: false,
+        };
+        assert_eq!(committing.click(json!({})), None, "no cancel while it commits");
+        let running = ExportCell { cancellable: true, ..committing };
+        assert_eq!(running.click(json!({})), Some(("export.cancel", json!({ "job": dbee_engine::JobId(4) }))));
+    }
+
     #[test]
     fn a_failed_database_export_says_why() {
         let said = |code, message: &str, data| failed(code, message, data, None).text.to_string();
