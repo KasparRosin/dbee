@@ -201,6 +201,8 @@ async fn composite_key_order_is_key_order_not_attnum() {
     for s in postgres(db) {
         let c = conn(s, db).await;
         let (target, refer) = (unique("keyt"), unique("keyr"));
+        let _drop =
+            dbee_testkit::DropAtEnd::new(s, [format!("TABLE IF EXISTS scratch.\"{refer}\""), format!("TABLE IF EXISTS scratch.\"{target}\"")]);
         let setup = format!(
             "CREATE TABLE scratch.\"{target}\" (a int, b int, c int, PRIMARY KEY (b, a), UNIQUE (c, a)); \
              CREATE TABLE scratch.\"{refer}\" (x int, y int, FOREIGN KEY (y, x) REFERENCES scratch.\"{target}\" (b, a))"
@@ -228,6 +230,7 @@ async fn composite_key_order_is_key_order_not_attnum() {
 async fn columns_postgres_computes_are_marked() {
     let db = require_testdb!();
     let t = dbee_testkit::unique("t_generated");
+    let _drop: Vec<_> = postgres(db).map(|s| dbee_testkit::DropAtEnd::table(s, &format!("scratch.{t}"))).collect();
     for s in postgres(db) {
         let ddl = format!(
             "CREATE TABLE scratch.{t} (id int GENERATED ALWAYS AS IDENTITY PRIMARY KEY, a int,
@@ -254,6 +257,9 @@ async fn pg_catalog_classes() {
     let db = require_testdb!();
     let t = dbee_testkit::unique("t_classes");
     let domain = dbee_testkit::unique("d_text");
+    let _drop: Vec<_> = postgres(db)
+        .map(|s| dbee_testkit::DropAtEnd::new(s, [format!("TABLE IF EXISTS scratch.{t}"), format!("DOMAIN IF EXISTS scratch.{domain}")]))
+        .collect();
     for s in postgres(db) {
         let ddl = format!(
             "CREATE DOMAIN scratch.{domain} AS text;

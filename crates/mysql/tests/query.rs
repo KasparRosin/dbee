@@ -91,6 +91,7 @@ async fn mariadbs_own_types_are_other() {
     for s in mysql_servers(db).filter(|s| s.kind == Kind::MariaDb) {
         let c = open(s, db).await;
         let t = unique("t_own_types");
+        let _drop = dbee_testkit::DropAtEnd::table(s, &format!("scratch.`{t}`"));
         ok(&c, &format!("CREATE TABLE scratch.`{t}` (u UUID, i6 INET6, i4 INET4, pt POINT)"), QUERY_LIMITS).await;
         let insert = format!("INSERT INTO scratch.`{t}` VALUES ('123e4567-e89b-12d3-a456-426614174000', '::1', '10.0.0.1', POINT(1, 2))");
         let read = match c.run(&insert, QUERY_LIMITS).await {
@@ -164,6 +165,7 @@ async fn classes_of_described_columns() {
 
         // What tells TINYINT(1) from the other tinyints, and bytes from text, in a table's columns.
         let t = format!("scratch.{}", unique("t_types"));
+        let _drop = dbee_testkit::DropAtEnd::table(s, &t);
         let create = format!(
             "CREATE TABLE {t} (a TINYINT, b TINYINT(1), c BOOL, d TINYINT UNSIGNED, e TINYINT(4), f BINARY(16), g VARBINARY(10), \
              h TINYTEXT, i MEDIUMTEXT, j LONGTEXT, k TINYBLOB, l MEDIUMBLOB, m LONGBLOB, n CHAR(3), o BIT(1), p VARCHAR(20) COLLATE utf8mb4_bin)"
@@ -405,6 +407,7 @@ async fn update_reports_rows_affected() {
     for s in mysql_servers(db) {
         let c = open(s, db).await;
         let t = format!("scratch.{}", unique("t_query"));
+        let _drop = dbee_testkit::DropAtEnd::table(s, &t);
         ok(&c, &format!("CREATE TABLE {t} (a INT)"), QUERY_LIMITS).await;
         ok(&c, &format!("INSERT INTO {t} VALUES (1), (2), (3)"), QUERY_LIMITS).await;
         let r = c.run(&format!("UPDATE {t} SET a = a + 1"), QUERY_LIMITS).await;
@@ -458,6 +461,7 @@ async fn the_transaction_state_follows_the_servers_status() {
     for s in mysql_servers(db) {
         let c = open_for(s, db, Purpose::Query).await;
         let t = format!("scratch.`{}`", unique("tx"));
+        let _drop = dbee_testkit::DropAtEnd::table(s, &t);
         let state = async |c: &MySqlConnection| dbee_driver::Connection::transaction(c).await;
         assert_eq!(state(&c).await, Idle, "{}", s.name);
         ok(&c, &format!("CREATE TABLE {t} (id INT PRIMARY KEY)"), QUERY_LIMITS).await;

@@ -31,6 +31,7 @@ async fn on_each(setup: &str, tables: &[&str], check: impl Fn(&Server, &[TableSt
     for s in db.servers_of(&[Kind::Postgres]) {
         let c = conn(s, db).await;
         let schema = unique("st");
+        let _drop = dbee_testkit::DropAtEnd::new(s, [format!("SCHEMA IF EXISTS \"{schema}\" CASCADE")]);
         let sql = format!("CREATE SCHEMA \"{schema}\"; {}", setup.replace("{s}", &format!("\"{schema}\"")));
         let created = query::run_untyped(&c, &sql, QUERY_LIMITS).await.map_err(|e| e.to_string());
         let mut read = Vec::new();
