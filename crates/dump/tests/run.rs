@@ -30,10 +30,23 @@ fn scratch(name: &str) -> PathBuf {
 
 /// An executable script `dir/name` with `body` after `#!/bin/sh`.
 fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
+    let _writing = FORKS.write().unwrap_or_else(std::sync::PoisonError::into_inner);
     let path = dir.join(name);
     std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
     path
+}
+
+/// Held for writing while a stub is written, for reading while a tool starts: a test on another
+/// thread that forked while this one's script was still open for writing would hold that
+/// descriptor in its child until the child runs its program, and starting the script then fails
+/// with `ETXTBSY` ("Text file busy"). Only freshly written stubs meet this.
+static FORKS: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+/// `run::start`, never while a stub is being written.
+fn start(cmd: ToolCommand, limits: Limits, on_line: Option<run::OnLine>) -> Result<run::Running, RunError> {
+    let _forking = FORKS.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+    run::start(cmd, limits, on_line)
 }
 
 fn mode(path: &Path) -> u32 {
@@ -165,7 +178,7 @@ fn child_env_has_no_pg_or_mysql_vars() {
     let mut cmd = ToolCommand::new(&env_tool, &run);
     let target = pg::PgTarget { host: "pgnew", port: 5432, forward: None, user: "u", database: "d", application_name: "dbee-export-1" };
     pg::connect(&mut cmd, &run, &target, "secret-pw", &tls).unwrap();
-    let mut running = run::start(cmd, Limits::default(), None).unwrap();
+    let mut running = start(cmd, Limits::default(), None).unwrap();
     let mut out = String::new();
     running.take_stdout().unwrap().read_to_string(&mut out).unwrap();
     assert!(running.wait().unwrap().success());
@@ -191,7 +204,7 @@ fn tool_reads_stdin_and_writes_stdout_only() {
     let cat = script(&base, "cat-tool", "echo started >&2; cat; echo done >&2");
     let mut cmd = ToolCommand::new(&cat, &run);
     cmd.stdin = true;
-    let mut running = run::start(cmd, Limits::default(), None).unwrap();
+    let mut running = start(cmd, Limits::default(), None).unwrap();
     let mut stdin = running.take_stdin().unwrap();
     let mut stdout = running.take_stdout().unwrap();
     assert!(running.take_stdin().is_none() && running.take_stdout().is_none());
@@ -214,13 +227,13 @@ fn tool_reads_stdin_and_writes_stdout_only() {
     // Without stdin the tool reads an empty input; without stdout dbee gets none.
     let mut cmd = ToolCommand::new(&cat, &run);
     cmd.stdout = false;
-    let mut running = run::start(cmd, Limits::default(), None).unwrap();
+    let mut running = start(cmd, Limits::default(), None).unwrap();
     assert!(running.take_stdin().is_none() && running.take_stdout().is_none());
     assert!(running.wait().unwrap().success());
 
     // A program that is not there is an error naming the tool, not a panic.
     let cmd = ToolCommand::new(base.join("no-such-tool"), &run);
-    match run::start(cmd, Limits::default(), None) {
+    match start(cmd, Limits::default(), None) {
         Err(RunError::Start { tool, .. }) => assert_eq!(tool, "no-such-tool"),
         other => panic!("{other:?}"),
     }
@@ -240,7 +253,7 @@ fn tool_output_is_ringed_and_hides_the_password() {
     cmd.hide.push("hunter22".into());
     let limits = Limits { ring_lines: 50, ring_bytes: 16 * 1024, ..Limits::default() };
     let (on_line, rx) = line_channel();
-    let ended = run::start(cmd, limits, on_line).unwrap().wait().unwrap();
+    let ended = start(cmd, limits, on_line).unwrap().wait().unwrap();
     assert_eq!(ended.exit, Exit::Code(3));
     assert!(!ended.success());
     assert!(ended.lines.len() <= 50 && ended.lines.iter().map(String::len).sum::<usize>() <= 16 * 1024);
@@ -261,7 +274,7 @@ fn cancel_sends_sigterm_then_sigkill() {
     let stubborn = script(&base, "stubborn", "trap 'echo got-term >&2' TERM; echo ready >&2; while :; do sleep 0.05; done");
     let limits = Limits { grace: Duration::from_millis(800), ..Limits::default() };
     let (on_line, rx) = line_channel();
-    let running = run::start(ToolCommand::new(&stubborn, &run), limits, on_line).unwrap();
+    let running = start(ToolCommand::new(&stubborn, &run), limits, on_line).unwrap();
     assert_eq!(rx.recv_timeout(Duration::from_secs(10)).unwrap(), "ready");
     let canceller = running.canceller();
     let at = Instant::now();
@@ -277,7 +290,7 @@ fn cancel_sends_sigterm_then_sigkill() {
     // A tool that ends on TERM ends at once, by that signal.
     let polite = script(&base, "polite", "echo ready >&2; exec sleep 30");
     let (on_line, rx) = line_channel();
-    let running = run::start(ToolCommand::new(&polite, &run), Limits::default(), on_line).unwrap();
+    let running = start(ToolCommand::new(&polite, &run), Limits::default(), on_line).unwrap();
     assert_eq!(rx.recv_timeout(Duration::from_secs(10)).unwrap(), "ready");
     let at = Instant::now();
     running.canceller().cancel();
@@ -287,7 +300,7 @@ fn cancel_sends_sigterm_then_sigkill() {
 
     // Cancelling a tool that already ended does nothing.
     let quick = script(&base, "quick", "exit 0");
-    let running = run::start(ToolCommand::new(&quick, &run), Limits::default(), None).unwrap();
+    let running = start(ToolCommand::new(&quick, &run), Limits::default(), None).unwrap();
     let canceller = running.canceller();
     let ended = running.wait().unwrap();
     canceller.cancel();
@@ -300,7 +313,7 @@ fn kill_on_drop_kills_the_tool() {
     let run = RunDir::create(&base).unwrap();
     let stubborn = script(&base, "stubborn", "trap '' TERM; echo ready >&2; exec sleep 30");
     let (on_line, rx) = line_channel();
-    let running = run::start(ToolCommand::new(&stubborn, &run), Limits::default(), on_line).unwrap();
+    let running = start(ToolCommand::new(&stubborn, &run), Limits::default(), on_line).unwrap();
     assert_eq!(rx.recv_timeout(Duration::from_secs(10)).unwrap(), "ready");
     let pid = running.pid();
     assert!(alive(pid));
@@ -354,7 +367,7 @@ fn pgpass_escapes_read_by_real_libpq() {
         pg::connect(&mut cmd, &run, &target, password, &tls).unwrap();
         cmd.flag("--schema-only");
         cmd.stdout = false;
-        let ended = run::start(cmd, Limits::default(), None).unwrap().wait().unwrap();
+        let ended = start(cmd, Limits::default(), None).unwrap().wait().unwrap();
         assert_eq!(catcher.join().unwrap().as_deref(), Some(password), "{ended:?}");
         assert!(!ended.success());
         assert!(ended.lines.iter().all(|l| !l.contains(password)), "{:?}", ended.lines);
@@ -372,7 +385,7 @@ fn my_cnf_escapes_read_by_real_tools() {
         // MariaDB's own reader, as mariadb-dump would start.
         let mut cmd = ToolCommand::new(&mariadb_dump, &run);
         cmd.option("--defaults-file", &my_cnf).unwrap().flag("--print-defaults");
-        let mut running = run::start(cmd, Limits::default(), None).unwrap();
+        let mut running = start(cmd, Limits::default(), None).unwrap();
         let mut out = String::new();
         running.take_stdout().unwrap().read_to_string(&mut out).unwrap();
         assert!(running.wait().unwrap().success());
@@ -381,7 +394,7 @@ fn my_cnf_escapes_read_by_real_tools() {
         // MySQL's own reader (`-s` shows the password).
         let mut cmd = ToolCommand::new(&print_defaults, &run);
         cmd.option("--defaults-file", &my_cnf).unwrap().flag("-s").flag("client");
-        let mut running = run::start(cmd, Limits::default(), None).unwrap();
+        let mut running = start(cmd, Limits::default(), None).unwrap();
         let mut out = String::new();
         running.take_stdout().unwrap().read_to_string(&mut out).unwrap();
         assert!(running.wait().unwrap().success());
@@ -403,7 +416,7 @@ fn names_after_double_dash_are_not_options_for_real_tools() {
         let mut cmd = ToolCommand::new(tool, &run);
         mysql::connect(&mut cmd, &run, family, "root", "pw", closed, &tls).unwrap();
         cmd.names(&["--help", "--xml"]).unwrap();
-        let mut running = run::start(cmd, Limits::default(), None).unwrap();
+        let mut running = start(cmd, Limits::default(), None).unwrap();
         let mut out = String::new();
         running.take_stdout().unwrap().read_to_string(&mut out).unwrap();
         let ended = running.wait().unwrap();
