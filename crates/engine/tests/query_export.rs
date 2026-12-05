@@ -1,4 +1,4 @@
-//! `query.export` (M4.10): a query result to a file. A complete result is written from the rows
+//! `query.export`: a query result to a file. A complete result is written from the rows
 //! held, without the server; a cut one that only reads runs again in full on a connection of its
 //! own, in a read-only transaction, with the tab's session settings copied; a statement that may
 //! change data never runs twice, and then only the rows shown are written.

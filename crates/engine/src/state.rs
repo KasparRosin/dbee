@@ -101,7 +101,7 @@ pub struct Connected {
     /// The running `edit.apply` job and its gate: `table.cancel` on its tab cancels it until it
     /// decides to commit (one Apply runs at a time).
     pub(crate) apply_gate: Option<(JobId, Arc<ApplyGate>, Arc<Stop>)>,
-    /// A database import replacing this database runs (arch §4.4): its job and the database. Table
+    /// A database import replacing this database runs: its job and the database. Table
     /// tabs of that database refuse loads, counts, Apply and refresh meanwhile
     /// (`cmd::database::replace_blocks`).
     pub replacing: Option<(JobId, String)>,
@@ -757,7 +757,7 @@ impl TableTab {
 pub enum Tab {
     Table(TableTab),
     Query(QueryTab),
-    /// The page that previews, matches and runs one import of a file (arch §3.2).
+    /// The page that previews, matches and runs one import of a file.
     Import(crate::cmd::import::ImportTab),
 }
 
@@ -811,7 +811,7 @@ impl Tab {
     }
 }
 
-/// An import tab's title (flows §4.1, §5): `Import into prices`; `New table in public`, SQLite's
+/// An import tab's title: `Import into prices`; `New table in public`, SQLite's
 /// `New table` (its one schema, `main`, goes unsaid).
 fn import_title(into: &crate::cmd::import::ImportInto) -> String {
     match into {
@@ -854,11 +854,11 @@ pub struct State {
     /// The transfers that run, at most one per connection ([`crate::transfers`]).
     pub transfers: Vec<crate::transfers::Transfer>,
     /// The last transfer's outcome: its result, or its error's `{code, message, data}`; with a
-    /// database tool's `command` and `output` (arch §3.3). In memory only, never logged.
+    /// database tool's `command` and `output`. In memory only, never logged.
     pub last_transfer: Option<Json>,
     /// The last tool search per open connection (`database.findTools`), dropped with it.
     pub tools: Vec<(ConnectionId, crate::cmd::database::ToolState)>,
-    /// Interrupted MySQL-family replaces found on the open connections (arch §5.7).
+    /// Interrupted MySQL-family replaces found on the open connections.
     pub leftovers: Vec<crate::cmd::database::Leftover>,
 }
 
@@ -919,8 +919,8 @@ impl State {
     }
 
     /// Opens an import tab into `into` on `connection`, or brings forward the one already open
-    /// for it (flows §1: opening Import on a table whose page is open focuses that tab); its id.
-    #[cfg_attr(not(test), expect(dead_code, reason = "`table.import` and `schema.importNewTable` open it with `dialog: true` (M4.16, M4.18)"))]
+    /// for it (opening Import on a table whose page is open focuses that tab); its id.
+    #[cfg_attr(not(test), expect(dead_code, reason = "`table.import` and `schema.importNewTable` are to open it with `dialog: true`"))]
     pub(crate) fn open_import(&mut self, connection: ConnectionId, into: crate::cmd::import::ImportInto) -> TabId {
         let open = self.tabs.iter().find_map(|t| match t {
             Tab::Import(i) if i.connection == connection && i.into == into => Some(i.id),

@@ -131,7 +131,7 @@ pub fn save_folder(dir: Option<&Path>, which: Folder, folder: &Path) -> Result<(
     }
 }
 
-/// The export dialog's last choices (flows §2.2), kept as `"exportOptions": {format, header,
+/// The export dialog's last choices, kept as `"exportOptions": {format, header,
 /// delimiter}`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExportOptions {
@@ -178,7 +178,7 @@ pub fn save_export_options(dir: Option<&Path>, o: &ExportOptions) -> Result<(), 
     save_field(dir, EXPORT_OPTIONS, serde_json::json!({ "format": o.format, "header": o.header, "delimiter": o.delimiter }))
 }
 
-/// A family of database tools (arch §5.1): a tool of one family works with its servers only.
+/// A family of database tools: a tool of one family works with its servers only.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ToolFamily {
     Postgres,

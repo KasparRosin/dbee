@@ -1,4 +1,4 @@
-//! JSON (spec §3.1 "Values", flows §2.2): one array of objects, one per row, each column's value by
+//! JSON: one array of objects, one per row, each column's value by
 //! its class. The value rules are the clipboard's too (`copy.rs` calls [`push_value`]), so a copy
 //! and an export write a value alike.
 //!

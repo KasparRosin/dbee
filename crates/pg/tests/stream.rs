@@ -1,4 +1,4 @@
-//! Streaming tests (`Connection::stream`, arch §2.1) against every Postgres server in `db.servers`
+//! Streaming tests (`Connection::stream`) against every Postgres server in `db.servers`
 //! (`cargo xtask testdb up`), one of them through the test sshd. The large results are generated
 //! by the query itself; the one test that writes uses a `scratch` table of its own and drops it.
 //!
@@ -486,8 +486,8 @@ async fn pg_stream_refuses_a_writing_with() {
     }
 }
 
-/// Only `SELECT`, `VALUES`, `TABLE` and a `WITH` whose main statement is a `SELECT` are streamed
-/// (arch §2.1, §3.6 Q3); anything else is refused before it is sent.
+/// Only `SELECT`, `VALUES`, `TABLE` and a `WITH` whose main statement is a `SELECT` are streamed;
+/// anything else is refused before it is sent.
 #[tokio::test]
 async fn pg_streams_only_select_values_table_with_select() {
     let db = require_testdb!();

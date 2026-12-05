@@ -242,7 +242,7 @@ pub(crate) fn comes_later() -> EngineError {
     disabled(COMES_LATER)
 }
 
-/// The `dialog` param: menu-style invocation (arch §3.1), which opens the command's dialog and
+/// The `dialog` param: menu-style invocation, which opens the command's dialog and
 /// does nothing else.
 pub(crate) fn dialog_param(params: &Json) -> Result<bool, EngineError> {
     p::bool_or(params, "dialog", false)

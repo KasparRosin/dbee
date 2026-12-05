@@ -14,7 +14,7 @@ use dbee_sql::lexer::{TokenKind, tokenize};
 use dbee_sql::splitter::{Piece, Splitter};
 use dbee_testkit::{Server, TestDb};
 
-/// Postgres's `pg_dump` of exactly this major (plan §1), from its install folder.
+/// Postgres's `pg_dump` of exactly this major, from its install folder.
 fn pg_dump(major: u32) -> Option<PathBuf> {
     let path = PathBuf::from(format!("/usr/lib/postgresql/{major}/bin/pg_dump"));
     let out = Command::new(&path).arg("--version").output().ok()?;

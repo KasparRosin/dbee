@@ -1,4 +1,4 @@
-//! Streaming one statement's rows (`Connection::stream`, arch §2.1) through a cursor:
+//! Streaming one statement's rows (`Connection::stream`) through a cursor:
 //! `DECLARE dbee_export NO SCROLL CURSOR FOR <statement>`, then `FETCH FORWARD` until the rows end,
 //! each fetch read as the batches go out.
 //!
@@ -182,7 +182,7 @@ async fn end(conn: &PgConnection, own: bool, declared: bool, ran: Result<StreamE
 }
 
 /// The one statement of `sql`, when it reads: `SELECT`, `VALUES`, `TABLE`, or `WITH` whose main
-/// statement is one of them (arch §2.1, §3.6 Q3), each maybe in parentheses, by
+/// statement is one of them, each maybe in parentheses, by
 /// [`dbee_sql::rerun::main_word`], which a query export's re-run reads too. Anything else is
 /// refused; what the server would still let write (a row lock, a writing function) its read-only
 /// transaction refuses, or, in the user's transaction, `DECLARE` (no writing `WITH` in a cursor).

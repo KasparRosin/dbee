@@ -1,4 +1,4 @@
-//! Which statements dbee may run a second time (arch §3.6 Q3): a query result's export runs its
+//! Which statements dbee may run a second time: a query result's export runs its
 //! statement again in full only when the statement reads, and the Postgres driver streams only a
 //! statement whose main word reads. One reading of a statement for both.
 //!
@@ -161,7 +161,7 @@ pub fn user_variables(d: Dialect, text: &str) -> Vec<String> {
     out
 }
 
-/// The statement that starts the read-only transaction a re-run runs in (arch §2.1): Postgres's
+/// The statement that starts the read-only transaction a re-run runs in: Postgres's
 /// `BEGIN READ ONLY`, MySQL's `START TRANSACTION READ ONLY`, SQLite's `PRAGMA query_only = ON`
 /// (which a read-only SQLite connection has already, and refuses to reset).
 pub fn begin_read_only(d: Dialect) -> &'static str {
