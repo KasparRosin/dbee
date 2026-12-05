@@ -110,6 +110,8 @@ pub(crate) struct ExportForm {
     /// An extension of another format was typed: FORMAT no longer changes it.
     typed: bool,
     error: Option<String>,
+    /// The error last scrolled into view: a new one is, once (the body may scroll, flows §6).
+    error_seen: Option<String>,
     /// FILE as last looked at, and whether a file is there.
     checked: Option<(String, bool)>,
     /// The ticket of CHOOSE's picker while it is open.
@@ -153,6 +155,7 @@ impl ExportForm {
             file,
             typed: false,
             error: None,
+            error_seen: None,
             checked: None,
             ticket: None,
         }
@@ -348,13 +351,17 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut ExportForm, pickers: &mut pic
                 tags.tag_value("dialog-file", &r, whole.as_str());
                 if let (Some(e), Some(line)) = (&form.error, &field.error) {
                     tags.tag_value("dialog-file-error", line, e.as_str());
+                    if form.error_seen.as_ref() != Some(e) {
+                        ui.scroll_to_rect(line.rect, None);
+                    }
                 }
+                form.error_seen.clone_from(&form.error);
                 let r = ui.add(BoxButton::outline("Choose"));
                 tags.tag("dialog-choose", &r);
                 choose = r.clicked();
             });
             if form.error.is_none() {
-                note_line(ui, there.then_some(REPLACES), tags);
+                note_line(ui, there.then_some(REPLACES), short, tags);
             }
             buttons[0].enabled = !form.file.trim().is_empty() && (form.format != Format::Sql || !form.sql_table.trim().is_empty());
         })
@@ -453,16 +460,18 @@ fn options(ui: &mut Ui, form: &mut ExportForm, short: bool, tags: &mut Tags) {
     }
 }
 
-/// The grey line under FILE (`Replaces the file there.`), or its room kept.
-fn note_line(ui: &mut Ui, note: Option<&str>, tags: &mut Tags) {
-    ui.add_space(FIELD_GAP);
+/// The grey line under FILE (`Replaces the file there.`), or its room kept; in a short window
+/// no room is kept (flows-db §7), so the body need not scroll for a line that isn't there.
+fn note_line(ui: &mut Ui, note: Option<&str>, short: bool, tags: &mut Tags) {
     match note {
         Some(words) => {
+            ui.add_space(FIELD_GAP);
             let t = theme::tokens(ui.ctx());
             let r = ui.add(egui::Label::new(Text::Small.rich(words).color(t.text_muted)));
             tags.tag_value("dialog-file-note", &r, words);
         }
-        None => ui.add_space(Text::Small.line()),
+        None if short => {}
+        None => ui.add_space(FIELD_GAP + Text::Small.line()),
     }
 }
 

@@ -212,6 +212,36 @@ fn file_errors_show_under_file_and_the_dialog_stays() {
     assert_eq!(ui.tag("dialog-ok").and_then(|t| t.get("enabled").cloned()), Some(json!(false)), "EXPORT off with no file");
 }
 
+/// The rect `ui.inspect` gives `id`.
+fn rect(ui: &mut Ui, id: &str) -> egui::Rect {
+    let r = ui.tag(id).and_then(|t| t.get("rect").cloned()).unwrap_or_else(|| panic!("{id} drawn"));
+    let n = |i: usize| r[i].as_f64().unwrap_or_default() as f32;
+    egui::Rect::from_min_size(egui::pos2(n(0), n(1)), egui::vec2(n(2), n(3)))
+}
+
+/// At the smallest window the dialog's body scrolls; an error under FILE that EXPORT brings is
+/// scrolled into view, not left below the fold with only its red edge showing.
+#[test]
+fn a_file_error_in_the_small_window_is_scrolled_into_view() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = Ui::connected_in(db, egui::vec2(640.0, 420.0));
+    ui.open("shop", "orders");
+    ui.until("the page", |ui| ui.table()["loading"].is_null());
+    ui.execute("test.fakeTransfer", json!({ "ms": 600 }));
+    menu(&mut ui, "File", "table.export");
+    ui.until("the export dialog", |ui| ui.tag("dialog-file").is_some());
+    let path = ui.home.home.join("no-such-folder").join("orders.csv");
+    type_file(&mut ui, &path);
+    ui.click("dialog-ok");
+    ui.frame();
+    ui.frame();
+    assert_eq!(ui.value("dialog-file-error"), json!("This folder doesn't exist."));
+    // Tags are clipped to what shows: a line cut by the body's edge is shorter than its 16.
+    let (error, ok) = (rect(&mut ui, "dialog-file-error"), rect(&mut ui, "dialog-ok"));
+    assert!(error.height() >= 15.0, "the whole error line shows, not {:.1} px of it: {error:?}", error.height());
+    assert!(error.bottom() <= ok.top() - 20.0, "above the buttons' gap: {error:?}, {ok:?}");
+}
+
 #[test]
 fn a_file_already_there_is_replaced_without_a_second_question() {
     let db = dbee_testkit::require_testdb!();
