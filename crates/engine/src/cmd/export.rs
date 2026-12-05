@@ -1413,6 +1413,30 @@ mod tests {
         assert!(!folder.exists());
     }
 
+    /// Closing one connection stops its own transfer and leaves another connection's running.
+    #[test]
+    fn closing_one_connection_leaves_another_connections_transfer_running() {
+        let (mut s, a, b) = two_connections();
+        let start = |s: &mut Session, connection: ConnectionId| {
+            let stop = Arc::new(Stop::default());
+            let started = Started {
+                kind: TransferKind::Export,
+                connection,
+                from: crate::transfers::TransferFrom::Schema("shop".into()),
+                file: None,
+                stop: Arc::clone(&stop),
+                progress: Arc::default(),
+            };
+            crate::transfers::start(s, "schema.exportTables", started, std::future::pending(), |_| {});
+            stop
+        };
+        let (stop_a, stop_b) = (start(&mut s, a), start(&mut s, b));
+        s.run_blocking("connection.close", json!({ "connection": a.0, "force": true }), Duration::from_secs(10)).unwrap();
+        assert!(stop_a.is_set(), "the closed connection's transfer is stopped");
+        assert!(!stop_b.is_set(), "the other connection's transfer runs on");
+        assert_eq!(s.state.transfers.iter().map(|t| t.connection).collect::<Vec<_>>(), [b]);
+    }
+
     /// A table tab's rows are its own connection's: `table.export` from the tab, naming another
     /// connection, is refused before anything is written.
     #[test]
