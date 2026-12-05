@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
 use dbee_core::TableRef;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 #[cfg(feature = "fakes")]
@@ -237,18 +237,78 @@ impl Progress {
     }
 }
 
+/// A stable code with the engine's sentence (arch §3.3, "Words"): how `why`, `whatToDo`, each
+/// `differs` item and each warning are given. The UI may word `code` itself or show `message` as it
+/// is; object names sit in fields of their own, never only in the sentence.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Words {
+    pub code: String,
+    /// A full sentence.
+    pub message: String,
+}
+
+impl Words {
+    pub fn new(code: impl Into<String>, message: impl Into<String>) -> Words {
+        Words { code: code.into(), message: message.into() }
+    }
+}
+
 /// A warning a finished transfer carries in its result's `warnings` (arch §3.3): a stable code, the
-/// object it is about, and a sentence the UI may show as it is.
+/// object it is about when there is one, and a sentence the UI may show as it is.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Warning {
-    /// `sequenceNotAdvanced`, `contentlessFullText`, `settingDropped` or `routineGrantsNotKept`.
-    pub code: String,
+    pub code: WarningCode,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub object: Option<String>,
     pub message: String,
 }
 
 /// The codes a [`Warning`] has so far.
-pub const WARNING_CODES: &[&str] = &["sequenceNotAdvanced", "contentlessFullText", "settingDropped", "routineGrantsNotKept"];
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum WarningCode {
+    /// A table import without UPDATE on the sequence (arch §3.5).
+    SequenceNotAdvanced,
+    /// A SQLite export's contentless full-text table (arch §5.9).
+    ContentlessFullText,
+    /// A `SET` the executor dropped for an older server (arch §5.6).
+    SettingDropped,
+    /// MySQL: a routine's grants were not kept (arch §5.7.2).
+    RoutineGrantsNotKept,
+    /// A foreign key already had rows referencing nothing before the replace; it was left so
+    /// (Postgres: added again `NOT VALID`).
+    ForeignKeyDamagedBefore,
+    /// A view already failed before the replace; it was left as it was.
+    ViewBrokenBefore,
+}
+
+impl WarningCode {
+    pub const ALL: [WarningCode; 6] = [
+        WarningCode::SequenceNotAdvanced,
+        WarningCode::ContentlessFullText,
+        WarningCode::SettingDropped,
+        WarningCode::RoutineGrantsNotKept,
+        WarningCode::ForeignKeyDamagedBefore,
+        WarningCode::ViewBrokenBefore,
+    ];
+
+    /// The code as serialized (`sequenceNotAdvanced`, …).
+    pub fn id(self) -> &'static str {
+        match self {
+            WarningCode::SequenceNotAdvanced => "sequenceNotAdvanced",
+            WarningCode::ContentlessFullText => "contentlessFullText",
+            WarningCode::SettingDropped => "settingDropped",
+            WarningCode::RoutineGrantsNotKept => "routineGrantsNotKept",
+            WarningCode::ForeignKeyDamagedBefore => "foreignKeyDamagedBefore",
+            WarningCode::ViewBrokenBefore => "viewBrokenBefore",
+        }
+    }
+
+    /// The code named `id`.
+    pub fn parse(id: &str) -> Option<WarningCode> {
+        WarningCode::ALL.into_iter().find(|c| c.id() == id)
+    }
+}
 
 /// The errors of the export and import commands (contract §3.5, arch §3.2 `badMapping`) with
 /// their `data`; [`TransferError::into_error`] makes the `EngineError::Db` a command answers.
