@@ -7,11 +7,12 @@
 //! invocation) checks the target, pushes `UiRequest::Dialog` with what the dialog shows and does
 //! nothing else.
 //!
-//! `table.export` to CSV runs on every engine (M4.6, M4.7): `SELECT *` of the table streamed on a
-//! side connection (`Purpose::Transfer`, through the session's tunnel) into a `PartFile` beside
-//! the file, which takes the file's place only when every row is written. Another format, a
-//! table tab with a filter, `schema.exportTables` and `query.export` answer
-//! [`super::COMES_LATER`] (M4.8–M4.10).
+//! `table.export` runs on every engine in every format (M4.6–M4.8): `SELECT *` of the table
+//! streamed on a side connection (`Purpose::Transfer`, through the session's tunnel) into a
+//! `PartFile` beside the file, which takes the file's place only when every row is written. CSV
+//! takes `delimiter` and `header`; SQL takes `sqlTable`, the name the INSERTs write into (the
+//! table's own name when not given); JSON and JSON Lines take nothing. A table tab with a filter,
+//! `schema.exportTables` and `query.export` answer [`super::COMES_LATER`] (M4.9, M4.10).
 
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -159,15 +160,11 @@ fn table_export(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> 
     p::opt_str(params, "sqlTable")?;
     let path = needed_path(s, params, "path")?;
     let format = p::opt_str(params, "format")?.unwrap_or("csv");
-    // The other formats come with M4.8.
-    if format != "csv" {
-        return Err(comes_later());
-    }
     if let Some(why) = crate::transfers::busy_reason(s, id) {
         return Err(disabled(why));
     }
     let catalog = super::table::catalog(s, Which::Id(id))?;
-    super::table::lookup(&catalog, &table)?;
+    let columns = super::table::lookup(&catalog, &table)?.columns.clone();
     let total = match tab.and_then(|t| s.state.tab(t)) {
         // A tab's filters and sort (M4.9): until then only a tab that shows every row exports.
         Some(Tab::Table(t)) if t.applied != dbee_sql::filter::Condition::None => return Err(comes_later()),
@@ -180,6 +177,18 @@ fn table_export(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> 
     let header = p::bool_or(params, "header", true)?;
     let delimiter = p::opt_str(params, "delimiter")?.unwrap_or(",");
     let options = CsvOptions { delimiter: Delimiter::from_text(delimiter).unwrap_or_default(), header };
+    let written = match format {
+        "json" => Format::Json,
+        "jsonl" => Format::JsonLines,
+        "sql" => {
+            let name = p::opt_str(params, "sqlTable")?.unwrap_or(&table.name);
+            if name.trim().is_empty() || name.contains('\0') {
+                return Err(bad("`sqlTable` names the table the INSERTs write into"));
+            }
+            Format::Sql { dialect: s.state.dialect(Which::Id(id)), table: name.to_owned(), columns }
+        }
+        _ => Format::Csv(options),
+    };
     // An armed session's fakes stand in for the export, after the real refusals: the UI lane's
     // tests drive a timed fake export (`test.fakeTransfer`).
     #[cfg(feature = "fakes")]
@@ -190,7 +199,7 @@ fn table_export(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> 
     let stop = Arc::new(Stop::default());
     let progress = Arc::new(Progress::new(total, None, None));
     let open = crate::transfers::side::open_side_connection(s, id, Purpose::Transfer, Arc::clone(&stop))?;
-    let work = export_csv(open, table.clone(), part, Format::Csv(options), Arc::clone(&stop), Arc::clone(&progress));
+    let work = export_table(open, table.clone(), part, written, Arc::clone(&stop), Arc::clone(&progress));
     let from = match tab {
         Some(t) => TransferFrom::Tab(t),
         None => TransferFrom::Table(table),
@@ -266,7 +275,7 @@ fn overwrite_question(path: &Path) -> EngineError {
 /// connection is dropped at the end, which ends whatever it still had on the server (the
 /// transaction its `autocommit = 0` opened with the `SELECT`). Anything but a whole stream leaves
 /// no file: the part file is deleted as it is dropped.
-async fn export_csv(
+async fn export_table(
     open: impl Future<Output = Result<Arc<dyn dbee_driver::Connection>, crate::transfers::side::SideError>> + Send,
     table: TableRef,
     part: PartFile,
@@ -297,6 +306,8 @@ async fn export_csv(
         return Err(cancelled());
     }
     let written = match (ended, streamed) {
+        // A value the format cannot write (SQL's literals): not the file's fault.
+        (Err(e), _) if e.kind() == std::io::ErrorKind::InvalidData => return Err(db_failed(&DbError::Other(e.to_string()))),
         (Err(e), _) => return Err(file_failed(&dest, e.to_string())),
         (Ok(_), Err(e)) => return Err(db_failed(&e)),
         (Ok(Ended::Stopped), Ok(_)) => return Err(cancelled()),

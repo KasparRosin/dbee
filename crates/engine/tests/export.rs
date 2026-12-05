@@ -499,3 +499,105 @@ fn million_rows_memory_sample_sqlite() {
     million_rows_sample(&t);
 }
 
+/// The servers and the file a test of every engine family runs on: one Postgres, MySQL, MariaDB
+/// and SQLite each.
+fn one_per_engine() -> Vec<TestTarget> {
+    common::engine_targets().into_iter().filter(|t| ["pgnew", "mysql80", "mariadbnew", "sqlite"].contains(&t.name().as_str())).collect()
+}
+
+/// A scratch table of each engine's own types, with NULL, empty and awkward values, made before
+/// the session connects so its catalog has it: its name and the column list's DDL.
+fn awkward_table(t: &TestTarget) -> (Scratch<'_>, String, &'static str) {
+    let table = unique("export_fmt");
+    let (ddl, rows) = match common::kind_of(t) {
+        dbee_config::DbKind::Postgres => (
+            "id int PRIMARY KEY, name text, note varchar(20), raw bytea, doc jsonb, amount numeric(12,3), at timestamptz, flag boolean",
+            "(1, 'it''s', NULL, '\\x00ff', '{\"a\": [1, \"x\\\\y\"], \"b\": {\"c\": null}}', 12.5, '2025-01-02 03:04:05+00', true), \
+             (2, '', 'back\\slash', NULL, NULL, -0.001, NULL, false), \
+             (3, NULL, 'ünï \"q\"', '\\x', '[]', NULL, NULL, NULL)",
+        ),
+        dbee_config::DbKind::MySql | dbee_config::DbKind::MariaDb => (
+            "id INT PRIMARY KEY, name TEXT, note VARCHAR(20), raw VARBINARY(16), doc JSON, amount DECIMAL(12,3), at DATETIME(3), flag TINYINT(1)",
+            "(1, 'it''s', NULL, 0x00FF, '{\"a\": [1, \"x\\\\\\\\y\"], \"b\": {\"c\": null}}', 12.5, '2025-01-02 03:04:05', 1), \
+             (2, '', 'back\\\\slash', NULL, NULL, -0.001, NULL, 0), \
+             (3, NULL, 'ünï \"q\"', X'', '[]', NULL, NULL, NULL)",
+        ),
+        _ => (
+            "id INTEGER PRIMARY KEY, name TEXT, note VARCHAR(20), raw BLOB, doc JSON, amount NUMERIC, at TEXT, flag INTEGER",
+            "(1, 'it''s', NULL, X'00FF', '{\"a\": [1, \"x\\\\y\"], \"b\": {\"c\": null}}', 12.5, '2025-01-02 03:04:05', 1), \
+             (2, '', 'back\\slash', NULL, NULL, -0.001, NULL, 0), \
+             (3, NULL, 'ünï \"q\"', X'', '[]', NULL, NULL, NULL)",
+        ),
+    };
+    let guard = scratch_table(t, &table, &format!("CREATE TABLE {{t}} ({ddl})"));
+    q(t, &format!("INSERT INTO {}.{table} VALUES {rows}", t.schema("scratch")));
+    (guard, table, ddl)
+}
+
+/// JSON and JSON Lines on one server of each engine: an array of objects and one object per line,
+/// NULL as null, and the JSON column nested as JSON.
+#[test]
+fn json_and_jsonl_nest_json_columns_on_each_engine() {
+    dbee_testkit::require_testdb!();
+    for t in one_per_engine() {
+        let name = t.name();
+        let (_scratch, table, _) = awkward_table(&t);
+        let mut s = connected(&t);
+        let folder = Folder::new();
+        let schema = t.schema("scratch");
+        let path = folder.0.join("t.json");
+        let done = run(&mut s, "table.export", json!({ "schema": schema, "table": table, "path": path, "format": "json" }));
+        assert_eq!(done["rows"], json!(3), "{name}");
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.starts_with('\u{feff}'), "{name}: no byte order mark");
+        let rows: Vec<Json> = serde_json::from_str(&text).unwrap_or_else(|e| panic!("{name}: {e}: {text}"));
+        assert_eq!(rows.len(), 3, "{name}");
+        let by_id = |id: u64| rows.iter().find(|r| r["id"] == json!(id)).unwrap_or_else(|| panic!("{name}: no row {id}: {text}"));
+        assert_eq!(by_id(1)["doc"]["a"], json!([1, "x\\y"]), "{name}: the JSON column nests: {text}");
+        assert_eq!(by_id(1)["doc"]["b"], json!({ "c": null }), "{name}");
+        assert_eq!(by_id(3)["doc"], json!([]), "{name}");
+        assert_eq!((&by_id(2)["doc"], &by_id(3)["name"], &by_id(1)["note"]), (&Json::Null, &Json::Null, &Json::Null), "{name}: NULL is null");
+        assert_eq!((&by_id(2)["name"], &by_id(1)["name"]), (&json!(""), &json!("it's")), "{name}");
+        assert_eq!((&by_id(2)["note"], &by_id(3)["note"]), (&json!("back\\slash"), &json!("ünï \"q\"")), "{name}");
+        // JSON Lines: the same objects, one per line.
+        let path = folder.0.join("t.jsonl");
+        run(&mut s, "table.export", json!({ "schema": schema, "table": table, "path": path, "format": "jsonl" }));
+        let lines: Vec<Json> = std::fs::read_to_string(&path).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert_eq!(lines, rows, "{name}");
+        assert_eq!(folder.names(), ["t.json", "t.jsonl"], "{name}");
+    }
+}
+
+/// SQL INSERTs, the test that matters: run against a scratch table of the same definition on the
+/// same engine, they give back the same rows. One server of each engine.
+#[test]
+fn sql_export_round_trips_on_each_engine() {
+    dbee_testkit::require_testdb!();
+    for t in one_per_engine() {
+        let name = t.name();
+        let (_scratch, table, ddl) = awkward_table(&t);
+        let copy = unique("export_copy");
+        let _copy = scratch_table(&t, &copy, &format!("CREATE TABLE {{t}} ({ddl})"));
+        let mut s = connected(&t);
+        let folder = Folder::new();
+        let schema = t.schema("scratch");
+        let path = folder.0.join("t.sql");
+        // The table name only, as the dialog prefills it; it is run inside the scratch schema.
+        let done = run(&mut s, "table.export", json!({ "schema": schema, "table": table, "path": path, "format": "sql", "sqlTable": copy }));
+        assert_eq!(done["rows"], json!(3), "{name}");
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.starts_with("INSERT INTO "), "{name}: {text}");
+        let into = match common::kind_of(&t) {
+            dbee_config::DbKind::Postgres => format!("SET search_path = {schema};\n{text}"),
+            dbee_config::DbKind::Sqlite => text.clone(),
+            _ => format!("USE {schema};\n{text}"),
+        };
+        q(&t, &into);
+        let all = |table: &str| q(&t, &format!("SELECT * FROM {schema}.{table} ORDER BY id"));
+        assert_eq!(all(&copy), all(&table), "{name}: the statements give back the rows: {text}");
+        // The table name is required to be a name.
+        let e =
+            s.execute("table.export", json!({ "schema": schema, "table": table, "path": folder.0.join("x.sql"), "format": "sql", "sqlTable": "" }));
+        assert_eq!(e.unwrap_err().code(), "badParams", "{name}");
+    }
+}
