@@ -1,5 +1,6 @@
 //! dbee SSH tunnel (layer L2): the host key check against `known_hosts`, key, agent and password
-//! login, and a new direct-tcpip channel for every connection made through the tunnel.
+//! login, and a new direct-tcpip channel for every connection made through the tunnel, in process
+//! ([`Tunnel::connect`]) or for another program through a listener on `127.0.0.1` ([`Tunnel::forward`]).
 //!
 //! Everything the tunnel reads from the machine comes in through [`SshEnv`]: the `.ssh`
 //! directory and the agent. Tests and agent runs pass a throwaway one, so they never touch the
@@ -7,10 +8,12 @@
 //! passphrase or key.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+mod forward;
 pub mod keys;
 pub mod known_hosts;
 mod stream;
 
+pub use forward::Forward;
 pub use stream::TunnelStream;
 
 use std::borrow::Cow;
