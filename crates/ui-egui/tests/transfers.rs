@@ -1184,6 +1184,10 @@ fn a_cut_results_dialog_shows_file_in_the_small_window() {
         let (file, ok) = (rect(&mut ui, "dialog-file"), rect(&mut ui, "dialog-ok"));
         assert!(file.height() >= 27.0, "{case}: FILE whole, not {:.1} px of it: {file:?}", file.height());
         assert!(file.bottom() <= ok.top() - 20.0, "{case}: FILE above the buttons' gap: {file:?}, {ok:?}");
+        if ui.tag("dialog-differs").is_some() {
+            let differs = rect(&mut ui, "dialog-differs");
+            assert!(differs.bottom() <= ok.top() - 20.0, "{case}: the differs line in view: {differs:?}, {ok:?}");
+        }
         ui.key("Escape");
         ui.frame();
     }

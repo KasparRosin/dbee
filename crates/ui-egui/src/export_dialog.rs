@@ -505,8 +505,13 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut ExportForm, pickers: &mut pic
                 let row = file_part(ui, form, short, there, tags);
                 (entered, choose) = (row.entered, row.choose);
                 ui.add_space(DIALOG_BODY_GAP);
+                // What a re-run leaves out is said before FORMAT, whose options would push it
+                // under the body's edge.
+                if !form.differs.is_empty() {
+                    differs_line(ui, &form.differs, tags);
+                    ui.add_space(DIALOG_BODY_GAP);
+                }
                 format_part(ui, form, short, tags);
-                differs_line(ui, &form.differs, tags);
                 tables_part(ui, form, short, tags);
             } else {
                 differs(ui, &form.differs, tags);
@@ -601,10 +606,9 @@ fn file_part(ui: &mut Ui, form: &mut ExportForm, short: bool, there: bool, tags:
 }
 
 /// The `differs` list folded into one line, for a short window: its heading and first item, `and
-/// 2 more`, cut with `…`; the whole list on hover. After the body's gap; nothing without items.
+/// 2 more`, cut with `…`; the whole list on hover. Nothing without items.
 fn differs_line(ui: &mut Ui, items: &[Differ], tags: &mut Tags) {
     let Some(first) = items.first() else { return };
-    ui.add_space(DIALOG_BODY_GAP);
     let t = theme::tokens(ui.ctx());
     let more = match items.len() {
         1 => String::new(),
