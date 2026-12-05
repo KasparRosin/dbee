@@ -776,7 +776,7 @@ fn armed_fake_keeps_the_real_refusals() {
     }
     assert_eq!(s.inspect()["transfers"], json!([]));
 
-    // Postgres, where `database.export`'s real work has landed (M4.27): armed, it runs its fake, but
+    // Postgres, where `database.export` works for real: armed, it runs its fake, but
     // only after every real refusal.
     dbee_testkit::require_testdb!();
     let mut s = connected_to(&common::pg14_target());
