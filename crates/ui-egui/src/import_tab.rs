@@ -443,8 +443,11 @@ pub(crate) fn show(app: &mut DbeeApp, ui: &mut egui::Ui, id: TabId) -> bool {
                 tags.tag_value("import-band", &shown.response, json!({ "heading": heading, "message": message }));
             }
             // ---- the bottom bar, laid out from the bottom so the grid takes the rest
+            // On a page too narrow for the same-key choice beside ROWS, CANCEL and IMPORT, the
+            // choice takes a line of its own above them.
             let rest = ui.available_rect_before_wrap();
-            let split = (rest.bottom() - BAR_H).max(rest.top());
+            let rows = if bottom_width(ui, said, running) > rest.width() { 2.0 } else { 1.0 };
+            let split = (rest.bottom() - rows * BAR_H).max(rest.top());
             let mut bottom = ui.new_child(
                 UiBuilder::new().max_rect(Rect::from_min_max(pos2(rest.left(), split), rest.max)).layout(Layout::left_to_right(Align::Center)),
             );
@@ -606,6 +609,15 @@ fn bottom_bar(
     let t = theme::tokens(ui.ctx());
     let rect = ui.max_rect();
     ui.painter().hline(rect.x_range(), rect.top() + 0.5, egui::Stroke::new(1.0, t.line));
+    // One line, or two: the same-key choice above, the rest below.
+    let (key_rect, end_rect) = if rect.height() >= 2.0 * BAR_H - 0.5 {
+        let mid = rect.top() + BAR_H;
+        (Rect::from_min_max(rect.min, pos2(rect.right(), mid)), Rect::from_min_max(pos2(rect.left(), mid), rect.max))
+    } else {
+        (rect, rect)
+    };
+    let mut left = ui.new_child(UiBuilder::new().max_rect(key_rect).layout(Layout::left_to_right(Align::Center)));
+    let ui = &mut left;
     ui.add_space(FILTER_BAR_PAD_X);
     ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
     let mut key_off = None;
@@ -632,7 +644,10 @@ fn bottom_bar(
         }
     }
     let off = if busy { Some("Reading the file.".to_owned()) } else { said.off.clone().or(key_off) };
-    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+    let mut end = left.new_child(UiBuilder::new().max_rect(end_rect).layout(Layout::right_to_left(Align::Center)));
+    end.spacing_mut().item_spacing = vec2(0.0, 0.0);
+    {
+        let ui = &mut end;
         ui.add_space(FILTER_BAR_PAD_X);
         let run_words = if running { "Importing" } else { "Import" };
         let r = ui.add_enabled(off.is_none() && !running, BoxButton::primary(run_words));
@@ -658,7 +673,26 @@ fn bottom_bar(
         ui.add_space(PAIR_GAP);
         let r = ui.label(Text::Label.rich(said.rows.as_str()).color(t.text_muted));
         tags.tag_value("import-rows", &r, said.rows.as_str());
-    });
+    }
+}
+
+/// The width the bottom bar needs on one line: the same-key choice (or its line), ROWS, CANCEL and
+/// IMPORT with their gaps and the bar's insets.
+fn bottom_width(ui: &egui::Ui, said: &Said, running: bool) -> f32 {
+    let t = theme::tokens(ui.ctx());
+    let text = |job: egui::text::LayoutJob| ui.painter().layout_job(job).size().x;
+    let key = match &said.key {
+        KeyLine::Choose(cols) => {
+            let mut none: Option<&str> = None;
+            text(Words::from("When ").name(cols.as_str()).plain(" is already there").small_job(t.text))
+                + LABEL_GAP
+                + Segmented::caps(&mut none, &SAME_KEY).drawn_width(ui)
+        }
+        KeyLine::Line(line) => text(line_words(line).small_job(t.text_muted)),
+    };
+    let run = BoxButton::primary(if running { "Importing" } else { "Import" }).width(ui);
+    let end = text(Text::Label.job(&said.rows, t.text_muted)) + PAIR_GAP + BoxButton::outline("Cancel").width(ui) + BUTTON_GAP + run;
+    FILTER_BAR_PAD_X + key + PAIR_GAP + end + FILTER_BAR_PAD_X
 }
 
 /// `` `id` `` or `` `order_id, line` ``.

@@ -188,3 +188,53 @@ fn what_stops_the_import_is_in_view_in_the_small_window() {
         assert!(r.top() >= 0.0 && r.bottom() <= 420.0, "{id} in view: {r:?}");
     }
 }
+
+/// The import page at 640 × 420 on `shop.orders`, a file read through the armed preview `preview`.
+fn small_page(db: &dbee_testkit::TestDb, preview: &str) -> Ui {
+    let mut ui = Ui::connected_in(db, egui::vec2(640.0, 420.0));
+    ui.open("shop", "orders");
+    ui.until("the page", |ui| ui.table()["loading"].is_null());
+    ui.execute("test.fakeTransfer", json!({ "preview": preview }));
+    file_menu(&mut ui, "table.import");
+    ui.until("the import page", |ui| ui.tag("import-file").is_some());
+    let path = ui.home.home.join("prices.csv");
+    std::fs::write(&path, "id\n1\n").unwrap();
+    ui.focus("import-file");
+    ui.ctrl("A");
+    ui.text(&path.display().to_string());
+    ui.key("Enter");
+    ui.until("the draft", |ui| ui.tag("import-grid").is_some() && ui.document()["import"]["previewing"].is_null());
+    ui.frame();
+    ui
+}
+
+/// At 640 × 420 the read-as row keeps DELIMITER, DECIMAL and DATES whole and apart, and the bottom
+/// bar keeps the same-key choice clear of ROWS, CANCEL and IMPORT, all in view; the key column's
+/// mark is the key icon, not a letter, and no line shows a name's backticks.
+#[test]
+fn the_small_window_keeps_the_read_as_row_and_the_bottom_bar_apart() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = small_page(db, "table");
+    let read_as = ["import-delimiter", "import-decimal", "import-dates"];
+    let bottom = ["import-same-key", "import-rows", "import-cancel", "import-run"];
+    for id in read_as.iter().chain(&bottom) {
+        let r = ui.drawn(id);
+        assert!(r.left() >= 0.0 && r.right() <= 640.0 && r.top() >= 0.0 && r.bottom() <= 420.0, "{id} in view: {r:?}");
+    }
+    for id in read_as {
+        assert!(ui.drawn(id).width() >= 120.0, "{id} whole: {:?}", ui.drawn(id));
+    }
+    for (i, a) in read_as.iter().enumerate() {
+        for b in &read_as[i + 1..] {
+            assert!(!ui.drawn(a).intersects(ui.drawn(b)), "{a} and {b} apart");
+        }
+    }
+    let choice = ui.drawn("import-same-key");
+    for id in &bottom[1..] {
+        assert!(!choice.intersects(ui.drawn(id)), "the same-key choice and {id} apart: {choice:?} {:?}", ui.drawn(id));
+    }
+    let texts = ui.texts();
+    assert!(!texts.iter().any(|(_, g)| g.text().contains('⚿')), "the key mark is the icon");
+    let ticked: Vec<String> = texts.iter().map(|(_, g)| g.text().to_owned()).filter(|t| t.contains('`')).collect();
+    assert!(ticked.is_empty(), "no backticks drawn: {ticked:?}");
+}
