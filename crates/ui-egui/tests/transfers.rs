@@ -298,3 +298,142 @@ fn a_failed_export_says_so_until_closed() {
     ui.frames_while(|_| true, 10.0, |_, _| {});
     assert!(ui.tag("notice").is_some(), "a failure stays until closed");
 }
+
+// ---- S3: every format, and a query result's export ------------------------------------------------
+
+/// A query tab on pg14 that ran `sql`, its result shown.
+fn ran(db: &dbee_testkit::TestDb, sql: &str) -> Ui {
+    let mut ui = Ui::connected(db);
+    ui.execute("tab.newQuery", json!({ "text": sql }));
+    ui.execute("query.run", json!({}));
+    ui.until("the result", |ui| {
+        ui.document()["query"]["running"].is_null() && ui.document()["query"]["results"].as_array().is_some_and(|r| !r.is_empty())
+    });
+    ui.frame();
+    ui
+}
+
+/// The result bar's EXPORT opens the query export dialog.
+fn query_dialog(ui: &mut Ui) {
+    ui.click("query-export");
+    ui.until("the query export dialog", |ui| ui.tag("dialog-file").is_some());
+}
+
+#[test]
+fn a_query_result_exports_from_the_result_bar() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = ran(db, "select id, status from shop.orders order by id limit 3");
+    ui.execute("test.fakeTransfer", json!({ "ms": 400 }));
+    assert_eq!(ui.value("query-export"), json!({ "state": "ready", "share": null }), "EXPORT on once a result shows");
+    query_dialog(&mut ui);
+    assert_eq!(dialog(&mut ui), json!("queryExport"));
+    let text = ui.value("dialog-text");
+    assert!(text.as_str().is_some_and(|t| t.starts_with("The 3 rows of select ") && t.ends_with('.')), "all rows held: {text}");
+    assert!(ui.tag("dialog-differs").is_none(), "nothing runs again, so nothing differs");
+    ui.click("dialog-format-sql");
+    ui.frame();
+    assert_eq!(ui.value("dialog-sql-table"), json!("query_1"), "TABLE NAME from the tab's title");
+    let path = ui.home.home.join("result.sql");
+    type_file(&mut ui, &path);
+    ui.key("Enter");
+    ui.frame();
+    assert!(dialog(&mut ui).is_null(), "EXPORT started it");
+    ui.until("the notice", |ui| ui.tag("notice").is_some());
+    assert_eq!(ui.value("notice"), json!("Exported 48,210 rows to result.sql"));
+}
+
+#[test]
+fn the_options_row_keeps_its_height_across_formats() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = ran(db, "select 1 as n");
+    ui.execute("test.fakeTransfer", json!({}));
+    query_dialog(&mut ui);
+    let mut tops = Vec::new();
+    for f in ["csv", "json", "jsonl", "sql"] {
+        ui.click(&format!("dialog-format-{f}"));
+        ui.frame();
+        tops.push((f, rect(&mut ui, "dialog-file").top(), rect(&mut ui, "dialog-ok").top()));
+    }
+    assert!(tops.windows(2).all(|w| w[0].1 == w[1].1 && w[0].2 == w[1].2), "FILE and the buttons never move: {tops:?}");
+}
+
+#[test]
+fn a_cut_result_that_runs_again_lists_what_differs() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = ran(db, "select 1 as n");
+    let item = |code: &str, message: &str| json!({ "code": code, "message": message });
+    let three = json!([
+        item("transactionOpen", "the changes not yet committed in this tab"),
+        item("temporaryTable", "the temporary table tmp_totals"),
+        item("sessionSettingsUnknown", "some of this tab's settings (dbee couldn't read them all)"),
+    ]);
+    for (differs, n) in [(json!([]), 0), (json!([three[0].clone()]), 1), (three.clone(), 3)] {
+        ui.execute("test.fakeTransfer", json!({ "dialogs": { "queryExport": { "complete": false, "rerun": true, "differs": differs } } }));
+        query_dialog(&mut ui);
+        let text = ui.value("dialog-text");
+        assert!(text.as_str().is_some_and(|t| t.starts_with("All ") && t.ends_with(". The query runs again to write them.")), "{text}");
+        match n {
+            0 => assert!(ui.tag("dialog-differs").is_none(), "no list without items"),
+            _ => assert_eq!(ui.value("dialog-differs"), json!(differs), "{n} items, each its message"),
+        }
+        ui.key("Escape");
+        ui.frame();
+    }
+}
+
+#[test]
+fn a_cut_result_that_cannot_run_again_saves_the_rows_shown() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = ran(db, "select id from shop.orders order by id limit 3");
+    let cases = [
+        ("changesData", "This statement may change data, so it won't run again: only the 3 rows shown are saved."),
+        ("locksRows", "This statement locks rows, so it won't run again: only the 3 rows shown are saved."),
+        ("databaseUnknown", "dbee can't tell which database this ran in, so it won't run again: only the 3 rows shown are saved."),
+        ("settingsUnreadable", "dbee can't read this tab's settings now, so the query won't run again: only the 3 rows shown are saved."),
+        ("userVariableUnreadable", "dbee can't copy @since from this tab, so the query won't run again: only the 3 rows shown are saved."),
+    ];
+    for (code, said) in cases {
+        let message = if code == "userVariableUnreadable" { "dbee can't copy @since from this tab" } else { "the engine's words" };
+        ui.execute(
+            "test.fakeTransfer",
+            json!({ "ms": 300, "dialogs": { "queryExport": { "complete": false, "rerun": false, "why": { "code": code, "message": message } } } }),
+        );
+        query_dialog(&mut ui);
+        assert_eq!(ui.value("dialog-text"), json!(said), "{code}");
+        ui.key("Escape");
+        ui.frame();
+    }
+}
+
+#[test]
+fn the_result_bars_export_runs_cancels_and_says_why_it_is_off() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = ran(db, "set search_path to shop");
+    let hover = |ui: &mut Ui| ui.tag("query-export").and_then(|t| t.get("enabled").cloned());
+    assert_eq!(ui.value("query-export")["state"], "off", "a statement without rows");
+    assert_eq!(hover(&mut ui), Some(json!(false)));
+    let export = ui.drawn("query-export").center();
+    ui.rest(export);
+    assert!(ui.texts().iter().any(|(_, g)| g.text() == "This statement returned no rows."), "its reason on hover");
+    ui.hover_away();
+    // A result, then its export running from the bar; a click cancels it.
+    ui.execute("tab.newQuery", json!({ "text": "select 1 as n" }));
+    ui.execute("query.run", json!({}));
+    ui.until("the result", |ui| ui.tag("query-export").is_some_and(|t| t["value"]["state"] == "ready"));
+    ui.execute("test.fakeTransfer", json!({ "ms": 60000, "stopMs": 600 }));
+    query_dialog(&mut ui);
+    let path = ui.home.home.join("q.csv");
+    type_file(&mut ui, &path);
+    ui.click("dialog-ok");
+    ui.until("the cell running", |ui| ui.value("query-export")["state"] == "running");
+    ui.click("query-export");
+    ui.until("ready again", |ui| ui.value("query-export")["state"] == "ready" && ui.document()["transfers"] == json!([]));
+    // Another export on the connection: off, in M4's words.
+    ui.execute("test.fakeTransfer", json!({ "ms": 60000 }));
+    start_export(&mut ui);
+    ui.until("off while another export runs", |ui| ui.value("query-export")["state"] == "off");
+    let export = ui.drawn("query-export").center();
+    ui.rest(export);
+    assert!(ui.texts().iter().any(|(_, g)| g.text() == "An export is already running."), "its reason on hover");
+    ui.execute("export.cancel", json!({}));
+}

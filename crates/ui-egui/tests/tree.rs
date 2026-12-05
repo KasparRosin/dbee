@@ -614,12 +614,12 @@ fn a_running_export_reads_cancel_export_in_its_rows_menu() {
     let items = right_click_on(&mut ui, "tree-table-shop.orders");
     assert!(items.contains(&"tree-menu-cancel-transfer".to_owned()) && !items.contains(&"tree-menu-export".to_owned()), "{items:?}");
     assert_eq!(item(&mut ui, "tree-menu-cancel-transfer"), (json!({ "label": "Cancel export", "shortcut": null }), true));
-    assert_eq!(item(&mut ui, "tree-menu-import"), (json!({ "label": "Import…", "shortcut": null, "why": "An export is running." }), false));
+    assert_eq!(item(&mut ui, "tree-menu-import"), (json!({ "label": "Import…", "shortcut": null, "why": "An export is already running." }), false));
     ui.key("Escape");
     ui.frame();
     // Another table's row: Export… is off while the export runs.
     menu_on_any(&mut ui, "tree-table-shop.customers");
-    assert_eq!(item(&mut ui, "tree-menu-export"), (json!({ "label": "Export…", "shortcut": null, "why": "An export is running." }), false));
+    assert_eq!(item(&mut ui, "tree-menu-export"), (json!({ "label": "Export…", "shortcut": null, "why": "An export is already running." }), false));
     ui.key("Escape");
     ui.frame();
     right_click_on(&mut ui, "tree-table-shop.orders");

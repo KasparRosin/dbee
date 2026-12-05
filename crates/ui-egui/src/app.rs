@@ -48,7 +48,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
 use dbee_engine::cmd::connection::{OPEN, OPEN_FILE, RECONNECT};
-use dbee_engine::{CommandInfo, ConnectionId, EngineError, JobId, Json, Outcome, Screen, Session, UpdateState, Which};
+use dbee_engine::{CommandInfo, ConnectionId, EngineError, JobId, Json, Outcome, Screen, Session, TabId, UpdateState, Which};
 use serde_json::json;
 
 use crate::automation::Tags;
@@ -816,6 +816,23 @@ impl DbeeApp {
         }
     }
 
+    /// The export dialog of a query result, from `query.export`'s dialog data: the result named as
+    /// its result tab's title reads, TABLE NAME from the query tab's title, and the rows the server
+    /// sent when the result is cut.
+    fn query_export_form(&self, data: &Json) -> crate::export_dialog::ExportForm {
+        let state = self.session.state();
+        let tab = TabId(data["tab"].as_u64().unwrap_or(0));
+        let q = match state.tab(tab) {
+            Some(dbee_engine::Tab::Query(q)) => Some(q),
+            _ => None,
+        };
+        let statement = data["statement"].as_str().unwrap_or_default();
+        let title = crate::query_tab::result_title(state.dialect(Which::Tab(tab)), statement);
+        let index = data["result"].as_u64().and_then(|i| usize::try_from(i).ok()).unwrap_or(0);
+        let seen = q.and_then(|q| q.results.get(index)).map(|o| o.result.rows_seen);
+        crate::export_dialog::ExportForm::query(data, &title, q.map_or("", |q| q.title.as_str()), seen)
+    }
+
     /// Runs `command` as [`DbeeApp::start`] does from a menu, except that an error it answers at
     /// once comes back instead of being shown: the dialog that ran it says it.
     pub(crate) fn start_or_refused(&mut self, command: &'static str, params: Json) -> Result<(), EngineError> {
@@ -1018,6 +1035,10 @@ impl DbeeApp {
                     let on_tab = matches!(self.session.state().active_tab(), Some(dbee_engine::Tab::Table(t))
                         if t.table.schema == data["schema"].as_str().unwrap_or_default() && t.table.name == data["table"].as_str().unwrap_or_default());
                     self.view.dialog = Some(Dialog::Export(Box::new(crate::export_dialog::ExportForm::new(&data, on_tab))));
+                }
+                dbee_engine::UiRequest::Dialog { name: "queryExport", data } => {
+                    let form = self.query_export_form(&data);
+                    self.view.dialog = Some(Dialog::Export(Box::new(form)));
                 }
                 dbee_engine::UiRequest::Dialog { name, .. } => self.view.dialog = Some(Dialog::Requested { name }),
                 // What the engine says this way went wrong or needs care (a secret not kept, a

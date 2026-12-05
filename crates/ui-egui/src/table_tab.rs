@@ -63,8 +63,7 @@ use crate::automation::Tags;
 use crate::components::empty::{self, Phrase};
 use crate::components::error_band::Band;
 use crate::components::results::RowCount;
-use crate::components::status::{Activity, Share};
-use crate::components::table_bars::{Cell, Loading, PagingAsked, PagingBar, PagingShown, TableAsked, TableBar, TableShown, View};
+use crate::components::table_bars::{Loading, PagingAsked, PagingBar, PagingShown, TableAsked, TableBar, TableShown, View};
 use crate::components::toast::Kind;
 use crate::components::tooltip::Hint;
 use crate::editors::{self, Place};
@@ -74,6 +73,7 @@ use crate::paging::{BAR_H, Paging, count_text, cut_note, edits_text, page_text};
 use crate::quiet::Watch;
 use crate::theme::size::{BAR_LINE, NOTE_BAR_H, NOTE_BAR_PAD_X};
 use crate::theme::{self, Text};
+use crate::transfers::ExportCell;
 use crate::{DbeeApp, structure_view, value_panel};
 
 /// The commands that load a page (or read the structure), whose database errors the tab's band
@@ -230,52 +230,25 @@ fn shown_rows(page: u64, rows: usize) -> Option<(u64, u64)> {
 }
 
 /// The table bar's EXPORT for `tab` (flows §3.1): running while the connection's export was
-/// started from this tab or for its table (its hover the footer's sentence; a click cancels it),
-/// off while it stops after a cancel, while another transfer runs or while `table.export` can't
-/// run (the reason in M4's words), else ready (a click opens the dialog).
-struct ExportCell {
-    cell: Cell,
-    why: Option<String>,
-    hover: Option<String>,
-    job: Option<dbee_engine::JobId>,
-}
-
-/// Why EXPORT is off while the tab's export stops.
-const STOPPING: &str = "The export is stopping.";
-
+/// started from this tab or for its table, off while another transfer runs or while
+/// `table.export` can't run (the reason in M4's words), else ready (a click opens the dialog).
 fn export_cell(session: &dbee_engine::Session, tab: &dbee_engine::TableTab) -> ExportCell {
     use dbee_engine::transfers::TransferFrom;
-    let off = |why: String| ExportCell { cell: Cell::Off, why: Some(why), hover: None, job: None };
     if let Some(t) = crate::transfers::running(session.state()) {
         let ours = match &t.from {
             TransferFrom::Tab(from) => *from == tab.id,
             TransferFrom::Table(table) => *table == tab.table,
             TransferFrom::Schema(_) | TransferFrom::Database(_) => false,
         };
-        if !(ours && t.kind.is_export()) {
-            return off(crate::transfers::words(t.kind.running_reason()));
-        }
-        // A cancel under way: the click was answered (the footer says STOPPING); EXPORT waits,
-        // off, until the export has ended.
-        if t.summary()["stopping"] == true {
-            return off(STOPPING.into());
-        }
-        let (activity, _) = crate::transfers::activity(t, std::time::Duration::ZERO);
-        let (share, hover) = match activity {
-            Activity::Exporting(shown) => (
-                shown.share.and_then(|s| match s {
-                    Share::Part(p) => Some(p),
-                    Share::Items { done, total } => (total > 0).then(|| done as f32 / total as f32),
-                }),
-                shown.sentence,
-            ),
-            _ => (None, String::new()),
+        return if ours && t.kind.is_export() {
+            ExportCell::running(t, "table.export")
+        } else {
+            ExportCell::off(crate::transfers::words(t.kind.running_reason()))
         };
-        return ExportCell { cell: Cell::Running(share), why: None, hover: Some(hover), job: Some(t.job) };
     }
     match session.enabled("table.export") {
-        Ok(()) => ExportCell { cell: Cell::Ready, why: None, hover: None, job: None },
-        Err(why) => off(crate::transfers::words(&why)),
+        Ok(()) => ExportCell::ready("table.export"),
+        Err(why) => ExportCell::off(crate::transfers::words(&why)),
     }
 }
 
@@ -335,17 +308,7 @@ fn table_bar_tags(
         tags.tag_value_as("table-import", &r, "Import", false);
     }
     if let Some(r) = shown.export {
-        let (state, share) = match export.cell {
-            Cell::Off => ("off", None),
-            Cell::Ready => ("ready", None),
-            Cell::Running(share) => ("running", share),
-        };
-        let r = match (&export.why, &export.hover) {
-            (Some(why), _) => r.hint_disabled(why.as_str()),
-            (None, Some(hover)) => r.hint(hover.as_str()),
-            (None, None) => r,
-        };
-        tags.tag_value_as("table-export", &r, json!({ "state": state, "share": share }), export.cell != Cell::Off);
+        export.tag(tags, "table-export", r);
     }
     if let Some(r) = shown.value {
         value_panel::tag_toggle(tags, r, open, narrow);
@@ -356,10 +319,7 @@ fn table_bar_tags(
         TableAsked::AddRow => ("row.add", json!({})),
         TableAsked::Count => ("table.count", json!({})),
         TableAsked::Value => ("ui.toggleValuePanel", json!({})),
-        TableAsked::Export => match export.job {
-            Some(job) => ("export.cancel", json!({ "job": job })),
-            None => ("table.export", json!({ "dialog": true })),
-        },
+        TableAsked::Export => return export.click(json!({ "dialog": true })),
     })
 }
 

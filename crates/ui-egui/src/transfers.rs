@@ -16,6 +16,7 @@
 //! to orders.csv` with OPEN FOLDER (`ui.showInFolder`), for 8 s; a failure `The export failed: …
 //! No file was written.`, until closed; a cancel nothing.
 
+use dbee_engine::cmd::query::NO_RESULT;
 use dbee_engine::cmd::{LOST, NOT_CONNECTED, READ_ONLY};
 use std::time::Duration;
 
@@ -25,6 +26,7 @@ use serde_json::json;
 
 use crate::app::{Notice, sentence};
 use crate::components::status::{self, Activity, Share, Step};
+use crate::components::table_bars::Cell;
 use crate::components::toast::Kind;
 use crate::theme::Words;
 use crate::tree::thousands;
@@ -39,14 +41,16 @@ pub(crate) const ENTRIES: &[&str] =
 /// The commands that act on the active table tab from the File menu.
 const ON_TABLE_TAB: &[&str] = &["table.export", "table.import"];
 
-/// An engine reason in M4's words: `read-only connection` → `This connection is read-only.`; a
-/// reason it doesn't know, as a sentence.
+/// An engine reason in M4's words: `read-only connection` → `This connection is read-only.`,
+/// `an export is running` → `An export is already running.` (flows §1: the entry is off because
+/// one runs already, one per connection); a reason it doesn't know, as a sentence.
 pub(crate) fn words(reason: &str) -> String {
     match reason {
         READ_ONLY => "This connection is read-only.".into(),
-        EXPORT_RUNNING => "An export is running.".into(),
-        IMPORT_RUNNING => "An import is running.".into(),
+        EXPORT_RUNNING => "An export is already running.".into(),
+        IMPORT_RUNNING => "An import is already running.".into(),
         NOT_CONNECTED => "Not connected.".into(),
+        NO_RESULT => "Run the query first.".into(),
         LOST => "The connection is lost: reconnect first.".into(),
         other => sentence(other),
     }
@@ -166,6 +170,74 @@ fn lower_first(text: &str) -> String {
     }
 }
 
+/// A bar's EXPORT cell (the table bar's, the result bar's; flows §3.1): off with its reason on
+/// hover, ready to open its command's dialog, or running its export (the hover the footer's
+/// sentence; a click cancels it). Off while its export stops after a cancel.
+pub(crate) struct ExportCell {
+    pub cell: Cell,
+    why: Option<String>,
+    hover: Option<String>,
+    job: Option<dbee_engine::JobId>,
+    command: &'static str,
+}
+
+/// Why EXPORT is off while its export stops.
+const STOPPING: &str = "The export is stopping.";
+
+impl ExportCell {
+    pub(crate) fn off(why: String) -> ExportCell {
+        ExportCell { cell: Cell::Off, why: Some(why), hover: None, job: None, command: "" }
+    }
+
+    pub(crate) fn ready(command: &'static str) -> ExportCell {
+        ExportCell { cell: Cell::Ready, why: None, hover: None, job: None, command }
+    }
+
+    /// Running export `t`, which the cell's `command` started; off while it stops.
+    pub(crate) fn running(t: &Transfer, command: &'static str) -> ExportCell {
+        if t.summary()["stopping"] == true {
+            return ExportCell::off(STOPPING.into());
+        }
+        let (shown, _) = activity(t, Duration::ZERO);
+        let (share, hover) = match shown {
+            Activity::Exporting(shown) => (
+                shown.share.and_then(|s| match s {
+                    Share::Part(p) => Some(p),
+                    Share::Items { done, total } => (total > 0).then(|| done as f32 / total as f32),
+                }),
+                shown.sentence,
+            ),
+            _ => (None, String::new()),
+        };
+        ExportCell { cell: Cell::Running(share), why: None, hover: Some(hover), job: Some(t.job), command }
+    }
+
+    /// What a click runs: CANCEL while running, else the command with `params` (its dialog).
+    pub(crate) fn click(&self, params: Json) -> Option<(&'static str, Json)> {
+        match (self.cell, self.job) {
+            (Cell::Off, _) => None,
+            (_, Some(job)) => Some(("export.cancel", json!({ "job": job }))),
+            (_, None) => Some((self.command, params)),
+        }
+    }
+
+    /// Tags the cell drawn as `r` with `id` (value `{state, share}`), its reason or sentence on hover.
+    pub(crate) fn tag(&self, tags: &mut crate::automation::Tags, id: &str, r: egui::Response) {
+        use crate::components::tooltip::Hint;
+        let (state, share) = match self.cell {
+            Cell::Off => ("off", None),
+            Cell::Ready => ("ready", None),
+            Cell::Running(share) => ("running", share),
+        };
+        let r = match (&self.why, &self.hover) {
+            (Some(why), _) => r.hint_disabled(why.as_str()),
+            (None, Some(hover)) => r.hint(hover.as_str()),
+            (None, None) => r,
+        };
+        tags.tag_value_as(id, &r, json!({ "state": state, "share": share }), self.cell != Cell::Off);
+    }
+}
+
 /// The active connection's transfer, while it runs.
 pub(crate) fn running(state: &State) -> Option<&Transfer> {
     let c = state.connection(dbee_engine::Which::Active)?;
@@ -179,9 +251,10 @@ mod tests {
     #[test]
     fn engine_reasons_read_as_m4_sentences() {
         assert_eq!(words(READ_ONLY), "This connection is read-only.");
-        assert_eq!(words(EXPORT_RUNNING), "An export is running.");
-        assert_eq!(words(IMPORT_RUNNING), "An import is running.");
+        assert_eq!(words(EXPORT_RUNNING), "An export is already running.");
+        assert_eq!(words(IMPORT_RUNNING), "An import is already running.");
         assert_eq!(words(NOT_CONNECTED), "Not connected.");
+        assert_eq!(words(NO_RESULT), "Run the query first.");
         assert_eq!(words("comes later in M4"), "Comes later in M4.");
     }
 
@@ -218,7 +291,7 @@ mod tests {
                 ("table.export", false, Some(OPEN_TABLE_FIRST)),
                 ("table.import", false, Some("This connection is read-only.")),
                 ("schema.importNewTable", true, None),
-                ("database.export", false, Some("An export is running.")),
+                ("database.export", false, Some("An export is already running.")),
                 ("tab.close", false, Some("no tab is open")),
             ]
         );
