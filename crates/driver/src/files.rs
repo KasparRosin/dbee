@@ -149,6 +149,18 @@ impl PartFile {
         &self.dest
     }
 
+    /// Flushes, syncs and closes the file, which stays a part file until [`PartFile::finish`] (or
+    /// is deleted as it is dropped): an export of several files closes each as it is written and
+    /// moves them all into place at the end, holding no open file or buffer meanwhile.
+    pub fn close(&mut self) -> Result<(), PartError> {
+        if let Some(out) = self.out.take() {
+            let io = |e: std::io::Error| PartError::Io { path: self.dest.clone(), os: e.to_string() };
+            let file = out.into_inner().map_err(|e| io(e.into_error()))?;
+            file.sync_all().map_err(io)?;
+        }
+        Ok(())
+    }
+
     /// Flushes and syncs the file and moves it onto the destination; returns the destination.
     /// On an error the part file is deleted and the destination is as it was.
     pub fn finish(mut self) -> Result<PathBuf, PartError> {
@@ -302,6 +314,27 @@ mod tests {
         assert_eq!(part.finish(), Ok(dest.clone()));
         assert_eq!(read(&dest), "a,b\n1,2\n");
         assert_eq!(names(&folder.0), ["out.csv"]);
+    }
+
+    /// Closed, it is whole on disk under its part name, finishes as before, and is deleted when
+    /// dropped instead.
+    #[test]
+    fn part_file_closed_finishes_later_or_is_deleted() {
+        use std::io::Write;
+        let folder = Folder::new("close");
+        let dest = folder.0.join("a.csv");
+        let mut part = PartFile::create(&dest, false, None).unwrap();
+        part.write_all(b"x\n").unwrap();
+        part.close().unwrap();
+        assert_eq!(read(part.part_path()), "x\n", "flushed when closed");
+        assert!(part.write_all(b"y\n").is_err(), "nothing more is written");
+        assert_eq!(part.finish(), Ok(dest.clone()));
+        assert_eq!((read(&dest), names(&folder.0)), ("x\n".to_owned(), vec!["a.csv".to_owned()]));
+        let mut part = PartFile::create(&folder.0.join("b.csv"), false, None).unwrap();
+        part.write_all(b"z\n").unwrap();
+        part.close().unwrap();
+        drop(part);
+        assert_eq!(names(&folder.0), ["a.csv"]);
     }
 
     /// A file replaced with `force` keeps its permissions, from the part file's start: a 0600

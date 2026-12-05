@@ -1222,7 +1222,8 @@ fn export_tables(s: &mut Session, params: &Json, st: Settings) -> Result<Outcome
     let folder = cmd::needed_path(s, params, "folder")?;
     let format = p::opt_str(params, "format")?.unwrap_or("csv").to_owned();
     let tables: Vec<String> = p::opt_array(params, "tables")?.unwrap_or_default().iter().filter_map(|t| t.as_str().map(str::to_owned)).collect();
-    let paths = tables.iter().map(|t| cmd::export::table_file(&folder, &schema, t, &format)).collect::<Result<Vec<PathBuf>, _>>()?;
+    let names: Vec<&str> = tables.iter().map(String::as_str).collect();
+    let paths = cmd::export::table_files(&folder, &schema, &names, &format)?;
     overwrite(params, &paths, true)?;
     let n = u64::try_from(tables.len()).unwrap_or(u64::MAX).max(1);
     let files: Vec<Json> = tables.iter().zip(&paths).map(|(t, p)| json!({ "table": t, "path": p, "rows": st.rows / n })).collect();

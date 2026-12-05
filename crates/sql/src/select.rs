@@ -3,7 +3,7 @@
 use crate::dialect::Paging;
 use crate::filter::{Condition, Sort, SortDir, where_sql};
 use crate::{Dialect, SqlError};
-use dbee_core::TableInfo;
+use dbee_core::{ColumnInfo, TableInfo};
 
 /// Rows per page. The page statement asks for one more to learn whether a next page exists.
 pub const PAGE_SIZE: u64 = 100;
@@ -16,7 +16,25 @@ fn where_clause(d: Dialect, table: &TableInfo, cond: &Condition) -> Result<Strin
 /// columns being the table's [`page_columns`](TableInfo::page_columns). The sort is by a visible
 /// column.
 pub fn page_sql(d: Dialect, table: &TableInfo, cond: &Condition, sort: Option<&Sort>, page: u64) -> Result<String, SqlError> {
-    let columns = table.page_columns().iter().map(|c| d.ident(&c.name)).collect::<Result<Vec<_>, _>>()?.join(", ");
+    let offset = page.saturating_mul(PAGE_SIZE);
+    let paging = match d.rules().paging {
+        Paging::LimitOffset => format!(" LIMIT {} OFFSET {offset}", PAGE_SIZE + 1),
+    };
+    Ok(format!("{}{paging}", select_sql(d, table, &table.page_columns(), cond, sort)?))
+}
+
+/// Every row a table tab pages through, in the order its pages show them: [`page_sql`] without
+/// the paging, and with only the visible columns (a hidden row key, which a page keeps for its
+/// edits, is not part of what the tab shows). An export of the tab (`table.export`) runs this.
+pub fn rows_sql(d: Dialect, table: &TableInfo, cond: &Condition, sort: Option<&Sort>) -> Result<String, SqlError> {
+    let visible: Vec<&ColumnInfo> = table.visible_columns().collect();
+    select_sql(d, table, &visible, cond, sort)
+}
+
+/// `SELECT <columns> FROM <table> [WHERE ..] [ORDER BY <sort>, <row key>]`: the sort column first,
+/// then the row key's columns, so rows that tie on the sort keep one order from page to page.
+fn select_sql(d: Dialect, table: &TableInfo, columns: &[&ColumnInfo], cond: &Condition, sort: Option<&Sort>) -> Result<String, SqlError> {
+    let columns = columns.iter().map(|c| d.ident(&c.name)).collect::<Result<Vec<_>, _>>()?.join(", ");
     let mut order = Vec::new();
     let mut sorted_by = None;
     if let Some(sort) = sort {
@@ -34,11 +52,7 @@ pub fn page_sql(d: Dialect, table: &TableInfo, cond: &Condition, sort: Option<&S
         }
     }
     let order = if order.is_empty() { String::new() } else { format!(" ORDER BY {}", order.join(", ")) };
-    let offset = page.saturating_mul(PAGE_SIZE);
-    let paging = match d.rules().paging {
-        Paging::LimitOffset => format!(" LIMIT {} OFFSET {offset}", PAGE_SIZE + 1),
-    };
-    Ok(format!("SELECT {columns} FROM {}{}{order}{paging}", d.table(&table.table)?, where_clause(d, table, cond)?))
+    Ok(format!("SELECT {columns} FROM {}{}{order}", d.table(&table.table)?, where_clause(d, table, cond)?))
 }
 
 /// `SELECT count(*) FROM <table> [WHERE ..]`, `count(*)` as the engine's rules write it.
