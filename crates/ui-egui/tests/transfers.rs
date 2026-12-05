@@ -1490,6 +1490,37 @@ fn an_incomplete_or_mismatched_file_says_why_under_file() {
     assert!(ui.tag("dialog-file-facts").is_none(), "no fact line over the error");
 }
 
+#[test]
+fn a_database_import_runs_and_says_what_it_replaced() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = on_orders(db);
+    ui.execute("test.fakeTransfer", json!({ "ms": 800 }));
+    import_dialog(&mut ui, "shop.sql");
+    ui.click("dialog-into-replace");
+    ui.frame();
+    ui.click("dialog-ok");
+    ui.frame();
+    assert!(dialog(&mut ui).is_null(), "REPLACE started it");
+    ui.until("the notice", |ui| ui.tag("notice").is_some());
+    assert_eq!(
+        ui.value("notice"),
+        json!("Imported shop.sql into dbee: 12 tables, 3 views, 4 functions and 2 triggers replaced, 2 foreign keys and the grants kept.")
+    );
+}
+
+#[test]
+fn a_failed_database_import_says_nothing_was_changed() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = on_orders(db);
+    ui.execute("test.fakeTransfer", json!({ "ms": 400, "fail": { "code": "server" } }));
+    import_dialog(&mut ui, "shop.sql");
+    ui.click("dialog-into-replace");
+    ui.frame();
+    ui.click("dialog-ok");
+    ui.until("the notice", |ui| ui.tag("notice").is_some());
+    assert_eq!(ui.value("notice"), json!("Role app_owner doesn't exist here: turn off Keep owners and grants. Nothing was changed."));
+}
+
 /// At 640 × 420 a missing `pg_restore` stops the import, so it comes first in the body, in view.
 #[test]
 fn a_missing_restore_tool_comes_first_in_the_small_window() {

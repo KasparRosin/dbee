@@ -14,7 +14,8 @@
 //!
 //! An export's job that ends says how in a notice ([`ended`]): `Exported 48,210 rows
 //! to orders.csv` with OPEN FOLDER (`ui.showInFolder`), for 8 s; a failure `The export failed: …
-//! No file was written.`, until closed; a cancel nothing.
+//! No file was written.`, until closed; a cancel nothing. A database import's says what it
+//! imported, or why it failed and what was not changed.
 
 use dbee_engine::cmd::query::NO_RESULT;
 use dbee_engine::cmd::{LOST, NOT_CONNECTED, READ_ONLY};
@@ -170,6 +171,9 @@ const EXPORTS: &[&str] = &["table.export", "query.export", "schema.exportTables"
 /// is an export (`database` names the database a database export wrote): `Some(None)` says
 /// nothing (a cancel), `None` is not an export's.
 pub(crate) fn ended(command: &str, params: &Json, result: &Result<Json, EngineError>, database: &str, last: Option<&Json>) -> Option<Option<Notice>> {
+    if command == "database.import" {
+        return Some(import_ended(params, result, database));
+    }
     if !EXPORTS.contains(&command) {
         return None;
     }
@@ -218,6 +222,71 @@ pub(crate) fn ended(command: &str, params: &Json, result: &Result<Json, EngineEr
     })
 }
 
+/// The notice for the end of a database import run with `params` into `database`: what was
+/// imported, and on a replace the exact counts it replaced and what it kept; a failure in
+/// [`database_failure`]'s words, until closed; a cancel nothing.
+fn import_ended(params: &Json, result: &Result<Json, EngineError>, database: &str) -> Option<Notice> {
+    let path = params["path"].as_str().unwrap_or_default();
+    let file = std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let replace = params["into"] == "replace";
+    match result {
+        Ok(done) => {
+            let text = match (&done["replaced"], done["file"].as_str(), done["database"].as_str()) {
+                (r, _, _) if r.is_object() => {
+                    let into = done["database"].as_str().unwrap_or(database);
+                    Words::from("Imported ").name(file.as_str()).plain(" into ").name(into).plain(replaced_words(r))
+                }
+                (_, Some(made), _) => {
+                    let name = std::path::Path::new(made).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    Words::from("Imported into the new file ").name(name).plain(".")
+                }
+                (_, _, Some(made)) => Words::from("Imported into the new database ").name(made).plain("."),
+                _ => Words::from("Imported ").name(file.as_str()).plain("."),
+            };
+            Some(warned(Notice::new(Kind::Success, text), done))
+        }
+        Err(e) if e.code() == "cancelled" => None,
+        Err(e) => {
+            let side = Side::Import { file: &file, replace };
+            let into = if replace { database.to_owned() } else { params["name"].as_str().unwrap_or(database).to_owned() };
+            Some(Notice::new(Kind::Error, database_failure(e.code(), &e.data(), &e.to_string(), &into, side)).stays())
+        }
+    }
+}
+
+/// `: 48 tables and 3 views replaced, 2 foreign keys and the grants kept.` from a replace's
+/// `replaced`, naming only what is there; `.` when it names nothing.
+fn replaced_words(r: &Json) -> String {
+    let n = |k: &str| r[k].as_u64().unwrap_or(0);
+    let counted = |n: u64, one: &str, many: &str| if n == 1 { format!("1 {one}") } else { format!("{} {many}", thousands(n)) };
+    let replaced: Vec<String> = [
+        ("tables", "table", "tables"),
+        ("views", "view", "views"),
+        ("routines", "function", "functions"),
+        ("triggers", "trigger", "triggers"),
+        ("events", "event", "events"),
+    ]
+    .iter()
+    .filter(|(k, ..)| n(k) > 0)
+    .map(|(k, one, many)| counted(n(k), one, many))
+    .collect();
+    let mut kept = Vec::new();
+    if n("carriedForeignKeys") > 0 {
+        kept.push(counted(n("carriedForeignKeys"), "foreign key", "foreign keys"));
+    }
+    if r["grantsKept"] == true {
+        kept.push("the grants".to_owned());
+    }
+    let mut parts = Vec::new();
+    if !replaced.is_empty() {
+        parts.push(format!("{} replaced", crate::database_import::and_list(&replaced)));
+    }
+    if !kept.is_empty() {
+        parts.push(format!("{} kept", crate::database_import::and_list(&kept)));
+    }
+    if parts.is_empty() { ".".to_owned() } else { format!(": {}.", parts.join(", ")) }
+}
+
 /// `notice` with the warnings of a finished export's result (`warnings`: `{code, object?,
 /// message}`), one line each under its text; a notice with warnings stays until closed.
 fn warned(notice: Notice, done: &Json) -> Notice {
@@ -236,7 +305,7 @@ const NONE_WRITTEN: &str = " No file was written.";
 /// its command line and output, which DETAILS opens ([`crate::output_dialog`]). The notice keeps
 /// them, so a later transfer's outcome does not change what its DETAILS shows.
 fn database_failed(e: &EngineError, database: &str, last: Option<&Json>) -> Notice {
-    let text = database_failure(e.code(), &e.data(), &e.to_string(), database);
+    let text = database_failure(e.code(), &e.data(), &e.to_string(), database, Side::Export);
     let mut notice = Notice::new(Kind::Error, text.clone()).stays();
     let ran = last.filter(|l| l["code"] == e.code() && (l["command"].is_string() || l["output"].is_string()));
     if let Some(last) = ran {
@@ -246,59 +315,140 @@ fn database_failed(e: &EngineError, database: &str, last: Option<&Json>) -> Noti
     notice
 }
 
-/// Why a database export failed, from the engine's error `code`, `data` and `message`: a tool
-/// failure whose cause the engine knows (`known`, about `object`) in its own words, else the
-/// tool's first line; a tool gone since the dialog, or refused, as the dialog says it; any other
-/// error its message.
-fn database_failure(code: &str, data: &Json, message: &str, database: &str) -> Words {
+/// What a failed database transfer did, for its words: an export of a database, or an import
+/// of the file named `file` into an existing database (`replace`) or a new one.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Side<'a> {
+    Export,
+    Import { file: &'a str, replace: bool },
+}
+
+impl Side<'_> {
+    /// What every failed line ends with: what was and was not changed.
+    fn tail(self) -> &'static str {
+        match self {
+            Side::Export => NONE_WRITTEN,
+            Side::Import { replace: true, .. } => NOTHING_CHANGED,
+            Side::Import { replace: false, .. } => NONE_LEFT,
+        }
+    }
+
+    fn noun(self) -> &'static str {
+        match self {
+            Side::Export => "export",
+            Side::Import { .. } => "import",
+        }
+    }
+}
+
+/// What a failed replace's line ends with: a replace changes all or nothing.
+const NOTHING_CHANGED: &str = " Nothing was changed.";
+/// What a failed import into a new database ends with: the new database is dropped again.
+const NONE_LEFT: &str = " No database was left behind.";
+
+/// Why a database export or import failed, from the engine's error `code`, `data` and
+/// `message`: a tool failure whose cause the engine knows (`known`, about `object`) in its own
+/// words, else the tool's first line; a tool gone since the dialog, or refused, as the dialog
+/// says it; a statement of the file the import refused or the server rejected, by its line; any
+/// other error its message.
+fn database_failure(code: &str, data: &Json, message: &str, database: &str, side: Side<'_>) -> Words {
     let text = |key: &str| data[key].as_str().map(str::trim).filter(|s| !s.is_empty());
+    let tail = side.tail();
+    let file = match side {
+        Side::Import { file, .. } => file,
+        Side::Export => "",
+    };
+    // `Line 4,120 of shop.sql` (`shop.sql` without a line).
+    let at_line = || match data["line"].as_u64() {
+        Some(line) => Words::from(format!("Line {} of ", thousands(line))).name(file),
+        None => Words::default().name(file),
+    };
     match code {
-        "toolFailed" => {
+        "toolFailed" | "server" if text("known").is_some() || code == "toolFailed" => {
             let tool = text("tool").unwrap_or("The tool");
             let object = text("object");
+            let noun = side.noun();
             match (text("known"), object) {
-                (Some("connectionLost"), _) => Words::default().name(tool).plain(" lost the connection to the server.").plain(NONE_WRITTEN),
-                (Some("diskFull"), _) => Words::from("The disk is full.").plain(NONE_WRITTEN),
-                (Some("lockTimeout"), Some(table)) => Words::default().name(table).plain(" is in use by another session.").plain(NONE_WRITTEN),
-                (Some("lockTimeout"), None) => Words::from("A table is in use by another session.").plain(NONE_WRITTEN),
+                (Some("connectionLost"), _) => Words::default().name(tool).plain(" lost the connection to the server.").plain(tail),
+                (Some("diskFull"), _) => Words::from("The disk is full.").plain(tail),
+                (Some("lockTimeout"), Some(table)) => Words::default().name(table).plain(" is in use by another session.").plain(tail),
+                (Some("lockTimeout"), None) => Words::from("A table is in use by another session.").plain(tail),
                 (Some("deadlock"), _) => {
-                    Words::from("The export ran into another session's changes (a deadlock).").plain(NONE_WRITTEN).plain(" Try again.")
+                    Words::from(format!("The {noun} ran into another session's changes (a deadlock).")).plain(tail).plain(" Try again.")
                 }
                 (Some("authPlugin"), _) => {
-                    Words::default().name(tool).plain(" can't log in to this server with its authentication method.").plain(NONE_WRITTEN)
+                    Words::default().name(tool).plain(" can't log in to this server with its authentication method.").plain(tail)
                 }
-                (Some("passwordWrong"), Some(user)) => Words::from("The server refused the password of ").name(user).plain(".").plain(NONE_WRITTEN),
-                (Some("passwordWrong"), None) => Words::from("The server refused the password.").plain(NONE_WRITTEN),
+                (Some("passwordWrong"), Some(user)) => Words::from("The server refused the password of ").name(user).plain(".").plain(tail),
+                (Some("passwordWrong"), None) => Words::from("The server refused the password.").plain(tail),
                 (Some("databaseMissing"), named) => {
-                    Words::from("The database ").name(named.unwrap_or(database)).plain(" isn't on the server.").plain(NONE_WRITTEN)
+                    Words::from("The database ").name(named.unwrap_or(database)).plain(" isn't on the server.").plain(tail)
                 }
-                _ => {
-                    let line = text("firstLine").unwrap_or(message.trim());
-                    failed_with(database, line)
+                (Some("roleMissing"), Some(role)) => {
+                    Words::from("Role ").name(role).plain(" doesn't exist here: turn off Keep owners and grants.").plain(tail)
                 }
+                (Some("roleMissing"), None) => Words::from("A role the file names doesn't exist here: turn off Keep owners and grants.").plain(tail),
+                (Some("definerMissing"), Some(user)) => {
+                    Words::from("User ").name(user).plain(" doesn't exist here: turn off Keep owners and grants.").plain(tail)
+                }
+                (Some("definerMissing"), None) => {
+                    Words::from("A definer the file names doesn't exist here: turn off Keep owners and grants.").plain(tail)
+                }
+                (Some("archiveTooNew"), _) => Words::default().name(tool).plain(" can't read this archive: it is newer.").plain(tail),
+                (Some("olderTarget"), what) => {
+                    let (from, runs) = (data["versions"]["file"].as_str(), data["versions"]["server"].as_str());
+                    let lead = match (from, runs) {
+                        (Some(f), Some(r)) => Words::from(format!("This file comes from {f} and the server runs {r}: ")),
+                        _ => Words::from("This file comes from a newer server: "),
+                    };
+                    match what {
+                        Some(o) => lead.name(o).plain(" is newer than this server understands.").plain(tail),
+                        None => lead.plain("something in it is newer than this server understands.").plain(tail),
+                    }
+                }
+                _ if code == "server" => at_line().plain(format!(" failed: {}.", message_of(data, message))).plain(tail),
+                _ => failed_with(database, text("firstLine").unwrap_or(message.trim()), side),
             }
         }
+        "server" if matches!(side, Side::Import { .. }) => at_line().plain(format!(" failed: {}.", message_of(data, message))).plain(tail),
+        "dumpRefused" => {
+            let why = data["why"]["message"].as_str().unwrap_or(message).trim().trim_end_matches('.');
+            let what = data["whatToDo"]["message"].as_str().map(|w| format!(" {}", w.trim())).unwrap_or_default();
+            at_line().plain(format!(": {why}.")).plain(tail).plain(what)
+        }
+        "dumpIncomplete" => Words::default().name(file).plain(" ends in the middle of a statement: it was cut short.").plain(tail),
         "toolMissing" => {
             let tool = data["needs"]["tool"].as_str().filter(|t| !t.is_empty()).unwrap_or("the tool");
             let at_least = data["needs"]["atLeast"].as_str().map(|v| format!(" {v}")).unwrap_or_default();
-            Words::from("dbee can't find ").name(tool).plain(format!("{at_least} any more.")).plain(NONE_WRITTEN)
+            Words::from("dbee can't find ").name(tool).plain(format!("{at_least} any more.")).plain(tail)
         }
         "toolRefused" => {
             let (why, what) =
                 (data["why"]["message"].as_str().unwrap_or(message).trim(), data["whatToDo"]["message"].as_str().unwrap_or_default().trim());
             crate::app::warning_words(None, if what.is_empty() { why.to_owned() } else { format!("{why} {what}") }.as_str())
         }
-        _ => failed_with(database, &lower_first(message.trim())),
+        _ => failed_with(database, &lower_first(message.trim()), side),
     }
 }
 
-/// `The export of `shop` failed: <why>. No file was written.`
-fn failed_with(database: &str, why: &str) -> Words {
+/// The server's own message of a `server` error, else the engine's.
+fn message_of<'a>(data: &'a Json, message: &'a str) -> &'a str {
+    data["message"].as_str().unwrap_or(message).trim().trim_end_matches('.')
+}
+
+/// `The export of `shop` failed: <why>. No file was written.`, `The import into `shop` failed:
+/// <why>. Nothing was changed.`, `The import failed: <why>. No database was left behind.`
+fn failed_with(database: &str, why: &str, side: Side<'_>) -> Words {
     let why = why.trim().trim_end_matches('.');
+    let lead = match side {
+        Side::Export => Words::from("The export of ").name(database).plain(" failed"),
+        Side::Import { replace: true, .. } => Words::from("The import into ").name(database).plain(" failed"),
+        Side::Import { replace: false, .. } => Words::from("The import failed"),
+    };
     if why.is_empty() {
-        return Words::from("The export of ").name(database).plain(" failed.").plain(NONE_WRITTEN);
+        return lead.plain(".").plain(side.tail());
     }
-    Words::from("The export of ").name(database).plain(format!(" failed: {why}.")).plain(NONE_WRITTEN)
+    lead.plain(format!(": {why}.")).plain(side.tail())
 }
 
 /// `text` with its first letter lowered when it starts a sentence (`The file …` → `the file …`),
@@ -443,6 +593,80 @@ mod tests {
             "The export of shop failed: the folder is not writable. No file was written."
         );
         assert!(failed("toolFailed", "x", tool_failed(None, None), None).stays, "a failure stays until closed");
+    }
+
+    /// What a database import of `shop.sql` into `shop` (or a new database) posts when it ends
+    /// with `result`.
+    fn imported(replace: bool, result: Result<Json, EngineError>) -> Option<Notice> {
+        let params = json!({ "path": "/tmp/shop.sql", "into": if replace { "replace" } else { "new" }, "name": "shop_new" });
+        ended("database.import", &params, &result, "shop", None).flatten()
+    }
+
+    fn import_failed(replace: bool, code: &'static str, message: &str, data: Json) -> String {
+        let e = EngineError::Db { code, message: message.into(), data };
+        imported(replace, Err(e)).map(|n| n.text.to_string()).unwrap_or_default()
+    }
+
+    /// A failed import says what was and was not changed: a replace changes nothing, a new
+    /// database is not left behind; never that a file was not written.
+    #[test]
+    fn a_failed_database_import_says_what_was_not_changed() {
+        assert_eq!(
+            import_failed(true, "file", "The file cannot be opened.", json!({})),
+            "The import into shop failed: the file cannot be opened. Nothing was changed."
+        );
+        assert_eq!(
+            import_failed(false, "file", "The file cannot be opened.", json!({})),
+            "The import failed: the file cannot be opened. No database was left behind."
+        );
+        let server = json!({ "line": 4120, "statement": "ALTER TABLE public.orders OWNER TO app_owner", "serverCode": "42704",
+                             "message": "role \"app_owner\" does not exist", "known": "roleMissing", "object": "app_owner" });
+        assert_eq!(
+            import_failed(true, "server", "m", server.clone()),
+            "Role app_owner doesn't exist here: turn off Keep owners and grants. Nothing was changed."
+        );
+        let mut unknown = server;
+        if let Some(o) = unknown.as_object_mut() {
+            o.remove("known");
+            o.remove("object");
+        }
+        assert_eq!(
+            import_failed(true, "server", "m", unknown),
+            "Line 4,120 of shop.sql failed: role \"app_owner\" does not exist. Nothing was changed."
+        );
+        let refused = json!({ "line": 12, "why": { "code": "connect", "message": "dbee doesn't run \\connect." }, "whatToDo": { "code": "removeIt", "message": "Remove the line." } });
+        assert_eq!(
+            import_failed(true, "dumpRefused", "m", refused),
+            "Line 12 of shop.sql: dbee doesn't run \\connect. Nothing was changed. Remove the line."
+        );
+        assert_eq!(
+            import_failed(true, "dumpIncomplete", "m", json!({})),
+            "shop.sql ends in the middle of a statement: it was cut short. Nothing was changed."
+        );
+        let deadlock = json!({ "tool": "pg_restore", "known": "deadlock" });
+        assert_eq!(
+            import_failed(true, "toolFailed", "m", deadlock),
+            "The import ran into another session's changes (a deadlock). Nothing was changed. Try again."
+        );
+        assert!(imported(true, Err(EngineError::Db { code: "cancelled", message: "c".into(), data: json!({}) })).is_none(), "a cancel says nothing");
+    }
+
+    /// A finished import says what it imported: a replace its exact counts and what it kept, a new
+    /// database or file its name; warnings as an export's.
+    #[test]
+    fn a_finished_database_import_says_what_it_did() {
+        let replaced = json!({ "into": "replace", "database": "shop", "replaced": { "tables": 12, "views": 3, "routines": 4, "triggers": 0, "events": 0,
+                               "carriedForeignKeys": 2, "grantsKept": true }, "warnings": [{ "code": "settingDropped", "message": "SET x was left out." }] });
+        let n = imported(true, Ok(replaced)).unwrap();
+        assert_eq!(
+            n.text.to_string(),
+            "Imported shop.sql into shop: 12 tables, 3 views and 4 functions replaced, 2 foreign keys and the grants kept."
+        );
+        assert_eq!(n.warnings.len(), 1, "its warning listed");
+        let new = imported(false, Ok(json!({ "into": "new", "database": "shop_new", "replaced": null }))).unwrap();
+        assert_eq!(new.text.to_string(), "Imported into the new database shop_new.");
+        let file = imported(false, Ok(json!({ "into": "new", "file": "/tmp/shop-import.sqlite", "replaced": null }))).unwrap();
+        assert_eq!(file.text.to_string(), "Imported into the new file shop-import.sqlite.");
     }
 
     /// DETAILS shows only when the tool ran: it carries the toast's line, the command and the
