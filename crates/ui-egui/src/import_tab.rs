@@ -383,71 +383,28 @@ pub(crate) fn show(app: &mut DbeeApp, ui: &mut egui::Ui, id: TabId) -> bool {
                 p["columns"] = columns(said, None);
                 p
             };
-            // ---- the read-as row
-            bar(ui, BAR_H, |ui| {
-                ui.add_enabled_ui(!busy && !running, |ui| {
-                    if draft.format == FileFormat::Csv {
-                        ui.label(Text::Label.rich("Delimiter").color(t.text_muted));
-                        ui.add_space(LABEL_GAP);
-                        let now = draft.used.delimiter.unwrap_or(',');
-                        let words = DELIMITERS.iter().find(|d| d.0 == now).map_or("Comma  ,", |d| d.1);
-                        let mut chosen = None;
-                        let r = Dropdown::new(("import-delimiter", id.0), words).width(DELIMITER_W).show(ui, |ui| {
-                            for (c, w) in DELIMITERS {
-                                let r = ui.add(Item::new(w).choice(Some(c == now)));
-                                if r.clicked() {
-                                    chosen = Some(c);
-                                    ui.close();
-                                }
+            // ---- the read-as row: its pairs go on as many lines as the page's width needs
+            let pairs: Vec<ReadAs> = READ_AS.into_iter().filter(|p| draft.format == FileFormat::Csv || *p != ReadAs::Delimiter).collect();
+            let widths: Vec<f32> =
+                pairs.iter().map(|p| ui.painter().layout_job(Text::Label.job(p.label(), t.text_muted)).size().x + LABEL_GAP + p.width()).collect();
+            for line in read_as_lines(&widths, ui.available_width() - 2.0 * FILTER_BAR_PAD_X) {
+                bar(ui, BAR_H, |ui| {
+                    ui.add_enabled_ui(!busy && !running, |ui| {
+                        for (n, pair) in line.iter().filter_map(|&i| pairs.get(i)).enumerate() {
+                            if n > 0 {
+                                ui.add_space(PAIR_GAP);
                             }
-                        });
-                        tags.tag_value("import-delimiter", &r.response, now.to_string());
-                        if let Some(c) = chosen.filter(|c| *c != now) {
-                            let mut p = base();
-                            p["delimiter"] = json!(c.to_string());
-                            asked.push(Asked::Preview(p));
-                        }
-                        ui.add_space(PAIR_GAP);
-                    }
-                    ui.label(Text::Label.rich("Decimal").color(t.text_muted));
-                    ui.add_space(LABEL_GAP);
-                    let now = DECIMALS.iter().find(|d| d.0 == draft.used.decimal).unwrap_or(&DECIMALS[0]);
-                    let mut chosen = None;
-                    let r = Dropdown::new(("import-decimal", id.0), now.2).width(DECIMAL_W).show(ui, |ui| {
-                        for d in DECIMALS {
-                            if ui.add(Item::new(d.2).choice(Some(d.0 == now.0))).clicked() {
-                                chosen = Some(d.1);
-                                ui.close();
+                            ui.label(Text::Label.rich(pair.label()).color(t.text_muted));
+                            ui.add_space(LABEL_GAP);
+                            if let Some(p) = read_as_pair(ui, id, *pair, draft, tags) {
+                                let mut params = base();
+                                params[pair.param()] = json!(p);
+                                asked.push(Asked::Preview(params));
                             }
                         }
                     });
-                    tags.tag_value("import-decimal", &r.response, now.1);
-                    if let Some(c) = chosen.filter(|c| *c != now.1) {
-                        let mut p = base();
-                        p["decimal"] = json!(c);
-                        asked.push(Asked::Preview(p));
-                    }
-                    ui.add_space(PAIR_GAP);
-                    ui.label(Text::Label.rich("Dates").color(t.text_muted));
-                    ui.add_space(LABEL_GAP);
-                    let now = DATES.iter().find(|d| d.0 == draft.used.dates).unwrap_or(&DATES[0]);
-                    let mut chosen = None;
-                    let r = Dropdown::new(("import-dates", id.0), now.2).width(DATES_W).show(ui, |ui| {
-                        for d in DATES {
-                            if ui.add(Item::new(d.2).choice(Some(d.0 == now.0))).clicked() {
-                                chosen = Some(d.1);
-                                ui.close();
-                            }
-                        }
-                    });
-                    tags.tag_value("import-dates", &r.response, now.1);
-                    if let Some(c) = chosen.filter(|c| *c != now.1) {
-                        let mut p = base();
-                        p["dates"] = json!(c);
-                        asked.push(Asked::Preview(p));
-                    }
                 });
-            });
+            }
             // ---- the note line, MATCH BY NAME at its right
             if said.note.is_some() || said.match_by_name {
                 bar(ui, BAR_H, |ui| {
@@ -528,6 +485,113 @@ fn bar(ui: &mut egui::Ui, h: f32, add: impl FnOnce(&mut egui::Ui)) {
     let mut child = ui.new_child(UiBuilder::new().max_rect(inner).layout(Layout::left_to_right(Align::Center)));
     child.spacing_mut().item_spacing = vec2(0.0, 0.0);
     add(&mut child);
+}
+
+/// The read-as row's choices, in their order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReadAs {
+    Delimiter,
+    Decimal,
+    Dates,
+}
+
+const READ_AS: [ReadAs; 3] = [ReadAs::Delimiter, ReadAs::Decimal, ReadAs::Dates];
+
+impl ReadAs {
+    fn label(self) -> &'static str {
+        match self {
+            ReadAs::Delimiter => "Delimiter",
+            ReadAs::Decimal => "Decimal",
+            ReadAs::Dates => "Dates",
+        }
+    }
+
+    fn width(self) -> f32 {
+        match self {
+            ReadAs::Delimiter => DELIMITER_W,
+            ReadAs::Decimal => DECIMAL_W,
+            ReadAs::Dates => DATES_W,
+        }
+    }
+
+    /// Its key in `import.preview`'s params.
+    fn param(self) -> &'static str {
+        match self {
+            ReadAs::Delimiter => "delimiter",
+            ReadAs::Decimal => "decimal",
+            ReadAs::Dates => "dates",
+        }
+    }
+}
+
+/// The read-as pairs `widths` wide laid on lines `room` wide, [`PAIR_GAP`] between two on a line:
+/// each line the indexes of its pairs, a pair never split; a pair wider than the room has a line
+/// of its own.
+fn read_as_lines(widths: &[f32], room: f32) -> Vec<Vec<usize>> {
+    let mut lines: Vec<Vec<usize>> = Vec::new();
+    let mut used = 0.0;
+    for (i, w) in widths.iter().enumerate() {
+        match lines.last_mut() {
+            Some(line) if used + PAIR_GAP + w <= room => {
+                line.push(i);
+                used += PAIR_GAP + w;
+            }
+            _ => {
+                lines.push(vec![i]);
+                used = *w;
+            }
+        }
+    }
+    lines
+}
+
+/// One read-as dropdown, opening on what the last preview used; the value chosen when it differs.
+fn read_as_pair(ui: &mut egui::Ui, id: TabId, pair: ReadAs, draft: &ImportDraft, tags: &mut Tags) -> Option<String> {
+    match pair {
+        ReadAs::Delimiter => {
+            let now = draft.used.delimiter.unwrap_or(',');
+            let words = DELIMITERS.iter().find(|d| d.0 == now).map_or("Comma  ,", |d| d.1);
+            let mut chosen = None;
+            let r = Dropdown::new(("import-delimiter", id.0), words).width(DELIMITER_W).show(ui, |ui| {
+                for (c, w) in DELIMITERS {
+                    if ui.add(Item::new(w).choice(Some(c == now))).clicked() {
+                        chosen = Some(c);
+                        ui.close();
+                    }
+                }
+            });
+            tags.tag_value("import-delimiter", &r.response, now.to_string());
+            chosen.filter(|c| *c != now).map(|c| c.to_string())
+        }
+        ReadAs::Decimal => {
+            let now = DECIMALS.iter().find(|d| d.0 == draft.used.decimal).unwrap_or(&DECIMALS[0]);
+            let mut chosen = None;
+            let r = Dropdown::new(("import-decimal", id.0), now.2).width(DECIMAL_W).show(ui, |ui| {
+                for d in DECIMALS {
+                    if ui.add(Item::new(d.2).choice(Some(d.0 == now.0))).clicked() {
+                        chosen = Some(d.1);
+                        ui.close();
+                    }
+                }
+            });
+            tags.tag_value("import-decimal", &r.response, now.1);
+            chosen.filter(|c| *c != now.1).map(str::to_owned)
+        }
+        ReadAs::Dates => {
+            let now = DATES.iter().find(|d| d.0 == draft.used.dates).unwrap_or(&DATES[0]);
+            let mut chosen = None;
+            let r = Dropdown::new(("import-dates", id.0), now.2).width(DATES_W).show(ui, |ui| {
+                for d in DATES {
+                    if ui.add(Item::new(d.2).choice(Some(d.0 == now.0))).clicked() {
+                        chosen = Some(d.1);
+                        ui.close();
+                    }
+                }
+            });
+            tags.tag_value("import-dates", &r.response, now.1);
+            chosen.filter(|c| *c != now.1).map(str::to_owned)
+        }
+    }
 }
 
 fn bottom_bar(
@@ -877,6 +941,17 @@ mod tests {
         assert_eq!(line_words("Not imported: `note`."), Words::from("Not imported: ").name("note").plain("."));
         assert_eq!(line_words("`id` isn't in the file: every row is added.").to_string(), "id isn't in the file: every row is added.");
         assert_eq!(line_words("No key: every row is added."), Words::from("No key: every row is added."));
+    }
+
+    /// The read-as pairs share a line while they fit and wrap whole when they don't.
+    #[test]
+    fn the_read_as_pairs_wrap_whole() {
+        let w = [200.0, 210.0, 260.0];
+        assert_eq!(read_as_lines(&w, 1000.0), [vec![0, 1, 2]]);
+        assert_eq!(read_as_lines(&w, 500.0), [vec![0, 1], vec![2]]);
+        assert_eq!(read_as_lines(&w, 356.0), [vec![0], vec![1], vec![2]]);
+        assert_eq!(read_as_lines(&w, 100.0), [vec![0], vec![1], vec![2]], "too wide: a line each");
+        assert_eq!(read_as_lines(&w[1..], 500.0), [vec![0, 1]], "JSON: no delimiter");
     }
 
     /// The scan stopped before the end: the rows are not counted; past the preview, the bottom
