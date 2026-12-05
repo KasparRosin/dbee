@@ -1299,10 +1299,17 @@ mod tests {
         app.quitting = Some(Quitting { left: VecDeque::new(), asked: None, until: None });
         app.view.dialog = Some(Dialog::Requested { name: "waiting" });
         let ctx = egui::Context::default();
+        // egui asks for frames of its own at first: past those, nothing has asked for one.
+        for _ in 0..4 {
+            ctx.begin_pass(egui::RawInput::default());
+            ctx.end_pass().textures_delta.clear();
+        }
         ctx.begin_pass(egui::RawInput::default());
+        let before = ctx.has_requested_repaint();
         app.quit_pending(&ctx);
         let asked = ctx.has_requested_repaint();
         ctx.end_pass().textures_delta.clear();
+        assert!(!before, "the probe sees only the quit's request");
         assert!(asked, "a frame asked for");
         assert!(app.quitting.is_some(), "still quitting");
     }
