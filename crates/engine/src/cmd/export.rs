@@ -1418,6 +1418,22 @@ mod tests {
         assert!(!folder.exists());
     }
 
+    /// A folder the export made, into which something else put a file meanwhile: an unfinished
+    /// export removes only its own part files, and leaves the folder and that file.
+    #[test]
+    fn an_unfinished_export_leaves_a_made_folder_holding_another_file() {
+        let folder = std::env::temp_dir().join(format!("dbee-made-{}-{}", std::process::id(), line!()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let theirs = folder.join("notes.txt");
+        std::fs::write(&theirs, "keep me").unwrap();
+        let ours = folder.join(format!(".dbee-{}-1{}", std::process::id(), dbee_driver::files::PART_SUFFIX));
+        std::fs::write(&ours, "part").unwrap();
+        drop(MadeFolder(Some(folder.clone())));
+        assert!(!ours.exists(), "its own part file goes");
+        assert_eq!(std::fs::read_to_string(&theirs).unwrap(), "keep me", "the other file stays, and its folder");
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
     /// Closing one connection stops its own transfer and leaves another connection's running.
     #[test]
     fn closing_one_connection_leaves_another_connections_transfer_running() {
