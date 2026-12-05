@@ -601,6 +601,20 @@ fn system_rows_have_no_m4_items() {
     assert!(right_click_on(&mut ui, "tree-schema-pg_catalog").is_empty(), "a system schema has no menu");
 }
 
+/// A system table's menu keeps Open, New query and Copy name, and has none of M4's items.
+#[test]
+fn a_system_tables_menu_has_no_m4_items() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = shop_open(db, Setup::default());
+    // The filter shows the system table's row, its group and schema open, in view.
+    ui.focus("tree-filter");
+    ui.text("pg_class");
+    ui.frame();
+    ui.frame();
+    let items = right_click_on(&mut ui, "tree-table-pg_catalog.pg_class");
+    assert_eq!(items, ["tree-menu-open", "tree-menu-new-query", "tree-menu-copy-name"], "no Export…, no Import…");
+}
+
 #[test]
 fn a_running_export_reads_cancel_export_in_its_rows_menu() {
     let db = dbee_testkit::require_testdb!();
