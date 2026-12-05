@@ -569,6 +569,50 @@ fn a_table_exports_for_real_from_the_dialog() {
     assert_eq!(lines.count() as u64, rows, "one line per row");
 }
 
+/// Unarmed: a tab's filters and sort are what its export writes (the dialog says "matching the
+/// filters"), rows and order alike; the tree's Export… of the same table writes it whole.
+#[test]
+fn a_filtered_sorted_tab_exports_its_rows_in_its_order() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = on_orders(db);
+    ui.execute("table.setFilters", json!({ "filters": [{ "column": "id", "op": "le", "value": "30" }] }));
+    ui.until("the filtered page", |ui| ui.table()["loading"].is_null());
+    ui.click("grid-header-0");
+    ui.until("ascending", |ui| ui.table()["sort"] == json!({ "column": "id", "dir": "asc" }) && ui.table()["loading"].is_null());
+    ui.click("grid-header-0");
+    ui.until("descending", |ui| ui.table()["sort"] == json!({ "column": "id", "dir": "desc" }) && ui.table()["loading"].is_null());
+    export_dialog(&mut ui);
+    let text = ui.value("dialog-text");
+    assert!(text.as_str().is_some_and(|t| t.ends_with("matching the filters.")), "{text}");
+    let path = ui.home.home.join("filtered.csv");
+    type_file(&mut ui, &path);
+    ui.click("dialog-ok");
+    ui.until("the notice", |ui| ui.tag("notice").is_some());
+    let wanted = dbee_testkit::psql(db.server("pg14").unwrap(), "SELECT id FROM shop.orders WHERE id <= 30 ORDER BY id DESC").unwrap();
+    let wanted: Vec<&str> = wanted.lines().collect();
+    let written = std::fs::read_to_string(&path).unwrap();
+    let ids: Vec<&str> = written.lines().skip(1).map(|l| l.split(',').next().unwrap_or_default()).collect();
+    assert_eq!(ids, wanted, "the tab's rows, in the tab's order");
+    // The tree's Export… of the same table, its tab still active: the whole table. A row out of
+    // view is scrolled to by the first click, which answers `notFound`; the second reaches it.
+    ui.key("Escape");
+    ui.frame();
+    if ui.tag("tree-table-shop.orders").is_none() {
+        ui.click("tree-schema-shop");
+        ui.frame();
+    }
+    let first = ui.call("ui.click", json!({ "id": "tree-table-shop.orders", "button": "right" }));
+    if first["ok"] != true {
+        ui.frame();
+        ui.right_click("tree-table-shop.orders");
+    }
+    ui.frame();
+    ui.frame();
+    ui.click("tree-menu-export");
+    ui.until("the export dialog", |ui| ui.tag("dialog-file").is_some());
+    assert_eq!(ui.value("dialog-text"), json!("All rows of shop.orders."), "from the tree: the whole table");
+}
+
 /// `n` with a comma every three digits, as the notice writes it.
 fn thousands(n: u64) -> String {
     let digits = n.to_string();

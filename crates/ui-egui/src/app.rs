@@ -304,6 +304,9 @@ pub(crate) struct View {
     /// A close the user let stop a transfer (STOP EXPORT): it runs again once the transfer has
     /// ended ([`crate::dialogs::AfterStop`]).
     pub after_stop: Option<crate::dialogs::AfterStop>,
+    /// The next table export dialog was asked for from the tree: it exports the whole table, not
+    /// what a tab of it shows.
+    pub export_from_tree: bool,
     /// Why Export Database…'s search for the tool could not run, while its dialog shows.
     pub tool_search_failed: Option<String>,
     /// Export Database…'s form while the export it started runs: a `toolMissing` or
@@ -324,6 +327,7 @@ impl View {
             dialog: None,
             after_stop: None,
             tool_search_failed: None,
+            export_from_tree: false,
             sent_database: None,
             notices: VecDeque::new(),
             pick: crate::picker::Pickers::default(),
@@ -1087,7 +1091,11 @@ impl DbeeApp {
         for r in requests {
             match r {
                 dbee_engine::UiRequest::Dialog { name: "export", data } => {
-                    let on_tab = matches!(self.session.state().active_tab(), Some(dbee_engine::Tab::Table(t))
+                    // From the table bar or the File menu the engine took the active tab, with its
+                    // filters and sort; from the tree the whole table.
+                    let from_tree = std::mem::take(&mut self.view.export_from_tree);
+                    let on_tab = !from_tree
+                        && matches!(self.session.state().active_tab(), Some(dbee_engine::Tab::Table(t))
                         if t.table.schema == data["schema"].as_str().unwrap_or_default() && t.table.name == data["table"].as_str().unwrap_or_default());
                     let form = crate::export_dialog::ExportForm::new(&data, on_tab).within(self.allowed_dirs());
                     self.view.dialog = Some(Dialog::Export(Box::new(form)));

@@ -515,6 +515,8 @@ fn side(app: &mut DbeeApp, ui: &mut egui::Ui) {
             }
             // Menu-style: each opens its dialog or page (`dialog: true`).
             TreeAct::Export(table) => {
+                // The whole table, whatever a tab of it shows.
+                app.view.export_from_tree = true;
                 app.start("table.export", json!({ "schema": table.schema, "table": table.name, "dialog": true }), Origin::Menu);
             }
             TreeAct::Import(table) => {

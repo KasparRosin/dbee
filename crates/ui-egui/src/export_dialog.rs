@@ -110,23 +110,14 @@ pub(crate) const NOT_WHOLE: &str = "Give the file's whole path, from the top fol
 /// (`schema.exportTables`' `exportTables`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Target {
-    Table {
-        schema: String,
-        table: String,
-    },
+    /// A table: the active tab's rows, filtered and sorted as it shows them (`tab`), else the
+    /// whole table.
+    Table { schema: String, table: String, tab: bool },
     /// Result `result` of tab `tab`; `shown`: only the rows shown are written (`rows: "shown"`),
     /// because the result is cut and the engine won't run the statement again.
-    Query {
-        tab: u64,
-        result: u64,
-        shown: bool,
-    },
+    Query { tab: u64, result: u64, shown: bool },
     /// The tables of `schema` the engine listed, `ticked` one flag each.
-    Tables {
-        schema: String,
-        names: Vec<String>,
-        ticked: Vec<bool>,
-    },
+    Tables { schema: String, names: Vec<String>, ticked: Vec<bool> },
 }
 
 /// The export dialog's state, from the engine's dialog data: what is exported, how its tab shows
@@ -193,7 +184,7 @@ impl ExportForm {
         ExportForm {
             connection: data["connection"].clone(),
             sql_table: table.clone(),
-            target: Target::Table { schema, table },
+            target: Target::Table { schema, table, tab: on_tab },
             scope,
             differs: Vec::new(),
             format,
@@ -386,7 +377,9 @@ impl ExportForm {
         let mut params = json!({ "format": self.format.id(), "force": force });
         params[if several { "folder" } else { "path" }] = json!(path);
         match &self.target {
-            Target::Table { schema, table } => {
+            // Neither names the active table tab, so its filters and sort apply.
+            Target::Table { tab: true, .. } => {}
+            Target::Table { schema, table, tab: false } => {
                 params["schema"] = json!(schema);
                 params["table"] = json!(table);
             }
@@ -1073,6 +1066,19 @@ mod tests {
         form.error_seen = Some(NO_FOLDER.into());
         assert!(matches!(export(&mut form), Act::None));
         assert_eq!((form.error.as_deref(), form.error_seen.as_deref()), (Some(NO_FOLDER), None), "to be scrolled to again");
+    }
+
+    /// From a table tab the params name no table, so the engine exports the active tab's rows
+    /// with its filters and sort; from the tree they name the table, which exports it whole.
+    #[test]
+    fn a_tabs_export_names_the_tab_and_the_trees_the_table() {
+        let home = dbee_testkit::temp_home(None, None);
+        for (on_tab, named) in [(true, false), (false, true)] {
+            let mut form = ExportForm::new(&data(), on_tab);
+            form.file = home.home.join("o.csv").display().to_string();
+            let p = form.params().unwrap();
+            assert_eq!((p.get("schema").is_some(), p.get("table").is_some()), (named, named), "on_tab {on_tab}: {p}");
+        }
     }
 
     #[test]
