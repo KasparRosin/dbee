@@ -1,0 +1,84 @@
+//! `connection.openDatabase`: OPEN after an import into a new database. The open connection's
+//! config with only `database` changed, opened unsaved with the credentials the closing connection
+//! held in memory, after `connection.close`'s questions unless `force`.
+
+mod common;
+
+use common::{T, TestSession, open, pg14_config, pw, save, session};
+use dbee_config::SecretKind;
+use dbee_engine::Json;
+use dbee_testkit::require_testdb;
+use serde_json::json;
+
+fn connections(s: &TestSession) -> Vec<Json> {
+    s.inspect()["connections"].as_array().cloned().unwrap_or_default()
+}
+
+/// The one open connection's summary.
+fn only(s: &TestSession) -> Json {
+    let all = connections(s);
+    assert_eq!(all.len(), 1, "{all:?}");
+    all[0].clone()
+}
+
+#[test]
+fn open_database_asks_the_close_questions() {
+    require_testdb!();
+    let mut s = session();
+    let id = save(&mut s, pg14_config(), Some(pw()));
+    open(&mut s, json!({ "id": id }));
+    s.execute("tab.newQuery", json!({ "text": "select 1" })).unwrap();
+    let e = s.run_blocking("connection.openDatabase", json!({ "database": "postgres" }), T).unwrap_err();
+    assert_eq!((e.code(), e.data()), ("needsConfirm", json!({ "what": "queryText" })), "{e}");
+    assert!(e.to_string().starts_with("Open postgres?"), "{e}");
+    // The question closed nothing and opened nothing.
+    assert_eq!(only(&s)["database"], "dbee");
+    let r = s.run_blocking("connection.openDatabase", json!({ "database": "postgres", "force": true }), T).unwrap();
+    assert_eq!(r["connection"]["database"], "postgres", "{r}");
+    assert_eq!(only(&s)["database"], "postgres");
+}
+
+#[test]
+fn open_database_reuses_in_memory_credentials() {
+    require_testdb!();
+    let mut s = session();
+    // Opened with a typed password that is not saved anywhere: only the open connection holds it.
+    open(&mut s, json!({ "config": pg14_config(), "password": pw() }));
+    assert!(s.state().store.saved.is_empty());
+    let r = s.run_blocking("connection.openDatabase", json!({ "database": "postgres" }), T).unwrap_or_else(|e| panic!("{e} [{}]", e.code()));
+    assert_eq!(r["connection"]["database"], "postgres", "{r}");
+    assert_eq!(only(&s)["database"], "postgres");
+}
+
+#[test]
+fn open_database_is_unsaved() {
+    require_testdb!();
+    let mut s = session();
+    let id = save(&mut s, pg14_config(), Some(pw()));
+    open(&mut s, json!({ "id": id }));
+    let r = s.run_blocking("connection.openDatabase", json!({ "database": "postgres" }), T).unwrap();
+    let c = &r["connection"];
+    assert_eq!(c["saved"], false, "{r}");
+    assert_ne!(c["id"], json!(id), "a config of its own: saving it never changes the saved one");
+    assert_eq!((c["host"].clone(), c["port"].clone(), c["user"].clone()), (json!("127.0.0.1"), json!(pg14_config().port), json!("postgres")));
+    // The saved connection is as it was.
+    let saved = &s.state().store.saved;
+    assert_eq!(saved.len(), 1);
+    assert_eq!((saved[0].id.as_str(), saved[0].database.as_str()), (id.as_str(), "dbee"));
+}
+
+#[test]
+fn stored_password_rule_holds() {
+    require_testdb!();
+    let mut s = session();
+    let id = save(&mut s, pg14_config(), Some(pw()));
+    open(&mut s, json!({ "id": id }));
+    let r = s.run_blocking("connection.openDatabase", json!({ "database": "postgres" }), T).unwrap();
+    let new_id = r["connection"]["id"].as_str().unwrap().to_owned();
+    // The password stays saved for the saved connection only; nothing is written for the new one.
+    assert_eq!(s.stored(&id, SecretKind::DbPassword), Some(pw()));
+    assert_eq!(s.stored(&new_id, SecretKind::DbPassword), None);
+    // Every other setting is the saved one's.
+    let c = only(&s);
+    assert_eq!((c["ssh"].clone(), c["kind"].clone(), c["name"].clone()), (json!(false), json!("postgres"), json!(pg14_config().name)));
+}

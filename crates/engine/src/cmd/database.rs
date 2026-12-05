@@ -765,15 +765,23 @@ fn undo_interrupted(s: &mut Session, params: &Json) -> Result<Outcome, EngineErr
 }
 
 /// `{database, force?}`: the open connection's config with only `database` changed, opened
-/// unsaved with its in-memory credentials, after `connection.close`'s questions unless `force`.
-/// It does not run yet.
+/// unsaved under a new id with the credentials the closing connection holds in memory, then the
+/// secret store's for the saved connection (whose rule does not compare the database). Asks
+/// `connection.close`'s questions first, unless `force`.
 fn open_database(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
-    needed_connection(s, params)?;
-    if p::str(params, "database")?.is_empty() {
+    let id = needed_connection(s, params)?;
+    let database = p::str(params, "database")?;
+    if database.is_empty() {
         return Err(bad("`database` must name a database"));
     }
-    p::bool_or(params, "force", false)?;
-    Err(comes_later())
+    let force = p::bool_or(params, "force", false)?;
+    if !force {
+        super::connection::close_questions(s, id, &format!("Open {database}?"), false)?;
+    }
+    let c = s.state.connection(Which::Id(id)).ok_or_else(|| bad("no open connection"))?;
+    let config = dbee_config::ConnectionConfig { database: database.to_owned(), ..c.config.clone() };
+    let credentials = c.credentials.clone();
+    super::connection::reopen_unsaved(s, id, config, credentials)
 }
 
 #[cfg(test)]
