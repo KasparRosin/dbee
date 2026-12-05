@@ -17,10 +17,11 @@
 //! its share.
 //!
 //! A transfer (EXPORTING, IMPORTING) reads: its icon and word, its share (`12 OF 48`, `41%`), the
-//! object it works on as the engine names it, its timer, then CANCEL. While it commits and can't
-//! be stopped the object reads `committing` and CANCEL is off, saying why on hover; once a cancel
-//! is under way, CANCEL becomes the grey fact STOPPING, which never blocks the window. Its word
-//! reads, on hover, the whole sentence the screen gives.
+//! object it works on as the engine names it, or the words of the step it is in (COMMITTING,
+//! SWAPPING TABLES, UNDOING, CLEANING UP), its timer, then CANCEL. CANCEL is off while it commits,
+//! saying why on hover, and absent while it undoes; once a cancel is under way, it becomes the
+//! grey fact STOPPING, which never blocks the window. Its word reads, on hover, the whole sentence
+//! the screen gives.
 //!
 //! A bar is a view: it takes what to show and says what was clicked ([`Shown`]); the screen tags
 //! what it drew and acts.
@@ -120,13 +121,19 @@ pub struct Transfer {
     pub elapsed: Option<Duration>,
     /// How far it is, when that is known.
     pub share: Option<Share>,
-    /// What it works on now, as the engine names it (`public.orders`, `swapping tables`,
-    /// `undoing`), drawn as written. A table's own transfer has none.
+    /// What it works on now, as the engine names it (`public.orders`, a statement's first words),
+    /// drawn as written, while there is no `step`. A table's own transfer has none.
     pub object: Option<String>,
-    pub stage: Stage,
+    /// The step it is in, worded in the object's place.
+    pub step: Option<Step>,
+    /// A cancel is under way: STOPPING in CANCEL's place until it ends.
+    pub stopping: bool,
     /// The whole sentence its word reads on hover: `Exporting `shop` to `shop.dump` …`; none when
     /// empty.
     pub sentence: String,
+    /// What the step's words read on hover (`Putting `app-db-1` back as it was.`); none when
+    /// empty.
+    pub step_hover: String,
 }
 
 /// How far a transfer is: items counted (`12 OF 48`) or a share of the whole (`41%`).
@@ -154,17 +161,39 @@ impl Share {
     }
 }
 
-/// Where a transfer is.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub enum Stage {
-    /// Running: CANCEL stops it.
-    #[default]
-    Running,
-    /// Committing: it can't be stopped now. The object reads `committing`, CANCEL is off.
+/// The step a transfer is in, as the engine names it (its `step`); the footer words it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Step {
+    /// The COMMIT: it can't be stopped now, so CANCEL is off.
     Committing,
-    /// A cancel is under way: STOPPING in CANCEL's place until it ends, with what it says on hover
-    /// (`Stopping: putting `app-db-1` back as it was.`), if anything.
-    Stopping(Option<String>),
+    /// MySQL / MariaDB's swap: CANCEL stays on (a cancel now is an undo).
+    Swapping,
+    /// A MySQL undo: no CANCEL (STOPPING after a cancel).
+    Undoing,
+    /// Helper databases being dropped: CANCEL stays on.
+    Cleaning,
+}
+
+impl Step {
+    /// The engine's code for it, as tagged.
+    pub fn code(self) -> &'static str {
+        match self {
+            Step::Committing => "committing",
+            Step::Swapping => "swapping",
+            Step::Undoing => "undoing",
+            Step::Cleaning => "cleaning",
+        }
+    }
+
+    /// Its words in the footer, before `label` puts them in capitals.
+    pub fn words(self) -> &'static str {
+        match self {
+            Step::Committing => "committing",
+            Step::Swapping => "swapping tables",
+            Step::Undoing => "undoing",
+            Step::Cleaning => "cleaning up",
+        }
+    }
 }
 
 /// CANCEL's hover while an import commits.
@@ -197,6 +226,7 @@ pub struct Shown {
     /// A transfer's share, its object (or `committing`) and STOPPING, when drawn.
     pub share: Option<Response>,
     pub object: Option<Response>,
+    pub step: Option<Response>,
     pub stopping: Option<Response>,
     pub act: Option<Act>,
 }
@@ -282,7 +312,8 @@ pub fn bar(ui: &mut Ui, connection: &Connection<'_>, facts: &Facts<'_>, activity
         let fewest: String = connection.name.chars().take(NAME_KEEP).chain(['…']).collect();
         let fewest_w = Piece::new(ui, named(&fewest), "").width().min(name.width());
         let most = x - under.left() - used(&pieces, &[false; 4], fewest_w) - STATUS_GAP;
-        let drawn = show_activity(ui, t, id, activity, x, most, mid);
+        let whole = x - under.left() - used(&pieces, &[false; 4], name.width()) - STATUS_GAP;
+        let drawn = show_activity(ui, t, id, activity, x, (whole, most), mid);
         if drawn.button.as_ref().is_some_and(Response::clicked) {
             act = drawn.asked;
         }
@@ -351,8 +382,8 @@ pub fn bar(ui: &mut Ui, connection: &Connection<'_>, facts: &Facts<'_>, activity
         }
         r
     });
-    let ActivityDrawn { words, timer, button, share, object, stopping, .. } = drawn_activity.unwrap_or_default();
-    Shown { connection: shown_connection, address, server, link, read_only, save, activity: words, timer, button, share, object, stopping, act }
+    let ActivityDrawn { words, timer, button, share, object, step, stopping, .. } = drawn_activity.unwrap_or_default();
+    Shown { connection: shown_connection, address, server, link, read_only, save, activity: words, timer, button, share, object, step, stopping, act }
 }
 
 /// Draws `piece` from `left`, centred on `mid`, in `colour`; it answers to hover as a label.
@@ -426,13 +457,17 @@ struct ActivityDrawn {
     asked: Option<Act>,
     share: Option<Response>,
     object: Option<Response>,
+    step: Option<Response>,
     stopping: Option<Response>,
     left: f32,
 }
 
-/// Draws `activity` ending at `right`, centred on `mid`. A job wider than `most` has its name cut,
-/// and reads whole on hover; a transfer leaves out its object, then its share.
-fn show_activity(ui: &mut Ui, t: &Tokens, id: Id, activity: &Activity, right: f32, most: f32, mid: f32) -> ActivityDrawn {
+/// Draws `activity` ending at `right`, centred on `mid`, in `room`: the most it may take with the
+/// connection's name whole, and once the name is cut to its fewest letters. A job wider than the
+/// second has its name cut, and reads whole on hover; a transfer leaves out its object, then its
+/// share, before the connection's name is cut.
+fn show_activity(ui: &mut Ui, t: &Tokens, id: Id, activity: &Activity, right: f32, room: (f32, f32), mid: f32) -> ActivityDrawn {
+    let (whole, most) = room;
     // Each part, left to right: a mark, words, a timer, a fact, a button; with the gap before each.
     // No timer yet takes no room.
     enum Part<'w> {
@@ -440,11 +475,10 @@ fn show_activity(ui: &mut Ui, t: &Tokens, id: Id, activity: &Activity, right: f3
         Icon(Icon),
         Words(Piece, Color32),
         Timer(Piece),
-        /// A grey fact (a transfer's share, its object), its tag's salt.
-        Fact(Piece, &'static str),
-        /// STOPPING in CANCEL's place: its words end where CANCEL's did, 10 in from the slot's end;
-        /// its hover.
-        Stopping(Piece, Option<&'w str>),
+        /// A grey fact (a transfer's share, its object or step), its tag's salt and its hover.
+        Fact(Piece, &'static str, Option<&'w str>),
+        /// STOPPING in CANCEL's place: its words end where CANCEL's did, 10 in from the slot's end.
+        Stopping(Piece),
         /// Its label, what a click asks for, and why it is off (`None`: on).
         Button(&'static str, Act, Option<&'static str>),
     }
@@ -452,8 +486,8 @@ fn show_activity(ui: &mut Ui, t: &Tokens, id: Id, activity: &Activity, right: f3
         match part {
             Part::Mark => TRANSACTION_MARK,
             Part::Icon(icon) => icon.size().x,
-            Part::Words(p, _) | Part::Timer(p) | Part::Fact(p, _) => p.width(),
-            Part::Stopping(p, _) => p.width() + 2.0 * TEXT_BUTTON_PAD_X,
+            Part::Words(p, _) | Part::Timer(p) | Part::Fact(p, _, _) => p.width(),
+            Part::Stopping(p) => p.width() + 2.0 * TEXT_BUTTON_PAD_X,
             Part::Button(label, _, _) => TextButton::new(label).width(ui),
         }
     }
@@ -475,35 +509,40 @@ fn show_activity(ui: &mut Ui, t: &Tokens, id: Id, activity: &Activity, right: f3
             let export = matches!(activity, Activity::Exporting(_));
             let (icon, says, committing) =
                 if export { (Icon::Export, "Exporting", COMMITTING_EXPORT) } else { (Icon::Import, "Importing", COMMITTING_IMPORT) };
-            // The icon, 8, the word, [8, the share], [12, the object], 8 after the word or 12 after
-            // a fact, the timer, 12, CANCEL or STOPPING.
+            // The icon, 8, the word, [8, the share], [12, the step's words or the object], 8 after
+            // the word or 12 after a fact, the timer, [12, CANCEL or STOPPING].
             let parts = |share: bool, object: bool| {
                 let mut parts = vec![(0.0, Part::Icon(icon)), (STATUS_GAP, words(ui, says, t.text))];
                 if let Some(s) = transfer.share.filter(|_| share) {
                     let w = s.words();
-                    parts.push((STATUS_GAP, Part::Fact(Piece::new(ui, Text::Label.job(&w, t.text_muted), w), "share")));
+                    parts.push((STATUS_GAP, Part::Fact(Piece::new(ui, Text::Label.job(&w, t.text_muted), w), "share", None)));
                 }
-                let thing = match transfer.stage {
-                    Stage::Committing => Some("committing"),
-                    Stage::Running | Stage::Stopping(_) => transfer.object.as_deref(),
-                };
-                if let Some(thing) = thing.filter(|_| object) {
-                    let fact = Piece::new(ui, Text::Data.job_as_written(thing, t.text_muted), thing);
-                    parts.push((STATUS_FACT_GAP, Part::Fact(fact, "object")));
+                if object {
+                    match (transfer.step, transfer.object.as_deref()) {
+                        (Some(step), _) => {
+                            let fact = Piece::new(ui, Text::Label.job(step.words(), t.text_muted), step.words());
+                            let hover = Some(transfer.step_hover.as_str()).filter(|h| !h.is_empty());
+                            parts.push((STATUS_FACT_GAP, Part::Fact(fact, "step", hover)));
+                        }
+                        (None, Some(thing)) => {
+                            let fact = Piece::new(ui, Text::Data.job_as_written(thing, t.text_muted), thing);
+                            parts.push((STATUS_FACT_GAP, Part::Fact(fact, "object", None)));
+                        }
+                        (None, None) => {}
+                    }
                 }
                 let after = if parts.len() > 2 { STATUS_FACT_GAP } else { STATUS_GAP };
                 parts.extend(timed(ui, after, &transfer.elapsed));
-                parts.push((
-                    STATUS_FACT_GAP,
-                    match &transfer.stage {
-                        Stage::Running => Part::Button("Cancel", Act::Cancel, None),
-                        Stage::Committing => Part::Button("Cancel", Act::Cancel, Some(committing)),
-                        Stage::Stopping(why) => Part::Stopping(Piece::new(ui, Text::Label.job("Stopping", t.text_muted), "Stopping"), why.as_deref()),
-                    },
-                ));
+                let end = match transfer.step {
+                    _ if transfer.stopping => Some(Part::Stopping(Piece::new(ui, Text::Label.job("Stopping", t.text_muted), "Stopping"))),
+                    Some(Step::Committing) => Some(Part::Button("Cancel", Act::Cancel, Some(committing))),
+                    Some(Step::Undoing) => None,
+                    Some(Step::Swapping | Step::Cleaning) | None => Some(Part::Button("Cancel", Act::Cancel, None)),
+                };
+                parts.extend(end.map(|part| (STATUS_FACT_GAP, part)));
                 parts
             };
-            match [(true, true), (true, false)].into_iter().map(|(share, object)| parts(share, object)).find(|p| total_of(ui, p) <= most) {
+            match [(true, true), (true, false)].into_iter().map(|(share, object)| parts(share, object)).find(|p| total_of(ui, p) <= whole) {
                 Some(parts) => parts,
                 None => parts(false, false),
             }
@@ -547,21 +586,19 @@ fn show_activity(ui: &mut Ui, t: &Tokens, id: Id, activity: &Activity, right: f3
             Part::Icon(icon) => icon.paint(ui.painter(), pos2(x + w / 2.0, mid), t.text),
             Part::Words(p, c) => drawn.words = Some(piece(ui, id.with("activity"), &p, pos2(x, mid), c)),
             Part::Timer(p) => drawn.timer = Some(piece(ui, id.with("timer"), &p, pos2(x, mid), t.text_muted)),
-            Part::Fact(p, salt) => {
-                let r = Some(piece(ui, id.with(salt), &p, pos2(x, mid), t.text_muted));
-                if salt == "share" {
-                    drawn.share = r;
-                } else {
-                    drawn.object = r;
-                }
-            }
-            Part::Stopping(p, hover) => {
-                let r = piece(ui, id.with("stopping"), &p, pos2(x + TEXT_BUTTON_PAD_X, mid), t.text_muted);
-                drawn.stopping = Some(match hover {
+            Part::Fact(p, salt, hover) => {
+                let r = piece(ui, id.with(salt), &p, pos2(x, mid), t.text_muted);
+                let r = Some(match hover {
                     Some(words) => r.hint(words),
                     None => r,
                 });
+                match salt {
+                    "share" => drawn.share = r,
+                    "step" => drawn.step = r,
+                    _ => drawn.object = r,
+                }
             }
+            Part::Stopping(p) => drawn.stopping = Some(piece(ui, id.with("stopping"), &p, pos2(x + TEXT_BUTTON_PAD_X, mid), t.text_muted)),
             Part::Button(label, a, off) => {
                 let at = Rect::from_min_size(pos2(x, mid - STATUS_BLOCK_H / 2.0), vec2(w, STATUS_BLOCK_H));
                 let r = ui.add_enabled_ui(off.is_none(), |ui| ui.put(at, TextButton::new(label))).inner;
@@ -1042,12 +1079,14 @@ mod tests {
     }
 
     /// A transfer: `share`, `object` and `stage`, 72.4 s in, with its sentence.
-    fn transfer(share: Option<Share>, object: Option<&str>, stage: Stage) -> Transfer {
+    fn transfer(share: Option<Share>, object: Option<&str>, step: Option<Step>, stopping: bool) -> Transfer {
         Transfer {
             elapsed: Some(Duration::from_millis(72_400)),
             share,
             object: object.map(str::to_owned),
-            stage,
+            step,
+            stopping,
+            step_hover: String::new(),
             sentence: "Exporting `shop` to `shop.dump` with `pg_dump` 18.7: `public.orders`, 12 of 48.".into(),
         }
     }
@@ -1060,11 +1099,11 @@ mod tests {
         for (theme, t) in both() {
             for (activity, says, share) in [
                 (
-                    Activity::Exporting(transfer(Some(Share::Items { done: 12, total: 48 }), Some("public.Orders"), Stage::Running)),
+                    Activity::Exporting(transfer(Some(Share::Items { done: 12, total: 48 }), Some("public.Orders"), None, false)),
                     "EXPORTING",
                     "12 OF 48",
                 ),
-                (Activity::Importing(transfer(Some(Share::Part(0.416)), Some("public.Orders"), Stage::Running)), "IMPORTING", "41%"),
+                (Activity::Importing(transfer(Some(Share::Part(0.416)), Some("public.Orders"), None, false)), "IMPORTING", "41%"),
             ] {
                 let at_ = format!("{theme:?} {says}");
                 let (shapes, at) =
@@ -1102,7 +1141,7 @@ mod tests {
 
     #[test]
     fn a_narrow_footer_loses_the_facts_then_the_object_then_the_share() {
-        let activity = Activity::Exporting(transfer(Some(Share::Items { done: 12, total: 48 }), Some("public.customer_orders"), Stage::Running));
+        let activity = Activity::Exporting(transfer(Some(Share::Items { done: 12, total: 48 }), Some("public.customer_orders"), None, false));
         let mut gone: Vec<&str> = Vec::new();
         for width in (240..=1100).rev().step_by(10) {
             let seen = transfer_texts(width as f32, &activity);
@@ -1121,6 +1160,15 @@ mod tests {
         assert!(seen.iter().any(|s| s == "12 OF 48") && seen.iter().any(|s| s == "public.customer_orders"), "both fit at 640: {seen:?}");
     }
 
+    #[test]
+    fn a_long_object_gives_way_before_the_name_is_cut() {
+        let activity = Activity::Exporting(transfer(Some(Share::Part(0.41)), Some("select o.id, c.name from shop.orders o"), None, false));
+        let seen = transfer_texts(640.0, &activity);
+        assert!(seen.iter().any(|w| w == "SHOP LIVE"), "the name whole: {seen:?}");
+        assert!(seen.iter().all(|w| !w.starts_with("select")), "the statement gave way: {seen:?}");
+        assert!(seen.iter().any(|w| w == "41%"), "the share stays while it fits: {seen:?}");
+    }
+
     /// What a bar with a transfer showed: whether its button is on, whether STOPPING takes a
     /// click, whether the object is drawn, and what a click asked for.
     #[derive(Default)]
@@ -1129,6 +1177,7 @@ mod tests {
         button: Option<bool>,
         stopping_clicks: Option<bool>,
         object: bool,
+        step: bool,
     }
 
     fn transfer_harness(activity: Activity) -> egui_kittest::Harness<'static, Seen> {
@@ -1143,6 +1192,7 @@ mod tests {
                 seen.button = shown.button.as_ref().map(Response::enabled);
                 seen.stopping_clicks = shown.stopping.as_ref().map(|r| r.sense.senses_click());
                 seen.object = shown.object.is_some();
+                seen.step = shown.step.is_some();
             });
         });
         h.run_steps(2);
@@ -1150,79 +1200,98 @@ mod tests {
     }
 
     #[test]
-    fn committing_turns_cancel_off_and_says_why() {
-        for (activity, why) in [
-            (Activity::Importing(transfer(Some(Share::Part(0.9)), Some("public.orders"), Stage::Committing)), COMMITTING_IMPORT),
-            (Activity::Exporting(transfer(None, None, Stage::Committing)), COMMITTING_EXPORT),
+    fn each_step_has_its_words_and_its_cancel() {
+        // The step's words in `label` `text_muted` where the object goes (the object not drawn);
+        // CANCEL off while committing, on while swapping or cleaning up, none while undoing.
+        let red = || Connection { name: "Shop live", colour: ConnectionColor::Red, own: true };
+        let t = crate::theme::LIGHT;
+        for (step, words, cancel) in [
+            (Step::Committing, "COMMITTING", Some(false)),
+            (Step::Swapping, "SWAPPING TABLES", Some(true)),
+            (Step::Undoing, "UNDOING", None),
+            (Step::Cleaning, "CLEANING UP", Some(true)),
         ] {
-            let (shapes, _) = drawn(
-                Theme::Light,
-                Connection { name: "Shop live", colour: ConnectionColor::Red, own: true },
-                Facts::default(),
-                Some(activity.clone()),
-            );
-            let (_, c) = word(&shapes, "committing");
-            assert_eq!(c, crate::theme::LIGHT.text_muted, "`committing` in its place, grey");
-            assert!(texts(&shapes).iter().all(|(w, _, _)| w != "public.orders"), "the object gives way to it");
-            let (_, c) = word(&shapes, "CANCEL");
-            assert_eq!(c, crate::theme::LIGHT.text_faint, "CANCEL off");
+            let activity = Activity::Importing(transfer(Some(Share::Part(0.9)), Some("public.orders"), Some(step), false));
+            let (shapes, _) = drawn(Theme::Light, red(), Facts::default(), Some(activity.clone()));
+            let (_, c) = word(&shapes, words);
+            assert_eq!(c, t.text_muted, "{step:?}: its words, grey");
+            assert!(texts(&shapes).iter().all(|(w, _, _)| w != "public.orders"), "{step:?}: no object beside a step");
             let mut h = transfer_harness(activity);
-            assert_eq!(h.state().button, Some(false), "CANCEL drawn, off");
-            h.get_by_label("Cancel").click();
-            h.run_steps(2);
-            assert_eq!(h.state().act, None, "a click asks nothing");
-            h.get_by_label("Cancel").hover();
-            h.run_steps(3);
-            assert!(texts(&h.output().shapes).iter().any(|(w, _, _)| w == why), "the hover says `{why}`");
+            assert!(h.state().step && !h.state().object, "{step:?}: drawn as the step");
+            assert_eq!(h.state().button, cancel, "{step:?}: CANCEL");
+            match cancel {
+                Some(false) => {
+                    assert_eq!(word(&shapes, "CANCEL").1, t.text_faint, "{step:?}: CANCEL off");
+                    h.get_by_label("Cancel").click();
+                    h.run_steps(2);
+                    assert_eq!(h.state().act, None, "{step:?}: a click asks nothing");
+                    h.get_by_label("Cancel").hover();
+                    h.run_steps(3);
+                    assert!(texts(&h.output().shapes).iter().any(|(w, _, _)| w == COMMITTING_IMPORT), "{step:?}: why, on hover");
+                }
+                Some(true) => {
+                    h.get_by_label("Cancel").click();
+                    h.run_steps(2);
+                    assert_eq!(h.state().act, Some(Act::Cancel), "{step:?}: a click cancels");
+                }
+                None => assert!(texts(&shapes).iter().all(|(w, _, _)| w != "CANCEL" && w != "STOPPING"), "{step:?}: no CANCEL"),
+            }
         }
+        assert_eq!(
+            [Step::Committing, Step::Swapping, Step::Undoing, Step::Cleaning].map(Step::code),
+            ["committing", "swapping", "undoing", "cleaning"],
+            "the engine's codes"
+        );
     }
 
     #[test]
-    fn a_swap_keeps_cancel_on() {
-        let activity = Activity::Importing(transfer(Some(Share::Items { done: 48, total: 48 }), Some("swapping tables"), Stage::Running));
+    fn an_object_that_reads_committing_stays_an_object() {
+        let activity = Activity::Importing(transfer(Some(Share::Part(0.5)), Some("committing"), None, false));
         let (shapes, _) =
             drawn(Theme::Light, Connection { name: "Shop live", colour: ConnectionColor::Red, own: true }, Facts::default(), Some(activity.clone()));
-        word(&shapes, "swapping tables");
-        let mut h = transfer_harness(activity);
-        assert_eq!(h.state().button, Some(true), "CANCEL on");
-        h.get_by_label("Cancel").click();
-        h.run_steps(2);
-        assert_eq!(h.state().act, Some(Act::Cancel), "a click cancels (an undo, for the engine)");
+        word(&shapes, "committing");
+        assert!(texts(&shapes).iter().all(|(w, _, _)| w != "COMMITTING"), "as written, in data, not a step's caps");
+        assert_eq!(word(&shapes, "CANCEL").1, crate::theme::LIGHT.text, "CANCEL on");
+        let h = transfer_harness(activity);
+        assert!(h.state().object && !h.state().step, "tagged as the object");
     }
 
     #[test]
     fn stopping_takes_cancels_place_and_never_blocks() {
-        const WHY: &str = "Stopping: putting `app-db-1` back as it was.";
-        let activity = Activity::Importing(transfer(None, Some("undoing"), Stage::Stopping(Some(WHY.into()))));
-        let (shapes, at) =
-            drawn(Theme::Light, Connection { name: "Shop live", colour: ConnectionColor::Red, own: true }, Facts::default(), Some(activity.clone()));
-        let (stopping, c) = word(&shapes, "STOPPING");
-        let (undoing, _) = word(&shapes, "undoing");
+        const WHY: &str = "Putting `app-db-1` back as it was.";
+        let red = || Connection { name: "Shop live", colour: ConnectionColor::Red, own: true };
+        let stopping = Activity::Importing(transfer(None, Some("public.orders"), None, true));
+        let (shapes, at) = drawn(Theme::Light, red(), Facts::default(), Some(stopping.clone()));
+        let (stop, c) = word(&shapes, "STOPPING");
         assert_eq!(c, crate::theme::LIGHT.text_muted, "a grey fact");
+        assert!(texts(&shapes).iter().all(|(w, _, _)| w != "CANCEL"), "no CANCEL");
         // Its words end where CANCEL's did.
-        let running = Activity::Importing(transfer(None, Some("undoing"), Stage::Running));
-        let (before, _) =
-            drawn(Theme::Light, Connection { name: "Shop live", colour: ConnectionColor::Red, own: true }, Facts::default(), Some(running));
+        let running = Activity::Importing(transfer(None, Some("public.orders"), None, false));
+        let (before, _) = drawn(Theme::Light, red(), Facts::default(), Some(running));
         let (cancel, _) = word(&before, "CANCEL");
         // Within a point: CANCEL's button is a whole number of points wide, its words centred.
-        assert!((stopping.right() - cancel.right()).abs() <= 1.0, "STOPPING {stopping:?} ends where CANCEL {cancel:?} did");
+        assert!((stop.right() - cancel.right()).abs() <= 1.0, "STOPPING {stop:?} ends where CANCEL {cancel:?} did");
         let (clock, _) = word(&shapes, "01:12.4");
-        assert!(close(stopping.left() - clock.right(), 12.0 + 10.0), "22 after the timer: {clock:?} {stopping:?}");
-        assert!(undoing.right() < clock.left(), "the object before the timer");
-        assert!(stopping.right() <= at.right() - 12.0, "inside the bar's inset: {stopping:?}");
-        assert!(texts(&shapes).iter().all(|(w, _, _)| w != "CANCEL"), "no CANCEL");
-        let mut h = transfer_harness(activity);
+        assert!(close(stop.left() - clock.right(), 12.0 + 10.0), "22 after the timer: {clock:?} {stop:?}");
+        assert!(stop.right() <= at.right() - 12.0, "inside the bar's inset: {stop:?}");
+        let h = transfer_harness(stopping);
         assert_eq!(h.state().button, None, "no button");
         assert_eq!(h.state().stopping_clicks, Some(false), "STOPPING takes no click: nothing waits on it");
-        assert!(h.state().object, "the object drawn");
-        h.get_by_label("Stopping").hover();
+        // A cancel during a MySQL swap: UNDOING, STOPPING, and the step's hover.
+        let mut undo = transfer(None, None, Some(Step::Undoing), true);
+        undo.step_hover = WHY.into();
+        let (shapes, _) = drawn(Theme::Light, red(), Facts::default(), Some(Activity::Importing(undo.clone())));
+        word(&shapes, "UNDOING");
+        word(&shapes, "STOPPING");
+        let mut h = transfer_harness(Activity::Importing(undo));
+        h.get_by_label("undoing").hover();
         h.run_steps(3);
-        assert!(texts(&h.output().shapes).iter().any(|(w, _, _)| w == WHY), "its hover");
+        assert!(texts(&h.output().shapes).iter().any(|(w, _, _)| w == WHY), "the step's hover");
     }
 
     #[test]
     fn a_transfers_word_reads_its_sentence_on_hover() {
-        let t = transfer(Some(Share::Items { done: 12, total: 48 }), Some("public.orders"), Stage::Running);
+        let t = transfer(Some(Share::Items { done: 12, total: 48 }), Some("public.orders"), None, false);
         let sentence = t.sentence.clone();
         let mut h = transfer_harness(Activity::Exporting(t));
         h.get_by_label("Exporting").hover();

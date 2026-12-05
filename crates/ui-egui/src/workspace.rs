@@ -50,8 +50,9 @@
 //! `status-job` (value: what runs, or `Reconnecting…`), `status-timer` (value: its words,
 //! `00:01.2`), `status-cancel`, `status-lost`, `status-reconnect`, `status-transaction`; for a
 //! transfer `status-transfer` (value: its whole sentence), `status-transfer-share` (value: `12 of
-//! 48`, `41%`), `status-transfer-object` (value: as written, or `committing`) and `status-stopping`,
-//! with `status-timer` and `status-cancel` (off while it commits).
+//! 48`, `41%`), `status-transfer-object` (value: as written), `status-transfer-step` (value: the
+//! step's code: `committing`, `swapping`, `undoing`, `cleaning`) and `status-stopping`, with
+//! `status-timer` and `status-cancel` (off while it commits, absent while it undoes).
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -385,9 +386,11 @@ fn status_bar(app: &mut DbeeApp, ui: &mut egui::Ui, rect: Rect, acts: &mut Vec<A
         if let (Some(r), Some(share)) = (&shown.share, t.share) {
             tags.tag_value("status-transfer-share", r, share.words());
         }
-        if let Some(r) = &shown.object {
-            let object = if t.stage == status::Stage::Committing { "committing" } else { t.object.as_deref().unwrap_or_default() };
-            tags.tag_value("status-transfer-object", r, object);
+        if let (Some(r), Some(object)) = (&shown.object, &t.object) {
+            tags.tag_value("status-transfer-object", r, object.as_str());
+        }
+        if let (Some(r), Some(step)) = (&shown.step, t.step) {
+            tags.tag_value("status-transfer-step", r, step.code());
         }
         if let Some(r) = &shown.stopping {
             tags.tag_value("status-stopping", r, "Stopping");

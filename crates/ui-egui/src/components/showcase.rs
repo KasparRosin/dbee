@@ -31,7 +31,7 @@ use super::rows::{ConnectionRow, TreeKind, TreeRow};
 use super::segmented::{Segment, Segmented};
 use super::sidebar::{self, Count};
 use super::skeleton;
-use super::status::{self, Activity, Connection, Facts, Share, Stage, Transfer};
+use super::status::{self, Activity, Connection, Facts, Share, Step, Transfer};
 use super::strip::{Strip, Tone};
 use super::structure::{self, HeaderCell, Heading};
 use super::swatch::{COLOURS, Swatch};
@@ -315,21 +315,24 @@ fn check_lists(ui: &mut Ui) {
 
 /// A transfer in each of its looks: items counted with the object, a share, committing, a swap,
 /// stopping during a swap.
-fn transfers() -> [Activity; 5] {
+fn transfers() -> [Activity; 6] {
     let s = Duration::from_millis;
-    let t = |share, object: Option<&str>, stage, elapsed| Transfer {
+    let t = |share, object: Option<&str>, step, stopping, elapsed| Transfer {
         elapsed: Some(s(elapsed)),
         share,
         object: object.map(str::to_owned),
-        stage,
+        step,
+        stopping,
         sentence: String::new(),
+        step_hover: String::new(),
     };
     [
-        Activity::Exporting(t(Some(Share::Items { done: 12, total: 48 }), Some("public.orders"), Stage::Running, 72_400)),
-        Activity::Importing(t(Some(Share::Part(0.41)), None, Stage::Running, 42_000)),
-        Activity::Importing(t(Some(Share::Part(1.0)), Some("public.orders"), Stage::Committing, 130_300)),
-        Activity::Importing(t(Some(Share::Items { done: 48, total: 48 }), Some("swapping tables"), Stage::Running, 131_000)),
-        Activity::Importing(t(None, Some("undoing"), Stage::Stopping(None), 131_400)),
+        Activity::Exporting(t(Some(Share::Items { done: 12, total: 48 }), Some("public.orders"), None, false, 72_400)),
+        Activity::Exporting(t(Some(Share::Part(0.41)), Some("select o.id, c.name from shop.orders o"), None, false, 42_000)),
+        Activity::Importing(t(Some(Share::Part(1.0)), None, Some(Step::Committing), false, 130_300)),
+        Activity::Importing(t(Some(Share::Items { done: 48, total: 48 }), None, Some(Step::Swapping), false, 131_000)),
+        Activity::Importing(t(None, None, Some(Step::Undoing), true, 131_400)),
+        Activity::Importing(t(Some(Share::Part(1.0)), None, Some(Step::Cleaning), false, 132_100)),
     ]
 }
 
@@ -1204,7 +1207,7 @@ fn bars(ui: &mut Ui) {
 fn transfer_bars(ui: &mut Ui) {
     section(
         ui,
-        "status/transfer: share, object, timer, CANCEL; 41%; committing (CANCEL off); swapping tables; STOPPING while undoing; then at 640 wide",
+        "status/transfer: share, object, timer, CANCEL; 41% and a statement; committing (CANCEL off); swapping tables; STOPPING while undoing; cleaning up; then at 640 wide",
         SPACE_8,
         |ui| {
             let facts = Facts { address: Some(&PG14), server: Some("PostgreSQL 14.24"), ..Facts::default() };
