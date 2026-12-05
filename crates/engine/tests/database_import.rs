@@ -75,12 +75,12 @@ fn listed(path: &Path, what: &str, major: u32) -> usize {
     let out = Command::new(set.path_of("pg_restore")).arg("-l").arg(path).output().unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     // `<id>; <oid> <oid> <type> <schema> <name> <owner>`, the type one or more words: `TABLE` is
-    // neither `TABLE DATA` nor `TABLE ATTACH` (a partition's).
+    // neither `TABLE DATA` nor `TABLE ATTACH` (a partition's), a materialized view not its data.
     String::from_utf8_lossy(&out.stdout)
         .lines()
         .filter(|l| !l.starts_with(';'))
-        .filter_map(|l| l.split_once(';').map(|(_, rest)| rest.split_whitespace().skip(2).take(2).collect::<Vec<_>>()))
-        .filter(|w| w.first() == Some(&what) && !matches!(w.get(1), Some(&("DATA" | "ATTACH"))))
+        .filter_map(|l| l.split_once(';').map(|(_, rest)| rest.split_whitespace().skip(2).take(3).collect::<Vec<_>>()))
+        .filter(|w| w.first() == Some(&what) && !w.iter().skip(1).any(|x| matches!(*x, "DATA" | "ATTACH")))
         .count()
 }
 
@@ -162,6 +162,8 @@ fn tool_named_only_for_a_postgres_archive() {
     export(&mut s, &plain, json!({ "format": "sql" }));
     let f = facts(&mut s, &archive);
     assert_eq!(f["tool"]["needs"]["tool"], "pg_restore", "{f}");
+    assert_eq!(f["tool"]["chosen"]["tool"], "pg_restore", "{f}");
+    assert!(f["tool"]["chosen"]["path"].as_str().unwrap().ends_with("/pg_restore"), "{f}");
     assert_eq!(f["tool"]["family"], "postgres", "{f}");
     assert_eq!(f["tool"]["formats"], json!([]), "{f}");
     assert_eq!(facts(&mut s, &plain)["tool"], Json::Null);
@@ -250,13 +252,18 @@ fn ours(server: &Server) -> Vec<String> {
 
 /// A fresh name for a new database, with the databases an earlier run of this file left on
 /// `server` dropped first, and a guard that drops it at the end, also after a failed assertion.
-fn new_database(server: &'static Server) -> (String, DropAtEnd<'static>) {
+/// The tests that make databases run one at a time: each drops the leftovers of the prefix and
+/// checks that none is left, which another test's database in flight would upset.
+static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn new_database(server: &'static Server) -> (String, DropAtEnd<'static>, std::sync::MutexGuard<'static, ()>) {
+    let one = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     for old in ours(server) {
         let _ = dbee_testkit::psql(server, &format!("DROP DATABASE IF EXISTS \"{old}\" WITH (FORCE)"));
     }
     let name = dbee_testkit::unique(PREFIX);
     let guard = DropAtEnd::new(server, [format!("DATABASE IF EXISTS \"{name}\" WITH (FORCE)")]);
-    (name, guard)
+    (name, guard, one)
 }
 
 fn import_err(s: &mut TestSession, params: Json) -> dbee_engine::EngineError {
@@ -273,7 +280,7 @@ fn a_file_with_its_own_commit_changes_nothing_and_leaves_no_database() {
     require_testdb!();
     for server in [pg14(), pgnew()] {
         let mut s = on(server);
-        let (name, _drop) = new_database(server);
+        let (name, _drop, _one) = new_database(server);
         let path = file(&s, "n1.sql");
         let text = format!(
             "{PG_HEAD}CREATE TABLE public.victim (a int);\nINSERT INTO public.victim VALUES (4);\nCOMMIT;\nINSERT INTO public.victim VALUES (5);\nSET standard_conforming_strings = off;\nSELECT '\\' , ' ; COMMIT; SELECT ' ';\n{PG_END}"
@@ -298,7 +305,7 @@ fn restore_into_a_new_database_pgnew() {
     let mut s = on(server);
     let path = file(&s, "whole.sql");
     export(&mut s, &path, json!({ "format": "sql" }));
-    let (name, _drop) = new_database(server);
+    let (name, _drop, _one) = new_database(server);
     let done = s
         .run_blocking("database.import", json!({ "path": path, "into": "new", "name": name, "keepOwners": true }), T)
         .unwrap_or_else(|e| panic!("{e} [{}] {}", e.code(), e.data()));
@@ -325,7 +332,7 @@ fn dump_from_18_into_a_new_database_on_pg14() {
     export(&mut new, &path, json!({ "format": "sql" }));
     let server = pg14();
     let mut s = on(server);
-    let (name, _drop) = new_database(server);
+    let (name, _drop, _one) = new_database(server);
     let done = s
         .run_blocking("database.import", json!({ "path": path, "into": "new", "name": name }), T)
         .unwrap_or_else(|e| panic!("{e} [{}] {}", e.code(), e.data()));
@@ -342,7 +349,7 @@ fn truncated_plain_file_changes_nothing() {
     require_testdb!();
     let server = pg14();
     let mut s = on(server);
-    let (name, _drop) = new_database(server);
+    let (name, _drop, _one) = new_database(server);
     let path = file(&s, "cut.sql");
     std::fs::write(&path, format!("{PG_HEAD}CREATE TABLE public.t (a int);\n")).unwrap();
     let e = import_err(&mut s, json!({ "path": path, "into": "new", "name": name }));
@@ -356,7 +363,7 @@ fn a_mysql_file_is_refused_on_postgres() {
     require_testdb!();
     let server = pg14();
     let mut s = on(server);
-    let (name, _drop) = new_database(server);
+    let (name, _drop, _one) = new_database(server);
     let path = file(&s, "my.sql");
     std::fs::write(
         &path,

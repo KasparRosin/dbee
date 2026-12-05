@@ -205,6 +205,16 @@ async fn finish(
                     state.refusal = None;
                 }
                 state.formats = Vec::new();
+                // A tool set is found by its pg_dump; the import runs the set's pg_restore.
+                let restore = |path: &str| path.strip_suffix("pg_dump").map_or_else(|| path.to_owned(), |dir| format!("{dir}pg_restore"));
+                if let Some(c) = state.chosen.as_mut() {
+                    c.tool = "pg_restore".into();
+                    c.path = restore(&c.path);
+                }
+                for f in &mut state.found {
+                    f.tool = "pg_restore".into();
+                    f.path = restore(&f.path);
+                }
                 state
             })
             .await;
