@@ -867,6 +867,12 @@ fn a_disconnect_whose_export_outlives_the_wait_stays_connected_and_says_so() {
     menu(&mut ui, "File", "connection.close");
     assert_eq!(ui.value("dialog-ok"), json!("Disconnect anyway"));
     ui.click("dialog-ok");
+    // While the window waits for the export to stop: no question, still connected, and the
+    // footer says STOPPING where CANCEL was.
+    ui.until("STOPPING", |ui| ui.tag("status-stopping").is_some());
+    assert!(ui.inspect()["dialog"].is_null(), "nothing asked while it waits");
+    assert_eq!(ui.document()["screen"], "workspace", "still connected while it waits");
+    assert!(ui.tag("status-cancel").is_none(), "STOPPING stands in CANCEL's place");
     ui.until("the notice", |ui| ui.tag("notice").is_some());
     let said = ui.value("notice");
     let want = format!("It is still stopping, so dbee stayed connected to {name}: disconnect again once it has stopped.");
