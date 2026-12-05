@@ -1,6 +1,14 @@
 //! The dump filters: each statement of a dump file, as the splitter
 //! ([`crate::splitter`]) hands it out, checked against its tool's allowlist before it runs. Every
 //! statement gets a [`Verdict`]; anything not on the list is refused, and nothing is committed.
+//!
+//! The filters decide what may run; they are not what keeps two statements from running as one.
+//! Each statement goes to the server as one protocol message that the server itself refuses to
+//! read as two, so a text the filter and the server would split differently is an error, never
+//! a statement that was not checked.
+
+pub mod postgres;
+pub mod trailer;
 
 /// What the import does with one statement or client command line.
 #[derive(Clone, Debug, PartialEq, Eq)]

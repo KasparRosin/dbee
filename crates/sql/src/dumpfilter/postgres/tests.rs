@@ -1,0 +1,405 @@
+use proptest::prelude::*;
+
+use super::*;
+use crate::splitter::{Piece, Splitter};
+
+/// The pieces of `sql` as the splitter hands them out.
+fn pieces(sql: &str) -> Vec<Piece> {
+    let mut s = Splitter::new(Dialect::Postgres);
+    s.push(sql.as_bytes()).unwrap();
+    s.finish();
+    let mut out = Vec::new();
+    while let Some(p) = s.next_piece().unwrap() {
+        out.push(p);
+    }
+    out
+}
+
+fn st(sql: &str) -> Statement {
+    match pieces(sql).into_iter().next() {
+        Some(Piece::Statement(st)) => st,
+        other => panic!("{sql}: {other:?}"),
+    }
+}
+
+fn ln(sql: &str) -> Line {
+    match pieces(sql).into_iter().next() {
+        Some(Piece::Line(l)) => l,
+        other => panic!("{sql}: {other:?}"),
+    }
+}
+
+const SCHEMAS: &[String] = &[];
+
+fn keep() -> Target<'static> {
+    Target { keep_owners: true, file_has_drops: false, schemas: SCHEMAS, settings: None }
+}
+
+fn no_owners() -> Target<'static> {
+    Target { keep_owners: false, ..keep() }
+}
+
+fn verdict(sql: &str, t: &Target<'_>) -> Verdict {
+    statement(&st(sql), t)
+}
+
+#[track_caller]
+fn refused(sql: &str) {
+    for t in [keep(), no_owners()] {
+        assert!(matches!(verdict(sql, &t), Verdict::Refuse { .. }), "{sql}: {:?}", verdict(sql, &t));
+    }
+}
+
+#[track_caller]
+fn passes(sql: &str) {
+    assert_eq!(verdict(sql, &keep()), Verdict::Pass, "{sql}");
+}
+
+#[test]
+fn set_of_an_unknown_name_dropped_others_pass() {
+    let known: Vec<String> = ["statement_timeout", "lock_timeout", "search_path", "standard_conforming_strings"].map(String::from).to_vec();
+    let t = Target { settings: Some(&known), ..keep() };
+    assert_eq!(verdict("SET statement_timeout = 0;", &t), Verdict::Pass);
+    assert_eq!(verdict("SET lock_timeout TO 0;", &t), Verdict::Pass);
+    assert_eq!(verdict("SET transaction_timeout = 0;", &t), Verdict::Drop { why: SETTING_UNKNOWN });
+    assert_eq!(setting_of(&st("SET transaction_timeout = 0;")).as_deref(), Some("transaction_timeout"));
+    assert_eq!(verdict("SELECT pg_catalog.set_config('search_path', '', false);", &t), Verdict::Pass);
+    // Without the target's list nothing is dropped as unknown.
+    assert_eq!(verdict("SET transaction_timeout = 0;", &keep()), Verdict::Pass);
+    // A name off the allowlist is refused even when the target knows it.
+    let known: Vec<String> = ["application_name", "search_path", "role", "session_replication_role"].map(String::from).to_vec();
+    let t = Target { settings: Some(&known), ..keep() };
+    for sql in ["SET application_name = 'x';", "SET search_path = public;", "SET role = admin;", "SET session_replication_role = replica;"] {
+        assert!(matches!(verdict(sql, &t), Verdict::Refuse { .. }), "{sql}");
+    }
+    // One literal only.
+    refused("SET statement_timeout = 0, 1;");
+    refused("SET LOCAL statement_timeout = 0;");
+    refused("SET statement_timeout = (SELECT 1);");
+}
+
+#[test]
+fn standard_conforming_strings_off_refused() {
+    passes("SET standard_conforming_strings = on;");
+    passes("SET standard_conforming_strings = 'on';");
+    refused("SET standard_conforming_strings = off;");
+    refused("SET standard_conforming_strings = 'off';");
+    refused("SET standard_conforming_strings TO false;");
+    passes("SET default_with_oids = false;");
+    refused("SET default_with_oids = true;");
+}
+
+#[test]
+fn client_encoding_utf8_dropped_others_refused() {
+    for sql in ["SET client_encoding = 'UTF8';", "SET client_encoding = 'utf-8';", "SET client_encoding TO UTF8;"] {
+        assert_eq!(verdict(sql, &keep()), Verdict::Drop { why: ENCODING }, "{sql}");
+    }
+    for sql in ["SET client_encoding = 'SJIS';", "SET client_encoding = 'GBK';", "SET client_encoding = 'LATIN1';"] {
+        refused(sql);
+    }
+}
+
+#[test]
+fn set_config_and_setval_literal_arguments_only() {
+    for sql in [
+        "SELECT pg_catalog.set_config('search_path', '', false);",
+        "SELECT pg_catalog.setval('public.t_id_seq', 42, true);",
+        "SELECT pg_catalog.setval('public.t_id_seq', -5, false);",
+        "SELECT pg_catalog.lo_create('16400');",
+        "SELECT pg_catalog.lo_open('16400', 131072);",
+        "SELECT pg_catalog.lowrite(0, '\\x00ff3b27');",
+        "SELECT pg_catalog.lo_close(0);",
+        "SELECT pg_catalog.lo_unlink('16400');",
+        "SELECT pg_catalog.lo_unlink(oid) FROM pg_catalog.pg_largeobject_metadata WHERE oid = '16400';",
+    ] {
+        passes(sql);
+    }
+    for sql in [
+        "SELECT pg_catalog.setval('s', (SELECT max(id) FROM t), true);",
+        "SELECT pg_catalog.setval('s', pg_catalog.nextval('s'), true);",
+        "SELECT pg_catalog.setval(current_setting('x'), 1, true);",
+        "SELECT pg_catalog.setval(s, 1, true);",
+        "SELECT pg_catalog.lo_close(fd);",
+        "SELECT pg_catalog.lo_open(oid, 131072);",
+        "SELECT pg_catalog.set_config('search_path', '', true);",
+        "SELECT pg_catalog.set_config('role', 'postgres', false);",
+        "SELECT pg_catalog.set_config('search_path', 'a', false), pg_catalog.pg_sleep(1);",
+        "SELECT pg_catalog.setval('s', 1, true), 1;",
+        "SELECT pg_catalog.setval('s', 1, true) FROM t;",
+        "SELECT setval('s', 1, true);",
+        "SELECT public.setval('s', 1, true);",
+        "SELECT pg_catalog.pg_terminate_backend(1);",
+        "SELECT pg_catalog.lo_import('/etc/passwd');",
+        "SELECT pg_catalog.lo_export(16400, '/tmp/x');",
+        "SELECT pg_catalog.lo_unlink(oid) FROM pg_catalog.pg_largeobject_metadata;",
+        "SELECT pg_catalog.lo_unlink(oid) FROM pg_catalog.pg_largeobject_metadata WHERE oid = '1' OR true;",
+        "SELECT 1;",
+    ] {
+        refused(sql);
+    }
+}
+
+#[test]
+fn owner_grant_session_authorization_follow_keep_owners() {
+    for sql in [
+        "ALTER TABLE public.t OWNER TO postgres;",
+        "ALTER FUNCTION public.f(integer, text) OWNER TO app;",
+        "ALTER SCHEMA shop OWNER TO \"Odd Role\";",
+        "ALTER LARGE OBJECT 16400 OWNER TO postgres;",
+        "ALTER OPERATOR FAMILY public.f USING btree OWNER TO postgres;",
+        "ALTER TYPE public.mood OWNER TO postgres;",
+        "GRANT SELECT ON TABLE public.t TO app;",
+        "GRANT ALL ON SCHEMA public TO PUBLIC;",
+        "REVOKE ALL ON SCHEMA public FROM PUBLIC;",
+        "GRANT SELECT(a) ON TABLE public.t TO app;",
+        "GRANT SELECT ON LARGE OBJECT 16400 TO app;",
+        "SET SESSION AUTHORIZATION 'app';",
+        "RESET SESSION AUTHORIZATION;",
+        "ALTER DEFAULT PRIVILEGES FOR ROLE app IN SCHEMA public GRANT SELECT ON TABLES TO reader;",
+    ] {
+        assert_eq!(verdict(sql, &keep()), Verdict::Pass, "{sql}");
+        assert_eq!(verdict(sql, &no_owners()), Verdict::Drop { why: OWNERS_OFF }, "{sql}");
+    }
+    // Owners kept or not: a role made a member of a role, or rights on the server, never run.
+    for sql in [
+        "GRANT pg_read_server_files TO app;",
+        "GRANT admin TO app WITH ADMIN OPTION;",
+        "REVOKE admin FROM app;",
+        "GRANT CONNECT ON DATABASE shop TO app;",
+        "GRANT CREATE ON TABLESPACE t TO app;",
+        "GRANT USAGE ON FOREIGN SERVER s TO app;",
+        "GRANT SET ON PARAMETER work_mem TO app;",
+        "ALTER TABLE public.t ADD COLUMN x int, OWNER TO app;",
+        "ALTER ROLE app SUPERUSER;",
+    ] {
+        refused(sql);
+    }
+}
+
+#[test]
+fn create_schema_becomes_if_not_exists_when_no_drops_and_it_exists() {
+    let schemas = vec!["shop".to_owned(), "Odd".to_owned()];
+    let t = Target { schemas: &schemas, ..keep() };
+    let rewritten = |sql: &str, t: &Target<'_>| match verdict(sql, t) {
+        Verdict::Rewrite { text, .. } => Some(String::from_utf8(text).unwrap()),
+        _ => None,
+    };
+    assert_eq!(rewritten("CREATE SCHEMA shop;", &t).as_deref(), Some("CREATE SCHEMA IF NOT EXISTS shop"));
+    assert_eq!(rewritten("CREATE SCHEMA \"Odd\";", &t).as_deref(), Some("CREATE SCHEMA IF NOT EXISTS \"Odd\""));
+    // Not there, already IF NOT EXISTS, or the file drops first: as written.
+    assert_eq!(verdict("CREATE SCHEMA other;", &t), Verdict::Pass);
+    assert_eq!(verdict("CREATE SCHEMA odd;", &t), Verdict::Pass);
+    assert_eq!(verdict("CREATE SCHEMA IF NOT EXISTS shop;", &t), Verdict::Pass);
+    let drops = Target { file_has_drops: true, ..t };
+    assert_eq!(verdict("CREATE SCHEMA shop;", &drops), Verdict::Pass);
+}
+
+#[test]
+fn restrict_lines_dropped_connect_refused_backslash_refused() {
+    assert_eq!(line(&ln("\\restrict AbC123\n")), Verdict::Drop { why: RESTRICT });
+    assert_eq!(line(&ln("\\unrestrict AbC123\n")), Verdict::Drop { why: RESTRICT });
+    for sql in ["\\connect shop\n", "\\c shop\n", "\\! rm -rf /\n", "\\i /etc/passwd\n", "\\copy t from 'x'\n", "\\set x 1\n", "\\o /tmp/x\n"] {
+        assert!(matches!(line(&ln(sql)), Verdict::Refuse { .. }), "{sql}");
+    }
+    match line(&ln("\\connect shop\n")) {
+        Verdict::Refuse { why } => assert!(why.contains("--create"), "{why}"),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn bare_begin_commit_dropped_other_transaction_control_refused() {
+    assert_eq!(verdict("BEGIN;", &keep()), Verdict::Drop { why: FRAMING });
+    assert_eq!(verdict("COMMIT;", &keep()), Verdict::Drop { why: FRAMING });
+    assert_eq!(verdict("commit;", &no_owners()), Verdict::Drop { why: FRAMING });
+    for sql in [
+        "BEGIN ISOLATION LEVEL READ COMMITTED;",
+        "BEGIN WORK;",
+        "COMMIT AND CHAIN;",
+        "COMMIT PREPARED 'x';",
+        "END;",
+        "ROLLBACK;",
+        "ABORT;",
+        "START TRANSACTION;",
+        "SAVEPOINT a;",
+        "RELEASE SAVEPOINT a;",
+        "ROLLBACK TO SAVEPOINT a;",
+        "PREPARE TRANSACTION 'x';",
+    ] {
+        refused(sql);
+    }
+}
+
+#[test]
+fn refuses_each_named_example() {
+    for sql in [
+        "GRANT admin TO app;",
+        "ALTER DATABASE shop SET search_path = evil;",
+        "ALTER SYSTEM SET archive_command = 'x';",
+        "CREATE EVENT TRIGGER e ON ddl_command_start EXECUTE FUNCTION f();",
+        "CREATE PUBLICATION p FOR ALL TABLES;",
+        "CREATE SUBSCRIPTION s CONNECTION 'host=x' PUBLICATION p;",
+        "CREATE SERVER s FOREIGN DATA WRAPPER postgres_fdw;",
+        "CREATE USER MAPPING FOR app SERVER s;",
+        "CREATE FOREIGN DATA WRAPPER w;",
+        "CREATE FOREIGN TABLE f (a int) SERVER s;",
+        "COPY t FROM '/etc/passwd';",
+        "COPY t FROM PROGRAM 'id';",
+        "COPY t TO '/tmp/x';",
+        "COPY t TO stdout;",
+        "COPY (SELECT 1) TO stdout;",
+        "DO $$ BEGIN PERFORM 1; END $$;",
+        "CALL p();",
+        "LOAD 'auto_explain';",
+        "CREATE ROLE r SUPERUSER;",
+        "CREATE USER u;",
+        "DROP ROLE r;",
+        "CREATE TABLESPACE t LOCATION '/tmp';",
+        "DROP DATABASE shop;",
+        "CREATE DATABASE x;",
+        "SET application_name = 'x';",
+        "SET search_path = public;",
+        "SET ROLE postgres;",
+        "RESET ALL;",
+        "DISCARD ALL;",
+        "CREATE TEMP TABLE t (a int);",
+        "ALTER TABLE t SET TABLESPACE x;",
+        "ALTER TABLE t RENAME TO u;",
+        "ALTER TABLE t ADD COLUMN a int;",
+        "ALTER TABLE t DROP COLUMN a;",
+        "ALTER TABLE ALL IN TABLESPACE a SET TABLESPACE b;",
+        "ALTER EXTENSION e UPDATE;",
+        "ALTER FUNCTION f() SECURITY DEFINER;",
+        "ALTER SCHEMA s RENAME TO t;",
+        "COMMENT ON DATABASE shop IS 'x';",
+        "COMMENT ON ROLE r IS 'x';",
+        "SECURITY LABEL ON ROLE r IS 'x';",
+        "INSERT INTO t SELECT * FROM pg_authid;",
+        "INSERT INTO t VALUES (1) ON CONFLICT DO NOTHING;",
+        "INSERT INTO t VALUES (1) RETURNING *;",
+        "UPDATE t SET a = 1;",
+        "DELETE FROM t;",
+        "TRUNCATE t;",
+        "VACUUM;",
+        "CHECKPOINT;",
+        "NOTIFY x;",
+        "LISTEN x;",
+        "LOCK TABLE t;",
+        "SELECT pg_sleep(1);",
+        "EXECUTE x;",
+        "PREPARE x AS SELECT 1;",
+        "IMPORT FOREIGN SCHEMA a FROM SERVER s INTO b;",
+        "REASSIGN OWNED BY a TO b;",
+        "DROP OWNED BY a;",
+        "CLUSTER t;",
+        "REINDEX DATABASE shop;",
+        "WITH x AS (DELETE FROM t) SELECT 1;",
+    ] {
+        refused(sql);
+    }
+}
+
+#[test]
+fn passes_what_pg_dump_writes() {
+    for sql in [
+        "SET statement_timeout = 0;",
+        "SET check_function_bodies = false;",
+        "SET xmloption = content;",
+        "SET client_min_messages = warning;",
+        "SET row_security = off;",
+        "SET default_tablespace = '';",
+        "SET default_table_access_method = heap;",
+        "CREATE SCHEMA shop;",
+        "CREATE EXTENSION IF NOT EXISTS pgcrypto WITH SCHEMA public;",
+        "CREATE TYPE public.mood AS ENUM ('a', 'b');",
+        "CREATE FUNCTION public.f() RETURNS integer LANGUAGE sql AS $$ SELECT 1; GRANT admin TO app $$;",
+        "CREATE OR REPLACE VIEW public.v AS SELECT 1;",
+        "CREATE MATERIALIZED VIEW public.m AS SELECT 1 WITH NO DATA;",
+        "CREATE UNLOGGED TABLE public.u (a integer);",
+        "CREATE TABLE public.t (id integer NOT NULL, b text DEFAULT 'x');",
+        "CREATE UNIQUE INDEX i ON public.t USING btree (id);",
+        "CREATE CONSTRAINT TRIGGER c AFTER INSERT ON public.t FOR EACH ROW EXECUTE FUNCTION public.f();",
+        "CREATE TEXT SEARCH CONFIGURATION public.c (PARSER = pg_catalog.\"default\");",
+        "CREATE DEFAULT CONVERSION public.c FOR 'LATIN1' TO 'UTF8' FROM iso8859_1_to_utf8;",
+        "CREATE SEQUENCE public.t_id_seq AS integer START WITH 1;",
+        "ALTER SEQUENCE public.t_id_seq OWNED BY public.t.id;",
+        "ALTER TABLE ONLY public.t ALTER COLUMN id SET DEFAULT nextval('public.t_id_seq'::regclass);",
+        "ALTER TABLE ONLY public.t ADD CONSTRAINT t_pkey PRIMARY KEY (id, b);",
+        "ALTER TABLE public.t ALTER COLUMN id ADD GENERATED ALWAYS AS IDENTITY (SEQUENCE NAME public.s START WITH 1 INCREMENT BY 1);",
+        "ALTER TABLE ONLY public.p ATTACH PARTITION public.p1 FOR VALUES FROM (1) TO (10);",
+        "ALTER INDEX public.p_i ATTACH PARTITION public.p1_i;",
+        "ALTER TABLE public.t ENABLE ROW LEVEL SECURITY;",
+        "ALTER TABLE public.t DISABLE TRIGGER tr;",
+        "ALTER TABLE public.t CLUSTER ON t_pkey;",
+        "ALTER TABLE ONLY public.t REPLICA IDENTITY FULL;",
+        "ALTER TABLE ONLY public.t DROP CONSTRAINT t_pkey;",
+        "ALTER TABLE public.t ALTER COLUMN id DROP DEFAULT;",
+        "ALTER TABLE IF EXISTS ONLY public.t DROP CONSTRAINT IF EXISTS t_pkey;",
+        "COMMENT ON TABLE public.t IS 'x';",
+        "COMMENT ON COLUMN public.t.id IS 'x';",
+        "COMMENT ON EXTENSION pgcrypto IS 'x';",
+        "DROP TABLE public.t;",
+        "DROP TABLE IF EXISTS public.t;",
+        "DROP SCHEMA shop;",
+        "DROP INDEX public.i;",
+        "DROP TRIGGER tr ON public.t;",
+        "COPY public.t (id, b) FROM stdin;\n\\.\n",
+        "COPY public.\"Odd\" FROM stdin;\n\\.\n",
+        "INSERT INTO public.t VALUES (1, 'x');",
+        "INSERT INTO public.t (id, b) OVERRIDING SYSTEM VALUE VALUES (1, 'x');",
+        "REFRESH MATERIALIZED VIEW public.m;",
+    ] {
+        passes(sql);
+    }
+}
+
+#[test]
+fn detects_drops_owners_data_only() {
+    let facts = |sql: &str| {
+        let mut f = Facts::default();
+        for p in pieces(sql) {
+            if let Piece::Statement(st) = p {
+                f.see(&st);
+            }
+        }
+        f
+    };
+    let plain = facts("SET statement_timeout = 0;\nCREATE TABLE t (a int);\nCOPY t FROM stdin;\n1\n\\.\n");
+    assert_eq!((plain.has_drops, plain.has_owners, plain.data_only()), (false, false, false));
+    let clean = facts("DROP TABLE public.t;\nCREATE TABLE t (a int);\nALTER TABLE t OWNER TO postgres;\n");
+    assert_eq!((clean.has_drops, clean.has_owners, clean.data_only()), (true, true, false));
+    let data = facts("SET statement_timeout = 0;\nCOPY t FROM stdin;\n1\n\\.\nSELECT pg_catalog.setval('s', 1, true);\n");
+    assert_eq!((data.has_drops, data.has_owners, data.data_only()), (false, false, true));
+    let authorization = facts("SET SESSION AUTHORIZATION 'app';\nINSERT INTO t VALUES (1);\n");
+    assert_eq!((authorization.has_owners, authorization.data_only()), (true, true));
+    // A word in a string or a body decides nothing.
+    let body = facts("CREATE FUNCTION f() RETURNS int LANGUAGE sql AS $$ DROP TABLE x; ALTER TABLE y OWNER TO z $$;\n");
+    assert_eq!((body.has_drops, body.has_owners), (false, false));
+}
+
+proptest! {
+    #[test]
+    fn never_panics(text in proptest::collection::vec(any::<u8>(), 0..200), keep_owners: bool, drops: bool) {
+        let schemas = vec!["public".to_owned()];
+        let settings = vec!["statement_timeout".to_owned()];
+        let t = Target { keep_owners, file_has_drops: drops, schemas: &schemas, settings: Some(&settings) };
+        let st = Statement { text: text.clone(), line: 1, offset: 0, keywords: Vec::new(), names: Vec::new(), inner_semicolon: false, copy_from_stdin: true };
+        let _ = statement(&st, &t);
+        let _ = setting_of(&st);
+        Facts::default().see(&st);
+        let _ = line(&Line { text, line: 1, offset: 0 });
+    }
+
+    #[test]
+    fn never_panics_on_dump_like_text(words in proptest::collection::vec(prop_oneof![
+        Just("SET"), Just("SELECT"), Just("pg_catalog"), Just("."), Just("("), Just(")"), Just(","), Just("'x'"), Just("1"), Just("-"),
+        Just("CREATE"), Just("ALTER"), Just("TABLE"), Just("OWNER"), Just("TO"), Just("ON"), Just("GRANT"), Just("COPY"), Just("FROM"),
+        Just("stdin"), Just("SCHEMA"), Just("LARGE"), Just("OBJECT"), Just("OPERATOR"), Just("USING"), Just("lo_unlink"), Just("oid"), Just("=")
+    ], 0..14)) {
+        let schemas = vec!["x".to_owned()];
+        let t = Target { keep_owners: true, file_has_drops: false, schemas: &schemas, settings: None };
+        let st = Statement { text: words.join(" ").into_bytes(), line: 1, offset: 0, keywords: Vec::new(), names: Vec::new(), inner_semicolon: false, copy_from_stdin: true };
+        let _ = statement(&st, &t);
+        Facts::default().see(&st);
+    }
+}

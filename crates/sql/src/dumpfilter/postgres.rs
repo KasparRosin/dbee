@@ -1,0 +1,572 @@
+//! The PostgreSQL allowlist: what `pg_dump` and `pg_restore -f -` write, and nothing else.
+//!
+//! Each statement is read as the server will read it, with the crate's lexer, and matched
+//! against the forms named below; a statement that matches none is refused. Matching is on the
+//! statement's significant tokens (comments and space skipped), so a word inside a string, a
+//! dollar quote or a comment never decides anything.
+//!
+//! | Statement | Verdict |
+//! |---|---|
+//! | `SET <name> = <literal>` for the settings in [`SETTINGS`] | pass; dropped when the target does not know the name |
+//! | `SET standard_conforming_strings` | `on` only; `off` is refused |
+//! | `SET default_with_oids` | `false` only |
+//! | `SET client_encoding` | `UTF8` dropped (the connection is UTF-8), any other refused |
+//! | `SET SESSION AUTHORIZATION`, `RESET SESSION AUTHORIZATION` | pass with Keep owners, drop without |
+//! | `SELECT pg_catalog.<f>(<literals>)`, `f` in [`FUNCTIONS`] | pass, literal arguments only |
+//! | `CREATE`, `DROP`, `COMMENT ON`, `SECURITY LABEL … ON` an object of [`KINDS`] | pass; `CREATE SCHEMA` may become `IF NOT EXISTS` |
+//! | `ALTER TABLE`/`VIEW`/`MATERIALIZED VIEW` with one of the actions `pg_dump` writes | pass |
+//! | `ALTER SEQUENCE … OWNED BY`, `ALTER INDEX … ATTACH PARTITION`, `ALTER DOMAIN … ADD CONSTRAINT` | pass |
+//! | `ALTER … OWNER TO`, `ALTER DEFAULT PRIVILEGES`, `GRANT`/`REVOKE … ON` an object | pass with Keep owners, drop without |
+//! | `COPY <table> [(<columns>)] FROM stdin` | pass: its data goes through `copy_in` |
+//! | `INSERT INTO <table> [(<columns>)] [OVERRIDING SYSTEM VALUE] VALUES …` (`--inserts`) | pass |
+//! | `REFRESH MATERIALIZED VIEW` | pass |
+//! | bare `BEGIN`, `COMMIT` | drop: the import's own transaction holds the whole file |
+//! | `\restrict`, `\unrestrict` lines | drop: psql's, meaningless without it |
+//! | everything else | refuse |
+
+use crate::Dialect;
+use crate::lexer::{Token, TokenKind, tokenize};
+use crate::refusal::unquoted;
+use crate::splitter::{Line, Statement};
+
+use super::Verdict;
+
+/// The settings a dump may set, each to one literal.
+pub const SETTINGS: &[&str] = &[
+    "statement_timeout",
+    "lock_timeout",
+    "idle_in_transaction_session_timeout",
+    "transaction_timeout",
+    "check_function_bodies",
+    "xmloption",
+    "client_min_messages",
+    "row_security",
+    "default_tablespace",
+    "default_table_access_method",
+    "default_with_oids",
+    "standard_conforming_strings",
+];
+
+/// The `pg_catalog` functions a dump may call, with literal arguments only.
+pub const FUNCTIONS: &[&str] = &["set_config", "setval", "lo_create", "lo_open", "lowrite", "lo_close", "lo_from_bytea", "lo_unlink"];
+
+/// The object kinds a dump may create, drop, comment on or label, longest first.
+pub const KINDS: &[&[&str]] = &[
+    &["TEXT", "SEARCH", "PARSER"],
+    &["TEXT", "SEARCH", "DICTIONARY"],
+    &["TEXT", "SEARCH", "TEMPLATE"],
+    &["TEXT", "SEARCH", "CONFIGURATION"],
+    &["MATERIALIZED", "VIEW"],
+    &["OPERATOR", "CLASS"],
+    &["OPERATOR", "FAMILY"],
+    &["ACCESS", "METHOD"],
+    &["LARGE", "OBJECT"],
+    &["SCHEMA"],
+    &["EXTENSION"],
+    &["TYPE"],
+    &["DOMAIN"],
+    &["FUNCTION"],
+    &["PROCEDURE"],
+    &["AGGREGATE"],
+    &["OPERATOR"],
+    &["CAST"],
+    &["COLLATION"],
+    &["CONVERSION"],
+    &["SEQUENCE"],
+    &["TABLE"],
+    &["VIEW"],
+    &["INDEX"],
+    &["TRIGGER"],
+    &["RULE"],
+    &["POLICY"],
+    &["STATISTICS"],
+    &["LANGUAGE"],
+    &["TRANSFORM"],
+];
+
+/// [`Verdict::Drop`]'s reason for a setting the target server does not know; the executor names
+/// the setting ([`setting_of`]) in its warnings.
+pub const SETTING_UNKNOWN: &str = "a setting the target server does not know";
+const FRAMING: &str = "the import's own transaction holds the whole file";
+const OWNERS_OFF: &str = "Keep owners is off";
+const ENCODING: &str = "the connection is UTF-8";
+const RESTRICT: &str = "a psql command that means nothing without psql";
+
+/// What the target is, for the verdicts that depend on it.
+#[derive(Clone, Copy, Debug)]
+pub struct Target<'a> {
+    /// Ownership and grants are kept: `OWNER TO`, `GRANT`, `SET SESSION AUTHORIZATION` run.
+    pub keep_owners: bool,
+    /// The file drops what it makes (`--clean`, [`Facts::has_drops`]).
+    pub file_has_drops: bool,
+    /// The schemas the target database has.
+    pub schemas: &'a [String],
+    /// The setting names the target server knows (`pg_settings`); `None` when not read.
+    pub settings: Option<&'a [String]>,
+}
+
+/// What a client command line gets.
+pub fn line(l: &Line) -> Verdict {
+    let text = String::from_utf8_lossy(&l.text);
+    let word = text.split_whitespace().next().unwrap_or("");
+    match word {
+        "\\restrict" | "\\unrestrict" => Verdict::Drop { why: RESTRICT },
+        "\\connect" | "\\c" => {
+            Verdict::Refuse { why: "the file was made with --create or by pg_dumpall: it switches databases; export the database on its own".into() }
+        }
+        _ => Verdict::Refuse { why: format!("a psql command ({word}) is not run at import") },
+    }
+}
+
+/// What a statement gets.
+pub fn statement(st: &Statement, t: &Target<'_>) -> Verdict {
+    let Ok(text) = std::str::from_utf8(&st.text) else {
+        return refuse("the statement is not UTF-8");
+    };
+    let s = Toks::new(text);
+    if s.t.is_empty() {
+        return Verdict::Drop { why: "an empty statement" };
+    }
+    match s.word(0).as_deref() {
+        Some("SET") => set(&s, t),
+        Some("RESET") if s.words_are(1, &["SESSION", "AUTHORIZATION"]) && s.t.len() == 3 => owners(t),
+        Some("SELECT") => select(&s, t),
+        Some("CREATE") => create(&s, t),
+        Some("ALTER") => alter(&s, t),
+        Some("DROP") => object_kind(&s, 1).map_or_else(|| not_listed(&s), |_| Verdict::Pass),
+        Some("COMMENT") if s.is(1, "ON") => {
+            if object_kind(&s, 2).is_some() || s.is(2, "COLUMN") || s.is(2, "CONSTRAINT") {
+                Verdict::Pass
+            } else {
+                not_listed(&s)
+            }
+        }
+        Some("SECURITY") if s.is(1, "LABEL") => {
+            let on = if s.is(2, "FOR") { 4 } else { 2 };
+            if s.is(on, "ON") && (object_kind(&s, on + 1).is_some() || s.is(on + 1, "COLUMN")) { Verdict::Pass } else { not_listed(&s) }
+        }
+        Some("GRANT" | "REVOKE") => grant(&s, t),
+        Some("COPY") => copy(st, &s),
+        Some("INSERT") => insert(&s),
+        Some("REFRESH") if s.words_are(1, &["MATERIALIZED", "VIEW"]) => Verdict::Pass,
+        Some("BEGIN" | "COMMIT") if s.t.len() == 1 => Verdict::Drop { why: FRAMING },
+        Some("BEGIN" | "COMMIT" | "END" | "ROLLBACK" | "ABORT" | "START" | "SAVEPOINT" | "RELEASE" | "PREPARE") => {
+            refuse("transaction control other than a bare BEGIN or COMMIT")
+        }
+        _ => not_listed(&s),
+    }
+}
+
+/// The setting an allowlisted `SET` names, lower case: what a [`SETTING_UNKNOWN`] drop dropped.
+pub fn setting_of(st: &Statement) -> Option<String> {
+    let text = std::str::from_utf8(&st.text).ok()?;
+    let s = Toks::new(text);
+    (s.is(0, "SET") && s.t.len() >= 4).then(|| s.name(1)).flatten()
+}
+
+/// What the file's statements say about it as a whole, gathered statement by statement.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Facts {
+    /// It drops objects before making them (`--clean`).
+    pub has_drops: bool,
+    /// It sets owners (`OWNER TO`, `SET SESSION AUTHORIZATION`).
+    pub has_owners: bool,
+    creates: bool,
+    data: bool,
+}
+
+impl Facts {
+    /// Takes one more statement into account.
+    pub fn see(&mut self, st: &Statement) {
+        let Ok(text) = std::str::from_utf8(&st.text) else { return };
+        let s = Toks::new(text);
+        match s.word(0).as_deref() {
+            Some("DROP") => self.has_drops = true,
+            Some("SELECT") if s.is(3, "lo_unlink") => self.has_drops = true,
+            Some("CREATE") => self.creates = true,
+            Some("COPY" | "INSERT") => self.data = true,
+            Some("SELECT") if s.is(3, "setval") || s.is(3, "lo_create") || s.is(3, "lowrite") => self.data = true,
+            Some("SET") if s.words_are(1, &["SESSION", "AUTHORIZATION"]) => self.has_owners = true,
+            _ => {}
+        }
+        if s.is(0, "ALTER") && s.owner_to_at_end().is_some() {
+            self.has_owners = true;
+        }
+    }
+
+    /// Data only: rows and sequence values, no object made.
+    pub fn data_only(&self) -> bool {
+        self.data && !self.creates
+    }
+}
+
+fn refuse(why: &str) -> Verdict {
+    Verdict::Refuse { why: why.to_owned() }
+}
+
+fn not_listed(s: &Toks<'_>) -> Verdict {
+    let words: Vec<String> = (0..3).map_while(|i| s.word(i)).collect();
+    Verdict::Refuse { why: format!("{} is not something a PostgreSQL dump may contain", words.join(" ")) }
+}
+
+fn owners(t: &Target<'_>) -> Verdict {
+    if t.keep_owners { Verdict::Pass } else { Verdict::Drop { why: OWNERS_OFF } }
+}
+
+/// `SET <name> = <literal>` and `SET SESSION AUTHORIZATION <name>`.
+fn set(s: &Toks<'_>, t: &Target<'_>) -> Verdict {
+    if s.words_are(1, &["SESSION", "AUTHORIZATION"]) {
+        return if s.t.len() == 4 && s.literal_or_name(3) { owners(t) } else { not_listed(s) };
+    }
+    let Some(name) = s.name(1) else { return not_listed(s) };
+    let to = s.is(2, "TO") || s.text(2) == Some("=");
+    let value = match s.t.len() {
+        4 if to && s.literal_or_name(3) => s.value(3),
+        _ => None,
+    };
+    let Some(value) = value else {
+        return refuse("a SET other than one setting to one literal");
+    };
+    if name == "client_encoding" {
+        let utf8 = matches!(value.to_ascii_lowercase().as_str(), "utf8" | "utf-8" | "unicode");
+        return if utf8 {
+            Verdict::Drop { why: ENCODING }
+        } else {
+            refuse("a client encoding other than UTF8: export the database with --encoding=UTF8")
+        };
+    }
+    if !SETTINGS.contains(&name.as_str()) {
+        return Verdict::Refuse { why: format!("SET {name} is not something a PostgreSQL dump may contain") };
+    }
+    let v = value.to_ascii_lowercase();
+    if name == "standard_conforming_strings" && v != "on" {
+        return refuse("standard_conforming_strings off changes how strings are read: only on is run");
+    }
+    if name == "default_with_oids" && !matches!(v.as_str(), "false" | "off") {
+        return refuse("default_with_oids may only be false");
+    }
+    known(&name, t)
+}
+
+fn known(name: &str, t: &Target<'_>) -> Verdict {
+    match t.settings {
+        Some(names) if !names.iter().any(|n| n.eq_ignore_ascii_case(name)) => Verdict::Drop { why: SETTING_UNKNOWN },
+        _ => Verdict::Pass,
+    }
+}
+
+/// `SELECT pg_catalog.<f>(<literal>, …)`, and `--clean --if-exists`'s
+/// `SELECT pg_catalog.lo_unlink(oid) FROM pg_catalog.pg_largeobject_metadata WHERE oid = '<n>'`.
+fn select(s: &Toks<'_>, t: &Target<'_>) -> Verdict {
+    let qualified = s.is_name(1, "pg_catalog") && s.text(2) == Some(".");
+    let Some(f) = s.name(3).filter(|f| qualified && FUNCTIONS.contains(&f.as_str())) else {
+        return refuse("a SELECT other than a call of a listed pg_catalog function with literal arguments");
+    };
+    if s.text(4) != Some("(") {
+        return not_listed(s);
+    }
+    let mut i = 5;
+    let mut args = Vec::new();
+    if s.text(i) == Some(")") {
+        i += 1;
+    } else {
+        loop {
+            let start = i;
+            if s.text(i) == Some("-") && s.kind(i + 1) == Some(TokenKind::Number) {
+                i += 1;
+            }
+            let literal = s.literal(i) || (f == "lo_unlink" && s.is_name(i, "oid") && s.text(i + 1) == Some(")"));
+            if !literal {
+                return refuse("a pg_catalog function called with something other than literal arguments");
+            }
+            args.push(start);
+            i += 1;
+            match s.text(i) {
+                Some(",") => i += 1,
+                Some(")") => {
+                    i += 1;
+                    break;
+                }
+                _ => return not_listed(s),
+            }
+        }
+    }
+    let metadata = f == "lo_unlink" && s.is_name(5, "oid") && {
+        let tail = ["FROM", "pg_catalog", ".", "pg_largeobject_metadata", "WHERE", "oid", "="];
+        tail.iter().enumerate().all(|(k, w)| s.text(i + k).is_some_and(|x| x.eq_ignore_ascii_case(w))) && s.literal(i + 7) && s.t.len() == i + 8
+    };
+    if !metadata && (s.t.len() != i || (f == "lo_unlink" && s.is_name(5, "oid"))) {
+        return refuse("more than one pg_catalog function call");
+    }
+    if f == "set_config" {
+        let search_path = args.first().and_then(|&a| s.value(a)).is_some_and(|v| v == "search_path");
+        let session = args.get(2).is_some_and(|&a| s.is(a, "false"));
+        if !(search_path && session && args.len() == 3) {
+            return refuse("set_config of something other than search_path for the session");
+        }
+        return known("search_path", t);
+    }
+    Verdict::Pass
+}
+
+fn create(s: &Toks<'_>, t: &Target<'_>) -> Verdict {
+    let mut i = 1;
+    loop {
+        match s.word(i).as_deref() {
+            Some("OR") if s.is(i + 1, "REPLACE") => i += 2,
+            Some("UNIQUE" | "UNLOGGED" | "DEFAULT" | "TRUSTED" | "PROCEDURAL" | "CONSTRAINT") => i += 1,
+            _ => break,
+        }
+    }
+    let Some(after) = object_kind(s, i) else { return not_listed(s) };
+    if s.is(i, "SCHEMA") && !t.file_has_drops && !s.is(after, "IF") {
+        let exists = s.name(after).is_some_and(|n| t.schemas.contains(&n));
+        if let (true, Some(tok)) = (exists, s.t.get(after)) {
+            let mut text = s.src.get(..tok.range.start).unwrap_or("").as_bytes().to_vec();
+            text.extend_from_slice(b"IF NOT EXISTS ");
+            text.extend_from_slice(s.src.get(tok.range.start..).unwrap_or("").as_bytes());
+            return Verdict::Rewrite { text, why: "the schema exists in the target and the file drops nothing" };
+        }
+    }
+    Verdict::Pass
+}
+
+/// The actions of `ALTER TABLE`, `ALTER VIEW` and `ALTER MATERIALIZED VIEW` a dump writes.
+fn table_action(s: &Toks<'_>, i: usize) -> bool {
+    let w = |k: usize| s.word(i + k);
+    let column = if s.is(i + 1, "COLUMN") { i + 3 } else { i + 2 };
+    match w(0).as_deref() {
+        Some("ADD") => s.is(i + 1, "CONSTRAINT"),
+        Some("DROP") => s.is(i + 1, "CONSTRAINT"),
+        Some("ALTER") => {
+            let a = s.word(column);
+            let b = s.word(column + 1);
+            matches!(
+                (a.as_deref(), b.as_deref()),
+                (Some("SET"), Some("DEFAULT" | "STATISTICS" | "STORAGE" | "COMPRESSION" | "NOT"))
+                    | (Some("DROP"), Some("DEFAULT" | "IDENTITY" | "NOT"))
+                    | (Some("ADD"), Some("GENERATED"))
+            ) || (a.as_deref() == Some("SET") && s.text(column + 1) == Some("("))
+        }
+        Some("ATTACH") => s.is(i + 1, "PARTITION"),
+        Some("ENABLE" | "DISABLE") => {
+            matches!(w(1).as_deref(), Some("TRIGGER" | "RULE" | "ROW"))
+                || (matches!(w(1).as_deref(), Some("ALWAYS" | "REPLICA")) && matches!(w(2).as_deref(), Some("TRIGGER" | "RULE")))
+        }
+        Some("FORCE") => s.words_are(i + 1, &["ROW", "LEVEL", "SECURITY"]),
+        Some("CLUSTER") => s.is(i + 1, "ON"),
+        Some("REPLICA") => s.is(i + 1, "IDENTITY"),
+        Some("SET") => s.text(i + 1) == Some("("),
+        Some("INHERIT") => true,
+        _ => false,
+    }
+}
+
+fn alter(s: &Toks<'_>, t: &Target<'_>) -> Verdict {
+    if s.words_are(1, &["DEFAULT", "PRIVILEGES"]) {
+        return owners(t);
+    }
+    let Some(mut i) = object_kind(s, 1) else { return not_listed(s) };
+    let table = s.is(1, "TABLE") || s.is(1, "VIEW") || s.words_are(1, &["MATERIALIZED", "VIEW"]);
+    if s.words_are(i, &["IF", "EXISTS"]) {
+        i += 2;
+    }
+    if table && s.is(i, "ONLY") {
+        i += 1;
+    }
+    let Some(i) = subject_end(s, i) else { return not_listed(s) };
+    if s.owner_to_at_end() == Some(i) {
+        return owners(t);
+    }
+    if table {
+        if s.top_level_comma(i) {
+            return refuse("an ALTER TABLE with several actions");
+        }
+        return if table_action(s, i) { Verdict::Pass } else { not_listed(s) };
+    }
+    let ok = (s.is(1, "SEQUENCE") && s.words_are(i, &["OWNED", "BY"]))
+        || (s.is(1, "INDEX") && (s.words_are(i, &["ATTACH", "PARTITION"]) || (s.words_are(i, &["ALTER", "COLUMN"]) && s.is(i + 3, "SET"))))
+        || (s.is(1, "DOMAIN") && s.words_are(i, &["ADD", "CONSTRAINT"]));
+    if ok { Verdict::Pass } else { not_listed(s) }
+}
+
+/// The index after the object an `ALTER` names at `i`: a dotted name, a large object's number,
+/// an operator's symbol; then a routine's or an operator's argument list and an operator class's
+/// `USING <method>`.
+fn subject_end(s: &Toks<'_>, i: usize) -> Option<usize> {
+    let mut i = if s.words_are(1, &["LARGE", "OBJECT"]) && s.kind(i) == Some(TokenKind::Number) {
+        i + 1
+    } else if s.is(1, "OPERATOR") && !s.is(2, "CLASS") && !s.is(2, "FAMILY") {
+        (i..s.t.len()).find(|&k| s.text(k) == Some("("))?
+    } else {
+        s.skip_name(i)?
+    };
+    if s.text(i) == Some("(") {
+        i = s.close_of(i)? + 1;
+    }
+    if s.is(i, "USING") && s.name(i + 1).is_some() {
+        i += 2;
+    }
+    Some(i)
+}
+
+/// `GRANT`/`REVOKE` on an object; a role granted to a role (no `ON`) is refused.
+fn grant(s: &Toks<'_>, t: &Target<'_>) -> Verdict {
+    let to = s.t.iter().enumerate().position(|(k, _)| s.depth(k) == 0 && (s.is(k, "TO") || s.is(k, "FROM")));
+    let on = s.t.iter().enumerate().position(|(k, _)| s.depth(k) == 0 && s.is(k, "ON"));
+    let Some(on) = on.filter(|on| to.is_none_or(|to| *on < to)) else {
+        return refuse("a grant of a role to a role");
+    };
+    if matches!(s.word(on + 1).as_deref(), Some("DATABASE" | "TABLESPACE" | "FOREIGN" | "PARAMETER" | "ALL")) {
+        return not_listed(s);
+    }
+    owners(t)
+}
+
+/// `COPY <table> [(<columns>)] FROM stdin`.
+fn copy(st: &Statement, s: &Toks<'_>) -> Verdict {
+    let Some(mut i) = s.skip_name(1) else { return not_listed(s) };
+    if s.text(i) == Some("(") {
+        let Some(close) = s.close_of(i) else { return not_listed(s) };
+        i = close + 1;
+    }
+    if st.copy_from_stdin && s.words_are(i, &["FROM", "STDIN"]) && s.t.len() == i + 2 {
+        Verdict::Pass
+    } else {
+        refuse("a COPY other than COPY … FROM stdin")
+    }
+}
+
+/// `INSERT INTO <table> [(<columns>)] [OVERRIDING SYSTEM VALUE] VALUES …`, as `--inserts` writes.
+fn insert(s: &Toks<'_>) -> Verdict {
+    let Some(mut i) = s.is(1, "INTO").then(|| s.skip_name(2)).flatten() else { return not_listed(s) };
+    if s.text(i) == Some("(") {
+        let Some(close) = s.close_of(i) else { return not_listed(s) };
+        i = close + 1;
+    }
+    if s.words_are(i, &["OVERRIDING", "SYSTEM", "VALUE"]) {
+        i += 3;
+    }
+    let plain = s.is(i, "VALUES") && !(i..s.t.len()).any(|k| s.depth(k) == 0 && (s.is(k, "ON") || s.is(k, "RETURNING") || s.is(k, "SELECT")));
+    if plain { Verdict::Pass } else { refuse("an INSERT other than INSERT … VALUES") }
+}
+
+/// The index after an object kind of [`KINDS`] at `i`, if one is there.
+fn object_kind(s: &Toks<'_>, i: usize) -> Option<usize> {
+    KINDS.iter().find(|k| s.words_are(i, k)).map(|k| i + k.len())
+}
+
+/// A statement's significant tokens.
+struct Toks<'a> {
+    src: &'a str,
+    t: Vec<Token>,
+    /// The parenthesis depth before each token.
+    depths: Vec<u32>,
+}
+
+impl<'a> Toks<'a> {
+    fn new(src: &'a str) -> Toks<'a> {
+        let t: Vec<Token> =
+            tokenize(Dialect::Postgres, src).into_iter().filter(|t| !matches!(t.kind, TokenKind::Whitespace | TokenKind::Comment)).collect();
+        let mut depth = 0u32;
+        let mut depths = Vec::with_capacity(t.len());
+        for tok in &t {
+            let text = src.get(tok.range.clone()).unwrap_or("");
+            if text == ")" {
+                depth = depth.saturating_sub(1);
+            }
+            depths.push(depth);
+            if text == "(" {
+                depth = depth.saturating_add(1);
+            }
+        }
+        Toks { src, t, depths }
+    }
+
+    fn text(&self, i: usize) -> Option<&'a str> {
+        self.t.get(i).and_then(|t| self.src.get(t.range.clone()))
+    }
+
+    fn kind(&self, i: usize) -> Option<TokenKind> {
+        self.t.get(i).map(|t| t.kind)
+    }
+
+    fn depth(&self, i: usize) -> u32 {
+        self.depths.get(i).copied().unwrap_or(0)
+    }
+
+    /// The unquoted word at `i`, upper case.
+    fn word(&self, i: usize) -> Option<String> {
+        matches!(self.kind(i)?, TokenKind::Keyword | TokenKind::Ident).then(|| self.text(i).map(str::to_ascii_uppercase)).flatten()
+    }
+
+    fn is(&self, i: usize, w: &str) -> bool {
+        matches!(self.kind(i), Some(TokenKind::Keyword | TokenKind::Ident)) && self.text(i).is_some_and(|x| x.eq_ignore_ascii_case(w))
+    }
+
+    fn words_are(&self, i: usize, ws: &[&str]) -> bool {
+        ws.iter().enumerate().all(|(k, w)| self.is(i + k, w))
+    }
+
+    /// A name at `i` as the server folds it: unquoted lower case, quoted as written.
+    fn name(&self, i: usize) -> Option<String> {
+        match self.kind(i)? {
+            TokenKind::Keyword | TokenKind::Ident => self.text(i).map(str::to_ascii_lowercase),
+            TokenKind::QuotedIdent => self.text(i).and_then(|x| unquoted(x, '\\')),
+            _ => None,
+        }
+    }
+
+    fn is_name(&self, i: usize, n: &str) -> bool {
+        self.name(i).is_some_and(|x| x == n)
+    }
+
+    fn literal(&self, i: usize) -> bool {
+        matches!(self.kind(i), Some(TokenKind::String | TokenKind::Number)) || self.is(i, "true") || self.is(i, "false")
+    }
+
+    fn literal_or_name(&self, i: usize) -> bool {
+        self.literal(i) || matches!(self.kind(i), Some(TokenKind::Keyword | TokenKind::Ident | TokenKind::QuotedIdent))
+    }
+
+    /// A literal's or a word's value: a string's text without its quotes.
+    fn value(&self, i: usize) -> Option<String> {
+        match self.kind(i)? {
+            TokenKind::String => self.text(i).filter(|x| x.starts_with('\'')).and_then(|x| unquoted(x, '\\')),
+            TokenKind::Number | TokenKind::Keyword | TokenKind::Ident => self.text(i).map(str::to_owned),
+            TokenKind::QuotedIdent => self.name(i),
+            _ => None,
+        }
+    }
+
+    /// The index after a dotted name starting at `i`.
+    fn skip_name(&self, mut i: usize) -> Option<usize> {
+        self.name(i)?;
+        i += 1;
+        while self.text(i) == Some(".") {
+            self.name(i + 1)?;
+            i += 2;
+        }
+        Some(i)
+    }
+
+    /// The `)` that closes the `(` at `i`.
+    fn close_of(&self, i: usize) -> Option<usize> {
+        let d = self.depth(i);
+        (i + 1..self.t.len()).find(|&k| self.depth(k) == d && self.text(k) == Some(")"))
+    }
+
+    fn top_level_comma(&self, from: usize) -> bool {
+        (from..self.t.len()).any(|k| self.depth(k) == 0 && self.text(k) == Some(","))
+    }
+
+    /// The index of `OWNER` when the statement ends with `OWNER TO <one role>`.
+    fn owner_to_at_end(&self) -> Option<usize> {
+        let n = self.t.len();
+        let i = n.checked_sub(3)?;
+        (self.words_are(i, &["OWNER", "TO"]) && self.depth(i) == 0 && self.name(i + 2).is_some()).then_some(i)
+    }
+}
+
+#[cfg(test)]
+mod tests;
