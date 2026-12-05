@@ -1047,6 +1047,43 @@ fn import_dialog_refuses_what_takes_no_rows() {
     assert!(matches!(&e, EngineError::BadParams { msg, .. } if msg.contains("shows no table")), "{e:?}");
 }
 
+/// What the system says about a file that cannot be written is said in plain words, with what to
+/// do where there is one thing to do; never its error number.
+#[cfg(unix)]
+#[test]
+fn a_file_that_cannot_be_written_is_said_in_plain_words() {
+    let path = std::path::Path::new("/home/someone/ro/x.csv");
+    for (errno, says) in [
+        (13, "dbee can't write /home/someone/ro/x.csv: permission denied. Choose a folder you can write to."),
+        (2, "dbee can't write /home/someone/ro/x.csv: its folder is not there."),
+        (28, "dbee can't write /home/someone/ro/x.csv: the disk is full. Free some space, or choose another disk."),
+        (36, "dbee can't write /home/someone/ro/x.csv: its name is too long."),
+    ] {
+        let e = crate::transfers::file_failed(path, std::io::Error::from_raw_os_error(errno).to_string());
+        assert_eq!(e.to_string(), says, "{errno}");
+        assert_eq!(e.data()["path"], json!(path));
+    }
+    // A reason of dbee's own stays as it is.
+    let e = crate::transfers::file_failed(path, "it is not a folder");
+    assert_eq!(e.to_string(), "dbee can't write /home/someone/ro/x.csv: it is not a folder.");
+}
+
+/// A file name over 255 bytes is refused as too long, also in an isolated run, whose folder
+/// check would otherwise answer first.
+#[test]
+fn a_name_too_long_is_refused_as_too_long() {
+    let mut s = m4_session(false);
+    let inside = std::env::temp_dir();
+    let path = inside.join(format!("{}.csv", "n".repeat(300)));
+    for allowed in [None, Some(vec![inside.clone()])] {
+        s.allowed_dirs = allowed;
+        let e = s.execute("table.export", json!({ "schema": "shop", "table": "orders", "path": path })).unwrap_err();
+        assert_eq!(e.code(), "file", "{e:?}");
+        assert_eq!(e.to_string(), "The file name is too long: 304 bytes, and a file name holds at most 255. Choose a shorter one.");
+        assert_eq!(e.data()["path"], json!(path));
+    }
+}
+
 #[test]
 fn transfer_paths_are_absolute_and_inside_an_isolated_runs_folders() {
     let mut s = m4_session(false);

@@ -1087,10 +1087,7 @@ fn write_all(writes: &[(PathBuf, String)]) -> Result<u64, EngineError> {
     use dbee_driver::{PartError, PartFile};
     let mut bytes = 0u64;
     for (path, text) in writes {
-        let failed = |os: String| {
-            let message = format!("{} cannot be written: {os}", path.display());
-            TransferError::File { path: path.clone(), os }.into_error(message)
-        };
+        let failed = |os: String| super::file_failed(path, os);
         let refused = |e: PartError| failed(if let PartError::Io { os, .. } = e { os } else { e.to_string() });
         let mut part = PartFile::create(path, true, None).map_err(refused)?;
         part.write_all(text.as_bytes()).map_err(|e| failed(e.to_string()))?;
