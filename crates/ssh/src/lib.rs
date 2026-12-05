@@ -13,7 +13,7 @@ pub mod keys;
 pub mod known_hosts;
 mod stream;
 
-pub use forward::Forward;
+pub use forward::{Forward, serve};
 pub use stream::TunnelStream;
 
 use std::borrow::Cow;

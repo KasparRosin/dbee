@@ -1,7 +1,7 @@
 //! The connection part of a MySQL or MariaDB tool's command line (`mysqldump`, `mariadb-dump`):
 //! the option file with the password first, `--user`, the bridge's address and the TLS arguments
-//! of [`crate::tls::tls_plan`] (arch §5.2, §5.4). The tool always connects to dbee's bridge on
-//! `127.0.0.1` (card M4.71), over TCP.
+//! of [`crate::tls::tls_plan`]. The tool always connects to dbee's bridge
+//! ([`crate::tls::bridge`]) on `127.0.0.1`, over TCP.
 
 use super::{CommandError, ToolCommand, os};
 use crate::secrets::RunDir;

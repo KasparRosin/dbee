@@ -1,6 +1,5 @@
 //! libpq's part of a Postgres tool's command line (`pg_dump`): the connection as one conninfo in
-//! `--dbname=`, every TLS and certificate parameter explicit, and the password in `PGPASSFILE`
-//! (arch §5.2, §5.4).
+//! `--dbname=`, every TLS and certificate parameter explicit, and the password in `PGPASSFILE`.
 
 use super::{CommandError, ToolCommand};
 use crate::secrets::RunDir;
@@ -17,7 +16,7 @@ pub struct PgTarget<'a> {
     pub forward: Option<u16>,
     pub user: &'a str,
     pub database: &'a str,
-    /// `dbee-export-<job>`, by which a cancel finds the tool's backend (arch §5.11).
+    /// `dbee-export-<job>`, by which a cancel finds the tool's backend.
     pub application_name: &'a str,
 }
 

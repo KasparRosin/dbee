@@ -1,4 +1,4 @@
-//! Starting a tool and ending it (arch §5.11 "Processes"): on pipes, with the environment and
+//! Starting a tool and ending it: on pipes, with the environment and
 //! arguments of its [`ToolCommand`], its error output kept in a bounded ring of its last lines
 //! (never the password), each line handed to the caller as it comes (progress), and a cancel that
 //! really stops it: `SIGTERM`, then `SIGKILL` after the grace time (Windows: `TerminateProcess`
@@ -21,13 +21,13 @@ use crate::command::ToolCommand;
 /// How a run is bounded.
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
-    /// Between `SIGTERM` and `SIGKILL` (arch §5.11: 5 s).
+    /// Between `SIGTERM` and `SIGKILL`: 5 s by default, time for the tool to end its server session.
     pub grace: Duration,
     /// The most lines the ring keeps.
     pub ring_lines: usize,
     /// The most bytes of text the ring keeps.
     pub ring_bytes: usize,
-    /// The most bytes of one line kept (arch §6.2: 8 KiB); the rest of the line is dropped.
+    /// The most bytes of one line kept (8 KiB by default); the rest of the line is dropped.
     pub line_bytes: usize,
     /// How long [`Running::wait`] waits for the error output to end once the tool has exited (a
     /// child of the tool could hold it open).
@@ -117,7 +117,7 @@ impl Ended {
     }
 }
 
-/// A failure cause the matcher knows; the names are `toolFailed.known`'s (arch §3.4).
+/// A failure cause the matcher knows; the names are `toolFailed.known`'s.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Cause {
     ConnectionLost,

@@ -376,3 +376,8 @@ Significant decisions, newest last. Add an entry for every significant dependenc
 
 - **Decision:** `dbee-dump` takes `rustix` 1.1 (MIT OR Apache-2.0 OR Apache-2.0 WITH LLVM-exception) as a direct, Unix-only dependency, default features off, `process` and `std` on. It sends SIGTERM to a database tool dbee started (`pg_dump`, `mysqldump`, …) through `rustix::process::kill_process`, and SIGKILL after the grace time through std.
 - **Why:** std can send only SIGKILL, and a tool given no chance to end its server session leaves it running; doing it by hand needs `unsafe`, which the workspace forbids. `rustix` was already in `Cargo.lock` (through `polling`, `async-io` and the Wayland crates), so it adds no crate; before it, dbee started `/bin/kill`.
+
+## 2026-12-05: rcgen makes the TLS bridge's one-run certificates
+
+- **Decision:** `dbee-dump` takes `rcgen` 0.14 (MIT OR Apache-2.0), default features off, `ring` and `pem` on. It makes, in memory, the CA and the certificate for `127.0.0.1` that dbee's local TLS bridge shows `mysqldump` and `mariadb-dump` for one export, and the CA's certificate in PEM for the tool's `--ssl-ca`.
+- **Why:** rustls verifies and serves certificates but cannot make them, and a fixed certificate shipped with dbee would let anyone who copied it stand in for the bridge. With `ring` it signs with the provider dbee already uses, so `aws-lc-sys` stays out. It brings `yasna`, `pem` and `time` (with `deranged`, `powerfmt`, `num-conv`, `time-core`), all MIT or Apache-2.0; `x509-parser` appears in `Cargo.lock` as one of its optional dependencies but is not built.

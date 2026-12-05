@@ -1,4 +1,4 @@
-//! The per-run folder and the password files (arch §5.4, §6.3).
+//! The per-run folder and the password files.
 //!
 //! The password never goes on a command line, into a tool's environment or into a log: it goes in a
 //! file only the user can read (0600), in a folder only the user can enter (0700), named
@@ -6,11 +6,12 @@
 //! and, after a crash, by the next run's sweep ([`RunDir::sweep_others`]).
 //!
 //! - Postgres: `PGPASSFILE=<folder>/pgpass`, one line `*:*:*:*:<password>` with `\` and `:`
-//!   escaped (arch E12).
+//!   escaped.
 //! - MySQL and MariaDB: `--defaults-file=<folder>/my.cnf` as the first argument, `[client]` and
-//!   `password="…"` with MySQL's option-file escapes (arch E9), and
+//!   `password="…"` with MySQL's option-file escapes, and
 //!   `MYSQL_TEST_LOGIN_FILE=<folder>/empty`, so `~/.mylogin.cnf` cannot weigh in. Never
-//!   `MYSQL_PWD`: it makes the MariaDB 13 client turn certificate verification off (spike S2, `L5e`).
+//!   `MYSQL_PWD`: it makes the MariaDB 13 client turn certificate verification off
+//!   (it calls such a login passwordless; an option file keeps verification on).
 //!
 //! Each folder holds a `lock` file its process keeps locked while the folder is in use. The sweep
 //! removes a folder only when it is a real folder (not a link) of this user, named exactly by the
@@ -28,7 +29,7 @@ const PGPASS: &str = "pgpass";
 const MY_CNF: &str = "my.cnf";
 /// The empty login-path file (`MYSQL_TEST_LOGIN_FILE`).
 const EMPTY: &str = "empty";
-/// The TLS bridge's one-run CA certificate (card M4.71 writes it; never its key).
+/// The TLS bridge's one-run CA certificate (never its key).
 const BRIDGE_CA: &str = "bridge-ca.pem";
 /// Every name a run folder may hold.
 const OWN_FILES: [&str; 5] = [LOCK, PGPASS, MY_CNF, EMPTY, BRIDGE_CA];
@@ -72,7 +73,7 @@ impl From<std::io::Error> for SecretError {
 }
 
 /// The pgpass line for `password`, newline included: every host, port, database and user, with
-/// `\` and `:` escaped (libpq's rule; arch E12).
+/// `\` and `:` escaped (libpq's rule).
 pub fn pgpass_line(password: &str) -> Result<String, SecretError> {
     fit(password, &['\n', '\r', '\0'])?;
     let mut line = String::from("*:*:*:*:");
@@ -87,7 +88,7 @@ pub fn pgpass_line(password: &str) -> Result<String, SecretError> {
 }
 
 /// The option file for `password`: `[client]` (read by `mysqldump` and `mariadb-dump`) and
-/// `password="…"` with MySQL's escapes (`\\`, `\"`, `\n`, `\r`, `\t`, `\b`; arch E9).
+/// `password="…"` with MySQL's escapes (`\\`, `\"`, `\n`, `\r`, `\t`, `\b`).
 pub fn my_cnf_text(password: &str) -> Result<String, SecretError> {
     fit(password, &['\0'])?;
     let mut text = String::from("[client]\npassword=\"");
@@ -170,9 +171,15 @@ impl RunDir {
         self.write(EMPTY, b"")
     }
 
-    /// Where the bridge's CA certificate goes (card M4.71 writes it).
+    /// Where the bridge's CA certificate goes ([`RunDir::write_bridge_ca`]).
     pub fn bridge_ca(&self) -> PathBuf {
         self.path.join(BRIDGE_CA)
+    }
+
+    /// Writes the TLS bridge's one-run CA certificate (0600; never its key) and gives its path,
+    /// [`RunDir::bridge_ca`], for the tool's `--ssl-ca`.
+    pub fn write_bridge_ca(&self, pem: &str) -> Result<PathBuf, SecretError> {
+        self.write(BRIDGE_CA, pem.as_bytes())
     }
 
     /// A path in the folder that is never made: libpq's certificate parameters point here when
