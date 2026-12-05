@@ -380,15 +380,74 @@ fn browsing_goes_on_during_an_export() {
     assert_eq!(s.wait(job, T).unwrap()["rows"], ALL_ROWS);
 }
 
-/// The peak memory and the rate of a million-row export (`shop.big_rows` on `mysql80`): the
-/// process's `VmHWM` before and after, printed, and the peak's growth bounded. Run alone:
-/// `cargo test --workspace --test export -- --ignored million_rows_memory_sample --nocapture`.
+/// `table.export` to CSV on every test server and the SQLite seed: NULL, the empty string and a
+/// field to quote come out alike on each, and a seeded table's records are its rows.
 #[test]
-#[ignore = "timing and memory: a million rows, run by hand"]
-fn million_rows_memory_sample() {
+fn table_export_csv_on_every_engine() {
     dbee_testkit::require_testdb!();
-    let t = mysql80();
-    let mut s = connected(&t);
+    common::for_each_engine(|t, s| {
+        let name = t.name();
+        let table = unique("export_all");
+        let _scratch = scratch_table(t, &table, "CREATE TABLE {t} (id INT PRIMARY KEY, name VARCHAR(50) NULL, note TEXT NULL)");
+        let scratch = t.schema("scratch");
+        q(t, &format!("INSERT INTO {scratch}.{table} VALUES (1, 'Ann', NULL), (2, '', 'say \"hi\", ok'), (3, NULL, 'x')"));
+        run(s, "schema.refresh", json!({}));
+        let folder = Folder::new();
+        let path = folder.0.join("people.csv");
+        let done = run(s, "table.export", json!({ "schema": scratch, "table": table, "path": path }));
+        assert_eq!(done["rows"], json!(3), "{name}");
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text, "id,name,note\n1,Ann,\n2,\"\",\"say \"\"hi\"\", ok\"\n3,,x\n", "{name}");
+        // A seeded table, from the tree: one record per row.
+        let shop = t.schema("shop");
+        let path = folder.0.join("customers.csv");
+        let done = run(s, "table.export", json!({ "schema": shop, "table": "customers", "path": path, "header": false, "delimiter": ";" }));
+        let mut ids: Vec<String> = std::fs::read_to_string(&path).unwrap().lines().filter_map(|l| l.split(';').next()).map(str::to_owned).collect();
+        let mut want: Vec<String> = q(t, &format!("SELECT id FROM {shop}.customers")).lines().map(str::to_owned).collect();
+        assert_eq!(done["rows"], json!(want.len()), "{name}");
+        ids.sort();
+        want.sort();
+        assert_eq!(ids, want, "{name}");
+        assert_eq!(folder.names(), ["customers.csv", "people.csv"], "{name}: no part file left");
+    });
+}
+
+/// Through the test sshd on one server of each server family: the service's name as the host
+/// resolves only behind the sshd, so a file proves the export went through it (`mysql80`'s is
+/// above).
+#[test]
+fn table_export_csv_through_the_sshd_on_pgnew_and_mariadbnew() {
+    let db = dbee_testkit::require_testdb!();
+    for server in ["pgnew", "mariadbnew"] {
+        let server = db.server(server).unwrap();
+        let t = dbee_testkit::target(server);
+        let home = dbee_testkit::temp_home(Some(&db.keys.plain), Some(&db.sshd.known_hosts_line));
+        let mut s = session_in(home);
+        let config = via_ssh_to(server, &config_for(&t), SshAuth::Key { path: None });
+        assert_eq!(config.host, server.name);
+        let id = save(&mut s, config, Some(db.password.clone()));
+        open(&mut s, json!({ "id": id }));
+        let folder = Folder::new();
+        let path = folder.0.join("big_rows.csv");
+        // The first 20,000 rows: many batches, through the tunnel.
+        let view = unique("export_ssh_v");
+        let _view = Scratch(&t, vec![format!("VIEW IF EXISTS scratch.{view}")]);
+        q(&t, &format!("CREATE VIEW scratch.{view} AS SELECT id, payload FROM shop.big_rows WHERE id <= 20000"));
+        run(&mut s, "schema.refresh", json!({}));
+        let done = run(&mut s, "table.export", json!({ "schema": "scratch", "table": view, "path": path }));
+        assert_eq!(done["rows"], json!(20_000), "{}", server.name);
+        let text = std::fs::read_to_string(&path).unwrap();
+        let mut ids: Vec<u64> = text.lines().skip(1).map(|l| l.split(',').next().unwrap().parse().unwrap()).collect();
+        ids.sort_unstable();
+        assert!(ids.iter().copied().eq(1..=20_000), "{}", server.name);
+        assert!(text.starts_with("id,payload\n") && text.contains("\n20000,payload 20000\n"), "{}", server.name);
+    }
+}
+
+/// The peak memory and the rate of a million-row export (`shop.big_rows`) of `t`: the process's
+/// `VmHWM` before and after, printed, and the peak's growth bounded.
+fn million_rows_sample(t: &TestTarget) {
+    let mut s = connected(t);
     let folder = Folder::new();
     let path = folder.0.join("big_rows.csv");
     let hwm = || {
@@ -398,13 +457,14 @@ fn million_rows_memory_sample() {
     };
     let before = hwm();
     let began = Instant::now();
-    let done = run(&mut s, "table.export", json!({ "schema": "shop", "table": "big_rows", "path": path }));
+    let done = run(&mut s, "table.export", json!({ "schema": t.schema("shop"), "table": "big_rows", "path": path }));
     let took = began.elapsed();
     let after = hwm();
     let rows = done["rows"].as_u64().unwrap();
     let bytes = std::fs::metadata(&path).unwrap().len();
     println!(
-        "million_rows_memory_sample: {rows} rows, {bytes} bytes in {:.2} s: {:.0} rows/s, {:.1} MB/s; VmHWM {before} kB before, {after} kB after, +{} kB",
+        "million_rows_memory_sample on {}: {rows} rows, {bytes} bytes in {:.2} s: {:.0} rows/s, {:.1} MB/s; VmHWM {before} kB before, {after} kB after, +{} kB",
+        t.name(),
         took.as_secs_f64(),
         rows as f64 / took.as_secs_f64(),
         bytes as f64 / 1e6 / took.as_secs_f64(),
@@ -413,3 +473,29 @@ fn million_rows_memory_sample() {
     assert_eq!(rows, 1_000_000);
     assert!(after.saturating_sub(before) < 64 * 1024, "the peak grew by more than 64 MiB: {before} → {after} kB");
 }
+
+/// [`million_rows_sample`] on `mysql80`. Run alone:
+/// `cargo test --workspace --test export -- --ignored --exact million_rows_memory_sample --nocapture`.
+#[test]
+#[ignore = "timing and memory: a million rows, run by hand"]
+fn million_rows_memory_sample() {
+    dbee_testkit::require_testdb!();
+    million_rows_sample(&mysql80());
+}
+
+/// [`million_rows_sample`] on `pgnew`, run alone as above.
+#[test]
+#[ignore = "timing and memory: a million rows, run by hand"]
+fn million_rows_memory_sample_pgnew() {
+    let db = dbee_testkit::require_testdb!();
+    million_rows_sample(&dbee_testkit::target(db.server("pgnew").unwrap()));
+}
+
+/// [`million_rows_sample`] on a copy of the SQLite seed, run alone as above.
+#[test]
+#[ignore = "timing and memory: a million rows, run by hand"]
+fn million_rows_memory_sample_sqlite() {
+    let t = dbee_testkit::targets_of(&[dbee_testkit::Kind::Sqlite]).pop().expect("the SQLite seed");
+    million_rows_sample(&t);
+}
+

@@ -23,6 +23,7 @@ pub mod connect;
 pub mod driver;
 mod errors;
 mod query;
+mod stream;
 mod structure;
 mod values;
 

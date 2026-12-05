@@ -7,11 +7,11 @@
 //! invocation) checks the target, pushes `UiRequest::Dialog` with what the dialog shows and does
 //! nothing else.
 //!
-//! `table.export` to CSV runs on MySQL and MariaDB (M4.6): `SELECT *` of the table streamed on a
+//! `table.export` to CSV runs on every engine (M4.6, M4.7): `SELECT *` of the table streamed on a
 //! side connection (`Purpose::Transfer`, through the session's tunnel) into a `PartFile` beside
-//! the file, which takes the file's place only when every row is written. Another format, an
-//! engine that does not stream yet, a table tab with a filter, `schema.exportTables` and
-//! `query.export` answer [`super::COMES_LATER`] (M4.7–M4.10).
+//! the file, which takes the file's place only when every row is written. Another format, a
+//! table tab with a filter, `schema.exportTables` and `query.export` answer
+//! [`super::COMES_LATER`] (M4.8–M4.10).
 
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -159,9 +159,8 @@ fn table_export(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> 
     p::opt_str(params, "sqlTable")?;
     let path = needed_path(s, params, "path")?;
     let format = p::opt_str(params, "format")?.unwrap_or("csv");
-    let kind = s.state.connection(Which::Id(id)).map(|c| c.config.kind);
-    // Streaming on the other engines comes with M4.7, the other formats with M4.8 and M4.9.
-    if format != "csv" || !matches!(kind, Some(DbKind::MySql | DbKind::MariaDb)) {
+    // The other formats come with M4.8.
+    if format != "csv" {
         return Err(comes_later());
     }
     if let Some(why) = crate::transfers::busy_reason(s, id) {
@@ -181,6 +180,12 @@ fn table_export(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> 
     let header = p::bool_or(params, "header", true)?;
     let delimiter = p::opt_str(params, "delimiter")?.unwrap_or(",");
     let options = CsvOptions { delimiter: Delimiter::from_text(delimiter).unwrap_or_default(), header };
+    // An armed session's fakes stand in for the export, after the real refusals: the UI lane's
+    // tests drive a timed fake export (`test.fakeTransfer`).
+    #[cfg(feature = "fakes")]
+    if s.fakes.is_some() {
+        return Err(comes_later());
+    }
     let part = part_file(s, &path, p::bool_or(params, "force", false)?)?;
     let stop = Arc::new(Stop::default());
     let progress = Arc::new(Progress::new(total, None, None));

@@ -15,6 +15,7 @@ pub mod driver;
 mod error;
 mod guard;
 pub mod query;
+pub mod stream;
 pub mod structure;
 mod tap;
 pub mod tls;

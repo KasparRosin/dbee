@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use dbee_config::DbKind;
 use dbee_core::{Catalog, ResultSet, TableRef, TableStructure};
+use dbee_driver::transfer::{RowsOut, StreamEnd};
 use dbee_driver::{ApplyError, ApplyGate, BoxFuture, Cancel, Connection, DbFuture, Driver, Limits, ServerInfo, Target, TransactionState};
 use dbee_sql::Dialect;
 
@@ -66,6 +67,10 @@ impl Connection for SqliteConnection {
 
     fn apply<'a>(&'a self, statements: &'a [String], gate: &'a ApplyGate) -> BoxFuture<'a, Result<u64, ApplyError>> {
         Box::pin(SqliteConnection::apply(self, statements, gate))
+    }
+
+    fn stream<'a>(&'a self, sql: &'a str, out: RowsOut) -> DbFuture<'a, StreamEnd> {
+        Box::pin(SqliteConnection::stream(self, sql, out))
     }
 
     fn transaction(&self) -> BoxFuture<'_, TransactionState> {
