@@ -201,6 +201,7 @@ fn query_export(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> 
             "complete": outcome.result.complete,
             "rerun": false,
             "why": super::COMES_LATER,
+            "differs": [],
             "transactionOpen": c.and_then(|c| c.transaction()).is_some(),
             "database": c.map(|c| c.starts_in(q).summary()),
             "suggested": Json::Null,

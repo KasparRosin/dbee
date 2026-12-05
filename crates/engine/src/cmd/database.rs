@@ -1,7 +1,9 @@
 //! A whole database to a file and back, with the engine's own tools (SQLite: dbee's code), arch
 //! §5: `database.export`, `database.import`, `database.inspectFile`, `database.findTools`,
 //! `database.setTool`, `database.undoInterrupted`. Cancelled through `export.cancel` and
-//! `import.cancel`.
+//! `import.cancel`. Also `connection.openDatabase` (OPEN after an import into a new database, arch
+//! §3.2), which asks `connection.close`'s questions through
+//! [`close_questions`](super::connection::close_questions).
 //!
 //! Lane B's file from M4.1 on. The skeleton registers every command with its `enabled` check and
 //! its params, opens the two dialogs on `dialog: true`, and answers every other run `disabled`
@@ -87,6 +89,17 @@ pub(crate) const SPECS: &[CommandSpec] = &[
         journal: false,
         undoable: false,
     },
+    CommandSpec {
+        id: "connection.openDatabase",
+        label: "Open Database",
+        menu: &[],
+        shortcut: None,
+        params: "{database, force?}",
+        enabled: connected,
+        run: open_database,
+        journal: false,
+        undoable: false,
+    },
 ];
 
 // ---- state types ------------------------------------------------------------------------------
@@ -106,6 +119,24 @@ pub struct ToolState {
     pub install: Option<InstallHint>,
     /// The Flatpak build: discovery is skipped, and the dialog says which builds can.
     pub sandboxed: bool,
+    /// A refusal known before the run, from the connection, the chosen tool and the kind of run
+    /// alone (arch §3.2): the dialog shows it and keeps its main button off, and a run called
+    /// anyway answers it as `toolRefused`. `null` when none is known.
+    pub refusal: Option<Refusal>,
+}
+
+/// A refusal known before a run (arch §3.2): `ToolState.refusal`, and `toolRefused`'s `data`.
+/// What can land here: a `psql` without `\restrict`, Postgres `verify-full` without a CA file
+/// when no found set has libpq 16 or newer, a sandboxed build.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Refusal {
+    /// A stable id for the case, for agents and tests (`psqlWithoutRestrict`).
+    pub code: String,
+    /// The first line, as the dialog shows it.
+    pub why: String,
+    /// The second line: what the user can do about it.
+    pub what_to_do: String,
 }
 
 /// The tool a connection needs: `{tool: "pg_dump", atLeast: "18"}`.
@@ -168,6 +199,251 @@ pub struct Leftover {
     pub journal: String,
     /// The database the replace was for.
     pub target: String,
+}
+
+// ---- errors (arch §3.4) ------------------------------------------------------------------------
+
+/// The errors of the database commands (arch §3.4) with their `data`; [`DatabaseError::into_error`]
+/// makes the `EngineError::Db` a command answers. Each `data` is the variant's fields, camelCase;
+/// a field marked optional below is absent when unknown.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(untagged)]
+pub enum DatabaseError {
+    /// `toolMissing`: no fitting tool; `data` is the search's [`ToolState`].
+    ToolMissing(Box<ToolState>),
+    /// `toolRefused`: a refusal [`ToolState::refusal`] already reported, when called anyway.
+    ToolRefused(Refusal),
+    /// `toolFailed`: a tool ended non-zero.
+    ToolFailed(ToolFailed),
+    /// `dumpMismatch`: a file that cannot work on this connection (arch §5.8).
+    #[serde(rename_all = "camelCase")]
+    DumpMismatch {
+        file_kind: DumpKind,
+        /// The connection's database type id (`postgres`, `mysql`, …).
+        connection_kind: String,
+    },
+    /// `dumpRefused`: the feeder or the replace plan refused something before any change (arch
+    /// §5.5, §5.7.5).
+    #[serde(rename_all = "camelCase")]
+    DumpRefused {
+        why: String,
+        /// The object it is about, when one is.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        object: Option<String>,
+        /// The kind of statement refused (`ALTER SYSTEM`).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        statement: Option<String>,
+        /// The file's line it starts on (1-based).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        line: Option<u64>,
+        what_to_do: String,
+    },
+    /// `dumpIncomplete`: a known tool's file without its trailer, or a cut final statement.
+    #[serde(rename_all = "camelCase")]
+    DumpIncomplete { made_by: MadeBy },
+    /// `replaceRefused`: objects outside the file that depend on what it replaces and cannot be
+    /// carried (arch §5.7.5), every one named.
+    #[serde(rename_all = "camelCase")]
+    ReplaceRefused { objects: Vec<Dependent>, what_to_do: String },
+    /// `foreignKeyFails`: the new data leaves rows of a carried foreign key referencing nothing.
+    ForeignKeyFails(ForeignKeyFails),
+    /// `replaceRunning`: another session's swap holds this target.
+    ReplaceRunning { target: String },
+}
+
+impl DatabaseError {
+    /// The error's `code`.
+    pub fn code(&self) -> &'static str {
+        match self {
+            DatabaseError::ToolMissing(_) => "toolMissing",
+            DatabaseError::ToolRefused(_) => "toolRefused",
+            DatabaseError::ToolFailed(_) => "toolFailed",
+            DatabaseError::DumpMismatch { .. } => "dumpMismatch",
+            DatabaseError::DumpRefused { .. } => "dumpRefused",
+            DatabaseError::DumpIncomplete { .. } => "dumpIncomplete",
+            DatabaseError::ReplaceRefused { .. } => "replaceRefused",
+            DatabaseError::ForeignKeyFails(_) => "foreignKeyFails",
+            DatabaseError::ReplaceRunning { .. } => "replaceRunning",
+        }
+    }
+
+    /// The error a command answers, `message` being its plain first line. A `toolFailed`'s
+    /// `object` is cut to [`OBJECT_MAX`] characters here, as it comes from the tool's output.
+    pub fn into_error(mut self, message: impl Into<String>) -> EngineError {
+        if let DatabaseError::ToolFailed(ToolFailed { object: Some(object), .. }) = &mut self
+            && let Some((cut, _)) = object.char_indices().nth(OBJECT_MAX)
+        {
+            object.truncate(cut);
+        }
+        EngineError::Db { code: self.code(), message: message.into(), data: serde_json::to_value(&self).unwrap_or_default() }
+    }
+}
+
+/// The most characters of `toolFailed`'s `object`.
+pub const OBJECT_MAX: usize = 256;
+
+/// `toolFailed`'s `data`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolFailed {
+    /// The tool's name (`pg_restore`).
+    pub tool: String,
+    /// Its exit code; `null` when a signal ended it.
+    pub exit: Option<i32>,
+    /// The first line of its error output.
+    pub first_line: String,
+    /// What the failure was, when the matcher knows it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub known: Option<Known>,
+    /// What `known` is about, from the same matcher: the role, the definer, the table waited for,
+    /// the constraint, the unknown setting or collation. Never a cell value.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub object: Option<String>,
+    /// The file's and the server's versions, which the first line names (arch §5.8).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub versions: Option<Versions>,
+}
+
+/// A `toolFailed` the matcher recognised (arch §3.4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Known {
+    ConnectionLost,
+    DiskFull,
+    RoleMissing,
+    DefinerMissing,
+    LockTimeout,
+    ArchiveTooNew,
+    AuthPlugin,
+    Deadlock,
+    OlderTarget,
+}
+
+/// Where a file comes from and where it goes: `{file: "PostgreSQL 18", server: "PostgreSQL 14"}`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct Versions {
+    pub file: String,
+    pub server: String,
+}
+
+/// The tool that made a file, from its header: `{tool: "pg_dump", version: "18.7"}`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct MadeBy {
+    pub tool: String,
+    pub version: Option<String>,
+}
+
+/// An object `replaceRefused` names: `{kind: "view", schema, name, dependsOn: "shop.orders"}`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Dependent {
+    /// The object's kind (`view`, `rule`, `policy`, …).
+    pub kind: String,
+    pub schema: Option<String>,
+    pub name: String,
+    /// The replaced table it depends on, qualified.
+    pub depends_on: String,
+}
+
+/// `foreignKeyFails`'s `data`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct ForeignKeyFails {
+    pub constraint: String,
+    /// The table holding the foreign key, qualified.
+    pub table: String,
+    /// The table it references, qualified.
+    pub references: String,
+    /// One row's key that would reference nothing: column → value.
+    pub sample: Json,
+}
+
+// ---- results ------------------------------------------------------------------------------------
+
+/// What a dump file holds (`database.inspectFile`'s `kind`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DumpKind {
+    PgArchive,
+    PgSql,
+    MysqlSql,
+    MariadbSql,
+    SqliteSql,
+    /// SQL no known tool's header names.
+    #[default]
+    Sql,
+}
+
+/// `database.inspectFile`'s result (arch §3.2, §5.10).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileFacts {
+    pub kind: DumpKind,
+    /// Gzip, found by content.
+    pub compressed: bool,
+    pub source: Option<DumpSource>,
+    pub made_by: Option<MadeBy>,
+    /// When it was made, as its header says.
+    pub made: Option<String>,
+    /// A Postgres archive's format version (`1.16`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub archive_format: Option<String>,
+    /// Whether the known tool's trailer is there; `null` when the file has no known trailer.
+    pub complete: Option<bool>,
+    pub has_drops: bool,
+    pub has_owners: bool,
+    pub data_only: bool,
+    /// An archive's tables, at most 10,000.
+    #[serde(skip_serializing_if = "Option::is_none", serialize_with = "table_items")]
+    pub tables: Option<Vec<TableRef>>,
+    /// An archive's counts.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub objects: Option<ObjectCounts>,
+    /// Whether it can go into this connection; when not, `why` and `whatToDo` say so (arch §3.2).
+    pub fits: bool,
+    pub why: Option<String>,
+    pub what_to_do: Option<String>,
+    /// The file comes from a newer server than this one: tried, not refused (arch §5.8).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub older_target: Option<Versions>,
+}
+
+/// The server a file was dumped from, as far as its header says.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct DumpSource {
+    /// `PostgreSQL`, `MySQL`, `MariaDB` or `SQLite`.
+    pub engine: String,
+    pub version: Option<String>,
+    pub database: Option<String>,
+}
+
+/// Counts of what a file makes, or what a replace replaced.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct ObjectCounts {
+    pub tables: u64,
+    pub views: u64,
+    pub routines: u64,
+    pub triggers: u64,
+    pub events: u64,
+}
+
+/// `database.import`'s `replaced` (arch §3.2): what the replace replaced, and what it carried.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Replaced {
+    #[serde(flatten)]
+    pub objects: ObjectCounts,
+    /// Foreign keys from tables outside the file, dropped and added again, validated.
+    pub carried_foreign_keys: u64,
+    /// The target's grants and owners were applied again.
+    pub grants_kept: bool,
+}
+
+/// `tables` as the commands take them: `[{schema, table}]`.
+fn table_items<S: serde::Serializer>(tables: &Option<Vec<TableRef>>, s: S) -> Result<S::Ok, S::Error> {
+    match tables {
+        Some(tables) => s.collect_seq(tables.iter().map(|t| json!({ "schema": t.schema, "table": t.name }))),
+        None => s.serialize_none(),
+    }
 }
 
 // ---- hooks the shared files call ---------------------------------------------------------------
@@ -247,6 +523,7 @@ fn export(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
             "suggested": Json::Null,
             "folder": load_folder(s.config_dir.as_deref(), Folder::Export),
             "nonTransactional": [],
+            "needsTool17": false,
         });
         return open_dialog(s, "exportDatabase", data);
     }
@@ -286,18 +563,40 @@ fn find_tools(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
     Err(comes_later())
 }
 
-fn set_tool(_s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
+fn set_tool(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
     let family = p::str(params, "family")?;
     ToolFamily::parse(family).ok_or_else(|| bad("`family` must be one of postgres, mysql, mariadb"))?;
     if params.get("path").is_none() {
         return Err(bad("`path` is required (an absolute path, or null to forget the pick)"));
     }
-    p::opt_path(params, "path")?;
+    if let Some(path) = p::opt_path(params, "path")?
+        && let Some(allowed) = s.allowed_dirs.as_deref()
+    {
+        // An isolated run: the run's folders or `DBEE_TOOLS_PATH`'s (arch §3.2).
+        let folders: Vec<_> = allowed.iter().chain(&s.tool_dirs).cloned().collect();
+        crate::allowed_file(&folders, &path).map_err(|e| EngineError::Db {
+            code: "config",
+            message: e.to_string(),
+            data: json!({ "path": path }),
+        })?;
+    }
     Err(comes_later())
 }
 
 fn undo_interrupted(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
     needed_connection(s, params)?;
     p::str(params, "journal")?;
+    Err(comes_later())
+}
+
+/// `{database, force?}`: the open connection's config with only `database` changed, opened
+/// unsaved with its in-memory credentials, after `connection.close`'s questions unless `force`
+/// (arch §3.2). Its run comes with M4.78.
+fn open_database(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
+    needed_connection(s, params)?;
+    if p::str(params, "database")?.is_empty() {
+        return Err(bad("`database` must name a database"));
+    }
+    p::bool_or(params, "force", false)?;
     Err(comes_later())
 }
