@@ -426,7 +426,7 @@ fn tool_says(tool: &Tool, name: &str, server: &str) -> ToolSays {
             if r.is_object() {
                 let (why, what) = (r["why"]["message"].as_str().unwrap_or_default(), r["whatToDo"]["message"].as_str().unwrap_or_default());
                 return ToolSays {
-                    value: json!({ "code": r["code"], "why": why, "whatToDo": what }),
+                    value: json!({ "code": r["why"]["code"], "why": why, "whatToDo": what }),
                     line: Some((Words::from(why), true)),
                     second: Some(what.to_owned()),
                     off: Some(why.to_owned()),
@@ -950,6 +950,17 @@ mod tests {
         );
         assert_eq!(says.second.as_deref(), Some("Set a CA file in the connection."));
         assert_eq!(says.off.as_deref(), Some("pg_dump 15.4 can't check the server's certificate without a CA file."));
+    }
+
+    /// A refusal's case is its words' code: a refusal with no `code` of its own is tagged by
+    /// `why.code`.
+    #[test]
+    fn a_refusal_is_tagged_by_its_words_code() {
+        let t =
+            json!({ "refusal": { "why": { "code": "verifyFullWithoutCa", "message": "w" }, "whatToDo": { "code": "setCaFile", "message": "d" } } });
+        let says = tool_says(&Tool::Known(t), "pg_dump", "");
+        assert_eq!(says.state, "refused");
+        assert_eq!(says.value["code"], "verifyFullWithoutCa");
     }
 
     /// What the export answers about the tool shows in the dialog until LOOK AGAIN: `toolMissing`'s
