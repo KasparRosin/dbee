@@ -286,6 +286,8 @@ pub(crate) struct View {
     pub dialog: Option<Dialog>,
     /// Notices, oldest first; the first [`MAX_TOASTS`] show.
     pub notices: VecDeque<Notice>,
+    /// The window's file picker and the answer it gave this frame ([`crate::picker`]).
+    pub pick: crate::picker::Pickers,
     /// The connection screen's form, lists and jobs.
     pub conn: ConnScreen,
     /// When the window first saw each job it shows waiting for, for both screens: nothing shows a
@@ -311,6 +313,7 @@ impl View {
             quick_refocus: None,
             dialog: None,
             notices: VecDeque::new(),
+            pick: crate::picker::Pickers::default(),
             conn: ConnScreen::new(has_store),
             quiet: crate::quiet::Quiet::default(),
             query_cursor: None,
@@ -949,8 +952,11 @@ impl DbeeApp {
         // 5. Forget the jobs that no longer run, so the next starts its own 300 ms; draw, then the
         // cell editor's key.
         self.forget_ended_jobs();
+        crate::picker::poll(&mut self.view.pick, &mut self.view.conn, &ctx);
         self.tags.begin_frame();
         self.draw(ui);
+        crate::picker::tag(&self.view.pick, &mut self.tags);
+        self.view.pick.end_frame();
         editors::after_draw(self, &ctx);
         // 6. Dialogs and notices for the next frame.
         let requests = self.session.take_ui_requests();
