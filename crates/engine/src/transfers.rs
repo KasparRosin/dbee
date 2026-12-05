@@ -112,6 +112,16 @@ pub struct Transfer {
 }
 
 impl Transfer {
+    /// A cancel was asked for and the transfer has not ended yet (`STOPPING`).
+    pub fn stopping(&self) -> bool {
+        self.stop.is_set()
+    }
+
+    /// It can still be cancelled: false only while it commits.
+    pub fn cancellable(&self) -> bool {
+        self.progress.words().1 != Some(Step::Committing)
+    }
+
     /// As `document.inspect` lists it (arch §3.3), with its progress.
     pub fn summary(&self) -> Json {
         let p = &self.progress;
@@ -132,7 +142,7 @@ impl Transfer {
             "object": object,
             "step": step.map(Step::id),
             "cancellable": step != Some(Step::Committing),
-            "stopping": self.stop.is_set(),
+            "stopping": self.stopping(),
             "ms": u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX),
         })
     }

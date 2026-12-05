@@ -341,6 +341,8 @@ fn one_transfer_per_connection() {
     let hold = t.hold_lock(&key).unwrap();
     let job = started(s.execute("table.export", json!({ "schema": "scratch", "table": view, "path": folder.0.join("a.csv") })));
     until_held(&mut s);
+    let running = &s.state().transfers[0];
+    assert!(!running.stopping() && running.cancellable(), "{running:?}");
     let why = dbee_engine::transfers::EXPORT_RUNNING;
     assert_eq!(s.enabled("table.export"), Err(why.to_owned()));
     let e = s.execute("table.export", json!({ "schema": "shop", "table": "customers", "path": folder.0.join("b.csv") })).unwrap_err();

@@ -148,8 +148,8 @@ fn table_export(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> 
             "table": table.name,
             "filtered": tab.is_some_and(|t| t.applied != dbee_sql::filter::Condition::None),
             "total": total,
-            "staged": tab.is_some_and(|t| t.has_staged_edits()),
-            "suggested": Json::Null,
+            "staged": tab.map_or(0, |t| t.edits.count()),
+            "suggested": suggested_name(&table, s.state.connection(Which::Id(id)).map(|c| c.config.kind), &load_export_options(s.config_dir.as_deref()).format),
             "folder": load_folder(s.config_dir.as_deref(), Folder::Export),
             "options": options_json(s),
         });
@@ -205,6 +205,35 @@ fn table_export(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> 
     };
     let started = Started { kind: TransferKind::Export, connection: id, from, file: Some(path), stop, progress };
     Ok(Outcome::Started(crate::transfers::start(s, "table.export", started, work, then)))
+}
+
+/// The file name the export dialog suggests (flows §2.4): `<schema>.<table>-YYYY-MM-DD-HHMM.<ext>`,
+/// SQLite's `main.` left out, each name encoded as [`table_file`] does, so it is one file name.
+fn suggested_name(table: &TableRef, kind: Option<DbKind>, ext: &str) -> String {
+    let name = file_name_part(&table.name);
+    let at = stamp();
+    match kind {
+        Some(DbKind::Sqlite) if table.schema == "main" => format!("{name}-{at}.{ext}"),
+        _ => format!("{}.{name}-{at}.{ext}", file_name_part(&table.schema)),
+    }
+}
+
+/// `2026-12-05-1430`: now, in UTC (dbee reads no time zone yet).
+pub(crate) fn stamp() -> String {
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let days = i64::try_from(secs / 86_400).unwrap_or(0);
+    let minutes = secs % 86_400 / 60;
+    // Howard Hinnant's days-to-civil.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02}-{:02}{:02}", minutes / 60, minutes % 60)
 }
 
 /// The part file an export writes `path` through. A file there is replaced only with `force`

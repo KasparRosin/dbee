@@ -23,7 +23,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use dbee_config::DbKind;
 use dbee_config::settings::ToolFamily;
@@ -420,11 +420,14 @@ fn dialog(s: &mut Session, done: Json) -> Result<Outcome, EngineError> {
     };
     let ext = |data: &Json| data["options"]["format"].as_str().unwrap_or("csv").to_owned();
     let suggested = match *name {
-        "export" => Some(format!("{}.{}-{}.{}", data["schema"].as_str().unwrap_or(""), data["table"].as_str().unwrap_or(""), stamp(), ext(data))),
-        "queryExport" => Some(format!("result-{}.{}", stamp(), ext(data))),
+        "queryExport" => Some(format!("result-{}.{}", cmd::export::stamp(), ext(data))),
         "exportDatabase" => {
             let database = data["database"].as_str().unwrap_or("database").to_owned();
-            Some(format!("{database}-{}.{}", stamp(), if tool.as_ref().is_some_and(|t| t.family == "postgres") { "dump" } else { "sql" }))
+            Some(format!(
+                "{database}-{}.{}",
+                cmd::export::stamp(),
+                if tool.as_ref().is_some_and(|t| t.family == "postgres") { "dump" } else { "sql" }
+            ))
         }
         _ => None,
     };
@@ -453,24 +456,6 @@ fn dialog(s: &mut Session, done: Json) -> Result<Outcome, EngineError> {
         }
     }
     Ok(Outcome::Done(done))
-}
-
-/// `2026-12-05-1430`, now in UTC.
-fn stamp() -> String {
-    let secs = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
-    let days = i64::try_from(secs / 86_400).unwrap_or(0);
-    let minutes = secs % 86_400 / 60;
-    // Howard Hinnant's days-to-civil.
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = yoe + era * 400 + i64::from(month <= 2);
-    format!("{year:04}-{month:02}-{day:02}-{:02}{:02}", minutes / 60, minutes % 60)
 }
 
 // ---- what a fake knows about where it runs -------------------------------------------------------
