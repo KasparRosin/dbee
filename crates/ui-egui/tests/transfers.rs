@@ -1521,6 +1521,41 @@ fn a_failed_database_import_says_nothing_was_changed() {
     assert_eq!(ui.value("notice"), json!("Role app_owner doesn't exist here: turn off Keep owners and grants. Nothing was changed."));
 }
 
+#[test]
+fn a_database_import_shows_its_share_and_target_then_stops() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = on_orders(db);
+    ui.execute("test.fakeTransfer", json!({ "ms": 60000, "stopMs": 1500 }));
+    import_dialog(&mut ui, "shop.sql");
+    ui.click("dialog-into-replace");
+    ui.frame();
+    ui.click("dialog-ok");
+    ui.until("IMPORTING in the footer", |ui| ui.tag("status-transfer").is_some() && ui.tag("status-cancel").is_some());
+    let share = ui.value("status-transfer-share");
+    assert!(share.as_str().is_some_and(|s| s.ends_with('%')), "a share from the start: {share}");
+    let said = ui.value("status-transfer");
+    assert!(said.as_str().is_some_and(|s| s.starts_with("Importing shop.sql into dbee: ")), "the file and the database it goes into: {said}");
+    ui.click("status-cancel");
+    ui.until("STOPPING", |ui| ui.tag("status-stopping").is_some());
+    ui.until("the transfer gone", |ui| ui.tag("status-transfer").is_none());
+    ui.frame();
+    assert!(ui.tag("notice").is_none(), "a cancel says nothing");
+}
+
+#[test]
+fn a_new_postgres_database_offers_open() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = on_orders(db);
+    ui.execute("test.fakeTransfer", json!({ "ms": 300 }));
+    import_dialog(&mut ui, "shop.dump");
+    ui.click("dialog-into-new");
+    ui.frame();
+    ui.click("dialog-ok");
+    ui.until("the notice", |ui| ui.tag("notice").is_some());
+    assert_eq!(ui.value("notice"), json!("Imported into the new database dbee_2026_12_01."));
+    assert_eq!(ui.value("notice-action"), json!("Open"), "OPEN switches the connection to it");
+}
+
 /// At 640 × 420 a missing `pg_restore` stops the import, so it comes first in the body, in view.
 #[test]
 fn a_missing_restore_tool_comes_first_in_the_small_window() {

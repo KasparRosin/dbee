@@ -961,7 +961,17 @@ impl DbeeApp {
             && let Some(notice) =
                 crate::transfers::ended(command, &params, &result, &self.database_name(&params), self.session.state().last_transfer.as_ref())
         {
-            if let Some(notice) = notice {
+            if let Some(mut notice) = notice {
+                // A new PostgreSQL database opens in this window: the same connection, its
+                // database changed.
+                let postgres = self.session.state().connection(Which::Active).is_some_and(|c| c.config.kind == dbee_config::DbKind::Postgres);
+                let new_database = postgres && command == "database.import" && params["into"] == "new";
+                if new_database
+                    && let Ok(done) = &result
+                    && let Some(made) = done["database"].as_str()
+                {
+                    notice = notice.action("Open", "connection.openDatabase", json!({ "database": made }));
+                }
                 self.post(notice);
             }
             return;
