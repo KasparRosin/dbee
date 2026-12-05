@@ -834,6 +834,62 @@ fn export_tables_progress_and_cancel() {
     until_statement_gone(&t, &view);
 }
 
+/// Several tables on `mysql80` into a folder the export makes, held on its second table until
+/// `end` stops it: the job's error, then nothing is left, the folder neither.
+fn unfinished_into_a_new_folder(end: impl FnOnce(&mut Session)) -> String {
+    let t = mysql80();
+    let (_view_guard, view, key) = held_view(&t);
+    let a = unique("export_a");
+    let _a = scratch_table(&t, &a, "CREATE TABLE {t} (id INT PRIMARY KEY)");
+    q(&t, &format!("INSERT INTO scratch.{a} VALUES (1), (2)"));
+    let mut s = connected(&t);
+    let outer = Folder::new();
+    let folder = outer.0.join("made");
+    let hold = t.hold_lock(&key).unwrap();
+    let job = started(s.execute("schema.exportTables", json!({ "schema": "scratch", "tables": [a, view], "folder": folder })));
+    transfer_until(&mut s, "5,002 rows written", |t| t["rows"] == HELD_ROWS + 2);
+    end(&mut s);
+    let code = match s.wait(job, T) {
+        Ok(v) => format!("answered {v}"),
+        Err(e) => e.code().to_owned(),
+    };
+    // A job whose connection closed may end after its answer was dropped: give it the time a
+    // stop takes.
+    let deadline = Instant::now() + T;
+    while folder.exists() && Instant::now() < deadline {
+        s.pump();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        !folder.exists(),
+        "the folder it made is gone: {:?}",
+        std::fs::read_dir(&folder).map(|d| d.flatten().map(|e| e.file_name()).collect::<Vec<_>>())
+    );
+    assert_eq!(outer.names(), Vec::<String>::new());
+    drop(hold);
+    until_statement_gone(&t, &view);
+    code
+}
+
+/// CANCEL while a several-table export runs into a folder it made.
+#[test]
+fn an_unfinished_export_removes_the_empty_folder_it_made_on_cancel() {
+    dbee_testkit::require_testdb!();
+    let code = unfinished_into_a_new_folder(|s| {
+        run(s, "export.cancel", json!({}));
+    });
+    assert_eq!(code, "cancelled");
+}
+
+/// A disconnect that stops a several-table export running into a folder it made.
+#[test]
+fn an_unfinished_export_removes_the_empty_folder_it_made_on_close() {
+    dbee_testkit::require_testdb!();
+    unfinished_into_a_new_folder(|s| {
+        run(s, "connection.close", json!({ "force": true }));
+    });
+}
+
 /// Through the test sshd on `pgnew` and `mariadbnew`: a filtered tab and several tables.
 #[test]
 fn table_export_through_the_sshd_per_family() {

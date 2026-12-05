@@ -476,26 +476,17 @@ fn export_tables(s: &mut Session, params: &Json) -> Result<Outcome, EngineError>
     // The folder, made when it is not there (the dialog suggests a new one); removed again when
     // the export does not end well.
     let made = match std::fs::symlink_metadata(&folder) {
-        Ok(m) if m.is_dir() => false,
+        Ok(m) if m.is_dir() => MadeFolder(None),
         Ok(_) => return Err(file_failed(&folder, "it is not a folder")),
         Err(_) => {
             std::fs::create_dir(&folder).map_err(|e| file_failed(&folder, e.to_string()))?;
-            true
+            MadeFolder(Some(folder.clone()))
         }
     };
     // The first file now, so a folder that cannot be written is refused before the job.
     let first = match work.first() {
-        Some(w) => part_file(s, &w.path, force),
-        None => Err(bad("`tables` must hold at least one table name")),
-    };
-    let first = match first {
-        Ok(part) => part,
-        Err(e) => {
-            if made {
-                let _ = std::fs::remove_dir(&folder);
-            }
-            return Err(e);
-        }
+        Some(w) => part_file(s, &w.path, force)?,
+        None => return Err(bad("`tables` must hold at least one table name")),
     };
     let stop = Arc::new(Stop::default());
     let progress = Arc::new(Progress::new(None, None, Some(u64::try_from(work.len()).unwrap_or(u64::MAX))));
@@ -518,8 +509,8 @@ struct OneTable {
 /// A `schema.exportTables` job's plan.
 struct SeveralTables {
     folder: PathBuf,
-    /// The export made the folder.
-    made: bool,
+    /// The folder, when the export made it: removed unless the export finishes.
+    made: MadeFolder,
     force: bool,
     /// The files that were there when it started (replaced only with `force`).
     there: Vec<PathBuf>,
@@ -529,8 +520,8 @@ struct SeveralTables {
 
 /// Several tables into one folder on one side connection, one after another, all or nothing:
 /// each file is written and closed as a part file, and only when every table is written do they
-/// all move into place. A failure or a cancel leaves no file of the export's, and removes the
-/// folder it made. `first` is the first table's part file, made before the job.
+/// all move into place. A failure or a cancel leaves no file of the export's, and the folder it
+/// made goes ([`MadeFolder`]). `first` is the first table's part file, made before the job.
 async fn export_several(
     open: impl Future<Output = Result<Arc<dyn dbee_driver::Connection>, crate::transfers::side::SideError>> + Send,
     job: SeveralTables,
@@ -539,24 +530,10 @@ async fn export_several(
     progress: Arc<Progress>,
 ) -> Result<Json, EngineError> {
     let SeveralTables { folder, made, force, there, allowed, tables } = job;
-    let remove_folder = |made: bool| {
-        if made {
-            // Only when empty: nothing else of the user's goes.
-            let _ = std::fs::remove_dir(&folder);
-        }
-    };
-    let written = write_several(open, &tables, first, force, allowed.as_deref(), &stop, &progress).await;
-    let parts = match written {
-        Ok(parts) => parts,
-        Err(e) => {
-            remove_folder(made);
-            return Err(e);
-        }
-    };
+    let parts = write_several(open, &tables, first, force, allowed.as_deref(), &stop, &progress).await?;
     // A stop that came while the last table was written places nothing.
     if stop.is_set() {
         drop(parts);
-        remove_folder(made);
         return Err(cancelled());
     }
     // Every file this export replaces is kept aside first, so that a failure while the files move
@@ -568,7 +545,6 @@ async fn export_several(
                 && let Err(e) = asides.keep(&t.path)
             {
                 asides.restore();
-                remove_folder(made);
                 return Err(file_failed(&t.path, e.to_string()));
             }
         }
@@ -607,11 +583,41 @@ async fn export_several(
             }
         }
         asides.restore();
-        remove_folder(made);
         return Err(e);
     }
     asides.drop_all();
+    made.keep();
     Ok(json!({ "folder": folder, "files": files, "rows": rows, "bytes": bytes }))
+}
+
+/// The folder a several-table export made, removed when the export does not finish, however it
+/// ends: a failure, a cancel, a stop when its connection closes, or its job dropped unfinished when
+/// dbee quits. The export's own part files in it go first (a writer thread may still hold one);
+/// a folder that holds anything else stays.
+struct MadeFolder(Option<PathBuf>);
+
+impl MadeFolder {
+    /// The export finished: the folder stays.
+    fn keep(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for MadeFolder {
+    fn drop(&mut self) {
+        let Some(folder) = self.0.take() else { return };
+        let ours = format!(".dbee-{}-", std::process::id());
+        if let Ok(entries) = std::fs::read_dir(&folder) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                if name.starts_with(&ours) && name.ends_with(dbee_driver::files::PART_SUFFIX) {
+                    let _ = std::fs::remove_file(entry.path());
+                }
+            }
+        }
+        let _ = std::fs::remove_dir(&folder);
+    }
 }
 
 /// The files an export replaces, each kept under another name in its folder until the export is
@@ -1320,7 +1326,7 @@ fn cancel(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
 
     use dbee_core::{Catalog, RelKind, SchemaInfo, TableInfo};
 
@@ -1499,5 +1505,69 @@ mod tests {
         }
         assert_eq!(name(&table_file(folder, "console", "t", "csv").unwrap()), "console.t.csv");
         assert_eq!(name(&table_file(folder, "s", "con", "csv").unwrap()), "s.con.csv", "only the name's start matters");
+    }
+
+    /// A several-table export into a folder it made, of one table, whose side connection `open`
+    /// gives: the folder and the job.
+    fn several_into_a_new_folder(name: &str) -> (PathBuf, SeveralTables, PartFile) {
+        let folder = std::env::temp_dir().join(dbee_testkit::unique(name));
+        std::fs::create_dir(&folder).unwrap();
+        let path = folder.join("s.t.csv");
+        let first = PartFile::create(&path, false, None).unwrap();
+        let table = OneTable {
+            table: TableRef { schema: "s".into(), name: "t".into() },
+            path,
+            sql: "select 1".into(),
+            format: Format::Csv(CsvOptions::default()),
+        };
+        let job = SeveralTables {
+            folder: folder.clone(),
+            made: MadeFolder(Some(folder.clone())),
+            force: false,
+            there: Vec::new(),
+            allowed: None,
+            tables: vec![table],
+        };
+        (folder, job, first)
+    }
+
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap()
+    }
+
+    /// The side connection cannot open: the export fails, and the folder it made goes with its
+    /// first part file.
+    #[test]
+    fn an_unfinished_export_removes_the_empty_folder_it_made_on_failure() {
+        let (folder, job, first) = several_into_a_new_folder("export_made_fail");
+        let open = async { Err(crate::transfers::side::SideError::Failed(DbError::Other("no login".into()))) };
+        let stop = Arc::new(Stop::default());
+        let progress = Arc::new(Progress::new(None, None, Some(1)));
+        let e = runtime().block_on(export_several(open, job, first, stop, progress)).unwrap_err();
+        assert!(e.to_string().contains("no login"), "{e}");
+        assert!(!folder.exists(), "left: {:?}", std::fs::read_dir(&folder).map(|d| d.flatten().map(|e| e.file_name()).collect::<Vec<_>>()));
+    }
+
+    /// dbee quits while the export runs: its job is dropped unfinished, and the folder it made
+    /// goes with its part file.
+    #[test]
+    fn an_unfinished_export_removes_the_empty_folder_it_made_on_quit() {
+        let (folder, job, first) = several_into_a_new_folder("export_made_quit");
+        let open = std::future::pending();
+        let stop = Arc::new(Stop::default());
+        let progress = Arc::new(Progress::new(None, None, Some(1)));
+        let run = export_several(open, job, first, stop, progress);
+        let ended = runtime().block_on(async { tokio::time::timeout(Duration::from_millis(50), run).await });
+        assert!(ended.is_err(), "still waiting for its connection when dropped");
+        assert!(!folder.exists(), "left: {:?}", std::fs::read_dir(&folder).map(|d| d.flatten().map(|e| e.file_name()).collect::<Vec<_>>()));
+    }
+
+    /// Dropped before it ever ran (dbee quits right after the start): the same.
+    #[test]
+    fn an_export_dropped_before_it_ran_removes_the_folder_it_made() {
+        let (folder, job, first) = several_into_a_new_folder("export_made_unrun");
+        let open = std::future::pending();
+        drop(export_several(open, job, first, Arc::new(Stop::default()), Arc::new(Progress::new(None, None, Some(1)))));
+        assert!(!folder.exists());
     }
 }
