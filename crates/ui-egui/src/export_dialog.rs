@@ -144,6 +144,8 @@ pub(crate) struct ExportForm {
     /// The engine said some of the files in FOLDER are there (`overwriteFiles`): the next EXPORT
     /// replaces them.
     replace: bool,
+    /// Frames drawn since it opened, up to 2: the first frames put the keyboard on FORMAT.
+    opening: u8,
 }
 
 /// What the dialog asked for this frame.
@@ -182,6 +184,7 @@ impl ExportForm {
             sql_table: String::new(),
             file: FileField::default(),
             replace: false,
+            opening: 0,
         }
     }
 
@@ -507,8 +510,6 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut ExportForm, pickers: &mut pic
     if form.file.picked(pickers) {
         form.typed_file();
     }
-    // An open list takes Enter: it never presses EXPORT.
-    let listing = egui::Popup::is_any_open(ctx);
     let short = ctx.content_rect().height() < SHORT_WINDOW;
     let there = form.file.there();
     let mut choose = false;
@@ -519,24 +520,21 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut ExportForm, pickers: &mut pic
         .text(text.clone())
         .body(|ui, buttons| {
             ui.spacing_mut().item_spacing.y = 0.0;
-            // In a short window one file's FILE comes first, under the text line: a cut result's
-            // text takes two lines there and would push it under the body's edge.
-            let file_first = short && !form.several();
-            if file_first {
+            // In a short window FILE (FOLDER) comes first, under the text line: a cut result's
+            // text takes two lines there, and several tables' list, and either would push it
+            // under the body's edge.
+            if short {
                 let row = file_part(ui, form, short, there, tags);
                 (entered, choose) = (row.entered, row.choose);
                 ui.add_space(DIALOG_BODY_GAP);
                 format_part(ui, form, short, tags);
                 differs_line(ui, &form.differs, tags);
+                tables_part(ui, form, short, tags);
             } else {
                 differs(ui, &form.differs, tags);
                 format_part(ui, form, short, tags);
                 ui.add_space(DIALOG_BODY_GAP);
-                if let Target::Tables { names, ticked, .. } = &mut form.target {
-                    let items: Vec<ListItem<'_>> = names.iter().map(|n| ListItem { schema: None, name: n }).collect();
-                    let rows = if short { CHECK_LIST_SHORT_ROWS } else { CHECK_LIST_ROWS };
-                    let list = CheckList::new("export-tables", "Tables", &items, ticked).rows(rows).show(ui);
-                    check_list::tag(tags, "dialog-tables", &items, ticked, &list);
+                if tables_part(ui, form, short, tags) {
                     ui.add_space(DIALOG_BODY_GAP);
                 }
                 let row = file_part(ui, form, short, there, tags);
@@ -549,6 +547,7 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut ExportForm, pickers: &mut pic
                 };
         })
         .buttons([Button::primary("Export", "dialog-ok"), Button::outline("Cancel", "dialog-cancel")])
+        .enter_presses_main()
         .show(ctx);
     if let Some(r) = &shown.text {
         tags.tag_value_as("dialog-text", r, text.to_string(), true);
@@ -559,9 +558,7 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut ExportForm, pickers: &mut pic
         tags.tag_value_as(button.tag, &r, button.label, button.enabled);
     }
     let live = shown.buttons.first().is_some_and(|(b, _)| b.enabled);
-    // Enter from anywhere but a focused button (which Enter presses itself): FILE's own Enter, or
-    // none focused.
-    let enter = entered || (!listing && ctx.memory(|m| m.focused().is_none()) && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Enter)));
+    let enter = entered || shown.entered;
     if choose {
         let ask = form.ask();
         form.file.choose(pickers, ask, ctx);
@@ -574,12 +571,33 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut ExportForm, pickers: &mut pic
     }
 }
 
+/// Several tables' TABLES list; `false` (nothing drawn) for one file.
+fn tables_part(ui: &mut Ui, form: &mut ExportForm, short: bool, tags: &mut Tags) -> bool {
+    let Target::Tables { names, ticked, .. } = &mut form.target else { return false };
+    if short {
+        ui.add_space(DIALOG_BODY_GAP);
+    }
+    let items: Vec<ListItem<'_>> = names.iter().map(|n| ListItem { schema: None, name: n }).collect();
+    let rows = if short { CHECK_LIST_SHORT_ROWS } else { CHECK_LIST_ROWS };
+    let list = CheckList::new("export-tables", "Tables", &items, ticked).rows(rows).show(ui);
+    check_list::tag(tags, "dialog-tables", &items, ticked, &list);
+    true
+}
+
 /// FORMAT and the format's options.
 fn format_part(ui: &mut Ui, form: &mut ExportForm, short: bool, tags: &mut Tags) {
     label(ui, "Format", |_| {});
     let mut format = form.format;
     let seg = Segmented::caps(&mut format, &FORMATS).show(ui);
     tags.tag_value("dialog-format", &seg.row, form.format.id());
+    // The keyboard starts on the chosen format; asked again in the frame after the one that
+    // opened the dialog, whose click may take it away.
+    if form.opening < 2 {
+        form.opening += 1;
+        if let Some(r) = FORMATS.iter().position(|(f, _)| *f == form.format).and_then(|i| seg.segments.get(i)) {
+            r.request_focus();
+        }
+    }
     for ((f, _), r) in FORMATS.iter().zip(&seg.segments) {
         tags.tag(&format!("dialog-format-{}", f.id()), r);
     }

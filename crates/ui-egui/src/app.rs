@@ -286,7 +286,7 @@ pub(crate) struct View {
     pub quick_refocus: Option<(egui::Id, (Screen, Option<String>))>,
     /// The dialog on screen ([`crate::dialogs`]).
     pub dialog: Option<Dialog>,
-    /// Notices, oldest first; the first [`MAX_TOASTS`] show.
+    /// Notices, oldest first; the newest [`MAX_TOASTS`] show ([`DbeeApp::post`]).
     pub notices: VecDeque<Notice>,
     /// The window's file picker and the answer it gave this frame ([`crate::picker`]).
     pub pick: crate::picker::Pickers,
@@ -304,8 +304,8 @@ pub(crate) struct View {
     /// A close the user let stop a transfer (STOP EXPORT): it runs again once the transfer has
     /// ended ([`crate::dialogs::AfterStop`]).
     pub after_stop: Option<crate::dialogs::AfterStop>,
-    /// The next table export dialog was asked for from the tree: it exports the whole table, not
-    /// what a tab of it shows.
+    /// The table export dialog asked for in this frame was asked for from the tree: it exports
+    /// the whole table, not what a tab of it shows. Cleared at the end of every frame.
     pub export_from_tree: bool,
     /// Why Export Database…'s search for the tool could not run, while its dialog shows.
     pub tool_search_failed: Option<String>,
@@ -401,7 +401,6 @@ impl Notice {
 
     /// With one more warning (a result's `{code, object?, message}`): `message` as a line under
     /// the text, `object` in it marked as a name.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the import screens will post these"))]
     pub(crate) fn warning(mut self, code: impl Into<String>, object: Option<&str>, message: &str) -> Notice {
         self.warnings.push(NoticeWarning { code: code.into(), words: warning_words(object, message) });
         self
@@ -720,7 +719,11 @@ impl DbeeApp {
     }
 
     /// Shows `notice` (with its action and its hold), unless the same text is waiting or showing
-    /// already (a button clicked twice): once is enough.
+    /// already (a button clicked twice): once is enough. The newest [`MAX_TOASTS`] notices show,
+    /// so a new one never waits behind older ones and the toast on screen names the latest
+    /// outcome: a timed notice it pushes out of view is dropped (it would have said something
+    /// already past), and one that stays until closed (a failure, warnings) waits and shows again
+    /// once there is room.
     pub(crate) fn post(&mut self, notice: Notice) {
         if self.view.notices.iter().any(|n| n.text == notice.text) {
             return;
@@ -729,6 +732,12 @@ impl DbeeApp {
             self.view.notices.pop_front();
         }
         self.view.notices.push_back(notice);
+        let hidden = self.view.notices.len().saturating_sub(MAX_TOASTS);
+        let mut at = 0;
+        self.view.notices.retain(|n| {
+            at += 1;
+            at > hidden || n.secs().is_none()
+        });
     }
 
     /// [`DbeeApp::notice`], except that the same text waiting or showing already starts its time
@@ -1120,6 +1129,10 @@ impl DbeeApp {
                 dbee_engine::UiRequest::Notice(text) => self.notice(Kind::Error, text),
             }
         }
+        // The tree's Export… answers in the frame it was chosen in (`table.export` with `dialog`
+        // asks for its dialog at once, or is refused): either way its mark is spent, so a later
+        // export from a tab is not taken for the tree's.
+        self.view.export_from_tree = false;
         self.hand_over_copies(&ctx);
         if self.session.busy() {
             ctx.request_repaint_after(BUSY_REPAINT);
@@ -1168,7 +1181,7 @@ impl DbeeApp {
         self.notices(ui);
     }
 
-    /// The oldest [`MAX_TOASTS`] notices as toasts, bottom right (above the workspace's status bar
+    /// The newest [`MAX_TOASTS`] notices as toasts, bottom right (above the workspace's status bar
     /// and a table tab's paging bar), the oldest lowest, each for its own time from when it first
     /// showed ([`Notice::secs`]; the clock stands still while the pointer is on it) or until its
     /// close is clicked. A click on its action closes it and runs the action's command once.
@@ -1196,15 +1209,15 @@ impl DbeeApp {
             (Screen::Connections, _) => theme::size::SLIM_BAR_H,
         };
         let mut soonest = f64::INFINITY;
-        for notice in self.view.notices.iter_mut().take(MAX_TOASTS) {
+        let waiting = self.view.notices.len().saturating_sub(MAX_TOASTS);
+        for notice in self.view.notices.iter_mut().skip(waiting) {
             if let Some(secs) = notice.secs() {
                 soonest = soonest.min(*notice.until.get_or_insert(now + secs));
             }
         }
-        let lines: Vec<Vec<Words>> =
-            self.view.notices.iter().take(MAX_TOASTS).map(|n| n.warnings.iter().map(|w| w.words.clone()).collect()).collect();
+        let lines: Vec<Vec<Words>> = self.view.notices.iter().skip(waiting).map(|n| n.warnings.iter().map(|w| w.words.clone()).collect()).collect();
         let mut toasts = Vec::with_capacity(MAX_TOASTS);
-        for (notice, lines) in self.view.notices.iter().zip(&lines) {
+        for (notice, lines) in self.view.notices.iter().skip(waiting).zip(&lines) {
             let toast = Toast::new(notice.kind, notice.text.clone()).warnings(lines, notice.details.as_ref().map(|d| d.label.as_str()));
             toasts.push(match &notice.action {
                 Some(a) => toast.action(&a.label),
@@ -1216,7 +1229,8 @@ impl DbeeApp {
         }
         let shown = toast::show(&ctx, &toasts, lift);
         drop(toasts);
-        for (i, ([tag, close_tag, action_tag, warnings_tag, details_tag], notice)) in TOAST_TAGS.iter().zip(self.view.notices.iter_mut()).enumerate()
+        for (i, ([tag, close_tag, action_tag, warnings_tag, details_tag], notice)) in
+            TOAST_TAGS.iter().zip(self.view.notices.iter_mut().skip(waiting)).enumerate()
         {
             let (Some(r), Some(close)) = (shown.toasts.get(i), shown.closes.get(i)) else { break };
             self.tags.tag_value(tag, r, notice.text.to_string());
@@ -1237,19 +1251,19 @@ impl DbeeApp {
         }
         match shown.act {
             Some((i, Act::Close)) => {
-                self.view.notices.remove(i);
+                self.view.notices.remove(waiting + i);
                 ctx.request_repaint();
                 return;
             }
             Some((i, Act::Details)) => {
-                if let Some(NoticeAction { command, params, .. }) = self.view.notices.get(i).and_then(|n| n.details.clone()) {
+                if let Some(NoticeAction { command, params, .. }) = self.view.notices.get(waiting + i).and_then(|n| n.details.clone()) {
                     self.run_from_ui(command, params);
                 }
                 ctx.request_repaint();
                 return;
             }
             Some((i, Act::Action)) => {
-                if let Some(NoticeAction { command, params, .. }) = self.view.notices.remove(i).and_then(|n| n.action) {
+                if let Some(NoticeAction { command, params, .. }) = self.view.notices.remove(waiting + i).and_then(|n| n.action) {
                     self.run_from_ui(command, params);
                 }
                 ctx.request_repaint();
@@ -1300,6 +1314,18 @@ mod tests {
 
     /// A quit that waits (here on a dialog, as after QUIT ANYWAY) asks for another frame: the
     /// window draws one only on input or when asked, and the quit goes on only in a frame.
+    /// The tree's Export… marks the next export dialog as the whole table's; a refusal (no dialog)
+    /// clears the mark, so a later export from a tab still exports what the tab shows.
+    #[test]
+    fn a_refused_tree_export_leaves_no_mark_for_the_next_export() {
+        let (mut h, _tx, _home) = window();
+        h.state_mut().view.export_from_tree = true;
+        h.state_mut().start("table.export", json!({ "schema": "shop", "table": "orders", "dialog": true }), Origin::Menu);
+        frame(&mut h);
+        assert!(h.state().view.dialog.is_none(), "refused: not connected");
+        assert!(!h.state().view.export_from_tree, "the mark goes with the refusal");
+    }
+
     #[test]
     fn a_waiting_quit_asks_for_the_next_frame() {
         let home = temp_home(None, None);
@@ -1736,28 +1762,33 @@ mod tests {
     }
 
     #[test]
-    fn a_fourth_toast_waits_until_one_goes() {
-        // The first a second before the others: it goes first, and the fourth takes its place.
+    fn a_newer_toast_never_waits_behind_older_ones() {
+        // The newest three show. A timed one pushed out is gone (its moment has passed); one that
+        // stays until closed waits and comes back once there is room.
         let (mut h, _tx, _home) = window();
+        h.state_mut().post(Notice::new(Kind::Error, "failed").stays());
         h.state_mut().notice(Kind::Success, "one");
         until_shown(&mut h);
-        let until = h.state().view.notices.front().and_then(|n| n.until).unwrap_or_else(|| panic!("the first showed"));
-        h.input_mut().time = Some(until - 3.0);
-        for text in ["two", "three", "four"] {
+        for text in ["two", "three"] {
             h.state_mut().notice(Kind::Success, text);
         }
         for _ in 0..3 {
             frame(&mut h);
         }
-        assert_eq!(toasts_shown(&h), ["one", "two", "three"], "three at most");
-        assert_eq!(h.state().view.notices.get(3).map(|n| n.until), Some(None), "the fourth's clock has not started");
-        h.input_mut().time = Some(until);
+        assert_eq!(toasts_shown(&h), ["one", "two", "three"], "the newest three, the failure waiting");
+        h.state_mut().notice(Kind::Success, "four");
         for _ in 0..3 {
             frame(&mut h);
         }
-        assert_eq!(toasts_shown(&h), ["two", "three", "four"], "the first gone, the fourth shows");
-        let fourth = h.state().view.notices.get(2).and_then(|n| n.until).unwrap_or_else(|| panic!("the fourth showed"));
-        assert!(fourth >= until + 4.0, "its own four seconds from when it showed: {fourth} after {until}");
+        assert_eq!(toasts_shown(&h), ["two", "three", "four"], "the newest shows at once");
+        let texts: Vec<String> = h.state().view.notices.iter().map(|n| n.text.to_string()).collect();
+        assert_eq!(texts, ["failed", "two", "three", "four"], "the timed one pushed out is gone, the failure kept");
+        let now = h.ctx.input(|i| i.time);
+        h.input_mut().time = Some(now + 60.0);
+        for _ in 0..3 {
+            frame(&mut h);
+        }
+        assert_eq!(toasts_shown(&h), ["failed"], "the failure back once the others have gone");
     }
 
     #[test]

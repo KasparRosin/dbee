@@ -349,7 +349,7 @@ pub(crate) fn tilde_at(path: &str, home: Option<&std::path::Path>) -> String {
 }
 
 /// `text` with each path in the home directory written with `~`.
-fn tilde_in(text: &str) -> String {
+pub(crate) fn tilde_in(text: &str) -> String {
     match dbee_config::home_dir().and_then(|h| h.to_str().map(str::to_string)).filter(|h| !h.is_empty()) {
         Some(home) => text.replace(&format!("{home}/"), "~/").replace(&format!("{home}\\"), "~\\"),
         None => text.to_string(),

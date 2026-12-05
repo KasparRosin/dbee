@@ -83,6 +83,8 @@ pub struct Shown {
     pub text: Option<Response>,
     /// Each button as drawn (on or off as the body left it), in the order given.
     pub buttons: Vec<(Button, Response)>,
+    /// Enter was pressed for the main button ([`Dialog::enter_presses_main`]).
+    pub entered: bool,
 }
 
 type Body<'a> = Box<dyn FnOnce(&mut Ui, &mut [Button]) + 'a>;
@@ -95,11 +97,20 @@ pub struct Dialog<'a> {
     body: Option<Body<'a>>,
     buttons: Vec<Button>,
     wide: bool,
+    enter: bool,
 }
 
 impl<'a> Dialog<'a> {
     pub fn new(id: Id, title: &'a str) -> Dialog<'a> {
-        Dialog { id, title, text: None, body: None, buttons: Vec::new(), wide: false }
+        Dialog { id, title, text: None, body: None, buttons: Vec::new(), wide: false, enter: false }
+    }
+
+    /// Enter presses the main button from anywhere in the dialog but a focused button (which
+    /// takes Enter itself) or an open list (which picks with it): [`Shown::entered`]. The body
+    /// never sees that Enter, so a choice or a check box does not act on it.
+    pub fn enter_presses_main(mut self) -> Dialog<'a> {
+        self.enter = true;
+        self
     }
 
     /// Wide: [`DIALOG_WIDE_W`], or the window less [`DIALOG_MARGIN`] either side when that is
@@ -135,6 +146,11 @@ impl<'a> Dialog<'a> {
 
     /// Shows it over the scrim, centred near the top of the window.
     pub fn show(self, ctx: &Context) -> Shown {
+        // Taken before the body draws, so no field, choice, check box or row in it acts on it.
+        let entered = self.enter
+            && !egui::Popup::is_any_open(ctx)
+            && !super::button::button_has_focus(ctx)
+            && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
         let t = tokens(ctx);
         let window = ctx.content_rect();
         // A fixed top left corner: egui's first frame of it (its sizing pass) puts every widget
@@ -151,6 +167,7 @@ impl<'a> Dialog<'a> {
         let cancel = self.buttons.len().checked_sub(1);
         let modal = Modal::new(self.id).area(area).frame(frame(t)).backdrop_color(t.scrim).show(ctx, |ui| self.content(ui, width, most));
         let mut shown = modal.inner;
+        shown.entered = entered;
         // A click on the scrim (the modal's backdrop) does nothing.
         let escape = || ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
         if shown.pressed.is_none() && modal.is_top_modal && !modal.any_popup_open && escape() {
@@ -216,7 +233,7 @@ impl<'a> Dialog<'a> {
             ui.add_space(DIALOG_GAP);
             let drawn = row(ui, &buttons, width);
             let pressed = drawn.iter().position(Response::clicked);
-            Shown { pressed, text, buttons: buttons.into_iter().zip(drawn).collect() }
+            Shown { pressed, text, buttons: buttons.into_iter().zip(drawn).collect(), entered: false }
         })
         .inner
     }

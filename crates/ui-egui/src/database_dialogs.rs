@@ -18,7 +18,8 @@
 //! AGAIN, which searches again. The Flatpak build shows one line instead (the sandbox line), and
 //! a refusal known before the run its two lines. EXPORT is off with the reason on
 //! hover. A run that answers `toolMissing` or `toolRefused`, at once or later as the job's error,
-//! shows the same block in this dialog, reopened with the choices made (plan §7 correction 11).
+//! shows the same block in this dialog, reopened with the choices made: the export may look for
+//! its tool only once it runs, so these can come after the dialog has closed.
 //!
 //! The outcome is the export's notice ([`crate::transfers::ended`]).
 //!
@@ -37,7 +38,6 @@ use std::path::{Path, PathBuf};
 
 use dbee_config::DbKind;
 use dbee_engine::{EngineError, JobId, Json};
-use egui::Key;
 use serde_json::json;
 
 use crate::automation::Tags;
@@ -125,6 +125,8 @@ pub(crate) struct DatabaseForm {
     told: Option<Json>,
     /// The server, as the block names it: `PostgreSQL 18.7`.
     server: String,
+    /// Frames drawn since it opened, up to 2: the first frames put the keyboard on WHAT.
+    opening: u8,
 }
 
 /// What the dialog asked for this frame.
@@ -173,6 +175,7 @@ impl DatabaseForm {
             searched: false,
             told: None,
             server: server.to_owned(),
+            opening: 0,
         };
         form.name_file();
         form
@@ -408,7 +411,7 @@ fn tool_says(tool: &Tool, name: &str, server: &str) -> ToolSays {
         Tool::Failed(why) => ToolSays {
             line: Some((Words::from("dbee couldn't look for ").name(name).plain(format!(": {why}")), true)),
             off: Some(format!("dbee couldn't look for {name}.")),
-            ..blank("missing")
+            ..blank("failed")
         },
         Tool::Known(t) => {
             let needed = t["needs"]["tool"].as_str().filter(|n| !n.is_empty()).unwrap_or(name);
@@ -426,7 +429,7 @@ fn tool_says(tool: &Tool, name: &str, server: &str) -> ToolSays {
             if r.is_object() {
                 let (why, what) = (r["why"]["message"].as_str().unwrap_or_default(), r["whatToDo"]["message"].as_str().unwrap_or_default());
                 return ToolSays {
-                    value: json!({ "code": r["code"], "why": why, "whatToDo": what }),
+                    value: json!({ "code": r["why"]["code"], "why": why, "whatToDo": what }),
                     line: Some((Words::from(why), true)),
                     second: Some(what.to_owned()),
                     off: Some(why.to_owned()),
@@ -561,8 +564,6 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut DatabaseForm, tool: &Tool, pi
     if form.file.picked(pickers) {
         form.file.typed = true;
     }
-    // An open list takes Enter: it never presses EXPORT.
-    let listing = egui::Popup::is_any_open(ctx);
     let short = ctx.content_rect().height() < SHORT_WINDOW;
     let there = form.file.there();
     let says = tool_says(tool, form.tool_name(), &form.server);
@@ -592,6 +593,14 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut DatabaseForm, tool: &Tool, pi
             let mut what = form.what;
             let seg = Segmented::caps(&mut what, &WHAT).show(ui);
             tags.tag_value("dialog-what", &seg.row, form.what);
+            // The keyboard starts on the chosen WHAT; asked again in the frame after the one
+            // that opened the dialog, whose click may take it away.
+            if form.opening < 2 {
+                form.opening += 1;
+                if let Some(r) = WHAT.iter().position(|(w, _)| *w == form.what).and_then(|i| seg.segments.get(i)) {
+                    r.request_focus();
+                }
+            }
             for ((w, _), r) in WHAT.iter().zip(&seg.segments) {
                 let r = match *w {
                     "structure" => r.clone().hint(STRUCTURE_HOVER),
@@ -672,6 +681,7 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut DatabaseForm, tool: &Tool, pi
             buttons[0].enabled = !form.file.text.trim().is_empty() && (form.whole || form.ticked.contains(&true)) && says.off.is_none();
         })
         .buttons([Button::primary("Export", "dialog-ok"), Button::outline("Cancel", "dialog-cancel")])
+        .enter_presses_main()
         .show(ctx);
     if let Some(r) = &shown.text {
         tags.tag_value_as("dialog-text", r, text.to_string(), true);
@@ -685,7 +695,7 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut DatabaseForm, tool: &Tool, pi
         tags.tag_value_as(button.tag, &r, button.label, button.enabled);
     }
     let live = shown.buttons.first().is_some_and(|(b, _)| b.enabled);
-    let enter = entered || (!listing && ctx.memory(|m| m.focused().is_none()) && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Enter)));
+    let enter = entered || shown.entered;
     if choose {
         let ask = form.ask();
         form.file.choose(pickers, ask, ctx);
@@ -738,7 +748,7 @@ mod tests {
         form.file.text.strip_prefix("/tmp/x/").unwrap_or_default().replace(&format!("-{}", form.stamp), "")
     }
 
-    /// Flows-db §2.3: the file's name follows WHAT, SCOPE and FORMAT, never `.gz`.
+    /// The file's name follows WHAT, SCOPE and FORMAT, never `.gz`.
     #[test]
     fn the_file_is_named_for_what_is_chosen() {
         let mut form = DatabaseForm::new(&data(), Some(DbKind::Postgres), ("Shop live", "PostgreSQL 18.7"), "", None);
@@ -821,6 +831,16 @@ mod tests {
             distro_gives: distro_gives.map(str::to_owned),
             conflicts: conflicts.map(str::to_owned),
         })
+    }
+
+    /// A search that failed is tagged `failed`, not `missing`: no tool was found missing, the
+    /// search itself could not run.
+    #[test]
+    fn a_failed_tool_search_is_tagged_failed() {
+        let says = tool_says(&Tool::Failed("the PATH could not be read".into()), "pg_dump", "PostgreSQL 18.7");
+        assert_eq!(says.state, "failed");
+        assert_eq!(says.value["state"], "failed");
+        assert_eq!(says.off.as_deref(), Some("dbee couldn't look for pg_dump."), "EXPORT off, saying why");
     }
 
     /// Case A on Postgres: what is needed and for which server, what was found and why it does not
@@ -915,7 +935,6 @@ mod tests {
     #[test]
     fn the_sandbox_and_a_refusal_stand_in_the_tool_lines_place() {
         let refusal = Refusal {
-            code: "sandboxed".into(),
             why: EngineWords::new("sandboxed", "This build of dbee runs in a sandbox, where it cannot run pg_dump."),
             what_to_do: EngineWords::new("useAnotherBuild", "Use another build."),
         };
@@ -936,7 +955,6 @@ mod tests {
         let refused = ToolState {
             sandboxed: false,
             refusal: Some(Refusal {
-                code: "verifyFullWithoutCa".into(),
                 why: EngineWords::new("verifyFullWithoutCa", "pg_dump 15.4 can't check the server's certificate without a CA file."),
                 what_to_do: EngineWords::new("setCaFile", "Set a CA file in the connection."),
             }),
@@ -950,6 +968,17 @@ mod tests {
         );
         assert_eq!(says.second.as_deref(), Some("Set a CA file in the connection."));
         assert_eq!(says.off.as_deref(), Some("pg_dump 15.4 can't check the server's certificate without a CA file."));
+    }
+
+    /// A refusal's case is its words' code: a refusal with no `code` of its own is tagged by
+    /// `why.code`.
+    #[test]
+    fn a_refusal_is_tagged_by_its_words_code() {
+        let t =
+            json!({ "refusal": { "why": { "code": "verifyFullWithoutCa", "message": "w" }, "whatToDo": { "code": "setCaFile", "message": "d" } } });
+        let says = tool_says(&Tool::Known(t), "pg_dump", "");
+        assert_eq!(says.state, "refused");
+        assert_eq!(says.value["code"], "verifyFullWithoutCa");
     }
 
     /// What the export answers about the tool shows in the dialog until LOOK AGAIN: `toolMissing`'s

@@ -68,7 +68,7 @@ pub const CHECKBOX_MIXED_LINE: f32 = 1.5;
 /// small window.
 pub const CHECK_LIST_ROW_H: f32 = ROW_H;
 pub const CHECK_LIST_ROWS: usize = 6;
-pub const CHECK_LIST_SHORT_ROWS: usize = 3;
+pub const CHECK_LIST_SHORT_ROWS: usize = 4;
 /// A log box (`log box`): this many lines show (or this many when short of room), its text this
 /// far inside its 1 px edge, across and down.
 pub const LOG_BOX_ROWS: usize = 12;
