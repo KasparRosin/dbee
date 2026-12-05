@@ -15,7 +15,9 @@
 //! right one (the distribution's package with COPY; the vendor's when the distribution's is too
 //! old; the package it replaces; a plain sentence on a system dbee does not know), and LOOK
 //! AGAIN, which searches again. The Flatpak build shows one line instead (the sandbox line), and
-//! a refusal known before the run its two lines. EXPORT is off with the reason on
+//! a refusal known before the run its two lines. CHOOSE TOOL… beside LOOK AGAIN asks for the folder
+//! the tool is in and sends it to `database.setTool`; a picked tool's line has CHANGE (the same
+//! picker) and SEARCH AGAIN (the pick forgotten); a refused pick is said first. EXPORT is off with the reason on
 //! hover. A run that answers `toolMissing` or `toolRefused`, at once or later as the job's error,
 //! shows the same block in this dialog, reopened with the choices made: the export may look for
 //! its tool only once it runs, so these can come after the dialog has closed.
@@ -31,7 +33,9 @@
 //! `found`, `picked`, `missing`, `sandboxed`, `refused`), `dialog-needs-tool17`, `dialog-refused`
 //! (value `{code, why, whatToDo}`), the block's `dialog-tool-found` (value: the `Found:` lines),
 //! `dialog-install` (value: the line), `dialog-install-note` (value: the repository and conflict
-//! lines), `dialog-copy-install`, `dialog-look-again`, `dialog-sandboxed` (value: the line),
+//! lines), `dialog-copy-install`, `dialog-look-again`, `dialog-choose-tool`, `dialog-tool-change` and
+//! `dialog-tool-search-again` (a picked tool), `dialog-tool-pick-refused` (value: why `database.setTool`
+//! refused the pick), `dialog-sandboxed` (value: the line),
 //! `dialog-ok`, `dialog-cancel`.
 
 use std::path::{Path, PathBuf};
@@ -127,6 +131,8 @@ pub(crate) struct DatabaseForm {
     server: String,
     /// The keyboard was put on WHAT, once ([`crate::export_dialog::first_focus`]).
     focused: bool,
+    /// CHOOSE TOOL… and CHANGE.
+    pub(crate) tool_pick: ToolPick,
 }
 
 /// What the dialog asked for this frame.
@@ -138,6 +144,10 @@ pub(crate) enum Act {
     LookAgain,
     /// COPY: this install line to the clipboard.
     Copy(String),
+    /// CHOOSE TOOL… or CHANGE: open the picker for the tool's folder.
+    ChooseTool,
+    /// `database.setTool` with this folder (a pick), or none (SEARCH AGAIN: the pick is forgotten).
+    SetTool(Option<PathBuf>),
 }
 
 impl DatabaseForm {
@@ -176,6 +186,7 @@ impl DatabaseForm {
             told: None,
             server: server.to_owned(),
             focused: false,
+            tool_pick: ToolPick::default(),
         };
         let named = data["suggested"].as_str().filter(|n| !n.is_empty() && !n.contains(['/', '\\'])).map(str::to_owned);
         let named = named.unwrap_or_else(|| file_part(&form.database));
@@ -199,6 +210,15 @@ impl DatabaseForm {
             Some(DbKind::MySql) => "mysqldump",
             Some(DbKind::MariaDb) => "mariadb-dump",
             _ => "pg_dump",
+        }
+    }
+
+    /// The tool's family, as `database.setTool` names it.
+    pub(crate) fn family(&self) -> &'static str {
+        match self.kind {
+            Some(DbKind::MySql) => "mysql",
+            Some(DbKind::MariaDb) => "mariadb",
+            _ => "postgres",
         }
     }
 
@@ -252,6 +272,7 @@ impl DatabaseForm {
     /// LOOK AGAIN: what the export said is forgotten and the search runs again.
     pub(crate) fn look_again(&mut self) {
         self.told = None;
+        self.tool_pick.refused = None;
         self.searched = false;
         self.looking = None;
     }
@@ -294,6 +315,64 @@ pub(crate) struct ToolSays {
     second: Option<String>,
     block: Option<Block>,
     pub(crate) off: Option<String>,
+    /// What `database.setTool` refused the user's last pick with: the first line, in danger.
+    pick_refused: Option<String>,
+}
+
+impl ToolSays {
+    /// With what `database.setTool` refused the last pick with, said first.
+    pub(crate) fn refused_pick(mut self, why: Option<&str>) -> ToolSays {
+        self.pick_refused = why.map(str::to_owned);
+        self
+    }
+}
+
+/// CHOOSE TOOL… and CHANGE: the picker asking for the tool's folder, and what
+/// `database.setTool` refused the last pick with, until the next pick or LOOK AGAIN.
+#[derive(Debug, Default)]
+pub(crate) struct ToolPick {
+    ticket: Option<u64>,
+    pub(crate) refused: Option<String>,
+}
+
+impl ToolPick {
+    /// The folder picked, in the frame it came; what is said about a picker that gave nothing
+    /// back stands where a refusal would.
+    pub(crate) fn picked(&mut self, pickers: &mut picker::Pickers) -> Option<PathBuf> {
+        let answer = self.ticket.and_then(|t| pickers.take(t))?;
+        self.ticket = None;
+        match answer {
+            picker::Answer::Picked(path) => {
+                self.refused = None;
+                Some(path)
+            }
+            other => {
+                if let Some(words) = picker::said(&other) {
+                    self.refused = Some(words.to_owned());
+                }
+                None
+            }
+        }
+    }
+
+    /// Opens the picker for the folder of `tool`, or says why it did not open.
+    pub(crate) fn choose(&mut self, pickers: &mut picker::Pickers, tool: &str, ctx: &egui::Context) {
+        match picker::open(pickers, tool_ask(tool), ctx) {
+            Ok(ticket) => self.ticket = Some(ticket),
+            Err(words) => self.refused = Some(words),
+        }
+    }
+}
+
+/// The picker CHOOSE TOOL… and CHANGE open: a folder, the one the tool is in.
+pub(crate) fn tool_ask(tool: &str) -> Ask {
+    let title = match tool {
+        "pg_restore" => "Choose the folder that has pg_restore",
+        "mysqldump" => "Choose the folder that has mysqldump",
+        "mariadb-dump" => "Choose the folder that has mariadb-dump",
+        _ => "Choose the folder that has pg_dump",
+    };
+    Ask { title, wanted: Wanted::Folder, dir: None, filters: Vec::new() }
 }
 
 /// The tool block: what was found, and how to install the right tool.
@@ -399,7 +478,15 @@ fn install_part(install: &Json, at_least: &str) -> Option<Install> {
 }
 
 pub(crate) fn tool_says(tool: &Tool, name: &str, server: &str) -> ToolSays {
-    let blank = |state| ToolSays { state, value: json!({ "state": state, "tool": name }), line: None, second: None, block: None, off: None };
+    let blank = |state| ToolSays {
+        state,
+        value: json!({ "state": state, "tool": name }),
+        line: None,
+        second: None,
+        block: None,
+        off: None,
+        pick_refused: None,
+    };
     match tool {
         Tool::None => blank("none"),
         Tool::Asking => ToolSays {
@@ -487,6 +574,11 @@ pub(crate) fn tool_part(ui: &mut egui::Ui, says: &ToolSays, needs_17: bool, tags
     if says.off.is_none() || says.state == "asking" {
         ui.add_space(TOOL_GAP);
     }
+    if let Some(why) = &says.pick_refused {
+        let r = ui.add(egui::Label::new(Text::Body.rich(why.as_str()).color(t.danger)).wrap());
+        tags.tag_value("dialog-tool-pick-refused", &r, why.as_str());
+        ui.add_space(FIELD_GAP);
+    }
     let job = if *danger { words.job(t.danger) } else { words.small_job(t.text_muted) };
     let r = ui.add(egui::Label::new(job).wrap());
     tags.tag_value("dialog-tool", &r, says.value.clone());
@@ -498,8 +590,26 @@ pub(crate) fn tool_part(ui: &mut egui::Ui, says: &ToolSays, needs_17: bool, tags
     if let Some(second) = &says.second {
         ui.add(egui::Label::new(Text::Small.rich(second.as_str()).color(t.text_muted)).wrap());
     }
+    if says.state == "picked" {
+        ui.add_space(FIELD_GAP);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = BUTTON_GAP;
+            let change = ui.add(TextButton::new("Change"));
+            tags.tag("dialog-tool-change", &change);
+            let again = ui.add(TextButton::new("Search again")).hint("Forget the folder chosen, and look for the tool where dbee looks.");
+            tags.tag("dialog-tool-search-again", &again);
+            if change.clicked() {
+                *asked = Act::ChooseTool;
+            } else if again.clicked() {
+                *asked = Act::SetTool(None);
+            }
+        });
+    }
     if let Some(b) = &says.block {
-        *asked = block(ui, b, tags);
+        match block(ui, b, tags) {
+            Act::None => {}
+            act => *asked = act,
+        }
     }
     if needs_17 && says.off.is_none() {
         let r = ui.add(egui::Label::new(Text::Small.rich(NEEDS_17).color(t.text_muted)).wrap());
@@ -567,11 +677,18 @@ fn block(ui: &mut egui::Ui, b: &Block, tags: &mut Tags) -> Act {
         None => {}
     }
     ui.add_space(BLOCK_GAP);
-    let again = ui.add(TextButton::new("Look again"));
-    tags.tag("dialog-look-again", &again);
-    if again.clicked() {
-        act = Act::LookAgain;
-    }
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = BUTTON_GAP;
+        let again = ui.add(TextButton::new("Look again"));
+        tags.tag("dialog-look-again", &again);
+        let choose = ui.add(TextButton::new("Choose tool…")).hint("Choose the folder the tool is in.");
+        tags.tag("dialog-choose-tool", &choose);
+        if again.clicked() {
+            act = Act::LookAgain;
+        } else if choose.clicked() {
+            act = Act::ChooseTool;
+        }
+    });
     act
 }
 
@@ -590,10 +707,10 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut DatabaseForm, tool: &Tool, pi
     }
     let short = ctx.content_rect().height() < SHORT_WINDOW;
     let there = form.file.there();
-    let says = tool_says(tool, form.tool_name(), &form.server);
+    let says = tool_says(tool, form.tool_name(), &form.server).refused_pick(form.tool_pick.refused.as_deref());
     let first = says.off.is_some() && says.state != "asking";
     let unfit = if says.off.is_none() && form.postgres() { format_unfit(tool, if form.archive { "archive" } else { "sql" }) } else { None };
-    let mut asked = Act::None;
+    let mut asked = form.tool_pick.picked(pickers).map_or(Act::None, |path| Act::SetTool(Some(path)));
     let mut choose = false;
     let mut entered = false;
     let text = Words::default().name(form.connection_name.as_str()).plain(" · ").name(form.database.as_str()).plain(tables_said(form.tables.len()));
@@ -732,6 +849,10 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut DatabaseForm, tool: &Tool, pi
             Act::None
         }
     };
+    if matches!(asked, Act::ChooseTool) {
+        form.tool_pick.choose(pickers, form.tool_name(), ctx);
+        asked = Act::None;
+    }
     match shown.pressed {
         Some(1) => Act::Cancel,
         Some(0) => export(form),
@@ -1014,6 +1135,35 @@ mod tests {
                 "Found: pg_dump 16.4 (/usr/lib/postgresql/16/bin), older than 18."
             ]
         );
+    }
+
+    /// CHOOSE TOOL… and CHANGE ask for the folder the tool is in; the folder picked comes back
+    /// once, for `database.setTool`, and a new pick clears what the last one was refused with.
+    #[test]
+    fn a_folder_picked_for_the_tool_comes_back_once() {
+        assert_eq!(tool_ask("pg_restore").wanted, Wanted::Folder);
+        assert_eq!(tool_ask("pg_restore").title, "Choose the folder that has pg_restore");
+        let ctx = egui::Context::default();
+        let mut conn = crate::connections::ConnScreen::new(false);
+        let mut pickers = picker::Pickers::default();
+        let (tx, p) = picker::Picker::for_test(picker::Target::Screen(5), "x");
+        pickers.open = Some(p);
+        let mut pick = ToolPick { ticket: Some(5), refused: Some("`/opt/x/pg_dump` is 14.25, older than 18.".into()) };
+        tx.send(Some(PathBuf::from("/opt/pg/bin"))).unwrap();
+        picker::poll(&mut pickers, &mut conn, &ctx);
+        assert_eq!(pick.picked(&mut pickers), Some(PathBuf::from("/opt/pg/bin")));
+        assert!(pick.refused.is_none(), "the last refusal goes with a new pick");
+        assert_eq!(pick.picked(&mut pickers), None, "once");
+    }
+
+    /// A pick `database.setTool` refused is the first line where the tool is said, in danger
+    /// colour, over whatever the search found.
+    #[test]
+    fn a_refused_pick_is_said_first() {
+        let t = Tool::Known(json!({ "needs": { "tool": "pg_dump", "atLeast": "18" }, "chosen": null, "found": [] }));
+        let says = tool_says(&t, "pg_dump", "").refused_pick(Some("`/opt/x/pg_dump` is 14.25, older than 18."));
+        assert_eq!(says.pick_refused.as_deref(), Some("`/opt/x/pg_dump` is 14.25, older than 18."));
+        assert_eq!(tool_says(&t, "pg_dump", "").refused_pick(None).pick_refused, None);
     }
 
     #[test]

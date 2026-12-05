@@ -857,6 +857,20 @@ fn export_database(app: &mut DbeeApp, ctx: &egui::Context) {
                 form.look_again();
             }
         }
+        Asked::ChooseTool => {}
+        Asked::SetTool(path) => {
+            let family = match app.view.dialog.as_ref() {
+                Some(Dialog::ExportDatabase(form)) => form.family(),
+                _ => return,
+            };
+            let set = app.run("database.setTool", json!({ "family": family, "path": path }));
+            app.view.tool_search_failed = None;
+            if let Some(Dialog::ExportDatabase(form)) = app.view.dialog.as_mut() {
+                // Taken or refused, the search runs again: a refusal is said over what it finds.
+                form.look_again();
+                form.tool_pick.refused = set.err().map(|e| reason(&e));
+            }
+        }
         Asked::Copy(line) => {
             app.copy_text(line);
             app.notice_again(Kind::Success, "Copied");
@@ -917,7 +931,16 @@ fn import_database(app: &mut DbeeApp, ctx: &egui::Context) {
         Asked::LookAgain => {
             // The file's tool is read with its facts: read the file again.
             if let Some(Dialog::ImportDatabase(form)) = app.view.dialog.as_mut() {
+                form.tool_pick.refused = None;
                 form.read_again();
+            }
+        }
+        Asked::ChooseTool => {}
+        Asked::SetTool(path) => {
+            let set = app.run("database.setTool", json!({ "family": "postgres", "path": path }));
+            if let Some(Dialog::ImportDatabase(form)) = app.view.dialog.as_mut() {
+                form.read_again();
+                form.tool_pick.refused = set.err().map(|e| reason(&e));
             }
         }
         Asked::Copy(line) => {

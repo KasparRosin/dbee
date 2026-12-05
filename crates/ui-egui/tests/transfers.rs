@@ -1486,6 +1486,36 @@ fn what_stops_the_export_is_in_view_in_the_small_window() {
     }
 }
 
+/// The tool block offers CHOOSE TOOL… beside LOOK AGAIN, on the same row, to its right.
+#[test]
+fn the_tool_block_offers_choose_tool_beside_look_again() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = on_orders(db);
+    ui.execute("test.fakeTransfer", json!({ "tools": "missing" }));
+    database_dialog(&mut ui);
+    let (again, choose) = (rect(&mut ui, "dialog-look-again"), rect(&mut ui, "dialog-choose-tool"));
+    assert!((again.center().y - choose.center().y).abs() < 1.0 && choose.left() > again.right(), "{again:?}, {choose:?}");
+    assert!(ui.texts().iter().any(|(_, g)| g.text() == "CHOOSE TOOL…"), "its words");
+}
+
+/// A tool the user picked: the line names it, with CHANGE and SEARCH AGAIN; SEARCH AGAIN forgets
+/// the pick (`database.setTool` with no path) and the dialog looks for the tool again.
+#[test]
+fn a_picked_tool_offers_change_and_search_again() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = on_orders(db);
+    ui.execute("test.fakeTransfer", json!({ "tools": "picked" }));
+    database_dialog(&mut ui);
+    assert_eq!(ui.value("dialog-tool")["state"], json!("picked"));
+    assert!(ui.tag("dialog-tool-change").is_some() && ui.tag("dialog-tool-search-again").is_some(), "CHANGE and SEARCH AGAIN");
+    assert!(enabled(&mut ui, "dialog-ok"), "EXPORT on with a picked tool");
+    ui.execute("test.fakeTransfer", json!({ "tools": "found" }));
+    ui.click("dialog-tool-search-again");
+    ui.until("the search's tool", |ui| ui.tag("dialog-tool").is_some_and(|t| t["value"]["state"] == "found"));
+    assert!(ui.tag("dialog-tool-change").is_none(), "nothing picked: no CHANGE");
+    assert!(ui.tag("dialog-tool-pick-refused").is_none(), "the fake took the removal");
+}
+
 // ---- Import a database (Postgres, the fakes) --------------------------------
 
 /// File ▸ Import Database… on pg14, with FILE set to a file `name` made in the home, and frames
