@@ -933,7 +933,8 @@ impl DbeeApp {
         }
         // A transfer's job that ended says how in its own notice.
         if job.is_some()
-            && let Some(notice) = crate::transfers::ended(command, &params, &result, &self.database_name(&params))
+            && let Some(notice) =
+                crate::transfers::ended(command, &params, &result, &self.database_name(&params), self.session.state().last_transfer.as_ref())
         {
             if let Some(notice) = notice {
                 self.post(notice);
