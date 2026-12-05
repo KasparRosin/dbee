@@ -754,4 +754,16 @@ mod tests {
             assert_eq!(write_type(&column(type_sql, base)), write, "{base} {type_sql}");
         }
     }
+
+    /// An operator name the server sent is written outside quotes only in its catalog shape: an
+    /// operator, optionally after a schema; never a comment, a separator or other words.
+    #[test]
+    fn operator_names_only_in_their_catalog_shape() {
+        for ok in ["=", "<>", "<=", "pg_catalog.=", "public.<", "\"my schema\".>=", "~~", "@>"] {
+            assert!(is_operator_name(ok), "{ok}");
+        }
+        for bad in ["", "pg_catalog.", "x", "= 1", "=;", "=--", "-- x", "/*", "</*", "public=", "=\n"] {
+            assert!(!is_operator_name(bad), "{bad:?}");
+        }
+    }
 }
