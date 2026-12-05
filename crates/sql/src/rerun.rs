@@ -23,7 +23,7 @@
 //! is code, as the server runs it).
 
 use crate::Dialect;
-use crate::lexer::{Token, TokenKind, code, statements, tokenize, word as code_word};
+use crate::lexer::{Reading, Token, TokenKind, code, statements, tokenize, tokenize_with, word as code_word};
 use crate::refusal::unquoted;
 
 /// Whether a statement may run again, and if not, why (the dialog's `why` codes).
@@ -89,7 +89,12 @@ pub fn one_statement(d: Dialect, sql: &str) -> Option<&str> {
 /// parentheses, or for a `WITH` the first statement word at the `WITH`'s own depth, past the common
 /// table expressions, which sit in parentheses. `None` when there is none.
 pub fn main_word(d: Dialect, text: &str) -> Option<String> {
-    let tokens: Vec<Token> = tokenize(d, text).into_iter().filter(code).collect();
+    main_word_read(d, text, Reading::of(d))
+}
+
+/// [`main_word`], with quotes read as `reading` says.
+fn main_word_read(d: Dialect, text: &str, reading: Reading) -> Option<String> {
+    let tokens: Vec<Token> = tokenize_with(d, text, reading).into_iter().filter(code).collect();
     let mut words = tokens.iter().map(|t| text.get(t.range.clone()).unwrap_or_default());
     let mut depth = 0usize;
     let first = words.by_ref().find(|w| {
@@ -114,12 +119,33 @@ pub fn main_word(d: Dialect, text: &str) -> Option<String> {
 }
 
 /// Whether `text`, one statement in dialect `d`, may run again (see the module's docs).
+///
+/// A MySQL session reads quotes as its `sql_mode` says: `NO_BACKSLASH_ESCAPES` ends a string at a
+/// backslash, `ANSI_QUOTES` makes `"…"` a name. The tab's mode is not known here, so a MySQL
+/// statement is read each of the four ways and the strictest verdict counts.
 pub fn verdict(d: Dialect, text: &str) -> Verdict {
-    let tokens: Vec<Token> = tokenize(d, text).into_iter().filter(code).collect();
+    if d != Dialect::MySql {
+        return verdict_read(d, text, Reading::of(d));
+    }
+    let strictness = |v: &Verdict| match v {
+        Verdict::Reads => 0,
+        Verdict::LocksRows => 1,
+        Verdict::ChangesData => 2,
+    };
+    [(true, false), (false, false), (true, true), (false, true)]
+        .into_iter()
+        .map(|(backslash_escapes, ansi_quotes)| verdict_read(d, text, Reading { backslash_escapes, ansi_quotes }))
+        .max_by_key(strictness)
+        .unwrap_or(Verdict::ChangesData)
+}
+
+/// [`verdict`] with quotes read as `reading` says.
+fn verdict_read(d: Dialect, text: &str, reading: Reading) -> Verdict {
+    let tokens: Vec<Token> = tokenize_with(d, text, reading).into_iter().filter(code).collect();
     // Words only: a quoted name or a string is never one of them.
     let word = |i: usize| tokens.get(i).and_then(|t| code_word(text, t));
     let mysql = d == Dialect::MySql;
-    let Some(main) = main_word(d, text) else { return Verdict::ChangesData };
+    let Some(main) = main_word_read(d, text, reading) else { return Verdict::ChangesData };
     let reads = is(&main, READS) || (mysql && is(&main, MYSQL_READS));
     if !reads {
         return Verdict::ChangesData;
@@ -252,6 +278,17 @@ mod tests {
     use super::*;
 
     const ALL: [Dialect; 3] = [Dialect::Postgres, Dialect::MySql, Dialect::Sqlite];
+
+    /// A MySQL tab may read quotes otherwise than a new session: `NO_BACKSLASH_ESCAPES` ends a
+    /// string at a backslash, `ANSI_QUOTES` makes `"…"` a name. What a statement hides in either
+    /// reading still counts.
+    #[test]
+    fn the_verdict_reads_with_the_tabs_sql_mode() {
+        assert_eq!(verdict(Dialect::MySql, "SELECT 'a\\' FOR UPDATE -- '"), Verdict::LocksRows);
+        assert_eq!(verdict(Dialect::MySql, "SELECT \"a\\\" INTO @x -- \""), Verdict::ChangesData);
+        assert_eq!(verdict(Dialect::MySql, "SELECT 'a\\'' FROM t"), Verdict::Reads);
+        assert_eq!(verdict(Dialect::MySql, "SELECT \"FOR UPDATE\" FROM t"), Verdict::Reads);
+    }
 
     /// The table of the card: what may run again, on which engines, and why not.
     #[test]
