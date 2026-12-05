@@ -1204,6 +1204,7 @@ dependencies = [
  "rcgen",
  "rustix 1.1.5",
  "rustls",
+ "serde",
  "tokio",
  "tokio-rustls",
 ]
