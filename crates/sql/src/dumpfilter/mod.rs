@@ -8,6 +8,7 @@
 //! a statement that was not checked.
 
 pub mod postgres;
+pub mod sqlite;
 pub mod trailer;
 
 /// What the import does with one statement or client command line.

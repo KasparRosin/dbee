@@ -1,0 +1,239 @@
+//! The SQLite allowlist: what the `sqlite3` shell's `.dump` (without virtual tables' schema
+//! inserts) and dbee's own SQLite export write, and nothing else.
+//!
+//! | Statement | Verdict |
+//! |---|---|
+//! | `CREATE [UNIQUE] INDEX`, `CREATE TABLE`, `CREATE VIEW`, `CREATE TRIGGER` (with `IF NOT EXISTS`), of a name not starting with `sqlite_` | pass |
+//! | `CREATE VIRTUAL TABLE … USING` a module of [`MODULES`] | pass |
+//! | `INSERT INTO <table> [(<columns>)] VALUES …` of literals ([`literal_rows`]); `<table>` not one of SQLite's own but `sqlite_sequence` and `sqlite_stat1` | pass |
+//! | `DELETE FROM sqlite_sequence`, `ANALYZE sqlite_schema` (or `sqlite_master`) | pass |
+//! | `PRAGMA user_version = <integer>`, `PRAGMA application_id = <integer>` | pass |
+//! | `PRAGMA foreign_keys=OFF`, `BEGIN TRANSACTION`, `COMMIT` | drop: the import's own transaction holds the whole file |
+//! | a line the shell reads as its command (`.…`) | refuse |
+//! | everything else (`ATTACH`, `DETACH`, `VACUUM`, other `PRAGMA`s, `writable_schema` among them, other transaction control) | refuse |
+
+use crate::Dialect;
+use crate::lexer::{Token, TokenKind, tokenize};
+use crate::refusal::unquoted;
+use crate::splitter::{Line, Statement};
+
+use super::Verdict;
+
+/// The virtual table modules an import may create: those the SQLite dbee links has.
+pub const MODULES: &[&str] = &["fts3", "fts4", "fts5", "rtree", "rtree_i32"];
+
+/// SQLite's own tables a dump writes rows into.
+const OWN_TABLES: &[&str] = &["sqlite_sequence", "sqlite_stat1"];
+
+const FRAMING: &str = "the import's own transaction holds the whole file";
+
+/// What a shell command line gets: refused, as the shell is not there to read it.
+pub fn line(l: &Line) -> Verdict {
+    let text = String::from_utf8_lossy(&l.text);
+    let word = text.split_whitespace().next().unwrap_or("");
+    Verdict::Refuse { why: format!("a sqlite3 shell command ({word}) is not run at import") }
+}
+
+/// What a statement gets.
+pub fn statement(st: &Statement) -> Verdict {
+    let Ok(text) = std::str::from_utf8(&st.text) else {
+        return refuse("the statement is not UTF-8");
+    };
+    let s = Toks::new(text);
+    if s.t.is_empty() {
+        return Verdict::Drop { why: "an empty statement" };
+    }
+    let n = s.t.len();
+    match s.word(0).as_deref() {
+        Some("CREATE") => create(&s),
+        Some("INSERT") => insert(&s),
+        Some("DELETE") if n == 3 && s.is(1, "FROM") && s.name_is(2, "sqlite_sequence") => Verdict::Pass,
+        Some("ANALYZE") if n == 2 && (s.name_is(1, "sqlite_schema") || s.name_is(1, "sqlite_master")) => Verdict::Pass,
+        Some("PRAGMA") => pragma(&s),
+        Some("BEGIN") if n == 1 || (n == 2 && s.is(1, "TRANSACTION")) => Verdict::Drop { why: FRAMING },
+        Some("COMMIT") if n == 1 => Verdict::Drop { why: FRAMING },
+        Some("BEGIN" | "COMMIT" | "END" | "ROLLBACK" | "SAVEPOINT" | "RELEASE") => {
+            refuse("transaction control other than a bare BEGIN TRANSACTION or COMMIT")
+        }
+        _ => not_listed(&s),
+    }
+}
+
+fn refuse(why: &str) -> Verdict {
+    Verdict::Refuse { why: why.to_owned() }
+}
+
+fn not_listed(s: &Toks<'_>) -> Verdict {
+    let words: Vec<String> = (0..2).map_while(|i| s.word(i)).collect();
+    Verdict::Refuse { why: format!("{} is not something a SQLite dump may contain", words.join(" ")) }
+}
+
+fn create(s: &Toks<'_>) -> Verdict {
+    let mut i = 1;
+    if s.is(i, "UNIQUE") {
+        i += 1;
+    }
+    let virtual_table = s.is(i, "VIRTUAL") && s.is(i + 1, "TABLE");
+    let kind_ok = virtual_table || (s.is(i, "INDEX")) || (!s.is(1, "UNIQUE") && (s.is(i, "TABLE") || s.is(i, "VIEW") || s.is(i, "TRIGGER")));
+    if !kind_ok {
+        return not_listed(s);
+    }
+    i += if virtual_table { 2 } else { 1 };
+    if s.is(i, "IF") && s.is(i + 1, "NOT") && s.is(i + 2, "EXISTS") {
+        i += 3;
+    }
+    // A qualified name would reach another schema: `temp`, or an attached database.
+    if s.text(i + 1) == Some(".") {
+        return refuse("a CREATE in another schema");
+    }
+    if s.name(i).is_none_or(|n| n.to_ascii_lowercase().starts_with("sqlite_")) {
+        return refuse("a CREATE of one of SQLite's own names");
+    }
+    if virtual_table {
+        let module = s.is(i + 1, "USING").then(|| s.name(i + 2)).flatten().map(|m| m.to_ascii_lowercase());
+        if !module.is_some_and(|m| MODULES.contains(&m.as_str())) {
+            return refuse("a virtual table of a module the import does not create");
+        }
+    }
+    Verdict::Pass
+}
+
+/// `INSERT INTO <table> [(<columns>)] VALUES …`.
+fn insert(s: &Toks<'_>) -> Verdict {
+    if !s.is(1, "INTO") || s.text(3) == Some(".") {
+        return not_listed(s);
+    }
+    let Some(table) = s.name(2).map(|n| n.to_ascii_lowercase()) else { return not_listed(s) };
+    if table.starts_with("sqlite_") && !OWN_TABLES.contains(&table.as_str()) {
+        return refuse("an INSERT into one of SQLite's own tables");
+    }
+    let mut i = 3;
+    if s.text(i) == Some("(") {
+        let Some(close) = s.close_of(i) else { return not_listed(s) };
+        i = close + 1;
+    }
+    if !s.is(i, "VALUES") {
+        return refuse("an INSERT other than INSERT … VALUES");
+    }
+    if literal_rows(s, i + 1) { Verdict::Pass } else { refuse("an INSERT whose values are not all literals") }
+}
+
+/// The functions a dump's values may call: the shell writes text with line breaks as
+/// `replace(…, '\n', char(10))` and other control characters through `unistr('…')`; dbee writes
+/// text that is not UTF-8 as `CAST(X'…' AS TEXT)`.
+const VALUE_FUNCTIONS: &[&str] = &["REPLACE", "CHAR", "UNISTR", "CAST"];
+
+/// The rows after `VALUES` hold literals only: numbers (signed), strings, blobs (`X'…'`),
+/// `NULL`, and the calls of [`VALUE_FUNCTIONS`] on those. Anything else is refused.
+fn literal_rows(s: &Toks<'_>, from: usize) -> bool {
+    let mut i = from;
+    while i < s.t.len() {
+        let text = s.text(i).unwrap_or("");
+        let ok = match text {
+            "(" | ")" | "," => true,
+            "-" | "+" => s.kind(i + 1) == Some(TokenKind::Number),
+            _ => match s.kind(i) {
+                Some(TokenKind::String | TokenKind::Number) => true,
+                Some(TokenKind::Keyword | TokenKind::Ident) => {
+                    let w = text.to_ascii_uppercase();
+                    let call = VALUE_FUNCTIONS.contains(&w.as_str()) && s.text(i + 1) == Some("(");
+                    let cast_part = matches!(w.as_str(), "AS" | "TEXT" | "BLOB") && s.depth(i) > 1;
+                    call || cast_part || w == "NULL"
+                }
+                _ => false,
+            },
+        };
+        if !ok {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// `PRAGMA foreign_keys=OFF` (framing), `PRAGMA user_version = n`, `PRAGMA application_id = n`.
+fn pragma(s: &Toks<'_>) -> Verdict {
+    let Some(name) = s.name(1).map(|n| n.to_ascii_lowercase()) else { return not_listed(s) };
+    let n = s.t.len();
+    // `=-1` is one operator token.
+    let number_at = if s.text(3) == Some("-") { 4 } else { 3 };
+    let equals = s.text(2) == Some("=") || (s.text(2) == Some("=-") && number_at == 3);
+    let integer = equals && n == number_at + 1 && s.kind(number_at) == Some(TokenKind::Number);
+    match name.as_str() {
+        "foreign_keys" if s.text(2) == Some("=") && n == 4 && s.is(3, "OFF") => Verdict::Drop { why: FRAMING },
+        "user_version" | "application_id" if integer && s.text(number_at).is_some_and(|t| t.bytes().all(|b| b.is_ascii_digit())) => Verdict::Pass,
+        _ => Verdict::Refuse { why: format!("PRAGMA {name} is not something a SQLite dump may contain") },
+    }
+}
+
+/// A statement's significant tokens.
+struct Toks<'a> {
+    src: &'a str,
+    t: Vec<Token>,
+    depths: Vec<u32>,
+}
+
+impl<'a> Toks<'a> {
+    fn new(src: &'a str) -> Toks<'a> {
+        let t: Vec<Token> =
+            tokenize(Dialect::Sqlite, src).into_iter().filter(|t| !matches!(t.kind, TokenKind::Whitespace | TokenKind::Comment)).collect();
+        let mut depth = 0u32;
+        let mut depths = Vec::with_capacity(t.len());
+        for tok in &t {
+            let text = src.get(tok.range.clone()).unwrap_or("");
+            if text == ")" {
+                depth = depth.saturating_sub(1);
+            }
+            if text == "(" {
+                depth = depth.saturating_add(1);
+            }
+            depths.push(depth);
+        }
+        Toks { src, t, depths }
+    }
+
+    fn text(&self, i: usize) -> Option<&'a str> {
+        self.t.get(i).and_then(|t| self.src.get(t.range.clone()))
+    }
+
+    fn kind(&self, i: usize) -> Option<TokenKind> {
+        self.t.get(i).map(|t| t.kind)
+    }
+
+    /// The parenthesis depth at token `i`, an opening one counted.
+    fn depth(&self, i: usize) -> u32 {
+        self.depths.get(i).copied().unwrap_or(0)
+    }
+
+    /// The token's word, upper case, when it is an unquoted word.
+    fn word(&self, i: usize) -> Option<String> {
+        matches!(self.kind(i)?, TokenKind::Keyword | TokenKind::Ident).then(|| self.text(i).map(str::to_ascii_uppercase)).flatten()
+    }
+
+    fn is(&self, i: usize, w: &str) -> bool {
+        self.word(i).is_some_and(|x| x == w)
+    }
+
+    /// A name, quoted or not, as SQLite reads it.
+    fn name(&self, i: usize) -> Option<String> {
+        let text = self.text(i)?;
+        match self.kind(i)? {
+            TokenKind::Keyword | TokenKind::Ident => Some(text.to_owned()),
+            TokenKind::QuotedIdent | TokenKind::String => unquoted(text, '\\'),
+            _ => None,
+        }
+    }
+
+    fn name_is(&self, i: usize, name: &str) -> bool {
+        self.name(i).is_some_and(|n| n.eq_ignore_ascii_case(name)) && self.text(i + 1) != Some(".")
+    }
+
+    /// The index of the `)` closing the `(` at `i`.
+    fn close_of(&self, i: usize) -> Option<usize> {
+        let open = self.depth(i);
+        (i + 1..self.t.len()).find(|&k| self.text(k) == Some(")") && self.depth(k) == open.saturating_sub(1))
+    }
+}
+
+#[cfg(test)]
+mod tests;
