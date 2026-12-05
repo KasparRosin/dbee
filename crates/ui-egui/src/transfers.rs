@@ -191,7 +191,10 @@ pub(crate) fn ended(command: &str, params: &Json, result: &Result<Json, EngineEr
                 Some(n) => Words::from(format!("Exported {} tables of ", thousands(n as u64))).name(database).plain(" to "),
                 None => Words::from("Exported ").name(database).plain(" to "),
             };
-            Some(Notice::new(Kind::Success, text.name(name).plain(".")).action("Open folder", "ui.showInFolder", json!({ "path": path })))
+            Some(warned(
+                Notice::new(Kind::Success, text.name(name).plain(".")).action("Open folder", "ui.showInFolder", json!({ "path": path })),
+                done,
+            ))
         }
         Err(e) if command == "database.export" && e.code() != "cancelled" => Some(database_failed(e, database, last)),
         Ok(done) if command == "schema.exportTables" => {
@@ -203,7 +206,7 @@ pub(crate) fn ended(command: &str, params: &Json, result: &Result<Json, EngineEr
             let rows = done["rows"].as_u64().unwrap_or(0);
             let rows = if rows == 1 { "1 row".to_owned() } else { format!("{} rows", thousands(rows)) };
             let text = Words::from(format!("Exported {tables}, {rows}, to ")).name(name);
-            Some(Notice::new(Kind::Success, text).action("Open folder", "ui.showInFolder", json!({ "path": folder })))
+            Some(warned(Notice::new(Kind::Success, text).action("Open folder", "ui.showInFolder", json!({ "path": folder })), done))
         }
         Ok(done) => {
             let path = done["path"].as_str().unwrap_or_default();
@@ -211,15 +214,25 @@ pub(crate) fn ended(command: &str, params: &Json, result: &Result<Json, EngineEr
             let rows = done["rows"].as_u64().unwrap_or(0);
             let count = if rows == 1 { "1 row".to_owned() } else { format!("{} rows", thousands(rows)) };
             let text = Words::from(format!("Exported {count} to ")).name(name);
-            Some(Notice::new(Kind::Success, text).action("Open folder", "ui.showInFolder", json!({ "path": path })))
+            Some(warned(Notice::new(Kind::Success, text).action("Open folder", "ui.showInFolder", json!({ "path": path })), done))
         }
         Err(e) if e.code() == "cancelled" => None,
         Err(e) => {
-            let why = e.to_string();
+            let why = crate::connections::tilde_in(&e.to_string());
             let why = why.trim().trim_end_matches('.');
             Some(Notice::new(Kind::Error, format!("The export failed: {}. No file was written.", lower_first(why))).stays())
         }
     })
+}
+
+/// `notice` with the warnings of a finished export's result (`warnings`: `{code, object?,
+/// message}`), one line each under its text; a notice with warnings stays until closed.
+fn warned(notice: Notice, done: &Json) -> Notice {
+    done["warnings"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .fold(notice, |n, w| n.warning(w["code"].as_str().unwrap_or_default(), w["object"].as_str(), w["message"].as_str().unwrap_or_default()))
 }
 
 /// What every failed export's line ends with.
@@ -454,6 +467,32 @@ mod tests {
         assert!(no_tool.action.is_none(), "nothing ran: no DETAILS");
         let other = Some(json!({ "code": "file", "command": "pg_dump", "output": "x" }));
         assert!(failed("toolFailed", "m", tool_failed(None, None), other).action.is_none(), "another failure's output is not this one's");
+    }
+
+    /// A finished export with warnings lists them under its line and stays until closed.
+    #[test]
+    fn a_finished_exports_warnings_are_listed_and_it_stays() {
+        let done = json!({ "path": "/tmp/q.csv", "rows": 3, "warnings": [
+            { "code": "sessionSettingsUnknown", "message": "dbee can't tell which session settings this tab changed." },
+            { "code": "temporaryTable", "object": "tmp_x", "message": "The re-run can't see tmp_x." },
+        ] });
+        let notice = ended("query.export", &json!({}), &Ok(done), "", None).flatten().unwrap_or_else(|| panic!("a notice"));
+        let codes: Vec<_> = notice.warnings.iter().map(|w| w.code.as_str()).collect();
+        assert_eq!(codes, ["sessionSettingsUnknown", "temporaryTable"]);
+        assert_eq!(notice.warnings.get(1).map(|w| w.words.name_letters()), Some("tmp_x".len()), "the object is a name");
+        let several = json!({ "folder": "/tmp/f", "files": ["a.csv"], "rows": 1, "warnings": [{ "code": "c", "message": "m." }] });
+        let notice = ended("schema.exportTables", &json!({}), &Ok(several), "", None).flatten().unwrap_or_else(|| panic!("a notice"));
+        assert_eq!(notice.warnings.len(), 1, "several tables list theirs too");
+    }
+
+    /// A failed export names a file in the home folder with `~`, as the dialog's FILE does.
+    #[test]
+    fn a_failed_exports_path_is_written_with_a_tilde() {
+        let Some(home) = dbee_config::home_dir() else { return };
+        let path = home.join("ro").join("x.csv");
+        let e = EngineError::Db { code: "file", message: format!("{} cannot be written: Permission denied", path.display()), data: json!({}) };
+        let notice = ended("table.export", &json!({}), &Err(e), "", None).flatten().unwrap_or_else(|| panic!("a notice"));
+        assert_eq!(notice.text.to_string(), "The export failed: ~/ro/x.csv cannot be written: Permission denied. No file was written.");
     }
 
     #[test]
