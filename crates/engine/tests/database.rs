@@ -132,13 +132,19 @@ fn until(what: &str, mut f: impl FnMut() -> bool) {
 }
 
 /// The pid and `application_name` of the running `pg_dump` of export job `job`, found by its
-/// name on its command line (`dbee-export-<job>-<16 hex>`), other than the pids in `not`.
+/// name on its command line (`dbee-export-<job>-<16 hex>`), other than the pids in `not`. Only
+/// this test process's own children are looked at: another lane's or a tester's `pg_dump` with the
+/// same small job number is never matched (and never sent a signal).
 fn tool_of(job: JobId, not: &[u32]) -> (u32, String) {
     let marker = format!("application_name='dbee-export-{}-", job.0);
+    let me = std::process::id();
     let mut found = None;
     until("pg_dump to start", || {
         found = std::fs::read_dir("/proc").unwrap().flatten().find_map(|e| {
             let pid: u32 = e.file_name().to_str()?.parse().ok()?;
+            if parent_of(pid)? != me {
+                return None;
+            }
             let cmdline = String::from_utf8_lossy(&std::fs::read(e.path().join("cmdline")).ok()?).into_owned();
             let (_, rest) = cmdline.split_once(&marker)?;
             let name = format!("dbee-export-{}-{}", job.0, rest.split('\'').next()?);
@@ -147,6 +153,14 @@ fn tool_of(job: JobId, not: &[u32]) -> (u32, String) {
         found.is_some()
     });
     found.unwrap()
+}
+
+/// The parent pid of `pid`, from `/proc/<pid>/stat` (its fourth field, after the name in
+/// parentheses, which may itself hold spaces and parentheses).
+fn parent_of(pid: u32) -> Option<u32> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let (_, after) = stat.rsplit_once(')')?;
+    after.split_whitespace().nth(1)?.parse().ok()
 }
 
 fn tool_pid(job: JobId) -> u32 {
