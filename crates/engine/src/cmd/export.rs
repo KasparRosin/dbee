@@ -14,8 +14,10 @@
 //! takes the file's place only when every row is written. CSV takes `delimiter` and `header`; SQL
 //! takes `sqlTable`, the name the INSERTs write into (the table's own name when not given); JSON
 //! and JSON Lines take nothing. `schema.exportTables` writes several tables into one folder, one
-//! file each ([`table_files`]), all or nothing. `query.export` answers [`super::COMES_LATER`]
-//! (M4.10).
+//! file each ([`table_files`]), all or nothing. `query.export` (M4.10) writes a complete result
+//! from the rows held, and runs a cut one again in full on a connection of its own, in a read-only
+//! transaction with the tab's session copied, when the statement only reads ([`RerunPlan`]);
+//! otherwise only the rows shown.
 
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -24,7 +26,7 @@ use dbee_config::DbKind;
 use dbee_config::settings::{ExportOptions, Folder, load_export_options, load_folder, save_export_options, save_folder};
 use dbee_core::formats::csv::{CsvOptions, Delimiter};
 use dbee_core::{ColumnInfo, TableRef};
-use dbee_driver::transfer::{Progress, RowsOut};
+use dbee_driver::transfer::{BATCH_ROWS, Progress, RowsMsg, RowsOut, StreamEnd};
 use dbee_driver::{DbError, PartError, PartFile, Purpose};
 use dbee_sql::filter::Condition;
 use dbee_sql::select::rows_sql;
@@ -328,6 +330,20 @@ async fn stream_into(
     stop: &Arc<Stop>,
     progress: Arc<Progress>,
 ) -> Result<(PartFile, Written), EngineError> {
+    write_from(part, format, stop, progress, |out| stoppable(conn.canceller(), conn.stream(sql, out), stop)).await
+}
+
+/// What `feed` sends into its [`RowsOut`] written to `part` in `format` on a blocking thread: the
+/// part file, closed, whole and not yet in place, and what was written. The rows written must be
+/// the rows `feed` says it sent. A stop ends the writer before its next message; it drops its end,
+/// so a feed waiting to send ends too.
+async fn write_from<F: Future<Output = Result<StreamEnd, DbError>>>(
+    part: PartFile,
+    format: Format,
+    stop: &Arc<Stop>,
+    progress: Arc<Progress>,
+    feed: impl FnOnce(RowsOut) -> F,
+) -> Result<(PartFile, Written), EngineError> {
     let dest = part.destination().to_owned();
     let (out, mut rx) = RowsOut::channel();
     let writer_stop = Arc::clone(stop);
@@ -338,7 +354,7 @@ async fn stream_into(
         drop(rx);
         (part, ended)
     });
-    let streamed = stoppable(conn.canceller(), conn.stream(sql, out), stop).await;
+    let streamed = feed(out).await;
     let (mut part, ended) = writer.await.map_err(|e| EngineError::Internal { id: "export".into(), msg: e.to_string() })?;
     if stop.is_set() {
         return Err(cancelled());
@@ -714,29 +730,459 @@ fn query_export(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> 
     }
     let index = p::opt_usize(params, "result")?.unwrap_or(q.shown);
     let outcome = q.results.get(index).ok_or_else(|| disabled(NO_RESULT))?;
+    let c = s.state.connection(Which::Tab(q.id)).ok_or_else(|| disabled(super::NOT_CONNECTED))?;
+    let statement = q.text.get(outcome.range.clone()).unwrap_or_default().to_owned();
+    let result = Arc::clone(&outcome.result);
+    let plan = RerunPlan::of(c, q, &statement, &result);
+    let sql_table = sql_name(&q.title);
     if dialog_param(params)? {
-        let c = s.state.connection(Which::Tab(q.id));
+        let ext = load_export_options(s.config_dir.as_deref()).format;
         let data = json!({
             "tab": q.id,
             "result": index,
-            "statement": q.text.get(outcome.range.clone()),
-            "shown": outcome.result.rows.len(),
-            "complete": outcome.result.complete,
-            "rerun": false,
-            "why": crate::transfers::Words::new("comesLater", super::COMES_LATER),
-            "differs": [],
-            "transactionOpen": c.and_then(|c| c.transaction()).is_some(),
-            "database": c.map(|c| c.starts_in(q).summary()),
-            "suggested": Json::Null,
+            "statement": statement,
+            "shown": result.rows.len(),
+            "complete": result.complete,
+            // The rows the server sent, all of them counted: a cut result's text line says them.
+            "rowsSeen": result.rows_seen,
+            "rerun": !result.complete && plan.why.is_none(),
+            "why": if result.complete { Json::Null } else { plan.why.clone().unwrap_or(Json::Null) },
+            "differs": if result.complete || plan.why.is_some() { Vec::new() } else { plan.differs.clone() },
+            "transactionOpen": c.transaction().is_some(),
+            "database": c.starts_in(q).summary(),
+            "suggested": format!("{}-{}.{ext}", file_name_part(&sql_table), stamp()),
+            "folder": load_folder(s.config_dir.as_deref(), Folder::Export),
             "options": options_json(s),
         });
         return open_dialog(s, "queryExport", data);
     }
     file_params(params)?;
-    p::opt_str(params, "sqlTable")?;
-    p::opt_one_of(params, "rows", &["all", "shown"])?;
-    needed_path(s, params, "path")?;
-    Err(comes_later())
+    let path = needed_path(s, params, "path")?;
+    let format = p::opt_str(params, "format")?.unwrap_or("csv");
+    let shown_only = p::opt_one_of(params, "rows", &["all", "shown"])? == Some("shown");
+    let id = c.id;
+    if let Some(why) = crate::transfers::busy_reason(s, id) {
+        return Err(disabled(why));
+    }
+    // Written from the rows held: a complete result, or the rows shown when asked for. Else the
+    // statement runs again, when it may.
+    let held = result.complete || shown_only;
+    if !held && let Some(why) = &plan.why {
+        return Err(disabled(why["message"].as_str().unwrap_or("this statement does not run again")));
+    }
+    let header = p::bool_or(params, "header", true)?;
+    let delimiter = p::opt_str(params, "delimiter")?.unwrap_or(",");
+    let csv = CsvOptions { delimiter: Delimiter::from_text(delimiter).unwrap_or_default(), header };
+    let dialect = c.dialect;
+    // SQL: the result's own columns, typed by class (no catalog table to match).
+    let written = written_format(format, csv, dialect, p::opt_str(params, "sqlTable")?.unwrap_or(&sql_table), Vec::new())?;
+    let order = outcome.order().cloned();
+    let from = TransferFrom::Tab(q.id);
+    let query = c.query.as_ref().filter(|q| !q.is_closed()).map(Arc::clone);
+    let read_only = c.config.read_only || c.info.read_only;
+    if !held && query.is_none() {
+        return Err(disabled(SETTINGS_UNREADABLE));
+    }
+    #[cfg(feature = "fakes")]
+    if s.fakes.is_some() {
+        return Err(comes_later());
+    }
+    let part = part_file(s, &path, p::bool_or(params, "force", false)?)?;
+    let stop = Arc::new(Stop::default());
+    let total = if held { u64::try_from(result.rows.len()).ok() } else { Some(result.rows_seen) };
+    let progress = Arc::new(Progress::new(total, None, None));
+    progress.set_object(Some(statement_object(&statement)));
+    let then = keep_choices(format, header, delimiter, path.parent().map(Path::to_path_buf));
+    let started =
+        Started { kind: TransferKind::Export, connection: id, from, file: Some(path), stop: Arc::clone(&stop), progress: Arc::clone(&progress) };
+    if held {
+        let scope = if result.complete { "all" } else { "shown" };
+        let work = export_held(result, order, scope, part, written, stop, progress);
+        return Ok(Outcome::Started(crate::transfers::start(s, "query.export", started, work, then)));
+    }
+    let query = query.ok_or_else(|| disabled(SETTINGS_UNREADABLE))?;
+    // A connection of its own, reading as the tab's does (arch §2.2: `Query`).
+    let open = crate::transfers::side::open_side_connection(s, id, Purpose::Query, Arc::clone(&stop))?;
+    let job = Rerun { statement, dialect, query, settings: plan.settings, variables: plan.variables, database: plan.database, read_only };
+    let work = export_rerun(open, job, part, written, stop, progress);
+    Ok(Outcome::Started(crate::transfers::start(s, "query.export", started, work, then)))
+}
+
+/// Why a cut result will not run again because the tab's session cannot be read now.
+const SETTINGS_UNREADABLE: &str = "dbee can't read this tab's settings now, so the query won't run again: only the rows shown can be saved";
+
+/// `name` as an SQL table name and a file name's start, as the export dialog prefills them from a
+/// query tab's title (flows §2.2, §2.4): lower case, each run of other characters than letters,
+/// digits and `_` one `_` (`Query 1` → `query_1`).
+fn sql_name(title: &str) -> String {
+    let mut out = String::with_capacity(title.len());
+    for c in title.trim().chars() {
+        if c.is_alphanumeric() || c == '_' {
+            out.extend(c.to_lowercase());
+        } else if !out.ends_with('_') {
+            out.push('_');
+        }
+    }
+    let out = out.trim_matches('_').to_owned();
+    if out.is_empty() { "query".to_owned() } else { out }
+}
+
+/// A statement as a transfer's `object`, which the footer draws as given (arch §3.3): its first
+/// words on one line, at most 60 characters, ending with `…` when cut.
+fn statement_object(statement: &str) -> String {
+    const MOST: usize = 60;
+    let line = statement.split_whitespace().collect::<Vec<_>>().join(" ");
+    if line.chars().count() <= MOST {
+        return line;
+    }
+    let cut: String = line.chars().take(MOST).collect();
+    format!("{}…", cut.trim_end())
+}
+
+/// What the tab's session gives a re-run, as read when the export starts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Settings {
+    /// Postgres: the `SET`s of the session (`pg_settings`) and the role.
+    Postgres,
+    /// MySQL: the session variables that differ from the global ones, by thread.
+    ByThread,
+    /// MariaDB, which does not list them by thread: a fixed list.
+    FixedList,
+    /// SQLite: nothing a fresh connection lacks that dbee can copy.
+    None,
+}
+
+/// Whether a result may run again, and what a fresh session lacks (arch §3.6 Q2, Q3).
+struct RerunPlan {
+    /// `{code, message, object?}` when it may not; the dialog's `why`.
+    why: Option<Json>,
+    /// `{code, message, object?}` items; the dialog's `differs`.
+    differs: Vec<Json>,
+    settings: Settings,
+    /// MySQL: the user variables the statement names.
+    variables: Vec<String>,
+    /// MySQL: the database to make current.
+    database: Option<String>,
+}
+
+impl RerunPlan {
+    fn of(c: &crate::Connected, q: &crate::state::QueryTab, statement: &str, result: &dbee_core::ResultSet) -> RerunPlan {
+        let d = c.dialect;
+        let kind = c.config.kind;
+        let shown = thousands(result.rows.len() as u64);
+        let words = |code: &str, message: String| json!({ "code": code, "message": message });
+        let settings = match kind {
+            DbKind::Postgres => Settings::Postgres,
+            DbKind::MySql => Settings::ByThread,
+            DbKind::MariaDb => Settings::FixedList,
+            _ => Settings::None,
+        };
+        let variables = dbee_sql::rerun::user_variables(d, statement);
+        let current = match &c.query {
+            Some(_) => c.query_database.clone(),
+            None => c.starts_in(q),
+        };
+        let database = current.database.clone().filter(|_| d == dbee_sql::Dialect::MySql);
+        let failed = c.transaction().is_some_and(|t| t.state == dbee_driver::TransactionState::Failed);
+        let unreadable = c.query.as_ref().is_none_or(|q| q.is_closed()) || c.query_run.is_some() || failed;
+        let verdict = dbee_sql::rerun::verdict(d, statement);
+        let why = match verdict.code() {
+            Some("locksRows") => {
+                Some(words("locksRows", format!("This statement locks rows, so it won't run again: only the {shown} rows shown are saved.")))
+            }
+            Some(code) => Some(words(code, format!("This statement may change data, so it won't run again: only the {shown} rows shown are saved."))),
+            None if unreadable => match variables.first() {
+                Some(v) => Some(json!({
+                    "code": "userVariableUnreadable",
+                    "message": format!("dbee can't copy `@{v}` from this tab, so the query won't run again: only the {shown} rows shown are saved."),
+                    "object": format!("@{v}"),
+                })),
+                None => Some(words(
+                    "settingsUnreadable",
+                    format!("dbee can't read this tab's settings now, so the query won't run again: only the {shown} rows shown are saved."),
+                )),
+            },
+            // Known to be none is fine: the fresh connection starts in none either.
+            None if d == dbee_sql::Dialect::MySql && !current.known => Some(words(
+                "databaseUnknown",
+                format!("dbee can't tell which database this ran in, so it won't run again: only the {shown} rows shown are saved."),
+            )),
+            None => None,
+        };
+        let mut differs = Vec::new();
+        if c.transaction().is_some() {
+            differs.push(words("openTransaction", "the changes not yet committed in this tab".into()));
+        }
+        for name in dbee_sql::rerun::tables_named(d, statement) {
+            let known = c.catalog.schemas.iter().flat_map(|sc| &sc.tables).any(|t| t.table.name.eq_ignore_ascii_case(&name));
+            if !known
+                && !(d == dbee_sql::Dialect::Postgres && name.starts_with("pg_"))
+                && !(d == dbee_sql::Dialect::Sqlite && name.starts_with("sqlite_"))
+            {
+                differs.push(json!({ "code": "temporaryTable", "message": format!("the temporary table `{name}`"), "object": name }));
+            }
+        }
+        if settings == Settings::FixedList {
+            differs.push(words("sessionSettingsUnknown", "some of this tab's settings (dbee couldn't read them all)".into()));
+        }
+        RerunPlan { why, differs, settings, variables, database }
+    }
+}
+
+/// `n` with a comma between each group of three digits.
+fn thousands(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// The rows a result holds written to `part`, in the order the grid shows them (`order`, after a
+/// `query.sortResult`), without the server.
+async fn export_held(
+    result: Arc<dbee_core::ResultSet>,
+    order: Option<Arc<[u32]>>,
+    scope: &'static str,
+    part: PartFile,
+    format: Format,
+    stop: Arc<Stop>,
+    progress: Arc<Progress>,
+) -> Result<Json, EngineError> {
+    let feed_stop = Arc::clone(&stop);
+    let feed = move |out: RowsOut| async move {
+        out.send(RowsMsg::Columns(result.columns.clone())).await?;
+        let n = result.rows.len();
+        let at = |i: usize| match &order {
+            Some(order) => order.get(i).and_then(|r| result.rows.get(usize::try_from(*r).ok()?)),
+            None => result.rows.get(i),
+        };
+        let mut sent = 0u64;
+        let mut i = 0;
+        while i < n {
+            if feed_stop.is_set() {
+                return Err(DbError::Cancelled);
+            }
+            let batch: Vec<Vec<dbee_core::Cell>> = (i..n.min(i + BATCH_ROWS)).filter_map(at).cloned().collect();
+            sent = sent.saturating_add(batch.len() as u64);
+            out.send(RowsMsg::Batch(batch)).await?;
+            i += BATCH_ROWS;
+        }
+        Ok(StreamEnd { rows: sent })
+    };
+    let (part, written) = write_from(part, format, &stop, progress, feed).await?;
+    let path = finish(part).await?;
+    Ok(json!({ "path": path, "rows": written.rows, "bytes": written.bytes, "scope": scope }))
+}
+
+/// A re-run's job: what it runs and what of the tab's session it carries.
+struct Rerun {
+    statement: String,
+    dialect: dbee_sql::Dialect,
+    /// The tab's query connection, which the settings are read on.
+    query: Arc<dyn dbee_driver::Connection>,
+    settings: Settings,
+    variables: Vec<String>,
+    database: Option<String>,
+    /// The connection is read-only: SQLite's `query_only` is on already, and refuses a reset.
+    read_only: bool,
+}
+
+/// Limits for reading a session's settings: a few hundred rows of short text.
+const SETTINGS_LIMITS: dbee_driver::Limits = dbee_driver::Limits { max_rows: 2_000, max_bytes: 4 * 1024 * 1024 };
+
+/// The MySQL session variables never copied: the connection's own (`autocommit`, session tracking
+/// dbee sets), and those that only mean something on the connection that has them.
+const NOT_COPIED: &[&str] = &[
+    "autocommit",
+    "gtid_next",
+    "identity",
+    "insert_id",
+    "last_insert_id",
+    "pseudo_thread_id",
+    "rand_seed1",
+    "rand_seed2",
+    "session_track_gtids",
+    "session_track_schema",
+    "session_track_state_change",
+    "session_track_system_variables",
+    "session_track_transaction_info",
+    "sql_log_bin",
+    "timestamp",
+    "transaction_read_only",
+    "tx_read_only",
+];
+
+/// MariaDB's settings a re-run copies when the session's own cannot be listed (arch §3.6 Q2).
+const FIXED_LIST: &[&str] = &[
+    "time_zone",
+    "sql_mode",
+    "character_set_results",
+    "collation_connection",
+    "div_precision_increment",
+    "group_concat_max_len",
+    "sql_select_limit",
+    "max_join_size",
+];
+
+/// The statements that give a fresh connection the tab's session, read on the tab's query
+/// connection: each with the setting it copies.
+///
+/// Also whether the settings could only be read from the fixed list where they were expected by
+/// thread (MySQL with `performance_schema` off), which the dialog did not say.
+async fn read_session(job: &Rerun) -> Result<(Vec<(String, String)>, bool), DbError> {
+    let q = &job.query;
+    let d = job.dialect;
+    // Not stoppable: a cancel request on the tab's connection would hit whatever runs on it then,
+    // which may be the user's next statement. These reads are short.
+    let read = |sql: String| async move { q.run(&sql, SETTINGS_LIMITS).await };
+    let lit = |v: &str| d.literal(v).map_err(|e| DbError::Other(e.to_string()));
+    let mut out = Vec::new();
+    let mut unknown = false;
+    match job.settings {
+        Settings::Postgres => {
+            let rs = read(
+                "SELECT name, setting FROM pg_settings WHERE source = 'session' AND context IN ('user', 'superuser') \
+                 AND name NOT IN ('role', 'session_authorization', 'transaction_read_only', 'transaction_isolation', 'transaction_deferrable')"
+                    .into(),
+            )
+            .await?;
+            for row in &rs.rows {
+                if let [Some(name), Some(setting)] = row.as_slice() {
+                    out.push((format!("SELECT set_config({}, {}, false)", lit(name)?, lit(setting)?), name.clone()));
+                }
+            }
+            let rs = read("SELECT current_user, session_user".into()).await?;
+            if let Some([Some(current), Some(session)]) = rs.rows.first().map(Vec::as_slice)
+                && current != session
+            {
+                out.push((format!("SET ROLE {}", d.ident(current).map_err(|e| DbError::Other(e.to_string()))?), "role".into()));
+            }
+        }
+        Settings::ByThread | Settings::FixedList => {
+            // The query connection's thread: none is listed when `performance_schema` is off, and
+            // then the fixed list is copied, with a warning that other settings may differ.
+            let by_thread = job.settings == Settings::ByThread
+                && read("SELECT THREAD_ID FROM performance_schema.threads WHERE PROCESSLIST_ID = CONNECTION_ID()".into())
+                    .await
+                    .is_ok_and(|rs| !rs.rows.is_empty());
+            unknown = job.settings == Settings::ByThread && !by_thread;
+            let rows = match by_thread {
+                true => {
+                    read(
+                        "SELECT v.VARIABLE_NAME, v.VARIABLE_VALUE FROM performance_schema.variables_by_thread v \
+                     JOIN performance_schema.global_variables g ON g.VARIABLE_NAME = v.VARIABLE_NAME \
+                     WHERE v.THREAD_ID = (SELECT THREAD_ID FROM performance_schema.threads WHERE PROCESSLIST_ID = CONNECTION_ID()) \
+                     AND NOT (v.VARIABLE_VALUE <=> g.VARIABLE_VALUE)"
+                            .into(),
+                    )
+                    .await?
+                    .rows
+                }
+                false => {
+                    let names: Vec<String> = FIXED_LIST.iter().map(|n| format!("@@SESSION.{n}")).collect();
+                    let rs = read(format!("SELECT {}", names.join(", "))).await?;
+                    let values = rs.rows.into_iter().next().unwrap_or_default();
+                    FIXED_LIST.iter().zip(values).map(|(n, v)| vec![Some((*n).to_owned()), v]).collect()
+                }
+            };
+            for row in &rows {
+                let [Some(name), Some(value)] = row.as_slice() else { continue };
+                let name = name.to_ascii_lowercase();
+                // A name as the server lists them: letters, digits and `_` only.
+                if NOT_COPIED.contains(&name.as_str()) || name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                    continue;
+                }
+                let value = if !value.is_empty() && value.parse::<f64>().is_ok() { value.clone() } else { lit(value)? };
+                out.push((format!("SET SESSION {name} = {value}"), name));
+            }
+            if !job.variables.is_empty() {
+                let names = job
+                    .variables
+                    .iter()
+                    .map(|v| d.ident(v).map(|i| format!("@{i}")))
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| DbError::Other(e.to_string()))?;
+                let rs = read(format!("SELECT {}", names.join(", "))).await?;
+                let values = rs.rows.into_iter().next().unwrap_or_default();
+                for ((var, value), column) in names.iter().zip(values).zip(&rs.columns) {
+                    let value = match value {
+                        None => "NULL".to_owned(),
+                        Some(v) if column.class == dbee_core::TypeClass::Number && v.parse::<f64>().is_ok() => v,
+                        Some(v)
+                            if column.class == dbee_core::TypeClass::Binary
+                                && v.starts_with("0x")
+                                && v[2..].bytes().all(|b| b.is_ascii_hexdigit()) =>
+                        {
+                            v
+                        }
+                        Some(v) => lit(&v)?,
+                    };
+                    out.push((format!("SET {var} = {value}"), var.clone()));
+                }
+            }
+        }
+        Settings::None => {}
+    }
+    Ok((out, unknown))
+}
+
+/// A cut result's statement run again on a connection of its own (`open`), after the tab's
+/// session is read and given to it, in a read-only transaction, its rows streamed into `part`.
+/// A setting the fresh connection refuses is a warning (`settingNotCopied`); a user variable or
+/// the database it refuses fails the export, as the statement would read something else.
+async fn export_rerun(
+    open: impl Future<Output = Result<Arc<dyn dbee_driver::Connection>, crate::transfers::side::SideError>> + Send,
+    job: Rerun,
+    part: PartFile,
+    format: Format,
+    stop: Arc<Stop>,
+    progress: Arc<Progress>,
+) -> Result<Json, EngineError> {
+    let (copy, unknown) = read_session(&job).await.map_err(|e| db_failed(&e))?;
+    let conn = open.await.map_err(|e| db_failed(&e.into_db_error()))?;
+    let d = job.dialect;
+    let send = |sql: String| {
+        let conn = Arc::clone(&conn);
+        let stop = Arc::clone(&stop);
+        async move { stoppable(conn.canceller(), conn.run_untyped(&sql, SETTINGS_LIMITS), &stop).await.map(drop) }
+    };
+    let mut warnings = Vec::new();
+    if unknown {
+        warnings.push(
+            json!({ "code": "sessionSettingsUnknown", "message": "Some of the tab's settings could not be read; the query ran again without them." }),
+        );
+    }
+    for (sql, name) in copy {
+        match send(sql).await {
+            Ok(()) => {}
+            Err(e) if name.starts_with('@') => return Err(db_failed(&e)),
+            Err(DbError::Cancelled) => return Err(cancelled()),
+            Err(e) => {
+                warnings.push(json!({ "code": "settingNotCopied", "object": name, "message": format!("The setting {name} was not copied: {e}") }))
+            }
+        }
+    }
+    if let Some(database) = &job.database
+        && let Ok(Some(sql)) = d.use_database(database)
+    {
+        send(sql).await.map_err(|e| db_failed(&e))?;
+    }
+    // The server is the second line of defence: a write in the statement is refused.
+    if !(d == dbee_sql::Dialect::Sqlite && job.read_only) {
+        send(dbee_sql::rerun::begin_read_only(d).to_owned()).await.map_err(|e| db_failed(&e))?;
+    }
+    if stop.is_set() {
+        return Err(cancelled());
+    }
+    let (part, written) = stream_into(&conn, &job.statement, part, format, &stop, progress).await?;
+    drop(conn);
+    let path = finish(part).await?;
+    Ok(json!({ "path": path, "rows": written.rows, "bytes": written.bytes, "scope": "all", "warnings": warnings }))
 }
 
 fn cancel(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {

@@ -19,7 +19,7 @@
 use dbee_driver::transfer::{BATCH_BYTES, BATCH_ROWS, Batcher, RowsMsg, RowsOut, STREAM_ROW_BYTES, StreamEnd, row_cost};
 use dbee_driver::{DbError, TransactionState};
 use dbee_sql::Dialect;
-use dbee_sql::lexer::{TokenKind, statements, tokenize};
+use dbee_sql::rerun;
 use futures_util::StreamExt;
 use tokio_postgres::SimpleQueryMessage;
 
@@ -182,43 +182,17 @@ async fn end(conn: &PgConnection, own: bool, declared: bool, ran: Result<StreamE
 }
 
 /// The one statement of `sql`, when it reads: `SELECT`, `VALUES`, `TABLE`, or `WITH` whose main
-/// statement is one of them (arch §2.1, §3.6 Q3), each maybe in parentheses. Anything else is
+/// statement is one of them (arch §2.1, §3.6 Q3), each maybe in parentheses, by
+/// [`dbee_sql::rerun::main_word`], which a query export's re-run reads too. Anything else is
 /// refused; what the server would still let write (a row lock, a writing function) its read-only
 /// transaction refuses, or, in the user's transaction, `DECLARE` (no writing `WITH` in a cursor).
 fn streamable(sql: &str) -> Result<&str, DbError> {
     let d = Dialect::Postgres;
-    let ranges = statements(d, sql);
-    let [range] = ranges.as_slice() else { return Err(DbError::Other(ONE_STATEMENT.into())) };
-    let text = sql.get(range.clone()).ok_or_else(|| DbError::Other(ONE_STATEMENT.into()))?;
-    let tokens = tokenize(d, text);
-    let mut words = tokens
-        .iter()
-        .filter(|t| !matches!(t.kind, TokenKind::Whitespace | TokenKind::Comment))
-        .map(|t| text.get(t.range.clone()).unwrap_or_default());
-    let reads = |w: &str| ["SELECT", "VALUES", "TABLE"].iter().any(|r| r.eq_ignore_ascii_case(w));
-    let mut depth = 0usize;
-    let first = words.by_ref().find(|w| {
-        let open = *w == "(";
-        depth += usize::from(open);
-        !open
-    });
-    let main = match first {
-        Some(w) if w.eq_ignore_ascii_case("WITH") => {
-            // The main statement: the first statement word at the WITH's own depth, past the
-            // common table expressions, which sit in parentheses.
-            let at = depth;
-            words.find(|w| {
-                match *w {
-                    "(" => depth += 1,
-                    ")" => depth = depth.saturating_sub(1),
-                    _ => {}
-                }
-                depth == at && ["SELECT", "VALUES", "TABLE", "INSERT", "UPDATE", "DELETE", "MERGE"].iter().any(|s| s.eq_ignore_ascii_case(w))
-            })
-        }
-        other => other,
-    };
-    if main.is_some_and(reads) { Ok(text) } else { Err(DbError::Other(ONLY_READS.into())) }
+    let text = rerun::one_statement(d, sql).ok_or_else(|| DbError::Other(ONE_STATEMENT.into()))?;
+    match rerun::main_word(d, text).as_deref() {
+        Some("SELECT" | "VALUES" | "TABLE") => Ok(text),
+        _ => Err(DbError::Other(ONLY_READS.into())),
+    }
 }
 
 #[cfg(test)]

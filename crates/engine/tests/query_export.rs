@@ -1,0 +1,429 @@
+//! `query.export` (M4.10): a query result to a file. A complete result is written from the rows
+//! held, without the server; a cut one that only reads runs again in full on a connection of its
+//! own, in a read-only transaction, with the tab's session settings copied; a statement that may
+//! change data never runs twice, and then only the rows shown are written.
+
+mod common;
+
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use common::{Scratch, T, TestSession, connected_to, q, run, scratch_table};
+use dbee_engine::{EngineError, JobId, Json, Outcome, Session, UiRequest};
+use dbee_testkit::{TestTarget, unique};
+use serde_json::json;
+
+/// A folder of the test's own under `target/`, removed when dropped.
+struct Folder(PathBuf);
+
+impl Folder {
+    fn new() -> Folder {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-export").join(unique("qexport"));
+        std::fs::create_dir_all(&dir).unwrap();
+        Folder(dir)
+    }
+
+    fn names(&self) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(&self.0).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        names
+    }
+}
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn kind(t: &TestTarget) -> dbee_config::DbKind {
+    common::kind_of(t)
+}
+
+fn is_mysql_family(t: &TestTarget) -> bool {
+    matches!(kind(t), dbee_config::DbKind::MySql | dbee_config::DbKind::MariaDb)
+}
+
+/// A new query tab with `text`, run: the run's result.
+fn query(s: &mut Session, text: &str) -> Json {
+    run(s, "tab.newQuery", json!({ "text": text }));
+    run(s, "query.run", json!({}))
+}
+
+/// Runs `text` in the active query tab.
+fn again(s: &mut Session, text: &str) -> Json {
+    run(s, "query.setText", json!({ "text": text }));
+    run(s, "query.run", json!({}))
+}
+
+/// The `queryExport` dialog's data for the active tab's result `result`.
+fn dialog(s: &mut Session, result: usize) -> Json {
+    s.take_ui_requests();
+    run(s, "query.export", json!({ "dialog": true, "result": result }));
+    match s.take_ui_requests().pop() {
+        Some(UiRequest::Dialog { name: "queryExport", data }) => data,
+        other => panic!("no queryExport dialog: {other:?}"),
+    }
+}
+
+/// The lines of a CSV file without its header.
+fn records(path: &Path) -> Vec<String> {
+    std::fs::read_to_string(path).unwrap().lines().skip(1).map(str::to_owned).collect()
+}
+
+/// `SELECT … FROM shop.big_rows WHERE id <= n` in `t`'s dialect: `n` rows, cut at 10,000 in a tab.
+fn big(t: &TestTarget, columns: &str, n: u64) -> String {
+    format!("SELECT {columns} FROM {}.big_rows WHERE id <= {n} ORDER BY id", t.schema("shop"))
+}
+
+fn started(r: Result<Outcome, EngineError>) -> JobId {
+    match r {
+        Ok(Outcome::Started(job)) => job,
+        other => panic!("no job started: {other:?}"),
+    }
+}
+
+/// On every engine: a cut result runs again and every row is written; `rows: "shown"` writes the
+/// 10,000 held; a complete result is written from memory (its rows are gone from the server by
+/// then).
+#[test]
+fn query_export_past_ten_thousand_rows() {
+    dbee_testkit::require_testdb!();
+    common::for_each_engine(|t, s| {
+        let name = t.name();
+        let folder = Folder::new();
+        let r = query(s, &big(t, "id, payload", 25_000));
+        assert_eq!((&r["results"][0]["rows"], &r["results"][0]["complete"]), (&json!(10_000), &json!(false)), "{name}");
+        let d = dialog(s, 0);
+        assert_eq!((&d["complete"], &d["rerun"], &d["why"], &d["shown"]), (&json!(false), &json!(true), &Json::Null, &json!(10_000)), "{name}: {d}");
+        assert_eq!(d["rowsSeen"], r["results"][0]["rowsSeen"], "{name}");
+        let path = folder.0.join("all.csv");
+        let done = run(s, "query.export", json!({ "path": path, "result": 0 }));
+        assert_eq!((&done["rows"], &done["scope"]), (&json!(25_000), &json!("all")), "{name}: {done}");
+        let ids: Vec<u64> = records(&path).iter().map(|l| l.split(',').next().unwrap().parse().unwrap()).collect();
+        assert!(ids.iter().copied().eq(1..=25_000), "{name}: every row, in the statement's order");
+        let path = folder.0.join("shown.csv");
+        let done = run(s, "query.export", json!({ "path": path, "result": 0, "rows": "shown" }));
+        assert_eq!((&done["rows"], &done["scope"]), (&json!(10_000), &json!("shown")), "{name}");
+        assert_eq!(records(&path).len(), 10_000, "{name}");
+
+        // A complete result: written from the rows held, not run again.
+        let table = unique("qexport_held");
+        let _scratch = scratch_table(t, &table, "CREATE TABLE {t} (id INT PRIMARY KEY, name VARCHAR(20) NULL)");
+        let scratch = t.schema("scratch");
+        q(t, &format!("INSERT INTO {scratch}.{table} VALUES (1, 'a'), (2, NULL), (3, '')"));
+        let r = again(s, &format!("SELECT id, name FROM {scratch}.{table} ORDER BY id"));
+        assert_eq!(r["results"][0]["complete"], true, "{name}");
+        q(t, &format!("DELETE FROM {scratch}.{table}"));
+        let d = dialog(s, 0);
+        assert_eq!((&d["complete"], &d["rerun"]), (&json!(true), &json!(false)), "{name}");
+        let path = folder.0.join("held.csv");
+        let done = run(s, "query.export", json!({ "path": path }));
+        assert_eq!(done["rows"], 3, "{name}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "id,name\n1,a\n2,\n3,\"\"\n", "{name}: the rows held");
+        assert_eq!(folder.names(), ["all.csv", "held.csv", "shown.csv"], "{name}: no part file left");
+    });
+}
+
+/// A statement that changes data is never run twice: the dialog says it won't run again, an
+/// export of all its rows is refused, and only the rows shown are written. On each engine a
+/// statement that writes and returns more than 10,000 rows; MySQL, which has no RETURNING, locks
+/// rows instead.
+#[test]
+fn query_export_of_a_writing_statement_offers_shown_rows_only() {
+    dbee_testkit::require_testdb!();
+    common::for_each_engine(|t, s| {
+        let name = t.name();
+        let table = unique("qexport_w");
+        let _scratch = scratch_table(t, &table, "CREATE TABLE {t} (id INT PRIMARY KEY)");
+        let scratch = t.schema("scratch");
+        let shop = t.schema("shop");
+        let (sql, code) = match kind(t) {
+            dbee_config::DbKind::MySql if !t.name().starts_with("mariadb") => {
+                (format!("SELECT id FROM {shop}.big_rows WHERE id <= 10001 FOR UPDATE"), "locksRows")
+            }
+            _ => (format!("INSERT INTO {scratch}.{table} SELECT id FROM {shop}.big_rows WHERE id <= 10001 RETURNING id"), "changesData"),
+        };
+        let r = query(s, &sql);
+        assert_eq!(r["results"][0]["complete"], false, "{name}: {r}");
+        let count = || q(t, &format!("SELECT count(*) FROM {scratch}.{table}"));
+        let before = count();
+        let d = dialog(s, 0);
+        assert_eq!((&d["rerun"], &d["why"]["code"]), (&json!(false), &json!(code)), "{name}: {d}");
+        assert!(d["why"]["message"].as_str().unwrap().contains("10,000 rows shown"), "{name}: {d}");
+        let folder = Folder::new();
+        let e = s.execute("query.export", json!({ "path": folder.0.join("all.csv") })).unwrap_err();
+        assert_eq!(e.code(), "disabled", "{name}: {e}");
+        let done = run(s, "query.export", json!({ "path": folder.0.join("shown.csv"), "rows": "shown" }));
+        assert_eq!((&done["rows"], &done["scope"]), (&json!(10_000), &json!("shown")), "{name}");
+        assert_eq!(count(), before, "{name}: not run again");
+    });
+}
+
+/// What words cannot tell, the read-only transaction refuses: a function that writes, called by
+/// a statement that reads, is not run again with its writes (Postgres, MySQL, MariaDB; SQLite has
+/// no function a statement can write through).
+#[test]
+fn a_writing_function_is_refused_by_the_read_only_transaction() {
+    dbee_testkit::require_testdb!();
+    common::for_each_engine(|t, s| {
+        if kind(t) == dbee_config::DbKind::Sqlite {
+            return;
+        }
+        let name = t.name();
+        let (table, function) = (unique("qexport_t"), unique("qexport_f"));
+        let _scratch = scratch_table(t, &table, "CREATE TABLE {t} (id INT NULL)");
+        let _function = Scratch(t, vec![format!("FUNCTION IF EXISTS scratch.{function}")]);
+        if kind(t) == dbee_config::DbKind::Postgres {
+            q(
+                t,
+                &format!(
+                    "CREATE FUNCTION scratch.{function}(n int) RETURNS int LANGUAGE sql AS $$ INSERT INTO scratch.{table} VALUES (n) RETURNING n $$"
+                ),
+            );
+        } else {
+            // DETERMINISTIC only so that a server with binary logging takes it; through dbee's own
+            // splitter, which keeps the body's `;` inside it where the client would split.
+            query(
+                s,
+                &format!(
+                    "CREATE FUNCTION scratch.{function}(n INT) RETURNS INT DETERMINISTIC MODIFIES SQL DATA BEGIN INSERT INTO scratch.{table} VALUES (n); RETURN n; END"
+                ),
+            );
+        }
+        let r = query(s, &format!("SELECT scratch.{function}(id) AS n FROM shop.big_rows WHERE id <= 10001"));
+        assert_eq!(r["results"][0]["complete"], false, "{name}: {r}");
+        let count = || q(t, &format!("SELECT count(*) FROM scratch.{table}"));
+        let before = count();
+        assert_eq!(before, "10001", "{name}: the tab's own run wrote");
+        let d = dialog(s, 0);
+        assert_eq!(d["rerun"], true, "{name}: words cannot tell: {d}");
+        let folder = Folder::new();
+        let e = common::run_err(s, "query.export", json!({ "path": folder.0.join("f.csv") }));
+        assert!(["server", "readOnly"].contains(&e.code()), "{name}: the server refused the write: {e} [{}]", e.code());
+        assert_eq!(count(), before, "{name}: nothing written by the second run");
+        assert_eq!(folder.names(), Vec::<String>::new(), "{name}: no file");
+    });
+}
+
+/// The re-run sees the tab's session: a time zone set in the tab (Postgres and MySQL family).
+#[test]
+fn rerun_copies_session_settings_pg_and_mysql() {
+    dbee_testkit::require_testdb!();
+    common::for_each_engine(|t, s| {
+        let (set, select) = match kind(t) {
+            dbee_config::DbKind::Postgres => ("SET TIME ZONE 'Asia/Kathmandu'", "id, to_char(TIMESTAMPTZ '2025-01-01 00:00:00+00', 'HH24:MI') AS at"),
+            dbee_config::DbKind::Sqlite => return,
+            _ => ("SET time_zone = '+05:45'", "id, CAST(CONVERT_TZ('2025-01-01 00:00:00', '+00:00', @@session.time_zone) AS CHAR) AS at"),
+        };
+        let name = t.name();
+        query(s, set);
+        let r = again(s, &big(t, select, 10_001));
+        assert_eq!(r["results"][0]["complete"], false, "{name}");
+        let folder = Folder::new();
+        let path = folder.0.join("tz.csv");
+        let done = run(s, "query.export", json!({ "path": path }));
+        assert_eq!(done["rows"], 10_001, "{name}");
+        let last = records(&path).pop().unwrap();
+        assert!(last.contains("05:45"), "{name}: the tab's time zone: {last}; {done}");
+    });
+}
+
+/// Postgres: settings set with `set_config` and list settings such as `search_path`, and the
+/// role, are seen by the re-run.
+#[test]
+fn pg_rerun_copies_set_config_settings() {
+    dbee_testkit::require_testdb!();
+    common::for_each_engine(|t, s| {
+        if kind(t) != dbee_config::DbKind::Postgres {
+            return;
+        }
+        let name = t.name();
+        query(s, "SELECT set_config('search_path', 'scratch, \"$user\", public', false), set_config('application_name', 'dbee test tab', false)");
+        let r = again(
+            s,
+            "SELECT n, current_setting('search_path') AS sp, current_setting('application_name') AS app FROM generate_series(1, 10001) AS n",
+        );
+        assert_eq!(r["results"][0]["complete"], false, "{name}");
+        let d = dialog(s, 0);
+        assert_eq!(d["differs"], json!([]), "{name}: settings are copied, not listed: {d}");
+        let folder = Folder::new();
+        let path = folder.0.join("sp.csv");
+        run(s, "query.export", json!({ "path": path }));
+        let last = records(&path).pop().unwrap();
+        assert_eq!(last, "10001,\"scratch, \"\"$user\"\", public\",dbee test tab", "{name}");
+    });
+}
+
+/// MySQL and MariaDB: the user variables the statement reads, the session variables that differ
+/// from the global ones, and the tab's database.
+#[test]
+fn mysql_rerun_copies_user_variables_and_variables_by_thread() {
+    dbee_testkit::require_testdb!();
+    common::for_each_engine(|t, s| {
+        if !is_mysql_family(t) {
+            return;
+        }
+        let name = t.name();
+        query(s, "SET @since = 4000");
+        again(s, "SET SESSION div_precision_increment = 7");
+        let r = again(s, "SELECT id, @since AS since, 1/3 AS third FROM shop.big_rows WHERE id > @since AND id <= 24000 ORDER BY id");
+        assert_eq!(r["results"][0]["complete"], false, "{name}");
+        let d = dialog(s, 0);
+        assert_eq!(d["rerun"], true, "{name}: {d}");
+        let folder = Folder::new();
+        let path = folder.0.join("vars.csv");
+        let done = run(s, "query.export", json!({ "path": path }));
+        assert_eq!(done["rows"], 20_000, "{name}: {done}");
+        let first = records(&path).swap_remove(0);
+        assert_eq!(first, "4001,4000,0.3333333", "{name}: {done}");
+    });
+}
+
+/// MySQL and MariaDB: the re-run runs in the tab's database (`USE` in the tab).
+#[test]
+fn query_export_on_mysql_uses_the_tabs_database() {
+    dbee_testkit::require_testdb!();
+    common::for_each_engine(|t, s| {
+        if !is_mysql_family(t) {
+            return;
+        }
+        let name = t.name();
+        query(s, "USE scratch");
+        let r = again(s, "SELECT id, DATABASE() AS db FROM shop.big_rows WHERE id <= 10001");
+        assert_eq!(r["results"][0]["complete"], false, "{name}");
+        let d = dialog(s, 0);
+        assert_eq!((&d["rerun"], &d["database"]["database"]), (&json!(true), &json!("scratch")), "{name}: {d}");
+        let folder = Folder::new();
+        let path = folder.0.join("db.csv");
+        run(s, "query.export", json!({ "path": path }));
+        assert_eq!(records(&path).pop().unwrap(), "10001,scratch", "{name}");
+    });
+}
+
+/// What a fresh session cannot have is named before the export: the tab's open transaction and
+/// a temporary table the statement reads. Each item is `{code, message}`, with `object` when it
+/// names one.
+#[test]
+fn differs_names_open_transaction_and_temp_tables() {
+    dbee_testkit::require_testdb!();
+    common::for_each_engine(|t, s| {
+        let name = t.name();
+        let tmp = unique("tmp_totals");
+        let begin = if kind(t) == dbee_config::DbKind::Postgres || kind(t) == dbee_config::DbKind::Sqlite { "BEGIN" } else { "START TRANSACTION" };
+        if is_mysql_family(t) {
+            // A temporary table lives in a database.
+            query(s, "USE scratch");
+            again(s, begin);
+        } else {
+            query(s, begin);
+        }
+        again(s, &format!("CREATE TEMPORARY TABLE {tmp} (n INT)"));
+        let r = again(s, &format!("SELECT b.id FROM {}.big_rows b WHERE b.id <= 10001 AND NOT EXISTS (SELECT 1 FROM {tmp})", t.schema("shop")));
+        assert_eq!(r["results"][0]["complete"], false, "{name}");
+        let d = dialog(s, 0);
+        assert_eq!((&d["rerun"], &d["transactionOpen"]), (&json!(true), &json!(true)), "{name}: {d}");
+        let codes: Vec<&str> = d["differs"].as_array().unwrap().iter().map(|i| i["code"].as_str().unwrap()).collect();
+        assert!(codes.contains(&"openTransaction") && codes.contains(&"temporaryTable"), "{name}: {d}");
+        let temp = d["differs"].as_array().unwrap().iter().find(|i| i["code"] == "temporaryTable").unwrap();
+        assert_eq!(temp["object"], json!(tmp), "{name}");
+        run(s, "query.rollback", json!({}));
+    });
+}
+
+#[test]
+fn differs_items_are_code_and_message() {
+    dbee_testkit::require_testdb!();
+    common::for_each_engine(|t, s| {
+        let name = t.name();
+        let begin = if is_mysql_family(t) { "START TRANSACTION" } else { "BEGIN" };
+        query(s, begin);
+        again(s, &big(t, "id", 10_001));
+        let d = dialog(s, 0);
+        let items = d["differs"].as_array().unwrap();
+        assert!(!items.is_empty(), "{name}: {d}");
+        for item in items {
+            let mut keys: Vec<&str> = item.as_object().unwrap().keys().map(String::as_str).collect();
+            keys.sort_unstable();
+            assert!(keys == ["code", "message"] || keys == ["code", "message", "object"], "{name}: {item}");
+            assert!(item["message"].as_str().is_some_and(|m| !m.is_empty()), "{name}: {item}");
+        }
+        // MariaDB's session variables cannot be read by thread: the dialog says so beforehand.
+        if t.name().starts_with("mariadb") {
+            assert!(items.iter().any(|i| i["code"] == "sessionSettingsUnknown"), "{name}: {d}");
+        }
+        run(s, "query.rollback", json!({}));
+    });
+}
+
+/// While the tab's query connection runs another tab's statement, the settings cannot be read:
+/// the result is not run again, and only the rows shown can be written.
+#[test]
+fn busy_query_connection_disables_rows_all() {
+    let db = dbee_testkit::require_testdb!();
+    let t = dbee_testkit::target(db.server("pgnew").unwrap());
+    let mut s = connected_to(&t);
+    query(&mut s, "SELECT n FROM generate_series(1, 10001) AS n");
+    let cut = s.inspect()["query"]["tab"].clone();
+    run(&mut s, "tab.newQuery", json!({ "text": "SELECT pg_sleep(30)" }));
+    let job = started(s.execute("query.run", json!({})));
+    common::until_running(&t, "pg_sleep(30)");
+    run(&mut s, "tab.activate", json!({ "tab": cut }));
+    s.take_ui_requests();
+    run(&mut s, "query.export", json!({ "dialog": true, "tab": cut }));
+    let Some(UiRequest::Dialog { data: d, .. }) = s.take_ui_requests().pop() else { panic!("no dialog") };
+    assert_eq!((&d["rerun"], &d["why"]["code"]), (&json!(false), &json!("settingsUnreadable")), "{d}");
+    let folder = Folder::new();
+    let e = s.execute("query.export", json!({ "tab": cut, "path": folder.0.join("a.csv") })).unwrap_err();
+    assert_eq!(e.code(), "disabled", "{e}");
+    let done = run(&mut s, "query.export", json!({ "tab": cut, "path": folder.0.join("s.csv"), "rows": "shown" }));
+    assert_eq!(done["rows"], 10_000);
+    // The sleeping tab, active again, is cancelled.
+    let sleeping = s.inspect()["tabs"].as_array().unwrap().last().unwrap()["id"].clone();
+    run(&mut s, "tab.activate", json!({ "tab": sleeping }));
+    let _ = s.execute("query.cancel", json!({}));
+    let _ = s.wait(job, T);
+}
+
+/// The footer draws a re-run's `object` as given: a statement cut to its first words ends with
+/// `…`. A cancel leaves no file. On `mysql80`, whose held view keeps the re-run running.
+#[test]
+fn query_export_object_ends_a_cut_statement_with_an_ellipsis() {
+    let db = dbee_testkit::require_testdb!();
+    let t = dbee_testkit::target(db.server("mysql80").unwrap());
+    let (view, key) = (unique("qexport_v"), unique("qexport_lock"));
+    let _view = Scratch(&t, vec![format!("VIEW IF EXISTS scratch.{view}")]);
+    q(
+        &t,
+        &format!(
+            "CREATE ALGORITHM = MERGE VIEW scratch.{view} AS SELECT id, REPEAT('.', 100) AS pad FROM shop.big_rows \
+             WHERE id <= 12001 AND (id < 12001 OR GET_LOCK(CONCAT('{key}', LEFT(id, 0)), 60) + RELEASE_LOCK(CONCAT('{key}', LEFT(id, 0))) >= 0)"
+        ),
+    );
+    let mut s: TestSession = connected_to(&t);
+    let statement = format!("SELECT   id,\n  pad, 'a long statement whose first words are all the footer can show' AS note FROM scratch.{view}");
+    let r = query(&mut s, &statement);
+    assert_eq!(r["results"][0]["complete"], false);
+    let folder = Folder::new();
+    let path = folder.0.join("held.csv");
+    let hold = t.hold_lock(&key).unwrap();
+    let job = started(s.execute("query.export", json!({ "path": path })));
+    let deadline = Instant::now() + T;
+    let running = loop {
+        s.pump();
+        let r = s.inspect()["transfers"][0].clone();
+        if r["rows"].as_u64().is_some_and(|n| n >= 10_000) {
+            break r;
+        }
+        assert!(Instant::now() < deadline, "never held: {r}");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let object = running["object"].as_str().unwrap();
+    assert!(object.ends_with('…') && object.starts_with("SELECT id, pad, 'a long"), "{object}");
+    assert!(!object.contains('\n') && object.chars().count() <= 61, "{object}");
+    assert_eq!(running["total"], r["results"][0]["rowsSeen"]);
+    run(&mut s, "export.cancel", json!({}));
+    assert_eq!(s.wait(job, T).unwrap_err().code(), "cancelled");
+    assert_eq!(folder.names(), Vec::<String>::new(), "no file and no part file");
+    drop(hold);
+}
