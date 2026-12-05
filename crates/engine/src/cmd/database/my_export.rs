@@ -23,13 +23,13 @@ use dbee_dump::tls::{TlsInput, ToolTls, Via, tls_plan};
 use dbee_dump::tools::Found;
 use serde_json::json;
 
-use super::export::{Failed, Plan, blocking, part_failed, password_unfit, run_tool, tool_failed, wrote_no_export};
+use super::export::{Plan, password_unfit, run_tool, tool_failed, wrote_no_export};
 use super::{DatabaseError, tools};
 use crate::Json;
 use crate::cmd::connection::db_error;
 use crate::jobs::Stop;
 use crate::transfers::side::SideError;
-use crate::transfers::{cancelled, file_failed};
+use crate::transfers::{Failed, blocking, cancelled, file_failed, part_failed};
 
 /// Runs the export of `plan` with `tool`, the run's secrets in `run`.
 pub(super) async fn run(plan: Plan, e: MyExport, tool: Found, run: RunDir, stop: &Stop, progress: &Progress) -> Result<Json, Failed> {
