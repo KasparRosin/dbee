@@ -527,6 +527,39 @@ fn several_tables_fit_the_small_window() {
     assert!(folder.height() >= 27.0 && folder.bottom() <= ok.top(), "FOLDER scrolled into view whole: {folder:?}");
 }
 
+/// Unarmed (no `test.fakeTransfer`): the real `table.export` writes a real table of the test
+/// server to a real file through the dialog, and the notice counts what it wrote.
+#[test]
+fn a_table_exports_for_real_from_the_dialog() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = on_orders(db);
+    export_dialog(&mut ui);
+    let path = ui.home.home.join("orders-real.csv");
+    type_file(&mut ui, &path);
+    ui.click("dialog-ok");
+    ui.until("the notice", |ui| ui.tag("notice").is_some());
+    let rows: u64 = dbee_testkit::psql(db.server("pg14").unwrap(), "SELECT count(*) FROM shop.orders").unwrap().trim().parse().unwrap();
+    let said = ui.value("notice");
+    assert_eq!(said, json!(format!("Exported {} rows to orders-real.csv", thousands(rows))), "the notice counts the rows");
+    let text = std::fs::read_to_string(&path).unwrap();
+    let mut lines = text.lines();
+    assert!(lines.next().is_some_and(|header| header.split(',').next() == Some("id")), "a header row first: {:?}", text.lines().next());
+    assert_eq!(lines.count() as u64, rows, "one line per row");
+}
+
+/// `n` with a comma every three digits, as the notice writes it.
+fn thousands(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
 // ---- S5: closing and quitting while a transfer runs ------------------------------------------------
 
 /// `shop.orders` exporting into `orders.csv` for a minute; a cancel takes `stop_ms`.
