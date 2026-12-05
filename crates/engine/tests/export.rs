@@ -1034,3 +1034,34 @@ fn export_tables_writes_a_300_byte_table_name() {
         assert!(data["suggested"].as_str().is_some_and(|n| !n.is_empty() && n.len() <= 255), "{data}");
     });
 }
+
+/// A CR inside a value is written so that the stock `mysql` client, reading the file, keeps it
+/// (it turns a raw CR LF into LF); the numbers of number columns are written as numbers.
+#[test]
+fn a_cr_inside_a_value_survives_the_mysql_client() {
+    let db = dbee_testkit::require_testdb!();
+    let client = dbee_testkit::require_tool!(dbee_testkit::on_path("mysql"), "mysql");
+    let server = db.server("mysql80").unwrap();
+    let t = mysql80();
+    let table = unique("export_cr");
+    let _t = scratch_table(&t, &table, "CREATE TABLE {t} (id INT PRIMARY KEY, v TEXT, d DECIMAL(10,2), f DOUBLE)");
+    let schema = t.schema("scratch");
+    q(&t, &format!("INSERT INTO {schema}.{table} VALUES (1, CONCAT('line1', CHAR(13), CHAR(10), 'line2', CHAR(13)), 0.50, -2.25)"));
+    let mut s = connected(&t);
+    let folder = Folder::new();
+    let path = folder.0.join("cr.sql");
+    run(&mut s, "table.export", json!({ "schema": schema, "table": table, "path": path, "format": "sql" }));
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(!text.contains('\r'), "no raw CR: {text:?}");
+    assert!(text.contains("(1, ") && text.contains(", 0.50, -2.25)"), "numbers as numbers: {text}");
+    let before = q(&t, &format!("SELECT HEX(v), d, f FROM {schema}.{table}"));
+    q(&t, &format!("DELETE FROM {schema}.{table}"));
+    let loaded = std::process::Command::new(&client)
+        .args(["--host=127.0.0.1", &format!("--port={}", server.port), "--user=root", &format!("--database={schema}")])
+        .env("MYSQL_PWD", common::pw())
+        .stdin(std::fs::File::open(&path).unwrap())
+        .output()
+        .unwrap();
+    assert!(loaded.status.success(), "{}", String::from_utf8_lossy(&loaded.stderr));
+    assert_eq!(q(&t, &format!("SELECT HEX(v), d, f FROM {schema}.{table}")), before, "the file loads back to the same value");
+}

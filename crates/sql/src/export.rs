@@ -98,7 +98,7 @@ impl InsertWriter {
             match cells.get(i).and_then(Option::as_deref) {
                 None => self.tuple.push_str("NULL"),
                 Some(text) => {
-                    let value = self.dialect.value(column, text).map_err(|error| InsertError::Value { column: column.name.clone(), error })?;
+                    let value = self.dialect.export_value(column, text).map_err(|error| InsertError::Value { column: column.name.clone(), error })?;
                     self.tuple.push_str(&value);
                 }
             }
@@ -171,7 +171,7 @@ mod tests {
         ];
         assert_eq!(
             sql(Dialect::MySql, "my`t", my.clone(), &[row.clone(), vec![Some("2"), Some("a\\b"), Some("0x00FF"), Some("x")]]),
-            "INSERT INTO `my``t` (`id`, `na``me`, `b`, `t`) VALUES\n  ('1', 'it''s', NULL, ''),\n  ('2', _utf8mb4 X'615C62', 0x00FF, 'x');\n"
+            "INSERT INTO `my``t` (`id`, `na``me`, `b`, `t`) VALUES\n  (1, 'it''s', NULL, ''),\n  (2, _utf8mb4 X'615C62', 0x00FF, 'x');\n"
         );
         // SQLite: bare numbers, blobs as X'…'.
         let lite = vec![
