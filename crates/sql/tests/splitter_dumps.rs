@@ -1,4 +1,4 @@
-//! The splitter (card M4.72, arch §5.5.1) on real dump files: made in the test by the real tools
+//! The splitter on real dump files: made in the test by the real tools
 //! from the seeded test databases, split in chunks, and joined back. Every piece is the file's own
 //! bytes at its offset, and what lies between pieces is only space, comments, terminators,
 //! `DELIMITER` lines and COPY end markers: nothing meaningful is lost or added.

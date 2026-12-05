@@ -1,4 +1,4 @@
-//! The dump filters (arch §5.5.3): each statement of a dump file, as the splitter
+//! The dump filters: each statement of a dump file, as the splitter
 //! ([`crate::splitter`]) hands it out, checked against its tool's allowlist before it runs. Every
 //! statement gets a [`Verdict`]; anything not on the list is refused, and nothing is committed.
 

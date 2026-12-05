@@ -1,4 +1,4 @@
-//! The statements of a dump file, from its bytes in chunks (arch §5.5.1): what an import runs, one
+//! The statements of a dump file, from its bytes in chunks: what an import runs, one
 //! statement per protocol message, through dbee's own driver.
 //!
 //! The statement scan is the lexer's ([`crate::lexer`]), restarted at each statement's end, so
@@ -24,6 +24,7 @@
 
 use crate::Dialect;
 use crate::lexer::{Reading, Scan, ScanFrom, Token, TokenKind, code, scan_one, tokenize_with};
+use crate::refusal::unquoted;
 
 /// A piece of a dump file, in file order.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -192,7 +193,7 @@ pub struct Splitter {
 }
 
 impl Splitter {
-    /// The longest statement, client command line or COPY line (arch §6.2).
+    /// The longest statement, client command line or COPY line.
     pub const CAP: usize = 256 << 20;
 
     /// A splitter reading as a fresh session of `d` does ([`Reading::of`]).
@@ -544,7 +545,9 @@ impl Meta {
         self.from = word && text.eq_ignore_ascii_case("from");
         if word || t.kind == TokenKind::QuotedIdent {
             let raw = buf.get(t.range.clone()).unwrap_or_default();
-            let part = if word { NamePart { text: String::from_utf8_lossy(raw).into_owned(), quoted: false } } else { unquote(raw) };
+            let raw = String::from_utf8_lossy(raw);
+            let text = if word { Some(raw.into_owned()) } else { unquoted(&raw, '\\') };
+            let part = NamePart { text: text.unwrap_or_default(), quoted: !word };
             if !self.dot {
                 self.flush();
             }
@@ -568,30 +571,6 @@ impl Meta {
             }
         }
     }
-}
-
-/// A quoted name's text: its quotes removed, a doubled closing quote made single.
-fn unquote(raw: &[u8]) -> NamePart {
-    let (open, rest) = match raw.split_first() {
-        Some((&o, rest)) => (o, rest),
-        None => return NamePart { text: String::new(), quoted: true },
-    };
-    // `U&"…"` (Postgres): the escapes are left as written.
-    let (close, inner) = match open {
-        b'[' => (b']', rest),
-        b'U' | b'u' => (b'"', rest.get(2..).unwrap_or_default()),
-        q => (q, rest),
-    };
-    let inner = inner.strip_suffix(&[close]).unwrap_or(inner);
-    // A bracketed name has no escape; in the others a doubled closing quote is one.
-    let doubles = open != b'[';
-    let mut out = Vec::with_capacity(inner.len());
-    let mut i = 0;
-    while let Some(&c) = inner.get(i) {
-        out.push(c);
-        i += if doubles && c == close && inner.get(i + 1) == Some(&close) { 2 } else { 1 };
-    }
-    NamePart { text: String::from_utf8_lossy(&out).into_owned(), quoted: true }
 }
 
 #[cfg(test)]
@@ -795,7 +774,7 @@ mod tests {
         assert_eq!(texts(&sandbox), ["/*!40101 SET @a = 1 */"]);
     }
 
-    /// Second review N1: the file sets `NO_BACKSLASH_ESCAPES`; the server reports it, the
+    /// The file sets `NO_BACKSLASH_ESCAPES` through a variable; the server reports it, the
     /// executor passes it on, and the next statement is read as the server reads it.
     #[test]
     fn lexing_state_from_the_server_changes_the_next_statement() {
