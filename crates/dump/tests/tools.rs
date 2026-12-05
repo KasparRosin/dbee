@@ -193,6 +193,23 @@ fn pg_export_picks_the_servers_major_else_the_lowest_above() {
     assert_eq!(choose(&[other], &export(14, 25)).misfits[0], Some(Misfit::WrongFamily { is: ToolFamily::Mysql, needed: ToolFamily::Postgres }));
 }
 
+/// Of two sets of the chosen major, the newer minor: a 14.3 found first never wins over a 14.25.
+#[test]
+fn pg_export_takes_the_newest_minor_of_its_major() {
+    let root = scratch("pgminor");
+    pg_set(&root.join("usr/lib/postgresql/14/bin"), "14.3", None);
+    pg_set(&root.join("usr/pgsql-14/bin"), "14.25", None);
+    pg_set(&root.join("usr/pgsql-16/bin"), "16.9", None);
+    let found = search(&env(&root), ToolFamily::Postgres).found;
+    assert_eq!(found.len(), 3, "{found:?}");
+    assert_eq!(found[0].folder, root.join("usr/lib/postgresql/14/bin"), "the 14.3 is found first");
+    let export = Need::Export { family: ToolFamily::Postgres, server: v(14, 1) };
+    assert_eq!(chosen_folder(&found, &export), Some(root.join("usr/pgsql-14/bin")));
+    // Equal versions: the first found.
+    let twice = [found[1].clone(), found[1].clone()];
+    assert_eq!(choose(&twice, &export).chosen, Some(0));
+}
+
 #[test]
 fn needs_tool17_from_17_on() {
     let root = scratch("tool17");
@@ -299,6 +316,28 @@ fn dbee_tools_path_comes_before_path() {
     e.picks = vec![];
     e.path = vec![tools.clone(), on_path.clone(), os.clone()];
     assert_eq!(folders(&e), vec![tools, on_path, os]);
+}
+
+/// An isolated run searches only `DBEE_TOOLS_PATH` and the pick: nothing on `PATH` or in the
+/// OS folders is started, not even for its version. `found_major` keeps exactly one major.
+#[test]
+fn isolated_search_reads_only_the_listed_folders() {
+    let root = scratch("listed");
+    let log = root.join("ran.log");
+    let listed = root.join("listed");
+    pg_set(&listed, "14.20", Some(&log));
+    pg_set(&listed.join("18"), "18.1", Some(&log));
+    let mut e = ToolEnv::listed_only(vec![listed.clone(), listed.join("18")], Vec::new());
+    e.path = Vec::new();
+    let found = search(&e, ToolFamily::Postgres);
+    assert_eq!(found.found.iter().map(|f| f.folder.clone()).collect::<Vec<_>>(), [listed.clone(), listed.join("18")]);
+    assert!(log_lines(&log).iter().all(|l| l.starts_with(listed.to_str().unwrap())), "{:?}", log_lines(&log));
+    // Nothing of this machine's PATH or OS folders: on the dev image /usr/lib/postgresql holds sets.
+    assert_eq!(found.found.len(), 2);
+    assert_eq!(dbee_dump::tools::found_major(&found, ToolFamily::Postgres, 18).map(|f| f.folder), Some(listed.join("18")));
+    assert_eq!(dbee_dump::tools::found_major(&found, ToolFamily::Postgres, 14).map(|f| f.folder), Some(listed.clone()));
+    assert_eq!(dbee_dump::tools::found_major(&found, ToolFamily::Postgres, 16), None);
+    assert_eq!(dbee_dump::tools::found_major(&found, ToolFamily::Mysql, 14), None);
 }
 
 #[test]

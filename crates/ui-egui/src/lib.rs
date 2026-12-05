@@ -11,6 +11,7 @@ pub mod conn_form;
 pub mod connections;
 pub mod control;
 pub mod control_server;
+pub mod database_dialogs;
 pub mod dialogs;
 pub mod editors;
 pub mod export_dialog;

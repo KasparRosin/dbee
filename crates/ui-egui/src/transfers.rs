@@ -38,6 +38,10 @@ pub(crate) const OPEN_TABLE_FIRST: &str = "Open a table first.";
 pub(crate) const ENTRIES: &[&str] =
     &["table.export", "table.import", "schema.exportTables", "schema.importNewTable", "query.export", "database.export", "database.import"];
 
+/// Why a query result's export is off while its query runs: the result bar's EXPORT and Query ▸
+/// Export Result… alike (flows §1).
+pub(crate) const WAIT_FOR_THE_QUERY: &str = "Wait for the query to finish.";
+
 /// The commands that act on the active table tab from the File menu.
 const ON_TABLE_TAB: &[&str] = &["table.export", "table.import"];
 
@@ -56,15 +60,20 @@ pub(crate) fn words(reason: &str) -> String {
     }
 }
 
-/// The File menu's M4 entries as the window shows them: each reason in M4's words, and Export
-/// Table… and Import into Table… off with [`OPEN_TABLE_FIRST`] while no table tab is active (an
-/// engine reason, such as no connection, comes first).
+/// The menus' M4 entries as the window shows them: each reason in M4's words; Export Table… and
+/// Import into Table… off with [`OPEN_TABLE_FIRST`] while no table tab is active, and Export
+/// Result… with [`WAIT_FOR_THE_QUERY`] while the active query tab runs, as the result bar's EXPORT
+/// (an engine reason, such as no connection, comes first).
 pub(crate) fn file_menu(state: &State, commands: &mut [CommandInfo]) {
     let table_tab = matches!(state.active_tab(), Some(Tab::Table(_)));
+    let query_runs = matches!(state.active_tab(), Some(Tab::Query(q)) if q.running.is_some());
     for c in commands.iter_mut().filter(|c| ENTRIES.contains(&c.id)) {
         if c.enabled && !table_tab && ON_TABLE_TAB.contains(&c.id) {
             c.enabled = false;
             c.disabled_reason = Some(OPEN_TABLE_FIRST.into());
+        } else if c.enabled && query_runs && c.id == "query.export" {
+            c.enabled = false;
+            c.disabled_reason = Some(WAIT_FOR_THE_QUERY.into());
         } else if let Some(why) = c.disabled_reason.take() {
             c.disabled_reason = Some(words(&why));
         }
@@ -133,16 +142,44 @@ fn hover(t: &Transfer, export: bool, object: Option<&str>, rows: Option<u64>, to
     }
 }
 
-/// The commands whose job is one export.
-const EXPORTS: &[&str] = &["table.export", "query.export"];
+/// The commands whose job is one export: a file, a folder of files (several tables), or a
+/// database's file.
+const EXPORTS: &[&str] = &["table.export", "query.export", "schema.exportTables", "database.export"];
 
-/// The notice for the end of `command`'s job with `result`, when the command is an export:
-/// `Some(None)` says nothing (a cancel), `None` is not an export's.
-pub(crate) fn ended(command: &str, result: &Result<Json, EngineError>) -> Option<Option<Notice>> {
+/// The notice for the end of `command`'s job, run with `params`, with `result`, when the command
+/// is an export (`database` names the database a database export wrote): `Some(None)` says
+/// nothing (a cancel), `None` is not an export's.
+pub(crate) fn ended(command: &str, params: &Json, result: &Result<Json, EngineError>, database: &str) -> Option<Option<Notice>> {
     if !EXPORTS.contains(&command) {
         return None;
     }
     Some(match result {
+        // `Exported shop to shop-2026-12-05-1432.dump.`, or with tables picked `Exported 3
+        // tables of shop to …` (flows-db §5.1).
+        Ok(done) if command == "database.export" => {
+            let path = done["path"].as_str().unwrap_or_default();
+            let name = std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let text = match params["tables"].as_array().map(Vec::len) {
+                Some(1) => Words::from("Exported 1 table of ").name(database).plain(" to "),
+                Some(n) => Words::from(format!("Exported {} tables of ", thousands(n as u64))).name(database).plain(" to "),
+                None => Words::from("Exported ").name(database).plain(" to "),
+            };
+            Some(Notice::new(Kind::Success, text.name(name).plain(".")).action("Open folder", "ui.showInFolder", json!({ "path": path })))
+        }
+        Err(e) if command == "database.export" && e.code() != "cancelled" => {
+            Some(Notice::new(Kind::Error, Words::from("The export of ").name(database).plain(" failed. No file was written.")).stays())
+        }
+        Ok(done) if command == "schema.exportTables" => {
+            // `Exported 3 tables, 61,904 rows, to shop-2026-12-05-1432` (flows §3.3).
+            let folder = done["folder"].as_str().unwrap_or_default();
+            let name = std::path::Path::new(folder).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let tables = done["files"].as_array().map_or(0, Vec::len);
+            let tables = if tables == 1 { "1 table".to_owned() } else { format!("{} tables", thousands(tables as u64)) };
+            let rows = done["rows"].as_u64().unwrap_or(0);
+            let rows = if rows == 1 { "1 row".to_owned() } else { format!("{} rows", thousands(rows)) };
+            let text = Words::from(format!("Exported {tables}, {rows}, to ")).name(name);
+            Some(Notice::new(Kind::Success, text).action("Open folder", "ui.showInFolder", json!({ "path": folder })))
+        }
         Ok(done) => {
             let path = done["path"].as_str().unwrap_or_default();
             let name = std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -235,6 +272,20 @@ impl ExportCell {
             (None, None) => r,
         };
         tags.tag_value_as(id, &r, json!({ "state": state, "share": share }), self.cell != Cell::Off);
+    }
+}
+
+/// The open tab transfer `t` runs from (flows §3.2): the tab it names, or a table tab of its
+/// table on its connection; `None` when that tab is closed, or it ran from the tree or a menu with
+/// no such tab.
+pub(crate) fn tab_of(state: &State, t: &Transfer) -> Option<dbee_engine::TabId> {
+    match &t.from {
+        dbee_engine::transfers::TransferFrom::Tab(id) => state.tab(*id).map(Tab::id),
+        dbee_engine::transfers::TransferFrom::Table(table) => state.tabs.iter().find_map(|tab| match tab {
+            Tab::Table(tt) if tab.connection() == Some(t.connection) && tt.table.schema == table.schema && tt.table.name == table.name => Some(tt.id),
+            _ => None,
+        }),
+        _ => None,
     }
 }
 

@@ -11,6 +11,10 @@
 //! here: [`after_connect`] (after every successful connect) and [`replace_blocks`] (in the table
 //! tabs' refusals).
 
+mod export;
+mod tools;
+
+use dbee_config::DbKind;
 use dbee_config::settings::{Folder, ToolFamily, load_folder};
 use dbee_core::TableRef;
 use serde::Serialize;
@@ -368,6 +372,10 @@ pub enum Known {
     AuthPlugin,
     Deadlock,
     OlderTarget,
+    /// The server refused the login's password (`object`: the user).
+    PasswordWrong,
+    /// The database to dump is not there (`object`: its name).
+    DatabaseMissing,
 }
 
 /// Where a file comes from and where it goes: `{file: "PostgreSQL 18", server: "PostgreSQL 14"}`.
@@ -572,6 +580,7 @@ fn export(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
             })
             .unwrap_or_default();
         let tool = s.state.tools.iter().find(|(c, _)| *c == id).map(|(_, t)| t.clone());
+        let needs_tool17 = needs_tool17(s, id, tool.as_ref());
         let data = json!({
             "connection": id,
             "database": database,
@@ -580,17 +589,90 @@ fn export(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
             "suggested": Json::Null,
             "folder": load_folder(s.config_dir.as_deref(), Folder::Export),
             "nonTransactional": [],
-            "needsTool17": false,
+            "needsTool17": needs_tool17,
         });
         return open_dialog(s, "exportDatabase", data);
     }
-    p::opt_one_of(params, "what", &["both", "structure", "data"])?;
-    p::opt_one_of(params, "format", &["archive", "sql"])?;
-    tables_param(params, "tables")?;
-    p::bool_or(params, "keepOwners", false)?;
-    p::bool_or(params, "force", false)?;
-    needed_path(s, params, "path")?;
-    Err(comes_later())
+    let what = p::opt_one_of(params, "what", &["both", "structure", "data"])?;
+    let format = p::opt_one_of(params, "format", &["archive", "sql"])?;
+    let tables = tables_param(params, "tables")?;
+    let keep_owners = p::bool_or(params, "keepOwners", false)?;
+    let force = p::bool_or(params, "force", false)?;
+    let path = needed_path(s, params, "path")?;
+    let ask = tools::export_ask(s, id);
+    let c = s.state.connection(Which::Id(id)).ok_or_else(|| super::disabled(super::NOT_CONNECTED))?;
+    if c.config.kind != DbKind::Postgres {
+        // MySQL, MariaDB and SQLite come with M4.29.
+        return Err(comes_later());
+    }
+    // An isolated run: the tool's target is checked like `connection.open`'s, before any tool
+    // starts (arch §3.6 Q11; through SSH the SSH server counts).
+    crate::allowed::check_target(s.allowed_targets.as_deref(), &c.config)?;
+    // What `database.findTools` found, until LOOK AGAIN runs it again: a refusal or a missing
+    // tool is answered at once (the export's job searches only without it).
+    if let Some((_, cached)) = s.state.tools.iter().find(|(c, _)| *c == id) {
+        if let Some(r) = &cached.refusal {
+            let message = r.why.message.clone();
+            return Err(DatabaseError::ToolRefused(r.clone()).into_error(message));
+        }
+        if cached.chosen.is_none() {
+            let message = tools::missing_message(&cached.needs);
+            return Err(DatabaseError::ToolMissing(Box::new(cached.clone())).into_error(message));
+        }
+    }
+    // The destination, at once: a file there is asked about, a folder refused.
+    if !force && std::fs::symlink_metadata(&path).is_ok() {
+        return Err(export::part_failed(&path, dbee_driver::PartError::Exists(path.clone())));
+    }
+    if path.is_dir() {
+        return Err(export::part_failed(&path, dbee_driver::PartError::NotAFile(path.clone())));
+    }
+    let password = c.credentials.password.clone().unwrap_or_default();
+    if dbee_dump::secrets::pgpass_line(&password).is_err() {
+        return Err(export::password_unfit());
+    }
+    // Armed, the fake runs from here on: after every real refusal (fakes-howto "What the fakes are").
+    #[cfg(feature = "fakes")]
+    if s.fakes.is_some() {
+        return Err(comes_later());
+    }
+    let ask = ask.ok_or_else(|| super::disabled(super::NOT_CONNECTED))?;
+    let own = database.as_deref().is_none_or(|d| d == c.config.database);
+    let items = match (&tables, what) {
+        (_, Some("structure")) => None,
+        (Some(tables), _) => u64::try_from(tables.len()).ok(),
+        (None, _) if own => u64::try_from(
+            c.catalog.schemas.iter().filter(|sc| !sc.system).flat_map(|sc| &sc.tables).filter(|t| t.kind == dbee_core::RelKind::Table).count(),
+        )
+        .ok(),
+        (None, _) => None,
+    };
+    let plan = export::Plan {
+        connection: id,
+        database: database.unwrap_or_else(|| c.config.database.clone()),
+        config: c.config.clone(),
+        password,
+        tunnel: c.tunnel.clone(),
+        server: export::pg_version(c.info.version_num),
+        browse_tls: export::has_tls(c.info.tls),
+        ask,
+        export: export::pg_export(what, format, tables, keep_owners),
+        path,
+        force,
+        allowed_dirs: s.allowed_dirs.clone(),
+        items,
+    };
+    export::start(s, plan)
+}
+
+/// The dialog's `needsTool17` (arch §5.1): the file will need a tool of 17 or newer to read it.
+/// From the tool `database.findTools` chose when it ran; else from the server, whose own major
+/// or a newer one an export runs.
+fn needs_tool17(s: &Session, id: ConnectionId, tool: Option<&ToolState>) -> bool {
+    let from_tool = tool.and_then(|t| t.chosen.as_ref()).and_then(|c| dbee_dump::tools::Version::parse(&c.version)).map(|v| v.major >= 17);
+    let from_server =
+        || s.state.connection(Which::Id(id)).is_some_and(|c| c.config.kind == DbKind::Postgres && export::pg_version(c.info.version_num).major >= 17);
+    from_tool.unwrap_or_else(from_server)
 }
 
 fn import(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
@@ -615,9 +697,32 @@ fn inspect_file(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> 
     Err(comes_later())
 }
 
+/// Searches for the connection's export tool in a job (a search may take minutes: 32 candidates,
+/// 5 s each), and keeps the state for the connection: the export dialog shows it, and
+/// `database.export` answers its refusal or missing tool at once, until this runs again (LOOK
+/// AGAIN). SQLite needs no tool: `null`, at once.
 fn find_tools(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
-    needed_connection(s, params)?;
-    Err(comes_later())
+    let id = needed_connection(s, params)?;
+    #[cfg(feature = "fakes")]
+    if s.fakes.is_some() {
+        return Err(comes_later());
+    }
+    let Some(ask) = tools::export_ask(s, id) else { return Ok(Outcome::Done(Json::Null)) };
+    let job = s.spawn_job("database.findTools", async move {
+        let looked = tokio::task::spawn_blocking(move || tools::look(&dbee_dump::tools::search(&ask.env, ask.family), &ask)).await;
+        let apply: crate::Apply = Box::new(move |s: &mut Session| {
+            let internal = |msg: String| EngineError::Internal { id: "database.findTools".into(), msg };
+            let state = looked.map_err(|e| internal(e.to_string()))?.state;
+            let result = serde_json::to_value(&state).map_err(|e| internal(e.to_string()))?;
+            s.state.tools.retain(|(c, _)| *c != id);
+            if s.state.connection(Which::Id(id)).is_some() {
+                s.state.tools.push((id, state));
+            }
+            Ok(result)
+        });
+        apply
+    });
+    Ok(Outcome::Started(job))
 }
 
 fn set_tool(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
@@ -656,4 +761,339 @@ fn open_database(s: &mut Session, params: &Json) -> Result<Outcome, EngineError>
     }
     p::bool_or(params, "force", false)?;
     Err(comes_later())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use dbee_config::{ConnectionConfig, MemoryStore};
+    use serde_json::json;
+
+    use crate::{Json, Session, SessionOptions, Which};
+    use dbee_config::settings::ToolFamily;
+
+    const T: Duration = Duration::from_secs(30);
+
+    /// A folder of its own under `target/`, with a Postgres set of stubs that leave a mark when
+    /// run for anything.
+    fn stub_set() -> (PathBuf, PathBuf) {
+        stub_set_of("18.1", "")
+    }
+
+    /// [`stub_set`] of `version`, each stub running `before` first (`sleep 2`).
+    fn stub_set_of(version: &str, before: &str) -> (PathBuf, PathBuf) {
+        let dir = dbee_testkit::repo_root().join("target").join("testkit").join("database").join(dbee_testkit::unique("stubs"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mark = dir.join("ran");
+        for tool in ["pg_dump", "pg_restore"] {
+            let path = dir.join(tool);
+            let text = format!("#!/bin/sh\necho \"$@\" >> '{}'\n{before}\necho '{tool} (PostgreSQL) {version}'\n", mark.display());
+            // Written to a new name and renamed: no thread holds the final name open for writing
+            // while another test starts a tool (ETXTBSY).
+            let part = dir.join(format!("{tool}.part"));
+            std::fs::write(&part, text).unwrap();
+            std::fs::set_permissions(&part, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::rename(&part, &path).unwrap();
+        }
+        (dir, mark)
+    }
+
+    /// An isolated session connected to pg14 directly, its tools the stubs, its files in their
+    /// folder.
+    fn isolated_on_pg14(dir: &std::path::Path) -> Option<Session> {
+        let db = dbee_testkit::testdb()?;
+        let server = db.server("pg14")?;
+        let mut s = Session::new(SessionOptions {
+            secrets: Some(Arc::new(MemoryStore::default())),
+            allowed_targets: Some(vec![("127.0.0.1".into(), server.port)]),
+            allowed_dirs: Some(vec![dir.to_path_buf()]),
+            drivers: dbee_drivers::all(),
+            ..SessionOptions::default()
+        })
+        .unwrap();
+        s.set_tool_dirs(vec![dir.to_path_buf()]);
+        let config = ConnectionConfig {
+            host: "127.0.0.1".into(),
+            port: server.port,
+            user: "postgres".into(),
+            database: "dbee".into(),
+            ..ConnectionConfig::default()
+        };
+        s.run_blocking("connection.open", json!({ "config": config, "password": db.password }), T).unwrap();
+        Some(s)
+    }
+
+    /// An isolated run refuses a tool's target outside its list before any tool starts (arch §3.6
+    /// Q11): not even the search runs a candidate for its version.
+    #[test]
+    fn isolated_run_refuses_a_target_outside_allowed() {
+        dbee_testkit::require_testdb!();
+        let (dir, mark) = stub_set();
+        let mut s = isolated_on_pg14(&dir).unwrap();
+        // The list no longer holds the connection's target (as `allowed.rs`'s reconnect test does).
+        s.allowed_targets = Some(vec![("127.0.0.1".into(), 1)]);
+        let e = s.execute("database.export", json!({ "path": dir.join("d.dump") })).unwrap_err();
+        assert_eq!(e.code(), "config", "{e}");
+        assert!(e.to_string().contains("this isolated run may only connect to the test servers"), "{e}");
+        assert!(!s.busy(), "refused before any job started");
+        assert!(!mark.exists(), "no tool was started, not even for its version");
+        assert!(!dir.join("d.dump").exists());
+    }
+
+    /// A password the password file cannot carry is `toolRefused` `passwordUnfit`, at once.
+    #[test]
+    fn a_password_with_a_line_break_is_refused() {
+        dbee_testkit::require_testdb!();
+        let (dir, mark) = stub_set();
+        let mut s = isolated_on_pg14(&dir).unwrap();
+        for unfit in ["a\nb", "a\rb", "a\0b", &"x".repeat(dbee_dump::secrets::PASSWORD_MAX + 1)] {
+            s.state.connection_mut(Which::Active).unwrap().credentials.password = Some(unfit.to_owned());
+            let e = s.execute("database.export", json!({ "path": dir.join("d.dump") })).unwrap_err();
+            assert_eq!(e.code(), "toolRefused", "{e}");
+            let d = e.data();
+            assert_eq!(
+                (&d["code"], &d["why"]["code"], &d["whatToDo"]["code"]),
+                (&json!("passwordUnfit"), &json!("passwordUnfit"), &json!("changePassword"))
+            );
+            assert!(!e.to_string().contains(unfit));
+            assert!(!s.busy());
+        }
+        assert!(!mark.exists());
+    }
+
+    // ---- database.findTools (card M4.28) ---------------------------------------------------------
+
+    /// `database.findTools` on the active connection, waited for.
+    fn find_tools(s: &mut Session) -> serde_json::Value {
+        s.run_blocking("database.findTools", json!({}), T).unwrap_or_else(|e| panic!("{e} {}", e.data()))
+    }
+
+    /// The export dialog's `tool`.
+    fn dialog_tool(s: &mut Session) -> serde_json::Value {
+        s.execute("database.export", json!({ "dialog": true })).unwrap();
+        let requests = std::mem::take(&mut s.ui_requests);
+        match requests.into_iter().rev().find(|r| matches!(r, crate::UiRequest::Dialog { name: "exportDatabase", .. })) {
+            Some(crate::UiRequest::Dialog { data, .. }) => data["tool"].clone(),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// The search can take minutes (32 candidates, 5 s each): the command answers with a job at
+    /// once, and the state comes as the job's result.
+    #[test]
+    fn find_tools_runs_as_a_job() {
+        dbee_testkit::require_testdb!();
+        let (dir, _) = stub_set_of("14.25", "sleep 2");
+        let mut s = isolated_on_pg14(&dir).unwrap();
+        let asked = std::time::Instant::now();
+        let job = match s.execute("database.findTools", json!({})) {
+            Ok(crate::Outcome::Started(job)) => job,
+            other => panic!("not a job: {other:?}"),
+        };
+        assert!(asked.elapsed() < Duration::from_secs(1), "answered on its own turn: {:?}", asked.elapsed());
+        assert_eq!(s.inspect()["tools"], json!([]), "nothing cached before the search ends");
+        let state = s.wait(job, T).unwrap();
+        assert_eq!((&state["chosen"]["version"], &state["chosen"]["path"]), (&json!("14.25"), &json!(dir.join("pg_dump"))));
+    }
+
+    /// Only a set older than the server: no tool chosen, the set listed with why in words, and
+    /// what to install on this machine; an export then answers `toolMissing` with that state.
+    #[test]
+    fn find_tools_missing_gives_tool_missing() {
+        dbee_testkit::require_testdb!();
+        let (dir, _) = stub_set_of("13.9", "");
+        let mut s = isolated_on_pg14(&dir).unwrap();
+        let state = find_tools(&mut s);
+        let mut keys: Vec<&String> = state.as_object().unwrap().keys().collect();
+        keys.sort();
+        assert_eq!(keys, ["chosen", "family", "found", "install", "needs", "refusal", "sandboxed"]);
+        assert_eq!((&state["family"], &state["needs"]), (&json!("postgres"), &json!({ "tool": "pg_dump", "atLeast": "14" })));
+        assert_eq!((&state["chosen"], &state["refusal"], &state["sandboxed"]), (&Json::Null, &Json::Null, &json!(false)));
+        assert_eq!(
+            state["found"],
+            json!([{ "tool": "pg_dump", "version": "13.9", "path": dir.join("pg_dump"), "fits": false, "why": { "code": "tooOld", "message": "older than 14" } }])
+        );
+        // The hint is this machine's, as the table gives it.
+        let release = std::fs::read_to_string("/etc/os-release").ok().and_then(|t| dbee_dump::tools::OsRelease::parse(&t));
+        let hint = dbee_dump::tools::install_hint(
+            dbee_dump::tools::Os::current(),
+            release.as_ref(),
+            ToolFamily::Postgres,
+            dbee_dump::tools::Version { major: 14, minor: 0, patch: 0 },
+            false,
+        );
+        assert_eq!(state["install"], serde_json::to_value(super::tools::install(hint)).unwrap(), "{state}");
+        assert!(!state["install"]["line"].as_str().unwrap().is_empty());
+        let e = s.execute("database.export", json!({ "path": dir.join("d.dump") })).unwrap_err();
+        assert_eq!((e.code(), e.data()), ("toolMissing", state));
+    }
+
+    /// `verify-full` without a CA file and only a libpq older than 16: the tool is chosen, and the
+    /// refusal comes with it; an export answers it as `toolRefused` at once. A set of 16 or newer
+    /// beside it is taken instead, and nothing is refused.
+    #[test]
+    fn find_tools_reports_refusal_and_export_answers_tool_refused() {
+        dbee_testkit::require_testdb!();
+        let (dir, mark) = stub_set_of("14.25", "");
+        let mut s = isolated_on_pg14(&dir).unwrap();
+        {
+            let c = s.state.connection_mut(Which::Active).unwrap();
+            c.config.ssl_mode = dbee_config::SslMode::VerifyFull;
+            c.config.ca_file = None;
+        }
+        let state = find_tools(&mut s);
+        assert_eq!(state["chosen"]["version"], "14.25");
+        let refusal = &state["refusal"];
+        assert_eq!(
+            (&refusal["code"], &refusal["why"]["code"], &refusal["whatToDo"]["code"]),
+            (&json!("verifyFullWithoutCa"), &json!("verifyFullWithoutCa"), &json!("setCaFile")),
+            "{state}"
+        );
+        assert!(refusal["why"]["message"].as_str().unwrap().contains("16"), "{refusal}");
+        assert_eq!(state["install"], Json::Null);
+        std::fs::remove_file(&mark).unwrap();
+        let e = s.execute("database.export", json!({ "path": dir.join("d.dump") })).unwrap_err();
+        assert_eq!((e.code(), &e.data()), ("toolRefused", refusal), "{e}");
+        assert!(!s.busy() && !mark.exists(), "answered before any job or tool");
+
+        let (newer, _) = stub_set_of("16.4", "");
+        s.set_tool_dirs(vec![dir.clone(), newer.clone()]);
+        if let Some(allowed) = s.allowed_dirs.as_mut() {
+            allowed.push(newer.clone());
+        }
+        let state = find_tools(&mut s);
+        assert_eq!((&state["chosen"]["path"], &state["refusal"]), (&json!(newer.join("pg_dump")), &Json::Null), "{state}");
+    }
+
+    /// In a Flatpak build nothing is searched or run: the state says so, with the sandbox's
+    /// refusal, and an export answers it. Run in a child process of this test binary with
+    /// `FLATPAK_ID` set, since the variable is read from the process's environment.
+    #[test]
+    fn find_tools_sandboxed_in_flatpak() {
+        dbee_testkit::require_testdb!();
+        if std::env::var_os("FLATPAK_ID").is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "cmd::database::tests::find_tools_sandboxed_in_flatpak", "--nocapture", "--test-threads=1"])
+                .env("FLATPAK_ID", "dev.rosin.dbee")
+                .output()
+                .unwrap();
+            let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            assert!(out.status.success() && text.contains("1 passed"), "{text}");
+            return;
+        }
+        let (dir, mark) = stub_set_of("18.1", "");
+        let mut s = isolated_on_pg14(&dir).unwrap();
+        let state = find_tools(&mut s);
+        assert_eq!(
+            (&state["sandboxed"], &state["found"], &state["chosen"], &state["install"]),
+            (&json!(true), &json!([]), &Json::Null, &Json::Null),
+            "{state}"
+        );
+        let refusal = &state["refusal"];
+        assert_eq!(
+            (&refusal["code"], &refusal["why"]["code"], &refusal["whatToDo"]["code"]),
+            (&json!("sandboxed"), &json!("sandboxed"), &json!("useAnotherBuild"))
+        );
+        assert!(refusal["whatToDo"]["message"].as_str().unwrap().contains(".deb, .rpm or AppImage"), "{refusal}");
+        assert!(!mark.exists(), "nothing was run");
+        let e = s.execute("database.export", json!({ "path": dir.join("d.dump") })).unwrap_err();
+        assert_eq!((e.code(), &e.data()), ("toolRefused", refusal));
+        assert!(!mark.exists());
+    }
+
+    /// The state is kept per connection and the dialog shows it; a tool installed later is not
+    /// seen (the export still answers from what was found) until LOOK AGAIN runs the search again.
+    #[test]
+    fn find_tools_is_cached_until_look_again() {
+        dbee_testkit::require_testdb!();
+        let (old, _) = stub_set_of("13.9", "");
+        let mut s = isolated_on_pg14(&old).unwrap();
+        let missing = find_tools(&mut s);
+        let id = s.state.connection(Which::Active).unwrap().id;
+        assert_eq!(s.inspect()["tools"], json!([{ "connection": id, "tools": missing }]));
+        assert_eq!(dialog_tool(&mut s), missing);
+
+        let (fits, mark) = stub_set_of("14.25", "");
+        s.set_tool_dirs(vec![old.clone(), fits.clone()]);
+        let e = s.execute("database.export", json!({ "path": old.join("d.dump") })).unwrap_err();
+        assert_eq!((e.code(), e.data()), ("toolMissing", missing.clone()), "from the cache");
+        assert!(!mark.exists(), "the new set was not looked at");
+        assert_eq!(dialog_tool(&mut s), missing);
+
+        let found = find_tools(&mut s);
+        assert_eq!(found["chosen"]["version"], "14.25");
+        assert_eq!(s.inspect()["tools"], json!([{ "connection": id, "tools": found }]), "replaced, not added");
+        assert_eq!(dialog_tool(&mut s), found);
+        // Closing the connection drops it.
+        s.run_blocking("connection.close", json!({ "force": true }), T).unwrap();
+        assert_eq!(s.inspect()["tools"], json!([]));
+    }
+
+    /// Without a cached state the export searches in its job, so a missing tool comes late, as
+    /// the job's error; once `database.findTools` has cached it, the export answers at once.
+    #[test]
+    fn export_answers_tool_missing_at_once_from_the_cache() {
+        dbee_testkit::require_testdb!();
+        let (dir, _) = stub_set_of("13.9", "");
+        let mut s = isolated_on_pg14(&dir).unwrap();
+        let path = dir.join("d.dump");
+        let job = match s.execute("database.export", json!({ "path": path })) {
+            Ok(crate::Outcome::Started(job)) => job,
+            other => panic!("no cache: the job searches: {other:?}"),
+        };
+        let late = s.wait(job, T).unwrap_err();
+        assert_eq!(late.code(), "toolMissing");
+        let state = find_tools(&mut s);
+        assert_eq!(late.data(), state, "the job's state and findTools' are the same");
+        let e = s.execute("database.export", json!({ "path": path })).unwrap_err();
+        assert_eq!((e.code(), e.data()), ("toolMissing", state));
+        assert!(!s.busy());
+        assert!(!path.exists());
+    }
+
+    /// Through SSH, a target the SSH server refuses: the export says the forward's reason, not
+    /// the tool's "connection closed".
+    #[test]
+    fn a_forward_the_ssh_server_refuses_says_why() {
+        let db = dbee_testkit::require_testdb!();
+        let set = dbee_dump::tools::search(&dbee_dump::tools::ToolEnv::of_this_machine(Vec::new(), Vec::new()), ToolFamily::Postgres);
+        let tool = dbee_testkit::require_tool!(dbee_dump::tools::found_major(&set, ToolFamily::Postgres, 18), "pg_dump 18");
+        let server = db.server("pgnew").unwrap();
+        let home = dbee_testkit::temp_home(Some(&db.keys.plain), Some(&db.sshd.known_hosts_line));
+        let mut s = Session::new(SessionOptions {
+            secrets: Some(Arc::new(MemoryStore::default())),
+            ssh: dbee_ssh::SshEnv { ssh_dir: Some(home.ssh_dir()), agent: dbee_ssh::AgentSource::None },
+            drivers: dbee_drivers::all(),
+            ..SessionOptions::default()
+        })
+        .unwrap();
+        s.set_tool_dirs(vec![tool.folder.clone()]);
+        let config = ConnectionConfig {
+            host: server.name.clone(),
+            port: server.service_port,
+            user: "postgres".into(),
+            database: "dbee".into(),
+            ssh: Some(dbee_config::SshConfig {
+                host: "127.0.0.1".into(),
+                port: db.sshd.port,
+                user: db.sshd.user.clone(),
+                auth: dbee_config::SshAuth::Key { path: None },
+                ..dbee_config::SshConfig::default()
+            }),
+            ..ConnectionConfig::default()
+        };
+        s.run_blocking("connection.open", json!({ "config": config, "password": db.password }), T).unwrap();
+        // The sshd forwards only to the database ports: its own port 22 behind it is refused.
+        s.state.connection_mut(Which::Active).unwrap().config.port = 22;
+        let path = home.home.join("d.dump");
+        let e = s.run_blocking("database.export", json!({ "path": path }), T).unwrap_err();
+        assert_ne!(e.code(), "toolFailed", "{e} {}", e.data());
+        let message = e.to_string();
+        assert!(message.contains(&format!("{}:22", server.name)) && message.contains("SSH"), "{message}");
+        assert!(!path.exists());
+    }
 }

@@ -946,8 +946,8 @@ fn m4_commands_refuse_on_read_only() {
 fn m4_commands_answer_comes_later() {
     let mut s = m4_session(false);
     query_with_result(&mut s);
-    // `table.export`, `schema.exportTables` and `query.export` run (`crates/engine/tests/export.rs`,
-    // `query_export.rs`).
+    // `table.export`, `schema.exportTables`, `query.export` (`crates/engine/tests/export.rs`,
+    // `query_export.rs`) and `database.findTools` (`cmd::database`'s tests) run.
     let runs = [
         (
             "table.import",
@@ -955,10 +955,8 @@ fn m4_commands_answer_comes_later() {
         ),
         ("schema.importNewTable", json!({ "schema": "shop", "path": "/tmp/in.json", "newColumns": [{ "from": "a", "name": "a", "type": "text" }] })),
         ("import.preview", json!({ "tab": 1, "path": "/tmp/in.csv", "encoding": "windows-1257", "rows": 100 })),
-        ("database.export", json!({ "path": "/tmp/shop.dump", "format": "archive", "tables": [{ "schema": "shop", "table": "orders" }] })),
         ("database.import", json!({ "path": "/tmp/shop.dump", "into": "replace" })),
         ("database.inspectFile", json!({ "path": "/tmp/shop.dump" })),
-        ("database.findTools", json!({})),
         ("database.setTool", json!({ "family": "postgres", "path": null })),
         ("database.undoInterrupted", json!({ "journal": "1" })),
     ];
@@ -972,6 +970,7 @@ fn m4_commands_answer_comes_later() {
         ("import.preview", json!({ "tab": 1, "path": "/tmp/in.csv", "rows": 101 })),
         ("table.import", json!({ "schema": "shop", "table": "orders", "path": "/tmp/in.csv", "columns": [{ "table": "id", "from": true }] })),
         ("database.import", json!({ "path": "/tmp/shop.dump" })),
+        ("database.export", json!({ "path": "/tmp/shop.dump", "format": "zip" })),
         ("database.setTool", json!({ "family": "sqlite", "path": null })),
     ] {
         assert!(matches!(s.execute(id, params.clone()), Err(EngineError::BadParams { .. })), "{id} {params}");

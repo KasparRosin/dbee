@@ -15,6 +15,13 @@
 //!   a run still goes in it (`end`). The close it runs again says how it went in a toast
 //!   ([`ended`]).
 //!
+//! A close while a transfer runs (`needsConfirm` `transferRunning`) asks in the transfer's own
+//! words, read from `State::transfers` ([`Stopped`], flows §3.2, flows-db §4.3): `Stop the
+//! export?` with STOP EXPORT (`dialog-stop`), or for a quit `Quit anyway?`. Its answer cancels the
+//! transfer and runs the close again, unforced, once the transfer has ended (at most
+//! [`STOP_WAIT`]; then forced), so the close's other questions are still asked; a quit shows the
+//! prompt meanwhile with its buttons off and `Stopping the export to …` (`dialog-waiting`).
+//!
 //! Quitting ([`Origin::Quit`]) closes each connection in turn through these questions
 //! ([`quit_close`]), worded for quitting: `Quit anyway?` and QUIT ANYWAY for `needsConfirm`, and
 //! "Quitting stops it" for a run in the transaction. Both say first what still runs and quitting
@@ -36,7 +43,10 @@
 
 use dbee_config::{ConnectionConfig, DbKind};
 use dbee_engine::cmd::query::{COMMIT_SESSION_LOST, FAILED_COMMIT, NO_TRANSACTION};
-use dbee_engine::{ConnectionId, EndAbout, EngineError, Json, Need, Outcome, Running, State, Tab, TabId, TransactionState, Which};
+use std::time::{Duration, Instant};
+
+use dbee_engine::transfers::{Transfer, TransferFrom, TransferKind};
+use dbee_engine::{ConnectionId, EndAbout, EngineError, JobId, Json, Need, Outcome, Running, State, Tab, TabId, TransactionState, Which};
 use egui::Key;
 use serde_json::json;
 
@@ -53,6 +63,77 @@ use crate::{connections, workspace};
 /// Where a dialog's main button and its Cancel are among its buttons (the first on the right).
 const OK: usize = 0;
 const CANCEL: usize = 1;
+
+/// How long a close or quit waits for a transfer it stopped to end before it closes anyway.
+pub(crate) const STOP_WAIT: Duration = Duration::from_secs(10);
+
+/// A running transfer as the close and quit prompts say it (flows §3.2, flows-db §4.3): its job,
+/// whether it exports, the sentence that it runs, the prompt's last sentence for a close and for a
+/// quit, and the waiting line after QUIT ANYWAY.
+#[derive(Clone, Debug)]
+pub(crate) struct Stopped {
+    job: JobId,
+    export: bool,
+    lead: Words,
+    close: &'static str,
+    quit: &'static str,
+    waiting: Words,
+}
+
+impl Stopped {
+    /// `t` in the prompts' words: an export by its file (several tables by their schema, a
+    /// database by its name), an import by its file or its database.
+    fn of(state: &State, t: &Transfer) -> Stopped {
+        let file = t.file.as_ref().and_then(|f| f.file_name()).map(|f| f.to_string_lossy().into_owned());
+        let database = match &t.from {
+            TransferFrom::Database(Some(d)) => Some(d.clone()),
+            _ => state.connection(Which::Id(t.connection)).map(|c| c.config.database.clone()).filter(|d| !d.is_empty()),
+        }
+        .or_else(|| file.clone())
+        .unwrap_or_default();
+        let named = |before: &str, name: &str, after: &str| Words::from(before).name(name).plain(after);
+        let (lead, waiting) = match (t.kind, &t.from, &file) {
+            (TransferKind::Export, _, Some(f)) => (named("An export to ", f, " is still running."), named("Stopping the export to ", f, "…")),
+            (TransferKind::Export, TransferFrom::Schema(s), None) => {
+                (named("An export of ", s, "'s tables is still running."), named("Stopping the export of ", s, "'s tables…"))
+            }
+            (TransferKind::Export, ..) => (Words::from("An export is still running."), Words::from("Stopping the export…")),
+            (TransferKind::DatabaseExport, ..) => {
+                (named("Exporting ", &database, " is still running."), named("Stopping the export of ", &database, "…"))
+            }
+            (TransferKind::Import, _, Some(f)) => (named("An import from ", f, " is still running."), named("Stopping the import from ", f, "…")),
+            (TransferKind::Import, ..) => (Words::from("An import is still running."), Words::from("Stopping the import…")),
+            (TransferKind::DatabaseImport, ..) => {
+                (named("Importing into ", &database, " is still running."), named("Stopping the import into ", &database, "…"))
+            }
+        };
+        let (close, quit) = match t.kind {
+            TransferKind::Export | TransferKind::DatabaseExport => ("Stopping it leaves no file.", "Quitting stops it, and no file is left."),
+            TransferKind::Import => ("Stopping it writes nothing.", "Quitting stops it. Nothing is written."),
+            TransferKind::DatabaseImport => ("Stopping it changes nothing.", "Quitting stops it, and nothing is changed."),
+        };
+        Stopped { job: t.job, export: t.kind.is_export(), lead, close, quit, waiting }
+    }
+
+    /// The prompt's title and main button: `Stop the export?` and STOP EXPORT, or for a quit
+    /// `Quit anyway?` and QUIT ANYWAY.
+    fn words(&self, quit: bool) -> (&'static str, &'static str, &'static str) {
+        match (quit, self.export) {
+            (true, _) => ("Quit anyway?", "Quit anyway", "dialog-ok"),
+            (false, true) => ("Stop the export?", "Stop export", "dialog-stop"),
+            (false, false) => ("Stop the import?", "Stop import", "dialog-stop"),
+        }
+    }
+}
+
+/// A close waiting for the transfer it stopped: it runs again (unforced) once `job` has ended, or
+/// forced at `until`.
+#[derive(Debug)]
+pub(crate) struct AfterStop {
+    job: JobId,
+    rerun: Rerun,
+    until: Instant,
+}
 
 /// The command that closes a tab.
 pub(crate) const TAB_CLOSE: &str = "tab.close";
@@ -267,6 +348,10 @@ pub(crate) enum Dialog {
     /// Something will be lost: the engine's message, or for a quit what still runs and what is
     /// lost.
     Confirm { text: Words, what: String, rerun: Rerun },
+    /// Closing (or quitting) would stop a transfer: STOP EXPORT / STOP IMPORT, or QUIT ANYWAY.
+    StopTransfer { stopped: Stopped, text: Words, rerun: Rerun },
+    /// After QUIT ANYWAY, the quit prompt waits with its buttons off for the transfer to end.
+    Waiting { stopped: Stopped, after: AfterStop },
     /// Closing would drop a transaction: COMMIT, ROLLBACK or CANCEL.
     EndTransaction { ask: EndAsk, rerun: Rerun },
     /// Deleting a saved connection (and its secrets).
@@ -274,6 +359,8 @@ pub(crate) enum Dialog {
     /// The export of one table or a query result (`table.export`'s `export`, `query.export`'s
     /// `queryExport`: [`crate::export_dialog`]).
     Export(Box<crate::export_dialog::ExportForm>),
+    /// Export Database… (`database.export`'s `exportDatabase`: [`crate::database_dialogs`]).
+    ExportDatabase(Box<crate::database_dialogs::DatabaseForm>),
     /// A dialog a command asked for (`UiRequest::Dialog`) that this window does not draw.
     Requested { name: &'static str },
 }
@@ -294,10 +381,11 @@ impl Dialog {
             Dialog::Secret { ask: SecretAsk::Passphrase { .. }, .. } => "passphrase",
             Dialog::Secret { ask: SecretAsk::Password, .. } => "password",
             Dialog::Secret { ask: SecretAsk::SshPassword, .. } => "sshPassword",
-            Dialog::Confirm { .. } => "confirm",
+            Dialog::Confirm { .. } | Dialog::StopTransfer { .. } | Dialog::Waiting { .. } => "confirm",
             Dialog::EndTransaction { .. } => "transactionEnd",
             Dialog::DeleteConnection { .. } => "deleteConnection",
             Dialog::Export(form) => form.name(),
+            Dialog::ExportDatabase(_) => "exportDatabase",
             Dialog::Requested { name } => name,
         }
     }
@@ -336,6 +424,18 @@ pub(crate) fn ask(app: &mut DbeeApp, e: &EngineError, rerun: Rerun) -> bool {
         Need::SshPassword => {
             let keep = keep_of(app, &rerun);
             secret(SecretAsk::SshPassword, keep, rerun, app)
+        }
+        Need::Confirm { what } if what == dbee_engine::cmd::connection::TRANSFER_RUNNING && transfer_of(app, &rerun).is_some() => {
+            let state = app.session.state();
+            let Some(t) = transfer_of(app, &rerun) else { return false };
+            let stopped = Stopped::of(state, t);
+            let text = if rerun.origin == Origin::Quit {
+                let id = closed_id(&rerun).unwrap_or(t.connection);
+                Stops::on(state, id).said_after(stopped.lead.clone().plain(" ").plain(stopped.quit))
+            } else {
+                stopped.lead.clone().plain(" ").plain(stopped.close)
+            };
+            Dialog::StopTransfer { stopped, text, rerun }
         }
         Need::Confirm { what } => {
             let text = match rerun.origin {
@@ -386,9 +486,56 @@ fn closed_id(rerun: &Rerun) -> Option<ConnectionId> {
 }
 
 /// Quitting would lose something or leave it unfinished, so it asks first: a connection has a
-/// transaction (open, failed or unknown), a query or an Apply running, query text or staged edits.
+/// transaction (open, failed or unknown), a query, an Apply or a transfer running, query text or
+/// staged edits.
 pub(crate) fn quit_asks(state: &State) -> bool {
-    state.connections.iter().any(|c| c.transaction().is_some() || loses(state, c.id) || !Stops::on(state, c.id).is_empty())
+    state.connections.iter().any(|c| {
+        c.transaction().is_some() || loses(state, c.id) || !Stops::on(state, c.id).is_empty() || state.transfers.iter().any(|t| t.connection == c.id)
+    })
+}
+
+/// The transfer running on the connection `rerun`'s close acts on (the active one when it names
+/// none).
+fn transfer_of<'a>(app: &'a DbeeApp, rerun: &Rerun) -> Option<&'a Transfer> {
+    let state = app.session.state();
+    let id = closed_id(rerun).or_else(|| state.connection(Which::Active).map(|c| c.id))?;
+    state.transfers.iter().find(|t| t.connection == id)
+}
+
+/// A close waiting for its stopped transfer: once the transfer has ended it runs again unforced
+/// (its other questions still asked); past [`AfterStop::until`] forced. The quit's waiting prompt
+/// closes then. A rerun asks for the next frame: the window draws one only on input or when asked,
+/// and a quit goes on only in a frame.
+fn after_stop(app: &mut DbeeApp, ctx: &egui::Context) {
+    let ended = |app: &DbeeApp, after: &AfterStop| {
+        let gone = !app.session.state().transfers.iter().any(|t| t.job == after.job);
+        (gone || Instant::now() >= after.until).then_some(!gone)
+    };
+    let waiting = match &app.view.dialog {
+        Some(Dialog::Waiting { after, .. }) => ended(app, after),
+        _ => None,
+    };
+    if let Some(late) = waiting {
+        if let Some(Dialog::Waiting { after, .. }) = app.view.dialog.take() {
+            rerun_after(app, after.rerun, late);
+            ctx.request_repaint();
+        }
+        return;
+    }
+    if let Some(late) = app.view.after_stop.as_ref().and_then(|after| ended(app, after))
+        && let Some(after) = app.view.after_stop.take()
+    {
+        rerun_after(app, after.rerun, late);
+        ctx.request_repaint();
+    } else if app.view.after_stop.is_some() {
+        ctx.request_repaint_after(Duration::from_millis(100));
+    }
+}
+
+/// Runs `rerun` again, with `force` when the transfer outlived the wait.
+fn rerun_after(app: &mut DbeeApp, rerun: Rerun, late: bool) {
+    let params = if late { with(rerun.params, "force", json!(true)) } else { rerun.params };
+    app.start(rerun.command, params, rerun.origin);
 }
 
 /// Closing connection `id` loses query text or staged edits: what its `needsConfirm` asks about.
@@ -500,12 +647,19 @@ enum Act {
     Rerun(Rerun),
     ParseUrl(String),
     Delete(String),
+    /// STOP EXPORT, STOP IMPORT or QUIT ANYWAY on a running transfer.
+    StopTransfer,
 }
 
 /// Draws the dialog, if any, and acts on its buttons.
 pub(crate) fn show(app: &mut DbeeApp, ctx: &egui::Context) {
+    after_stop(app, ctx);
     if matches!(app.view.dialog, Some(Dialog::Export(_))) {
         export(app, ctx);
+        return;
+    }
+    if matches!(app.view.dialog, Some(Dialog::ExportDatabase(_))) {
+        export_database(app, ctx);
         return;
     }
     let act = {
@@ -545,6 +699,18 @@ pub(crate) fn show(app: &mut DbeeApp, ctx: &egui::Context) {
             app.view.dialog = None;
             connections::delete(app, &id);
         }
+        Act::StopTransfer => {
+            let Some(Dialog::StopTransfer { stopped, rerun, .. }) = app.view.dialog.take() else { return };
+            let cancel = crate::transfers::cancel_command(stopped.export);
+            app.start(cancel, json!({ "job": stopped.job }), Origin::Menu);
+            let until = Instant::now().checked_add(STOP_WAIT).unwrap_or_else(Instant::now);
+            let after = AfterStop { job: stopped.job, rerun, until };
+            if after.rerun.origin == Origin::Quit {
+                app.view.dialog = Some(Dialog::Waiting { stopped, after });
+            } else {
+                app.view.after_stop = Some(after);
+            }
+        }
     }
 }
 
@@ -565,6 +731,67 @@ fn export(app: &mut DbeeApp, ctx: &egui::Context) {
             Err(e) => {
                 let kept = match app.view.dialog.as_mut() {
                     Some(Dialog::Export(form)) => form.refused(&e),
+                    _ => false,
+                };
+                if !kept {
+                    app.view.dialog = None;
+                    app.notice(Kind::Error, crate::app::notice_text(&e));
+                }
+            }
+        },
+    }
+}
+
+/// Export Database… ([`crate::database_dialogs`]): the tool as the session knows it (its search
+/// started when the dialog opens), then EXPORT starts the export; an
+/// error it answers at once about the file keeps the dialog.
+fn export_database(app: &mut DbeeApp, ctx: &egui::Context) {
+    use crate::database_dialogs::{Act as Asked, Tool, tool_of};
+    let Some(Dialog::ExportDatabase(form)) = app.view.dialog.as_ref() else { return };
+    let connection = form.connection().clone();
+    let (looking, searched) = (form.looking, form.searched);
+    let running = looking.is_some_and(|job| app.session.job_running(job));
+    let state = app.session.state();
+    let mut tool = tool_of(form, state, running, app.view.tool_search_failed.as_deref());
+    if !searched && tool != Tool::None {
+        tool = Tool::Asking;
+        let ran = app.run("database.findTools", json!({ "connection": connection }));
+        if let Some(Dialog::ExportDatabase(form)) = app.view.dialog.as_mut() {
+            form.searched = true;
+            if let Ok(Outcome::Started(job)) = &ran {
+                form.looking = Some(*job);
+            }
+        }
+        match ran {
+            Ok(Outcome::Started(_)) => {}
+            Ok(Outcome::Done(_)) => {}
+            Err(e) => {
+                app.view.tool_search_failed = Some(reason(&e));
+                tool = Tool::Failed(reason(&e));
+            }
+        }
+    } else if tool == Tool::Asking && looking.is_some() && !running {
+        // The search ended without a `ToolState` (it failed).
+        let why = "the search for the tool did not finish".to_owned();
+        app.view.tool_search_failed = Some(why.clone());
+        tool = Tool::Failed(why);
+    }
+    let asked = {
+        let DbeeApp { view, tags, .. } = app;
+        let Some(Dialog::ExportDatabase(form)) = view.dialog.as_mut() else { return };
+        crate::database_dialogs::draw(ctx, form, &tool, &mut view.pick, tags)
+    };
+    match asked {
+        Asked::None => {}
+        Asked::Cancel => {
+            app.view.dialog = None;
+            app.view.tool_search_failed = None;
+        }
+        Asked::Export(params) => match app.start_or_refused("database.export", params) {
+            Ok(()) => app.view.dialog = None,
+            Err(e) => {
+                let kept = match app.view.dialog.as_mut() {
+                    Some(Dialog::ExportDatabase(form)) => form.refused(&e),
                     _ => false,
                 };
                 if !kept {
@@ -719,6 +946,27 @@ fn draw(ctx: &egui::Context, dialog: &mut Dialog, tags: &mut Tags) -> Act {
                 None => Act::None,
             }
         }
+        Dialog::StopTransfer { stopped, text, rerun } => {
+            let (heading, button, tag) = stopped.words(rerun.origin == Origin::Quit);
+            let shown = dialog::Dialog::new(id, heading).text(text.clone()).buttons([Button::danger(button, tag), cancel]).show(ctx);
+            match tagged(tags, &shown, &*text) {
+                Some(OK) => Act::StopTransfer,
+                Some(_) => Act::Cancel,
+                None => Act::None,
+            }
+        }
+        Dialog::Waiting { stopped, .. } => {
+            // The quit prompt as it was, its buttons off, the text line saying what it waits for.
+            let (heading, button, tag) = stopped.words(true);
+            let buttons = [Button::danger(button, tag).enabled(false), Button::outline("Cancel", "dialog-cancel").enabled(false)];
+            let shown = dialog::Dialog::new(id, heading).text(stopped.waiting.clone()).buttons(buttons).show(ctx);
+            tagged(tags, &shown, &stopped.waiting);
+            if let Some(r) = &shown.text {
+                tags.tag_value_as("dialog-waiting", r, stopped.waiting.to_string(), true);
+            }
+            ctx.request_repaint_after(Duration::from_millis(100));
+            Act::None
+        }
         Dialog::EndTransaction { ask, rerun } => {
             let (title, text) = ask.words();
             let only_rollback = ask.only_rollback();
@@ -745,8 +993,8 @@ fn draw(ctx: &egui::Context, dialog: &mut Dialog, tags: &mut Tags) -> Act {
                 None => Act::None,
             }
         }
-        // Drawn by `export` above.
-        Dialog::Export(_) => Act::None,
+        // Drawn by `export` and `export_database` above.
+        Dialog::Export(_) | Dialog::ExportDatabase(_) => Act::None,
         Dialog::Requested { name } => {
             let text = Words::from("A command asked for the “").name(*name).plain("” dialog, which this version of dbee does not have.");
             // Its one button, Close, is its cancel too: Escape presses it.
@@ -817,6 +1065,7 @@ mod tests {
         Rerun(&'static str, Json),
         ParseUrl(String),
         Delete(String),
+        StopTransfer,
     }
 
     /// A dialog drawn by `draw` each frame, with its tags and what it answered.
@@ -843,6 +1092,7 @@ mod tests {
                     Act::Rerun(r) => Some(Done::Rerun(r.command, r.params)),
                     Act::ParseUrl(url) => Some(Done::ParseUrl(url)),
                     Act::Delete(id) => Some(Done::Delete(id)),
+                    Act::StopTransfer => Some(Done::StopTransfer),
                 };
                 s.done.extend(done);
             },
