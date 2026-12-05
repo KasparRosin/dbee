@@ -15,8 +15,9 @@
 //!
 //! Each folder holds a `lock` file its process keeps locked while the folder is in use. The sweep
 //! removes a folder only when it is a real folder (not a link) of this user, named exactly by the
-//! pattern, holding only these files (regular files, not links), and its lock is free: its process
-//! is gone, whatever its pid was reused for.
+//! pattern, holding only these files (regular files, not links), its lock is free (its process
+//! is gone, whatever its pid was reused for), and it is at least ten minutes old (a younger one's
+//! process may not have locked it yet).
 
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -40,8 +41,8 @@ const PREFIX: &str = "dbee-";
 pub const PASSWORD_MAX: usize = 1024;
 /// The most entries of the temp folder the sweep looks at.
 const SWEEP_SCAN_MAX: usize = 10_000;
-/// A folder without its lock file (its process died between making it and locking it) is swept
-/// once it is this old.
+/// A run folder whose lock is free, or not made yet, is swept only once it is this old: a younger
+/// one's process may be between making it and locking it.
 const UNLOCKED_AGE: std::time::Duration = std::time::Duration::from_secs(600);
 
 /// Why a password file could not be made.
@@ -255,6 +256,12 @@ fn sweep_one(path: &Path, own: &std::fs::Metadata) -> bool {
     if names.len() > OWN_FILES.len() {
         return false;
     }
+    // A folder made a moment ago may have its lock file and not yet its lock: its process made the
+    // file and is about to lock it, or died between the two. Either way only an old one goes.
+    let old = meta.modified().ok().and_then(|m| m.elapsed().ok()).is_some_and(|age| age > UNLOCKED_AGE);
+    if !old {
+        return false;
+    }
     // Held while removing, so its process cannot be mid-way; a free lock means it is gone.
     let _held = if names.contains(&LOCK) {
         let Ok(lock) = File::open(path.join(LOCK)) else { return false };
@@ -263,12 +270,6 @@ fn sweep_one(path: &Path, own: &std::fs::Metadata) -> bool {
         }
         Some(lock)
     } else {
-        // No lock yet: its process died between making the folder and locking it, or is about
-        // to lock it now.
-        let old = meta.modified().ok().and_then(|m| m.elapsed().ok()).is_some_and(|age| age > UNLOCKED_AGE);
-        if !old {
-            return false;
-        }
         None
     };
     for name in &names {

@@ -602,6 +602,22 @@ fn an_empty_file_or_an_archive_without_pgdmp_fails() {
     }
 }
 
+/// An isolated run reads and writes only inside its own folders: the tool's password file is in a
+/// folder under the run's home, not in the system's temp folder.
+#[test]
+fn isolated_run_keeps_its_password_folder_in_its_home() {
+    require_testdb!();
+    let server = pgnew();
+    let _one = serial();
+    let tools = stub_dir("pgpassfile");
+    stub_set(&tools, &format!("{}.99", server.major()), 0, "echo \"$PGPASSFILE\"; exit 0");
+    let (mut s, home) = isolated(server, vec![tools]);
+    let path = home.home.join("x.sql");
+    s.run_blocking("database.export", json!({ "path": path, "format": "sql" }), T).unwrap_or_else(|e| panic!("{e} {}", e.data()));
+    let pgpass = std::fs::read_to_string(&path).unwrap();
+    assert!(Path::new(pgpass.trim()).starts_with(&home.home), "{pgpass}");
+}
+
 /// A cancel while the tools are still being looked for ends the job at once, not after the search.
 #[test]
 fn a_cancel_during_the_tool_search_ends_the_job_at_once() {

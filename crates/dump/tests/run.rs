@@ -156,6 +156,10 @@ fn sweep_removes_only_own_dead_folders_never_follows_links() {
     let nested = make("dbee-4000010-0123456789abcdef", &["lock"]);
     std::fs::create_dir(nested.join("pgpass")).unwrap();
 
+    // Its lock was let go long ago.
+    let ten_minutes = Duration::from_secs(3600);
+    std::fs::File::open(&dead).unwrap().set_modified(std::time::SystemTime::now() - ten_minutes).unwrap();
+
     let run = RunDir::create(&base).unwrap();
     assert_eq!(run.sweep_others(), 1);
     assert!(!dead.exists());
@@ -169,6 +173,20 @@ fn sweep_removes_only_own_dead_folders_never_follows_links() {
     let live_path = live.path().to_path_buf();
     drop(live);
     assert!(!live_path.exists());
+}
+
+/// A folder another dbee made a moment ago holds a lock file it has not locked yet: a free lock
+/// there is not a dead process, and the folder stays.
+#[test]
+fn a_new_run_folder_is_not_swept_before_its_lock() {
+    let base = scratch("sweep-young");
+    let young = base.join("dbee-4000011-0123456789abcdef");
+    std::fs::create_dir(&young).unwrap();
+    std::fs::set_permissions(&young, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::write(young.join("lock"), "").unwrap();
+    let run = RunDir::create(&base).unwrap();
+    assert_eq!(run.sweep_others(), 0);
+    assert!(young.join("lock").exists());
 }
 
 // ---- the process ------------------------------------------------------------------------------

@@ -153,8 +153,11 @@ async fn export(
     control: impl Future<Output = Result<Arc<dyn Connection>, SideError>> + Send,
 ) -> Result<Json, Failed> {
     let ask = plan.ask.clone();
+    // An isolated run reads and writes only inside its own folders: the first allowed one (its
+    // home) holds the run folder; any other run uses the system's temp folder.
+    let run_base = plan.allowed_dirs.as_ref().and_then(|d| d.first().cloned()).unwrap_or_else(std::env::temp_dir);
     let looking = blocking(move || {
-        let run = RunDir::create(&std::env::temp_dir());
+        let run = RunDir::create(&run_base);
         if let Ok(run) = &run {
             run.sweep_others();
         }
