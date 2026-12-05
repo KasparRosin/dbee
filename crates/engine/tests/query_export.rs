@@ -485,6 +485,30 @@ fn an_encoding_trick_in_the_tab_writes_nothing() {
     assert_eq!(q(&t, &format!("SELECT count(*) FROM scratch.{table}")), "3", "the table keeps its rows");
 }
 
+/// A re-run that fails (here: the tab's session reads text as SJIS, which the re-run refuses to
+/// copy) leaves the tab's open transaction as it was: its uncommitted row is committed after.
+#[test]
+fn a_failed_export_leaves_the_tabs_transaction_open() {
+    dbee_testkit::require_testdb!();
+    let t = common::pg14_target();
+    let table = unique("tx_kept");
+    let _scratch = scratch_table(&t, &table, "CREATE TABLE {t} (id int)");
+    let mut s: TestSession = connected_to(&t);
+    query(&mut s, "BEGIN");
+    again(&mut s, &format!("INSERT INTO scratch.{table} VALUES (1)"));
+    let _ = s.run_blocking("query.setText", json!({ "text": "SET client_encoding = 'SJIS'" }), T);
+    let _ = s.run_blocking("query.run", json!({}), T);
+    let r = again(&mut s, "SELECT n FROM generate_series(1, 10001) AS n");
+    assert_eq!(r["results"][0]["complete"], false, "{r}");
+    let folder = Folder::new();
+    let e = s.run_blocking("query.export", json!({ "path": folder.0.join("n.csv") }), T).unwrap_err();
+    assert!(e.to_string().contains("SJIS"), "{e}");
+    assert_eq!(q(&t, &format!("SELECT count(*) FROM scratch.{table}")), "0", "not committed yet");
+    again(&mut s, "SET client_encoding = 'UTF8'");
+    again(&mut s, "COMMIT");
+    assert_eq!(q(&t, &format!("SELECT count(*) FROM scratch.{table}")), "1", "the tab's transaction was still open");
+}
+
 /// The re-run copies no setting of how text is read or sent, nor one that would end its
 /// transaction: Postgres `backslash_quote` and `idle_in_transaction_session_timeout`, MySQL
 /// `character_set_results` and `collation_connection`.
