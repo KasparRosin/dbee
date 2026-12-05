@@ -319,6 +319,17 @@ fn create(s: &Toks<'_>, t: &Target<'_>) -> Verdict {
         }
     }
     let Some(after) = object_kind(s, i) else { return not_listed(s) };
+    // `CREATE TABLE … AS` and `… AS EXECUTE` fill the table from a query as it is made; a column
+    // list and a generated column's `AS` are inside brackets.
+    let top = |w: &str| (after..s.t.len()).any(|k| s.depth(k) == 0 && s.is(k, w));
+    if s.is(i, "TABLE") && (top("AS") || top("EXECUTE")) {
+        return refuse("CREATE TABLE … AS, which runs a query as the table is made");
+    }
+    // A materialized view is made empty, as pg_dump writes it, and filled by its REFRESH.
+    let n = s.t.len();
+    if s.words_are(i, &["MATERIALIZED", "VIEW"]) && !(n >= 3 && s.words_are(n - 3, &["WITH", "NO", "DATA"]) && s.depth(n - 3) == 0) {
+        return refuse("a materialized view filled as it is made; a dump makes it WITH NO DATA");
+    }
     if s.is(i, "SCHEMA") && !t.file_has_drops && !s.is(after, "IF") {
         let exists = s.name(after).is_some_and(|n| t.schemas.contains(&n));
         if let (true, Some(tok)) = (exists, s.t.get(after)) {
@@ -454,47 +465,108 @@ fn insert(s: &Toks<'_>) -> Verdict {
     if literal_rows(s, i + 1) { Verdict::Pass } else { refuse("an INSERT whose values are not all literals") }
 }
 
-/// The rows after `VALUES` hold literals only, as `--inserts` writes them: numbers (signed),
-/// strings (`E'…'`, `B'…'`, `X'…'` too), `NULL`, `DEFAULT`, `true`, `false`, a typed literal
-/// (`date '…'`) and a cast of one (`'…'::numeric(5,2)[]`). A function call, a subquery, an
-/// operator or a column reference is something the server would evaluate, and is refused.
+/// The rows after `VALUES` hold literals only, as `--inserts` writes them: `(value, …), …`, each
+/// value a number (signed), a string (`E'…'`, `B'…'`, `X'…'` too), `NULL`, `DEFAULT`, `true`,
+/// `false` or a typed literal (`date '…'`), followed by casts to a type name (`::numeric(5,2)[]`),
+/// and then only `,` or `)`. A function call, a subquery, an operator, a second expression or a
+/// column reference is something the server would evaluate, and is refused.
 fn literal_rows(s: &Toks<'_>, from: usize) -> bool {
     let mut i = from;
-    // Inside the type of a `::` cast, up to the next `,` or `)`.
-    let mut in_type = false;
-    while i < s.t.len() {
-        let text = s.text(i).unwrap_or("");
-        match text {
-            // A type modifier: numbers only.
-            "(" if in_type => {
-                let Some(close) = s.close_of(i) else { return false };
-                if !(i + 1..close).all(|k| s.kind(k) == Some(TokenKind::Number) || s.text(k) == Some(",")) {
-                    return false;
-                }
-                i = close + 1;
-                continue;
-            }
-            "(" | ")" | "," => in_type = false,
-            // `::`, which the lexer may hand out as two `:`.
-            "::" | ":" => in_type = true,
-            "[" | "]" | "." if in_type => {}
-            "-" | "+" if s.kind(i + 1) == Some(TokenKind::Number) => {}
-            _ => match s.kind(i) {
-                Some(TokenKind::String | TokenKind::Number) => {}
-                Some(TokenKind::Keyword | TokenKind::Ident | TokenKind::QuotedIdent) if in_type => {}
-                Some(TokenKind::Keyword | TokenKind::Ident) => {
-                    let constant = ["NULL", "DEFAULT", "TRUE", "FALSE"].iter().any(|w| text.eq_ignore_ascii_case(w));
-                    let typed_literal = s.kind(i + 1) == Some(TokenKind::String);
-                    if !(constant || typed_literal) {
-                        return false;
-                    }
-                }
-                _ => return false,
-            },
+    loop {
+        if s.text(i) != Some("(") {
+            return false;
         }
         i += 1;
+        loop {
+            let Some(next) = literal_value(s, i) else { return false };
+            i = next;
+            match s.text(i) {
+                Some(",") => i += 1,
+                Some(")") => {
+                    i += 1;
+                    break;
+                }
+                _ => return false,
+            }
+        }
+        match s.text(i) {
+            None => return true,
+            Some(",") => i += 1,
+            _ => return false,
+        }
     }
-    true
+}
+
+/// The index after one literal value at `i` and its casts; `None` when it is not one.
+fn literal_value(s: &Toks<'_>, mut i: usize) -> Option<usize> {
+    if matches!(s.text(i), Some("-" | "+")) && s.kind(i + 1) == Some(TokenKind::Number) {
+        i += 1;
+    }
+    match s.kind(i)? {
+        TokenKind::String | TokenKind::Number => i += 1,
+        TokenKind::Keyword | TokenKind::Ident => {
+            let text = s.text(i)?;
+            if ["NULL", "DEFAULT", "TRUE", "FALSE"].iter().any(|w| text.eq_ignore_ascii_case(w)) {
+                i += 1;
+            } else if s.kind(i + 1) == Some(TokenKind::String) {
+                i += 2;
+            } else {
+                return None;
+            }
+        }
+        _ => return None,
+    }
+    loop {
+        // `::`, which the lexer may hand out as two `:`.
+        let after = match (s.text(i), s.text(i + 1)) {
+            (Some("::"), _) => i + 1,
+            (Some(":"), Some(":")) => i + 2,
+            _ => return Some(i),
+        };
+        i = type_name(s, after)?;
+    }
+}
+
+/// The type names of more than one word a cast may name.
+const TYPE_WORDS: &[&[&str]] = &[
+    &["DOUBLE", "PRECISION"],
+    &["CHARACTER", "VARYING"],
+    &["BIT", "VARYING"],
+    &["TIMESTAMP", "WITH", "TIME", "ZONE"],
+    &["TIMESTAMP", "WITHOUT", "TIME", "ZONE"],
+    &["TIME", "WITH", "TIME", "ZONE"],
+    &["TIME", "WITHOUT", "TIME", "ZONE"],
+];
+
+/// The index after a cast's type name at `i`: one of [`TYPE_WORDS`], or a name, optionally
+/// schema-qualified, either quoted; then a modifier of numbers in brackets and `[]`s.
+fn type_name(s: &Toks<'_>, mut i: usize) -> Option<usize> {
+    let part = |k: usize| matches!(s.kind(k), Some(TokenKind::Keyword | TokenKind::Ident | TokenKind::QuotedIdent));
+    if let Some(words) = TYPE_WORDS.iter().find(|w| s.words_are(i, w)) {
+        i += words.len();
+    } else {
+        if !part(i) {
+            return None;
+        }
+        i += 1;
+        if s.text(i) == Some(".") {
+            if !part(i + 1) {
+                return None;
+            }
+            i += 2;
+        }
+    }
+    if s.text(i) == Some("(") {
+        let close = s.close_of(i)?;
+        if !(i + 1..close).all(|k| s.kind(k) == Some(TokenKind::Number) || s.text(k) == Some(",")) {
+            return None;
+        }
+        i = close + 1;
+    }
+    while s.text(i) == Some("[") && s.text(i + 1) == Some("]") {
+        i += 2;
+    }
+    Some(i)
 }
 
 /// The index after an object kind of [`KINDS`] at `i`, if one is there.

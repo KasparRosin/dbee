@@ -426,3 +426,45 @@ proptest! {
         Facts::default().see(&st);
     }
 }
+
+/// Each value is one literal with optional casts to a type name, then `,` or `)`: an operator or a
+/// second expression after a cast is something the server would evaluate.
+#[test]
+fn insert_value_after_a_cast_is_only_a_type_name() {
+    for sql in [
+        "INSERT INTO public.t VALUES (false::bool OR pg_terminate_backend(12345));",
+        "INSERT INTO public.t VALUES (true::boolean AND pg_reload_conf());",
+        "INSERT INTO public.t VALUES (0::int IS NOT NULL OR pg_backend_pid() IS NULL);",
+        "INSERT INTO gate_t VALUES (false::bool OR pg_try_advisory_lock(424242));",
+        "INSERT INTO public.t VALUES (1::int pg_sleep(1));",
+        "INSERT INTO public.t VALUES ('1'::text || 'x');",
+        "INSERT INTO public.t VALUES (1 2);",
+        "INSERT INTO public.t VALUES (1) (2);",
+    ] {
+        refused(sql);
+    }
+    for sql in [
+        "INSERT INTO public.t VALUES (1::integer, 'x'::character varying(20), '1'::double precision, '{}'::text[][]);",
+        "INSERT INTO public.t VALUES ('a'::\"My\".\"type\"), ('b'::bool);",
+    ] {
+        passes(sql);
+    }
+}
+
+/// A `CREATE` that runs a query at once is refused: `CREATE TABLE … AS`, and a materialized
+/// view that is filled as it is made (`pg_dump` writes `WITH NO DATA`).
+#[test]
+fn create_that_runs_a_query_refused() {
+    for sql in [
+        "CREATE TABLE public.x AS SELECT pg_read_file('/etc/passwd');",
+        "CREATE TABLE public.x AS SELECT lo_export(1, '/tmp/x');",
+        "CREATE TABLE gate_ctas AS SELECT pg_try_advisory_lock(424243);",
+        "CREATE UNLOGGED TABLE public.x (a) AS SELECT 1;",
+        "CREATE TABLE public.x AS EXECUTE p;",
+        "CREATE MATERIALIZED VIEW public.m AS SELECT pg_terminate_backend(1);",
+        "CREATE MATERIALIZED VIEW public.m AS SELECT 1 WITH DATA;",
+    ] {
+        refused(sql);
+    }
+    passes("CREATE TABLE public.g (a integer, b integer GENERATED ALWAYS AS (a * 2) STORED);");
+}
