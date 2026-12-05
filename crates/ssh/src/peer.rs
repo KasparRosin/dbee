@@ -65,7 +65,8 @@ impl Gate {
         };
         let Some(pid) = pid else { return true };
         let (Ok(listening), Ok(peer)) = (client.local_addr(), client.peer_addr()) else { return false };
-        let held = held_by(pid, peer, listening);
+        // `/proc` is read with blocking calls: off the accept loop's thread.
+        let held = tokio::task::spawn_blocking(move || held_by(pid, peer, listening)).await.unwrap_or(false);
         if !held {
             log::warn!("ssh: a connection to a loopback listener from another process than its program was closed");
         }
@@ -75,14 +76,44 @@ impl Gate {
 
 /// Whether the socket connected from `peer` to `listening` belongs to this user and is held by
 /// process `pid`.
+/// A table or a program's open files beyond these caps is refused: a machine with that many
+/// sockets (about 100,000 lines of 150 bytes) or a tool with that many open files is not one a
+/// dump runs on.
 fn held_by(pid: u32, peer: SocketAddr, listening: SocketAddr) -> bool {
-    let socket = ["/proc/net/tcp", "/proc/net/tcp6"]
-        .iter()
-        .filter_map(|table| std::fs::read_to_string(table).ok())
-        .find_map(|text| socket_of(&text, peer, listening));
+    let mut tables = Vec::new();
+    for table in ["/proc/net/tcp", "/proc/net/tcp6"] {
+        match read_capped(table) {
+            Ok(Some(text)) => tables.push(text),
+            Ok(None) => {
+                log::warn!("ssh: {table} is longer than {TABLE_MAX} bytes; the connection was refused");
+                return false;
+            }
+            // A system without IPv6 has no tcp6 table.
+            Err(_) => {}
+        }
+    }
+    let socket = tables.iter().find_map(|text| socket_of(text, peer, listening));
     let Ok(fds) = std::fs::read_dir(format!("/proc/{pid}/fd")) else { return false };
-    let links = fds.filter_map(Result::ok).filter_map(|fd| std::fs::read_link(fd.path()).ok());
+    let fds: Vec<_> = fds.take(FDS_MAX.saturating_add(1)).filter_map(Result::ok).collect();
+    if fds.len() > FDS_MAX {
+        log::warn!("ssh: the program has more than {FDS_MAX} open files; the connection was refused");
+        return false;
+    }
+    let links = fds.iter().filter_map(|fd| std::fs::read_link(fd.path()).ok());
     admitted(socket, own_uid(), links)
+}
+
+/// The most bytes of one `/proc/net/tcp{,6}` table read.
+const TABLE_MAX: u64 = 16 * 1024 * 1024;
+/// The most open files of the program looked at.
+const FDS_MAX: usize = 65_536;
+
+/// The text of `path`, `None` when it is longer than [`TABLE_MAX`].
+fn read_capped(path: &str) -> std::io::Result<Option<String>> {
+    use std::io::Read;
+    let mut text = String::new();
+    std::fs::File::open(path)?.take(TABLE_MAX.saturating_add(1)).read_to_string(&mut text)?;
+    Ok((text.len() as u64 <= TABLE_MAX).then_some(text))
 }
 
 /// The gate's decision: the socket (`(uid, inode)` from the table; `None` when it is not listed)
