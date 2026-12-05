@@ -418,3 +418,71 @@ fn a_picked_table_of_another_database_is_refused() {
     assert_eq!(e.code(), "badParams", "{e}");
     assert!(!s.busy() && !path.exists());
 }
+
+/// A file made by the `sqlite3` shell from `sql`, in the session-free folder `target/sqlite-db`.
+fn sqlite_file(sqlite3: &Path, name: &str, sql: &str) -> PathBuf {
+    let dir = dbee_testkit::repo_root().join("target").join("sqlite-db");
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join(dbee_testkit::unique(name) + ".sqlite");
+    assert!(std::process::Command::new(sqlite3).arg(&file).arg(sql).status().unwrap().success());
+    file
+}
+
+/// A database export's warnings reach its result and `lastTransfer`.
+#[test]
+fn database_export_keeps_its_warnings() {
+    let sqlite3 = require_tool!(dbee_testkit::on_path("sqlite3"), "sqlite3");
+    let file =
+        sqlite_file(&sqlite3, "warns", "CREATE VIRTUAL TABLE bare USING fts5(body, content=''); INSERT INTO bare(rowid, body) VALUES (1, 'gone');");
+    let mut s = sqlite_session(&file);
+    let _ = std::fs::remove_file(&file);
+    let path = out_dir(&s).join("warns.sql");
+    let done = s.run_blocking("database.export", json!({ "path": path }), T).unwrap_or_else(|e| panic!("{e} [{}] {}", e.code(), e.data()));
+    let codes = |v: &Json| -> Vec<String> {
+        v["warnings"]
+            .as_array()
+            .unwrap_or_else(|| panic!("no warnings: {v}"))
+            .iter()
+            .map(|w| w["code"].as_str().unwrap_or_default().to_owned())
+            .collect()
+    };
+    assert_eq!(codes(&done), ["contentlessFullText"], "{done}");
+    assert_eq!(codes(&s.inspect()["lastTransfer"]), ["contentlessFullText"]);
+}
+
+/// A file or a folder at the destination is answered in the same words by the table, query and
+/// database exports: one question for a file there, one error for a folder.
+#[test]
+fn a_part_error_reads_the_same_from_every_export() {
+    let sqlite3 = require_tool!(dbee_testkit::on_path("sqlite3"), "sqlite3");
+    let file = sqlite_file(&sqlite3, "parts", "CREATE TABLE t(a); INSERT INTO t VALUES (1);");
+    let mut s = sqlite_session(&file);
+    let _ = std::fs::remove_file(&file);
+    s.run_blocking("tab.newQuery", json!({ "text": "SELECT a FROM t" }), T).unwrap();
+    s.run_blocking("query.run", json!({}), T).unwrap();
+    let out = out_dir(&s);
+    let there = out.join("there.sql");
+    std::fs::write(&there, "keep me\n").unwrap();
+    let folder = out.join("folder.sql");
+    std::fs::create_dir(&folder).unwrap();
+    let answers = |s: &mut TestSession, path: &Path, force: bool| -> Vec<(String, String, Json)> {
+        let calls = [
+            ("table.export", json!({ "schema": "main", "table": "t", "path": path, "format": "sql", "force": force })),
+            ("query.export", json!({ "path": path, "format": "sql", "force": force })),
+            ("database.export", json!({ "path": path, "force": force })),
+        ];
+        calls
+            .into_iter()
+            .map(|(id, params)| {
+                let e = s.execute(id, params).err().unwrap_or_else(|| panic!("{id}: no error"));
+                (e.code().to_owned(), e.to_string(), e.data())
+            })
+            .collect()
+    };
+    for (path, force) in [(&there, false), (&folder, true)] {
+        let all = answers(&mut s, path, force);
+        assert!(all.iter().all(|a| *a == all[0]), "{}: {all:#?}", path.display());
+    }
+    assert_eq!(std::fs::read_to_string(&there).unwrap(), "keep me\n");
+    assert!(folder.is_dir());
+}

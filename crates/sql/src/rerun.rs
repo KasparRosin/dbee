@@ -10,8 +10,15 @@
 //!   `UPDATE`, `DELETE` or `MERGE` inside one); row locks (`FOR UPDATE`, `FOR NO KEY UPDATE`,
 //!   `FOR SHARE`, `FOR KEY SHARE`, `LOCK IN SHARE MODE`); anything else.
 //!
+//! - **Never either:** a call of a function whose effect a read-only transaction does not stop:
+//!   on Postgres `dblink…`, `pg_advisory_…` and `pg_try_advisory_…` (but their `_xact_` forms,
+//!   released with the transaction), `pg_notify`, `pg_terminate_backend`, `pg_cancel_backend`, `lo_…`; on MySQL and
+//!   MariaDB `GET_LOCK`, `RELEASE_LOCK`, `RELEASE_ALL_LOCKS`.
+//!
 //! What words cannot tell, a function that writes (`SELECT nextval('s')`, a user's function), the
-//! read-only transaction the re-run runs in refuses: the server is the second line of defence.
+//! read-only transaction the re-run runs in refuses: the server is the second line of defence. It
+//! refuses writes to the database only: what a user's function does outside it (a file, another
+//! connection, a lock) is not seen.
 //! Only code counts: words in strings, quoted names and comments do not (a MySQL executable comment
 //! is code, as the server runs it).
 
@@ -49,6 +56,21 @@ const MYSQL_READS: &[&str] = &["SHOW", "DESCRIBE", "DESC", "EXPLAIN"];
 const MAIN_WORDS: &[&str] = &["SELECT", "VALUES", "TABLE", "INSERT", "UPDATE", "DELETE", "MERGE"];
 /// The words that write inside a `WITH`.
 const WRITES: &[&str] = &["INSERT", "UPDATE", "DELETE", "MERGE"];
+
+/// Whether `name`, a function called, has an effect a read-only transaction does not stop.
+fn acts_outside(d: Dialect, name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    match d {
+        Dialect::Postgres => {
+            n.starts_with("dblink")
+                || ((n.starts_with("pg_advisory_") || n.starts_with("pg_try_advisory_")) && !n.contains("_advisory_xact_"))
+                || n.starts_with("lo_")
+                || ["pg_notify", "pg_terminate_backend", "pg_cancel_backend"].contains(&n.as_str())
+        }
+        Dialect::MySql => ["get_lock", "release_lock", "release_all_locks"].contains(&n.as_str()),
+        _ => false,
+    }
+}
 
 fn is(word: &str, list: &[&str]) -> bool {
     list.iter().any(|w| w.eq_ignore_ascii_case(word))
@@ -109,7 +131,8 @@ pub fn verdict(d: Dialect, text: &str) -> Verdict {
     let mut locks = false;
     for i in 0..tokens.len() {
         let Some(w) = word(i) else { continue };
-        if w.eq_ignore_ascii_case("INTO") || (first_is_with && is(w, WRITES)) {
+        let called = tokens.get(i + 1).is_some_and(|t| text.get(t.range.clone()) == Some("("));
+        if w.eq_ignore_ascii_case("INTO") || (first_is_with && is(w, WRITES)) || (called && acts_outside(d, w)) {
             return Verdict::ChangesData;
         }
         // EXPLAIN ANALYZE runs the statement it explains.
@@ -288,6 +311,28 @@ mod tests {
         assert_eq!(verdict(Dialect::MySql, "SELECT * FROM t /*!50000 INTO OUTFILE '/tmp/x' */"), ChangesData);
         assert_eq!(verdict(Dialect::MySql, "SELECT * FROM t /* INTO OUTFILE '/tmp/x' */"), Reads);
         assert_eq!((ChangesData.code(), LocksRows.code(), Reads.code()), (Some("changesData"), Some("locksRows"), None));
+        // Functions whose effect a read-only transaction does not stop: per engine.
+        for sql in [
+            "SELECT pg_advisory_lock(1)",
+            "SELECT pg_catalog.pg_try_advisory_lock(1)",
+            "SELECT * FROM dblink('dbname=x', 'DELETE FROM t') AS t(a int)",
+            "SELECT dblink_exec('DELETE FROM t')",
+            "SELECT pg_notify('c', 'x')",
+            "SELECT pg_terminate_backend(42)",
+            "SELECT pg_cancel_backend(42)",
+            "SELECT lo_unlink(42)",
+            "SELECT a FROM t WHERE pg_advisory_lock(a) IS NOT NULL",
+        ] {
+            assert_eq!(verdict(Dialect::Postgres, sql), ChangesData, "{sql}");
+            assert_eq!(verdict(Dialect::MySql, sql), Reads, "{sql}");
+        }
+        for sql in ["SELECT pg_advisory_xact_lock(1)", "SELECT 'pg_advisory_lock(1)'", "SELECT pg_advisory_lock FROM t"] {
+            assert_eq!(verdict(Dialect::Postgres, sql), Reads, "{sql}");
+        }
+        for sql in ["SELECT GET_LOCK('x', 0)", "SELECT release_lock('x')", "SELECT RELEASE_ALL_LOCKS()"] {
+            assert_eq!(verdict(Dialect::MySql, sql), ChangesData, "{sql}");
+            assert_eq!(verdict(Dialect::Postgres, sql), Reads, "{sql}");
+        }
     }
 
     #[test]

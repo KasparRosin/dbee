@@ -205,10 +205,13 @@ pub enum WarningCode {
     /// A query re-run: the tab's session settings could not all be read (MySQL without
     /// `performance_schema`), so only a fixed list was copied.
     SessionSettingsUnknown,
+    /// An export to JSON, JSON Lines or SQL: a column whose name the result has twice was
+    /// written under a new name (the object).
+    ColumnRenamed,
 }
 
 impl WarningCode {
-    pub const ALL: [WarningCode; 8] = [
+    pub const ALL: [WarningCode; 9] = [
         WarningCode::SequenceNotAdvanced,
         WarningCode::ContentlessFullText,
         WarningCode::SettingDropped,
@@ -217,6 +220,7 @@ impl WarningCode {
         WarningCode::ViewBrokenBefore,
         WarningCode::SettingNotCopied,
         WarningCode::SessionSettingsUnknown,
+        WarningCode::ColumnRenamed,
     ];
 
     /// The code as serialized (`sequenceNotAdvanced`, …).
@@ -230,6 +234,7 @@ impl WarningCode {
             WarningCode::ViewBrokenBefore => "viewBrokenBefore",
             WarningCode::SettingNotCopied => "settingNotCopied",
             WarningCode::SessionSettingsUnknown => "sessionSettingsUnknown",
+            WarningCode::ColumnRenamed => "columnRenamed",
         }
     }
 
@@ -265,6 +270,9 @@ pub enum TransferError {
     BadMapping { column: String, why: String },
     /// `cancelled`: stopped; nothing written, no file left.
     Cancelled {},
+    /// `rerunWrites`: a query result's re-run tried to write and its read-only transaction
+    /// refused it: nothing was written and no file left; the `shown` rows held can be exported.
+    RerunWrites { shown: u64 },
 }
 
 impl TransferError {
@@ -280,6 +288,7 @@ impl TransferError {
             TransferError::NoColumns { .. } => "noColumns",
             TransferError::BadMapping { .. } => "badMapping",
             TransferError::Cancelled {} => "cancelled",
+            TransferError::RerunWrites { .. } => "rerunWrites",
         }
     }
 
@@ -385,22 +394,54 @@ pub(crate) struct Started {
     pub progress: Arc<Progress>,
 }
 
-/// Runs `work` as the job of command `label` and lists it in
+/// A transfer's failure as its job ends: the error its command answers, and for a tool that
+/// failed what `lastTransfer` adds: its command line (paths only), its output, and how many of
+/// its first output lines were left out of that.
+pub(crate) struct Failed(pub(crate) Box<(EngineError, Option<(String, String, u64)>)>);
+
+impl From<EngineError> for Failed {
+    fn from(error: EngineError) -> Self {
+        Failed(Box::new((error, None)))
+    }
+}
+
+impl Failed {
+    /// Its `lastTransfer`.
+    fn last_transfer(&self, job: Option<JobId>) -> Json {
+        let (error, tool) = &*self.0;
+        let mut last = json!({ "job": job, "code": error.code(), "message": error.to_string(), "data": error.data() });
+        if let (Some((command, output, dropped)), Some(m)) = (tool, last.as_object_mut()) {
+            m.insert("command".into(), json!(command));
+            m.insert("output".into(), json!(output));
+            m.insert("dropped".into(), json!(dropped));
+        }
+        last
+    }
+}
+
+/// Runs what `work` makes of the job's id as the job of command `label`, and lists it in
 /// [`State::transfers`](crate::State::transfers) until its result is applied. A result gets the
-/// job's `job`, `ms` and `warnings` (none yet: `[]`), and `then` runs with it; an error stays as
-/// it is. Either is kept as [`State::last_transfer`](crate::State::last_transfer). When the
-/// connection closed meanwhile, the result is dropped.
-pub(crate) fn start(
+/// job's `job` and `ms`, and `warnings` when the work gave none (`[]`), and `then` runs with it;
+/// an error stays as it is. Either is kept as [`State::last_transfer`](crate::State::last_transfer),
+/// an error with its job and a tool's command and output ([`Failed`]). When the connection closed
+/// meanwhile, the result is dropped.
+pub(crate) fn start<F, E>(
     s: &mut Session,
     label: &'static str,
     t: Started,
-    work: impl Future<Output = Result<Json, EngineError>> + Send + 'static,
+    work: impl FnOnce(JobId) -> F,
     then: impl FnOnce(&mut Session) + Send + 'static,
-) -> JobId {
+) -> JobId
+where
+    F: Future<Output = Result<Json, E>> + Send + 'static,
+    E: Into<Failed> + Send + 'static,
+{
     let Started { kind, connection, from, file, stop, progress } = t;
     let started = Instant::now();
+    // The session spawns one job at a time: the id `next_id` names is the one the spawn takes.
+    let work = work(s.jobs.next_id());
     let job = s.spawn_stoppable_job(label, Arc::clone(&stop), async move {
-        let r = work.await;
+        let r = work.await.map_err(Into::into);
         let apply: crate::Apply = Box::new(move |s: &mut Session| {
             let job = s.applying_job();
             let Some(at) = s.state.transfers.iter().position(|t| Some(t.job) == job) else {
@@ -418,12 +459,12 @@ pub(crate) fn start(
             });
             s.state.last_transfer = Some(match &r {
                 Ok(v) => v.clone(),
-                Err(e) => json!({ "code": e.code(), "message": e.to_string(), "data": e.data() }),
+                Err(f) => f.last_transfer(job),
             });
             if r.is_ok() {
                 then(s);
             }
-            r
+            r.map_err(|f: Failed| f.0.0)
         });
         apply
     });
@@ -460,8 +501,56 @@ pub(crate) fn cancelled() -> EngineError {
 /// the message says it in plain words ([`plain_reason`]).
 pub(crate) fn file_failed(path: &std::path::Path, os: impl Into<String>) -> EngineError {
     let os = os.into();
-    let message = format!("dbee can't write {}: {}.", path.display(), plain_reason(&os));
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let message = format!("dbee can't write {}: {}.", as_said(path, home.as_deref()), plain_reason(&os));
     TransferError::File { path: path.to_owned(), os }.into_error(message)
+}
+
+/// A part file's error as every export answers it: a file there is the question `overwriteFile`;
+/// outside an isolated run's folders, `config`; a folder there, or a file that cannot be written,
+/// a `file` error.
+pub(crate) fn part_failed(path: &std::path::Path, e: dbee_driver::PartError) -> EngineError {
+    use dbee_driver::PartError;
+    match e {
+        PartError::Exists(at) => overwrite_question(&at),
+        PartError::NotAllowed(message) => EngineError::Db { code: "config", message, data: json!({ "path": path }) },
+        PartError::NotAFile(at) => file_failed(&at, "it is a folder or another thing that is not a file"),
+        PartError::Io { path, os } => file_failed(&path, os),
+    }
+}
+
+/// `needsConfirm` `overwriteFile`: a file is at `path`.
+pub(crate) fn overwrite_question(path: &std::path::Path) -> EngineError {
+    EngineError::Needs {
+        need: crate::Need::Confirm { what: "overwriteFile".into() },
+        message: format!("{} is there already. Replace it?", path.display()),
+    }
+}
+
+/// `needsConfirm` `overwriteFiles`: `count` of the files are in `folder` already.
+pub(crate) fn overwrite_files_question(count: usize, folder: &std::path::Path) -> EngineError {
+    EngineError::Needs {
+        need: crate::Need::Confirm { what: "overwriteFiles".into() },
+        message: format!("{count} of the files are in {} already. Replace them?", folder.display()),
+    }
+}
+
+/// Starts `f` on a blocking thread at once: its result when awaited; a thread that ended without
+/// its result is an `internal` error. Called from inside the job's runtime.
+pub(crate) fn blocking<T: Send + 'static>(
+    f: impl FnOnce() -> T + Send + 'static,
+) -> impl std::future::Future<Output = Result<T, EngineError>> + Send {
+    let thread = tokio::task::spawn_blocking(f);
+    async move { thread.await.map_err(|e| EngineError::Internal { id: "export".into(), msg: e.to_string() }) }
+}
+
+/// `path` as a message says it: inside the home folder `home`, from `~`.
+pub(crate) fn as_said(path: &std::path::Path, home: Option<&std::path::Path>) -> String {
+    match home.filter(|h| !h.as_os_str().is_empty()).and_then(|h| path.strip_prefix(h).ok()) {
+        Some(rest) if rest.as_os_str().is_empty() => "~".to_owned(),
+        Some(rest) => format!("~/{}", rest.display()),
+        None => path.display().to_string(),
+    }
 }
 
 /// What the system said about a file, in plain words. A system error is named by its kind (Rust

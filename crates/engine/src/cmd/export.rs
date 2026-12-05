@@ -27,7 +27,7 @@ use dbee_config::settings::{ExportOptions, Folder, load_export_options, load_fol
 use dbee_core::formats::csv::{CsvOptions, Delimiter};
 use dbee_core::{ColumnInfo, TableRef};
 use dbee_driver::transfer::{BATCH_ROWS, Progress, RowsMsg, RowsOut, StreamEnd};
-use dbee_driver::{DbError, PartError, PartFile, Purpose};
+use dbee_driver::{DbError, PartFile, Purpose};
 use dbee_sql::filter::Condition;
 use dbee_sql::select::rows_sql;
 use dbee_transfer::export::{Ended, Format, Written, write_rows};
@@ -35,10 +35,13 @@ use serde_json::json;
 
 use super::query::NO_RESULT;
 use super::table::NO_TABLE_TAB;
-use super::{CommandSpec, NO_QUERY_TAB, bad, connected, dialog_param, disabled, needed_connection, needed_path, needs_db, p};
+use super::{CommandSpec, NO_QUERY_TAB, bad, connected, dialog_param, disabled, needed_connection, needed_path, needs_db, open_dialog, p};
 use crate::jobs::{Stop, stoppable};
-use crate::transfers::{Started, TransferFrom, TransferKind, Warning, WarningCode, Words, cancelled, db_failed, file_failed};
-use crate::{EngineError, Json, Need, Outcome, Session, Tab, TabId, UiRequest, Which};
+use crate::transfers::{
+    Started, TransferError, TransferFrom, TransferKind, Warning, WarningCode, Words, blocking, cancelled, db_failed, file_failed,
+    overwrite_files_question, part_failed,
+};
+use crate::{EngineError, Json, Outcome, Session, Tab, TabId, Which};
 
 pub(crate) const SPECS: &[CommandSpec] = &[
     CommandSpec {
@@ -115,11 +118,6 @@ fn file_params(params: &Json) -> Result<(), EngineError> {
     p::opt_one_of(params, "delimiter", ExportOptions::DELIMITERS)?;
     p::bool_or(params, "force", false)?;
     Ok(())
-}
-
-fn open_dialog(s: &mut Session, name: &'static str, data: Json) -> Result<Outcome, EngineError> {
-    s.ui_requests.push(UiRequest::Dialog { name, data });
-    Ok(Outcome::Done(json!({ "dialog": name })))
 }
 
 /// The export options the dialog starts from: the last ones used.
@@ -222,7 +220,7 @@ fn table_export(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> 
     };
     let then = keep_choices(format, header, delimiter, path.parent().map(Path::to_path_buf));
     let started = Started { kind: TransferKind::Export, connection: id, from, file: Some(path), stop, progress };
-    Ok(Outcome::Started(crate::transfers::start(s, "table.export", started, work, then)))
+    Ok(Outcome::Started(crate::transfers::start(s, "table.export", started, |_| work, then)))
 }
 
 /// After an export that ended well: its options and folder are kept for the next dialog.
@@ -302,17 +300,7 @@ pub(crate) fn stamp() -> String {
 /// (else `needsConfirm` `overwriteFile`); a folder there, or one that cannot be written, is a
 /// `file` error; outside an isolated run's folders, `config`.
 fn part_file(s: &Session, path: &Path, force: bool) -> Result<PartFile, EngineError> {
-    PartFile::create(path, force, s.allowed_dirs.as_deref()).map_err(|e| match e {
-        PartError::Exists(at) => overwrite_question(&at),
-        PartError::NotAllowed(message) => EngineError::Db { code: "config", message, data: json!({ "path": path }) },
-        PartError::NotAFile(at) => file_failed(&at, "it is a folder or another thing that is not a file"),
-        PartError::Io { path, os } => file_failed(&path, os),
-    })
-}
-
-/// `needsConfirm` `overwriteFile`: a file is at `path`.
-fn overwrite_question(path: &Path) -> EngineError {
-    EngineError::Needs { need: Need::Confirm { what: "overwriteFile".into() }, message: format!("{} is there already. Replace it?", path.display()) }
+    PartFile::create(path, force, s.allowed_dirs.as_deref()).map_err(|e| part_failed(path, e))
 }
 
 /// The export's job: opens the side connection, streams `sql` into `part` in `format` and moves
@@ -333,7 +321,7 @@ async fn export_table(
     let (part, written) = stream_into(&conn, &sql, part, format, &stop, progress).await?;
     drop(conn);
     let path = finish(part).await?;
-    Ok(json!({ "path": path, "rows": written.rows, "bytes": written.bytes, "scope": "all" }))
+    Ok(json!({ "path": path, "rows": written.rows, "bytes": written.bytes, "scope": "all", "warnings": renamed(&written) }))
 }
 
 /// `sql`'s rows streamed on `conn` into `part` in `format`, on a blocking thread: the part file,
@@ -367,7 +355,7 @@ async fn write_from<F: Future<Output = Result<StreamEnd, DbError>>>(
     let dest = part.destination().to_owned();
     let (out, mut rx) = RowsOut::channel();
     let writer_stop = Arc::clone(stop);
-    let writer = tokio::task::spawn_blocking(move || {
+    let writer = blocking(move || {
         let mut part = part;
         let ended = write_rows(&mut rx, &mut part, format, &progress, &|| writer_stop.is_set());
         // The stream ends when its reader goes: on a stop, or a file that failed.
@@ -375,7 +363,7 @@ async fn write_from<F: Future<Output = Result<StreamEnd, DbError>>>(
         (part, ended)
     });
     let streamed = feed(out).await;
-    let (mut part, ended) = writer.await.map_err(|e| EngineError::Internal { id: "export".into(), msg: e.to_string() })?;
+    let (mut part, ended) = writer.await?;
     if stop.is_set() {
         return Err(cancelled());
     }
@@ -390,29 +378,27 @@ async fn write_from<F: Future<Output = Result<StreamEnd, DbError>>>(
             return Err(db_failed(&DbError::Other(format!("the server sent {} rows, but {} were written", end.rows, w.rows))));
         }
     };
-    let part = tokio::task::spawn_blocking(move || part.close().map(|()| part))
-        .await
-        .map_err(|e| EngineError::Internal { id: "export".into(), msg: e.to_string() })?
-        .map_err(|e| part_failed(&dest, e))?;
+    let part = blocking(move || part.close().map(|()| part)).await?.map_err(|e| part_failed(&dest, e))?;
     Ok((part, written))
+}
+
+/// A `columnRenamed` warning for each column written under a new name.
+fn renamed(written: &Written) -> Vec<Warning> {
+    written
+        .renamed
+        .iter()
+        .map(|(old, new)| Warning {
+            code: WarningCode::ColumnRenamed,
+            message: format!("The result has the column {old} more than once: one of them is written as {new}."),
+            object: Some(new.clone()),
+        })
+        .collect()
 }
 
 /// `part` moved into place, on a blocking thread.
 async fn finish(part: PartFile) -> Result<PathBuf, EngineError> {
     let dest = part.destination().to_owned();
-    tokio::task::spawn_blocking(move || part.finish())
-        .await
-        .map_err(|e| EngineError::Internal { id: "export".into(), msg: e.to_string() })?
-        .map_err(|e| part_failed(&dest, e))
-}
-
-/// A part file's error as the export's.
-fn part_failed(dest: &Path, e: PartError) -> EngineError {
-    match e {
-        PartError::Exists(at) => overwrite_question(&at),
-        PartError::Io { path, os } => file_failed(&path, os),
-        other => file_failed(dest, other.to_string()),
-    }
+    blocking(move || part.finish()).await?.map_err(|e| part_failed(&dest, e))
 }
 
 fn export_tables(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
@@ -466,8 +452,7 @@ fn export_tables(s: &mut Session, params: &Json) -> Result<Outcome, EngineError>
     // Files there are replaced only when told: one question for all of them.
     let there: Vec<PathBuf> = work.iter().filter(|w| std::fs::symlink_metadata(&w.path).is_ok()).map(|w| w.path.clone()).collect();
     if !there.is_empty() && !force {
-        let message = format!("{} of the files are in {} already. Replace them?", there.len(), folder.display());
-        return Err(EngineError::Needs { need: Need::Confirm { what: "overwriteFiles".into() }, message });
+        return Err(overwrite_files_question(there.len(), &folder));
     }
     #[cfg(feature = "fakes")]
     if s.fakes.is_some() {
@@ -495,7 +480,7 @@ fn export_tables(s: &mut Session, params: &Json) -> Result<Outcome, EngineError>
     let run = export_several(open, job, first, Arc::clone(&stop), Arc::clone(&progress));
     let then = keep_choices(format, header, delimiter, folder.parent().map(Path::to_path_buf));
     let started = Started { kind: TransferKind::Export, connection: id, from: TransferFrom::Schema(schema), file: None, stop, progress };
-    Ok(Outcome::Started(crate::transfers::start(s, "schema.exportTables", started, run, then)))
+    Ok(Outcome::Started(crate::transfers::start(s, "schema.exportTables", started, |_| run, then)))
 }
 
 /// One table of a `schema.exportTables`: the file it goes to, its statement and format.
@@ -554,6 +539,7 @@ async fn export_several(
     // someone made meanwhile): never replaced.
     let mut placed: Vec<PathBuf> = Vec::with_capacity(parts.len());
     let mut files = Vec::with_capacity(parts.len());
+    let mut warnings: Vec<Warning> = Vec::new();
     let (mut rows, mut bytes) = (0u64, 0u64);
     let mut failed = None;
     for ((part, w), t) in parts.into_iter().zip(&tables) {
@@ -575,6 +561,7 @@ async fn export_several(
         rows = rows.saturating_add(w.rows);
         bytes = bytes.saturating_add(w.bytes);
         files.push(json!({ "table": t.table.name, "path": t.path, "rows": w.rows }));
+        warnings.extend(renamed(&w));
     }
     if let Some(e) = failed {
         for path in placed {
@@ -587,7 +574,7 @@ async fn export_several(
     }
     asides.drop_all();
     made.keep();
-    Ok(json!({ "folder": folder, "files": files, "rows": rows, "bytes": bytes }))
+    Ok(json!({ "folder": folder, "files": files, "rows": rows, "bytes": bytes, "warnings": warnings }))
 }
 
 /// The folder a several-table export made, removed when the export does not finish, however it
@@ -888,14 +875,15 @@ fn query_export(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> 
     if held {
         let scope = if result.complete { "all" } else { "shown" };
         let work = export_held(result, order, scope, part, written, stop, progress);
-        return Ok(Outcome::Started(crate::transfers::start(s, "query.export", started, work, then)));
+        return Ok(Outcome::Started(crate::transfers::start(s, "query.export", started, |_| work, then)));
     }
     let query = query.ok_or_else(|| disabled(SETTINGS_UNREADABLE))?;
     // A connection of its own, reading as the tab's does: `Purpose::Query`.
     let open = crate::transfers::side::open_side_connection(s, id, Purpose::Query, Arc::clone(&stop))?;
-    let job = Rerun { statement, dialect, query, settings: plan.settings, variables: plan.variables, database: plan.database, read_only };
+    let shown = u64::try_from(result.rows.len()).unwrap_or(u64::MAX);
+    let job = Rerun { statement, dialect, query, settings: plan.settings, variables: plan.variables, database: plan.database, read_only, shown };
     let work = export_rerun(open, job, part, written, stop, progress);
-    Ok(Outcome::Started(crate::transfers::start(s, "query.export", started, work, then)))
+    Ok(Outcome::Started(crate::transfers::start(s, "query.export", started, |_| work, then)))
 }
 
 /// Why a cut result will not run again because the tab's session cannot be read now.
@@ -1065,7 +1053,7 @@ async fn export_held(
     };
     let (part, written) = write_from(part, format, &stop, progress, feed).await?;
     let path = finish(part).await?;
-    Ok(json!({ "path": path, "rows": written.rows, "bytes": written.bytes, "scope": scope }))
+    Ok(json!({ "path": path, "rows": written.rows, "bytes": written.bytes, "scope": scope, "warnings": renamed(&written) }))
 }
 
 /// A re-run's job: what it runs and what of the tab's session it carries.
@@ -1079,6 +1067,8 @@ struct Rerun {
     database: Option<String>,
     /// The connection is read-only: SQLite's `query_only` is on already, and refuses a reset.
     read_only: bool,
+    /// The rows the result holds, which can be exported when the re-run is refused.
+    shown: u64,
 }
 
 /// Limits for reading a session's settings: a few hundred rows of short text.
@@ -1314,10 +1304,25 @@ async fn export_rerun(
     if stop.is_set() {
         return Err(cancelled());
     }
-    let (part, written) = stream_into(&conn, &job.statement, part, format, &stop, progress).await?;
+    let (part, written) = stream_into(&conn, &job.statement, part, format, &stop, progress).await.map_err(|e| refused_write(e, job.shown))?;
     drop(conn);
     let path = finish(part).await?;
+    warnings.extend(renamed(&written));
     Ok(json!({ "path": path, "rows": written.rows, "bytes": written.bytes, "scope": "all", "warnings": warnings }))
+}
+
+/// A re-run's error, said in the user's terms when it is the read-only transaction refusing a
+/// write (the statement wrote through a function): `rerunWrites`. Postgres says so with SQLSTATE
+/// `25006`, MySQL and MariaDB with error 1792; the driver may have named it `readOnly` already.
+fn refused_write(e: EngineError, shown: u64) -> EngineError {
+    let server_code = e.data().get("serverCode").and_then(Json::as_str).map(str::to_owned);
+    let refused = e.code() == "readOnly" || (e.code() == "server" && matches!(server_code.as_deref(), Some("25006" | "1792")));
+    if !refused {
+        return e;
+    }
+    let message =
+        format!("The statement tried to write, so dbee did not run it again. Nothing was written. The {shown} rows shown can still be exported.");
+    TransferError::RerunWrites { shown }.into_error(message)
 }
 
 fn cancel(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
@@ -1413,6 +1418,22 @@ mod tests {
         assert!(!folder.exists());
     }
 
+    /// A folder the export made, into which something else put a file meanwhile: an unfinished
+    /// export removes only its own part files, and leaves the folder and that file.
+    #[test]
+    fn an_unfinished_export_leaves_a_made_folder_holding_another_file() {
+        let folder = std::env::temp_dir().join(format!("dbee-made-{}-{}", std::process::id(), line!()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let theirs = folder.join("notes.txt");
+        std::fs::write(&theirs, "keep me").unwrap();
+        let ours = folder.join(format!(".dbee-{}-1{}", std::process::id(), dbee_driver::files::PART_SUFFIX));
+        std::fs::write(&ours, "part").unwrap();
+        drop(MadeFolder(Some(folder.clone())));
+        assert!(!ours.exists(), "its own part file goes");
+        assert_eq!(std::fs::read_to_string(&theirs).unwrap(), "keep me", "the other file stays, and its folder");
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
     /// Closing one connection stops its own transfer and leaves another connection's running.
     #[test]
     fn closing_one_connection_leaves_another_connections_transfer_running() {
@@ -1427,7 +1448,7 @@ mod tests {
                 stop: Arc::clone(&stop),
                 progress: Arc::default(),
             };
-            crate::transfers::start(s, "schema.exportTables", started, std::future::pending(), |_| {});
+            crate::transfers::start(s, "schema.exportTables", started, |_| std::future::pending::<Result<Json, EngineError>>(), |_| {});
             stop
         };
         let (stop_a, stop_b) = (start(&mut s, a), start(&mut s, b));

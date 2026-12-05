@@ -245,6 +245,11 @@ impl Jobs {
         })
     }
 
+    /// The id the next job spawned takes.
+    pub fn next_id(&self) -> JobId {
+        JobId(self.last.saturating_add(1))
+    }
+
     pub fn spawn(&mut self, label: &'static str, fut: impl Future<Output = Apply> + Send + 'static) -> JobId {
         self.last = self.last.saturating_add(1);
         let job = JobId(self.last);

@@ -12,12 +12,12 @@ use dbee_driver::{Connection, DbError, PartFile};
 use dbee_transfer::sqlite_db::{DumpError, DumpWarning, export};
 use serde_json::json;
 
-use super::export::{Failed, Plan, blocking, part_failed};
+use super::export::Plan;
 use crate::Json;
 use crate::cmd::connection::db_error;
 use crate::jobs::Stop;
 use crate::transfers::side::SideError;
-use crate::transfers::{Warning, WarningCode, cancelled, file_failed};
+use crate::transfers::{Failed, Warning, WarningCode, blocking, cancelled, file_failed, part_failed};
 
 /// Runs the export of `plan` through the connection `conn` gives.
 pub(super) async fn run(
