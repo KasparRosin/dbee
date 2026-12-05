@@ -437,12 +437,14 @@ fn matcher_names_a_wrong_password_and_a_missing_database() {
     let server = db.server("pgnew").unwrap();
     let base = scratch("matcher");
     let missing = dbee_testkit::unique("m4_missing");
-    for (password, database, cause, object) in
-        [("not the password", "dbee", Cause::PasswordWrong, "postgres"), (db.password.as_str(), missing.as_str(), Cause::DatabaseMissing, missing.as_str())]
-    {
+    for (password, database, cause, object) in [
+        ("not the password", "dbee", Cause::PasswordWrong, "postgres"),
+        (db.password.as_str(), missing.as_str(), Cause::DatabaseMissing, missing.as_str()),
+    ] {
         let run = RunDir::create(&base).unwrap();
         let mut cmd = ToolCommand::new(&pg_dump, &run);
-        let target = pg::PgTarget { host: "127.0.0.1", port: server.port, forward: None, user: "postgres", database, application_name: "dbee-export-t" };
+        let target =
+            pg::PgTarget { host: "127.0.0.1", port: server.port, forward: None, user: "postgres", database, application_name: "dbee-export-t" };
         let tls = dbee_dump::tls::LibpqTls { sslmode: "prefer", root: dbee_dump::tls::Root::Unused, cert_mode: true, via: Via::Direct };
         pg::connect(&mut cmd, &run, &target, password, &tls).unwrap();
         cmd.flag("--schema-only");
