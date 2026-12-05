@@ -253,3 +253,24 @@ fn the_table_bars_import_opens_the_page() {
     assert_eq!(tabs[0]["title"], json!("Import into orders"));
     assert_eq!(ui.document()["active"], tabs[0]["id"], "the page is the active tab");
 }
+
+/// A running import (armed): IMPORT says its share and takes no click, CANCEL stops it; while it
+/// commits, CANCEL is off with the reason; the read-as choices and the same-key choice are off.
+#[test]
+fn a_running_import_shows_its_share_then_commits() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = page_with(db, json!("table"));
+    ui.execute("test.fakeTransfer", json!({ "preview": "table", "ms": 2000, "stepMs": 2000 }));
+    ui.click("import-same-key-skip");
+    ui.frame();
+    ui.click("import-run");
+    ui.until("running", |ui| ui.value("import-run")["state"] == json!("running"));
+    assert!(!enabled(&mut ui, "import-run"), "IMPORT takes no click while it runs");
+    assert!(enabled(&mut ui, "import-cancel"), "CANCEL stops it");
+    assert!(!enabled(&mut ui, "import-decimal"), "the read-as choices are off");
+    ui.until("committing", |ui| ui.value("import-run")["state"] == json!("committing"));
+    assert!(!enabled(&mut ui, "import-cancel"), "a commit can't be stopped");
+    let cancel = ui.drawn("import-cancel").center();
+    ui.rest(cancel);
+    assert!(ui.texts().iter().any(|(_, g)| g.text() == "Nearly done: the import is being committed."), "why, on hover");
+}

@@ -289,7 +289,7 @@ pub(crate) fn show(app: &mut DbeeApp, ui: &mut egui::Ui, id: TabId) -> bool {
     let mut asked: Vec<Asked> = Vec::new();
     let ctx = ui.ctx().clone();
     {
-        let DbeeApp { view, tags, .. } = app;
+        let DbeeApp { view, tags, session, .. } = app;
         let page = view.imports.entry(id).or_default();
         if page.file.is_empty()
             && let Some(d) = &tab.draft
@@ -311,6 +311,7 @@ pub(crate) fn show(app: &mut DbeeApp, ui: &mut egui::Ui, id: TabId) -> bool {
         }
         let busy = tab.previewing.is_some();
         let running = tab.running.is_some();
+        let run = Run::of(tab.running.and_then(|job| session.state().transfers.iter().find(|t| t.job == job)));
         let said = tab.draft.as_deref().map(said);
         let t = theme::tokens(&ctx);
         let body = ui.available_rect_before_wrap();
@@ -446,12 +447,12 @@ pub(crate) fn show(app: &mut DbeeApp, ui: &mut egui::Ui, id: TabId) -> bool {
             // On a page too narrow for the same-key choice beside ROWS, CANCEL and IMPORT, the
             // choice takes a line of its own above them.
             let rest = ui.available_rect_before_wrap();
-            let rows = if bottom_width(ui, said, running) > rest.width() { 2.0 } else { 1.0 };
+            let rows = if bottom_width(ui, said, &run) > rest.width() { 2.0 } else { 1.0 };
             let split = (rest.bottom() - rows * BAR_H).max(rest.top());
             let mut bottom = ui.new_child(
                 UiBuilder::new().max_rect(Rect::from_min_max(pos2(rest.left(), split), rest.max)).layout(Layout::left_to_right(Align::Center)),
             );
-            bottom_bar(&mut bottom, page, said, (busy, running), tags, &mut asked, base);
+            bottom_bar(&mut bottom, page, said, (busy, &run), tags, &mut asked, base);
             // ---- the grid with its FROM row
             let mut grid =
                 ui.new_child(UiBuilder::new().max_rect(Rect::from_min_max(rest.min, pos2(rest.right(), split))).layout(Layout::top_down(Align::Min)));
@@ -601,12 +602,13 @@ fn bottom_bar(
     ui: &mut egui::Ui,
     page: &mut Page,
     said: &Said,
-    (busy, running): (bool, bool),
+    (busy, run): (bool, &Run),
     tags: &mut Tags,
     asked: &mut Vec<Asked>,
     base: impl Fn() -> Json,
 ) {
     let t = theme::tokens(ui.ctx());
+    let running = run.state != "ready";
     let rect = ui.max_rect();
     ui.painter().hline(rect.x_range(), rect.top() + 0.5, egui::Stroke::new(1.0, t.line));
     // One line, or two: the same-key choice above, the rest below.
@@ -649,13 +651,12 @@ fn bottom_bar(
     {
         let ui = &mut end;
         ui.add_space(FILTER_BAR_PAD_X);
-        let run_words = if running { "Importing" } else { "Import" };
-        let r = ui.add_enabled(off.is_none() && !running, BoxButton::primary(run_words));
+        let r = ui.add_enabled(off.is_none() && !running, BoxButton::primary(&run.words));
         let r = match &off {
-            Some(why) => r.hint_disabled(why.as_str()),
-            None => r,
+            Some(why) if !running => r.hint_disabled(why.as_str()),
+            _ => r,
         };
-        tags.tag_value_as("import-run", &r, json!({ "state": if running { "running" } else { "ready" } }), off.is_none() && !running);
+        tags.tag_value_as("import-run", &r, json!({ "state": run.state, "words": run.words }), off.is_none() && !running);
         if r.clicked() {
             let mut p = base();
             if let Some(answer) = page.same_key {
@@ -664,9 +665,15 @@ fn bottom_bar(
             asked.push(Asked::Run(p));
         }
         ui.add_space(BUTTON_GAP);
-        // CANCEL stops a running import, else closes the page.
-        let c = ui.add(BoxButton::outline("Cancel"));
-        tags.tag("import-cancel", &c);
+        // CANCEL stops a running import (the ink button then), else closes the page; it is off
+        // while the import commits or stops.
+        let c = match run.state {
+            "ready" => ui.add(BoxButton::outline("Cancel")),
+            "running" => ui.add(BoxButton::primary("Cancel")),
+            "committing" => ui.add_enabled(false, BoxButton::outline("Cancel")).hint_disabled(COMMITTING),
+            _ => ui.add_enabled(false, BoxButton::outline("Stopping")),
+        };
+        tags.tag_value_as("import-cancel", &c, json!(run.state), matches!(run.state, "ready" | "running"));
         if c.clicked() {
             asked.push(if running { Asked::Cancel } else { Asked::Close });
         }
@@ -678,7 +685,7 @@ fn bottom_bar(
 
 /// The width the bottom bar needs on one line: the same-key choice (or its line), ROWS, CANCEL and
 /// IMPORT with their gaps and the bar's insets.
-fn bottom_width(ui: &egui::Ui, said: &Said, running: bool) -> f32 {
+fn bottom_width(ui: &egui::Ui, said: &Said, run: &Run) -> f32 {
     let t = theme::tokens(ui.ctx());
     let text = |job: egui::text::LayoutJob| ui.painter().layout_job(job).size().x;
     let key = match &said.key {
@@ -690,9 +697,45 @@ fn bottom_width(ui: &egui::Ui, said: &Said, running: bool) -> f32 {
         }
         KeyLine::Line(line) => text(line_words(line).small_job(t.text_muted)),
     };
-    let run = BoxButton::primary(if running { "Importing" } else { "Import" }).width(ui);
-    let end = text(Text::Label.job(&said.rows, t.text_muted)) + PAIR_GAP + BoxButton::outline("Cancel").width(ui) + BUTTON_GAP + run;
+    let cancel = BoxButton::outline("Cancel").width(ui).max(BoxButton::outline("Stopping").width(ui));
+    let end = text(Text::Label.job(&said.rows, t.text_muted)) + PAIR_GAP + cancel + BUTTON_GAP + BoxButton::primary(&run.words).width(ui);
     FILTER_BAR_PAD_X + key + PAIR_GAP + end + FILTER_BAR_PAD_X
+}
+
+/// CANCEL's hover while the import commits.
+const COMMITTING: &str = "Nearly done: the import is being committed.";
+
+/// What IMPORT says and the page's state: `ready`, `running` (`Importing 41%`, or the rows so far
+/// when the total is not known), `committing` or `stopping`.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Run {
+    pub words: String,
+    pub state: &'static str,
+}
+
+impl Run {
+    fn of(t: Option<&dbee_engine::transfers::Transfer>) -> Run {
+        let Some(t) = t else { return Run { words: "Import".into(), state: "ready" } };
+        let p = &t.progress;
+        let rows = p.rows.load(std::sync::atomic::Ordering::Relaxed);
+        Run::said(p.share(), rows, !t.cancellable(), t.stopping())
+    }
+
+    /// From the transfer's share (0 to 1), rows so far, and whether it commits or stops.
+    fn said(share: Option<f64>, rows: u64, committing: bool, stopping: bool) -> Run {
+        if stopping {
+            return Run { words: "Importing".into(), state: "stopping" };
+        }
+        if committing {
+            return Run { words: "Committing".into(), state: "committing" };
+        }
+        let words = match share {
+            Some(s) if s.is_finite() => format!("Importing {}%", (s.clamp(0.0, 1.0) * 100.0).floor() as u32),
+            _ if rows > 0 => format!("Importing {}", thousands(rows)),
+            _ => "Importing".to_owned(),
+        };
+        Run { words, state: "running" }
+    }
 }
 
 /// `` `id` `` or `` `order_id, line` ``.
@@ -986,6 +1029,17 @@ mod tests {
         assert_eq!(read_as_lines(&w, 356.0), [vec![0], vec![1], vec![2]]);
         assert_eq!(read_as_lines(&w, 100.0), [vec![0], vec![1], vec![2]], "too wide: a line each");
         assert_eq!(read_as_lines(&w[1..], 500.0), [vec![0, 1]], "JSON: no delimiter");
+    }
+
+    /// A running import's IMPORT says its share, else its rows, then COMMITTING; STOPPING wins.
+    #[test]
+    fn a_running_import_says_how_far_it_is() {
+        assert_eq!(Run::said(Some(0.414), 0, false, false), Run { words: "Importing 41%".into(), state: "running" });
+        assert_eq!(Run::said(None, 12400, false, false).words, "Importing 12,400");
+        assert_eq!(Run::said(None, 0, false, false).words, "Importing");
+        assert_eq!(Run::said(Some(1.0), 3, true, false), Run { words: "Committing".into(), state: "committing" });
+        assert_eq!(Run::said(Some(0.5), 3, false, true).state, "stopping");
+        assert_eq!(Run::of(None), Run { words: "Import".into(), state: "ready" });
     }
 
     /// The scan stopped before the end: the rows are not counted; past the preview, the bottom
