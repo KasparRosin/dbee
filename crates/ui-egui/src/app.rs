@@ -1342,8 +1342,6 @@ mod tests {
     use super::*;
     use crate::ControlRequest;
 
-    /// A quit that waits (here on a dialog, as after QUIT ANYWAY) asks for another frame: the
-    /// window draws one only on input or when asked, and the quit goes on only in a frame.
     /// The tree's Export… marks the next export dialog as the whole table's; a refusal (no dialog)
     /// clears the mark, so a later export from a tab still exports what the tab shows.
     #[test]
@@ -1356,6 +1354,8 @@ mod tests {
         assert!(!h.state().view.export_from_tree, "the mark goes with the refusal");
     }
 
+    /// A quit that waits (here on a dialog, as after QUIT ANYWAY) asks for another frame: the
+    /// window draws one only on input or when asked, and the quit goes on only in a frame.
     #[test]
     fn a_waiting_quit_asks_for_the_next_frame() {
         let home = temp_home(None, None);
