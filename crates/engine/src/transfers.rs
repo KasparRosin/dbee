@@ -5,19 +5,25 @@
 //! outcome is its job's result, and [`State::last_transfer`](crate::State::last_transfer) keeps
 //! the latest one for an agent that did not wait (`lastTransfer` in `document.inspect`).
 //!
+//! Each transfer runs on a connection of its own, opened by `side` (query runs open theirs
+//! there too), and writes its files through `dbee_driver::PartFile`. Its [`Progress`] and [`Step`]
+//! are the driver crate's (`dbee_driver::transfer`), so the drivers and the tool runner write them.
+//!
 //! The skeleton (M4.1) holds the types and the checks; the jobs come with their commands' cards.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use dbee_core::TableRef;
+pub use dbee_driver::transfer::{Progress, Step};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 #[cfg(feature = "fakes")]
 pub(crate) mod fakes;
+pub(crate) mod side;
 
 use crate::jobs::Stop;
 use crate::{ConnectionId, JobId, Json, Session, TabId};
@@ -87,8 +93,7 @@ impl TransferFrom {
     }
 }
 
-/// A transfer that runs. Its progress (`dbee_driver::transfer::Progress`, M4.3) joins it with the
-/// first job that writes one.
+/// A transfer that runs.
 #[derive(Clone, Debug)]
 pub struct Transfer {
     pub job: JobId,
@@ -128,112 +133,6 @@ impl Transfer {
             "stopping": self.stop.is_set(),
             "ms": u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX),
         })
-    }
-}
-
-/// What a transfer does when it is not just working (arch §3.3 `step`); the UI words it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Step {
-    /// The COMMIT: it cannot be stopped any more.
-    Committing,
-    /// A MySQL-family replace's swap.
-    Swapping,
-    /// A MySQL-family undo, also after a cancel.
-    Undoing,
-    /// Helpers being dropped.
-    Cleaning,
-}
-
-impl Step {
-    /// `committing`, `swapping`, `undoing` or `cleaning`.
-    pub fn id(self) -> &'static str {
-        match self {
-            Step::Committing => "committing",
-            Step::Swapping => "swapping",
-            Step::Undoing => "undoing",
-            Step::Cleaning => "cleaning",
-        }
-    }
-
-    /// The step named `id`.
-    pub fn parse(id: &str) -> Option<Step> {
-        [Step::Committing, Step::Swapping, Step::Undoing, Step::Cleaning].into_iter().find(|s| s.id() == id)
-    }
-}
-
-/// A transfer's progress, written by its job without a call into the session (arch §3.3). M4.3
-/// moves it to `dbee_driver::transfer`, where both lanes' jobs write it.
-#[derive(Debug)]
-pub struct Progress {
-    pub rows: AtomicU64,
-    pub bytes: AtomicU64,
-    pub items_done: AtomicU64,
-    /// The totals, [`UNKNOWN`] while not known.
-    total: AtomicU64,
-    bytes_total: AtomicU64,
-    items_total: AtomicU64,
-    /// The object worked on and the step, as one so they are read together.
-    words: Mutex<(Option<String>, Option<Step>)>,
-}
-
-const UNKNOWN: u64 = u64::MAX;
-
-impl Default for Progress {
-    fn default() -> Progress {
-        Progress::new(None, None, None)
-    }
-}
-
-impl Progress {
-    /// A progress with the totals known at the start (`None`: not known).
-    pub fn new(total: Option<u64>, bytes_total: Option<u64>, items_total: Option<u64>) -> Progress {
-        let at = |n: Option<u64>| AtomicU64::new(n.unwrap_or(UNKNOWN));
-        Progress {
-            rows: AtomicU64::new(0),
-            bytes: AtomicU64::new(0),
-            items_done: AtomicU64::new(0),
-            total: at(total),
-            bytes_total: at(bytes_total),
-            items_total: at(items_total),
-            words: Mutex::new((None, None)),
-        }
-    }
-
-    fn known(v: &AtomicU64) -> Option<u64> {
-        Some(v.load(Ordering::Relaxed)).filter(|n| *n != UNKNOWN)
-    }
-
-    pub fn total(&self) -> Option<u64> {
-        Progress::known(&self.total)
-    }
-
-    pub fn bytes_total(&self) -> Option<u64> {
-        Progress::known(&self.bytes_total)
-    }
-
-    pub fn items_total(&self) -> Option<u64> {
-        Progress::known(&self.items_total)
-    }
-
-    /// How far it is, 0 to 1: by items when counted, else by bytes, else by rows; `None` when no
-    /// total is known.
-    pub fn share(&self) -> Option<f64> {
-        let of =
-            |done: &AtomicU64, total: Option<u64>| total.filter(|t| *t > 0).map(|t| (done.load(Ordering::Relaxed) as f64 / t as f64).clamp(0.0, 1.0));
-        of(&self.items_done, self.items_total()).or_else(|| of(&self.bytes, self.bytes_total())).or_else(|| of(&self.rows, self.total()))
-    }
-
-    /// The object worked on and the step.
-    pub fn words(&self) -> (Option<String>, Option<Step>) {
-        self.words.lock().unwrap_or_else(PoisonError::into_inner).clone()
-    }
-
-    pub fn set_object(&self, object: Option<String>) {
-        self.words.lock().unwrap_or_else(PoisonError::into_inner).0 = object;
-    }
-
-    pub fn set_step(&self, step: Option<Step>) {
-        self.words.lock().unwrap_or_else(PoisonError::into_inner).1 = step;
     }
 }
 

@@ -1094,16 +1094,22 @@ fn start(s: &mut Session, id: &'static str, st: Settings, plan: Plan) -> Result<
     Ok(Outcome::Started(job))
 }
 
-/// Writes each file beside itself first (`.part`), then renames it: the bytes written.
+/// Writes each file through a [`PartFile`]: the bytes written. The real
+/// checks asked about a file already there, so it is replaced.
 fn write_all(writes: &[(PathBuf, String)]) -> Result<u64, EngineError> {
+    use std::io::Write as _;
+
+    use dbee_driver::{PartError, PartFile};
     let mut bytes = 0u64;
     for (path, text) in writes {
-        let mut part = path.clone().into_os_string();
-        part.push(".part");
-        let part = PathBuf::from(part);
-        std::fs::write(&part, text).and_then(|()| std::fs::rename(&part, path)).map_err(|e| {
-            TransferError::File { path: path.clone(), os: e.to_string() }.into_error(format!("{} cannot be written: {e}", path.display()))
-        })?;
+        let failed = |os: String| {
+            let message = format!("{} cannot be written: {os}", path.display());
+            TransferError::File { path: path.clone(), os }.into_error(message)
+        };
+        let refused = |e: PartError| failed(if let PartError::Io { os, .. } = e { os } else { e.to_string() });
+        let mut part = PartFile::create(path, true, None).map_err(refused)?;
+        part.write_all(text.as_bytes()).map_err(|e| failed(e.to_string()))?;
+        part.finish().map_err(refused)?;
         bytes = bytes.saturating_add(u64::try_from(text.len()).unwrap_or(u64::MAX));
     }
     Ok(bytes)

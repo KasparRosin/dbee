@@ -362,6 +362,27 @@ async fn browse_session_is_strict() {
     }
 }
 
+/// A transfer's connection (arch §2.2): the browse connection's strict mode with
+/// `NO_BACKSLASH_ESCAPES`, which the literals of `Dialect::value` assume, and no autocommit, so an
+/// import is one transaction; the server's word on the current database is not asked for.
+#[tokio::test]
+async fn transfer_purpose_on_mysql_is_strict_without_autocommit() {
+    let db = require_testdb!();
+    for s in mysql_servers(db) {
+        let transfer = open_as(&config(s, SslMode::Prefer), &db.password, Purpose::Transfer).await;
+        let mode = scalar(&transfer, "SELECT @@SESSION.sql_mode").await.unwrap_or_default();
+        assert!(mode.split(',').any(|m| m == "STRICT_ALL_TABLES"), "{}: {mode}", s.name);
+        assert!(mode.split(',').any(|m| m == "NO_BACKSLASH_ESCAPES"), "{}: {mode}", s.name);
+        assert_eq!(scalar(&transfer, "SELECT 'a\\b'").await.as_deref(), Some("a\\b"), "{}", s.name);
+        assert_eq!(scalar(&transfer, "SELECT @@SESSION.autocommit").await.as_deref(), Some("0"), "{}", s.name);
+    }
+    let sent = setup_statements(Purpose::Transfer).await;
+    let at = |prefix: &str| sent.iter().position(|s| s.starts_with(prefix));
+    let (names, mode, autocommit) = (at("SET NAMES"), at("SET SESSION sql_mode"), at("SET SESSION autocommit = 0"));
+    assert!(names < mode && mode < autocommit && names.is_some(), "{sent:?}");
+    assert!(!sent.iter().any(|s| s.contains("session_track_schema")), "{sent:?}");
+}
+
 /// Waits until connection `id` sleeps in `SLEEP()`, as `watcher`, a connection to the same server,
 /// sees in the processlist: the statement runs.
 async fn until_sleeping(watcher: &MySqlConnection, id: u64) {

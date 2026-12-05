@@ -20,6 +20,7 @@ pub mod files;
 pub mod registry;
 pub mod structure;
 pub mod tls;
+pub mod transfer;
 
 pub use api::{
     BoxFuture, CATALOG_LIMITS, CONNECT_TIMEOUT, Cancel, Connection, DbFuture, Driver, Limits, PAGE_LIMITS, Purpose, QUERY_LIMITS, ROW_COST,
@@ -28,5 +29,5 @@ pub use api::{
 pub use apply::{ApplyError, ApplyGate, ApplySession};
 pub use catalog::{CatalogBudget, CatalogBuilder};
 pub use error::{DbError, MAX_MESSAGE, MAX_VERSION, Meaning, ServerError, kept_bytes, kept_text, size_text};
-pub use files::{allowed_file, plain_file};
+pub use files::{PartError, PartFile, allowed_file, plain_file};
 pub use registry::Drivers;
