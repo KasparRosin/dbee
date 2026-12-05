@@ -683,7 +683,7 @@ impl FileField {
 
     /// Whether the dialog may ask the file system about `path`: always without a limit, else only
     /// inside one of the allowed folders (a path with `..` never counts as inside).
-    fn may_look(&self, path: &Path) -> bool {
+    pub(crate) fn may_look(&self, path: &Path) -> bool {
         match &self.allowed {
             None => true,
             Some(dirs) => !path.components().any(|c| matches!(c, std::path::Component::ParentDir)) && dirs.iter().any(|d| path.starts_with(d)),
