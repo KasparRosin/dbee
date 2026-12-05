@@ -23,7 +23,7 @@
 //! - `ui.showInFolder {path}` (an export's notice's OPEN FOLDER): shows the file in the desktop's
 //!   file manager, selected where the system can, else its folder → `{shown: true}`; a path that
 //!   is not whole, or whose folder is not there, is `BadParams`; an opener that does not start is
-//!   an error the notice says (`The folder didn't open: …`). An isolated run only keeps the
+//!   an error the notice says (`dbee couldn't open the folder: …`). An isolated run only keeps the
 //!   path, and a test's stand-in browser is handed it ([`crate::browser::FOLDER`]).
 //! - `ui.showOutput {title?, text?, command?, output?}` (a failure's DETAILS): shows a tool's
 //!   command line and output in the tool-output dialog → `{shown: true}`; neither a command nor an
@@ -227,7 +227,7 @@ fn show_in_folder(app: &mut DbeeApp, params: Json) -> Result<Outcome, EngineErro
     }
     app.show_in_folder(&path).map_err(|why| EngineError::Db {
         code: "opener",
-        message: format!("The folder didn't open: {why}."),
+        message: format!("dbee couldn't open the folder: {why}."),
         data: json!({ "path": path }),
     })?;
     Ok(Outcome::Done(json!({ "shown": true })))
