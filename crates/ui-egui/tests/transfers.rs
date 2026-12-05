@@ -909,13 +909,14 @@ fn a_cut_results_dialog_shows_file_in_the_small_window() {
     });
     let item = |code: &str, message: &str| json!({ "code": code, "message": message });
     let differs = json!([
-        item("transactionOpen", "the changes not yet committed in this tab"),
-        item("temporaryTable", "the temporary table tmp_totals"),
+        item("openTransaction", "the changes not yet committed in this tab"),
+        json!({ "code": "temporaryTable", "message": "the temporary table `tmp_totals`", "object": "tmp_totals" }),
         item("sessionSettingsUnknown", "some of this tab's settings (dbee couldn't read them all)"),
     ]);
     let mut cases = vec![("rerun with 3 differs".to_owned(), json!({ "complete": false, "rerun": true, "differs": differs }))];
     for code in ["changesData", "locksRows", "databaseUnknown", "settingsUnreadable", "userVariableUnreadable"] {
-        let why = json!({ "code": code, "message": "dbee can't copy @since from this tab" });
+        let why = json!({ "code": code, "object": "@since",
+            "message": "dbee can't copy `@since` from this tab, so the query won't run again: only the 3 rows shown are saved." });
         cases.push((code.to_owned(), json!({ "complete": false, "rerun": false, "why": why })));
     }
     for (case, data) in cases {
@@ -952,8 +953,8 @@ fn a_cut_result_that_runs_again_lists_what_differs() {
     let mut ui = ran(db, "select 1 as n");
     let item = |code: &str, message: &str| json!({ "code": code, "message": message });
     let three = json!([
-        item("transactionOpen", "the changes not yet committed in this tab"),
-        item("temporaryTable", "the temporary table tmp_totals"),
+        item("openTransaction", "the changes not yet committed in this tab"),
+        json!({ "code": "temporaryTable", "message": "the temporary table `tmp_totals`", "object": "tmp_totals" }),
         item("sessionSettingsUnknown", "some of this tab's settings (dbee couldn't read them all)"),
     ]);
     for (differs, n) in [(json!([]), 0), (json!([three[0].clone()]), 1), (three.clone(), 3)] {
@@ -982,11 +983,13 @@ fn a_cut_result_that_cannot_run_again_saves_the_rows_shown() {
         ("userVariableUnreadable", "dbee can't copy @since from this tab, so the query won't run again: only the 3 rows shown are saved."),
     ];
     for (code, said) in cases {
-        let message = if code == "userVariableUnreadable" { "dbee can't copy @since from this tab" } else { "the engine's words" };
-        ui.execute(
-            "test.fakeTransfer",
-            json!({ "ms": 300, "dialogs": { "queryExport": { "complete": false, "rerun": false, "why": { "code": code, "message": message } } } }),
-        );
+        // The real shape (M4.10): a whole sentence, and `object` for a user variable.
+        let why = match code {
+            "userVariableUnreadable" => json!({ "code": code, "object": "@since",
+                "message": "dbee can't copy `@since` from this tab, so the query won't run again: only the 3 rows shown are saved." }),
+            _ => json!({ "code": code, "message": "The engine's own whole sentence: only the 3 rows shown are saved." }),
+        };
+        ui.execute("test.fakeTransfer", json!({ "ms": 300, "dialogs": { "queryExport": { "complete": false, "rerun": false, "why": why } } }));
         query_dialog(&mut ui);
         assert_eq!(ui.value("dialog-text"), json!(said), "{code}");
         ui.key("Escape");

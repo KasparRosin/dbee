@@ -351,16 +351,18 @@ pub(crate) struct Notice {
     pub held: Option<f64>,
 }
 
-/// A warning's line: `message` with the first `object` in it (bare or in backticks) marked as a
-/// name; the engine's other backticks are dropped from around it.
-fn warning_words(object: Option<&str>, message: &str) -> Words {
-    let found = object.filter(|o| !o.is_empty()).and_then(|o| {
-        let ticked = format!("`{o}`");
-        message.find(&ticked).map(|at| (at, ticked.len())).or_else(|| message.find(o).map(|at| (at, o.len()))).map(|(at, len)| (at, len, o))
-    });
-    match found {
-        Some((at, len, o)) => {
-            let (before, after) = (message.get(..at).unwrap_or_default(), message.get(at + len..).unwrap_or_default());
+/// A warning's line (and any engine word with an `object`): `message` with each part in
+/// backticks marked as a name and its backticks dropped, as the engine marks names; an `object`
+/// the message holds bare is marked too.
+pub(crate) fn warning_words(object: Option<&str>, message: &str) -> Words {
+    let parts: Vec<&str> = message.split('`').collect();
+    // An even count of backticks: every other part is a name.
+    if parts.len() > 1 && parts.len() % 2 == 1 {
+        return parts.iter().enumerate().fold(Words::default(), |w, (i, part)| if i % 2 == 1 { w.name(*part) } else { w.plain(*part) });
+    }
+    match object.filter(|o| !o.is_empty()).and_then(|o| message.find(o).map(|at| (at, o))) {
+        Some((at, o)) => {
+            let (before, after) = (message.get(..at).unwrap_or_default(), message.get(at + o.len()..).unwrap_or_default());
             Words::from(before).name(o).plain(after)
         }
         None => Words::from(message),
@@ -1622,6 +1624,10 @@ mod tests {
                 ("code1", Words::from("Warning 1.")),
             ]
         );
+        // Every name the engine ticks is a name; a bare object too; odd backticks stay as written.
+        assert_eq!(warning_words(None, "`a` and `b`."), Words::default().name("a").plain(" and ").name("b").plain("."));
+        assert_eq!(warning_words(Some("t1"), "the table t1 is gone"), Words::from("the table ").name("t1").plain(" is gone"));
+        assert_eq!(warning_words(None, "it's `odd"), Words::from("it's `odd"));
     }
 
     #[test]

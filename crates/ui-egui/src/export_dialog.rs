@@ -24,7 +24,7 @@
 //! Automation ids: `dialog-text` (value: the line as plain words), `dialog-format` (value: `csv`,
 //! `json`, `jsonl`, `sql`) and its segments `dialog-format-<id>`, `dialog-delimiter` (value: `,`,
 //! `;` or a tab) and its rows `dialog-delimiter-comma`, `-semicolon`, `-tab`, `dialog-header`,
-//! `dialog-format-note` (JSON's grey line), `dialog-sql-table`, `dialog-differs` (value: the items, `[{code, message}]`), `dialog-file` (value: as shown),
+//! `dialog-format-note` (JSON's grey line), `dialog-sql-table`, `dialog-differs` (value: the items as the engine sent them), `dialog-file` (value: as shown),
 //! `dialog-choose`, `dialog-file-error`, `dialog-file-note`, `dialog-ok`, `dialog-cancel`.
 
 use std::path::{Path, PathBuf};
@@ -137,8 +137,9 @@ pub(crate) struct ExportForm {
     target: Target,
     /// The text line: what is exported.
     scope: Words,
-    /// What a re-run can't copy of the tab's session (`differs`): each item's code and message.
-    differs: Vec<(String, String)>,
+    /// What a re-run can't copy of the tab's session (`differs`): each item as the engine sent it
+    /// and its words, `object` a name.
+    differs: Vec<Differ>,
     format: Format,
     delimiter: String,
     header: bool,
@@ -225,19 +226,11 @@ impl ExportForm {
         let shown = data["shown"].as_u64().unwrap_or(0);
         let complete = data["complete"] != false;
         let rerun = data["rerun"] == true;
-        let why = (data["why"]["code"].as_str().unwrap_or_default(), data["why"]["message"].as_str().unwrap_or_default());
+        let why = Why { code: data["why"]["code"].as_str().unwrap_or_default(), message: data["why"]["message"].as_str().unwrap_or_default(), object: data["why"]["object"].as_str() };
         let differs = if complete || !rerun {
             Vec::new()
         } else {
-            data["differs"]
-                .as_array()
-                .map(|items| {
-                    items
-                        .iter()
-                        .map(|i| (i["code"].as_str().unwrap_or_default().to_owned(), i["message"].as_str().unwrap_or_default().to_owned()))
-                        .collect()
-                })
-                .unwrap_or_default()
+            data["differs"].as_array().map(|items| items.iter().map(Differ::of).collect()).unwrap_or_default()
         };
         ExportForm {
             connection: Json::Null,
@@ -547,11 +540,34 @@ fn rows(n: u64) -> String {
     if n == 1 { "1 row".to_owned() } else { format!("{} rows", thousands(n)) }
 }
 
+/// The engine's `why` of a query result that won't run again: its code, its whole sentence and
+/// the object it names (`@since` for `userVariableUnreadable`).
+#[derive(Clone, Copy, Debug, Default)]
+struct Why<'a> {
+    code: &'a str,
+    message: &'a str,
+    object: Option<&'a str>,
+}
+
+/// One `differs` item: as the engine sent it (what `dialog-differs` reports), and its message as
+/// words with its `object` drawn as a name.
+#[derive(Clone, Debug, PartialEq)]
+struct Differ {
+    item: Json,
+    words: Words,
+}
+
+impl Differ {
+    fn of(item: &Json) -> Differ {
+        Differ { words: crate::app::warning_words(item["object"].as_str(), item["message"].as_str().unwrap_or_default()), item: item.clone() }
+    }
+}
+
 /// A query result's text line (flows §2.3): all of it held (`The 13 rows of `select … orders`.`);
 /// cut and run again (`All 250,000 rows of …. The query runs again to write them.`); cut and not
-/// run again, why in the words of the engine's `why` code (its `message` for a code this window
-/// does not know), then `only the 10,000 rows shown are saved.`
-fn query_scope(title: &str, shown: u64, complete: bool, rerun: bool, seen: Option<u64>, (code, message): (&str, &str)) -> Words {
+/// run again, why in the window's words for the codes it knows, then `only the 10,000 rows shown
+/// are saved.`; for any other code the engine's whole sentence as given, its `object` a name.
+fn query_scope(title: &str, shown: u64, complete: bool, rerun: bool, seen: Option<u64>, why: Why<'_>) -> Words {
     if complete {
         let the = if shown == 1 { "The 1 row of ".to_owned() } else { format!("The {} of ", rows(shown)) };
         return Words::from(the).name(title).plain(".");
@@ -564,23 +580,19 @@ fn query_scope(title: &str, shown: u64, complete: bool, rerun: bool, seen: Optio
         return Words::from(all).name(title).plain(". The query runs again to write them.");
     }
     let saved = format!("only the {} shown {} saved.", rows(shown), if shown == 1 { "is" } else { "are" });
-    let why = match code {
-        "changesData" => "This statement may change data, so it won't run again: ".to_owned(),
-        "locksRows" => "This statement locks rows, so it won't run again: ".to_owned(),
-        "databaseUnknown" => "dbee can't tell which database this ran in, so it won't run again: ".to_owned(),
-        "settingsUnreadable" => "dbee can't read this tab's settings now, so the query won't run again: ".to_owned(),
-        _ => {
-            // The engine's words as they are, a sentence's first letter raised (not dbee's name).
-            let message = message.trim().trim_end_matches('.');
-            let mut chars = message.chars();
-            match chars.next() {
-                None => "The query won't run again: ".to_owned(),
-                Some(_) if message.starts_with("dbee ") => format!("{message}, so the query won't run again: "),
-                Some(first) => format!("{}{}, so the query won't run again: ", first.to_uppercase(), chars.as_str()),
-            }
+    let words = match (why.code, why.object) {
+        ("changesData", _) => Words::from("This statement may change data, so it won't run again: "),
+        ("locksRows", _) => Words::from("This statement locks rows, so it won't run again: "),
+        ("databaseUnknown", _) => Words::from("dbee can't tell which database this ran in, so it won't run again: "),
+        ("settingsUnreadable", _) => Words::from("dbee can't read this tab's settings now, so the query won't run again: "),
+        ("userVariableUnreadable", Some(name)) if !name.is_empty() => {
+            Words::from("dbee can't copy ").name(name).plain(" from this tab, so the query won't run again: ")
         }
+        _ if why.message.trim().is_empty() => Words::from("The query won't run again: "),
+        // The engine's sentence is whole: shown as given.
+        _ => return crate::app::warning_words(why.object, why.message.trim()),
     };
-    Words::from(why).plain(saved)
+    words.plain(saved)
 }
 
 /// The heading of the `differs` list.
@@ -698,19 +710,24 @@ fn file_part(ui: &mut Ui, form: &mut ExportForm, short: bool, there: bool, tags:
 
 /// The `differs` list folded into one line, for a short window: its heading and first item, `and
 /// 2 more`, cut with `…`; the whole list on hover. After the body's gap; nothing without items.
-fn differs_line(ui: &mut Ui, items: &[(String, String)], tags: &mut Tags) {
-    let Some((_, first)) = items.first() else { return };
+fn differs_line(ui: &mut Ui, items: &[Differ], tags: &mut Tags) {
+    let Some(first) = items.first() else { return };
     ui.add_space(DIALOG_BODY_GAP);
     let t = theme::tokens(ui.ctx());
     let more = match items.len() {
         1 => String::new(),
         n => format!(" and {} more", n - 1),
     };
-    let line = format!("{} {first}{more}.", DIFFERS.trim_end_matches(':'));
-    let whole: Vec<String> = std::iter::once(DIFFERS.to_owned()).chain(items.iter().map(|(_, m)| format!("·  {m}"))).collect();
-    let r = ui.add(egui::Label::new(Text::Small.rich(line).color(t.text_muted)).truncate()).hint(whole.join("\n"));
-    let value: Vec<Json> = items.iter().map(|(code, message)| json!({ "code": code, "message": message })).collect();
-    tags.tag_value("dialog-differs", &r, Json::Array(value));
+    let line = Words::from(format!("{} ", DIFFERS.trim_end_matches(':')));
+    let line = line.and(&first.words).plain(format!("{more}."));
+    let whole: Vec<String> = std::iter::once(DIFFERS.to_owned()).chain(items.iter().map(|d| format!("·  {}", d.words))).collect();
+    let r = ui.add(egui::Label::new(line.small_job(t.text_muted)).truncate()).hint(whole.join("\n"));
+    tags.tag_value("dialog-differs", &r, differs_value(items));
+}
+
+/// What `dialog-differs` reports: the items as the engine sent them.
+fn differs_value(items: &[Differ]) -> Json {
+    Json::Array(items.iter().map(|d| d.item.clone()).collect())
 }
 
 /// What FILE's row saw this frame.
@@ -766,7 +783,7 @@ pub(crate) fn file_row(
 
 /// The `differs` list (flows §2.3): its heading and one line per item, each its `message`, in
 /// `small` text-muted, then the body's gap; nothing without items.
-fn differs(ui: &mut Ui, items: &[(String, String)], tags: &mut Tags) {
+fn differs(ui: &mut Ui, items: &[Differ], tags: &mut Tags) {
     if items.is_empty() {
         return;
     }
@@ -774,13 +791,13 @@ fn differs(ui: &mut Ui, items: &[(String, String)], tags: &mut Tags) {
     let r = ui
         .vertical(|ui| {
             ui.add(egui::Label::new(Text::Small.rich(DIFFERS).color(t.text_muted)));
-            for (_, message) in items {
-                ui.add(egui::Label::new(Text::Small.rich(format!("·  {message}")).color(t.text_muted)).wrap());
+            for d in items {
+                let line = Words::from("·  ").and(&d.words);
+                ui.add(egui::Label::new(line.small_job(t.text_muted)).wrap());
             }
         })
         .response;
-    let value: Vec<Json> = items.iter().map(|(code, message)| json!({ "code": code, "message": message })).collect();
-    tags.tag_value("dialog-differs", &r, Json::Array(value));
+    tags.tag_value("dialog-differs", &r, differs_value(items));
     ui.add_space(DIALOG_BODY_GAP);
 }
 
@@ -903,23 +920,55 @@ mod tests {
     #[test]
     fn a_query_results_text_line_says_what_is_written() {
         let say = |shown, complete, rerun, seen, why| query_scope("select … orders", shown, complete, rerun, seen, why).to_string();
-        let none = ("", "");
+        let none = Why::default();
+        let why = |code, message| Why { code, message, object: None };
         assert_eq!(say(13, true, false, None, none), "The 13 rows of select … orders.");
         assert_eq!(say(1, true, false, None, none), "The 1 row of select … orders.");
         assert_eq!(say(10_000, false, true, Some(250_000), none), "All 250,000 rows of select … orders. The query runs again to write them.");
         assert_eq!(say(10_000, false, true, None, none), "All rows of select … orders. The query runs again to write them.");
         assert_eq!(
-            say(10_000, false, false, None, ("locksRows", "x")),
+            say(10_000, false, false, None, why("locksRows", "x")),
             "This statement locks rows, so it won't run again: only the 10,000 rows shown are saved."
         );
         assert_eq!(
-            say(1, false, false, None, ("comesLater", "comes later in M4")),
-            "Comes later in M4, so the query won't run again: only the 1 row shown is saved.",
-            "a code this window doesn't know: the engine's message"
+            say(1, false, false, None, why("newCode", "dbee can't run this again: only the 1 row shown is saved.")),
+            "dbee can't run this again: only the 1 row shown is saved.",
+            "a code this window doesn't know: the engine's whole sentence as given"
         );
+        assert_eq!(say(2, false, false, None, none), "The query won't run again: only the 2 rows shown are saved.");
         assert_eq!(sql_name("Query 1"), "query_1");
         assert_eq!(sql_name("  Totäl / Q3 "), "totäl_q3");
         assert_eq!(sql_name("…"), "query");
+    }
+
+    /// `userVariableUnreadable` as the engine sends it (M4.10): a whole sentence and `object`. The
+    /// window words it from `object`, drawn as a name, and says the rest once.
+    #[test]
+    fn an_unreadable_user_variable_is_named_once() {
+        let real = Why {
+            code: "userVariableUnreadable",
+            message: "dbee can't copy `@since` from this tab, so the query won't run again: only the 10,000 rows shown are saved.",
+            object: Some("@since"),
+        };
+        let words = query_scope("select … orders", 10_000, false, false, None, real);
+        let wanted = Words::from("dbee can't copy ")
+            .name("@since")
+            .plain(" from this tab, so the query won't run again: only the 10,000 rows shown are saved.");
+        assert_eq!(words, wanted, "{words}");
+        // Without its object: the engine's sentence as given, its backticked name still a name.
+        assert_eq!(query_scope("q", 10_000, false, false, None, Why { object: None, ..real }), wanted, "said once");
+    }
+
+    /// `differs` items as M4.10 sends them: `temporaryTable` names its table in `object`, drawn as
+    /// a name; `dialog-differs` reports the items as given.
+    #[test]
+    fn a_differs_items_object_is_a_name() {
+        let item = json!({ "code": "temporaryTable", "message": "the temporary table `tmp_orders`", "object": "tmp_orders" });
+        let d = Differ::of(&item);
+        assert_eq!(d.words, Words::from("the temporary table ").name("tmp_orders"));
+        assert_eq!(differs_value(&[d]), json!([item]));
+        let plain = Differ::of(&json!({ "code": "openTransaction", "message": "the changes not yet committed in this tab" }));
+        assert_eq!(plain.words, Words::from("the changes not yet committed in this tab"));
     }
 
     #[test]
