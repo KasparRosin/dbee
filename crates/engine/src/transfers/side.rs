@@ -1,10 +1,12 @@
 //! A connection of its own for a transfer or a query run, opened as the browse
 //! connection was: the same driver, settings, password, SSH tunnel and isolated run's folders.
 //!
-//! It never has less TLS than the browse connection: the same settings that gave the browse
-//! connection TLS giving this one less means someone on the network took TLS away, so it is
-//! refused before anything is sent on it ([`SideError::TlsLost`]). A stop while it connects drops
-//! the connect.
+//! It never logs in with less TLS than the browse connection has: under `prefer`, when the
+//! browse connection got TLS, it connects with `require`, so a link on which someone answers
+//! "no TLS" fails before the login and no password crosses it. As a second line, a connection
+//! that still comes back with less TLS than the browse connection (a stronger mode the driver did
+//! not keep) is closed before any statement runs on it ([`SideError::TlsLost`]). A stop while it
+//! connects drops the connect.
 //!
 //! [`SideConnect::of`] takes what the open needs from the session, on the session's thread;
 //! [`SideConnect::open`] connects, in the job. [`open_side_connection`] does both for a transfer.
@@ -12,7 +14,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use dbee_config::ConnectionConfig;
+use dbee_config::{ConnectionConfig, SslMode};
 use dbee_driver::{Connection, DbError, Driver, Purpose, Target, TlsState};
 use dbee_ssh::Tunnel;
 
@@ -22,7 +24,7 @@ use crate::jobs::Stop;
 use crate::{ConnectionId, EngineError, Session, Which};
 
 /// Why a transfer fails whose own connection has less TLS than the browse connection.
-pub const SIDE_TLS_LOST: &str = "The transfer's connection could not set up TLS, though the connection did. dbee sent nothing on it. \
+pub const SIDE_TLS_LOST: &str = "The transfer's connection could not set up TLS, though the connection did. dbee ran nothing on it. \
                                  Reconnect; if this happens again, something on the network may be stopping TLS.";
 
 /// What opening a side connection of an open connection needs.
@@ -79,9 +81,12 @@ impl SideConnect {
     }
 
     /// Connects for `purpose`, unless `stop` is set first.
-    pub(crate) async fn open(self, purpose: Purpose, stop: &Stop) -> Result<Arc<dyn Connection>, SideError> {
+    pub(crate) async fn open(mut self, purpose: Purpose, stop: &Stop) -> Result<Arc<dyn Connection>, SideError> {
         if stop.is_set() {
             return Err(SideError::Stopped);
+        }
+        if self.config.ssl_mode == SslMode::Prefer && self.browse_tls.is_some_and(|t| t > TlsState::Off) {
+            self.config.ssl_mode = SslMode::Require;
         }
         let target = Target {
             config: &self.config,
@@ -96,7 +101,7 @@ impl SideConnect {
             connected = self.driver.connect(target) => match connected {
                 // The connection closes as it is dropped, unused.
                 Ok(conn) if conn.info().tls < self.browse_tls => {
-                    log::info!("the {} connection has less TLS than the browse connection; nothing was sent", name(purpose));
+                    log::info!("the {} connection has less TLS than the browse connection; it was closed before any statement ran", name(purpose));
                     Err(SideError::TlsLost)
                 }
                 Ok(conn) => Ok(conn),
@@ -134,7 +139,7 @@ pub(crate) fn open_side_connection(
 mod tests {
     use std::time::Duration;
 
-    use dbee_config::{SshAuth, SshConfig, SslMode};
+    use dbee_config::{SshAuth, SshConfig};
     use dbee_ssh::{AgentSource, SshEnv};
     use serde_json::json;
 
@@ -162,6 +167,96 @@ mod tests {
             "Err(Stopped)" => Err(SideError::Stopped),
             "Err(TlsLost)" => Err(SideError::TlsLost),
             other => Err(SideError::Failed(DbError::Other(other.into()))),
+        }
+    }
+
+    /// A stand-in server on a port of its own that plays the start of a login on a link where TLS
+    /// was taken away: it answers `N` to a Postgres SSLRequest and asks for the password in
+    /// MD5, or greets as a MySQL server that offers no TLS. It records whether the client sent
+    /// a password message (Postgres `p`) or a login packet (MySQL).
+    fn no_tls_server(mysql: bool) -> (u16, Arc<std::sync::atomic::AtomicBool>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let sent = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seen = Arc::clone(&sent);
+        std::thread::spawn(move || {
+            for stream in listener.incoming().take(2) {
+                let Ok(mut c) = stream else { return };
+                c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut header = [0u8; 4];
+                if mysql {
+                    // Protocol 10, version "8.0.0", the capabilities dbee asks for, without SSL.
+                    let mut p = vec![10u8];
+                    p.extend_from_slice(b"8.0.0\0");
+                    p.extend_from_slice(&1u32.to_le_bytes());
+                    p.extend_from_slice(b"abcdefgh\0");
+                    p.extend_from_slice(&0xA20Fu16.to_le_bytes());
+                    p.push(45);
+                    p.extend_from_slice(&2u16.to_le_bytes());
+                    p.extend_from_slice(&0x01BEu16.to_le_bytes());
+                    p.push(21);
+                    p.extend_from_slice(&[0; 10]);
+                    p.extend_from_slice(b"ijklmnopqrst\0");
+                    p.extend_from_slice(b"mysql_native_password\0");
+                    let len = u32::try_from(p.len()).unwrap().to_le_bytes();
+                    let _ = c.write_all(&[len[0], len[1], len[2], 0]).and_then(|()| c.write_all(&p));
+                    if c.read_exact(&mut header).is_ok() {
+                        seen.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    continue;
+                }
+                let mut ssl = [0u8; 8];
+                if c.read_exact(&mut ssl).is_err() || ssl[4..] != [0x04, 0xd2, 0x16, 0x2f] {
+                    continue;
+                }
+                let _ = c.write_all(b"N");
+                // The startup message, then a request for the password (MD5).
+                if c.read_exact(&mut header).is_err() {
+                    continue;
+                }
+                let mut rest = vec![0u8; (u32::from_be_bytes(header) as usize).saturating_sub(4).min(1 << 16)];
+                if c.read_exact(&mut rest).is_err() {
+                    continue;
+                }
+                let _ = c.write_all(&[b'R', 0, 0, 0, 12, 0, 0, 0, 5, 1, 2, 3, 4]);
+                let mut kind = [0u8; 1];
+                if c.read_exact(&mut kind).is_ok() && kind[0] == b'p' {
+                    seen.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+        });
+        (port, sent)
+    }
+
+    /// Under `prefer`, with TLS on the browse connection, a side connection to a link that
+    /// answers "no TLS" fails before it sends a password (Postgres) or a login (MySQL).
+    #[test]
+    fn side_connection_under_prefer_sends_no_password_without_tls() {
+        let db = dbee_testkit::require_testdb!();
+        for (server, user, mysql) in [("mysql80", "root", true), ("pg14", "postgres", false)] {
+            let mut s = Session::new(SessionOptions { drivers: dbee_drivers::all(), ..SessionOptions::default() }).unwrap();
+            let srv = db.server(server).unwrap();
+            let config = ConnectionConfig {
+                kind: if mysql { dbee_config::DbKind::MySql } else { dbee_config::DbKind::Postgres },
+                host: "127.0.0.1".into(),
+                port: srv.port,
+                user: user.into(),
+                database: if mysql { String::new() } else { "dbee".into() },
+                ssl_mode: SslMode::Disable,
+                ..ConnectionConfig::default()
+            };
+            s.run_blocking("connection.open", json!({ "config": config, "password": db.password }), T).unwrap();
+            // The browse connection as one that got TLS under `prefer`, its address now the
+            // stand-in's.
+            let (port, sent) = no_tls_server(mysql);
+            let c = s.state.connection_mut(Which::Active).unwrap();
+            c.info.tls = Some(TlsState::Unchecked);
+            c.config.ssl_mode = SslMode::Prefer;
+            c.config.port = port;
+            let got = side_select(&mut s, Purpose::Query, Arc::default());
+            assert!(matches!(got, Err(SideError::Failed(_))), "{server}: {got:?}");
+            assert!(!sent.load(std::sync::atomic::Ordering::SeqCst), "{server}: a login went over the link without TLS");
         }
     }
 

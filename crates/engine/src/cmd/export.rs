@@ -1017,24 +1017,38 @@ const NOT_COPIED: &[&str] = &[
     "tx_read_only",
 ];
 
+/// True for a MySQL setting of how text is encoded on the connection (`character_set_*`,
+/// `collation_*`): never copied, so the fresh connection reads dbee's statements and sends its
+/// rows as UTF-8, whatever the tab's session was given.
+fn is_encoding_setting(name: &str) -> bool {
+    name.starts_with("character_set_") || name.starts_with("collation_")
+}
+
+/// The Postgres session settings never copied: how text is read (`client_encoding`,
+/// `standard_conforming_strings`, `backslash_quote`: dbee's connections keep their own values),
+/// and `idle_in_transaction_session_timeout`, which would end the re-run's transaction while a
+/// slow file is written.
+const PG_NOT_COPIED: &[&str] = &["client_encoding", "standard_conforming_strings", "backslash_quote", "idle_in_transaction_session_timeout"];
+
+/// One step that gives a fresh connection the tab's session.
+#[derive(Debug, PartialEq)]
+enum SessionStep {
+    /// A statement of dbee's own text, values quoted (MySQL: one statement per message, as its
+    /// client never allows more).
+    Sql(String),
+    /// A Postgres setting, its name and value bound ([`dbee_driver::Connection::set_setting`]).
+    Setting { name: String, value: String },
+}
+
 /// MariaDB's settings a re-run copies when the session's own cannot be listed.
-const FIXED_LIST: &[&str] = &[
-    "time_zone",
-    "sql_mode",
-    "character_set_results",
-    "collation_connection",
-    "div_precision_increment",
-    "group_concat_max_len",
-    "sql_select_limit",
-    "max_join_size",
-];
+const FIXED_LIST: &[&str] = &["time_zone", "sql_mode", "div_precision_increment", "group_concat_max_len", "sql_select_limit", "max_join_size"];
 
 /// The statements that give a fresh connection the tab's session, read on the tab's query
 /// connection: each with the setting it copies.
 ///
 /// Also whether the settings could only be read from the fixed list where they were expected by
 /// thread (MySQL with `performance_schema` off), which the dialog did not say.
-async fn read_session(job: &Rerun) -> Result<(Vec<(String, String)>, bool), DbError> {
+async fn read_session(job: &Rerun) -> Result<(Vec<(SessionStep, String)>, bool), DbError> {
     let q = &job.query;
     let d = job.dialect;
     // Not stoppable: a cancel request on the tab's connection would hit whatever runs on it then,
@@ -1046,21 +1060,32 @@ async fn read_session(job: &Rerun) -> Result<(Vec<(String, String)>, bool), DbEr
     match job.settings {
         Settings::Postgres => {
             let rs = read(
-                "SELECT name, setting FROM pg_settings WHERE source = 'session' AND context IN ('user', 'superuser') \
-                 AND name NOT IN ('role', 'session_authorization', 'transaction_read_only', 'transaction_isolation', 'transaction_deferrable')"
+                "SELECT name, setting FROM pg_settings WHERE (source = 'session' AND context IN ('user', 'superuser') \
+                 AND name NOT IN ('role', 'session_authorization', 'transaction_read_only', 'transaction_isolation', 'transaction_deferrable')) \
+                 OR name = 'client_encoding'"
                     .into(),
             )
             .await?;
             for row in &rs.rows {
-                if let [Some(name), Some(setting)] = row.as_slice() {
-                    out.push((format!("SELECT set_config({}, {}, false)", lit(name)?, lit(setting)?), name.clone()));
+                let [Some(name), Some(setting)] = row.as_slice() else { continue };
+                // The tab's values were read through its own encoding: other than UTF-8, they are
+                // not the text the session holds.
+                if name == "client_encoding" && !setting.eq_ignore_ascii_case("UTF8") {
+                    return Err(DbError::Other(format!(
+                        "the tab's session reads text as {setting}, not UTF-8, so dbee did not run the statement again: its settings \
+                         would not read the same. Run SET client_encoding = 'UTF8' in the tab first, or export the rows shown."
+                    )));
                 }
+                if PG_NOT_COPIED.contains(&name.as_str()) {
+                    continue;
+                }
+                out.push((SessionStep::Setting { name: name.clone(), value: setting.clone() }, name.clone()));
             }
             let rs = read("SELECT current_user, session_user".into()).await?;
             if let Some([Some(current), Some(session)]) = rs.rows.first().map(Vec::as_slice)
                 && current != session
             {
-                out.push((format!("SET ROLE {}", d.ident(current).map_err(|e| DbError::Other(e.to_string()))?), "role".into()));
+                out.push((SessionStep::Setting { name: "role".into(), value: current.clone() }, "role".into()));
             }
         }
         Settings::ByThread | Settings::FixedList => {
@@ -1094,11 +1119,15 @@ async fn read_session(job: &Rerun) -> Result<(Vec<(String, String)>, bool), DbEr
                 let [Some(name), Some(value)] = row.as_slice() else { continue };
                 let name = name.to_ascii_lowercase();
                 // A name as the server lists them: letters, digits and `_` only.
-                if NOT_COPIED.contains(&name.as_str()) || name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                if NOT_COPIED.contains(&name.as_str())
+                    || is_encoding_setting(&name)
+                    || name.is_empty()
+                    || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                {
                     continue;
                 }
                 let value = if !value.is_empty() && value.parse::<f64>().is_ok() { value.clone() } else { lit(value)? };
-                out.push((format!("SET SESSION {name} = {value}"), name));
+                out.push((SessionStep::Sql(format!("SET SESSION {name} = {value}")), name));
             }
             if !job.variables.is_empty() {
                 let names = job
@@ -1122,7 +1151,7 @@ async fn read_session(job: &Rerun) -> Result<(Vec<(String, String)>, bool), DbEr
                         }
                         Some(v) => lit(&v)?,
                     };
-                    out.push((format!("SET {var} = {value}"), var.clone()));
+                    out.push((SessionStep::Sql(format!("SET {var} = {value}")), var.clone()));
                 }
             }
         }
@@ -1157,8 +1186,17 @@ async fn export_rerun(
             json!({ "code": "sessionSettingsUnknown", "message": "Some of the tab's settings could not be read; the query ran again without them." }),
         );
     }
-    for (sql, name) in copy {
-        match send(sql).await {
+    let set = |name: String, value: String| {
+        let conn = Arc::clone(&conn);
+        let stop = Arc::clone(&stop);
+        async move { stoppable(conn.canceller(), conn.set_setting(&name, &value), &stop).await }
+    };
+    for (step, name) in copy {
+        let sent = match step {
+            SessionStep::Sql(sql) => send(sql).await,
+            SessionStep::Setting { name, value } => set(name, value).await,
+        };
+        match sent {
             Ok(()) => {}
             Err(e) if name.starts_with('@') => return Err(db_failed(&e)),
             Err(DbError::Cancelled) => return Err(cancelled()),

@@ -99,6 +99,22 @@ impl std::fmt::Display for PartError {
 
 impl std::error::Error for PartError {}
 
+/// A new file at `part`, created with the permissions `keep` of a file it will replace (on Unix
+/// the mode is given at the create, so the file is never wider than that one, not even before
+/// the permissions are set again exactly).
+fn open_new(part: &Path, keep: Option<&std::fs::Permissions>) -> std::io::Result<std::fs::File> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    if let Some(keep) = keep {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        options.mode(keep.mode() & 0o777);
+    }
+    #[cfg(not(unix))]
+    let _ = keep;
+    options.open(part)
+}
+
 impl PartFile {
     /// A part file for `dest` (see the type's docs); `allowed` are an isolated run's folders.
     pub fn create(dest: &Path, force: bool, allowed: Option<&[PathBuf]>) -> Result<PartFile, PartError> {
@@ -123,7 +139,7 @@ impl PartFile {
             let mut part_name = name.to_owned();
             part_name.push(format!(".{}-{}{PART_SUFFIX}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
             let part = dest.with_file_name(part_name);
-            match OpenOptions::new().write(true).create_new(true).open(&part) {
+            match open_new(&part, keep.as_ref()) {
                 Ok(file) => {
                     let part = PartFile { dest, part, force, out: Some(BufWriter::with_capacity(BUFFER, file)) };
                     if let (Some(permissions), Some(out)) = (keep, part.out.as_ref()) {
@@ -216,6 +232,26 @@ impl Drop for PartFile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The part file of a forced export is created with the mode of the file it replaces: it is
+    /// never readable by others before its permissions are set again.
+    #[cfg(unix)]
+    #[test]
+    fn a_forced_part_file_is_never_wider_than_the_file_it_replaces() {
+        use std::os::unix::fs::PermissionsExt;
+        let folder = Folder::new("part_mode");
+        let dest = folder.0.join("rows.csv");
+        std::fs::write(&dest, "old").unwrap();
+        std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let keep = std::fs::metadata(&dest).unwrap().permissions();
+        let part = folder.0.join("rows.csv.part");
+        let file = open_new(&part, Some(&keep)).unwrap();
+        assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o600, "as created, before any change");
+        drop(file);
+        let mut p = PartFile::create(&dest, true, None).unwrap();
+        assert_eq!(std::fs::metadata(p.part_path()).unwrap().permissions().mode() & 0o777, 0o600);
+        p.close().unwrap();
+    }
 
     /// A folder of its own under `target/`, removed when dropped.
     struct Folder(PathBuf);

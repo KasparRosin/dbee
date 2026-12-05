@@ -427,3 +427,89 @@ fn query_export_object_ends_a_cut_statement_with_an_ellipsis() {
     assert_eq!(folder.names(), Vec::<String>::new(), "no file and no part file");
     drop(hold);
 }
+
+/// A type any role may create, named to end the cast and the `INSERT` around it: the SQL file
+/// still holds the `INSERT` statements and nothing else.
+#[test]
+fn a_hostile_type_name_cannot_end_the_insert() {
+    dbee_testkit::require_testdb!();
+    let t = common::pg14_target();
+    let table = unique("hostile_type");
+    let ty = format!("int4));DROP TABLE {table};--");
+    let _scratch = common::Scratch(&t, vec![format!("TABLE IF EXISTS scratch.{table}"), format!("TYPE IF EXISTS scratch.\"{ty}\"")]);
+    q(
+        &t,
+        &format!(
+            "CREATE TYPE scratch.\"{ty}\" AS ENUM ('a'); CREATE TABLE scratch.{table} (id int, v scratch.\"{ty}\"); INSERT INTO scratch.{table} VALUES (1, 'a'), (2, 'a')"
+        ),
+    );
+    let mut s: TestSession = connected_to(&t);
+    let r = query(&mut s, &format!("SELECT * FROM scratch.{table} ORDER BY id"));
+    assert_eq!(r["results"][0]["complete"], true, "{r}");
+    let folder = Folder::new();
+    let path = folder.0.join("rows.sql");
+    run(&mut s, "query.export", json!({ "path": path, "format": "sql", "sqlTable": "copy" }));
+    let text = std::fs::read_to_string(&path).unwrap();
+    let statements = dbee_sql::lexer::statements(dbee_sql::Dialect::Postgres, &text);
+    assert_eq!(statements.len(), 1, "{text}");
+    assert!(statements.iter().all(|r| text[r.clone()].starts_with("INSERT INTO \"copy\"")), "{text}");
+    assert!(!text.contains("DROP TABLE") || text.contains(&format!("\"{}\"", ty.replace('"', "\"\""))), "{text}");
+}
+
+/// The tab's session reads text as SJIS and holds a setting whose value, read that way, would end
+/// dbee's quoting: the re-run does not run, and the table keeps its rows.
+#[test]
+fn an_encoding_trick_in_the_tab_writes_nothing() {
+    dbee_testkit::require_testdb!();
+    let t = common::pg14_target();
+    let table = unique("enc_trick");
+    let _scratch = scratch_table(&t, &table, "CREATE TABLE {t} (id int)");
+    q(&t, &format!("INSERT INTO scratch.{table} VALUES (1), (2), (3)"));
+    let mut s: TestSession = connected_to(&t);
+    // `ﾑ―', false); DELETE FROM scratch.<table>; --` in SJIS.
+    let mut bytes = vec![0xd1u8, 0x81, 0x5c];
+    bytes.extend_from_slice(format!("', false); DELETE FROM scratch.{table}; --").as_bytes());
+    let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    query(&mut s, &format!("SELECT set_config('zz.x', convert_from('\\x{hex}'::bytea, 'SJIS'), false)"));
+    let _ = s.run_blocking("query.setText", json!({ "text": "SET client_encoding = 'SJIS'" }), T);
+    let _ = s.run_blocking("query.run", json!({}), T);
+    let r = again(&mut s, "SELECT n FROM generate_series(1, 10001) AS n");
+    assert_eq!(r["results"][0]["complete"], false, "{r}");
+    let folder = Folder::new();
+    let _ = s.run_blocking("query.export", json!({ "path": folder.0.join("n.csv") }), T);
+    assert_eq!(q(&t, &format!("SELECT count(*) FROM scratch.{table}")), "3", "the table keeps its rows");
+}
+
+/// The re-run copies no setting of how text is read or sent, nor one that would end its
+/// transaction: Postgres `backslash_quote` and `idle_in_transaction_session_timeout`, MySQL
+/// `character_set_results` and `collation_connection`.
+#[test]
+fn the_rerun_never_copies_encoding_settings() {
+    dbee_testkit::require_testdb!();
+    common::for_each_engine(|t, s| {
+        let name = t.name();
+        let (sets, select): (&[&str], &str) = match kind(t) {
+            dbee_config::DbKind::Postgres => (
+                &["SET backslash_quote = 'on'", "SET idle_in_transaction_session_timeout = '1h'"],
+                "SELECT n, current_setting('backslash_quote') AS bq, current_setting('idle_in_transaction_session_timeout') AS idle \
+                 FROM generate_series(1, 10001) AS n",
+            ),
+            dbee_config::DbKind::Sqlite => return,
+            _ => (
+                &["SET SESSION character_set_results = 'utf8mb3'", "SET SESSION collation_connection = 'utf8mb4_bin'"],
+                "SELECT id, @@session.character_set_results AS r, @@session.collation_connection AS c FROM shop.big_rows WHERE id <= 10001 ORDER BY id",
+            ),
+        };
+        query(s, sets[0]);
+        again(s, sets[1]);
+        let r = again(s, select);
+        assert_eq!(r["results"][0]["complete"], false, "{name}");
+        let folder = Folder::new();
+        let path = folder.0.join("enc.csv");
+        let done = run(s, "query.export", json!({ "path": path }));
+        let last = records(&path).pop().unwrap();
+        for copied in ["on", "1h", "utf8mb3", "utf8mb4_bin"] {
+            assert!(!last.split(',').any(|v| v == copied), "{name}: {copied} copied: {last}; {done}");
+        }
+    });
+}
