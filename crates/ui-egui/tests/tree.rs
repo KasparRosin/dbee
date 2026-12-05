@@ -544,10 +544,10 @@ fn a_table_rows_menu_offers_export_and_import() {
 fn a_views_menu_greys_import_with_its_reason() {
     let db = dbee_testkit::require_testdb!();
     let mut ui = shop_open(db, Setup::default());
-    for view in ["order_totals", "customer_counts"] {
+    for (view, kind) in [("order_totals", "a view"), ("customer_counts", "a materialized view")] {
         menu_on(&mut ui, &format!("tree-table-shop.{view}"));
         assert!(item(&mut ui, "tree-menu-export").1, "{view}: a view exports");
-        let why = format!("{view} is a view.");
+        let why = format!("{view} is {kind}.");
         assert_eq!(item(&mut ui, "tree-menu-import"), (json!({ "label": "Import…", "shortcut": null, "why": why }), false), "{view}");
         // The reason alone on hover, in plain words (no `Import…: not now, …`).
         let at = ui.centre("tree-menu-import");

@@ -2823,10 +2823,10 @@ fn menu_items_keep_their_ids_and_values() {
                 let id = c["id"].as_str().unwrap();
                 // The export and import entries say why in plain sentences, and the window greys the two that act
                 // on a table tab while none is active (none is here).
-                let m4 = ["table.export", "table.import", "query.export"].contains(&id);
+                let m4 = dbee_ui_egui::transfers::ENTRIES.contains(&id);
                 let why = match (id, c["disabledReason"].as_str()) {
                     ("table.export" | "table.import", None) => Some("Open a table first.".to_owned()),
-                    (_, Some(why)) if m4 => Some(format!("{}{}.", why[..1].to_uppercase(), &why[1..])),
+                    (_, Some(why)) if m4 => Some(dbee_ui_egui::transfers::words(why)),
                     (_, why) => why.map(str::to_owned),
                 };
                 if let Some(why) = &why {
