@@ -140,6 +140,19 @@ impl Tags {
         self.insert(Entry { id: id.to_string(), rect, visible: false, shows: Shows::Nothing, enabled: true, focusable: None });
     }
 
+    /// Lists `id` with `value` and no widget of the window's: something going on outside it (the
+    /// system's file picker), listed with `visible: false`.
+    pub fn fact(&mut self, id: &str, value: impl Into<Json>) {
+        self.insert(Entry {
+            id: id.to_string(),
+            rect: Rect::ZERO,
+            visible: false,
+            shows: Shows::Value(value.into()),
+            enabled: true,
+            focusable: None,
+        });
+    }
+
     fn insert(&mut self, entry: Entry) {
         let id = entry.id.as_str();
         match self.index.get(id).and_then(|&i| self.entries.get_mut(i)) {

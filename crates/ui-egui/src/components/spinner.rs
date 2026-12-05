@@ -1,7 +1,8 @@
 //! The one spinner: something runs. A [`size::SPINNER`] square in `text_muted`, as the app drew
-//! it before the redesign. The one place it shows is the tab's running mark, once the tab's job
-//! has run 300 ms; every bar shows a timer instead, a table's first load its skeleton, and a tree
-//! refresh `LOADING` in its count.
+//! it before the redesign. It shows in an icon's place for something running: the tab's mark,
+//! once the tab's job has run 300 ms; a bar cell running an export ([`super::button::BarButton`]),
+//! and the tree row it was started from ([`super::rows::TreeRow`]). Every bar shows a timer
+//! instead, a table's first load its skeleton, and a tree refresh `LOADING` in its count.
 
 use egui::{Pos2, Rect, Ui, Vec2};
 

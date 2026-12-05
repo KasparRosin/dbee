@@ -48,7 +48,11 @@
 //! `status-server`, `status-tls` (value: what
 //! protects the link, while it is weaker than fully checked), `status-read-only`, `status-save`,
 //! `status-job` (value: what runs, or `Reconnecting…`), `status-timer` (value: its words,
-//! `00:01.2`), `status-cancel`, `status-lost`, `status-reconnect`, `status-transaction`.
+//! `00:01.2`), `status-cancel`, `status-lost`, `status-reconnect`, `status-transaction`; for a
+//! transfer `status-transfer` (value: its whole sentence), `status-transfer-share` (value: `12 of
+//! 48`, `41%`), `status-transfer-object` (value: as written), `status-transfer-step` (value: the
+//! step's code: `committing`, `swapping`, `undoing`, `cleaning`) and `status-stopping`, with
+//! `status-timer` and `status-cancel` (off while it commits, absent while it undoes).
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -222,25 +226,44 @@ pub(crate) fn address(config: &ConnectionConfig, home: Option<&Path>) -> Option<
     (!address.text().is_empty() && address.text() != config.name).then_some(address)
 }
 
-/// What the status bar shows at its right, one at a time, the first that holds: a reconnect
+/// What the status bar shows at its right, one at a time ([`first_activity`]): a reconnect
 /// running (at once, its timer once it has gone 300 ms), the connection lost, the active tab's
-/// live job once it has gone 300 ms (with its timer and the command that cancels it), a
-/// transaction open or failed on the connection's query session. The job comes before the
-/// transaction, which lasts, so its CANCEL is never hidden.
+/// live job once it has gone 300 ms (with its timer and the command that cancels it), a transfer,
+/// a transaction open or failed on the connection's query session.
 fn activity(session: &Session, quiet: &mut Quiet, ctx: &egui::Context) -> Option<(Activity, Option<&'static str>)> {
     let c = session.state().connection(Which::Active)?;
-    if let Some(job) = session.running_job(RECONNECT) {
-        return Some((Activity::Reconnecting { elapsed: quiet.past(ctx, Watch::Command(RECONNECT, job)) }, None));
-    }
-    if c.lost {
-        return Some((Activity::Disconnected, None));
-    }
-    let tab = session.state().active_tab().map(Tab::id);
-    let shown = live_job(session).zip(tab).and_then(|(job, tab)| quiet.past(ctx, Watch::Tab(tab, job.job)).map(|e| (job, e)));
-    if let Some((job, elapsed)) = shown {
-        return Some((Activity::Job { text: job.text, elapsed, cancel: job.cancel.is_some() }, job.cancel));
-    }
-    c.transaction().filter(|t| matches!(t.state, TransactionState::Open | TransactionState::Failed)).map(|_| (Activity::InTransaction, None))
+    let reconnecting =
+        session.running_job(RECONNECT).map(|job| (Activity::Reconnecting { elapsed: quiet.past(ctx, Watch::Command(RECONNECT, job)) }, None));
+    let job = || {
+        let tab = session.state().active_tab().map(Tab::id);
+        let shown = live_job(session).zip(tab).and_then(|(job, tab)| quiet.past(ctx, Watch::Tab(tab, job.job)).map(|e| (job, e)));
+        shown.map(|(job, elapsed)| (Activity::Job { text: job.text, elapsed, cancel: job.cancel.is_some() }, job.cancel))
+    };
+    // The engine's transfers feed this (ui-work S1, `State::transfers`); none until then.
+    let transfer = None;
+    let transaction = c.transaction().is_some_and(|t| matches!(t.state, TransactionState::Open | TransactionState::Failed));
+    first_activity(reconnecting, c.lost, job, transfer, transaction)
+}
+
+/// The first activity that holds, in this order: a reconnect, the connection lost, the active
+/// tab's job, a transfer, IN TRANSACTION. The job and the transfer come before the transaction,
+/// which lasts, so their CANCEL is never hidden. The job is looked at only when nothing before it
+/// holds.
+fn first_activity<A>(
+    reconnecting: Option<(Activity, A)>,
+    lost: bool,
+    job: impl FnOnce() -> Option<(Activity, A)>,
+    transfer: Option<(Activity, A)>,
+    transaction: bool,
+) -> Option<(Activity, A)>
+where
+    A: Default,
+{
+    reconnecting
+        .or_else(|| lost.then(|| (Activity::Disconnected, A::default())))
+        .or_else(job)
+        .or(transfer)
+        .or_else(|| transaction.then(|| (Activity::InTransaction, A::default())))
 }
 
 /// What the user did outside the tree and the menus this frame.
@@ -351,8 +374,27 @@ fn status_bar(app: &mut DbeeApp, ui: &mut egui::Ui, rect: Rect, acts: &mut Vec<A
         let r = r.hint("Add this connection to the saved ones");
         tags.tag_value("status-save", &r, "Save connection");
     }
-    if let (Some((Activity::Job { elapsed, .. } | Activity::Reconnecting { elapsed: Some(elapsed) }, _)), Some(r)) = (&activity, &shown.timer) {
-        tags.tag_value("status-timer", r, status::timer(*elapsed));
+    let elapsed = match activity.as_ref().map(|(a, _)| a) {
+        Some(Activity::Job { elapsed, .. } | Activity::Reconnecting { elapsed: Some(elapsed) }) => Some(*elapsed),
+        Some(Activity::Exporting(t) | Activity::Importing(t)) => t.elapsed,
+        _ => None,
+    };
+    if let (Some(elapsed), Some(r)) = (elapsed, &shown.timer) {
+        tags.tag_value("status-timer", r, status::timer(elapsed));
+    }
+    if let Some(Activity::Exporting(t) | Activity::Importing(t)) = activity.as_ref().map(|(a, _)| a) {
+        if let (Some(r), Some(share)) = (&shown.share, t.share) {
+            tags.tag_value("status-transfer-share", r, share.words());
+        }
+        if let (Some(r), Some(object)) = (&shown.object, &t.object) {
+            tags.tag_value("status-transfer-object", r, object.as_str());
+        }
+        if let (Some(r), Some(step)) = (&shown.step, t.step) {
+            tags.tag_value("status-transfer-step", r, step.code());
+        }
+        if let Some(r) = &shown.stopping {
+            tags.tag_value("status-stopping", r, "Stopping");
+        }
     }
     let words = shown.activity.as_ref();
     match (activity.as_ref(), words) {
@@ -360,11 +402,14 @@ fn status_bar(app: &mut DbeeApp, ui: &mut egui::Ui, rect: Rect, acts: &mut Vec<A
         (Some((Activity::Reconnecting { .. }, _)), Some(r)) => tags.tag_value("status-job", r, "Reconnecting…"),
         (Some((Activity::Job { text, .. }, _)), Some(r)) => tags.tag_value("status-job", r, text.to_string()),
         (Some((Activity::InTransaction, _)), Some(r)) => tags.tag_value("status-transaction", r, "In transaction"),
+        (Some((Activity::Exporting(t) | Activity::Importing(t), _)), Some(r)) => tags.tag_value("status-transfer", r, t.sentence.as_str()),
         _ => {}
     }
     match (activity.as_ref(), &shown.button) {
         (Some((Activity::Disconnected, _)), Some(r)) => tags.tag_value("status-reconnect", r, "Reconnect"),
-        (Some((Activity::Job { .. }, Some(_))), Some(r)) => tags.tag_value("status-cancel", r, "Cancel"),
+        (Some((Activity::Job { .. } | Activity::Exporting(_) | Activity::Importing(_), Some(_))), Some(r)) => {
+            tags.tag_value("status-cancel", r, "Cancel")
+        }
         _ => {}
     }
     match shown.act {
@@ -589,6 +634,37 @@ mod tests {
     use dbee_sql::filter::{Filter, Op};
 
     use super::*;
+
+    #[test]
+    fn the_footer_shows_one_activity_in_its_order() {
+        use crate::components::status::{Activity, Transfer};
+        let s = std::time::Duration::from_millis;
+        let reconnecting = || Some((Activity::Reconnecting { elapsed: None }, None::<&str>));
+        let job = || Some((Activity::Job { text: "Counting rows".into(), elapsed: s(400), cancel: true }, Some("query.cancel")));
+        let export = || Some((Activity::Exporting(Transfer::default()), Some("export.cancel")));
+        let kind = |a: Option<(Activity, Option<&str>)>| a.map(|(a, _)| std::mem::discriminant(&a));
+        let d = |a: Activity| Some(std::mem::discriminant(&a));
+        assert_eq!(kind(first_activity(reconnecting(), true, job, export(), true)), d(Activity::Reconnecting { elapsed: None }));
+        assert_eq!(kind(first_activity(None, true, job, export(), true)), d(Activity::Disconnected));
+        assert_eq!(kind(first_activity(None, false, job, export(), true)), d(Activity::Job { text: "".into(), elapsed: s(0), cancel: false }));
+        let transfer = first_activity(None, false, || None, export(), true);
+        assert_eq!(transfer.as_ref().map(|(_, c)| *c), Some(Some("export.cancel")), "a transfer before IN TRANSACTION, with its cancel");
+        assert_eq!(kind(transfer), d(Activity::Exporting(Transfer::default())));
+        assert_eq!(kind(first_activity(None, false, || None, None, true)), d(Activity::InTransaction));
+        assert_eq!(kind(first_activity::<Option<&str>>(None, false, || None, None, false)), None);
+        let mut looked = false;
+        first_activity(
+            None,
+            true,
+            || {
+                looked = true;
+                job()
+            },
+            None,
+            false,
+        );
+        assert!(!looked, "the job is not looked at while the connection is lost");
+    }
 
     #[test]
     fn the_address_is_the_connection_as_typed() {

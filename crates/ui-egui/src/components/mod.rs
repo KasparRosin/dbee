@@ -3,6 +3,7 @@
 //! response, so a screen never sets a control's colour, size, padding or edge.
 
 pub mod button;
+pub mod check_list;
 pub mod checkbox;
 pub mod chip;
 pub mod dialog;
@@ -15,6 +16,7 @@ pub mod grid_cell;
 pub mod icon;
 pub mod input;
 pub mod keycap;
+pub mod log_box;
 pub mod logo;
 pub mod menu;
 pub mod quick_search;
@@ -50,6 +52,15 @@ impl Look {
     pub fn of(ui: &egui::Ui, r: &egui::Response) -> Look {
         Look { hovered: r.hovered(), focused: focus::shown(ui, r), disabled: !r.enabled() }
     }
+}
+
+/// Scroll areas shown in `ui` keep their handles drawn while there is more to see, in
+/// `line_strong`, even with the pointer away: rows that fit exactly would otherwise give no sign
+/// that more follow (egui's floating bars show only under the pointer).
+pub(crate) fn standing_handles(ui: &mut egui::Ui) {
+    let line_strong = crate::theme::tokens(ui.ctx()).line_strong;
+    ui.spacing_mut().scroll.dormant_handle_opacity = 1.0;
+    ui.visuals_mut().widgets.inactive.bg_fill = line_strong;
 }
 
 /// The painter a control draws with: `ui`'s, without the fading egui gives a disabled `Ui`, since

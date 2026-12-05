@@ -852,7 +852,7 @@ fn second_column(ui: &mut egui::Ui, conn: &mut ConnScreen, tags: &mut Tags, acts
 
 /// The picker the form waits for (not one the user stopped waiting for).
 fn picking(conn: &ConnScreen) -> Option<Pick> {
-    conn.picker.as_ref().filter(|p| !p.stopped).map(|p| p.target)
+    conn.waiting
 }
 
 /// The colours: none and the seven, as swatches.
