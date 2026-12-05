@@ -44,6 +44,113 @@ impl RowsOut {
     pub async fn send(&self, msg: RowsMsg) -> Result<(), DbError> {
         self.0.send(msg).await.map_err(|_| DbError::Cancelled)
     }
+
+    /// [`RowsOut::send`] from a thread that may block (a driver stepping on `spawn_blocking`, as
+    /// SQLite's does), never from inside an async task. While the reader is behind it waits, and
+    /// asks `stopped` every millisecond: once it says so, the send gives up with
+    /// [`DbError::Cancelled`], so a cancel stops a stream also while nothing is read.
+    pub fn blocking_send(&self, msg: RowsMsg, stopped: &dyn Fn() -> bool) -> Result<(), DbError> {
+        let mut msg = msg;
+        loop {
+            match self.0.try_send(msg) {
+                Ok(()) => return Ok(()),
+                Err(mpsc::error::TrySendError::Closed(_)) => return Err(DbError::Cancelled),
+                Err(mpsc::error::TrySendError::Full(back)) => {
+                    if stopped() {
+                        return Err(DbError::Cancelled);
+                    }
+                    msg = back;
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            }
+        }
+    }
+}
+
+/// The most one streamed row may hold, as [`row_cost`] counts it: what a query tab keeps of a
+/// whole result ([`QUERY_LIMITS`](crate::QUERY_LIMITS)). A stream holds at most its batch and one
+/// such row while the reader is behind.
+pub const STREAM_ROW_BYTES: usize = crate::QUERY_LIMITS.max_bytes;
+
+/// What a row of cells of these text lengths (`None` for NULL) holds, as the byte caps count it
+/// ([`cell_cost`](crate::cell_cost) and [`ROW_COST`](crate::ROW_COST)): known before its text is
+/// built.
+pub fn row_cost(lens: impl IntoIterator<Item = Option<usize>>) -> usize {
+    lens.into_iter().fold(crate::ROW_COST, |sum, len| sum.saturating_add(crate::cell_cost(len)))
+}
+
+/// A stream's rows gathered into batches of at most [`BATCH_ROWS`] rows and [`BATCH_BYTES`] (a
+/// larger row a batch of its own), each row first checked against the per-row cap. The driver
+/// sends what [`Batcher::push`] and [`Batcher::rest`] hand back; the same rules hold on every
+/// engine that uses it.
+#[derive(Debug)]
+pub struct Batcher {
+    batch: Vec<Vec<Cell>>,
+    bytes: usize,
+    rows: u64,
+    row_cap: usize,
+    largest: usize,
+}
+
+impl Default for Batcher {
+    fn default() -> Batcher {
+        Batcher::with_row_cap(STREAM_ROW_BYTES)
+    }
+}
+
+impl Batcher {
+    /// A batcher whose rows may each hold up to `row_cap` bytes.
+    pub fn with_row_cap(row_cap: usize) -> Batcher {
+        Batcher { batch: Vec::new(), bytes: 0, rows: 0, row_cap, largest: 0 }
+    }
+
+    /// Whether a row of `cost` may come, checked before its text is built: over the cap it is
+    /// [`DbError::Other`], and the stream ends.
+    pub fn admit(&mut self, cost: usize) -> Result<(), DbError> {
+        if cost > self.row_cap {
+            return Err(DbError::Other(format!(
+                "a row of the result holds more than {}, more than one row may hold",
+                crate::size_text(self.row_cap)
+            )));
+        }
+        self.largest = self.largest.max(cost);
+        Ok(())
+    }
+
+    /// Adds an admitted row of `cost`; the batch to send now, if one is full: the batch before
+    /// this row when the row does not fit beside it, else the batch with it once it holds
+    /// [`BATCH_ROWS`].
+    pub fn push(&mut self, row: Vec<Cell>, cost: usize) -> Option<Vec<Vec<Cell>>> {
+        let mut full = None;
+        if !self.batch.is_empty() && self.bytes.saturating_add(cost) > BATCH_BYTES {
+            full = Some(std::mem::take(&mut self.batch));
+            self.bytes = 0;
+        }
+        self.batch.push(row);
+        self.bytes = self.bytes.saturating_add(cost);
+        self.rows = self.rows.saturating_add(1);
+        if full.is_none() && self.batch.len() >= BATCH_ROWS {
+            full = Some(std::mem::take(&mut self.batch));
+            self.bytes = 0;
+        }
+        full
+    }
+
+    /// The last batch, at the end of the rows; `None` when it is empty.
+    pub fn rest(&mut self) -> Option<Vec<Vec<Cell>>> {
+        self.bytes = 0;
+        Some(std::mem::take(&mut self.batch)).filter(|b| !b.is_empty())
+    }
+
+    /// The rows pushed so far.
+    pub fn rows(&self) -> u64 {
+        self.rows
+    }
+
+    /// The largest row admitted so far, as [`row_cost`] counts it (0 before any).
+    pub fn largest(&self) -> usize {
+        self.largest
+    }
 }
 
 /// How a stream ended: the rows it sent.
@@ -164,6 +271,84 @@ mod tests {
     use std::sync::atomic::Ordering;
 
     use super::*;
+
+    fn row(text: &str) -> (Vec<Cell>, usize) {
+        (vec![Some(text.to_owned())], row_cost([Some(text.len())]))
+    }
+
+    /// Pushes `n` rows of `text`; the sizes of the batches handed back, then of the rest.
+    fn batches_of(b: &mut Batcher, n: usize, text: &str) -> Vec<usize> {
+        let mut sizes = Vec::new();
+        for _ in 0..n {
+            let (r, cost) = row(text);
+            b.admit(cost).unwrap();
+            sizes.extend(b.push(r, cost).map(|batch| batch.len()));
+        }
+        sizes.extend(b.rest().map(|batch| batch.len()));
+        sizes
+    }
+
+    #[test]
+    fn batches_hold_at_most_their_rows_and_bytes() {
+        let mut b = Batcher::default();
+        assert_eq!(batches_of(&mut b, 2_500, "x"), [BATCH_ROWS, BATCH_ROWS, 500]);
+        assert_eq!(b.rows(), 2_500);
+        assert_eq!(b.rest(), None, "nothing is left");
+        // Rows of 100 KB: a batch is full by its bytes, each but the last could not take one more.
+        let big = "y".repeat(100_000);
+        let cost = row(&big).1;
+        let per_batch = BATCH_BYTES / cost;
+        let mut b = Batcher::default();
+        let sizes = batches_of(&mut b, 300, &big);
+        assert!(sizes.iter().all(|n| *n * cost <= BATCH_BYTES), "{sizes:?}");
+        assert_eq!(sizes.first(), Some(&per_batch));
+        assert_eq!(sizes.iter().sum::<usize>(), 300);
+        assert_eq!(b.largest(), cost);
+        // A row larger than a batch is a batch of its own.
+        let huge = "z".repeat(BATCH_BYTES);
+        assert_eq!(batches_of(&mut Batcher::default(), 3, &huge), [1, 1, 1]);
+        // No rows: no batch.
+        assert_eq!(Batcher::default().rest(), None);
+    }
+
+    #[test]
+    fn a_row_over_the_cap_is_refused_before_it_is_built() {
+        let mut b = Batcher::with_row_cap(1_000);
+        assert_eq!(b.admit(1_000), Ok(()));
+        let e = b.admit(1_001).unwrap_err();
+        assert_eq!(e, DbError::Other("a row of the result holds more than 1000 bytes, more than one row may hold".into()));
+        assert_eq!(b.largest(), 1_000, "a refused row is not counted");
+        assert!(Batcher::default().admit(STREAM_ROW_BYTES).is_ok() && Batcher::default().admit(STREAM_ROW_BYTES + 1).is_err());
+        assert_eq!(row_cost([None, Some(0), Some(1)]), crate::ROW_COST + 24 + 24 + 56);
+    }
+
+    #[test]
+    fn blocking_send_waits_for_the_reader_and_ends_when_it_goes_or_a_stop() {
+        let (out, mut rx) = RowsOut::channel();
+        let sender = std::thread::spawn(move || {
+            for i in 0..10 {
+                out.blocking_send(RowsMsg::Batch(vec![vec![Some(i.to_string())]]), &|| false)?;
+            }
+            Ok::<_, DbError>(out)
+        });
+        let mut got = Vec::new();
+        while got.len() < 10 {
+            if let Ok(RowsMsg::Batch(b)) = rx.try_recv() {
+                got.push(b);
+            }
+            std::thread::yield_now();
+        }
+        let out = sender.join().unwrap().unwrap();
+        assert!(got.iter().enumerate().all(|(i, b)| b == &[[Some(i.to_string())]]), "in order: {got:?}");
+        // A full channel and a stop: the send gives up.
+        for _ in 0..BATCHES_IN_FLIGHT {
+            out.blocking_send(RowsMsg::Batch(Vec::new()), &|| false).unwrap();
+        }
+        assert_eq!(out.blocking_send(RowsMsg::Batch(Vec::new()), &|| true), Err(DbError::Cancelled));
+        assert_eq!(rx.len(), BATCHES_IN_FLIGHT);
+        drop(rx);
+        assert_eq!(out.blocking_send(RowsMsg::Batch(Vec::new()), &|| false), Err(DbError::Cancelled));
+    }
 
     #[test]
     fn progress_share_prefers_items_then_bytes_then_rows() {

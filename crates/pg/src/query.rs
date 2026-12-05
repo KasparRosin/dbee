@@ -137,7 +137,13 @@ pub(crate) async fn own_read(
 /// error (several statements, a syntax error, a lost connection): the connection stays usable.
 pub async fn describe(conn: &PgConnection, sql: &str) -> Option<Vec<Column>> {
     let Ok(_guard) = conn.lock().await else { return None };
-    let statement = conn.client().prepare(sql).await.ok()?;
+    describe_locked(conn, sql).await.ok()
+}
+
+/// [`describe`] for a caller that already holds the connection lock (a stream), with the
+/// prepare's error.
+pub(crate) async fn describe_locked(conn: &PgConnection, sql: &str) -> Result<Vec<Column>, DbError> {
+    let statement = conn.client().prepare(sql).await.map_err(|e| conn.error(&e))?;
     let columns = statement
         .columns()
         .iter()
@@ -153,7 +159,7 @@ pub async fn describe(conn: &PgConnection, sql: &str) -> Option<Vec<Column>> {
         .collect();
     // Dropping the statement sends its Close ahead of the next message on this connection.
     drop(statement);
-    Some(columns)
+    Ok(columns)
 }
 
 /// The type a domain is over (through domains over domains), else the type itself.
