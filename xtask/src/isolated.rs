@@ -30,8 +30,9 @@
 //! `VACUUM INTO`).
 //!
 //! [`TOOLS_VAR`] (`DBEE_TOOLS_PATH`) names the folders the run searches for the database tools: an
-//! isolated run searches nowhere else (arch §3.2). A value the caller set is kept as it is; unset,
-//! run-isolated sets it to the dev image's tool folders that hold their tool ([`tool_dirs`]).
+//! isolated run searches nowhere else, neither `PATH` nor the system's folders. A value the caller
+//! set is kept as it is; unset, run-isolated sets it to the development image's tool folders that
+//! hold their tool ([`tool_dirs`]).
 
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -108,7 +109,7 @@ pub fn allowed_dirs(root: &Path, home: &Path) -> Vec<PathBuf> {
 /// `main.rs`).
 pub const TOOLS_VAR: &str = "DBEE_TOOLS_PATH";
 
-/// The dev image's tool folders (`plan/dev/Dockerfile`; CI installs the same), each with the tool
+/// The development image's tool folders (CI installs the same), each with the tool
 /// that shows it is there: Postgres 18's and 14's sets, MySQL's tarball and MariaDB's package.
 const DEV_TOOL_DIRS: [(&str, &str); 4] = [
     ("/usr/lib/postgresql/18/bin", "pg_dump"),
@@ -421,7 +422,7 @@ mod tests {
         let only_pg18 = tool_dirs(None, |p| p == Path::new("/usr/lib/postgresql/18/bin/pg_dump"));
         assert_eq!(only_pg18, vec![PathBuf::from("/usr/lib/postgresql/18/bin")]);
         assert!(tool_dirs(None, |_| false).is_empty(), "no tool folder: the variable stays unset");
-        // What an isolated run finds in the dev image (plan/dev/Dockerfile): Postgres 18.7 and
+        // What an isolated run finds in the development image: Postgres 18.7 and
         // 14.25, MySQL 26.10 (its tarball in /usr/local/mysql) and MariaDB 13.0 (in /usr/bin).
         if Path::new("/usr/local/mysql/bin/mysqldump").is_file() {
             assert_eq!(tool_dirs(None, Path::is_file), want, "the dev image holds all four");
