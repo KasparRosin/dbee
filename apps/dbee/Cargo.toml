@@ -10,6 +10,10 @@ publish = false
 default-run = "dbee"
 description.workspace = true
 
+[features]
+# The engine's fakes (`cargo xtask run-isolated --fakes`); never on in a release build.
+fakes = ["dbee-engine/fakes"]
+
 [lints]
 workspace = true
 

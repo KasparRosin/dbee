@@ -1,0 +1,482 @@
+//! The `fakes` feature (M4.2): with it, `test.fakeTransfer` arms the session, and from then on each
+//! M4 command that would answer "comes later in M4" runs a timed fake job instead, shaped by the
+//! last `test.fakeTransfer`. Built from the engine's own types, so a screen drawn against a fake
+//! gets the shapes the real commands will give.
+//!
+//! Run with `cargo test --workspace --features dbee-engine/fakes --test fakes`. Without the
+//! feature only `release_build_has_no_fakes` runs. The SQLite seed copy is the connection, so no
+//! test server is needed, except for the tool states, which need a Postgres connection (pg14).
+
+mod common;
+
+#[cfg(feature = "fakes")]
+use std::time::Duration;
+
+#[cfg(feature = "fakes")]
+use common::{T, TestSession, code, connected_to, run};
+#[cfg(feature = "fakes")]
+use dbee_engine::{EngineError, JobId, Json, Outcome, Session, Which};
+use serde_json::json;
+
+/// The feature is off by default, in the engine and in the app: a release build has no fakes.
+#[test]
+fn release_build_has_no_fakes() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    for (manifest, feature) in [("crates/engine/Cargo.toml", "fakes = []"), ("apps/dbee/Cargo.toml", "fakes = [\"dbee-engine/fakes\"]")] {
+        let text = std::fs::read_to_string(root.join(manifest)).unwrap();
+        let features: Vec<&str> = text.lines().skip_while(|l| l.trim() != "[features]").skip(1).take_while(|l| !l.starts_with('[')).collect();
+        assert!(features.iter().any(|l| l.trim() == feature), "{manifest}: no `{feature}` in [features]: {features:?}");
+        let default = features.iter().find(|l| l.trim_start().starts_with("default"));
+        assert!(default.is_none_or(|d| !d.contains("fakes")), "{manifest}: fakes is on by default: {default:?}");
+    }
+    // Built without the feature, the command does not exist.
+    #[cfg(not(feature = "fakes"))]
+    {
+        let mut s = common::session();
+        assert_eq!(s.execute("test.fakeTransfer", json!({})).unwrap_err().code(), "unknownCommand");
+    }
+}
+
+// ---- helpers ------------------------------------------------------------------------------------
+
+/// A session on a copy of the SQLite seed, armed with `settings`.
+#[cfg(feature = "fakes")]
+fn sqlite(settings: Json) -> TestSession {
+    let t = common::engine_targets().into_iter().find(dbee_testkit::TestTarget::is_file).unwrap();
+    let mut s = connected_to(&t);
+    arm(&mut s, settings);
+    s
+}
+
+#[cfg(feature = "fakes")]
+fn arm(s: &mut Session, settings: Json) -> Json {
+    run(s, "test.fakeTransfer", settings)
+}
+
+/// The first table of the connection's catalog.
+#[cfg(feature = "fakes")]
+fn a_table(s: &Session) -> (String, String) {
+    let c = s.state().connection(Which::Active).unwrap();
+    let t = c.catalog.schemas.iter().flat_map(|sc| &sc.tables).next().unwrap();
+    (t.table.schema.clone(), t.table.name.clone())
+}
+
+#[cfg(feature = "fakes")]
+fn started(r: Result<Outcome, EngineError>) -> JobId {
+    match r {
+        Ok(Outcome::Started(job)) => job,
+        other => panic!("no job started: {other:?}"),
+    }
+}
+
+/// The running transfer as `document.inspect` lists it, once `until` holds for it.
+#[cfg(feature = "fakes")]
+fn transfer_until(s: &mut Session, what: &str, until: impl Fn(&Json) -> bool) -> Json {
+    let deadline = std::time::Instant::now() + T;
+    loop {
+        s.pump();
+        let t = s.inspect()["transfers"][0].clone();
+        if !t.is_null() && until(&t) {
+            return t;
+        }
+        assert!(std::time::Instant::now() < deadline, "{what}: never seen; last {t}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[cfg(feature = "fakes")]
+fn keys(v: &Json) -> Vec<&str> {
+    let mut k: Vec<&str> = v.as_object().unwrap_or_else(|| panic!("not an object: {v}")).keys().map(String::as_str).collect();
+    k.sort_unstable();
+    k
+}
+
+// ---- the tests ----------------------------------------------------------------------------------
+
+/// Until `test.fakeTransfer` arms the session, the M4 commands are as built: "comes later".
+#[cfg(feature = "fakes")]
+#[test]
+fn fakes_stay_off_until_armed() {
+    let t = common::engine_targets().into_iter().find(dbee_testkit::TestTarget::is_file).unwrap();
+    let mut s = connected_to(&t);
+    let (schema, table) = a_table(&s);
+    let path = s.home.home.join("off.csv");
+    let e = s.execute("table.export", json!({ "schema": schema, "table": table, "path": path })).unwrap_err();
+    assert_eq!(e, EngineError::Disabled { id: "table.export".into(), why: dbee_engine::cmd::COMES_LATER.into() });
+    // Armed, the same call runs a fake; the params are still the real command's to check.
+    let set = arm(&mut s, json!({ "ms": 50 }));
+    assert_eq!(set["ms"], 50);
+    let job = started(s.execute("table.export", json!({ "schema": schema, "table": table, "path": path })));
+    s.wait(job, T).unwrap();
+    let e = s.execute("table.export", json!({ "schema": schema, "table": table, "path": "relative.csv" })).unwrap_err();
+    assert_eq!(e.code(), "badParams", "{e}");
+}
+
+#[cfg(feature = "fakes")]
+#[test]
+fn fake_export_runs_and_can_be_cancelled() {
+    let mut s = sqlite(json!({ "ms": 600, "rows": 1000 }));
+    let (schema, table) = a_table(&s);
+    let path = s.home.home.join("orders.csv");
+    let job = started(s.execute("table.export", json!({ "schema": schema, "table": table, "path": path })));
+    // Running: its share grows, it can be cancelled, it is not stopping.
+    let t = transfer_until(&mut s, "a share", |t| t["share"].as_f64().is_some_and(|x| x > 0.0));
+    assert_eq!(
+        keys(&t),
+        [
+            "bytes",
+            "bytesTotal",
+            "cancellable",
+            "connection",
+            "file",
+            "from",
+            "itemsDone",
+            "itemsTotal",
+            "job",
+            "kind",
+            "ms",
+            "object",
+            "rows",
+            "share",
+            "step",
+            "stopping",
+            "total"
+        ]
+    );
+    assert_eq!((&t["job"], &t["kind"], &t["from"]), (&json!(job), &json!("export"), &json!({ "schema": schema, "table": table })));
+    assert_eq!((&t["cancellable"], &t["stopping"], &t["step"], &t["total"]), (&json!(true), &json!(false), &Json::Null, &json!(1000)));
+    assert_eq!(t["file"], json!(path));
+    assert_eq!(s.inspect()["jobs"][0]["label"], "table.export", "the job is listed under its command");
+    // One transfer per connection.
+    assert_eq!(s.enabled("table.export"), Err(dbee_engine::transfers::EXPORT_RUNNING.to_owned()));
+    let done = s.wait(job, T).unwrap();
+    assert_eq!(keys(&done), ["bytes", "job", "ms", "path", "rows", "scope", "warnings"]);
+    assert_eq!((&done["rows"], &done["path"], &done["scope"]), (&json!(1000), &json!(path), &json!("all")));
+    let written = std::fs::metadata(&path).unwrap().len();
+    assert!(written > 0 && json!(written) == done["bytes"], "{written} {done}");
+    assert_eq!(s.inspect()["transfers"], json!([]));
+    assert_eq!(s.inspect()["lastTransfer"], done);
+
+    // The file is there now: asked first, then replaced with force.
+    let e = s.execute("table.export", json!({ "schema": schema, "table": table, "path": path })).unwrap_err();
+    assert_eq!((e.code(), e.data()), ("needsConfirm", json!({ "what": "overwriteFile" })));
+    std::fs::remove_file(&path).unwrap();
+
+    // Cancelled: STOPPING for a while, then `cancelled`, and no file, partial or not.
+    arm(&mut s, json!({ "ms": 20_000, "stopMs": 300 }));
+    let job = started(s.execute("table.export", json!({ "schema": schema, "table": table, "path": path })));
+    transfer_until(&mut s, "running", |t| t["rows"].as_u64().is_some_and(|r| r > 0));
+    assert_eq!(run(&mut s, "export.cancel", json!({})), json!({ "job": job, "sent": true }));
+    let t = transfer_until(&mut s, "stopping", |t| t["stopping"] == true);
+    assert_eq!(t["job"], json!(job));
+    let e = s.wait(job, T).unwrap_err();
+    assert_eq!((e.code(), e.data()), ("cancelled", json!({})));
+    assert!(!path.exists());
+    let leftovers: Vec<_> =
+        std::fs::read_dir(&s.home.home).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().contains("orders")).collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
+    assert_eq!(s.inspect()["lastTransfer"]["code"], "cancelled");
+    assert_eq!(s.inspect()["transfers"], json!([]));
+
+    // Several tables: one file each, counted as items, the table worked on as the object.
+    arm(&mut s, json!({ "ms": 400, "rows": 30 }));
+    let folder = s.home.home.join("several");
+    std::fs::create_dir_all(&folder).unwrap();
+    let job =
+        started(s.execute("schema.exportTables", json!({ "schema": schema, "tables": [table, "second"], "folder": folder, "format": "jsonl" })));
+    let t = transfer_until(&mut s, "items", |t| t["itemsTotal"] == 2 && t["object"].is_string());
+    assert_eq!(t["from"], json!({ "schema": schema }));
+    let done = s.wait(job, T).unwrap();
+    assert_eq!(keys(&done), ["bytes", "files", "folder", "job", "ms", "rows", "warnings"]);
+    assert_eq!(done["files"][1], json!({ "table": "second", "path": folder.join(format!("{schema}.second.jsonl")), "rows": 15 }));
+    assert!(folder.join(format!("{schema}.{table}.jsonl")).exists());
+    let e = s.execute("schema.exportTables", json!({ "schema": schema, "tables": [table], "folder": folder, "format": "jsonl" })).unwrap_err();
+    assert_eq!(e.data(), json!({ "what": "overwriteFiles" }));
+
+    // An import commits last, and committing cannot be stopped.
+    arm(&mut s, json!({ "ms": 200, "stepMs": 600, "rows": 1204 }));
+    let file = s.home.home.join("prices.csv");
+    std::fs::write(&file, "id;price\n1;3,50\n").unwrap();
+    let job = started(s.execute("table.import", json!({ "schema": schema, "table": table, "path": file, "sameKey": "stop" })));
+    let t = transfer_until(&mut s, "committing", |t| t["step"] == "committing");
+    assert_eq!((&t["kind"], &t["cancellable"], &t["bytesTotal"]), (&json!("import"), &json!(false), &json!(16)));
+    run(&mut s, "import.cancel", json!({ "job": job.0 }));
+    let done = s.wait(job, T).unwrap();
+    assert_eq!(keys(&done), ["inserted", "job", "ms", "rows", "schema", "skipped", "table", "updated", "warnings"]);
+    assert_eq!((&done["rows"], &done["table"]), (&json!(1204), &json!(table)));
+}
+
+#[cfg(feature = "fakes")]
+#[test]
+fn fake_import_preview_gives_the_canned_draft() {
+    let mut s = sqlite(json!({}));
+    let file = s.home.home.join("prices.csv");
+    let preview = |s: &mut Session, extra: Json| {
+        let mut params = json!({ "tab": 1, "path": file });
+        params.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        s.run_blocking("import.preview", params, T)
+    };
+    // Contract §4.2: a semicolon CSV with a decimal comma, day-first dates, one column left out each
+    // way, a key and three rows.
+    let d = preview(&mut s, json!({})).unwrap();
+    let used = json!({ "delimiter": ";", "decimal": "comma", "dates": "dmy", "datesAmbiguous": false, "bom": false });
+    assert_eq!((&d["format"], &d["detected"], &d["used"]), (&json!("csv"), &used, &used));
+    assert_eq!(d["path"], json!(file));
+    let names = |v: &Json, key: &str| v.as_array().unwrap().iter().map(|c| c[key].as_str().unwrap().to_owned()).collect::<Vec<_>>();
+    assert_eq!(names(&d["fileColumns"], "name"), ["id", "product", "price", "valid_from", "note"]);
+    assert_eq!(names(&d["tableColumns"], "name"), ["id", "product", "price", "valid_from", "currency"]);
+    assert_eq!(d["applied"], d["byName"]);
+    assert_eq!(d["applied"][4], json!({ "table": "currency", "from": null }), "a table column the file lacks takes its default");
+    assert_eq!(d["unused"], json!([4]), "a file column no table column takes");
+    assert_eq!((&d["key"], &d["sameKey"], &d["needsValue"]), (&json!(["id"]), &json!("stop"), &json!([])));
+    assert_eq!(d["rows"].as_array().unwrap().len(), 3);
+    assert_eq!(d["rows"][0][2], "3.50", "as the server stores it");
+    assert_eq!((&d["encoding"], &d["scan"]), (&json!("utf8"), &json!({ "records": 3, "complete": true, "problems": [] })));
+    assert_eq!(d["newTable"], Json::Null);
+    let first = d["seq"].as_u64().unwrap();
+
+    // A preview with new columns is a new table's.
+    let d = preview(&mut s, json!({ "addId": true })).unwrap();
+    assert_eq!(d["seq"].as_u64().unwrap(), first + 1, "each preview its own seq");
+    let new = &d["newTable"];
+    assert_eq!(keys(new), ["addId", "columns", "idName", "name", "typeChoices"]);
+    assert_eq!(new["columns"][0], json!({ "from": "id", "name": "id", "type": "integer", "key": true, "include": true }));
+    assert!(new["typeChoices"].as_array().unwrap().len() > 3);
+    assert_eq!(d["tableColumns"], json!([]));
+
+    // The named canned drafts.
+    arm(&mut s, json!({ "preview": "notUtf8" }));
+    assert_eq!(preview(&mut s, json!({})).unwrap()["encoding"], json!({ "notUtf8": { "line": 3, "byte": 17 } }));
+    arm(&mut s, json!({ "preview": "problems" }));
+    let problems = &preview(&mut s, json!({})).unwrap()["scan"]["problems"];
+    assert_eq!(keys(&problems[0]), ["column", "line", "message", "row"]);
+    arm(&mut s, json!({ "preview": "needsValue" }));
+    let d = preview(&mut s, json!({})).unwrap();
+    assert_eq!(d["needsValue"], json!(["currency"]));
+    // A draft of the test's own, read into the engine's type: what it leaves out is empty.
+    arm(&mut s, json!({ "preview": { "bytes": 9, "fileColumns": [{ "index": 0, "name": "a", "example": "1" }], "key": null } }));
+    let d = preview(&mut s, json!({})).unwrap();
+    assert_eq!((&d["bytes"], &d["fileColumns"][0]["name"], &d["key"], &d["rows"]), (&json!(9), &json!("a"), &Json::Null, &json!([])));
+    // A shape the type does not have is refused when armed, not drawn wrong later.
+    let e = s.execute("test.fakeTransfer", json!({ "preview": { "fileColumn": [] } })).unwrap_err();
+    assert_eq!(e.code(), "badParams", "{e}");
+    let e = s.execute("test.fakeTransfer", json!({ "preview": "nonsense" })).unwrap_err();
+    assert_eq!(e.code(), "badParams", "{e}");
+}
+
+/// Each code of contract §3.5 and arch §3.4 (final), with its `data` as the engine's types make it.
+#[cfg(feature = "fakes")]
+#[test]
+fn fake_failure_answers_each_m4_error_code() {
+    let mut s = sqlite(json!({}));
+    let (schema, table) = a_table(&s);
+    let file = s.home.home.join("in.sql");
+    let import = json!({ "schema": schema, "table": table, "path": file, "sameKey": "stop" });
+    let db_import = json!({ "path": file, "into": "replace" });
+    let cases: &[(&str, Json, &Json, &[&str])] = &[
+        ("server", json!({}), &import, &["column", "detail", "hint", "line", "row", "serverCode", "tableColumn"]),
+        ("connectionLost", json!({}), &import, &["row"]),
+        ("sameKey", json!({}), &import, &["key", "line", "row"]),
+        ("badValue", json!({}), &import, &["column", "line", "row", "value"]),
+        ("badFile", json!({}), &import, &["line", "message", "path", "row"]),
+        ("file", json!({}), &import, &["os", "path"]),
+        ("noColumns", json!({}), &import, &["fileColumns"]),
+        ("badMapping", json!({}), &import, &["column", "why"]),
+        ("toolMissing", json!({}), &db_import, &["chosen", "family", "found", "install", "needs", "refusal", "sandboxed"]),
+        ("toolRefused", json!({}), &db_import, &["code", "whatToDo", "why"]),
+        ("toolFailed", json!({}), &db_import, &["exit", "firstLine", "known", "object", "tool"]),
+        ("toolFailed", json!({ "known": "olderTarget" }), &db_import, &["exit", "firstLine", "known", "object", "tool", "versions"]),
+        ("toolFailed", json!({ "known": "deadlock", "object": null }), &db_import, &["exit", "firstLine", "known", "tool"]),
+        ("toolFailed", json!({ "known": null }), &db_import, &["exit", "firstLine", "tool"]),
+        ("dumpMismatch", json!({}), &db_import, &["connectionKind", "fileKind"]),
+        ("dumpRefused", json!({}), &db_import, &["line", "object", "statement", "whatToDo", "why"]),
+        ("dumpIncomplete", json!({}), &db_import, &["madeBy"]),
+        ("replaceRefused", json!({}), &db_import, &["objects", "whatToDo"]),
+        ("foreignKeyFails", json!({}), &db_import, &["constraint", "references", "sample", "table"]),
+        ("replaceRunning", json!({}), &db_import, &["target"]),
+    ];
+    for (want, knobs, params, data_keys) in cases {
+        let mut fail = json!({ "code": want });
+        fail.as_object_mut().unwrap().extend(knobs.as_object().unwrap().clone());
+        arm(&mut s, json!({ "ms": 100, "fail": fail }));
+        let id = if params.get("into").is_some() { "database.import" } else { "table.import" };
+        let e = s.run_blocking(id, (*params).clone(), T).unwrap_err();
+        assert_eq!(e.code(), *want, "{want} {knobs}: {e}");
+        assert_eq!(keys(&e.data()), *data_keys, "{want} {knobs}: {}", e.data());
+        assert!(!e.to_string().is_empty() && !e.to_string().contains('\n'), "{want}: the message is one plain line: {e}");
+        assert_eq!(s.inspect()["transfers"], json!([]), "{want}: nothing left running");
+        assert_eq!(code(&e), *want);
+    }
+    // The data in detail where screens draw from it.
+    let fail = |s: &mut Session, fail: Json| {
+        arm(s, json!({ "ms": 50, "fail": fail }));
+        s.run_blocking("database.import", db_import.clone(), T).unwrap_err().data()
+    };
+    let d = fail(&mut s, json!({ "code": "toolFailed", "known": "roleMissing" }));
+    assert_eq!((&d["known"], &d["object"]), (&json!("roleMissing"), &json!("app_owner")));
+    let d = fail(&mut s, json!({ "code": "toolFailed", "known": "olderTarget" }));
+    assert_eq!(d["versions"], json!({ "file": "PostgreSQL 18", "server": "PostgreSQL 14" }));
+    let d = fail(&mut s, json!({ "code": "toolFailed", "object": "x".repeat(300) }));
+    assert_eq!(d["object"].as_str().unwrap().chars().count(), 256, "the object is cut as the real error cuts it");
+    for n in [1, 3, 8] {
+        let d = fail(&mut s, json!({ "code": "replaceRefused", "count": n }));
+        assert_eq!(d["objects"].as_array().unwrap().len(), n);
+        assert_eq!(keys(&d["objects"][0]), ["dependsOn", "kind", "name", "schema"]);
+    }
+    let d = fail(&mut s, json!({ "code": "foreignKeyFails" }));
+    assert!(d["sample"].is_object(), "a key, column → value: {d}");
+    let d = fail(&mut s, json!({ "code": "dumpIncomplete" }));
+    assert_eq!(keys(&d["madeBy"]), ["tool", "version"]);
+    // A tool's failure leaves its command and output in lastTransfer, for DETAILS.
+    fail(&mut s, json!({ "code": "toolFailed" }));
+    let last = s.inspect()["lastTransfer"].clone();
+    assert_eq!(last["code"], "toolFailed");
+    assert!(last["command"].is_string() && last["output"].as_str().is_some_and(|o| o.lines().count() > 1), "{last}");
+    // When it fails: at once (before the job) with `afterMs` 0 meaning the job's start.
+    arm(&mut s, json!({ "ms": 5000, "fail": { "code": "dumpIncomplete", "afterMs": 300 } }));
+    let job = started(s.execute("database.import", db_import.clone()));
+    let t = transfer_until(&mut s, "mid-run", |t| t["bytes"].as_u64().is_some_and(|b| b > 0));
+    assert_eq!(t["kind"], "databaseImport");
+    let e = s.wait(job, T).unwrap_err();
+    assert_eq!(e.code(), "dumpIncomplete");
+    // An unknown code is refused when armed.
+    let e = s.execute("test.fakeTransfer", json!({ "fail": { "code": "nope" } })).unwrap_err();
+    assert_eq!(e.code(), "badParams");
+}
+
+/// `database.findTools` and the dialogs as each tool state makes them (arch §3.2), on Postgres.
+#[cfg(feature = "fakes")]
+#[test]
+fn fake_tools_found_missing_sandboxed_refused() {
+    dbee_testkit::require_testdb!();
+    let mut s = connected_to(&common::pg14_target());
+    arm(&mut s, json!({}));
+    let found = run(&mut s, "database.findTools", json!({}));
+    assert_eq!(keys(&found), ["chosen", "family", "found", "install", "needs", "refusal", "sandboxed"]);
+    assert_eq!(
+        (&found["family"], &found["needs"]["tool"], &found["refusal"], &found["sandboxed"]),
+        (&json!("postgres"), &json!("pg_dump"), &Json::Null, &json!(false))
+    );
+    assert_eq!(found["chosen"]["path"], found["found"][0]["path"]);
+    assert!(found["found"].as_array().unwrap().iter().any(|f| f["fits"] == false && f["why"].is_string()), "one that does not fit: {found}");
+    // Kept per connection, and the export dialog shows it.
+    let id = s.state().connection(Which::Active).unwrap().id;
+    assert_eq!(s.inspect()["tools"], json!([{ "connection": id, "tools": found }]));
+    run(&mut s, "database.export", json!({ "dialog": true }));
+    let dialog = s.take_ui_requests();
+    let Some(dbee_engine::UiRequest::Dialog { name: "exportDatabase", data }) = dialog.first() else { panic!("{dialog:?}") };
+    assert_eq!(data["tool"], found);
+    // A run with the tool found starts.
+    let path = s.home.home.join("dbee.dump");
+    let job = started(s.execute("database.export", json!({ "path": path })));
+    let done = s.wait(job, T).unwrap();
+    assert_eq!(keys(&done), ["bytes", "job", "ms", "path", "tables", "tool", "warnings"]);
+
+    let other = s.home.home.join("x.dump");
+    arm(&mut s, json!({ "tools": "missing" }));
+    let missing = run(&mut s, "database.findTools", json!({}));
+    assert_eq!((&missing["chosen"], &missing["refusal"]), (&Json::Null, &Json::Null));
+    assert_eq!(keys(&missing["install"]), ["conflicts", "distroGives", "line", "os", "osVersion", "repository"]);
+    let e = s.execute("database.export", json!({ "path": other })).unwrap_err();
+    assert_eq!((e.code(), e.data()), ("toolMissing", missing.clone()), "a run without a tool answers at once");
+
+    arm(&mut s, json!({ "tools": "sandboxed" }));
+    let sandboxed = run(&mut s, "database.findTools", json!({}));
+    assert_eq!((&sandboxed["sandboxed"], &sandboxed["found"], &sandboxed["refusal"]["code"]), (&json!(true), &json!([]), &json!("sandboxed")));
+
+    arm(&mut s, json!({ "tools": "refused" }));
+    let refused = run(&mut s, "database.findTools", json!({}));
+    assert!(refused["chosen"].is_object());
+    assert_eq!(keys(&refused["refusal"]), ["code", "whatToDo", "why"]);
+    let e = s.execute("database.export", json!({ "path": other })).unwrap_err();
+    assert_eq!((e.code(), e.data()), ("toolRefused", refused["refusal"].clone()), "called anyway: the same refusal");
+
+    arm(&mut s, json!({ "tools": "picked" }));
+    assert_eq!(run(&mut s, "database.findTools", json!({}))["chosen"]["picked"], true);
+}
+
+/// The dialogs' data, the file facts, the database results with their new fields, and a leftover.
+#[cfg(feature = "fakes")]
+#[test]
+fn fake_dialogs_facts_results_and_leftovers() {
+    let mut s = sqlite(json!({}));
+    let (schema, table) = a_table(&s);
+    // A dialog's data: the real fields, a suggested name, and the test's own values on top.
+    arm(&mut s, json!({ "dialogs": { "export": { "filtered": true, "staged": true }, "exportDatabase": { "needsTool17": true } } }));
+    run(&mut s, "table.export", json!({ "schema": schema, "table": table, "dialog": true }));
+    run(&mut s, "database.export", json!({ "dialog": true }));
+    let requests = s.take_ui_requests();
+    let data = |name: &str| match requests.iter().find(|r| matches!(r, dbee_engine::UiRequest::Dialog { name: n, .. } if *n == name)) {
+        Some(dbee_engine::UiRequest::Dialog { data, .. }) => data.clone(),
+        _ => panic!("no {name} dialog: {requests:?}"),
+    };
+    let export = data("export");
+    assert_eq!((&export["filtered"], &export["staged"], &export["table"]), (&json!(true), &json!(true), &json!(table)));
+    let suggested = export["suggested"].as_str().unwrap();
+    assert!(suggested.starts_with(&format!("{schema}.{table}-")) && suggested.ends_with(".csv"), "{suggested}");
+    assert_eq!(data("exportDatabase")["needsTool17"], true);
+    // A dialog key the real data does not have: the dialog is refused, not opened with it.
+    arm(&mut s, json!({ "dialogs": { "export": { "nope": 1 } } }));
+    let e = s.execute("table.export", json!({ "schema": schema, "table": table, "dialog": true })).unwrap_err();
+    assert_eq!(e.code(), "badParams", "{e}");
+    assert!(s.take_ui_requests().is_empty());
+    let e = s.execute("test.fakeTransfer", json!({ "dialogs": { "nope": {} } })).unwrap_err();
+    assert_eq!(e.code(), "badParams", "{e}");
+
+    // The file facts, by name and by the file's extension.
+    arm(&mut s, json!({}));
+    let facts = |s: &mut Session, name: &str| run(s, "database.inspectFile", json!({ "path": std::env::temp_dir().join(name) }));
+    let plain = facts(&mut s, "shop.sql");
+    assert_eq!(
+        (&plain["kind"], &plain["compressed"], &plain["complete"], &plain["fits"]),
+        (&json!("sqliteSql"), &json!(false), &json!(true), &json!(true))
+    );
+    for key in ["kind", "compressed", "source", "madeBy", "made", "complete", "hasDrops", "hasOwners", "dataOnly", "fits", "why", "whatToDo"] {
+        assert!(plain.get(key).is_some(), "{key}: {plain}");
+    }
+    assert_eq!(facts(&mut s, "shop.sql.gz")["compressed"], true);
+    for (name, check) in [
+        ("archive", json!({ "kind": "pgArchive", "archiveFormat": "1.16" })),
+        ("dataOnly", json!({ "dataOnly": true, "hasDrops": false })),
+        ("incomplete", json!({ "complete": false })),
+        ("mismatch", json!({ "fits": false })),
+        ("olderTarget", json!({ "olderTarget": { "file": "PostgreSQL 18", "server": "PostgreSQL 14" } })),
+    ] {
+        arm(&mut s, json!({ "facts": name }));
+        let f = facts(&mut s, "shop.sql");
+        for (k, v) in check.as_object().unwrap() {
+            assert_eq!(&f[k], v, "{name}: {f}");
+        }
+        if name == "archive" {
+            assert!(f["tables"][0]["schema"].is_string() && f["objects"]["tables"].is_u64(), "{f}");
+        }
+        if name == "mismatch" {
+            assert!(f["why"].is_string() && f["whatToDo"].is_string(), "{f}");
+        }
+    }
+
+    // A database import: replace keeps foreign keys and grants; new names the database.
+    arm(&mut s, json!({ "ms": 100 }));
+    let file = s.home.home.join("shop.sql");
+    let done = s.run_blocking("database.import", json!({ "path": file, "into": "replace" }), T).unwrap();
+    assert_eq!(keys(&done), ["file", "into", "job", "ms", "replaced", "tool", "warnings"]);
+    assert_eq!(keys(&done["replaced"]), ["carriedForeignKeys", "events", "grantsKept", "routines", "tables", "triggers", "views"]);
+    arm(&mut s, json!({ "ms": 50, "warnings": ["contentlessFullText"] }));
+    let path = s.home.home.join("whole.sql");
+    let done = s.run_blocking("database.export", json!({ "path": path }), T).unwrap();
+    assert_eq!(keys(&done["warnings"][0]), ["code", "message", "object"]);
+    assert_eq!(done["warnings"][0]["code"], "contentlessFullText");
+
+    // A leftover of an interrupted replace, and its undo, which runs as an undoing transfer.
+    arm(&mut s, json!({ "leftover": "app_db" }));
+    let id = s.state().connection(Which::Active).unwrap().id;
+    let leftovers = s.inspect()["leftovers"].clone();
+    assert_eq!(leftovers, json!([{ "connection": id, "journal": leftovers[0]["journal"], "target": "app_db" }]));
+    assert!(leftovers[0]["journal"].is_string());
+    arm(&mut s, json!({ "ms": 300 }));
+    let job = started(s.execute("database.undoInterrupted", json!({ "journal": leftovers[0]["journal"] })));
+    let t = transfer_until(&mut s, "undoing", |t| t["step"] == "undoing");
+    assert_eq!((&t["kind"], &t["from"]), (&json!("databaseImport"), &json!({ "database": "app_db" })));
+    s.wait(job, T).unwrap();
+    assert_eq!(s.inspect()["leftovers"], json!([]));
+}
