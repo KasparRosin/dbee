@@ -601,3 +601,262 @@ fn sql_export_round_trips_on_each_engine() {
         assert_eq!(e.unwrap_err().code(), "badParams", "{name}");
     }
 }
+
+// ---- M4.9: a table tab's filters and sort; several tables -------------------------------------
+
+/// `cells` as one CSV record by the writer's rules: NULL a bare empty field, the empty string
+/// `""`, a field with the delimiter, a quote or a line break quoted with its quotes doubled.
+fn csv_record(cells: &[Json]) -> String {
+    let field = |c: &Json| match c.as_str() {
+        None => String::new(),
+        Some("") => "\"\"".to_owned(),
+        Some(s) if s.contains([',', '"', '\n', '\r']) => format!("\"{}\"", s.replace('"', "\"\"")),
+        Some(s) => s.to_owned(),
+    };
+    cells.iter().map(field).collect::<Vec<_>>().join(",") + "\n"
+}
+
+/// Every row the active table tab shows, page by page from its first, as CSV records, with the
+/// header: what an export of the tab must write. `first` is the result that loaded page 1.
+fn tab_pages_as_csv(s: &mut Session, first: Json) -> (String, u64) {
+    let mut text = String::new();
+    let mut rows = 0;
+    let mut page = first;
+    loop {
+        let r = common::read(s);
+        if text.is_empty() {
+            let names: Vec<Json> = r["columns"].as_array().unwrap().iter().map(|c| c["name"].clone()).collect();
+            text = csv_record(&names);
+        }
+        for row in r["rows"].as_array().unwrap() {
+            text.push_str(&csv_record(row.as_array().unwrap()));
+            rows += 1;
+        }
+        if page["hasNext"] != json!(true) {
+            return (text, rows);
+        }
+        page = run(s, "table.page", json!({ "to": "next" }));
+    }
+}
+
+/// A scratch table of 1,000 rows over ten pages: `grp` with ties and NULLs, `name` with a quote,
+/// a comma and NULLs. Made before `s` refreshes its catalog.
+fn tab_table(t: &TestTarget) -> (Scratch<'_>, String) {
+    let table = unique("export_tab");
+    let guard = scratch_table(t, &table, "CREATE TABLE {t} (id INT PRIMARY KEY, grp INT NULL, name VARCHAR(50) NULL)");
+    let values: Vec<String> = (1..=1000)
+        .map(|i| {
+            let grp = if i % 7 == 0 { "NULL".to_owned() } else { (i % 4).to_string() };
+            let name = match i % 3 {
+                0 => "'O''Brien'",
+                1 => "NULL",
+                _ => "'x \"y\", z'",
+            };
+            format!("({i}, {grp}, {name})")
+        })
+        .collect();
+    q(t, &format!("INSERT INTO {}.{table} VALUES {}", t.schema("scratch"), values.join(", ")));
+    (guard, table)
+}
+
+/// On every engine the file of a filtered and sorted tab holds exactly the rows its pages show,
+/// in their order: a filter on NULL, a text filter with a quote, a sort on a column with ties.
+#[test]
+fn export_honours_the_tabs_filters_and_sort() {
+    dbee_testkit::require_testdb!();
+    common::for_each_engine(|t, s| {
+        let name = t.name();
+        let (_scratch, table) = tab_table(t);
+        run(s, "schema.refresh", json!({}));
+        let schema = t.schema("scratch");
+        let folder = Folder::new();
+        let cases = [
+            (json!([{ "column": "grp", "op": "isNull", "value": "" }]), None),
+            (json!([{ "column": "name", "op": "eq", "value": "O'Brien" }]), Some(("grp", "desc"))),
+            (json!([]), Some(("grp", "asc"))),
+            (json!([{ "column": "name", "op": "like", "value": "%\"y\",%" }]), Some(("name", "asc"))),
+        ];
+        for (i, (filters, sort)) in cases.into_iter().enumerate() {
+            common::open_table(s, schema, &table);
+            let mut first = run(s, "table.setFilters", json!({ "filters": filters }));
+            if let Some((column, dir)) = sort {
+                first = run(s, "table.sort", json!({ "column": column, "dir": dir }));
+            }
+            let (want, rows) = tab_pages_as_csv(s, first);
+            assert!(rows > 100, "{name} case {i}: more than one page ({rows})");
+            // From the first page again: the export is of the tab, not of the page shown.
+            run(s, "table.page", json!({ "to": "first" }));
+            let path = folder.0.join(format!("case{i}.csv"));
+            let done = run(s, "table.export", json!({ "path": path }));
+            assert_eq!(done["rows"], json!(rows), "{name} case {i}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), want, "{name} case {i}: {filters} {sort:?}");
+            run(s, "tab.close", json!({}));
+        }
+    });
+}
+
+/// Every format on every engine, from a filtered tab: the file parses and holds the tab's rows.
+#[test]
+fn export_each_format_on_every_engine() {
+    dbee_testkit::require_testdb!();
+    common::for_each_engine(|t, s| {
+        let name = t.name();
+        let (_scratch, table) = tab_table(t);
+        run(s, "schema.refresh", json!({}));
+        common::open_table(s, t.schema("scratch"), &table);
+        run(s, "table.setFilters", json!({ "filters": [{ "column": "grp", "op": "eq", "value": "2" }] }));
+        let want = q(t, &format!("SELECT count(*) FROM {}.{table} WHERE grp = 2", t.schema("scratch")));
+        let folder = Folder::new();
+        for format in ["csv", "json", "jsonl", "sql"] {
+            let path = folder.0.join(format!("t.{format}"));
+            let done = run(s, "table.export", json!({ "path": path, "format": format }));
+            assert_eq!(done["rows"].to_string(), want, "{name} {format}");
+            let text = std::fs::read_to_string(&path).unwrap();
+            let n = match format {
+                "csv" => text.lines().count() - 1,
+                "json" => serde_json::from_str::<Vec<Json>>(&text).unwrap().len(),
+                "jsonl" => text.lines().filter(|l| serde_json::from_str::<Json>(l).unwrap().is_object()).count(),
+                _ => text.lines().filter(|l| l.starts_with("  (")).count(),
+            };
+            assert_eq!(n.to_string(), want, "{name} {format}: {}", &text[..text.len().min(300)]);
+        }
+    });
+}
+
+/// `schema.exportTables`: one file per table, named `<schema>.<table>.<ext>`, in a folder it makes;
+/// files there are replaced only when told (`overwriteFiles`).
+#[test]
+fn export_tables_writes_one_file_each() {
+    dbee_testkit::require_testdb!();
+    common::for_each_engine(|t, s| {
+        let name = t.name();
+        let schema = t.schema("scratch");
+        let (a, b, other) = (unique("export_a"), unique("export_b"), unique("export_c"));
+        let _a = scratch_table(t, &a, "CREATE TABLE {t} (id INT PRIMARY KEY, name VARCHAR(20) NULL)");
+        let _b = scratch_table(t, &b, "CREATE TABLE {t} (id INT PRIMARY KEY)");
+        let _c = scratch_table(t, &other, "CREATE TABLE {t} (id INT PRIMARY KEY)");
+        q(t, &format!("INSERT INTO {schema}.{a} VALUES (1, 'x'), (2, NULL), (3, '')"));
+        run(s, "schema.refresh", json!({}));
+        let outer = Folder::new();
+        let folder = outer.0.join("tables");
+        let params = json!({ "schema": schema, "tables": [a, b], "folder": folder, "format": "csv" });
+        let done = run(s, "schema.exportTables", params.clone());
+        assert_eq!(keys(&done), ["bytes", "files", "folder", "job", "ms", "rows", "warnings"], "{name}");
+        assert_eq!((&done["rows"], &done["folder"]), (&json!(3), &json!(folder)), "{name}");
+        let (fa, fb) = (folder.join(format!("{schema}.{a}.csv")), folder.join(format!("{schema}.{b}.csv")));
+        assert_eq!(done["files"], json!([{ "table": a, "path": fa, "rows": 3 }, { "table": b, "path": fb, "rows": 0 }]), "{name}");
+        assert_eq!(std::fs::read_to_string(&fa).unwrap(), "id,name\n1,x\n2,\n3,\"\"\n", "{name}");
+        assert_eq!(std::fs::read_to_string(&fb).unwrap(), "id\n", "{name}");
+        let mut names: Vec<String> = std::fs::read_dir(&folder).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        let mut want = vec![format!("{schema}.{a}.csv"), format!("{schema}.{b}.csv")];
+        want.sort();
+        assert_eq!(names, want, "{name}: one file each, nothing else");
+        // Again: the files are there, so it asks, and changes nothing.
+        std::fs::write(&fb, "keep\n").unwrap();
+        let e = s.execute("schema.exportTables", params.clone()).unwrap_err();
+        assert_eq!((e.code(), e.data()), ("needsConfirm", json!({ "what": "overwriteFiles" })), "{name}");
+        assert_eq!(std::fs::read_to_string(&fb).unwrap(), "keep\n");
+        let mut forced = params;
+        forced["force"] = json!(true);
+        run(s, "schema.exportTables", forced);
+        assert_eq!(std::fs::read_to_string(&fb).unwrap(), "id\n", "{name}");
+        // A table the schema lacks is refused before anything is written.
+        let e = s.execute("schema.exportTables", json!({ "schema": schema, "tables": ["no_such_table"], "folder": outer.0.join("x") })).unwrap_err();
+        assert_eq!(e.code(), "badParams", "{name}: {e}");
+        assert!(!outer.0.join("x").exists(), "{name}");
+    });
+}
+
+/// A table that fails half-way through several: the files written before it go too (one export,
+/// one outcome), and so does the folder the export made.
+#[test]
+fn export_tables_failure_leaves_no_file() {
+    dbee_testkit::require_testdb!();
+    common::for_each_engine(|t, s| {
+        let name = t.name();
+        let schema = t.schema("scratch");
+        let (a, v, c) = (unique("export_a"), unique("export_v"), unique("export_c"));
+        let _a = scratch_table(t, &a, "CREATE TABLE {t} (id INT PRIMARY KEY)");
+        let _c = scratch_table(t, &c, "CREATE TABLE {t} (id INT PRIMARY KEY)");
+        let _v = Scratch(t, vec![format!("VIEW IF EXISTS {schema}.{v}")]);
+        q(t, &format!("INSERT INTO {schema}.{a} VALUES (1), (2), (3)"));
+        // A view whose second row is an error on the server.
+        let boom = match common::kind_of(t) {
+            dbee_config::DbKind::Sqlite => format!("SELECT id, json(CASE WHEN id >= 2 THEN 'x' ELSE '1' END) AS boom FROM {schema}.{a}"),
+            _ => format!("SELECT x.id, (SELECT k.id FROM {schema}.{a} k WHERE x.id >= 2) AS boom FROM {schema}.{a} x"),
+        };
+        q(t, &format!("CREATE VIEW {schema}.{v} AS {boom}"));
+        run(s, "schema.refresh", json!({}));
+        let outer = Folder::new();
+        let folder = outer.0.join("made");
+        let e = common::run_err(s, "schema.exportTables", json!({ "schema": schema, "tables": [a, v, c], "folder": folder }));
+        assert_eq!(e.code(), "server", "{name}: {e}");
+        assert!(!folder.exists(), "{name}: the folder it made is gone: {:?}", std::fs::read_dir(&folder).map(|d| d.count()));
+        assert_eq!(outer.names(), Vec::<String>::new(), "{name}");
+        assert_eq!(s.inspect()["transfers"], json!([]));
+        // Into a folder that was there: the folder stays, empty, and a file that was there stays.
+        let there = outer.0.join("there");
+        std::fs::create_dir(&there).unwrap();
+        let kept = there.join(format!("{schema}.{c}.csv"));
+        std::fs::write(&kept, "keep\n").unwrap();
+        let e = common::run_err(s, "schema.exportTables", json!({ "schema": schema, "tables": [a, v, c], "folder": there, "force": true }));
+        assert_eq!(e.code(), "server", "{name}: {e}");
+        let left: Vec<String> = std::fs::read_dir(&there).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        assert_eq!(left, [format!("{schema}.{c}.csv")], "{name}");
+        assert_eq!(std::fs::read_to_string(&kept).unwrap(), "keep\n", "{name}");
+    });
+}
+
+/// Several tables on `mysql80`: progress as tables done of tables in all, the table being written
+/// as the object; a cancel leaves no file, not even the first table's, finished before it.
+#[test]
+fn export_tables_progress_and_cancel() {
+    dbee_testkit::require_testdb!();
+    let t = mysql80();
+    let (_view_guard, view, key) = held_view(&t);
+    let a = unique("export_a");
+    let _a = scratch_table(&t, &a, "CREATE TABLE {t} (id INT PRIMARY KEY)");
+    q(&t, &format!("INSERT INTO scratch.{a} VALUES (1), (2)"));
+    let mut s = connected(&t);
+    let folder = Folder::new();
+    let hold = t.hold_lock(&key).unwrap();
+    let job = started(s.execute("schema.exportTables", json!({ "schema": "scratch", "tables": [a, view], "folder": folder.0 })));
+    // The first table's 2 rows, then the view's first 5,000.
+    let p = transfer_until(&mut s, "5,002 rows written", |t| t["rows"] == HELD_ROWS + 2);
+    assert_eq!((&p["from"], &p["itemsDone"], &p["itemsTotal"]), (&json!({ "schema": "scratch" }), &json!(1), &json!(2)), "{p}");
+    assert_eq!(p["object"], json!(format!("scratch.{view}")), "{p}");
+    assert_eq!(p["share"], json!(0.5), "{p}");
+    assert_eq!(run(&mut s, "export.cancel", json!({})), json!({ "job": job, "sent": true }));
+    assert_eq!(s.wait(job, T).unwrap_err().code(), "cancelled");
+    assert_eq!(folder.names(), Vec::<String>::new(), "no file, not even the finished table's");
+    drop(hold);
+    until_statement_gone(&t, &view);
+}
+
+/// Through the test sshd on `pgnew` and `mariadbnew`: a filtered tab and several tables.
+#[test]
+fn table_export_through_the_sshd_per_family() {
+    let db = dbee_testkit::require_testdb!();
+    for server in ["pgnew", "mariadbnew"] {
+        let server = db.server(server).unwrap();
+        let t = dbee_testkit::target(server);
+        let (_scratch, table) = tab_table(&t);
+        let home = dbee_testkit::temp_home(Some(&db.keys.plain), Some(&db.sshd.known_hosts_line));
+        let mut s = session_in(home);
+        let config = via_ssh_to(server, &config_for(&t), SshAuth::Key { path: None });
+        let id = save(&mut s, config, Some(db.password.clone()));
+        open(&mut s, json!({ "id": id }));
+        common::open_table(&mut s, "scratch", &table);
+        run(&mut s, "table.setFilters", json!({ "filters": [{ "column": "grp", "op": "eq", "value": "1" }] }));
+        let first = run(&mut s, "table.sort", json!({ "column": "name", "dir": "desc" }));
+        let (want, _) = tab_pages_as_csv(&mut s, first);
+        let folder = Folder::new();
+        let path = folder.0.join("tab.csv");
+        run(&mut s, "table.export", json!({ "path": path }));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), want, "{}", server.name);
+        let done =
+            run(&mut s, "schema.exportTables", json!({ "schema": "scratch", "tables": [table], "folder": folder.0.join("all"), "format": "jsonl" }));
+        assert_eq!(done["rows"], json!(1000), "{}", server.name);
+    }
+}
