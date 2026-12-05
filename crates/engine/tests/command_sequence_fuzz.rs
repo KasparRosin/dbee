@@ -241,7 +241,8 @@ const FAKE_HINTS: &[(&str, &[(&str, Hint)])] = &[(
     &[
         ("ms", Hint::Custom(|r, _| json!(r.below(200)))),
         ("rows", Hint::Count),
-        ("step", Hint::OneOf(&["committing", "swapping", "cleaning", "undoing"])),
+        ("step", Hint::Custom(fake_steps)),
+        ("warnings", Hint::Custom(|r, _| json!([r.pick(&["sequenceNotAdvanced", "foreignKeyDamagedBefore", "viewBrokenBefore", "nope"])]))),
         ("fail", Hint::Custom(fake_fail)),
         ("tools", Hint::OneOf(&["found", "missing", "sandboxed", "refused", "picked", "x"])),
         ("facts", Hint::OneOf(&["plain", "archive", "mismatch", "x"])),
@@ -254,7 +255,19 @@ const FAKE_HINTS: &[(&str, &[(&str, Hint)])] = &[];
 
 #[cfg(feature = "fakes")]
 fn fake_fail(r: &mut Rng, _: &Session) -> Json {
-    json!({ "code": r.pick(&["server", "toolFailed", "replaceRefused", "nope"]), "afterMs": r.below(50), "count": r.below(10) })
+    json!({
+        "code": r.pick(&["server", "toolFailed", "replaceRefused", "dumpRefused", "nope"]),
+        "afterMs": r.below(50),
+        "count": r.below(10),
+        "known": r.pick(&["roleMissing", "deadlock", "lockTimeout", "nope"]),
+    })
+}
+
+/// `step`: one, a list taken in order, or an odd one.
+#[cfg(feature = "fakes")]
+fn fake_steps(r: &mut Rng, _: &Session) -> Json {
+    const STEPS: &[&str] = &["committing", "swapping", "undoing", "cleaning", "nope"];
+    if r.below(2) == 0 { json!(r.pick(STEPS)) } else { Json::Array((0..r.below(5)).map(|_| json!(r.pick(STEPS))).collect()) }
 }
 
 /// Every command's param shapes.

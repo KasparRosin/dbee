@@ -27,12 +27,15 @@ use crate::wire::{MAX_PAYLOAD, Packets, Stream};
 /// The largest payload dbee reads before the login is done.
 const LOGIN_MAX_PAYLOAD: usize = 64 * 1024;
 
-/// The browse connection's mode: strict values, and backslashes as plain characters in strings.
+/// The browse and transfer connections' mode: strict values, and backslashes as plain characters in strings.
 /// Works when the server's mode is empty.
 const BROWSE_SQL_MODE: &str = "SET SESSION sql_mode = TRIM(BOTH ',' FROM CONCAT(@@SESSION.sql_mode, ',STRICT_ALL_TABLES,NO_BACKSLASH_ESCAPES'))";
 
 /// The browse connection commits each statement outside an apply, whatever the server's default.
 const BROWSE_AUTOCOMMIT: &str = "SET SESSION autocommit = 1";
+
+/// A transfer's connection commits only when the transfer does (arch §2.2, correctness I7).
+const TRANSFER_AUTOCOMMIT: &str = "SET SESSION autocommit = 0";
 
 /// Has the server report, in each OK packet, the database a statement made current.
 const TRACK_SCHEMA: &str = "SET SESSION session_track_schema = ON";
@@ -411,9 +414,16 @@ fn setup_row<const N: usize>(r: ResultSet, what: &str) -> Result<[Option<String>
 /// The session setup; returns what the server says about itself, and the connection id.
 async fn setup(session: &mut Session, read_only: bool, purpose: Purpose) -> Result<(ServerInfo, u64), DbError> {
     session.query("SET NAMES utf8mb4", QUERY_LIMITS).await?;
-    if purpose == Purpose::Browse {
+    // The browse and transfer connections are strict, with the literals `Dialect::value` writes;
+    // a query connection keeps the server's mode and autocommit, as the user's statements expect.
+    let autocommit = match purpose {
+        Purpose::Browse => Some(BROWSE_AUTOCOMMIT),
+        Purpose::Transfer => Some(TRANSFER_AUTOCOMMIT),
+        Purpose::Query => None,
+    };
+    if let Some(autocommit) = autocommit {
         session.query(BROWSE_SQL_MODE, QUERY_LIMITS).await?;
-        session.query(BROWSE_AUTOCOMMIT, QUERY_LIMITS).await?;
+        session.query(autocommit, QUERY_LIMITS).await?;
     }
     if read_only {
         session.query("SET SESSION TRANSACTION READ ONLY", QUERY_LIMITS).await?;

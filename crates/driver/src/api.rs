@@ -175,6 +175,10 @@ pub enum Purpose {
     Browse,
     /// A query tab's statements.
     Query,
+    /// An export's, an import's or a dump file's statements (arch §2.2). MySQL and MariaDB: the
+    /// browse connection's strict `sql_mode` with `NO_BACKSLASH_ESCAPES`, `autocommit = 0`, and no
+    /// schema tracking. Postgres and SQLite set it up as [`Purpose::Query`].
+    Transfer,
 }
 
 /// Where and how to connect. `password` is the database password (never stored in `config`);

@@ -14,9 +14,10 @@
 //! [`TransferError`], [`Warning`]), so a screen drawn from a fake draws the real command's shapes.
 //!
 //! A fake transfer is listed in `State::transfers` while it runs: its rows, bytes and items grow
-//! evenly over `ms`, then it takes its last step (`committing`, `swapping`) for `stepMs`, during
-//! which a cancel does nothing; a cancel before that shows STOPPING (with `undoing` where the real
-//! one undoes) for `stopMs` and ends `cancelled`. An export writes a small file at the end, and
+//! evenly over `ms`, then it takes its last steps (`step`, in order; by default `committing`, or
+//! `swapping` for a MySQL-family replace) for `stepMs` each. While committing a cancel does
+//! nothing; at any other time it shows STOPPING (with `undoing` where the real one undoes) for
+//! `stopMs` and ends `cancelled`. An export writes a small file at the end, and
 //! asks `needsConfirm` `overwriteFile(s)` before replacing one, as the real one will.
 
 use std::path::{Path, PathBuf};
@@ -29,10 +30,10 @@ use dbee_config::settings::ToolFamily;
 use dbee_core::TableRef;
 use serde_json::{Map, json};
 
-use super::{Progress, Step, Transfer, TransferError, TransferFrom, TransferKind, WARNING_CODES, Warning};
+use super::{Progress, Step, Transfer, TransferError, TransferFrom, TransferKind, Warning, WarningCode, Words};
 use crate::cmd::database::{
     DatabaseError, Dependent, DumpKind, DumpSource, FileFacts, ForeignKeyFails, InstallHint, Known, Leftover, MadeBy, ObjectCounts, Refusal,
-    Replaced, Repository, ToolChosen, ToolFailed, ToolFound, ToolNeed, ToolState, Versions,
+    Replaced, Repository, StatementRejected, ToolChosen, ToolFailed, ToolFound, ToolNeed, ToolState, Versions,
 };
 use crate::cmd::import::{
     CellProblem, DateOrder, Decimal, EncodingFound, FileColumn, FileFormat, Formats, ImportDraft, Mapping, NewColumn, NewTable, SameKey, Scan,
@@ -47,7 +48,7 @@ pub(crate) const SPECS: &[CommandSpec] = &[CommandSpec {
     label: "Fake Transfers (test)",
     menu: &[],
     shortcut: None,
-    params: "{ms? = 3000, rows? = 48210, total?: n | null, items?, object?, step?: \"committing\" | \"swapping\" | \"cleaning\" | null, stepMs? = 800, stopStep?: \"undoing\" | \"cleaning\" | null, stopMs? = 1000, fail?: {code, afterMs?, known?, object?, count?, serverCode?, why?}, warnings?: [code], preview?: \"table\" | \"newTable\" | \"notUtf8\" | \"problems\" | \"needsValue\" | ImportDraft, tools?: \"found\" | \"missing\" | \"sandboxed\" | \"refused\" | \"picked\", facts?: \"plain\" | \"archive\" | \"dataOnly\" | \"compressed\" | \"incomplete\" | \"mismatch\" | \"olderTarget\", dialogs?: {<dialog name>: {<data key>: value}}, leftover?: target}",
+    params: "{ms? = 3000, rows? = 48210, total?: n | null, items?, object?, step?: \"committing\" | \"swapping\" | \"undoing\" | \"cleaning\" | [step] | null, stepMs? = 800, stopStep?: \"undoing\" | \"cleaning\" | null, stopMs? = 1000, fail?: {code, afterMs?, known?, object?, count?, serverCode?, why?}, warnings?: [\"sequenceNotAdvanced\" | \"contentlessFullText\" | \"settingDropped\" | \"routineGrantsNotKept\" | \"foreignKeyDamagedBefore\" | \"viewBrokenBefore\"], preview?: \"table\" | \"newTable\" | \"notUtf8\" | \"problems\" | \"needsValue\" | ImportDraft, tools?: \"found\" | \"missing\" | \"sandboxed\" | \"refused\" | \"picked\", facts?: \"plain\" | \"archive\" | \"dataOnly\" | \"compressed\" | \"incomplete\" | \"mismatch\" | \"olderTarget\", dialogs?: {<dialog name>: {<data key>: value}}, leftover?: target}",
     enabled: cmd::always,
     run: arm,
     journal: false,
@@ -137,14 +138,14 @@ struct Settings {
     total: Option<Option<u64>>,
     items: Option<u64>,
     object: Option<String>,
-    /// `None`: the kind's own last step.
-    step: Option<Option<Step>>,
+    /// The steps taken after the work, in order; `None`: the kind's own.
+    step: Option<Vec<Step>>,
     step_ms: u64,
     /// `None`: the kind's own.
     stop_step: Option<Option<Step>>,
     stop_ms: u64,
     fail: Option<Fail>,
-    warnings: Vec<String>,
+    warnings: Vec<WarningCode>,
     preview: Preview,
     tools: String,
     facts: Option<String>,
@@ -216,6 +217,19 @@ fn opt_step(params: &Json, key: &str, choices: &[Step]) -> Result<Option<Option<
     }
 }
 
+/// `step`: a step, a list of them taken in order, or `null` for none; absent is `None`.
+fn opt_steps(params: &Json) -> Result<Option<Vec<Step>>, EngineError> {
+    let refused = || bad("`step` must be committing, swapping, undoing or cleaning, a list of them, or null");
+    let one = |v: &Json| v.as_str().and_then(Step::parse).ok_or_else(refused);
+    match params.get("step") {
+        None => Ok(None),
+        Some(Json::Null) => Ok(Some(Vec::new())),
+        Some(Json::Array(steps)) if steps.len() <= 8 => steps.iter().map(one).collect::<Result<Vec<_>, _>>().map(Some),
+        Some(Json::Array(_)) => Err(refused()),
+        Some(v) => Ok(Some(vec![one(v)?])),
+    }
+}
+
 fn one_of(params: &Json, key: &str, choices: &[&str]) -> Result<Option<String>, EngineError> {
     match p::opt_str(params, key)? {
         Some(v) if !choices.contains(&v) => Err(bad(format!("`{key}` must be one of {}", choices.join(", ")))),
@@ -273,9 +287,9 @@ fn settings_of(params: &Json) -> Result<Settings, EngineError> {
         None => Vec::new(),
         Some(codes) => codes
             .iter()
-            .map(|c| c.as_str().filter(|c| WARNING_CODES.contains(c)).map(str::to_owned))
+            .map(|c| c.as_str().and_then(WarningCode::parse))
             .collect::<Option<Vec<_>>>()
-            .ok_or_else(|| bad(format!("`warnings` holds codes: {}", WARNING_CODES.join(", "))))?,
+            .ok_or_else(|| bad(format!("`warnings` holds codes: {}", WarningCode::ALL.map(WarningCode::id).join(", "))))?,
     };
     let preview = match params.get("preview") {
         None | Some(Json::Null) => Preview::Named(None),
@@ -302,7 +316,7 @@ fn settings_of(params: &Json) -> Result<Settings, EngineError> {
         total,
         items,
         object: p::opt_str(params, "object")?.map(str::to_owned),
-        step: opt_step(params, "step", &[Step::Committing, Step::Swapping, Step::Cleaning])?,
+        step: opt_steps(params)?,
         step_ms: ms(params, "stepMs", d.step_ms)?,
         stop_step: opt_step(params, "stopStep", &[Step::Undoing, Step::Cleaning])?,
         stop_ms: ms(params, "stopMs", d.stop_ms)?,
@@ -376,7 +390,7 @@ fn run(s: &mut Session, id: &'static str, params: &Json) -> Result<Outcome, Engi
         && id != "database.setTool"
         && id != "import.preview"
     {
-        let ctx = Ctx::of(s, params)?;
+        let ctx = Ctx::of(s, id, params)?;
         return Err(failure(fail, &ctx).0);
     }
     match id {
@@ -400,7 +414,7 @@ fn run(s: &mut Session, id: &'static str, params: &Json) -> Result<Outcome, Engi
 /// then the armed `dialogs` values, each of which must be a key the real data has.
 fn dialog(s: &mut Session, done: Json) -> Result<Outcome, EngineError> {
     let st = settings(s);
-    let tool = active_family(s).map(|(family, major)| tool_state(&st.tools, family, &major));
+    let tool = active_family(s).map(|(family, major)| tool_state(&st.tools, family, &major, dump_tool(family)));
     let Some(UiRequest::Dialog { name, data }) = s.ui_requests.iter_mut().rev().find(|r| matches!(r, UiRequest::Dialog { .. })) else {
         return Ok(Outcome::Done(done));
     };
@@ -476,9 +490,11 @@ fn family_of(kind: DbKind) -> Option<ToolFamily> {
     }
 }
 
-/// What a failure names: the file, the connection's kind and database, a table.
+/// What a failure names: the command, the file, the connection's kind and database, a table.
 struct Ctx {
-    path: PathBuf,
+    id: &'static str,
+    /// The command's file or folder, as the real checks took it; `None` for a command without one.
+    path: Option<PathBuf>,
     kind: DbKind,
     version: String,
     database: String,
@@ -486,10 +502,16 @@ struct Ctx {
 }
 
 impl Ctx {
-    fn of(s: &Session, params: &Json) -> Result<Ctx, EngineError> {
+    fn of(s: &Session, id: &'static str, params: &Json) -> Result<Ctx, EngineError> {
         let c = s.state.connection(Which::Active);
-        let path = ["path", "folder"].iter().find_map(|k| p::opt_path(params, k).ok().flatten()).unwrap_or_else(|| PathBuf::from("/tmp/in.csv"));
+        // Checked as the real command checks it (an isolated run's folders included): a fake never
+        // makes up a path the real checks did not give.
+        let path = match cmd::transfer_path(s, params, "path")? {
+            Some(path) => Some(path),
+            None => cmd::transfer_path(s, params, "folder")?,
+        };
         Ok(Ctx {
+            id,
             path,
             kind: c.map_or(DbKind::Postgres, |c| c.config.kind),
             version: c.map_or_else(String::new, |c| c.info.version.clone()),
@@ -521,21 +543,24 @@ fn dump_tool(family: ToolFamily) -> &'static str {
     }
 }
 
-/// A [`ToolState`] as `database.findTools` would find it, for case `case` of [`TOOLS`].
-fn tool_state(case: &str, family: ToolFamily, server: &str) -> ToolState {
-    let tool = dump_tool(family);
+/// The tool an archive's import needs.
+const RESTORE: &str = "pg_restore";
+
+/// A [`ToolState`] for `tool` as `database.findTools` would find it, for case `case` of [`TOOLS`].
+fn tool_state(case: &str, family: ToolFamily, server: &str, tool: &str) -> ToolState {
     let at_least = needed(family, server);
+    let other_family = |name: &str| Some(Words::new("otherFamily", format!("{name}'s, not the server's")));
     let (fitting, other) = match family {
         ToolFamily::Postgres => {
             let older = at_least.parse::<u32>().map_or(13, |m| m.saturating_sub(1).max(9));
             (
-                ToolFound { tool: tool.into(), version: "18.1".into(), path: "/usr/lib/postgresql/18/bin/pg_dump".into(), fits: true, why: None },
+                ToolFound { tool: tool.into(), version: "18.1".into(), path: format!("/usr/lib/postgresql/18/bin/{tool}"), fits: true, why: None },
                 ToolFound {
                     tool: tool.into(),
                     version: format!("{older}.22"),
-                    path: format!("/usr/lib/postgresql/{older}/bin/pg_dump"),
+                    path: format!("/usr/lib/postgresql/{older}/bin/{tool}"),
                     fits: false,
-                    why: Some(format!("older than {at_least}")),
+                    why: Some(Words::new("tooOld", format!("older than {at_least}"))),
                 },
             )
         }
@@ -546,7 +571,7 @@ fn tool_state(case: &str, family: ToolFamily, server: &str) -> ToolState {
                 version: "11.8.3".into(),
                 path: "/usr/bin/mariadb-dump".into(),
                 fits: false,
-                why: Some("MariaDB's, not MySQL's".into()),
+                why: other_family("MariaDB"),
             },
         ),
         ToolFamily::Mariadb => (
@@ -556,7 +581,7 @@ fn tool_state(case: &str, family: ToolFamily, server: &str) -> ToolState {
                 version: "8.4.6".into(),
                 path: "/usr/bin/mysqldump".into(),
                 fits: false,
-                why: Some("MySQL's, not MariaDB's".into()),
+                why: other_family("MySQL"),
             },
         ),
     };
@@ -598,8 +623,8 @@ fn tool_state(case: &str, family: ToolFamily, server: &str) -> ToolState {
             sandboxed: true,
             refusal: Some(Refusal {
                 code: "sandboxed".into(),
-                why: "This build of dbee runs in a sandbox, where it cannot run the database tools.".into(),
-                what_to_do: "Use the .deb, .rpm or AppImage build to export or import whole databases.".into(),
+                why: Words::new("sandboxed", "This build of dbee runs in a sandbox, where it cannot run the database tools."),
+                what_to_do: Words::new("useAnotherBuild", "Use the .deb, .rpm or AppImage build to export or import whole databases."),
             }),
             ..base
         },
@@ -608,8 +633,11 @@ fn tool_state(case: &str, family: ToolFamily, server: &str) -> ToolState {
             found: vec![fitting, other],
             refusal: Some(Refusal {
                 code: "verifyFullWithoutCa".into(),
-                why: format!("The connection checks the server's name against its certificate, which {tool} cannot do without a CA file."),
-                what_to_do: "Set a CA file in the connection's TLS settings.".into(),
+                why: Words::new(
+                    "verifyFullWithoutCa",
+                    format!("The connection checks the server's name against its certificate, which {tool} cannot do without a CA file."),
+                ),
+                what_to_do: Words::new("setCaFile", "Set a CA file in the connection's TLS settings."),
             }),
             ..base
         },
@@ -636,8 +664,9 @@ fn made_by(kind: DbKind) -> MadeBy {
     MadeBy { tool: tool.into(), version: Some(version.into()) }
 }
 
-/// `database.inspectFile`'s facts for case `case` of [`FACTS`], on a connection of `kind`.
-fn file_facts(case: &str, kind: DbKind, database: &str) -> FileFacts {
+/// `database.inspectFile`'s facts for case `case` of [`FACTS`], on a connection of `kind`; an
+/// archive that fits carries `restore`, the `pg_restore` its import needs.
+fn file_facts(case: &str, kind: DbKind, database: &str, restore: Option<ToolState>) -> FileFacts {
     let product = |kind: DbKind| match kind {
         DbKind::Postgres => "PostgreSQL",
         DbKind::MySql => "MySQL",
@@ -671,8 +700,10 @@ fn file_facts(case: &str, kind: DbKind, database: &str) -> FileFacts {
             tables: Some(tables.to_vec()),
             objects: Some(ObjectCounts { tables: 4, views: 2, routines: 3, triggers: 1, events: 0 }),
             fits: kind == DbKind::Postgres,
-            why: (kind != DbKind::Postgres).then(|| format!("This file is a PostgreSQL archive; this connection is {}.", product(kind))),
-            what_to_do: (kind != DbKind::Postgres).then(|| "Import it into a PostgreSQL connection.".into()),
+            why: (kind != DbKind::Postgres)
+                .then(|| Words::new("otherEngine", format!("This file is a PostgreSQL archive; this connection is {}.", product(kind)))),
+            what_to_do: (kind != DbKind::Postgres).then(|| Words::new("useOtherConnection", "Import it into a PostgreSQL connection.")),
+            tool: restore.clone().filter(|_| kind == DbKind::Postgres),
             ..plain.clone()
         }
     };
@@ -689,8 +720,8 @@ fn file_facts(case: &str, kind: DbKind, database: &str) -> FileFacts {
                 source: Some(DumpSource { engine: product(other).into(), version: made_by(other).version, database: Some(database.into()) }),
                 made_by: Some(made_by(other)),
                 fits: false,
-                why: Some(format!("This file is a {} dump; this connection is {}.", product(other), product(kind))),
-                what_to_do: Some(format!("Import it into a {} connection.", product(other))),
+                why: Some(Words::new("otherEngine", format!("This file is a {} dump; this connection is {}.", product(other), product(kind)))),
+                what_to_do: Some(Words::new("useOtherConnection", format!("Import it into a {} connection.", product(other)))),
                 ..plain
             }
         }
@@ -718,11 +749,51 @@ fn facts_case(st: &Settings, path: &Path) -> String {
 /// The error `fail` makes, and what `lastTransfer` adds for it (a tool's command and output).
 fn failure(fail: &Fail, ctx: &Ctx) -> (EngineError, Option<(String, String)>) {
     let family = family_of(ctx.kind).unwrap_or(ToolFamily::Postgres);
-    let tools = |case: &str| tool_state(case, family, if ctx.version.is_empty() { "18.1" } else { &ctx.version });
-    let path = ctx.path.clone();
+    let tools = |case: &str| tool_state(case, family, if ctx.version.is_empty() { "18.1" } else { &ctx.version }, dump_tool(family));
+    // A command without a file names none (an empty path).
+    let path = ctx.path.clone().unwrap_or_default();
     let transfer = |e: TransferError, message: String| (e.into_error(message), None);
     let database = |e: DatabaseError, message: String| (e.into_error(message), None);
     match fail.code {
+        "server" if ctx.id == "database.import" => {
+            // A statement of the file the server rejected (dbee's executor): where, and the cause
+            // as classified from the server's code.
+            let known = fail.known.unwrap_or(Some(Known::RoleMissing));
+            let (server_code, object, message, statement) = match known {
+                Some(Known::LockTimeout) => (
+                    "55P03",
+                    Some("public.orders"),
+                    "canceling statement due to lock timeout",
+                    "ALTER TABLE ONLY public.orders ADD CONSTRAINT orders_pkey PRIMARY KEY (id)",
+                ),
+                Some(Known::Deadlock) => (
+                    "40P01",
+                    Some("public.orders"),
+                    "deadlock detected",
+                    "ALTER TABLE ONLY public.orders ADD CONSTRAINT orders_pkey PRIMARY KEY (id)",
+                ),
+                Some(Known::OlderTarget) => (
+                    "42704",
+                    Some("transaction_timeout"),
+                    "unrecognized configuration parameter \"transaction_timeout\"",
+                    "SET transaction_timeout = 0",
+                ),
+                _ => ("42704", Some("app_owner"), "role \"app_owner\" does not exist", "ALTER TABLE public.orders OWNER TO app_owner"),
+            };
+            let object = fail.object.clone().unwrap_or_else(|| object.filter(|_| known.is_some()).map(str::to_owned));
+            let rejected = StatementRejected {
+                line: 4120,
+                statement: statement.into(),
+                server_code: fail.server_code.clone().unwrap_or_else(|| server_code.into()),
+                message: message.into(),
+                detail: Some("Raised for the statement at line 4120 of the file.".into()),
+                hint: Some("Change or remove that statement in the file, then import it again.".into()),
+                known,
+                object,
+            };
+            let first = format!("Line 4120: the server refused the statement: {message}.");
+            database(DatabaseError::Server(rejected), first)
+        }
         "server" => {
             let server_code = fail.server_code.clone().unwrap_or_else(|| "23502".into());
             transfer(
@@ -775,7 +846,7 @@ fn failure(fail: &Fail, ctx: &Ctx) -> (EngineError, Option<(String, String)>) {
         }
         "toolRefused" => {
             let refusal = tools("refused").refusal.unwrap_or_default();
-            let message = refusal.why.clone();
+            let message = refusal.why.message.clone();
             database(DatabaseError::ToolRefused(refusal), message)
         }
         "toolFailed" => {
@@ -806,7 +877,7 @@ fn failure(fail: &Fail, ctx: &Ctx) -> (EngineError, Option<(String, String)>) {
             let message = first_line.clone();
             (
                 DatabaseError::ToolFailed(ToolFailed { tool: tool.into(), exit: Some(1), first_line, known, object, versions }).into_error(message),
-                Some((format!("{tool} --verbose --exit-on-error --dbname {} {}", ctx.database, ctx.path.display()), output)),
+                Some((format!("{tool} --verbose --exit-on-error --dbname {} {}", ctx.database, path.display()), output)),
             )
         }
         "dumpMismatch" => {
@@ -818,11 +889,11 @@ fn failure(fail: &Fail, ctx: &Ctx) -> (EngineError, Option<(String, String)>) {
         }
         "dumpRefused" => database(
             DatabaseError::DumpRefused {
-                why: "The file changes the server's settings (ALTER SYSTEM), which an import never does.".into(),
+                why: Words::new("changesServer", "The file changes the server's settings (ALTER SYSTEM), which an import never does."),
                 object: Some("work_mem".into()),
                 statement: Some("ALTER SYSTEM SET work_mem = '64MB'".into()),
                 line: Some(12),
-                what_to_do: "Remove that statement from the file and import it again.".into(),
+                what_to_do: Words::new("removeStatement", "Remove that statement from the file and import it again."),
             },
             "Line 12: the file changes the server's settings; nothing was imported.".into(),
         ),
@@ -841,7 +912,10 @@ fn failure(fail: &Fail, ctx: &Ctx) -> (EngineError, Option<(String, String)>) {
                 })
                 .collect();
             database(
-                DatabaseError::ReplaceRefused { objects, what_to_do: "Drop them or put them in the file, then replace again.".into() },
+                DatabaseError::ReplaceRefused {
+                    objects,
+                    what_to_do: Words::new("dropOrInclude", "Drop them or put them in the file, then replace again."),
+                },
                 format!("{} object(s) outside the file depend on what it replaces; nothing was changed.", fail.count),
             )
         }
@@ -874,7 +948,8 @@ struct Plan {
     objects: Vec<String>,
     /// The step it is in while it works (`undoing` for an undo).
     during: Option<Step>,
-    last: Option<Step>,
+    /// The steps after the work, in order.
+    last: Vec<Step>,
     on_stop: Option<Step>,
     /// The files an export writes, at the end.
     writes: Vec<(PathBuf, String)>,
@@ -901,7 +976,7 @@ fn start(s: &mut Session, id: &'static str, st: Settings, plan: Plan) -> Result<
     let fail_at = fail.as_ref().map(|f| f.after_ms.unwrap_or(st.ms / 2));
     let (work, rows, step_ms, stop_ms) = (st.ms, st.rows, st.step_ms, st.stop_ms);
     let object = st.object.clone();
-    let warnings: Vec<Warning> = st.warnings.iter().map(|c| warning(c)).collect();
+    let warnings: Vec<Warning> = st.warnings.iter().map(|c| warning(*c)).collect();
     let began = Instant::now();
     let job = s.spawn_stoppable_job(id, Arc::clone(&stop), async move {
         let p = job_progress;
@@ -943,10 +1018,21 @@ fn start(s: &mut Session, id: &'static str, st: Settings, plan: Plan) -> Result<
             if let Some(n) = items {
                 p.items_done.store(n, Ordering::Relaxed);
             }
-            if last.is_some() {
-                // The last step: a cancel now does nothing (`cancellable: false`).
-                p.set_step(last);
-                tokio::time::sleep(Duration::from_millis(step_ms)).await;
+            for step in last {
+                p.set_step(Some(step));
+                if step == Step::Committing {
+                    // A cancel now does nothing (`cancellable: false`).
+                    tokio::time::sleep(Duration::from_millis(step_ms)).await;
+                    continue;
+                }
+                tokio::select! {
+                    () = job_stop.stopped() => {
+                        p.set_step(on_stop);
+                        tokio::time::sleep(Duration::from_millis(stop_ms)).await;
+                        break 'run Ended::Cancelled;
+                    }
+                    () = tokio::time::sleep(Duration::from_millis(step_ms)) => {}
+                }
             }
             Ended::Done
         };
@@ -1008,16 +1094,22 @@ fn start(s: &mut Session, id: &'static str, st: Settings, plan: Plan) -> Result<
     Ok(Outcome::Started(job))
 }
 
-/// Writes each file beside itself first (`.part`), then renames it: the bytes written.
+/// Writes each file through a [`PartFile`]: the bytes written. The real
+/// checks asked about a file already there, so it is replaced.
 fn write_all(writes: &[(PathBuf, String)]) -> Result<u64, EngineError> {
+    use std::io::Write as _;
+
+    use dbee_driver::{PartError, PartFile};
     let mut bytes = 0u64;
     for (path, text) in writes {
-        let mut part = path.clone().into_os_string();
-        part.push(".part");
-        let part = PathBuf::from(part);
-        std::fs::write(&part, text).and_then(|()| std::fs::rename(&part, path)).map_err(|e| {
-            TransferError::File { path: path.clone(), os: e.to_string() }.into_error(format!("{} cannot be written: {e}", path.display()))
-        })?;
+        let failed = |os: String| {
+            let message = format!("{} cannot be written: {os}", path.display());
+            TransferError::File { path: path.clone(), os }.into_error(message)
+        };
+        let refused = |e: PartError| failed(if let PartError::Io { os, .. } = e { os } else { e.to_string() });
+        let mut part = PartFile::create(path, true, None).map_err(refused)?;
+        part.write_all(text.as_bytes()).map_err(|e| failed(e.to_string()))?;
+        part.finish().map_err(refused)?;
         bytes = bytes.saturating_add(u64::try_from(text.len()).unwrap_or(u64::MAX));
     }
     Ok(bytes)
@@ -1039,16 +1131,23 @@ fn quick(s: &mut Session, id: &'static str, result: Result<Json, EngineError>, t
     }))
 }
 
-fn warning(code: &str) -> Warning {
+fn warning(code: WarningCode) -> Warning {
     let (object, message) = match code {
-        "sequenceNotAdvanced" => {
+        WarningCode::SequenceNotAdvanced => {
             ("public.prices_id_seq", "The sequence public.prices_id_seq was not moved past the imported ids: this user may not change it.")
         }
-        "contentlessFullText" => ("notes_fts", "notes_fts is a contentless full-text table: its text is not in the file."),
-        "settingDropped" => ("transaction_timeout", "SET transaction_timeout was left out: this server does not know it."),
-        _ => ("app_db.refresh_totals", "The grants on app_db.refresh_totals were not kept: grant them again."),
+        WarningCode::ContentlessFullText => ("notes_fts", "notes_fts is a contentless full-text table: its text is not in the file."),
+        WarningCode::SettingDropped => ("transaction_timeout", "SET transaction_timeout was left out: this server does not know it."),
+        WarningCode::RoutineGrantsNotKept => ("app_db.refresh_totals", "The grants on app_db.refresh_totals were not kept: grant them again."),
+        WarningCode::ForeignKeyDamagedBefore => (
+            "billing.invoices_order_id_fkey",
+            "billing.invoices_order_id_fkey already had rows that reference nothing before the import; it was added again without checking them.",
+        ),
+        WarningCode::ViewBrokenBefore => {
+            ("reporting.orders_summary", "reporting.orders_summary already failed before the import; it was left as it was.")
+        }
     };
-    Warning { code: code.into(), object: Some(object.into()), message: message.into() }
+    Warning { code, object: Some(object.into()), message: message.into() }
 }
 
 /// `needsConfirm` before replacing files that are there, unless `force`: `overwriteFiles` for a
@@ -1122,12 +1221,12 @@ fn export_one(s: &mut Session, id: &'static str, params: &Json, st: Settings) ->
         bytes_out: st.rows.saturating_mul(24),
         objects: Vec::new(),
         during: None,
-        last: st.step.unwrap_or(None),
+        last: st.step.clone().unwrap_or_default(),
         on_stop: st.stop_step.unwrap_or(None),
         writes: vec![(path.clone(), text)],
         result: json!({ "path": path, "rows": st.rows, "bytes": null, "scope": scope }),
         then: None,
-        ctx: Ctx::of(s, params)?,
+        ctx: Ctx::of(s, id, params)?,
     };
     start(s, id, st, plan)
 }
@@ -1138,7 +1237,7 @@ fn export_tables(s: &mut Session, params: &Json, st: Settings) -> Result<Outcome
     let folder = cmd::needed_path(s, params, "folder")?;
     let format = p::opt_str(params, "format")?.unwrap_or("csv").to_owned();
     let tables: Vec<String> = p::opt_array(params, "tables")?.unwrap_or_default().iter().filter_map(|t| t.as_str().map(str::to_owned)).collect();
-    let paths: Vec<PathBuf> = tables.iter().map(|t| folder.join(format!("{schema}.{t}.{format}"))).collect();
+    let paths = tables.iter().map(|t| cmd::export::table_file(&folder, &schema, t, &format)).collect::<Result<Vec<PathBuf>, _>>()?;
     overwrite(params, &paths, true)?;
     let n = u64::try_from(tables.len()).unwrap_or(u64::MAX).max(1);
     let files: Vec<Json> = tables.iter().zip(&paths).map(|(t, p)| json!({ "table": t, "path": p, "rows": st.rows / n })).collect();
@@ -1153,12 +1252,12 @@ fn export_tables(s: &mut Session, params: &Json, st: Settings) -> Result<Outcome
         bytes_out: st.rows.saturating_mul(24),
         objects: tables.iter().map(|t| format!("{schema}.{t}")).collect(),
         during: None,
-        last: st.step.unwrap_or(None),
+        last: st.step.clone().unwrap_or_default(),
         on_stop: st.stop_step.unwrap_or(None),
         writes: paths.iter().map(|p| (p.clone(), sample(&format))).collect(),
         result: json!({ "folder": folder, "files": files, "rows": st.rows, "bytes": null }),
         then: None,
-        ctx: Ctx::of(s, params)?,
+        ctx: Ctx::of(s, "schema.exportTables", params)?,
     };
     start(s, "schema.exportTables", st, plan)
 }
@@ -1198,12 +1297,12 @@ fn import_table(s: &mut Session, id: &'static str, params: &Json, st: Settings) 
         bytes_out: 0,
         objects: Vec::new(),
         during: None,
-        last: st.step.unwrap_or(Some(Step::Committing)),
+        last: st.step.clone().unwrap_or_else(|| vec![Step::Committing]),
         on_stop: st.stop_step.unwrap_or(None),
         writes: Vec::new(),
         result,
         then: None,
-        ctx: Ctx::of(s, params)?,
+        ctx: Ctx::of(s, id, params)?,
     };
     start(s, id, st, plan)
 }
@@ -1223,7 +1322,7 @@ fn preview(s: &mut Session, params: &Json, st: Settings) -> Result<Outcome, Engi
         draft.bytes = bytes;
     }
     let result = match st.fail.as_ref().filter(|f| ["badFile", "file", "noColumns", "badMapping"].contains(&f.code)) {
-        Some(f) => Err(failure(f, &Ctx::of(s, params)?).0),
+        Some(f) => Err(failure(f, &Ctx::of(s, "import.preview", params)?).0),
         None => serde_json::to_value(&draft).map_err(|e| EngineError::Internal { id: "import.preview".into(), msg: e.to_string() }),
     };
     Ok(quick(s, "import.preview", result, None))
@@ -1319,12 +1418,13 @@ fn canned_draft(name: &str, s: &Session) -> ImportDraft {
     draft
 }
 
-/// The active connection's tool state: `toolRefused` or `toolMissing` when a run cannot go.
-fn tool_check(s: &Session, st: &Settings) -> Result<Option<ToolState>, EngineError> {
+/// The active connection's state of the tool a run needs (`None`: its family's dump tool):
+/// `toolRefused` or `toolMissing` when a run cannot go.
+fn tool_check(s: &Session, st: &Settings, tool: Option<&str>) -> Result<Option<ToolState>, EngineError> {
     let Some((family, version)) = active_family(s) else { return Ok(None) };
-    let state = tool_state(&st.tools, family, &version);
+    let state = tool_state(&st.tools, family, &version, tool.unwrap_or(dump_tool(family)));
     if let Some(refusal) = state.refusal.clone() {
-        let message = refusal.why.clone();
+        let message = refusal.why.message.clone();
         return Err(DatabaseError::ToolRefused(refusal).into_error(message));
     }
     if state.chosen.is_none() {
@@ -1346,8 +1446,8 @@ fn database_export(s: &mut Session, params: &Json, st: Settings) -> Result<Outco
     let connection = cmd::needed_connection(s, params)?;
     let path = cmd::needed_path(s, params, "path")?;
     overwrite(params, std::slice::from_ref(&path), false)?;
-    let tool = tool_check(s, &st)?;
-    let ctx = Ctx::of(s, params)?;
+    let tool = tool_check(s, &st, None)?;
+    let ctx = Ctx::of(s, "database.export", params)?;
     let names = table_names(s);
     let items = st.items.unwrap_or_else(|| u64::try_from(names.len()).unwrap_or(1).max(1));
     let database = (ctx.kind != DbKind::Sqlite).then(|| ctx.database.clone());
@@ -1363,7 +1463,7 @@ fn database_export(s: &mut Session, params: &Json, st: Settings) -> Result<Outco
         bytes_out: st.rows.saturating_mul(24),
         objects: names,
         during: None,
-        last: st.step.unwrap_or(None),
+        last: st.step.clone().unwrap_or_default(),
         on_stop: st.stop_step.unwrap_or(Some(Step::Cleaning)),
         writes: vec![(path.clone(), text)],
         result: json!({ "path": path, "tables": items, "bytes": null, "tool": tool.and_then(|t| t.chosen) }),
@@ -1377,9 +1477,9 @@ fn database_import(s: &mut Session, params: &Json, st: Settings) -> Result<Outco
     let connection = cmd::needed_connection(s, params)?;
     let path = cmd::needed_path(s, params, "path")?;
     let replace = p::opt_str(params, "into")? == Some("replace");
-    let ctx = Ctx::of(s, params)?;
+    let ctx = Ctx::of(s, "database.import", params)?;
     let tool = match ctx.kind {
-        DbKind::Postgres if facts_case(&st, &path) == "archive" => tool_check(s, &st)?.and_then(|t| t.chosen),
+        DbKind::Postgres if facts_case(&st, &path) == "archive" => tool_check(s, &st, Some(RESTORE))?.and_then(|t| t.chosen),
         _ => None,
     };
     let mysql = matches!(ctx.kind, DbKind::MySql | DbKind::MariaDb);
@@ -1414,7 +1514,7 @@ fn database_import(s: &mut Session, params: &Json, st: Settings) -> Result<Outco
         bytes_out: 0,
         objects: statements.map(String::from).to_vec(),
         during: None,
-        last: st.step.unwrap_or(Some(if mysql && replace { Step::Swapping } else { Step::Committing })),
+        last: st.step.clone().unwrap_or_else(|| vec![if mysql && replace { Step::Swapping } else { Step::Committing }]),
         on_stop: st.stop_step.unwrap_or((mysql && replace).then_some(Step::Undoing)),
         writes: Vec::new(),
         result,
@@ -1426,8 +1526,9 @@ fn database_import(s: &mut Session, params: &Json, st: Settings) -> Result<Outco
 
 fn inspect_file(s: &mut Session, params: &Json, st: Settings) -> Result<Outcome, EngineError> {
     let path = cmd::needed_path(s, params, "path")?;
-    let ctx = Ctx::of(s, params)?;
-    let facts = file_facts(&facts_case(&st, &path), ctx.kind, &ctx.database);
+    let ctx = Ctx::of(s, "database.inspectFile", params)?;
+    let restore = active_family(s).filter(|(f, _)| *f == ToolFamily::Postgres).map(|(f, version)| tool_state(&st.tools, f, &version, RESTORE));
+    let facts = file_facts(&facts_case(&st, &path), ctx.kind, &ctx.database, restore);
     let result = serde_json::to_value(&facts).map_err(|e| EngineError::Internal { id: "database.inspectFile".into(), msg: e.to_string() });
     Ok(quick(s, "database.inspectFile", result, None))
 }
@@ -1438,7 +1539,7 @@ fn find_tools(s: &mut Session, params: &Json, st: Settings) -> Result<Outcome, E
         // SQLite needs no tool.
         return Ok(quick(s, "database.findTools", Ok(Json::Null), None));
     };
-    let state = tool_state(&st.tools, family, &version);
+    let state = tool_state(&st.tools, family, &version, dump_tool(family));
     let result = serde_json::to_value(&state).map_err(|e| EngineError::Internal { id: "database.findTools".into(), msg: e.to_string() });
     let keep: Box<dyn FnOnce(&mut Session) + Send> = Box::new(move |s: &mut Session| {
         s.state.tools.retain(|(c, _)| *c != id);
@@ -1476,12 +1577,12 @@ fn undo(s: &mut Session, params: &Json, st: Settings) -> Result<Outcome, EngineE
         bytes_out: 0,
         objects: ["renaming tables back", "dropping dbee_old_app_db"].map(String::from).to_vec(),
         during: Some(Step::Undoing),
-        last: st.step.unwrap_or(None),
+        last: st.step.clone().unwrap_or_default(),
         on_stop: Some(Step::Undoing),
         writes: Vec::new(),
         result: json!({ "journal": params["journal"], "target": target, "undone": true }),
         then: Some(then),
-        ctx: Ctx::of(s, params)?,
+        ctx: Ctx::of(s, "database.undoInterrupted", params)?,
     };
     start(s, "database.undoInterrupted", st, plan)
 }

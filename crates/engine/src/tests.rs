@@ -1166,12 +1166,13 @@ fn inspect_shapes_match_arch_r2() {
         DatabaseError, Dependent, DumpKind, DumpSource, FileFacts, ForeignKeyFails, Known, MadeBy, ObjectCounts, Refusal, Replaced, ToolFailed,
         ToolState, Versions,
     };
+    use crate::transfers::Words;
     let refusal = Refusal {
-        code: "psqlWithoutRestrict".into(),
-        why: "`psql` 16.4 can't run an import safely here.".into(),
-        what_to_do: "Install PostgreSQL tools 16.10, 17.6, 18 or newer.".into(),
+        code: "sandboxed".into(),
+        why: Words::new("sandboxed", "This build runs in a sandbox."),
+        what_to_do: Words::new("useAnotherBuild", "Use the .deb, .rpm or AppImage build."),
     };
-    let refusal_json = json!({ "code": "psqlWithoutRestrict", "why": refusal.why, "whatToDo": refusal.what_to_do });
+    let refusal_json = json!({ "code": "sandboxed", "why": refusal.why, "whatToDo": refusal.what_to_do });
     // ToolState: every key of arch §3.2, `refusal` null when nothing is known to refuse.
     let none = serde_json::to_value(ToolState::default()).unwrap();
     let mut keys: Vec<&str> = none.as_object().unwrap().keys().map(String::as_str).collect();
@@ -1217,14 +1218,15 @@ fn inspect_shapes_match_arch_r2() {
         ),
         (
             DatabaseError::DumpRefused {
-                why: "a statement no dump tool writes".into(),
+                why: Words::new("notADumpStatement", "a statement no dump tool writes"),
                 object: None,
                 statement: Some("ALTER SYSTEM".into()),
                 line: Some(4120),
-                what_to_do: "Use a file a dump tool made.".into(),
+                what_to_do: Words::new("useADump", "Use a file a dump tool made."),
             },
             "dumpRefused",
-            json!({ "why": "a statement no dump tool writes", "statement": "ALTER SYSTEM", "line": 4120, "whatToDo": "Use a file a dump tool made." }),
+            json!({ "why": { "code": "notADumpStatement", "message": "a statement no dump tool writes" }, "statement": "ALTER SYSTEM", "line": 4120,
+                    "whatToDo": { "code": "useADump", "message": "Use a file a dump tool made." } }),
         ),
         (DatabaseError::DumpIncomplete { made_by: made_by.clone() }, "dumpIncomplete", json!({ "madeBy": { "tool": "pg_dump", "version": "18.7" } })),
         (
@@ -1235,11 +1237,11 @@ fn inspect_shapes_match_arch_r2() {
                     name: "daily".into(),
                     depends_on: "shop.orders".into(),
                 }],
-                what_to_do: "Export them with the tables, or drop them first.".into(),
+                what_to_do: Words::new("dropFirst", "Export them with the tables, or drop them first."),
             },
             "replaceRefused",
             json!({ "objects": [{ "kind": "view", "schema": "reports", "name": "daily", "dependsOn": "shop.orders" }],
-                    "whatToDo": "Export them with the tables, or drop them first." }),
+                    "whatToDo": { "code": "dropFirst", "message": "Export them with the tables, or drop them first." } }),
         ),
         (
             DatabaseError::ForeignKeyFails(ForeignKeyFails {
@@ -1294,6 +1296,7 @@ fn inspect_shapes_match_arch_r2() {
         fits: true,
         why: None,
         what_to_do: None,
+        tool: None,
         older_target: Some(versions),
     };
     assert_eq!(
@@ -1305,7 +1308,7 @@ fn inspect_shapes_match_arch_r2() {
             "complete": null, "hasDrops": true, "hasOwners": true, "dataOnly": false,
             "tables": [{ "schema": "shop", "table": "orders" }],
             "objects": { "tables": 48, "views": 3, "routines": 0, "triggers": 0, "events": 0 },
-            "fits": true, "why": null, "whatToDo": null,
+            "fits": true, "why": null, "whatToDo": null, "tool": null,
             "olderTarget": { "file": "PostgreSQL 18", "server": "PostgreSQL 14" },
         })
     );
@@ -1398,4 +1401,160 @@ fn close_with_end_still_asks_transfer_running() {
         assert_eq!((s.state.connections.len(), s.state.transfers.len()), (1, 1), "{end}: nothing closed or stopped");
         assert!(!s.state.transfers[0].stop.is_set());
     }
+}
+
+/// Revision 3's shapes (arch §3.2–§3.4, §9.1): words as `{code, message}` (`why`, `whatToDo`, each
+/// `differs` item, each warning), `inspectFile.tool`, a running transfer's `step`, the results'
+/// `warnings` with the old-damage codes, and a statement the server rejected during a database
+/// import.
+#[test]
+fn inspect_shapes_match_arch_r3() {
+    use crate::cmd::database::{DatabaseError, FileFacts, Known, Refusal, StatementRejected, ToolFound, ToolState};
+    use crate::transfers::{Step, TransferKind, Warning, WarningCode, Words};
+    let words = |code: &str, message: &str| json!({ "code": code, "message": message });
+
+    // A refusal: its own code, then `why` and `whatToDo` as words.
+    let refusal = Refusal {
+        code: "verifyFullWithoutCa".into(),
+        why: Words::new("verifyFullWithoutCa", "pg_dump cannot check the server's name without a CA file."),
+        what_to_do: Words::new("setCaFile", "Set a CA file in the connection's TLS settings."),
+    };
+    let refusal_json = json!({
+        "code": "verifyFullWithoutCa",
+        "why": words("verifyFullWithoutCa", "pg_dump cannot check the server's name without a CA file."),
+        "whatToDo": words("setCaFile", "Set a CA file in the connection's TLS settings."),
+    });
+    assert_eq!(serde_json::to_value(&refusal).unwrap(), refusal_json);
+    let e = DatabaseError::ToolRefused(refusal.clone()).into_error("x");
+    assert_eq!((e.code(), e.data()), ("toolRefused", refusal_json.clone()));
+    // A found tool that does not fit says why in words too.
+    let found = ToolFound {
+        tool: "pg_dump".into(),
+        version: "16.4".into(),
+        path: "/usr/bin/pg_dump".into(),
+        fits: false,
+        why: Some(Words::new("tooOld", "older than 18")),
+    };
+    assert_eq!(serde_json::to_value(&found).unwrap()["why"], words("tooOld", "older than 18"));
+
+    // `database.inspectFile`: `why` and `whatToDo` words or null, and `tool` null unless a tool is
+    // needed (a Postgres archive: `pg_restore`).
+    let plain = serde_json::to_value(FileFacts::default()).unwrap();
+    assert_eq!((&plain["why"], &plain["whatToDo"], &plain["tool"]), (&Json::Null, &Json::Null, &Json::Null));
+    assert!(plain.as_object().unwrap().contains_key("tool"), "`tool` is always there: {plain}");
+    let tool = ToolState { family: "postgres".into(), refusal: Some(refusal.clone()), ..Default::default() };
+    let archive = FileFacts {
+        fits: false,
+        why: Some(Words::new("otherEngine", "This file is a PostgreSQL archive; this connection is MySQL.")),
+        what_to_do: Some(Words::new("useOtherEngine", "Import it into a PostgreSQL connection.")),
+        tool: Some(tool.clone()),
+        ..Default::default()
+    };
+    let archive = serde_json::to_value(&archive).unwrap();
+    assert_eq!(archive["why"], words("otherEngine", "This file is a PostgreSQL archive; this connection is MySQL."));
+    assert_eq!(archive["whatToDo"], words("useOtherEngine", "Import it into a PostgreSQL connection."));
+    assert_eq!(archive["tool"], serde_json::to_value(&tool).unwrap());
+
+    // `dumpRefused`: words, the statement cut at its first 120 characters, the line.
+    let long = format!("ALTER SYSTEM SET work_mem = '{}'", "9".repeat(300));
+    let e = DatabaseError::DumpRefused {
+        why: Words::new("changesServer", "The file changes the server's settings."),
+        object: Some("work_mem".into()),
+        statement: Some(long.clone()),
+        line: Some(12),
+        what_to_do: Words::new("removeStatement", "Remove that statement from the file."),
+    }
+    .into_error("x");
+    assert_eq!(
+        (e.code(), e.data()),
+        (
+            "dumpRefused",
+            json!({
+                "why": words("changesServer", "The file changes the server's settings."),
+                "object": "work_mem",
+                "statement": long.chars().take(120).collect::<String>(),
+                "line": 12,
+                "whatToDo": words("removeStatement", "Remove that statement from the file."),
+            })
+        )
+    );
+    let e = DatabaseError::ReplaceRefused { objects: Vec::new(), what_to_do: Words::new("dropThem", "Drop them first.") }.into_error("x");
+    assert_eq!(e.data(), json!({ "objects": [], "whatToDo": words("dropThem", "Drop them first.") }));
+
+    // A statement the server rejected during a database import: `server`, with its line, its first
+    // 120 characters, the server's code, message, detail and hint, and the cause when known.
+    let rejected = StatementRejected {
+        line: 4120,
+        statement: format!("ALTER TABLE public.orders OWNER TO app_owner{}", " ".repeat(200)),
+        server_code: "42704".into(),
+        message: "role \"app_owner\" does not exist".into(),
+        detail: Some("d".into()),
+        hint: Some("h".into()),
+        known: Some(Known::RoleMissing),
+        object: Some("o".repeat(300)),
+    };
+    let e = DatabaseError::Server(rejected.clone()).into_error("Line 4120: the server refused it.");
+    assert_eq!(e.code(), "server");
+    let d = e.data();
+    assert_eq!(
+        (&d["line"], &d["serverCode"], &d["message"], &d["detail"], &d["hint"], &d["known"]),
+        (&json!(4120), &json!("42704"), &json!("role \"app_owner\" does not exist"), &json!("d"), &json!("h"), &json!("roleMissing"))
+    );
+    assert_eq!(d["statement"].as_str().unwrap().chars().count(), 120);
+    assert_eq!(d["object"].as_str().unwrap().chars().count(), 256, "cut as toolFailed's");
+    let bare = StatementRejected { detail: None, hint: None, known: None, object: None, ..rejected };
+    let d = DatabaseError::Server(bare).into_error("x").data();
+    let mut keys: Vec<&str> = d.as_object().unwrap().keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    assert_eq!(keys, ["line", "message", "serverCode", "statement"], "what is unknown is absent");
+
+    // Warnings: `{code, object?, message}`, with the old-damage codes.
+    let codes: Vec<Json> = WarningCode::ALL.iter().map(|c| serde_json::to_value(c).unwrap()).collect();
+    assert_eq!(
+        codes,
+        ["sequenceNotAdvanced", "contentlessFullText", "settingDropped", "routineGrantsNotKept", "foreignKeyDamagedBefore", "viewBrokenBefore"]
+            .map(|c| json!(c))
+    );
+    for c in WarningCode::ALL {
+        assert_eq!(WarningCode::parse(c.id()), Some(c));
+    }
+    let w = Warning { code: WarningCode::ViewBrokenBefore, object: Some("reporting.daily".into()), message: "It failed before.".into() };
+    assert_eq!(serde_json::to_value(&w).unwrap(), json!({ "code": "viewBrokenBefore", "object": "reporting.daily", "message": "It failed before." }));
+    let w = Warning { object: None, ..w };
+    assert_eq!(serde_json::to_value(&w).unwrap(), json!({ "code": "viewBrokenBefore", "message": "It failed before." }));
+
+    // A running transfer's `step`, and `cancellable` false only while committing.
+    let mut s = m4_session(false);
+    running_transfer(&mut s, TransferKind::DatabaseImport);
+    let shown = |s: &Session| {
+        let t = &s.inspect()["transfers"][0];
+        (t["step"].clone(), t["cancellable"].clone())
+    };
+    assert_eq!(shown(&s), (Json::Null, json!(true)));
+    for (step, id, cancellable) in [
+        (Step::Committing, "committing", false),
+        (Step::Swapping, "swapping", true),
+        (Step::Undoing, "undoing", true),
+        (Step::Cleaning, "cleaning", true),
+    ] {
+        s.state.transfers[0].progress.set_step(Some(step));
+        assert_eq!(shown(&s), (json!(id), json!(cancellable)), "{id}");
+        assert_eq!(Step::parse(id), Some(step));
+    }
+
+    // `query.export`'s dialog: `why` as words, `differs` a list of them.
+    let mut s = m4_session(false);
+    query_with_result(&mut s);
+    s.execute("query.export", json!({ "dialog": true })).unwrap();
+    let Some(crate::UiRequest::Dialog { data, .. }) = s.take_ui_requests().pop() else { panic!("no dialog") };
+    assert_eq!(keys_of(&data["why"]), ["code", "message"], "{data}");
+    assert_eq!(data["differs"], json!([]));
+    let differs: Vec<Words> = serde_json::from_value(json!([words("sessionSettingsUnknown", "Other settings may differ.")])).unwrap();
+    assert_eq!(differs, [Words::new("sessionSettingsUnknown", "Other settings may differ.")]);
+}
+
+fn keys_of(v: &Json) -> Vec<&str> {
+    let mut k: Vec<&str> = v.as_object().map(|o| o.keys().map(String::as_str).collect()).unwrap_or_default();
+    k.sort_unstable();
+    k
 }
