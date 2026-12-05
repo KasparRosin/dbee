@@ -11,8 +11,8 @@
 //!   `FOR SHARE`, `FOR KEY SHARE`, `LOCK IN SHARE MODE`); anything else.
 //!
 //! - **Never either:** a call of a function whose effect a read-only transaction does not stop:
-//!   on Postgres `dblink…`, `pg_advisory_…` (but `pg_advisory_xact_…`, released with the
-//!   transaction), `pg_notify`, `pg_terminate_backend`, `pg_cancel_backend`, `lo_…`; on MySQL and
+//!   on Postgres `dblink…`, `pg_advisory_…` and `pg_try_advisory_…` (but their `_xact_` forms,
+//!   released with the transaction), `pg_notify`, `pg_terminate_backend`, `pg_cancel_backend`, `lo_…`; on MySQL and
 //!   MariaDB `GET_LOCK`, `RELEASE_LOCK`, `RELEASE_ALL_LOCKS`.
 //!
 //! What words cannot tell, a function that writes (`SELECT nextval('s')`, a user's function), the
@@ -63,7 +63,7 @@ fn acts_outside(d: Dialect, name: &str) -> bool {
     match d {
         Dialect::Postgres => {
             n.starts_with("dblink")
-                || (n.starts_with("pg_advisory_") && !n.starts_with("pg_advisory_xact_"))
+                || ((n.starts_with("pg_advisory_") || n.starts_with("pg_try_advisory_")) && !n.contains("_advisory_xact_"))
                 || n.starts_with("lo_")
                 || ["pg_notify", "pg_terminate_backend", "pg_cancel_backend"].contains(&n.as_str())
         }
