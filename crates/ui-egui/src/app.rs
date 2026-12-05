@@ -963,8 +963,13 @@ impl DbeeApp {
         }
         // A transfer's job that ended says how in its own notice.
         if job.is_some()
-            && let Some(notice) =
-                crate::transfers::ended(command, &params, &result, &self.database_name(&params), self.session.state().last_transfer.as_ref())
+            && let Some(notice) = crate::transfers::ended(
+                command,
+                &params,
+                &result,
+                &self.database_name(&params),
+                crate::transfers::last_for(self.session.state().last_transfer.as_ref(), job),
+            )
         {
             if let Some(mut notice) = notice {
                 // A new PostgreSQL database opens in this window: the same connection, its

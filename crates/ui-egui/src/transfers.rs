@@ -305,6 +305,16 @@ fn warned(notice: Notice, done: &Json) -> Notice {
 /// What every failed export's line ends with.
 const NONE_WRITTEN: &str = " No file was written.";
 
+/// The session's `lastTransfer` (`last`) when it is job `job`'s: one that names its job counts
+/// only for that job, so a failure's DETAILS never shows another transfer's output; one that
+/// names none is matched by its error code alone.
+pub(crate) fn last_for(last: Option<&Json>, job: Option<dbee_engine::JobId>) -> Option<&Json> {
+    last.filter(|l| match l["job"].as_u64() {
+        Some(j) => job.is_some_and(|k| k.0 == j),
+        None => true,
+    })
+}
+
 /// A failed database export's notice, until closed: why, in [`database_failure`]'s words, and
 /// DETAILS when a tool ran for it: the session's `lastTransfer` (`last`) for this failure holds
 /// its command line and output, which DETAILS opens ([`crate::output_dialog`]). The notice keeps
@@ -690,6 +700,18 @@ mod tests {
         assert!(no_tool.action.is_none(), "nothing ran: no DETAILS");
         let other = Some(json!({ "code": "file", "command": "pg_dump", "output": "x" }));
         assert!(failed("toolFailed", "m", tool_failed(None, None), other).action.is_none(), "another failure's output is not this one's");
+    }
+
+    /// DETAILS takes the output of its own job: a `lastTransfer` naming another job is not this
+    /// failure's.
+    #[test]
+    fn details_match_the_output_to_its_job() {
+        let last = json!({ "job": 7, "code": "toolFailed", "output": "x" });
+        assert!(last_for(Some(&last), Some(dbee_engine::JobId(7))).is_some(), "its own job");
+        assert!(last_for(Some(&last), Some(dbee_engine::JobId(8))).is_none(), "another job's output");
+        assert!(last_for(Some(&last), None).is_none(), "no job to match");
+        let unnamed = json!({ "code": "toolFailed", "output": "x" });
+        assert!(last_for(Some(&unnamed), Some(dbee_engine::JobId(8))).is_some(), "no job named: matched by its code");
     }
 
     /// A finished export with warnings lists them under its line and stays until closed.
