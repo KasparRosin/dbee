@@ -552,6 +552,20 @@ fn the_rerun_never_copies_encoding_settings() {
         for copied in ["on", "1h", "utf8mb3", "utf8mb4_bin"] {
             assert!(!last.split(',').any(|v| v == copied), "{name}: {copied} copied: {last}; {done}");
         }
+        // The values as the tab's session holds them, in this server's own names: the re-run's
+        // differ from each.
+        if kind(t) != dbee_config::DbKind::Postgres {
+            again(s, "SELECT @@session.character_set_results AS r, @@session.collation_connection AS c");
+            let held = folder.0.join("held.csv");
+            run(s, "query.export", json!({ "path": held }));
+            let seen = records(&held).pop().unwrap();
+            let seen: Vec<&str> = seen.split(',').collect();
+            let rerun: Vec<&str> = last.split(',').skip(1).collect();
+            assert_eq!(seen.len(), 2, "{name}: {seen:?}");
+            for (s, r) in seen.iter().zip(&rerun) {
+                assert_ne!(s, r, "{name}: the tab's {s} was copied: {last}");
+            }
+        }
     });
 }
 
