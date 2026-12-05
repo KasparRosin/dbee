@@ -145,13 +145,6 @@ fn open_flags(read_only: bool, create: bool, isolated: bool) -> OpenFlags {
     mode | links | OpenFlags::SQLITE_OPEN_NO_MUTEX
 }
 
-/// SQLite's own settings for a file from a source dbee does not know, which any file a file
-/// manager hands it can be: SQL may not write the file's structure by hand (`DEFENSIVE`), and each
-/// page's cells are checked as it is read. `trusted_schema` stays on, SQLite's default: the one
-/// SQL function dbee registers ([`real_text`]) has no effects and no virtual-table module is
-/// registered, so turning it off would keep nothing from a file's views and triggers but FTS's
-/// and the pragma functions, which they need. Turn it off the day dbee registers a function or a
-/// module that has effects.
 /// The SQL function [`REAL_TEXT`]`(x)`: a REAL as the shortest text that reads back as the same
 /// double, `-0.0` and subnormals included, ±Inf as `1e999` and `-1e999`; any other value is NULL.
 /// SQLite's own `printf('%!.17g', x)` is exact but for the sign of zero, which no core SQL
@@ -177,6 +170,13 @@ fn real_literal(x: f64) -> String {
     format!("{x:?}")
 }
 
+/// SQLite's own settings for a file from a source dbee does not know, which any file a file
+/// manager hands it can be: SQL may not write the file's structure by hand (`DEFENSIVE`), and each
+/// page's cells are checked as it is read. `trusted_schema` stays on, SQLite's default: the one
+/// SQL function dbee registers ([`real_text`]) has no effects and no virtual-table module is
+/// registered, so turning it off would keep nothing from a file's views and triggers but FTS's
+/// and the pragma functions, which they need. Turn it off the day dbee registers a function or a
+/// module that has effects.
 fn harden(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
     conn.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)?;
     conn.execute_batch("PRAGMA cell_size_check = ON")
