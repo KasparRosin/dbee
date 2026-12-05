@@ -265,6 +265,9 @@ pub enum TransferError {
     BadMapping { column: String, why: String },
     /// `cancelled`: stopped; nothing written, no file left.
     Cancelled {},
+    /// `rerunWrites`: a query result's re-run tried to write and its read-only transaction
+    /// refused it: nothing was written and no file left; the `shown` rows held can be exported.
+    RerunWrites { shown: u64 },
 }
 
 impl TransferError {
@@ -280,6 +283,7 @@ impl TransferError {
             TransferError::NoColumns { .. } => "noColumns",
             TransferError::BadMapping { .. } => "badMapping",
             TransferError::Cancelled {} => "cancelled",
+            TransferError::RerunWrites { .. } => "rerunWrites",
         }
     }
 

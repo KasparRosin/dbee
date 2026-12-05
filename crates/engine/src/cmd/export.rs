@@ -38,7 +38,7 @@ use super::table::NO_TABLE_TAB;
 use super::{CommandSpec, NO_QUERY_TAB, bad, connected, dialog_param, disabled, needed_connection, needed_path, needs_db, open_dialog, p};
 use crate::jobs::{Stop, stoppable};
 use crate::transfers::{
-    Started, TransferFrom, TransferKind, Warning, WarningCode, Words, blocking, cancelled, db_failed, file_failed,
+    Started, TransferError, TransferFrom, TransferKind, Warning, WarningCode, Words, blocking, cancelled, db_failed, file_failed,
     overwrite_files_question, part_failed,
 };
 use crate::{EngineError, Json, Outcome, Session, Tab, TabId, Which};
@@ -865,7 +865,8 @@ fn query_export(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> 
     let query = query.ok_or_else(|| disabled(SETTINGS_UNREADABLE))?;
     // A connection of its own, reading as the tab's does: `Purpose::Query`.
     let open = crate::transfers::side::open_side_connection(s, id, Purpose::Query, Arc::clone(&stop))?;
-    let job = Rerun { statement, dialect, query, settings: plan.settings, variables: plan.variables, database: plan.database, read_only };
+    let shown = u64::try_from(result.rows.len()).unwrap_or(u64::MAX);
+    let job = Rerun { statement, dialect, query, settings: plan.settings, variables: plan.variables, database: plan.database, read_only, shown };
     let work = export_rerun(open, job, part, written, stop, progress);
     Ok(Outcome::Started(crate::transfers::start(s, "query.export", started, |_| work, then)))
 }
@@ -1051,6 +1052,8 @@ struct Rerun {
     database: Option<String>,
     /// The connection is read-only: SQLite's `query_only` is on already, and refuses a reset.
     read_only: bool,
+    /// The rows the result holds, which can be exported when the re-run is refused.
+    shown: u64,
 }
 
 /// Limits for reading a session's settings: a few hundred rows of short text.
@@ -1286,10 +1289,24 @@ async fn export_rerun(
     if stop.is_set() {
         return Err(cancelled());
     }
-    let (part, written) = stream_into(&conn, &job.statement, part, format, &stop, progress).await?;
+    let (part, written) = stream_into(&conn, &job.statement, part, format, &stop, progress).await.map_err(|e| refused_write(e, job.shown))?;
     drop(conn);
     let path = finish(part).await?;
     Ok(json!({ "path": path, "rows": written.rows, "bytes": written.bytes, "scope": "all", "warnings": warnings }))
+}
+
+/// A re-run's error, said in the user's terms when it is the read-only transaction refusing a
+/// write (the statement wrote through a function): `rerunWrites`. Postgres says so with SQLSTATE
+/// `25006`, MySQL and MariaDB with error 1792; the driver may have named it `readOnly` already.
+fn refused_write(e: EngineError, shown: u64) -> EngineError {
+    let server_code = e.data().get("serverCode").and_then(Json::as_str).map(str::to_owned);
+    let refused = e.code() == "readOnly" || (e.code() == "server" && matches!(server_code.as_deref(), Some("25006" | "1792")));
+    if !refused {
+        return e;
+    }
+    let message =
+        format!("The statement tried to write, so dbee did not run it again. Nothing was written. The {shown} rows shown can still be exported.");
+    TransferError::RerunWrites { shown }.into_error(message)
 }
 
 fn cancel(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {

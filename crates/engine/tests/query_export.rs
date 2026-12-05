@@ -163,8 +163,12 @@ fn query_export_of_a_writing_statement_offers_shown_rows_only() {
 /// What words cannot tell, the read-only transaction refuses: a function that writes, called by
 /// a statement that reads, is not run again with its writes (Postgres, MySQL, MariaDB; SQLite has
 /// no function a statement can write through).
+/// A statement that writes through a function: words cannot tell, so the dialog offers a re-run,
+/// which the server's read-only transaction refuses. The export says so in the user's terms: the
+/// statement tried to write, it was not run again, nothing was written; the rows shown can still be
+/// exported. Never that the connection is read-only, which it is not.
 #[test]
-fn a_writing_function_is_refused_by_the_read_only_transaction() {
+fn a_rerun_refused_by_the_read_only_transaction_says_so() {
     dbee_testkit::require_testdb!();
     common::for_each_engine(|t, s| {
         if kind(t) == dbee_config::DbKind::Sqlite {
@@ -200,9 +204,17 @@ fn a_writing_function_is_refused_by_the_read_only_transaction() {
         assert_eq!(d["rerun"], true, "{name}: words cannot tell: {d}");
         let folder = Folder::new();
         let e = common::run_err(s, "query.export", json!({ "path": folder.0.join("f.csv") }));
-        assert!(["server", "readOnly"].contains(&e.code()), "{name}: the server refused the write: {e} [{}]", e.code());
+        assert_eq!(e.code(), "rerunWrites", "{name}: {e} {}", e.data());
+        assert_eq!(e.data()["shown"], 10_000, "{name}: {}", e.data());
+        let said = e.to_string();
+        assert!(said.contains("tried to write") && said.contains("not run it again") && said.contains("Nothing was written"), "{name}: {said}");
+        assert!(!said.contains("read-only"), "{name}: {said}");
         assert_eq!(count(), before, "{name}: nothing written by the second run");
         assert_eq!(folder.names(), Vec::<String>::new(), "{name}: no file");
+        // The rows shown are still there to export.
+        let done = run(s, "query.export", json!({ "path": folder.0.join("shown.csv"), "rows": "shown" }));
+        assert_eq!(done["rows"], 10_000, "{name}: {done}");
+        assert_eq!(count(), before, "{name}");
     });
 }
 
