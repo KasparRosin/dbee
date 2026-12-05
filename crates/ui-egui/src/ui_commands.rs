@@ -25,6 +25,9 @@
 //!   is not whole, or whose folder is not there, is `BadParams`; an opener that does not start is
 //!   an error the notice says (`The folder didn't open: …`). An isolated run only keeps the
 //!   path, and a test's stand-in browser is handed it ([`crate::browser::FOLDER`]).
+//! - `ui.showOutput {title?, text?, command?, output?}` (a failure's DETAILS): shows a tool's
+//!   command line and output in the tool-output dialog → `{shown: true}`; neither a command nor an
+//!   output is `BadParams`.
 //! - `clipboard.copyName {schema, table}` (the tree's Copy name): puts the relation's name as
 //!   written, without its schema and unquoted, on the clipboard and shows "Copied <name>" →
 //!   `{text, bytes}`. It reads the active connection's catalog, so a lost connection still copies;
@@ -145,6 +148,16 @@ pub const UI_COMMANDS: &[UiCommand] = &[
         run: show_in_folder,
     },
     UiCommand {
+        id: crate::output_dialog::SHOW_OUTPUT,
+        label: "Show Output",
+        // A failure's DETAILS.
+        menu: &[],
+        shortcut: None,
+        params: "{title?, text?, command?, output?} -> {shown}; the dialog shows the tool's command and output",
+        enabled: |_| Ok(()),
+        run: show_output,
+    },
+    UiCommand {
         id: COPY_NAME,
         label: "Copy Name",
         // The tree's Copy name; its Ctrl+C is the tree's while a table row has the keyboard.
@@ -198,6 +211,12 @@ pub(crate) fn run(app: &mut DbeeApp, c: &UiCommand, params: Json) -> Result<Outc
         _ => return Err(EngineError::BadParams { id: c.id.to_string(), msg: "params must be a JSON object".into() }),
     };
     (c.run)(app, params)
+}
+
+fn show_output(app: &mut DbeeApp, params: Json) -> Result<Outcome, EngineError> {
+    let out = crate::output_dialog::Output::from(&params)?;
+    app.view.dialog = Some(crate::dialogs::Dialog::Output(Box::new(out)));
+    Ok(Outcome::Done(json!({ "shown": true })))
 }
 
 fn show_in_folder(app: &mut DbeeApp, params: Json) -> Result<Outcome, EngineError> {

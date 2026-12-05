@@ -368,6 +368,8 @@ pub(crate) enum Dialog {
     Export(Box<crate::export_dialog::ExportForm>),
     /// Export Database… (`database.export`'s `exportDatabase`: [`crate::database_dialogs`]).
     ExportDatabase(Box<crate::database_dialogs::DatabaseForm>),
+    /// A tool's command and output, from a failure's DETAILS ([`crate::output_dialog`]).
+    Output(Box<crate::output_dialog::Output>),
     /// A dialog a command asked for (`UiRequest::Dialog`) that this window does not draw.
     Requested { name: &'static str },
 }
@@ -393,6 +395,7 @@ impl Dialog {
             Dialog::DeleteConnection { .. } => "deleteConnection",
             Dialog::Export(form) => form.name(),
             Dialog::ExportDatabase(_) => "exportDatabase",
+            Dialog::Output(_) => "output",
             Dialog::Requested { name } => name,
         }
     }
@@ -686,6 +689,15 @@ pub(crate) fn show(app: &mut DbeeApp, ctx: &egui::Context) {
     }
     if matches!(app.view.dialog, Some(Dialog::ExportDatabase(_))) {
         export_database(app, ctx);
+        return;
+    }
+    if let Some(Dialog::Output(out)) = &app.view.dialog {
+        use crate::output_dialog::Act as Asked;
+        match crate::output_dialog::draw(ctx, out, &mut app.tags) {
+            Asked::None => {}
+            Asked::Close => app.view.dialog = None,
+            Asked::Copy(text) => app.copy_text(text),
+        }
         return;
     }
     let act = {
@@ -1057,7 +1069,7 @@ fn draw(ctx: &egui::Context, dialog: &mut Dialog, tags: &mut Tags) -> Act {
             }
         }
         // Drawn by `export` and `export_database` above.
-        Dialog::Export(_) | Dialog::ExportDatabase(_) => Act::None,
+        Dialog::Export(_) | Dialog::ExportDatabase(_) | Dialog::Output(_) => Act::None,
         Dialog::Requested { name } => {
             let text = Words::from("A command asked for the “").name(*name).plain("” dialog, which this version of dbee does not have.");
             // Its one button, Close, is its cancel too: Escape presses it.
