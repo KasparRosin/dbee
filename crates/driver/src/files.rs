@@ -57,6 +57,8 @@ fn resolve(path: &Path) -> Option<PathBuf> {
 /// - Write through [`std::io::Write`] (buffered), or let a tool write to [`PartFile::part_path`].
 /// - [`PartFile::finish`] flushes, syncs and moves it onto the destination. Without `force` it
 ///   refuses a file that appeared there meanwhile, and keeps that file.
+/// - With `force`, a file it replaces keeps its permissions: the part file takes them when made.
+///   A new file gets the process's default.
 /// - Dropped without `finish`, on an error, a cancel or a panic that unwinds, it deletes its file.
 ///   Only a crash leaves it, under that name.
 #[derive(Debug)]
@@ -112,6 +114,9 @@ impl PartFile {
         if !force && std::fs::symlink_metadata(&dest).is_ok() {
             return Err(PartError::Exists(dest));
         }
+        // A file it replaces keeps its permissions, from the start: a 0600 file's rows are never
+        // readable by others, not even while they are written.
+        let keep = if force { std::fs::metadata(&dest).ok().filter(std::fs::Metadata::is_file).map(|m| m.permissions()) } else { None };
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let mut tries = 0u32;
         loop {
@@ -119,7 +124,14 @@ impl PartFile {
             part_name.push(format!(".{}-{}{PART_SUFFIX}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
             let part = dest.with_file_name(part_name);
             match OpenOptions::new().write(true).create_new(true).open(&part) {
-                Ok(file) => return Ok(PartFile { dest, part, force, out: Some(BufWriter::with_capacity(BUFFER, file)) }),
+                Ok(file) => {
+                    let part = PartFile { dest, part, force, out: Some(BufWriter::with_capacity(BUFFER, file)) };
+                    if let (Some(permissions), Some(out)) = (keep, part.out.as_ref()) {
+                        // Dropped on an error, the part file is deleted.
+                        out.get_ref().set_permissions(permissions).map_err(|e| PartError::Io { path: part.dest.clone(), os: e.to_string() })?;
+                    }
+                    return Ok(part);
+                }
                 // Left by a crashed run of a process with the same id: take the next name.
                 Err(e) if e.kind() == ErrorKind::AlreadyExists && tries < 16 => tries += 1,
                 Err(e) => return Err(io(e)),
@@ -290,6 +302,33 @@ mod tests {
         assert_eq!(part.finish(), Ok(dest.clone()));
         assert_eq!(read(&dest), "a,b\n1,2\n");
         assert_eq!(names(&folder.0), ["out.csv"]);
+    }
+
+    /// A file replaced with `force` keeps its permissions, from the part file's start: a 0600
+    /// file's rows are never readable by others, not even while they are written.
+    #[cfg(unix)]
+    #[test]
+    fn overwrite_keeps_the_replaced_files_mode() {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+        let folder = Folder::new("mode");
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        for kept in [0o600, 0o640, 0o604] {
+            let dest = folder.0.join("secret.csv");
+            std::fs::write(&dest, "old").unwrap();
+            std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(kept)).unwrap();
+            let mut part = PartFile::create(&dest, true, None).unwrap();
+            assert_eq!(mode(part.part_path()), kept, "the part file while it is written");
+            part.write_all(b"new").unwrap();
+            assert_eq!(part.finish(), Ok(dest.clone()));
+            assert_eq!((read(&dest), mode(&dest)), ("new".to_owned(), kept));
+        }
+        // A new file gets the process's default.
+        let fresh = folder.0.join("fresh.csv");
+        let part = PartFile::create(&fresh, false, None).unwrap();
+        let default = mode(part.part_path());
+        part.finish().unwrap();
+        assert_eq!(mode(&fresh), default);
     }
 
     #[test]
