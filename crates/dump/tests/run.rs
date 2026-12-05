@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use dbee_config::SslMode;
 use dbee_dump::command::{ToolCommand, mysql, pg};
-use dbee_dump::run::{self, Exit, Limits, RunError};
+use dbee_dump::run::{self, Cause, Exit, Limits, RunError};
 use dbee_dump::secrets::RunDir;
 use dbee_dump::tls::{TlsInput, ToolTls, Via, tls_plan};
 use dbee_dump::tools::{Found, ToolEnv, ToolFamily, Version, search};
@@ -425,5 +425,31 @@ fn names_after_double_dash_are_not_options_for_real_tools() {
         assert!(!ended.success(), "{}: {out}", tool.display());
         assert!(!out.contains("Usage"), "{}: {out}", tool.display());
         assert!(ended.lines.iter().any(|l| l.contains("2003") || l.contains("Can't connect")), "{}: {:?}", tool.display(), ended.lines);
+    }
+}
+
+/// The output matcher against a real `pg_dump`'s own words (pgnew): a wrong password names the
+/// user, a missing database names the database.
+#[test]
+fn matcher_names_a_wrong_password_and_a_missing_database() {
+    let db = dbee_testkit::require_testdb!();
+    let pg_dump = dbee_testkit::require_tool!(pg_dump_18(), "pg_dump 18");
+    let server = db.server("pgnew").unwrap();
+    let base = scratch("matcher");
+    let missing = dbee_testkit::unique("m4_missing");
+    for (password, database, cause, object) in
+        [("not the password", "dbee", Cause::PasswordWrong, "postgres"), (db.password.as_str(), missing.as_str(), Cause::DatabaseMissing, missing.as_str())]
+    {
+        let run = RunDir::create(&base).unwrap();
+        let mut cmd = ToolCommand::new(&pg_dump, &run);
+        let target = pg::PgTarget { host: "127.0.0.1", port: server.port, forward: None, user: "postgres", database, application_name: "dbee-export-t" };
+        let tls = dbee_dump::tls::LibpqTls { sslmode: "prefer", root: dbee_dump::tls::Root::Unused, cert_mode: true, via: Via::Direct };
+        pg::connect(&mut cmd, &run, &target, password, &tls).unwrap();
+        cmd.flag("--schema-only");
+        cmd.stdout = false;
+        let ended = start(cmd, Limits::default(), None).unwrap().wait().unwrap();
+        assert!(!ended.success(), "{:?}", ended.lines);
+        let known = ended.known().unwrap_or_else(|| panic!("not classified: {:?}", ended.lines));
+        assert_eq!((known.cause, known.object.as_deref()), (cause, Some(object)), "{:?}", ended.lines);
     }
 }

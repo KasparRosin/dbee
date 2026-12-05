@@ -415,7 +415,7 @@ fn tls_modes_with_real_libpq() {
 }
 
 /// A real tool's failure is `toolFailed` with its first error line and its output, and the
-/// classifier does not make a missing database into a known cause.
+/// classifier names a missing database as such.
 #[test]
 fn a_missing_database_is_tool_failed_with_its_output() {
     require_testdb!();
@@ -429,7 +429,7 @@ fn a_missing_database_is_tool_failed_with_its_output() {
     let d = e.data();
     assert_eq!((&d["tool"], &d["exit"]), (&json!("pg_dump"), &json!(1)), "{d}");
     assert!(d["firstLine"].as_str().unwrap().contains("database \"m4_no_such_db\" does not exist"), "{d}");
-    assert!(d.get("known").is_none() && d.get("object").is_none(), "{d}");
+    assert_eq!((&d["known"], &d["object"]), (&json!("databaseMissing"), &json!("m4_no_such_db")), "{d}");
     let last = s.inspect()["lastTransfer"].clone();
     assert_eq!(last["code"], "toolFailed");
     assert!(last["command"].as_str().unwrap().contains("pg_dump") && !last["command"].as_str().unwrap().contains(&pw()), "{last}");

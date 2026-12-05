@@ -371,6 +371,10 @@ pub enum Known {
     AuthPlugin,
     Deadlock,
     OlderTarget,
+    /// The server refused the login's password (`object`: the user).
+    PasswordWrong,
+    /// The database to dump is not there (`object`: its name).
+    DatabaseMissing,
 }
 
 /// Where a file comes from and where it goes: `{file: "PostgreSQL 18", server: "PostgreSQL 14"}`.

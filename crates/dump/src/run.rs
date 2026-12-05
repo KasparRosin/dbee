@@ -128,6 +128,10 @@ pub enum Cause {
     ArchiveTooNew,
     AuthPlugin,
     Deadlock,
+    /// The server refused the login's password (`object`: the user).
+    PasswordWrong,
+    /// The database to dump is not there (`object`: its name).
+    DatabaseMissing,
 }
 
 /// A cause and what it is about (`toolFailed.object`: the role, the definer, the table, the
@@ -164,6 +168,19 @@ fn classify_line(line: &str) -> Option<Classified> {
     let found = |cause, object: Option<String>| Some(Classified { cause, object });
     if has(&["role \""]) && has(&["does not exist"]) {
         return found(Cause::RoleMissing, between(line, "role \"", '"'));
+    }
+    if has(&["password authentication failed for user \""]) {
+        return found(Cause::PasswordWrong, between(line, "for user \"", '"'));
+    }
+    // MySQL's 1045; without "using password: YES" it is a privilege refused, not the password.
+    if has(&["access denied for user '"]) && has(&["(using password: yes)"]) {
+        return found(Cause::PasswordWrong, between(line, "for user '", '\''));
+    }
+    if has(&["database \""]) && has(&["does not exist"]) {
+        return found(Cause::DatabaseMissing, between(line, "database \"", '"'));
+    }
+    if has(&["unknown database '"]) {
+        return found(Cause::DatabaseMissing, between(line, "database '", '\''));
     }
     if has(&["specified as a definer ("]) {
         return found(Cause::DefinerMissing, between(line, "definer (", ')'));
@@ -665,6 +682,13 @@ mod tests {
             k(Cause::AuthPlugin, Some("caching_sha2_password"))
         );
         assert_eq!(c("ERROR:  deadlock detected"), k(Cause::Deadlock, None));
+        assert_eq!(
+            c("mysqldump: Got error: 1045: Access denied for user 'app'@'172.18.0.1' (using password: YES) when trying to connect"),
+            k(Cause::PasswordWrong, Some("app"))
+        );
+        assert_eq!(c("mysqldump: Got error: 1049: Unknown database 'gone' when selecting the database"), k(Cause::DatabaseMissing, Some("gone")));
+        // A privilege refused is not a wrong password.
+        assert_eq!(c("mysqldump: Error: 'Access denied; you need (at least one of) the PROCESS privilege(s)'"), None);
         assert_eq!(c("pg_dump: dumping contents of table \"public.orders\""), None);
         assert_eq!(c("role \"unterminated does not exist"), k(Cause::RoleMissing, None));
         // The first known line wins.

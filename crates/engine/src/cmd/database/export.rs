@@ -380,6 +380,8 @@ fn known(cause: Cause) -> Known {
         Cause::ArchiveTooNew => Known::ArchiveTooNew,
         Cause::AuthPlugin => Known::AuthPlugin,
         Cause::Deadlock => Known::Deadlock,
+        Cause::PasswordWrong => Known::PasswordWrong,
+        Cause::DatabaseMissing => Known::DatabaseMissing,
     }
 }
 
