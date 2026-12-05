@@ -252,9 +252,9 @@ pub fn command(root: &Path, port: u16, exe: &Path, rest: &[String], allowed: &[(
         .env(TOKEN_VAR, token_file(root, port))
         .env_remove("SSH_AUTH_SOCK")
         .env_remove("DBEE_CONTROL_PORT");
-    if !tools.is_empty() {
-        // A folder whose path holds the separator cannot be listed: then none is set.
-        c.env(TOOLS_VAR, std::env::join_paths(tools).unwrap_or_default());
+    // A folder whose path holds the separator cannot be listed: then the variable is not set.
+    if let Some(joined) = Some(tools).filter(|t| !t.is_empty()).and_then(|t| std::env::join_paths(t).ok()) {
+        c.env(TOOLS_VAR, joined);
     }
     c
 }
@@ -427,6 +427,14 @@ mod tests {
         if Path::new("/usr/local/mysql/bin/mysqldump").is_file() {
             assert_eq!(tool_dirs(None, Path::is_file), want, "the dev image holds all four");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_tools_folder_holding_the_separator_sets_nothing() {
+        let dirs = vec![PathBuf::from("/usr/lib/postgresql/18/bin"), PathBuf::from("/opt/a:b")];
+        let c = command(Path::new("/repo"), 7979, Path::new("/repo/target/debug/dbee"), &[], &[], &dirs);
+        assert_eq!(env_of(&c, TOOLS_VAR), None, "not an empty list, which would search nowhere");
     }
 
     #[test]
