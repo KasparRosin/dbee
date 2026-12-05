@@ -15,6 +15,10 @@ workspace = true
 [dependencies]
 dbee-config = { workspace = true }
 
+# SIGTERM to a tool on cancel (arch §5.11): std has no call for it and the crate has no `unsafe`.
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1.5", default-features = false, features = ["process", "std"] }
+
 [dev-dependencies]
 dbee-testkit = { workspace = true }
 proptest = { workspace = true }
