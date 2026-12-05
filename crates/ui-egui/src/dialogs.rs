@@ -16,7 +16,7 @@
 //!   ([`ended`]).
 //!
 //! A close while a transfer runs (`needsConfirm` `transferRunning`) asks in the transfer's own
-//! words, read from `State::transfers` ([`Stopped`], flows §3.2, flows-db §4.3): `Stop the
+//! words, read from `State::transfers` ([`Stopped`]): `Stop the
 //! export?` with STOP EXPORT (`dialog-stop`), or for a quit `Quit anyway?`. Its answer cancels the
 //! transfer and runs the close again, unforced, once the transfer has ended (at most
 //! [`STOP_WAIT`]; then forced), so the close's other questions are still asked; a quit shows the
@@ -67,7 +67,7 @@ const CANCEL: usize = 1;
 /// How long a close or quit waits for a transfer it stopped to end before it closes anyway.
 pub(crate) const STOP_WAIT: Duration = Duration::from_secs(10);
 
-/// A running transfer as the close and quit prompts say it (flows §3.2, flows-db §4.3): its job,
+/// A running transfer as the close and quit prompts say it: its job,
 /// whether it exports, the sentence that it runs, the prompt's last sentence for a close and for a
 /// quit, and the waiting line after QUIT ANYWAY.
 #[derive(Clone, Debug)]

@@ -1,22 +1,22 @@
-//! Export Database… (flows-db §2): `database.export`'s `exportDatabase` dialog, from the File menu
+//! Export Database…: `database.export`'s `exportDatabase` dialog, from the File menu
 //! (and on MySQL and MariaDB a schema row's menu).
 //!
 //! Title `Export database`; a text line naming the connection and the database with its table
 //! count; WHAT (STRUCTURE AND DATA, STRUCTURE, DATA); SCOPE (WHOLE DATABASE, TABLES) with, on
 //! PostgreSQL, FORMAT (ARCHIVE, SQL) beside it; on PostgreSQL with SQL, "Keep owners and grants";
-//! with TABLES the check list, none ticked at first; FILE with CHOOSE, named as flows-db §2.3 says
+//! with TABLES the check list, none ticked at first; FILE with CHOOSE, named for what is chosen
 //! (`shop-<stamp>.dump`, `shop-structure-<stamp>.sql`, `public.orders-<stamp>.dump`,
 //! `shop-3-tables-<stamp>.sql`) until a name is typed; then the tool line, read from the
 //! connection's `ToolState` (`database.findTools` runs each time the dialog opens): `Runs
 //! pg_dump 18.7 (/usr/lib/postgresql/18/bin).`, and `The file will need PostgreSQL tools 17 or
 //! newer to read it.` when the dialog data says `needsTool17`. SQLite has no tool and no FORMAT.
 //!
-//! Without a fitting tool the tool block stands in the tool line's place (flows-db §2.4): what
+//! Without a fitting tool the tool block stands in the tool line's place: what
 //! is needed and for which server, what was found and why each does not fit, how to install the
 //! right one (the distribution's package with COPY; the vendor's when the distribution's is too
 //! old; the package it replaces; a plain sentence on a system dbee does not know), and LOOK
 //! AGAIN, which searches again. The Flatpak build shows one line instead (the sandbox line), and
-//! a refusal known before the run its two lines (flows-db §2.6). EXPORT is off with the reason on
+//! a refusal known before the run its two lines. EXPORT is off with the reason on
 //! hover. A run that answers `toolMissing` or `toolRefused`, at once or later as the job's error,
 //! shows the same block in this dialog, reopened with the choices made (plan §7 correction 11).
 //!
@@ -59,7 +59,7 @@ use crate::tree::thousands;
 const WHAT: [(&str, &str); 3] = [("both", "Structure and data"), ("structure", "Structure"), ("data", "Data")];
 const SCOPE: [(&str, &str); 2] = [("whole", "Whole database"), ("tables", "Tables")];
 const FORMAT: [(&str, &str); 2] = [("archive", "Archive"), ("sql", "SQL")];
-/// The hovers of WHAT's and FORMAT's segments, and of Keep owners (flows-db §2.1).
+/// The hovers of WHAT's and FORMAT's segments, and of Keep owners.
 const STRUCTURE_HOVER: &str = "Tables, views, functions and the rest, without rows.";
 const DATA_HOVER: &str = "Rows only, for tables that already exist where it goes.";
 const ARCHIVE_HOVER: &str = "PostgreSQL's custom archive (.dump): compressed, and an import can pick tables from it.";
@@ -70,7 +70,7 @@ const ONLY_TABLES: &str = "Only tables: views, functions and other objects are l
 /// The line under the tool line when the tool is 17 or newer.
 const NEEDS_17: &str = "The file will need PostgreSQL tools 17 or newer to read it.";
 /// SCOPE and FORMAT side by side, 16 apart; SCOPE's column as wide as its segments, so the
-/// labels over them do not stretch the dialog past its 440 (flows-db §2.1: ≈ 192 + 16 + 120).
+/// labels over them do not stretch the dialog past its 440.
 const PAIR_GAP: f32 = 16.0;
 const SCOPE_W: f32 = 192.0;
 const FORMAT_W: f32 = 120.0;
@@ -213,7 +213,7 @@ impl DatabaseForm {
         self.tables.iter().zip(&self.ticked).filter(|(_, t)| **t).map(|(n, _)| n).collect()
     }
 
-    /// The file's name for what is chosen (flows-db §2.3), in the folder, unless one was typed.
+    /// The file's name for what is chosen, in the folder, unless one was typed.
     fn name_file(&mut self) {
         if self.typed {
             return;
@@ -350,7 +350,7 @@ struct ToolSays {
     off: Option<String>,
 }
 
-/// The tool block (flows-db §2.4): what was found, and how to install the right tool.
+/// The tool block: what was found, and how to install the right tool.
 #[derive(Debug, PartialEq)]
 struct Block {
     /// One per entry of `found`, with its reason (`None found.` for none).
@@ -358,7 +358,7 @@ struct Block {
     install: Option<Install>,
 }
 
-/// The block's install part, one of flows-db §2.4's cases.
+/// The block's install part, one of four cases.
 #[derive(Debug, PartialEq)]
 enum Install {
     /// A, B and C: the label over the line with COPY; for B a line before it naming the
@@ -462,7 +462,7 @@ fn tool_says(tool: &Tool, name: &str, server: &str) -> ToolSays {
             let needed = t["needs"]["tool"].as_str().filter(|n| !n.is_empty()).unwrap_or(name);
             let at_least = t["needs"]["atLeast"].as_str().unwrap_or_default();
             let needs = format!("dbee needs {needed} {at_least} or newer.");
-            // The Flatpak build: its own line, whatever else it carries (flows-db §2.6).
+            // The Flatpak build: its own line, whatever else it carries.
             if t["sandboxed"] == true {
                 let words = format!(
                     "Exporting and importing a {} database needs the .deb, .rpm or AppImage build of dbee.",
@@ -910,8 +910,8 @@ mod tests {
         assert_eq!(none.block.map(|b| b.found), Some(vec![Words::from("None found.")]));
     }
 
-    /// Ubuntu 26.04 against the newest servers (flows-db §2.4): MySQL 26.10 is B + C, MariaDB 13.0
-    /// the other way round; a wrong family reads plainly in `Found:`.
+    /// Ubuntu 26.04 against the newest servers: MySQL 26.10 needs the vendor's package, which
+    /// replaces MariaDB's client; MariaDB 13.0 the other way round; a wrong family reads plainly in `Found:`.
     #[test]
     fn the_newest_servers_on_ubuntu_name_the_vendors_package_and_what_it_replaces() {
         let mariadb_tool = found("mysqldump", "11.8.3", "/usr/bin/mysqldump", "otherFamily", "MariaDB's tool, not MySQL's");

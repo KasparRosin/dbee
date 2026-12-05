@@ -470,7 +470,7 @@ fn side(app: &mut DbeeApp, ui: &mut egui::Ui) {
     let menu = if app.view.work.tree.menu_open() || ui.input(|i| i.pointer.secondary_released()) {
         let commands = app.commands();
         let why = |id: &str| commands.iter().find(|c| c.id == id).and_then(|c| (!c.enabled).then(|| c.disabled_reason.clone().unwrap_or_default()));
-        // M4's items say why in plain sentences (flows §1).
+        // The export and import items say why in plain sentences.
         let words = |id: &str| why(id).map(|w| crate::transfers::words(&w));
         let kind = app.session.state().connection(Which::Active).map(|c| c.config.kind);
         MenuState {
@@ -631,7 +631,7 @@ fn body(app: &mut DbeeApp, ui: &mut egui::Ui, top: f32, acts: &mut Vec<Act>) -> 
     let mut ui = ui.new_child(egui::UiBuilder::new().id_salt("dbee-tab-body").max_rect(content).layout(Layout::top_down(Align::Min)));
     match (query, import) {
         (true, _) => query_tab::show(app, &mut ui, id),
-        // The import page (ui-work S6) comes in its place.
+        // The import page is not drawn yet: an empty body.
         (_, true) => false,
         _ => table_tab::show(app, &mut ui, id),
     }

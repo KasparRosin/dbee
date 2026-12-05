@@ -531,7 +531,7 @@ mod tests {
 
     #[test]
     fn over_an_option_nothing_is_chosen_until_a_click() {
-        // INTO before a choice (flows-db §3.2): a Segmented over `Option<_>` starting at `None`
+        // INTO before a choice: a Segmented over `Option<_>` starting at `None`
         // draws no segment chosen (no `ink` ground); a click chooses that one.
         const INTO: [(Option<u8>, &str); 2] = [(Some(0), "New database"), (Some(1), "Replace")];
         for (theme, t) in both() {

@@ -1,18 +1,18 @@
-//! The window's side of M4's exports and imports: the words their entries say when they are off
-//! (flows §1, flows-db §1.2 and §8), shared by the File menu, the tree's right-click menus and the
+//! The window's side of the exports and imports: the words their entries say when they are off,
+//! shared by the File menu, the tree's right-click menus and the
 //! bar buttons.
 //!
 //! The engine says why a command can't run in short codes (`read-only connection`, `an export is
-//! running`); M4's entries say it in plain sentences, on hover only ([`words`]). The File menu's
+//! running`); the export and import entries say it in plain sentences, on hover only ([`words`]). The File menu's
 //! Export Table… and Import into Table… act on the active table tab, which the engine's `enabled`
 //! does not ask for (a call naming `schema` and `table` needs none), so the window greys them
 //! itself without one ([`file_menu`]).
 //!
 //! The footer shows the active connection's transfer from `State::transfers` ([`activity`]): its
 //! share (`12 OF 48` when items are counted, else `41%`), its object or step, its timer and CANCEL,
-//! once it has run 300 ms (flows §3.2, flows-db §4.1).
+//! once it has run 300 ms.
 //!
-//! An export's job that ends says how in a notice ([`ended`], flows §3.3): `Exported 48,210 rows
+//! An export's job that ends says how in a notice ([`ended`]): `Exported 48,210 rows
 //! to orders.csv` with OPEN FOLDER (`ui.showInFolder`), for 8 s; a failure `The export failed: …
 //! No file was written.`, until closed; a cancel nothing.
 
@@ -34,20 +34,19 @@ use crate::tree::thousands;
 /// Why Export Table… and Import into Table… are off without a table tab.
 pub(crate) const OPEN_TABLE_FIRST: &str = "Open a table first.";
 
-/// The commands of M4's entries (menus and right-click), whose reasons [`words`] says.
+/// The commands of the export and import entries (menus and right-click), whose reasons [`words`] says.
 pub(crate) const ENTRIES: &[&str] =
     &["table.export", "table.import", "schema.exportTables", "schema.importNewTable", "query.export", "database.export", "database.import"];
 
 /// Why a query result's export is off while its query runs: the result bar's EXPORT and Query ▸
-/// Export Result… alike (flows §1).
+/// Export Result… alike.
 pub(crate) const WAIT_FOR_THE_QUERY: &str = "Wait for the query to finish.";
 
 /// The commands that act on the active table tab from the File menu.
 const ON_TABLE_TAB: &[&str] = &["table.export", "table.import"];
 
-/// An engine reason in M4's words: `read-only connection` → `This connection is read-only.`,
-/// `an export is running` → `An export is already running.` (flows §1: the entry is off because
-/// one runs already, one per connection); a reason it doesn't know, as a sentence.
+/// An engine reason in plain words: `read-only connection` → `This connection is read-only.`,
+/// `an export is running` → `An export is already running.`; a reason it doesn't know, as a sentence.
 pub(crate) fn words(reason: &str) -> String {
     match reason {
         READ_ONLY => "This connection is read-only.".into(),
@@ -60,7 +59,7 @@ pub(crate) fn words(reason: &str) -> String {
     }
 }
 
-/// The menus' M4 entries as the window shows them: each reason in M4's words; Export Table… and
+/// The menus' export and import entries as the window shows them: each reason in plain words; Export Table… and
 /// Import into Table… off with [`OPEN_TABLE_FIRST`] while no table tab is active, and Export
 /// Result… with [`WAIT_FOR_THE_QUERY`] while the active query tab runs, as the result bar's EXPORT
 /// (an engine reason, such as no connection, comes first).
@@ -85,7 +84,7 @@ pub(crate) fn cancel_command(export: bool) -> &'static str {
     if export { "export.cancel" } else { "import.cancel" }
 }
 
-/// A database export's database and the tool it runs, as its hover names them (flows-db §4.1):
+/// A database export's database and the tool it runs, as its hover names them:
 /// `shop`, `pg_dump 18.7`.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Whole {
@@ -107,7 +106,7 @@ pub(crate) fn whole(state: &State, t: &Transfer) -> Option<Whole> {
 }
 
 /// The footer's activity for `t`, which has run `elapsed` (shown only from 300 ms on, by the
-/// caller), and the command its CANCEL runs: none while it undoes (flows-db §4.1). `whole` names
+/// caller), and the command its CANCEL runs: none while it undoes. `whole` names
 /// a database export's database and tool in the hover.
 pub(crate) fn activity(t: &Transfer, whole: Option<&Whole>, elapsed: Duration) -> (Activity, Option<&'static str>) {
     let s = t.summary();
@@ -183,7 +182,7 @@ pub(crate) fn ended(command: &str, params: &Json, result: &Result<Json, EngineEr
     }
     Some(match result {
         // `Exported shop to shop-2026-12-05-1432.dump.`, or with tables picked `Exported 3
-        // tables of shop to …` (flows-db §5.1).
+        // tables of shop to …`.
         Ok(done) if command == "database.export" => {
             let path = done["path"].as_str().unwrap_or_default();
             let name = std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -198,7 +197,7 @@ pub(crate) fn ended(command: &str, params: &Json, result: &Result<Json, EngineEr
             Some(Notice::new(Kind::Error, Words::from("The export of ").name(database).plain(" failed. No file was written.")).stays())
         }
         Ok(done) if command == "schema.exportTables" => {
-            // `Exported 3 tables, 61,904 rows, to shop-2026-12-05-1432` (flows §3.3).
+            // `Exported 3 tables, 61,904 rows, to shop-2026-12-05-1432`.
             let folder = done["folder"].as_str().unwrap_or_default();
             let name = std::path::Path::new(folder).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             let tables = done["files"].as_array().map_or(0, Vec::len);
@@ -235,7 +234,7 @@ fn lower_first(text: &str) -> String {
     }
 }
 
-/// A bar's EXPORT cell (the table bar's, the result bar's; flows §3.1): off with its reason on
+/// A bar's EXPORT cell (the table bar's, the result bar's): off with its reason on
 /// hover, ready to open its command's dialog, or running its export (the hover the footer's
 /// sentence; a click cancels it). Off while its export stops after a cancel.
 pub(crate) struct ExportCell {
@@ -303,7 +302,7 @@ impl ExportCell {
     }
 }
 
-/// The open tab transfer `t` runs from (flows §3.2): the tab it names, or a table tab of its
+/// The open tab transfer `t` runs from: the tab it names, or a table tab of its
 /// table on its connection; `None` when that tab is closed, or it ran from the tree or a menu with
 /// no such tab.
 pub(crate) fn tab_of(state: &State, t: &Transfer) -> Option<dbee_engine::TabId> {
@@ -349,7 +348,7 @@ mod tests {
     }
 
     /// Export Table… and Import into Table… are off without a table tab (the engine's `enabled`
-    /// does not ask for one); the other entries keep theirs, in M4's words.
+    /// does not ask for one); the other entries keep theirs, in plain words.
     #[test]
     fn export_table_is_off_without_a_table_tab() {
         let home = dbee_testkit::temp_home(None, None);

@@ -1,4 +1,4 @@
-//! The export dialog of one table or a query result (flows §2.1–§2.4, §2.6): `table.export`'s
+//! The export dialog of one table or a query result: `table.export`'s
 //! `export` dialog, opened from File ▸ Export Table…, the table bar's EXPORT and the tree's
 //! Export…; and `query.export`'s `queryExport`, from Query ▸ Export Result… and the result bar's
 //! EXPORT. A query result's text line says whether all its rows are held, the query runs again
@@ -12,7 +12,7 @@
 //! CHOOSE beside it; then CANCEL and EXPORT. Changing FORMAT changes the extension unless one of
 //! another format was typed.
 //!
-//! EXPORT writes straight to FILE (flows §7 #4). Before it runs: an empty FILE keeps it off; a
+//! EXPORT writes straight to FILE. Before it runs: an empty FILE keeps it off; a
 //! folder that is not there is said under FILE, and the dialog stays. A file already there reads
 //! `Replaces the file there.` under FILE, and EXPORT then replaces it (`force`) without asking
 //! again. The window only asks the file system whether the folder and the file are there, and in
@@ -82,13 +82,13 @@ const FORMATS: [(Format, &str); 4] = [(Format::Csv, "CSV"), (Format::Json, "JSON
 /// DELIMITER's choices: the character, its words, its row's id.
 const DELIMITERS: [(&str, &str, &str); 3] = [(",", "Comma", "comma"), (";", "Semicolon", "semicolon"), ("\t", "Tab", "tab")];
 
-/// The options row's height, kept for every format so the buttons never move (flows §2.2).
+/// The options row's height, kept for every format so the buttons never move.
 const OPTIONS_H: f32 = 46.0;
 /// DELIMITER's width, TABLE NAME's, and FILE's least (it takes the row less CHOOSE).
 const DELIMITER_W: f32 = 140.0;
 const SQL_TABLE_W: f32 = 240.0;
 pub(crate) const FILE_W: f32 = 324.0;
-/// Under this window height the options row takes only what its format needs (flows §6).
+/// Under this window height the options row takes only what its format needs.
 pub(crate) const SHORT_WINDOW: f32 = 480.0;
 
 /// What the dialog says when the folder FILE names is not there.
@@ -149,7 +149,7 @@ pub(crate) struct ExportForm {
     /// An extension of another format was typed: FORMAT no longer changes it.
     typed: bool,
     error: Option<String>,
-    /// The error last scrolled into view: a new one is, once (the body may scroll, flows §6).
+    /// The error last scrolled into view: a new one is, once (the body may scroll).
     error_seen: Option<String>,
     /// FILE as last looked at, and whether a file is there.
     checked: Option<(String, bool)>,
@@ -260,7 +260,7 @@ impl ExportForm {
         }
     }
 
-    /// The form for `schema.exportTables`' dialog data `data` (`exportTables`, flows §2.5): every
+    /// The form for `schema.exportTables`' dialog data `data` (`exportTables`): every
     /// table ticked, FOLDER the engine's `suggested` new folder (`<schema>-<stamp>`) in the last
     /// export folder (`suggestedFolder`). The engine makes the folder on EXPORT, not the window.
     pub(crate) fn tables(data: &Json) -> ExportForm {
@@ -484,7 +484,7 @@ pub(crate) fn untilde(text: &str) -> PathBuf {
 }
 
 /// `2026-12-05-1432`: now, in UTC, as the engine stamps a suggested file name (it reads no time
-/// zone yet). The database export's dialog names its file itself (flows-db §2.3), with this stamp.
+/// zone yet). The database export's dialog names its file itself, with this stamp.
 pub(crate) fn stamp() -> String {
     let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     civil(secs)
@@ -506,7 +506,7 @@ fn civil(secs: u64) -> String {
     format!("{year:04}-{month:02}-{day:02}-{:02}{:02}", minutes / 60, minutes % 60)
 }
 
-/// The text line (flows §2.3): `All 48,210 rows of `shop.orders`.`, `48,210 rows of … matching the
+/// The text line: `All 48,210 rows of `shop.orders`.`, `48,210 rows of … matching the
 /// filters.`, `Every row of … matching the filters.` with no exact count, `All rows of ….` from
 /// the tree; a table tab's `staged` changes are not in it (`The 3 staged changes aren't in it.`).
 fn scope(name: &str, on_tab: bool, filtered: bool, total: Option<u64>, staged: u64) -> Words {
@@ -567,7 +567,7 @@ impl Differ {
     }
 }
 
-/// A query result's text line (flows §2.3): all of it held (`The 13 rows of `select … orders`.`);
+/// A query result's text line: all of it held (`The 13 rows of `select … orders`.`);
 /// cut and run again (`All 250,000 rows of …. The query runs again to write them.`); cut and not
 /// run again, why in the window's words for the codes it knows, then `only the 10,000 rows shown
 /// are saved.`; for any other code the engine's whole sentence as given, its `object` a name.
@@ -626,7 +626,7 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut ExportForm, pickers: &mut pic
         .body(|ui, buttons| {
             ui.spacing_mut().item_spacing.y = 0.0;
             // In a short window one file's FILE comes first, under the text line: a cut result's
-            // text takes two lines there and would push it under the body's edge (flows §6).
+            // text takes two lines there and would push it under the body's edge.
             let file_first = short && !form.several();
             if file_first {
                 let row = file_part(ui, form, short, there, tags);
@@ -785,7 +785,7 @@ pub(crate) fn file_row(
     row
 }
 
-/// The `differs` list (flows §2.3): its heading and one line per item, each its `message`, in
+/// The `differs` list: its heading and one line per item, each its `message`, in
 /// `small` text-muted, then the body's gap; nothing without items.
 fn differs(ui: &mut Ui, items: &[Differ], tags: &mut Tags) {
     if items.is_empty() {
@@ -882,7 +882,7 @@ fn options(ui: &mut Ui, form: &mut ExportForm, short: bool, tags: &mut Tags) {
 }
 
 /// The grey line under FILE (`Replaces the file there.`) or FOLDER, tagged `tag`, or its room
-/// kept; in a short window no room is kept (flows-db §7), so the body need not scroll for a line
+/// kept; in a short window no room is kept, so the body need not scroll for a line
 /// that isn't there.
 pub(crate) fn note_line(ui: &mut Ui, note: Option<&str>, short: bool, tag: &str, tags: &mut Tags) {
     match note {
@@ -945,7 +945,7 @@ mod tests {
         assert_eq!(sql_name("…"), "query");
     }
 
-    /// `userVariableUnreadable` as the engine sends it (M4.10): a whole sentence and `object`. The
+    /// `userVariableUnreadable` as the engine sends it: a whole sentence and `object`. The
     /// window words it from `object`, drawn as a name, and says the rest once.
     #[test]
     fn an_unreadable_user_variable_is_named_once() {
@@ -963,7 +963,7 @@ mod tests {
         assert_eq!(query_scope("q", 10_000, false, false, None, Why { object: None, ..real }), wanted, "said once");
     }
 
-    /// `differs` items as M4.10 sends them: `temporaryTable` names its table in `object`, drawn as
+    /// `differs` items as the engine sends them: `temporaryTable` names its table in `object`, drawn as
     /// a name; `dialog-differs` reports the items as given.
     #[test]
     fn a_differs_items_object_is_a_name() {

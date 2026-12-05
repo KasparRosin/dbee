@@ -1,8 +1,8 @@
-//! M4's exports and imports in the window, against the engine's fakes (`test.fakeTransfer`,
+//! Exports and imports in the window, against the engine's fakes (`test.fakeTransfer`,
 //! `.superpowers/…/fakes-howto.md`): the same tests run unchanged once the real commands land.
 //! The menus open each transfer's dialog (`dialog: true`); a programmatic call never does; the
-//! footer shows the running transfer from `State::transfers` (ui-work S1); the export dialog,
-//! the table bar's EXPORT and the outcome's notice (ui-work S2).
+//! footer shows the running transfer from `State::transfers`; the export dialog,
+//! the table bar's EXPORT and the outcome's notice.
 //!
 //! Safety: every window keeps its files in a throwaway home and connects only to the Docker test
 //! servers (`require_testdb!`); the seed is only read, and the fake exports write into the home.
@@ -47,7 +47,7 @@ fn transfers(ui: &mut Ui) -> Vec<Json> {
     ui.document()["transfers"].as_array().cloned().unwrap_or_default()
 }
 
-// ---- S1: the menus open the dialogs; the footer reads the transfers ------------------------------
+// ---- The menus open the dialogs; the footer reads the transfers ------------------------------
 
 #[test]
 fn each_menu_entry_opens_its_dialog() {
@@ -122,7 +122,7 @@ fn cancel_in_the_footer_shows_stopping_then_nothing() {
     assert!(!ui.home.home.join("orders.csv").exists(), "a cancelled export leaves no file");
 }
 
-// ---- S2: export a table: the dialog, the EXPORT cell, the notice ---------------------------------
+// ---- Export a table: the dialog, the EXPORT cell, the notice ---------------------------------
 
 /// The table bar's EXPORT opens the dialog; one frame more for its first layout.
 fn export_dialog(ui: &mut Ui) {
@@ -302,7 +302,7 @@ fn the_text_line_counts_the_staged_changes() {
 }
 
 /// A click on EXPORTING in the footer brings forward the tab the export runs from, while it is
-/// open (flows §3.2).
+/// open.
 #[test]
 fn a_click_on_the_footers_transfer_shows_its_tab() {
     let db = dbee_testkit::require_testdb!();
@@ -341,7 +341,7 @@ fn a_failed_export_says_so_until_closed() {
     assert!(ui.tag("notice").is_some(), "a failure stays until closed");
 }
 
-// ---- S4: several tables, from a schema row ---------------------------------------------------------
+// ---- Several tables, from a schema row ---------------------------------------------------------
 
 /// The schema row `shop`'s Export tables…, and a frame for the dialog's first layout.
 fn tables_dialog(ui: &mut Ui) {
@@ -582,7 +582,7 @@ fn thousands(n: u64) -> String {
     out
 }
 
-// ---- S5: closing and quitting while a transfer runs ------------------------------------------------
+// ---- Closing and quitting while a transfer runs ------------------------------------------------
 
 /// `shop.orders` exporting into `orders.csv` for a minute; a cancel takes `stop_ms`.
 fn exporting(db: &dbee_testkit::TestDb, stop_ms: u64) -> (Ui, std::path::PathBuf) {
@@ -689,7 +689,7 @@ fn a_quit_closes_after_ten_seconds_if_the_export_never_ends() {
     assert!((9.0..30.0).contains(&waited), "about 10 s: {waited:.1}");
 }
 
-// ---- S10: export a database (Postgres, the first checkpoint's form) --------------------------------
+// ---- Export a database (Postgres) --------------------------------
 
 /// File ▸ Export Database… on pg14, and frames until its tool line has been looked for.
 fn database_dialog(ui: &mut Ui) {
@@ -845,7 +845,7 @@ fn a_failed_database_export_says_so_until_closed() {
     assert!(!path.exists());
 }
 
-/// The footer's hover names the database and the tool it runs (flows-db §4.1).
+/// The footer's hover names the database and the tool it runs.
 #[test]
 fn a_database_exports_hover_names_its_tool() {
     let db = dbee_testkit::require_testdb!();
@@ -862,7 +862,7 @@ fn a_database_exports_hover_names_its_tool() {
     assert!(said.as_str().is_some_and(|s| s.starts_with(&with)), "{said}, wanted {with}…");
 }
 
-// ---- S3: every format, and a query result's export ------------------------------------------------
+// ---- Every format, and a query result's export ------------------------------------------------
 
 /// A query tab on pg14 that ran `sql`, its result shown.
 fn ran(db: &dbee_testkit::TestDb, sql: &str) -> Ui {
@@ -1018,7 +1018,7 @@ fn a_cut_result_that_cannot_run_again_saves_the_rows_shown() {
         ("userVariableUnreadable", "dbee can't copy @since from this tab, so the query won't run again: only the 3 rows shown are saved."),
     ];
     for (code, said) in cases {
-        // The real shape (M4.10): a whole sentence, and `object` for a user variable.
+        // The engine's shape: a whole sentence, and `object` for a user variable.
         let why = match code {
             "userVariableUnreadable" => json!({ "code": code, "object": "@since",
                 "message": "dbee can't copy `@since` from this tab, so the query won't run again: only the 3 rows shown are saved." }),
@@ -1055,7 +1055,7 @@ fn the_result_bars_export_runs_cancels_and_says_why_it_is_off() {
     ui.until("the cell running", |ui| ui.value("query-export")["state"] == "running");
     ui.click("query-export");
     ui.until("ready again", |ui| ui.value("query-export")["state"] == "ready" && ui.document()["transfers"] == json!([]));
-    // Another export on the connection: off, in M4's words.
+    // Another export on the connection: off, in plain words.
     ui.execute("test.fakeTransfer", json!({ "ms": 60000 }));
     start_export(&mut ui);
     ui.until("off while another export runs", |ui| ui.value("query-export")["state"] == "off");
@@ -1065,7 +1065,7 @@ fn the_result_bars_export_runs_cancels_and_says_why_it_is_off() {
     ui.execute("export.cancel", json!({}));
 }
 
-// ---- S11: the tool block, the sandbox line, the refusal line, LOOK AGAIN ----------------------------
+// ---- The tool block, the sandbox line, the refusal line, LOOK AGAIN ----------------------------
 
 /// No fitting `pg_dump`: the block says what is needed for which server, what was found and why it
 /// does not fit, and how to install the right one; COPY copies the line; LOOK AGAIN searches again

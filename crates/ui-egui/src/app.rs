@@ -397,14 +397,14 @@ impl Notice {
 
     /// With one more warning (a result's `{code, object?, message}`): `message` as a line under
     /// the text, `object` in it marked as a name.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the transfer screens post these (ui-work S6, S10, S13)"))]
+    #[cfg_attr(not(test), expect(dead_code, reason = "the import screens will post these"))]
     pub(crate) fn warning(mut self, code: impl Into<String>, object: Option<&str>, message: &str) -> Notice {
         self.warnings.push(NoticeWarning { code: code.into(), words: warning_words(object, message) });
         self
     }
 
     /// What DETAILS after `and N more` warnings runs: `command` with `params`.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the transfer screens post these (ui-work S6, S10, S13)"))]
+    #[cfg_attr(not(test), expect(dead_code, reason = "the import screens will post these"))]
     pub(crate) fn details(mut self, command: &'static str, params: Json) -> Notice {
         self.details = Some(NoticeAction { label: "Details".into(), command, params });
         self
@@ -780,7 +780,7 @@ impl DbeeApp {
     /// shortcut, the menu or `+` alike) opens on the selected schema, or the selected table's (the
     /// engine uses it where the dialect has `USE`); Import as New Table… imports into it; and on
     /// MySQL and MariaDB, where schemas are databases, Export Database… and Import Database… act
-    /// on it (flows-db §1.2; else the engine takes the connection's).
+    /// on it (else the engine takes the connection's).
     fn with_selection(&self, command: &str, mut params: Json) -> Json {
         let Some(c) = self.session.state().connection(Which::Active) else { return params };
         let databases = matches!(c.config.kind, dbee_config::DbKind::MySql | dbee_config::DbKind::MariaDb);
