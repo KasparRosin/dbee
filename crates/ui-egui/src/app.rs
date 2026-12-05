@@ -830,7 +830,12 @@ impl DbeeApp {
         let title = crate::query_tab::result_title(state.dialect(Which::Tab(tab)), statement);
         let index = data["result"].as_u64().and_then(|i| usize::try_from(i).ok()).unwrap_or(0);
         let seen = q.and_then(|q| q.results.get(index)).map(|o| o.result.rows_seen);
-        crate::export_dialog::ExportForm::query(data, &title, q.map_or("", |q| q.title.as_str()), seen)
+        crate::export_dialog::ExportForm::query(data, &title, q.map_or("", |q| q.title.as_str()), seen).within(self.allowed_dirs())
+    }
+
+    /// The folders an isolated run may write in, for a dialog that looks at paths.
+    pub(crate) fn allowed_dirs(&self) -> Option<Vec<PathBuf>> {
+        self.session.allowed_dirs().map(<[PathBuf]>::to_vec)
     }
 
     /// Runs `command` as [`DbeeApp::start`] does from a menu, except that an error it answers at
@@ -1034,7 +1039,8 @@ impl DbeeApp {
                 dbee_engine::UiRequest::Dialog { name: "export", data } => {
                     let on_tab = matches!(self.session.state().active_tab(), Some(dbee_engine::Tab::Table(t))
                         if t.table.schema == data["schema"].as_str().unwrap_or_default() && t.table.name == data["table"].as_str().unwrap_or_default());
-                    self.view.dialog = Some(Dialog::Export(Box::new(crate::export_dialog::ExportForm::new(&data, on_tab))));
+                    let form = crate::export_dialog::ExportForm::new(&data, on_tab).within(self.allowed_dirs());
+                    self.view.dialog = Some(Dialog::Export(Box::new(form)));
                 }
                 dbee_engine::UiRequest::Dialog { name: "queryExport", data } => {
                     let form = self.query_export_form(&data);

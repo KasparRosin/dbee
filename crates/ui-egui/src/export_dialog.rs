@@ -15,7 +15,8 @@
 //! EXPORT writes straight to FILE (flows §7 #4). Before it runs: an empty FILE keeps it off; a
 //! folder that is not there is said under FILE, and the dialog stays. A file already there reads
 //! `Replaces the file there.` under FILE, and EXPORT then replaces it (`force`) without asking
-//! again. The window only asks the file system whether the folder and the file are there; the
+//! again. The window only asks the file system whether the folder and the file are there, and in
+//! an isolated run only inside the run's folders (outside them the engine's refusal says it); the
 //! engine writes the file. An error the command answers at once about the path (outside the
 //! folders an isolated run may write, `file`) shows under FILE too; any other closes the dialog
 //! into a notice. Enter presses EXPORT (except on a focused CANCEL or CHOOSE), Escape CANCEL.
@@ -138,6 +139,9 @@ pub(crate) struct ExportForm {
     checked: Option<(String, bool)>,
     /// The ticket of CHOOSE's picker while it is open.
     ticket: Option<u64>,
+    /// The only folders an isolated run may write in (`Session::allowed_dirs`): the dialog asks
+    /// the file system about no path outside them. `None`: no limit.
+    allowed: Option<Vec<PathBuf>>,
 }
 
 /// What the dialog asked for this frame.
@@ -182,6 +186,7 @@ impl ExportForm {
             error_seen: None,
             checked: None,
             ticket: None,
+            allowed: None,
         }
     }
 
@@ -234,6 +239,23 @@ impl ExportForm {
             error_seen: None,
             checked: None,
             ticket: None,
+            allowed: None,
+        }
+    }
+
+    /// The form, asking the file system only about paths inside `allowed` (an isolated run's
+    /// folders); outside them FILE's checks are left to the engine, which refuses the path.
+    pub(crate) fn within(mut self, allowed: Option<Vec<PathBuf>>) -> ExportForm {
+        self.allowed = allowed;
+        self
+    }
+
+    /// Whether the dialog may ask the file system about `path`: always without a limit, else only
+    /// inside one of the allowed folders (a path with `..` never counts as inside).
+    fn may_look(&self, path: &Path) -> bool {
+        match &self.allowed {
+            None => true,
+            Some(dirs) => !path.components().any(|c| matches!(c, std::path::Component::ParentDir)) && dirs.iter().any(|d| path.starts_with(d)),
         }
     }
 
@@ -285,7 +307,8 @@ impl ExportForm {
         match &self.checked {
             Some((t, there)) if *t == text => *there,
             _ => {
-                let there = !text.is_empty() && self.path().is_file();
+                let path = self.path();
+                let there = !text.is_empty() && self.may_look(&path) && path.is_file();
                 self.checked = Some((text, there));
                 there
             }
@@ -298,7 +321,7 @@ impl ExportForm {
         if !path.is_absolute() {
             return Err(NOT_WHOLE);
         }
-        if !path.parent().is_some_and(Path::is_dir) {
+        if self.may_look(&path) && !path.parent().is_some_and(Path::is_dir) {
             return Err(NO_FOLDER);
         }
         let mut params = json!({ "format": self.format.id(), "path": path, "force": self.there() });
@@ -735,6 +758,33 @@ mod tests {
         form.typed_file();
         form.set_format(Format::Sql);
         assert_eq!(form.file, "/tmp/x/mine.txt", "a typed extension stays");
+    }
+
+    /// An isolated run may write only in its folders: the dialog asks the file system nothing
+    /// about a path outside them (no note, no folder error), and leaves the answer to the engine.
+    #[test]
+    fn an_isolated_runs_dialog_checks_no_path_outside_its_folders() {
+        let home = dbee_testkit::temp_home(None, None);
+        let outside = dbee_testkit::temp_home(None, None);
+        let there = outside.home.join("there.csv");
+        std::fs::write(&there, "x").unwrap();
+        let mut form = ExportForm::new(&data(), true).within(Some(vec![home.home.clone()]));
+        form.file = there.display().to_string();
+        assert!(!form.there(), "a file outside the run's folders is not looked at");
+        assert_eq!(form.params().map(|p| p["force"].clone()), Ok(json!(false)));
+        form.file = outside.home.join("nowhere").join("o.csv").display().to_string();
+        assert!(form.params().is_ok(), "no folder check outside: the engine refuses the path");
+        // Inside, both checks as before.
+        let inside = home.home.join("in.csv");
+        std::fs::write(&inside, "x").unwrap();
+        form.file = inside.display().to_string();
+        assert!(form.there());
+        form.file = home.home.join("nowhere").join("o.csv").display().to_string();
+        assert_eq!(form.params(), Err(NO_FOLDER));
+        // No limit: every path is checked.
+        let mut free = ExportForm::new(&data(), true).within(None);
+        free.file = there.display().to_string();
+        assert!(free.there());
     }
 
     #[test]
