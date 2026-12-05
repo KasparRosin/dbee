@@ -282,6 +282,25 @@ fn the_export_cell_runs_and_cancels_without_a_notice() {
     assert!(!path.exists(), "and leaves no file");
 }
 
+/// The tab's staged changes are not in the export, and the text line says how many (the engine
+/// counts them: `staged` is a number, 0 for none).
+#[test]
+fn the_text_line_counts_the_staged_changes() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = on_orders(db);
+    ui.execute("test.fakeTransfer", json!({}));
+    // Staged only, never applied: nothing is written to the server.
+    for row in 0..3 {
+        ui.execute("cell.edit", json!({ "row": row, "column": "status", "value": "staged" }));
+    }
+    ui.frame();
+    export_dialog(&mut ui);
+    assert_eq!(ui.value("dialog-text"), json!("All rows of shop.orders. The 3 staged changes aren't in it."));
+    ui.key("Escape");
+    ui.frame();
+    ui.execute("edit.reset", json!({}));
+}
+
 #[test]
 fn a_failed_export_says_so_until_closed() {
     let db = dbee_testkit::require_testdb!();

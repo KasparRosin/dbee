@@ -164,7 +164,9 @@ impl ExportForm {
             .filter(|s| !s.is_empty() && !s.contains(['/', '\\']))
             .map_or_else(|| format!("{}.{}", qualified(&schema, &table), format.id()), str::to_owned);
         let file = tilde(&folder.join(name).display().to_string());
-        let scope = scope(&qualified(&schema, &table), on_tab, data["filtered"] == true, data["total"].as_u64(), data["staged"] == true);
+        // `staged` is the tab's count of staged edits, 0 for none.
+        let staged = data["staged"].as_u64().unwrap_or(0);
+        let scope = scope(&qualified(&schema, &table), on_tab, data["filtered"] == true, data["total"].as_u64(), staged);
         ExportForm {
             connection: data["connection"].clone(),
             sql_table: table.clone(),
@@ -386,15 +388,20 @@ fn untilde(text: &str) -> PathBuf {
 
 /// The text line (flows §2.3): `All 48,210 rows of `shop.orders`.`, `48,210 rows of … matching the
 /// filters.`, `Every row of … matching the filters.` with no exact count, `All rows of ….` from
-/// the tree; a table tab's staged changes are not in it.
-fn scope(name: &str, on_tab: bool, filtered: bool, total: Option<u64>, staged: bool) -> Words {
+/// the tree; a table tab's `staged` changes are not in it (`The 3 staged changes aren't in it.`).
+fn scope(name: &str, on_tab: bool, filtered: bool, total: Option<u64>, staged: u64) -> Words {
     let words = match (on_tab, filtered, total) {
         (true, true, Some(n)) => Words::from(format!("{} rows of ", thousands(n))).name(name).plain(" matching the filters."),
         (true, true, None) => Words::from("Every row of ").name(name).plain(" matching the filters."),
         (true, false, Some(n)) => Words::from(format!("All {} rows of ", thousands(n))).name(name).plain("."),
         _ => Words::from("All rows of ").name(name).plain("."),
     };
-    if on_tab && staged { words.plain(" The staged changes aren't in it.") } else { words }
+    match staged {
+        _ if !on_tab => words,
+        0 => words,
+        1 => words.plain(" The 1 staged change isn't in it."),
+        n => words.plain(format!(" The {} staged changes aren't in it.", thousands(n))),
+    }
 }
 
 /// TABLE NAME's start for a query result: the query tab's title in lower case, each run of
@@ -658,19 +665,21 @@ mod tests {
 
     fn data() -> Json {
         json!({
-            "connection": 1, "schema": "shop", "table": "orders", "filtered": false, "total": null, "staged": false,
+            "connection": 1, "schema": "shop", "table": "orders", "filtered": false, "total": null, "staged": 0,
             "suggested": "shop.orders-2026-12-05-1432.csv", "folder": "/tmp/x", "options": { "format": "csv", "header": true, "delimiter": "," },
         })
     }
 
     #[test]
     fn the_text_line_says_what_is_exported() {
-        let say = |on_tab, filtered, total, staged| scope("shop.orders", on_tab, filtered, total, staged).to_string();
-        assert_eq!(say(true, true, Some(48_210), false), "48,210 rows of shop.orders matching the filters.");
-        assert_eq!(say(true, false, Some(48_210), false), "All 48,210 rows of shop.orders.");
-        assert_eq!(say(true, true, None, false), "Every row of shop.orders matching the filters.");
-        assert_eq!(say(true, false, None, true), "All rows of shop.orders. The staged changes aren't in it.");
-        assert_eq!(say(false, true, Some(3), true), "All rows of shop.orders.", "from the tree: the whole table");
+        let say = |on_tab, filtered, total, staged: u64| scope("shop.orders", on_tab, filtered, total, staged).to_string();
+        assert_eq!(say(true, true, Some(48_210), 0), "48,210 rows of shop.orders matching the filters.");
+        assert_eq!(say(true, false, Some(48_210), 0), "All 48,210 rows of shop.orders.");
+        assert_eq!(say(true, true, None, 0), "Every row of shop.orders matching the filters.");
+        assert_eq!(say(true, false, None, 3), "All rows of shop.orders. The 3 staged changes aren't in it.");
+        assert_eq!(say(true, false, None, 1), "All rows of shop.orders. The 1 staged change isn't in it.");
+        assert_eq!(say(true, false, None, 1_204), "All rows of shop.orders. The 1,204 staged changes aren't in it.");
+        assert_eq!(say(false, true, Some(3), 3), "All rows of shop.orders.", "from the tree: the whole table");
         assert_eq!(qualified("main", "orders"), "orders", "SQLite's main. left out");
     }
 
