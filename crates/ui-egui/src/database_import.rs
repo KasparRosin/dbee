@@ -283,14 +283,24 @@ impl ImportForm {
 }
 
 /// NEW DATABASE's name from a file's facts: its database and the day it was made, lowercased,
-/// with `_` for what is not a letter or digit (`shop_2026_12_04`); empty when the file names
-/// no database.
+/// with `_` for what is not a letter or digit (`shop_2026_12_04`), cut to PostgreSQL's 63 bytes
+/// on a character's edge; empty when the file names no database.
 fn suggested_name(facts: &Json) -> String {
     let Some(db) = facts["source"]["database"].as_str().filter(|d| !d.is_empty()) else { return String::new() };
     let day = facts["made"].as_str().and_then(|m| m.get(..10)).unwrap_or_default();
     let raw = if day.is_empty() { db.to_owned() } else { format!("{db}_{day}") };
-    raw.chars().map(|c| if c.is_alphanumeric() { c.to_ascii_lowercase() } else { '_' }).collect()
+    let mut name = String::new();
+    for c in raw.chars().flat_map(char::to_lowercase).map(|c| if c.is_alphanumeric() { c } else { '_' }) {
+        if name.len() + c.len_utf8() > MAX_NAME_BYTES {
+            break;
+        }
+        name.push(c);
+    }
+    name
 }
+
+/// The longest name PostgreSQL keeps whole (`NAMEDATALEN` − 1), in bytes.
+const MAX_NAME_BYTES: usize = 63;
 
 /// The fact line: what the file is, from its facts.
 pub(crate) fn fact_line(facts: &Json) -> Words {
@@ -712,6 +722,9 @@ mod tests {
         assert_eq!(suggested_name(&plain()), "shop");
         assert_eq!(suggested_name(&json!({ "source": { "database": "App-DB" } })), "app_db");
         assert_eq!(suggested_name(&json!({ "source": null })), "");
+        assert_eq!(suggested_name(&json!({ "source": { "database": "Ärger" } })), "ärger", "every letter lowercased");
+        let long = suggested_name(&json!({ "source": { "database": "é".repeat(40) }, "made": "2026-12-04T14:32:00Z" }));
+        assert!(long.len() <= 63 && long.chars().all(|c| c == 'é'), "cut at 63 bytes on a character: {long}");
     }
 
     #[test]
