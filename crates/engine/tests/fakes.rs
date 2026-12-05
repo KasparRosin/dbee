@@ -678,6 +678,33 @@ fn armed_fake_keeps_the_real_refusals() {
     ] {
         refused(&mut s, id, params, "badParams", None);
     }
+    // Names that become file names stay in the folder: an empty one is refused; separators, `..`,
+    // NUL and an absolute path are written as `%XX` into one file name in the folder.
+    let folder = out("tables");
+    std::fs::create_dir(&folder).unwrap();
+    let before = files(&home);
+    for (schema, tables) in [(schema.as_str(), vec![""]), ("", vec![table.as_str()])] {
+        let params = json!({ "schema": schema, "tables": tables, "folder": folder });
+        refused(&mut s, "schema.exportTables", params, "badParams", None);
+    }
+    assert!(files(&folder).is_empty());
+    let escape = home.join("escaped").display().to_string();
+    for (schema, table, file) in [
+        (schema.as_str(), "a/../../x", format!("{schema}.a%2F..%2F..%2Fx.csv")),
+        (schema.as_str(), "..\\..\\x", format!("{schema}...%5C..%5Cx.csv")),
+        (schema.as_str(), "..", format!("{schema}....csv")),
+        (schema.as_str(), "nul\0here", format!("{schema}.nul%00here.csv")),
+        (escape.as_str(), "t", format!("{}.t.csv", escape.replace('/', "%2F"))),
+    ] {
+        let params = json!({ "schema": schema, "tables": [table], "folder": folder, "format": "csv" });
+        let job = started(s.execute("schema.exportTables", params.clone()));
+        s.wait(job, T).unwrap_or_else(|e| panic!("{params}: {e}"));
+        assert_eq!(files(&folder), std::slice::from_ref(&file), "{params}");
+        std::fs::remove_file(folder.join(&file)).unwrap();
+        assert_eq!(files(&home), before, "{params}: nothing beside the folder");
+    }
+    assert!(!std::path::Path::new("/x.csv").exists() && !std::path::Path::new("/x").exists());
+
     // Not enabled where the real command is not: `table.export` without a table tab or a table.
     refused(&mut s, "table.export", json!({ "path": out("t.csv") }), "disabled", Some(dbee_engine::cmd::table::NO_TABLE_TAB));
 

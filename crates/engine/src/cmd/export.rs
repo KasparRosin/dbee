@@ -8,6 +8,8 @@
 //! nothing else. The skeleton (M4.1) parses every param and answers the rest
 //! [`super::COMES_LATER`]; the export itself comes with M4.6, M4.9 and M4.10.
 
+use std::path::{Component, Path, PathBuf};
+
 use dbee_config::settings::{ExportOptions, Folder, load_export_options, load_folder};
 use dbee_core::TableRef;
 use serde_json::json;
@@ -170,8 +172,53 @@ fn export_tables(s: &mut Session, params: &Json) -> Result<Outcome, EngineError>
         return Err(bad("`tables` must hold table names"));
     }
     file_params(params)?;
-    needed_path(s, params, "folder")?;
+    let folder = needed_path(s, params, "folder")?;
+    let ext = p::opt_str(params, "format")?.unwrap_or("csv");
+    for table in tables.iter().filter_map(Json::as_str) {
+        table_file(&folder, &schema, table, ext)?;
+    }
     Err(comes_later())
+}
+
+/// The file `schema.exportTables` writes for `table` of `schema` into `folder`:
+/// `<schema>.<table>.<ext>`, always one file name directly in `folder`.
+///
+/// A name the database allows can hold what a file name cannot: a separator (`/` is legal in a
+/// quoted identifier), `..`, NUL, or a character Windows refuses in file names. So each name is
+/// encoded rather than refused: every byte of `/`, `\`, `%` and a control character, and on Windows
+/// also of `: * ? " < > |`, is written `%XX`. Different names give different files, and a table
+/// with such a name can still be exported. Dots, spaces, quotes (where allowed) and non-ASCII
+/// letters stay as they are. An empty name, which no engine's catalog lists, is refused.
+pub(crate) fn table_file(folder: &Path, schema: &str, table: &str, ext: &str) -> Result<PathBuf, EngineError> {
+    if schema.is_empty() || table.is_empty() {
+        return Err(bad("a schema or table name is empty; it cannot name a file"));
+    }
+    let name = format!("{}.{}.{}", file_name_part(schema), file_name_part(table), file_name_part(ext));
+    let path = folder.join(&name);
+    // What the encoding promises, checked: one plain name, in `folder`.
+    let one_name = matches!(Path::new(&name).components().collect::<Vec<_>>().as_slice(), [Component::Normal(n)] if *n == name.as_str());
+    if !one_name || path.parent() != Some(folder) {
+        return Err(bad(format!("`{schema}`.`{table}` cannot name a file in the folder")));
+    }
+    Ok(path)
+}
+
+/// `name` with each byte of a character a file name may not hold, and of `%`, as `%XX`.
+fn file_name_part(name: &str) -> String {
+    let refused =
+        |c: char| c.is_control() || matches!(c, '/' | '\\' | '%') || (cfg!(windows) && matches!(c, ':' | '*' | '?' | '"' | '<' | '>' | '|'));
+    let mut out = String::with_capacity(name.len());
+    for c in name.chars() {
+        if refused(c) {
+            let mut bytes = [0u8; 4];
+            for b in c.encode_utf8(&mut bytes).bytes() {
+                out.push_str(&format!("%{b:02X}"));
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 fn query_export(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
