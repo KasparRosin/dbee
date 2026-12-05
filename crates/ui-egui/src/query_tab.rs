@@ -104,7 +104,7 @@
 //! `13 rows 24 ms`, `Running 00:02.4`, `Failed 12 ms`, `Cancelled 3.2 s`, `5 ms`),
 //! `query-rows` (the facts, while they say what the shown result with rows holds; value e.g.
 //! `First 10,000 of 25,000 rows`), `query-affected` (the facts, while they say what a statement
-//! without rows did; value: `2 rows affected`), `query-export` (EXPORT; value `{state, share}`, `state` `off`, `ready` or `running`: a click opens the query export dialog or cancels its export, flows §3.1), `query-error` (value `{code, heading, message,
+//! without rows did; value: `2 rows affected`), `query-export` (EXPORT; value `{state, share}`, `state` `off`, `ready` or `running`: a click opens the query export dialog or cancels its export), `query-error` (value `{code, heading, message,
 //! detail, hint, rollback, position, statement, line, column, jump}`, `rollback` whether ROLLBACK
 //! shows, `jump` whether a click moves the cursor; not drawn after dbee's own cancel),
 //! `query-rollback` (ROLLBACK in the band; value `Rollback`), `value-toggle` (the value panel's
@@ -1213,7 +1213,7 @@ fn result_bar(
     (drawn.asked, run)
 }
 
-/// The result bar's EXPORT for tab `q` (flows §1, §3.1): running while the connection's export
+/// The result bar's EXPORT for tab `q`: running while the connection's export
 /// was started from this tab (a click cancels it); off while the query runs, before a result,
 /// for a statement without rows, while another transfer runs or while it stops; else ready.
 fn export_cell(session: &dbee_engine::Session, q: &dbee_engine::QueryTab) -> crate::transfers::ExportCell {

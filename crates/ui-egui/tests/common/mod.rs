@@ -16,7 +16,7 @@
 //! Killing backends: every dbee connection is named `dbee` (`application_name`), so a test that
 //! ends its window's sessions ends only those that were not there before the window connected
 //! ([`end_own_sessions`]), never every `dbee` session: that would end the sessions of any dbee
-//! another lane or a tester drives on the shared server. To keep the other tests of the binary
+//! another test run or a person drives on the shared server. To keep the other tests of the binary
 //! out of that difference, every window holds a process-wide lock until it drops: shared, or
 //! exclusive ([`Setup::exclusive`]) for a test that ends sessions. Hold at most one window per
 //! thread at a time while a test of the binary takes the exclusive lock.
@@ -894,7 +894,7 @@ pub fn dbee_sessions(server: &Server) -> std::collections::BTreeSet<u32> {
 /// Ends the sessions an exclusive window opened on `server`, and no other: those named `dbee`
 /// that were not there `before` it connected ([`dbee_sessions`] taken then). Another window of
 /// the test binary can't be open meanwhile (the window holds [`Setup::exclusive`]'s lock), and the
-/// sessions of any other dbee on the server (a tester's, another lane's) were there before or are
+/// sessions of any other dbee on the server (a person's, another test run's) were there before or are
 /// not this window's start: ending every `dbee` session, as these tests did, ended theirs too.
 pub fn end_own_sessions(server: &Server, before: &std::collections::BTreeSet<u32>) {
     let mine: Vec<String> = dbee_sessions(server).difference(before).map(u32::to_string).collect();

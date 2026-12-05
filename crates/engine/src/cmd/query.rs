@@ -796,7 +796,7 @@ fn query_tab(s: &Session, params: &Json) -> Result<TabId, EngineError> {
     match p::opt_tab_id(params, "tab")? {
         Some(id) => match s.state.tab(id) {
             Some(Tab::Query(q)) => Ok(q.id),
-            Some(Tab::Table(_)) => Err(bad(format!("tab {} is not a query tab", id.0))),
+            Some(Tab::Table(_) | Tab::Import(_)) => Err(bad(format!("tab {} is not a query tab", id.0))),
             None => Err(bad(format!("no tab {} is open", id.0))),
         },
         None => match s.state.active_tab() {

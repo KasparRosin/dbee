@@ -1,8 +1,8 @@
-//! M4's exports and imports in the window, against the engine's fakes (`test.fakeTransfer`,
+//! Exports and imports in the window, against the engine's fakes (`test.fakeTransfer`,
 //! `.superpowers/…/fakes-howto.md`): the same tests run unchanged once the real commands land.
 //! The menus open each transfer's dialog (`dialog: true`); a programmatic call never does; the
-//! footer shows the running transfer from `State::transfers` (ui-work S1); the export dialog,
-//! the table bar's EXPORT and the outcome's notice (ui-work S2).
+//! footer shows the running transfer from `State::transfers`; the export dialog,
+//! the table bar's EXPORT and the outcome's notice.
 //!
 //! Safety: every window keeps its files in a throwaway home and connects only to the Docker test
 //! servers (`require_testdb!`); the seed is only read, and the fake exports write into the home.
@@ -47,7 +47,7 @@ fn transfers(ui: &mut Ui) -> Vec<Json> {
     ui.document()["transfers"].as_array().cloned().unwrap_or_default()
 }
 
-// ---- S1: the menus open the dialogs; the footer reads the transfers ------------------------------
+// ---- The menus open the dialogs; the footer reads the transfers ------------------------------
 
 #[test]
 fn each_menu_entry_opens_its_dialog() {
@@ -122,7 +122,7 @@ fn cancel_in_the_footer_shows_stopping_then_nothing() {
     assert!(!ui.home.home.join("orders.csv").exists(), "a cancelled export leaves no file");
 }
 
-// ---- S2: export a table: the dialog, the EXPORT cell, the notice ---------------------------------
+// ---- Export a table: the dialog, the EXPORT cell, the notice ---------------------------------
 
 /// The table bar's EXPORT opens the dialog; one frame more for its first layout.
 fn export_dialog(ui: &mut Ui) {
@@ -302,7 +302,7 @@ fn the_text_line_counts_the_staged_changes() {
 }
 
 /// A click on EXPORTING in the footer brings forward the tab the export runs from, while it is
-/// open (flows §3.2).
+/// open.
 #[test]
 fn a_click_on_the_footers_transfer_shows_its_tab() {
     let db = dbee_testkit::require_testdb!();
@@ -341,7 +341,7 @@ fn a_failed_export_says_so_until_closed() {
     assert!(ui.tag("notice").is_some(), "a failure stays until closed");
 }
 
-// ---- S4: several tables, from a schema row ---------------------------------------------------------
+// ---- Several tables, from a schema row ---------------------------------------------------------
 
 /// The schema row `shop`'s Export tables…, and a frame for the dialog's first layout.
 fn tables_dialog(ui: &mut Ui) {
@@ -428,11 +428,12 @@ fn nothing_ticked_turns_export_off() {
     assert_ne!(ui.tag("dialog-ok").and_then(|t| t.get("enabled").cloned()), Some(json!(false)), "EXPORT on");
 }
 
+/// Unarmed: the real `schema.exportTables` writes the ticked tables into a new folder, which the
+/// engine makes (not the window), and the notice counts them.
 #[test]
-fn several_tables_export_into_a_new_folder_and_say_their_counts() {
+fn several_tables_export_for_real_into_a_new_folder_and_say_their_counts() {
     let db = dbee_testkit::require_testdb!();
     let mut ui = on_orders(db);
-    ui.execute("test.fakeTransfer", json!({ "ms": 600 }));
     tables_dialog(&mut ui);
     ui.click("dialog-tables-all");
     ui.frame();
@@ -447,11 +448,32 @@ fn several_tables_export_into_a_new_folder_and_say_their_counts() {
     ui.frame();
     assert!(dialog(&mut ui).is_null(), "EXPORT started it");
     ui.until("the notice", |ui| ui.tag("notice").is_some());
-    assert_eq!(ui.value("notice"), json!("Exported 2 tables, 48,210 rows, to shop-out"));
+    let said = ui.value("notice");
+    let said = said.as_str().unwrap_or_default();
+    assert!(said.starts_with("Exported 2 tables, ") && said.ends_with(" rows, to shop-out"), "{said}");
     assert_eq!(ui.value("notice-action"), json!("Open folder"));
     for t in &picked {
         assert!(folder.join(format!("shop.{t}.csv")).exists(), "{t}'s file in the new folder");
     }
+}
+
+/// The folder FOLDER names is the engine's to make: a cancelled export leaves none behind, and the
+/// name FOLDER opens on is the engine's `suggested`.
+#[test]
+fn a_cancelled_export_of_several_tables_leaves_no_folder() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = on_orders(db);
+    ui.execute("test.fakeTransfer", json!({ "ms": 60000, "stopMs": 300, "dialogs": { "exportTables": { "suggested": "shop-from-the-engine" } } }));
+    tables_dialog(&mut ui);
+    let folder = ui.value("dialog-folder");
+    assert!(folder.as_str().is_some_and(|f| f.ends_with("/shop-from-the-engine")), "the engine's name: {folder}");
+    let folder = ui.home.home.join("never-made");
+    type_folder(&mut ui, &folder);
+    ui.click("dialog-ok");
+    ui.until("CANCEL in the footer", |ui| ui.tag("status-cancel").is_some() && ui.tag("status-transfer").is_some());
+    ui.click("status-cancel");
+    ui.until("the transfer gone", |ui| ui.document()["transfers"] == json!([]));
+    assert!(!folder.exists(), "no folder made by the window");
 }
 
 #[test]
@@ -547,6 +569,50 @@ fn a_table_exports_for_real_from_the_dialog() {
     assert_eq!(lines.count() as u64, rows, "one line per row");
 }
 
+/// Unarmed: a tab's filters and sort are what its export writes (the dialog says "matching the
+/// filters"), rows and order alike; the tree's Export… of the same table writes it whole.
+#[test]
+fn a_filtered_sorted_tab_exports_its_rows_in_its_order() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = on_orders(db);
+    ui.execute("table.setFilters", json!({ "filters": [{ "column": "id", "op": "le", "value": "30" }] }));
+    ui.until("the filtered page", |ui| ui.table()["loading"].is_null());
+    ui.click("grid-header-0");
+    ui.until("ascending", |ui| ui.table()["sort"] == json!({ "column": "id", "dir": "asc" }) && ui.table()["loading"].is_null());
+    ui.click("grid-header-0");
+    ui.until("descending", |ui| ui.table()["sort"] == json!({ "column": "id", "dir": "desc" }) && ui.table()["loading"].is_null());
+    export_dialog(&mut ui);
+    let text = ui.value("dialog-text");
+    assert!(text.as_str().is_some_and(|t| t.ends_with("matching the filters.")), "{text}");
+    let path = ui.home.home.join("filtered.csv");
+    type_file(&mut ui, &path);
+    ui.click("dialog-ok");
+    ui.until("the notice", |ui| ui.tag("notice").is_some());
+    let wanted = dbee_testkit::psql(db.server("pg14").unwrap(), "SELECT id FROM shop.orders WHERE id <= 30 ORDER BY id DESC").unwrap();
+    let wanted: Vec<&str> = wanted.lines().collect();
+    let written = std::fs::read_to_string(&path).unwrap();
+    let ids: Vec<&str> = written.lines().skip(1).map(|l| l.split(',').next().unwrap_or_default()).collect();
+    assert_eq!(ids, wanted, "the tab's rows, in the tab's order");
+    // The tree's Export… of the same table, its tab still active: the whole table. A row out of
+    // view is scrolled to by the first click, which answers `notFound`; the second reaches it.
+    ui.key("Escape");
+    ui.frame();
+    if ui.tag("tree-table-shop.orders").is_none() {
+        ui.click("tree-schema-shop");
+        ui.frame();
+    }
+    let first = ui.call("ui.click", json!({ "id": "tree-table-shop.orders", "button": "right" }));
+    if first["ok"] != true {
+        ui.frame();
+        ui.right_click("tree-table-shop.orders");
+    }
+    ui.frame();
+    ui.frame();
+    ui.click("tree-menu-export");
+    ui.until("the export dialog", |ui| ui.tag("dialog-file").is_some());
+    assert_eq!(ui.value("dialog-text"), json!("All rows of shop.orders."), "from the tree: the whole table");
+}
+
 /// `n` with a comma every three digits, as the notice writes it.
 fn thousands(n: u64) -> String {
     let digits = n.to_string();
@@ -560,7 +626,7 @@ fn thousands(n: u64) -> String {
     out
 }
 
-// ---- S5: closing and quitting while a transfer runs ------------------------------------------------
+// ---- Closing and quitting while a transfer runs ------------------------------------------------
 
 /// `shop.orders` exporting into `orders.csv` for a minute; a cancel takes `stop_ms`.
 fn exporting(db: &dbee_testkit::TestDb, stop_ms: u64) -> (Ui, std::path::PathBuf) {
@@ -596,6 +662,61 @@ fn closing_the_connection_asks_and_stop_export_stops_it() {
     ui.until("the connection closed", |ui| ui.document()["screen"] == "connections");
     assert!(transfers(&mut ui).is_empty(), "the export stopped");
     assert!(!path.exists(), "and left no file");
+}
+
+/// STOP runs the close again unforced once the export has stopped, so the close's other questions
+/// are still asked: here the unsaved text of a query tab.
+#[test]
+fn after_stop_the_closes_other_questions_are_still_asked() {
+    let db = dbee_testkit::require_testdb!();
+    let (mut ui, _) = exporting(db, 300);
+    ui.execute("tab.newQuery", json!({ "text": "select 1 -- not saved" }));
+    ui.frame();
+    menu(&mut ui, "File", "connection.close");
+    assert_eq!(ui.value("dialog-stop"), json!("Stop export"));
+    ui.click("dialog-stop");
+    ui.until("the next question", |ui| {
+        ui.tag("dialog-text").is_some_and(|t| t["value"].as_str().is_some_and(|s| s.ends_with("The text of 1 query tab will be lost.")))
+    });
+    assert!(transfers(&mut ui).is_empty(), "the export stopped");
+    assert_eq!(ui.document()["screen"], "workspace", "not closed before the question is answered");
+}
+
+/// STOP with a transaction open: once the export has stopped, the close asks about the
+/// transaction; it is not rolled back unasked.
+#[test]
+fn after_stop_an_open_transaction_is_still_asked_about() {
+    let db = dbee_testkit::require_testdb!();
+    let (mut ui, _) = exporting(db, 300);
+    ui.execute("tab.newQuery", json!({ "text": "begin" }));
+    ui.execute("query.run", json!({}));
+    ui.until("the transaction open", |ui| ui.document()["query"]["running"].is_null());
+    ui.execute("query.setText", json!({ "text": "" }));
+    menu(&mut ui, "File", "connection.close");
+    assert_eq!(ui.value("dialog-stop"), json!("Stop export"));
+    ui.click("dialog-stop");
+    ui.until("the transaction's question", |ui| ui.inspect()["dialog"] == json!("transactionEnd"));
+    assert_eq!(ui.document()["screen"], "workspace", "not closed before it is answered");
+}
+
+/// An export that is still stopping after the wait: the disconnect does not happen (forcing it
+/// would drop the transaction and the query text unasked), and a notice says so.
+#[test]
+fn a_disconnect_whose_export_outlives_the_wait_stays_connected_and_says_so() {
+    let db = dbee_testkit::require_testdb!();
+    let (mut ui, _) = exporting(db, 30_000);
+    ui.execute("tab.newQuery", json!({ "text": "select 1 -- not saved" }));
+    ui.frame();
+    menu(&mut ui, "File", "connection.close");
+    ui.click("dialog-stop");
+    ui.until("the notice", |ui| ui.tag("notice").is_some());
+    let said = ui.value("notice");
+    assert!(
+        said.as_str().is_some_and(|s| s.ends_with("It is still stopping, so dbee stayed connected: disconnect again once it has stopped.")),
+        "{said}"
+    );
+    assert_eq!(ui.document()["screen"], "workspace", "still connected");
+    assert!(ui.inspect()["dialog"].is_null(), "nothing asked meanwhile");
 }
 
 #[test]
@@ -649,7 +770,7 @@ fn a_quit_closes_after_ten_seconds_if_the_export_never_ends() {
     assert!((9.0..30.0).contains(&waited), "about 10 s: {waited:.1}");
 }
 
-// ---- S10: export a database (Postgres, the first checkpoint's form) --------------------------------
+// ---- Export a database (Postgres) --------------------------------
 
 /// File ▸ Export Database… on pg14, and frames until its tool line has been looked for.
 fn database_dialog(ui: &mut Ui) {
@@ -805,7 +926,24 @@ fn a_failed_database_export_says_so_until_closed() {
     assert!(!path.exists());
 }
 
-// ---- S3: every format, and a query result's export ------------------------------------------------
+/// The footer's hover names the database and the tool it runs.
+#[test]
+fn a_database_exports_hover_names_its_tool() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = on_orders(db);
+    ui.execute("test.fakeTransfer", json!({ "ms": 3000 }));
+    database_dialog(&mut ui);
+    let tool = ui.value("dialog-tool");
+    let path = ui.home.home.join("hover.dump");
+    type_file(&mut ui, &path);
+    ui.click("dialog-ok");
+    ui.until("EXPORTING in the footer", |ui| ui.tag("status-transfer").is_some());
+    let said = ui.value("status-transfer");
+    let with = format!("Exporting dbee to hover.dump with pg_dump {}: ", tool["version"].as_str().unwrap_or_default());
+    assert!(said.as_str().is_some_and(|s| s.starts_with(&with)), "{said}, wanted {with}…");
+}
+
+// ---- Every format, and a query result's export ------------------------------------------------
 
 /// A query tab on pg14 that ran `sql`, its result shown.
 fn ran(db: &dbee_testkit::TestDb, sql: &str) -> Ui {
@@ -887,13 +1025,14 @@ fn a_cut_results_dialog_shows_file_in_the_small_window() {
     });
     let item = |code: &str, message: &str| json!({ "code": code, "message": message });
     let differs = json!([
-        item("transactionOpen", "the changes not yet committed in this tab"),
-        item("temporaryTable", "the temporary table tmp_totals"),
+        item("openTransaction", "the changes not yet committed in this tab"),
+        json!({ "code": "temporaryTable", "message": "the temporary table `tmp_totals`", "object": "tmp_totals" }),
         item("sessionSettingsUnknown", "some of this tab's settings (dbee couldn't read them all)"),
     ]);
     let mut cases = vec![("rerun with 3 differs".to_owned(), json!({ "complete": false, "rerun": true, "differs": differs }))];
     for code in ["changesData", "locksRows", "databaseUnknown", "settingsUnreadable", "userVariableUnreadable"] {
-        let why = json!({ "code": code, "message": "dbee can't copy @since from this tab" });
+        let why = json!({ "code": code, "object": "@since",
+            "message": "dbee can't copy `@since` from this tab, so the query won't run again: only the 3 rows shown are saved." });
         cases.push((code.to_owned(), json!({ "complete": false, "rerun": false, "why": why })));
     }
     for (case, data) in cases {
@@ -930,8 +1069,8 @@ fn a_cut_result_that_runs_again_lists_what_differs() {
     let mut ui = ran(db, "select 1 as n");
     let item = |code: &str, message: &str| json!({ "code": code, "message": message });
     let three = json!([
-        item("transactionOpen", "the changes not yet committed in this tab"),
-        item("temporaryTable", "the temporary table tmp_totals"),
+        item("openTransaction", "the changes not yet committed in this tab"),
+        json!({ "code": "temporaryTable", "message": "the temporary table `tmp_totals`", "object": "tmp_totals" }),
         item("sessionSettingsUnknown", "some of this tab's settings (dbee couldn't read them all)"),
     ]);
     for (differs, n) in [(json!([]), 0), (json!([three[0].clone()]), 1), (three.clone(), 3)] {
@@ -960,11 +1099,13 @@ fn a_cut_result_that_cannot_run_again_saves_the_rows_shown() {
         ("userVariableUnreadable", "dbee can't copy @since from this tab, so the query won't run again: only the 3 rows shown are saved."),
     ];
     for (code, said) in cases {
-        let message = if code == "userVariableUnreadable" { "dbee can't copy @since from this tab" } else { "the engine's words" };
-        ui.execute(
-            "test.fakeTransfer",
-            json!({ "ms": 300, "dialogs": { "queryExport": { "complete": false, "rerun": false, "why": { "code": code, "message": message } } } }),
-        );
+        // The engine's shape: a whole sentence, and `object` for a user variable.
+        let why = match code {
+            "userVariableUnreadable" => json!({ "code": code, "object": "@since",
+                "message": "dbee can't copy `@since` from this tab, so the query won't run again: only the 3 rows shown are saved." }),
+            _ => json!({ "code": code, "message": "The engine's own whole sentence: only the 3 rows shown are saved." }),
+        };
+        ui.execute("test.fakeTransfer", json!({ "ms": 300, "dialogs": { "queryExport": { "complete": false, "rerun": false, "why": why } } }));
         query_dialog(&mut ui);
         assert_eq!(ui.value("dialog-text"), json!(said), "{code}");
         ui.key("Escape");
@@ -995,7 +1136,7 @@ fn the_result_bars_export_runs_cancels_and_says_why_it_is_off() {
     ui.until("the cell running", |ui| ui.value("query-export")["state"] == "running");
     ui.click("query-export");
     ui.until("ready again", |ui| ui.value("query-export")["state"] == "ready" && ui.document()["transfers"] == json!([]));
-    // Another export on the connection: off, in M4's words.
+    // Another export on the connection: off, in plain words.
     ui.execute("test.fakeTransfer", json!({ "ms": 60000 }));
     start_export(&mut ui);
     ui.until("off while another export runs", |ui| ui.value("query-export")["state"] == "off");
@@ -1003,4 +1144,122 @@ fn the_result_bars_export_runs_cancels_and_says_why_it_is_off() {
     ui.rest(export);
     assert!(ui.texts().iter().any(|(_, g)| g.text() == "An export is already running."), "its reason on hover");
     ui.execute("export.cancel", json!({}));
+}
+
+// ---- The tool block, the sandbox line, the refusal line, LOOK AGAIN ----------------------------
+
+/// No fitting `pg_dump`: the block says what is needed for which server, what was found and why it
+/// does not fit, and how to install the right one; COPY copies the line; LOOK AGAIN searches again
+/// and finds the tool installed meanwhile.
+#[test]
+fn a_missing_tool_shows_the_block_and_look_again_finds_it() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = on_orders(db);
+    ui.execute("test.fakeTransfer", json!({ "tools": "missing" }));
+    database_dialog(&mut ui);
+    assert_eq!(ui.value("dialog-tool")["state"], json!("missing"));
+    assert!(ui.texts().iter().any(|(_, g)| g.text().starts_with("dbee needs pg_dump 14 or newer for PostgreSQL 14.")), "the block's first line");
+    let found = ui.value("dialog-tool-found");
+    assert!(found.as_str().is_some_and(|f| f.starts_with("Found: pg_dump ") && f.contains("older than 14")), "{found}");
+    assert_eq!(ui.value("dialog-install"), json!("sudo apt install postgresql-client-18"));
+    let note = ui.value("dialog-install-note");
+    assert!(note.as_str().is_some_and(|n| n.ends_with("From the PostgreSQL Apt Repository:")), "{note}");
+    assert!(!enabled(&mut ui, "dialog-ok"), "EXPORT off without a tool");
+    let ok = ui.drawn("dialog-ok").center();
+    ui.rest(ok);
+    assert!(ui.texts().iter().any(|(_, g)| g.text() == "dbee needs pg_dump 14 or newer."), "its reason on hover");
+    ui.hover_away();
+    ui.click("dialog-copy-install");
+    ui.frame();
+    assert_eq!(ui.value("notice"), json!("Copied"));
+    // A tool installed meanwhile: LOOK AGAIN finds it.
+    ui.execute("test.fakeTransfer", json!({ "tools": "found" }));
+    ui.click("dialog-look-again");
+    ui.until("the tool found again", |ui| ui.tag("dialog-tool").is_some_and(|t| t["value"]["state"] == "found"));
+    assert!(ui.tag("dialog-tool-found").is_none() && ui.tag("dialog-look-again").is_none(), "no block once found");
+    assert!(enabled(&mut ui, "dialog-ok"), "EXPORT on");
+}
+
+/// The Flatpak build: one line, no block and no buttons; a refusal: its two lines, no block.
+#[test]
+fn the_sandbox_and_a_refusal_each_show_their_own_lines() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = on_orders(db);
+    ui.execute("test.fakeTransfer", json!({ "tools": "sandboxed" }));
+    database_dialog(&mut ui);
+    assert_eq!(ui.value("dialog-sandboxed"), json!("Exporting and importing a PostgreSQL database needs the .deb, .rpm or AppImage build of dbee."));
+    assert!(ui.tag("dialog-look-again").is_none() && ui.tag("dialog-refused").is_none(), "the sandbox line alone");
+    assert!(!enabled(&mut ui, "dialog-ok"));
+    ui.key("Escape");
+    ui.frame();
+    ui.execute("test.fakeTransfer", json!({ "tools": "refused" }));
+    database_dialog(&mut ui);
+    let refused = ui.value("dialog-refused");
+    assert_eq!(refused["code"], json!("verifyFullWithoutCa"), "{refused}");
+    let (why, what) = (refused["why"].as_str().unwrap_or_default().to_owned(), refused["whatToDo"].as_str().unwrap_or_default().to_owned());
+    assert!(ui.texts().iter().any(|(_, g)| g.text() == why) && ui.texts().iter().any(|(_, g)| g.text() == what), "both messages drawn");
+    assert!(ui.tag("dialog-look-again").is_none(), "no block");
+    let own = |t: &str| t != why && t != what;
+    assert!(!ui.texts().iter().any(|(_, g)| own(g.text()) && g.text().contains("TLS")), "no TLS wording of the window's own");
+}
+
+/// `toolMissing` answered at once by EXPORT (a tool gone since the dialog looked): the dialog stays
+/// and shows the block.
+#[test]
+fn a_tool_missing_at_once_keeps_the_dialog_with_the_block() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = on_orders(db);
+    ui.execute("test.fakeTransfer", json!({}));
+    database_dialog(&mut ui);
+    ui.execute("test.fakeTransfer", json!({ "fail": { "code": "toolMissing" } }));
+    let path = ui.home.home.join("now.dump");
+    type_file(&mut ui, &path);
+    ui.click("dialog-ok");
+    ui.frame();
+    assert_eq!(dialog(&mut ui), json!("exportDatabase"), "the dialog stays");
+    assert_eq!(ui.value("dialog-tool")["state"], json!("missing"));
+    assert!(ui.tag("dialog-look-again").is_some(), "the block");
+    assert!(ui.tag("notice").is_none(), "no notice");
+}
+
+/// Plan §7 correction 11: a `toolMissing` that comes late, as the job's error after the dialog
+/// closed, reopens the dialog as it was, with the block, and no bare failure notice.
+#[test]
+fn a_tool_missing_that_comes_late_reopens_the_dialog_with_the_block() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = on_orders(db);
+    ui.execute("test.fakeTransfer", json!({ "ms": 2000, "fail": { "code": "toolMissing", "afterMs": 300 } }));
+    database_dialog(&mut ui);
+    ui.click("dialog-format-sql");
+    ui.frame();
+    let path = ui.home.home.join("late.sql");
+    type_file(&mut ui, &path);
+    ui.click("dialog-ok");
+    ui.frame();
+    assert!(dialog(&mut ui).is_null(), "EXPORT started it");
+    ui.until("the dialog back", |ui| ui.inspect()["dialog"] == json!("exportDatabase"));
+    ui.frame();
+    assert_eq!(ui.value("dialog-tool")["state"], json!("missing"));
+    assert!(ui.tag("dialog-look-again").is_some(), "the block");
+    assert_eq!(ui.value("dialog-file"), json!(path.display().to_string()), "FILE as it was");
+    assert_eq!(ui.value("dialog-format"), json!("sql"), "FORMAT as it was");
+    assert!(ui.tag("notice").is_none(), "no bare failure notice");
+    assert!(!path.exists());
+}
+
+/// At 640 × 420 what stops the export is in view when the dialog opens: it comes first in the
+/// body, under the text line, not below FILE where the body would have to scroll to it.
+#[test]
+fn what_stops_the_export_is_in_view_in_the_small_window() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = Ui::connected_in(db, egui::vec2(640.0, 420.0));
+    for tools in ["missing", "refused", "sandboxed"] {
+        ui.execute("test.fakeTransfer", json!({ "tools": tools }));
+        database_dialog(&mut ui);
+        let (tool, what, ok) = (rect(&mut ui, "dialog-tool"), rect(&mut ui, "dialog-what"), rect(&mut ui, "dialog-ok"));
+        assert!(tool.top() >= 0.0 && tool.bottom() < what.top(), "{tools}: above WHAT: {tool:?}, {what:?}");
+        assert!(tool.bottom() <= ok.top(), "{tools}: above the buttons: {tool:?}, {ok:?}");
+        ui.key("Escape");
+        ui.frame();
+    }
 }

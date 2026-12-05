@@ -52,7 +52,7 @@ fn copy_name_without_a_connection_is_disabled() {
     assert_eq!((c["menu"].clone(), c["enabled"].clone()), (json!([]), json!(false)), "{c}");
 }
 
-/// A table row's menu: today's items, then M4's after a line (flows-db §8).
+/// A table row's menu: today's items, then Export… and Import… after a line.
 const MENU_IDS: [&str; 5] = ["tree-menu-open", "tree-menu-new-query", "tree-menu-copy-name", "tree-menu-export", "tree-menu-import"];
 
 /// The `tree-menu-*` items the last frame drew.
@@ -511,7 +511,7 @@ fn a_second_refresh_starts_its_own_300_ms() {
     ui.until("the second refresh's end", |ui| !refreshing(ui));
 }
 
-// ---- M4's items (flows-db §8): table, view and schema rows ------------------------------------
+// ---- Export and import items: table, view and schema rows ------------------------------------
 
 /// The value of menu item `id`, and whether it is on.
 fn item(ui: &mut Ui, id: &str) -> (serde_json::Value, bool) {
@@ -549,7 +549,7 @@ fn a_views_menu_greys_import_with_its_reason() {
         assert!(item(&mut ui, "tree-menu-export").1, "{view}: a view exports");
         let why = format!("{view} is a view.");
         assert_eq!(item(&mut ui, "tree-menu-import"), (json!({ "label": "Import…", "shortcut": null, "why": why }), false), "{view}");
-        // The reason alone on hover, in M4's words (no `Import…: not now, …`).
+        // The reason alone on hover, in plain words (no `Import…: not now, …`).
         let at = ui.centre("tree-menu-import");
         ui.rest(at);
         assert!(ui.texts().iter().any(|(_, g)| g.text() == why), "hovering Import… says `{why}`");
@@ -601,7 +601,7 @@ fn system_rows_have_no_m4_items() {
     assert!(right_click_on(&mut ui, "tree-schema-pg_catalog").is_empty(), "a system schema has no menu");
 }
 
-/// A system table's menu keeps Open, New query and Copy name, and has none of M4's items.
+/// A system table's menu keeps Open, New query and Copy name, and has none of the export and import items.
 #[test]
 fn a_system_tables_menu_has_no_m4_items() {
     let db = dbee_testkit::require_testdb!();

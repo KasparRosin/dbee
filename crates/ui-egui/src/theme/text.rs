@@ -113,6 +113,11 @@ impl Words {
         self.push(s.into(), true)
     }
 
+    /// These words, then `more`'s, their names still names.
+    pub fn and(self, more: &Words) -> Words {
+        more.parts.iter().fold(self, |w, (s, name)| w.push(s.clone(), *name))
+    }
+
     /// How many letters the last name has; 0 with no name.
     pub fn name_letters(&self) -> usize {
         self.parts.iter().rev().find(|(_, name)| *name).map_or(0, |(s, _)| s.chars().count())

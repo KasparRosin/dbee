@@ -139,6 +139,7 @@ fn run_sleep_job(s: &mut Session, params: &Json) -> Result<Outcome, EngineError>
             t.counting = Some(job);
             t.applying = Some(job);
         }
+        Some(Tab::Import(i)) => i.previewing = Some(job),
         None => {}
     }
     Ok(Outcome::Started(job))
@@ -662,6 +663,38 @@ fn a_query_run_left_unapplied_leaves_the_database_not_known() {
     assert_eq!((c.query_run.as_ref().map(|r| r.job), &c.query_database), (None, &CurrentDatabase { known: false, ..shop() }));
     let unknown = crate::Transaction { state: dbee_driver::TransactionState::Unknown, tab: None };
     assert_eq!(c.transaction, Some(unknown));
+}
+
+/// M4.39: an import tab opens (one per target: opening it again brings it forward), is listed
+/// with its kind and title, keeps its place across a reconnect with its preview's job dropped,
+/// and closes as any tab does, by itself or with its connection.
+#[test]
+fn import_tab_opens_closes_and_survives_reconnect() {
+    use crate::cmd::import::ImportInto;
+    let home = dbee_testkit::temp_home(None, None);
+    let config = dbee_config::ConnectionConfig { kind: dbee_config::DbKind::Sqlite, file: Some(home.home.join("t.sqlite")), ..Default::default() };
+    let mut s = Session::new(SessionOptions { drivers: dbee_drivers::all(), ..options() }).unwrap();
+    let t = Duration::from_secs(30);
+    s.run_blocking("connection.open", json!({ "config": config, "createFile": true }), t).unwrap();
+    let c = s.state.connection(crate::Which::Active).unwrap().id;
+    let prices = || ImportInto::Table(TableRef { schema: "main".into(), name: "prices".into() });
+    let id = s.state.open_import(c, prices());
+    let new = s.state.open_import(c, ImportInto::NewTable { schema: "main".into() });
+    assert_eq!(s.state.open_import(c, prices()), id, "the one open is brought forward");
+    assert_eq!(s.state().active, Some(id));
+    let summary = |s: &Session, id| s.state().tab(id).map(Tab::summary);
+    assert_eq!(summary(&s, id), Some(json!({ "id": id, "kind": "import", "title": "Import into prices", "connection": c })));
+    assert_eq!(summary(&s, new).map(|t| t["title"].clone()), Some(json!("New table")), "SQLite's main goes unsaid");
+    if let Some(Tab::Import(i)) = s.state.tab_mut(id) {
+        i.previewing = Some(crate::JobId(77));
+    }
+    s.run_blocking("connection.reconnect", json!({}), t).unwrap();
+    let Some(Tab::Import(i)) = s.state().tab(id) else { panic!("the import tab survives the reconnect") };
+    assert_eq!((i.previewing, &i.into, i.connection), (None, &prices(), c), "its preview ran on the old connection");
+    s.execute("tab.close", json!({ "tab": id.0 })).unwrap();
+    assert!(s.state().tab(id).is_none(), "closed");
+    s.run_blocking("connection.close", json!({}), t).unwrap();
+    assert!(s.state().tabs.is_empty(), "closed with its connection");
 }
 
 #[test]

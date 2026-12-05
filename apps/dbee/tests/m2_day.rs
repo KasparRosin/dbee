@@ -301,7 +301,7 @@ fn the_day(app: &mut App, root: &Path, e: &Engine, day: &DayRows) {
     // The table bar's controls stand apart, inside the window.
     app.assert_apart(&["table-view-data", "table-refresh", "row-add", "page-count", "table-import", "table-export"], &format!("{name}: 2b"));
     // The table bar between the filter bar and the rows: DATA chosen, STRUCTURE on, EXPORT on and
-    // ready (when it has room; M4.52), the estimate (none on SQLite: COUNT ROWS); a click counts
+    // ready (when it has room), the estimate (none on SQLite: COUNT ROWS); a click counts
     // exactly.
     assert_eq!(app.value("table-view-data"), true, "{name}");
     assert!(app.tag("table-view-structure").is_some_and(|e| e["enabled"] != false), "{name}: STRUCTURE on");
