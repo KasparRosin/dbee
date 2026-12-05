@@ -893,6 +893,50 @@ fn an_interrupted_replace_offers_undo() {
     ui.frames_while(|_| true, 3.0, |ui, _| assert!(ui.tag("notice-action").is_none(), "not told again while it undoes"));
 }
 
+/// Unarmed, the real `mysqldump` on mysql80 through Export Database…: the file holds the
+/// database's tables and every row (the first and the last customer), and no `CREATE DATABASE` or
+/// `USE` that would send an import elsewhere.
+#[test]
+fn a_mysql_database_exports_for_real_from_the_dialog() {
+    let db = dbee_testkit::require_testdb!();
+    let t = dbee_testkit::target(db.server("mysql80").unwrap());
+    let mut ui = connected_to_target(db, &t, Some("shop"), egui::vec2(1400.0, 900.0));
+    database_dialog(&mut ui);
+    assert_eq!(ui.value("dialog-tool")["state"], json!("found"), "the real tool: {}", ui.value("dialog-tool"));
+    let path = ui.home.home.join("shop-real.sql");
+    type_file(&mut ui, &path);
+    ui.click("dialog-ok");
+    ui.until("the notice", |ui| ui.tag("notice").is_some());
+    assert_eq!(ui.value("notice"), json!("Exported shop to shop-real.sql."));
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains("CREATE TABLE `customers`") && text.contains("CREATE TABLE `orders`"), "the tables");
+    assert!(text.contains("'customer1@example.com'") && text.contains("'customer500@example.com'"), "every row");
+    assert!(!text.contains("CREATE DATABASE") && !text.lines().any(|l| l.starts_with("USE ")), "no database of its own");
+}
+
+/// Unarmed, dbee's own SQLite dump through Export Database…: the file builds the seed's tables
+/// with every row in the sqlite3 shell's form.
+#[test]
+fn a_sqlite_database_exports_for_real_from_the_dialog() {
+    let _db = dbee_testkit::require_testdb!();
+    let mut ui = Ui::fresh(egui::vec2(1400.0, 900.0));
+    let file = dbee_testkit::sqlite_seeded(&ui.home.home.join("files"));
+    ui.execute("connection.openFile", json!({ "path": file }));
+    ui.until("the workspace", |ui| ui.inspect()["screen"] == "workspace");
+    menu(&mut ui, "File", "database.export");
+    ui.until("the database export's dialog", |ui| ui.tag("dialog-file").is_some());
+    assert!(ui.tag("dialog-tool").is_none(), "no tool on SQLite");
+    let path = ui.home.home.join("seed-real.sql");
+    type_file(&mut ui, &path);
+    ui.click("dialog-ok");
+    ui.until("the notice", |ui| ui.tag("notice").is_some());
+    let said = ui.value("notice");
+    assert!(said.as_str().is_some_and(|s| s.starts_with("Exported ") && s.ends_with(" to seed-real.sql.")), "{said}");
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains("CREATE TABLE customers"), "the table");
+    assert!(text.contains("'Customer 1'") && text.contains("'Customer 500'"), "every row");
+}
+
 /// The file name FILE ends in.
 fn file_name(ui: &mut Ui) -> String {
     let file = ui.value("dialog-file");
