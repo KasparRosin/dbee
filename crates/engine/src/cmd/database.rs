@@ -12,6 +12,8 @@
 //! tabs' refusals).
 
 mod export;
+mod my_export;
+mod sqlite_export;
 mod tools;
 
 use dbee_config::DbKind;
@@ -271,6 +273,9 @@ pub enum DatabaseError {
     ForeignKeyFails(ForeignKeyFails),
     /// `replaceRunning`: another session's swap holds this target.
     ReplaceRunning { target: String },
+    /// `forwardRefused`: the SSH server did not carry the tool's connection to `host:port` (it
+    /// refused the target, or could not reach it); `message` is its reason.
+    ForwardRefused { host: String, port: u16, message: String },
 }
 
 impl DatabaseError {
@@ -287,6 +292,7 @@ impl DatabaseError {
             DatabaseError::ReplaceRefused { .. } => "replaceRefused",
             DatabaseError::ForeignKeyFails(_) => "foreignKeyFails",
             DatabaseError::ReplaceRunning { .. } => "replaceRunning",
+            DatabaseError::ForwardRefused { .. } => "forwardRefused",
         }
     }
 
@@ -538,16 +544,7 @@ fn export(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
         let tables: Vec<Json> = s
             .state
             .connection(Which::Id(id))
-            .map(|c| {
-                c.catalog
-                    .schemas
-                    .iter()
-                    .filter(|sc| !sc.system)
-                    .flat_map(|sc| &sc.tables)
-                    .filter(|t| is_table(t.kind))
-                    .map(|t| json!({ "schema": t.table.schema, "table": t.table.name }))
-                    .collect()
-            })
+            .map(|c| counted_tables(c, database.as_deref()).map(|t| json!({ "schema": t.table.schema, "table": t.table.name })).collect())
             .unwrap_or_default();
         let tool = s.state.tools.iter().find(|(c, _)| *c == id).map(|(_, t)| t.clone());
         let needs_tool17 = needs_tool17(s, id, tool.as_ref());
@@ -569,14 +566,14 @@ fn export(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
     let keep_owners = p::bool_or(params, "keepOwners", false)?;
     let force = p::bool_or(params, "force", false)?;
     let path = needed_path(s, params, "path")?;
-    let ask = tools::export_ask(s, id, format == Some("sql"));
     let c = s.state.connection(Which::Id(id)).ok_or_else(|| super::disabled(super::NOT_CONNECTED))?;
-    if c.config.kind != DbKind::Postgres {
-        // MySQL, MariaDB and SQLite are not exported yet.
-        return Err(comes_later());
+    let kind = c.config.kind;
+    if kind != DbKind::Postgres && format == Some("archive") {
+        return Err(bad("only a PostgreSQL database exports as an archive; this one exports as plain SQL (`format: \"sql\"`)"));
     }
-    // An isolated run: the tool's target is checked like `connection.open`'s, before any tool
-    // starts (through SSH the SSH server counts).
+    let ask = tools::export_ask(s, id, kind == DbKind::Postgres && format == Some("sql"));
+    // An isolated run: the tool's target is checked like `connection.open`'s, before any tool or
+    // bridge starts (through SSH the SSH server counts; the bridge resolves the host itself).
     crate::allowed::check_target(s.allowed_targets.as_deref(), &c.config)?;
     // What `database.findTools` found, until LOOK AGAIN runs it again: a refusal or a missing
     // tool is answered at once (the export's job searches only without it).
@@ -598,7 +595,12 @@ fn export(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
         return Err(export::part_failed(&path, dbee_driver::PartError::NotAFile(path.clone())));
     }
     let password = c.credentials.password.clone().unwrap_or_default();
-    if dbee_dump::secrets::pgpass_line(&password).is_err() {
+    let unfit = match kind {
+        DbKind::Postgres => dbee_dump::secrets::pgpass_line(&password).is_err(),
+        DbKind::MySql | DbKind::MariaDb => dbee_dump::secrets::my_cnf_text(&password).is_err(),
+        DbKind::Sqlite => false,
+    };
+    if unfit {
         return Err(export::password_unfit());
     }
     // Armed, the fake runs from here on: after every real refusal (fakes-howto "What the fakes are").
@@ -606,32 +608,53 @@ fn export(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
     if s.fakes.is_some() {
         return Err(comes_later());
     }
-    let ask = ask.ok_or_else(|| super::disabled(super::NOT_CONNECTED))?;
+    if kind != DbKind::Sqlite && ask.is_none() {
+        return Err(super::disabled(super::NOT_CONNECTED));
+    }
     let own = database.as_deref().is_none_or(|d| d == c.config.database);
     let items = match (&tables, what) {
         (_, Some("structure")) => None,
         (Some(tables), _) => u64::try_from(tables.len()).ok(),
-        (None, _) if own => {
-            u64::try_from(c.catalog.schemas.iter().filter(|sc| !sc.system).flat_map(|sc| &sc.tables).filter(|t| is_table(t.kind)).count()).ok()
-        }
+        // MySQL and MariaDB: the catalog lists every database's tables, so any database's count is known.
+        (None, _) if own || kind != DbKind::Postgres => u64::try_from(counted_tables(c, database.as_deref()).count()).ok(),
         (None, _) => None,
+    };
+    let database = database.unwrap_or_else(|| c.config.database.clone());
+    let server = match kind {
+        DbKind::Postgres => export::pg_version(c.info.version_num),
+        _ => dbee_dump::tools::Version::parse(&c.info.version).unwrap_or(dbee_dump::tools::Version { major: 0, minor: 0, patch: 0 }),
+    };
+    let export = match kind {
+        DbKind::Postgres => export::Export::Pg(export::pg_export(what, format, tables, keep_owners)),
+        DbKind::MySql | DbKind::MariaDb => export::Export::My(export::my_export(what, tables)),
+        DbKind::Sqlite => export::Export::Sqlite,
     };
     let plan = export::Plan {
         connection: id,
-        database: database.unwrap_or_else(|| c.config.database.clone()),
+        database,
         config: c.config.clone(),
         password,
         tunnel: c.tunnel.clone(),
-        server: export::pg_version(c.info.version_num),
+        server,
         browse_tls: export::has_tls(c.info.tls),
         ask,
-        export: export::pg_export(what, format, tables, keep_owners),
+        export,
         path,
         force,
         allowed_dirs: s.allowed_dirs.clone(),
         items,
     };
     export::start(s, plan)
+}
+
+/// The tables an export of `database` counts, in the dialog, the progress and the result alike:
+/// on Postgres the connection's database's (every schema but the system's), on MySQL and
+/// MariaDB, whose catalog lists every database of the server as a schema, only `database`'s (the
+/// connection's when `None`); on SQLite the file's.
+fn counted_tables<'c>(c: &'c crate::state::Connected, database: Option<&str>) -> impl Iterator<Item = &'c dbee_core::TableInfo> {
+    let mysql = matches!(c.config.kind, DbKind::MySql | DbKind::MariaDb);
+    let database = database.unwrap_or(&c.config.database).to_owned();
+    c.catalog.schemas.iter().filter(move |sc| !sc.system && (!mysql || sc.name == database)).flat_map(|sc| &sc.tables).filter(|t| is_table(t.kind))
 }
 
 /// A table as the export counts it, in the dialog, the progress and the result alike: one with
@@ -1035,45 +1058,100 @@ mod tests {
         assert!(!path.exists());
     }
 
-    /// Through SSH, a target the SSH server refuses: the export says the forward's reason, not
-    /// the tool's "connection closed".
+    /// Through SSH, a target the SSH server refuses: the export says the forward's reason as
+    /// `forwardRefused`, not the tool's "connection closed": on Postgres (the loopback forward) and
+    /// on MySQL (the TLS bridge's channel).
     #[test]
     fn a_forward_the_ssh_server_refuses_says_why() {
         let db = dbee_testkit::require_testdb!();
-        let set = dbee_dump::tools::search(&dbee_dump::tools::ToolEnv::of_this_machine(Vec::new(), Vec::new()), ToolFamily::Postgres);
-        let tool = dbee_testkit::require_tool!(dbee_dump::tools::found_major(&set, ToolFamily::Postgres, 18), "pg_dump 18");
-        let server = db.server("pgnew").unwrap();
-        let home = dbee_testkit::temp_home(Some(&db.keys.plain), Some(&db.sshd.known_hosts_line));
+        let machine = dbee_dump::tools::ToolEnv::of_this_machine(Vec::new(), Vec::new());
+        for (name, family, major, user, database, kind) in [
+            ("pgnew", ToolFamily::Postgres, 18, "postgres", "dbee", dbee_config::DbKind::Postgres),
+            ("mysql80", ToolFamily::Mysql, 26, "root", "shop", dbee_config::DbKind::MySql),
+        ] {
+            let set = dbee_dump::tools::search(&machine, family);
+            let tool = dbee_testkit::require_tool!(dbee_dump::tools::found_major(&set, family, major), format!("{family:?} {major}"));
+            let server = db.server(name).unwrap();
+            let home = dbee_testkit::temp_home(Some(&db.keys.plain), Some(&db.sshd.known_hosts_line));
+            let mut s = Session::new(SessionOptions {
+                secrets: Some(Arc::new(MemoryStore::default())),
+                ssh: dbee_ssh::SshEnv { ssh_dir: Some(home.ssh_dir()), agent: dbee_ssh::AgentSource::None },
+                drivers: dbee_drivers::all(),
+                ..SessionOptions::default()
+            })
+            .unwrap();
+            s.set_tool_dirs(vec![tool.folder.clone()]);
+            let config = ConnectionConfig {
+                kind,
+                host: server.name.clone(),
+                port: server.service_port,
+                user: user.into(),
+                database: database.into(),
+                ssh: Some(dbee_config::SshConfig {
+                    host: "127.0.0.1".into(),
+                    port: db.sshd.port,
+                    user: db.sshd.user.clone(),
+                    auth: dbee_config::SshAuth::Key { path: None },
+                    ..dbee_config::SshConfig::default()
+                }),
+                ..ConnectionConfig::default()
+            };
+            s.run_blocking("connection.open", json!({ "config": config, "password": db.password }), T).unwrap();
+            // The sshd forwards only to the database ports: its own port 22 behind it is refused.
+            s.state.connection_mut(Which::Active).unwrap().config.port = 22;
+            let path = home.home.join("d.sql");
+            let e = s.run_blocking("database.export", json!({ "path": path, "format": "sql" }), T).unwrap_err();
+            assert_eq!(e.code(), "forwardRefused", "{name}: {e} {}", e.data());
+            assert_eq!((&e.data()["host"], &e.data()["port"]), (&json!(server.name), &json!(22)), "{name}: {}", e.data());
+            assert!(e.data()["message"].as_str().is_some_and(|m| !m.is_empty()), "{name}: {}", e.data());
+            let message = e.to_string();
+            assert!(message.contains(&format!("{}:22", server.name)) && message.contains("SSH"), "{name}: {message}");
+            assert!(!path.exists());
+        }
+    }
+
+    /// The TLS bridge resolves and connects to the host itself: an isolated run checks its
+    /// allowed targets before the bridge or any tool starts.
+    #[test]
+    fn isolated_run_refuses_a_target_before_the_bridge() {
+        let db = dbee_testkit::require_testdb!();
+        let server = db.server("mysql80").unwrap();
+        let dir = dbee_testkit::repo_root().join("target").join("testkit").join("database").join(dbee_testkit::unique("mystubs"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mark = dir.join("ran");
+        let stub = dir.join("mysqldump");
+        std::fs::write(
+            &stub,
+            format!(
+                "#!/bin/sh\necho \"$@\" >> '{}'\necho 'mysqldump  Ver 26.10.0 for Linux on x86_64 (MySQL Community Server - GPL)'\n",
+                mark.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
         let mut s = Session::new(SessionOptions {
             secrets: Some(Arc::new(MemoryStore::default())),
-            ssh: dbee_ssh::SshEnv { ssh_dir: Some(home.ssh_dir()), agent: dbee_ssh::AgentSource::None },
+            allowed_targets: Some(vec![("127.0.0.1".into(), server.port)]),
+            allowed_dirs: Some(vec![dir.clone()]),
             drivers: dbee_drivers::all(),
             ..SessionOptions::default()
         })
         .unwrap();
-        s.set_tool_dirs(vec![tool.folder.clone()]);
+        s.set_tool_dirs(vec![dir.clone()]);
         let config = ConnectionConfig {
-            host: server.name.clone(),
-            port: server.service_port,
-            user: "postgres".into(),
-            database: "dbee".into(),
-            ssh: Some(dbee_config::SshConfig {
-                host: "127.0.0.1".into(),
-                port: db.sshd.port,
-                user: db.sshd.user.clone(),
-                auth: dbee_config::SshAuth::Key { path: None },
-                ..dbee_config::SshConfig::default()
-            }),
+            kind: dbee_config::DbKind::MySql,
+            host: "127.0.0.1".into(),
+            port: server.port,
+            user: "root".into(),
+            database: "shop".into(),
             ..ConnectionConfig::default()
         };
         s.run_blocking("connection.open", json!({ "config": config, "password": db.password }), T).unwrap();
-        // The sshd forwards only to the database ports: its own port 22 behind it is refused.
-        s.state.connection_mut(Which::Active).unwrap().config.port = 22;
-        let path = home.home.join("d.dump");
-        let e = s.run_blocking("database.export", json!({ "path": path }), T).unwrap_err();
-        assert_ne!(e.code(), "toolFailed", "{e} {}", e.data());
-        let message = e.to_string();
-        assert!(message.contains(&format!("{}:22", server.name)) && message.contains("SSH"), "{message}");
-        assert!(!path.exists());
+        s.allowed_targets = Some(vec![("127.0.0.1".into(), 1)]);
+        let e = s.execute("database.export", json!({ "path": dir.join("d.sql") })).unwrap_err();
+        assert_eq!(e.code(), "config", "{e}");
+        assert!(!s.busy(), "refused before any job started");
+        assert!(!mark.exists(), "no tool was started, not even for its version");
+        assert!(!dir.join("d.sql").exists());
     }
 }
