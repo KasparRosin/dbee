@@ -190,7 +190,7 @@ pub fn search(env: &ToolEnv, family: ToolFamily) -> Search {
             }
             // A program another user could have replaced is never run, not even for its version.
             let not_trusted = reals.iter().find_map(|r| not_trusted(r));
-            let reported = if not_trusted.is_some() { None } else { probe(&file, &source.folder) };
+            let reported = if not_trusted.is_some() { None } else { probe(&real, &source.folder) };
             found.push(Found { tool: name, folder: source.folder.clone(), reported, picked: source.picked, not_trusted, real, suffix });
         }
     }

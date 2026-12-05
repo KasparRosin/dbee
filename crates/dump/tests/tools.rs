@@ -713,3 +713,24 @@ fn the_run_starts_the_file_the_search_checked() {
     assert_eq!(found[0].program(), std::fs::canonicalize(real.join("mysqldump")).unwrap());
     assert_eq!(found[0].path_of("mysqldump"), bin.join("mysqldump"), "listed by the path it was found by");
 }
+
+/// The version probe runs the file the search checked (links resolved), not the link: a link
+/// re-pointed after the check would otherwise run once unchecked.
+#[test]
+fn the_probe_runs_the_checked_file_not_the_link() {
+    let root = scratch("probe-real");
+    let log = root.join("ran.log");
+    let real = root.join("real");
+    pg_set(&real, "18.1", Some(&log));
+    let listed = root.join("listed");
+    std::fs::create_dir_all(&listed).unwrap();
+    for tool in ["pg_dump", "pg_restore"] {
+        std::os::unix::fs::symlink(real.join(tool), listed.join(tool)).unwrap();
+    }
+    let mut e = ToolEnv::listed_only(vec![listed.clone()], Vec::new(), std::slice::from_ref(&root));
+    e.path = Vec::new();
+    let found = search(&e, ToolFamily::Postgres);
+    assert_eq!(found.found.len(), 1, "{:?}", found.found);
+    let ran = log_lines(&log);
+    assert!(!ran.is_empty() && ran.iter().all(|l| l.starts_with(&*real.to_string_lossy())), "ran: {ran:?}");
+}
