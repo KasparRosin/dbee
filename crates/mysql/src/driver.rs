@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use dbee_config::DbKind;
 use dbee_core::{Catalog, ResultSet, TableRef, TableStructure};
-use dbee_driver::transfer::{RowsOut, StreamEnd};
+use dbee_driver::transfer::{RowsOut, StatementDone, StreamEnd};
 use dbee_driver::{ApplyError, ApplyGate, BoxFuture, Cancel, Connection, DbFuture, Driver, Limits, ServerInfo, Target, TransactionState};
 use dbee_sql::Dialect;
 
@@ -87,5 +87,9 @@ impl Connection for MySqlConnection {
 
     fn transaction(&self) -> BoxFuture<'_, TransactionState> {
         Box::pin(MySqlConnection::transaction(self))
+    }
+
+    fn import_statement<'a>(&'a self, sql: &'a [u8]) -> DbFuture<'a, StatementDone> {
+        Box::pin(MySqlConnection::import_statement(self, sql))
     }
 }
