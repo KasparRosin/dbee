@@ -962,6 +962,8 @@ mod tests {
         };
         let says = tool_says(&Tool::Known(serde_json::to_value(&state).unwrap()), "pg_dump", "");
         assert_eq!(says.state, "sandboxed");
+        assert_eq!(says.value["state"], "sandboxed", "tagged as itself");
+        assert_eq!(says.line.as_ref().map(|(_, danger)| *danger), Some(false), "drawn as a fact, not in the danger colour");
         assert_eq!(
             says.line.map(|(w, _)| w.to_string()).as_deref(),
             Some("Exporting and importing a PostgreSQL database needs the .deb, .rpm or AppImage build of dbee.")
