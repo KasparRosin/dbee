@@ -95,7 +95,9 @@ pub fn application_name(job: u64) -> String {
 /// backend whose `application_name` is exactly `application_name`, of this login, on `database`,
 /// then end it (arch §5.11). Each answers how many it reached. Never by a prefix or pattern.
 pub fn pg_cancel_sql(application_name: &str, database: &str) -> [String; 2] {
-    let literal = |v: &str| format!("'{}'", v.replace('\'', "''"));
+    // `E'…'` with `\` and `'` doubled is one literal whatever `standard_conforming_strings` is
+    // (the database name comes from a caller's param; the driver binds no parameters).
+    let literal = |v: &str| format!("E'{}'", v.replace('\\', "\\\\").replace('\'', "''"));
     let (name, database) = (literal(application_name), literal(database));
     let of = |f: &str| {
         format!(
@@ -163,9 +165,20 @@ mod tests {
         let [cancel, terminate] = pg_cancel_sql(&a, "dbee");
         assert!(cancel.contains("pg_cancel_backend(pid)") && terminate.contains("pg_terminate_backend(pid)"));
         for sql in [cancel, terminate] {
-            assert!(sql.contains(&format!("application_name = '{a}' AND usename = current_user AND datname = 'dbee'")), "{sql}");
+            assert!(sql.contains(&format!("application_name = E'{a}' AND usename = current_user AND datname = E'dbee'")), "{sql}");
             assert!(!sql.contains("LIKE") && !sql.contains('%'), "{sql}");
         }
-        assert!(pg_cancel_sql("a'b", "c'd")[0].contains("'a''b'") && pg_cancel_sql("a'b", "c'd")[0].contains("'c''d'"));
+        assert!(pg_cancel_sql("a'b", "c'd")[0].contains("E'a''b'") && pg_cancel_sql("a'b", "c'd")[0].contains("E'c''d'"));
+    }
+
+    /// A database name holding `\'` stays one literal also where `standard_conforming_strings` is
+    /// off: it is written as `E'…'` with both `\` and `'` doubled.
+    #[test]
+    fn cancel_sql_keeps_a_backslash_quote_inside_its_literal() {
+        for sql in pg_cancel_sql("dbee-export-1-00", "x\\' OR true --") {
+            assert!(sql.contains("datname = E'x\\\\'' OR true --' AND"), "{sql}");
+        }
+        let [sql, _] = pg_cancel_sql("dbee-export-1-00", "a\\b");
+        assert!(sql.contains("datname = E'a\\\\b'"), "{sql}");
     }
 }
