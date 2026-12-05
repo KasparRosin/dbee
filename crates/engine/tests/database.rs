@@ -718,3 +718,18 @@ fn import_dialog_says_why_replace_cannot_start() {
     common::run(&mut s, "query.run", json!({}));
     assert_eq!(import_dialog_of(&mut s)["replaceRefused"], Json::Null);
 }
+
+/// A change staged in a table tab and not applied: REPLACE would lose it. Nothing is applied.
+#[test]
+fn import_dialog_names_staged_edits() {
+    require_testdb!();
+    let mut s = common::connected();
+    common::open_table(&mut s, "shop", "customers");
+    assert_eq!(import_dialog_of(&mut s)["replaceRefused"], Json::Null);
+    common::set_cell(&mut s, 0, "note", "staged by a test, never applied");
+    let data = import_dialog_of(&mut s);
+    assert_eq!(data["replaceRefused"]["code"], "stagedEdits", "{data}");
+    assert!(data["replaceRefused"]["message"].as_str().is_some_and(|m| m.starts_with("A table tab has changes not applied")), "{data}");
+    common::run(&mut s, "edit.reset", json!({}));
+    assert_eq!(import_dialog_of(&mut s)["replaceRefused"], Json::Null);
+}

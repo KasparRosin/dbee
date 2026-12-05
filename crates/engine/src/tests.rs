@@ -983,7 +983,8 @@ fn m4_commands_answer_comes_later() {
     let import = s.state.open_import(c, crate::cmd::import::ImportInto::Table(TableRef { schema: "shop".into(), name: "orders".into() }));
     s.state.active = Some(query);
     // `table.export`, `schema.exportTables`, `query.export` (`crates/engine/tests/export.rs`,
-    // `query_export.rs`) and `database.findTools` (`cmd::database`'s tests) run.
+    // `query_export.rs`), `database.findTools` (`cmd::database`'s tests) and `database.inspectFile`
+    // (`crates/engine/tests/database_import.rs`) run.
     let runs = [
         (
             "table.import",
@@ -992,7 +993,6 @@ fn m4_commands_answer_comes_later() {
         ("schema.importNewTable", json!({ "schema": "shop", "path": "/tmp/in.json", "newColumns": [{ "from": "a", "name": "a", "type": "text" }] })),
         ("import.preview", json!({ "tab": import.0, "path": "/tmp/in.csv", "encoding": "windows-1257", "rows": 100 })),
         ("database.import", json!({ "path": "/tmp/shop.dump", "into": "replace" })),
-        ("database.inspectFile", json!({ "path": "/tmp/shop.dump" })),
         ("database.setTool", json!({ "family": "postgres", "path": null })),
         ("database.undoInterrupted", json!({ "journal": "1" })),
     ];
@@ -1402,6 +1402,7 @@ fn database_error_data_shapes() {
         what_to_do: None,
         tool: None,
         older_target: Some(versions),
+        suggested_name: Some("shop_2026_12_04".into()),
     };
     assert_eq!(
         serde_json::to_value(&facts).unwrap(),
@@ -1414,6 +1415,7 @@ fn database_error_data_shapes() {
             "objects": { "tables": 48, "views": 3, "routines": 0, "triggers": 0, "events": 0 },
             "fits": true, "why": null, "whatToDo": null, "tool": null,
             "olderTarget": { "file": "PostgreSQL 18", "server": "PostgreSQL 14" },
+            "suggestedName": "shop_2026_12_04",
         })
     );
     let plain = FileFacts { kind: DumpKind::Sql, ..Default::default() };

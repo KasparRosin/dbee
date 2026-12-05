@@ -12,6 +12,8 @@
 //! tabs' refusals).
 
 mod export;
+mod import;
+mod inspect;
 mod my_export;
 mod sqlite_export;
 mod tools;
@@ -442,6 +444,10 @@ pub struct FileFacts {
     /// errors say what it cannot take.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub older_target: Option<Versions>,
+    /// The name NEW DATABASE proposes: the file's database and the day it was made
+    /// (`shop_2026_12_04`), else the file's name; lower case, other characters `_`; cut to the
+    /// engine's limit on a character boundary; `_2`, `_3`, … when the server has that name.
+    pub suggested_name: Option<String>,
 }
 
 /// The server a file was dumped from, as far as its header says.
@@ -700,12 +706,23 @@ fn import(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
         });
         return open_dialog(s, "importDatabase", data);
     }
-    needed_path(s, params, "path")?;
-    p::opt_one_of(params, "into", &["new", "replace"])?.ok_or_else(|| bad("`into` is required (\"new\" or \"replace\")"))?;
-    p::opt_str(params, "name")?;
+    let path = needed_path(s, params, "path")?;
+    let into = p::opt_one_of(params, "into", &["new", "replace"])?.ok_or_else(|| bad("`into` is required (\"new\" or \"replace\")"))?;
+    let name = p::opt_str(params, "name")?.map(str::to_owned);
     transfer_path(s, params, "file")?;
     tables_param(params, "tables")?;
-    p::bool_or(params, "keepOwners", false)?;
+    let keep_owners = p::bool_or(params, "keepOwners", false)?;
+    // Armed, the fake runs from here on: after every real refusal.
+    #[cfg(feature = "fakes")]
+    if s.fakes.is_some() {
+        return Err(comes_later());
+    }
+    let kind = s.state.connection(Which::Id(id)).map(|c| c.config.kind);
+    if kind == Some(DbKind::Postgres) && into == "new" {
+        let name = name.ok_or_else(|| bad("`name` is required for a new database"))?;
+        import::check_name(&name)?;
+        return import::start(s, import::NewDatabase { connection: id, path, name, keep_owners });
+    }
     Err(comes_later())
 }
 
@@ -731,9 +748,7 @@ fn replace_refused(s: &Session, id: ConnectionId) -> Option<Words> {
 }
 
 fn inspect_file(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
-    connection_param(s, params)?;
-    needed_path(s, params, "path")?;
-    Err(comes_later())
+    inspect::inspect_file(s, params)
 }
 
 /// Searches for the connection's export tool in a job (a search may take minutes: 32 candidates,
@@ -1197,5 +1212,19 @@ mod tests {
         assert!(!s.busy(), "refused before any job started");
         assert!(!mark.exists(), "no tool was started, not even for its version");
         assert!(!dir.join("d.sql").exists());
+    }
+
+    /// A replace interrupted earlier on the connection is named before any other reason.
+    #[test]
+    fn replace_refused_names_an_interrupted_replace() {
+        let mut s = Session::new(SessionOptions::default()).unwrap();
+        let id = crate::ConnectionId(7);
+        assert_eq!(super::replace_refused(&s, id), None);
+        s.state.leftovers.push(super::Leftover { connection: id, journal: "j1".into(), target: "shop".into() });
+        let w = super::replace_refused(&s, id).unwrap();
+        assert_eq!(w.code, "interruptedReplace");
+        assert!(w.message.contains("shop") && w.message.contains("Undo it"), "{}", w.message);
+        // Another connection's leftover is not this one's.
+        assert_eq!(super::replace_refused(&s, crate::ConnectionId(8)), None);
     }
 }
