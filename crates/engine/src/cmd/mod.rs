@@ -103,9 +103,20 @@ fn test_specs() -> &'static [CommandSpec] {
     &[]
 }
 
+/// `test.fakeTransfer`, with the `fakes` feature.
+#[cfg(feature = "fakes")]
+fn fake_specs() -> &'static [CommandSpec] {
+    crate::transfers::fakes::SPECS
+}
+
+#[cfg(not(feature = "fakes"))]
+fn fake_specs() -> &'static [CommandSpec] {
+    &[]
+}
+
 /// Every registered command.
 pub(crate) fn specs() -> impl Iterator<Item = &'static CommandSpec> {
-    GROUPS.iter().flat_map(|g| g.iter()).chain(test_specs())
+    GROUPS.iter().flat_map(|g| g.iter()).chain(test_specs()).chain(fake_specs())
 }
 
 pub(crate) fn find(id: &str) -> Option<&'static CommandSpec> {

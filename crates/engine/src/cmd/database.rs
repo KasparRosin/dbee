@@ -449,8 +449,11 @@ fn table_items<S: serde::Serializer>(tables: &Option<Vec<TableRef>>, s: S) -> Re
 // ---- hooks the shared files call ---------------------------------------------------------------
 
 /// Called once a connect or reconnect of connection `id` has succeeded, after it joined the state:
-/// where leftovers are looked for (arch §5.7). Nothing yet (M4.36).
-pub(crate) fn after_connect(_s: &mut Session, _id: ConnectionId) {}
+/// where leftovers are looked for (arch §5.7). Nothing yet (M4.36) but the fakes' leftover.
+pub(crate) fn after_connect(_s: &mut Session, _id: ConnectionId) {
+    #[cfg(feature = "fakes")]
+    crate::transfers::fakes::after_connect(_s, _id);
+}
 
 /// Why table `table` of connection `id` refuses loads, counts, Apply and refresh now: a replace of
 /// its database runs (`Connected::replacing`, flows-db §4.3). `None` until M4.36 brings it.

@@ -8,11 +8,16 @@
 //! The skeleton (M4.1) holds the types and the checks; the jobs come with their commands' cards.
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
 use dbee_core::TableRef;
+use serde::Serialize;
 use serde_json::json;
+
+#[cfg(feature = "fakes")]
+pub(crate) mod fakes;
 
 use crate::jobs::Stop;
 use crate::{ConnectionId, JobId, Json, Session, TabId};
@@ -95,20 +100,212 @@ pub struct Transfer {
     pub started: Instant,
     /// What `export.cancel` and `import.cancel` set.
     pub(crate) stop: Arc<Stop>,
+    /// What the job has done so far; the job writes it, the UI reads it each frame.
+    pub progress: Arc<Progress>,
 }
 
 impl Transfer {
-    /// As `document.inspect` lists it (arch §3.3); the counts join with the progress.
+    /// As `document.inspect` lists it (arch §3.3), with its progress.
     pub fn summary(&self) -> Json {
+        let p = &self.progress;
+        let (object, step) = p.words();
         json!({
             "job": self.job,
             "kind": self.kind.id(),
             "connection": self.connection,
             "from": self.from.to_json(),
             "file": self.file,
+            "rows": p.rows.load(Ordering::Relaxed),
+            "total": p.total(),
+            "bytes": p.bytes.load(Ordering::Relaxed),
+            "bytesTotal": p.bytes_total(),
+            "itemsDone": p.items_done.load(Ordering::Relaxed),
+            "itemsTotal": p.items_total(),
+            "share": p.share(),
+            "object": object,
+            "step": step.map(Step::id),
+            "cancellable": step != Some(Step::Committing),
             "stopping": self.stop.is_set(),
             "ms": u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX),
         })
+    }
+}
+
+/// What a transfer does when it is not just working (arch §3.3 `step`); the UI words it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Step {
+    /// The COMMIT: it cannot be stopped any more.
+    Committing,
+    /// A MySQL-family replace's swap.
+    Swapping,
+    /// A MySQL-family undo, also after a cancel.
+    Undoing,
+    /// Helpers being dropped.
+    Cleaning,
+}
+
+impl Step {
+    /// `committing`, `swapping`, `undoing` or `cleaning`.
+    pub fn id(self) -> &'static str {
+        match self {
+            Step::Committing => "committing",
+            Step::Swapping => "swapping",
+            Step::Undoing => "undoing",
+            Step::Cleaning => "cleaning",
+        }
+    }
+
+    /// The step named `id`.
+    pub fn parse(id: &str) -> Option<Step> {
+        [Step::Committing, Step::Swapping, Step::Undoing, Step::Cleaning].into_iter().find(|s| s.id() == id)
+    }
+}
+
+/// A transfer's progress, written by its job without a call into the session (arch §3.3). M4.3
+/// moves it to `dbee_driver::transfer`, where both lanes' jobs write it.
+#[derive(Debug)]
+pub struct Progress {
+    pub rows: AtomicU64,
+    pub bytes: AtomicU64,
+    pub items_done: AtomicU64,
+    /// The totals, [`UNKNOWN`] while not known.
+    total: AtomicU64,
+    bytes_total: AtomicU64,
+    items_total: AtomicU64,
+    /// The object worked on and the step, as one so they are read together.
+    words: Mutex<(Option<String>, Option<Step>)>,
+}
+
+const UNKNOWN: u64 = u64::MAX;
+
+impl Default for Progress {
+    fn default() -> Progress {
+        Progress::new(None, None, None)
+    }
+}
+
+impl Progress {
+    /// A progress with the totals known at the start (`None`: not known).
+    pub fn new(total: Option<u64>, bytes_total: Option<u64>, items_total: Option<u64>) -> Progress {
+        let at = |n: Option<u64>| AtomicU64::new(n.unwrap_or(UNKNOWN));
+        Progress {
+            rows: AtomicU64::new(0),
+            bytes: AtomicU64::new(0),
+            items_done: AtomicU64::new(0),
+            total: at(total),
+            bytes_total: at(bytes_total),
+            items_total: at(items_total),
+            words: Mutex::new((None, None)),
+        }
+    }
+
+    fn known(v: &AtomicU64) -> Option<u64> {
+        Some(v.load(Ordering::Relaxed)).filter(|n| *n != UNKNOWN)
+    }
+
+    pub fn total(&self) -> Option<u64> {
+        Progress::known(&self.total)
+    }
+
+    pub fn bytes_total(&self) -> Option<u64> {
+        Progress::known(&self.bytes_total)
+    }
+
+    pub fn items_total(&self) -> Option<u64> {
+        Progress::known(&self.items_total)
+    }
+
+    /// How far it is, 0 to 1: by items when counted, else by bytes, else by rows; `None` when no
+    /// total is known.
+    pub fn share(&self) -> Option<f64> {
+        let of =
+            |done: &AtomicU64, total: Option<u64>| total.filter(|t| *t > 0).map(|t| (done.load(Ordering::Relaxed) as f64 / t as f64).clamp(0.0, 1.0));
+        of(&self.items_done, self.items_total()).or_else(|| of(&self.bytes, self.bytes_total())).or_else(|| of(&self.rows, self.total()))
+    }
+
+    /// The object worked on and the step.
+    pub fn words(&self) -> (Option<String>, Option<Step>) {
+        self.words.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    pub fn set_object(&self, object: Option<String>) {
+        self.words.lock().unwrap_or_else(PoisonError::into_inner).0 = object;
+    }
+
+    pub fn set_step(&self, step: Option<Step>) {
+        self.words.lock().unwrap_or_else(PoisonError::into_inner).1 = step;
+    }
+}
+
+/// A warning a finished transfer carries in its result's `warnings` (arch §3.3): a stable code, the
+/// object it is about, and a sentence the UI may show as it is.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Warning {
+    /// `sequenceNotAdvanced`, `contentlessFullText`, `settingDropped` or `routineGrantsNotKept`.
+    pub code: String,
+    pub object: Option<String>,
+    pub message: String,
+}
+
+/// The codes a [`Warning`] has so far.
+pub const WARNING_CODES: &[&str] = &["sequenceNotAdvanced", "contentlessFullText", "settingDropped", "routineGrantsNotKept"];
+
+/// The errors of the export and import commands (contract §3.5, arch §3.2 `badMapping`) with
+/// their `data`; [`TransferError::into_error`] makes the `EngineError::Db` a command answers.
+/// `row` is the 1-based data record, `line` the file's line (CSV and JSON Lines).
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(untagged)]
+pub enum TransferError {
+    /// `server`: the server refused a row.
+    #[serde(rename_all = "camelCase")]
+    Server {
+        server_code: String,
+        detail: Option<String>,
+        hint: Option<String>,
+        row: Option<u64>,
+        line: Option<u64>,
+        column: Option<String>,
+        table_column: Option<String>,
+    },
+    /// `connectionLost`: the connection broke; an import was rolled back by the server.
+    ConnectionLost { row: Option<u64> },
+    /// `sameKey`: `sameKey: "stop"` met a key that is there: column → value.
+    SameKey { row: u64, line: Option<u64>, key: Json },
+    /// `badValue`: a value the chosen number or date format cannot read.
+    BadValue { row: u64, line: Option<u64>, column: String, value: String },
+    /// `badFile`: not CSV or JSON as expected (a ragged row, bad JSON, not UTF-8).
+    BadFile { path: PathBuf, row: Option<u64>, line: Option<u64>, message: String },
+    /// `file`: the file cannot be opened, read, written or renamed.
+    File { path: PathBuf, os: String },
+    /// `noColumns`: no file column matches a table column.
+    #[serde(rename_all = "camelCase")]
+    NoColumns { file_columns: Vec<String> },
+    /// `badMapping`: a `columns` entry refused (arch §3.2); `why` is `noSuchColumn`, `twice`,
+    /// `noSuchFileColumn`, `ambiguousFileColumn`, `generated`, `needsValue` or `noColumns`.
+    BadMapping { column: String, why: String },
+    /// `cancelled`: stopped; nothing written, no file left.
+    Cancelled {},
+}
+
+impl TransferError {
+    /// The error's `code`.
+    pub fn code(&self) -> &'static str {
+        match self {
+            TransferError::Server { .. } => "server",
+            TransferError::ConnectionLost { .. } => "connectionLost",
+            TransferError::SameKey { .. } => "sameKey",
+            TransferError::BadValue { .. } => "badValue",
+            TransferError::BadFile { .. } => "badFile",
+            TransferError::File { .. } => "file",
+            TransferError::NoColumns { .. } => "noColumns",
+            TransferError::BadMapping { .. } => "badMapping",
+            TransferError::Cancelled {} => "cancelled",
+        }
+    }
+
+    /// The error a command answers, `message` being its plain first line.
+    pub fn into_error(self, message: impl Into<String>) -> crate::EngineError {
+        crate::EngineError::Db { code: self.code(), message: message.into(), data: serde_json::to_value(&self).unwrap_or_default() }
     }
 }
 

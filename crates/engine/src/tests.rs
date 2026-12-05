@@ -1047,6 +1047,7 @@ fn running_transfer(s: &mut Session, kind: crate::transfers::TransferKind) -> cr
         file: Some("/tmp/orders.csv".into()),
         started: Instant::now(),
         stop: Arc::default(),
+        progress: Arc::default(),
     });
     job
 }

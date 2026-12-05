@@ -307,6 +307,9 @@ pub struct Session {
     pub(crate) config_dir: Option<PathBuf>,
     /// Folders searched for the database tools before `PATH` ([`Session::set_tool_dirs`]).
     pub(crate) tool_dirs: Vec<PathBuf>,
+    /// The fakes, once `test.fakeTransfer` armed them (the `fakes` feature, [`transfers::fakes`]).
+    #[cfg(feature = "fakes")]
+    pub(crate) fakes: Option<transfers::fakes::Fakes>,
     journal: Vec<(String, Json)>,
     value_cache: view::Cache,
 }
@@ -350,6 +353,8 @@ impl Session {
             update_check_enabled,
             config_dir: o.config_dir,
             tool_dirs: Vec::new(),
+            #[cfg(feature = "fakes")]
+            fakes: None,
             journal: Vec::new(),
             value_cache: view::Cache::default(),
         })
@@ -388,6 +393,10 @@ impl Session {
             _ => return Err(EngineError::BadParams { id: id.to_string(), msg: "params must be a JSON object".into() }),
         };
         let mut result = self.guarded(id, |s| (spec.run)(s, &params));
+        #[cfg(feature = "fakes")]
+        {
+            result = transfers::fakes::instead(self, spec.id, &params, result);
+        }
         if let Err(EngineError::BadParams { id: named, .. } | EngineError::Disabled { id: named, .. }) = &mut result
             && named.is_empty()
         {
