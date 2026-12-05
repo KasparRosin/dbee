@@ -191,12 +191,17 @@ impl<'a> Dialog<'a> {
                     ui.spacing_mut().item_spacing.y = DIALOG_BODY_GAP;
                     body(ui, &mut buttons);
                     // The control the keyboard just reached is scrolled into view (egui leaves it
-                    // where it is).
+                    // where it is). Not in a frame with a press: reading a response then gives up
+                    // the keyboard (egui's click-elsewhere rule), so a field focused in the frame
+                    // of the click that opened the dialog would lose it; and a click lands on
+                    // what is in view anyway.
                     let kept = id.with("focus");
                     let focused = ui.memory(|m| m.focused());
+                    let pressed = ui.input(|i| i.pointer.any_pressed() || i.pointer.any_click());
                     if ui.data(|d| d.get_temp::<Option<Id>>(kept)) != Some(focused) {
                         ui.data_mut(|d| d.insert_temp(kept, focused));
-                        if let Some(r) = focused.and_then(|f| ui.ctx().read_response(f)).filter(|r| ui.min_rect().contains_rect(r.rect)) {
+                        let reached = focused.filter(|_| !pressed).and_then(|f| ui.ctx().read_response(f));
+                        if let Some(r) = reached.filter(|r| ui.min_rect().contains_rect(r.rect)) {
                             ui.scroll_to_rect(r.rect, None);
                         }
                     }
@@ -761,5 +766,60 @@ mod tests {
             assert!(close(card.width(), want), "{window:?}: {want} wide: {card:?}");
             assert!(close(card.center().x, window.x / 2.0), "{window:?}: centred: {card:?}");
         }
+    }
+
+    /// A dialog opened by a click (press and release in one frame, as the control channel clicks)
+    /// whose field asks for the keyboard in that frame keeps it: what is typed next arrives.
+    /// egui gives the keyboard up for a press elsewhere whenever a widget's response is read in
+    /// the press's frame, so the body must not read the field's response then.
+    #[test]
+    fn a_field_focused_in_the_opening_clicks_frame_takes_what_is_typed() {
+        #[derive(Default)]
+        struct S {
+            open: bool,
+            asked: bool,
+            typed: String,
+        }
+        let mut ready = false;
+        let mut h = Harness::builder().with_size(WINDOW).build_ui_state(
+            move |ui, s: &mut S| {
+                if !ready {
+                    showcase::prepare(ui.ctx(), Theme::Light);
+                    ready = true;
+                    return;
+                }
+                if ui.add(BoxButton::outline("Fill from URL")).clicked() {
+                    s.open = true;
+                }
+                if !s.open {
+                    return;
+                }
+                let S { asked, typed, .. } = s;
+                Dialog::new(Id::new("dialog-test"), "Fill from URL")
+                    .body(|ui, _| {
+                        let field = ui.add(Input::data(typed).id(Id::new("dialog-url")));
+                        if !*asked {
+                            field.request_focus();
+                            *asked = true;
+                        }
+                    })
+                    .buttons([Button::primary("Fill", "dialog-ok"), Button::outline("Cancel", "dialog-cancel")])
+                    .show(ui.ctx());
+            },
+            S::default(),
+        );
+        h.run();
+        let at = h.get_by_label("Fill from URL").rect().center();
+        h.event(egui::Event::PointerMoved(at));
+        h.run();
+        for pressed in [true, false] {
+            h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
+        }
+        h.step();
+        assert!(h.state().open, "the click opened it");
+        h.step();
+        h.event(egui::Event::Text("postgres://db/shop".into()));
+        h.run();
+        assert_eq!(h.state().typed, "postgres://db/shop");
     }
 }
