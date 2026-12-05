@@ -14,7 +14,10 @@
 //! passes with `--env-file`, so `exec`, `port` and `cp` parse the compose file the same way `up` did.
 //!
 //! `up` is idempotent: running containers and existing credentials are reused, so the seed runs
-//! once. New credentials (no earlier `compose.env` or `env.json`) start from a clean project.
+//! once. The containers are shared by every checkout and worktree on the machine, each with its own
+//! `target/testdb`: when they exist, `up` takes their credentials from them and leaves them alone
+//! unless run in the checkout that made them ([`plan_up`]), and `down` runs only there. New
+//! credentials (no earlier `compose.env` or `env.json`, and no containers) start from a clean project.
 
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
@@ -402,9 +405,15 @@ pub fn docker_available() -> bool {
 /// image a new id, so `up --build` would recreate `init` and `sshd`. The variable does this for
 /// any Compose; the compose file's `provenance`/`sbom` keys are refused by older ones (GitHub's).
 fn compose(root: &Path) -> Command {
+    compose_with(root, &compose_file(root))
+}
+
+/// [`compose`] with another checkout's compose file `file` (the one the running servers were made
+/// from, [`plan_up`]); the env file is still this checkout's.
+fn compose_with(root: &Path, file: &Path) -> Command {
     let mut c = Command::new("docker");
     c.current_dir(root).stdin(Stdio::null()).env("BUILDX_NO_DEFAULT_ATTESTATIONS", "1");
-    c.arg("compose").args(["-p", PROJECT, "-f"]).arg(compose_file(root));
+    c.arg("compose").args(["-p", PROJECT, "-f"]).arg(file);
     let env_file = compose_env_path(root);
     let in_file = std::fs::read_to_string(&env_file).ok();
     if in_file.is_some() {
@@ -511,6 +520,170 @@ fn existing_vars(root: &Path) -> Option<ComposeVars> {
     vars.current().then_some(vars)
 }
 
+/// A container of the project, as `docker inspect` reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Found {
+    /// Its compose service (`com.docker.compose.service`).
+    service: String,
+    /// The compose file it was created from (`com.docker.compose.project.config_files`).
+    config_file: PathBuf,
+    image: String,
+    /// Its environment, `NAME=value` lines.
+    env: Vec<String>,
+    /// `running`, `exited`, …
+    state: String,
+    /// Its health check's status, when it has one.
+    health: Option<String>,
+    exit_code: i64,
+}
+
+/// The containers in `docker inspect`'s output; an entry without a service label is not one.
+fn found_from_inspect(v: &Value) -> Vec<Found> {
+    let text = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).map(str::to_owned);
+    let one = |c: &Value| {
+        let (config, state) = (c.get("Config")?, c.get("State")?);
+        let labels = config.get("Labels")?;
+        Some(Found {
+            service: text(labels, "com.docker.compose.service")?,
+            config_file: text(labels, "com.docker.compose.project.config_files")?.into(),
+            image: text(config, "Image")?,
+            env: config
+                .get("Env")
+                .and_then(Value::as_array)
+                .map(|e| e.iter().filter_map(|l| l.as_str().map(str::to_owned)).collect())
+                .unwrap_or_default(),
+            state: text(state, "Status")?,
+            health: state.get("Health").and_then(|h| text(h, "Status")),
+            exit_code: state.get("ExitCode").and_then(Value::as_i64).unwrap_or(-1),
+        })
+    };
+    v.as_array().map(|a| a.iter().filter_map(one).collect()).unwrap_or_default()
+}
+
+/// The project's containers. None is an empty list.
+fn project_containers() -> Result<Vec<Found>, String> {
+    let mut ps = Command::new("docker");
+    ps.stdin(Stdio::null()).args(["ps", "--all", "--quiet", "--filter", &format!("label=com.docker.compose.project={PROJECT}")]);
+    let ids = run_captured(ps, "docker ps (the test servers' containers)")?;
+    let ids: Vec<&str> = ids.split_whitespace().collect();
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut inspect = Command::new("docker");
+    inspect.stdin(Stdio::null()).arg("inspect").args(&ids);
+    let out = run_captured(inspect, "docker inspect (the test servers' containers)")?;
+    let v: Value = serde_json::from_str(&out).map_err(|e| format!("docker inspect: {e}"))?;
+    Ok(found_from_inspect(&v))
+}
+
+/// The compose file the containers were made from: one for all of them, else `Err`.
+fn owner(found: &[Found]) -> Result<Option<&Path>, String> {
+    let Some(first) = found.first() else { return Ok(None) };
+    match found.iter().find(|f| f.config_file != first.config_file) {
+        None => Ok(Some(&first.config_file)),
+        Some(other) => Err(format!(
+            "the test servers were made from two compose files ({} and {}): run `cargo xtask testdb down` in one of those checkouts",
+            first.config_file.display(),
+            other.config_file.display()
+        )),
+    }
+}
+
+/// The checkout a compose file `<checkout>/xtask/testdb/compose.yml` belongs to.
+fn checkout_of(compose_file: &Path) -> &Path {
+    compose_file.ancestors().nth(3).unwrap_or(compose_file)
+}
+
+/// The credentials and images the containers run with, read from their environment; `None` when
+/// a container they come from is missing.
+fn running_vars(found: &[Found]) -> Option<ComposeVars> {
+    let var = |service: &str, name: &str| {
+        let f = found.iter().find(|f| f.service == service)?;
+        f.env.iter().find_map(|l| l.strip_prefix(name)?.strip_prefix('=')).map(str::to_owned)
+    };
+    let mut images = Vec::new();
+    for s in &SERVICES {
+        images.push((image_var(s.name), found.iter().find(|f| f.service == s.name)?.image.clone()));
+    }
+    Some(ComposeVars {
+        password: var("sshd", VAR_PASSWORD)?,
+        passphrase: var("init", VAR_PASSPHRASE)?,
+        hosts: var("init", VAR_HOSTS)?,
+        forwards: var("sshd", VAR_FORWARDS)?,
+        images,
+    })
+}
+
+/// Every server runs and is healthy, and `init` finished.
+fn all_ready(found: &[Found]) -> bool {
+    let ready = |name: &str| found.iter().any(|f| f.service == name && f.state == "running" && f.health.as_deref() == Some("healthy"));
+    SERVICES.iter().all(|s| ready(s.name)) && ready("sshd") && found.iter().any(|f| f.service == "init" && f.state == "exited" && f.exit_code == 0)
+}
+
+/// What `up` does, decided from the project's containers before it touches any.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Plan {
+    /// The credentials and images to write to `compose.env`; `None`: new credentials.
+    vars: Option<ComposeVars>,
+    /// `down -v` first, to clear volumes made with other credentials.
+    clean: bool,
+    /// `up --build` with this compose file; `None`: the servers run, `up` leaves them alone.
+    up: Option<PathBuf>,
+}
+
+/// `up`'s decision. `found` are the project's containers, `own` this checkout's compose file,
+/// `own_vars` its `compose.env` ([`existing_vars`]), and `owner_exists` whether the compose file
+/// the containers were made from is still there.
+///
+/// The containers are shared by every checkout on the machine, and `docker compose up` recreates
+/// a container whose definition differs from the one it was made with: other credentials, or a
+/// compose file at another path (the database servers bind-mount their seed from beside it). So
+/// when containers exist, their own credentials are used, and only the checkout that made them
+/// runs `up` with its own file; another checkout runs it with that one, and only to start what
+/// does not run. Only a project without containers is cleaned or made new.
+fn plan_up(found: &[Found], own: &Path, own_vars: Option<ComposeVars>, owner_exists: bool) -> Result<Plan, String> {
+    let Some(owner) = owner(found)? else {
+        return Ok(Plan { clean: own_vars.is_none(), vars: own_vars, up: Some(own.to_path_buf()) });
+    };
+    let made_in = checkout_of(owner).display();
+    let vars = running_vars(found)
+        .ok_or_else(|| format!("the test servers made in {made_in} are incomplete: run `cargo xtask testdb down` there, then `up`"))?;
+    if !vars.current() {
+        return Err(format!(
+            "the test servers made in {made_in} run other images or services than this checkout's SERVICES: \
+             they are left alone; replacing them is `cargo xtask testdb down` there, then `up`"
+        ));
+    }
+    let up = if owner == own {
+        Some(own.to_path_buf())
+    } else if all_ready(found) {
+        None
+    } else if owner_exists {
+        Some(owner.to_path_buf())
+    } else {
+        return Err(format!(
+            "some test servers do not run, and {}, which they were made from, is gone: run `cargo xtask testdb down`, then `up`",
+            owner.display()
+        ));
+    };
+    Ok(Plan { vars: Some(vars), clean: false, up })
+}
+
+/// `down`'s decision: refused when no container was made in this checkout and one was made in
+/// another that is still there (`exists`), as other checkouts may be using them.
+fn check_down(found: &[Found], own: &Path, exists: impl Fn(&Path) -> bool) -> Result<(), String> {
+    if found.iter().any(|f| f.config_file == own) {
+        return Ok(());
+    }
+    match found.iter().find(|f| exists(&f.config_file)) {
+        Some(f) => Err(format!(
+            "the test servers were made in {} and other checkouts may be using them: run `cargo xtask testdb down` there",
+            checkout_of(&f.config_file).display()
+        )),
+        None => Ok(()),
+    }
+}
+
 fn compose_port(root: &Path, service: &str, port: u16) -> Result<u16, String> {
     let mut c = compose(root);
     c.args(["port", service, &port.to_string()]);
@@ -582,21 +755,26 @@ pub fn up(root: &Path) -> Result<Env, String> {
     if !docker_available() {
         return Err("Docker is not available".into());
     }
-    let vars = match existing_vars(root) {
-        Some(v) => v,
-        None => {
-            // New credentials: volumes from an earlier run hold other passwords and keys.
-            let mut c = compose(root);
-            c.args(["down", "-v", "--remove-orphans"]);
-            run_shown(c, "docker compose down -v (new credentials)")?;
-            ComposeVars::new(secret(), secret())
-        }
-    };
+    let found = project_containers()?;
+    let owner_exists = owner(&found).ok().flatten().is_some_and(Path::exists);
+    let plan = plan_up(&found, &compose_file(root), existing_vars(root), owner_exists)?;
+    if plan.clean {
+        // New credentials and no containers: volumes from an earlier run hold other passwords and keys.
+        let mut c = compose(root);
+        c.args(["down", "-v", "--remove-orphans"]);
+        run_shown(c, "docker compose down -v (new credentials, no containers)")?;
+    }
+    let vars = plan.vars.unwrap_or_else(|| ComposeVars::new(secret(), secret()));
     write_private(&compose_env_path(root), &vars.render())?;
 
-    let mut c = compose(root);
-    c.args(["up", "-d", "--wait", "--wait-timeout", &WAIT_TIMEOUT_SECS.to_string(), "--build"]);
-    run_shown(c, "docker compose up -d --wait --build")?;
+    match plan.up {
+        Some(file) => {
+            let mut c = compose_with(root, &file);
+            c.args(["up", "-d", "--wait", "--wait-timeout", &WAIT_TIMEOUT_SECS.to_string(), "--build"]);
+            run_shown(c, &format!("docker compose -f {} up -d --wait --build", file.display()))?;
+        }
+        None => eprintln!("the test servers run, made in another checkout: reusing them as they are"),
+    }
 
     let servers = SERVICES.iter().map(|s| check(root, s, &vars.password)).collect::<Result<Vec<_>, _>>()?;
     let ssh = compose_port(root, "sshd", 22)?;
@@ -651,11 +829,14 @@ fn print_env(root: &Path, env: &Env) {
     println!("env file: {}", env_path(root).display());
 }
 
-/// Stop and remove the servers, their volumes and `target/testdb`.
+/// Stop and remove the servers, their volumes and `target/testdb`; only in the checkout that made
+/// them ([`check_down`]).
 pub fn down(root: &Path) -> Result<(), String> {
     if !docker_available() {
         return Err("Docker is not available".into());
     }
+    let found = project_containers()?;
+    check_down(&found, &compose_file(root), Path::exists)?;
     let mut c = compose(root);
     c.args(["down", "-v", "--remove-orphans"]);
     run_shown(c, "docker compose down -v")?;
@@ -814,6 +995,146 @@ mod tests {
         assert!(envs.contains(&("DBEE_TEST_FORWARDS".into(), Some(forwards()))), "{envs:?}");
         assert!(c.get_args().any(|a| a == "--env-file"));
         assert!(sets("A=1\nDBEE_IMAGE_PG14=x\n", "DBEE_IMAGE_PG14") && !sets("DBEE_IMAGE_PG14_X=1\n", "DBEE_IMAGE_PG14"));
+    }
+
+    const MAIN: &str = "/home/u/dbee/xtask/testdb/compose.yml";
+    const WORKTREE: &str = "/home/u/dbee/target/wt/b/xtask/testdb/compose.yml";
+
+    /// The project as `up` leaves it: every container made from `owner` with password `pw`.
+    fn project(owner: &str, pw: &str) -> Vec<Found> {
+        let vars = ComposeVars::new(pw.into(), format!("{pw}-phrase"));
+        let found = |service: &str, image: &str, env: Vec<String>| Found {
+            service: service.into(),
+            config_file: owner.into(),
+            image: image.into(),
+            env,
+            state: "running".into(),
+            health: Some("healthy".into()),
+            exit_code: 0,
+        };
+        let mut out: Vec<Found> = SERVICES.iter().map(|s| found(s.name, s.image, vec![format!("MYSQL_ROOT_PASSWORD={pw}")])).collect();
+        out.push(found(
+            "sshd",
+            "dbee-testdb-tools:local",
+            vec![format!("{VAR_PASSWORD}={}", vars.password), format!("{VAR_FORWARDS}={}", vars.forwards), "PATH=/usr/bin".into()],
+        ));
+        out.push(Found {
+            state: "exited".into(),
+            health: None,
+            ..found("init", "dbee-testdb-tools:local", vec![format!("{VAR_PASSPHRASE}={}", vars.passphrase), format!("{VAR_HOSTS}={}", vars.hosts)])
+        });
+        out
+    }
+
+    fn stopped(mut found: Vec<Found>, service: &str) -> Vec<Found> {
+        for f in found.iter_mut().filter(|f| f.service == service) {
+            (f.state, f.health, f.exit_code) = ("exited".into(), None, 137);
+        }
+        found
+    }
+
+    #[test]
+    fn up_from_a_second_checkout_reuses_running_containers() {
+        let running = ComposeVars::new("pw".into(), "pw-phrase".into());
+        // With no compose.env, with another checkout's credentials, and with the same ones: the
+        // servers run healthy, so `up` neither cleans nor runs `docker compose up`, and writes the
+        // credentials the containers run with.
+        for own in [None, Some(ComposeVars::new("other".into(), "other-phrase".into())), Some(running.clone())] {
+            let plan = plan_up(&project(MAIN, "pw"), Path::new(WORKTREE), own.clone(), true);
+            assert_eq!(plan, Ok(Plan { vars: Some(running.clone()), clean: false, up: None }), "own {own:?}");
+        }
+        // A server that stopped is started with the compose file it was made from: from that path
+        // and with those credentials `docker compose up` recreates none of the others.
+        let plan = plan_up(&stopped(project(MAIN, "pw"), "mysql57"), Path::new(WORKTREE), None, true);
+        assert_eq!(plan, Ok(Plan { vars: Some(running.clone()), clean: false, up: Some(MAIN.into()) }));
+        // That checkout is gone: nothing is started from another path.
+        let gone = plan_up(&stopped(project(MAIN, "pw"), "mysql57"), Path::new(WORKTREE), None, false);
+        assert!(gone.as_ref().is_err_and(|e| e.contains(MAIN) && e.contains("testdb down")), "{gone:?}");
+    }
+
+    #[test]
+    fn missing_compose_env_never_runs_down() {
+        for found in [project(MAIN, "pw"), stopped(project(MAIN, "pw"), "pg14"), stopped(stopped(project(MAIN, "pw"), "sshd"), "pgnew")] {
+            for own in [WORKTREE, MAIN] {
+                let plan = plan_up(&found, Path::new(own), None, true);
+                assert!(plan.as_ref().is_ok_and(|p| !p.clean && p.vars.is_some()), "{own}: {plan:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn up_with_no_containers_creates_them() {
+        // Nothing runs, so nothing is disturbed: new credentials start from clean volumes.
+        let fresh = plan_up(&[], Path::new(WORKTREE), None, false);
+        assert_eq!(fresh, Ok(Plan { vars: None, clean: true, up: Some(WORKTREE.into()) }));
+        let own = ComposeVars::new("pw".into(), "pp".into());
+        let again = plan_up(&[], Path::new(WORKTREE), Some(own.clone()), false);
+        assert_eq!(again, Ok(Plan { vars: Some(own), clean: false, up: Some(WORKTREE.into()) }));
+    }
+
+    #[test]
+    fn up_in_the_owning_checkout_keeps_the_running_credentials() {
+        let running = ComposeVars::new("pw".into(), "pw-phrase".into());
+        // Its own `up --build` applies its own edits; a compose.env with other credentials would
+        // recreate every server on volumes holding the old password, so the containers' win.
+        let plan = plan_up(&project(MAIN, "pw"), Path::new(MAIN), Some(ComposeVars::new("x".into(), "y".into())), true);
+        assert_eq!(plan, Ok(Plan { vars: Some(running), clean: false, up: Some(MAIN.into()) }));
+    }
+
+    #[test]
+    fn up_refuses_a_project_it_cannot_reuse() {
+        // Servers of other images (another SERVICES): reusing them fails the checks, replacing them
+        // breaks whoever uses them. `down` is a deliberate step.
+        let mut other = project(MAIN, "pw");
+        other[4].image = "mysql:9.7".into();
+        // A project missing a container: its credentials cannot be read back.
+        let partial: Vec<Found> = project(MAIN, "pw").into_iter().filter(|f| f.service != "init").collect();
+        // Containers made from two compose files.
+        let mut mixed = project(MAIN, "pw");
+        mixed[0].config_file = WORKTREE.into();
+        for found in [other, partial, mixed] {
+            for own in [WORKTREE, MAIN] {
+                let plan = plan_up(&found, Path::new(own), None, true);
+                assert!(plan.as_ref().is_err_and(|e| e.contains("testdb down")), "{own}: {plan:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn down_only_from_the_checkout_that_made_the_servers() {
+        let all = |_: &Path| true;
+        assert_eq!(check_down(&project(MAIN, "pw"), Path::new(MAIN), all), Ok(()));
+        assert_eq!(check_down(&[], Path::new(WORKTREE), all), Ok(()));
+        let refused = check_down(&project(MAIN, "pw"), Path::new(WORKTREE), all);
+        assert!(refused.as_ref().is_err_and(|e| e.contains("made in /home/u/dbee and")), "{refused:?}");
+        // That checkout is gone: no one else can take them down.
+        assert_eq!(check_down(&project(MAIN, "pw"), Path::new(WORKTREE), |_: &Path| false), Ok(()));
+        // Made from two compose files, this one among them.
+        let mut mixed = project(MAIN, "pw");
+        mixed[0].config_file = WORKTREE.into();
+        assert_eq!(check_down(&mixed, Path::new(WORKTREE), all), Ok(()));
+    }
+
+    #[test]
+    fn containers_from_docker_inspect() {
+        let v: Value = serde_json::from_str(
+            r#"[{"Config":{"Image":"postgres:14-alpine","Env":["POSTGRES_PASSWORD=pw","PATH=/bin"],
+                  "Labels":{"com.docker.compose.service":"pg14","com.docker.compose.project.config_files":"/r/xtask/testdb/compose.yml"}},
+                 "State":{"Status":"running","ExitCode":0,"Health":{"Status":"healthy"}}},
+                {"Config":{"Image":"dbee-testdb-tools:local","Env":null,
+                  "Labels":{"com.docker.compose.service":"init","com.docker.compose.project.config_files":"/r/xtask/testdb/compose.yml"}},
+                 "State":{"Status":"exited","ExitCode":0}},
+                {"Config":{"Image":"x","Labels":{}},"State":{"Status":"running","ExitCode":0}}]"#,
+        )
+        .unwrap();
+        let found = found_from_inspect(&v);
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert_eq!(found[0].service, "pg14");
+        assert_eq!(found[0].config_file, PathBuf::from("/r/xtask/testdb/compose.yml"));
+        assert_eq!(found[0].env, ["POSTGRES_PASSWORD=pw", "PATH=/bin"]);
+        assert_eq!((found[0].state.as_str(), found[0].health.as_deref()), ("running", Some("healthy")));
+        assert_eq!((found[1].service.as_str(), found[1].state.as_str(), found[1].health.as_deref(), found[1].exit_code), ("init", "exited", None, 0));
+        assert!(found[1].env.is_empty());
     }
 
     #[test]
