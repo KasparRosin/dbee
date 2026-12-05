@@ -1,4 +1,4 @@
-//! Streaming one statement's rows (`Connection::stream`, arch §2.1): stepped on the blocking
+//! Streaming one statement's rows (`Connection::stream`): stepped on the blocking
 //! thread, each full batch handed to the reader with a blocking send, so a reader that is behind
 //! keeps the next step from running.
 //!

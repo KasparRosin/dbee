@@ -1,5 +1,5 @@
-//! Export of a table, several tables or a query result to CSV, JSON, JSON Lines or SQL INSERTs
-//! (arch §3, contract §1): `table.export`, `schema.exportTables`, `query.export`, and
+//! Export of a table, several tables or a query result to CSV, JSON, JSON Lines or SQL INSERTs:
+//! `table.export`, `schema.exportTables`, `query.export`, and
 //! `export.cancel`, which also stops a `database.export`.
 //!
 //! Each runs on a connection of its own, one transfer per connection at a time
@@ -7,14 +7,14 @@
 //! invocation) checks the target, pushes `UiRequest::Dialog` with what the dialog shows and does
 //! nothing else.
 //!
-//! `table.export` runs on every engine in every format (M4.6–M4.9): the rows a table tab pages
+//! `table.export` runs on every engine in every format: the rows a table tab pages
 //! through, with its filters and sort and in its order (the statement its pages are built from,
 //! [`rows_sql`]), or every row of a table from the tree, streamed on a side connection
 //! (`Purpose::Transfer`, through the session's tunnel) into a `PartFile` beside the file, which
 //! takes the file's place only when every row is written. CSV takes `delimiter` and `header`; SQL
 //! takes `sqlTable`, the name the INSERTs write into (the table's own name when not given); JSON
 //! and JSON Lines take nothing. `schema.exportTables` writes several tables into one folder, one
-//! file each ([`table_files`]), all or nothing. `query.export` (M4.10) writes a complete result
+//! file each ([`table_files`]), all or nothing. `query.export` writes a complete result
 //! from the rows held, and runs a cut one again in full on a connection of its own, in a read-only
 //! transaction with the tab's session copied, when the statement only reads ([`RerunPlan`]);
 //! otherwise only the rows shown.
@@ -93,7 +93,7 @@ fn export_enabled(s: &Session) -> Result<(), String> {
     crate::transfers::none_running(s)
 }
 
-/// [`export_enabled`] with a query tab active that shows a result (contract §1.4), as the Query
+/// [`export_enabled`] with a query tab active that shows a result, as the Query
 /// menu and the result bar's EXPORT need it.
 fn result_exportable(s: &Session) -> Result<(), String> {
     export_enabled(s)?;
@@ -191,7 +191,7 @@ fn table_export(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> 
     let delimiter = p::opt_str(params, "delimiter")?.unwrap_or(",");
     let options = CsvOptions { delimiter: Delimiter::from_text(delimiter).unwrap_or_default(), header };
     let written = written_format(format, options, dialect, p::opt_str(params, "sqlTable")?.unwrap_or(&table.name), columns)?;
-    // An armed session's fakes stand in for the export, after the real refusals: the UI lane's
+    // An armed session's fakes stand in for the export, after the real refusals: the window's
     // tests drive a timed fake export (`test.fakeTransfer`).
     #[cfg(feature = "fakes")]
     if s.fakes.is_some() {
@@ -249,7 +249,7 @@ fn written_format(
     })
 }
 
-/// The file name the export dialog suggests (flows §2.4): `<schema>.<table>-YYYY-MM-DD-HHMM.<ext>`,
+/// The file name the export dialog suggests: `<schema>.<table>-YYYY-MM-DD-HHMM.<ext>`,
 /// SQLite's `main.` left out, each name encoded as [`table_file`] does, so it is one file name.
 fn suggested_name(table: &TableRef, kind: Option<DbKind>, ext: &str) -> String {
     let name = file_name_part(&table.name);
@@ -410,7 +410,7 @@ fn export_tables(s: &mut Session, params: &Json) -> Result<Outcome, EngineError>
             "schema": schema,
             "tables": tables,
             "suggestedFolder": load_folder(s.config_dir.as_deref(), Folder::Export),
-            // The new folder the dialog proposes in `suggestedFolder` (flows §2.5).
+            // The new folder the dialog proposes in `suggestedFolder`.
             "suggested": format!("{}-{}", not_a_device(file_name_part(&schema)), stamp()),
             "options": options_json(s),
         });
@@ -801,7 +801,7 @@ fn query_export(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> 
         return Ok(Outcome::Started(crate::transfers::start(s, "query.export", started, work, then)));
     }
     let query = query.ok_or_else(|| disabled(SETTINGS_UNREADABLE))?;
-    // A connection of its own, reading as the tab's does (arch §2.2: `Query`).
+    // A connection of its own, reading as the tab's does: `Purpose::Query`.
     let open = crate::transfers::side::open_side_connection(s, id, Purpose::Query, Arc::clone(&stop))?;
     let job = Rerun { statement, dialect, query, settings: plan.settings, variables: plan.variables, database: plan.database, read_only };
     let work = export_rerun(open, job, part, written, stop, progress);
@@ -812,7 +812,7 @@ fn query_export(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> 
 const SETTINGS_UNREADABLE: &str = "dbee can't read this tab's settings now, so the query won't run again: only the rows shown can be saved";
 
 /// `name` as an SQL table name and a file name's start, as the export dialog prefills them from a
-/// query tab's title (flows §2.2, §2.4): lower case, each run of other characters than letters,
+/// query tab's title: lower case, each run of other characters than letters,
 /// digits and `_` one `_` (`Query 1` → `query_1`).
 fn sql_name(title: &str) -> String {
     let mut out = String::with_capacity(title.len());
@@ -827,7 +827,7 @@ fn sql_name(title: &str) -> String {
     if out.is_empty() { "query".to_owned() } else { out }
 }
 
-/// A statement as a transfer's `object`, which the footer draws as given (arch §3.3): its first
+/// A statement as a transfer's `object`, which the footer draws as given: its first
 /// words on one line, at most 60 characters, ending with `…` when cut.
 fn statement_object(statement: &str) -> String {
     const MOST: usize = 60;
@@ -852,7 +852,7 @@ enum Settings {
     None,
 }
 
-/// Whether a result may run again, and what a fresh session lacks (arch §3.6 Q2, Q3).
+/// Whether a result may run again, and what a fresh session lacks.
 struct RerunPlan {
     /// `{code, message, object?}` when it may not; the dialog's `why`.
     why: Option<Json>,
@@ -1017,7 +1017,7 @@ const NOT_COPIED: &[&str] = &[
     "tx_read_only",
 ];
 
-/// MariaDB's settings a re-run copies when the session's own cannot be listed (arch §3.6 Q2).
+/// MariaDB's settings a re-run copies when the session's own cannot be listed.
 const FIXED_LIST: &[&str] = &[
     "time_zone",
     "sql_mode",
@@ -1251,7 +1251,7 @@ mod tests {
         (s, a, b)
     }
 
-    /// From M4.6's review: the `connection` param naming a connection that is not the active one,
+    /// The `connection` param naming a connection that is not the active one,
     /// while an export runs on it, is refused though the active connection is free (`enabled`
     /// looks at the active one only).
     #[test]

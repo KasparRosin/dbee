@@ -362,7 +362,7 @@ async fn browse_session_is_strict() {
     }
 }
 
-/// A transfer's connection (arch §2.2): the browse connection's strict mode with
+/// A transfer's connection: the browse connection's strict mode with
 /// `NO_BACKSLASH_ESCAPES`, which the literals of `Dialect::value` assume, and no autocommit, so an
 /// import is one transaction; the server's word on the current database is not asked for.
 #[tokio::test]

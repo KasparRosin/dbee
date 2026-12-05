@@ -1,8 +1,8 @@
 //! What a transfer's code shares across the drivers, the export and import code (`dbee-transfer`),
-//! the dump tools' runner (`dbee-dump`) and the engine (arch §2.1, §3.3): the [`Progress`] a job
+//! the dump tools' runner (`dbee-dump`) and the engine: the [`Progress`] a job
 //! writes and the UI reads, the [`Step`] it is in, and the bounded channel a driver streams rows
-//! into ([`RowsOut`]) through [`Connection::stream`](crate::Connection::stream), which MySQL and
-//! MariaDB implement so far.
+//! into ([`RowsOut`]) through [`Connection::stream`](crate::Connection::stream), which every
+//! driver implements.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
@@ -159,7 +159,7 @@ pub struct StreamEnd {
     pub rows: u64,
 }
 
-/// What a transfer does when it is not just working (arch §3.3 `step`); the UI words it.
+/// What a transfer does when it is not just working (its `step`); the UI words it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Step {
     /// The COMMIT: it cannot be stopped any more.
@@ -190,7 +190,7 @@ impl Step {
 }
 
 /// A transfer's progress, written by its job without a call into the session and read by the UI
-/// each frame (arch §3.3): the counts done, the totals when known, the object worked on and the
+/// each frame: the counts done, the totals when known, the object worked on and the
 /// step. The engine shows it in `document.inspect`'s `transfers`.
 #[derive(Debug)]
 pub struct Progress {

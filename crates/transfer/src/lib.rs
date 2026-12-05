@@ -1,4 +1,4 @@
-//! dbee's export and import with its own code (layer L4, arch §1.1): handed an open connection,
+//! dbee's export and import with its own code (layer L4): handed an open connection,
 //! it streams rows from it into a file in one of `dbee_core::formats`.
 //!
 //! [`export`]: a statement's rows, as `Connection::stream` sends them, written as they arrive

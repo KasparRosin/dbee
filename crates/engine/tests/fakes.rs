@@ -1,6 +1,6 @@
-//! The `fakes` feature (M4.2): with it, `test.fakeTransfer` arms the session, and from then on each
-//! M4 command that would answer "comes later in M4" runs a timed fake job instead, shaped by the
-//! last `test.fakeTransfer`. Built from the engine's own types, so a screen drawn against a fake
+//! The `fakes` feature: with it, `test.fakeTransfer` arms the session, and from then on each
+//! M4 command with a fake runs a timed fake job in place of its own work, after its own checks,
+//! shaped by the last `test.fakeTransfer`. Built from the engine's own types, so a screen drawn against a fake
 //! gets the shapes the real commands will give.
 //!
 //! Run with `cargo test --workspace --features dbee-engine/fakes --test fakes`. Without the
@@ -101,7 +101,7 @@ fn fakes_stay_off_until_armed() {
     let mut s = connected_to(&t);
     let (schema, table) = a_table(&s);
     let path = s.home.home.join("off.csv");
-    // `table.export` (M4.7) and `schema.exportTables` (M4.9) run for real unless the session is
+    // `table.export` and `schema.exportTables` run for real unless the session is
     // armed; `query.export` comes later.
     let folder = s.home.home.join("real");
     let job = started(s.execute("schema.exportTables", json!({ "schema": schema, "tables": [table], "folder": folder })));
@@ -226,7 +226,7 @@ fn fake_import_preview_gives_the_canned_draft() {
         params.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
         s.run_blocking("import.preview", params, T)
     };
-    // Contract §4.2: a semicolon CSV with a decimal comma, day-first dates, one column left out each
+    // The canned preview: a semicolon CSV with a decimal comma, day-first dates, one column left out each
     // way, a key and three rows.
     let d = preview(&mut s, json!({})).unwrap();
     let used = json!({ "delimiter": ";", "decimal": "comma", "dates": "dmy", "datesAmbiguous": false, "bom": false });
@@ -274,7 +274,7 @@ fn fake_import_preview_gives_the_canned_draft() {
     assert_eq!(e.code(), "badParams", "{e}");
 }
 
-/// Each code of contract §3.5 and arch §3.4 (final), with its `data` as the engine's types make it.
+/// Each error code of the transfer commands, with its `data` as the engine's types make it.
 #[cfg(feature = "fakes")]
 #[test]
 fn fake_failure_answers_each_m4_error_code() {
@@ -354,7 +354,7 @@ fn fake_failure_answers_each_m4_error_code() {
     assert_eq!(e.code(), "badParams");
 }
 
-/// `database.findTools` and the dialogs as each tool state makes them (arch §3.2), on Postgres.
+/// `database.findTools` and the dialogs as each tool state makes them, on Postgres.
 #[cfg(feature = "fakes")]
 #[test]
 fn fake_tools_found_missing_sandboxed_refused() {
@@ -498,7 +498,7 @@ fn fake_dialogs_facts_results_and_leftovers() {
     assert_eq!(s.inspect()["leftovers"], json!([]));
 }
 
-// ---- revision 3 (M4.81) -------------------------------------------------------------------------
+// ---- dump files run by dbee's driver: warnings and step words ----------------------------------
 
 /// `step` armed as a list: one transfer passes through each step after its work, `cancellable` false
 /// only while committing; a cancel in a step that can be cancelled shows STOPPING with `stopStep`.
@@ -531,7 +531,7 @@ fn fake_transfer_walks_every_step() {
     }
 }
 
-/// Each warning code of arch §3.3 and the old-damage ones, as `{code, object, message}` on every
+/// Each warning code, the old-damage ones included, as `{code, object, message}` on every
 /// transfer's result.
 #[cfg(feature = "fakes")]
 #[test]
@@ -643,8 +643,7 @@ fn fake_inspect_file_names_a_tool_only_for_an_archive() {
 }
 
 /// Armed fakes never run in place of a real refusal: each kind still answers as itself, nothing is
-/// written and nothing is left running. (A fake runs only where the real `run` answers "comes later
-/// in M4"; M4.2 left this unheld.)
+/// written and nothing is left running: a fake runs only after the real command's checks.
 #[cfg(feature = "fakes")]
 #[test]
 fn armed_fake_keeps_the_real_refusals() {
@@ -691,7 +690,7 @@ fn armed_fake_keeps_the_real_refusals() {
         refused(&mut s, id, params, "badParams", None);
     }
     // Names that become file names stay in the folder: an empty one is refused; a table the
-    // catalog lacks too, before any fake (since M4.9 the real command looks each one up). How
+    // catalog lacks too, before any fake (the real command looks each one up). How
     // separators, `..`, NUL and an absolute path become one file name in the folder is
     // `cmd::export`'s unit tests' (`export_tables_names_stay_in_the_folder`).
     let folder = out("tables");

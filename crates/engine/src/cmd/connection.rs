@@ -1749,8 +1749,8 @@ pub(crate) fn close_questions(s: &Session, id: ConnectionId, question: &str, end
     Ok(())
 }
 
-/// The question while transfer `t` runs: `needsConfirm` with `what: "transferRunning"` (arch
-/// §3.4); with `force` the close stops it.
+/// The question while transfer `t` runs: `needsConfirm` with `what: "transferRunning"`;
+/// with `force` the close stops it.
 fn transfer_running(t: &crate::transfers::Transfer, question: &str) -> EngineError {
     use crate::transfers::TransferKind;
     let (doing, after) = match t.kind {

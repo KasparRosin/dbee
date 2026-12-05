@@ -176,7 +176,7 @@ pub enum Purpose {
     Browse,
     /// A query tab's statements.
     Query,
-    /// An export's, an import's or a dump file's statements (arch §2.2). MySQL and MariaDB: the
+    /// An export's, an import's or a dump file's statements. MySQL and MariaDB: the
     /// browse connection's strict `sql_mode` with `NO_BACKSLASH_ESCAPES`, `autocommit = 0`, and no
     /// schema tracking. Postgres and SQLite set it up as [`Purpose::Query`].
     Transfer,
@@ -258,7 +258,7 @@ pub trait Connection: Send + Sync + 'static {
     /// batches of at most [`BATCH_ROWS`](crate::transfer::BATCH_ROWS) rows and
     /// [`BATCH_BYTES`](crate::transfer::BATCH_BYTES) (a larger row is a batch of its own), holding
     /// no more than the batch it fills and one row while `out` is full: a reader that is behind
-    /// holds the driver, and through it the server, back (arch §2.1). Runs in the session's transaction when
+    /// holds the driver, and through it the server, back. Runs in the session's transaction when
     /// one is open; stopped through [`Connection::canceller`]. A reader that goes away ends it in
     /// [`DbError::Cancelled`]; each driver says what that leaves of the connection. Drivers that do
     /// not stream yet refuse.

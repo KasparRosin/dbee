@@ -101,7 +101,7 @@ pub struct Connected {
     /// The running `edit.apply` job and its gate: `table.cancel` on its tab cancels it until it
     /// decides to commit (one Apply runs at a time).
     pub(crate) apply_gate: Option<(JobId, Arc<ApplyGate>, Arc<Stop>)>,
-    /// A database import replacing this database runs (arch §4.4): its job and the database. Table
+    /// A database import replacing this database runs: its job and the database. Table
     /// tabs of that database refuse loads, counts, Apply and refresh meanwhile
     /// (`cmd::database::replace_blocks`).
     pub replacing: Option<(JobId, String)>,
@@ -837,11 +837,11 @@ pub struct State {
     /// The transfers that run, at most one per connection ([`crate::transfers`]).
     pub transfers: Vec<crate::transfers::Transfer>,
     /// The last transfer's outcome: its result, or its error's `{code, message, data}`; with a
-    /// database tool's `command` and `output` (arch §3.3). In memory only, never logged.
+    /// database tool's `command` and `output`. In memory only, never logged.
     pub last_transfer: Option<Json>,
     /// The last tool search per open connection (`database.findTools`), dropped with it.
     pub tools: Vec<(ConnectionId, crate::cmd::database::ToolState)>,
-    /// Interrupted MySQL-family replaces found on the open connections (arch §5.7).
+    /// Interrupted MySQL-family replaces found on the open connections.
     pub leftovers: Vec<crate::cmd::database::Leftover>,
 }
 

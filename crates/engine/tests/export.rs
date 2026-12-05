@@ -1,4 +1,4 @@
-//! `table.export` (M4.6): a table's rows streamed to a CSV file on a connection of the export's
+//! `table.export`: a table's rows streamed to a CSV file on a connection of the export's
 //! own, through the session's tunnel, with progress and cancel; a cancelled or failed export
 //! leaves no file. On `mysql80`, the first engine that streams.
 //!
@@ -602,7 +602,7 @@ fn sql_export_round_trips_on_each_engine() {
     }
 }
 
-// ---- M4.9: a table tab's filters and sort; several tables -------------------------------------
+// ---- a table tab's filters and sort; several tables -------------------------------------------
 
 /// `cells` as one CSV record by the writer's rules: NULL a bare empty field, the empty string
 /// `""`, a field with the delimiter, a quote or a line break quoted with its quotes doubled.

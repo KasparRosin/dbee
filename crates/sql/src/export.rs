@@ -1,4 +1,4 @@
-//! The SQL INSERT writer (spec §3.1, flows §2.2, arch §1.2): a result's rows as `INSERT`
+//! The SQL INSERT writer: a result's rows as `INSERT`
 //! statements for a named table, in the dialect of the engine they came from, each value written
 //! by [`Dialect::value`] (the literal the grid's edits use), NULL as `NULL`.
 //!

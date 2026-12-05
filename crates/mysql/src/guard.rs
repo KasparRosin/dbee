@@ -279,7 +279,7 @@ mod tests {
     use super::*;
     use crate::connect::connect;
 
-    /// What the reviews found turns read-only off, sent with dbee's check of the text skipped:
+    /// Statements known to turn read-only off, sent with dbee's check of the text skipped:
     /// the server's own report catches each, right after it ran, or, after an error (which carries
     /// no report), before the next statement. Nothing is written, and the session reads read-only.
     #[tokio::test]

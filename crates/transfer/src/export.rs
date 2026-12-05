@@ -1,4 +1,4 @@
-//! Export: rows from a stream into a file (arch §2.1, §4.2).
+//! Export: rows from a stream into a file.
 //!
 //! The driver streams a statement into a [`RowsOut`](dbee_driver::transfer::RowsOut); [`write_rows`]
 //! reads the other end on a blocking thread and writes each batch as it comes, so memory holds at
