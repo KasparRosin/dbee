@@ -10,6 +10,7 @@
 mod common;
 
 use common::*;
+use dbee_ui_egui::tree::thousands;
 use serde_json::{Value as Json, json};
 
 /// A pg14 window with `shop.orders` open in a table tab.
@@ -704,19 +705,6 @@ fn a_filtered_sorted_tab_exports_its_rows_in_its_order() {
     ui.click("tree-menu-export");
     ui.until("the export dialog", |ui| ui.tag("dialog-file").is_some());
     assert_eq!(ui.value("dialog-text"), json!("All rows of shop.orders."), "from the tree: the whole table");
-}
-
-/// `n` with a comma every three digits, as the notice writes it.
-fn thousands(n: u64) -> String {
-    let digits = n.to_string();
-    let mut out = String::new();
-    for (i, c) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(c);
-    }
-    out
 }
 
 // ---- Closing and quitting while a transfer runs ------------------------------------------------

@@ -412,7 +412,7 @@ fn status_bar(app: &mut DbeeApp, ui: &mut egui::Ui, rect: Rect, acts: &mut Vec<A
             tags.tag_value("status-transfer-object", r, object.as_str());
         }
         if let (Some(r), Some(step)) = (&shown.step, t.step) {
-            tags.tag_value("status-transfer-step", r, step.code());
+            tags.tag_value("status-transfer-step", r, step.id());
         }
         if let Some(r) = &shown.stopping {
             tags.tag_value("status-stopping", r, "Stopping");

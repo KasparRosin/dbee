@@ -18,6 +18,7 @@
 
 use dbee_engine::cmd::query::NO_RESULT;
 use dbee_engine::cmd::{LOST, NOT_CONNECTED, READ_ONLY};
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use dbee_engine::transfers::{EXPORT_RUNNING, IMPORT_RUNNING, Transfer};
@@ -109,28 +110,20 @@ pub(crate) fn whole(state: &State, t: &Transfer) -> Option<Whole> {
 /// caller), and the command its CANCEL runs: none while it undoes. `whole` names
 /// a database export's database and tool in the hover.
 pub(crate) fn activity(t: &Transfer, whole: Option<&Whole>, elapsed: Duration) -> (Activity, Option<&'static str>) {
-    let s = t.summary();
-    let count = |key: &str| s[key].as_u64();
-    let share = match (count("itemsDone"), count("itemsTotal")) {
-        (Some(done), Some(total)) => Some(Share::Items { done, total }),
-        _ => s["share"].as_f64().map(|part| Share::Part(part as f32)),
+    let p = &t.progress;
+    let share = match (p.items_done.load(Ordering::Relaxed), p.items_total()) {
+        (done, Some(total)) => Some(Share::Items { done, total }),
+        _ => p.share().map(|part| Share::Part(part as f32)),
     };
-    let step = s["step"].as_str().and_then(|code| match code {
-        "committing" => Some(Step::Committing),
-        "swapping" => Some(Step::Swapping),
-        "undoing" => Some(Step::Undoing),
-        "cleaning" => Some(Step::Cleaning),
-        _ => None,
-    });
-    let object = s["object"].as_str().map(str::to_owned);
+    let (object, step) = p.words();
     let export = t.kind.is_export();
     let shown = status::Transfer {
         elapsed: Some(elapsed),
         share,
         object: object.clone(),
         step,
-        stopping: s["stopping"] == true,
-        sentence: hover(t, whole, object.as_deref(), count("rows"), count("total"), share),
+        stopping: t.stopping(),
+        sentence: hover(t, whole, object.as_deref(), Some(p.rows.load(Ordering::Relaxed)), p.total(), share),
         step_hover: String::new(),
     };
     let cancel = (step != Some(Step::Undoing)).then(|| cancel_command(export));
@@ -343,7 +336,7 @@ impl ExportCell {
 
     /// Running export `t`, which the cell's `command` started; off while it stops.
     pub(crate) fn running(t: &Transfer, command: &'static str) -> ExportCell {
-        if t.summary()["stopping"] == true {
+        if t.stopping() {
             return ExportCell::off(STOPPING.into());
         }
         let (shown, _) = activity(t, None, Duration::ZERO);
