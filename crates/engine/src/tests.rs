@@ -1092,3 +1092,309 @@ fn inspect_has_the_m4_keys() {
         (&json!(77), &json!("databaseImport"), &json!({ "schema": "shop", "table": "orders" }), &json!(false))
     );
 }
+
+// ---- M4 skeleton delta (M4.70: architecture revision 2 final) -----------------------------------
+
+#[test]
+fn open_database_is_registered_and_needs_a_connection() {
+    let s = session();
+    let info = s.commands().into_iter().find(|c| c.id == "connection.openDatabase").expect("`connection.openDatabase` is registered");
+    assert!(info.menu.is_empty(), "no menu: the import's OPEN runs it (arch §3.1)");
+    let spec = cmd::find("connection.openDatabase").unwrap();
+    assert!(!spec.journal && !spec.undoable, "neither journaled nor undoable (arch §3.1)");
+    assert_eq!((info.enabled, info.disabled_reason.as_deref()), (false, Some(cmd::NOT_CONNECTED)));
+    // Connected, read-only or not, it is on; its run comes with M4.78, after its params are read.
+    for read_only in [false, true] {
+        let mut s = m4_session(read_only);
+        assert_eq!(s.enabled("connection.openDatabase"), Ok(()));
+        let e = s.execute("connection.openDatabase", json!({ "database": "shop_new", "force": true })).unwrap_err();
+        assert_eq!(e, EngineError::Disabled { id: "connection.openDatabase".into(), why: cmd::COMES_LATER.into() });
+        for params in [json!({}), json!({ "database": "" }), json!({ "database": 7 }), json!({ "database": "x", "force": "yes" })] {
+            assert!(matches!(s.execute("connection.openDatabase", params.clone()), Err(EngineError::BadParams { .. })), "{params}");
+        }
+    }
+}
+
+/// `connection.close`'s questions, asked through `close_questions` with another sentence, as
+/// `connection.openDatabase` asks them (M4.78), and by `connection.close` as before: the same code,
+/// `data` and words after the sentence, in the same order.
+#[test]
+fn close_questions_are_one_function() {
+    use crate::cmd::connection::close_questions;
+    let asked = |s: &Session| close_questions(s, s.state.connections[0].id, "Open shop_new?", false).err();
+    let same = |s: &mut Session, code: &str| {
+        let f = asked(s).expect("a question");
+        let c = s.execute("connection.close", json!({})).expect_err("a question");
+        assert_eq!(s.state.connections.len(), 1, "a question closes nothing");
+        assert_eq!((f.code(), f.data()), (code, c.data()), "{f:?} / {c:?}");
+        assert_eq!(c.code(), code);
+        let (f, c) = (f.to_string(), c.to_string());
+        assert!(f.starts_with("Open shop_new?") && c.starts_with("Disconnect from "), "{f} / {c}");
+        assert_eq!(f.strip_prefix("Open shop_new?"), c.split_once('?').map(|(_, rest)| rest), "the same words after the sentence");
+    };
+    // Nothing to lose: no question, and the close closes.
+    let mut s = m4_session(false);
+    assert_eq!(asked(&s), None);
+    // Text in a query tab, then a transaction on the query session, then a transfer: each question
+    // comes before the one before it, as `connection.close` asks them.
+    let t = new_query(&mut s, "select 1");
+    let connection = s.state.connections[0].id;
+    if let Some(Tab::Query(q)) = s.state.tab_mut(t) {
+        q.connection = Some(connection);
+    }
+    same(&mut s, "needsConfirm");
+    assert_eq!(asked(&s).unwrap().data(), json!({ "what": "queryText" }));
+    let quick: Arc<dyn dbee_driver::Connection> = Arc::new(crate::turns::tests::Quick::default());
+    s.state.connections[0].query = Some(quick);
+    s.state.connections[0].transaction = Some(crate::state::Transaction { state: dbee_driver::TransactionState::Open, tab: None });
+    same(&mut s, "needsTransactionEnd");
+    running_transfer(&mut s, crate::transfers::TransferKind::Import);
+    same(&mut s, "needsConfirm");
+    assert_eq!(asked(&s).unwrap().data(), json!({ "what": "transferRunning" }));
+    // `connection.close` itself is as it was: force closes, questions or not.
+    assert!(matches!(s.execute("connection.close", json!({ "force": true })), Ok(Outcome::Done(_))));
+    assert!(s.state.connections.is_empty());
+}
+
+/// The final shapes of arch §3.2–§3.4 (revision 2): `ToolState` with its `refusal`, the database
+/// commands' error codes with their `data`, `database.inspectFile`'s facts, `database.import`'s
+/// `replaced`, and the new dialog-data fields.
+#[test]
+fn inspect_shapes_match_arch_r2() {
+    use crate::cmd::database::{
+        DatabaseError, Dependent, DumpKind, DumpSource, FileFacts, ForeignKeyFails, Known, MadeBy, ObjectCounts, Refusal, Replaced, ToolFailed,
+        ToolState, Versions,
+    };
+    let refusal = Refusal {
+        code: "psqlWithoutRestrict".into(),
+        why: "`psql` 16.4 can't run an import safely here.".into(),
+        what_to_do: "Install PostgreSQL tools 16.10, 17.6, 18 or newer.".into(),
+    };
+    let refusal_json = json!({ "code": "psqlWithoutRestrict", "why": refusal.why, "whatToDo": refusal.what_to_do });
+    // ToolState: every key of arch §3.2, `refusal` null when nothing is known to refuse.
+    let none = serde_json::to_value(ToolState::default()).unwrap();
+    let mut keys: Vec<&str> = none.as_object().unwrap().keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    assert_eq!(keys, ["chosen", "family", "found", "install", "needs", "refusal", "sandboxed"]);
+    assert_eq!(none["refusal"], Json::Null);
+    let tools = ToolState { family: "postgres".into(), refusal: Some(refusal.clone()), ..Default::default() };
+    let mut s = m4_session(false);
+    let id = s.state.connections[0].id;
+    s.state.tools.push((id, tools.clone()));
+    assert_eq!(s.inspect()["tools"], json!([{ "connection": id, "tools": serde_json::to_value(&tools).unwrap() }]));
+    assert_eq!(s.inspect()["tools"][0]["tools"]["refusal"], refusal_json);
+
+    // Each code with its `data`; the message is the error's words.
+    let versions = Versions { file: "PostgreSQL 18".into(), server: "PostgreSQL 14".into() };
+    let failed = ToolFailed {
+        tool: "psql".into(),
+        exit: Some(3),
+        first_line: "ERROR: unrecognized configuration parameter".into(),
+        known: Some(Known::OlderTarget),
+        object: Some("transaction_timeout".into()),
+        versions: Some(versions.clone()),
+    };
+    let made_by = MadeBy { tool: "pg_dump".into(), version: Some("18.7".into()) };
+    let cases = [
+        (DatabaseError::ToolMissing(Box::new(tools.clone())), "toolMissing", serde_json::to_value(&tools).unwrap()),
+        (DatabaseError::ToolRefused(refusal.clone()), "toolRefused", refusal_json.clone()),
+        (
+            DatabaseError::ToolFailed(failed.clone()),
+            "toolFailed",
+            json!({ "tool": "psql", "exit": 3, "firstLine": failed.first_line, "known": "olderTarget", "object": "transaction_timeout",
+                    "versions": { "file": "PostgreSQL 18", "server": "PostgreSQL 14" } }),
+        ),
+        (
+            DatabaseError::ToolFailed(ToolFailed { tool: "mysql".into(), exit: None, first_line: "killed".into(), ..Default::default() }),
+            "toolFailed",
+            json!({ "tool": "mysql", "exit": null, "firstLine": "killed" }),
+        ),
+        (
+            DatabaseError::DumpMismatch { file_kind: DumpKind::MysqlSql, connection_kind: "postgres".into() },
+            "dumpMismatch",
+            json!({ "fileKind": "mysqlSql", "connectionKind": "postgres" }),
+        ),
+        (
+            DatabaseError::DumpRefused {
+                why: "a statement no dump tool writes".into(),
+                object: None,
+                statement: Some("ALTER SYSTEM".into()),
+                line: Some(4120),
+                what_to_do: "Use a file a dump tool made.".into(),
+            },
+            "dumpRefused",
+            json!({ "why": "a statement no dump tool writes", "statement": "ALTER SYSTEM", "line": 4120, "whatToDo": "Use a file a dump tool made." }),
+        ),
+        (DatabaseError::DumpIncomplete { made_by: made_by.clone() }, "dumpIncomplete", json!({ "madeBy": { "tool": "pg_dump", "version": "18.7" } })),
+        (
+            DatabaseError::ReplaceRefused {
+                objects: vec![Dependent {
+                    kind: "view".into(),
+                    schema: Some("reports".into()),
+                    name: "daily".into(),
+                    depends_on: "shop.orders".into(),
+                }],
+                what_to_do: "Export them with the tables, or drop them first.".into(),
+            },
+            "replaceRefused",
+            json!({ "objects": [{ "kind": "view", "schema": "reports", "name": "daily", "dependsOn": "shop.orders" }],
+                    "whatToDo": "Export them with the tables, or drop them first." }),
+        ),
+        (
+            DatabaseError::ForeignKeyFails(ForeignKeyFails {
+                constraint: "invoices_order_id_fkey".into(),
+                table: "public.invoices".into(),
+                references: "public.orders".into(),
+                sample: json!({ "order_id": "42" }),
+            }),
+            "foreignKeyFails",
+            json!({ "constraint": "invoices_order_id_fkey", "table": "public.invoices", "references": "public.orders", "sample": { "order_id": "42" } }),
+        ),
+        (DatabaseError::ReplaceRunning { target: "app-db-1".into() }, "replaceRunning", json!({ "target": "app-db-1" })),
+    ];
+    for (error, code, data) in cases {
+        assert_eq!(error.code(), code);
+        let e = error.into_error("the words");
+        assert_eq!((e.code(), e.data(), e.to_string()), (code, data, "the words".to_owned()));
+    }
+    // `known`'s values, and `object` cut at 256 characters: it comes from a tool's output.
+    let known = [
+        (Known::ConnectionLost, "connectionLost"),
+        (Known::DiskFull, "diskFull"),
+        (Known::RoleMissing, "roleMissing"),
+        (Known::DefinerMissing, "definerMissing"),
+        (Known::LockTimeout, "lockTimeout"),
+        (Known::ArchiveTooNew, "archiveTooNew"),
+        (Known::AuthPlugin, "authPlugin"),
+        (Known::Deadlock, "deadlock"),
+        (Known::OlderTarget, "olderTarget"),
+    ];
+    for (k, name) in known {
+        assert_eq!(serde_json::to_value(k).unwrap(), json!(name));
+    }
+    let long = ToolFailed { object: Some("é".repeat(1000)), ..failed };
+    let object = DatabaseError::ToolFailed(long).into_error("x").data()["object"].as_str().unwrap().to_owned();
+    assert_eq!(object.chars().count(), 256);
+
+    // `database.inspectFile`'s facts and `database.import`'s `replaced`.
+    let facts = FileFacts {
+        kind: DumpKind::PgArchive,
+        compressed: false,
+        source: Some(DumpSource { engine: "PostgreSQL".into(), version: Some("18.7".into()), database: Some("shop".into()) }),
+        made_by: Some(made_by),
+        made: Some("2026-12-04 14:32".into()),
+        archive_format: Some("1.16".into()),
+        complete: None,
+        has_drops: true,
+        has_owners: true,
+        data_only: false,
+        tables: Some(vec![TableRef { schema: "shop".into(), name: "orders".into() }]),
+        objects: Some(ObjectCounts { tables: 48, views: 3, ..Default::default() }),
+        fits: true,
+        why: None,
+        what_to_do: None,
+        older_target: Some(versions),
+    };
+    assert_eq!(
+        serde_json::to_value(&facts).unwrap(),
+        json!({
+            "kind": "pgArchive", "compressed": false,
+            "source": { "engine": "PostgreSQL", "version": "18.7", "database": "shop" },
+            "madeBy": { "tool": "pg_dump", "version": "18.7" }, "made": "2026-12-04 14:32", "archiveFormat": "1.16",
+            "complete": null, "hasDrops": true, "hasOwners": true, "dataOnly": false,
+            "tables": [{ "schema": "shop", "table": "orders" }],
+            "objects": { "tables": 48, "views": 3, "routines": 0, "triggers": 0, "events": 0 },
+            "fits": true, "why": null, "whatToDo": null,
+            "olderTarget": { "file": "PostgreSQL 18", "server": "PostgreSQL 14" },
+        })
+    );
+    let plain = FileFacts { kind: DumpKind::Sql, ..Default::default() };
+    let plain = serde_json::to_value(&plain).unwrap();
+    for absent in ["archiveFormat", "tables", "objects", "olderTarget"] {
+        assert!(plain.get(absent).is_none(), "{absent} only when known: {plain}");
+    }
+    for (kind, name) in [
+        (DumpKind::PgArchive, "pgArchive"),
+        (DumpKind::PgSql, "pgSql"),
+        (DumpKind::MysqlSql, "mysqlSql"),
+        (DumpKind::MariadbSql, "mariadbSql"),
+        (DumpKind::SqliteSql, "sqliteSql"),
+        (DumpKind::Sql, "sql"),
+    ] {
+        assert_eq!(serde_json::to_value(kind).unwrap(), json!(name));
+    }
+    let replaced = Replaced { objects: ObjectCounts { tables: 48, views: 3, ..Default::default() }, carried_foreign_keys: 3, grants_kept: true };
+    assert_eq!(
+        serde_json::to_value(replaced).unwrap(),
+        json!({ "tables": 48, "views": 3, "routines": 0, "triggers": 0, "events": 0, "carriedForeignKeys": 3, "grantsKept": true })
+    );
+
+    // The new dialog-data fields: `needsTool17` (database export) and `differs` (query export).
+    let dialog = |s: &mut Session, id: &str| {
+        s.execute(id, json!({ "dialog": true })).unwrap();
+        match s.take_ui_requests().pop() {
+            Some(crate::UiRequest::Dialog { data, .. }) => data,
+            other => panic!("{id}: {other:?}"),
+        }
+    };
+    assert_eq!(dialog(&mut s, "database.export")["needsTool17"], json!(false));
+    query_with_result(&mut s);
+    assert_eq!(dialog(&mut s, "query.export")["differs"], json!([]));
+}
+
+/// Arch §3.2: in an isolated run a tool path (`database.setTool`) lies in the run's folders or in
+/// `DBEE_TOOLS_PATH`'s ([`Session::tool_dirs`]); elsewhere it is a `config` error naming it.
+#[test]
+fn tool_paths_in_an_isolated_run_lie_in_its_folders() {
+    let base = std::env::temp_dir().join(format!("dbee-m4-70-tools-{}", std::process::id()));
+    let (home, tools, elsewhere) = (base.join("home"), base.join("tools"), base.join("elsewhere"));
+    for dir in [&home, &tools, &elsewhere] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let mut s = m4_session(false);
+    let set = |s: &mut Session, path: &std::path::Path| s.execute("database.setTool", json!({ "family": "postgres", "path": path }));
+    // Not isolated: any absolute path is taken (its run comes later).
+    assert_eq!(set(&mut s, &elsewhere.join("pg_dump")).unwrap_err().code(), "disabled");
+    s.allowed_dirs = Some(vec![home.clone()]);
+    let e = set(&mut s, &elsewhere.join("pg_dump")).unwrap_err();
+    assert_eq!((e.code(), e.data()["path"].clone()), ("config", json!(elsewhere.join("pg_dump"))), "{e:?}");
+    assert!(matches!(set(&mut s, &tools.join("pg_dump")), Err(EngineError::Db { code: "config", .. })));
+    s.set_tool_dirs(vec![tools.clone()]);
+    for inside in [home.join("bin/pg_dump"), tools.join("pg_dump")] {
+        std::fs::create_dir_all(inside.parent().unwrap()).unwrap();
+        assert_eq!(set(&mut s, &inside).unwrap_err().code(), "disabled", "{inside:?}");
+    }
+    // Forgetting the pick names no path.
+    assert_eq!(s.execute("database.setTool", json!({ "family": "postgres", "path": null })).unwrap_err().code(), "disabled");
+    std::fs::remove_dir_all(&base).unwrap();
+}
+
+/// A forced close stops the connection's transfer and drops it from `transfers` (M4.1 left it
+/// running and listed).
+#[test]
+fn forced_close_stops_and_drops_the_transfer() {
+    let mut s = m4_session(false);
+    running_transfer(&mut s, crate::transfers::TransferKind::DatabaseExport);
+    let stop = Arc::clone(&s.state.transfers[0].stop);
+    assert!(!stop.is_set());
+    assert!(matches!(s.execute("connection.close", json!({ "force": true })), Ok(Outcome::Done(_))));
+    assert!(stop.is_set(), "the transfer was told to stop");
+    assert!(s.state.transfers.is_empty() && s.inspect()["transfers"] == json!([]));
+}
+
+/// `end` (COMMIT or ROLLBACK first) answers the transaction question, not the transfer's: a close
+/// with `end` still asks `transferRunning`, and closes nothing.
+#[test]
+fn close_with_end_still_asks_transfer_running() {
+    for end in ["commit", "rollback"] {
+        let mut s = m4_session(false);
+        let quick: Arc<dyn dbee_driver::Connection> = Arc::new(crate::turns::tests::Quick::default());
+        s.state.connections[0].query = Some(quick);
+        s.state.connections[0].transaction = Some(crate::state::Transaction { state: dbee_driver::TransactionState::Open, tab: None });
+        running_transfer(&mut s, crate::transfers::TransferKind::Import);
+        let e = s.execute("connection.close", json!({ "end": end })).unwrap_err();
+        assert_eq!((e.code(), e.data()), ("needsConfirm", json!({ "what": "transferRunning" })), "{end}: {e:?}");
+        assert_eq!((s.state.connections.len(), s.state.transfers.len()), (1, 1), "{end}: nothing closed or stopped");
+        assert!(!s.state.transfers[0].stop.is_set());
+    }
+}

@@ -230,6 +230,7 @@ const PARAM_HINTS: &[(&str, &[(&str, Hint)])] = &[
     ("database.findTools", &[("connection", CONNECTION)]),
     ("database.setTool", &[("family", Hint::OneOf(&["postgres", "mysql", "mariadb", "sqlite"])), ("path", TRANSFER_PATH)]),
     ("database.undoInterrupted", &[("connection", CONNECTION), ("journal", Hint::Text)]),
+    ("connection.openDatabase", &[("database", Hint::OneOf(&["shop", "shop_new", "", "🐙", "a\"b"])), ("force", Hint::Bool)]),
 ];
 
 /// Transfer commands: paths absolute or not, none that exists; formats and encodings, odd ones too.
