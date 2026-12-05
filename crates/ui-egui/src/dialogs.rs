@@ -139,7 +139,7 @@ pub(crate) struct AfterStop {
     rerun: Rerun,
     until: Instant,
     /// What the notice says when the transfer outlives the wait: `An export to orders.csv is still
-    /// stopping…`.
+    /// running. It is still stopping, so dbee stayed connected to Shop: …`.
     still: Words,
 }
 
@@ -514,7 +514,8 @@ fn transfer_of<'a>(app: &'a DbeeApp, rerun: &Rerun) -> Option<&'a Transfer> {
 }
 
 /// A close waiting for its stopped transfer: once the transfer has ended it runs again unforced
-/// (its other questions still asked); past [`AfterStop::until`] forced. The quit's waiting prompt
+/// (its other questions still asked). Past [`AfterStop::until`] a quit goes on forced; a
+/// disconnect does not run, and a notice naming the connection says so. The quit's waiting prompt
 /// closes then. A rerun asks for the next frame: the window draws one only on input or when asked,
 /// and a quit goes on only in a frame.
 fn after_stop(app: &mut DbeeApp, ctx: &egui::Context) {
@@ -744,7 +745,13 @@ pub(crate) fn show(app: &mut DbeeApp, ctx: &egui::Context) {
             app.start(cancel, json!({ "job": stopped.job }), Origin::Menu);
             let until = Instant::now().checked_add(STOP_WAIT).unwrap_or_else(Instant::now);
             let rerun = on_connection(rerun, stopped.connection);
-            let still = stopped.lead.clone().plain(" It is still stopping, so dbee stayed connected: disconnect again once it has stopped.");
+            let name = app.session.state().connection(Which::Id(stopped.connection)).map(|c| c.config.display_name()).unwrap_or_default();
+            let still = stopped
+                .lead
+                .clone()
+                .plain(" It is still stopping, so dbee stayed connected to ")
+                .name(name)
+                .plain(": disconnect again once it has stopped.");
             let after = AfterStop { job: stopped.job, rerun, until, still };
             if after.rerun.origin == Origin::Quit {
                 app.view.dialog = Some(Dialog::Waiting { stopped, after });

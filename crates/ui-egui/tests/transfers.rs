@@ -788,14 +788,14 @@ fn a_disconnect_whose_export_outlives_the_wait_stays_connected_and_says_so() {
     let (mut ui, _) = exporting(db, 30_000);
     ui.execute("tab.newQuery", json!({ "text": "select 1 -- not saved" }));
     ui.frame();
+    let name = ui.value("status-connection");
+    let name = name.as_str().unwrap_or_default().to_owned();
     menu(&mut ui, "File", "connection.close");
     ui.click("dialog-stop");
     ui.until("the notice", |ui| ui.tag("notice").is_some());
     let said = ui.value("notice");
-    assert!(
-        said.as_str().is_some_and(|s| s.ends_with("It is still stopping, so dbee stayed connected: disconnect again once it has stopped.")),
-        "{said}"
-    );
+    let want = format!("It is still stopping, so dbee stayed connected to {name}: disconnect again once it has stopped.");
+    assert!(!name.is_empty() && said.as_str().is_some_and(|s| s.ends_with(&want)), "the connection named: {said}");
     assert_eq!(ui.document()["screen"], "workspace", "still connected");
     assert!(ui.inspect()["dialog"].is_null(), "nothing asked meanwhile");
 }
