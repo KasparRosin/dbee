@@ -301,6 +301,9 @@ pub(crate) struct View {
     /// The query editor's share of a query tab's height: the split between it and the results,
     /// the same for every query tab, for the window's run ([`crate::query_tab`]).
     pub query_split: f32,
+    /// A close the user let stop a transfer (STOP EXPORT): it runs again once the transfer has
+    /// ended ([`crate::dialogs::AfterStop`]).
+    pub after_stop: Option<crate::dialogs::AfterStop>,
 }
 
 impl View {
@@ -314,6 +317,7 @@ impl View {
             quick: QuickSearch::default(),
             quick_refocus: None,
             dialog: None,
+            after_stop: None,
             notices: VecDeque::new(),
             pick: crate::picker::Pickers::default(),
             conn: ConnScreen::new(has_store),

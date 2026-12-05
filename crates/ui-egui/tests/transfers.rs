@@ -527,6 +527,95 @@ fn several_tables_fit_the_small_window() {
     assert!(folder.height() >= 27.0 && folder.bottom() <= ok.top(), "FOLDER scrolled into view whole: {folder:?}");
 }
 
+// ---- S5: closing and quitting while a transfer runs ------------------------------------------------
+
+/// `shop.orders` exporting into `orders.csv` for a minute; a cancel takes `stop_ms`.
+fn exporting(db: &dbee_testkit::TestDb, stop_ms: u64) -> (Ui, std::path::PathBuf) {
+    let mut ui = on_orders(db);
+    ui.execute("test.fakeTransfer", json!({ "ms": 60000, "stopMs": stop_ms }));
+    start_export(&mut ui);
+    ui.until("the export running", |ui| !transfers(ui).is_empty());
+    let path = ui.home.home.join("orders.csv");
+    (ui, path)
+}
+
+/// The desktop asks the window to close (its close button), and a frame.
+fn close_request(ui: &mut Ui) {
+    ui.sent.clear();
+    ui.harness.input_mut().viewports.entry(egui::ViewportId::ROOT).or_default().events.push(egui::ViewportEvent::Close);
+    ui.frame();
+}
+
+fn closed(ui: &Ui) -> bool {
+    ui.sent.contains(&egui::ViewportCommand::Close)
+}
+
+#[test]
+fn closing_the_connection_asks_and_stop_export_stops_it() {
+    let db = dbee_testkit::require_testdb!();
+    let (mut ui, path) = exporting(db, 300);
+    menu(&mut ui, "File", "connection.close");
+    assert_eq!(dialog(&mut ui), json!("confirm"));
+    assert_eq!(ui.value("dialog-text"), json!("An export to orders.csv is still running. Stopping it leaves no file."));
+    assert_eq!(ui.value("dialog-stop"), json!("Stop export"));
+    assert!(ui.texts().iter().any(|(_, g)| g.text() == "Stop the export?"), "its title");
+    ui.click("dialog-stop");
+    ui.until("the connection closed", |ui| ui.document()["screen"] == "connections");
+    assert!(transfers(&mut ui).is_empty(), "the export stopped");
+    assert!(!path.exists(), "and left no file");
+}
+
+#[test]
+fn cancel_keeps_the_export_and_the_connection() {
+    let db = dbee_testkit::require_testdb!();
+    let (mut ui, _) = exporting(db, 300);
+    menu(&mut ui, "File", "connection.close");
+    assert_eq!(dialog(&mut ui), json!("confirm"));
+    ui.click("dialog-cancel");
+    for _ in 0..5 {
+        ui.frame();
+    }
+    assert!(dialog(&mut ui).is_null());
+    assert_eq!(ui.document()["screen"], "workspace", "still connected");
+    assert_eq!(transfers(&mut ui).len(), 1, "the export goes on");
+    ui.execute("export.cancel", json!({}));
+}
+
+/// A quit with only an export running asks (it closed without asking before), and after QUIT
+/// ANYWAY the prompt stays with its buttons off while the export stops, then the window closes.
+#[test]
+fn quitting_with_only_an_export_asks_then_waits_for_it() {
+    let db = dbee_testkit::require_testdb!();
+    let (mut ui, path) = exporting(db, 1500);
+    close_request(&mut ui);
+    assert!(ui.sent.contains(&egui::ViewportCommand::CancelClose), "the window stays to ask");
+    assert_eq!(dialog(&mut ui), json!("confirm"));
+    assert_eq!(ui.value("dialog-text"), json!("An export to orders.csv is still running. Quitting stops it, and no file is left."));
+    assert_eq!(ui.value("dialog-ok"), json!("Quit anyway"));
+    ui.click("dialog-ok");
+    ui.frame();
+    assert_eq!(ui.value("dialog-waiting"), json!("Stopping the export to orders.csv…"));
+    assert_eq!(ui.tag("dialog-ok").and_then(|t| t.get("enabled").cloned()), Some(json!(false)), "its buttons off");
+    assert!(!closed(&ui), "not before the export has stopped");
+    ui.until("the window to close", |ui| closed(ui));
+    assert!(transfers(&mut ui).is_empty(), "the export had ended when the window closed");
+    assert!(!path.exists());
+}
+
+#[test]
+fn a_quit_closes_after_ten_seconds_if_the_export_never_ends() {
+    let db = dbee_testkit::require_testdb!();
+    let (mut ui, _) = exporting(db, 120_000);
+    close_request(&mut ui);
+    ui.click("dialog-ok");
+    ui.frame();
+    let asked = std::time::Instant::now();
+    assert!(ui.tag("dialog-waiting").is_some());
+    ui.until("the window to close", |ui| closed(ui));
+    let waited = asked.elapsed().as_secs_f64();
+    assert!((9.0..30.0).contains(&waited), "about 10 s: {waited:.1}");
+}
+
 // ---- S3: every format, and a query result's export ------------------------------------------------
 
 /// A query tab on pg14 that ran `sql`, its result shown.
