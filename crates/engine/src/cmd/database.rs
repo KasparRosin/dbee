@@ -16,6 +16,7 @@ mod my_export;
 mod sqlite_export;
 mod tools;
 
+#[cfg(feature = "fakes")]
 pub(crate) use tools::{install, misfit_words};
 
 use dbee_config::DbKind;

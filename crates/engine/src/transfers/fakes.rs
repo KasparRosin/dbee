@@ -31,8 +31,8 @@ use serde_json::{Map, json};
 
 use super::{Failed, Progress, ServerError, Started, Step, TransferError, TransferFrom, TransferKind, Warning, WarningCode, Words};
 use crate::cmd::database::{
-    Cause, DatabaseError, Dependent, DumpKind, DumpSource, FileFacts, ForeignKeyFails, FormatFit, Leftover, MadeBy, ObjectCounts,
-    Refusal, Replaced, ToolChosen, ToolFailed, ToolFound, ToolNeed, ToolState, Versions,
+    Cause, DatabaseError, Dependent, DumpKind, DumpSource, FileFacts, ForeignKeyFails, FormatFit, Leftover, MadeBy, ObjectCounts, Refusal, Replaced,
+    ToolChosen, ToolFailed, ToolFound, ToolNeed, ToolState, Versions,
 };
 use crate::cmd::import::{
     CellProblem, DateOrder, Decimal, EncodingFound, FileColumn, FileFormat, Formats, ImportDraft, ImportInto, Mapping, NewColumn, NewTable, SameKey,
@@ -592,12 +592,8 @@ fn tool_state(case: &str, family: ToolFamily, server: &str, tool: &str) -> ToolS
         "missing" => ToolState { found: vec![other], install: hint("ubuntu", "26.04"), ..base },
         "unknownSystem" => ToolState { found: vec![other], install: hint("solus", "4.7"), ..base },
         "noVersion" => {
-            let silent = ToolFound {
-                version: String::new(),
-                fits: false,
-                why: Some(cmd::database::misfit_words(&Misfit::NoVersion)),
-                ..fitting.clone()
-            };
+            let silent =
+                ToolFound { version: String::new(), fits: false, why: Some(cmd::database::misfit_words(&Misfit::NoVersion)), ..fitting.clone() };
             ToolState { found: vec![silent, other], install: hint("ubuntu", "26.04"), ..base }
         }
         "sandboxed" => ToolState {
