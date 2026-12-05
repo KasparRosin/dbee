@@ -99,9 +99,11 @@ impl ToolEnv {
 
     /// An isolated run's: only the user's picks and `DBEE_TOOLS_PATH`'s folders, never `PATH` or
     /// the OS folders, so no program outside the folders the run names is started, not even for
-    /// its version (arch §3.2, correctness m17).
+    /// its version (arch §3.2, correctness m17). What is only read stays this machine's: a
+    /// Flatpak build still searches nothing, and the install hint is still for this system.
     pub fn listed_only(tools_path: Vec<PathBuf>, picks: Vec<(ToolFamily, PathBuf)>) -> Self {
-        ToolEnv { tools_path, picks, ..ToolEnv::new(Os::current(), PathBuf::new()) }
+        let os = Os::current();
+        ToolEnv { tools_path, picks, flatpak: in_flatpak(), os_release: os_release(os), ..ToolEnv::new(os, PathBuf::new()) }
     }
 
     /// This process's machine: its system, `PATH`, `FLATPAK_ID`, `%ProgramFiles%` and
@@ -111,10 +113,18 @@ impl ToolEnv {
         let root = PathBuf::from("/");
         let path = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
         let program_files = if os == Os::Windows { std::env::var_os("ProgramFiles").map(PathBuf::from) } else { None };
-        let flatpak = std::env::var_os("FLATPAK_ID").is_some_and(|id| !id.is_empty());
-        let os_release = if matches!(os, Os::Linux | Os::Freebsd) { OsRelease::read(&root) } else { None };
-        ToolEnv { os, root, program_files, path, tools_path, picks, flatpak, os_release }
+        ToolEnv { os, root, program_files, path, tools_path, picks, flatpak: in_flatpak(), os_release: os_release(os) }
     }
+}
+
+/// A Flatpak build (`FLATPAK_ID` set).
+fn in_flatpak() -> bool {
+    std::env::var_os("FLATPAK_ID").is_some_and(|id| !id.is_empty())
+}
+
+/// This machine's `os-release`, on the systems that have one.
+fn os_release(os: Os) -> Option<OsRelease> {
+    if matches!(os, Os::Linux | Os::Freebsd) { OsRelease::read(Path::new("/")) } else { None }
 }
 
 #[cfg(test)]
