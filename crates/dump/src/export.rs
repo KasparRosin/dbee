@@ -1,5 +1,5 @@
 //! A whole-database export's own part of the tool's command line, its progress lines and its
-//! cancel.
+//! cancel: Postgres's `pg_dump`, and MySQL's and MariaDB's `mysqldump` and `mariadb-dump`.
 //!
 //! Postgres: `pg_dump` writes to its standard output, which dbee copies into a part file, so
 //! dbee's death is an EOF for the tool. `--verbose` makes it name each table whose rows it reads
@@ -10,7 +10,10 @@
 //! jobs have the same number from ever matching each other's tool: a job number is only one
 //! session's.
 
+use std::path::Path;
+
 use crate::command::{CommandError, ToolCommand};
+use crate::tools::{ToolFamily, Version};
 
 /// The file's format.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -107,6 +110,107 @@ pub fn pg_cancel_sql(application_name: &str, database: &str) -> [String; 2] {
     [of("pg_cancel_backend"), of("pg_terminate_backend")]
 }
 
+// ---- MySQL and MariaDB ------------------------------------------------------------------------
+
+/// A MySQL or MariaDB export's choices. The file is always plain SQL: the MySQL-family tools
+/// write no other format.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MyExport {
+    pub what: What,
+    /// Only these tables of the database; empty: the whole database, with its routines and events.
+    pub tables: Vec<String>,
+}
+
+/// The line a complete `mysqldump` or `mariadb-dump` file ends with (`-- Dump completed on …`);
+/// a dump cut short has none.
+pub const MY_TRAILER: &str = "-- Dump completed";
+
+/// Adds `mysqldump`'s or `mariadb-dump`'s export arguments after
+/// [`crate::command::mysql::connect`]'s, then the database and its picked tables after `--`:
+/// - `--plugin-dir=<dir>` when given: the tool's own client plugins (`mysql_native_password` is
+///   one for MySQL's tools from 8.4 on, loaded only from the folder the tool was built for);
+/// - `--verbose` (the progress lines), `--single-transaction` (InnoDB tables read in one
+///   snapshot; other engines' tables are not), `--default-character-set=utf8mb4` (a 5.7 tool
+///   would read 3-byte `utf8` and lose characters), `--hex-blob`;
+/// - MySQL's tools: `--no-tablespaces` (tablespaces need the PROCESS privilege and belong to the
+///   server, not the database), `--set-gtid-purged=OFF` (the server's transaction ids are no
+///   part of one database), and from 8.0 on `--column-statistics=0` (a newer tool would ask an
+///   older server for histograms it does not have);
+/// - the whole database: routines, events and triggers; picked tables: their triggers only;
+///   structure only: `--no-data`; data only: `--no-create-info --skip-triggers`;
+/// - `--result-file=<file>` when given: the tool writes the file itself (on Windows, where its
+///   standard output would translate line ends).
+///
+/// No `--databases`: a single database's dump then holds no `CREATE DATABASE` and no `USE`, so
+/// it loads into any database.
+#[allow(clippy::too_many_arguments, reason = "each is one decision of the caller's")]
+pub fn my_dump_args(
+    cmd: &mut ToolCommand,
+    family: ToolFamily,
+    tool: Version,
+    e: &MyExport,
+    database: &str,
+    plugin_dir: Option<&Path>,
+    result_file: Option<&Path>,
+) -> Result<(), CommandError> {
+    if let Some(dir) = plugin_dir {
+        cmd.option("--plugin-dir", dir)?;
+    }
+    cmd.flag("--verbose").flag("--single-transaction").flag("--default-character-set=utf8mb4").flag("--hex-blob");
+    if family == ToolFamily::Mysql {
+        cmd.flag("--no-tablespaces").flag("--set-gtid-purged=OFF");
+        if tool.major >= 8 {
+            cmd.flag("--column-statistics=0");
+        }
+    }
+    match (e.what, e.tables.is_empty()) {
+        (What::Data, _) => {
+            cmd.flag("--no-create-info").flag("--skip-triggers");
+        }
+        (What::Structure, true) => {
+            cmd.flag("--no-data").flag("--routines").flag("--events").flag("--triggers");
+        }
+        (What::Structure, false) => {
+            cmd.flag("--no-data").flag("--triggers");
+        }
+        (What::Both, true) => {
+            cmd.flag("--routines").flag("--events").flag("--triggers");
+        }
+        (What::Both, false) => {
+            cmd.flag("--triggers");
+        }
+    }
+    if let Some(file) = result_file {
+        cmd.option("--result-file", file)?;
+        cmd.stdout = false;
+    }
+    let mut names = vec![database];
+    names.extend(e.tables.iter().map(String::as_str));
+    cmd.names(&names)?;
+    Ok(())
+}
+
+/// The folder of a MySQL-family tool's client plugins, `<tool's folder>/../lib/plugin`, when it
+/// exists; `real` is the tool's path with links resolved.
+pub fn plugin_dir(real: &Path) -> Option<std::path::PathBuf> {
+    let dir = real.parent()?.parent()?.join("lib").join("plugin");
+    dir.is_dir().then_some(dir)
+}
+
+/// The table a `mysqldump --verbose` or `mariadb-dump --verbose` line says it now dumps
+/// (`-- Retrieving table structure for table customers...`), as the line names it.
+pub fn my_progress_table(line: &str) -> Option<&str> {
+    let rest = line.strip_prefix("-- Retrieving table structure for table ")?;
+    let rest = rest.strip_suffix("...").unwrap_or(rest);
+    let rest = rest.strip_prefix('`').and_then(|r| r.strip_suffix('`')).unwrap_or(rest);
+    (!rest.is_empty()).then_some(rest)
+}
+
+/// Whether the end of a MySQL-family dump (its last bytes) holds the trailer [`MY_TRAILER`].
+pub fn my_dump_complete(tail: &[u8]) -> bool {
+    tail.windows(MY_TRAILER.len()).any(|w| w == MY_TRAILER.as_bytes())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -180,5 +284,67 @@ mod tests {
         }
         let [sql, _] = pg_cancel_sql("dbee-export-1-00", "a\\b");
         assert!(sql.contains("datname = E'a\\\\b'"), "{sql}");
+    }
+
+    fn my_args(family: ToolFamily, major: u32, e: &MyExport, result: Option<&Path>) -> Vec<String> {
+        let run = RunDir::create(&crate::secrets::test_base()).unwrap();
+        let mut cmd = ToolCommand::new("/bin/mysqldump", &run);
+        my_dump_args(&mut cmd, family, Version { major, minor: 0, patch: 0 }, e, "shop", Some(Path::new("/x/lib/plugin")), result).unwrap();
+        assert_eq!(cmd.stdout, result.is_none());
+        cmd.args.iter().map(|a| a.to_str().unwrap().to_owned()).collect()
+    }
+
+    /// The whole database with its routines and events; no `--databases`, so no `CREATE
+    /// DATABASE` or `USE`; MySQL's own flags only for MySQL's tools; names after `--`.
+    #[test]
+    fn mysql_family_args_per_family_and_what() {
+        let whole = MyExport { what: What::Both, tables: Vec::new() };
+        let common = ["--plugin-dir=/x/lib/plugin", "--verbose", "--single-transaction", "--default-character-set=utf8mb4", "--hex-blob"];
+        let mysql: Vec<&str> = common
+            .iter()
+            .copied()
+            .chain(["--no-tablespaces", "--set-gtid-purged=OFF", "--column-statistics=0", "--routines", "--events", "--triggers", "--", "shop"])
+            .collect();
+        assert_eq!(my_args(ToolFamily::Mysql, 26, &whole, None), mysql);
+        let five: Vec<&str> = common
+            .iter()
+            .copied()
+            .chain(["--no-tablespaces", "--set-gtid-purged=OFF", "--routines", "--events", "--triggers", "--", "shop"])
+            .collect();
+        assert_eq!(my_args(ToolFamily::Mysql, 5, &whole, None), five);
+        let maria: Vec<&str> = common.iter().copied().chain(["--routines", "--events", "--triggers", "--", "shop"]).collect();
+        assert_eq!(my_args(ToolFamily::Mariadb, 13, &whole, None), maria);
+        let picked = MyExport { what: What::Data, tables: vec!["--xml".into(), "a b".into()] };
+        let args = my_args(ToolFamily::Mariadb, 13, &picked, None);
+        assert_eq!(args[args.len() - 6..], ["--no-create-info", "--skip-triggers", "--", "shop", "--xml", "a b"]);
+        let structure = MyExport { what: What::Structure, tables: vec!["t".into()] };
+        assert!(my_args(ToolFamily::Mysql, 8, &structure, None).ends_with(&[
+            "--no-data".into(),
+            "--triggers".into(),
+            "--".into(),
+            "shop".into(),
+            "t".into()
+        ]));
+        for a in my_args(ToolFamily::Mysql, 26, &whole, None) {
+            assert!(!a.starts_with("--databases") && !a.starts_with("--all-databases") && !a.starts_with("-B"), "{a}");
+        }
+    }
+
+    /// On Windows the tool writes the part file itself (`--result-file`), and dbee reads no
+    /// standard output from it.
+    #[test]
+    fn result_file_replaces_standard_output() {
+        let whole = MyExport { what: What::Both, tables: Vec::new() };
+        let args = my_args(ToolFamily::Mysql, 26, &whole, Some(Path::new("C:\\out\\x.sql.part")));
+        assert_eq!(args[args.len() - 3..], ["--result-file=C:\\out\\x.sql.part", "--", "shop"]);
+    }
+
+    #[test]
+    fn mysql_family_progress_and_trailer() {
+        assert_eq!(my_progress_table("-- Retrieving table structure for table `customers`..."), Some("customers"));
+        assert_eq!(my_progress_table("-- Retrieving table structure for table orders..."), Some("orders"));
+        assert_eq!(my_progress_table("-- Sending SELECT query..."), None);
+        assert!(my_dump_complete(b"...\n-- Dump completed on 2026-12-05 19:00:00\n"));
+        assert!(!my_dump_complete(b"INSERT INTO `t` VALUES (1);\n"));
     }
 }
