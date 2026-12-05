@@ -907,7 +907,7 @@ fn query_with_result(s: &mut Session) -> TabId {
     let connection = s.state.connections.first().map(|c| c.id);
     if let Some(Tab::Query(q)) = s.state.tab_mut(t) {
         q.connection = connection;
-        q.results.push(crate::state::StatementOutcome::new(0..8, Arc::new(result), 3));
+        q.results.push(crate::state::StatementOutcome::new(0..8, Arc::new(result), 3).with_statement("select 1"));
     }
     t
 }
@@ -1554,6 +1554,7 @@ fn words_warnings_and_step_shapes() {
         "result",
         "rowsSeen",
         "shown",
+        "sqlTable",
         "statement",
         "suggested",
         "tab",
