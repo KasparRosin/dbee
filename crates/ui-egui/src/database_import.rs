@@ -21,7 +21,8 @@
 //! `dialog-choose`, `dialog-file-facts` (value: the line, or `reading`), `dialog-older-target`,
 //! `dialog-into` (value `new`, `replace` or null) and `dialog-into-new`, `dialog-into-replace`,
 //! `dialog-name`, `dialog-target-file`, `dialog-replace-sentence`, `dialog-replace-kept`,
-//! `dialog-tables-*`, `dialog-keep-owners`, the tool's ids as Export Database… has them,
+//! `dialog-tables-*`, `dialog-tables-unread` (an archive whose table list dbee can't read),
+//! `dialog-keep-owners`, the tool's ids as Export Database… has them,
 //! `dialog-ok` (value `{label, style}`), `dialog-cancel`.
 
 use std::path::{Path, PathBuf};
@@ -38,7 +39,7 @@ use crate::components::input::{Field, Input, label};
 use crate::components::segmented::Segmented;
 use crate::components::tooltip::Hint;
 use crate::connections::tilde;
-use crate::database_dialogs::{Act, Tool, tool_part, tool_says};
+use crate::database_dialogs::{Act, Tool, ToolPick, tool_part, tool_says};
 use crate::export_dialog::{FileField, SHORT_WINDOW, TICK_ONE, default_folder};
 use crate::picker::{self, Ask, Wanted};
 use crate::theme::size::{CHECK_LIST_ROWS, CHECK_LIST_SHORT_ROWS, DIALOG_BODY_GAP, FIELD_GAP};
@@ -54,6 +55,8 @@ const CHOOSE_FILE: &str = "Choose a file to import.";
 const NO_NAME: &str = "A name can't be empty.";
 /// The line under the list when a table is left out.
 const ONLY_TABLES: &str = "Only tables: views, functions and other objects are left out.";
+/// In place of TABLES for an archive whose table list dbee can't read.
+const TABLES_UNREAD: &str = "dbee can't pick tables from this archive: it imports the whole file.";
 const KEPT: &str = "Foreign keys from other tables and the grants here are kept.";
 const KEPT_MYSQL: &str =
     "Foreign keys from other tables, the grants and the definers here are kept; each replaced table takes the file's AUTO_INCREMENT counter.";
@@ -94,6 +97,8 @@ pub(crate) struct ImportForm {
     keep_owners: bool,
     /// The keyboard has been put on FILE.
     focused: bool,
+    /// CHOOSE TOOL… and CHANGE.
+    pub(crate) tool_pick: ToolPick,
 }
 
 impl ImportForm {
@@ -134,6 +139,7 @@ impl ImportForm {
             ticked: Vec::new(),
             keep_owners: false,
             focused: false,
+            tool_pick: ToolPick::default(),
         }
     }
 
@@ -342,6 +348,11 @@ pub(crate) fn fact_line(facts: &Json) -> Words {
     w
 }
 
+/// An archive whose table list dbee could not read: it imports the whole file.
+pub(crate) fn tables_unread(facts: &Json) -> bool {
+    facts["kind"] == "pgArchive" && !facts["tables"].is_array()
+}
+
 /// `1 table`, `48 tables`.
 fn count(n: u64, one: &str, many: &str) -> String {
     if n == 1 { format!("1 {one}") } else { format!("{} {many}", thousands(n)) }
@@ -436,8 +447,8 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut ImportForm, pickers: &mut pic
     }
     let short = ctx.content_rect().height() < SHORT_WINDOW;
     let tool = form.tool();
-    let says = tool_says(&tool, "pg_restore", &form.server);
-    let mut asked = Act::None;
+    let says = tool_says(&tool, "pg_restore", &form.server).refused_pick(form.tool_pick.refused.as_deref());
+    let mut asked = form.tool_pick.picked(pickers).map_or(Act::None, |path| Act::SetTool(Some(path)));
     let (mut choose, mut choose_target, mut entered) = (false, false, false);
     let text =
         Words::from("Into ").name(form.connection_name.as_str()).plain(" · ").name(form.database.as_str()).plain(format!(", {}.", form.server));
@@ -562,6 +573,11 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut ImportForm, pickers: &mut pic
                 ui.add(egui::Label::new(Text::Small.rich(ONLY_TABLES).color(t.text_muted)).wrap());
             }
         }
+        if form.tables.is_empty() && form.facts.as_ref().is_some_and(tables_unread) {
+            ui.add_space(DIALOG_BODY_GAP);
+            let r = ui.add(egui::Label::new(Text::Small.rich(TABLES_UNREAD).color(t.text_muted)).wrap());
+            tags.tag_value("dialog-tables-unread", &r, TABLES_UNREAD);
+        }
         if !form.sqlite() && form.facts.is_some() {
             ui.add_space(DIALOG_BODY_GAP);
             let has_owners = form.facts.as_ref().is_some_and(|f| f["hasOwners"] == true);
@@ -622,6 +638,10 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut ImportForm, pickers: &mut pic
         Ok(params) => Act::Export(params),
         Err(_) => Act::None,
     };
+    if matches!(asked, Act::ChooseTool) {
+        form.tool_pick.choose(pickers, "pg_restore", ctx);
+        asked = Act::None;
+    }
     match shown.pressed {
         Some(1) => Act::Cancel,
         Some(0) => run(form),
@@ -640,6 +660,17 @@ mod tests {
                 "hasOwners": true, "dataOnly": false, "fits": true, "why": null, "whatToDo": null, "tool": null,
                 "objects": { "tables": 48, "views": 3, "routines": 2, "triggers": 0, "events": 0 },
                 "tables": [{ "schema": "public", "table": "orders" }] })
+    }
+
+    /// An archive whose table list dbee could not read lists nothing and says it imports whole;
+    /// one that lists its tables, and a plain file, do not say it.
+    #[test]
+    fn an_archive_without_its_table_list_says_it_imports_whole() {
+        let mut unread = archive();
+        unread.as_object_mut().unwrap().remove("tables");
+        assert!(tables_unread(&unread));
+        assert!(!tables_unread(&archive()));
+        assert!(!tables_unread(&plain()));
     }
 
     fn plain() -> Json {
