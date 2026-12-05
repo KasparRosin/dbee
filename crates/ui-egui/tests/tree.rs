@@ -129,11 +129,11 @@ fn a_right_click_leaves_the_selection_alone() {
 #[test]
 fn a_lost_connection_turns_open_off_with_the_reason() {
     let db = dbee_testkit::require_testdb!();
+    let before = dbee_sessions(db.server("pg14").unwrap());
     let mut ui = shop_open(db, Setup { exclusive: true, ..Setup::default() });
     ui.open("shop", "customers");
     ui.until("the page", |ui| ui.table()["loading"].is_null());
-    let sql = "SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity WHERE application_name = 'dbee'";
-    dbee_testkit::psql(db.server("pg14").unwrap(), sql).unwrap();
+    end_own_sessions(db.server("pg14").unwrap(), &before);
     ui.click("table-refresh");
     ui.until("the lost mark", |ui| ui.document()["connection"]["lost"] == true);
     ui.frame();
@@ -599,6 +599,20 @@ fn system_rows_have_no_m4_items() {
     ui.click("tree-system");
     ui.frame();
     assert!(right_click_on(&mut ui, "tree-schema-pg_catalog").is_empty(), "a system schema has no menu");
+}
+
+/// A system table's menu keeps Open, New query and Copy name, and has none of M4's items.
+#[test]
+fn a_system_tables_menu_has_no_m4_items() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = shop_open(db, Setup::default());
+    // The filter shows the system table's row, its group and schema open, in view.
+    ui.focus("tree-filter");
+    ui.text("pg_class");
+    ui.frame();
+    ui.frame();
+    let items = right_click_on(&mut ui, "tree-table-pg_catalog.pg_class");
+    assert_eq!(items, ["tree-menu-open", "tree-menu-new-query", "tree-menu-copy-name"], "no Export…, no Import…");
 }
 
 #[test]

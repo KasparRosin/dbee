@@ -13,11 +13,13 @@
 //! agent, so the real home, `~/.ssh`, SSH agent and keyring are never touched. Windows connect
 //! only to the Docker test servers: call `require_testdb!()` before any helper that names one.
 //!
-//! Killing backends: dbee connects with `application_name = 'dbee'`, so terminating its backends
-//! hits every dbee connection on the server, also those of the other tests of the same binary. So
-//! every window holds a process-wide lock until it drops: shared, or exclusive
-//! ([`Setup::exclusive`]) for a test that kills backends. Hold at most one window per thread at a
-//! time while a test of the binary takes the exclusive lock.
+//! Killing backends: every dbee connection is named `dbee` (`application_name`), so a test that
+//! ends its window's sessions ends only those that were not there before the window connected
+//! ([`end_own_sessions`]), never every `dbee` session: that would end the sessions of any dbee
+//! another lane or a tester drives on the shared server. To keep the other tests of the binary
+//! out of that difference, every window holds a process-wide lock until it drops: shared, or
+//! exclusive ([`Setup::exclusive`]) for a test that ends sessions. Hold at most one window per
+//! thread at a time while a test of the binary takes the exclusive lock.
 #![allow(dead_code, reason = "each test binary uses some of these helpers")]
 
 use std::path::{Path, PathBuf};
@@ -880,4 +882,23 @@ impl Drop for Scratch {
             let _ = dbee_testkit::psql(pg14_server(db), &format!("DROP TABLE IF EXISTS scratch.{} CASCADE", self.0));
         }
     }
+}
+
+/// The pids of the sessions on `server` named `dbee` (every dbee connection carries the name),
+/// now.
+pub fn dbee_sessions(server: &Server) -> std::collections::BTreeSet<u32> {
+    let pids = dbee_testkit::psql(server, "SELECT pid FROM pg_stat_activity WHERE application_name = 'dbee'").unwrap();
+    pids.lines().filter_map(|l| l.trim().parse().ok()).collect()
+}
+
+/// Ends the sessions an exclusive window opened on `server`, and no other: those named `dbee`
+/// that were not there `before` it connected ([`dbee_sessions`] taken then). Another window of
+/// the test binary can't be open meanwhile (the window holds [`Setup::exclusive`]'s lock), and the
+/// sessions of any other dbee on the server (a tester's, another lane's) were there before or are
+/// not this window's start: ending every `dbee` session, as these tests did, ended theirs too.
+pub fn end_own_sessions(server: &Server, before: &std::collections::BTreeSet<u32>) {
+    let mine: Vec<String> = dbee_sessions(server).difference(before).map(u32::to_string).collect();
+    assert!(!mine.is_empty(), "the window has sessions of its own on {}", server.name);
+    let sql = format!("SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity WHERE pid IN ({})", mine.join(", "));
+    dbee_testkit::psql(server, &sql).unwrap();
 }

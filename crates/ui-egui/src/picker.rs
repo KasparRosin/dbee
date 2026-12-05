@@ -53,7 +53,6 @@ pub(crate) enum Wanted {
     /// A file to make, named `name` to start with (an export's FILE).
     Save { name: String },
     /// A folder (an export of several tables).
-    #[expect(dead_code, reason = "the export of several tables asks for one (ui-work S4)")]
     Folder,
 }
 
