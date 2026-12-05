@@ -682,6 +682,43 @@ fn after_stop_the_closes_other_questions_are_still_asked() {
     assert_eq!(ui.document()["screen"], "workspace", "not closed before the question is answered");
 }
 
+/// STOP with a transaction open: once the export has stopped, the close asks about the
+/// transaction; it is not rolled back unasked.
+#[test]
+fn after_stop_an_open_transaction_is_still_asked_about() {
+    let db = dbee_testkit::require_testdb!();
+    let (mut ui, _) = exporting(db, 300);
+    ui.execute("tab.newQuery", json!({ "text": "begin" }));
+    ui.execute("query.run", json!({}));
+    ui.until("the transaction open", |ui| ui.document()["query"]["running"].is_null());
+    ui.execute("query.setText", json!({ "text": "" }));
+    menu(&mut ui, "File", "connection.close");
+    assert_eq!(ui.value("dialog-stop"), json!("Stop export"));
+    ui.click("dialog-stop");
+    ui.until("the transaction's question", |ui| ui.inspect()["dialog"] == json!("transactionEnd"));
+    assert_eq!(ui.document()["screen"], "workspace", "not closed before it is answered");
+}
+
+/// An export that is still stopping after the wait: the disconnect does not happen (forcing it
+/// would drop the transaction and the query text unasked), and a notice says so.
+#[test]
+fn a_disconnect_whose_export_outlives_the_wait_stays_connected_and_says_so() {
+    let db = dbee_testkit::require_testdb!();
+    let (mut ui, _) = exporting(db, 30_000);
+    ui.execute("tab.newQuery", json!({ "text": "select 1 -- not saved" }));
+    ui.frame();
+    menu(&mut ui, "File", "connection.close");
+    ui.click("dialog-stop");
+    ui.until("the notice", |ui| ui.tag("notice").is_some());
+    let said = ui.value("notice");
+    assert!(
+        said.as_str().is_some_and(|s| s.ends_with("It is still stopping, so dbee stayed connected: disconnect again once it has stopped.")),
+        "{said}"
+    );
+    assert_eq!(ui.document()["screen"], "workspace", "still connected");
+    assert!(ui.inspect()["dialog"].is_null(), "nothing asked meanwhile");
+}
+
 #[test]
 fn cancel_keeps_the_export_and_the_connection() {
     let db = dbee_testkit::require_testdb!();
