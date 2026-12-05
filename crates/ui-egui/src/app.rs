@@ -309,9 +309,6 @@ pub(crate) struct View {
     /// A close the user let stop a transfer (STOP EXPORT): it runs again once the transfer has
     /// ended ([`crate::dialogs::AfterStop`]).
     pub after_stop: Option<crate::dialogs::AfterStop>,
-    /// The table export dialog asked for in this frame was asked for from the tree: it exports
-    /// the whole table, not what a tab of it shows. Cleared at the end of every frame.
-    pub export_from_tree: bool,
     /// Why Export Database…'s search for the tool could not run, while its dialog shows.
     pub tool_search_failed: Option<String>,
     /// Export Database…'s form while the export it started runs: a `toolMissing` or
@@ -332,7 +329,6 @@ impl View {
             dialog: None,
             after_stop: None,
             tool_search_failed: None,
-            export_from_tree: false,
             sent_database: None,
             notices: VecDeque::new(),
             notices_dropped: 0,
@@ -911,7 +907,7 @@ impl DbeeApp {
         let title = crate::query_tab::result_title(state.dialect(Which::Tab(tab)), statement);
         let index = data["result"].as_u64().and_then(|i| usize::try_from(i).ok()).unwrap_or(0);
         let seen = q.and_then(|q| q.results.get(index)).map(|o| o.result.rows_seen);
-        crate::export_dialog::ExportForm::query(data, &title, q.map_or("", |q| q.title.as_str()), seen).within(self.allowed_dirs())
+        crate::export_dialog::ExportForm::query(data, &title, seen).within(self.allowed_dirs())
     }
 
     /// Export Database…'s form for `database.export`'s dialog data: the connection's engine,
@@ -1191,12 +1187,9 @@ impl DbeeApp {
         for r in requests {
             match r {
                 dbee_engine::UiRequest::Dialog { name: "export", data } => {
-                    // From the table bar or the File menu the engine took the active tab, with its
-                    // filters and sort; from the tree the whole table.
-                    let from_tree = std::mem::take(&mut self.view.export_from_tree);
-                    let on_tab = !from_tree
-                        && matches!(self.session.state().active_tab(), Some(dbee_engine::Tab::Table(t))
-                        if t.table.schema == data["schema"].as_str().unwrap_or_default() && t.table.name == data["table"].as_str().unwrap_or_default());
+                    // The engine names the tab whose rows it exports (its filters and sort apply);
+                    // without one, the whole table (from the tree).
+                    let on_tab = data.get("tab").is_some_and(|t| !t.is_null());
                     let form = crate::export_dialog::ExportForm::new(&data, on_tab).within(self.allowed_dirs());
                     self.view.dialog = Some(Dialog::Export(Box::new(form)));
                 }
@@ -1223,10 +1216,6 @@ impl DbeeApp {
                 dbee_engine::UiRequest::Notice(text) => self.notice(Kind::Error, text),
             }
         }
-        // The tree's Export… answers in the frame it was chosen in (`table.export` with `dialog`
-        // asks for its dialog at once, or is refused): either way its mark is spent, so a later
-        // export from a tab is not taken for the tree's.
-        self.view.export_from_tree = false;
         self.hand_over_copies(&ctx);
         if self.session.busy() {
             ctx.request_repaint_after(BUSY_REPAINT);
@@ -1449,18 +1438,6 @@ mod tests {
 
     use super::*;
     use crate::ControlRequest;
-
-    /// The tree's Export… marks the next export dialog as the whole table's; a refusal (no dialog)
-    /// clears the mark, so a later export from a tab still exports what the tab shows.
-    #[test]
-    fn a_refused_tree_export_leaves_no_mark_for_the_next_export() {
-        let (mut h, _tx, _home) = window();
-        h.state_mut().view.export_from_tree = true;
-        h.state_mut().start("table.export", json!({ "schema": "shop", "table": "orders", "dialog": true }), Origin::Menu);
-        frame(&mut h);
-        assert!(h.state().view.dialog.is_none(), "refused: not connected");
-        assert!(!h.state().view.export_from_tree, "the mark goes with the refusal");
-    }
 
     /// A quit that waits (here on a dialog, as after QUIT ANYWAY) asks for another frame: the
     /// window draws one only on input or when asked, and the quit goes on only in a frame.

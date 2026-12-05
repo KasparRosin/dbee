@@ -105,10 +105,6 @@ const SQL_EACH: &str = "Each file's INSERTs name its own table.";
 /// What it says when FILE is not a whole path.
 pub(crate) const NOT_WHOLE: &str = "Give the file's whole path, from the top folder.";
 
-/// The keys of the folder FOLDER starts in, in `exportTables`' data: `folder`, and the older
-/// engine's `suggestedFolder` while it still sends that.
-const TABLES_FOLDER: &[&str] = &["folder", "suggestedFolder"];
-
 /// What the dialog exports: a table (`table.export`'s `export`), a query tab's result
 /// (`query.export`'s `queryExport`), or a schema's tables, one file each into a folder
 /// (`schema.exportTables`' `exportTables`).
@@ -197,11 +193,11 @@ impl ExportForm {
     }
 
     /// The form for `query.export`'s dialog data `data` (`queryExport`): the result's name as its
-    /// result tab's title reads (`title`), the query tab's title (`tab_title`, TABLE NAME's start:
-    /// `Query 1` → `query_1`) and the rows the server sent (`seen`, for a cut result).
-    pub(crate) fn query(data: &Json, title: &str, tab_title: &str, seen: Option<u64>) -> ExportForm {
+    /// result tab's title reads (`title`), TABLE NAME's start as the engine's `sqlTable`, and the
+    /// rows the server sent (`seen`, for a cut result).
+    pub(crate) fn query(data: &Json, title: &str, seen: Option<u64>) -> ExportForm {
         let options = Options::from(&data["options"]);
-        let sql_table = sql_name(tab_title);
+        let sql_table = data["sqlTable"].as_str().unwrap_or_default().to_owned();
         let name = suggested(data, || format!("{sql_table}.{}", options.format.id()));
         let shown = data["shown"].as_u64().unwrap_or(0);
         let complete = data["complete"] != false;
@@ -231,7 +227,7 @@ impl ExportForm {
         let schema = data["schema"].as_str().unwrap_or_default().to_owned();
         let names: Vec<String> =
             data["tables"].as_array().map(|t| t.iter().filter_map(|t| t["name"].as_str().map(str::to_owned)).collect()).unwrap_or_default();
-        let folder = start_folder(data, TABLES_FOLDER).join(suggested(data, || schema.clone()));
+        let folder = start_folder(data, &["folder"]).join(suggested(data, || schema.clone()));
         let scope = Words::from("One file per table from ").name(schema.as_str()).plain(", into a folder.");
         let target = Target::Tables { schema, ticked: vec![true; names.len()], names };
         ExportForm::of(data["connection"].clone(), target, scope, Options::from(&data["options"])).with(String::new(), folder)
@@ -403,21 +399,6 @@ fn scope(name: &str, on_tab: bool, filtered: bool, total: Option<u64>, staged: u
         1 => words.plain(" The 1 staged change isn't in it."),
         n => words.plain(format!(" The {} staged changes aren't in it.", thousands(n))),
     }
-}
-
-/// TABLE NAME's start for a query result: the query tab's title in lower case, each run of
-/// spaces and symbols one `_` (`Query 1` → `query_1`).
-fn sql_name(tab_title: &str) -> String {
-    let mut name = String::new();
-    for c in tab_title.trim().chars() {
-        if c.is_alphanumeric() {
-            name.extend(c.to_lowercase());
-        } else if !name.ends_with('_') {
-            name.push('_');
-        }
-    }
-    let name = name.trim_matches('_');
-    if name.is_empty() { "query".to_owned() } else { name.to_owned() }
 }
 
 /// `n rows` / `1 row`.
@@ -1003,9 +984,6 @@ mod tests {
             "a code this window doesn't know: the engine's whole sentence as given"
         );
         assert_eq!(say(2, false, false, None, none), "The query won't run again: only the 2 rows shown are saved.");
-        assert_eq!(sql_name("Query 1"), "query_1");
-        assert_eq!(sql_name("  Totäl / Q3 "), "totäl_q3");
-        assert_eq!(sql_name("…"), "query");
     }
 
     /// `userVariableUnreadable` as the engine sends it: a whole sentence and `object`. The
@@ -1047,7 +1025,7 @@ mod tests {
                     "suggested": null, "options": { "format": "json" } })
         };
         for (complete, rerun, rows, differs) in [(true, false, None, 0), (false, true, None, 1), (false, false, Some("shown"), 0)] {
-            let mut form = ExportForm::query(&data(complete, rerun), "select 1", "Query 1", Some(9));
+            let mut form = ExportForm::query(&data(complete, rerun), "select 1", Some(9));
             assert_eq!((form.name(), form.command()), ("queryExport", "query.export"));
             assert_eq!(form.differs.len(), differs, "differs only for a re-run");
             form.file.text = home.home.join("q.json").display().to_string();
@@ -1125,9 +1103,17 @@ mod tests {
         assert!(!folder.exists(), "EXPORT makes no folder: the engine does");
     }
 
-    /// FOLDER starts in the dialog data's `folder` (the older `suggestedFolder` while an engine
-    /// still sends it); with neither it starts in the default folder, which this test says
-    /// outright so a renamed key cannot pass unseen.
+    /// TABLE NAME starts as the engine's `sqlTable`, not a name the window makes from the tab.
+    #[test]
+    fn a_query_results_table_name_is_the_engines() {
+        let data = json!({ "tab": 2, "result": 0, "suggested": "query_1-2026-12-05-1432.csv", "sqlTable": "sales_q3", "folder": "/tmp/x" });
+        let form = ExportForm::query(&data, "select 1", None);
+        assert_eq!(form.sql_table, "sales_q3");
+    }
+
+    /// FOLDER starts in the dialog data's `folder`; without it (the older `suggestedFolder` is
+    /// not read) in the default folder, which this test says outright so a renamed key cannot
+    /// pass unseen.
     #[test]
     fn several_tables_start_in_the_dialogs_folder_key() {
         let base = json!({ "connection": 1, "schema": "shop", "tables": [{ "name": "orders" }], "suggested": "shop-1" });
@@ -1137,9 +1123,9 @@ mod tests {
             ExportForm::tables(&d).file.text
         };
         assert_eq!(with("folder"), "/tmp/x/shop-1", "the folder key");
-        assert_eq!(with("suggestedFolder"), "/tmp/x/shop-1", "the older key, until every engine sends folder");
-        let neither = ExportForm::tables(&base).file.text;
         let default = crate::connections::tilde(&default_folder().unwrap_or_default().join("shop-1").display().to_string());
+        assert_eq!(with("suggestedFolder"), default, "the older key is not read");
+        let neither = ExportForm::tables(&base).file.text;
         assert_eq!(neither, default, "neither key: the default folder, not the engine's");
         assert!(!neither.starts_with("/tmp/x"), "a missing key never reads as the engine's folder");
     }
