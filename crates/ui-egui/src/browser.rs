@@ -83,12 +83,12 @@ fn start(program: &str, before: &[&str], url: &str, failed: LateFailure) -> Resu
 
 /// Shows the file at `path` in the desktop's file manager (an export's OPEN FOLDER): selected
 /// where the system can (macOS `open -R`, Windows `explorer /select,`), else its folder opened
-/// (`xdg-open` on Linux and FreeBSD), started as a page's opener is, with no shell. Only a whole
-/// path to a file in a folder that is there is passed on.
+/// (`xdg-open` on Linux and FreeBSD, [`folder_target`]), started as a page's opener is, with no
+/// shell. Only a whole path in a folder that is there is passed on.
 fn show_in_folder(path: &std::path::Path, failed: LateFailure) -> Result<(), String> {
-    let Some(folder) = path.parent().filter(|f| path.is_absolute() && f.is_dir()) else {
+    if !path.is_absolute() || !path.parent().is_some_and(std::path::Path::is_dir) {
         return Err("its folder is not there".into());
-    };
+    }
     if cfg!(target_os = "macos") {
         launch("/usr/bin/open", &["-R"], path.as_os_str(), failed)
     } else if cfg!(windows) {
@@ -98,8 +98,34 @@ fn show_in_folder(path: &std::path::Path, failed: LateFailure) -> Result<(), Str
         drop(failed);
         launch("explorer", &[], &select, Box::new(|_| {}))
     } else {
-        launch("xdg-open", &[], folder.as_os_str(), failed)
+        let Some(target) = folder_target(path) else { return Err("its folder is not there".into()) };
+        launch("xdg-open", &[], &target, failed)
     }
+}
+
+/// What `xdg-open` is handed to open `path` when it is a folder (several tables' files), else the
+/// folder holding it: a `file://` address ending in `/`, every byte but letters, digits and
+/// `-._~/` written as `%XX`. The ending `/` names a folder, so a folder swapped for a file after
+/// it was looked at fails to open rather than opening that file with its handler.
+fn folder_target(path: &std::path::Path) -> Option<std::ffi::OsString> {
+    use std::fmt::Write as _;
+    let folder = if path.is_dir() { path } else { path.parent()? };
+    #[cfg(unix)]
+    let bytes = std::os::unix::ffi::OsStrExt::as_bytes(folder.as_os_str());
+    #[cfg(not(unix))]
+    let bytes = folder.to_str()?.as_bytes();
+    let mut address = String::from("file://");
+    for &b in bytes {
+        if b.is_ascii_alphanumeric() || b"-._~/".contains(&b) {
+            address.push(char::from(b));
+        } else {
+            let _ = write!(address, "%{b:02X}");
+        }
+    }
+    if !address.ends_with('/') {
+        address.push('/');
+    }
+    Some(address.into())
 }
 
 /// Starts `program` with `before` and then `what` as its arguments, through no shell, and waits
@@ -155,6 +181,24 @@ mod tests {
         let never = || -> LateFailure { Box::new(|why| panic!("no opener was started, yet it failed: {why}")) };
         assert!(show_in_folder(std::path::Path::new("orders.csv"), never()).is_err(), "not a whole path");
         assert!(show_in_folder(std::path::Path::new("/no/such/folder/orders.csv"), never()).is_err(), "no such folder");
+    }
+
+    /// A folder (several tables' files) opens itself, a file its folder; either goes as a
+    /// `file://` address ending in `/`, which no opener takes for a file of that name.
+    #[test]
+    #[cfg(unix)]
+    fn a_folder_is_opened_as_a_file_address_ending_in_a_slash() {
+        let root = std::env::temp_dir().join(format!("dbee-folder-target-{}", std::process::id()));
+        let folder = root.join("shop 50% é");
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("orders.csv");
+        std::fs::write(&file, "id\n").unwrap();
+        let mut want = std::ffi::OsString::from("file://");
+        want.push(root.as_os_str());
+        want.push("/shop%2050%25%20%C3%A9/");
+        assert_eq!(folder_target(&folder), Some(want.clone()), "the folder itself");
+        assert_eq!(folder_target(&file), Some(want), "a file's folder");
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

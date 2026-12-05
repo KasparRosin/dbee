@@ -211,6 +211,22 @@ fn the_dialog_opens_with_focus_on_format() {
     assert!(ui.focused("dialog-format-csv"), "FORMAT's CSV has the keyboard");
 }
 
+/// The first focus is asked for once: a Tab pressed in the frame after the dialog first showed
+/// moves the keyboard on from FORMAT, and it stays moved.
+#[test]
+fn a_tab_right_after_the_dialog_opens_is_kept() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = on_orders(db);
+    ui.execute("test.fakeTransfer", json!({}));
+    ui.execute("table.export", json!({ "dialog": true }));
+    ui.until("the dialog's first frame", |ui| ui.tag("dialog-format-csv").is_some());
+    ui.key("Tab");
+    ui.frame();
+    ui.frame();
+    assert!(ui.tag("dialog-format-csv").is_some(), "the dialog is open");
+    assert!(!ui.focused("dialog-format-csv"), "Tab moved the keyboard on from FORMAT");
+}
+
 /// Enter presses EXPORT from a format, a check box or FILE, without changing the choice; a
 /// focused CANCEL or CHOOSE takes Enter itself.
 #[test]
@@ -256,7 +272,7 @@ fn export_writes_the_file_and_the_notice_opens_its_folder() {
     ui.frame();
     assert!(dialog(&mut ui).is_null(), "Enter presses EXPORT, which closes the dialog");
     ui.until("the notice", |ui| ui.tag("notice").is_some());
-    assert_eq!(ui.value("notice"), json!("Exported 48,210 rows to orders.csv"));
+    assert_eq!(ui.value("notice"), json!("Exported 48,210 rows to orders.csv."));
     assert_eq!(ui.value("notice-action"), json!("Open folder"));
     assert!(path.exists(), "the file is there");
     ui.click("notice-action");
@@ -524,7 +540,7 @@ fn several_tables_export_for_real_into_a_new_folder_and_say_their_counts() {
     ui.until("the notice", |ui| ui.tag("notice").is_some());
     let said = ui.value("notice");
     let said = said.as_str().unwrap_or_default();
-    assert!(said.starts_with("Exported 2 tables, ") && said.ends_with(" rows, to shop-out"), "{said}");
+    assert!(said.starts_with("Exported 2 tables, ") && said.ends_with(" rows, to shop-out."), "{said}");
     assert_eq!(ui.value("notice-action"), json!("Open folder"));
     for t in &picked {
         assert!(folder.join(format!("shop.{t}.csv")).exists(), "{t}'s file in the new folder");
@@ -656,7 +672,7 @@ fn a_table_exports_for_real_from_the_dialog() {
     ui.until("the notice", |ui| ui.tag("notice").is_some());
     let rows: u64 = dbee_testkit::psql(db.server("pg14").unwrap(), "SELECT count(*) FROM shop.orders").unwrap().trim().parse().unwrap();
     let said = ui.value("notice");
-    assert_eq!(said, json!(format!("Exported {} rows to orders-real.csv", thousands(rows))), "the notice counts the rows");
+    assert_eq!(said, json!(format!("Exported {} rows to orders-real.csv.", thousands(rows))), "the notice counts the rows");
     let text = std::fs::read_to_string(&path).unwrap();
     let mut lines = text.lines();
     assert!(lines.next().is_some_and(|header| header.split(',').next() == Some("id")), "a header row first: {:?}", text.lines().next());
@@ -858,6 +874,67 @@ fn database_dialog(ui: &mut Ui) {
     menu(ui, "File", "database.export");
     ui.until("the database export's dialog", |ui| ui.tag("dialog-file").is_some());
     ui.until("the tool looked for", |ui| ui.tag("dialog-tool").is_some_and(|t| t["value"]["state"] != "asking"));
+}
+
+/// An interrupted replace the connection lists is told once, in a notice that stays, with UNDO;
+/// UNDO runs the undo and closes it, and it is not told again while the undo runs.
+#[test]
+fn an_interrupted_replace_offers_undo() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = on_orders(db);
+    ui.execute("test.fakeTransfer", json!({ "leftover": "app_db" }));
+    ui.until("the notice", |ui| ui.tag("notice").is_some());
+    assert_eq!(ui.value("notice"), json!("An import into app_db was interrupted while it swapped tables."));
+    assert_eq!(ui.value("notice-action"), json!("Undo"));
+    ui.frames_while(|_| true, 10.0, |_, _| {});
+    assert_eq!(ui.value("notice"), json!("An import into app_db was interrupted while it swapped tables."), "it stays");
+    assert!(ui.tag("notice-2").is_none(), "told once");
+    ui.click("notice-action");
+    ui.frames_while(|_| true, 3.0, |ui, _| assert!(ui.tag("notice-action").is_none(), "not told again while it undoes"));
+}
+
+/// Unarmed, the real `mysqldump` on mysql80 through Export Database…: the file holds the
+/// database's tables and every row (the first and the last customer), and no `CREATE DATABASE` or
+/// `USE` that would send an import elsewhere.
+#[test]
+fn a_mysql_database_exports_for_real_from_the_dialog() {
+    let db = dbee_testkit::require_testdb!();
+    let t = dbee_testkit::target(db.server("mysql80").unwrap());
+    let mut ui = connected_to_target(db, &t, Some("shop"), egui::vec2(1400.0, 900.0));
+    database_dialog(&mut ui);
+    assert_eq!(ui.value("dialog-tool")["state"], json!("found"), "the real tool: {}", ui.value("dialog-tool"));
+    let path = ui.home.home.join("shop-real.sql");
+    type_file(&mut ui, &path);
+    ui.click("dialog-ok");
+    ui.until("the notice", |ui| ui.tag("notice").is_some());
+    assert_eq!(ui.value("notice"), json!("Exported shop to shop-real.sql."));
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains("CREATE TABLE `customers`") && text.contains("CREATE TABLE `orders`"), "the tables");
+    assert!(text.contains("'customer1@example.com'") && text.contains("'customer500@example.com'"), "every row");
+    assert!(!text.contains("CREATE DATABASE") && !text.lines().any(|l| l.starts_with("USE ")), "no database of its own");
+}
+
+/// Unarmed, dbee's own SQLite dump through Export Database…: the file builds the seed's tables
+/// with every row in the sqlite3 shell's form.
+#[test]
+fn a_sqlite_database_exports_for_real_from_the_dialog() {
+    let _db = dbee_testkit::require_testdb!();
+    let mut ui = Ui::fresh(egui::vec2(1400.0, 900.0));
+    let file = dbee_testkit::sqlite_seeded(&ui.home.home.join("files"));
+    ui.execute("connection.openFile", json!({ "path": file }));
+    ui.until("the workspace", |ui| ui.inspect()["screen"] == "workspace");
+    menu(&mut ui, "File", "database.export");
+    ui.until("the database export's dialog", |ui| ui.tag("dialog-file").is_some());
+    assert!(ui.tag("dialog-tool").is_none(), "no tool on SQLite");
+    let path = ui.home.home.join("seed-real.sql");
+    type_file(&mut ui, &path);
+    ui.click("dialog-ok");
+    ui.until("the notice", |ui| ui.tag("notice").is_some());
+    let said = ui.value("notice");
+    assert!(said.as_str().is_some_and(|s| s.starts_with("Exported ") && s.ends_with(" to seed-real.sql.")), "{said}");
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains("CREATE TABLE customers"), "the table");
+    assert!(text.contains("'Customer 1'") && text.contains("'Customer 500'"), "every row");
 }
 
 /// The file name FILE ends in.
@@ -1124,7 +1201,7 @@ fn a_query_result_exports_from_the_result_bar() {
     ui.frame();
     assert!(dialog(&mut ui).is_null(), "EXPORT started it");
     ui.until("the notice", |ui| ui.tag("notice").is_some());
-    assert_eq!(ui.value("notice"), json!("Exported 48,210 rows to result.sql"));
+    assert_eq!(ui.value("notice"), json!("Exported 48,210 rows to result.sql."));
 }
 
 /// While the query runs (its second statement here, the first one's result showing), the result
@@ -1184,6 +1261,10 @@ fn a_cut_results_dialog_shows_file_in_the_small_window() {
         let (file, ok) = (rect(&mut ui, "dialog-file"), rect(&mut ui, "dialog-ok"));
         assert!(file.height() >= 27.0, "{case}: FILE whole, not {:.1} px of it: {file:?}", file.height());
         assert!(file.bottom() <= ok.top() - 20.0, "{case}: FILE above the buttons' gap: {file:?}, {ok:?}");
+        if ui.tag("dialog-differs").is_some() {
+            let differs = rect(&mut ui, "dialog-differs");
+            assert!(differs.bottom() <= ok.top() - 20.0, "{case}: the differs line in view: {differs:?}, {ok:?}");
+        }
         ui.key("Escape");
         ui.frame();
     }

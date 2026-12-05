@@ -37,7 +37,7 @@ use crate::tree::thousands;
 pub(crate) const OPEN_TABLE_FIRST: &str = "Open a table first.";
 
 /// The commands of the export and import entries (menus and right-click), whose reasons [`words`] says.
-pub(crate) const ENTRIES: &[&str] =
+pub const ENTRIES: &[&str] =
     &["table.export", "table.import", "schema.exportTables", "schema.importNewTable", "query.export", "database.export", "database.import"];
 
 /// Why a query result's export is off while its query runs: the result bar's EXPORT and Query ▸
@@ -49,7 +49,7 @@ const ON_TABLE_TAB: &[&str] = &["table.export", "table.import"];
 
 /// An engine reason in plain words: `read-only connection` → `This connection is read-only.`,
 /// `an export is running` → `An export is already running.`; a reason it doesn't know, as a sentence.
-pub(crate) fn words(reason: &str) -> String {
+pub fn words(reason: &str) -> String {
     match reason {
         READ_ONLY => "This connection is read-only.".into(),
         EXPORT_RUNNING => "An export is already running.".into(),
@@ -207,7 +207,7 @@ pub(crate) fn ended(command: &str, params: &Json, result: &Result<Json, EngineEr
             let tables = if tables == 1 { "1 table".to_owned() } else { format!("{} tables", thousands(tables as u64)) };
             let rows = done["rows"].as_u64().unwrap_or(0);
             let rows = if rows == 1 { "1 row".to_owned() } else { format!("{} rows", thousands(rows)) };
-            let text = Words::from(format!("Exported {tables}, {rows}, to ")).name(name);
+            let text = Words::from(format!("Exported {tables}, {rows}, to ")).name(name).plain(".");
             Some(warned(Notice::new(Kind::Success, text).action("Open folder", "ui.showInFolder", json!({ "path": folder })), done))
         }
         Ok(done) => {
@@ -215,14 +215,27 @@ pub(crate) fn ended(command: &str, params: &Json, result: &Result<Json, EngineEr
             let name = std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             let rows = done["rows"].as_u64().unwrap_or(0);
             let count = if rows == 1 { "1 row".to_owned() } else { format!("{} rows", thousands(rows)) };
-            let text = Words::from(format!("Exported {count} to ")).name(name);
+            let text = Words::from(format!("Exported {count} to ")).name(name).plain(".");
             Some(warned(Notice::new(Kind::Success, text).action("Open folder", "ui.showInFolder", json!({ "path": path })), done))
         }
         Err(e) if e.code() == "cancelled" => None,
         Err(e) => {
             let why = crate::connections::tilde_in(&e.to_string());
             let why = why.trim().trim_end_matches('.');
-            Some(Notice::new(Kind::Error, format!("The export failed: {}. No file was written.", lower_first(why))).stays())
+            let text = format!("The export failed: {}. No file was written.", lower_first(why));
+            let notice = Notice::new(Kind::Error, text.as_str()).stays();
+            // DETAILS only when the server said more than the first line: its detail and hint.
+            let data = e.data();
+            let more: Vec<String> = [("DETAIL", "detail"), ("HINT", "hint")]
+                .iter()
+                .filter_map(|(head, key)| data[*key].as_str().map(str::trim).filter(|s| !s.is_empty()).map(|s| format!("{head}: {s}")))
+                .collect();
+            if more.is_empty() {
+                return Some(Some(notice));
+            }
+            let output = std::iter::once(why.to_owned()).chain(more).collect::<Vec<_>>().join("\n");
+            let params = json!({ "title": "The export failed", "text": text, "output": output });
+            Some(notice.action("Details", crate::output_dialog::SHOW_OUTPUT, params))
         }
     })
 }
@@ -254,9 +267,37 @@ fn import_ended(params: &Json, result: &Result<Json, EngineError>, database: &st
         Err(e) => {
             let side = Side::Import { file: &file, replace };
             let into = if replace { database.to_owned() } else { params["name"].as_str().unwrap_or(database).to_owned() };
-            Some(Notice::new(Kind::Error, database_failure(e.code(), &e.data(), &e.to_string(), &into, side)).stays())
+            let data = e.data();
+            let text = database_failure(e.code(), &data, &e.to_string(), &into, side);
+            let notice = Notice::new(Kind::Error, text.clone()).stays();
+            Some(match statement_details(e.code(), &data, &file, &text.to_string()) {
+                Some(params) => notice.action("Details", crate::output_dialog::SHOW_OUTPUT, params),
+                None => notice,
+            })
         }
     }
+}
+
+/// What DETAILS opens for an import that stopped at a statement of `file` (error `code` with
+/// `data`; `text` the notice's line): the statement, where it is, and the server's whole error
+/// (message, detail, hint) for one it rejected, or what to do for one refused before it ran.
+/// `None` without a statement: nothing more to show than the line.
+fn statement_details(code: &str, data: &Json, file: &str, text: &str) -> Option<Json> {
+    let statement = data["statement"].as_str().filter(|s| !s.trim().is_empty())?;
+    let said = |v: &Json| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+    let (server_error, what_to_do) = match code {
+        "dumpRefused" => (None, said(&data["whatToDo"]["message"])),
+        _ => {
+            let parts: Vec<String> =
+                [said(&data["message"]), said(&data["detail"]).map(|d| format!("DETAIL: {d}")), said(&data["hint"]).map(|h| format!("HINT: {h}"))]
+                    .into_iter()
+                    .flatten()
+                    .collect();
+            ((!parts.is_empty()).then(|| parts.join("\n")), None)
+        }
+    };
+    Some(json!({ "title": "The import failed", "text": text, "line": data["line"], "file": file, "statement": statement,
+                 "serverError": server_error, "whatToDo": what_to_do }))
 }
 
 /// `: 48 tables and 3 views replaced, 2 foreign keys and the grants kept.` from a replace's
@@ -432,6 +473,20 @@ fn database_failure(code: &str, data: &Json, message: &str, database: &str, side
             at_line().plain(format!(": {why}.")).plain(tail).plain(what)
         }
         "dumpIncomplete" => Words::default().name(file).plain(" ends in the middle of a statement: it was cut short.").plain(tail),
+        // The SSH server's doing, not the database's: where the connection was to go, and the
+        // SSH server's reason when it gave one.
+        "forwardRefused" => {
+            let to = match (text("host"), data["port"].as_u64()) {
+                (Some(host), Some(port)) => format!("{host}:{port}"),
+                (Some(host), None) => host.to_owned(),
+                _ => "the database server".to_owned(),
+            };
+            let lead = Words::from("The SSH server wouldn't carry the connection to ").name(to);
+            match text("message") {
+                Some(why) => lead.plain(format!(": {}.", why.trim_end_matches('.'))).plain(tail),
+                None => lead.plain(".").plain(tail),
+            }
+        }
         "toolMissing" => {
             let tool = data["needs"]["tool"].as_str().filter(|t| !t.is_empty()).unwrap_or("the tool");
             let at_least = data["needs"]["atLeast"].as_str().map(|v| format!(" {v}")).unwrap_or_default();
@@ -485,6 +540,8 @@ pub(crate) struct ExportCell {
     hover: Option<String>,
     job: Option<dbee_engine::JobId>,
     command: &'static str,
+    /// A click on the running cell cancels its export: not while it commits or undoes.
+    cancellable: bool,
 }
 
 /// Why EXPORT is off while its export stops.
@@ -492,11 +549,11 @@ const STOPPING: &str = "The export is stopping.";
 
 impl ExportCell {
     pub(crate) fn off(why: String) -> ExportCell {
-        ExportCell { cell: Cell::Off, why: Some(why), hover: None, job: None, command: "" }
+        ExportCell { cell: Cell::Off, why: Some(why), hover: None, job: None, command: "", cancellable: false }
     }
 
     pub(crate) fn ready(command: &'static str) -> ExportCell {
-        ExportCell { cell: Cell::Ready, why: None, hover: None, job: None, command }
+        ExportCell { cell: Cell::Ready, why: None, hover: None, job: None, command, cancellable: false }
     }
 
     /// Running export `t`, which the cell's `command` started; off while it stops.
@@ -504,7 +561,7 @@ impl ExportCell {
         if t.stopping() {
             return ExportCell::off(STOPPING.into());
         }
-        let (shown, _) = activity(t, None, Duration::ZERO);
+        let (shown, cancel) = activity(t, None, Duration::ZERO);
         let (share, hover) = match shown {
             Activity::Exporting(shown) => (
                 shown.share.and_then(|s| match s {
@@ -515,14 +572,22 @@ impl ExportCell {
             ),
             _ => (None, String::new()),
         };
-        ExportCell { cell: Cell::Running(share), why: None, hover: Some(hover), job: Some(t.job), command }
+        ExportCell {
+            cell: Cell::Running(share),
+            why: None,
+            hover: Some(hover),
+            job: Some(t.job),
+            command,
+            cancellable: cancel.is_some() && t.cancellable(),
+        }
     }
 
-    /// What a click runs: CANCEL while running, else the command with `params` (its dialog).
+    /// What a click runs: CANCEL while running (nothing while it commits or undoes), else the
+    /// command with `params` (its dialog).
     pub(crate) fn click(&self, params: Json) -> Option<(&'static str, Json)> {
         match (self.cell, self.job) {
             (Cell::Off, _) => None,
-            (_, Some(job)) => Some(("export.cancel", json!({ "job": job }))),
+            (_, Some(job)) => self.cancellable.then(|| ("export.cancel", json!({ "job": job }))),
             (_, None) => Some((self.command, params)),
         }
     }
@@ -583,6 +648,21 @@ mod tests {
     /// A failed database export says why: the known causes in their own words, a tool's first
     /// line or the engine's message otherwise; it stays until closed.
     #[test]
+    fn a_running_export_cell_does_not_cancel_while_it_commits() {
+        let committing = ExportCell {
+            cell: Cell::Running(Some(0.9)),
+            why: None,
+            hover: Some("Exporting 9 of 10 rows to orders.csv.".into()),
+            job: Some(dbee_engine::JobId(4)),
+            command: "table.export",
+            cancellable: false,
+        };
+        assert_eq!(committing.click(json!({})), None, "no cancel while it commits");
+        let running = ExportCell { cancellable: true, ..committing };
+        assert_eq!(running.click(json!({})), Some(("export.cancel", json!({ "job": dbee_engine::JobId(4) }))));
+    }
+
+    #[test]
     fn a_failed_database_export_says_why() {
         let said = |code, message: &str, data| failed(code, message, data, None).text.to_string();
         let tool = |known, object| said("toolFailed", "pg_dump: error: the server said no", tool_failed(known, object));
@@ -610,6 +690,21 @@ mod tests {
         assert!(failed("toolFailed", "x", tool_failed(None, None), None).stays, "a failure stays until closed");
     }
 
+    /// The SSH server refused to carry the tool's connection: said as the SSH server's doing, not
+    /// the database's, with where it was to go and the SSH server's reason.
+    #[test]
+    fn a_forward_the_ssh_server_refused_says_so() {
+        let data = json!({ "host": "db.internal", "port": 5432, "message": "administratively prohibited" });
+        let said =
+            failed("forwardRefused", "The SSH server did not carry the connection to db.internal:5432: administratively prohibited", data, None);
+        assert_eq!(
+            said.text.to_string(),
+            "The SSH server wouldn't carry the connection to db.internal:5432: administratively prohibited. No file was written."
+        );
+        let bare = failed("forwardRefused", "refused", json!({ "host": "db.internal", "port": 5432 }), None);
+        assert_eq!(bare.text.to_string(), "The SSH server wouldn't carry the connection to db.internal:5432. No file was written.");
+    }
+
     /// What a database import of `shop.sql` into `shop` (or a new database) posts when it ends
     /// with `result`.
     fn imported(replace: bool, result: Result<Json, EngineError>) -> Option<Notice> {
@@ -624,6 +719,45 @@ mod tests {
 
     /// A failed import says what was and was not changed: a replace changes nothing, a new
     /// database is not left behind; never that a file was not written.
+    /// A table export the server stopped has DETAILS when the server said more than its first
+    /// line (a detail, a hint); none without.
+    #[test]
+    fn a_failed_table_export_shows_the_servers_detail() {
+        let failed = |data: Json| {
+            let e = EngineError::Db { code: "server", message: "permission denied for table orders".into(), data };
+            ended("table.export", &json!({}), &Err(e), "shop", None).flatten().unwrap_or_else(|| panic!("a notice"))
+        };
+        let n = failed(json!({ "message": "permission denied for table orders", "hint": "Ask the table's owner." }));
+        assert_eq!(n.text.to_string(), "The export failed: permission denied for table orders. No file was written.");
+        let a = n.action.unwrap_or_else(|| panic!("DETAILS"));
+        assert_eq!((a.label.as_str(), &a.params["output"]), ("Details", &json!("permission denied for table orders\nHINT: Ask the table's owner.")));
+        assert!(failed(json!({ "message": "permission denied for table orders" })).action.is_none(), "nothing more to show");
+    }
+
+    /// A statement the server rejected, or one refused before it ran, has DETAILS with the
+    /// statement, its line and the error; a file cut short has nothing more than its line.
+    #[test]
+    fn a_statement_an_import_stopped_at_has_details() {
+        let details = |code: &'static str, data: Json| {
+            let e = EngineError::Db { code, message: "refused".into(), data };
+            imported(true, Err(e)).and_then(|n| n.action).map(|a| (a.label, a.command, a.params))
+        };
+        let rejected = json!({ "line": 812, "statement": "INSERT INTO prices VALUES (1, 'x')", "serverCode": "23505",
+                               "message": "duplicate key value", "detail": "Key (id)=(1) already exists." });
+        let (label, command, params) = details("server", rejected).unwrap_or_else(|| panic!("DETAILS for a rejected statement"));
+        assert_eq!((label.as_str(), command), ("Details", crate::output_dialog::SHOW_OUTPUT));
+        assert_eq!((&params["line"], &params["file"]), (&json!(812), &json!("shop.sql")));
+        assert_eq!(params["statement"], json!("INSERT INTO prices VALUES (1, 'x')"));
+        assert_eq!(params["serverError"], json!("duplicate key value\nDETAIL: Key (id)=(1) already exists."));
+        let refused = json!({ "why": { "code": "notADumpStatement", "message": "a statement no dump tool writes" },
+                              "statement": "ALTER SYSTEM SET x = 1", "line": 4120,
+                              "whatToDo": { "code": "useADump", "message": "Use a file a dump tool made." } });
+        let (_, _, params) = details("dumpRefused", refused).unwrap_or_else(|| panic!("DETAILS for a refused statement"));
+        assert_eq!((&params["whatToDo"], &params["serverError"]), (&json!("Use a file a dump tool made."), &Json::Null));
+        assert!(crate::output_dialog::Output::from(&params).is_ok(), "the dialog opens on it");
+        assert_eq!(details("dumpIncomplete", json!({ "madeBy": { "tool": "pg_dump", "version": "18.7" } })), None, "nothing more to show");
+    }
+
     #[test]
     fn a_failed_database_import_says_what_was_not_changed() {
         assert_eq!(

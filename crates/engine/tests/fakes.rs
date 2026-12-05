@@ -845,6 +845,32 @@ fn armed_fake_keeps_the_real_refusals() {
     // Not enabled where the real command is not: `table.export` without a table tab or a table.
     refused(&mut s, "table.export", json!({ "path": out("t.csv") }), "disabled", Some(dbee_engine::cmd::table::NO_TABLE_TAB));
 
+    // `query.export`, on a session of its own whose query connection opens the seed copy: a bad
+    // `rows`; all rows of a cut result whose statement writes, which is never run again; another
+    // transfer running.
+    let mut q = connected_to(&t);
+    arm(&mut q, json!({ "ms": 50 }));
+    let q_home = q.home.home.clone();
+    let (q_csv, q2_csv, q3_csv) = (q_home.join("q.csv"), q_home.join("q2.csv"), q_home.join("q3.csv"));
+    run(&mut q, "tab.newQuery", json!({ "text": "CREATE TABLE dbee_written (id INTEGER)" }));
+    run(&mut q, "query.run", json!({}));
+    run(&mut q, "query.setText", json!({ "text": "SELECT 1 AS one" }));
+    run(&mut q, "query.run", json!({}));
+    refused(&mut q, "query.export", json!({ "path": q_csv, "rows": "every" }), "badParams", None);
+    refused(&mut q, "query.export", json!({ "path": "relative.csv" }), "badParams", None);
+    let writes =
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 10001) INSERT INTO dbee_written SELECT i FROM n RETURNING id";
+    run(&mut q, "query.setText", json!({ "text": writes }));
+    let r = run(&mut q, "query.run", json!({}));
+    assert_eq!(r["results"][0]["complete"], false, "{r}");
+    refused(&mut q, "query.export", json!({ "path": q_csv, "rows": "all" }), "disabled", None);
+    arm(&mut q, json!({ "ms": 20_000 }));
+    let (q_schema, q_table) = a_table(&q);
+    let job = started(q.execute("table.export", json!({ "schema": q_schema, "table": q_table, "path": q2_csv })));
+    refused(&mut q, "query.export", json!({ "path": q3_csv, "rows": "shown" }), "disabled", Some(EXPORT_RUNNING));
+    run(&mut q, "export.cancel", json!({ "job": job.0 }));
+    assert_eq!(q.wait(job, T).unwrap_err().code(), "cancelled");
+
     // A transfer running on the connection: the other transfer commands stay off.
     arm(&mut s, json!({ "ms": 20_000 }));
     let job = started(s.execute("table.export", table_export(json!({}))));
