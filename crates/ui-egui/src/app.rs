@@ -304,8 +304,8 @@ pub(crate) struct View {
     /// A close the user let stop a transfer (STOP EXPORT): it runs again once the transfer has
     /// ended ([`crate::dialogs::AfterStop`]).
     pub after_stop: Option<crate::dialogs::AfterStop>,
-    /// The next table export dialog was asked for from the tree: it exports the whole table, not
-    /// what a tab of it shows.
+    /// The table export dialog asked for in this frame was asked for from the tree: it exports
+    /// the whole table, not what a tab of it shows. Cleared at the end of every frame.
     pub export_from_tree: bool,
     /// Why Export Database…'s search for the tool could not run, while its dialog shows.
     pub tool_search_failed: Option<String>,
@@ -1129,6 +1129,10 @@ impl DbeeApp {
                 dbee_engine::UiRequest::Notice(text) => self.notice(Kind::Error, text),
             }
         }
+        // The tree's Export… answers in the frame it was chosen in (`table.export` with `dialog`
+        // asks for its dialog at once, or is refused): either way its mark is spent, so a later
+        // export from a tab is not taken for the tree's.
+        self.view.export_from_tree = false;
         self.hand_over_copies(&ctx);
         if self.session.busy() {
             ctx.request_repaint_after(BUSY_REPAINT);
@@ -1310,6 +1314,18 @@ mod tests {
 
     /// A quit that waits (here on a dialog, as after QUIT ANYWAY) asks for another frame: the
     /// window draws one only on input or when asked, and the quit goes on only in a frame.
+    /// The tree's Export… marks the next export dialog as the whole table's; a refusal (no dialog)
+    /// clears the mark, so a later export from a tab still exports what the tab shows.
+    #[test]
+    fn a_refused_tree_export_leaves_no_mark_for_the_next_export() {
+        let (mut h, _tx, _home) = window();
+        h.state_mut().view.export_from_tree = true;
+        h.state_mut().start("table.export", json!({ "schema": "shop", "table": "orders", "dialog": true }), Origin::Menu);
+        frame(&mut h);
+        assert!(h.state().view.dialog.is_none(), "refused: not connected");
+        assert!(!h.state().view.export_from_tree, "the mark goes with the refusal");
+    }
+
     #[test]
     fn a_waiting_quit_asks_for_the_next_frame() {
         let home = temp_home(None, None);
