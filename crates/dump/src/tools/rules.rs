@@ -3,7 +3,7 @@
 
 use std::cmp::Reverse;
 
-use super::{Found, ToolFamily, Version};
+use super::{Found, ToolFamily, Version, product};
 
 /// A Postgres custom-format archive's format version, from its header (`1.16`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -113,14 +113,6 @@ impl Misfit {
             Misfit::OlderThan(v) => format!("older than {v}"),
             Misfit::CannotReadArchive(a) => format!("cannot read archive format {}.{}", a.major, a.minor),
         }
-    }
-}
-
-fn product(family: ToolFamily) -> &'static str {
-    match family {
-        ToolFamily::Postgres => "PostgreSQL",
-        ToolFamily::Mysql => "MySQL",
-        ToolFamily::Mariadb => "MariaDB",
     }
 }
 

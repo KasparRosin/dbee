@@ -327,7 +327,7 @@ fn isolated_search_reads_only_the_listed_folders() {
     let listed = root.join("listed");
     pg_set(&listed, "14.20", Some(&log));
     pg_set(&listed.join("18"), "18.1", Some(&log));
-    let mut e = ToolEnv::listed_only(vec![listed.clone(), listed.join("18")], Vec::new());
+    let mut e = ToolEnv::listed_only(vec![listed.clone(), listed.join("18")], Vec::new(), &[]);
     e.path = Vec::new();
     let found = search(&e, ToolFamily::Postgres);
     assert_eq!(found.found.iter().map(|f| f.folder.clone()).collect::<Vec<_>>(), [listed.clone(), listed.join("18")]);
@@ -338,6 +338,31 @@ fn isolated_search_reads_only_the_listed_folders() {
     assert_eq!(dbee_dump::tools::found_major(&found, ToolFamily::Postgres, 14).map(|f| f.folder), Some(listed.clone()));
     assert_eq!(dbee_dump::tools::found_major(&found, ToolFamily::Postgres, 16), None);
     assert_eq!(dbee_dump::tools::found_major(&found, ToolFamily::Mysql, 14), None);
+}
+
+/// An isolated run starts no program outside its folders, also not through a link in a listed
+/// folder or through the saved pick: candidates are checked by their real files.
+#[test]
+fn isolated_search_checks_canonical_paths_and_the_pick() {
+    let root = scratch("confined");
+    let log = root.join("ran.log");
+    let outside = root.join("outside");
+    pg_set(&outside, "18.1", Some(&log));
+    let listed = root.join("listed");
+    std::fs::create_dir_all(&listed).unwrap();
+    for tool in ["pg_dump", "pg_restore"] {
+        std::os::unix::fs::symlink(outside.join(tool), listed.join(tool)).unwrap();
+    }
+    let allowed = root.join("home");
+    std::fs::create_dir_all(&allowed).unwrap();
+    let inside = allowed.join("bin");
+    pg_set(&inside, "18.2", Some(&log));
+    let picks = vec![(ToolFamily::Postgres, outside.join("pg_dump"))];
+    let mut e = ToolEnv::listed_only(vec![listed.clone(), inside.clone()], picks, std::slice::from_ref(&allowed));
+    e.path = Vec::new();
+    let found = search(&e, ToolFamily::Postgres);
+    assert_eq!(found.found.iter().map(|f| f.folder.clone()).collect::<Vec<_>>(), std::slice::from_ref(&inside), "{:?}", found.found);
+    assert!(log_lines(&log).iter().all(|l| !l.contains("outside")), "ran outside the run's folders: {:?}", log_lines(&log));
 }
 
 #[test]

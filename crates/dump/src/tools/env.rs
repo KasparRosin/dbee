@@ -88,22 +88,37 @@ pub struct ToolEnv {
     /// A Flatpak build (`FLATPAK_ID`): the sandbox hides the host's tools, so nothing is searched.
     pub flatpak: bool,
     pub os_release: Option<OsRelease>,
+    /// An isolated run's folders (resolved): a candidate whose file, links followed, lies outside
+    /// all of them is not run. `None`: no limit.
+    pub confined: Option<Vec<PathBuf>>,
 }
 
 impl ToolEnv {
     /// An environment that reads nothing of this machine: `os`'s folders under `root`, and no
     /// `PATH`, picks, `DBEE_TOOLS_PATH` or `%ProgramFiles%`.
     pub fn new(os: Os, root: PathBuf) -> Self {
-        ToolEnv { os, root, program_files: None, path: Vec::new(), tools_path: Vec::new(), picks: Vec::new(), flatpak: false, os_release: None }
+        ToolEnv {
+            os,
+            root,
+            program_files: None,
+            path: Vec::new(),
+            tools_path: Vec::new(),
+            picks: Vec::new(),
+            flatpak: false,
+            os_release: None,
+            confined: None,
+        }
     }
 
     /// An isolated run's: only the user's picks and `DBEE_TOOLS_PATH`'s folders, never `PATH` or
-    /// the OS folders, so no program outside the folders the run names is started, not even for
-    /// its version. What is only read stays this machine's: a
-    /// Flatpak build still searches nothing, and the install hint is still for this system.
-    pub fn listed_only(tools_path: Vec<PathBuf>, picks: Vec<(ToolFamily, PathBuf)>) -> Self {
+    /// the OS folders, and of those only programs whose real file (links followed) lies in one of
+    /// them or of the run's `allowed` folders: no program outside the folders the run names is
+    /// started, not even for its version. What is only read stays this machine's: a Flatpak build
+    /// still searches nothing, and the install hint is still for this system.
+    pub fn listed_only(tools_path: Vec<PathBuf>, picks: Vec<(ToolFamily, PathBuf)>, allowed: &[PathBuf]) -> Self {
         let os = Os::current();
-        ToolEnv { tools_path, picks, flatpak: in_flatpak(), os_release: os_release(os), ..ToolEnv::new(os, PathBuf::new()) }
+        let confined = tools_path.iter().chain(allowed).filter_map(|d| std::fs::canonicalize(d).ok()).collect();
+        ToolEnv { tools_path, picks, flatpak: in_flatpak(), os_release: os_release(os), confined: Some(confined), ..ToolEnv::new(os, PathBuf::new()) }
     }
 
     /// This process's machine: its system, `PATH`, `FLATPAK_ID`, `%ProgramFiles%` and
@@ -113,7 +128,7 @@ impl ToolEnv {
         let root = PathBuf::from("/");
         let path = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
         let program_files = if os == Os::Windows { std::env::var_os("ProgramFiles").map(PathBuf::from) } else { None };
-        ToolEnv { os, root, program_files, path, tools_path, picks, flatpak: in_flatpak(), os_release: os_release(os) }
+        ToolEnv { os, root, program_files, path, tools_path, picks, flatpak: in_flatpak(), os_release: os_release(os), confined: None }
     }
 }
 

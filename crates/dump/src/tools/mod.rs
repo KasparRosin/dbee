@@ -12,6 +12,16 @@ mod search;
 mod version;
 
 pub use dbee_config::settings::ToolFamily;
+
+/// The product a family's tools come with, as the dialog names it: `PostgreSQL`, `MySQL`,
+/// `MariaDB`.
+pub fn product(family: ToolFamily) -> &'static str {
+    match family {
+        ToolFamily::Postgres => "PostgreSQL",
+        ToolFamily::Mysql => "MySQL",
+        ToolFamily::Mariadb => "MariaDB",
+    }
+}
 pub use env::{Os, OsRelease, ToolEnv};
 pub use hints::{Hint, Repository, install_hint};
 pub use rules::{ArchiveFormat, Misfit, Need, Verdict, choose};

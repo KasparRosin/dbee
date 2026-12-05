@@ -72,8 +72,8 @@ pub(super) fn has_tls(tls: Option<TlsState>) -> bool {
 }
 
 /// A finished job's outcome, with what `lastTransfer` adds for a tool's failure: its command line
-/// (paths only) and its output.
-struct Failed(Box<(EngineError, Option<(String, String)>)>);
+/// (paths only), its output, and how many of its first output lines were left out of that.
+struct Failed(Box<(EngineError, Option<(String, String, u64)>)>);
 
 impl From<EngineError> for Failed {
     fn from(error: EngineError) -> Self {
@@ -128,10 +128,11 @@ fn finish(s: &mut Session, r: Result<Json, Failed>, started: Instant) -> Result<
         Ok(v) => v.clone(),
         Err(f) => {
             let (error, tool) = &*f.0;
-            let mut last = json!({ "code": error.code(), "message": error.to_string(), "data": error.data() });
-            if let (Some((command, output)), Some(m)) = (tool, last.as_object_mut()) {
+            let mut last = json!({ "job": job, "code": error.code(), "message": error.to_string(), "data": error.data() });
+            if let (Some((command, output, dropped)), Some(m)) = (tool, last.as_object_mut()) {
                 m.insert("command".into(), json!(command));
                 m.insert("output".into(), json!(output));
+                m.insert("dropped".into(), json!(dropped));
             }
             last
         }
@@ -152,14 +153,21 @@ async fn export(
     control: impl Future<Output = Result<Arc<dyn Connection>, SideError>> + Send,
 ) -> Result<Json, Failed> {
     let ask = plan.ask.clone();
-    let (run, looked) = blocking(move || {
-        let run = RunDir::create(&std::env::temp_dir());
+    // An isolated run reads and writes only inside its own folders: the first allowed one (its
+    // home) holds the run folder; any other run uses the system's temp folder.
+    let run_base = plan.allowed_dirs.as_ref().and_then(|d| d.first().cloned()).unwrap_or_else(std::env::temp_dir);
+    let looking = blocking(move || {
+        let run = RunDir::create(&run_base);
         if let Ok(run) = &run {
             run.sweep_others();
         }
         (run, tools::look(&search(&ask.env, ask.family), &ask))
-    })
-    .await?;
+    });
+    // A search may take minutes (every candidate is run): a cancel does not wait for it.
+    let (run, looked) = tokio::select! {
+        r = looking => r?,
+        () = stop.stopped() => return Err(cancelled().into()),
+    };
     let run = run.map_err(|e| Failed::from(file_failed(&plan.path, e.to_string())))?;
     let Some(tool) = looked.tool else {
         let state = looked.state;
@@ -248,10 +256,17 @@ async fn export(
                 None => tool_failed(&ended, shown),
             });
         }
-        Ok(bytes) => bytes,
+        Ok((bytes, head)) => match not_an_export(bytes, &head, plan.export.format) {
+            Some(why) => return Err(wrote_no_export(&ended, shown, why)),
+            None => bytes,
+        },
     };
+    // A finished export read every table counted: the dialog's, the progress's and the result's
+    // count are one number. Partitions, dumped one by one, are counted with their parent.
+    let tables = plan.items.unwrap_or(tables);
+    progress.items_done.store(tables, Ordering::Relaxed);
     let dest = blocking(move || part.finish()).await?.map_err(|e| part_failed(&plan.path, e))?;
-    let chosen = tools::chosen_of(&tool, "pg_dump");
+    let chosen = tools::chosen_of(&tool);
     Ok(json!({ "path": dest, "tables": tables, "bytes": bytes, "tool": chosen }))
 }
 
@@ -268,7 +283,7 @@ async fn run_tool(
     name: &str,
     database: &str,
     forward: Option<&dbee_ssh::Forward>,
-) -> Result<(Ended, PartFile, Result<u64, String>, u64), Failed> {
+) -> Result<(Ended, PartFile, Result<(u64, Vec<u8>), String>, u64), Failed> {
     // The progress lines come on the runner's reading thread; the job counts them.
     let (lines_tx, mut lines_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
     let on_line: run::OnLine = Box::new(move |line: &str| {
@@ -332,10 +347,12 @@ fn count_table(progress: &Progress, table: String, tables: &mut u64) {
     progress.set_object(Some(table));
 }
 
-/// Copies the tool's output into the part file, counting bytes.
-fn copy_into(out: &mut impl Read, part: &mut PartFile, seen: &std::sync::atomic::AtomicU64) -> Result<u64, String> {
+/// Copies the tool's output into the part file, counting bytes; gives them and the output's first
+/// [`HEAD`] bytes.
+fn copy_into(out: &mut impl Read, part: &mut PartFile, seen: &std::sync::atomic::AtomicU64) -> Result<(u64, Vec<u8>), String> {
     let mut chunk = vec![0u8; 64 * 1024];
     let mut total = 0u64;
+    let mut head = Vec::with_capacity(HEAD);
     loop {
         let n = match out.read(&mut chunk) {
             Ok(0) => break,
@@ -343,11 +360,36 @@ fn copy_into(out: &mut impl Read, part: &mut PartFile, seen: &std::sync::atomic:
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(e.to_string()),
         };
-        part.write_all(chunk.get(..n).unwrap_or_default()).map_err(|e| e.to_string())?;
+        let read = chunk.get(..n).unwrap_or_default();
+        let want = HEAD.saturating_sub(head.len());
+        head.extend_from_slice(read.get(..want.min(read.len())).unwrap_or_default());
+        part.write_all(read).map_err(|e| e.to_string())?;
         total = total.saturating_add(n as u64);
         seen.store(total, Ordering::Relaxed);
     }
-    Ok(total)
+    Ok((total, head))
+}
+
+/// The bytes a custom-format archive starts with.
+const ARCHIVE_MAGIC: &[u8] = b"PGDMP";
+/// How much of the output's start is kept to check it.
+const HEAD: usize = ARCHIVE_MAGIC.len();
+
+/// Why output of a tool that ended without an error is no export: nothing written, or an archive
+/// that does not start as one. `None`: it may be one.
+fn not_an_export(bytes: u64, head: &[u8], format: Format) -> Option<&'static str> {
+    if bytes == 0 {
+        return Some("pg_dump ended without an error but wrote nothing.");
+    }
+    (format == Format::Archive && !head.starts_with(ARCHIVE_MAGIC))
+        .then_some("pg_dump ended without an error but wrote no archive: its output does not start as a PostgreSQL archive does.")
+}
+
+/// `toolFailed` for a tool that ended without an error but made no export (`why`).
+fn wrote_no_export(ended: &Ended, command: String, why: &str) -> Failed {
+    let data =
+        ToolFailed { tool: ended.tool.clone(), exit: ended.exit.code(), first_line: why.to_owned(), known: None, object: None, versions: None };
+    Failed(Box::new((DatabaseError::ToolFailed(data).into_error(why.to_owned()), Some((command, ended.lines.join("\n"), ended.dropped)))))
 }
 
 /// Ends the tool's backend from a control connection: its query, then the backend,
@@ -383,7 +425,7 @@ fn tool_failed(ended: &Ended, command: String) -> Failed {
         object: classified.and_then(|c| c.object),
         versions: None,
     };
-    Failed(Box::new((DatabaseError::ToolFailed(data).into_error(message), Some((command, ended.lines.join("\n"))))))
+    Failed(Box::new((DatabaseError::ToolFailed(data).into_error(message), Some((command, ended.lines.join("\n"), ended.dropped)))))
 }
 
 /// `toolRefused` `passwordUnfit`: the password cannot go into the tool's password file.

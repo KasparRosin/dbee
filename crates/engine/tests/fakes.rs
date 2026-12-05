@@ -292,7 +292,7 @@ fn fake_failure_answers_each_m4_error_code() {
         ("file", json!({}), &import, &["os", "path"]),
         ("noColumns", json!({}), &import, &["fileColumns"]),
         ("badMapping", json!({}), &import, &["column", "why"]),
-        ("toolMissing", json!({}), &db_import, &["chosen", "family", "found", "install", "needs", "refusal", "sandboxed"]),
+        ("toolMissing", json!({}), &db_import, &["chosen", "family", "formats", "found", "install", "needs", "refusal", "sandboxed"]),
         ("toolRefused", json!({}), &db_import, &["whatToDo", "why"]),
         ("toolFailed", json!({}), &db_import, &["exit", "firstLine", "known", "object", "tool"]),
         ("toolFailed", json!({ "known": "olderTarget" }), &db_import, &["exit", "firstLine", "known", "object", "tool", "versions"]),
@@ -363,7 +363,7 @@ fn fake_tools_found_missing_sandboxed_refused() {
     let mut s = connected_to(&dbee_testkit::target(db.server("pg14").unwrap()));
     arm(&mut s, json!({}));
     let found = run(&mut s, "database.findTools", json!({}));
-    assert_eq!(keys(&found), ["chosen", "family", "found", "install", "needs", "refusal", "sandboxed"]);
+    assert_eq!(keys(&found), ["chosen", "family", "formats", "found", "install", "needs", "refusal", "sandboxed"]);
     assert_eq!(
         (&found["family"], &found["needs"]["tool"], &found["refusal"], &found["sandboxed"]),
         (&json!("postgres"), &json!("pg_dump"), &Json::Null, &json!(false))
@@ -630,7 +630,7 @@ fn fake_inspect_file_names_a_tool_only_for_an_archive() {
     assert_eq!(facts(&mut s, "shop.sql")["tool"], Json::Null, "plain SQL runs through dbee's own driver");
     let f = facts(&mut s, "shop.dump");
     let tool = &f["tool"];
-    assert_eq!(keys(tool), ["chosen", "family", "found", "install", "needs", "refusal", "sandboxed"]);
+    assert_eq!(keys(tool), ["chosen", "family", "formats", "found", "install", "needs", "refusal", "sandboxed"]);
     assert_eq!((&tool["family"], &tool["needs"]["tool"], &tool["chosen"]["tool"]), (&json!("postgres"), &json!("pg_restore"), &json!("pg_restore")));
     // Missing: the facts carry it, and an import of it answers `toolMissing` for `pg_restore`.
     arm(&mut s, json!({ "tools": "missing", "ms": 50 }));

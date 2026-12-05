@@ -60,12 +60,27 @@ fn alive(pid: u32) -> bool {
 
 /// Postgres 18's `pg_dump`, exactly that major.
 fn pg_dump_18() -> Option<PathBuf> {
+    // The search starts programs: never while a stub is being written.
+    let _forking = FORKS.read().unwrap_or_else(std::sync::PoisonError::into_inner);
     let env = ToolEnv::of_this_machine(Vec::new(), Vec::new());
     search(&env, ToolFamily::Postgres)
         .found
         .into_iter()
         .find(|f: &Found| f.reported.as_ref().is_some_and(|r| r.version.major == 18))
         .map(|f| f.path_of("pg_dump"))
+}
+
+/// `name` beside the first `mysqldump` that reports MySQL itself: a MariaDB package's
+/// `mysqldump` or `my_print_defaults`, earlier on `PATH`, is never taken for MySQL's.
+fn mysql_tool(name: &str) -> Option<PathBuf> {
+    let _forking = FORKS.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let env = ToolEnv::of_this_machine(Vec::new(), Vec::new());
+    search(&env, ToolFamily::Mysql)
+        .found
+        .into_iter()
+        .find(|f: &Found| f.tool == "mysqldump" && f.reported.as_ref().is_some_and(|r| r.family == ToolFamily::Mysql))
+        .map(|f| f.path_of(name))
+        .filter(|p| p.is_file())
 }
 
 /// A run's lines through `on_line` as they come.
@@ -144,6 +159,10 @@ fn sweep_removes_only_own_dead_folders_never_follows_links() {
     let nested = make("dbee-4000010-0123456789abcdef", &["lock"]);
     std::fs::create_dir(nested.join("pgpass")).unwrap();
 
+    // Its lock was let go long ago.
+    let ten_minutes = Duration::from_secs(3600);
+    std::fs::File::open(&dead).unwrap().set_modified(std::time::SystemTime::now() - ten_minutes).unwrap();
+
     let run = RunDir::create(&base).unwrap();
     assert_eq!(run.sweep_others(), 1);
     assert!(!dead.exists());
@@ -157,6 +176,20 @@ fn sweep_removes_only_own_dead_folders_never_follows_links() {
     let live_path = live.path().to_path_buf();
     drop(live);
     assert!(!live_path.exists());
+}
+
+/// A folder another dbee made a moment ago holds a lock file it has not locked yet: a free lock
+/// there is not a dead process, and the folder stays.
+#[test]
+fn a_new_run_folder_is_not_swept_before_its_lock() {
+    let base = scratch("sweep-young");
+    let young = base.join("dbee-4000011-0123456789abcdef");
+    std::fs::create_dir(&young).unwrap();
+    std::fs::set_permissions(&young, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::write(young.join("lock"), "").unwrap();
+    let run = RunDir::create(&base).unwrap();
+    assert_eq!(run.sweep_others(), 0);
+    assert!(young.join("lock").exists());
 }
 
 // ---- the process ------------------------------------------------------------------------------
@@ -423,7 +456,7 @@ fn an_empty_password_fails_as_password_wrong() {
 #[test]
 fn my_cnf_escapes_read_by_real_tools() {
     let mariadb_dump = dbee_testkit::require_tool!(dbee_testkit::on_path("mariadb-dump"), "mariadb-dump");
-    let print_defaults = dbee_testkit::require_tool!(dbee_testkit::on_path("my_print_defaults"), "my_print_defaults (MySQL)");
+    let print_defaults = dbee_testkit::require_tool!(mysql_tool("my_print_defaults"), "my_print_defaults (MySQL)");
     let base = scratch("mycnf");
     for password in [r#"a"b\c"#, "# not a comment ;", " lead and trail ", "l1\nl2\tt", "'\"'\\\\", "é ünïcode"] {
         let run = RunDir::create(&base).unwrap();
@@ -452,7 +485,7 @@ fn my_cnf_escapes_read_by_real_tools() {
 /// 0 without connecting; read as a database name it tries the (closed) port and fails.
 #[test]
 fn names_after_double_dash_are_not_options_for_real_tools() {
-    let mysqldump = dbee_testkit::require_tool!(dbee_testkit::on_path("mysqldump"), "mysqldump");
+    let mysqldump = dbee_testkit::require_tool!(mysql_tool("mysqldump"), "mysqldump (MySQL)");
     let mariadb_dump = dbee_testkit::require_tool!(dbee_testkit::on_path("mariadb-dump"), "mariadb-dump");
     let base = scratch("dashes");
     let closed = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();

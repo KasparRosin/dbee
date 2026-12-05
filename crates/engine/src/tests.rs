@@ -1225,7 +1225,7 @@ fn database_error_data_shapes() {
     let none = serde_json::to_value(ToolState::default()).unwrap();
     let mut keys: Vec<&str> = none.as_object().unwrap().keys().map(String::as_str).collect();
     keys.sort_unstable();
-    assert_eq!(keys, ["chosen", "family", "found", "install", "needs", "refusal", "sandboxed"]);
+    assert_eq!(keys, ["chosen", "family", "formats", "found", "install", "needs", "refusal", "sandboxed"]);
     assert_eq!(none["refusal"], Json::Null);
     let tools = ToolState { family: "postgres".into(), refusal: Some(refusal.clone()), ..Default::default() };
     let mut s = m4_session(false);

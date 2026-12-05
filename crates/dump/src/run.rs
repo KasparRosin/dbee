@@ -45,7 +45,7 @@ pub const CUT: &str = "…";
 /// What replaces the password in a line.
 pub const HIDDEN: &str = "********";
 /// A hidden text shorter than this is not cut from lines: it would cut ordinary words.
-pub const HIDE_MIN: usize = 4;
+pub(crate) const HIDE_MIN: usize = 4;
 
 /// Called with each line of the tool's error output (password cut), on the reading thread.
 pub type OnLine = Box<dyn FnMut(&str) + Send>;
@@ -564,7 +564,7 @@ impl Running {
 impl Drop for Running {
     fn drop(&mut self) {
         let mut proc = lock(&self.proc);
-        if !matches!(proc.ended(), Ok(None)) {
+        if !may_run(&proc.ended()) {
             return;
         }
         let _ = proc.child.kill();
@@ -573,6 +573,12 @@ impl Drop for Running {
             std::thread::sleep(POLL);
         }
     }
+}
+
+/// Whether a tool whose state reads as `ended` may still run: only a known exit says it ended.
+/// A state that cannot be read (`try_wait` failing) is taken as running, so it is killed.
+fn may_run(ended: &std::io::Result<Option<ExitStatus>>) -> bool {
+    !matches!(ended, Ok(Some(_)))
 }
 
 fn exit_of(status: ExitStatus) -> Exit {
@@ -651,6 +657,17 @@ fn terminate(_pid: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tool_whose_state_cannot_be_read_is_killed() {
+        assert!(may_run(&Ok(None)));
+        assert!(may_run(&Err(std::io::Error::other("waitpid failed"))));
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            assert!(!may_run(&Ok(Some(ExitStatus::from_raw(0)))));
+        }
+    }
 
     /// With `--verbose` the ring holds progress lines naming tables; a table named like an error
     /// word (`failed_jobs`, every Laravel app's) is not the error. The tool's own error line is.
