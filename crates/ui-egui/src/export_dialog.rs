@@ -105,8 +105,9 @@ const SQL_EACH: &str = "Each file's INSERTs name its own table.";
 /// What it says when FILE is not a whole path.
 pub(crate) const NOT_WHOLE: &str = "Give the file's whole path, from the top folder.";
 
-/// The key of the folder FOLDER starts in, in `exportTables`' data.
-const TABLES_FOLDER: &str = "suggestedFolder";
+/// The keys of the folder FOLDER starts in, in `exportTables`' data: `folder`, and the older
+/// engine's `suggestedFolder` while it still sends that.
+const TABLES_FOLDER: &[&str] = &["folder", "suggestedFolder"];
 
 /// What the dialog exports: a table (`table.export`'s `export`), a query tab's result
 /// (`query.export`'s `queryExport`), or a schema's tables, one file each into a folder
@@ -168,7 +169,7 @@ impl ExportForm {
         let staged = data["staged"].as_u64().unwrap_or(0);
         let scope = scope(&qualified(&schema, &table), on_tab, data["filtered"] == true, data["total"].as_u64(), staged);
         ExportForm::of(data["connection"].clone(), Target::Table { schema, table: table.clone(), tab: on_tab }, scope, options)
-            .with(table, start_folder(data, "folder").join(name))
+            .with(table, start_folder(data, &["folder"]).join(name))
     }
 
     /// The form's common start: the options as the engine kept them, nothing typed yet.
@@ -218,14 +219,14 @@ impl ExportForm {
         let target =
             Target::Query { tab: data["tab"].as_u64().unwrap_or(0), result: data["result"].as_u64().unwrap_or(0), shown: !complete && !rerun };
         let mut form = ExportForm::of(Json::Null, target, query_scope(title, shown, complete, rerun, seen, why), options)
-            .with(sql_table, start_folder(data, "folder").join(name));
+            .with(sql_table, start_folder(data, &["folder"]).join(name));
         form.differs = differs;
         form
     }
 
     /// The form for `schema.exportTables`' dialog data `data` (`exportTables`): every
     /// table ticked, FOLDER the engine's `suggested` new folder (`<schema>-<stamp>`) in the last
-    /// export folder (`suggestedFolder`). The engine makes the folder on EXPORT, not the window.
+    /// export folder (`folder`). The engine makes the folder on EXPORT, not the window.
     pub(crate) fn tables(data: &Json) -> ExportForm {
         let schema = data["schema"].as_str().unwrap_or_default().to_owned();
         let names: Vec<String> =
@@ -777,9 +778,10 @@ fn suggested(data: &Json, fallback: impl FnOnce() -> String) -> String {
     data["suggested"].as_str().filter(|s| !s.is_empty() && !s.contains(['/', '\\'])).map_or_else(fallback, str::to_owned)
 }
 
-/// The folder FILE starts in: the engine's `key` (the last export folder), else the default.
-fn start_folder(data: &Json, key: &str) -> PathBuf {
-    data[key].as_str().map(PathBuf::from).or_else(default_folder).unwrap_or_default()
+/// The folder FILE starts in: the first of the engine's `keys` it sends (the last export
+/// folder), else the default.
+fn start_folder(data: &Json, keys: &[&str]) -> PathBuf {
+    keys.iter().find_map(|k| data[*k].as_str()).map(PathBuf::from).or_else(default_folder).unwrap_or_default()
 }
 
 /// What FILE's row saw this frame.
@@ -1088,7 +1090,7 @@ mod tests {
     fn several_tables_send_the_ticked_names_into_the_engines_folder() {
         let home = dbee_testkit::temp_home(None, None);
         let data = json!({ "connection": 1, "schema": "shop", "tables": [{ "name": "orders", "kind": "table" }, { "name": "customers" }],
-                           "suggestedFolder": "/tmp/x", "suggested": "shop-2026-12-05-1432", "options": { "format": "sql" } });
+                           "folder": "/tmp/x", "suggested": "shop-2026-12-05-1432", "options": { "format": "sql" } });
         let mut form = ExportForm::tables(&data);
         assert_eq!((form.name(), form.command()), ("exportTables", "schema.exportTables"));
         assert_eq!(form.scope.to_string(), "One file per table from shop, into a folder.");
@@ -1107,6 +1109,25 @@ mod tests {
         assert!(!form.replace, "a new FOLDER asks again");
         assert!(matches!(export(&mut form), Act::Export("schema.exportTables", _)));
         assert!(!folder.exists(), "EXPORT makes no folder: the engine does");
+    }
+
+    /// FOLDER starts in the dialog data's `folder` (the older `suggestedFolder` while an engine
+    /// still sends it); with neither it starts in the default folder, which this test says
+    /// outright so a renamed key cannot pass unseen.
+    #[test]
+    fn several_tables_start_in_the_dialogs_folder_key() {
+        let base = json!({ "connection": 1, "schema": "shop", "tables": [{ "name": "orders" }], "suggested": "shop-1" });
+        let with = |key: &str| {
+            let mut d = base.clone();
+            d[key] = json!("/tmp/x");
+            ExportForm::tables(&d).file.text
+        };
+        assert_eq!(with("folder"), "/tmp/x/shop-1", "the folder key");
+        assert_eq!(with("suggestedFolder"), "/tmp/x/shop-1", "the older key, until every engine sends folder");
+        let neither = ExportForm::tables(&base).file.text;
+        let default = crate::connections::tilde(&default_folder().unwrap_or_default().join("shop-1").display().to_string());
+        assert_eq!(neither, default, "neither key: the default folder, not the engine's");
+        assert!(!neither.starts_with("/tmp/x"), "a missing key never reads as the engine's folder");
     }
 
     /// Every refusal under FILE is scrolled into view, the same words again too: the user may

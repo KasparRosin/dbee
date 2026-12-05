@@ -238,7 +238,48 @@ mod tests {
         assert_eq!(text, "INSERT INTO `t` () VALUES ();\nINSERT INTO `t` () VALUES ();\n");
     }
 
+    #[test]
+    fn insert_writer_never_writes_a_type_name_unchecked() {
+        for hostile in ["int4));DROP TABLE a;--", "int4) ; DROP TABLE a", "text /* x", "text -- x", "int4(1);", "\"a\"\";DROP", "x'"] {
+            let text = sql(Dialect::Postgres, "t", vec![col("c", TypeClass::Text, hostile)], &[vec![Some("a")]]);
+            assert_eq!(text, "INSERT INTO \"t\" (\"c\") VALUES\n  ('a');\n", "{hostile}");
+        }
+        // The shapes the catalog gives stay cast.
+        for fine in ["integer", "character varying(20)[]", "\"My Schema\".\"t;\"\"x\"", "numeric(10, 2)", "timestamp(3) with time zone", "int4[3]"] {
+            let text = sql(Dialect::Postgres, "t", vec![col("c", TypeClass::Text, fine)], &[vec![Some("a")]]);
+            assert_eq!(text, format!("INSERT INTO \"t\" (\"c\") VALUES\n  (CAST('a' AS {fine}));\n"), "{fine}");
+        }
+    }
+
     proptest! {
+        /// Whatever the server names a table, a column or a type, and whatever the values, the
+        /// file is the INSERT statements and nothing else.
+        #[test]
+        fn any_names_and_values_give_only_the_inserts(
+            table in "\\PC{0,12}",
+            columns in proptest::collection::vec(("\\PC{0,12}", "[ -~]{0,16}", 0u8..8), 1..4),
+            rows in proptest::collection::vec(proptest::collection::vec(proptest::option::of("\\PC{0,12}"), 4), 1..4),
+            d in 0u8..3,
+        ) {
+            let all = [TypeClass::Number, TypeClass::Bool, TypeClass::Text, TypeClass::LongText, TypeClass::Json, TypeClass::DateTime, TypeClass::Binary, TypeClass::Other];
+            let dialect = [Dialect::Postgres, Dialect::MySql, Dialect::Sqlite][usize::from(d)];
+            let infos: Vec<ColumnInfo> = columns.iter().map(|(n, ty, c)| col(n, all[usize::from(*c)], ty)).collect();
+            let Ok(mut w) = InsertWriter::new(dialect, &table, infos) else { return Ok(()) };
+            let mut out = String::new();
+            let mut written = 0;
+            for row in &rows {
+                if w.row(&mut out, row).is_ok() {
+                    written += 1;
+                }
+            }
+            let Ok(()) = w.finish(&mut out);
+            let statements = crate::lexer::statements(dialect, &out);
+            prop_assert_eq!(statements.len(), usize::from(written > 0), "{}", out);
+            for range in statements {
+                prop_assert!(out.get(range).is_some_and(|s| s.starts_with("INSERT INTO ")), "{}", out);
+            }
+        }
+
         #[test]
         fn sql_writer_never_panics(
             classes in proptest::collection::vec(0u8..8, 0..5),

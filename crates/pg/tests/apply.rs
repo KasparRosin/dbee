@@ -70,6 +70,7 @@ where
         let writer = open(s, &db.password, false).await;
         let reader = open(s, &db.password, false).await;
         let table = format!("scratch.\"{}\"", unique("apply"));
+        let _drop = dbee_testkit::DropAtEnd::table(s, &table);
         sql(&writer, &format!("CREATE TABLE {table} (id int PRIMARY KEY, name text, amount numeric)")).await;
         sql(&writer, &format!("INSERT INTO {table} VALUES (1, 'one', 1.5), (2, 'two', 2.5)")).await;
         body(s.major(), writer, reader, table.clone()).await;

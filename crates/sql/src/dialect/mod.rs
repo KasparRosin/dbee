@@ -405,6 +405,10 @@ impl Dialect {
                     _ => &None,
                 };
                 let named = named.clone().ok_or_else(|| SqlError::NoComparison { type_name: column.label().to_owned(), op: op.symbol() })?;
+                // Names the server sent, written outside any quotes: only in their catalog shapes.
+                if !postgres::is_type_name(base) || !postgres::is_operator_name(&named) {
+                    return Err(SqlError::UnsafeName(format!("{base} {named}")));
+                }
                 Ok(Some((format!("CAST({column_sql} AS {base})"), named)))
             }
         }

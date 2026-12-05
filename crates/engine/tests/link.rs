@@ -278,5 +278,13 @@ fn a_query_connection_without_the_tls_of_its_connection_sends_nothing() {
         assert!(e.to_string().contains("The query connection could not set up TLS") && e.to_string().contains("did not send"), "{e}");
         assert!(!String::from_utf8_lossy(&seen.lock().unwrap()).contains("4242"), "the statement went in plain text");
         assert_eq!(s.inspect()["connection"]["tls"], "unchecked");
+        // A transfer's side connection the same: dbee's words, nothing written.
+        let folder = std::env::temp_dir().join(dbee_testkit::unique("tls_lost"));
+        std::fs::create_dir(&folder).unwrap();
+        let e = run_err(&mut s, "table.export", json!({ "schema": "shop", "table": "customers", "path": folder.join("c.csv") }));
+        let files = std::fs::read_dir(&folder).unwrap().count();
+        let _ = std::fs::remove_dir_all(&folder);
+        assert!(e.to_string().contains("The transfer's connection could not set up TLS"), "{e}");
+        assert_eq!(files, 0, "no file");
     }
 }

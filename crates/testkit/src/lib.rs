@@ -525,6 +525,35 @@ pub fn sql(server: &Server, sql: &str) -> Result<String, String> {
     }
 }
 
+/// Drops what it names on `server` when it goes out of scope, each with its own `DROP <what>`
+/// (`TABLE IF EXISTS scratch.t`, `SCHEMA IF EXISTS s CASCADE`, `DATABASE IF EXISTS d`): at the
+/// end of a test, also of one whose assertion failed, so a failed run leaves nothing on the shared
+/// servers for a later run's seed checks to find.
+pub struct DropAtEnd<'a> {
+    server: &'a Server,
+    objects: Vec<String>,
+}
+
+impl<'a> DropAtEnd<'a> {
+    /// Drops each of `objects` (what follows `DROP`), in order.
+    pub fn new(server: &'a Server, objects: impl IntoIterator<Item = String>) -> DropAtEnd<'a> {
+        DropAtEnd { server, objects: objects.into_iter().collect() }
+    }
+
+    /// Drops table `name` (schema-qualified, quoted as the server needs).
+    pub fn table(server: &'a Server, name: &str) -> DropAtEnd<'a> {
+        DropAtEnd { server, objects: vec![format!("TABLE IF EXISTS {name}")] }
+    }
+}
+
+impl Drop for DropAtEnd<'_> {
+    fn drop(&mut self) {
+        for what in &self.objects {
+            let _ = sql(self.server, &format!("DROP {what}"));
+        }
+    }
+}
+
 /// Ends every dbee connection on `server` and waits (up to 10 s) until none is left; `Err` when
 /// there was none to end. It ends every dbee connection on the server, also those of tests running
 /// beside the caller.

@@ -464,12 +464,14 @@ async fn pg_stream_inside_an_open_transaction() {
 
 /// A `WITH` whose main statement writes, or that holds a writing statement, is never streamed,
 /// and nothing is written; a row lock is refused by the stream's read-only transaction.
+
 #[tokio::test]
 async fn pg_stream_refuses_a_writing_with() {
     let db = require_testdb!();
     for s in postgres(db) {
         let c = open(s, db).await;
         let table = format!("scratch.{}", unique("stream_w"));
+        let _drop = dbee_testkit::DropAtEnd::table(s, &table);
         ok(&c, &format!("DROP TABLE IF EXISTS {table}; CREATE TABLE {table} (n int); INSERT INTO {table} VALUES (1), (2), (3)")).await;
         for sql in [
             format!("WITH gone AS (DELETE FROM {table} RETURNING n) SELECT n FROM gone"),

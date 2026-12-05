@@ -99,6 +99,10 @@ impl Connection for PgConnection {
     fn copy_in<'a>(&'a self, sql: &'a str, data: BytesIn) -> DbFuture<'a, u64> {
         Box::pin(import::copy_in(self, sql, data))
     }
+
+    fn set_setting<'a>(&'a self, name: &'a str, value: &'a str) -> DbFuture<'a, ()> {
+        Box::pin(query::set_setting(self, name, value))
+    }
 }
 
 impl Cancel for Canceller {

@@ -402,6 +402,8 @@ impl QueryTab {
 pub struct StatementOutcome {
     /// Where the statement is in the tab text: bytes, without the `;` and the comments around it.
     pub range: Range<usize>,
+    /// The statement's text as it ran: the editor's text can change while the result is shown.
+    pub statement: Arc<str>,
     /// Behind `Arc`: up to 10,000 rows or 256 MiB of text, and the state is cloned per command.
     pub result: Arc<ResultSet>,
     /// How long the statement took, in milliseconds from sending it to its result.
@@ -414,9 +416,15 @@ pub struct StatementOutcome {
 }
 
 impl StatementOutcome {
-    /// A statement's result as received, unsorted.
+    /// A statement's result as received, unsorted, without its text.
     pub fn new(range: Range<usize>, result: Arc<ResultSet>, ms: u64) -> StatementOutcome {
-        StatementOutcome { range, result, ms, sort: None, order: None }
+        StatementOutcome { range, statement: Arc::from(""), result, ms, sort: None, order: None }
+    }
+
+    /// The same, with the text of the statement that made it.
+    pub fn with_statement(mut self, statement: &str) -> StatementOutcome {
+        self.statement = Arc::from(statement);
+        self
     }
 
     /// The column the rows are sorted by, when they are.
@@ -920,7 +928,6 @@ impl State {
 
     /// Opens an import tab into `into` on `connection`, or brings forward the one already open
     /// for it (opening Import on a table whose page is open focuses that tab); its id.
-    #[cfg_attr(not(test), expect(dead_code, reason = "`table.import` and `schema.importNewTable` are to open it with `dialog: true`"))]
     pub(crate) fn open_import(&mut self, connection: ConnectionId, into: crate::cmd::import::ImportInto) -> TabId {
         let open = self.tabs.iter().find_map(|t| match t {
             Tab::Import(i) if i.connection == connection && i.into == into => Some(i.id),
