@@ -304,8 +304,14 @@ pub(crate) struct View {
     /// A close the user let stop a transfer (STOP EXPORT): it runs again once the transfer has
     /// ended ([`crate::dialogs::AfterStop`]).
     pub after_stop: Option<crate::dialogs::AfterStop>,
+    /// The next table export dialog was asked for from the tree: it exports the whole table, not
+    /// what a tab of it shows.
+    pub export_from_tree: bool,
     /// Why Export Database…'s search for the tool could not run, while its dialog shows.
     pub tool_search_failed: Option<String>,
+    /// Export Database…'s form while the export it started runs: a `toolMissing` or
+    /// `toolRefused` its job ends with reopens it ([`crate::dialogs::reopened`]).
+    pub sent_database: Option<(JobId, Box<crate::database_dialogs::DatabaseForm>)>,
 }
 
 impl View {
@@ -321,6 +327,8 @@ impl View {
             dialog: None,
             after_stop: None,
             tool_search_failed: None,
+            export_from_tree: false,
+            sent_database: None,
             notices: VecDeque::new(),
             pick: crate::picker::Pickers::default(),
             conn: ConnScreen::new(has_store),
@@ -351,16 +359,18 @@ pub(crate) struct Notice {
     pub held: Option<f64>,
 }
 
-/// A warning's line: `message` with the first `object` in it (bare or in backticks) marked as a
-/// name; the engine's other backticks are dropped from around it.
-fn warning_words(object: Option<&str>, message: &str) -> Words {
-    let found = object.filter(|o| !o.is_empty()).and_then(|o| {
-        let ticked = format!("`{o}`");
-        message.find(&ticked).map(|at| (at, ticked.len())).or_else(|| message.find(o).map(|at| (at, o.len()))).map(|(at, len)| (at, len, o))
-    });
-    match found {
-        Some((at, len, o)) => {
-            let (before, after) = (message.get(..at).unwrap_or_default(), message.get(at + len..).unwrap_or_default());
+/// A warning's line (and any engine word with an `object`): `message` with each part in
+/// backticks marked as a name and its backticks dropped, as the engine marks names; an `object`
+/// the message holds bare is marked too.
+pub(crate) fn warning_words(object: Option<&str>, message: &str) -> Words {
+    let parts: Vec<&str> = message.split('`').collect();
+    // An even count of backticks: every other part is a name.
+    if parts.len() > 1 && parts.len() % 2 == 1 {
+        return parts.iter().enumerate().fold(Words::default(), |w, (i, part)| if i % 2 == 1 { w.name(*part) } else { w.plain(*part) });
+    }
+    match object.filter(|o| !o.is_empty()).and_then(|o| message.find(o).map(|at| (at, o))) {
+        Some((at, o)) => {
+            let (before, after) = (message.get(..at).unwrap_or_default(), message.get(at + o.len()..).unwrap_or_default());
             Words::from(before).name(o).plain(after)
         }
         None => Words::from(message),
@@ -391,14 +401,14 @@ impl Notice {
 
     /// With one more warning (a result's `{code, object?, message}`): `message` as a line under
     /// the text, `object` in it marked as a name.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the transfer screens post these (ui-work S6, S10, S13)"))]
+    #[cfg_attr(not(test), expect(dead_code, reason = "the import screens will post these"))]
     pub(crate) fn warning(mut self, code: impl Into<String>, object: Option<&str>, message: &str) -> Notice {
         self.warnings.push(NoticeWarning { code: code.into(), words: warning_words(object, message) });
         self
     }
 
     /// What DETAILS after `and N more` warnings runs: `command` with `params`.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the transfer screens post these (ui-work S6, S10, S13)"))]
+    #[cfg_attr(not(test), expect(dead_code, reason = "the import screens will post these"))]
     pub(crate) fn details(mut self, command: &'static str, params: Json) -> Notice {
         self.details = Some(NoticeAction { label: "Details".into(), command, params });
         self
@@ -774,7 +784,7 @@ impl DbeeApp {
     /// shortcut, the menu or `+` alike) opens on the selected schema, or the selected table's (the
     /// engine uses it where the dialect has `USE`); Import as New Table… imports into it; and on
     /// MySQL and MariaDB, where schemas are databases, Export Database… and Import Database… act
-    /// on it (flows-db §1.2; else the engine takes the connection's).
+    /// on it (else the engine takes the connection's).
     fn with_selection(&self, command: &str, mut params: Json) -> Json {
         let Some(c) = self.session.state().connection(Which::Active) else { return params };
         let databases = matches!(c.config.kind, dbee_config::DbKind::MySql | dbee_config::DbKind::MariaDb);
@@ -848,7 +858,8 @@ impl DbeeApp {
         let c = id.and_then(|id| state.connection(Which::Id(id))).or_else(|| state.connection(Which::Active));
         let kind = c.map(|c| c.config.kind);
         let name = c.map(|c| c.config.display_name()).unwrap_or_default();
-        crate::database_dialogs::DatabaseForm::new(data, kind, &name, &self.database_name(data), self.allowed_dirs())
+        let server = c.map(|c| dbee_engine::state::server_text(&c.info)).unwrap_or_default();
+        crate::database_dialogs::DatabaseForm::new(data, kind, (&name, &server), &self.database_name(data), self.allowed_dirs())
     }
 
     /// The database a transfer's `params` act on, by name: the param, else the connection's
@@ -873,16 +884,17 @@ impl DbeeApp {
     }
 
     /// Runs `command` as [`DbeeApp::start`] does from a menu, except that an error it answers at
-    /// once comes back instead of being shown: the dialog that ran it says it.
-    pub(crate) fn start_or_refused(&mut self, command: &'static str, params: Json) -> Result<(), EngineError> {
+    /// once comes back instead of being shown: the dialog that ran it says it. The job it started,
+    /// if it started one.
+    pub(crate) fn start_or_refused(&mut self, command: &'static str, params: Json) -> Result<Option<JobId>, EngineError> {
         match self.run(command, params.clone()) {
             Ok(Outcome::Started(job)) => {
                 self.ui_jobs.push(UiJob { job, command, params, origin: Origin::Menu, ending: None });
-                Ok(())
+                Ok(Some(job))
             }
             Ok(Outcome::Done(v)) => {
                 self.answer(command, params, Origin::Menu, None, None, Ok(v));
-                Ok(())
+                Ok(None)
             }
             Err(e) => Err(e),
         }
@@ -914,6 +926,10 @@ impl DbeeApp {
     fn outcome(&mut self, command: &'static str, params: Json, origin: Origin, job: Option<JobId>, result: Result<Json, EngineError>) {
         if let Err(e) = &result {
             log::debug!("command {command} from the UI: {}", e.code());
+        }
+        // A database export that found no tool, or was refused one, says so in its dialog.
+        if command == "database.export" && dialogs::reopened(self, job, &result) {
+            return;
         }
         // A transfer's job that ended says how in its own notice.
         if job.is_some()
@@ -1075,7 +1091,11 @@ impl DbeeApp {
         for r in requests {
             match r {
                 dbee_engine::UiRequest::Dialog { name: "export", data } => {
-                    let on_tab = matches!(self.session.state().active_tab(), Some(dbee_engine::Tab::Table(t))
+                    // From the table bar or the File menu the engine took the active tab, with its
+                    // filters and sort; from the tree the whole table.
+                    let from_tree = std::mem::take(&mut self.view.export_from_tree);
+                    let on_tab = !from_tree
+                        && matches!(self.session.state().active_tab(), Some(dbee_engine::Tab::Table(t))
                         if t.table.schema == data["schema"].as_str().unwrap_or_default() && t.table.name == data["table"].as_str().unwrap_or_default());
                     let form = crate::export_dialog::ExportForm::new(&data, on_tab).within(self.allowed_dirs());
                     self.view.dialog = Some(Dialog::Export(Box::new(form)));
@@ -1276,6 +1296,31 @@ mod tests {
 
     use super::*;
     use crate::ControlRequest;
+
+    /// A quit that waits (here on a dialog, as after QUIT ANYWAY) asks for another frame: the
+    /// window draws one only on input or when asked, and the quit goes on only in a frame.
+    #[test]
+    fn a_waiting_quit_asks_for_the_next_frame() {
+        let home = temp_home(None, None);
+        let session = Session::new(SessionOptions { config_dir: Some(home.home.join("config")), ..SessionOptions::default() }).unwrap();
+        let mut app = DbeeApp::new(session, None);
+        app.quitting = Some(Quitting { left: VecDeque::new(), asked: None, until: None });
+        app.view.dialog = Some(Dialog::Requested { name: "waiting" });
+        let ctx = egui::Context::default();
+        // egui asks for frames of its own at first: past those, nothing has asked for one.
+        for _ in 0..4 {
+            ctx.begin_pass(egui::RawInput::default());
+            ctx.end_pass().textures_delta.clear();
+        }
+        ctx.begin_pass(egui::RawInput::default());
+        let before = ctx.has_requested_repaint();
+        app.quit_pending(&ctx);
+        let asked = ctx.has_requested_repaint();
+        ctx.end_pass().textures_delta.clear();
+        assert!(!before, "the probe sees only the quit's request");
+        assert!(asked, "a frame asked for");
+        assert!(app.quitting.is_some(), "still quitting");
+    }
 
     #[test]
     fn ui_click_by_id_reaches_the_widget() {
@@ -1622,6 +1667,10 @@ mod tests {
                 ("code1", Words::from("Warning 1.")),
             ]
         );
+        // Every name the engine ticks is a name; a bare object too; odd backticks stay as written.
+        assert_eq!(warning_words(None, "`a` and `b`."), Words::default().name("a").plain(" and ").name("b").plain("."));
+        assert_eq!(warning_words(Some("t1"), "the table t1 is gone"), Words::from("the table ").name("t1").plain(" is gone"));
+        assert_eq!(warning_words(None, "it's `odd"), Words::from("it's `odd"));
     }
 
     #[test]

@@ -182,7 +182,8 @@ fn store(s: &mut Session, tab: TabId, selection: Option<Selection>) {
     match s.state.tab_mut(tab) {
         Some(Tab::Table(t)) => t.selection = selection,
         Some(Tab::Query(q)) => q.selection = selection,
-        None => {}
+        // The import page's grid has no selection of the engine's.
+        Some(Tab::Import(_)) | None => {}
     }
 }
 

@@ -3,8 +3,8 @@
 //! names, each listing its commands in registry order, a deeper path as a submenu. Edit lists its
 //! commands in groups, a line between each: Undo, Redo | Copy, Select All |
 //! Apply, Reset. So does File: New Query Tab, Close Tab | Connect, Disconnect | Export Table…,
-//! Import into Table…, Import as New Table… | Export Database…, Import Database… | Quick Search
-//! (flows-db §8); a group with none of its commands registered leaves no line. M4's entries say
+//! Import into Table…, Import as New Table… | Export Database…, Import Database… | Quick
+//! Search; a group with none of its commands registered leaves no line. The export and import entries say
 //! why they are off in plain sentences, and Export Table… and Import into Table… are off without
 //! a table tab ([`crate::transfers::file_menu`]).
 //!
@@ -45,7 +45,7 @@ pub fn params_for(shortcut: Option<&str>) -> Json {
     shortcut.and_then(|keys| SHORTCUTS.iter().find(|(k, ..)| *k == keys)).map_or_else(|| json!({}), |(_, _, params)| params.clone())
 }
 
-/// The entries that open a dialog or a page (M4's transfers): from a menu they run menu-style,
+/// The entries that open a dialog or a page (the transfers): from a menu they run menu-style,
 /// with `dialog: true`; a programmatic call, with full params, never opens one (AGENTS.md).
 pub const OPENS_A_DIALOG: &[&str] =
     &["table.export", "schema.exportTables", "query.export", "database.export", "database.import", "table.import", "schema.importNewTable"];
@@ -280,7 +280,7 @@ mod tests {
     }
 
     /// File: New Query Tab, Close Tab | Connect, Disconnect | Export Table…, Import into Table…,
-    /// Import as New Table… | Export Database…, Import Database… | Quick Search (flows-db §8).
+    /// Import as New Table… | Export Database…, Import Database… | Quick Search.
     #[test]
     fn the_file_menu_has_its_groups() {
         let home = dbee_testkit::temp_home(None, None);

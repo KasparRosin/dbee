@@ -30,7 +30,7 @@ use crate::theme::{Text, tokens};
 /// Why IMPORT is off, on its hover.
 pub const IMPORT_LATER: &str = "Import rows: not now, import comes in a later version of dbee.";
 
-/// What the table bar's EXPORT does now (flows §3.1): off (the caller says why on hover), ready,
+/// What the table bar's EXPORT does now: off (the caller says why on hover), ready,
 /// or running the tab's export with its share done when known (the spinner and CANCEL, the
 /// cell's ground filled to the share; a click cancels).
 #[derive(Clone, Copy, Debug, PartialEq)]

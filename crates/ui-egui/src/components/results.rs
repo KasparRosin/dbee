@@ -431,7 +431,7 @@ impl ResultBar<'_> {
         self.show_with(ui, Cell::Off)
     }
 
-    /// [`ResultBar::show`], with EXPORT as `export_cell` says (flows §3.1): off, ready, or running
+    /// [`ResultBar::show`], with EXPORT as `export_cell` says: off, ready, or running
     /// the tab's export (the spinner and CANCEL, its ground filled to the share; icon-only in a
     /// narrow bar, the spinner and the fill alone).
     pub fn show_with(self, ui: &mut Ui, export_cell: Cell) -> ResultShown {

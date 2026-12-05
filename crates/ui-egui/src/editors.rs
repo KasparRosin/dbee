@@ -668,7 +668,7 @@ fn move_on_arrows(app: &mut DbeeApp, ctx: &egui::Context) {
     let selected = match st.active_tab() {
         Some(Tab::Table(t)) => t.selection.is_some() && !shortcuts::grid_unseen(app),
         Some(Tab::Query(q)) => q.selection.is_some(),
-        None => false,
+        Some(Tab::Import(_)) | None => false,
     };
     if !selected
         || st.screen != Screen::Workspace
@@ -700,7 +700,7 @@ fn move_on_arrows(app: &mut DbeeApp, ctx: &egui::Context) {
     let selection = match app.session.state().active_tab() {
         Some(Tab::Table(t)) => t.selection,
         Some(Tab::Query(q)) => q.selection,
-        None => None,
+        Some(Tab::Import(_)) | None => None,
     };
     if let Some(sel) = selection {
         let (row, col) = sel.focus;

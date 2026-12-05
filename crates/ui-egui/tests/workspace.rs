@@ -2821,7 +2821,7 @@ fn menu_items_keep_their_ids_and_values() {
             for c in listed {
                 let mut value = json!({ "label": c["label"], "shortcut": c["shortcut"] });
                 let id = c["id"].as_str().unwrap();
-                // M4's entries say why in plain sentences, and the window greys the two that act
+                // The export and import entries say why in plain sentences, and the window greys the two that act
                 // on a table tab while none is active (none is here).
                 let m4 = ["table.export", "table.import", "query.export"].contains(&id);
                 let why = match (id, c["disabledReason"].as_str()) {

@@ -30,14 +30,14 @@
 //! the workspace says can't run ([`MenuState`]) is greyed, with `<Label>: not now, <why>` on
 //! hover, and a click on it runs nothing. The right-click changes neither the selection nor what
 //! is open; the row keeps the `hover` ground while its menu is open, and the menu closes when its
-//! row is no longer drawn. M4's items follow a separator (flows-db §8): Export… and Import… (off on
+//! row is no longer drawn. The export and import items follow a separator: Export… and Import… (off on
 //! a view: "`orders_v` is a view."). A user schema's row has its own menu: Export tables… (off
 //! with no tables) and Import as new table…, and where schemas are databases (MySQL, MariaDB) a
 //! separator and Export database…, Import database…. Each runs its command menu-style
-//! (`dialog: true`). M4's items say why they are off in a plain sentence alone on hover. The row
+//! (`dialog: true`). The export and import items say why they are off in a plain sentence alone on hover. The row
 //! a transfer was started from shows the spinner, and its menu reads Cancel export (or Cancel
 //! import) in place of the entry that started it ([`RowTransfer`]). The system group, system
-//! schemas and column rows have no menu, and a system table's menu has none of M4's items.
+//! schemas and column rows have no menu, and a system table's menu has none of the export and import items.
 //!
 //! **Keys.** Enter on a table row that has the keyboard opens it, as a double-click does (and
 //! selects it); Space stays a click (select). Ctrl+C copies a table's name ([`take_keys`], before
@@ -136,7 +136,7 @@ pub enum Refresh {
 }
 
 /// Why each item of a row's menu can't run now; `None` runs. Set by the workspace while a menu is
-/// open ([`Tree::menu_open`]). M4's reasons are plain sentences, shown alone on hover; the tree
+/// open ([`Tree::menu_open`]). Their reasons are plain sentences, shown alone on hover; the tree
 /// adds those of the row itself (a view, a schema with no tables).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MenuState {
@@ -154,7 +154,7 @@ pub struct MenuState {
 }
 
 /// The row a transfer started from the tree runs from: its icon slot shows the spinner, and its
-/// menu reads Cancel export / Cancel import in place of the entry that started it (flows §3.1).
+/// menu reads Cancel export / Cancel import in place of the entry that started it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RowTransfer {
     /// An export (else an import).
@@ -680,7 +680,7 @@ struct Menu {
 }
 
 /// One menu item: its id, label, keys, why it is off (`None`: on) and what it does. Today's items
-/// say `<Label>: not now, <why>` on hover; M4's (`plain`) their reason alone.
+/// say `<Label>: not now, <why>` on hover; the export and import items' (`plain`) their reason alone.
 struct MenuItem<'a> {
     id: &'static str,
     label: &'static str,
@@ -717,7 +717,7 @@ fn old<'a>(id: &'static str, label: &'static str, keys: &'static str, why: Optio
     MenuItem { id, label, keys: Some(keys), why: why.map(String::as_str), plain: false, act }
 }
 
-/// M4's item, `plain`.
+/// An export or import item, `plain`.
 fn m4_item<'a>(id: &'static str, label: &'static str, why: Option<&'a str>, act: TreeAct) -> MenuItem<'a> {
     MenuItem { id, label, keys: None, why, plain: true, act }
 }
@@ -731,7 +731,7 @@ impl Menu {
     }
 
     /// The menu of `info`'s row, attached to its response `r`, when it is open. A system table's
-    /// has none of M4's items; a view's Import… is off.
+    /// has none of the export and import items; a view's Import… is off.
     fn show(&mut self, r: &Response, info: &TableInfo, system: bool, tags: &mut Tags) {
         let table = &info.table;
         let row = MenuRow::Table(table.clone());
