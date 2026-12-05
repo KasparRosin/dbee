@@ -907,7 +907,7 @@ impl DbeeApp {
         let title = crate::query_tab::result_title(state.dialect(Which::Tab(tab)), statement);
         let index = data["result"].as_u64().and_then(|i| usize::try_from(i).ok()).unwrap_or(0);
         let seen = q.and_then(|q| q.results.get(index)).map(|o| o.result.rows_seen);
-        crate::export_dialog::ExportForm::query(data, &title, q.map_or("", |q| q.title.as_str()), seen).within(self.allowed_dirs())
+        crate::export_dialog::ExportForm::query(data, &title, seen).within(self.allowed_dirs())
     }
 
     /// Export Database…'s form for `database.export`'s dialog data: the connection's engine,
