@@ -571,6 +571,13 @@ fn export(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
     if kind != DbKind::Postgres && format == Some("archive") {
         return Err(bad("only a PostgreSQL database exports as an archive; this one exports as plain SQL (`format: \"sql\"`)"));
     }
+    // The MySQL-family tools dump the tables of one database: a picked table names it as its schema.
+    if matches!(kind, DbKind::MySql | DbKind::MariaDb) {
+        let exported = database.as_deref().unwrap_or(&c.config.database);
+        if let Some(t) = tables.iter().flatten().find(|t| t.schema != exported) {
+            return Err(bad(format!("{}.{} is not a table of {exported}, the database exported", t.schema, t.name)));
+        }
+    }
     let ask = tools::export_ask(s, id, kind == DbKind::Postgres && format == Some("sql"));
     // An isolated run: the tool's target is checked like `connection.open`'s, before any tool or
     // bridge starts (through SSH the SSH server counts; the bridge resolves the host itself).

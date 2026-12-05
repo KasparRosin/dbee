@@ -405,3 +405,16 @@ fn an_empty_or_cut_dump_fails_and_error_text_alone_does_not() {
         }
     }
 }
+
+/// The MySQL-family tools dump tables of one database: a picked table of another is refused at
+/// once, not silently looked for in the exported one.
+#[test]
+fn a_picked_table_of_another_database_is_refused() {
+    let db = require_testdb!();
+    let server = db.server("mysql80").unwrap();
+    let mut s = direct(server, SslMode::Prefer, None);
+    let path = out_dir(&s).join("x.sql");
+    let e = s.execute("database.export", json!({ "path": path, "tables": [{ "schema": "mysql", "table": "user" }] })).unwrap_err();
+    assert_eq!(e.code(), "badParams", "{e}");
+    assert!(!s.busy() && !path.exists());
+}
