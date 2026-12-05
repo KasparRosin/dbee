@@ -1223,6 +1223,7 @@ name = "dbee-sql"
 version = "0.3.4"
 dependencies = [
  "dbee-core",
+ "dbee-testkit",
  "proptest",
  "serde",
  "serde_json",

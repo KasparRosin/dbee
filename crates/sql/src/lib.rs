@@ -7,6 +7,7 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 pub mod dialect;
+pub mod dumpfilter;
 pub mod edit;
 pub mod error;
 pub mod export;
@@ -15,6 +16,7 @@ pub mod lexer;
 pub mod refusal;
 pub mod rerun;
 pub mod select;
+pub mod splitter;
 
 pub use dialect::Dialect;
 pub use error::SqlError;
