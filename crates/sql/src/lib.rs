@@ -13,6 +13,7 @@ pub mod export;
 pub mod filter;
 pub mod lexer;
 pub mod refusal;
+pub mod rerun;
 pub mod select;
 
 pub use dialect::Dialect;

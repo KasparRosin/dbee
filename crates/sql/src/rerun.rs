@@ -1,0 +1,340 @@
+//! Which statements dbee may run a second time (arch §3.6 Q3): a query result's export runs its
+//! statement again in full only when the statement reads, and the Postgres driver streams only a
+//! statement whose main word reads. One reading of a statement for both.
+//!
+//! - **On every engine:** `SELECT`, `VALUES`, `TABLE`, and `WITH` whose main statement is one of
+//!   them, each maybe in parentheses.
+//! - **On MySQL and MariaDB also:** `SHOW`, `DESCRIBE`/`DESC`, and `EXPLAIN` without `ANALYZE`.
+//! - **Never:** `INTO` at any depth (`SELECT … INTO t`, MySQL's `INTO OUTFILE`, which writes a server
+//!   file a read-only transaction does not stop, and `INTO @var`); a writing `WITH` (`INSERT`,
+//!   `UPDATE`, `DELETE` or `MERGE` inside one); row locks (`FOR UPDATE`, `FOR NO KEY UPDATE`,
+//!   `FOR SHARE`, `FOR KEY SHARE`, `LOCK IN SHARE MODE`); anything else.
+//!
+//! What words cannot tell, a function that writes (`SELECT nextval('s')`, a user's function), the
+//! read-only transaction the re-run runs in refuses: the server is the second line of defence.
+//! Only code counts: words in strings, quoted names and comments do not (a MySQL executable comment
+//! is code, as the server runs it).
+
+use crate::Dialect;
+use crate::lexer::{Token, TokenKind, code, statements, tokenize};
+
+/// Whether a statement may run again, and if not, why (the dialog's `why` codes).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Verdict {
+    /// It reads: it may run again (in a read-only transaction).
+    Reads,
+    /// It may change data or write a file: `changesData`.
+    ChangesData,
+    /// It locks the rows it reads: `locksRows`.
+    LocksRows,
+}
+
+impl Verdict {
+    /// The code the dialog's `why` carries; `None` for [`Verdict::Reads`].
+    pub fn code(self) -> Option<&'static str> {
+        match self {
+            Verdict::Reads => None,
+            Verdict::ChangesData => Some("changesData"),
+            Verdict::LocksRows => Some("locksRows"),
+        }
+    }
+}
+
+/// The words a statement starts with that read on every engine.
+const READS: &[&str] = &["SELECT", "VALUES", "TABLE"];
+/// What MySQL and MariaDB also read without a cursor.
+const MYSQL_READS: &[&str] = &["SHOW", "DESCRIBE", "DESC", "EXPLAIN"];
+/// The statement words a `WITH`'s main statement may be.
+const MAIN_WORDS: &[&str] = &["SELECT", "VALUES", "TABLE", "INSERT", "UPDATE", "DELETE", "MERGE"];
+/// The words that write inside a `WITH`.
+const WRITES: &[&str] = &["INSERT", "UPDATE", "DELETE", "MERGE"];
+
+fn is(word: &str, list: &[&str]) -> bool {
+    list.iter().any(|w| w.eq_ignore_ascii_case(word))
+}
+
+/// The one statement of `sql`, trimmed of the `;` and the comments around it; `None` when `sql`
+/// holds none or more than one.
+pub fn one_statement(d: Dialect, sql: &str) -> Option<&str> {
+    match statements(d, sql).as_slice() {
+        [range] => sql.get(range.clone()),
+        _ => None,
+    }
+}
+
+/// The main statement's first word of `text` (one statement): its first word past opening
+/// parentheses, or for a `WITH` the first statement word at the `WITH`'s own depth, past the common
+/// table expressions, which sit in parentheses. `None` when there is none.
+pub fn main_word(d: Dialect, text: &str) -> Option<String> {
+    let tokens: Vec<Token> = tokenize(d, text).into_iter().filter(code).collect();
+    let mut words = tokens.iter().map(|t| text.get(t.range.clone()).unwrap_or_default());
+    let mut depth = 0usize;
+    let first = words.by_ref().find(|w| {
+        let open = *w == "(";
+        depth += usize::from(open);
+        !open
+    })?;
+    if !first.eq_ignore_ascii_case("WITH") {
+        return Some(first.to_ascii_uppercase());
+    }
+    let at = depth;
+    words
+        .find(|w| {
+            match *w {
+                "(" => depth += 1,
+                ")" => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            depth == at && is(w, MAIN_WORDS)
+        })
+        .map(str::to_ascii_uppercase)
+}
+
+/// Whether `text`, one statement in dialect `d`, may run again (see the module's docs).
+pub fn verdict(d: Dialect, text: &str) -> Verdict {
+    let tokens: Vec<Token> = tokenize(d, text).into_iter().filter(code).collect();
+    // Words only: a quoted name or a string is never one of them.
+    let word = |i: usize| -> Option<&str> {
+        let t = tokens.get(i)?;
+        matches!(t.kind, TokenKind::Keyword | TokenKind::Ident).then(|| text.get(t.range.clone()).unwrap_or_default())
+    };
+    let mysql = d == Dialect::MySql;
+    let Some(main) = main_word(d, text) else { return Verdict::ChangesData };
+    let reads = is(&main, READS) || (mysql && is(&main, MYSQL_READS));
+    if !reads {
+        return Verdict::ChangesData;
+    }
+    let first_is_with = tokens
+        .iter()
+        .find(|t| text.get(t.range.clone()) != Some("("))
+        .is_some_and(|t| text.get(t.range.clone()).is_some_and(|w| w.eq_ignore_ascii_case("WITH")));
+    let mut locks = false;
+    for i in 0..tokens.len() {
+        let Some(w) = word(i) else { continue };
+        if w.eq_ignore_ascii_case("INTO") || (first_is_with && is(w, WRITES)) {
+            return Verdict::ChangesData;
+        }
+        // EXPLAIN ANALYZE runs the statement it explains.
+        if mysql && i == 0 && is(w, &["EXPLAIN", "DESCRIBE", "DESC"]) && word(1).is_some_and(|n| n.eq_ignore_ascii_case("ANALYZE")) {
+            return Verdict::ChangesData;
+        }
+        let next = |k: usize| word(i + k).map(str::to_ascii_uppercase);
+        if w.eq_ignore_ascii_case("FOR") {
+            match (next(1).as_deref(), next(2).as_deref(), next(3).as_deref()) {
+                (Some("UPDATE" | "SHARE"), ..) | (Some("NO"), Some("KEY"), Some("UPDATE")) | (Some("KEY"), Some("SHARE"), _) => locks = true,
+                _ => {}
+            }
+        }
+        if w.eq_ignore_ascii_case("LOCK")
+            && next(1).as_deref() == Some("IN")
+            && next(2).as_deref() == Some("SHARE")
+            && next(3).as_deref() == Some("MODE")
+        {
+            locks = true;
+        }
+    }
+    if locks { Verdict::LocksRows } else { Verdict::Reads }
+}
+
+/// The MySQL user variables `text` reads or sets (`@name`, `` @`name` ``, `@'name'`, not the
+/// system variables `@@name`), each once, in order of first use. Empty on other engines.
+pub fn user_variables(d: Dialect, text: &str) -> Vec<String> {
+    if d != Dialect::MySql {
+        return Vec::new();
+    }
+    let tokens: Vec<Token> = tokenize(d, text).into_iter().filter(code).collect();
+    let mut out: Vec<String> = Vec::new();
+    for pair in tokens.windows(2) {
+        let [at, name] = pair else { continue };
+        if text.get(at.range.clone()) != Some("@") || at.range.end != name.range.start {
+            continue;
+        }
+        let raw = text.get(name.range.clone()).unwrap_or_default();
+        let name = match name.kind {
+            TokenKind::Ident | TokenKind::Keyword => raw.to_owned(),
+            TokenKind::QuotedIdent | TokenKind::String if raw.len() >= 2 => {
+                let quote = raw.chars().next().unwrap_or('`');
+                raw.get(1..raw.len() - 1).unwrap_or_default().replace(&format!("{quote}{quote}"), &quote.to_string())
+            }
+            _ => continue,
+        };
+        // User variable names do not differ by case.
+        if !name.is_empty() && !out.iter().any(|n| n.eq_ignore_ascii_case(&name)) {
+            out.push(name);
+        }
+    }
+    out
+}
+
+/// The statement that starts the read-only transaction a re-run runs in (arch §2.1): Postgres's
+/// `BEGIN READ ONLY`, MySQL's `START TRANSACTION READ ONLY`, SQLite's `PRAGMA query_only = ON`
+/// (which a read-only SQLite connection has already, and refuses to reset).
+pub fn begin_read_only(d: Dialect) -> &'static str {
+    match d {
+        Dialect::Postgres => "BEGIN READ ONLY",
+        Dialect::MySql => "START TRANSACTION READ ONLY",
+        Dialect::Sqlite => "PRAGMA query_only = ON",
+    }
+}
+
+/// The unqualified table names `text` reads: a name right after `FROM`, `JOIN` or a `FROM`
+/// list's comma, not called as a function and not one of the statement's own `WITH` names. A
+/// heuristic for the tab's temporary tables, which a fresh session lacks: the caller keeps those
+/// its catalog does not know.
+pub fn tables_named(d: Dialect, text: &str) -> Vec<String> {
+    let tokens: Vec<Token> = tokenize(d, text).into_iter().filter(code).collect();
+    let word = |i: usize| tokens.get(i).and_then(|t| text.get(t.range.clone()));
+    let name_at = |i: usize| -> Option<String> {
+        let t = tokens.get(i)?;
+        let raw = text.get(t.range.clone())?;
+        match t.kind {
+            TokenKind::Ident => Some(raw.to_owned()),
+            TokenKind::QuotedIdent if raw.len() >= 2 => raw.get(1..raw.len() - 1).map(str::to_owned),
+            _ => None,
+        }
+    };
+    let mut ctes: Vec<String> = Vec::new();
+    let mut out: Vec<String> = Vec::new();
+    let mut in_from = false;
+    for i in 0..tokens.len() {
+        let w = word(i).unwrap_or_default();
+        // `WITH name AS (` and `, name AS (`: the statement's own names.
+        if word(i + 1).is_some_and(|n| n.eq_ignore_ascii_case("AS"))
+            && word(i + 2) == Some("(")
+            && let Some(n) = name_at(i)
+        {
+            ctes.push(n);
+        }
+        let starts = w.eq_ignore_ascii_case("FROM") || w.eq_ignore_ascii_case("JOIN") || (in_from && w == ",");
+        if is(w, &["WHERE", "GROUP", "ORDER", "HAVING", "LIMIT", "SELECT", "UNION", "WINDOW", "EXCEPT", "INTERSECT"]) {
+            in_from = false;
+        }
+        if !starts {
+            continue;
+        }
+        in_from = true;
+        let mut at = i + 1;
+        while word(at).is_some_and(|n| n.eq_ignore_ascii_case("ONLY") || n.eq_ignore_ascii_case("LATERAL")) {
+            at += 1;
+        }
+        let Some(name) = name_at(at) else { continue };
+        // Qualified (`s.t`), or a function (`f(…)`): not a temporary table's bare name.
+        if matches!(word(at + 1), Some("." | "(")) {
+            continue;
+        }
+        if !ctes.iter().any(|c| c.eq_ignore_ascii_case(&name)) && !out.contains(&name) {
+            out.push(name);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ALL: [Dialect; 3] = [Dialect::Postgres, Dialect::MySql, Dialect::Sqlite];
+
+    /// The table of the card: what may run again, on which engines, and why not.
+    #[test]
+    fn rerun_classifier_table() {
+        use Verdict::*;
+        let everywhere = [
+            "SELECT 1",
+            "select * from t where a = 'INTO' -- INTO\n",
+            "VALUES (1)",
+            "TABLE t",
+            "(SELECT 1) UNION (SELECT 2)",
+            "WITH a AS (SELECT 1) SELECT * FROM a",
+            "with recursive t(n) as (select 1 union all select n + 1 from t where n < 3) select * from t",
+            "SELECT substring('abc' from 1 for 2)",
+            "SELECT \"into\" FROM t",
+            "SELECT 'FOR UPDATE'",
+        ];
+        for d in ALL {
+            for sql in everywhere {
+                assert_eq!(verdict(d, sql), Reads, "{d:?}: {sql}");
+            }
+            for (sql, want) in [
+                ("SELECT * INTO new_t FROM t", ChangesData),
+                ("SELECT a FROM t WHERE b IN (SELECT c INTO x FROM u)", ChangesData),
+                ("SELECT * FROM t INTO OUTFILE '/tmp/x'", ChangesData),
+                ("SELECT 1 INTO @a", ChangesData),
+                ("SELECT * FROM t FOR UPDATE", LocksRows),
+                ("SELECT * FROM t FOR SHARE", LocksRows),
+                ("SELECT * FROM t FOR NO KEY UPDATE", LocksRows),
+                ("SELECT * FROM t FOR KEY SHARE", LocksRows),
+                ("SELECT * FROM t LOCK IN SHARE MODE", LocksRows),
+                ("(SELECT * FROM t FOR UPDATE)", LocksRows),
+                ("WITH a AS (DELETE FROM t RETURNING *) SELECT * FROM a", ChangesData),
+                ("WITH a AS (SELECT 1), b AS (UPDATE t SET x = 1 RETURNING x) SELECT * FROM a", ChangesData),
+                ("WITH a AS (SELECT 1) INSERT INTO t SELECT * FROM a", ChangesData),
+                ("WITH a AS (SELECT 1) UPDATE t SET x = 1", ChangesData),
+                ("INSERT INTO t VALUES (1)", ChangesData),
+                ("UPDATE t SET a = 1", ChangesData),
+                ("DELETE FROM t", ChangesData),
+                ("CREATE TABLE t (a int)", ChangesData),
+                ("CALL p()", ChangesData),
+                ("EXPLAIN ANALYZE SELECT 1", ChangesData),
+                ("", ChangesData),
+                ("(", ChangesData),
+            ] {
+                assert_eq!(verdict(d, sql), want, "{d:?}: {sql}");
+            }
+        }
+        // SHOW, DESCRIBE and EXPLAIN without ANALYZE on MySQL and MariaDB only.
+        for sql in ["SHOW TABLES", "DESCRIBE t", "DESC t", "EXPLAIN SELECT * FROM t"] {
+            assert_eq!(verdict(Dialect::MySql, sql), Reads, "{sql}");
+            assert_eq!(verdict(Dialect::Postgres, sql), ChangesData, "{sql}");
+            assert_eq!(verdict(Dialect::Sqlite, sql), ChangesData, "{sql}");
+        }
+        assert_eq!(verdict(Dialect::MySql, "EXPLAIN ANALYZE SELECT * FROM t"), ChangesData);
+        // An executable comment is code to MySQL.
+        assert_eq!(verdict(Dialect::MySql, "SELECT * FROM t /*!50000 INTO OUTFILE '/tmp/x' */"), ChangesData);
+        assert_eq!(verdict(Dialect::MySql, "SELECT * FROM t /* INTO OUTFILE '/tmp/x' */"), Reads);
+        assert_eq!((ChangesData.code(), LocksRows.code(), Reads.code()), (Some("changesData"), Some("locksRows"), None));
+    }
+
+    #[test]
+    fn main_words_and_one_statement() {
+        let d = Dialect::Postgres;
+        assert_eq!(main_word(d, "((VALUES (1)))").as_deref(), Some("VALUES"));
+        assert_eq!(main_word(d, "WITH a AS MATERIALIZED (SELECT 1) TABLE a").as_deref(), Some("TABLE"));
+        assert_eq!(main_word(d, "WITH a AS (SELECT 1)"), None);
+        assert_eq!(main_word(d, ""), None);
+        assert_eq!(one_statement(d, " SELECT 1 ; "), Some("SELECT 1"));
+        assert_eq!(one_statement(d, "SELECT 1; SELECT 2"), None);
+        assert_eq!(one_statement(d, " ; "), None);
+    }
+
+    #[test]
+    fn mysql_user_variables_are_listed_once() {
+        let d = Dialect::MySql;
+        let sql = "SELECT @since, @@time_zone, @`odd name`, @'x', @SINCE, '@not', `@neither` FROM t WHERE a > @since";
+        assert_eq!(user_variables(d, sql), ["since", "odd name", "x"]);
+        assert!(user_variables(Dialect::Postgres, "SELECT @a").is_empty());
+        assert!(user_variables(d, "SELECT @ a").is_empty(), "a space between: not a variable");
+    }
+
+    #[test]
+    fn bare_table_names_are_found() {
+        let d = Dialect::Postgres;
+        let sql = "WITH w AS (SELECT 1) SELECT * FROM tmp_totals t JOIN shop.orders o ON true, other, w \
+                   WHERE x IN (SELECT 1 FROM generate_series(1, 2) g, \"Quoted\")";
+        assert_eq!(tables_named(d, sql), ["tmp_totals", "other", "Quoted"]);
+        assert!(tables_named(d, "SELECT 1").is_empty());
+        assert_eq!(begin_read_only(Dialect::MySql), "START TRANSACTION READ ONLY");
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn classifier_never_panics(sql in "\\PC{0,200}") {
+            for d in ALL {
+                let _ = verdict(d, &sql);
+                let _ = user_variables(d, &sql);
+                let _ = main_word(d, &sql);
+                let _ = tables_named(d, &sql);
+            }
+        }
+    }
+}

@@ -121,7 +121,8 @@ pub enum Ended {
 
 /// Writes what `rx` brings into `out` in `format`, a batch at a time, until the stream ends or
 /// `stopped` returns true (asked before each message). The header goes out with the columns.
-/// After each batch, `progress` counts its rows and the bytes written so far; at the stream's end
+/// After each batch, `progress` counts its rows and the bytes written since it last counted (one
+/// progress may count several files, one after another); at the stream's end
 /// the format's closing text goes out (JSON's `]`, SQL's last `;`). Blocking: run it where a
 /// thread may wait (`spawn_blocking`). A write that fails ends it with that error, as does a value
 /// the format cannot write (kind `InvalidData`); the caller then drops `rx`, and the stream ends.
@@ -135,6 +136,12 @@ pub fn write_rows<W: Write>(
     let mut sink = Counting { out, bytes: 0 };
     let mut writer: Option<Writer> = None;
     let mut written = Written::default();
+    // The bytes already counted in `progress`: one progress may count several files' bytes.
+    let mut counted = 0u64;
+    let mut count_bytes = |bytes: u64| {
+        progress.bytes.fetch_add(bytes.saturating_sub(counted), Ordering::Release);
+        counted = counted.max(bytes);
+    };
     loop {
         if stopped() {
             return Ok(Ended::Stopped);
@@ -156,11 +163,11 @@ pub fn write_rows<W: Write>(
                 let n = u64::try_from(rows.len()).unwrap_or(u64::MAX);
                 written.rows = written.rows.saturating_add(n);
                 // The bytes first: a reader that sees the rows sees at least their bytes.
-                progress.bytes.store(sink.bytes, Ordering::Release);
+                count_bytes(sink.bytes);
                 progress.rows.fetch_add(n, Ordering::Release);
             }
         }
-        progress.bytes.store(sink.bytes, Ordering::Release);
+        count_bytes(sink.bytes);
     }
 }
 
@@ -216,6 +223,18 @@ mod tests {
         assert_eq!(String::from_utf8(out).unwrap(), text);
         assert_eq!(ended, Ended::StreamEnded(Written { rows: 3, bytes: text.len() as u64 }));
         assert_eq!((progress.rows.load(Ordering::Relaxed), progress.bytes.load(Ordering::Relaxed)), (3, text.len() as u64));
+    }
+
+    /// Several files, one after another, through one progress: rows and bytes add up.
+    #[test]
+    fn one_progress_counts_several_files() {
+        let progress = Progress::default();
+        let msgs = || vec![RowsMsg::Columns(vec![Column::untyped("id")]), RowsMsg::Batch(vec![vec![Some("1".into())], vec![Some("22".into())]])];
+        let (mut a, mut b) = (Vec::new(), Vec::new());
+        write_rows(&mut stream(msgs()), &mut a, csv(), &progress, &|| false).unwrap();
+        write_rows(&mut stream(msgs()), &mut b, csv(), &progress, &|| false).unwrap();
+        let bytes = (a.len() + b.len()) as u64;
+        assert_eq!((progress.rows.load(Ordering::Relaxed), progress.bytes.load(Ordering::Relaxed)), (4, bytes));
     }
 
     #[test]
