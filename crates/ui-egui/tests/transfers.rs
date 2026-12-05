@@ -860,6 +860,23 @@ fn database_dialog(ui: &mut Ui) {
     ui.until("the tool looked for", |ui| ui.tag("dialog-tool").is_some_and(|t| t["value"]["state"] != "asking"));
 }
 
+/// An interrupted replace the connection lists is told once, in a notice that stays, with UNDO;
+/// UNDO runs the undo and closes it, and it is not told again while the undo runs.
+#[test]
+fn an_interrupted_replace_offers_undo() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = on_orders(db);
+    ui.execute("test.fakeTransfer", json!({ "leftover": "app_db" }));
+    ui.until("the notice", |ui| ui.tag("notice").is_some());
+    assert_eq!(ui.value("notice"), json!("An import into app_db was interrupted while it swapped tables."));
+    assert_eq!(ui.value("notice-action"), json!("Undo"));
+    ui.frames_while(|_| true, 10.0, |_, _| {});
+    assert_eq!(ui.value("notice"), json!("An import into app_db was interrupted while it swapped tables."), "it stays");
+    assert!(ui.tag("notice-2").is_none(), "told once");
+    ui.click("notice-action");
+    ui.frames_while(|_| true, 3.0, |ui, _| assert!(ui.tag("notice-action").is_none(), "not told again while it undoes"));
+}
+
 /// The file name FILE ends in.
 fn file_name(ui: &mut Ui) -> String {
     let file = ui.value("dialog-file");
