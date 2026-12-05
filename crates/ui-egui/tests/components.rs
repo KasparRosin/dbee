@@ -109,7 +109,7 @@ fn every(t: &Tokens) -> Vec<egui::Color32> {
 fn the_showcase_draws_in_both_modes() {
     for (theme, t) in [(egui::Theme::Light, LIGHT), (egui::Theme::Dark, DARK)] {
         let mut ready = false;
-        let h = Harness::builder().with_size(egui::vec2(1240.0, 13400.0)).build_ui(|ui| {
+        let h = Harness::builder().with_size(egui::vec2(1240.0, 14000.0)).build_ui(|ui| {
             if !ready {
                 showcase::prepare(ui.ctx(), theme);
                 ready = true;
@@ -178,6 +178,7 @@ fn the_showcase_draws_in_both_modes() {
             "STATUS BAR: THE CONNECTION COLOUR AS A 2 PX TOP EDGE AND THE NAME BLOCK; NO COLOUR KEEPS A QUIET FOOTER",
             "NEW: ADDRESS AS TYPED, SERVER VERSION, LINK SECURITY (ONLY WHEN WEAKER THAN FULLY CHECKED), READ-ONLY, SAVE CONNECTION; RIGHT: ONE ACTIVITY AT A TIME",
             "ALSO: A COUNT'S JOB WITH ITS TIMER, A TABLE'S NAME KEEPS ITS CASE; RECONNECTING IN ITS FIRST 300 MS, ITS WORDS ALONE; A NAME DBEE MADE, AS WRITTEN, WITH NO ADDRESS; A LONG PATH CUT IN THE MIDDLE",
+            "STATUS/TRANSFER: SHARE, OBJECT, TIMER, CANCEL; 41%; COMMITTING (CANCEL OFF); SWAPPING TABLES; STOPPING WHILE UNDOING; THEN AT 640 WIDE",
             "GRID: HEADER (SORTED, TEXT, NUMBER, FOREIGN KEY HOVERED); ROWS: PLAIN, HOVER, SELECTED WITH THE FOCUS ON A KEY (ITS LINK), STAGED AND STAGED FOCUS, SAVED, FAILED, NEW, DELETED, NULL / LINE BREAK / EMPTY, TWO PLAIN ROWS, THE WHOLE ROW SELECTED",
             "ICON/FOLLOW, ICON/LINE-BREAK: THE GRID'S FOLLOW LINK AND A LINE BREAK IN A CELL",
             "TREE/ROW: SCHEMA OPEN, TABLE, TABLE OPEN WITH ITS COLUMNS (PRIMARY KEY, PLAIN, FOREIGN KEY), VIEW, MATERIALIZED VIEW, HOVER, SELECTED, FOCUS, SCHEMA",

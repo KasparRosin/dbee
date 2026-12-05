@@ -31,7 +31,7 @@ use super::rows::{ConnectionRow, TreeKind, TreeRow};
 use super::segmented::{Segment, Segmented};
 use super::sidebar::{self, Count};
 use super::skeleton;
-use super::status::{self, Activity, Connection, Facts};
+use super::status::{self, Activity, Connection, Facts, Share, Stage, Transfer};
 use super::strip::{Strip, Tone};
 use super::structure::{self, HeaderCell, Heading};
 use super::swatch::{COLOURS, Swatch};
@@ -91,6 +91,8 @@ const CONNECTION_LIST_W: f32 = 279.0;
 /// The status bar sections: bars this wide, this far apart.
 const STATUS_W: f32 = 1100.0;
 const STATUS_APART: f32 = 10.0;
+/// The app's smallest window is this wide.
+const SMALL_WINDOW_W: f32 = 640.0;
 /// The status bars' addresses, and a long path.
 static PG14: LazyLock<status::Address> = LazyLock::new(|| status::Address::Server("postgres@pg14:5432/dbee".into()));
 static TUNNEL: LazyLock<status::Address> = LazyLock::new(|| status::Address::Server("postgres@db.internal:5432/dbee via bastion.example.com".into()));
@@ -200,18 +202,24 @@ pub fn show(ui: &mut Ui) {
 
 /// The scenes `examples/components.rs --scene <name>` draws over the whole window, to look at a
 /// piece as the window shows it at a given size.
-pub const SCENES: &[&str] = &["notice", "notices"];
+pub const SCENES: &[&str] = &["notice", "notices", "footers"];
 
 /// Draws scene `name` ([`SCENES`]) over all of `ui`: the window's ground, the status bar along its
 /// bottom, and the piece.
 pub fn scene(ui: &mut Ui, name: &str) {
     let window = ui.max_rect();
-    let activity = None;
-    let bottom = Rect::from_min_max(pos2(window.left(), window.bottom() - SLIM_BAR_H), window.max);
-    ui.scope_builder(UiBuilder::new().max_rect(bottom), |ui| {
-        let facts = Facts { address: Some(&PG14), server: Some("PostgreSQL 14.24"), ..Facts::default() };
-        status::bar(ui, &Connection { name: "Shop live", colour: ConnectionColor::Blue, own: true }, &facts, activity.as_ref(), |_| {});
-    });
+    // The footers scene stacks a bar per transfer state up from the bottom, 10 apart; the others
+    // have the one bar.
+    let activities = if name == "footers" { transfers().map(Some).to_vec() } else { vec![None] };
+    let mut bottom = window.bottom();
+    for activity in &activities {
+        let at = Rect::from_min_max(pos2(window.left(), bottom - SLIM_BAR_H), pos2(window.right(), bottom));
+        ui.scope_builder(UiBuilder::new().max_rect(at), |ui| {
+            let facts = Facts { address: Some(&PG14), server: Some("PostgreSQL 14.24"), ..Facts::default() };
+            status::bar(ui, &Connection { name: "Shop live", colour: ConnectionColor::Blue, own: true }, &facts, activity.as_ref(), |_| {});
+        });
+        bottom = at.top() - STATUS_APART;
+    }
     let exported = || Words::from("Exported 48,210 rows to ").name("orders-2026-12-05-1432.csv");
     match name {
         "notice" => {
@@ -225,6 +233,26 @@ pub fn scene(ui: &mut Ui, name: &str) {
         }
         _ => {}
     }
+}
+
+/// A transfer in each of its looks: items counted with the object, a share, committing, a swap,
+/// stopping during a swap.
+fn transfers() -> [Activity; 5] {
+    let s = Duration::from_millis;
+    let t = |share, object: Option<&str>, stage, elapsed| Transfer {
+        elapsed: Some(s(elapsed)),
+        share,
+        object: object.map(str::to_owned),
+        stage,
+        sentence: String::new(),
+    };
+    [
+        Activity::Exporting(t(Some(Share::Items { done: 12, total: 48 }), Some("public.orders"), Stage::Running, 72_400)),
+        Activity::Importing(t(Some(Share::Part(0.41)), None, Stage::Running, 42_000)),
+        Activity::Importing(t(Some(Share::Part(1.0)), Some("public.orders"), Stage::Committing, 130_300)),
+        Activity::Importing(t(Some(Share::Items { done: 48, total: 48 }), Some("swapping tables"), Stage::Running, 131_000)),
+        Activity::Importing(t(None, Some("undoing"), Stage::Stopping(None), 131_400)),
+    ]
 }
 
 /// The Grid section's columns: the row numbers, then each column's width, name, type, key and
@@ -1054,9 +1082,9 @@ fn bars(ui: &mut Ui) {
                     (
                         red,
                         Facts { link: link("Encrypted, certificate checked"), ..at(&PG14) },
-                        Some(Activity::Exporting { elapsed: Some(s(12_400)) }),
+                        Some(Activity::Exporting(Transfer { elapsed: Some(s(12_400)), ..Transfer::default() })),
                     ),
-                    (red, at(&TUNNEL), Some(Activity::Importing { elapsed: Some(s(3900)) })),
+                    (red, at(&TUNNEL), Some(Activity::Importing(Transfer { elapsed: Some(s(3900)), ..Transfer::default() }))),
                     (red, at(&SHOP_FILE), Some(Activity::Job { text: Words::from("Counting rows"), elapsed: s(1200), cancel: true })),
                 ],
             );
@@ -1087,6 +1115,29 @@ fn bars(ui: &mut Ui) {
                     let facts = Facts { address: Some(&LONG_PATH), read_only: true, ..Facts::default() };
                     status::bar(ui, &shop(ConnectionColor::Red), &facts, None, |_| {});
                 });
+            });
+        },
+    );
+    transfer_bars(ui);
+}
+
+/// The status bar's transfers ([`transfers`]), each on a bar as wide as the showcase's and on one
+/// 640 wide (the smallest window), where the object gives way, then the share.
+fn transfer_bars(ui: &mut Ui) {
+    section(
+        ui,
+        "status/transfer: share, object, timer, CANCEL; 41%; committing (CANCEL off); swapping tables; STOPPING while undoing; then at 640 wide",
+        SPACE_8,
+        |ui| {
+            let facts = Facts { address: Some(&PG14), server: Some("PostgreSQL 14.24"), ..Facts::default() };
+            let shop = Connection { name: "Shop live", colour: ConnectionColor::Blue, own: true };
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = STATUS_APART;
+                for width in [STATUS_W, SMALL_WINDOW_W] {
+                    for activity in transfers() {
+                        ui.allocate_ui(vec2(width, SLIM_BAR_H), |ui| status::bar(ui, &shop, &facts, Some(&activity), |_| {}));
+                    }
+                }
             });
         },
     );
