@@ -924,7 +924,7 @@ mod tests {
         }
     }
 
-    const MENU_IDS: [&str; 3] = ["tree-menu-open", "tree-menu-new-query", "tree-menu-copy-name"];
+    const MENU_IDS: [&str; 5] = ["tree-menu-open", "tree-menu-new-query", "tree-menu-copy-name", "tree-menu-export", "tree-menu-import"];
 
     fn menu_shown(h: &egui_kittest::Harness<'static, Shown>) -> Vec<String> {
         h.state().tags.ids().into_iter().filter(|id| id.starts_with("tree-menu-")).map(str::to_owned).collect()
@@ -937,12 +937,12 @@ mod tests {
     }
 
     #[test]
-    fn a_table_row_has_the_menu_and_a_schema_row_has_none() {
+    fn a_table_row_has_the_menu_and_a_schema_row_its_own() {
         let mut h = tree_harness(vec2(300.0, 500.0), menu_catalog());
         h.run();
         let at = rect_of(&h, "tree-table-shop.orders").center();
         right_click(&mut h, at);
-        assert_eq!(menu_shown(&h), MENU_IDS, "the three items, in order");
+        assert_eq!(menu_shown(&h), MENU_IDS, "the five items, in order");
         let values: Vec<_> = MENU_IDS.iter().map(|id| h.state().tags.value(id).cloned()).collect();
         assert_eq!(
             values,
@@ -950,6 +950,8 @@ mod tests {
                 Some(json!({ "label": "Open", "shortcut": "Enter" })),
                 Some(json!({ "label": "New query", "shortcut": "Ctrl+T" })),
                 Some(json!({ "label": "Copy name", "shortcut": "Ctrl+C" })),
+                Some(json!({ "label": "Export…", "shortcut": null })),
+                Some(json!({ "label": "Import…", "shortcut": null })),
             ]
         );
         let rects: Vec<Rect> = MENU_IDS.iter().map(|id| rect_of(&h, id)).collect();
@@ -970,10 +972,16 @@ mod tests {
         assert_eq!(menu_shown(&h), MENU_IDS, "a view's row has the menu");
         h.key_press(Keys::Escape);
         h.run();
-        // Not on a schema, the system group or a column.
+        // A user schema's row has its own (M4's), not the table's.
+        let at = rect_of(&h, "tree-schema-shop").center();
+        right_click(&mut h, at);
+        assert_eq!(menu_shown(&h), ["tree-menu-export-tables", "tree-menu-import-new-table"], "a schema's own menu");
+        h.key_press(Keys::Escape);
+        h.run();
+        // Not on the system group or a column.
         let at = rect_of(&h, "tree-expand-shop.orders").center();
         click(&mut h, at, 1);
-        for id in ["tree-schema-shop", "tree-system", "tree-column-shop.orders.id"] {
+        for id in ["tree-system", "tree-column-shop.orders.id"] {
             let at = rect_of(&h, id).center();
             right_click(&mut h, at);
             assert!(menu_shown(&h).is_empty(), "{id}: no menu: {:?}", menu_shown(&h));
