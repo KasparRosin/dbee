@@ -2,6 +2,7 @@
 //! with values as text by fixed rules ([`crate::values`]).
 
 use dbee_core::{Column, ResultSet};
+use dbee_driver::transfer::StatementDone;
 use dbee_driver::{DbError, Limits, QUERY_LIMITS, ROW_COST, TransactionState, cell_cost, column_cost};
 use dbee_sql::Dialect;
 use rusqlite::types::ValueRef;
@@ -61,6 +62,26 @@ impl SqliteConnection {
             Ok(false) => TransactionState::Open,
             Err(_) => TransactionState::Unknown,
         }
+    }
+
+    /// Run `sql`, one statement of a dump file, as one prepare: a text with a statement after
+    /// the first is refused before anything of it runs (space, comments and a `;` after it are
+    /// none). Its rows are stepped and dropped. Text that is not UTF-8, or holds a NUL, is refused.
+    pub async fn import_statement(&self, sql: &[u8]) -> Result<StatementDone, DbError> {
+        let text = std::str::from_utf8(sql).map_err(|_| DbError::Other("the statement is not UTF-8, which SQLite text must be here".into()))?;
+        if text.contains('\0') {
+            return Err(DbError::Other(NUL.into()));
+        }
+        let text = text.to_owned();
+        let _turn = self.lock().await?;
+        self.blocking(move |s, running| {
+            s.refused.store(0, std::sync::atomic::Ordering::Relaxed);
+            let limits = Limits { max_rows: 0, ..QUERY_LIMITS };
+            let r = statement(s, running, &text, 0, text.len(), limits, Columns::Unnamed)
+                .map_err(|e| interrupted_or(running, errors::refused(e, s.refused.load(std::sync::atomic::Ordering::Relaxed))))?;
+            Ok(StatementDone { rows_affected: r.rows_affected, no_backslash_escapes: None })
+        })
+        .await
     }
 
     async fn run_as(&self, sql: &str, limits: Limits, columns: Columns) -> Result<ResultSet, DbError> {
