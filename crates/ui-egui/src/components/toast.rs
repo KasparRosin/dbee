@@ -153,11 +153,12 @@ impl Widget for Toast<'_> {
     }
 }
 
-/// What [`show`] drew: each toast and its close, in the order given, and what a click on one
-/// asked for (which toast, and its action or its close).
+/// What [`show`] drew: each toast, its close and its action (when it has one), in the order
+/// given, and what a click on one asked for (which toast, and its action or its close).
 pub struct Shown {
     pub toasts: Vec<Response>,
     pub closes: Vec<Response>,
+    pub actions: Vec<Option<Response>>,
     pub act: Option<(usize, Act)>,
 }
 
@@ -165,7 +166,12 @@ pub struct Shown {
 /// the first 12 above `lift` (the height of what they stand on), each next one 8 above the last.
 pub fn show(ctx: &Context, toasts: &[Toast<'_>], lift: f32) -> Shown {
     let window = ctx.content_rect();
-    let mut shown = Shown { toasts: Vec::with_capacity(toasts.len()), closes: Vec::with_capacity(toasts.len()), act: None };
+    let mut shown = Shown {
+        toasts: Vec::with_capacity(toasts.len()),
+        closes: Vec::with_capacity(toasts.len()),
+        actions: Vec::with_capacity(toasts.len()),
+        act: None,
+    };
     let mut bottom = window.bottom() - lift - TOAST_MARGIN;
     for (i, toast) in toasts.iter().enumerate() {
         let id = Id::new("dbee-toast").with(i);
@@ -179,6 +185,7 @@ pub fn show(ctx: &Context, toasts: &[Toast<'_>], lift: f32) -> Shown {
         }
         shown.toasts.push(drawn.toast);
         shown.closes.push(drawn.close);
+        shown.actions.push(drawn.action);
         bottom = at.y - TOAST_STACK_GAP;
     }
     shown
@@ -321,13 +328,15 @@ mod tests {
         struct S {
             toasts: Vec<Rect>,
             closes: Vec<Rect>,
+            actions: Vec<bool>,
             act: Option<(usize, Act)>,
         }
         for (theme, _) in both() {
-            let mut h = harness(theme, S { toasts: Vec::new(), closes: Vec::new(), act: None }, |ui, s| {
+            let mut h = harness(theme, S { toasts: Vec::new(), closes: Vec::new(), actions: Vec::new(), act: None }, |ui, s| {
                 let shown = show(ui.ctx(), &[Toast::success("Copied 2 rows").action("Undo"), Toast::error("Export failed: disk full")], LIFT);
                 s.toasts = shown.toasts.iter().map(|r| r.rect).collect();
                 s.closes = shown.closes.iter().map(|r| r.rect).collect();
+                s.actions = shown.actions.iter().map(Option::is_some).collect();
                 if shown.act.is_some() {
                     s.act = shown.act;
                 }
@@ -336,6 +345,7 @@ mod tests {
             let screen = h.ctx.content_rect();
             let (toasts, closes) = (h.state().toasts.clone(), h.state().closes.clone());
             assert_eq!((toasts.len(), closes.len()), (2, 2), "{theme:?}: two toasts and their closes");
+            assert_eq!(h.state().actions, [true, false], "{theme:?}: the first's action, the second has none");
             let [first, second] = [toasts[0], toasts[1]];
             assert!(
                 close(first.right(), screen.right() - 12.0) && close(second.right(), screen.right() - 12.0),

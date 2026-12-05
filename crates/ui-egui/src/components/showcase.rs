@@ -37,7 +37,7 @@ use super::structure::{self, HeaderCell, Heading};
 use super::swatch::{COLOURS, Swatch};
 use super::tab::{self, ListButton, NewTab, Tab};
 use super::table_bars::{self, Loading, PagingBar, TableBar, View};
-use super::toast::Toast;
+use super::toast::{self, Toast};
 use super::tooltip;
 use super::update::{UpdateButton, UpdateLook};
 use super::value::{self, CopyButton, Facts as ValueFacts, Panel, State as ValueState};
@@ -196,6 +196,35 @@ pub fn show(ui: &mut Ui) {
         waiting(ui);
         update_buttons(ui);
     });
+}
+
+/// The scenes `examples/components.rs --scene <name>` draws over the whole window, to look at a
+/// piece as the window shows it at a given size.
+pub const SCENES: &[&str] = &["notice", "notices"];
+
+/// Draws scene `name` ([`SCENES`]) over all of `ui`: the window's ground, the status bar along its
+/// bottom, and the piece.
+pub fn scene(ui: &mut Ui, name: &str) {
+    let window = ui.max_rect();
+    let activity = None;
+    let bottom = Rect::from_min_max(pos2(window.left(), window.bottom() - SLIM_BAR_H), window.max);
+    ui.scope_builder(UiBuilder::new().max_rect(bottom), |ui| {
+        let facts = Facts { address: Some(&PG14), server: Some("PostgreSQL 14.24"), ..Facts::default() };
+        status::bar(ui, &Connection { name: "Shop live", colour: ConnectionColor::Blue, own: true }, &facts, activity.as_ref(), |_| {});
+    });
+    let exported = || Words::from("Exported 48,210 rows to ").name("orders-2026-12-05-1432.csv");
+    match name {
+        "notice" => {
+            toast::show(ui.ctx(), &[Toast::success(exported()).action("Open folder")], SLIM_BAR_H);
+        }
+        "notices" => {
+            let failed =
+                Words::from("The export failed: could not write ").name("prices-2026-12-05-1432.csv").plain(": disk full. No file was written.");
+            let toasts = [Toast::success(exported()).action("Open folder"), Toast::error(failed).action("Details"), Toast::success("Copied 2 rows")];
+            toast::show(ui.ctx(), &toasts, SLIM_BAR_H);
+        }
+        _ => {}
+    }
 }
 
 /// The Grid section's columns: the row numbers, then each column's width, name, type, key and
