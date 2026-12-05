@@ -1277,6 +1277,8 @@ fn bars(ui: &mut Ui) {
     });
     results(ui);
     table_tab_bars(ui);
+    // Its spinners repaint: down here, out of the view of tests that scroll the top part still.
+    section(ui, "button/bar running: EXPORT ready; running at 0 %, at 41 %, with no total; icon-only at 41 %", SPACE_8, running_cells);
     sidebar_header(ui);
     let shop = |colour| Connection { name: "Shop live", colour, own: true };
     let stack = |ui: &mut Ui, rows: Vec<(Connection<'static>, Facts<'static>, Option<Activity>)>| {
@@ -2036,7 +2038,6 @@ fn buttons(ui: &mut Ui) {
         ui.add_enabled(false, BarButton::label(Icon::Copy, "Copy"));
         ui.add(BarButton::label(Icon::Refresh, "Refresh").look(focused));
     });
-    section(ui, "button/bar running: EXPORT ready; running at 0 %, at 41 %, with no total; icon-only at 41 %", SPACE_8, running_cells);
     section(ui, "button/bar icon: default, hover, on, disabled, focus", SPACE_8, |ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
         ui.add(BarButton::icon(Icon::Panel).divider(false));
