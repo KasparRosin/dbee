@@ -1,0 +1,303 @@
+//! The search (arch §5.1): folders in order, the candidates in them, each run once with
+//! `--version`.
+//!
+//! Safety, as this starts programs found on disk:
+//! - only absolute folders are searched (a relative `PATH` entry such as `.` follows whatever
+//!   folder dbee runs in), and a relative pick is ignored;
+//! - a candidate is run only with `--version`, with no environment but `LC_ALL=C` (and Windows's
+//!   `SystemRoot`), its own folder as the working folder, no stdin and stderr dropped;
+//! - at most [`MAX_CANDIDATES`] are run, each for at most [`PROBE_LIMIT`], and only the first
+//!   [`LINE_MAX`] bytes of the first line are read; the line is hostile text
+//!   ([`super::parse_version_line`]).
+
+use std::collections::HashSet;
+use std::io::{BufRead, BufReader, Read};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::time::Duration;
+
+use super::{Os, Reported, ToolEnv, ToolFamily, parse_version_line};
+
+/// The most candidates one search runs.
+pub const MAX_CANDIDATES: usize = 32;
+
+/// How long one candidate may take to print its version line.
+pub const PROBE_LIMIT: Duration = Duration::from_secs(5);
+
+/// The longest first line read, in bytes; a longer one is no version.
+pub const LINE_MAX: usize = 256;
+
+/// The most entries of one folder read when a folder pattern has a `*` (Homebrew's `opt` holds a
+/// link per formula), and the most of them that may match.
+const GLOB_SCAN: usize = 8192;
+const GLOB_MATCHES: usize = 64;
+
+/// A Postgres set is one folder holding both (arch §5.1, revision 3: `psql` is no longer needed).
+const PG_SET: [&str; 2] = ["pg_dump", "pg_restore"];
+
+/// Where a folder pattern is read from.
+#[derive(Clone, Copy)]
+enum Base {
+    /// [`ToolEnv::root`].
+    Root,
+    /// [`ToolEnv::program_files`].
+    ProgramFiles,
+}
+
+/// One folder pattern of the OS table: `/`-separated, at most one `*`, in one part.
+type Place = (Base, &'static str);
+
+/// The OS folders per system and family (arch §5.1's table), in search order. Only Linux's are
+/// tested on a real machine; macOS's, Windows's and FreeBSD's come from each vendor's and
+/// packager's documentation and are **untested** on those systems.
+fn places(os: Os, family: ToolFamily) -> &'static [Place] {
+    use Base::{ProgramFiles, Root};
+    use ToolFamily::{Mariadb, Mysql, Postgres};
+    match (os, family) {
+        (Os::Linux, Postgres) => &[(Root, "usr/lib/postgresql/*/bin"), (Root, "usr/pgsql-*/bin"), (Root, "usr/libexec/postgresql*")],
+        (Os::Linux, Mysql) => &[(Root, "usr/local/mysql/bin"), (Root, "usr/bin")],
+        (Os::Linux, Mariadb) => &[(Root, "usr/bin"), (Root, "usr/local/mysql/bin")],
+        (Os::Macos, Postgres) => &[
+            (Root, "opt/homebrew/opt/postgresql@*/bin"),
+            (Root, "usr/local/opt/postgresql@*/bin"),
+            (Root, "Applications/Postgres.app/Contents/Versions/*/bin"),
+            (Root, "Library/PostgreSQL/*/bin"),
+        ],
+        (Os::Macos, Mysql) => &[(Root, "opt/homebrew/opt/mysql*/bin"), (Root, "opt/homebrew/opt/mysql-client*/bin"), (Root, "usr/local/mysql/bin")],
+        (Os::Macos, Mariadb) => &[(Root, "opt/homebrew/opt/mariadb*/bin")],
+        (Os::Windows, Postgres) => &[(ProgramFiles, "PostgreSQL/*/bin")],
+        (Os::Windows, Mysql) => &[(ProgramFiles, "MySQL/MySQL Server */bin")],
+        (Os::Windows, Mariadb) => &[(ProgramFiles, "MariaDB */bin")],
+        (Os::Freebsd, _) => &[(Root, "usr/local/bin")],
+        (Os::Other, _) => &[],
+    }
+}
+
+/// The names a family's tools go by. Both names are looked at for MySQL and MariaDB, so a tool of
+/// the other family is listed with why it does not fit.
+fn names(family: ToolFamily) -> &'static [&'static str] {
+    match family {
+        ToolFamily::Postgres => &["pg_dump"],
+        ToolFamily::Mysql => &["mysqldump", "mariadb-dump"],
+        ToolFamily::Mariadb => &["mariadb-dump", "mysqldump"],
+    }
+}
+
+fn suffix(os: Os) -> &'static str {
+    if os == Os::Windows { ".exe" } else { "" }
+}
+
+/// A tool the search found and ran.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Found {
+    /// Its name without `.exe`: `pg_dump` for a Postgres set, `mysqldump`, `mariadb-dump`.
+    pub tool: String,
+    /// The folder it was found in, as named there (a Postgres set's folder).
+    pub folder: PathBuf,
+    /// What its version line says; `None` when it gave none in time, or none dbee reads.
+    pub reported: Option<Reported>,
+    /// The user's pick.
+    pub picked: bool,
+    suffix: &'static str,
+}
+
+impl Found {
+    /// The path of `tool` in this folder: [`Found::tool`] itself, or a Postgres set's other tool
+    /// (`pg_restore`).
+    pub fn path_of(&self, tool: &str) -> PathBuf {
+        self.folder.join(format!("{tool}{}", self.suffix))
+    }
+}
+
+/// A search's result.
+#[derive(Clone, Debug, Default)]
+pub struct Search {
+    /// Every candidate run, in search order.
+    pub found: Vec<Found>,
+    /// A Flatpak build: nothing was searched.
+    pub sandboxed: bool,
+}
+
+/// A folder to look in, with the names to look for there.
+struct Source {
+    folder: PathBuf,
+    /// One name (a pick names its tool), else the family's [`names`].
+    only: Option<String>,
+    picked: bool,
+}
+
+/// Lists `family`'s tools in the search order (the pick, `DBEE_TOOLS_PATH`, `PATH`, the OS
+/// folders), running each candidate once for its version. Debian's `pg_wrapper` is passed over
+/// unrun: it answers with the newest installed version, not its own. A file reached twice (by two
+/// folders, or by links) is run once.
+pub fn search(env: &ToolEnv, family: ToolFamily) -> Search {
+    if env.flatpak {
+        return Search { found: Vec::new(), sandboxed: true };
+    }
+    let suffix = suffix(env.os);
+    let mut found = Vec::new();
+    let mut seen_folders = HashSet::new();
+    let mut seen_files = HashSet::new();
+    for source in sources(env, family) {
+        let Ok(canonical) = std::fs::canonicalize(&source.folder) else { continue };
+        if source.only.is_none() && !seen_folders.insert(canonical) {
+            continue;
+        }
+        let names: Vec<String> = match &source.only {
+            Some(name) => vec![name.clone()],
+            None => names(family).iter().map(|n| (*n).to_owned()).collect(),
+        };
+        for name in names {
+            if found.len() >= MAX_CANDIDATES {
+                return Search { found, sandboxed: false };
+            }
+            let file = source.folder.join(format!("{name}{suffix}"));
+            let Some(real) = runnable(&file) else { continue };
+            if family == ToolFamily::Postgres {
+                let restore = source.folder.join(format!("{}{suffix}", PG_SET[1]));
+                if runnable(&restore).is_none() {
+                    continue;
+                }
+            }
+            if !seen_files.insert(real) {
+                continue;
+            }
+            let reported = probe(&file, &source.folder);
+            found.push(Found { tool: name, folder: source.folder.clone(), reported, picked: source.picked, suffix });
+        }
+    }
+    Search { found, sandboxed: false }
+}
+
+/// The folders in search order, absolute ones only.
+fn sources(env: &ToolEnv, family: ToolFamily) -> Vec<Source> {
+    let suffix = suffix(env.os);
+    let mut out = Vec::new();
+    for (_, pick) in env.picks.iter().filter(|(f, _)| *f == family).filter(|(_, p)| p.is_absolute()) {
+        let Some(folder) = pick.parent() else { continue };
+        let only = match family {
+            // A Postgres pick names its set's folder.
+            ToolFamily::Postgres => Some(PG_SET[0].to_owned()),
+            _ => pick.file_name().and_then(|n| n.to_str()).map(|n| n.strip_suffix(suffix).unwrap_or(n).to_owned()),
+        };
+        if only.is_some() {
+            out.push(Source { folder: folder.to_path_buf(), only, picked: true });
+        }
+    }
+    let listed = env.tools_path.iter().chain(&env.path).filter(|f| f.is_absolute()).cloned();
+    let os_folders = places(env.os, family).iter().flat_map(|(base, pattern)| {
+        let base = match base {
+            Base::Root => Some(env.root.as_path()),
+            Base::ProgramFiles => env.program_files.as_deref(),
+        };
+        base.filter(|b| b.is_absolute()).map(|b| expand(b, pattern)).unwrap_or_default()
+    });
+    out.extend(listed.chain(os_folders).map(|folder| Source { folder, only: None, picked: false }));
+    out
+}
+
+/// The folders `pattern` names under `base`: its one `*` part matched against the first
+/// [`GLOB_SCAN`] entries of its folder, at most [`GLOB_MATCHES`] of them, in name order.
+fn expand(base: &Path, pattern: &str) -> Vec<PathBuf> {
+    let parts: Vec<&str> = pattern.split('/').collect();
+    let join = |from: &Path, parts: &[&str]| parts.iter().fold(from.to_path_buf(), |p, part| p.join(part));
+    let Some(star) = parts.iter().position(|p| p.contains('*')) else {
+        return vec![join(base, &parts)];
+    };
+    let (Some(head), Some(glob), Some(tail)) = (parts.get(..star), parts.get(star), parts.get(star.saturating_add(1)..)) else {
+        return Vec::new();
+    };
+    let Some((before, after)) = glob.split_once('*') else { return Vec::new() };
+    let parent = join(base, head);
+    let Ok(entries) = std::fs::read_dir(&parent) else { return Vec::new() };
+    let mut names: Vec<String> = entries
+        .take(GLOB_SCAN)
+        .filter_map(|e| e.ok()?.file_name().into_string().ok())
+        .filter(|n| n.len() >= before.len().saturating_add(after.len()) && n.starts_with(before) && n.ends_with(after))
+        .take(GLOB_MATCHES)
+        .collect();
+    names.sort();
+    names.into_iter().map(|n| join(&parent.join(n), tail)).collect()
+}
+
+/// The resolved path of `file` when it is a regular file this user may run, and not Debian's
+/// `pg_wrapper`.
+fn runnable(file: &Path) -> Option<PathBuf> {
+    let meta = std::fs::metadata(file).ok()?;
+    if !meta.is_file() || !executable(&meta) {
+        return None;
+    }
+    let real = std::fs::canonicalize(file).ok()?;
+    if real.file_name().is_some_and(|n| n == "pg_wrapper") {
+        return None;
+    }
+    Some(real)
+}
+
+#[cfg(unix)]
+fn executable(meta: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    meta.permissions().mode() & 0o111 != 0
+}
+
+#[cfg(not(unix))]
+fn executable(_meta: &std::fs::Metadata) -> bool {
+    true
+}
+
+/// Runs `file --version` within [`PROBE_LIMIT`] and reads its first line. A candidate that does
+/// not answer in time is killed; one whose output is held open by a child of its own leaves only
+/// the reading thread waiting, never the caller.
+fn probe(file: &Path, folder: &Path) -> Option<Reported> {
+    let mut command = Command::new(file);
+    command.arg("--version").env_clear().env("LC_ALL", "C").current_dir(folder).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    // Windows programs need `SystemRoot` to start at all (untested here).
+    if let Some(root) = std::env::var_os("SystemRoot").filter(|_| cfg!(windows)) {
+        command.env("SystemRoot", root);
+    }
+    let mut child = command.spawn().ok()?;
+    let line = child.stdout.take().and_then(|stdout| {
+        let (tx, rx) = mpsc::channel();
+        std::thread::Builder::new().name("dbee-tool-version".into()).spawn(move || tx.send(first_line(stdout))).ok()?;
+        rx.recv_timeout(PROBE_LIMIT).ok().flatten()
+    });
+    let _ = child.kill();
+    let _ = child.wait();
+    parse_version_line(&line?)
+}
+
+/// The first line of `out`, when it ends within [`LINE_MAX`] bytes (or the output ends there).
+fn first_line(out: impl Read) -> Option<String> {
+    let mut buf = Vec::new();
+    BufReader::new(out.take(LINE_MAX.saturating_add(1) as u64)).read_until(b'\n', &mut buf).ok()?;
+    if buf.last() == Some(&b'\n') {
+        buf.pop();
+    }
+    if buf.len() > LINE_MAX {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    #[test]
+    fn first_line_keeps_at_most_256_bytes() {
+        assert_eq!(first_line(&b"pg_dump (PostgreSQL) 18.7\nmore"[..]).as_deref(), Some("pg_dump (PostgreSQL) 18.7"));
+        assert_eq!(first_line(&b"no newline"[..]).as_deref(), Some("no newline"));
+        assert_eq!(first_line(&[b'x'; 256][..]).map(|l| l.len()), Some(256));
+        assert_eq!(first_line(&[b'x'; 257][..]), None);
+        assert_eq!(first_line(&b""[..]).as_deref(), Some(""));
+    }
+
+    proptest! {
+        #[test]
+        fn first_line_survives_any_bytes(bytes in prop::collection::vec(any::<u8>(), 0..1024)) {
+            let _ = first_line(&bytes[..]);
+        }
+    }
+}

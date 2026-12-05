@@ -1,0 +1,454 @@
+//! Tool discovery (arch §5.1): the version lines, the family rule, `pg_wrapper`, the search order,
+//! the caps on probing and the version rules. The stubs are shell scripts in a folder of the
+//! test's own under `target/`, so these tests run on Unix only.
+#![cfg(unix)]
+
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use dbee_dump::tools::{
+    ArchiveFormat, Found, MAX_CANDIDATES, Misfit, Need, Os, PROBE_LIMIT, ToolEnv, ToolFamily, Version, choose, parse_version_line, search,
+};
+
+// ---- helpers -----------------------------------------------------------------------------------
+
+/// A fresh folder under `target/dump-tools/`, removed first if an earlier run left it.
+fn scratch(name: &str) -> PathBuf {
+    let dir = dbee_testkit::repo_root().join("target").join("dump-tools").join(dbee_testkit::unique(name));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// A stub at `dir/name` that appends its own path to `log` (when given) and prints `line`.
+fn stub(dir: &Path, name: &str, line: &str, log: Option<&Path>) -> PathBuf {
+    std::fs::create_dir_all(dir).unwrap();
+    let path = dir.join(name);
+    let mut text = String::from("#!/bin/sh\n");
+    if let Some(log) = log {
+        text.push_str(&format!("echo \"$0\" >> '{}'\n", log.display()));
+    }
+    text.push_str(&format!("echo '{line}'\n"));
+    std::fs::write(&path, text).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+/// A Postgres set: `pg_dump` and `pg_restore` of `version` in `dir`.
+fn pg_set(dir: &Path, version: &str, log: Option<&Path>) {
+    stub(dir, "pg_dump", &format!("pg_dump (PostgreSQL) {version}"), log);
+    stub(dir, "pg_restore", &format!("pg_restore (PostgreSQL) {version}"), log);
+}
+
+/// An environment that reads nothing of this machine: Linux, the OS folders under `root`.
+fn env(root: &Path) -> ToolEnv {
+    ToolEnv::new(Os::Linux, root.to_path_buf())
+}
+
+fn log_lines(log: &Path) -> Vec<String> {
+    std::fs::read_to_string(log).unwrap_or_default().lines().map(str::to_owned).collect()
+}
+
+fn v(major: u32, minor: u32) -> Version {
+    Version { major, minor, patch: 0 }
+}
+
+/// The folder of the chosen tool for `need`, among `found`.
+fn chosen_folder(found: &[Found], need: &Need) -> Option<PathBuf> {
+    choose(found, need).chosen.map(|i| found[i].folder.clone())
+}
+
+// ---- version lines -----------------------------------------------------------------------------
+
+#[test]
+fn version_lines_parse() {
+    use ToolFamily::*;
+    let cases: &[(&str, ToolFamily, (u32, u32, u32), &str)] = &[
+        // The dev image (baseline §9).
+        ("pg_dump (PostgreSQL) 18.7 (Ubuntu 18.7-1.pgdg26.04+5)", Postgres, (18, 7, 0), "18.7"),
+        ("pg_dump (PostgreSQL) 14.25 (Ubuntu 14.25-1.pgdg26.04+1)", Postgres, (14, 25, 0), "14.25"),
+        ("pg_restore (PostgreSQL) 18.7 (Ubuntu 18.7-1.pgdg26.04+5)", Postgres, (18, 7, 0), "18.7"),
+        ("mysqldump  Ver 26.10.0 for Linux on x86_64 (MySQL Community Server - GPL)", Mysql, (26, 10, 0), "26.10.0"),
+        ("mariadb-dump from 13.0.2-MariaDB, client 10.20 for debian-linux-gnu (x86_64)", Mariadb, (13, 0, 2), "13.0.2"),
+        // The test servers' own tools (E8).
+        ("pg_dump (PostgreSQL) 14.25", Postgres, (14, 25, 0), "14.25"),
+        ("mysqldump  Ver 10.13 Distrib 5.7.44, for Linux (x86_64)", Mysql, (5, 7, 44), "5.7.44"),
+        ("mysqldump  Ver 8.0.46 for Linux on x86_64 (MySQL Community Server - GPL)", Mysql, (8, 0, 46), "8.0.46"),
+        ("mysqldump  Ver 10.19 Distrib 10.11.19-MariaDB, for debian-linux-gnu (x86_64)", Mariadb, (10, 11, 19), "10.11.19"),
+        ("mariadb-dump  Ver 10.19 Distrib 10.11.19-MariaDB, for debian-linux-gnu (x86_64)", Mariadb, (10, 11, 19), "10.11.19"),
+        // Development and Windows forms.
+        ("pg_dump (PostgreSQL) 19devel", Postgres, (19, 0, 0), "19devel"),
+        ("pg_dump (PostgreSQL) 18beta2", Postgres, (18, 0, 0), "18beta2"),
+        ("pg_dump.exe (PostgreSQL) 17.2\r", Postgres, (17, 2, 0), "17.2"),
+    ];
+    for (line, family, (major, minor, patch), text) in cases {
+        let r = parse_version_line(line).unwrap_or_else(|| panic!("{line:?} did not parse"));
+        assert_eq!(r.family, *family, "{line}");
+        assert_eq!(r.version, Version { major: *major, minor: *minor, patch: *patch }, "{line}");
+        assert_eq!(r.text, *text, "{line}");
+    }
+    // Hostile or foreign lines are no version, never a panic.
+    let long = format!("pg_dump (PostgreSQL) {}", "9".repeat(400));
+    for line in [
+        "",
+        "pg_dump",
+        "pg_dump (PostgreSQL)",
+        "pg_dump (PostgreSQL) x.1",
+        "mysqldump  Ver",
+        "mysqldump  Ver Distrib",
+        "mariadb-dump from -MariaDB,",
+        "sh: 1: pg_dump: not found",
+        "pg_dump (PostgreSQL) 99999999999999999999.1",
+        long.as_str(),
+        "\u{0}\u{ffff} Ver \u{0}",
+    ] {
+        assert_eq!(parse_version_line(line), None, "{line:?}");
+    }
+}
+
+// ---- the family rule ---------------------------------------------------------------------------
+
+#[test]
+fn family_rule_refuses_mariadb_mysqldump_for_mysql() {
+    let root = scratch("family");
+    let bin = root.join("bin");
+    stub(&bin, "mysqldump", "mysqldump  Ver 10.19 Distrib 10.11.19-MariaDB, for debian-linux-gnu (x86_64)", None);
+    let mut e = env(&root);
+    e.path = vec![bin.clone()];
+
+    let found = search(&e, ToolFamily::Mysql).found;
+    assert_eq!(found.len(), 1, "{found:?}");
+    let verdict = choose(&found, &Need::Export { family: ToolFamily::Mysql, server: v(8, 0) });
+    assert_eq!(verdict.chosen, None);
+    let wrong = Misfit::WrongFamily { is: ToolFamily::Mariadb, needed: ToolFamily::Mysql };
+    assert_eq!(verdict.misfits[0], Some(wrong.clone()));
+    assert_eq!(wrong.why(), "MariaDB's tool, not MySQL's");
+
+    // The same tool fits a MariaDB server of its version or older.
+    let found = search(&e, ToolFamily::Mariadb).found;
+    let verdict = choose(&found, &Need::Export { family: ToolFamily::Mariadb, server: v(10, 11) });
+    assert_eq!(verdict.chosen, Some(0));
+    // And not a newer MariaDB.
+    let verdict = choose(&found, &Need::Export { family: ToolFamily::Mariadb, server: v(13, 0) });
+    assert_eq!(verdict.chosen, None);
+    assert_eq!(verdict.misfits[0], Some(Misfit::OlderThan("13.0".into())));
+}
+
+// ---- pg_wrapper --------------------------------------------------------------------------------
+
+#[test]
+fn pg_wrapper_is_skipped() {
+    let root = scratch("wrapper");
+    let log = root.join("probes.log");
+    // Debian's layout: /usr/bin/pg_dump -> ../share/postgresql-common/pg_wrapper, which would
+    // answer with the newest installed version.
+    let common = root.join("usr/share/postgresql-common");
+    stub(&common, "pg_wrapper", "pg_dump (PostgreSQL) 18.7", Some(&log));
+    let usr_bin = root.join("usr/bin");
+    std::fs::create_dir_all(&usr_bin).unwrap();
+    std::os::unix::fs::symlink("../share/postgresql-common/pg_wrapper", usr_bin.join("pg_dump")).unwrap();
+    std::os::unix::fs::symlink("../share/postgresql-common/pg_wrapper", usr_bin.join("pg_restore")).unwrap();
+    // The real set, in the OS folder.
+    pg_set(&root.join("usr/lib/postgresql/14/bin"), "14.25", Some(&log));
+    let mut e = env(&root);
+    e.path = vec![usr_bin];
+
+    let found = search(&e, ToolFamily::Postgres).found;
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].folder, root.join("usr/lib/postgresql/14/bin"));
+    assert_eq!(found[0].reported.as_ref().map(|r| r.version), Some(Version { major: 14, minor: 25, patch: 0 }));
+    // The wrapper was never started.
+    assert!(log_lines(&log).iter().all(|l| !l.contains("pg_wrapper") && !l.contains("usr/bin")), "{:?}", log_lines(&log));
+}
+
+// ---- the Postgres export rule ------------------------------------------------------------------
+
+#[test]
+fn pg_export_picks_the_servers_major_else_the_lowest_above() {
+    let root = scratch("pgexport");
+    for (major, version) in [("14", "14.25"), ("16", "16.9"), ("18", "18.7")] {
+        pg_set(&root.join(format!("usr/lib/postgresql/{major}/bin")), version, None);
+    }
+    let found = search(&env(&root), ToolFamily::Postgres).found;
+    assert_eq!(found.len(), 3, "{found:?}");
+    let folder = |major: &str| Some(root.join(format!("usr/lib/postgresql/{major}/bin")));
+    let export = |major: u32, minor: u32| Need::Export { family: ToolFamily::Postgres, server: v(major, minor) };
+
+    // pg14 gets 14 and pgnew 18: the server's own major, never the newest.
+    assert_eq!(chosen_folder(&found, &export(14, 25)), folder("14"));
+    assert_eq!(chosen_folder(&found, &export(18, 7)), folder("18"));
+    // No 15 installed: the lowest above, 16, not 18.
+    assert_eq!(chosen_folder(&found, &export(15, 3)), folder("16"));
+    // Nothing reaches 19: none fits, and every set says why.
+    let verdict = choose(&found, &export(19, 0));
+    assert_eq!(verdict.chosen, None);
+    assert!(verdict.misfits.iter().all(|m| *m == Some(Misfit::OlderThan("19".into()))), "{:?}", verdict.misfits);
+    assert_eq!(Misfit::OlderThan("19".into()).why(), "older than 19");
+    assert_eq!(export(14, 25).tool(), "pg_dump");
+    assert_eq!(export(14, 25).at_least(), "14");
+    // A tool of another family never fits a Postgres export.
+    let mut other = found[0].clone();
+    other.reported = parse_version_line("mysqldump  Ver 26.10.0 for Linux on x86_64 (MySQL Community Server - GPL)");
+    assert_eq!(choose(&[other], &export(14, 25)).misfits[0], Some(Misfit::WrongFamily { is: ToolFamily::Mysql, needed: ToolFamily::Postgres }));
+}
+
+#[test]
+fn needs_tool17_from_17_on() {
+    let root = scratch("tool17");
+    pg_set(&root.join("usr/lib/postgresql/14/bin"), "14.25", None);
+    pg_set(&root.join("usr/lib/postgresql/17/bin"), "17.6", None);
+    pg_set(&root.join("usr/lib/postgresql/18/bin"), "18.7", None);
+    let found = search(&env(&root), ToolFamily::Postgres).found;
+    let export = |major: u32| Need::Export { family: ToolFamily::Postgres, server: v(major, 0) };
+    assert!(!choose(&found, &export(14)).needs_tool17);
+    // 16 gets 17 (the lowest above): its file needs a 17 or newer tool to read.
+    assert!(choose(&found, &export(16)).needs_tool17);
+    assert!(choose(&found, &export(17)).needs_tool17);
+    assert!(choose(&found, &export(18)).needs_tool17);
+    // Nothing chosen, nothing said.
+    assert!(!choose(&found, &export(19)).needs_tool17);
+}
+
+#[test]
+fn pg_sets_need_pg_dump_and_pg_restore_not_psql() {
+    let root = scratch("pgset");
+    // pg_dump and psql, no pg_restore: no set.
+    let half = root.join("usr/lib/postgresql/16/bin");
+    stub(&half, "pg_dump", "pg_dump (PostgreSQL) 16.9", None);
+    stub(&half, "psql", "psql (PostgreSQL) 16.9", None);
+    // pg_dump and pg_restore, no psql: a set.
+    pg_set(&root.join("usr/lib/postgresql/17/bin"), "17.6", None);
+    // pg_restore alone: no set.
+    stub(&root.join("usr/lib/postgresql/18/bin"), "pg_restore", "pg_restore (PostgreSQL) 18.7", None);
+
+    let found = search(&env(&root), ToolFamily::Postgres).found;
+    let folders: Vec<_> = found.iter().map(|f| f.folder.clone()).collect();
+    assert_eq!(folders, vec![root.join("usr/lib/postgresql/17/bin")]);
+    assert_eq!(found[0].tool, "pg_dump");
+    assert_eq!(found[0].path_of("pg_restore"), root.join("usr/lib/postgresql/17/bin/pg_restore"));
+}
+
+// ---- the Postgres import rule ------------------------------------------------------------------
+
+#[test]
+fn pg_import_needs_a_pg_restore_that_reads_the_archive_format() {
+    let root = scratch("pgimport");
+    pg_set(&root.join("usr/lib/postgresql/14/bin"), "14.25", None);
+    pg_set(&root.join("usr/lib/postgresql/16/bin"), "16.9", None);
+    let only_14_and_16 = search(&env(&root), ToolFamily::Postgres).found;
+    pg_set(&root.join("usr/lib/postgresql/18/bin"), "18.7", None);
+    let found = search(&env(&root), ToolFamily::Postgres).found;
+    let import = |minor: u8| Need::PgImport { archive: ArchiveFormat { major: 1, minor } };
+    let folder = |major: &str| Some(root.join(format!("usr/lib/postgresql/{major}/bin")));
+
+    // Format 1.16 (pg_dump 17 and newer): pg_restore 14 and 16 cannot read it, 18 can.
+    assert_eq!(chosen_folder(&found, &import(16)), folder("18"));
+    let verdict = choose(&only_14_and_16, &import(16));
+    assert_eq!(verdict.chosen, None);
+    assert_eq!(verdict.misfits[0], Some(Misfit::CannotReadArchive(ArchiveFormat { major: 1, minor: 16 })));
+    assert_eq!(verdict.misfits[0].as_ref().unwrap().why(), "cannot read archive format 1.16");
+    assert_eq!(import(16).tool(), "pg_restore");
+    assert_eq!(import(16).at_least(), "17");
+    // Format 1.14 (pg_dump 12 to 15): the newest that reads it, as pg_restore never connects.
+    assert_eq!(chosen_folder(&found, &import(14)), folder("18"));
+    assert_eq!(chosen_folder(&only_14_and_16, &import(14)), folder("16"));
+    // Format 1.15 (pg_dump 16): 14 cannot.
+    assert_eq!(choose(&only_14_and_16, &import(15)).misfits[0], Some(Misfit::CannotReadArchive(ArchiveFormat { major: 1, minor: 15 })));
+    // A format newer than any dbee knows: the known tools cannot; a tool newer than dbee knows may.
+    assert_eq!(choose(&found, &import(17)).chosen, None);
+    let mut future = found[0].clone();
+    future.reported = parse_version_line("pg_restore (PostgreSQL) 19.1");
+    assert_eq!(choose(&[future], &import(17)).chosen, Some(0));
+    // An import never needs a 17 tool said again: that is the export's line.
+    assert!(!choose(&found, &import(16)).needs_tool17);
+}
+
+// ---- the search order --------------------------------------------------------------------------
+
+#[test]
+fn dbee_tools_path_comes_before_path() {
+    let root = scratch("order");
+    let tools = root.join("tools");
+    let on_path = root.join("on-path");
+    let os = root.join("usr/lib/postgresql/18/bin");
+    let picked = root.join("picked");
+    for dir in [&tools, &on_path, &os, &picked] {
+        pg_set(dir, "18.7", None);
+    }
+    let mut e = env(&root);
+    e.tools_path = vec![tools.clone()];
+    e.path = vec![on_path.clone()];
+    let folders = |e: &ToolEnv| search(e, ToolFamily::Postgres).found.iter().map(|f| f.folder.clone()).collect::<Vec<_>>();
+
+    // DBEE_TOOLS_PATH, then PATH, then the OS folders; the first of equal versions is chosen.
+    assert_eq!(folders(&e), vec![tools.clone(), on_path.clone(), os.clone()]);
+    let found = search(&e, ToolFamily::Postgres).found;
+    assert_eq!(chosen_folder(&found, &Need::Export { family: ToolFamily::Postgres, server: v(18, 7) }), Some(tools.clone()));
+
+    // The user's pick comes first of all, and is marked as the pick.
+    e.picks = vec![(ToolFamily::Postgres, picked.join("pg_dump"))];
+    assert_eq!(folders(&e), vec![picked.clone(), tools.clone(), on_path.clone(), os.clone()]);
+    let found = search(&e, ToolFamily::Postgres).found;
+    assert!(found[0].picked && found[1..].iter().all(|f| !f.picked));
+    // Another family's pick is not this family's.
+    e.picks = vec![(ToolFamily::Mysql, picked.join("pg_dump"))];
+    assert_eq!(folders(&e), vec![tools.clone(), on_path.clone(), os.clone()]);
+
+    // A folder named twice is searched once.
+    e.picks = vec![];
+    e.path = vec![tools.clone(), on_path.clone(), os.clone()];
+    assert_eq!(folders(&e), vec![tools, on_path, os]);
+}
+
+#[test]
+fn relative_folders_are_never_searched() {
+    let root = scratch("relative");
+    let bin = root.join("bin");
+    pg_set(&bin, "18.7", None);
+    // The same folder, named relative to the test's working directory: a PATH entry such as `.`
+    // or `bin` follows whatever folder dbee runs in, so it is never searched. Nor is a relative
+    // pick.
+    let cwd = std::env::current_dir().unwrap();
+    let up = cwd.components().count();
+    let relative = PathBuf::from("../".repeat(up)).join(bin.strip_prefix("/").unwrap());
+    assert!(relative.is_relative() && relative.join("pg_dump").exists());
+    let mut e = env(&root);
+    e.path = vec![relative.clone(), PathBuf::from(""), PathBuf::from(".")];
+    e.tools_path = vec![relative.clone()];
+    e.picks = vec![(ToolFamily::Postgres, relative.join("pg_dump"))];
+    assert!(search(&e, ToolFamily::Postgres).found.is_empty());
+    // The same folder named absolutely is found.
+    e.path = vec![bin];
+    assert_eq!(search(&e, ToolFamily::Postgres).found.len(), 1);
+}
+
+#[test]
+fn at_most_32_candidates_and_a_5s_limit() {
+    assert_eq!(MAX_CANDIDATES, 32);
+    assert_eq!(PROBE_LIMIT, Duration::from_secs(5));
+
+    // 40 candidates on PATH: 32 are started, the rest never.
+    let root = scratch("cap");
+    let log = root.join("probes.log");
+    let mut e = env(&root);
+    for i in 0..40 {
+        let dir = root.join(format!("d{i:02}"));
+        stub(&dir, "mysqldump", "mysqldump  Ver 26.10.0 for Linux on x86_64 (MySQL Community Server - GPL)", Some(&log));
+        e.path.push(dir);
+    }
+    let s = search(&e, ToolFamily::Mysql);
+    assert_eq!(log_lines(&log).len(), 32);
+    assert_eq!(s.found.len(), 32);
+    assert_eq!(s.found.last().map(|f| f.folder.clone()), Some(root.join("d31")));
+
+    // A candidate that never answers is given up after 5 s; the next one is still read.
+    let root = scratch("slow");
+    let slow = root.join("slow");
+    std::fs::create_dir_all(&slow).unwrap();
+    let path = slow.join("mysqldump");
+    std::fs::write(&path, "#!/bin/sh\nexec sleep 60\n").unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let good = root.join("good");
+    stub(&good, "mysqldump", "mysqldump  Ver 8.0.46 for Linux on x86_64 (MySQL Community Server - GPL)", None);
+    let mut e = env(&root);
+    e.path = vec![slow.clone(), good.clone()];
+    let start = Instant::now();
+    let found = search(&e, ToolFamily::Mysql).found;
+    let took = start.elapsed();
+    assert!(took >= Duration::from_secs(5) && took < Duration::from_secs(15), "{took:?}");
+    assert_eq!(found.len(), 2);
+    assert_eq!(found[0].reported, None);
+    assert_eq!(found[1].reported.as_ref().map(|r| r.text.as_str()), Some("8.0.46"));
+    assert_eq!(choose(&found, &Need::Export { family: ToolFamily::Mysql, server: v(8, 0) }).misfits[0], Some(Misfit::NoVersion));
+
+    // A first line longer than 256 bytes is no version.
+    let root = scratch("long");
+    let bin = root.join("bin");
+    stub(&bin, "mysqldump", &format!("mysqldump  Ver 8.0.46 {}", "x".repeat(300)), None);
+    let mut e = env(&root);
+    e.path = vec![bin];
+    let found = search(&e, ToolFamily::Mysql).found;
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].reported, None);
+}
+
+// ---- the other operating systems' folders (from their documentation; untested on them) ---------
+
+#[test]
+fn other_systems_folders_are_searched_by_the_table() {
+    // macOS: Homebrew's versioned formulae.
+    let root = scratch("macos");
+    pg_set(&root.join("opt/homebrew/opt/postgresql@16/bin"), "16.9", None);
+    stub(&root.join("opt/homebrew/opt/mysql-client@8.4/bin"), "mysqldump", "mysqldump  Ver 8.4.6 for macos15 on arm64 (Homebrew)", None);
+    let e = ToolEnv::new(Os::Macos, root.clone());
+    assert_eq!(search(&e, ToolFamily::Postgres).found.len(), 1);
+    assert_eq!(search(&e, ToolFamily::Mysql).found.len(), 1);
+    // The Linux folders are not macOS's.
+    let root = scratch("notmac");
+    pg_set(&root.join("usr/lib/postgresql/16/bin"), "16.9", None);
+    assert!(search(&ToolEnv::new(Os::Macos, root), ToolFamily::Postgres).found.is_empty());
+
+    // Windows: under %ProgramFiles%, with `.exe` names.
+    let root = scratch("windows");
+    let program_files = root.join("Program Files");
+    let bin = program_files.join("PostgreSQL/17/bin");
+    stub(&bin, "pg_dump.exe", "pg_dump.exe (PostgreSQL) 17.2", None);
+    stub(&bin, "pg_restore.exe", "pg_restore.exe (PostgreSQL) 17.2", None);
+    stub(&program_files.join("MariaDB 11.4/bin"), "mariadb-dump.exe", "mariadb-dump  Ver 10.19 Distrib 11.4.5-MariaDB, for Win64 (AMD64)", None);
+    let mut e = ToolEnv::new(Os::Windows, root.clone());
+    e.program_files = Some(program_files);
+    let pg = search(&e, ToolFamily::Postgres).found;
+    assert_eq!(pg.len(), 1);
+    assert_eq!(pg[0].path_of("pg_restore"), bin.join("pg_restore.exe"));
+    assert_eq!(search(&e, ToolFamily::Mariadb).found.len(), 1);
+
+    // FreeBSD: packages in /usr/local/bin.
+    let root = scratch("freebsd");
+    pg_set(&root.join("usr/local/bin"), "17.6", None);
+    assert_eq!(search(&ToolEnv::new(Os::Freebsd, root), ToolFamily::Postgres).found.len(), 1);
+}
+
+#[test]
+fn flatpak_skips_discovery() {
+    let root = scratch("flatpak");
+    pg_set(&root.join("usr/lib/postgresql/18/bin"), "18.7", None);
+    let mut e = env(&root);
+    e.flatpak = true;
+    let s = search(&e, ToolFamily::Postgres);
+    assert!(s.sandboxed);
+    assert!(s.found.is_empty());
+}
+
+// ---- this machine's tools ----------------------------------------------------------------------
+
+/// The real tools of the dev image and CI (baseline §9): found from this process's own `PATH` and
+/// the OS folders, with Debian's `pg_wrapper` on `PATH` passed over.
+#[test]
+fn real_tools_in_the_dev_image_are_found() {
+    // Until `require_tool!` (M4.25): skip when the dev image's tools are not here.
+    let needed =
+        ["/usr/lib/postgresql/14/bin/pg_dump", "/usr/lib/postgresql/18/bin/pg_dump", "/usr/local/mysql/bin/mysqldump", "/usr/bin/mariadb-dump"];
+    if let Some(missing) = needed.iter().find(|p| !Path::new(p).exists()) {
+        dbee_testkit::skipped(&format!("real_tools_in_the_dev_image_are_found: {missing} is not installed"));
+        return;
+    }
+    let e = ToolEnv::of_this_machine(Vec::new(), Vec::new());
+    assert_eq!(e.os, Os::Linux);
+
+    let pg = search(&e, ToolFamily::Postgres).found;
+    assert!(pg.iter().all(|f| f.folder != Path::new("/usr/bin")), "pg_wrapper was taken: {pg:?}");
+    let export = |major: u32| Need::Export { family: ToolFamily::Postgres, server: v(major, 0) };
+    assert_eq!(chosen_folder(&pg, &export(14)), Some(PathBuf::from("/usr/lib/postgresql/14/bin")));
+    assert_eq!(chosen_folder(&pg, &export(18)), Some(PathBuf::from("/usr/lib/postgresql/18/bin")));
+
+    let my = search(&e, ToolFamily::Mysql).found;
+    let i = choose(&my, &Need::Export { family: ToolFamily::Mysql, server: v(26, 10) }).chosen.unwrap();
+    assert_eq!(my[i].path_of("mysqldump"), Path::new("/usr/local/mysql/bin/mysqldump"));
+    assert_eq!(my[i].reported.as_ref().map(|r| r.text.as_str()), Some("26.10.0"));
+
+    let ma = search(&e, ToolFamily::Mariadb).found;
+    let i = choose(&ma, &Need::Export { family: ToolFamily::Mariadb, server: v(13, 0) }).chosen.unwrap();
+    assert_eq!(ma[i].path_of("mariadb-dump"), Path::new("/usr/bin/mariadb-dump"));
+    assert_eq!(ma[i].reported.as_ref().map(|r| r.text.as_str()), Some("13.0.2"));
+}

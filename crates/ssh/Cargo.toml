@@ -7,7 +7,7 @@ rust-version.workspace = true
 repository.workspace = true
 homepage.workspace = true
 publish = false
-description = "dbee SSH tunnel (L2): host key check against known_hosts, key, agent and password login, direct-tcpip streams"
+description = "dbee SSH tunnel (L2): host key check against known_hosts, key, agent and password login, direct-tcpip streams, and the loopback forward for the database tools"
 
 [lints]
 workspace = true
