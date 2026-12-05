@@ -322,7 +322,7 @@ fn push_tsv(out: &mut Out, s: &str) -> Result<(), Over> {
 }
 
 /// A field with CSV's quoting ([`csv::needs_quotes`]). An empty string is still bare here, as NULL
-/// is: the clipboard takes the export's rule for it later (arch §1.2).
+/// is: the clipboard takes the export's rule for it later.
 fn push_csv(out: &mut Out, s: &str) -> Result<(), Over> {
     if csv::needs_quotes(s, b',') { csv::quoted(out, s) } else { out.push_str(s) }
 }

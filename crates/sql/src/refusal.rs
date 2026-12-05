@@ -63,22 +63,16 @@ impl<'a> Code<'a> {
         }
     }
 
-    /// What the quoted name or string `text` at token `i` holds: without its quotes, each doubled
-    /// quote one, and a `U&` one's escapes spelled out (with the `UESCAPE` character after it).
+    /// What the quoted name or string `text` at token `i` holds ([`unquoted`]), a `U&` one with
+    /// the `UESCAPE` character after it.
     fn quoted(&self, i: usize, text: &str) -> Option<String> {
-        let unicode = text.strip_prefix(['U', 'u']).and_then(|t| t.strip_prefix('&'));
-        let text = unicode.unwrap_or(text);
-        let quote = text.chars().next()?;
-        let inner = text.get(quote.len_utf8()..)?;
-        let inner = inner.strip_suffix(quote).unwrap_or(inner).replace(&format!("{quote}{quote}"), &quote.to_string());
-        if unicode.is_none() {
-            return Some(inner);
-        }
         let escape = match (self.is(i + 1, "uescape"), self.tokens.get(i + 2).and_then(|t| self.sql.get(t.range.clone()))) {
-            (true, Some(c)) => c.strip_prefix('\'').and_then(|c| c.strip_suffix('\'')).and_then(|c| c.chars().next()).unwrap_or('\\'),
+            (true, Some(c)) if text.starts_with(['U', 'u']) => {
+                c.strip_prefix('\'').and_then(|c| c.strip_suffix('\'')).and_then(|c| c.chars().next()).unwrap_or('\\')
+            }
             _ => '\\',
         };
-        Some(unescape(&inner, escape).unwrap_or(inner))
+        unquoted(text, escape)
     }
 
     /// Token `i` is the word `w`.
@@ -221,6 +215,23 @@ impl<'a> Code<'a> {
             !(alone && self.value_at(i).is_some_and(|v| ON.contains(&v.as_str())))
         })
     }
+}
+
+/// What a quoted name or string holds, as the server reads it: without its quotes (`"…"`,
+/// `` `…` ``, `'…'`, SQLite's `[…]`), each doubled closing quote one (a `[…]` has no escape), and a
+/// `U&` one's escapes spelled out with `escape`. The one reading of a quoted token in this crate.
+pub(crate) fn unquoted(text: &str, escape: char) -> Option<String> {
+    let unicode = text.strip_prefix(['U', 'u']).and_then(|t| t.strip_prefix('&'));
+    let body = unicode.unwrap_or(text);
+    let open = body.chars().next()?;
+    let close = if open == '[' { ']' } else { open };
+    let inner = body.get(open.len_utf8()..)?;
+    let inner = inner.strip_suffix(close).unwrap_or(inner);
+    let inner = if open == '[' { inner.to_owned() } else { inner.replace(&format!("{close}{close}"), &close.to_string()) };
+    if unicode.is_none() {
+        return Some(inner);
+    }
+    Some(unescape(&inner, escape).unwrap_or(inner))
 }
 
 /// The text a `U&` name or string spells: `escape` and four hex digits, or `escape+` and six, is

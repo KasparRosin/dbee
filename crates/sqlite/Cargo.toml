@@ -20,7 +20,7 @@ dbee-driver = { workspace = true }
 tokio = { workspace = true }
 # column_decltype: a result column's declared type, which gives its class. hooks: the authorizer
 # that refuses ATTACH (and so VACUUM INTO) in an isolated run.
-rusqlite = { workspace = true, features = ["column_decltype", "hooks"] }
+rusqlite = { workspace = true, features = ["column_decltype", "functions", "hooks"] }
 log = { workspace = true }
 
 [dev-dependencies]

@@ -559,8 +559,8 @@ impl Session {
         &self.tool_dirs
     }
 
-    /// Sets [`Session::tool_dirs`]: `DBEE_TOOLS_PATH`'s folders, or the tests' stub folders (arch
-    /// §5.1); empty, the default, searches none. A setter rather than a `SessionOptions` field, so
+    /// Sets [`Session::tool_dirs`]: `DBEE_TOOLS_PATH`'s folders, or the tests' stub folders;
+    /// empty, the default, searches none. A setter rather than a `SessionOptions` field, so
     /// the struct literals in the window's tests and the app stay as they are.
     pub fn set_tool_dirs(&mut self, dirs: Vec<PathBuf>) {
         self.tool_dirs = dirs;

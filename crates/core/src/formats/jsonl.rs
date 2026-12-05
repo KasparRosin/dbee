@@ -1,4 +1,4 @@
-//! JSON Lines (flows §2.2): one JSON object per row, each on its own line ending in `\n`, by the
+//! JSON Lines: one JSON object per row, each on its own line ending in `\n`, by the
 //! value rules of [`super::json`]. No rows, no lines. UTF-8, no byte order mark.
 
 use super::Sink;

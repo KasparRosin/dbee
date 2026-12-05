@@ -1,4 +1,4 @@
-//! A connection of its own for a transfer or a query run (arch §4.1), opened as the browse
+//! A connection of its own for a transfer or a query run, opened as the browse
 //! connection was: the same driver, settings, password, SSH tunnel and isolated run's folders.
 //!
 //! It never has less TLS than the browse connection: the same settings that gave the browse
