@@ -910,14 +910,14 @@ fn sql_and_what_name_the_file_and_show_keep_owners() {
     assert_eq!(unstamped(&file_name(&mut ui)), "dbee.sql");
     ui.click("dialog-what-structure");
     ui.frame();
-    assert_eq!(unstamped(&file_name(&mut ui)), "dbee-structure.sql");
+    assert_eq!(unstamped(&file_name(&mut ui)), "dbee.sql");
     ui.click("dialog-what-data");
     ui.frame();
-    assert_eq!(unstamped(&file_name(&mut ui)), "dbee-data.sql");
+    assert_eq!(unstamped(&file_name(&mut ui)), "dbee.sql");
     ui.click("dialog-format-archive");
     ui.frame();
     assert!(ui.tag("dialog-keep-owners").is_none());
-    assert_eq!(unstamped(&file_name(&mut ui)), "dbee-data.dump");
+    assert_eq!(unstamped(&file_name(&mut ui)), "dbee.dump");
 }
 
 #[test]
@@ -938,11 +938,11 @@ fn tables_open_with_none_ticked_and_name_the_file() {
     assert!(first.contains('.'), "schema.table: {first}");
     ui.click(&format!("dialog-tables-row-{first}"));
     ui.frame();
-    assert_eq!(unstamped(&file_name(&mut ui)), format!("{first}.dump"), "one table: its name");
+    assert_eq!(unstamped(&file_name(&mut ui)), "dbee.dump", "the engine's name, whatever is ticked");
     let second = drawn_tables(&mut ui).get(1).cloned().unwrap_or_default();
     ui.click(&format!("dialog-tables-row-{second}"));
     ui.frame();
-    assert_eq!(unstamped(&file_name(&mut ui)), "dbee-2-tables.dump");
+    assert_eq!(unstamped(&file_name(&mut ui)), "dbee.dump");
     assert!(enabled(&mut ui, "dialog-ok"));
 }
 

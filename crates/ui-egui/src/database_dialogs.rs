@@ -4,9 +4,8 @@
 //! Title `Export database`; a text line naming the connection and the database with its table
 //! count; WHAT (STRUCTURE AND DATA, STRUCTURE, DATA); SCOPE (WHOLE DATABASE, TABLES) with, on
 //! PostgreSQL, FORMAT (ARCHIVE, SQL) beside it; on PostgreSQL with SQL, "Keep owners and grants";
-//! with TABLES the check list, none ticked at first; FILE with CHOOSE, named for what is chosen
-//! (`shop-<stamp>.dump`, `shop-structure-<stamp>.sql`, `public.orders-<stamp>.dump`,
-//! `shop-3-tables-<stamp>.sql`) until a name is typed; then the tool line, read from the
+//! with TABLES the check list, none ticked at first; FILE with CHOOSE, the engine's name for the
+//! file (`shop-2026-12-05-1432.dump`, `.sql` for SQL) until a name is typed; then the tool line, read from the
 //! connection's `ToolState` (`database.findTools` runs each time the dialog opens): `Runs
 //! pg_dump 18.7 (/usr/lib/postgresql/18/bin).`, and `The file will need PostgreSQL tools 17 or
 //! newer to read it.` when the dialog data says `needsTool17`. SQLite has no tool and no FORMAT.
@@ -49,7 +48,7 @@ use crate::components::input::{Input, label};
 use crate::components::segmented::Segmented;
 use crate::components::tooltip::Hint;
 use crate::connections::tilde;
-use crate::export_dialog::{FileField, REPLACES, SHORT_WINDOW, TICK_ONE, default_folder, note_line, qualified, stamp};
+use crate::export_dialog::{FileField, REPLACES, SHORT_WINDOW, TICK_ONE, default_folder, note_line};
 use crate::picker::{self, Ask, Wanted};
 use crate::theme::size::{BUTTON_GAP, CHECK_LIST_ROWS, CHECK_LIST_SHORT_ROWS, DIALOG_BODY_GAP, FIELD_GAP};
 use crate::theme::{self, Text, Words};
@@ -114,8 +113,8 @@ pub(crate) struct DatabaseForm {
     /// FILE; `typed`: a name was typed or picked, so the dialog no longer names the file.
     file: FileField,
     folder: PathBuf,
-    /// The stamp the file name keeps while the dialog is open.
-    stamp: String,
+    /// The engine's name for the file (`shop-2026-12-05-1432.dump`), without its extension.
+    suggested: String,
     /// The `database.findTools` job the dialog started.
     pub(crate) looking: Option<JobId>,
     /// The dialog has started its search for the tool.
@@ -170,13 +169,16 @@ impl DatabaseForm {
             needs_17: data["needsTool17"] == true,
             file: FileField::default().within(allowed),
             folder: data["folder"].as_str().map(PathBuf::from).or_else(default_folder).unwrap_or_default(),
-            stamp: stamp(),
+            suggested: String::new(),
             looking: None,
             searched: false,
             told: None,
             server: server.to_owned(),
             opening: 0,
         };
+        let named = data["suggested"].as_str().filter(|n| !n.is_empty() && !n.contains(['/', '\\'])).map(str::to_owned);
+        let named = named.unwrap_or_else(|| file_part(&form.database));
+        form.suggested = named.strip_suffix(".dump").or_else(|| named.strip_suffix(".sql")).unwrap_or(&named).to_owned();
         form.name_file();
         form
     }
@@ -204,25 +206,13 @@ impl DatabaseForm {
         self.tables.iter().zip(&self.ticked).filter(|(_, t)| **t).map(|(n, _)| n).collect()
     }
 
-    /// The file's name for what is chosen, in the folder, unless one was typed.
+    /// FILE: the engine's name in the folder, its extension the format's, unless a name was typed.
     fn name_file(&mut self) {
         if self.file.typed {
             return;
         }
         let ext = if self.postgres() && self.archive { "dump" } else { "sql" };
-        let base = file_part(&self.database);
-        let picked = self.picked();
-        let mut stem = match (self.whole, picked.as_slice()) {
-            (false, [(schema, table)]) => file_part(&qualified(schema, table)),
-            (false, many) if many.len() > 1 => format!("{base}-{}-tables", many.len()),
-            _ => base,
-        };
-        match self.what {
-            "structure" => stem.push_str("-structure"),
-            "data" => stem.push_str("-data"),
-            _ => {}
-        }
-        self.file.text = tilde(&self.folder.join(format!("{stem}-{}.{ext}", self.stamp)).display().to_string());
+        self.file.text = tilde(&self.folder.join(format!("{}.{ext}", self.suggested)).display().to_string());
         self.file.forget();
     }
 
@@ -745,40 +735,40 @@ mod tests {
     }
 
     fn name(form: &DatabaseForm) -> String {
-        form.file.text.strip_prefix("/tmp/x/").unwrap_or_default().replace(&format!("-{}", form.stamp), "")
+        form.file.text.strip_prefix("/tmp/x/").unwrap_or_default().to_owned()
     }
 
-    /// The file's name follows WHAT, SCOPE and FORMAT, never `.gz`.
+    /// FILE is the engine's suggested name in the folder, `.sql` for the SQL format; nothing the
+    /// dialog chooses renames it, and a typed name stays.
     #[test]
-    fn the_file_is_named_for_what_is_chosen() {
-        let mut form = DatabaseForm::new(&data(), Some(DbKind::Postgres), ("Shop live", "PostgreSQL 18.7"), "", None);
-        assert_eq!(name(&form), "shop.dump");
+    fn the_file_is_the_engines_suggested_name() {
+        let mut d = data();
+        d["suggested"] = json!("shop-2026-12-05-1432.dump");
+        let mut form = DatabaseForm::new(&d, Some(DbKind::Postgres), ("Shop live", "PostgreSQL 18.7"), "", None);
+        assert_eq!(name(&form), "shop-2026-12-05-1432.dump");
         form.archive = false;
-        form.name_file();
-        assert_eq!(name(&form), "shop.sql");
         form.what = "structure";
-        form.name_file();
-        assert_eq!(name(&form), "shop-structure.sql");
-        form.what = "both";
         form.whole = false;
         form.ticked = vec![true, false, false];
         form.name_file();
-        assert_eq!(name(&form), "public.orders.sql");
-        form.ticked = vec![true, true, true];
+        assert_eq!(name(&form), "shop-2026-12-05-1432.sql", "SQL: the extension only");
+        form.archive = true;
         form.name_file();
-        assert_eq!(name(&form), "shop-3-tables.sql");
+        assert_eq!(name(&form), "shop-2026-12-05-1432.dump");
+        form.file.typed = true;
+        form.archive = false;
+        form.name_file();
+        assert_eq!(name(&form), "shop-2026-12-05-1432.dump", "a typed name stays");
         let sqlite = DatabaseForm::new(
-            &json!({ "connection": 1, "database": null, "folder": "/tmp/x" }),
+            &json!({ "connection": 1, "database": null, "folder": "/tmp/x", "suggested": "shop-2026-12-05-1432.sql" }),
             Some(DbKind::Sqlite),
             ("shop.sqlite", ""),
             "shop",
             None,
         );
-        assert_eq!(name(&sqlite), "shop.sql", "SQLite: SQL, the file's own stem");
-        form.file.typed = true;
-        form.what = "data";
-        form.name_file();
-        assert_eq!(name(&form), "shop-3-tables.sql", "a typed name stays");
+        assert_eq!(name(&sqlite), "shop-2026-12-05-1432.sql", "SQLite: SQL");
+        let unnamed = DatabaseForm::new(&data(), Some(DbKind::Postgres), ("Shop live", ""), "", None);
+        assert_eq!(name(&unnamed), "shop.dump", "no suggested name: the database's");
     }
 
     #[test]
