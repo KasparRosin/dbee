@@ -193,6 +193,23 @@ fn pg_export_picks_the_servers_major_else_the_lowest_above() {
     assert_eq!(choose(&[other], &export(14, 25)).misfits[0], Some(Misfit::WrongFamily { is: ToolFamily::Mysql, needed: ToolFamily::Postgres }));
 }
 
+/// Of two sets of the chosen major, the newer minor: a 14.3 found first never wins over a 14.25.
+#[test]
+fn pg_export_takes_the_newest_minor_of_its_major() {
+    let root = scratch("pgminor");
+    pg_set(&root.join("usr/lib/postgresql/14/bin"), "14.3", None);
+    pg_set(&root.join("usr/pgsql-14/bin"), "14.25", None);
+    pg_set(&root.join("usr/pgsql-16/bin"), "16.9", None);
+    let found = search(&env(&root), ToolFamily::Postgres).found;
+    assert_eq!(found.len(), 3, "{found:?}");
+    assert_eq!(found[0].folder, root.join("usr/lib/postgresql/14/bin"), "the 14.3 is found first");
+    let export = Need::Export { family: ToolFamily::Postgres, server: v(14, 1) };
+    assert_eq!(chosen_folder(&found, &export), Some(root.join("usr/pgsql-14/bin")));
+    // Equal versions: the first found.
+    let twice = [found[1].clone(), found[1].clone()];
+    assert_eq!(choose(&twice, &export).chosen, Some(0));
+}
+
 #[test]
 fn needs_tool17_from_17_on() {
     let root = scratch("tool17");
