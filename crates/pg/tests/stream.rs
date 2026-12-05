@@ -464,12 +464,22 @@ async fn pg_stream_inside_an_open_transaction() {
 
 /// A `WITH` whose main statement writes, or that holds a writing statement, is never streamed,
 /// and nothing is written; a row lock is refused by the stream's read-only transaction.
+/// Drops table `.1` on server `.0` when the test ends, also when it fails.
+struct Dropped<'a>(&'a Server, String);
+
+impl Drop for Dropped<'_> {
+    fn drop(&mut self) {
+        let _ = dbee_testkit::sql(self.0, &format!("DROP TABLE IF EXISTS {}", self.1));
+    }
+}
+
 #[tokio::test]
 async fn pg_stream_refuses_a_writing_with() {
     let db = require_testdb!();
     for s in postgres(db) {
         let c = open(s, db).await;
         let table = format!("scratch.{}", unique("stream_w"));
+        let _drop = Dropped(s, table.clone());
         ok(&c, &format!("DROP TABLE IF EXISTS {table}; CREATE TABLE {table} (n int); INSERT INTO {table} VALUES (1), (2), (3)")).await;
         for sql in [
             format!("WITH gone AS (DELETE FROM {table} RETURNING n) SELECT n FROM gone"),

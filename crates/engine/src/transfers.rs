@@ -200,16 +200,23 @@ pub enum WarningCode {
     ForeignKeyDamagedBefore,
     /// A view already failed before the replace; it was left as it was.
     ViewBrokenBefore,
+    /// A query re-run: a setting of the tab's session the fresh connection refused.
+    SettingNotCopied,
+    /// A query re-run: the tab's session settings could not all be read (MySQL without
+    /// `performance_schema`), so only a fixed list was copied.
+    SessionSettingsUnknown,
 }
 
 impl WarningCode {
-    pub const ALL: [WarningCode; 6] = [
+    pub const ALL: [WarningCode; 8] = [
         WarningCode::SequenceNotAdvanced,
         WarningCode::ContentlessFullText,
         WarningCode::SettingDropped,
         WarningCode::RoutineGrantsNotKept,
         WarningCode::ForeignKeyDamagedBefore,
         WarningCode::ViewBrokenBefore,
+        WarningCode::SettingNotCopied,
+        WarningCode::SessionSettingsUnknown,
     ];
 
     /// The code as serialized (`sequenceNotAdvanced`, …).
@@ -221,6 +228,8 @@ impl WarningCode {
             WarningCode::RoutineGrantsNotKept => "routineGrantsNotKept",
             WarningCode::ForeignKeyDamagedBefore => "foreignKeyDamagedBefore",
             WarningCode::ViewBrokenBefore => "viewBrokenBefore",
+            WarningCode::SettingNotCopied => "settingNotCopied",
+            WarningCode::SessionSettingsUnknown => "sessionSettingsUnknown",
         }
     }
 

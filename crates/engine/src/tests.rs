@@ -1506,8 +1506,17 @@ fn words_warnings_and_step_shapes() {
     let codes: Vec<Json> = WarningCode::ALL.iter().map(|c| serde_json::to_value(c).unwrap()).collect();
     assert_eq!(
         codes,
-        ["sequenceNotAdvanced", "contentlessFullText", "settingDropped", "routineGrantsNotKept", "foreignKeyDamagedBefore", "viewBrokenBefore"]
-            .map(|c| json!(c))
+        [
+            "sequenceNotAdvanced",
+            "contentlessFullText",
+            "settingDropped",
+            "routineGrantsNotKept",
+            "foreignKeyDamagedBefore",
+            "viewBrokenBefore",
+            "settingNotCopied",
+            "sessionSettingsUnknown"
+        ]
+        .map(|c| json!(c))
     );
     for c in WarningCode::ALL {
         assert_eq!(WarningCode::parse(c.id()), Some(c));

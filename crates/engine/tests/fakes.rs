@@ -795,3 +795,16 @@ fn armed_fake_keeps_the_real_refusals() {
     s.wait(job, T).unwrap();
     assert!(home.join("d.dump").exists());
 }
+
+/// An armed fake's timings take whole milliseconds up to its limit: a negative or a huge `ms` is
+/// refused as `badParams`, not taken silently.
+#[cfg(feature = "fakes")]
+#[test]
+fn a_fake_refuses_an_out_of_range_ms() {
+    dbee_testkit::require_testdb!();
+    let mut s = sqlite(json!({}));
+    for ms in [json!(-1), json!(1_000_000_000_000_u64), json!(1.5)] {
+        let e = s.execute("test.fakeTransfer", json!({ "ms": ms })).unwrap_err();
+        assert_eq!(e.code(), "badParams", "{ms}: {e}");
+    }
+}

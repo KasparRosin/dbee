@@ -37,7 +37,7 @@ use super::query::NO_RESULT;
 use super::table::NO_TABLE_TAB;
 use super::{CommandSpec, NO_QUERY_TAB, bad, connected, dialog_param, disabled, needed_connection, needed_path, needs_db, p};
 use crate::jobs::{Stop, stoppable};
-use crate::transfers::{Started, TransferFrom, TransferKind, Words, cancelled, db_failed, file_failed};
+use crate::transfers::{Started, TransferFrom, TransferKind, Warning, WarningCode, Words, cancelled, db_failed, file_failed};
 use crate::{EngineError, Json, Need, Outcome, Session, Tab, TabId, UiRequest, Which};
 
 pub(crate) const SPECS: &[CommandSpec] = &[
@@ -143,6 +143,12 @@ fn table_target(s: &Session, params: &Json) -> Result<(TableRef, Option<TabId>),
 fn table_export(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
     let id = needed_connection(s, params)?;
     let (table, tab) = table_target(s, params)?;
+    // The rows of a tab are its own connection's.
+    if let Some(Tab::Table(t)) = tab.and_then(|t| s.state.tab(t))
+        && t.connection != id
+    {
+        return Err(bad("`connection` names another connection than the table tab's; give `schema` and `table` to export from it"));
+    }
     if dialog_param(params)? {
         let catalog = super::table::catalog(s, Which::Id(id))?;
         super::table::lookup(&catalog, &table)?;
@@ -1252,9 +1258,11 @@ async fn export_rerun(
     };
     let mut warnings = Vec::new();
     if unknown {
-        warnings.push(
-            json!({ "code": "sessionSettingsUnknown", "message": "Some of the tab's settings could not be read; the query ran again without them." }),
-        );
+        warnings.push(Warning {
+            code: WarningCode::SessionSettingsUnknown,
+            object: None,
+            message: "Some of the tab's settings could not be read; the query ran again without them.".into(),
+        });
     }
     let set = |name: String, value: String| {
         let conn = Arc::clone(&conn);
@@ -1270,9 +1278,11 @@ async fn export_rerun(
             Ok(()) => {}
             Err(e) if name.starts_with('@') => return Err(db_failed(&e)),
             Err(DbError::Cancelled) => return Err(cancelled()),
-            Err(e) => {
-                warnings.push(json!({ "code": "settingNotCopied", "object": name, "message": format!("The setting {name} was not copied: {e}") }))
-            }
+            Err(e) => warnings.push(Warning {
+                code: WarningCode::SettingNotCopied,
+                message: format!("The setting {name} was not copied: {e}"),
+                object: Some(name),
+            }),
         }
     }
     if let Some(database) = &job.database
@@ -1383,6 +1393,27 @@ mod tests {
         assert_eq!(e.unwrap_err(), EngineError::Disabled { id: "table.export".into(), why: why.into() });
         let e = s.execute("schema.exportTables", json!({ "connection": busy.0, "schema": "shop", "tables": ["orders"], "folder": folder }));
         assert_eq!(e.unwrap_err(), EngineError::Disabled { id: "schema.exportTables".into(), why: why.into() });
+        assert!(!folder.exists());
+    }
+
+    /// A table tab's rows are its own connection's: `table.export` from the tab, naming another
+    /// connection, is refused before anything is written.
+    #[test]
+    fn table_export_from_a_tab_refuses_another_connection() {
+        let (mut s, other, active) = two_connections();
+        let tab = s.state.take_tab_id();
+        let t = crate::state::TableTab::new(
+            tab,
+            active,
+            TableRef { schema: "shop".into(), name: "orders".into() },
+            vec![],
+            crate::state::PageView::default(),
+        );
+        s.state.tabs.push(Tab::Table(t));
+        s.state.active = Some(tab);
+        let folder = std::env::temp_dir().join(format!("dbee-other-{}", std::process::id()));
+        let e = s.execute("table.export", json!({ "connection": other.0, "path": folder.join("a.csv") })).unwrap_err();
+        assert_eq!(e.code(), "badParams", "{e}");
         assert!(!folder.exists());
     }
 
