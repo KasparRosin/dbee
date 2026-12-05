@@ -1,0 +1,697 @@
+//! What a dump file is, read without running any of it: its kind, the tool and server that made
+//! it, whether it is complete, and what its statements do as a whole.
+//!
+//! A plain file is read once to its end (through gzip when its first bytes are gzip's): its first
+//! [`HEAD`] bytes give the maker's header, its last bytes the maker's trailer, and every statement
+//! between goes through the splitter for the facts (drops, owners, data only). A PostgreSQL
+//! custom-format archive is read from its header and its table of contents, which lie at its
+//! start; no tool runs.
+
+use std::fs::File;
+use std::io::{BufReader, ErrorKind, Read};
+use std::path::Path;
+
+use dbee_sql::Dialect;
+use dbee_sql::dumpfilter::postgres::Facts;
+use dbee_sql::dumpfilter::trailer::{self, Maker};
+use dbee_sql::splitter::{Piece, Splitter, Statement};
+
+use crate::exec::is_gzip;
+use crate::tools::ArchiveFormat;
+
+/// The bytes of a plain file's start its header is read from.
+pub const HEAD: usize = 64 << 10;
+/// The most tables an archive's facts list; the counts go on past it.
+pub const TABLES_KEPT: usize = 10_000;
+/// The most table-of-contents entries read from an archive.
+pub const TOC_MAX: u64 = 4_000_000;
+/// The longest name or word kept from an archive's entry; longer ones are skipped.
+const KEPT_TEXT: usize = 4096;
+/// The longest string an archive's entry may hold (a function's body); a longer one ends the read.
+const STRING_MAX: u64 = 1 << 30;
+/// The PostgreSQL limit on a database name, in bytes.
+pub const PG_NAME_BYTES: usize = 63;
+
+/// What a dump file holds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Kind {
+    PgArchive,
+    PgSql,
+    MysqlSql,
+    MariadbSql,
+    SqliteSql,
+    /// SQL that no known tool's header names.
+    #[default]
+    Sql,
+}
+
+/// Counts of what an archive makes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Counts {
+    pub tables: u64,
+    pub views: u64,
+    pub routines: u64,
+    pub triggers: u64,
+}
+
+/// What [`inspect`] read.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Inspected {
+    pub kind: Kind,
+    /// Gzip, by its first bytes.
+    pub compressed: bool,
+    /// `PostgreSQL`, `MySQL`, `MariaDB` or `SQLite`; `None` for unknown SQL.
+    pub engine: Option<&'static str>,
+    /// The source server's version, as the header says it.
+    pub server_version: Option<String>,
+    /// The source database, when the file names it.
+    pub database: Option<String>,
+    /// The tool that made it (`pg_dump`, `mysqldump`, `mariadb-dump`, `sqlite3`, `dbee`) and its
+    /// version.
+    pub tool: Option<(String, Option<String>)>,
+    /// When it was made, `YYYY-MM-DD HH:MM:SS`, when the file says.
+    pub made: Option<String>,
+    /// An archive's format version.
+    pub archive_format: Option<ArchiveFormat>,
+    /// Whether the maker's trailer is there; `None` for a file without a known trailer.
+    pub complete: Option<bool>,
+    pub has_drops: bool,
+    pub has_owners: bool,
+    pub data_only: bool,
+    /// An archive's tables, `(schema, name)`, at most [`TABLES_KEPT`].
+    pub tables: Option<Vec<(String, String)>>,
+    pub counts: Option<Counts>,
+}
+
+impl Inspected {
+    /// The trailer that marks this file complete, for the executor.
+    pub fn maker(&self) -> Option<Maker> {
+        match self.kind {
+            Kind::PgSql => Some(Maker::PgDump),
+            Kind::MysqlSql | Kind::MariadbSql => Some(Maker::MysqlDump),
+            Kind::SqliteSql if self.tool.as_ref().is_some_and(|(t, _)| t == "dbee") => Some(Maker::DbeeSqlite),
+            Kind::SqliteSql => Some(Maker::Sqlite3Shell),
+            Kind::PgArchive | Kind::Sql => None,
+        }
+    }
+
+    /// The source server's major version, when its version is known.
+    pub fn server_major(&self) -> Option<u32> {
+        let v = self.server_version.as_deref()?;
+        v.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()
+    }
+}
+
+/// Reads the file at `path`. An error is the file's own (it cannot be opened or read).
+pub fn inspect(path: &Path) -> Result<Inspected, String> {
+    let f = File::open(path).map_err(|e| e.to_string())?;
+    inspect_reader(BufReader::new(f))
+}
+
+/// Reads a file's bytes from `r`, as [`inspect`] does.
+pub fn inspect_reader(mut r: impl Read) -> Result<Inspected, String> {
+    let mut magic = [0u8; 2];
+    let n = read_full(&mut r, &mut magic).map_err(|e| e.to_string())?;
+    let magic = magic.get(..n).unwrap_or(&[]).to_vec();
+    let start = std::io::Cursor::new(magic.clone()).chain(r);
+    if is_gzip(&magic) {
+        let mut facts = read_plain_or_archive(flate2::read::MultiGzDecoder::new(start))?;
+        facts.compressed = true;
+        Ok(facts)
+    } else {
+        read_plain_or_archive(start)
+    }
+}
+
+fn read_plain_or_archive(mut r: impl Read) -> Result<Inspected, String> {
+    let mut head = vec![0u8; HEAD];
+    let mut cut = false;
+    // A gzip stream that ends early: what came before it is all there is.
+    let mut n = 0;
+    while n < head.len() {
+        match r.read(head.get_mut(n..).unwrap_or(&mut [])) {
+            Ok(0) => break,
+            Ok(k) => n = n.saturating_add(k),
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(_) => {
+                cut = true;
+                break;
+            }
+        }
+    }
+    head.truncate(n);
+    if head.starts_with(b"PGDMP") {
+        return Ok(archive(&mut std::io::Cursor::new(head).chain(r)));
+    }
+    let mut facts = header(&head);
+    let dialect = match facts.kind {
+        Kind::MysqlSql | Kind::MariadbSql => Dialect::MySql,
+        Kind::SqliteSql => Dialect::Sqlite,
+        Kind::PgSql | Kind::PgArchive | Kind::Sql => Dialect::Postgres,
+    };
+    let mut scan = Scan { split: Splitter::new(dialect), failed: false, pg: Facts::default(), drops: false, creates: false, data: false };
+    let mut tail: Vec<u8> = Vec::new();
+    let take = |bytes: &[u8], scan: &mut Scan, tail: &mut Vec<u8>| {
+        scan.push(bytes);
+        tail.extend_from_slice(bytes);
+        if tail.len() > trailer::TAIL.saturating_mul(2) {
+            tail.drain(..tail.len().saturating_sub(trailer::TAIL));
+        }
+    };
+    take(&head, &mut scan, &mut tail);
+    if !cut && n == HEAD {
+        let mut buf = vec![0u8; crate::exec::CHUNK];
+        loop {
+            match r.read(&mut buf) {
+                Ok(0) => break,
+                Ok(k) => take(buf.get(..k).unwrap_or(&[]), &mut scan, &mut tail),
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(_) => {
+                    cut = true;
+                    break;
+                }
+            }
+        }
+    }
+    scan.end();
+    if facts.kind == Kind::PgSql || facts.kind == Kind::Sql {
+        facts.has_drops = scan.pg.has_drops;
+        facts.has_owners = scan.pg.has_owners;
+        facts.data_only = scan.pg.data_only();
+    } else {
+        facts.has_drops = scan.drops;
+        facts.data_only = scan.data && !scan.creates;
+    }
+    if facts.kind == Kind::SqliteSql && trailer::complete(Maker::DbeeSqlite, &tail) {
+        facts.tool = Some(("dbee".into(), None));
+    }
+    if matches!(facts.kind, Kind::MysqlSql | Kind::MariadbSql) {
+        facts.made = mysql_made(&tail);
+    }
+    facts.complete = facts.maker().map(|m| !cut && trailer::complete(m, &tail));
+    Ok(facts)
+}
+
+/// The statements' facts, gathered as the file goes by.
+struct Scan {
+    split: Splitter,
+    failed: bool,
+    pg: Facts,
+    drops: bool,
+    creates: bool,
+    data: bool,
+}
+
+impl Scan {
+    fn push(&mut self, bytes: &[u8]) {
+        if self.failed {
+            return;
+        }
+        if self.split.push(bytes).is_err() {
+            self.failed = true;
+            return;
+        }
+        self.drain();
+    }
+
+    fn end(&mut self) {
+        if !self.failed {
+            self.split.finish();
+            self.drain();
+        }
+    }
+
+    fn drain(&mut self) {
+        loop {
+            match self.split.next_piece() {
+                Ok(Some(Piece::Statement(st))) => self.see(&st),
+                Ok(Some(_)) => {}
+                Ok(None) => return,
+                Err(_) => {
+                    self.failed = true;
+                    return;
+                }
+            }
+        }
+    }
+
+    fn see(&mut self, st: &Statement) {
+        self.pg.see(st);
+        match st.keywords.first().map(String::as_str) {
+            Some("DROP") => self.drops = true,
+            Some("CREATE") => self.creates = true,
+            Some("INSERT" | "REPLACE" | "COPY") => self.data = true,
+            _ => {}
+        }
+    }
+}
+
+/// The maker's header, from a plain file's first bytes.
+fn header(head: &[u8]) -> Inspected {
+    let text = String::from_utf8_lossy(head);
+    let mut facts = Inspected::default();
+    let mut first = true;
+    let mut sqlite_pragma = false;
+    for line in text.lines().take(200) {
+        let line = line.trim_end_matches('\r');
+        if first && !line.trim().is_empty() {
+            first = false;
+            sqlite_pragma = line == "PRAGMA foreign_keys=OFF;";
+        }
+        if line == "-- PostgreSQL database dump" {
+            facts.kind = Kind::PgSql;
+            facts.engine = Some("PostgreSQL");
+        } else if let Some(v) = line.strip_prefix("-- Dumped from database version ") {
+            facts.server_version = Some(first_word(v));
+        } else if let Some(v) = line.strip_prefix("-- Dumped by pg_dump version ") {
+            facts.tool = Some(("pg_dump".into(), Some(first_word(v))));
+        } else if let Some(rest) = line.strip_prefix("-- MySQL dump ") {
+            facts.kind = Kind::MysqlSql;
+            facts.engine = Some("MySQL");
+            facts.tool = Some(("mysqldump".into(), distrib(rest)));
+        } else if let Some(rest) = line.strip_prefix("-- MariaDB dump ") {
+            facts.kind = Kind::MariadbSql;
+            facts.engine = Some("MariaDB");
+            facts.tool = Some(("mariadb-dump".into(), distrib(rest)));
+        } else if line.starts_with("-- Host: ") {
+            if let Some((_, db)) = line.split_once("Database: ") {
+                let db = db.trim();
+                if !db.is_empty() {
+                    facts.database = Some(cut_chars(db, KEPT_TEXT));
+                }
+            }
+        } else if let Some(v) = line.strip_prefix("-- Server version") {
+            let v = v.trim();
+            if !v.is_empty() {
+                if v.contains("MariaDB") {
+                    facts.kind = Kind::MariadbSql;
+                    facts.engine = Some("MariaDB");
+                }
+                facts.server_version = Some(first_word(v));
+            }
+        } else if line == "BEGIN TRANSACTION;" && sqlite_pragma && facts.kind == Kind::Sql {
+            facts.kind = Kind::SqliteSql;
+            facts.engine = Some("SQLite");
+            facts.tool = Some(("sqlite3".into(), None));
+        }
+    }
+    facts
+}
+
+/// `10.13  Distrib 8.0.40, for Linux (x86_64)` → `8.0.40`; `10.19  Distrib 10.11.6-MariaDB, …` →
+/// `10.11.6-MariaDB`.
+fn distrib(rest: &str) -> Option<String> {
+    let (_, after) = rest.split_once("Distrib ")?;
+    Some(cut_chars(after.split(',').next()?.trim(), 64))
+}
+
+/// A version's first word: `18.1 (Debian 18.1-1.pgdg13+2)` → `18.1`.
+fn first_word(v: &str) -> String {
+    cut_chars(v.split_whitespace().next().unwrap_or(""), 64)
+}
+
+fn cut_chars(s: &str, max: usize) -> String {
+    s.chars().take(max).collect()
+}
+
+/// The date of MySQL's and MariaDB's last line, `-- Dump completed on 2026-12-05 21:00:00`.
+fn mysql_made(tail: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(tail);
+    let line = text.lines().rev().find(|l| l.starts_with("-- Dump completed on "))?;
+    let date = line.strip_prefix("-- Dump completed on ")?.trim();
+    let ok = date.len() == 19
+        && date.bytes().enumerate().all(|(i, b)| {
+            if matches!(i, 4 | 7) {
+                b == b'-'
+            } else if i == 10 {
+                b == b' '
+            } else if matches!(i, 13 | 16) {
+                b == b':'
+            } else {
+                b.is_ascii_digit()
+            }
+        });
+    ok.then(|| date.to_owned())
+}
+
+// ---- the archive ---------------------------------------------------------------------------------
+
+/// The custom-format archive's header and table of contents. What cannot be read stays unknown:
+/// a damaged or newer archive still says what it is.
+fn archive(r: &mut impl Read) -> Inspected {
+    let mut facts = Inspected { kind: Kind::PgArchive, engine: Some("PostgreSQL"), ..Inspected::default() };
+    let mut a = Archive { r, int_size: 4, off_size: 8, version: (0, 0) };
+    let _ = a.read(&mut facts);
+    facts
+}
+
+struct Archive<'r, R> {
+    r: &'r mut R,
+    int_size: u8,
+    off_size: u8,
+    version: (u8, u8),
+}
+
+/// `pg_backup` formats: 1 is custom, the one whose table of contents follows its header.
+const CUSTOM: u8 = 1;
+
+impl<R: Read> Archive<'_, R> {
+    fn byte(&mut self) -> Option<u8> {
+        let mut b = [0u8; 1];
+        read_full(self.r, &mut b).ok().filter(|n| *n == 1)?;
+        Some(b[0])
+    }
+
+    /// An int: a sign byte, then `int_size` bytes, least significant first.
+    fn int(&mut self) -> Option<i64> {
+        let sign = self.byte()?;
+        let mut v: u64 = 0;
+        for i in 0..self.int_size {
+            let b = u64::from(self.byte()?);
+            v |= b.checked_shl(u32::from(i).saturating_mul(8)).unwrap_or(0);
+        }
+        let v = i64::try_from(v).ok()?;
+        Some(if sign == 0 { v } else { -v })
+    }
+
+    /// A string: its length as an int (negative: none), then its bytes. Kept up to
+    /// [`KEPT_TEXT`] bytes; a longer one is read past and kept as empty.
+    fn string(&mut self) -> Option<Option<String>> {
+        let n = self.int()?;
+        let Ok(n) = u64::try_from(n) else { return Some(None) };
+        if n > STRING_MAX {
+            return None;
+        }
+        let len = usize::try_from(n).ok()?;
+        if len > KEPT_TEXT {
+            let skipped = std::io::copy(&mut Read::take(&mut *self.r, n), &mut std::io::sink()).ok()?;
+            return (skipped == n).then_some(Some(String::new()));
+        }
+        let mut buf = vec![0u8; len];
+        (read_full(self.r, &mut buf).ok()? == buf.len()).then_some(())?;
+        Some(Some(String::from_utf8_lossy(&buf).into_owned()))
+    }
+
+    fn at_least(&self, major: u8, minor: u8) -> bool {
+        self.version >= (major, minor)
+    }
+
+    fn read(&mut self, facts: &mut Inspected) -> Option<()> {
+        let mut magic = [0u8; 5];
+        read_full(self.r, &mut magic).ok()?;
+        let major = self.byte()?;
+        let minor = self.byte()?;
+        let _rev = self.byte()?;
+        self.version = (major, minor);
+        facts.archive_format = Some(ArchiveFormat { major, minor });
+        // Every format dbee reads (1.12 and newer) has these.
+        if !self.at_least(1, 12) {
+            return None;
+        }
+        self.int_size = self.byte()?;
+        self.off_size = self.byte()?;
+        if !(1..=8).contains(&self.int_size) || !(1..=16).contains(&self.off_size) {
+            return None;
+        }
+        let format = self.byte()?;
+        if self.at_least(1, 15) {
+            self.byte()?;
+        } else {
+            self.int()?;
+        }
+        let mut tm = [0i64; 7];
+        for t in &mut tm {
+            *t = self.int()?;
+        }
+        let [sec, min, hour, mday, mon, year, _dst] = tm;
+        let ok = (0..=60).contains(&sec)
+            && (0..60).contains(&min)
+            && (0..24).contains(&hour)
+            && (1..=31).contains(&mday)
+            && (0..12).contains(&mon)
+            && (0..=1100).contains(&year);
+        if ok {
+            facts.made = Some(format!("{:04}-{:02}-{:02} {hour:02}:{min:02}:{sec:02}", year.saturating_add(1900), mon.saturating_add(1), mday));
+        }
+        facts.database = self.string()?.filter(|d| !d.is_empty());
+        facts.server_version = self.string()?.map(|v| first_word(&v));
+        let tool = self.string()?.map(|v| first_word(&v));
+        facts.tool = Some(("pg_dump".into(), tool));
+        if format != CUSTOM || !self.at_least(1, 14) {
+            return None;
+        }
+        self.toc(facts)
+    }
+
+    fn toc(&mut self, facts: &mut Inspected) -> Option<()> {
+        let entries = u64::try_from(self.int()?).ok()?.min(TOC_MAX);
+        let mut counts = Counts::default();
+        let mut tables = Vec::new();
+        let (mut owners, mut data, mut defines) = (false, false, false);
+        for _ in 0..entries {
+            self.int()?; // dump id
+            self.int()?; // had dumper
+            self.string()?; // table oid
+            self.string()?; // oid
+            let tag = self.string()?.unwrap_or_default();
+            let desc = self.string()?.unwrap_or_default();
+            self.int()?; // section
+            self.string()?; // definition
+            self.string()?; // drop statement
+            self.string()?; // copy statement
+            let namespace = self.string()?.unwrap_or_default();
+            self.string()?; // tablespace
+            self.string()?; // table access method
+            if self.at_least(1, 16) {
+                self.int()?; // relkind
+            }
+            let owner = self.string()?.unwrap_or_default();
+            self.string()?; // with oids
+            // Dependencies, up to a string that is none.
+            let mut deps = 0u32;
+            while self.string()?.is_some() {
+                deps = deps.saturating_add(1);
+                if deps > 1_000_000 {
+                    return None;
+                }
+            }
+            // Where the entry's data lies: a flag byte and the offset.
+            for _ in 0..=self.off_size {
+                self.byte()?;
+            }
+            owners |= !owner.is_empty();
+            match desc.as_str() {
+                "TABLE" => {
+                    counts.tables = counts.tables.saturating_add(1);
+                    if tables.len() < TABLES_KEPT {
+                        tables.push((namespace, tag));
+                    }
+                }
+                "VIEW" | "MATERIALIZED VIEW" => counts.views = counts.views.saturating_add(1),
+                "FUNCTION" | "PROCEDURE" | "AGGREGATE" => counts.routines = counts.routines.saturating_add(1),
+                "TRIGGER" | "EVENT TRIGGER" => counts.triggers = counts.triggers.saturating_add(1),
+                "TABLE DATA" | "SEQUENCE SET" | "BLOBS" | "BLOB DATA" | "LARGE OBJECTS" => data = true,
+                _ => {}
+            }
+            if matches!(
+                desc.as_str(),
+                "TABLE" | "VIEW" | "MATERIALIZED VIEW" | "FUNCTION" | "PROCEDURE" | "SCHEMA" | "SEQUENCE" | "TYPE" | "INDEX" | "CONSTRAINT"
+            ) {
+                defines = true;
+            }
+        }
+        facts.has_owners = owners;
+        facts.data_only = data && !defines;
+        facts.tables = Some(tables);
+        facts.counts = Some(counts);
+        Some(())
+    }
+}
+
+fn read_full(r: &mut (impl Read + ?Sized), buf: &mut [u8]) -> std::io::Result<usize> {
+    let mut n = 0;
+    while n < buf.len() {
+        match r.read(buf.get_mut(n..).unwrap_or(&mut [])) {
+            Ok(0) => break,
+            Ok(k) => n = n.saturating_add(k),
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(n)
+}
+
+// ---- the name a new database gets --------------------------------------------------------------
+
+/// The name NEW DATABASE proposes: the file's database and the day it was made
+/// (`shop_2026_12_04`), else the file's name without its extensions, else `imported`; lower case,
+/// every character that is not a letter or a digit made `_`; cut to `max_bytes` on a character
+/// boundary; and when `taken` holds it, `_2`, `_3`, … appended (inside the limit).
+pub fn suggested_name(database: Option<&str>, made: Option<&str>, file_stem: Option<&str>, taken: &[String], max_bytes: usize) -> String {
+    let day = made.and_then(|m| m.get(..10)).filter(|d| d.bytes().all(|b| b.is_ascii_digit() || b == b'-'));
+    let raw = match (database.filter(|d| !d.is_empty()), day) {
+        (Some(db), Some(day)) => format!("{db}_{day}"),
+        (Some(db), None) => db.to_owned(),
+        (None, _) => file_stem.map(stem).filter(|s| !s.is_empty()).unwrap_or_else(|| "imported".into()),
+    };
+    let mut base = String::new();
+    for c in raw.chars() {
+        if c.is_alphanumeric() {
+            base.extend(c.to_lowercase());
+        } else {
+            base.push('_');
+        }
+    }
+    let fit = |s: &str, room: usize| -> String {
+        let mut out = String::new();
+        for c in s.chars() {
+            if out.len().saturating_add(c.len_utf8()) > room {
+                break;
+            }
+            out.push(c);
+        }
+        out
+    };
+    let first = fit(&base, max_bytes);
+    if !taken.contains(&first) {
+        return first;
+    }
+    for n in 2u32..=100_000 {
+        let suffix = format!("_{n}");
+        let name = format!("{}{suffix}", fit(&base, max_bytes.saturating_sub(suffix.len())));
+        if !taken.contains(&name) {
+            return name;
+        }
+    }
+    first
+}
+
+/// A file name without its dump extensions: `shop.sql.gz` → `shop`.
+fn stem(name: &str) -> String {
+    let mut s = name;
+    for ext in [".gz", ".sql", ".dump", ".backup", ".pgdump"] {
+        if let Some(rest) = s.strip_suffix(ext) {
+            s = rest;
+        }
+    }
+    s.to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+
+    use proptest::prelude::*;
+
+    use super::*;
+
+    const PG_HEAD: &str = "--\n-- PostgreSQL database dump\n--\n\n-- Dumped from database version 18.1 (Debian 18.1-1.pgdg13+2)\n-- Dumped by pg_dump version 18.1\n\nSET statement_timeout = 0;\n";
+    const PG_END: &str = "\n--\n-- PostgreSQL database dump complete\n--\n\n";
+
+    fn read(bytes: &[u8]) -> Inspected {
+        inspect_reader(bytes).unwrap()
+    }
+
+    fn gzip(bytes: &[u8]) -> Vec<u8> {
+        let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        e.write_all(bytes).unwrap();
+        e.finish().unwrap()
+    }
+
+    #[test]
+    fn complete_has_drops_owners_data_only() {
+        let whole = format!(
+            "{PG_HEAD}DROP TABLE public.t;\nCREATE TABLE public.t (a int);\nALTER TABLE public.t OWNER TO app;\nCOPY public.t (a) FROM stdin;\n1\n\\.\n{PG_END}"
+        );
+        let f = read(whole.as_bytes());
+        assert_eq!(f.kind, Kind::PgSql);
+        assert_eq!(f.engine, Some("PostgreSQL"));
+        assert_eq!(f.server_version.as_deref(), Some("18.1"));
+        assert_eq!(f.tool, Some(("pg_dump".into(), Some("18.1".into()))));
+        assert_eq!(f.complete, Some(true));
+        assert!(f.has_drops && f.has_owners && !f.data_only, "{f:?}");
+        assert!(!f.compressed);
+
+        let data = format!("{PG_HEAD}COPY public.t (a) FROM stdin;\n1\n\\.\nSELECT pg_catalog.setval('public.t_a_seq', 3, true);\n{PG_END}");
+        let f = read(data.as_bytes());
+        assert!(f.data_only && !f.has_drops && !f.has_owners, "{f:?}");
+
+        let cut = &whole[..whole.find("-- PostgreSQL database dump complete").unwrap()];
+        assert_eq!(read(cut.as_bytes()).complete, Some(false));
+
+        let z = read(&gzip(whole.as_bytes()));
+        assert!(z.compressed && z.complete == Some(true) && z.has_drops, "{z:?}");
+        // A gzip stream cut short: the file is not whole.
+        let g = gzip(whole.as_bytes());
+        assert_eq!(read(&g[..g.len() - 12]).complete, Some(false));
+    }
+
+    #[test]
+    fn mysql_mariadb_sqlite_and_unknown_headers() {
+        let my = "-- MySQL dump 10.13  Distrib 8.0.40, for Linux (x86_64)\n--\n-- Host: 127.0.0.1    Database: shop\n-- ------------------------------------------------------\n-- Server version\t8.0.40\n\nDROP TABLE IF EXISTS `t`;\nCREATE TABLE `t` (a int);\nINSERT INTO `t` VALUES (1);\n\n-- Dump completed on 2026-12-04 21:00:07\n";
+        let f = read(my.as_bytes());
+        assert_eq!((f.kind, f.engine), (Kind::MysqlSql, Some("MySQL")));
+        assert_eq!(f.database.as_deref(), Some("shop"));
+        assert_eq!(f.server_version.as_deref(), Some("8.0.40"));
+        assert_eq!(f.tool, Some(("mysqldump".into(), Some("8.0.40".into()))));
+        assert_eq!(f.made.as_deref(), Some("2026-12-04 21:00:07"));
+        assert_eq!(f.complete, Some(true));
+        assert!(f.has_drops && !f.data_only);
+
+        let maria = my
+            .replace("-- MySQL dump 10.13  Distrib 8.0.40,", "-- MariaDB dump 10.19  Distrib 11.4.4-MariaDB,")
+            .replace("8.0.40\n", "11.4.4-MariaDB-ubu2404\n");
+        let f = read(maria.as_bytes());
+        assert_eq!((f.kind, f.engine), (Kind::MariadbSql, Some("MariaDB")));
+        assert_eq!(f.tool, Some(("mariadb-dump".into(), Some("11.4.4-MariaDB".into()))));
+        // MySQL's tool against a MariaDB server: the server names the engine.
+        let mixed = my.replace("8.0.40\n", "11.4.4-MariaDB\n");
+        assert_eq!(read(mixed.as_bytes()).kind, Kind::MariadbSql);
+
+        let shell = "PRAGMA foreign_keys=OFF;\nBEGIN TRANSACTION;\nCREATE TABLE t(a);\nINSERT INTO t VALUES(1);\nCOMMIT;\n";
+        let f = read(shell.as_bytes());
+        assert_eq!((f.kind, f.tool.clone()), (Kind::SqliteSql, Some(("sqlite3".into(), None))));
+        assert_eq!(f.complete, Some(true));
+        assert_eq!(f.maker(), Some(Maker::Sqlite3Shell));
+        let own = format!("{shell}-- dbee SQLite dump complete\n");
+        let f = read(own.as_bytes());
+        assert_eq!((f.kind, f.tool.clone(), f.complete), (Kind::SqliteSql, Some(("dbee".into(), None)), Some(true)));
+        assert_eq!(read(&shell.as_bytes()[..shell.len() - 8]).complete, Some(false));
+
+        let f = read(b"CREATE TABLE t (a int);\n");
+        assert_eq!((f.kind, f.engine, f.complete), (Kind::Sql, None, None));
+        assert_eq!(read(b"").kind, Kind::Sql);
+    }
+
+    #[test]
+    fn suggested_name_rules() {
+        let none: [String; 0] = [];
+        assert_eq!(suggested_name(Some("Shop-DB"), Some("2026-12-04 21:00:07"), None, &none, 63), "shop_db_2026_12_04");
+        assert_eq!(suggested_name(Some("shop"), None, Some("x.sql"), &none, 63), "shop");
+        assert_eq!(suggested_name(None, None, Some("Nightly Backup.sql.gz"), &none, 63), "nightly_backup");
+        assert_eq!(suggested_name(None, None, None, &none, 63), "imported");
+        let taken = ["shop_2026_12_04".to_owned(), "shop_2026_12_04_2".to_owned()];
+        assert_eq!(suggested_name(Some("shop"), Some("2026-12-04 00:00:00"), None, &taken, 63), "shop_2026_12_04_3");
+        // Cut to the limit on a character boundary, the suffix inside it.
+        let long = "é".repeat(40);
+        let name = suggested_name(Some(&long), None, None, &none, 63);
+        assert_eq!(name, "é".repeat(31));
+        assert!(name.len() <= 63);
+        let name = suggested_name(Some(&long), None, None, std::slice::from_ref(&name), 63);
+        assert_eq!(name, format!("{}_2", "é".repeat(30)));
+        assert!(name.len() <= 63);
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(300))]
+        /// Any bytes at a file's start and end: the read ends, nothing panics.
+        #[test]
+        fn hostile_head_and_tail_never_panic(head in proptest::collection::vec(any::<u8>(), 0..600), tail in proptest::collection::vec(any::<u8>(), 0..300), archive in any::<bool>(), gz in any::<bool>()) {
+            let mut bytes = if archive { b"PGDMP\x01\x10\x00\x04\x08\x01".to_vec() } else { PG_HEAD.as_bytes().to_vec() };
+            bytes.extend_from_slice(&head);
+            bytes.extend_from_slice(&tail);
+            let bytes = if gz { gzip(&bytes) } else { bytes };
+            let _ = inspect_reader(bytes.as_slice());
+        }
+    }
+}
