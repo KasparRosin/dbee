@@ -737,7 +737,11 @@ impl Menu {
         let row = MenuRow::Table(table.clone());
         let cancel = self.cancel_on(&row);
         let state = &self.state;
-        let view = matches!(info.kind, RelKind::View | RelKind::MaterializedView).then(|| format!("{} is a view.", table.name));
+        let view = match info.kind {
+            RelKind::View => Some(format!("{} is a view.", table.name)),
+            RelKind::MaterializedView => Some(format!("{} is a materialized view.", table.name)),
+            _ => None,
+        };
         let mut chosen = None;
         let shown = egui::Popup::context_menu(r).style(menu::style(&r.ctx)).show(|ui| {
             let mut add = |ui: &mut egui::Ui, item: MenuItem<'_>| {
