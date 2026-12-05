@@ -64,26 +64,13 @@ async fn refuses(addr: SocketAddr) {
     }
 }
 
-/// `psql` on PATH; without it the test skips, or fails under `DBEE_REQUIRE_ORACLES=1`.
-/// (`require_tool!` of M4.25 replaces this.)
-fn have_psql() -> bool {
-    let found = std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join("psql").is_file()));
-    if !found {
-        assert!(!dbee_testkit::oracles_required(), "DBEE_REQUIRE_ORACLES=1 and psql is not on PATH");
-        dbee_testkit::skipped("forward_carries_a_postgres_login: psql is not on PATH");
-    }
-    found
-}
-
 /// A real tool logs in through the forward, as `pg_dump` will: libpq connects to `127.0.0.1` and
 /// checks the certificate against the configured name (`host=pgnew hostaddr=127.0.0.1`), which
 /// resolves only behind the sshd, so the login can only have gone through the tunnel.
 #[tokio::test(flavor = "multi_thread")]
 async fn forward_carries_a_postgres_login() {
     let db = require_testdb!();
-    if !have_psql() {
-        return;
-    }
+    let psql = dbee_testkit::require_tool!(dbee_testkit::on_path("psql"), "psql");
     let tunnel = open(db).await;
     let (host, port) = pgnew(db);
     let forward = tunnel.forward(host, port, 2).await.unwrap();
@@ -92,7 +79,7 @@ async fn forward_carries_a_postgres_login() {
         forward.addr.port(),
         db.ca_file.display()
     );
-    let mut psql = Command::new("psql");
+    let mut psql = Command::new(psql);
     for (k, _) in std::env::vars_os() {
         if k.to_string_lossy().starts_with("PG") {
             psql.env_remove(k);
