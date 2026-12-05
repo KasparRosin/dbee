@@ -211,6 +211,22 @@ fn the_dialog_opens_with_focus_on_format() {
     assert!(ui.focused("dialog-format-csv"), "FORMAT's CSV has the keyboard");
 }
 
+/// The first focus is asked for once: a Tab pressed in the frame after the dialog first showed
+/// moves the keyboard on from FORMAT, and it stays moved.
+#[test]
+fn a_tab_right_after_the_dialog_opens_is_kept() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = on_orders(db);
+    ui.execute("test.fakeTransfer", json!({}));
+    ui.execute("table.export", json!({ "dialog": true }));
+    ui.until("the dialog's first frame", |ui| ui.tag("dialog-format-csv").is_some());
+    ui.key("Tab");
+    ui.frame();
+    ui.frame();
+    assert!(ui.tag("dialog-format-csv").is_some(), "the dialog is open");
+    assert!(!ui.focused("dialog-format-csv"), "Tab moved the keyboard on from FORMAT");
+}
+
 /// Enter presses EXPORT from a format, a check box or FILE, without changing the choice; a
 /// focused CANCEL or CHOOSE takes Enter itself.
 #[test]

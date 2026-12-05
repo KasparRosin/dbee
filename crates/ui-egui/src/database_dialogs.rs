@@ -125,8 +125,8 @@ pub(crate) struct DatabaseForm {
     told: Option<Json>,
     /// The server, as the block names it: `PostgreSQL 18.7`.
     server: String,
-    /// Frames drawn since it opened, up to 2: the first frames put the keyboard on WHAT.
-    opening: u8,
+    /// The keyboard was put on WHAT, once ([`crate::export_dialog::first_focus`]).
+    focused: bool,
 }
 
 /// What the dialog asked for this frame.
@@ -175,7 +175,7 @@ impl DatabaseForm {
             searched: false,
             told: None,
             server: server.to_owned(),
-            opening: 0,
+            focused: false,
         };
         let named = data["suggested"].as_str().filter(|n| !n.is_empty() && !n.contains(['/', '\\'])).map(str::to_owned);
         let named = named.unwrap_or_else(|| file_part(&form.database));
@@ -614,13 +614,11 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut DatabaseForm, tool: &Tool, pi
             let mut what = form.what;
             let seg = Segmented::caps(&mut what, &WHAT).show(ui);
             tags.tag_value("dialog-what", &seg.row, form.what);
-            // The keyboard starts on the chosen WHAT; asked again in the frame after the one
-            // that opened the dialog, whose click may take it away.
-            if form.opening < 2 {
-                form.opening += 1;
-                if let Some(r) = WHAT.iter().position(|(w, _)| *w == form.what).and_then(|i| seg.segments.get(i)) {
-                    r.request_focus();
-                }
+            // The keyboard starts on the chosen WHAT.
+            if crate::export_dialog::first_focus(ui, &mut form.focused)
+                && let Some(r) = WHAT.iter().position(|(w, _)| *w == form.what).and_then(|i| seg.segments.get(i))
+            {
+                r.request_focus();
             }
             for ((w, _), r) in WHAT.iter().zip(&seg.segments) {
                 let r = match *w {
