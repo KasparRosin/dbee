@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use dbee_config::{ALLOW_PUBLIC_KEY, ConnectionConfig, SslMode};
 use dbee_core::ResultSet;
+use dbee_driver::transfer::RowsOut;
 use dbee_driver::{
     CONNECT_TIMEOUT, DbError, Limits, MAX_MESSAGE, MAX_VERSION, Purpose, QUERY_LIMITS, ServerInfo, Target, connect_first, kept_text, tls, within,
 };
@@ -21,7 +22,7 @@ use crate::auth::{self, Login, ServerKey};
 use crate::cancel::{Canceller, KillRoute, Statements};
 use crate::errors;
 use crate::flavor::{Flavor, shown_version, version_num, version_warning};
-use crate::result::{self, ModeReport, Said};
+use crate::result::{self, ModeReport, Said, Streamed};
 use crate::wire::{MAX_PAYLOAD, Packets, Stream};
 
 /// The largest payload dbee reads before the login is done.
@@ -189,6 +190,26 @@ impl Session {
 
     /// Run `sql` as one `COM_QUERY` and read the answer, within `limits`.
     pub(crate) async fn query(&mut self, sql: &str, limits: Limits) -> Result<ResultSet, DbError> {
+        self.send_query(sql).await?;
+        let mut said = Said::default();
+        let answer =
+            result::read_result(&mut self.packets, self.caps, self.flavor, self.extended_metadata, self.tracks_schema, limits, &mut said).await;
+        self.heard(&said, answer.is_ok());
+        answer
+    }
+
+    /// Run `sql` as one `COM_QUERY` and stream its one result set into `out`
+    /// ([`result::stream_result`]); the rows sent.
+    pub(crate) async fn stream(&mut self, sql: &str, out: &RowsOut) -> Result<Streamed, DbError> {
+        self.send_query(sql).await?;
+        let mut said = Said::default();
+        let answer = result::stream_result(&mut self.packets, self.caps, self.flavor, self.extended_metadata, out, &mut said).await;
+        self.heard(&said, answer.is_ok());
+        answer
+    }
+
+    /// Send `sql` as a new `COM_QUERY`.
+    async fn send_query(&mut self, sql: &str) -> Result<(), DbError> {
         if names_session_track(sql) {
             self.tracks_schema = false;
         }
@@ -196,16 +217,17 @@ impl Session {
         let mut command = Vec::with_capacity(sql.len().saturating_add(1));
         command.push(Command::COM_QUERY as u8);
         command.extend_from_slice(sql.as_bytes());
-        self.packets.write(&command).await?;
-        let mut said = Said::default();
-        let answer =
-            result::read_result(&mut self.packets, self.caps, self.flavor, self.extended_metadata, self.tracks_schema, limits, &mut said).await;
+        self.packets.write(&command).await
+    }
+
+    /// Keep what an answer's OK packets `said` of the session; `ok`: the answer did not end in an
+    /// error, whose packet says nothing of the transaction.
+    fn heard(&mut self, said: &Said, ok: bool) {
         self.mode = said.mode;
         if let Some(off) = said.no_backslash_escapes {
             self.backslash_escapes = !off;
         }
-        self.in_transaction = if answer.is_ok() { said.in_transaction } else { None };
-        answer
+        self.in_transaction = if ok { said.in_transaction } else { None };
     }
 
     /// Whether a transaction is open, as the server says in its answer to `COM_PING`, an OK packet

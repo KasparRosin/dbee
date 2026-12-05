@@ -1,7 +1,8 @@
 //! What a transfer's code shares across the drivers, the export and import code (`dbee-transfer`),
 //! the dump tools' runner (`dbee-dump`) and the engine (arch §2.1, §3.3): the [`Progress`] a job
 //! writes and the UI reads, the [`Step`] it is in, and the bounded channel a driver streams rows
-//! into ([`RowsOut`]). No driver streams yet (`Connection::stream` comes with card M4.4).
+//! into ([`RowsOut`]) through [`Connection::stream`](crate::Connection::stream), which MySQL and
+//! MariaDB implement so far.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
