@@ -11,7 +11,7 @@ use dbee_config::{DbKind, SslMode};
 use dbee_dump::tls::{TlsInput, TlsRefusal, Via, tls_plan};
 use dbee_dump::tools::{Found, Hint, Misfit, Need, Search, ToolEnv, ToolFamily, Version, choose, install_hint};
 
-use super::{InstallHint, Refusal, Repository, ToolChosen, ToolFound, ToolNeed, ToolState};
+use super::{FormatFit, InstallHint, Refusal, Repository, ToolChosen, ToolFound, ToolNeed, ToolState};
 use crate::transfers::Words;
 use crate::{ConnectionId, Session, Which};
 
@@ -45,14 +45,15 @@ fn family_of(kind: DbKind) -> Option<ToolFamily> {
 pub(super) fn tool_env(s: &Session, family: ToolFamily) -> ToolEnv {
     let picks: Vec<_> = load_tool_pick(s.config_dir.as_deref(), family).map(|p| (family, p)).into_iter().collect();
     match &s.allowed_dirs {
-        Some(_) => ToolEnv::listed_only(s.tool_dirs.clone(), picks),
+        Some(allowed) => ToolEnv::listed_only(s.tool_dirs.clone(), picks, allowed),
         None => ToolEnv::of_this_machine(s.tool_dirs.clone(), picks),
     }
 }
 
-/// The export search for connection `id`; `None` for a connection that needs no tool (SQLite)
-/// or is gone.
-pub(super) fn export_ask(s: &Session, id: ConnectionId) -> Option<Ask> {
+/// The export search for connection `id`, for a plain-SQL file when `plain` (Postgres: a
+/// `pg_dump` with the `\restrict` fix); `None` for a connection that needs no tool (SQLite) or
+/// is gone.
+pub(super) fn export_ask(s: &Session, id: ConnectionId, plain: bool) -> Option<Ask> {
     let c = s.state.connection(Which::Id(id))?;
     let family = family_of(c.config.kind)?;
     let server = match family {
@@ -62,7 +63,10 @@ pub(super) fn export_ask(s: &Session, id: ConnectionId) -> Option<Ask> {
     };
     Some(Ask {
         family,
-        need: Need::Export { family, server },
+        need: match family {
+            ToolFamily::Postgres if plain => Need::PgPlainExport { server },
+            _ => Need::Export { family, server },
+        },
         mode: c.config.ssl_mode,
         ca: c.config.ca_file.clone(),
         browse_tls: super::export::has_tls(c.info.tls),
@@ -126,9 +130,31 @@ pub(crate) fn look(search: &Search, ask: &Ask) -> Looked {
             Some(install(install_hint(ask.env.os, ask.env.os_release.as_ref(), ask.family, needed, other_installed(search, ask))))
         }
     };
-    let state = ToolState { chosen: tool.as_ref().map(|t| chosen_of(t, ask.need.tool())), found, install, refusal: refusal.map(tls_words), ..base };
+    let mut state = ToolState { chosen: tool.as_ref().map(chosen_of), found, install, refusal: refusal.map(tls_words), ..base };
     let tool = if state.refusal.is_some() { None } else { tool };
+    state.formats = formats(tool.as_ref(), &ask.need);
     Looked { tool, state }
+}
+
+/// Per file format, whether `tool` (the one chosen, `None` when none can run) makes it, and what
+/// it needs: a Postgres plain-SQL file needs a `pg_dump` with the `\restrict` fix, an archive
+/// does not. The MySQL-family tools write plain SQL only.
+fn formats(tool: Option<&Found>, need: &Need) -> Vec<FormatFit> {
+    let needs: Vec<(&str, Need)> = match *need {
+        Need::Export { family: ToolFamily::Postgres, server } | Need::PgPlainExport { server } => {
+            vec![("archive", Need::Export { family: ToolFamily::Postgres, server }), ("sql", Need::PgPlainExport { server })]
+        }
+        Need::Export { .. } => vec![("sql", *need)],
+        Need::PgImport { .. } => Vec::new(),
+    };
+    needs
+        .into_iter()
+        .map(|(format, need)| FormatFit {
+            format: format.into(),
+            fits: tool.is_some_and(|t| choose(std::slice::from_ref(t), &need).chosen.is_some()),
+            needs: ToolNeed { tool: need.tool().into(), at_least: need.at_least() },
+        })
+        .collect()
 }
 
 /// The TLS decision for a tool of `version`, as the run would take it.
@@ -164,19 +190,14 @@ pub(super) fn missing_message(needs: &ToolNeed) -> String {
 
 /// `toolRefused`'s words for a TLS refusal.
 pub(super) fn tls_words(r: TlsRefusal) -> Refusal {
-    Refusal { code: r.code().into(), why: Words::new(r.code(), r.why()), what_to_do: Words::new("setCaFile", r.what_to_do()) }
+    Refusal { why: Words::new(r.code(), r.why()), what_to_do: Words::new("setCaFile", r.what_to_do()) }
 }
 
 /// The Flatpak build's refusal: the sandbox hides the machine's tools, and dbee does not start
 /// programs outside it.
 fn sandboxed(ask: &Ask) -> Refusal {
-    let product = match ask.family {
-        ToolFamily::Postgres => "PostgreSQL",
-        ToolFamily::Mysql => "MySQL",
-        ToolFamily::Mariadb => "MariaDB",
-    };
+    let product = dbee_dump::tools::product(ask.family);
     Refusal {
-        code: "sandboxed".into(),
         why: Words::new("sandboxed", format!("This build of dbee runs in a sandbox, where it cannot run {}.", ask.need.tool())),
         what_to_do: Words::new(
             "useAnotherBuild",
@@ -185,12 +206,13 @@ fn sandboxed(ask: &Ask) -> Refusal {
     }
 }
 
-/// The tool chosen, as `ToolState.chosen` and an export's result give it.
-pub(super) fn chosen_of(tool: &Found, name: &str) -> ToolChosen {
+/// The tool chosen, as `ToolState.chosen` and an export's result give it: the program found, by
+/// the name it was found under (`mysqldump` may be MariaDB's, a pick may be `mysqldump-8.4`).
+pub(super) fn chosen_of(tool: &Found) -> ToolChosen {
     ToolChosen {
-        tool: name.into(),
+        tool: tool.tool.clone(),
         version: tool.reported.as_ref().map(|r| r.text.clone()).unwrap_or_default(),
-        path: tool.path_of(name).display().to_string(),
+        path: tool.path_of(&tool.tool).display().to_string(),
         picked: tool.picked,
     }
 }

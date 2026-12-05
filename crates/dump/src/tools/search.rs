@@ -26,7 +26,7 @@ pub const MAX_CANDIDATES: usize = 32;
 pub const PROBE_LIMIT: Duration = Duration::from_secs(5);
 
 /// The longest first line read, in bytes; a longer one is no version.
-pub const LINE_MAX: usize = 256;
+pub(crate) const LINE_MAX: usize = 256;
 
 /// The most entries of one folder read when a folder pattern has a `*` (Homebrew's `opt` holds a
 /// link per formula), and the most of them that may match.
@@ -160,9 +160,12 @@ pub fn search(env: &ToolEnv, family: ToolFamily) -> Search {
             }
             let file = source.folder.join(format!("{name}{suffix}"));
             let Some(real) = runnable(&file) else { continue };
+            if !confined_in(env, &real) {
+                continue;
+            }
             if family == ToolFamily::Postgres {
                 let restore = source.folder.join(format!("{}{suffix}", PG_SET[1]));
-                if runnable(&restore).is_none() {
+                if !runnable(&restore).is_some_and(|r| confined_in(env, &r)) {
                     continue;
                 }
             }
@@ -174,6 +177,11 @@ pub fn search(env: &ToolEnv, family: ToolFamily) -> Search {
         }
     }
     Search { found, sandboxed: false }
+}
+
+/// Whether the real file `real` lies in one of an isolated run's folders ([`ToolEnv::confined`]).
+fn confined_in(env: &ToolEnv, real: &Path) -> bool {
+    env.confined.as_ref().is_none_or(|dirs| dirs.iter().any(|d| real.starts_with(d)))
 }
 
 /// The folders in search order, absolute ones only.

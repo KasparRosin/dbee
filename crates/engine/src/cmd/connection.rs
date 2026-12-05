@@ -1587,6 +1587,8 @@ fn apply_reconnect(
         return Ok(ignored());
     }
     let (opened, catalog) = unless_cancelled(s, stop, result)?;
+    // The server may be another one now (another major, other TLS): its tools are looked for again.
+    s.state.tools.retain(|(c, _)| *c != id);
     let Some(c) = s.state.connection_mut(Which::Id(id)) else { return Ok(ignored()) };
     let Opened { conn, tunnel } = opened;
     let unsaved = unsaved_host_key(tunnel.as_ref());

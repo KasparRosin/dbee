@@ -45,7 +45,7 @@ pub const CUT: &str = "…";
 /// What replaces the password in a line.
 pub const HIDDEN: &str = "********";
 /// A hidden text shorter than this is not cut from lines: it would cut ordinary words.
-pub const HIDE_MIN: usize = 4;
+pub(crate) const HIDE_MIN: usize = 4;
 
 /// Called with each line of the tool's error output (password cut), on the reading thread.
 pub type OnLine = Box<dyn FnMut(&str) + Send>;
@@ -117,8 +117,9 @@ impl Ended {
     }
 }
 
-/// A failure cause the matcher knows; the names are `toolFailed.known`'s.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// A failure cause: `known` of `toolFailed` and of `server`, as these names in camelCase.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub enum Cause {
     ConnectionLost,
     DiskFull,
@@ -132,6 +133,10 @@ pub enum Cause {
     PasswordWrong,
     /// The database to dump is not there (`object`: its name).
     DatabaseMissing,
+    /// The target server is older than the file's and refused something only newer servers know
+    /// (`object`: the setting or the feature). Never from [`classify`]: the importer knows it
+    /// from the versions.
+    OlderTarget,
 }
 
 /// A cause and what it is about (`toolFailed.object`: the role, the definer, the table, the
@@ -142,14 +147,46 @@ pub struct Classified {
     pub object: Option<String>,
 }
 
-/// The first of `lines` that reads as an error, else the last line, else empty.
-pub fn first_error_line(lines: &[String]) -> String {
+/// The line that says why the tool failed: the first that starts, after the tool's name, the way
+/// the tools start an error (`pg_dump: error:`, `fatal:`, `mysqldump: Got error:`, `Error 2013:`,
+/// `Couldn't execute`), or a server's `ERROR:`/`FATAL:`; else the first with an error word outside
+/// double quotes and backquotes (a progress line names tables in them, and a table may be named
+/// `failed_jobs`); else the last line; else empty.
+pub(crate) fn first_error_line(lines: &[String]) -> String {
     const ERROR_WORDS: [&str; 6] = ["error", "fatal", "failed", "denied", "could not", "can't"];
-    let is_error = |l: &&String| {
-        let l = l.to_lowercase();
+    let unquoted_error = |l: &&String| {
+        let l = unquoted(l).to_lowercase();
         ERROR_WORDS.iter().any(|w| l.contains(w))
     };
-    lines.iter().find(is_error).or(lines.last()).cloned().unwrap_or_default()
+    lines.iter().find(|l| starts_as_error(l)).or_else(|| lines.iter().find(unquoted_error)).or(lines.last()).cloned().unwrap_or_default()
+}
+
+/// `line`, or its text after the tool's name (`pg_dump: `), starts as the tools' errors do.
+fn starts_as_error(line: &str) -> bool {
+    const STARTS: [&str; 6] = ["error:", "fatal:", "got error", "error ", "couldn't execute", "panic:"];
+    let after_name = match line.split_once(": ") {
+        Some((name, rest)) if !name.is_empty() && !name.contains([' ', '"', '`', '\'']) => rest,
+        _ => line,
+    };
+    [line, after_name].iter().any(|text| {
+        let text = text.trim_start().to_ascii_lowercase();
+        STARTS.iter().any(|s| text.starts_with(s))
+    })
+}
+
+/// `line` without what stands between double quotes or backquotes.
+fn unquoted(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut open: Option<char> = None;
+    for c in line.chars() {
+        match open {
+            Some(q) if c == q => open = None,
+            Some(_) => {}
+            None if c == '"' || c == '`' => open = Some(c),
+            None => out.push(c),
+        }
+    }
+    out
 }
 
 /// The most characters of a classified object kept (`toolFailed.object`'s cap).
@@ -168,6 +205,10 @@ fn classify_line(line: &str) -> Option<Classified> {
     let found = |cause, object: Option<String>| Some(Classified { cause, object });
     if has(&["role \""]) && has(&["does not exist"]) {
         return found(Cause::RoleMissing, between(line, "role \"", '"'));
+    }
+    // libpq when the server asks for a password and dbee has none to give (`--no-password`).
+    if has(&["no password supplied"]) {
+        return found(Cause::PasswordWrong, None);
     }
     if has(&["password authentication failed for user \""]) {
         return found(Cause::PasswordWrong, between(line, "for user \"", '"'));
@@ -523,7 +564,7 @@ impl Running {
 impl Drop for Running {
     fn drop(&mut self) {
         let mut proc = lock(&self.proc);
-        if !matches!(proc.ended(), Ok(None)) {
+        if !may_run(&proc.ended()) {
             return;
         }
         let _ = proc.child.kill();
@@ -532,6 +573,12 @@ impl Drop for Running {
             std::thread::sleep(POLL);
         }
     }
+}
+
+/// Whether a tool whose state reads as `ended` may still run: only a known exit says it ended.
+/// A state that cannot be read (`try_wait` failing) is taken as running, so it is killed.
+fn may_run(ended: &std::io::Result<Option<ExitStatus>>) -> bool {
+    !matches!(ended, Ok(Some(_)))
 }
 
 fn exit_of(status: ExitStatus) -> Exit {
@@ -610,6 +657,60 @@ fn terminate(_pid: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tool_whose_state_cannot_be_read_is_killed() {
+        assert!(may_run(&Ok(None)));
+        assert!(may_run(&Err(std::io::Error::other("waitpid failed"))));
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            assert!(!may_run(&Ok(Some(ExitStatus::from_raw(0)))));
+        }
+    }
+
+    /// With `--verbose` the ring holds progress lines naming tables; a table named like an error
+    /// word (`failed_jobs`, every Laravel app's) is not the error. The tool's own error line is.
+    #[test]
+    fn first_error_line_skips_a_table_named_failed_jobs() {
+        let lines = |l: &[&str]| l.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        let pg = lines(&[
+            "pg_dump: reading indexes for table \"public.failed_jobs\"",
+            "pg_dump: finding the columns and types of table \"public.failed_jobs\"",
+            "pg_dump: reading policies for table \"public.error: denied\"",
+            "pg_dump: dumping contents of table \"public.failed_jobs\"",
+            "pg_dump: error: query failed: ERROR:  permission denied for table secrets",
+            "pg_dump: detail: Query was: COPY public.secrets (id) TO stdout;",
+        ]);
+        assert_eq!(first_error_line(&pg), "pg_dump: error: query failed: ERROR:  permission denied for table secrets");
+        let my = lines(&[
+            "-- Retrieving table structure for table failed_jobs...",
+            "-- Sending SELECT query...",
+            "mysqldump: Got error: 1044: Access denied for user 'app'@'%' to database 'shop' when selecting the database",
+        ]);
+        assert_eq!(first_error_line(&my), my[2]);
+        let maria =
+            lines(&["-- Retrieving table structure for table `failed_jobs`...", "mariadb-dump: Couldn't execute 'SHOW TRIGGERS': Lost connection"]);
+        assert_eq!(first_error_line(&maria), maria[1]);
+        let mysql_error =
+            lines(&["-- Retrieving rows...", "mysqldump: Error 2013: Lost connection to MySQL server during query when dumping table `failed_jobs`"]);
+        assert_eq!(first_error_line(&mysql_error), mysql_error[1]);
+        let fatal = lines(&["pg_dump: last built-in OID is 16383", "pg_dump: fatal: could not connect", "pg_dump: error: later"]);
+        assert_eq!(first_error_line(&fatal), fatal[1]);
+        // A server's line without a tool's name, and none at all: the error words outside quotes,
+        // else the last line.
+        let bare = lines(&["dumping \"failed\"", "ERROR:  deadlock detected", "done"]);
+        assert_eq!(first_error_line(&bare), bare[1]);
+        assert_eq!(first_error_line(&lines(&["reading \"failed_jobs\"", "the end"])), "the end");
+        assert_eq!(first_error_line(&[]), "");
+    }
+
+    /// libpq without a password where one is asked says so; dbee hands no password then.
+    #[test]
+    fn no_password_supplied_is_password_wrong() {
+        let lines = vec!["pg_dump: error: connection to server at \"127.0.0.1\", port 5432 failed: fe_sendauth: no password supplied".to_owned()];
+        assert_eq!(classify(&lines).map(|c| c.cause), Some(Cause::PasswordWrong));
+    }
 
     fn small() -> Limits {
         Limits { ring_lines: 5, ring_bytes: 40, line_bytes: 16, ..Limits::default() }

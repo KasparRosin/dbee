@@ -60,12 +60,27 @@ fn alive(pid: u32) -> bool {
 
 /// Postgres 18's `pg_dump`, exactly that major.
 fn pg_dump_18() -> Option<PathBuf> {
+    // The search starts programs: never while a stub is being written.
+    let _forking = FORKS.read().unwrap_or_else(std::sync::PoisonError::into_inner);
     let env = ToolEnv::of_this_machine(Vec::new(), Vec::new());
     search(&env, ToolFamily::Postgres)
         .found
         .into_iter()
         .find(|f: &Found| f.reported.as_ref().is_some_and(|r| r.version.major == 18))
         .map(|f| f.path_of("pg_dump"))
+}
+
+/// `name` beside the first `mysqldump` that reports MySQL itself: a MariaDB package's
+/// `mysqldump` or `my_print_defaults`, earlier on `PATH`, is never taken for MySQL's.
+fn mysql_tool(name: &str) -> Option<PathBuf> {
+    let _forking = FORKS.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let env = ToolEnv::of_this_machine(Vec::new(), Vec::new());
+    search(&env, ToolFamily::Mysql)
+        .found
+        .into_iter()
+        .find(|f: &Found| f.tool == "mysqldump" && f.reported.as_ref().is_some_and(|r| r.family == ToolFamily::Mysql))
+        .map(|f| f.path_of(name))
+        .filter(|p| p.is_file())
 }
 
 /// A run's lines through `on_line` as they come.
@@ -144,6 +159,10 @@ fn sweep_removes_only_own_dead_folders_never_follows_links() {
     let nested = make("dbee-4000010-0123456789abcdef", &["lock"]);
     std::fs::create_dir(nested.join("pgpass")).unwrap();
 
+    // Its lock was let go long ago.
+    let ten_minutes = Duration::from_secs(3600);
+    std::fs::File::open(&dead).unwrap().set_modified(std::time::SystemTime::now() - ten_minutes).unwrap();
+
     let run = RunDir::create(&base).unwrap();
     assert_eq!(run.sweep_others(), 1);
     assert!(!dead.exists());
@@ -157,6 +176,20 @@ fn sweep_removes_only_own_dead_folders_never_follows_links() {
     let live_path = live.path().to_path_buf();
     drop(live);
     assert!(!live_path.exists());
+}
+
+/// A folder another dbee made a moment ago holds a lock file it has not locked yet: a free lock
+/// there is not a dead process, and the folder stays.
+#[test]
+fn a_new_run_folder_is_not_swept_before_its_lock() {
+    let base = scratch("sweep-young");
+    let young = base.join("dbee-4000011-0123456789abcdef");
+    std::fs::create_dir(&young).unwrap();
+    std::fs::set_permissions(&young, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::write(young.join("lock"), "").unwrap();
+    let run = RunDir::create(&base).unwrap();
+    assert_eq!(run.sweep_others(), 0);
+    assert!(young.join("lock").exists());
 }
 
 // ---- the process ------------------------------------------------------------------------------
@@ -334,7 +367,19 @@ fn password_catcher() -> (u16, std::thread::JoinHandle<Option<String>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let handle = std::thread::spawn(move || {
-        let (mut s, _) = listener.accept().ok()?;
+        // A tool that ends before it connects must not leave the test waiting for ever.
+        listener.set_nonblocking(true).ok()?;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut s = loop {
+            match listener.accept() {
+                Ok((s, _)) => break s,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => return None,
+            }
+        };
+        s.set_nonblocking(false).ok()?;
         s.set_read_timeout(Some(Duration::from_secs(20))).ok()?;
         let mut len = [0u8; 4];
         s.read_exact(&mut len).ok()?;
@@ -376,10 +421,42 @@ fn pgpass_escapes_read_by_real_libpq() {
     }
 }
 
+/// A connection with no password whose server asks for one: `pg_dump` neither asks on a terminal
+/// nor waits, and the run fails as a wrong password, within the deadline.
+#[test]
+fn an_empty_password_fails_as_password_wrong() {
+    let pg_dump = dbee_testkit::require_tool!(pg_dump_18(), "pg_dump 18");
+    let base = scratch("nopassword");
+    let run = RunDir::create(&base).unwrap();
+    let (port, catcher) = password_catcher();
+    let mut cmd = ToolCommand::new(&pg_dump, &run);
+    let target = pg::PgTarget { host: "127.0.0.1", port, forward: None, user: "u", database: "d", application_name: "dbee-export-t" };
+    let tls = dbee_dump::tls::LibpqTls { sslmode: "disable", root: dbee_dump::tls::Root::Unused, cert_mode: true, via: Via::Direct };
+    pg::connect(&mut cmd, &run, &target, "", &tls).unwrap();
+    cmd.flag("--schema-only");
+    cmd.stdout = false;
+    let running = start(cmd, Limits::default(), None).unwrap();
+    let canceller = running.canceller();
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(running.wait());
+    });
+    let ended = match rx.recv_timeout(Duration::from_secs(30)) {
+        Ok(ended) => ended.unwrap(),
+        Err(_) => {
+            canceller.cancel();
+            panic!("pg_dump waited for a password");
+        }
+    };
+    assert!(!ended.success(), "{ended:?}");
+    assert_eq!(ended.known().map(|k| k.cause), Some(Cause::PasswordWrong), "{:?}", ended.lines);
+    assert_eq!(catcher.join().unwrap(), None, "no password was sent");
+}
+
 #[test]
 fn my_cnf_escapes_read_by_real_tools() {
     let mariadb_dump = dbee_testkit::require_tool!(dbee_testkit::on_path("mariadb-dump"), "mariadb-dump");
-    let print_defaults = dbee_testkit::require_tool!(dbee_testkit::on_path("my_print_defaults"), "my_print_defaults (MySQL)");
+    let print_defaults = dbee_testkit::require_tool!(mysql_tool("my_print_defaults"), "my_print_defaults (MySQL)");
     let base = scratch("mycnf");
     for password in [r#"a"b\c"#, "# not a comment ;", " lead and trail ", "l1\nl2\tt", "'\"'\\\\", "é ünïcode"] {
         let run = RunDir::create(&base).unwrap();
@@ -408,7 +485,7 @@ fn my_cnf_escapes_read_by_real_tools() {
 /// 0 without connecting; read as a database name it tries the (closed) port and fails.
 #[test]
 fn names_after_double_dash_are_not_options_for_real_tools() {
-    let mysqldump = dbee_testkit::require_tool!(dbee_testkit::on_path("mysqldump"), "mysqldump");
+    let mysqldump = dbee_testkit::require_tool!(mysql_tool("mysqldump"), "mysqldump (MySQL)");
     let mariadb_dump = dbee_testkit::require_tool!(dbee_testkit::on_path("mariadb-dump"), "mariadb-dump");
     let base = scratch("dashes");
     let closed = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();

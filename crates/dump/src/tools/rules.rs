@@ -3,7 +3,7 @@
 
 use std::cmp::Reverse;
 
-use super::{Found, ToolFamily, Version};
+use super::{Found, ToolFamily, Version, product};
 
 /// A Postgres custom-format archive's format version, from its header (`1.16`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -34,11 +34,33 @@ fn reads(major: u32, archive: ArchiveFormat) -> bool {
     archive <= newest
 }
 
+/// The first minor of each `pg_dump` major whose plain SQL output starts with `\restrict`: psql
+/// then runs no meta-command (`\!` among them) that a hostile server's object names or comments
+/// could put into the file. Every major after the last row has it from its first release.
+const RESTRICT_FIX: &[(u32, u32)] = &[(13, 22), (14, 19), (15, 14), (16, 10), (17, 6)];
+/// The first major of [`RESTRICT_FIX`]: older majors never got the fix.
+const RESTRICT_FIRST: u32 = 13;
+
+/// The lowest `pg_dump` of `major` with the fix (`16.10`); for a major older than every row, the
+/// first fixed release of the oldest; `None` for a major that always had it.
+fn restrict_fix(major: u32) -> Option<(u32, u32)> {
+    if major < RESTRICT_FIRST {
+        return RESTRICT_FIX.first().copied();
+    }
+    RESTRICT_FIX.iter().find(|(m, _)| *m == major).copied()
+}
+
 /// What a run needs a tool for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Need {
-    /// Exporting a whole database from a server of `family` at `server`.
+    /// Exporting a whole database from a server of `family` at `server`, as a Postgres archive or
+    /// in the MySQL-family tools' only format.
     Export { family: ToolFamily, server: Version },
+    /// Exporting a Postgres database as plain SQL: as [`Need::Export`], and a `pg_dump` with the
+    /// `\restrict` fix ([`RESTRICT_FIX`]), since a plain file is meant to be run by `psql`. An
+    /// archive needs no such minor: it holds no psql script; the script a restore makes comes from
+    /// the `pg_restore` that reads it, and dbee's own import runs no psql meta-command.
+    PgPlainExport { server: Version },
     /// Importing a Postgres custom-format archive: only `pg_restore`, which never connects.
     PgImport { archive: ArchiveFormat },
 }
@@ -47,7 +69,7 @@ impl Need {
     /// The tool the run starts: `pg_dump`, `mysqldump`, `mariadb-dump` or `pg_restore`.
     pub fn tool(&self) -> &'static str {
         match self {
-            Need::Export { family: ToolFamily::Postgres, .. } => "pg_dump",
+            Need::Export { family: ToolFamily::Postgres, .. } | Need::PgPlainExport { .. } => "pg_dump",
             Need::Export { family: ToolFamily::Mysql, .. } => "mysqldump",
             Need::Export { family: ToolFamily::Mariadb, .. } => "mariadb-dump",
             Need::PgImport { .. } => "pg_restore",
@@ -59,6 +81,10 @@ impl Need {
     pub fn at_least(&self) -> String {
         match self {
             Need::Export { family: ToolFamily::Postgres, server } => server.major.to_string(),
+            Need::PgPlainExport { server } => match restrict_fix(server.major) {
+                Some((major, minor)) => format!("{major}.{minor}"),
+                None => server.major.to_string(),
+            },
             Need::Export { server, .. } => format!("{}.{}", server.major, server.minor),
             Need::PgImport { archive } => READS.iter().find(|(_, f)| f >= archive).map_or(NEWEST_KNOWN_PG.saturating_add(1), |(m, _)| *m).to_string(),
         }
@@ -87,14 +113,6 @@ impl Misfit {
             Misfit::OlderThan(v) => format!("older than {v}"),
             Misfit::CannotReadArchive(a) => format!("cannot read archive format {}.{}", a.major, a.minor),
         }
-    }
-}
-
-fn product(family: ToolFamily) -> &'static str {
-    match family {
-        ToolFamily::Postgres => "PostgreSQL",
-        ToolFamily::Mysql => "MySQL",
-        ToolFamily::Mariadb => "MariaDB",
     }
 }
 
@@ -133,7 +151,7 @@ pub fn choose(found: &[Found], need: &Need) -> Verdict {
     let best = match need {
         // The lowest fitting major, and of it the newest minor: a set with fewer fixes never wins
         // over a newer one beside it.
-        Need::Export { family: ToolFamily::Postgres, .. } => fitting().min_by_key(|(_, _, v)| (v.major, Reverse(*v))),
+        Need::Export { family: ToolFamily::Postgres, .. } | Need::PgPlainExport { .. } => fitting().min_by_key(|(_, _, v)| (v.major, Reverse(*v))),
         Need::Export { .. } | Need::PgImport { .. } => fitting().min_by_key(|(_, _, v)| Reverse(*v)),
     };
     let chosen = picked.or(best);
@@ -147,7 +165,7 @@ fn misfit(found: &Found, need: &Need) -> Option<Misfit> {
     };
     let needed = match need {
         Need::Export { family, .. } => *family,
-        Need::PgImport { .. } => ToolFamily::Postgres,
+        Need::PgPlainExport { .. } | Need::PgImport { .. } => ToolFamily::Postgres,
     };
     if r.family != needed {
         return Some(Misfit::WrongFamily { is: r.family, needed });
@@ -159,6 +177,11 @@ fn misfit(found: &Found, need: &Need) -> Option<Misfit> {
         {
             Some(Misfit::OlderThan(need.at_least()))
         }
+        Need::PgPlainExport { server } if r.version.major < server.major => Some(Misfit::OlderThan(need.at_least())),
+        Need::PgPlainExport { .. } => match restrict_fix(r.version.major) {
+            Some((major, minor)) if (r.version.major, r.version.minor) < (major, minor) => Some(Misfit::OlderThan(format!("{major}.{minor}"))),
+            _ => None,
+        },
         Need::PgImport { archive } if !reads(r.version.major, *archive) => Some(Misfit::CannotReadArchive(*archive)),
         _ => None,
     }

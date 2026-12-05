@@ -663,8 +663,46 @@ struct Plan {
     vars: Option<ComposeVars>,
     /// `down -v` first, to clear volumes made with other credentials.
     clean: bool,
-    /// `up --build` with this compose file; `None`: the servers run, `up` leaves them alone.
-    up: Option<PathBuf>,
+    /// What `docker compose up` does; `None`: the servers run, `up` leaves them alone.
+    up: Option<Up>,
+}
+
+/// The `docker compose up` a plan runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Up {
+    /// The checkout that owns the servers (or makes them): `up --build` with its own file, which
+    /// applies its edits.
+    Build(PathBuf),
+    /// Another checkout: only the stopped `services` are started, from the owner's compose `file`,
+    /// with no build and no recreate of anything, so a running server is never touched.
+    Start { file: PathBuf, services: Vec<String> },
+}
+
+impl Up {
+    /// The compose file `up` runs with.
+    fn file(&self) -> &Path {
+        match self {
+            Up::Build(file) | Up::Start { file, .. } => file,
+        }
+    }
+
+    /// The arguments after `docker compose -f <file>`.
+    fn args(&self) -> Vec<String> {
+        let mut args: Vec<String> = ["up", "-d", "--wait", "--wait-timeout", &WAIT_TIMEOUT_SECS.to_string()].map(String::from).to_vec();
+        match self {
+            Up::Build(_) => args.push("--build".into()),
+            Up::Start { services, .. } => {
+                args.extend(["--no-build", "--no-recreate", "--no-deps"].map(String::from));
+                args.extend(services.iter().cloned());
+            }
+        }
+        args
+    }
+}
+
+/// The servers (and the sshd) whose containers do not run: what another checkout may start.
+fn stopped_services(found: &[Found]) -> Vec<String> {
+    found.iter().filter(|f| f.service != "init" && f.state != "running").map(|f| f.service.clone()).collect()
 }
 
 /// `up`'s decision. `found` are the project's containers, `unreadable` those Docker listed but did
@@ -681,7 +719,7 @@ struct Plan {
 fn plan_up(found: &[Found], unreadable: &[String], own: &Path, own_vars: Option<ComposeVars>, owner_exists: bool) -> Result<Plan, String> {
     refuse_unreadable(unreadable, "cargo xtask testdb up")?;
     let Some(owner) = owner(found)? else {
-        return Ok(Plan { clean: own_vars.is_none(), vars: own_vars, up: Some(own.to_path_buf()) });
+        return Ok(Plan { clean: own_vars.is_none(), vars: own_vars, up: Some(Up::Build(own.to_path_buf())) });
     };
     let made_in = checkout_of(owner).display();
     let vars = running_vars(found)
@@ -692,12 +730,14 @@ fn plan_up(found: &[Found], unreadable: &[String], own: &Path, own_vars: Option<
              they are left alone; replacing them is `cargo xtask testdb down` there, then `up`"
         ));
     }
+    let stopped = stopped_services(found);
     let up = if owner == own {
-        Some(own.to_path_buf())
-    } else if all_ready(found) {
+        Some(Up::Build(own.to_path_buf()))
+    } else if all_ready(found) || stopped.is_empty() {
+        // Running but not (yet) healthy is left alone: the checks below say which server fails.
         None
     } else if owner_exists {
-        Some(owner.to_path_buf())
+        Some(Up::Start { file: owner.to_path_buf(), services: stopped })
     } else {
         return Err(format!(
             "some test servers do not run, and {}, which they were made from, is gone: run `cargo xtask testdb down`, then `up`",
@@ -870,10 +910,11 @@ pub fn up(root: &Path) -> Result<Env, String> {
     write_private(&compose_env_path(root), &vars.render())?;
 
     match plan.up {
-        Some(file) => {
-            let mut c = compose_with(root, &file);
-            c.args(["up", "-d", "--wait", "--wait-timeout", &WAIT_TIMEOUT_SECS.to_string(), "--build"]);
-            run_shown(c, &format!("docker compose -f {} up -d --wait --build", file.display()))?;
+        Some(up) => {
+            let mut c = compose_with(root, up.file());
+            let args = up.args();
+            c.args(&args);
+            run_shown(c, &format!("docker compose -f {} {}", up.file().display(), args.join(" ")))?;
         }
         None => eprintln!("the test servers run, made in another checkout: reusing them as they are"),
     }
@@ -1155,7 +1196,8 @@ mod tests {
         // A server that stopped is started with the compose file it was made from: from that path
         // and with those credentials `docker compose up` recreates none of the others.
         let plan = plan_up(&stopped(project(MAIN, "pw"), "mysql57"), &[], Path::new(WORKTREE), None, true);
-        assert_eq!(plan, Ok(Plan { vars: Some(running.clone()), clean: false, up: Some(MAIN.into()) }));
+        let start = Up::Start { file: MAIN.into(), services: vec!["mysql57".into()] };
+        assert_eq!(plan, Ok(Plan { vars: Some(running.clone()), clean: false, up: Some(start) }));
         // That checkout is gone: nothing is started from another path.
         let gone = plan_up(&stopped(project(MAIN, "pw"), "mysql57"), &[], Path::new(WORKTREE), None, false);
         assert!(gone.as_ref().is_err_and(|e| e.contains(MAIN) && e.contains("testdb down")), "{gone:?}");
@@ -1175,10 +1217,10 @@ mod tests {
     fn up_with_no_containers_creates_them() {
         // Nothing runs, so nothing is disturbed: new credentials start from clean volumes.
         let fresh = plan_up(&[], &[], Path::new(WORKTREE), None, false);
-        assert_eq!(fresh, Ok(Plan { vars: None, clean: true, up: Some(WORKTREE.into()) }));
+        assert_eq!(fresh, Ok(Plan { vars: None, clean: true, up: Some(Up::Build(WORKTREE.into())) }));
         let own = ComposeVars::new("pw".into(), "pp".into());
         let again = plan_up(&[], &[], Path::new(WORKTREE), Some(own.clone()), false);
-        assert_eq!(again, Ok(Plan { vars: Some(own), clean: false, up: Some(WORKTREE.into()) }));
+        assert_eq!(again, Ok(Plan { vars: Some(own), clean: false, up: Some(Up::Build(WORKTREE.into())) }));
     }
 
     #[test]
@@ -1187,7 +1229,53 @@ mod tests {
         // Its own `up --build` applies its own edits; a compose.env with other credentials would
         // recreate every server on volumes holding the old password, so the containers' win.
         let plan = plan_up(&project(MAIN, "pw"), &[], Path::new(MAIN), Some(ComposeVars::new("x".into(), "y".into())), true);
-        assert_eq!(plan, Ok(Plan { vars: Some(running), clean: false, up: Some(MAIN.into()) }));
+        assert_eq!(plan, Ok(Plan { vars: Some(running), clean: false, up: Some(Up::Build(MAIN.into())) }));
+    }
+
+    #[test]
+    fn non_owner_with_one_stopped_server_starts_only_it() {
+        let plan = plan_up(&stopped(project(MAIN, "pw"), "mysql57"), &[], Path::new(WORKTREE), None, true).unwrap();
+        let up = plan.up.unwrap();
+        assert_eq!(up.file(), Path::new(MAIN));
+        let args = up.args();
+        assert_eq!(args.last().map(String::as_str), Some("mysql57"), "{args:?}");
+        for flag in ["--no-build", "--no-recreate", "--no-deps"] {
+            assert!(args.iter().any(|a| a == flag), "{flag}: {args:?}");
+        }
+        assert!(!args.iter().any(|a| a == "--build"), "{args:?}");
+        // No running service is named: Compose would act on it.
+        let named: Vec<&String> = args.iter().filter(|a| project(MAIN, "pw").iter().any(|f| &f.service == *a)).collect();
+        assert_eq!(named, ["mysql57"]);
+    }
+
+    #[test]
+    fn non_owner_plan_never_builds() {
+        let states = [
+            project(MAIN, "pw"),
+            stopped(project(MAIN, "pw"), "mysql57"),
+            stopped(project(MAIN, "pw"), "pg14"),
+            stopped(stopped(project(MAIN, "pw"), "sshd"), "pgnew"),
+            stopped(project(MAIN, "pw"), "init"),
+            {
+                let mut unhealthy = project(MAIN, "pw");
+                unhealthy[0].health = Some("starting".into());
+                unhealthy
+            },
+        ];
+        for found in states {
+            for own in [None, Some(ComposeVars::new("x".into(), "y".into()))] {
+                for exists in [true, false] {
+                    let Ok(plan) = plan_up(&found, &[], Path::new(WORKTREE), own.clone(), exists) else { continue };
+                    assert!(!plan.clean, "{plan:?}");
+                    let Some(up) = plan.up else { continue };
+                    let args = up.args();
+                    assert!(!args.iter().any(|a| a == "--build"), "{args:?}");
+                    let running: Vec<&Found> = found.iter().filter(|f| f.state == "running").collect();
+                    assert!(!running.iter().any(|f| args.contains(&f.service)), "a running service is named: {args:?}");
+                    assert!(matches!(up, Up::Start { ref services, .. } if !services.is_empty()), "{up:?}");
+                }
+            }
+        }
     }
 
     #[test]

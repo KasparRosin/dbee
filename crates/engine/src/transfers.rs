@@ -227,17 +227,8 @@ impl WarningCode {
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(untagged)]
 pub enum TransferError {
-    /// `server`: the server refused a row.
-    #[serde(rename_all = "camelCase")]
-    Server {
-        server_code: String,
-        detail: Option<String>,
-        hint: Option<String>,
-        row: Option<u64>,
-        line: Option<u64>,
-        column: Option<String>,
-        table_column: Option<String>,
-    },
+    /// `server`: the server refused a statement or a row.
+    Server(ServerError),
     /// `connectionLost`: the connection broke; an import was rolled back by the server.
     ConnectionLost { row: Option<u64> },
     /// `sameKey`: `sameKey: "stop"` met a key that is there: column → value.
@@ -262,7 +253,7 @@ impl TransferError {
     /// The error's `code`.
     pub fn code(&self) -> &'static str {
         match self {
-            TransferError::Server { .. } => "server",
+            TransferError::Server(_) => "server",
             TransferError::ConnectionLost { .. } => "connectionLost",
             TransferError::SameKey { .. } => "sameKey",
             TransferError::BadValue { .. } => "badValue",
@@ -278,6 +269,43 @@ impl TransferError {
     pub fn into_error(self, message: impl Into<String>) -> crate::EngineError {
         crate::EngineError::Db { code: self.code(), message: message.into(), data: serde_json::to_value(&self).unwrap_or_default() }
     }
+}
+
+/// `server`'s `data`, under every command that answers it: the server's own words, and where in
+/// the work it happened. Each optional field is absent when unknown.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerError {
+    /// The server's error code (Postgres SQLSTATE `42704`, MySQL's number `1146`).
+    pub server_code: String,
+    /// The server's message.
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+    /// The file's line (1-based): the statement's first line, or the row's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line: Option<u64>,
+    /// The statement refused, its first words (a database import).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub statement: Option<String>,
+    /// The 1-based data record refused (a table import).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub row: Option<u64>,
+    /// The file's column the refused value came from.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub column: Option<String>,
+    /// The table's column it went to.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub table_column: Option<String>,
+    /// What the failure was, when the server's code says.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub known: Option<dbee_dump::run::Cause>,
+    /// What `known` is about: the role, the table waited for, the unknown setting. Never a cell
+    /// value.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub object: Option<String>,
 }
 
 /// The transfer running on connection `id`, when one does.
@@ -391,15 +419,13 @@ pub(crate) fn start(
 pub(crate) fn db_failed(e: &DbError) -> EngineError {
     let message = e.to_string();
     match e {
-        DbError::Server(se) => TransferError::Server {
+        DbError::Server(se) => TransferError::Server(ServerError {
             server_code: se.code.clone(),
+            message: se.message.clone(),
             detail: se.detail.clone(),
             hint: se.hint.clone(),
-            row: None,
-            line: None,
-            column: None,
-            table_column: None,
-        }
+            ..ServerError::default()
+        })
         .into_error(message),
         DbError::ConnectionLost => TransferError::ConnectionLost { row: None }.into_error(message),
         DbError::Cancelled => cancelled(),

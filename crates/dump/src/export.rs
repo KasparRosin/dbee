@@ -73,7 +73,7 @@ pub fn pg_dump_args(cmd: &mut ToolCommand, e: &PgExport) -> Result<(), CommandEr
 
 /// `"schema"."table"` as a `pg_dump` pattern: inside double quotes every character is itself (no
 /// `*`, `?` or `.` is special, case is kept), and a `"` is written `""`.
-pub fn pg_pattern(schema: &str, table: &str) -> String {
+pub(crate) fn pg_pattern(schema: &str, table: &str) -> String {
     let quote = |name: &str| format!("\"{}\"", name.replace('"', "\"\""));
     format!("{}.{}", quote(schema), quote(table))
 }
