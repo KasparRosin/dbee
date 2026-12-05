@@ -85,7 +85,11 @@ impl SideConnect {
         if stop.is_set() {
             return Err(SideError::Stopped);
         }
-        if self.config.ssl_mode == SslMode::Prefer && self.browse_tls.is_some_and(|t| t > TlsState::Off) {
+        // Raised from `prefer`: a TLS refusal is then the link taking away the TLS the browse
+        // connection got, said in dbee's words; under the user's own `require` or `verify-*` the
+        // driver's refusal stays as it is.
+        let raised = self.config.ssl_mode == SslMode::Prefer && self.browse_tls.is_some_and(|t| t > TlsState::Off);
+        if raised {
             self.config.ssl_mode = SslMode::Require;
         }
         let target = Target {
@@ -105,6 +109,10 @@ impl SideConnect {
                     Err(SideError::TlsLost)
                 }
                 Ok(conn) => Ok(conn),
+                Err(DbError::Tls(e)) if raised => {
+                    log::info!("the {} connection could not set up TLS, though the browse connection did: {e}", name(purpose));
+                    Err(SideError::TlsLost)
+                }
                 Err(e) => Err(SideError::Failed(e)),
             },
             () = stop.stopped() => Err(SideError::Stopped),
@@ -230,7 +238,7 @@ mod tests {
     }
 
     /// Under `prefer`, with TLS on the browse connection, a side connection to a link that
-    /// answers "no TLS" fails before it sends a password (Postgres) or a login (MySQL).
+    /// answers "no TLS" fails as TLS lost before it sends a password (Postgres) or a login (MySQL).
     #[test]
     fn side_connection_under_prefer_sends_no_password_without_tls() {
         let db = dbee_testkit::require_testdb!();
@@ -255,7 +263,7 @@ mod tests {
             c.config.ssl_mode = SslMode::Prefer;
             c.config.port = port;
             let got = side_select(&mut s, Purpose::Query, Arc::default());
-            assert!(matches!(got, Err(SideError::Failed(_))), "{server}: {got:?}");
+            assert_eq!(got, Err(SideError::TlsLost), "{server}: the link took TLS away");
             assert!(!sent.load(std::sync::atomic::Ordering::SeqCst), "{server}: a login went over the link without TLS");
         }
     }
