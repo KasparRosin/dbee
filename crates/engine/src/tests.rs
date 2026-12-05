@@ -1590,7 +1590,8 @@ fn words_warnings_and_step_shapes() {
             "foreignKeyDamagedBefore",
             "viewBrokenBefore",
             "settingNotCopied",
-            "sessionSettingsUnknown"
+            "sessionSettingsUnknown",
+            "columnRenamed"
         ]
         .map(|c| json!(c))
     );
@@ -1865,15 +1866,12 @@ fn one_confirmation_covers_every_loss() {
     assert!(matches!(r, Ok(Outcome::Done(_))), "{r:?}");
     assert!(s.state.connections.is_empty() && s.state.tabs.is_empty());
     assert!(stop.is_set(), "the transfer was told to stop");
-    // With a transaction, the confirmation names how it ends.
+    // With a transaction, the confirmation names how it ends: a job that ends it, then closes
+    // (the stand-in server here cannot run the ROLLBACK; the servers' tests run it).
     let mut s = m4_session(false);
     pending(&mut s, &["transferRunning", "openTransaction", "queryText"]);
-    let stop = Arc::clone(&s.state.transfers[0].stop);
     let params = json!({ "accept": ["transferRunning", "openTransaction", "queryText"], "end": "rollback" });
-    let done = s.run_blocking("connection.close", params, Duration::from_secs(10)).unwrap_or_else(|e| panic!("{e} {}", e.data()));
-    assert_eq!(done["ended"], "rollback", "{done}");
-    assert!(s.state.connections.is_empty());
-    assert!(stop.is_set());
+    assert!(matches!(s.execute("connection.close", params), Ok(Outcome::Started(_))), "accepted, not asked again");
 }
 
 /// A confirmation that covers fewer losses than are pending when it arrives answers again with

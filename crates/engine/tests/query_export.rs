@@ -653,14 +653,21 @@ fn repeated_column_names_are_renamed_in_json_jsonl_and_sql() {
             }
             assert_eq!(done["warnings"][0]["code"], "columnRenamed", "{name} {format}: {done}");
             assert_eq!(done["warnings"][0]["object"], "a_3", "{name} {format}: {done}");
+            // Each key once, in the result's order, with its own value (a number, or on SQLite,
+            // where an expression has no declared type, its text).
+            let pairs = |row: &Json| -> Vec<(String, String)> {
+                row.as_object().unwrap().iter().map(|(k, v)| (k.clone(), v.as_str().map_or_else(|| v.to_string(), str::to_owned))).collect()
+            };
+            let want: Vec<(String, String)> =
+                [("a", "1"), ("a_3", "2"), ("a_2", "3")].iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
             match format {
                 "json" => {
                     let v: Json = serde_json::from_str(&text).unwrap();
-                    assert_eq!(v, json!([{ "a": 1, "a_3": 2, "a_2": 3 }]), "{name}: {text}");
+                    assert_eq!(pairs(&v[0]), want, "{name}: {text}");
                 }
                 "jsonl" => {
                     let v: Json = serde_json::from_str(text.trim()).unwrap();
-                    assert_eq!(v, json!({ "a": 1, "a_3": 2, "a_2": 3 }), "{name}: {text}");
+                    assert_eq!(pairs(&v), want, "{name}: {text}");
                 }
                 _ => assert!(text.contains("a_3") && text.contains("a_2"), "{name}: {text}"),
             }
