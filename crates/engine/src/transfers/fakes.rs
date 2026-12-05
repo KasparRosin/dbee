@@ -698,6 +698,13 @@ fn file_facts(case: &str, kind: DbKind, database: &str, restore: Option<ToolStat
         has_drops: true,
         has_owners: kind == DbKind::Postgres,
         fits: true,
+        suggested_name: Some(dbee_dump::inspect::suggested_name(
+            Some(database),
+            Some("2026-12-01 14:30:00"),
+            None,
+            &[],
+            dbee_dump::inspect::PG_NAME_BYTES,
+        )),
         ..FileFacts::default()
     };
     let archive = || {
