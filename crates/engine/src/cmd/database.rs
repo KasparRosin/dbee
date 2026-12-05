@@ -613,6 +613,11 @@ fn export(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
     if dbee_dump::secrets::pgpass_line(&password).is_err() {
         return Err(export::password_unfit());
     }
+    // Armed, the fake runs from here on: after every real refusal (fakes-howto "What the fakes are").
+    #[cfg(feature = "fakes")]
+    if s.fakes.is_some() {
+        return Err(comes_later());
+    }
     let pick = load_tool_pick(s.config_dir.as_deref(), ToolFamily::Postgres).map(|p| (ToolFamily::Postgres, p));
     let env = match &s.allowed_dirs {
         // An isolated run starts no program outside its folders and `DBEE_TOOLS_PATH` (arch §3.2).
