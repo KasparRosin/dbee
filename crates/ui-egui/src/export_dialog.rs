@@ -264,7 +264,8 @@ impl ExportForm {
     }
 
     /// The form for `schema.exportTables`' dialog data `data` (`exportTables`, flows §2.5): every
-    /// table ticked, FOLDER a new folder `<schema>-<stamp>` in the last export folder.
+    /// table ticked, FOLDER the engine's `suggested` new folder (`<schema>-<stamp>`) in the last
+    /// export folder (`suggestedFolder`). The engine makes the folder on EXPORT, not the window.
     pub(crate) fn tables(data: &Json) -> ExportForm {
         let schema = data["schema"].as_str().unwrap_or_default().to_owned();
         let names: Vec<String> =
@@ -273,7 +274,7 @@ impl ExportForm {
         let format = options["format"].as_str().and_then(Format::from_id).unwrap_or(Format::Csv);
         let delimiter = options["delimiter"].as_str().filter(|d| DELIMITERS.iter().any(|(c, ..)| c == d)).unwrap_or(",").to_owned();
         let base = data["suggestedFolder"].as_str().map(PathBuf::from).or_else(default_folder).unwrap_or_default();
-        let folder = format!("{}-{}", schema.replace(['/', '\\'], "_"), stamp());
+        let folder = data["suggested"].as_str().filter(|s| !s.is_empty() && !s.contains(['/', '\\'])).unwrap_or(&schema).to_owned();
         ExportForm {
             connection: data["connection"].clone(),
             scope: Words::from("One file per table from ").name(schema.as_str()).plain(", into a folder."),
@@ -441,21 +442,6 @@ impl ExportForm {
         }
     }
 
-    /// FOLDER made, when it is a new one in a folder that is there (flows §2.5: "made on
-    /// EXPORT"); an error about it in the dialog's words. Outside an isolated run's folders it
-    /// makes nothing: the engine refuses the path.
-    fn make_folder(&self) -> Result<(), String> {
-        let path = self.path();
-        if !self.several() || path.is_dir() || !self.may_look(&path) {
-            return Ok(());
-        }
-        std::fs::create_dir(&path).map_err(|e| match e.kind() {
-            std::io::ErrorKind::PermissionDenied => "dbee can't write here: permission denied.".to_owned(),
-            std::io::ErrorKind::AlreadyExists => "A file has this name: name a folder.".to_owned(),
-            _ => crate::app::sentence(&format!("dbee couldn't make the folder: {e}")),
-        })
-    }
-
     /// What CHOOSE's picker asks for: FILE's folder and name, this format's files first; for
     /// several tables a folder, starting in FOLDER's parent.
     fn ask(&self) -> Ask {
@@ -501,7 +487,7 @@ pub(crate) fn untilde(text: &str) -> PathBuf {
 }
 
 /// `2026-12-05-1432`: now, in UTC, as the engine stamps a suggested file name (it reads no time
-/// zone yet). The several tables' dialog data has no suggested folder name, so the window makes it.
+/// zone yet). The database export's dialog names its file itself (flows-db §2.3), with this stamp.
 pub(crate) fn stamp() -> String {
     let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     civil(secs)
@@ -798,19 +784,17 @@ fn differs(ui: &mut Ui, items: &[(String, String)], tags: &mut Tags) {
     ui.add_space(DIALOG_BODY_GAP);
 }
 
-/// EXPORT pressed: the params (several tables' new folder made), or the reason under FILE,
-/// scrolled into view each time, the same words too (the user may have scrolled away).
+/// EXPORT pressed: the params, or the reason under FILE, scrolled into view each time, the same
+/// words too (the user may have scrolled away).
 fn export(form: &mut ExportForm) -> Act {
-    let why = match form.params() {
-        Ok(params) => match form.make_folder() {
-            Ok(()) => return Act::Export(form.command(), params),
-            Err(why) => why,
-        },
-        Err(why) => why.to_owned(),
-    };
-    form.error = Some(why);
-    form.error_seen = None;
-    Act::None
+    match form.params() {
+        Ok(params) => Act::Export(form.command(), params),
+        Err(why) => {
+            form.error = Some(why.to_owned());
+            form.error_seen = None;
+            Act::None
+        }
+    }
 }
 
 /// The options row of `form`'s format: as tall as [`OPTIONS_H`] whatever it holds, or in a short
@@ -997,18 +981,18 @@ mod tests {
         assert!(free.there());
     }
 
-    /// Several tables: the ticked names into FOLDER, a new folder `<schema>-<stamp>` in the last
-    /// export folder; no TABLE NAME; `force` only once the engine said files are there.
+    /// Several tables: the ticked names into FOLDER, the engine's suggested new folder in the last
+    /// export folder; no TABLE NAME; `force` only once the engine said files are there. The window
+    /// makes no folder: the engine does, so a refused or cancelled export leaves none behind.
     #[test]
-    fn several_tables_send_the_ticked_names_into_a_folder() {
+    fn several_tables_send_the_ticked_names_into_the_engines_folder() {
         let home = dbee_testkit::temp_home(None, None);
         let data = json!({ "connection": 1, "schema": "shop", "tables": [{ "name": "orders", "kind": "table" }, { "name": "customers" }],
-                           "suggestedFolder": "/tmp/x", "options": { "format": "sql" } });
+                           "suggestedFolder": "/tmp/x", "suggested": "shop-2026-12-05-1432", "options": { "format": "sql" } });
         let mut form = ExportForm::tables(&data);
         assert_eq!((form.name(), form.command()), ("exportTables", "schema.exportTables"));
         assert_eq!(form.scope.to_string(), "One file per table from shop, into a folder.");
-        let name = form.file.strip_prefix("/tmp/x/shop-").unwrap_or_default();
-        assert_eq!(name.len(), "2026-12-05-1432".len(), "{}", form.file);
+        assert_eq!(form.file, "/tmp/x/shop-2026-12-05-1432", "the engine's name, not one of the window's own");
         let folder = home.home.join("out");
         form.file = folder.display().to_string();
         if let Target::Tables { ticked, .. } = &mut form.target {
@@ -1021,8 +1005,8 @@ mod tests {
         assert_eq!(form.params().unwrap()["force"], json!(true), "after overwriteFiles");
         form.typed_file();
         assert!(!form.replace, "a new FOLDER asks again");
-        assert_eq!(form.make_folder(), Ok(()));
-        assert!(folder.is_dir(), "made on EXPORT");
+        assert!(matches!(export(&mut form), Act::Export("schema.exportTables", _)));
+        assert!(!folder.exists(), "EXPORT makes no folder: the engine does");
         assert_eq!(civil(1_796_481_120), "2026-12-05-1432");
         assert_eq!(civil(0), "1970-01-01-0000");
     }

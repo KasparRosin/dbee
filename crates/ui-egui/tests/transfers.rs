@@ -428,11 +428,12 @@ fn nothing_ticked_turns_export_off() {
     assert_ne!(ui.tag("dialog-ok").and_then(|t| t.get("enabled").cloned()), Some(json!(false)), "EXPORT on");
 }
 
+/// Unarmed: the real `schema.exportTables` writes the ticked tables into a new folder, which the
+/// engine makes (not the window), and the notice counts them.
 #[test]
-fn several_tables_export_into_a_new_folder_and_say_their_counts() {
+fn several_tables_export_for_real_into_a_new_folder_and_say_their_counts() {
     let db = dbee_testkit::require_testdb!();
     let mut ui = on_orders(db);
-    ui.execute("test.fakeTransfer", json!({ "ms": 600 }));
     tables_dialog(&mut ui);
     ui.click("dialog-tables-all");
     ui.frame();
@@ -447,11 +448,32 @@ fn several_tables_export_into_a_new_folder_and_say_their_counts() {
     ui.frame();
     assert!(dialog(&mut ui).is_null(), "EXPORT started it");
     ui.until("the notice", |ui| ui.tag("notice").is_some());
-    assert_eq!(ui.value("notice"), json!("Exported 2 tables, 48,210 rows, to shop-out"));
+    let said = ui.value("notice");
+    let said = said.as_str().unwrap_or_default();
+    assert!(said.starts_with("Exported 2 tables, ") && said.ends_with(" rows, to shop-out"), "{said}");
     assert_eq!(ui.value("notice-action"), json!("Open folder"));
     for t in &picked {
         assert!(folder.join(format!("shop.{t}.csv")).exists(), "{t}'s file in the new folder");
     }
+}
+
+/// The folder FOLDER names is the engine's to make: a cancelled export leaves none behind, and the
+/// name FOLDER opens on is the engine's `suggested`.
+#[test]
+fn a_cancelled_export_of_several_tables_leaves_no_folder() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = on_orders(db);
+    ui.execute("test.fakeTransfer", json!({ "ms": 60000, "stopMs": 300, "dialogs": { "exportTables": { "suggested": "shop-from-the-engine" } } }));
+    tables_dialog(&mut ui);
+    let folder = ui.value("dialog-folder");
+    assert!(folder.as_str().is_some_and(|f| f.ends_with("/shop-from-the-engine")), "the engine's name: {folder}");
+    let folder = ui.home.home.join("never-made");
+    type_folder(&mut ui, &folder);
+    ui.click("dialog-ok");
+    ui.until("CANCEL in the footer", |ui| ui.tag("status-cancel").is_some() && ui.tag("status-transfer").is_some());
+    ui.click("status-cancel");
+    ui.until("the transfer gone", |ui| ui.document()["transfers"] == json!([]));
+    assert!(!folder.exists(), "no folder made by the window");
 }
 
 #[test]
