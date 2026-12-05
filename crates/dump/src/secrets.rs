@@ -16,8 +16,8 @@
 //! Each folder holds a `lock` file its process keeps locked while the folder is in use. The sweep
 //! removes a folder only when it is a real folder (not a link) of this user, named exactly by the
 //! pattern, holding only these files (regular files, not links), its lock is free (its process
-//! is gone, whatever its pid was reused for), and it is at least ten minutes old (a younger one's
-//! process may not have locked it yet).
+//! is gone, whatever its pid was reused for), and it is at least ten seconds old (a younger one's
+//! process may not have locked it yet: it does so right after making it).
 
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -42,8 +42,9 @@ pub const PASSWORD_MAX: usize = 1024;
 /// The most entries of the temp folder the sweep looks at.
 const SWEEP_SCAN_MAX: usize = 10_000;
 /// A run folder whose lock is free, or not made yet, is swept only once it is this old: a younger
-/// one's process may be between making it and locking it.
-const UNLOCKED_AGE: std::time::Duration = std::time::Duration::from_secs(600);
+/// one's process may be between making it and locking it, which takes milliseconds. Short, so a
+/// dead run's password file does not wait long for the next run's sweep.
+const UNLOCKED_AGE: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Why a password file could not be made.
 #[derive(Debug)]
