@@ -86,7 +86,6 @@ pub(crate) struct Pickers {
 
 impl Pickers {
     /// The answer for `ticket`, when it came this frame.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the export and import screens take these (ui-work S2, S4, S6, S10, S17)"))]
     pub(crate) fn take(&mut self, ticket: u64) -> Option<Answer> {
         match self.arrived.take() {
             Some((t, answer)) if t == ticket => Some(answer),
@@ -234,7 +233,6 @@ pub(crate) fn poll(pickers: &mut Pickers, conn: &mut ConnScreen, ctx: &egui::Con
 
 /// Opens the picker `ask` describes for a screen, unless one is open already; the ticket its
 /// answer comes with ([`Pickers::take`]), or what to say instead.
-#[cfg_attr(not(test), expect(dead_code, reason = "the export and import screens open these (ui-work S2, S4, S6, S10, S17)"))]
 pub(crate) fn open(pickers: &mut Pickers, ask: Ask, ctx: &egui::Context) -> Result<u64, String> {
     if pickers.open.is_some() {
         return Err(ALREADY_OPEN.to_owned());

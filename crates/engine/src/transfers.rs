@@ -9,7 +9,7 @@
 //! there too), and writes its files through `dbee_driver::PartFile`. Its [`Progress`] and [`Step`]
 //! are the driver crate's (`dbee_driver::transfer`), so the drivers and the tool runner write them.
 //!
-//! The skeleton (M4.1) holds the types and the checks; the jobs come with their commands' cards.
+//! [`start`] runs a transfer's job and lists it while it runs; the work itself is its command's.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -25,8 +25,10 @@ use serde_json::json;
 pub(crate) mod fakes;
 pub(crate) mod side;
 
+use dbee_driver::DbError;
+
 use crate::jobs::Stop;
-use crate::{ConnectionId, JobId, Json, Session, TabId};
+use crate::{ConnectionId, EngineError, JobId, Json, Session, TabId};
 
 /// What a transfer moves.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -110,6 +112,16 @@ pub struct Transfer {
 }
 
 impl Transfer {
+    /// A cancel was asked for and the transfer has not ended yet (`STOPPING`).
+    pub fn stopping(&self) -> bool {
+        self.stop.is_set()
+    }
+
+    /// It can still be cancelled: false only while it commits.
+    pub fn cancellable(&self) -> bool {
+        self.progress.words().1 != Some(Step::Committing)
+    }
+
     /// As `document.inspect` lists it (arch §3.3), with its progress.
     pub fn summary(&self) -> Json {
         let p = &self.progress;
@@ -130,7 +142,7 @@ impl Transfer {
             "object": object,
             "step": step.map(Step::id),
             "cancellable": step != Some(Step::Committing),
-            "stopping": self.stop.is_set(),
+            "stopping": self.stopping(),
             "ms": u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX),
         })
     }
@@ -313,4 +325,96 @@ pub(crate) fn cancel(s: &mut Session, params: &Json, exports: bool) -> Result<cr
             if sent { json!({ "job": t.job, "sent": true }) } else { json!({ "job": t.job, "sent": false, "stopping": true }) }
         }
     }))
+}
+
+/// What a transfer is, for [`start`].
+pub(crate) struct Started {
+    pub kind: TransferKind,
+    pub connection: ConnectionId,
+    pub from: TransferFrom,
+    pub file: Option<PathBuf>,
+    /// What `export.cancel` and `import.cancel` set; `work` stops on it.
+    pub stop: Arc<Stop>,
+    /// What `work` writes as it goes.
+    pub progress: Arc<Progress>,
+}
+
+/// Runs `work` as the job of command `label` and lists it in
+/// [`State::transfers`](crate::State::transfers) until its result is applied. A result gets the
+/// job's `job`, `ms` and `warnings` (none yet: `[]`), and `then` runs with it; an error stays as
+/// it is. Either is kept as [`State::last_transfer`](crate::State::last_transfer). When the
+/// connection closed meanwhile, the result is dropped.
+pub(crate) fn start(
+    s: &mut Session,
+    label: &'static str,
+    t: Started,
+    work: impl Future<Output = Result<Json, EngineError>> + Send + 'static,
+    then: impl FnOnce(&mut Session) + Send + 'static,
+) -> JobId {
+    let Started { kind, connection, from, file, stop, progress } = t;
+    let started = Instant::now();
+    let job = s.spawn_stoppable_job(label, Arc::clone(&stop), async move {
+        let r = work.await;
+        let apply: crate::Apply = Box::new(move |s: &mut Session| {
+            let job = s.applying_job();
+            let Some(at) = s.state.transfers.iter().position(|t| Some(t.job) == job) else {
+                return Ok(crate::cmd::ignored());
+            };
+            s.state.transfers.remove(at);
+            let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let r = r.map(|mut v| {
+                if let Some(m) = v.as_object_mut() {
+                    m.insert("job".into(), json!(job));
+                    m.insert("ms".into(), json!(ms));
+                    m.entry("warnings").or_insert(json!([]));
+                }
+                v
+            });
+            s.state.last_transfer = Some(match &r {
+                Ok(v) => v.clone(),
+                Err(e) => json!({ "code": e.code(), "message": e.to_string(), "data": e.data() }),
+            });
+            if r.is_ok() {
+                then(s);
+            }
+            r
+        });
+        apply
+    });
+    s.state.transfers.push(Transfer { job, kind, connection, from, file, started: Instant::now(), stop, progress });
+    job
+}
+
+/// A database error in a transfer as its command answers it (contract §3.5): the server's error
+/// with its code, detail and hint; a lost connection; a cancel; else the connection's own error
+/// (a side connection that could not log in, its tunnel, …).
+pub(crate) fn db_failed(e: &DbError) -> EngineError {
+    let message = e.to_string();
+    match e {
+        DbError::Server(se) => TransferError::Server {
+            server_code: se.code.clone(),
+            detail: se.detail.clone(),
+            hint: se.hint.clone(),
+            row: None,
+            line: None,
+            column: None,
+            table_column: None,
+        }
+        .into_error(message),
+        DbError::ConnectionLost => TransferError::ConnectionLost { row: None }.into_error(message),
+        DbError::Cancelled => cancelled(),
+        _ => crate::cmd::connection::db_error(e),
+    }
+}
+
+/// `cancelled`: what a stopped transfer answers.
+pub(crate) fn cancelled() -> EngineError {
+    TransferError::Cancelled {}.into_error("Cancelled; nothing was written or changed.")
+}
+
+/// `file`: `path` could not be written, as the system said (`os`).
+pub(crate) fn file_failed(path: &std::path::Path, os: impl Into<String>) -> EngineError {
+    let os = os.into();
+    let message = format!("{} cannot be written: {os}", path.display());
+    TransferError::File { path: path.to_owned(), os }.into_error(message)
 }

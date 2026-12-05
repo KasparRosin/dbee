@@ -1,0 +1,750 @@
+//! The export dialog of one table or a query result (flows §2.1–§2.4, §2.6): `table.export`'s
+//! `export` dialog, opened from File ▸ Export Table…, the table bar's EXPORT and the tree's
+//! Export…; and `query.export`'s `queryExport`, from Query ▸ Export Result… and the result bar's
+//! EXPORT. A query result's text line says whether all its rows are held, the query runs again
+//! to write them (with the list of what the fresh session lacks, `differs`), or only the rows
+//! shown are saved and why (`rows: "shown"` is then sent).
+//!
+//! Title `Export`; a text line saying what is exported (never a control); FORMAT (CSV, JSON, JSON
+//! LINES, SQL), the format's options in a row that keeps its height so the buttons never move
+//! (CSV: DELIMITER and Header row; JSON and JSON Lines: one grey line; SQL: TABLE NAME); FILE,
+//! prefilled with the engine's suggested name in the last export folder (`~` for the home), with
+//! CHOOSE beside it; then CANCEL and EXPORT. Changing FORMAT changes the extension unless one of
+//! another format was typed.
+//!
+//! EXPORT writes straight to FILE (flows §7 #4). Before it runs: an empty FILE keeps it off; a
+//! folder that is not there is said under FILE, and the dialog stays. A file already there reads
+//! `Replaces the file there.` under FILE, and EXPORT then replaces it (`force`) without asking
+//! again. The window only asks the file system whether the folder and the file are there; the
+//! engine writes the file. An error the command answers at once about the path (outside the
+//! folders an isolated run may write, `file`) shows under FILE too; any other closes the dialog
+//! into a notice. Enter presses EXPORT (except on a focused CANCEL or CHOOSE), Escape CANCEL.
+//!
+//! Automation ids: `dialog-text` (value: the line as plain words), `dialog-format` (value: `csv`,
+//! `json`, `jsonl`, `sql`) and its segments `dialog-format-<id>`, `dialog-delimiter` (value: `,`,
+//! `;` or a tab) and its rows `dialog-delimiter-comma`, `-semicolon`, `-tab`, `dialog-header`,
+//! `dialog-format-note` (JSON's grey line), `dialog-sql-table`, `dialog-differs` (value: the items, `[{code, message}]`), `dialog-file` (value: as shown),
+//! `dialog-choose`, `dialog-file-error`, `dialog-file-note`, `dialog-ok`, `dialog-cancel`.
+
+use std::path::{Path, PathBuf};
+
+use dbee_engine::{EngineError, Json, Need};
+use egui::{Key, Ui};
+use serde_json::json;
+
+use crate::automation::Tags;
+use crate::components::button::BoxButton;
+use crate::components::checkbox::Checkbox;
+use crate::components::dialog::{self, Button};
+use crate::components::dropdown::Dropdown;
+use crate::components::input::{Field, Input, label};
+use crate::components::menu::Item;
+use crate::components::segmented::Segmented;
+use crate::components::tooltip::Hint;
+use crate::connections::tilde;
+use crate::picker::{self, Answer, Ask, Wanted};
+use crate::theme::size::{BUTTON_GAP, CHECKBOX_GAP, DIALOG_BODY_GAP, FIELD_GAP, INPUT_H};
+use crate::theme::{self, Text, Words};
+use crate::tree::thousands;
+
+/// The formats, as FORMAT offers them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Format {
+    Csv,
+    Json,
+    Jsonl,
+    Sql,
+}
+
+impl Format {
+    const ALL: [Format; 4] = [Format::Csv, Format::Json, Format::Jsonl, Format::Sql];
+
+    /// Its id in the command's params (`format`) and its file extension's.
+    fn id(self) -> &'static str {
+        match self {
+            Format::Csv => "csv",
+            Format::Json => "json",
+            Format::Jsonl => "jsonl",
+            Format::Sql => "sql",
+        }
+    }
+
+    fn from_id(id: &str) -> Option<Format> {
+        Format::ALL.into_iter().find(|f| f.id() == id)
+    }
+}
+
+/// FORMAT's segments.
+const FORMATS: [(Format, &str); 4] = [(Format::Csv, "CSV"), (Format::Json, "JSON"), (Format::Jsonl, "JSON Lines"), (Format::Sql, "SQL")];
+
+/// DELIMITER's choices: the character, its words, its row's id.
+const DELIMITERS: [(&str, &str, &str); 3] = [(",", "Comma", "comma"), (";", "Semicolon", "semicolon"), ("\t", "Tab", "tab")];
+
+/// The options row's height, kept for every format so the buttons never move (flows §2.2).
+const OPTIONS_H: f32 = 46.0;
+/// DELIMITER's width, TABLE NAME's, and FILE's least (it takes the row less CHOOSE).
+const DELIMITER_W: f32 = 140.0;
+const SQL_TABLE_W: f32 = 240.0;
+const FILE_W: f32 = 324.0;
+/// Under this window height the options row takes only what its format needs (flows §6).
+const SHORT_WINDOW: f32 = 480.0;
+
+/// What the dialog says when the folder FILE names is not there.
+const NO_FOLDER: &str = "This folder doesn't exist.";
+/// What it says under FILE when the file is there.
+const REPLACES: &str = "Replaces the file there.";
+/// What it says when FILE is not a whole path.
+const NOT_WHOLE: &str = "Give the file's whole path, from the top folder.";
+
+/// What the dialog exports: a table (`table.export`'s `export`) or a query tab's result
+/// (`query.export`'s `queryExport`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Target {
+    Table {
+        schema: String,
+        table: String,
+    },
+    /// Result `result` of tab `tab`; `shown`: only the rows shown are written (`rows: "shown"`),
+    /// because the result is cut and the engine won't run the statement again.
+    Query {
+        tab: u64,
+        result: u64,
+        shown: bool,
+    },
+}
+
+/// The export dialog's state, from the engine's dialog data: what is exported, how its tab shows
+/// it, and what the user chose so far.
+#[derive(Debug)]
+pub(crate) struct ExportForm {
+    connection: Json,
+    target: Target,
+    /// The text line: what is exported.
+    scope: Words,
+    /// What a re-run can't copy of the tab's session (`differs`): each item's code and message.
+    differs: Vec<(String, String)>,
+    format: Format,
+    delimiter: String,
+    header: bool,
+    sql_table: String,
+    /// FILE as shown and typed (`~` for the home).
+    file: String,
+    /// An extension of another format was typed: FORMAT no longer changes it.
+    typed: bool,
+    error: Option<String>,
+    /// The error last scrolled into view: a new one is, once (the body may scroll, flows §6).
+    error_seen: Option<String>,
+    /// FILE as last looked at, and whether a file is there.
+    checked: Option<(String, bool)>,
+    /// The ticket of CHOOSE's picker while it is open.
+    ticket: Option<u64>,
+}
+
+/// What the dialog asked for this frame.
+pub(crate) enum Act {
+    None,
+    Cancel,
+    /// Run this command (`table.export`, `query.export`) with these params.
+    Export(&'static str, Json),
+}
+
+impl ExportForm {
+    /// The form for the engine's dialog data `data`; `on_tab` when the active tab is a table tab
+    /// of this table (the text line then speaks of its filters and staged changes).
+    pub(crate) fn new(data: &Json, on_tab: bool) -> ExportForm {
+        let text = |key: &str| data[key].as_str().unwrap_or_default().to_owned();
+        let (schema, table) = (text("schema"), text("table"));
+        let options = &data["options"];
+        let format = options["format"].as_str().and_then(Format::from_id).unwrap_or(Format::Csv);
+        let delimiter = options["delimiter"].as_str().filter(|d| DELIMITERS.iter().any(|(c, ..)| c == d)).unwrap_or(",").to_owned();
+        let header = options["header"].as_bool().unwrap_or(true);
+        let folder = data["folder"].as_str().map(PathBuf::from).or_else(default_folder).unwrap_or_default();
+        let name = data["suggested"]
+            .as_str()
+            .filter(|s| !s.is_empty() && !s.contains(['/', '\\']))
+            .map_or_else(|| format!("{}.{}", qualified(&schema, &table), format.id()), str::to_owned);
+        let file = tilde(&folder.join(name).display().to_string());
+        let scope = scope(&qualified(&schema, &table), on_tab, data["filtered"] == true, data["total"].as_u64(), data["staged"] == true);
+        ExportForm {
+            connection: data["connection"].clone(),
+            sql_table: table.clone(),
+            target: Target::Table { schema, table },
+            scope,
+            differs: Vec::new(),
+            format,
+            delimiter,
+            header,
+            file,
+            typed: false,
+            error: None,
+            error_seen: None,
+            checked: None,
+            ticket: None,
+        }
+    }
+
+    /// The form for `query.export`'s dialog data `data` (`queryExport`): the result's name as its
+    /// result tab's title reads (`title`), the query tab's title (`tab_title`, TABLE NAME's start:
+    /// `Query 1` → `query_1`) and the rows the server sent (`seen`, for a cut result).
+    pub(crate) fn query(data: &Json, title: &str, tab_title: &str, seen: Option<u64>) -> ExportForm {
+        let options = &data["options"];
+        let format = options["format"].as_str().and_then(Format::from_id).unwrap_or(Format::Csv);
+        let delimiter = options["delimiter"].as_str().filter(|d| DELIMITERS.iter().any(|(c, ..)| c == d)).unwrap_or(",").to_owned();
+        let sql_table = sql_name(tab_title);
+        let folder = data["folder"].as_str().map(PathBuf::from).or_else(default_folder).unwrap_or_default();
+        let name = data["suggested"]
+            .as_str()
+            .filter(|s| !s.is_empty() && !s.contains(['/', '\\']))
+            .map_or_else(|| format!("{sql_table}.{}", format.id()), str::to_owned);
+        let shown = data["shown"].as_u64().unwrap_or(0);
+        let complete = data["complete"] != false;
+        let rerun = data["rerun"] == true;
+        let why = (data["why"]["code"].as_str().unwrap_or_default(), data["why"]["message"].as_str().unwrap_or_default());
+        let differs = if complete || !rerun {
+            Vec::new()
+        } else {
+            data["differs"]
+                .as_array()
+                .map(|items| {
+                    items
+                        .iter()
+                        .map(|i| (i["code"].as_str().unwrap_or_default().to_owned(), i["message"].as_str().unwrap_or_default().to_owned()))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        ExportForm {
+            connection: Json::Null,
+            target: Target::Query {
+                tab: data["tab"].as_u64().unwrap_or(0),
+                result: data["result"].as_u64().unwrap_or(0),
+                shown: !complete && !rerun,
+            },
+            scope: query_scope(title, shown, complete, rerun, seen, why),
+            differs,
+            format,
+            delimiter,
+            header: options["header"].as_bool().unwrap_or(true),
+            sql_table,
+            file: tilde(&folder.join(name).display().to_string()),
+            typed: false,
+            error: None,
+            error_seen: None,
+            checked: None,
+            ticket: None,
+        }
+    }
+
+    /// The name `ui.inspect` reports for the dialog.
+    pub(crate) fn name(&self) -> &'static str {
+        match self.target {
+            Target::Table { .. } => "export",
+            Target::Query { .. } => "queryExport",
+        }
+    }
+
+    /// The command EXPORT runs.
+    fn command(&self) -> &'static str {
+        match self.target {
+            Target::Table { .. } => "table.export",
+            Target::Query { .. } => "query.export",
+        }
+    }
+
+    /// FORMAT changed to `format`: the extension follows unless another was typed.
+    fn set_format(&mut self, format: Format) {
+        if format == self.format {
+            return;
+        }
+        let old = format!(".{}", self.format.id());
+        if !self.typed
+            && let Some(stem) = self.file.strip_suffix(&old)
+        {
+            self.file = format!("{stem}.{}", format.id());
+        }
+        self.format = format;
+    }
+
+    /// FILE was typed: an extension of no format, or of another than FORMAT's, is the user's.
+    fn typed_file(&mut self) {
+        let ext = Path::new(&self.file).extension().and_then(|e| e.to_str()).unwrap_or_default().to_owned();
+        self.typed = ext != self.format.id();
+        self.error = None;
+    }
+
+    /// FILE as a path: `~` the home.
+    fn path(&self) -> PathBuf {
+        untilde(self.file.trim())
+    }
+
+    /// Whether a file is at FILE now (asked once per text typed).
+    fn there(&mut self) -> bool {
+        let text = self.file.trim().to_owned();
+        match &self.checked {
+            Some((t, there)) if *t == text => *there,
+            _ => {
+                let there = !text.is_empty() && self.path().is_file();
+                self.checked = Some((text, there));
+                there
+            }
+        }
+    }
+
+    /// The params EXPORT runs `table.export` with, or why it cannot run yet (said under FILE).
+    fn params(&mut self) -> Result<Json, &'static str> {
+        let path = self.path();
+        if !path.is_absolute() {
+            return Err(NOT_WHOLE);
+        }
+        if !path.parent().is_some_and(Path::is_dir) {
+            return Err(NO_FOLDER);
+        }
+        let mut params = json!({ "format": self.format.id(), "path": path, "force": self.there() });
+        match &self.target {
+            Target::Table { schema, table } => {
+                params["schema"] = json!(schema);
+                params["table"] = json!(table);
+            }
+            Target::Query { tab, result, shown } => {
+                params["tab"] = json!(tab);
+                params["result"] = json!(result);
+                if *shown {
+                    params["rows"] = json!("shown");
+                }
+            }
+        }
+        if !self.connection.is_null() {
+            params["connection"] = self.connection.clone();
+        }
+        match self.format {
+            Format::Csv => {
+                params["delimiter"] = json!(self.delimiter);
+                params["header"] = json!(self.header);
+            }
+            Format::Sql => params["sqlTable"] = json!(self.sql_table.trim()),
+            Format::Json | Format::Jsonl => {}
+        }
+        Ok(params)
+    }
+
+    /// EXPORT was refused at once with `e`: an error about the file shows under FILE and the
+    /// dialog stays (`true`); a file found there meanwhile shows its note. Any other is not the
+    /// dialog's (`false`).
+    pub(crate) fn refused(&mut self, e: &EngineError) -> bool {
+        match e {
+            EngineError::Needs { need: Need::Confirm { what }, .. } if what == "overwriteFile" => {
+                self.checked = Some((self.file.trim().to_owned(), true));
+                true
+            }
+            EngineError::Db { code: "config" | "file", .. } | EngineError::BadParams { .. } => {
+                self.error = Some(crate::app::notice_text(e));
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The file CHOOSE's picker asks with: FILE's folder and name, this format's files first.
+    fn ask(&self) -> Ask {
+        let path = self.path();
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let filter: &'static [&'static str] = match self.format {
+            Format::Csv => &["csv"],
+            Format::Json => &["json"],
+            Format::Jsonl => &["jsonl"],
+            Format::Sql => &["sql"],
+        };
+        let words = FORMATS.iter().find(|(f, _)| *f == self.format).map_or("", |(_, w)| w);
+        Ask {
+            title: "Export to",
+            wanted: Wanted::Save { name },
+            dir: path.parent().map(Path::to_path_buf),
+            filters: vec![(words.to_owned(), filter)],
+        }
+    }
+}
+
+/// `schema.table`, SQLite's `main.` left out.
+fn qualified(schema: &str, table: &str) -> String {
+    if schema.is_empty() || schema == "main" { table.to_owned() } else { format!("{schema}.{table}") }
+}
+
+/// The folder FILE starts in without a last export folder: Downloads, else the home.
+fn default_folder() -> Option<PathBuf> {
+    let home = dbee_config::home_dir()?;
+    let downloads = home.join("Downloads");
+    Some(if downloads.is_dir() { downloads } else { home })
+}
+
+/// `text` as a path, a leading `~` being the home.
+fn untilde(text: &str) -> PathBuf {
+    match (text.strip_prefix('~'), dbee_config::home_dir()) {
+        (Some(rest), Some(home)) if rest.is_empty() || rest.starts_with(['/', '\\']) => home.join(rest.trim_start_matches(['/', '\\'])),
+        _ => PathBuf::from(text),
+    }
+}
+
+/// The text line (flows §2.3): `All 48,210 rows of `shop.orders`.`, `48,210 rows of … matching the
+/// filters.`, `Every row of … matching the filters.` with no exact count, `All rows of ….` from
+/// the tree; a table tab's staged changes are not in it.
+fn scope(name: &str, on_tab: bool, filtered: bool, total: Option<u64>, staged: bool) -> Words {
+    let words = match (on_tab, filtered, total) {
+        (true, true, Some(n)) => Words::from(format!("{} rows of ", thousands(n))).name(name).plain(" matching the filters."),
+        (true, true, None) => Words::from("Every row of ").name(name).plain(" matching the filters."),
+        (true, false, Some(n)) => Words::from(format!("All {} rows of ", thousands(n))).name(name).plain("."),
+        _ => Words::from("All rows of ").name(name).plain("."),
+    };
+    if on_tab && staged { words.plain(" The staged changes aren't in it.") } else { words }
+}
+
+/// TABLE NAME's start for a query result: the query tab's title in lower case, each run of
+/// spaces and symbols one `_` (`Query 1` → `query_1`).
+fn sql_name(tab_title: &str) -> String {
+    let mut name = String::new();
+    for c in tab_title.trim().chars() {
+        if c.is_alphanumeric() {
+            name.extend(c.to_lowercase());
+        } else if !name.ends_with('_') {
+            name.push('_');
+        }
+    }
+    let name = name.trim_matches('_');
+    if name.is_empty() { "query".to_owned() } else { name.to_owned() }
+}
+
+/// `n rows` / `1 row`.
+fn rows(n: u64) -> String {
+    if n == 1 { "1 row".to_owned() } else { format!("{} rows", thousands(n)) }
+}
+
+/// A query result's text line (flows §2.3): all of it held (`The 13 rows of `select … orders`.`);
+/// cut and run again (`All 250,000 rows of …. The query runs again to write them.`); cut and not
+/// run again, why in the words of the engine's `why` code (its `message` for a code this window
+/// does not know), then `only the 10,000 rows shown are saved.`
+fn query_scope(title: &str, shown: u64, complete: bool, rerun: bool, seen: Option<u64>, (code, message): (&str, &str)) -> Words {
+    if complete {
+        let the = if shown == 1 { "The 1 row of ".to_owned() } else { format!("The {} of ", rows(shown)) };
+        return Words::from(the).name(title).plain(".");
+    }
+    if rerun {
+        let all = match seen {
+            Some(n) => format!("All {} of ", rows(n)),
+            None => "All rows of ".to_owned(),
+        };
+        return Words::from(all).name(title).plain(". The query runs again to write them.");
+    }
+    let saved = format!("only the {} shown {} saved.", rows(shown), if shown == 1 { "is" } else { "are" });
+    let why = match code {
+        "changesData" => "This statement may change data, so it won't run again: ".to_owned(),
+        "locksRows" => "This statement locks rows, so it won't run again: ".to_owned(),
+        "databaseUnknown" => "dbee can't tell which database this ran in, so it won't run again: ".to_owned(),
+        "settingsUnreadable" => "dbee can't read this tab's settings now, so the query won't run again: ".to_owned(),
+        _ => {
+            // The engine's words as they are, a sentence's first letter raised (not dbee's name).
+            let message = message.trim().trim_end_matches('.');
+            let mut chars = message.chars();
+            match chars.next() {
+                None => "The query won't run again: ".to_owned(),
+                Some(_) if message.starts_with("dbee ") => format!("{message}, so the query won't run again: "),
+                Some(first) => format!("{}{}, so the query won't run again: ", first.to_uppercase(), chars.as_str()),
+            }
+        }
+    };
+    Words::from(why).plain(saved)
+}
+
+/// The heading of the `differs` list.
+const DIFFERS: &str = "Runs again in a fresh session, without:";
+
+/// Draws the dialog for `form` and acts on it; `pickers` is the window's picker.
+pub(crate) fn draw(ctx: &egui::Context, form: &mut ExportForm, pickers: &mut picker::Pickers, tags: &mut Tags) -> Act {
+    // CHOOSE's answer, in the frame it came.
+    if let Some(answer) = form.ticket.and_then(|t| pickers.take(t)) {
+        form.ticket = None;
+        match &answer {
+            Answer::Picked(path) => {
+                form.file = tilde(&path.display().to_string());
+                form.typed_file();
+            }
+            other => form.error = picker::said(other).map(str::to_owned),
+        }
+    }
+    let short = ctx.content_rect().height() < SHORT_WINDOW;
+    let there = form.there();
+    let mut choose = false;
+    let mut entered = false;
+    let id = egui::Id::new("dbee-dialog").with(form.name());
+    let text = form.scope.clone();
+    let shown = dialog::Dialog::new(id, "Export")
+        .text(text.clone())
+        .body(|ui, buttons| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            differs(ui, &form.differs, tags);
+            label(ui, "Format", |_| {});
+            let mut format = form.format;
+            let seg = Segmented::caps(&mut format, &FORMATS).show(ui);
+            tags.tag_value("dialog-format", &seg.row, form.format.id());
+            for ((f, _), r) in FORMATS.iter().zip(&seg.segments) {
+                tags.tag(&format!("dialog-format-{}", f.id()), r);
+            }
+            form.set_format(format);
+            ui.add_space(DIALOG_BODY_GAP);
+            options(ui, form, short, tags);
+            ui.add_space(DIALOG_BODY_GAP);
+            label(ui, "File", |_| {});
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = BUTTON_GAP;
+                // FILE takes the row less CHOOSE, so CHOOSE ends where EXPORT does.
+                let choose_w = BoxButton::outline("Choose").width(ui);
+                let width = (ui.available_width() - BUTTON_GAP - choose_w).clamp(0.0, FILE_W.max(ui.available_width()));
+                let input = Input::data(&mut form.file).id(egui::Id::new("dialog-file")).desired_width(width).error(form.error.is_some());
+                let field = Field::unlabelled(input).error(form.error.as_deref()).show(ui);
+                if field.input.changed() {
+                    form.typed_file();
+                }
+                entered = field.input.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                let whole = form.file.clone();
+                let r = field.input.hint(whole.as_str());
+                tags.tag_value("dialog-file", &r, whole.as_str());
+                if let (Some(e), Some(line)) = (&form.error, &field.error) {
+                    tags.tag_value("dialog-file-error", line, e.as_str());
+                    if form.error_seen.as_ref() != Some(e) {
+                        ui.scroll_to_rect(line.rect, None);
+                    }
+                }
+                form.error_seen.clone_from(&form.error);
+                let r = ui.add(BoxButton::outline("Choose"));
+                tags.tag("dialog-choose", &r);
+                choose = r.clicked();
+            });
+            if form.error.is_none() {
+                note_line(ui, there.then_some(REPLACES), short, tags);
+            }
+            buttons[0].enabled = !form.file.trim().is_empty() && (form.format != Format::Sql || !form.sql_table.trim().is_empty());
+        })
+        .buttons([Button::primary("Export", "dialog-ok"), Button::outline("Cancel", "dialog-cancel")])
+        .show(ctx);
+    if let Some(r) = &shown.text {
+        tags.tag_value_as("dialog-text", r, text.to_string(), true);
+    }
+    for (button, r) in &shown.buttons {
+        tags.tag_value_as(button.tag, r, button.label, button.enabled);
+    }
+    let live = shown.buttons.first().is_some_and(|(b, _)| b.enabled);
+    // Enter from anywhere but a focused button (which Enter presses itself): FILE's own Enter, or
+    // none focused.
+    let enter = entered || (ctx.memory(|m| m.focused().is_none()) && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Enter)));
+    if choose {
+        match picker::open(pickers, form.ask(), ctx) {
+            Ok(ticket) => form.ticket = Some(ticket),
+            Err(words) => form.error = Some(words),
+        }
+    }
+    match shown.pressed {
+        Some(1) => Act::Cancel,
+        Some(0) => export(form),
+        _ if enter && live => export(form),
+        _ => Act::None,
+    }
+}
+
+/// The `differs` list (flows §2.3): its heading and one line per item, each its `message`, in
+/// `small` text-muted, then the body's gap; nothing without items.
+fn differs(ui: &mut Ui, items: &[(String, String)], tags: &mut Tags) {
+    if items.is_empty() {
+        return;
+    }
+    let t = theme::tokens(ui.ctx());
+    let r = ui
+        .vertical(|ui| {
+            ui.add(egui::Label::new(Text::Small.rich(DIFFERS).color(t.text_muted)));
+            for (_, message) in items {
+                ui.add(egui::Label::new(Text::Small.rich(format!("·  {message}")).color(t.text_muted)).wrap());
+            }
+        })
+        .response;
+    let value: Vec<Json> = items.iter().map(|(code, message)| json!({ "code": code, "message": message })).collect();
+    tags.tag_value("dialog-differs", &r, Json::Array(value));
+    ui.add_space(DIALOG_BODY_GAP);
+}
+
+/// EXPORT pressed: the params, or the reason under FILE.
+fn export(form: &mut ExportForm) -> Act {
+    match form.params() {
+        Ok(params) => Act::Export(form.command(), params),
+        Err(why) => {
+            form.error = Some(why.to_owned());
+            Act::None
+        }
+    }
+}
+
+/// The options row of `form`'s format: as tall as [`OPTIONS_H`] whatever it holds, or in a short
+/// window only as tall as it needs.
+fn options(ui: &mut Ui, form: &mut ExportForm, short: bool, tags: &mut Tags) {
+    let top = ui.cursor().top();
+    match form.format {
+        Format::Csv => {
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                ui.vertical(|ui| {
+                    ui.set_width(DELIMITER_W);
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    label(ui, "Delimiter", |_| {});
+                    let words = DELIMITERS.iter().find(|(c, ..)| *c == form.delimiter).map_or("Comma", |(_, w, _)| w);
+                    let mut chosen = None;
+                    let combo = Dropdown::new("dbee-export-delimiter", words).width(DELIMITER_W).show(ui, |ui| {
+                        for (c, w, id) in DELIMITERS {
+                            let r = ui.add(Item::new(w).choice(Some(c == form.delimiter)));
+                            tags.tag_value_as(&format!("dialog-delimiter-{id}"), &r, w, true);
+                            if r.clicked() {
+                                chosen = Some(c);
+                                ui.close();
+                            }
+                        }
+                    });
+                    tags.tag_value("dialog-delimiter", &combo.response, form.delimiter.as_str());
+                    if let Some(c) = chosen {
+                        form.delimiter = c.to_owned();
+                    }
+                });
+                // The checkbox on the dropdown's centre line, 16 after it.
+                ui.add_space(2.0 * CHECKBOX_GAP);
+                ui.vertical(|ui| {
+                    ui.add_space(Text::Label.line() + FIELD_GAP + (INPUT_H - Text::Body.line()) / 2.0);
+                    let r = ui.add(Checkbox::new(&mut form.header, "Header row"));
+                    tags.tag_value("dialog-header", &r, form.header);
+                });
+            });
+        }
+        Format::Json | Format::Jsonl => {
+            let words = if form.format == Format::Json { "One array of objects." } else { "One object per line." };
+            let t = theme::tokens(ui.ctx());
+            let r = ui.add(egui::Label::new(Text::Small.rich(words).color(t.text_muted)));
+            tags.tag_value("dialog-format-note", &r, words);
+        }
+        Format::Sql => {
+            let input = Input::data(&mut form.sql_table).id(egui::Id::new("dialog-sql-table")).desired_width(SQL_TABLE_W);
+            let field = Field::new("Table name", input).show(ui);
+            let empty = form.sql_table.trim().is_empty();
+            let r = if empty { field.input.hint("Name the table for the INSERTs.") } else { field.input };
+            tags.tag_value("dialog-sql-table", &r, form.sql_table.as_str());
+        }
+    }
+    if !short {
+        let used = ui.cursor().top() - top;
+        ui.add_space((OPTIONS_H - used).max(0.0));
+    }
+}
+
+/// The grey line under FILE (`Replaces the file there.`), or its room kept; in a short window
+/// no room is kept (flows-db §7), so the body need not scroll for a line that isn't there.
+fn note_line(ui: &mut Ui, note: Option<&str>, short: bool, tags: &mut Tags) {
+    match note {
+        Some(words) => {
+            ui.add_space(FIELD_GAP);
+            let t = theme::tokens(ui.ctx());
+            let r = ui.add(egui::Label::new(Text::Small.rich(words).color(t.text_muted)));
+            tags.tag_value("dialog-file-note", &r, words);
+        }
+        None if short => {}
+        None => ui.add_space(FIELD_GAP + Text::Small.line()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn data() -> Json {
+        json!({
+            "connection": 1, "schema": "shop", "table": "orders", "filtered": false, "total": null, "staged": false,
+            "suggested": "shop.orders-2026-12-05-1432.csv", "folder": "/tmp/x", "options": { "format": "csv", "header": true, "delimiter": "," },
+        })
+    }
+
+    #[test]
+    fn the_text_line_says_what_is_exported() {
+        let say = |on_tab, filtered, total, staged| scope("shop.orders", on_tab, filtered, total, staged).to_string();
+        assert_eq!(say(true, true, Some(48_210), false), "48,210 rows of shop.orders matching the filters.");
+        assert_eq!(say(true, false, Some(48_210), false), "All 48,210 rows of shop.orders.");
+        assert_eq!(say(true, true, None, false), "Every row of shop.orders matching the filters.");
+        assert_eq!(say(true, false, None, true), "All rows of shop.orders. The staged changes aren't in it.");
+        assert_eq!(say(false, true, Some(3), true), "All rows of shop.orders.", "from the tree: the whole table");
+        assert_eq!(qualified("main", "orders"), "orders", "SQLite's main. left out");
+    }
+
+    #[test]
+    fn a_query_results_text_line_says_what_is_written() {
+        let say = |shown, complete, rerun, seen, why| query_scope("select … orders", shown, complete, rerun, seen, why).to_string();
+        let none = ("", "");
+        assert_eq!(say(13, true, false, None, none), "The 13 rows of select … orders.");
+        assert_eq!(say(1, true, false, None, none), "The 1 row of select … orders.");
+        assert_eq!(say(10_000, false, true, Some(250_000), none), "All 250,000 rows of select … orders. The query runs again to write them.");
+        assert_eq!(say(10_000, false, true, None, none), "All rows of select … orders. The query runs again to write them.");
+        assert_eq!(
+            say(10_000, false, false, None, ("locksRows", "x")),
+            "This statement locks rows, so it won't run again: only the 10,000 rows shown are saved."
+        );
+        assert_eq!(
+            say(1, false, false, None, ("comesLater", "comes later in M4")),
+            "Comes later in M4, so the query won't run again: only the 1 row shown is saved.",
+            "a code this window doesn't know: the engine's message"
+        );
+        assert_eq!(sql_name("Query 1"), "query_1");
+        assert_eq!(sql_name("  Totäl / Q3 "), "totäl_q3");
+        assert_eq!(sql_name("…"), "query");
+    }
+
+    #[test]
+    fn a_query_export_sends_rows_shown_only_when_it_wont_run_again() {
+        let home = dbee_testkit::temp_home(None, None);
+        let data = |complete: bool, rerun: bool| {
+            json!({ "tab": 7, "result": 1, "statement": "select 1", "shown": 3, "complete": complete, "rerun": rerun,
+                    "why": { "code": "locksRows", "message": "x" }, "differs": [{ "code": "transactionOpen", "message": "m" }],
+                    "suggested": null, "options": { "format": "json" } })
+        };
+        for (complete, rerun, rows, differs) in [(true, false, None, 0), (false, true, None, 1), (false, false, Some("shown"), 0)] {
+            let mut form = ExportForm::query(&data(complete, rerun), "select 1", "Query 1", Some(9));
+            assert_eq!((form.name(), form.command()), ("queryExport", "query.export"));
+            assert_eq!(form.differs.len(), differs, "differs only for a re-run");
+            form.file = home.home.join("q.json").display().to_string();
+            let p = form.params().unwrap();
+            assert_eq!((p["tab"].clone(), p["result"].clone(), p["format"].clone()), (json!(7), json!(1), json!("json")));
+            assert_eq!(p.get("rows").and_then(Json::as_str), rows, "complete {complete}, rerun {rerun}");
+            assert!(p.get("schema").is_none());
+        }
+    }
+
+    #[test]
+    fn the_extension_follows_format_unless_typed() {
+        let mut form = ExportForm::new(&data(), true);
+        assert_eq!(form.file, "/tmp/x/shop.orders-2026-12-05-1432.csv");
+        form.set_format(Format::Jsonl);
+        assert_eq!(form.file, "/tmp/x/shop.orders-2026-12-05-1432.jsonl");
+        form.file = "/tmp/x/mine.txt".into();
+        form.typed_file();
+        form.set_format(Format::Sql);
+        assert_eq!(form.file, "/tmp/x/mine.txt", "a typed extension stays");
+    }
+
+    #[test]
+    fn export_params_follow_the_format() {
+        let home = dbee_testkit::temp_home(None, None);
+        let mut form = ExportForm::new(&data(), true);
+        form.file = home.home.join("o.csv").display().to_string();
+        let p = form.params().unwrap();
+        assert_eq!(
+            (p["format"].clone(), p["delimiter"].clone(), p["header"].clone(), p["force"].clone()),
+            (json!("csv"), json!(","), json!(true), json!(false))
+        );
+        assert_eq!(p["connection"], json!(1));
+        form.set_format(Format::Sql);
+        let p = form.params().unwrap();
+        assert_eq!((p["sqlTable"].clone(), p.get("delimiter").cloned()), (json!("orders"), None));
+        form.file = home.home.join("nowhere").join("o.sql").display().to_string();
+        assert_eq!(form.params(), Err(NO_FOLDER));
+        form.file = "o.sql".into();
+        assert_eq!(form.params(), Err(NOT_WHOLE));
+    }
+}

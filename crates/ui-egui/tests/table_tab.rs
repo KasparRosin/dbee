@@ -1866,17 +1866,15 @@ fn the_table_bar_matches_ta() {
     without_the_panel(&mut ui);
     assert_eq!(ui.value("table-view-data"), true);
     assert_eq!(ui.value("table-view-structure"), false);
-    for id in ["table-import", "table-export"] {
-        assert!(!enabled(&mut ui, id), "`{id}` off until M4");
-    }
-    for id in ["table-refresh", "row-add", "table-view-data", "table-view-structure"] {
+    assert!(!enabled(&mut ui, "table-import"), "IMPORT off until its page (M4.56)");
+    for id in ["table-export", "table-refresh", "row-add", "table-view-data", "table-view-structure"] {
         assert!(enabled(&mut ui, id), "`{id}` on");
     }
     let estimate = ui.value("page-count").as_str().unwrap_or_default().to_string();
     assert!(estimate.starts_with('~') && estimate.ends_with(" rows"), "the estimate: {estimate}");
     assert_eq!(ui.value("table-rows"), format!("1–100 of {estimate}"));
     assert!(!hover_says(&mut ui, "table-view-structure", "Structure: not now, the structure view comes in a later step."), "STRUCTURE on");
-    assert!(hover_says(&mut ui, "table-export", dbee_ui_egui::components::table_bars::EXPORT_LATER), "EXPORT says why");
+    assert!(hover_says(&mut ui, "table-import", dbee_ui_egui::components::table_bars::IMPORT_LATER), "IMPORT says why");
     ui.click("page-count");
     ui.until("the count", |ui| ui.table()["total"]["exact"].is_u64());
     ui.frame();

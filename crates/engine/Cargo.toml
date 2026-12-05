@@ -25,6 +25,7 @@ dbee-ssh = { workspace = true }
 dbee-driver = { workspace = true }
 dbee-dump = { workspace = true }
 dbee-update = { workspace = true }
+dbee-transfer = { workspace = true }
 tokio = { workspace = true }
 futures-util = { workspace = true }
 serde = { workspace = true }

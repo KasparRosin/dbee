@@ -6,7 +6,8 @@
 //!   version, the link's security while it is weaker than fully checked, READ-ONLY when the
 //!   session is, SAVE CONNECTION while the saved list doesn't hold the connection (one opened
 //!   from a file, say), and at the right one activity ([`activity`]): a reconnect, the lost
-//!   connection with RECONNECT, the active tab's running job with its timer and CANCEL, or IN
+//!   connection with RECONNECT, the active tab's running job with its timer and CANCEL, the
+//!   connection's transfer (EXPORTING, IMPORTING: [`crate::transfers::activity`]), or IN
 //!   TRANSACTION;
 //! - the schema tree on the left ([`crate::tree`]);
 //! - the tabs strip, then the active tab, both from the tree's line to the window's right edge;
@@ -58,7 +59,8 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use dbee_config::ConnectionConfig;
+use dbee_config::{ConnectionConfig, DbKind};
+use dbee_engine::transfers::TransferFrom;
 use dbee_engine::{JobId, Session, State, Tab, TabId, TlsState, TransactionState, Which};
 use dbee_sql::filter::Condition;
 use egui::{Align, Frame, Layout, Rect, Sense, UiBuilder, WidgetInfo, WidgetType, pos2, vec2};
@@ -76,7 +78,7 @@ use crate::quiet::{Quiet, Watch};
 use crate::table_tab::{self, Grids};
 use crate::theme::size::{KEYCAP_GAP, KEYCAP_H, NO_TAB_GAP, NO_TAB_ROW_GAP, NO_TAB_W, SIDEBAR_MAX_W, SIDEBAR_MIN_W, SIDEBAR_W, SLIM_BAR_H, TAB_H};
 use crate::theme::{self, Text, Words};
-use crate::tree::{self, MenuState, Refresh, Tree, TreeAct};
+use crate::tree::{self, MenuRow, MenuState, Refresh, RowTransfer, Tree, TreeAct};
 use crate::{DbeeApp, menu, structure_view};
 
 /// The status bar's height.
@@ -84,6 +86,8 @@ pub(crate) const STATUS_H: f32 = SLIM_BAR_H;
 
 /// The reconnect's command: the status bar shows it while it runs.
 const RECONNECT: &str = "connection.reconnect";
+/// What the window times a transfer's job by ([`crate::quiet`]).
+const TRANSFER: &str = "transfer";
 /// The tree's refresh: the window times it to show `LOADING` ([`crate::quiet`]).
 const REFRESH: &str = "schema.refresh";
 
@@ -234,13 +238,15 @@ fn activity(session: &Session, quiet: &mut Quiet, ctx: &egui::Context) -> Option
     let c = session.state().connection(Which::Active)?;
     let reconnecting =
         session.running_job(RECONNECT).map(|job| (Activity::Reconnecting { elapsed: quiet.past(ctx, Watch::Command(RECONNECT, job)) }, None));
+    // The active connection's transfer, once it has run 300 ms; its clock runs even while an
+    // activity before it shows.
+    let transfer = crate::transfers::running(session.state())
+        .and_then(|t| quiet.past(ctx, Watch::Command(TRANSFER, t.job)).map(|elapsed| crate::transfers::activity(t, elapsed)));
     let job = || {
         let tab = session.state().active_tab().map(Tab::id);
         let shown = live_job(session).zip(tab).and_then(|(job, tab)| quiet.past(ctx, Watch::Tab(tab, job.job)).map(|e| (job, e)));
         shown.map(|(job, elapsed)| (Activity::Job { text: job.text, elapsed, cancel: job.cancel.is_some() }, job.cancel))
     };
-    // The engine's transfers feed this (ui-work S1, `State::transfers`); none until then.
-    let transfer = None;
     let transaction = c.transaction().is_some_and(|t| matches!(t.state, TransactionState::Open | TransactionState::Failed));
     first_activity(reconnecting, c.lost, job, transfer, transaction)
 }
@@ -447,11 +453,26 @@ fn side(app: &mut DbeeApp, ui: &mut egui::Ui) {
     let menu = if app.view.work.tree.menu_open() || ui.input(|i| i.pointer.secondary_released()) {
         let commands = app.commands();
         let why = |id: &str| commands.iter().find(|c| c.id == id).and_then(|c| (!c.enabled).then(|| c.disabled_reason.clone().unwrap_or_default()));
-        MenuState { open: why("table.open"), new_query: why("tab.newQuery"), copy_name: why("clipboard.copyName") }
+        // M4's items say why in plain sentences (flows §1).
+        let words = |id: &str| why(id).map(|w| crate::transfers::words(&w));
+        let kind = app.session.state().connection(Which::Active).map(|c| c.config.kind);
+        MenuState {
+            open: why("table.open"),
+            new_query: why("tab.newQuery"),
+            copy_name: why("clipboard.copyName"),
+            export: words("table.export"),
+            import: words("table.import"),
+            export_tables: words("schema.exportTables"),
+            import_new_table: words("schema.importNewTable"),
+            export_database: words("database.export"),
+            import_database: words("database.import"),
+            databases: matches!(kind, Some(DbKind::MySql | DbKind::MariaDb)),
+        }
     } else {
         MenuState::default()
     };
     app.view.work.tree.menu = menu;
+    app.view.work.tree.transfer = row_transfer(app.session.state());
     let mut acts = Vec::new();
     {
         let DbeeApp { view, tags, .. } = app;
@@ -475,8 +496,45 @@ fn side(app: &mut DbeeApp, ui: &mut egui::Ui) {
             TreeAct::Refresh => {
                 app.start(REFRESH, json!({}), Origin::Menu);
             }
+            // Menu-style: each opens its dialog or page (`dialog: true`).
+            TreeAct::Export(table) => {
+                app.start("table.export", json!({ "schema": table.schema, "table": table.name, "dialog": true }), Origin::Menu);
+            }
+            TreeAct::Import(table) => {
+                app.start("table.import", json!({ "schema": table.schema, "table": table.name, "dialog": true }), Origin::Menu);
+            }
+            TreeAct::ExportTables(schema) => {
+                app.start("schema.exportTables", json!({ "schema": schema, "dialog": true }), Origin::Menu);
+            }
+            TreeAct::ImportNewTable(schema) => {
+                app.start("schema.importNewTable", json!({ "schema": schema, "dialog": true }), Origin::Menu);
+            }
+            TreeAct::ExportDatabase(database) => {
+                app.start("database.export", json!({ "database": database, "dialog": true }), Origin::Menu);
+            }
+            TreeAct::ImportDatabase(database) => {
+                app.start("database.import", json!({ "database": database, "dialog": true }), Origin::Menu);
+            }
+            TreeAct::CancelTransfer(export) => {
+                app.start(if export { "export.cancel" } else { "import.cancel" }, json!({}), Origin::Menu);
+            }
         }
     }
+}
+
+/// The tree row the active connection's transfer was started from, while it runs: a table's, a
+/// schema's, or on MySQL and MariaDB a database's (its schema row). One started from a tab or the
+/// File menu has none.
+fn row_transfer(state: &State) -> Option<RowTransfer> {
+    let c = state.connection(Which::Active)?;
+    let t = state.transfers.iter().find(|t| t.connection == c.id)?;
+    let row = match &t.from {
+        TransferFrom::Table(table) => MenuRow::Table(table.clone()),
+        TransferFrom::Schema(schema) => MenuRow::Schema(schema.clone()),
+        TransferFrom::Database(Some(database)) if matches!(c.config.kind, DbKind::MySql | DbKind::MariaDb) => MenuRow::Schema(database.clone()),
+        TransferFrom::Database(_) | TransferFrom::Tab(_) => return None,
+    };
+    Some(RowTransfer { export: t.kind.is_export(), row })
 }
 
 /// The tabs strip ([`tab::Strip`]); where it ends below.

@@ -1771,7 +1771,7 @@ fn no_result_bar_before_the_first_run() {
     // The value toggle is the footer's until it moves into the result bar.
 }
 
-/// One result: one tab named for what it works on, the facts with the time, EXPORT off; the bar
+/// One result: one tab named for what it works on, the facts with the time, EXPORT on; the bar
 /// right under the run row and the grid under it.
 #[test]
 fn one_result_has_one_tab_and_the_facts() {
@@ -1790,10 +1790,8 @@ fn one_result_has_one_tab_and_the_facts() {
     let f = facts.as_str().unwrap_or_default();
     let ms = f.strip_prefix("50 rows ").and_then(|f| f.strip_suffix(" ms"));
     assert!(ms.is_some_and(|ms| ms.parse::<u64>().is_ok()), "the facts: {facts}");
-    assert!(!ui.enabled("query-export"), "EXPORT off");
-    let export = ui.drawn("query-export").center();
-    ui.rest(export);
-    assert!(ui.texts().iter().any(|(_, g)| g.text() == dbee_ui_egui::components::results::EXPORT_LATER), "EXPORT says why");
+    assert!(ui.enabled("query-export"), "EXPORT on: a result with rows exports (M4.53)");
+    assert_eq!(ui.value("query-export")["state"], "ready");
     let run = as_rect(ui.rect("query-run"));
     // The run row is 35 tall, its buttons 28 in its middle, then its 1 px line.
     let row_bottom = run.bottom() + 3.5 + 1.0;

@@ -271,6 +271,9 @@ pub(crate) enum Dialog {
     EndTransaction { ask: EndAsk, rerun: Rerun },
     /// Deleting a saved connection (and its secrets).
     DeleteConnection { id: String, name: String },
+    /// The export of one table or a query result (`table.export`'s `export`, `query.export`'s
+    /// `queryExport`: [`crate::export_dialog`]).
+    Export(Box<crate::export_dialog::ExportForm>),
     /// A dialog a command asked for (`UiRequest::Dialog`) that this window does not draw.
     Requested { name: &'static str },
 }
@@ -294,6 +297,7 @@ impl Dialog {
             Dialog::Confirm { .. } => "confirm",
             Dialog::EndTransaction { .. } => "transactionEnd",
             Dialog::DeleteConnection { .. } => "deleteConnection",
+            Dialog::Export(form) => form.name(),
             Dialog::Requested { name } => name,
         }
     }
@@ -500,6 +504,10 @@ enum Act {
 
 /// Draws the dialog, if any, and acts on its buttons.
 pub(crate) fn show(app: &mut DbeeApp, ctx: &egui::Context) {
+    if matches!(app.view.dialog, Some(Dialog::Export(_))) {
+        export(app, ctx);
+        return;
+    }
     let act = {
         let DbeeApp { view, tags, .. } = app;
         let Some(dialog) = view.dialog.as_mut() else { return };
@@ -537,6 +545,34 @@ pub(crate) fn show(app: &mut DbeeApp, ctx: &egui::Context) {
             app.view.dialog = None;
             connections::delete(app, &id);
         }
+    }
+}
+
+/// The export dialog ([`crate::export_dialog`]): EXPORT starts its export; an error it answers
+/// at once about the file keeps the dialog, with the reason under FILE.
+fn export(app: &mut DbeeApp, ctx: &egui::Context) {
+    use crate::export_dialog::Act as Asked;
+    let asked = {
+        let DbeeApp { view, tags, .. } = app;
+        let Some(Dialog::Export(form)) = view.dialog.as_mut() else { return };
+        crate::export_dialog::draw(ctx, form, &mut view.pick, tags)
+    };
+    match asked {
+        Asked::None => {}
+        Asked::Cancel => app.view.dialog = None,
+        Asked::Export(command, params) => match app.start_or_refused(command, params) {
+            Ok(()) => app.view.dialog = None,
+            Err(e) => {
+                let kept = match app.view.dialog.as_mut() {
+                    Some(Dialog::Export(form)) => form.refused(&e),
+                    _ => false,
+                };
+                if !kept {
+                    app.view.dialog = None;
+                    app.notice(Kind::Error, crate::app::notice_text(&e));
+                }
+            }
+        },
     }
 }
 
@@ -709,6 +745,8 @@ fn draw(ctx: &egui::Context, dialog: &mut Dialog, tags: &mut Tags) -> Act {
                 None => Act::None,
             }
         }
+        // Drawn by `export` above.
+        Dialog::Export(_) => Act::None,
         Dialog::Requested { name } => {
             let text = Words::from("A command asked for the “").name(*name).plain("” dialog, which this version of dbee does not have.");
             // Its one button, Close, is its cancel too: Escape presses it.

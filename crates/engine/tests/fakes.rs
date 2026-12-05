@@ -169,6 +169,9 @@ fn fake_export_runs_and_can_be_cancelled() {
     assert_eq!(run(&mut s, "export.cancel", json!({})), json!({ "job": job, "sent": true }));
     let t = transfer_until(&mut s, "stopping", |t| t["stopping"] == true);
     assert_eq!(t["job"], json!(job));
+    // What the footer draws, without reading the JSON.
+    let running = &s.state().transfers[0];
+    assert!(running.stopping() && running.cancellable(), "{running:?}");
     let e = s.wait(job, T).unwrap_err();
     assert_eq!((e.code(), e.data()), ("cancelled", json!({})));
     assert!(!path.exists());
@@ -407,7 +410,7 @@ fn fake_dialogs_facts_results_and_leftovers() {
     let mut s = sqlite(json!({}));
     let (schema, table) = a_table(&s);
     // A dialog's data: the real fields, a suggested name, and the test's own values on top.
-    arm(&mut s, json!({ "dialogs": { "export": { "filtered": true, "staged": true }, "exportDatabase": { "needsTool17": true } } }));
+    arm(&mut s, json!({ "dialogs": { "export": { "filtered": true, "staged": 3 }, "exportDatabase": { "needsTool17": true } } }));
     run(&mut s, "table.export", json!({ "schema": schema, "table": table, "dialog": true }));
     run(&mut s, "database.export", json!({ "dialog": true }));
     let requests = s.take_ui_requests();
@@ -416,9 +419,11 @@ fn fake_dialogs_facts_results_and_leftovers() {
         _ => panic!("no {name} dialog: {requests:?}"),
     };
     let export = data("export");
-    assert_eq!((&export["filtered"], &export["staged"], &export["table"]), (&json!(true), &json!(true), &json!(table)));
+    assert_eq!((&export["filtered"], &export["staged"], &export["table"]), (&json!(true), &json!(3), &json!(table)));
+    // The real command's name; SQLite's `main.` is left out.
     let suggested = export["suggested"].as_str().unwrap();
-    assert!(suggested.starts_with(&format!("{schema}.{table}-")) && suggested.ends_with(".csv"), "{suggested}");
+    let start = if schema == "main" { format!("{table}-") } else { format!("{schema}.{table}-") };
+    assert!(suggested.starts_with(&start) && suggested.ends_with(".csv"), "{suggested}");
     assert_eq!(data("exportDatabase")["needsTool17"], true);
     // A dialog key the real data does not have: the dialog is refused, not opened with it.
     arm(&mut s, json!({ "dialogs": { "export": { "nope": 1 } } }));

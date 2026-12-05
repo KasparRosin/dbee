@@ -73,6 +73,7 @@ use crate::paging::{BAR_H, Paging, count_text, cut_note, edits_text, page_text};
 use crate::quiet::Watch;
 use crate::theme::size::{BAR_LINE, NOTE_BAR_H, NOTE_BAR_PAD_X};
 use crate::theme::{self, Text};
+use crate::transfers::ExportCell;
 use crate::{DbeeApp, structure_view, value_panel};
 
 /// The commands that load a page (or read the structure), whose database errors the tab's band
@@ -228,6 +229,29 @@ fn shown_rows(page: u64, rows: usize) -> Option<(u64, u64)> {
     (rows > 0).then(|| (before.saturating_add(1), before.saturating_add(rows as u64)))
 }
 
+/// The table bar's EXPORT for `tab` (flows §3.1): running while the connection's export was
+/// started from this tab or for its table, off while another transfer runs or while
+/// `table.export` can't run (the reason in M4's words), else ready (a click opens the dialog).
+fn export_cell(session: &dbee_engine::Session, tab: &dbee_engine::TableTab) -> ExportCell {
+    use dbee_engine::transfers::TransferFrom;
+    if let Some(t) = crate::transfers::running(session.state()) {
+        let ours = match &t.from {
+            TransferFrom::Tab(from) => *from == tab.id,
+            TransferFrom::Table(table) => *table == tab.table,
+            TransferFrom::Schema(_) | TransferFrom::Database(_) => false,
+        };
+        return if ours && t.kind.is_export() {
+            ExportCell::running(t, "table.export")
+        } else {
+            ExportCell::off(crate::transfers::words(t.kind.running_reason()))
+        };
+    }
+    match session.enabled("table.export") {
+        Ok(()) => ExportCell::ready("table.export"),
+        Err(why) => ExportCell::off(crate::transfers::words(&why)),
+    }
+}
+
 /// Tags what the table bar drew, says on hover why something is off, and gives the command its
 /// click asked for.
 fn table_bar_tags(
@@ -236,6 +260,7 @@ fn table_bar_tags(
     words: (&str, &str),
     why: (Option<&str>, Option<&str>, Option<&str>),
     (open, narrow): (bool, bool),
+    export: &ExportCell,
 ) -> Option<(&'static str, Json)> {
     let (rows, count) = words;
     let (refresh_blocked, add_blocked, count_blocked) = why;
@@ -283,7 +308,7 @@ fn table_bar_tags(
         tags.tag_value_as("table-import", &r, "Import", false);
     }
     if let Some(r) = shown.export {
-        tags.tag_value_as("table-export", &r, "Export", false);
+        export.tag(tags, "table-export", r);
     }
     if let Some(r) = shown.value {
         value_panel::tag_toggle(tags, r, open, narrow);
@@ -294,6 +319,7 @@ fn table_bar_tags(
         TableAsked::AddRow => ("row.add", json!({})),
         TableAsked::Count => ("table.count", json!({})),
         TableAsked::Value => ("ui.toggleValuePanel", json!({})),
+        TableAsked::Export => return export.click(json!({ "dialog": true })),
     })
 }
 
@@ -341,7 +367,7 @@ fn structure_bar_tags(shown: TableShown, tags: &mut Tags, facts: &str, refresh_b
         TableAsked::Refresh => ("table.refresh", json!({})),
         TableAsked::Cancel => ("table.cancel", json!({})),
         // The structure state has none of these.
-        TableAsked::AddRow | TableAsked::Count | TableAsked::Value => return None,
+        TableAsked::AddRow | TableAsked::Count | TableAsked::Value | TableAsked::Export => return None,
     })
 }
 
@@ -686,9 +712,11 @@ pub(crate) fn show(app: &mut DbeeApp, ui: &mut egui::Ui, id: TabId) -> bool {
             value: Some(open && !narrow),
             value_off: narrow,
         };
-        let drawn = table_bar.show(&mut top);
+        let export = export_cell(session, tab);
+        let drawn = table_bar.show_with(&mut top, export.cell);
         let words = (count.words(shown), count_text(tab.total, estimate));
-        runs.extend(table_bar_tags(drawn, tags, (&words.0, &words.1), (refresh_blocked, edit_blocked.as_deref(), count_blocked), (open, narrow)));
+        let why = (refresh_blocked, edit_blocked.as_deref(), count_blocked);
+        runs.extend(table_bar_tags(drawn, tags, (&words.0, &words.1), why, (open, narrow), &export));
         // Under the table bar down to the paging bar: the band and the grid, with the value panel
         // at their right while it shows.
         let below = top.available_rect_before_wrap().top().min(split);
