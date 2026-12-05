@@ -301,6 +301,28 @@ fn dbee_tools_path_comes_before_path() {
     assert_eq!(folders(&e), vec![tools, on_path, os]);
 }
 
+/// An isolated run searches only `DBEE_TOOLS_PATH` and the pick: nothing on `PATH` or in the
+/// OS folders is started, not even for its version. `found_major` keeps exactly one major.
+#[test]
+fn isolated_search_reads_only_the_listed_folders() {
+    let root = scratch("listed");
+    let log = root.join("ran.log");
+    let listed = root.join("listed");
+    pg_set(&listed, "14.20", Some(&log));
+    pg_set(&listed.join("18"), "18.1", Some(&log));
+    let mut e = ToolEnv::listed_only(vec![listed.clone(), listed.join("18")], Vec::new());
+    e.path = Vec::new();
+    let found = search(&e, ToolFamily::Postgres);
+    assert_eq!(found.found.iter().map(|f| f.folder.clone()).collect::<Vec<_>>(), [listed.clone(), listed.join("18")]);
+    assert!(log_lines(&log).iter().all(|l| l.starts_with(listed.to_str().unwrap())), "{:?}", log_lines(&log));
+    // Nothing of this machine's PATH or OS folders: on the dev image /usr/lib/postgresql holds sets.
+    assert_eq!(found.found.len(), 2);
+    assert_eq!(dbee_dump::tools::found_major(&found, ToolFamily::Postgres, 18).map(|f| f.folder), Some(listed.join("18")));
+    assert_eq!(dbee_dump::tools::found_major(&found, ToolFamily::Postgres, 14).map(|f| f.folder), Some(listed.clone()));
+    assert_eq!(dbee_dump::tools::found_major(&found, ToolFamily::Postgres, 16), None);
+    assert_eq!(dbee_dump::tools::found_major(&found, ToolFamily::Mysql, 14), None);
+}
+
 #[test]
 fn relative_folders_are_never_searched() {
     let root = scratch("relative");

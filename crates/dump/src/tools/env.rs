@@ -97,6 +97,13 @@ impl ToolEnv {
         ToolEnv { os, root, program_files: None, path: Vec::new(), tools_path: Vec::new(), picks: Vec::new(), flatpak: false, os_release: None }
     }
 
+    /// An isolated run's: only the user's picks and `DBEE_TOOLS_PATH`'s folders, never `PATH` or
+    /// the OS folders, so no program outside the folders the run names is started, not even for
+    /// its version (arch §3.2, correctness m17).
+    pub fn listed_only(tools_path: Vec<PathBuf>, picks: Vec<(ToolFamily, PathBuf)>) -> Self {
+        ToolEnv { tools_path, picks, ..ToolEnv::new(Os::current(), PathBuf::new()) }
+    }
+
     /// This process's machine: its system, `PATH`, `FLATPAK_ID`, `%ProgramFiles%` and
     /// `os-release`, with the session's `DBEE_TOOLS_PATH` folders and the user's picks.
     pub fn of_this_machine(tools_path: Vec<PathBuf>, picks: Vec<(ToolFamily, PathBuf)>) -> Self {

@@ -313,7 +313,7 @@ fn new_private_file(path: &Path) -> std::io::Result<File> {
 
 /// 64 bits from std's randomly keyed hasher, distinct per call. The name need not be secret (the
 /// folder is made new, 0700, and never followed); it only has to be hard to take first.
-fn random_u64() -> u64 {
+pub(crate) fn random_u64() -> u64 {
     use std::hash::{BuildHasher, Hasher};
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);

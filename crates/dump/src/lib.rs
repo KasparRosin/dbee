@@ -4,10 +4,12 @@
 //! which family and version each is, and picks the one a server or a Postgres archive needs.
 //! [`tls`] decides what a tool is told about TLS, [`secrets`] keeps the password in a private
 //! per-run folder, [`command`] builds the tool's arguments and environment, and [`run`] starts it
-//! on pipes, keeps its last output lines and stops it.
+//! on pipes, keeps its last output lines and stops it. [`export`] holds a database export's own
+//! arguments, progress lines and cancel.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 pub mod command;
+pub mod export;
 pub mod run;
 pub mod secrets;
 pub mod tls;
