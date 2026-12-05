@@ -16,6 +16,8 @@ mod my_export;
 mod sqlite_export;
 mod tools;
 
+pub(crate) use tools::{install, misfit_words};
+
 use dbee_config::DbKind;
 use dbee_config::settings::{Folder, ToolFamily, load_folder};
 use dbee_core::TableRef;
