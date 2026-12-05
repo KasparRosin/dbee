@@ -222,7 +222,20 @@ pub(crate) fn ended(command: &str, params: &Json, result: &Result<Json, EngineEr
         Err(e) => {
             let why = crate::connections::tilde_in(&e.to_string());
             let why = why.trim().trim_end_matches('.');
-            Some(Notice::new(Kind::Error, format!("The export failed: {}. No file was written.", lower_first(why))).stays())
+            let text = format!("The export failed: {}. No file was written.", lower_first(why));
+            let notice = Notice::new(Kind::Error, text.as_str()).stays();
+            // DETAILS only when the server said more than the first line: its detail and hint.
+            let data = e.data();
+            let more: Vec<String> = [("DETAIL", "detail"), ("HINT", "hint")]
+                .iter()
+                .filter_map(|(head, key)| data[*key].as_str().map(str::trim).filter(|s| !s.is_empty()).map(|s| format!("{head}: {s}")))
+                .collect();
+            if more.is_empty() {
+                return Some(Some(notice));
+            }
+            let output = std::iter::once(why.to_owned()).chain(more).collect::<Vec<_>>().join("\n");
+            let params = json!({ "title": "The export failed", "text": text, "output": output });
+            Some(notice.action("Details", crate::output_dialog::SHOW_OUTPUT, params))
         }
     })
 }
@@ -254,9 +267,37 @@ fn import_ended(params: &Json, result: &Result<Json, EngineError>, database: &st
         Err(e) => {
             let side = Side::Import { file: &file, replace };
             let into = if replace { database.to_owned() } else { params["name"].as_str().unwrap_or(database).to_owned() };
-            Some(Notice::new(Kind::Error, database_failure(e.code(), &e.data(), &e.to_string(), &into, side)).stays())
+            let data = e.data();
+            let text = database_failure(e.code(), &data, &e.to_string(), &into, side);
+            let notice = Notice::new(Kind::Error, text.clone()).stays();
+            Some(match statement_details(e.code(), &data, &file, &text.to_string()) {
+                Some(params) => notice.action("Details", crate::output_dialog::SHOW_OUTPUT, params),
+                None => notice,
+            })
         }
     }
+}
+
+/// What DETAILS opens for an import that stopped at a statement of `file` (error `code` with
+/// `data`; `text` the notice's line): the statement, where it is, and the server's whole error
+/// (message, detail, hint) for one it rejected, or what to do for one refused before it ran.
+/// `None` without a statement: nothing more to show than the line.
+fn statement_details(code: &str, data: &Json, file: &str, text: &str) -> Option<Json> {
+    let statement = data["statement"].as_str().filter(|s| !s.trim().is_empty())?;
+    let said = |v: &Json| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+    let (server_error, what_to_do) = match code {
+        "dumpRefused" => (None, said(&data["whatToDo"]["message"])),
+        _ => {
+            let parts: Vec<String> =
+                [said(&data["message"]), said(&data["detail"]).map(|d| format!("DETAIL: {d}")), said(&data["hint"]).map(|h| format!("HINT: {h}"))]
+                    .into_iter()
+                    .flatten()
+                    .collect();
+            ((!parts.is_empty()).then(|| parts.join("\n")), None)
+        }
+    };
+    Some(json!({ "title": "The import failed", "text": text, "line": data["line"], "file": file, "statement": statement,
+                 "serverError": server_error, "whatToDo": what_to_do }))
 }
 
 /// `: 48 tables and 3 views replaced, 2 foreign keys and the grants kept.` from a replace's
@@ -678,6 +719,45 @@ mod tests {
 
     /// A failed import says what was and was not changed: a replace changes nothing, a new
     /// database is not left behind; never that a file was not written.
+    /// A table export the server stopped has DETAILS when the server said more than its first
+    /// line (a detail, a hint); none without.
+    #[test]
+    fn a_failed_table_export_shows_the_servers_detail() {
+        let failed = |data: Json| {
+            let e = EngineError::Db { code: "server", message: "permission denied for table orders".into(), data };
+            ended("table.export", &json!({}), &Err(e), "shop", None).flatten().unwrap_or_else(|| panic!("a notice"))
+        };
+        let n = failed(json!({ "message": "permission denied for table orders", "hint": "Ask the table's owner." }));
+        assert_eq!(n.text.to_string(), "The export failed: permission denied for table orders. No file was written.");
+        let a = n.action.unwrap_or_else(|| panic!("DETAILS"));
+        assert_eq!((a.label.as_str(), &a.params["output"]), ("Details", &json!("permission denied for table orders\nHINT: Ask the table's owner.")));
+        assert!(failed(json!({ "message": "permission denied for table orders" })).action.is_none(), "nothing more to show");
+    }
+
+    /// A statement the server rejected, or one refused before it ran, has DETAILS with the
+    /// statement, its line and the error; a file cut short has nothing more than its line.
+    #[test]
+    fn a_statement_an_import_stopped_at_has_details() {
+        let details = |code: &'static str, data: Json| {
+            let e = EngineError::Db { code, message: "refused".into(), data };
+            imported(true, Err(e)).and_then(|n| n.action).map(|a| (a.label, a.command, a.params))
+        };
+        let rejected = json!({ "line": 812, "statement": "INSERT INTO prices VALUES (1, 'x')", "serverCode": "23505",
+                               "message": "duplicate key value", "detail": "Key (id)=(1) already exists." });
+        let (label, command, params) = details("server", rejected).unwrap_or_else(|| panic!("DETAILS for a rejected statement"));
+        assert_eq!((label.as_str(), command), ("Details", crate::output_dialog::SHOW_OUTPUT));
+        assert_eq!((&params["line"], &params["file"]), (&json!(812), &json!("shop.sql")));
+        assert_eq!(params["statement"], json!("INSERT INTO prices VALUES (1, 'x')"));
+        assert_eq!(params["serverError"], json!("duplicate key value\nDETAIL: Key (id)=(1) already exists."));
+        let refused = json!({ "why": { "code": "notADumpStatement", "message": "a statement no dump tool writes" },
+                              "statement": "ALTER SYSTEM SET x = 1", "line": 4120,
+                              "whatToDo": { "code": "useADump", "message": "Use a file a dump tool made." } });
+        let (_, _, params) = details("dumpRefused", refused).unwrap_or_else(|| panic!("DETAILS for a refused statement"));
+        assert_eq!((&params["whatToDo"], &params["serverError"]), (&json!("Use a file a dump tool made."), &Json::Null));
+        assert!(crate::output_dialog::Output::from(&params).is_ok(), "the dialog opens on it");
+        assert_eq!(details("dumpIncomplete", json!({ "madeBy": { "tool": "pg_dump", "version": "18.7" } })), None, "nothing more to show");
+    }
+
     #[test]
     fn a_failed_database_import_says_what_was_not_changed() {
         assert_eq!(
