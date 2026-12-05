@@ -17,3 +17,4 @@ dbee-config = { workspace = true }
 
 [dev-dependencies]
 dbee-testkit = { workspace = true }
+proptest = { workspace = true }

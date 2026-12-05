@@ -1155,6 +1155,7 @@ version = "0.3.4"
 dependencies = [
  "dbee-config",
  "dbee-testkit",
+ "proptest",
 ]
 
 [[package]]
