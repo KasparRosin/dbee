@@ -334,7 +334,19 @@ fn password_catcher() -> (u16, std::thread::JoinHandle<Option<String>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let handle = std::thread::spawn(move || {
-        let (mut s, _) = listener.accept().ok()?;
+        // A tool that ends before it connects must not leave the test waiting for ever.
+        listener.set_nonblocking(true).ok()?;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut s = loop {
+            match listener.accept() {
+                Ok((s, _)) => break s,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => return None,
+            }
+        };
+        s.set_nonblocking(false).ok()?;
         s.set_read_timeout(Some(Duration::from_secs(20))).ok()?;
         let mut len = [0u8; 4];
         s.read_exact(&mut len).ok()?;
@@ -374,6 +386,38 @@ fn pgpass_escapes_read_by_real_libpq() {
         assert!(!ended.success());
         assert!(ended.lines.iter().all(|l| !l.contains(password)), "{:?}", ended.lines);
     }
+}
+
+/// A connection with no password whose server asks for one: `pg_dump` neither asks on a terminal
+/// nor waits, and the run fails as a wrong password, within the deadline.
+#[test]
+fn an_empty_password_fails_as_password_wrong() {
+    let pg_dump = dbee_testkit::require_tool!(pg_dump_18(), "pg_dump 18");
+    let base = scratch("nopassword");
+    let run = RunDir::create(&base).unwrap();
+    let (port, catcher) = password_catcher();
+    let mut cmd = ToolCommand::new(&pg_dump, &run);
+    let target = pg::PgTarget { host: "127.0.0.1", port, forward: None, user: "u", database: "d", application_name: "dbee-export-t" };
+    let tls = dbee_dump::tls::LibpqTls { sslmode: "disable", root: dbee_dump::tls::Root::Unused, cert_mode: true, via: Via::Direct };
+    pg::connect(&mut cmd, &run, &target, "", &tls).unwrap();
+    cmd.flag("--schema-only");
+    cmd.stdout = false;
+    let running = start(cmd, Limits::default(), None).unwrap();
+    let canceller = running.canceller();
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(running.wait());
+    });
+    let ended = match rx.recv_timeout(Duration::from_secs(30)) {
+        Ok(ended) => ended.unwrap(),
+        Err(_) => {
+            canceller.cancel();
+            panic!("pg_dump waited for a password");
+        }
+    };
+    assert!(!ended.success(), "{ended:?}");
+    assert_eq!(ended.known().map(|k| k.cause), Some(Cause::PasswordWrong), "{:?}", ended.lines);
+    assert_eq!(catcher.join().unwrap(), None, "no password was sent");
 }
 
 #[test]
