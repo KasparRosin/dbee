@@ -314,7 +314,7 @@ fn database_failed(e: &EngineError, database: &str, last: Option<&Json>) -> Noti
     let mut notice = Notice::new(Kind::Error, text.clone()).stays();
     let ran = last.filter(|l| l["code"] == e.code() && (l["command"].is_string() || l["output"].is_string()));
     if let Some(last) = ran {
-        let params = json!({ "title": "The export failed", "text": text.to_string(), "command": last["command"], "output": last["output"] });
+        let params = json!({ "title": "The export failed", "text": text.to_string(), "command": last["command"], "output": last["output"], "dropped": last["dropped"] });
         notice = notice.action("Details", crate::output_dialog::SHOW_OUTPUT, params);
     }
     notice
@@ -678,12 +678,13 @@ mod tests {
     /// output the session kept for this failure (`lastTransfer`).
     #[test]
     fn details_open_the_tools_command_and_output() {
-        let last = json!({ "code": "toolFailed", "message": "m", "command": "pg_dump --file=/x shop", "output": "pg_dump: a\npg_dump: error: b" });
+        let last = json!({ "job": 2, "code": "toolFailed", "message": "m", "command": "pg_dump --file=/x shop", "output": "pg_dump: a\npg_dump: error: b", "dropped": 5 });
         let notice = failed("toolFailed", "pg_dump: error: b", tool_failed(None, None), Some(last));
         let action = notice.action.unwrap_or_else(|| panic!("DETAILS"));
         assert_eq!((action.label.as_str(), action.command), ("Details", crate::output_dialog::SHOW_OUTPUT));
         assert_eq!(action.params["command"], json!("pg_dump --file=/x shop"));
         assert_eq!(action.params["output"], json!("pg_dump: a\npg_dump: error: b"));
+        assert_eq!(action.params["dropped"], json!(5), "how many of the tool's first lines were left out");
         assert_eq!(action.params["text"], json!(notice.text.to_string()));
         let no_tool = failed("toolMissing", "m", json!({ "needs": { "tool": "pg_dump", "atLeast": "18" } }), Some(json!({ "code": "toolMissing" })));
         assert!(no_tool.action.is_none(), "nothing ran: no DETAILS");
