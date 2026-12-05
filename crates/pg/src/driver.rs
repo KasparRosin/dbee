@@ -5,11 +5,11 @@ use std::sync::Arc;
 
 use dbee_config::DbKind;
 use dbee_core::{Catalog, ResultSet, TableRef, TableStructure};
-use dbee_driver::transfer::{RowsOut, StreamEnd};
+use dbee_driver::transfer::{BytesIn, RowsOut, StatementDone, StreamEnd};
 use dbee_driver::{ApplyError, ApplyGate, BoxFuture, Cancel, Connection, DbFuture, Driver, Limits, ServerInfo, Target, TransactionState};
 use dbee_sql::Dialect;
 
-use crate::{Canceller, PgConnection, apply, catalog, connect, query, stream, structure};
+use crate::{Canceller, PgConnection, apply, catalog, connect, import, query, stream, structure};
 
 /// The Postgres driver.
 #[derive(Debug, Clone, Copy, Default)]
@@ -86,6 +86,18 @@ impl Connection for PgConnection {
 
     fn transaction(&self) -> BoxFuture<'_, TransactionState> {
         Box::pin(PgConnection::transaction(self))
+    }
+
+    fn import_statement<'a>(&'a self, sql: &'a [u8]) -> DbFuture<'a, StatementDone> {
+        Box::pin(import::import_statement(self, sql))
+    }
+
+    fn import_statements<'a>(&'a self, sql: &'a [Vec<u8>]) -> BoxFuture<'a, Result<u64, (usize, dbee_driver::DbError)>> {
+        Box::pin(import::import_statements(self, sql))
+    }
+
+    fn copy_in<'a>(&'a self, sql: &'a str, data: BytesIn) -> DbFuture<'a, u64> {
+        Box::pin(import::copy_in(self, sql, data))
     }
 }
 
