@@ -22,8 +22,10 @@
 //! **Values are exact.** The driver writes a REAL as SQLite's `CAST(x AS TEXT)`, which does not
 //! round-trip, so the export's own `SELECT` gives each value's type and an exact text of it: a
 //! real through the driver's `dbee_real_text` (the shortest text of the same double, `-0.0`
-//! kept, ±Inf as `1e999`, `-1e999`), an integer as it is, text and blobs as hex. Text becomes `'…'` when it is UTF-8 without NUL, else `CAST(X'…' AS TEXT)`; a blob
-//! `X'…'`.
+//! kept, ±Inf as `1e999`, `-1e999`), an integer as it is, text and blobs as hex. Text becomes
+//! `'…'` when it is UTF-8 without NUL, else `CAST(X'…' AS TEXT)`; a blob `X'…'`. A database that
+//! stores text as UTF-16 has it decoded, so the file is UTF-8 and so is the database it makes; a
+//! text that is no UTF-16 keeps its stored bytes.
 //!
 //! **Kept:** rowids (named in each `INSERT` where no `INTEGER PRIMARY KEY` holds them; not for
 //! `WITHOUT ROWID` tables), `sqlite_sequence`, `sqlite_stat1`, `user_version` and
@@ -132,7 +134,8 @@ pub async fn export<W: Write + Send + 'static>(
     progress: Arc<Progress>,
     stopped: Stopped,
 ) -> (Option<W>, Result<Dumped, DumpError>) {
-    let mut d = Dump { conn: Arc::clone(conn), out: Some(out), text: String::new(), dumped: Dumped::default(), progress, stopped };
+    let mut d =
+        Dump { conn: Arc::clone(conn), out: Some(out), text: String::new(), dumped: Dumped::default(), progress, stopped, encoding: Encoding::Utf8 };
     let result = match conn.run("BEGIN", CATALOG_LIMITS).await {
         Ok(_) => {
             let r = d.all().await;
@@ -155,6 +158,16 @@ struct Dump<W> {
     dumped: Dumped,
     progress: Arc<Progress>,
     stopped: Stopped,
+    /// How the database stores text, which `hex()` of a text gives.
+    encoding: Encoding,
+}
+
+/// How a database stores text (`PRAGMA encoding`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Encoding {
+    Utf8,
+    Utf16Le,
+    Utf16Be,
 }
 
 /// A table of the schema.
@@ -167,6 +180,12 @@ struct Table {
 
 impl<W: Write + Send + 'static> Dump<W> {
     async fn all(&mut self) -> Result<(), DumpError> {
+        let encoding = self.rows("SELECT encoding FROM pragma_encoding").await?;
+        self.encoding = match encoding.first().and_then(|r| r.first()).cloned().flatten().as_deref() {
+            Some("UTF-16le") => Encoding::Utf16Le,
+            Some("UTF-16be") => Encoding::Utf16Be,
+            _ => Encoding::Utf8,
+        };
         let tables = self
             .rows(
                 "SELECT s.name, s.sql, l.type, l.wr FROM sqlite_schema AS s, pragma_table_list AS l \
@@ -287,9 +306,9 @@ impl<W: Write + Send + 'static> Dump<W> {
         let Some(mut out) = self.out.take() else { return Err(DumpError::Invalid("the file is gone".into())) };
         let pending = std::mem::take(&mut self.text);
         let (tx, mut rx) = RowsOut::channel();
-        let (progress, stopped) = (Arc::clone(&self.progress), Arc::clone(&self.stopped));
+        let (progress, stopped, encoding) = (Arc::clone(&self.progress), Arc::clone(&self.stopped), self.encoding);
         let writer = tokio::task::spawn_blocking(move || {
-            let written = write_inserts(&mut out, &pending, &head, &mut rx, &progress, &*stopped);
+            let written = write_inserts(&mut out, &pending, &head, encoding, &mut rx, &progress, &*stopped);
             drop(rx);
             (out, written)
         });
@@ -357,6 +376,7 @@ fn write_inserts<W: Write>(
     out: &mut W,
     pending: &str,
     head: &str,
+    encoding: Encoding,
     rx: &mut tokio::sync::mpsc::Receiver<RowsMsg>,
     progress: &Progress,
     stopped: &dyn Fn() -> bool,
@@ -382,7 +402,7 @@ fn write_inserts<W: Write>(
                     line.push(',');
                 }
                 let kind = pair.first().and_then(Option::as_deref).unwrap_or("null");
-                push_literal(&mut line, kind, pair.get(1).and_then(Option::as_deref))?;
+                push_literal(&mut line, kind, pair.get(1).and_then(Option::as_deref), encoding)?;
             }
             line.push_str(");\n");
             out.write_all(line.as_bytes()).map_err(DumpError::Io)?;
@@ -402,8 +422,9 @@ fn write_inserts<W: Write>(
 }
 
 /// The SQL literal of a value of type `kind` (`typeof`), from the export's exact text of it,
-/// added to `out` without another copy of a large value.
-fn push_literal(out: &mut String, kind: &str, value: Option<&str>) -> Result<(), DumpError> {
+/// added to `out` without another copy of a large value. A text's hex is its bytes as `encoding`
+/// stores them.
+fn push_literal(out: &mut String, kind: &str, value: Option<&str>, encoding: Encoding) -> Result<(), DumpError> {
     let Some(v) = value else {
         out.push_str("NULL");
         return Ok(());
@@ -412,7 +433,17 @@ fn push_literal(out: &mut String, kind: &str, value: Option<&str>) -> Result<(),
         "null" => out.push_str("NULL"),
         "integer" => out.push_str(&integer(v)?),
         "real" => out.push_str(&real(v)?),
-        "text" => push_text(out, &unhex(v)?),
+        "text" => {
+            let bytes = unhex(v)?;
+            match encoding {
+                Encoding::Utf8 => push_text(out, &bytes),
+                Encoding::Utf16Le | Encoding::Utf16Be => match utf16(&bytes, encoding == Encoding::Utf16Le) {
+                    Some(text) => push_text(out, text.as_bytes()),
+                    // No characters: the stored bytes as they are.
+                    None => push_cast(out, &bytes),
+                },
+            }
+        }
         "blob" => {
             if !v.bytes().all(|b| b.is_ascii_hexdigit()) || !v.len().is_multiple_of(2) {
                 return Err(DumpError::Invalid("a blob whose hex is not hex".into()));
@@ -429,7 +460,7 @@ fn push_literal(out: &mut String, kind: &str, value: Option<&str>) -> Result<(),
 #[cfg(test)]
 fn literal(kind: &str, value: Option<&str>) -> Result<String, DumpError> {
     let mut out = String::new();
-    push_literal(&mut out, kind, value).map(|()| out)
+    push_literal(&mut out, kind, value, Encoding::Utf8).map(|()| out)
 }
 
 fn integer(v: &str) -> Result<String, DumpError> {
@@ -480,16 +511,28 @@ fn push_text(out: &mut String, bytes: &[u8]) {
             }
             out.push('\'');
         }
-        _ => {
-            out.push_str("CAST(X'");
-            for b in bytes {
-                for nibble in [b >> 4, b & 0x0f] {
-                    out.push(char::from(HEX.get(usize::from(nibble)).copied().unwrap_or(b'0')));
-                }
-            }
-            out.push_str("' AS TEXT)");
+        _ => push_cast(out, bytes),
+    }
+}
+
+/// `CAST(X'…' AS TEXT)`: the bytes as text, whatever they are.
+fn push_cast(out: &mut String, bytes: &[u8]) {
+    out.push_str("CAST(X'");
+    for b in bytes {
+        for nibble in [b >> 4, b & 0x0f] {
+            out.push(char::from(HEX.get(usize::from(nibble)).copied().unwrap_or(b'0')));
         }
     }
+    out.push_str("' AS TEXT)");
+}
+
+/// UTF-16 text, little- or big-endian; `None` for an odd length or a lone surrogate.
+fn utf16(bytes: &[u8], little: bool) -> Option<String> {
+    if !bytes.len().is_multiple_of(2) {
+        return None;
+    }
+    let units: Vec<u16> = bytes.as_chunks::<2>().0.iter().map(|&p| if little { u16::from_le_bytes(p) } else { u16::from_be_bytes(p) }).collect();
+    String::from_utf16(&units).ok()
 }
 
 const HEX: &[u8; 16] = b"0123456789ABCDEF";
@@ -530,6 +573,10 @@ mod tests {
         assert_eq!(literal("real", Some("-0.0")).unwrap(), "-0.0");
         assert_eq!(literal("real", Some("1e999")).unwrap(), "1e999");
         assert!(literal("real", Some("NaN")).is_err());
+        assert_eq!(utf16(&[0x61, 0, 0x3D, 0xD8, 0x00, 0xDE], true).as_deref(), Some("a😀"));
+        assert_eq!(utf16(&[0, 0x61], false).as_deref(), Some("a"));
+        assert_eq!(utf16(&[0x00, 0xD8], true), None);
+        assert_eq!(utf16(&[0x61], true), None);
         assert_eq!(literal("text", Some("6127")).unwrap(), "'a'''");
         assert_eq!(literal("text", Some("6100")).unwrap(), "CAST(X'6100' AS TEXT)");
         assert_eq!(literal("text", Some("FF")).unwrap(), "CAST(X'FF' AS TEXT)");

@@ -325,3 +325,19 @@ fn contentless_fts5_warns() {
     assert_eq!(column(&to, "SELECT rowid || '' FROM docs WHERE docs MATCH 'world' ORDER BY rowid"), [Some("10".into()), Some("20".into())]);
     assert_eq!(column(&to, "SELECT count(*) || '' FROM bare WHERE bare MATCH 'gone'"), [Some("0".into())]);
 }
+
+/// A database stored in UTF-16: its text comes out as the same characters, though SQLite's `hex()`
+/// gives the stored UTF-16 bytes.
+#[test]
+fn utf16_database_text_kept() {
+    let mut files = Files::new();
+    let (from, to) = (files.path("sqlite"), files.path("sqlite"));
+    make(&from, "PRAGMA encoding = 'UTF-16le'; CREATE TABLE t(x); INSERT INTO t VALUES ('é😀'), ('it''s'), (''), (CAST(X'00D8' AS TEXT));");
+    assert_eq!(column(&from, "SELECT encoding FROM pragma_encoding"), [Some("UTF-16le".into())]);
+    let (sql, _) = dump(&from);
+    make(&to, &sql);
+    let read = "SELECT typeof(x) || ':' || x FROM t ORDER BY rowid";
+    assert_eq!(column(&to, read)[..3], column(&from, read)[..3]);
+    // A lone surrogate is no character: the stored bytes are kept as they are.
+    assert_eq!(column(&to, "SELECT hex(x) FROM t WHERE rowid = 4"), [Some("00D8".into())]);
+}
