@@ -1,0 +1,259 @@
+//! The SQL INSERT writer (spec §3.1, flows §2.2, arch §1.2): a result's rows as `INSERT`
+//! statements for a named table, in the dialect of the engine they came from, each value written
+//! by [`Dialect::value`] (the literal the grid's edits use), NULL as `NULL`.
+//!
+//! A statement holds up to [`ROWS_PER_INSERT`] rows and about [`INSERT_BYTES`] (a larger row is a
+//! statement of its own), so each stays under any server's packet limit and a file can be run a
+//! statement at a time. A column the engine computes (`GENERATED ALWAYS AS`) is left out, as no
+//! engine takes a value for it; a Postgres identity `GENERATED ALWAYS` keeps its values with
+//! `OVERRIDING SYSTEM VALUE`. UTF-8, no byte order mark.
+
+use dbee_core::formats::Sink;
+use dbee_core::{Cell, ColumnInfo, Generated};
+
+use crate::{Dialect, SqlError};
+
+/// The most rows one `INSERT` holds.
+pub const ROWS_PER_INSERT: usize = 100;
+/// About the most bytes one `INSERT` holds: its next row starts another statement once it would
+/// pass this.
+pub const INSERT_BYTES: usize = 1024 * 1024;
+
+/// Why a row was not written.
+#[derive(Debug, PartialEq)]
+pub enum InsertError<E> {
+    /// A value has no literal in the dialect (a NUL where the statement cannot hold one, binary
+    /// text that is not hex).
+    Value { column: String, error: SqlError },
+    /// The sink failed.
+    Sink(E),
+}
+
+impl<E: std::fmt::Display> std::fmt::Display for InsertError<E> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            InsertError::Value { column, error } => write!(f, "a value of column {column} cannot be written as SQL: {error}"),
+            InsertError::Sink(e) => e.fmt(f),
+        }
+    }
+}
+
+/// Writes `INSERT` statements: [`InsertWriter::row`] per row, [`InsertWriter::finish`] at the
+/// end. With no rows it writes nothing.
+///
+/// ```text
+/// INSERT INTO "orders" ("id", "note") VALUES
+///   (1, 'paid'),
+///   (2, NULL);
+/// ```
+#[derive(Clone, Debug)]
+pub struct InsertWriter {
+    dialect: Dialect,
+    /// `INSERT INTO … VALUES`, or the dialect's insert of defaults when every column is computed.
+    head: String,
+    /// The result's columns, `None` for one left out.
+    columns: Vec<Option<ColumnInfo>>,
+    every_column_computed: bool,
+    in_statement: usize,
+    statement_bytes: usize,
+    tuple: String,
+}
+
+impl InsertWriter {
+    /// A writer for rows of `columns` (one per cell, in order) into the table named `table`, one
+    /// name quoted as the dialect quotes names.
+    pub fn new(dialect: Dialect, table: &str, columns: Vec<ColumnInfo>) -> Result<InsertWriter, SqlError> {
+        let table_sql = dialect.ident(table)?;
+        let columns: Vec<Option<ColumnInfo>> = columns.into_iter().map(|c| (c.generated != Generated::Expression).then_some(c)).collect();
+        let names = columns.iter().flatten().map(|c| dialect.ident(&c.name)).collect::<Result<Vec<_>, _>>()?;
+        let every_column_computed = names.is_empty();
+        let head = if every_column_computed {
+            dialect.insert_defaults(&table_sql)
+        } else {
+            let overriding = if dialect == Dialect::Postgres && columns.iter().flatten().any(|c| c.generated == Generated::Identity) {
+                " OVERRIDING SYSTEM VALUE"
+            } else {
+                ""
+            };
+            format!("INSERT INTO {table_sql} ({}){overriding} VALUES", names.join(", "))
+        };
+        Ok(InsertWriter { dialect, head, columns, every_column_computed, in_statement: 0, statement_bytes: 0, tuple: String::new() })
+    }
+
+    /// One row. A value without a literal ends the export with its error: nothing of the row is
+    /// written.
+    pub fn row<S: Sink>(&mut self, out: &mut S, cells: &[Cell]) -> Result<(), InsertError<S::Error>> {
+        if self.every_column_computed {
+            out.push_str(&self.head).map_err(InsertError::Sink)?;
+            return out.push_str(";\n").map_err(InsertError::Sink);
+        }
+        self.tuple.clear();
+        self.tuple.push('(');
+        let mut first = true;
+        for (i, column) in self.columns.iter().enumerate() {
+            let Some(column) = column else { continue };
+            if !std::mem::take(&mut first) {
+                self.tuple.push_str(", ");
+            }
+            match cells.get(i).and_then(Option::as_deref) {
+                None => self.tuple.push_str("NULL"),
+                Some(text) => {
+                    let value = self.dialect.value(column, text).map_err(|error| InsertError::Value { column: column.name.clone(), error })?;
+                    self.tuple.push_str(&value);
+                }
+            }
+        }
+        self.tuple.push(')');
+        if self.in_statement > 0 && (self.in_statement >= ROWS_PER_INSERT || self.statement_bytes.saturating_add(self.tuple.len()) > INSERT_BYTES) {
+            self.end_statement(out).map_err(InsertError::Sink)?;
+        }
+        let lead = if self.in_statement == 0 {
+            out.push_str(&self.head).map_err(InsertError::Sink)?;
+            self.statement_bytes = self.head.len();
+            "\n  "
+        } else {
+            ",\n  "
+        };
+        out.push_str(lead).map_err(InsertError::Sink)?;
+        out.push_str(&self.tuple).map_err(InsertError::Sink)?;
+        self.in_statement += 1;
+        self.statement_bytes = self.statement_bytes.saturating_add(lead.len() + self.tuple.len());
+        // A large row's text is not kept for the next.
+        if self.tuple.capacity() > 64 * 1024 {
+            self.tuple = String::new();
+        }
+        Ok(())
+    }
+
+    /// Ends the last statement.
+    pub fn finish<S: Sink>(&mut self, out: &mut S) -> Result<(), S::Error> {
+        if self.in_statement > 0 { self.end_statement(out) } else { Ok(()) }
+    }
+
+    fn end_statement<S: Sink>(&mut self, out: &mut S) -> Result<(), S::Error> {
+        self.in_statement = 0;
+        self.statement_bytes = 0;
+        out.push_str(";\n")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use dbee_core::TypeClass;
+    use proptest::prelude::*;
+
+    use super::*;
+
+    fn col(name: &str, class: TypeClass, type_sql: &str) -> ColumnInfo {
+        ColumnInfo { name: name.into(), type_sql: type_sql.into(), base_type: type_sql.into(), class, ..ColumnInfo::default() }
+    }
+
+    fn sql(d: Dialect, table: &str, columns: Vec<ColumnInfo>, rows: &[Vec<Option<&str>>]) -> String {
+        let mut w = InsertWriter::new(d, table, columns).unwrap();
+        let mut out = String::new();
+        for row in rows {
+            let cells: Vec<Cell> = row.iter().map(|v| v.map(str::to_owned)).collect();
+            w.row(&mut out, &cells).unwrap();
+        }
+        let Ok(()) = w.finish(&mut out);
+        out
+    }
+
+    #[test]
+    fn sql_inserts_per_dialect_quote_names_and_values() {
+        let row = vec![Some("1"), Some("it's"), None, Some("")];
+        // MySQL and MariaDB: backquoted names, binary as 0x…, a backslash as hex.
+        let my = vec![
+            col("id", TypeClass::Number, "int"),
+            col("na`me", TypeClass::Text, "varchar(20)"),
+            col("b", TypeClass::Binary, "varbinary(4)"),
+            col("t", TypeClass::Text, "text"),
+        ];
+        assert_eq!(
+            sql(Dialect::MySql, "my`t", my.clone(), &[row.clone(), vec![Some("2"), Some("a\\b"), Some("0x00FF"), Some("x")]]),
+            "INSERT INTO `my``t` (`id`, `na``me`, `b`, `t`) VALUES\n  ('1', 'it''s', NULL, ''),\n  ('2', _utf8mb4 X'615C62', 0x00FF, 'x');\n"
+        );
+        // SQLite: bare numbers, blobs as X'…'.
+        let lite = vec![
+            col("id", TypeClass::Number, "INTEGER"),
+            col("name", TypeClass::Text, "TEXT"),
+            col("b", TypeClass::Binary, "BLOB"),
+            col("t", TypeClass::Text, "TEXT"),
+        ];
+        assert_eq!(
+            sql(Dialect::Sqlite, "t", lite, &[row.clone(), vec![Some("2"), Some("x"), Some("X'00FF'"), Some("y")]]),
+            "INSERT INTO \"t\" (\"id\", \"name\", \"b\", \"t\") VALUES\n  (1, 'it''s', NULL, ''),\n  (2, 'x', X'00FF', 'y');\n"
+        );
+        // Postgres: each value cast to its column's type; bytea as its own text.
+        let pg = vec![
+            col("id", TypeClass::Number, "integer"),
+            col("na\"me", TypeClass::Text, "text"),
+            col("b", TypeClass::Binary, "bytea"),
+            col("j", TypeClass::Json, "jsonb"),
+        ];
+        let text = sql(Dialect::Postgres, "o\"t", pg, &[row, vec![Some("2"), Some("a\\b"), Some("\\x00ff"), Some("{\"a\": 1}")]]);
+        assert_eq!(
+            text,
+            "INSERT INTO \"o\"\"t\" (\"id\", \"na\"\"me\", \"b\", \"j\") VALUES\n  (CAST('1' AS integer), CAST('it''s' AS text), NULL, CAST('' AS jsonb)),\n  \
+             (CAST('2' AS integer), CAST($v$a\\b$v$ AS text), CAST($v$\\x00ff$v$ AS bytea), CAST('{\"a\": 1}' AS jsonb));\n"
+        );
+        // Binary text that is not the engine's own form is an error, not a guess.
+        let mut w = InsertWriter::new(Dialect::MySql, "t", my).unwrap();
+        let e = w.row(&mut String::new(), &[Some("1".into()), None, Some("zz".into()), None]).unwrap_err();
+        assert_eq!(e, InsertError::Value { column: "b".into(), error: SqlError::BadBinary });
+        // A name with NUL has no quoting.
+        assert!(InsertWriter::new(Dialect::MySql, "a\0b", Vec::new()).is_err());
+    }
+
+    #[test]
+    fn sql_rows_per_insert() {
+        let columns = vec![col("n", TypeClass::Number, "INTEGER")];
+        let rows: Vec<Vec<Option<String>>> = (0..250).map(|i| vec![Some(i.to_string())]).collect();
+        let rows: Vec<Vec<Option<&str>>> = rows.iter().map(|r| r.iter().map(|v| v.as_deref()).collect()).collect();
+        let text = sql(Dialect::Sqlite, "t", columns.clone(), &rows);
+        assert_eq!(text.matches("INSERT INTO").count(), 3, "100, 100 and 50 rows");
+        assert_eq!(text.matches(";\n").count(), 3);
+        assert!(text.contains("\n  (99);\nINSERT INTO \"t\" (\"n\") VALUES\n  (100),"));
+        // No rows: nothing.
+        assert_eq!(sql(Dialect::Sqlite, "t", columns, &[]), "");
+        // Large rows: a statement stays about its bytes, a larger row a statement of its own.
+        let text_col = vec![col("t", TypeClass::Text, "TEXT")];
+        let big = "x".repeat(400 * 1024);
+        let huge = "y".repeat(2 * INSERT_BYTES);
+        let text = sql(Dialect::Sqlite, "t", text_col, &[vec![Some(&big)], vec![Some(&big)], vec![Some(&big)], vec![Some(&huge)], vec![Some("z")]]);
+        let statements: Vec<&str> = text.split_inclusive(";\n").collect();
+        assert_eq!(statements.len(), 4, "two big rows, one big, the huge one alone, then the small one");
+        assert!(statements.iter().all(|s| s.len() <= INSERT_BYTES || s.matches("\n  (").count() == 1));
+    }
+
+    #[test]
+    fn computed_columns_are_left_out_and_identity_kept() {
+        let mut computed = col("total", TypeClass::Number, "integer");
+        computed.generated = Generated::Expression;
+        let mut id = col("id", TypeClass::Number, "integer");
+        id.generated = Generated::Identity;
+        let text = sql(Dialect::Postgres, "t", vec![id, computed.clone()], &[vec![Some("1"), Some("10")]]);
+        assert_eq!(text, "INSERT INTO \"t\" (\"id\") OVERRIDING SYSTEM VALUE VALUES\n  (CAST('1' AS integer));\n");
+        let text = sql(Dialect::MySql, "t", vec![computed], &[vec![Some("10")], vec![Some("11")]]);
+        assert_eq!(text, "INSERT INTO `t` () VALUES ();\nINSERT INTO `t` () VALUES ();\n");
+    }
+
+    proptest! {
+        #[test]
+        fn sql_writer_never_panics(
+            classes in proptest::collection::vec(0u8..8, 0..5),
+            rows in proptest::collection::vec(proptest::collection::vec(proptest::option::of(".{0,30}"), 0..6), 0..8),
+            d in 0u8..3,
+        ) {
+            let all = [TypeClass::Number, TypeClass::Bool, TypeClass::Text, TypeClass::LongText, TypeClass::Json, TypeClass::DateTime, TypeClass::Binary, TypeClass::Other];
+            let dialect = [Dialect::Postgres, Dialect::MySql, Dialect::Sqlite][usize::from(d)];
+            let columns: Vec<ColumnInfo> = classes.iter().enumerate().map(|(i, c)| col(&format!("c{i}"), all[usize::from(*c)], "text")).collect();
+            let mut w = InsertWriter::new(dialect, "t", columns).unwrap();
+            let mut out = String::new();
+            for row in &rows {
+                let _ = w.row(&mut out, row);
+            }
+            let Ok(()) = w.finish(&mut out);
+        }
+    }
+}
