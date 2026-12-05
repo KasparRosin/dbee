@@ -63,7 +63,7 @@ impl Writer {
                     .map(|c| {
                         known.iter().find(|k| k.name == c.name).cloned().unwrap_or_else(|| ColumnInfo {
                             name: c.name.clone(),
-                            type_sql: c.type_label.clone(),
+                            type_sql: result_type_sql(*dialect, &c.type_label),
                             base_type: c.base_type.clone(),
                             class: c.class,
                             ..ColumnInfo::default()
@@ -93,6 +93,16 @@ impl Writer {
             Writer::Json(w) => w.finish(out),
             Writer::Sql(w) => w.finish(out),
         }
+    }
+}
+
+/// The type a result column's values are written as: on Postgres the type's name as the result
+/// gives it (no schema), quoted, so that a name any role can give a type stays one name; empty,
+/// which writes the value uncast, when it cannot be quoted. Other engines write by class.
+fn result_type_sql(dialect: Dialect, type_label: &str) -> String {
+    match dialect {
+        Dialect::Postgres => dialect.ident(type_label).unwrap_or_default(),
+        _ => type_label.to_owned(),
     }
 }
 

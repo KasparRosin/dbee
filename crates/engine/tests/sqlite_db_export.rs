@@ -341,3 +341,43 @@ fn utf16_database_text_kept() {
     // A lone surrogate is no character: the stored bytes are kept as they are.
     assert_eq!(column(&to, "SELECT hex(x) FROM t WHERE rowid = 4"), [Some("00D8".into())]);
 }
+
+/// A file made by hand whose schema entry holds a shell command after its statement (SQLite reads
+/// only the entry's first statement): the export refuses it and names the object, so no file the
+/// `sqlite3` shell loads can run the command.
+#[test]
+fn a_schema_entry_with_a_shell_command_is_not_exported() {
+    let sqlite3 = dbee_testkit::require_tool!(dbee_testkit::on_path("sqlite3"), "sqlite3");
+    let mut files = Files::new();
+    let db = files.path("sqlite");
+    let marker = files.path("ran");
+    let entry = format!("CREATE TABLE t(a);\n.shell touch {}", marker.display());
+    // The shell's own SQL may write the schema once its defensive mode is off.
+    let made = Command::new(&sqlite3)
+        .args(["-cmd", ".dbconfig defensive off"])
+        .arg(&db)
+        .arg(format!(
+            "CREATE TABLE t(a); INSERT INTO t VALUES (1); PRAGMA writable_schema = ON; UPDATE sqlite_schema SET sql = '{}' WHERE name = 't';",
+            entry.replace('\'', "''")
+        ))
+        .output()
+        .unwrap();
+    assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+    assert_eq!(column(&db, "SELECT count(*) FROM t"), [Some("1".to_owned())], "SQLite reads the entry's first statement");
+    let exported = runtime().block_on(async {
+        let conn = open(&db, false).await;
+        let (out, result) = export(&conn, Vec::new(), Arc::new(Progress::default()), Arc::new(|| false)).await;
+        result.map(|_| String::from_utf8(out.unwrap()).unwrap())
+    });
+    match exported {
+        Ok(sql) => {
+            let file = files.path("sql");
+            std::fs::write(&file, &sql).unwrap();
+            let _ = Command::new(&sqlite3).arg(files.path("sqlite")).arg(format!(".read {}", file.display())).output().unwrap();
+            assert!(!marker.exists(), "loading the export ran the command:\n{sql}");
+            panic!("exported:\n{sql}");
+        }
+        Err(e) => assert!(e.to_string().contains("schema entry of t "), "{e}"),
+    }
+    assert!(!marker.exists());
+}

@@ -156,11 +156,20 @@ pub struct Words {
     pub code: String,
     /// A full sentence.
     pub message: String,
+    /// The object the words are about (a table, a variable), when there is one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub object: Option<String>,
 }
 
 impl Words {
     pub fn new(code: impl Into<String>, message: impl Into<String>) -> Words {
-        Words { code: code.into(), message: message.into() }
+        Words { code: code.into(), message: message.into(), object: None }
+    }
+
+    /// The same words, about `object`.
+    pub fn about(mut self, object: impl Into<String>) -> Words {
+        self.object = Some(object.into());
+        self
     }
 }
 
@@ -191,16 +200,23 @@ pub enum WarningCode {
     ForeignKeyDamagedBefore,
     /// A view already failed before the replace; it was left as it was.
     ViewBrokenBefore,
+    /// A query re-run: a setting of the tab's session the fresh connection refused.
+    SettingNotCopied,
+    /// A query re-run: the tab's session settings could not all be read (MySQL without
+    /// `performance_schema`), so only a fixed list was copied.
+    SessionSettingsUnknown,
 }
 
 impl WarningCode {
-    pub const ALL: [WarningCode; 6] = [
+    pub const ALL: [WarningCode; 8] = [
         WarningCode::SequenceNotAdvanced,
         WarningCode::ContentlessFullText,
         WarningCode::SettingDropped,
         WarningCode::RoutineGrantsNotKept,
         WarningCode::ForeignKeyDamagedBefore,
         WarningCode::ViewBrokenBefore,
+        WarningCode::SettingNotCopied,
+        WarningCode::SessionSettingsUnknown,
     ];
 
     /// The code as serialized (`sequenceNotAdvanced`, …).
@@ -212,6 +228,8 @@ impl WarningCode {
             WarningCode::RoutineGrantsNotKept => "routineGrantsNotKept",
             WarningCode::ForeignKeyDamagedBefore => "foreignKeyDamagedBefore",
             WarningCode::ViewBrokenBefore => "viewBrokenBefore",
+            WarningCode::SettingNotCopied => "settingNotCopied",
+            WarningCode::SessionSettingsUnknown => "sessionSettingsUnknown",
         }
     }
 
@@ -438,9 +456,46 @@ pub(crate) fn cancelled() -> EngineError {
     TransferError::Cancelled {}.into_error("Cancelled; nothing was written or changed.")
 }
 
-/// `file`: `path` could not be written, as the system said (`os`).
+/// `file`: `path` could not be written, as the system said (`os`, kept as it was in the data);
+/// the message says it in plain words ([`plain_reason`]).
 pub(crate) fn file_failed(path: &std::path::Path, os: impl Into<String>) -> EngineError {
     let os = os.into();
-    let message = format!("{} cannot be written: {os}", path.display());
+    let message = format!("dbee can't write {}: {}.", path.display(), plain_reason(&os));
     TransferError::File { path: path.to_owned(), os }.into_error(message)
+}
+
+/// What the system said about a file, in plain words. A system error is named by its kind (Rust
+/// writes one as `<text> (os error <n>)`), with what to do where there is one thing to do; any
+/// other reason stays as it is.
+fn plain_reason(os: &str) -> String {
+    use std::io::ErrorKind as K;
+    let os = os.trim().trim_end_matches('.');
+    let Some((text, code)) = os.strip_suffix(')').and_then(|t| t.rsplit_once(" (os error ")) else { return os.to_owned() };
+    let Ok(code) = code.parse::<i32>() else { return os.to_owned() };
+    let words = match std::io::Error::from_raw_os_error(code).kind() {
+        K::PermissionDenied => "permission denied. Choose a folder you can write to",
+        K::NotFound => "its folder is not there",
+        K::ReadOnlyFilesystem => "the disk is read-only. Choose a folder on another disk",
+        K::StorageFull | K::QuotaExceeded => "the disk is full. Free some space, or choose another disk",
+        K::InvalidFilename => "its name is too long",
+        K::IsADirectory => "it is a folder",
+        K::NotADirectory => "a part of its path is a file, not a folder",
+        _ => {
+            let mut chars = text.chars();
+            return chars.next().map(|c| c.to_lowercase().chain(chars).collect()).unwrap_or_default();
+        }
+    };
+    words.to_owned()
+}
+
+/// The longest file name, in bytes, that most file systems hold.
+pub(crate) const NAME_MAX: usize = 255;
+
+/// `file` for a path whose file name is longer than [`NAME_MAX`].
+pub(crate) fn name_too_long(path: &std::path::Path) -> Option<EngineError> {
+    let bytes = path.file_name()?.len();
+    (bytes > NAME_MAX).then(|| {
+        let message = format!("The file name is too long: {bytes} bytes, and a file name holds at most {NAME_MAX}. Choose a shorter one.");
+        TransferError::File { path: path.to_owned(), os: "name too long".into() }.into_error(message)
+    })
 }

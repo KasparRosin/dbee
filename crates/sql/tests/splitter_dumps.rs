@@ -158,6 +158,10 @@ fn mysqldump_and_mariadb_dump_split_and_join() {
         let server = db.server(name).unwrap_or_else(|| panic!("no {name}"));
         // A routine, a trigger and an event, for --routines --triggers --events, dropped at the end.
         let t = dbee_testkit::unique("t_split");
+        let _drop = dbee_testkit::DropAtEnd::new(
+            server,
+            [format!("TABLE IF EXISTS scratch.{t}"), format!("PROCEDURE IF EXISTS scratch.{t}_p"), format!("EVENT IF EXISTS scratch.{t}_e")],
+        );
         let setup = format!(
             "DELIMITER //\n\
              CREATE TABLE scratch.{t} (a INT, b VARCHAR(20))//\n\

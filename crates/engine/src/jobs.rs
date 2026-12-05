@@ -312,13 +312,6 @@ impl Jobs {
         (stopped, stopping)
     }
 
-    /// Stops every running job that can be stopped, except the connection attempts.
-    pub fn stop_all(&self) {
-        for stop in self.stops.values() {
-            stop.stop();
-        }
-    }
-
     /// A job runs that cannot be stopped through [`Jobs::stop`] (an Apply, a catalog load).
     pub fn unstoppable_running(&self) -> bool {
         self.running.keys().any(|job| !self.stops.contains_key(job))

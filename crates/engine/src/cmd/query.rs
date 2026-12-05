@@ -464,7 +464,7 @@ async fn run_statements(via: Via, text: String, ranges: Vec<Range<usize>>, setup
                 Ok(result) => {
                     ran.current = ran.current.after(&result.database_after, moves);
                     left = left.saturating_sub(dbee_driver::result_cost(&result));
-                    ran.outcomes.push(StatementOutcome::new(range, Arc::new(result), ms));
+                    ran.outcomes.push(StatementOutcome::new(range, Arc::new(result), ms).with_statement(sql));
                 }
                 Err(error) => {
                     ran.current = ran.current.after_failure(&error, moves);

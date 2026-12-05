@@ -198,6 +198,9 @@ async fn generated_and_auto_increment() {
 async fn each_servers_defaults_keys_and_generated_columns() {
     let db = require_testdb!();
     let t = unique("t_columns");
+    let _drop: Vec<_> = mysql_servers(db)
+        .map(|s| dbee_testkit::DropAtEnd::new(s, [format!("TABLE IF EXISTS scratch.`{t}`"), format!("SEQUENCE IF EXISTS scratch.`{t}_seq`")]))
+        .collect();
     let persistent = |s: &Server| if mariadb(s) { ", p INT AS (x * 4) PERSISTENT" } else { "" };
     let mut loaded = Vec::new();
     for s in mysql_servers(db) {
@@ -274,6 +277,7 @@ const MARIADB_TYPES: &str = "(j JSON, t TEXT CHECK (JSON_VALID(t)), v VARCHAR(20
 async fn classes_as_a_query_gives_them() {
     let db = require_testdb!();
     let t = unique("t_classes");
+    let _drop: Vec<_> = mysql_servers(db).map(|s| dbee_testkit::DropAtEnd::table(s, &format!("scratch.`{t}`"))).collect();
     for s in mysql_servers(db) {
         let conn = open(s, db, "").await;
         let made = if mariadb(s) { ddl(&conn, &format!("CREATE TABLE scratch.`{t}` {MARIADB_TYPES}")).await } else { Ok(()) };
@@ -344,6 +348,7 @@ async fn compare_classes(conn: &MySqlConnection, s: &Server, t: &str) -> Result<
 async fn functional_key_parts_are_no_key() {
     let db = require_testdb!();
     let t = unique("t_functional");
+    let _drop: Vec<_> = mysql_servers(db).map(|s| dbee_testkit::DropAtEnd::table(s, &format!("scratch.`{t}`"))).collect();
     for s in mysql_servers(db) {
         let (conn, in_scratch) = (open(s, db, "").await, open(s, db, "scratch").await);
         let create = format!("CREATE TABLE scratch.`{t}` (a INT NOT NULL, b INT, UNIQUE KEY uk (a, (b + 1)))");

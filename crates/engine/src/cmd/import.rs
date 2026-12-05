@@ -4,9 +4,9 @@
 //!
 //! Import is a page: `dialog: true` on `table.import` and `schema.importNewTable` opens or
 //! focuses an **import tab** ([`ImportTab`]) and returns `{tab}`, and each `import.preview` on it
-//! replaces the tab's draft ([`ImportDraft`]). These commands do not open a
-//! `Tab::Import` yet: `dialog: true` answers [`super::COMES_LATER`] like every other run. The params' shapes are parsed; the
-//! mapping's rules (`badMapping`) are not checked yet.
+//! replaces the tab's draft ([`ImportDraft`]). The import itself and the preview answer
+//! [`super::COMES_LATER`] after their params' shapes are parsed; the mapping's rules
+//! (`badMapping`) are not checked yet.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -14,8 +14,11 @@ use std::sync::Arc;
 use dbee_core::TableRef;
 use serde::{Deserialize, Serialize};
 
+use dbee_core::RelKind;
+use serde_json::json;
+
 use super::{CommandSpec, bad, comes_later, connected, dialog_param, needed_connection, needed_path, p, writable};
-use crate::{ConnectionId, EngineError, JobId, Json, Outcome, Session, TabId};
+use crate::{ConnectionId, EngineError, JobId, Json, Outcome, Session, Tab, TabId, Which};
 
 pub(crate) const SPECS: &[CommandSpec] = &[
     CommandSpec {
@@ -328,9 +331,10 @@ fn target(params: &Json, table: bool) -> Result<(), EngineError> {
 }
 
 fn table_import(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
-    needed_connection(s, params)?;
+    let connection = needed_connection(s, params)?;
     if dialog_param(params)? {
-        return Err(comes_later());
+        let table = dialog_table(s, params, connection)?;
+        return Ok(open_tab(s, connection, ImportInto::Table(table)));
     }
     target(params, true)?;
     needed_path(s, params, "path")?;
@@ -341,9 +345,10 @@ fn table_import(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> 
 }
 
 fn new_table_import(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
-    needed_connection(s, params)?;
+    let connection = needed_connection(s, params)?;
     if dialog_param(params)? {
-        return Err(comes_later());
+        let schema = dialog_schema(s, params, connection)?;
+        return Ok(open_tab(s, connection, ImportInto::NewTable { schema }));
     }
     target(params, false)?;
     needed_path(s, params, "path")?;
@@ -354,8 +359,87 @@ fn new_table_import(s: &mut Session, params: &Json) -> Result<Outcome, EngineErr
     Err(comes_later())
 }
 
+/// Opens or focuses the import tab into `into`: `{tab}`.
+fn open_tab(s: &mut Session, connection: ConnectionId, into: ImportInto) -> Outcome {
+    let tab = s.state.open_import(connection, into);
+    Outcome::Done(json!({ "tab": tab }))
+}
+
+/// The tab `params` names, which must be `connection`'s.
+fn named_tab<'a>(s: &'a Session, params: &Json, connection: ConnectionId) -> Result<Option<&'a Tab>, EngineError> {
+    let Some(id) = p::opt_tab_id(params, "tab")? else { return Ok(None) };
+    let tab = s.state.tab(id).ok_or_else(|| bad(format!("no tab {} is open", id.0)))?;
+    if tab.connection() != Some(connection) {
+        return Err(bad(format!("tab {} is another connection's", id.0)));
+    }
+    Ok(Some(tab))
+}
+
+/// The table `table.import {dialog: true}` opens the page for: `schema` and `table`, the named
+/// tab's table, or the active table tab's. It must be a table of the catalog: a view takes no rows.
+fn dialog_table(s: &Session, params: &Json, connection: ConnectionId) -> Result<TableRef, EngineError> {
+    let table = match (named_tab(s, params, connection)?, p::opt_str(params, "schema")?, p::opt_str(params, "table")?) {
+        (_, Some(schema), Some(name)) => TableRef { schema: schema.to_owned(), name: name.to_owned() },
+        (_, Some(_), None) | (_, None, Some(_)) => return Err(bad("`schema` and `table` go together")),
+        (Some(Tab::Table(t)), None, None) => t.table.clone(),
+        (Some(Tab::Import(ImportTab { into: ImportInto::Table(t), .. })), None, None) => t.clone(),
+        (Some(_), None, None) => return Err(bad("the tab shows no table: give `schema` and `table`")),
+        (None, None, None) => match s.state.active_tab() {
+            Some(Tab::Table(t)) if t.connection == connection => t.table.clone(),
+            _ => return Err(super::disabled(super::table::NO_TABLE_TAB)),
+        },
+    };
+    let catalog = super::table::catalog(s, Which::Id(connection))?;
+    let info = super::table::lookup(&catalog, &table)?;
+    match info.kind {
+        RelKind::Table | RelKind::PartitionedTable => Ok(table),
+        RelKind::View | RelKind::MaterializedView => Err(bad(format!("`{}` is a view: rows cannot be imported into it", table.display()))),
+        RelKind::ForeignTable => Err(bad(format!("`{}` is a foreign table: rows cannot be imported into it", table.display()))),
+    }
+}
+
+/// The schema `schema.importNewTable {dialog: true}` opens the page for: `schema`, the named
+/// tab's schema, or the catalog's first schema to show. It must be in the catalog.
+fn dialog_schema(s: &Session, params: &Json, connection: ConnectionId) -> Result<String, EngineError> {
+    let catalog = super::table::catalog(s, Which::Id(connection))?;
+    let schema = match (p::opt_str(params, "schema")?, named_tab(s, params, connection)?) {
+        (Some(schema), _) => schema.to_owned(),
+        (None, Some(Tab::Table(t))) => t.table.schema.clone(),
+        (None, Some(Tab::Import(i))) => match &i.into {
+            ImportInto::Table(t) => t.schema.clone(),
+            ImportInto::NewTable { schema } => schema.clone(),
+        },
+        (None, _) => catalog
+            .default_schema
+            .clone()
+            .or_else(|| catalog.schemas.iter().find(|sc| !sc.system).map(|sc| sc.name.clone()))
+            .ok_or_else(|| bad("`schema` is required: the connection lists none"))?,
+    };
+    if !catalog.schemas.iter().any(|sc| sc.name == schema) {
+        return Err(bad(format!("there is no schema `{schema}` (refresh the schema if it is new)")));
+    }
+    Ok(schema)
+}
+
+/// `document.inspect`'s `import`: the active import tab, its target and its draft.
+pub(crate) fn summary(i: &ImportTab) -> Json {
+    let into = match &i.into {
+        ImportInto::Table(t) => json!({ "schema": t.schema, "table": t.name }),
+        ImportInto::NewTable { schema } => json!({ "schema": schema, "newTable": true }),
+    };
+    json!({
+        "tab": i.id,
+        "connection": i.connection,
+        "into": into,
+        "draft": i.draft.as_deref(),
+        "previewing": i.previewing,
+        "running": i.running,
+        "seq": i.seq,
+    })
+}
+
 fn preview(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
-    p::tab_id(params, "tab")?;
+    let tab = p::tab_id(params, "tab")?;
     needed_path(s, params, "path")?;
     read_params(params)?;
     columns_param(params)?;
@@ -364,7 +448,17 @@ fn preview(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
     if p::opt_usize(params, "rows")?.is_some_and(|n| n == 0 || n > PREVIEW_MAX_ROWS) {
         return Err(bad(format!("`rows` must be 1 to {PREVIEW_MAX_ROWS}")));
     }
+    import_tab(s, tab)?;
     Err(comes_later())
+}
+
+/// The import tab `id`.
+pub(crate) fn import_tab(s: &Session, id: TabId) -> Result<&ImportTab, EngineError> {
+    match s.state.tab(id) {
+        Some(Tab::Import(i)) => Ok(i),
+        Some(_) => Err(bad(format!("tab {} is not an import tab", id.0))),
+        None => Err(bad(format!("no tab {} is open", id.0))),
+    }
 }
 
 fn cancel(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {

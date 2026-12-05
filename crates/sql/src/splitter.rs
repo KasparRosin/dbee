@@ -893,6 +893,16 @@ mod tests {
         assert!(matches!(small(Dialect::Postgres, &[b"COPY t FROM stdin;\n".as_slice(), &[b'1'; 100]].concat()), Err(SplitError::TooLong { .. })));
     }
 
+    /// A push far over the cap is refused before the buffer grows for it.
+    #[test]
+    fn a_push_far_over_the_cap_is_refused_before_it_allocates() {
+        let mut s = Splitter::new(Dialect::Postgres).with_cap(64);
+        s.push(b"SELECT 1").unwrap();
+        let (len, capacity) = (s.buf.len(), s.buf.capacity());
+        assert!(matches!(s.push(&[b'x'; 100_000]), Err(SplitError::TooLong { .. })));
+        assert_eq!((s.buf.len(), s.buf.capacity()), (len, capacity), "nothing reserved for the refused bytes");
+    }
+
     #[test]
     fn cut_final_statement_is_reported() {
         assert_eq!(split(Dialect::Postgres, b"SELECT 1;\n\nSELECT 2"), Err(SplitError::Cut { line: 3, what: Cut::Statement }));

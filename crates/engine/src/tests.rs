@@ -907,7 +907,7 @@ fn query_with_result(s: &mut Session) -> TabId {
     let connection = s.state.connections.first().map(|c| c.id);
     if let Some(Tab::Query(q)) = s.state.tab_mut(t) {
         q.connection = connection;
-        q.results.push(crate::state::StatementOutcome::new(0..8, Arc::new(result), 3));
+        q.results.push(crate::state::StatementOutcome::new(0..8, Arc::new(result), 3).with_statement("select 1"));
     }
     t
 }
@@ -978,7 +978,10 @@ fn m4_commands_refuse_on_read_only() {
 #[test]
 fn m4_commands_answer_comes_later() {
     let mut s = m4_session(false);
-    query_with_result(&mut s);
+    let query = query_with_result(&mut s);
+    let c = s.state.connections[0].id;
+    let import = s.state.open_import(c, crate::cmd::import::ImportInto::Table(TableRef { schema: "shop".into(), name: "orders".into() }));
+    s.state.active = Some(query);
     // `table.export`, `schema.exportTables`, `query.export` (`crates/engine/tests/export.rs`,
     // `query_export.rs`) and `database.findTools` (`cmd::database`'s tests) run.
     let runs = [
@@ -987,7 +990,7 @@ fn m4_commands_answer_comes_later() {
             json!({ "schema": "shop", "table": "orders", "path": "/tmp/in.csv", "sameKey": "skip", "columns": [{ "table": "id", "from": 0 }, { "table": "note", "from": null }] }),
         ),
         ("schema.importNewTable", json!({ "schema": "shop", "path": "/tmp/in.json", "newColumns": [{ "from": "a", "name": "a", "type": "text" }] })),
-        ("import.preview", json!({ "tab": 1, "path": "/tmp/in.csv", "encoding": "windows-1257", "rows": 100 })),
+        ("import.preview", json!({ "tab": import.0, "path": "/tmp/in.csv", "encoding": "windows-1257", "rows": 100 })),
         ("database.import", json!({ "path": "/tmp/shop.dump", "into": "replace" })),
         ("database.inspectFile", json!({ "path": "/tmp/shop.dump" })),
         ("database.setTool", json!({ "family": "postgres", "path": null })),
@@ -1000,7 +1003,8 @@ fn m4_commands_answer_comes_later() {
     for (id, params) in [
         ("table.export", json!({ "schema": "shop", "table": "orders", "path": "/tmp/o.csv", "format": "xlsx" })),
         ("table.export", json!({ "schema": "shop", "path": "/tmp/o.csv" })),
-        ("import.preview", json!({ "tab": 1, "path": "/tmp/in.csv", "rows": 101 })),
+        ("import.preview", json!({ "tab": import.0, "path": "/tmp/in.csv", "rows": 101 })),
+        ("import.preview", json!({ "tab": query.0, "path": "/tmp/in.csv" })),
         ("table.import", json!({ "schema": "shop", "table": "orders", "path": "/tmp/in.csv", "columns": [{ "table": "id", "from": true }] })),
         ("database.import", json!({ "path": "/tmp/shop.dump" })),
         ("database.export", json!({ "path": "/tmp/shop.dump", "format": "zip" })),
@@ -1011,6 +1015,72 @@ fn m4_commands_answer_comes_later() {
     // Nothing runs, so a cancel sends nothing; that is no error.
     for id in ["export.cancel", "import.cancel"] {
         assert_eq!(s.execute(id, json!({})).unwrap(), Outcome::Done(json!({ "job": null, "sent": false })), "{id}");
+    }
+}
+
+/// `dialog: true` opens the import page only for something rows can go into: a table of the
+/// catalog, a schema of it.
+#[test]
+fn import_dialog_refuses_what_takes_no_rows() {
+    let mut s = m4_session(false);
+    let mut view = s.state.connections[0].catalog.schemas[0].tables[0].clone();
+    view.table.name = "recent".into();
+    view.kind = dbee_core::RelKind::View;
+    Arc::make_mut(&mut s.state.connections[0].catalog).schemas[0].tables.push(view);
+    for (id, params, says) in [
+        ("table.import", json!({ "schema": "shop", "table": "recent", "dialog": true }), "is a view"),
+        ("table.import", json!({ "schema": "shop", "table": "gone", "dialog": true }), "no table"),
+        ("table.import", json!({ "schema": "shop", "dialog": true }), "go together"),
+        ("schema.importNewTable", json!({ "schema": "elsewhere", "dialog": true }), "no schema"),
+    ] {
+        let e = s.execute(id, params).unwrap_err();
+        assert!(matches!(&e, EngineError::BadParams { msg, .. } if msg.contains(says)), "{id}: {e:?}");
+    }
+    let e = s.execute("table.import", json!({ "dialog": true })).unwrap_err();
+    assert_eq!(e, EngineError::Disabled { id: "table.import".into(), why: cmd::table::NO_TABLE_TAB.into() }, "no table tab is active");
+    assert!(s.state.tabs.is_empty(), "no tab opened");
+    let done = s.execute("schema.importNewTable", json!({ "dialog": true })).unwrap();
+    let Outcome::Done(done) = done else { panic!("{done:?}") };
+    let tab = crate::TabId(done["tab"].as_u64().unwrap());
+    assert_eq!(s.inspect()["import"]["into"], json!({ "schema": "shop", "newTable": true }), "the catalog's one schema");
+    let e = s.execute("table.import", json!({ "tab": tab.0, "dialog": true })).unwrap_err();
+    assert!(matches!(&e, EngineError::BadParams { msg, .. } if msg.contains("shows no table")), "{e:?}");
+}
+
+/// What the system says about a file that cannot be written is said in plain words, with what to
+/// do where there is one thing to do; never its error number.
+#[cfg(unix)]
+#[test]
+fn a_file_that_cannot_be_written_is_said_in_plain_words() {
+    let path = std::path::Path::new("/home/someone/ro/x.csv");
+    for (errno, says) in [
+        (13, "dbee can't write /home/someone/ro/x.csv: permission denied. Choose a folder you can write to."),
+        (2, "dbee can't write /home/someone/ro/x.csv: its folder is not there."),
+        (28, "dbee can't write /home/someone/ro/x.csv: the disk is full. Free some space, or choose another disk."),
+        (36, "dbee can't write /home/someone/ro/x.csv: its name is too long."),
+    ] {
+        let e = crate::transfers::file_failed(path, std::io::Error::from_raw_os_error(errno).to_string());
+        assert_eq!(e.to_string(), says, "{errno}");
+        assert_eq!(e.data()["path"], json!(path));
+    }
+    // A reason of dbee's own stays as it is.
+    let e = crate::transfers::file_failed(path, "it is not a folder");
+    assert_eq!(e.to_string(), "dbee can't write /home/someone/ro/x.csv: it is not a folder.");
+}
+
+/// A file name over 255 bytes is refused as too long, also in an isolated run, whose folder
+/// check would otherwise answer first.
+#[test]
+fn a_name_too_long_is_refused_as_too_long() {
+    let mut s = m4_session(false);
+    let inside = std::env::temp_dir();
+    let path = inside.join(format!("{}.csv", "n".repeat(300)));
+    for allowed in [None, Some(vec![inside.clone()])] {
+        s.allowed_dirs = allowed;
+        let e = s.execute("table.export", json!({ "schema": "shop", "table": "orders", "path": path })).unwrap_err();
+        assert_eq!(e.code(), "file", "{e:?}");
+        assert_eq!(e.to_string(), "The file name is too long: 304 bytes, and a file name holds at most 255. Choose a shorter one.");
+        assert_eq!(e.data()["path"], json!(path));
     }
 }
 
@@ -1507,8 +1577,17 @@ fn words_warnings_and_step_shapes() {
     let codes: Vec<Json> = WarningCode::ALL.iter().map(|c| serde_json::to_value(c).unwrap()).collect();
     assert_eq!(
         codes,
-        ["sequenceNotAdvanced", "contentlessFullText", "settingDropped", "routineGrantsNotKept", "foreignKeyDamagedBefore", "viewBrokenBefore"]
-            .map(|c| json!(c))
+        [
+            "sequenceNotAdvanced",
+            "contentlessFullText",
+            "settingDropped",
+            "routineGrantsNotKept",
+            "foreignKeyDamagedBefore",
+            "viewBrokenBefore",
+            "settingNotCopied",
+            "sessionSettingsUnknown"
+        ]
+        .map(|c| json!(c))
     );
     for c in WarningCode::ALL {
         assert_eq!(WarningCode::parse(c.id()), Some(c));
@@ -1555,6 +1634,7 @@ fn words_warnings_and_step_shapes() {
         "result",
         "rowsSeen",
         "shown",
+        "sqlTable",
         "statement",
         "suggested",
         "tab",
