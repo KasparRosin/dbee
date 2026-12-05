@@ -16,6 +16,7 @@ use egui::{Color32, CornerRadius, Rect, Ui, Vec2, WidgetInfo, WidgetType, pos2, 
 use super::grid_cell::{Key, one_line};
 use super::icon::Icon;
 use super::logo::Logo;
+use super::spinner::Spinner;
 use super::status::{Address, cut_middle};
 use super::{focus, painter};
 use crate::theme::size::{
@@ -77,6 +78,9 @@ pub struct TreeRow<'a> {
     pub chevron_focused: bool,
     /// Under the pointer.
     pub hovered: bool,
+    /// Something it started runs (an export of the table or schema): the spinner in its icon's
+    /// place.
+    pub running: bool,
 }
 
 /// When a row's name and the type at its right end don't both fit, the type keeps at most this
@@ -98,7 +102,9 @@ impl TreeRow<'_> {
             icon.paint(&p, chevron.center(), t.text_muted);
         }
         let slot = chevron.right() + TREE_GAP;
-        if let Some((icon, colour)) = self.kind.icon(t) {
+        if self.running {
+            Spinner::new().paint(ui, pos2(slot + TREE_ICON / 2.0, y));
+        } else if let Some((icon, colour)) = self.kind.icon(t) {
             icon.paint(&p, pos2(slot + TREE_ICON / 2.0, y), colour);
         }
         let left = slot + TREE_ICON + TREE_GAP;
@@ -279,7 +285,7 @@ mod tests {
     }
 
     fn tree_row<'a>(level: usize, kind: TreeKind, name: &'a str, right: Option<&'a str>, open: Option<bool>) -> TreeRow<'a> {
-        TreeRow { level, kind, name, right, open, selected: false, focused: false, chevron_focused: false, hovered: false }
+        TreeRow { level, kind, name, right, open, selected: false, focused: false, chevron_focused: false, hovered: false, running: false }
     }
 
     /// `row` drawn 259 by 26 is `tree/row`: on `ground`, the focus box when `focus`, the
@@ -1160,6 +1166,27 @@ mod tests {
             [("conn-menu-connect", "Connect"), ("conn-menu-edit", "Edit"), ("conn-menu-duplicate", "Duplicate"), ("conn-menu-delete", "Delete")]
         {
             assert_eq!(app.tags().value(item), Some(&json!(label)), "{item}: {:?}", app.tags().ids());
+        }
+    }
+
+    #[test]
+    fn a_running_tree_row_shows_the_spinner_in_its_icon_slot() {
+        // The spinner (`text_muted`) where the table's or schema's icon was; the rest as it was.
+        for (theme, t) in both() {
+            for (level, kind) in [(1, TreeKind::Relation(RelKind::Table)), (0, TreeKind::Schema)] {
+                let row = TreeRow { running: true, ..tree_row(level, kind, "orders", None, Some(false)) };
+                let (shapes, r) = drawn(theme, vec2(TREE_W, 26.0), |ui, rect| {
+                    row.paint(ui, rect);
+                });
+                let chevron = Rect::from_min_size(pos2(r.left() + 12.0 + 16.0 * row.level as f32, r.center().y - 6.0), vec2(12.0, 12.0));
+                let slot = Rect::from_min_size(pos2(chevron.right() + 6.0, r.center().y - 7.0), vec2(14.0, 14.0));
+                let (colours, _) = icon_in(&shapes, slot.expand(1.2));
+                assert_eq!(colours, [t.text_muted], "{theme:?} {kind:?}: one colour in the slot");
+                let icon = kind.icon(&t).map(|(icon, colour)| alone(theme, icon, slot.center(), colour));
+                assert_ne!(Some(icon_in(&shapes, slot.expand(1.2))), icon, "{theme:?} {kind:?}: not the icon");
+                let words = words_in(&shapes, r);
+                assert_eq!(words.first().map(|(w, _, _)| w.as_str()), Some("orders"), "{theme:?} {kind:?}: the name stays");
+            }
         }
     }
 }

@@ -210,6 +210,7 @@ pub const SCENES: &[&str] = &[
     "check-lists",
     "log-boxes",
     "small-states",
+    "running",
     "dialog-tall",
     "dialog-tall-bottom",
     "dialog-wide",
@@ -260,6 +261,14 @@ pub fn scene(ui: &mut Ui, name: &str) {
             ui.scope_builder(UiBuilder::new().max_rect(room).layout(Layout::left_to_right(Align::Min).with_main_wrap(true)), |ui| {
                 ui.spacing_mut().item_spacing = Vec2::splat(SPACE_16);
                 check_lists(ui);
+            });
+        }
+        "running" => {
+            let room = Rect::from_min_max(window.min + Vec2::splat(SPACE_16), pos2(window.right() - SPACE_16, bottom));
+            ui.scope_builder(UiBuilder::new().max_rect(room).layout(Layout::top_down(Align::Min)), |ui| {
+                ui.horizontal(running_cells);
+                ui.add_space(SPACE_16);
+                running_rows(ui);
             });
         }
         "small-states" => {
@@ -364,6 +373,38 @@ fn check_lists(ui: &mut Ui) {
             ui.set_width(CHECK_LIST_W);
             CheckList::new(("showcase", salt), "Tables", &items, &mut ticked).rows(rows).show(ui);
         });
+    }
+}
+
+/// The EXPORT cell side by side as a bar has it: ready, then running at 0 %, at 41 %, with no
+/// total, and icon-only at 41 %.
+fn running_cells(ui: &mut Ui) {
+    ui.spacing_mut().item_spacing.x = 0.0;
+    let export = || BarButton::label(Icon::Export, "Export");
+    ui.add(export().divider(false));
+    for share in [Some(0.0), Some(0.41), None] {
+        ui.add(export().running(share));
+    }
+    ui.add(export().words(false).running(Some(0.41)));
+}
+
+/// A schema and a table the tree started an export from, running.
+fn running_rows(ui: &mut Ui) {
+    let row = |level, kind, name| TreeRow {
+        level,
+        kind,
+        name,
+        right: None,
+        open: Some(false),
+        selected: false,
+        focused: false,
+        chevron_focused: false,
+        hovered: false,
+        running: true,
+    };
+    for drawn in [row(0, TreeKind::Schema, "shop"), row(1, TreeKind::Relation(RelKind::Table), "orders")] {
+        let (rect, _) = ui.allocate_exact_size(vec2(SIDEBAR_W, TREE_ROW_H), Sense::hover());
+        drawn.paint(ui, rect);
     }
 }
 
@@ -596,6 +637,7 @@ fn sidebar_rows(ui: &mut Ui) {
         focused: false,
         chevron_focused: false,
         hovered: false,
+        running: false,
     };
     let table = |name| row(1, rel(RelKind::Table), name, None, Some(false));
     let tree = [
@@ -611,11 +653,12 @@ fn sidebar_rows(ui: &mut Ui) {
         TreeRow { hovered: true, ..table("payments") },
         TreeRow { selected: true, ..table("shipments") },
         TreeRow { focused: true, ..table("users") },
+        TreeRow { running: true, ..table("vendors") },
         row(0, TreeKind::System, "System schemas", None, Some(false)),
     ];
     section(
         ui,
-        "tree/row: schema open, table, table open with its columns (primary key, plain, foreign key), view, materialized view, hover, selected, focus, schema",
+        "tree/row: schema open, table, table open with its columns (primary key, plain, foreign key), view, materialized view, hover, selected, focus, running, schema",
         SPACE_8,
         |ui| {
             list(ui, SIDEBAR_W, TREE_ROW_H, tree.len(), |ui, i, rect| {
@@ -1164,6 +1207,7 @@ fn wait_tree(ui: &mut Ui, rows: bool) {
             focused: false,
             chevron_focused: false,
             hovered: false,
+            running: false,
         };
         let tree = [
             TreeRow { level: 0, kind: TreeKind::Schema, open: Some(true), ..table("shop") },
@@ -1992,6 +2036,7 @@ fn buttons(ui: &mut Ui) {
         ui.add_enabled(false, BarButton::label(Icon::Copy, "Copy"));
         ui.add(BarButton::label(Icon::Refresh, "Refresh").look(focused));
     });
+    section(ui, "button/bar running: EXPORT ready; running at 0 %, at 41 %, with no total; icon-only at 41 %", SPACE_8, running_cells);
     section(ui, "button/bar icon: default, hover, on, disabled, focus", SPACE_8, |ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
         ui.add(BarButton::icon(Icon::Panel).divider(false));
