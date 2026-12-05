@@ -49,6 +49,7 @@ pub const TABLE: &[(&str, Class)] = &[
     ("sqlite", Class::Driver),
     ("drivers", Class::Registry),
     ("dump", Class::Layer(4)),
+    ("transfer", Class::Layer(4)),
     ("engine", Class::Layer(5)),
     ("ui-egui", Class::Layer(6)),
     ("mcp", Class::Layer(6)),
