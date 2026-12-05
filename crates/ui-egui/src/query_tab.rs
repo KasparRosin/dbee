@@ -104,7 +104,7 @@
 //! `13 rows 24 ms`, `Running 00:02.4`, `Failed 12 ms`, `Cancelled 3.2 s`, `5 ms`),
 //! `query-rows` (the facts, while they say what the shown result with rows holds; value e.g.
 //! `First 10,000 of 25,000 rows`), `query-affected` (the facts, while they say what a statement
-//! without rows did; value: `2 rows affected`), `query-export` (EXPORT, off), `query-error` (value `{code, heading, message,
+//! without rows did; value: `2 rows affected`), `query-export` (EXPORT; value `{state, share}`, `state` `off`, `ready` or `running`: a click opens the query export dialog or cancels its export, flows §3.1), `query-error` (value `{code, heading, message,
 //! detail, hint, rollback, position, statement, line, column, jump}`, `rollback` whether ROLLBACK
 //! shows, `jump` whether a click moves the cursor; not drawn after dbee's own cancel),
 //! `query-rollback` (ROLLBACK in the band; value `Rollback`), `value-toggle` (the value panel's
@@ -1149,22 +1149,22 @@ fn result_bar(
     q: &dbee_engine::QueryTab,
     titles: &[String],
     (says, running, open, narrow): (RunState, bool, bool, bool),
-) -> Option<ResultAsked> {
+    export: &crate::transfers::ExportCell,
+) -> (Option<ResultAsked>, Option<(&'static str, Json)>) {
     let shown = q.shown_result();
     let cut = shown.filter(|o| !o.result.complete && !o.result.columns.is_empty());
     let first_of = cut.map(|o| (o.result.rows.len() as u64, o.result.rows_seen));
-    let rows = shown.is_some_and(|o| !o.result.columns.is_empty());
     let no_count = matches!(says, RunState::Affected { rows: None, .. });
     let bar = ResultBar {
         tabs: titles.iter().enumerate().map(|(i, title)| ResultTab::new(title).active(i == q.shown)).collect(),
         state: says,
         first_of: first_of.filter(|_| matches!(says, RunState::Done { .. })),
-        export: running || rows,
+        export: running || shown.is_some(),
         value: Some(open && !narrow),
         time_hover: no_count.then_some(NO_COUNT),
         value_off: narrow,
     };
-    let drawn = bar.show(ui);
+    let drawn = bar.show_with(ui, export.cell);
     let value =
         |i: usize, o: &StatementOutcome| json!({ "shown": i == q.shown, "rows": o.result.rows.len(), "rowsAffected": o.result.rows_affected });
     for ((i, o), r) in q.results.iter().enumerate().zip(&drawn.tabs) {
@@ -1200,14 +1200,44 @@ fn result_bar(
         (RunState::Affected { rows, .. }, Some(_)) => tags.tag_value(AFFECTED, &facts, affected_text(rows)),
         _ => {}
     }
+    let mut run = None;
     if let Some(r) = &drawn.export {
-        tags.tag_value(EXPORT, r, "Export");
+        if r.clicked() {
+            run = export.click(json!({ "tab": q.id.0, "dialog": true }));
+        }
+        export.tag(tags, EXPORT, r.clone());
     }
     if let Some(r) = drawn.value {
         value_panel::tag_toggle(tags, r, open, narrow);
     }
-    drawn.asked
+    (drawn.asked, run)
 }
+
+/// The result bar's EXPORT for tab `q` (flows §1, §3.1): running while the connection's export
+/// was started from this tab (a click cancels it); off while the query runs, before a result,
+/// for a statement without rows, while another transfer runs or while it stops; else ready.
+fn export_cell(session: &dbee_engine::Session, q: &dbee_engine::QueryTab) -> crate::transfers::ExportCell {
+    use crate::transfers::ExportCell;
+    use dbee_engine::transfers::TransferFrom;
+    if let Some(t) = crate::transfers::running(session.state()) {
+        let ours = t.kind.is_export() && matches!(t.from, TransferFrom::Tab(from) if from == q.id);
+        return if ours { ExportCell::running(t, "query.export") } else { ExportCell::off(crate::transfers::words(t.kind.running_reason())) };
+    }
+    if q.running.is_some() {
+        return ExportCell::off(WAIT_FOR_THE_QUERY.into());
+    }
+    match q.shown_result() {
+        Some(o) if o.result.columns.is_empty() => ExportCell::off(NO_ROWS_RETURNED.into()),
+        _ => match session.enabled("query.export") {
+            Ok(()) => ExportCell::ready("query.export"),
+            Err(why) => ExportCell::off(crate::transfers::words(&why)),
+        },
+    }
+}
+
+/// Why EXPORT is off while the query runs, and for a statement that returned no rows.
+const WAIT_FOR_THE_QUERY: &str = "Wait for the query to finish.";
+const NO_ROWS_RETURNED: &str = "This statement returned no rows.";
 
 /// The editor's height in a tab body `h` high, for split `split`.
 fn editor_height(h: f32, split: f32) -> f32 {
@@ -1365,11 +1395,14 @@ pub(crate) fn show(app: &mut DbeeApp, ui: &mut egui::Ui, id: TabId) -> bool {
             let mut bar_ui =
                 ui.new_child(UiBuilder::new().id_salt(("dbee-query-result-bar", id.0)).max_rect(bar_rect).layout(Layout::top_down(Align::Min)));
             bar_ui.set_clip_rect(bar_rect.intersect(clip));
-            match result_bar(&mut bar_ui, tags, q, &state.results.titles, (says, past, open, narrow)) {
+            let export = export_cell(session, q);
+            let (asked, export_run) = result_bar(&mut bar_ui, tags, q, &state.results.titles, (says, past, open, narrow), &export);
+            match asked {
                 Some(ResultAsked::Show(index)) => runs.push(("query.showResult", json!({ "index": index }))),
                 Some(ResultAsked::Value) => runs.push(("ui.toggleValuePanel", json!({}))),
                 None => {}
             }
+            runs.extend(export_run);
             results_top = bar_rect.bottom();
         }
         // The band (none for dbee's own cancel: the bar says it), a hairline under it, then the
