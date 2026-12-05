@@ -18,6 +18,9 @@
 //! `target/testdb`: when they exist, `up` takes their credentials from them and leaves them alone
 //! unless run in the checkout that made them ([`plan_up`]), and `down` runs only there. New
 //! credentials (no earlier `compose.env` or `env.json`, and no containers) start from a clean project.
+//!
+//! Last, `up` warns when a kind's dump tool on `PATH` is missing or older than the newest server of
+//! that kind ([`tool_warning`]); the warning changes nothing it did.
 
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
@@ -89,6 +92,8 @@ pub struct KindInfo {
     /// The client and its arguments for a TLS connection with the CA checked, when `up` checks one
     /// (Postgres's TLS is checked by `dbee-testkit`'s smoke test).
     pub tls: Option<&'static [&'static str]>,
+    /// Its export tool on the machine the tests run on, whose version `up` checks ([`tool_warning`]).
+    pub dump_tool: &'static str,
 }
 
 /// A database client inside a server's container.
@@ -113,6 +118,7 @@ impl Kind {
                 client: Client::Psql,
                 version_sql: "SELECT split_part(current_setting('server_version'), ' ', 1)",
                 tls: None,
+                dump_tool: "pg_dump",
             },
             Kind::MySql => &KindInfo {
                 id: "mysql",
@@ -121,6 +127,7 @@ impl Kind {
                 client: Client::MySql("mysql"),
                 version_sql: "SELECT SUBSTRING_INDEX(VERSION(), '-', 1)",
                 tls: Some(&["mysql", "--ssl-mode=VERIFY_CA"]),
+                dump_tool: "mysqldump",
             },
             Kind::MariaDb => &KindInfo {
                 id: "mariadb",
@@ -129,6 +136,7 @@ impl Kind {
                 client: Client::MySql("mariadb"),
                 version_sql: "SELECT SUBSTRING_INDEX(VERSION(), '-', 1)",
                 tls: Some(&["mariadb", "--ssl", "--ssl-verify-server-cert"]),
+                dump_tool: "mariadb-dump",
             },
         }
     }
@@ -781,6 +789,69 @@ fn check(root: &Path, s: &Service, password: &str) -> Result<Server, String> {
     })
 }
 
+/// The release a version text starts with, as numbers: `[18, 7]` for `18.7`, `[13, 0, 2]` for
+/// `13.0.2-MariaDB`, `[19]` for `19devel`; `None` without a leading number.
+fn release_parts(text: &str) -> Option<Vec<u32>> {
+    let mut parts = Vec::new();
+    for part in text.split('.') {
+        let digits: String = part.chars().take_while(char::is_ascii_digit).collect();
+        let Ok(n) = digits.parse() else { break };
+        parts.push(n);
+        if digits.len() < part.len() {
+            break;
+        }
+    }
+    (!parts.is_empty()).then_some(parts)
+}
+
+/// The family and version a dump tool's `--version` line names (the forms of arch §5.1, E8;
+/// `dbee_dump::tools::parse_version_line` is the product's reading, which `xtask` does not build
+/// on, as `dbee-dump` brings the keyring stack): `(PostgreSQL) 18.7`, `Ver 26.10.0`,
+/// `Ver 10.13 Distrib 5.7.44,`, `Distrib 10.11.19-MariaDB,`, `from 13.0.2-MariaDB,`.
+fn tool_version(line: &str) -> Option<(Kind, String)> {
+    let words: Vec<&str> = line.split_whitespace().collect();
+    let after = |word: &str| words.iter().position(|w| *w == word).and_then(|i| words.get(i + 1)).copied();
+    if let Some(v) = after("(PostgreSQL)") {
+        return Some((Kind::Postgres, v.to_owned()));
+    }
+    let token = after("from").or_else(|| after("Distrib")).or_else(|| after("Ver"))?.trim_end_matches(',');
+    match token.split_once("-MariaDB") {
+        Some((v, _)) => Some((Kind::MariaDb, v.to_owned())),
+        None => Some((Kind::MySql, token.to_owned())),
+    }
+}
+
+/// `up`'s warning about `kind`'s dump tool on `PATH` ([`KindInfo::dump_tool`]), from the first
+/// line of its `--version` (`None`: it did not run): missing, of another family, or older than
+/// the newest server of `kind` in [`SERVICES`], compared on as many parts as that server's
+/// release has. A bump of [`SERVICES`] without the tools' bump then shows here, before the tool
+/// tests skip (or fail under `DBEE_REQUIRE_ORACLES=1`).
+fn tool_warning(kind: Kind, line: Option<&str>) -> Option<String> {
+    let newest = SERVICES.iter().filter(|s| s.kind == kind).filter_map(|s| Some((release_parts(s.release)?, s))).max_by(|a, b| a.0.cmp(&b.0))?;
+    let (info, tool) = (kind.info(), kind.info().dump_tool);
+    let hint = "the tool tests skip, or fail under DBEE_REQUIRE_ORACLES=1: install the database tools docs/testing.md §3 lists";
+    let Some(line) = line else {
+        return Some(format!("warning: {tool} is not on PATH: {hint}"));
+    };
+    let found = tool_version(line).and_then(|(family, text)| Some((family, release_parts(&text)?)));
+    let Some((family, version)) = found else {
+        return Some(format!("warning: {tool} on PATH did not tell its version ({line:?}): {hint}"));
+    };
+    if family != kind {
+        return Some(format!("warning: {tool} on PATH is {}'s, not {}'s: {hint}", family.info().product, info.product));
+    }
+    let (release, server) = newest;
+    let shown = version.iter().map(u32::to_string).collect::<Vec<_>>().join(".");
+    (version.iter().take(release.len()).copied().collect::<Vec<_>>() < release)
+        .then(|| format!("warning: {tool} {shown} is older than {}'s {} {}: {hint}", server.name, info.product, server.release))
+}
+
+/// The first line `tool --version` prints on stdout, run from `PATH`; `None` when it does not run.
+fn tool_line(tool: &str) -> Option<String> {
+    let out = Command::new(tool).arg("--version").stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
+    String::from_utf8_lossy(&out.stdout).lines().next().map(str::to_owned)
+}
+
 /// Start (or reuse) the servers and write `env.json`.
 pub fn up(root: &Path) -> Result<Env, String> {
     if !docker_available() {
@@ -848,6 +919,12 @@ pub fn up(root: &Path) -> Result<Env, String> {
         ca_file: keys.join("ca.crt"),
     };
     write_env(&env_path(root), &env)?;
+    // Only a warning: what the tools are never changes what `up` does to the servers.
+    for kind in Kind::ALL {
+        if let Some(warning) = tool_warning(kind, tool_line(kind.info().dump_tool).as_deref()) {
+            eprintln!("{warning}");
+        }
+    }
     Ok(env)
 }
 
@@ -1225,5 +1302,37 @@ mod tests {
     fn known_hosts_line_from_host_key() {
         assert_eq!(known_hosts_line(2222, "ssh-ed25519 AAAAC3Nza dbee-testdb-host\n").as_deref(), Some("[127.0.0.1]:2222 ssh-ed25519 AAAAC3Nza"));
         assert_eq!(known_hosts_line(2222, "garbage"), None);
+    }
+
+    #[test]
+    fn testdb_tool_check_names_an_old_tool() {
+        // The dev image's tools (baseline §9), and a newer one: no warning.
+        for (kind, line) in [
+            (Kind::Postgres, "pg_dump (PostgreSQL) 18.7 (Ubuntu 18.7-1.pgdg26.04+5)"),
+            (Kind::Postgres, "pg_dump (PostgreSQL) 19devel"),
+            (Kind::MySql, "mysqldump  Ver 26.10.0 for Linux on x86_64 (MySQL Community Server - GPL)"),
+            (Kind::MariaDb, "mariadb-dump from 13.0.2-MariaDB, client 10.20 for debian-linux-gnu (x86_64)"),
+        ] {
+            assert_eq!(tool_warning(kind, Some(line)), None, "{line}");
+        }
+        // Older than the newest server of its family: the tool, its version, the server and its release.
+        let old = |kind, line| tool_warning(kind, Some(line)).unwrap_or_default();
+        let w = old(Kind::Postgres, "pg_dump (PostgreSQL) 14.25 (Ubuntu 14.25-1.pgdg26.04+1)");
+        assert!(w.starts_with("warning: pg_dump 14.25 is older than pgnew's Postgres 18"), "{w}");
+        assert!(w.contains("DBEE_REQUIRE_ORACLES=1") && w.contains("docs/testing.md"), "{w}");
+        let w = old(Kind::MySql, "mysqldump  Ver 8.0.46 for Linux on x86_64 (MySQL Community Server - GPL)");
+        assert!(w.starts_with("warning: mysqldump 8.0.46 is older than mysqlnew's MySQL 26.10"), "{w}");
+        let w = old(Kind::MySql, "mysqldump  Ver 10.13 Distrib 5.7.44, for Linux (x86_64)");
+        assert!(w.starts_with("warning: mysqldump 5.7.44 is older than mysqlnew's MySQL 26.10"), "{w}");
+        let w = old(Kind::MariaDb, "mariadb-dump  Ver 10.19 Distrib 10.11.19-MariaDB, for debian-linux-gnu (x86_64)");
+        assert!(w.starts_with("warning: mariadb-dump 10.11.19 is older than mariadbnew's MariaDB 13.0"), "{w}");
+        // MariaDB's mysqldump is no MySQL tool.
+        let w = old(Kind::MySql, "mysqldump  Ver 10.19 Distrib 10.11.19-MariaDB, for debian-linux-gnu (x86_64)");
+        assert!(w.starts_with("warning: mysqldump on PATH is MariaDB's, not MySQL's"), "{w}");
+        // Missing, or no version line dbee reads.
+        let w = tool_warning(Kind::MariaDb, None).unwrap_or_default();
+        assert!(w.starts_with("warning: mariadb-dump is not on PATH"), "{w}");
+        let w = old(Kind::Postgres, "pg_dump: unknown option");
+        assert!(w.starts_with("warning: pg_dump on PATH did not tell its version"), "{w}");
     }
 }

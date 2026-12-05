@@ -426,12 +426,15 @@ fn flatpak_skips_discovery() {
 /// the OS folders, with Debian's `pg_wrapper` on `PATH` passed over.
 #[test]
 fn real_tools_in_the_dev_image_are_found() {
-    // Until `require_tool!` (M4.25): skip when the dev image's tools are not here.
-    let needed =
-        ["/usr/lib/postgresql/14/bin/pg_dump", "/usr/lib/postgresql/18/bin/pg_dump", "/usr/local/mysql/bin/mysqldump", "/usr/bin/mariadb-dump"];
-    if let Some(missing) = needed.iter().find(|p| !Path::new(p).exists()) {
-        dbee_testkit::skipped(&format!("real_tools_in_the_dev_image_are_found: {missing} is not installed"));
-        return;
+    // The dev image's and CI's tools where their packages put them (docs/testing.md §3), asked for
+    // by path: this test checks that discovery finds them, so it cannot be what finds them first.
+    for (path, what) in [
+        ("/usr/lib/postgresql/14/bin/pg_dump", "pg_dump 14"),
+        ("/usr/lib/postgresql/18/bin/pg_dump", "pg_dump 18"),
+        ("/usr/local/mysql/bin/mysqldump", "mysqldump 26.10"),
+        ("/usr/bin/mariadb-dump", "mariadb-dump 13.0"),
+    ] {
+        dbee_testkit::require_tool!(Some(path).filter(|p| Path::new(p).is_file()), format!("{what} ({path})"));
     }
     let e = ToolEnv::of_this_machine(Vec::new(), Vec::new());
     assert_eq!(e.os, Os::Linux);
