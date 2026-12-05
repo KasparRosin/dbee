@@ -9,10 +9,16 @@
 //! `shop-3-tables-<stamp>.sql`) until a name is typed; then the tool line, read from the
 //! connection's `ToolState` (`database.findTools` runs each time the dialog opens): `Runs
 //! pg_dump 18.7 (/usr/lib/postgresql/18/bin).`, and `The file will need PostgreSQL tools 17 or
-//! newer to read it.` when the dialog data says `needsTool17`. Without a fitting tool, in the
-//! Flatpak build, or with a refusal known before the run, its line says so and EXPORT is off
-//! with the reason on hover (the tool block with its install lines is ui-work S11). SQLite has
-//! no tool and no FORMAT.
+//! newer to read it.` when the dialog data says `needsTool17`. SQLite has no tool and no FORMAT.
+//!
+//! Without a fitting tool the tool block stands in the tool line's place (flows-db §2.4): what
+//! is needed and for which server, what was found and why each does not fit, how to install the
+//! right one (the distribution's package with COPY; the vendor's when the distribution's is too
+//! old; the package it replaces; a plain sentence on a system dbee does not know), and LOOK
+//! AGAIN, which searches again. The Flatpak build shows one line instead (the sandbox line), and
+//! a refusal known before the run its two lines (flows-db §2.6). EXPORT is off with the reason on
+//! hover. A run that answers `toolMissing` or `toolRefused`, at once or later as the job's error,
+//! shows the same block in this dialog, reopened with the choices made (plan §7 correction 11).
 //!
 //! The outcome is the export's notice ([`crate::transfers::ended`]).
 //!
@@ -22,28 +28,31 @@
 //! `dialog-tables-*` (the check list), `dialog-file`, `dialog-file-error`, `dialog-file-note`,
 //! `dialog-choose`, `dialog-tool` (value `{state, tool, version, path}`, state `asking`,
 //! `found`, `picked`, `missing`, `sandboxed`, `refused`), `dialog-needs-tool17`, `dialog-refused`
-//! (value `{code, why, whatToDo}`), `dialog-ok`, `dialog-cancel`.
+//! (value `{code, why, whatToDo}`), the block's `dialog-tool-found` (value: the `Found:` lines),
+//! `dialog-install` (value: the line), `dialog-install-note` (value: the repository and conflict
+//! lines), `dialog-copy-install`, `dialog-look-again`, `dialog-sandboxed` (value: the line),
+//! `dialog-ok`, `dialog-cancel`.
 
 use std::path::{Path, PathBuf};
 
 use dbee_config::DbKind;
-use dbee_engine::cmd::database::ToolState;
 use dbee_engine::{EngineError, JobId, Json, Need};
 use egui::Key;
 use serde_json::json;
 
 use crate::automation::Tags;
+use crate::components::button::{BoxButton, TextButton};
 use crate::components::check_list::{self, CheckList, Item as ListItem};
 use crate::components::checkbox::Checkbox;
 use crate::components::dialog::{self, Button};
-use crate::components::input::label;
+use crate::components::input::{Input, label};
 use crate::components::segmented::Segmented;
 use crate::components::tooltip::Hint;
 use crate::connections::tilde;
 use crate::export_dialog::{NO_FOLDER, NOT_WHOLE, REPLACES, SHORT_WINDOW, TICK_ONE, default_folder, file_row, note_line, qualified, stamp, untilde};
 use crate::picker::{self, Answer, Ask, Wanted};
-use crate::theme::size::{CHECK_LIST_ROWS, CHECK_LIST_SHORT_ROWS, DIALOG_BODY_GAP, FIELD_GAP};
-use crate::theme::{self, Words};
+use crate::theme::size::{BUTTON_GAP, CHECK_LIST_ROWS, CHECK_LIST_SHORT_ROWS, DIALOG_BODY_GAP, FIELD_GAP};
+use crate::theme::{self, Text, Words};
 use crate::tree::thousands;
 
 /// WHAT's segments: its param and its words.
@@ -67,6 +76,10 @@ const SCOPE_W: f32 = 192.0;
 const FORMAT_W: f32 = 120.0;
 /// The gap over the tool line, after FILE's kept error room.
 const TOOL_GAP: f32 = 12.0;
+/// The gap between the tool block's parts.
+const BLOCK_GAP: f32 = 8.0;
+/// At most this many `Found:` lines; the whole list on hover.
+const FOUND_LINES: usize = 3;
 
 /// The tool, as the dialog knows it this frame.
 #[derive(Clone, Debug, PartialEq)]
@@ -75,7 +88,9 @@ pub(crate) enum Tool {
     None,
     /// `database.findTools` runs (or has not run yet).
     Asking,
-    Known(Box<ToolState>),
+    /// A `ToolState` as the engine serializes it: the connection's (`State::tools`), or the data
+    /// of a `toolMissing` (the same shape) or a `toolRefused` (`{refusal}`) the export answered.
+    Known(Json),
     /// The search could not run: its reason.
     Failed(String),
 }
@@ -111,6 +126,11 @@ pub(crate) struct DatabaseForm {
     pub(crate) looking: Option<JobId>,
     /// The dialog has started its search for the tool.
     pub(crate) searched: bool,
+    /// What the export answered about the tool (`toolMissing`, `toolRefused`), shown over the
+    /// connection's `ToolState` until LOOK AGAIN searches again.
+    told: Option<Json>,
+    /// The server, as the block names it: `PostgreSQL 18.7`.
+    server: String,
 }
 
 /// What the dialog asked for this frame.
@@ -118,13 +138,23 @@ pub(crate) enum Act {
     None,
     Cancel,
     Export(Json),
+    /// LOOK AGAIN: search for the tool again.
+    LookAgain,
+    /// COPY: this install line to the clipboard.
+    Copy(String),
 }
 
 impl DatabaseForm {
     /// The form for `database.export`'s dialog data `data` on a connection of `kind` named
-    /// `connection_name`; `database` is the connection's when the data names none; `allowed` the
-    /// isolated run's folders.
-    pub(crate) fn new(data: &Json, kind: Option<DbKind>, connection_name: &str, database: &str, allowed: Option<Vec<PathBuf>>) -> DatabaseForm {
+    /// `connection_name` to `server` (`PostgreSQL 18.7`); `database` is the connection's when the
+    /// data names none; `allowed` the isolated run's folders.
+    pub(crate) fn new(
+        data: &Json,
+        kind: Option<DbKind>,
+        (connection_name, server): (&str, &str),
+        database: &str,
+        allowed: Option<Vec<PathBuf>>,
+    ) -> DatabaseForm {
         let tables: Vec<(String, String)> = data["tables"]
             .as_array()
             .map(|t| t.iter().filter_map(|t| Some((t["schema"].as_str()?.to_owned(), t["table"].as_str()?.to_owned()))).collect())
@@ -153,6 +183,8 @@ impl DatabaseForm {
             allowed,
             looking: None,
             searched: false,
+            told: None,
+            server: server.to_owned(),
         };
         form.name_file();
         form
@@ -250,10 +282,31 @@ impl DatabaseForm {
         Ok(params)
     }
 
-    /// EXPORT was refused at once with `e`: an error about the file shows under FILE and the
-    /// dialog stays (`true`); any other is not the dialog's (`false`).
+    /// The export answered `code` with `data` about the tool, at once or as its job's error: the
+    /// dialog shows it (`toolMissing`: the block; `toolRefused`: the refusal line) until LOOK
+    /// AGAIN. `false` for any other code.
+    pub(crate) fn told(&mut self, code: &str, data: &Json) -> bool {
+        self.told = match code {
+            "toolMissing" => Some(data.clone()),
+            "toolRefused" => Some(json!({ "refusal": data })),
+            _ => return false,
+        };
+        true
+    }
+
+    /// LOOK AGAIN: what the export said is forgotten and the search runs again.
+    pub(crate) fn look_again(&mut self) {
+        self.told = None;
+        self.searched = false;
+        self.looking = None;
+    }
+
+    /// EXPORT was refused at once with `e`: an error about the file shows under FILE, one about
+    /// the tool in the tool's place, and the dialog stays (`true`); any other is not the
+    /// dialog's (`false`).
     pub(crate) fn refused(&mut self, e: &EngineError) -> bool {
         match e {
+            EngineError::Db { code, data, .. } if self.told(code, data) => true,
             EngineError::Needs { need: Need::Confirm { what }, .. } if what == "overwriteFile" => {
                 self.checked = Some((self.file.trim().to_owned(), true));
                 true
@@ -286,18 +339,113 @@ fn file_part(name: &str) -> String {
     name.replace(['/', '\\'], "_")
 }
 
-/// The tool line's state for `ui.inspect`, and what the line and EXPORT's hover say: the words
-/// (body, danger when it stops the export), a second grey line, and why EXPORT is off.
+/// The tool line's state for `ui.inspect`, and what stands in its place: the line (body, danger
+/// when it stops the export), a second grey line, the tool block, and why EXPORT is off.
 struct ToolSays {
     state: &'static str,
     value: Json,
     line: Option<(Words, bool)>,
     second: Option<String>,
+    block: Option<Block>,
     off: Option<String>,
 }
 
-fn tool_says(tool: &Tool, name: &str) -> ToolSays {
-    let blank = |state| ToolSays { state, value: json!({ "state": state, "tool": name }), line: None, second: None, off: None };
+/// The tool block (flows-db §2.4): what was found, and how to install the right tool.
+#[derive(Debug, PartialEq)]
+struct Block {
+    /// One per entry of `found`, with its reason (`None found.` for none).
+    found: Vec<Words>,
+    install: Option<Install>,
+}
+
+/// The block's install part, one of flows-db §2.4's cases.
+#[derive(Debug, PartialEq)]
+enum Install {
+    /// A, B and C: the label over the line with COPY; for B a line before it naming the
+    /// distribution's package and the vendor's repository; for C a line after it naming the
+    /// package it replaces.
+    Line { label: String, before: Option<Words>, line: String, after: Option<Words> },
+    /// D: a system dbee doesn't know: what to install, said plainly.
+    Sentence(String),
+}
+
+impl Install {
+    /// What `dialog-install-note` reports: the lines around the install line.
+    fn note(&self) -> Option<String> {
+        match self {
+            Install::Line { before, after, .. } => {
+                let lines: Vec<String> = before.iter().chain(after).map(ToString::to_string).collect();
+                (!lines.is_empty()).then(|| lines.join("\n"))
+            }
+            Install::Sentence(_) => None,
+        }
+    }
+}
+
+/// `PostgreSQL`, `MySQL` or `MariaDB` for a `ToolState.family` or a package's name.
+fn product(name: &str) -> &'static str {
+    match name {
+        n if n.contains("mariadb") => "MariaDB",
+        n if n.contains("mysql") => "MySQL",
+        _ => "PostgreSQL",
+    }
+}
+
+/// A tool's folder by the path rule (`~` for the home).
+fn folder_of(path: &str) -> String {
+    Path::new(path).parent().map(|p| tilde(&p.display().to_string())).unwrap_or_default()
+}
+
+/// The `Found:` lines of a `ToolState`'s `found`: `Found: pg_dump 14.25 (/usr/lib/postgresql/14/bin),
+/// older than 18.`, each its `why.message` as the engine words it.
+fn found_lines(found: &Json) -> Vec<Words> {
+    let items = found.as_array().map(Vec::as_slice).unwrap_or_default();
+    if items.is_empty() {
+        return vec![Words::from("None found.")];
+    }
+    items
+        .iter()
+        .map(|f| {
+            let text = |k: &str| f[k].as_str().unwrap_or_default();
+            let why = f["why"]["message"].as_str().filter(|w| !w.is_empty()).map(|w| format!(", {}", w.trim_end_matches('.'))).unwrap_or_default();
+            Words::from("Found: ").name(text("tool")).plain(format!(" {} (", text("version"))).name(folder_of(text("path"))).plain(format!("){why}."))
+        })
+        .collect()
+}
+
+/// The install part of `install` (`ToolState.install`) for a tool of at least `at_least`.
+fn install_part(install: &Json, at_least: &str) -> Option<Install> {
+    let line = install["line"].as_str().map(str::trim).filter(|l| !l.is_empty())?;
+    // The engine's rule: a sentence ends with a full stop, a command never does.
+    if line.ends_with('.') {
+        return Some(Install::Sentence(line.to_owned()));
+    }
+    let os = format!("{} {}", install["os"].as_str().unwrap_or_default(), install["osVersion"].as_str().unwrap_or_default()).trim().to_owned();
+    let repository = install["repository"]["name"].as_str().filter(|_| install["repository"]["needed"] == true);
+    let before = repository.map(|repo| {
+        let from = format!("From the {repo}:");
+        // `mysql-client 8.4`: the distribution's package and what it gives.
+        match install["distroGives"].as_str().and_then(|g| g.trim().rsplit_once(' ')) {
+            Some((package, gives)) => {
+                let whose = if os.is_empty() { "The distribution's ".to_owned() } else { format!("{os}'s ") };
+                Words::from(whose).name(package).plain(format!(" gives {gives}, older than {at_least}. {from}"))
+            }
+            None => Words::from(from),
+        }
+    });
+    let after = install["conflicts"]
+        .as_str()
+        .filter(|c| !c.is_empty())
+        .map(|c| Words::from("It replaces ").name(c).plain(format!(": {}'s tools go with it.", product(c))));
+    let label = match (&before, os.is_empty()) {
+        (None, false) => format!("Install on {os}"),
+        _ => "Install".to_owned(),
+    };
+    Some(Install::Line { label, before, line: line.to_owned(), after })
+}
+
+fn tool_says(tool: &Tool, name: &str, server: &str) -> ToolSays {
+    let blank = |state| ToolSays { state, value: json!({ "state": state, "tool": name }), line: None, second: None, block: None, off: None };
     match tool {
         Tool::None => blank("none"),
         Tool::Asking => ToolSays {
@@ -311,46 +459,149 @@ fn tool_says(tool: &Tool, name: &str) -> ToolSays {
             ..blank("missing")
         },
         Tool::Known(t) => {
-            let needs = format!("dbee needs {} {} or newer.", t.needs.tool, t.needs.at_least);
-            if let Some(r) = &t.refusal {
-                let value = json!({ "code": r.code, "why": r.why.message, "whatToDo": r.what_to_do.message });
+            let needed = t["needs"]["tool"].as_str().filter(|n| !n.is_empty()).unwrap_or(name);
+            let at_least = t["needs"]["atLeast"].as_str().unwrap_or_default();
+            let needs = format!("dbee needs {needed} {at_least} or newer.");
+            // The Flatpak build: its own line, whatever else it carries (flows-db §2.6).
+            if t["sandboxed"] == true {
+                let words = format!(
+                    "Exporting and importing a {} database needs the .deb, .rpm or AppImage build of dbee.",
+                    product(t["family"].as_str().unwrap_or(name))
+                );
+                return ToolSays { line: Some((Words::from(words), false)), off: Some(needs), ..blank("sandboxed") };
+            }
+            let r = &t["refusal"];
+            if r.is_object() {
+                let (why, what) = (r["why"]["message"].as_str().unwrap_or_default(), r["whatToDo"]["message"].as_str().unwrap_or_default());
                 return ToolSays {
-                    value,
-                    line: Some((Words::from(r.why.message.as_str()), true)),
-                    second: Some(r.what_to_do.message.clone()),
-                    off: Some(r.why.message.clone()),
+                    value: json!({ "code": r["code"], "why": why, "whatToDo": what }),
+                    line: Some((Words::from(why), true)),
+                    second: Some(what.to_owned()),
+                    off: Some(why.to_owned()),
                     ..blank("refused")
                 };
             }
-            if t.sandboxed {
-                let engine = match t.family.as_str() {
-                    "mysql" => "MySQL",
-                    "mariadb" => "MariaDB",
-                    _ => "PostgreSQL",
-                };
-                let words = format!("Exporting and importing a {engine} database needs the .deb, .rpm or AppImage build of dbee.");
-                return ToolSays { line: Some((Words::from(words), false)), off: Some(needs), ..blank("sandboxed") };
-            }
-            match &t.chosen {
-                Some(c) => {
-                    let folder = Path::new(&c.path).parent().map(|p| tilde(&p.display().to_string())).unwrap_or_default();
-                    let state = if c.picked { "picked" } else { "found" };
+            let c = &t["chosen"];
+            match c["path"].as_str() {
+                Some(path) => {
+                    let state = if c["picked"] == true { "picked" } else { "found" };
+                    let (tool, version) = (c["tool"].as_str().unwrap_or(name), c["version"].as_str().unwrap_or_default());
                     ToolSays {
                         state,
-                        value: json!({ "state": state, "tool": c.tool, "version": c.version, "path": c.path }),
-                        line: Some((Words::from("Runs ").name(c.tool.as_str()).plain(format!(" {} (", c.version)).name(folder).plain(")."), false)),
-                        second: None,
-                        off: None,
+                        value: json!({ "state": state, "tool": tool, "version": version, "path": path }),
+                        line: Some((Words::from("Runs ").name(tool).plain(format!(" {version} (")).name(folder_of(path)).plain(")."), false)),
+                        ..blank(state)
                     }
                 }
-                None => ToolSays {
-                    line: Some((Words::from("dbee needs ").name(t.needs.tool.as_str()).plain(format!(" {} or newer.", t.needs.at_least)), true)),
-                    off: Some(needs),
-                    ..blank("missing")
-                },
+                None => {
+                    let first = Words::from("dbee needs ").name(needed).plain(format!(" {at_least} or newer"));
+                    let first = if server.is_empty() { first.plain(".") } else { first.plain(format!(" for {server}.")) };
+                    ToolSays {
+                        line: Some((first, true)),
+                        block: Some(Block { found: found_lines(&t["found"]), install: install_part(&t["install"], at_least) }),
+                        off: Some(needs),
+                        ..blank("missing")
+                    }
+                }
             }
         }
     }
+}
+
+/// The tool line, or what stands in its place, with the lines under it; under FILE (`TOOL_GAP`
+/// above it) unless it stops the export, when it comes first in the body.
+fn tool_part(ui: &mut egui::Ui, says: &ToolSays, needs_17: bool, tags: &mut Tags, asked: &mut Act) {
+    let Some((words, danger)) = &says.line else { return };
+    let t = theme::tokens(ui.ctx());
+    if says.off.is_none() || says.state == "asking" {
+        ui.add_space(TOOL_GAP);
+    }
+    let job = if *danger { words.job(t.danger) } else { words.small_job(t.text_muted) };
+    let r = ui.add(egui::Label::new(job).wrap());
+    tags.tag_value("dialog-tool", &r, says.value.clone());
+    match says.state {
+        "refused" => tags.tag_value("dialog-refused", &r, says.value.clone()),
+        "sandboxed" => tags.tag_value("dialog-sandboxed", &r, words.to_string()),
+        _ => {}
+    }
+    if let Some(second) = &says.second {
+        ui.add(egui::Label::new(Text::Small.rich(second.as_str()).color(t.text_muted)).wrap());
+    }
+    if let Some(b) = &says.block {
+        *asked = block(ui, b, tags);
+    }
+    if needs_17 && says.off.is_none() {
+        let r = ui.add(egui::Label::new(Text::Small.rich(NEEDS_17).color(t.text_muted)).wrap());
+        tags.tag_value("dialog-needs-tool17", &r, NEEDS_17);
+    }
+}
+
+/// Draws the tool block's `Found:` lines and install part, after its first line; returns what was
+/// asked of it (LOOK AGAIN, COPY).
+fn block(ui: &mut egui::Ui, b: &Block, tags: &mut Tags) -> Act {
+    let t = theme::tokens(ui.ctx());
+    let mut act = Act::None;
+    ui.add_space(FIELD_GAP);
+    let whole: Vec<String> = b.found.iter().map(ToString::to_string).collect();
+    let r = ui
+        .vertical(|ui| {
+            for line in b.found.iter().take(FOUND_LINES) {
+                ui.add(egui::Label::new(line.small_job(t.text_muted)).wrap());
+            }
+        })
+        .response
+        .hint(whole.join("\n"));
+    tags.tag_value("dialog-tool-found", &r, whole.join("\n"));
+    match &b.install {
+        Some(Install::Sentence(line)) => {
+            ui.add_space(BLOCK_GAP);
+            let r = ui.add(egui::Label::new(Text::Body.rich(line.as_str()).color(t.text)).wrap());
+            tags.tag_value("dialog-install", &r, line.as_str());
+        }
+        Some(part @ Install::Line { label: words, before, line, after }) => {
+            ui.add_space(BLOCK_GAP);
+            let note = ui
+                .vertical(|ui| {
+                    if let Some(before) = before {
+                        ui.add(egui::Label::new(before.small_job(t.text_muted)).wrap());
+                        ui.add_space(BLOCK_GAP);
+                    }
+                    label(ui, words, |_| {});
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = BUTTON_GAP;
+                        let copy_w = BoxButton::outline("Copy").width(ui);
+                        // Read-only: the field shows the line, and what is typed is not kept.
+                        let mut shown = line.clone();
+                        let input = Input::data(&mut shown)
+                            .id(egui::Id::new("dialog-install"))
+                            .desired_width((ui.available_width() - BUTTON_GAP - copy_w).max(0.0));
+                        let r = ui.add(input).hint(line.as_str());
+                        tags.tag_value("dialog-install", &r, line.as_str());
+                        let copy = ui.add(BoxButton::outline("Copy"));
+                        tags.tag("dialog-copy-install", &copy);
+                        if copy.clicked() {
+                            act = Act::Copy(line.clone());
+                        }
+                    });
+                    if let Some(after) = after {
+                        ui.add_space(FIELD_GAP);
+                        ui.add(egui::Label::new(after.small_job(t.text_muted)).wrap());
+                    }
+                })
+                .response;
+            if let Some(n) = part.note() {
+                tags.tag_value("dialog-install-note", &note, n);
+            }
+        }
+        None => {}
+    }
+    ui.add_space(BLOCK_GAP);
+    let again = ui.add(TextButton::new("Look again"));
+    tags.tag("dialog-look-again", &again);
+    if again.clicked() {
+        act = Act::LookAgain;
+    }
+    act
 }
 
 /// Draws the dialog for `form` with the tool as the window knows it, and acts on it.
@@ -368,7 +619,9 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut DatabaseForm, tool: &Tool, pi
     }
     let short = ctx.content_rect().height() < SHORT_WINDOW;
     let there = form.there();
-    let says = tool_says(tool, form.tool_name());
+    let says = tool_says(tool, form.tool_name(), &form.server);
+    let first = says.off.is_some() && says.state != "asking";
+    let mut asked = Act::None;
     let mut choose = false;
     let mut entered = false;
     let text = Words::default()
@@ -382,6 +635,12 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut DatabaseForm, tool: &Tool, pi
         .text(text.clone())
         .body(|ui, buttons| {
             ui.spacing_mut().item_spacing.y = 0.0;
+            // What stops the export comes first, under the text line, so it is in view in a short
+            // window too; the line naming the tool that runs stays under FILE.
+            if first {
+                tool_part(ui, &says, form.needs_17, tags, &mut asked);
+                ui.add_space(DIALOG_BODY_GAP);
+            }
             let before = (form.what, form.whole, form.archive, form.picked().len());
             label(ui, "What", |_| {});
             let mut what = form.what;
@@ -462,22 +721,8 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut DatabaseForm, tool: &Tool, pi
             if form.error.is_none() {
                 note_line(ui, there.then_some(REPLACES), short, "dialog-file-note", tags);
             }
-            // The tool line, and the line under it.
-            if let Some((words, danger)) = &says.line {
-                ui.add_space(TOOL_GAP);
-                let job = if *danger { words.job(t.danger) } else { words.small_job(t.text_muted) };
-                let r = ui.add(egui::Label::new(job).wrap());
-                tags.tag_value("dialog-tool", &r, says.value.clone());
-                if says.state == "refused" {
-                    tags.tag_value("dialog-refused", &r, says.value.clone());
-                }
-                if let Some(second) = &says.second {
-                    ui.add(egui::Label::new(crate::theme::Text::Small.rich(second.as_str()).color(t.text_muted)).wrap());
-                }
-                if form.needs_17 && says.off.is_none() {
-                    let r = ui.add(egui::Label::new(crate::theme::Text::Small.rich(NEEDS_17).color(t.text_muted)).wrap());
-                    tags.tag_value("dialog-needs-tool17", &r, NEEDS_17);
-                }
+            if !first {
+                tool_part(ui, &says, form.needs_17, tags, &mut asked);
             }
             buttons[0].enabled = !form.file.trim().is_empty() && (form.whole || form.ticked.contains(&true)) && says.off.is_none();
         })
@@ -513,21 +758,25 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut DatabaseForm, tool: &Tool, pi
         Some(1) => Act::Cancel,
         Some(0) => export(form),
         _ if enter && live => export(form),
-        _ => Act::None,
+        _ => asked,
     }
 }
 
-/// The tool for `form`: asking while the dialog's own `database.findTools` runs (`running`; it
-/// runs each time the dialog opens, so a tool installed meanwhile is found), else the
-/// connection's `ToolState`, else why it could not look (`failed`).
+/// The tool for `form`: what the export answered about it, until LOOK AGAIN; asking while the
+/// dialog's own `database.findTools` runs (`running`; it runs each time the dialog opens, so a
+/// tool installed meanwhile is found), else the connection's `ToolState`, else why it could not
+/// look (`failed`).
 pub(crate) fn tool_of(form: &DatabaseForm, state: &dbee_engine::State, running: bool, failed: Option<&str>) -> Tool {
     if form.kind == Some(DbKind::Sqlite) {
         return Tool::None;
     }
+    if let Some(told) = &form.told {
+        return Tool::Known(told.clone());
+    }
     let id = form.connection.as_u64().map(dbee_engine::ConnectionId);
     match state.tools.iter().find(|(c, _)| Some(*c) == id) {
         _ if running => Tool::Asking,
-        Some((_, t)) => Tool::Known(Box::new(t.clone())),
+        Some((_, t)) => Tool::Known(serde_json::to_value(t).unwrap_or(Json::Null)),
         None if failed.is_none() => Tool::Asking,
         None => Tool::Failed(failed.unwrap_or_default().to_owned()),
     }
@@ -549,7 +798,7 @@ mod tests {
     /// Flows-db §2.3: the file's name follows WHAT, SCOPE and FORMAT, never `.gz`.
     #[test]
     fn the_file_is_named_for_what_is_chosen() {
-        let mut form = DatabaseForm::new(&data(), Some(DbKind::Postgres), "Shop live", "", None);
+        let mut form = DatabaseForm::new(&data(), Some(DbKind::Postgres), ("Shop live", "PostgreSQL 18.7"), "", None);
         assert_eq!(name(&form), "shop.dump");
         form.archive = false;
         form.name_file();
@@ -565,8 +814,13 @@ mod tests {
         form.ticked = vec![true, true, true];
         form.name_file();
         assert_eq!(name(&form), "shop-3-tables.sql");
-        let sqlite =
-            DatabaseForm::new(&json!({ "connection": 1, "database": null, "folder": "/tmp/x" }), Some(DbKind::Sqlite), "shop.sqlite", "shop", None);
+        let sqlite = DatabaseForm::new(
+            &json!({ "connection": 1, "database": null, "folder": "/tmp/x" }),
+            Some(DbKind::Sqlite),
+            ("shop.sqlite", ""),
+            "shop",
+            None,
+        );
         assert_eq!(name(&sqlite), "shop.sql", "SQLite: SQL, the file's own stem");
         form.typed = true;
         form.what = "data";
@@ -577,7 +831,7 @@ mod tests {
     #[test]
     fn the_params_follow_the_choices() {
         let home = dbee_testkit::temp_home(None, None);
-        let mut form = DatabaseForm::new(&data(), Some(DbKind::Postgres), "Shop live", "", None);
+        let mut form = DatabaseForm::new(&data(), Some(DbKind::Postgres), ("Shop live", "PostgreSQL 18.7"), "", None);
         form.file = home.home.join("shop.dump").display().to_string();
         let p = form.params().unwrap();
         assert_eq!(
@@ -594,5 +848,182 @@ mod tests {
         assert!(p.get("database").is_none(), "PostgreSQL: the connection's database");
         form.file = home.home.join("nowhere").join("x.sql").display().to_string();
         assert_eq!(form.params(), Err(NO_FOLDER));
+    }
+
+    use dbee_engine::cmd::database::{InstallHint, Refusal, Repository, ToolFound, ToolNeed, ToolState};
+    use dbee_engine::transfers::Words as EngineWords;
+
+    /// A `ToolState` with no tool chosen, as the engine serializes it.
+    fn missing(family: &str, tool: &str, at_least: &str, found: Vec<ToolFound>, install: Option<InstallHint>) -> Tool {
+        let state = ToolState {
+            family: family.into(),
+            needs: ToolNeed { tool: tool.into(), at_least: at_least.into() },
+            found,
+            install,
+            ..ToolState::default()
+        };
+        Tool::Known(serde_json::to_value(state).unwrap())
+    }
+
+    fn found(tool: &str, version: &str, path: &str, code: &str, why: &str) -> ToolFound {
+        ToolFound { tool: tool.into(), version: version.into(), path: path.into(), fits: false, why: Some(EngineWords::new(code, why)) }
+    }
+
+    fn hint(line: &str, repository: Option<&str>, distro_gives: Option<&str>, conflicts: Option<&str>) -> Option<InstallHint> {
+        Some(InstallHint {
+            os: "Ubuntu".into(),
+            os_version: "26.04".into(),
+            line: line.into(),
+            repository: repository.map(|r| Repository { name: r.into(), needed: true }),
+            distro_gives: distro_gives.map(str::to_owned),
+            conflicts: conflicts.map(str::to_owned),
+        })
+    }
+
+    /// Case A on Postgres: what is needed and for which server, what was found and why it does not
+    /// fit, the distribution's line under `INSTALL ON UBUNTU 26.04`; EXPORT off with the need.
+    #[test]
+    fn the_tool_block_says_what_is_needed_found_and_to_install() {
+        let pg14 = found("pg_dump", "14.25", "/usr/lib/postgresql/14/bin/pg_dump", "tooOld", "older than 18");
+        let tool =
+            missing("postgres", "pg_dump", "18", vec![pg14], hint("sudo apt install postgresql-client", None, Some("postgresql-client 18"), None));
+        let says = tool_says(&tool, "pg_dump", "PostgreSQL 18.7");
+        assert_eq!(says.state, "missing");
+        assert_eq!(says.line.map(|(w, danger)| (w.to_string(), danger)), Some(("dbee needs pg_dump 18 or newer for PostgreSQL 18.7.".into(), true)));
+        assert_eq!(says.off.as_deref(), Some("dbee needs pg_dump 18 or newer."));
+        let block = says.block.unwrap();
+        assert_eq!(
+            block.found,
+            [Words::from("Found: ").name("pg_dump").plain(" 14.25 (").name("/usr/lib/postgresql/14/bin").plain("), older than 18.")]
+        );
+        assert_eq!(
+            block.install,
+            Some(Install::Line {
+                label: "Install on Ubuntu 26.04".into(),
+                before: None,
+                line: "sudo apt install postgresql-client".into(),
+                after: None
+            })
+        );
+        // Nothing found.
+        let none = tool_says(&missing("postgres", "pg_dump", "18", vec![], None), "pg_dump", "");
+        assert_eq!(none.block.map(|b| b.found), Some(vec![Words::from("None found.")]));
+    }
+
+    /// Ubuntu 26.04 against the newest servers (flows-db §2.4): MySQL 26.10 is B + C, MariaDB 13.0
+    /// the other way round; a wrong family reads plainly in `Found:`.
+    #[test]
+    fn the_newest_servers_on_ubuntu_name_the_vendors_package_and_what_it_replaces() {
+        let mariadb_tool = found("mysqldump", "11.8.3", "/usr/bin/mysqldump", "otherFamily", "MariaDB's tool, not MySQL's");
+        let mysql = missing(
+            "mysql",
+            "mysqldump",
+            "26.10",
+            vec![mariadb_tool],
+            hint("sudo apt install mysql-community-client", Some("MySQL APT Repository"), Some("mysql-client 8.4"), Some("mariadb-client")),
+        );
+        let block = tool_says(&mysql, "mysqldump", "MySQL 26.10.0").block.unwrap();
+        assert_eq!(block.found[0].to_string(), "Found: mysqldump 11.8.3 (/usr/bin), MariaDB's tool, not MySQL's.");
+        let Some(Install::Line { label, before, line, after }) = block.install else { panic!("a line") };
+        assert_eq!((label.as_str(), line.as_str()), ("Install", "sudo apt install mysql-community-client"));
+        assert_eq!(
+            before,
+            Some(Words::from("Ubuntu 26.04's ").name("mysql-client").plain(" gives 8.4, older than 26.10. From the MySQL APT Repository:"))
+        );
+        assert_eq!(after, Some(Words::from("It replaces ").name("mariadb-client").plain(": MariaDB's tools go with it.")));
+        let mariadb = missing(
+            "mariadb",
+            "mariadb-dump",
+            "13.0",
+            vec![],
+            hint("sudo apt install mariadb-client", Some("MariaDB Package Repository"), Some("mariadb-client 11.8"), Some("mysql-client")),
+        );
+        let Some(Install::Line { before, after, .. }) = tool_says(&mariadb, "mariadb-dump", "MariaDB 13.0.1").block.unwrap().install else {
+            panic!("a line")
+        };
+        assert_eq!(before.unwrap().to_string(), "Ubuntu 26.04's mariadb-client gives 11.8, older than 13.0. From the MariaDB Package Repository:");
+        assert_eq!(after.unwrap().to_string(), "It replaces mysql-client: MySQL's tools go with it.");
+        // A MySQL 8.4 server with MariaDB's client installed: A + C.
+        let a_c = missing(
+            "mysql",
+            "mysqldump",
+            "8.4",
+            vec![],
+            hint("sudo apt install mysql-client", None, Some("mysql-client 8.4"), Some("mariadb-client")),
+        );
+        let Some(Install::Line { label, before, after, .. }) = tool_says(&a_c, "mysqldump", "").block.unwrap().install else { panic!("a line") };
+        assert_eq!((label.as_str(), before, after.is_some()), ("Install on Ubuntu 26.04", None, true));
+    }
+
+    /// Case D: a system dbee does not know gives a sentence, drawn as it is, with nothing to copy.
+    #[test]
+    fn an_unknown_system_says_what_to_install_in_a_sentence() {
+        let mut d = hint("Install the PostgreSQL 18 client tools.", None, None, None);
+        if let Some(h) = d.as_mut() {
+            h.os = "arch".into();
+            h.os_version = String::new();
+        }
+        let block = tool_says(&missing("postgres", "pg_dump", "18", vec![], d), "pg_dump", "").block.unwrap();
+        assert_eq!(block.install, Some(Install::Sentence("Install the PostgreSQL 18 client tools.".into())));
+    }
+
+    /// The Flatpak build: its one line, whatever refusal comes with it (the engine sends both);
+    /// a refusal: its two messages, EXPORT off with the first; no block for either.
+    #[test]
+    fn the_sandbox_and_a_refusal_stand_in_the_tool_lines_place() {
+        let refusal = Refusal {
+            code: "sandboxed".into(),
+            why: EngineWords::new("sandboxed", "This build of dbee runs in a sandbox, where it cannot run pg_dump."),
+            what_to_do: EngineWords::new("useAnotherBuild", "Use another build."),
+        };
+        let state = ToolState {
+            family: "postgres".into(),
+            needs: ToolNeed { tool: "pg_dump".into(), at_least: "18".into() },
+            sandboxed: true,
+            refusal: Some(refusal.clone()),
+            ..ToolState::default()
+        };
+        let says = tool_says(&Tool::Known(serde_json::to_value(&state).unwrap()), "pg_dump", "");
+        assert_eq!(says.state, "sandboxed");
+        assert_eq!(
+            says.line.map(|(w, _)| w.to_string()).as_deref(),
+            Some("Exporting and importing a PostgreSQL database needs the .deb, .rpm or AppImage build of dbee.")
+        );
+        assert!(says.block.is_none() && says.off.is_some());
+        let refused = ToolState {
+            sandboxed: false,
+            refusal: Some(Refusal {
+                code: "verifyFullWithoutCa".into(),
+                why: EngineWords::new("verifyFullWithoutCa", "pg_dump 15.4 can't check the server's certificate without a CA file."),
+                what_to_do: EngineWords::new("setCaFile", "Set a CA file in the connection."),
+            }),
+            ..state
+        };
+        let says = tool_says(&Tool::Known(serde_json::to_value(&refused).unwrap()), "pg_dump", "");
+        assert_eq!(says.state, "refused");
+        assert_eq!(
+            says.value,
+            json!({ "code": "verifyFullWithoutCa", "why": "pg_dump 15.4 can't check the server's certificate without a CA file.", "whatToDo": "Set a CA file in the connection." })
+        );
+        assert_eq!(says.second.as_deref(), Some("Set a CA file in the connection."));
+        assert_eq!(says.off.as_deref(), Some("pg_dump 15.4 can't check the server's certificate without a CA file."));
+    }
+
+    /// What the export answers about the tool shows in the dialog until LOOK AGAIN: `toolMissing`'s
+    /// data is a `ToolState`, `toolRefused`'s a refusal.
+    #[test]
+    fn what_the_export_says_of_the_tool_shows_until_look_again() {
+        let mut form = DatabaseForm::new(&data(), Some(DbKind::Postgres), ("Shop live", "PostgreSQL 18.7"), "", None);
+        form.searched = true;
+        let Tool::Known(state) = missing("postgres", "pg_dump", "18", vec![], None) else { panic!() };
+        let e = EngineError::Db { code: "toolMissing", message: "no pg_dump".into(), data: state.clone() };
+        assert!(form.refused(&e), "the dialog stays");
+        assert_eq!(form.told, Some(state));
+        let refusal = json!({ "code": "verifyFullWithoutCa", "why": { "code": "verifyFullWithoutCa", "message": "w" }, "whatToDo": { "code": "setCaFile", "message": "d" } });
+        assert!(form.told("toolRefused", &refusal));
+        assert_eq!(tool_says(&Tool::Known(form.told.clone().unwrap()), "pg_dump", "").state, "refused");
+        assert!(!form.told("toolFailed", &json!({})), "not about the tool");
+        form.look_again();
+        assert!(form.told.is_none() && !form.searched, "LOOK AGAIN searches again");
     }
 }

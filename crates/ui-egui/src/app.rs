@@ -306,6 +306,9 @@ pub(crate) struct View {
     pub after_stop: Option<crate::dialogs::AfterStop>,
     /// Why Export Database…'s search for the tool could not run, while its dialog shows.
     pub tool_search_failed: Option<String>,
+    /// Export Database…'s form while the export it started runs: a `toolMissing` or
+    /// `toolRefused` its job ends with reopens it ([`crate::dialogs::reopened`]).
+    pub sent_database: Option<(JobId, Box<crate::database_dialogs::DatabaseForm>)>,
 }
 
 impl View {
@@ -321,6 +324,7 @@ impl View {
             dialog: None,
             after_stop: None,
             tool_search_failed: None,
+            sent_database: None,
             notices: VecDeque::new(),
             pick: crate::picker::Pickers::default(),
             conn: ConnScreen::new(has_store),
@@ -850,7 +854,8 @@ impl DbeeApp {
         let c = id.and_then(|id| state.connection(Which::Id(id))).or_else(|| state.connection(Which::Active));
         let kind = c.map(|c| c.config.kind);
         let name = c.map(|c| c.config.display_name()).unwrap_or_default();
-        crate::database_dialogs::DatabaseForm::new(data, kind, &name, &self.database_name(data), self.allowed_dirs())
+        let server = c.map(|c| dbee_engine::state::server_text(&c.info)).unwrap_or_default();
+        crate::database_dialogs::DatabaseForm::new(data, kind, (&name, &server), &self.database_name(data), self.allowed_dirs())
     }
 
     /// The database a transfer's `params` act on, by name: the param, else the connection's
@@ -875,16 +880,17 @@ impl DbeeApp {
     }
 
     /// Runs `command` as [`DbeeApp::start`] does from a menu, except that an error it answers at
-    /// once comes back instead of being shown: the dialog that ran it says it.
-    pub(crate) fn start_or_refused(&mut self, command: &'static str, params: Json) -> Result<(), EngineError> {
+    /// once comes back instead of being shown: the dialog that ran it says it. The job it started,
+    /// if it started one.
+    pub(crate) fn start_or_refused(&mut self, command: &'static str, params: Json) -> Result<Option<JobId>, EngineError> {
         match self.run(command, params.clone()) {
             Ok(Outcome::Started(job)) => {
                 self.ui_jobs.push(UiJob { job, command, params, origin: Origin::Menu, ending: None });
-                Ok(())
+                Ok(Some(job))
             }
             Ok(Outcome::Done(v)) => {
                 self.answer(command, params, Origin::Menu, None, None, Ok(v));
-                Ok(())
+                Ok(None)
             }
             Err(e) => Err(e),
         }
@@ -916,6 +922,10 @@ impl DbeeApp {
     fn outcome(&mut self, command: &'static str, params: Json, origin: Origin, job: Option<JobId>, result: Result<Json, EngineError>) {
         if let Err(e) = &result {
             log::debug!("command {command} from the UI: {}", e.code());
+        }
+        // A database export that found no tool, or was refused one, says so in its dialog.
+        if command == "database.export" && dialogs::reopened(self, job, &result) {
+            return;
         }
         // A transfer's job that ended says how in its own notice.
         if job.is_some()

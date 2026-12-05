@@ -1064,3 +1064,121 @@ fn the_result_bars_export_runs_cancels_and_says_why_it_is_off() {
     assert!(ui.texts().iter().any(|(_, g)| g.text() == "An export is already running."), "its reason on hover");
     ui.execute("export.cancel", json!({}));
 }
+
+// ---- S11: the tool block, the sandbox line, the refusal line, LOOK AGAIN ----------------------------
+
+/// No fitting `pg_dump`: the block says what is needed for which server, what was found and why it
+/// does not fit, and how to install the right one; COPY copies the line; LOOK AGAIN searches again
+/// and finds the tool installed meanwhile.
+#[test]
+fn a_missing_tool_shows_the_block_and_look_again_finds_it() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = on_orders(db);
+    ui.execute("test.fakeTransfer", json!({ "tools": "missing" }));
+    database_dialog(&mut ui);
+    assert_eq!(ui.value("dialog-tool")["state"], json!("missing"));
+    assert!(ui.texts().iter().any(|(_, g)| g.text().starts_with("dbee needs pg_dump 14 or newer for PostgreSQL 14.")), "the block's first line");
+    let found = ui.value("dialog-tool-found");
+    assert!(found.as_str().is_some_and(|f| f.starts_with("Found: pg_dump ") && f.contains("older than 14")), "{found}");
+    assert_eq!(ui.value("dialog-install"), json!("sudo apt install postgresql-client-18"));
+    let note = ui.value("dialog-install-note");
+    assert!(note.as_str().is_some_and(|n| n.ends_with("From the PostgreSQL Apt Repository:")), "{note}");
+    assert!(!enabled(&mut ui, "dialog-ok"), "EXPORT off without a tool");
+    let ok = ui.drawn("dialog-ok").center();
+    ui.rest(ok);
+    assert!(ui.texts().iter().any(|(_, g)| g.text() == "dbee needs pg_dump 14 or newer."), "its reason on hover");
+    ui.hover_away();
+    ui.click("dialog-copy-install");
+    ui.frame();
+    assert_eq!(ui.value("notice"), json!("Copied"));
+    // A tool installed meanwhile: LOOK AGAIN finds it.
+    ui.execute("test.fakeTransfer", json!({ "tools": "found" }));
+    ui.click("dialog-look-again");
+    ui.until("the tool found again", |ui| ui.tag("dialog-tool").is_some_and(|t| t["value"]["state"] == "found"));
+    assert!(ui.tag("dialog-tool-found").is_none() && ui.tag("dialog-look-again").is_none(), "no block once found");
+    assert!(enabled(&mut ui, "dialog-ok"), "EXPORT on");
+}
+
+/// The Flatpak build: one line, no block and no buttons; a refusal: its two lines, no block.
+#[test]
+fn the_sandbox_and_a_refusal_each_show_their_own_lines() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = on_orders(db);
+    ui.execute("test.fakeTransfer", json!({ "tools": "sandboxed" }));
+    database_dialog(&mut ui);
+    assert_eq!(ui.value("dialog-sandboxed"), json!("Exporting and importing a PostgreSQL database needs the .deb, .rpm or AppImage build of dbee."));
+    assert!(ui.tag("dialog-look-again").is_none() && ui.tag("dialog-refused").is_none(), "the sandbox line alone");
+    assert!(!enabled(&mut ui, "dialog-ok"));
+    ui.key("Escape");
+    ui.frame();
+    ui.execute("test.fakeTransfer", json!({ "tools": "refused" }));
+    database_dialog(&mut ui);
+    let refused = ui.value("dialog-refused");
+    assert_eq!(refused["code"], json!("verifyFullWithoutCa"), "{refused}");
+    let (why, what) = (refused["why"].as_str().unwrap_or_default().to_owned(), refused["whatToDo"].as_str().unwrap_or_default().to_owned());
+    assert!(ui.texts().iter().any(|(_, g)| g.text() == why) && ui.texts().iter().any(|(_, g)| g.text() == what), "both messages drawn");
+    assert!(ui.tag("dialog-look-again").is_none(), "no block");
+    let own = |t: &str| t != why && t != what;
+    assert!(!ui.texts().iter().any(|(_, g)| own(g.text()) && g.text().contains("TLS")), "no TLS wording of the window's own");
+}
+
+/// `toolMissing` answered at once by EXPORT (a tool gone since the dialog looked): the dialog stays
+/// and shows the block.
+#[test]
+fn a_tool_missing_at_once_keeps_the_dialog_with_the_block() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = on_orders(db);
+    ui.execute("test.fakeTransfer", json!({}));
+    database_dialog(&mut ui);
+    ui.execute("test.fakeTransfer", json!({ "fail": { "code": "toolMissing" } }));
+    let path = ui.home.home.join("now.dump");
+    type_file(&mut ui, &path);
+    ui.click("dialog-ok");
+    ui.frame();
+    assert_eq!(dialog(&mut ui), json!("exportDatabase"), "the dialog stays");
+    assert_eq!(ui.value("dialog-tool")["state"], json!("missing"));
+    assert!(ui.tag("dialog-look-again").is_some(), "the block");
+    assert!(ui.tag("notice").is_none(), "no notice");
+}
+
+/// Plan §7 correction 11: a `toolMissing` that comes late, as the job's error after the dialog
+/// closed, reopens the dialog as it was, with the block, and no bare failure notice.
+#[test]
+fn a_tool_missing_that_comes_late_reopens_the_dialog_with_the_block() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = on_orders(db);
+    ui.execute("test.fakeTransfer", json!({ "ms": 2000, "fail": { "code": "toolMissing", "afterMs": 300 } }));
+    database_dialog(&mut ui);
+    ui.click("dialog-format-sql");
+    ui.frame();
+    let path = ui.home.home.join("late.sql");
+    type_file(&mut ui, &path);
+    ui.click("dialog-ok");
+    ui.frame();
+    assert!(dialog(&mut ui).is_null(), "EXPORT started it");
+    ui.until("the dialog back", |ui| ui.inspect()["dialog"] == json!("exportDatabase"));
+    ui.frame();
+    assert_eq!(ui.value("dialog-tool")["state"], json!("missing"));
+    assert!(ui.tag("dialog-look-again").is_some(), "the block");
+    assert_eq!(ui.value("dialog-file"), json!(path.display().to_string()), "FILE as it was");
+    assert_eq!(ui.value("dialog-format"), json!("sql"), "FORMAT as it was");
+    assert!(ui.tag("notice").is_none(), "no bare failure notice");
+    assert!(!path.exists());
+}
+
+/// At 640 × 420 what stops the export is in view when the dialog opens: it comes first in the
+/// body, under the text line, not below FILE where the body would have to scroll to it.
+#[test]
+fn what_stops_the_export_is_in_view_in_the_small_window() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = Ui::connected_in(db, egui::vec2(640.0, 420.0));
+    for tools in ["missing", "refused", "sandboxed"] {
+        ui.execute("test.fakeTransfer", json!({ "tools": tools }));
+        database_dialog(&mut ui);
+        let (tool, what, ok) = (rect(&mut ui, "dialog-tool"), rect(&mut ui, "dialog-what"), rect(&mut ui, "dialog-ok"));
+        assert!(tool.top() >= 0.0 && tool.bottom() < what.top(), "{tools}: above WHAT: {tool:?}, {what:?}");
+        assert!(tool.bottom() <= ok.top(), "{tools}: above the buttons: {tool:?}, {ok:?}");
+        ui.key("Escape");
+        ui.frame();
+    }
+}

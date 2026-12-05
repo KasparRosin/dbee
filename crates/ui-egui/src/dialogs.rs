@@ -727,7 +727,7 @@ fn export(app: &mut DbeeApp, ctx: &egui::Context) {
         Asked::None => {}
         Asked::Cancel => app.view.dialog = None,
         Asked::Export(command, params) => match app.start_or_refused(command, params) {
-            Ok(()) => app.view.dialog = None,
+            Ok(_) => app.view.dialog = None,
             Err(e) => {
                 let kept = match app.view.dialog.as_mut() {
                     Some(Dialog::Export(form)) => form.refused(&e),
@@ -743,8 +743,9 @@ fn export(app: &mut DbeeApp, ctx: &egui::Context) {
 }
 
 /// Export Database… ([`crate::database_dialogs`]): the tool as the session knows it (its search
-/// started when the dialog opens), then EXPORT starts the export; an
-/// error it answers at once about the file keeps the dialog.
+/// started when the dialog opens, and again on LOOK AGAIN), then EXPORT starts the export; an
+/// error it answers at once about the file or the tool keeps the dialog. The form is kept while
+/// its export runs: a `toolMissing` or `toolRefused` the job ends with reopens it ([`reopened`]).
 fn export_database(app: &mut DbeeApp, ctx: &egui::Context) {
     use crate::database_dialogs::{Act as Asked, Tool, tool_of};
     let Some(Dialog::ExportDatabase(form)) = app.view.dialog.as_ref() else { return };
@@ -787,8 +788,23 @@ fn export_database(app: &mut DbeeApp, ctx: &egui::Context) {
             app.view.dialog = None;
             app.view.tool_search_failed = None;
         }
+        Asked::LookAgain => {
+            app.view.tool_search_failed = None;
+            if let Some(Dialog::ExportDatabase(form)) = app.view.dialog.as_mut() {
+                form.look_again();
+            }
+        }
+        Asked::Copy(line) => {
+            app.copy_text(line);
+            app.notice_again(Kind::Success, "Copied");
+        }
         Asked::Export(params) => match app.start_or_refused("database.export", params) {
-            Ok(()) => app.view.dialog = None,
+            Ok(job) => {
+                if let (Some(job), Some(Dialog::ExportDatabase(form))) = (job, app.view.dialog.take()) {
+                    app.view.sent_database = Some((job, form));
+                }
+                app.view.dialog = None;
+            }
             Err(e) => {
                 let kept = match app.view.dialog.as_mut() {
                     Some(Dialog::ExportDatabase(form)) => form.refused(&e),
@@ -800,6 +816,25 @@ fn export_database(app: &mut DbeeApp, ctx: &egui::Context) {
                 }
             }
         },
+    }
+}
+
+/// Export database's job `job` ended with `result`: a `toolMissing` or `toolRefused` it ended
+/// with reopens its dialog, as it was, with the tool block or the refusal in the tool line's
+/// place (plan §7 correction 11: the tool is looked for inside the job, so these come late), when
+/// no other dialog shows. `true` when it did; the form kept for the job is dropped either way.
+pub(crate) fn reopened(app: &mut DbeeApp, job: Option<JobId>, result: &Result<Json, EngineError>) -> bool {
+    let Some((sent, _)) = &app.view.sent_database else { return false };
+    if job != Some(*sent) {
+        return false;
+    }
+    let Some((_, mut form)) = app.view.sent_database.take() else { return false };
+    match result {
+        Err(EngineError::Db { code, data, .. }) if app.view.dialog.is_none() && form.told(code, data) => {
+            app.view.dialog = Some(Dialog::ExportDatabase(form));
+            true
+        }
+        _ => false,
     }
 }
 
