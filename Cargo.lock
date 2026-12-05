@@ -1167,6 +1167,7 @@ dependencies = [
  "dbee-core",
  "dbee-driver",
  "dbee-drivers",
+ "dbee-dump",
  "dbee-sql",
  "dbee-ssh",
  "dbee-testkit",

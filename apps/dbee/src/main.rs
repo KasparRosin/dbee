@@ -31,6 +31,9 @@
 //!   binary under a cargo target folder). `DBEE_UPDATE_MANIFEST_URL` and
 //!   `DBEE_UPDATE_PRETEND_VERSION` are test aids, taken only for `http://127.0.0.1:<port>`
 //!   (`docs/testing.md`).
+//! - `DBEE_TOOLS_PATH` (folders joined as the system joins paths) is searched for the database
+//!   tools (`pg_dump`, `mysqldump`, …) before `PATH` ([`Session::set_tool_dirs`]); in an isolated
+//!   run it and the user's pick are the only places searched.
 //! - SSH uses `~/.ssh` and the OS agent ([`SshEnv::from_os`]).
 //! - The session opens connections with every driver dbee ships (`dbee_drivers::all()`).
 //!
@@ -182,6 +185,11 @@ fn allowed_dirs(env: Option<OsString>, isolated: bool) -> Option<Vec<PathBuf>> {
         Some(dirs) => Some(std::env::split_paths(&dirs).filter(|p| !p.as_os_str().is_empty()).collect()),
         None => isolated.then(Vec::new),
     }
+}
+
+/// `DBEE_TOOLS_PATH`'s folders, in order; unset or empty is none.
+fn tool_dirs(env: Option<OsString>) -> Vec<PathBuf> {
+    env.map(|dirs| std::env::split_paths(&dirs).filter(|p| !p.as_os_str().is_empty()).collect()).unwrap_or_default()
 }
 
 fn session_options(notify: Arc<dyn Fn() + Send + Sync>) -> SessionOptions {
@@ -369,7 +377,8 @@ fn main() -> ExitCode {
                 created.set(true);
                 let _ = window.set(cc.egui_ctx.clone());
                 let ctx = cc.egui_ctx.clone();
-                let session = Session::new(session_options(Arc::new(move || ctx.request_repaint())))?;
+                let mut session = Session::new(session_options(Arc::new(move || ctx.request_repaint())))?;
+                session.set_tool_dirs(tool_dirs(std::env::var_os("DBEE_TOOLS_PATH")));
                 let shots = screenshot_dir(std::env::var_os("DBEE_SCREENSHOT_DIR"), config_dir());
                 let app = DbeeApp::new(session, control.take())
                     .with_clipboard(clipboard)
@@ -526,6 +535,14 @@ mod start_tests {
         // allowed, never every one.
         assert_eq!(allowed_dirs(Some("".into()), false), Some(vec![]));
         assert_eq!(allowed_dirs(None, true), Some(vec![]));
+    }
+
+    #[test]
+    fn tool_dirs_come_from_dbee_tools_path() {
+        assert_eq!(tool_dirs(None), Vec::<PathBuf>::new());
+        assert_eq!(tool_dirs(Some("".into())), Vec::<PathBuf>::new());
+        let joined = std::env::join_paths(["/opt/pg14/bin", "/opt/pg18/bin"]).unwrap();
+        assert_eq!(tool_dirs(Some(joined)), [PathBuf::from("/opt/pg14/bin"), PathBuf::from("/opt/pg18/bin")]);
     }
 
     #[test]
