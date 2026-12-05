@@ -353,8 +353,16 @@ fn found_lines(found: &Json) -> Vec<Words> {
         .iter()
         .map(|f| {
             let text = |k: &str| f[k].as_str().unwrap_or_default();
-            let why = f["why"]["message"].as_str().filter(|w| !w.is_empty()).map(|w| format!(", {}", w.trim_end_matches('.'))).unwrap_or_default();
-            Words::from("Found: ").name(text("tool")).plain(format!(" {} (", text("version"))).name(folder_of(text("path"))).plain(format!("){why}."))
+            // Not run, so its version is not known: why in plain words, the path beside it.
+            let why = match f["why"]["code"].as_str() {
+                Some("notTrusted") => ", not run: others can write to it or to its folder".to_owned(),
+                _ => f["why"]["message"].as_str().filter(|w| !w.is_empty()).map(|w| format!(", {}", w.trim_end_matches('.'))).unwrap_or_default(),
+            };
+            let version = match text("version") {
+                "" => " (".to_owned(),
+                v => format!(" {v} ("),
+            };
+            Words::from("Found: ").name(text("tool")).plain(version).name(folder_of(text("path"))).plain(format!("){why}."))
         })
         .collect()
 }
@@ -567,6 +575,14 @@ fn block(ui: &mut egui::Ui, b: &Block, tags: &mut Tags) -> Act {
     act
 }
 
+/// The text line's count of the tables the export can take: `, 1 table`, `, 1,204 tables`.
+fn tables_said(n: usize) -> String {
+    match n {
+        1 => ", 1 table".to_owned(),
+        n => format!(", {} tables", thousands(n as u64)),
+    }
+}
+
 /// Draws the dialog for `form` with the tool as the window knows it, and acts on it.
 pub(crate) fn draw(ctx: &egui::Context, form: &mut DatabaseForm, tool: &Tool, pickers: &mut picker::Pickers, tags: &mut Tags) -> Act {
     if form.file.picked(pickers) {
@@ -580,11 +596,7 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut DatabaseForm, tool: &Tool, pi
     let mut asked = Act::None;
     let mut choose = false;
     let mut entered = false;
-    let text = Words::default()
-        .name(form.connection_name.as_str())
-        .plain(" · ")
-        .name(form.database.as_str())
-        .plain(format!(", {} tables", thousands(form.tables.len() as u64)));
+    let text = Words::default().name(form.connection_name.as_str()).plain(" · ").name(form.database.as_str()).plain(tables_said(form.tables.len()));
     let id = egui::Id::new("dbee-dialog").with("exportDatabase");
     let t = theme::tokens(ctx);
     let shown = dialog::Dialog::new(id, "Export database")
@@ -985,6 +997,32 @@ mod tests {
         );
         assert_eq!(says.second.as_deref(), Some("Set a CA file in the connection."));
         assert_eq!(says.off.as_deref(), Some("pg_dump 15.4 can't check the server's certificate without a CA file."));
+    }
+
+    /// A tool found but not run because others can change it: its path and why, no empty version.
+    #[test]
+    fn a_tool_others_can_change_is_listed_as_not_run() {
+        let found = json!([
+            { "tool": "pg_dump", "version": "", "path": "/opt/pg/bin/pg_dump",
+              "why": { "code": "notTrusted", "message": "not run: /opt/pg/bin is writable by others" } },
+            { "tool": "pg_dump", "version": "16.4", "path": "/usr/lib/postgresql/16/bin/pg_dump",
+              "why": { "code": "tooOld", "message": "older than 18" } }
+        ]);
+        let lines: Vec<String> = found_lines(&found).iter().map(ToString::to_string).collect();
+        assert_eq!(
+            lines,
+            [
+                "Found: pg_dump (/opt/pg/bin), not run: others can write to it or to its folder.",
+                "Found: pg_dump 16.4 (/usr/lib/postgresql/16/bin), older than 18."
+            ]
+        );
+    }
+
+    #[test]
+    fn one_table_is_said_in_the_singular() {
+        assert_eq!(tables_said(1), ", 1 table");
+        assert_eq!(tables_said(0), ", 0 tables");
+        assert_eq!(tables_said(1204), ", 1,204 tables");
     }
 
     /// The engine says per format whether the chosen tool makes it: one that doesn't is said

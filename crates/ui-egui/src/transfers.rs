@@ -432,6 +432,20 @@ fn database_failure(code: &str, data: &Json, message: &str, database: &str, side
             at_line().plain(format!(": {why}.")).plain(tail).plain(what)
         }
         "dumpIncomplete" => Words::default().name(file).plain(" ends in the middle of a statement: it was cut short.").plain(tail),
+        // The SSH server's doing, not the database's: where the connection was to go, and the
+        // SSH server's reason when it gave one.
+        "forwardRefused" => {
+            let to = match (text("host"), data["port"].as_u64()) {
+                (Some(host), Some(port)) => format!("{host}:{port}"),
+                (Some(host), None) => host.to_owned(),
+                _ => "the database server".to_owned(),
+            };
+            let lead = Words::from("The SSH server wouldn't carry the connection to ").name(to);
+            match text("message") {
+                Some(why) => lead.plain(format!(": {}.", why.trim_end_matches('.'))).plain(tail),
+                None => lead.plain(".").plain(tail),
+            }
+        }
         "toolMissing" => {
             let tool = data["needs"]["tool"].as_str().filter(|t| !t.is_empty()).unwrap_or("the tool");
             let at_least = data["needs"]["atLeast"].as_str().map(|v| format!(" {v}")).unwrap_or_default();
@@ -608,6 +622,21 @@ mod tests {
             "The export of shop failed: the folder is not writable. No file was written."
         );
         assert!(failed("toolFailed", "x", tool_failed(None, None), None).stays, "a failure stays until closed");
+    }
+
+    /// The SSH server refused to carry the tool's connection: said as the SSH server's doing, not
+    /// the database's, with where it was to go and the SSH server's reason.
+    #[test]
+    fn a_forward_the_ssh_server_refused_says_so() {
+        let data = json!({ "host": "db.internal", "port": 5432, "message": "administratively prohibited" });
+        let said =
+            failed("forwardRefused", "The SSH server did not carry the connection to db.internal:5432: administratively prohibited", data, None);
+        assert_eq!(
+            said.text.to_string(),
+            "The SSH server wouldn't carry the connection to db.internal:5432: administratively prohibited. No file was written."
+        );
+        let bare = failed("forwardRefused", "refused", json!({ "host": "db.internal", "port": 5432 }), None);
+        assert_eq!(bare.text.to_string(), "The SSH server wouldn't carry the connection to db.internal:5432. No file was written.");
     }
 
     /// What a database import of `shop.sql` into `shop` (or a new database) posts when it ends
