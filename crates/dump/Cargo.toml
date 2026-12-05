@@ -1,0 +1,19 @@
+[package]
+name = "dbee-dump"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish = false
+description = "dbee whole-database export and import with each engine's own tools (L4): finding the tools and picking the version"
+
+[lints]
+workspace = true
+
+[dependencies]
+dbee-config = { workspace = true }
+
+[dev-dependencies]
+dbee-testkit = { workspace = true }

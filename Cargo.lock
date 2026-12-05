@@ -1150,6 +1150,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "dbee-dump"
+version = "0.3.4"
+dependencies = [
+ "dbee-config",
+ "dbee-testkit",
+]
+
+[[package]]
 name = "dbee-engine"
 version = "0.3.4"
 dependencies = [
