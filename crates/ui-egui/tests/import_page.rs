@@ -274,3 +274,45 @@ fn a_running_import_shows_its_share_then_commits() {
     ui.rest(cancel);
     assert!(ui.texts().iter().any(|(_, g)| g.text() == "Nearly done: the import is being committed."), "why, on hover");
 }
+
+/// The page's grid is a preview: a click on a cell selects nothing and opens no editor; a table
+/// wider than the page scrolls sideways, the FROM row with it.
+#[test]
+fn the_preview_grid_takes_no_edit_and_a_wide_table_scrolls() {
+    let db = dbee_testkit::require_testdb!();
+    let n = 20;
+    let cols: Vec<Json> = (0..n)
+        .map(|i| json!({ "name": format!("c{i}"), "typeLabel": "text", "notNull": false, "hasDefault": false, "generated": false, "key": false }))
+        .collect();
+    let files: Vec<Json> = (0..n).map(|i| json!({ "index": i, "name": format!("c{i}"), "example": "x" })).collect();
+    let applied: Vec<Json> = (0..n).map(|i| json!({ "table": format!("c{i}"), "from": i })).collect();
+    let row: Vec<Json> = (0..n).map(|i| json!(format!("value {i}"))).collect();
+    let used = json!({ "delimiter": ",", "decimal": "point", "dates": "ymd", "datesAmbiguous": false, "bom": false });
+    let draft = json!({
+        "seq": 1, "path": "/tmp/wide.csv", "bytes": 10, "format": "csv", "detected": used, "used": used,
+        "fileColumns": files, "tableColumns": cols, "byName": applied, "applied": applied, "unused": [], "needsValue": [],
+        "scan": { "records": 1, "complete": true, "problems": [] }, "key": null, "sameKey": "stop", "rows": [row]
+    });
+    let mut ui = page_with(db, draft);
+    let last = format!("import-from-c{}", n - 1);
+    assert_eq!(ui.tag(&last).map(|t| t["visible"].clone()), Some(json!(false)), "the last column is out of view");
+    // A click on a cell: nothing is selected, no editor opens.
+    ui.click("import-cell-0-0");
+    ui.frame();
+    assert!(ui.document()["selection"].is_null() || ui.document()["selection"] == json!([]), "{}", ui.document()["selection"]);
+    assert!(ui.inspect()["editor"].is_null(), "no editor");
+    assert_eq!(ui.document()["active"], import_tabs(&mut ui)[0]["id"], "still on the page");
+    // Scrolled right, the last column's FROM comes into view.
+    let at = ui.drawn("import-cell-0-0").center();
+    ui.hover(at);
+    ui.frame_with(vec![egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: egui::vec2(-4000.0, 0.0),
+        phase: egui::TouchPhase::Move,
+        modifiers: egui::Modifiers::NONE,
+    }]);
+    for _ in 0..12 {
+        ui.frame();
+    }
+    assert_eq!(ui.tag(&last).map(|t| t["visible"].clone()), Some(json!(true)), "reached by scrolling right");
+}
