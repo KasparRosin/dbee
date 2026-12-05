@@ -128,3 +128,11 @@ proptest! {
         let _ = statement(&st);
     }
 }
+
+/// `CREATE TABLE … AS SELECT` runs a query at once; neither the shell nor dbee writes it.
+#[test]
+fn create_table_as_refused() {
+    refused("CREATE TABLE x AS SELECT load_extension('x');");
+    refused("CREATE TABLE x AS SELECT * FROM other;");
+    passes("CREATE TABLE g(a INTEGER, b INTEGER GENERATED ALWAYS AS (a * 2) STORED);");
+}

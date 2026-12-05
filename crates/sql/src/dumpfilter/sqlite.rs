@@ -89,6 +89,11 @@ fn create(s: &Toks<'_>) -> Verdict {
     if s.name(i).is_none_or(|n| n.to_ascii_lowercase().starts_with("sqlite_")) {
         return refuse("a CREATE of one of SQLite's own names");
     }
+    // `CREATE TABLE … AS SELECT` fills the table from a query as it is made; a generated
+    // column's `AS` is inside brackets.
+    if s.is(1, "TABLE") && (i..s.t.len()).any(|k| s.depth(k) == 0 && s.is(k, "AS")) {
+        return refuse("CREATE TABLE … AS, which runs a query as the table is made");
+    }
     if virtual_table {
         let module = s.is(i + 1, "USING").then(|| s.name(i + 2)).flatten().map(|m| m.to_ascii_lowercase());
         if !module.is_some_and(|m| MODULES.contains(&m.as_str())) {
