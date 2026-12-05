@@ -36,13 +36,14 @@ use crate::automation::Tags;
 use crate::components::button::{BoxButton, TextButton};
 use crate::components::dropdown::Dropdown;
 use crate::components::error_band::Band;
+use crate::components::icon::Icon;
 use crate::components::input::Input;
 use crate::components::menu::Item;
 use crate::components::segmented::Segmented;
 use crate::components::tooltip::Hint;
 use crate::connections::tilde;
 use crate::picker::{self, Answer, Ask, Wanted};
-use crate::theme::size::{BAR_H, BUTTON_GAP, FILTER_BAR_PAD_X, GRID_HEADER_H, ROW_H};
+use crate::theme::size::{BAR_H, BUTTON_GAP, FILTER_BAR_PAD_X, GRID_CELL_PAD_X, GRID_HEADER_GAP, GRID_HEADER_H, ROW_H};
 use crate::theme::{self, Text, Words};
 use crate::tree::thousands;
 
@@ -603,7 +604,8 @@ fn grid_part(ui: &mut egui::Ui, id: TabId, draft: &ImportDraft, said: &Said, bus
         .iter()
         .enumerate()
         .map(|(c, f)| {
-            let head = ui.painter().layout_job(Text::Header.job(&format!("{}  {}", f.table, f.type_label), t.text)).size().x;
+            let mark = if f.key { Icon::Key.size().x + GRID_HEADER_GAP } else { 0.0 };
+            let head = mark + ui.painter().layout_job(Text::Header.job(&format!("{}  {}", f.table, f.type_label), t.text)).size().x;
             let cells = draft
                 .rows
                 .iter()
@@ -639,14 +641,17 @@ fn grid_part(ui: &mut egui::Ui, id: TabId, draft: &ImportDraft, said: &Said, bus
         ui.painter().hline(head.x_range(), head.bottom() - 0.5, egui::Stroke::new(1.0, t.line));
         let mut x = head.left() + GUTTER_W;
         for (f, w) in said.from.iter().zip(&widths) {
-            let name = if f.key { format!("⚿ {}", f.table) } else { f.table.clone() };
-            let job = Words::from("").name(name).plain(format!("  {}", f.type_label));
+            let cell = Rect::from_min_size(pos2(x, head.top()), vec2(*w, GRID_HEADER_H));
+            let p = ui.painter().with_clip_rect(ui.clip_rect().intersect(cell));
+            let mut left = x + GRID_CELL_PAD_X;
+            // The key column's mark: the key icon, as the table tab's header has it.
+            if f.key {
+                Icon::Key.paint(&p, pos2(left + Icon::Key.size().x / 2.0, head.center().y), t.key);
+                left += Icon::Key.size().x + GRID_HEADER_GAP;
+            }
+            let job = Words::from("").name(f.table.as_str()).plain(format!("  {}", f.type_label));
             let g = ui.painter().layout_job(job.small_job(t.text));
-            ui.painter().with_clip_rect(Rect::from_min_size(pos2(x, head.top()), vec2(*w, GRID_HEADER_H))).galley(
-                pos2(x + 8.0, head.center().y - g.size().y / 2.0),
-                g,
-                t.text,
-            );
+            p.galley(pos2(left, head.center().y - g.size().y / 2.0), g, t.text);
             x += w;
         }
         // The rows as they will be stored.
