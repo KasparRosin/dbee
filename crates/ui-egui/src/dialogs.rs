@@ -862,7 +862,7 @@ fn export_database(app: &mut DbeeApp, ctx: &egui::Context) {
 
 /// Export database's job `job` ended with `result`: a `toolMissing` or `toolRefused` it ended
 /// with reopens its dialog, as it was, with the tool block or the refusal in the tool line's
-/// place (plan §7 correction 11: the tool is looked for inside the job, so these come late), when
+/// place (the export may look for its tool inside the job, so these can come late), when
 /// no other dialog shows. `true` when it did; the form kept for the job is dropped either way.
 pub(crate) fn reopened(app: &mut DbeeApp, job: Option<JobId>, result: &Result<Json, EngineError>) -> bool {
     let Some((sent, _)) = &app.view.sent_database else { return false };

@@ -18,7 +18,8 @@
 //! AGAIN, which searches again. The Flatpak build shows one line instead (the sandbox line), and
 //! a refusal known before the run its two lines. EXPORT is off with the reason on
 //! hover. A run that answers `toolMissing` or `toolRefused`, at once or later as the job's error,
-//! shows the same block in this dialog, reopened with the choices made (plan §7 correction 11).
+//! shows the same block in this dialog, reopened with the choices made: the export may look for
+//! its tool only once it runs, so these can come after the dialog has closed.
 //!
 //! The outcome is the export's notice ([`crate::transfers::ended`]).
 //!
@@ -747,7 +748,7 @@ mod tests {
         form.file.text.strip_prefix("/tmp/x/").unwrap_or_default().replace(&format!("-{}", form.stamp), "")
     }
 
-    /// Flows-db §2.3: the file's name follows WHAT, SCOPE and FORMAT, never `.gz`.
+    /// The file's name follows WHAT, SCOPE and FORMAT, never `.gz`.
     #[test]
     fn the_file_is_named_for_what_is_chosen() {
         let mut form = DatabaseForm::new(&data(), Some(DbKind::Postgres), ("Shop live", "PostgreSQL 18.7"), "", None);

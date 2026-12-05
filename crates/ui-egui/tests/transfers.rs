@@ -1363,7 +1363,7 @@ fn a_tool_missing_at_once_keeps_the_dialog_with_the_block() {
     assert!(ui.tag("notice").is_none(), "no notice");
 }
 
-/// Plan §7 correction 11: a `toolMissing` that comes late, as the job's error after the dialog
+/// A `toolMissing` that comes late, as the job's error after the dialog
 /// closed, reopens the dialog as it was, with the block, and no bare failure notice.
 #[test]
 fn a_tool_missing_that_comes_late_reopens_the_dialog_with_the_block() {
