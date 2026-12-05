@@ -341,6 +341,192 @@ fn a_failed_export_says_so_until_closed() {
     assert!(ui.tag("notice").is_some(), "a failure stays until closed");
 }
 
+// ---- S4: several tables, from a schema row ---------------------------------------------------------
+
+/// The schema row `shop`'s Export tables…, and a frame for the dialog's first layout.
+fn tables_dialog(ui: &mut Ui) {
+    ui.right_click("tree-schema-shop");
+    ui.frame();
+    ui.frame();
+    ui.click("tree-menu-export-tables");
+    ui.until("the several tables' dialog", |ui| ui.tag("dialog-folder").is_some());
+}
+
+/// The TABLES rows drawn (only the rows in view are), by name, top first.
+fn drawn_tables(ui: &mut Ui) -> Vec<String> {
+    let ids = ui.inspect()["automation"].as_array().cloned().unwrap_or_default();
+    let mut rows: Vec<(f64, String)> = ids
+        .iter()
+        .filter_map(|w| Some((w["rect"][1].as_f64()?, w["id"].as_str()?.strip_prefix("dialog-tables-")?.to_owned())))
+        .filter(|(_, name)| name != "all" && name != "count")
+        .collect();
+    rows.sort_by(|a, b| a.0.total_cmp(&b.0));
+    rows.into_iter().map(|(_, n)| n).collect()
+}
+
+/// `n of n`: the count when every table is ticked.
+fn all_of(count: &Json) -> bool {
+    count.as_str().and_then(|c| c.split_once(" of ")).is_some_and(|(a, b)| a == b && a != "0")
+}
+
+/// FOLDER set to `path`, as typed.
+fn type_folder(ui: &mut Ui, path: &std::path::Path) {
+    ui.focus("dialog-folder");
+    ui.ctrl("A");
+    ui.text(&path.display().to_string());
+    ui.frame();
+}
+
+#[test]
+fn several_tables_open_with_every_table_ticked() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = on_orders(db);
+    ui.execute("test.fakeTransfer", json!({}));
+    tables_dialog(&mut ui);
+    assert_eq!(dialog(&mut ui), json!("exportTables"));
+    assert_eq!(ui.value("dialog-text"), json!("One file per table from shop, into a folder."));
+    assert_eq!(ui.value("dialog-format"), json!("csv"));
+    assert_eq!(ui.value("dialog-tables-all"), json!("all"), "every table ticked");
+    let count = ui.value("dialog-tables-count");
+    assert!(all_of(&count), "{count}");
+    let first = drawn_tables(&mut ui).first().cloned().unwrap_or_default();
+    assert!(!first.contains('.'), "names alone, under their schema: {first}");
+    assert_eq!(ui.value(&format!("dialog-tables-{first}")), json!(true));
+    let folder = ui.value("dialog-folder");
+    let name = folder.as_str().and_then(|f| f.rsplit('/').next()).unwrap_or_default().to_owned();
+    assert!(name.starts_with("shop-") && name.len() == "shop-2026-12-05-1432".len(), "a new folder <schema>-<stamp>: {folder}");
+    assert!(ui.tag("dialog-file").is_none(), "a folder, not a file");
+    // SQL: no TABLE NAME, each file uses its own table's.
+    ui.click("dialog-format-sql");
+    ui.frame();
+    assert!(ui.tag("dialog-sql-table").is_none(), "no TABLE NAME for several tables");
+    assert_ne!(ui.tag("dialog-ok").and_then(|t| t.get("enabled").cloned()), Some(json!(false)), "EXPORT on");
+}
+
+#[test]
+fn nothing_ticked_turns_export_off() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = on_orders(db);
+    ui.execute("test.fakeTransfer", json!({}));
+    tables_dialog(&mut ui);
+    ui.click("dialog-tables-all");
+    ui.frame();
+    assert_eq!(ui.value("dialog-tables-all"), json!("none"));
+    assert_eq!(ui.tag("dialog-ok").and_then(|t| t.get("enabled").cloned()), Some(json!(false)), "EXPORT off");
+    let ok = ui.drawn("dialog-ok").center();
+    ui.rest(ok);
+    assert!(ui.texts().iter().any(|(_, g)| g.text() == "Tick at least one table."), "its reason on hover");
+    ui.hover_away();
+    let first = drawn_tables(&mut ui).first().cloned().unwrap_or_default();
+    ui.click(&format!("dialog-tables-{first}"));
+    ui.frame();
+    assert_eq!(ui.value("dialog-tables-all"), json!("mixed"));
+    assert_eq!(
+        ui.value("dialog-tables-count"),
+        json!(format!("1 of {}", ui.value("dialog-tables-count").as_str().and_then(|c| c.split(" of ").nth(1)).unwrap_or_default()))
+    );
+    assert_ne!(ui.tag("dialog-ok").and_then(|t| t.get("enabled").cloned()), Some(json!(false)), "EXPORT on");
+}
+
+#[test]
+fn several_tables_export_into_a_new_folder_and_say_their_counts() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = on_orders(db);
+    ui.execute("test.fakeTransfer", json!({ "ms": 600 }));
+    tables_dialog(&mut ui);
+    ui.click("dialog-tables-all");
+    ui.frame();
+    let picked: Vec<String> = drawn_tables(&mut ui).into_iter().take(2).collect();
+    for t in &picked {
+        ui.click(&format!("dialog-tables-{t}"));
+        ui.frame();
+    }
+    let folder = ui.home.home.join("shop-out");
+    type_folder(&mut ui, &folder);
+    ui.click("dialog-ok");
+    ui.frame();
+    assert!(dialog(&mut ui).is_null(), "EXPORT started it");
+    ui.until("the notice", |ui| ui.tag("notice").is_some());
+    assert_eq!(ui.value("notice"), json!("Exported 2 tables, 48,210 rows, to shop-out"));
+    assert_eq!(ui.value("notice-action"), json!("Open folder"));
+    for t in &picked {
+        assert!(folder.join(format!("shop.{t}.csv")).exists(), "{t}'s file in the new folder");
+    }
+}
+
+#[test]
+fn files_already_in_the_folder_are_replaced_after_one_note() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = on_orders(db);
+    ui.execute("test.fakeTransfer", json!({ "ms": 400 }));
+    let folder = ui.home.home.join("again");
+    std::fs::create_dir(&folder).unwrap();
+    tables_dialog(&mut ui);
+    let first = drawn_tables(&mut ui).first().cloned().unwrap_or_default();
+    std::fs::write(folder.join(format!("shop.{first}.csv")), "old").unwrap();
+    type_folder(&mut ui, &folder);
+    ui.click("dialog-ok");
+    ui.frame();
+    assert_eq!(dialog(&mut ui), json!("exportTables"), "the dialog stays");
+    assert_eq!(ui.value("dialog-folder-note"), json!("Some of these files are there already: EXPORT replaces them."));
+    assert!(transfers(&mut ui).is_empty(), "nothing started yet");
+    ui.click("dialog-ok");
+    ui.frame();
+    assert!(dialog(&mut ui).is_null(), "the second EXPORT replaces them");
+    ui.until("the notice", |ui| ui.tag("notice").is_some());
+    assert_ne!(std::fs::read_to_string(folder.join(format!("shop.{first}.csv"))).unwrap(), "old", "replaced");
+}
+
+#[test]
+fn the_schema_row_spins_and_cancels_its_export() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = on_orders(db);
+    ui.execute("test.fakeTransfer", json!({ "ms": 60000, "stopMs": 300 }));
+    tables_dialog(&mut ui);
+    let folder = ui.home.home.join("running");
+    type_folder(&mut ui, &folder);
+    ui.click("dialog-ok");
+    ui.until("the schema row running", |ui| ui.tag("tree-schema-shop").is_some_and(|t| t["value"]["running"] == json!(true)));
+    ui.until("12 OF 48 in the footer", |ui| ui.tag("status-transfer-share").is_some_and(|t| t["value"].as_str().is_some_and(|s| s.contains(" of "))));
+    assert!(ui.tag("status-transfer-object").is_some(), "the table being written");
+    ui.right_click("tree-schema-shop");
+    ui.frame();
+    ui.frame();
+    assert_eq!(ui.value("tree-menu-cancel-transfer")["label"], json!("Cancel export"));
+    assert!(ui.tag("tree-menu-export-tables").is_none(), "in Export tables…' place");
+    ui.click("tree-menu-cancel-transfer");
+    ui.until("the transfer gone", |ui| ui.document()["transfers"] == json!([]));
+    ui.frame();
+    assert!(ui.value("tree-schema-shop").get("running").is_none(), "the row is still again");
+    assert!(ui.tag("notice").is_none(), "a cancel says nothing");
+}
+
+/// At 640 × 420 the list shows 3 rows and the dialog's body scrolls under the text line; FOLDER
+/// and the buttons are reachable, and the wheel over the list scrolls the list.
+#[test]
+fn several_tables_fit_the_small_window() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = Ui::connected_in(db, egui::vec2(640.0, 420.0));
+    ui.execute("test.fakeTransfer", json!({}));
+    tables_dialog(&mut ui);
+    let all = rect(&mut ui, "dialog-tables-all");
+    let rows: Vec<String> = ui.inspect()["automation"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|w| w["id"].as_str().map(str::to_owned))
+        .filter(|id| id.starts_with("dialog-tables-") && !id.ends_with("-all") && !id.ends_with("-count"))
+        .collect();
+    assert!((1..=2).contains(&rows.len()), "3 rows, All among them, and only the names in view are drawn: {rows:?}");
+    let ok = rect(&mut ui, "dialog-ok");
+    assert!(ok.bottom() <= 420.0 && all.height() >= 20.0, "buttons in the window: {ok:?}; All whole: {all:?}");
+    ui.focus("dialog-folder");
+    ui.frame();
+    let folder = rect(&mut ui, "dialog-folder");
+    assert!(folder.height() >= 27.0 && folder.bottom() <= ok.top(), "FOLDER scrolled into view whole: {folder:?}");
+}
+
 // ---- S3: every format, and a query result's export ------------------------------------------------
 
 /// A query tab on pg14 that ran `sql`, its result shown.

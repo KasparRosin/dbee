@@ -1042,6 +1042,10 @@ impl DbeeApp {
                     let form = crate::export_dialog::ExportForm::new(&data, on_tab).within(self.allowed_dirs());
                     self.view.dialog = Some(Dialog::Export(Box::new(form)));
                 }
+                dbee_engine::UiRequest::Dialog { name: "exportTables", data } => {
+                    let form = crate::export_dialog::ExportForm::tables(&data).within(self.allowed_dirs());
+                    self.view.dialog = Some(Dialog::Export(Box::new(form)));
+                }
                 dbee_engine::UiRequest::Dialog { name: "queryExport", data } => {
                     let form = self.query_export_form(&data);
                     self.view.dialog = Some(Dialog::Export(Box::new(form)));

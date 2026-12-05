@@ -35,6 +35,7 @@ use serde_json::json;
 
 use crate::automation::Tags;
 use crate::components::button::BoxButton;
+use crate::components::check_list::{self, CheckList, Item as ListItem};
 use crate::components::checkbox::Checkbox;
 use crate::components::dialog::{self, Button};
 use crate::components::dropdown::Dropdown;
@@ -44,7 +45,7 @@ use crate::components::segmented::Segmented;
 use crate::components::tooltip::Hint;
 use crate::connections::tilde;
 use crate::picker::{self, Answer, Ask, Wanted};
-use crate::theme::size::{BUTTON_GAP, CHECKBOX_GAP, DIALOG_BODY_GAP, FIELD_GAP, INPUT_H};
+use crate::theme::size::{BUTTON_GAP, CHECK_LIST_ROWS, CHECK_LIST_SHORT_ROWS, CHECKBOX_GAP, DIALOG_BODY_GAP, FIELD_GAP, INPUT_H};
 use crate::theme::{self, Text, Words};
 use crate::tree::thousands;
 
@@ -94,11 +95,19 @@ const SHORT_WINDOW: f32 = 480.0;
 const NO_FOLDER: &str = "This folder doesn't exist.";
 /// What it says under FILE when the file is there.
 const REPLACES: &str = "Replaces the file there.";
+/// What it says under FOLDER once the engine has said some of the files are there: the next
+/// EXPORT replaces them (`force`).
+const REPLACES_FILES: &str = "Some of these files are there already: EXPORT replaces them.";
+/// Why EXPORT is off with no table ticked.
+const TICK_ONE: &str = "Tick at least one table.";
+/// SQL's grey line for several tables, in TABLE NAME's place.
+const SQL_EACH: &str = "Each file's INSERTs name its own table.";
 /// What it says when FILE is not a whole path.
 const NOT_WHOLE: &str = "Give the file's whole path, from the top folder.";
 
-/// What the dialog exports: a table (`table.export`'s `export`) or a query tab's result
-/// (`query.export`'s `queryExport`).
+/// What the dialog exports: a table (`table.export`'s `export`), a query tab's result
+/// (`query.export`'s `queryExport`), or a schema's tables, one file each into a folder
+/// (`schema.exportTables`' `exportTables`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Target {
     Table {
@@ -111,6 +120,12 @@ enum Target {
         tab: u64,
         result: u64,
         shown: bool,
+    },
+    /// The tables of `schema` the engine listed, `ticked` one flag each.
+    Tables {
+        schema: String,
+        names: Vec<String>,
+        ticked: Vec<bool>,
     },
 }
 
@@ -128,7 +143,7 @@ pub(crate) struct ExportForm {
     delimiter: String,
     header: bool,
     sql_table: String,
-    /// FILE as shown and typed (`~` for the home).
+    /// FILE (FOLDER for several tables) as shown and typed (`~` for the home).
     file: String,
     /// An extension of another format was typed: FORMAT no longer changes it.
     typed: bool,
@@ -142,6 +157,9 @@ pub(crate) struct ExportForm {
     /// The only folders an isolated run may write in (`Session::allowed_dirs`): the dialog asks
     /// the file system about no path outside them. `None`: no limit.
     allowed: Option<Vec<PathBuf>>,
+    /// The engine said some of the files in FOLDER are there (`overwriteFiles`): the next EXPORT
+    /// replaces them.
+    replace: bool,
 }
 
 /// What the dialog asked for this frame.
@@ -187,6 +205,7 @@ impl ExportForm {
             checked: None,
             ticket: None,
             allowed: None,
+            replace: false,
         }
     }
 
@@ -240,7 +259,44 @@ impl ExportForm {
             checked: None,
             ticket: None,
             allowed: None,
+            replace: false,
         }
+    }
+
+    /// The form for `schema.exportTables`' dialog data `data` (`exportTables`, flows §2.5): every
+    /// table ticked, FOLDER a new folder `<schema>-<stamp>` in the last export folder.
+    pub(crate) fn tables(data: &Json) -> ExportForm {
+        let schema = data["schema"].as_str().unwrap_or_default().to_owned();
+        let names: Vec<String> =
+            data["tables"].as_array().map(|t| t.iter().filter_map(|t| t["name"].as_str().map(str::to_owned)).collect()).unwrap_or_default();
+        let options = &data["options"];
+        let format = options["format"].as_str().and_then(Format::from_id).unwrap_or(Format::Csv);
+        let delimiter = options["delimiter"].as_str().filter(|d| DELIMITERS.iter().any(|(c, ..)| c == d)).unwrap_or(",").to_owned();
+        let base = data["suggestedFolder"].as_str().map(PathBuf::from).or_else(default_folder).unwrap_or_default();
+        let folder = format!("{}-{}", schema.replace(['/', '\\'], "_"), stamp());
+        ExportForm {
+            connection: data["connection"].clone(),
+            scope: Words::from("One file per table from ").name(schema.as_str()).plain(", into a folder."),
+            target: Target::Tables { schema, ticked: vec![true; names.len()], names },
+            differs: Vec::new(),
+            format,
+            delimiter,
+            header: options["header"].as_bool().unwrap_or(true),
+            sql_table: String::new(),
+            file: tilde(&base.join(folder).display().to_string()),
+            typed: false,
+            error: None,
+            error_seen: None,
+            checked: None,
+            ticket: None,
+            allowed: None,
+            replace: false,
+        }
+    }
+
+    /// Several tables into a folder.
+    fn several(&self) -> bool {
+        matches!(self.target, Target::Tables { .. })
     }
 
     /// The form, asking the file system only about paths inside `allowed` (an isolated run's
@@ -264,6 +320,7 @@ impl ExportForm {
         match self.target {
             Target::Table { .. } => "export",
             Target::Query { .. } => "queryExport",
+            Target::Tables { .. } => "exportTables",
         }
     }
 
@@ -272,6 +329,7 @@ impl ExportForm {
         match self.target {
             Target::Table { .. } => "table.export",
             Target::Query { .. } => "query.export",
+            Target::Tables { .. } => "schema.exportTables",
         }
     }
 
@@ -294,6 +352,7 @@ impl ExportForm {
         let ext = Path::new(&self.file).extension().and_then(|e| e.to_str()).unwrap_or_default().to_owned();
         self.typed = ext != self.format.id();
         self.error = None;
+        self.replace = false;
     }
 
     /// FILE as a path: `~` the home.
@@ -324,7 +383,10 @@ impl ExportForm {
         if self.may_look(&path) && !path.parent().is_some_and(Path::is_dir) {
             return Err(NO_FOLDER);
         }
-        let mut params = json!({ "format": self.format.id(), "path": path, "force": self.there() });
+        let several = self.several();
+        let force = if several { self.replace } else { self.there() };
+        let mut params = json!({ "format": self.format.id(), "force": force });
+        params[if several { "folder" } else { "path" }] = json!(path);
         match &self.target {
             Target::Table { schema, table } => {
                 params["schema"] = json!(schema);
@@ -337,6 +399,11 @@ impl ExportForm {
                     params["rows"] = json!("shown");
                 }
             }
+            Target::Tables { schema, names, ticked } => {
+                params["schema"] = json!(schema);
+                let picked: Vec<&String> = names.iter().zip(ticked).filter(|(_, t)| **t).map(|(n, _)| n).collect();
+                params["tables"] = json!(picked);
+            }
         }
         if !self.connection.is_null() {
             params["connection"] = self.connection.clone();
@@ -346,8 +413,8 @@ impl ExportForm {
                 params["delimiter"] = json!(self.delimiter);
                 params["header"] = json!(self.header);
             }
-            Format::Sql => params["sqlTable"] = json!(self.sql_table.trim()),
-            Format::Json | Format::Jsonl => {}
+            Format::Sql if !several => params["sqlTable"] = json!(self.sql_table.trim()),
+            Format::Sql | Format::Json | Format::Jsonl => {}
         }
         Ok(params)
     }
@@ -361,6 +428,10 @@ impl ExportForm {
                 self.checked = Some((self.file.trim().to_owned(), true));
                 true
             }
+            EngineError::Needs { need: Need::Confirm { what }, .. } if what == "overwriteFiles" => {
+                self.replace = true;
+                true
+            }
             EngineError::Db { code: "config" | "file", .. } | EngineError::BadParams { .. } => {
                 self.error = Some(crate::app::notice_text(e));
                 true
@@ -369,9 +440,28 @@ impl ExportForm {
         }
     }
 
-    /// The file CHOOSE's picker asks with: FILE's folder and name, this format's files first.
+    /// FOLDER made, when it is a new one in a folder that is there (flows §2.5: "made on
+    /// EXPORT"); an error about it in the dialog's words. Outside an isolated run's folders it
+    /// makes nothing: the engine refuses the path.
+    fn make_folder(&self) -> Result<(), String> {
+        let path = self.path();
+        if !self.several() || path.is_dir() || !self.may_look(&path) {
+            return Ok(());
+        }
+        std::fs::create_dir(&path).map_err(|e| match e.kind() {
+            std::io::ErrorKind::PermissionDenied => "dbee can't write here: permission denied.".to_owned(),
+            std::io::ErrorKind::AlreadyExists => "A file has this name: name a folder.".to_owned(),
+            _ => crate::app::sentence(&format!("dbee couldn't make the folder: {e}")),
+        })
+    }
+
+    /// What CHOOSE's picker asks for: FILE's folder and name, this format's files first; for
+    /// several tables a folder, starting in FOLDER's parent.
     fn ask(&self) -> Ask {
         let path = self.path();
+        if self.several() {
+            return Ask { title: "Export into", wanted: Wanted::Folder, dir: path.parent().map(Path::to_path_buf), filters: Vec::new() };
+        }
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let filter: &'static [&'static str] = match self.format {
             Format::Csv => &["csv"],
@@ -407,6 +497,29 @@ fn untilde(text: &str) -> PathBuf {
         (Some(rest), Some(home)) if rest.is_empty() || rest.starts_with(['/', '\\']) => home.join(rest.trim_start_matches(['/', '\\'])),
         _ => PathBuf::from(text),
     }
+}
+
+/// `2026-12-05-1432`: now, in UTC, as the engine stamps a suggested file name (it reads no time
+/// zone yet). The several tables' dialog data has no suggested folder name, so the window makes it.
+fn stamp() -> String {
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    civil(secs)
+}
+
+/// `secs` since 1970 as `YYYY-MM-DD-HHMM` in UTC (Howard Hinnant's days-to-civil).
+fn civil(secs: u64) -> String {
+    let days = i64::try_from(secs / 86_400).unwrap_or(0);
+    let minutes = secs % 86_400 / 60;
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02}-{:02}{:02}", minutes / 60, minutes % 60)
 }
 
 /// The text line (flows §2.3): `All 48,210 rows of `shop.orders`.`, `48,210 rows of … matching the
@@ -521,23 +634,36 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut ExportForm, pickers: &mut pic
             ui.add_space(DIALOG_BODY_GAP);
             options(ui, form, short, tags);
             ui.add_space(DIALOG_BODY_GAP);
-            label(ui, "File", |_| {});
+            if let Target::Tables { names, ticked, .. } = &mut form.target {
+                let items: Vec<ListItem<'_>> = names.iter().map(|n| ListItem { schema: None, name: n }).collect();
+                let rows = if short { CHECK_LIST_SHORT_ROWS } else { CHECK_LIST_ROWS };
+                let list = CheckList::new("export-tables", "Tables", &items, ticked).rows(rows).show(ui);
+                check_list::tag(tags, "dialog-tables", &items, ticked, &list);
+                ui.add_space(DIALOG_BODY_GAP);
+            }
+            let several = form.several();
+            let (what, field_id) = if several { ("Folder", "dialog-folder") } else { ("File", "dialog-file") };
+            label(ui, what, |_| {});
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = BUTTON_GAP;
                 // FILE takes the row less CHOOSE, so CHOOSE ends where EXPORT does.
                 let choose_w = BoxButton::outline("Choose").width(ui);
                 let width = (ui.available_width() - BUTTON_GAP - choose_w).clamp(0.0, FILE_W.max(ui.available_width()));
-                let input = Input::data(&mut form.file).id(egui::Id::new("dialog-file")).desired_width(width).error(form.error.is_some());
+                let input = Input::data(&mut form.file).id(egui::Id::new(field_id)).desired_width(width).error(form.error.is_some());
                 let field = Field::unlabelled(input).error(form.error.as_deref()).show(ui);
                 if field.input.changed() {
                     form.typed_file();
                 }
+                // Tab into a body that scrolls brings the field into view.
+                if field.input.gained_focus() {
+                    field.input.scroll_to_me(None);
+                }
                 entered = field.input.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
                 let whole = form.file.clone();
                 let r = field.input.hint(whole.as_str());
-                tags.tag_value("dialog-file", &r, whole.as_str());
+                tags.tag_value(field_id, &r, whole.as_str());
                 if let (Some(e), Some(line)) = (&form.error, &field.error) {
-                    tags.tag_value("dialog-file-error", line, e.as_str());
+                    tags.tag_value(&format!("{field_id}-error"), line, e.as_str());
                     if form.error_seen.as_ref() != Some(e) {
                         ui.scroll_to_rect(line.rect, None);
                     }
@@ -548,17 +674,24 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut ExportForm, pickers: &mut pic
                 choose = r.clicked();
             });
             if form.error.is_none() {
-                note_line(ui, there.then_some(REPLACES), short, tags);
+                let note = if several { form.replace.then_some(REPLACES_FILES) } else { there.then_some(REPLACES) };
+                note_line(ui, note, short, &format!("{field_id}-note"), tags);
             }
-            buttons[0].enabled = !form.file.trim().is_empty() && (form.format != Format::Sql || !form.sql_table.trim().is_empty());
+            buttons[0].enabled = !form.file.trim().is_empty()
+                && match &form.target {
+                    Target::Tables { ticked, .. } => ticked.contains(&true),
+                    _ => form.format != Format::Sql || !form.sql_table.trim().is_empty(),
+                };
         })
         .buttons([Button::primary("Export", "dialog-ok"), Button::outline("Cancel", "dialog-cancel")])
         .show(ctx);
     if let Some(r) = &shown.text {
         tags.tag_value_as("dialog-text", r, text.to_string(), true);
     }
+    let none_ticked = matches!(&form.target, Target::Tables { ticked, .. } if !ticked.contains(&true));
     for (button, r) in &shown.buttons {
-        tags.tag_value_as(button.tag, r, button.label, button.enabled);
+        let r = if none_ticked && button.tag == "dialog-ok" { r.clone().hint_disabled(TICK_ONE) } else { r.clone() };
+        tags.tag_value_as(button.tag, &r, button.label, button.enabled);
     }
     let live = shown.buttons.first().is_some_and(|(b, _)| b.enabled);
     // Enter from anywhere but a focused button (which Enter presses itself): FILE's own Enter, or
@@ -598,10 +731,16 @@ fn differs(ui: &mut Ui, items: &[(String, String)], tags: &mut Tags) {
     ui.add_space(DIALOG_BODY_GAP);
 }
 
-/// EXPORT pressed: the params, or the reason under FILE.
+/// EXPORT pressed: the params (several tables' new folder made), or the reason under FILE.
 fn export(form: &mut ExportForm) -> Act {
     match form.params() {
-        Ok(params) => Act::Export(form.command(), params),
+        Ok(params) => match form.make_folder() {
+            Ok(()) => Act::Export(form.command(), params),
+            Err(why) => {
+                form.error = Some(why);
+                Act::None
+            }
+        },
         Err(why) => {
             form.error = Some(why.to_owned());
             Act::None
@@ -653,6 +792,11 @@ fn options(ui: &mut Ui, form: &mut ExportForm, short: bool, tags: &mut Tags) {
             let r = ui.add(egui::Label::new(Text::Small.rich(words).color(t.text_muted)));
             tags.tag_value("dialog-format-note", &r, words);
         }
+        Format::Sql if form.several() => {
+            let t = theme::tokens(ui.ctx());
+            let r = ui.add(egui::Label::new(Text::Small.rich(SQL_EACH).color(t.text_muted)));
+            tags.tag_value("dialog-format-note", &r, SQL_EACH);
+        }
         Format::Sql => {
             let input = Input::data(&mut form.sql_table).id(egui::Id::new("dialog-sql-table")).desired_width(SQL_TABLE_W);
             let field = Field::new("Table name", input).show(ui);
@@ -667,15 +811,16 @@ fn options(ui: &mut Ui, form: &mut ExportForm, short: bool, tags: &mut Tags) {
     }
 }
 
-/// The grey line under FILE (`Replaces the file there.`), or its room kept; in a short window
-/// no room is kept (flows-db §7), so the body need not scroll for a line that isn't there.
-fn note_line(ui: &mut Ui, note: Option<&str>, short: bool, tags: &mut Tags) {
+/// The grey line under FILE (`Replaces the file there.`) or FOLDER, tagged `tag`, or its room
+/// kept; in a short window no room is kept (flows-db §7), so the body need not scroll for a line
+/// that isn't there.
+fn note_line(ui: &mut Ui, note: Option<&str>, short: bool, tag: &str, tags: &mut Tags) {
     match note {
         Some(words) => {
             ui.add_space(FIELD_GAP);
             let t = theme::tokens(ui.ctx());
             let r = ui.add(egui::Label::new(Text::Small.rich(words).color(t.text_muted)));
-            tags.tag_value("dialog-file-note", &r, words);
+            tags.tag_value(tag, &r, words);
         }
         None if short => {}
         None => ui.add_space(FIELD_GAP + Text::Small.line()),
@@ -785,6 +930,36 @@ mod tests {
         let mut free = ExportForm::new(&data(), true).within(None);
         free.file = there.display().to_string();
         assert!(free.there());
+    }
+
+    /// Several tables: the ticked names into FOLDER, a new folder `<schema>-<stamp>` in the last
+    /// export folder; no TABLE NAME; `force` only once the engine said files are there.
+    #[test]
+    fn several_tables_send_the_ticked_names_into_a_folder() {
+        let home = dbee_testkit::temp_home(None, None);
+        let data = json!({ "connection": 1, "schema": "shop", "tables": [{ "name": "orders", "kind": "table" }, { "name": "customers" }],
+                           "suggestedFolder": "/tmp/x", "options": { "format": "sql" } });
+        let mut form = ExportForm::tables(&data);
+        assert_eq!((form.name(), form.command()), ("exportTables", "schema.exportTables"));
+        assert_eq!(form.scope.to_string(), "One file per table from shop, into a folder.");
+        let name = form.file.strip_prefix("/tmp/x/shop-").unwrap_or_default();
+        assert_eq!(name.len(), "2026-12-05-1432".len(), "{}", form.file);
+        let folder = home.home.join("out");
+        form.file = folder.display().to_string();
+        if let Target::Tables { ticked, .. } = &mut form.target {
+            ticked[1] = false;
+        }
+        let p = form.params().unwrap();
+        assert_eq!((p["tables"].clone(), p["folder"].clone(), p["force"].clone()), (json!(["orders"]), json!(folder), json!(false)));
+        assert!(p.get("path").is_none() && p.get("sqlTable").is_none(), "{p}");
+        form.replace = true;
+        assert_eq!(form.params().unwrap()["force"], json!(true), "after overwriteFiles");
+        form.typed_file();
+        assert!(!form.replace, "a new FOLDER asks again");
+        assert_eq!(form.make_folder(), Ok(()));
+        assert!(folder.is_dir(), "made on EXPORT");
+        assert_eq!(civil(1_796_481_120), "2026-12-05-1432");
+        assert_eq!(civil(0), "1970-01-01-0000");
     }
 
     #[test]

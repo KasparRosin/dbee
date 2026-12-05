@@ -133,8 +133,8 @@ fn hover(t: &Transfer, export: bool, object: Option<&str>, rows: Option<u64>, to
     }
 }
 
-/// The commands whose job is one export.
-const EXPORTS: &[&str] = &["table.export", "query.export"];
+/// The commands whose job is one export: a file, or a folder of files (several tables).
+const EXPORTS: &[&str] = &["table.export", "query.export", "schema.exportTables"];
 
 /// The notice for the end of `command`'s job with `result`, when the command is an export:
 /// `Some(None)` says nothing (a cancel), `None` is not an export's.
@@ -143,6 +143,17 @@ pub(crate) fn ended(command: &str, result: &Result<Json, EngineError>) -> Option
         return None;
     }
     Some(match result {
+        Ok(done) if command == "schema.exportTables" => {
+            // `Exported 3 tables, 61,904 rows, to shop-2026-12-05-1432` (flows §3.3).
+            let folder = done["folder"].as_str().unwrap_or_default();
+            let name = std::path::Path::new(folder).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let tables = done["files"].as_array().map_or(0, Vec::len);
+            let tables = if tables == 1 { "1 table".to_owned() } else { format!("{} tables", thousands(tables as u64)) };
+            let rows = done["rows"].as_u64().unwrap_or(0);
+            let rows = if rows == 1 { "1 row".to_owned() } else { format!("{} rows", thousands(rows)) };
+            let text = Words::from(format!("Exported {tables}, {rows}, to ")).name(name);
+            Some(Notice::new(Kind::Success, text).action("Open folder", "ui.showInFolder", json!({ "path": folder })))
+        }
         Ok(done) => {
             let path = done["path"].as_str().unwrap_or_default();
             let name = std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();

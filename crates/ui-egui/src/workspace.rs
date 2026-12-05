@@ -544,7 +544,7 @@ fn row_transfer(state: &State) -> Option<RowTransfer> {
         TransferFrom::Database(Some(database)) if matches!(c.config.kind, DbKind::MySql | DbKind::MariaDb) => MenuRow::Schema(database.clone()),
         TransferFrom::Database(_) | TransferFrom::Tab(_) => return None,
     };
-    Some(RowTransfer { export: t.kind.is_export(), row })
+    Some(RowTransfer { export: t.kind.is_export(), database: matches!(t.from, TransferFrom::Database(_)), row })
 }
 
 /// The tabs strip ([`tab::Strip`]); where it ends below.

@@ -159,6 +159,8 @@ pub struct MenuState {
 pub struct RowTransfer {
     /// An export (else an import).
     pub export: bool,
+    /// A MySQL or MariaDB database's (its schema row), not the schema's tables.
+    pub database: bool,
     pub row: MenuRow,
 }
 
@@ -788,8 +790,9 @@ impl Menu {
             let name = || schema.to_owned();
             // A transfer from this row is the schema's export or the database's: its cancel
             // stands in place of the entry that started it.
+            let database = self.transfer.as_ref().is_some_and(|t| t.database);
             let (tables_running, database_running) = match &cancel {
-                Some(_) if !state.databases => (true, false),
+                Some(_) if !database => (true, false),
                 Some(_) => (false, true),
                 None => (false, false),
             };
@@ -910,7 +913,11 @@ fn draw_row(
                 Some(whole) => r.hint(whole),
                 None => r,
             };
-            tags.tag_value(id, &r, json!({ "open": open, "tables": tables }));
+            let mut value = json!({ "open": open, "tables": tables });
+            if running {
+                value["running"] = json!(true);
+            }
+            tags.tag_value(id, &r, value);
             if !system && let Some(info) = catalog.schemas.get(s) {
                 menu.show_schema(&r, &info.name, info.tables.len(), tags);
             }
