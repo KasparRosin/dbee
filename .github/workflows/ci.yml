@@ -45,23 +45,37 @@ jobs:
       # Postgres 18's; the same versions as the development container. MariaDB's client replaces the
       # runner's MySQL 8.0 packages (the two conflict), so MySQL's comes as its tarball, checked by sha256
       # and unpacked where its plugin folder is compiled to be. The runner already has sqlite3.
+      # The pins keep resolving after newer releases: PGDG moves superseded builds to apt-archive
+      # (noble-pgdg-archive holds every build), MySQL its superseded tarballs to downloads.mysql.com's
+      # archives, and the MariaDB repository is the release's own. The signing keys are used only when
+      # their primary keys' fingerprints are the ones written here.
       - name: Install the database tools (pg_dump 18 and 14, mysqldump 26.10, mariadb-dump 13.0)
         run: |
+          key() { # <url> <keyring> <fingerprint>
+            curl -fsSLo "$RUNNER_TEMP/key" "$1"
+            got=$(gpg --show-keys --with-colons "$RUNNER_TEMP/key" | awk -F: '/^pub/ { p = 1; next } p && /^fpr/ { print $10; p = 0 }')
+            [ "$got" = "$3" ] || { echo "the key at $1 has fingerprint(s) $got, not $3" >&2; exit 1; }
+            sudo gpg --dearmor --yes -o "$2" "$RUNNER_TEMP/key"
+            rm "$RUNNER_TEMP/key"
+          }
           sudo install -d /etc/apt/keyrings
-          curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc | sudo gpg --dearmor --yes -o /etc/apt/keyrings/pgdg.gpg
-          curl -fsSL https://mariadb.org/mariadb_release_signing_key.pgp | sudo gpg --dearmor --yes -o /etc/apt/keyrings/mariadb.gpg
-          echo "deb [signed-by=/etc/apt/keyrings/pgdg.gpg] https://apt.postgresql.org/pub/repos/apt noble-pgdg main" | sudo tee /etc/apt/sources.list.d/pgdg.list
+          key https://www.postgresql.org/media/keys/ACCC4CF8.asc /etc/apt/keyrings/pgdg.gpg B97B0AFCAA1A47F044F244A07FCC7D46ACCC4CF8
+          key https://mariadb.org/mariadb_release_signing_key.pgp /etc/apt/keyrings/mariadb.gpg 177F4010FE56CA3336300305F1656F24C74CD1D8
+          echo "deb [signed-by=/etc/apt/keyrings/pgdg.gpg] https://apt-archive.postgresql.org/pub/repos/apt noble-pgdg-archive main" | sudo tee /etc/apt/sources.list.d/pgdg.list
           echo "deb [signed-by=/etc/apt/keyrings/mariadb.gpg] https://archive.mariadb.org/mariadb-13.0.2/repo/ubuntu noble main" | sudo tee /etc/apt/sources.list.d/mariadb.list
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             postgresql-client-18=18.7-1.pgdg24.04+5 \
             postgresql-client-14=14.25-1.pgdg24.04+1 \
             "mariadb-client=1:13.0.2+maria~ubu2404"
-          curl -fsSLo "$RUNNER_TEMP/mysql.tar.xz" https://cdn.mysql.com/Downloads/MySQL-26.10/mysql-26.10.0-linux-glibc2.28-x86_64-minimal.tar.xz
+          curl -fsSLo "$RUNNER_TEMP/mysql.tar.xz" https://downloads.mysql.com/archives/get/p/23/file/mysql-26.10.0-linux-glibc2.28-x86_64-minimal.tar.xz
           echo "292e196560614eb5966e5034aaa949dbd4dd69870d67f090186023e35d0e835d  $RUNNER_TEMP/mysql.tar.xz" | sha256sum -c -
           sudo mkdir -p /usr/local/mysql
           sudo tar -xJf "$RUNNER_TEMP/mysql.tar.xz" -C /usr/local/mysql --strip-components=1
           rm "$RUNNER_TEMP/mysql.tar.xz"
+          # The MySQL tools read their options with it, and load MySQL 5.7's native password from the plugin folder.
+          test -x /usr/local/mysql/bin/my_print_defaults
+          test -d /usr/local/mysql/lib/plugin
           echo /usr/local/mysql/bin >> "$GITHUB_PATH"
           /usr/lib/postgresql/18/bin/pg_dump --version
           /usr/lib/postgresql/14/bin/pg_dump --version
