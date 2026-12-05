@@ -202,7 +202,8 @@ pub fn show(ui: &mut Ui) {
 
 /// The scenes `examples/components.rs --scene <name>` draws over the whole window, to look at a
 /// piece as the window shows it at a given size.
-pub const SCENES: &[&str] = &["notice", "notices", "notice-warnings", "footers", "check-lists", "dialog-tall", "dialog-tall-bottom", "dialog-wide"];
+pub const SCENES: &[&str] =
+    &["notice", "notices", "notice-warnings", "footers", "check-lists", "log-boxes", "dialog-tall", "dialog-tall-bottom", "dialog-wide"];
 
 /// Draws scene `name` ([`SCENES`]) over all of `ui`: the window's ground, the status bar along its
 /// bottom, and the piece.
@@ -249,6 +250,14 @@ pub fn scene(ui: &mut Ui, name: &str) {
             ui.scope_builder(UiBuilder::new().max_rect(room).layout(Layout::left_to_right(Align::Min).with_main_wrap(true)), |ui| {
                 ui.spacing_mut().item_spacing = Vec2::splat(SPACE_16);
                 check_lists(ui);
+            });
+        }
+        "log-boxes" => {
+            let room = Rect::from_min_max(window.min + Vec2::splat(SPACE_16), pos2(window.right() - SPACE_16, bottom));
+            let short = window.height() < 480.0;
+            ui.scope_builder(UiBuilder::new().max_rect(room).layout(Layout::left_to_right(Align::Min).with_main_wrap(true)), |ui| {
+                ui.spacing_mut().item_spacing = Vec2::splat(SPACE_16);
+                log_boxes(ui, short);
             });
         }
         "dialog-tall" | "dialog-tall-bottom" => {
@@ -338,6 +347,40 @@ fn check_lists(ui: &mut Ui) {
         ui.allocate_ui_with_layout(vec2(CHECK_LIST_W, 0.0), Layout::top_down(Align::Min), |ui| {
             ui.set_width(CHECK_LIST_W);
             CheckList::new(("showcase", salt), "Tables", &items, &mut ticked).rows(rows).show(ui);
+        });
+    }
+}
+
+/// A log box's width in the showcase.
+const LOG_BOX_W: f32 = 400.0;
+
+/// Log boxes: a short output, a long one opened at its first error line, a cut one; 6 lines tall
+/// when `short`.
+fn log_boxes(ui: &mut Ui, short: bool) {
+    use super::log_box::{Line, LogBox};
+    let tables = ["customers", "dealers", "events", "invoices", "line_items", "orders", "payments", "prices", "products", "refunds"];
+    let dumping: Vec<String> = tables.iter().map(|t| format!("pg_dump: dumping contents of table \"public.{t}\"")).collect();
+    let few: Vec<Line<'_>> = dumping.iter().take(4).map(|l| Line::Text(l)).collect();
+    let error = "pg_dump: error: could not write to output file: No space left on device (wrote 1,048,576 of 2,097,152 bytes)";
+    let mut long: Vec<Line<'_>> = dumping.iter().map(|l| Line::Text(l)).collect();
+    long.extend(dumping.iter().map(|l| Line::Text(l)));
+    let at = long.len();
+    long.push(Line::Text(error));
+    long.push(Line::Text("pg_dump: removing the unfinished file"));
+    let mut cut: Vec<Line<'_>> = dumping.iter().take(5).map(|l| Line::Text(l)).collect();
+    cut.push(Line::Cut(9_312));
+    cut.extend(dumping.iter().skip(5).map(|l| Line::Text(l)));
+    for (salt, lines, open_at) in [("few", &few, None), ("long", &long, Some(at)), ("cut", &cut, None)] {
+        ui.allocate_ui_with_layout(vec2(LOG_BOX_W, 0.0), Layout::top_down(Align::Min), |ui| {
+            ui.set_width(LOG_BOX_W);
+            let mut b = LogBox::new(("showcase", salt), lines);
+            if short {
+                b = b.short();
+            }
+            if let Some(at) = open_at {
+                b = b.open_at(at);
+            }
+            b.show(ui);
         });
     }
 }
@@ -2008,6 +2051,10 @@ fn choices(ui: &mut Ui) {
     section(ui, "check list: none ticked, mixed, all ticked (6 rows, the names scroll under All); the 3-row form of a small window", SPACE_8, |ui| {
         ui.spacing_mut().item_spacing.x = SPACE_24;
         check_lists(ui);
+    });
+    section(ui, "log box: a short output; a long one opened at its first error line; a cut one", SPACE_8, |ui| {
+        ui.spacing_mut().item_spacing.x = SPACE_24;
+        log_boxes(ui, false);
     });
     let views = [(0, "Data"), (1, "Structure")];
     let modes = [(0, "disable"), (1, "prefer"), (2, "require"), (3, "verify-ca"), (4, "verify-full")];

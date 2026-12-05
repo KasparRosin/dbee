@@ -24,7 +24,7 @@ use egui::{
 
 use super::checkbox::{Tick, paint_box};
 use super::input::label;
-use super::{Look, focus, painter};
+use super::{Look, focus, painter, standing_handles};
 use crate::automation::Tags;
 use crate::theme::size::{CHECK_LIST_ROW_H, CHECK_LIST_ROWS, CHECKBOX_BOX, CHECKBOX_GAP, INSET, RADIUS_CONTROL};
 use crate::theme::{Text, tokens};
@@ -181,11 +181,8 @@ impl<'a> CheckList<'a> {
             .max_height(names.height());
         let mut child = ui.new_child(UiBuilder::new().max_rect(names).layout(Layout::top_down(Align::Min)));
         child.set_clip_rect(names.intersect(ui.clip_rect()));
-        // The handle stays drawn while there are more names than rows: rows that fit exactly
-        // would otherwise give no sign that more follow (egui's floating bar shows only under
-        // the pointer), at rest in the list's own edge colour.
-        child.spacing_mut().scroll.dormant_handle_opacity = 1.0;
-        child.visuals_mut().widgets.inactive.bg_fill = t.line_strong;
+        // The handle stays drawn while there are more names than rows.
+        standing_handles(&mut child);
         area.show(&mut child, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             for i in 0..n {

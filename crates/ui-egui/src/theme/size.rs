@@ -69,6 +69,12 @@ pub const CHECKBOX_MIXED_LINE: f32 = 1.5;
 pub const CHECK_LIST_ROW_H: f32 = ROW_H;
 pub const CHECK_LIST_ROWS: usize = 6;
 pub const CHECK_LIST_SHORT_ROWS: usize = 3;
+/// A log box (`log box`): this many lines show (or this many when short of room), its text this
+/// far inside its 1 px edge, across and down.
+pub const LOG_BOX_ROWS: usize = 12;
+pub const LOG_BOX_SHORT_ROWS: usize = 6;
+pub const LOG_BOX_PAD_X: i8 = 8;
+pub const LOG_BOX_PAD_Y: i8 = 4;
 /// A segmented control (`segmented`): a box this tall, its segments this tall inside its 1 px
 /// edge; a caps segment has this between its ends and its words; a segment ends in a 1 px slot
 /// for the divider between it and the next.
