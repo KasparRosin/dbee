@@ -117,8 +117,9 @@ impl Ended {
     }
 }
 
-/// A failure cause the matcher knows; the names are `toolFailed.known`'s.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// A failure cause: `known` of `toolFailed` and of `server`, as these names in camelCase.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub enum Cause {
     ConnectionLost,
     DiskFull,
@@ -132,6 +133,10 @@ pub enum Cause {
     PasswordWrong,
     /// The database to dump is not there (`object`: its name).
     DatabaseMissing,
+    /// The target server is older than the file's and refused something only newer servers know
+    /// (`object`: the setting or the feature). Never from [`classify`]: the importer knows it
+    /// from the versions.
+    OlderTarget,
 }
 
 /// A cause and what it is about (`toolFailed.object`: the role, the definer, the table, the

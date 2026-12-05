@@ -22,6 +22,8 @@ tokio = { workspace = true }
 tokio-rustls = { workspace = true }
 rustls = { workspace = true }
 log = { workspace = true }
+# `Cause` goes on the wire as `toolFailed.known` and `server.known`.
+serde = { workspace = true }
 # The TLS bridge's one-run CA and its certificate for 127.0.0.1, made in memory. No default
 # features: ring as the signer (no aws-lc-sys) and PEM for the CA file the tool reads.
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }

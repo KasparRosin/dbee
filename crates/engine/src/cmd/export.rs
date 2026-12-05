@@ -670,7 +670,7 @@ fn file_in(folder: &Path, schema: &str, table: &str, ext: &str, tagged: bool) ->
 
 /// `part` (a file name's start) with its first letter encoded when, up to its first dot and
 /// without trailing spaces, it is a Windows device name in any case.
-fn not_a_device(part: String) -> String {
+pub(crate) fn not_a_device(part: String) -> String {
     const DEVICES: &[&str] = &["CON", "PRN", "AUX", "NUL"];
     let stem = part.split('.').next().unwrap_or_default().trim_end_matches(' ').to_ascii_uppercase();
     let numbered = stem.len() == 4 && (stem.starts_with("COM") || stem.starts_with("LPT")) && stem.as_bytes().get(3).is_some_and(u8::is_ascii_digit);
@@ -696,7 +696,7 @@ fn fnv1a(parts: &[&[u8]]) -> u64 {
 }
 
 /// `name` with each byte of a character a file name may not hold, and of `%`, as `%XX`.
-fn file_name_part(name: &str) -> String {
+pub(crate) fn file_name_part(name: &str) -> String {
     let refused =
         |c: char| c.is_control() || matches!(c, '/' | '\\' | '%') || (cfg!(windows) && matches!(c, ':' | '*' | '?' | '"' | '<' | '>' | '|'));
     let mut out = String::with_capacity(name.len());

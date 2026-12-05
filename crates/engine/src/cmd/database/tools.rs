@@ -164,7 +164,7 @@ pub(super) fn missing_message(needs: &ToolNeed) -> String {
 
 /// `toolRefused`'s words for a TLS refusal.
 pub(super) fn tls_words(r: TlsRefusal) -> Refusal {
-    Refusal { code: r.code().into(), why: Words::new(r.code(), r.why()), what_to_do: Words::new("setCaFile", r.what_to_do()) }
+    Refusal { why: Words::new(r.code(), r.why()), what_to_do: Words::new("setCaFile", r.what_to_do()) }
 }
 
 /// The Flatpak build's refusal: the sandbox hides the machine's tools, and dbee does not start
@@ -176,7 +176,6 @@ fn sandboxed(ask: &Ask) -> Refusal {
         ToolFamily::Mariadb => "MariaDB",
     };
     Refusal {
-        code: "sandboxed".into(),
         why: Words::new("sandboxed", format!("This build of dbee runs in a sandbox, where it cannot run {}.", ask.need.tool())),
         what_to_do: Words::new(
             "useAnotherBuild",

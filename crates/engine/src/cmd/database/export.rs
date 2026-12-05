@@ -20,14 +20,14 @@ use dbee_driver::{Connection, DbError, Limits, PartError, PartFile, Purpose, Tls
 use dbee_dump::command::ToolCommand;
 use dbee_dump::command::pg::{PgTarget, connect};
 use dbee_dump::export::{Format, PgExport, What, application_name, pg_cancel_sql, pg_dump_args, pg_progress_table};
-use dbee_dump::run::{self, Cause, Ended};
+use dbee_dump::run::{self, Ended};
 use dbee_dump::secrets::{RunDir, SecretError};
 use dbee_dump::tls::{TlsInput, ToolTls, Via, tls_plan};
 use dbee_dump::tools::{ToolFamily, Version, search};
 use dbee_ssh::Tunnel;
 use serde_json::json;
 
-use super::{DatabaseError, Known, Refusal, ToolFailed, tools};
+use super::{DatabaseError, Refusal, ToolFailed, tools};
 use crate::cmd::connection::db_error;
 use crate::jobs::Stop;
 use crate::transfers::side::{SideError, open_side_connection};
@@ -368,7 +368,7 @@ async fn cancel_backend(control: impl Future<Output = Result<Arc<dyn Connection>
 /// `toolFailed` from how the tool ended, with its command line and output for `lastTransfer`.
 fn tool_failed(ended: &Ended, command: String) -> Failed {
     let classified = ended.known();
-    let known = classified.as_ref().map(|c| known(c.cause));
+    let known = classified.as_ref().map(|c| c.cause);
     let first_line = ended.first_line();
     let message = if first_line.is_empty() { format!("{} failed", ended.tool) } else { first_line.clone() };
     let data = ToolFailed {
@@ -382,21 +382,6 @@ fn tool_failed(ended: &Ended, command: String) -> Failed {
     Failed(Box::new((DatabaseError::ToolFailed(data).into_error(message), Some((command, ended.lines.join("\n"))))))
 }
 
-fn known(cause: Cause) -> Known {
-    match cause {
-        Cause::ConnectionLost => Known::ConnectionLost,
-        Cause::DiskFull => Known::DiskFull,
-        Cause::RoleMissing => Known::RoleMissing,
-        Cause::DefinerMissing => Known::DefinerMissing,
-        Cause::LockTimeout => Known::LockTimeout,
-        Cause::ArchiveTooNew => Known::ArchiveTooNew,
-        Cause::AuthPlugin => Known::AuthPlugin,
-        Cause::Deadlock => Known::Deadlock,
-        Cause::PasswordWrong => Known::PasswordWrong,
-        Cause::DatabaseMissing => Known::DatabaseMissing,
-    }
-}
-
 /// `toolRefused` `passwordUnfit`: the password cannot go into the tool's password file.
 pub(super) fn password_unfit() -> EngineError {
     let why = Words::new(
@@ -407,11 +392,7 @@ pub(super) fn password_unfit() -> EngineError {
         ),
     );
     let message = why.message.clone();
-    let r = Refusal {
-        code: "passwordUnfit".into(),
-        why,
-        what_to_do: Words::new("changePassword", "Use a password without line breaks, of at most 1024 bytes."),
-    };
+    let r = Refusal { why, what_to_do: Words::new("changePassword", "Use a password without line breaks, of at most 1024 bytes.") };
     DatabaseError::ToolRefused(r).into_error(message)
 }
 

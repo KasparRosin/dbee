@@ -935,7 +935,6 @@ mod tests {
     #[test]
     fn the_sandbox_and_a_refusal_stand_in_the_tool_lines_place() {
         let refusal = Refusal {
-            code: "sandboxed".into(),
             why: EngineWords::new("sandboxed", "This build of dbee runs in a sandbox, where it cannot run pg_dump."),
             what_to_do: EngineWords::new("useAnotherBuild", "Use another build."),
         };
@@ -956,7 +955,6 @@ mod tests {
         let refused = ToolState {
             sandboxed: false,
             refusal: Some(Refusal {
-                code: "verifyFullWithoutCa".into(),
                 why: EngineWords::new("verifyFullWithoutCa", "pg_dump 15.4 can't check the server's certificate without a CA file."),
                 what_to_do: EngineWords::new("setCaFile", "Set a CA file in the connection."),
             }),
