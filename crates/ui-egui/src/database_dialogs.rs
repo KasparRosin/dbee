@@ -24,7 +24,8 @@
 //!
 //! Automation ids: `dialog-text`, `dialog-what` (value `both`, `structure`, `data`) and its
 //! segments `dialog-what-<id>`, `dialog-scope` (`whole`, `tables`) and `dialog-scope-<id>`,
-//! `dialog-format` (`archive`, `sql`) and `dialog-format-<id>`, `dialog-keep-owners`,
+//! `dialog-format` (`archive`, `sql`) and `dialog-format-<id>`, `dialog-format-unfit` (value: why the
+//! chosen format can't be written with the tool, and what it needs), `dialog-keep-owners`,
 //! `dialog-tables-*` (the check list), `dialog-file`, `dialog-file-error`, `dialog-file-note`,
 //! `dialog-choose`, `dialog-tool` (value `{state, tool, version, path}`, state `asking`,
 //! `found`, `picked`, `missing`, `sandboxed`, `refused`), `dialog-needs-tool17`, `dialog-refused`
@@ -453,6 +454,23 @@ pub(crate) fn tool_says(tool: &Tool, name: &str, server: &str) -> ToolSays {
     }
 }
 
+/// Why the chosen `format` (`archive`, `sql`) can't be written with the tool as `tool` knows it
+/// (`ToolState.formats`: per format whether the chosen tool makes it, and what it needs):
+/// `Plain SQL needs pg_dump 14.19 or newer.` `None` when it fits, or nothing says.
+fn format_unfit(tool: &Tool, format: &str) -> Option<String> {
+    let Tool::Known(t) = tool else { return None };
+    let f = t["formats"].as_array()?.iter().find(|f| f["format"] == format)?;
+    if f["fits"] != false {
+        return None;
+    }
+    let what = if format == "sql" { "Plain SQL" } else { "An archive" };
+    let needs = &f["needs"];
+    match (needs["tool"].as_str(), needs["atLeast"].as_str()) {
+        (Some(tool), Some(at_least)) => Some(format!("{what} needs {tool} {at_least} or newer.")),
+        _ => Some(format!("{what} can't be written with the tool found.")),
+    }
+}
+
 /// The tool line, or what stands in its place, with the lines under it; under FILE (`TOOL_GAP`
 /// above it) unless it stops the export, when it comes first in the body.
 pub(crate) fn tool_part(ui: &mut egui::Ui, says: &ToolSays, needs_17: bool, tags: &mut Tags, asked: &mut Act) {
@@ -558,6 +576,7 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut DatabaseForm, tool: &Tool, pi
     let there = form.file.there();
     let says = tool_says(tool, form.tool_name(), &form.server);
     let first = says.off.is_some() && says.state != "asking";
+    let unfit = if says.off.is_none() && form.postgres() { format_unfit(tool, if form.archive { "archive" } else { "sql" }) } else { None };
     let mut asked = Act::None;
     let mut choose = false;
     let mut entered = false;
@@ -631,6 +650,11 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut DatabaseForm, tool: &Tool, pi
                     });
                 }
             });
+            if let Some(why) = &unfit {
+                ui.add_space(FIELD_GAP);
+                let r = ui.add(egui::Label::new(Text::Small.rich(why.as_str()).color(t.danger)).wrap());
+                tags.tag_value("dialog-format-unfit", &r, why.as_str());
+            }
             if form.postgres() && !form.archive {
                 ui.add_space(DIALOG_BODY_GAP);
                 let r = ui.add(Checkbox::new(&mut form.keep_owners, "Keep owners and grants")).hint(KEEP_OWNERS_HOVER);
@@ -668,7 +692,8 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut DatabaseForm, tool: &Tool, pi
             if !first {
                 tool_part(ui, &says, form.needs_17, tags, &mut asked);
             }
-            buttons[0].enabled = !form.file.text.trim().is_empty() && (form.whole || form.ticked.contains(&true)) && says.off.is_none();
+            buttons[0].enabled =
+                !form.file.text.trim().is_empty() && (form.whole || form.ticked.contains(&true)) && says.off.is_none() && unfit.is_none();
         })
         .buttons([Button::primary("Export", "dialog-ok"), Button::outline("Cancel", "dialog-cancel")])
         .enter_presses_main()
@@ -676,7 +701,7 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut DatabaseForm, tool: &Tool, pi
     if let Some(r) = &shown.text {
         tags.tag_value_as("dialog-text", r, text.to_string(), true);
     }
-    let why_off = if !form.whole && !form.ticked.contains(&true) { Some(TICK_ONE.to_owned()) } else { says.off.clone() };
+    let why_off = if !form.whole && !form.ticked.contains(&true) { Some(TICK_ONE.to_owned()) } else { says.off.clone().or_else(|| unfit.clone()) };
     for (button, r) in &shown.buttons {
         let r = match (&why_off, button.tag) {
             (Some(why), "dialog-ok") => r.clone().hint_disabled(why.as_str()),
@@ -958,6 +983,19 @@ mod tests {
         );
         assert_eq!(says.second.as_deref(), Some("Set a CA file in the connection."));
         assert_eq!(says.off.as_deref(), Some("pg_dump 15.4 can't check the server's certificate without a CA file."));
+    }
+
+    /// The engine says per format whether the chosen tool makes it: one that doesn't is said
+    /// under FORMAT with what it needs; one that does, or a state without `formats`, says nothing.
+    #[test]
+    fn a_format_the_tool_cannot_write_says_what_it_needs() {
+        let t = Tool::Known(json!({ "formats": [
+            { "format": "archive", "fits": true, "needs": { "tool": "pg_dump", "atLeast": "14" } },
+            { "format": "sql", "fits": false, "needs": { "tool": "pg_dump", "atLeast": "14.19" } } ] }));
+        assert_eq!(format_unfit(&t, "sql").as_deref(), Some("Plain SQL needs pg_dump 14.19 or newer."));
+        assert_eq!(format_unfit(&t, "archive"), None);
+        assert_eq!(format_unfit(&Tool::Known(json!({ "chosen": null })), "sql"), None, "no formats: nothing said");
+        assert_eq!(format_unfit(&Tool::Asking, "sql"), None);
     }
 
     /// A refusal's case is its words' code: a refusal with no `code` of its own is tagged by
