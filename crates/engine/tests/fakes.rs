@@ -101,9 +101,11 @@ fn fakes_stay_off_until_armed() {
     let mut s = connected_to(&t);
     let (schema, table) = a_table(&s);
     let path = s.home.home.join("off.csv");
-    let e = s.execute("table.export", json!({ "schema": schema, "table": table, "path": path })).unwrap_err();
-    assert_eq!(e, EngineError::Disabled { id: "table.export".into(), why: dbee_engine::cmd::COMES_LATER.into() });
-    // Armed, the same call runs a fake; the params are still the real command's to check.
+    // `table.export` runs for real since M4.7 unless the session is armed; several tables come later.
+    let folder = s.home.home.clone();
+    let e = s.execute("schema.exportTables", json!({ "schema": schema, "tables": [table], "folder": folder })).unwrap_err();
+    assert_eq!(e, EngineError::Disabled { id: "schema.exportTables".into(), why: dbee_engine::cmd::COMES_LATER.into() });
+    // Armed, a call runs a fake; the params are still the real command's to check.
     let set = arm(&mut s, json!({ "ms": 50 }));
     assert_eq!(set["ms"], 50);
     let job = started(s.execute("table.export", json!({ "schema": schema, "table": table, "path": path })));

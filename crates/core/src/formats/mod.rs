@@ -5,6 +5,8 @@
 //!   and an empty string `""`, so the two stay apart.
 
 pub mod csv;
+pub mod json;
+pub mod jsonl;
 pub mod sink;
 
 pub use sink::Sink;

@@ -946,8 +946,8 @@ fn m4_commands_refuse_on_read_only() {
 fn m4_commands_answer_comes_later() {
     let mut s = m4_session(false);
     query_with_result(&mut s);
+    // `table.export` runs since M4.7 and M4.8 (`crates/engine/tests/export.rs`).
     let runs = [
-        ("table.export", json!({ "schema": "shop", "table": "orders", "path": "/tmp/orders.csv", "format": "csv", "delimiter": ";" })),
         ("schema.exportTables", json!({ "schema": "shop", "tables": ["orders"], "folder": "/tmp", "format": "jsonl" })),
         ("query.export", json!({ "path": "/tmp/result.sql", "format": "sql", "rows": "shown", "sqlTable": "result" })),
         (
