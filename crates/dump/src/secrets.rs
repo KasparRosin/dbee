@@ -28,7 +28,7 @@ const PGPASS: &str = "pgpass";
 const MY_CNF: &str = "my.cnf";
 /// The empty login-path file (`MYSQL_TEST_LOGIN_FILE`).
 const EMPTY: &str = "empty";
-/// The TLS bridge's one-run CA certificate (card M4.71 writes it; never its key).
+/// The TLS bridge's one-run CA certificate (never its key).
 const BRIDGE_CA: &str = "bridge-ca.pem";
 /// Every name a run folder may hold.
 const OWN_FILES: [&str; 5] = [LOCK, PGPASS, MY_CNF, EMPTY, BRIDGE_CA];
@@ -170,9 +170,15 @@ impl RunDir {
         self.write(EMPTY, b"")
     }
 
-    /// Where the bridge's CA certificate goes (card M4.71 writes it).
+    /// Where the bridge's CA certificate goes ([`RunDir::write_bridge_ca`]).
     pub fn bridge_ca(&self) -> PathBuf {
         self.path.join(BRIDGE_CA)
+    }
+
+    /// Writes the TLS bridge's one-run CA certificate (0600; never its key) and gives its path,
+    /// [`RunDir::bridge_ca`], for the tool's `--ssl-ca`.
+    pub fn write_bridge_ca(&self, pem: &str) -> Result<PathBuf, SecretError> {
+        self.write(BRIDGE_CA, pem.as_bytes())
     }
 
     /// A path in the folder that is never made: libpq's certificate parameters point here when
