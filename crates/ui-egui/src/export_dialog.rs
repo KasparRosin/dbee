@@ -507,6 +507,8 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut ExportForm, pickers: &mut pic
     if form.file.picked(pickers) {
         form.typed_file();
     }
+    // An open list takes Enter: it never presses EXPORT.
+    let listing = egui::Popup::is_any_open(ctx);
     let short = ctx.content_rect().height() < SHORT_WINDOW;
     let there = form.file.there();
     let mut choose = false;
@@ -559,7 +561,7 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut ExportForm, pickers: &mut pic
     let live = shown.buttons.first().is_some_and(|(b, _)| b.enabled);
     // Enter from anywhere but a focused button (which Enter presses itself): FILE's own Enter, or
     // none focused.
-    let enter = entered || (ctx.memory(|m| m.focused().is_none()) && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Enter)));
+    let enter = entered || (!listing && ctx.memory(|m| m.focused().is_none()) && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Enter)));
     if choose {
         let ask = form.ask();
         form.file.choose(pickers, ask, ctx);
