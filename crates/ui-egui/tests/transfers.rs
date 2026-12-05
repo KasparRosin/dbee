@@ -199,6 +199,50 @@ fn the_export_dialog_opens_prefilled() {
     assert!(transfers(&mut ui).is_empty(), "nothing started");
 }
 
+/// The export dialog opens with the keyboard on FORMAT's chosen format.
+#[test]
+fn the_dialog_opens_with_focus_on_format() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = on_orders(db);
+    ui.execute("test.fakeTransfer", json!({ "ms": 600 }));
+    export_dialog(&mut ui);
+    ui.frame();
+    assert!(ui.focused("dialog-format-csv"), "FORMAT's CSV has the keyboard");
+}
+
+/// Enter presses EXPORT from a format, a check box or FILE, without changing the choice; a
+/// focused CANCEL or CHOOSE takes Enter itself.
+#[test]
+fn enter_exports_from_any_field_but_cancel_or_choose() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = on_orders(db);
+    ui.execute("test.fakeTransfer", json!({ "ms": 600 }));
+    for (at, exports) in [("dialog-format-json", true), ("dialog-choose", false), ("dialog-cancel", false)] {
+        export_dialog(&mut ui);
+        let path = ui.home.home.join(format!("enter-{}.csv", at.len()));
+        type_file(&mut ui, &path);
+        let format = ui.value("dialog-format");
+        ui.focus(at);
+        ui.key("Enter");
+        ui.frame();
+        ui.frame();
+        if exports {
+            assert!(dialog(&mut ui).is_null(), "Enter on `{at}` presses EXPORT");
+            ui.until("the export ended", |ui| transfers(ui).is_empty());
+            assert!(path.exists(), "and exports, with the format it had ({format})");
+            ui.until("the notice", |ui| ui.tag("notice").is_some());
+            ui.click("notice-close");
+        } else if at == "dialog-cancel" {
+            assert!(dialog(&mut ui).is_null(), "Enter on CANCEL cancels");
+            assert!(!path.exists(), "nothing exported");
+        } else {
+            assert!(!path.exists(), "Enter on CHOOSE exports nothing");
+            ui.key("Escape");
+            ui.frame();
+        }
+    }
+}
+
 #[test]
 fn export_writes_the_file_and_the_notice_opens_its_folder() {
     let db = dbee_testkit::require_testdb!();

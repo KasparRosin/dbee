@@ -144,6 +144,8 @@ pub(crate) struct ExportForm {
     /// The engine said some of the files in FOLDER are there (`overwriteFiles`): the next EXPORT
     /// replaces them.
     replace: bool,
+    /// Frames drawn since it opened, up to 2: the first frames put the keyboard on FORMAT.
+    opening: u8,
 }
 
 /// What the dialog asked for this frame.
@@ -182,6 +184,7 @@ impl ExportForm {
             sql_table: String::new(),
             file: FileField::default(),
             replace: false,
+            opening: 0,
         }
     }
 
@@ -507,8 +510,6 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut ExportForm, pickers: &mut pic
     if form.file.picked(pickers) {
         form.typed_file();
     }
-    // An open list takes Enter: it never presses EXPORT.
-    let listing = egui::Popup::is_any_open(ctx);
     let short = ctx.content_rect().height() < SHORT_WINDOW;
     let there = form.file.there();
     let mut choose = false;
@@ -546,6 +547,7 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut ExportForm, pickers: &mut pic
                 };
         })
         .buttons([Button::primary("Export", "dialog-ok"), Button::outline("Cancel", "dialog-cancel")])
+        .enter_presses_main()
         .show(ctx);
     if let Some(r) = &shown.text {
         tags.tag_value_as("dialog-text", r, text.to_string(), true);
@@ -556,9 +558,7 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut ExportForm, pickers: &mut pic
         tags.tag_value_as(button.tag, &r, button.label, button.enabled);
     }
     let live = shown.buttons.first().is_some_and(|(b, _)| b.enabled);
-    // Enter from anywhere but a focused button (which Enter presses itself): FILE's own Enter, or
-    // none focused.
-    let enter = entered || (!listing && ctx.memory(|m| m.focused().is_none()) && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Enter)));
+    let enter = entered || shown.entered;
     if choose {
         let ask = form.ask();
         form.file.choose(pickers, ask, ctx);
@@ -590,6 +590,14 @@ fn format_part(ui: &mut Ui, form: &mut ExportForm, short: bool, tags: &mut Tags)
     let mut format = form.format;
     let seg = Segmented::caps(&mut format, &FORMATS).show(ui);
     tags.tag_value("dialog-format", &seg.row, form.format.id());
+    // The keyboard starts on the chosen format; asked again in the frame after the one that
+    // opened the dialog, whose click may take it away.
+    if form.opening < 2 {
+        form.opening += 1;
+        if let Some(r) = FORMATS.iter().position(|(f, _)| *f == form.format).and_then(|i| seg.segments.get(i)) {
+            r.request_focus();
+        }
+    }
     for ((f, _), r) in FORMATS.iter().zip(&seg.segments) {
         tags.tag(&format!("dialog-format-{}", f.id()), r);
     }
