@@ -23,8 +23,9 @@
 //! - `ui.showInFolder {path}` (an export's notice's OPEN FOLDER): shows the file in the desktop's
 //!   file manager, selected where the system can, else its folder → `{shown: true}`; a path that
 //!   is not whole, or whose folder is not there, is `BadParams`; an opener that does not start is
-//!   an error the notice says (`dbee couldn't open the folder: …`). An isolated run only keeps the
-//!   path, and a test's stand-in browser is handed it ([`crate::browser::FOLDER`]).
+//!   an error the notice says (`dbee couldn't open the folder: …`). An isolated run refuses a path
+//!   outside its own folders (`config`), only keeps the path it may show, and a test's stand-in
+//!   browser is handed it ([`crate::browser::FOLDER`]).
 //! - `ui.showOutput {title?, text?, command?, output?}` (a failure's DETAILS): shows a tool's
 //!   command line and output in the tool-output dialog → `{shown: true}`; neither a command nor an
 //!   output is `BadParams`.
@@ -224,6 +225,10 @@ fn show_in_folder(app: &mut DbeeApp, params: Json) -> Result<Outcome, EngineErro
     let path = std::path::PathBuf::from(params["path"].as_str().ok_or_else(|| bad("`path` is required (a whole path)"))?);
     if !path.is_absolute() || !path.parent().is_some_and(std::path::Path::is_dir) {
         return Err(bad("`path` must be a whole path in a folder that is there"));
+    }
+    // An isolated run shows only what lies in its own folders.
+    if let Some(allowed) = app.session.allowed_dirs() {
+        dbee_engine::allowed_file(allowed, &path).map_err(|e| EngineError::Db { code: "config", message: e.to_string(), data: json!({ "path": path }) })?;
     }
     app.show_in_folder(&path).map_err(|why| EngineError::Db {
         code: "opener",

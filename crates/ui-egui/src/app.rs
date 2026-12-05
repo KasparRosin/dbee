@@ -1961,6 +1961,30 @@ mod tests {
         assert_eq!(h.state().view.notices.len(), 4, "other DETAILS, another outcome");
     }
 
+    /// In an isolated run OPEN FOLDER shows only a file in the run's own folders; outside them it
+    /// is refused and nothing is shown.
+    #[test]
+    fn show_in_folder_stays_inside_an_isolated_runs_folders() {
+        let home = temp_home(None, None);
+        let inside = home.home.join("files");
+        std::fs::create_dir_all(&inside).unwrap();
+        std::fs::write(inside.join("orders.csv"), "id\n").unwrap();
+        let session = Session::new(SessionOptions {
+            config_dir: Some(home.home.join("config")),
+            allowed_dirs: Some(vec![inside.clone()]),
+            ..SessionOptions::default()
+        })
+        .unwrap();
+        let mut app = DbeeApp::new(session, None);
+        assert!(app.run("ui.showInFolder", json!({ "path": inside.join("orders.csv") })).is_ok(), "inside: shown");
+        let outside = home.home.join("config");
+        std::fs::create_dir_all(&outside).unwrap();
+        let r = app.run("ui.showInFolder", json!({ "path": outside.join("x.csv") }));
+        assert!(r.is_err(), "outside the run's folders: refused, {r:?}");
+        assert!(app.run("ui.showInFolder", json!({ "path": outside })).is_err(), "a folder outside: refused");
+        assert_eq!(app.opened_folder(), Some(inside.join("orders.csv").as_path()), "nothing outside was shown");
+    }
+
     /// The same export twice: its second notice shows as the newest, its time afresh, once.
     #[test]
     fn the_same_outcome_again_shows_afresh_as_the_newest() {
