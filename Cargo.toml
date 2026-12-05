@@ -24,6 +24,7 @@ dbee-mysql = { path = "crates/mysql" }
 dbee-sqlite = { path = "crates/sqlite" }
 dbee-drivers = { path = "crates/drivers" }
 dbee-dump = { path = "crates/dump" }
+dbee-transfer = { path = "crates/transfer" }
 dbee-engine = { path = "crates/engine" }
 dbee-ui-egui = { path = "crates/ui-egui" }
 dbee-mcp = { path = "crates/mcp" }

@@ -49,7 +49,6 @@ pub(crate) enum SideError {
 
 impl SideError {
     /// As a transfer reports it.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the first transfers (M4.6, M4.27) report it"))]
     pub(crate) fn into_db_error(self) -> DbError {
         match self {
             SideError::Stopped => DbError::Cancelled,
@@ -120,7 +119,6 @@ fn name(purpose: Purpose) -> &'static str {
 /// Opens a connection of its own for `purpose` beside open connection `id`, for a transfer's
 /// job: checked now (a closed browse connection or tunnel marks the connection lost and answers
 /// `connectionLost`), connected when the returned future runs.
-#[cfg_attr(not(test), expect(dead_code, reason = "the first transfers (M4.6, M4.27) open theirs here"))]
 pub(crate) fn open_side_connection(
     s: &mut Session,
     id: ConnectionId,

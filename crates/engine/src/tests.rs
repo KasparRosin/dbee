@@ -1011,11 +1011,28 @@ fn dialog_param_pushes_a_dialog_request() {
     };
     let (name, data) = opened(&mut s, "table.export", json!({ "schema": "shop", "table": "orders", "dialog": true }));
     assert_eq!(name, "export");
-    assert_eq!(
-        (&data["schema"], &data["table"], &data["staged"], &data["filtered"]),
-        (&json!("shop"), &json!("orders"), &json!(false), &json!(false))
-    );
+    assert_eq!((&data["schema"], &data["table"], &data["staged"], &data["filtered"]), (&json!("shop"), &json!("orders"), &json!(0), &json!(false)));
     assert_eq!(data["options"], json!({ "format": "csv", "header": true, "delimiter": "," }));
+    // `shop.orders-YYYY-MM-DD-HHMM.csv`.
+    let suggested = data["suggested"].as_str().unwrap();
+    let stamp = suggested.strip_prefix("shop.orders-").and_then(|n| n.strip_suffix(".csv")).unwrap_or_else(|| panic!("{suggested}"));
+    assert!(
+        stamp.len() == 15 && stamp.bytes().enumerate().all(|(i, b)| if [4, 7, 10].contains(&i) { b == b'-' } else { b.is_ascii_digit() }),
+        "{suggested}"
+    );
+    // From a table tab: how many changes it has staged, which the export leaves out.
+    let tab = s.state.take_tab_id();
+    let connection = s.state.connection(crate::Which::Active).unwrap().id;
+    let mut t = TableTab::new(tab, connection, TableRef { schema: "shop".into(), name: "orders".into() }, vec![], PageView::default());
+    for _ in 0..3 {
+        Arc::make_mut(&mut t.edits).add_row(&dbee_core::ResultSet::default());
+    }
+    s.state.tabs.push(Tab::Table(t));
+    s.state.active = Some(tab);
+    let (_, data) = opened(&mut s, "table.export", json!({ "dialog": true }));
+    assert_eq!(data["staged"], json!(3));
+    s.state.tabs.retain(|t| t.id() != tab);
+    s.state.active = Some(q);
     let (name, data) = opened(&mut s, "schema.exportTables", json!({ "schema": "shop", "dialog": true }));
     assert_eq!(name, "exportTables");
     assert_eq!(data["tables"], json!([{ "name": "orders", "kind": "table", "estimatedRows": 5 }]));
