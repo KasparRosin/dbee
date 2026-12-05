@@ -5,6 +5,8 @@
 //! The servers come from `cargo xtask testdb up`, which writes `<repo>/target/testdb/env.json`
 //! (`xtask/src/testdb.rs`). A test that needs them starts with [`require_testdb!`]: without the
 //! servers it prints `SKIPPED: …` and returns, and with `DBEE_REQUIRE_ORACLES=1` it fails instead.
+//! A test that runs a database tool (`pg_dump`, `mysqldump`, …) asks for it with [`require_tool!`],
+//! under the same rule.
 //! The SQLite seed needs no server: [`sqlite_seeded`] builds it from `xtask/testdb/seed-sqlite.sql`.
 //! The repository is found from this crate's manifest directory, never from the current directory.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
@@ -385,6 +387,49 @@ macro_rules! require_testdb {
                     ::core::panic!("DBEE_REQUIRE_ORACLES=1 and {}", $crate::not_up());
                 }
                 $crate::skipped(&::std::format!("{}: {}", ::core::module_path!(), $crate::not_up()));
+                return;
+            }
+        }
+    };
+}
+
+/// What a test skipped for a missing tool says after `<tool> is not installed`.
+pub const NO_TOOL: &str = "install the database tools docs/testing.md §3 lists";
+
+/// `<what> is not installed (…)`: why a test asking for a database tool ([`require_tool!`]) did
+/// not run.
+pub fn no_tool(what: impl std::fmt::Display) -> String {
+    format!("{what} is not installed ({NO_TOOL})")
+}
+
+/// The first `name` in `PATH`'s absolute folders that is a file, any version: for tests that run a
+/// tool by name only (`psql` as a libpq client, `sqlite3` as an oracle). A tool of a family and
+/// version is found by `dbee_dump::tools`, as dbee finds it.
+pub fn on_path(name: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path).filter(|d| d.is_absolute()).map(|d| d.join(name)).find(|f| f.is_file())
+}
+
+/// `let tool = require_tool!(lookup, what);` gives the `T` of `lookup: Option<T>`, or returns from
+/// the test with `SKIPPED: <module>: <what> is not installed (…)` on stderr. With
+/// `DBEE_REQUIRE_ORACLES=1` it panics instead, as [`require_testdb!`] does: the full check and CI
+/// install every tool, so a missing one never makes a green run that tested nothing. `what` names
+/// the tool as the developer would install it (`"pg_dump 14"`, `"mysqldump 26.10"`).
+///
+/// The lookup is the caller's, as this crate sits below every other: a tool of a family and
+/// version through `dbee_dump::tools` (`search` and `choose`, the rules dbee itself applies), a
+/// tool by name through [`on_path`]. Only the expanding test code panics.
+#[macro_export]
+macro_rules! require_tool {
+    ($lookup:expr, $what:expr $(,)?) => {
+        match $lookup {
+            ::core::option::Option::Some(tool) => tool,
+            ::core::option::Option::None => {
+                let why = $crate::no_tool($what);
+                if $crate::oracles_required() {
+                    ::core::panic!("DBEE_REQUIRE_ORACLES=1 and {why}");
+                }
+                $crate::skipped(&::std::format!("{}: {why}", ::core::module_path!()));
                 return;
             }
         }
@@ -1164,5 +1209,69 @@ mod tests {
         assert!(bare.ssh_dir().is_dir());
         assert!(!bare.ssh_dir().join("id_ed25519").exists() && !bare.ssh_dir().join("known_hosts").exists());
         assert_ne!(bare.home, src.home);
+    }
+
+    // ---- require_tool! -----------------------------------------------------------------------
+
+    /// What [`require_tool_child`] prints when the macro let it go on.
+    const WENT_ON: &str = "require_tool! went on";
+
+    /// Asks for a tool that is never there. Run only as a child process by the `require_tool_…`
+    /// tests, each with its own `DBEE_REQUIRE_ORACLES`: the variable is the process's, and changing
+    /// it inside a test would race the tests beside it.
+    #[test]
+    #[ignore = "a child process of the require_tool_… tests"]
+    fn require_tool_child() {
+        let _tool: PathBuf = require_tool!(None::<PathBuf>, "pg_dump 99");
+        println!("{WENT_ON}");
+    }
+
+    /// Runs [`require_tool_child`] in a child process of this test binary, with
+    /// `DBEE_REQUIRE_ORACLES=1` when `required`, else without it: its exit status, stdout and stderr.
+    fn run_child(required: bool) -> (bool, String, String) {
+        let mut c = Command::new(std::env::current_exe().unwrap());
+        c.args(["--ignored", "--exact", "tests::require_tool_child", "--nocapture", "--test-threads=1"]);
+        if required {
+            c.env("DBEE_REQUIRE_ORACLES", "1");
+        } else {
+            c.env_remove("DBEE_REQUIRE_ORACLES");
+        }
+        let out = c.stdin(Stdio::null()).output().unwrap();
+        (out.status.success(), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
+    }
+
+    #[test]
+    fn require_tool_gives_the_tool_it_found() {
+        let mut got = None;
+        let mut ask = || got = Some(require_tool!(Some(18), "pg_dump 18"));
+        ask();
+        assert_eq!(got, Some(18));
+    }
+
+    #[test]
+    fn require_tool_skips_without_the_tool() {
+        let (ok, stdout, stderr) = run_child(false);
+        assert!(ok, "the child failed:\n{stdout}\n{stderr}");
+        assert!(stdout.contains("1 passed"), "the child did not run:\n{stdout}");
+        assert!(!stdout.contains(WENT_ON), "the test went on without the tool:\n{stdout}");
+        let line = format!("SKIPPED: dbee_testkit::tests: {}", no_tool("pg_dump 99"));
+        assert!(stderr.lines().any(|l| l == line), "no line {line:?} in:\n{stderr}");
+        assert!(line.contains("pg_dump 99 is not installed") && line.contains("docs/testing.md"), "{line}");
+    }
+
+    #[test]
+    fn require_tool_panics_under_require_oracles() {
+        let (ok, stdout, stderr) = run_child(true);
+        assert!(!ok, "the child passed:\n{stdout}\n{stderr}");
+        assert!(!stdout.contains(WENT_ON), "the test went on without the tool:\n{stdout}");
+        let message = format!("DBEE_REQUIRE_ORACLES=1 and {}", no_tool("pg_dump 99"));
+        assert!(stderr.contains(&message), "no {message:?} in:\n{stderr}");
+        assert!(!stderr.contains("SKIPPED"), "{stderr}");
+    }
+
+    #[test]
+    fn on_path_finds_only_files_in_absolute_path_folders() {
+        assert!(on_path("sh").is_some_and(|p| p.is_absolute() && p.ends_with("sh")));
+        assert_eq!(on_path("dbee-no-such-tool"), None);
     }
 }
