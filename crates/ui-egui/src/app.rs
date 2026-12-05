@@ -288,6 +288,9 @@ pub(crate) struct View {
     pub dialog: Option<Dialog>,
     /// Notices, oldest first; the newest [`MAX_TOASTS`] show ([`DbeeApp::post`]).
     pub notices: VecDeque<Notice>,
+    /// How many notices that stay until closed went unread past [`MAX_KEPT`], since the last time
+    /// none waited.
+    pub notices_dropped: usize,
     /// The window's file picker and the answer it gave this frame ([`crate::picker`]).
     pub pick: crate::picker::Pickers,
     /// The connection screen's form, lists and jobs.
@@ -330,6 +333,7 @@ impl View {
             export_from_tree: false,
             sent_database: None,
             notices: VecDeque::new(),
+            notices_dropped: 0,
             pick: crate::picker::Pickers::default(),
             conn: ConnScreen::new(has_store),
             quiet: crate::quiet::Quiet::default(),
@@ -340,8 +344,12 @@ impl View {
 }
 
 /// Most notices kept: past it the oldest timed one is dropped; one that stays until closed is
-/// never dropped.
+/// not, up to [`MAX_KEPT`].
 const MAX_NOTICES: usize = 8;
+
+/// Most notices kept at all: past it the oldest one that stays until closed goes too, and the line
+/// over the toasts counts it ([`View::notices_dropped`]), so none goes unsaid.
+const MAX_KEPT: usize = 32;
 
 /// A notice: what it says (its names marked), whether it reports a result or a failure, its
 /// action, and how long it stays: [`NOTICE_SECS`], [`NOTICE_ACTION_SECS`] with an action, or
@@ -743,6 +751,18 @@ impl DbeeApp {
             at += 1;
             at > hidden || n.secs().is_none()
         });
+        // Past the most kept, the oldest goes and is counted: the line above the toasts says so.
+        while self.view.notices.len() > MAX_KEPT {
+            self.view.notices.pop_front();
+            self.view.notices_dropped = self.view.notices_dropped.saturating_add(1);
+        }
+    }
+
+    /// Shows `notice`, a finished job's outcome: one with the same text waiting or showing goes,
+    /// and this one shows as the newest, its time from now.
+    pub(crate) fn post_afresh(&mut self, notice: Notice) {
+        self.view.notices.retain(|n| n.text != notice.text);
+        self.post(notice);
     }
 
     /// [`DbeeApp::notice`], except that the same text waiting or showing already starts its time
@@ -982,7 +1002,7 @@ impl DbeeApp {
                 {
                     notice = notice.action("Open", "connection.openDatabase", json!({ "database": made }));
                 }
-                self.post(notice);
+                self.post_afresh(notice);
             }
             return;
         }
@@ -1250,6 +1270,9 @@ impl DbeeApp {
         };
         let mut soonest = f64::INFINITY;
         let waiting = self.view.notices.len().saturating_sub(MAX_TOASTS);
+        if waiting == 0 {
+            self.view.notices_dropped = 0;
+        }
         for notice in self.view.notices.iter_mut().skip(waiting) {
             if let Some(secs) = notice.secs() {
                 soonest = soonest.min(*notice.until.get_or_insert(now + secs));
@@ -1289,6 +1312,10 @@ impl DbeeApp {
                 _ => None,
             };
         }
+        if waiting > 0 {
+            let top = shown.toasts.iter().map(|r| r.rect.top()).fold(f32::INFINITY, f32::min);
+            self.waiting_line(&ctx, waiting, top);
+        }
         match shown.act {
             Some((i, Act::Close)) => {
                 self.view.notices.remove(waiting + i);
@@ -1315,6 +1342,37 @@ impl DbeeApp {
             let left = Duration::try_from_secs_f64((soonest - now).clamp(0.05, NOTICE_ACTION_SECS)).unwrap_or(Duration::from_millis(50));
             ctx.request_repaint_after(left);
         }
+    }
+}
+
+impl DbeeApp {
+    /// Over the toasts, right-aligned with them (`top` the highest toast's top): how many notices
+    /// wait behind the shown ones, and how many older ones went past [`MAX_KEPT`]: `2 more
+    /// waiting`, `29 more waiting, 3 older dropped`. Tagged `notices-waiting` with its words.
+    fn waiting_line(&mut self, ctx: &egui::Context, waiting: usize, top: f32) {
+        use crate::theme::size::{RADIUS_FLOAT, TOAST_MARGIN, TOAST_STACK_GAP, TOOLTIP_PAD_X, TOOLTIP_PAD_Y};
+        let t = theme::tokens(ctx);
+        let said = match self.view.notices_dropped {
+            0 => format!("{} more waiting", crate::tree::thousands(waiting as u64)),
+            n => format!("{} more waiting, {} older dropped", crate::tree::thousands(waiting as u64), crate::tree::thousands(n as u64)),
+        };
+        let at = egui::pos2(ctx.content_rect().right() - TOAST_MARGIN, top - TOAST_STACK_GAP);
+        let shown = egui::Area::new(egui::Id::new("dbee-toasts-waiting"))
+            .order(egui::Order::Foreground)
+            .pivot(egui::Align2::RIGHT_BOTTOM)
+            .fixed_pos(at)
+            .movable(false)
+            .fade_in(false)
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(t.raised)
+                    .stroke(egui::Stroke::new(1.0, t.raised_line))
+                    .corner_radius(egui::CornerRadius::same(RADIUS_FLOAT))
+                    .inner_margin(egui::Margin::symmetric(TOOLTIP_PAD_X, TOOLTIP_PAD_Y))
+                    .show(ui, |ui| ui.add(egui::Label::new(crate::theme::Text::Small.rich(said.as_str()).color(t.text_muted)).extend()))
+                    .response
+            });
+        self.tags.tag_value("notices-waiting", &shown.inner, said);
     }
 }
 
@@ -1812,6 +1870,52 @@ mod tests {
         let texts: Vec<String> = h.state().view.notices.iter().map(|n| n.text.to_string()).collect();
         assert_eq!(texts.len(), MAX_NOTICES + 2, "none dropped: {texts:?}");
         assert_eq!(texts.first().map(String::as_str), Some("failed 0"), "the oldest failure kept");
+    }
+
+    /// The same export twice: its second notice shows as the newest, its time afresh, once.
+    #[test]
+    fn the_same_outcome_again_shows_afresh_as_the_newest() {
+        let (mut h, _tx, _home) = window();
+        h.state_mut().post_afresh(with_action("Exported 3 rows to orders.csv."));
+        h.state_mut().notice(Kind::Success, "Copied 2 rows");
+        until_shown(&mut h);
+        assert!(h.state().view.notices.iter().all(|n| n.until.is_some()), "both clocks run");
+        h.state_mut().post_afresh(with_action("Exported 3 rows to orders.csv."));
+        let texts: Vec<String> = h.state().view.notices.iter().map(|n| n.text.to_string()).collect();
+        assert_eq!(texts, ["Copied 2 rows", "Exported 3 rows to orders.csv."], "the second shows, newest, once");
+        assert_eq!(h.state().view.notices.back().and_then(|n| n.until), None, "its time starts when it shows");
+    }
+
+    /// Notices that stay until closed fill the three toasts: a line above them says how many
+    /// more wait, and goes when none does.
+    #[test]
+    fn a_line_says_how_many_notices_wait() {
+        let (mut h, _tx, _home) = window();
+        for i in 0..5 {
+            h.state_mut().post(Notice::new(Kind::Error, format!("failed {i}")).stays());
+        }
+        until_shown(&mut h);
+        assert_eq!(h.state().tags.value("notices-waiting"), Some(&json!("2 more waiting")));
+        h.state_mut().view.notices.pop_back();
+        frame(&mut h);
+        assert_eq!(h.state().tags.value("notices-waiting"), Some(&json!("1 more waiting")));
+        h.state_mut().view.notices.pop_back();
+        frame(&mut h);
+        assert_eq!(h.state().tags.value("notices-waiting"), None, "none waits");
+    }
+
+    /// Past the most kept, the oldest notice that stays goes, and the waiting line counts it:
+    /// none goes unsaid.
+    #[test]
+    fn past_the_most_kept_a_dropped_notice_is_counted() {
+        let (mut h, _tx, _home) = window();
+        for i in 0..35 {
+            h.state_mut().post(Notice::new(Kind::Error, format!("failed {i}")).stays());
+        }
+        assert_eq!(h.state().view.notices.len(), 32, "kept");
+        assert_eq!(h.state().view.notices.front().map(|n| n.text.to_string()).as_deref(), Some("failed 3"));
+        until_shown(&mut h);
+        assert_eq!(h.state().tags.value("notices-waiting"), Some(&json!("29 more waiting, 3 older dropped")));
     }
 
     #[test]
