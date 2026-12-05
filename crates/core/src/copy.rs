@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::cell::{Column, TypeClass};
+use crate::formats::{Sink, csv};
 use crate::json;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -259,6 +260,18 @@ impl Out {
     }
 }
 
+impl Sink for Out {
+    type Error = Over;
+
+    fn push_str(&mut self, s: &str) -> Result<(), Over> {
+        Out::push_str(self, s)
+    }
+
+    fn push_byte(&mut self, b: u8) -> Result<(), Over> {
+        Out::push_byte(self, b)
+    }
+}
+
 type Field = fn(&mut Out, &str) -> Result<(), Over>;
 
 fn delimited<C: Cells + ?Sized>(out: &mut Out, columns: &[Column], cells: &C, header: bool, field: Field, sep: u8) -> Result<(), Over> {
@@ -302,23 +315,13 @@ fn has_any(s: &str, chars: &[char]) -> bool {
 }
 
 fn push_tsv(out: &mut Out, s: &str) -> Result<(), Over> {
-    if s.starts_with('"') || has_any(s, &['\t', '\n', '\r']) { push_quoted(out, s) } else { out.push_str(s) }
+    if s.starts_with('"') || has_any(s, &['\t', '\n', '\r']) { csv::quoted(out, s) } else { out.push_str(s) }
 }
 
+/// A field with CSV's quoting ([`csv::needs_quotes`]). An empty string is still bare here, as NULL
+/// is: the clipboard takes the export's rule for it later (arch §1.2).
 fn push_csv(out: &mut Out, s: &str) -> Result<(), Over> {
-    if has_any(s, &[',', '"', '\n', '\r']) { push_quoted(out, s) } else { out.push_str(s) }
-}
-
-/// `s` in double quotes, each `"` in it doubled.
-fn push_quoted(out: &mut Out, s: &str) -> Result<(), Over> {
-    out.push_byte(b'"')?;
-    for (i, part) in s.split('"').enumerate() {
-        if i > 0 {
-            out.push_str("\"\"")?;
-        }
-        out.push_str(part)?;
-    }
-    out.push_byte(b'"')
+    if csv::needs_quotes(s, b',') { csv::quoted(out, s) } else { out.push_str(s) }
 }
 
 fn json<C: Cells + ?Sized>(out: &mut Out, columns: &[Column], cells: &C) -> Result<(), Over> {

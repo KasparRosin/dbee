@@ -1169,6 +1169,7 @@ dependencies = [
  "dbee-sql",
  "dbee-ssh",
  "dbee-testkit",
+ "dbee-transfer",
  "dbee-update",
  "futures-util",
  "log",
@@ -1262,6 +1263,15 @@ version = "0.3.4"
 dependencies = [
  "rusqlite",
  "serde_json",
+]
+
+[[package]]
+name = "dbee-transfer"
+version = "0.3.4"
+dependencies = [
+ "dbee-core",
+ "dbee-driver",
+ "tokio",
 ]
 
 [[package]]

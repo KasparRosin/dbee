@@ -5,19 +5,32 @@
 //! Each runs on a connection of its own, one transfer per connection at a time
 //! ([`crate::transfers`]); a read-only connection may export. `dialog: true` (menu-style
 //! invocation) checks the target, pushes `UiRequest::Dialog` with what the dialog shows and does
-//! nothing else. The skeleton (M4.1) parses every param and answers the rest
-//! [`super::COMES_LATER`]; the export itself comes with M4.6, M4.9 and M4.10.
+//! nothing else.
+//!
+//! `table.export` to CSV runs on MySQL and MariaDB (M4.6): `SELECT *` of the table streamed on a
+//! side connection (`Purpose::Transfer`, through the session's tunnel) into a `PartFile` beside
+//! the file, which takes the file's place only when every row is written. Another format, an
+//! engine that does not stream yet, a table tab with a filter, `schema.exportTables` and
+//! `query.export` answer [`super::COMES_LATER`] (M4.7–M4.10).
 
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
-use dbee_config::settings::{ExportOptions, Folder, load_export_options, load_folder};
+use dbee_config::DbKind;
+use dbee_config::settings::{ExportOptions, Folder, load_export_options, load_folder, save_export_options, save_folder};
 use dbee_core::TableRef;
+use dbee_core::formats::csv::{CsvOptions, Delimiter};
+use dbee_driver::transfer::{Progress, RowsOut};
+use dbee_driver::{DbError, PartError, PartFile, Purpose};
+use dbee_transfer::export::{Ended, Format, write_rows};
 use serde_json::json;
 
 use super::query::NO_RESULT;
 use super::table::NO_TABLE_TAB;
 use super::{CommandSpec, NO_QUERY_TAB, bad, comes_later, connected, dialog_param, disabled, needed_connection, needed_path, needs_db, p};
-use crate::{EngineError, Json, Outcome, Session, Tab, TabId, UiRequest, Which};
+use crate::jobs::{Stop, stoppable};
+use crate::transfers::{Started, TransferFrom, TransferKind, cancelled, db_failed, file_failed};
+use crate::{EngineError, Json, Need, Outcome, Session, Tab, TabId, UiRequest, Which};
 
 pub(crate) const SPECS: &[CommandSpec] = &[
     CommandSpec {
@@ -135,8 +148,8 @@ fn table_export(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> 
             "table": table.name,
             "filtered": tab.is_some_and(|t| t.applied != dbee_sql::filter::Condition::None),
             "total": total,
-            "staged": tab.is_some_and(|t| t.has_staged_edits()),
-            "suggested": Json::Null,
+            "staged": tab.map_or(0, |t| t.edits.count()),
+            "suggested": suggested_name(&table, s.state.connection(Which::Id(id)).map(|c| c.config.kind), &load_export_options(s.config_dir.as_deref()).format),
             "folder": load_folder(s.config_dir.as_deref(), Folder::Export),
             "options": options_json(s),
         });
@@ -144,8 +157,158 @@ fn table_export(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> 
     }
     file_params(params)?;
     p::opt_str(params, "sqlTable")?;
-    needed_path(s, params, "path")?;
-    Err(comes_later())
+    let path = needed_path(s, params, "path")?;
+    let format = p::opt_str(params, "format")?.unwrap_or("csv");
+    let kind = s.state.connection(Which::Id(id)).map(|c| c.config.kind);
+    // Streaming on the other engines comes with M4.7, the other formats with M4.8 and M4.9.
+    if format != "csv" || !matches!(kind, Some(DbKind::MySql | DbKind::MariaDb)) {
+        return Err(comes_later());
+    }
+    if let Some(why) = crate::transfers::busy_reason(s, id) {
+        return Err(disabled(why));
+    }
+    let catalog = super::table::catalog(s, Which::Id(id))?;
+    super::table::lookup(&catalog, &table)?;
+    let total = match tab.and_then(|t| s.state.tab(t)) {
+        // A tab's filters and sort (M4.9): until then only a tab that shows every row exports.
+        Some(Tab::Table(t)) if t.applied != dbee_sql::filter::Condition::None => return Err(comes_later()),
+        Some(Tab::Table(t)) => match t.total {
+            crate::Total::Exact(n) => Some(n),
+            _ => None,
+        },
+        _ => None,
+    };
+    let header = p::bool_or(params, "header", true)?;
+    let delimiter = p::opt_str(params, "delimiter")?.unwrap_or(",");
+    let options = CsvOptions { delimiter: Delimiter::from_text(delimiter).unwrap_or_default(), header };
+    let part = part_file(s, &path, p::bool_or(params, "force", false)?)?;
+    let stop = Arc::new(Stop::default());
+    let progress = Arc::new(Progress::new(total, None, None));
+    let open = crate::transfers::side::open_side_connection(s, id, Purpose::Transfer, Arc::clone(&stop))?;
+    let work = export_csv(open, table.clone(), part, Format::Csv(options), Arc::clone(&stop), Arc::clone(&progress));
+    let from = match tab {
+        Some(t) => TransferFrom::Tab(t),
+        None => TransferFrom::Table(table),
+    };
+    let kept = ExportOptions { format: format.to_owned(), header, delimiter: delimiter.to_owned() };
+    let folder = path.parent().map(Path::to_path_buf);
+    let then = move |s: &mut Session| {
+        let dir = s.config_dir.clone();
+        if let Err(e) = save_export_options(dir.as_deref(), &kept) {
+            log::warn!("the export options were not kept: {e}");
+        }
+        if let Some(folder) = folder
+            && let Err(e) = save_folder(dir.as_deref(), Folder::Export, &folder)
+        {
+            log::warn!("the export folder was not kept: {e}");
+        }
+    };
+    let started = Started { kind: TransferKind::Export, connection: id, from, file: Some(path), stop, progress };
+    Ok(Outcome::Started(crate::transfers::start(s, "table.export", started, work, then)))
+}
+
+/// The file name the export dialog suggests (flows §2.4): `<schema>.<table>-YYYY-MM-DD-HHMM.<ext>`,
+/// SQLite's `main.` left out, each name encoded as [`table_file`] does, so it is one file name.
+fn suggested_name(table: &TableRef, kind: Option<DbKind>, ext: &str) -> String {
+    let name = file_name_part(&table.name);
+    let at = stamp();
+    match kind {
+        Some(DbKind::Sqlite) if table.schema == "main" => format!("{name}-{at}.{ext}"),
+        _ => format!("{}.{name}-{at}.{ext}", file_name_part(&table.schema)),
+    }
+}
+
+/// `2026-12-05-1430`: now, in UTC (dbee reads no time zone yet).
+pub(crate) fn stamp() -> String {
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let days = i64::try_from(secs / 86_400).unwrap_or(0);
+    let minutes = secs % 86_400 / 60;
+    // Howard Hinnant's days-to-civil.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02}-{:02}{:02}", minutes / 60, minutes % 60)
+}
+
+/// The part file an export writes `path` through. A file there is replaced only with `force`
+/// (else `needsConfirm` `overwriteFile`); a folder there, or one that cannot be written, is a
+/// `file` error; outside an isolated run's folders, `config`.
+fn part_file(s: &Session, path: &Path, force: bool) -> Result<PartFile, EngineError> {
+    PartFile::create(path, force, s.allowed_dirs.as_deref()).map_err(|e| match e {
+        PartError::Exists(at) => overwrite_question(&at),
+        PartError::NotAllowed(message) => EngineError::Db { code: "config", message, data: json!({ "path": path }) },
+        PartError::NotAFile(at) => file_failed(&at, "it is a folder or another thing that is not a file"),
+        PartError::Io { path, os } => file_failed(&path, os),
+    })
+}
+
+/// `needsConfirm` `overwriteFile`: a file is at `path`.
+fn overwrite_question(path: &Path) -> EngineError {
+    EngineError::Needs { need: Need::Confirm { what: "overwriteFile".into() }, message: format!("{} is there already. Replace it?", path.display()) }
+}
+
+/// The export's job: opens the side connection, streams `SELECT *` of `table` into `part` in
+/// `format` on a blocking thread, and moves the file into place when every row is written.
+///
+/// A stop sends the statement its cancel (`stoppable`, again until it ends), and the writer stops
+/// reading and drops its end of the stream, so a driver waiting to send ends too. The side
+/// connection is dropped at the end, which ends whatever it still had on the server (the
+/// transaction its `autocommit = 0` opened with the `SELECT`). Anything but a whole stream leaves
+/// no file: the part file is deleted as it is dropped.
+async fn export_csv(
+    open: impl Future<Output = Result<Arc<dyn dbee_driver::Connection>, crate::transfers::side::SideError>> + Send,
+    table: TableRef,
+    part: PartFile,
+    format: Format,
+    stop: Arc<Stop>,
+    progress: Arc<Progress>,
+) -> Result<Json, EngineError> {
+    let conn = open.await.map_err(|e| db_failed(&e.into_db_error()))?;
+    let sql = match conn.dialect().table(&table) {
+        Ok(name) => format!("SELECT * FROM {name}"),
+        Err(e) => return Err(bad(e.to_string())),
+    };
+    let dest = part.destination().to_owned();
+    let (out, mut rx) = RowsOut::channel();
+    let writer_stop = Arc::clone(&stop);
+    let writer = tokio::task::spawn_blocking(move || {
+        let mut part = part;
+        let ended = write_rows(&mut rx, &mut part, format, &progress, &|| writer_stop.is_set());
+        // The stream ends when its reader goes: on a stop, or a file that failed.
+        drop(rx);
+        (part, ended)
+    });
+    let streamed = stoppable(conn.canceller(), conn.stream(&sql, out), &stop).await;
+    let written = writer.await;
+    drop(conn);
+    let (part, ended) = written.map_err(|e| EngineError::Internal { id: "table.export".into(), msg: e.to_string() })?;
+    if stop.is_set() {
+        return Err(cancelled());
+    }
+    let written = match (ended, streamed) {
+        (Err(e), _) => return Err(file_failed(&dest, e.to_string())),
+        (Ok(_), Err(e)) => return Err(db_failed(&e)),
+        (Ok(Ended::Stopped), Ok(_)) => return Err(cancelled()),
+        (Ok(Ended::StreamEnded(w)), Ok(end)) if end.rows == w.rows => w,
+        (Ok(Ended::StreamEnded(w)), Ok(end)) => {
+            return Err(db_failed(&DbError::Other(format!("the server sent {} rows, but {} were written", end.rows, w.rows))));
+        }
+    };
+    let path = tokio::task::spawn_blocking(move || part.finish())
+        .await
+        .map_err(|e| EngineError::Internal { id: "table.export".into(), msg: e.to_string() })?
+        .map_err(|e| match e {
+            PartError::Exists(at) => overwrite_question(&at),
+            PartError::Io { path, os } => file_failed(&path, os),
+            other => file_failed(&dest, other.to_string()),
+        })?;
+    Ok(json!({ "path": path, "rows": written.rows, "bytes": written.bytes, "scope": "all" }))
 }
 
 fn export_tables(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {

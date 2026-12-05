@@ -1,0 +1,415 @@
+//! `table.export` (M4.6): a table's rows streamed to a CSV file on a connection of the export's
+//! own, through the session's tunnel, with progress and cancel; a cancelled or failed export
+//! leaves no file. On `mysql80`, the first engine that streams.
+//!
+//! An export that must stay running reads a view whose last row waits for a lock the test holds
+//! (`held_view`): its first 5,000 rows arrive and are written, then it waits until the lock goes
+//! or the export is cancelled. No timer decides anything.
+
+mod common;
+
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use common::{Scratch, T, TestSession, config_for, open, q, run, save, scratch_table, session_in, until_sql, via_ssh_to};
+use dbee_config::SshAuth;
+use dbee_engine::{EngineError, JobId, Json, Outcome, Session};
+use dbee_testkit::{TestTarget, unique};
+use serde_json::json;
+
+/// `mysql80` as a target.
+fn mysql80() -> TestTarget {
+    dbee_testkit::target(common::db().server("mysql80").unwrap())
+}
+
+/// A folder of the test's own under `target/`, removed when dropped.
+struct Folder(PathBuf);
+
+impl Folder {
+    fn new() -> Folder {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-export").join(unique("export"));
+        std::fs::create_dir_all(&dir).unwrap();
+        Folder(dir)
+    }
+
+    /// The names in it.
+    fn names(&self) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(&self.0).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        names
+    }
+}
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn started(r: Result<Outcome, EngineError>) -> JobId {
+    match r {
+        Ok(Outcome::Started(job)) => job,
+        other => panic!("no job started: {other:?}"),
+    }
+}
+
+/// The running transfer as `document.inspect` lists it, once `until` holds for it.
+fn transfer_until(s: &mut Session, what: &str, until: impl Fn(&Json) -> bool) -> Json {
+    let deadline = Instant::now() + T;
+    loop {
+        s.pump();
+        let t = s.inspect()["transfers"][0].clone();
+        if !t.is_null() && until(&t) {
+            return t;
+        }
+        assert!(Instant::now() < deadline, "{what}: never seen; last {t}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn keys(v: &Json) -> Vec<&str> {
+    let mut k: Vec<&str> = v.as_object().unwrap_or_else(|| panic!("not an object: {v}")).keys().map(String::as_str).collect();
+    k.sort_unstable();
+    k
+}
+
+/// A session connected to `t` directly.
+fn connected(t: &TestTarget) -> TestSession {
+    common::connected_to(t)
+}
+
+/// `scratch.<view>`: rows 1 to 5,500 of `shop.big_rows`, padded to about 120 bytes each, then row
+/// 5,501, which waits for lock `key` when the server reaches it (the lock's name is made from the
+/// row, else the server takes the wait for a constant and waits before any row). A view on one table is merged
+/// into the statement, so its rows go out as the server reads them; the server holds back at most
+/// its 16 KiB send buffer, under 150 of these rows, so while it waits the driver has sent 5 full
+/// batches of 1,000 ([`HELD_ROWS`]). Made before the session connects, so its catalog has it.
+fn held_view(t: &TestTarget) -> (Scratch<'_>, String, String) {
+    let (view, key) = (unique("export_v"), unique("export_lock"));
+    let guard = Scratch(t, vec![format!("VIEW IF EXISTS scratch.{view}")]);
+    q(
+        t,
+        &format!(
+            "CREATE ALGORITHM = MERGE VIEW scratch.{view} AS SELECT id, payload, REPEAT('.', 100) AS pad FROM shop.big_rows \
+             WHERE id <= {ALL_ROWS} AND (id < {ALL_ROWS} OR GET_LOCK(CONCAT('{key}', LEFT(id, 0)), 60) + RELEASE_LOCK(CONCAT('{key}', LEFT(id, 0))) >= 0)"
+        ),
+    );
+    (guard, view, key)
+}
+
+/// The rows a held export has written while it waits.
+const HELD_ROWS: u64 = 5_000;
+/// The rows of the held view.
+const ALL_ROWS: u64 = 5_501;
+
+/// Waits until the held export has written its first [`HELD_ROWS`] rows and waits for the lock.
+fn until_held(s: &mut Session) -> Json {
+    transfer_until(s, "5,000 rows written", |t| t["rows"] == HELD_ROWS)
+}
+
+/// The part files in `folder`.
+fn part_files(folder: &Folder) -> Vec<String> {
+    folder.names().into_iter().filter(|n| n.ends_with(".dbee-part")).collect()
+}
+
+/// The exported table's statement no longer runs on the server.
+fn until_statement_gone(t: &TestTarget, view: &str) {
+    until_sql(t, &t.running_with_sql(view), "0", "the export's statement to end");
+}
+
+#[test]
+fn table_export_csv_on_mysql80_through_the_sshd() {
+    let db = dbee_testkit::require_testdb!();
+    let t = mysql80();
+    let table = unique("export_ssh");
+    let _scratch = scratch_table(&t, &table, "CREATE TABLE {t} (id INT PRIMARY KEY, name VARCHAR(50) NULL, note TEXT NULL, raw VARBINARY(8) NULL)");
+    q(&t, &format!("INSERT INTO scratch.{table} VALUES (1, 'Ann', NULL, NULL), (2, '', 'say \"hi\", ok', 0x00FF), (3, NULL, 'two\\nlines', NULL)"));
+    let home = dbee_testkit::temp_home(Some(&db.keys.plain), Some(&db.sshd.known_hosts_line));
+    let mut s = session_in(home);
+    // `mysql80` as host resolves only behind the sshd: a file proves the export went through it.
+    let server = db.server("mysql80").unwrap();
+    let config = via_ssh_to(server, &config_for(&t), SshAuth::Key { path: None });
+    assert_eq!(config.host, "mysql80");
+    let id = save(&mut s, config, Some(db.password.clone()));
+    open(&mut s, json!({ "id": id }));
+    let folder = Folder::new();
+    let path = folder.0.join("people.csv");
+    let done = run(&mut s, "table.export", json!({ "schema": "scratch", "table": table, "path": path }));
+    assert_eq!(keys(&done), ["bytes", "job", "ms", "path", "rows", "scope", "warnings"]);
+    assert_eq!((&done["rows"], &done["path"], &done["scope"], &done["warnings"]), (&json!(3), &json!(path), &json!("all"), &json!([])));
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(text, "id,name,note,raw\n1,Ann,,\n2,\"\",\"say \"\"hi\"\", ok\",0x00FF\n3,,\"two\nlines\",\n");
+    assert_eq!(done["bytes"], json!(text.len()));
+    assert_eq!(folder.names(), ["people.csv"], "no part file left");
+    assert_eq!(s.inspect()["lastTransfer"], done);
+    assert_eq!(s.inspect()["transfers"], json!([]));
+
+    // A seeded table: the file's records are the table's rows.
+    let path = folder.0.join("customers.csv");
+    let done = run(&mut s, "table.export", json!({ "schema": "shop", "table": "customers", "path": path, "header": false, "delimiter": "\t" }));
+    let ids: Vec<String> = std::fs::read_to_string(&path).unwrap().lines().filter_map(|l| l.split('\t').next()).map(str::to_owned).collect();
+    let want: Vec<String> = q(&t, "SELECT id FROM shop.customers").lines().map(str::to_owned).collect();
+    assert_eq!(done["rows"], json!(want.len()));
+    assert_eq!(ids.len(), want.len(), "one line per customer (no customer's text holds a line break)");
+    let (mut ids, mut want) = (ids, want);
+    ids.sort();
+    want.sort();
+    assert_eq!(ids, want);
+    // The options and the folder are kept for the next export's dialog.
+    let config = s.home.home.join("config");
+    let kept = dbee_config::settings::load_export_options(Some(&config));
+    assert_eq!((kept.format.as_str(), kept.header, kept.delimiter.as_str()), ("csv", false, "\t"));
+    assert_eq!(dbee_config::settings::load_folder(Some(&config), dbee_config::settings::Folder::Export), Some(folder.0.clone()));
+}
+
+#[test]
+fn export_cancel_leaves_no_file() {
+    dbee_testkit::require_testdb!();
+    let t = mysql80();
+    let (_view_guard, view, key) = held_view(&t);
+    let mut s = connected(&t);
+    let folder = Folder::new();
+    let path = folder.0.join("held.csv");
+    let hold = t.hold_lock(&key).unwrap();
+    let job = started(s.execute("table.export", json!({ "schema": "scratch", "table": view, "path": path })));
+    let running = until_held(&mut s);
+    assert_eq!(running["job"], json!(job));
+    assert_eq!(part_files(&folder).len(), 1, "the rows so far go to a part file: {:?}", folder.names());
+    assert_eq!(run(&mut s, "export.cancel", json!({})), json!({ "job": job, "sent": true }));
+    let e = s.wait(job, T).unwrap_err();
+    assert_eq!((e.code(), e.data()), ("cancelled", json!({})), "{e}");
+    assert!(!path.exists());
+    assert_eq!(folder.names(), Vec::<String>::new(), "no file and no part file");
+    assert_eq!(s.inspect()["lastTransfer"]["code"], "cancelled");
+    assert_eq!(s.inspect()["transfers"], json!([]));
+    // The statement ended on the server while the lock is still held.
+    until_statement_gone(&t, &view);
+    drop(hold);
+}
+
+#[test]
+fn export_again_after_cancel() {
+    dbee_testkit::require_testdb!();
+    let t = mysql80();
+    let (_view_guard, view, key) = held_view(&t);
+    let mut s = connected(&t);
+    let folder = Folder::new();
+    let path = folder.0.join("again.csv");
+    let params = json!({ "schema": "scratch", "table": view, "path": path });
+    let hold = t.hold_lock(&key).unwrap();
+    let job = started(s.execute("table.export", params.clone()));
+    until_held(&mut s);
+    run(&mut s, "export.cancel", json!({ "job": job.0 }));
+    assert_eq!(s.wait(job, T).unwrap_err().code(), "cancelled");
+    drop(hold);
+    // The same export again: enabled, and complete.
+    assert_eq!(s.enabled("table.export"), Ok(()));
+    let done = run(&mut s, "table.export", params);
+    assert_eq!(done["rows"], ALL_ROWS);
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(text.lines().count() as u64, ALL_ROWS + 1, "the header and every row");
+    let pad = ".".repeat(100);
+    assert!(text.starts_with(&format!("id,payload,pad\n1,payload 1,{pad}\n")), "{}", &text[..40]);
+    assert!(text.ends_with(&format!("\n{ALL_ROWS},payload {ALL_ROWS},{pad}\n")));
+    assert_eq!(folder.names(), ["again.csv"]);
+}
+
+#[test]
+fn export_progress_counts_rows() {
+    dbee_testkit::require_testdb!();
+    let t = mysql80();
+    let (_view_guard, view, key) = held_view(&t);
+    let mut s = connected(&t);
+    let folder = Folder::new();
+
+    // From the tree: rows counted as they are written; no total, so no share.
+    let path = folder.0.join("tree.csv");
+    let hold = t.hold_lock(&key).unwrap();
+    let job = started(s.execute("table.export", json!({ "schema": "scratch", "table": view, "path": path })));
+    let p = until_held(&mut s);
+    assert_eq!((&p["kind"], &p["from"], &p["file"]), (&json!("export"), &json!({ "schema": "scratch", "table": view }), &json!(path)));
+    assert_eq!(
+        (&p["total"], &p["share"], &p["step"], &p["cancellable"], &p["stopping"]),
+        (&Json::Null, &Json::Null, &Json::Null, &json!(true), &json!(false))
+    );
+    assert!(p["bytes"].as_u64().unwrap() > HELD_ROWS * 100, "bytes written: {p}");
+    assert_eq!(s.inspect()["jobs"][0]["label"], "table.export");
+    drop(hold);
+    let done = s.wait(job, T).unwrap();
+    assert_eq!(done["rows"], ALL_ROWS);
+
+    // From a table tab whose rows are counted: the total is the tab's, and the share follows.
+    run(&mut s, "table.open", json!({ "schema": "scratch", "table": view }));
+    assert_eq!(run(&mut s, "table.count", json!({}))["total"], json!({ "exact": ALL_ROWS }));
+    let path = folder.0.join("tab.csv");
+    let hold = t.hold_lock(&key).unwrap();
+    let job = started(s.execute("table.export", json!({ "path": path })));
+    let p = until_held(&mut s);
+    assert_eq!(p["total"], ALL_ROWS);
+    assert!(p["from"]["tab"].is_number(), "{p}");
+    let share = p["share"].as_f64().unwrap();
+    assert!((share - HELD_ROWS as f64 / ALL_ROWS as f64).abs() < 1e-9, "{share}");
+    drop(hold);
+    assert_eq!(s.wait(job, T).unwrap()["rows"], ALL_ROWS);
+}
+
+/// The export's connection is killed half-way: the error says so, and nothing is left on disk.
+#[test]
+fn a_failed_export_leaves_no_file() {
+    dbee_testkit::require_testdb!();
+    let t = mysql80();
+    let (_view_guard, view, key) = held_view(&t);
+    let mut s = connected(&t);
+    let folder = Folder::new();
+    let path = folder.0.join("lost.csv");
+    let hold = t.hold_lock(&key).unwrap();
+    let job = started(s.execute("table.export", json!({ "schema": "scratch", "table": view, "path": path })));
+    until_held(&mut s);
+    let ids = q(&t, &format!("SELECT ID FROM information_schema.PROCESSLIST WHERE INFO LIKE '%{view}%' AND ID <> CONNECTION_ID()"));
+    let id = ids.lines().next().unwrap_or_else(|| panic!("the export's statement is not listed: {ids:?}"));
+    t.kill_connection(id).unwrap();
+    let e = s.wait(job, T).unwrap_err();
+    assert_eq!((e.code(), e.data()), ("connectionLost", json!({ "row": null })), "{e}");
+    assert_eq!(folder.names(), Vec::<String>::new(), "no file and no part file");
+    assert_eq!(s.inspect()["lastTransfer"]["code"], "connectionLost");
+    // Only the export's own connection was lost: the session goes on.
+    assert_eq!(s.inspect()["connection"]["lost"], false);
+    assert_eq!(s.enabled("table.export"), Ok(()));
+    drop(hold);
+}
+
+#[test]
+fn export_to_an_unwritable_folder_is_a_file_error() {
+    dbee_testkit::require_testdb!();
+    let t = mysql80();
+    let mut s = connected(&t);
+    let folder = Folder::new();
+    let path = folder.0.join("no-such-folder").join("x.csv");
+    // Refused before any job, so the dialog can show it under FILE.
+    let e = s.execute("table.export", json!({ "schema": "shop", "table": "customers", "path": path })).unwrap_err();
+    assert_eq!(e.code(), "file", "{e}");
+    assert_eq!(keys(&e.data()), ["os", "path"]);
+    assert_eq!(e.data()["path"], json!(path));
+    assert!(!e.to_string().contains('\n'), "{e}");
+    assert_eq!(s.inspect()["transfers"], json!([]));
+    // A folder where a file goes is not replaced, even with force.
+    std::fs::create_dir(folder.0.join("dir.csv")).unwrap();
+    let e =
+        s.execute("table.export", json!({ "schema": "shop", "table": "customers", "path": folder.0.join("dir.csv"), "force": true })).unwrap_err();
+    assert_eq!(e.code(), "file", "{e}");
+    assert!(folder.0.join("dir.csv").is_dir());
+}
+
+/// A file there is replaced only with `force`, and keeps its permissions.
+#[test]
+fn export_replaces_a_file_only_when_told() {
+    dbee_testkit::require_testdb!();
+    let t = mysql80();
+    let mut s = connected(&t);
+    let folder = Folder::new();
+    let path = folder.0.join("there.csv");
+    std::fs::write(&path, "keep me\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let params = json!({ "schema": "shop", "table": "customers", "path": path });
+    let e = s.execute("table.export", params.clone()).unwrap_err();
+    assert_eq!((e.code(), e.data()), ("needsConfirm", json!({ "what": "overwriteFile" })));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "keep me\n");
+    assert_eq!(folder.names(), ["there.csv"]);
+    let mut forced = params;
+    forced["force"] = json!(true);
+    let done = run(&mut s, "table.export", forced);
+    assert_eq!(done["rows"], 500);
+    assert!(std::fs::read_to_string(&path).unwrap().starts_with("id,name,email,created_at,note\n"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600, "the replaced file's mode is kept");
+    }
+}
+
+#[test]
+fn one_transfer_per_connection() {
+    dbee_testkit::require_testdb!();
+    let t = mysql80();
+    let (_view_guard, view, key) = held_view(&t);
+    let mut s = connected(&t);
+    let folder = Folder::new();
+    let hold = t.hold_lock(&key).unwrap();
+    let job = started(s.execute("table.export", json!({ "schema": "scratch", "table": view, "path": folder.0.join("a.csv") })));
+    until_held(&mut s);
+    let running = &s.state().transfers[0];
+    assert!(!running.stopping() && running.cancellable(), "{running:?}");
+    let why = dbee_engine::transfers::EXPORT_RUNNING;
+    assert_eq!(s.enabled("table.export"), Err(why.to_owned()));
+    let e = s.execute("table.export", json!({ "schema": "shop", "table": "customers", "path": folder.0.join("b.csv") })).unwrap_err();
+    assert_eq!(e, EngineError::Disabled { id: "table.export".into(), why: why.into() });
+    let id = s.inspect()["connection"]["id"].clone();
+    let e =
+        s.execute("table.export", json!({ "connection": id, "schema": "shop", "table": "customers", "path": folder.0.join("c.csv") })).unwrap_err();
+    assert_eq!(e.code(), "disabled", "the connection named is the busy one: {e}");
+    assert!(!folder.0.join("b.csv").exists() && !folder.0.join("c.csv").exists());
+    run(&mut s, "export.cancel", json!({}));
+    assert_eq!(s.wait(job, T).unwrap_err().code(), "cancelled");
+    drop(hold);
+}
+
+#[test]
+fn browsing_goes_on_during_an_export() {
+    dbee_testkit::require_testdb!();
+    let t = mysql80();
+    let (_view_guard, view, key) = held_view(&t);
+    let mut s = connected(&t);
+    let folder = Folder::new();
+    let hold = t.hold_lock(&key).unwrap();
+    let job = started(s.execute("table.export", json!({ "schema": "scratch", "table": view, "path": folder.0.join("a.csv") })));
+    until_held(&mut s);
+    // The browse connection is free: a table opens and pages, and a query runs.
+    run(&mut s, "table.open", json!({ "schema": "shop", "table": "customers" }));
+    assert_eq!(common::rows(&common::read(&mut s)), 100, "a page of customers");
+    run(&mut s, "tab.newQuery", json!({ "text": "SELECT 41 + 1 AS n" }));
+    let r = run(&mut s, "query.run", json!({}));
+    assert_eq!((&r["results"][0]["rows"], &r["results"][0]["complete"]), (&json!(1), &json!(true)), "{r}");
+    // And the export is still where it was.
+    let p = transfer_until(&mut s, "still held", |t| t["rows"] == HELD_ROWS);
+    assert_eq!(p["job"], json!(job));
+    drop(hold);
+    assert_eq!(s.wait(job, T).unwrap()["rows"], ALL_ROWS);
+}
+
+/// The peak memory and the rate of a million-row export (`shop.big_rows` on `mysql80`): the
+/// process's `VmHWM` before and after, printed, and the peak's growth bounded. Run alone:
+/// `cargo test --workspace --test export -- --ignored million_rows_memory_sample --nocapture`.
+#[test]
+#[ignore = "timing and memory: a million rows, run by hand"]
+fn million_rows_memory_sample() {
+    dbee_testkit::require_testdb!();
+    let t = mysql80();
+    let mut s = connected(&t);
+    let folder = Folder::new();
+    let path = folder.0.join("big_rows.csv");
+    let hwm = || {
+        let status = std::fs::read_to_string("/proc/self/status").unwrap();
+        let line = status.lines().find(|l| l.starts_with("VmHWM:")).unwrap();
+        line.split_whitespace().nth(1).unwrap().parse::<u64>().unwrap()
+    };
+    let before = hwm();
+    let began = Instant::now();
+    let done = run(&mut s, "table.export", json!({ "schema": "shop", "table": "big_rows", "path": path }));
+    let took = began.elapsed();
+    let after = hwm();
+    let rows = done["rows"].as_u64().unwrap();
+    let bytes = std::fs::metadata(&path).unwrap().len();
+    println!(
+        "million_rows_memory_sample: {rows} rows, {bytes} bytes in {:.2} s: {:.0} rows/s, {:.1} MB/s; VmHWM {before} kB before, {after} kB after, +{} kB",
+        took.as_secs_f64(),
+        rows as f64 / took.as_secs_f64(),
+        bytes as f64 / 1e6 / took.as_secs_f64(),
+        after.saturating_sub(before)
+    );
+    assert_eq!(rows, 1_000_000);
+    assert!(after.saturating_sub(before) < 64 * 1024, "the peak grew by more than 64 MiB: {before} → {after} kB");
+}
