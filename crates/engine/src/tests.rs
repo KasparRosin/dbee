@@ -946,7 +946,8 @@ fn m4_commands_refuse_on_read_only() {
 fn m4_commands_answer_comes_later() {
     let mut s = m4_session(false);
     query_with_result(&mut s);
-    // `table.export` runs since M4.7 and M4.8 (`crates/engine/tests/export.rs`).
+    // `table.export` runs since M4.7 and M4.8 (`crates/engine/tests/export.rs`), `database.findTools`
+    // since M4.28 (`cmd::database`'s tests).
     let runs = [
         ("schema.exportTables", json!({ "schema": "shop", "tables": ["orders"], "folder": "/tmp", "format": "jsonl" })),
         ("query.export", json!({ "path": "/tmp/result.sql", "format": "sql", "rows": "shown", "sqlTable": "result" })),
@@ -958,7 +959,6 @@ fn m4_commands_answer_comes_later() {
         ("import.preview", json!({ "tab": 1, "path": "/tmp/in.csv", "encoding": "windows-1257", "rows": 100 })),
         ("database.import", json!({ "path": "/tmp/shop.dump", "into": "replace" })),
         ("database.inspectFile", json!({ "path": "/tmp/shop.dump" })),
-        ("database.findTools", json!({})),
         ("database.setTool", json!({ "family": "postgres", "path": null })),
         ("database.undoInterrupted", json!({ "journal": "1" })),
     ];
