@@ -620,6 +620,24 @@ fn closing_the_connection_asks_and_stop_export_stops_it() {
     assert!(!path.exists(), "and left no file");
 }
 
+/// STOP runs the close again unforced once the export has stopped, so the close's other questions
+/// are still asked: here the unsaved text of a query tab.
+#[test]
+fn after_stop_the_closes_other_questions_are_still_asked() {
+    let db = dbee_testkit::require_testdb!();
+    let (mut ui, _) = exporting(db, 300);
+    ui.execute("tab.newQuery", json!({ "text": "select 1 -- not saved" }));
+    ui.frame();
+    menu(&mut ui, "File", "connection.close");
+    assert_eq!(ui.value("dialog-stop"), json!("Stop export"));
+    ui.click("dialog-stop");
+    ui.until("the next question", |ui| {
+        ui.tag("dialog-text").is_some_and(|t| t["value"].as_str().is_some_and(|s| s.ends_with("The text of 1 query tab will be lost.")))
+    });
+    assert!(transfers(&mut ui).is_empty(), "the export stopped");
+    assert_eq!(ui.document()["screen"], "workspace", "not closed before the question is answered");
+}
+
 #[test]
 fn cancel_keeps_the_export_and_the_connection() {
     let db = dbee_testkit::require_testdb!();

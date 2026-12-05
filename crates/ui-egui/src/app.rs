@@ -1279,6 +1279,24 @@ mod tests {
     use super::*;
     use crate::ControlRequest;
 
+    /// A quit that waits (here on a dialog, as after QUIT ANYWAY) asks for another frame: the
+    /// window draws one only on input or when asked, and the quit goes on only in a frame.
+    #[test]
+    fn a_waiting_quit_asks_for_the_next_frame() {
+        let home = temp_home(None, None);
+        let session = Session::new(SessionOptions { config_dir: Some(home.home.join("config")), ..SessionOptions::default() }).unwrap();
+        let mut app = DbeeApp::new(session, None);
+        app.quitting = Some(Quitting { left: VecDeque::new(), asked: None, until: None });
+        app.view.dialog = Some(Dialog::Requested { name: "waiting" });
+        let ctx = egui::Context::default();
+        ctx.begin_pass(egui::RawInput::default());
+        app.quit_pending(&ctx);
+        let asked = ctx.has_requested_repaint();
+        ctx.end_pass().textures_delta.clear();
+        assert!(asked, "a frame asked for");
+        assert!(app.quitting.is_some(), "still quitting");
+    }
+
     #[test]
     fn ui_click_by_id_reaches_the_widget() {
         let home = temp_home(None, None);
