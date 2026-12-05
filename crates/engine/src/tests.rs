@@ -1092,3 +1092,76 @@ fn inspect_has_the_m4_keys() {
         (&json!(77), &json!("databaseImport"), &json!({ "schema": "shop", "table": "orders" }), &json!(false))
     );
 }
+
+// ---- M4 skeleton delta (M4.70: architecture revision 2 final) -----------------------------------
+
+/// `connection.close`'s questions, asked through `close_questions` with another sentence, as
+/// `connection.openDatabase` asks them (M4.78), and by `connection.close` as before: the same code,
+/// `data` and words after the sentence, in the same order.
+#[test]
+fn close_questions_are_one_function() {
+    use crate::cmd::connection::close_questions;
+    let asked = |s: &Session| close_questions(s, s.state.connections[0].id, "Open shop_new?", false).err();
+    let same = |s: &mut Session, code: &str| {
+        let f = asked(s).expect("a question");
+        let c = s.execute("connection.close", json!({})).expect_err("a question");
+        assert_eq!(s.state.connections.len(), 1, "a question closes nothing");
+        assert_eq!((f.code(), f.data()), (code, c.data()), "{f:?} / {c:?}");
+        assert_eq!(c.code(), code);
+        let (f, c) = (f.to_string(), c.to_string());
+        assert!(f.starts_with("Open shop_new?") && c.starts_with("Disconnect from "), "{f} / {c}");
+        assert_eq!(f.strip_prefix("Open shop_new?"), c.split_once('?').map(|(_, rest)| rest), "the same words after the sentence");
+    };
+    // Nothing to lose: no question, and the close closes.
+    let mut s = m4_session(false);
+    assert_eq!(asked(&s), None);
+    // Text in a query tab, then a transaction on the query session, then a transfer: each question
+    // comes before the one before it, as `connection.close` asks them.
+    let t = new_query(&mut s, "select 1");
+    let connection = s.state.connections[0].id;
+    if let Some(Tab::Query(q)) = s.state.tab_mut(t) {
+        q.connection = Some(connection);
+    }
+    same(&mut s, "needsConfirm");
+    assert_eq!(asked(&s).unwrap().data(), json!({ "what": "queryText" }));
+    let quick: Arc<dyn dbee_driver::Connection> = Arc::new(crate::turns::tests::Quick::default());
+    s.state.connections[0].query = Some(quick);
+    s.state.connections[0].transaction = Some(crate::state::Transaction { state: dbee_driver::TransactionState::Open, tab: None });
+    same(&mut s, "needsTransactionEnd");
+    running_transfer(&mut s, crate::transfers::TransferKind::Import);
+    same(&mut s, "needsConfirm");
+    assert_eq!(asked(&s).unwrap().data(), json!({ "what": "transferRunning" }));
+    // `connection.close` itself is as it was: force closes, questions or not.
+    assert!(matches!(s.execute("connection.close", json!({ "force": true })), Ok(Outcome::Done(_))));
+    assert!(s.state.connections.is_empty());
+}
+
+/// A forced close stops the connection's transfer and drops it from `transfers` (M4.1 left it
+/// running and listed).
+#[test]
+fn forced_close_stops_and_drops_the_transfer() {
+    let mut s = m4_session(false);
+    running_transfer(&mut s, crate::transfers::TransferKind::DatabaseExport);
+    let stop = Arc::clone(&s.state.transfers[0].stop);
+    assert!(!stop.is_set());
+    assert!(matches!(s.execute("connection.close", json!({ "force": true })), Ok(Outcome::Done(_))));
+    assert!(stop.is_set(), "the transfer was told to stop");
+    assert!(s.state.transfers.is_empty() && s.inspect()["transfers"] == json!([]));
+}
+
+/// `end` (COMMIT or ROLLBACK first) answers the transaction question, not the transfer's: a close
+/// with `end` still asks `transferRunning`, and closes nothing.
+#[test]
+fn close_with_end_still_asks_transfer_running() {
+    for end in ["commit", "rollback"] {
+        let mut s = m4_session(false);
+        let quick: Arc<dyn dbee_driver::Connection> = Arc::new(crate::turns::tests::Quick::default());
+        s.state.connections[0].query = Some(quick);
+        s.state.connections[0].transaction = Some(crate::state::Transaction { state: dbee_driver::TransactionState::Open, tab: None });
+        running_transfer(&mut s, crate::transfers::TransferKind::Import);
+        let e = s.execute("connection.close", json!({ "end": end })).unwrap_err();
+        assert_eq!((e.code(), e.data()), ("needsConfirm", json!({ "what": "transferRunning" })), "{end}: {e:?}");
+        assert_eq!((s.state.connections.len(), s.state.transfers.len()), (1, 1), "{end}: nothing closed or stopped");
+        assert!(!s.state.transfers[0].stop.is_set());
+    }
+}

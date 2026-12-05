@@ -117,6 +117,18 @@ pub fn running_on(s: &Session, id: ConnectionId) -> Option<&Transfer> {
     s.state.transfers.iter().find(|t| t.connection == id)
 }
 
+/// Connection `id` closes (`connection.close`, with `force` too): each of its transfers is told to
+/// stop and leaves [`State::transfers`](crate::State::transfers). Their jobs end on their own, and
+/// their results are dropped with the connection.
+pub(crate) fn connection_closed(s: &mut Session, id: ConnectionId) {
+    s.state.transfers.retain(|t| {
+        if t.connection == id {
+            t.stop.stop();
+        }
+        t.connection != id
+    });
+}
+
 /// Why no other transfer may start on connection `id` now: one runs there.
 pub(crate) fn busy_reason(s: &Session, id: ConnectionId) -> Option<&'static str> {
     running_on(s, id).map(|t| t.kind.running_reason())
