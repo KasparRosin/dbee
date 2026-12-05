@@ -18,7 +18,7 @@ use dbee_config::ConnectionConfig;
 use dbee_driver::transfer::{Progress, Step};
 use dbee_driver::{Connection, DbError, Limits, PartError, PartFile, Purpose, TlsState};
 use dbee_dump::command::ToolCommand;
-use dbee_dump::command::pg::{PgTarget, connect};
+use dbee_dump::command::pg::{PgTarget, connect, forward_accepts};
 use dbee_dump::export::{Format, PgExport, What, application_name, pg_cancel_sql, pg_dump_args, pg_progress_table};
 use dbee_dump::run::{self, Ended};
 use dbee_dump::secrets::{RunDir, SecretError};
@@ -36,8 +36,6 @@ use crate::{ConnectionId, EngineError, Json, Outcome, Session};
 
 /// How long a cancel waits for its control connection and its two statements.
 const CANCEL_LIMIT: Duration = Duration::from_secs(10);
-/// Up to two connections through the forward: libpq connects again, without TLS, when a `prefer` login over TLS fails.
-const FORWARD_ACCEPTS: usize = 2;
 
 /// What the command decided, for the job.
 pub(super) struct Plan {
@@ -196,9 +194,10 @@ async fn export(
     if stop.is_set() {
         return Err(cancelled().into());
     }
-    // Through SSH: a loopback forward to the configured host as the SSH server resolves it.
+    // Through SSH: a loopback forward to the configured host as the SSH server resolves it, for
+    // the tool's connections only.
     let forward = match &plan.tunnel {
-        Some(tunnel) => Some(tunnel.forward(&plan.config.host, plan.config.port, FORWARD_ACCEPTS).await.map_err(|e| {
+        Some(tunnel) => Some(tunnel.forward(&plan.config.host, plan.config.port, forward_accepts(&libpq)).await.map_err(|e| {
             let e = DbError::Other(format!("The SSH tunnel could not forward to {}:{}: {e}", plan.config.host, plan.config.port));
             Failed::from(db_error(&e))
         })?),
@@ -224,7 +223,7 @@ async fn export(
     let shown = cmd.shown();
     let (path, force, allowed) = (plan.path.clone(), plan.force, plan.allowed_dirs.clone());
     let part = blocking(move || PartFile::create(&path, force, allowed.as_deref())).await?.map_err(|e| part_failed(&plan.path, e))?;
-    let r = run_tool(cmd, part, stop, progress, control, &name, &plan.database).await;
+    let r = run_tool(cmd, part, stop, progress, control, &name, &plan.database, forward.as_ref()).await;
     // Why the SSH server did not carry a connection, if it did not: the tool says only that its
     // connection closed.
     let refused = forward.as_ref().and_then(dbee_ssh::Forward::error);
@@ -256,9 +255,10 @@ async fn export(
     Ok(json!({ "path": dest, "tables": tables, "bytes": bytes, "tool": chosen }))
 }
 
-/// Starts the tool, copies its output into `part`, and waits for it; on a stop, ends its backend
-/// and then the tool. Gives how it ended, the part file, and the bytes copied or why the copy
-/// failed.
+/// Starts the tool (the only process `forward` then serves), copies its output into `part`, and
+/// waits for it; on a stop, ends its backend and then the tool. Gives how it ended, the part file,
+/// and the bytes copied or why the copy failed.
+#[allow(clippy::too_many_arguments, reason = "the job's parts, each used once; a struct would only name them again")]
 async fn run_tool(
     cmd: ToolCommand,
     mut part: PartFile,
@@ -267,6 +267,7 @@ async fn run_tool(
     control: impl Future<Output = Result<Arc<dyn Connection>, SideError>> + Send,
     name: &str,
     database: &str,
+    forward: Option<&dbee_ssh::Forward>,
 ) -> Result<(Ended, PartFile, Result<u64, String>, u64), Failed> {
     // The progress lines come on the runner's reading thread; the job counts them.
     let (lines_tx, mut lines_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
@@ -276,6 +277,9 @@ async fn run_tool(
         }
     });
     let mut running = run::start(cmd, run::Limits::default(), Some(on_line)).map_err(|e| Failed::from(crate::cmd::bad(e.to_string())))?;
+    if let Some(forward) = forward {
+        forward.admit_only(running.pid());
+    }
     let stdout = running.take_stdout();
     let canceller = running.canceller();
     let bytes_seen = Arc::new(std::sync::atomic::AtomicU64::new(0));

@@ -50,9 +50,10 @@ pub(super) fn tool_env(s: &Session, family: ToolFamily) -> ToolEnv {
     }
 }
 
-/// The export search for connection `id`; `None` for a connection that needs no tool (SQLite)
-/// or is gone.
-pub(super) fn export_ask(s: &Session, id: ConnectionId) -> Option<Ask> {
+/// The export search for connection `id`, for a plain-SQL file when `plain` (Postgres: a
+/// `pg_dump` with the `\restrict` fix); `None` for a connection that needs no tool (SQLite) or
+/// is gone.
+pub(super) fn export_ask(s: &Session, id: ConnectionId, plain: bool) -> Option<Ask> {
     let c = s.state.connection(Which::Id(id))?;
     let family = family_of(c.config.kind)?;
     let server = match family {
@@ -62,7 +63,10 @@ pub(super) fn export_ask(s: &Session, id: ConnectionId) -> Option<Ask> {
     };
     Some(Ask {
         family,
-        need: Need::Export { family, server },
+        need: match family {
+            ToolFamily::Postgres if plain => Need::PgPlainExport { server },
+            _ => Need::Export { family, server },
+        },
         mode: c.config.ssl_mode,
         ca: c.config.ca_file.clone(),
         browse_tls: super::export::has_tls(c.info.tls),
