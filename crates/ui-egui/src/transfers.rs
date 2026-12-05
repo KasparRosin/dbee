@@ -85,9 +85,31 @@ pub(crate) fn cancel_command(export: bool) -> &'static str {
     if export { "export.cancel" } else { "import.cancel" }
 }
 
+/// A database export's database and the tool it runs, as its hover names them (flows-db §4.1):
+/// `shop`, `pg_dump 18.7`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Whole {
+    pub database: String,
+    pub tool: Option<String>,
+}
+
+/// What [`Whole`] `t` is, when it exports a whole database: its database (the connection's when
+/// the transfer names none) and the tool the connection's `ToolState` chose (none on SQLite).
+pub(crate) fn whole(state: &State, t: &Transfer) -> Option<Whole> {
+    let dbee_engine::transfers::TransferFrom::Database(named) = &t.from else { return None };
+    if t.kind != dbee_engine::transfers::TransferKind::DatabaseExport {
+        return None;
+    }
+    let connection = state.connection(dbee_engine::Which::Id(t.connection));
+    let database = named.clone().or_else(|| connection.map(|c| c.config.database.clone())).unwrap_or_default();
+    let chosen = state.tools.iter().find(|(c, _)| *c == t.connection).and_then(|(_, tool)| tool.chosen.as_ref());
+    Some(Whole { database, tool: chosen.map(|c| format!("{} {}", c.tool, c.version)) })
+}
+
 /// The footer's activity for `t`, which has run `elapsed` (shown only from 300 ms on, by the
-/// caller), and the command its CANCEL runs: none while it undoes (flows-db §4.1).
-pub(crate) fn activity(t: &Transfer, elapsed: Duration) -> (Activity, Option<&'static str>) {
+/// caller), and the command its CANCEL runs: none while it undoes (flows-db §4.1). `whole` names
+/// a database export's database and tool in the hover.
+pub(crate) fn activity(t: &Transfer, whole: Option<&Whole>, elapsed: Duration) -> (Activity, Option<&'static str>) {
     let s = t.summary();
     let count = |key: &str| s[key].as_u64();
     let share = match (count("itemsDone"), count("itemsTotal")) {
@@ -109,7 +131,7 @@ pub(crate) fn activity(t: &Transfer, elapsed: Duration) -> (Activity, Option<&'s
         object: object.clone(),
         step,
         stopping: s["stopping"] == true,
-        sentence: hover(t, export, object.as_deref(), count("rows"), count("total"), share),
+        sentence: hover(t, whole, object.as_deref(), count("rows"), count("total"), share),
         step_hover: String::new(),
     };
     let cancel = (step != Some(Step::Undoing)).then(|| cancel_command(export));
@@ -117,14 +139,20 @@ pub(crate) fn activity(t: &Transfer, elapsed: Duration) -> (Activity, Option<&'s
 }
 
 /// The sentence the footer's word reads on hover: `Exporting 12,400 of 48,210 rows to
-/// orders.csv.`, `Exporting to orders.csv: 12,400 rows so far.`, `Exporting to shop.dump:
-/// public.orders, 12 of 48.`, `Importing prices.csv: 41%.`
-fn hover(t: &Transfer, export: bool, object: Option<&str>, rows: Option<u64>, total: Option<u64>, share: Option<Share>) -> String {
+/// orders.csv.`, `Exporting to orders.csv: 12,400 rows so far.`, `Exporting shop to shop.dump
+/// with pg_dump 18.7: public.orders, 12 of 48.`, `Importing prices.csv: 41%.`
+fn hover(t: &Transfer, whole: Option<&Whole>, object: Option<&str>, rows: Option<u64>, total: Option<u64>, share: Option<Share>) -> String {
+    let export = t.kind.is_export();
     let file = t.file.as_ref().and_then(|f| f.file_name()).map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
-    let verb = if export { "Exporting" } else { "Importing" };
+    let verb = match whole {
+        Some(w) if !w.database.is_empty() => format!("Exporting {}", w.database),
+        _ if export => "Exporting".to_owned(),
+        _ => "Importing".to_owned(),
+    };
+    let with = whole.and_then(|w| w.tool.as_deref()).map(|tool| format!(" with {tool}")).unwrap_or_default();
     let to = match (export, file.is_empty()) {
-        (_, true) => String::new(),
-        (true, false) => format!(" to {file}"),
+        (_, true) => with,
+        (true, false) => format!(" to {file}{with}"),
         (false, false) => format!(" {file}"),
     };
     match (share, object) {
@@ -235,7 +263,7 @@ impl ExportCell {
         if t.summary()["stopping"] == true {
             return ExportCell::off(STOPPING.into());
         }
-        let (shown, _) = activity(t, Duration::ZERO);
+        let (shown, _) = activity(t, None, Duration::ZERO);
         let (share, hover) = match shown {
             Activity::Exporting(shown) => (
                 shown.share.and_then(|s| match s {

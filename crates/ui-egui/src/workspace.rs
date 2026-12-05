@@ -245,8 +245,10 @@ fn activity(session: &Session, quiet: &mut Quiet, ctx: &egui::Context) -> Option
         session.running_job(RECONNECT).map(|job| (Activity::Reconnecting { elapsed: quiet.past(ctx, Watch::Command(RECONNECT, job)) }, None));
     // The active connection's transfer, once it has run 300 ms; its clock runs even while an
     // activity before it shows.
-    let transfer = crate::transfers::running(session.state())
-        .and_then(|t| quiet.past(ctx, Watch::Command(TRANSFER, t.job)).map(|elapsed| crate::transfers::activity(t, elapsed)));
+    let transfer = crate::transfers::running(session.state()).and_then(|t| {
+        let whole = crate::transfers::whole(session.state(), t);
+        quiet.past(ctx, Watch::Command(TRANSFER, t.job)).map(|elapsed| crate::transfers::activity(t, whole.as_ref(), elapsed))
+    });
     let job = || {
         let tab = session.state().active_tab().map(Tab::id);
         let shown = live_job(session).zip(tab).and_then(|(job, tab)| quiet.past(ctx, Watch::Tab(tab, job.job)).map(|e| (job, e)));

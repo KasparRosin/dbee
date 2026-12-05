@@ -845,6 +845,23 @@ fn a_failed_database_export_says_so_until_closed() {
     assert!(!path.exists());
 }
 
+/// The footer's hover names the database and the tool it runs (flows-db §4.1).
+#[test]
+fn a_database_exports_hover_names_its_tool() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = on_orders(db);
+    ui.execute("test.fakeTransfer", json!({ "ms": 3000 }));
+    database_dialog(&mut ui);
+    let tool = ui.value("dialog-tool");
+    let path = ui.home.home.join("hover.dump");
+    type_file(&mut ui, &path);
+    ui.click("dialog-ok");
+    ui.until("EXPORTING in the footer", |ui| ui.tag("status-transfer").is_some());
+    let said = ui.value("status-transfer");
+    let with = format!("Exporting dbee to hover.dump with pg_dump {}: ", tool["version"].as_str().unwrap_or_default());
+    assert!(said.as_str().is_some_and(|s| s.starts_with(&with)), "{said}, wanted {with}…");
+}
+
 // ---- S3: every format, and a query result's export ------------------------------------------------
 
 /// A query tab on pg14 that ran `sql`, its result shown.
