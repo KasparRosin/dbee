@@ -826,6 +826,30 @@ fn export_tables_writes_one_file_each() {
     });
 }
 
+/// A file that a forced several-table export kept aside and a dbee that ended meanwhile left
+/// there: the next several-table export into that folder puts it back under its own name and
+/// says so. A file kept aside by a process that still runs is left alone.
+#[test]
+fn a_kept_aside_file_of_a_gone_process_is_put_back() {
+    let t = dbee_testkit::targets_of(&[dbee_testkit::Kind::Sqlite]).pop().expect("the SQLite seed");
+    let schema = t.schema("scratch");
+    let a = unique("export_a");
+    let _a = scratch_table(&t, &a, "CREATE TABLE {t} (id INT PRIMARY KEY)");
+    let mut s = connected(&t);
+    let folder = Folder::new();
+    // No process has this id: it is above any system's highest.
+    let aside = folder.0.join(".dbee-999999999-0-notes.csv.dbee-old");
+    std::fs::write(&aside, "the user's\n").unwrap();
+    let notes = folder.0.join("notes.csv");
+    std::fs::write(&notes, "half an export\n").unwrap();
+    let running = folder.0.join(format!(".dbee-{}-7-mine.csv.dbee-old", std::process::id()));
+    std::fs::write(&running, "kept by a dbee that runs\n").unwrap();
+    let done = run(&mut s, "schema.exportTables", json!({ "schema": schema, "tables": [a], "folder": folder.0 }));
+    assert_eq!(done["restored"], json!([{ "path": notes, "keptAs": aside }]), "{done}");
+    assert_eq!(std::fs::read_to_string(&notes).unwrap(), "the user's\n");
+    assert!(!aside.exists() && running.exists());
+}
+
 /// A table that fails half-way through several: the files written before it go too (one export,
 /// one outcome), and so does the folder the export made.
 #[test]
