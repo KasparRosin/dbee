@@ -364,11 +364,11 @@ fn the_first_read_shows_the_skeleton_after_300_ms() {
 #[test]
 fn a_failed_read_shows_the_band() {
     let db = dbee_testkit::require_testdb!();
+    let before = dbee_sessions(db.server("pg14").unwrap());
     let mut ui = Ui::connected_with(db, Setup { size: APP_SIZE, exclusive: true, ..Setup::default() });
     ui.open("shop", "orders");
     ui.until("the page", loaded);
-    let sql = "SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity WHERE application_name = 'dbee'";
-    dbee_testkit::psql(db.server("pg14").unwrap(), sql).unwrap();
+    end_own_sessions(db.server("pg14").unwrap(), &before);
     ui.click("table-refresh");
     ui.until("the lost mark", |ui| ui.document()["connection"]["lost"] == true);
     ui.click("table-view-structure");
@@ -667,10 +667,10 @@ fn a_link_opens_its_table() {
 #[test]
 fn links_are_off_on_a_lost_connection() {
     let db = dbee_testkit::require_testdb!();
+    let before = dbee_sessions(db.server("pg14").unwrap());
     let mut ui = Ui::connected_with(db, Setup { size: ORDERS_SIZE, exclusive: true, ..Setup::default() });
     structure_of(&mut ui, "shop", "orders");
-    let sql = "SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity WHERE application_name = 'dbee'";
-    dbee_testkit::psql(db.server("pg14").unwrap(), sql).unwrap();
+    end_own_sessions(db.server("pg14").unwrap(), &before);
     ui.click("table-refresh");
     ui.until("the lost mark", |ui| ui.document()["connection"]["lost"] == true);
     ui.frame();

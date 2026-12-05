@@ -129,11 +129,11 @@ fn a_right_click_leaves_the_selection_alone() {
 #[test]
 fn a_lost_connection_turns_open_off_with_the_reason() {
     let db = dbee_testkit::require_testdb!();
+    let before = dbee_sessions(db.server("pg14").unwrap());
     let mut ui = shop_open(db, Setup { exclusive: true, ..Setup::default() });
     ui.open("shop", "customers");
     ui.until("the page", |ui| ui.table()["loading"].is_null());
-    let sql = "SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity WHERE application_name = 'dbee'";
-    dbee_testkit::psql(db.server("pg14").unwrap(), sql).unwrap();
+    end_own_sessions(db.server("pg14").unwrap(), &before);
     ui.click("table-refresh");
     ui.until("the lost mark", |ui| ui.document()["connection"]["lost"] == true);
     ui.frame();
