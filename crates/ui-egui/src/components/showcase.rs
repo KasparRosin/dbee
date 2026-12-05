@@ -43,8 +43,8 @@ use super::update::{UpdateButton, UpdateLook};
 use super::value::{self, CopyButton, Facts as ValueFacts, Panel, State as ValueState};
 use crate::theme::size::{
     BAR_H, CONNECTION_LOGO, CONNECTION_ROW_H, GRID_HEADER_H, KEYCAP_GAP, LINE_NUMBER_W, MENU_PAD, QS_LIST_GAP, QS_PAD, QS_ROW_H, QS_W,
-    RADIUS_CONTROL, ROW_H, SIDEBAR_COUNT_H, SLIM_BAR_H, SPACE_8, SPACE_12, SPACE_16, SPACE_24, SPACE_32, STRUCTURE_HEADER_H, STRUCTURE_HEADING_H,
-    STRUCTURE_ROW_H, TAB_H, TAB_LIST_GAP, TREE_ROW_H,
+    RADIUS_CONTROL, ROW_H, SIDEBAR_COUNT_H, SLIM_BAR_H, SPACE_4, SPACE_8, SPACE_12, SPACE_16, SPACE_24, SPACE_32, STRUCTURE_HEADER_H,
+    STRUCTURE_HEADING_H, STRUCTURE_ROW_H, TAB_H, TAB_LIST_GAP, TREE_ROW_H,
 };
 use crate::theme::{Text, Tokens, Words, connection_color, tokens};
 
@@ -202,8 +202,18 @@ pub fn show(ui: &mut Ui) {
 
 /// The scenes `examples/components.rs --scene <name>` draws over the whole window, to look at a
 /// piece as the window shows it at a given size.
-pub const SCENES: &[&str] =
-    &["notice", "notices", "notice-warnings", "footers", "check-lists", "log-boxes", "dialog-tall", "dialog-tall-bottom", "dialog-wide"];
+pub const SCENES: &[&str] = &[
+    "notice",
+    "notices",
+    "notice-warnings",
+    "footers",
+    "check-lists",
+    "log-boxes",
+    "small-states",
+    "dialog-tall",
+    "dialog-tall-bottom",
+    "dialog-wide",
+];
 
 /// Draws scene `name` ([`SCENES`]) over all of `ui`: the window's ground, the status bar along its
 /// bottom, and the piece.
@@ -250,6 +260,12 @@ pub fn scene(ui: &mut Ui, name: &str) {
             ui.scope_builder(UiBuilder::new().max_rect(room).layout(Layout::left_to_right(Align::Min).with_main_wrap(true)), |ui| {
                 ui.spacing_mut().item_spacing = Vec2::splat(SPACE_16);
                 check_lists(ui);
+            });
+        }
+        "small-states" => {
+            let room = Rect::from_min_max(window.min + Vec2::splat(SPACE_16), pos2(window.right() - SPACE_16, bottom));
+            ui.scope_builder(UiBuilder::new().max_rect(room).layout(Layout::top_down(Align::Min)), |ui| {
+                small_states(ui);
             });
         }
         "log-boxes" => {
@@ -349,6 +365,27 @@ fn check_lists(ui: &mut Ui) {
             CheckList::new(("showcase", salt), "Tables", &items, &mut ticked).rows(rows).show(ui);
         });
     }
+}
+
+/// An import's INTO before a choice: no segment chosen.
+const INTO: [(Option<u8>, &str); 2] = [(Some(0), "New database"), (Some(1), "Replace")];
+
+/// INTO with nothing chosen; a FROM column with its error edge, closed and focused, with the
+/// field's error line under it.
+fn small_states(ui: &mut Ui) {
+    let focused = Look { focused: true, ..Look::default() };
+    ui.spacing_mut().item_spacing.y = SPACE_4;
+    super::input::label(ui, "Into", |_| {});
+    ui.add(Segmented::caps(&mut None, &INTO));
+    ui.add_space(SPACE_16);
+    super::input::label(ui, "From", |_| {});
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = ROW_GAP;
+        Dropdown::new("showcase-from", "unit_price").width(INPUT_W).error(true).show(ui, |_| ());
+        Dropdown::new("showcase-from-focus", "unit_price").width(INPUT_W).error(true).look(focused).show(ui, |_| ());
+    });
+    let t = tokens(ui.ctx());
+    ui.add(Label::new(Text::Small.rich_as_written("price needs a value: choose a column or a default.").color(t.danger)));
 }
 
 /// A log box's width in the showcase.
@@ -2026,11 +2063,13 @@ fn inputs(ui: &mut Ui) {
 fn choices(ui: &mut Ui) {
     let hovered = Look { hovered: true, ..Look::default() };
     let focused = Look { focused: true, ..Look::default() };
-    section(ui, "dropdown: default, focus, disabled", SPACE_8, |ui| {
+    section(ui, "dropdown: default, focus, disabled, error, error focused", SPACE_8, |ui| {
         ui.spacing_mut().item_spacing.x = ROW_GAP;
         Dropdown::new("showcase-dropdown", "equals (=)").width(INPUT_W).show(ui, |_| ());
         Dropdown::new("showcase-dropdown-focus", "equals (=)").width(INPUT_W).look(focused).show(ui, |_| ());
         ui.add_enabled_ui(false, |ui| Dropdown::new("showcase-dropdown-off", "equals (=)").width(INPUT_W).show(ui, |_| ()));
+        Dropdown::new("showcase-dropdown-error", "unit_price").width(INPUT_W).error(true).show(ui, |_| ());
+        Dropdown::new("showcase-dropdown-error-focus", "unit_price").width(INPUT_W).error(true).look(focused).show(ui, |_| ());
     });
     section(ui, "checkbox: on, off, on disabled, off disabled, on focus, off focus, mixed", SPACE_8, |ui| {
         ui.spacing_mut().item_spacing.x = SPACE_24;
@@ -2059,8 +2098,10 @@ fn choices(ui: &mut Ui) {
     let views = [(0, "Data"), (1, "Structure")];
     let modes = [(0, "disable"), (1, "prefer"), (2, "require"), (3, "verify-ca"), (4, "verify-full")];
     let three = [(3, "verify-ca"), (4, "verify-full"), (1, "prefer")];
-    section(ui, "segmented caps, 2 segments", SPACE_8, |ui| {
+    section(ui, "segmented caps, 2 segments; over a choice not made yet", SPACE_8, |ui| {
+        ui.spacing_mut().item_spacing.x = ROW_GAP;
         ui.add(Segmented::caps(&mut 0, &views));
+        ui.add(Segmented::caps(&mut None, &INTO));
     });
     section(ui, "segmented small, 3 and 5 segments", SPACE_8, |ui| {
         ui.spacing_mut().item_spacing.x = ROW_GAP;

@@ -528,4 +528,29 @@ mod tests {
             assert!(h.query_by_label("PASSWORD").is_none(), "{theme:?}: its words as written");
         }
     }
+
+    #[test]
+    fn over_an_option_nothing_is_chosen_until_a_click() {
+        // INTO before a choice (flows-db §3.2): a Segmented over `Option<_>` starting at `None`
+        // draws no segment chosen (no `ink` ground); a click chooses that one.
+        const INTO: [(Option<u8>, &str); 2] = [(Some(0), "New database"), (Some(1), "Replace")];
+        for (theme, t) in both() {
+            let mut h = harness(theme, (None::<u8>, Rect::NOTHING), |ui, (chosen, at)| {
+                ui.add_space(ROOM);
+                *at = Segmented::caps(chosen, &INTO).show(ui).row.rect;
+            });
+            h.run();
+            let at = h.state().1;
+            assert!(
+                fills_in(&h.output().shapes, at).iter().all(|(_, c)| *c != t.ink),
+                "{theme:?}: none chosen: {:?}",
+                fills_in(&h.output().shapes, at)
+            );
+            h.get_by_label("Replace").click();
+            h.run();
+            h.run();
+            assert_eq!(h.state().0, Some(1), "{theme:?}: the click chose Replace");
+            assert!(fills_in(&h.output().shapes, at).iter().any(|(_, c)| *c == t.ink), "{theme:?}: drawn chosen");
+        }
+    }
 }
