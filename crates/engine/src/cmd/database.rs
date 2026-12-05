@@ -11,7 +11,10 @@
 //! here: [`after_connect`] (after every successful connect) and [`replace_blocks`] (in the table
 //! tabs' refusals).
 
-use dbee_config::settings::{Folder, ToolFamily, load_folder};
+mod export;
+
+use dbee_config::DbKind;
+use dbee_config::settings::{Folder, ToolFamily, load_folder, load_tool_pick};
 use dbee_core::TableRef;
 use serde::Serialize;
 use serde_json::json;
@@ -572,6 +575,7 @@ fn export(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
             })
             .unwrap_or_default();
         let tool = s.state.tools.iter().find(|(c, _)| *c == id).map(|(_, t)| t.clone());
+        let needs_tool17 = needs_tool17(s, id, tool.as_ref());
         let data = json!({
             "connection": id,
             "database": database,
@@ -580,17 +584,77 @@ fn export(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
             "suggested": Json::Null,
             "folder": load_folder(s.config_dir.as_deref(), Folder::Export),
             "nonTransactional": [],
-            "needsTool17": false,
+            "needsTool17": needs_tool17,
         });
         return open_dialog(s, "exportDatabase", data);
     }
-    p::opt_one_of(params, "what", &["both", "structure", "data"])?;
-    p::opt_one_of(params, "format", &["archive", "sql"])?;
-    tables_param(params, "tables")?;
-    p::bool_or(params, "keepOwners", false)?;
-    p::bool_or(params, "force", false)?;
-    needed_path(s, params, "path")?;
-    Err(comes_later())
+    let what = p::opt_one_of(params, "what", &["both", "structure", "data"])?;
+    let format = p::opt_one_of(params, "format", &["archive", "sql"])?;
+    let tables = tables_param(params, "tables")?;
+    let keep_owners = p::bool_or(params, "keepOwners", false)?;
+    let force = p::bool_or(params, "force", false)?;
+    let path = needed_path(s, params, "path")?;
+    let c = s.state.connection(Which::Id(id)).ok_or_else(|| super::disabled(super::NOT_CONNECTED))?;
+    if c.config.kind != DbKind::Postgres {
+        // MySQL, MariaDB and SQLite come with M4.29.
+        return Err(comes_later());
+    }
+    // An isolated run: the tool's target is checked like `connection.open`'s, before any tool
+    // starts (arch §3.6 Q11; through SSH the SSH server counts).
+    crate::allowed::check_target(s.allowed_targets.as_deref(), &c.config)?;
+    // The destination, at once: a file there is asked about, a folder refused.
+    if !force && std::fs::symlink_metadata(&path).is_ok() {
+        return Err(export::part_failed(&path, dbee_driver::PartError::Exists(path.clone())));
+    }
+    if path.is_dir() {
+        return Err(export::part_failed(&path, dbee_driver::PartError::NotAFile(path.clone())));
+    }
+    let password = c.credentials.password.clone().unwrap_or_default();
+    if dbee_dump::secrets::pgpass_line(&password).is_err() {
+        return Err(export::password_unfit());
+    }
+    let pick = load_tool_pick(s.config_dir.as_deref(), ToolFamily::Postgres).map(|p| (ToolFamily::Postgres, p));
+    let env = match &s.allowed_dirs {
+        // An isolated run starts no program outside its folders and `DBEE_TOOLS_PATH` (arch §3.2).
+        Some(_) => dbee_dump::tools::ToolEnv::listed_only(s.tool_dirs.clone(), pick.into_iter().collect()),
+        None => dbee_dump::tools::ToolEnv::of_this_machine(s.tool_dirs.clone(), pick.into_iter().collect()),
+    };
+    let own = database.as_deref().is_none_or(|d| d == c.config.database);
+    let items = match (&tables, what) {
+        (_, Some("structure")) => None,
+        (Some(tables), _) => u64::try_from(tables.len()).ok(),
+        (None, _) if own => u64::try_from(
+            c.catalog.schemas.iter().filter(|sc| !sc.system).flat_map(|sc| &sc.tables).filter(|t| t.kind == dbee_core::RelKind::Table).count(),
+        )
+        .ok(),
+        (None, _) => None,
+    };
+    let plan = export::Plan {
+        connection: id,
+        database: database.unwrap_or_else(|| c.config.database.clone()),
+        config: c.config.clone(),
+        password,
+        tunnel: c.tunnel.clone(),
+        server: export::pg_version(c.info.version_num),
+        browse_tls: export::has_tls(c.info.tls),
+        env,
+        export: export::pg_export(what, format, tables, keep_owners),
+        path,
+        force,
+        allowed_dirs: s.allowed_dirs.clone(),
+        items,
+    };
+    export::start(s, plan)
+}
+
+/// The dialog's `needsTool17` (arch §5.1): the file will need a tool of 17 or newer to read it.
+/// From the tool `database.findTools` chose when it ran; else from the server, whose own major
+/// or a newer one an export runs.
+fn needs_tool17(s: &Session, id: ConnectionId, tool: Option<&ToolState>) -> bool {
+    let from_tool = tool.and_then(|t| t.chosen.as_ref()).and_then(|c| dbee_dump::tools::Version::parse(&c.version)).map(|v| v.major >= 17);
+    let from_server =
+        || s.state.connection(Which::Id(id)).is_some_and(|c| c.config.kind == DbKind::Postgres && export::pg_version(c.info.version_num).major >= 17);
+    from_tool.unwrap_or_else(from_server)
 }
 
 fn import(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
@@ -656,4 +720,96 @@ fn open_database(s: &mut Session, params: &Json) -> Result<Outcome, EngineError>
     }
     p::bool_or(params, "force", false)?;
     Err(comes_later())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use dbee_config::{ConnectionConfig, MemoryStore};
+    use serde_json::json;
+
+    use crate::{Session, SessionOptions, Which};
+
+    const T: Duration = Duration::from_secs(30);
+
+    /// A folder of its own under `target/`, with a Postgres set of stubs that leave a mark when
+    /// run for anything.
+    fn stub_set() -> (PathBuf, PathBuf) {
+        let dir = dbee_testkit::repo_root().join("target").join("testkit").join("database").join(dbee_testkit::unique("stubs"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mark = dir.join("ran");
+        for tool in ["pg_dump", "pg_restore"] {
+            let path = dir.join(tool);
+            std::fs::write(&path, format!("#!/bin/sh\necho \"$@\" >> '{}'\necho 'pg_dump (PostgreSQL) 18.1'\n", mark.display())).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        (dir, mark)
+    }
+
+    /// An isolated session connected to pg14 directly, its tools the stubs, its files in their
+    /// folder.
+    fn isolated_on_pg14(dir: &std::path::Path) -> Option<Session> {
+        let db = dbee_testkit::testdb()?;
+        let server = db.server("pg14")?;
+        let mut s = Session::new(SessionOptions {
+            secrets: Some(Arc::new(MemoryStore::default())),
+            allowed_targets: Some(vec![("127.0.0.1".into(), server.port)]),
+            allowed_dirs: Some(vec![dir.to_path_buf()]),
+            drivers: dbee_drivers::all(),
+            ..SessionOptions::default()
+        })
+        .unwrap();
+        s.set_tool_dirs(vec![dir.to_path_buf()]);
+        let config = ConnectionConfig {
+            host: "127.0.0.1".into(),
+            port: server.port,
+            user: "postgres".into(),
+            database: "dbee".into(),
+            ..ConnectionConfig::default()
+        };
+        s.run_blocking("connection.open", json!({ "config": config, "password": db.password }), T).unwrap();
+        Some(s)
+    }
+
+    /// An isolated run refuses a tool's target outside its list before any tool starts (arch §3.6
+    /// Q11): not even the search runs a candidate for its version.
+    #[test]
+    fn isolated_run_refuses_a_target_outside_allowed() {
+        dbee_testkit::require_testdb!();
+        let (dir, mark) = stub_set();
+        let mut s = isolated_on_pg14(&dir).unwrap();
+        // The list no longer holds the connection's target (as `allowed.rs`'s reconnect test does).
+        s.allowed_targets = Some(vec![("127.0.0.1".into(), 1)]);
+        let e = s.execute("database.export", json!({ "path": dir.join("d.dump") })).unwrap_err();
+        assert_eq!(e.code(), "config", "{e}");
+        assert!(e.to_string().contains("this isolated run may only connect to the test servers"), "{e}");
+        assert!(!s.busy(), "refused before any job started");
+        assert!(!mark.exists(), "no tool was started, not even for its version");
+        assert!(!dir.join("d.dump").exists());
+    }
+
+    /// A password the password file cannot carry is `toolRefused` `passwordUnfit`, at once.
+    #[test]
+    fn a_password_with_a_line_break_is_refused() {
+        dbee_testkit::require_testdb!();
+        let (dir, mark) = stub_set();
+        let mut s = isolated_on_pg14(&dir).unwrap();
+        for unfit in ["a\nb", "a\rb", "a\0b", &"x".repeat(dbee_dump::secrets::PASSWORD_MAX + 1)] {
+            s.state.connection_mut(Which::Active).unwrap().credentials.password = Some(unfit.to_owned());
+            let e = s.execute("database.export", json!({ "path": dir.join("d.dump") })).unwrap_err();
+            assert_eq!(e.code(), "toolRefused", "{e}");
+            let d = e.data();
+            assert_eq!(
+                (&d["code"], &d["why"]["code"], &d["whatToDo"]["code"]),
+                (&json!("passwordUnfit"), &json!("passwordUnfit"), &json!("changePassword"))
+            );
+            assert!(!e.to_string().contains(unfit));
+            assert!(!s.busy());
+        }
+        assert!(!mark.exists());
+    }
 }

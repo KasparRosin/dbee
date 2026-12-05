@@ -1,0 +1,440 @@
+//! `database.export` on Postgres (card M4.27, arch §5): the server's own `pg_dump`, through the
+//! connection's SSH tunnel as well as directly, into a file through a part file, with progress,
+//! cancel and the tool's failures.
+//!
+//! The exports dump the seeded database `dbee` and change nothing. A test that needs the tool to
+//! wait holds `LOCK TABLE shop.orders` in a client session of its own (`dbee_testkit::hold`):
+//! `pg_dump` then waits for its share lock. The exports of this file run one at a time
+//! ([`serial`]), so such a lock never holds up another test's export.
+#![cfg(unix)]
+
+mod common;
+
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+use common::{T, TestSession, open, pgnew, pw, save, server_config, session, session_adjusted, session_in, via_ssh_to};
+use dbee_config::{ConnectionConfig, SshAuth, SslMode};
+use dbee_dump::tools::{Found, ToolEnv, ToolFamily, found_major, search};
+use dbee_engine::{JobId, Json, Outcome};
+use dbee_testkit::{Server, require_testdb, require_tool, temp_home};
+use serde_json::json;
+
+// ---- helpers -----------------------------------------------------------------------------------
+
+static SERIAL: Mutex<()> = Mutex::new(());
+
+/// One export of this file at a time.
+fn serial() -> MutexGuard<'static, ()> {
+    SERIAL.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Every log record of this test binary, as text.
+static LOG: Mutex<String> = Mutex::new(String::new());
+
+struct Capture;
+
+impl log::Log for Capture {
+    fn enabled(&self, _: &log::Metadata<'_>) -> bool {
+        true
+    }
+    fn log(&self, record: &log::Record<'_>) {
+        let mut log = LOG.lock().unwrap_or_else(PoisonError::into_inner);
+        log.push_str(&format!("{} {}: {}\n", record.level(), record.target(), record.args()));
+    }
+    fn flush(&self) {}
+}
+
+fn capture_log() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        log::set_logger(&Capture).unwrap();
+        log::set_max_level(log::LevelFilter::Trace);
+    });
+}
+
+/// The Postgres tools of this machine, as dbee would search for them.
+fn pg_tools() -> dbee_dump::tools::Search {
+    search(&ToolEnv::of_this_machine(Vec::new(), Vec::new()), ToolFamily::Postgres)
+}
+
+/// The Postgres set of exactly `major` on this machine.
+fn set_of(major: u32) -> Option<Found> {
+    found_major(&pg_tools(), ToolFamily::Postgres, major)
+}
+
+/// A session connected to `server` through the test sshd, with the host as the sshd's service name
+/// (`pgnew`), which resolves only behind the sshd.
+fn through_sshd(server: &Server) -> TestSession {
+    let db = common::db();
+    let mut s = session_in(temp_home(Some(&db.keys.plain), Some(&db.sshd.known_hosts_line)));
+    let config = via_ssh_to(server, &server_config(server), SshAuth::Key { path: None });
+    let id = save(&mut s, config, Some(pw()));
+    open(&mut s, json!({ "id": id }));
+    s
+}
+
+/// A session connected to `server` directly with `config` changed by `adjust`.
+fn direct(server: &Server, adjust: impl FnOnce(&mut ConnectionConfig)) -> TestSession {
+    let mut s = session();
+    let mut config = server_config(server);
+    adjust(&mut config);
+    let id = save(&mut s, config, Some(pw()));
+    open(&mut s, json!({ "id": id }));
+    s
+}
+
+fn started(o: Result<Outcome, dbee_engine::EngineError>) -> JobId {
+    match o {
+        Ok(Outcome::Started(job)) => job,
+        other => panic!("not started: {other:?}"),
+    }
+}
+
+/// The names of `shop`'s tables on `server`, sorted: `kinds` are `pg_class.relkind`s (`r` a table
+/// with rows of its own, `p` a partitioned one).
+fn shop_tables(server: &Server, kinds: &str) -> Vec<String> {
+    let sql = format!(
+        "SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'shop' AND c.relkind = ANY ('{{{kinds}}}') ORDER BY 1"
+    );
+    dbee_testkit::psql(server, &sql).unwrap().lines().map(str::to_owned).collect()
+}
+
+/// What `pg_restore -l` lists of the archive at `file`: the `shop` tables of entries of type
+/// `what` (`TABLE`, `TABLE DATA`), sorted.
+fn archive_tables(pg_restore: &Path, file: &Path, what: &str) -> Vec<String> {
+    let marker = format!(" {what} shop ");
+    let out = std::process::Command::new(pg_restore).arg("-l").arg(file).output().unwrap();
+    assert!(out.status.success(), "pg_restore -l: {}", String::from_utf8_lossy(&out.stderr));
+    let mut tables: Vec<String> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| l.split_once(marker.as_str()).map(|(_, rest)| rest.split(' ').next().unwrap_or_default().to_owned()))
+        .collect();
+    tables.sort();
+    tables
+}
+
+/// Rows of `pg_stat_activity` of `application_name` on `server`.
+fn backends(server: &Server, application_name: &str) -> String {
+    dbee_testkit::psql(server, &format!("SELECT count(*) FROM pg_stat_activity WHERE application_name = '{application_name}'"))
+        .unwrap()
+        .trim()
+        .to_owned()
+}
+
+fn until(what: &str, mut f: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !f() {
+        assert!(Instant::now() < deadline, "gave up waiting for {what}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// The pid and `application_name` of the running `pg_dump` of export job `job`, found by its
+/// name on its command line (`dbee-export-<job>-<16 hex>`), other than the pids in `not`.
+fn tool_of(job: JobId, not: &[u32]) -> (u32, String) {
+    let marker = format!("application_name='dbee-export-{}-", job.0);
+    let mut found = None;
+    until("pg_dump to start", || {
+        found = std::fs::read_dir("/proc").unwrap().flatten().find_map(|e| {
+            let pid: u32 = e.file_name().to_str()?.parse().ok()?;
+            let cmdline = String::from_utf8_lossy(&std::fs::read(e.path().join("cmdline")).ok()?).into_owned();
+            let (_, rest) = cmdline.split_once(&marker)?;
+            let name = format!("dbee-export-{}-{}", job.0, rest.split('\'').next()?);
+            (!not.contains(&pid)).then_some((pid, name))
+        });
+        found.is_some()
+    });
+    found.unwrap()
+}
+
+fn tool_pid(job: JobId) -> u32 {
+    tool_of(job, &[]).0
+}
+
+fn proc_text(pid: u32, what: &str) -> String {
+    String::from_utf8_lossy(&std::fs::read(format!("/proc/{pid}/{what}")).unwrap()).replace('\0', " ")
+}
+
+/// The files in `dir`, sorted.
+fn files(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+    names.sort();
+    names
+}
+
+/// A folder of its own for a test's files.
+fn out_dir(s: &TestSession, name: &str) -> PathBuf {
+    let dir = s.home.home.join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+// ---- the acceptance tests ----------------------------------------------------------------------
+
+/// Through the sshd, with the host given as `pgnew`, a name only the sshd's network resolves: the
+/// file lands, it is a real archive of the database, and the server's own major made it.
+#[test]
+fn database_export_pgnew_through_the_sshd() {
+    require_testdb!();
+    let server = pgnew();
+    let set = require_tool!(set_of(server.major()), format!("pg_dump {}", server.major()));
+    let _one = serial();
+    let mut s = through_sshd(server);
+    let dir = out_dir(&s, "out");
+    let path = dir.join("dbee.dump");
+    let done = s.run_blocking("database.export", json!({ "path": path }), T).unwrap_or_else(|e| panic!("{e} [{}] {}", e.code(), e.data()));
+    assert_eq!(done["path"], json!(path));
+    assert!(done["tool"]["version"].as_str().unwrap().starts_with(&format!("{}.", server.major())), "{done}");
+    assert_eq!(done["tool"]["path"], json!(set.path_of("pg_dump")));
+    assert_eq!(done["bytes"], json!(std::fs::metadata(&path).unwrap().len()));
+    // Every table, and the rows of each that has rows of its own (a partitioned table has none).
+    let restore = set.path_of("pg_restore");
+    assert!(shop_tables(server, "r").len() > 5);
+    assert_eq!(archive_tables(&restore, &path, "TABLE"), shop_tables(server, "r,p"));
+    assert_eq!(archive_tables(&restore, &path, "TABLE DATA"), shop_tables(server, "r"));
+    assert_eq!(files(&dir), ["dbee.dump"], "no part file left");
+    assert_eq!(s.inspect()["transfers"], json!([]));
+    assert_eq!(s.inspect()["lastTransfer"]["path"], json!(path));
+}
+
+/// Directly on pg14 the 14 tools run, though newer ones are installed: the server's own major.
+#[test]
+fn database_export_pg14_uses_pg_dump_14() {
+    require_testdb!();
+    let server = common::pg14();
+    let set = require_tool!(set_of(14), "pg_dump 14");
+    let _one = serial();
+    let mut s = direct(server, |_| {});
+    let path = out_dir(&s, "out").join("dbee.dump");
+    let done = s.run_blocking("database.export", json!({ "path": path, "format": "archive" }), T).unwrap();
+    assert_eq!(done["tool"]["path"], json!(set.path_of("pg_dump")), "{done}");
+    assert!(done["tool"]["version"].as_str().unwrap().starts_with("14."), "{done}");
+    assert_eq!(archive_tables(&set.path_of("pg_restore"), &path, "TABLE"), shop_tables(server, "r,p"));
+    assert_eq!(archive_tables(&set.path_of("pg_restore"), &path, "TABLE DATA"), shop_tables(server, "r"));
+}
+
+/// The export dialog says a ≥ 17 tool will be needed to read the file of a 17+ server, and not
+/// for pg14's.
+#[test]
+fn needs_tool17_set_for_pgnew() {
+    require_testdb!();
+    assert!(pgnew().major() >= 17, "pgnew is the newest Postgres");
+    let dialog = |s: &mut TestSession| {
+        s.run_blocking("database.export", json!({ "dialog": true }), T).unwrap();
+        match s.take_ui_requests().pop() {
+            Some(dbee_engine::UiRequest::Dialog { name: "exportDatabase", data }) => data,
+            other => panic!("{other:?}"),
+        }
+    };
+    let mut s = direct(pgnew(), |_| {});
+    assert_eq!(dialog(&mut s)["needsTool17"], true);
+    let mut s = direct(common::pg14(), |_| {});
+    assert_eq!(dialog(&mut s)["needsTool17"], false);
+}
+
+/// While `pg_dump` runs, the password is on neither its command line nor in its environment, and
+/// never in dbee's log; only the password file's path is.
+#[test]
+fn password_absent_from_cmdline_environ_and_log() {
+    require_testdb!();
+    let server = pgnew();
+    require_tool!(set_of(server.major()), format!("pg_dump {}", server.major()));
+    capture_log();
+    let _one = serial();
+    let password = pw();
+    let mut s = through_sshd(server);
+    let path = out_dir(&s, "out").join("dbee.dump");
+    let held = dbee_testkit::hold(server, "LOCK TABLE shop.orders IN ACCESS EXCLUSIVE MODE").unwrap();
+    let job = started(s.execute("database.export", json!({ "path": path })));
+    let pid = tool_pid(job);
+    let cmdline = proc_text(pid, "cmdline");
+    let environ = proc_text(pid, "environ");
+    assert!(!cmdline.contains(&password) && !environ.contains(&password), "{cmdline}\n{environ}");
+    assert!(environ.contains("PGPASSFILE=") && !environ.contains("PGPASSWORD"), "{environ}");
+    assert!(!environ.contains("HOME=") && !environ.contains("PATH="), "built, not inherited: {environ}");
+    drop(held);
+    s.wait(job, T).unwrap();
+    let log = LOG.lock().unwrap().clone();
+    assert!(log.contains("pg_dump"), "the run is logged: {log}");
+    assert!(!log.contains(&password), "{log}");
+}
+
+/// The loopback forward a tool used through SSH is closed once the job ended.
+#[test]
+fn forward_port_closed_after_the_job() {
+    require_testdb!();
+    let server = pgnew();
+    require_tool!(set_of(server.major()), format!("pg_dump {}", server.major()));
+    let _one = serial();
+    let mut s = through_sshd(server);
+    let path = out_dir(&s, "out").join("dbee.dump");
+    let held = dbee_testkit::hold(server, "LOCK TABLE shop.orders IN ACCESS EXCLUSIVE MODE").unwrap();
+    let job = started(s.execute("database.export", json!({ "path": path })));
+    let cmdline = proc_text(tool_pid(job), "cmdline");
+    assert!(cmdline.contains("hostaddr='127.0.0.1'") && cmdline.contains("host='pgnew'"), "{cmdline}");
+    let port: u16 = cmdline.split("port='").nth(1).and_then(|r| r.split('\'').next()).unwrap().parse().unwrap();
+    assert_ne!(port, server.port);
+    drop(held);
+    s.wait(job, T).unwrap();
+    until("the forward to close", || std::net::TcpStream::connect(("127.0.0.1", port)).is_err());
+}
+
+/// A cancel ends the tool and its backend on the server, and leaves no file and no part file.
+#[test]
+fn cancel_leaves_no_file_and_no_backend() {
+    require_testdb!();
+    let server = pgnew();
+    require_tool!(set_of(server.major()), format!("pg_dump {}", server.major()));
+    let _one = serial();
+    let mut s = through_sshd(server);
+    let dir = out_dir(&s, "out");
+    let held = dbee_testkit::hold(server, "LOCK TABLE shop.orders IN ACCESS EXCLUSIVE MODE").unwrap();
+    let job = started(s.execute("database.export", json!({ "path": dir.join("dbee.dump") })));
+    let (pid, name) = tool_of(job, &[]);
+    until("the tool's backend", || backends(server, &name) == "1");
+    let running = s.inspect()["transfers"][0].clone();
+    assert_eq!((&running["kind"], &running["cancellable"]), (&json!("databaseExport"), &json!(true)), "{running}");
+    // The tool is stopped, so its socket stays open and its own end cannot end the backend: only
+    // dbee's control connection can, before the tool is killed after the grace time.
+    let alive = || Path::new(&format!("/proc/{pid}")).exists() && !proc_text(pid, "stat").contains(" Z ");
+    assert!(std::process::Command::new("kill").args(["-STOP", &pid.to_string()]).status().unwrap().success());
+    let sent = s.run_blocking("export.cancel", json!({ "job": job.0 }), T).unwrap();
+    assert_eq!(sent["sent"], true);
+    until("the backend to end, or the tool", || backends(server, &name) == "0" || !alive());
+    assert!(alive(), "the backend ended only with the tool: the control connection did not end it");
+    let e = s.wait(job, T).unwrap_err();
+    assert_eq!(e.code(), "cancelled", "{e} {}", e.data());
+    assert_eq!(backends(server, &name), "0", "the backend is gone, though the lock is still held");
+    assert!(!Path::new(&format!("/proc/{pid}")).exists() || proc_text(pid, "stat").contains(" Z "), "the tool ended");
+    assert_eq!(files(&dir), Vec::<String>::new(), "no file, no part file");
+    drop(held);
+}
+
+/// Two windows on one server, each exporting, their jobs of the same number: a cancel in one ends
+/// only its own tool and backend; the other's export goes on and lands.
+#[test]
+fn cancel_ends_only_its_own_export() {
+    require_testdb!();
+    let server = pgnew();
+    require_tool!(set_of(server.major()), format!("pg_dump {}", server.major()));
+    let _one = serial();
+    let (mut one, mut two) = (direct(server, |_| {}), direct(server, |_| {}));
+    let (dir_one, dir_two) = (out_dir(&one, "out"), out_dir(&two, "out"));
+    let held = dbee_testkit::hold(server, "LOCK TABLE shop.orders IN ACCESS EXCLUSIVE MODE").unwrap();
+    let job_one = started(one.execute("database.export", json!({ "path": dir_one.join("a.dump") })));
+    let (pid_one, name_one) = tool_of(job_one, &[]);
+    let job_two = started(two.execute("database.export", json!({ "path": dir_two.join("b.dump") })));
+    let (pid_two, name_two) = tool_of(job_two, &[pid_one]);
+    assert_eq!(job_one, job_two, "the same job number in both windows");
+    assert_ne!(name_one, name_two);
+    until("both backends", || backends(server, &name_one) == "1" && backends(server, &name_two) == "1");
+    one.run_blocking("export.cancel", json!({ "job": job_one.0 }), T).unwrap();
+    assert_eq!(one.wait(job_one, T).unwrap_err().code(), "cancelled");
+    assert_eq!(backends(server, &name_one), "0");
+    assert_eq!(backends(server, &name_two), "1", "the other window's backend is untouched");
+    assert!(Path::new(&format!("/proc/{pid_two}")).exists(), "the other window's tool runs on");
+    drop(held);
+    let done = two.wait(job_two, T).unwrap_or_else(|e| panic!("{e} {}", e.data()));
+    assert_eq!(done["path"], json!(dir_two.join("b.dump")));
+    assert!(done["tables"].as_u64().unwrap() > 5, "its rows arrived: {done}");
+    assert_eq!(files(&dir_one), Vec::<String>::new());
+}
+
+/// With only the 14 tools on `DBEE_TOOLS_PATH` (an isolated run searches nowhere else), an export
+/// of pgnew is `toolMissing`, naming what is needed and why the 14 does not fit; not a tool failure.
+#[test]
+fn only_older_tools_is_tool_missing() {
+    require_testdb!();
+    let server = pgnew();
+    let set = require_tool!(set_of(14), "pg_dump 14");
+    let _one = serial();
+    let home = temp_home(None, None);
+    let dirs = vec![home.home.clone()];
+    let mut s = session_adjusted(|o| {
+        o.allowed_targets = Some(vec![("127.0.0.1".into(), server.port)]);
+        o.allowed_dirs = Some(dirs);
+    });
+    // The session's own home is not the one allowed above: export into the allowed one.
+    s.set_tool_dirs(vec![set.folder.clone()]);
+    let id = save(&mut s, server_config(server), Some(pw()));
+    open(&mut s, json!({ "id": id }));
+    let path = home.home.join("dbee.dump");
+    let e = s.run_blocking("database.export", json!({ "path": path }), T).unwrap_err();
+    assert_eq!(e.code(), "toolMissing", "{e} {}", e.data());
+    let d = e.data();
+    assert_eq!(d["needs"], json!({ "tool": "pg_dump", "atLeast": server.major().to_string() }));
+    assert_eq!(d["chosen"], Json::Null);
+    assert_eq!(d["found"].as_array().unwrap().len(), 1, "nothing outside DBEE_TOOLS_PATH: {d}");
+    assert_eq!(d["found"][0]["fits"], false);
+    assert_eq!(d["found"][0]["why"]["code"], "tooOld");
+    assert!(!path.exists());
+}
+
+/// libpq with the runner's TLS parameters, in every mode the test servers allow, on both majors:
+/// the certificate files dbee names but never makes (`require`, and `verify-full` with the CA) are
+/// read as absent, and the user's own `~/.postgresql` never counts.
+#[test]
+fn tls_modes_with_real_libpq() {
+    require_testdb!();
+    let ca = common::db().ca_file.clone();
+    for server in [common::pg14(), pgnew()] {
+        let Some(_) = set_of(server.major()) else {
+            require_tool!(None::<()>, format!("pg_dump {}", server.major()));
+            return;
+        };
+        let _one = serial();
+        for (mode, with_ca) in
+            [(SslMode::Disable, false), (SslMode::Prefer, false), (SslMode::Require, false), (SslMode::VerifyCa, true), (SslMode::VerifyFull, true)]
+        {
+            let mut s = direct(server, |c| {
+                c.ssl_mode = mode;
+                c.ca_file = with_ca.then(|| ca.clone());
+            });
+            let path = out_dir(&s, "out").join("s.sql");
+            let done = s.run_blocking("database.export", json!({ "path": path, "what": "structure", "format": "sql" }), T);
+            let done = done.unwrap_or_else(|e| panic!("{} {mode:?}: {e} {}", server.name, e.data()));
+            assert!(std::fs::read_to_string(&path).unwrap().contains("CREATE TABLE shop.orders"), "{} {mode:?}: {done}", server.name);
+        }
+    }
+}
+
+/// A real tool's failure is `toolFailed` with its first error line and its output, and the
+/// classifier does not make a missing database into a known cause.
+#[test]
+fn a_missing_database_is_tool_failed_with_its_output() {
+    require_testdb!();
+    let server = pgnew();
+    require_tool!(set_of(server.major()), format!("pg_dump {}", server.major()));
+    let _one = serial();
+    let mut s = direct(server, |_| {});
+    let dir = out_dir(&s, "out");
+    let e = s.run_blocking("database.export", json!({ "path": dir.join("x.dump"), "database": "m4_no_such_db" }), T).unwrap_err();
+    assert_eq!(e.code(), "toolFailed", "{e} {}", e.data());
+    let d = e.data();
+    assert_eq!((&d["tool"], &d["exit"]), (&json!("pg_dump"), &json!(1)), "{d}");
+    assert!(d["firstLine"].as_str().unwrap().contains("database \"m4_no_such_db\" does not exist"), "{d}");
+    assert!(d.get("known").is_none() && d.get("object").is_none(), "{d}");
+    let last = s.inspect()["lastTransfer"].clone();
+    assert_eq!(last["code"], "toolFailed");
+    assert!(last["command"].as_str().unwrap().contains("pg_dump") && !last["command"].as_str().unwrap().contains(&pw()), "{last}");
+    assert!(last["output"].as_str().unwrap().contains("does not exist"), "{last}");
+    assert_eq!(files(&dir), Vec::<String>::new());
+}
+
+/// A file already there is asked about at once; with `force` it is replaced.
+#[test]
+fn a_file_there_needs_confirm_then_force_replaces_it() {
+    require_testdb!();
+    let server = pgnew();
+    require_tool!(set_of(server.major()), format!("pg_dump {}", server.major()));
+    let _one = serial();
+    let mut s = direct(server, |_| {});
+    let path = out_dir(&s, "out").join("s.sql");
+    std::fs::write(&path, "old").unwrap();
+    let e = s.execute("database.export", json!({ "path": path, "format": "sql", "what": "structure" })).unwrap_err();
+    assert_eq!((e.code(), e.data()["what"].as_str()), ("needsConfirm", Some("overwriteFile")), "{e} {}", e.data());
+    s.run_blocking("database.export", json!({ "path": path, "format": "sql", "what": "structure", "force": true }), T).unwrap();
+    assert!(std::fs::read_to_string(&path).unwrap().contains("PostgreSQL database dump"));
+}

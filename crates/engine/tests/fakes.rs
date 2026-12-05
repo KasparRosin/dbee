@@ -344,18 +344,19 @@ fn fake_failure_answers_each_m4_error_code() {
     assert_eq!(e.code(), "badParams");
 }
 
-/// `database.findTools` and the dialogs as each tool state makes them (arch §3.2), on Postgres.
+/// `database.findTools` and the dialogs as each tool state makes them (arch §3.2), on MySQL 8.0:
+/// Postgres's `database.export` is real since M4.27, so its fake no longer answers there.
 #[cfg(feature = "fakes")]
 #[test]
 fn fake_tools_found_missing_sandboxed_refused() {
-    dbee_testkit::require_testdb!();
-    let mut s = connected_to(&common::pg14_target());
+    let db = dbee_testkit::require_testdb!();
+    let mut s = connected_to(&dbee_testkit::target(db.server("mysql80").unwrap()));
     arm(&mut s, json!({}));
     let found = run(&mut s, "database.findTools", json!({}));
     assert_eq!(keys(&found), ["chosen", "family", "found", "install", "needs", "refusal", "sandboxed"]);
     assert_eq!(
         (&found["family"], &found["needs"]["tool"], &found["refusal"], &found["sandboxed"]),
-        (&json!("postgres"), &json!("pg_dump"), &Json::Null, &json!(false))
+        (&json!("mysql"), &json!("mysqldump"), &Json::Null, &json!(false))
     );
     assert_eq!(found["chosen"]["path"], found["found"][0]["path"]);
     assert!(
