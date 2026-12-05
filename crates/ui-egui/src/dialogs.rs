@@ -109,10 +109,11 @@ impl Stopped {
                 (named("Importing into ", &database, " is still running."), named("Stopping the import into ", &database, "…"))
             }
         };
-        let (close, quit) = match t.kind {
-            TransferKind::Export | TransferKind::DatabaseExport => ("Stopping it leaves no file.", "Quitting stops it, and no file is left."),
-            TransferKind::Import => ("Stopping it writes nothing.", "Quitting stops it. Nothing is written."),
-            TransferKind::DatabaseImport => ("Stopping it changes nothing.", "Quitting stops it, and nothing is changed."),
+        let (close, quit) = match (t.kind, &t.from, &file) {
+            (TransferKind::Export, TransferFrom::Schema(_), None) => ("Stopping it leaves no files.", "Quitting stops it, and no files are left."),
+            (TransferKind::Export | TransferKind::DatabaseExport, ..) => ("Stopping it leaves no file.", "Quitting stops it, and no file is left."),
+            (TransferKind::Import, ..) => ("Stopping it writes nothing.", "Quitting stops it. Nothing is written."),
+            (TransferKind::DatabaseImport, ..) => ("Stopping it changes nothing.", "Quitting stops it, and nothing is changed."),
         };
         Stopped { job: t.job, connection: t.connection, export: t.kind.is_export(), lead, close, quit, waiting }
     }

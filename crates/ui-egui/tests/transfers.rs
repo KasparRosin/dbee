@@ -532,6 +532,23 @@ fn files_already_in_the_folder_are_replaced_after_one_note() {
 }
 
 #[test]
+fn closing_while_several_tables_export_says_no_files_are_left() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = on_orders(db);
+    ui.execute("test.fakeTransfer", json!({ "ms": 60000, "stopMs": 300 }));
+    tables_dialog(&mut ui);
+    let folder = ui.home.home.join("several");
+    type_folder(&mut ui, &folder);
+    ui.click("dialog-ok");
+    ui.until("the export running", |ui| !transfers(ui).is_empty());
+    menu(&mut ui, "File", "connection.close");
+    assert_eq!(dialog(&mut ui), json!("confirm"));
+    let text = ui.value("dialog-text");
+    assert!(text.as_str().is_some_and(|t| t.ends_with(" Stopping it leaves no files.")), "files, for several tables: {text}");
+    ui.click("dialog-cancel");
+}
+
+#[test]
 fn the_schema_row_spins_and_cancels_its_export() {
     let db = dbee_testkit::require_testdb!();
     let mut ui = on_orders(db);
