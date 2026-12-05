@@ -561,6 +561,8 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut DatabaseForm, tool: &Tool, pi
     if form.file.picked(pickers) {
         form.file.typed = true;
     }
+    // An open list takes Enter: it never presses EXPORT.
+    let listing = egui::Popup::is_any_open(ctx);
     let short = ctx.content_rect().height() < SHORT_WINDOW;
     let there = form.file.there();
     let says = tool_says(tool, form.tool_name(), &form.server);
@@ -683,7 +685,7 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut DatabaseForm, tool: &Tool, pi
         tags.tag_value_as(button.tag, &r, button.label, button.enabled);
     }
     let live = shown.buttons.first().is_some_and(|(b, _)| b.enabled);
-    let enter = entered || (ctx.memory(|m| m.focused().is_none()) && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Enter)));
+    let enter = entered || (!listing && ctx.memory(|m| m.focused().is_none()) && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Enter)));
     if choose {
         let ask = form.ask();
         form.file.choose(pickers, ask, ctx);

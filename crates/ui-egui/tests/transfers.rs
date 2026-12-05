@@ -138,6 +138,38 @@ fn type_file(ui: &mut Ui, path: &std::path::Path) {
     ui.frame();
 }
 
+/// DELIMITER picks a value each time the dialog opens, not only the first: a click on a row of
+/// the open list lands on the list, above the dialog. With the list open, Enter never presses
+/// EXPORT.
+#[test]
+fn delimiter_picks_every_time_the_dialog_opens() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = on_orders(db);
+    ui.execute("test.fakeTransfer", json!({}));
+    for (row, value) in [("semicolon", ";"), ("tab", "\t"), ("comma", ",")] {
+        export_dialog(&mut ui);
+        ui.click("dialog-delimiter");
+        ui.frame();
+        ui.click(&format!("dialog-delimiter-{row}"));
+        ui.frame();
+        assert_eq!(ui.value("dialog-delimiter"), json!(value), "{row} picked");
+        ui.click("dialog-file");
+        ui.frame();
+        ui.key("Escape");
+        ui.frame();
+        assert!(dialog(&mut ui).is_null(), "closed");
+    }
+    export_dialog(&mut ui);
+    ui.click("dialog-delimiter");
+    ui.frame();
+    assert!(ui.tag("dialog-delimiter-tab").is_some(), "the list is open");
+    ui.key("Enter");
+    ui.frame();
+    ui.frame();
+    assert!(transfers(&mut ui).is_empty(), "Enter with the list open started no export");
+    assert_eq!(dialog(&mut ui), json!("export"), "the dialog stays");
+}
+
 #[test]
 fn the_export_dialog_opens_prefilled() {
     let db = dbee_testkit::require_testdb!();
