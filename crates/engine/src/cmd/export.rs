@@ -35,7 +35,7 @@ use serde_json::json;
 
 use super::query::NO_RESULT;
 use super::table::NO_TABLE_TAB;
-use super::{CommandSpec, NO_QUERY_TAB, bad, comes_later, connected, dialog_param, disabled, needed_connection, needed_path, needs_db, p};
+use super::{CommandSpec, NO_QUERY_TAB, bad, connected, dialog_param, disabled, needed_connection, needed_path, needs_db, p};
 use crate::jobs::{Stop, stoppable};
 use crate::transfers::{Started, TransferFrom, TransferKind, cancelled, db_failed, file_failed};
 use crate::{EngineError, Json, Need, Outcome, Session, Tab, TabId, UiRequest, Which};
@@ -195,7 +195,7 @@ fn table_export(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> 
     // tests drive a timed fake export (`test.fakeTransfer`).
     #[cfg(feature = "fakes")]
     if s.fakes.is_some() {
-        return Err(comes_later());
+        return Err(super::comes_later());
     }
     let part = part_file(s, &path, p::bool_or(params, "force", false)?)?;
     let stop = Arc::new(Stop::default());
@@ -451,7 +451,7 @@ fn export_tables(s: &mut Session, params: &Json) -> Result<Outcome, EngineError>
     }
     #[cfg(feature = "fakes")]
     if s.fakes.is_some() {
-        return Err(comes_later());
+        return Err(super::comes_later());
     }
     // The folder, made when it is not there (the dialog suggests a new one); removed again when
     // the export does not end well.
@@ -785,7 +785,7 @@ fn query_export(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> 
     }
     #[cfg(feature = "fakes")]
     if s.fakes.is_some() {
-        return Err(comes_later());
+        return Err(super::comes_later());
     }
     let part = part_file(s, &path, p::bool_or(params, "force", false)?)?;
     let stop = Arc::new(Stop::default());
