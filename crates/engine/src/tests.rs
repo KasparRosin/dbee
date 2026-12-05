@@ -665,7 +665,7 @@ fn a_query_run_left_unapplied_leaves_the_database_not_known() {
     assert_eq!(c.transaction, Some(unknown));
 }
 
-/// M4.39: an import tab opens (one per target: opening it again brings it forward), is listed
+/// An import tab opens (one per target: opening it again brings it forward), is listed
 /// with its kind and title, keeps its place across a reconnect with its preview's job dropped,
 /// and closes as any tab does, by itself or with its connection.
 #[test]

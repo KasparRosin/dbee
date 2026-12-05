@@ -4,9 +4,8 @@
 //!
 //! Import is a page: `dialog: true` on `table.import` and `schema.importNewTable` opens or
 //! focuses an **import tab** ([`ImportTab`]) and returns `{tab}`, and each `import.preview` on it
-//! replaces the tab's draft ([`ImportDraft`]). The `Tab::Import` variant does not exist yet (it
-//! needs the window's matches at the same time), so until it does `dialog: true` answers
-//! [`super::COMES_LATER`] like every other run. The params' shapes are parsed; the
+//! replaces the tab's draft ([`ImportDraft`]). These commands do not open a
+//! `Tab::Import` yet: `dialog: true` answers [`super::COMES_LATER`] like every other run. The params' shapes are parsed; the
 //! mapping's rules (`badMapping`) are not checked yet.
 
 use std::path::PathBuf;
@@ -65,7 +64,7 @@ pub(crate) const SPECS: &[CommandSpec] = &[
     },
 ];
 
-// ---- the import tab's types (the `Tab::Import` variant will hold them) ---------------------------
+// ---- the import tab's types (`Tab::Import` holds them) -------------------------------------------
 
 /// What an import tab imports into.
 #[derive(Clone, Debug, PartialEq, Eq)]
