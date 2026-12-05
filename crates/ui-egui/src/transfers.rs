@@ -37,7 +37,7 @@ use crate::tree::thousands;
 pub(crate) const OPEN_TABLE_FIRST: &str = "Open a table first.";
 
 /// The commands of the export and import entries (menus and right-click), whose reasons [`words`] says.
-pub(crate) const ENTRIES: &[&str] =
+pub const ENTRIES: &[&str] =
     &["table.export", "table.import", "schema.exportTables", "schema.importNewTable", "query.export", "database.export", "database.import"];
 
 /// Why a query result's export is off while its query runs: the result bar's EXPORT and Query ▸
@@ -49,7 +49,7 @@ const ON_TABLE_TAB: &[&str] = &["table.export", "table.import"];
 
 /// An engine reason in plain words: `read-only connection` → `This connection is read-only.`,
 /// `an export is running` → `An export is already running.`; a reason it doesn't know, as a sentence.
-pub(crate) fn words(reason: &str) -> String {
+pub fn words(reason: &str) -> String {
     match reason {
         READ_ONLY => "This connection is read-only.".into(),
         EXPORT_RUNNING => "An export is already running.".into(),
