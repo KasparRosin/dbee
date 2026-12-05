@@ -1569,3 +1569,22 @@ fn a_missing_restore_tool_comes_first_in_the_small_window() {
     assert!(tool.bottom() < 420.0, "in view");
     assert!(!enabled(&mut ui, "dialog-ok"));
 }
+
+/// `ui.inspect` names the widget that has the keyboard (`focused: true`), so a client can follow
+/// the Tab order.
+#[test]
+fn inspect_names_the_focused_widget() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = on_orders(db);
+    ui.execute("test.fakeTransfer", json!({}));
+    export_dialog(&mut ui);
+    ui.frame();
+    let focused: Vec<String> = ui.inspect()["automation"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|t| t["focused"] == true)
+        .filter_map(|t| t["id"].as_str().map(str::to_owned))
+        .collect();
+    assert_eq!(focused, ["dialog-format-csv"], "one widget, the one with the keyboard");
+}
