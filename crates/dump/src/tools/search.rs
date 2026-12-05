@@ -160,9 +160,12 @@ pub fn search(env: &ToolEnv, family: ToolFamily) -> Search {
             }
             let file = source.folder.join(format!("{name}{suffix}"));
             let Some(real) = runnable(&file) else { continue };
+            if !confined_in(env, &real) {
+                continue;
+            }
             if family == ToolFamily::Postgres {
                 let restore = source.folder.join(format!("{}{suffix}", PG_SET[1]));
-                if runnable(&restore).is_none() {
+                if !runnable(&restore).is_some_and(|r| confined_in(env, &r)) {
                     continue;
                 }
             }
@@ -174,6 +177,11 @@ pub fn search(env: &ToolEnv, family: ToolFamily) -> Search {
         }
     }
     Search { found, sandboxed: false }
+}
+
+/// Whether the real file `real` lies in one of an isolated run's folders ([`ToolEnv::confined`]).
+fn confined_in(env: &ToolEnv, real: &Path) -> bool {
+    env.confined.as_ref().is_none_or(|dirs| dirs.iter().any(|d| real.starts_with(d)))
 }
 
 /// The folders in search order, absolute ones only.

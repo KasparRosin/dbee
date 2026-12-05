@@ -45,7 +45,7 @@ fn family_of(kind: DbKind) -> Option<ToolFamily> {
 pub(super) fn tool_env(s: &Session, family: ToolFamily) -> ToolEnv {
     let picks: Vec<_> = load_tool_pick(s.config_dir.as_deref(), family).map(|p| (family, p)).into_iter().collect();
     match &s.allowed_dirs {
-        Some(_) => ToolEnv::listed_only(s.tool_dirs.clone(), picks),
+        Some(allowed) => ToolEnv::listed_only(s.tool_dirs.clone(), picks, allowed),
         None => ToolEnv::of_this_machine(s.tool_dirs.clone(), picks),
     }
 }

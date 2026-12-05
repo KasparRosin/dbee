@@ -60,6 +60,8 @@ fn alive(pid: u32) -> bool {
 
 /// Postgres 18's `pg_dump`, exactly that major.
 fn pg_dump_18() -> Option<PathBuf> {
+    // The search starts programs: never while a stub is being written.
+    let _forking = FORKS.read().unwrap_or_else(std::sync::PoisonError::into_inner);
     let env = ToolEnv::of_this_machine(Vec::new(), Vec::new());
     search(&env, ToolFamily::Postgres)
         .found
@@ -71,6 +73,7 @@ fn pg_dump_18() -> Option<PathBuf> {
 /// `name` beside the first `mysqldump` that reports MySQL itself: a MariaDB package's
 /// `mysqldump` or `my_print_defaults`, earlier on `PATH`, is never taken for MySQL's.
 fn mysql_tool(name: &str) -> Option<PathBuf> {
+    let _forking = FORKS.read().unwrap_or_else(std::sync::PoisonError::into_inner);
     let env = ToolEnv::of_this_machine(Vec::new(), Vec::new());
     search(&env, ToolFamily::Mysql)
         .found
