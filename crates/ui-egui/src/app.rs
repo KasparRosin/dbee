@@ -271,6 +271,8 @@ impl std::fmt::Debug for UiJob {
 /// What only the window keeps.
 #[derive(Debug)]
 pub(crate) struct View {
+    /// Each import page's own state ([`crate::import_tab`]).
+    pub imports: std::collections::HashMap<dbee_engine::TabId, crate::import_tab::Page>,
     /// The value panel shows ([`crate::value_panel`]).
     pub value_panel: bool,
     /// The value panel wraps its text (WRAP, `ui.toggleValueWrap`); off, it scrolls sideways.
@@ -330,6 +332,7 @@ impl View {
             after_stop: None,
             tool_search_failed: None,
             sent_database: None,
+            imports: std::collections::HashMap::new(),
             notices: VecDeque::new(),
             notices_dropped: 0,
             leftovers_told: Vec::new(),
