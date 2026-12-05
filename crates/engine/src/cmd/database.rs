@@ -692,7 +692,12 @@ fn import(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
     let id = needed_connection(s, params)?;
     let database = database_of(s, id, params)?;
     if dialog_param(params)? {
-        let data = json!({ "connection": id, "database": database, "folder": load_folder(s.config_dir.as_deref(), Folder::Import) });
+        let data = json!({
+            "connection": id,
+            "database": database,
+            "folder": load_folder(s.config_dir.as_deref(), Folder::Import),
+            "replaceRefused": replace_refused(s, id),
+        });
         return open_dialog(s, "importDatabase", data);
     }
     needed_path(s, params, "path")?;
@@ -702,6 +707,27 @@ fn import(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
     tables_param(params, "tables")?;
     p::bool_or(params, "keepOwners", false)?;
     Err(comes_later())
+}
+
+/// Why REPLACE cannot start on connection `id` as things stand, `None` when it can: the import
+/// dialog's `replaceRefused`, so it says so before IMPORT. A replace interrupted earlier must be
+/// undone first; a replace ends the connection's transaction and reloads its tables, so an open
+/// transaction and changes staged in a table tab would be lost.
+fn replace_refused(s: &Session, id: ConnectionId) -> Option<Words> {
+    if let Some(l) = s.state.leftovers.iter().find(|l| l.connection == id) {
+        let message = format!("An earlier replace of {} was interrupted. Undo it before replacing again.", l.target);
+        return Some(Words::new("interruptedReplace", message));
+    }
+    let c = s.state.connection(Which::Id(id))?;
+    if c.transaction().is_some() {
+        return Some(Words::new("openTransaction", "A transaction is open on this connection. Commit or roll it back before replacing."));
+    }
+    let tabs = s.state.tabs.iter().filter(|t| t.connection() == Some(id) && matches!(t, crate::state::Tab::Table(t) if t.has_staged_edits())).count();
+    if tabs > 0 {
+        let which = if tabs == 1 { "A table tab has".to_owned() } else { format!("{tabs} table tabs have") };
+        return Some(Words::new("stagedEdits", format!("{which} changes not applied. Apply or discard them before replacing.")));
+    }
+    None
 }
 
 fn inspect_file(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {

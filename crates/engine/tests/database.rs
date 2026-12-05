@@ -694,3 +694,27 @@ fn each_format_fits_by_its_own_choice() {
         "{state}"
     );
 }
+
+/// The import dialog's data for the session's connection.
+fn import_dialog_of(s: &mut TestSession) -> Json {
+    s.run_blocking("database.import", json!({ "dialog": true }), T).unwrap();
+    match s.take_ui_requests().pop() {
+        Some(dbee_engine::UiRequest::Dialog { name: "importDatabase", data }) => data,
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn import_dialog_says_why_replace_cannot_start() {
+    require_testdb!();
+    let mut s = common::connected();
+    assert_eq!(import_dialog_of(&mut s)["replaceRefused"], Json::Null);
+    common::run(&mut s, "tab.newQuery", json!({ "text": "BEGIN" }));
+    common::run(&mut s, "query.run", json!({}));
+    let data = import_dialog_of(&mut s);
+    assert_eq!(data["replaceRefused"]["code"], "openTransaction", "{data}");
+    assert!(data["replaceRefused"]["message"].as_str().is_some_and(|m| m.contains("Commit or roll it back")), "{data}");
+    common::run(&mut s, "query.setText", json!({ "text": "ROLLBACK" }));
+    common::run(&mut s, "query.run", json!({}));
+    assert_eq!(import_dialog_of(&mut s)["replaceRefused"], Json::Null);
+}
