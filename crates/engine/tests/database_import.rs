@@ -266,7 +266,7 @@ fn import_err(s: &mut TestSession, params: Json) -> dbee_engine::EngineError {
     }
 }
 
-/// The architecture review's file, through the real command: its own `COMMIT` cannot end dbee's
+/// A file that carries its own `COMMIT`, through the real command: that `COMMIT` cannot end dbee's
 /// transaction early, the refusal after it rolls everything back, and the new database is gone.
 #[test]
 fn a_file_with_its_own_commit_changes_nothing_and_leaves_no_database() {
