@@ -434,6 +434,7 @@ impl ExportForm {
             }
             EngineError::Db { code: "config" | "file", .. } | EngineError::BadParams { .. } => {
                 self.error = Some(crate::app::notice_text(e));
+                self.error_seen = None;
                 true
             }
             _ => false,
@@ -759,21 +760,19 @@ fn differs(ui: &mut Ui, items: &[(String, String)], tags: &mut Tags) {
     ui.add_space(DIALOG_BODY_GAP);
 }
 
-/// EXPORT pressed: the params (several tables' new folder made), or the reason under FILE.
+/// EXPORT pressed: the params (several tables' new folder made), or the reason under FILE,
+/// scrolled into view each time, the same words too (the user may have scrolled away).
 fn export(form: &mut ExportForm) -> Act {
-    match form.params() {
+    let why = match form.params() {
         Ok(params) => match form.make_folder() {
-            Ok(()) => Act::Export(form.command(), params),
-            Err(why) => {
-                form.error = Some(why);
-                Act::None
-            }
+            Ok(()) => return Act::Export(form.command(), params),
+            Err(why) => why,
         },
-        Err(why) => {
-            form.error = Some(why.to_owned());
-            Act::None
-        }
-    }
+        Err(why) => why.to_owned(),
+    };
+    form.error = Some(why);
+    form.error_seen = None;
+    Act::None
 }
 
 /// The options row of `form`'s format: as tall as [`OPTIONS_H`] whatever it holds, or in a short
@@ -988,6 +987,17 @@ mod tests {
         assert!(folder.is_dir(), "made on EXPORT");
         assert_eq!(civil(1_796_481_120), "2026-12-05-1432");
         assert_eq!(civil(0), "1970-01-01-0000");
+    }
+
+    /// Every refusal under FILE is scrolled into view, the same words again too: the user may
+    /// have scrolled away since.
+    #[test]
+    fn every_refusal_is_scrolled_into_view() {
+        let mut form = ExportForm::new(&data(), true);
+        form.file = "/nowhere-dbee-test/x/o.csv".into();
+        form.error_seen = Some(NO_FOLDER.into());
+        assert!(matches!(export(&mut form), Act::None));
+        assert_eq!((form.error.as_deref(), form.error_seen.as_deref()), (Some(NO_FOLDER), None), "to be scrolled to again");
     }
 
     #[test]

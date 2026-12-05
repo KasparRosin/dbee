@@ -260,6 +260,7 @@ impl DatabaseForm {
             }
             EngineError::Db { code: "config" | "file", .. } | EngineError::BadParams { .. } => {
                 self.error = Some(crate::app::notice_text(e));
+                self.error_seen = None;
                 true
             }
             _ => false,
