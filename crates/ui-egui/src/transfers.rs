@@ -142,11 +142,16 @@ fn hover(t: &Transfer, whole: Option<&Whole>, object: Option<&str>, rows: Option
         _ if export => "Exporting".to_owned(),
         _ => "Importing".to_owned(),
     };
+    // A database import names the database it goes into.
+    let into = match (&t.from, export) {
+        (dbee_engine::transfers::TransferFrom::Database(Some(d)), false) if !d.is_empty() => format!(" into {d}"),
+        _ => String::new(),
+    };
     let with = whole.and_then(|w| w.tool.as_deref()).map(|tool| format!(" with {tool}")).unwrap_or_default();
     let to = match (export, file.is_empty()) {
         (_, true) => with,
         (true, false) => format!(" to {file}{with}"),
-        (false, false) => format!(" {file}"),
+        (false, false) => format!(" {file}{into}"),
     };
     match (share, object) {
         (Some(Share::Items { done, total }), Some(o)) => format!("{verb}{to}: {o}, {done} of {total}."),
