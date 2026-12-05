@@ -109,10 +109,11 @@ impl Stopped {
                 (named("Importing into ", &database, " is still running."), named("Stopping the import into ", &database, "…"))
             }
         };
-        let (close, quit) = match t.kind {
-            TransferKind::Export | TransferKind::DatabaseExport => ("Stopping it leaves no file.", "Quitting stops it, and no file is left."),
-            TransferKind::Import => ("Stopping it writes nothing.", "Quitting stops it. Nothing is written."),
-            TransferKind::DatabaseImport => ("Stopping it changes nothing.", "Quitting stops it, and nothing is changed."),
+        let (close, quit) = match (t.kind, &t.from, &file) {
+            (TransferKind::Export, TransferFrom::Schema(_), None) => ("Stopping it leaves no files.", "Quitting stops it, and no files are left."),
+            (TransferKind::Export | TransferKind::DatabaseExport, ..) => ("Stopping it leaves no file.", "Quitting stops it, and no file is left."),
+            (TransferKind::Import, ..) => ("Stopping it writes nothing.", "Quitting stops it. Nothing is written."),
+            (TransferKind::DatabaseImport, ..) => ("Stopping it changes nothing.", "Quitting stops it, and nothing is changed."),
         };
         Stopped { job: t.job, connection: t.connection, export: t.kind.is_export(), lead, close, quit, waiting }
     }
@@ -138,7 +139,7 @@ pub(crate) struct AfterStop {
     rerun: Rerun,
     until: Instant,
     /// What the notice says when the transfer outlives the wait: `An export to orders.csv is still
-    /// stopping…`.
+    /// running. It is still stopping, so dbee stayed connected to Shop: …`.
     still: Words,
 }
 
@@ -513,7 +514,8 @@ fn transfer_of<'a>(app: &'a DbeeApp, rerun: &Rerun) -> Option<&'a Transfer> {
 }
 
 /// A close waiting for its stopped transfer: once the transfer has ended it runs again unforced
-/// (its other questions still asked); past [`AfterStop::until`] forced. The quit's waiting prompt
+/// (its other questions still asked). Past [`AfterStop::until`] a quit goes on forced; a
+/// disconnect does not run, and a notice naming the connection says so. The quit's waiting prompt
 /// closes then. A rerun asks for the next frame: the window draws one only on input or when asked,
 /// and a quit goes on only in a frame.
 fn after_stop(app: &mut DbeeApp, ctx: &egui::Context) {
@@ -743,7 +745,13 @@ pub(crate) fn show(app: &mut DbeeApp, ctx: &egui::Context) {
             app.start(cancel, json!({ "job": stopped.job }), Origin::Menu);
             let until = Instant::now().checked_add(STOP_WAIT).unwrap_or_else(Instant::now);
             let rerun = on_connection(rerun, stopped.connection);
-            let still = stopped.lead.clone().plain(" It is still stopping, so dbee stayed connected: disconnect again once it has stopped.");
+            let name = app.session.state().connection(Which::Id(stopped.connection)).map(|c| c.config.display_name()).unwrap_or_default();
+            let still = stopped
+                .lead
+                .clone()
+                .plain(" It is still stopping, so dbee stayed connected to ")
+                .name(name)
+                .plain(": disconnect again once it has stopped.");
             let after = AfterStop { job: stopped.job, rerun, until, still };
             if after.rerun.origin == Origin::Quit {
                 app.view.dialog = Some(Dialog::Waiting { stopped, after });
@@ -861,7 +869,7 @@ fn export_database(app: &mut DbeeApp, ctx: &egui::Context) {
 
 /// Export database's job `job` ended with `result`: a `toolMissing` or `toolRefused` it ended
 /// with reopens its dialog, as it was, with the tool block or the refusal in the tool line's
-/// place (plan §7 correction 11: the tool is looked for inside the job, so these come late), when
+/// place (the export may look for its tool inside the job, so these can come late), when
 /// no other dialog shows. `true` when it did; the form kept for the job is dropped either way.
 pub(crate) fn reopened(app: &mut DbeeApp, job: Option<JobId>, result: &Result<Json, EngineError>) -> bool {
     let Some((sent, _)) = &app.view.sent_database else { return false };
