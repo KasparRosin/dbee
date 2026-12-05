@@ -153,6 +153,7 @@ pub fn tab_title(tab: &Tab) -> String {
             n => format!("{} [{n}]", t.table.name),
         },
         Tab::Query(q) => q.title.clone(),
+        Tab::Import(_) => tab.title(),
     }
 }
 
@@ -161,6 +162,7 @@ pub(crate) fn dirty(tab: &Tab) -> bool {
     match tab {
         Tab::Table(t) => t.has_staged_edits(),
         Tab::Query(q) => !q.text.trim().is_empty(),
+        Tab::Import(_) => false,
     }
 }
 
@@ -169,6 +171,7 @@ pub(crate) fn jobs(tab: &Tab) -> Vec<JobId> {
     match tab {
         Tab::Table(t) => [t.loading, t.counting, t.applying, t.structure.loading].into_iter().flatten().collect(),
         Tab::Query(q) => q.running.into_iter().collect(),
+        Tab::Import(i) => [i.previewing, i.running].into_iter().flatten().collect(),
     }
 }
 
@@ -203,6 +206,8 @@ pub fn live_job(session: &Session) -> Option<LiveJob> {
             }
         }
         Tab::Query(q) => q.running.map(|j| job("Running ", &q.title, "query.cancel", j)),
+        // Its import is a transfer: the footer shows it as one.
+        Tab::Import(_) => None,
     }
 }
 
@@ -608,13 +613,13 @@ fn strip(app: &mut DbeeApp, ui: &mut egui::Ui, acts: &mut Vec<Act>) -> f32 {
 /// The active tab's body (see the module docs) from `top`, the strip's line, or the ways to start
 /// when no tab is open. Whether the tab drew the value panel.
 fn body(app: &mut DbeeApp, ui: &mut egui::Ui, top: f32, acts: &mut Vec<Act>) -> bool {
-    let active = app.session.state().active_tab().map(|tab| (tab.id(), matches!(tab, Tab::Query(_))));
-    if active.is_none_or(|(_, query)| !query) {
+    let active = app.session.state().active_tab().map(|tab| (tab.id(), matches!(tab, Tab::Query(_)), matches!(tab, Tab::Import(_))));
+    if active.is_none_or(|(_, query, _)| !query) {
         // The next query tab to become the active one takes the keyboard.
         app.view.work.focused_query = None;
         app.view.query_cursor = None;
     }
-    let Some((id, query)) = active else {
+    let Some((id, query, import)) = active else {
         no_tab(app, ui, acts);
         return false;
     };
@@ -622,7 +627,12 @@ fn body(app: &mut DbeeApp, ui: &mut egui::Ui, top: f32, acts: &mut Vec<Act>) -> 
     let room = ui.available_rect_before_wrap();
     let content = Rect::from_min_max(egui::pos2(room.left(), top.min(room.top())), room.max);
     let mut ui = ui.new_child(egui::UiBuilder::new().id_salt("dbee-tab-body").max_rect(content).layout(Layout::top_down(Align::Min)));
-    if query { query_tab::show(app, &mut ui, id) } else { table_tab::show(app, &mut ui, id) }
+    match (query, import) {
+        (true, _) => query_tab::show(app, &mut ui, id),
+        // The import page (ui-work S6) comes in its place.
+        (_, true) => false,
+        _ => table_tab::show(app, &mut ui, id),
+    }
 }
 
 /// The ways to start with no tab open, in order: the words, and the command.
