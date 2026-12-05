@@ -98,46 +98,51 @@ impl Tunnel {
 
 /// Accepts up to `max_accepts` connections that `gate` admits and hands each to `handle` on a task
 /// of its own; a connection the gate refuses is closed at once and uses up no accept (after
-/// [`REFUSED_MAX`] of them the listener closes). The listener is closed as the last one is taken,
-/// before it is handled. A failed accept counts too, so a broken listener cannot spin. Ends when
-/// every handler has ended; cancelling it cancels them. Public for the other handlers of a
-/// loopback listener (`dbee-dump`'s TLS bridge), so the limit, the gate and the lifetime are kept
-/// in one place.
+/// [`REFUSED_MAX`] of them the listener closes). Each connection is decided on a task of its own,
+/// so one that waits for the gate (another process's, before the program is known) never holds
+/// up the program's; at most [`REFUSED_MAX`] wait at once. The listener is closed as the last one
+/// is taken, before it is handled, and connections still waiting for the gate then are closed. A
+/// failed accept counts too, so a broken listener cannot spin. Ends when every handler has ended;
+/// cancelling it cancels them. Public for the other handlers of a loopback listener
+/// (`dbee-dump`'s TLS bridge), so the limit, the gate and the lifetime are kept in one place.
 pub async fn serve<F, H>(listener: TcpListener, max_accepts: usize, gate: Arc<Gate>, handle: H)
 where
     H: Fn(TcpStream) -> F,
     F: Future<Output = ()> + Send + 'static,
 {
     let mut handlers = JoinSet::new();
-    let mut listener = Some(listener);
+    let mut deciding: JoinSet<Option<TcpStream>> = JoinSet::new();
     let (mut taken, mut refused) = (0usize, 0usize);
     while taken < max_accepts {
-        let Some(open) = listener.as_ref() else { break };
-        let accepted = open.accept().await;
-        let client = match accepted {
-            Ok((client, _)) if gate.admits(&client).await => Some(client),
-            Ok(_) => {
-                refused = refused.saturating_add(1);
-                if refused >= REFUSED_MAX {
-                    log::warn!("ssh: a loopback listener closed after {REFUSED_MAX} connections from other processes");
-                    break;
+        tokio::select! {
+            accepted = listener.accept(), if deciding.len() < REFUSED_MAX => match accepted {
+                Ok((client, _)) => {
+                    let gate = Arc::clone(&gate);
+                    deciding.spawn(async move { gate.admits(&client).await.then_some(client) });
                 }
-                continue;
-            }
-            Err(e) => {
-                log::warn!("ssh: the forward could not accept a connection: {e}");
-                None
-            }
-        };
-        taken = taken.saturating_add(1);
-        if taken >= max_accepts {
-            listener = None;
-        }
-        if let Some(client) = client {
-            handlers.spawn(handle(client));
+                Err(e) => {
+                    log::warn!("ssh: the forward could not accept a connection: {e}");
+                    taken = taken.saturating_add(1);
+                }
+            },
+            Some(decided) = deciding.join_next(), if !deciding.is_empty() => match decided {
+                Ok(Some(client)) => {
+                    taken = taken.saturating_add(1);
+                    handlers.spawn(handle(client));
+                }
+                _ => {
+                    refused = refused.saturating_add(1);
+                    if refused >= REFUSED_MAX {
+                        log::warn!("ssh: a loopback listener closed after {REFUSED_MAX} connections from other processes");
+                        break;
+                    }
+                }
+            },
         }
     }
     drop(listener);
+    // Connections still waiting for the gate are closed with their tasks.
+    deciding.shutdown().await;
     while handlers.join_next().await.is_some() {}
 }
 
