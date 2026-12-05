@@ -26,12 +26,14 @@
 //! `import-key-line` (value: the line in the choice's place), `import-rows`, `import-cancel`,
 //! `import-run` (value `{state}`; off with the reason on hover).
 
-use dbee_engine::cmd::import::{DateOrder, Decimal, EncodingFound, FileFormat, ImportDraft};
-use dbee_engine::{Json, Tab, TabId};
+use dbee_engine::cmd::import::{DateOrder, Decimal, EncodingFound, FileFormat, ImportDraft, ImportInto};
+use dbee_engine::transfers::TransferFrom;
+use dbee_engine::{EngineError, Json, Tab, TabId};
 use egui::{Align, Layout, Rect, ScrollArea, Sense, UiBuilder, pos2, vec2};
 use serde_json::json;
 
-use crate::app::{DbeeApp, Origin};
+use crate::app::{DbeeApp, Notice, Origin};
+use crate::components::toast::Kind;
 use crate::automation::Tags;
 use crate::components::button::{BoxButton, TextButton};
 use crate::components::dropdown::Dropdown;
@@ -79,6 +81,8 @@ pub(crate) struct Page {
     same_key: Option<&'static str>,
     ticket: Option<u64>,
     file_error: Option<String>,
+    /// The last run's failure, the engine's words: the band `Nothing was imported` says it.
+    failed: Option<String>,
 }
 
 /// One table column as the FROM row shows it.
@@ -310,8 +314,10 @@ pub(crate) fn show(app: &mut DbeeApp, ui: &mut egui::Ui, id: TabId) -> bool {
             }
         }
         let busy = tab.previewing.is_some();
-        let running = tab.running.is_some();
-        let run = Run::of(tab.running.and_then(|job| session.state().transfers.iter().find(|t| t.job == job)));
+        // The page's import: the transfer started from this tab.
+        let transfer = session.state().transfers.iter().find(|t| !t.kind.is_export() && matches!(t.from, TransferFrom::Tab(f) if f == id));
+        let running = tab.running.is_some() || transfer.is_some();
+        let run = Run::of(transfer);
         let said = tab.draft.as_deref().map(said);
         let t = theme::tokens(&ctx);
         let body = ui.available_rect_before_wrap();
@@ -437,8 +443,9 @@ pub(crate) fn show(app: &mut DbeeApp, ui: &mut egui::Ui, id: TabId) -> bool {
                     }
                 });
             }
-            // ---- the band
-            if let Some((heading, message)) = &said.band {
+            // ---- the band: the last run's failure, else what the preview found
+            let failed = page.failed.as_ref().map(|m| ("Nothing was imported".to_owned(), m.clone()));
+            if let Some((heading, message)) = failed.as_ref().or(said.band.as_ref()) {
                 let band = Band { heading, message, ..Band::default() };
                 let shown = band.show(ui, egui::Id::new(("import-band", id.0)));
                 tags.tag_value("import-band", &shown.response, json!({ "heading": heading, "message": message }));
@@ -662,6 +669,7 @@ fn bottom_bar(
             if let Some(answer) = page.same_key {
                 p["sameKey"] = json!(answer);
             }
+            page.failed = None;
             asked.push(Asked::Run(p));
         }
         ui.add_space(BUTTON_GAP);
@@ -700,6 +708,49 @@ fn bottom_width(ui: &egui::Ui, said: &Said, run: &Run) -> f32 {
     let cancel = BoxButton::outline("Cancel").width(ui).max(BoxButton::outline("Stopping").width(ui));
     let end = text(Text::Label.job(&said.rows, t.text_muted)) + PAIR_GAP + cancel + BUTTON_GAP + BoxButton::primary(&run.words).width(ui);
     FILTER_BAR_PAD_X + key + PAIR_GAP + end + FILTER_BAR_PAD_X
+}
+
+/// The end of an import the page ran (`table.import` with `tab`): done closes the page, opens its
+/// table and says what was imported; a failure stays on the page as its band, with a notice when
+/// the page is not the active tab; a cancel says nothing. `false` for an import no page ran.
+pub(crate) fn ended(app: &mut DbeeApp, params: &Json, result: &Result<Json, EngineError>) -> bool {
+    let Some(id) = params.get("tab").and_then(Json::as_u64).map(TabId) else { return false };
+    let Some(Tab::Import(tab)) = app.session.state().tab(id).cloned() else { return false };
+    let ImportInto::Table(table) = &tab.into else { return false };
+    match result {
+        Ok(done) => {
+            app.view.imports.remove(&id);
+            let _ = app.start("tab.close", json!({ "tab": id.0 }), Origin::Menu);
+            let _ = app.start("table.open", json!({ "schema": table.schema, "table": table.name }), Origin::Menu);
+            app.post_afresh(Notice::new(Kind::Success, imported(done, &table.name, params.get("sameKey").is_some())));
+        }
+        Err(e) if e.code() == "cancelled" => {}
+        Err(e) => {
+            app.view.imports.entry(id).or_default().failed = Some(e.to_string());
+            if app.session.state().active != Some(id) {
+                let text = Words::from("The import into ").name(table.name.as_str()).plain(" failed. Nothing was written.");
+                app.post_afresh(Notice::new(Kind::Error, text).stays());
+            }
+        }
+    }
+    true
+}
+
+/// `Imported 1,204 rows into prices: 1,180 added, 24 updated.`; without a key (`keyed` false)
+/// `Imported 1,204 rows into prices.`
+fn imported(done: &Json, table: &str, keyed: bool) -> Words {
+    let n = |k: &str| done[k].as_u64().unwrap_or(0);
+    let head = Words::from(format!("Imported {} into ", count(n("rows"), "row", "rows"))).name(table);
+    if !keyed {
+        return head.plain(".");
+    }
+    let mut parts = vec![format!("{} added", thousands(n("inserted")))];
+    for (key, word) in [("updated", "updated"), ("skipped", "skipped")] {
+        if n(key) > 0 {
+            parts.push(format!("{} {word}", thousands(n(key))));
+        }
+    }
+    head.plain(format!(": {}.", parts.join(", ")))
 }
 
 /// CANCEL's hover while the import commits.
@@ -1040,6 +1091,16 @@ mod tests {
         assert_eq!(Run::said(Some(1.0), 3, true, false), Run { words: "Committing".into(), state: "committing" });
         assert_eq!(Run::said(Some(0.5), 3, false, true).state, "stopping");
         assert_eq!(Run::of(None), Run { words: "Import".into(), state: "ready" });
+    }
+
+    /// What a done import says: rows, then added and what the same-key answer did; no key, rows only.
+    #[test]
+    fn a_done_import_says_what_it_did() {
+        let done = json!({ "rows": 1204, "inserted": 1180, "updated": 24, "skipped": 0 });
+        assert_eq!(imported(&done, "prices", true).to_string(), "Imported 1,204 rows into prices: 1,180 added, 24 updated.");
+        assert_eq!(imported(&done, "prices", false), Words::from("Imported 1,204 rows into ").name("prices").plain("."));
+        let one = json!({ "rows": 1, "inserted": 0, "updated": 0, "skipped": 1 });
+        assert_eq!(imported(&one, "prices", true).to_string(), "Imported 1 row into prices: 0 added, 1 skipped.");
     }
 
     /// The scan stopped before the end: the rows are not counted; past the preview, the bottom

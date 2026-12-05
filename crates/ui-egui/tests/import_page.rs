@@ -316,3 +316,39 @@ fn the_preview_grid_takes_no_edit_and_a_wide_table_scrolls() {
     }
     assert_eq!(ui.tag(&last).map(|t| t["visible"].clone()), Some(json!(true)), "reached by scrolling right");
 }
+
+/// An import that ends (armed): the page closes, the table's tab comes forward, and the notice
+/// says what was imported and what the same-key answer did.
+#[test]
+fn a_done_import_closes_the_page_and_says_what_it_did() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = page_with(db, json!("table"));
+    ui.execute("test.fakeTransfer", json!({ "preview": "table", "ms": 300, "stepMs": 100, "rows": 1204, "total": 1204 }));
+    ui.click("import-same-key-skip");
+    ui.frame();
+    ui.click("import-run");
+    ui.until("the notice", |ui| ui.tag("notice").is_some());
+    assert_eq!(ui.value("notice"), json!("Imported 1,204 rows into orders: 1,084 added, 120 skipped."));
+    ui.frame();
+    assert!(import_tabs(&mut ui).is_empty(), "the page closed");
+    let d = ui.document();
+    let active = d["tabs"].as_array().and_then(|t| t.iter().find(|t| t["id"] == d["active"]).cloned());
+    assert_eq!(active.map(|t| t["title"].clone()), Some(json!("orders")), "the table's tab came forward");
+}
+
+/// An import that fails (armed): the page stays with the band `Nothing was imported` and the
+/// engine's words, its controls back, and no toast: the band is where the user acted.
+#[test]
+fn a_failed_import_says_nothing_was_imported_on_the_page() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = page_with(db, json!("table"));
+    ui.execute("test.fakeTransfer", json!({ "preview": "table", "ms": 400, "fail": { "code": "server", "afterMs": 100 } }));
+    ui.click("import-same-key-skip");
+    ui.frame();
+    ui.click("import-run");
+    ui.until("the band", |ui| ui.tag("import-band").is_some_and(|t| t["value"]["heading"] == json!("Nothing was imported")));
+    ui.frame();
+    assert_eq!(import_tabs(&mut ui).len(), 1, "the page stays");
+    assert!(enabled(&mut ui, "import-run"), "IMPORT is back");
+    assert!(ui.tag("notice").is_none(), "no toast while the page is the active tab");
+}
