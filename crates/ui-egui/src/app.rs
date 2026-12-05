@@ -806,10 +806,11 @@ impl DbeeApp {
         }
     }
 
-    /// Shows `notice`, a finished job's outcome: one with the same text waiting or showing goes,
-    /// and this one shows as the newest, its time from now.
+    /// Shows `notice`, a finished job's outcome: the same outcome waiting or showing (the same
+    /// text with the same action and DETAILS) goes, and this one shows as the newest, its time
+    /// from now. The same words for another folder or with other DETAILS are another outcome.
     pub(crate) fn post_afresh(&mut self, notice: Notice) {
-        self.view.notices.retain(|n| n.text != notice.text);
+        self.view.notices.retain(|n| !(n.text == notice.text && n.action == notice.action && n.details == notice.details));
         self.post(notice);
     }
 
@@ -1939,6 +1940,25 @@ mod tests {
         assert_eq!(open_after("database.import", &new(json!(9)), &made, kind), None, "a connection no longer open: no OPEN");
         let replace = json!({ "connection": 2, "path": "/tmp/shop.dump", "into": "replace" });
         assert_eq!(open_after("database.import", &replace, &made, kind), None, "a replace: no OPEN");
+    }
+
+    /// An older notice goes only for the same outcome: the same words with the same action and
+    /// DETAILS. The same words for another folder, or with other DETAILS, are another outcome.
+    #[test]
+    fn only_the_same_outcome_replaces_an_older_notice() {
+        let (mut h, _tx, _home) = window();
+        let exported = |path: &str| {
+            Notice::new(Kind::Success, "Exported 3 rows to orders.csv.".to_owned()).action("Open folder", "ui.showInFolder", json!({ "path": path }))
+        };
+        h.state_mut().post_afresh(exported("/a/orders.csv"));
+        h.state_mut().post_afresh(exported("/b/orders.csv"));
+        assert_eq!(h.state().view.notices.len(), 2, "two folders, two outcomes");
+        h.state_mut().post_afresh(exported("/b/orders.csv"));
+        assert_eq!(h.state().view.notices.len(), 2, "the same outcome again shows once");
+        let failed = |details: &str| Notice::new(Kind::Error, "The export failed.".to_owned()).details("ui.toggleValueWrap", json!({ "d": details }));
+        h.state_mut().post_afresh(failed("one"));
+        h.state_mut().post_afresh(failed("two"));
+        assert_eq!(h.state().view.notices.len(), 4, "other DETAILS, another outcome");
     }
 
     /// The same export twice: its second notice shows as the newest, its time afresh, once.
