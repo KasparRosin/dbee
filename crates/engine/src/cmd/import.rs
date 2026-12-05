@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use dbee_core::TableRef;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use super::{CommandSpec, bad, comes_later, connected, dialog_param, needed_connection, needed_path, p, writable};
 use crate::{ConnectionId, EngineError, JobId, Json, Outcome, Session, TabId};
@@ -88,15 +88,20 @@ pub struct ImportTab {
     pub seq: u64,
 }
 
-/// What a preview found (contract §2 as arch §3.2 changes it). The rest of contract §2's fields
-/// (formats detected and used, the key, the new table, the converted rows) join with M4.16.
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
+/// What a preview found (contract §2 as arch §3.2 changes it). `Deserialize` reads a draft a
+/// test gives (the `fakes` feature's canned previews), every field left out being its default.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 pub struct ImportDraft {
     pub seq: u64,
     pub path: PathBuf,
     /// The file's size.
     pub bytes: u64,
+    pub format: FileFormat,
+    /// What the file looks like.
+    pub detected: Formats,
+    /// What this preview read it with: `detected`, or the caller's.
+    pub used: Formats,
     /// In file order.
     pub file_columns: Vec<FileColumn>,
     pub table_columns: Vec<TableColumn>,
@@ -110,18 +115,97 @@ pub struct ImportDraft {
     pub needs_value: Vec<String>,
     pub encoding: EncodingFound,
     pub scan: Scan,
+    /// The table's key (its primary key, else a NOT NULL unique one); `None`: rows are added.
+    pub key: Option<Vec<String>>,
+    /// What a row whose key is there does (the one used).
+    pub same_key: SameKey,
+    /// Into a new table only: what it will be.
+    pub new_table: Option<NewTable>,
+    /// The first rows by `applied`, as the server will store them; `None` is NULL.
+    pub rows: Vec<Vec<Option<String>>>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub enum FileFormat {
+    #[default]
+    Csv,
+    Json,
+    Jsonl,
+}
+
+/// How a file is read: its delimiter (CSV only), decimal mark and date order.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
+pub struct Formats {
+    pub delimiter: Option<char>,
+    pub decimal: Decimal,
+    pub dates: DateOrder,
+    /// Every day is 12 or less, so the order is a guess.
+    pub dates_ambiguous: bool,
+    pub bom: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Decimal {
+    #[default]
+    Point,
+    Comma,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DateOrder {
+    #[default]
+    Ymd,
+    Dmy,
+    Mdy,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SameKey {
+    #[default]
+    Stop,
+    Update,
+    Skip,
+}
+
+/// The table an import into a new table makes.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
+pub struct NewTable {
+    pub name: String,
+    pub columns: Vec<NewColumn>,
+    /// An `id` key column is added.
+    pub add_id: bool,
+    pub id_name: String,
+    /// The engine's type names, for the type dropdown.
+    pub type_choices: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct NewColumn {
+    /// The file column it comes from.
+    pub from: String,
+    pub name: String,
+    pub r#type: String,
+    pub key: bool,
+    pub include: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 pub struct FileColumn {
     pub index: usize,
     pub name: String,
     pub example: Option<String>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 pub struct TableColumn {
     pub name: String,
     pub type_label: String,
@@ -132,15 +216,15 @@ pub struct TableColumn {
 }
 
 /// A table column and the file column it takes; `None` is the column's default.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 pub struct Mapping {
     pub table: String,
     pub from: Option<usize>,
 }
 
 /// The file's encoding, as read.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum EncodingFound {
     #[default]
@@ -157,8 +241,8 @@ pub enum EncodingFound {
 }
 
 /// The local scan of the file (arch §3.6 Q13): up to 64 MiB or 5 s.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 pub struct Scan {
     /// Exact when `complete`.
     pub records: Option<u64>,
@@ -168,8 +252,8 @@ pub struct Scan {
 }
 
 /// A value that would fail: its 1-based record, its line in the file, its column, why.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 pub struct CellProblem {
     pub row: u64,
     pub line: Option<u64>,

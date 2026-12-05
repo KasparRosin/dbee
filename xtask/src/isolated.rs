@@ -1,7 +1,8 @@
-//! `cargo xtask run-isolated [--release] [--port N] [-- args]`: the app on a throwaway home, for
-//! agents and tests (`docs/agents.md` §4).
+//! `cargo xtask run-isolated [--release] [--fakes] [--port N] [-- args]`: the app on a throwaway
+//! home, for agents and tests (`docs/agents.md` §4).
 //!
-//! 1. Builds `dbee` (`cargo build -p dbee`, `--release` when asked).
+//! 1. Builds `dbee` (`cargo build -p dbee`, `--release` when asked, with the engine's fake M4
+//!    commands when `--fakes` is given: `--features dbee/fakes`, armed by `test.fakeTransfer`).
 //! 2. Recreates `target/isolated/<port>/home` with `.config/` and `.ssh/` (mode 0700). When the
 //!    Docker test servers' `target/testdb/env.json` exists, `.ssh/id_ed25519` is their plain test
 //!    key (mode 0600) and `.ssh/known_hosts` holds their sshd's host key line.
@@ -40,17 +41,20 @@ pub const DEFAULT_PORT: u16 = 7979;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Options {
     pub release: bool,
+    /// Built with the `fakes` feature.
+    pub fakes: bool,
     pub port: u16,
     /// The app's own arguments (after `--`).
     pub rest: Vec<String>,
 }
 
 pub fn parse_args(args: &[&str]) -> Result<Options, String> {
-    let mut o = Options { release: false, port: DEFAULT_PORT, rest: Vec::new() };
+    let mut o = Options { release: false, fakes: false, port: DEFAULT_PORT, rest: Vec::new() };
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match *a {
             "--release" => o.release = true,
+            "--fakes" => o.fakes = true,
             "--port" => {
                 let v = it.next().ok_or("--port needs a number")?;
                 o.port = v.parse().ok().filter(|p| *p > 0).ok_or_else(|| format!("--port: `{v}` is not a port (1-65535)"))?;
@@ -59,7 +63,9 @@ pub fn parse_args(args: &[&str]) -> Result<Options, String> {
                 o.rest = it.map(|s| (*s).to_string()).collect();
                 break;
             }
-            other => return Err(format!("run-isolated: unknown argument `{other}` (usage: run-isolated [--release] [--port N] [-- args])")),
+            other => {
+                return Err(format!("run-isolated: unknown argument `{other}` (usage: run-isolated [--release] [--fakes] [--port N] [-- args])"));
+            }
         }
     }
     Ok(o)
@@ -157,12 +163,15 @@ pub fn prepare_home(root: &Path, port: u16, testdb: Option<(&Path, &str)>) -> Re
     Ok(home)
 }
 
-/// Builds `dbee` and returns the binary cargo reports.
-pub fn build(root: &Path, release: bool) -> Result<PathBuf, String> {
+/// Builds `dbee` (with the `fakes` feature when `fakes`) and returns the binary cargo reports.
+pub fn build(root: &Path, release: bool, fakes: bool) -> Result<PathBuf, String> {
     let mut c = crate::cargo();
     c.current_dir(root).args(["build", "-p", "dbee", "--message-format=json-render-diagnostics"]);
     if release {
         c.arg("--release");
+    }
+    if fakes {
+        c.args(["--features", "dbee/fakes"]);
     }
     let mut child = c.stdout(Stdio::piped()).spawn().map_err(|e| format!("cargo build: {e}"))?;
     let mut exe = None;
@@ -215,7 +224,7 @@ pub fn command(root: &Path, port: u16, exe: &Path, rest: &[String], allowed: &[(
 
 pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
     let o = parse_args(args)?;
-    let exe = build(root, o.release)?;
+    let exe = build(root, o.release, o.fakes)?;
     let env = testdb::read_env(&testdb::state_dir(root).join("env.json"));
     let testdb = env.as_ref().map(|e| (e.keys.plain.as_path(), e.sshd.known_hosts_line.as_str()));
     let home = prepare_home(root, o.port, testdb)?;
@@ -353,11 +362,12 @@ mod tests {
     #[test]
     fn args_take_release_port_and_the_rest() {
         let o = |a: &[&str]| parse_args(a);
-        assert_eq!(o(&[]), Ok(Options { release: false, port: DEFAULT_PORT, rest: vec![] }));
-        assert_eq!(o(&["--release", "--port", "8000"]), Ok(Options { release: true, port: 8000, rest: vec![] }));
+        assert_eq!(o(&[]), Ok(Options { release: false, fakes: false, port: DEFAULT_PORT, rest: vec![] }));
+        assert_eq!(o(&["--release", "--port", "8000"]), Ok(Options { release: true, fakes: false, port: 8000, rest: vec![] }));
+        assert_eq!(o(&["--fakes", "--port", "7981"]), Ok(Options { release: false, fakes: true, port: 7981, rest: vec![] }));
         assert_eq!(
             o(&["--port", "8000", "--", "--version", "x"]),
-            Ok(Options { release: false, port: 8000, rest: vec!["--version".into(), "x".into()] })
+            Ok(Options { release: false, fakes: false, port: 8000, rest: vec!["--version".into(), "x".into()] })
         );
         for bad in [&["--port"][..], &["--port", "x"], &["--port", "0"], &["--port", "99999"], &["--fast"]] {
             assert!(o(bad).is_err(), "{bad:?}");
@@ -426,7 +436,7 @@ mod tests {
     #[ignore = "timing; opens a window, run by hand: cargo test -p xtask -- --ignored --nocapture"]
     fn connection_screen_within_one_second() {
         let root = crate::root();
-        let exe = build(&root, true).unwrap();
+        let exe = build(&root, true, false).unwrap();
         let port = free_port();
         prepare_home(&root, port, None).unwrap();
         let mut cmd = command(&root, port, &exe, &[], &allowed_targets(None));
