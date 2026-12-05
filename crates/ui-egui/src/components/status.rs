@@ -207,6 +207,8 @@ pub enum Act {
     SaveConnection,
     Reconnect,
     Cancel,
+    /// A click on a transfer's word (EXPORTING, IMPORTING): show where it runs from.
+    ShowTransfer,
 }
 
 /// The bar as drawn: each part shown, and what a click asked for.
@@ -316,6 +318,8 @@ pub fn bar(ui: &mut Ui, connection: &Connection<'_>, facts: &Facts<'_>, activity
         let drawn = show_activity(ui, t, id, activity, x, (whole, most), mid);
         if drawn.button.as_ref().is_some_and(Response::clicked) {
             act = drawn.asked;
+        } else if matches!(activity, Activity::Exporting(_) | Activity::Importing(_)) && drawn.words.as_ref().is_some_and(Response::clicked) {
+            act = Some(Act::ShowTransfer);
         }
         x = drawn.left - STATUS_GAP;
         drawn_activity = Some(drawn);
@@ -614,7 +618,11 @@ fn show_activity(ui: &mut Ui, t: &Tokens, id: Id, activity: &Activity, right: f3
     let said = drawn.words.take().unwrap_or_else(|| ui.interact(Rect::NOTHING, id.with("activity"), Sense::hover()));
     drawn.words = Some(match activity {
         Activity::Job { text, .. } if cut => said.hint(text.to_string()),
-        Activity::Exporting(transfer) | Activity::Importing(transfer) if !transfer.sentence.is_empty() => said.hint(transfer.sentence.clone()),
+        Activity::Exporting(transfer) | Activity::Importing(transfer) => {
+            // The word takes you to the tab the transfer runs from.
+            let said = said.interact(Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+            if transfer.sentence.is_empty() { said } else { said.hint(transfer.sentence.clone()) }
+        }
         _ => said,
     });
     drawn

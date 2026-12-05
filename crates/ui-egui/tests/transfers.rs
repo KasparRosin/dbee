@@ -301,6 +301,29 @@ fn the_text_line_counts_the_staged_changes() {
     ui.execute("edit.reset", json!({}));
 }
 
+/// A click on EXPORTING in the footer brings forward the tab the export runs from, while it is
+/// open (flows §3.2).
+#[test]
+fn a_click_on_the_footers_transfer_shows_its_tab() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = on_orders(db);
+    let orders = ui.document()["active"].clone();
+    ui.execute("test.fakeTransfer", json!({ "ms": 60000 }));
+    export_dialog(&mut ui);
+    let path = ui.home.home.join("shown.csv");
+    type_file(&mut ui, &path);
+    ui.click("dialog-ok");
+    ui.execute("tab.newQuery", json!({ "text": "select 1" }));
+    ui.frame();
+    assert_ne!(ui.document()["active"], orders, "another tab in front");
+    ui.until("EXPORTING in the footer", |ui| ui.tag("status-transfer").is_some());
+    ui.click("status-transfer");
+    ui.frame();
+    ui.frame();
+    assert_eq!(ui.document()["active"], orders, "the export's table tab comes forward");
+    ui.execute("export.cancel", json!({}));
+}
+
 #[test]
 fn a_failed_export_says_so_until_closed() {
     let db = dbee_testkit::require_testdb!();

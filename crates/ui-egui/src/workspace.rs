@@ -282,6 +282,8 @@ enum Act {
     Cancel(&'static str),
     Reconnect,
     SaveOpen,
+    /// The footer's transfer word was clicked: its tab comes forward.
+    ShowTransfer,
 }
 
 /// Draws the workspace and acts on it.
@@ -339,6 +341,13 @@ pub(crate) fn screen(app: &mut DbeeApp, ui: &mut egui::Ui) {
             }
             Act::SaveOpen => {
                 app.start("connection.saveOpen", json!({}), Origin::Menu);
+            }
+            Act::ShowTransfer => {
+                let state = app.session.state();
+                let tab = crate::transfers::running(state).and_then(|t| crate::transfers::tab_of(state, t));
+                if let Some(tab) = tab.filter(|tab| state.active != Some(*tab)) {
+                    app.start("tab.activate", json!({ "tab": tab }), Origin::Menu);
+                }
             }
         }
     }
@@ -421,6 +430,7 @@ fn status_bar(app: &mut DbeeApp, ui: &mut egui::Ui, rect: Rect, acts: &mut Vec<A
     match shown.act {
         Some(status::Act::SaveConnection) => acts.push(Act::SaveOpen),
         Some(status::Act::Reconnect) => acts.push(Act::Reconnect),
+        Some(status::Act::ShowTransfer) => acts.push(Act::ShowTransfer),
         Some(status::Act::Cancel) => {
             if let Some((_, Some(command))) = &activity {
                 acts.push(Act::Cancel(command));

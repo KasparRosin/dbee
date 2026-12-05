@@ -238,6 +238,20 @@ impl ExportCell {
     }
 }
 
+/// The open tab transfer `t` runs from (flows §3.2): the tab it names, or a table tab of its
+/// table on its connection; `None` when that tab is closed, or it ran from the tree or a menu with
+/// no such tab.
+pub(crate) fn tab_of(state: &State, t: &Transfer) -> Option<dbee_engine::TabId> {
+    match &t.from {
+        dbee_engine::transfers::TransferFrom::Tab(id) => state.tab(*id).map(Tab::id),
+        dbee_engine::transfers::TransferFrom::Table(table) => state.tabs.iter().find_map(|tab| match tab {
+            Tab::Table(tt) if tab.connection() == Some(t.connection) && tt.table.schema == table.schema && tt.table.name == table.name => Some(tt.id),
+            _ => None,
+        }),
+        _ => None,
+    }
+}
+
 /// The active connection's transfer, while it runs.
 pub(crate) fn running(state: &State) -> Option<&Transfer> {
     let c = state.connection(dbee_engine::Which::Active)?;
