@@ -1,0 +1,659 @@
+//! Running a dump file through dbee's own driver connection: no client tool reads it.
+//!
+//! ```text
+//! file ──► gunzip (by content) ──► splitter ──► filter ──► import_statement(s) / copy_in
+//! ```
+//!
+//! Before any statement runs, the file's last bytes are read for its maker's trailer
+//! ([`trailer::complete`]); a file without it is [`ExecError::Incomplete`]. A gzip file is
+//! decompressed once for that check (its tail is only known at its end) and once for the run.
+//!
+//! **The guard.** PostgreSQL and SQLite run the whole file inside dbee's own transaction (`BEGIN`,
+//! SQLite's `BEGIN IMMEDIATE`), committed only after the last statement ran and when the
+//! [`ApplyGate`] lets it; any error, refusal or cancel rolls it back, so the file's own `COMMIT`,
+//! which the filter drops, can never end it early. MySQL and MariaDB autocommit: their guard is the
+//! scratch or new database the caller opened the connection on and drops on failure.
+//!
+//! **Each statement is one protocol message** the server refuses to read as two
+//! ([`Connection::import_statement`]), so a text the splitter read differently from the server
+//! fails instead of running unchecked. On MySQL and MariaDB the splitter is told how the session
+//! reads quotes after every statement: `NO_BACKSLASH_ESCAPES` from the server's status flags, and,
+//! after a `SET`, `sql_mode` (`ANSI_QUOTES`) and the client character set read from the session.
+
+use std::fs::File;
+use std::io::{BufReader, ErrorKind, Read, Seek, SeekFrom};
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use dbee_driver::transfer::{BytesIn, PIPELINE, Progress};
+use dbee_driver::{ApplyGate, Connection, DbError, Meaning, QUERY_LIMITS, ServerError};
+use dbee_sql::Dialect;
+use dbee_sql::dumpfilter::Verdict;
+use dbee_sql::dumpfilter::postgres::{SETTING_UNKNOWN, setting_of};
+use dbee_sql::dumpfilter::trailer::{self, Maker};
+use dbee_sql::lexer::Reading;
+use dbee_sql::splitter::{Cut, Line, Piece, SplitError, Splitter, Statement};
+use tokio::sync::mpsc;
+
+use crate::run::{Cause, Classified, between};
+
+/// The bytes read from the file at a time.
+pub const CHUNK: usize = 64 << 10;
+/// The characters of a statement an error names.
+pub const STATEMENT_CHARS: usize = 120;
+/// The characters of a statement the progress names as its object before `…`.
+pub const OBJECT_CHARS: usize = 60;
+/// The most dropped settings an import names.
+pub const SETTINGS_KEPT: usize = 64;
+/// How long a rollback after a failure may take before the caller drops the connection.
+const ROLLBACK_WAIT: Duration = Duration::from_secs(5);
+/// What dbee runs on a MySQL-family session to learn how it reads quotes and bytes.
+const SESSION_STATE: &str = "SELECT @@SESSION.sql_mode, @@SESSION.character_set_client";
+/// The client character sets in which a byte 0x5C is always a backslash.
+const CHARSETS: [&str; 4] = ["utf8mb4", "utf8mb3", "utf8", "binary"];
+
+/// What the import makes of each statement and client command line: a dump allowlist
+/// ([`dbee_sql::dumpfilter`]) for the file's engine and the import's options.
+pub trait Filter: Send {
+    fn statement(&mut self, st: &Statement) -> Verdict;
+    fn line(&mut self, l: &Line) -> Verdict;
+}
+
+/// The PostgreSQL allowlist over the target's facts.
+pub struct PostgresFilter<'a>(pub dbee_sql::dumpfilter::postgres::Target<'a>);
+
+impl Filter for PostgresFilter<'_> {
+    fn statement(&mut self, st: &Statement) -> Verdict {
+        dbee_sql::dumpfilter::postgres::statement(st, &self.0)
+    }
+    fn line(&mut self, l: &Line) -> Verdict {
+        dbee_sql::dumpfilter::postgres::line(l)
+    }
+}
+
+/// One run of a file on a connection.
+pub struct Exec<'a> {
+    /// dbee's own connection to the target (`Purpose::Transfer`); its dialect picks the guard.
+    pub conn: &'a dyn Connection,
+    pub file: &'a Path,
+    /// Whose trailer marks the file complete.
+    pub maker: Maker,
+    pub filter: &'a mut dyn Filter,
+    /// `bytes`: the file's bytes read (compressed bytes for gzip), against its size; `rows`: the
+    /// rows the statements changed; the object: the statement running, its first words.
+    pub progress: &'a Progress,
+    /// A cancel before `COMMIT` stops the run and rolls back; the caller also cancels the running
+    /// statement through the connection's canceller.
+    pub gate: &'a ApplyGate,
+}
+
+/// A run that committed.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Done {
+    /// The statements sent, COPY statements included.
+    pub statements: u64,
+    /// The rows they changed or copied, as the server counted them.
+    pub rows: u64,
+    /// The statements and lines the filter dropped.
+    pub dropped: u64,
+    /// The settings dropped because the target does not know them, each once, at most
+    /// [`SETTINGS_KEPT`].
+    pub settings_dropped: Vec<String>,
+}
+
+/// Why a run committed nothing (or, for [`ExecError::CommitUnknown`], may have).
+#[derive(Clone, Debug, PartialEq)]
+pub enum ExecError {
+    /// The file lacks its maker's trailer, or its gzip data ends early: nothing ran.
+    Incomplete,
+    /// The file could not be read.
+    Read(String),
+    /// The splitter stopped (a statement cut at the file's end, one too long, not UTF-8).
+    Split(SplitError),
+    /// The filter refused a statement or a client command line.
+    Refused { why: String, line: u64, statement: String },
+    /// The server rejected a statement.
+    Server { line: u64, statement: String, error: Box<ServerError>, known: Option<Classified> },
+    /// A MySQL-family session set a client character set in which a backslash byte can be part
+    /// of a character: dbee and the server could read a string's end differently.
+    Charset { line: u64, charset: String },
+    /// The connection failed otherwise (lost, closed).
+    Db { line: Option<u64>, error: DbError },
+    /// The gate was cancelled before `COMMIT`.
+    Cancelled,
+    /// `COMMIT` was sent and its answer did not come: the outcome is unknown.
+    CommitUnknown(DbError),
+}
+
+impl std::fmt::Display for ExecError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ExecError::Incomplete => f.write_str("the file is incomplete: it lacks the last line its tool writes at the end of a dump"),
+            ExecError::Read(e) => write!(f, "the file could not be read: {e}"),
+            ExecError::Split(e) => write!(f, "{e}"),
+            ExecError::Refused { why, line, .. } => write!(f, "line {line}: {why}"),
+            ExecError::Server { line, error, .. } => write!(f, "line {line}: {}", error.message_with_code()),
+            ExecError::Charset { line, charset } => {
+                write!(f, "line {line}: the file sets the client character set {charset}; only the UTF-8 family and binary are read")
+            }
+            ExecError::Db { line: Some(line), error } => write!(f, "line {line}: {error}"),
+            ExecError::Db { line: None, error } => write!(f, "{error}"),
+            ExecError::Cancelled => f.write_str("cancelled; nothing was committed"),
+            ExecError::CommitUnknown(e) => write!(f, "the connection failed during COMMIT, so the outcome is unknown: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for ExecError {}
+
+/// Whether a file's first bytes are gzip's.
+pub fn is_gzip(head: &[u8]) -> bool {
+    head.starts_with(&[0x1f, 0x8b])
+}
+
+/// A statement's first [`STATEMENT_CHARS`] characters, as an error names it.
+pub fn statement_head(text: &[u8]) -> String {
+    let head = text.get(..STATEMENT_CHARS.saturating_mul(4)).unwrap_or(text);
+    String::from_utf8_lossy(head).chars().take(STATEMENT_CHARS).collect()
+}
+
+/// A statement's first words, its space runs made one space, ending in `…` when cut: the
+/// progress's object.
+pub fn statement_object(text: &[u8]) -> String {
+    let head = text.get(..OBJECT_CHARS.saturating_mul(8)).unwrap_or(text);
+    let words = String::from_utf8_lossy(head);
+    let mut words = words.split_whitespace();
+    let mut out = String::new();
+    let mut cut = head.len() < text.len();
+    for w in words.by_ref() {
+        let room = OBJECT_CHARS.saturating_sub(out.chars().count()).saturating_sub(usize::from(!out.is_empty()));
+        if w.chars().count() > room {
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            out.extend(w.chars().take(room));
+            cut = true;
+            break;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(w);
+    }
+    if cut || words.next().is_some() {
+        out.push('…');
+    }
+    out
+}
+
+/// What a server error means for an import, from its code: the cause and what it is about.
+pub fn classify_server(e: &ServerError) -> Option<Classified> {
+    let found = |cause, object: Option<String>| Some(Classified { cause, object });
+    let m = e.message.as_str();
+    match e.code.as_str() {
+        // A role named by the file: undefined_object, or invalid_parameter_value from
+        // `SET SESSION AUTHORIZATION`.
+        "42704" | "22023" if m.starts_with("role \"") => found(Cause::RoleMissing, between(m, "role \"", '"')),
+        // A setting the server does not know.
+        "42704" if m.starts_with("unrecognized configuration parameter \"") => {
+            found(Cause::OlderTarget, between(m, "configuration parameter \"", '"'))
+        }
+        "55P03" => found(Cause::LockTimeout, between(m, "on relation \"", '"')),
+        "40P01" | "1213" => found(Cause::Deadlock, None),
+        "1205" => found(Cause::LockTimeout, None),
+        "1449" => found(Cause::DefinerMissing, between(m, "definer (", ')')),
+        "1193" => found(Cause::OlderTarget, between(m, "variable '", '\'')),
+        _ => None,
+    }
+}
+
+/// Runs the file. See the module's text for the route and the guard.
+pub async fn run(x: Exec<'_>) -> Result<Done, ExecError> {
+    let path = x.file.to_path_buf();
+    let maker = x.maker;
+    let checked = tokio::task::spawn_blocking(move || check(&path, maker)).await;
+    let gzip = match checked {
+        Ok(Ok(Some(gzip))) => gzip,
+        Ok(Ok(None)) => return Err(ExecError::Incomplete),
+        Ok(Err(e)) => return Err(ExecError::Read(e)),
+        Err(e) => return Err(ExecError::Read(e.to_string())),
+    };
+    let (tx, rx) = mpsc::channel(4);
+    let path = x.file.to_path_buf();
+    tokio::task::spawn_blocking(move || read(&path, gzip, &tx));
+    let dialect = x.conn.dialect();
+    let transaction = match dialect {
+        Dialect::Postgres => Some(&b"BEGIN"[..]),
+        Dialect::Sqlite => Some(&b"BEGIN IMMEDIATE"[..]),
+        Dialect::MySql => None,
+    };
+    let mut r = Runner {
+        conn: x.conn,
+        filter: x.filter,
+        progress: x.progress,
+        gate: x.gate,
+        dialect,
+        split: Splitter::new(dialect),
+        rx,
+        eof: false,
+        batch: Vec::new(),
+        batch_at: Vec::new(),
+        done: Done::default(),
+    };
+    if x.gate.cancelled() {
+        return Err(ExecError::Cancelled);
+    }
+    if dialect == Dialect::Postgres {
+        // Lets the server notice within a second that dbee went away and roll back (14+; an
+        // older server refuses the name, and the import goes on without it).
+        let _ = x.conn.import_statement(b"SET client_connection_check_interval = 1000").await;
+    }
+    if let Some(begin) = transaction {
+        x.conn.import_statement(begin).await.map_err(|e| r.db_error(None, String::new(), e))?;
+    }
+    let ran = r.all().await;
+    match (ran, transaction) {
+        (Ok(()), Some(_)) => {
+            if !x.gate.commit() {
+                rollback(x.conn).await;
+                return Err(ExecError::Cancelled);
+            }
+            match x.conn.import_statement(b"COMMIT").await {
+                Ok(_) => Ok(r.done),
+                Err(DbError::Server(error)) => {
+                    let known = classify_server(&error);
+                    Err(ExecError::Server { line: 0, statement: "COMMIT".into(), error, known })
+                }
+                Err(e) => Err(ExecError::CommitUnknown(e)),
+            }
+        }
+        (Ok(()), None) => Ok(r.done),
+        (Err(e), Some(_)) => {
+            rollback(x.conn).await;
+            Err(e)
+        }
+        (Err(e), None) => Err(e),
+    }
+}
+
+async fn rollback(conn: &dyn Connection) {
+    let _ = tokio::time::timeout(ROLLBACK_WAIT, conn.import_statement(b"ROLLBACK")).await;
+}
+
+/// Whether the file is complete: `Some(gzip)` when its trailer is there, `None` when not.
+fn check(path: &Path, maker: Maker) -> Result<Option<bool>, String> {
+    let mut f = File::open(path).map_err(|e| e.to_string())?;
+    let mut head = [0u8; 2];
+    let n = read_full(&mut f, &mut head).map_err(|e| e.to_string())?;
+    let gzip = is_gzip(head.get(..n).unwrap_or(&[]));
+    let tail = if gzip {
+        f.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+        let mut d = flate2::read::MultiGzDecoder::new(BufReader::new(f));
+        let mut tail = Vec::with_capacity(trailer::TAIL.saturating_mul(3));
+        let mut buf = vec![0u8; CHUNK];
+        loop {
+            match d.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    tail.extend_from_slice(buf.get(..n).unwrap_or(&[]));
+                    if tail.len() > trailer::TAIL.saturating_mul(2) {
+                        tail.drain(..tail.len().saturating_sub(trailer::TAIL));
+                    }
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                // Gzip data that ends early or is damaged: the file is not whole.
+                Err(_) => return Ok(None),
+            }
+        }
+        tail
+    } else {
+        let len = f.metadata().map_err(|e| e.to_string())?.len();
+        let from = len.saturating_sub(trailer::TAIL as u64);
+        f.seek(SeekFrom::Start(from)).map_err(|e| e.to_string())?;
+        let mut tail = Vec::with_capacity(trailer::TAIL);
+        f.take(trailer::TAIL as u64).read_to_end(&mut tail).map_err(|e| e.to_string())?;
+        tail
+    };
+    Ok(trailer::complete(maker, &tail).then_some(gzip))
+}
+
+fn read_full(r: &mut impl Read, buf: &mut [u8]) -> std::io::Result<usize> {
+    let mut n = 0;
+    while n < buf.len() {
+        match r.read(buf.get_mut(n..).unwrap_or(&mut [])) {
+            Ok(0) => break,
+            Ok(k) => n = n.saturating_add(k),
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(n)
+}
+
+/// A chunk of the file's (decompressed) bytes, and the file's bytes read so far.
+type Chunk = Result<(Vec<u8>, u64), String>;
+
+/// Counts the bytes read from the file under a decoder.
+struct Counted<R> {
+    inner: R,
+    n: Arc<AtomicU64>,
+}
+
+impl<R: Read> Read for Counted<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.n.fetch_add(n as u64, Ordering::Relaxed);
+        Ok(n)
+    }
+}
+
+/// Reads the file into `tx` in chunks; the channel's end is the file's. Stops when the run
+/// stops listening.
+fn read(path: &Path, gzip: bool, tx: &mpsc::Sender<Chunk>) {
+    let f = match File::open(path) {
+        Ok(f) => f,
+        Err(e) => {
+            let _ = tx.blocking_send(Err(e.to_string()));
+            return;
+        }
+    };
+    let n = Arc::new(AtomicU64::new(0));
+    let counted = Counted { inner: f, n: Arc::clone(&n) };
+    let mut r: Box<dyn Read> = if gzip { Box::new(flate2::read::MultiGzDecoder::new(BufReader::new(counted))) } else { Box::new(counted) };
+    loop {
+        let mut buf = vec![0u8; CHUNK];
+        let got = match r.read(&mut buf) {
+            Ok(0) => return,
+            Ok(k) => {
+                buf.truncate(k);
+                Ok((buf, n.load(Ordering::Relaxed)))
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => Err(e.to_string()),
+        };
+        let failed = got.is_err();
+        if tx.blocking_send(got).is_err() || failed {
+            return;
+        }
+    }
+}
+
+struct Runner<'a> {
+    conn: &'a dyn Connection,
+    filter: &'a mut dyn Filter,
+    progress: &'a Progress,
+    gate: &'a ApplyGate,
+    dialect: Dialect,
+    split: Splitter,
+    rx: mpsc::Receiver<Chunk>,
+    eof: bool,
+    /// Postgres: statements waiting to be sent as one pipeline, and each one's line and head.
+    batch: Vec<Vec<u8>>,
+    batch_at: Vec<(u64, String)>,
+    done: Done,
+}
+
+impl Runner<'_> {
+    /// The next piece, reading more of the file as needed; `None` at the file's end.
+    async fn piece(&mut self) -> Result<Option<Piece>, ExecError> {
+        loop {
+            if let Some(p) = self.split.next_piece().map_err(ExecError::Split)? {
+                return Ok(Some(p));
+            }
+            if self.eof {
+                return Ok(None);
+            }
+            match self.rx.recv().await {
+                Some(Ok((data, read))) => {
+                    self.progress.bytes.store(read, Ordering::Relaxed);
+                    self.split.push(&data).map_err(ExecError::Split)?;
+                }
+                Some(Err(e)) => return Err(ExecError::Read(e)),
+                None => {
+                    self.eof = true;
+                    self.split.finish();
+                }
+            }
+        }
+    }
+
+    async fn all(&mut self) -> Result<(), ExecError> {
+        if self.dialect == Dialect::MySql {
+            self.session_state(0).await?;
+        }
+        while let Some(p) = self.piece().await? {
+            if self.gate.cancelled() {
+                return Err(ExecError::Cancelled);
+            }
+            match p {
+                Piece::Statement(st) => self.statement(st).await?,
+                Piece::Line(l) => match self.filter.line(&l) {
+                    Verdict::Drop { .. } => self.done.dropped = self.done.dropped.saturating_add(1),
+                    Verdict::Refuse { why } => return Err(ExecError::Refused { why, line: l.line, statement: statement_head(&l.text) }),
+                    Verdict::Pass | Verdict::Rewrite { .. } => {
+                        return Err(ExecError::Refused {
+                            why: "a client command line is never sent to the server".into(),
+                            line: l.line,
+                            statement: statement_head(&l.text),
+                        });
+                    }
+                },
+                // COPY data outside a COPY: the statement before it was not run as one.
+                Piece::CopyData { .. } | Piece::CopyEnd { .. } => {
+                    return Err(ExecError::Refused { why: "COPY data after a COPY that was not run".into(), line: 0, statement: String::new() });
+                }
+            }
+        }
+        self.flush().await
+    }
+
+    async fn statement(&mut self, st: Statement) -> Result<(), ExecError> {
+        let text = match self.filter.statement(&st) {
+            Verdict::Pass => st.text.clone(),
+            Verdict::Rewrite { text, .. } => text,
+            Verdict::Drop { why } => {
+                self.done.dropped = self.done.dropped.saturating_add(1);
+                if why == SETTING_UNKNOWN
+                    && let Some(name) = setting_of(&st)
+                    && !self.done.settings_dropped.contains(&name)
+                    && self.done.settings_dropped.len() < SETTINGS_KEPT
+                {
+                    self.done.settings_dropped.push(name);
+                }
+                if st.copy_from_stdin {
+                    return Err(ExecError::Refused {
+                        why: "a COPY whose data would not be read".into(),
+                        line: st.line,
+                        statement: statement_head(&st.text),
+                    });
+                }
+                return Ok(());
+            }
+            Verdict::Refuse { why } => return Err(ExecError::Refused { why, line: st.line, statement: statement_head(&st.text) }),
+        };
+        self.progress.set_object(Some(statement_object(&text)));
+        if st.copy_from_stdin {
+            self.flush().await?;
+            return self.copy(&st, &text).await;
+        }
+        self.done.statements = self.done.statements.saturating_add(1);
+        if self.dialect == Dialect::Postgres {
+            self.batch.push(text);
+            self.batch_at.push((st.line, statement_head(&st.text)));
+            if self.batch.len() >= PIPELINE {
+                self.flush().await?;
+            }
+            return Ok(());
+        }
+        let conn = self.conn;
+        let done = conn.import_statement(&text).await.map_err(|e| self.db_error(Some(st.line), statement_head(&st.text), e))?;
+        self.rows(done.rows_affected.unwrap_or(0));
+        if self.dialect == Dialect::MySql {
+            if let Some(no_escapes) = done.no_backslash_escapes {
+                let reading = Reading { backslash_escapes: !no_escapes, ..self.split.reading() };
+                self.split.set_reading(reading);
+            }
+            if st.keywords.first().is_some_and(|k| k == "SET") {
+                self.session_state(st.line).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Reads how the MySQL-family session reads quotes and bytes, and tells the splitter.
+    async fn session_state(&mut self, line: u64) -> Result<(), ExecError> {
+        let conn = self.conn;
+        let r = conn.run_untyped(SESSION_STATE, QUERY_LIMITS).await.map_err(|e| self.db_error(Some(line), SESSION_STATE.into(), e))?;
+        let row = r.rows.first();
+        let cell = |i: usize| row.and_then(|r| r.get(i)).and_then(|c| c.clone()).unwrap_or_default();
+        let mode = cell(0).to_ascii_uppercase();
+        let charset = cell(1).to_ascii_lowercase();
+        if !CHARSETS.contains(&charset.as_str()) {
+            return Err(ExecError::Charset { line, charset });
+        }
+        let has = |flag: &str| mode.split(',').any(|m| m.trim() == flag);
+        self.split.set_reading(Reading { backslash_escapes: !has("NO_BACKSLASH_ESCAPES"), ansi_quotes: has("ANSI_QUOTES") });
+        Ok(())
+    }
+
+    fn rows(&mut self, n: u64) {
+        self.done.rows = self.done.rows.saturating_add(n);
+        self.progress.rows.fetch_add(n, Ordering::Relaxed);
+    }
+
+    /// Sends the waiting Postgres statements as one pipeline.
+    async fn flush(&mut self) -> Result<(), ExecError> {
+        if self.batch.is_empty() {
+            return Ok(());
+        }
+        if self.gate.cancelled() {
+            return Err(ExecError::Cancelled);
+        }
+        let batch = std::mem::take(&mut self.batch);
+        let at = std::mem::take(&mut self.batch_at);
+        let conn = self.conn;
+        match conn.import_statements(&batch).await {
+            Ok(rows) => {
+                self.rows(rows);
+                Ok(())
+            }
+            Err((i, e)) => {
+                let (line, head) = at.get(i).cloned().unwrap_or_default();
+                Err(self.db_error(Some(line), head, e))
+            }
+        }
+    }
+
+    /// `COPY … FROM stdin` with the data the splitter hands out up to its `\.` line.
+    async fn copy(&mut self, st: &Statement, text: &[u8]) -> Result<(), ExecError> {
+        let head = statement_head(&st.text);
+        let Ok(sql) = std::str::from_utf8(text) else {
+            return Err(ExecError::Split(SplitError::Encoding { line: st.line }));
+        };
+        let (tx, data) = BytesIn::channel(4);
+        let conn = self.conn;
+        let copying = conn.copy_in(sql, data);
+        let fed = self.feed(tx, st.line);
+        let (copied, fed) = tokio::join!(copying, fed);
+        fed?;
+        let rows = copied.map_err(|e| self.db_error(Some(st.line), head, e))?;
+        self.done.statements = self.done.statements.saturating_add(1);
+        self.rows(rows);
+        Ok(())
+    }
+
+    /// Hands the COPY data up to its `\.` line to `tx`; `tx` is dropped at the end, which ends
+    /// the data.
+    async fn feed(&mut self, tx: mpsc::Sender<Vec<u8>>, line: u64) -> Result<(), ExecError> {
+        loop {
+            match self.piece().await? {
+                Some(Piece::CopyData { data, .. }) => {
+                    if tx.send(data).await.is_err() {
+                        // The COPY ended on the server: its error is the one to report.
+                        return Ok(());
+                    }
+                }
+                Some(Piece::CopyEnd { .. }) => return Ok(()),
+                Some(_) | None => return Err(ExecError::Split(SplitError::Cut { line, what: Cut::CopyData })),
+            }
+        }
+    }
+
+    fn db_error(&self, line: Option<u64>, statement: String, e: DbError) -> ExecError {
+        match e {
+            DbError::Cancelled => ExecError::Cancelled,
+            DbError::Server(s) if s.meaning == Some(Meaning::Interrupted) && self.gate.cancelled() => ExecError::Cancelled,
+            DbError::Server(error) => {
+                let known = classify_server(&error);
+                ExecError::Server { line: line.unwrap_or(0), statement, error, known }
+            }
+            error => ExecError::Db { line, error },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn server(code: &str, message: &str) -> ServerError {
+        ServerError { code: code.into(), code_label: None, message: message.into(), detail: None, hint: None, position: None, meaning: None }
+    }
+
+    #[test]
+    fn known_cause_from_server_code() {
+        let cases = [
+            ("42704", "role \"app_owner\" does not exist", Some((Cause::RoleMissing, Some("app_owner")))),
+            ("42704", "unrecognized configuration parameter \"transaction_timeout\"", Some((Cause::OlderTarget, Some("transaction_timeout")))),
+            ("22023", "role \"app_owner\" does not exist", Some((Cause::RoleMissing, Some("app_owner")))),
+            ("42704", "type \"x\" does not exist", None),
+            ("55P03", "could not obtain lock on relation \"orders\"", Some((Cause::LockTimeout, Some("orders")))),
+            ("55P03", "canceling statement due to lock timeout", Some((Cause::LockTimeout, None))),
+            ("40P01", "deadlock detected", Some((Cause::Deadlock, None))),
+            ("1213", "Deadlock found when trying to get lock; try restarting transaction", Some((Cause::Deadlock, None))),
+            ("1205", "Lock wait timeout exceeded; try restarting transaction", Some((Cause::LockTimeout, None))),
+            ("1449", "The user specified as a definer ('app'@'%') does not exist", Some((Cause::DefinerMissing, Some("'app'@'%'")))),
+            ("1193", "Unknown system variable 'transaction_isolation'", Some((Cause::OlderTarget, Some("transaction_isolation")))),
+            ("42601", "syntax error at or near \"role \"x\" does not exist\"", None),
+        ];
+        for (code, message, want) in cases {
+            let got = classify_server(&server(code, message)).map(|c| (c.cause, c.object));
+            let want = want.map(|(c, o)| (c, o.map(str::to_owned)));
+            assert_eq!(got, want, "{code} {message}");
+        }
+    }
+
+    #[test]
+    fn executor_object_ends_a_cut_statement_with_an_ellipsis() {
+        assert_eq!(statement_object(b"CREATE TABLE public.t (\n    a integer\n)"), "CREATE TABLE public.t ( a integer )");
+        let long = format!("INSERT INTO public.t VALUES ({})", "1, ".repeat(100));
+        let o = statement_object(long.as_bytes());
+        assert!(o.ends_with('…'), "{o}");
+        assert!(o.chars().count() <= OBJECT_CHARS + 1, "{o}");
+        assert!(o.starts_with("INSERT INTO public.t VALUES (1,"), "{o}");
+        // A single word longer than the room is cut inside.
+        let word = "x".repeat(200);
+        let o = statement_object(word.as_bytes());
+        assert_eq!(o.chars().count(), OBJECT_CHARS + 1);
+        assert!(o.ends_with('…'));
+        // A statement far longer than what is read is cut even when its words fit.
+        let spaces = format!("SELECT{}1", " ".repeat(10_000));
+        assert_eq!(statement_object(spaces.as_bytes()), "SELECT…");
+    }
+
+    #[test]
+    fn statement_head_is_the_first_120_characters() {
+        let s = "é".repeat(500);
+        assert_eq!(statement_head(s.as_bytes()).chars().count(), STATEMENT_CHARS);
+        assert_eq!(statement_head(b"SELECT 1"), "SELECT 1");
+    }
+
+    #[test]
+    fn gzip_by_its_magic_bytes() {
+        assert!(is_gzip(&[0x1f, 0x8b, 8]));
+        assert!(!is_gzip(b"--"));
+        assert!(!is_gzip(&[0x1f]));
+    }
+}
