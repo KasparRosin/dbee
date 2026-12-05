@@ -3,6 +3,9 @@
 //!
 //! [`export`]: a statement's rows, as `Connection::stream` sends them, written as they arrive
 //! (CSV so far), counted into the transfer's `Progress`.
+//!
+//! [`sqlite_db`]: a SQLite database as SQL in the shape of the `sqlite3` shell's `.dump`, with no tool.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 pub mod export;
+pub mod sqlite_db;

@@ -1,0 +1,550 @@
+//! A SQLite database as plain SQL, in the shape of the `sqlite3` shell's `.dump`, made by dbee
+//! alone: no tool to install.
+//!
+//! Read through the driver ([`Connection::run`] and [`Connection::stream`]) in one read
+//! transaction, so the file is one consistent moment of the database. Written as:
+//!
+//! ```text
+//! PRAGMA foreign_keys=OFF;
+//! BEGIN TRANSACTION;
+//! CREATE TABLE "t"(…);                          each table as sqlite_schema holds it, then its rows:
+//! INSERT INTO "t"("rowid","a","b") VALUES(…);   one row a statement, columns named
+//! DELETE FROM sqlite_sequence;                  AUTOINCREMENT counters, as the shell writes them
+//! INSERT INTO sqlite_sequence VALUES('t',42);
+//! ANALYZE sqlite_schema;                        sqlite_stat1, when the database has one
+//! INSERT INTO sqlite_stat1 VALUES(…);
+//! CREATE INDEX …; CREATE TRIGGER …; CREATE VIEW …;   in the order they were made
+//! PRAGMA user_version=7; PRAGMA application_id=9;    when not 0
+//! COMMIT;
+//! -- dbee SQLite dump complete
+//! ```
+//!
+//! **Values are exact.** The driver writes a REAL as SQLite's `CAST(x AS TEXT)`, which does not
+//! round-trip, so the export's own `SELECT` gives each value's type and an exact text of it: a
+//! real through the driver's `dbee_real_text` (the shortest text of the same double, `-0.0`
+//! kept, ±Inf as `1e999`, `-1e999`), an integer as it is, text and blobs as hex. Text becomes `'…'` when it is UTF-8 without NUL, else `CAST(X'…' AS TEXT)`; a blob
+//! `X'…'`.
+//!
+//! **Kept:** rowids (named in each `INSERT` where no `INTEGER PRIMARY KEY` holds them; not for
+//! `WITHOUT ROWID` tables), `sqlite_sequence`, `sqlite_stat1`, `user_version` and
+//! `application_id`. **Left out:** generated columns' values (SQLite computes them), the shadow
+//! tables of virtual tables (their `CREATE VIRTUAL TABLE` makes them), and SQLite's other
+//! internal tables (`sqlite_stat4`). **Virtual tables:** their `CREATE VIRTUAL TABLE`, then their
+//! rows written through the table, as any table's (never the shell's `PRAGMA writable_schema`
+//! insert, which the import refuses). A contentless FTS5 table (`content=''`) cannot give its rows
+//! back: its `CREATE` only, and the warning `contentlessFullText` names it.
+
+use std::io::Write;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
+use dbee_core::Cell;
+use dbee_driver::transfer::{Progress, RowsMsg, RowsOut};
+use dbee_driver::{CATALOG_LIMITS, Connection, DbError};
+use dbee_sql::Dialect;
+use dbee_sql::lexer::{TokenKind, tokenize};
+
+/// The file's last line: the import reads it before anything runs, as the sign that the file is
+/// whole.
+pub const TRAILER: &str = "-- dbee SQLite dump complete";
+
+/// What an export wrote.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Dumped {
+    /// Tables whose `CREATE` was written, virtual ones included.
+    pub tables: u64,
+    pub rows: u64,
+    pub bytes: u64,
+    pub warnings: Vec<DumpWarning>,
+}
+
+/// What the file does not hold that the database did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DumpWarning {
+    /// A contentless FTS5 table: created empty, its rows cannot be read back.
+    ContentlessFullText { table: String },
+}
+
+impl DumpWarning {
+    /// The code the export's result names it by in its `warnings`.
+    pub fn code(&self) -> &'static str {
+        match self {
+            DumpWarning::ContentlessFullText { .. } => "contentlessFullText",
+        }
+    }
+
+    /// The object it names.
+    pub fn object(&self) -> &str {
+        match self {
+            DumpWarning::ContentlessFullText { table } => table,
+        }
+    }
+}
+
+/// Why an export stopped. The file is then incomplete: the caller drops it.
+#[derive(Debug)]
+pub enum DumpError {
+    /// The database's error.
+    Db(DbError),
+    /// The file's.
+    Io(std::io::Error),
+    /// `stopped` said so.
+    Stopped,
+    /// What the database gave is not what the export asked for.
+    Invalid(String),
+}
+
+impl std::fmt::Display for DumpError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            DumpError::Db(e) => e.fmt(f),
+            DumpError::Io(e) => e.fmt(f),
+            DumpError::Stopped => f.write_str("the export was stopped"),
+            DumpError::Invalid(m) => f.write_str(m),
+        }
+    }
+}
+
+impl std::error::Error for DumpError {}
+
+impl From<DbError> for DumpError {
+    fn from(e: DbError) -> Self {
+        DumpError::Db(e)
+    }
+}
+
+/// The SQL function dbee's SQLite driver registers on every connection: a REAL as the shortest
+/// text that reads back as the same double, the sign of zero included (`printf` drops it), ±Inf
+/// as `1e999` and `-1e999`.
+const REAL_TEXT: &str = "dbee_real_text";
+
+/// A stop request, asked between tables and before each batch.
+pub type Stopped = Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// Writes the SQLite database `conn` is open on to `out`, as the module says. The rows are
+/// streamed and written as they come on a blocking thread, a batch at a time, counted into
+/// `progress` (its object is the table being written). `out` comes back unless a blocking write
+/// panicked; after an error what it holds is incomplete, for the caller to drop. Opens a read
+/// transaction and ends it: `conn` must be in none (a transfer's own connection).
+pub async fn export<W: Write + Send + 'static>(
+    conn: &Arc<dyn Connection>,
+    out: W,
+    progress: Arc<Progress>,
+    stopped: Stopped,
+) -> (Option<W>, Result<Dumped, DumpError>) {
+    let mut d = Dump { conn: Arc::clone(conn), out: Some(out), text: String::new(), dumped: Dumped::default(), progress, stopped };
+    let result = match conn.run("BEGIN", CATALOG_LIMITS).await {
+        Ok(_) => {
+            let r = d.all().await;
+            // A read transaction: nothing to keep.
+            let ended = conn.run("ROLLBACK", CATALOG_LIMITS).await;
+            r.and_then(|()| ended.map(drop).map_err(DumpError::Db))
+        }
+        Err(e) => Err(DumpError::Db(e)),
+    };
+    let dumped = std::mem::take(&mut d.dumped);
+    (d.out.take(), result.map(|()| dumped))
+}
+
+struct Dump<W> {
+    conn: Arc<dyn Connection>,
+    /// `None` only while a blocking task has it.
+    out: Option<W>,
+    /// Text not yet written.
+    text: String,
+    dumped: Dumped,
+    progress: Arc<Progress>,
+    stopped: Stopped,
+}
+
+/// A table of the schema.
+struct Table {
+    name: String,
+    sql: String,
+    virtual_table: bool,
+    without_rowid: bool,
+}
+
+impl<W: Write + Send + 'static> Dump<W> {
+    async fn all(&mut self) -> Result<(), DumpError> {
+        let tables = self
+            .rows(
+                "SELECT s.name, s.sql, l.type, l.wr FROM sqlite_schema AS s, pragma_table_list AS l \
+             WHERE s.type = 'table' AND s.sql IS NOT NULL AND l.schema = 'main' AND l.name = s.name ORDER BY s.rowid",
+            )
+            .await?;
+        self.text.push_str("PRAGMA foreign_keys=OFF;\nBEGIN TRANSACTION;\n");
+        let mut sequence = false;
+        let mut stat1 = false;
+        for row in &tables {
+            let [name, sql, kind, wr] = row.as_slice() else { return Err(DumpError::Invalid("the schema's rows have four columns".into())) };
+            let (Some(name), Some(sql), Some(kind)) = (name, sql, kind) else { continue };
+            match name.as_str() {
+                "sqlite_sequence" => sequence = true,
+                "sqlite_stat1" => stat1 = true,
+                _ if kind == "shadow" || name.starts_with("sqlite_") => {}
+                _ => {
+                    let table =
+                        Table { name: name.clone(), sql: sql.clone(), virtual_table: kind == "virtual", without_rowid: wr.as_deref() == Some("1") };
+                    self.table(&table).await?;
+                }
+            }
+        }
+        if sequence {
+            self.text.push_str("DELETE FROM sqlite_sequence;\n");
+            for row in self.rows("SELECT name, seq FROM sqlite_sequence").await? {
+                let (name, seq) = (row.first().cloned().flatten(), row.get(1).cloned().flatten());
+                let name = name.map_or_else(|| "NULL".to_owned(), |n| text_literal(n.as_bytes()));
+                let seq = seq.as_deref().map_or(Ok("NULL".to_owned()), integer)?;
+                self.text.push_str(&format!("INSERT INTO sqlite_sequence VALUES({name},{seq});\n"));
+            }
+        }
+        if stat1 {
+            self.text.push_str("ANALYZE sqlite_schema;\n");
+            for row in self.rows("SELECT tbl, idx, stat FROM sqlite_stat1").await? {
+                let values: Vec<String> =
+                    row.iter().map(|c| c.as_deref().map_or_else(|| "NULL".to_owned(), |v| text_literal(v.as_bytes()))).collect();
+                self.text.push_str(&format!("INSERT INTO sqlite_stat1 VALUES({});\n", values.join(",")));
+            }
+        }
+        let others = self
+            .rows(
+                "SELECT sql FROM sqlite_schema WHERE sql IS NOT NULL AND type IN ('index', 'trigger', 'view') \
+                 AND tbl_name NOT LIKE 'sqlite\\_%' ESCAPE '\\' ORDER BY rowid",
+            )
+            .await?;
+        for row in others {
+            if let Some(Some(sql)) = row.first() {
+                self.statement(sql);
+            }
+        }
+        let pragmas = self.rows("SELECT (SELECT user_version FROM pragma_user_version), (SELECT application_id FROM pragma_application_id)").await?;
+        if let Some(row) = pragmas.first() {
+            for (name, value) in ["user_version", "application_id"].iter().zip(row) {
+                let value = value.as_deref().map_or(Ok("0".to_owned()), integer)?;
+                if value != "0" {
+                    self.text.push_str(&format!("PRAGMA {name}={value};\n"));
+                }
+            }
+        }
+        self.text.push_str("COMMIT;\n");
+        self.text.push_str(TRAILER);
+        self.text.push('\n');
+        self.flush().await
+    }
+
+    /// One table: its `CREATE`, then its rows.
+    async fn table(&mut self, t: &Table) -> Result<(), DumpError> {
+        if (self.stopped)() {
+            return Err(DumpError::Stopped);
+        }
+        self.progress.set_object(Some(t.name.clone()));
+        self.statement(&t.sql);
+        self.dumped.tables = self.dumped.tables.saturating_add(1);
+        if t.virtual_table && contentless_fts5(&t.sql) {
+            self.dumped.warnings.push(DumpWarning::ContentlessFullText { table: t.name.clone() });
+            return Ok(());
+        }
+        let quoted = Dialect::Sqlite.ident(&t.name).map_err(|e| DumpError::Invalid(format!("table {}: {e}", t.name)))?;
+        let info = self.rows(&format!("SELECT name, hidden, pk, type FROM pragma_table_xinfo({})", text_literal(t.name.as_bytes()))).await?;
+        // Columns that take a value: not generated (hidden 2 and 3) nor a virtual table's hidden ones (1).
+        let columns: Vec<&str> =
+            info.iter().filter(|r| r.get(1).cloned().flatten().as_deref() == Some("0")).filter_map(|r| r.first()?.as_deref()).collect();
+        if columns.is_empty() {
+            return Ok(());
+        }
+        let keys: Vec<&Vec<Cell>> = info.iter().filter(|r| r.get(2).cloned().flatten().is_some_and(|pk| pk != "0")).collect();
+        let alias = keys.len() == 1 && keys.first().and_then(|r| r.get(3).cloned().flatten()).is_some_and(|ty| ty.eq_ignore_ascii_case("integer"));
+        let has_rowid = if t.virtual_table { fts(&t.sql) } else { !t.without_rowid && !alias };
+        let rowid = if has_rowid {
+            ["rowid", "_rowid_", "oid"]
+                .into_iter()
+                .find(|r| !info.iter().any(|c| c.first().cloned().flatten().is_some_and(|n| n.eq_ignore_ascii_case(r))))
+        } else {
+            None
+        };
+        let mut names = Vec::with_capacity(columns.len().saturating_add(1));
+        let mut select = Vec::with_capacity(columns.len().saturating_add(1));
+        if let Some(r) = rowid {
+            names.push(format!("\"{r}\""));
+            select.push(format!("'integer', {r}"));
+        }
+        for c in &columns {
+            let q = Dialect::Sqlite.ident(c).map_err(|e| DumpError::Invalid(format!("column {c}: {e}")))?;
+            select.push(format!(
+                "typeof({q}), CASE typeof({q}) WHEN 'real' THEN {REAL_TEXT}({q}) WHEN 'integer' THEN {q} WHEN 'null' THEN NULL ELSE hex({q}) END"
+            ));
+            names.push(q);
+        }
+        let sql = format!("SELECT {} FROM {quoted}", select.join(", "));
+        let head = format!("INSERT INTO {quoted}({}) VALUES(", names.join(","));
+        self.stream_rows(sql, head).await
+    }
+
+    /// `sql`'s rows, each written as `head` + its values + `);`, on a blocking thread while the
+    /// driver streams them.
+    async fn stream_rows(&mut self, sql: String, head: String) -> Result<(), DumpError> {
+        let Some(mut out) = self.out.take() else { return Err(DumpError::Invalid("the file is gone".into())) };
+        let pending = std::mem::take(&mut self.text);
+        let (tx, mut rx) = RowsOut::channel();
+        let (progress, stopped) = (Arc::clone(&self.progress), Arc::clone(&self.stopped));
+        let writer = tokio::task::spawn_blocking(move || {
+            let written = write_inserts(&mut out, &pending, &head, &mut rx, &progress, &*stopped);
+            drop(rx);
+            (out, written)
+        });
+        let streamed = self.conn.stream(&sql, tx).await;
+        let (out, written) = match writer.await {
+            Ok(back) => back,
+            Err(e) => return Err(DumpError::Invalid(format!("the writer stopped: {e}"))),
+        };
+        self.out = Some(out);
+        let (rows, bytes) = written?;
+        self.dumped.rows = self.dumped.rows.saturating_add(rows);
+        self.dumped.bytes = self.dumped.bytes.saturating_add(bytes);
+        if (self.stopped)() {
+            return Err(DumpError::Stopped);
+        }
+        let end = streamed?;
+        if end.rows != rows {
+            return Err(DumpError::Invalid(format!("the database sent {} rows, but {rows} were written", end.rows)));
+        }
+        Ok(())
+    }
+
+    /// The text not yet written, on a blocking thread.
+    async fn flush(&mut self) -> Result<(), DumpError> {
+        let Some(mut out) = self.out.take() else { return Err(DumpError::Invalid("the file is gone".into())) };
+        let pending = std::mem::take(&mut self.text);
+        let progress = Arc::clone(&self.progress);
+        let back = tokio::task::spawn_blocking(move || {
+            let r = out.write_all(pending.as_bytes()).and_then(|()| out.flush());
+            progress.bytes.fetch_add(pending.len() as u64, Ordering::Release);
+            (out, r.map(|()| pending.len() as u64))
+        })
+        .await;
+        let (out, written) = back.map_err(|e| DumpError::Invalid(format!("the writer stopped: {e}")))?;
+        self.out = Some(out);
+        self.dumped.bytes = self.dumped.bytes.saturating_add(written.map_err(DumpError::Io)?);
+        Ok(())
+    }
+
+    /// A schema object's SQL as a statement: a line comment at its end gets a line break first.
+    fn statement(&mut self, sql: &str) {
+        self.text.push_str(sql);
+        let comment_last = tokenize(Dialect::Sqlite, sql)
+            .last()
+            .is_some_and(|t| t.kind == TokenKind::Comment && sql.get(t.range.clone()).is_some_and(|c| c.starts_with("--")));
+        if comment_last {
+            self.text.push('\n');
+        }
+        self.text.push_str(";\n");
+    }
+
+    /// A small read's rows (the schema, pragmas, counters), within the catalog's caps.
+    async fn rows(&self, sql: &str) -> Result<Vec<Vec<Cell>>, DumpError> {
+        let set = self.conn.run(sql, CATALOG_LIMITS).await?;
+        if !set.complete {
+            return Err(DumpError::Invalid(format!("more than the catalog's limits from: {sql}")));
+        }
+        Ok(set.rows)
+    }
+}
+
+/// Writes `pending`, then each row `rx` brings as an `INSERT`, until the stream ends; the rows and
+/// bytes written.
+fn write_inserts<W: Write>(
+    out: &mut W,
+    pending: &str,
+    head: &str,
+    rx: &mut tokio::sync::mpsc::Receiver<RowsMsg>,
+    progress: &Progress,
+    stopped: &dyn Fn() -> bool,
+) -> Result<(u64, u64), DumpError> {
+    out.write_all(pending.as_bytes()).map_err(DumpError::Io)?;
+    let mut bytes = pending.len() as u64;
+    progress.bytes.fetch_add(bytes, Ordering::Release);
+    let mut rows = 0u64;
+    let mut line = String::new();
+    loop {
+        if stopped() {
+            return Err(DumpError::Stopped);
+        }
+        let Some(msg) = rx.blocking_recv() else { break };
+        let RowsMsg::Batch(batch) = msg else { continue };
+        let before = bytes;
+        for row in &batch {
+            line.clear();
+            line.push_str(head);
+            // Each value is two cells: its type, and its exact text.
+            for (i, pair) in row.chunks(2).enumerate() {
+                if i > 0 {
+                    line.push(',');
+                }
+                let kind = pair.first().and_then(Option::as_deref).unwrap_or("null");
+                push_literal(&mut line, kind, pair.get(1).and_then(Option::as_deref))?;
+            }
+            line.push_str(");\n");
+            out.write_all(line.as_bytes()).map_err(DumpError::Io)?;
+            bytes = bytes.saturating_add(line.len() as u64);
+            // A large row's text is not kept for the next.
+            if line.capacity() > 1 << 20 {
+                line = String::new();
+            }
+        }
+        let n = batch.len() as u64;
+        rows = rows.saturating_add(n);
+        progress.bytes.fetch_add(bytes.saturating_sub(before), Ordering::Release);
+        progress.rows.fetch_add(n, Ordering::Release);
+    }
+    out.flush().map_err(DumpError::Io)?;
+    Ok((rows, bytes))
+}
+
+/// The SQL literal of a value of type `kind` (`typeof`), from the export's exact text of it,
+/// added to `out` without another copy of a large value.
+fn push_literal(out: &mut String, kind: &str, value: Option<&str>) -> Result<(), DumpError> {
+    let Some(v) = value else {
+        out.push_str("NULL");
+        return Ok(());
+    };
+    match kind {
+        "null" => out.push_str("NULL"),
+        "integer" => out.push_str(&integer(v)?),
+        "real" => out.push_str(&real(v)?),
+        "text" => push_text(out, &unhex(v)?),
+        "blob" => {
+            if !v.bytes().all(|b| b.is_ascii_hexdigit()) || !v.len().is_multiple_of(2) {
+                return Err(DumpError::Invalid("a blob whose hex is not hex".into()));
+            }
+            out.push_str("X'");
+            out.push_str(v);
+            out.push('\'');
+        }
+        other => return Err(DumpError::Invalid(format!("a value of type {other}"))),
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+fn literal(kind: &str, value: Option<&str>) -> Result<String, DumpError> {
+    let mut out = String::new();
+    push_literal(&mut out, kind, value).map(|()| out)
+}
+
+fn integer(v: &str) -> Result<String, DumpError> {
+    v.parse::<i64>().map(|n| n.to_string()).map_err(|_| DumpError::Invalid(format!("an integer that is not one: {v}")))
+}
+
+/// A real's exact text as it is, but infinity, which has no literal, as a number too large for a
+/// double.
+fn real(v: &str) -> Result<String, DumpError> {
+    match v.parse::<f64>() {
+        Ok(x) if x.is_finite() => Ok(v.to_owned()),
+        Ok(x) if x > 0.0 => Ok("1e999".into()),
+        Ok(x) if x < 0.0 => Ok("-1e999".into()),
+        _ => Err(DumpError::Invalid(format!("a real that is not one: {v}"))),
+    }
+}
+
+fn unhex(v: &str) -> Result<Vec<u8>, DumpError> {
+    let b = v.as_bytes();
+    if !b.len().is_multiple_of(2) {
+        return Err(DumpError::Invalid("hex of odd length".into()));
+    }
+    b.chunks(2)
+        .map(|p| {
+            let s = std::str::from_utf8(p).ok();
+            s.and_then(|s| u8::from_str_radix(s, 16).ok()).ok_or_else(|| DumpError::Invalid("text that is not hex".into()))
+        })
+        .collect()
+}
+
+/// `'…'` for UTF-8 without NUL, else the bytes as text: `CAST(X'…' AS TEXT)`.
+fn text_literal(bytes: &[u8]) -> String {
+    let mut out = String::new();
+    push_text(&mut out, bytes);
+    out
+}
+
+fn push_text(out: &mut String, bytes: &[u8]) {
+    match std::str::from_utf8(bytes) {
+        Ok(s) if !s.contains('\0') => {
+            out.reserve(s.len().saturating_add(2));
+            out.push('\'');
+            for piece in s.split_inclusive('\'') {
+                out.push_str(piece);
+                if piece.ends_with('\'') {
+                    out.push('\'');
+                }
+            }
+            out.push('\'');
+        }
+        _ => {
+            out.push_str("CAST(X'");
+            for b in bytes {
+                for nibble in [b >> 4, b & 0x0f] {
+                    out.push(char::from(HEX.get(usize::from(nibble)).copied().unwrap_or(b'0')));
+                }
+            }
+            out.push_str("' AS TEXT)");
+        }
+    }
+}
+
+const HEX: &[u8; 16] = b"0123456789ABCDEF";
+
+/// A virtual table's `CREATE` names a full-text module (`fts3`, `fts4`, `fts5`): its rowid is
+/// the document's id, kept.
+fn fts(sql: &str) -> bool {
+    module(sql).is_some_and(|m| m.starts_with("fts"))
+}
+
+/// An FTS5 table without content (`content=''`), whose rows cannot be read back.
+fn contentless_fts5(sql: &str) -> bool {
+    if module(sql).as_deref() != Some("fts5") {
+        return false;
+    }
+    let squeezed: String = sql.chars().filter(|c| !c.is_whitespace()).collect::<String>().to_ascii_lowercase();
+    squeezed.contains("content=''") || squeezed.contains("content=\"\"")
+}
+
+/// The module a `CREATE VIRTUAL TABLE … USING <module>` names, lower case.
+fn module(sql: &str) -> Option<String> {
+    let toks = tokenize(Dialect::Sqlite, sql);
+    let mut words =
+        toks.iter().filter(|t| !matches!(t.kind, TokenKind::Whitespace | TokenKind::Comment)).map(|t| sql.get(t.range.clone()).unwrap_or_default());
+    words.find(|w| w.eq_ignore_ascii_case("using"))?;
+    words.next().map(str::to_ascii_lowercase)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn literals() {
+        assert_eq!(literal("integer", Some("-9223372036854775808")).unwrap(), "-9223372036854775808");
+        assert_eq!(literal("real", Some("Inf")).unwrap(), "1e999");
+        assert_eq!(literal("real", Some("-Inf")).unwrap(), "-1e999");
+        assert_eq!(literal("real", Some("-0.0")).unwrap(), "-0.0");
+        assert_eq!(literal("real", Some("1e999")).unwrap(), "1e999");
+        assert!(literal("real", Some("NaN")).is_err());
+        assert_eq!(literal("text", Some("6127")).unwrap(), "'a'''");
+        assert_eq!(literal("text", Some("6100")).unwrap(), "CAST(X'6100' AS TEXT)");
+        assert_eq!(literal("text", Some("FF")).unwrap(), "CAST(X'FF' AS TEXT)");
+        assert_eq!(literal("blob", Some("")).unwrap(), "X''");
+        assert_eq!(literal("null", None).unwrap(), "NULL");
+        assert!(literal("integer", Some("1; DROP")).is_err());
+        assert!(literal("blob", Some("'); DROP")).is_err());
+        assert!(literal("real", Some("1); DROP")).is_err());
+    }
+
+    #[test]
+    fn virtual_table_modules() {
+        assert!(contentless_fts5("CREATE VIRTUAL TABLE t USING fts5(a, content = '')"));
+        assert!(!contentless_fts5("CREATE VIRTUAL TABLE t USING fts5(a, content=other)"));
+        assert!(fts("CREATE VIRTUAL TABLE \"x\" USING FTS4(a)"));
+        assert!(!fts("CREATE VIRTUAL TABLE r USING rtree(id, a, b)"));
+    }
+}
