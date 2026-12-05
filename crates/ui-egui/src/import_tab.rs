@@ -626,6 +626,7 @@ fn bottom_bar(
         (rect, rect)
     };
     let mut left = ui.new_child(UiBuilder::new().max_rect(key_rect).layout(Layout::left_to_right(Align::Center)));
+    let mut end = ui.new_child(UiBuilder::new().max_rect(end_rect).layout(Layout::right_to_left(Align::Center)));
     let ui = &mut left;
     ui.add_space(FILTER_BAR_PAD_X);
     ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
@@ -653,7 +654,6 @@ fn bottom_bar(
         }
     }
     let off = if busy { Some("Reading the file.".to_owned()) } else { said.off.clone().or(key_off) };
-    let mut end = left.new_child(UiBuilder::new().max_rect(end_rect).layout(Layout::right_to_left(Align::Center)));
     end.spacing_mut().item_spacing = vec2(0.0, 0.0);
     {
         let ui = &mut end;
