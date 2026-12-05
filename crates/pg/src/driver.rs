@@ -5,10 +5,11 @@ use std::sync::Arc;
 
 use dbee_config::DbKind;
 use dbee_core::{Catalog, ResultSet, TableRef, TableStructure};
+use dbee_driver::transfer::{RowsOut, StreamEnd};
 use dbee_driver::{ApplyError, ApplyGate, BoxFuture, Cancel, Connection, DbFuture, Driver, Limits, ServerInfo, Target, TransactionState};
 use dbee_sql::Dialect;
 
-use crate::{Canceller, PgConnection, apply, catalog, connect, query, structure};
+use crate::{Canceller, PgConnection, apply, catalog, connect, query, stream, structure};
 
 /// The Postgres driver.
 #[derive(Debug, Clone, Copy, Default)]
@@ -77,6 +78,10 @@ impl Connection for PgConnection {
 
     fn apply<'a>(&'a self, statements: &'a [String], gate: &'a ApplyGate) -> BoxFuture<'a, Result<u64, ApplyError>> {
         Box::pin(apply::apply_gated(self, statements, gate))
+    }
+
+    fn stream<'a>(&'a self, sql: &'a str, out: RowsOut) -> DbFuture<'a, StreamEnd> {
+        Box::pin(stream::stream(self, sql, out))
     }
 
     fn transaction(&self) -> BoxFuture<'_, TransactionState> {

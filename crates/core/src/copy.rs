@@ -7,12 +7,15 @@
 
 use std::convert::Infallible;
 
+use crate::cell::Column;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
-
-use crate::cell::{Column, TypeClass};
+// The JSON values are the export's (`formats::json`): a copy and an export write a value alike.
+#[cfg(test)]
+use crate::cell::TypeClass;
+#[cfg(test)]
+use crate::formats::json::{ESCAPE_CHUNK, is_number as is_json_number, push_string as push_json_string};
+use crate::formats::json::{push_value as push_json_value, string as json_string};
 use crate::formats::{Sink, csv};
-use crate::json;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -385,58 +388,6 @@ pub fn row_json<C: Cells + ?Sized>(columns: &[Column], cells: &C, row: usize, ma
     let _ = json_object(&mut out, columns, &json_names(columns), cells, row);
     let len = out.text.len().saturating_add(out.past.unwrap_or(0));
     (out.text, len)
-}
-
-fn json_string(s: &str) -> String {
-    serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string())
-}
-
-fn push_json_value(out: &mut Out, class: TypeClass, v: Option<&str>) -> Result<(), Over> {
-    let Some(text) = v else { return out.push_str("null") };
-    match class {
-        TypeClass::Number if is_json_number(text) => out.push_str(text),
-        TypeClass::Bool => match json_bool(text) {
-            Some(b) => out.push_str(if b { "true" } else { "false" }),
-            None => push_json_string(out, text),
-        },
-        TypeClass::Json if json::is_valid(text) => out.push_str(text),
-        _ => push_json_string(out, text),
-    }
-}
-
-/// A boolean as the engines print it: Postgres `t`/`f`, MySQL and SQLite `1`/`0`, or the words.
-fn json_bool(text: &str) -> Option<bool> {
-    match text {
-        "t" | "true" | "1" => Some(true),
-        "f" | "false" | "0" => Some(false),
-        _ => None,
-    }
-}
-
-/// The most of a string escaped at once.
-const ESCAPE_CHUNK: usize = 64 * 1024;
-
-/// `s` as a JSON string, escaped a piece at a time (escaping is the same piece by piece), so a long
-/// string grows by at most one piece's escapes past what the budget takes.
-fn push_json_string(out: &mut Out, s: &str) -> Result<(), Over> {
-    out.push_byte(b'"')?;
-    let mut rest = s;
-    while !rest.is_empty() {
-        let mut end = rest.len().min(ESCAPE_CHUNK);
-        while !rest.is_char_boundary(end) {
-            end -= 1;
-        }
-        let (piece, tail) = rest.split_at_checked(end).filter(|(p, _)| !p.is_empty()).unwrap_or((rest, ""));
-        let escaped = json_string(piece);
-        // Without its quotes.
-        out.push_str(escaped.get(1..escaped.len().saturating_sub(1)).unwrap_or_default())?;
-        rest = tail;
-    }
-    out.push_byte(b'"')
-}
-
-fn is_json_number(s: &str) -> bool {
-    s.trim() == s && matches!(serde_json::from_str::<Value>(s), Ok(Value::Number(_)))
 }
 
 fn markdown<C: Cells + ?Sized>(out: &mut Out, columns: &[Column], cells: &C) -> Result<(), Over> {

@@ -1271,6 +1271,7 @@ version = "0.3.4"
 dependencies = [
  "dbee-core",
  "dbee-driver",
+ "dbee-sql",
  "tokio",
 ]
 

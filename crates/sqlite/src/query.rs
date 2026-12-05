@@ -12,7 +12,7 @@ use crate::errors::{self, PARAMETERS};
 use crate::values::{self, CellText};
 
 /// SQLite ends a statement at a NUL outside a string literal, and runs the part before it.
-const NUL: &str = "the statement holds a NUL character (U+0000), which SQLite would take as its end";
+pub(crate) const NUL: &str = "the statement holds a NUL character (U+0000), which SQLite would take as its end";
 
 /// What a result's columns carry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -99,7 +99,7 @@ pub(crate) fn run_text(s: &mut Session, running: &Running, sql: &str, limits: Li
 /// with SQLITE_INTERRUPT. An interrupt that lands in dbee's own reads before the step (the schema
 /// names' check reads `pragma_database_list`, a virtual table) comes back as SQLITE_ERROR
 /// `interrupted`.
-fn interrupted_or(running: &Running, e: DbError) -> DbError {
+pub(crate) fn interrupted_or(running: &Running, e: DbError) -> DbError {
     if running.interrupted() { DbError::Cancelled } else { e }
 }
 
@@ -184,7 +184,7 @@ fn statement(
 }
 
 /// The statement's result columns, as `columns` asks.
-fn describe(st: &Statement<'_>, columns: Columns) -> Result<Vec<Column>, DbError> {
+pub(crate) fn describe(st: &Statement<'_>, columns: Columns) -> Result<Vec<Column>, DbError> {
     match columns {
         Columns::Unnamed => Ok(vec![Column::default(); st.column_count()]),
         Columns::Untyped => (0..st.column_count()).map(|i| st.column_name(i).map(Column::untyped).map_err(errors::from_sqlite)).collect(),
@@ -202,7 +202,7 @@ pub(crate) struct NamesChecked(Option<Vec<(String, String, i64)>>);
 impl NamesChecked {
     /// Refuse a result while a schema holds a name or a type that is not UTF-8, naming its table.
     /// The schemas are read again only when a database or its schema version changed.
-    fn check(&mut self, c: &Connection) -> Result<(), DbError> {
+    pub(crate) fn check(&mut self, c: &Connection) -> Result<(), DbError> {
         let databases = databases(c)?;
         if self.0.as_ref() == Some(&databases) {
             return Ok(());
@@ -276,7 +276,7 @@ fn for_each_row(c: &Connection, sql: &str, mut f: impl FnMut(&rusqlite::Row<'_>)
 }
 
 /// The value `v` before its text is built; NULL is `None`.
-fn cell<'v>(v: ValueRef<'v>, reals: &mut Reals<'_>) -> rusqlite::Result<Option<CellText<'v>>> {
+pub(crate) fn cell<'v>(v: ValueRef<'v>, reals: &mut Reals<'_>) -> rusqlite::Result<Option<CellText<'v>>> {
     Ok(match v {
         ValueRef::Null => None,
         ValueRef::Integer(i) => Some(CellText::Number(i.to_string())),
@@ -288,9 +288,9 @@ fn cell<'v>(v: ValueRef<'v>, reals: &mut Reals<'_>) -> rusqlite::Result<Option<C
 
 /// Reals as `CAST(x AS TEXT)` prints them, by SQLite itself: its rule is its own, neither the
 /// shortest form nor a fixed number of digits.
-struct Reals<'c> {
-    conn: &'c Connection,
-    cast: Option<Statement<'c>>,
+pub(crate) struct Reals<'c> {
+    pub(crate) conn: &'c Connection,
+    pub(crate) cast: Option<Statement<'c>>,
 }
 
 impl Reals<'_> {

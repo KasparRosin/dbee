@@ -10,13 +10,96 @@ use std::sync::atomic::Ordering;
 
 use dbee_core::formats::Sink;
 use dbee_core::formats::csv::{CsvOptions, CsvWriter};
+use dbee_core::formats::json::JsonWriter;
+use dbee_core::formats::jsonl::JsonLinesWriter;
+use dbee_core::{Cell, Column, ColumnInfo};
 use dbee_driver::transfer::{Progress, RowsMsg};
+use dbee_sql::Dialect;
+use dbee_sql::export::{InsertError, InsertWriter};
 use tokio::sync::mpsc::Receiver;
 
 /// The format a file is written in.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Format {
     Csv(CsvOptions),
+    /// One array of objects.
+    Json,
+    /// One object per line.
+    JsonLines,
+    /// `INSERT` statements into `table` in `dialect`'s literals. `columns` are what the catalog
+    /// knows of the result's columns, matched by name; a column it lacks is written by its class.
+    Sql {
+        dialect: Dialect,
+        table: String,
+        columns: Vec<ColumnInfo>,
+    },
+}
+
+/// The writer of one format, made once the columns are known.
+enum Writer {
+    Csv(CsvWriter),
+    Json(JsonWriter),
+    JsonLines(JsonLinesWriter),
+    Sql(InsertWriter),
+}
+
+impl Writer {
+    fn start<W: Write>(format: &Format, out: &mut Counting<'_, W>, columns: &[Column]) -> std::io::Result<Writer> {
+        Ok(match format {
+            Format::Csv(options) => {
+                let w = CsvWriter::new(*options);
+                w.start(out, columns)?;
+                Writer::Csv(w)
+            }
+            Format::Json => {
+                let mut w = JsonWriter::new(columns);
+                w.start(out)?;
+                Writer::Json(w)
+            }
+            Format::JsonLines => Writer::JsonLines(JsonLinesWriter::new(columns)),
+            Format::Sql { dialect, table, columns: known } => {
+                let infos = columns
+                    .iter()
+                    .map(|c| {
+                        known.iter().find(|k| k.name == c.name).cloned().unwrap_or_else(|| ColumnInfo {
+                            name: c.name.clone(),
+                            type_sql: c.type_label.clone(),
+                            base_type: c.base_type.clone(),
+                            class: c.class,
+                            ..ColumnInfo::default()
+                        })
+                    })
+                    .collect();
+                Writer::Sql(InsertWriter::new(*dialect, table, infos).map_err(invalid)?)
+            }
+        })
+    }
+
+    fn row<W: Write>(&mut self, out: &mut Counting<'_, W>, cells: &[Cell]) -> std::io::Result<()> {
+        match self {
+            Writer::Csv(w) => w.row(out, cells),
+            Writer::Json(w) => w.row(out, cells),
+            Writer::JsonLines(w) => w.row(out, cells),
+            Writer::Sql(w) => w.row(out, cells).map_err(|e| match e {
+                InsertError::Sink(e) => e,
+                value => invalid(value),
+            }),
+        }
+    }
+
+    fn finish<W: Write>(&mut self, out: &mut Counting<'_, W>) -> std::io::Result<()> {
+        match self {
+            Writer::Csv(_) | Writer::JsonLines(_) => Ok(()),
+            Writer::Json(w) => w.finish(out),
+            Writer::Sql(w) => w.finish(out),
+        }
+    }
+}
+
+/// A value the format cannot write: [`std::io::ErrorKind::InvalidData`], which the caller tells
+/// apart from a file that failed.
+fn invalid(e: impl ToString) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string())
 }
 
 /// What [`write_rows`] wrote.
@@ -38,9 +121,10 @@ pub enum Ended {
 
 /// Writes what `rx` brings into `out` in `format`, a batch at a time, until the stream ends or
 /// `stopped` returns true (asked before each message). The header goes out with the columns.
-/// After each batch, `progress` counts its rows and the bytes written so far. Blocking: run it
-/// where a thread may wait (`spawn_blocking`). A write that fails ends it with that error; the
-/// caller then drops `rx`, and the stream ends.
+/// After each batch, `progress` counts its rows and the bytes written so far; at the stream's end
+/// the format's closing text goes out (JSON's `]`, SQL's last `;`). Blocking: run it where a
+/// thread may wait (`spawn_blocking`). A write that fails ends it with that error, as does a value
+/// the format cannot write (kind `InvalidData`); the caller then drops `rx`, and the stream ends.
 pub fn write_rows<W: Write>(
     rx: &mut Receiver<RowsMsg>,
     out: &mut W,
@@ -48,30 +132,35 @@ pub fn write_rows<W: Write>(
     progress: &Progress,
     stopped: &dyn Fn() -> bool,
 ) -> std::io::Result<Ended> {
-    let Format::Csv(options) = format;
-    let csv = CsvWriter::new(options);
     let mut sink = Counting { out, bytes: 0 };
+    let mut writer: Option<Writer> = None;
     let mut written = Written::default();
     loop {
         if stopped() {
             return Ok(Ended::Stopped);
         }
         let Some(msg) = rx.blocking_recv() else {
+            if let Some(w) = &mut writer {
+                w.finish(&mut sink)?;
+            }
             written.bytes = sink.bytes;
             return Ok(Ended::StreamEnded(written));
         };
         match msg {
-            RowsMsg::Columns(columns) => csv.start(&mut sink, &columns)?,
+            RowsMsg::Columns(columns) => writer = Some(Writer::start(&format, &mut sink, &columns)?),
             RowsMsg::Batch(rows) => {
+                let w = writer.as_mut().ok_or_else(|| invalid("the rows came before their columns"))?;
                 for row in &rows {
-                    csv.row(&mut sink, row)?;
+                    w.row(&mut sink, row)?;
                 }
                 let n = u64::try_from(rows.len()).unwrap_or(u64::MAX);
                 written.rows = written.rows.saturating_add(n);
-                progress.rows.fetch_add(n, Ordering::Relaxed);
+                // The bytes first: a reader that sees the rows sees at least their bytes.
+                progress.bytes.store(sink.bytes, Ordering::Release);
+                progress.rows.fetch_add(n, Ordering::Release);
             }
         }
-        progress.bytes.store(sink.bytes, Ordering::Relaxed);
+        progress.bytes.store(sink.bytes, Ordering::Release);
     }
 }
 
@@ -142,6 +231,27 @@ mod tests {
         };
         assert_eq!(write_rows(&mut rx, &mut out, csv(), &Progress::default(), &stopped).unwrap(), Ended::Stopped);
         assert_eq!(String::from_utf8(out).unwrap(), "id\n");
+    }
+
+    #[test]
+    fn every_format_closes_its_text_at_the_stream_end() {
+        let columns = vec![dbee_core::Column { name: "id".into(), class: dbee_core::TypeClass::Number, ..dbee_core::Column::default() }];
+        let msgs = || vec![RowsMsg::Columns(columns.clone()), RowsMsg::Batch(vec![vec![Some("1".into())], vec![None]])];
+        let write = |format: Format| {
+            let mut out = Vec::new();
+            write_rows(&mut stream(msgs()), &mut out, format, &Progress::default(), &|| false).unwrap();
+            String::from_utf8(out).unwrap()
+        };
+        assert_eq!(write(Format::Json), "[\n  {\"id\": 1},\n  {\"id\": null}\n]\n");
+        assert_eq!(write(Format::JsonLines), "{\"id\": 1}\n{\"id\": null}\n");
+        let sql = Format::Sql { dialect: Dialect::Sqlite, table: "t".into(), columns: Vec::new() };
+        assert_eq!(write(sql), "INSERT INTO \"t\" (\"id\") VALUES\n  (1),\n  (NULL);\n");
+        // A value SQL cannot write is InvalidData, not a file's error.
+        let bin = vec![dbee_core::Column { name: "b".into(), class: dbee_core::TypeClass::Binary, ..dbee_core::Column::default() }];
+        let mut rx = stream(vec![RowsMsg::Columns(bin), RowsMsg::Batch(vec![vec![Some("zz".into())]])]);
+        let sql = Format::Sql { dialect: Dialect::MySql, table: "t".into(), columns: Vec::new() };
+        let e = write_rows(&mut rx, &mut Vec::new(), sql, &Progress::default(), &|| false).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::InvalidData, "{e}");
     }
 
     /// A file that fails mid-way: its error, and the stream's sender sees the receiver go.
