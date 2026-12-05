@@ -128,7 +128,9 @@ fn sweep_removes_only_own_dead_folders_never_follows_links() {
     let upper = make("dbee-4000004-0123456789ABCDEF", &["lock"]);
     let open = make("dbee-4000005-0123456789abcdef", &["lock"]);
     std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o755)).unwrap();
-    // Links: a folder name that is a link, a lock that is a link, a file that is a link.
+    // Links: a folder name that is a link, a lock that is a link, a file that is a link. The folder
+    // linked to is private and holds only a run folder's names, so only the link check keeps it.
+    std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o700)).unwrap();
     std::fs::write(outside.join("lock"), "keep").unwrap();
     std::fs::write(outside.join("pgpass"), "keep").unwrap();
     std::os::unix::fs::symlink(&outside, base.join("dbee-4000006-0123456789abcdef")).unwrap();
