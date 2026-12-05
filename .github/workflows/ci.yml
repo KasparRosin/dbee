@@ -40,6 +40,35 @@ jobs:
             libxi-dev libfontconfig1-dev libfreetype-dev mesa-vulkan-drivers \
             xvfb xauth libxkbcommon-x11-0
 
+      # The tools dump and restore run, each at least as new as the newest test server of its family
+      # (xtask/src/testdb.rs SERVICES: Postgres 18, MySQL 26.10, MariaDB 13.0), with Postgres 14's beside
+      # Postgres 18's; the same versions as the development container. MariaDB's client replaces the
+      # runner's MySQL 8.0 packages (the two conflict), so MySQL's comes as its tarball, checked by sha256
+      # and unpacked where its plugin folder is compiled to be. The runner already has sqlite3.
+      - name: Install the database tools (pg_dump 18 and 14, mysqldump 26.10, mariadb-dump 13.0)
+        run: |
+          sudo install -d /etc/apt/keyrings
+          curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc | sudo gpg --dearmor --yes -o /etc/apt/keyrings/pgdg.gpg
+          curl -fsSL https://mariadb.org/mariadb_release_signing_key.pgp | sudo gpg --dearmor --yes -o /etc/apt/keyrings/mariadb.gpg
+          echo "deb [signed-by=/etc/apt/keyrings/pgdg.gpg] https://apt.postgresql.org/pub/repos/apt noble-pgdg main" | sudo tee /etc/apt/sources.list.d/pgdg.list
+          echo "deb [signed-by=/etc/apt/keyrings/mariadb.gpg] https://archive.mariadb.org/mariadb-13.0.2/repo/ubuntu noble main" | sudo tee /etc/apt/sources.list.d/mariadb.list
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            postgresql-client-18=18.7-1.pgdg24.04+5 \
+            postgresql-client-14=14.25-1.pgdg24.04+1 \
+            "mariadb-client=1:13.0.2+maria~ubu2404"
+          curl -fsSLo "$RUNNER_TEMP/mysql.tar.xz" https://cdn.mysql.com/Downloads/MySQL-26.10/mysql-26.10.0-linux-glibc2.28-x86_64-minimal.tar.xz
+          echo "292e196560614eb5966e5034aaa949dbd4dd69870d67f090186023e35d0e835d  $RUNNER_TEMP/mysql.tar.xz" | sha256sum -c -
+          sudo mkdir -p /usr/local/mysql
+          sudo tar -xJf "$RUNNER_TEMP/mysql.tar.xz" -C /usr/local/mysql --strip-components=1
+          rm "$RUNNER_TEMP/mysql.tar.xz"
+          echo /usr/local/mysql/bin >> "$GITHUB_PATH"
+          /usr/lib/postgresql/18/bin/pg_dump --version
+          /usr/lib/postgresql/14/bin/pg_dump --version
+          /usr/local/mysql/bin/mysqldump --version
+          mariadb-dump --version
+          sqlite3 --version
+
       - name: Install Rust (the release, profile and components in rust-toolchain.toml)
         run: rustup toolchain install
 
