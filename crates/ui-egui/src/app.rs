@@ -746,16 +746,23 @@ impl DbeeApp {
     }
 
     /// `params` of a command the user started, with what the tree has selected where the command
-    /// takes it: a new query tab (from a shortcut, the menu or `+` alike) opens on the selected
-    /// schema, or the selected table's, while the catalog holds it, unless `params` name one. The
-    /// engine uses it where the dialect has `USE`.
+    /// takes it, while the catalog holds it, unless `params` name one: a new query tab (from a
+    /// shortcut, the menu or `+` alike) opens on the selected schema, or the selected table's (the
+    /// engine uses it where the dialect has `USE`); Import as New Table… imports into it; and on
+    /// MySQL and MariaDB, where schemas are databases, Export Database… and Import Database… act
+    /// on it (flows-db §1.2; else the engine takes the connection's).
     fn with_selection(&self, command: &str, mut params: Json) -> Json {
-        if command == NEW_QUERY
-            && let Some(c) = self.session.state().connection(Which::Active)
-            && let Some(schema) = self.view.work.tree.selected_schema(&c.catalog)
+        let Some(c) = self.session.state().connection(Which::Active) else { return params };
+        let databases = matches!(c.config.kind, dbee_config::DbKind::MySql | dbee_config::DbKind::MariaDb);
+        let key = match command {
+            NEW_QUERY | "schema.importNewTable" => "schema",
+            "database.export" | "database.import" if databases => "database",
+            _ => return params,
+        };
+        if let Some(schema) = self.view.work.tree.selected_schema(&c.catalog)
             && let Some(p) = params.as_object_mut()
         {
-            p.entry("schema").or_insert_with(|| Json::from(schema));
+            p.entry(key).or_insert_with(|| Json::from(schema));
         }
         params
     }

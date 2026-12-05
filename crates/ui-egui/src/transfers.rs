@@ -7,12 +7,20 @@
 //! Export Table… and Import into Table… act on the active table tab, which the engine's `enabled`
 //! does not ask for (a call naming `schema` and `table` needs none), so the window greys them
 //! itself without one ([`file_menu`]).
+//!
+//! The footer shows the active connection's transfer from `State::transfers` ([`activity`]): its
+//! share (`12 OF 48` when items are counted, else `41%`), its object or step, its timer and CANCEL,
+//! once it has run 300 ms (flows §3.2, flows-db §4.1).
 
 use dbee_engine::cmd::{LOST, NOT_CONNECTED, READ_ONLY};
-use dbee_engine::transfers::{EXPORT_RUNNING, IMPORT_RUNNING};
+use std::time::Duration;
+
+use dbee_engine::transfers::{EXPORT_RUNNING, IMPORT_RUNNING, Transfer};
 use dbee_engine::{CommandInfo, State, Tab};
 
 use crate::app::sentence;
+use crate::components::status::{self, Activity, Share, Step};
+use crate::tree::thousands;
 
 /// Why Export Table… and Import into Table… are off without a table tab.
 pub(crate) const OPEN_TABLE_FIRST: &str = "Open a table first.";
@@ -50,6 +58,74 @@ pub(crate) fn file_menu(state: &State, commands: &mut [CommandInfo]) {
             c.disabled_reason = Some(words(&why));
         }
     }
+}
+
+/// The command that cancels a transfer of this kind.
+pub(crate) fn cancel_command(export: bool) -> &'static str {
+    if export { "export.cancel" } else { "import.cancel" }
+}
+
+/// The footer's activity for `t`, which has run `elapsed` (shown only from 300 ms on, by the
+/// caller), and the command its CANCEL runs: none while it undoes (flows-db §4.1).
+pub(crate) fn activity(t: &Transfer, elapsed: Duration) -> (Activity, Option<&'static str>) {
+    let s = t.summary();
+    let count = |key: &str| s[key].as_u64();
+    let share = match (count("itemsDone"), count("itemsTotal")) {
+        (Some(done), Some(total)) => Some(Share::Items { done, total }),
+        _ => s["share"].as_f64().map(|part| Share::Part(part as f32)),
+    };
+    let step = s["step"].as_str().and_then(|code| match code {
+        "committing" => Some(Step::Committing),
+        "swapping" => Some(Step::Swapping),
+        "undoing" => Some(Step::Undoing),
+        "cleaning" => Some(Step::Cleaning),
+        _ => None,
+    });
+    let object = s["object"].as_str().map(str::to_owned);
+    let export = t.kind.is_export();
+    let shown = status::Transfer {
+        elapsed: Some(elapsed),
+        share,
+        object: object.clone(),
+        step,
+        stopping: s["stopping"] == true,
+        sentence: hover(t, export, object.as_deref(), count("rows"), count("total"), share),
+        step_hover: String::new(),
+    };
+    let cancel = (step != Some(Step::Undoing)).then(|| cancel_command(export));
+    (if export { Activity::Exporting(shown) } else { Activity::Importing(shown) }, cancel)
+}
+
+/// The sentence the footer's word reads on hover: `Exporting 12,400 of 48,210 rows to
+/// orders.csv.`, `Exporting to orders.csv: 12,400 rows so far.`, `Exporting to shop.dump:
+/// public.orders, 12 of 48.`, `Importing prices.csv: 41%.`
+fn hover(t: &Transfer, export: bool, object: Option<&str>, rows: Option<u64>, total: Option<u64>, share: Option<Share>) -> String {
+    let file = t.file.as_ref().and_then(|f| f.file_name()).map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
+    let verb = if export { "Exporting" } else { "Importing" };
+    let to = match (export, file.is_empty()) {
+        (_, true) => String::new(),
+        (true, false) => format!(" to {file}"),
+        (false, false) => format!(" {file}"),
+    };
+    match (share, object) {
+        (Some(Share::Items { done, total }), Some(o)) => format!("{verb}{to}: {o}, {done} of {total}."),
+        (Some(Share::Items { done, total }), None) => format!("{verb}{to}: {done} of {total}."),
+        _ if !export => match share {
+            Some(s) => format!("{verb}{to}: {}.", s.words()),
+            None => format!("{verb}{to}."),
+        },
+        _ => match (rows, total) {
+            (Some(rows), Some(total)) => format!("{verb} {} of {} rows{to}.", thousands(rows), thousands(total)),
+            (Some(rows), None) => format!("{verb}{to}: {} rows so far.", thousands(rows)),
+            _ => format!("{verb}{to}."),
+        },
+    }
+}
+
+/// The active connection's transfer, while it runs.
+pub(crate) fn running(state: &State) -> Option<&Transfer> {
+    let c = state.connection(dbee_engine::Which::Active)?;
+    state.transfers.iter().find(|t| t.connection == c.id)
 }
 
 #[cfg(test)]

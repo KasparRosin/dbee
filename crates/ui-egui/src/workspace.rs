@@ -6,7 +6,8 @@
 //!   version, the link's security while it is weaker than fully checked, READ-ONLY when the
 //!   session is, SAVE CONNECTION while the saved list doesn't hold the connection (one opened
 //!   from a file, say), and at the right one activity ([`activity`]): a reconnect, the lost
-//!   connection with RECONNECT, the active tab's running job with its timer and CANCEL, or IN
+//!   connection with RECONNECT, the active tab's running job with its timer and CANCEL, the
+//!   connection's transfer (EXPORTING, IMPORTING: [`crate::transfers::activity`]), or IN
 //!   TRANSACTION;
 //! - the schema tree on the left ([`crate::tree`]);
 //! - the tabs strip, then the active tab, both from the tree's line to the window's right edge;
@@ -85,6 +86,8 @@ pub(crate) const STATUS_H: f32 = SLIM_BAR_H;
 
 /// The reconnect's command: the status bar shows it while it runs.
 const RECONNECT: &str = "connection.reconnect";
+/// What the window times a transfer's job by ([`crate::quiet`]).
+const TRANSFER: &str = "transfer";
 /// The tree's refresh: the window times it to show `LOADING` ([`crate::quiet`]).
 const REFRESH: &str = "schema.refresh";
 
@@ -235,13 +238,15 @@ fn activity(session: &Session, quiet: &mut Quiet, ctx: &egui::Context) -> Option
     let c = session.state().connection(Which::Active)?;
     let reconnecting =
         session.running_job(RECONNECT).map(|job| (Activity::Reconnecting { elapsed: quiet.past(ctx, Watch::Command(RECONNECT, job)) }, None));
+    // The active connection's transfer, once it has run 300 ms; its clock runs even while an
+    // activity before it shows.
+    let transfer = crate::transfers::running(session.state())
+        .and_then(|t| quiet.past(ctx, Watch::Command(TRANSFER, t.job)).map(|elapsed| crate::transfers::activity(t, elapsed)));
     let job = || {
         let tab = session.state().active_tab().map(Tab::id);
         let shown = live_job(session).zip(tab).and_then(|(job, tab)| quiet.past(ctx, Watch::Tab(tab, job.job)).map(|e| (job, e)));
         shown.map(|(job, elapsed)| (Activity::Job { text: job.text, elapsed, cancel: job.cancel.is_some() }, job.cancel))
     };
-    // The engine's transfers feed this (ui-work S1, `State::transfers`); none until then.
-    let transfer = None;
     let transaction = c.transaction().is_some_and(|t| matches!(t.state, TransactionState::Open | TransactionState::Failed));
     first_activity(reconnecting, c.lost, job, transfer, transaction)
 }

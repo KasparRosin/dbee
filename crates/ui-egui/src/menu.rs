@@ -45,6 +45,23 @@ pub fn params_for(shortcut: Option<&str>) -> Json {
     shortcut.and_then(|keys| SHORTCUTS.iter().find(|(k, ..)| *k == keys)).map_or_else(|| json!({}), |(_, _, params)| params.clone())
 }
 
+/// The entries that open a dialog or a page (M4's transfers): from a menu they run menu-style,
+/// with `dialog: true`; a programmatic call, with full params, never opens one (AGENTS.md).
+pub const OPENS_A_DIALOG: &[&str] =
+    &["table.export", "schema.exportTables", "query.export", "database.export", "database.import", "table.import", "schema.importNewTable"];
+
+/// The params entry `id` runs with: [`params_for`] its shortcut, and `dialog: true` for one of
+/// [`OPENS_A_DIALOG`].
+pub fn entry_params(id: &str, shortcut: Option<&str>) -> Json {
+    let mut params = params_for(shortcut);
+    if OPENS_A_DIALOG.contains(&id)
+        && let Some(p) = params.as_object_mut()
+    {
+        p.insert("dialog".into(), Json::Bool(true));
+    }
+    params
+}
+
 /// The top menus `commands` name: [`MENUS`] first, then the others as they come.
 fn tops(commands: &[CommandInfo]) -> Vec<&str> {
     let mut tops: Vec<&str> = MENUS.iter().copied().filter(|m| commands.iter().any(|c| c.menu.first() == Some(m))).collect();
@@ -117,7 +134,7 @@ pub(crate) fn bar_taking(app: &mut DbeeApp, ui: &mut egui::Ui, taken: &[(&str, O
         return Some(id);
     }
     let shortcut = commands.iter().find(|c| c.id == id).and_then(|c| c.shortcut);
-    app.start(id, params_for(shortcut), Origin::Menu);
+    app.start(id, entry_params(id, shortcut), Origin::Menu);
     None
 }
 
@@ -308,5 +325,13 @@ mod tests {
         assert_eq!(params_for(Some("Ctrl+T")), json!({}));
         assert_eq!(params_for(None), json!({}));
         assert_eq!(params_for(Some("Hyper+Q")), json!({}));
+    }
+
+    #[test]
+    fn a_transfer_entry_runs_menu_style() {
+        for id in OPENS_A_DIALOG {
+            assert_eq!(entry_params(id, None), json!({ "dialog": true }), "{id}");
+        }
+        assert_eq!(entry_params("tab.newQuery", Some("Ctrl+T")), json!({}));
     }
 }
