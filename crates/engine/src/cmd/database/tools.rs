@@ -1,4 +1,4 @@
-//! The tool state of a connection (arch §3.2 `database.findTools`, §5.1): which tool a run would
+//! The tool state of a connection (`database.findTools`): which tool a run would
 //! use and from where, every candidate with why it does not fit, what to install when none does,
 //! the refusal known before a run, and the Flatpak case. `database.findTools` and the export's
 //! job both build it here, from one search, so they never disagree.
@@ -41,7 +41,7 @@ fn family_of(kind: DbKind) -> Option<ToolFamily> {
 }
 
 /// Where `family`'s tools are looked for: an isolated run only in `DBEE_TOOLS_PATH` and the
-/// user's pick (arch §3.2), any other in the whole search order.
+/// user's pick, any other in the whole search order.
 pub(super) fn tool_env(s: &Session, family: ToolFamily) -> ToolEnv {
     let picks: Vec<_> = load_tool_pick(s.config_dir.as_deref(), family).map(|p| (family, p)).into_iter().collect();
     match &s.allowed_dirs {
@@ -78,12 +78,12 @@ pub(crate) struct Looked {
     pub state: ToolState,
 }
 
-/// The tool state from `search` for `ask`, as arch §5.1's rules and §3.2's refusals make it.
+/// The tool state from `search` for `ask`: the version rules' choice and the refusals.
 ///
 /// One rule beyond `choose`: a Postgres connection in `verify-full` without a CA file needs a
 /// libpq of 16 or newer (`sslrootcert=system`). When the chosen set is older and a fitting set of
 /// 16 or newer was found, the lowest such set is taken instead (its newest minor); only when none
-/// was found does the refusal stand (arch §3.2).
+/// was found does the refusal stand.
 pub(crate) fn look(search: &Search, ask: &Ask) -> Looked {
     let needs = ToolNeed { tool: ask.need.tool().into(), at_least: ask.need.at_least() };
     let base = ToolState { family: ask.family.as_str().into(), needs, ..ToolState::default() };
@@ -167,8 +167,8 @@ pub(super) fn tls_words(r: TlsRefusal) -> Refusal {
     Refusal { code: r.code().into(), why: Words::new(r.code(), r.why()), what_to_do: Words::new("setCaFile", r.what_to_do()) }
 }
 
-/// The Flatpak build's refusal (arch §0.2: the PM's ruling): the sandbox hides the machine's
-/// tools.
+/// The Flatpak build's refusal: the sandbox hides the machine's tools, and dbee does not start
+/// programs outside it.
 fn sandboxed(ask: &Ask) -> Refusal {
     let product = match ask.family {
         ToolFamily::Postgres => "PostgreSQL",
@@ -195,7 +195,7 @@ pub(super) fn chosen_of(tool: &Found, name: &str) -> ToolChosen {
     }
 }
 
-/// The word code of a misfit (plan §8's list; `noVersion` is new with M4.27).
+/// The word code of a misfit.
 fn misfit_code(m: &Misfit) -> &'static str {
     match m {
         Misfit::WrongFamily { .. } => "otherFamily",

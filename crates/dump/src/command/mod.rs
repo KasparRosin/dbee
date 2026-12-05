@@ -1,10 +1,9 @@
-//! A tool's command line and environment, built so that what dbee decided is what runs (arch §5.4,
-//! §6.1).
+//! A tool's command line and environment, built so that what dbee decided is what runs.
 //!
 //! - **Arguments are a list**, never a shell. Every value goes in one argument with its option
 //!   (`--table=<name>`), so it can never become an option itself; positional names (a MySQL
 //!   database and its tables) come after `--` ([`ToolCommand::names`]): a table named `--xml`
-//!   stays a name (correctness I17).
+//!   stays a name.
 //! - **The environment is built, not inherited**: the tool gets `LC_ALL=C` (its messages in
 //!   English, for [`crate::run`]'s matcher), the password file's variables its family needs, and
 //!   on Windows the few variables a program cannot start its networking without. Nothing of dbee's

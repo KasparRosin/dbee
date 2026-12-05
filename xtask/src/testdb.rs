@@ -804,7 +804,7 @@ fn release_parts(text: &str) -> Option<Vec<u32>> {
     (!parts.is_empty()).then_some(parts)
 }
 
-/// The family and version a dump tool's `--version` line names (the forms of arch §5.1, E8;
+/// The family and version a dump tool's `--version` line names (the forms `dbee-dump` reads;
 /// `dbee_dump::tools::parse_version_line` is the product's reading, which `xtask` does not build
 /// on, as `dbee-dump` brings the keyring stack): `(PostgreSQL) 18.7`, `Ver 26.10.0`,
 /// `Ver 10.13 Distrib 5.7.44,`, `Distrib 10.11.19-MariaDB,`, `from 13.0.2-MariaDB,`.
@@ -1306,7 +1306,7 @@ mod tests {
 
     #[test]
     fn testdb_tool_check_names_an_old_tool() {
-        // The dev image's tools (baseline §9), and a newer one: no warning.
+        // The development image's tools, and a newer one: no warning.
         for (kind, line) in [
             (Kind::Postgres, "pg_dump (PostgreSQL) 18.7 (Ubuntu 18.7-1.pgdg26.04+5)"),
             (Kind::Postgres, "pg_dump (PostgreSQL) 19devel"),

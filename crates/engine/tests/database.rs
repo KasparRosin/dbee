@@ -1,4 +1,4 @@
-//! `database.export` on Postgres (card M4.27, arch §5): the server's own `pg_dump`, through the
+//! `database.export` on Postgres: the server's own `pg_dump`, through the
 //! connection's SSH tunnel as well as directly, into a file through a part file, with progress,
 //! cancel and the tool's failures.
 //!
@@ -133,7 +133,7 @@ fn until(what: &str, mut f: impl FnMut() -> bool) {
 
 /// The pid and `application_name` of the running `pg_dump` of export job `job`, found by its
 /// name on its command line (`dbee-export-<job>-<16 hex>`), other than the pids in `not`. Only
-/// this test process's own children are looked at: another lane's or a tester's `pg_dump` with the
+/// this test process's own children are looked at: another test's or a person's `pg_dump` with the
 /// same small job number is never matched (and never sent a signal).
 fn tool_of(job: JobId, not: &[u32]) -> (u32, String) {
     let marker = format!("application_name='dbee-export-{}-", job.0);

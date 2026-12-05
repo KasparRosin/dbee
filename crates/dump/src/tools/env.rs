@@ -1,4 +1,4 @@
-//! Everything tool discovery reads from the machine (arch §5.1 "Reading the machine"), in one
+//! Everything tool discovery reads from the machine, in one
 //! value: tests and isolated runs hand in their own.
 
 use std::io::Read;
@@ -99,7 +99,7 @@ impl ToolEnv {
 
     /// An isolated run's: only the user's picks and `DBEE_TOOLS_PATH`'s folders, never `PATH` or
     /// the OS folders, so no program outside the folders the run names is started, not even for
-    /// its version (arch §3.2, correctness m17). What is only read stays this machine's: a
+    /// its version. What is only read stays this machine's: a
     /// Flatpak build still searches nothing, and the install hint is still for this system.
     pub fn listed_only(tools_path: Vec<PathBuf>, picks: Vec<(ToolFamily, PathBuf)>) -> Self {
         let os = Os::current();
