@@ -954,7 +954,7 @@ fn an_interrupted_replace_offers_undo() {
 
 /// Unarmed, the real `mysqldump` on mysql80 through Export Database…: the file holds the
 /// database's tables and every row (the first and the last customer), and no `CREATE DATABASE` or
-/// `USE` that would send an import elsewhere.
+/// `USE` that would send an import elsewhere; it ends with the tool's own line of a complete dump.
 #[test]
 fn a_mysql_database_exports_for_real_from_the_dialog() {
     let db = dbee_testkit::require_testdb!();
@@ -971,10 +971,12 @@ fn a_mysql_database_exports_for_real_from_the_dialog() {
     assert!(text.contains("CREATE TABLE `customers`") && text.contains("CREATE TABLE `orders`"), "the tables");
     assert!(text.contains("'customer1@example.com'") && text.contains("'customer500@example.com'"), "every row");
     assert!(!text.contains("CREATE DATABASE") && !text.lines().any(|l| l.starts_with("USE ")), "no database of its own");
+    let last = text.trim_end().lines().last().unwrap_or_default();
+    assert!(last.starts_with("-- Dump completed"), "the file ends as a complete dump does: {last}");
 }
 
 /// Unarmed, dbee's own SQLite dump through Export Database…: the file builds the seed's tables
-/// with every row in the sqlite3 shell's form.
+/// with every row in the sqlite3 shell's form, and ends with its COMMIT and the line of a complete dump.
 #[test]
 fn a_sqlite_database_exports_for_real_from_the_dialog() {
     let _db = dbee_testkit::require_testdb!();
@@ -994,6 +996,7 @@ fn a_sqlite_database_exports_for_real_from_the_dialog() {
     let text = std::fs::read_to_string(&path).unwrap();
     assert!(text.contains("CREATE TABLE customers"), "the table");
     assert!(text.contains("'Customer 1'") && text.contains("'Customer 500'"), "every row");
+    assert!(text.ends_with("COMMIT;\n-- dbee SQLite dump complete\n"), "the file ends as a complete dump does: {:?}", &text[text.len().saturating_sub(80)..]);
 }
 
 /// The file name FILE ends in.
