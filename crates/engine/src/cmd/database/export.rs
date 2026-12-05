@@ -31,7 +31,7 @@ use super::{DatabaseError, Known, Refusal, ToolChosen, ToolFailed, ToolFound, To
 use crate::cmd::connection::db_error;
 use crate::jobs::Stop;
 use crate::transfers::side::{SideError, open_side_connection};
-use crate::transfers::{Transfer, TransferError, TransferFrom, TransferKind, Words};
+use crate::transfers::{Transfer, TransferFrom, TransferKind, Words, cancelled, file_failed};
 use crate::{ConnectionId, EngineError, Json, Outcome, Session};
 
 /// How long a cancel waits for its control connection and its two statements.
@@ -161,7 +161,7 @@ async fn export(
         (run, search(&env, ToolFamily::Postgres))
     })
     .await?;
-    let run = run.map_err(|e| file_failed(&plan.path, e.to_string()))?;
+    let run = run.map_err(|e| Failed::from(file_failed(&plan.path, e.to_string())))?;
     let need = ToolNeedOf::Export { family: ToolFamily::Postgres, server: plan.server };
     let verdict = choose(&found.found, &need);
     let Some(tool) = verdict.chosen.and_then(|i| found.found.get(i)).cloned() else {
@@ -235,7 +235,7 @@ async fn export(
     }
     // A file that could not be written ends the tool's output too (EPIPE): the file is the cause.
     let bytes = match copied {
-        Err(os) => return Err(file_failed(&plan.path, os)),
+        Err(os) => return Err(file_failed(&plan.path, os).into()),
         Ok(_) if !ended.success() => return Err(tool_failed(&ended, shown)),
         Ok(bytes) => bytes,
     };
@@ -401,16 +401,6 @@ pub(super) fn password_unfit() -> EngineError {
     DatabaseError::ToolRefused(r).into_error(message)
 }
 
-/// `cancelled`: what a stopped export answers.
-fn cancelled() -> EngineError {
-    TransferError::Cancelled {}.into_error("Cancelled; nothing was written or changed.")
-}
-
-fn file_failed(path: &std::path::Path, os: String) -> Failed {
-    let message = format!("{} cannot be written: {os}", path.display());
-    TransferError::File { path: path.to_owned(), os }.into_error(message).into()
-}
-
 /// A part file's error as the command answers it (card M4.3's mapping).
 pub(super) fn part_failed(path: &std::path::Path, e: PartError) -> EngineError {
     match e {
@@ -419,15 +409,8 @@ pub(super) fn part_failed(path: &std::path::Path, e: PartError) -> EngineError {
             message: format!("{} is there already. Replace it?", p.display()),
         },
         PartError::NotAllowed(m) => EngineError::Db { code: "config", message: m, data: json!({ "path": path }) },
-        PartError::NotAFile(p) => {
-            let os = "not a file".to_owned();
-            let message = format!("{} cannot be written: {os}", p.display());
-            TransferError::File { path: p, os }.into_error(message)
-        }
-        PartError::Io { path, os } => {
-            let message = format!("{} cannot be written: {os}", path.display());
-            TransferError::File { path, os }.into_error(message)
-        }
+        PartError::NotAFile(p) => file_failed(&p, "not a file"),
+        PartError::Io { path, os } => file_failed(&path, os),
     }
 }
 
