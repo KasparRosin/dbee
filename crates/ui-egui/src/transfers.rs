@@ -305,6 +305,16 @@ fn warned(notice: Notice, done: &Json) -> Notice {
 /// What every failed export's line ends with.
 const NONE_WRITTEN: &str = " No file was written.";
 
+/// The session's `lastTransfer` (`last`) when it is job `job`'s: one that names its job counts
+/// only for that job, so a failure's DETAILS never shows another transfer's output; one that
+/// names none is matched by its error code alone.
+pub(crate) fn last_for(last: Option<&Json>, job: Option<dbee_engine::JobId>) -> Option<&Json> {
+    last.filter(|l| match l["job"].as_u64() {
+        Some(j) => job.is_some_and(|k| k.0 == j),
+        None => true,
+    })
+}
+
 /// A failed database export's notice, until closed: why, in [`database_failure`]'s words, and
 /// DETAILS when a tool ran for it: the session's `lastTransfer` (`last`) for this failure holds
 /// its command line and output, which DETAILS opens ([`crate::output_dialog`]). The notice keeps
@@ -314,7 +324,7 @@ fn database_failed(e: &EngineError, database: &str, last: Option<&Json>) -> Noti
     let mut notice = Notice::new(Kind::Error, text.clone()).stays();
     let ran = last.filter(|l| l["code"] == e.code() && (l["command"].is_string() || l["output"].is_string()));
     if let Some(last) = ran {
-        let params = json!({ "title": "The export failed", "text": text.to_string(), "command": last["command"], "output": last["output"] });
+        let params = json!({ "title": "The export failed", "text": text.to_string(), "command": last["command"], "output": last["output"], "dropped": last["dropped"] });
         notice = notice.action("Details", crate::output_dialog::SHOW_OUTPUT, params);
     }
     notice
@@ -678,17 +688,30 @@ mod tests {
     /// output the session kept for this failure (`lastTransfer`).
     #[test]
     fn details_open_the_tools_command_and_output() {
-        let last = json!({ "code": "toolFailed", "message": "m", "command": "pg_dump --file=/x shop", "output": "pg_dump: a\npg_dump: error: b" });
+        let last = json!({ "job": 2, "code": "toolFailed", "message": "m", "command": "pg_dump --file=/x shop", "output": "pg_dump: a\npg_dump: error: b", "dropped": 5 });
         let notice = failed("toolFailed", "pg_dump: error: b", tool_failed(None, None), Some(last));
         let action = notice.action.unwrap_or_else(|| panic!("DETAILS"));
         assert_eq!((action.label.as_str(), action.command), ("Details", crate::output_dialog::SHOW_OUTPUT));
         assert_eq!(action.params["command"], json!("pg_dump --file=/x shop"));
         assert_eq!(action.params["output"], json!("pg_dump: a\npg_dump: error: b"));
+        assert_eq!(action.params["dropped"], json!(5), "how many of the tool's first lines were left out");
         assert_eq!(action.params["text"], json!(notice.text.to_string()));
         let no_tool = failed("toolMissing", "m", json!({ "needs": { "tool": "pg_dump", "atLeast": "18" } }), Some(json!({ "code": "toolMissing" })));
         assert!(no_tool.action.is_none(), "nothing ran: no DETAILS");
         let other = Some(json!({ "code": "file", "command": "pg_dump", "output": "x" }));
         assert!(failed("toolFailed", "m", tool_failed(None, None), other).action.is_none(), "another failure's output is not this one's");
+    }
+
+    /// DETAILS takes the output of its own job: a `lastTransfer` naming another job is not this
+    /// failure's.
+    #[test]
+    fn details_match_the_output_to_its_job() {
+        let last = json!({ "job": 7, "code": "toolFailed", "output": "x" });
+        assert!(last_for(Some(&last), Some(dbee_engine::JobId(7))).is_some(), "its own job");
+        assert!(last_for(Some(&last), Some(dbee_engine::JobId(8))).is_none(), "another job's output");
+        assert!(last_for(Some(&last), None).is_none(), "no job to match");
+        let unnamed = json!({ "code": "toolFailed", "output": "x" });
+        assert!(last_for(Some(&unnamed), Some(dbee_engine::JobId(8))).is_some(), "no job named: matched by its code");
     }
 
     /// A finished export with warnings lists them under its line and stays until closed.

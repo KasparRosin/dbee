@@ -910,14 +910,14 @@ fn sql_and_what_name_the_file_and_show_keep_owners() {
     assert_eq!(unstamped(&file_name(&mut ui)), "dbee.sql");
     ui.click("dialog-what-structure");
     ui.frame();
-    assert_eq!(unstamped(&file_name(&mut ui)), "dbee-structure.sql");
+    assert_eq!(unstamped(&file_name(&mut ui)), "dbee.sql");
     ui.click("dialog-what-data");
     ui.frame();
-    assert_eq!(unstamped(&file_name(&mut ui)), "dbee-data.sql");
+    assert_eq!(unstamped(&file_name(&mut ui)), "dbee.sql");
     ui.click("dialog-format-archive");
     ui.frame();
     assert!(ui.tag("dialog-keep-owners").is_none());
-    assert_eq!(unstamped(&file_name(&mut ui)), "dbee-data.dump");
+    assert_eq!(unstamped(&file_name(&mut ui)), "dbee.dump");
 }
 
 #[test]
@@ -938,11 +938,11 @@ fn tables_open_with_none_ticked_and_name_the_file() {
     assert!(first.contains('.'), "schema.table: {first}");
     ui.click(&format!("dialog-tables-row-{first}"));
     ui.frame();
-    assert_eq!(unstamped(&file_name(&mut ui)), format!("{first}.dump"), "one table: its name");
+    assert_eq!(unstamped(&file_name(&mut ui)), "dbee.dump", "the engine's name, whatever is ticked");
     let second = drawn_tables(&mut ui).get(1).cloned().unwrap_or_default();
     ui.click(&format!("dialog-tables-row-{second}"));
     ui.frame();
-    assert_eq!(unstamped(&file_name(&mut ui)), "dbee-2-tables.dump");
+    assert_eq!(unstamped(&file_name(&mut ui)), "dbee.dump");
     assert!(enabled(&mut ui, "dialog-ok"));
 }
 
@@ -1568,4 +1568,23 @@ fn a_missing_restore_tool_comes_first_in_the_small_window() {
     let tool = ui.drawn("dialog-tool");
     assert!(tool.bottom() < 420.0, "in view");
     assert!(!enabled(&mut ui, "dialog-ok"));
+}
+
+/// `ui.inspect` names the widget that has the keyboard (`focused: true`), so a client can follow
+/// the Tab order.
+#[test]
+fn inspect_names_the_focused_widget() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = on_orders(db);
+    ui.execute("test.fakeTransfer", json!({}));
+    export_dialog(&mut ui);
+    ui.frame();
+    let focused: Vec<String> = ui.inspect()["automation"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|t| t["focused"] == true)
+        .filter_map(|t| t["id"].as_str().map(str::to_owned))
+        .collect();
+    assert_eq!(focused, ["dialog-format-csv"], "one widget, the one with the keyboard");
 }
