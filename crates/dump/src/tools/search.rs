@@ -26,7 +26,7 @@ pub const MAX_CANDIDATES: usize = 32;
 pub const PROBE_LIMIT: Duration = Duration::from_secs(5);
 
 /// The longest first line read, in bytes; a longer one is no version.
-pub const LINE_MAX: usize = 256;
+pub(crate) const LINE_MAX: usize = 256;
 
 /// The most entries of one folder read when a folder pattern has a `*` (Homebrew's `opt` holds a
 /// link per formula), and the most of them that may match.

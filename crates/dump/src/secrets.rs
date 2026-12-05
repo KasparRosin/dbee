@@ -89,7 +89,7 @@ pub fn pgpass_line(password: &str) -> Result<String, SecretError> {
 
 /// The option file for `password`: `[client]` (read by `mysqldump` and `mariadb-dump`) and
 /// `password="…"` with MySQL's escapes (`\\`, `\"`, `\n`, `\r`, `\t`, `\b`).
-pub fn my_cnf_text(password: &str) -> Result<String, SecretError> {
+pub(crate) fn my_cnf_text(password: &str) -> Result<String, SecretError> {
     fit(password, &['\0'])?;
     let mut text = String::from("[client]\npassword=\"");
     for c in password.chars() {

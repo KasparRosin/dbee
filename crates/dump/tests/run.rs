@@ -68,6 +68,18 @@ fn pg_dump_18() -> Option<PathBuf> {
         .map(|f| f.path_of("pg_dump"))
 }
 
+/// `name` beside the first `mysqldump` that reports MySQL itself: a MariaDB package's
+/// `mysqldump` or `my_print_defaults`, earlier on `PATH`, is never taken for MySQL's.
+fn mysql_tool(name: &str) -> Option<PathBuf> {
+    let env = ToolEnv::of_this_machine(Vec::new(), Vec::new());
+    search(&env, ToolFamily::Mysql)
+        .found
+        .into_iter()
+        .find(|f: &Found| f.tool == "mysqldump" && f.reported.as_ref().is_some_and(|r| r.family == ToolFamily::Mysql))
+        .map(|f| f.path_of(name))
+        .filter(|p| p.is_file())
+}
+
 /// A run's lines through `on_line` as they come.
 fn line_channel() -> (Option<run::OnLine>, mpsc::Receiver<String>) {
     let (tx, rx) = mpsc::channel();
@@ -423,7 +435,7 @@ fn an_empty_password_fails_as_password_wrong() {
 #[test]
 fn my_cnf_escapes_read_by_real_tools() {
     let mariadb_dump = dbee_testkit::require_tool!(dbee_testkit::on_path("mariadb-dump"), "mariadb-dump");
-    let print_defaults = dbee_testkit::require_tool!(dbee_testkit::on_path("my_print_defaults"), "my_print_defaults (MySQL)");
+    let print_defaults = dbee_testkit::require_tool!(mysql_tool("my_print_defaults"), "my_print_defaults (MySQL)");
     let base = scratch("mycnf");
     for password in [r#"a"b\c"#, "# not a comment ;", " lead and trail ", "l1\nl2\tt", "'\"'\\\\", "é ünïcode"] {
         let run = RunDir::create(&base).unwrap();
@@ -452,7 +464,7 @@ fn my_cnf_escapes_read_by_real_tools() {
 /// 0 without connecting; read as a database name it tries the (closed) port and fails.
 #[test]
 fn names_after_double_dash_are_not_options_for_real_tools() {
-    let mysqldump = dbee_testkit::require_tool!(dbee_testkit::on_path("mysqldump"), "mysqldump");
+    let mysqldump = dbee_testkit::require_tool!(mysql_tool("mysqldump"), "mysqldump (MySQL)");
     let mariadb_dump = dbee_testkit::require_tool!(dbee_testkit::on_path("mariadb-dump"), "mariadb-dump");
     let base = scratch("dashes");
     let closed = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();

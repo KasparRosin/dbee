@@ -171,6 +171,62 @@ fn proc_text(pid: u32, what: &str) -> String {
     String::from_utf8_lossy(&std::fs::read(format!("/proc/{pid}/{what}")).unwrap()).replace('\0', " ")
 }
 
+/// Sends `SIGKILL` to its pid when dropped during a panic: a tool a failed test stopped never
+/// outlives it.
+struct KillOnUnwind(u32);
+
+impl Drop for KillOnUnwind {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let _ = std::process::Command::new("kill").args(["-KILL", &self.0.to_string()]).status();
+        }
+    }
+}
+
+/// The export dialog's data for the session's connection.
+fn dialog_of(s: &mut TestSession) -> Json {
+    s.run_blocking("database.export", json!({ "dialog": true }), T).unwrap();
+    match s.take_ui_requests().pop() {
+        Some(dbee_engine::UiRequest::Dialog { name: "exportDatabase", data }) => data,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A stand-in Postgres tool set in `dir`: `pg_dump` and `pg_restore` that answer `--version` with
+/// `version` (after `pause` seconds) and otherwise run `body`.
+fn stub_set(dir: &Path, version: &str, pause: u32, body: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::create_dir_all(dir).unwrap();
+    for tool in ["pg_dump", "pg_restore"] {
+        let path = dir.join(tool);
+        let text = format!("#!/bin/sh\nif [ \"$1\" = --version ]; then sleep {pause}; echo '{tool} (PostgreSQL) {version}'; exit 0; fi\n{body}\n");
+        std::fs::write(&path, text).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
+/// An isolated session connected to `server` that searches only `tool_dirs`, writing into its
+/// own allowed home (returned).
+fn isolated(server: &Server, tool_dirs: Vec<PathBuf>) -> (TestSession, dbee_testkit::TempHome) {
+    let home = temp_home(None, None);
+    let dirs = vec![home.home.clone()];
+    let mut s = session_adjusted(|o| {
+        o.allowed_targets = Some(vec![("127.0.0.1".into(), server.port)]);
+        o.allowed_dirs = Some(dirs);
+    });
+    s.set_tool_dirs(tool_dirs);
+    let id = save(&mut s, server_config(server), Some(pw()));
+    open(&mut s, json!({ "id": id }));
+    (s, home)
+}
+
+/// A fresh folder under `target/` for stand-in tools.
+fn stub_dir(name: &str) -> PathBuf {
+    let dir = dbee_testkit::repo_root().join("target").join("engine-stubs").join(dbee_testkit::unique(name));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
 /// The files in `dir`, sorted.
 fn files(dir: &Path) -> Vec<String> {
     let mut names: Vec<String> = std::fs::read_dir(dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
@@ -311,6 +367,9 @@ fn cancel_leaves_no_file_and_no_backend() {
     let held = dbee_testkit::hold(server, "LOCK TABLE shop.orders IN ACCESS EXCLUSIVE MODE").unwrap();
     let job = started(s.execute("database.export", json!({ "path": dir.join("dbee.dump") })));
     let (pid, name) = tool_of(job, &[]);
+    // Stopped below: should an assertion fail before the cancel ends it, the stopped tool would
+    // keep its backend, in an open transaction, on the shared server.
+    let _kill = KillOnUnwind(pid);
     until("the tool's backend", || backends(server, &name) == "1");
     let running = s.inspect()["transfers"][0].clone();
     assert_eq!((&running["kind"], &running["cancellable"]), (&json!("databaseExport"), &json!(true)), "{running}");
@@ -455,4 +514,132 @@ fn a_file_there_needs_confirm_then_force_replaces_it() {
     assert_eq!((e.code(), e.data()["what"].as_str()), ("needsConfirm", Some("overwriteFile")), "{e} {}", e.data());
     s.run_blocking("database.export", json!({ "path": path, "format": "sql", "what": "structure", "force": true }), T).unwrap();
     assert!(std::fs::read_to_string(&path).unwrap().contains("PostgreSQL database dump"));
+}
+
+/// The dialog lists the tables the footer counts and the result names: one number, partitions
+/// counted with their parent.
+#[test]
+fn the_table_count_is_one_number_everywhere() {
+    require_testdb!();
+    let server = pgnew();
+    require_tool!(set_of(server.major()), format!("pg_dump {}", server.major()));
+    let _one = serial();
+    let mut s = direct(server, |_| {});
+    let listed = dialog_of(&mut s)["tables"].as_array().unwrap().len() as u64;
+    let path = out_dir(&s, "out").join("dbee.dump");
+    let held = dbee_testkit::hold(server, "LOCK TABLE shop.orders IN ACCESS EXCLUSIVE MODE").unwrap();
+    let job = started(s.execute("database.export", json!({ "path": path })));
+    let total = s.inspect()["transfers"][0]["itemsTotal"].clone();
+    drop(held);
+    let done = s.wait(job, T).unwrap_or_else(|e| panic!("{e} {}", e.data()));
+    assert_eq!((total, done["tables"].clone()), (json!(listed), json!(listed)), "{done}");
+}
+
+/// A tool's failure kept as `lastTransfer` says how many of its output lines were left out, and
+/// names its job.
+#[test]
+fn last_transfer_says_what_it_cut() {
+    require_testdb!();
+    let server = pgnew();
+    require_tool!(set_of(server.major()), format!("pg_dump {}", server.major()));
+    let _one = serial();
+    let mut s = direct(server, |_| {});
+    let path = out_dir(&s, "out").join("x.dump");
+    let job = started(s.execute("database.export", json!({ "path": path, "database": "m4_no_such_db" })));
+    assert_eq!(s.wait(job, T).unwrap_err().code(), "toolFailed");
+    let last = s.inspect()["lastTransfer"].clone();
+    assert_eq!(last["dropped"], json!(0), "{last}");
+}
+
+#[test]
+fn last_transfer_names_its_job() {
+    require_testdb!();
+    let server = pgnew();
+    require_tool!(set_of(server.major()), format!("pg_dump {}", server.major()));
+    let _one = serial();
+    let mut s = direct(server, |_| {});
+    let path = out_dir(&s, "out").join("x.dump");
+    let job = started(s.execute("database.export", json!({ "path": path, "database": "m4_no_such_db" })));
+    assert_eq!(s.wait(job, T).unwrap_err().code(), "toolFailed");
+    assert_eq!(s.inspect()["lastTransfer"]["job"], json!(job), "{}", s.inspect()["lastTransfer"]);
+}
+
+/// After a reconnect the server may be another one: the tool state found before is dropped.
+#[test]
+fn reconnect_drops_the_cached_tool_state() {
+    require_testdb!();
+    let server = pgnew();
+    require_tool!(set_of(server.major()), format!("pg_dump {}", server.major()));
+    let _one = serial();
+    let mut s = common::exclusive_session();
+    let id = save(&mut s, server_config(server), Some(pw()));
+    open(&mut s, json!({ "id": id }));
+    s.run_blocking("database.findTools", json!({}), T).unwrap();
+    assert!(dialog_of(&mut s)["tool"].is_object());
+    dbee_testkit::kill_dbee_connections(server).unwrap();
+    assert_eq!(s.run_blocking("schema.refresh", json!({}), T).unwrap_err().code(), "connectionLost");
+    s.run_blocking("connection.reconnect", json!({}), T).unwrap();
+    assert_eq!(dialog_of(&mut s)["tool"], Json::Null);
+}
+
+/// A tool that ends 0 without writing, or writes an archive without its `PGDMP` start, made no
+/// export: no file is left.
+#[test]
+fn an_empty_file_or_an_archive_without_pgdmp_fails() {
+    require_testdb!();
+    let server = pgnew();
+    let _one = serial();
+    let version = format!("{}.99", server.major());
+    for (name, body) in [("empty", "exit 0"), ("text", "echo not an archive; exit 0")] {
+        let tools = stub_dir(name);
+        stub_set(&tools, &version, 0, body);
+        let (mut s, home) = isolated(server, vec![tools]);
+        let path = home.home.join("x.dump");
+        let e = s.run_blocking("database.export", json!({ "path": path }), T).unwrap_err();
+        assert_eq!(e.code(), "toolFailed", "{name}: {e} {}", e.data());
+        assert_eq!(e.data()["exit"], json!(0), "{name}: {}", e.data());
+        assert!(!path.exists(), "{name}");
+    }
+}
+
+/// A cancel while the tools are still being looked for ends the job at once, not after the search.
+#[test]
+fn a_cancel_during_the_tool_search_ends_the_job_at_once() {
+    require_testdb!();
+    let server = pgnew();
+    let _one = serial();
+    let version = format!("{}.99", server.major());
+    let base = stub_dir("slow");
+    let dirs: Vec<PathBuf> = (0..4).map(|i| base.join(i.to_string())).collect();
+    for d in &dirs {
+        stub_set(d, &version, 3, "exit 0");
+    }
+    let (mut s, home) = isolated(server, dirs);
+    let job = started(s.execute("database.export", json!({ "path": home.home.join("x.dump") })));
+    std::thread::sleep(Duration::from_millis(300));
+    let at = Instant::now();
+    s.run_blocking("export.cancel", json!({ "job": job.0 }), T).unwrap();
+    assert_eq!(s.wait(job, T).unwrap_err().code(), "cancelled");
+    assert!(at.elapsed() < Duration::from_secs(2), "the cancel waited {:?} for the search", at.elapsed());
+}
+
+/// The tool state says, per format, whether the chosen tool fits: a `pg_dump` 14 older than the
+/// plain-SQL fix writes an archive, not plain SQL.
+#[test]
+fn tool_state_says_which_formats_the_tool_fits() {
+    require_testdb!();
+    let server = common::pg14();
+    let _one = serial();
+    let tools = stub_dir("old14");
+    stub_set(&tools, "14.18", 0, "exit 1");
+    let (mut s, _home) = isolated(server, vec![tools]);
+    let state = s.run_blocking("database.findTools", json!({}), T).unwrap();
+    assert_eq!(
+        state["formats"],
+        json!([
+            { "format": "archive", "fits": true, "needs": { "tool": "pg_dump", "atLeast": "14" } },
+            { "format": "sql", "fits": false, "needs": { "tool": "pg_dump", "atLeast": "14.19" } },
+        ]),
+        "{state}"
+    );
 }

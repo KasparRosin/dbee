@@ -130,6 +130,18 @@ pub struct ToolState {
     /// alone: the dialog shows it and keeps its main button off, and a run called
     /// anyway answers it as `toolRefused`. `null` when none is known.
     pub refusal: Option<Refusal>,
+    /// Per file format the export can write, whether the chosen tool makes it: `[{format:
+    /// "archive" | "sql", fits, needs}]`. Empty for an import's state.
+    pub formats: Vec<FormatFit>,
+}
+
+/// Whether the chosen tool makes one file format, and the tool that format needs.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FormatFit {
+    pub format: String,
+    pub fits: bool,
+    pub needs: ToolNeed,
 }
 
 /// A refusal known before a run: `ToolState.refusal`, and `toolRefused`'s `data`.
@@ -532,6 +544,7 @@ fn export(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
                     .iter()
                     .filter(|sc| !sc.system)
                     .flat_map(|sc| &sc.tables)
+                    .filter(|t| is_table(t.kind))
                     .map(|t| json!({ "schema": t.table.schema, "table": t.table.name }))
                     .collect()
             })
@@ -598,10 +611,9 @@ fn export(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
     let items = match (&tables, what) {
         (_, Some("structure")) => None,
         (Some(tables), _) => u64::try_from(tables.len()).ok(),
-        (None, _) if own => u64::try_from(
-            c.catalog.schemas.iter().filter(|sc| !sc.system).flat_map(|sc| &sc.tables).filter(|t| t.kind == dbee_core::RelKind::Table).count(),
-        )
-        .ok(),
+        (None, _) if own => {
+            u64::try_from(c.catalog.schemas.iter().filter(|sc| !sc.system).flat_map(|sc| &sc.tables).filter(|t| is_table(t.kind)).count()).ok()
+        }
         (None, _) => None,
     };
     let plan = export::Plan {
@@ -620,6 +632,12 @@ fn export(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
         items,
     };
     export::start(s, plan)
+}
+
+/// A table as the export counts it, in the dialog, the progress and the result alike: one with
+/// rows of its own, or a partitioned one (its partitions are not listed apart, so are not counted).
+fn is_table(kind: dbee_core::RelKind) -> bool {
+    matches!(kind, dbee_core::RelKind::Table | dbee_core::RelKind::PartitionedTable)
 }
 
 /// The file name the dialog proposes inside `folder`: `<database>-YYYY-MM-DD-HHMM.dump` (the
@@ -872,7 +890,7 @@ mod tests {
         let state = find_tools(&mut s);
         let mut keys: Vec<&String> = state.as_object().unwrap().keys().collect();
         keys.sort();
-        assert_eq!(keys, ["chosen", "family", "found", "install", "needs", "refusal", "sandboxed"]);
+        assert_eq!(keys, ["chosen", "family", "formats", "found", "install", "needs", "refusal", "sandboxed"]);
         assert_eq!((&state["family"], &state["needs"]), (&json!("postgres"), &json!({ "tool": "pg_dump", "atLeast": "14" })));
         assert_eq!((&state["chosen"], &state["refusal"], &state["sandboxed"]), (&Json::Null, &Json::Null, &json!(false)));
         assert_eq!(

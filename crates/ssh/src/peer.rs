@@ -76,19 +76,25 @@ impl Gate {
 /// Whether the socket connected from `peer` to `listening` belongs to this user and is held by
 /// process `pid`.
 fn held_by(pid: u32, peer: SocketAddr, listening: SocketAddr) -> bool {
-    let Some((uid, inode)) = ["/proc/net/tcp", "/proc/net/tcp6"]
+    let socket = ["/proc/net/tcp", "/proc/net/tcp6"]
         .iter()
         .filter_map(|table| std::fs::read_to_string(table).ok())
-        .find_map(|text| socket_of(&text, peer, listening))
-    else {
-        return false;
-    };
-    if Some(uid) != own_uid() || inode == 0 {
+        .find_map(|text| socket_of(&text, peer, listening));
+    let Ok(fds) = std::fs::read_dir(format!("/proc/{pid}/fd")) else { return false };
+    let links = fds.filter_map(Result::ok).filter_map(|fd| std::fs::read_link(fd.path()).ok());
+    admitted(socket, own_uid(), links)
+}
+
+/// The gate's decision: the socket (`(uid, inode)` from the table; `None` when it is not listed)
+/// is this user's (`own`), has an inode, and is among the program's open files (`links`, what
+/// each of its `/proc/<pid>/fd` entries points at).
+fn admitted(socket: Option<(u32, u64)>, own: Option<u32>, mut links: impl Iterator<Item = std::path::PathBuf>) -> bool {
+    let Some((uid, inode)) = socket else { return false };
+    if Some(uid) != own || inode == 0 {
         return false;
     }
     let link = format!("socket:[{inode}]");
-    let Ok(fds) = std::fs::read_dir(format!("/proc/{pid}/fd")) else { return false };
-    fds.filter_map(Result::ok).any(|fd| std::fs::read_link(fd.path()).is_ok_and(|l| l.as_os_str() == link.as_str()))
+    links.any(|l| l.as_os_str() == link.as_str())
 }
 
 #[cfg(unix)]
@@ -138,6 +144,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_gate_admits_only_this_users_socket_held_by_the_program() {
+        let fds = |l: &[&str]| l.iter().map(std::path::PathBuf::from).collect::<Vec<_>>().into_iter();
+        let held = ["/dev/null", "pipe:[7]", "socket:[424242]"];
+        let cases: [(Option<(u32, u64)>, Option<u32>, &[&str], bool); 8] = [
+            (Some((1000, 424242)), Some(1000), &held, true),
+            // Another user's process.
+            (Some((1001, 424242)), Some(1000), &held, false),
+            // This user's, but another process holds it.
+            (Some((1000, 424242)), Some(1000), &["socket:[424243]", "socket:[4242420]"], false),
+            (Some((1000, 424242)), Some(1000), &[], false),
+            // Not in the table (the connection already closed).
+            (None, Some(1000), &held, false),
+            // No inode: a socket the kernel lists while it closes.
+            (Some((1000, 0)), Some(1000), &["socket:[0]"], false),
+            // The own uid unknown.
+            (Some((1000, 424242)), None, &held, false),
+            (Some((0, 424242)), Some(0), &held, true),
+        ];
+        for (socket, own, links, want) in cases {
+            assert_eq!(admitted(socket, own, fds(links)), want, "{socket:?} {own:?} {links:?}");
+        }
+    }
+
+    #[test]
     fn proc_net_tcp_addresses_are_read() {
         let v4: SocketAddr = "127.0.0.1:8080".parse().unwrap();
         assert_eq!(address("0100007F:1F90"), Some(v4));
@@ -150,5 +180,12 @@ mod tests {
              0: 0100007F:9C40 0100007F:1F90 01 00000000:00000000 00:00000000 00000000  1000        0 424242 1 0000000000000000 20 4 30 10 -1\n";
         assert_eq!(socket_of(table, "127.0.0.1:40000".parse().unwrap(), v4), Some((1000, 424242)));
         assert_eq!(socket_of(table, v4, "127.0.0.1:40000".parse().unwrap()), None);
+        // tcp6: an IPv4-mapped pair and an IPv6 loopback pair, in the kernel's layout.
+        let table6 = "  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n   \
+             0: 0000000000000000FFFF00000100007F:9C40 0000000000000000FFFF00000100007F:1F90 01 00000000:00000000 00:00000000 00000000  1000        0 515151 1 0000000000000000 20 4 30 10 -1\n   \
+             1: 00000000000000000000000001000000:9C41 00000000000000000000000001000000:1F90 01 00000000:00000000 00:00000000 00000000  1000        0 616161 1 0000000000000000 20 4 30 10 -1\n";
+        assert_eq!(socket_of(table6, "127.0.0.1:40000".parse().unwrap(), v4), Some((1000, 515151)));
+        assert_eq!(socket_of(table6, "[::1]:40001".parse().unwrap(), "[::1]:8080".parse().unwrap()), Some((1000, 616161)));
+        assert_eq!(socket_of(table6, "[::1]:40000".parse().unwrap(), "[::1]:8080".parse().unwrap()), None);
     }
 }

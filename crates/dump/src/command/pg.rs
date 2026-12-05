@@ -47,7 +47,7 @@ pub fn forward_accepts(tls: &LibpqTls) -> usize {
 }
 
 /// The conninfo string: `key='value'` pairs, each value quoted with `\` and `'` escaped.
-pub fn conninfo(run: &RunDir, target: &PgTarget<'_>, tls: &LibpqTls) -> Result<String, CommandError> {
+pub(crate) fn conninfo(run: &RunDir, target: &PgTarget<'_>, tls: &LibpqTls) -> Result<String, CommandError> {
     let path = |p: std::path::PathBuf| p.to_str().map(str::to_owned).ok_or(CommandError::NotUtf8);
     let root = match &tls.root {
         Root::Ca(ca) => path(ca.clone())?,
