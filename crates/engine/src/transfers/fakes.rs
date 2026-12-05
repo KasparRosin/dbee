@@ -9,7 +9,7 @@
 //!
 //! **Settings.** `test.fakeTransfer` sets what every later fake does, until the next call replaces
 //! them all (`{}` is the defaults). Every shape a fake gives is built from the engine's own types
-//! ([`Transfer`], [`Progress`], [`ImportDraft`], [`ToolState`], [`FileFacts`], [`DatabaseError`],
+//! ([`Transfer`](super::Transfer), [`Progress`], [`ImportDraft`], [`ToolState`], [`FileFacts`], [`DatabaseError`],
 //! [`TransferError`], [`Warning`]), so a screen drawn from a fake draws the real command's shapes.
 //!
 //! A fake transfer is listed in `State::transfers` while it runs: its rows, bytes and items grow
@@ -29,7 +29,7 @@ use dbee_config::settings::ToolFamily;
 use dbee_core::TableRef;
 use serde_json::{Map, json};
 
-use super::{Progress, ServerError, Step, Transfer, TransferError, TransferFrom, TransferKind, Warning, WarningCode, Words};
+use super::{Failed, Progress, ServerError, Started, Step, TransferError, TransferFrom, TransferKind, Warning, WarningCode, Words};
 use crate::cmd::database::{
     Cause, DatabaseError, Dependent, DumpKind, DumpSource, FileFacts, ForeignKeyFails, FormatFit, InstallHint, Leftover, MadeBy, ObjectCounts,
     Refusal, Replaced, Repository, ToolChosen, ToolFailed, ToolFound, ToolNeed, ToolState, Versions,
@@ -40,7 +40,7 @@ use crate::cmd::import::{
 };
 use crate::cmd::{self, COMES_LATER, CommandSpec, bad, p};
 use crate::jobs::Stop;
-use crate::{ConnectionId, EngineError, Json, Need, Outcome, Session, Tab, UiRequest, Which};
+use crate::{ConnectionId, EngineError, Json, Outcome, Session, Tab, UiRequest, Which};
 
 pub(crate) const SPECS: &[CommandSpec] = &[CommandSpec {
     id: "test.fakeTransfer",
@@ -990,7 +990,8 @@ fn start(s: &mut Session, id: &'static str, st: Settings, plan: Plan) -> Result<
     let object = st.object.clone();
     let warnings: Vec<Warning> = st.warnings.iter().map(|c| warning(*c)).collect();
     let began = Instant::now();
-    let job = s.spawn_stoppable_job(id, Arc::clone(&stop), async move {
+    let started = Started { kind, connection, from, file, stop, progress };
+    let work = move |_| async move {
         let p = job_progress;
         let ended = 'run: {
             loop {
@@ -1052,67 +1053,34 @@ fn start(s: &mut Session, id: &'static str, st: Settings, plan: Plan) -> Result<
             Ended::Done => write_all(&writes),
             _ => Ok(0),
         };
-        let apply: crate::Apply = Box::new(move |s: &mut Session| {
-            let job = s.applying_job();
-            let listed = s.state.transfers.iter().position(|t| Some(t.job) == job);
-            let Some(at) = listed else {
-                // Its connection was closed meanwhile.
-                return Ok(cmd::ignored());
-            };
-            s.state.transfers.remove(at);
-            let ms = u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX);
-            let (r, extra) = match (ended, written) {
-                (Ended::Done, Ok(bytes)) => {
-                    let mut r = result;
-                    if let Some(m) = r.as_object_mut() {
-                        m.insert("job".into(), json!(job));
-                        m.insert("ms".into(), json!(ms));
-                        m.insert("warnings".into(), serde_json::to_value(&warnings).unwrap_or_default());
-                        if m.get("bytes").is_some_and(Json::is_null) {
-                            m.insert("bytes".into(), json!(bytes));
-                        }
+        match (ended, written) {
+            (Ended::Done, Ok(bytes)) => {
+                let mut r = result;
+                if let Some(m) = r.as_object_mut() {
+                    m.insert("warnings".into(), serde_json::to_value(&warnings).unwrap_or_default());
+                    if m.get("bytes").is_some_and(Json::is_null) {
+                        m.insert("bytes".into(), json!(bytes));
                     }
-                    if let Some(then) = then {
-                        then(s);
-                    }
-                    (Ok(r), None)
                 }
-                (Ended::Done, Err(e)) => (Err(e), None),
-                (Ended::Cancelled, _) => (Err(TransferError::Cancelled {}.into_error("Cancelled; nothing was written or changed.")), None),
-                (Ended::Failed, _) => match &fail {
-                    Some(f) => {
-                        let (e, extra) = failure(f, &ctx);
-                        (Err(e), extra)
-                    }
-                    None => (Err(cmd::comes_later()), None),
-                },
-            };
-            s.state.last_transfer = Some(match &r {
-                Ok(v) => v.clone(),
-                Err(e) => {
-                    let mut last = json!({ "code": e.code(), "message": e.to_string(), "data": e.data() });
-                    if let Some(m) = last.as_object_mut() {
-                        // A database export's failure names its job, as the real one does.
-                        if id == "database.export" {
-                            m.insert("job".into(), json!(job));
-                        }
-                        if let Some((command, output)) = extra {
-                            m.insert("command".into(), json!(command));
-                            m.insert("output".into(), json!(output));
-                            if id == "database.export" {
-                                m.insert("dropped".into(), json!(0));
-                            }
-                        }
-                    }
-                    last
+                Ok(r)
+            }
+            (Ended::Done, Err(e)) => Err(Failed::from(e)),
+            (Ended::Cancelled, _) => Err(Failed::from(super::cancelled())),
+            (Ended::Failed, _) => match &fail {
+                Some(f) => {
+                    let (e, extra) = failure(f, &ctx);
+                    Err(Failed(Box::new((e, extra.map(|(command, output)| (command, output, 0))))))
                 }
-            });
-            r
-        });
-        apply
-    });
-    s.state.transfers.push(Transfer { job, kind, connection, from, file, started: Instant::now(), stop, progress });
-    Ok(Outcome::Started(job))
+                None => Err(Failed::from(cmd::comes_later())),
+            },
+        }
+    };
+    let then = move |s: &mut Session| {
+        if let Some(then) = then {
+            then(s);
+        }
+    };
+    Ok(Outcome::Started(super::start(s, id, started, work, then)))
 }
 
 /// Writes each file through a [`PartFile`]: the bytes written. The real
@@ -1181,14 +1149,8 @@ fn overwrite(params: &Json, paths: &[PathBuf], folder: bool) -> Result<(), Engin
     let there: Vec<&PathBuf> = paths.iter().filter(|p| p.exists()).collect();
     match there.as_slice() {
         [] => Ok(()),
-        [one] if !folder => Err(EngineError::Needs {
-            need: Need::Confirm { what: "overwriteFile".into() },
-            message: format!("{} is there already. Replace it?", one.display()),
-        }),
-        many => Err(EngineError::Needs {
-            need: Need::Confirm { what: "overwriteFiles".into() },
-            message: format!("{} of the files are there already. Replace them?", many.len()),
-        }),
+        [one] if !folder => Err(super::overwrite_question(one)),
+        many => Err(super::overwrite_files_question(many.len(), many.first().and_then(|p| p.parent()).unwrap_or(Path::new("")))),
     }
 }
 

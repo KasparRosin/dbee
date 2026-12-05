@@ -27,7 +27,7 @@ use dbee_config::settings::{ExportOptions, Folder, load_export_options, load_fol
 use dbee_core::formats::csv::{CsvOptions, Delimiter};
 use dbee_core::{ColumnInfo, TableRef};
 use dbee_driver::transfer::{BATCH_ROWS, Progress, RowsMsg, RowsOut, StreamEnd};
-use dbee_driver::{DbError, PartError, PartFile, Purpose};
+use dbee_driver::{DbError, PartFile, Purpose};
 use dbee_sql::filter::Condition;
 use dbee_sql::select::rows_sql;
 use dbee_transfer::export::{Ended, Format, Written, write_rows};
@@ -35,10 +35,13 @@ use serde_json::json;
 
 use super::query::NO_RESULT;
 use super::table::NO_TABLE_TAB;
-use super::{CommandSpec, NO_QUERY_TAB, bad, connected, dialog_param, disabled, needed_connection, needed_path, needs_db, p};
+use super::{CommandSpec, NO_QUERY_TAB, bad, connected, dialog_param, disabled, needed_connection, needed_path, needs_db, open_dialog, p};
 use crate::jobs::{Stop, stoppable};
-use crate::transfers::{Started, TransferFrom, TransferKind, Warning, WarningCode, Words, cancelled, db_failed, file_failed};
-use crate::{EngineError, Json, Need, Outcome, Session, Tab, TabId, UiRequest, Which};
+use crate::transfers::{
+    Started, TransferFrom, TransferKind, Warning, WarningCode, Words, blocking, cancelled, db_failed, file_failed,
+    overwrite_files_question, part_failed,
+};
+use crate::{EngineError, Json, Outcome, Session, Tab, TabId, Which};
 
 pub(crate) const SPECS: &[CommandSpec] = &[
     CommandSpec {
@@ -115,11 +118,6 @@ fn file_params(params: &Json) -> Result<(), EngineError> {
     p::opt_one_of(params, "delimiter", ExportOptions::DELIMITERS)?;
     p::bool_or(params, "force", false)?;
     Ok(())
-}
-
-fn open_dialog(s: &mut Session, name: &'static str, data: Json) -> Result<Outcome, EngineError> {
-    s.ui_requests.push(UiRequest::Dialog { name, data });
-    Ok(Outcome::Done(json!({ "dialog": name })))
 }
 
 /// The export options the dialog starts from: the last ones used.
@@ -222,7 +220,7 @@ fn table_export(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> 
     };
     let then = keep_choices(format, header, delimiter, path.parent().map(Path::to_path_buf));
     let started = Started { kind: TransferKind::Export, connection: id, from, file: Some(path), stop, progress };
-    Ok(Outcome::Started(crate::transfers::start(s, "table.export", started, work, then)))
+    Ok(Outcome::Started(crate::transfers::start(s, "table.export", started, |_| work, then)))
 }
 
 /// After an export that ended well: its options and folder are kept for the next dialog.
@@ -302,17 +300,7 @@ pub(crate) fn stamp() -> String {
 /// (else `needsConfirm` `overwriteFile`); a folder there, or one that cannot be written, is a
 /// `file` error; outside an isolated run's folders, `config`.
 fn part_file(s: &Session, path: &Path, force: bool) -> Result<PartFile, EngineError> {
-    PartFile::create(path, force, s.allowed_dirs.as_deref()).map_err(|e| match e {
-        PartError::Exists(at) => overwrite_question(&at),
-        PartError::NotAllowed(message) => EngineError::Db { code: "config", message, data: json!({ "path": path }) },
-        PartError::NotAFile(at) => file_failed(&at, "it is a folder or another thing that is not a file"),
-        PartError::Io { path, os } => file_failed(&path, os),
-    })
-}
-
-/// `needsConfirm` `overwriteFile`: a file is at `path`.
-fn overwrite_question(path: &Path) -> EngineError {
-    EngineError::Needs { need: Need::Confirm { what: "overwriteFile".into() }, message: format!("{} is there already. Replace it?", path.display()) }
+    PartFile::create(path, force, s.allowed_dirs.as_deref()).map_err(|e| part_failed(path, e))
 }
 
 /// The export's job: opens the side connection, streams `sql` into `part` in `format` and moves
@@ -367,7 +355,7 @@ async fn write_from<F: Future<Output = Result<StreamEnd, DbError>>>(
     let dest = part.destination().to_owned();
     let (out, mut rx) = RowsOut::channel();
     let writer_stop = Arc::clone(stop);
-    let writer = tokio::task::spawn_blocking(move || {
+    let writer = blocking(move || {
         let mut part = part;
         let ended = write_rows(&mut rx, &mut part, format, &progress, &|| writer_stop.is_set());
         // The stream ends when its reader goes: on a stop, or a file that failed.
@@ -375,7 +363,7 @@ async fn write_from<F: Future<Output = Result<StreamEnd, DbError>>>(
         (part, ended)
     });
     let streamed = feed(out).await;
-    let (mut part, ended) = writer.await.map_err(|e| EngineError::Internal { id: "export".into(), msg: e.to_string() })?;
+    let (mut part, ended) = writer.await?;
     if stop.is_set() {
         return Err(cancelled());
     }
@@ -390,29 +378,14 @@ async fn write_from<F: Future<Output = Result<StreamEnd, DbError>>>(
             return Err(db_failed(&DbError::Other(format!("the server sent {} rows, but {} were written", end.rows, w.rows))));
         }
     };
-    let part = tokio::task::spawn_blocking(move || part.close().map(|()| part))
-        .await
-        .map_err(|e| EngineError::Internal { id: "export".into(), msg: e.to_string() })?
-        .map_err(|e| part_failed(&dest, e))?;
+    let part = blocking(move || part.close().map(|()| part)).await?.map_err(|e| part_failed(&dest, e))?;
     Ok((part, written))
 }
 
 /// `part` moved into place, on a blocking thread.
 async fn finish(part: PartFile) -> Result<PathBuf, EngineError> {
     let dest = part.destination().to_owned();
-    tokio::task::spawn_blocking(move || part.finish())
-        .await
-        .map_err(|e| EngineError::Internal { id: "export".into(), msg: e.to_string() })?
-        .map_err(|e| part_failed(&dest, e))
-}
-
-/// A part file's error as the export's.
-fn part_failed(dest: &Path, e: PartError) -> EngineError {
-    match e {
-        PartError::Exists(at) => overwrite_question(&at),
-        PartError::Io { path, os } => file_failed(&path, os),
-        other => file_failed(dest, other.to_string()),
-    }
+    blocking(move || part.finish()).await?.map_err(|e| part_failed(&dest, e))
 }
 
 fn export_tables(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
@@ -466,8 +439,7 @@ fn export_tables(s: &mut Session, params: &Json) -> Result<Outcome, EngineError>
     // Files there are replaced only when told: one question for all of them.
     let there: Vec<PathBuf> = work.iter().filter(|w| std::fs::symlink_metadata(&w.path).is_ok()).map(|w| w.path.clone()).collect();
     if !there.is_empty() && !force {
-        let message = format!("{} of the files are in {} already. Replace them?", there.len(), folder.display());
-        return Err(EngineError::Needs { need: Need::Confirm { what: "overwriteFiles".into() }, message });
+        return Err(overwrite_files_question(there.len(), &folder));
     }
     #[cfg(feature = "fakes")]
     if s.fakes.is_some() {
@@ -495,7 +467,7 @@ fn export_tables(s: &mut Session, params: &Json) -> Result<Outcome, EngineError>
     let run = export_several(open, job, first, Arc::clone(&stop), Arc::clone(&progress));
     let then = keep_choices(format, header, delimiter, folder.parent().map(Path::to_path_buf));
     let started = Started { kind: TransferKind::Export, connection: id, from: TransferFrom::Schema(schema), file: None, stop, progress };
-    Ok(Outcome::Started(crate::transfers::start(s, "schema.exportTables", started, run, then)))
+    Ok(Outcome::Started(crate::transfers::start(s, "schema.exportTables", started, |_| run, then)))
 }
 
 /// One table of a `schema.exportTables`: the file it goes to, its statement and format.
@@ -888,14 +860,14 @@ fn query_export(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> 
     if held {
         let scope = if result.complete { "all" } else { "shown" };
         let work = export_held(result, order, scope, part, written, stop, progress);
-        return Ok(Outcome::Started(crate::transfers::start(s, "query.export", started, work, then)));
+        return Ok(Outcome::Started(crate::transfers::start(s, "query.export", started, |_| work, then)));
     }
     let query = query.ok_or_else(|| disabled(SETTINGS_UNREADABLE))?;
     // A connection of its own, reading as the tab's does: `Purpose::Query`.
     let open = crate::transfers::side::open_side_connection(s, id, Purpose::Query, Arc::clone(&stop))?;
     let job = Rerun { statement, dialect, query, settings: plan.settings, variables: plan.variables, database: plan.database, read_only };
     let work = export_rerun(open, job, part, written, stop, progress);
-    Ok(Outcome::Started(crate::transfers::start(s, "query.export", started, work, then)))
+    Ok(Outcome::Started(crate::transfers::start(s, "query.export", started, |_| work, then)))
 }
 
 /// Why a cut result will not run again because the tab's session cannot be read now.
@@ -1427,7 +1399,7 @@ mod tests {
                 stop: Arc::clone(&stop),
                 progress: Arc::default(),
             };
-            crate::transfers::start(s, "schema.exportTables", started, std::future::pending(), |_| {});
+            crate::transfers::start(s, "schema.exportTables", started, |_| std::future::pending::<Result<Json, EngineError>>(), |_| {});
             stop
         };
         let (stop_a, stop_b) = (start(&mut s, a), start(&mut s, b));
