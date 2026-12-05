@@ -910,14 +910,14 @@ fn sql_and_what_name_the_file_and_show_keep_owners() {
     assert_eq!(unstamped(&file_name(&mut ui)), "dbee.sql");
     ui.click("dialog-what-structure");
     ui.frame();
-    assert_eq!(unstamped(&file_name(&mut ui)), "dbee-structure.sql");
+    assert_eq!(unstamped(&file_name(&mut ui)), "dbee.sql");
     ui.click("dialog-what-data");
     ui.frame();
-    assert_eq!(unstamped(&file_name(&mut ui)), "dbee-data.sql");
+    assert_eq!(unstamped(&file_name(&mut ui)), "dbee.sql");
     ui.click("dialog-format-archive");
     ui.frame();
     assert!(ui.tag("dialog-keep-owners").is_none());
-    assert_eq!(unstamped(&file_name(&mut ui)), "dbee-data.dump");
+    assert_eq!(unstamped(&file_name(&mut ui)), "dbee.dump");
 }
 
 #[test]
@@ -938,11 +938,11 @@ fn tables_open_with_none_ticked_and_name_the_file() {
     assert!(first.contains('.'), "schema.table: {first}");
     ui.click(&format!("dialog-tables-row-{first}"));
     ui.frame();
-    assert_eq!(unstamped(&file_name(&mut ui)), format!("{first}.dump"), "one table: its name");
+    assert_eq!(unstamped(&file_name(&mut ui)), "dbee.dump", "the engine's name, whatever is ticked");
     let second = drawn_tables(&mut ui).get(1).cloned().unwrap_or_default();
     ui.click(&format!("dialog-tables-row-{second}"));
     ui.frame();
-    assert_eq!(unstamped(&file_name(&mut ui)), "dbee-2-tables.dump");
+    assert_eq!(unstamped(&file_name(&mut ui)), "dbee.dump");
     assert!(enabled(&mut ui, "dialog-ok"));
 }
 
@@ -1403,4 +1403,188 @@ fn what_stops_the_export_is_in_view_in_the_small_window() {
         ui.key("Escape");
         ui.frame();
     }
+}
+
+// ---- Import a database (Postgres, the fakes) --------------------------------
+
+/// File ▸ Import Database… on pg14, with FILE set to a file `name` made in the home, and frames
+/// until the dialog has read it.
+fn import_dialog(ui: &mut Ui, name: &str) -> std::path::PathBuf {
+    menu(ui, "File", "database.import");
+    ui.until("the import dialog", |ui| ui.tag("dialog-file").is_some());
+    let path = ui.home.home.join(name);
+    std::fs::write(&path, b"-- a dump\n").unwrap();
+    type_file(ui, &path);
+    ui.until("the file read", |ui| ui.tag("dialog-file-facts").is_some_and(|t| t["value"] != "reading") || ui.tag("dialog-file-error").is_some());
+    path
+}
+
+#[test]
+fn import_database_reads_the_file_and_says_what_it_is() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = on_orders(db);
+    ui.execute("test.fakeTransfer", json!({}));
+    menu(&mut ui, "File", "database.import");
+    ui.until("the import dialog", |ui| ui.tag("dialog-file").is_some());
+    assert!(ui.focused("dialog-file"), "the keyboard starts on FILE");
+    ui.key("Escape");
+    ui.frame();
+    import_dialog(&mut ui, "shop.dump");
+    let facts = ui.value("dialog-file-facts");
+    assert!(facts.as_str().is_some_and(|f| f.starts_with("Archive of dbee from PostgreSQL ") && f.ends_with(": 4 tables.")), "{facts}");
+    let tool = ui.value("dialog-tool");
+    assert_eq!((tool["state"].clone(), tool["tool"].clone()), (json!("found"), json!("pg_restore")), "an archive needs pg_restore: {tool}");
+    assert_eq!(ui.value("dialog-into"), json!(null), "nothing chosen");
+    assert!(!enabled(&mut ui, "dialog-ok"), "IMPORT off until INTO is chosen");
+    assert_eq!(ui.value("dialog-tables-all"), json!("all"), "an archive's tables, all ticked");
+    ui.click("dialog-into-new");
+    ui.frame();
+    assert_eq!(ui.value("dialog-name"), json!("dbee_2026_12_01"), "the file's database and day");
+    assert_eq!(ui.value("dialog-ok"), json!({ "label": "Import", "style": "primary" }));
+    assert!(enabled(&mut ui, "dialog-ok"));
+}
+
+#[test]
+fn plain_sql_has_no_tool_line_and_replace_turns_the_button_danger() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = on_orders(db);
+    ui.execute("test.fakeTransfer", json!({}));
+    import_dialog(&mut ui, "shop.sql.gz");
+    assert!(ui.value("dialog-file-facts").as_str().is_some_and(|f| f.starts_with("Plain SQL, gzip-compressed, of dbee")), "a .gz is read");
+    assert!(ui.tag("dialog-tool").is_none(), "plain SQL needs no tool");
+    assert!(ui.tag("dialog-tables-all").is_none(), "plain SQL lists no tables");
+    ui.click("dialog-into-replace");
+    ui.frame();
+    let sentence = ui.value("dialog-replace-sentence");
+    assert!(sentence.as_str().is_some_and(|s| s.starts_with("Drops the tables, views and functions this file makes in dbee")), "{sentence}");
+    assert_eq!(ui.value("dialog-replace-kept"), json!("Foreign keys from other tables and the grants here are kept."));
+    assert_eq!(ui.value("dialog-ok"), json!({ "label": "Replace", "style": "danger" }));
+    ui.focus("dialog-file");
+    ui.key("Enter");
+    ui.frame();
+    ui.frame();
+    assert_eq!(dialog(&mut ui), json!("importDatabase"), "Enter does not press REPLACE");
+    ui.focus("dialog-ok");
+    ui.key("Enter");
+    ui.frame();
+    assert!(dialog(&mut ui).is_null(), "REPLACE with the keyboard on it runs");
+}
+
+#[test]
+fn an_incomplete_or_mismatched_file_says_why_under_file() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = on_orders(db);
+    ui.execute("test.fakeTransfer", json!({ "facts": "incomplete" }));
+    import_dialog(&mut ui, "cut.sql");
+    assert_eq!(ui.value("dialog-file-error"), json!("This file is cut short: it lacks the last line pg_dump writes."));
+    assert_eq!(ui.value("dialog-file-what-to-do"), json!("Export it again, or copy the whole file."));
+    ui.click("dialog-into-new");
+    ui.frame();
+    assert!(!enabled(&mut ui, "dialog-ok"), "off for a cut file");
+    ui.key("Escape");
+    ui.frame();
+    ui.execute("test.fakeTransfer", json!({ "facts": "mismatch" }));
+    import_dialog(&mut ui, "other.sql");
+    let error = ui.value("dialog-file-error");
+    assert!(error.as_str().is_some_and(|e| e.contains("MySQL")), "the engine's why: {error}");
+    assert!(ui.tag("dialog-file-facts").is_none(), "no fact line over the error");
+}
+
+#[test]
+fn a_database_import_runs_and_says_what_it_replaced() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = on_orders(db);
+    ui.execute("test.fakeTransfer", json!({ "ms": 800 }));
+    import_dialog(&mut ui, "shop.sql");
+    ui.click("dialog-into-replace");
+    ui.frame();
+    ui.click("dialog-ok");
+    ui.frame();
+    assert!(dialog(&mut ui).is_null(), "REPLACE started it");
+    ui.until("the notice", |ui| ui.tag("notice").is_some());
+    assert_eq!(
+        ui.value("notice"),
+        json!("Imported shop.sql into dbee: 12 tables, 3 views, 4 functions and 2 triggers replaced, 2 foreign keys and the grants kept.")
+    );
+}
+
+#[test]
+fn a_failed_database_import_says_nothing_was_changed() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = on_orders(db);
+    ui.execute("test.fakeTransfer", json!({ "ms": 400, "fail": { "code": "server" } }));
+    import_dialog(&mut ui, "shop.sql");
+    ui.click("dialog-into-replace");
+    ui.frame();
+    ui.click("dialog-ok");
+    ui.until("the notice", |ui| ui.tag("notice").is_some());
+    assert_eq!(ui.value("notice"), json!("Role app_owner doesn't exist here: turn off Keep owners and grants. Nothing was changed."));
+}
+
+#[test]
+fn a_database_import_shows_its_share_and_target_then_stops() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = on_orders(db);
+    ui.execute("test.fakeTransfer", json!({ "ms": 60000, "stopMs": 1500 }));
+    import_dialog(&mut ui, "shop.sql");
+    ui.click("dialog-into-replace");
+    ui.frame();
+    ui.click("dialog-ok");
+    ui.until("IMPORTING in the footer", |ui| ui.tag("status-transfer").is_some() && ui.tag("status-cancel").is_some());
+    let share = ui.value("status-transfer-share");
+    assert!(share.as_str().is_some_and(|s| s.ends_with('%')), "a share from the start: {share}");
+    let said = ui.value("status-transfer");
+    assert!(said.as_str().is_some_and(|s| s.starts_with("Importing shop.sql into dbee: ")), "the file and the database it goes into: {said}");
+    ui.click("status-cancel");
+    ui.until("STOPPING", |ui| ui.tag("status-stopping").is_some());
+    ui.until("the transfer gone", |ui| ui.tag("status-transfer").is_none());
+    ui.frame();
+    assert!(ui.tag("notice").is_none(), "a cancel says nothing");
+}
+
+#[test]
+fn a_new_postgres_database_offers_open() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = on_orders(db);
+    ui.execute("test.fakeTransfer", json!({ "ms": 300 }));
+    import_dialog(&mut ui, "shop.dump");
+    ui.click("dialog-into-new");
+    ui.frame();
+    ui.click("dialog-ok");
+    ui.until("the notice", |ui| ui.tag("notice").is_some());
+    assert_eq!(ui.value("notice"), json!("Imported into the new database dbee_2026_12_01."));
+    assert_eq!(ui.value("notice-action"), json!("Open"), "OPEN switches the connection to it");
+}
+
+/// At 640 × 420 a missing `pg_restore` stops the import, so it comes first in the body, in view.
+#[test]
+fn a_missing_restore_tool_comes_first_in_the_small_window() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = Ui::connected_in(db, egui::vec2(640.0, 420.0));
+    ui.execute("test.fakeTransfer", json!({ "tools": "missing" }));
+    import_dialog(&mut ui, "shop.dump");
+    assert_eq!(ui.value("dialog-tool")["state"], json!("missing"));
+    // In view, as the body's first line; FILE scrolls below the tool block.
+    let tool = ui.drawn("dialog-tool");
+    assert!(tool.bottom() < 420.0, "in view");
+    assert!(!enabled(&mut ui, "dialog-ok"));
+}
+
+/// `ui.inspect` names the widget that has the keyboard (`focused: true`), so a client can follow
+/// the Tab order.
+#[test]
+fn inspect_names_the_focused_widget() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = on_orders(db);
+    ui.execute("test.fakeTransfer", json!({}));
+    export_dialog(&mut ui);
+    ui.frame();
+    let focused: Vec<String> = ui.inspect()["automation"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|t| t["focused"] == true)
+        .filter_map(|t| t["id"].as_str().map(str::to_owned))
+        .collect();
+    assert_eq!(focused, ["dialog-format-csv"], "one widget, the one with the keyboard");
 }

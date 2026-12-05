@@ -4,9 +4,8 @@
 //! Title `Export database`; a text line naming the connection and the database with its table
 //! count; WHAT (STRUCTURE AND DATA, STRUCTURE, DATA); SCOPE (WHOLE DATABASE, TABLES) with, on
 //! PostgreSQL, FORMAT (ARCHIVE, SQL) beside it; on PostgreSQL with SQL, "Keep owners and grants";
-//! with TABLES the check list, none ticked at first; FILE with CHOOSE, named for what is chosen
-//! (`shop-<stamp>.dump`, `shop-structure-<stamp>.sql`, `public.orders-<stamp>.dump`,
-//! `shop-3-tables-<stamp>.sql`) until a name is typed; then the tool line, read from the
+//! with TABLES the check list, none ticked at first; FILE with CHOOSE, the engine's name for the
+//! file (`shop-2026-12-05-1432.dump`, `.sql` for SQL) until a name is typed; then the tool line, read from the
 //! connection's `ToolState` (`database.findTools` runs each time the dialog opens): `Runs
 //! pg_dump 18.7 (/usr/lib/postgresql/18/bin).`, and `The file will need PostgreSQL tools 17 or
 //! newer to read it.` when the dialog data says `needsTool17`. SQLite has no tool and no FORMAT.
@@ -25,7 +24,8 @@
 //!
 //! Automation ids: `dialog-text`, `dialog-what` (value `both`, `structure`, `data`) and its
 //! segments `dialog-what-<id>`, `dialog-scope` (`whole`, `tables`) and `dialog-scope-<id>`,
-//! `dialog-format` (`archive`, `sql`) and `dialog-format-<id>`, `dialog-keep-owners`,
+//! `dialog-format` (`archive`, `sql`) and `dialog-format-<id>`, `dialog-format-unfit` (value: why the
+//! chosen format can't be written with the tool, and what it needs), `dialog-keep-owners`,
 //! `dialog-tables-*` (the check list), `dialog-file`, `dialog-file-error`, `dialog-file-note`,
 //! `dialog-choose`, `dialog-tool` (value `{state, tool, version, path}`, state `asking`,
 //! `found`, `picked`, `missing`, `sandboxed`, `refused`), `dialog-needs-tool17`, `dialog-refused`
@@ -49,7 +49,7 @@ use crate::components::input::{Input, label};
 use crate::components::segmented::Segmented;
 use crate::components::tooltip::Hint;
 use crate::connections::tilde;
-use crate::export_dialog::{FileField, REPLACES, SHORT_WINDOW, TICK_ONE, default_folder, note_line, qualified, stamp};
+use crate::export_dialog::{FileField, REPLACES, SHORT_WINDOW, TICK_ONE, default_folder, note_line};
 use crate::picker::{self, Ask, Wanted};
 use crate::theme::size::{BUTTON_GAP, CHECK_LIST_ROWS, CHECK_LIST_SHORT_ROWS, DIALOG_BODY_GAP, FIELD_GAP};
 use crate::theme::{self, Text, Words};
@@ -114,8 +114,8 @@ pub(crate) struct DatabaseForm {
     /// FILE; `typed`: a name was typed or picked, so the dialog no longer names the file.
     file: FileField,
     folder: PathBuf,
-    /// The stamp the file name keeps while the dialog is open.
-    stamp: String,
+    /// The engine's name for the file (`shop-2026-12-05-1432.dump`), without its extension.
+    suggested: String,
     /// The `database.findTools` job the dialog started.
     pub(crate) looking: Option<JobId>,
     /// The dialog has started its search for the tool.
@@ -170,13 +170,16 @@ impl DatabaseForm {
             needs_17: data["needsTool17"] == true,
             file: FileField::default().within(allowed),
             folder: data["folder"].as_str().map(PathBuf::from).or_else(default_folder).unwrap_or_default(),
-            stamp: stamp(),
+            suggested: String::new(),
             looking: None,
             searched: false,
             told: None,
             server: server.to_owned(),
             opening: 0,
         };
+        let named = data["suggested"].as_str().filter(|n| !n.is_empty() && !n.contains(['/', '\\'])).map(str::to_owned);
+        let named = named.unwrap_or_else(|| file_part(&form.database));
+        form.suggested = named.strip_suffix(".dump").or_else(|| named.strip_suffix(".sql")).unwrap_or(&named).to_owned();
         form.name_file();
         form
     }
@@ -204,25 +207,13 @@ impl DatabaseForm {
         self.tables.iter().zip(&self.ticked).filter(|(_, t)| **t).map(|(n, _)| n).collect()
     }
 
-    /// The file's name for what is chosen, in the folder, unless one was typed.
+    /// FILE: the engine's name in the folder, its extension the format's, unless a name was typed.
     fn name_file(&mut self) {
         if self.file.typed {
             return;
         }
         let ext = if self.postgres() && self.archive { "dump" } else { "sql" };
-        let base = file_part(&self.database);
-        let picked = self.picked();
-        let mut stem = match (self.whole, picked.as_slice()) {
-            (false, [(schema, table)]) => file_part(&qualified(schema, table)),
-            (false, many) if many.len() > 1 => format!("{base}-{}-tables", many.len()),
-            _ => base,
-        };
-        match self.what {
-            "structure" => stem.push_str("-structure"),
-            "data" => stem.push_str("-data"),
-            _ => {}
-        }
-        self.file.text = tilde(&self.folder.join(format!("{stem}-{}.{ext}", self.stamp)).display().to_string());
+        self.file.text = tilde(&self.folder.join(format!("{}.{ext}", self.suggested)).display().to_string());
         self.file.forget();
     }
 
@@ -296,18 +287,18 @@ fn file_part(name: &str) -> String {
 
 /// The tool line's state for `ui.inspect`, and what stands in its place: the line (body, danger
 /// when it stops the export), a second grey line, the tool block, and why EXPORT is off.
-struct ToolSays {
+pub(crate) struct ToolSays {
     state: &'static str,
     value: Json,
     line: Option<(Words, bool)>,
     second: Option<String>,
     block: Option<Block>,
-    off: Option<String>,
+    pub(crate) off: Option<String>,
 }
 
 /// The tool block: what was found, and how to install the right tool.
 #[derive(Debug, PartialEq)]
-struct Block {
+pub(crate) struct Block {
     /// One per entry of `found`, with its reason (`None found.` for none).
     found: Vec<Words>,
     install: Option<Install>,
@@ -315,7 +306,7 @@ struct Block {
 
 /// The block's install part, one of four cases.
 #[derive(Debug, PartialEq)]
-enum Install {
+pub(crate) enum Install {
     /// A, B and C: the label over the line with COPY; for B a line before it naming the
     /// distribution's package and the vendor's repository; for C a line after it naming the
     /// package it replaces.
@@ -399,7 +390,7 @@ fn install_part(install: &Json, at_least: &str) -> Option<Install> {
     Some(Install::Line { label, before, line: line.to_owned(), after })
 }
 
-fn tool_says(tool: &Tool, name: &str, server: &str) -> ToolSays {
+pub(crate) fn tool_says(tool: &Tool, name: &str, server: &str) -> ToolSays {
     let blank = |state| ToolSays { state, value: json!({ "state": state, "tool": name }), line: None, second: None, block: None, off: None };
     match tool {
         Tool::None => blank("none"),
@@ -463,9 +454,26 @@ fn tool_says(tool: &Tool, name: &str, server: &str) -> ToolSays {
     }
 }
 
+/// Why the chosen `format` (`archive`, `sql`) can't be written with the tool as `tool` knows it
+/// (`ToolState.formats`: per format whether the chosen tool makes it, and what it needs):
+/// `Plain SQL needs pg_dump 14.19 or newer.` `None` when it fits, or nothing says.
+fn format_unfit(tool: &Tool, format: &str) -> Option<String> {
+    let Tool::Known(t) = tool else { return None };
+    let f = t["formats"].as_array()?.iter().find(|f| f["format"] == format)?;
+    if f["fits"] != false {
+        return None;
+    }
+    let what = if format == "sql" { "Plain SQL" } else { "An archive" };
+    let needs = &f["needs"];
+    match (needs["tool"].as_str(), needs["atLeast"].as_str()) {
+        (Some(tool), Some(at_least)) => Some(format!("{what} needs {tool} {at_least} or newer.")),
+        _ => Some(format!("{what} can't be written with the tool found.")),
+    }
+}
+
 /// The tool line, or what stands in its place, with the lines under it; under FILE (`TOOL_GAP`
 /// above it) unless it stops the export, when it comes first in the body.
-fn tool_part(ui: &mut egui::Ui, says: &ToolSays, needs_17: bool, tags: &mut Tags, asked: &mut Act) {
+pub(crate) fn tool_part(ui: &mut egui::Ui, says: &ToolSays, needs_17: bool, tags: &mut Tags, asked: &mut Act) {
     let Some((words, danger)) = &says.line else { return };
     let t = theme::tokens(ui.ctx());
     if says.off.is_none() || says.state == "asking" {
@@ -568,6 +576,7 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut DatabaseForm, tool: &Tool, pi
     let there = form.file.there();
     let says = tool_says(tool, form.tool_name(), &form.server);
     let first = says.off.is_some() && says.state != "asking";
+    let unfit = if says.off.is_none() && form.postgres() { format_unfit(tool, if form.archive { "archive" } else { "sql" }) } else { None };
     let mut asked = Act::None;
     let mut choose = false;
     let mut entered = false;
@@ -641,6 +650,11 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut DatabaseForm, tool: &Tool, pi
                     });
                 }
             });
+            if let Some(why) = &unfit {
+                ui.add_space(FIELD_GAP);
+                let r = ui.add(egui::Label::new(Text::Small.rich(why.as_str()).color(t.danger)).wrap());
+                tags.tag_value("dialog-format-unfit", &r, why.as_str());
+            }
             if form.postgres() && !form.archive {
                 ui.add_space(DIALOG_BODY_GAP);
                 let r = ui.add(Checkbox::new(&mut form.keep_owners, "Keep owners and grants")).hint(KEEP_OWNERS_HOVER);
@@ -678,7 +692,8 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut DatabaseForm, tool: &Tool, pi
             if !first {
                 tool_part(ui, &says, form.needs_17, tags, &mut asked);
             }
-            buttons[0].enabled = !form.file.text.trim().is_empty() && (form.whole || form.ticked.contains(&true)) && says.off.is_none();
+            buttons[0].enabled =
+                !form.file.text.trim().is_empty() && (form.whole || form.ticked.contains(&true)) && says.off.is_none() && unfit.is_none();
         })
         .buttons([Button::primary("Export", "dialog-ok"), Button::outline("Cancel", "dialog-cancel")])
         .enter_presses_main()
@@ -686,7 +701,7 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut DatabaseForm, tool: &Tool, pi
     if let Some(r) = &shown.text {
         tags.tag_value_as("dialog-text", r, text.to_string(), true);
     }
-    let why_off = if !form.whole && !form.ticked.contains(&true) { Some(TICK_ONE.to_owned()) } else { says.off.clone() };
+    let why_off = if !form.whole && !form.ticked.contains(&true) { Some(TICK_ONE.to_owned()) } else { says.off.clone().or_else(|| unfit.clone()) };
     for (button, r) in &shown.buttons {
         let r = match (&why_off, button.tag) {
             (Some(why), "dialog-ok") => r.clone().hint_disabled(why.as_str()),
@@ -745,40 +760,40 @@ mod tests {
     }
 
     fn name(form: &DatabaseForm) -> String {
-        form.file.text.strip_prefix("/tmp/x/").unwrap_or_default().replace(&format!("-{}", form.stamp), "")
+        form.file.text.strip_prefix("/tmp/x/").unwrap_or_default().to_owned()
     }
 
-    /// The file's name follows WHAT, SCOPE and FORMAT, never `.gz`.
+    /// FILE is the engine's suggested name in the folder, `.sql` for the SQL format; nothing the
+    /// dialog chooses renames it, and a typed name stays.
     #[test]
-    fn the_file_is_named_for_what_is_chosen() {
-        let mut form = DatabaseForm::new(&data(), Some(DbKind::Postgres), ("Shop live", "PostgreSQL 18.7"), "", None);
-        assert_eq!(name(&form), "shop.dump");
+    fn the_file_is_the_engines_suggested_name() {
+        let mut d = data();
+        d["suggested"] = json!("shop-2026-12-05-1432.dump");
+        let mut form = DatabaseForm::new(&d, Some(DbKind::Postgres), ("Shop live", "PostgreSQL 18.7"), "", None);
+        assert_eq!(name(&form), "shop-2026-12-05-1432.dump");
         form.archive = false;
-        form.name_file();
-        assert_eq!(name(&form), "shop.sql");
         form.what = "structure";
-        form.name_file();
-        assert_eq!(name(&form), "shop-structure.sql");
-        form.what = "both";
         form.whole = false;
         form.ticked = vec![true, false, false];
         form.name_file();
-        assert_eq!(name(&form), "public.orders.sql");
-        form.ticked = vec![true, true, true];
+        assert_eq!(name(&form), "shop-2026-12-05-1432.sql", "SQL: the extension only");
+        form.archive = true;
         form.name_file();
-        assert_eq!(name(&form), "shop-3-tables.sql");
+        assert_eq!(name(&form), "shop-2026-12-05-1432.dump");
+        form.file.typed = true;
+        form.archive = false;
+        form.name_file();
+        assert_eq!(name(&form), "shop-2026-12-05-1432.dump", "a typed name stays");
         let sqlite = DatabaseForm::new(
-            &json!({ "connection": 1, "database": null, "folder": "/tmp/x" }),
+            &json!({ "connection": 1, "database": null, "folder": "/tmp/x", "suggested": "shop-2026-12-05-1432.sql" }),
             Some(DbKind::Sqlite),
             ("shop.sqlite", ""),
             "shop",
             None,
         );
-        assert_eq!(name(&sqlite), "shop.sql", "SQLite: SQL, the file's own stem");
-        form.file.typed = true;
-        form.what = "data";
-        form.name_file();
-        assert_eq!(name(&form), "shop-3-tables.sql", "a typed name stays");
+        assert_eq!(name(&sqlite), "shop-2026-12-05-1432.sql", "SQLite: SQL");
+        let unnamed = DatabaseForm::new(&data(), Some(DbKind::Postgres), ("Shop live", ""), "", None);
+        assert_eq!(name(&unnamed), "shop.dump", "no suggested name: the database's");
     }
 
     #[test]
@@ -968,6 +983,19 @@ mod tests {
         );
         assert_eq!(says.second.as_deref(), Some("Set a CA file in the connection."));
         assert_eq!(says.off.as_deref(), Some("pg_dump 15.4 can't check the server's certificate without a CA file."));
+    }
+
+    /// The engine says per format whether the chosen tool makes it: one that doesn't is said
+    /// under FORMAT with what it needs; one that does, or a state without `formats`, says nothing.
+    #[test]
+    fn a_format_the_tool_cannot_write_says_what_it_needs() {
+        let t = Tool::Known(json!({ "formats": [
+            { "format": "archive", "fits": true, "needs": { "tool": "pg_dump", "atLeast": "14" } },
+            { "format": "sql", "fits": false, "needs": { "tool": "pg_dump", "atLeast": "14.19" } } ] }));
+        assert_eq!(format_unfit(&t, "sql").as_deref(), Some("Plain SQL needs pg_dump 14.19 or newer."));
+        assert_eq!(format_unfit(&t, "archive"), None);
+        assert_eq!(format_unfit(&Tool::Known(json!({ "chosen": null })), "sql"), None, "no formats: nothing said");
+        assert_eq!(format_unfit(&Tool::Asking, "sql"), None);
     }
 
     /// A refusal's case is its words' code: a refusal with no `code` of its own is tagged by

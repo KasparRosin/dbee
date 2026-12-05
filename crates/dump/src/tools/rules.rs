@@ -102,6 +102,9 @@ pub enum Misfit {
     OlderThan(String),
     /// A `pg_restore` too old for the archive's format.
     CannotReadArchive(ArchiveFormat),
+    /// Another user could have replaced it: what is writable by others, as [`Found::not_trusted`]
+    /// says it. It was not run, not even for its version.
+    NotTrusted(String),
 }
 
 impl Misfit {
@@ -112,6 +115,7 @@ impl Misfit {
             Misfit::NoVersion => "did not tell its version".into(),
             Misfit::OlderThan(v) => format!("older than {v}"),
             Misfit::CannotReadArchive(a) => format!("cannot read archive format {}.{}", a.major, a.minor),
+            Misfit::NotTrusted(what) => format!("not run: {what}"),
         }
     }
 }
@@ -160,6 +164,9 @@ pub fn choose(found: &[Found], need: &Need) -> Verdict {
 }
 
 fn misfit(found: &Found, need: &Need) -> Option<Misfit> {
+    if let Some(what) = &found.not_trusted {
+        return Some(Misfit::NotTrusted(what.clone()));
+    }
     let Some(r) = &found.reported else {
         return Some(Misfit::NoVersion);
     };

@@ -557,3 +557,159 @@ fn plain_sql_needs_the_restrict_fix() {
         assert_eq!(choose(&[one], &sql(major)).chosen, Some(0), "{fixed}");
     }
 }
+
+// ---- tools others could have replaced ----------------------------------------------------------
+
+fn chmod(path: &Path, mode: u32) {
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+/// Searches `bin` for MySQL's tool, whose stub logs to `log`: the one entry found, and whether
+/// the stub ran.
+fn search_one(bin: &Path, log: &Path) -> (Found, bool) {
+    let mut e = env(&bin.join("no-os-folders"));
+    e.path = vec![bin.to_path_buf()];
+    let found = search(&e, ToolFamily::Mysql).found;
+    assert_eq!(found.len(), 1, "{found:?}");
+    let ran = !log_lines(log).is_empty();
+    (found.into_iter().next().unwrap(), ran)
+}
+
+const MYSQLDUMP: &str = "mysqldump  Ver 8.0.46 for Linux on x86_64 (MySQL Community Server - GPL)";
+
+/// Listed, not run, and refused with what is wrong and where.
+fn assert_not_trusted(found: &Found, ran: bool, path: &Path) {
+    assert!(!ran, "a tool others could have replaced was run");
+    assert_eq!(found.reported, None);
+    let misfit = choose(std::slice::from_ref(found), &Need::Export { family: ToolFamily::Mysql, server: v(8, 0) }).misfits[0].clone();
+    let Some(Misfit::NotTrusted(what)) = &misfit else { panic!("{misfit:?}") };
+    assert!(what.contains(&path.display().to_string()) && what.contains("writable by others"), "{what}");
+    assert!(misfit.as_ref().unwrap().why().contains(&path.display().to_string()));
+}
+
+#[test]
+fn a_tool_file_writable_by_others_is_not_run() {
+    let root = scratch("trust-file");
+    let log = root.join("ran.log");
+    let bin = root.join("bin");
+    let tool = stub(&bin, "mysqldump", MYSQLDUMP, Some(&log));
+    chmod(&tool, 0o757);
+    let (found, ran) = search_one(&bin, &log);
+    assert_not_trusted(&found, ran, &tool);
+}
+
+#[test]
+fn a_tool_in_a_folder_writable_by_others_is_not_run_sticky_or_not() {
+    for (name, mode) in [("trust-dir", 0o777), ("trust-dir-sticky", 0o1777)] {
+        let root = scratch(name);
+        let log = root.join("ran.log");
+        let bin = root.join("bin");
+        stub(&bin, "mysqldump", MYSQLDUMP, Some(&log));
+        chmod(&bin, mode);
+        let (found, ran) = search_one(&bin, &log);
+        chmod(&bin, 0o755);
+        assert_not_trusted(&found, ran, &bin);
+    }
+    // The real path is checked: a link from a clean folder to such a tool is refused too.
+    let root = scratch("trust-link");
+    let log = root.join("ran.log");
+    let open = root.join("open");
+    stub(&open, "mysqldump", MYSQLDUMP, Some(&log));
+    chmod(&open, 0o777);
+    let bin = root.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::os::unix::fs::symlink(open.join("mysqldump"), bin.join("mysqldump")).unwrap();
+    let (found, ran) = search_one(&bin, &log);
+    chmod(&open, 0o755);
+    assert_not_trusted(&found, ran, &open);
+}
+
+#[test]
+fn a_tool_below_a_folder_writable_by_others_without_the_sticky_bit_is_not_run() {
+    let root = scratch("trust-above");
+    let log = root.join("ran.log");
+    let above = root.join("above");
+    let bin = above.join("x").join("bin");
+    stub(&bin, "mysqldump", MYSQLDUMP, Some(&log));
+    chmod(&above, 0o777);
+    let (found, ran) = search_one(&bin, &log);
+    chmod(&above, 0o755);
+    assert_not_trusted(&found, ran, &above);
+}
+
+/// A `/tmp`-like folder above (writable by all, sticky) and a group-writable folder are fine: a
+/// private group cannot be told from a shared one without the group database.
+#[test]
+fn a_sticky_folder_above_and_group_writable_folders_are_fine() {
+    let root = scratch("trust-fine");
+    let log = root.join("ran.log");
+    let tmp = root.join("tmp");
+    let bin = tmp.join("me").join("bin");
+    let tool = stub(&bin, "mysqldump", MYSQLDUMP, Some(&log));
+    chmod(&tmp, 0o1777);
+    chmod(&bin, 0o775);
+    chmod(&tool, 0o775);
+    let (found, ran) = search_one(&bin, &log);
+    chmod(&tmp, 0o755);
+    assert!(ran);
+    assert_eq!(found.reported.as_ref().map(|r| r.text.as_str()), Some("8.0.46"));
+    assert_eq!(choose(std::slice::from_ref(&found), &Need::Export { family: ToolFamily::Mysql, server: v(8, 0) }).chosen, Some(0));
+}
+
+/// A Postgres set is refused when either of its two tools could have been replaced.
+#[test]
+fn a_pg_set_whose_pg_restore_is_writable_by_others_is_not_run() {
+    let root = scratch("trust-pgset");
+    let log = root.join("ran.log");
+    let bin = root.join("bin");
+    pg_set(&bin, "18.7", Some(&log));
+    chmod(&bin.join("pg_restore"), 0o757);
+    let mut e = env(&root.join("no-os-folders"));
+    e.path = vec![bin.clone()];
+    let found = search(&e, ToolFamily::Postgres).found;
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(log_lines(&log).is_empty());
+    let misfit = choose(&found, &Need::Export { family: ToolFamily::Postgres, server: v(18, 0) }).misfits[0].clone();
+    assert!(matches!(&misfit, Some(Misfit::NotTrusted(w)) if w.contains("pg_restore")), "{misfit:?}");
+}
+
+/// An isolated run's confinement holds for each tool on its own: `pg_dump` linked out of the
+/// run's folders with `pg_restore` inside, and a MySQL-family tool linked out (that family has no
+/// second tool the set could be dropped for).
+#[test]
+fn isolated_search_confines_each_tool_on_its_own() {
+    let root = scratch("confined-one");
+    let log = root.join("ran.log");
+    let outside = root.join("outside");
+    pg_set(&outside, "18.1", Some(&log));
+    stub(&outside, "mysqldump", "mysqldump  Ver 26.10.0 for Linux on x86_64 (MySQL Community Server - GPL)", Some(&log));
+    let allowed = root.join("home");
+    let listed = allowed.join("bin");
+    pg_set(&listed, "18.2", Some(&log));
+    std::fs::remove_file(listed.join("pg_dump")).unwrap();
+    std::os::unix::fs::symlink(outside.join("pg_dump"), listed.join("pg_dump")).unwrap();
+    std::os::unix::fs::symlink(outside.join("mysqldump"), listed.join("mysqldump")).unwrap();
+    let mut e = ToolEnv::listed_only(vec![listed.clone()], Vec::new(), std::slice::from_ref(&allowed));
+    e.path = Vec::new();
+    assert_eq!(search(&e, ToolFamily::Postgres).found, Vec::<Found>::new());
+    assert_eq!(search(&e, ToolFamily::Mysql).found, Vec::<Found>::new());
+    assert!(log_lines(&log).is_empty(), "ran outside the run's folders: {:?}", log_lines(&log));
+}
+
+/// The program a run starts is the real file the search checked, not the link it was found by:
+/// a link re-pointed after the search does not change what runs.
+#[test]
+fn the_run_starts_the_file_the_search_checked() {
+    let root = scratch("program");
+    let real = root.join("real");
+    stub(&real, "mysqldump", "mysqldump  Ver 26.10.0 for Linux on x86_64 (MySQL Community Server - GPL)", None);
+    let bin = root.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::os::unix::fs::symlink(real.join("mysqldump"), bin.join("mysqldump")).unwrap();
+    let mut e = env(&root.join("no-os-folders"));
+    e.path = vec![bin.clone()];
+    let found = search(&e, ToolFamily::Mysql).found;
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].program(), std::fs::canonicalize(real.join("mysqldump")).unwrap());
+    assert_eq!(found[0].path_of("mysqldump"), bin.join("mysqldump"), "listed by the path it was found by");
+}

@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use dbee_config::settings::load_tool_pick;
 use dbee_config::{DbKind, SslMode};
 use dbee_dump::tls::{TlsInput, TlsRefusal, Via, tls_plan};
-use dbee_dump::tools::{Found, Hint, Misfit, Need, Search, ToolEnv, ToolFamily, Version, choose, install_hint};
+use dbee_dump::tools::{Found, Hint, Misfit, Need, Search, ToolEnv, ToolFamily, Verdict, Version, choose, install_hint};
 
 use super::{FormatFit, InstallHint, Refusal, Repository, ToolChosen, ToolFound, ToolNeed, ToolState};
 use crate::transfers::Words;
@@ -92,24 +92,11 @@ pub(crate) fn look(search: &Search, ask: &Ask) -> Looked {
     let needs = ToolNeed { tool: ask.need.tool().into(), at_least: ask.need.at_least() };
     let base = ToolState { family: ask.family.as_str().into(), needs, ..ToolState::default() };
     if search.sandboxed {
-        let state = ToolState { sandboxed: true, refusal: Some(sandboxed(ask)), ..base };
+        let state = ToolState { sandboxed: true, refusal: Some(sandboxed(ask)), formats: formats(search, ask), ..base };
         return Looked { tool: None, state };
     }
     let verdict = choose(&search.found, &ask.need);
-    let version = |i: usize| search.found.get(i).and_then(|f| f.reported.as_ref()).map(|r| r.version);
-    let mut chosen = verdict.chosen;
-    let mut refusal = chosen.and_then(version).and_then(|v| tls_refusal(ask, v).err());
-    if refusal == Some(TlsRefusal::VerifyFullWithoutCa) {
-        let newer = (0..search.found.len())
-            .filter(|i| verdict.misfits.get(*i).is_some_and(Option::is_none))
-            .filter_map(|i| Some((i, version(i)?)))
-            .filter(|(_, v)| v.major >= LIBPQ_SYSTEM_ROOT)
-            .min_by_key(|(_, v)| (v.major, Reverse(*v)));
-        if let Some((i, _)) = newer {
-            chosen = Some(i);
-            refusal = None;
-        }
-    }
+    let (chosen, refusal) = pick(search, ask, &verdict);
     let found = search
         .found
         .iter()
@@ -132,27 +119,52 @@ pub(crate) fn look(search: &Search, ask: &Ask) -> Looked {
     };
     let mut state = ToolState { chosen: tool.as_ref().map(chosen_of), found, install, refusal: refusal.map(tls_words), ..base };
     let tool = if state.refusal.is_some() { None } else { tool };
-    state.formats = formats(tool.as_ref(), &ask.need);
+    state.formats = formats(search, ask);
     Looked { tool, state }
 }
 
-/// Per file format, whether `tool` (the one chosen, `None` when none can run) makes it, and what
-/// it needs: a Postgres plain-SQL file needs a `pg_dump` with the `\restrict` fix, an archive
-/// does not. The MySQL-family tools write plain SQL only.
-fn formats(tool: Option<&Found>, need: &Need) -> Vec<FormatFit> {
-    let needs: Vec<(&str, Need)> = match *need {
+/// The tool a run for `ask` takes (an index into the search's tools) and the refusal that stands
+/// for it: the version rules' choice (`verdict`), then the TLS rules.
+fn pick(search: &Search, ask: &Ask, verdict: &Verdict) -> (Option<usize>, Option<TlsRefusal>) {
+    let version = |i: usize| search.found.get(i).and_then(|f| f.reported.as_ref()).map(|r| r.version);
+    let mut chosen = verdict.chosen;
+    let mut refusal = chosen.and_then(version).and_then(|v| tls_refusal(ask, v).err());
+    if refusal == Some(TlsRefusal::VerifyFullWithoutCa) {
+        let newer = (0..search.found.len())
+            .filter(|i| verdict.misfits.get(*i).is_some_and(Option::is_none))
+            .filter_map(|i| Some((i, version(i)?)))
+            .filter(|(_, v)| v.major >= LIBPQ_SYSTEM_ROOT)
+            .min_by_key(|(_, v)| (v.major, Reverse(*v)));
+        if let Some((i, _)) = newer {
+            chosen = Some(i);
+            refusal = None;
+        }
+    }
+    (chosen, refusal)
+}
+
+/// Per file format, whether an export in that format gets a tool that can run, by that format's
+/// own choice among everything found (a plain-SQL Postgres export may take another, newer set
+/// than the archive's), and what it needs: a Postgres plain-SQL file needs a `pg_dump` with the
+/// `\restrict` fix, an archive does not. The MySQL-family tools write plain SQL only.
+fn formats(search: &Search, ask: &Ask) -> Vec<FormatFit> {
+    let needs: Vec<(&str, Need)> = match ask.need {
         Need::Export { family: ToolFamily::Postgres, server } | Need::PgPlainExport { server } => {
             vec![("archive", Need::Export { family: ToolFamily::Postgres, server }), ("sql", Need::PgPlainExport { server })]
         }
-        Need::Export { .. } => vec![("sql", *need)],
+        Need::Export { .. } => vec![("sql", ask.need)],
         Need::PgImport { .. } => Vec::new(),
     };
     needs
         .into_iter()
-        .map(|(format, need)| FormatFit {
-            format: format.into(),
-            fits: tool.is_some_and(|t| choose(std::slice::from_ref(t), &need).chosen.is_some()),
-            needs: ToolNeed { tool: need.tool().into(), at_least: need.at_least() },
+        .map(|(format, need)| {
+            let ask = Ask { need, ..ask.clone() };
+            let (chosen, refusal) = pick(search, &ask, &choose(&search.found, &need));
+            FormatFit {
+                format: format.into(),
+                fits: !search.sandboxed && chosen.is_some() && refusal.is_none(),
+                needs: ToolNeed { tool: need.tool().into(), at_least: need.at_least() },
+            }
         })
         .collect()
 }
@@ -222,6 +234,7 @@ fn misfit_code(m: &Misfit) -> &'static str {
     match m {
         Misfit::WrongFamily { .. } => "otherFamily",
         Misfit::NoVersion => "noVersion",
+        Misfit::NotTrusted(_) => "notTrusted",
         Misfit::OlderThan(_) | Misfit::CannotReadArchive(_) => "tooOld",
     }
 }

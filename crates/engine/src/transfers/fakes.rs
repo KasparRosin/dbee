@@ -31,8 +31,8 @@ use serde_json::{Map, json};
 
 use super::{Progress, ServerError, Step, Transfer, TransferError, TransferFrom, TransferKind, Warning, WarningCode, Words};
 use crate::cmd::database::{
-    Cause, DatabaseError, Dependent, DumpKind, DumpSource, FileFacts, ForeignKeyFails, InstallHint, Leftover, MadeBy, ObjectCounts, Refusal,
-    Replaced, Repository, ToolChosen, ToolFailed, ToolFound, ToolNeed, ToolState, Versions,
+    Cause, DatabaseError, Dependent, DumpKind, DumpSource, FileFacts, ForeignKeyFails, FormatFit, InstallHint, Leftover, MadeBy, ObjectCounts,
+    Refusal, Replaced, Repository, ToolChosen, ToolFailed, ToolFound, ToolNeed, ToolState, Versions,
 };
 use crate::cmd::import::{
     CellProblem, DateOrder, Decimal, EncodingFound, FileColumn, FileFormat, Formats, ImportDraft, ImportInto, Mapping, NewColumn, NewTable, SameKey,
@@ -572,8 +572,12 @@ fn tool_state(case: &str, family: ToolFamily, server: &str, tool: &str) -> ToolS
         ),
     };
     let chosen = |picked: bool| Some(ToolChosen { tool: fitting.tool.clone(), version: fitting.version.clone(), path: fitting.path.clone(), picked });
-    let base =
-        ToolState { family: family.as_str().into(), needs: ToolNeed { tool: tool.into(), at_least: at_least.clone() }, ..ToolState::default() };
+    let base = ToolState {
+        family: family.as_str().into(),
+        needs: ToolNeed { tool: tool.into(), at_least: at_least.clone() },
+        formats: formats(family, server, tool, matches!(case, "found" | "picked")),
+        ..ToolState::default()
+    };
     match case {
         "missing" => ToolState {
             found: vec![other],
@@ -627,6 +631,29 @@ fn tool_state(case: &str, family: ToolFamily, server: &str, tool: &str) -> ToolS
         },
         _ => ToolState { chosen: chosen(case == "picked"), found: vec![fitting, other], ..base },
     }
+}
+
+/// The formats an export of `family` writes, as the real tool state lists them: each fits when
+/// the case's tool can run (the fitting tool is new enough for each), with what each needs. An
+/// import's state (`tool` is `pg_restore`) lists none.
+fn formats(family: ToolFamily, server: &str, tool: &str, runs: bool) -> Vec<FormatFit> {
+    use dbee_dump::tools::{Need as ToolRun, Version};
+    if tool == RESTORE {
+        return Vec::new();
+    }
+    let server = Version::parse(server).unwrap_or(Version { major: 18, minor: 0, patch: 0 });
+    let needs = match family {
+        ToolFamily::Postgres => vec![("archive", ToolRun::Export { family, server }), ("sql", ToolRun::PgPlainExport { server })],
+        _ => vec![("sql", ToolRun::Export { family, server })],
+    };
+    needs
+        .into_iter()
+        .map(|(format, need)| FormatFit {
+            format: format.into(),
+            fits: runs,
+            needs: ToolNeed { tool: need.tool().into(), at_least: need.at_least() },
+        })
+        .collect()
 }
 
 fn dump_kind(kind: DbKind) -> DumpKind {
@@ -1064,9 +1091,18 @@ fn start(s: &mut Session, id: &'static str, st: Settings, plan: Plan) -> Result<
                 Ok(v) => v.clone(),
                 Err(e) => {
                     let mut last = json!({ "code": e.code(), "message": e.to_string(), "data": e.data() });
-                    if let (Some((command, output)), Some(m)) = (extra, last.as_object_mut()) {
-                        m.insert("command".into(), json!(command));
-                        m.insert("output".into(), json!(output));
+                    if let Some(m) = last.as_object_mut() {
+                        // A database export's failure names its job, as the real one does.
+                        if id == "database.export" {
+                            m.insert("job".into(), json!(job));
+                        }
+                        if let Some((command, output)) = extra {
+                            m.insert("command".into(), json!(command));
+                            m.insert("output".into(), json!(output));
+                            if id == "database.export" {
+                                m.insert("dropped".into(), json!(0));
+                            }
+                        }
                     }
                     last
                 }

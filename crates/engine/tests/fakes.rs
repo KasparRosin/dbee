@@ -502,6 +502,38 @@ fn fake_tools_found_missing_sandboxed_refused() {
     assert_eq!(run(&mut s, "database.findTools", json!({}))["chosen"]["picked"], true);
 }
 
+/// Armed, the tool states and a failed database export carry what the real commands send: the
+/// per-format `formats`, and `job` and `dropped` in `lastTransfer`.
+#[cfg(feature = "fakes")]
+#[test]
+fn fake_tool_states_and_failures_send_the_real_shapes() {
+    let db = dbee_testkit::require_testdb!();
+    let mut s = connected_to(&dbee_testkit::target(db.server("pg14").unwrap()));
+    let format =
+        |format: &str, fits: bool, at_least: &str| json!({ "format": format, "fits": fits, "needs": { "tool": "pg_dump", "atLeast": at_least } });
+    for (case, fits) in [("found", true), ("picked", true), ("missing", false), ("sandboxed", false), ("refused", false)] {
+        arm(&mut s, json!({ "tools": case }));
+        let state = run(&mut s, "database.findTools", json!({}));
+        assert_eq!(state["formats"], json!([format("archive", fits, "14"), format("sql", fits, "14.19")]), "{case}: {state}");
+    }
+    arm(&mut s, json!({ "tools": "found", "ms": 50, "fail": { "code": "toolFailed" } }));
+    // The state findTools kept last is the refused one: look again.
+    run(&mut s, "database.findTools", json!({}));
+    let path = s.home.home.join("x.dump");
+    let job = started(s.execute("database.export", json!({ "path": path })));
+    assert_eq!(s.wait(job, T).unwrap_err().code(), "toolFailed");
+    let last = s.inspect()["lastTransfer"].clone();
+    assert_eq!(keys(&last), ["code", "command", "data", "dropped", "job", "message", "output"], "{last}");
+    assert_eq!((&last["job"], &last["dropped"]), (&json!(job), &json!(0)), "{last}");
+    // A failure without the tool's output has `job` and no `dropped`.
+    arm(&mut s, json!({ "tools": "found", "ms": 50, "fail": { "code": "connectionLost" } }));
+    let path = s.home.home.join("y.dump");
+    let job = started(s.execute("database.export", json!({ "path": path })));
+    assert!(s.wait(job, T).is_err());
+    let last = s.inspect()["lastTransfer"].clone();
+    assert_eq!(keys(&last), ["code", "data", "job", "message"], "{last}");
+}
+
 /// The dialogs' data, the file facts, the database results with their new fields, and a leftover.
 #[cfg(feature = "fakes")]
 #[test]

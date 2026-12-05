@@ -386,29 +386,6 @@ pub(crate) fn untilde(text: &str) -> PathBuf {
     }
 }
 
-/// `2026-12-05-1432`: now, in UTC, as the engine stamps a suggested file name (it reads no time
-/// zone yet). The database export's dialog names its file itself, with this stamp.
-pub(crate) fn stamp() -> String {
-    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-    civil(secs)
-}
-
-/// `secs` since 1970 as `YYYY-MM-DD-HHMM` in UTC (Howard Hinnant's days-to-civil).
-fn civil(secs: u64) -> String {
-    let days = i64::try_from(secs / 86_400).unwrap_or(0);
-    let minutes = secs % 86_400 / 60;
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = yoe + era * 400 + i64::from(month <= 2);
-    format!("{year:04}-{month:02}-{day:02}-{:02}{:02}", minutes / 60, minutes % 60)
-}
-
 /// The text line: `All 48,210 rows of `shop.orders`.`, `48,210 rows of … matching the
 /// filters.`, `Every row of … matching the filters.` with no exact count, `All rows of ….` from
 /// the tree; a table tab's `staged` changes are not in it (`The 3 staged changes aren't in it.`).
@@ -683,7 +660,7 @@ impl FileField {
 
     /// Whether the dialog may ask the file system about `path`: always without a limit, else only
     /// inside one of the allowed folders (a path with `..` never counts as inside).
-    fn may_look(&self, path: &Path) -> bool {
+    pub(crate) fn may_look(&self, path: &Path) -> bool {
         match &self.allowed {
             None => true,
             Some(dirs) => !path.components().any(|c| matches!(c, std::path::Component::ParentDir)) && dirs.iter().any(|d| path.starts_with(d)),
@@ -1130,8 +1107,6 @@ mod tests {
         assert!(!form.replace, "a new FOLDER asks again");
         assert!(matches!(export(&mut form), Act::Export("schema.exportTables", _)));
         assert!(!folder.exists(), "EXPORT makes no folder: the engine does");
-        assert_eq!(civil(1_796_481_120), "2026-12-05-1432");
-        assert_eq!(civil(0), "1970-01-01-0000");
     }
 
     /// Every refusal under FILE is scrolled into view, the same words again too: the user may

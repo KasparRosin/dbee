@@ -159,9 +159,10 @@ fn sweep_removes_only_own_dead_folders_never_follows_links() {
     let nested = make("dbee-4000010-0123456789abcdef", &["lock"]);
     std::fs::create_dir(nested.join("pgpass")).unwrap();
 
-    // Its lock was let go long ago.
-    let ten_minutes = Duration::from_secs(3600);
-    std::fs::File::open(&dead).unwrap().set_modified(std::time::SystemTime::now() - ten_minutes).unwrap();
+    // Its lock was let go long ago; the live one is as old, and its lock is held.
+    let an_hour = Duration::from_secs(3600);
+    std::fs::File::open(&dead).unwrap().set_modified(std::time::SystemTime::now() - an_hour).unwrap();
+    std::fs::File::open(live.path()).unwrap().set_modified(std::time::SystemTime::now() - an_hour).unwrap();
 
     let run = RunDir::create(&base).unwrap();
     assert_eq!(run.sweep_others(), 1);
@@ -190,6 +191,22 @@ fn a_new_run_folder_is_not_swept_before_its_lock() {
     let run = RunDir::create(&base).unwrap();
     assert_eq!(run.sweep_others(), 0);
     assert!(young.join("lock").exists());
+}
+
+/// A dead run's folder, with its password file, goes at the next run's sweep once it is half a
+/// minute old: the age only covers the moment between making a folder and locking it.
+#[test]
+fn a_dead_run_folder_goes_after_seconds() {
+    let base = scratch("sweep-seconds");
+    let dead = base.join("dbee-4000012-0123456789abcdef");
+    std::fs::create_dir(&dead).unwrap();
+    std::fs::set_permissions(&dead, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::write(dead.join("lock"), "").unwrap();
+    std::fs::write(dead.join("pgpass"), "*:*:*:*:secret").unwrap();
+    std::fs::File::open(&dead).unwrap().set_modified(std::time::SystemTime::now() - Duration::from_secs(30)).unwrap();
+    let run = RunDir::create(&base).unwrap();
+    assert_eq!(run.sweep_others(), 1);
+    assert!(!dead.exists());
 }
 
 // ---- the process ------------------------------------------------------------------------------

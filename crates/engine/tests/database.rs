@@ -549,6 +549,17 @@ fn last_transfer_says_what_it_cut() {
     assert_eq!(s.wait(job, T).unwrap_err().code(), "toolFailed");
     let last = s.inspect()["lastTransfer"].clone();
     assert_eq!(last["dropped"], json!(0), "{last}");
+    // A tool that writes more lines than are kept: the first ones are cut, and counted.
+    let tools = stub_dir("chatty");
+    stub_set(&tools, &format!("{}.99", server.major()), 0, "i=0; while [ $i -lt 1000 ]; do echo \"line $i\" >&2; i=$((i+1)); done; exit 1");
+    let (mut s, home) = isolated(server, vec![tools]);
+    let e = s.run_blocking("database.export", json!({ "path": home.home.join("x.dump") }), T).unwrap_err();
+    assert_eq!(e.code(), "toolFailed", "{e}");
+    let last = s.inspect()["lastTransfer"].clone();
+    let kept = last["output"].as_str().unwrap().lines().count() as u64;
+    assert!(kept < 1000, "{kept}");
+    assert_eq!(last["dropped"].as_u64().unwrap() + kept, 1000, "{last}");
+    assert!(last["output"].as_str().unwrap().ends_with("line 999"), "the last lines are kept: {last}");
 }
 
 #[test]
@@ -590,12 +601,13 @@ fn an_empty_file_or_an_archive_without_pgdmp_fails() {
     let server = pgnew();
     let _one = serial();
     let version = format!("{}.99", server.major());
-    for (name, body) in [("empty", "exit 0"), ("text", "echo not an archive; exit 0")] {
+    for (name, body, format) in [("empty", "exit 0", "archive"), ("text", "echo not an archive; exit 0", "archive"), ("empty plain", "exit 0", "sql")]
+    {
         let tools = stub_dir(name);
         stub_set(&tools, &version, 0, body);
         let (mut s, home) = isolated(server, vec![tools]);
         let path = home.home.join("x.dump");
-        let e = s.run_blocking("database.export", json!({ "path": path }), T).unwrap_err();
+        let e = s.run_blocking("database.export", json!({ "path": path, "format": format }), T).unwrap_err();
         assert_eq!(e.code(), "toolFailed", "{name}: {e} {}", e.data());
         assert_eq!(e.data()["exit"], json!(0), "{name}: {}", e.data());
         assert!(!path.exists(), "{name}");
@@ -655,6 +667,29 @@ fn tool_state_says_which_formats_the_tool_fits() {
         json!([
             { "format": "archive", "fits": true, "needs": { "tool": "pg_dump", "atLeast": "14" } },
             { "format": "sql", "fits": false, "needs": { "tool": "pg_dump", "atLeast": "14.19" } },
+        ]),
+        "{state}"
+    );
+}
+
+/// Each format's `fits` says what an export in that format would get: the plain format chooses
+/// its own set, which may be another, newer one than the archive's.
+#[test]
+fn each_format_fits_by_its_own_choice() {
+    require_testdb!();
+    let server = common::pg14();
+    let _one = serial();
+    let base = stub_dir("performat");
+    stub_set(&base.join("14"), "14.18", 0, "exit 1");
+    stub_set(&base.join("15"), "15.20", 0, "exit 1");
+    let (mut s, _home) = isolated(server, vec![base.join("14"), base.join("15")]);
+    let state = s.run_blocking("database.findTools", json!({}), T).unwrap();
+    assert_eq!(state["chosen"]["version"], json!("14.18"), "{state}");
+    assert_eq!(
+        state["formats"],
+        json!([
+            { "format": "archive", "fits": true, "needs": { "tool": "pg_dump", "atLeast": "14" } },
+            { "format": "sql", "fits": true, "needs": { "tool": "pg_dump", "atLeast": "14.19" } },
         ]),
         "{state}"
     );

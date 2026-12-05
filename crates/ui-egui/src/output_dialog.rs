@@ -4,7 +4,8 @@
 //! Wide. Its title (`The export failed`); its text, the notice's line; COMMAND, the tool's command
 //! line as the engine kept it (paths only, never a password) in one `data` line cut with `…`,
 //! whole on hover; OUTPUT, with the count of its lines at the label's right, in a log box that
-//! opens at the first line saying `error`; then COPY ALL, which copies the command and the
+//! opens at the first line saying `error`, its first line `… 12 lines left out …` when the engine
+//! kept only the tool's last lines (`dropped`); then COPY ALL, which copies the command and the
 //! output, and CLOSE (Escape).
 //!
 //! Automation ids: `dialog-text`, `dialog-command` (value: the whole command), `dialog-output`
@@ -33,6 +34,8 @@ pub(crate) struct Output {
     text: String,
     command: Option<String>,
     lines: Vec<String>,
+    /// `… 12 lines left out …`: the tool's first lines the engine did not keep.
+    cut: Option<String>,
 }
 
 /// What the dialog asked for this frame.
@@ -44,7 +47,7 @@ pub(crate) enum Act {
 }
 
 impl Output {
-    /// The dialog for `ui.showOutput`'s `{title?, text?, command?, output?}`: a command or an
+    /// The dialog for `ui.showOutput`'s `{title?, text?, command?, output?, dropped?}`: a command or an
     /// output is needed, else there is nothing to show.
     pub(crate) fn from(params: &Json) -> Result<Output, EngineError> {
         let text = |key: &str| params[key].as_str().map(str::to_owned);
@@ -58,12 +61,18 @@ impl Output {
             text: text("text").unwrap_or_default(),
             command,
             lines: output.map(|o| o.lines().map(str::to_owned).collect()).unwrap_or_default(),
+            cut: params["dropped"].as_u64().filter(|n| *n > 0).map(|n| format!("… {} left out …", count(usize::try_from(n).unwrap_or(usize::MAX)))),
         })
     }
 
-    /// The first line that says `error`, where the box opens.
+    /// The lines the box shows: the cut line first, when the output was cut, then the output.
+    fn shown(&self) -> impl Iterator<Item = &String> {
+        self.cut.iter().chain(&self.lines)
+    }
+
+    /// The first shown line that says `error`, where the box opens.
     fn first_error(&self) -> Option<usize> {
-        self.lines.iter().position(|l| l.to_lowercase().contains("error"))
+        self.shown().position(|l| l.to_lowercase().contains("error"))
     }
 
     /// What COPY ALL copies: the command, then the output.
@@ -73,7 +82,7 @@ impl Output {
             if !all.is_empty() {
                 all.push_str("\n\n");
             }
-            all.push_str(&self.lines.join("\n"));
+            all.push_str(&self.shown().map(String::as_str).collect::<Vec<_>>().join("\n"));
         }
         all
     }
@@ -87,7 +96,7 @@ fn count(n: usize) -> String {
 /// Draws the dialog for `out`.
 pub(crate) fn draw(ctx: &egui::Context, out: &Output, tags: &mut Tags) -> Act {
     let short = ctx.content_rect().height() < SHORT_WINDOW;
-    let lines: Vec<Line<'_>> = out.lines.iter().map(|l| Line::Text(l)).collect();
+    let lines: Vec<Line<'_>> = out.shown().map(|l| Line::Text(l)).collect();
     let text = Words::from(out.text.as_str());
     let id = egui::Id::new("dbee-dialog").with("output");
     let shown = dialog::Dialog::new(id, &out.title)
@@ -103,7 +112,7 @@ pub(crate) fn draw(ctx: &egui::Context, out: &Output, tags: &mut Tags) -> Act {
                 ui.add_space(DIALOG_BODY_GAP);
             }
             if !lines.is_empty() {
-                let said = count(lines.len());
+                let said = count(out.lines.len());
                 label(ui, "Output", |ui| {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let galley = ui.painter().layout_job(Text::Label.job(&said, t.text_muted));
@@ -155,5 +164,17 @@ mod tests {
         assert_eq!(count(1_204), "1,204 lines");
         assert!(Output::from(&json!({ "text": "t" })).is_err());
         assert!(Output::from(&json!({ "command": " " })).is_err(), "a blank command is none");
+    }
+
+    /// An output the engine cut says so on its first line, which COPY ALL copies too; the
+    /// count is the output's own lines.
+    #[test]
+    fn a_cut_output_says_how_many_lines_were_left_out() {
+        let out = Output::from(&json!({ "command": "pg_dump shop", "output": "a\npg_dump: error: b", "dropped": 12 })).unwrap();
+        assert_eq!(out.shown().next().map(String::as_str), Some("… 12 lines left out …"));
+        assert_eq!(out.first_error(), Some(2), "the cut line first");
+        assert_eq!(out.all(), "pg_dump shop\n\n… 12 lines left out …\na\npg_dump: error: b");
+        let whole = Output::from(&json!({ "output": "a", "dropped": 0 })).unwrap();
+        assert_eq!(whole.shown().count(), 1, "nothing left out: no cut line");
     }
 }

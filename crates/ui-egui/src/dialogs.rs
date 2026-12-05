@@ -369,6 +369,8 @@ pub(crate) enum Dialog {
     Export(Box<crate::export_dialog::ExportForm>),
     /// Export Database… (`database.export`'s `exportDatabase`: [`crate::database_dialogs`]).
     ExportDatabase(Box<crate::database_dialogs::DatabaseForm>),
+    /// Import Database… (`database.import`'s `importDatabase`: [`crate::database_import`]).
+    ImportDatabase(Box<crate::database_import::ImportForm>),
     /// A tool's command and output, from a failure's DETAILS ([`crate::output_dialog`]).
     Output(Box<crate::output_dialog::Output>),
     /// A dialog a command asked for (`UiRequest::Dialog`) that this window does not draw.
@@ -396,6 +398,7 @@ impl Dialog {
             Dialog::DeleteConnection { .. } => "deleteConnection",
             Dialog::Export(form) => form.name(),
             Dialog::ExportDatabase(_) => "exportDatabase",
+            Dialog::ImportDatabase(_) => "importDatabase",
             Dialog::Output(_) => "output",
             Dialog::Requested { name } => name,
         }
@@ -693,6 +696,10 @@ pub(crate) fn show(app: &mut DbeeApp, ctx: &egui::Context) {
         export_database(app, ctx);
         return;
     }
+    if matches!(app.view.dialog, Some(Dialog::ImportDatabase(_))) {
+        import_database(app, ctx);
+        return;
+    }
     if let Some(Dialog::Output(out)) = &app.view.dialog {
         use crate::output_dialog::Act as Asked;
         match crate::output_dialog::draw(ctx, out, &mut app.tags) {
@@ -865,6 +872,72 @@ fn export_database(app: &mut DbeeApp, ctx: &egui::Context) {
             }
         },
     }
+}
+
+/// Import Database… ([`crate::database_import`]): FILE is read by `database.inspectFile` each
+/// time it names another whole path ([`inspected`] takes the answer), then IMPORT or REPLACE
+/// starts the import; an error it answers at once about a path keeps the dialog.
+fn import_database(app: &mut DbeeApp, ctx: &egui::Context) {
+    use crate::database_dialogs::Act as Asked;
+    let Some(Dialog::ImportDatabase(form)) = app.view.dialog.as_mut() else { return };
+    if let Some(path) = form.next_read() {
+        let params = json!({ "connection": form.connection(), "path": path });
+        if let Some(Dialog::ImportDatabase(form)) = app.view.dialog.as_mut() {
+            form.reading(None);
+        }
+        match app.start_or_refused("database.inspectFile", params) {
+            Ok(job) => {
+                if let (Some(job), Some(Dialog::ImportDatabase(form))) = (job, app.view.dialog.as_mut()) {
+                    form.reading = Some(job);
+                }
+            }
+            Err(e) => {
+                if let Some(Dialog::ImportDatabase(form)) = app.view.dialog.as_mut() {
+                    form.inspected(&path.display().to_string(), &Err(e));
+                }
+            }
+        }
+    }
+    let asked = {
+        let DbeeApp { view, tags, .. } = app;
+        let Some(Dialog::ImportDatabase(form)) = view.dialog.as_mut() else { return };
+        crate::database_import::draw(ctx, form, &mut view.pick, tags)
+    };
+    match asked {
+        Asked::None => {}
+        Asked::Cancel => app.view.dialog = None,
+        Asked::LookAgain => {
+            // The file's tool is read with its facts: read the file again.
+            if let Some(Dialog::ImportDatabase(form)) = app.view.dialog.as_mut() {
+                form.read_again();
+            }
+        }
+        Asked::Copy(line) => {
+            app.copy_text(line);
+            app.notice_again(Kind::Success, "Copied");
+        }
+        Asked::Export(params) => match app.start_or_refused("database.import", params) {
+            Ok(_) => app.view.dialog = None,
+            Err(e) => {
+                let kept = match app.view.dialog.as_mut() {
+                    Some(Dialog::ImportDatabase(form)) => form.refused(&e),
+                    _ => false,
+                };
+                if !kept {
+                    app.view.dialog = None;
+                    app.notice(Kind::Error, crate::app::notice_text(&e));
+                }
+            }
+        },
+    }
+}
+
+/// `database.inspectFile`, run with `params`, answered `result`: the import dialog takes it when
+/// it still names that file. `true` when the answer was the dialog's.
+pub(crate) fn inspected(app: &mut DbeeApp, params: &Json, result: &Result<Json, EngineError>) -> bool {
+    let Some(Dialog::ImportDatabase(form)) = app.view.dialog.as_mut() else { return false };
+    form.inspected(params["path"].as_str().unwrap_or_default(), result);
+    true
 }
 
 /// Export database's job `job` ended with `result`: a `toolMissing` or `toolRefused` it ended
@@ -1077,7 +1150,7 @@ fn draw(ctx: &egui::Context, dialog: &mut Dialog, tags: &mut Tags) -> Act {
             }
         }
         // Drawn by `export` and `export_database` above.
-        Dialog::Export(_) | Dialog::ExportDatabase(_) | Dialog::Output(_) => Act::None,
+        Dialog::Export(_) | Dialog::ExportDatabase(_) | Dialog::ImportDatabase(_) | Dialog::Output(_) => Act::None,
         Dialog::Requested { name } => {
             let text = Words::from("A command asked for the “").name(*name).plain("” dialog, which this version of dbee does not have.");
             // Its one button, Close, is its cancel too: Escape presses it.

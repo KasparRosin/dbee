@@ -245,12 +245,18 @@ impl Tags {
         self.entries.iter().map(|e| e.id.as_str()).collect()
     }
 
-    /// `[{id, rect: [x, y, width, height], visible?, value?, masked?, set?, enabled?}]`, as
+    /// `[{id, rect: [x, y, width, height], visible?, value?, masked?, set?, enabled?, focused?}]`, as
     /// `ui.inspect` lists them: `visible: false` for a widget scrolled out of view, `value` for a
     /// widget that shows one, `masked: true` and `set` for a secret field, `enabled: false` for a
     /// disabled widget. The cells of [`CellBlock`]s not tagged one by one come last, at most
     /// [`MAX_LISTED_CELLS`] of them.
     pub fn to_json(&self) -> Json {
+        self.to_json_focused(None)
+    }
+
+    /// [`Tags::to_json`], with `focused: true` on the widget whose egui id is `focus` (the one
+    /// that has the keyboard).
+    pub fn to_json_focused(&self, focus: Option<egui::Id>) -> Json {
         let rect = |r: Rect| json!([r.min.x, r.min.y, r.width(), r.height()]);
         let mut out: Vec<Json> = self
             .entries
@@ -274,6 +280,9 @@ impl Tags {
                 }
                 if !e.enabled {
                     m.insert("enabled".into(), json!(false));
+                }
+                if focus.is_some() && e.focusable == focus {
+                    m.insert("focused".into(), json!(true));
                 }
                 Json::Object(m)
             })

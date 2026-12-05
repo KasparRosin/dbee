@@ -341,8 +341,8 @@ fn document(app: &DbeeApp) -> Json {
 
 /// `{screen, dialog, window: [width, height], frame, editor, theme: {choice, mode}, automation: [{id, rect, …}]}`;
 /// `frame` counts the frames drawn so far, `editor` is the open cell editor's `{row, column}` (also
-/// while it is not drawn) or null, `automation` is the last drawn frame's tags
-/// ([`crate::automation::Tags::to_json`]).
+/// while it is not drawn) or null, `automation` is the last drawn frame's tags, the one with the
+/// keyboard `focused: true` ([`crate::automation::Tags::to_json_focused`]).
 fn ui_inspect(app: &DbeeApp, ctx: &egui::Context) -> Json {
     let r = ctx.content_rect();
     json!({
@@ -353,7 +353,7 @@ fn ui_inspect(app: &DbeeApp, ctx: &egui::Context) -> Json {
         "editor": app.view.work.editor.as_ref().map(|e| e.tag_cell()),
         "theme": { "choice": app.theme_choice.as_str(), "mode": if app.mode() == egui::Theme::Dark { "dark" } else { "light" } },
         "openedUrl": app.opened_url(),
-        "automation": app.tags.to_json(),
+        "automation": app.tags.to_json_focused(ctx.memory(|m| m.focused())),
     })
 }
 

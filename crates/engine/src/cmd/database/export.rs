@@ -1,6 +1,7 @@
-//! `database.export` on Postgres: the server's own `pg_dump`, through the
+//! `database.export`: on Postgres the server's own `pg_dump`, through the
 //! connection's SSH tunnel by a loopback forward, writing to its standard output, which the job
-//! copies into a [`PartFile`].
+//! copies into a [`PartFile`]; on MySQL and MariaDB the family's dump tool through dbee's TLS
+//! bridge ([`super::my_export`]); on SQLite dbee's own dump ([`super::sqlite_export`]).
 //!
 //! The command checks what it can at once (the target of an isolated run, the destination); the
 //! job finds the tool, decides its TLS, writes the password file, opens the forward, starts the
@@ -19,7 +20,7 @@ use dbee_driver::transfer::{Progress, Step};
 use dbee_driver::{Connection, DbError, Limits, PartError, PartFile, Purpose, TlsState};
 use dbee_dump::command::ToolCommand;
 use dbee_dump::command::pg::{PgTarget, connect, forward_accepts};
-use dbee_dump::export::{Format, PgExport, What, application_name, pg_cancel_sql, pg_dump_args, pg_progress_table};
+use dbee_dump::export::{Format, MyExport, PgExport, What, application_name, pg_cancel_sql, pg_dump_args, pg_progress_table};
 use dbee_dump::run::{self, Ended};
 use dbee_dump::secrets::{RunDir, SecretError};
 use dbee_dump::tls::{TlsInput, ToolTls, Via, tls_plan};
@@ -28,7 +29,6 @@ use dbee_ssh::Tunnel;
 use serde_json::json;
 
 use super::{DatabaseError, Refusal, ToolFailed, tools};
-use crate::cmd::connection::db_error;
 use crate::jobs::Stop;
 use crate::transfers::side::{SideError, open_side_connection};
 use crate::transfers::{Transfer, TransferFrom, TransferKind, Words, cancelled, file_failed};
@@ -47,14 +47,21 @@ pub(super) struct Plan {
     pub tunnel: Option<Arc<Tunnel>>,
     pub server: Version,
     pub browse_tls: bool,
-    /// The tool search, as `database.findTools` makes it.
-    pub ask: super::tools::Ask,
-    pub export: PgExport,
+    /// The tool search, as `database.findTools` makes it; `None` for SQLite, which needs no tool.
+    pub ask: Option<super::tools::Ask>,
+    pub export: Export,
     pub path: PathBuf,
     pub force: bool,
     pub allowed_dirs: Option<Vec<PathBuf>>,
     /// The tables whose rows will be read, when known (progress's `itemsTotal`).
     pub items: Option<u64>,
+}
+
+/// What an export writes, per engine.
+pub(super) enum Export {
+    Pg(PgExport),
+    My(MyExport),
+    Sqlite,
 }
 
 /// The server's version from Postgres's `server_version_num` (`180001` is 18.1, `90624` 9.6.24).
@@ -73,7 +80,7 @@ pub(super) fn has_tls(tls: Option<TlsState>) -> bool {
 
 /// A finished job's outcome, with what `lastTransfer` adds for a tool's failure: its command line
 /// (paths only), its output, and how many of its first output lines were left out of that.
-struct Failed(Box<(EngineError, Option<(String, String, u64)>)>);
+pub(super) struct Failed(pub(super) Box<(EngineError, Option<(String, String, u64)>)>);
 
 impl From<EngineError> for Failed {
     fn from(error: EngineError) -> Self {
@@ -84,9 +91,14 @@ impl From<EngineError> for Failed {
 /// Starts the export job; the command answers `Started` at once.
 pub(super) fn start(s: &mut Session, plan: Plan) -> Result<Outcome, EngineError> {
     let stop = Arc::new(Stop::default());
-    // The control connection a cancel ends the backend from: opened only then, so with a stop of
-    // its own.
-    let control = open_side_connection(s, plan.connection, Purpose::Browse, Arc::new(Stop::default()))?;
+    let control = match plan.export {
+        // The control connection a cancel ends the backend from: opened only then, so with a stop
+        // of its own.
+        Export::Pg(_) => Some(open_side_connection(s, plan.connection, Purpose::Browse, Arc::new(Stop::default()))?),
+        // The connection the dump reads through.
+        Export::Sqlite => Some(open_side_connection(s, plan.connection, Purpose::Transfer, Arc::clone(&stop))?),
+        Export::My(_) => None,
+    };
     let progress = Arc::new(Progress::new(None, None, plan.items));
     let (job_tx, job_rx) = tokio::sync::oneshot::channel::<u64>();
     let connection = plan.connection;
@@ -120,7 +132,7 @@ fn finish(s: &mut Session, r: Result<Json, Failed>, started: Instant) -> Result<
         if let Some(m) = v.as_object_mut() {
             m.insert("job".into(), json!(job));
             m.insert("ms".into(), json!(ms));
-            m.insert("warnings".into(), json!([]));
+            m.entry("warnings").or_insert_with(|| json!([]));
         }
         v
     });
@@ -141,18 +153,22 @@ fn finish(s: &mut Session, r: Result<Json, Failed>, started: Instant) -> Result<
 }
 
 /// Runs `f` on a blocking thread.
-async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Result<T, EngineError> {
+pub(super) async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Result<T, EngineError> {
     tokio::task::spawn_blocking(f).await.map_err(|e| EngineError::Internal { id: "database.export".into(), msg: e.to_string() })
 }
 
 async fn export(
     plan: Plan,
     job: u64,
-    stop: &Stop,
-    progress: &Progress,
-    control: impl Future<Output = Result<Arc<dyn Connection>, SideError>> + Send,
+    stop: &Arc<Stop>,
+    progress: &Arc<Progress>,
+    control: Option<impl Future<Output = Result<Arc<dyn Connection>, SideError>> + Send>,
 ) -> Result<Json, Failed> {
-    let ask = plan.ask.clone();
+    if let Export::Sqlite = plan.export {
+        let control = control.ok_or_else(|| Failed::from(internal("no connection to read the database through")))?;
+        return super::sqlite_export::run(plan, stop, progress, control).await;
+    }
+    let ask = plan.ask.clone().ok_or_else(|| Failed::from(internal("no tool search for this connection")))?;
     // An isolated run reads and writes only inside its own folders: the first allowed one (its
     // home) holds the run folder; any other run uses the system's temp folder.
     let run_base = plan.allowed_dirs.as_ref().and_then(|d| d.first().cloned()).unwrap_or_else(std::env::temp_dir);
@@ -183,6 +199,15 @@ async fn export(
         }
         .into());
     };
+    let export = match &plan.export {
+        Export::Pg(e) => e.clone(),
+        Export::My(e) => {
+            let e = e.clone();
+            return super::my_export::run(plan, e, tool, run, stop, progress).await;
+        }
+        Export::Sqlite => return Err(internal("SQLite needs no tool").into()),
+    };
+    let control = control.ok_or_else(|| Failed::from(internal("no control connection for the cancel")))?;
     let tool_version = tool.reported.as_ref().map(|r| r.version).unwrap_or(plan.server);
     let via = if plan.tunnel.is_some() { Via::Ssh } else { Via::Direct };
     let input = TlsInput {
@@ -205,10 +230,12 @@ async fn export(
     // Through SSH: a loopback forward to the configured host as the SSH server resolves it, for
     // the tool's connections only.
     let forward = match &plan.tunnel {
-        Some(tunnel) => Some(tunnel.forward(&plan.config.host, plan.config.port, forward_accepts(&libpq)).await.map_err(|e| {
-            let e = DbError::Other(format!("The SSH tunnel could not forward to {}:{}: {e}", plan.config.host, plan.config.port));
-            Failed::from(db_error(&e))
-        })?),
+        Some(tunnel) => Some(
+            tunnel
+                .forward(&plan.config.host, plan.config.port, forward_accepts(&libpq))
+                .await
+                .map_err(|e| Failed::from(forward_refused(&plan.config.host, plan.config.port, &e.to_string())))?,
+        ),
         None => None,
     };
     let name = application_name(job);
@@ -220,8 +247,8 @@ async fn export(
         database: &plan.database,
         application_name: &name,
     };
-    let mut cmd = ToolCommand::new(tool.path_of("pg_dump"), &run);
-    let built = pg_dump_args(&mut cmd, &plan.export).and_then(|()| connect(&mut cmd, &run, &target, &plan.password, &libpq));
+    let mut cmd = ToolCommand::new(tool.program(), &run);
+    let built = pg_dump_args(&mut cmd, &export).and_then(|()| connect(&mut cmd, &run, &target, &plan.password, &libpq));
     if let Err(e) = built {
         return Err(match e {
             dbee_dump::command::CommandError::Secret(SecretError::Unfit | SecretError::TooLong) => password_unfit().into(),
@@ -231,7 +258,12 @@ async fn export(
     let shown = cmd.shown();
     let (path, force, allowed) = (plan.path.clone(), plan.force, plan.allowed_dirs.clone());
     let part = blocking(move || PartFile::create(&path, force, allowed.as_deref())).await?.map_err(|e| part_failed(&plan.path, e))?;
-    let r = run_tool(cmd, part, stop, progress, control, &name, &plan.database, forward.as_ref()).await;
+    let r = run_tool(cmd, part, stop, progress, Some((control, name.as_str(), plan.database.as_str())), pg_progress_table, |pid| {
+        if let Some(forward) = &forward {
+            forward.admit_only(pid);
+        }
+    })
+    .await;
     // Why the SSH server did not carry a connection, if it did not: the tool says only that its
     // connection closed.
     let refused = forward.as_ref().and_then(dbee_ssh::Forward::error);
@@ -249,16 +281,13 @@ async fn export(
         Err(os) => return Err(file_failed(&plan.path, os).into()),
         Ok(_) if !ended.success() => {
             return Err(match refused {
-                Some(e) => {
-                    let e = DbError::Other(format!("The SSH server did not carry the connection to {}:{}: {e}", plan.config.host, plan.config.port));
-                    Failed::from(db_error(&e))
-                }
+                Some(e) => Failed::from(forward_refused(&plan.config.host, plan.config.port, &e.to_string())),
                 None => tool_failed(&ended, shown),
             });
         }
-        Ok((bytes, head)) => match not_an_export(bytes, &head, plan.export.format) {
+        Ok(c) => match not_an_export(c.bytes, &c.head, export.format) {
             Some(why) => return Err(wrote_no_export(&ended, shown, why)),
-            None => bytes,
+            None => c.bytes,
         },
     };
     // A finished export read every table counted: the dialog's, the progress's and the result's
@@ -270,31 +299,41 @@ async fn export(
     Ok(json!({ "path": dest, "tables": tables, "bytes": bytes, "tool": chosen }))
 }
 
-/// Starts the tool (the only process `forward` then serves), copies its output into `part`, and
-/// waits for it; on a stop, ends its backend and then the tool. Gives how it ended, the part file,
-/// and the bytes copied or why the copy failed.
-#[allow(clippy::too_many_arguments, reason = "the job's parts, each used once; a struct would only name them again")]
-async fn run_tool(
+/// What the copy of a tool's output gave: its bytes, and its first and last bytes to check it.
+pub(super) struct Copied {
+    pub bytes: u64,
+    pub head: Vec<u8>,
+    pub tail: Vec<u8>,
+}
+
+/// A tool's run as the job gets it: how it ended, the part file, the copy or why it failed, and
+/// the tables its progress lines named.
+type ToolRun = (Ended, PartFile, Result<Copied, String>, u64);
+
+/// Starts the tool, tells `admit` its process id (the one process the forward or bridge then
+/// serves), copies its output into `part` (or, for a tool that writes the part file itself, reads
+/// its size and end), counts the tables `progress_table` finds in its lines, and waits for it. On
+/// a stop, ends its backend from `cancel`'s control connection (Postgres: the connection, the
+/// tool's `application_name` and its database), then the tool.
+pub(super) async fn run_tool<'a>(
     cmd: ToolCommand,
     mut part: PartFile,
     stop: &Stop,
     progress: &Progress,
-    control: impl Future<Output = Result<Arc<dyn Connection>, SideError>> + Send,
-    name: &str,
-    database: &str,
-    forward: Option<&dbee_ssh::Forward>,
-) -> Result<(Ended, PartFile, Result<(u64, Vec<u8>), String>, u64), Failed> {
+    mut cancel: Option<(impl Future<Output = Result<Arc<dyn Connection>, SideError>> + Send, &'a str, &'a str)>,
+    progress_table: fn(&str) -> Option<&str>,
+    admit: impl FnOnce(u32),
+) -> Result<ToolRun, Failed> {
     // The progress lines come on the runner's reading thread; the job counts them.
     let (lines_tx, mut lines_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
     let on_line: run::OnLine = Box::new(move |line: &str| {
-        if let Some(table) = pg_progress_table(line) {
+        if let Some(table) = progress_table(line) {
             let _ = lines_tx.send(table.to_owned());
         }
     });
+    let writes_itself = !cmd.stdout;
     let mut running = run::start(cmd, run::Limits::default(), Some(on_line)).map_err(|e| Failed::from(crate::cmd::bad(e.to_string())))?;
-    if let Some(forward) = forward {
-        forward.admit_only(running.pid());
-    }
+    admit(running.pid());
     let stdout = running.take_stdout();
     let canceller = running.canceller();
     let bytes_seen = Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -302,13 +341,14 @@ async fn run_tool(
     let copy = tokio::task::spawn_blocking(move || {
         let r = match stdout {
             Some(mut out) => copy_into(&mut out, &mut part, &seen),
+            None if writes_itself => Ok(Copied { bytes: 0, head: Vec::new(), tail: Vec::new() }),
             None => Err("the tool's output could not be read".to_owned()),
         };
         (part, r)
     });
     let wait = tokio::task::spawn_blocking(move || running.wait());
     let mut wait = std::pin::pin!(wait);
-    let mut control = Some(control);
+    let mut stopping = false;
     let mut tables = 0u64;
     let ended = loop {
         tokio::select! {
@@ -316,9 +356,10 @@ async fn run_tool(
             Some(table) = lines_rx.recv() => {
                 count_table(progress, table, &mut tables);
             }
-            () = stop.stopped(), if control.is_some() => {
+            () = stop.stopped(), if !stopping => {
+                stopping = true;
                 progress.set_step(Some(Step::Cleaning));
-                if let Some(control) = control.take() {
+                if let Some((control, name, database)) = cancel.take() {
                     cancel_backend(control, name, database).await;
                 }
                 canceller.cancel();
@@ -331,11 +372,45 @@ async fn run_tool(
     while let Ok(table) = lines_rx.try_recv() {
         count_table(progress, table, &mut tables);
     }
-    let ended = ended.map_err(|e| Failed::from(EngineError::Internal { id: "database.export".into(), msg: e.to_string() }))?;
+    let ended = ended.map_err(|e| Failed::from(internal(e.to_string())))?;
     let ended = ended.map_err(|e| Failed::from(crate::cmd::bad(e.to_string())))?;
-    let (part, copied) = copy.await.map_err(|e| Failed::from(EngineError::Internal { id: "database.export".into(), msg: e.to_string() }))?;
-    progress.bytes.store(bytes_seen.load(Ordering::Relaxed), Ordering::Relaxed);
+    let (part, copied) = copy.await.map_err(|e| Failed::from(internal(e.to_string())))?;
+    let copied = match copied {
+        Ok(_) if writes_itself => {
+            let path = part.part_path().to_path_buf();
+            blocking(move || written_file(&path)).await?
+        }
+        other => other,
+    };
+    if let Ok(c) = &copied {
+        progress.bytes.store(c.bytes, Ordering::Relaxed);
+    }
     Ok((ended, part, copied, tables))
+}
+
+/// The size, start and end of a file a tool wrote itself.
+fn written_file(path: &std::path::Path) -> Result<Copied, String> {
+    use std::io::{Seek, SeekFrom};
+    let mut f = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let bytes = f.metadata().map_err(|e| e.to_string())?.len();
+    let mut head = Vec::new();
+    (&mut f).take(HEAD as u64).read_to_end(&mut head).map_err(|e| e.to_string())?;
+    let from = bytes.saturating_sub(TAIL as u64);
+    f.seek(SeekFrom::Start(from)).map_err(|e| e.to_string())?;
+    let mut tail = Vec::new();
+    f.take(TAIL as u64).read_to_end(&mut tail).map_err(|e| e.to_string())?;
+    Ok(Copied { bytes, head, tail })
+}
+
+/// An internal error of the export's job.
+fn internal(msg: impl Into<String>) -> EngineError {
+    EngineError::Internal { id: "database.export".into(), msg: msg.into() }
+}
+
+/// `forwardRefused`: the SSH server did not carry the tool's connection to `host:port`.
+pub(super) fn forward_refused(host: &str, port: u16, why: &str) -> EngineError {
+    let message = format!("The SSH server did not carry the connection to {host}:{port}: {why}");
+    DatabaseError::ForwardRefused { host: host.to_owned(), port, message: why.to_owned() }.into_error(message)
 }
 
 /// One more table read: the count, and the progress's object and items, which never pass the
@@ -347,12 +422,13 @@ fn count_table(progress: &Progress, table: String, tables: &mut u64) {
     progress.set_object(Some(table));
 }
 
-/// Copies the tool's output into the part file, counting bytes; gives them and the output's first
-/// [`HEAD`] bytes.
-fn copy_into(out: &mut impl Read, part: &mut PartFile, seen: &std::sync::atomic::AtomicU64) -> Result<(u64, Vec<u8>), String> {
+/// Copies the tool's output into the part file, counting bytes; gives them with the output's
+/// first [`HEAD`] and last [`TAIL`] bytes.
+fn copy_into(out: &mut impl Read, part: &mut PartFile, seen: &std::sync::atomic::AtomicU64) -> Result<Copied, String> {
     let mut chunk = vec![0u8; 64 * 1024];
     let mut total = 0u64;
     let mut head = Vec::with_capacity(HEAD);
+    let mut tail: Vec<u8> = Vec::with_capacity(TAIL.saturating_mul(2));
     loop {
         let n = match out.read(&mut chunk) {
             Ok(0) => break,
@@ -363,17 +439,23 @@ fn copy_into(out: &mut impl Read, part: &mut PartFile, seen: &std::sync::atomic:
         let read = chunk.get(..n).unwrap_or_default();
         let want = HEAD.saturating_sub(head.len());
         head.extend_from_slice(read.get(..want.min(read.len())).unwrap_or_default());
+        tail.extend_from_slice(read.get(read.len().saturating_sub(TAIL)..).unwrap_or_default());
+        if tail.len() > TAIL {
+            tail.drain(..tail.len().saturating_sub(TAIL));
+        }
         part.write_all(read).map_err(|e| e.to_string())?;
         total = total.saturating_add(n as u64);
         seen.store(total, Ordering::Relaxed);
     }
-    Ok((total, head))
+    Ok(Copied { bytes: total, head, tail })
 }
 
 /// The bytes a custom-format archive starts with.
 const ARCHIVE_MAGIC: &[u8] = b"PGDMP";
 /// How much of the output's start is kept to check it.
 const HEAD: usize = ARCHIVE_MAGIC.len();
+/// How much of the output's end is kept to check it: a MySQL-family dump's trailer line.
+const TAIL: usize = 256;
 
 /// Why output of a tool that ended without an error is no export: nothing written, or an archive
 /// that does not start as one. `None`: it may be one.
@@ -386,7 +468,7 @@ fn not_an_export(bytes: u64, head: &[u8], format: Format) -> Option<&'static str
 }
 
 /// `toolFailed` for a tool that ended without an error but made no export (`why`).
-fn wrote_no_export(ended: &Ended, command: String, why: &str) -> Failed {
+pub(super) fn wrote_no_export(ended: &Ended, command: String, why: &str) -> Failed {
     let data =
         ToolFailed { tool: ended.tool.clone(), exit: ended.exit.code(), first_line: why.to_owned(), known: None, object: None, versions: None };
     Failed(Box::new((DatabaseError::ToolFailed(data).into_error(why.to_owned()), Some((command, ended.lines.join("\n"), ended.dropped)))))
@@ -412,7 +494,7 @@ async fn cancel_backend(control: impl Future<Output = Result<Arc<dyn Connection>
 }
 
 /// `toolFailed` from how the tool ended, with its command line and output for `lastTransfer`.
-fn tool_failed(ended: &Ended, command: String) -> Failed {
+pub(super) fn tool_failed(ended: &Ended, command: String) -> Failed {
     let classified = ended.known();
     let known = classified.as_ref().map(|c| c.cause);
     let first_line = ended.first_line();
@@ -452,6 +534,19 @@ pub(super) fn part_failed(path: &std::path::Path, e: PartError) -> EngineError {
         PartError::NotAllowed(m) => EngineError::Db { code: "config", message: m, data: json!({ "path": path }) },
         PartError::NotAFile(p) => file_failed(&p, "not a file"),
         PartError::Io { path, os } => file_failed(&path, os),
+    }
+}
+
+/// `{what, tables}` as a MySQL or MariaDB export's choices: the tables of the database exported
+/// (their schema is that database).
+pub(super) fn my_export(what: Option<&str>, tables: Option<Vec<dbee_core::TableRef>>) -> MyExport {
+    MyExport {
+        what: match what {
+            Some("structure") => What::Structure,
+            Some("data") => What::Data,
+            _ => What::Both,
+        },
+        tables: tables.unwrap_or_default().into_iter().map(|t| t.name).collect(),
     }
 }
 
