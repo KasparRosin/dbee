@@ -268,6 +268,43 @@ mod tests {
         }
     }
 
+    /// Raised from `prefer` to `require`, a side connection that fails for another reason than
+    /// TLS keeps the driver's words: a refused port, a wrong password.
+    #[test]
+    fn a_raised_side_connection_keeps_other_failures_as_they_are() {
+        let db = dbee_testkit::require_testdb!();
+        for (server, user, mysql) in [("mysql80", "root", true), ("pg14", "postgres", false)] {
+            let srv = db.server(server).unwrap();
+            let config = ConnectionConfig {
+                kind: if mysql { dbee_config::DbKind::MySql } else { dbee_config::DbKind::Postgres },
+                host: "127.0.0.1".into(),
+                port: srv.port,
+                user: user.into(),
+                database: if mysql { String::new() } else { "dbee".into() },
+                ssl_mode: SslMode::Prefer,
+                ..ConnectionConfig::default()
+            };
+            let opened = || {
+                let mut s = Session::new(SessionOptions { drivers: dbee_drivers::all(), ..SessionOptions::default() }).unwrap();
+                s.run_blocking("connection.open", json!({ "config": config.clone(), "password": db.password }), T).unwrap();
+                let c = s.state.connection_mut(Which::Active).unwrap();
+                c.info.tls = Some(TlsState::Unchecked);
+                s
+            };
+            // A port nothing listens on.
+            let mut s = opened();
+            let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+            s.state.connection_mut(Which::Active).unwrap().config.port = free;
+            let got = side_select(&mut s, Purpose::Query, Arc::default());
+            assert!(matches!(got, Err(SideError::Failed(_))), "{server}: a refused port: {got:?}");
+            // A wrong password.
+            let mut s = opened();
+            s.state.connection_mut(Which::Active).unwrap().credentials.password = Some("not the password".into());
+            let got = side_select(&mut s, Purpose::Query, Arc::default());
+            assert!(matches!(got, Err(SideError::Failed(_))), "{server}: a wrong password: {got:?}");
+        }
+    }
+
     /// `pgnew` is a name only the sshd's network knows: a side connection reaches it through the
     /// connection's own tunnel, and a closed tunnel is `connectionLost` before any connect.
     #[test]
