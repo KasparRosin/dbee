@@ -629,3 +629,111 @@ fn fake_inspect_file_names_a_tool_only_for_an_archive() {
     let job = started(s.execute("database.import", json!({ "path": std::env::temp_dir().join("shop.sql"), "into": "new" })));
     assert_eq!(s.wait(job, T).unwrap()["tool"], Json::Null);
 }
+
+/// Armed fakes never run in place of a real refusal: each kind still answers as itself, nothing is
+/// written and nothing is left running. (A fake runs only where the real `run` answers "comes later
+/// in M4"; M4.2 left this unheld.)
+#[cfg(feature = "fakes")]
+#[test]
+fn armed_fake_keeps_the_real_refusals() {
+    use dbee_engine::transfers::EXPORT_RUNNING;
+    /// The files in `dir`, sorted.
+    fn files(dir: &std::path::Path) -> Vec<String> {
+        let mut f: Vec<String> = std::fs::read_dir(dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        f.sort_unstable();
+        f
+    }
+    fn refused(s: &mut TestSession, id: &str, params: Json, code: &str, why: Option<&str>) {
+        let before = files(&s.home.home);
+        let e = s.execute(id, params.clone()).unwrap_err();
+        assert_eq!(e.code(), code, "{id} {params}: {e}");
+        if let Some(why) = why {
+            assert_eq!(e, EngineError::Disabled { id: id.into(), why: why.into() }, "{id} {params}");
+        }
+        s.pump();
+        assert_eq!(files(&s.home.home), before, "{id} {params}: nothing written");
+    }
+    let t = common::engine_targets().into_iter().find(dbee_testkit::TestTarget::is_file).unwrap();
+
+    // Bad params, including those the fakes do not check again themselves.
+    let mut s = sqlite(json!({ "ms": 50 }));
+    let (schema, table) = a_table(&s);
+    let home = s.home.home.clone();
+    let out = |name: &str| home.join(name);
+    let table_export = |extra: Json| {
+        let mut p = json!({ "schema": schema, "table": table, "path": out("t.csv") });
+        p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        p
+    };
+    for (id, params) in [
+        ("table.export", table_export(json!({ "path": "relative.csv" }))),
+        ("table.export", table_export(json!({ "format": "xlsx" }))),
+        ("table.export", table_export(json!({ "delimiter": "||" }))),
+        ("schema.exportTables", json!({ "schema": schema, "tables": [table], "folder": home, "format": "xlsx" })),
+        ("table.import", json!({ "schema": schema, "table": table, "path": out("in.csv"), "delimiter": "||" })),
+        ("database.export", json!({ "path": out("d.sql"), "what": "everything" })),
+        ("database.import", json!({ "path": out("d.sql") })),
+        ("database.import", json!({ "path": out("d.sql"), "into": "elsewhere" })),
+        ("database.undoInterrupted", json!({})),
+    ] {
+        refused(&mut s, id, params, "badParams", None);
+    }
+    // Not enabled where the real command is not: `table.export` without a table tab or a table.
+    refused(&mut s, "table.export", json!({ "path": out("t.csv") }), "disabled", Some(dbee_engine::cmd::table::NO_TABLE_TAB));
+
+    // A transfer running on the connection: the other transfer commands stay off.
+    arm(&mut s, json!({ "ms": 20_000 }));
+    let job = started(s.execute("table.export", table_export(json!({}))));
+    let file = out("in.csv");
+    for (id, params) in [
+        ("table.export", table_export(json!({ "path": out("u.csv") }))),
+        ("table.import", json!({ "schema": schema, "table": table, "path": file, "sameKey": "stop" })),
+        ("database.export", json!({ "path": out("d.sql") })),
+        ("database.import", json!({ "path": file, "into": "new" })),
+    ] {
+        refused(&mut s, id, params, "disabled", Some(EXPORT_RUNNING));
+    }
+    run(&mut s, "export.cancel", json!({ "job": job.0 }));
+    assert_eq!(s.wait(job, T).unwrap_err().code(), "cancelled");
+
+    // A read-only connection: the imports stay off.
+    let mut s = common::session();
+    let config = dbee_config::ConnectionConfig { read_only: true, ..common::config_for(&t) };
+    let id = common::save(&mut s, config, None);
+    common::open(&mut s, json!({ "id": id }));
+    arm(&mut s, json!({ "ms": 50 }));
+    let (schema, table) = a_table(&s);
+    let file = s.home.home.join("in.csv");
+    let read_only = dbee_engine::cmd::READ_ONLY;
+    for (id, params) in [
+        ("table.import", json!({ "schema": schema, "table": table, "path": file, "sameKey": "stop" })),
+        ("schema.importNewTable", json!({ "schema": schema, "table": "fresh", "path": file })),
+        ("database.import", json!({ "path": file, "into": "replace" })),
+        ("database.undoInterrupted", json!({ "journal": "x" })),
+    ] {
+        refused(&mut s, id, params, "disabled", Some(read_only));
+    }
+
+    // An isolated run: a path outside its folders is `config`, and no file appears there.
+    let seed = t.file().unwrap().parent().unwrap().to_path_buf();
+    let mut s = common::session_adjusted(|o| o.allowed_dirs = Some(vec![seed.clone()]));
+    let id = common::save(&mut s, common::config_for(&t), None);
+    common::open(&mut s, json!({ "id": id }));
+    arm(&mut s, json!({ "ms": 50 }));
+    let (schema, table) = a_table(&s);
+    let outside = s.home.home.clone();
+    assert!(!outside.starts_with(&seed), "the home lies outside the run's folders");
+    for (id, params) in [
+        ("table.export", json!({ "schema": schema, "table": table, "path": outside.join("t.csv") })),
+        ("schema.exportTables", json!({ "schema": schema, "tables": [table], "folder": outside })),
+        ("import.preview", json!({ "tab": 1, "path": outside.join("in.csv") })),
+        ("table.import", json!({ "schema": schema, "table": table, "path": outside.join("in.csv"), "sameKey": "stop" })),
+        ("database.export", json!({ "path": outside.join("d.sql") })),
+        ("database.import", json!({ "path": outside.join("d.sql"), "into": "new" })),
+        ("database.import", json!({ "path": seed.join("dbee-fuzz-none.sql"), "into": "new", "file": outside.join("new.db") })),
+        ("database.inspectFile", json!({ "path": outside.join("d.sql") })),
+    ] {
+        refused(&mut s, id, params, "config", None);
+    }
+    assert_eq!(s.inspect()["transfers"], json!([]));
+}

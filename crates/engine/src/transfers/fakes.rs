@@ -493,7 +493,8 @@ fn family_of(kind: DbKind) -> Option<ToolFamily> {
 /// What a failure names: the command, the file, the connection's kind and database, a table.
 struct Ctx {
     id: &'static str,
-    path: PathBuf,
+    /// The command's file or folder, as the real checks took it; `None` for a command without one.
+    path: Option<PathBuf>,
     kind: DbKind,
     version: String,
     database: String,
@@ -503,7 +504,12 @@ struct Ctx {
 impl Ctx {
     fn of(s: &Session, id: &'static str, params: &Json) -> Result<Ctx, EngineError> {
         let c = s.state.connection(Which::Active);
-        let path = ["path", "folder"].iter().find_map(|k| p::opt_path(params, k).ok().flatten()).unwrap_or_else(|| PathBuf::from("/tmp/in.csv"));
+        // Checked as the real command checks it (an isolated run's folders included): a fake never
+        // makes up a path the real checks did not give.
+        let path = match cmd::transfer_path(s, params, "path")? {
+            Some(path) => Some(path),
+            None => cmd::transfer_path(s, params, "folder")?,
+        };
         Ok(Ctx {
             id,
             path,
@@ -744,7 +750,8 @@ fn facts_case(st: &Settings, path: &Path) -> String {
 fn failure(fail: &Fail, ctx: &Ctx) -> (EngineError, Option<(String, String)>) {
     let family = family_of(ctx.kind).unwrap_or(ToolFamily::Postgres);
     let tools = |case: &str| tool_state(case, family, if ctx.version.is_empty() { "18.1" } else { &ctx.version }, dump_tool(family));
-    let path = ctx.path.clone();
+    // A command without a file names none (an empty path).
+    let path = ctx.path.clone().unwrap_or_default();
     let transfer = |e: TransferError, message: String| (e.into_error(message), None);
     let database = |e: DatabaseError, message: String| (e.into_error(message), None);
     match fail.code {
@@ -870,7 +877,7 @@ fn failure(fail: &Fail, ctx: &Ctx) -> (EngineError, Option<(String, String)>) {
             let message = first_line.clone();
             (
                 DatabaseError::ToolFailed(ToolFailed { tool: tool.into(), exit: Some(1), first_line, known, object, versions }).into_error(message),
-                Some((format!("{tool} --verbose --exit-on-error --dbname {} {}", ctx.database, ctx.path.display()), output)),
+                Some((format!("{tool} --verbose --exit-on-error --dbname {} {}", ctx.database, path.display()), output)),
             )
         }
         "dumpMismatch" => {
