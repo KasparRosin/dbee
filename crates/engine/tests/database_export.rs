@@ -398,6 +398,9 @@ fn an_empty_or_cut_dump_fails_and_error_text_alone_does_not() {
         if fails {
             let e = r.unwrap_err();
             assert_eq!((e.code(), &e.data()["exit"]), ("toolFailed", &json!(0)), "{name}: {e} {}", e.data());
+            // Each check says its own words: an empty file is not taken for a cut one.
+            let said = if name == "empty" { "wrote nothing" } else { "does not end as a complete dump does" };
+            assert!(e.data()["firstLine"].as_str().is_some_and(|l| l.contains(said)), "{name}: {}", e.data());
             assert!(!path.exists(), "{name}");
         } else {
             r.unwrap_or_else(|e| panic!("{name}: {e} {}", e.data()));
