@@ -965,7 +965,7 @@ async fn bridge_refuses_real_tools_on_the_wrong_side() {
 /// no drop allowed. Run once per checkpoint:
 /// `cargo test --workspace --test bridge bridge_soak -- --ignored --nocapture`.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "soak: about ten minutes; run once per checkpoint"]
+#[ignore = "soak: 1,000 dumps, about a minute; run once per checkpoint"]
 async fn bridge_soak_100_connections_per_client_and_mode() {
     let db = require_testdb!();
     let _turn = SERVERS.lock().await;
