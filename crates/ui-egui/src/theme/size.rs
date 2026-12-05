@@ -32,6 +32,10 @@ pub const DIALOG_HEAD_GAP: f32 = 6.0;
 pub const DIALOG_BODY_GAP: f32 = 12.0;
 pub const DIALOG_BUTTON_MIN_W: f32 = 80.0;
 pub const DIALOG_BUTTON_GAP: f32 = 8.0;
+/// A wide dialog (a tool's output) is this wide, or the window less `DIALOG_MARGIN` either side;
+/// a dialog ends at least `DIALOG_MARGIN` above the window's bottom, its body scrolling past that.
+pub const DIALOG_WIDE_W: f32 = 640.0;
+pub const DIALOG_MARGIN: f32 = 16.0;
 /// An icon button (`button/icon`): a square of this side.
 pub const ICON_BUTTON: f32 = 28.0;
 /// A bar button (`button/bar`): this tall, the icon kind as wide; the label kind has 12 between

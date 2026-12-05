@@ -202,7 +202,7 @@ pub fn show(ui: &mut Ui) {
 
 /// The scenes `examples/components.rs --scene <name>` draws over the whole window, to look at a
 /// piece as the window shows it at a given size.
-pub const SCENES: &[&str] = &["notice", "notices", "footers", "check-lists"];
+pub const SCENES: &[&str] = &["notice", "notices", "footers", "check-lists", "dialog-tall", "dialog-tall-bottom", "dialog-wide"];
 
 /// Draws scene `name` ([`SCENES`]) over all of `ui`: the window's ground, the status bar along its
 /// bottom, and the piece.
@@ -238,8 +238,54 @@ pub fn scene(ui: &mut Ui, name: &str) {
                 check_lists(ui);
             });
         }
+        "dialog-tall" | "dialog-tall-bottom" => {
+            tall_dialog(ui.ctx(), name == "dialog-tall-bottom");
+        }
+        "dialog-wide" => {
+            wide_dialog().show(ui.ctx());
+        }
         _ => {}
     }
+}
+
+/// An export of several tables: its format, a header checkbox, the tables and the folder; at
+/// 640 by 420 its body scrolls (scrolled to its end when `end`).
+fn tall_dialog(ctx: &egui::Context, end: bool) {
+    use super::check_list::{CheckList, Item};
+    let items: Vec<Item<'_>> = CHECK_NAMES.iter().map(|name| Item { schema: None, name }).collect();
+    let mut ticked = vec![true; CHECK_NAMES.len()];
+    let (mut format, mut header, mut folder) = (0, true, "~/Downloads/public-2026-12-05-1432".to_owned());
+    let formats = [(0, "CSV"), (1, "JSON"), (2, "SQL")];
+    let small = ctx.content_rect().height() < 480.0;
+    Dialog::new(egui::Id::new("showcase-tall-dialog"), "Export tables")
+        .text(Words::from("One file per table from ").name("public").plain(", into a folder."))
+        .body(|ui, _| {
+            super::input::label(ui, "Format", |_| {});
+            ui.add(Segmented::caps(&mut format, &formats));
+            ui.add(Checkbox::new(&mut header, "Header row"));
+            let rows = if small { crate::theme::size::CHECK_LIST_SHORT_ROWS } else { crate::theme::size::CHECK_LIST_ROWS };
+            CheckList::new("showcase-tall", "Tables", &items, &mut ticked).rows(rows).show(ui);
+            Field::new("Folder", Input::data(&mut folder)).show(ui);
+            if end {
+                ui.scroll_to_cursor_animation(Some(Align::BOTTOM), egui::style::ScrollAnimation::none());
+            }
+        })
+        .buttons([Button::primary("Export", "dialog-ok"), Button::outline("Cancel", "dialog-cancel")])
+        .show(ctx);
+}
+
+/// A wide dialog: a tool's failure, its command and output to read.
+fn wide_dialog() -> Dialog<'static> {
+    Dialog::new(egui::Id::new("showcase-wide-dialog"), "The export failed")
+        .text(
+            Words::from("").name("pg_dump").plain(" 18.7 stopped: the server closed the connection while it read ").name("public.orders").plain("."),
+        )
+        .body(|ui, _| {
+            let mut command = "pg_dump --format=custom --file=shop-2026-12-05-1432.dump --host=pg14 --username=postgres shop".to_owned();
+            Field::new("Command", Input::data(&mut command)).show(ui);
+        })
+        .wide()
+        .buttons([Button::primary("Copy all", "dialog-ok"), Button::outline("Close", "dialog-cancel")])
 }
 
 /// The names the check lists show: a schema's tables, one with capitals.
@@ -1590,6 +1636,14 @@ fn too_many_tabs() -> Vec<Tab<'static>> {
 /// 32 between rows.
 fn dialogs(ui: &mut Ui) {
     let focused = Look { focused: true, ..Look::default() };
+    section(
+        ui,
+        "dialog wide: 640, or the window less 16 either side; a tall body scrolls between the text and the buttons (scenes dialog-tall, dialog-wide)",
+        SPACE_8,
+        |ui| {
+            wide_dialog().in_place(ui);
+        },
+    );
     let id = |n: &str| egui::Id::new("showcase-dialog").with(n);
     let cancel = Button::outline("Cancel", "dialog-cancel");
     section(ui, "dialog: database password, fill from URL with an error, close anyway, delete connection", SPACE_8, |ui| {
