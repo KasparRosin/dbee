@@ -36,7 +36,7 @@
 use std::path::{Path, PathBuf};
 
 use dbee_config::DbKind;
-use dbee_engine::{EngineError, JobId, Json, Need};
+use dbee_engine::{EngineError, JobId, Json};
 use egui::Key;
 use serde_json::json;
 
@@ -49,8 +49,8 @@ use crate::components::input::{Input, label};
 use crate::components::segmented::Segmented;
 use crate::components::tooltip::Hint;
 use crate::connections::tilde;
-use crate::export_dialog::{NO_FOLDER, NOT_WHOLE, REPLACES, SHORT_WINDOW, TICK_ONE, default_folder, file_row, note_line, qualified, stamp, untilde};
-use crate::picker::{self, Answer, Ask, Wanted};
+use crate::export_dialog::{FileField, REPLACES, SHORT_WINDOW, TICK_ONE, default_folder, note_line, qualified, stamp};
+use crate::picker::{self, Ask, Wanted};
 use crate::theme::size::{BUTTON_GAP, CHECK_LIST_ROWS, CHECK_LIST_SHORT_ROWS, DIALOG_BODY_GAP, FIELD_GAP};
 use crate::theme::{self, Text, Words};
 use crate::tree::thousands;
@@ -111,17 +111,11 @@ pub(crate) struct DatabaseForm {
     archive: bool,
     keep_owners: bool,
     needs_17: bool,
-    file: String,
+    /// FILE; `typed`: a name was typed or picked, so the dialog no longer names the file.
+    file: FileField,
     folder: PathBuf,
     /// The stamp the file name keeps while the dialog is open.
     stamp: String,
-    /// A name was typed or picked: the dialog no longer names the file.
-    typed: bool,
-    error: Option<String>,
-    error_seen: Option<String>,
-    checked: Option<(String, bool)>,
-    ticket: Option<u64>,
-    allowed: Option<Vec<PathBuf>>,
     /// The `database.findTools` job the dialog started.
     pub(crate) looking: Option<JobId>,
     /// The dialog has started its search for the tool.
@@ -172,15 +166,9 @@ impl DatabaseForm {
             archive: kind == Some(DbKind::Postgres),
             keep_owners: false,
             needs_17: data["needsTool17"] == true,
-            file: String::new(),
+            file: FileField::default().within(allowed),
             folder: data["folder"].as_str().map(PathBuf::from).or_else(default_folder).unwrap_or_default(),
             stamp: stamp(),
-            typed: false,
-            error: None,
-            error_seen: None,
-            checked: None,
-            ticket: None,
-            allowed,
             looking: None,
             searched: false,
             told: None,
@@ -215,7 +203,7 @@ impl DatabaseForm {
 
     /// The file's name for what is chosen, in the folder, unless one was typed.
     fn name_file(&mut self) {
-        if self.typed {
+        if self.file.typed {
             return;
         }
         let ext = if self.postgres() && self.archive { "dump" } else { "sql" };
@@ -231,41 +219,14 @@ impl DatabaseForm {
             "data" => stem.push_str("-data"),
             _ => {}
         }
-        self.file = tilde(&self.folder.join(format!("{stem}-{}.{ext}", self.stamp)).display().to_string());
-    }
-
-    /// Whether the dialog may ask the file system about `path` (an isolated run's folders only).
-    fn may_look(&self, path: &Path) -> bool {
-        match &self.allowed {
-            None => true,
-            Some(dirs) => !path.components().any(|c| matches!(c, std::path::Component::ParentDir)) && dirs.iter().any(|d| path.starts_with(d)),
-        }
-    }
-
-    /// Whether a file is at FILE now (asked once per text typed).
-    fn there(&mut self) -> bool {
-        let text = self.file.trim().to_owned();
-        match &self.checked {
-            Some((t, there)) if *t == text => *there,
-            _ => {
-                let path = untilde(&text);
-                let there = !text.is_empty() && self.may_look(&path) && path.is_file();
-                self.checked = Some((text, there));
-                there
-            }
-        }
+        self.file.text = tilde(&self.folder.join(format!("{stem}-{}.{ext}", self.stamp)).display().to_string());
+        self.file.forget();
     }
 
     /// The params EXPORT runs `database.export` with, or why it cannot run yet (said under FILE).
     fn params(&mut self) -> Result<Json, &'static str> {
-        let path = untilde(self.file.trim());
-        if !path.is_absolute() {
-            return Err(NOT_WHOLE);
-        }
-        if self.may_look(&path) && !path.parent().is_some_and(Path::is_dir) {
-            return Err(NO_FOLDER);
-        }
-        let mut params = json!({ "connection": self.connection, "path": path, "what": self.what, "force": self.there() });
+        let path = self.file.whole()?;
+        let mut params = json!({ "connection": self.connection, "path": path, "what": self.what, "force": self.file.there() });
         if matches!(self.kind, Some(DbKind::MySql | DbKind::MariaDb)) {
             params["database"] = json!(self.database);
         }
@@ -307,21 +268,12 @@ impl DatabaseForm {
     pub(crate) fn refused(&mut self, e: &EngineError) -> bool {
         match e {
             EngineError::Db { code, data, .. } if self.told(code, data) => true,
-            EngineError::Needs { need: Need::Confirm { what }, .. } if what == "overwriteFile" => {
-                self.checked = Some((self.file.trim().to_owned(), true));
-                true
-            }
-            EngineError::Db { code: "config" | "file", .. } | EngineError::BadParams { .. } => {
-                self.error = Some(crate::app::notice_text(e));
-                self.error_seen = None;
-                true
-            }
-            _ => false,
+            _ => self.file.refused(e),
         }
     }
 
     fn ask(&self) -> Ask {
-        let path = untilde(self.file.trim());
+        let path = self.file.path();
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let (words, ext): (&str, &'static [&'static str]) =
             if self.postgres() && self.archive { ("PostgreSQL archive", &["dump"]) } else { ("SQL", &["sql"]) };
@@ -606,19 +558,11 @@ fn block(ui: &mut egui::Ui, b: &Block, tags: &mut Tags) -> Act {
 
 /// Draws the dialog for `form` with the tool as the window knows it, and acts on it.
 pub(crate) fn draw(ctx: &egui::Context, form: &mut DatabaseForm, tool: &Tool, pickers: &mut picker::Pickers, tags: &mut Tags) -> Act {
-    if let Some(answer) = form.ticket.and_then(|t| pickers.take(t)) {
-        form.ticket = None;
-        match &answer {
-            Answer::Picked(path) => {
-                form.file = tilde(&path.display().to_string());
-                form.typed = true;
-                form.error = None;
-            }
-            other => form.error = picker::said(other).map(str::to_owned),
-        }
+    if form.file.picked(pickers) {
+        form.file.typed = true;
     }
     let short = ctx.content_rect().height() < SHORT_WINDOW;
-    let there = form.there();
+    let there = form.file.there();
     let says = tool_says(tool, form.tool_name(), &form.server);
     let first = says.off.is_some() && says.state != "asking";
     let mut asked = Act::None;
@@ -707,24 +651,23 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut DatabaseForm, tool: &Tool, pi
             }
             if before != (form.what, form.whole, form.archive, form.picked().len()) {
                 form.name_file();
-                form.checked = None;
             }
             ui.add_space(DIALOG_BODY_GAP);
             label(ui, "File", |_| {});
-            let row = file_row(ui, &mut form.file, "dialog-file", form.error.as_deref(), &mut form.error_seen, tags);
+            let row = form.file.row(ui, "dialog-file", tags);
             if row.changed {
-                form.typed = true;
-                form.error = None;
+                form.file.typed = true;
+                form.file.error = None;
             }
             entered = row.entered;
             choose = row.choose;
-            if form.error.is_none() {
+            if form.file.error.is_none() {
                 note_line(ui, there.then_some(REPLACES), short, "dialog-file-note", tags);
             }
             if !first {
                 tool_part(ui, &says, form.needs_17, tags, &mut asked);
             }
-            buttons[0].enabled = !form.file.trim().is_empty() && (form.whole || form.ticked.contains(&true)) && says.off.is_none();
+            buttons[0].enabled = !form.file.text.trim().is_empty() && (form.whole || form.ticked.contains(&true)) && says.off.is_none();
         })
         .buttons([Button::primary("Export", "dialog-ok"), Button::outline("Cancel", "dialog-cancel")])
         .show(ctx);
@@ -742,15 +685,13 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut DatabaseForm, tool: &Tool, pi
     let live = shown.buttons.first().is_some_and(|(b, _)| b.enabled);
     let enter = entered || (ctx.memory(|m| m.focused().is_none()) && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Enter)));
     if choose {
-        match picker::open(pickers, form.ask(), ctx) {
-            Ok(ticket) => form.ticket = Some(ticket),
-            Err(words) => form.error = Some(words),
-        }
+        let ask = form.ask();
+        form.file.choose(pickers, ask, ctx);
     }
     let export = |form: &mut DatabaseForm| match form.params() {
         Ok(params) => Act::Export(params),
         Err(why) => {
-            form.error = Some(why.to_owned());
+            form.file.say(why.to_owned());
             Act::None
         }
     };
@@ -792,7 +733,7 @@ mod tests {
     }
 
     fn name(form: &DatabaseForm) -> String {
-        form.file.strip_prefix("/tmp/x/").unwrap_or_default().replace(&format!("-{}", form.stamp), "")
+        form.file.text.strip_prefix("/tmp/x/").unwrap_or_default().replace(&format!("-{}", form.stamp), "")
     }
 
     /// Flows-db §2.3: the file's name follows WHAT, SCOPE and FORMAT, never `.gz`.
@@ -822,7 +763,7 @@ mod tests {
             None,
         );
         assert_eq!(name(&sqlite), "shop.sql", "SQLite: SQL, the file's own stem");
-        form.typed = true;
+        form.file.typed = true;
         form.what = "data";
         form.name_file();
         assert_eq!(name(&form), "shop-3-tables.sql", "a typed name stays");
@@ -832,7 +773,7 @@ mod tests {
     fn the_params_follow_the_choices() {
         let home = dbee_testkit::temp_home(None, None);
         let mut form = DatabaseForm::new(&data(), Some(DbKind::Postgres), ("Shop live", "PostgreSQL 18.7"), "", None);
-        form.file = home.home.join("shop.dump").display().to_string();
+        form.file.text = home.home.join("shop.dump").display().to_string();
         let p = form.params().unwrap();
         assert_eq!(
             (p["what"].clone(), p["format"].clone(), p.get("tables").cloned(), p.get("keepOwners").cloned()),
@@ -846,8 +787,8 @@ mod tests {
         assert_eq!((p["format"].clone(), p["keepOwners"].clone()), (json!("sql"), json!(true)));
         assert_eq!(p["tables"], json!([{ "schema": "public", "table": "customers" }]));
         assert!(p.get("database").is_none(), "PostgreSQL: the connection's database");
-        form.file = home.home.join("nowhere").join("x.sql").display().to_string();
-        assert_eq!(form.params(), Err(NO_FOLDER));
+        form.file.text = home.home.join("nowhere").join("x.sql").display().to_string();
+        assert_eq!(form.params(), Err(crate::export_dialog::NO_FOLDER));
     }
 
     use dbee_engine::cmd::database::{InstallHint, Refusal, Repository, ToolFound, ToolNeed, ToolState};
