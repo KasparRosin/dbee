@@ -871,6 +871,18 @@ impl DbeeApp {
         crate::database_dialogs::DatabaseForm::new(data, kind, (&name, &server), &self.database_name(data), self.allowed_dirs())
     }
 
+    /// Import Database…'s form for `database.import`'s dialog data.
+    fn import_form(&self, data: &Json) -> crate::database_import::ImportForm {
+        let state = self.session.state();
+        let id = data["connection"].as_u64().map(dbee_engine::ConnectionId);
+        let c = id.and_then(|id| state.connection(Which::Id(id))).or_else(|| state.connection(Which::Active));
+        let kind = c.map(|c| c.config.kind);
+        let name = c.map(|c| c.config.display_name()).unwrap_or_default();
+        let server = c.map(|c| dbee_engine::state::server_text(&c.info)).unwrap_or_default();
+        let file = c.and_then(|c| c.config.file.clone());
+        crate::database_import::ImportForm::new(data, kind, (&name, &server), &self.database_name(data), file.as_deref(), self.allowed_dirs())
+    }
+
     /// The database a transfer's `params` act on, by name: the param, else the connection's
     /// (SQLite: its file's stem).
     pub(crate) fn database_name(&self, params: &Json) -> String {
@@ -935,6 +947,10 @@ impl DbeeApp {
     fn outcome(&mut self, command: &'static str, params: Json, origin: Origin, job: Option<JobId>, result: Result<Json, EngineError>) {
         if let Err(e) = &result {
             log::debug!("command {command} from the UI: {}", e.code());
+        }
+        // The import dialog reads the file it names.
+        if command == "database.inspectFile" && dialogs::inspected(self, &params, &result) {
+            return;
         }
         // A database export that found no tool, or was refused one, says so in its dialog.
         if command == "database.export" && dialogs::reopened(self, job, &result) {
@@ -1114,6 +1130,10 @@ impl DbeeApp {
                     let form = self.database_form(&data);
                     self.view.tool_search_failed = None;
                     self.view.dialog = Some(Dialog::ExportDatabase(Box::new(form)));
+                }
+                dbee_engine::UiRequest::Dialog { name: "importDatabase", data } => {
+                    let form = self.import_form(&data);
+                    self.view.dialog = Some(Dialog::ImportDatabase(Box::new(form)));
                 }
                 dbee_engine::UiRequest::Dialog { name: "exportTables", data } => {
                     let form = crate::export_dialog::ExportForm::tables(&data).within(self.allowed_dirs());

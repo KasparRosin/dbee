@@ -296,18 +296,18 @@ fn file_part(name: &str) -> String {
 
 /// The tool line's state for `ui.inspect`, and what stands in its place: the line (body, danger
 /// when it stops the export), a second grey line, the tool block, and why EXPORT is off.
-struct ToolSays {
+pub(crate) struct ToolSays {
     state: &'static str,
     value: Json,
     line: Option<(Words, bool)>,
     second: Option<String>,
     block: Option<Block>,
-    off: Option<String>,
+    pub(crate) off: Option<String>,
 }
 
 /// The tool block: what was found, and how to install the right tool.
 #[derive(Debug, PartialEq)]
-struct Block {
+pub(crate) struct Block {
     /// One per entry of `found`, with its reason (`None found.` for none).
     found: Vec<Words>,
     install: Option<Install>,
@@ -315,7 +315,7 @@ struct Block {
 
 /// The block's install part, one of four cases.
 #[derive(Debug, PartialEq)]
-enum Install {
+pub(crate) enum Install {
     /// A, B and C: the label over the line with COPY; for B a line before it naming the
     /// distribution's package and the vendor's repository; for C a line after it naming the
     /// package it replaces.
@@ -399,7 +399,7 @@ fn install_part(install: &Json, at_least: &str) -> Option<Install> {
     Some(Install::Line { label, before, line: line.to_owned(), after })
 }
 
-fn tool_says(tool: &Tool, name: &str, server: &str) -> ToolSays {
+pub(crate) fn tool_says(tool: &Tool, name: &str, server: &str) -> ToolSays {
     let blank = |state| ToolSays { state, value: json!({ "state": state, "tool": name }), line: None, second: None, block: None, off: None };
     match tool {
         Tool::None => blank("none"),
@@ -465,7 +465,7 @@ fn tool_says(tool: &Tool, name: &str, server: &str) -> ToolSays {
 
 /// The tool line, or what stands in its place, with the lines under it; under FILE (`TOOL_GAP`
 /// above it) unless it stops the export, when it comes first in the body.
-fn tool_part(ui: &mut egui::Ui, says: &ToolSays, needs_17: bool, tags: &mut Tags, asked: &mut Act) {
+pub(crate) fn tool_part(ui: &mut egui::Ui, says: &ToolSays, needs_17: bool, tags: &mut Tags, asked: &mut Act) {
     let Some((words, danger)) = &says.line else { return };
     let t = theme::tokens(ui.ctx());
     if says.off.is_none() || says.state == "asking" {
