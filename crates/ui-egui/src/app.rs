@@ -339,7 +339,8 @@ impl View {
     }
 }
 
-/// Most notices kept; older ones are dropped.
+/// Most notices kept: past it the oldest timed one is dropped; one that stays until closed is
+/// never dropped.
 const MAX_NOTICES: usize = 8;
 
 /// A notice: what it says (its names marked), whether it reports a result or a failure, its
@@ -728,8 +729,12 @@ impl DbeeApp {
         if self.view.notices.iter().any(|n| n.text == notice.text) {
             return;
         }
-        if self.view.notices.len() >= MAX_NOTICES {
-            self.view.notices.pop_front();
+        // Full: the oldest timed notice gives way; one that stays until closed never does (a
+        // failure nobody has read yet), so with only those the queue grows and they wait.
+        if self.view.notices.len() >= MAX_NOTICES
+            && let Some(at) = self.view.notices.iter().position(|n| n.secs().is_some())
+        {
+            self.view.notices.remove(at);
         }
         self.view.notices.push_back(notice);
         let hidden = self.view.notices.len().saturating_sub(MAX_TOASTS);
@@ -1789,6 +1794,19 @@ mod tests {
         assert_eq!(first.top() - second.bottom(), 8.0, "8 apart, the second above: {first:?} {second:?}");
         assert_eq!(second.right(), first.right(), "both 12 from the right");
         assert!(h.state().tags.rect("notice-close-2").is_some(), "the second has its own close");
+    }
+
+    /// A full queue of notices that stay until closed drops none of them: the oldest failure is
+    /// still there to be read once the newer ones are closed.
+    #[test]
+    fn a_notice_that_stays_is_never_dropped_from_a_full_queue() {
+        let (mut h, _tx, _home) = window();
+        for i in 0..MAX_NOTICES + 2 {
+            h.state_mut().post(Notice::new(Kind::Error, format!("failed {i}")).stays());
+        }
+        let texts: Vec<String> = h.state().view.notices.iter().map(|n| n.text.to_string()).collect();
+        assert_eq!(texts.len(), MAX_NOTICES + 2, "none dropped: {texts:?}");
+        assert_eq!(texts.first().map(String::as_str), Some("failed 0"), "the oldest failure kept");
     }
 
     #[test]
