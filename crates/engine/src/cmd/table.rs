@@ -236,11 +236,13 @@ pub fn active_table(s: &Session) -> Result<(), String> {
     }
 }
 
-/// [`active_table`] with no staged edits: for the commands that load another page.
+/// [`active_table`] with no staged edits, and no replace of its database running
+/// (`database::replace_blocks`): for the commands that load another page.
 pub fn table_view(s: &Session) -> Result<(), String> {
     active_table(s)?;
     match s.state.active_tab() {
         Some(Tab::Table(t)) if t.has_staged_edits() => Err(STAGED.into()),
+        Some(Tab::Table(t)) => super::database::replace_blocks(s, t.connection, &t.table).map_or(Ok(()), Err),
         _ => Ok(()),
     }
 }
@@ -357,6 +359,9 @@ pub fn not_editable<'a>(s: &'a Session, t: &TableTab) -> Option<Cow<'a, str>> {
     let Some(c) = s.state.connection(Which::Tab(t.id)) else { return Some(NOT_CONNECTED.into()) };
     if c.info.read_only || c.config.read_only {
         return Some("read-only connection".into());
+    }
+    if let Some(why) = super::database::replace_blocks(s, t.connection, &t.table) {
+        return Some(why.into());
     }
     let Some(info) = c.catalog.table(&t.table) else { return Some("the table is no longer in the schema".into()) };
     match info.kind {

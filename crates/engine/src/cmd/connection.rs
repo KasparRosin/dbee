@@ -1428,6 +1428,7 @@ fn apply_open(
         tunnel,
         credentials,
         apply_gate: None,
+        replacing: None,
     };
     let mut result = opened_json(&c, s.state.store.is_saved(&c.config.id));
     if let Json::Object(map) = &mut result {
@@ -1453,8 +1454,10 @@ fn apply_open(
             q.connection = Some(c.id);
         }
     }
+    let id = c.id;
     s.state.connections.push(c);
     s.state.screen = Screen::Workspace;
+    super::database::after_connect(s, id);
     match recent {
         Recent::Record => record_use(s, &used),
         // The recent list is in the same file: said once, without a second wait.
@@ -1615,6 +1618,7 @@ fn apply_reconnect(
         s.ui_requests.push(UiRequest::Notice(w));
     }
     tell(s, unsaved);
+    super::database::after_connect(s, id);
     Ok(result)
 }
 
@@ -1711,6 +1715,9 @@ fn close(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
     }
     if !force {
         let name = c.config.display_name();
+        if let Some(t) = crate::transfers::running_on(s, id) {
+            return Err(transfer_running(t, &name));
+        }
         let question = format!("Disconnect from {name}?");
         let lost = lost(s, id);
         if let Some(t) = c.transaction() {
@@ -1722,6 +1729,24 @@ fn close(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
     }
     close_now(s, id).map(Outcome::Done).ok_or_else(|| disabled(NOT_CONNECTED))
 }
+
+/// `connection.close`'s question while transfer `t` runs on connection `name`: `needsConfirm`
+/// with `what: "transferRunning"` (arch §3.4); with `force` the close stops it.
+fn transfer_running(t: &crate::transfers::Transfer, name: &str) -> EngineError {
+    use crate::transfers::TransferKind;
+    let (doing, after) = match t.kind {
+        TransferKind::Export | TransferKind::DatabaseExport => ("An export", "Stopping it leaves no file."),
+        TransferKind::Import | TransferKind::DatabaseImport => ("An import", "Stopping it changes nothing."),
+    };
+    let file = t.file.as_ref().map(|f| format!(" ({})", f.display())).unwrap_or_default();
+    EngineError::Needs {
+        need: Need::Confirm { what: TRANSFER_RUNNING.into() },
+        message: format!("Disconnect from {name}? {doing}{file} is still running. {after}"),
+    }
+}
+
+/// The `what` of [`transfer_running`].
+pub const TRANSFER_RUNNING: &str = "transferRunning";
 
 /// What closing connection `id` loses: the `what` of its `Needs::Confirm`, and the sentence its
 /// question says it in after asking ("The text of 1 query tab will be lost.").
@@ -1756,6 +1781,8 @@ fn close_now(s: &mut Session, id: ConnectionId) -> Option<Json> {
         s.state.store_warning = Some(warning);
     }
     s.state.tabs.retain(|t| t.connection() != Some(id));
+    s.state.tools.retain(|(c, _)| *c != id);
+    s.state.leftovers.retain(|l| l.connection != id);
     if s.state.active.is_none_or(|a| s.state.tab(a).is_none()) {
         s.state.active = s.state.tabs.last().map(Tab::id);
     }
