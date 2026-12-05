@@ -2,7 +2,11 @@
 //! the UI-only ones): File, Edit, View and Query in that order, then any other top menu a command
 //! names, each listing its commands in registry order, a deeper path as a submenu. Edit lists its
 //! commands in groups, a line between each: Undo, Redo | Copy, Select All |
-//! Apply, Reset.
+//! Apply, Reset. So does File: New Query Tab, Close Tab | Connect, Disconnect | Export Table…,
+//! Import into Table…, Import as New Table… | Export Database…, Import Database… | Quick Search
+//! (flows-db §8); a group with none of its commands registered leaves no line. M4's entries say
+//! why they are off in plain sentences, and Export Table… and Import into Table… are off without
+//! a table tab ([`crate::transfers::file_menu`]).
 //!
 //! An entry shows its label and its shortcut's keys, and is enabled as the command is now;
 //! hovering a disabled entry shows why. A menu with a chosen entry (View > Theme) marks it in a
@@ -65,6 +69,7 @@ pub(crate) fn bar(app: &mut DbeeApp, ui: &mut egui::Ui) {
 /// (the connection screen's File > Connect runs its form's Connect).
 pub(crate) fn bar_taking(app: &mut DbeeApp, ui: &mut egui::Ui, taken: &[(&str, Option<&str>)]) -> Option<&'static str> {
     let mut commands = app.commands();
+    crate::transfers::file_menu(app.session.state(), &mut commands);
     for c in &mut commands {
         if let Some((_, why)) = taken.iter().find(|(id, _)| *id == c.id) {
             c.enabled = why.is_none();
@@ -126,8 +131,19 @@ enum Row<'a> {
 
 /// The menus drawn in groups with a line between them, each group's commands in its order. A
 /// command of such a menu that no group names comes last, in a group of its own.
-const GROUPS: &[(&str, &[&[&str]])] =
-    &[("Edit", &[&["edit.undo", "edit.redo"], &["clipboard.copy", "selection.all"], &["edit.apply", "edit.reset"]])];
+const GROUPS: &[(&str, &[&[&str]])] = &[
+    (
+        "File",
+        &[
+            &["tab.newQuery", "tab.close"],
+            &["connection.open", "connection.close"],
+            &["table.export", "table.import", "schema.importNewTable"],
+            &["database.export", "database.import"],
+            &["ui.quickSearch"],
+        ],
+    ),
+    ("Edit", &[&["edit.undo", "edit.redo"], &["clipboard.copy", "selection.all"], &["edit.apply", "edit.reset"]]),
+];
 
 /// What menu `path` lists: the commands whose menu is exactly `path`, and a submenu for each
 /// deeper path, in registry order, or in the order of its [`GROUPS`].
@@ -233,6 +249,56 @@ mod tests {
             })
             .collect();
         assert_eq!(edit, ["edit.undo", "edit.redo", "|", "clipboard.copy", "selection.all", "|", "edit.apply", "edit.reset"]);
+    }
+
+    fn drawn(commands: &[CommandInfo], path: &[&str]) -> Vec<&'static str> {
+        rows(commands, path)
+            .iter()
+            .map(|row| match row {
+                Row::Entry(c) => c.id,
+                Row::Submenu(_) => "submenu",
+                Row::Separator => "|",
+            })
+            .collect()
+    }
+
+    /// File: New Query Tab, Close Tab | Connect, Disconnect | Export Table…, Import into Table…,
+    /// Import as New Table… | Export Database…, Import Database… | Quick Search (flows-db §8).
+    #[test]
+    fn the_file_menu_has_its_groups() {
+        let home = dbee_testkit::temp_home(None, None);
+        let options = dbee_engine::SessionOptions { config_dir: Some(home.home.join("config")), ..dbee_engine::SessionOptions::default() };
+        let app = DbeeApp::new(dbee_engine::Session::new(options).unwrap(), None);
+        let commands = app.commands();
+        assert_eq!(
+            drawn(&commands, &["File"]),
+            [
+                "tab.newQuery",
+                "tab.close",
+                "|",
+                "connection.open",
+                "connection.close",
+                "|",
+                "table.export",
+                "table.import",
+                "schema.importNewTable",
+                "|",
+                "database.export",
+                "database.import",
+                "|",
+                "ui.quickSearch"
+            ]
+        );
+    }
+
+    /// A group none of whose commands is registered leaves no line behind (stub commands: the
+    /// transfer groups missing).
+    #[test]
+    fn a_group_with_no_registered_command_draws_no_separator() {
+        let commands = vec![info("ui.quickSearch", &["File"]), info("tab.newQuery", &["File"]), info("connection.open", &["File"])];
+        assert_eq!(drawn(&commands, &["File"]), ["tab.newQuery", "|", "connection.open", "|", "ui.quickSearch"]);
+        let only = vec![info("ui.quickSearch", &["File"])];
+        assert_eq!(drawn(&only, &["File"]), ["ui.quickSearch"]);
     }
 
     #[test]

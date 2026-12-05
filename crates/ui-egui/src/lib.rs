@@ -25,6 +25,7 @@ pub mod shortcuts;
 pub mod structure_view;
 pub mod table_tab;
 pub mod theme;
+pub mod transfers;
 pub mod tree;
 pub mod ui_commands;
 pub mod value_panel;
