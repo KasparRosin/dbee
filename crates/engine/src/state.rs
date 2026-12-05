@@ -928,7 +928,6 @@ impl State {
 
     /// Opens an import tab into `into` on `connection`, or brings forward the one already open
     /// for it (opening Import on a table whose page is open focuses that tab); its id.
-    #[cfg_attr(not(test), expect(dead_code, reason = "`table.import` and `schema.importNewTable` are to open it with `dialog: true`"))]
     pub(crate) fn open_import(&mut self, connection: ConnectionId, into: crate::cmd::import::ImportInto) -> TabId {
         let open = self.tabs.iter().find_map(|t| match t {
             Tab::Import(i) if i.connection == connection && i.into == into => Some(i.id),

@@ -35,8 +35,8 @@ use crate::cmd::database::{
     Replaced, Repository, ToolChosen, ToolFailed, ToolFound, ToolNeed, ToolState, Versions,
 };
 use crate::cmd::import::{
-    CellProblem, DateOrder, Decimal, EncodingFound, FileColumn, FileFormat, Formats, ImportDraft, Mapping, NewColumn, NewTable, SameKey, Scan,
-    TableColumn,
+    CellProblem, DateOrder, Decimal, EncodingFound, FileColumn, FileFormat, Formats, ImportDraft, ImportInto, Mapping, NewColumn, NewTable, SameKey,
+    Scan, TableColumn,
 };
 use crate::cmd::{self, COMES_LATER, CommandSpec, bad, p};
 use crate::jobs::Stop;
@@ -1297,25 +1297,144 @@ fn import_table(s: &mut Session, id: &'static str, params: &Json, st: Settings) 
     start(s, id, st, plan)
 }
 
+/// The armed preview: the canned (or armed) draft for the tab's target, with the page's `columns`,
+/// `newColumns`, `addId` and read options applied, kept on the tab once the job ends unless a
+/// later preview on the tab started meanwhile.
 fn preview(s: &mut Session, params: &Json, st: Settings) -> Result<Outcome, EngineError> {
+    let tab = p::tab_id(params, "tab")?;
     let path = cmd::needed_path(s, params, "path")?;
-    let new_table = params.get("newColumns").is_some() || params.get("addId").is_some();
+    let new_table = matches!(cmd::import::import_tab(s, tab)?.into, ImportInto::NewTable { .. });
     let mut draft = match &st.preview {
         Preview::Draft(d) => (**d).clone(),
         Preview::Named(name) => canned_draft(name.as_deref().unwrap_or(if new_table { "newTable" } else { "table" }), s),
     };
     let fakes = s.fakes.get_or_insert_with(Fakes::default);
     fakes.seq = fakes.seq.saturating_add(1);
-    draft.seq = fakes.seq;
+    let seq = fakes.seq;
+    draft.seq = seq;
     draft.path = path.clone();
     if let Some(bytes) = file_size(&path) {
         draft.bytes = bytes;
     }
     let result = match st.fail.as_ref().filter(|f| ["badFile", "file", "noColumns", "badMapping"].contains(&f.code)) {
         Some(f) => Err(failure(f, &Ctx::of(s, "import.preview", params)?).0),
-        None => serde_json::to_value(&draft).map_err(|e| EngineError::Internal { id: "import.preview".into(), msg: e.to_string() }),
+        None => remap(&mut draft, params)
+            .and_then(|()| serde_json::to_value(&draft).map_err(|e| EngineError::Internal { id: "import.preview".into(), msg: e.to_string() })),
     };
-    Ok(quick(s, "import.preview", result, None))
+    let keep: Box<dyn FnOnce(&mut Session) + Send> = Box::new(move |s: &mut Session| {
+        if let Some(Tab::Import(i)) = s.state.tab_mut(tab)
+            && i.seq == seq
+        {
+            i.draft = Some(Arc::new(draft));
+        }
+    });
+    let outcome = quick(s, "import.preview", result, Some(keep));
+    if let (Outcome::Started(job), Some(Tab::Import(i))) = (&outcome, s.state.tab_mut(tab)) {
+        i.previewing = Some(*job);
+        i.seq = seq;
+    }
+    Ok(outcome)
+}
+
+/// A `badMapping` refusal of table column `column`.
+fn refused(column: &str, why: &str) -> EngineError {
+    let message = match why {
+        "noSuchColumn" => format!("The table has no column {column}."),
+        "twice" => format!("{column} is given twice."),
+        "noSuchFileColumn" => format!("The file has no such column for {column}."),
+        "ambiguousFileColumn" => format!("Two columns of the file have the name given for {column}."),
+        _ => format!("{column} is generated: it takes no value from the file."),
+    };
+    TransferError::BadMapping { column: column.into(), why: why.into() }.into_error(message)
+}
+
+/// The page's choices applied to `draft`: `columns` replaces those table columns' sources in
+/// `applied` (the others keep the name match's), and `unused`, `needsValue` and `rows` follow;
+/// `newColumns` and `addId` replace the new table's; `delimiter`, `decimal` and `dates` go into
+/// `used`. A row's value for a file column comes from the draft's own rows where its `applied`
+/// took that column, else from the column's example.
+fn remap(draft: &mut ImportDraft, params: &Json) -> Result<(), EngineError> {
+    if let Some(d) = p::opt_str(params, "delimiter")? {
+        draft.used.delimiter = d.chars().next();
+    }
+    match p::opt_str(params, "decimal")? {
+        Some("comma") => draft.used.decimal = Decimal::Comma,
+        Some("point") => draft.used.decimal = Decimal::Point,
+        _ => {}
+    }
+    match p::opt_str(params, "dates")? {
+        Some("ymd") => draft.used.dates = DateOrder::Ymd,
+        Some("dmy") => draft.used.dates = DateOrder::Dmy,
+        Some("mdy") => draft.used.dates = DateOrder::Mdy,
+        _ => {}
+    }
+    if let Some(table) = draft.new_table.as_mut() {
+        if let Some(items) = p::opt_array(params, "newColumns")? {
+            table.columns = items
+                .iter()
+                .map(|c| {
+                    Ok(NewColumn {
+                        from: p::str(c, "from")?.into(),
+                        name: p::str(c, "name")?.into(),
+                        r#type: p::str(c, "type")?.into(),
+                        key: p::bool_or(c, "key", false)?,
+                        include: p::bool_or(c, "include", true)?,
+                    })
+                })
+                .collect::<Result<_, EngineError>>()?;
+        }
+        table.add_id = p::bool_or(params, "addId", table.add_id)?;
+    }
+    let Some(items) = p::opt_array(params, "columns")? else { return Ok(()) };
+    let mut applied = draft.by_name.clone();
+    let mut named: Vec<&str> = Vec::new();
+    for item in items {
+        let column = p::str(item, "table")?;
+        if named.contains(&column) {
+            return Err(refused(column, "twice"));
+        }
+        named.push(column);
+        let info = draft.table_columns.iter().find(|c| c.name == column).ok_or_else(|| refused(column, "noSuchColumn"))?;
+        let from = match item.get("from") {
+            None | Some(Json::Null) => None,
+            Some(Json::String(name)) => {
+                let mut hits = draft.file_columns.iter().filter(|f| &f.name == name);
+                let hit = hits.next().ok_or_else(|| refused(column, "noSuchFileColumn"))?;
+                if hits.next().is_some() {
+                    return Err(refused(column, "ambiguousFileColumn"));
+                }
+                Some(hit.index)
+            }
+            Some(v) => Some(
+                v.as_u64()
+                    .and_then(|i| usize::try_from(i).ok())
+                    .filter(|i| draft.file_columns.iter().any(|f| f.index == *i))
+                    .ok_or_else(|| refused(column, "noSuchFileColumn"))?,
+            ),
+        };
+        if from.is_some() && info.generated {
+            return Err(refused(column, "generated"));
+        }
+        match applied.iter_mut().find(|m| m.table == column) {
+            Some(m) => m.from = from,
+            None => applied.push(Mapping { table: column.into(), from }),
+        }
+    }
+    let value = |row: &[Option<String>], from: Option<usize>| -> Option<String> {
+        let from = from?;
+        match draft.applied.iter().position(|m| m.from == Some(from)) {
+            Some(at) => row.get(at).cloned().flatten(),
+            None => draft.file_columns.iter().find(|f| f.index == from).and_then(|f| f.example.clone()),
+        }
+    };
+    let rows: Vec<Vec<Option<String>>> = draft.rows.iter().map(|row| applied.iter().map(|m| value(row, m.from)).collect()).collect();
+    let taken = |name: &str| applied.iter().any(|m| m.table == name && m.from.is_some());
+    draft.needs_value =
+        draft.table_columns.iter().filter(|c| c.not_null && !c.has_default && !c.generated && !taken(&c.name)).map(|c| c.name.clone()).collect();
+    draft.unused = draft.file_columns.iter().map(|f| f.index).filter(|i| !applied.iter().any(|m| m.from == Some(*i))).collect();
+    draft.rows = rows;
+    draft.applied = applied;
+    Ok(())
 }
 
 /// The canned preview, and its variants ([`PREVIEWS`]).

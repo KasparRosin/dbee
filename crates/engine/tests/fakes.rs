@@ -227,9 +227,12 @@ fn fake_export_runs_and_can_be_cancelled() {
 #[test]
 fn fake_import_preview_gives_the_canned_draft() {
     let mut s = sqlite(json!({}));
+    let (schema, table) = a_table(&s);
+    let tab = run(&mut s, "table.import", json!({ "schema": schema, "table": table, "dialog": true }))["tab"].clone();
+    let new_tab = run(&mut s, "schema.importNewTable", json!({ "schema": schema, "dialog": true }))["tab"].clone();
     let file = s.home.home.join("prices.csv");
     let preview = |s: &mut Session, extra: Json| {
-        let mut params = json!({ "tab": 1, "path": file });
+        let mut params = json!({ "tab": tab, "path": file });
         params.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
         s.run_blocking("import.preview", params, T)
     };
@@ -252,12 +255,13 @@ fn fake_import_preview_gives_the_canned_draft() {
     assert_eq!(d["newTable"], Json::Null);
     let first = d["seq"].as_u64().unwrap();
 
-    // A preview with new columns is a new table's.
-    let d = preview(&mut s, json!({ "addId": true })).unwrap();
+    // A preview on a new table's tab is a new table's.
+    let d = preview(&mut s, json!({ "tab": new_tab, "addId": true })).unwrap();
     assert_eq!(d["seq"].as_u64().unwrap(), first + 1, "each preview its own seq");
     let new = &d["newTable"];
     assert_eq!(keys(new), ["addId", "columns", "idName", "name", "typeChoices"]);
     assert_eq!(new["columns"][0], json!({ "from": "id", "name": "id", "type": "integer", "key": true, "include": true }));
+    assert_eq!(new["addId"], true, "as the page sent it");
     assert!(new["typeChoices"].as_array().unwrap().len() > 3);
     assert_eq!(d["tableColumns"], json!([]));
 
@@ -279,6 +283,87 @@ fn fake_import_preview_gives_the_canned_draft() {
     assert_eq!(e.code(), "badParams", "{e}");
     let e = s.execute("test.fakeTransfer", json!({ "preview": "nonsense" })).unwrap_err();
     assert_eq!(e.code(), "badParams", "{e}");
+}
+
+/// An armed preview keeps its draft on the import tab, where `document.inspect`'s `import` shows
+/// it, and a preview with a changed mapping replaces it: the sources, the rows by them, the file
+/// columns left unused and the NOT NULL columns left without a value follow the mapping.
+#[cfg(feature = "fakes")]
+#[test]
+fn an_armed_preview_keeps_its_draft_on_the_tab() {
+    let mut s = sqlite(json!({}));
+    let (schema, table) = a_table(&s);
+    let tab = run(&mut s, "table.import", json!({ "schema": schema, "table": table, "dialog": true }))["tab"].clone();
+    let file = s.home.home.join("prices.csv");
+    let job = started(s.execute("import.preview", json!({ "tab": tab, "path": file })));
+    assert_eq!(s.inspect()["import"]["previewing"], json!(job), "the tab shows its preview running");
+    let d = s.wait(job, T).unwrap();
+    let i = s.inspect()["import"].clone();
+    assert_eq!((&i["draft"], &i["previewing"], &i["seq"]), (&d, &Json::Null, &d["seq"]), "the draft is the preview's answer");
+    assert_eq!(i["draft"]["applied"][1], json!({ "table": "product", "from": 1 }));
+
+    // The page maps `product` to the file's `note`, by name, and `currency` to column 2 by index.
+    let columns = json!([{ "table": "product", "from": "note" }, { "table": "currency", "from": 2 }, { "table": "id", "from": null }]);
+    let d = s.run_blocking("import.preview", json!({ "tab": tab, "path": file, "columns": columns, "delimiter": "," }), T).unwrap();
+    let draft = s.inspect()["import"]["draft"].clone();
+    assert_eq!(draft, d);
+    assert_eq!(
+        draft["applied"],
+        json!([
+            { "table": "id", "from": null },
+            { "table": "product", "from": 4 },
+            { "table": "price", "from": 2 },
+            { "table": "valid_from", "from": 3 },
+            { "table": "currency", "from": 2 }
+        ])
+    );
+    assert_ne!(draft["byName"], draft["applied"], "the name match stays as it was");
+    assert_eq!(draft["rows"][0], json!([null, "house blend", "3.50", "2026-03-01", "3.50"]));
+    assert_eq!((&draft["unused"], &draft["needsValue"]), (&json!([0, 1]), &json!(["id"])), "the key has no source now");
+    assert_eq!(draft["used"]["delimiter"], ",");
+
+    // A mapping the table refuses: the real refusal, and the draft stays.
+    for (columns, why) in [
+        (json!([{ "table": "nope", "from": 0 }]), "noSuchColumn"),
+        (json!([{ "table": "id", "from": 0 }, { "table": "id", "from": 1 }]), "twice"),
+        (json!([{ "table": "id", "from": "nope" }]), "noSuchFileColumn"),
+        (json!([{ "table": "id", "from": 9 }]), "noSuchFileColumn"),
+    ] {
+        let e = s.run_blocking("import.preview", json!({ "tab": tab, "path": file, "columns": columns }), T).unwrap_err();
+        assert_eq!((e.code(), &e.data()["why"]), ("badMapping", &json!(why)), "{e}");
+    }
+    assert_eq!(s.inspect()["import"]["draft"], draft, "a refused preview keeps the last draft");
+
+    // Only an import tab previews.
+    run(&mut s, "table.open", json!({ "schema": schema, "table": table }));
+    let page = s.state().active.unwrap();
+    let e = s.execute("import.preview", json!({ "tab": page.0, "path": file })).unwrap_err();
+    assert_eq!(e.code(), "badParams", "{e}");
+}
+
+/// `dialog: true` on the two imports does the same armed as unarmed: the real command opens the
+/// tab, the fakes do not replace it.
+#[cfg(feature = "fakes")]
+#[test]
+fn the_dialog_half_runs_the_same_armed_and_unarmed() {
+    let t = common::engine_targets().into_iter().find(dbee_testkit::TestTarget::is_file).unwrap();
+    let mut answers = Vec::new();
+    for armed in [false, true] {
+        let mut s = connected_to(&t);
+        if armed {
+            arm(&mut s, json!({ "ms": 50 }));
+        }
+        let (schema, table) = a_table(&s);
+        let a = run(&mut s, "table.import", json!({ "schema": schema, "table": table, "dialog": true }));
+        let b = run(&mut s, "schema.importNewTable", json!({ "schema": schema, "dialog": true }));
+        let c = run(&mut s, "table.import", json!({ "schema": schema, "table": table, "dialog": true }));
+        let e = s.execute("table.import", json!({ "schema": schema, "table": "dbee_no_such_table", "dialog": true })).unwrap_err();
+        let mut i = s.inspect();
+        i["import"]["connection"] = Json::Null;
+        answers.push((a, b, c, e.code(), i["import"].clone(), i["transfers"].clone(), i["jobs"].clone()));
+    }
+    assert_eq!(answers[0], answers[1]);
+    assert_eq!(answers[1].5, json!([]), "no fake transfer started");
 }
 
 /// Each error code of the transfer commands, with its `data` as the engine's types make it.
