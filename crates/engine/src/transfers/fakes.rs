@@ -30,10 +30,10 @@ use dbee_config::settings::ToolFamily;
 use dbee_core::TableRef;
 use serde_json::{Map, json};
 
-use super::{Progress, Step, Transfer, TransferError, TransferFrom, TransferKind, Warning, WarningCode, Words};
+use super::{Progress, ServerError, Step, Transfer, TransferError, TransferFrom, TransferKind, Warning, WarningCode, Words};
 use crate::cmd::database::{
-    DatabaseError, Dependent, DumpKind, DumpSource, FileFacts, ForeignKeyFails, InstallHint, Known, Leftover, MadeBy, ObjectCounts, Refusal,
-    Replaced, Repository, StatementRejected, ToolChosen, ToolFailed, ToolFound, ToolNeed, ToolState, Versions,
+    Cause, DatabaseError, Dependent, DumpKind, DumpSource, FileFacts, ForeignKeyFails, InstallHint, Leftover, MadeBy, ObjectCounts, Refusal,
+    Replaced, Repository, ToolChosen, ToolFailed, ToolFound, ToolNeed, ToolState, Versions,
 };
 use crate::cmd::import::{
     CellProblem, DateOrder, Decimal, EncodingFound, FileColumn, FileFormat, Formats, ImportDraft, Mapping, NewColumn, NewTable, SameKey, Scan,
@@ -104,16 +104,18 @@ const FAIL_CODES: &[&str] = &[
 ];
 const AT_ONCE: usize = 5;
 
-const KNOWN: &[Known] = &[
-    Known::ConnectionLost,
-    Known::DiskFull,
-    Known::RoleMissing,
-    Known::DefinerMissing,
-    Known::LockTimeout,
-    Known::ArchiveTooNew,
-    Known::AuthPlugin,
-    Known::Deadlock,
-    Known::OlderTarget,
+const KNOWN: &[Cause] = &[
+    Cause::ConnectionLost,
+    Cause::DiskFull,
+    Cause::RoleMissing,
+    Cause::DefinerMissing,
+    Cause::LockTimeout,
+    Cause::ArchiveTooNew,
+    Cause::AuthPlugin,
+    Cause::Deadlock,
+    Cause::OlderTarget,
+    Cause::PasswordWrong,
+    Cause::DatabaseMissing,
 ];
 
 const PREVIEWS: &[&str] = &["table", "newTable", "notUtf8", "problems", "needsValue"];
@@ -188,7 +190,7 @@ struct Fail {
     code: &'static str,
     after_ms: Option<u64>,
     /// `None`: the default; `Some(None)`: none.
-    known: Option<Option<Known>>,
+    known: Option<Option<Cause>>,
     object: Option<Option<String>>,
     count: usize,
     server_code: Option<String>,
@@ -237,7 +239,7 @@ fn one_of(params: &Json, key: &str, choices: &[&str]) -> Result<Option<String>, 
     }
 }
 
-fn known_of(v: &Json) -> Result<Option<Known>, EngineError> {
+fn known_of(v: &Json) -> Result<Option<Cause>, EngineError> {
     if v.is_null() {
         return Ok(None);
     }
@@ -607,7 +609,6 @@ fn tool_state(case: &str, family: ToolFamily, server: &str, tool: &str) -> ToolS
         "sandboxed" => ToolState {
             sandboxed: true,
             refusal: Some(Refusal {
-                code: "sandboxed".into(),
                 why: Words::new("sandboxed", "This build of dbee runs in a sandbox, where it cannot run the database tools."),
                 what_to_do: Words::new("useAnotherBuild", "Use the .deb, .rpm or AppImage build to export or import whole databases."),
             }),
@@ -617,7 +618,6 @@ fn tool_state(case: &str, family: ToolFamily, server: &str, tool: &str) -> ToolS
             chosen: chosen(false),
             found: vec![fitting, other],
             refusal: Some(Refusal {
-                code: "verifyFullWithoutCa".into(),
                 why: Words::new(
                     "verifyFullWithoutCa",
                     format!("The connection checks the server's name against its certificate, which {tool} cannot do without a CA file."),
@@ -743,21 +743,21 @@ fn failure(fail: &Fail, ctx: &Ctx) -> (EngineError, Option<(String, String)>) {
         "server" if ctx.id == "database.import" => {
             // A statement of the file the server rejected (dbee's executor): where, and the cause
             // as classified from the server's code.
-            let known = fail.known.unwrap_or(Some(Known::RoleMissing));
+            let known = fail.known.unwrap_or(Some(Cause::RoleMissing));
             let (server_code, object, message, statement) = match known {
-                Some(Known::LockTimeout) => (
+                Some(Cause::LockTimeout) => (
                     "55P03",
                     Some("public.orders"),
                     "canceling statement due to lock timeout",
                     "ALTER TABLE ONLY public.orders ADD CONSTRAINT orders_pkey PRIMARY KEY (id)",
                 ),
-                Some(Known::Deadlock) => (
+                Some(Cause::Deadlock) => (
                     "40P01",
                     Some("public.orders"),
                     "deadlock detected",
                     "ALTER TABLE ONLY public.orders ADD CONSTRAINT orders_pkey PRIMARY KEY (id)",
                 ),
-                Some(Known::OlderTarget) => (
+                Some(Cause::OlderTarget) => (
                     "42704",
                     Some("transaction_timeout"),
                     "unrecognized configuration parameter \"transaction_timeout\"",
@@ -766,15 +766,16 @@ fn failure(fail: &Fail, ctx: &Ctx) -> (EngineError, Option<(String, String)>) {
                 _ => ("42704", Some("app_owner"), "role \"app_owner\" does not exist", "ALTER TABLE public.orders OWNER TO app_owner"),
             };
             let object = fail.object.clone().unwrap_or_else(|| object.filter(|_| known.is_some()).map(str::to_owned));
-            let rejected = StatementRejected {
-                line: 4120,
-                statement: statement.into(),
+            let rejected = ServerError {
+                line: Some(4120),
+                statement: Some(statement.into()),
                 server_code: fail.server_code.clone().unwrap_or_else(|| server_code.into()),
                 message: message.into(),
                 detail: Some("Raised for the statement at line 4120 of the file.".into()),
                 hint: Some("Change or remove that statement in the file, then import it again.".into()),
                 known,
                 object,
+                ..ServerError::default()
             };
             let first = format!("Line 4120: the server refused the statement: {message}.");
             database(DatabaseError::Server(rejected), first)
@@ -782,15 +783,15 @@ fn failure(fail: &Fail, ctx: &Ctx) -> (EngineError, Option<(String, String)>) {
         "server" => {
             let server_code = fail.server_code.clone().unwrap_or_else(|| "23502".into());
             transfer(
-                TransferError::Server {
+                TransferError::Server(ServerError {
                     server_code,
-                    detail: Some("null value in column \"product\" violates not-null constraint".into()),
-                    hint: None,
+                    message: "null value in column \"product\" violates not-null constraint".into(),
                     row: Some(2),
                     line: Some(3),
                     column: Some("product".into()),
                     table_column: Some("product".into()),
-                },
+                    ..ServerError::default()
+                }),
                 "Row 2: the server refused it: null value in column \"product\" violates not-null constraint.".into(),
             )
         }
@@ -835,25 +836,25 @@ fn failure(fail: &Fail, ctx: &Ctx) -> (EngineError, Option<(String, String)>) {
             database(DatabaseError::ToolRefused(refusal), message)
         }
         "toolFailed" => {
-            let known = fail.known.unwrap_or(Some(Known::RoleMissing));
+            let known = fail.known.unwrap_or(Some(Cause::RoleMissing));
             let default_object = match known {
-                Some(Known::RoleMissing) => Some("app_owner"),
-                Some(Known::DefinerMissing) => Some("'report'@'%'"),
-                Some(Known::LockTimeout | Known::Deadlock) => Some("public.orders"),
-                Some(Known::OlderTarget) => Some("transaction_timeout"),
-                Some(Known::AuthPlugin) => Some("caching_sha2_password"),
+                Some(Cause::RoleMissing) => Some("app_owner"),
+                Some(Cause::DefinerMissing) => Some("'report'@'%'"),
+                Some(Cause::LockTimeout | Cause::Deadlock) => Some("public.orders"),
+                Some(Cause::OlderTarget) => Some("transaction_timeout"),
+                Some(Cause::AuthPlugin) => Some("caching_sha2_password"),
                 _ => None,
             };
             let object = fail.object.clone().unwrap_or_else(|| default_object.map(str::to_owned));
-            let versions = matches!(known, Some(Known::OlderTarget | Known::ArchiveTooNew))
+            let versions = matches!(known, Some(Cause::OlderTarget | Cause::ArchiveTooNew))
                 .then(|| Versions { file: "PostgreSQL 18".into(), server: "PostgreSQL 14".into() });
             let tool = if family == ToolFamily::Postgres { "pg_restore" } else { dump_tool(family) };
             let first_line = match (known, &object) {
-                (Some(Known::RoleMissing), Some(o)) => format!("{tool}: error: could not execute query: ERROR:  role \"{o}\" does not exist"),
-                (Some(Known::OlderTarget), Some(o)) => {
+                (Some(Cause::RoleMissing), Some(o)) => format!("{tool}: error: could not execute query: ERROR:  role \"{o}\" does not exist"),
+                (Some(Cause::OlderTarget), Some(o)) => {
                     format!("{tool}: error: could not execute query: ERROR:  unrecognized configuration parameter \"{o}\"")
                 }
-                (Some(Known::Deadlock), _) => format!("{tool}: error: could not execute query: ERROR:  deadlock detected"),
+                (Some(Cause::Deadlock), _) => format!("{tool}: error: could not execute query: ERROR:  deadlock detected"),
                 _ => format!("{tool}: error: the server refused a statement"),
             };
             let output = format!(

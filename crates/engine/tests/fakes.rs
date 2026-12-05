@@ -284,7 +284,7 @@ fn fake_failure_answers_each_m4_error_code() {
     let import = json!({ "schema": schema, "table": table, "path": file, "sameKey": "stop" });
     let db_import = json!({ "path": file, "into": "replace" });
     let cases: &[(&str, Json, &Json, &[&str])] = &[
-        ("server", json!({}), &import, &["column", "detail", "hint", "line", "row", "serverCode", "tableColumn"]),
+        ("server", json!({}), &import, &["column", "line", "message", "row", "serverCode", "tableColumn"]),
         ("connectionLost", json!({}), &import, &["row"]),
         ("sameKey", json!({}), &import, &["key", "line", "row"]),
         ("badValue", json!({}), &import, &["column", "line", "row", "value"]),
@@ -293,7 +293,7 @@ fn fake_failure_answers_each_m4_error_code() {
         ("noColumns", json!({}), &import, &["fileColumns"]),
         ("badMapping", json!({}), &import, &["column", "why"]),
         ("toolMissing", json!({}), &db_import, &["chosen", "family", "found", "install", "needs", "refusal", "sandboxed"]),
-        ("toolRefused", json!({}), &db_import, &["code", "whatToDo", "why"]),
+        ("toolRefused", json!({}), &db_import, &["whatToDo", "why"]),
         ("toolFailed", json!({}), &db_import, &["exit", "firstLine", "known", "object", "tool"]),
         ("toolFailed", json!({ "known": "olderTarget" }), &db_import, &["exit", "firstLine", "known", "object", "tool", "versions"]),
         ("toolFailed", json!({ "known": "deadlock", "object": null }), &db_import, &["exit", "firstLine", "known", "tool"]),
@@ -396,12 +396,12 @@ fn fake_tools_found_missing_sandboxed_refused() {
 
     arm(&mut s, json!({ "tools": "sandboxed" }));
     let sandboxed = run(&mut s, "database.findTools", json!({}));
-    assert_eq!((&sandboxed["sandboxed"], &sandboxed["found"], &sandboxed["refusal"]["code"]), (&json!(true), &json!([]), &json!("sandboxed")));
+    assert_eq!((&sandboxed["sandboxed"], &sandboxed["found"], &sandboxed["refusal"]["why"]["code"]), (&json!(true), &json!([]), &json!("sandboxed")));
 
     arm(&mut s, json!({ "tools": "refused" }));
     let refused = run(&mut s, "database.findTools", json!({}));
     assert!(refused["chosen"].is_object());
-    assert_eq!(keys(&refused["refusal"]), ["code", "whatToDo", "why"]);
+    assert_eq!(keys(&refused["refusal"]), ["whatToDo", "why"]);
     assert_eq!((keys(&refused["refusal"]["why"]), keys(&refused["refusal"]["whatToDo"])), (vec!["code", "message"], vec!["code", "message"]));
     let e = s.execute("database.export", json!({ "path": other })).unwrap_err();
     assert_eq!((e.code(), e.data()), ("toolRefused", refused["refusal"].clone()), "called anyway: the same refusal");
@@ -609,7 +609,7 @@ fn fake_server_rejection_names_line_statement_and_cause() {
     let (schema, table) = a_table(&s);
     arm(&mut s, json!({ "ms": 50, "fail": { "code": "server" } }));
     let e = s.run_blocking("table.import", json!({ "schema": schema, "table": table, "path": file, "sameKey": "stop" }), T).unwrap_err();
-    assert_eq!(keys(&e.data()), ["column", "detail", "hint", "line", "row", "serverCode", "tableColumn"]);
+    assert_eq!(keys(&e.data()), ["column", "line", "message", "row", "serverCode", "tableColumn"]);
 }
 
 /// `database.inspectFile`'s `tool`: a `ToolState` for `pg_restore` for a Postgres archive on a
