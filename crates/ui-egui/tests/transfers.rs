@@ -387,11 +387,8 @@ fn tables_dialog(ui: &mut Ui) {
 /// The TABLES rows drawn (only the rows in view are), by name, top first.
 fn drawn_tables(ui: &mut Ui) -> Vec<String> {
     let ids = ui.inspect()["automation"].as_array().cloned().unwrap_or_default();
-    let mut rows: Vec<(f64, String)> = ids
-        .iter()
-        .filter_map(|w| Some((w["rect"][1].as_f64()?, w["id"].as_str()?.strip_prefix("dialog-tables-")?.to_owned())))
-        .filter(|(_, name)| name != "all" && name != "count")
-        .collect();
+    let mut rows: Vec<(f64, String)> =
+        ids.iter().filter_map(|w| Some((w["rect"][1].as_f64()?, w["id"].as_str()?.strip_prefix("dialog-tables-row-")?.to_owned()))).collect();
     rows.sort_by(|a, b| a.0.total_cmp(&b.0));
     rows.into_iter().map(|(_, n)| n).collect()
 }
@@ -423,7 +420,7 @@ fn several_tables_open_with_every_table_ticked() {
     assert!(all_of(&count), "{count}");
     let first = drawn_tables(&mut ui).first().cloned().unwrap_or_default();
     assert!(!first.contains('.'), "names alone, under their schema: {first}");
-    assert_eq!(ui.value(&format!("dialog-tables-{first}")), json!(true));
+    assert_eq!(ui.value(&format!("dialog-tables-row-{first}")), json!(true));
     let folder = ui.value("dialog-folder");
     let name = folder.as_str().and_then(|f| f.rsplit('/').next()).unwrap_or_default().to_owned();
     assert!(name.starts_with("shop-") && name.len() == "shop-2026-12-05-1432".len(), "a new folder <schema>-<stamp>: {folder}");
@@ -450,7 +447,7 @@ fn nothing_ticked_turns_export_off() {
     assert!(ui.texts().iter().any(|(_, g)| g.text() == "Tick at least one table."), "its reason on hover");
     ui.hover_away();
     let first = drawn_tables(&mut ui).first().cloned().unwrap_or_default();
-    ui.click(&format!("dialog-tables-{first}"));
+    ui.click(&format!("dialog-tables-row-{first}"));
     ui.frame();
     assert_eq!(ui.value("dialog-tables-all"), json!("mixed"));
     assert_eq!(
@@ -471,7 +468,7 @@ fn several_tables_export_for_real_into_a_new_folder_and_say_their_counts() {
     ui.frame();
     let picked: Vec<String> = drawn_tables(&mut ui).into_iter().take(2).collect();
     for t in &picked {
-        ui.click(&format!("dialog-tables-{t}"));
+        ui.click(&format!("dialog-tables-row-{t}"));
         ui.frame();
     }
     let folder = ui.home.home.join("shop-out");
@@ -904,11 +901,11 @@ fn tables_open_with_none_ticked_and_name_the_file() {
     ui.hover_away();
     let first = drawn_tables(&mut ui).first().cloned().unwrap_or_default();
     assert!(first.contains('.'), "schema.table: {first}");
-    ui.click(&format!("dialog-tables-{first}"));
+    ui.click(&format!("dialog-tables-row-{first}"));
     ui.frame();
     assert_eq!(unstamped(&file_name(&mut ui)), format!("{first}.dump"), "one table: its name");
     let second = drawn_tables(&mut ui).get(1).cloned().unwrap_or_default();
-    ui.click(&format!("dialog-tables-{second}"));
+    ui.click(&format!("dialog-tables-row-{second}"));
     ui.frame();
     assert_eq!(unstamped(&file_name(&mut ui)), "dbee-2-tables.dump");
     assert!(enabled(&mut ui, "dialog-ok"));
@@ -988,7 +985,7 @@ fn a_failed_database_export_says_why_and_details_shows_the_tools_output() {
     assert_eq!(ui.value("dialog-tool")["state"], json!("found"), "the real pg_dump");
     ui.click("dialog-scope-tables");
     ui.frame();
-    let row = format!("dialog-tables-scratch.{}", table.0);
+    let row = format!("dialog-tables-row-scratch.{}", table.0);
     ui.focus("dialog-tables-all");
     // The keyboard walks the list down to the table and ticks it.
     for _ in 0..2_000 {

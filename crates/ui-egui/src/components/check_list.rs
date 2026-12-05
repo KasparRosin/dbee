@@ -267,13 +267,15 @@ fn row(ui: &Ui, list: Id, row: usize, rect: Rect, tick: Tick, schema: Option<&st
 }
 
 /// Tags what `shown` drew under `prefix`: `<prefix>-all` (`all`, `none`, `mixed`), each drawn row
-/// `<prefix>-<schema.name>` (ticked or not) and `<prefix>-count` (`3 of 48`).
+/// `<prefix>-row-<schema.name>` (ticked or not) and `<prefix>-count` (`3 of 48`). The rows have
+/// their own part of the id, so a table named `all` or `count` does not take All's or the
+/// count's.
 pub(crate) fn tag(tags: &mut Tags, prefix: &str, items: &[Item<'_>], ticked: &[bool], shown: &Shown) {
     tags.tag_value(&format!("{prefix}-all"), &shown.all, all_state(ticked));
     tags.tag_value(&format!("{prefix}-count"), &shown.count, count_words(ticked));
     for (i, r) in &shown.rows {
         if let (Some(item), Some(on)) = (items.get(*i), ticked.get(*i)) {
-            tags.tag_value(&format!("{prefix}-{}", item.key()), r, *on);
+            tags.tag_value(&format!("{prefix}-row-{}", item.key()), r, *on);
         }
     }
 }
@@ -389,8 +391,28 @@ mod tests {
         let tags = &h.state().tags;
         assert_eq!(tags.value("dialog-tables-all"), Some(&serde_json::json!("mixed")));
         assert_eq!(tags.value("dialog-tables-count"), Some(&serde_json::json!("1 of 3")));
-        assert_eq!(tags.value("dialog-tables-public.Orders"), Some(&serde_json::json!(true)), "the name as written");
-        assert_eq!(tags.value("dialog-tables-notes"), Some(&serde_json::json!(false)), "no schema: the name alone");
+        assert_eq!(tags.value("dialog-tables-row-public.Orders"), Some(&serde_json::json!(true)), "the name as written");
+        assert_eq!(tags.value("dialog-tables-row-notes"), Some(&serde_json::json!(false)), "no schema: the name alone");
+    }
+
+    #[test]
+    fn a_table_named_all_or_count_gets_its_own_row_id() {
+        struct S {
+            ticked: Vec<bool>,
+            tags: Tags,
+        }
+        let mut h = harness_in(vec2(500.0, 400.0), Theme::Light, S { ticked: vec![true, false], tags: Tags::default() }, |ui, s| {
+            let items = [Item { schema: None, name: "all" }, Item { schema: None, name: "count" }];
+            s.tags.begin_frame();
+            let shown = CheckList::new("t", "Tables", &items, &mut s.ticked).show(ui);
+            tag(&mut s.tags, "dialog-tables", &items, &s.ticked, &shown);
+        });
+        h.run_steps(2);
+        let tags = &h.state().tags;
+        assert_eq!(tags.value("dialog-tables-all"), Some(&serde_json::json!("mixed")), "the All box keeps its id");
+        assert_eq!(tags.value("dialog-tables-count"), Some(&serde_json::json!("1 of 2")), "the count keeps its id");
+        assert_eq!(tags.value("dialog-tables-row-all"), Some(&serde_json::json!(true)), "the table named all");
+        assert_eq!(tags.value("dialog-tables-row-count"), Some(&serde_json::json!(false)), "the table named count");
     }
 
     #[test]
