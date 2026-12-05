@@ -831,6 +831,7 @@ fn export_tables_writes_one_file_each() {
 /// says so. A file kept aside by a process that still runs is left alone.
 #[test]
 fn a_kept_aside_file_of_a_gone_process_is_put_back() {
+    dbee_testkit::require_testdb!();
     let t = dbee_testkit::targets_of(&[dbee_testkit::Kind::Sqlite]).pop().expect("the SQLite seed");
     let schema = t.schema("scratch");
     let a = unique("export_a");
