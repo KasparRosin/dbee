@@ -734,3 +734,34 @@ fn the_probe_runs_the_checked_file_not_the_link() {
     let ran = log_lines(&log);
     assert!(!ran.is_empty() && ran.iter().all(|l| l.starts_with(&*real.to_string_lossy())), "ran: {ran:?}");
 }
+
+/// A MySQL-family tool loads client plugins from `<its folder>/../lib/plugin`: a plugin folder,
+/// or a plugin in it, that others can write makes the tool one others could change, and it is
+/// not run.
+#[test]
+fn a_tool_whose_plugin_folder_or_plugin_others_can_write_is_not_run() {
+    for (name, folder_mode, file_mode) in [("trust-plugins", 0o777, 0o644), ("trust-plugin", 0o755, 0o666)] {
+        let root = scratch(name);
+        let log = root.join("ran.log");
+        let bin = root.join("bin");
+        stub(&bin, "mysqldump", MYSQLDUMP, Some(&log));
+        let plugins = root.join("lib").join("plugin");
+        std::fs::create_dir_all(&plugins).unwrap();
+        let plugin = plugins.join("auth.so");
+        std::fs::write(&plugin, b"").unwrap();
+        chmod(&plugin, file_mode);
+        chmod(&plugins, folder_mode);
+        let (found, ran) = search_one(&bin, &log);
+        chmod(&plugins, 0o755);
+        let bad = if file_mode == 0o666 { plugin } else { plugins };
+        assert_not_trusted(&found, ran, &bad);
+    }
+    // A clean plugin folder is no reason.
+    let root = scratch("trust-plugins-clean");
+    let log = root.join("ran.log");
+    let bin = root.join("bin");
+    stub(&bin, "mysqldump", MYSQLDUMP, Some(&log));
+    std::fs::create_dir_all(root.join("lib").join("plugin")).unwrap();
+    let (found, ran) = search_one(&bin, &log);
+    assert!(ran && found.not_trusted.is_none(), "{found:?}");
+}
