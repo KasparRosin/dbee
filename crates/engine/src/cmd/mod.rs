@@ -253,6 +253,10 @@ pub(crate) fn dialog_param(params: &Json) -> Result<bool, EngineError> {
 /// naming the path.
 pub(crate) fn transfer_path(s: &Session, params: &Json, key: &str) -> Result<Option<std::path::PathBuf>, EngineError> {
     let Some(path) = p::opt_path(params, key)? else { return Ok(None) };
+    // Said as what it is, before an isolated run's folder check, which cannot resolve it.
+    if let Some(e) = crate::transfers::name_too_long(&path) {
+        return Err(e);
+    }
     if let Some(allowed) = s.allowed_dirs.as_deref() {
         crate::allowed_file(allowed, &path).map_err(|e| EngineError::Db {
             code: "config",

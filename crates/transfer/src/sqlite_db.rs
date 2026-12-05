@@ -228,13 +228,13 @@ impl<W: Write + Send + 'static> Dump<W> {
         }
         let others = self
             .rows(
-                "SELECT sql FROM sqlite_schema WHERE sql IS NOT NULL AND type IN ('index', 'trigger', 'view') \
+                "SELECT name, sql FROM sqlite_schema WHERE sql IS NOT NULL AND type IN ('index', 'trigger', 'view') \
                  AND tbl_name NOT LIKE 'sqlite\\_%' ESCAPE '\\' ORDER BY rowid",
             )
             .await?;
         for row in others {
-            if let Some(Some(sql)) = row.first() {
-                self.statement(sql);
+            if let [Some(name), Some(sql)] = row.as_slice() {
+                self.statement(name, sql)?;
             }
         }
         let pragmas = self.rows("SELECT (SELECT user_version FROM pragma_user_version), (SELECT application_id FROM pragma_application_id)").await?;
@@ -258,7 +258,7 @@ impl<W: Write + Send + 'static> Dump<W> {
             return Err(DumpError::Stopped);
         }
         self.progress.set_object(Some(t.name.clone()));
-        self.statement(&t.sql);
+        self.statement(&t.name, &t.sql)?;
         self.dumped.tables = self.dumped.tables.saturating_add(1);
         if t.virtual_table && contentless_fts5(&t.sql) {
             self.dumped.warnings.push(DumpWarning::ContentlessFullText { table: t.name.clone() });
@@ -349,15 +349,15 @@ impl<W: Write + Send + 'static> Dump<W> {
     }
 
     /// A schema object's SQL as a statement: a line comment at its end gets a line break first.
-    fn statement(&mut self, sql: &str) {
-        self.text.push_str(sql);
-        let comment_last = tokenize(Dialect::Sqlite, sql)
-            .last()
-            .is_some_and(|t| t.kind == TokenKind::Comment && sql.get(t.range.clone()).is_some_and(|c| c.starts_with("--")));
-        if comment_last {
-            self.text.push('\n');
-        }
-        self.text.push_str(";\n");
+    fn statement(&mut self, name: &str, sql: &str) -> Result<(), DumpError> {
+        let written = schema_statement(sql).ok_or_else(|| {
+            DumpError::Invalid(format!(
+                "the schema entry of {name} is not one CREATE statement alone, so a load of the file could run more than it: \
+                 dbee did not export the database"
+            ))
+        })?;
+        self.text.push_str(&written);
+        Ok(())
     }
 
     /// A small read's rows (the schema, pragmas, counters), within the catalog's caps.
@@ -368,6 +368,37 @@ impl<W: Write + Send + 'static> Dump<W> {
         }
         Ok(set.rows)
     }
+}
+
+/// A schema object's SQL as the file holds it, ended by `;`: a line comment at its end gets a
+/// line break first. `None` for SQL that a load could read as more than the object: SQLite reads
+/// only the first statement of a `sqlite_schema` row and ignores what follows it, so a file made
+/// by hand can hold more there (another statement, a comment or string left open into the next
+/// lines). Accepted is one statement by dbee's splitter that starts with `CREATE` at its first
+/// byte and ends at dbee's `;`, and in which no line starts with `.`: the `sqlite3` shell reads
+/// such a line as a command of its own (`.shell` runs a program) wherever it takes no statement
+/// to be open, so even a statement end the shell would see earlier than dbee's splitter leaves
+/// no line it could run as one. SQLite itself stores every schema entry from `CREATE` on.
+fn schema_statement(sql: &str) -> Option<String> {
+    let starts_create =
+        sql.get(..6).is_some_and(|head| head.eq_ignore_ascii_case("create")) && sql.as_bytes().get(6).is_some_and(u8::is_ascii_whitespace);
+    let dot_line = sql.lines().skip(1).any(|line| line.trim_start_matches([' ', '\t', '\r', '\x0c', '\x0b']).starts_with('.'));
+    if !starts_create || dot_line {
+        return None;
+    }
+    let mut written = sql.to_owned();
+    let comment_last = tokenize(Dialect::Sqlite, sql)
+        .last()
+        .is_some_and(|t| t.kind == TokenKind::Comment && sql.get(t.range.clone()).is_some_and(|c| c.starts_with("--")));
+    if comment_last {
+        written.push('\n');
+    }
+    written.push_str(";\n");
+    // What follows the `;` must read as a statement of its own.
+    let probe = format!("{written}SELECT 1;");
+    let ranges = dbee_sql::lexer::statements(Dialect::Sqlite, &probe);
+    let next = ranges.get(1).and_then(|r| probe.get(r.clone()));
+    (ranges.len() == 2 && ranges.first().is_some_and(|r| r.start == 0) && next == Some("SELECT 1")).then_some(written)
 }
 
 /// Writes `pending`, then each row `rx` brings as an `INSERT`, until the stream ends; the rows and
@@ -585,6 +616,33 @@ mod tests {
         assert!(literal("integer", Some("1; DROP")).is_err());
         assert!(literal("blob", Some("'); DROP")).is_err());
         assert!(literal("real", Some("1); DROP")).is_err());
+    }
+
+    #[test]
+    fn schema_sql_is_one_statement_or_refused() {
+        assert_eq!(schema_statement("CREATE TABLE t(a)").unwrap(), "CREATE TABLE t(a);\n");
+        assert_eq!(schema_statement("CREATE TABLE t(a,\n  b)").unwrap(), "CREATE TABLE t(a,\n  b);\n");
+        assert_eq!(schema_statement("CREATE TABLE t(a) -- note").unwrap(), "CREATE TABLE t(a) -- note\n;\n");
+        assert_eq!(
+            schema_statement("CREATE TRIGGER tr AFTER INSERT ON t BEGIN DELETE FROM u; END").unwrap(),
+            "CREATE TRIGGER tr AFTER INSERT ON t BEGIN DELETE FROM u; END;\n"
+        );
+        for hostile in [
+            "CREATE TABLE t(a); DROP TABLE u",
+            "CREATE TABLE t(a) /* open",
+            "CREATE TABLE t(a, 'open",
+            "CREATE TABLE t(a, \"open",
+            "CREATE TRIGGER tr AFTER INSERT ON t BEGIN DELETE FROM u;",
+            "CREATE TABLE t(a);\n.shell touch x",
+            "CREATE TABLE t(a, b CHECK (b <> '\n.shell touch x'))",
+            "CREATE TABLE t(a /*\n  .system x */)",
+            "\n.shell touch x\nCREATE TABLE t(a)",
+            ".shell touch x",
+            "SELECT 1",
+            "CREATETABLE t(a)",
+        ] {
+            assert_eq!(schema_statement(hostile), None, "{hostile}");
+        }
     }
 
     #[test]

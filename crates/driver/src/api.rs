@@ -265,6 +265,12 @@ pub trait Connection: Send + Sync + 'static {
     fn stream<'a>(&'a self, _sql: &'a str, _out: RowsOut) -> DbFuture<'a, StreamEnd> {
         Box::pin(async { Err(DbError::Other("this connection cannot stream rows yet".into())) })
     }
+    /// Sets the session setting `name` to `value`, both sent as bound values in one statement,
+    /// so no text of theirs is read as SQL and no session setting changes how they are read.
+    /// Drivers without settings of this kind refuse.
+    fn set_setting<'a>(&'a self, _name: &'a str, _value: &'a str) -> DbFuture<'a, ()> {
+        Box::pin(async { Err(DbError::Other("this connection has no settings set by value".into())) })
+    }
     /// Whether the session is in a transaction, as the server reported it at the end of the last
     /// operation: Postgres in each ReadyForQuery, MySQL and MariaDB in each OK and EOF packet (an
     /// error's packet has no report, so the driver asks with a ping), SQLite in its autocommit flag.

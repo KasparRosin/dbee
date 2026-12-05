@@ -87,6 +87,10 @@ impl Connection for PgConnection {
     fn transaction(&self) -> BoxFuture<'_, TransactionState> {
         Box::pin(PgConnection::transaction(self))
     }
+
+    fn set_setting<'a>(&'a self, name: &'a str, value: &'a str) -> DbFuture<'a, ()> {
+        Box::pin(query::set_setting(self, name, value))
+    }
 }
 
 impl Cancel for Canceller {

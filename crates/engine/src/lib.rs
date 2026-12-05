@@ -615,7 +615,7 @@ impl Session {
 
     /// A JSON summary for agents and tests (`document.inspect`): the screen, the database types
     /// the session can open (`kinds`, their ids), the active tab's connection and every open one,
-    /// the tabs and the active one in detail, the update's state, the running jobs, and M4's
+    /// the tabs and the active one in detail (`query`, `table` or `import`), the update's state, the running jobs, and M4's
     /// transfers (`transfers`, `lastTransfer`, `tools` per connection, `leftovers`). Never contains a
     /// secret.
     pub fn inspect(&self) -> Json {
@@ -631,6 +631,10 @@ impl Session {
             Some(Tab::Table(t)) => cmd::table::summary(self, t),
             _ => Json::Null,
         };
+        let import = match active {
+            Some(Tab::Import(i)) => cmd::import::summary(i),
+            _ => Json::Null,
+        };
         json!({
             "screen": st.screen,
             "kinds": self.kinds(),
@@ -642,6 +646,7 @@ impl Session {
             "active": st.active,
             "query": query,
             "table": table,
+            "import": import,
             "selection": view::selection_json(active),
             "value": self.value_view_shared().map_or(Json::Null, |v| view::summary(&v)),
             "update": self.update_json(),

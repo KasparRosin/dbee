@@ -291,6 +291,7 @@ fn export_to_an_unwritable_folder_is_a_file_error() {
     assert_eq!(keys(&e.data()), ["os", "path"]);
     assert_eq!(e.data()["path"], json!(path));
     assert!(!e.to_string().contains('\n'), "{e}");
+    assert_eq!(e.to_string(), format!("dbee can't write {}: its folder is not there.", path.display()), "plain words");
     assert_eq!(s.inspect()["transfers"], json!([]));
     // A folder where a file goes is not replaced, even with force.
     std::fs::create_dir(folder.0.join("dir.csv")).unwrap();
@@ -834,6 +835,62 @@ fn export_tables_progress_and_cancel() {
     until_statement_gone(&t, &view);
 }
 
+/// Several tables on `mysql80` into a folder the export makes, held on its second table until
+/// `end` stops it: the job's error, then nothing is left, the folder neither.
+fn unfinished_into_a_new_folder(end: impl FnOnce(&mut Session)) -> String {
+    let t = mysql80();
+    let (_view_guard, view, key) = held_view(&t);
+    let a = unique("export_a");
+    let _a = scratch_table(&t, &a, "CREATE TABLE {t} (id INT PRIMARY KEY)");
+    q(&t, &format!("INSERT INTO scratch.{a} VALUES (1), (2)"));
+    let mut s = connected(&t);
+    let outer = Folder::new();
+    let folder = outer.0.join("made");
+    let hold = t.hold_lock(&key).unwrap();
+    let job = started(s.execute("schema.exportTables", json!({ "schema": "scratch", "tables": [a, view], "folder": folder })));
+    transfer_until(&mut s, "5,002 rows written", |t| t["rows"] == HELD_ROWS + 2);
+    end(&mut s);
+    let code = match s.wait(job, T) {
+        Ok(v) => format!("answered {v}"),
+        Err(e) => e.code().to_owned(),
+    };
+    // A job whose connection closed may end after its answer was dropped: give it the time a
+    // stop takes.
+    let deadline = Instant::now() + T;
+    while folder.exists() && Instant::now() < deadline {
+        s.pump();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        !folder.exists(),
+        "the folder it made is gone: {:?}",
+        std::fs::read_dir(&folder).map(|d| d.flatten().map(|e| e.file_name()).collect::<Vec<_>>())
+    );
+    assert_eq!(outer.names(), Vec::<String>::new());
+    drop(hold);
+    until_statement_gone(&t, &view);
+    code
+}
+
+/// CANCEL while a several-table export runs into a folder it made.
+#[test]
+fn an_unfinished_export_removes_the_empty_folder_it_made_on_cancel() {
+    dbee_testkit::require_testdb!();
+    let code = unfinished_into_a_new_folder(|s| {
+        run(s, "export.cancel", json!({}));
+    });
+    assert_eq!(code, "cancelled");
+}
+
+/// A disconnect that stops a several-table export running into a folder it made.
+#[test]
+fn an_unfinished_export_removes_the_empty_folder_it_made_on_close() {
+    dbee_testkit::require_testdb!();
+    unfinished_into_a_new_folder(|s| {
+        run(s, "connection.close", json!({ "force": true }));
+    });
+}
+
 /// Through the test sshd on `pgnew` and `mariadbnew`: a filtered tab and several tables.
 #[test]
 fn table_export_through_the_sshd_per_family() {
@@ -859,4 +916,121 @@ fn table_export_through_the_sshd_per_family() {
             run(&mut s, "schema.exportTables", json!({ "schema": "scratch", "tables": [table], "folder": folder.0.join("all"), "format": "jsonl" }));
         assert_eq!(done["rows"], json!(1000), "{}", server.name);
     }
+}
+
+/// Several tables with `force` over files that were there: when a later file cannot be placed (a
+/// file of its name appeared during the export), the files placed before it give their place back
+/// to the user's files, which keep their content.
+#[test]
+fn a_failed_move_keeps_the_files_that_were_there() {
+    dbee_testkit::require_testdb!();
+    let t = mysql80();
+    let (_view_guard, view, key) = held_view(&t);
+    let a = unique("export_a");
+    let _a = scratch_table(&t, &a, "CREATE TABLE {t} (id INT PRIMARY KEY)");
+    q(&t, &format!("INSERT INTO scratch.{a} VALUES (1), (2)"));
+    let mut s = connected(&t);
+    let folder = Folder::new();
+    let kept = folder.0.join(format!("scratch.{a}.csv"));
+    std::fs::write(&kept, "keep\n").unwrap();
+    let hold = t.hold_lock(&key).unwrap();
+    let job = started(s.execute("schema.exportTables", json!({ "schema": "scratch", "tables": [a, view], "folder": folder.0, "force": true })));
+    transfer_until(&mut s, "5,002 rows written", |t| t["rows"] == HELD_ROWS + 2);
+    // The second table's file appears while the export runs: it is never replaced.
+    let late = folder.0.join(format!("scratch.{view}.csv"));
+    std::fs::write(&late, "theirs\n").unwrap();
+    drop(hold);
+    let e = s.wait(job, T).unwrap_err();
+    assert_eq!(e.code(), "file", "{e}");
+    assert_eq!(std::fs::read_to_string(&kept).unwrap(), "keep\n", "the user's file is back as it was");
+    assert_eq!(std::fs::read_to_string(&late).unwrap(), "theirs\n");
+    let mut names = folder.names();
+    names.sort();
+    let mut want = vec![format!("scratch.{a}.csv"), format!("scratch.{view}.csv")];
+    want.sort();
+    assert_eq!(names, want, "no part file and no file set aside left");
+    until_statement_gone(&t, &view);
+}
+
+/// The dialog data of `command` with `params` and `dialog: true`.
+fn dialog_data(s: &mut Session, command: &str, mut params: Json) -> Json {
+    params["dialog"] = json!(true);
+    s.take_ui_requests();
+    run(s, command, params);
+    match s.take_ui_requests().pop() {
+        Some(dbee_engine::UiRequest::Dialog { data, .. }) => data,
+        other => panic!("{command}: no dialog: {other:?}"),
+    }
+}
+
+/// The folder every export dialog proposes is `folder`; `suggested` is the name proposed in it.
+#[test]
+fn every_export_dialog_names_its_folder_folder() {
+    dbee_testkit::require_testdb!();
+    common::for_sqlite(|t, s| {
+        let schema = t.schema("shop");
+        let table = dialog_data(s, "table.export", json!({ "schema": schema, "table": "customers" }));
+        let tables = dialog_data(s, "schema.exportTables", json!({ "schema": schema }));
+        run(s, "tab.newQuery", json!({ "text": "SELECT 1 AS one" }));
+        run(s, "query.run", json!({}));
+        let query = dialog_data(s, "query.export", json!({}));
+        for data in [&table, &tables, &query] {
+            assert!(data.get("folder").is_some() && data.get("suggestedFolder").is_none(), "{data}");
+            assert!(data["suggested"].as_str().is_some_and(|n| !n.is_empty() && !n.contains('/')), "{data}");
+        }
+    });
+}
+
+/// The query export dialog sends the table name a SQL file's INSERTs would name.
+#[test]
+fn query_export_dialog_sends_sql_table() {
+    dbee_testkit::require_testdb!();
+    common::for_sqlite(|_, s| {
+        run(s, "tab.newQuery", json!({ "text": "SELECT 1 AS one" }));
+        run(s, "query.run", json!({}));
+        let data = dialog_data(s, "query.export", json!({}));
+        assert!(data["sqlTable"].as_str().is_some_and(|n| !n.is_empty()), "{data}");
+        let n = data["sqlTable"].as_str().unwrap();
+        assert!(data["suggested"].as_str().unwrap().starts_with(n), "{data}");
+    });
+}
+
+/// The table export dialog says whose rows it exports: `tab` when they are a table tab's (its
+/// filters and sort), absent when they are the whole table's.
+#[test]
+fn table_export_dialog_says_tab_or_table() {
+    dbee_testkit::require_testdb!();
+    common::for_sqlite(|t, s| {
+        let schema = t.schema("shop");
+        let whole = dialog_data(s, "table.export", json!({ "schema": schema, "table": "customers" }));
+        assert!(whole.get("tab").is_none(), "{whole}");
+        let opened = common::open_table(s, schema, "customers");
+        let tab = opened["tab"].clone();
+        let of_tab = dialog_data(s, "table.export", json!({}));
+        assert_eq!(of_tab["tab"], tab, "{of_tab}");
+    });
+}
+
+/// A table whose name is 300 bytes: its file's name is cut to the file system's 255 and the part
+/// file beside it is short, so the export writes it; the single table's suggested name is cut
+/// the same way.
+#[test]
+fn export_tables_writes_a_300_byte_table_name() {
+    dbee_testkit::require_testdb!();
+    common::for_sqlite(|t, s| {
+        let prefix = unique("long");
+        let table = format!("{prefix}{}", "x".repeat(300 - prefix.len()));
+        let _t = scratch_table(t, &table, "CREATE TABLE {t} (id INT PRIMARY KEY)");
+        let schema = t.schema("scratch");
+        q(t, &format!("INSERT INTO {schema}.{table} VALUES (1)"));
+        run(s, "schema.refresh", json!({}));
+        let folder = Folder::new();
+        let done = run(s, "schema.exportTables", json!({ "schema": schema, "tables": [table], "folder": folder.0, "format": "csv" }));
+        assert_eq!(done["rows"], 1, "{done}");
+        let names = folder.names();
+        assert_eq!(names.len(), 1, "{names:?}");
+        assert!(names[0].len() <= 255 && names[0].ends_with(".csv"), "{names:?}");
+        let data = dialog_data(s, "table.export", json!({ "schema": schema, "table": table }));
+        assert!(data["suggested"].as_str().is_some_and(|n| !n.is_empty() && n.len() <= 255), "{data}");
+    });
 }
