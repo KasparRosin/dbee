@@ -207,7 +207,7 @@ pub(crate) fn ended(command: &str, params: &Json, result: &Result<Json, EngineEr
             let tables = if tables == 1 { "1 table".to_owned() } else { format!("{} tables", thousands(tables as u64)) };
             let rows = done["rows"].as_u64().unwrap_or(0);
             let rows = if rows == 1 { "1 row".to_owned() } else { format!("{} rows", thousands(rows)) };
-            let text = Words::from(format!("Exported {tables}, {rows}, to ")).name(name);
+            let text = Words::from(format!("Exported {tables}, {rows}, to ")).name(name).plain(".");
             Some(warned(Notice::new(Kind::Success, text).action("Open folder", "ui.showInFolder", json!({ "path": folder })), done))
         }
         Ok(done) => {
@@ -215,7 +215,7 @@ pub(crate) fn ended(command: &str, params: &Json, result: &Result<Json, EngineEr
             let name = std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             let rows = done["rows"].as_u64().unwrap_or(0);
             let count = if rows == 1 { "1 row".to_owned() } else { format!("{} rows", thousands(rows)) };
-            let text = Words::from(format!("Exported {count} to ")).name(name);
+            let text = Words::from(format!("Exported {count} to ")).name(name).plain(".");
             Some(warned(Notice::new(Kind::Success, text).action("Open folder", "ui.showInFolder", json!({ "path": path })), done))
         }
         Err(e) if e.code() == "cancelled" => None,

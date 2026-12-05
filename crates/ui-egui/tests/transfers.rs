@@ -256,7 +256,7 @@ fn export_writes_the_file_and_the_notice_opens_its_folder() {
     ui.frame();
     assert!(dialog(&mut ui).is_null(), "Enter presses EXPORT, which closes the dialog");
     ui.until("the notice", |ui| ui.tag("notice").is_some());
-    assert_eq!(ui.value("notice"), json!("Exported 48,210 rows to orders.csv"));
+    assert_eq!(ui.value("notice"), json!("Exported 48,210 rows to orders.csv."));
     assert_eq!(ui.value("notice-action"), json!("Open folder"));
     assert!(path.exists(), "the file is there");
     ui.click("notice-action");
@@ -524,7 +524,7 @@ fn several_tables_export_for_real_into_a_new_folder_and_say_their_counts() {
     ui.until("the notice", |ui| ui.tag("notice").is_some());
     let said = ui.value("notice");
     let said = said.as_str().unwrap_or_default();
-    assert!(said.starts_with("Exported 2 tables, ") && said.ends_with(" rows, to shop-out"), "{said}");
+    assert!(said.starts_with("Exported 2 tables, ") && said.ends_with(" rows, to shop-out."), "{said}");
     assert_eq!(ui.value("notice-action"), json!("Open folder"));
     for t in &picked {
         assert!(folder.join(format!("shop.{t}.csv")).exists(), "{t}'s file in the new folder");
@@ -656,7 +656,7 @@ fn a_table_exports_for_real_from_the_dialog() {
     ui.until("the notice", |ui| ui.tag("notice").is_some());
     let rows: u64 = dbee_testkit::psql(db.server("pg14").unwrap(), "SELECT count(*) FROM shop.orders").unwrap().trim().parse().unwrap();
     let said = ui.value("notice");
-    assert_eq!(said, json!(format!("Exported {} rows to orders-real.csv", thousands(rows))), "the notice counts the rows");
+    assert_eq!(said, json!(format!("Exported {} rows to orders-real.csv.", thousands(rows))), "the notice counts the rows");
     let text = std::fs::read_to_string(&path).unwrap();
     let mut lines = text.lines();
     assert!(lines.next().is_some_and(|header| header.split(',').next() == Some("id")), "a header row first: {:?}", text.lines().next());
@@ -1124,7 +1124,7 @@ fn a_query_result_exports_from_the_result_bar() {
     ui.frame();
     assert!(dialog(&mut ui).is_null(), "EXPORT started it");
     ui.until("the notice", |ui| ui.tag("notice").is_some());
-    assert_eq!(ui.value("notice"), json!("Exported 48,210 rows to result.sql"));
+    assert_eq!(ui.value("notice"), json!("Exported 48,210 rows to result.sql."));
 }
 
 /// While the query runs (its second statement here, the first one's result showing), the result
