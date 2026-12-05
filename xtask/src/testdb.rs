@@ -537,8 +537,9 @@ struct Found {
     exit_code: i64,
 }
 
-/// The containers in `docker inspect`'s output; an entry without a service label is not one.
-fn found_from_inspect(v: &Value) -> Vec<Found> {
+/// The containers `docker ps` listed (`ids`) as `docker inspect` reports them (`v`), and each
+/// listed one it does not report readably, as `<id> (<name>)`.
+fn found_from_inspect(ids: &[&str], v: &Value) -> (Vec<Found>, Vec<String>) {
     let text = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).map(str::to_owned);
     let one = |c: &Value| {
         let (config, state) = (c.get("Config")?, c.get("State")?);
@@ -557,23 +558,50 @@ fn found_from_inspect(v: &Value) -> Vec<Found> {
             exit_code: state.get("ExitCode").and_then(Value::as_i64).unwrap_or(-1),
         })
     };
-    v.as_array().map(|a| a.iter().filter_map(one).collect()).unwrap_or_default()
+    let reported = v.as_array().map(Vec::as_slice).unwrap_or_default();
+    let (mut found, mut unreadable) = (Vec::new(), Vec::new());
+    for id in ids {
+        let entry = reported.iter().find(|c| text(c, "Id").is_some_and(|full| full.starts_with(id)));
+        match entry.and_then(one) {
+            Some(f) => found.push(f),
+            None => unreadable.push(match entry.and_then(|c| text(c, "Name")) {
+                Some(name) => format!("{id} ({})", name.trim_start_matches('/')),
+                None => (*id).to_owned(),
+            }),
+        }
+    }
+    (found, unreadable)
 }
 
-/// The project's containers. None is an empty list.
-fn project_containers() -> Result<Vec<Found>, String> {
+/// Refuses when Docker listed containers it did not report readably: the decisions below would
+/// otherwise take them for absent, and with none left, for a project to make anew.
+fn refuse_unreadable(unreadable: &[String], what: &str) -> Result<(), String> {
+    if unreadable.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "`{what}` left the test servers alone: Docker lists containers of project {PROJECT} that `docker inspect` did not report \
+         readably ({}). Look at them with `docker inspect <id>`; when they are not what the other checkouts are using, \
+         remove them by hand (`docker rm -f <id>`) and run it again",
+        unreadable.join(", ")
+    ))
+}
+
+/// The project's containers, and those listed but not readable ([`found_from_inspect`]). None is
+/// two empty lists.
+fn project_containers() -> Result<(Vec<Found>, Vec<String>), String> {
     let mut ps = Command::new("docker");
     ps.stdin(Stdio::null()).args(["ps", "--all", "--quiet", "--filter", &format!("label=com.docker.compose.project={PROJECT}")]);
     let ids = run_captured(ps, "docker ps (the test servers' containers)")?;
     let ids: Vec<&str> = ids.split_whitespace().collect();
     if ids.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     }
     let mut inspect = Command::new("docker");
     inspect.stdin(Stdio::null()).arg("inspect").args(&ids);
     let out = run_captured(inspect, "docker inspect (the test servers' containers)")?;
     let v: Value = serde_json::from_str(&out).map_err(|e| format!("docker inspect: {e}"))?;
-    Ok(found_from_inspect(&v))
+    Ok(found_from_inspect(&ids, &v))
 }
 
 /// The compose file the containers were made from: one for all of them, else `Err`.
@@ -631,7 +659,8 @@ struct Plan {
     up: Option<PathBuf>,
 }
 
-/// `up`'s decision. `found` are the project's containers, `own` this checkout's compose file,
+/// `up`'s decision. `found` are the project's containers, `unreadable` those Docker listed but did
+/// not report readably (any refuses), `own` this checkout's compose file,
 /// `own_vars` its `compose.env` ([`existing_vars`]), and `owner_exists` whether the compose file
 /// the containers were made from is still there.
 ///
@@ -641,7 +670,8 @@ struct Plan {
 /// when containers exist, their own credentials are used, and only the checkout that made them
 /// runs `up` with its own file; another checkout runs it with that one, and only to start what
 /// does not run. Only a project without containers is cleaned or made new.
-fn plan_up(found: &[Found], own: &Path, own_vars: Option<ComposeVars>, owner_exists: bool) -> Result<Plan, String> {
+fn plan_up(found: &[Found], unreadable: &[String], own: &Path, own_vars: Option<ComposeVars>, owner_exists: bool) -> Result<Plan, String> {
+    refuse_unreadable(unreadable, "cargo xtask testdb up")?;
     let Some(owner) = owner(found)? else {
         return Ok(Plan { clean: own_vars.is_none(), vars: own_vars, up: Some(own.to_path_buf()) });
     };
@@ -671,7 +701,8 @@ fn plan_up(found: &[Found], own: &Path, own_vars: Option<ComposeVars>, owner_exi
 
 /// `down`'s decision: refused when no container was made in this checkout and one was made in
 /// another that is still there (`exists`), as other checkouts may be using them.
-fn check_down(found: &[Found], own: &Path, exists: impl Fn(&Path) -> bool) -> Result<(), String> {
+fn check_down(found: &[Found], unreadable: &[String], own: &Path, exists: impl Fn(&Path) -> bool) -> Result<(), String> {
+    refuse_unreadable(unreadable, "cargo xtask testdb down")?;
     if found.iter().any(|f| f.config_file == own) {
         return Ok(());
     }
@@ -755,9 +786,9 @@ pub fn up(root: &Path) -> Result<Env, String> {
     if !docker_available() {
         return Err("Docker is not available".into());
     }
-    let found = project_containers()?;
+    let (found, unreadable) = project_containers()?;
     let owner_exists = owner(&found).ok().flatten().is_some_and(Path::exists);
-    let plan = plan_up(&found, &compose_file(root), existing_vars(root), owner_exists)?;
+    let plan = plan_up(&found, &unreadable, &compose_file(root), existing_vars(root), owner_exists)?;
     if plan.clean {
         // New credentials and no containers: volumes from an earlier run hold other passwords and keys.
         let mut c = compose(root);
@@ -835,8 +866,9 @@ pub fn down(root: &Path) -> Result<(), String> {
     if !docker_available() {
         return Err("Docker is not available".into());
     }
-    let found = project_containers()?;
-    check_down(&found, &compose_file(root), Path::exists)?;
+    let (found, unreadable) = project_containers()?;
+    // A checkout whose existence cannot be read counts as there.
+    check_down(&found, &unreadable, &compose_file(root), |p| p.try_exists().unwrap_or(true))?;
     let mut c = compose(root);
     c.args(["down", "-v", "--remove-orphans"]);
     run_shown(c, "docker compose down -v")?;
@@ -1040,15 +1072,15 @@ mod tests {
         // servers run healthy, so `up` neither cleans nor runs `docker compose up`, and writes the
         // credentials the containers run with.
         for own in [None, Some(ComposeVars::new("other".into(), "other-phrase".into())), Some(running.clone())] {
-            let plan = plan_up(&project(MAIN, "pw"), Path::new(WORKTREE), own.clone(), true);
+            let plan = plan_up(&project(MAIN, "pw"), &[], Path::new(WORKTREE), own.clone(), true);
             assert_eq!(plan, Ok(Plan { vars: Some(running.clone()), clean: false, up: None }), "own {own:?}");
         }
         // A server that stopped is started with the compose file it was made from: from that path
         // and with those credentials `docker compose up` recreates none of the others.
-        let plan = plan_up(&stopped(project(MAIN, "pw"), "mysql57"), Path::new(WORKTREE), None, true);
+        let plan = plan_up(&stopped(project(MAIN, "pw"), "mysql57"), &[], Path::new(WORKTREE), None, true);
         assert_eq!(plan, Ok(Plan { vars: Some(running.clone()), clean: false, up: Some(MAIN.into()) }));
         // That checkout is gone: nothing is started from another path.
-        let gone = plan_up(&stopped(project(MAIN, "pw"), "mysql57"), Path::new(WORKTREE), None, false);
+        let gone = plan_up(&stopped(project(MAIN, "pw"), "mysql57"), &[], Path::new(WORKTREE), None, false);
         assert!(gone.as_ref().is_err_and(|e| e.contains(MAIN) && e.contains("testdb down")), "{gone:?}");
     }
 
@@ -1056,7 +1088,7 @@ mod tests {
     fn missing_compose_env_never_runs_down() {
         for found in [project(MAIN, "pw"), stopped(project(MAIN, "pw"), "pg14"), stopped(stopped(project(MAIN, "pw"), "sshd"), "pgnew")] {
             for own in [WORKTREE, MAIN] {
-                let plan = plan_up(&found, Path::new(own), None, true);
+                let plan = plan_up(&found, &[], Path::new(own), None, true);
                 assert!(plan.as_ref().is_ok_and(|p| !p.clean && p.vars.is_some()), "{own}: {plan:?}");
             }
         }
@@ -1065,10 +1097,10 @@ mod tests {
     #[test]
     fn up_with_no_containers_creates_them() {
         // Nothing runs, so nothing is disturbed: new credentials start from clean volumes.
-        let fresh = plan_up(&[], Path::new(WORKTREE), None, false);
+        let fresh = plan_up(&[], &[], Path::new(WORKTREE), None, false);
         assert_eq!(fresh, Ok(Plan { vars: None, clean: true, up: Some(WORKTREE.into()) }));
         let own = ComposeVars::new("pw".into(), "pp".into());
-        let again = plan_up(&[], Path::new(WORKTREE), Some(own.clone()), false);
+        let again = plan_up(&[], &[], Path::new(WORKTREE), Some(own.clone()), false);
         assert_eq!(again, Ok(Plan { vars: Some(own), clean: false, up: Some(WORKTREE.into()) }));
     }
 
@@ -1077,7 +1109,7 @@ mod tests {
         let running = ComposeVars::new("pw".into(), "pw-phrase".into());
         // Its own `up --build` applies its own edits; a compose.env with other credentials would
         // recreate every server on volumes holding the old password, so the containers' win.
-        let plan = plan_up(&project(MAIN, "pw"), Path::new(MAIN), Some(ComposeVars::new("x".into(), "y".into())), true);
+        let plan = plan_up(&project(MAIN, "pw"), &[], Path::new(MAIN), Some(ComposeVars::new("x".into(), "y".into())), true);
         assert_eq!(plan, Ok(Plan { vars: Some(running), clean: false, up: Some(MAIN.into()) }));
     }
 
@@ -1094,7 +1126,7 @@ mod tests {
         mixed[0].config_file = WORKTREE.into();
         for found in [other, partial, mixed] {
             for own in [WORKTREE, MAIN] {
-                let plan = plan_up(&found, Path::new(own), None, true);
+                let plan = plan_up(&found, &[], Path::new(own), None, true);
                 assert!(plan.as_ref().is_err_and(|e| e.contains("testdb down")), "{own}: {plan:?}");
             }
         }
@@ -1103,31 +1135,59 @@ mod tests {
     #[test]
     fn down_only_from_the_checkout_that_made_the_servers() {
         let all = |_: &Path| true;
-        assert_eq!(check_down(&project(MAIN, "pw"), Path::new(MAIN), all), Ok(()));
-        assert_eq!(check_down(&[], Path::new(WORKTREE), all), Ok(()));
-        let refused = check_down(&project(MAIN, "pw"), Path::new(WORKTREE), all);
+        assert_eq!(check_down(&project(MAIN, "pw"), &[], Path::new(MAIN), all), Ok(()));
+        assert_eq!(check_down(&[], &[], Path::new(WORKTREE), all), Ok(()));
+        let refused = check_down(&project(MAIN, "pw"), &[], Path::new(WORKTREE), all);
         assert!(refused.as_ref().is_err_and(|e| e.contains("made in /home/u/dbee and")), "{refused:?}");
         // That checkout is gone: no one else can take them down.
-        assert_eq!(check_down(&project(MAIN, "pw"), Path::new(WORKTREE), |_: &Path| false), Ok(()));
+        assert_eq!(check_down(&project(MAIN, "pw"), &[], Path::new(WORKTREE), |_: &Path| false), Ok(()));
         // Made from two compose files, this one among them.
         let mut mixed = project(MAIN, "pw");
         mixed[0].config_file = WORKTREE.into();
-        assert_eq!(check_down(&mixed, Path::new(WORKTREE), all), Ok(()));
+        assert_eq!(check_down(&mixed, &[], Path::new(WORKTREE), all), Ok(()));
+    }
+
+    #[test]
+    fn unreadable_containers_refuse_up() {
+        // Docker listed a container that could not be read: "no containers" or "all healthy" would
+        // be a guess, and the guess that nothing runs is the one that removes the servers.
+        let unreadable = ["0123456789ab (dbee-testdb-pg14-1)".to_owned()];
+        for found in [Vec::new(), project(MAIN, "pw")] {
+            for (own, own_vars) in [(WORKTREE, None), (MAIN, Some(ComposeVars::new("pw".into(), "pp".into())))] {
+                let plan = plan_up(&found, &unreadable, Path::new(own), own_vars, true);
+                assert!(plan.as_ref().is_err_and(|e| e.contains("0123456789ab (dbee-testdb-pg14-1)")), "{own}: {plan:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn unreadable_containers_refuse_down() {
+        let unreadable = ["0123456789ab".to_owned()];
+        for found in [Vec::new(), project(MAIN, "pw")] {
+            for own in [WORKTREE, MAIN] {
+                let down = check_down(&found, &unreadable, Path::new(own), |_: &Path| false);
+                assert!(down.as_ref().is_err_and(|e| e.contains("0123456789ab")), "{own}: {down:?}");
+            }
+        }
     }
 
     #[test]
     fn containers_from_docker_inspect() {
         let v: Value = serde_json::from_str(
-            r#"[{"Config":{"Image":"postgres:14-alpine","Env":["POSTGRES_PASSWORD=pw","PATH=/bin"],
+            r#"[{"Id":"aaaaaaaaaaaa0000","Name":"/dbee-testdb-pg14-1",
+                 "Config":{"Image":"postgres:14-alpine","Env":["POSTGRES_PASSWORD=pw","PATH=/bin"],
                   "Labels":{"com.docker.compose.service":"pg14","com.docker.compose.project.config_files":"/r/xtask/testdb/compose.yml"}},
                  "State":{"Status":"running","ExitCode":0,"Health":{"Status":"healthy"}}},
-                {"Config":{"Image":"dbee-testdb-tools:local","Env":null,
+                {"Id":"bbbbbbbbbbbb0000","Name":"/dbee-testdb-init-1",
+                 "Config":{"Image":"dbee-testdb-tools:local","Env":null,
                   "Labels":{"com.docker.compose.service":"init","com.docker.compose.project.config_files":"/r/xtask/testdb/compose.yml"}},
                  "State":{"Status":"exited","ExitCode":0}},
-                {"Config":{"Image":"x","Labels":{}},"State":{"Status":"running","ExitCode":0}}]"#,
+                {"Id":"cccccccccccc0000","Name":"/dbee-testdb-sshd-1",
+                 "Config":{"Image":"x","Labels":{"com.docker.compose.service":"sshd"}},"State":{"Status":"running","ExitCode":0}}]"#,
         )
         .unwrap();
-        let found = found_from_inspect(&v);
+        let ids = ["aaaaaaaaaaaa", "bbbbbbbbbbbb", "cccccccccccc", "dddddddddddd"];
+        let (found, unreadable) = found_from_inspect(&ids, &v);
         assert_eq!(found.len(), 2, "{found:?}");
         assert_eq!(found[0].service, "pg14");
         assert_eq!(found[0].config_file, PathBuf::from("/r/xtask/testdb/compose.yml"));
@@ -1135,6 +1195,13 @@ mod tests {
         assert_eq!((found[0].state.as_str(), found[0].health.as_deref()), ("running", Some("healthy")));
         assert_eq!((found[1].service.as_str(), found[1].state.as_str(), found[1].health.as_deref(), found[1].exit_code), ("init", "exited", None, 0));
         assert!(found[1].env.is_empty());
+        // Listed but without its compose file label, and listed but not reported at all.
+        assert_eq!(unreadable, ["cccccccccccc (dbee-testdb-sshd-1)", "dddddddddddd"]);
+        // Output that is not a list of containers reads none of them.
+        assert_eq!(
+            found_from_inspect(&ids[..2], &json!({"Id": "aaaaaaaaaaaa"})),
+            (Vec::new(), vec!["aaaaaaaaaaaa".to_owned(), "bbbbbbbbbbbb".to_owned()])
+        );
     }
 
     #[test]
