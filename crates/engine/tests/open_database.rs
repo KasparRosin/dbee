@@ -82,3 +82,27 @@ fn stored_password_rule_holds() {
     let c = only(&s);
     assert_eq!((c["ssh"].clone(), c["kind"].clone(), c["name"].clone()), (json!(false), json!("postgres"), json!(pg14_config().name)));
 }
+
+#[test]
+fn a_failed_open_leaves_the_old_connection_open() {
+    require_testdb!();
+    let mut s = session();
+    open(&mut s, json!({ "config": pg14_config(), "password": pw() }));
+    let before = only(&s)["id"].clone();
+    let missing = dbee_testkit::unique("no_such_db");
+    let e = s.run_blocking("connection.openDatabase", json!({ "database": missing }), T).unwrap_err();
+    assert!(e.to_string().contains(&missing), "{e}");
+    let c = only(&s);
+    assert_eq!((c["id"].clone(), c["database"].clone()), (before, json!("dbee")), "{c}");
+    // It still answers.
+    s.execute("tab.newQuery", json!({ "text": "select 1" })).unwrap();
+}
+
+#[test]
+fn sqlite_has_no_other_database_to_open() {
+    common::for_sqlite(|_, s| {
+        let e = s.run_blocking("connection.openDatabase", json!({ "database": "other" }), T).unwrap_err();
+        assert!(e.to_string().contains("no other database to open"), "{e}");
+        assert_eq!(connections(s).len(), 1);
+    });
+}

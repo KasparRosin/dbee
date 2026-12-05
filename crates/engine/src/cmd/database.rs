@@ -775,6 +775,9 @@ fn open_database(s: &mut Session, params: &Json) -> Result<Outcome, EngineError>
         return Err(bad("`database` must name a database"));
     }
     let force = p::bool_or(params, "force", false)?;
+    if s.state.connection(Which::Id(id)).is_some_and(|c| c.config.kind == DbKind::Sqlite) {
+        return Err(bad("a SQLite connection is one database file: there is no other database to open on it"));
+    }
     if !force {
         super::connection::close_questions(s, id, &format!("Open {database}?"), false)?;
     }

@@ -1245,9 +1245,10 @@ fn start_open(s: &mut Session, mut config: ConnectionConfig, create_file: bool, 
     Ok(Outcome::Started(job))
 }
 
-/// Closes connection `closing` and opens `config` in its place under a new id, unsaved, with
-/// `credentials` first and then what the secret store keeps for `config.id` (as [`reuse`] allows
-/// it): the open job of `connection.openDatabase`. Nothing is kept or saved.
+/// Opens `config` in place of connection `closing` under a new id, unsaved, with `credentials`
+/// first and then what the secret store keeps for `config.id` (as [`reuse`] allows it): the open
+/// job of `connection.openDatabase`. Nothing is kept or saved. `closing` closes only once the new
+/// connection is open: an open that fails or is cancelled leaves it as it was.
 pub(crate) fn reopen_unsaved(
     s: &mut Session,
     closing: ConnectionId,
@@ -1258,7 +1259,6 @@ pub(crate) fn reopen_unsaved(
     let allowed_dirs = may_reach(s, &config)?;
     let driver = driver_for(&s.drivers, config.kind)?;
     let saved = saved_settings(s, &config);
-    close_now(s, closing);
     let (env, store) = (s.ssh.clone(), s.secrets.clone());
     let job = s.spawn_attempt(OPEN, move |stop| async move {
         let creds = unless_stopped(&stop, fill_from_store(credentials, store, &config, saved)).await;
@@ -1268,7 +1268,12 @@ pub(crate) fn reopen_unsaved(
             None => Err(attempt_cancelled()),
         };
         let ask = Asked { keep: None, save: None };
-        let apply: Apply = Box::new(move |s: &mut Session| apply_open(s, config, creds.unwrap_or_default(), result, ask, &stop));
+        let apply: Apply = Box::new(move |s: &mut Session| {
+            if result.is_ok() && !stop.is_set() {
+                close_now(s, closing);
+            }
+            apply_open(s, config, creds.unwrap_or_default(), result, ask, &stop)
+        });
         apply
     });
     Ok(Outcome::Started(job))
