@@ -458,6 +458,14 @@ pub(crate) fn ask(app: &mut DbeeApp, e: &EngineError, rerun: Rerun) -> bool {
             };
             Dialog::Confirm { text, what: what.clone(), rerun }
         }
+        // Until the one-question prompt is drawn: its sentence, and a confirmation that closes.
+        Need::CloseLoses { .. } => {
+            let text = match rerun.origin {
+                Origin::Quit => quit_text(app, &rerun, message),
+                Origin::Menu | Origin::Page | Origin::Form(_) | Origin::KeyLine => Words::from(message.as_str()),
+            };
+            Dialog::Confirm { text, what: "closeLoses".into(), rerun }
+        }
         Need::EndTransaction { state, about, name, lost, running } => {
             let connection = closed_connection(app, rerun.command, &rerun.params).unwrap_or_else(|| name.clone());
             let quit = rerun.origin == Origin::Quit;
