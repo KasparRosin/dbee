@@ -37,7 +37,7 @@ use super::query::NO_RESULT;
 use super::table::NO_TABLE_TAB;
 use super::{CommandSpec, NO_QUERY_TAB, bad, connected, dialog_param, disabled, needed_connection, needed_path, needs_db, p};
 use crate::jobs::{Stop, stoppable};
-use crate::transfers::{Started, TransferFrom, TransferKind, cancelled, db_failed, file_failed};
+use crate::transfers::{Started, TransferFrom, TransferKind, Words, cancelled, db_failed, file_failed};
 use crate::{EngineError, Json, Need, Outcome, Session, Tab, TabId, UiRequest, Which};
 
 pub(crate) const SPECS: &[CommandSpec] = &[
@@ -95,9 +95,13 @@ fn export_enabled(s: &Session) -> Result<(), String> {
 
 /// [`export_enabled`] with a query tab active that shows a result, as the Query
 /// menu and the result bar's EXPORT need it.
+/// Why a query tab's result cannot be exported while its run goes.
+const QUERY_RUNNING: &str = "Wait for the query to finish.";
+
 fn result_exportable(s: &Session) -> Result<(), String> {
     export_enabled(s)?;
     match s.state.active_tab() {
+        Some(Tab::Query(q)) if q.running.is_some() => Err(QUERY_RUNNING.into()),
         Some(Tab::Query(q)) if q.shown_result().is_some() => Ok(()),
         Some(Tab::Query(_)) => Err(NO_RESULT.into()),
         _ => Err(NO_QUERY_TAB.into()),
@@ -150,7 +154,7 @@ fn table_export(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> 
             crate::Total::Exact(n) => Some(n),
             _ => None,
         });
-        let data = json!({
+        let mut data = json!({
             "connection": id,
             "schema": table.schema,
             "table": table.name,
@@ -161,6 +165,10 @@ fn table_export(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> 
             "folder": load_folder(s.config_dir.as_deref(), Folder::Export),
             "options": options_json(s),
         });
+        // The rows are this tab's, with its filters and sort; absent: the whole table's.
+        if let Some(t) = tab {
+            data["tab"] = json!(t.id);
+        }
         return open_dialog(s, "export", data);
     }
     file_params(params)?;
@@ -253,11 +261,17 @@ fn written_format(
 /// SQLite's `main.` left out, each name encoded as [`table_file`] does, so it is one file name.
 fn suggested_name(table: &TableRef, kind: Option<DbKind>, ext: &str) -> String {
     let name = file_name_part(&table.name);
-    let at = stamp();
-    match kind {
-        Some(DbKind::Sqlite) if table.schema == "main" => format!("{name}-{at}.{ext}"),
-        _ => format!("{}.{name}-{at}.{ext}", file_name_part(&table.schema)),
+    let stem = match kind {
+        Some(DbKind::Sqlite) if table.schema == "main" => name,
+        _ => format!("{}.{name}", not_a_device(file_name_part(&table.schema))),
+    };
+    let end = format!("-{}.{}", stamp(), file_name_part(ext));
+    // Cut to the longest name a file system takes, as the several tables' names are.
+    let mut keep = NAME_BYTES.saturating_sub(end.len()).min(stem.len());
+    while !stem.is_char_boundary(keep) {
+        keep -= 1;
     }
+    format!("{}{end}", &stem[..keep])
 }
 
 /// `2026-12-05-1430`: now, in UTC (dbee reads no time zone yet).
@@ -409,8 +423,8 @@ fn export_tables(s: &mut Session, params: &Json) -> Result<Outcome, EngineError>
             "connection": id,
             "schema": schema,
             "tables": tables,
-            "suggestedFolder": load_folder(s.config_dir.as_deref(), Folder::Export),
-            // The new folder the dialog proposes in `suggestedFolder`.
+            "folder": load_folder(s.config_dir.as_deref(), Folder::Export),
+            // The new folder the dialog proposes inside `folder`.
             "suggested": format!("{}-{}", not_a_device(file_name_part(&schema)), stamp()),
             "options": options_json(s),
         });
@@ -533,6 +547,20 @@ async fn export_several(
             return Err(e);
         }
     };
+    // Every file this export replaces is kept aside first, so that a failure while the files move
+    // into place puts each back as it was.
+    let mut asides = Asides::default();
+    if force {
+        for t in &tables {
+            if there.contains(&t.path)
+                && let Err(e) = asides.keep(&t.path)
+            {
+                asides.restore();
+                remove_folder(made);
+                return Err(file_failed(&t.path, e.to_string()));
+            }
+        }
+    }
     // Into place, each in turn. A file that is there now and was not at the start is another
     // table's of this export on a folder that ignores case or Unicode normalisation (or a file
     // someone made meanwhile): never replaced.
@@ -562,12 +590,53 @@ async fn export_several(
     }
     if let Some(e) = failed {
         for path in placed {
-            let _ = std::fs::remove_file(path);
+            if !asides.has(&path) {
+                let _ = std::fs::remove_file(path);
+            }
         }
+        asides.restore();
         remove_folder(made);
         return Err(e);
     }
+    asides.drop_all();
     Ok(json!({ "folder": folder, "files": files, "rows": rows, "bytes": bytes }))
+}
+
+/// The files an export replaces, each kept under another name in its folder until the export is
+/// placed: a second link to the same file, or a copy where the file system has no links.
+#[derive(Default)]
+struct Asides(Vec<(PathBuf, PathBuf)>);
+
+impl Asides {
+    /// Keeps `path` aside.
+    fn keep(&mut self, path: &std::path::Path) -> std::io::Result<()> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let aside = path.with_file_name(format!(".dbee-{}-{n}.dbee-old", std::process::id()));
+        if std::fs::hard_link(path, &aside).is_err() {
+            std::fs::copy(path, &aside)?;
+        }
+        self.0.push((path.to_owned(), aside));
+        Ok(())
+    }
+
+    fn has(&self, path: &std::path::Path) -> bool {
+        self.0.iter().any(|(p, _)| p == path)
+    }
+
+    /// Each file back at its own name, as it was.
+    fn restore(&mut self) {
+        for (path, aside) in self.0.drain(..) {
+            let _ = std::fs::rename(&aside, &path);
+        }
+    }
+
+    /// The export is placed: the files it replaced go.
+    fn drop_all(&mut self) {
+        for (_, aside) in self.0.drain(..) {
+            let _ = std::fs::remove_file(aside);
+        }
+    }
 }
 
 /// Every table of `tables` written to its part file, closed: the parts and what each holds.
@@ -731,7 +800,7 @@ fn query_export(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> 
     let index = p::opt_usize(params, "result")?.unwrap_or(q.shown);
     let outcome = q.results.get(index).ok_or_else(|| disabled(NO_RESULT))?;
     let c = s.state.connection(Which::Tab(q.id)).ok_or_else(|| disabled(super::NOT_CONNECTED))?;
-    let statement = q.text.get(outcome.range.clone()).unwrap_or_default().to_owned();
+    let statement = outcome.statement.to_string();
     let result = Arc::clone(&outcome.result);
     let plan = RerunPlan::of(c, q, &statement, &result);
     let sql_table = sql_name(&q.title);
@@ -746,11 +815,13 @@ fn query_export(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> 
             // The rows the server sent, all of them counted: a cut result's text line says them.
             "rowsSeen": result.rows_seen,
             "rerun": !result.complete && plan.why.is_none(),
-            "why": if result.complete { Json::Null } else { plan.why.clone().unwrap_or(Json::Null) },
+            "why": if result.complete { None } else { plan.why.clone() },
             "differs": if result.complete || plan.why.is_some() { Vec::new() } else { plan.differs.clone() },
             "transactionOpen": c.transaction().is_some(),
             "database": c.starts_in(q).summary(),
             "suggested": format!("{}-{}.{ext}", file_name_part(&sql_table), stamp()),
+            // The table a SQL file's INSERTs name.
+            "sqlTable": sql_table,
             "folder": load_folder(s.config_dir.as_deref(), Folder::Export),
             "options": options_json(s),
         });
@@ -768,7 +839,7 @@ fn query_export(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> 
     // statement runs again, when it may.
     let held = result.complete || shown_only;
     if !held && let Some(why) = &plan.why {
-        return Err(disabled(why["message"].as_str().unwrap_or("this statement does not run again")));
+        return Err(disabled(why.message.clone()));
     }
     let header = p::bool_or(params, "header", true)?;
     let delimiter = p::opt_str(params, "delimiter")?.unwrap_or(",");
@@ -854,10 +925,10 @@ enum Settings {
 
 /// Whether a result may run again, and what a fresh session lacks.
 struct RerunPlan {
-    /// `{code, message, object?}` when it may not; the dialog's `why`.
-    why: Option<Json>,
-    /// `{code, message, object?}` items; the dialog's `differs`.
-    differs: Vec<Json>,
+    /// Why it may not; the dialog's `why`.
+    why: Option<Words>,
+    /// What a fresh session lacks; the dialog's `differs`.
+    differs: Vec<Words>,
     settings: Settings,
     /// MySQL: the user variables the statement names.
     variables: Vec<String>,
@@ -870,7 +941,7 @@ impl RerunPlan {
         let d = c.dialect;
         let kind = c.config.kind;
         let shown = thousands(result.rows.len() as u64);
-        let words = |code: &str, message: String| json!({ "code": code, "message": message });
+        let words = |code: &str, message: String| Words::new(code, message);
         let settings = match kind {
             DbKind::Postgres => Settings::Postgres,
             DbKind::MySql => Settings::ByThread,
@@ -878,10 +949,7 @@ impl RerunPlan {
             _ => Settings::None,
         };
         let variables = dbee_sql::rerun::user_variables(d, statement);
-        let current = match &c.query {
-            Some(_) => c.query_database.clone(),
-            None => c.starts_in(q),
-        };
+        let current = c.starts_in(q);
         let database = current.database.clone().filter(|_| d == dbee_sql::Dialect::MySql);
         let failed = c.transaction().is_some_and(|t| t.state == dbee_driver::TransactionState::Failed);
         let unreadable = c.query.as_ref().is_none_or(|q| q.is_closed()) || c.query_run.is_some() || failed;
@@ -892,11 +960,13 @@ impl RerunPlan {
             }
             Some(code) => Some(words(code, format!("This statement may change data, so it won't run again: only the {shown} rows shown are saved."))),
             None if unreadable => match variables.first() {
-                Some(v) => Some(json!({
-                    "code": "userVariableUnreadable",
-                    "message": format!("dbee can't copy `@{v}` from this tab, so the query won't run again: only the {shown} rows shown are saved."),
-                    "object": format!("@{v}"),
-                })),
+                Some(v) => Some(
+                    words(
+                        "userVariableUnreadable",
+                        format!("dbee can't copy `@{v}` from this tab, so the query won't run again: only the {shown} rows shown are saved."),
+                    )
+                    .about(format!("@{v}")),
+                ),
                 None => Some(words(
                     "settingsUnreadable",
                     format!("dbee can't read this tab's settings now, so the query won't run again: only the {shown} rows shown are saved."),
@@ -919,7 +989,7 @@ impl RerunPlan {
                 && !(d == dbee_sql::Dialect::Postgres && name.starts_with("pg_"))
                 && !(d == dbee_sql::Dialect::Sqlite && name.starts_with("sqlite_"))
             {
-                differs.push(json!({ "code": "temporaryTable", "message": format!("the temporary table `{name}`"), "object": name }));
+                differs.push(words("temporaryTable", format!("the temporary table `{name}`")).about(name));
             }
         }
         if settings == Settings::FixedList {

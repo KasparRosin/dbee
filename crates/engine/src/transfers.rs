@@ -156,11 +156,20 @@ pub struct Words {
     pub code: String,
     /// A full sentence.
     pub message: String,
+    /// The object the words are about (a table, a variable), when there is one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub object: Option<String>,
 }
 
 impl Words {
     pub fn new(code: impl Into<String>, message: impl Into<String>) -> Words {
-        Words { code: code.into(), message: message.into() }
+        Words { code: code.into(), message: message.into(), object: None }
+    }
+
+    /// The same words, about `object`.
+    pub fn about(mut self, object: impl Into<String>) -> Words {
+        self.object = Some(object.into());
+        self
     }
 }
 

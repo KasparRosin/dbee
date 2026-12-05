@@ -860,3 +860,120 @@ fn table_export_through_the_sshd_per_family() {
         assert_eq!(done["rows"], json!(1000), "{}", server.name);
     }
 }
+
+/// Several tables with `force` over files that were there: when a later file cannot be placed (a
+/// file of its name appeared during the export), the files placed before it give their place back
+/// to the user's files, which keep their content.
+#[test]
+fn a_failed_move_keeps_the_files_that_were_there() {
+    dbee_testkit::require_testdb!();
+    let t = mysql80();
+    let (_view_guard, view, key) = held_view(&t);
+    let a = unique("export_a");
+    let _a = scratch_table(&t, &a, "CREATE TABLE {t} (id INT PRIMARY KEY)");
+    q(&t, &format!("INSERT INTO scratch.{a} VALUES (1), (2)"));
+    let mut s = connected(&t);
+    let folder = Folder::new();
+    let kept = folder.0.join(format!("scratch.{a}.csv"));
+    std::fs::write(&kept, "keep\n").unwrap();
+    let hold = t.hold_lock(&key).unwrap();
+    let job = started(s.execute("schema.exportTables", json!({ "schema": "scratch", "tables": [a, view], "folder": folder.0, "force": true })));
+    transfer_until(&mut s, "5,002 rows written", |t| t["rows"] == HELD_ROWS + 2);
+    // The second table's file appears while the export runs: it is never replaced.
+    let late = folder.0.join(format!("scratch.{view}.csv"));
+    std::fs::write(&late, "theirs\n").unwrap();
+    drop(hold);
+    let e = s.wait(job, T).unwrap_err();
+    assert_eq!(e.code(), "file", "{e}");
+    assert_eq!(std::fs::read_to_string(&kept).unwrap(), "keep\n", "the user's file is back as it was");
+    assert_eq!(std::fs::read_to_string(&late).unwrap(), "theirs\n");
+    let mut names = folder.names();
+    names.sort();
+    let mut want = vec![format!("scratch.{a}.csv"), format!("scratch.{view}.csv")];
+    want.sort();
+    assert_eq!(names, want, "no part file and no file set aside left");
+    until_statement_gone(&t, &view);
+}
+
+/// The dialog data of `command` with `params` and `dialog: true`.
+fn dialog_data(s: &mut Session, command: &str, mut params: Json) -> Json {
+    params["dialog"] = json!(true);
+    s.take_ui_requests();
+    run(s, command, params);
+    match s.take_ui_requests().pop() {
+        Some(dbee_engine::UiRequest::Dialog { data, .. }) => data,
+        other => panic!("{command}: no dialog: {other:?}"),
+    }
+}
+
+/// The folder every export dialog proposes is `folder`; `suggested` is the name proposed in it.
+#[test]
+fn every_export_dialog_names_its_folder_folder() {
+    dbee_testkit::require_testdb!();
+    common::for_sqlite(|t, s| {
+        let schema = t.schema("shop");
+        let table = dialog_data(s, "table.export", json!({ "schema": schema, "table": "customers" }));
+        let tables = dialog_data(s, "schema.exportTables", json!({ "schema": schema }));
+        run(s, "tab.newQuery", json!({ "text": "SELECT 1 AS one" }));
+        run(s, "query.run", json!({}));
+        let query = dialog_data(s, "query.export", json!({}));
+        for data in [&table, &tables, &query] {
+            assert!(data.get("folder").is_some() && data.get("suggestedFolder").is_none(), "{data}");
+            assert!(data["suggested"].as_str().is_some_and(|n| !n.is_empty() && !n.contains('/')), "{data}");
+        }
+    });
+}
+
+/// The query export dialog sends the table name a SQL file's INSERTs would name.
+#[test]
+fn query_export_dialog_sends_sql_table() {
+    dbee_testkit::require_testdb!();
+    common::for_sqlite(|_, s| {
+        run(s, "tab.newQuery", json!({ "text": "SELECT 1 AS one" }));
+        run(s, "query.run", json!({}));
+        let data = dialog_data(s, "query.export", json!({}));
+        assert!(data["sqlTable"].as_str().is_some_and(|n| !n.is_empty()), "{data}");
+        let n = data["sqlTable"].as_str().unwrap();
+        assert!(data["suggested"].as_str().unwrap().starts_with(n), "{data}");
+    });
+}
+
+/// The table export dialog says whose rows it exports: `tab` when they are a table tab's (its
+/// filters and sort), absent when they are the whole table's.
+#[test]
+fn table_export_dialog_says_tab_or_table() {
+    dbee_testkit::require_testdb!();
+    common::for_sqlite(|t, s| {
+        let schema = t.schema("shop");
+        let whole = dialog_data(s, "table.export", json!({ "schema": schema, "table": "customers" }));
+        assert!(whole.get("tab").is_none(), "{whole}");
+        let opened = common::open_table(s, schema, "customers");
+        let tab = opened["tab"].clone();
+        let of_tab = dialog_data(s, "table.export", json!({}));
+        assert_eq!(of_tab["tab"], tab, "{of_tab}");
+    });
+}
+
+/// A table whose name is 300 bytes: its file's name is cut to the file system's 255 and the part
+/// file beside it is short, so the export writes it; the single table's suggested name is cut
+/// the same way.
+#[test]
+fn export_tables_writes_a_300_byte_table_name() {
+    dbee_testkit::require_testdb!();
+    common::for_sqlite(|t, s| {
+        let prefix = unique("long");
+        let table = format!("{prefix}{}", "x".repeat(300 - prefix.len()));
+        let _t = scratch_table(t, &table, "CREATE TABLE {t} (id INT PRIMARY KEY)");
+        let schema = t.schema("scratch");
+        q(t, &format!("INSERT INTO {schema}.{table} VALUES (1)"));
+        run(s, "schema.refresh", json!({}));
+        let folder = Folder::new();
+        let done = run(s, "schema.exportTables", json!({ "schema": schema, "tables": [table], "folder": folder.0, "format": "csv" }));
+        assert_eq!(done["rows"], 1, "{done}");
+        let names = folder.names();
+        assert_eq!(names.len(), 1, "{names:?}");
+        assert!(names[0].len() <= 255 && names[0].ends_with(".csv"), "{names:?}");
+        let data = dialog_data(s, "table.export", json!({ "schema": schema, "table": table }));
+        assert!(data["suggested"].as_str().is_some_and(|n| !n.is_empty() && n.len() <= 255), "{data}");
+    });
+}

@@ -368,6 +368,11 @@ fn busy_query_connection_disables_rows_all() {
     run(&mut s, "tab.newQuery", json!({ "text": "SELECT pg_sleep(30)" }));
     let job = started(s.execute("query.run", json!({})));
     common::until_running(&t, "pg_sleep(30)");
+    // The running tab's own export waits for its query, as the menu does.
+    let early = Folder::new();
+    let e = s.execute("query.export", json!({ "path": early.0.join("r.csv") })).unwrap_err();
+    assert_eq!(e.code(), "disabled", "{e}");
+    assert!(e.to_string().contains("Wait for the query to finish."), "{e}");
     run(&mut s, "tab.activate", json!({ "tab": cut }));
     s.take_ui_requests();
     run(&mut s, "query.export", json!({ "dialog": true, "tab": cut }));
@@ -511,5 +516,68 @@ fn the_rerun_never_copies_encoding_settings() {
         for copied in ["on", "1h", "utf8mb3", "utf8mb4_bin"] {
             assert!(!last.split(',').any(|v| v == copied), "{name}: {copied} copied: {last}; {done}");
         }
+    });
+}
+
+/// The editor's text changes after a cut result: the re-run runs the statement that made the
+/// rows, not the text now at its place.
+#[test]
+fn a_rerun_runs_the_statement_that_made_the_result() {
+    dbee_testkit::require_testdb!();
+    common::for_each_engine(|t, s| {
+        let name = t.name();
+        let r = query(s, &big(t, "id", 10_001));
+        assert_eq!(r["results"][0]["complete"], false, "{name}");
+        run(s, "query.setText", json!({ "text": big(t, "id", 10_009) }));
+        let d = dialog(s, 0);
+        assert_eq!(d["statement"], json!(big(t, "id", 10_001)), "{name}: {d}");
+        let folder = Folder::new();
+        let path = folder.0.join("ran.csv");
+        let done = run(s, "query.export", json!({ "path": path }));
+        assert_eq!(done["rows"], 10_001, "{name}: {done}");
+        assert_eq!(records(&path).pop().unwrap(), "10001", "{name}");
+    });
+}
+
+/// MySQL and MariaDB: the query session is shared by the connection's tabs; a re-run of one tab's
+/// result runs in that tab's database, whichever database another tab moved the session to.
+#[test]
+fn query_export_on_mysql_uses_its_own_tabs_database() {
+    dbee_testkit::require_testdb!();
+    common::for_each_engine(|t, s| {
+        if !is_mysql_family(t) {
+            return;
+        }
+        let name = t.name();
+        query(s, "USE scratch");
+        let r = again(s, "SELECT id, DATABASE() AS db FROM shop.big_rows WHERE id <= 10001");
+        assert_eq!(r["results"][0]["complete"], false, "{name}");
+        let tab_a = s.inspect()["query"]["tab"].clone();
+        query(s, "USE shop");
+        again(s, "SELECT 1");
+        let folder = Folder::new();
+        let path = folder.0.join("db.csv");
+        run(s, "query.export", json!({ "tab": tab_a, "path": path }));
+        assert_eq!(records(&path).pop().unwrap(), "10001,scratch", "{name}");
+    });
+}
+
+/// The dialog's `why` and each `differs` item are the engine's words: a code, a sentence and the
+/// object they are about.
+#[test]
+fn query_export_why_and_differs_are_words() {
+    dbee_testkit::require_testdb!();
+    common::for_sqlite(|t, s| {
+        let tmp = unique("tmp_words");
+        query(s, &format!("CREATE TEMPORARY TABLE {tmp} (n INT)"));
+        let r = again(s, &format!("SELECT b.id FROM {}.big_rows b WHERE b.id <= 10001 AND NOT EXISTS (SELECT 1 FROM {tmp})", t.schema("shop")));
+        assert_eq!(r["results"][0]["complete"], false);
+        let d = dialog(s, 0);
+        let differs: Vec<dbee_engine::transfers::Words> = serde_json::from_value(d["differs"].clone()).unwrap();
+        let temp = differs.iter().find(|w| w.code == "temporaryTable").unwrap();
+        assert_eq!(temp.object.as_deref(), Some(tmp.as_str()), "{d}");
+        assert!(!temp.message.is_empty());
+        let why: Option<dbee_engine::transfers::Words> = serde_json::from_value(d["why"].clone()).unwrap();
+        assert_eq!(why, None, "{d}");
     });
 }

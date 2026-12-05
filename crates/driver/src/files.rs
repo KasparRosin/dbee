@@ -52,7 +52,7 @@ fn resolve(path: &Path) -> Option<PathBuf> {
 /// - [`PartFile::create`] checks the destination: in an isolated run it must lie in the run's
 ///   folders ([`allowed_file`]); it must not be a folder; without `force` nothing may be there yet
 ///   ([`PartError::Exists`], which the engine asks about as `overwriteFile`). It then makes a new
-///   file beside it, `<name>.<unique>.dbee-part`, never one that is there already, so two guards
+///   file beside it, `.dbee-<unique>.dbee-part`, never one that is there already, so two guards
 ///   for one name write two files.
 /// - Write through [`std::io::Write`] (buffered), or let a tool write to [`PartFile::part_path`].
 /// - [`PartFile::finish`] flushes, syncs and moves it onto the destination. Without `force` it
@@ -70,7 +70,7 @@ pub struct PartFile {
     out: Option<BufWriter<File>>,
 }
 
-/// The ending of a part file's name: `<name>.<unique>.dbee-part`.
+/// The ending of a part file's name: `.dbee-<unique>.dbee-part`.
 pub const PART_SUFFIX: &str = ".dbee-part";
 
 /// Why a [`PartFile`] could not be made or finished.
@@ -123,7 +123,7 @@ impl PartFile {
             None => dest.to_owned(),
         };
         let io = |e: std::io::Error| PartError::Io { path: dest.clone(), os: e.to_string() };
-        let name = dest.file_name().ok_or_else(|| PartError::NotAFile(dest.clone()))?;
+        dest.file_name().ok_or_else(|| PartError::NotAFile(dest.clone()))?;
         if !plain_file(&dest) {
             return Err(PartError::NotAFile(dest));
         }
@@ -136,9 +136,9 @@ impl PartFile {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let mut tries = 0u32;
         loop {
-            let mut part_name = name.to_owned();
-            part_name.push(format!(".{}-{}{PART_SUFFIX}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
-            let part = dest.with_file_name(part_name);
+            // Short and apart from the destination's name: a name at the file system's limit
+            // still has a part file.
+            let part = dest.with_file_name(format!(".dbee-{}-{}{PART_SUFFIX}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
             match open_new(&part, keep.as_ref()) {
                 Ok(file) => {
                     let part = PartFile { dest, part, force, out: Some(BufWriter::with_capacity(BUFFER, file)) };
