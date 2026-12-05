@@ -53,6 +53,13 @@ fn arm(s: &mut Session, settings: Json) -> Json {
     run(s, "test.fakeTransfer", settings)
 }
 
+/// `name` as a file name holds it: the seed's names have `"`, which no file name holds on Windows
+/// and so on no system.
+#[cfg(feature = "fakes")]
+fn in_file_name(name: &str) -> String {
+    name.replace('"', "%22")
+}
+
 /// The first table of the connection's catalog.
 #[cfg(feature = "fakes")]
 fn a_table(s: &Session) -> (String, String) {
@@ -106,7 +113,7 @@ fn fakes_stay_off_until_armed() {
     let folder = s.home.home.join("real");
     let job = started(s.execute("schema.exportTables", json!({ "schema": schema, "tables": [table], "folder": folder })));
     let done = s.wait(job, T).unwrap();
-    assert!(done["rows"].as_u64().unwrap() > 0 && folder.join(format!("{schema}.{table}.csv")).exists(), "{done}");
+    assert!(done["rows"].as_u64().unwrap() > 0 && folder.join(format!("{schema}.{}.csv", in_file_name(&table))).exists(), "{done}");
     // Armed, a call runs a fake; the params are still the real command's to check.
     let set = arm(&mut s, json!({ "ms": 50 }));
     assert_eq!(set["ms"], 50);
@@ -199,7 +206,7 @@ fn fake_export_runs_and_can_be_cancelled() {
     let done = s.wait(job, T).unwrap();
     assert_eq!(keys(&done), ["bytes", "files", "folder", "job", "ms", "rows", "warnings"]);
     assert_eq!(done["files"][1], json!({ "table": second, "path": folder.join(format!("{schema}.{second}.jsonl")), "rows": 15 }));
-    assert!(folder.join(format!("{schema}.{table}.jsonl")).exists());
+    assert!(folder.join(format!("{schema}.{}.jsonl", in_file_name(&table))).exists());
     let e = s.execute("schema.exportTables", json!({ "schema": schema, "tables": [table], "folder": folder, "format": "jsonl" })).unwrap_err();
     assert_eq!(e.data(), json!({ "what": "overwriteFiles" }));
 
@@ -429,7 +436,8 @@ fn fake_dialogs_facts_results_and_leftovers() {
     assert_eq!((&export["filtered"], &export["staged"], &export["table"]), (&json!(true), &json!(3), &json!(table)));
     // The real command's name; SQLite's `main.` is left out.
     let suggested = export["suggested"].as_str().unwrap();
-    let start = if schema == "main" { format!("{table}-") } else { format!("{schema}.{table}-") };
+    let named = in_file_name(&table);
+    let start = if schema == "main" { format!("{named}-") } else { format!("{schema}.{named}-") };
     assert!(suggested.starts_with(&start) && suggested.ends_with(".csv"), "{suggested}");
     assert_eq!(data("exportDatabase")["needsTool17"], true);
     // A dialog key the real data does not have: the dialog is refused, not opened with it.

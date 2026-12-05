@@ -553,6 +553,12 @@ async fn export_several(
             return Err(e);
         }
     };
+    // A stop that came while the last table was written places nothing.
+    if stop.is_set() {
+        drop(parts);
+        remove_folder(made);
+        return Err(cancelled());
+    }
     // Every file this export replaces is kept aside first, so that a failure while the files move
     // into place puts each back as it was.
     let mut asides = Asides::default();
@@ -770,10 +776,11 @@ fn fnv1a(parts: &[&[u8]]) -> u64 {
     h
 }
 
-/// `name` with each byte of a character a file name may not hold, and of `%`, as `%XX`.
+/// `name` with each byte of a character a file name may not hold, and of `%`, as `%XX`. The
+/// characters Windows refuses in a name (`<>:"/\|?*`) are encoded on every system, so a name is
+/// the same wherever dbee runs.
 pub(crate) fn file_name_part(name: &str) -> String {
-    let refused =
-        |c: char| c.is_control() || matches!(c, '/' | '\\' | '%') || (cfg!(windows) && matches!(c, ':' | '*' | '?' | '"' | '<' | '>' | '|'));
+    let refused = |c: char| c.is_control() || matches!(c, '/' | '\\' | '%' | ':' | '*' | '?' | '"' | '<' | '>' | '|');
     let mut out = String::with_capacity(name.len());
     for c in name.chars() {
         if refused(c) {
@@ -1124,6 +1131,10 @@ const FIXED_LIST: &[&str] = &["time_zone", "sql_mode", "div_precision_increment"
 ///
 /// Also whether the settings could only be read from the fixed list where they were expected by
 /// thread (MySQL with `performance_schema` off), which the dialog did not say.
+///
+/// These reads run on the tab's query connection without marking it running: a cancel the user
+/// aims at a statement queued behind them can land on dbee's read instead. The export then fails,
+/// and the user's statement runs uncancelled; the tab's transaction is not touched.
 async fn read_session(job: &Rerun) -> Result<(Vec<(SessionStep, String)>, bool), DbError> {
     let q = &job.query;
     let d = job.dialect;
@@ -1415,6 +1426,13 @@ mod tests {
         let e = s.execute("table.export", json!({ "connection": other.0, "path": folder.join("a.csv") })).unwrap_err();
         assert_eq!(e.code(), "badParams", "{e}");
         assert!(!folder.exists());
+    }
+
+    /// The characters Windows refuses in a file name are encoded on every system.
+    #[test]
+    fn windows_refused_characters_are_encoded_everywhere() {
+        assert_eq!(file_name_part("odd \"Name\" <a>:b|c?d*e"), "odd %22Name%22 %3Ca%3E%3Ab%7Cc%3Fd%2Ae");
+        assert_eq!(file_name_part("é-ok.x"), "é-ok.x");
     }
 
     fn name(p: &Path) -> String {
