@@ -101,10 +101,12 @@ fn fakes_stay_off_until_armed() {
     let mut s = connected_to(&t);
     let (schema, table) = a_table(&s);
     let path = s.home.home.join("off.csv");
-    // `table.export` runs for real since M4.7 unless the session is armed; several tables come later.
-    let folder = s.home.home.clone();
-    let e = s.execute("schema.exportTables", json!({ "schema": schema, "tables": [table], "folder": folder })).unwrap_err();
-    assert_eq!(e, EngineError::Disabled { id: "schema.exportTables".into(), why: dbee_engine::cmd::COMES_LATER.into() });
+    // `table.export` (M4.7) and `schema.exportTables` (M4.9) run for real unless the session is
+    // armed; `query.export` comes later.
+    let folder = s.home.home.join("real");
+    let job = started(s.execute("schema.exportTables", json!({ "schema": schema, "tables": [table], "folder": folder })));
+    let done = s.wait(job, T).unwrap();
+    assert!(done["rows"].as_u64().unwrap() > 0 && folder.join(format!("{schema}.{table}.csv")).exists(), "{done}");
     // Armed, a call runs a fake; the params are still the real command's to check.
     let set = arm(&mut s, json!({ "ms": 50 }));
     assert_eq!(set["ms"], 50);
@@ -187,13 +189,16 @@ fn fake_export_runs_and_can_be_cancelled() {
     arm(&mut s, json!({ "ms": 400, "rows": 30 }));
     let folder = s.home.home.join("several");
     std::fs::create_dir_all(&folder).unwrap();
-    let job =
-        started(s.execute("schema.exportTables", json!({ "schema": schema, "tables": [table, "second"], "folder": folder, "format": "jsonl" })));
+    let second = {
+        let c = s.state().connection(Which::Active).unwrap();
+        c.catalog.schemas.iter().flat_map(|sc| &sc.tables).nth(1).unwrap().table.name.clone()
+    };
+    let job = started(s.execute("schema.exportTables", json!({ "schema": schema, "tables": [table, second], "folder": folder, "format": "jsonl" })));
     let t = transfer_until(&mut s, "items", |t| t["itemsTotal"] == 2 && t["object"].is_string());
     assert_eq!(t["from"], json!({ "schema": schema }));
     let done = s.wait(job, T).unwrap();
     assert_eq!(keys(&done), ["bytes", "files", "folder", "job", "ms", "rows", "warnings"]);
-    assert_eq!(done["files"][1], json!({ "table": "second", "path": folder.join(format!("{schema}.second.jsonl")), "rows": 15 }));
+    assert_eq!(done["files"][1], json!({ "table": second, "path": folder.join(format!("{schema}.{second}.jsonl")), "rows": 15 }));
     assert!(folder.join(format!("{schema}.{table}.jsonl")).exists());
     let e = s.execute("schema.exportTables", json!({ "schema": schema, "tables": [table], "folder": folder, "format": "jsonl" })).unwrap_err();
     assert_eq!(e.data(), json!({ "what": "overwriteFiles" }));
@@ -686,8 +691,10 @@ fn armed_fake_keeps_the_real_refusals() {
     ] {
         refused(&mut s, id, params, "badParams", None);
     }
-    // Names that become file names stay in the folder: an empty one is refused; separators, `..`,
-    // NUL and an absolute path are written as `%XX` into one file name in the folder.
+    // Names that become file names stay in the folder: an empty one is refused; a table the
+    // catalog lacks too, before any fake (since M4.9 the real command looks each one up). How
+    // separators, `..`, NUL and an absolute path become one file name in the folder is
+    // `cmd::export`'s unit tests' (`export_tables_names_stay_in_the_folder`).
     let folder = out("tables");
     std::fs::create_dir(&folder).unwrap();
     let before = files(&home);
@@ -697,18 +704,16 @@ fn armed_fake_keeps_the_real_refusals() {
     }
     assert!(files(&folder).is_empty());
     let escape = home.join("escaped").display().to_string();
-    for (schema, table, file) in [
-        (schema.as_str(), "a/../../x", format!("{schema}.a%2F..%2F..%2Fx.csv")),
-        (schema.as_str(), "..\\..\\x", format!("{schema}...%5C..%5Cx.csv")),
-        (schema.as_str(), "..", format!("{schema}....csv")),
-        (schema.as_str(), "nul\0here", format!("{schema}.nul%00here.csv")),
-        (escape.as_str(), "t", format!("{}.t.csv", escape.replace('/', "%2F"))),
+    for (schema, table) in [
+        (schema.as_str(), "a/../../x"),
+        (schema.as_str(), "..\\..\\x"),
+        (schema.as_str(), ".."),
+        (schema.as_str(), "nul\0here"),
+        (escape.as_str(), "t"),
     ] {
         let params = json!({ "schema": schema, "tables": [table], "folder": folder, "format": "csv" });
-        let job = started(s.execute("schema.exportTables", params.clone()));
-        s.wait(job, T).unwrap_or_else(|e| panic!("{params}: {e}"));
-        assert_eq!(files(&folder), std::slice::from_ref(&file), "{params}");
-        std::fs::remove_file(folder.join(&file)).unwrap();
+        refused(&mut s, "schema.exportTables", params.clone(), "badParams", None);
+        assert!(files(&folder).is_empty(), "{params}");
         assert_eq!(files(&home), before, "{params}: nothing beside the folder");
     }
     assert!(!std::path::Path::new("/x.csv").exists() && !std::path::Path::new("/x").exists());

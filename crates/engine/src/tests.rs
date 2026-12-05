@@ -946,11 +946,10 @@ fn m4_commands_refuse_on_read_only() {
 fn m4_commands_answer_comes_later() {
     let mut s = m4_session(false);
     query_with_result(&mut s);
-    // `table.export` runs since M4.7 and M4.8 (`crates/engine/tests/export.rs`), `database.findTools`
+    // `table.export` runs since M4.7 and M4.8, `schema.exportTables` since M4.9, `query.export`
+    // since M4.10 (`crates/engine/tests/export.rs`, `query_export.rs`) and `database.findTools`
     // since M4.28 (`cmd::database`'s tests).
     let runs = [
-        ("schema.exportTables", json!({ "schema": "shop", "tables": ["orders"], "folder": "/tmp", "format": "jsonl" })),
-        ("query.export", json!({ "path": "/tmp/result.sql", "format": "sql", "rows": "shown", "sqlTable": "result" })),
         (
             "table.import",
             json!({ "schema": "shop", "table": "orders", "path": "/tmp/in.csv", "sameKey": "skip", "columns": [{ "table": "id", "from": 0 }, { "table": "note", "from": null }] }),
@@ -1564,8 +1563,26 @@ fn inspect_shapes_match_arch_r3() {
     query_with_result(&mut s);
     s.execute("query.export", json!({ "dialog": true })).unwrap();
     let Some(crate::UiRequest::Dialog { data, .. }) = s.take_ui_requests().pop() else { panic!("no dialog") };
-    assert_eq!(keys_of(&data["why"]), ["code", "message"], "{data}");
+    // A complete result is written from its rows: nothing says why it would not run again.
+    assert_eq!((&data["why"], &data["rerun"], &data["complete"]), (&Json::Null, &json!(false), &json!(true)), "{data}");
     assert_eq!(data["differs"], json!([]));
+    let keys = [
+        "complete",
+        "database",
+        "differs",
+        "folder",
+        "options",
+        "rerun",
+        "result",
+        "rowsSeen",
+        "shown",
+        "statement",
+        "suggested",
+        "tab",
+        "transactionOpen",
+        "why",
+    ];
+    assert_eq!(keys_of(&data), keys, "{data}");
     let differs: Vec<Words> = serde_json::from_value(json!([words("sessionSettingsUnknown", "Other settings may differ.")])).unwrap();
     assert_eq!(differs, [Words::new("sessionSettingsUnknown", "Other settings may differ.")]);
 }

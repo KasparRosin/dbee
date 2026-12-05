@@ -276,8 +276,8 @@ mod tests {
         assert_eq!(
             names,
             vec![
-                "core", "testkit", "sql", "config", "ssh", "update", "driver", "pg", "mysql", "sqlite", "drivers", "dump", "engine", "ui-egui",
-                "mcp", "dbee", "cli", "xtask"
+                "core", "testkit", "sql", "config", "ssh", "update", "driver", "pg", "mysql", "sqlite", "drivers", "dump", "transfer", "engine",
+                "ui-egui", "mcp", "dbee", "cli", "xtask"
             ]
         );
         assert!(INTRA_LAYER_ORDER.is_empty());
