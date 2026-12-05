@@ -1,4 +1,4 @@
-//! Tool discovery (arch §5.1): the version lines, the family rule, `pg_wrapper`, the search order,
+//! Tool discovery: the version lines, the family rule, `pg_wrapper`, the search order,
 //! the caps on probing and the version rules. The stubs are shell scripts in a folder of the
 //! test's own under `target/`, so these tests run on Unix only.
 #![cfg(unix)]
@@ -65,13 +65,13 @@ fn chosen_folder(found: &[Found], need: &Need) -> Option<PathBuf> {
 fn version_lines_parse() {
     use ToolFamily::*;
     let cases: &[(&str, ToolFamily, (u32, u32, u32), &str)] = &[
-        // The dev image (baseline §9).
+        // The development image's tools.
         ("pg_dump (PostgreSQL) 18.7 (Ubuntu 18.7-1.pgdg26.04+5)", Postgres, (18, 7, 0), "18.7"),
         ("pg_dump (PostgreSQL) 14.25 (Ubuntu 14.25-1.pgdg26.04+1)", Postgres, (14, 25, 0), "14.25"),
         ("pg_restore (PostgreSQL) 18.7 (Ubuntu 18.7-1.pgdg26.04+5)", Postgres, (18, 7, 0), "18.7"),
         ("mysqldump  Ver 26.10.0 for Linux on x86_64 (MySQL Community Server - GPL)", Mysql, (26, 10, 0), "26.10.0"),
         ("mariadb-dump from 13.0.2-MariaDB, client 10.20 for debian-linux-gnu (x86_64)", Mariadb, (13, 0, 2), "13.0.2"),
-        // The test servers' own tools (E8).
+        // The test servers' own tools.
         ("pg_dump (PostgreSQL) 14.25", Postgres, (14, 25, 0), "14.25"),
         ("mysqldump  Ver 10.13 Distrib 5.7.44, for Linux (x86_64)", Mysql, (5, 7, 44), "5.7.44"),
         ("mysqldump  Ver 8.0.46 for Linux on x86_64 (MySQL Community Server - GPL)", Mysql, (8, 0, 46), "8.0.46"),
@@ -461,7 +461,7 @@ fn flatpak_skips_discovery() {
 
 // ---- this machine's tools ----------------------------------------------------------------------
 
-/// The real tools of the dev image and CI (baseline §9): found from this process's own `PATH` and
+/// The real tools of the development image and CI: found from this process's own `PATH` and
 /// the OS folders, with Debian's `pg_wrapper` on `PATH` passed over.
 #[test]
 fn real_tools_in_the_dev_image_are_found() {

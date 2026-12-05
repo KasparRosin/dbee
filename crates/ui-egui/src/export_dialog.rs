@@ -1,4 +1,4 @@
-//! The export dialog of one table or a query result (flows §2.1–§2.4, §2.6): `table.export`'s
+//! The export dialog of one table or a query result: `table.export`'s
 //! `export` dialog, opened from File ▸ Export Table…, the table bar's EXPORT and the tree's
 //! Export…; and `query.export`'s `queryExport`, from Query ▸ Export Result… and the result bar's
 //! EXPORT. A query result's text line says whether all its rows are held, the query runs again
@@ -12,7 +12,7 @@
 //! CHOOSE beside it; then CANCEL and EXPORT. Changing FORMAT changes the extension unless one of
 //! another format was typed.
 //!
-//! EXPORT writes straight to FILE (flows §7 #4). Before it runs: an empty FILE keeps it off; a
+//! EXPORT writes straight to FILE. Before it runs: an empty FILE keeps it off; a
 //! folder that is not there is said under FILE, and the dialog stays. A file already there reads
 //! `Replaces the file there.` under FILE, and EXPORT then replaces it (`force`) without asking
 //! again. The window only asks the file system whether the folder and the file are there, and in
@@ -24,7 +24,7 @@
 //! Automation ids: `dialog-text` (value: the line as plain words), `dialog-format` (value: `csv`,
 //! `json`, `jsonl`, `sql`) and its segments `dialog-format-<id>`, `dialog-delimiter` (value: `,`,
 //! `;` or a tab) and its rows `dialog-delimiter-comma`, `-semicolon`, `-tab`, `dialog-header`,
-//! `dialog-format-note` (JSON's grey line), `dialog-sql-table`, `dialog-differs` (value: the items, `[{code, message}]`), `dialog-file` (value: as shown),
+//! `dialog-format-note` (JSON's grey line), `dialog-sql-table`, `dialog-differs` (value: the items as the engine sent them), `dialog-file` (value: as shown),
 //! `dialog-choose`, `dialog-file-error`, `dialog-file-note`, `dialog-ok`, `dialog-cancel`.
 
 use std::path::{Path, PathBuf};
@@ -82,13 +82,13 @@ const FORMATS: [(Format, &str); 4] = [(Format::Csv, "CSV"), (Format::Json, "JSON
 /// DELIMITER's choices: the character, its words, its row's id.
 const DELIMITERS: [(&str, &str, &str); 3] = [(",", "Comma", "comma"), (";", "Semicolon", "semicolon"), ("\t", "Tab", "tab")];
 
-/// The options row's height, kept for every format so the buttons never move (flows §2.2).
+/// The options row's height, kept for every format so the buttons never move.
 const OPTIONS_H: f32 = 46.0;
 /// DELIMITER's width, TABLE NAME's, and FILE's least (it takes the row less CHOOSE).
 const DELIMITER_W: f32 = 140.0;
 const SQL_TABLE_W: f32 = 240.0;
 pub(crate) const FILE_W: f32 = 324.0;
-/// Under this window height the options row takes only what its format needs (flows §6).
+/// Under this window height the options row takes only what its format needs.
 pub(crate) const SHORT_WINDOW: f32 = 480.0;
 
 /// What the dialog says when the folder FILE names is not there.
@@ -110,23 +110,14 @@ pub(crate) const NOT_WHOLE: &str = "Give the file's whole path, from the top fol
 /// (`schema.exportTables`' `exportTables`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Target {
-    Table {
-        schema: String,
-        table: String,
-    },
+    /// A table: the active tab's rows, filtered and sorted as it shows them (`tab`), else the
+    /// whole table.
+    Table { schema: String, table: String, tab: bool },
     /// Result `result` of tab `tab`; `shown`: only the rows shown are written (`rows: "shown"`),
     /// because the result is cut and the engine won't run the statement again.
-    Query {
-        tab: u64,
-        result: u64,
-        shown: bool,
-    },
+    Query { tab: u64, result: u64, shown: bool },
     /// The tables of `schema` the engine listed, `ticked` one flag each.
-    Tables {
-        schema: String,
-        names: Vec<String>,
-        ticked: Vec<bool>,
-    },
+    Tables { schema: String, names: Vec<String>, ticked: Vec<bool> },
 }
 
 /// The export dialog's state, from the engine's dialog data: what is exported, how its tab shows
@@ -137,8 +128,9 @@ pub(crate) struct ExportForm {
     target: Target,
     /// The text line: what is exported.
     scope: Words,
-    /// What a re-run can't copy of the tab's session (`differs`): each item's code and message.
-    differs: Vec<(String, String)>,
+    /// What a re-run can't copy of the tab's session (`differs`): each item as the engine sent it
+    /// and its words, `object` a name.
+    differs: Vec<Differ>,
     format: Format,
     delimiter: String,
     header: bool,
@@ -148,7 +140,7 @@ pub(crate) struct ExportForm {
     /// An extension of another format was typed: FORMAT no longer changes it.
     typed: bool,
     error: Option<String>,
-    /// The error last scrolled into view: a new one is, once (the body may scroll, flows §6).
+    /// The error last scrolled into view: a new one is, once (the body may scroll).
     error_seen: Option<String>,
     /// FILE as last looked at, and whether a file is there.
     checked: Option<(String, bool)>,
@@ -192,7 +184,7 @@ impl ExportForm {
         ExportForm {
             connection: data["connection"].clone(),
             sql_table: table.clone(),
-            target: Target::Table { schema, table },
+            target: Target::Table { schema, table, tab: on_tab },
             scope,
             differs: Vec::new(),
             format,
@@ -225,19 +217,15 @@ impl ExportForm {
         let shown = data["shown"].as_u64().unwrap_or(0);
         let complete = data["complete"] != false;
         let rerun = data["rerun"] == true;
-        let why = (data["why"]["code"].as_str().unwrap_or_default(), data["why"]["message"].as_str().unwrap_or_default());
+        let why = Why {
+            code: data["why"]["code"].as_str().unwrap_or_default(),
+            message: data["why"]["message"].as_str().unwrap_or_default(),
+            object: data["why"]["object"].as_str(),
+        };
         let differs = if complete || !rerun {
             Vec::new()
         } else {
-            data["differs"]
-                .as_array()
-                .map(|items| {
-                    items
-                        .iter()
-                        .map(|i| (i["code"].as_str().unwrap_or_default().to_owned(), i["message"].as_str().unwrap_or_default().to_owned()))
-                        .collect()
-                })
-                .unwrap_or_default()
+            data["differs"].as_array().map(|items| items.iter().map(Differ::of).collect()).unwrap_or_default()
         };
         ExportForm {
             connection: Json::Null,
@@ -263,8 +251,9 @@ impl ExportForm {
         }
     }
 
-    /// The form for `schema.exportTables`' dialog data `data` (`exportTables`, flows §2.5): every
-    /// table ticked, FOLDER a new folder `<schema>-<stamp>` in the last export folder.
+    /// The form for `schema.exportTables`' dialog data `data` (`exportTables`): every
+    /// table ticked, FOLDER the engine's `suggested` new folder (`<schema>-<stamp>`) in the last
+    /// export folder (`suggestedFolder`). The engine makes the folder on EXPORT, not the window.
     pub(crate) fn tables(data: &Json) -> ExportForm {
         let schema = data["schema"].as_str().unwrap_or_default().to_owned();
         let names: Vec<String> =
@@ -273,7 +262,7 @@ impl ExportForm {
         let format = options["format"].as_str().and_then(Format::from_id).unwrap_or(Format::Csv);
         let delimiter = options["delimiter"].as_str().filter(|d| DELIMITERS.iter().any(|(c, ..)| c == d)).unwrap_or(",").to_owned();
         let base = data["suggestedFolder"].as_str().map(PathBuf::from).or_else(default_folder).unwrap_or_default();
-        let folder = format!("{}-{}", schema.replace(['/', '\\'], "_"), stamp());
+        let folder = data["suggested"].as_str().filter(|s| !s.is_empty() && !s.contains(['/', '\\'])).unwrap_or(&schema).to_owned();
         ExportForm {
             connection: data["connection"].clone(),
             scope: Words::from("One file per table from ").name(schema.as_str()).plain(", into a folder."),
@@ -388,7 +377,9 @@ impl ExportForm {
         let mut params = json!({ "format": self.format.id(), "force": force });
         params[if several { "folder" } else { "path" }] = json!(path);
         match &self.target {
-            Target::Table { schema, table } => {
+            // Neither names the active table tab, so its filters and sort apply.
+            Target::Table { tab: true, .. } => {}
+            Target::Table { schema, table, tab: false } => {
                 params["schema"] = json!(schema);
                 params["table"] = json!(table);
             }
@@ -441,21 +432,6 @@ impl ExportForm {
         }
     }
 
-    /// FOLDER made, when it is a new one in a folder that is there (flows §2.5: "made on
-    /// EXPORT"); an error about it in the dialog's words. Outside an isolated run's folders it
-    /// makes nothing: the engine refuses the path.
-    fn make_folder(&self) -> Result<(), String> {
-        let path = self.path();
-        if !self.several() || path.is_dir() || !self.may_look(&path) {
-            return Ok(());
-        }
-        std::fs::create_dir(&path).map_err(|e| match e.kind() {
-            std::io::ErrorKind::PermissionDenied => "dbee can't write here: permission denied.".to_owned(),
-            std::io::ErrorKind::AlreadyExists => "A file has this name: name a folder.".to_owned(),
-            _ => crate::app::sentence(&format!("dbee couldn't make the folder: {e}")),
-        })
-    }
-
     /// What CHOOSE's picker asks for: FILE's folder and name, this format's files first; for
     /// several tables a folder, starting in FOLDER's parent.
     fn ask(&self) -> Ask {
@@ -501,7 +477,7 @@ pub(crate) fn untilde(text: &str) -> PathBuf {
 }
 
 /// `2026-12-05-1432`: now, in UTC, as the engine stamps a suggested file name (it reads no time
-/// zone yet). The several tables' dialog data has no suggested folder name, so the window makes it.
+/// zone yet). The database export's dialog names its file itself, with this stamp.
 pub(crate) fn stamp() -> String {
     let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     civil(secs)
@@ -523,7 +499,7 @@ fn civil(secs: u64) -> String {
     format!("{year:04}-{month:02}-{day:02}-{:02}{:02}", minutes / 60, minutes % 60)
 }
 
-/// The text line (flows §2.3): `All 48,210 rows of `shop.orders`.`, `48,210 rows of … matching the
+/// The text line: `All 48,210 rows of `shop.orders`.`, `48,210 rows of … matching the
 /// filters.`, `Every row of … matching the filters.` with no exact count, `All rows of ….` from
 /// the tree; a table tab's `staged` changes are not in it (`The 3 staged changes aren't in it.`).
 fn scope(name: &str, on_tab: bool, filtered: bool, total: Option<u64>, staged: u64) -> Words {
@@ -561,11 +537,34 @@ fn rows(n: u64) -> String {
     if n == 1 { "1 row".to_owned() } else { format!("{} rows", thousands(n)) }
 }
 
-/// A query result's text line (flows §2.3): all of it held (`The 13 rows of `select … orders`.`);
+/// The engine's `why` of a query result that won't run again: its code, its whole sentence and
+/// the object it names (`@since` for `userVariableUnreadable`).
+#[derive(Clone, Copy, Debug, Default)]
+struct Why<'a> {
+    code: &'a str,
+    message: &'a str,
+    object: Option<&'a str>,
+}
+
+/// One `differs` item: as the engine sent it (what `dialog-differs` reports), and its message as
+/// words with its `object` drawn as a name.
+#[derive(Clone, Debug, PartialEq)]
+struct Differ {
+    item: Json,
+    words: Words,
+}
+
+impl Differ {
+    fn of(item: &Json) -> Differ {
+        Differ { words: crate::app::warning_words(item["object"].as_str(), item["message"].as_str().unwrap_or_default()), item: item.clone() }
+    }
+}
+
+/// A query result's text line: all of it held (`The 13 rows of `select … orders`.`);
 /// cut and run again (`All 250,000 rows of …. The query runs again to write them.`); cut and not
-/// run again, why in the words of the engine's `why` code (its `message` for a code this window
-/// does not know), then `only the 10,000 rows shown are saved.`
-fn query_scope(title: &str, shown: u64, complete: bool, rerun: bool, seen: Option<u64>, (code, message): (&str, &str)) -> Words {
+/// run again, why in the window's words for the codes it knows, then `only the 10,000 rows shown
+/// are saved.`; for any other code the engine's whole sentence as given, its `object` a name.
+fn query_scope(title: &str, shown: u64, complete: bool, rerun: bool, seen: Option<u64>, why: Why<'_>) -> Words {
     if complete {
         let the = if shown == 1 { "The 1 row of ".to_owned() } else { format!("The {} of ", rows(shown)) };
         return Words::from(the).name(title).plain(".");
@@ -578,23 +577,19 @@ fn query_scope(title: &str, shown: u64, complete: bool, rerun: bool, seen: Optio
         return Words::from(all).name(title).plain(". The query runs again to write them.");
     }
     let saved = format!("only the {} shown {} saved.", rows(shown), if shown == 1 { "is" } else { "are" });
-    let why = match code {
-        "changesData" => "This statement may change data, so it won't run again: ".to_owned(),
-        "locksRows" => "This statement locks rows, so it won't run again: ".to_owned(),
-        "databaseUnknown" => "dbee can't tell which database this ran in, so it won't run again: ".to_owned(),
-        "settingsUnreadable" => "dbee can't read this tab's settings now, so the query won't run again: ".to_owned(),
-        _ => {
-            // The engine's words as they are, a sentence's first letter raised (not dbee's name).
-            let message = message.trim().trim_end_matches('.');
-            let mut chars = message.chars();
-            match chars.next() {
-                None => "The query won't run again: ".to_owned(),
-                Some(_) if message.starts_with("dbee ") => format!("{message}, so the query won't run again: "),
-                Some(first) => format!("{}{}, so the query won't run again: ", first.to_uppercase(), chars.as_str()),
-            }
+    let words = match (why.code, why.object) {
+        ("changesData", _) => Words::from("This statement may change data, so it won't run again: "),
+        ("locksRows", _) => Words::from("This statement locks rows, so it won't run again: "),
+        ("databaseUnknown", _) => Words::from("dbee can't tell which database this ran in, so it won't run again: "),
+        ("settingsUnreadable", _) => Words::from("dbee can't read this tab's settings now, so the query won't run again: "),
+        ("userVariableUnreadable", Some(name)) if !name.is_empty() => {
+            Words::from("dbee can't copy ").name(name).plain(" from this tab, so the query won't run again: ")
         }
+        _ if why.message.trim().is_empty() => Words::from("The query won't run again: "),
+        // The engine's sentence is whole: shown as given.
+        _ => return crate::app::warning_words(why.object, why.message.trim()),
     };
-    Words::from(why).plain(saved)
+    words.plain(saved)
 }
 
 /// The heading of the `differs` list.
@@ -624,7 +619,7 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut ExportForm, pickers: &mut pic
         .body(|ui, buttons| {
             ui.spacing_mut().item_spacing.y = 0.0;
             // In a short window one file's FILE comes first, under the text line: a cut result's
-            // text takes two lines there and would push it under the body's edge (flows §6).
+            // text takes two lines there and would push it under the body's edge.
             let file_first = short && !form.several();
             if file_first {
                 let row = file_part(ui, form, short, there, tags);
@@ -712,19 +707,24 @@ fn file_part(ui: &mut Ui, form: &mut ExportForm, short: bool, there: bool, tags:
 
 /// The `differs` list folded into one line, for a short window: its heading and first item, `and
 /// 2 more`, cut with `…`; the whole list on hover. After the body's gap; nothing without items.
-fn differs_line(ui: &mut Ui, items: &[(String, String)], tags: &mut Tags) {
-    let Some((_, first)) = items.first() else { return };
+fn differs_line(ui: &mut Ui, items: &[Differ], tags: &mut Tags) {
+    let Some(first) = items.first() else { return };
     ui.add_space(DIALOG_BODY_GAP);
     let t = theme::tokens(ui.ctx());
     let more = match items.len() {
         1 => String::new(),
         n => format!(" and {} more", n - 1),
     };
-    let line = format!("{} {first}{more}.", DIFFERS.trim_end_matches(':'));
-    let whole: Vec<String> = std::iter::once(DIFFERS.to_owned()).chain(items.iter().map(|(_, m)| format!("·  {m}"))).collect();
-    let r = ui.add(egui::Label::new(Text::Small.rich(line).color(t.text_muted)).truncate()).hint(whole.join("\n"));
-    let value: Vec<Json> = items.iter().map(|(code, message)| json!({ "code": code, "message": message })).collect();
-    tags.tag_value("dialog-differs", &r, Json::Array(value));
+    let line = Words::from(format!("{} ", DIFFERS.trim_end_matches(':')));
+    let line = line.and(&first.words).plain(format!("{more}."));
+    let whole: Vec<String> = std::iter::once(DIFFERS.to_owned()).chain(items.iter().map(|d| format!("·  {}", d.words))).collect();
+    let r = ui.add(egui::Label::new(line.small_job(t.text_muted)).truncate()).hint(whole.join("\n"));
+    tags.tag_value("dialog-differs", &r, differs_value(items));
+}
+
+/// What `dialog-differs` reports: the items as the engine sent them.
+fn differs_value(items: &[Differ]) -> Json {
+    Json::Array(items.iter().map(|d| d.item.clone()).collect())
 }
 
 /// What FILE's row saw this frame.
@@ -778,9 +778,9 @@ pub(crate) fn file_row(
     row
 }
 
-/// The `differs` list (flows §2.3): its heading and one line per item, each its `message`, in
+/// The `differs` list: its heading and one line per item, each its `message`, in
 /// `small` text-muted, then the body's gap; nothing without items.
-fn differs(ui: &mut Ui, items: &[(String, String)], tags: &mut Tags) {
+fn differs(ui: &mut Ui, items: &[Differ], tags: &mut Tags) {
     if items.is_empty() {
         return;
     }
@@ -788,29 +788,27 @@ fn differs(ui: &mut Ui, items: &[(String, String)], tags: &mut Tags) {
     let r = ui
         .vertical(|ui| {
             ui.add(egui::Label::new(Text::Small.rich(DIFFERS).color(t.text_muted)));
-            for (_, message) in items {
-                ui.add(egui::Label::new(Text::Small.rich(format!("·  {message}")).color(t.text_muted)).wrap());
+            for d in items {
+                let line = Words::from("·  ").and(&d.words);
+                ui.add(egui::Label::new(line.small_job(t.text_muted)).wrap());
             }
         })
         .response;
-    let value: Vec<Json> = items.iter().map(|(code, message)| json!({ "code": code, "message": message })).collect();
-    tags.tag_value("dialog-differs", &r, Json::Array(value));
+    tags.tag_value("dialog-differs", &r, differs_value(items));
     ui.add_space(DIALOG_BODY_GAP);
 }
 
-/// EXPORT pressed: the params (several tables' new folder made), or the reason under FILE,
-/// scrolled into view each time, the same words too (the user may have scrolled away).
+/// EXPORT pressed: the params, or the reason under FILE, scrolled into view each time, the same
+/// words too (the user may have scrolled away).
 fn export(form: &mut ExportForm) -> Act {
-    let why = match form.params() {
-        Ok(params) => match form.make_folder() {
-            Ok(()) => return Act::Export(form.command(), params),
-            Err(why) => why,
-        },
-        Err(why) => why.to_owned(),
-    };
-    form.error = Some(why);
-    form.error_seen = None;
-    Act::None
+    match form.params() {
+        Ok(params) => Act::Export(form.command(), params),
+        Err(why) => {
+            form.error = Some(why.to_owned());
+            form.error_seen = None;
+            Act::None
+        }
+    }
 }
 
 /// The options row of `form`'s format: as tall as [`OPTIONS_H`] whatever it holds, or in a short
@@ -877,7 +875,7 @@ fn options(ui: &mut Ui, form: &mut ExportForm, short: bool, tags: &mut Tags) {
 }
 
 /// The grey line under FILE (`Replaces the file there.`) or FOLDER, tagged `tag`, or its room
-/// kept; in a short window no room is kept (flows-db §7), so the body need not scroll for a line
+/// kept; in a short window no room is kept, so the body need not scroll for a line
 /// that isn't there.
 pub(crate) fn note_line(ui: &mut Ui, note: Option<&str>, short: bool, tag: &str, tags: &mut Tags) {
     match note {
@@ -919,23 +917,55 @@ mod tests {
     #[test]
     fn a_query_results_text_line_says_what_is_written() {
         let say = |shown, complete, rerun, seen, why| query_scope("select … orders", shown, complete, rerun, seen, why).to_string();
-        let none = ("", "");
+        let none = Why::default();
+        let why = |code, message| Why { code, message, object: None };
         assert_eq!(say(13, true, false, None, none), "The 13 rows of select … orders.");
         assert_eq!(say(1, true, false, None, none), "The 1 row of select … orders.");
         assert_eq!(say(10_000, false, true, Some(250_000), none), "All 250,000 rows of select … orders. The query runs again to write them.");
         assert_eq!(say(10_000, false, true, None, none), "All rows of select … orders. The query runs again to write them.");
         assert_eq!(
-            say(10_000, false, false, None, ("locksRows", "x")),
+            say(10_000, false, false, None, why("locksRows", "x")),
             "This statement locks rows, so it won't run again: only the 10,000 rows shown are saved."
         );
         assert_eq!(
-            say(1, false, false, None, ("comesLater", "comes later in M4")),
-            "Comes later in M4, so the query won't run again: only the 1 row shown is saved.",
-            "a code this window doesn't know: the engine's message"
+            say(1, false, false, None, why("newCode", "dbee can't run this again: only the 1 row shown is saved.")),
+            "dbee can't run this again: only the 1 row shown is saved.",
+            "a code this window doesn't know: the engine's whole sentence as given"
         );
+        assert_eq!(say(2, false, false, None, none), "The query won't run again: only the 2 rows shown are saved.");
         assert_eq!(sql_name("Query 1"), "query_1");
         assert_eq!(sql_name("  Totäl / Q3 "), "totäl_q3");
         assert_eq!(sql_name("…"), "query");
+    }
+
+    /// `userVariableUnreadable` as the engine sends it: a whole sentence and `object`. The
+    /// window words it from `object`, drawn as a name, and says the rest once.
+    #[test]
+    fn an_unreadable_user_variable_is_named_once() {
+        let real = Why {
+            code: "userVariableUnreadable",
+            message: "dbee can't copy `@since` from this tab, so the query won't run again: only the 10,000 rows shown are saved.",
+            object: Some("@since"),
+        };
+        let words = query_scope("select … orders", 10_000, false, false, None, real);
+        let wanted = Words::from("dbee can't copy ")
+            .name("@since")
+            .plain(" from this tab, so the query won't run again: only the 10,000 rows shown are saved.");
+        assert_eq!(words, wanted, "{words}");
+        // Without its object: the engine's sentence as given, its backticked name still a name.
+        assert_eq!(query_scope("q", 10_000, false, false, None, Why { object: None, ..real }), wanted, "said once");
+    }
+
+    /// `differs` items as the engine sends them: `temporaryTable` names its table in `object`, drawn as
+    /// a name; `dialog-differs` reports the items as given.
+    #[test]
+    fn a_differs_items_object_is_a_name() {
+        let item = json!({ "code": "temporaryTable", "message": "the temporary table `tmp_orders`", "object": "tmp_orders" });
+        let d = Differ::of(&item);
+        assert_eq!(d.words, Words::from("the temporary table ").name("tmp_orders"));
+        assert_eq!(differs_value(&[d]), json!([item]));
+        let plain = Differ::of(&json!({ "code": "openTransaction", "message": "the changes not yet committed in this tab" }));
+        assert_eq!(plain.words, Words::from("the changes not yet committed in this tab"));
     }
 
     #[test]
@@ -997,18 +1027,18 @@ mod tests {
         assert!(free.there());
     }
 
-    /// Several tables: the ticked names into FOLDER, a new folder `<schema>-<stamp>` in the last
-    /// export folder; no TABLE NAME; `force` only once the engine said files are there.
+    /// Several tables: the ticked names into FOLDER, the engine's suggested new folder in the last
+    /// export folder; no TABLE NAME; `force` only once the engine said files are there. The window
+    /// makes no folder: the engine does, so a refused or cancelled export leaves none behind.
     #[test]
-    fn several_tables_send_the_ticked_names_into_a_folder() {
+    fn several_tables_send_the_ticked_names_into_the_engines_folder() {
         let home = dbee_testkit::temp_home(None, None);
         let data = json!({ "connection": 1, "schema": "shop", "tables": [{ "name": "orders", "kind": "table" }, { "name": "customers" }],
-                           "suggestedFolder": "/tmp/x", "options": { "format": "sql" } });
+                           "suggestedFolder": "/tmp/x", "suggested": "shop-2026-12-05-1432", "options": { "format": "sql" } });
         let mut form = ExportForm::tables(&data);
         assert_eq!((form.name(), form.command()), ("exportTables", "schema.exportTables"));
         assert_eq!(form.scope.to_string(), "One file per table from shop, into a folder.");
-        let name = form.file.strip_prefix("/tmp/x/shop-").unwrap_or_default();
-        assert_eq!(name.len(), "2026-12-05-1432".len(), "{}", form.file);
+        assert_eq!(form.file, "/tmp/x/shop-2026-12-05-1432", "the engine's name, not one of the window's own");
         let folder = home.home.join("out");
         form.file = folder.display().to_string();
         if let Target::Tables { ticked, .. } = &mut form.target {
@@ -1021,8 +1051,8 @@ mod tests {
         assert_eq!(form.params().unwrap()["force"], json!(true), "after overwriteFiles");
         form.typed_file();
         assert!(!form.replace, "a new FOLDER asks again");
-        assert_eq!(form.make_folder(), Ok(()));
-        assert!(folder.is_dir(), "made on EXPORT");
+        assert!(matches!(export(&mut form), Act::Export("schema.exportTables", _)));
+        assert!(!folder.exists(), "EXPORT makes no folder: the engine does");
         assert_eq!(civil(1_796_481_120), "2026-12-05-1432");
         assert_eq!(civil(0), "1970-01-01-0000");
     }
@@ -1036,6 +1066,19 @@ mod tests {
         form.error_seen = Some(NO_FOLDER.into());
         assert!(matches!(export(&mut form), Act::None));
         assert_eq!((form.error.as_deref(), form.error_seen.as_deref()), (Some(NO_FOLDER), None), "to be scrolled to again");
+    }
+
+    /// From a table tab the params name no table, so the engine exports the active tab's rows
+    /// with its filters and sort; from the tree they name the table, which exports it whole.
+    #[test]
+    fn a_tabs_export_names_the_tab_and_the_trees_the_table() {
+        let home = dbee_testkit::temp_home(None, None);
+        for (on_tab, named) in [(true, false), (false, true)] {
+            let mut form = ExportForm::new(&data(), on_tab);
+            form.file = home.home.join("o.csv").display().to_string();
+            let p = form.params().unwrap();
+            assert_eq!((p.get("schema").is_some(), p.get("table").is_some()), (named, named), "on_tab {on_tab}: {p}");
+        }
     }
 
     #[test]

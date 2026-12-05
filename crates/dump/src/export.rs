@@ -1,5 +1,5 @@
 //! A whole-database export's own part of the tool's command line, its progress lines and its
-//! cancel (arch §5.5's export lines, §5.11 "Export, per engine").
+//! cancel.
 //!
 //! Postgres: `pg_dump` writes to its standard output, which dbee copies into a part file, so
 //! dbee's death is an EOF for the tool. `--verbose` makes it name each table whose rows it reads
@@ -36,8 +36,8 @@ pub struct PgExport {
     pub what: What,
     /// Only these tables (schema, name); empty: the whole database.
     pub tables: Vec<(String, String)>,
-    /// Plain SQL keeps `OWNER TO` and `GRANT` lines; else they are left out (arch §3.2: applies to
-    /// plain SQL; an archive keeps them, and its restore decides).
+    /// Plain SQL keeps `OWNER TO` and `GRANT` lines; else they are left out. This applies to plain
+    /// SQL only: an archive keeps them, and its restore decides.
     pub keep_owners: bool,
 }
 
@@ -93,7 +93,7 @@ pub fn application_name(job: u64) -> String {
 
 /// The statements a cancel runs on dbee's control connection, in order: cancel the query of the
 /// backend whose `application_name` is exactly `application_name`, of this login, on `database`,
-/// then end it (arch §5.11). Each answers how many it reached. Never by a prefix or pattern.
+/// then end it. Each answers how many it reached. Never by a prefix or pattern.
 pub fn pg_cancel_sql(application_name: &str, database: &str) -> [String; 2] {
     // `E'…'` with `\` and `'` doubled is one literal whatever `standard_conforming_strings` is
     // (the database name comes from a caller's param; the driver binds no parameters).

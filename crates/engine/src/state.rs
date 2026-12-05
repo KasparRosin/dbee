@@ -757,6 +757,8 @@ impl TableTab {
 pub enum Tab {
     Table(TableTab),
     Query(QueryTab),
+    /// The page that previews, matches and runs one import of a file (arch §3.2).
+    Import(crate::cmd::import::ImportTab),
 }
 
 impl Tab {
@@ -764,6 +766,7 @@ impl Tab {
         match self {
             Tab::Table(t) => t.id,
             Tab::Query(q) => q.id,
+            Tab::Import(i) => i.id,
         }
     }
 
@@ -772,14 +775,16 @@ impl Tab {
         match self {
             Tab::Table(t) => Some(t.connection),
             Tab::Query(q) => q.connection,
+            Tab::Import(i) => Some(i.connection),
         }
     }
 
-    /// `query` or `table`.
+    /// `query`, `table` or `import`.
     pub fn kind(&self) -> &'static str {
         match self {
             Tab::Table(_) => "table",
             Tab::Query(_) => "query",
+            Tab::Import(_) => "import",
         }
     }
 
@@ -788,6 +793,7 @@ impl Tab {
         match self {
             Tab::Table(t) => t.table.display(),
             Tab::Query(q) => q.title.clone(),
+            Tab::Import(i) => import_title(&i.into),
         }
     }
 
@@ -795,12 +801,23 @@ impl Tab {
         match self {
             Tab::Table(t) => t.selection,
             Tab::Query(q) => q.selection,
+            Tab::Import(_) => None,
         }
     }
 
     /// `{id, kind, title, connection}`, as `tab.list` and `inspect` show it.
     pub fn summary(&self) -> Json {
         json!({ "id": self.id(), "kind": self.kind(), "title": self.title(), "connection": self.connection() })
+    }
+}
+
+/// An import tab's title (flows §4.1, §5): `Import into prices`; `New table in public`, SQLite's
+/// `New table` (its one schema, `main`, goes unsaid).
+fn import_title(into: &crate::cmd::import::ImportInto) -> String {
+    match into {
+        crate::cmd::import::ImportInto::Table(t) => format!("Import into {}", t.name),
+        crate::cmd::import::ImportInto::NewTable { schema } if schema.is_empty() || schema == "main" => "New table".to_owned(),
+        crate::cmd::import::ImportInto::NewTable { schema } => format!("New table in {schema}"),
     }
 }
 
@@ -899,6 +916,23 @@ impl State {
     /// The SQL rules of the connection `which` names; [`NO_CONNECTION_DIALECT`] when it names none.
     pub fn dialect(&self, which: Which) -> Dialect {
         self.connection(which).map_or(NO_CONNECTION_DIALECT, |c| c.dialect)
+    }
+
+    /// Opens an import tab into `into` on `connection`, or brings forward the one already open
+    /// for it (flows §1: opening Import on a table whose page is open focuses that tab); its id.
+    #[cfg_attr(not(test), expect(dead_code, reason = "`table.import` and `schema.importNewTable` open it with `dialog: true` (M4.16, M4.18)"))]
+    pub(crate) fn open_import(&mut self, connection: ConnectionId, into: crate::cmd::import::ImportInto) -> TabId {
+        let open = self.tabs.iter().find_map(|t| match t {
+            Tab::Import(i) if i.connection == connection && i.into == into => Some(i.id),
+            _ => None,
+        });
+        let id = open.unwrap_or_else(|| {
+            let id = self.take_tab_id();
+            self.tabs.push(Tab::Import(crate::cmd::import::ImportTab { id, connection, into, draft: None, previewing: None, running: None, seq: 0 }));
+            id
+        });
+        self.active = Some(id);
+        id
     }
 
     /// A fresh tab id.

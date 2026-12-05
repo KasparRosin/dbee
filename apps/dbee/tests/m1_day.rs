@@ -285,7 +285,7 @@ fn m1_day_end_to_end() {
     // The table bar's controls stand apart, inside the window.
     app.assert_apart(&["table-view-data", "table-refresh", "row-add", "page-count", "table-import", "table-export"], "2b");
     // The table bar between the filter bar and the rows: DATA chosen, STRUCTURE on, EXPORT on and
-    // ready (when it has room; M4.52), the planner's estimate; COUNT counts the rows exactly.
+    // ready (when it has room), the planner's estimate; COUNT counts the rows exactly.
     assert_eq!(app.value("table-view-data"), true);
     assert!(app.tag("table-view-structure").is_some_and(|e| e["enabled"] != false), "STRUCTURE on");
     assert!(
@@ -634,7 +634,7 @@ fn m1_day_end_to_end() {
     let n = q["results"][0]["rows"].as_u64().unwrap();
     assert_eq!(n as usize, rows.len(), "the join finds the filtered orders: {q}");
     assert_eq!(app.value("query-rows"), format!("{n} rows"));
-    // The result bar: the result's tab, the facts with the time, EXPORT on and ready (M4.53).
+    // The result bar: the result's tab, the facts with the time, EXPORT on and ready.
     assert!(app.tag("result-1").is_some_and(|t| t["visible"] != false), "the result's tab");
     let facts = app.value("query-facts");
     let ms = facts.as_str().and_then(|f| f.strip_prefix(&format!("{n} rows "))).and_then(|f| f.strip_suffix(" ms"));
@@ -717,7 +717,7 @@ fn m1_day_end_to_end() {
             json!({ "label": "Open", "shortcut": "Enter" }),
             json!({ "label": "New query", "shortcut": "Ctrl+T" }),
             json!({ "label": "Copy name", "shortcut": "Ctrl+C" }),
-            // M4's pair after a line (M4.50).
+            // Export… and Import… after a line.
             json!({ "label": "Export…", "shortcut": null }),
             json!({ "label": "Import…", "shortcut": null }),
         ],

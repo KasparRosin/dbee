@@ -1,4 +1,4 @@
-//! The version rules (arch §5.1 "Rules"): which found tool a run needs, and why each other one
+//! The version rules: which found tool a run needs, and why each other one
 //! does not fit.
 
 use std::cmp::Reverse;
@@ -107,11 +107,11 @@ pub struct Verdict {
     /// The tool a run uses, an index into the found tools; `None` when none fits.
     pub chosen: Option<usize>,
     /// A Postgres export whose chosen `pg_dump` is 17 or newer: its archive is format 1.16, which
-    /// `pg_restore` 16 and older cannot read (arch `needsTool17`).
+    /// `pg_restore` 16 and older cannot read (`needsTool17`).
     pub needs_tool17: bool,
 }
 
-/// Applies arch §5.1's rules to `found` (in search order):
+/// Applies the rules to `found` (in search order):
 /// - the user's pick, when it fits;
 /// - a Postgres export: the set of the server's own major, else the lowest major above it, never
 ///   the newest; of that major the newest minor;

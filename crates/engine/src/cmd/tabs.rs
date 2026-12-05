@@ -85,7 +85,7 @@ fn new_query(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
         .iter()
         .filter_map(|t| match t {
             Tab::Query(q) => q.title.strip_prefix(QUERY_TITLE).and_then(|n| n.parse().ok()),
-            Tab::Table(_) => None,
+            Tab::Table(_) | Tab::Import(_) => None,
         })
         .collect();
     // At most `used.len()` numbers are taken, so a free one is found within `used.len() + 1`.

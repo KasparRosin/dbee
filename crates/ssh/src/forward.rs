@@ -8,7 +8,7 @@
 //! connection it carries.
 //!
 //! Accepting ([`serve`]) knows nothing of what a connection carries: [`relay`] is one way to handle
-//! a connection, copying bytes both ways.
+//! a connection, copying bytes both ways; `dbee-dump`'s TLS bridge is another, on the same loop.
 
 use std::future::Future;
 use std::net::{Ipv4Addr, SocketAddr};
@@ -79,7 +79,9 @@ impl Tunnel {
 /// Accepts up to `max_accepts` connections and hands each to `handle` on a task of its own. The
 /// listener is closed as the last one is taken, before it is handled. A failed accept counts too,
 /// so a broken listener cannot spin. Ends when every handler has ended; cancelling it cancels them.
-async fn serve<F, H>(listener: TcpListener, max_accepts: usize, handle: H)
+/// Public for the other handlers of a loopback listener (`dbee-dump`'s TLS bridge), so the limit
+/// and the lifetime are kept in one place.
+pub async fn serve<F, H>(listener: TcpListener, max_accepts: usize, handle: H)
 where
     H: Fn(TcpStream) -> F,
     F: Future<Output = ()> + Send + 'static,

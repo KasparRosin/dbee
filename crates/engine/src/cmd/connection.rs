@@ -1611,6 +1611,9 @@ fn apply_reconnect(
         match tab {
             Tab::Table(t) => t.drop_dead_jobs(),
             Tab::Query(q) => q.running = None,
+            // A preview read on the old connection; an import runs on its own side connection,
+            // which the transfer keeps (`State::transfers`).
+            Tab::Import(i) => i.previewing = None,
         }
     }
     stop_statements(s, old_browse);

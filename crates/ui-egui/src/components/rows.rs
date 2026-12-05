@@ -972,7 +972,7 @@ mod tests {
         assert_eq!(menu_shown(&h), MENU_IDS, "a view's row has the menu");
         h.key_press(Keys::Escape);
         h.run();
-        // A user schema's row has its own (M4's), not the table's.
+        // A user schema's row has its own menu, not the table's.
         let at = rect_of(&h, "tree-schema-shop").center();
         right_click(&mut h, at);
         assert_eq!(menu_shown(&h), ["tree-menu-export-tables", "tree-menu-import-new-table"], "a schema's own menu");

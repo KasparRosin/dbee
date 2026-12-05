@@ -1,11 +1,11 @@
-//! A whole database to a file and back, with the engine's own tools (SQLite: dbee's code), arch
-//! §5: `database.export`, `database.import`, `database.inspectFile`, `database.findTools`,
+//! A whole database to a file and back, with the engine's own tools (SQLite: dbee's code):
+//! `database.export`, `database.import`, `database.inspectFile`, `database.findTools`,
 //! `database.setTool`, `database.undoInterrupted`. Cancelled through `export.cancel` and
-//! `import.cancel`. Also `connection.openDatabase` (OPEN after an import into a new database, arch
-//! §3.2), which asks `connection.close`'s questions through
+//! `import.cancel`. Also `connection.openDatabase` (OPEN after an import into a new database),
+//! which asks `connection.close`'s questions through
 //! [`close_questions`](super::connection::close_questions).
 //!
-//! Lane B's file from M4.1 on. The skeleton registers every command with its `enabled` check and
+//! This file registers every command with its `enabled` check and
 //! its params, opens the two dialogs on `dialog: true`, and answers every other run `disabled`
 //! ([`super::COMES_LATER`]). It also holds the hooks the shared files call, so later work stays
 //! here: [`after_connect`] (after every successful connect) and [`replace_blocks`] (in the table
@@ -109,7 +109,7 @@ pub(crate) const SPECS: &[CommandSpec] = &[
 
 // ---- state types ------------------------------------------------------------------------------
 
-/// What `database.findTools` found for a connection (arch §3.2), kept in `State::tools`.
+/// What `database.findTools` found for a connection, kept in `State::tools`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolState {
@@ -125,13 +125,13 @@ pub struct ToolState {
     /// The Flatpak build: discovery is skipped, and the dialog says which builds can.
     pub sandboxed: bool,
     /// A refusal known before the run, from the connection, the chosen tool and the kind of run
-    /// alone (arch §3.2): the dialog shows it and keeps its main button off, and a run called
+    /// alone: the dialog shows it and keeps its main button off, and a run called
     /// anyway answers it as `toolRefused`. `null` when none is known.
     pub refusal: Option<Refusal>,
 }
 
-/// A refusal known before a run (arch §3.2): `ToolState.refusal`, and `toolRefused`'s `data`.
-/// What can land here (revision 3): Postgres `verify-full` without a CA file when no found set has
+/// A refusal known before a run: `ToolState.refusal`, and `toolRefused`'s `data`.
+/// What can land here: Postgres `verify-full` without a CA file when no found set has
 /// libpq 16 or newer (export), a sandboxed build (export, and a Postgres archive's import).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -194,7 +194,7 @@ pub struct Repository {
     pub needed: bool,
 }
 
-/// An interrupted MySQL-family replace found on a connection (arch §5.7): its journal is held by
+/// An interrupted MySQL-family replace found on a connection: its journal is held by
 /// no session and not done. The window offers UNDO, which runs `database.undoInterrupted`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -206,9 +206,9 @@ pub struct Leftover {
     pub target: String,
 }
 
-// ---- errors (arch §3.4) ------------------------------------------------------------------------
+// ---- errors ------------------------------------------------------------------------------------
 
-/// The errors of the database commands (arch §3.4) with their `data`; [`DatabaseError::into_error`]
+/// The errors of the database commands with their `data`; [`DatabaseError::into_error`]
 /// makes the `EngineError::Db` a command answers. Each `data` is the variant's fields, camelCase;
 /// a field marked optional below is absent when unknown.
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -221,9 +221,9 @@ pub enum DatabaseError {
     /// `toolFailed`: a tool ended non-zero.
     ToolFailed(ToolFailed),
     /// `server`: the server rejected a statement of the file during a database import (dbee's
-    /// executor, arch §5.5); nothing is committed.
+    /// executor); nothing is committed.
     Server(StatementRejected),
-    /// `dumpMismatch`: a file that cannot work on this connection (arch §5.8).
+    /// `dumpMismatch`: a file that cannot work on this connection.
     #[serde(rename_all = "camelCase")]
     DumpMismatch {
         file_kind: DumpKind,
@@ -231,7 +231,7 @@ pub enum DatabaseError {
         connection_kind: String,
     },
     /// `dumpRefused`: the executor's allowlist or the replace plan refused something; nothing is
-    /// committed (arch §5.5, §5.7.5).
+    /// committed.
     #[serde(rename_all = "camelCase")]
     DumpRefused {
         why: Words,
@@ -251,7 +251,7 @@ pub enum DatabaseError {
     #[serde(rename_all = "camelCase")]
     DumpIncomplete { made_by: MadeBy },
     /// `replaceRefused`: objects outside the file that depend on what it replaces and cannot be
-    /// carried (arch §5.7.5), every one named.
+    /// carried, every one named.
     #[serde(rename_all = "camelCase")]
     ReplaceRefused { objects: Vec<Dependent>, what_to_do: Words },
     /// `foreignKeyFails`: the new data leaves rows of a carried foreign key referencing nothing.
@@ -311,8 +311,8 @@ pub const OBJECT_MAX: usize = 256;
 /// The most characters of an error's `statement`: its first words.
 pub const STATEMENT_MAX: usize = 120;
 
-/// `server`'s `data` for a statement the server rejected during a database import (arch §5.5;
-/// the designer's seam 1 and 2): where it is in the file, and the server's own words. `known` and
+/// `server`'s `data` for a statement the server rejected during a database import: where it is
+/// in the file, and the server's own words. `known` and
 /// `object` are classified from the server's error code, with `toolFailed`'s vocabulary.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -354,12 +354,12 @@ pub struct ToolFailed {
     /// the constraint, the unknown setting or collation. Never a cell value.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub object: Option<String>,
-    /// The file's and the server's versions, which the first line names (arch §5.8).
+    /// The file's and the server's versions, which the first line names.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub versions: Option<Versions>,
 }
 
-/// A `toolFailed` the matcher recognised (arch §3.4).
+/// A `toolFailed` the matcher recognised.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Known {
@@ -432,7 +432,7 @@ pub enum DumpKind {
     Sql,
 }
 
-/// `database.inspectFile`'s result (arch §3.2, §5.10).
+/// `database.inspectFile`'s result.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FileFacts {
@@ -457,14 +457,15 @@ pub struct FileFacts {
     /// An archive's counts.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub objects: Option<ObjectCounts>,
-    /// Whether it can go into this connection; when not, `why` and `whatToDo` say so (arch §3.2).
+    /// Whether it can go into this connection; when not, `why` and `whatToDo` say so.
     pub fits: bool,
     pub why: Option<Words>,
     pub what_to_do: Option<Words>,
     /// The tool an import of it needs, as `database.findTools` gives it: only a Postgres archive
-    /// needs one (`pg_restore`); `null` for every other file (revision 3).
+    /// needs one (`pg_restore`); `null` for every other file.
     pub tool: Option<ToolState>,
-    /// The file comes from a newer server than this one: tried, not refused (arch §5.8).
+    /// The file comes from a newer server than this one: tried, not refused; the server's own
+    /// errors say what it cannot take.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub older_target: Option<Versions>,
 }
@@ -488,7 +489,7 @@ pub struct ObjectCounts {
     pub events: u64,
 }
 
-/// `database.import`'s `replaced` (arch §3.2): what the replace replaced, and what it carried.
+/// `database.import`'s `replaced`: what the replace replaced, and what it carried.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Replaced {
@@ -511,14 +512,14 @@ fn table_items<S: serde::Serializer>(tables: &Option<Vec<TableRef>>, s: S) -> Re
 // ---- hooks the shared files call ---------------------------------------------------------------
 
 /// Called once a connect or reconnect of connection `id` has succeeded, after it joined the state:
-/// where leftovers are looked for (arch §5.7). Nothing yet (M4.36) but the fakes' leftover.
+/// where leftovers are looked for. Nothing yet but the fakes' leftover.
 pub(crate) fn after_connect(_s: &mut Session, _id: ConnectionId) {
     #[cfg(feature = "fakes")]
     crate::transfers::fakes::after_connect(_s, _id);
 }
 
 /// Why table `table` of connection `id` refuses loads, counts, Apply and refresh now: a replace of
-/// its database runs (`Connected::replacing`, flows-db §4.3). `None` until M4.36 brings it.
+/// its database runs (`Connected::replacing`). `None` for now: no replace runs yet.
 pub(crate) fn replace_blocks(_s: &Session, _id: ConnectionId, _table: &TableRef) -> Option<String> {
     None
 }
@@ -602,11 +603,11 @@ fn export(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
     let ask = tools::export_ask(s, id);
     let c = s.state.connection(Which::Id(id)).ok_or_else(|| super::disabled(super::NOT_CONNECTED))?;
     if c.config.kind != DbKind::Postgres {
-        // MySQL, MariaDB and SQLite come with M4.29.
+        // MySQL, MariaDB and SQLite are not exported yet.
         return Err(comes_later());
     }
     // An isolated run: the tool's target is checked like `connection.open`'s, before any tool
-    // starts (arch §3.6 Q11; through SSH the SSH server counts).
+    // starts (through SSH the SSH server counts).
     crate::allowed::check_target(s.allowed_targets.as_deref(), &c.config)?;
     // What `database.findTools` found, until LOOK AGAIN runs it again: a refusal or a missing
     // tool is answered at once (the export's job searches only without it).
@@ -665,7 +666,7 @@ fn export(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
     export::start(s, plan)
 }
 
-/// The dialog's `needsTool17` (arch §5.1): the file will need a tool of 17 or newer to read it.
+/// The dialog's `needsTool17`: the file will need a tool of 17 or newer to read it.
 /// From the tool `database.findTools` chose when it ran; else from the server, whose own major
 /// or a newer one an export runs.
 fn needs_tool17(s: &Session, id: ConnectionId, tool: Option<&ToolState>) -> bool {
@@ -734,7 +735,7 @@ fn set_tool(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
     if let Some(path) = p::opt_path(params, "path")?
         && let Some(allowed) = s.allowed_dirs.as_deref()
     {
-        // An isolated run: the run's folders or `DBEE_TOOLS_PATH`'s (arch §3.2).
+        // An isolated run: the run's folders or `DBEE_TOOLS_PATH`'s.
         let folders: Vec<_> = allowed.iter().chain(&s.tool_dirs).cloned().collect();
         crate::allowed_file(&folders, &path).map_err(|e| EngineError::Db {
             code: "config",
@@ -752,8 +753,8 @@ fn undo_interrupted(s: &mut Session, params: &Json) -> Result<Outcome, EngineErr
 }
 
 /// `{database, force?}`: the open connection's config with only `database` changed, opened
-/// unsaved with its in-memory credentials, after `connection.close`'s questions unless `force`
-/// (arch §3.2). Its run comes with M4.78.
+/// unsaved with its in-memory credentials, after `connection.close`'s questions unless `force`.
+/// It does not run yet.
 fn open_database(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
     needed_connection(s, params)?;
     if p::str(params, "database")?.is_empty() {
@@ -827,8 +828,8 @@ mod tests {
         Some(s)
     }
 
-    /// An isolated run refuses a tool's target outside its list before any tool starts (arch §3.6
-    /// Q11): not even the search runs a candidate for its version.
+    /// An isolated run refuses a tool's target outside its list before any tool starts:
+    /// not even the search runs a candidate for its version.
     #[test]
     fn isolated_run_refuses_a_target_outside_allowed() {
         dbee_testkit::require_testdb!();
@@ -865,7 +866,7 @@ mod tests {
         assert!(!mark.exists());
     }
 
-    // ---- database.findTools (card M4.28) ---------------------------------------------------------
+    // ---- database.findTools ---------------------------------------------------------------------
 
     /// `database.findTools` on the active connection, waited for.
     fn find_tools(s: &mut Session) -> serde_json::Value {

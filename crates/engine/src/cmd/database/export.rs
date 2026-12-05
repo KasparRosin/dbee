@@ -1,4 +1,4 @@
-//! `database.export` on Postgres (arch §5.1–§5.5, §5.11): the server's own `pg_dump`, through the
+//! `database.export` on Postgres: the server's own `pg_dump`, through the
 //! connection's SSH tunnel by a loopback forward, writing to its standard output, which the job
 //! copies into a [`PartFile`].
 //!
@@ -36,7 +36,7 @@ use crate::{ConnectionId, EngineError, Json, Outcome, Session};
 
 /// How long a cancel waits for its control connection and its two statements.
 const CANCEL_LIMIT: Duration = Duration::from_secs(10);
-/// Up to two connections through the forward: libpq may connect again under `prefer` (arch §5.3).
+/// Up to two connections through the forward: libpq connects again, without TLS, when a `prefer` login over TLS fails.
 const FORWARD_ACCEPTS: usize = 2;
 
 /// What the command decided, for the job.
@@ -346,7 +346,7 @@ fn copy_into(out: &mut impl Read, part: &mut PartFile, seen: &std::sync::atomic:
     Ok(total)
 }
 
-/// Ends the tool's backend from a control connection: its query, then the backend (arch §5.11),
+/// Ends the tool's backend from a control connection: its query, then the backend,
 /// found by its whole `application_name`, the login and the database, nothing else.
 /// Errors are logged only: the tool is ended next anyway.
 async fn cancel_backend(control: impl Future<Output = Result<Arc<dyn Connection>, SideError>>, name: &str, database: &str) {
@@ -415,7 +415,7 @@ pub(super) fn password_unfit() -> EngineError {
     DatabaseError::ToolRefused(r).into_error(message)
 }
 
-/// A part file's error as the command answers it (card M4.3's mapping).
+/// A part file's error as the command answers it.
 pub(super) fn part_failed(path: &std::path::Path, e: PartError) -> EngineError {
     match e {
         PartError::Exists(p) => EngineError::Needs {

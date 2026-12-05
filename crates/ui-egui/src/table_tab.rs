@@ -5,7 +5,7 @@
 //!   on one line: a longer one is cut short, and reads whole on hover;
 //! - the filter bar ([`crate::filter_bar`]);
 //! - the table bar ([`TableBar`]): REFRESH, "+ Row" (the new row is selected and scrolled to), the rows' count with COUNT or
-//!   COUNT ROWS, IMPORT and EXPORT (off until M4), and at its right end the value panel's toggle
+//!   COUNT ROWS, IMPORT and EXPORT, and at its right end the value panel's toggle
 //!   (`value-toggle`, `ui.toggleValuePanel`). A page load that has run 300 ms shows CANCEL in
 //!   REFRESH's place and LOADING with its timer in the count's; a count that has run 300 ms shows
 //!   COUNTING with its timer. The timers count from the frame that first saw the job
@@ -229,9 +229,9 @@ fn shown_rows(page: u64, rows: usize) -> Option<(u64, u64)> {
     (rows > 0).then(|| (before.saturating_add(1), before.saturating_add(rows as u64)))
 }
 
-/// The table bar's EXPORT for `tab` (flows §3.1): running while the connection's export was
+/// The table bar's EXPORT for `tab`: running while the connection's export was
 /// started from this tab or for its table, off while another transfer runs or while
-/// `table.export` can't run (the reason in M4's words), else ready (a click opens the dialog).
+/// `table.export` can't run (the reason in plain words), else ready (a click opens the dialog).
 fn export_cell(session: &dbee_engine::Session, tab: &dbee_engine::TableTab) -> ExportCell {
     use dbee_engine::transfers::TransferFrom;
     if let Some(t) = crate::transfers::running(session.state()) {

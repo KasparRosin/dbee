@@ -1,4 +1,4 @@
-//! The search (arch §5.1): folders in order, the candidates in them, each run once with
+//! The search: folders in order, the candidates in them, each run once with
 //! `--version`.
 //!
 //! Safety, as this starts programs found on disk:
@@ -33,7 +33,7 @@ pub const LINE_MAX: usize = 256;
 const GLOB_SCAN: usize = 8192;
 const GLOB_MATCHES: usize = 64;
 
-/// A Postgres set is one folder holding both (arch §5.1, revision 3: `psql` is no longer needed).
+/// A Postgres set is one folder holding both (`psql` is not needed: dbee runs dump files itself).
 const PG_SET: [&str; 2] = ["pg_dump", "pg_restore"];
 
 /// Where a folder pattern is read from.
@@ -48,7 +48,7 @@ enum Base {
 /// One folder pattern of the OS table: `/`-separated, at most one `*`, in one part.
 type Place = (Base, &'static str);
 
-/// The OS folders per system and family (arch §5.1's table), in search order. Only Linux's are
+/// The OS folders per system and family, in search order. Only Linux's are
 /// tested on a real machine; macOS's, Windows's and FreeBSD's come from each vendor's and
 /// packager's documentation and are **untested** on those systems.
 fn places(os: Os, family: ToolFamily) -> &'static [Place] {
@@ -120,7 +120,7 @@ pub struct Search {
 }
 
 /// The first tool `search` found of `family` at exactly `major`: what a test named for one major
-/// runs (plan §1 "Database tools in tests"), never another major that `choose` would take.
+/// runs, never another major that `choose` would take.
 pub fn found_major(search: &Search, family: ToolFamily, major: u32) -> Option<Found> {
     search.found.iter().find(|f| f.reported.as_ref().is_some_and(|r| r.family == family && r.version.major == major)).cloned()
 }

@@ -733,6 +733,14 @@ impl Session {
                         q.running = None;
                     }
                 }
+                Tab::Import(i) => {
+                    if i.previewing == Some(job) {
+                        i.previewing = None;
+                    }
+                    if i.running == Some(job) {
+                        i.running = None;
+                    }
+                }
             }
         }
     }

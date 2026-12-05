@@ -16,7 +16,7 @@
 //!   ([`ended`]).
 //!
 //! A close while a transfer runs (`needsConfirm` `transferRunning`) asks in the transfer's own
-//! words, read from `State::transfers` ([`Stopped`], flows §3.2, flows-db §4.3): `Stop the
+//! words, read from `State::transfers` ([`Stopped`]): `Stop the
 //! export?` with STOP EXPORT (`dialog-stop`), or for a quit `Quit anyway?`. Its answer cancels the
 //! transfer and runs the close again, unforced, once the transfer has ended (at most
 //! [`STOP_WAIT`]; then forced), so the close's other questions are still asked; a quit shows the
@@ -67,12 +67,14 @@ const CANCEL: usize = 1;
 /// How long a close or quit waits for a transfer it stopped to end before it closes anyway.
 pub(crate) const STOP_WAIT: Duration = Duration::from_secs(10);
 
-/// A running transfer as the close and quit prompts say it (flows §3.2, flows-db §4.3): its job,
+/// A running transfer as the close and quit prompts say it: its job,
 /// whether it exports, the sentence that it runs, the prompt's last sentence for a close and for a
 /// quit, and the waiting line after QUIT ANYWAY.
 #[derive(Clone, Debug)]
 pub(crate) struct Stopped {
     job: JobId,
+    /// The connection the transfer runs on: the one the close asked about.
+    connection: ConnectionId,
     export: bool,
     lead: Words,
     close: &'static str,
@@ -112,7 +114,7 @@ impl Stopped {
             TransferKind::Import => ("Stopping it writes nothing.", "Quitting stops it. Nothing is written."),
             TransferKind::DatabaseImport => ("Stopping it changes nothing.", "Quitting stops it, and nothing is changed."),
         };
-        Stopped { job: t.job, export: t.kind.is_export(), lead, close, quit, waiting }
+        Stopped { job: t.job, connection: t.connection, export: t.kind.is_export(), lead, close, quit, waiting }
     }
 
     /// The prompt's title and main button: `Stop the export?` and STOP EXPORT, or for a quit
@@ -126,13 +128,18 @@ impl Stopped {
     }
 }
 
-/// A close waiting for the transfer it stopped: it runs again (unforced) once `job` has ended, or
-/// forced at `until`.
+/// A close waiting for the transfer it stopped: it runs again, unforced and on the connection it
+/// asked about, once `job` has ended. Past `until` a quit the user confirmed goes on forced; a
+/// disconnect does not happen, and a notice says so (`still`), since forcing it would skip the
+/// questions that come after the transfer's (an open transaction, unsaved query text).
 #[derive(Debug)]
 pub(crate) struct AfterStop {
     job: JobId,
     rerun: Rerun,
     until: Instant,
+    /// What the notice says when the transfer outlives the wait: `An export to orders.csv is still
+    /// stopping…`.
+    still: Words,
 }
 
 /// The command that closes a tab.
@@ -517,7 +524,7 @@ fn after_stop(app: &mut DbeeApp, ctx: &egui::Context) {
     };
     if let Some(late) = waiting {
         if let Some(Dialog::Waiting { after, .. }) = app.view.dialog.take() {
-            rerun_after(app, after.rerun, late);
+            rerun_after(app, after, late);
             ctx.request_repaint();
         }
         return;
@@ -525,17 +532,36 @@ fn after_stop(app: &mut DbeeApp, ctx: &egui::Context) {
     if let Some(late) = app.view.after_stop.as_ref().and_then(|after| ended(app, after))
         && let Some(after) = app.view.after_stop.take()
     {
-        rerun_after(app, after.rerun, late);
+        rerun_after(app, after, late);
         ctx.request_repaint();
     } else if app.view.after_stop.is_some() {
         ctx.request_repaint_after(Duration::from_millis(100));
     }
 }
 
-/// Runs `rerun` again, with `force` when the transfer outlived the wait.
-fn rerun_after(app: &mut DbeeApp, rerun: Rerun, late: bool) {
-    let params = if late { with(rerun.params, "force", json!(true)) } else { rerun.params };
-    app.start(rerun.command, params, rerun.origin);
+/// `rerun`, a close, naming `connection`, the one its question was about: run again later, it
+/// closes that one whichever connection is active by then.
+fn on_connection(rerun: Rerun, connection: ConnectionId) -> Rerun {
+    if rerun.command != connections::CLOSE || rerun.params.get("connection").is_some() {
+        return rerun;
+    }
+    Rerun { params: with(rerun.params, "connection", json!(connection.0)), ..rerun }
+}
+
+/// Runs `after`'s close again once its transfer has ended. When the transfer outlived the wait
+/// (`late`), a quit goes on forced (the user said QUIT ANYWAY); any other close does not run, and
+/// a notice says why.
+fn rerun_after(app: &mut DbeeApp, after: AfterStop, late: bool) {
+    let AfterStop { rerun, still, .. } = after;
+    match (late, rerun.origin) {
+        (false, _) => {
+            app.start(rerun.command, rerun.params, rerun.origin);
+        }
+        (true, Origin::Quit) => {
+            app.start(rerun.command, with(rerun.params, "force", json!(true)), rerun.origin);
+        }
+        (true, _) => app.notice(Kind::Error, still),
+    }
 }
 
 /// Closing connection `id` loses query text or staged edits: what its `needsConfirm` asks about.
@@ -704,7 +730,9 @@ pub(crate) fn show(app: &mut DbeeApp, ctx: &egui::Context) {
             let cancel = crate::transfers::cancel_command(stopped.export);
             app.start(cancel, json!({ "job": stopped.job }), Origin::Menu);
             let until = Instant::now().checked_add(STOP_WAIT).unwrap_or_else(Instant::now);
-            let after = AfterStop { job: stopped.job, rerun, until };
+            let rerun = on_connection(rerun, stopped.connection);
+            let still = stopped.lead.clone().plain(" It is still stopping, so dbee stayed connected: disconnect again once it has stopped.");
+            let after = AfterStop { job: stopped.job, rerun, until, still };
             if after.rerun.origin == Origin::Quit {
                 app.view.dialog = Some(Dialog::Waiting { stopped, after });
             } else {
@@ -727,7 +755,7 @@ fn export(app: &mut DbeeApp, ctx: &egui::Context) {
         Asked::None => {}
         Asked::Cancel => app.view.dialog = None,
         Asked::Export(command, params) => match app.start_or_refused(command, params) {
-            Ok(()) => app.view.dialog = None,
+            Ok(_) => app.view.dialog = None,
             Err(e) => {
                 let kept = match app.view.dialog.as_mut() {
                     Some(Dialog::Export(form)) => form.refused(&e),
@@ -743,8 +771,9 @@ fn export(app: &mut DbeeApp, ctx: &egui::Context) {
 }
 
 /// Export Database… ([`crate::database_dialogs`]): the tool as the session knows it (its search
-/// started when the dialog opens), then EXPORT starts the export; an
-/// error it answers at once about the file keeps the dialog.
+/// started when the dialog opens, and again on LOOK AGAIN), then EXPORT starts the export; an
+/// error it answers at once about the file or the tool keeps the dialog. The form is kept while
+/// its export runs: a `toolMissing` or `toolRefused` the job ends with reopens it ([`reopened`]).
 fn export_database(app: &mut DbeeApp, ctx: &egui::Context) {
     use crate::database_dialogs::{Act as Asked, Tool, tool_of};
     let Some(Dialog::ExportDatabase(form)) = app.view.dialog.as_ref() else { return };
@@ -787,8 +816,23 @@ fn export_database(app: &mut DbeeApp, ctx: &egui::Context) {
             app.view.dialog = None;
             app.view.tool_search_failed = None;
         }
+        Asked::LookAgain => {
+            app.view.tool_search_failed = None;
+            if let Some(Dialog::ExportDatabase(form)) = app.view.dialog.as_mut() {
+                form.look_again();
+            }
+        }
+        Asked::Copy(line) => {
+            app.copy_text(line);
+            app.notice_again(Kind::Success, "Copied");
+        }
         Asked::Export(params) => match app.start_or_refused("database.export", params) {
-            Ok(()) => app.view.dialog = None,
+            Ok(job) => {
+                if let (Some(job), Some(Dialog::ExportDatabase(form))) = (job, app.view.dialog.take()) {
+                    app.view.sent_database = Some((job, form));
+                }
+                app.view.dialog = None;
+            }
             Err(e) => {
                 let kept = match app.view.dialog.as_mut() {
                     Some(Dialog::ExportDatabase(form)) => form.refused(&e),
@@ -800,6 +844,25 @@ fn export_database(app: &mut DbeeApp, ctx: &egui::Context) {
                 }
             }
         },
+    }
+}
+
+/// Export database's job `job` ended with `result`: a `toolMissing` or `toolRefused` it ended
+/// with reopens its dialog, as it was, with the tool block or the refusal in the tool line's
+/// place (plan §7 correction 11: the tool is looked for inside the job, so these come late), when
+/// no other dialog shows. `true` when it did; the form kept for the job is dropped either way.
+pub(crate) fn reopened(app: &mut DbeeApp, job: Option<JobId>, result: &Result<Json, EngineError>) -> bool {
+    let Some((sent, _)) = &app.view.sent_database else { return false };
+    if job != Some(*sent) {
+        return false;
+    }
+    let Some((_, mut form)) = app.view.sent_database.take() else { return false };
+    match result {
+        Err(EngineError::Db { code, data, .. }) if app.view.dialog.is_none() && form.told(code, data) => {
+            app.view.dialog = Some(Dialog::ExportDatabase(form));
+            true
+        }
+        _ => false,
     }
 }
 
@@ -1044,6 +1107,17 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    /// A close's rerun after STOP names the connection its question was about; one that named
+    /// it already, and any other command, are left as they were.
+    #[test]
+    fn the_rerun_after_stop_closes_the_connection_it_asked_about() {
+        let close = |params| Rerun { command: connections::CLOSE, params, origin: Origin::Menu };
+        assert_eq!(on_connection(close(json!({})), ConnectionId(4)).params, json!({ "connection": 4 }));
+        assert_eq!(on_connection(close(json!({ "connection": 2 })), ConnectionId(4)).params, json!({ "connection": 2 }));
+        let tab = Rerun { command: TAB_CLOSE, params: json!({ "tab": 1 }), origin: Origin::Menu };
+        assert_eq!(on_connection(tab, ConnectionId(4)).params, json!({ "tab": 1 }));
+    }
 
     fn line_of(app: &DbeeApp) -> Words {
         match &app.view.dialog {

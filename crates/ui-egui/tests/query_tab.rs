@@ -1790,7 +1790,7 @@ fn one_result_has_one_tab_and_the_facts() {
     let f = facts.as_str().unwrap_or_default();
     let ms = f.strip_prefix("50 rows ").and_then(|f| f.strip_suffix(" ms"));
     assert!(ms.is_some_and(|ms| ms.parse::<u64>().is_ok()), "the facts: {facts}");
-    assert!(ui.enabled("query-export"), "EXPORT on: a result with rows exports (M4.53)");
+    assert!(ui.enabled("query-export"), "EXPORT on: a result with rows exports");
     assert_eq!(ui.value("query-export")["state"], "ready");
     let run = as_rect(ui.rect("query-run"));
     // The run row is 35 tall, its buttons 28 in its middle, then its 1 px line.
