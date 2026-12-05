@@ -227,7 +227,7 @@ async fn export(
     // The tool has ended: the forward and the password file go now, whatever the outcome.
     drop(forward);
     drop(run);
-    let (ended, part, copied) = r?;
+    let (ended, part, copied, tables) = r?;
     log::info!("pg_dump ended: {:?} after {} ms", ended.exit, ended.elapsed.as_millis());
     if ended.cancelled || stop.is_set() {
         // Dropping the part file removes it.
@@ -240,7 +240,6 @@ async fn export(
         Ok(bytes) => bytes,
     };
     let dest = blocking(move || part.finish()).await?.map_err(|e| part_failed(&plan.path, e))?;
-    let tables = progress.items_done.load(Ordering::Relaxed);
     let chosen = chosen(&tool, false);
     Ok(json!({ "path": dest, "tables": tables, "bytes": bytes, "tool": chosen }))
 }
@@ -256,7 +255,7 @@ async fn run_tool(
     control: impl Future<Output = Result<Arc<dyn Connection>, SideError>> + Send,
     name: &str,
     database: &str,
-) -> Result<(Ended, PartFile, Result<u64, String>), Failed> {
+) -> Result<(Ended, PartFile, Result<u64, String>, u64), Failed> {
     // The progress lines come on the runner's reading thread; the job counts them.
     let (lines_tx, mut lines_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
     let on_line: run::OnLine = Box::new(move |line: &str| {
@@ -279,12 +278,12 @@ async fn run_tool(
     let wait = tokio::task::spawn_blocking(move || running.wait());
     let mut wait = std::pin::pin!(wait);
     let mut control = Some(control);
+    let mut tables = 0u64;
     let ended = loop {
         tokio::select! {
             ended = &mut wait => break ended,
             Some(table) = lines_rx.recv() => {
-                progress.items_done.fetch_add(1, Ordering::Relaxed);
-                progress.set_object(Some(table));
+                count_table(progress, table, &mut tables);
             }
             () = stop.stopped(), if control.is_some() => {
                 progress.set_step(Some(Step::Cleaning));
@@ -299,14 +298,22 @@ async fn run_tool(
         }
     };
     while let Ok(table) = lines_rx.try_recv() {
-        progress.items_done.fetch_add(1, Ordering::Relaxed);
-        progress.set_object(Some(table));
+        count_table(progress, table, &mut tables);
     }
     let ended = ended.map_err(|e| Failed::from(EngineError::Internal { id: "database.export".into(), msg: e.to_string() }))?;
     let ended = ended.map_err(|e| Failed::from(crate::cmd::bad(e.to_string())))?;
     let (part, copied) = copy.await.map_err(|e| Failed::from(EngineError::Internal { id: "database.export".into(), msg: e.to_string() }))?;
     progress.bytes.store(bytes_seen.load(Ordering::Relaxed), Ordering::Relaxed);
-    Ok((ended, part, copied))
+    Ok((ended, part, copied, tables))
+}
+
+/// One more table read: the count, and the progress's object and items, which never pass the
+/// total (the catalog does not list partitions, whose rows `pg_dump` reads one by one).
+fn count_table(progress: &Progress, table: String, tables: &mut u64) {
+    *tables = tables.saturating_add(1);
+    let shown = progress.items_total().map_or(*tables, |total| (*tables).min(total));
+    progress.items_done.store(shown, Ordering::Relaxed);
+    progress.set_object(Some(table));
 }
 
 /// Copies the tool's output into the part file, counting bytes.
