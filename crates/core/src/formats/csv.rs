@@ -90,10 +90,12 @@ impl CsvWriter {
 }
 
 /// Whether a CSV field `s` must be quoted with `delimiter`: it holds the delimiter, a quote, `\n`
-/// or `\r`. (An empty string is quoted too, to keep it apart from NULL: [`CsvWriter`].)
+/// or `\r`, or it is exactly `\.`, which alone on a line ends the data of Postgres's
+/// `COPY … FROM STDIN` before 18. (An empty string is quoted too, to keep it apart from NULL:
+/// [`CsvWriter`].)
 pub fn needs_quotes(s: &str, delimiter: u8) -> bool {
     // One fast search per character beats one pass that compares each byte with them all.
-    [char::from(delimiter), '"', '\n', '\r'].iter().any(|&c| s.contains(c))
+    s == "\\." || [char::from(delimiter), '"', '\n', '\r'].iter().any(|&c| s.contains(c))
 }
 
 /// `s` in double quotes, each `"` in it doubled.
@@ -229,6 +231,14 @@ mod tests {
         assert!(text.starts_with("ü\n"), "{text:?}");
         // A BOM inside a value is the value's own, kept.
         assert_eq!(text, "ü\n\u{feff}x\n");
+    }
+
+    /// `\.` alone on a line ends the data of Postgres's `COPY … FROM STDIN` before 18: a field
+    /// that is exactly `\.` is quoted, which every CSV reader reads as the same text.
+    #[test]
+    fn csv_quotes_a_lone_backslash_dot() {
+        assert_eq!(csv(comma(), &["a"], &[vec![Some("\\.")], vec![Some("\\.x")]]), "a\n\"\\.\"\n\\.x\n");
+        assert_eq!(csv(comma(), &["\\."], &[]), "\"\\.\"\n");
     }
 
     fn cell() -> impl Strategy<Value = Option<String>> {
