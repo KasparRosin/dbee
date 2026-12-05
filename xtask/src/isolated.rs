@@ -28,6 +28,10 @@
 //! home and `target/`. It binds a database file, an SSH key file, a CA file and a screenshot. While
 //! it is set, dbee also keeps a connection's SQL from opening any other file (SQLite's `ATTACH` and
 //! `VACUUM INTO`).
+//!
+//! [`TOOLS_VAR`] (`DBEE_TOOLS_PATH`) names the folders the run searches for the database tools: an
+//! isolated run searches nowhere else (arch §3.2). A value the caller set is kept as it is; unset,
+//! run-isolated sets it to the dev image's tool folders that hold their tool ([`tool_dirs`]).
 
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -98,6 +102,33 @@ pub fn shots_dir(root: &Path) -> PathBuf {
 /// The folders an isolated run may touch files in: its throwaway `home` and `target/`.
 pub fn allowed_dirs(root: &Path, home: &Path) -> Vec<PathBuf> {
     vec![home.to_path_buf(), root.join("target")]
+}
+
+/// The child's variable with the folders searched for the database tools (read by dbee's
+/// `main.rs`).
+pub const TOOLS_VAR: &str = "DBEE_TOOLS_PATH";
+
+/// The dev image's tool folders (`plan/dev/Dockerfile`; CI installs the same), each with the tool
+/// that shows it is there: Postgres 18's and 14's sets, MySQL's tarball and MariaDB's package.
+const DEV_TOOL_DIRS: [(&str, &str); 4] = [
+    ("/usr/lib/postgresql/18/bin", "pg_dump"),
+    ("/usr/lib/postgresql/14/bin", "pg_dump"),
+    ("/usr/local/mysql/bin", "mysqldump"),
+    ("/usr/bin", "mariadb-dump"),
+];
+
+/// The folders run-isolated sets [`TOOLS_VAR`] to: none when the caller set it (`given`, kept as
+/// it is), else each of the dev image's tool folders whose tool `is_file` finds.
+pub fn tool_dirs(given: Option<&std::ffi::OsStr>, is_file: impl Fn(&Path) -> bool) -> Vec<PathBuf> {
+    if given.is_some() {
+        return Vec::new();
+    }
+    DEV_TOOL_DIRS
+        .iter()
+        .map(|(dir, tool)| (Path::new(dir), tool))
+        .filter(|(dir, tool)| is_file(&dir.join(tool)))
+        .map(|(dir, _)| dir.to_path_buf())
+        .collect()
 }
 
 /// Port 1, where nothing listens: a connection error to show, always allowed.
@@ -195,7 +226,8 @@ pub fn build(root: &Path, release: bool, fakes: bool) -> Result<PathBuf, String>
 
 /// The app's command: the binary with `--control <port>` and `rest`, run from `root` with the
 /// throwaway home's environment and the `allowed` targets (see the module docs).
-pub fn command(root: &Path, port: u16, exe: &Path, rest: &[String], allowed: &[(String, u16)]) -> Command {
+/// `tools`, when not empty, become the child's [`TOOLS_VAR`]; empty leaves the caller's value.
+pub fn command(root: &Path, port: u16, exe: &Path, rest: &[String], allowed: &[(String, u16)], tools: &[PathBuf]) -> Command {
     let home = home_dir(root, port);
     let mut c = Command::new(exe);
     c.current_dir(root)
@@ -219,7 +251,20 @@ pub fn command(root: &Path, port: u16, exe: &Path, rest: &[String], allowed: &[(
         .env(TOKEN_VAR, token_file(root, port))
         .env_remove("SSH_AUTH_SOCK")
         .env_remove("DBEE_CONTROL_PORT");
+    if !tools.is_empty() {
+        // A folder whose path holds the separator cannot be listed: then none is set.
+        c.env(TOOLS_VAR, std::env::join_paths(tools).unwrap_or_default());
+    }
     c
+}
+
+/// Where the run's tools come from, for the start line.
+fn tools_note(given: Option<&std::ffi::OsStr>, tools: &[PathBuf]) -> String {
+    match given {
+        Some(v) => format!("{TOOLS_VAR} as given ({})", v.to_string_lossy()),
+        None if tools.is_empty() => format!("nowhere ({TOOLS_VAR} unset and none of the dev image's tool folders found)"),
+        None => format!("{} ({TOOLS_VAR} set by run-isolated)", tools.iter().map(|d| d.display().to_string()).collect::<Vec<_>>().join(", ")),
+    }
 }
 
 pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
@@ -229,6 +274,8 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
     let testdb = env.as_ref().map(|e| (e.keys.plain.as_path(), e.sshd.known_hosts_line.as_str()));
     let home = prepare_home(root, o.port, testdb)?;
     let allowed = allowed_targets(env.as_ref());
+    let given = std::env::var_os(TOOLS_VAR);
+    let tools = tool_dirs(given.as_deref(), Path::is_file);
     if env.is_none() {
         eprintln!(
             "warning: {} is missing or unreadable, so this run may connect only to {}:{} (run `cargo xtask testdb up` for the test servers)",
@@ -238,16 +285,17 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
         );
     }
     eprintln!(
-        "dbee on the throwaway home {} ({}), control channel on 127.0.0.1:{} with the token file {}, connections only to {}, files only in {}, screenshots in {}",
+        "dbee on the throwaway home {} ({}), control channel on 127.0.0.1:{} with the token file {}, connections only to {}, files only in {}, screenshots in {}, database tools only from {}",
         home.display(),
         if testdb.is_some() { "with the test servers' SSH key and host" } else { "no test servers" },
         o.port,
         token_file(root, o.port).display(),
         allow_list(&allowed),
         allowed_dirs(root, &home).iter().map(|d| d.display().to_string()).collect::<Vec<_>>().join(", "),
-        shots_dir(root).display()
+        shots_dir(root).display(),
+        tools_note(given.as_deref(), &tools)
     );
-    let status = command(root, o.port, &exe, &o.rest, &allowed).status().map_err(|e| format!("{}: {e}", exe.display()))?;
+    let status = command(root, o.port, &exe, &o.rest, &allowed, &tools).status().map_err(|e| format!("{}: {e}", exe.display()))?;
     if status.success() { Ok(()) } else { Err(format!("dbee exited with {status}")) }
 }
 
@@ -324,7 +372,7 @@ mod tests {
     fn isolated_env_hides_real_home_and_agent() {
         let root = Path::new("/repo");
         let allowed = vec![("127.0.0.1".to_string(), 1)];
-        let c = command(root, 7979, Path::new("/repo/target/debug/dbee"), &["--x".to_string()], &allowed);
+        let c = command(root, 7979, Path::new("/repo/target/debug/dbee"), &["--x".to_string()], &allowed, &[]);
         assert_eq!(env_of(&c, ALLOW_VAR), Some(Some(OsStr::new("127.0.0.1:1"))), "the child gets the allowed targets");
         assert_eq!(ALLOW_VAR, "DBEE_ALLOW_TARGETS");
         let home = root.join("target").join("isolated").join("7979").join("home");
@@ -355,8 +403,39 @@ mod tests {
 
     #[test]
     fn isolated_runs_keep_the_clipboard_in_memory() {
-        let c = command(Path::new("/repo"), 7979, Path::new("/repo/target/debug/dbee"), &[], &[]);
+        let c = command(Path::new("/repo"), 7979, Path::new("/repo/target/debug/dbee"), &[], &[], &[]);
         assert_eq!(env_of(&c, "DBEE_CLIPBOARD"), Some(Some(OsStr::new("memory"))), "a copy never reaches the system clipboard");
+    }
+
+    #[test]
+    fn run_isolated_sets_tools_path_when_unset() {
+        let all = tool_dirs(None, |_| true);
+        let want: Vec<PathBuf> =
+            ["/usr/lib/postgresql/18/bin", "/usr/lib/postgresql/14/bin", "/usr/local/mysql/bin", "/usr/bin"].iter().map(PathBuf::from).collect();
+        assert_eq!(all, want, "every dev image tool folder, Postgres' newest set first");
+        let c = command(Path::new("/repo"), 7979, Path::new("/repo/target/debug/dbee"), &[], &[], &all);
+        let joined = std::env::join_paths(&want).unwrap();
+        assert_eq!(env_of(&c, TOOLS_VAR), Some(Some(joined.as_os_str())), "the child gets them as DBEE_TOOLS_PATH");
+        assert_eq!(TOOLS_VAR, "DBEE_TOOLS_PATH");
+        // A folder counts only when its tool is there: MariaDB's /usr/bin by `mariadb-dump`.
+        let only_pg18 = tool_dirs(None, |p| p == Path::new("/usr/lib/postgresql/18/bin/pg_dump"));
+        assert_eq!(only_pg18, vec![PathBuf::from("/usr/lib/postgresql/18/bin")]);
+        assert!(tool_dirs(None, |_| false).is_empty(), "no tool folder: the variable stays unset");
+        // What an isolated run finds in the dev image (plan/dev/Dockerfile): Postgres 18.7 and
+        // 14.25, MySQL 26.10 (its tarball in /usr/local/mysql) and MariaDB 13.0 (in /usr/bin).
+        if Path::new("/usr/local/mysql/bin/mysqldump").is_file() {
+            assert_eq!(tool_dirs(None, Path::is_file), want, "the dev image holds all four");
+        }
+    }
+
+    #[test]
+    fn run_isolated_keeps_a_given_tools_path() {
+        for given in ["/opt/my-tools", ""] {
+            let dirs = tool_dirs(Some(OsStr::new(given)), |_| true);
+            assert!(dirs.is_empty(), "a value the caller set ({given:?}) is not replaced: {dirs:?}");
+            let c = command(Path::new("/repo"), 7979, Path::new("/repo/target/debug/dbee"), &[], &[], &dirs);
+            assert_eq!(env_of(&c, TOOLS_VAR), None, "the child inherits the caller's value untouched");
+        }
     }
 
     #[test]
@@ -439,7 +518,7 @@ mod tests {
         let exe = build(&root, true, false).unwrap();
         let port = free_port();
         prepare_home(&root, port, None).unwrap();
-        let mut cmd = command(&root, port, &exe, &[], &allowed_targets(None));
+        let mut cmd = command(&root, port, &exe, &[], &allowed_targets(None), &[]);
         let started = Instant::now();
         let mut child = cmd.spawn().unwrap();
         let took = loop {
