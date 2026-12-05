@@ -38,7 +38,7 @@ use super::table::NO_TABLE_TAB;
 use super::{CommandSpec, NO_QUERY_TAB, bad, connected, dialog_param, disabled, needed_connection, needed_path, needs_db, open_dialog, p};
 use crate::jobs::{Stop, stoppable};
 use crate::transfers::{
-    Started, TransferFrom, TransferKind, Warning, WarningCode, Words, blocking, cancelled, db_failed, file_failed,
+    Started, TransferError, TransferFrom, TransferKind, Warning, WarningCode, Words, blocking, cancelled, db_failed, file_failed,
     overwrite_files_question, part_failed,
 };
 use crate::{EngineError, Json, Outcome, Session, Tab, TabId, Which};
@@ -321,7 +321,7 @@ async fn export_table(
     let (part, written) = stream_into(&conn, &sql, part, format, &stop, progress).await?;
     drop(conn);
     let path = finish(part).await?;
-    Ok(json!({ "path": path, "rows": written.rows, "bytes": written.bytes, "scope": "all" }))
+    Ok(json!({ "path": path, "rows": written.rows, "bytes": written.bytes, "scope": "all", "warnings": renamed(&written) }))
 }
 
 /// `sql`'s rows streamed on `conn` into `part` in `format`, on a blocking thread: the part file,
@@ -380,6 +380,19 @@ async fn write_from<F: Future<Output = Result<StreamEnd, DbError>>>(
     };
     let part = blocking(move || part.close().map(|()| part)).await?.map_err(|e| part_failed(&dest, e))?;
     Ok((part, written))
+}
+
+/// A `columnRenamed` warning for each column written under a new name.
+fn renamed(written: &Written) -> Vec<Warning> {
+    written
+        .renamed
+        .iter()
+        .map(|(old, new)| Warning {
+            code: WarningCode::ColumnRenamed,
+            message: format!("The result has the column {old} more than once: one of them is written as {new}."),
+            object: Some(new.clone()),
+        })
+        .collect()
 }
 
 /// `part` moved into place, on a blocking thread.
@@ -526,6 +539,7 @@ async fn export_several(
     // someone made meanwhile): never replaced.
     let mut placed: Vec<PathBuf> = Vec::with_capacity(parts.len());
     let mut files = Vec::with_capacity(parts.len());
+    let mut warnings: Vec<Warning> = Vec::new();
     let (mut rows, mut bytes) = (0u64, 0u64);
     let mut failed = None;
     for ((part, w), t) in parts.into_iter().zip(&tables) {
@@ -547,6 +561,7 @@ async fn export_several(
         rows = rows.saturating_add(w.rows);
         bytes = bytes.saturating_add(w.bytes);
         files.push(json!({ "table": t.table.name, "path": t.path, "rows": w.rows }));
+        warnings.extend(renamed(&w));
     }
     if let Some(e) = failed {
         for path in placed {
@@ -559,7 +574,7 @@ async fn export_several(
     }
     asides.drop_all();
     made.keep();
-    Ok(json!({ "folder": folder, "files": files, "rows": rows, "bytes": bytes }))
+    Ok(json!({ "folder": folder, "files": files, "rows": rows, "bytes": bytes, "warnings": warnings }))
 }
 
 /// The folder a several-table export made, removed when the export does not finish, however it
@@ -865,7 +880,8 @@ fn query_export(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> 
     let query = query.ok_or_else(|| disabled(SETTINGS_UNREADABLE))?;
     // A connection of its own, reading as the tab's does: `Purpose::Query`.
     let open = crate::transfers::side::open_side_connection(s, id, Purpose::Query, Arc::clone(&stop))?;
-    let job = Rerun { statement, dialect, query, settings: plan.settings, variables: plan.variables, database: plan.database, read_only };
+    let shown = u64::try_from(result.rows.len()).unwrap_or(u64::MAX);
+    let job = Rerun { statement, dialect, query, settings: plan.settings, variables: plan.variables, database: plan.database, read_only, shown };
     let work = export_rerun(open, job, part, written, stop, progress);
     Ok(Outcome::Started(crate::transfers::start(s, "query.export", started, |_| work, then)))
 }
@@ -1037,7 +1053,7 @@ async fn export_held(
     };
     let (part, written) = write_from(part, format, &stop, progress, feed).await?;
     let path = finish(part).await?;
-    Ok(json!({ "path": path, "rows": written.rows, "bytes": written.bytes, "scope": scope }))
+    Ok(json!({ "path": path, "rows": written.rows, "bytes": written.bytes, "scope": scope, "warnings": renamed(&written) }))
 }
 
 /// A re-run's job: what it runs and what of the tab's session it carries.
@@ -1051,6 +1067,8 @@ struct Rerun {
     database: Option<String>,
     /// The connection is read-only: SQLite's `query_only` is on already, and refuses a reset.
     read_only: bool,
+    /// The rows the result holds, which can be exported when the re-run is refused.
+    shown: u64,
 }
 
 /// Limits for reading a session's settings: a few hundred rows of short text.
@@ -1286,10 +1304,25 @@ async fn export_rerun(
     if stop.is_set() {
         return Err(cancelled());
     }
-    let (part, written) = stream_into(&conn, &job.statement, part, format, &stop, progress).await?;
+    let (part, written) = stream_into(&conn, &job.statement, part, format, &stop, progress).await.map_err(|e| refused_write(e, job.shown))?;
     drop(conn);
     let path = finish(part).await?;
+    warnings.extend(renamed(&written));
     Ok(json!({ "path": path, "rows": written.rows, "bytes": written.bytes, "scope": "all", "warnings": warnings }))
+}
+
+/// A re-run's error, said in the user's terms when it is the read-only transaction refusing a
+/// write (the statement wrote through a function): `rerunWrites`. Postgres says so with SQLSTATE
+/// `25006`, MySQL and MariaDB with error 1792; the driver may have named it `readOnly` already.
+fn refused_write(e: EngineError, shown: u64) -> EngineError {
+    let server_code = e.data().get("serverCode").and_then(Json::as_str).map(str::to_owned);
+    let refused = e.code() == "readOnly" || (e.code() == "server" && matches!(server_code.as_deref(), Some("25006" | "1792")));
+    if !refused {
+        return e;
+    }
+    let message =
+        format!("The statement tried to write, so dbee did not run it again. Nothing was written. The {shown} rows shown can still be exported.");
+    TransferError::RerunWrites { shown }.into_error(message)
 }
 
 fn cancel(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
@@ -1383,6 +1416,22 @@ mod tests {
         let e = s.execute("schema.exportTables", json!({ "connection": busy.0, "schema": "shop", "tables": ["orders"], "folder": folder }));
         assert_eq!(e.unwrap_err(), EngineError::Disabled { id: "schema.exportTables".into(), why: why.into() });
         assert!(!folder.exists());
+    }
+
+    /// A folder the export made, into which something else put a file meanwhile: an unfinished
+    /// export removes only its own part files, and leaves the folder and that file.
+    #[test]
+    fn an_unfinished_export_leaves_a_made_folder_holding_another_file() {
+        let folder = std::env::temp_dir().join(format!("dbee-made-{}-{}", std::process::id(), line!()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let theirs = folder.join("notes.txt");
+        std::fs::write(&theirs, "keep me").unwrap();
+        let ours = folder.join(format!(".dbee-{}-1{}", std::process::id(), dbee_driver::files::PART_SUFFIX));
+        std::fs::write(&ours, "part").unwrap();
+        drop(MadeFolder(Some(folder.clone())));
+        assert!(!ours.exists(), "its own part file goes");
+        assert_eq!(std::fs::read_to_string(&theirs).unwrap(), "keep me", "the other file stays, and its folder");
+        let _ = std::fs::remove_dir_all(&folder);
     }
 
     /// Closing one connection stops its own transfer and leaves another connection's running.

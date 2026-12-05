@@ -347,6 +347,16 @@ impl Dialect {
         }
     }
 
+    /// A value as an exported file writes it: [`Dialect::value`], but a number column's plain
+    /// decimal goes in bare where values are literals (MySQL and MariaDB), as SQLite's do. Postgres
+    /// keeps its cast, which reads the server's text exactly.
+    pub fn export_value(self, column: &ColumnInfo, text: &str) -> Result<String, SqlError> {
+        match self.rules().values {
+            Values::Literal if sqlite::is_bare_number(column, text) => Ok(text.to_string()),
+            _ => self.value(column, text),
+        }
+    }
+
     /// A value of the row's key, which the server sent.
     pub fn key_value(self, column: &ColumnInfo, text: &str) -> Result<String, SqlError> {
         match self.rules().values {

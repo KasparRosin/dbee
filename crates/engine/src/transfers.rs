@@ -205,10 +205,13 @@ pub enum WarningCode {
     /// A query re-run: the tab's session settings could not all be read (MySQL without
     /// `performance_schema`), so only a fixed list was copied.
     SessionSettingsUnknown,
+    /// An export to JSON, JSON Lines or SQL: a column whose name the result has twice was
+    /// written under a new name (the object).
+    ColumnRenamed,
 }
 
 impl WarningCode {
-    pub const ALL: [WarningCode; 8] = [
+    pub const ALL: [WarningCode; 9] = [
         WarningCode::SequenceNotAdvanced,
         WarningCode::ContentlessFullText,
         WarningCode::SettingDropped,
@@ -217,6 +220,7 @@ impl WarningCode {
         WarningCode::ViewBrokenBefore,
         WarningCode::SettingNotCopied,
         WarningCode::SessionSettingsUnknown,
+        WarningCode::ColumnRenamed,
     ];
 
     /// The code as serialized (`sequenceNotAdvanced`, …).
@@ -230,6 +234,7 @@ impl WarningCode {
             WarningCode::ViewBrokenBefore => "viewBrokenBefore",
             WarningCode::SettingNotCopied => "settingNotCopied",
             WarningCode::SessionSettingsUnknown => "sessionSettingsUnknown",
+            WarningCode::ColumnRenamed => "columnRenamed",
         }
     }
 
@@ -265,6 +270,9 @@ pub enum TransferError {
     BadMapping { column: String, why: String },
     /// `cancelled`: stopped; nothing written, no file left.
     Cancelled {},
+    /// `rerunWrites`: a query result's re-run tried to write and its read-only transaction
+    /// refused it: nothing was written and no file left; the `shown` rows held can be exported.
+    RerunWrites { shown: u64 },
 }
 
 impl TransferError {
@@ -280,6 +288,7 @@ impl TransferError {
             TransferError::NoColumns { .. } => "noColumns",
             TransferError::BadMapping { .. } => "badMapping",
             TransferError::Cancelled {} => "cancelled",
+            TransferError::RerunWrites { .. } => "rerunWrites",
         }
     }
 
@@ -492,7 +501,8 @@ pub(crate) fn cancelled() -> EngineError {
 /// the message says it in plain words ([`plain_reason`]).
 pub(crate) fn file_failed(path: &std::path::Path, os: impl Into<String>) -> EngineError {
     let os = os.into();
-    let message = format!("dbee can't write {}: {}.", path.display(), plain_reason(&os));
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let message = format!("dbee can't write {}: {}.", as_said(path, home.as_deref()), plain_reason(&os));
     TransferError::File { path: path.to_owned(), os }.into_error(message)
 }
 
@@ -532,6 +542,15 @@ pub(crate) fn blocking<T: Send + 'static>(
 ) -> impl std::future::Future<Output = Result<T, EngineError>> + Send {
     let thread = tokio::task::spawn_blocking(f);
     async move { thread.await.map_err(|e| EngineError::Internal { id: "export".into(), msg: e.to_string() }) }
+}
+
+/// `path` as a message says it: inside the home folder `home`, from `~`.
+pub(crate) fn as_said(path: &std::path::Path, home: Option<&std::path::Path>) -> String {
+    match home.filter(|h| !h.as_os_str().is_empty()).and_then(|h| path.strip_prefix(h).ok()) {
+        Some(rest) if rest.as_os_str().is_empty() => "~".to_owned(),
+        Some(rest) => format!("~/{}", rest.display()),
+        None => path.display().to_string(),
+    }
 }
 
 /// What the system said about a file, in plain words. A system error is named by its kind (Rust

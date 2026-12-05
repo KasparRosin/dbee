@@ -163,8 +163,12 @@ fn query_export_of_a_writing_statement_offers_shown_rows_only() {
 /// What words cannot tell, the read-only transaction refuses: a function that writes, called by
 /// a statement that reads, is not run again with its writes (Postgres, MySQL, MariaDB; SQLite has
 /// no function a statement can write through).
+/// A statement that writes through a function: words cannot tell, so the dialog offers a re-run,
+/// which the server's read-only transaction refuses. The export says so in the user's terms: the
+/// statement tried to write, it was not run again, nothing was written; the rows shown can still be
+/// exported. Never that the connection is read-only, which it is not.
 #[test]
-fn a_writing_function_is_refused_by_the_read_only_transaction() {
+fn a_rerun_refused_by_the_read_only_transaction_says_so() {
     dbee_testkit::require_testdb!();
     common::for_each_engine(|t, s| {
         if kind(t) == dbee_config::DbKind::Sqlite {
@@ -200,9 +204,17 @@ fn a_writing_function_is_refused_by_the_read_only_transaction() {
         assert_eq!(d["rerun"], true, "{name}: words cannot tell: {d}");
         let folder = Folder::new();
         let e = common::run_err(s, "query.export", json!({ "path": folder.0.join("f.csv") }));
-        assert!(["server", "readOnly"].contains(&e.code()), "{name}: the server refused the write: {e} [{}]", e.code());
+        assert_eq!(e.code(), "rerunWrites", "{name}: {e} {}", e.data());
+        assert_eq!(e.data()["shown"], 10_000, "{name}: {}", e.data());
+        let said = e.to_string();
+        assert!(said.contains("tried to write") && said.contains("not run it again") && said.contains("Nothing was written"), "{name}: {said}");
+        assert!(!said.contains("read-only"), "{name}: {said}");
         assert_eq!(count(), before, "{name}: nothing written by the second run");
         assert_eq!(folder.names(), Vec::<String>::new(), "{name}: no file");
+        // The rows shown are still there to export.
+        let done = run(s, "query.export", json!({ "path": folder.0.join("shown.csv"), "rows": "shown" }));
+        assert_eq!(done["rows"], 10_000, "{name}: {done}");
+        assert_eq!(count(), before, "{name}");
     });
 }
 
@@ -540,6 +552,20 @@ fn the_rerun_never_copies_encoding_settings() {
         for copied in ["on", "1h", "utf8mb3", "utf8mb4_bin"] {
             assert!(!last.split(',').any(|v| v == copied), "{name}: {copied} copied: {last}; {done}");
         }
+        // The values as the tab's session holds them, in this server's own names: the re-run's
+        // differ from each.
+        if kind(t) != dbee_config::DbKind::Postgres {
+            again(s, "SELECT @@session.character_set_results AS r, @@session.collation_connection AS c");
+            let held = folder.0.join("held.csv");
+            run(s, "query.export", json!({ "path": held }));
+            let seen = records(&held).pop().unwrap();
+            let seen: Vec<&str> = seen.split(',').collect();
+            let rerun: Vec<&str> = last.split(',').skip(1).collect();
+            assert_eq!(seen.len(), 2, "{name}: {seen:?}");
+            for (s, r) in seen.iter().zip(&rerun) {
+                assert_ne!(s, r, "{name}: the tab's {s} was copied: {last}");
+            }
+        }
     });
 }
 
@@ -603,5 +629,48 @@ fn query_export_why_and_differs_are_words() {
         assert!(!temp.message.is_empty());
         let why: Option<dbee_engine::transfers::Words> = serde_json::from_value(d["why"].clone()).unwrap();
         assert_eq!(why, None, "{d}");
+    });
+}
+
+/// A name the result has twice: in JSON, JSON Lines and SQL each column gets a name of its own
+/// (`a_3` here, as `a_2` is taken), with the warning `columnRenamed`; CSV keeps its header.
+#[test]
+fn repeated_column_names_are_renamed_in_json_jsonl_and_sql() {
+    dbee_testkit::require_testdb!();
+    common::for_each_engine(|t, s| {
+        let name = t.name();
+        let r = query(s, "SELECT 1 AS a, 2 AS a, 3 AS a_2");
+        assert_eq!(r["results"][0]["complete"], true, "{name}: {r}");
+        let folder = Folder::new();
+        for format in ["json", "jsonl", "sql", "csv"] {
+            let path = folder.0.join(format!("r.{format}"));
+            let done = run(s, "query.export", json!({ "path": path, "format": format }));
+            let text = std::fs::read_to_string(&path).unwrap();
+            if format == "csv" {
+                assert_eq!(text.lines().next(), Some("a,a,a_2"), "{name}");
+                assert_eq!(done["warnings"], json!([]), "{name}: {done}");
+                continue;
+            }
+            assert_eq!(done["warnings"][0]["code"], "columnRenamed", "{name} {format}: {done}");
+            assert_eq!(done["warnings"][0]["object"], "a_3", "{name} {format}: {done}");
+            // Each key once, in the result's order, with its own value (a number, or on SQLite,
+            // where an expression has no declared type, its text).
+            let pairs = |row: &Json| -> Vec<(String, String)> {
+                row.as_object().unwrap().iter().map(|(k, v)| (k.clone(), v.as_str().map_or_else(|| v.to_string(), str::to_owned))).collect()
+            };
+            let want: Vec<(String, String)> =
+                [("a", "1"), ("a_3", "2"), ("a_2", "3")].iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
+            match format {
+                "json" => {
+                    let v: Json = serde_json::from_str(&text).unwrap();
+                    assert_eq!(pairs(&v[0]), want, "{name}: {text}");
+                }
+                "jsonl" => {
+                    let v: Json = serde_json::from_str(text.trim()).unwrap();
+                    assert_eq!(pairs(&v), want, "{name}: {text}");
+                }
+                _ => assert!(text.contains("a_3") && text.contains("a_2"), "{name}: {text}"),
+            }
+        }
     });
 }

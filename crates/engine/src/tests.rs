@@ -1066,6 +1066,18 @@ fn a_file_that_cannot_be_written_is_said_in_plain_words() {
     // A reason of dbee's own stays as it is.
     let e = crate::transfers::file_failed(path, "it is not a folder");
     assert_eq!(e.to_string(), "dbee can't write /home/someone/ro/x.csv: it is not a folder.");
+    // Inside the home folder the words say `~`; the data keeps the whole path.
+    use crate::transfers::as_said;
+    let home = std::path::Path::new("/home/someone");
+    assert_eq!(as_said(path, Some(home)), "~/ro/x.csv");
+    assert_eq!(as_said(home, Some(home)), "~");
+    assert_eq!(as_said(std::path::Path::new("/home/someone2/x.csv"), Some(home)), "/home/someone2/x.csv");
+    assert_eq!(as_said(path, None), "/home/someone/ro/x.csv");
+    if let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from).filter(|h| h.is_absolute()) {
+        let e = crate::transfers::file_failed(&home.join("ro/x.csv"), "it is not a folder");
+        assert_eq!(e.to_string(), "dbee can't write ~/ro/x.csv: it is not a folder.");
+        assert_eq!(e.data()["path"], json!(home.join("ro/x.csv")));
+    }
 }
 
 /// A file name over 255 bytes is refused as too long, also in an isolated run, whose folder
@@ -1578,7 +1590,8 @@ fn words_warnings_and_step_shapes() {
             "foreignKeyDamagedBefore",
             "viewBrokenBefore",
             "settingNotCopied",
-            "sessionSettingsUnknown"
+            "sessionSettingsUnknown",
+            "columnRenamed"
         ]
         .map(|c| json!(c))
     );
@@ -1853,15 +1866,12 @@ fn one_confirmation_covers_every_loss() {
     assert!(matches!(r, Ok(Outcome::Done(_))), "{r:?}");
     assert!(s.state.connections.is_empty() && s.state.tabs.is_empty());
     assert!(stop.is_set(), "the transfer was told to stop");
-    // With a transaction, the confirmation names how it ends.
+    // With a transaction, the confirmation names how it ends: a job that ends it, then closes
+    // (the stand-in server here cannot run the ROLLBACK; the servers' tests run it).
     let mut s = m4_session(false);
     pending(&mut s, &["transferRunning", "openTransaction", "queryText"]);
-    let stop = Arc::clone(&s.state.transfers[0].stop);
     let params = json!({ "accept": ["transferRunning", "openTransaction", "queryText"], "end": "rollback" });
-    let done = s.run_blocking("connection.close", params, Duration::from_secs(10)).unwrap_or_else(|e| panic!("{e} {}", e.data()));
-    assert_eq!(done["ended"], "rollback", "{done}");
-    assert!(s.state.connections.is_empty());
-    assert!(stop.is_set());
+    assert!(matches!(s.execute("connection.close", params), Ok(Outcome::Started(_))), "accepted, not asked again");
 }
 
 /// A confirmation that covers fewer losses than are pending when it arrives answers again with
@@ -1904,4 +1914,44 @@ fn forced_close_is_unchanged() {
         let r = s.execute("connection.close", json!({ "accept": accept }));
         assert!(matches!(r, Err(EngineError::BadParams { .. })), "{accept}: {r:?}");
     }
+}
+
+/// A reconnect stops its own connection's jobs and leaves another connection's transfer running.
+/// Only one connection opens through the commands; the second is the first's copy, put in the
+/// state.
+#[test]
+fn reconnect_stops_only_its_own_jobs() {
+    use crate::transfers::{Started, TransferFrom, TransferKind};
+    let home = dbee_testkit::temp_home(None, None);
+    let config = dbee_config::ConnectionConfig { kind: dbee_config::DbKind::Sqlite, file: Some(home.home.join("t.sqlite")), ..Default::default() };
+    let mut s = Session::new(SessionOptions { drivers: dbee_drivers::all(), ..options() }).unwrap();
+    let t = Duration::from_secs(30);
+    s.run_blocking("connection.open", json!({ "config": config, "createFile": true }), t).unwrap();
+    let a = s.state.connections[0].id;
+    let mut other = s.state.connections[0].clone();
+    other.id = s.state.take_connection_id();
+    let b = other.id;
+    s.state.connections.push(other);
+    let start = |s: &mut Session, connection| {
+        let stop = Arc::new(crate::jobs::Stop::default());
+        let started = Started {
+            kind: TransferKind::Export,
+            connection,
+            from: TransferFrom::Schema("main".into()),
+            file: None,
+            stop: Arc::clone(&stop),
+            progress: Arc::default(),
+        };
+        crate::transfers::start(s, "schema.exportTables", started, |_| std::future::pending::<Result<Json, EngineError>>(), |_| {});
+        stop
+    };
+    let stop_b = start(&mut s, b);
+    // A query run of its own on the reconnected connection: stopped.
+    let own = Arc::new(crate::jobs::Stop::default());
+    let run = s.spawn_stoppable_job("test.pending", Arc::clone(&own), async { std::future::pending::<crate::Apply>().await });
+    s.state.connections[0].query_run = Some(QueryRun { job: run, stop: Arc::clone(&own) });
+    s.run_blocking("connection.reconnect", json!({ "connection": a.0 }), t).unwrap();
+    assert!(!stop_b.is_set(), "the other connection's transfer runs on");
+    assert!(own.is_set(), "the reconnected connection's run is stopped");
+    assert_eq!(s.state.transfers.iter().map(|t| t.connection).collect::<Vec<_>>(), [b]);
 }
