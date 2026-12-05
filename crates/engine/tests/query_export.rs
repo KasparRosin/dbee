@@ -617,3 +617,39 @@ fn query_export_why_and_differs_are_words() {
         assert_eq!(why, None, "{d}");
     });
 }
+
+/// A name the result has twice: in JSON, JSON Lines and SQL each column gets a name of its own
+/// (`a_3` here, as `a_2` is taken), with the warning `columnRenamed`; CSV keeps its header.
+#[test]
+fn repeated_column_names_are_renamed_in_json_jsonl_and_sql() {
+    dbee_testkit::require_testdb!();
+    common::for_each_engine(|t, s| {
+        let name = t.name();
+        let r = query(s, "SELECT 1 AS a, 2 AS a, 3 AS a_2");
+        assert_eq!(r["results"][0]["complete"], true, "{name}: {r}");
+        let folder = Folder::new();
+        for format in ["json", "jsonl", "sql", "csv"] {
+            let path = folder.0.join(format!("r.{format}"));
+            let done = run(s, "query.export", json!({ "path": path, "format": format }));
+            let text = std::fs::read_to_string(&path).unwrap();
+            if format == "csv" {
+                assert_eq!(text.lines().next(), Some("a,a,a_2"), "{name}");
+                assert_eq!(done["warnings"], json!([]), "{name}: {done}");
+                continue;
+            }
+            assert_eq!(done["warnings"][0]["code"], "columnRenamed", "{name} {format}: {done}");
+            assert_eq!(done["warnings"][0]["object"], "a_3", "{name} {format}: {done}");
+            match format {
+                "json" => {
+                    let v: Json = serde_json::from_str(&text).unwrap();
+                    assert_eq!(v, json!([{ "a": 1, "a_3": 2, "a_2": 3 }]), "{name}: {text}");
+                }
+                "jsonl" => {
+                    let v: Json = serde_json::from_str(text.trim()).unwrap();
+                    assert_eq!(v, json!({ "a": 1, "a_3": 2, "a_2": 3 }), "{name}: {text}");
+                }
+                _ => assert!(text.contains("a_3") && text.contains("a_2"), "{name}: {text}"),
+            }
+        }
+    });
+}

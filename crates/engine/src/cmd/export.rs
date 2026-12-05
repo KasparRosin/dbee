@@ -321,7 +321,7 @@ async fn export_table(
     let (part, written) = stream_into(&conn, &sql, part, format, &stop, progress).await?;
     drop(conn);
     let path = finish(part).await?;
-    Ok(json!({ "path": path, "rows": written.rows, "bytes": written.bytes, "scope": "all" }))
+    Ok(json!({ "path": path, "rows": written.rows, "bytes": written.bytes, "scope": "all", "warnings": renamed(&written) }))
 }
 
 /// `sql`'s rows streamed on `conn` into `part` in `format`, on a blocking thread: the part file,
@@ -380,6 +380,19 @@ async fn write_from<F: Future<Output = Result<StreamEnd, DbError>>>(
     };
     let part = blocking(move || part.close().map(|()| part)).await?.map_err(|e| part_failed(&dest, e))?;
     Ok((part, written))
+}
+
+/// A `columnRenamed` warning for each column written under a new name.
+fn renamed(written: &Written) -> Vec<Warning> {
+    written
+        .renamed
+        .iter()
+        .map(|(old, new)| Warning {
+            code: WarningCode::ColumnRenamed,
+            message: format!("The result has the column {old} more than once: one of them is written as {new}."),
+            object: Some(new.clone()),
+        })
+        .collect()
 }
 
 /// `part` moved into place, on a blocking thread.
@@ -526,6 +539,7 @@ async fn export_several(
     // someone made meanwhile): never replaced.
     let mut placed: Vec<PathBuf> = Vec::with_capacity(parts.len());
     let mut files = Vec::with_capacity(parts.len());
+    let mut warnings: Vec<Warning> = Vec::new();
     let (mut rows, mut bytes) = (0u64, 0u64);
     let mut failed = None;
     for ((part, w), t) in parts.into_iter().zip(&tables) {
@@ -547,6 +561,7 @@ async fn export_several(
         rows = rows.saturating_add(w.rows);
         bytes = bytes.saturating_add(w.bytes);
         files.push(json!({ "table": t.table.name, "path": t.path, "rows": w.rows }));
+        warnings.extend(renamed(&w));
     }
     if let Some(e) = failed {
         for path in placed {
@@ -559,7 +574,7 @@ async fn export_several(
     }
     asides.drop_all();
     made.keep();
-    Ok(json!({ "folder": folder, "files": files, "rows": rows, "bytes": bytes }))
+    Ok(json!({ "folder": folder, "files": files, "rows": rows, "bytes": bytes, "warnings": warnings }))
 }
 
 /// The folder a several-table export made, removed when the export does not finish, however it
@@ -1038,7 +1053,7 @@ async fn export_held(
     };
     let (part, written) = write_from(part, format, &stop, progress, feed).await?;
     let path = finish(part).await?;
-    Ok(json!({ "path": path, "rows": written.rows, "bytes": written.bytes, "scope": scope }))
+    Ok(json!({ "path": path, "rows": written.rows, "bytes": written.bytes, "scope": scope, "warnings": renamed(&written) }))
 }
 
 /// A re-run's job: what it runs and what of the tab's session it carries.
@@ -1292,6 +1307,7 @@ async fn export_rerun(
     let (part, written) = stream_into(&conn, &job.statement, part, format, &stop, progress).await.map_err(|e| refused_write(e, job.shown))?;
     drop(conn);
     let path = finish(part).await?;
+    warnings.extend(renamed(&written));
     Ok(json!({ "path": path, "rows": written.rows, "bytes": written.bytes, "scope": "all", "warnings": warnings }))
 }
 

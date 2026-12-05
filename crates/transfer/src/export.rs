@@ -44,8 +44,19 @@ enum Writer {
 }
 
 impl Writer {
-    fn start<W: Write>(format: &Format, out: &mut Counting<'_, W>, columns: &[Column]) -> std::io::Result<Writer> {
-        Ok(match format {
+    /// The writer, and the columns it renamed: in JSON, JSON Lines and SQL each column needs a
+    /// name of its own ([`one_name_each`]); CSV keeps its header as the result has it.
+    fn start<W: Write>(format: &Format, out: &mut Counting<'_, W>, columns: &[Column]) -> std::io::Result<(Writer, Vec<(String, String)>)> {
+        let (named, renamed) = match format {
+            Format::Csv(_) => (None, Vec::new()),
+            _ => {
+                let (names, renamed) = one_name_each(columns.iter().map(|c| c.name.as_str()));
+                let named: Vec<Column> = columns.iter().zip(names).map(|(c, name)| Column { name, ..c.clone() }).collect();
+                (Some(named), renamed)
+            }
+        };
+        let columns = named.as_deref().unwrap_or(columns);
+        let writer = match format {
             Format::Csv(options) => {
                 let w = CsvWriter::new(*options);
                 w.start(out, columns)?;
@@ -72,7 +83,8 @@ impl Writer {
                     .collect();
                 Writer::Sql(InsertWriter::new(*dialect, table, infos).map_err(invalid)?)
             }
-        })
+        };
+        Ok((writer, renamed))
     }
 
     fn row<W: Write>(&mut self, out: &mut Counting<'_, W>, cells: &[Cell]) -> std::io::Result<()> {
@@ -106,6 +118,35 @@ fn result_type_sql(dialect: Dialect, type_label: &str) -> String {
     }
 }
 
+/// One name per column: a name met again becomes `<name>_<n>`, `n` the first from 2 up that
+/// gives a name no other column has. The names, and each renamed column's `(old, new)`.
+pub fn one_name_each<'a>(names: impl Iterator<Item = &'a str>) -> (Vec<String>, Vec<(String, String)>) {
+    let given: Vec<&str> = names.collect();
+    let mut taken: std::collections::HashSet<String> = given.iter().map(|n| (*n).to_owned()).collect();
+    let mut seen = std::collections::HashSet::new();
+    let mut renamed = Vec::new();
+    let out = given
+        .iter()
+        .map(|name| {
+            if seen.insert(*name) {
+                return (*name).to_owned();
+            }
+            let mut n = 2u64;
+            let new = loop {
+                let candidate = format!("{name}_{n}");
+                if !taken.contains(&candidate) {
+                    break candidate;
+                }
+                n = n.saturating_add(1);
+            };
+            taken.insert(new.clone());
+            renamed.push(((*name).to_owned(), new.clone()));
+            new
+        })
+        .collect();
+    (out, renamed)
+}
+
 /// A value the format cannot write: [`std::io::ErrorKind::InvalidData`], which the caller tells
 /// apart from a file that failed.
 fn invalid(e: impl ToString) -> std::io::Error {
@@ -113,14 +154,16 @@ fn invalid(e: impl ToString) -> std::io::Error {
 }
 
 /// What [`write_rows`] wrote.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Written {
     pub rows: u64,
     pub bytes: u64,
+    /// The columns written under another name, `(old, new)`: a name the result has twice.
+    pub renamed: Vec<(String, String)>,
 }
 
 /// How [`write_rows`] ended.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Ended {
     /// The stream's end came (its sender was dropped): it may have failed, which the stream's
     /// own result says.
@@ -164,7 +207,11 @@ pub fn write_rows<W: Write>(
             return Ok(Ended::StreamEnded(written));
         };
         match msg {
-            RowsMsg::Columns(columns) => writer = Some(Writer::start(&format, &mut sink, &columns)?),
+            RowsMsg::Columns(columns) => {
+                let (w, renamed) = Writer::start(&format, &mut sink, &columns)?;
+                writer = Some(w);
+                written.renamed = renamed;
+            }
             RowsMsg::Batch(rows) => {
                 let w = writer.as_mut().ok_or_else(|| invalid("the rows came before their columns"))?;
                 for row in &rows {
@@ -221,6 +268,14 @@ mod tests {
     }
 
     #[test]
+    fn a_repeated_name_gets_the_first_free_suffix() {
+        let (names, renamed) = one_name_each(["a", "a", "a_2", "b", "a"].into_iter());
+        assert_eq!(names, ["a", "a_3", "a_2", "b", "a_4"]);
+        assert_eq!(renamed, [("a".to_owned(), "a_3".to_owned()), ("a".to_owned(), "a_4".to_owned())]);
+        assert_eq!(one_name_each(["x", "y"].into_iter()), (vec!["x".to_owned(), "y".to_owned()], Vec::new()));
+    }
+
+    #[test]
     fn rows_are_written_and_counted_as_they_come() {
         let mut rx = stream(vec![
             RowsMsg::Columns(vec![Column::untyped("id"), Column::untyped("name")]),
@@ -231,7 +286,7 @@ mod tests {
         let ended = write_rows(&mut rx, &mut out, csv(), &progress, &|| false).unwrap();
         let text = "id;name\n1;\n2;\"\"\n3;\"a;b\"\n";
         assert_eq!(String::from_utf8(out).unwrap(), text);
-        assert_eq!(ended, Ended::StreamEnded(Written { rows: 3, bytes: text.len() as u64 }));
+        assert_eq!(ended, Ended::StreamEnded(Written { rows: 3, bytes: text.len() as u64, renamed: Vec::new() }));
         assert_eq!((progress.rows.load(Ordering::Relaxed), progress.bytes.load(Ordering::Relaxed)), (3, text.len() as u64));
     }
 

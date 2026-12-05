@@ -1133,6 +1133,7 @@ fn warning(code: WarningCode) -> Warning {
             ("reporting.orders_summary", "reporting.orders_summary already failed before the import; it was left as it was.")
         }
         WarningCode::SettingNotCopied => ("lock_timeout", "The setting lock_timeout was not copied: the server refused it."),
+        WarningCode::ColumnRenamed => ("id_2", "The result has the column id more than once: one of them is written as id_2."),
         WarningCode::SessionSettingsUnknown => {
             return Warning { code, object: None, message: "Some of the tab's settings could not be read; the query ran again without them.".into() };
         }

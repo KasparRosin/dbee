@@ -205,10 +205,13 @@ pub enum WarningCode {
     /// A query re-run: the tab's session settings could not all be read (MySQL without
     /// `performance_schema`), so only a fixed list was copied.
     SessionSettingsUnknown,
+    /// An export to JSON, JSON Lines or SQL: a column whose name the result has twice was
+    /// written under a new name (the object).
+    ColumnRenamed,
 }
 
 impl WarningCode {
-    pub const ALL: [WarningCode; 8] = [
+    pub const ALL: [WarningCode; 9] = [
         WarningCode::SequenceNotAdvanced,
         WarningCode::ContentlessFullText,
         WarningCode::SettingDropped,
@@ -217,6 +220,7 @@ impl WarningCode {
         WarningCode::ViewBrokenBefore,
         WarningCode::SettingNotCopied,
         WarningCode::SessionSettingsUnknown,
+        WarningCode::ColumnRenamed,
     ];
 
     /// The code as serialized (`sequenceNotAdvanced`, …).
@@ -230,6 +234,7 @@ impl WarningCode {
             WarningCode::ViewBrokenBefore => "viewBrokenBefore",
             WarningCode::SettingNotCopied => "settingNotCopied",
             WarningCode::SessionSettingsUnknown => "sessionSettingsUnknown",
+            WarningCode::ColumnRenamed => "columnRenamed",
         }
     }
 
