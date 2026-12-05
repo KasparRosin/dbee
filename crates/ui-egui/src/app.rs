@@ -364,6 +364,9 @@ pub(crate) struct Notice {
     pub text: Words,
     pub kind: Kind,
     pub action: Option<NoticeAction>,
+    /// The connection its action acts on, when the command names none (OPEN after an import
+    /// into a new database acts on the open connection): the action goes once another is open.
+    pub on: Option<ConnectionId>,
     pub warnings: Vec<NoticeWarning>,
     pub details: Option<NoticeAction>,
     pub stays: bool,
@@ -408,7 +411,7 @@ pub(crate) struct NoticeAction {
 impl Notice {
     /// A notice of `kind` saying `text`, with no action, for [`NOTICE_SECS`].
     pub(crate) fn new(kind: Kind, text: impl Into<Words>) -> Notice {
-        Notice { text: text.into(), kind, action: None, warnings: Vec::new(), details: None, stays: false, until: None, held: None }
+        Notice { text: text.into(), kind, action: None, on: None, warnings: Vec::new(), details: None, stays: false, until: None, held: None }
     }
 
     /// With one more warning (a result's `{code, object?, message}`): `message` as a line under
@@ -429,6 +432,12 @@ impl Notice {
     /// [`NOTICE_ACTION_SECS`].
     pub(crate) fn action(mut self, label: impl Into<String>, command: &'static str, params: Json) -> Notice {
         self.action = Some(NoticeAction { label: label.into(), command, params });
+        self
+    }
+
+    /// Its action acts on `connection`: it goes when that connection is no longer the open one.
+    pub(crate) fn on(mut self, connection: ConnectionId) -> Notice {
+        self.on = Some(connection);
         self
     }
 
@@ -1022,6 +1031,9 @@ impl DbeeApp {
                     && let Some(made) = done["database"].as_str()
                 {
                     notice = notice.action("Open", "connection.openDatabase", json!({ "database": made }));
+                    if let Some(c) = self.session.state().connection(Which::Active) {
+                        notice = notice.on(c.id);
+                    }
                 }
                 self.post_afresh(notice);
             }
@@ -1281,6 +1293,12 @@ impl DbeeApp {
             }
         }
         self.view.notices.retain(|n| n.until.is_none_or(|until| now < until));
+        let open = self.session.state().connection(Which::Active).map(|c| c.id);
+        for n in &mut self.view.notices {
+            if n.on.is_some() && n.on != open {
+                (n.action, n.on) = (None, None);
+            }
+        }
         // Above the bars at the window's bottom: the status bar, and a table tab's paging bar (its
         // Apply and Reset); on the connection screen the version bar, and the form's bar (its TEST
         // and CONNECT) while the form shows.
@@ -1892,6 +1910,18 @@ mod tests {
         let texts: Vec<String> = h.state().view.notices.iter().map(|n| n.text.to_string()).collect();
         assert_eq!(texts.len(), MAX_NOTICES + 2, "none dropped: {texts:?}");
         assert_eq!(texts.first().map(String::as_str), Some("failed 0"), "the oldest failure kept");
+    }
+
+    /// OPEN acts on the connection its notice came from: with that connection no longer the
+    /// open one, the notice loses it; an action bound to no connection stays.
+    #[test]
+    fn an_action_bound_to_a_connection_goes_when_that_connection_is_not_open() {
+        let (mut h, _tx, _home) = window();
+        h.state_mut().post(with_action("Imported into the new database shop_2.").on(ConnectionId(99)));
+        h.state_mut().post(with_action("Exported 3 rows to orders.csv."));
+        until_shown(&mut h);
+        assert!(h.state().tags.rect("notice-action").is_none(), "connection 99 is not open: no OPEN");
+        assert_eq!(h.state().tags.value("notice-action-2"), Some(&json!("Open folder")), "an action bound to none stays");
     }
 
     /// The same export twice: its second notice shows as the newest, its time afresh, once.
