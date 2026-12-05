@@ -42,6 +42,26 @@ mod tests {
     use super::*;
     use crate::tls::ToolSide;
 
+    /// The MySQL-family tools ask for a password only when `-p`/`--password` comes without a
+    /// value; dbee never passes either, and the option file holds a `password=` line always, an
+    /// empty one too, so the tool never falls back to another source or a prompt.
+    #[test]
+    fn mysql_family_args_can_never_prompt() {
+        let run = RunDir::create(&crate::secrets::test_base()).unwrap();
+        let tls = BridgeTls { upstream: None, tool: ToolSide::Plain { public_key: true } };
+        for (family, password) in [(ToolFamily::Mysql, ""), (ToolFamily::Mariadb, ""), (ToolFamily::Mysql, "pw")] {
+            let run = RunDir::create(run.path().parent().unwrap()).unwrap();
+            let mut cmd = ToolCommand::new("/usr/bin/mysqldump", &run);
+            connect(&mut cmd, &run, family, "u", password, 1, &tls).unwrap();
+            for a in &cmd.args {
+                let a = a.to_string_lossy();
+                assert!(!(a == "-p" || a.starts_with("--password") || (a.starts_with("-p") && !a.starts_with("--"))), "{a}");
+            }
+            let my_cnf = std::fs::read_to_string(run.path().join("my.cnf")).unwrap();
+            assert_eq!(my_cnf, format!("[client]\npassword=\"{password}\"\n"));
+        }
+    }
+
     #[test]
     fn mysql_args_have_user_login_file_and_double_dash() {
         let run = RunDir::create(&crate::secrets::test_base()).unwrap();

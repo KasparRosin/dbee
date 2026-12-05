@@ -556,7 +556,7 @@ fn export(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
     let keep_owners = p::bool_or(params, "keepOwners", false)?;
     let force = p::bool_or(params, "force", false)?;
     let path = needed_path(s, params, "path")?;
-    let ask = tools::export_ask(s, id);
+    let ask = tools::export_ask(s, id, format == Some("sql"));
     let c = s.state.connection(Which::Id(id)).ok_or_else(|| super::disabled(super::NOT_CONNECTED))?;
     if c.config.kind != DbKind::Postgres {
         // MySQL, MariaDB and SQLite are not exported yet.
@@ -672,7 +672,7 @@ fn find_tools(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
     if s.fakes.is_some() {
         return Err(comes_later());
     }
-    let Some(ask) = tools::export_ask(s, id) else { return Ok(Outcome::Done(Json::Null)) };
+    let Some(ask) = tools::export_ask(s, id, false) else { return Ok(Outcome::Done(Json::Null)) };
     let job = s.spawn_job("database.findTools", async move {
         let looked = tokio::task::spawn_blocking(move || tools::look(&dbee_dump::tools::search(&ask.env, ask.family), &ask)).await;
         let apply: crate::Apply = Box::new(move |s: &mut Session| {
@@ -820,10 +820,7 @@ mod tests {
             let e = s.execute("database.export", json!({ "path": dir.join("d.dump") })).unwrap_err();
             assert_eq!(e.code(), "toolRefused", "{e}");
             let d = e.data();
-            assert_eq!(
-                (&d["code"], &d["why"]["code"], &d["whatToDo"]["code"]),
-                (&Json::Null, &json!("passwordUnfit"), &json!("changePassword"))
-            );
+            assert_eq!((&d["code"], &d["why"]["code"], &d["whatToDo"]["code"]), (&Json::Null, &json!("passwordUnfit"), &json!("changePassword")));
             assert!(!e.to_string().contains(unfit));
             assert!(!s.busy());
         }

@@ -494,3 +494,41 @@ fn real_tools_in_the_dev_image_are_found() {
     assert_eq!(ma[i].path_of("mariadb-dump"), Path::new("/usr/bin/mariadb-dump"));
     assert_eq!(ma[i].reported.as_ref().map(|r| r.text.as_str()), Some("13.0.2"));
 }
+
+/// A plain-SQL export needs a `pg_dump` whose minor has the `\restrict` fix (a hostile server's
+/// names cannot run psql meta-commands when the file is restored): 17.6, 16.10, 15.14, 14.19, 13.22
+/// and every 18. Older minors are misfits that say the version needed; an archive takes any.
+#[test]
+fn plain_sql_needs_the_restrict_fix() {
+    let root = scratch("restrict");
+    for (major, version) in [("13", "13.21"), ("14", "14.19"), ("16", "16.9"), ("17", "17.5")] {
+        pg_set(&root.join(format!("usr/lib/postgresql/{major}/bin")), version, None);
+    }
+    let found = search(&env(&root), ToolFamily::Postgres).found;
+    assert_eq!(found.len(), 4, "{found:?}");
+    let at = |version: &str| found.iter().position(|f| f.reported.as_ref().is_some_and(|r| r.text == version)).unwrap();
+    let sql = |major: u32| Need::PgPlainExport { server: v(major, 0) };
+    // A 16 server: 16.9 lacks the fix, and so does 17.5; nothing fits.
+    let verdict = choose(&found, &sql(16));
+    assert_eq!(verdict.chosen, None);
+    assert_eq!(verdict.misfits[at("16.9")], Some(Misfit::OlderThan("16.10".into())));
+    assert_eq!(verdict.misfits[at("17.5")], Some(Misfit::OlderThan("17.6".into())));
+    assert_eq!(verdict.misfits[at("14.19")], Some(Misfit::OlderThan("16.10".into())));
+    // A 14 server: 14.19 has it.
+    assert_eq!(choose(&found, &sql(14)).chosen, Some(at("14.19")));
+    assert_eq!(choose(&found, &sql(13)).misfits[at("13.21")], Some(Misfit::OlderThan("13.22".into())));
+    assert_eq!(
+        (sql(16).tool(), sql(16).at_least(), sql(18).at_least(), sql(12).at_least()),
+        ("pg_dump", "16.10".into(), "18".into(), "13.22".into())
+    );
+    assert!(!choose(&found, &sql(14)).needs_tool17);
+    // The archive of the same 16 server takes 16.9.
+    assert_eq!(choose(&found, &Need::Export { family: ToolFamily::Postgres, server: v(16, 0) }).chosen, Some(at("16.9")));
+    // The fixed minors fit.
+    for fixed in ["17.6", "16.10", "15.14", "14.19", "13.22", "18.0"] {
+        let mut one = found[0].clone();
+        one.reported = parse_version_line(&format!("pg_dump (PostgreSQL) {fixed}"));
+        let major: u32 = fixed.split('.').next().unwrap().parse().unwrap();
+        assert_eq!(choose(&[one], &sql(major)).chosen, Some(0), "{fixed}");
+    }
+}

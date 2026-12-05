@@ -262,7 +262,10 @@ async fn tool(port: u16, ca: PathBuf, first: Vec<u8>, cuts: Vec<usize>, tls12_on
 /// A bridge to the fake server `fake`, TLS planned in `mode` against `ca`, checking `127.0.0.1`.
 async fn bridge_to(fake: &Fake, mode: SslMode, ca: &Path, run: &RunDir) -> Bridge {
     let up = Upstream::Direct { host: "127.0.0.1".into(), port: fake.addr.port() };
-    Bridge::start(up, &plan(mode, Some(ca), true, Via::Direct, ToolFamily::Mysql), run).await.unwrap()
+    let bridge = Bridge::start(up, &plan(mode, Some(ca), true, Via::Direct, ToolFamily::Mysql), run).await.unwrap();
+    // The fake tool is this test's own connection.
+    bridge.admit_only(std::process::id());
+    bridge
 }
 
 /// Waits until the fake server's connection is done.
@@ -413,6 +416,36 @@ async fn not_served(addr: SocketAddr) {
     }
 }
 
+/// On Linux a connection the tool does not hold is closed before the server is reached and leaves
+/// the one accept to the tool: another local process connecting first gets nothing, and the tool
+/// after it is served.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn bridge_refuses_a_peer_that_is_not_the_tool() {
+    let run = RunDir::create(&base()).unwrap();
+    let (ca, chain, key) = server_cert(run.path(), "ok", &["127.0.0.1"]);
+    let fake = fake_server(greeting(true), Some((chain, key))).await;
+    let up = Upstream::Direct { host: "127.0.0.1".into(), port: fake.addr.port() };
+    let bridge = Bridge::start(up, &plan(SslMode::VerifyFull, Some(&ca), true, Via::Direct, ToolFamily::Mysql), &run).await.unwrap();
+    // The tool: a child process that connects once it is told the port. The intruder: this test.
+    let mut tool = std::process::Command::new("bash")
+        .arg("-c")
+        .arg(format!("read go; exec 3<>/dev/tcp/127.0.0.1/{}; head -c 4 <&3 | od -An -tx1", bridge.port()))
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    bridge.admit_only(tool.id());
+    // Served, the intruder would read the server's greeting.
+    not_served(bridge.addr).await;
+    let mut go = tool.stdin.take().unwrap();
+    std::io::Write::write_all(&mut go, b"go\n").unwrap();
+    drop(go);
+    let out = tokio::task::spawn_blocking(move || tool.wait_with_output()).await.unwrap().unwrap();
+    let header = greeting(true).iter().take(4).map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" ");
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), header, "the tool got the server's greeting");
+}
+
 /// One connection, on 127.0.0.1 only: a second is never served; dropping the bridge closes it
 /// whether or not a connection came; a tool that dies ends the server's connection too.
 #[tokio::test(flavor = "multi_thread")]
@@ -449,6 +482,7 @@ async fn bridge_accepts_exactly_one() {
     let up = Upstream::Direct { host: "127.0.0.1".into(), port: fake.addr.port() };
     let run = RunDir::create(&base()).unwrap();
     let bridge = Bridge::start(up, &plan(SslMode::Disable, None, false, Via::Direct, ToolFamily::Mysql), &run).await.unwrap();
+    bridge.admit_only(std::process::id());
     let _one = tokio::net::TcpStream::connect(bridge.addr).await.unwrap();
     not_served(bridge.addr).await;
     assert!(!run.bridge_ca().exists(), "a plain bridge writes no CA");
@@ -581,6 +615,7 @@ mod fuzz {
                 });
                 let up = Upstream::Direct { host: "127.0.0.1".into(), port: server_port };
                 let bridge = Bridge::start(up, &plan(SslMode::VerifyFull, Some(&ca), true, Via::Direct, ToolFamily::Mysql), &run).await.unwrap();
+                bridge.admit_only(std::process::id());
                 let port = bridge.port();
                 let got = tokio::task::spawn_blocking(move || {
                     let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
@@ -648,7 +683,9 @@ struct Dumped {
 
 /// Dumps `shop.customers` with `client` through `bridge` as `user`, with the arguments the product
 /// builds (`command::mysql::connect`): the option file, the TLS arguments of `plan`, the bridge's CA.
-async fn dump(client: &Client, run: &RunDir, user: &str, password: &str, port: u16, plan: &BridgeTls) -> Dumped {
+/// The bridge serves only the tool started here (a tool run in a container: any process).
+async fn dump(client: &Client, run: &RunDir, user: &str, password: &str, bridge: &Bridge, plan: &BridgeTls) -> Dumped {
+    let port = bridge.port();
     let family = client.family();
     let program = match client {
         Client::Local { path, .. } => path.clone(),
@@ -678,8 +715,13 @@ async fn dump(client: &Client, run: &RunDir, user: &str, password: &str, port: u
             c
         }
     };
-    c.current_dir(&cmd.cwd).stdin(std::process::Stdio::null());
-    let out = tokio::time::timeout(Duration::from_secs(120), tokio::task::spawn_blocking(move || c.output()))
+    c.current_dir(&cmd.cwd).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+    let child = c.spawn().unwrap();
+    match client {
+        Client::Local { .. } => bridge.admit_only(child.id()),
+        Client::Image { .. } => bridge.admit_any_process(),
+    }
+    let out = tokio::time::timeout(Duration::from_secs(120), tokio::task::spawn_blocking(move || child.wait_with_output()))
         .await
         .expect("the tool hung")
         .unwrap()
@@ -764,7 +806,7 @@ fn modes(ca: &Path) -> Vec<(&'static str, SslMode, Option<PathBuf>, bool)> {
 async fn one(client: &Client, up: Upstream, plan: &BridgeTls, user: &str, password: &str) -> Result<(), String> {
     let run = RunDir::create(&base()).unwrap();
     let bridge = Bridge::start(up, plan, &run).await.map_err(|e| e.to_string())?;
-    let d = dump(client, &run, user, password, bridge.port(), plan).await;
+    let d = dump(client, &run, user, password, &bridge, plan).await;
     if dumped_the_table(&d) && bridge.error().is_none() {
         Ok(())
     } else {
@@ -871,7 +913,7 @@ async fn bridge_through_the_sshd_mysql80_mariadbnew() {
     let plan = plan(SslMode::VerifyFull, Some(&db.ca_file), true, Via::Ssh, ToolFamily::Mysql);
     let up = Upstream::Ssh { tunnel: Arc::clone(&tunnel), host: "no-such-service.invalid".into(), port: 3306 };
     let bridge = Bridge::start(up, &plan, &run).await.unwrap();
-    let d = dump(&my, &run, "root", &db.password, bridge.port(), &plan).await;
+    let d = dump(&my, &run, "root", &db.password, &bridge, &plan).await;
     assert!(!d.ok);
     assert!(matches!(bridge.error(), Some(BridgeError::Ssh(_))), "{:?}", bridge.error());
 }
@@ -928,7 +970,7 @@ async fn bridge_refuses_real_tools_on_the_wrong_side() {
         let run = RunDir::create(&base()).unwrap();
         let bridge = Bridge::start(up(), &tls, &run).await.unwrap();
         let skip = BridgeTls { upstream: None, tool: ToolSide::Plain { public_key: true } };
-        let d = dump(client, &run, "root", &db.password, bridge.port(), &skip).await;
+        let d = dump(client, &run, "root", &db.password, &bridge, &skip).await;
         assert!(!d.ok, "{name}: a tool without TLS got through");
         assert_eq!(error_of(&bridge).await, Some(BridgeError::NotSslRequest), "{name}: {}", d.err);
         // The upstream checked against another CA.
@@ -936,28 +978,25 @@ async fn bridge_refuses_real_tools_on_the_wrong_side() {
         let (other, _, _) = server_cert(run.path(), "other", &["127.0.0.1"]);
         let wrong = plan(SslMode::VerifyCa, Some(&other), true, Via::Direct, client.family());
         let bridge = Bridge::start(up(), &wrong, &run).await.unwrap();
-        let d = dump(client, &run, "root", &db.password, bridge.port(), &wrong).await;
+        let d = dump(client, &run, "root", &db.password, &bridge, &wrong).await;
         assert!(!d.ok, "{name}: the server was accepted with a wrong CA");
         assert!(matches!(error_of(&bridge).await, Some(BridgeError::UpstreamTls(_))), "{name}: {:?}", bridge.error());
-        // The tool trusts another CA than the bridge's: the tool refuses the bridge. MariaDB 13's
-        // client (GnuTLS) finishes the handshake and checks the certificate after it, so the
-        // bridge sees a closed connection instead of a failed handshake.
+        // The tool trusts another CA than the bridge's: the tool refuses the bridge, and the bridge
+        // says so. MariaDB 13's client (GnuTLS) finishes the handshake and checks the certificate
+        // after it, closing before its login.
         let run = RunDir::create(&base()).unwrap();
         let bridge = Bridge::start(up(), &tls, &run).await.unwrap();
         let pem = std::fs::read_to_string(&db.ca_file).unwrap();
         std::fs::remove_file(run.bridge_ca()).unwrap();
         std::fs::write(run.bridge_ca(), pem).unwrap();
-        let d = dump(client, &run, "root", &db.password, bridge.port(), &tls).await;
+        let d = dump(client, &run, "root", &db.password, &bridge, &tls).await;
         assert!(!d.ok, "{name}: the tool accepted a bridge its CA did not sign");
         let said = d.err.to_lowercase();
         assert!(said.contains("certificate") || said.contains("verif"), "{name}: {}", d.err);
         while !bridge.is_finished() && bridge.error().is_none() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        assert!(matches!(bridge.error(), None | Some(BridgeError::ToolTls(_))), "{name}: {:?}", bridge.error());
-        if name == "mysql80" {
-            assert!(matches!(bridge.error(), Some(BridgeError::ToolTls(_))), "{name}: {:?}", bridge.error());
-        }
+        assert!(matches!(bridge.error(), Some(BridgeError::ToolTls(_))), "{name}: {:?}", bridge.error());
     }
 }
 
