@@ -408,7 +408,7 @@ fn tool_says(tool: &Tool, name: &str, server: &str) -> ToolSays {
         Tool::Failed(why) => ToolSays {
             line: Some((Words::from("dbee couldn't look for ").name(name).plain(format!(": {why}")), true)),
             off: Some(format!("dbee couldn't look for {name}.")),
-            ..blank("missing")
+            ..blank("failed")
         },
         Tool::Known(t) => {
             let needed = t["needs"]["tool"].as_str().filter(|n| !n.is_empty()).unwrap_or(name);
@@ -821,6 +821,16 @@ mod tests {
             distro_gives: distro_gives.map(str::to_owned),
             conflicts: conflicts.map(str::to_owned),
         })
+    }
+
+    /// A search that failed is tagged `failed`, not `missing`: no tool was found missing, the
+    /// search itself could not run.
+    #[test]
+    fn a_failed_tool_search_is_tagged_failed() {
+        let says = tool_says(&Tool::Failed("the PATH could not be read".into()), "pg_dump", "PostgreSQL 18.7");
+        assert_eq!(says.state, "failed");
+        assert_eq!(says.value["state"], "failed");
+        assert_eq!(says.off.as_deref(), Some("dbee couldn't look for pg_dump."), "EXPORT off, saying why");
     }
 
     /// Case A on Postgres: what is needed and for which server, what was found and why it does not
