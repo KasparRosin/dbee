@@ -659,3 +659,26 @@ fn tool_state_says_which_formats_the_tool_fits() {
         "{state}"
     );
 }
+
+/// Each format's `fits` says what an export in that format would get: the plain format chooses
+/// its own set, which may be another, newer one than the archive's.
+#[test]
+fn each_format_fits_by_its_own_choice() {
+    require_testdb!();
+    let server = common::pg14();
+    let _one = serial();
+    let base = stub_dir("performat");
+    stub_set(&base.join("14"), "14.18", 0, "exit 1");
+    stub_set(&base.join("15"), "15.20", 0, "exit 1");
+    let (mut s, _home) = isolated(server, vec![base.join("14"), base.join("15")]);
+    let state = s.run_blocking("database.findTools", json!({}), T).unwrap();
+    assert_eq!(state["chosen"]["version"], json!("14.18"), "{state}");
+    assert_eq!(
+        state["formats"],
+        json!([
+            { "format": "archive", "fits": true, "needs": { "tool": "pg_dump", "atLeast": "14" } },
+            { "format": "sql", "fits": true, "needs": { "tool": "pg_dump", "atLeast": "14.19" } },
+        ]),
+        "{state}"
+    );
+}
