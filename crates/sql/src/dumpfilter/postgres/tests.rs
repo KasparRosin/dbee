@@ -300,6 +300,29 @@ fn refuses_each_named_example() {
 }
 
 #[test]
+fn insert_values_literals_only() {
+    for sql in [
+        "INSERT INTO public.t VALUES (1, -2.5, 1e+20, 'x', E'a\\nb', NULL, DEFAULT, true, false);",
+        "INSERT INTO public.t (a, b) VALUES (1, B'0101'), (2, X'ff');",
+        "INSERT INTO public.t VALUES ('{1,2}'::integer[], '1.5'::numeric(5,2), '2026-12-05'::timestamp with time zone, NULL::text);",
+        "INSERT INTO public.t VALUES ('x'::public.\"My type\", date '2026-12-05', -1);",
+    ] {
+        passes(sql);
+    }
+    for sql in [
+        "INSERT INTO public.t VALUES (pg_read_file('/etc/passwd'));",
+        "INSERT INTO public.t VALUES (1, (SELECT rolpassword FROM pg_authid));",
+        "INSERT INTO public.t VALUES ('a' || 'b');",
+        "INSERT INTO public.t VALUES (now());",
+        "INSERT INTO public.t VALUES (x);",
+        "INSERT INTO public.t VALUES ('1'::numeric(pg_backend_pid()));",
+        "INSERT INTO public.t VALUES (ARRAY[1, 2]);",
+    ] {
+        refused(sql);
+    }
+}
+
+#[test]
 fn passes_what_pg_dump_writes() {
     for sql in [
         "SET statement_timeout = 0;",

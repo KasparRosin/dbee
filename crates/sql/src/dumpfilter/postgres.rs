@@ -18,7 +18,7 @@
 //! | `ALTER SEQUENCE … OWNED BY`, `ALTER INDEX … ATTACH PARTITION`, `ALTER DOMAIN … ADD CONSTRAINT` | pass |
 //! | `ALTER … OWNER TO`, `ALTER DEFAULT PRIVILEGES`, `GRANT`/`REVOKE … ON` an object | pass with Keep owners, drop without |
 //! | `COPY <table> [(<columns>)] FROM stdin` | pass: its data goes through `copy_in` |
-//! | `INSERT INTO <table> [(<columns>)] [OVERRIDING SYSTEM VALUE] VALUES …` (`--inserts`) | pass |
+//! | `INSERT INTO <table> [(<columns>)] [OVERRIDING SYSTEM VALUE] VALUES …` of literals (`--inserts`) | pass |
 //! | `REFRESH MATERIALIZED VIEW` | pass |
 //! | bare `BEGIN`, `COMMIT` | drop: the import's own transaction holds the whole file |
 //! | `\restrict`, `\unrestrict` lines | drop: psql's, meaningless without it |
@@ -448,7 +448,53 @@ fn insert(s: &Toks<'_>) -> Verdict {
         i += 3;
     }
     let plain = s.is(i, "VALUES") && !(i..s.t.len()).any(|k| s.depth(k) == 0 && (s.is(k, "ON") || s.is(k, "RETURNING") || s.is(k, "SELECT")));
-    if plain { Verdict::Pass } else { refuse("an INSERT other than INSERT … VALUES") }
+    if !plain {
+        return refuse("an INSERT other than INSERT … VALUES");
+    }
+    if literal_rows(s, i + 1) { Verdict::Pass } else { refuse("an INSERT whose values are not all literals") }
+}
+
+/// The rows after `VALUES` hold literals only, as `--inserts` writes them: numbers (signed),
+/// strings (`E'…'`, `B'…'`, `X'…'` too), `NULL`, `DEFAULT`, `true`, `false`, a typed literal
+/// (`date '…'`) and a cast of one (`'…'::numeric(5,2)[]`). A function call, a subquery, an
+/// operator or a column reference is something the server would evaluate, and is refused.
+fn literal_rows(s: &Toks<'_>, from: usize) -> bool {
+    let mut i = from;
+    // Inside the type of a `::` cast, up to the next `,` or `)`.
+    let mut in_type = false;
+    while i < s.t.len() {
+        let text = s.text(i).unwrap_or("");
+        match text {
+            // A type modifier: numbers only.
+            "(" if in_type => {
+                let Some(close) = s.close_of(i) else { return false };
+                if !(i + 1..close).all(|k| s.kind(k) == Some(TokenKind::Number) || s.text(k) == Some(",")) {
+                    return false;
+                }
+                i = close + 1;
+                continue;
+            }
+            "(" | ")" | "," => in_type = false,
+            // `::`, which the lexer may hand out as two `:`.
+            "::" | ":" => in_type = true,
+            "[" | "]" | "." if in_type => {}
+            "-" | "+" if s.kind(i + 1) == Some(TokenKind::Number) => {}
+            _ => match s.kind(i) {
+                Some(TokenKind::String | TokenKind::Number) => {}
+                Some(TokenKind::Keyword | TokenKind::Ident | TokenKind::QuotedIdent) if in_type => {}
+                Some(TokenKind::Keyword | TokenKind::Ident) => {
+                    let constant = ["NULL", "DEFAULT", "TRUE", "FALSE"].iter().any(|w| text.eq_ignore_ascii_case(w));
+                    let typed_literal = s.kind(i + 1) == Some(TokenKind::String);
+                    if !(constant || typed_literal) {
+                        return false;
+                    }
+                }
+                _ => return false,
+            },
+        }
+        i += 1;
+    }
+    true
 }
 
 /// The index after an object kind of [`KINDS`] at `i`, if one is there.

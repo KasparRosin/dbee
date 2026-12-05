@@ -125,10 +125,13 @@ fn default_files_pass() {
         let plain = pg_dump_of(tool, db, server, &[]);
         let clean = pg_dump_of(tool, db, server, &["--clean"]);
         let clean_if = pg_dump_of(tool, db, server, &["--clean", "--if-exists"]);
+        let inserts = pg_dump_of(tool, db, server, &["--inserts"]);
+        let column_inserts = pg_dump_of(tool, db, server, &["--column-inserts", "--rows-per-insert=3"]);
         let archive = pg_dump_of(tool, db, server, &["-Fc"]);
         let oid = lo.oid.clone();
         drop(lo);
-        let mut files = vec![("plain", plain), ("clean", clean), ("clean if-exists", clean_if)];
+        let mut files =
+            vec![("plain", plain), ("clean", clean), ("clean if-exists", clean_if), ("inserts", inserts), ("column inserts", column_inserts)];
         if major == 18 {
             files.push(("pg_restore -f - of an archive", restore_script(&restore18, &archive)));
         }
