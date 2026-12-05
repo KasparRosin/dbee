@@ -1173,23 +1173,23 @@ fn close_questions_are_one_function() {
     assert!(s.state.connections.is_empty());
 }
 
-/// The final shapes of arch §3.2–§3.4 (revision 2): `ToolState` with its `refusal`, the database
-/// commands' error codes with their `data`, `database.inspectFile`'s facts, `database.import`'s
-/// `replaced`, and the new dialog-data fields.
+/// The database commands' `data` as the wire carries it: `ToolState` with its `refusal`, each
+/// error code with its `data`, `database.inspectFile`'s facts, `database.import`'s `replaced`, and
+/// the database export's dialog data. What is checked is what a derive can get wrong: renames,
+/// camelCase, keys absent or null when unknown, cuts.
 #[test]
-fn inspect_shapes_match_arch_r2() {
+fn database_error_data_shapes() {
     use crate::cmd::database::{
-        DatabaseError, Dependent, DumpKind, DumpSource, FileFacts, ForeignKeyFails, Known, MadeBy, ObjectCounts, Refusal, Replaced, ToolFailed,
+        Cause, DatabaseError, Dependent, DumpKind, DumpSource, FileFacts, ForeignKeyFails, MadeBy, ObjectCounts, Refusal, Replaced, ToolFailed,
         ToolState, Versions,
     };
     use crate::transfers::Words;
     let refusal = Refusal {
-        code: "sandboxed".into(),
         why: Words::new("sandboxed", "This build runs in a sandbox."),
         what_to_do: Words::new("useAnotherBuild", "Use the .deb, .rpm or AppImage build."),
     };
-    let refusal_json = json!({ "code": "sandboxed", "why": refusal.why, "whatToDo": refusal.what_to_do });
-    // ToolState: every key of arch §3.2, `refusal` null when nothing is known to refuse.
+    let refusal_json = json!({ "why": refusal.why, "whatToDo": refusal.what_to_do });
+    // ToolState: every key, `refusal` null when nothing is known to refuse.
     let none = serde_json::to_value(ToolState::default()).unwrap();
     let mut keys: Vec<&str> = none.as_object().unwrap().keys().map(String::as_str).collect();
     keys.sort_unstable();
@@ -1208,7 +1208,7 @@ fn inspect_shapes_match_arch_r2() {
         tool: "psql".into(),
         exit: Some(3),
         first_line: "ERROR: unrecognized configuration parameter".into(),
-        known: Some(Known::OlderTarget),
+        known: Some(Cause::OlderTarget),
         object: Some("transaction_timeout".into()),
         versions: Some(versions.clone()),
     };
@@ -1276,21 +1276,7 @@ fn inspect_shapes_match_arch_r2() {
         let e = error.into_error("the words");
         assert_eq!((e.code(), e.data(), e.to_string()), (code, data, "the words".to_owned()));
     }
-    // `known`'s values, and `object` cut at 256 characters: it comes from a tool's output.
-    let known = [
-        (Known::ConnectionLost, "connectionLost"),
-        (Known::DiskFull, "diskFull"),
-        (Known::RoleMissing, "roleMissing"),
-        (Known::DefinerMissing, "definerMissing"),
-        (Known::LockTimeout, "lockTimeout"),
-        (Known::ArchiveTooNew, "archiveTooNew"),
-        (Known::AuthPlugin, "authPlugin"),
-        (Known::Deadlock, "deadlock"),
-        (Known::OlderTarget, "olderTarget"),
-    ];
-    for (k, name) in known {
-        assert_eq!(serde_json::to_value(k).unwrap(), json!(name));
-    }
+    // `object` cut at 256 characters: it comes from a tool's output.
     let long = ToolFailed { object: Some("é".repeat(1000)), ..failed };
     let object = DatabaseError::ToolFailed(long).into_error("x").data()["object"].as_str().unwrap().to_owned();
     assert_eq!(object.chars().count(), 256);
@@ -1419,30 +1405,18 @@ fn close_with_end_still_asks_transfer_running() {
     }
 }
 
-/// Revision 3's shapes (arch §3.2–§3.4, §9.1): words as `{code, message}` (`why`, `whatToDo`, each
-/// `differs` item, each warning), `inspectFile.tool`, a running transfer's `step`, the results'
-/// `warnings` with the old-damage codes, and a statement the server rejected during a database
-/// import.
+/// Words as `{code, message}` on the wire (`why`, `whatToDo`, each `differs` item, each warning),
+/// `inspectFile.tool` always present, the cut `statement` of `dumpRefused`, the warnings' codes,
+/// and a running transfer's `step` with `cancellable`.
 #[test]
-fn inspect_shapes_match_arch_r3() {
-    use crate::cmd::database::{DatabaseError, FileFacts, Known, Refusal, StatementRejected, ToolFound, ToolState};
+fn words_warnings_and_step_shapes() {
+    use crate::cmd::database::{DatabaseError, FileFacts, Refusal, ToolFound, ToolState};
     use crate::transfers::{Step, TransferKind, Warning, WarningCode, Words};
     let words = |code: &str, message: &str| json!({ "code": code, "message": message });
-
-    // A refusal: its own code, then `why` and `whatToDo` as words.
     let refusal = Refusal {
-        code: "verifyFullWithoutCa".into(),
         why: Words::new("verifyFullWithoutCa", "pg_dump cannot check the server's name without a CA file."),
         what_to_do: Words::new("setCaFile", "Set a CA file in the connection's TLS settings."),
     };
-    let refusal_json = json!({
-        "code": "verifyFullWithoutCa",
-        "why": words("verifyFullWithoutCa", "pg_dump cannot check the server's name without a CA file."),
-        "whatToDo": words("setCaFile", "Set a CA file in the connection's TLS settings."),
-    });
-    assert_eq!(serde_json::to_value(&refusal).unwrap(), refusal_json);
-    let e = DatabaseError::ToolRefused(refusal.clone()).into_error("x");
-    assert_eq!((e.code(), e.data()), ("toolRefused", refusal_json.clone()));
     // A found tool that does not fit says why in words too.
     let found = ToolFound {
         tool: "pg_dump".into(),
@@ -1496,33 +1470,6 @@ fn inspect_shapes_match_arch_r3() {
     );
     let e = DatabaseError::ReplaceRefused { objects: Vec::new(), what_to_do: Words::new("dropThem", "Drop them first.") }.into_error("x");
     assert_eq!(e.data(), json!({ "objects": [], "whatToDo": words("dropThem", "Drop them first.") }));
-
-    // A statement the server rejected during a database import: `server`, with its line, its first
-    // 120 characters, the server's code, message, detail and hint, and the cause when known.
-    let rejected = StatementRejected {
-        line: 4120,
-        statement: format!("ALTER TABLE public.orders OWNER TO app_owner{}", " ".repeat(200)),
-        server_code: "42704".into(),
-        message: "role \"app_owner\" does not exist".into(),
-        detail: Some("d".into()),
-        hint: Some("h".into()),
-        known: Some(Known::RoleMissing),
-        object: Some("o".repeat(300)),
-    };
-    let e = DatabaseError::Server(rejected.clone()).into_error("Line 4120: the server refused it.");
-    assert_eq!(e.code(), "server");
-    let d = e.data();
-    assert_eq!(
-        (&d["line"], &d["serverCode"], &d["message"], &d["detail"], &d["hint"], &d["known"]),
-        (&json!(4120), &json!("42704"), &json!("role \"app_owner\" does not exist"), &json!("d"), &json!("h"), &json!("roleMissing"))
-    );
-    assert_eq!(d["statement"].as_str().unwrap().chars().count(), 120);
-    assert_eq!(d["object"].as_str().unwrap().chars().count(), 256, "cut as toolFailed's");
-    let bare = StatementRejected { detail: None, hint: None, known: None, object: None, ..rejected };
-    let d = DatabaseError::Server(bare).into_error("x").data();
-    let mut keys: Vec<&str> = d.as_object().unwrap().keys().map(String::as_str).collect();
-    keys.sort_unstable();
-    assert_eq!(keys, ["line", "message", "serverCode", "statement"], "what is unknown is absent");
 
     // Warnings: `{code, object?, message}`, with the old-damage codes.
     let codes: Vec<Json> = WarningCode::ALL.iter().map(|c| serde_json::to_value(c).unwrap()).collect();
@@ -1585,6 +1532,104 @@ fn inspect_shapes_match_arch_r3() {
     assert_eq!(keys_of(&data), keys, "{data}");
     let differs: Vec<Words> = serde_json::from_value(json!([words("sessionSettingsUnknown", "Other settings may differ.")])).unwrap();
     assert_eq!(differs, [Words::new("sessionSettingsUnknown", "Other settings may differ.")]);
+}
+
+/// A refusal is its two lines of words; its case's code is `why.code`, not a key of its own.
+#[test]
+fn refusal_has_no_code_of_its_own() {
+    let r = serde_json::to_value(crate::cmd::database::Refusal::default()).unwrap();
+    assert_eq!(keys_of(&r), ["whatToDo", "why"], "{r}");
+}
+
+/// `server` means the same under every command: one `data` shape, what is unknown absent.
+#[test]
+fn server_errors_share_one_shape() {
+    let rejected = dbee_driver::DbError::Server(Box::new(dbee_driver::ServerError {
+        code: "23505".into(),
+        code_label: None,
+        message: "duplicate key value violates unique constraint \"orders_pkey\"".into(),
+        detail: None,
+        hint: Some("h".into()),
+        position: None,
+        meaning: None,
+    }));
+    let e = crate::transfers::db_failed(&rejected);
+    assert_eq!(e.code(), "server");
+    let d = e.data();
+    assert_eq!(keys_of(&d), ["hint", "message", "serverCode"], "{d}");
+    assert_eq!((&d["serverCode"], &d["hint"]), (&json!("23505"), &json!("h")));
+
+    // A statement of a dump file the server rejected: the same struct, with where it is in the
+    // file and the cause; `statement` cut at 120 characters and `object` at 256.
+    use crate::cmd::database::{Cause, DatabaseError};
+    use crate::transfers::{ServerError, TransferError};
+    let rejected = ServerError {
+        line: Some(4120),
+        statement: Some(format!("ALTER TABLE public.orders OWNER TO app_owner{}", " ".repeat(200))),
+        server_code: "42704".into(),
+        message: "role \"app_owner\" does not exist".into(),
+        known: Some(Cause::RoleMissing),
+        object: Some("o".repeat(300)),
+        ..ServerError::default()
+    };
+    let e = DatabaseError::Server(rejected.clone()).into_error("Line 4120: the server refused it.");
+    let d = e.data();
+    assert_eq!(e.code(), "server");
+    assert_eq!(keys_of(&d), ["known", "line", "message", "object", "serverCode", "statement"], "{d}");
+    assert_eq!((&d["line"], &d["known"]), (&json!(4120), &json!("roleMissing")));
+    assert_eq!(d["statement"].as_str().unwrap().chars().count(), 120);
+    assert_eq!(d["object"].as_str().unwrap().chars().count(), 256);
+    // A table import's refused row: the same keys where they apply.
+    let row = ServerError {
+        server_code: "23502".into(),
+        message: "m".into(),
+        row: Some(2),
+        line: Some(3),
+        column: Some("c".into()),
+        table_column: Some("t".into()),
+        ..ServerError::default()
+    };
+    let d = TransferError::Server(row).into_error("x").data();
+    assert_eq!(keys_of(&d), ["column", "line", "message", "row", "serverCode", "tableColumn"], "{d}");
+}
+
+/// `known`'s values on the wire, one enum for a tool's failure and a server's rejection.
+#[test]
+fn known_causes_serialize_as_before() {
+    use crate::cmd::database::Cause;
+    for (k, name) in [
+        (Cause::ConnectionLost, "connectionLost"),
+        (Cause::DiskFull, "diskFull"),
+        (Cause::RoleMissing, "roleMissing"),
+        (Cause::DefinerMissing, "definerMissing"),
+        (Cause::LockTimeout, "lockTimeout"),
+        (Cause::ArchiveTooNew, "archiveTooNew"),
+        (Cause::AuthPlugin, "authPlugin"),
+        (Cause::Deadlock, "deadlock"),
+        (Cause::OlderTarget, "olderTarget"),
+        (Cause::PasswordWrong, "passwordWrong"),
+        (Cause::DatabaseMissing, "databaseMissing"),
+    ] {
+        assert_eq!(serde_json::to_value(k).unwrap(), json!(name));
+    }
+}
+
+/// The database export's dialog proposes `<database>-YYYY-MM-DD-HHMM.dump` (the archive is the
+/// default format), named by the same rules as the table exports' files.
+#[test]
+fn export_database_dialog_suggests_a_file_name() {
+    let mut s = m4_session(false);
+    s.execute("database.export", json!({ "dialog": true })).unwrap();
+    let Some(crate::UiRequest::Dialog { data, .. }) = s.take_ui_requests().pop() else { panic!("no dialog") };
+    let suggested = data["suggested"].as_str().unwrap_or_default().to_owned();
+    let stamp = suggested.strip_prefix("shop-").and_then(|r| r.strip_suffix(".dump")).unwrap_or_default();
+    assert_eq!(stamp.len(), "2026-12-05-1430".len(), "{data}");
+    assert!(stamp.bytes().all(|b| b.is_ascii_digit() || b == b'-'), "{suggested}");
+    // A database name that holds a separator is still one file name.
+    s.state.connections[0].config.database = "a/b%".into();
+    s.execute("database.export", json!({ "dialog": true })).unwrap();
+    let Some(crate::UiRequest::Dialog { data, .. }) = s.take_ui_requests().pop() else { panic!("no dialog") };
+    assert!(data["suggested"].as_str().unwrap_or_default().starts_with("a%2Fb%25-"), "{data}");
 }
 
 fn keys_of(v: &Json) -> Vec<&str> {
