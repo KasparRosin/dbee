@@ -3,6 +3,7 @@
 //! response, so a screen never sets a control's colour, size, padding or edge.
 
 pub mod button;
+pub mod check_list;
 pub mod checkbox;
 pub mod chip;
 pub mod dialog;

@@ -109,7 +109,7 @@ fn every(t: &Tokens) -> Vec<egui::Color32> {
 fn the_showcase_draws_in_both_modes() {
     for (theme, t) in [(egui::Theme::Light, LIGHT), (egui::Theme::Dark, DARK)] {
         let mut ready = false;
-        let h = Harness::builder().with_size(egui::vec2(1240.0, 14000.0)).build_ui(|ui| {
+        let h = Harness::builder().with_size(egui::vec2(1240.0, 14400.0)).build_ui(|ui| {
             if !ready {
                 showcase::prepare(ui.ctx(), theme);
                 ready = true;
@@ -142,7 +142,8 @@ fn the_showcase_draws_in_both_modes() {
             "INPUT DATA: EMPTY, PLACEHOLDER, FILLED, FOCUS, DISABLED, ERROR",
             "FIELD: LABEL PLUS INPUT; WITH AN ERROR LINE",
             "DROPDOWN: DEFAULT, FOCUS, DISABLED",
-            "CHECKBOX: ON, OFF, ON DISABLED, OFF DISABLED, ON FOCUS, OFF FOCUS",
+            "CHECKBOX: ON, OFF, ON DISABLED, OFF DISABLED, ON FOCUS, OFF FOCUS, MIXED",
+            "CHECK LIST: NONE TICKED, MIXED, ALL TICKED (6 ROWS, THE NAMES SCROLL UNDER ALL); THE 3-ROW FORM OF A SMALL WINDOW",
             "SEGMENTED CAPS, 2 SEGMENTS",
             "SEGMENTED SMALL, 3 AND 5 SEGMENTS",
             "SEGMENTED/SEGMENT: SELECTED, DEFAULT, HOVER, DISABLED, SELECTED DISABLED, SELECTED FOCUS, FOCUS",

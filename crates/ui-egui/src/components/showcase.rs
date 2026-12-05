@@ -202,7 +202,7 @@ pub fn show(ui: &mut Ui) {
 
 /// The scenes `examples/components.rs --scene <name>` draws over the whole window, to look at a
 /// piece as the window shows it at a given size.
-pub const SCENES: &[&str] = &["notice", "notices", "footers"];
+pub const SCENES: &[&str] = &["notice", "notices", "footers", "check-lists"];
 
 /// Draws scene `name` ([`SCENES`]) over all of `ui`: the window's ground, the status bar along its
 /// bottom, and the piece.
@@ -231,7 +231,39 @@ pub fn scene(ui: &mut Ui, name: &str) {
             let toasts = [Toast::success(exported()).action("Open folder"), Toast::error(failed).action("Details"), Toast::success("Copied 2 rows")];
             toast::show(ui.ctx(), &toasts, SLIM_BAR_H);
         }
+        "check-lists" => {
+            let room = Rect::from_min_max(window.min + Vec2::splat(SPACE_16), pos2(window.right() - SPACE_16, bottom));
+            ui.scope_builder(UiBuilder::new().max_rect(room).layout(Layout::left_to_right(Align::Min).with_main_wrap(true)), |ui| {
+                ui.spacing_mut().item_spacing = Vec2::splat(SPACE_16);
+                check_lists(ui);
+            });
+        }
         _ => {}
+    }
+}
+
+/// The names the check lists show: a schema's tables, one with capitals.
+const CHECK_NAMES: [&str; 12] =
+    ["customers", "dealers", "events", "Invoices", "line_items", "orders", "payments", "prices", "products", "refunds", "shipments", "users"];
+/// A check list's width in the showcase.
+const CHECK_LIST_W: f32 = 280.0;
+
+/// Check lists none ticked, mixed and all ticked, then one in its 3-row form.
+fn check_lists(ui: &mut Ui) {
+    use super::check_list::{CheckList, Item};
+    let items: Vec<Item<'_>> = CHECK_NAMES.iter().map(|name| Item { schema: Some("public"), name }).collect();
+    let mixed: Vec<bool> = (0..CHECK_NAMES.len()).map(|i| i % 4 == 1).collect();
+    for (salt, ticked, rows) in [
+        ("none", vec![false; CHECK_NAMES.len()], crate::theme::size::CHECK_LIST_ROWS),
+        ("mixed", mixed.clone(), crate::theme::size::CHECK_LIST_ROWS),
+        ("all", vec![true; CHECK_NAMES.len()], crate::theme::size::CHECK_LIST_ROWS),
+        ("short", mixed, crate::theme::size::CHECK_LIST_SHORT_ROWS),
+    ] {
+        let mut ticked = ticked;
+        ui.allocate_ui_with_layout(vec2(CHECK_LIST_W, 0.0), Layout::top_down(Align::Min), |ui| {
+            ui.set_width(CHECK_LIST_W);
+            CheckList::new(("showcase", salt), "Tables", &items, &mut ticked).rows(rows).show(ui);
+        });
     }
 }
 
@@ -1871,7 +1903,7 @@ fn choices(ui: &mut Ui) {
         Dropdown::new("showcase-dropdown-focus", "equals (=)").width(INPUT_W).look(focused).show(ui, |_| ());
         ui.add_enabled_ui(false, |ui| Dropdown::new("showcase-dropdown-off", "equals (=)").width(INPUT_W).show(ui, |_| ()));
     });
-    section(ui, "checkbox: on, off, on disabled, off disabled, on focus, off focus", SPACE_8, |ui| {
+    section(ui, "checkbox: on, off, on disabled, off disabled, on focus, off focus, mixed", SPACE_8, |ui| {
         ui.spacing_mut().item_spacing.x = SPACE_24;
         for (mut on, enabled, look) in [
             (true, true, None),
@@ -1884,6 +1916,12 @@ fn choices(ui: &mut Ui) {
             let c = Checkbox::new(&mut on, "Read-only");
             ui.add_enabled(enabled, if let Some(look) = look { c.look(look) } else { c });
         }
+        let mut off = false;
+        ui.add(Checkbox::new(&mut off, "All").mixed(true));
+    });
+    section(ui, "check list: none ticked, mixed, all ticked (6 rows, the names scroll under All); the 3-row form of a small window", SPACE_8, |ui| {
+        ui.spacing_mut().item_spacing.x = SPACE_24;
+        check_lists(ui);
     });
     let views = [(0, "Data"), (1, "Structure")];
     let modes = [(0, "disable"), (1, "prefer"), (2, "require"), (3, "verify-ca"), (4, "verify-full")];

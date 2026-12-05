@@ -57,6 +57,14 @@ pub const DROPDOWN_GAP: f32 = 6.0;
 /// A checkbox (`checkbox`): its box, and between the box and its label.
 pub const CHECKBOX_BOX: f32 = 14.0;
 pub const CHECKBOX_GAP: f32 = 8.0;
+/// A mixed checkbox's dash: this wide, this thick (the check's weight).
+pub const CHECKBOX_MIXED_W: f32 = 8.0;
+pub const CHECKBOX_MIXED_LINE: f32 = 1.5;
+/// A check list (`check_list`): rows this tall; this many show before it scrolls, or this many in a
+/// small window.
+pub const CHECK_LIST_ROW_H: f32 = ROW_H;
+pub const CHECK_LIST_ROWS: usize = 6;
+pub const CHECK_LIST_SHORT_ROWS: usize = 3;
 /// A segmented control (`segmented`): a box this tall, its segments this tall inside its 1 px
 /// edge; a caps segment has this between its ends and its words; a segment ends in a 1 px slot
 /// for the divider between it and the next.
