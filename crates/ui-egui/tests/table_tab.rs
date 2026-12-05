@@ -1133,13 +1133,13 @@ fn raw_mode_reads_as_sql() {
 #[test]
 fn a_lost_connection_greys_the_filters_with_the_reason_on_hover() {
     let db = dbee_testkit::require_testdb!();
+    let before = dbee_sessions(db.server("pg14").unwrap());
     let mut ui = Ui::connected_with(db, Setup { exclusive: true, ..Setup::default() });
     ui.open("shop", "orders");
     ui.until("the page", |ui| ui.table()["loading"].is_null());
     ui.click("filter-add");
     ui.frame();
-    let sql = "SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity WHERE application_name = 'dbee'";
-    dbee_testkit::psql(db.server("pg14").unwrap(), sql).unwrap();
+    end_own_sessions(db.server("pg14").unwrap(), &before);
     // The next page load finds the connection gone.
     ui.click("table-refresh");
     ui.until("the lost mark", |ui| ui.document()["connection"]["lost"] == true);

@@ -1224,7 +1224,7 @@ fn export_cell(session: &dbee_engine::Session, q: &dbee_engine::QueryTab) -> cra
         return if ours { ExportCell::running(t, "query.export") } else { ExportCell::off(crate::transfers::words(t.kind.running_reason())) };
     }
     if q.running.is_some() {
-        return ExportCell::off(WAIT_FOR_THE_QUERY.into());
+        return ExportCell::off(crate::transfers::WAIT_FOR_THE_QUERY.into());
     }
     match q.shown_result() {
         Some(o) if o.result.columns.is_empty() => ExportCell::off(NO_ROWS_RETURNED.into()),
@@ -1235,8 +1235,7 @@ fn export_cell(session: &dbee_engine::Session, q: &dbee_engine::QueryTab) -> cra
     }
 }
 
-/// Why EXPORT is off while the query runs, and for a statement that returned no rows.
-const WAIT_FOR_THE_QUERY: &str = "Wait for the query to finish.";
+/// Why EXPORT is off for a statement that returned no rows.
 const NO_ROWS_RETURNED: &str = "This statement returned no rows.";
 
 /// The editor's height in a tab body `h` high, for split `split`.

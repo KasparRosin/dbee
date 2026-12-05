@@ -172,7 +172,8 @@ impl<'a> CheckList<'a> {
         // The names, scrolling under it.
         let names = Rect::from_min_max(pos2(inner.left(), outer.top() + CHECK_LIST_ROW_H), inner.max);
         let mut rows = Vec::new();
-        // Every name is drawn, so the one the keyboard reaches is there to take the focus.
+        // Only the rows in view are drawn and take part, and the keyboard's row, so it can take the
+        // focus: a list of thousands of names costs only what shows.
         let area = ScrollArea::vertical()
             .id_salt(self.id.with("names"))
             .auto_shrink(false)
@@ -188,6 +189,9 @@ impl<'a> CheckList<'a> {
             for i in 0..n {
                 let (Some(item), Some(on)) = (self.items.get(i), self.ticked.get(i).copied()) else { continue };
                 let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), CHECK_LIST_ROW_H), Sense::hover());
+                if i + 1 != kept.current && !ui.is_rect_visible(rect) {
+                    continue;
+                }
                 let tick = if on { Tick::On } else { Tick::Off };
                 let r = row(ui, self.id, i + 1, rect, tick, item.schema, item.name, kept.current);
                 if r.clicked() {
@@ -264,7 +268,6 @@ fn row(ui: &Ui, list: Id, row: usize, rect: Rect, tick: Tick, schema: Option<&st
 
 /// Tags what `shown` drew under `prefix`: `<prefix>-all` (`all`, `none`, `mixed`), each drawn row
 /// `<prefix>-<schema.name>` (ticked or not) and `<prefix>-count` (`3 of 48`).
-#[cfg_attr(not(test), expect(dead_code, reason = "the export dialogs tag their TABLES with it (ui-work S4, S10, S17)"))]
 pub(crate) fn tag(tags: &mut Tags, prefix: &str, items: &[Item<'_>], ticked: &[bool], shown: &Shown) {
     tags.tag_value(&format!("{prefix}-all"), &shown.all, all_state(ticked));
     tags.tag_value(&format!("{prefix}-count"), &shown.count, count_words(ticked));
@@ -338,6 +341,15 @@ mod tests {
         });
         h.run_steps(2);
         h
+    }
+
+    /// Only the rows in view take part (a list of thousands costs what shows): All aside, the
+    /// first five names of twenty at six rows.
+    #[test]
+    fn only_the_rows_in_view_are_drawn() {
+        let h = list(Theme::Light, vec![false; 20], CHECK_LIST_ROWS);
+        let drawn: Vec<usize> = h.state().drawn.iter().map(|(i, _)| *i).collect();
+        assert_eq!(drawn, (0..CHECK_LIST_ROWS - 1).collect::<Vec<_>>());
     }
 
     #[test]
