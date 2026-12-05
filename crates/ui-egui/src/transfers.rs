@@ -11,15 +11,22 @@
 //! The footer shows the active connection's transfer from `State::transfers` ([`activity`]): its
 //! share (`12 OF 48` when items are counted, else `41%`), its object or step, its timer and CANCEL,
 //! once it has run 300 ms (flows §3.2, flows-db §4.1).
+//!
+//! An export's job that ends says how in a notice ([`ended`], flows §3.3): `Exported 48,210 rows
+//! to orders.csv` with OPEN FOLDER (`ui.showInFolder`), for 8 s; a failure `The export failed: …
+//! No file was written.`, until closed; a cancel nothing.
 
 use dbee_engine::cmd::{LOST, NOT_CONNECTED, READ_ONLY};
 use std::time::Duration;
 
 use dbee_engine::transfers::{EXPORT_RUNNING, IMPORT_RUNNING, Transfer};
-use dbee_engine::{CommandInfo, State, Tab};
+use dbee_engine::{CommandInfo, EngineError, Json, State, Tab};
+use serde_json::json;
 
-use crate::app::sentence;
+use crate::app::{Notice, sentence};
 use crate::components::status::{self, Activity, Share, Step};
+use crate::components::toast::Kind;
+use crate::theme::Words;
 use crate::tree::thousands;
 
 /// Why Export Table… and Import into Table… are off without a table tab.
@@ -122,6 +129,43 @@ fn hover(t: &Transfer, export: bool, object: Option<&str>, rows: Option<u64>, to
     }
 }
 
+/// The commands whose job is one export.
+const EXPORTS: &[&str] = &["table.export", "query.export"];
+
+/// The notice for the end of `command`'s job with `result`, when the command is an export:
+/// `Some(None)` says nothing (a cancel), `None` is not an export's.
+pub(crate) fn ended(command: &str, result: &Result<Json, EngineError>) -> Option<Option<Notice>> {
+    if !EXPORTS.contains(&command) {
+        return None;
+    }
+    Some(match result {
+        Ok(done) => {
+            let path = done["path"].as_str().unwrap_or_default();
+            let name = std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let rows = done["rows"].as_u64().unwrap_or(0);
+            let count = if rows == 1 { "1 row".to_owned() } else { format!("{} rows", thousands(rows)) };
+            let text = Words::from(format!("Exported {count} to ")).name(name);
+            Some(Notice::new(Kind::Success, text).action("Open folder", "ui.showInFolder", json!({ "path": path })))
+        }
+        Err(e) if e.code() == "cancelled" => None,
+        Err(e) => {
+            let why = e.to_string();
+            let why = why.trim().trim_end_matches('.');
+            Some(Notice::new(Kind::Error, format!("The export failed: {}. No file was written.", lower_first(why))).stays())
+        }
+    })
+}
+
+/// `text` with its first letter lowered when it starts a sentence (`The file …` → `the file …`),
+/// not when it starts a name or a code (`SSL`, `pg_dump`).
+fn lower_first(text: &str) -> String {
+    let mut chars = text.chars();
+    match (chars.next(), chars.next()) {
+        (Some(first), Some(second)) if first.is_uppercase() && second.is_lowercase() => first.to_lowercase().chain(text.chars().skip(1)).collect(),
+        _ => text.to_owned(),
+    }
+}
+
 /// The active connection's transfer, while it runs.
 pub(crate) fn running(state: &State) -> Option<&Transfer> {
     let c = state.connection(dbee_engine::Which::Active)?;
@@ -139,6 +183,13 @@ mod tests {
         assert_eq!(words(IMPORT_RUNNING), "An import is running.");
         assert_eq!(words(NOT_CONNECTED), "Not connected.");
         assert_eq!(words("comes later in M4"), "Comes later in M4.");
+    }
+
+    #[test]
+    fn a_failure_reads_on_after_its_colon() {
+        assert_eq!(lower_first("The file cannot be opened"), "the file cannot be opened");
+        assert_eq!(lower_first("SSL failed"), "SSL failed");
+        assert_eq!(lower_first("pg_dump ended"), "pg_dump ended");
     }
 
     fn info(id: &'static str, why: Option<&str>) -> CommandInfo {

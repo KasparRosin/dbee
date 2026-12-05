@@ -29,8 +29,16 @@ use crate::theme::{Text, tokens};
 
 /// Why IMPORT is off, on its hover.
 pub const IMPORT_LATER: &str = "Import rows: not now, import comes in a later version of dbee.";
-/// Why the table bar's EXPORT is off, on its hover.
-pub const EXPORT_LATER: &str = "Export these rows: not now, export comes in a later version of dbee.";
+
+/// What the table bar's EXPORT does now (flows §3.1): off (the caller says why on hover), ready,
+/// or running the tab's export with its share done when known (the spinner and CANCEL, the
+/// cell's ground filled to the share; a click cancels).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Cell {
+    Off,
+    Ready,
+    Running(Option<f32>),
+}
 
 /// Which of the table's views shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -80,6 +88,8 @@ pub enum TableAsked {
     AddRow,
     Count,
     Value,
+    /// EXPORT: the export dialog when ready, the export's cancel while it runs.
+    Export,
 }
 
 /// The table bar as drawn: each part shown, the form it took for its room, and what a click
@@ -227,8 +237,14 @@ impl TableBar {
     }
 
     /// Draws it as wide as `ui`, 36 tall, in the first form that fits ([`TableBar::fit`]); short
-    /// of all room the left group is cut at the bar's end. Nothing is drawn past the bar.
+    /// of all room the left group is cut at the bar's end. Nothing is drawn past the bar. EXPORT
+    /// is off ([`TableBar::show_with`]).
     pub fn show(self, ui: &mut Ui) -> TableShown {
+        self.show_with(ui, Cell::Off)
+    }
+
+    /// [`TableBar::show`], with EXPORT as `export` says.
+    pub fn show_with(self, ui: &mut Ui, export_cell: Cell) -> TableShown {
         let t = tokens(ui.ctx());
         let (bar, cell) = bar_ground(ui, Line::Bottom);
         let clip = ui.clip_rect().intersect(cell);
@@ -301,7 +317,11 @@ impl TableBar {
             let (import, export) = if io {
                 (
                     Some(right.add_enabled(false, import).hint_disabled(IMPORT_LATER)),
-                    Some(right.add_enabled(false, export).hint_disabled(EXPORT_LATER)),
+                    Some(match export_cell {
+                        Cell::Off => right.add_enabled(false, export),
+                        Cell::Ready => right.add(export),
+                        Cell::Running(share) => right.add(export.running(share)),
+                    }),
                 )
             } else {
                 (None, None)
@@ -319,6 +339,8 @@ impl TableBar {
             asked = Some(TableAsked::AddRow);
         } else if clicked(&value) {
             asked = Some(TableAsked::Value);
+        } else if clicked(&export) {
+            asked = Some(TableAsked::Export);
         }
         TableShown { refresh, cancel, add, count, facts: shown_facts, import, export, value, fit, asked }
     }

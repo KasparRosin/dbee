@@ -121,3 +121,150 @@ fn cancel_in_the_footer_shows_stopping_then_nothing() {
     assert!(transfers(&mut ui).is_empty());
     assert!(!ui.home.home.join("orders.csv").exists(), "a cancelled export leaves no file");
 }
+
+// ---- S2: export a table: the dialog, the EXPORT cell, the notice ---------------------------------
+
+/// The table bar's EXPORT opens the dialog; one frame more for its first layout.
+fn export_dialog(ui: &mut Ui) {
+    ui.click("table-export");
+    ui.until("the export dialog", |ui| ui.tag("dialog-file").is_some());
+}
+
+/// FILE set to `path`, as typed.
+fn type_file(ui: &mut Ui, path: &std::path::Path) {
+    ui.focus("dialog-file");
+    ui.ctrl("A");
+    ui.text(&path.display().to_string());
+    ui.frame();
+}
+
+#[test]
+fn the_export_dialog_opens_prefilled() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = on_orders(db);
+    ui.execute("test.fakeTransfer", json!({}));
+    assert_eq!(ui.value("table-export"), json!({ "state": "ready", "share": null }));
+    export_dialog(&mut ui);
+    assert_eq!(dialog(&mut ui), json!("export"));
+    assert_eq!(ui.value("dialog-text"), json!("All rows of shop.orders."), "the scope: no filters, the count estimated");
+    assert_eq!(ui.value("dialog-format"), json!("csv"));
+    assert_eq!(ui.value("dialog-delimiter"), json!(","));
+    assert_eq!(ui.value("dialog-header"), json!(true));
+    let file = ui.value("dialog-file");
+    let file = file.as_str().unwrap_or_default();
+    let name = file.rsplit('/').next().unwrap_or_default();
+    assert!(name.starts_with("shop.orders-") && name.ends_with(".csv"), "<schema>.<table>-<stamp>.csv: {file}");
+    assert!(ui.tag("dialog-file-error").is_none() && ui.tag("dialog-file-note").is_none());
+    // FORMAT changes the extension; JSON's grey line stands in the options row.
+    ui.click("dialog-format-json");
+    ui.frame();
+    assert_eq!(ui.value("dialog-format"), json!("json"));
+    assert!(ui.value("dialog-file").as_str().is_some_and(|f| f.ends_with(".json")), "{}", ui.value("dialog-file"));
+    assert!(ui.tag("dialog-delimiter").is_none());
+    ui.key("Escape");
+    ui.frame();
+    assert!(dialog(&mut ui).is_null(), "Escape presses CANCEL");
+    assert!(transfers(&mut ui).is_empty(), "nothing started");
+}
+
+#[test]
+fn export_writes_the_file_and_the_notice_opens_its_folder() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = on_orders(db);
+    ui.execute("test.fakeTransfer", json!({ "ms": 600 }));
+    export_dialog(&mut ui);
+    let path = ui.home.home.join("orders.csv");
+    type_file(&mut ui, &path);
+    ui.key("Enter");
+    ui.frame();
+    assert!(dialog(&mut ui).is_null(), "Enter presses EXPORT, which closes the dialog");
+    ui.until("the notice", |ui| ui.tag("notice").is_some());
+    assert_eq!(ui.value("notice"), json!("Exported 48,210 rows to orders.csv"));
+    assert_eq!(ui.value("notice-action"), json!("Open folder"));
+    assert!(path.exists(), "the file is there");
+    ui.click("notice-action");
+    ui.frame();
+    ui.frame();
+    assert_eq!(ui.harness.state().opened_folder(), Some(path.as_path()), "OPEN FOLDER shows the file in its folder");
+    let handed = format!("{}{}", dbee_ui_egui::browser::FOLDER, path.display());
+    assert_eq!(ui.opened.last(), Some(&handed), "handed to the desktop's opener (the test's stand-in here)");
+    assert!(ui.tag("notice").is_none(), "the action closes the notice: {:?}", ui.tag("notice"));
+}
+
+#[test]
+fn file_errors_show_under_file_and_the_dialog_stays() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = on_orders(db);
+    ui.execute("test.fakeTransfer", json!({ "ms": 600 }));
+    export_dialog(&mut ui);
+    let path = ui.home.home.join("no-such-folder").join("orders.csv");
+    type_file(&mut ui, &path);
+    ui.click("dialog-ok");
+    ui.frame();
+    assert_eq!(dialog(&mut ui), json!("export"), "the dialog stays");
+    assert_eq!(ui.value("dialog-file-error"), json!("This folder doesn't exist."));
+    assert!(transfers(&mut ui).is_empty(), "nothing started");
+    // Empty: EXPORT off.
+    ui.focus("dialog-file");
+    ui.ctrl("A");
+    ui.key("Delete");
+    ui.frame();
+    assert_eq!(ui.tag("dialog-ok").and_then(|t| t.get("enabled").cloned()), Some(json!(false)), "EXPORT off with no file");
+}
+
+#[test]
+fn a_file_already_there_is_replaced_without_a_second_question() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = on_orders(db);
+    ui.execute("test.fakeTransfer", json!({ "ms": 400 }));
+    let path = ui.home.home.join("there.csv");
+    std::fs::write(&path, "old").unwrap();
+    export_dialog(&mut ui);
+    type_file(&mut ui, &path);
+    assert_eq!(ui.value("dialog-file-note"), json!("Replaces the file there."));
+    ui.click("dialog-ok");
+    ui.frame();
+    assert!(dialog(&mut ui).is_null(), "no confirm dialog: the note said it");
+    ui.until("the notice", |ui| ui.tag("notice").is_some());
+    assert_ne!(std::fs::read_to_string(&path).unwrap(), "old", "replaced");
+}
+
+#[test]
+fn the_export_cell_runs_and_cancels_without_a_notice() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = on_orders(db);
+    ui.execute("test.fakeTransfer", json!({ "ms": 60000, "stopMs": 1500 }));
+    export_dialog(&mut ui);
+    let path = ui.home.home.join("cancelled.csv");
+    type_file(&mut ui, &path);
+    ui.click("dialog-ok");
+    ui.until("the cell running", |ui| ui.value("table-export")["state"] == "running");
+    let share = ui.value("table-export")["share"].clone();
+    assert!(share.as_f64().is_some_and(|s| (0.0..=1.0).contains(&s)), "its share: {share}");
+    ui.click("table-export");
+    ui.until("the cell off while it stops", |ui| ui.value("table-export")["state"] == "off");
+    ui.until("the cell ready again", |ui| ui.value("table-export")["state"] == "ready");
+    ui.until("the transfer gone", |ui| ui.document()["transfers"] == json!([]));
+    for _ in 0..10 {
+        ui.frame();
+    }
+    assert!(ui.tag("notice").is_none(), "a cancel says nothing");
+    assert!(!path.exists(), "and leaves no file");
+}
+
+#[test]
+fn a_failed_export_says_so_until_closed() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = on_orders(db);
+    ui.execute("test.fakeTransfer", json!({ "ms": 400, "fail": { "code": "file" } }));
+    export_dialog(&mut ui);
+    let path = ui.home.home.join("failed.csv");
+    type_file(&mut ui, &path);
+    ui.click("dialog-ok");
+    ui.until("the notice", |ui| ui.tag("notice").is_some());
+    let said = ui.value("notice");
+    assert!(said.as_str().is_some_and(|s| s.starts_with("The export failed: the file ") && s.ends_with(" No file was written.")), "{said}");
+    // It stays: well past a notice's 8 s on egui's clock.
+    ui.frames_while(|_| true, 10.0, |_, _| {});
+    assert!(ui.tag("notice").is_some(), "a failure stays until closed");
+}

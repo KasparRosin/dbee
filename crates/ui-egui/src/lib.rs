@@ -13,6 +13,7 @@ pub mod control;
 pub mod control_server;
 pub mod dialogs;
 pub mod editors;
+pub mod export_dialog;
 pub mod filter_bar;
 pub mod grid;
 pub mod menu;

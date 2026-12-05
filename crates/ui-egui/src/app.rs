@@ -199,6 +199,8 @@ pub struct DbeeApp {
     file: Option<PathBuf>,
     /// The last page the window was asked to open in the browser ([`DbeeApp::open_page`]).
     opened_url: Option<String>,
+    /// The last file the window was asked to show in its folder (`ui.showInFolder`).
+    pub(crate) opened_folder: Option<PathBuf>,
     /// What opens a page ([`DbeeApp::with_browser`]); with none, no page is opened.
     browser: Option<Browser>,
     /// When what opens a page was last pressed, on egui's clock ([`OPEN_AGAIN_SECS`]).
@@ -397,14 +399,12 @@ impl Notice {
 
     /// With an action: `label`, which runs `command` with `params`. It then shows for
     /// [`NOTICE_ACTION_SECS`].
-    #[cfg_attr(not(test), expect(dead_code, reason = "the transfer screens post these (ui-work S2, S13, S16)"))]
     pub(crate) fn action(mut self, label: impl Into<String>, command: &'static str, params: Json) -> Notice {
         self.action = Some(NoticeAction { label: label.into(), command, params });
         self
     }
 
     /// Stays until its close (or its action) is clicked: a failure that needs reading, an UNDO.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the transfer screens post these (ui-work S2, S13, S16)"))]
     pub(crate) fn stays(mut self) -> Notice {
         self.stays = true;
         self
@@ -456,6 +456,7 @@ impl DbeeApp {
             carry: Vec::new(),
             file: None,
             opened_url: None,
+            opened_folder: None,
             browser: None,
             pressed_at: None,
             not_opened: channel(),
@@ -612,6 +613,22 @@ impl DbeeApp {
     /// The last page the window was asked to open in the browser, opened or not.
     pub fn opened_url(&self) -> Option<&str> {
         self.opened_url.as_deref()
+    }
+
+    /// Shows the file at `path` in its folder (OPEN FOLDER, `ui.showInFolder`): kept as
+    /// [`DbeeApp::opened_folder`], and, as [`DbeeApp::open_page`] does, handed to what opens pages
+    /// ([`browser::FOLDER`]) only with the system clipboard (not in an isolated run). Its late
+    /// failure is only logged.
+    pub(crate) fn show_in_folder(&mut self, path: &Path) -> Result<(), String> {
+        self.opened_folder = Some(path.to_path_buf());
+        let Some(browser) = self.browser.as_ref().filter(|_| self.memory.is_none()) else { return Ok(()) };
+        let Some(path) = path.to_str() else { return Err("its name is not text dbee can hand on".into()) };
+        browser(&format!("{}{path}", browser::FOLDER), Box::new(|why| log::warn!("showing a file in its folder: {why}")))
+    }
+
+    /// The last file the window was asked to show in its folder (OPEN FOLDER), shown or not.
+    pub fn opened_folder(&self) -> Option<&Path> {
+        self.opened_folder.as_deref()
     }
 
     /// Runs command `id`: a UI-only command ([`crate::ui_commands`]) or the engine's.
@@ -799,6 +816,22 @@ impl DbeeApp {
         }
     }
 
+    /// Runs `command` as [`DbeeApp::start`] does from a menu, except that an error it answers at
+    /// once comes back instead of being shown: the dialog that ran it says it.
+    pub(crate) fn start_or_refused(&mut self, command: &'static str, params: Json) -> Result<(), EngineError> {
+        match self.run(command, params.clone()) {
+            Ok(Outcome::Started(job)) => {
+                self.ui_jobs.push(UiJob { job, command, params, origin: Origin::Menu, ending: None });
+                Ok(())
+            }
+            Ok(Outcome::Done(v)) => {
+                self.answer(command, params, Origin::Menu, None, None, Ok(v));
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     /// The outcome of a command [`DbeeApp::start`] ran: a toast for a close that ends a
     /// transaction ([`dialogs::ended`]); any other goes back where it came from.
     fn answer(
@@ -825,6 +858,15 @@ impl DbeeApp {
     fn outcome(&mut self, command: &'static str, params: Json, origin: Origin, job: Option<JobId>, result: Result<Json, EngineError>) {
         if let Err(e) = &result {
             log::debug!("command {command} from the UI: {}", e.code());
+        }
+        // A transfer's job that ended says how in its own notice.
+        if job.is_some()
+            && let Some(notice) = crate::transfers::ended(command, &result)
+        {
+            if let Some(notice) = notice {
+                self.post(notice);
+            }
+            return;
         }
         match origin {
             Origin::KeyLine => connections::key_line_done(self, job, result),
@@ -972,6 +1014,11 @@ impl DbeeApp {
         }
         for r in requests {
             match r {
+                dbee_engine::UiRequest::Dialog { name: "export", data } => {
+                    let on_tab = matches!(self.session.state().active_tab(), Some(dbee_engine::Tab::Table(t))
+                        if t.table.schema == data["schema"].as_str().unwrap_or_default() && t.table.name == data["table"].as_str().unwrap_or_default());
+                    self.view.dialog = Some(Dialog::Export(Box::new(crate::export_dialog::ExportForm::new(&data, on_tab))));
+                }
                 dbee_engine::UiRequest::Dialog { name, .. } => self.view.dialog = Some(Dialog::Requested { name }),
                 // What the engine says this way went wrong or needs care (a secret not kept, a
                 // file not written, a connection's warning).
