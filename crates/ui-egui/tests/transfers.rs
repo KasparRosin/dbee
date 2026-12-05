@@ -848,6 +848,31 @@ fn a_query_result_exports_from_the_result_bar() {
     assert_eq!(ui.value("notice"), json!("Exported 48,210 rows to result.sql"));
 }
 
+/// While the query runs (its second statement here, the first one's result showing), the result
+/// bar's EXPORT and Query ▸ Export Result… are off, with one reason.
+#[test]
+fn export_waits_for_the_query_to_finish() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = ran(db, "select 1 as n");
+    ui.execute("test.fakeTransfer", json!({}));
+    ui.execute("query.setText", json!({ "text": "select 1 as n; select pg_sleep(30)" }));
+    ui.ok("engine.execute", json!({ "command": "query.run", "params": {}, "wait": false }));
+    ui.until("the run", |ui| !ui.document()["query"]["running"].is_null());
+    ui.until("the result bar", |ui| ui.tag("query-export").is_some());
+    assert_eq!(ui.value("query-export")["state"], json!("off"), "EXPORT off while the query runs");
+    let export = ui.drawn("query-export").center();
+    ui.rest(export);
+    assert!(ui.texts().iter().any(|(_, g)| g.text() == "Wait for the query to finish."), "its reason on hover");
+    ui.hover_away();
+    ui.click("menu-Query");
+    ui.frame();
+    ui.frame();
+    let item = ui.tag("menu-query.export").expect("Export Result… in the Query menu");
+    assert_eq!((item.get("enabled").cloned(), item["value"]["why"].clone()), (Some(json!(false)), json!("Wait for the query to finish.")), "{item}");
+    ui.key("Escape");
+    ui.execute("query.cancel", json!({}));
+}
+
 #[test]
 fn the_options_row_keeps_its_height_across_formats() {
     let db = dbee_testkit::require_testdb!();

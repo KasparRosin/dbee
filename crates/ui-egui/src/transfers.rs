@@ -38,6 +38,10 @@ pub(crate) const OPEN_TABLE_FIRST: &str = "Open a table first.";
 pub(crate) const ENTRIES: &[&str] =
     &["table.export", "table.import", "schema.exportTables", "schema.importNewTable", "query.export", "database.export", "database.import"];
 
+/// Why a query result's export is off while its query runs: the result bar's EXPORT and Query ▸
+/// Export Result… alike (flows §1).
+pub(crate) const WAIT_FOR_THE_QUERY: &str = "Wait for the query to finish.";
+
 /// The commands that act on the active table tab from the File menu.
 const ON_TABLE_TAB: &[&str] = &["table.export", "table.import"];
 
@@ -56,15 +60,20 @@ pub(crate) fn words(reason: &str) -> String {
     }
 }
 
-/// The File menu's M4 entries as the window shows them: each reason in M4's words, and Export
-/// Table… and Import into Table… off with [`OPEN_TABLE_FIRST`] while no table tab is active (an
-/// engine reason, such as no connection, comes first).
+/// The menus' M4 entries as the window shows them: each reason in M4's words; Export Table… and
+/// Import into Table… off with [`OPEN_TABLE_FIRST`] while no table tab is active, and Export
+/// Result… with [`WAIT_FOR_THE_QUERY`] while the active query tab runs, as the result bar's EXPORT
+/// (an engine reason, such as no connection, comes first).
 pub(crate) fn file_menu(state: &State, commands: &mut [CommandInfo]) {
     let table_tab = matches!(state.active_tab(), Some(Tab::Table(_)));
+    let query_runs = matches!(state.active_tab(), Some(Tab::Query(q)) if q.running.is_some());
     for c in commands.iter_mut().filter(|c| ENTRIES.contains(&c.id)) {
         if c.enabled && !table_tab && ON_TABLE_TAB.contains(&c.id) {
             c.enabled = false;
             c.disabled_reason = Some(OPEN_TABLE_FIRST.into());
+        } else if c.enabled && query_runs && c.id == "query.export" {
+            c.enabled = false;
+            c.disabled_reason = Some(WAIT_FOR_THE_QUERY.into());
         } else if let Some(why) = c.disabled_reason.take() {
             c.disabled_reason = Some(words(&why));
         }
