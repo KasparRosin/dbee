@@ -284,11 +284,15 @@ fn m1_day_end_to_end() {
     app.shot(&root, "2b-orders");
     // The table bar's controls stand apart, inside the window.
     app.assert_apart(&["table-view-data", "table-refresh", "row-add", "page-count", "table-import", "table-export"], "2b");
-    // The table bar between the filter bar and the rows: DATA chosen, STRUCTURE on, EXPORT off
-    // (when it has room), the planner's estimate; COUNT counts the rows exactly.
+    // The table bar between the filter bar and the rows: DATA chosen, STRUCTURE on, EXPORT on and
+    // ready (when it has room; M4.52), the planner's estimate; COUNT counts the rows exactly.
     assert_eq!(app.value("table-view-data"), true);
     assert!(app.tag("table-view-structure").is_some_and(|e| e["enabled"] != false), "STRUCTURE on");
-    assert!(app.tag("table-export").is_none_or(|e| e["enabled"] == false), "EXPORT off");
+    assert!(
+        app.tag("table-export").is_none_or(|e| e["enabled"] != false && e["value"] == json!({ "state": "ready", "share": null })),
+        "EXPORT on and ready: {:?}",
+        app.tag("table-export")
+    );
     let (filter, refresh, header) = (app.rect("filter-0-column"), app.rect("table-refresh"), app.rect("grid-header-0"));
     assert!(filter[1] < refresh[1] && refresh[1] < header[1], "the table bar under the filters, over the rows: {filter:?} {refresh:?} {header:?}");
     assert!(app.value("page-count").as_str().is_some_and(|v| v.starts_with('~')), "the estimate");
@@ -630,12 +634,16 @@ fn m1_day_end_to_end() {
     let n = q["results"][0]["rows"].as_u64().unwrap();
     assert_eq!(n as usize, rows.len(), "the join finds the filtered orders: {q}");
     assert_eq!(app.value("query-rows"), format!("{n} rows"));
-    // The result bar: the result's tab, the facts with the time, EXPORT off.
+    // The result bar: the result's tab, the facts with the time, EXPORT on and ready (M4.53).
     assert!(app.tag("result-1").is_some_and(|t| t["visible"] != false), "the result's tab");
     let facts = app.value("query-facts");
     let ms = facts.as_str().and_then(|f| f.strip_prefix(&format!("{n} rows "))).and_then(|f| f.strip_suffix(" ms"));
     assert!(ms.is_some_and(|ms| ms.parse::<u64>().is_ok()), "the facts say the rows and the time: {facts}");
-    assert!(app.tag("query-export").is_some_and(|t| t["enabled"] == false), "EXPORT off");
+    assert!(
+        app.tag("query-export").is_some_and(|t| t["enabled"] != false && t["value"] == json!({ "state": "ready", "share": null })),
+        "EXPORT on and ready: {:?}",
+        app.tag("query-export")
+    );
     // The value toggle in the result bar's row, between the run row and the grid.
     let (toggle, run, head) = (app.rect("value-toggle"), app.rect("query-run"), app.rect("grid-header-0"));
     let toggle_y = toggle[1] + toggle[3] / 2.0;
@@ -709,6 +717,9 @@ fn m1_day_end_to_end() {
             json!({ "label": "Open", "shortcut": "Enter" }),
             json!({ "label": "New query", "shortcut": "Ctrl+T" }),
             json!({ "label": "Copy name", "shortcut": "Ctrl+C" }),
+            // M4's pair after a line (M4.50).
+            json!({ "label": "Export…", "shortcut": null }),
+            json!({ "label": "Import…", "shortcut": null }),
         ],
         "the menu's items in order"
     );
