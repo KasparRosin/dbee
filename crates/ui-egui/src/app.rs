@@ -373,6 +373,25 @@ pub(crate) struct Notice {
     pub held: Option<f64>,
 }
 
+/// OPEN after an import into a new PostgreSQL database: the connection the import ran on and
+/// `connection.openDatabase`'s params for it. `kind` gives an open connection's database type.
+pub(crate) fn open_after(
+    command: &str,
+    params: &Json,
+    result: &Result<Json, EngineError>,
+    kind: impl Fn(ConnectionId) -> Option<dbee_config::DbKind>,
+) -> Option<(ConnectionId, Json)> {
+    if command != "database.import" || params["into"] != "new" {
+        return None;
+    }
+    let connection = ConnectionId(params.get("connection")?.as_u64()?);
+    if kind(connection)? != dbee_config::DbKind::Postgres {
+        return None;
+    }
+    let made = result.as_ref().ok()?.get("database")?.as_str()?;
+    Some((connection, json!({ "connection": connection.0, "database": made })))
+}
+
 /// A warning's line (and any engine word with an `object`): `message` with each part in
 /// backticks marked as a name and its backticks dropped, as the engine marks names; an `object`
 /// the message holds bare is marked too.
@@ -1021,18 +1040,11 @@ impl DbeeApp {
             )
         {
             if let Some(mut notice) = notice {
-                // A new PostgreSQL database opens in this window: the same connection, its
-                // database changed.
-                let postgres = self.session.state().connection(Which::Active).is_some_and(|c| c.config.kind == dbee_config::DbKind::Postgres);
-                let new_database = postgres && command == "database.import" && params["into"] == "new";
-                if new_database
-                    && let Ok(done) = &result
-                    && let Some(made) = done["database"].as_str()
-                {
-                    notice = notice.action("Open", "connection.openDatabase", json!({ "database": made }));
-                    if let Some(c) = self.session.state().connection(Which::Active) {
-                        notice = notice.on(c.id);
-                    }
+                // A new PostgreSQL database opens in this window: the connection the import ran
+                // on, its database changed; OPEN goes once another connection is the open one.
+                let kind = |c: ConnectionId| self.session.state().connection(Which::Id(c)).map(|c| c.config.kind);
+                if let Some((on, open)) = open_after(command, &params, &result, kind) {
+                    notice = notice.action("Open", "connection.openDatabase", open).on(on);
                 }
                 self.post_afresh(notice);
             }
@@ -1902,6 +1914,31 @@ mod tests {
         until_shown(&mut h);
         assert!(h.state().tags.rect("notice-action").is_none(), "connection 99 is not open: no OPEN");
         assert_eq!(h.state().tags.value("notice-action-2"), Some(&json!("Open folder")), "an action bound to none stays");
+    }
+
+    /// OPEN acts on the connection the import ran on, whichever is active when it ends: its
+    /// params name that connection; an import on another engine, or into a table, has none, and
+    /// one whose connection is not known has none either.
+    #[test]
+    fn open_after_a_new_database_names_the_imports_own_connection() {
+        use dbee_config::DbKind;
+        let kind = |c: ConnectionId| match c.0 {
+            2 => Some(DbKind::Postgres),
+            3 => Some(DbKind::MySql),
+            _ => None,
+        };
+        let made: Result<Json, EngineError> = Ok(json!({ "database": "shop_2" }));
+        let new = |c: Json| json!({ "connection": c, "path": "/tmp/shop.dump", "into": "new" });
+        assert_eq!(
+            open_after("database.import", &new(json!(2)), &made, kind),
+            Some((ConnectionId(2), json!({ "connection": 2, "database": "shop_2" }))),
+            "bound to connection 2"
+        );
+        assert_eq!(open_after("database.import", &new(json!(3)), &made, kind), None, "MySQL: no OPEN");
+        assert_eq!(open_after("database.import", &new(Json::Null), &made, kind), None, "no connection named: no OPEN");
+        assert_eq!(open_after("database.import", &new(json!(9)), &made, kind), None, "a connection no longer open: no OPEN");
+        let replace = json!({ "connection": 2, "path": "/tmp/shop.dump", "into": "replace" });
+        assert_eq!(open_after("database.import", &replace, &made, kind), None, "a replace: no OPEN");
     }
 
     /// The same export twice: its second notice shows as the newest, its time afresh, once.
