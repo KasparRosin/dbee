@@ -823,3 +823,272 @@ fn session_is_send() {
     fn send<T: Send>() {}
     send::<Session>();
 }
+
+// ---- M4 skeleton (M4.1) ------------------------------------------------------------------------
+
+/// A session with one open connection on a stand-in server (no network): a catalog with schema
+/// `shop` and its table `orders`, writable or read-only.
+fn m4_session(read_only: bool) -> Session {
+    use dbee_core::{Catalog, RelKind, SchemaInfo, TableInfo};
+    let mut s = session();
+    let orders = TableInfo {
+        table: TableRef { schema: "shop".into(), name: "orders".into() },
+        kind: RelKind::Table,
+        columns: Vec::new(),
+        primary_key: Vec::new(),
+        unique_keys: Vec::new(),
+        foreign_keys: Vec::new(),
+        estimated_rows: Some(5),
+        no_edit_reason: None,
+    };
+    let catalog = Catalog { schemas: vec![SchemaInfo { name: "shop".into(), system: false, tables: vec![orders] }], default_schema: None };
+    let conn: Arc<dyn dbee_driver::Connection> = Arc::new(crate::turns::tests::Quick::default());
+    let mut info = conn.info().clone();
+    info.read_only = read_only;
+    let c = crate::Connected {
+        id: s.state.take_connection_id(),
+        config: dbee_config::ConnectionConfig { database: "shop".into(), ..Default::default() },
+        info,
+        dialect: dbee_sql::Dialect::Postgres,
+        catalog: Arc::new(catalog),
+        lost: false,
+        browse: crate::turns::InTurn::new(conn),
+        query: None,
+        query_database: CurrentDatabase::default(),
+        query_run: None,
+        transaction: None,
+        tunnel: None,
+        credentials: Default::default(),
+        apply_gate: None,
+        replacing: None,
+    };
+    s.state.connections.push(c);
+    s.state.screen = crate::Screen::Workspace;
+    s
+}
+
+/// A query tab on the stand-in connection with one result of two rows, active.
+fn query_with_result(s: &mut Session) -> TabId {
+    let t = new_query(s, "select 1");
+    let result = dbee_core::ResultSet { rows: vec![vec![Some("1".into())], vec![Some("2".into())]], complete: true, ..Default::default() };
+    let connection = s.state.connections.first().map(|c| c.id);
+    if let Some(Tab::Query(q)) = s.state.tab_mut(t) {
+        q.connection = connection;
+        q.results.push(crate::state::StatementOutcome::new(0..8, Arc::new(result), 3));
+    }
+    t
+}
+
+const M4_COMMANDS: &[(&str, &str, &[&str])] = &[
+    ("table.export", "Export Table…", &["File"]),
+    ("schema.exportTables", "Export Tables…", &[]),
+    ("query.export", "Export Result…", &["Query"]),
+    ("table.import", "Import into Table…", &["File"]),
+    ("schema.importNewTable", "Import as New Table…", &["File"]),
+    ("import.preview", "Preview Import", &[]),
+    ("export.cancel", "Cancel Export", &[]),
+    ("import.cancel", "Cancel Import", &[]),
+    ("database.export", "Export Database…", &["File"]),
+    ("database.import", "Import Database…", &["File"]),
+    ("database.inspectFile", "Inspect Dump File", &[]),
+    ("database.findTools", "Find Database Tools", &[]),
+    ("database.setTool", "Choose Database Tool", &[]),
+    ("database.undoInterrupted", "Undo Interrupted Import", &[]),
+];
+
+#[test]
+fn m4_commands_are_registered_with_menus() {
+    let s = session();
+    let listed = s.commands();
+    for (id, label, menu) in M4_COMMANDS {
+        let info = listed.iter().find(|c| c.id == *id).unwrap_or_else(|| panic!("`{id}` is not registered"));
+        assert_eq!((info.label, info.menu), (*label, *menu), "{id}");
+        let spec = cmd::find(id).unwrap();
+        assert!(!spec.journal && !spec.undoable, "{id} is neither journaled nor undoable (arch §3.1)");
+    }
+    // No connection: every one of them but the two that need none is off, saying why.
+    for c in listed.iter().filter(|c| M4_COMMANDS.iter().any(|(id, _, _)| *id == c.id)) {
+        let free = ["database.inspectFile", "database.setTool"].contains(&c.id);
+        assert_eq!(c.enabled, free, "{}: {:?}", c.id, c.disabled_reason);
+        if !free {
+            assert_eq!(c.disabled_reason.as_deref(), Some(cmd::NOT_CONNECTED), "{}", c.id);
+        }
+    }
+}
+
+#[test]
+fn m4_commands_refuse_on_read_only() {
+    let s = m4_session(true);
+    for id in ["table.import", "schema.importNewTable", "import.preview", "database.import", "database.undoInterrupted"] {
+        assert_eq!(s.enabled(id), Err(cmd::READ_ONLY.to_owned()), "{id}");
+    }
+    // Reading is fine on a read-only connection (spec call 13).
+    for id in ["table.export", "schema.exportTables", "database.export", "export.cancel", "import.cancel", "database.findTools"] {
+        assert_eq!(s.enabled(id), Ok(()), "{id}");
+    }
+    // A result is exported from a query tab that shows one.
+    assert_eq!(s.enabled("query.export"), Err(cmd::NO_QUERY_TAB.to_owned()));
+    let mut s = m4_session(true);
+    new_query(&mut s, "select 1");
+    assert_eq!(s.enabled("query.export"), Err(cmd::query::NO_RESULT.to_owned()));
+    query_with_result(&mut s);
+    assert_eq!(s.enabled("query.export"), Ok(()));
+    let mut s = m4_session(true);
+    let e = s.execute("database.import", json!({ "path": "/tmp/x.sql", "into": "new" })).unwrap_err();
+    assert_eq!(e, EngineError::Disabled { id: "database.import".into(), why: cmd::READ_ONLY.into() });
+    // A connection the settings make read-only counts too.
+    let mut s = m4_session(false);
+    s.state.connections[0].config.read_only = true;
+    assert_eq!(s.enabled("table.import"), Err(cmd::READ_ONLY.to_owned()));
+}
+
+#[test]
+fn m4_commands_answer_comes_later() {
+    let mut s = m4_session(false);
+    query_with_result(&mut s);
+    let runs = [
+        ("table.export", json!({ "schema": "shop", "table": "orders", "path": "/tmp/orders.csv", "format": "csv", "delimiter": ";" })),
+        ("schema.exportTables", json!({ "schema": "shop", "tables": ["orders"], "folder": "/tmp", "format": "jsonl" })),
+        ("query.export", json!({ "path": "/tmp/result.sql", "format": "sql", "rows": "shown", "sqlTable": "result" })),
+        (
+            "table.import",
+            json!({ "schema": "shop", "table": "orders", "path": "/tmp/in.csv", "sameKey": "skip", "columns": [{ "table": "id", "from": 0 }, { "table": "note", "from": null }] }),
+        ),
+        ("schema.importNewTable", json!({ "schema": "shop", "path": "/tmp/in.json", "newColumns": [{ "from": "a", "name": "a", "type": "text" }] })),
+        ("import.preview", json!({ "tab": 1, "path": "/tmp/in.csv", "encoding": "windows-1257", "rows": 100 })),
+        ("database.export", json!({ "path": "/tmp/shop.dump", "format": "archive", "tables": [{ "schema": "shop", "table": "orders" }] })),
+        ("database.import", json!({ "path": "/tmp/shop.dump", "into": "replace" })),
+        ("database.inspectFile", json!({ "path": "/tmp/shop.dump" })),
+        ("database.findTools", json!({})),
+        ("database.setTool", json!({ "family": "postgres", "path": null })),
+        ("database.undoInterrupted", json!({ "journal": "1" })),
+    ];
+    for (id, params) in runs {
+        assert_eq!(s.execute(id, params), Err(EngineError::Disabled { id: id.into(), why: cmd::COMES_LATER.into() }), "{id}");
+    }
+    // The params are parsed before that: a wrong one is named.
+    for (id, params) in [
+        ("table.export", json!({ "schema": "shop", "table": "orders", "path": "/tmp/o.csv", "format": "xlsx" })),
+        ("table.export", json!({ "schema": "shop", "path": "/tmp/o.csv" })),
+        ("import.preview", json!({ "tab": 1, "path": "/tmp/in.csv", "rows": 101 })),
+        ("table.import", json!({ "schema": "shop", "table": "orders", "path": "/tmp/in.csv", "columns": [{ "table": "id", "from": true }] })),
+        ("database.import", json!({ "path": "/tmp/shop.dump" })),
+        ("database.setTool", json!({ "family": "sqlite", "path": null })),
+    ] {
+        assert!(matches!(s.execute(id, params.clone()), Err(EngineError::BadParams { .. })), "{id} {params}");
+    }
+    // Nothing runs, so a cancel sends nothing; that is no error.
+    for id in ["export.cancel", "import.cancel"] {
+        assert_eq!(s.execute(id, json!({})).unwrap(), Outcome::Done(json!({ "job": null, "sent": false })), "{id}");
+    }
+}
+
+#[test]
+fn transfer_paths_are_absolute_and_inside_an_isolated_runs_folders() {
+    let mut s = m4_session(false);
+    for path in ["~/orders.csv", "orders.csv", "./orders.csv", "/tmp/a\u{0}b.csv"] {
+        let e = s.execute("table.export", json!({ "schema": "shop", "table": "orders", "path": path })).unwrap_err();
+        assert!(matches!(&e, EngineError::BadParams { msg, .. } if msg.contains("absolute path")), "{path}: {e:?}");
+    }
+    let inside = std::env::temp_dir();
+    s.allowed_dirs = Some(vec![inside.join("dbee-m4-allowed-nowhere")]);
+    let e = s.execute("table.export", json!({ "schema": "shop", "table": "orders", "path": inside.join("orders.csv") })).unwrap_err();
+    assert_eq!(e.code(), "config", "{e:?}");
+    assert_eq!(e.data()["path"], json!(inside.join("orders.csv")));
+}
+
+#[test]
+fn dialog_param_pushes_a_dialog_request() {
+    let mut s = m4_session(false);
+    let q = query_with_result(&mut s);
+    let opened = |s: &mut Session, id: &str, params: Json| -> (&'static str, Json) {
+        let done = s.execute(id, params).unwrap();
+        let mut requests = s.take_ui_requests();
+        assert_eq!(requests.len(), 1, "{id}: {requests:?}");
+        let Some(crate::UiRequest::Dialog { name, data }) = requests.pop() else { panic!("{id}: no dialog") };
+        assert_eq!(done, Outcome::Done(json!({ "dialog": name })), "{id}");
+        (name, data)
+    };
+    let (name, data) = opened(&mut s, "table.export", json!({ "schema": "shop", "table": "orders", "dialog": true }));
+    assert_eq!(name, "export");
+    assert_eq!(
+        (&data["schema"], &data["table"], &data["staged"], &data["filtered"]),
+        (&json!("shop"), &json!("orders"), &json!(false), &json!(false))
+    );
+    assert_eq!(data["options"], json!({ "format": "csv", "header": true, "delimiter": "," }));
+    let (name, data) = opened(&mut s, "schema.exportTables", json!({ "schema": "shop", "dialog": true }));
+    assert_eq!(name, "exportTables");
+    assert_eq!(data["tables"], json!([{ "name": "orders", "kind": "table", "estimatedRows": 5 }]));
+    let (name, data) = opened(&mut s, "query.export", json!({ "dialog": true }));
+    assert_eq!(name, "queryExport");
+    assert_eq!((&data["tab"], &data["shown"], &data["complete"], &data["statement"]), (&json!(q.0), &json!(2), &json!(true), &json!("select 1")));
+    let (name, data) = opened(&mut s, "database.export", json!({ "dialog": true }));
+    assert_eq!(name, "exportDatabase");
+    assert_eq!((&data["database"], &data["tables"]), (&json!("shop"), &json!([{ "schema": "shop", "table": "orders" }])));
+    let (name, _) = opened(&mut s, "database.import", json!({ "dialog": true }));
+    assert_eq!(name, "importDatabase");
+    // A dialog for a table that is not there opens nothing.
+    assert!(matches!(s.execute("table.export", json!({ "schema": "shop", "table": "nope", "dialog": true })), Err(EngineError::BadParams { .. })));
+    // Without a table named and with no table tab active, there is nothing to export.
+    let e = s.execute("table.export", json!({ "dialog": true })).unwrap_err();
+    assert_eq!(e, EngineError::Disabled { id: "table.export".into(), why: cmd::table::NO_TABLE_TAB.into() });
+    assert!(s.take_ui_requests().is_empty());
+}
+
+/// A transfer marked running on the session's connection, as its command's job will mark it.
+fn running_transfer(s: &mut Session, kind: crate::transfers::TransferKind) -> crate::JobId {
+    let job = crate::JobId(77);
+    let connection = s.state.connections[0].id;
+    s.state.transfers.push(crate::transfers::Transfer {
+        job,
+        kind,
+        connection,
+        from: crate::transfers::TransferFrom::Table(TableRef { schema: "shop".into(), name: "orders".into() }),
+        file: Some("/tmp/orders.csv".into()),
+        started: Instant::now(),
+        stop: Arc::default(),
+    });
+    job
+}
+
+#[test]
+fn close_with_a_transfer_running_needs_confirm() {
+    use crate::transfers::TransferKind;
+    let mut s = m4_session(false);
+    let job = running_transfer(&mut s, TransferKind::Export);
+    // One transfer per connection: the others are off while it runs, cancels are not.
+    assert_eq!(s.enabled("table.export"), Err(crate::transfers::EXPORT_RUNNING.to_owned()));
+    assert_eq!(s.enabled("database.import"), Err(crate::transfers::EXPORT_RUNNING.to_owned()));
+    assert_eq!(s.enabled("export.cancel"), Ok(()));
+    let e = s.execute("connection.close", json!({})).unwrap_err();
+    assert_eq!(e.code(), "needsConfirm");
+    assert_eq!(e.data(), json!({ "what": "transferRunning" }));
+    assert!(e.to_string().contains("An export (/tmp/orders.csv) is still running"), "{e}");
+    assert_eq!(s.state.connections.len(), 1, "nothing closed");
+    // Cancel stops it once; an import's cancel leaves an export alone.
+    assert_eq!(s.execute("import.cancel", json!({})).unwrap(), Outcome::Done(json!({ "job": null, "sent": false })));
+    assert_eq!(s.execute("export.cancel", json!({})).unwrap(), Outcome::Done(json!({ "job": job, "sent": true })));
+    assert_eq!(s.execute("export.cancel", json!({ "job": job.0 })).unwrap(), Outcome::Done(json!({ "job": job, "sent": false, "stopping": true })));
+    assert_eq!(s.inspect()["transfers"][0]["stopping"], true);
+    // With force the close goes ahead.
+    let done = s.execute("connection.close", json!({ "force": true })).unwrap();
+    assert!(matches!(done, Outcome::Done(_)));
+    assert!(s.state.connections.is_empty());
+}
+
+#[test]
+fn inspect_has_the_m4_keys() {
+    let i = session().inspect();
+    for key in ["transfers", "tools", "leftovers"] {
+        assert_eq!(i[key], json!([]), "{key}");
+    }
+    assert!(i.as_object().unwrap().contains_key("lastTransfer"));
+    assert_eq!(i["lastTransfer"], Json::Null);
+    let mut s = m4_session(false);
+    running_transfer(&mut s, crate::transfers::TransferKind::DatabaseImport);
+    let t = &s.inspect()["transfers"][0];
+    assert_eq!(
+        (&t["job"], &t["kind"], &t["from"], &t["stopping"]),
+        (&json!(77), &json!("databaseImport"), &json!({ "schema": "shop", "table": "orders" }), &json!(false))
+    );
+}

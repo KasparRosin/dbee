@@ -17,6 +17,7 @@ pub mod edits;
 pub mod fuzzy;
 mod jobs;
 pub mod state;
+pub mod transfers;
 mod turns;
 pub mod update;
 pub mod view;
@@ -304,6 +305,8 @@ pub struct Session {
     pub(crate) update_check_enabled: bool,
     /// The settings folder, for the settings the engine's commands keep.
     pub(crate) config_dir: Option<PathBuf>,
+    /// Folders searched for the database tools before `PATH` ([`Session::set_tool_dirs`]).
+    pub(crate) tool_dirs: Vec<PathBuf>,
     journal: Vec<(String, Json)>,
     value_cache: view::Cache,
 }
@@ -346,6 +349,7 @@ impl Session {
             updates,
             update_check_enabled,
             config_dir: o.config_dir,
+            tool_dirs: Vec::new(),
             journal: Vec::new(),
             value_cache: view::Cache::default(),
         })
@@ -541,6 +545,18 @@ impl Session {
         self.allowed_dirs.as_deref()
     }
 
+    /// The folders searched for the database tools before `PATH`, in order.
+    pub fn tool_dirs(&self) -> &[PathBuf] {
+        &self.tool_dirs
+    }
+
+    /// Sets [`Session::tool_dirs`]: `DBEE_TOOLS_PATH`'s folders, or the tests' stub folders (arch
+    /// §5.1); empty, the default, searches none. A setter rather than a `SessionOptions` field, so
+    /// the struct literals in the window's tests and the app stay as they are.
+    pub fn set_tool_dirs(&mut self, dirs: Vec<PathBuf>) {
+        self.tool_dirs = dirs;
+    }
+
     /// Successful journaled commands, oldest first, with their params minus secrets. Replaying
     /// them in order on a new session repeats the work (secrets must then come from the store).
     pub fn journal(&self) -> &[(String, Json)] {
@@ -590,7 +606,9 @@ impl Session {
 
     /// A JSON summary for agents and tests (`document.inspect`): the screen, the database types
     /// the session can open (`kinds`, their ids), the active tab's connection and every open one,
-    /// the tabs and the active one in detail, the update's state, and the running jobs. Never contains a secret.
+    /// the tabs and the active one in detail, the update's state, the running jobs, and M4's
+    /// transfers (`transfers`, `lastTransfer`, `tools` per connection, `leftovers`). Never contains a
+    /// secret.
     pub fn inspect(&self) -> Json {
         let st = &self.state;
         let summary = |c: &Connected| c.summary(st.store.is_saved(&c.config.id));
@@ -619,6 +637,10 @@ impl Session {
             "value": self.value_view_shared().map_or(Json::Null, |v| view::summary(&v)),
             "update": self.update_json(),
             "jobs": self.jobs.running().map(|(job, label)| json!({ "job": job, "label": label })).collect::<Vec<_>>(),
+            "transfers": st.transfers.iter().map(transfers::Transfer::summary).collect::<Vec<_>>(),
+            "lastTransfer": st.last_transfer,
+            "tools": st.tools.iter().map(|(c, t)| json!({ "connection": c, "tools": t })).collect::<Vec<_>>(),
+            "leftovers": st.leftovers,
         })
     }
 

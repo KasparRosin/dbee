@@ -104,7 +104,165 @@ const PARAM_HINTS: &[(&str, &[(&str, Hint)])] = &[
     ("copy.selection", &[("format", Hint::OneOf(&["tsv", "tsvHeader", "csv", "json", "markdown", "xml", ""]))]),
     ("value.show", &[]),
     ("value.copy", &[]),
+    (
+        "table.export",
+        &[
+            ("schema", SCHEMA),
+            ("table", TABLE),
+            ("connection", CONNECTION),
+            ("format", EXPORT_FORMAT),
+            ("path", TRANSFER_PATH),
+            ("header", Hint::Bool),
+            ("delimiter", DELIMITER),
+            ("sqlTable", Hint::Text),
+            ("force", Hint::Bool),
+            ("dialog", Hint::Bool),
+        ],
+    ),
+    (
+        "schema.exportTables",
+        &[
+            ("schema", SCHEMA),
+            ("tables", Hint::Custom(table_names)),
+            ("connection", CONNECTION),
+            ("folder", TRANSFER_PATH),
+            ("format", EXPORT_FORMAT),
+            ("header", Hint::Bool),
+            ("delimiter", DELIMITER),
+            ("force", Hint::Bool),
+            ("dialog", Hint::Bool),
+        ],
+    ),
+    (
+        "query.export",
+        &[
+            ("tab", Hint::Tab),
+            ("result", Hint::Count),
+            ("format", EXPORT_FORMAT),
+            ("path", TRANSFER_PATH),
+            ("header", Hint::Bool),
+            ("delimiter", DELIMITER),
+            ("sqlTable", Hint::Text),
+            ("rows", Hint::OneOf(&["all", "shown", "some"])),
+            ("force", Hint::Bool),
+            ("dialog", Hint::Bool),
+        ],
+    ),
+    ("export.cancel", &[("job", Hint::Count)]),
+    (
+        "table.import",
+        &[
+            ("tab", Hint::Tab),
+            ("schema", SCHEMA),
+            ("table", TABLE),
+            ("connection", CONNECTION),
+            ("path", TRANSFER_PATH),
+            ("format", IMPORT_FORMAT),
+            ("encoding", ENCODING),
+            ("delimiter", DELIMITER),
+            ("decimal", Hint::OneOf(&["point", "comma", ","])),
+            ("dates", Hint::OneOf(&["ymd", "dmy", "mdy", "ydm"])),
+            ("columns", Hint::Custom(mapping)),
+            ("sameKey", Hint::OneOf(&["stop", "update", "skip", "replace"])),
+            ("dialog", Hint::Bool),
+        ],
+    ),
+    (
+        "schema.importNewTable",
+        &[
+            ("tab", Hint::Tab),
+            ("schema", SCHEMA),
+            ("connection", CONNECTION),
+            ("path", TRANSFER_PATH),
+            ("table", Hint::Text),
+            ("format", IMPORT_FORMAT),
+            ("encoding", ENCODING),
+            ("delimiter", DELIMITER),
+            ("newColumns", Hint::Custom(new_columns)),
+            ("addId", Hint::Bool),
+            ("dialog", Hint::Bool),
+        ],
+    ),
+    (
+        "import.preview",
+        &[
+            ("tab", Hint::Tab),
+            ("path", TRANSFER_PATH),
+            ("format", IMPORT_FORMAT),
+            ("encoding", ENCODING),
+            ("delimiter", DELIMITER),
+            ("columns", Hint::Custom(mapping)),
+            ("newColumns", Hint::Custom(new_columns)),
+            ("addId", Hint::Bool),
+            ("rows", Hint::Count),
+        ],
+    ),
+    ("import.cancel", &[("job", Hint::Count)]),
+    (
+        "database.export",
+        &[
+            ("connection", CONNECTION),
+            ("database", Hint::Text),
+            ("what", Hint::OneOf(&["both", "structure", "data", "all"])),
+            ("tables", Hint::Custom(table_refs)),
+            ("format", Hint::OneOf(&["archive", "sql", "csv"])),
+            ("path", TRANSFER_PATH),
+            ("keepOwners", Hint::Bool),
+            ("force", Hint::Bool),
+            ("dialog", Hint::Bool),
+        ],
+    ),
+    (
+        "database.import",
+        &[
+            ("connection", CONNECTION),
+            ("path", TRANSFER_PATH),
+            ("into", Hint::OneOf(&["new", "replace", "merge"])),
+            ("name", Hint::Text),
+            ("file", TRANSFER_PATH),
+            ("database", Hint::Text),
+            ("tables", Hint::Custom(table_refs)),
+            ("keepOwners", Hint::Bool),
+            ("dialog", Hint::Bool),
+        ],
+    ),
+    ("database.inspectFile", &[("path", TRANSFER_PATH), ("connection", CONNECTION)]),
+    ("database.findTools", &[("connection", CONNECTION)]),
+    ("database.setTool", &[("family", Hint::OneOf(&["postgres", "mysql", "mariadb", "sqlite"])), ("path", TRANSFER_PATH)]),
+    ("database.undoInterrupted", &[("connection", CONNECTION), ("journal", Hint::Text)]),
 ];
+
+/// Transfer commands: paths absolute or not, none that exists; formats and encodings, odd ones too.
+const TRANSFER_PATH: Hint = Hint::OneOf(&["/nonexistent/dbee-fuzz/out.csv", "/nonexistent/dbee-fuzz/", "relative.csv", "~/x.csv", ""]);
+const EXPORT_FORMAT: Hint = Hint::OneOf(&["csv", "json", "jsonl", "sql", "xlsx"]);
+const IMPORT_FORMAT: Hint = Hint::OneOf(&["csv", "json", "jsonl", "sql"]);
+const ENCODING: Hint = Hint::OneOf(&["utf-8", "utf-16", "windows-1252", "windows-1257", "latin1"]);
+const DELIMITER: Hint = Hint::OneOf(&[",", ";", "\t", "||", ""]);
+
+fn table_names(r: &mut Rng, _: &Session) -> Json {
+    Json::Array((0..r.below(4)).map(|_| json!(r.pick(&["orders", "customers", "nope", ""]))).collect())
+}
+
+fn table_refs(r: &mut Rng, s: &Session) -> Json {
+    Json::Array((0..r.below(3)).map(|_| json!({ "schema": well_formed(r, SCHEMA, s), "table": well_formed(r, TABLE, s) })).collect())
+}
+
+fn mapping(r: &mut Rng, s: &Session) -> Json {
+    let from = |r: &mut Rng| match r.below(3) {
+        0 => json!(r.below(5)),
+        1 => Json::Null,
+        _ => column(r, s),
+    };
+    Json::Array((0..r.below(4)).map(|_| json!({ "table": column(r, s), "from": from(r) })).collect())
+}
+
+fn new_columns(r: &mut Rng, s: &Session) -> Json {
+    Json::Array(
+        (0..r.below(3))
+            .map(|_| json!({ "from": column(r, s), "name": column(r, s), "type": r.pick(&["text", "integer", "numeric(12,2)", ""]), "key": r.chance(30) }))
+            .collect(),
+    )
+}
 
 /// Table commands: names from the seed data, odd ones and ones that do not exist.
 const SCHEMA: Hint = Hint::OneOf(&["shop", "odd", "scratch", "", "🐙"]);
