@@ -4,7 +4,7 @@
 use std::ops::Range;
 
 use crate::Dialect;
-use crate::dialect::{Body, DoubleQuote, LexRules, Separator};
+use crate::dialect::{Bodies, Body, DoubleQuote, LexRules, Separator};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TokenKind {
@@ -161,13 +161,37 @@ pub fn tokenize(d: Dialect, sql: &str) -> Vec<Token> {
 /// session can turn backslash escapes off (`NO_BACKSLASH_ESCAPES`) and make `"…"` a name
 /// (`ANSI_QUOTES`).
 pub fn tokenize_with(d: Dialect, sql: &str, reading: Reading) -> Vec<Token> {
-    let lex = &d.rules().lex;
-    let b = sql.as_bytes();
-    let mut out = Vec::new();
-    let mut i = 0;
-    // An executable comment is open: its `*/` is a mark.
-    let mut open = false;
-    while i < b.len() {
+    Lexer::new(d, sql, reading, 0).collect()
+}
+
+/// The tokens of `sql` from byte `from` on, one at a time: [`tokenize_with`] for text that
+/// starts there outside any token, as a statement's start does.
+pub(crate) struct Lexer<'a> {
+    d: Dialect,
+    sql: &'a str,
+    reading: Reading,
+    i: usize,
+    /// An executable comment is open: its `*/` is a mark.
+    open: bool,
+}
+
+impl<'a> Lexer<'a> {
+    pub(crate) fn new(d: Dialect, sql: &'a str, reading: Reading, from: usize) -> Lexer<'a> {
+        Lexer { d, sql, reading, i: from, open: false }
+    }
+}
+
+impl Iterator for Lexer<'_> {
+    type Item = Token;
+
+    fn next(&mut self) -> Option<Token> {
+        let (d, sql, reading) = (self.d, self.sql, self.reading);
+        let lex = &d.rules().lex;
+        let b = sql.as_bytes();
+        let mut i = self.i;
+        if i >= b.len() {
+            return None;
+        }
         let start = i;
         let c = b[i];
         let kind;
@@ -183,11 +207,11 @@ pub fn tokenize_with(d: Dialect, sql: &str, reading: Reading) -> Vec<Token> {
             kind = TokenKind::Comment;
         } else if let Some(end) = executable_open(lex, b, i) {
             i = end;
-            open = true;
+            self.open = true;
             kind = TokenKind::ExecutableMark;
-        } else if executable_close(open, b, i) {
+        } else if executable_close(self.open, b, i) {
             i += 2;
-            open = false;
+            self.open = false;
             kind = TokenKind::ExecutableMark;
         } else if c == b'/' && at(b, i + 1) == b'*' {
             let mut depth = 1usize;
@@ -274,7 +298,7 @@ pub fn tokenize_with(d: Dialect, sql: &str, reading: Reading) -> Vec<Token> {
             while i < b.len() && is_ident_cont(b[i]) {
                 i += 1;
             }
-            kind = if d.is_keyword(&sql[start..i]) { TokenKind::Keyword } else { TokenKind::Ident };
+            kind = if sql.get(start..i).is_some_and(|w| d.is_keyword(w)) { TokenKind::Keyword } else { TokenKind::Ident };
         } else if c == b';' {
             i += 1;
             kind = TokenKind::Semicolon;
@@ -284,7 +308,7 @@ pub fn tokenize_with(d: Dialect, sql: &str, reading: Reading) -> Vec<Token> {
                 && is_op_byte(lex, b[i])
                 && !dash_comment(lex, b, i)
                 && !(b[i] == b'/' && at(b, i + 1) == b'*')
-                && !executable_close(open, b, i)
+                && !executable_close(self.open, b, i)
             {
                 i += 1;
             }
@@ -298,16 +322,9 @@ pub fn tokenize_with(d: Dialect, sql: &str, reading: Reading) -> Vec<Token> {
             kind = TokenKind::Other;
         }
         let end = i.min(b.len());
-        out.push(Token { kind, range: start..end });
-        i = end;
+        self.i = end;
+        Some(Token { kind, range: start..end })
     }
-    out
-}
-
-struct Stmt {
-    range: Range<usize>,
-    /// End of the span: through the `;` and the whitespace after it.
-    span_end: usize,
 }
 
 pub(crate) fn word<'a>(sql: &'a str, t: &Token) -> Option<&'a str> {
@@ -335,57 +352,222 @@ fn ws_end(b: &[u8], mut at: usize) -> usize {
     at
 }
 
-fn scan_statements(d: Dialect, sql: &str, reading: Reading) -> Vec<Stmt> {
+/// What [`scan_one`] found from where it started.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Scan {
+    /// A statement: `range` from its first significant token to the last before its end, `end`
+    /// just past its terminator (`;` or the `DELIMITER`), or the text's end when it has none
+    /// (`terminated: false`).
+    Statement { range: Range<usize>, end: usize, terminated: bool },
+    /// A line a client reads as its own command, at a statement's start, through `end` (the line
+    /// break excluded): MySQL's `DELIMITER` (`delimiter` holds the new one, `None` for `;`, and is
+    /// `None` itself for a `DELIMITER` that names none), and with [`ScanFrom::client_lines`] a
+    /// psql or mysql backslash command or a sqlite3 shell dot command (`delimiter: None`).
+    Line { range: Range<usize>, end: usize, delimiter: Option<Option<Range<usize>>> },
+    /// Only whitespace and comments to the end of the text.
+    Empty,
+    /// More text may change what comes next: wait for it.
+    More,
+}
+
+impl Scan {
+    fn line(range: Range<usize>, delimiter: Option<Option<Range<usize>>>) -> Scan {
+        Scan::Line { end: range.end, range, delimiter }
+    }
+}
+
+/// How [`scan_one`] reads.
+pub(crate) struct ScanFrom<'a> {
+    pub reading: Reading,
+    /// The `DELIMITER` in force (MySQL), `None` for `;`.
+    pub delimiter: Option<&'a str>,
+    /// Text may follow the end of `sql`: whatever more text could change is not decided yet.
+    pub more: bool,
+    /// A statement's start that is a client command line is a [`Scan::Line`]: `\` for psql and
+    /// mysql (also right inside an executable comment, as mariadb-dump's sandbox line), `.` for
+    /// the sqlite3 shell.
+    pub client_lines: bool,
+}
+
+/// The tokens [`scan_one`] has read, from the lexer, as far as it needed.
+struct Stream<'a> {
+    d: Dialect,
+    sql: &'a str,
+    more: bool,
+    lexer: Lexer<'a>,
+    /// `toks[0]` is token number `base`.
+    toks: Vec<Token>,
+    base: usize,
+}
+
+impl Stream<'_> {
+    /// Token number `k`, lexed if need be.
+    fn get(&mut self, k: usize) -> Option<&Token> {
+        while self.base.saturating_add(self.toks.len()) <= k {
+            let t = self.lexer.next()?;
+            self.toks.push(t);
+        }
+        self.toks.get(k.checked_sub(self.base)?)
+    }
+
+    /// Token `k` cannot change with more text: [`reach`] ends before the text does, or no text follows.
+    fn decided(&mut self, k: usize) -> bool {
+        if !self.more {
+            return true;
+        }
+        // A `;` is one byte whatever follows.
+        if self.get(k).is_some_and(|t| t.kind == TokenKind::Semicolon) {
+            return true;
+        }
+        let _ = self.get(k.saturating_add(1));
+        let local = k.saturating_sub(self.base);
+        reach(self.d, &self.toks, local, self.sql) < self.sql.len()
+    }
+
+    /// The first token after `k` the server reads as code, lexed if need be; `Err` when it is not
+    /// decided yet.
+    fn next_code(&mut self, k: usize) -> Result<(), ()> {
+        let mut j = k.saturating_add(1);
+        loop {
+            let Some(t) = self.get(j) else { return if self.more { Err(()) } else { Ok(()) } };
+            let found = code(t);
+            if !self.decided(j) {
+                return Err(());
+            }
+            if found {
+                return Ok(());
+            }
+            j = j.saturating_add(1);
+        }
+    }
+
+    /// The tokens a statement's header can read from `k` on are lexed and decided: 16 the server
+    /// reads as code, or up to a `;`, or the end of the text.
+    fn header(&mut self, k: usize) -> Result<(), ()> {
+        let (mut j, mut codes) = (k, 0usize);
+        while codes < 16 {
+            let Some(t) = self.get(j) else { return if self.more { Err(()) } else { Ok(()) } };
+            let (is_code, semicolon) = (code(t), t.kind == TokenKind::Semicolon);
+            if !self.decided(j) {
+                return Err(());
+            }
+            if semicolon {
+                return Ok(());
+            }
+            codes += usize::from(is_code);
+            j = j.saturating_add(1);
+        }
+        Ok(())
+    }
+
+    /// Forgets the tokens before `k`.
+    fn forget(&mut self, k: usize) {
+        let n = k.saturating_sub(self.base).min(self.toks.len());
+        self.toks.drain(..n);
+        self.base = self.base.saturating_add(n);
+    }
+}
+
+/// The end of the line from `from`: the first line feed or carriage return, else the end of the
+/// text, which is only decided when no text follows.
+fn line_end(sql: &str, from: usize, more: bool) -> Option<usize> {
+    match sql.as_bytes().get(from..).and_then(|r| r.iter().position(|&c| c == b'\n' || c == b'\r')) {
+        Some(p) => Some(from.saturating_add(p)),
+        None => (!more).then_some(sql.len()),
+    }
+}
+
+/// `t`, a statement's first significant token, starts a line a client reads as its own command.
+fn client_line(d: Dialect, sql: &str, t: &Token) -> bool {
+    let text = sql.get(t.range.clone()).unwrap_or_default();
+    match d {
+        Dialect::Sqlite => text.starts_with('.'),
+        Dialect::Postgres => text.starts_with('\\'),
+        Dialect::MySql => text.starts_with('\\') || (executable_start(t, sql) && sql.as_bytes().get(t.range.end) == Some(&b'\\')),
+    }
+}
+
+/// The first statement of `sql` at or after `from`, which is outside any token (the text's start
+/// or a statement's end). `seen` gets each significant token of the statement, in order (in a
+/// statement ended by a `DELIMITER` inside a token, the part before it). One linear pass over the
+/// statement; the tokens it keeps are bounded by its header, except in a body (MySQL routines,
+/// SQLite triggers), whose block counting reads its tokens by number.
+pub(crate) fn scan_one(d: Dialect, sql: &str, from: usize, how: &ScanFrom<'_>, seen: &mut dyn FnMut(&Token)) -> Scan {
     let lex = &d.rules().lex;
-    let toks = tokenize_with(d, sql, reading);
     let b = sql.as_bytes();
-    let mut out = Vec::new();
+    let mut s = Stream { d, sql, more: how.more, lexer: Lexer::new(d, sql, how.reading, from), toks: Vec::new(), base: 0 };
     let mut cur: Option<Range<usize>> = None;
     let grow = |cur: &mut Option<Range<usize>>, from: usize, to: usize| match cur {
         Some(r) => r.end = to,
         None => *cur = Some(from..to),
     };
-    // MySQL's `DELIMITER` command: the statement end, when it is not `;`.
-    let mut delimiter: Option<&str> = None;
-    // Bytes before `pos` are done with (a `DELIMITER` line, a delimiter inside a word).
-    let mut pos = 0;
     let mut body = Body::Plain;
+    let mut plain = true;
     // An executable comment is open: a `;` in it ends no statement, as on the server.
     let mut executable = false;
-    for (k, t) in toks.iter().enumerate() {
-        if t.range.end <= pos || !significant(t) {
+    // Bytes before `pos` are done with (a delimiter inside a token).
+    let mut pos = from;
+    let mut k = 0usize;
+    loop {
+        let Some(t) = s.get(k).cloned() else {
+            if how.more {
+                return Scan::More;
+            }
+            return cur.map_or(Scan::Empty, |range| Scan::Statement { range, end: sql.len(), terminated: false });
+        };
+        if !s.decided(k) {
+            return Scan::More;
+        }
+        if !significant(&t) {
+            if plain && cur.is_some() {
+                s.forget(k.saturating_add(1));
+            }
+            k += 1;
             continue;
         }
         if t.kind == TokenKind::ExecutableMark {
-            executable = executable_start(t, sql);
+            executable = executable_start(&t, sql);
         }
         let opaque = matches!(t.kind, TokenKind::String | TokenKind::QuotedIdent);
-        if opaque && t.range.start < pos {
-            continue;
-        }
         let from = t.range.start.max(pos);
-        if lex.separator == Separator::DelimiterCommand && cur.is_none() && is_word(sql, t, "delimiter") {
-            let line_end = b.get(t.range.end..).and_then(|r| r.iter().position(|&c| c == b'\n' || c == b'\r')).map_or(b.len(), |p| t.range.end + p);
-            let line = sql.get(t.range.end..line_end).unwrap_or_default();
-            if let Some(new) = line.split_ascii_whitespace().next() {
-                delimiter = (new != ";").then_some(new);
+        if cur.is_none() {
+            let delimiter = lex.separator == Separator::DelimiterCommand && is_word(sql, &t, "delimiter");
+            if delimiter || (how.client_lines && client_line(d, sql, &t)) {
+                let Some(end) = line_end(sql, t.range.end, how.more) else { return Scan::More };
+                let line = sql.get(t.range.end..end).unwrap_or_default();
+                // A `DELIMITER` naming nothing keeps the one in force: a line of its own.
+                let new = match line.split_ascii_whitespace().next() {
+                    Some(";") if delimiter => Some(None),
+                    Some(w) if delimiter => {
+                        let at = line.find(w).map_or(t.range.end, |p| t.range.end + p);
+                        Some(Some(at..at + w.len()))
+                    }
+                    _ => None,
+                };
+                return Scan::line(t.range.start..end, new);
             }
-            pos = line_end;
-            continue;
         }
-        if let Some(delim) = delimiter {
+        if let Some(delim) = how.delimiter {
             if opaque {
+                seen(&t);
                 grow(&mut cur, from, t.range.end);
+                s.forget(k.saturating_add(1));
+                k += 1;
                 continue;
             }
             let (mut p, mut piece) = (from, from);
             while p < t.range.end {
+                // A delimiter cut by the end of the text may still be completed.
+                if how.more && b.len().saturating_sub(p) < delim.len() {
+                    return Scan::More;
+                }
                 if b.get(p..).is_some_and(|rest| rest.starts_with(delim.as_bytes())) {
                     if p > piece {
+                        seen(&Token { kind: t.kind, range: piece..p });
                         grow(&mut cur, piece, p);
                     }
                     if let Some(range) = cur.take() {
-                        out.push(Stmt { range, span_end: ws_end(b, p + delim.len()) });
+                        return Scan::Statement { range, end: p + delim.len(), terminated: true };
                     }
                     p += delim.len();
                     piece = p;
@@ -394,27 +576,72 @@ fn scan_statements(d: Dialect, sql: &str, reading: Reading) -> Vec<Stmt> {
                 }
             }
             if piece < t.range.end {
+                seen(&Token { kind: t.kind, range: piece..t.range.end });
                 grow(&mut cur, piece, t.range.end);
             }
             pos = piece.max(t.range.end);
+            s.forget(k.saturating_add(1));
+            k += 1;
             continue;
         }
         if cur.is_none() {
-            body = lex.bodies.body(sql, &toks, k);
+            if lex.bodies != Bodies::None && s.header(k).is_err() {
+                return Scan::More;
+            }
+            s.forget(k);
+            body = lex.bodies.body(sql, &s.toks, 0);
+            plain = matches!(body, Body::Plain);
         }
         if t.kind == TokenKind::Semicolon && body.depth() == 0 && !executable {
             if let Some(range) = cur.take() {
-                out.push(Stmt { range, span_end: ws_end(b, t.range.end) });
+                return Scan::Statement { range, end: t.range.end, terminated: true };
             }
+            k += 1;
             continue;
         }
-        body.step(sql, &toks, k);
+        if !plain {
+            if matches!(body, Body::Compound(_)) && s.next_code(k).is_err() {
+                return Scan::More;
+            }
+            body.step(sql, &s.toks, k.saturating_sub(s.base));
+        }
+        seen(&t);
         grow(&mut cur, from, t.range.end);
+        if plain {
+            s.forget(k.saturating_add(1));
+        }
+        k += 1;
     }
-    if let Some(range) = cur {
-        out.push(Stmt { range, span_end: sql.len() });
+}
+
+struct Stmt {
+    range: Range<usize>,
+    /// End of the span: through the `;` and the whitespace after it.
+    span_end: usize,
+}
+
+fn scan_statements(d: Dialect, sql: &str, reading: Reading) -> Vec<Stmt> {
+    let b = sql.as_bytes();
+    let mut out = Vec::new();
+    // MySQL's `DELIMITER` command: the statement end, when it is not `;`.
+    let mut delimiter: Option<&str> = None;
+    let mut at = 0;
+    loop {
+        let how = ScanFrom { reading, delimiter, more: false, client_lines: false };
+        match scan_one(d, sql, at, &how, &mut |_| {}) {
+            Scan::Statement { range, end, terminated } => {
+                out.push(Stmt { range, span_end: if terminated { ws_end(b, end) } else { end } });
+                at = end;
+            }
+            Scan::Line { end, delimiter: new, .. } => {
+                if let Some(new) = new {
+                    delimiter = new.and_then(|r| sql.get(r));
+                }
+                at = end;
+            }
+            Scan::Empty | Scan::More => return out,
+        }
     }
-    out
 }
 
 /// Statements split on top-level `;`. Leading whitespace and comments, trailing comments and the

@@ -46,7 +46,7 @@ fn resolve(path: &Path) -> Option<PathBuf> {
     }
 }
 
-/// A file written beside its destination and renamed onto it only when complete (arch §6.6): a
+/// A file written beside its destination and renamed onto it only when complete: a
 /// cancelled or failed export leaves no file, and a file it may replace stays as it was until then.
 ///
 /// - [`PartFile::create`] checks the destination: in an isolated run it must lie in the run's

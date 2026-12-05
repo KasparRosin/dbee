@@ -138,6 +138,38 @@ fn type_file(ui: &mut Ui, path: &std::path::Path) {
     ui.frame();
 }
 
+/// DELIMITER picks a value each time the dialog opens, not only the first: a click on a row of
+/// the open list lands on the list, above the dialog. With the list open, Enter never presses
+/// EXPORT.
+#[test]
+fn delimiter_picks_every_time_the_dialog_opens() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = on_orders(db);
+    ui.execute("test.fakeTransfer", json!({}));
+    for (row, value) in [("semicolon", ";"), ("tab", "\t"), ("comma", ",")] {
+        export_dialog(&mut ui);
+        ui.click("dialog-delimiter");
+        ui.frame();
+        ui.click(&format!("dialog-delimiter-{row}"));
+        ui.frame();
+        assert_eq!(ui.value("dialog-delimiter"), json!(value), "{row} picked");
+        ui.click("dialog-file");
+        ui.frame();
+        ui.key("Escape");
+        ui.frame();
+        assert!(dialog(&mut ui).is_null(), "closed");
+    }
+    export_dialog(&mut ui);
+    ui.click("dialog-delimiter");
+    ui.frame();
+    assert!(ui.tag("dialog-delimiter-tab").is_some(), "the list is open");
+    ui.key("Enter");
+    ui.frame();
+    ui.frame();
+    assert!(transfers(&mut ui).is_empty(), "Enter with the list open started no export");
+    assert_eq!(dialog(&mut ui), json!("export"), "the dialog stays");
+}
+
 #[test]
 fn the_export_dialog_opens_prefilled() {
     let db = dbee_testkit::require_testdb!();
@@ -920,10 +952,70 @@ fn a_failed_database_export_says_so_until_closed() {
     type_file(&mut ui, &path);
     ui.click("dialog-ok");
     ui.until("the notice", |ui| ui.tag("notice").is_some());
-    assert_eq!(ui.value("notice"), json!("The export of dbee failed. No file was written."));
+    assert_eq!(ui.value("notice"), json!("The export of dbee failed: pg_restore: error: the server refused a statement. No file was written."));
+    assert_eq!(ui.value("notice-action"), json!("Details"), "the tool's output a click away");
     ui.frames_while(|_| true, 10.0, |_, _| {});
     assert!(ui.tag("notice").is_some(), "a failure stays until closed");
     assert!(!path.exists());
+}
+
+/// Unarmed, the real `pg_dump` on pg14: the one table ticked is dropped before EXPORT, so
+/// `pg_dump` finds no table to dump and fails. The notice gives its first line, and DETAILS
+/// opens its command and output, which COPY ALL copies.
+#[test]
+fn a_failed_database_export_says_why_and_details_shows_the_tools_output() {
+    let db = dbee_testkit::require_testdb!();
+    let table = Scratch::new(db, "t_gone", |t| format!("CREATE TABLE scratch.{t} (id int)"));
+    let mut ui = Ui::connected(db);
+    database_dialog(&mut ui);
+    assert_eq!(ui.value("dialog-tool")["state"], json!("found"), "the real pg_dump");
+    ui.click("dialog-scope-tables");
+    ui.frame();
+    let row = format!("dialog-tables-scratch.{}", table.0);
+    ui.focus("dialog-tables-all");
+    // The keyboard walks the list down to the table and ticks it.
+    for _ in 0..2_000 {
+        if ui.tag(&row).is_some() && ui.focused(&row) {
+            break;
+        }
+        ui.key("ArrowDown");
+        ui.frame();
+    }
+    ui.key("Space");
+    ui.frame();
+    let count = ui.value("dialog-tables-count");
+    assert!(count.as_str().is_some_and(|c| c.starts_with("1 of ")), "one ticked: {count}");
+    dbee_testkit::psql(pg14_server(db), &format!("DROP TABLE scratch.{}", table.0)).unwrap();
+    let path = ui.home.home.join("gone.dump");
+    type_file(&mut ui, &path);
+    ui.click("dialog-ok");
+    ui.until("the notice", |ui| ui.tag("notice").is_some());
+    let said = ui.value("notice");
+    let said = said.as_str().unwrap_or_default().to_owned();
+    assert!(
+        said.starts_with("The export of dbee failed: pg_dump: error: ")
+            && said.contains("no matching tables")
+            && said.ends_with(" No file was written."),
+        "{said}"
+    );
+    assert!(!path.exists(), "no file");
+    assert_eq!(ui.value("notice-action"), json!("Details"));
+    ui.click("notice-action");
+    ui.frame();
+    ui.frame();
+    assert_eq!(dialog(&mut ui), json!("output"));
+    assert_eq!(ui.value("dialog-text"), json!(said), "the notice's line");
+    let command = ui.value("dialog-command");
+    assert!(command.as_str().is_some_and(|c| c.contains("pg_dump") && c.contains("--table=")), "{command}");
+    assert!(ui.value("dialog-output").as_u64().is_some_and(|n| n > 0), "the output's lines");
+    assert!(ui.texts().iter().any(|(_, g)| g.text().contains("no matching tables")), "the error line in view");
+    ui.click("dialog-copy-all");
+    ui.frame();
+    let copied = ui.copied().unwrap_or_default();
+    assert!(copied.contains("pg_dump") && copied.contains("no matching tables"), "{copied}");
+    ui.key("Escape");
+    ui.frame();
+    assert!(dialog(&mut ui).is_null(), "Escape closes it");
 }
 
 /// The footer's hover names the database and the tool it runs.

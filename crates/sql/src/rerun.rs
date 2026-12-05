@@ -1,4 +1,4 @@
-//! Which statements dbee may run a second time (arch §3.6 Q3): a query result's export runs its
+//! Which statements dbee may run a second time: a query result's export runs its
 //! statement again in full only when the statement reads, and the Postgres driver streams only a
 //! statement whose main word reads. One reading of a statement for both.
 //!
@@ -16,7 +16,8 @@
 //! is code, as the server runs it).
 
 use crate::Dialect;
-use crate::lexer::{Token, TokenKind, code, statements, tokenize};
+use crate::lexer::{Token, TokenKind, code, statements, tokenize, word as code_word};
+use crate::refusal::unquoted;
 
 /// Whether a statement may run again, and if not, why (the dialog's `why` codes).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -94,10 +95,7 @@ pub fn main_word(d: Dialect, text: &str) -> Option<String> {
 pub fn verdict(d: Dialect, text: &str) -> Verdict {
     let tokens: Vec<Token> = tokenize(d, text).into_iter().filter(code).collect();
     // Words only: a quoted name or a string is never one of them.
-    let word = |i: usize| -> Option<&str> {
-        let t = tokens.get(i)?;
-        matches!(t.kind, TokenKind::Keyword | TokenKind::Ident).then(|| text.get(t.range.clone()).unwrap_or_default())
-    };
+    let word = |i: usize| tokens.get(i).and_then(|t| code_word(text, t));
     let mysql = d == Dialect::MySql;
     let Some(main) = main_word(d, text) else { return Verdict::ChangesData };
     let reads = is(&main, READS) || (mysql && is(&main, MYSQL_READS));
@@ -152,10 +150,7 @@ pub fn user_variables(d: Dialect, text: &str) -> Vec<String> {
         let raw = text.get(name.range.clone()).unwrap_or_default();
         let name = match name.kind {
             TokenKind::Ident | TokenKind::Keyword => raw.to_owned(),
-            TokenKind::QuotedIdent | TokenKind::String if raw.len() >= 2 => {
-                let quote = raw.chars().next().unwrap_or('`');
-                raw.get(1..raw.len() - 1).unwrap_or_default().replace(&format!("{quote}{quote}"), &quote.to_string())
-            }
+            TokenKind::QuotedIdent | TokenKind::String => unquoted(raw, '\\').unwrap_or_default(),
             _ => continue,
         };
         // User variable names do not differ by case.
@@ -166,7 +161,7 @@ pub fn user_variables(d: Dialect, text: &str) -> Vec<String> {
     out
 }
 
-/// The statement that starts the read-only transaction a re-run runs in (arch §2.1): Postgres's
+/// The statement that starts the read-only transaction a re-run runs in: Postgres's
 /// `BEGIN READ ONLY`, MySQL's `START TRANSACTION READ ONLY`, SQLite's `PRAGMA query_only = ON`
 /// (which a read-only SQLite connection has already, and refuses to reset).
 pub fn begin_read_only(d: Dialect) -> &'static str {
@@ -189,7 +184,7 @@ pub fn tables_named(d: Dialect, text: &str) -> Vec<String> {
         let raw = text.get(t.range.clone())?;
         match t.kind {
             TokenKind::Ident => Some(raw.to_owned()),
-            TokenKind::QuotedIdent if raw.len() >= 2 => raw.get(1..raw.len() - 1).map(str::to_owned),
+            TokenKind::QuotedIdent => unquoted(raw, '\\'),
             _ => None,
         }
     };

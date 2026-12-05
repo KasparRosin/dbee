@@ -10,7 +10,9 @@ use std::time::Duration;
 use dbee_driver::{CONNECT_TIMEOUT, DbError, ServerInfo, Target};
 use rusqlite::config::DbConfig;
 use rusqlite::ffi::ErrorCode;
+use rusqlite::functions::FunctionFlags;
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+use rusqlite::types::ValueRef;
 use rusqlite::{InterruptHandle, OpenFlags};
 use tokio::runtime::Handle;
 
@@ -100,6 +102,7 @@ fn open(given: &Path, read_only: bool, create: bool, allowed: Option<&[PathBuf]>
         _ => DbError::Connect(format!("{shown}: {e}")),
     };
     harden(&conn).map_err(setup)?;
+    real_text(&conn).map_err(setup)?;
     conn.execute_batch("PRAGMA foreign_keys = ON").map_err(setup)?;
     conn.busy_timeout(BUSY_TIMEOUT).map_err(setup)?;
     conn.query_row("SELECT count(*) FROM main.sqlite_schema", [], |_| Ok(())).map_err(setup)?;
@@ -144,10 +147,36 @@ fn open_flags(read_only: bool, create: bool, isolated: bool) -> OpenFlags {
 
 /// SQLite's own settings for a file from a source dbee does not know, which any file a file
 /// manager hands it can be: SQL may not write the file's structure by hand (`DEFENSIVE`), and each
-/// page's cells are checked as it is read. `trusted_schema` stays on, SQLite's default: dbee
-/// registers no SQL function and no virtual-table module, so turning it off would keep nothing
-/// from a file's views and triggers but FTS's and the pragma functions, which they need. Turn it
-/// off the day dbee registers a function or a module that has effects.
+/// page's cells are checked as it is read. `trusted_schema` stays on, SQLite's default: the one
+/// SQL function dbee registers ([`real_text`]) has no effects and no virtual-table module is
+/// registered, so turning it off would keep nothing from a file's views and triggers but FTS's
+/// and the pragma functions, which they need. Turn it off the day dbee registers a function or a
+/// module that has effects.
+/// The SQL function [`REAL_TEXT`]`(x)`: a REAL as the shortest text that reads back as the same
+/// double, `-0.0` and subnormals included, ±Inf as `1e999` and `-1e999`; any other value is NULL.
+/// SQLite's own `printf('%!.17g', x)` is exact but for the sign of zero, which no core SQL
+/// function shows. Deterministic and without effects.
+fn real_text(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
+    let flags = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC | FunctionFlags::SQLITE_INNOCUOUS;
+    conn.create_scalar_function(REAL_TEXT, 1, flags, |ctx| {
+        Ok(match ctx.get_raw(0) {
+            ValueRef::Real(x) => Some(real_literal(x)),
+            _ => None,
+        })
+    })
+}
+
+/// The name of the function [`real_text`] registers on every connection.
+pub const REAL_TEXT: &str = "dbee_real_text";
+
+/// `x` as SQL that reads back as the same double.
+fn real_literal(x: f64) -> String {
+    if x.is_infinite() {
+        return if x > 0.0 { "1e999".into() } else { "-1e999".into() };
+    }
+    format!("{x:?}")
+}
+
 fn harden(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
     conn.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)?;
     conn.execute_batch("PRAGMA cell_size_check = ON")

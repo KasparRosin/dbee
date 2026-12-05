@@ -234,7 +234,7 @@ const PARAM_HINTS: &[(&str, &[(&str, Hint)])] = &[
 ];
 
 /// Transfer commands: paths absolute or not, none that exists; formats and encodings, odd ones too.
-/// `test.fakeTransfer`'s shapes, with the `fakes` feature (M4.2); short waits, so a run ends.
+/// `test.fakeTransfer`'s shapes, with the `fakes` feature; short waits, so a run ends.
 #[cfg(feature = "fakes")]
 const FAKE_HINTS: &[(&str, &[(&str, Hint)])] = &[(
     "test.fakeTransfer",

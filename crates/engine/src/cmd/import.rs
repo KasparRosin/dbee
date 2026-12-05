@@ -1,13 +1,12 @@
-//! Import of one CSV, JSON or JSON Lines file into an existing or a new table (arch §3.2, §3.5,
-//! §3.7): `table.import`, `schema.importNewTable`, `import.preview`, and `import.cancel`, which
+//! Import of one CSV, JSON or JSON Lines file into an existing or a new table:
+//! `table.import`, `schema.importNewTable`, `import.preview`, and `import.cancel`, which
 //! also stops a preview and a `database.import`.
 //!
 //! Import is a page: `dialog: true` on `table.import` and `schema.importNewTable` opens or
 //! focuses an **import tab** ([`ImportTab`]) and returns `{tab}`, and each `import.preview` on it
-//! replaces the tab's draft ([`ImportDraft`]). The `Tab::Import` variant comes with M4.39 (it
-//! needs the window's matches at the same time), so until then `dialog: true` answers
-//! [`super::COMES_LATER`] like every other run. The skeleton (M4.1) parses the params' shapes;
-//! the mapping's rules (`badMapping`) come with M4.16.
+//! replaces the tab's draft ([`ImportDraft`]). These commands do not open a
+//! `Tab::Import` yet: `dialog: true` answers [`super::COMES_LATER`] like every other run. The params' shapes are parsed; the
+//! mapping's rules (`badMapping`) are not checked yet.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -65,7 +64,7 @@ pub(crate) const SPECS: &[CommandSpec] = &[
     },
 ];
 
-// ---- the import tab's types (the `Tab::Import` variant joins them in M4.39) ----------------------
+// ---- the import tab's types (`Tab::Import` holds them) -------------------------------------------
 
 /// What an import tab imports into.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -74,7 +73,7 @@ pub enum ImportInto {
     NewTable { schema: String },
 }
 
-/// An import tab (arch §3.2): the page that previews, matches and runs one import.
+/// An import tab: the page that previews, matches and runs one import.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ImportTab {
     pub id: TabId,
@@ -88,7 +87,7 @@ pub struct ImportTab {
     pub seq: u64,
 }
 
-/// What a preview found (contract §2 as arch §3.2 changes it). `Deserialize` reads a draft a
+/// What a preview found. `Deserialize` reads a draft a
 /// test gives (the `fakes` feature's canned previews), every field left out being its default.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
@@ -240,7 +239,7 @@ pub enum EncodingFound {
     },
 }
 
-/// The local scan of the file (arch §3.6 Q13): up to 64 MiB or 5 s.
+/// The local scan of the file: up to 64 MiB or 5 s.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 pub struct Scan {
@@ -263,10 +262,10 @@ pub struct CellProblem {
 
 // ---- params -------------------------------------------------------------------------------------
 
-/// Most rows a preview converts (arch §3.6 Q13).
+/// Most rows a preview converts.
 pub const PREVIEW_MAX_ROWS: usize = 100;
 
-/// The import's encodings (arch §3.2 `encoding`).
+/// The encodings an import reads (its `encoding` param).
 pub const ENCODINGS: &[&str] = &["utf-8", "utf-16", "windows-1252", "windows-1257"];
 
 /// `enabled` of the imports: on a connection that may write, with no other transfer on it.

@@ -1,12 +1,11 @@
-//! The `fakes` feature (M4.2, contract §4): timed fake jobs for every M4 command, so the screens
+//! The `fakes` feature: timed fake jobs for every M4 command, so the screens
 //! are built and tested before the real commands exist.
 //!
 //! **Off until armed.** Built with the feature, a session is as without it until the first
-//! `test.fakeTransfer`. From then on, each M4 command whose real `run` answers "comes later in M4"
-//! runs a fake instead: the real command still checks its params first (and opens its dialog on
-//! `dialog: true`), so a refusal is the real one. As each real command lands it stops answering
-//! "comes later", and its fake ends with it: the same UI test then runs against the real command.
-//! `connection.openDatabase` has no fake (it opens a real connection; M4.78).
+//! `test.fakeTransfer`. From then on, each M4 command with a fake runs it instead of its own work,
+//! also a command that works for real (`table.export`): the real command still checks its params
+//! first (and opens its dialog on `dialog: true`), so a refusal is the real one.
+//! `connection.openDatabase` has no fake (it opens a real connection).
 //!
 //! **Settings.** `test.fakeTransfer` sets what every later fake does, until the next call replaces
 //! them all (`{}` is the defaults). Every shape a fake gives is built from the engine's own types
@@ -1315,7 +1314,7 @@ fn preview(s: &mut Session, params: &Json, st: Settings) -> Result<Outcome, Engi
     Ok(quick(s, "import.preview", result, None))
 }
 
-/// Contract §4.2's canned preview, and its variants ([`PREVIEWS`]).
+/// The canned preview, and its variants ([`PREVIEWS`]).
 fn canned_draft(name: &str, s: &Session) -> ImportDraft {
     let file = ["id", "product", "price", "valid_from", "note"];
     let examples = ["1", "Coffee", "3,50", "01.03.2026", "house blend"];

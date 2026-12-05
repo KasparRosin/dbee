@@ -1,4 +1,4 @@
-//! CSV (spec §3.1 "Values", flows §2.2).
+//! CSV.
 
 use super::Sink;
 use crate::cell::{Cell, Column};

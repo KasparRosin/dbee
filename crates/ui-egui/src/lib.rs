@@ -18,6 +18,7 @@ pub mod export_dialog;
 pub mod filter_bar;
 pub mod grid;
 pub mod menu;
+pub mod output_dialog;
 pub mod paging;
 pub mod picker;
 pub mod query_tab;

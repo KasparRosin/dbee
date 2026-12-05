@@ -665,7 +665,7 @@ fn a_query_run_left_unapplied_leaves_the_database_not_known() {
     assert_eq!(c.transaction, Some(unknown));
 }
 
-/// M4.39: an import tab opens (one per target: opening it again brings it forward), is listed
+/// An import tab opens (one per target: opening it again brings it forward), is listed
 /// with its kind and title, keeps its place across a reconnect with its preview's job dropped,
 /// and closes as any tab does, by itself or with its connection.
 #[test]
@@ -857,7 +857,7 @@ fn session_is_send() {
     send::<Session>();
 }
 
-// ---- M4 skeleton (M4.1) ------------------------------------------------------------------------
+// ---- M4 skeleton ------------------------------------------------------------------------
 
 /// A session with one open connection on a stand-in server (no network): a catalog with schema
 /// `shop` and its table `orders`, writable or read-only.
@@ -937,7 +937,7 @@ fn m4_commands_are_registered_with_menus() {
         let info = listed.iter().find(|c| c.id == *id).unwrap_or_else(|| panic!("`{id}` is not registered"));
         assert_eq!((info.label, info.menu), (*label, *menu), "{id}");
         let spec = cmd::find(id).unwrap();
-        assert!(!spec.journal && !spec.undoable, "{id} is neither journaled nor undoable (arch §3.1)");
+        assert!(!spec.journal && !spec.undoable, "{id} is neither journaled nor undoable");
     }
     // No connection: every one of them but the two that need none is off, saying why.
     for c in listed.iter().filter(|c| M4_COMMANDS.iter().any(|(id, _, _)| *id == c.id)) {
@@ -955,7 +955,7 @@ fn m4_commands_refuse_on_read_only() {
     for id in ["table.import", "schema.importNewTable", "import.preview", "database.import", "database.undoInterrupted"] {
         assert_eq!(s.enabled(id), Err(cmd::READ_ONLY.to_owned()), "{id}");
     }
-    // Reading is fine on a read-only connection (spec call 13).
+    // Reading is fine on a read-only connection.
     for id in ["table.export", "schema.exportTables", "database.export", "export.cancel", "import.cancel", "database.findTools"] {
         assert_eq!(s.enabled(id), Ok(()), "{id}");
     }
@@ -979,9 +979,8 @@ fn m4_commands_refuse_on_read_only() {
 fn m4_commands_answer_comes_later() {
     let mut s = m4_session(false);
     query_with_result(&mut s);
-    // `table.export` runs since M4.7 and M4.8, `schema.exportTables` since M4.9, `query.export`
-    // since M4.10 (`crates/engine/tests/export.rs`, `query_export.rs`) and `database.findTools`
-    // since M4.28 (`cmd::database`'s tests).
+    // `table.export`, `schema.exportTables`, `query.export` (`crates/engine/tests/export.rs`,
+    // `query_export.rs`) and `database.findTools` (`cmd::database`'s tests) run.
     let runs = [
         (
             "table.import",
@@ -1143,17 +1142,17 @@ fn inspect_has_the_m4_keys() {
     );
 }
 
-// ---- M4 skeleton delta (M4.70: architecture revision 2 final) -----------------------------------
+// ---- M4 skeleton: `connection.openDatabase` and the final shapes -------------------------------
 
 #[test]
 fn open_database_is_registered_and_needs_a_connection() {
     let s = session();
     let info = s.commands().into_iter().find(|c| c.id == "connection.openDatabase").expect("`connection.openDatabase` is registered");
-    assert!(info.menu.is_empty(), "no menu: the import's OPEN runs it (arch §3.1)");
+    assert!(info.menu.is_empty(), "no menu: the import's OPEN runs it");
     let spec = cmd::find("connection.openDatabase").unwrap();
-    assert!(!spec.journal && !spec.undoable, "neither journaled nor undoable (arch §3.1)");
+    assert!(!spec.journal && !spec.undoable, "neither journaled nor undoable");
     assert_eq!((info.enabled, info.disabled_reason.as_deref()), (false, Some(cmd::NOT_CONNECTED)));
-    // Connected, read-only or not, it is on; its run comes with M4.78, after its params are read.
+    // Connected, read-only or not, it is on; its run is not there yet, after its params are read.
     for read_only in [false, true] {
         let mut s = m4_session(read_only);
         assert_eq!(s.enabled("connection.openDatabase"), Ok(()));
@@ -1166,7 +1165,7 @@ fn open_database_is_registered_and_needs_a_connection() {
 }
 
 /// `connection.close`'s questions, asked through `close_questions` with another sentence, as
-/// `connection.openDatabase` asks them (M4.78), and by `connection.close` as before: the same code,
+/// `connection.openDatabase` asks them, and by `connection.close` as before: the same code,
 /// `data` and words after the sentence, in the same order.
 #[test]
 fn close_questions_are_one_function() {
@@ -1381,7 +1380,7 @@ fn database_error_data_shapes() {
     assert_eq!(dialog(&mut s, "query.export")["differs"], json!([]));
 }
 
-/// Arch §3.2: in an isolated run a tool path (`database.setTool`) lies in the run's folders or in
+/// In an isolated run a tool path (`database.setTool`) lies in the run's folders or in
 /// `DBEE_TOOLS_PATH`'s ([`Session::tool_dirs`]); elsewhere it is a `config` error naming it.
 #[test]
 fn tool_paths_in_an_isolated_run_lie_in_its_folders() {
@@ -1408,8 +1407,7 @@ fn tool_paths_in_an_isolated_run_lie_in_its_folders() {
     std::fs::remove_dir_all(&base).unwrap();
 }
 
-/// A forced close stops the connection's transfer and drops it from `transfers` (M4.1 left it
-/// running and listed).
+/// A forced close stops the connection's transfer and drops it from `transfers`.
 #[test]
 fn forced_close_stops_and_drops_the_transfer() {
     let mut s = m4_session(false);
@@ -1438,9 +1436,10 @@ fn close_with_end_still_asks_transfer_running() {
     }
 }
 
-/// Words as `{code, message}` on the wire (`why`, `whatToDo`, each `differs` item, each warning),
-/// `inspectFile.tool` always present, the cut `statement` of `dumpRefused`, the warnings' codes,
-/// and a running transfer's `step` with `cancellable`.
+/// The shapes of words as `{code, message}` (`why`, `whatToDo`, each
+/// `differs` item, each warning), `inspectFile.tool`, a running transfer's `step`, the results'
+/// `warnings` with the old-damage codes, and a statement the server rejected during a database
+/// import.
 #[test]
 fn words_warnings_and_step_shapes() {
     use crate::cmd::database::{DatabaseError, FileFacts, Refusal, ToolFound, ToolState};

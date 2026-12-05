@@ -1,7 +1,7 @@
-//! Transfers: the exports and imports that run as jobs on a connection of their own (arch §4).
+//! Transfers: the exports and imports that run as jobs on a connection of their own.
 //!
 //! [`State::transfers`](crate::State::transfers) lists the running ones, at most one per
-//! connection (arch §3.6 Q6; a preview may run beside it and is not listed). The finished one's
+//! connection (a preview may run beside it and is not listed). The finished one's
 //! outcome is its job's result, and [`State::last_transfer`](crate::State::last_transfer) keeps
 //! the latest one for an agent that did not wait (`lastTransfer` in `document.inspect`).
 //!
@@ -59,7 +59,7 @@ impl TransferKind {
         matches!(self, TransferKind::Export | TransferKind::DatabaseExport)
     }
 
-    /// Why the other transfer commands of its connection are off while it runs (flows-db §4.3).
+    /// Why the other transfer commands of its connection are off while it runs.
     pub fn running_reason(self) -> &'static str {
         if self.is_export() { EXPORT_RUNNING } else { IMPORT_RUNNING }
     }
@@ -70,7 +70,7 @@ pub const EXPORT_RUNNING: &str = "an export is running";
 /// Why an export or import cannot start while an import runs on the connection.
 pub const IMPORT_RUNNING: &str = "an import is running";
 
-/// Where a transfer was started, so the UI draws its progress there (contract §3.1).
+/// Where a transfer was started, so the UI draws its progress there.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TransferFrom {
     /// A table, query or import tab.
@@ -122,7 +122,7 @@ impl Transfer {
         self.progress.words().1 != Some(Step::Committing)
     }
 
-    /// As `document.inspect` lists it (arch §3.3), with its progress.
+    /// As `document.inspect` lists it, with its progress.
     pub fn summary(&self) -> Json {
         let p = &self.progress;
         let (object, step) = p.words();
@@ -148,7 +148,7 @@ impl Transfer {
     }
 }
 
-/// A stable code with the engine's sentence (arch §3.3, "Words"): how `why`, `whatToDo`, each
+/// A stable code with the engine's sentence: how `why`, `whatToDo`, each
 /// `differs` item and each warning are given. The UI may word `code` itself or show `message` as it
 /// is; object names sit in fields of their own, never only in the sentence.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -164,7 +164,7 @@ impl Words {
     }
 }
 
-/// A warning a finished transfer carries in its result's `warnings` (arch §3.3): a stable code, the
+/// A warning a finished transfer carries in its result's `warnings`: a stable code, the
 /// object it is about when there is one, and a sentence the UI may show as it is.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Warning {
@@ -178,13 +178,13 @@ pub struct Warning {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum WarningCode {
-    /// A table import without UPDATE on the sequence (arch §3.5).
+    /// A table import without UPDATE on the sequence.
     SequenceNotAdvanced,
-    /// A SQLite export's contentless full-text table (arch §5.9).
+    /// A SQLite export's contentless full-text table.
     ContentlessFullText,
-    /// A `SET` the executor dropped for an older server (arch §5.6).
+    /// A `SET` the executor dropped for an older server.
     SettingDropped,
-    /// MySQL: a routine's grants were not kept (arch §5.7.2).
+    /// MySQL: a routine's grants were not kept.
     RoutineGrantsNotKept,
     /// A foreign key already had rows referencing nothing before the replace; it was left so
     /// (Postgres: added again `NOT VALID`).
@@ -221,7 +221,7 @@ impl WarningCode {
     }
 }
 
-/// The errors of the export and import commands (contract §3.5, arch §3.2 `badMapping`) with
+/// The errors of the export and import commands (`badMapping` among them) with
 /// their `data`; [`TransferError::into_error`] makes the `EngineError::Db` a command answers.
 /// `row` is the 1-based data record, `line` the file's line (CSV and JSON Lines).
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -242,7 +242,7 @@ pub enum TransferError {
     /// `noColumns`: no file column matches a table column.
     #[serde(rename_all = "camelCase")]
     NoColumns { file_columns: Vec<String> },
-    /// `badMapping`: a `columns` entry refused (arch §3.2); `why` is `noSuchColumn`, `twice`,
+    /// `badMapping`: a `columns` entry refused; `why` is `noSuchColumn`, `twice`,
     /// `noSuchFileColumn`, `ambiguousFileColumn`, `generated`, `needsValue` or `noColumns`.
     BadMapping { column: String, why: String },
     /// `cancelled`: stopped; nothing written, no file left.
@@ -413,7 +413,7 @@ pub(crate) fn start(
     job
 }
 
-/// A database error in a transfer as its command answers it (contract §3.5): the server's error
+/// A database error in a transfer as its command answers it: the server's error
 /// with its code, detail and hint; a lost connection; a cancel; else the connection's own error
 /// (a side connection that could not log in, its tunnel, …).
 pub(crate) fn db_failed(e: &DbError) -> EngineError {

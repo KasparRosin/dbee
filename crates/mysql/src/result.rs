@@ -319,7 +319,7 @@ const STREAM_ROW_BYTES: usize = dbee_driver::QUERY_LIMITS.max_bytes;
 /// query tab's whole result.
 const STREAM_COLUMN_BYTES: usize = dbee_driver::QUERY_LIMITS.max_bytes;
 
-/// Read the answer to a command as a stream into `out` (arch §2.1): the one result set's columns
+/// Read the answer to a command as a stream into `out`: the one result set's columns
 /// first, then its rows in batches of at most [`BATCH_ROWS`] rows and [`BATCH_BYTES`], as
 /// [`cell_cost`] counts them, a larger row a batch of its own. While `out` is full this waits,
 /// reading nothing more from the socket, so TCP holds the server back: besides the messages in

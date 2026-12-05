@@ -35,7 +35,7 @@ const BROWSE_SQL_MODE: &str = "SET SESSION sql_mode = TRIM(BOTH ',' FROM CONCAT(
 /// The browse connection commits each statement outside an apply, whatever the server's default.
 const BROWSE_AUTOCOMMIT: &str = "SET SESSION autocommit = 1";
 
-/// A transfer's connection commits only when the transfer does (arch §2.2, correctness I7).
+/// A transfer's connection commits only when the transfer does.
 const TRANSFER_AUTOCOMMIT: &str = "SET SESSION autocommit = 0";
 
 /// Has the server report, in each OK packet, the database a statement made current.
