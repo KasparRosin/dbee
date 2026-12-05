@@ -2,9 +2,11 @@
 //! sends them.
 
 use dbee_core::{Column, ResultSet};
+use dbee_driver::transfer::{RowsOut, StreamEnd};
 use dbee_driver::{DbError, Limits, QUERY_LIMITS, TransactionState};
 
 use crate::connect::{MySqlConnection, Session};
+use crate::result::Streamed;
 
 /// Marks the connection closed when dropped before [`Closes::disarm`]: a statement dropped
 /// half-way leaves unread answers on the wire.
@@ -66,6 +68,43 @@ impl MySqlConnection {
         let result = self.run_untyped(sql, Limits { max_rows: 1, ..QUERY_LIMITS }).await?;
         let cell = result.rows.first().and_then(|row| row.first()).and_then(|c| c.as_deref());
         cell.and_then(|text| text.trim().parse::<u64>().ok()).ok_or_else(|| DbError::Other("the query did not return a count".into()))
+    }
+
+    /// Run `sql`, one statement, as one `COM_QUERY`, holding the connection lock, and stream its
+    /// one result set into `out`: its columns, then its rows in batches, waiting while `out` is
+    /// full, so the socket is not read and TCP holds the server back
+    /// ([`crate::result::stream_result`], which says what each cap became). The read-only guard
+    /// runs as for [`MySqlConnection::run`], and a KILL that targeted the statement makes it
+    /// [`DbError::Cancelled`] as there.
+    ///
+    /// What it leaves: an error the server reported, a cancel's interrupt among them, comes after
+    /// the rest of the answer, and so does the refusal of an answer that is not one result set:
+    /// the connection goes on. A reader that went away ([`DbError::Cancelled`]), a row or columns
+    /// over the caps, a broken stream, or a stream dropped half-way leave the rest of the result
+    /// unread on the wire: the connection is then closed ([`DbError::ConnectionLost`] from then
+    /// on), and its socket with its last handle, which ends the statement on the server. Draining
+    /// the result instead could take as long as the export would have.
+    pub async fn stream(&self, sql: &str, out: RowsOut) -> Result<StreamEnd, DbError> {
+        let mut session = self.lock().await?;
+        self.before(&mut session, sql).await?;
+        let n = self.statements.begin().await;
+        let closes = Closes(Some(self));
+        let result = session.stream(sql, &out).await;
+        let killed = self.statements.end(n);
+        closes.disarm();
+        drop(out);
+        let ran = match result {
+            Ok(_) if killed => Err(DbError::Cancelled),
+            Ok(Streamed::Rows(rows)) => Ok(StreamEnd { rows }),
+            Ok(Streamed::Refused(e)) => Err(e),
+            // Before the read-only guard's `after`: it must not send on a session out of step.
+            Err(e) if e == DbError::Cancelled || !session_survives(&e) => {
+                self.mark_closed();
+                return Err(e);
+            }
+            Err(e) => Err(e),
+        };
+        self.after(&mut session, ran).await
     }
 
     /// Whether the session is in a transaction: as the last command's OK or EOF packet said, else

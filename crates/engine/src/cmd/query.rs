@@ -109,22 +109,20 @@
 //! never SQL text.
 
 use std::ops::Range;
-use std::path::PathBuf;
 use std::sync::{Arc, Weak};
 use std::time::Instant;
 
-use dbee_config::ConnectionConfig;
 use dbee_core::ResultSet;
-use dbee_driver::{Connection, DbError, Driver, Limits, Purpose, QUERY_LIMITS, Target, TlsState, TransactionState};
+use dbee_driver::{Connection, DbError, Limits, Purpose, QUERY_LIMITS, TransactionState};
 use dbee_sql::filter::SortDir;
 use dbee_sql::{Dialect, lexer};
-use dbee_ssh::Tunnel;
 use serde_json::json;
 
-use super::connection::{db_error, driver_for};
+use super::connection::db_error;
 use super::{CommandSpec, NO_QUERY_TAB, NOT_CONNECTED, active_query, bad, disabled, ignored, needs_db, p};
 use crate::jobs::{self, Sent, Stop};
 use crate::state::{Connected, CurrentDatabase, QueryError, QueryRun, QueryTab, ResultSort, Selection, StatementOutcome, Transaction};
+use crate::transfers::side::{SideConnect, SideError};
 use crate::turns::InTurn;
 use crate::{Apply, ConnectionId, EndAbout, EngineError, JobId, Json, Need, Outcome, Running, Session, Tab, TabId, Which};
 
@@ -333,15 +331,7 @@ enum Via {
     /// The session's query connection.
     Open(Arc<dyn Connection>),
     /// None yet: the job opens one as the browse connection was opened.
-    Connect {
-        driver: Arc<dyn Driver>,
-        config: Box<ConnectionConfig>,
-        password: Option<String>,
-        tunnel: Option<Arc<Tunnel>>,
-        allowed_dirs: Option<Vec<PathBuf>>,
-        /// What protects the browse connection's link: the query connection may have no less.
-        browse_tls: Option<TlsState>,
-    },
+    Connect(SideConnect),
 }
 
 /// Why a run stopped early: at statement `statement` (0-based), with the byte offset in the tab
@@ -412,37 +402,23 @@ async fn run_statements(via: Via, text: String, ranges: Vec<Range<usize>>, setup
     }
     let (conn, opened) = match via {
         Via::Open(conn) => (conn, false),
-        Via::Connect { driver, config, password, tunnel, allowed_dirs, browse_tls } => {
-            let target = Target {
-                config: &config,
-                password: password.as_deref(),
-                tunnel,
-                purpose: Purpose::Query,
-                create_file: false,
-                allowed_dirs: allowed_dirs.as_deref(),
-            };
-            // A connect that is stopped is dropped: nothing ran on it yet.
-            tokio::select! {
-                connected = driver.connect(target) => match connected {
-                    // The same settings gave the browse connection more: someone on the network
-                    // took TLS away. The connection closes as it is dropped, unused.
-                    Ok(conn) if conn.info().tls < browse_tls => {
-                        log::info!("the query connection has less TLS than the browse connection; nothing was sent");
-                        ran.failure = Some(Failure { statement: 0, error: DbError::Other(QUERY_TLS_LOST.into()), position: None, ms: None });
-                        return ran;
-                    }
-                    Ok(conn) => (conn, true),
-                    Err(error) => {
-                        ran.failure = Some(Failure { statement: 0, error, position: None, ms: None });
-                        return ran;
-                    }
-                },
-                () = stop.stopped() => {
-                    ran.failure = stopped(0);
-                    return ran;
-                }
+        Via::Connect(side) => match side.open(Purpose::Query, &stop).await {
+            Ok(conn) => (conn, true),
+            Err(SideError::Stopped) => {
+                ran.failure = stopped(0);
+                return ran;
             }
-        }
+            // The same settings gave the browse connection more: someone on the network took TLS
+            // away. Nothing was sent.
+            Err(SideError::TlsLost) => {
+                ran.failure = Some(Failure { statement: 0, error: DbError::Other(QUERY_TLS_LOST.into()), position: None, ms: None });
+                return ran;
+            }
+            Err(SideError::Failed(error)) => {
+                ran.failure = Some(Failure { statement: 0, error, position: None, ms: None });
+                return ran;
+            }
+        },
     };
     let moves = setup.dialect.has_use_database();
     if stop.is_set() {
@@ -752,18 +728,11 @@ fn run(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
         }
         return Err(run_error(e, &f));
     }
-    let via = match &c.query {
-        Some(conn) => Via::Open(Arc::clone(conn)),
-        None => Via::Connect {
-            driver: driver_for(&s.drivers, c.config.kind)?,
-            config: Box::new(c.config.clone()),
-            password: c.credentials.password.clone(),
-            tunnel: c.tunnel.clone(),
-            allowed_dirs: s.allowed_dirs.clone(),
-            browse_tls: c.info.tls,
-        },
-    };
     let generation = Arc::downgrade(&c.browse);
+    let via = match c.query.clone() {
+        Some(conn) => Via::Open(conn),
+        None => Via::Connect(SideConnect::of(s, id)?),
+    };
     let stop = Arc::new(Stop::default());
     let job_stop = Arc::clone(&stop);
     let job = s.spawn_stoppable_job(RUN, Arc::clone(&stop), async move {
@@ -1239,13 +1208,14 @@ fn sort_result(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
 mod tests {
     use std::time::Duration;
 
-    use dbee_config::{SshAuth, SshConfig};
+    use dbee_config::{ConnectionConfig, SshAuth, SshConfig};
     use dbee_sql::Dialect;
     use dbee_ssh::{AgentSource, SshEnv};
 
     use super::*;
     use crate::SessionOptions;
     use crate::cmd::LOST;
+    use crate::cmd::connection::driver_for;
 
     #[test]
     fn server_positions_become_byte_offsets() {
@@ -1456,14 +1426,7 @@ mod tests {
                 ..ConnectionConfig::default()
             };
             let driver = driver_for(&dbee_drivers::all(), config.kind).unwrap();
-            let via = || Via::Connect {
-                driver: Arc::clone(&driver),
-                config: Box::new(config.clone()),
-                password: Some(db.password.clone()),
-                tunnel: None,
-                allowed_dirs: None,
-                browse_tls: None,
-            };
+            let via = || Via::Connect(SideConnect::new(Arc::clone(&driver), config.clone(), Some(db.password.clone())));
             let text = "select repeat('x', 60) as a; select repeat('y', 600) as b; select 'z' as c".to_owned();
             let ranges = lexer::statements(dialect, &text);
             let kept = |ran: &Ran| ran.outcomes.iter().map(|o| (o.result.rows.len(), o.result.rows_seen, o.result.complete)).collect::<Vec<_>>();

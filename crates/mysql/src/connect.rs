@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use dbee_config::{ALLOW_PUBLIC_KEY, ConnectionConfig, SslMode};
 use dbee_core::ResultSet;
+use dbee_driver::transfer::RowsOut;
 use dbee_driver::{
     CONNECT_TIMEOUT, DbError, Limits, MAX_MESSAGE, MAX_VERSION, Purpose, QUERY_LIMITS, ServerInfo, Target, connect_first, kept_text, tls, within,
 };
@@ -21,18 +22,21 @@ use crate::auth::{self, Login, ServerKey};
 use crate::cancel::{Canceller, KillRoute, Statements};
 use crate::errors;
 use crate::flavor::{Flavor, shown_version, version_num, version_warning};
-use crate::result::{self, ModeReport, Said};
+use crate::result::{self, ModeReport, Said, Streamed};
 use crate::wire::{MAX_PAYLOAD, Packets, Stream};
 
 /// The largest payload dbee reads before the login is done.
 const LOGIN_MAX_PAYLOAD: usize = 64 * 1024;
 
-/// The browse connection's mode: strict values, and backslashes as plain characters in strings.
+/// The browse and transfer connections' mode: strict values, and backslashes as plain characters in strings.
 /// Works when the server's mode is empty.
 const BROWSE_SQL_MODE: &str = "SET SESSION sql_mode = TRIM(BOTH ',' FROM CONCAT(@@SESSION.sql_mode, ',STRICT_ALL_TABLES,NO_BACKSLASH_ESCAPES'))";
 
 /// The browse connection commits each statement outside an apply, whatever the server's default.
 const BROWSE_AUTOCOMMIT: &str = "SET SESSION autocommit = 1";
+
+/// A transfer's connection commits only when the transfer does (arch §2.2, correctness I7).
+const TRANSFER_AUTOCOMMIT: &str = "SET SESSION autocommit = 0";
 
 /// Has the server report, in each OK packet, the database a statement made current.
 const TRACK_SCHEMA: &str = "SET SESSION session_track_schema = ON";
@@ -186,6 +190,26 @@ impl Session {
 
     /// Run `sql` as one `COM_QUERY` and read the answer, within `limits`.
     pub(crate) async fn query(&mut self, sql: &str, limits: Limits) -> Result<ResultSet, DbError> {
+        self.send_query(sql).await?;
+        let mut said = Said::default();
+        let answer =
+            result::read_result(&mut self.packets, self.caps, self.flavor, self.extended_metadata, self.tracks_schema, limits, &mut said).await;
+        self.heard(&said, answer.is_ok());
+        answer
+    }
+
+    /// Run `sql` as one `COM_QUERY` and stream its one result set into `out`
+    /// ([`result::stream_result`]); the rows sent.
+    pub(crate) async fn stream(&mut self, sql: &str, out: &RowsOut) -> Result<Streamed, DbError> {
+        self.send_query(sql).await?;
+        let mut said = Said::default();
+        let answer = result::stream_result(&mut self.packets, self.caps, self.flavor, self.extended_metadata, out, &mut said).await;
+        self.heard(&said, answer.is_ok());
+        answer
+    }
+
+    /// Send `sql` as a new `COM_QUERY`.
+    async fn send_query(&mut self, sql: &str) -> Result<(), DbError> {
         if names_session_track(sql) {
             self.tracks_schema = false;
         }
@@ -193,16 +217,17 @@ impl Session {
         let mut command = Vec::with_capacity(sql.len().saturating_add(1));
         command.push(Command::COM_QUERY as u8);
         command.extend_from_slice(sql.as_bytes());
-        self.packets.write(&command).await?;
-        let mut said = Said::default();
-        let answer =
-            result::read_result(&mut self.packets, self.caps, self.flavor, self.extended_metadata, self.tracks_schema, limits, &mut said).await;
+        self.packets.write(&command).await
+    }
+
+    /// Keep what an answer's OK packets `said` of the session; `ok`: the answer did not end in an
+    /// error, whose packet says nothing of the transaction.
+    fn heard(&mut self, said: &Said, ok: bool) {
         self.mode = said.mode;
         if let Some(off) = said.no_backslash_escapes {
             self.backslash_escapes = !off;
         }
-        self.in_transaction = if answer.is_ok() { said.in_transaction } else { None };
-        answer
+        self.in_transaction = if ok { said.in_transaction } else { None };
     }
 
     /// Whether a transaction is open, as the server says in its answer to `COM_PING`, an OK packet
@@ -411,9 +436,16 @@ fn setup_row<const N: usize>(r: ResultSet, what: &str) -> Result<[Option<String>
 /// The session setup; returns what the server says about itself, and the connection id.
 async fn setup(session: &mut Session, read_only: bool, purpose: Purpose) -> Result<(ServerInfo, u64), DbError> {
     session.query("SET NAMES utf8mb4", QUERY_LIMITS).await?;
-    if purpose == Purpose::Browse {
+    // The browse and transfer connections are strict, with the literals `Dialect::value` writes;
+    // a query connection keeps the server's mode and autocommit, as the user's statements expect.
+    let autocommit = match purpose {
+        Purpose::Browse => Some(BROWSE_AUTOCOMMIT),
+        Purpose::Transfer => Some(TRANSFER_AUTOCOMMIT),
+        Purpose::Query => None,
+    };
+    if let Some(autocommit) = autocommit {
         session.query(BROWSE_SQL_MODE, QUERY_LIMITS).await?;
-        session.query(BROWSE_AUTOCOMMIT, QUERY_LIMITS).await?;
+        session.query(autocommit, QUERY_LIMITS).await?;
     }
     if read_only {
         session.query("SET SESSION TRANSACTION READ ONLY", QUERY_LIMITS).await?;

@@ -20,6 +20,7 @@ use super::{
     CommandSpec, always, bad, comes_later, connected, connection_param, dialog_param, needed_connection, needed_path, needs_db, p, transfer_path,
     writable,
 };
+use crate::transfers::Words;
 use crate::{ConnectionId, EngineError, Json, Outcome, Session, UiRequest, Which};
 
 pub(crate) const SPECS: &[CommandSpec] = &[
@@ -126,17 +127,17 @@ pub struct ToolState {
 }
 
 /// A refusal known before a run (arch §3.2): `ToolState.refusal`, and `toolRefused`'s `data`.
-/// What can land here: a `psql` without `\restrict`, Postgres `verify-full` without a CA file
-/// when no found set has libpq 16 or newer, a sandboxed build.
+/// What can land here (revision 3): Postgres `verify-full` without a CA file when no found set has
+/// libpq 16 or newer (export), a sandboxed build (export, and a Postgres archive's import).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Refusal {
-    /// A stable id for the case, for agents and tests (`psqlWithoutRestrict`).
+    /// A stable id for the case, for agents and tests (`verifyFullWithoutCa`, `sandboxed`).
     pub code: String,
     /// The first line, as the dialog shows it.
-    pub why: String,
+    pub why: Words,
     /// The second line: what the user can do about it.
-    pub what_to_do: String,
+    pub what_to_do: Words,
 }
 
 /// The tool a connection needs: `{tool: "pg_dump", atLeast: "18"}`.
@@ -164,8 +165,8 @@ pub struct ToolFound {
     pub version: String,
     pub path: String,
     pub fits: bool,
-    /// Why it does not fit (`older than 18`).
-    pub why: Option<String>,
+    /// Why it does not fit (`tooOld`: "older than 18").
+    pub why: Option<Words>,
 }
 
 /// Arch §5.1's install hint, as the dialog shows it.
@@ -215,6 +216,9 @@ pub enum DatabaseError {
     ToolRefused(Refusal),
     /// `toolFailed`: a tool ended non-zero.
     ToolFailed(ToolFailed),
+    /// `server`: the server rejected a statement of the file during a database import (dbee's
+    /// executor, arch §5.5); nothing is committed.
+    Server(StatementRejected),
     /// `dumpMismatch`: a file that cannot work on this connection (arch §5.8).
     #[serde(rename_all = "camelCase")]
     DumpMismatch {
@@ -222,21 +226,22 @@ pub enum DatabaseError {
         /// The connection's database type id (`postgres`, `mysql`, …).
         connection_kind: String,
     },
-    /// `dumpRefused`: the feeder or the replace plan refused something before any change (arch
-    /// §5.5, §5.7.5).
+    /// `dumpRefused`: the executor's allowlist or the replace plan refused something; nothing is
+    /// committed (arch §5.5, §5.7.5).
     #[serde(rename_all = "camelCase")]
     DumpRefused {
-        why: String,
+        why: Words,
         /// The object it is about, when one is.
         #[serde(skip_serializing_if = "Option::is_none")]
         object: Option<String>,
-        /// The kind of statement refused (`ALTER SYSTEM`).
+        /// The statement refused, its first [`STATEMENT_MAX`] characters.
         #[serde(skip_serializing_if = "Option::is_none")]
         statement: Option<String>,
-        /// The file's line it starts on (1-based).
+        /// The file's line it starts on (1-based); absent where there is none (a file that is not
+        /// UTF-8).
         #[serde(skip_serializing_if = "Option::is_none")]
         line: Option<u64>,
-        what_to_do: String,
+        what_to_do: Words,
     },
     /// `dumpIncomplete`: a known tool's file without its trailer, or a cut final statement.
     #[serde(rename_all = "camelCase")]
@@ -244,7 +249,7 @@ pub enum DatabaseError {
     /// `replaceRefused`: objects outside the file that depend on what it replaces and cannot be
     /// carried (arch §5.7.5), every one named.
     #[serde(rename_all = "camelCase")]
-    ReplaceRefused { objects: Vec<Dependent>, what_to_do: String },
+    ReplaceRefused { objects: Vec<Dependent>, what_to_do: Words },
     /// `foreignKeyFails`: the new data leaves rows of a carried foreign key referencing nothing.
     ForeignKeyFails(ForeignKeyFails),
     /// `replaceRunning`: another session's swap holds this target.
@@ -258,6 +263,7 @@ impl DatabaseError {
             DatabaseError::ToolMissing(_) => "toolMissing",
             DatabaseError::ToolRefused(_) => "toolRefused",
             DatabaseError::ToolFailed(_) => "toolFailed",
+            DatabaseError::Server(_) => "server",
             DatabaseError::DumpMismatch { .. } => "dumpMismatch",
             DatabaseError::DumpRefused { .. } => "dumpRefused",
             DatabaseError::DumpIncomplete { .. } => "dumpIncomplete",
@@ -267,20 +273,65 @@ impl DatabaseError {
         }
     }
 
-    /// The error a command answers, `message` being its plain first line. A `toolFailed`'s
-    /// `object` is cut to [`OBJECT_MAX`] characters here, as it comes from the tool's output.
+    /// The error a command answers, `message` being its plain first line. What comes from a tool's
+    /// output or the file is cut here: an `object` to [`OBJECT_MAX`] characters, a `statement` to
+    /// [`STATEMENT_MAX`].
     pub fn into_error(mut self, message: impl Into<String>) -> EngineError {
-        if let DatabaseError::ToolFailed(ToolFailed { object: Some(object), .. }) = &mut self
-            && let Some((cut, _)) = object.char_indices().nth(OBJECT_MAX)
-        {
-            object.truncate(cut);
+        match &mut self {
+            DatabaseError::ToolFailed(ToolFailed { object, .. }) => cut(object.as_mut(), OBJECT_MAX),
+            DatabaseError::Server(r) => {
+                cut(r.object.as_mut(), OBJECT_MAX);
+                cut(Some(&mut r.statement), STATEMENT_MAX);
+            }
+            DatabaseError::DumpRefused { object, statement, .. } => {
+                cut(object.as_mut(), OBJECT_MAX);
+                cut(statement.as_mut(), STATEMENT_MAX);
+            }
+            _ => {}
         }
         EngineError::Db { code: self.code(), message: message.into(), data: serde_json::to_value(&self).unwrap_or_default() }
     }
 }
 
-/// The most characters of `toolFailed`'s `object`.
+/// Cuts `text` to its first `max` characters.
+fn cut(text: Option<&mut String>, max: usize) {
+    if let Some(text) = text
+        && let Some((at, _)) = text.char_indices().nth(max)
+    {
+        text.truncate(at);
+    }
+}
+
+/// The most characters of an error's `object`.
 pub const OBJECT_MAX: usize = 256;
+/// The most characters of an error's `statement`: its first words.
+pub const STATEMENT_MAX: usize = 120;
+
+/// `server`'s `data` for a statement the server rejected during a database import (arch §5.5;
+/// the designer's seam 1 and 2): where it is in the file, and the server's own words. `known` and
+/// `object` are classified from the server's error code, with `toolFailed`'s vocabulary.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StatementRejected {
+    /// The file's line the statement starts on (1-based).
+    pub line: u64,
+    /// The statement's first [`STATEMENT_MAX`] characters.
+    pub statement: String,
+    /// The server's error code (Postgres SQLSTATE `42704`, MySQL's number `1146`).
+    pub server_code: String,
+    /// The server's message.
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub known: Option<Known>,
+    /// What `known` is about: the role, the table waited for, the unknown setting. Never a cell
+    /// value.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub object: Option<String>,
+}
 
 /// `toolFailed`'s `data`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
@@ -400,8 +451,11 @@ pub struct FileFacts {
     pub objects: Option<ObjectCounts>,
     /// Whether it can go into this connection; when not, `why` and `whatToDo` say so (arch §3.2).
     pub fits: bool,
-    pub why: Option<String>,
-    pub what_to_do: Option<String>,
+    pub why: Option<Words>,
+    pub what_to_do: Option<Words>,
+    /// The tool an import of it needs, as `database.findTools` gives it: only a Postgres archive
+    /// needs one (`pg_restore`); `null` for every other file (revision 3).
+    pub tool: Option<ToolState>,
     /// The file comes from a newer server than this one: tried, not refused (arch §5.8).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub older_target: Option<Versions>,

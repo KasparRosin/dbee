@@ -13,6 +13,7 @@ use dbee_sql::Dialect;
 use dbee_ssh::Tunnel;
 pub use futures_util::future::BoxFuture;
 
+use crate::transfer::{RowsOut, StreamEnd};
 use crate::{ApplyError, ApplyGate, DbError};
 
 /// What every driver call returns: a future that fails with a [`DbError`].
@@ -175,6 +176,10 @@ pub enum Purpose {
     Browse,
     /// A query tab's statements.
     Query,
+    /// An export's, an import's or a dump file's statements (arch §2.2). MySQL and MariaDB: the
+    /// browse connection's strict `sql_mode` with `NO_BACKSLASH_ESCAPES`, `autocommit = 0`, and no
+    /// schema tracking. Postgres and SQLite set it up as [`Purpose::Query`].
+    Transfer,
 }
 
 /// Where and how to connect. `password` is the database password (never stored in `config`);
@@ -249,6 +254,17 @@ pub trait Connection: Send + Sync + 'static {
     }
     /// All or nothing; each statement must change exactly one row. Stops before COMMIT if `gate` is cancelled.
     fn apply<'a>(&'a self, statements: &'a [String], gate: &'a ApplyGate) -> BoxFuture<'a, Result<u64, ApplyError>>;
+    /// Runs `sql`, exactly one statement, and sends its columns into `out`, then its rows in
+    /// batches of at most [`BATCH_ROWS`](crate::transfer::BATCH_ROWS) rows and
+    /// [`BATCH_BYTES`](crate::transfer::BATCH_BYTES) (a larger row is a batch of its own), holding
+    /// no more than the batch it fills and one row while `out` is full: a reader that is behind
+    /// holds the driver, and through it the server, back (arch §2.1). Runs in the session's transaction when
+    /// one is open; stopped through [`Connection::canceller`]. A reader that goes away ends it in
+    /// [`DbError::Cancelled`]; each driver says what that leaves of the connection. Drivers that do
+    /// not stream yet refuse.
+    fn stream<'a>(&'a self, _sql: &'a str, _out: RowsOut) -> DbFuture<'a, StreamEnd> {
+        Box::pin(async { Err(DbError::Other("this connection cannot stream rows yet".into())) })
+    }
     /// Whether the session is in a transaction, as the server reported it at the end of the last
     /// operation: Postgres in each ReadyForQuery, MySQL and MariaDB in each OK and EOF packet (an
     /// error's packet has no report, so the driver asks with a ping), SQLite in its autocommit flag.
