@@ -82,11 +82,12 @@ const NOTICE_SECS: f64 = 4.0;
 const NOTICE_ACTION_SECS: f64 = 8.0;
 /// Most toasts on screen at once; another notice waits until one goes.
 const MAX_TOASTS: usize = 3;
-/// The tags of the toasts on screen, of their closes and of their actions, the oldest first.
-const TOAST_TAGS: [[&str; 3]; MAX_TOASTS] = [
-    ["notice", "notice-close", "notice-action"],
-    ["notice-2", "notice-close-2", "notice-action-2"],
-    ["notice-3", "notice-close-3", "notice-action-3"],
+/// The tags of the toasts on screen, of their closes, their actions, their warning lines and
+/// their DETAILS, the oldest first.
+const TOAST_TAGS: [[&str; 5]; MAX_TOASTS] = [
+    ["notice", "notice-close", "notice-action", "notice-warnings", "notice-details"],
+    ["notice-2", "notice-close-2", "notice-action-2", "notice-warnings-2", "notice-details-2"],
+    ["notice-3", "notice-close-3", "notice-action-3", "notice-warnings-3", "notice-details-3"],
 ];
 
 /// Most control requests handled in one frame; the rest wait for the next.
@@ -331,9 +332,34 @@ pub(crate) struct Notice {
     pub text: Words,
     pub kind: Kind,
     pub action: Option<NoticeAction>,
+    pub warnings: Vec<NoticeWarning>,
+    pub details: Option<NoticeAction>,
     pub stays: bool,
     pub until: Option<f64>,
     pub held: Option<f64>,
+}
+
+/// A warning's line: `message` with the first `object` in it (bare or in backticks) marked as a
+/// name; the engine's other backticks are dropped from around it.
+fn warning_words(object: Option<&str>, message: &str) -> Words {
+    let found = object.filter(|o| !o.is_empty()).and_then(|o| {
+        let ticked = format!("`{o}`");
+        message.find(&ticked).map(|at| (at, ticked.len())).or_else(|| message.find(o).map(|at| (at, o.len()))).map(|(at, len)| (at, len, o))
+    });
+    match found {
+        Some((at, len, o)) => {
+            let (before, after) = (message.get(..at).unwrap_or_default(), message.get(at + len..).unwrap_or_default());
+            Words::from(before).name(o).plain(after)
+        }
+        None => Words::from(message),
+    }
+}
+
+/// A warning on a notice: its code (what `notice-warnings` reports) and its line.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct NoticeWarning {
+    pub code: String,
+    pub words: Words,
 }
 
 /// A notice's action: its label (drawn in capitals) and the command a click runs, as the user's,
@@ -348,7 +374,22 @@ pub(crate) struct NoticeAction {
 impl Notice {
     /// A notice of `kind` saying `text`, with no action, for [`NOTICE_SECS`].
     pub(crate) fn new(kind: Kind, text: impl Into<Words>) -> Notice {
-        Notice { text: text.into(), kind, action: None, stays: false, until: None, held: None }
+        Notice { text: text.into(), kind, action: None, warnings: Vec::new(), details: None, stays: false, until: None, held: None }
+    }
+
+    /// With one more warning (a result's `{code, object?, message}`): `message` as a line under
+    /// the text, `object` in it marked as a name.
+    #[cfg_attr(not(test), expect(dead_code, reason = "the transfer screens post these (ui-work S6, S10, S13)"))]
+    pub(crate) fn warning(mut self, code: impl Into<String>, object: Option<&str>, message: &str) -> Notice {
+        self.warnings.push(NoticeWarning { code: code.into(), words: warning_words(object, message) });
+        self
+    }
+
+    /// What DETAILS after `and N more` warnings runs: `command` with `params`.
+    #[cfg_attr(not(test), expect(dead_code, reason = "the transfer screens post these (ui-work S6, S10, S13)"))]
+    pub(crate) fn details(mut self, command: &'static str, params: Json) -> Notice {
+        self.details = Some(NoticeAction { label: "Details".into(), command, params });
+        self
     }
 
     /// With an action: `label`, which runs `command` with `params`. It then shows for
@@ -366,9 +407,10 @@ impl Notice {
         self
     }
 
-    /// How long it shows once it shows, in seconds; `None` until it is closed.
+    /// How long it shows once it shows, in seconds; `None` until it is closed (a warning is
+    /// something to read).
     fn secs(&self) -> Option<f64> {
-        match (self.stays, &self.action) {
+        match (self.stays || !self.warnings.is_empty(), &self.action) {
             (true, _) => None,
             (false, Some(_)) => Some(NOTICE_ACTION_SECS),
             (false, None) => Some(NOTICE_SECS),
@@ -999,12 +1041,16 @@ impl DbeeApp {
             (Screen::Connections, _) => theme::size::SLIM_BAR_H,
         };
         let mut soonest = f64::INFINITY;
-        let mut toasts = Vec::with_capacity(MAX_TOASTS);
         for notice in self.view.notices.iter_mut().take(MAX_TOASTS) {
             if let Some(secs) = notice.secs() {
                 soonest = soonest.min(*notice.until.get_or_insert(now + secs));
             }
-            let toast = Toast::new(notice.kind, notice.text.clone());
+        }
+        let lines: Vec<Vec<Words>> =
+            self.view.notices.iter().take(MAX_TOASTS).map(|n| n.warnings.iter().map(|w| w.words.clone()).collect()).collect();
+        let mut toasts = Vec::with_capacity(MAX_TOASTS);
+        for (notice, lines) in self.view.notices.iter().zip(&lines) {
+            let toast = Toast::new(notice.kind, notice.text.clone()).warnings(lines, notice.details.as_ref().map(|d| d.label.as_str()));
             toasts.push(match &notice.action {
                 Some(a) => toast.action(&a.label),
                 None => toast,
@@ -1015,12 +1061,19 @@ impl DbeeApp {
         }
         let shown = toast::show(&ctx, &toasts, lift);
         drop(toasts);
-        for (i, ([tag, close_tag, action_tag], notice)) in TOAST_TAGS.iter().zip(self.view.notices.iter_mut()).enumerate() {
+        for (i, ([tag, close_tag, action_tag, warnings_tag, details_tag], notice)) in TOAST_TAGS.iter().zip(self.view.notices.iter_mut()).enumerate()
+        {
             let (Some(r), Some(close)) = (shown.toasts.get(i), shown.closes.get(i)) else { break };
             self.tags.tag_value(tag, r, notice.text.to_string());
             self.tags.tag(close_tag, close);
             if let (Some(Some(action)), Some(a)) = (shown.actions.get(i), &notice.action) {
                 self.tags.tag_value(action_tag, action, a.label.clone());
+            }
+            if let Some(Some(warned)) = shown.warnings.get(i) {
+                self.tags.tag_value(warnings_tag, warned, notice.warnings.iter().map(|w| w.code.clone()).collect::<Vec<_>>());
+            }
+            if let (Some(Some(details)), Some(d)) = (shown.details.get(i), &notice.details) {
+                self.tags.tag_value(details_tag, details, d.label.clone());
             }
             notice.held = match (r.contains_pointer(), notice.until) {
                 (true, Some(until)) => Some(notice.held.unwrap_or(until - now)),
@@ -1030,6 +1083,13 @@ impl DbeeApp {
         match shown.act {
             Some((i, Act::Close)) => {
                 self.view.notices.remove(i);
+                ctx.request_repaint();
+                return;
+            }
+            Some((i, Act::Details)) => {
+                if let Some(NoticeAction { command, params, .. }) = self.view.notices.get(i).and_then(|n| n.details.clone()) {
+                    self.run_from_ui(command, params);
+                }
                 ctx.request_repaint();
                 return;
             }
@@ -1402,6 +1462,65 @@ mod tests {
         until_shown(&mut h);
         assert_eq!(toasts_shown(&h), ["Exported 3 rows"]);
         assert!(h.state().tags.rect("notice-action-2").is_none());
+    }
+
+    /// A success with `n` warnings, the first naming a sequence, and DETAILS flipping the value
+    /// panel's wrap (a command whose running twice would show).
+    fn with_warnings(n: usize) -> Notice {
+        let mut notice = Notice::new(Kind::Success, "Imported 1,204 rows into prices").details("ui.toggleValueWrap", json!({}));
+        for i in 0..n {
+            notice = match i {
+                0 => notice.warning("sequenceNotAdvanced", Some("prices_id_seq"), "`prices_id_seq` wasn't moved past the new ids."),
+                _ => notice.warning(format!("code{i}"), None, &format!("Warning {i}.")),
+            };
+        }
+        notice
+    }
+
+    #[test]
+    fn a_warning_marks_its_object_as_a_name() {
+        let notice = with_warnings(2);
+        let lines: Vec<_> = notice.warnings.iter().map(|w| (w.code.as_str(), w.words.clone())).collect();
+        assert_eq!(
+            lines,
+            [
+                ("sequenceNotAdvanced", Words::default().name("prices_id_seq").plain(" wasn't moved past the new ids.")),
+                ("code1", Words::from("Warning 1.")),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_success_with_warnings_stays_until_closed_and_tags_its_codes() {
+        let (mut h, tx, _home) = window();
+        h.state_mut().post(with_warnings(2));
+        until_shown(&mut h);
+        assert_eq!(h.state().view.notices.front().map(|n| n.until), Some(None), "no clock");
+        assert_eq!(h.state().tags.value("notice-warnings"), Some(&json!(["sequenceNotAdvanced", "code1"])), "the codes");
+        assert!(h.state().tags.rect("notice-details").is_none(), "two need no DETAILS");
+        let now = h.ctx.input(|i| i.time);
+        h.input_mut().time = Some(now + 3600.0);
+        frame(&mut h);
+        assert_eq!(toasts_shown(&h), ["Imported 1,204 rows into prices"], "still there an hour on");
+        click(&mut h, &tx, "notice-close");
+        assert!(h.state().view.notices.is_empty(), "gone once closed");
+    }
+
+    #[test]
+    fn details_after_more_warnings_runs_its_command_and_the_notice_stays() {
+        let (mut h, tx, _home) = window();
+        h.state_mut().notice(Kind::Success, "Copied 2 rows");
+        h.state_mut().post(with_warnings(5));
+        until_shown(&mut h);
+        assert!(h.state().tags.value("notice-warnings").is_none(), "the first has none");
+        let codes = h.state().tags.value("notice-warnings-2").cloned();
+        assert_eq!(codes, Some(json!(["sequenceNotAdvanced", "code1", "code2", "code3", "code4"])), "every code, the unshown too");
+        assert_eq!(h.state().tags.value("notice-details-2"), Some(&json!("Details")));
+        let wrap = h.state().view.value_wrap;
+        click(&mut h, &tx, "notice-details-2");
+        frame(&mut h);
+        assert_eq!(h.state().view.value_wrap, !wrap, "its command ran, once");
+        assert_eq!(toasts_shown(&h), ["Copied 2 rows", "Imported 1,204 rows into prices"], "DETAILS leaves it up");
     }
 
     /// The text each toast's tag says, the oldest first (`notice`, `notice-2`, `notice-3`).

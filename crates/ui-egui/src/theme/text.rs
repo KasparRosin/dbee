@@ -151,6 +151,17 @@ impl Words {
         job
     }
 
+    /// The parts in `color` as a line under a toast's words: the words in `small`, the names in
+    /// `data`.
+    pub fn small_job(&self, color: Color32) -> LayoutJob {
+        let mut job = LayoutJob::default();
+        for (s, name) in &self.parts {
+            let format = if *name { TextFormat { valign: Align::Center, ..Text::Data.format(color) } } else { Text::Small.format(color) };
+            job.append(s, 0.0, format);
+        }
+        job
+    }
+
     /// The parts in `color` as a bar says them: the words in `label` capitals, the names in
     /// `data` as written, on one baseline.
     pub fn caps_job(&self, color: Color32) -> LayoutJob {

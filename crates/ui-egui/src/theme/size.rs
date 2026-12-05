@@ -116,6 +116,10 @@ pub const TOAST_ACTION_H: f32 = 28.0;
 pub const TOAST_ACTION_PAD_X: f32 = 12.0;
 /// A toast's close: the square round its glyph that a click reaches.
 pub const TOAST_CLOSE: f32 = 28.0;
+/// A toast's warning lines: at most this many, then `and N more`; the first this far under the
+/// words.
+pub const TOAST_WARNINGS: usize = 3;
+pub const TOAST_WARNING_GAP: f32 = 4.0;
 /// Where toasts stand: this far from the window's right edge and above what they sit on (the
 /// status bar), and this far apart.
 pub const TOAST_MARGIN: f32 = 12.0;

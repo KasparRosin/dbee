@@ -202,7 +202,7 @@ pub fn show(ui: &mut Ui) {
 
 /// The scenes `examples/components.rs --scene <name>` draws over the whole window, to look at a
 /// piece as the window shows it at a given size.
-pub const SCENES: &[&str] = &["notice", "notices", "footers", "check-lists", "dialog-tall", "dialog-tall-bottom", "dialog-wide"];
+pub const SCENES: &[&str] = &["notice", "notices", "notice-warnings", "footers", "check-lists", "dialog-tall", "dialog-tall-bottom", "dialog-wide"];
 
 /// Draws scene `name` ([`SCENES`]) over all of `ui`: the window's ground, the status bar along its
 /// bottom, and the piece.
@@ -231,6 +231,19 @@ pub fn scene(ui: &mut Ui, name: &str) {
             let toasts = [Toast::success(exported()).action("Open folder"), Toast::error(failed).action("Details"), Toast::success("Copied 2 rows")];
             toast::show(ui.ctx(), &toasts, SLIM_BAR_H);
         }
+        "notice-warnings" => {
+            let (two, five) = warnings();
+            let replaced = Words::from("Imported ")
+                .name("shop-2026-12-04-1432.dump")
+                .plain(" into ")
+                .name("shop")
+                .plain(": 48 tables and 3 views replaced, 3 foreign keys and the grants kept.");
+            let toasts = [
+                Toast::success(exported()).action("Open folder").warnings(&two, Some("Details")),
+                Toast::success(replaced).warnings(&five, Some("Details")),
+            ];
+            toast::show(ui.ctx(), &toasts, SLIM_BAR_H);
+        }
         "check-lists" => {
             let room = Rect::from_min_max(window.min + Vec2::splat(SPACE_16), pos2(window.right() - SPACE_16, bottom));
             ui.scope_builder(UiBuilder::new().max_rect(room).layout(Layout::left_to_right(Align::Min).with_main_wrap(true)), |ui| {
@@ -246,6 +259,22 @@ pub fn scene(ui: &mut Ui, name: &str) {
         }
         _ => {}
     }
+}
+
+/// A result's warnings: two (an export's), and five (a replace's, past the three shown).
+fn warnings() -> (Vec<Words>, Vec<Words>) {
+    let two = vec![
+        Words::default().name("docs_fts").plain(" keeps no rows, so only its definition is in the file."),
+        Words::default().name("orders_id_seq").plain(" wasn't moved past the new ids."),
+    ];
+    let five = vec![
+        Words::default().name("transaction_timeout").plain(" was left out: PostgreSQL 14 doesn't know it."),
+        Words::from("The foreign key ").name("invoices_order_id_fkey").plain(" already had dangling rows; re-added NOT VALID."),
+        Words::from("The view ").name("reports.daily").plain(" already failed before the import."),
+        Words::from("The view ").name("reports.weekly").plain(" already failed before the import."),
+        Words::from("Routine grants were not kept."),
+    ];
+    (two, five)
 }
 
 /// An export of several tables: its format, a header checkbox, the tables and the folder; at
