@@ -226,7 +226,11 @@ impl ExportForm {
         let shown = data["shown"].as_u64().unwrap_or(0);
         let complete = data["complete"] != false;
         let rerun = data["rerun"] == true;
-        let why = Why { code: data["why"]["code"].as_str().unwrap_or_default(), message: data["why"]["message"].as_str().unwrap_or_default(), object: data["why"]["object"].as_str() };
+        let why = Why {
+            code: data["why"]["code"].as_str().unwrap_or_default(),
+            message: data["why"]["message"].as_str().unwrap_or_default(),
+            object: data["why"]["object"].as_str(),
+        };
         let differs = if complete || !rerun {
             Vec::new()
         } else {
