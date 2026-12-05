@@ -275,7 +275,10 @@ fn password_absent_from_cmdline_environ_and_log() {
     assert!(!log.contains(&password), "{log}");
 }
 
-/// The loopback forward a tool used through SSH is closed once the job ended.
+/// The loopback forward a tool used through SSH is closed by the job's end, not by itself: the
+/// tool fails on its first connection (a missing database; TLS required after the browse
+/// connection's TLS, so libpq connects once), which leaves one of the forward's two accepts
+/// unused, and right after the job its port refuses.
 #[test]
 fn forward_port_closed_after_the_job() {
     require_testdb!();
@@ -284,15 +287,16 @@ fn forward_port_closed_after_the_job() {
     let _one = serial();
     let mut s = through_sshd(server);
     let path = out_dir(&s, "out").join("dbee.dump");
-    let held = dbee_testkit::hold(server, "LOCK TABLE shop.orders IN ACCESS EXCLUSIVE MODE").unwrap();
-    let job = started(s.execute("database.export", json!({ "path": path })));
-    let cmdline = proc_text(tool_pid(job), "cmdline");
-    assert!(cmdline.contains("hostaddr='127.0.0.1'") && cmdline.contains("host='pgnew'"), "{cmdline}");
-    let port: u16 = cmdline.split("port='").nth(1).and_then(|r| r.split('\'').next()).unwrap().parse().unwrap();
+    let e = s.run_blocking("database.export", json!({ "path": path, "database": "m4_no_such_db" }), T).unwrap_err();
+    assert_eq!((e.code(), &e.data()["known"]), ("toolFailed", &json!("databaseMissing")), "{e} {}", e.data());
+    let last = s.inspect()["lastTransfer"].clone();
+    let command = last["command"].as_str().unwrap();
+    assert!(command.contains("hostaddr='127.0.0.1'") && command.contains("host='pgnew'"), "{command}");
+    let port: u16 = command.split("port='").nth(1).and_then(|r| r.split('\'').next()).unwrap().parse().unwrap();
     assert_ne!(port, server.port);
-    drop(held);
-    s.wait(job, T).unwrap();
-    until("the forward to close", || std::net::TcpStream::connect(("127.0.0.1", port)).is_err());
+    // Dropping the forward aborts its task; give the runtime a moment to run the abort.
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_err(), "the forward still listens on {port}");
 }
 
 /// A cancel ends the tool and its backend on the server, and leaves no file and no part file.

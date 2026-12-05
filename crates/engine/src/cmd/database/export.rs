@@ -23,11 +23,11 @@ use dbee_dump::export::{Format, PgExport, What, application_name, pg_cancel_sql,
 use dbee_dump::run::{self, Cause, Ended};
 use dbee_dump::secrets::{RunDir, SecretError};
 use dbee_dump::tls::{TlsInput, ToolTls, Via, tls_plan};
-use dbee_dump::tools::{Found, Misfit, Need as ToolNeedOf, Search, ToolEnv, ToolFamily, Version, choose, search};
+use dbee_dump::tools::{ToolFamily, Version, search};
 use dbee_ssh::Tunnel;
 use serde_json::json;
 
-use super::{DatabaseError, Known, Refusal, ToolChosen, ToolFailed, ToolFound, ToolNeed, ToolState};
+use super::{DatabaseError, Known, Refusal, ToolFailed, tools};
 use crate::cmd::connection::db_error;
 use crate::jobs::Stop;
 use crate::transfers::side::{SideError, open_side_connection};
@@ -49,7 +49,8 @@ pub(super) struct Plan {
     pub tunnel: Option<Arc<Tunnel>>,
     pub server: Version,
     pub browse_tls: bool,
-    pub env: ToolEnv,
+    /// The tool search, as `database.findTools` makes it.
+    pub ask: super::tools::Ask,
     pub export: PgExport,
     pub path: PathBuf,
     pub force: bool,
@@ -152,22 +153,29 @@ async fn export(
     progress: &Progress,
     control: impl Future<Output = Result<Arc<dyn Connection>, SideError>> + Send,
 ) -> Result<Json, Failed> {
-    let env = plan.env.clone();
-    let (run, found) = blocking(move || {
+    let ask = plan.ask.clone();
+    let (run, looked) = blocking(move || {
         let run = RunDir::create(&std::env::temp_dir());
         if let Ok(run) = &run {
             run.sweep_others();
         }
-        (run, search(&env, ToolFamily::Postgres))
+        (run, tools::look(&search(&ask.env, ask.family), &ask))
     })
     .await?;
     let run = run.map_err(|e| Failed::from(file_failed(&plan.path, e.to_string())))?;
-    let need = ToolNeedOf::Export { family: ToolFamily::Postgres, server: plan.server };
-    let verdict = choose(&found.found, &need);
-    let Some(tool) = verdict.chosen.and_then(|i| found.found.get(i)).cloned() else {
-        let state = tool_state(&found, &need, &verdict.misfits, None);
-        let message = format!("No pg_dump {} or newer was found; it is needed to export this database.", need.at_least());
-        return Err(DatabaseError::ToolMissing(Box::new(state)).into_error(message).into());
+    let Some(tool) = looked.tool else {
+        let state = looked.state;
+        return Err(match state.refusal.clone() {
+            Some(r) => {
+                let message = r.why.message.clone();
+                DatabaseError::ToolRefused(r).into_error(message)
+            }
+            None => {
+                let message = tools::missing_message(&state.needs);
+                DatabaseError::ToolMissing(Box::new(state)).into_error(message)
+            }
+        }
+        .into());
     };
     let tool_version = tool.reported.as_ref().map(|r| r.version).unwrap_or(plan.server);
     let via = if plan.tunnel.is_some() { Via::Ssh } else { Via::Direct };
@@ -183,14 +191,7 @@ async fn export(
     let libpq = match tls_plan(&input) {
         Ok(ToolTls::Libpq(libpq)) => libpq,
         Ok(ToolTls::Bridge(_)) => return Err(crate::cmd::comes_later().into()),
-        Err(refusal) => {
-            let r = Refusal {
-                code: refusal.code().into(),
-                why: Words::new(refusal.code(), refusal.why()),
-                what_to_do: Words::new("setCaFile", refusal.what_to_do()),
-            };
-            return Err(DatabaseError::ToolRefused(r).into_error(refusal.why()).into());
-        }
+        Err(refusal) => return Err(DatabaseError::ToolRefused(tools::tls_words(refusal)).into_error(refusal.why()).into()),
     };
     if stop.is_set() {
         return Err(cancelled().into());
@@ -224,6 +225,9 @@ async fn export(
     let (path, force, allowed) = (plan.path.clone(), plan.force, plan.allowed_dirs.clone());
     let part = blocking(move || PartFile::create(&path, force, allowed.as_deref())).await?.map_err(|e| part_failed(&plan.path, e))?;
     let r = run_tool(cmd, part, stop, progress, control, &name, &plan.database).await;
+    // Why the SSH server did not carry a connection, if it did not: the tool says only that its
+    // connection closed.
+    let refused = forward.as_ref().and_then(dbee_ssh::Forward::error);
     // The tool has ended: the forward and the password file go now, whatever the outcome.
     drop(forward);
     drop(run);
@@ -236,11 +240,19 @@ async fn export(
     // A file that could not be written ends the tool's output too (EPIPE): the file is the cause.
     let bytes = match copied {
         Err(os) => return Err(file_failed(&plan.path, os).into()),
-        Ok(_) if !ended.success() => return Err(tool_failed(&ended, shown)),
+        Ok(_) if !ended.success() => {
+            return Err(match refused {
+                Some(e) => {
+                    let e = DbError::Other(format!("The SSH server did not carry the connection to {}:{}: {e}", plan.config.host, plan.config.port));
+                    Failed::from(db_error(&e))
+                }
+                None => tool_failed(&ended, shown),
+            });
+        }
         Ok(bytes) => bytes,
     };
     let dest = blocking(move || part.finish()).await?.map_err(|e| part_failed(&plan.path, e))?;
-    let chosen = chosen(&tool, false);
+    let chosen = tools::chosen_of(&tool, "pg_dump");
     Ok(json!({ "path": dest, "tables": tables, "bytes": bytes, "tool": chosen }))
 }
 
@@ -413,51 +425,6 @@ pub(super) fn part_failed(path: &std::path::Path, e: PartError) -> EngineError {
         PartError::NotAllowed(m) => EngineError::Db { code: "config", message: m, data: json!({ "path": path }) },
         PartError::NotAFile(p) => file_failed(&p, "not a file"),
         PartError::Io { path, os } => file_failed(&path, os),
-    }
-}
-
-/// The tool chosen, as `ToolState.chosen` and the result's `tool` give it.
-fn chosen(tool: &Found, picked: bool) -> ToolChosen {
-    ToolChosen {
-        tool: "pg_dump".into(),
-        version: tool.reported.as_ref().map(|r| r.text.clone()).unwrap_or_default(),
-        path: tool.path_of("pg_dump").display().to_string(),
-        picked: picked || tool.picked,
-    }
-}
-
-/// A search's `ToolState` (arch §3.2); the install hint and sandboxed refusal come with M4.28.
-fn tool_state(found: &Search, need: &ToolNeedOf, misfits: &[Option<Misfit>], chosen_at: Option<usize>) -> ToolState {
-    let listed = found
-        .found
-        .iter()
-        .zip(misfits)
-        .map(|(f, m)| ToolFound {
-            tool: f.tool.clone(),
-            version: f.reported.as_ref().map(|r| r.text.clone()).unwrap_or_default(),
-            path: f.path_of(&f.tool).display().to_string(),
-            fits: m.is_none(),
-            why: m.as_ref().map(|m| Words::new(misfit_code(m), m.why())),
-        })
-        .collect();
-    ToolState {
-        family: ToolFamily::Postgres.as_str().into(),
-        needs: ToolNeed { tool: need.tool().into(), at_least: need.at_least() },
-        chosen: chosen_at.and_then(|i| found.found.get(i)).map(|f| chosen(f, false)),
-        found: listed,
-        install: None,
-        sandboxed: found.sandboxed,
-        refusal: None,
-    }
-}
-
-/// The word code of a misfit (plan §8's list).
-fn misfit_code(m: &Misfit) -> &'static str {
-    match m {
-        Misfit::WrongFamily { .. } => "otherFamily",
-        Misfit::NoVersion => "noVersion",
-        Misfit::OlderThan(_) => "tooOld",
-        Misfit::CannotReadArchive(_) => "tooOld",
     }
 }
 
