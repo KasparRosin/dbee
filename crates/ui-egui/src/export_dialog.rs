@@ -145,8 +145,8 @@ pub(crate) struct ExportForm {
     /// The engine said some of the files in FOLDER are there (`overwriteFiles`): the next EXPORT
     /// replaces them.
     replace: bool,
-    /// Frames drawn since it opened, up to 2: the first frames put the keyboard on FORMAT.
-    opening: u8,
+    /// The keyboard was put on FORMAT, once (see [`first_focus`]).
+    focused: bool,
 }
 
 /// What the dialog asked for this frame.
@@ -185,7 +185,7 @@ impl ExportForm {
             sql_table: String::new(),
             file: FileField::default(),
             replace: false,
-            opening: 0,
+            focused: false,
         }
     }
 
@@ -505,8 +505,13 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut ExportForm, pickers: &mut pic
                 let row = file_part(ui, form, short, there, tags);
                 (entered, choose) = (row.entered, row.choose);
                 ui.add_space(DIALOG_BODY_GAP);
+                // What a re-run leaves out is said before FORMAT, whose options would push it
+                // under the body's edge.
+                if !form.differs.is_empty() {
+                    differs_line(ui, &form.differs, tags);
+                    ui.add_space(DIALOG_BODY_GAP);
+                }
                 format_part(ui, form, short, tags);
-                differs_line(ui, &form.differs, tags);
                 tables_part(ui, form, short, tags);
             } else {
                 differs(ui, &form.differs, tags);
@@ -568,13 +573,11 @@ fn format_part(ui: &mut Ui, form: &mut ExportForm, short: bool, tags: &mut Tags)
     let mut format = form.format;
     let seg = Segmented::caps(&mut format, &FORMATS).show(ui);
     tags.tag_value("dialog-format", &seg.row, form.format.id());
-    // The keyboard starts on the chosen format; asked again in the frame after the one that
-    // opened the dialog, whose click may take it away.
-    if form.opening < 2 {
-        form.opening += 1;
-        if let Some(r) = FORMATS.iter().position(|(f, _)| *f == form.format).and_then(|i| seg.segments.get(i)) {
-            r.request_focus();
-        }
+    // The keyboard starts on the chosen format.
+    if first_focus(ui, &mut form.focused)
+        && let Some(r) = FORMATS.iter().position(|(f, _)| *f == form.format).and_then(|i| seg.segments.get(i))
+    {
+        r.request_focus();
     }
     for ((f, _), r) in FORMATS.iter().zip(&seg.segments) {
         tags.tag(&format!("dialog-format-{}", f.id()), r);
@@ -582,6 +585,18 @@ fn format_part(ui: &mut Ui, form: &mut ExportForm, short: bool, tags: &mut Tags)
     form.set_format(format);
     ui.add_space(DIALOG_BODY_GAP);
     options(ui, form, short, tags);
+}
+
+/// Whether a dialog puts the keyboard on its first field now: once, in its first frame with no
+/// pointer button pressed, down or released. A click in the frame a focus is asked for takes the
+/// focus away again (egui drops the focus on a press elsewhere), so a dialog a click opened waits
+/// for the click to end; asked only once, a Tab pressed right after the dialog opened is kept.
+pub(crate) fn first_focus(ui: &Ui, focused: &mut bool) -> bool {
+    if *focused || ui.input(|i| i.pointer.any_down() || i.pointer.any_pressed() || i.pointer.any_released()) {
+        return false;
+    }
+    *focused = true;
+    true
 }
 
 /// FILE (FOLDER) with its label, its row and the grey line under it.
@@ -601,10 +616,9 @@ fn file_part(ui: &mut Ui, form: &mut ExportForm, short: bool, there: bool, tags:
 }
 
 /// The `differs` list folded into one line, for a short window: its heading and first item, `and
-/// 2 more`, cut with `…`; the whole list on hover. After the body's gap; nothing without items.
+/// 2 more`, cut with `…`; the whole list on hover. Nothing without items.
 fn differs_line(ui: &mut Ui, items: &[Differ], tags: &mut Tags) {
     let Some(first) = items.first() else { return };
-    ui.add_space(DIALOG_BODY_GAP);
     let t = theme::tokens(ui.ctx());
     let more = match items.len() {
         1 => String::new(),
