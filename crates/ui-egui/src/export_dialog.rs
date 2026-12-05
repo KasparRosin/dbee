@@ -519,24 +519,21 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut ExportForm, pickers: &mut pic
         .text(text.clone())
         .body(|ui, buttons| {
             ui.spacing_mut().item_spacing.y = 0.0;
-            // In a short window one file's FILE comes first, under the text line: a cut result's
-            // text takes two lines there and would push it under the body's edge.
-            let file_first = short && !form.several();
-            if file_first {
+            // In a short window FILE (FOLDER) comes first, under the text line: a cut result's
+            // text takes two lines there, and several tables' list, and either would push it
+            // under the body's edge.
+            if short {
                 let row = file_part(ui, form, short, there, tags);
                 (entered, choose) = (row.entered, row.choose);
                 ui.add_space(DIALOG_BODY_GAP);
                 format_part(ui, form, short, tags);
                 differs_line(ui, &form.differs, tags);
+                tables_part(ui, form, short, tags);
             } else {
                 differs(ui, &form.differs, tags);
                 format_part(ui, form, short, tags);
                 ui.add_space(DIALOG_BODY_GAP);
-                if let Target::Tables { names, ticked, .. } = &mut form.target {
-                    let items: Vec<ListItem<'_>> = names.iter().map(|n| ListItem { schema: None, name: n }).collect();
-                    let rows = if short { CHECK_LIST_SHORT_ROWS } else { CHECK_LIST_ROWS };
-                    let list = CheckList::new("export-tables", "Tables", &items, ticked).rows(rows).show(ui);
-                    check_list::tag(tags, "dialog-tables", &items, ticked, &list);
+                if tables_part(ui, form, short, tags) {
                     ui.add_space(DIALOG_BODY_GAP);
                 }
                 let row = file_part(ui, form, short, there, tags);
@@ -572,6 +569,19 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut ExportForm, pickers: &mut pic
         _ if enter && live => export(form),
         _ => Act::None,
     }
+}
+
+/// Several tables' TABLES list; `false` (nothing drawn) for one file.
+fn tables_part(ui: &mut Ui, form: &mut ExportForm, short: bool, tags: &mut Tags) -> bool {
+    let Target::Tables { names, ticked, .. } = &mut form.target else { return false };
+    if short {
+        ui.add_space(DIALOG_BODY_GAP);
+    }
+    let items: Vec<ListItem<'_>> = names.iter().map(|n| ListItem { schema: None, name: n }).collect();
+    let rows = if short { CHECK_LIST_SHORT_ROWS } else { CHECK_LIST_ROWS };
+    let list = CheckList::new("export-tables", "Tables", &items, ticked).rows(rows).show(ui);
+    check_list::tag(tags, "dialog-tables", &items, ticked, &list);
+    true
 }
 
 /// FORMAT and the format's options.

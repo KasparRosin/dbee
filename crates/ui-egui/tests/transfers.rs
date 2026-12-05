@@ -569,30 +569,33 @@ fn the_schema_row_spins_and_cancels_its_export() {
     assert!(ui.tag("notice").is_none(), "a cancel says nothing");
 }
 
-/// At 640 × 420 the list shows 3 rows and the dialog's body scrolls under the text line; FOLDER
-/// and the buttons are reachable, and the wheel over the list scrolls the list.
+/// At 640 × 420 FOLDER comes first, in view without scrolling; TABLES shows All and three names
+/// and the dialog's body scrolls under the text line to it.
 #[test]
 fn several_tables_fit_the_small_window() {
     let db = dbee_testkit::require_testdb!();
     let mut ui = Ui::connected_in(db, egui::vec2(640.0, 420.0));
     ui.execute("test.fakeTransfer", json!({}));
     tables_dialog(&mut ui);
-    let all = rect(&mut ui, "dialog-tables-all");
-    let rows: Vec<String> = ui.inspect()["automation"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default()
-        .iter()
-        .filter_map(|w| w["id"].as_str().map(str::to_owned))
-        .filter(|id| id.starts_with("dialog-tables-") && !id.ends_with("-all") && !id.ends_with("-count"))
-        .collect();
-    assert!((1..=2).contains(&rows.len()), "3 rows, All among them, and only the names in view are drawn: {rows:?}");
     let ok = rect(&mut ui, "dialog-ok");
-    assert!(ok.bottom() <= 420.0 && all.height() >= 20.0, "buttons in the window: {ok:?}; All whole: {all:?}");
-    ui.focus("dialog-folder");
-    ui.frame();
     let folder = rect(&mut ui, "dialog-folder");
-    assert!(folder.height() >= 27.0 && folder.bottom() <= ok.top(), "FOLDER scrolled into view whole: {folder:?}");
+    assert!(folder.height() >= 27.0 && folder.bottom() <= ok.top(), "FOLDER in view whole without scrolling: {folder:?}");
+    assert!(ok.bottom() <= 420.0, "buttons in the window: {ok:?}");
+    // The wheel over FOLDER scrolls the body down to TABLES.
+    ui.frame_with(vec![egui::Event::PointerMoved(folder.center())]);
+    ui.frame_with(vec![egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: egui::vec2(0.0, -400.0),
+        phase: egui::TouchPhase::Move,
+        modifiers: egui::Modifiers::NONE,
+    }]);
+    for _ in 0..12 {
+        ui.frame();
+    }
+    let rows: Vec<String> = drawn_tables(&mut ui);
+    let all = rect(&mut ui, "dialog-tables-all");
+    assert!(rows.len() >= 3 && all.height() >= 20.0, "All whole and three names under it once the list is in view: {rows:?}");
+    assert!(all.bottom() <= ok.top(), "TABLES in view above the buttons: {all:?}");
 }
 
 /// Unarmed (no `test.fakeTransfer`): the real `table.export` writes a real table of the test

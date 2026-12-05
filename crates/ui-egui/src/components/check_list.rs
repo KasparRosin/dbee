@@ -456,13 +456,13 @@ mod tests {
     }
 
     #[test]
-    fn the_short_form_is_three_rows() {
+    fn the_short_form_is_all_and_three_names() {
         let h = list(Theme::Light, vec![true; 20], CHECK_LIST_SHORT_ROWS_FOR_TEST);
-        assert_eq!(h.state().list.height(), 78.0, "three rows of 26");
+        assert_eq!(h.state().list.height(), 104.0, "four rows of 26");
         let view = h.state().view;
         assert!(h.state().drawn.iter().all(|(_, r)| r.top() >= view.top() - 0.5), "nothing above the names' view");
         let seen = h.state().drawn.iter().filter(|(_, r)| r.bottom() <= view.bottom() + 0.5 && r.top() >= view.top() - 0.5).count();
-        assert_eq!(seen, 2, "two names show under All, the rest scroll: {:?}", h.state().drawn);
+        assert_eq!(seen, 3, "three names show under All, the rest scroll: {:?}", h.state().drawn);
         // What scrolls is cut at the list's edge: no name shows under it.
         let list = h.state().list;
         for c in &h.output().shapes {
