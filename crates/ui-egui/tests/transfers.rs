@@ -602,7 +602,7 @@ fn closing_while_several_tables_export_says_no_files_are_left() {
     menu(&mut ui, "File", "connection.close");
     assert_eq!(dialog(&mut ui), json!("confirm"));
     let text = ui.value("dialog-text");
-    assert!(text.as_str().is_some_and(|t| t.ends_with(" Stopping it leaves no files.")), "files, for several tables: {text}");
+    assert!(text.as_str().is_some_and(|t| t.ends_with(" Disconnecting stops it, and no files are left.")), "files, for several tables: {text}");
     ui.click("dialog-cancel");
 }
 
@@ -752,52 +752,110 @@ fn closing_the_connection_asks_and_stop_export_stops_it() {
     let (mut ui, path) = exporting(db, 300);
     menu(&mut ui, "File", "connection.close");
     assert_eq!(dialog(&mut ui), json!("confirm"));
-    assert_eq!(ui.value("dialog-text"), json!("An export to orders.csv is still running. Stopping it leaves no file."));
-    assert_eq!(ui.value("dialog-stop"), json!("Stop export"));
-    assert!(ui.texts().iter().any(|(_, g)| g.text() == "Stop the export?"), "its title");
-    ui.click("dialog-stop");
+    assert_eq!(ui.value("dialog-text"), json!("An export to orders.csv is still running. Disconnecting stops it, and no file is left."));
+    assert_eq!(ui.value("dialog-ok"), json!("Disconnect anyway"));
+    assert!(ui.texts().iter().any(|(_, g)| g.text() == "Disconnect anyway?"), "its title");
+    assert!(!transfers(&mut ui).is_empty(), "nothing stopped before the answer");
+    ui.click("dialog-ok");
     ui.until("the connection closed", |ui| ui.document()["screen"] == "connections");
     assert!(transfers(&mut ui).is_empty(), "the export stopped");
     assert!(!path.exists(), "and left no file");
 }
 
-/// STOP runs the close again unforced once the export has stopped, so the close's other questions
-/// are still asked: here the unsaved text of a query tab.
+/// A loss that comes after the question was asked is asked about again with the whole list: the
+/// answer covered the export only, so the close asks about the text typed meanwhile and closes
+/// nothing unasked.
 #[test]
 fn after_stop_the_closes_other_questions_are_still_asked() {
+    let db = dbee_testkit::require_testdb!();
+    let (mut ui, _) = exporting(db, 300);
+    menu(&mut ui, "File", "connection.close");
+    assert_eq!(ui.value("dialog-text"), json!("An export to orders.csv is still running. Disconnecting stops it, and no file is left."));
+    ui.execute("tab.newQuery", json!({ "text": "select 1 -- not saved" }));
+    ui.click("dialog-ok");
+    ui.until("the question again", |ui| {
+        ui.tag("dialog-text").is_some_and(|t| t["value"].as_str().is_some_and(|s| s.ends_with("The text of 1 query tab will be lost.")))
+    });
+    assert_eq!(ui.document()["screen"], "workspace", "not closed before the new loss is answered");
+}
+
+/// An export and unsaved query text: one question names both; CANCEL leaves the export running
+/// and the connection open.
+#[test]
+fn a_disconnect_with_an_export_and_text_cancelled_keeps_the_export() {
     let db = dbee_testkit::require_testdb!();
     let (mut ui, _) = exporting(db, 300);
     ui.execute("tab.newQuery", json!({ "text": "select 1 -- not saved" }));
     ui.frame();
     menu(&mut ui, "File", "connection.close");
-    assert_eq!(ui.value("dialog-stop"), json!("Stop export"));
-    ui.click("dialog-stop");
-    ui.until("the next question", |ui| {
-        ui.tag("dialog-text").is_some_and(|t| t["value"].as_str().is_some_and(|s| s.ends_with("The text of 1 query tab will be lost.")))
-    });
-    assert!(transfers(&mut ui).is_empty(), "the export stopped");
-    assert_eq!(ui.document()["screen"], "workspace", "not closed before the question is answered");
+    assert_eq!(
+        ui.value("dialog-text"),
+        json!("An export to orders.csv is still running. Disconnecting stops it, and no file is left. The text of 1 query tab will be lost.")
+    );
+    assert!(ui.texts().iter().any(|(_, g)| g.text() == "Disconnect anyway?"), "its title");
+    ui.click("dialog-cancel");
+    for _ in 0..3 {
+        ui.frame();
+    }
+    assert!(!transfers(&mut ui).is_empty(), "the export still runs");
+    assert_eq!(ui.document()["screen"], "workspace");
+    ui.execute("export.cancel", json!({}));
 }
 
-/// STOP with a transaction open: once the export has stopped, the close asks about the
-/// transaction; it is not rolled back unasked.
+/// A quit while a query result exports, with the query's text unsaved: one question, and after
+/// QUIT ANYWAY the window closes by itself once the export has stopped.
+#[test]
+fn a_quit_during_a_query_export_with_unsaved_text_asks_once_and_closes() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = ran(db, "select id from shop.orders order by id limit 3");
+    ui.execute("test.fakeTransfer", json!({ "ms": 60000, "stopMs": 300 }));
+    query_dialog(&mut ui);
+    let path = ui.home.home.join("result.csv");
+    type_file(&mut ui, &path);
+    ui.key("Enter");
+    ui.until("the export running", |ui| !transfers(ui).is_empty());
+    close_request(&mut ui);
+    let text = ui.value("dialog-text");
+    assert!(
+        text.as_str()
+            .is_some_and(|t| t.starts_with("An export to result.csv is still running. Quitting stops it")
+                && t.contains("The text of 1 query tab will be lost.")),
+        "one question names both: {text}"
+    );
+    ui.click("dialog-ok");
+    ui.until("the window to close", |ui| {
+        let d = ui.inspect()["dialog"].clone();
+        assert!(d.is_null() || d == "confirm", "no second question: {d}");
+        closed(ui)
+    });
+    assert!(!path.exists());
+}
+
+/// An export and an open transaction: one question, the transaction's, that names the export too;
+/// nothing is stopped before it is answered; ROLLBACK stops the export, then closes.
 #[test]
 fn after_stop_an_open_transaction_is_still_asked_about() {
     let db = dbee_testkit::require_testdb!();
-    let (mut ui, _) = exporting(db, 300);
+    let (mut ui, path) = exporting(db, 300);
     ui.execute("tab.newQuery", json!({ "text": "begin" }));
     ui.execute("query.run", json!({}));
     ui.until("the transaction open", |ui| ui.document()["query"]["running"].is_null());
     ui.execute("query.setText", json!({ "text": "" }));
     menu(&mut ui, "File", "connection.close");
-    assert_eq!(ui.value("dialog-stop"), json!("Stop export"));
-    ui.click("dialog-stop");
-    ui.until("the transaction's question", |ui| ui.inspect()["dialog"] == json!("transactionEnd"));
-    assert_eq!(ui.document()["screen"], "workspace", "not closed before it is answered");
+    assert_eq!(dialog(&mut ui), json!("transactionEnd"), "the transaction is the question");
+    let text = ui.value("dialog-text");
+    assert!(
+        text.as_str().is_some_and(|t| t.contains(" has a transaction that isn't committed yet. An export to orders.csv is still running.")),
+        "one question names both: {text}"
+    );
+    assert!(!transfers(&mut ui).is_empty(), "nothing stopped before the answer");
+    ui.click("dialog-rollback");
+    ui.until("the connection closed", |ui| ui.document()["screen"] == "connections");
+    assert!(transfers(&mut ui).is_empty() && !path.exists(), "the export stopped and left no file");
 }
 
-/// An export that is still stopping after the wait: the disconnect does not happen (forcing it
-/// would drop the transaction and the query text unasked), and a notice says so.
+/// An export that is still stopping after the wait: the disconnect the user answered does not
+/// happen (it is never forced), and a notice says so.
 #[test]
 fn a_disconnect_whose_export_outlives_the_wait_stays_connected_and_says_so() {
     let db = dbee_testkit::require_testdb!();
@@ -807,7 +865,8 @@ fn a_disconnect_whose_export_outlives_the_wait_stays_connected_and_says_so() {
     let name = ui.value("status-connection");
     let name = name.as_str().unwrap_or_default().to_owned();
     menu(&mut ui, "File", "connection.close");
-    ui.click("dialog-stop");
+    assert_eq!(ui.value("dialog-ok"), json!("Disconnect anyway"));
+    ui.click("dialog-ok");
     ui.until("the notice", |ui| ui.tag("notice").is_some());
     let said = ui.value("notice");
     let want = format!("It is still stopping, so dbee stayed connected to {name}: disconnect again once it has stopped.");
