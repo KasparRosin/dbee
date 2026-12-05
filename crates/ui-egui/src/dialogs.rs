@@ -271,7 +271,8 @@ pub(crate) enum Dialog {
     EndTransaction { ask: EndAsk, rerun: Rerun },
     /// Deleting a saved connection (and its secrets).
     DeleteConnection { id: String, name: String },
-    /// The export of one table (`table.export`'s `export`: [`crate::export_dialog`]).
+    /// The export of one table or a query result (`table.export`'s `export`, `query.export`'s
+    /// `queryExport`: [`crate::export_dialog`]).
     Export(Box<crate::export_dialog::ExportForm>),
     /// A dialog a command asked for (`UiRequest::Dialog`) that this window does not draw.
     Requested { name: &'static str },
@@ -296,7 +297,7 @@ impl Dialog {
             Dialog::Confirm { .. } => "confirm",
             Dialog::EndTransaction { .. } => "transactionEnd",
             Dialog::DeleteConnection { .. } => "deleteConnection",
-            Dialog::Export(_) => "export",
+            Dialog::Export(form) => form.name(),
             Dialog::Requested { name } => name,
         }
     }
@@ -547,7 +548,7 @@ pub(crate) fn show(app: &mut DbeeApp, ctx: &egui::Context) {
     }
 }
 
-/// The export dialog ([`crate::export_dialog`]): EXPORT starts `table.export`; an error it answers
+/// The export dialog ([`crate::export_dialog`]): EXPORT starts its export; an error it answers
 /// at once about the file keeps the dialog, with the reason under FILE.
 fn export(app: &mut DbeeApp, ctx: &egui::Context) {
     use crate::export_dialog::Act as Asked;
@@ -559,7 +560,7 @@ fn export(app: &mut DbeeApp, ctx: &egui::Context) {
     match asked {
         Asked::None => {}
         Asked::Cancel => app.view.dialog = None,
-        Asked::Export(params) => match app.start_or_refused("table.export", params) {
+        Asked::Export(command, params) => match app.start_or_refused(command, params) {
             Ok(()) => app.view.dialog = None,
             Err(e) => {
                 let kept = match app.view.dialog.as_mut() {
