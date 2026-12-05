@@ -642,7 +642,8 @@ fn sqlite_sql_export_keeps_each_values_storage_class() {
              (5, NULL, NULL, 'x', NULL);"
         ),
     );
-    let c = dbee_config::ConnectionConfig { name: "file".into(), kind: dbee_config::DbKind::Sqlite, file: Some(source.clone()), ..Default::default() };
+    let c =
+        dbee_config::ConnectionConfig { name: "file".into(), kind: dbee_config::DbKind::Sqlite, file: Some(source.clone()), ..Default::default() };
     let id = save(&mut s, c, None);
     open(&mut s, json!({ "id": id }));
     let out = s.home.home.join("out");

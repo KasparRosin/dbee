@@ -111,7 +111,14 @@ fn stream_text(s: &mut Session, running: &Running, sql: &str, into: &Sending, go
         .map_err(|e| interrupted_or(running, errors::refused(e, s.refused.load(Ordering::Relaxed))))
 }
 
-fn stream_statement(s: &mut Session, running: &Running, sql: &str, range: Range<usize>, into: &Sending, stopped: &dyn Fn() -> bool) -> Result<StreamEnd, DbError> {
+fn stream_statement(
+    s: &mut Session,
+    running: &Running,
+    sql: &str,
+    range: Range<usize>,
+    into: &Sending,
+    stopped: &dyn Fn() -> bool,
+) -> Result<StreamEnd, DbError> {
     let Sending { out, row_cap, values } = into;
     let failed = |e: rusqlite::Error| errors::in_text(e, sql, range.start);
     let text = sql.get(range.clone()).ok_or_else(|| DbError::Other("the statement is not in the text".into()))?;
