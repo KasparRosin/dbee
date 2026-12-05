@@ -7,7 +7,7 @@ use dbee_sql::Dialect;
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, Statement};
 
-use crate::connect::{Running, Session, SqliteConnection};
+use crate::connect::{Running, Session, SqliteConnection, real_literal};
 use crate::errors::{self, PARAMETERS};
 use crate::values::{self, CellText};
 
@@ -283,6 +283,23 @@ pub(crate) fn cell<'v>(v: ValueRef<'v>, reals: &mut Reals<'_>) -> rusqlite::Resu
         ValueRef::Real(x) => Some(CellText::Number(reals.text(x)?)),
         ValueRef::Text(bytes) => Some(CellText::Text(bytes)),
         ValueRef::Blob(bytes) => Some(CellText::Blob(bytes)),
+    })
+}
+
+/// `v` as the SQL literal of its own storage class, whatever its column declares, which reads
+/// back as the same type and value: an integer in decimal, a real to the last bit
+/// ([`real_literal`]), text as `'…'` (or `CAST(X'…' AS TEXT)` when it is not UTF-8 or holds a NUL),
+/// a blob as `X'…'`; NULL as `None`.
+pub(crate) fn literal(v: ValueRef<'_>) -> Option<CellText<'_>> {
+    Some(match v {
+        ValueRef::Null => return None,
+        ValueRef::Integer(i) => CellText::Number(i.to_string()),
+        ValueRef::Real(x) => CellText::Number(real_literal(x)),
+        ValueRef::Text(bytes) => match std::str::from_utf8(bytes) {
+            Ok(text) if !text.contains('\0') => CellText::Quoted(text),
+            _ => CellText::CastText(bytes),
+        },
+        ValueRef::Blob(bytes) => CellText::Blob(bytes),
     })
 }
 

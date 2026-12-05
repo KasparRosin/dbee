@@ -255,7 +255,7 @@ fn written_format(
             if sql_table.trim().is_empty() || sql_table.contains('\0') {
                 return Err(bad("`sqlTable` names the table the INSERTs write into"));
             }
-            Format::Sql { dialect, table: sql_table.to_owned(), columns }
+            Format::Sql { dialect, table: sql_table.to_owned(), columns, literals: false }
         }
         _ => Format::Csv(csv),
     })
@@ -338,7 +338,18 @@ async fn stream_into(
     stop: &Arc<Stop>,
     progress: Arc<Progress>,
 ) -> Result<(PartFile, Written), EngineError> {
-    write_from(part, format, stop, progress, |out| stoppable(conn.canceller(), conn.stream(sql, out), stop)).await
+    // SQLite's values each keep a type of their own, whatever their column declares: in SQL each
+    // is written as the literal of its own type, which the driver gives.
+    let format = match format {
+        Format::Sql { dialect: dialect @ dbee_sql::Dialect::Sqlite, table, columns, .. } => Format::Sql { dialect, table, columns, literals: true },
+        other => other,
+    };
+    let literals = matches!(format, Format::Sql { literals: true, .. });
+    write_from(part, format, stop, progress, |out| {
+        let rows = if literals { conn.stream_literals(sql, out) } else { conn.stream(sql, out) };
+        stoppable(conn.canceller(), rows, stop)
+    })
+    .await
 }
 
 /// What `feed` sends into its [`RowsOut`] written to `part` in `format` on a blocking thread: the

@@ -607,6 +607,59 @@ fn sql_export_round_trips_on_each_engine() {
     }
 }
 
+/// SQLite stores each value with its own type, whatever the column declares: the SQL export
+/// writes each value as a literal of that type, so a fresh file loaded from it holds the same
+/// type and the same value in every cell (reals to the last bit, text with a NUL, a blob in a
+/// TEXT column, text in a BLOB column, an integer in an untyped column). Loaded by `sqlite3`.
+#[test]
+fn sqlite_sql_export_keeps_each_values_storage_class() {
+    let sqlite3 = dbee_testkit::require_tool!(dbee_testkit::on_path("sqlite3"), "sqlite3");
+    let shell = |file: &Path, sql: &str| {
+        use std::io::Write as _;
+        let mut child = std::process::Command::new(&sqlite3)
+            .arg(file)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(sql.as_bytes()).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "{sql}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let ddl = "CREATE TABLE t(id INTEGER PRIMARY KEY, anything, txt TEXT, bin BLOB, num NUMERIC);\n";
+    let mut s = common::session();
+    let source = s.home.home.join("classes.sqlite");
+    shell(
+        &source,
+        &format!(
+            "{ddl}INSERT INTO t VALUES \
+             (1, 42, X'00FF', 'abc', 'not a number'), \
+             (2, 0.30000000000000004, 'it''s', X'', 1e300), \
+             (3, 'text', CAST(X'610062' AS TEXT), 1.5, X'01'), \
+             (4, X'0102', 9007199254740993, -7, 2.5), \
+             (5, NULL, NULL, 'x', NULL);"
+        ),
+    );
+    let c = dbee_config::ConnectionConfig { name: "file".into(), kind: dbee_config::DbKind::Sqlite, file: Some(source.clone()), ..Default::default() };
+    let id = save(&mut s, c, None);
+    open(&mut s, json!({ "id": id }));
+    let out = s.home.home.join("out");
+    std::fs::create_dir_all(&out).unwrap();
+    let path = out.join("t.sql");
+    let done = run(&mut s, "table.export", json!({ "schema": "main", "table": "t", "path": path, "format": "sql", "sqlTable": "t" }));
+    assert_eq!(done["rows"], json!(5));
+    let text = std::fs::read_to_string(&path).unwrap();
+    let back = out.join("back.sqlite");
+    shell(&back, &format!("{ddl}{text}"));
+    let cell = |c: &str| format!("typeof({c}) || ':' || CASE typeof({c}) WHEN 'real' THEN printf('%!.17g', {c}) ELSE hex({c}) END");
+    let probe = format!("SELECT id, {}, {}, {}, {} FROM t ORDER BY id;", cell("anything"), cell("txt"), cell("bin"), cell("num"));
+    let want = shell(&source, &probe);
+    assert!(want.contains("integer:3432") && want.contains("real:0.30000000000000004"), "{want}");
+    assert_eq!(shell(&back, &probe), want, "every cell keeps its type and value: {text}");
+}
+
 // ---- a table tab's filters and sort; several tables -------------------------------------------
 
 /// `cells` as one CSV record by the writer's rules: NULL a bare empty field, the empty string

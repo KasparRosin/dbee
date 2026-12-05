@@ -28,10 +28,13 @@ pub enum Format {
     JsonLines,
     /// `INSERT` statements into `table` in `dialect`'s literals. `columns` are what the catalog
     /// knows of the result's columns, matched by name; a column it lacks is written by its class.
+    /// With `literals`, each cell is already its value's literal, as the driver's
+    /// `Connection::stream_literals` sends it, and is written as it is.
     Sql {
         dialect: Dialect,
         table: String,
         columns: Vec<ColumnInfo>,
+        literals: bool,
     },
 }
 
@@ -68,7 +71,7 @@ impl Writer {
                 Writer::Json(w)
             }
             Format::JsonLines => Writer::JsonLines(JsonLinesWriter::new(columns)),
-            Format::Sql { dialect, table, columns: known } => {
+            Format::Sql { dialect, table, columns: known, literals } => {
                 let infos = columns
                     .iter()
                     .map(|c| {
@@ -81,7 +84,7 @@ impl Writer {
                         })
                     })
                     .collect();
-                Writer::Sql(InsertWriter::new(*dialect, table, infos).map_err(invalid)?)
+                Writer::Sql(InsertWriter::new(*dialect, table, infos).map_err(invalid)?.literal_cells(*literals))
             }
         };
         Ok((writer, renamed))
@@ -328,12 +331,12 @@ mod tests {
         };
         assert_eq!(write(Format::Json), "[\n  {\"id\": 1},\n  {\"id\": null}\n]\n");
         assert_eq!(write(Format::JsonLines), "{\"id\": 1}\n{\"id\": null}\n");
-        let sql = Format::Sql { dialect: Dialect::Sqlite, table: "t".into(), columns: Vec::new() };
+        let sql = Format::Sql { dialect: Dialect::Sqlite, table: "t".into(), columns: Vec::new(), literals: false };
         assert_eq!(write(sql), "INSERT INTO \"t\" (\"id\") VALUES\n  (1),\n  (NULL);\n");
         // A value SQL cannot write is InvalidData, not a file's error.
         let bin = vec![dbee_core::Column { name: "b".into(), class: dbee_core::TypeClass::Binary, ..dbee_core::Column::default() }];
         let mut rx = stream(vec![RowsMsg::Columns(bin), RowsMsg::Batch(vec![vec![Some("zz".into())]])]);
-        let sql = Format::Sql { dialect: Dialect::MySql, table: "t".into(), columns: Vec::new() };
+        let sql = Format::Sql { dialect: Dialect::MySql, table: "t".into(), columns: Vec::new(), literals: false };
         let e = write_rows(&mut rx, &mut Vec::new(), sql, &Progress::default(), &|| false).unwrap_err();
         assert_eq!(e.kind(), std::io::ErrorKind::InvalidData, "{e}");
     }
