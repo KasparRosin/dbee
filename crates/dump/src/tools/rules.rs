@@ -114,7 +114,7 @@ pub struct Verdict {
 /// Applies arch §5.1's rules to `found` (in search order):
 /// - the user's pick, when it fits;
 /// - a Postgres export: the set of the server's own major, else the lowest major above it, never
-///   the newest;
+///   the newest; of that major the newest minor;
 /// - a MySQL or MariaDB export: a tool of the server's family at least its major.minor, the newest;
 /// - a Postgres archive's import: the newest `pg_restore` that reads its format.
 ///
@@ -131,7 +131,9 @@ pub fn choose(found: &[Found], need: &Need) -> Verdict {
     };
     let picked = fitting().find(|(_, picked, _)| *picked);
     let best = match need {
-        Need::Export { family: ToolFamily::Postgres, .. } => fitting().min_by_key(|(_, _, v)| v.major),
+        // The lowest fitting major, and of it the newest minor: a set with fewer fixes never wins
+        // over a newer one beside it.
+        Need::Export { family: ToolFamily::Postgres, .. } => fitting().min_by_key(|(_, _, v)| (v.major, Reverse(*v))),
         Need::Export { .. } | Need::PgImport { .. } => fitting().min_by_key(|(_, _, v)| Reverse(*v)),
     };
     let chosen = picked.or(best);

@@ -119,6 +119,12 @@ pub struct Search {
     pub sandboxed: bool,
 }
 
+/// The first tool `search` found of `family` at exactly `major`: what a test named for one major
+/// runs (plan §1 "Database tools in tests"), never another major that `choose` would take.
+pub fn found_major(search: &Search, family: ToolFamily, major: u32) -> Option<Found> {
+    search.found.iter().find(|f| f.reported.as_ref().is_some_and(|r| r.family == family && r.version.major == major)).cloned()
+}
+
 /// A folder to look in, with the names to look for there.
 struct Source {
     folder: PathBuf,

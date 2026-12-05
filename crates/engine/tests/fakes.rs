@@ -354,12 +354,13 @@ fn fake_failure_answers_each_m4_error_code() {
     assert_eq!(e.code(), "badParams");
 }
 
-/// `database.findTools` and the dialogs as each tool state makes them (arch §3.2), on Postgres.
+/// `database.findTools` and the dialogs as each tool state makes them (arch §3.2), on pg14: armed,
+/// `database.export` runs its fake there too, although its real work has landed (M4.27).
 #[cfg(feature = "fakes")]
 #[test]
 fn fake_tools_found_missing_sandboxed_refused() {
-    dbee_testkit::require_testdb!();
-    let mut s = connected_to(&common::pg14_target());
+    let db = dbee_testkit::require_testdb!();
+    let mut s = connected_to(&dbee_testkit::target(db.server("pg14").unwrap()));
     arm(&mut s, json!({}));
     let found = run(&mut s, "database.findTools", json!({}));
     assert_eq!(keys(&found), ["chosen", "family", "found", "install", "needs", "refusal", "sandboxed"]);
@@ -775,4 +776,23 @@ fn armed_fake_keeps_the_real_refusals() {
         refused(&mut s, id, params, "config", None);
     }
     assert_eq!(s.inspect()["transfers"], json!([]));
+
+    // Postgres, where `database.export`'s real work has landed (M4.27): armed, it runs its fake, but
+    // only after every real refusal.
+    dbee_testkit::require_testdb!();
+    let mut s = connected_to(&common::pg14_target());
+    arm(&mut s, json!({ "ms": 50 }));
+    let home = s.home.home.clone();
+    let there = home.join("there.dump");
+    std::fs::write(&there, "x").unwrap();
+    refused(&mut s, "database.export", json!({ "path": home.join("d.dump"), "what": "everything" }), "badParams", None);
+    refused(&mut s, "database.export", json!({ "path": "relative.dump" }), "badParams", None);
+    refused(&mut s, "database.export", json!({ "path": home, "force": true }), "file", None);
+    let e = s.execute("database.export", json!({ "path": there })).unwrap_err();
+    assert_eq!((e.code(), std::fs::read_to_string(&there).unwrap()), ("needsConfirm", "x".to_owned()), "{e}");
+    assert_eq!(s.inspect()["transfers"], json!([]));
+    // Past the refusals, the fake: the file comes from it, at once and without a tool.
+    let job = started(s.execute("database.export", json!({ "path": home.join("d.dump") })));
+    s.wait(job, T).unwrap();
+    assert!(home.join("d.dump").exists());
 }

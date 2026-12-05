@@ -1,0 +1,217 @@
+//! The tool state of a connection (arch §3.2 `database.findTools`, §5.1): which tool a run would
+//! use and from where, every candidate with why it does not fit, what to install when none does,
+//! the refusal known before a run, and the Flatpak case. `database.findTools` and the export's
+//! job both build it here, from one search, so they never disagree.
+
+use std::cmp::Reverse;
+use std::path::PathBuf;
+
+use dbee_config::settings::load_tool_pick;
+use dbee_config::{DbKind, SslMode};
+use dbee_dump::tls::{TlsInput, TlsRefusal, Via, tls_plan};
+use dbee_dump::tools::{Found, Hint, Misfit, Need, Search, ToolEnv, ToolFamily, Version, choose, install_hint};
+
+use super::{InstallHint, Refusal, Repository, ToolChosen, ToolFound, ToolNeed, ToolState};
+use crate::transfers::Words;
+use crate::{ConnectionId, Session, Which};
+
+/// The first libpq that checks a certificate against the system's roots (`sslrootcert=system`).
+const LIBPQ_SYSTEM_ROOT: u32 = 16;
+
+/// What a search is for, taken from the connection on the command's own turn.
+#[derive(Clone, Debug)]
+pub(crate) struct Ask {
+    pub family: ToolFamily,
+    pub need: Need,
+    pub mode: SslMode,
+    pub ca: Option<PathBuf>,
+    pub browse_tls: bool,
+    pub via: Via,
+    pub env: ToolEnv,
+}
+
+/// The tool family a connection's export needs; `None` for SQLite, which needs none.
+fn family_of(kind: DbKind) -> Option<ToolFamily> {
+    match kind {
+        DbKind::Postgres => Some(ToolFamily::Postgres),
+        DbKind::MySql => Some(ToolFamily::Mysql),
+        DbKind::MariaDb => Some(ToolFamily::Mariadb),
+        DbKind::Sqlite => None,
+    }
+}
+
+/// Where `family`'s tools are looked for: an isolated run only in `DBEE_TOOLS_PATH` and the
+/// user's pick (arch §3.2), any other in the whole search order.
+pub(super) fn tool_env(s: &Session, family: ToolFamily) -> ToolEnv {
+    let picks: Vec<_> = load_tool_pick(s.config_dir.as_deref(), family).map(|p| (family, p)).into_iter().collect();
+    match &s.allowed_dirs {
+        Some(_) => ToolEnv::listed_only(s.tool_dirs.clone(), picks),
+        None => ToolEnv::of_this_machine(s.tool_dirs.clone(), picks),
+    }
+}
+
+/// The export search for connection `id`; `None` for a connection that needs no tool (SQLite)
+/// or is gone.
+pub(super) fn export_ask(s: &Session, id: ConnectionId) -> Option<Ask> {
+    let c = s.state.connection(Which::Id(id))?;
+    let family = family_of(c.config.kind)?;
+    let server = match family {
+        ToolFamily::Postgres => super::export::pg_version(c.info.version_num),
+        // The driver gives MySQL's and MariaDB's numbers alone (`8.0.46`, `13.0.2`).
+        _ => Version::parse(&c.info.version).unwrap_or(Version { major: 0, minor: 0, patch: 0 }),
+    };
+    Some(Ask {
+        family,
+        need: Need::Export { family, server },
+        mode: c.config.ssl_mode,
+        ca: c.config.ca_file.clone(),
+        browse_tls: super::export::has_tls(c.info.tls),
+        via: if c.tunnel.is_some() { Via::Ssh } else { Via::Direct },
+        env: tool_env(s, family),
+    })
+}
+
+/// What a search gave: the tool a run uses (none when nothing fits or a refusal stands), and the
+/// state the dialog draws.
+pub(crate) struct Looked {
+    pub tool: Option<Found>,
+    pub state: ToolState,
+}
+
+/// The tool state from `search` for `ask`, as arch §5.1's rules and §3.2's refusals make it.
+///
+/// One rule beyond `choose`: a Postgres connection in `verify-full` without a CA file needs a
+/// libpq of 16 or newer (`sslrootcert=system`). When the chosen set is older and a fitting set of
+/// 16 or newer was found, the lowest such set is taken instead (its newest minor); only when none
+/// was found does the refusal stand (arch §3.2).
+pub(crate) fn look(search: &Search, ask: &Ask) -> Looked {
+    let needs = ToolNeed { tool: ask.need.tool().into(), at_least: ask.need.at_least() };
+    let base = ToolState { family: ask.family.as_str().into(), needs, ..ToolState::default() };
+    if search.sandboxed {
+        let state = ToolState { sandboxed: true, refusal: Some(sandboxed(ask)), ..base };
+        return Looked { tool: None, state };
+    }
+    let verdict = choose(&search.found, &ask.need);
+    let version = |i: usize| search.found.get(i).and_then(|f| f.reported.as_ref()).map(|r| r.version);
+    let mut chosen = verdict.chosen;
+    let mut refusal = chosen.and_then(version).and_then(|v| tls_refusal(ask, v).err());
+    if refusal == Some(TlsRefusal::VerifyFullWithoutCa) {
+        let newer = (0..search.found.len())
+            .filter(|i| verdict.misfits.get(*i).is_some_and(Option::is_none))
+            .filter_map(|i| Some((i, version(i)?)))
+            .filter(|(_, v)| v.major >= LIBPQ_SYSTEM_ROOT)
+            .min_by_key(|(_, v)| (v.major, Reverse(*v)));
+        if let Some((i, _)) = newer {
+            chosen = Some(i);
+            refusal = None;
+        }
+    }
+    let found = search
+        .found
+        .iter()
+        .zip(&verdict.misfits)
+        .map(|(f, m)| ToolFound {
+            tool: f.tool.clone(),
+            version: f.reported.as_ref().map(|r| r.text.clone()).unwrap_or_default(),
+            path: f.path_of(&f.tool).display().to_string(),
+            fits: m.is_none(),
+            why: m.as_ref().map(|m| Words::new(misfit_code(m), m.why())),
+        })
+        .collect();
+    let tool = chosen.and_then(|i| search.found.get(i)).cloned();
+    let install = match &tool {
+        Some(_) => None,
+        None => {
+            let needed = Version::parse(&ask.need.at_least()).unwrap_or(Version { major: 0, minor: 0, patch: 0 });
+            Some(install(install_hint(ask.env.os, ask.env.os_release.as_ref(), ask.family, needed, other_installed(search, ask))))
+        }
+    };
+    let state = ToolState { chosen: tool.as_ref().map(|t| chosen_of(t, ask.need.tool())), found, install, refusal: refusal.map(tls_words), ..base };
+    let tool = if state.refusal.is_some() { None } else { tool };
+    Looked { tool, state }
+}
+
+/// The TLS decision for a tool of `version`, as the run would take it.
+fn tls_refusal(ask: &Ask, version: Version) -> Result<(), TlsRefusal> {
+    let input = TlsInput {
+        family: ask.family,
+        tool: version,
+        mode: ask.mode,
+        ca: ask.ca.clone(),
+        browse_tls: ask.browse_tls,
+        via: ask.via,
+        allow_public_key: false,
+    };
+    tls_plan(&input).map(|_| ())
+}
+
+/// The other MySQL-family client, installed by the package manager (in `/usr/bin`): a package
+/// of this family would replace it.
+fn other_installed(search: &Search, ask: &Ask) -> bool {
+    let other = match ask.family {
+        ToolFamily::Postgres => return false,
+        ToolFamily::Mysql => ToolFamily::Mariadb,
+        ToolFamily::Mariadb => ToolFamily::Mysql,
+    };
+    let packaged = [ask.env.root.join("usr/bin"), PathBuf::from("/usr/bin")];
+    search.found.iter().any(|f| packaged.contains(&f.folder) && f.reported.as_ref().is_some_and(|r| r.family == other))
+}
+
+/// `toolMissing`'s first line.
+pub(super) fn missing_message(needs: &ToolNeed) -> String {
+    format!("No {} {} or newer was found; it is needed to export this database.", needs.tool, needs.at_least)
+}
+
+/// `toolRefused`'s words for a TLS refusal.
+pub(super) fn tls_words(r: TlsRefusal) -> Refusal {
+    Refusal { code: r.code().into(), why: Words::new(r.code(), r.why()), what_to_do: Words::new("setCaFile", r.what_to_do()) }
+}
+
+/// The Flatpak build's refusal (arch §0.2: the PM's ruling): the sandbox hides the machine's
+/// tools.
+fn sandboxed(ask: &Ask) -> Refusal {
+    let product = match ask.family {
+        ToolFamily::Postgres => "PostgreSQL",
+        ToolFamily::Mysql => "MySQL",
+        ToolFamily::Mariadb => "MariaDB",
+    };
+    Refusal {
+        code: "sandboxed".into(),
+        why: Words::new("sandboxed", format!("This build of dbee runs in a sandbox, where it cannot run {}.", ask.need.tool())),
+        what_to_do: Words::new(
+            "useAnotherBuild",
+            format!("Exporting and importing a {product} database needs the .deb, .rpm or AppImage build of dbee."),
+        ),
+    }
+}
+
+/// The tool chosen, as `ToolState.chosen` and an export's result give it.
+pub(super) fn chosen_of(tool: &Found, name: &str) -> ToolChosen {
+    ToolChosen {
+        tool: name.into(),
+        version: tool.reported.as_ref().map(|r| r.text.clone()).unwrap_or_default(),
+        path: tool.path_of(name).display().to_string(),
+        picked: tool.picked,
+    }
+}
+
+/// The word code of a misfit (plan §8's list; `noVersion` is new with M4.27).
+fn misfit_code(m: &Misfit) -> &'static str {
+    match m {
+        Misfit::WrongFamily { .. } => "otherFamily",
+        Misfit::NoVersion => "noVersion",
+        Misfit::OlderThan(_) | Misfit::CannotReadArchive(_) => "tooOld",
+    }
+}
+
+/// The table's hint as the engine answers it.
+pub(super) fn install(hint: Hint) -> InstallHint {
+    InstallHint {
+        os: hint.os,
+        os_version: hint.os_version,
+        line: hint.line,
+        repository: hint.repository.map(|r| Repository { name: r.name, needed: r.needed }),
+        distro_gives: hint.distro_gives,
+        conflicts: hint.conflicts,
+    }
+}
