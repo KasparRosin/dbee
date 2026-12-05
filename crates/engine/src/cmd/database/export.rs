@@ -13,11 +13,11 @@ use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use dbee_config::ConnectionConfig;
 use dbee_driver::transfer::{Progress, Step};
-use dbee_driver::{Connection, DbError, Limits, PartError, PartFile, Purpose, TlsState};
+use dbee_driver::{Connection, DbError, Limits, PartFile, Purpose, TlsState};
 use dbee_dump::command::ToolCommand;
 use dbee_dump::command::pg::{PgTarget, connect, forward_accepts};
 use dbee_dump::export::{Format, MyExport, PgExport, What, application_name, pg_cancel_sql, pg_dump_args, pg_progress_table};
@@ -30,8 +30,9 @@ use serde_json::json;
 
 use super::{DatabaseError, Refusal, ToolFailed, tools};
 use crate::jobs::Stop;
+pub(super) use crate::transfers::part_failed;
 use crate::transfers::side::{SideError, open_side_connection};
-use crate::transfers::{Transfer, TransferFrom, TransferKind, Words, cancelled, file_failed};
+use crate::transfers::{Failed, Started, TransferFrom, TransferKind, Words, blocking, cancelled, file_failed};
 use crate::{ConnectionId, EngineError, Json, Outcome, Session};
 
 /// How long a cancel waits for its control connection and its two statements.
@@ -78,16 +79,6 @@ pub(super) fn has_tls(tls: Option<TlsState>) -> bool {
     tls.is_some_and(|t| t != TlsState::Off)
 }
 
-/// A finished job's outcome, with what `lastTransfer` adds for a tool's failure: its command line
-/// (paths only), its output, and how many of its first output lines were left out of that.
-pub(super) struct Failed(pub(super) Box<(EngineError, Option<(String, String, u64)>)>);
-
-impl From<EngineError> for Failed {
-    fn from(error: EngineError) -> Self {
-        Failed(Box::new((error, None)))
-    }
-}
-
 /// Starts the export job; the command answers `Started` at once.
 pub(super) fn start(s: &mut Session, plan: Plan) -> Result<Outcome, EngineError> {
     let stop = Arc::new(Stop::default());
@@ -100,61 +91,16 @@ pub(super) fn start(s: &mut Session, plan: Plan) -> Result<Outcome, EngineError>
         Export::My(_) => None,
     };
     let progress = Arc::new(Progress::new(None, None, plan.items));
-    let (job_tx, job_rx) = tokio::sync::oneshot::channel::<u64>();
-    let connection = plan.connection;
-    let file = Some(plan.path.clone());
-    let from = TransferFrom::Database(Some(plan.database.clone()));
-    let (work_stop, work_progress) = (Arc::clone(&stop), Arc::clone(&progress));
-    let started = Instant::now();
-    let job = s.spawn_stoppable_job("database.export", Arc::clone(&stop), async move {
-        let r = match job_rx.await {
-            Ok(job) => export(plan, job, &work_stop, &work_progress, control).await,
-            Err(_) => Err(crate::cmd::comes_later().into()),
-        };
-        let apply: crate::Apply = Box::new(move |s: &mut Session| finish(s, r, started));
-        apply
-    });
-    let _ = job_tx.send(job.0);
-    s.state.transfers.push(Transfer { job, kind: TransferKind::DatabaseExport, connection, from, file, started: Instant::now(), stop, progress });
-    Ok(Outcome::Started(job))
-}
-
-/// The job's result as the session takes it: off the transfers, kept as `lastTransfer`.
-fn finish(s: &mut Session, r: Result<Json, Failed>, started: Instant) -> Result<Json, EngineError> {
-    let job = s.applying_job();
-    let Some(at) = s.state.transfers.iter().position(|t| Some(t.job) == job) else {
-        // Its connection was closed meanwhile.
-        return Ok(crate::cmd::ignored());
+    let started = Started {
+        kind: TransferKind::DatabaseExport,
+        connection: plan.connection,
+        from: TransferFrom::Database(Some(plan.database.clone())),
+        file: Some(plan.path.clone()),
+        stop: Arc::clone(&stop),
+        progress: Arc::clone(&progress),
     };
-    s.state.transfers.remove(at);
-    let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    let r = r.map(|mut v| {
-        if let Some(m) = v.as_object_mut() {
-            m.insert("job".into(), json!(job));
-            m.insert("ms".into(), json!(ms));
-            m.entry("warnings").or_insert_with(|| json!([]));
-        }
-        v
-    });
-    s.state.last_transfer = Some(match &r {
-        Ok(v) => v.clone(),
-        Err(f) => {
-            let (error, tool) = &*f.0;
-            let mut last = json!({ "job": job, "code": error.code(), "message": error.to_string(), "data": error.data() });
-            if let (Some((command, output, dropped)), Some(m)) = (tool, last.as_object_mut()) {
-                m.insert("command".into(), json!(command));
-                m.insert("output".into(), json!(output));
-                m.insert("dropped".into(), json!(dropped));
-            }
-            last
-        }
-    });
-    r.map_err(|f| f.0.0)
-}
-
-/// Runs `f` on a blocking thread.
-pub(super) async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Result<T, EngineError> {
-    tokio::task::spawn_blocking(f).await.map_err(|e| EngineError::Internal { id: "database.export".into(), msg: e.to_string() })
+    let work = move |job: crate::JobId| async move { export(plan, job.0, &stop, &progress, control).await };
+    Ok(Outcome::Started(crate::transfers::start(s, "database.export", started, work, |_| {})))
 }
 
 async fn export(
@@ -522,19 +468,6 @@ pub(super) fn password_unfit() -> EngineError {
     let message = why.message.clone();
     let r = Refusal { why, what_to_do: Words::new("changePassword", "Use a password without line breaks, of at most 1024 bytes.") };
     DatabaseError::ToolRefused(r).into_error(message)
-}
-
-/// A part file's error as the command answers it.
-pub(super) fn part_failed(path: &std::path::Path, e: PartError) -> EngineError {
-    match e {
-        PartError::Exists(p) => EngineError::Needs {
-            need: crate::Need::Confirm { what: "overwriteFile".into() },
-            message: format!("{} is there already. Replace it?", p.display()),
-        },
-        PartError::NotAllowed(m) => EngineError::Db { code: "config", message: m, data: json!({ "path": path }) },
-        PartError::NotAFile(p) => file_failed(&p, "not a file"),
-        PartError::Io { path, os } => file_failed(&path, os),
-    }
 }
 
 /// `{what, tables}` as a MySQL or MariaDB export's choices: the tables of the database exported
