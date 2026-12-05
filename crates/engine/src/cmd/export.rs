@@ -636,7 +636,11 @@ struct FileOps {
 
 impl Default for FileOps {
     fn default() -> FileOps {
-        FileOps { link: |from, to| std::fs::hard_link(from, to), copy: |from, to| std::fs::copy(from, to), rename: |from, to| std::fs::rename(from, to) }
+        FileOps {
+            link: |from, to| std::fs::hard_link(from, to),
+            copy: |from, to| std::fs::copy(from, to),
+            rename: |from, to| std::fs::rename(from, to),
+        }
     }
 }
 
@@ -1484,7 +1488,8 @@ mod tests {
         assert_eq!(kept_aside_name(&name), Some((std::process::id(), "a-b.csv")));
         let long = format!("/d/{}", "x".repeat(250));
         assert_eq!(aside_path(Path::new(&long), 3).file_name().unwrap().to_str().unwrap(), format!(".dbee-{}-3.dbee-old", std::process::id()));
-        for not in [".dbee-1-2.dbee-old", ".dbee-1-x-a.dbee-old", ".dbee--2-a.dbee-old", ".dbee-1-2-...dbee-old", ".dbee-1-2-.dbee-old", "a.dbee-old"] {
+        for not in [".dbee-1-2.dbee-old", ".dbee-1-x-a.dbee-old", ".dbee--2-a.dbee-old", ".dbee-1-2-...dbee-old", ".dbee-1-2-.dbee-old", "a.dbee-old"]
+        {
             assert_eq!(kept_aside_name(not), None, "{not}");
         }
         assert_eq!(kept_aside_name(".dbee-1-2-a.dbee-old.dbee-old"), Some((1, "a.dbee-old")));
@@ -1749,6 +1754,7 @@ mod tests {
             there: Vec::new(),
             allowed: None,
             tables: vec![table],
+            restored: Vec::new(),
         };
         (folder, job, first)
     }
