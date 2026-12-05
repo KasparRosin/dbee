@@ -13,7 +13,7 @@ use dbee_sql::Dialect;
 use dbee_ssh::Tunnel;
 pub use futures_util::future::BoxFuture;
 
-use crate::transfer::{RowsOut, StreamEnd};
+use crate::transfer::{BytesIn, RowsOut, StatementDone, StreamEnd};
 use crate::{ApplyError, ApplyGate, DbError};
 
 /// What every driver call returns: a future that fails with a [`DbError`].
@@ -270,6 +270,36 @@ pub trait Connection: Send + Sync + 'static {
     /// error's packet has no report, so the driver asks with a ping), SQLite in its autocommit flag.
     /// No statement is sent. `Unknown` when the driver cannot tell, as on a closed connection.
     fn transaction(&self) -> BoxFuture<'_, TransactionState>;
+
+    /// Runs one statement of a dump file as **one** protocol message that the server itself
+    /// refuses to read as two commands, so a text the import's splitter read differently from the
+    /// server fails instead of running a statement nobody checked. Postgres: an unnamed
+    /// Parse/Bind/Execute/Sync (extended protocol); MySQL and MariaDB: one `COM_QUERY` on a
+    /// connection without `CLIENT_MULTI_STATEMENTS`; SQLite: one prepare, refused when text is left
+    /// after the statement. Rows it returns are read and dropped. Bytes, not text: MySQL dumps
+    /// carry raw bytes in string literals; Postgres and SQLite refuse text that is not UTF-8.
+    /// A driver without it refuses.
+    fn import_statement<'a>(&'a self, _sql: &'a [u8]) -> DbFuture<'a, StatementDone> {
+        Box::pin(async { Err(DbError::Other("this connection cannot run a dump file's statements".into())) })
+    }
+    /// [`Connection::import_statement`] for each of `sql`, in order, stopping at the first error:
+    /// the rows changed in all, or the index of the statement that failed and its error. Postgres
+    /// keeps up to [`PIPELINE`](crate::transfer::PIPELINE) in flight; the others run them one by one.
+    fn import_statements<'a>(&'a self, sql: &'a [Vec<u8>]) -> BoxFuture<'a, Result<u64, (usize, DbError)>> {
+        Box::pin(async move {
+            let mut rows = 0u64;
+            for (i, one) in sql.iter().enumerate() {
+                let done = self.import_statement(one).await.map_err(|e| (i, e))?;
+                rows = rows.saturating_add(done.rows_affected.unwrap_or(0));
+            }
+            Ok(rows)
+        })
+    }
+    /// Postgres: runs `sql`, a `COPY … FROM STDIN`, with `data` as its COPY data, sent verbatim
+    /// until the channel ends; the rows copied. Other drivers refuse.
+    fn copy_in<'a>(&'a self, _sql: &'a str, _data: BytesIn) -> DbFuture<'a, u64> {
+        Box::pin(async { Err(DbError::Other("this connection has no COPY".into())) })
+    }
 }
 
 /// The error of a cancel request that was not delivered within [`CONNECT_TIMEOUT`].
