@@ -20,6 +20,11 @@
 //!   shown in the panel, as stored (a selected row as Copy as JSON writes it), on the clipboard →
 //!   `{bytes}`, with no notice (COPY says ✓ COPIED). `Disabled` with `value.copy`'s reason: nothing
 //!   selected, NULL, or more than `COPY_MAX_BYTES`.
+//! - `ui.showInFolder {path}` (an export's notice's OPEN FOLDER): shows the file in the desktop's
+//!   file manager, selected where the system can, else its folder → `{shown: true}`; a path that
+//!   is not whole, or whose folder is not there, is `BadParams`; an opener that does not start is
+//!   an error the notice says (`The folder didn't open: …`). An isolated run only keeps the
+//!   path, and a test's stand-in browser is handed it ([`crate::browser::FOLDER`]).
 //! - `clipboard.copyName {schema, table}` (the tree's Copy name): puts the relation's name as
 //!   written, without its schema and unquoted, on the clipboard and shows "Copied <name>" →
 //!   `{text, bytes}`. It reads the active connection's catalog, so a lost connection still copies;
@@ -130,6 +135,16 @@ pub const UI_COMMANDS: &[UiCommand] = &[
         run: copy_value,
     },
     UiCommand {
+        id: "ui.showInFolder",
+        label: "Show in Folder",
+        // An export's notice's OPEN FOLDER.
+        menu: &[],
+        shortcut: None,
+        params: "{path} -> {shown}; the file shows in the desktop's file manager",
+        enabled: |_| Ok(()),
+        run: show_in_folder,
+    },
+    UiCommand {
         id: COPY_NAME,
         label: "Copy Name",
         // The tree's Copy name; its Ctrl+C is the tree's while a table row has the keyboard.
@@ -183,6 +198,20 @@ pub(crate) fn run(app: &mut DbeeApp, c: &UiCommand, params: Json) -> Result<Outc
         _ => return Err(EngineError::BadParams { id: c.id.to_string(), msg: "params must be a JSON object".into() }),
     };
     (c.run)(app, params)
+}
+
+fn show_in_folder(app: &mut DbeeApp, params: Json) -> Result<Outcome, EngineError> {
+    let bad = |msg: &str| EngineError::BadParams { id: "ui.showInFolder".into(), msg: msg.into() };
+    let path = std::path::PathBuf::from(params["path"].as_str().ok_or_else(|| bad("`path` is required (a whole path)"))?);
+    if !path.is_absolute() || !path.parent().is_some_and(std::path::Path::is_dir) {
+        return Err(bad("`path` must be a whole path in a folder that is there"));
+    }
+    app.show_in_folder(&path).map_err(|why| EngineError::Db {
+        code: "opener",
+        message: format!("The folder didn't open: {why}."),
+        data: json!({ "path": path }),
+    })?;
+    Ok(Outcome::Done(json!({ "shown": true })))
 }
 
 fn quick_search(app: &mut DbeeApp, _: Json) -> Result<Outcome, EngineError> {

@@ -32,6 +32,8 @@ kurbo = "0.13.1"
 vello_cpu = { version = "0.1.0", default-features = false, features = ["std", "u8_pipeline"] }
 
 [dev-dependencies]
+# The engine's timed fakes of the M4 commands (`test.fakeTransfer`), for the transfer screens' tests.
+dbee-engine = { workspace = true, features = ["fakes"] }
 egui_kittest = { workspace = true }
 dbee-testkit = { workspace = true }
 dbee-ssh = { workspace = true }

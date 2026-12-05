@@ -52,7 +52,8 @@ fn copy_name_without_a_connection_is_disabled() {
     assert_eq!((c["menu"].clone(), c["enabled"].clone()), (json!([]), json!(false)), "{c}");
 }
 
-const MENU_IDS: [&str; 3] = ["tree-menu-open", "tree-menu-new-query", "tree-menu-copy-name"];
+/// A table row's menu: today's items, then M4's after a line (flows-db §8).
+const MENU_IDS: [&str; 5] = ["tree-menu-open", "tree-menu-new-query", "tree-menu-copy-name", "tree-menu-export", "tree-menu-import"];
 
 /// The `tree-menu-*` items the last frame drew.
 fn menu_items(ui: &mut Ui) -> Vec<String> {
@@ -508,4 +509,125 @@ fn a_second_refresh_starts_its_own_300_ms() {
     assert!(seen, "the second showed LOADING after its own 300 ms");
     drop(lock_b);
     ui.until("the second refresh's end", |ui| !refreshing(ui));
+}
+
+// ---- M4's items (flows-db §8): table, view and schema rows ------------------------------------
+
+/// The value of menu item `id`, and whether it is on.
+fn item(ui: &mut Ui, id: &str) -> (serde_json::Value, bool) {
+    let e = ui.tag(id).unwrap_or_else(|| panic!("`{id}` drawn"));
+    (e["value"].clone(), e.get("enabled") != Some(&json!(false)))
+}
+
+/// A right-click on `row`, and a few frames for whatever menu it opens.
+fn right_click_on(ui: &mut Ui, row: &str) -> Vec<String> {
+    ui.right_click(row);
+    for _ in 0..3 {
+        ui.frame();
+    }
+    menu_items(ui)
+}
+
+#[test]
+fn a_table_rows_menu_offers_export_and_import() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = shop_open(db, Setup::default());
+    menu_on(&mut ui, "tree-table-shop.orders");
+    assert_eq!(item(&mut ui, "tree-menu-export"), (json!({ "label": "Export…", "shortcut": null }), true));
+    assert_eq!(item(&mut ui, "tree-menu-import"), (json!({ "label": "Import…", "shortcut": null }), true));
+    // Export… opens the export dialog for that table (menu-style: `dialog: true`).
+    ui.click("tree-menu-export");
+    ui.until("the export dialog", |ui| ui.inspect()["dialog"] == "export");
+}
+
+#[test]
+fn a_views_menu_greys_import_with_its_reason() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = shop_open(db, Setup::default());
+    for view in ["order_totals", "customer_counts"] {
+        menu_on(&mut ui, &format!("tree-table-shop.{view}"));
+        assert!(item(&mut ui, "tree-menu-export").1, "{view}: a view exports");
+        let why = format!("{view} is a view.");
+        assert_eq!(item(&mut ui, "tree-menu-import"), (json!({ "label": "Import…", "shortcut": null, "why": why }), false), "{view}");
+        // The reason alone on hover, in M4's words (no `Import…: not now, …`).
+        let at = ui.centre("tree-menu-import");
+        ui.rest(at);
+        assert!(ui.texts().iter().any(|(_, g)| g.text() == why), "hovering Import… says `{why}`");
+        ui.key("Escape");
+        ui.frame();
+    }
+}
+
+#[test]
+fn a_schema_row_has_its_own_menu() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = shop_open(db, Setup::default());
+    let items = right_click_on(&mut ui, "tree-schema-shop");
+    assert_eq!(items, ["tree-menu-export-tables", "tree-menu-import-new-table"], "Postgres: no database pair");
+    assert_eq!(item(&mut ui, "tree-menu-export-tables"), (json!({ "label": "Export tables…", "shortcut": null }), true));
+    assert_eq!(item(&mut ui, "tree-menu-import-new-table"), (json!({ "label": "Import as new table…", "shortcut": null }), true));
+    ui.click("tree-menu-export-tables");
+    ui.until("the several tables' dialog", |ui| ui.inspect()["dialog"] == "exportTables");
+    ui.key("Escape");
+    ui.frame();
+    // The right-click opened no schema and selected nothing.
+    assert_eq!(ui.value("tree-schema-shop")["open"], json!(true));
+}
+
+#[test]
+fn a_mysql_schema_row_has_the_database_pair() {
+    let db = dbee_testkit::require_testdb!();
+    let mysql = dbee_testkit::target(db.server("mysql80").unwrap());
+    let mut ui = connected_to_target(db, &mysql, None, egui::vec2(1100.0, 720.0));
+    let items = right_click_on(&mut ui, "tree-schema-shop");
+    assert_eq!(
+        items,
+        ["tree-menu-export-tables", "tree-menu-import-new-table", "tree-menu-export-database", "tree-menu-import-database"],
+        "MySQL's schema rows are its databases"
+    );
+    assert_eq!(item(&mut ui, "tree-menu-export-database"), (json!({ "label": "Export database…", "shortcut": null }), true));
+    assert_eq!(item(&mut ui, "tree-menu-import-database"), (json!({ "label": "Import database…", "shortcut": null }), true));
+    ui.click("tree-menu-export-database");
+    ui.until("the database export's dialog", |ui| ui.inspect()["dialog"] == "exportDatabase");
+}
+
+#[test]
+fn system_rows_have_no_m4_items() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = shop_open(db, Setup::default());
+    assert!(right_click_on(&mut ui, "tree-system").is_empty(), "the system group has no menu");
+    ui.click("tree-system");
+    ui.frame();
+    assert!(right_click_on(&mut ui, "tree-schema-pg_catalog").is_empty(), "a system schema has no menu");
+}
+
+#[test]
+fn a_running_export_reads_cancel_export_in_its_rows_menu() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = shop_open(db, Setup::default());
+    ui.execute("test.fakeTransfer", json!({ "ms": 60000 }));
+    let path = ui.home.home.join("orders.csv");
+    let r = ui
+        .call("engine.execute", json!({ "command": "table.export", "params": { "schema": "shop", "table": "orders", "path": path }, "wait": false }));
+    assert!(r["result"]["job"].is_u64(), "{r}");
+    ui.frame();
+    let items = right_click_on(&mut ui, "tree-table-shop.orders");
+    assert!(items.contains(&"tree-menu-cancel-transfer".to_owned()) && !items.contains(&"tree-menu-export".to_owned()), "{items:?}");
+    assert_eq!(item(&mut ui, "tree-menu-cancel-transfer"), (json!({ "label": "Cancel export", "shortcut": null }), true));
+    assert_eq!(item(&mut ui, "tree-menu-import"), (json!({ "label": "Import…", "shortcut": null, "why": "An export is running." }), false));
+    ui.key("Escape");
+    ui.frame();
+    // Another table's row: Export… is off while the export runs.
+    menu_on_any(&mut ui, "tree-table-shop.customers");
+    assert_eq!(item(&mut ui, "tree-menu-export"), (json!({ "label": "Export…", "shortcut": null, "why": "An export is running." }), false));
+    ui.key("Escape");
+    ui.frame();
+    right_click_on(&mut ui, "tree-table-shop.orders");
+    ui.click("tree-menu-cancel-transfer");
+    ui.until("the export stopped", |ui| ui.document()["transfers"].as_array().is_some_and(|t| t.is_empty() || t[0]["stopping"] == true));
+}
+
+/// [`menu_on`] for a menu whose items differ from [`MENU_IDS`].
+fn menu_on_any(ui: &mut Ui, row: &str) {
+    right_click_on(ui, row);
 }
