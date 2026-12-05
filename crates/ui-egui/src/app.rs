@@ -1031,7 +1031,7 @@ impl DbeeApp {
             return;
         }
         // An import the import page ran ends on its page.
-        if command == "table.import" && job.is_some() && crate::import_tab::ended(self, &params, &result) {
+        if matches!(command, "table.import" | "schema.importNewTable") && job.is_some() && crate::import_tab::ended(self, &params, &result) {
             return;
         }
         // A transfer's job that ended says how in its own notice.

@@ -352,3 +352,87 @@ fn a_failed_import_says_nothing_was_imported_on_the_page() {
     assert!(enabled(&mut ui, "import-run"), "IMPORT is back");
     assert!(ui.tag("notice").is_none(), "no toast while the page is the active tab");
 }
+
+// ---- Import as a new table (M4.58) --------------------------------------------------------------
+
+/// The new-table page on `shop` with a file read through the armed new-table draft.
+fn new_table_page(db: &dbee_testkit::TestDb) -> Ui {
+    let mut ui = on_orders(db);
+    ui.execute("test.fakeTransfer", json!({ "preview": "newTable" }));
+    ui.execute("schema.importNewTable", json!({ "schema": "shop", "dialog": true }));
+    ui.frame();
+    ui.until("the new-table page", |ui| ui.tag("import-file").is_some());
+    let path = ui.home.home.join("prices.csv");
+    std::fs::write(&path, "id;product;price;valid_from;note\n1;Coffee;3,50;01.03.2026;house blend\n").unwrap();
+    ui.focus("import-file");
+    ui.ctrl("A");
+    ui.text(&path.display().to_string());
+    ui.key("Enter");
+    ui.frame();
+    ui.until("the draft", |ui| ui.tag("newtable-columns").is_some() && ui.document()["import"]["previewing"].is_null());
+    ui.frame();
+    ui
+}
+
+/// The page opens on the engine's suggestion: TABLE `prices`, a COLUMNS row per file column with
+/// its name and type, `id` the key; no FROM row and no same-key choice; IMPORT is on.
+#[test]
+fn a_new_table_opens_on_the_engines_names_and_types() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = new_table_page(db);
+    assert_eq!(ui.value("newtable-name"), json!("prices"));
+    assert_eq!(ui.value("newtable-columns"), json!({ "columns": 5, "addId": false }));
+    assert_eq!(ui.value("newtable-key-0"), json!(true), "`id` is the key");
+    assert_eq!(ui.value("newtable-col-name-1"), json!("product"));
+    assert_eq!(ui.value("newtable-col-type-2"), json!("numeric"));
+    assert!(ui.tag("import-from-id").is_none(), "no FROM row");
+    assert!(ui.tag("import-same-key").is_none(), "no same-key choice");
+    assert_eq!(ui.value("import-cell-0-2")["text"], json!("3.50"), "the rows under the new names");
+    assert!(enabled(&mut ui, "import-run"));
+}
+
+/// KEY moves to the column clicked; INCLUDE unticked leaves the column out of the preview; each
+/// change reruns the preview with the whole list.
+#[test]
+fn key_moves_and_include_leaves_a_column_out() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = new_table_page(db);
+    ui.click("newtable-key-1");
+    ui.until("the key moved", |ui| ui.document()["import"]["draft"]["newTable"]["columns"][1]["key"] == json!(true));
+    ui.frame();
+    let cols = ui.document()["import"]["draft"]["newTable"]["columns"].clone();
+    assert_eq!(cols[0]["key"], json!(false), "at most one key: {cols}");
+    assert_eq!(ui.value("newtable-key-1"), json!(true));
+    ui.click("newtable-include-4");
+    ui.until("note left out", |ui| ui.document()["import"]["draft"]["newTable"]["columns"][4]["include"] == json!(false));
+    ui.frame();
+    assert_eq!(ui.value("import-grid")["columns"], json!(4), "four columns in the preview");
+}
+
+/// An empty TABLE name: the field's error, the reason beside it, IMPORT off with the same words.
+#[test]
+fn an_empty_table_name_stops_the_import() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = new_table_page(db);
+    ui.focus("newtable-name");
+    ui.ctrl("A");
+    ui.key("Backspace");
+    ui.frame();
+    ui.frame();
+    assert_eq!(ui.value("newtable-error"), json!("A name can't be empty."));
+    assert!(!enabled(&mut ui, "import-run"), "IMPORT off");
+}
+
+/// A done import into a new table (armed) closes the page and says what it made.
+#[test]
+fn a_new_table_import_says_what_it_created() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = new_table_page(db);
+    ui.execute("test.fakeTransfer", json!({ "preview": "newTable", "ms": 300, "stepMs": 100, "rows": 1204, "total": 1204 }));
+    ui.click("import-run");
+    ui.until("the page closed", |ui| import_tabs(ui).is_empty());
+    for _ in 0..4 {
+        ui.frame();
+    }
+    assert!(ui.texts().iter().any(|(_, g)| g.text() == "Created shop.prices with 1,204 rows."), "the notice");
+}

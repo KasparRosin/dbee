@@ -26,7 +26,7 @@
 //! `import-key-line` (value: the line in the choice's place), `import-rows`, `import-cancel`,
 //! `import-run` (value `{state}`; off with the reason on hover).
 
-use dbee_engine::cmd::import::{DateOrder, Decimal, EncodingFound, FileFormat, ImportDraft, ImportInto};
+use dbee_engine::cmd::import::{DateOrder, Decimal, EncodingFound, FileFormat, ImportDraft, ImportInto, NewColumn, NewTable};
 use dbee_engine::transfers::TransferFrom;
 use dbee_engine::{EngineError, Json, Tab, TabId};
 use egui::{Align, Layout, Rect, ScrollArea, Sense, UiBuilder, pos2, vec2};
@@ -35,7 +35,8 @@ use serde_json::json;
 use crate::app::{DbeeApp, Notice, Origin};
 use crate::components::toast::Kind;
 use crate::automation::Tags;
-use crate::components::button::{BoxButton, TextButton};
+use crate::components::button::{BoxButton, IconButton, TextButton};
+use crate::components::checkbox::Checkbox;
 use crate::components::dropdown::Dropdown;
 use crate::components::error_band::Band;
 use crate::components::icon::Icon;
@@ -83,6 +84,10 @@ pub(crate) struct Page {
     file_error: Option<String>,
     /// The last run's failure, the engine's words: the band `Nothing was imported` says it.
     failed: Option<String>,
+    /// A new table's TABLE name as typed (none until the draft gives one) and each column's
+    /// NAME as typed, by its place in the draft's columns.
+    table: Option<String>,
+    names: Vec<String>,
 }
 
 /// One table column as the FROM row shows it.
@@ -99,6 +104,8 @@ pub(crate) struct From {
     pub needs_value: bool,
     /// Left as its default and NOT NULL without one: `default` is off in its list.
     pub no_default: bool,
+    /// Where its value is in each of the draft's rows.
+    pub cell: usize,
 }
 
 /// What stands in the same-key choice's place, or the choice.
@@ -154,7 +161,8 @@ pub(crate) fn said(draft: &ImportDraft) -> Said {
     let from: Vec<From> = draft
         .table_columns
         .iter()
-        .map(|c| {
+        .enumerate()
+        .map(|(cell, c)| {
             let index = draft.applied.iter().find(|m| m.table == c.name).and_then(|m| m.from);
             let words = match (c.generated, index.and_then(file_name)) {
                 (true, _) => "generated".to_owned(),
@@ -170,6 +178,7 @@ pub(crate) fn said(draft: &ImportDraft) -> Said {
                 generated: c.generated,
                 needs_value: draft.needs_value.contains(&c.name),
                 no_default: c.not_null && !c.has_default,
+                cell,
             }
         })
         .collect();
@@ -246,7 +255,73 @@ pub(crate) fn said(draft: &ImportDraft) -> Said {
         Some(n) => format!("First {} of {}", thousands(shown), count(n, "row", "rows")),
         None => format!("First {}", count(shown, "row", "rows")),
     };
-    Said { facts: facts.join("  "), match_by_name: draft.applied != draft.by_name, from, note, key, band, failed, off, rows }
+    let said = Said { facts: facts.join("  "), match_by_name: draft.applied != draft.by_name, from, note, key, band, failed, off, rows };
+    match &draft.new_table {
+        Some(nt) => said_new(draft, nt, said),
+        None => said,
+    }
+}
+
+/// What the page says of a new table's draft: its grid shows the included columns with their
+/// names and types, each with the value of the file column it comes from; no FROM row, no note
+/// line, no same-key choice.
+fn said_new(draft: &ImportDraft, nt: &NewTable, said: Said) -> Said {
+    let index = |from: &str| draft.file_columns.iter().find(|f| f.name == from).map(|f| f.index);
+    let from: Vec<From> = nt
+        .columns
+        .iter()
+        .filter(|c| c.include)
+        .map(|c| From {
+            table: c.name.clone(),
+            type_label: c.r#type.clone(),
+            key: c.key,
+            index: index(&c.from),
+            words: c.from.clone(),
+            generated: false,
+            needs_value: false,
+            no_default: false,
+            cell: index(&c.from).unwrap_or(usize::MAX),
+        })
+        .collect();
+    let problem = draft.scan.problems.first();
+    let shown = draft.rows.len() as u64;
+    let failed = problem.filter(|p| p.row >= 1 && p.row <= shown).and_then(|p| {
+        let column = from.iter().position(|f| f.table == p.column || f.words == p.column)?;
+        Some((usize::try_from(p.row - 1).ok()?, column))
+    });
+    let off = if from.is_empty() {
+        Some("No column is included.".to_owned())
+    } else if let Some((heading, _)) = &said.band {
+        Some(format!("{heading}."))
+    } else if draft.scan.records == Some(0) {
+        Some("The file has no rows.".to_owned())
+    } else {
+        None
+    };
+    Said { from, note: None, match_by_name: false, key: KeyLine::Line(String::new()), failed, off, ..said }
+}
+
+/// `newColumns` for `import.preview` and `schema.importNewTable`: the draft's columns, `names` as
+/// typed, `change` applied to column `n`.
+fn new_columns(nt: &NewTable, names: &[String], change: Option<(usize, &dyn Fn(&mut NewColumn))>) -> Json {
+    let list: Vec<Json> = nt
+        .columns
+        .iter()
+        .enumerate()
+        .map(|(n, c)| {
+            let mut c = c.clone();
+            if let Some(name) = names.get(n).filter(|name| !name.trim().is_empty()) {
+                c.name = name.trim().to_owned();
+            }
+            if let Some((at, f)) = change
+                && at == n
+            {
+                f(&mut c);
+            }
+            json!({ "from": c.from, "name": c.name, "type": c.r#type, "key": c.key, "include": c.include })
+        })
+        .collect();
+    Json::Array(list)
 }
 
 /// `columns` for `import.preview`: every table column with its file column's index, `change`
@@ -318,7 +393,20 @@ pub(crate) fn show(app: &mut DbeeApp, ui: &mut egui::Ui, id: TabId) -> bool {
         let transfer = session.state().transfers.iter().find(|t| !t.kind.is_export() && matches!(t.from, TransferFrom::Tab(f) if f == id));
         let running = tab.running.is_some() || transfer.is_some();
         let run = Run::of(transfer);
-        let said = tab.draft.as_deref().map(said);
+        let mut said = tab.draft.as_deref().map(said);
+        // A new table: TABLE and each NAME start as the draft says, then as typed.
+        if let Some(nt) = tab.draft.as_ref().and_then(|d| d.new_table.as_ref()) {
+            let table = page.table.get_or_insert_with(|| nt.name.clone());
+            if table.trim().is_empty()
+                && let Some(s) = said.as_mut()
+                && s.off.is_none()
+            {
+                s.off = Some("A name can't be empty.".to_owned());
+            }
+            if page.names.len() != nt.columns.len() {
+                page.names = nt.columns.iter().map(|c| c.name.clone()).collect();
+            }
+        }
         let t = theme::tokens(&ctx);
         let body = ui.available_rect_before_wrap();
         let mut ui = ui.new_child(UiBuilder::new().id_salt(("dbee-import", id.0)).max_rect(body).layout(Layout::top_down(Align::Min)));
@@ -383,11 +471,24 @@ pub(crate) fn show(app: &mut DbeeApp, ui: &mut egui::Ui, id: TabId) -> bool {
                 });
                 return;
             };
+            // ---- a new table: its name row and its COLUMNS
+            if let Some(nt) = &draft.new_table {
+                new_table_part(ui, id, draft, nt, page, busy || running, tags, &mut asked);
+            }
+            let names = page.names.clone();
+            let table_name = page.table.clone().unwrap_or_default();
             let base = || {
                 let mut p = read_as(draft);
                 p["tab"] = json!(id.0);
                 p["path"] = json!(draft.path);
-                p["columns"] = columns(said, None);
+                match &draft.new_table {
+                    Some(nt) => {
+                        p["newColumns"] = new_columns(nt, &names, None);
+                        p["addId"] = json!(nt.add_id);
+                        p["table"] = json!(table_name.trim());
+                    }
+                    None => p["columns"] = columns(said, None),
+                }
                 p
             };
             // ---- the read-as row: its pairs go on as many lines as the page's width needs
@@ -472,7 +573,8 @@ pub(crate) fn show(app: &mut DbeeApp, ui: &mut egui::Ui, id: TabId) -> bool {
                 let _ = app.start("import.preview", params, Origin::Menu);
             }
             Asked::Run(params) => {
-                let _ = app.start("table.import", params, Origin::Menu);
+                let command = if matches!(tab.into, ImportInto::NewTable { .. }) { "schema.importNewTable" } else { "table.import" };
+                let _ = app.start(command, params, Origin::Menu);
             }
             Asked::Cancel => {
                 let _ = app.start("import.cancel", json!({}), Origin::Menu);
@@ -605,6 +707,134 @@ fn read_as_pair(ui: &mut egui::Ui, id: TabId, pair: ReadAs, draft: &ImportDraft,
     }
 }
 
+/// The height of a COLUMNS row: a 28 input and 4.
+const COLUMNS_ROW_H: f32 = 32.0;
+const COLUMNS_NAME_W: f32 = 200.0;
+const COLUMNS_TYPE_W: f32 = 160.0;
+const COLUMNS_KEY_W: f32 = 32.0;
+const COLUMNS_INCLUDE_W: f32 = 32.0;
+
+/// A new table's name row (`TABLE public.` and the name) and its COLUMNS: per file column KEY (at
+/// most one, a click on the one on turns it off), INCLUDE, NAME, TYPE (the engine's names) and the
+/// file column it comes from; dbee's added `id` first while the draft adds one. A change reruns
+/// the preview with the whole list; a NAME is sent once it loses the keyboard.
+#[allow(clippy::too_many_arguments)]
+fn new_table_part(ui: &mut egui::Ui, id: TabId, draft: &ImportDraft, nt: &NewTable, page: &mut Page, off: bool, tags: &mut Tags, asked: &mut Vec<Asked>) {
+    let t = theme::tokens(ui.ctx());
+    let preview = |columns: Json, add_id: bool| {
+        let mut p = read_as(draft);
+        p["tab"] = json!(id.0);
+        p["path"] = json!(draft.path);
+        p["newColumns"] = columns;
+        p["addId"] = json!(add_id);
+        Asked::Preview(p)
+    };
+    // The name row.
+    bar(ui, BAR_H, |ui| {
+        ui.add_enabled_ui(!off, |ui| {
+            ui.label(Text::Label.rich("Table").color(t.text_muted));
+            ui.add_space(LABEL_GAP);
+            let table = page.table.get_or_insert_with(|| nt.name.clone());
+            let empty = table.trim().is_empty();
+            let r = ui.add(Input::data(table).error(empty).desired_width(240.0).id(egui::Id::new(("newtable-name", id.0))));
+            tags.tag_value("newtable-name", &r, table.as_str());
+            if empty {
+                ui.add_space(PAIR_GAP);
+                let e = ui.label(Text::Small.rich("A name can't be empty.").color(t.danger));
+                tags.tag_value("newtable-error", &e, "A name can't be empty.");
+            }
+        });
+    });
+    // COLUMNS: its header, then a row per column.
+    let (head, _) = ui.allocate_exact_size(vec2(ui.available_width(), GRID_HEADER_H), Sense::hover());
+    ui.painter().rect_filled(head, 0.0, t.fill);
+    let mut x = head.left() + FILTER_BAR_PAD_X;
+    for (words, w) in [("Key", COLUMNS_KEY_W), ("Include", COLUMNS_INCLUDE_W + 32.0), ("Name", COLUMNS_NAME_W + BUTTON_GAP), ("Type", COLUMNS_TYPE_W + BUTTON_GAP), ("From file", 0.0)] {
+        let g = ui.painter().layout_job(Text::Label.job(words, t.text_muted));
+        ui.painter().galley(pos2(x, head.center().y - g.size().y / 2.0), g, t.text_muted);
+        x += w;
+    }
+    let r = ui.interact(head, egui::Id::new(("newtable-columns", id.0)), Sense::hover());
+    tags.tag_value("newtable-columns", &r, json!({ "columns": nt.columns.len(), "addId": nt.add_id }));
+    let mut change: Option<Asked> = None;
+    let row = |ui: &mut egui::Ui, add: &mut dyn FnMut(&mut egui::Ui)| {
+        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), COLUMNS_ROW_H), Sense::hover());
+        ui.painter().hline(rect.x_range(), rect.bottom() - 0.5, egui::Stroke::new(1.0, t.line));
+        let mut child = ui.new_child(UiBuilder::new().max_rect(rect.shrink2(vec2(FILTER_BAR_PAD_X, 0.0))).layout(Layout::left_to_right(Align::Center)));
+        child.spacing_mut().item_spacing = vec2(0.0, 0.0);
+        if off {
+            child.disable();
+        }
+        add(&mut child);
+    };
+    let names = page.names.clone();
+    ScrollArea::vertical().id_salt(("newtable-columns-scroll", id.0)).max_height(COLUMNS_ROW_H * 6.0).auto_shrink([false, true]).show(ui, |ui| {
+        ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+        // dbee's added key column.
+        if nt.add_id {
+            row(ui, &mut |ui| {
+                let k = ui.add_sized(vec2(COLUMNS_KEY_W, COLUMNS_ROW_H), IconButton::plain(Icon::Key).on(true));
+                tags.tag_value("newtable-key-id", &k, true);
+                let mut include = true;
+                let c = ui.add_sized(vec2(COLUMNS_INCLUDE_W + 32.0, COLUMNS_ROW_H), Checkbox::new(&mut include, ""));
+                tags.tag_value("newtable-include-id", &c, true);
+                if k.clicked() || c.clicked() {
+                    change = Some(preview(new_columns(nt, &names, None), false));
+                }
+                let id_words = format!("{}  added", nt.id_name);
+                ui.label(Words::from("").name(id_words.as_str()).small_job(t.text));
+            });
+        }
+        for (n, c) in nt.columns.iter().enumerate() {
+            row(ui, &mut |ui| {
+                let k = ui.add_sized(vec2(COLUMNS_KEY_W, COLUMNS_ROW_H), IconButton::plain(Icon::Key).on(c.key));
+                tags.tag_value(&format!("newtable-key-{n}"), &k, c.key);
+                if k.clicked() {
+                    // At most one key: this one moves it here, or turns it off.
+                    let on = !c.key;
+                    let list: Vec<NewColumn> = nt.columns.iter().enumerate().map(|(m, o)| NewColumn { key: on && m == n, ..o.clone() }).collect();
+                    let moved = NewTable { columns: list, ..nt.clone() };
+                    change = Some(preview(new_columns(&moved, &names, None), nt.add_id && !on));
+                }
+                let mut include = c.include;
+                let i = ui.add_sized(vec2(COLUMNS_INCLUDE_W + 32.0, COLUMNS_ROW_H), Checkbox::new(&mut include, ""));
+                tags.tag_value(&format!("newtable-include-{n}"), &i, c.include);
+                if include != c.include {
+                    let flip = move |o: &mut NewColumn| o.include = include;
+                    change = Some(preview(new_columns(nt, &names, Some((n, &flip as &dyn Fn(&mut NewColumn)))), nt.add_id));
+                }
+                let mut send = false;
+                if let Some(name) = page.names.get_mut(n) {
+                    let r = ui.add(Input::data(name).error(name.trim().is_empty()).desired_width(COLUMNS_NAME_W).id(egui::Id::new(("newtable-col-name", id.0, n))));
+                    tags.tag_value(&format!("newtable-col-name-{n}"), &r, name.as_str());
+                    send = r.lost_focus() && name.trim() != c.name && !name.trim().is_empty();
+                }
+                if send {
+                    change = Some(preview(new_columns(nt, &page.names, None), nt.add_id));
+                }
+                ui.add_space(BUTTON_GAP);
+                let mut chosen = None;
+                let r = Dropdown::new(("newtable-col-type", id.0, n), &c.r#type).width(COLUMNS_TYPE_W).show(ui, |ui| {
+                    for ty in &nt.type_choices {
+                        if ui.add(Item::new(ty).choice(Some(*ty == c.r#type))).clicked() {
+                            chosen = Some(ty.clone());
+                            ui.close();
+                        }
+                    }
+                });
+                tags.tag_value(&format!("newtable-col-type-{n}"), &r.response, c.r#type.as_str());
+                if let Some(ty) = chosen.filter(|ty| *ty != c.r#type) {
+                    let set = move |o: &mut NewColumn| o.r#type = ty.clone();
+                    change = Some(preview(new_columns(nt, &names, Some((n, &set as &dyn Fn(&mut NewColumn)))), nt.add_id));
+                }
+                ui.add_space(BUTTON_GAP);
+                ui.label(Words::from("").name(c.from.as_str()).small_job(t.text_muted));
+            });
+        }
+    });
+    asked.extend(change);
+}
+
 fn bottom_bar(
     ui: &mut egui::Ui,
     page: &mut Page,
@@ -716,8 +946,24 @@ fn bottom_width(ui: &egui::Ui, said: &Said, run: &Run) -> f32 {
 pub(crate) fn ended(app: &mut DbeeApp, params: &Json, result: &Result<Json, EngineError>) -> bool {
     let Some(id) = params.get("tab").and_then(Json::as_u64).map(TabId) else { return false };
     let Some(Tab::Import(tab)) = app.session.state().tab(id).cloned() else { return false };
-    let ImportInto::Table(table) = &tab.into else { return false };
+    let table = match &tab.into {
+        ImportInto::Table(t) => t.clone(),
+        // A new table: the name it was made with.
+        ImportInto::NewTable { schema } => dbee_core::TableRef {
+            schema: schema.clone(),
+            name: result.as_ref().ok().and_then(|d| d["table"].as_str()).or(params["table"].as_str()).unwrap_or_default().to_owned(),
+        },
+    };
+    let new = matches!(tab.into, ImportInto::NewTable { .. });
     match result {
+        Ok(done) if new => {
+            app.view.imports.remove(&id);
+            let _ = app.start("tab.close", json!({ "tab": id.0 }), Origin::Menu);
+            let _ = app.start("table.open", json!({ "schema": table.schema, "table": table.name }), Origin::Menu);
+            let rows = count(done["rows"].as_u64().unwrap_or(0), "row", "rows");
+            let made = Words::from("Created ").name(format!("{}.{}", table.schema, table.name)).plain(format!(" with {rows}."));
+            app.post_afresh(Notice::new(Kind::Success, made));
+        }
         Ok(done) => {
             app.view.imports.remove(&id);
             let _ = app.start("tab.close", json!({ "tab": id.0 }), Origin::Menu);
@@ -807,7 +1053,7 @@ fn grid_part(ui: &mut egui::Ui, id: TabId, draft: &ImportDraft, said: &Said, bus
                 .rows
                 .iter()
                 .take(20)
-                .filter_map(|r| r.get(c).cloned().flatten())
+                .filter_map(|r| said.from.get(c).and_then(|f| r.get(f.cell)).cloned().flatten())
                 .map(|v| ui.painter().layout_job(Text::Data.job(&v, t.text)).size().x)
                 .fold(0.0, f32::max);
             (head.max(cells) + 24.0).clamp(COLUMN_MIN_W, 320.0)
@@ -819,7 +1065,8 @@ fn grid_part(ui: &mut egui::Ui, id: TabId, draft: &ImportDraft, said: &Said, bus
     ScrollArea::both().id_salt(("import-grid-scroll", id.0)).auto_shrink([false, false]).show(ui, |ui| {
         ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
         let total: f32 = GUTTER_W + widths.iter().sum::<f32>();
-        // The FROM row.
+        // The FROM row; a new table has none: its COLUMNS are its matching.
+        if draft.new_table.is_none() {
         let (row, _) = ui.allocate_exact_size(vec2(total, FROM_ROW_H), Sense::hover());
         ui.painter().rect_filled(row, 0.0, t.card);
         ui.painter().hline(row.x_range(), row.bottom() - 0.5, egui::Stroke::new(1.0, t.line));
@@ -831,6 +1078,7 @@ fn grid_part(ui: &mut egui::Ui, id: TabId, draft: &ImportDraft, said: &Said, bus
             let mut child = ui.new_child(UiBuilder::new().max_rect(cell).layout(Layout::left_to_right(Align::Center)));
             from_dropdown(&mut child, id, c, f, draft, said, busy, tags, asked);
             x += w;
+        }
         }
         // The header: name and type, the key's mark.
         let (head, _) = ui.allocate_exact_size(vec2(total, GRID_HEADER_H), Sense::hover());
@@ -863,7 +1111,7 @@ fn grid_part(ui: &mut egui::Ui, id: TabId, draft: &ImportDraft, said: &Said, bus
                 let cell = Rect::from_min_size(pos2(x, line.top()), vec2(*w, ROW_H));
                 let failed = said.failed == Some((r, c));
                 let generated = said.from.get(c).is_some_and(|f| f.generated);
-                let value = values.get(c).cloned().flatten();
+                let value = said.from.get(c).and_then(|f| values.get(f.cell)).cloned().flatten();
                 let from_file = said.from.get(c).is_some_and(|f| f.index.is_some());
                 let (text, colour) = match (&value, from_file, generated) {
                     (Some(v), _, _) => (v.clone(), t.text),
