@@ -1,4 +1,4 @@
-//! The per-run folder and the password files (arch §5.4, §6.3).
+//! The per-run folder and the password files.
 //!
 //! The password never goes on a command line, into a tool's environment or into a log: it goes in a
 //! file only the user can read (0600), in a folder only the user can enter (0700), named
@@ -6,11 +6,12 @@
 //! and, after a crash, by the next run's sweep ([`RunDir::sweep_others`]).
 //!
 //! - Postgres: `PGPASSFILE=<folder>/pgpass`, one line `*:*:*:*:<password>` with `\` and `:`
-//!   escaped (arch E12).
+//!   escaped.
 //! - MySQL and MariaDB: `--defaults-file=<folder>/my.cnf` as the first argument, `[client]` and
-//!   `password="…"` with MySQL's option-file escapes (arch E9), and
+//!   `password="…"` with MySQL's option-file escapes, and
 //!   `MYSQL_TEST_LOGIN_FILE=<folder>/empty`, so `~/.mylogin.cnf` cannot weigh in. Never
-//!   `MYSQL_PWD`: it makes the MariaDB 13 client turn certificate verification off (spike S2, `L5e`).
+//!   `MYSQL_PWD`: it makes the MariaDB 13 client turn certificate verification off
+//!   (it calls such a login passwordless; an option file keeps verification on).
 //!
 //! Each folder holds a `lock` file its process keeps locked while the folder is in use. The sweep
 //! removes a folder only when it is a real folder (not a link) of this user, named exactly by the
@@ -72,7 +73,7 @@ impl From<std::io::Error> for SecretError {
 }
 
 /// The pgpass line for `password`, newline included: every host, port, database and user, with
-/// `\` and `:` escaped (libpq's rule; arch E12).
+/// `\` and `:` escaped (libpq's rule).
 pub fn pgpass_line(password: &str) -> Result<String, SecretError> {
     fit(password, &['\n', '\r', '\0'])?;
     let mut line = String::from("*:*:*:*:");
@@ -87,7 +88,7 @@ pub fn pgpass_line(password: &str) -> Result<String, SecretError> {
 }
 
 /// The option file for `password`: `[client]` (read by `mysqldump` and `mariadb-dump`) and
-/// `password="…"` with MySQL's escapes (`\\`, `\"`, `\n`, `\r`, `\t`, `\b`; arch E9).
+/// `password="…"` with MySQL's escapes (`\\`, `\"`, `\n`, `\r`, `\t`, `\b`).
 pub fn my_cnf_text(password: &str) -> Result<String, SecretError> {
     fit(password, &['\0'])?;
     let mut text = String::from("[client]\npassword=\"");

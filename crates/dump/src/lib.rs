@@ -1,4 +1,4 @@
-//! dbee whole-database export and import with each engine's own tools (layer L4, arch §5).
+//! dbee whole-database export and import with each engine's own tools (layer L4).
 //!
 //! [`tools`] finds the installed `pg_dump`/`pg_restore`, `mysqldump` and `mariadb-dump`, reads
 //! which family and version each is, and picks the one a server or a Postgres archive needs.

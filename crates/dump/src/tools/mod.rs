@@ -1,4 +1,4 @@
-//! Finding the database tools and picking the one a run needs (arch §5.1).
+//! Finding the database tools and picking the one a run needs.
 //!
 //! [`ToolEnv`] holds everything read from the machine; [`search`] lists the candidates of a
 //! family in the search order, each run once with `--version`; [`parse_version_line`] reads what

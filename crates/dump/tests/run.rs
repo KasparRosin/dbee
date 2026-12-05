@@ -1,4 +1,4 @@
-//! The tool runner (card M4.26, arch §5.4, §5.11): the run folder and its password files, the
+//! The tool runner: the run folder and its password files, the
 //! sweep, the clean environment, the pipes, the output ring, cancel and kill on drop; and the
 //! password files and `--` read by the real tools. The stand-in tools are shell scripts, so these
 //! tests run on Unix only.
@@ -58,7 +58,7 @@ fn alive(pid: u32) -> bool {
     std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| !s.rsplit(')').next().unwrap_or("").trim_start().starts_with('Z'))
 }
 
-/// Postgres 18's `pg_dump`, exactly that major (plan §1).
+/// Postgres 18's `pg_dump`, exactly that major.
 fn pg_dump_18() -> Option<PathBuf> {
     let env = ToolEnv::of_this_machine(Vec::new(), Vec::new());
     search(&env, ToolFamily::Postgres)

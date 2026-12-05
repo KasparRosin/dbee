@@ -1,13 +1,13 @@
 //! `tls_plan`: for each family, each of the saved connection's TLS modes, direct or through the
 //! SSH forward, and whether dbee's own browse connection got TLS, what the export tool is told
-//! (arch §5.2, measured cell by cell in spike S2's notes, `plan/spikes/2026-12-m4-s2-tls/notes.md`).
+//! (each cell measured with the real tools against the test servers).
 //!
 //! | family | mode | what the tool gets |
 //! |---|---|---|
 //! | Postgres | disable | `sslmode=disable` |
-//! | | prefer, browse got TLS | `sslmode=require`: libpq's `prefer` falls back to plain silently (S2 `S-prefer`) |
+//! | | prefer, browse got TLS | `sslmode=require`: libpq's `prefer` falls back to plain silently |
 //! | | prefer, browse got none | `sslmode=prefer` |
-//! | | require | `sslmode=require`, `sslrootcert=<ca>` when one is set (libpq then checks the chain, S2 `V5`) |
+//! | | require | `sslmode=require`, `sslrootcert=<ca>` when one is set (libpq then checks the chain) |
 //! | | verify-ca | `sslmode=verify-ca sslrootcert=<ca>`; refused without a CA file, as dbee's driver refuses it |
 //! | | verify-full | `sslmode=verify-full sslrootcert=<ca>`, without a CA `sslrootcert=system` on libpq 16 or newer, refused on older |
 //! | MySQL, MariaDB | disable, or prefer when browse got none | the bridge relays plain bytes; MySQL `--ssl-mode=DISABLED` (`--get-server-public-key` where dbee's driver would use the server's RSA key), MariaDB `--skip-ssl` |
@@ -16,13 +16,13 @@
 //!
 //! Through the bridge the tool is always told to verify it, against the bridge's one-run CA: MySQL
 //! `--ssl-mode=VERIFY_IDENTITY --ssl-ca=<ca>`, MariaDB `--ssl --ssl-verify-server-cert
-//! --ssl-ca=<ca>` (S2 Q1, 156 of 156 dumps). Never produced, because S2 measured that they end up
+//! --ssl-ca=<ca>`. Never produced, because they were measured to end up
 //! plain against a server without TLS: MySQL `PREFERRED`, MariaDB `--ssl
-//! --skip-ssl-verify-server-cert`, libpq `prefer` after a browse connection with TLS (S2 Q3).
+//! --skip-ssl-verify-server-cert`, libpq `prefer` after a browse connection with TLS.
 //!
 //! Every libpq certificate parameter is set (`sslrootcert`, `sslcert`, `sslkey`, `sslcrl`,
-//! `sslcrldir`, and `sslcertmode=disable` on libpq 16 or newer), so `~/.postgresql/` is never read
-//! (arch §5.2, correctness m5); the command builder ([`crate::command::pg`]) writes them.
+//! `sslcrldir`, and `sslcertmode=disable` on libpq 16 or newer), so `~/.postgresql/` is never read;
+//! the command builder ([`crate::command::pg`]) writes them.
 
 use std::path::PathBuf;
 
@@ -61,7 +61,7 @@ pub struct TlsInput {
 pub enum ToolTls {
     /// Postgres: libpq end to end, directly or through the plain forward.
     Libpq(LibpqTls),
-    /// MySQL and MariaDB: through dbee's bridge (card M4.71), TLS on both sides or plain on both.
+    /// MySQL and MariaDB: through dbee's bridge ([`crate::tls::bridge`]), TLS on both sides or plain on both.
     Bridge(BridgeTls),
 }
 
@@ -171,7 +171,7 @@ pub fn tls_plan(input: &TlsInput) -> Result<ToolTls, TlsRefusal> {
         return Err(TlsRefusal::VerifyCaWithoutCa);
     }
     // `prefer` after a browse connection with TLS is `require`: no attacker on the path can then
-    // talk the tool out of TLS (arch §5.2, correctness m7; S2 Q3).
+    // talk the tool out of TLS.
     let mode = match input.mode {
         Prefer if input.browse_tls => Require,
         mode => mode,
@@ -233,7 +233,7 @@ mod tests {
     }
 
     /// The whole table: every family × mode × CA or none × browse TLS or none × direct or SSH,
-    /// with Postgres at libpq 14 and 18. Each expected cell is spike S2's measured mapping.
+    /// with Postgres at libpq 14 and 18. Each expected cell is the mapping measured with the real tools.
     #[test]
     fn tls_plan_table() {
         use SslMode::*;
@@ -292,7 +292,7 @@ mod tests {
         }
     }
 
-    /// The mappings S2 measured to end up plain against a server without TLS are never produced.
+    /// The mappings measured to end up plain against a server without TLS are never produced.
     #[test]
     fn no_cell_downgrades_silently() {
         let ca = Path::new("/run/bridge-ca.pem");

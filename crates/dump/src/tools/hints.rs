@@ -1,4 +1,4 @@
-//! What to install when no found tool fits (arch §5.1 "`InstallHint`"): a pure table from the
+//! What to install when no found tool fits: a pure table from the
 //! system, the family, the version needed, what the distribution's package gives, and whether the
 //! other MySQL-family client is installed through the package manager.
 //!
@@ -14,9 +14,9 @@
 //!   `debian:13` and `debian:12` containers. That `mariadb-client` and `mysql-client`(`-core`)
 //!   conflict: measured there too (`apt-cache show`: each lists the other's `Conflicts`).
 //! - PGDG's `postgresql-client-<major>` and the MariaDB repository's `mariadb-client`: measured
-//!   on Ubuntu 26.04 by the dev image's build (baseline §9).
+//!   on Ubuntu 26.04 by the development image's build.
 //! - The MySQL APT Repository's `mysql-community-client` and its conflict with `mariadb-client`:
-//!   MySQL's documentation of the repository and baseline §5.2; **untested** here.
+//!   MySQL's documentation of the repository; **untested** here.
 //! - macOS (Homebrew), Windows and FreeBSD (pkg): each vendor's and packager's documentation;
 //!   **untested**: dbee has never run on those systems.
 
@@ -272,7 +272,7 @@ mod tests {
     }
 
     /// The distribution's package fits: its plain line, no repository; MySQL 8.4 on Ubuntu 26.04
-    /// still replaces an installed `mariadb-client` (flows-db §2.4: "A (+ C …)").
+    /// still replaces an installed `mariadb-client`, and the line says so.
     #[test]
     fn ubuntu_2604_mysql_84_and_postgres_18_fit_the_distribution_package() {
         let mysql = linux("ubuntu", "26.04", ToolFamily::Mysql, v(8, 4), true);

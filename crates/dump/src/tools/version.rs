@@ -1,4 +1,4 @@
-//! A tool's version line (`--version`'s first line, arch §5.1, the forms of E8), read as hostile
+//! A tool's version line (`--version`'s first line, in each family's known forms), read as hostile
 //! text: any line gives a [`Reported`] or `None`, never a panic.
 //!
 //! The forms:

@@ -26,7 +26,7 @@ log = { workspace = true }
 # features: ring as the signer (no aws-lc-sys) and PEM for the CA file the tool reads.
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
 
-# SIGTERM to a tool on cancel (arch §5.11): std has no call for it and the crate has no `unsafe`.
+# SIGTERM to a tool on cancel, so it can end its server session: std has no call for it and the crate has no `unsafe`.
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1.1.5", default-features = false, features = ["process", "std"] }
 
