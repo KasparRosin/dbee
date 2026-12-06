@@ -1282,6 +1282,8 @@ fn row_security_and_triggers_on_a_replaced_table() {
         let mut said = f["replaces"].clone();
         let token = said.as_object_mut().and_then(|r| r.remove("token"));
         assert!(token.as_ref().and_then(Json::as_str).is_some_and(|t| t.len() == 16), "{}: {f}", server.name);
+        let stamp = said.as_object_mut().and_then(|r| r.remove("file"));
+        assert!(stamp.as_ref().is_some_and(|s| s["hash"].as_str().is_some_and(|h| h.len() == 16)), "{}: {f}", server.name);
         assert_eq!(
             said,
             json!({
