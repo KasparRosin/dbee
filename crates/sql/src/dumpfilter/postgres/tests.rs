@@ -468,3 +468,27 @@ fn create_that_runs_a_query_refused() {
     }
     passes("CREATE TABLE public.g (a integer, b integer GENERATED ALWAYS AS (a * 2) STORED);");
 }
+
+#[test]
+fn partition_bounds_literals_only() {
+    // The bounds pg_dump writes: literals, MINVALUE/MAXVALUE, a hash bound, DEFAULT.
+    for sql in [
+        "ALTER TABLE ONLY public.p ATTACH PARTITION public.p1 FOR VALUES FROM (MINVALUE) TO ('2020-01-01 00:00:00');",
+        "ALTER TABLE ONLY public.p ATTACH PARTITION public.p1 FOR VALUES IN ('a', 'b', NULL);",
+        "ALTER TABLE ONLY public.p ATTACH PARTITION public.p1 FOR VALUES FROM (-5, MINVALUE) TO (10, MAXVALUE);",
+        "ALTER TABLE ONLY public.p ATTACH PARTITION public.p1 FOR VALUES WITH (modulus 4, remainder 0);",
+        "ALTER TABLE ONLY public.p ATTACH PARTITION public.p1 DEFAULT;",
+        "CREATE TABLE public.p1 PARTITION OF public.p FOR VALUES IN (1, 2);",
+    ] {
+        assert_eq!(statement(&st(sql), &keep()), Verdict::Pass, "{sql}");
+    }
+    // The server evaluates a bound's expression as the statement runs.
+    for sql in [
+        "ALTER TABLE ONLY public.p ATTACH PARTITION public.p1 FOR VALUES IN ((pg_terminate_backend(12345))::int);",
+        "ALTER TABLE ONLY public.p ATTACH PARTITION public.p1 FOR VALUES FROM (CASE WHEN pg_try_advisory_lock(1) THEN 1 END) TO (10);",
+        "CREATE TABLE public.p1 PARTITION OF public.p FOR VALUES IN (length(pg_read_file('/etc/passwd')));",
+        "CREATE TABLE public.p1 PARTITION OF public.p FOR VALUES FROM (1) TO (2 + pg_backend_pid());",
+    ] {
+        assert!(matches!(statement(&st(sql), &keep()), Verdict::Refuse { .. }), "{sql}");
+    }
+}

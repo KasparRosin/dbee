@@ -131,6 +131,9 @@ pub fn statement(st: &Statement, t: &Target<'_>) -> Verdict {
         Some("SET") => set(&s, t),
         Some("RESET") if s.words_are(1, &["SESSION", "AUTHORIZATION"]) && s.t.len() == 3 => owners(t),
         Some("SELECT") => select(&s, t),
+        Some("CREATE" | "ALTER") if !literal_bound(&s) => {
+            refuse("a partition bound other than literals, which the server evaluates as the statement runs")
+        }
         Some("CREATE") => create(&s, t),
         Some("ALTER") => alter(&s, t),
         Some("DROP") => object_kind(&s, 1).map_or_else(|| not_listed(&s), |_| Verdict::Pass),
@@ -340,6 +343,24 @@ fn create(s: &Toks<'_>, t: &Target<'_>) -> Verdict {
         }
     }
     Verdict::Pass
+}
+
+/// Whether a partition bound (`FOR VALUES …` outside brackets, to the statement's end) holds only
+/// what pg_dump writes in one: literals, `MINVALUE`, `MAXVALUE`, a hash bound's `MODULUS` and
+/// `REMAINDER`. True when there is no bound.
+fn literal_bound(s: &Toks<'_>) -> bool {
+    let Some(at) = (0..s.t.len()).find(|&k| s.depth(k) == 0 && s.words_are(k, &["FOR", "VALUES"])) else { return true };
+    (at + 2..s.t.len()).all(|k| match s.text(k) {
+        Some("(" | ")" | ",") => true,
+        Some("-" | "+") => s.kind(k + 1) == Some(TokenKind::Number),
+        _ => match s.kind(k) {
+            Some(TokenKind::String | TokenKind::Number) => true,
+            _ => matches!(
+                s.word(k).as_deref(),
+                Some("IN" | "FROM" | "TO" | "WITH" | "MODULUS" | "REMAINDER" | "MINVALUE" | "MAXVALUE" | "NULL" | "TRUE" | "FALSE")
+            ),
+        },
+    })
 }
 
 /// The actions of `ALTER TABLE`, `ALTER VIEW` and `ALTER MATERIALIZED VIEW` a dump writes.
