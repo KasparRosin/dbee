@@ -74,6 +74,7 @@ impl Infer {
         let is_json = matches!(value, RawValue::Json(_));
         let n = match value {
             RawValue::Number(n) => Some(n.clone()),
+            RawValue::Text(t) if written_as_text(t) => None,
             RawValue::Text(t) => number(t, self.read_as.decimal).ok(),
             _ => None,
         };
@@ -109,6 +110,14 @@ impl Infer {
         };
         ColumnGuess { kind, max_chars: self.max_chars, values: self.values, nulls: self.nulls }
     }
+}
+
+/// A number a number column would not keep as written: a `0` before another digit (`007`, a
+/// postal code, an account number) or a `+` (`+3725551234`, a phone number). Its column is text.
+fn written_as_text(text: &str) -> bool {
+    let t = text.trim();
+    let unsigned = t.strip_prefix('-').unwrap_or(t);
+    t.starts_with('+') || (unsigned.starts_with('0') && unsigned.as_bytes().get(1).is_some_and(u8::is_ascii_digit))
 }
 
 /// `YYYY-MM-DD` at the start of `text`, nothing or a time after it.
