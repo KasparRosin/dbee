@@ -28,8 +28,8 @@ use dbee_core::RelKind;
 use serde_json::json;
 
 use dbee_core::ColumnInfo;
-pub use dbee_core::formats::convert::{DateOrder, Decimal};
 use dbee_core::formats::convert::ReadAs;
+pub use dbee_core::formats::convert::{DateOrder, Decimal};
 use dbee_core::formats::encoding::Encoding;
 use dbee_core::formats::read::ReadError;
 use dbee_core::formats::sniff::Sniffed;
@@ -798,7 +798,8 @@ async fn read_for_new_table(ask: &NewAsk, keep: usize) -> Result<NewRead, Engine
     } else {
         Formats::default()
     };
-    let read_as = core_read_as(&Formats { decimal: ask.file.decimal.unwrap_or(guessed.decimal), dates: ask.file.dates.unwrap_or(guessed.dates), ..guessed });
+    let read_as =
+        core_read_as(&Formats { decimal: ask.file.decimal.unwrap_or(guessed.decimal), dates: ask.file.dates.unwrap_or(guessed.dates), ..guessed });
     // The key columns the page chose, or (suggesting) the file's `id`.
     let check = match &ask.columns {
         Some(cols) => KeysToCheck { names: cols.iter().filter(|c| c.key && c.include).map(|c| c.from.clone()).collect(), id: false },
