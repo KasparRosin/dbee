@@ -23,7 +23,7 @@
 //!   most [`Splitter::CAP`]; more is an error, not an allocation.
 
 use crate::Dialect;
-use crate::lexer::{Reading, Scan, ScanFrom, Token, TokenKind, code, scan_one, tokenize_with};
+use crate::lexer::{BODY_TOKENS, Reading, STATEMENT_TOKENS, Scan, ScanFrom, Token, TokenKind, code, scan_one, tokenize_with};
 use crate::refusal::unquoted;
 
 /// A piece of a dump file, in file order.
@@ -115,6 +115,9 @@ pub enum SplitError {
     Delimiter { line: u64 },
     /// A statement with more than [`NAMES`] dotted names.
     TooManyNames { line: u64 },
+    /// A statement of more tokens than dbee checks in one statement ([`STATEMENT_TOKENS`]), or a
+    /// body of more than it keeps to count its blocks ([`BODY_TOKENS`]): `cap`, the one passed.
+    TooManyTokens { line: u64, cap: usize },
     /// [`Splitter::push`] after [`Splitter::finish`].
     Finished,
 }
@@ -143,6 +146,9 @@ impl std::fmt::Display for SplitError {
             SplitError::CopyLine { line } => write!(f, "line {line}: text after COPY … FROM stdin; on its line"),
             SplitError::Delimiter { line } => write!(f, "line {line}: a DELIMITER that is not ASCII"),
             SplitError::TooManyNames { line } => write!(f, "line {line}: the statement names more than {NAMES} qualified names"),
+            SplitError::TooManyTokens { line, cap } => {
+                write!(f, "line {line}: the statement has more than {cap} words, numbers, names and signs, more than dbee checks in one statement")
+            }
             SplitError::Finished => f.write_str("more bytes after the end of the file"),
         }
     }
@@ -171,6 +177,10 @@ pub struct Splitter {
     dialect: Dialect,
     reading: Reading,
     cap: usize,
+    /// The most tokens of one statement, and of one body kept at once ([`STATEMENT_TOKENS`],
+    /// [`BODY_TOKENS`]).
+    tokens: usize,
+    body_tokens: usize,
     /// The file's bytes from `offset` on; those before `start` are handed out.
     buf: Vec<u8>,
     /// `buf` with every byte at or above 0x80 a `q`: what the lexer reads.
@@ -202,6 +212,8 @@ impl Splitter {
             dialect: d,
             reading: Reading::of(d),
             cap: Splitter::CAP,
+            tokens: STATEMENT_TOKENS,
+            body_tokens: BODY_TOKENS,
             buf: Vec::new(),
             shadow: String::new(),
             start: 0,
@@ -220,6 +232,13 @@ impl Splitter {
     /// The same with a lower cap (tests).
     pub fn with_cap(mut self, cap: usize) -> Splitter {
         self.cap = cap;
+        self
+    }
+
+    /// The same with lower caps of tokens, for a statement and for a body (tests).
+    pub fn with_tokens(mut self, statement: usize, body: usize) -> Splitter {
+        self.tokens = statement;
+        self.body_tokens = body;
         self
     }
 
@@ -308,13 +327,17 @@ impl Splitter {
 
     /// Too much is waiting for its end: the statement or line at `start` is over the cap.
     fn over_cap(&self) -> Result<(), SplitError> {
-        let rest = self.buf.get(self.start..).unwrap_or_default();
-        if rest.len() > self.cap {
-            // The line it starts on, past the space before it.
-            let space = rest.iter().take_while(|c| c.is_ascii_whitespace()).filter(|&&c| c == b'\n').count();
-            return Err(SplitError::TooLong { line: self.line.saturating_add(space as u64), cap: self.cap });
+        if self.buf.len().saturating_sub(self.start) > self.cap {
+            return Err(SplitError::TooLong { line: self.first_line(), cap: self.cap });
         }
         Ok(())
+    }
+
+    /// The line the statement or line at `start` starts on, past the space before it.
+    fn first_line(&self) -> u64 {
+        let rest = self.buf.get(self.start..).unwrap_or_default();
+        let space = rest.iter().take_while(|c| c.is_ascii_whitespace()).filter(|&&c| c == b'\n').count();
+        self.line.saturating_add(space as u64)
     }
 
     fn sql(&mut self) -> Result<Option<Step>, SplitError> {
@@ -323,11 +346,19 @@ impl Splitter {
             return Ok(None);
         }
         let d = self.dialect;
-        let how = ScanFrom { reading: self.reading, delimiter: self.delimiter.as_deref(), more, client_lines: true };
+        let how = ScanFrom {
+            reading: self.reading,
+            delimiter: self.delimiter.as_deref(),
+            more,
+            client_lines: true,
+            tokens: self.tokens,
+            body_tokens: self.body_tokens,
+        };
         let mut meta = Meta::new();
         let (buf, shadow) = (&self.buf, self.shadow.as_str());
         let scan = scan_one(d, shadow, self.start, &how, &mut |t| meta.see(buf, shadow, t));
         match scan {
+            Scan::TooMany { cap } => Err(SplitError::TooManyTokens { line: self.first_line(), cap }),
             Scan::More => {
                 self.over_cap()?;
                 let waiting = self.buf.len().saturating_sub(self.start);
@@ -963,6 +994,34 @@ mod tests {
             assert!(e.to_string().starts_with("line 1: the statement has more than"), "{d:?}: {e}");
             assert!(pushed < 3 << 20, "{d:?}: read to the end ({pushed} bytes) before refusing");
         }
+    }
+
+    /// The caps are counted exactly: whitespace and comments count, a statement of as many tokens
+    /// as the cap passes.
+    #[test]
+    fn the_token_caps_are_exact() {
+        let run = |s: Splitter, input: &[u8]| {
+            let mut s = s;
+            s.push(input).and_then(|()| {
+                s.finish();
+                let mut n = 0;
+                while s.next_piece()?.is_some() {
+                    n += 1;
+                }
+                Ok(n)
+            })
+        };
+        // `SELECT 1, 2;`: SELECT, space, 1, comma, space, 2, semicolon.
+        assert_eq!(run(Splitter::new(Dialect::Postgres).with_tokens(7, 7), b"SELECT 1, 2;"), Ok(1));
+        assert_eq!(run(Splitter::new(Dialect::Postgres).with_tokens(6, 7), b"SELECT 1, 2;"), Err(SplitError::TooManyTokens { line: 1, cap: 6 }));
+        let body = b"SELECT 1;\n\nCREATE FUNCTION f() RETURNS int BEGIN ATOMIC SELECT 1; END;";
+        assert_eq!(run(Splitter::new(Dialect::Postgres).with_tokens(100, 100), body), Ok(2));
+        assert_eq!(run(Splitter::new(Dialect::Postgres).with_tokens(100, 8), body), Err(SplitError::TooManyTokens { line: 3, cap: 8 }));
+        // A literal is one token however long: 20 MiB of it pass, and COPY data is no statement.
+        let (got, _) = after_fill(Dialect::Postgres, b"SELECT '", b"x", 20 << 20, b"';\n");
+        assert_eq!(got.map(|p| p.len()), Ok(1));
+        let (got, _) = after_fill(Dialect::Postgres, b"COPY t FROM stdin;\n", b"1\n", 20 << 20, b"\\.\n");
+        assert!(got.is_ok_and(|p| p.len() > 20), "COPY data is handed out in pieces");
     }
 
     #[test]

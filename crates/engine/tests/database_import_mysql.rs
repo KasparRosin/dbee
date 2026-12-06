@@ -617,3 +617,47 @@ fn a_new_database_name_of_up_to_64_characters_is_taken() {
         assert_eq!(databases(server), before, "{}", server.name);
     }
 }
+
+/// A gzipped file of `head`, then `fill` repeated to `mib` MiB, then `tail`: one gzip member each,
+/// the filling's member written `mib` times, so that a file of a few hundred KiB unpacks to more
+/// than `mib` MiB.
+fn gz_filled(dir: &Path, head: &str, fill: &str, mib: usize, tail: &str) -> PathBuf {
+    std::fs::create_dir_all(dir).unwrap();
+    let gz = |name: &str, text: &[u8]| {
+        let p = dir.join(name);
+        std::fs::write(&p, text).unwrap();
+        let out = std::process::Command::new("gzip").arg("-kf").arg(&p).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        std::fs::read(format!("{}.gz", p.display())).unwrap()
+    };
+    let one = gz("fill", fill.repeat((1 << 20) / fill.len()).as_bytes());
+    let mut all = gz("head", head.as_bytes());
+    for _ in 0..mib {
+        all.extend_from_slice(&one);
+    }
+    all.extend(gz("tail", tail.as_bytes()));
+    let path = dir.join("filled.sql.gz");
+    std::fs::write(&path, all).unwrap();
+    path
+}
+
+/// A gzipped file of under a MiB that unpacks to one extended INSERT of 250 MiB of `,(1)`:
+/// `database.inspectFile` and `database.import` refuse it by its line, and no database is made.
+#[test]
+fn a_statement_of_too_many_tokens_is_refused_at_inspection_and_import() {
+    require_testdb!();
+    for server in servers() {
+        let mut s = on(server);
+        let (n, _made) = names(server, 1);
+        let head = mysqldump_file("CREATE TABLE t (a INT);\nINSERT INTO t VALUES (1)");
+        let head = head.split_once("\n-- Dump completed").map(|(h, _)| h).unwrap();
+        let path = gz_filled(&file(&s, "dense"), head, ",(1)", 250, ";\n-- Dump completed on 2026-12-06 06:00:00\n");
+        let want = format!("line {}: the statement has more than 17825792 words, numbers, names and signs", head.matches('\n').count() + 1);
+        let e = s.run_blocking("database.inspectFile", json!({ "path": path }), T).map(|f| panic!("{}: {f}", server.name)).unwrap_err();
+        assert!(e.to_string().contains(&want), "{}: {e}", server.name);
+        let before = databases(server);
+        let e = import(&mut s, &path, &n[0]).unwrap_err();
+        assert!(e.to_string().contains(&want), "{}: {e}", server.name);
+        assert_eq!(databases(server), before, "{}: nothing was made", server.name);
+    }
+}

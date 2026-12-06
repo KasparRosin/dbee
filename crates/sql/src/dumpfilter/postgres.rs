@@ -26,7 +26,7 @@
 //! | everything else | refuse |
 
 use crate::Dialect;
-use crate::lexer::{Token, TokenKind, tokenize};
+use crate::lexer::{STATEMENT_TOKENS, Token, TokenKind, significant, tokens_at_most};
 use crate::refusal::unquoted;
 use crate::splitter::{Line, Statement};
 
@@ -159,6 +159,9 @@ fn checked_statement(st: &Statement, t: &Target<'_>) -> Checked {
         return (refuse("the statement is not UTF-8"), Vec::new(), Vec::new());
     };
     let s = Toks::new(text);
+    if s.over {
+        return (too_many_tokens(), Vec::new(), Vec::new());
+    }
     let verdict = verdict_of(st, &s, t);
     (verdict, s.seen.into_inner(), s.subjects.into_inner())
 }
@@ -201,6 +204,9 @@ pub fn replace_statement(st: &Statement, t: &Target<'_>, made: &[Made]) -> Verdi
         return refuse("the statement is not UTF-8");
     };
     let s = Toks::new(text);
+    if s.over {
+        return too_many_tokens();
+    }
     if s.words_are(0, &["DROP", "SCHEMA"]) {
         return Verdict::Drop { why: SCHEMA_KEPT };
     }
@@ -692,6 +698,11 @@ impl Facts {
 
 fn refuse(why: &str) -> Verdict {
     Verdict::Refuse { why: why.to_owned() }
+}
+
+/// The refusal of a statement of more tokens than [`STATEMENT_TOKENS`].
+fn too_many_tokens() -> Verdict {
+    Verdict::Refuse { why: format!("the statement has more than {STATEMENT_TOKENS} words, numbers, names and signs, more than dbee checks in one statement") }
 }
 
 fn not_listed(s: &Toks<'_>) -> Verdict {
@@ -1423,6 +1434,8 @@ struct Toks<'a> {
     t: Vec<Token>,
     /// The parenthesis depth before each token.
     depths: Vec<u32>,
+    /// The statement has more tokens than [`STATEMENT_TOKENS`]: none is kept.
+    over: bool,
     /// Every name [`qualified_parts`] accepted, as `(schema, object)`.
     seen: std::cell::RefCell<Vec<(String, String)>>,
     /// The object each statement acts on, as [`target_refused`] accepted it, with its class.
@@ -1431,8 +1444,15 @@ struct Toks<'a> {
 
 impl<'a> Toks<'a> {
     fn new(src: &'a str) -> Toks<'a> {
-        let t: Vec<Token> =
-            tokenize(Dialect::Postgres, src).into_iter().filter(|t| !matches!(t.kind, TokenKind::Whitespace | TokenKind::Comment)).collect();
+        Toks::at_most(src, STATEMENT_TOKENS)
+    }
+
+    /// The statement's significant tokens when it has at most `max` tokens; none, and `over`, when
+    /// it has more.
+    fn at_most(src: &'a str, max: usize) -> Toks<'a> {
+        let got = tokens_at_most(Dialect::Postgres, src, max, significant);
+        let over = got.is_none();
+        let t = got.unwrap_or_default();
         let mut depth = 0u32;
         let mut depths = Vec::with_capacity(t.len());
         for tok in &t {
@@ -1445,7 +1465,7 @@ impl<'a> Toks<'a> {
                 depth = depth.saturating_add(1);
             }
         }
-        Toks { src, t, depths, seen: std::cell::RefCell::new(Vec::new()), subjects: std::cell::RefCell::new(Vec::new()) }
+        Toks { src, t, depths, over, seen: std::cell::RefCell::new(Vec::new()), subjects: std::cell::RefCell::new(Vec::new()) }
     }
 
     fn text(&self, i: usize) -> Option<&'a str> {

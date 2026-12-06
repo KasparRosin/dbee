@@ -41,6 +41,34 @@ impl Reading {
     }
 }
 
+/// The most tokens one statement of a dump file may have, whitespace and comments counted, for
+/// the statement to be checked. A token is at least one byte, so every statement of up to 16 MiB
+/// fits (`mysqldump` writes an extended INSERT of at most 16 MiB). Checking a statement keeps at
+/// most this many tokens of 24 bytes each and their 4-byte depths: under 500 MiB.
+pub const STATEMENT_TOKENS: usize = 17 << 20;
+
+/// The most tokens the splitter keeps of one body (a MySQL routine's, trigger's or event's, a
+/// PostgreSQL routine's `BEGIN ATOMIC`, a SQLite trigger's), whose blocks it counts by token:
+/// 24 MiB of tokens.
+pub const BODY_TOKENS: usize = 1 << 20;
+
+/// The tokens of `sql` that `keep` keeps, in a vector of exactly their number, when `sql` has at
+/// most `max` tokens (whitespace and comments counted); `None` when it has more. The tokens are
+/// counted before any is kept, so a statement of more tokens costs no memory for them.
+pub(crate) fn tokens_at_most(d: Dialect, sql: &str, max: usize, keep: impl Fn(&Token) -> bool) -> Option<Vec<Token>> {
+    let (mut all, mut kept) = (0usize, 0usize);
+    for t in Lexer::new(d, sql, Reading::of(d), 0) {
+        all += 1;
+        if all > max {
+            return None;
+        }
+        kept += usize::from(keep(&t));
+    }
+    let mut out = Vec::with_capacity(kept);
+    out.extend(Lexer::new(d, sql, Reading::of(d), 0).filter(|t| keep(t)));
+    Some(out)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Token {
     pub kind: TokenKind,
@@ -368,6 +396,9 @@ pub(crate) enum Scan {
     Empty,
     /// More text may change what comes next: wait for it.
     More,
+    /// The statement has more tokens than [`ScanFrom::tokens`], or its body more than
+    /// [`ScanFrom::body_tokens`]: the cap it passed.
+    TooMany { cap: usize },
 }
 
 impl Scan {
@@ -387,6 +418,10 @@ pub(crate) struct ScanFrom<'a> {
     /// mysql (also right inside an executable comment, as mariadb-dump's sandbox line), `.` for
     /// the sqlite3 shell.
     pub client_lines: bool,
+    /// The most tokens a statement may have, from where the scan starts.
+    pub tokens: usize,
+    /// The most tokens kept at once, as a body's are.
+    pub body_tokens: usize,
 }
 
 /// The tokens [`scan_one`] has read, from the lexer, as far as it needed.
@@ -398,12 +433,26 @@ struct Stream<'a> {
     /// `toks[0]` is token number `base`.
     toks: Vec<Token>,
     base: usize,
+    /// [`ScanFrom::tokens`] and [`ScanFrom::body_tokens`].
+    tokens: usize,
+    body_tokens: usize,
+    /// The cap a token past which was asked for: the scan ends there.
+    over: Option<usize>,
 }
 
 impl Stream<'_> {
-    /// Token number `k`, lexed if need be.
+    /// Token number `k`, lexed if need be; `None` past the end of the text, and past a cap (which
+    /// [`Stream::over`] then holds).
     fn get(&mut self, k: usize) -> Option<&Token> {
         while self.base.saturating_add(self.toks.len()) <= k {
+            if self.base.saturating_add(self.toks.len()) >= self.tokens {
+                self.over = Some(self.tokens);
+                return None;
+            }
+            if self.toks.len() >= self.body_tokens {
+                self.over = Some(self.body_tokens);
+                return None;
+            }
             let t = self.lexer.next()?;
             self.toks.push(t);
         }
@@ -491,11 +540,31 @@ fn client_line(d: Dialect, sql: &str, t: &Token) -> bool {
 /// or a statement's end). `seen` gets each significant token of the statement, in order (in a
 /// statement ended by a `DELIMITER` inside a token, the part before it). One linear pass over the
 /// statement; the tokens it keeps are bounded by its header, except in a body (MySQL routines,
-/// SQLite triggers), whose block counting reads its tokens by number.
+/// SQLite triggers), whose block counting reads its tokens by number. Past `how.tokens` tokens,
+/// or `how.body_tokens` kept at once, it ends with [`Scan::TooMany`].
 pub(crate) fn scan_one(d: Dialect, sql: &str, from: usize, how: &ScanFrom<'_>, seen: &mut dyn FnMut(&Token)) -> Scan {
+    let mut s = Stream {
+        d,
+        sql,
+        more: how.more,
+        lexer: Lexer::new(d, sql, how.reading, from),
+        toks: Vec::new(),
+        base: 0,
+        tokens: how.tokens,
+        body_tokens: how.body_tokens,
+        over: None,
+    };
+    let scan = scan_stream(&mut s, from, how, seen);
+    match s.over {
+        Some(cap) => Scan::TooMany { cap },
+        None => scan,
+    }
+}
+
+fn scan_stream(s: &mut Stream<'_>, from: usize, how: &ScanFrom<'_>, seen: &mut dyn FnMut(&Token)) -> Scan {
+    let (d, sql) = (s.d, s.sql);
     let lex = &d.rules().lex;
     let b = sql.as_bytes();
-    let mut s = Stream { d, sql, more: how.more, lexer: Lexer::new(d, sql, how.reading, from), toks: Vec::new(), base: 0 };
     let mut cur: Option<Range<usize>> = None;
     let grow = |cur: &mut Option<Range<usize>>, from: usize, to: usize| match cur {
         Some(r) => r.end = to,
@@ -637,7 +706,7 @@ fn scan_statements(d: Dialect, sql: &str, reading: Reading) -> Vec<Stmt> {
     let mut delimiter: Option<&str> = None;
     let mut at = 0;
     loop {
-        let how = ScanFrom { reading, delimiter, more: false, client_lines: false };
+        let how = ScanFrom { reading, delimiter, more: false, client_lines: false, tokens: usize::MAX, body_tokens: usize::MAX };
         match scan_one(d, sql, at, &how, &mut |_| {}) {
             Scan::Statement { range, end, terminated } => {
                 out.push(Stmt { range, span_end: if terminated { ws_end(b, end) } else { end } });
@@ -649,7 +718,7 @@ fn scan_statements(d: Dialect, sql: &str, reading: Reading) -> Vec<Stmt> {
                 }
                 at = end;
             }
-            Scan::Empty | Scan::More => return out,
+            Scan::Empty | Scan::More | Scan::TooMany { .. } => return out,
         }
     }
 }

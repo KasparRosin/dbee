@@ -236,3 +236,11 @@ fn a_setting_outside_the_signed_32_bit_range_is_refused() {
         refused(sql);
     }
 }
+
+/// A statement of more tokens than the cap keeps none of them.
+#[test]
+fn a_statement_of_more_tokens_than_dbee_checks_keeps_none() {
+    assert_eq!(Toks::at_most("SELECT 1, 2", 6).t.len(), 4);
+    let over = Toks::at_most("SELECT 1, 2", 5);
+    assert!(over.over && over.t.is_empty());
+}

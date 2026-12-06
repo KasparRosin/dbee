@@ -1065,3 +1065,13 @@ fn a_revoke_from_public_runs_without_keep_owners() {
     // Its object is checked as any statement's: another schema's is refused.
     assert!(matches!(verdict("REVOKE ALL ON FUNCTION pg_catalog.f() FROM PUBLIC;", &no_owners()), Verdict::Refuse { .. }));
 }
+
+/// A statement of more tokens than the cap keeps none of them, and is refused.
+#[test]
+fn a_statement_of_more_tokens_than_dbee_checks_keeps_none() {
+    // SELECT, space, 1, comma, space, 2.
+    assert_eq!(Toks::at_most("SELECT 1, 2", 6).t.len(), 4);
+    let over = Toks::at_most("SELECT 1, 2", 5);
+    assert!(over.over && over.t.is_empty() && over.depths.is_empty());
+    assert!(matches!(too_many_tokens(), Verdict::Refuse { why } if why.starts_with("the statement has more than 17825792 words")));
+}

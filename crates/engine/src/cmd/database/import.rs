@@ -372,11 +372,18 @@ pub(super) fn exec_failed(e: ExecError, path: &std::path::Path, made_by: MadeBy)
                 | SplitError::Nul { line }
                 | SplitError::CopyLine { line }
                 | SplitError::Delimiter { line }
-                | SplitError::TooManyNames { line } => Some(*line),
+                | SplitError::TooManyNames { line }
+                | SplitError::TooManyTokens { line, .. } => Some(*line),
                 SplitError::Finished => None,
             };
             let why = Words::new("cannotSplit", format!("{e}."));
-            let what = Words::new("checkFile", "Check that the file is the whole dump, as its tool wrote it.");
+            let what = match e {
+                SplitError::TooManyTokens { .. } => Words::new(
+                    "shorterStatements",
+                    "Write the dump again with shorter statements (mysqldump: a smaller --net-buffer-length; pg_dump: a smaller --rows-per-insert) and import it again.",
+                ),
+                _ => Words::new("checkFile", "Check that the file is the whole dump, as its tool wrote it."),
+            };
             DatabaseError::DumpRefused { why, object: None, statement: None, line, what_to_do: what }
                 .into_error(format!("{message}; nothing was imported."))
         }

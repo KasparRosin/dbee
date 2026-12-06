@@ -2559,3 +2559,54 @@ fn a_new_database_is_made_from_template0() {
         assert_eq!(psql_on(server, &name, "SELECT count(*) FROM public.t"), "1", "{}", server.name);
     }
 }
+
+/// A gzipped file of `head`, then `fill` repeated to `mib` MiB, then `tail`: one gzip member each,
+/// the filling's member written `mib` times, so that a file of a few hundred KiB unpacks to more
+/// than `mib` MiB.
+fn gz_filled(dir: &Path, head: &str, fill: &str, mib: usize, tail: &str) -> PathBuf {
+    std::fs::create_dir_all(dir).unwrap();
+    let gz = |name: &str, text: &[u8]| {
+        let p = dir.join(name);
+        std::fs::write(&p, text).unwrap();
+        let out = std::process::Command::new("gzip").arg("-kf").arg(&p).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        std::fs::read(format!("{}.gz", p.display())).unwrap()
+    };
+    let one = gz("fill", fill.repeat((1 << 20) / fill.len()).as_bytes());
+    let mut all = gz("head", head.as_bytes());
+    for _ in 0..mib {
+        all.extend_from_slice(&one);
+    }
+    all.extend(gz("tail", tail.as_bytes()));
+    let path = dir.join("filled.sql.gz");
+    std::fs::write(&path, all).unwrap();
+    path
+}
+
+/// A gzipped file of under a MiB that unpacks to one INSERT of 250 MiB of `,(1)`, four tokens in
+/// four bytes: `database.inspectFile` and `database.import` refuse it by its line, in seconds,
+/// having read no more of it than the cap of tokens takes, and nothing is made. The same file with
+/// a SQLite dump's head is refused alike.
+#[test]
+fn a_statement_of_too_many_tokens_is_refused_at_inspection_and_import() {
+    require_testdb!();
+    for server in [pg14(), pgnew()] {
+        let mut s = on(server);
+        let (name, _drop, _one) = new_database(server);
+        let dir = file(&s, "dense");
+        for (k, head) in [format!("{PG_HEAD}CREATE TABLE public.t (a int);\nINSERT INTO public.t VALUES (1)"), "PRAGMA foreign_keys=OFF;\nBEGIN TRANSACTION;\nCREATE TABLE t(a);\nINSERT INTO t VALUES(1)".to_owned()].iter().enumerate() {
+            let path = gz_filled(&dir.join(k.to_string()), head, ",(1)", 250, &format!(";\n{PG_END}"));
+            assert!(std::fs::metadata(&path).unwrap().len() < 1 << 20);
+            let want = format!("line {}: the statement has more than 17825792 words, numbers, names and signs", head.matches('\n').count() + 1);
+            let started = std::time::Instant::now();
+            let e = s.run_blocking("database.inspectFile", json!({ "path": path }), T).map(|f| panic!("{}: {f}", server.name)).unwrap_err();
+            assert!(e.to_string().contains(&want), "{} file {k}: {e}", server.name);
+            assert!(started.elapsed() < std::time::Duration::from_secs(60), "{}: {:?}", server.name, started.elapsed());
+            if k == 0 {
+                let e = import_err(&mut s, json!({ "path": path, "into": "new", "name": name }));
+                assert!(e.to_string().contains(&want), "{}: {e}", server.name);
+                assert_eq!(ours(server), Vec::<String>::new(), "{}: nothing was made", server.name);
+            }
+        }
+    }
+}
