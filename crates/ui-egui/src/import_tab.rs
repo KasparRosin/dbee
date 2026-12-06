@@ -853,7 +853,7 @@ fn new_table_part(
                     let on = !c.key;
                     let list: Vec<NewColumn> = nt.columns.iter().enumerate().map(|(m, o)| NewColumn { key: on && m == n, ..o.clone() }).collect();
                     let moved = NewTable { columns: list, ..nt.clone() };
-                    change = Some(preview(new_columns(&moved, &names, None), nt.add_id && !on));
+                    change = Some(preview(new_columns(&moved, &names, None), !on));
                 }
                 let mut include = c.include;
                 let i = ui.add_sized(vec2(COLUMNS_INCLUDE_W + 32.0, COLUMNS_ROW_H), Checkbox::new(&mut include, ""));

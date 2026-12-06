@@ -514,6 +514,21 @@ fn key_moves_and_include_leaves_a_column_out() {
     assert_eq!(ui.value("import-grid")["columns"], json!(4), "four columns in the preview");
 }
 
+/// KEY turned off on the only key column brings dbee's added key back: a new table never ends up
+/// without a key unless the user leaves out the added column itself.
+#[test]
+fn turning_the_key_off_brings_the_added_key_back() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = new_table_page(db);
+    assert_eq!(ui.value("newtable-key-0"), json!(true), "`id` is the key");
+    ui.click("newtable-key-0");
+    ui.until("the added key back", |ui| ui.document()["import"]["draft"]["newTable"]["addId"] == json!(true));
+    ui.frame();
+    assert_eq!(ui.value("newtable-key-id"), json!(true), "the added column is the key");
+    let cols = ui.document()["import"]["draft"]["newTable"]["columns"].clone();
+    assert!(cols.as_array().into_iter().flatten().all(|c| c["key"] == json!(false)), "no file column is the key: {cols}");
+}
+
 /// A TYPE chosen in COLUMNS reaches `import.preview` with the whole list, and the column shows
 /// the draft's type once it is read.
 #[test]
