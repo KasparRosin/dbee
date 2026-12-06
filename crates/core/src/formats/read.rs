@@ -393,10 +393,15 @@ mod tests {
             for bad in [&b"\xC0\xAF"[..], b"\xED\xA0\x80", b"\xF4\x90\x80\x80", b"\xE2\x82x", b"\x80", b"\xF8"] {
                 assert_eq!(all(bad, step).unwrap_err().kind, ReadErrorKind::NotUtf8, "{bad:?}");
             }
-            // A character the file's end cuts, where it starts: the file was cut.
-            for cut in [&b"ab\nc\xC3"[..], b"ab\nc\xE2\x82", b"ab\nc\xF0\x9F\x90"] {
+            // A character the file's end cuts, where it starts, in a file that holds UTF-8 letters
+            // before it: the file was cut. Without one before it, the last byte may as well be a
+            // letter of another encoding: a byte that is not UTF-8.
+            for cut in [&b"\xC3\xA9b\nc\xC3"[..], b"\xC3\xA9b\nc\xE2\x82", b"\xC3\xA9b\nc\xF0\x9F\x90"] {
                 let e = all(cut, step).unwrap_err();
                 assert_eq!((e.line, e.byte, e.kind), (2, 2, ReadErrorKind::Cut("UTF-8")), "{cut:?} step {step}");
+                let ascii = [&b"ab"[..], cut.get(2..).unwrap()].concat();
+                let e = all(&ascii, step).unwrap_err();
+                assert_eq!((e.line, e.byte, e.kind), (2, 2, ReadErrorKind::NotUtf8), "{ascii:?} step {step}");
                 // The same bytes and one more character: not cut, a wrong byte.
                 let more = [cut, b"x"].concat();
                 assert_eq!(all(&more, step).unwrap_err().kind, ReadErrorKind::NotUtf8, "{more:?} step {step}");

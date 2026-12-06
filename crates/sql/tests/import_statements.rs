@@ -84,7 +84,7 @@ fn preselect_keys_per_dialect() {
     );
     assert_eq!(
         got(Dialect::MySql),
-        "SELECT dbee_v.`dbee_n` FROM (SELECT 0 AS `dbee_n`, '1' AS `id` UNION ALL SELECT 1, '5') AS dbee_v JOIN `shop`.`prices` AS dbee_t ON dbee_t.`id` = dbee_v.`id` ORDER BY dbee_v.`dbee_n` FOR UPDATE"
+        "SELECT dbee_v.`dbee_n` FROM (SELECT 0 AS `dbee_n`, 1 AS `id` UNION ALL SELECT 1, 5) AS dbee_v JOIN `shop`.`prices` AS dbee_t ON dbee_t.`id` = dbee_v.`id` ORDER BY dbee_v.`dbee_n` FOR UPDATE"
     );
     assert_eq!(
         got(Dialect::Sqlite),
@@ -114,8 +114,32 @@ fn update_join_union_mysql() {
     let rows = vec![row(&[Some("1"), Some("a")]), row(&[Some("2"), None])];
     assert_eq!(
         update_rows(Dialect::MySql, &t(), &[&i], &[&n], &rows).unwrap().unwrap(),
-        "UPDATE `shop`.`prices` AS dbee_t JOIN (SELECT '1' AS `id`, 'a' AS `note` UNION ALL SELECT '2', NULL) AS dbee_v ON dbee_t.`id` = dbee_v.`id` SET dbee_t.`note` = dbee_v.`note`"
+        "UPDATE `shop`.`prices` AS dbee_t JOIN (SELECT 1 AS `id`, 'a' AS `note` UNION ALL SELECT 2, NULL) AS dbee_v ON dbee_t.`id` = dbee_v.`id` SET dbee_t.`note` = dbee_v.`note`"
     );
+}
+
+/// On MySQL and MariaDB a number column compared with a string compares both as doubles, which
+/// calls 1400000000000000001 and 1400000000000000002 equal: a number key goes into the batch's
+/// rows as an exact number (an exponent written out), on an exact type a value that is not a
+/// number is refused, and a float column's key stays a literal (it is compared as a double anyway).
+#[test]
+fn mysql_number_keys_are_exact_numbers() {
+    let big = col("id", "bigint", TypeClass::Number);
+    let wide = col("id", "decimal(30,0)", TypeClass::Number);
+    let float = col("id", "double", TypeClass::Number);
+    let keys = |v: &[&str]| v.iter().map(|k| row(&[Some(k)])).collect::<Vec<_>>();
+    let got = |c: &ColumnInfo, v: &[&str]| preselect_keys(Dialect::MySql, &t(), &[c], &keys(v));
+    let sql = got(&big, &["1400000000000000002", "+7", "-12", "1.5e3", "25e-1", "007"]).unwrap();
+    assert!(sql.contains("SELECT 0 AS `dbee_n`, 1400000000000000002 AS `id` UNION ALL SELECT 1, 7 UNION ALL SELECT 2, -12 UNION ALL SELECT 3, 1500 UNION ALL SELECT 4, 2.5 UNION ALL SELECT 5, 7)"), "{sql}");
+    let sql = got(&wide, &["123456789012345678901234567891"]).unwrap();
+    assert!(sql.contains("123456789012345678901234567891 AS `id`"), "{sql}");
+    for bad in ["NaN", "inf", "1e999", "x"] {
+        assert!(matches!(got(&big, &[bad]), Err(ImportSqlError::Cell { row: 0, .. })), "{bad}: {:?}", got(&big, &[bad]));
+    }
+    let sql = got(&float, &["1e300"]).unwrap();
+    assert!(sql.contains("'1e300' AS `id`"), "{sql}");
+    let update = update_rows(Dialect::MySql, &t(), &[&big], &[&note()], &[row(&[Some("1400000000000000002"), Some("a")])]).unwrap().unwrap();
+    assert!(update.contains("SELECT 1400000000000000002 AS `id`, 'a' AS `note`"), "{update}");
 }
 
 #[test]

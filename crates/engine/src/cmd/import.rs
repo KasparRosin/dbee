@@ -37,7 +37,7 @@ use dbee_sql::Dialect;
 use dbee_sql::ddl;
 use dbee_transfer::import::{
     BadMapping, FileKind, FileRead, KeyCheck, KeysToCheck, NewScan, Source, converted, match_columns, preview_new_on, preview_on, read_file,
-    scan_for_new_table,
+    read_file_seeing, scan_for_new_table,
 };
 
 #[cfg(feature = "fakes")]
@@ -502,7 +502,10 @@ fn table_import(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> 
         fold: dialect.column_key("A") == dialect.column_key("a"),
         nul_ok: dialect.literal("\0").is_ok(),
         same_key,
+        scan_bytes: dbee_transfer::import::SCAN_BYTES,
     };
+    #[cfg(feature = "fakes")]
+    let ask = ImportAsk { scan_bytes: s.scan_bytes.unwrap_or(ask.scan_bytes), ..ask };
     let stop = Arc::new(crate::jobs::Stop::default());
     let progress = Arc::new(dbee_driver::transfer::Progress::new(None, None, None));
     let open = crate::transfers::side::open_side_connection(s, connection, dbee_driver::Purpose::Transfer, Arc::clone(&stop))?;
@@ -535,6 +538,8 @@ struct ImportAsk {
     /// The engine stores a NUL in text.
     nul_ok: bool,
     same_key: Option<dbee_transfer::import::SameKey>,
+    /// How far the import's own scan of the file reads ([`dbee_transfer::import::SCAN_BYTES`]).
+    scan_bytes: u64,
 }
 
 /// The import's job: the file's columns read and matched as the preview matches them (the
@@ -548,8 +553,8 @@ async fn import_job(
 ) -> Result<Json, EngineError> {
     use dbee_transfer::import::{ImportFailed, ImportPlan, SameKey as Same, import_rows};
     let (path, kind, delimiter) = (ask.path.clone(), ask.file.kind, ask.file.delimiter);
-    let encoding = ask.file.encoding;
-    let read = crate::transfers::blocking(move || read_file(&path, kind, delimiter, PREVIEW_ROWS, encoding)).await?;
+    let (encoding, scan_bytes) = (ask.file.encoding, ask.scan_bytes);
+    let read = crate::transfers::blocking(move || read_file_seeing(&path, kind, delimiter, PREVIEW_ROWS, encoding, scan_bytes, None)).await?;
     let read = read.map_err(|e| file_refused(&ask.path, &e))?;
     if let Some(e) = &read.error {
         return Err(file_refused(&ask.path, e));

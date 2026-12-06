@@ -499,8 +499,27 @@ mod tests {
         // An open quote is where its field starts, not where the file ends.
         let e = read_all(b"a,b\n1,\"open\n", b',', ReadLimits::FILE).unwrap_err();
         assert_eq!((e.row, e.line, e.byte, e.kind), (Some(1), 2, 3, ReadErrorKind::OpenQuote));
+        // A quote left open with whole lines after it: a stray quote, not a file cut short.
         let e = read_all(b"a,b\n1,2\n3,\"open\nmore\nlines", b',', ReadLimits::FILE).unwrap_err();
+        assert_eq!((e.row, e.line, e.byte), (Some(2), 3, 3));
+        assert_ne!(e.kind, ReadErrorKind::OpenQuote, "{e}");
+        assert!(!e.to_string().contains("cut"), "{e}");
+        let e = read_all(b"a,b\n\"x,1\n2,3\n", b',', ReadLimits::FILE).unwrap_err();
+        assert_eq!((e.row, e.line, e.byte), (Some(1), 2, 1));
+        assert!(!e.to_string().contains("cut"), "{e}");
+        assert!(e.to_string().contains("not closed"), "{e}");
+        // Open on the file's last line, with or without a line break after it: the file was cut.
+        let e = read_all(b"a,b\n1,2\n3,\"open", b',', ReadLimits::FILE).unwrap_err();
         assert_eq!((e.row, e.line, e.byte, e.kind), (Some(2), 3, 3, ReadErrorKind::OpenQuote));
+        // A whole file whose last byte is a Windows-1252 letter (é) with nothing before it that is
+        // not ASCII: a byte that is not UTF-8, so the encoding is asked for; after a UTF-8 letter
+        // the same end is a cut character.
+        let e = read_all(b"a\nJos\xE9", b',', ReadLimits::FILE).unwrap_err();
+        assert_eq!((e.row, e.line, e.byte, e.kind), (Some(1), 2, 4, ReadErrorKind::NotUtf8));
+        let e = read_all(b"a\nJos\xC3", b',', ReadLimits::FILE).unwrap_err();
+        assert_eq!(e.kind, ReadErrorKind::NotUtf8);
+        let e = read_all(b"a\n\xC3\xBC\nJos\xE9", b',', ReadLimits::FILE).unwrap_err();
+        assert_eq!((e.row, e.line, e.byte, e.kind), (Some(2), 3, 4, ReadErrorKind::Cut("UTF-8")));
         let e = read_all(b"a,b\n1,2\n3,\"x\"y\n", b',', ReadLimits::FILE).unwrap_err();
         assert_eq!((e.row, e.line, e.byte, e.kind), (Some(2), 3, 6, ReadErrorKind::AfterQuote));
         // Not UTF-8: the line and the byte.
