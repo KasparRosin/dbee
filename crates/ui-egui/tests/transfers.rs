@@ -2598,3 +2598,56 @@ fn an_open_whose_export_outlives_the_wait_stays_on_the_old_database() {
     assert_eq!(ui.value("status-connection"), json!(connection));
     ui.execute("export.cancel", json!({}));
 }
+
+/// Unarmed, a mysqldump file into a new database through Import Database… on MySQL and on MariaDB
+/// (the newest): the file read and its facts said, NEW DATABASE with a typed NAME, IMPORT, the
+/// notice, and there the table holds the file's rows, a NULL and a letter past ASCII among them;
+/// every other database of the server is as it was.
+#[test]
+fn a_mysqldump_file_imports_into_a_new_mysql_or_mariadb_database() {
+    let db = dbee_testkit::require_testdb!();
+    for name in ["mysql80", "mariadbnew"] {
+        let server = db.server(name).unwrap();
+        let t = dbee_testkit::target(server);
+        let made = dbee_testkit::unique("m4_win");
+        let _drop = dbee_testkit::DropAtEnd::new(server, [format!("DATABASE IF EXISTS `{made}`")]);
+        let before = dbee_testkit::mysql(server, "SHOW DATABASES").unwrap();
+        let mut ui = connected_to_target(db, &t, None, egui::vec2(1400.0, 900.0));
+        let path = ui.home.home.join("parts.sql");
+        let body = "CREATE TABLE `parts` (`id` int NOT NULL, `label` varchar(20) DEFAULT NULL, PRIMARY KEY (`id`));\n\
+                    INSERT INTO `parts` VALUES (1,'bolt'),(2,'nut é'),(3,NULL);\n";
+        std::fs::write(
+            &path,
+            format!(
+                "-- MySQL dump 10.13  Distrib 8.0.46, for Linux (x86_64)\n--\n-- Host: 127.0.0.1    Database: shop\n\
+                 -- ------------------------------------------------------\n-- Server version\t8.0.46\n\n\
+                 /*!40101 SET NAMES utf8mb4 */;\n{body}\n-- Dump completed on 2026-12-06 06:00:00\n"
+            ),
+        )
+        .unwrap();
+        import_file(&mut ui, &path);
+        let facts = ui.value("dialog-file-facts");
+        assert!(facts.as_str().is_some_and(|f| f.starts_with("Plain SQL of shop from MySQL 8.0.46")), "{name}: {facts}");
+        ui.click("dialog-into-new");
+        ui.until("NAME", |ui| ui.tag("dialog-name").is_some());
+        ui.focus("dialog-name");
+        ui.ctrl("A");
+        ui.text(&made);
+        ui.frame();
+        assert_eq!(ui.value("dialog-name"), json!(made), "{name}");
+        ui.until("IMPORT on", |ui| enabled(ui, "dialog-ok"));
+        ui.click("dialog-ok");
+        let ended = |ui: &mut Ui| ui.tag("notice").is_some_and(|n| n["value"].as_str().is_some_and(|s| !s.starts_with("Importing")));
+        ui.until("the import's notice", ended);
+        assert_eq!(ui.value("notice"), json!(format!("Imported into the new database {made}.")), "{name}");
+        query_on(&mut ui, &format!("select id, label from `{made}`.parts order by id"));
+        assert_eq!(cells(&mut ui, 3, 2), [["1", "bolt"], ["2", "nut é"], ["3", "NULL"]], "{name}: the file's rows, there");
+        drop(ui);
+        let after = dbee_testkit::mysql(server, "SHOW DATABASES").unwrap();
+        let mut want: Vec<&str> = before.lines().chain([made.as_str()]).collect();
+        want.sort_unstable();
+        let mut got: Vec<&str> = after.lines().collect();
+        got.sort_unstable();
+        assert_eq!(got, want, "{name}: one database more, the new one");
+    }
+}
