@@ -985,11 +985,10 @@ fn m4_commands_answer_comes_later() {
     s.state.active = Some(query);
     // `table.export`, `schema.exportTables`, `query.export` (`crates/engine/tests/export.rs`,
     // `query_export.rs`), `table.import` and `schema.importNewTable` (`import.rs`), `database.findTools`
-    // and `database.setTool` (`cmd::database`'s tests) and `database.inspectFile`
-    // (`crates/engine/tests/database_import.rs`) run.
+    // and `database.setTool` (`cmd::database`'s tests), `database.inspectFile` and
+    // `database.import` on PostgreSQL (`crates/engine/tests/database_import.rs`) run.
     let runs = [
         ("import.preview", json!({ "tab": import.0, "path": "/tmp/in.csv", "encoding": "windows-1257", "rows": 100 })),
-        ("database.import", json!({ "path": "/tmp/shop.dump", "into": "replace" })),
         ("database.undoInterrupted", json!({ "journal": "1" })),
     ];
     for (id, params) in runs {
