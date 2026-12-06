@@ -11,7 +11,7 @@ use std::sync::atomic::Ordering;
 
 use dbee_config::{ConnectionConfig, DbKind};
 use dbee_driver::transfer::{Progress, Step};
-use dbee_driver::{ApplyGate, Driver, Purpose, Target};
+use dbee_driver::{ApplyGate, Connection, Driver, Limits, Purpose, Target};
 use dbee_dump::exec::{self, Exec, SqliteFilter};
 use dbee_dump::inspect::{self, Inspected, Kind};
 use dbee_sql::dumpfilter::trailer::Maker;
@@ -21,7 +21,7 @@ use super::import::exec_failed;
 use super::inspect::{mismatch, read_failed};
 use super::{DatabaseError, MadeBy};
 use crate::jobs::Stop;
-use crate::transfers::{Started, TransferError, TransferFrom, TransferKind, Words, cancelled, db_failed};
+use crate::transfers::{Started, TransferError, TransferFrom, TransferKind, Warning, WarningCode, Words, cancelled, db_failed};
 use crate::{ConnectionId, EngineError, Json, Outcome, Session, Which};
 
 /// What the command decided, for the job.
@@ -152,6 +152,13 @@ async fn into_file(
         return Err(cancelled());
     }
     let conn = driver.connect(target).await.map_err(|e| db_failed(&e))?;
+    // A dump turns the foreign-key check off (`PRAGMA foreign_keys=OFF`, which the allowlist
+    // takes as framing): its rows go in as the database had them, those that reference nothing
+    // among them, as the `sqlite3` shell loads them. Outside a transaction, before the run's.
+    if let Err(e) = conn.import_statement(b"PRAGMA foreign_keys = OFF").await {
+        conn.close().await;
+        return Err(db_failed(&e));
+    }
     let mut filter = SqliteFilter;
     let gate = ApplyGate::default();
     let mut running = std::pin::pin!(exec::run(Exec { conn: conn.as_ref(), file: &plan.path, maker, filter: &mut filter, progress, gate: &gate }));
@@ -173,6 +180,7 @@ async fn into_file(
         }
     };
     progress.bytes.store(std::fs::metadata(&plan.path).map(|m| m.len()).unwrap_or(0), Ordering::Relaxed);
+    let warnings: Vec<Warning> = dangling(conn.as_ref()).await.into_iter().collect();
     Ok(json!({
         "into": "new",
         "database": Json::Null,
@@ -180,8 +188,35 @@ async fn into_file(
         "path": plan.path,
         "statements": done.statements,
         "rows": done.rows,
-        "warnings": [],
+        "warnings": warnings,
         "tool": Json::Null,
         "replaced": Json::Null,
     }))
+}
+
+/// The `foreignKeyDamagedInFile` warning of the new file when rows of it reference nothing
+/// through their foreign keys: how many, and the first one's table and parent. `None` when every
+/// row references something, or when the check could not be read (the import is done either way).
+async fn dangling(conn: &dyn Connection) -> Option<Warning> {
+    let limits = Limits { max_rows: 1, max_bytes: 64 * 1024 };
+    let sql = "SELECT count(*), (SELECT \"table\" FROM pragma_foreign_key_check LIMIT 1), \
+               (SELECT parent FROM pragma_foreign_key_check LIMIT 1) FROM pragma_foreign_key_check";
+    let r = match conn.run_untyped(sql, limits).await {
+        Ok(r) => r,
+        Err(e) => {
+            log::warn!("the new file's foreign keys could not be checked: {e}");
+            return None;
+        }
+    };
+    let mut row = r.rows.into_iter().next()?.into_iter();
+    let count = row.next().flatten().filter(|n| n != "0")?;
+    let (table, parent) = (row.next().flatten().unwrap_or_default(), row.next().flatten().unwrap_or_default());
+    Some(Warning {
+        code: WarningCode::ForeignKeyDamagedInFile,
+        object: Some(format!("main.{table}")),
+        message: format!(
+            "{count} row(s) of the file's tables reference nothing through their foreign keys (first: {table} \u{2192} {parent}); \
+             they were imported as the file has them."
+        ),
+    })
 }
