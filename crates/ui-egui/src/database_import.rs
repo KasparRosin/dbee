@@ -99,6 +99,9 @@ pub(crate) struct ImportForm {
     focused: bool,
     /// CHOOSE TOOL… and CHANGE.
     pub(crate) tool_pick: ToolPick,
+    /// An interrupted replace of this database is listed (`State::leftovers`): REPLACE waits for
+    /// its UNDO.
+    pub(crate) interrupted: bool,
 }
 
 impl ImportForm {
@@ -140,11 +143,17 @@ impl ImportForm {
             keep_owners: false,
             focused: false,
             tool_pick: ToolPick::default(),
+            interrupted: false,
         }
     }
 
     pub(crate) fn connection(&self) -> &Json {
         &self.connection
+    }
+
+    /// The database the file goes into.
+    pub(crate) fn database(&self) -> &str {
+        &self.database
     }
 
     fn mysql(&self) -> bool {
@@ -236,6 +245,9 @@ impl ImportForm {
             return Some(why.to_string());
         }
         let Some(into) = self.into else { return Some(CHOOSE_INTO.to_owned()) };
+        if into == "replace" && self.interrupted {
+            return Some(format!("An earlier import into {} was interrupted: undo it first.", self.database));
+        }
         if into == "new" && !self.sqlite() && self.name.trim().is_empty() {
             return Some(NO_NAME.to_owned());
         }
@@ -782,5 +794,25 @@ mod tests {
         assert!(p.get("name").is_none() && p.get("database").is_none(), "PostgreSQL replaces the open database");
         form.ticked = vec![false];
         assert_eq!(form.params(), Err(TICK_ONE.to_owned()));
+    }
+
+    /// While an interrupted replace of this database waits for UNDO, REPLACE is off with the
+    /// reason; NEW DATABASE is not.
+    #[test]
+    fn replace_waits_for_the_undo_of_an_interrupted_one() {
+        let home = dbee_testkit::temp_home(None, None);
+        let data = json!({ "connection": 1, "database": "app-db-1", "folder": home.home });
+        let mut form = ImportForm::new(&data, Some(DbKind::MySql), ("App", "MySQL 8.4.3"), "", None, None);
+        let path = home.home.join("app.sql");
+        std::fs::write(&path, b"-- MySQL dump").unwrap();
+        form.file.text = path.display().to_string();
+        form.inspected(&path.display().to_string(), &Ok(plain()));
+        form.into = Some("replace");
+        assert!(form.params().is_ok(), "nothing listed: REPLACE may run");
+        form.interrupted = true;
+        assert_eq!(form.params(), Err("An earlier import into app-db-1 was interrupted: undo it first.".to_owned()));
+        form.into = Some("new");
+        form.name = "app_copy".into();
+        assert!(form.params().is_ok(), "a new database is not held up");
     }
 }

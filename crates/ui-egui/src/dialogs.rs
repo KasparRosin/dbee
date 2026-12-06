@@ -885,7 +885,7 @@ fn export_database(app: &mut DbeeApp, ctx: &egui::Context) {
         tool = Tool::Failed(why);
     }
     let asked = {
-        let DbeeApp { view, tags, .. } = app;
+        let DbeeApp { view, tags, session, .. } = app;
         let Some(Dialog::ExportDatabase(form)) = view.dialog.as_mut() else { return };
         crate::database_dialogs::draw(ctx, form, &tool, &mut view.pick, tags)
     };
@@ -920,6 +920,8 @@ fn export_database(app: &mut DbeeApp, ctx: &egui::Context) {
             app.notice_again(Kind::Success, "Copied");
         }
         Asked::Export(params) => match app.start_or_refused("database.export", params) {
+        let connection = form.connection().as_u64();
+        form.interrupted = session.state().leftovers.iter().any(|l| Some(l.connection.0) == connection && l.target == form.database());
             Ok(job) => {
                 if let (Some(job), Some(Dialog::ExportDatabase(form))) = (job, app.view.dialog.take()) {
                     app.view.sent_database = Some((job, form));
