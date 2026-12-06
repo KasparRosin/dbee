@@ -209,13 +209,20 @@ pub(crate) fn said(draft: &ImportDraft) -> Said {
     // The first problem the preview or the scan found.
     let shown = draft.rows.len() as u64;
     let problem = draft.scan.problems.first();
+    // A problem without a column is the row's as read: it names the row and the file's line.
     let band = problem.map(|p| {
-        let heading = if p.row <= shown { format!("Row {} can't be stored", p.row) } else { format!("Row {} can't be read", p.row) };
+        let read = p.column.is_empty() || p.row > shown;
+        let heading = if read { format!("Row {} can't be read", p.row) } else { format!("Row {} can't be stored", p.row) };
         let more = draft.scan.problems.len().saturating_sub(1);
         let tail = if more > 0 { format!(", and {more} more") } else { String::new() };
-        (heading, format!("{}: {}{tail}", p.column, p.message))
+        let message = match (p.column.as_str(), p.line) {
+            ("", Some(line)) => format!("Line {line} of the file: {}{tail}", p.message),
+            ("", None) => format!("{}{tail}", p.message),
+            (column, _) => format!("{column}: {}{tail}", p.message),
+        };
+        (heading, message)
     });
-    let failed = problem.filter(|p| p.row >= 1 && p.row <= shown).and_then(|p| {
+    let failed = problem.filter(|p| p.row >= 1 && p.row <= shown && !p.column.is_empty()).and_then(|p| {
         let column = from.iter().position(|f| f.table == p.column).or_else(|| {
             let file = draft.file_columns.iter().find(|f| f.name == p.column)?.index;
             from.iter().position(|f| f.index == Some(file))

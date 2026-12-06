@@ -229,6 +229,41 @@ fn a_value_that_cant_be_stored_shows_the_band_and_the_cell() {
     assert!(!enabled(&mut ui, "import-run"));
 }
 
+/// A draft of `names` columns, matched by name, one row read, and `problems` from its scan.
+fn draft_of(names: &[&str], problems: Json) -> Json {
+    let cols: Vec<Json> = names
+        .iter()
+        .map(|n| json!({ "name": n, "typeLabel": "text", "notNull": false, "hasDefault": false, "generated": false, "key": false }))
+        .collect();
+    let files: Vec<Json> = names.iter().enumerate().map(|(i, n)| json!({ "index": i, "name": n, "example": "x" })).collect();
+    let applied: Vec<Json> = names.iter().enumerate().map(|(i, n)| json!({ "table": n, "from": i })).collect();
+    let row: Vec<Json> = names.iter().map(|n| json!(format!("{n} 1"))).collect();
+    let used = json!({ "delimiter": ",", "decimal": "point", "dates": "ymd", "datesAmbiguous": false, "bom": false });
+    json!({
+        "seq": 1, "path": "/tmp/names.csv", "bytes": 10, "format": "csv", "detected": used, "used": used,
+        "fileColumns": files, "tableColumns": cols, "byName": applied, "applied": applied, "unused": [], "needsValue": [],
+        "scan": { "records": 9, "complete": true, "problems": problems }, "key": null, "sameKey": "stop", "rows": [row]
+    })
+}
+
+/// A problem the scan found without a column (a row with too many fields) is the row's as read:
+/// the band names the row and the file's line, and no cell is marked.
+#[test]
+fn a_problem_without_a_column_says_its_row_and_line() {
+    let db = dbee_testkit::require_testdb!();
+    let problem = json!([{ "row": 7, "line": 9, "message": "it has 4 fields; the header has 2." }]);
+    let mut ui = page_with(db, draft_of(&["id", "name"], problem));
+    assert_eq!(
+        ui.value("import-band"),
+        json!({ "heading": "Row 7 can't be read", "message": "Line 9 of the file: it has 4 fields; the header has 2." })
+    );
+    drop(ui);
+    let problem = json!([{ "row": 1, "line": 2, "column": "", "message": "it has 3 fields; the header has 2." }]);
+    let mut ui2 = page_with(db, draft_of(&["id", "name"], problem));
+    assert_eq!(ui2.value("import-band")["heading"], json!("Row 1 can't be read"), "a row in view without a column is read, not stored");
+    assert!(ui2.inspect()["automation"].as_array().unwrap().iter().all(|w| w["value"]["failed"] != json!(true)), "no cell marked");
+}
+
 /// At 640 × 420 what stops the import (the note line, the band, IMPORT) is drawn inside the
 /// window without scrolling.
 #[test]
