@@ -1784,7 +1784,7 @@ fn close(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
 }
 
 /// The `accept` param: the `what`s of [`Loss`] a confirmation covers.
-fn accepted(params: &Json) -> Result<Vec<&'static str>, EngineError> {
+pub(crate) fn accepted(params: &Json) -> Result<Vec<&'static str>, EngineError> {
     let Some(items) = p::opt_array(params, "accept")? else { return Ok(Vec::new()) };
     items
         .iter()

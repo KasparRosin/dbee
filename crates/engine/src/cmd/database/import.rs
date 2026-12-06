@@ -68,7 +68,7 @@ pub(super) fn start(s: &mut Session, plan: NewDatabase) -> Result<Outcome, Engin
         stop: Arc::clone(&stop),
         progress: Arc::clone(&progress),
     };
-    let work = async move { run(plan, control, target, &stop, &progress).await };
+    let work = move |_: crate::JobId| async move { run(plan, control, target, &stop, &progress).await };
     let job = crate::transfers::start(s, "database.import", t, work, |_| {});
     Ok(Outcome::Started(job))
 }

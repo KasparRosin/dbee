@@ -105,7 +105,7 @@ pub(crate) const SPECS: &[CommandSpec] = &[
         label: "Open Database",
         menu: &[],
         shortcut: None,
-        params: "{connection?, database, force?}",
+        params: "{connection?, database, force?, accept?}",
         enabled: connected,
         run: open_database,
         journal: false,
@@ -809,7 +809,8 @@ fn undo_interrupted(s: &mut Session, params: &Json) -> Result<Outcome, EngineErr
 /// with only `database` changed, opened
 /// unsaved under a new id with the credentials the closing connection holds in memory, then the
 /// secret store's for the saved connection (whose rule does not compare the database). Asks
-/// `connection.close`'s questions first, unless `force`.
+/// `connection.close`'s one question first (`needsConfirm` `closeLoses`), unless `force` or
+/// `accept` names every loss pending.
 fn open_database(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
     let id = needed_connection(s, params)?;
     let database = p::str(params, "database")?;
@@ -817,11 +818,13 @@ fn open_database(s: &mut Session, params: &Json) -> Result<Outcome, EngineError>
         return Err(bad("`database` must name a database"));
     }
     let force = p::bool_or(params, "force", false)?;
+    let accept = super::connection::accepted(params)?;
     if s.state.connection(Which::Id(id)).is_some_and(|c| c.config.kind == DbKind::Sqlite) {
         return Err(bad("a SQLite connection is one database file: there is no other database to open on it"));
     }
     if !force {
-        super::connection::close_questions(s, id, &format!("Open {database}?"), false)?;
+        // Closing the connection rolls back a transaction on it: accepting it is enough.
+        super::connection::close_questions(s, id, &format!("Open {database}?"), &accept, false)?;
     }
     let c = s.state.connection(Which::Id(id)).ok_or_else(|| bad("no open connection"))?;
     let config = dbee_config::ConnectionConfig { database: database.to_owned(), ..c.config.clone() };

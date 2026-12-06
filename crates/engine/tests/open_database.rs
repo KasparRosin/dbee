@@ -29,7 +29,9 @@ fn open_database_asks_the_close_questions() {
     open(&mut s, json!({ "id": id }));
     s.execute("tab.newQuery", json!({ "text": "select 1" })).unwrap();
     let e = s.run_blocking("connection.openDatabase", json!({ "database": "postgres" }), T).unwrap_err();
-    assert_eq!((e.code(), e.data()), ("needsConfirm", json!({ "what": "queryText" })), "{e}");
+    assert_eq!(e.code(), "needsConfirm", "{e}");
+    assert_eq!(e.data()["what"], "closeLoses", "{}", e.data());
+    assert_eq!(e.data()["losses"], json!([{ "what": "queryText", "tabs": 1 }]), "{}", e.data());
     assert!(e.to_string().starts_with("Open postgres?"), "{e}");
     // The question closed nothing and opened nothing.
     assert_eq!(only(&s)["database"], "dbee");
@@ -124,4 +126,32 @@ fn open_database_acts_only_on_the_connection_it_names() {
     assert_eq!((c["connection"].clone(), c["database"].clone()), (second.clone(), json!("dbee")), "{c}");
     let r = s.run_blocking("connection.openDatabase", json!({ "connection": second, "database": "postgres" }), T).unwrap();
     assert_eq!(r["connection"]["database"], "postgres", "{r}");
+}
+
+#[test]
+fn open_database_asks_once_for_every_loss() {
+    require_testdb!();
+    let mut s = session();
+    open(&mut s, json!({ "config": pg14_config(), "password": pw() }));
+    s.execute("tab.newQuery", json!({ "text": "BEGIN" })).unwrap();
+    s.run_blocking("query.run", json!({}), T).unwrap();
+    assert!(only(&s)["transaction"].is_object(), "{}", only(&s));
+    let e = s.run_blocking("connection.openDatabase", json!({ "database": "postgres" }), T).unwrap_err();
+    assert_eq!((e.code(), e.data()["what"].clone()), ("needsConfirm", json!("closeLoses")), "{e}");
+    let mut whats: Vec<String> = e.data()["losses"].as_array().unwrap().iter().map(|l| l["what"].as_str().unwrap().to_owned()).collect();
+    whats.sort();
+    assert_eq!(whats, ["openTransaction", "queryText"], "{}", e.data());
+    assert!(e.to_string().starts_with("Open postgres?"), "{e}");
+    // The question ended nothing and opened nothing.
+    assert_eq!(only(&s)["database"], "dbee");
+    assert!(only(&s)["transaction"].is_object(), "{}", only(&s));
+    // One loss accepted of two: asked again.
+    let e = s.run_blocking("connection.openDatabase", json!({ "database": "postgres", "accept": ["queryText"] }), T).unwrap_err();
+    assert_eq!(e.data()["what"], "closeLoses", "{e}");
+    assert_eq!(only(&s)["database"], "dbee");
+    let r = s
+        .run_blocking("connection.openDatabase", json!({ "database": "postgres", "accept": ["openTransaction", "queryText"] }), T)
+        .unwrap_or_else(|e| panic!("{e} [{}]", e.code()));
+    assert_eq!(r["connection"]["database"], "postgres", "{r}");
+    assert_eq!(only(&s)["transaction"], Json::Null);
 }
