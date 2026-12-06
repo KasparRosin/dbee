@@ -402,6 +402,8 @@ fn read_as(draft: &ImportDraft) -> Json {
 fn encoding_param(found: &EncodingFound) -> Option<&'static str> {
     match found {
         EncodingFound::Utf16 => Some("utf-16"),
+        EncodingFound::Utf16Le => Some("utf-16le"),
+        EncodingFound::Utf16Be => Some("utf-16be"),
         EncodingFound::Windows1252 => Some("windows-1252"),
         EncodingFound::Windows1257 => Some("windows-1257"),
         _ => None,
@@ -817,17 +819,24 @@ fn read_as_pair(ui: &mut egui::Ui, id: TabId, pair: ReadAs, draft: &ImportDraft,
             };
             let mut chosen = None;
             let r = Dropdown::new(("import-encoding", id.0), &shown).width(ENCODING_W).muted(unread).error(unread).show(ui, |ui| {
-                for &e in dbee_engine::cmd::import::ENCODINGS {
+                // The encodings the engine reads, as its draft lists them; a draft without the
+                // list (a canned one of the test fakes) offers every encoding the engine names.
+                let listed: Vec<&str> = if draft.encodings.is_empty() {
+                    dbee_engine::cmd::import::ENCODINGS.to_vec()
+                } else {
+                    draft.encodings.iter().map(String::as_str).collect()
+                };
+                for e in listed {
                     let item = ui.add(Item::new(&word(e)).choice(Some(now == Some(e))));
                     tags.tag(&format!("import-encoding-{e}"), &item);
                     if item.clicked() {
-                        chosen = Some(e);
+                        chosen = Some(e.to_owned());
                         ui.close();
                     }
                 }
             });
             tags.tag_value("import-encoding", &r.response, json!(now));
-            chosen.filter(|c| Some(*c) != now).map(str::to_owned)
+            chosen.filter(|c| Some(c.as_str()) != now)
         }
         ReadAs::Delimiter => {
             let now = draft.used.delimiter.unwrap_or(',');
@@ -1574,6 +1583,10 @@ mod tests {
         assert_eq!(read_as(&draft(j.clone()))["encoding"], json!("windows-1257"));
         j["encoding"] = json!("utf16");
         assert_eq!(read_as(&draft(j.clone()))["encoding"], json!("utf-16"));
+        j["encoding"] = json!("utf16le");
+        assert_eq!(read_as(&draft(j.clone()))["encoding"], json!("utf-16le"));
+        j["encoding"] = json!("utf16be");
+        assert_eq!(read_as(&draft(j.clone()))["encoding"], json!("utf-16be"));
         for e in [json!("utf8"), json!("utf8Bom"), json!({ "notUtf8": { "line": 3, "byte": 17 } })] {
             j["encoding"] = e.clone();
             assert!(read_as(&draft(j.clone())).get("encoding").is_none(), "{e}");
