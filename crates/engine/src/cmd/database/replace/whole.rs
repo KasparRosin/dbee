@@ -252,69 +252,102 @@ async fn no_outside_dependents(conn: &dyn Connection, made: &[Made]) -> Result<(
     let found = outside_dependents(conn, made).await?;
     let Some(one) = found.first() else { return Ok(()) };
     let shown = one.schema.as_ref().map_or_else(|| one.name.clone(), |s| format!("{s}.{}", one.name));
-    let why = format!(
-        "The {} {shown} depends on {}, which the file replaces, and is not in the file: export it with the rest, or drop it first",
-        one.kind, one.depends_on
-    );
+    let why = if one.kind == "extension" {
+        format!("The extension {shown} holds {}, which the file replaces: a replace never drops what an extension holds", one.depends_on)
+    } else {
+        format!(
+            "The {} {shown} depends on {}, which the file replaces, and is not in the file: export it with the rest, or drop it first",
+            one.kind, one.depends_on
+        )
+    };
     Err(refused(found, "exportDependents", why))
 }
 
 /// The objects outside the file that depend on one the file replaces, at most 100, each with
-/// what it depends on. A rule, a column default, a constraint, a trigger and a policy count as
-/// their table's (a view as itself); one whose table the file makes goes and comes with it. Then
-/// the relations outside the file that a drop of one it replaces would take along: reached from
-/// it through automatic dependencies (a partition, an owned sequence, an index), not as a part of
-/// something (a key's index, a table's TOAST table and its index), and not made by the file.
+/// what it depends on. What a `DROP` without `CASCADE` of the replaced objects removes is read
+/// first: the objects the file replaces and, at any depth, everything that depends on one of
+/// them automatically or internally (`pg_depend` types `a`, `i`, `P`, `S`). Of that, only parts of
+/// what the file makes may go: anything reached through an internal dependency (a table's TOAST
+/// table, its row and array types, a key's index, an identity's sequence, a view's rule), and a
+/// constraint, column default, trigger, policy or rule of a table that goes; an index,
+/// statistics object, sequence or partition index only when the file makes it (a partition's
+/// index also when the file makes its table). Everything else it would take along is named,
+/// whatever its class (a partition in another schema, an owned sequence, an index or statistics
+/// object the file does not make, a publication's hold on a table, a class dbee does not know).
+/// Then what depends on any of it normally (a view, a rule, a foreign key, a column default, a
+/// trigger, a policy, a routine with an SQL-standard body): the `DROP` would fail on it; a
+/// constraint, default, trigger, policy or rule counts as its table's (a view as itself), and one
+/// whose table goes is not named. Then an object the file replaces that belongs to an extension:
+/// named as the extension.
 pub(in crate::cmd::database) async fn outside_dependents(conn: &dyn Connection, made: &[Made]) -> Result<Vec<Dependent>, Failed> {
     let Some(list) = values(made)? else { return Ok(Vec::new()) };
     let class = |name: &str| format!("'pg_catalog.{name}'::pg_catalog.regclass::pg_catalog.oid");
-    let sql = format!(
-        "WITH f(s, n, k) AS (VALUES {list}), o AS ({SAME_NAMED}), \
-         d AS (SELECT d.refclassid, d.refobjid, \
-             CASE d.classid \
-               WHEN {rewrite} THEN (SELECT r.ev_class FROM pg_catalog.pg_rewrite r WHERE r.oid = d.objid) \
-               WHEN {attrdef} THEN (SELECT a.adrelid FROM pg_catalog.pg_attrdef a WHERE a.oid = d.objid) \
-               WHEN {constraint} THEN (SELECT CASE WHEN c.conrelid <> 0 THEN c.conrelid ELSE c.contypid END FROM pg_catalog.pg_constraint c WHERE c.oid = d.objid) \
-               WHEN {trigger} THEN (SELECT t.tgrelid FROM pg_catalog.pg_trigger t WHERE t.oid = d.objid) \
-               WHEN {policy} THEN (SELECT p.polrelid FROM pg_catalog.pg_policy p WHERE p.oid = d.objid) \
-               ELSE d.objid END AS owner, \
-             CASE \
-               WHEN d.classid IN ({rewrite}, {attrdef}, {trigger}, {policy}) THEN {pgclass} \
-               WHEN d.classid = {constraint} THEN (SELECT CASE WHEN c.conrelid <> 0 THEN {pgclass} ELSE {pgtype} END FROM pg_catalog.pg_constraint c WHERE c.oid = d.objid) \
-               ELSE d.classid END AS ownerclass \
-           FROM pg_catalog.pg_depend d JOIN o ON o.classid = d.refclassid AND o.objid = d.refobjid WHERE d.deptype = 'n') \
-         SELECT DISTINCT i.type, coalesce(i.schema, ''), coalesce(i.name, i.identity), r.identity \
-         FROM d, pg_catalog.pg_identify_object(d.ownerclass, d.owner, 0) i, pg_catalog.pg_identify_object(d.refclassid, d.refobjid, 0) r \
-         WHERE NOT EXISTS (SELECT 1 FROM o WHERE o.classid = d.ownerclass AND o.objid = d.owner) \
-         ORDER BY 2, 3, 1, 4 LIMIT 100",
-        rewrite = class("pg_rewrite"),
-        attrdef = class("pg_attrdef"),
-        constraint = class("pg_constraint"),
-        trigger = class("pg_trigger"),
-        policy = class("pg_policy"),
-        pgclass = class("pg_class"),
-        pgtype = class("pg_type"),
+    let (rewrite, attrdef, constraint, trigger, policy, pgclass, pgtype) = (
+        class("pg_rewrite"),
+        class("pg_attrdef"),
+        class("pg_constraint"),
+        class("pg_trigger"),
+        class("pg_policy"),
+        class("pg_class"),
+        class("pg_type"),
     );
-    let mut found = dependents(rows(conn, &sql).await?);
+    // What the DROPs remove: `c`, each row with the replaced object it comes from and whether it
+    // was reached through an internal dependency on the way.
+    let gone = format!(
+        "WITH RECURSIVE f(s, n, k) AS (VALUES {list}), o AS ({SAME_NAMED}), \
+         c(classid, objid, rootclass, rootid, edge, inside, depth) AS ( \
+           SELECT o.classid, o.objid, o.classid, o.objid, 'n'::\"char\", false, 0 FROM o \
+           UNION SELECT d.classid, d.objid, c.rootclass, c.rootid, d.deptype, c.inside OR d.deptype = 'i', c.depth + 1 FROM pg_catalog.pg_depend d \
+             JOIN c ON c.classid = d.refclassid AND c.objid = d.refobjid WHERE d.deptype IN ('a', 'i', 'P', 'S') AND c.depth < 8)"
+    );
+    let taken = format!(
+        "{gone} \
+         SELECT DISTINCT i.type, coalesce(i.schema, ''), coalesce(i.name, i.identity), r.identity \
+         FROM c, pg_catalog.pg_identify_object(c.classid, c.objid, 0) i, pg_catalog.pg_identify_object(c.rootclass, c.rootid, 0) r \
+         WHERE c.depth > 0 \
+           AND NOT EXISTS (SELECT 1 FROM o WHERE o.classid = c.classid AND o.objid = c.objid) \
+           AND NOT EXISTS (SELECT 1 FROM c x WHERE x.classid = c.classid AND x.objid = c.objid AND x.inside) \
+           AND c.classid NOT IN ({constraint}, {attrdef}, {trigger}, {policy}, {rewrite}) \
+           AND NOT (c.classid = {pgclass} AND c.edge IN ('P', 'S') AND EXISTS (SELECT 1 FROM pg_catalog.pg_index x \
+             JOIN o ON o.classid = {pgclass} AND o.objid = x.indrelid WHERE x.indexrelid = c.objid)) \
+         ORDER BY 2, 3, 1, 4 LIMIT {REPLACES_LISTED}"
+    );
+    let mut found = dependents(rows(conn, &taken).await?);
     if found.len() < REPLACES_LISTED {
-        let along = format!(
-            "WITH RECURSIVE f(s, n, k) AS (VALUES {list}), o AS ({SAME_NAMED}), \
-             t(classid, objid, rootclass, rootid, edge, inside, depth) AS ( \
-               SELECT d.classid, d.objid, d.refclassid, d.refobjid, d.deptype, d.deptype = 'i', 1 FROM pg_catalog.pg_depend d \
-                 JOIN o ON o.classid = d.refclassid AND o.objid = d.refobjid WHERE d.deptype IN ('a', 'i') \
-               UNION SELECT d.classid, d.objid, t.rootclass, t.rootid, d.deptype, t.inside OR d.deptype = 'i', t.depth + 1 FROM pg_catalog.pg_depend d \
-                 JOIN t ON t.classid = d.refclassid AND t.objid = d.refobjid WHERE d.deptype IN ('a', 'i') AND t.depth < 8) \
+        let normal = format!(
+            "{gone}, \
+             g AS (SELECT DISTINCT classid, objid, rootclass, rootid FROM c), \
+             d AS (SELECT g.rootclass, g.rootid, \
+                 CASE d.classid \
+                   WHEN {rewrite} THEN (SELECT r.ev_class FROM pg_catalog.pg_rewrite r WHERE r.oid = d.objid) \
+                   WHEN {attrdef} THEN (SELECT a.adrelid FROM pg_catalog.pg_attrdef a WHERE a.oid = d.objid) \
+                   WHEN {constraint} THEN (SELECT CASE WHEN c.conrelid <> 0 THEN c.conrelid ELSE c.contypid END FROM pg_catalog.pg_constraint c WHERE c.oid = d.objid) \
+                   WHEN {trigger} THEN (SELECT t.tgrelid FROM pg_catalog.pg_trigger t WHERE t.oid = d.objid) \
+                   WHEN {policy} THEN (SELECT p.polrelid FROM pg_catalog.pg_policy p WHERE p.oid = d.objid) \
+                   ELSE d.objid END AS owner, \
+                 CASE \
+                   WHEN d.classid IN ({rewrite}, {attrdef}, {trigger}, {policy}) THEN {pgclass} \
+                   WHEN d.classid = {constraint} THEN (SELECT CASE WHEN c.conrelid <> 0 THEN {pgclass} ELSE {pgtype} END FROM pg_catalog.pg_constraint c WHERE c.oid = d.objid) \
+                   ELSE d.classid END AS ownerclass \
+               FROM pg_catalog.pg_depend d JOIN g ON g.classid = d.refclassid AND g.objid = d.refobjid WHERE d.deptype = 'n') \
              SELECT DISTINCT i.type, coalesce(i.schema, ''), coalesce(i.name, i.identity), r.identity \
-             FROM t JOIN pg_catalog.pg_class c ON t.classid = {pgclass} AND c.oid = t.objid, \
-               pg_catalog.pg_identify_object(t.classid, t.objid, 0) i, pg_catalog.pg_identify_object(t.rootclass, t.rootid, 0) r \
-             WHERE t.edge = 'a' AND NOT t.inside AND c.relkind IN ('r', 'p', 'S', 'v', 'm', 'f', 'i', 'I') \
-               AND NOT EXISTS (SELECT 1 FROM o WHERE o.classid = t.classid AND o.objid = t.objid) \
-             ORDER BY 2, 3, 1, 4 LIMIT {REPLACES_LISTED}",
-            pgclass = class("pg_class"),
+             FROM d, pg_catalog.pg_identify_object(d.ownerclass, d.owner, 0) i, pg_catalog.pg_identify_object(d.rootclass, d.rootid, 0) r \
+             WHERE NOT EXISTS (SELECT 1 FROM c WHERE c.classid = d.ownerclass AND c.objid = d.owner) \
+             ORDER BY 2, 3, 1, 4 LIMIT {REPLACES_LISTED}"
         );
-        found.extend(dependents(rows(conn, &along).await?));
-        found.truncate(REPLACES_LISTED);
+        found.extend(dependents(rows(conn, &normal).await?));
     }
+    if found.len() < REPLACES_LISTED {
+        let members = format!(
+            "WITH f(s, n, k) AS (VALUES {list}), o AS ({SAME_NAMED}) \
+             SELECT DISTINCT 'extension', '', e.extname::text, i.identity FROM o \
+             JOIN pg_catalog.pg_depend d ON d.classid = o.classid AND d.objid = o.objid AND d.deptype = 'e' \
+             JOIN pg_catalog.pg_extension e ON e.oid = d.refobjid, pg_catalog.pg_identify_object(o.classid, o.objid, 0) i \
+             ORDER BY 3, 4 LIMIT {REPLACES_LISTED}"
+        );
+        found.extend(dependents(rows(conn, &members).await?));
+    }
+    found.truncate(REPLACES_LISTED);
     Ok(found)
 }
 
