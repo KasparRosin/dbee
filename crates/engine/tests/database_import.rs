@@ -584,6 +584,45 @@ fn own_rows_export_into_a_new_database_is_refused_as_rows_only() {
     }
 }
 
+/// `pg_dump --data-only` of the server's own major, run against database `db` on `server`, with
+/// `extra` options: the file it wrote into `path`.
+fn pg_dump_data_only(server: &Server, db: &str, path: &Path, extra: &[&str]) {
+    let set = found_major(&search(&ToolEnv::of_this_machine(Vec::new(), Vec::new()), ToolFamily::Postgres), ToolFamily::Postgres, server.major())
+        .unwrap_or_else(|| panic!("no pg_dump {} on this machine", server.major()));
+    let out = Command::new(set.path_of("pg_dump"))
+        .env_clear()
+        .env("PGPASSWORD", pw())
+        .args(["--data-only", "--no-password", "-h", "127.0.0.1", "-p", &server.port.to_string(), "-U", "postgres", "-f"])
+        .arg(path)
+        .args(extra)
+        .arg(db)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+}
+
+/// What the real `pg_dump --data-only` writes (14 and the newest; COPY and INSERTs; a sequence's
+/// `setval`) holds rows for tables a new database lacks: refused as rows only before anything is
+/// made.
+#[test]
+fn pg_dump_data_only_files_into_a_new_database_are_refused_as_rows_only() {
+    require_testdb!();
+    for server in [pg14(), pgnew()] {
+        let setup = ["CREATE TABLE parts (id serial PRIMARY KEY, name text)", "INSERT INTO parts (name) VALUES ('a'), ('b')"].map(String::from);
+        let (mut s, source, _gone) = source_database(server, &setup);
+        for (how, extra) in [("copy", &[][..]), ("inserts", &["--inserts"][..]), ("column-inserts", &["--column-inserts"][..])] {
+            let path = file(&s, &format!("data-{}-{how}.sql", server.name));
+            pg_dump_data_only(server, &source, &path, extra);
+            let f = facts(&mut s, &path);
+            assert_eq!((&f["dataOnly"], &f["madeBy"]["tool"]), (&json!(true), &json!("pg_dump")), "{} {how}: {f}", server.name);
+            let (name, _drop, _one) = new_database(server);
+            let e = import_err(&mut s, json!({ "path": path, "into": "new", "name": name }));
+            refused_as_rows_only(&e, &format!("{} {how}", server.name));
+            assert_eq!(ours(server), Vec::<String>::new(), "{} {how}: no database was made", server.name);
+        }
+    }
+}
+
 /// A file that begins with the line dbee's INSERT writer writes is named as dbee's, with the
 /// engine it came from: it fits a connection of that engine only.
 #[test]
