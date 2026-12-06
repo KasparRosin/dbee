@@ -775,7 +775,18 @@ pub async fn import_rows(
                 let found = exec(conn, &preselect_keys(d, &plan.table, &key, &keys).map_err(sql_failed)?).await;
                 let found =
                     found.map_err(|e| ImportFailed::Server { row: None, line: None, rows: span(&batch), column: None, error: Box::new(e) })?;
-                found.rows.iter().filter_map(|r| r.first().cloned().flatten()).filter_map(|n| n.parse::<usize>().ok()).collect()
+                let mut existing: Vec<usize> =
+                    found.rows.iter().filter_map(|r| r.first().cloned().flatten()).filter_map(|n| n.parse::<usize>().ok()).collect();
+                // A key the batch holds twice: its later row meets the earlier one as a row already
+                // there, as it would in a later batch (a key with a NULL equals no other).
+                let mut seen = std::collections::HashSet::new();
+                for (i, k) in keys.iter().enumerate() {
+                    if k.iter().all(Option::is_some) && !seen.insert(k) && !existing.contains(&i) {
+                        existing.push(i);
+                    }
+                }
+                existing.sort_unstable();
+                existing
             };
             if plan.same_key == SameKey::Stop
                 && let Some(first) = existing.first().and_then(|i| batch.rows.get(*i))
@@ -786,11 +797,24 @@ pub async fn import_rows(
             }
             let new: Vec<Row> = rows.iter().enumerate().filter(|(i, _)| !existing.contains(i)).map(|(_, r)| r.clone()).collect();
             let mut statements = Vec::new();
+            // `update`: one row per key, the file's last; an earlier row for that key is skipped.
+            let mut superseded = 0u64;
+            let mut updating: Vec<usize> = Vec::new();
+            if plan.same_key == SameKey::Update {
+                let key_of = |i: usize| -> Row { plan.key.iter().map(|k| rows.get(i).and_then(|r| r.get(*k)).cloned().flatten()).collect() };
+                for (n, i) in existing.iter().enumerate() {
+                    if existing.get(n + 1..).is_some_and(|later| later.iter().any(|j| key_of(*j) == key_of(*i))) {
+                        superseded = superseded.saturating_add(1);
+                    } else {
+                        updating.push(*i);
+                    }
+                }
+            }
             if !new.is_empty() {
                 statements.push(insert_rows(d, &plan.table, &columns, &new).map_err(sql_failed)?);
             }
-            if plan.same_key == SameKey::Update && !existing.is_empty() {
-                let old: Vec<Row> = existing
+            if plan.same_key == SameKey::Update && !updating.is_empty() {
+                let old: Vec<Row> = updating
                     .iter()
                     .filter_map(|i| rows.get(*i))
                     .map(|r| {
@@ -822,7 +846,10 @@ pub async fn import_rows(
             let e = u64::try_from(existing.len()).unwrap_or(u64::MAX);
             counts.inserted = counts.inserted.saturating_add(n.saturating_sub(e));
             match plan.same_key {
-                SameKey::Update => counts.updated = counts.updated.saturating_add(e),
+                SameKey::Update => {
+                    counts.updated = counts.updated.saturating_add(e.saturating_sub(superseded));
+                    counts.skipped = counts.skipped.saturating_add(superseded);
+                }
                 SameKey::Skip | SameKey::Stop => counts.skipped = counts.skipped.saturating_add(e),
             }
             progress.rows.fetch_add(n, Ordering::Relaxed);
