@@ -134,6 +134,34 @@ fn a_column_matched_by_hand_reruns_the_preview_and_match_by_name_resets_it() {
     assert!(ui.tag("import-match-by-name").is_none());
 }
 
+/// While the preview is read again the old rows stay, dimmed, and the file bar's fact says
+/// READING; the new draft comes back at full strength with its facts.
+#[test]
+fn the_old_rows_dim_while_the_preview_is_read_again() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = page_with(db, json!("table"));
+    let facts = ui.value("import-facts");
+    let rows = ui.value("import-grid")["rows"].clone();
+    assert_eq!(ui.value("import-grid")["dimmed"], json!(false), "a read draft is not dimmed");
+    ui.click("import-from-currency");
+    ui.frame();
+    ui.click("import-from-currency-2");
+    // Each frame drawn while the preview runs shows the old rows dimmed and READING.
+    let mut seen = Vec::new();
+    for _ in 0..200 {
+        ui.frame();
+        let (grid, fact) = (ui.value("import-grid"), ui.value("import-facts"));
+        seen.push((grid["dimmed"].clone(), fact.clone()));
+        if grid["dimmed"] == json!(false) {
+            break;
+        }
+        assert_eq!(grid["rows"], rows, "the old rows stay");
+    }
+    assert!(seen.iter().any(|(d, f)| *d == json!(true) && *f == json!("Reading…")), "dimmed and READING while it reads: {seen:?}");
+    assert!(seen.iter().all(|(d, f)| (*d == json!(true)) == (*f == json!("Reading…"))), "together: {seen:?}");
+    assert_eq!(ui.value("import-facts"), facts, "the facts back with the draft");
+}
+
 /// A NOT NULL column without a default and without a source: its FROM has the error edge, the
 /// note line says it in danger, and IMPORT is off with the same words, all in view at 640 × 420.
 #[test]

@@ -19,7 +19,7 @@
 //! Automation ids: `import-file`, `import-choose`, `import-facts` (value: the facts),
 //! `import-delimiter`, `import-decimal`, `import-dates` (values: the param), `import-note` (value:
 //! the line), `import-match-by-name`, `import-band` (value `{heading, message}`), `import-grid`
-//! (value `{rows, columns}`), `import-from-<table column>` (value `{from, index, generated,
+//! (value `{rows, columns, dimmed}`), `import-from-<table column>` (value `{from, index, generated,
 //! needsValue}`) and, while its list is open, `import-from-<table column>-<file index>` and
 //! `import-from-<table column>-default`, `import-cell-<row>-<column>` (value `{text, failed}`),
 //! `import-same-key` (value: the answer or null) and `import-same-key-stop`, `-update`, `-skip`,
@@ -421,7 +421,9 @@ pub(crate) fn show(app: &mut DbeeApp, ui: &mut egui::Ui, id: TabId) -> bool {
                 }
                 ui.label(Text::Label.rich("File").color(t.text_muted));
                 ui.add_space(LABEL_GAP);
-                let facts_w = said.as_ref().map_or(0.0, |s| ui.painter().layout_job(Text::Label.job(&s.facts, t.text_muted)).size().x);
+                // While the preview is read again the fact says so; the draft's facts come back with it.
+                let facts = said.as_ref().map(|s| if busy { "Reading…" } else { s.facts.as_str() });
+                let facts_w = facts.map_or(0.0, |f| ui.painter().layout_job(Text::Label.job(f, t.text_muted)).size().x);
                 let choose_w = BoxButton::outline("Choose").width(ui);
                 let w = (ui.available_width() - choose_w - BUTTON_GAP - facts_w - PAIR_GAP).max(120.0);
                 let r =
@@ -432,7 +434,7 @@ pub(crate) fn show(app: &mut DbeeApp, ui: &mut egui::Ui, id: TabId) -> bool {
                 let c = ui.add(BoxButton::outline("Choose"));
                 tags.tag("import-choose", &c);
                 choose = c.clicked();
-                if let Some(s) = &said {
+                if let Some(f) = facts {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let r = ui.label(Text::Label.rich(s.facts.as_str()).color(t.text_muted));
                         tags.tag_value("import-facts", &r, s.facts.as_str());
@@ -1086,7 +1088,7 @@ fn grid_part(ui: &mut egui::Ui, id: TabId, draft: &ImportDraft, said: &Said, bus
         .collect();
     let grid = ui.available_rect_before_wrap();
     let r = ui.interact(grid, egui::Id::new(("import-grid", id.0)), Sense::hover());
-    tags.tag_value("import-grid", &r, json!({ "rows": draft.rows.len(), "columns": said.from.len() }));
+    tags.tag_value("import-grid", &r, json!({ "rows": draft.rows.len(), "columns": said.from.len(), "dimmed": busy }));
     ScrollArea::both().id_salt(("import-grid-scroll", id.0)).auto_shrink([false, false]).show(ui, |ui| {
         ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
         let total: f32 = GUTTER_W + widths.iter().sum::<f32>();
