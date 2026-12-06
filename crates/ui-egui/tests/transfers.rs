@@ -2874,6 +2874,86 @@ fn a_rule_or_an_outside_key_stops_a_rows_replace_in_the_dialog() {
     }
 }
 
+/// Unarmed on pg14, at both sizes: REPLACE on for `public`'s 42 relations; a partition is added to
+/// `public.orders`; SCHEMA `other` is picked and `public` again before `other`'s answer. In no
+/// frame is REPLACE on unless SCHEMA shows `public` and the list is `public`'s new one (43); SCHEMA
+/// never moves by itself; pressed in the first frame it is on, the replace goes to `public`, and
+/// `other`, whose tables the file also fills, keeps its rows.
+#[test]
+fn a_schema_picked_back_waits_for_its_own_new_answer() {
+    let db = dbee_testkit::require_testdb!();
+    let server = pg14_server(db);
+    for size in SIZES {
+        let at = format!("{size:?}");
+        let (name, _drop) = wide_database(db, server);
+        sql_on(db, server, &name, "INSERT INTO other.notes VALUES (1, 'kept')");
+        let mut ui = connected_to_target(db, &dbee_testkit::target(server), Some(&name), size);
+        let path = ui.home.home.join("rows.sql");
+        std::fs::write(&path, ROWS_FILE).unwrap();
+        import_file(&mut ui, &path);
+        ui.click("dialog-into-replace");
+        replace_on_only_for(&mut ui, size, &wide_rows_of(), &at);
+        sql_on(db, server, &name, "CREATE TABLE public.orders_2040 PARTITION OF public.orders FOR VALUES FROM (2040) TO (2041)");
+        let mut now = wide_rows_of();
+        if let Some(all) = now.as_array_mut() {
+            all.push(json!("public.orders_2040"));
+        }
+        choose_schema(&mut ui, "other");
+        choose_schema(&mut ui, "public");
+        let mut pressed = false;
+        for f in 0..600 {
+            assert_eq!(ui.value("dialog-schema"), json!("public"), "{at} frame {f}: SCHEMA is the user's pick");
+            if enabled(&mut ui, "dialog-ok") {
+                assert_eq!(ui.value("dialog-rows-of"), now, "{at} frame {f}: REPLACE on only for public's new list");
+                ui.click("dialog-ok");
+                pressed = true;
+                break;
+            }
+            ui.frame();
+        }
+        assert!(pressed, "{at}: REPLACE on once public's new list was seen");
+        ui.until("the replace's notice", |ui| ui.tag("notice").is_some_and(|n| n["value"].as_str().is_some_and(|s| s.starts_with("Replaced"))));
+        assert_eq!(ui.value("notice"), json!("Replaced the rows of 43 tables in public from rows.sql: 3 rows."), "{at}");
+        drop(ui);
+        assert_eq!(sql_on(db, server, &name, "SELECT string_agg(id || ' ' || b, ',') FROM other.notes").trim(), "1 kept", "{at}: other as it was");
+    }
+}
+
+/// Unarmed on pg14: a replace refused before anything changed brings the dialog back with the
+/// refusal, and the database may have changed since the list was read: the dialog reads the file
+/// again, REPLACE is off from the frame the dialog is back until that new answer's list has been
+/// seen, and the refusal stays in view meanwhile.
+#[test]
+fn a_refused_replace_reads_again_before_replace_is_on() {
+    let db = dbee_testkit::require_testdb!();
+    let server = pg14_server(db);
+    let (name, _drop) = rows_database(db, server);
+    let mut ui = connected_to_target(db, &dbee_testkit::target(server), Some(&name), egui::vec2(1400.0, 900.0));
+    let path = ui.home.home.join("rows.sql");
+    std::fs::write(&path, ROWS_FILE).unwrap();
+    import_file(&mut ui, &path);
+    ui.click("dialog-into-replace");
+    ui.until("SCHEMA", |ui| ui.tag("dialog-schema").is_some());
+    choose_schema(&mut ui, "sc3");
+    ui.until("the relations of sc3", |ui| ui.tag("dialog-rows-of").is_some_and(|t| t["value"] == json!(["sc3.notes", "sc3.orders"])));
+    ui.until("REPLACE on", |ui| enabled(ui, "dialog-ok"));
+    ui.click("dialog-ok");
+    ui.until("the refusal in the dialog", |ui| ui.tag("dialog-refusal").is_some());
+    assert!(!enabled(&mut ui, "dialog-ok"), "REPLACE off in the frame the dialog is back");
+    let mut on = false;
+    for f in 0..600 {
+        if enabled(&mut ui, "dialog-ok") {
+            assert_eq!(ui.value("dialog-rows-of"), json!(["sc3.notes", "sc3.orders"]), "frame {f}");
+            on = true;
+            break;
+        }
+        assert!(ui.tag("dialog-refusal").is_some(), "frame {f}: the refusal stays in view");
+        ui.frame();
+    }
+    assert!(on, "REPLACE on once the list read again was seen");
+    assert_eq!(ui.value("dialog-schema"), json!("sc3"));
+}
+
 /// Unarmed, at 640 × 420: once the engine has answered for the schema picked, the sentence and
 /// the list of what goes come into view, so REPLACE turns on without a scroll by hand; the box
 /// for owners, which a replace of rows does not use, is not drawn.
