@@ -248,7 +248,7 @@ fn fake_import_preview_gives_the_canned_draft() {
     assert_eq!(d["applied"], d["byName"]);
     assert_eq!(d["applied"][4], json!({ "table": "currency", "from": null }), "a table column the file lacks takes its default");
     assert_eq!(d["unused"], json!([4]), "a file column no table column takes");
-    assert_eq!((&d["key"], &d["sameKey"], &d["needsValue"]), (&json!(["id"]), &json!("stop"), &json!([])));
+    assert_eq!((&d["key"], &d["sameKey"], &d["needsValue"]), (&json!(["id"]), &Json::Null, &json!([])));
     assert_eq!(d["rows"].as_array().unwrap().len(), 3);
     assert_eq!(d["rows"][0][2], "3.50", "as the server stores it");
     assert_eq!((&d["encoding"], &d["scan"]), (&json!("utf8"), &json!({ "records": 3, "complete": true, "problems": [] })));

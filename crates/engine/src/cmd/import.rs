@@ -4,9 +4,13 @@
 //!
 //! Import is a page: `dialog: true` on `table.import` and `schema.importNewTable` opens or
 //! focuses an **import tab** ([`ImportTab`]) and returns `{tab}`, and each `import.preview` on it
-//! replaces the tab's draft ([`ImportDraft`]). The import itself and the preview answer
-//! [`super::COMES_LATER`] after their params' shapes are parsed; the mapping's rules
-//! (`badMapping`) are not checked yet.
+//! replaces the tab's draft ([`ImportDraft`]).
+//!
+//! The preview of a UTF-8 file into a table reads the file, matches its columns with the table's
+//! (`badMapping` refuses a matching), converts the first rows and stores them in a temporary
+//! table on a side connection, which is rolled back: the draft shows the values as the server
+//! stored them, and the target is left as it was. The import itself, a new table's preview and
+//! other encodings answer [`super::COMES_LATER`] after their params' shapes are parsed.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -17,7 +21,14 @@ use serde::{Deserialize, Serialize};
 use dbee_core::RelKind;
 use serde_json::json;
 
+use dbee_core::ColumnInfo;
+use dbee_core::formats::convert::{DateOrder as CoreDateOrder, Decimal as CoreDecimal, ReadAs};
+use dbee_core::formats::read::ReadError;
+use dbee_core::formats::sniff::Sniffed;
+use dbee_transfer::import::{BadMapping, FileKind, Source, converted, match_columns, preview_on, read_file};
+
 use super::{CommandSpec, bad, comes_later, connected, dialog_param, needed_connection, needed_path, p, writable};
+use crate::transfers::{TransferError, db_failed};
 use crate::{ConnectionId, EngineError, JobId, Json, Outcome, Session, Tab, TabId, Which};
 
 pub(crate) const SPECS: &[CommandSpec] = &[
@@ -59,7 +70,7 @@ pub(crate) const SPECS: &[CommandSpec] = &[
         label: "Cancel Import",
         menu: &[],
         shortcut: None,
-        params: "{job?}",
+        params: "{job? | tab?}",
         enabled: connected,
         run: cancel,
         journal: false,
@@ -119,8 +130,9 @@ pub struct ImportDraft {
     pub scan: Scan,
     /// The table's key (its primary key, else a NOT NULL unique one); `None`: rows are added.
     pub key: Option<Vec<String>>,
-    /// What a row whose key is there does (the one used).
-    pub same_key: SameKey,
+    /// What a row whose key is there does: `None` (JSON `null`) until the user answers; a preview
+    /// never chooses it.
+    pub same_key: Option<SameKey>,
     /// Into a new table only: what it will be.
     pub new_table: Option<NewTable>,
     /// The first rows by `applied`, as the server will store them; `None` is NULL.
@@ -253,12 +265,18 @@ pub struct Scan {
     pub problems: Vec<CellProblem>,
 }
 
-/// A value that would fail: its 1-based record, its line in the file, its column, why.
+/// A value that would fail: its 1-based record, its line in the file, its column, why. A problem
+/// of the whole row (a row the file cannot be read past, or one no single value of fails alone)
+/// has no column: `column` is empty in Rust and left out of the JSON, and `byte` says where in the
+/// line a read stopped. `message` never repeats the row, line or byte.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 pub struct CellProblem {
     pub row: u64,
     pub line: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub byte: Option<u64>,
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub column: String,
     pub message: String,
 }
@@ -267,6 +285,8 @@ pub struct CellProblem {
 
 /// Most rows a preview converts.
 pub const PREVIEW_MAX_ROWS: usize = 100;
+/// The rows a preview converts when `rows` is not given.
+pub const PREVIEW_ROWS: usize = 20;
 
 /// The encodings an import reads (its `encoding` param).
 pub const ENCODINGS: &[&str] = &["utf-8", "utf-16", "windows-1252", "windows-1257"];
@@ -438,18 +458,301 @@ pub(crate) fn summary(i: &ImportTab) -> Json {
     })
 }
 
+/// The numbers previews take, one after another in the session's life.
+static PREVIEW_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `columns` as the matching takes it.
+fn given_columns(params: &Json) -> Result<Vec<(String, Source)>, EngineError> {
+    let Some(items) = p::opt_array(params, "columns")? else { return Ok(Vec::new()) };
+    items
+        .iter()
+        .map(|item| {
+            let table = p::str(item, "table")?.to_owned();
+            let from = match item.get("from") {
+                None | Some(Json::Null) => Source::Default,
+                Some(Json::String(name)) => Source::Name(name.clone()),
+                Some(v) => Source::Index(v.as_u64().and_then(|i| usize::try_from(i).ok()).unwrap_or(usize::MAX)),
+            };
+            Ok((table, from))
+        })
+        .collect()
+}
+
+fn core_read_as(f: &Formats) -> ReadAs {
+    ReadAs {
+        decimal: match f.decimal {
+            Decimal::Point => CoreDecimal::Point,
+            Decimal::Comma => CoreDecimal::Comma,
+        },
+        dates: match f.dates {
+            DateOrder::Ymd => CoreDateOrder::Ymd,
+            DateOrder::Dmy => CoreDateOrder::Dmy,
+            DateOrder::Mdy => CoreDateOrder::Mdy,
+        },
+    }
+}
+
+fn formats_of(s: &Sniffed, bom: bool, kind: FileKind) -> Formats {
+    Formats {
+        delimiter: (kind == FileKind::Csv).then(|| char::from(s.delimiter.byte())),
+        decimal: match s.decimal {
+            CoreDecimal::Point => Decimal::Point,
+            CoreDecimal::Comma => Decimal::Comma,
+        },
+        dates: match s.dates {
+            CoreDateOrder::Ymd => DateOrder::Ymd,
+            CoreDateOrder::Dmy => DateOrder::Dmy,
+            CoreDateOrder::Mdy => DateOrder::Mdy,
+        },
+        dates_ambiguous: s.dates_ambiguous,
+        bom,
+    }
+}
+
+/// A refused mapping as `import.preview` answers it.
+fn mapping_refused(b: &BadMapping) -> EngineError {
+    let column = &b.column;
+    let message = match b.why {
+        "noSuchColumn" => format!("The table has no column {column}."),
+        "twice" => format!("{column} is given twice."),
+        "noSuchFileColumn" => format!("The file has no such column for {column}."),
+        "ambiguousFileColumn" => format!("Two columns of the file have the name given for {column}."),
+        _ => format!("{column} is generated: it takes no value from the file."),
+    };
+    TransferError::BadMapping { column: column.clone(), why: b.why.to_owned() }.into_error(message)
+}
+
+/// Everything the preview's job needs, taken from the session when it starts.
+struct PreviewPlan {
+    seq: u64,
+    path: PathBuf,
+    kind: FileKind,
+    delimiter: Option<u8>,
+    decimal: Option<Decimal>,
+    dates: Option<DateOrder>,
+    keep: usize,
+    table: TableRef,
+    columns: Vec<ColumnInfo>,
+    key: Option<Vec<String>>,
+    given: Vec<(String, Source)>,
+    fold: bool,
+}
+
 fn preview(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
     let tab = p::tab_id(params, "tab")?;
-    needed_path(s, params, "path")?;
+    let path = needed_path(s, params, "path")?;
     read_params(params)?;
     columns_param(params)?;
     new_columns_param(params)?;
     p::bool_or(params, "addId", false)?;
-    if p::opt_usize(params, "rows")?.is_some_and(|n| n == 0 || n > PREVIEW_MAX_ROWS) {
+    let keep = p::opt_usize(params, "rows")?.unwrap_or(PREVIEW_ROWS);
+    if keep == 0 || keep > PREVIEW_MAX_ROWS {
         return Err(bad(format!("`rows` must be 1 to {PREVIEW_MAX_ROWS}")));
     }
-    import_tab(s, tab)?;
-    Err(comes_later())
+    let import = import_tab(s, tab)?.clone();
+    // Armed, the fakes' canned draft answers instead.
+    #[cfg(feature = "fakes")]
+    if s.fakes.is_some() {
+        return Err(comes_later());
+    }
+    // Files in other encodings, and the preview of a new table, are read in later versions.
+    if p::opt_str(params, "encoding")?.is_some_and(|e| e != "utf-8") {
+        return Err(comes_later());
+    }
+    let ImportInto::Table(table) = &import.into else { return Err(comes_later()) };
+    let delimiter = match p::opt_str(params, "delimiter")? {
+        None => None,
+        Some(d) => Some(
+            u8::try_from(u32::from(d.chars().next().unwrap_or(',')))
+                .ok()
+                .filter(u8::is_ascii)
+                .ok_or_else(|| bad("`delimiter` must be an ASCII character"))?,
+        ),
+    };
+    let decimal = p::opt_str(params, "decimal")?.map(|d| if d == "comma" { Decimal::Comma } else { Decimal::Point });
+    let dates = p::opt_str(params, "dates")?.map(|d| match d {
+        "dmy" => DateOrder::Dmy,
+        "mdy" => DateOrder::Mdy,
+        _ => DateOrder::Ymd,
+    });
+    let kind = match p::opt_str(params, "format")? {
+        Some("json") => FileKind::Json,
+        Some("jsonl") => FileKind::Jsonl,
+        Some(_) => FileKind::Csv,
+        None => FileKind::of_path(&path),
+    };
+    let catalog = super::table::catalog(s, Which::Id(import.connection))?;
+    let info = super::table::lookup(&catalog, table)?;
+    let key = (!info.primary_key.is_empty()).then(|| info.primary_key.clone());
+    let dialect = s.state.dialect(Which::Id(import.connection));
+    let seq = PREVIEW_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed).saturating_add(1);
+    let plan = PreviewPlan {
+        seq,
+        path,
+        kind,
+        delimiter,
+        decimal,
+        dates,
+        keep,
+        table: table.clone(),
+        columns: info.columns.iter().filter(|c| !c.hidden).cloned().collect(),
+        key,
+        given: given_columns(params)?,
+        fold: dialect.column_key("A") == dialect.column_key("a"),
+    };
+    let stop = Arc::new(crate::jobs::Stop::default());
+    let open = crate::transfers::side::open_side_connection(s, import.connection, dbee_driver::Purpose::Transfer, Arc::clone(&stop))?;
+    let stopped = Arc::clone(&stop);
+    let job = s.spawn_stoppable_job("import.preview", stop, async move {
+        // A stop drops the preview where it is: its side connection goes with it, and the server
+        // ends the transaction that held the temporary table.
+        let r = tokio::select! {
+            r = preview_job(open, plan) => r,
+            () = stopped.stopped() => Err(crate::transfers::cancelled()),
+        };
+        let apply: crate::Apply = Box::new(move |s: &mut Session| {
+            let draft = r?;
+            let answer = serde_json::to_value(&draft).map_err(|e| EngineError::Internal { id: "import.preview".into(), msg: e.to_string() })?;
+            if let Some(Tab::Import(i)) = s.state.tab_mut(tab)
+                && i.seq == draft.seq
+            {
+                i.draft = Some(Arc::new(draft));
+            }
+            Ok(answer)
+        });
+        apply
+    });
+    if let Some(Tab::Import(i)) = s.state.tab_mut(tab) {
+        i.previewing = Some(job);
+        i.seq = seq;
+    }
+    Ok(Outcome::Started(job))
+}
+
+/// The preview's job: the file read on a blocking thread, matched, converted, and its first rows
+/// stored in a temporary table on a side connection of its own, which the job drops at its end.
+async fn preview_job(
+    open: impl std::future::Future<Output = Result<Arc<dyn dbee_driver::Connection>, crate::transfers::side::SideError>> + Send,
+    plan: PreviewPlan,
+) -> Result<ImportDraft, EngineError> {
+    let (path, kind, delimiter, keep) = (plan.path.clone(), plan.kind, plan.delimiter, plan.keep);
+    let read = crate::transfers::blocking(move || read_file(&path, kind, delimiter, keep)).await?;
+    let read = read.map_err(|e| file_refused(&plan.path, &e))?;
+    let bytes = std::fs::metadata(&plan.path).map(|m| m.len()).unwrap_or(0);
+    let detected = formats_of(&read.sniffed, read.bom, kind);
+    let mut used = detected.clone();
+    if let Some(d) = plan.delimiter {
+        used.delimiter = Some(char::from(d));
+    }
+    if let Some(d) = plan.decimal {
+        used.decimal = d;
+    }
+    if let Some(d) = plan.dates {
+        used.dates = d;
+    }
+    let matching = match_columns(&read.columns, &plan.columns, &plan.given, plan.fold).map_err(|b| mapping_refused(&b))?;
+    let mut encoding = if read.bom { EncodingFound::Utf8Bom } else { EncodingFound::Utf8 };
+    let mut problems = Vec::new();
+    if let Some(e) = &read.error {
+        if e.kind == dbee_core::formats::read::ReadErrorKind::NotUtf8 {
+            encoding = EncodingFound::NotUtf8 { line: e.line, byte: e.byte };
+        } else {
+            problems.push(CellProblem {
+                row: e.row.unwrap_or(read.records.saturating_add(1)),
+                line: Some(e.line),
+                byte: Some(e.byte),
+                column: String::new(),
+                message: e.what(),
+            });
+        }
+    }
+    // The columns that take a value from the file, with where it comes from.
+    let fed: Vec<(&ColumnInfo, usize)> = plan.columns.iter().zip(&matching.applied).filter_map(|(c, (_, from))| from.map(|f| (c, f))).collect();
+    let (values, converted_problems) = converted(&read.rows, &fed, core_read_as(&used));
+    problems.extend(converted_problems.into_iter().map(|p| CellProblem {
+        row: p.row,
+        line: p.line,
+        byte: None,
+        column: p.column,
+        message: p.message,
+    }));
+    let mut stored_rows: Vec<Vec<Option<String>>> = vec![Vec::new(); values.len()];
+    if !fed.is_empty() && !values.is_empty() {
+        let conn = open.await.map_err(|e| db_failed(&e.into_db_error()))?;
+        let fed_columns: Vec<&ColumnInfo> = fed.iter().map(|(c, _)| *c).collect();
+        let stored = preview_on(&conn, &plan.table, &fed_columns, &values).await.map_err(|e| db_failed(&e))?;
+        drop(conn);
+        for (i, column, message) in stored.refused {
+            if let Some((row, line, _)) = read.rows.get(i)
+                && problems.len() < dbee_transfer::import::MAX_PROBLEMS
+            {
+                problems.push(CellProblem { row: *row, line: Some(*line), byte: None, column: column.unwrap_or_default(), message });
+            }
+        }
+        stored_rows = stored.rows;
+    }
+    problems.sort_by_key(|p| p.row);
+    problems.truncate(dbee_transfer::import::MAX_PROBLEMS);
+    // One value per `applied` entry: the stored value of its column, NULL where it takes none.
+    let rows = stored_rows
+        .into_iter()
+        .map(|stored| {
+            let mut it = stored.into_iter();
+            matching.applied.iter().map(|(_, from)| if from.is_some() { it.next().flatten() } else { None }).collect()
+        })
+        .collect();
+    let first = read.rows.first().map(|(_, _, v)| v.clone()).unwrap_or_default();
+    Ok(ImportDraft {
+        seq: plan.seq,
+        path: plan.path.clone(),
+        bytes,
+        format: match kind {
+            FileKind::Csv => FileFormat::Csv,
+            FileKind::Json => FileFormat::Json,
+            FileKind::Jsonl => FileFormat::Jsonl,
+        },
+        detected,
+        used,
+        file_columns: read
+            .columns
+            .iter()
+            .enumerate()
+            .map(|(index, name)| FileColumn { index, name: name.clone(), example: first.get(index).and_then(|v| v.text()).map(str::to_owned) })
+            .collect(),
+        table_columns: plan
+            .columns
+            .iter()
+            .map(|c| TableColumn {
+                name: c.name.clone(),
+                type_label: c.label().to_owned(),
+                not_null: c.not_null,
+                has_default: c.has_default,
+                generated: c.generated == dbee_core::Generated::Expression,
+                key: plan.key.as_ref().is_some_and(|k| k.contains(&c.name)),
+            })
+            .collect(),
+        by_name: matching.by_name.iter().map(|(t, f)| Mapping { table: t.clone(), from: *f }).collect(),
+        applied: matching.applied.iter().map(|(t, f)| Mapping { table: t.clone(), from: *f }).collect(),
+        unused: matching.unused,
+        needs_value: matching.needs_value,
+        encoding,
+        scan: Scan { records: Some(read.records), complete: read.complete && read.error.is_none(), problems },
+        key: plan.key,
+        same_key: None,
+        new_table: None,
+        rows,
+    })
+}
+
+/// A file the preview cannot read at all: `file` when it cannot be opened, else `badFile`.
+fn file_refused(path: &std::path::Path, e: &ReadError) -> EngineError {
+    match &e.kind {
+        dbee_core::formats::read::ReadErrorKind::Io(os) => {
+            TransferError::File { path: path.to_owned(), os: os.clone() }.into_error(format!("The file cannot be opened: {os}."))
+        }
+        _ => TransferError::BadFile { path: path.to_owned(), row: e.row, line: Some(e.line), message: e.to_string() }
+            .into_error(format!("The file cannot be read: {e}.")),
+    }
 }
 
 /// The import tab `id`.
@@ -461,6 +764,16 @@ pub(crate) fn import_tab(s: &Session, id: TabId) -> Result<&ImportTab, EngineErr
     }
 }
 
+/// `{job?}` as every transfer's cancel takes it, or `{tab}`: the import running from that import
+/// tab, else its preview (`{job, sent}`; nothing running is `{job: null, sent: false}`).
 fn cancel(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
-    crate::transfers::cancel(s, params, false)
+    let Some(tab) = p::opt_tab_id(params, "tab")? else { return crate::transfers::cancel(s, params, false) };
+    let (running, previewing) = import_tab(s, tab).map(|i| (i.running, i.previewing))?;
+    if let Some(job) = running {
+        return crate::transfers::cancel(s, &json!({ "job": job }), false);
+    }
+    Ok(Outcome::Done(match previewing {
+        Some(job) => json!({ "job": job, "sent": s.jobs.stop(job).unwrap_or(false) }),
+        None => json!({ "job": null, "sent": false }),
+    }))
 }

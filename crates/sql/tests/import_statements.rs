@@ -129,7 +129,7 @@ fn temp_table_forms() {
         preview_create(Dialect::MySql, &t(), &[&i, &n]).unwrap(),
         vec![
             "DROP TEMPORARY TABLE IF EXISTS `shop`.`dbee_preview`".to_string(),
-            "CREATE TEMPORARY TABLE `shop`.`dbee_preview` AS SELECT 0 AS `dbee_seq`, dbee_t.`id`, dbee_t.`note` FROM (SELECT 1 AS dbee_one) AS dbee_o LEFT JOIN `shop`.`prices` AS dbee_t ON 1 = 0 WHERE 1 = 0".to_string(),
+            "CREATE TEMPORARY TABLE `shop`.`dbee_preview` AS SELECT 0 AS `dbee_seq`, dbee_t.`id`, dbee_t.`note` FROM `shop`.`prices` AS dbee_t WHERE 1 = 0 UNION ALL SELECT NULL, NULL, NULL FROM DUAL WHERE 1 = 0".to_string(),
         ]
     );
     assert_eq!(
