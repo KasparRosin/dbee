@@ -130,6 +130,10 @@ impl Filter for ReplaceFilter<'_> {
 /// The most sequence values one file of rows may set.
 pub const SEQUENCES_MAX: usize = 100_000;
 
+/// The most bytes of statement text a file of rows's sequence values may hold until its rows
+/// are in (a value set as a dump writes it is a line of under a hundred bytes).
+pub const HELD_BYTES_MAX: usize = 16 << 20;
+
 /// The PostgreSQL allowlist in its rows mode, for a replace of rows: as [`PostgresFilter`], with
 /// each sequence value the file sets held back to run once every row is in, just before
 /// `COMMIT` ([`Filter::before_commit`]): PostgreSQL keeps a sequence's value when the
@@ -138,11 +142,13 @@ pub const SEQUENCES_MAX: usize = 100_000;
 pub struct RowsFilter<'a> {
     target: dbee_sql::dumpfilter::postgres::Target<'a>,
     held: Vec<(u64, Vec<u8>)>,
+    /// The bytes of `held`'s statements.
+    held_bytes: usize,
 }
 
 impl<'a> RowsFilter<'a> {
     pub fn new(target: dbee_sql::dumpfilter::postgres::Target<'a>) -> RowsFilter<'a> {
-        RowsFilter { target, held: Vec::new() }
+        RowsFilter { target, held: Vec::new(), held_bytes: 0 }
     }
 }
 
@@ -153,6 +159,16 @@ impl Filter for RowsFilter<'_> {
                 if self.held.len() >= SEQUENCES_MAX {
                     return Verdict::Refuse { why: format!("more than {SEQUENCES_MAX} sequence values in one file") };
                 }
+                let bytes = self.held_bytes.saturating_add(st.text.len());
+                if bytes > HELD_BYTES_MAX {
+                    return Verdict::Refuse {
+                        why: format!(
+                            "the file's sequence values take more than {} MiB of statements to hold until its rows are in, far more than a dump writes",
+                            HELD_BYTES_MAX >> 20
+                        ),
+                    };
+                }
+                self.held_bytes = bytes;
                 self.held.push((st.line, st.text.clone()));
                 Verdict::Drop { why }
             }
@@ -163,6 +179,7 @@ impl Filter for RowsFilter<'_> {
         dbee_sql::dumpfilter::postgres::line(l)
     }
     fn before_commit(&mut self) -> Vec<(u64, Vec<u8>)> {
+        self.held_bytes = 0;
         std::mem::take(&mut self.held)
     }
 }
