@@ -214,7 +214,7 @@ fn small_page(db: &dbee_testkit::TestDb, preview: &str) -> Ui {
 #[test]
 fn the_small_window_keeps_the_read_as_row_and_the_bottom_bar_apart() {
     let db = dbee_testkit::require_testdb!();
-    let mut ui = small_page(db, "table");
+    let ui = small_page(db, "table");
     let read_as = ["import-delimiter", "import-decimal", "import-dates"];
     let bottom = ["import-same-key", "import-rows", "import-cancel", "import-run"];
     for id in read_as.iter().chain(&bottom) {
