@@ -492,3 +492,113 @@ fn partition_bounds_literals_only() {
         assert!(matches!(statement(&st(sql), &keep()), Verdict::Refuse { .. }), "{sql}");
     }
 }
+
+#[test]
+fn nothing_touches_the_servers_own_schemas() {
+    let authid = "pg_catalog.pg_authid (oid, rolname, rolsuper, rolinherit, rolcreaterole, rolcreatedb, rolcanlogin, rolreplication, rolbypassrls, rolconnlimit, rolpassword, rolvaliduntil)";
+    let insert = format!("INSERT INTO {authid} VALUES ('987654', 'evil', true, true, true, true, true, true, true, -1, NULL, NULL);");
+    let copy = format!("COPY {authid} FROM stdin;\n987654\tevil\tt\tt\tt\tt\tt\tt\tt\t-1\t\\N\t\\N\n\\.\n");
+    for sql in [
+        insert.as_str(),
+        copy.as_str(),
+        // The server finds an unqualified catalog first in pg_catalog.
+        "INSERT INTO pg_authid (oid, rolname) VALUES ('987654', 'evil');",
+        "INSERT INTO pg_catalog.pg_largeobject_metadata (oid, lomowner, lomacl) VALUES ('987655', '10', NULL);",
+        "INSERT INTO information_schema.sql_features VALUES ('x');",
+        "INSERT INTO pg_toast.pg_toast_1 VALUES (1);",
+        "CREATE OR REPLACE FUNCTION pg_catalog.setval(regclass, bigint) RETURNS bigint LANGUAGE sql AS 'SELECT 1::bigint';",
+        "CREATE TABLE pg_catalog.x (a int);",
+        "CREATE INDEX i ON pg_catalog.pg_authid (rolname);",
+        "CREATE TRIGGER t AFTER INSERT ON pg_catalog.pg_class FOR EACH ROW EXECUTE FUNCTION public.f();",
+        "CREATE RULE r AS ON INSERT TO pg_catalog.pg_class DO INSTEAD NOTHING;",
+        "CREATE POLICY p ON pg_catalog.pg_class;",
+        "ALTER TABLE pg_catalog.pg_authid ALTER COLUMN rolname SET STATISTICS 1;",
+        "COMMENT ON TABLE pg_catalog.pg_class IS 'x';",
+        "COMMENT ON COLUMN pg_catalog.pg_class.relname IS 'x';",
+        "COMMENT ON CONSTRAINT c ON pg_catalog.pg_class IS 'x';",
+        "DROP TABLE pg_catalog.pg_class;",
+        "DROP TRIGGER t ON pg_catalog.pg_class;",
+        "REFRESH MATERIALIZED VIEW pg_catalog.m;",
+        "SECURITY LABEL ON TABLE pg_catalog.pg_class IS 'x';",
+        // Names written without their schema, which pg_dump never does.
+        "INSERT INTO t VALUES (1);",
+        "COPY t FROM stdin;\n\\.\n",
+        "CREATE TABLE t (a int);",
+        "CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 1';",
+        "ALTER TABLE ONLY t ADD CONSTRAINT c CHECK (true);",
+    ] {
+        refused(sql);
+    }
+    // Grants run only with Keep owners, and then not on the server's own objects.
+    for sql in [
+        "GRANT SELECT ON pg_catalog.pg_authid TO PUBLIC;",
+        "GRANT SELECT ON TABLE pg_catalog.pg_authid TO PUBLIC;",
+        "GRANT EXECUTE ON FUNCTION pg_catalog.pg_read_file(text) TO PUBLIC;",
+        "GRANT EXECUTE ON FUNCTION pg_read_file(text) TO PUBLIC;",
+        "GRANT CREATE ON SCHEMA pg_catalog TO PUBLIC;",
+        "GRANT USAGE ON SCHEMA information_schema TO PUBLIC;",
+    ] {
+        assert!(matches!(verdict(sql, &keep()), Verdict::Refuse { .. }), "{sql}: {:?}", verdict(sql, &keep()));
+        assert_eq!(verdict(sql, &no_owners()), Verdict::Drop { why: OWNERS_OFF }, "{sql}");
+    }
+    // What pg_dump writes about the server's own objects and kinds that live in no schema.
+    for sql in [
+        "CREATE EXTENSION IF NOT EXISTS plpgsql WITH SCHEMA pg_catalog;",
+        "COMMENT ON EXTENSION plpgsql IS 'PL/pgSQL procedural language';",
+        "CREATE TABLE public.t (a text COLLATE pg_catalog.\"default\");",
+        "CREATE TRIGGER tr AFTER INSERT ON public.t FOR EACH ROW EXECUTE FUNCTION public.f();",
+        "CREATE RULE r AS ON INSERT TO public.t DO INSTEAD NOTHING;",
+        "CREATE POLICY p ON public.t USING (true);",
+        "CREATE INDEX t_a ON ONLY public.t USING btree (a);",
+        "COMMENT ON CONSTRAINT c ON public.t IS 'x';",
+        "COMMENT ON CONSTRAINT c ON DOMAIN public.d IS 'x';",
+        "COMMENT ON TRIGGER tr ON public.t IS 'x';",
+        "COMMENT ON SCHEMA public IS 'standard public schema';",
+        "COMMENT ON LARGE OBJECT 16400 IS 'x';",
+        "GRANT SELECT ON TABLE public.t TO app;",
+        "GRANT USAGE ON SCHEMA public TO app;",
+        "REFRESH MATERIALIZED VIEW public.m;",
+        "DROP POLICY IF EXISTS p ON public.t;",
+        "DROP FUNCTION IF EXISTS public.f(integer);",
+        "DROP EXTENSION IF EXISTS pgcrypto;",
+    ] {
+        passes(sql);
+    }
+}
+
+#[test]
+fn search_path_set_only_empty() {
+    passes("SELECT pg_catalog.set_config('search_path', '', false);");
+    refused("SELECT pg_catalog.set_config('search_path', 'evil, pg_catalog', false);");
+    refused("SELECT pg_catalog.set_config('search_path', 'public', false);");
+}
+
+#[test]
+fn create_schema_only_bare() {
+    passes("CREATE SCHEMA shop;");
+    passes("CREATE SCHEMA IF NOT EXISTS shop;");
+    assert_eq!(verdict("CREATE SCHEMA shop AUTHORIZATION app;", &keep()), Verdict::Pass);
+    assert!(matches!(verdict("CREATE SCHEMA shop AUTHORIZATION app;", &no_owners()), Verdict::Refuse { .. }));
+    for sql in [
+        "CREATE SCHEMA gate_sc GRANT SELECT ON TABLE public.gate_t TO PUBLIC;",
+        "CREATE SCHEMA gate_sc CREATE TABLE x AS SELECT 1;",
+        "CREATE SCHEMA gate_sc CREATE VIEW v AS SELECT 1;",
+        "CREATE SCHEMA pg_evil;",
+    ] {
+        refused(sql);
+    }
+}
+
+#[test]
+fn functions_in_c_refused() {
+    for sql in [
+        "CREATE FUNCTION public.gate_c() RETURNS int LANGUAGE c AS '$libdir/auto_explain', 'gate_none';",
+        "CREATE FUNCTION public.gate_c() RETURNS int AS '$libdir/x', 'y' LANGUAGE C STRICT;",
+        "CREATE OR REPLACE FUNCTION public.gate_i() RETURNS int LANGUAGE internal AS 'int4in';",
+        "CREATE FUNCTION public.gate_c() RETURNS int LANGUAGE 'c' AS '$libdir/x';",
+        "CREATE PROCEDURE public.gate_p() LANGUAGE c AS '$libdir/x', 'y';",
+    ] {
+        refused(sql);
+    }
+    passes("CREATE FUNCTION public.f() RETURNS integer LANGUAGE plpgsql AS $$ BEGIN RETURN 1; END $$;");
+}

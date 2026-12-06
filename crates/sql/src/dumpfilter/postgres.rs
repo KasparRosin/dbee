@@ -136,22 +136,26 @@ pub fn statement(st: &Statement, t: &Target<'_>) -> Verdict {
         }
         Some("CREATE") => create(&s, t),
         Some("ALTER") => alter(&s, t),
-        Some("DROP") => object_kind(&s, 1).map_or_else(|| not_listed(&s), |_| Verdict::Pass),
-        Some("COMMENT") if s.is(1, "ON") => {
-            if object_kind(&s, 2).is_some() || s.is(2, "COLUMN") || s.is(2, "CONSTRAINT") {
-                Verdict::Pass
-            } else {
-                not_listed(&s)
+        Some("DROP") => match object_kind(&s, 1) {
+            Some(after) => {
+                let name = if s.words_are(after, &["IF", "EXISTS"]) { after + 2 } else { after };
+                let name = if s.is(name, "CONCURRENTLY") { name + 1 } else { name };
+                checked(&s, 1, name, false, Verdict::Pass)
             }
-        }
+            None => not_listed(&s),
+        },
+        Some("COMMENT") if s.is(1, "ON") => commented(&s, 2),
         Some("SECURITY") if s.is(1, "LABEL") => {
             let on = if s.is(2, "FOR") { 4 } else { 2 };
-            if s.is(on, "ON") && (object_kind(&s, on + 1).is_some() || s.is(on + 1, "COLUMN")) { Verdict::Pass } else { not_listed(&s) }
+            if s.is(on, "ON") { commented(&s, on + 1) } else { not_listed(&s) }
         }
         Some("GRANT" | "REVOKE") => grant(&s, t),
-        Some("COPY") => copy(st, &s),
-        Some("INSERT") => insert(&s),
-        Some("REFRESH") if s.words_are(1, &["MATERIALIZED", "VIEW"]) => Verdict::Pass,
+        Some("COPY") => checked(&s, 0, 1, false, copy(st, &s)),
+        Some("INSERT") => checked(&s, 0, 2, false, insert(&s)),
+        Some("REFRESH") if s.words_are(1, &["MATERIALIZED", "VIEW"]) => {
+            let name = if s.is(3, "CONCURRENTLY") { 4 } else { 3 };
+            checked(&s, 1, name, false, Verdict::Pass)
+        }
         Some("BEGIN" | "COMMIT") if s.t.len() == 1 => Verdict::Drop { why: FRAMING },
         Some("BEGIN" | "COMMIT" | "END" | "ROLLBACK" | "ABORT" | "START" | "SAVEPOINT" | "RELEASE" | "PREPARE") => {
             refuse("transaction control other than a bare BEGIN or COMMIT")
@@ -307,6 +311,10 @@ fn select(s: &Toks<'_>, t: &Target<'_>) -> Verdict {
         if !(search_path && session && args.len() == 3) {
             return refuse("set_config of something other than search_path for the session");
         }
+        // pg_dump empties the search path, so that every name in the file is read as written.
+        if args.get(1).and_then(|&a| s.value(a)).is_none_or(|v| !v.is_empty()) {
+            return refuse("a search path other than the empty one a dump sets");
+        }
         return known("search_path", t);
     }
     Verdict::Pass
@@ -322,6 +330,27 @@ fn create(s: &Toks<'_>, t: &Target<'_>) -> Verdict {
         }
     }
     let Some(after) = object_kind(s, i) else { return not_listed(s) };
+    let mut name = after;
+    if s.words_are(name, &["IF", "NOT", "EXISTS"]) {
+        name += 3;
+    }
+    if s.is(i, "INDEX") && s.is(name, "CONCURRENTLY") {
+        name += 1;
+    }
+    if let Some(no) = target_refused(s, i, name, true) {
+        return no;
+    }
+    if s.is(i, "SCHEMA") {
+        // A schema as pg_dump makes it: its name alone; a schema element would run with it.
+        let end = name + 1;
+        let bare = s.t.len() == end || (t.keep_owners && s.is(end, "AUTHORIZATION") && s.name(end + 1).is_some() && s.t.len() == end + 2);
+        if !bare {
+            return refuse("a CREATE SCHEMA with more than its name, which a dump writes alone");
+        }
+    }
+    if (s.is(i, "FUNCTION") || s.is(i, "PROCEDURE")) && (after..s.t.len()).any(|k| s.depth(k) == 0 && s.is(k, "LANGUAGE") && native(s, k + 1)) {
+        return refuse("a function written in C, which loads a library into the server: dbee does not import it");
+    }
     // `CREATE TABLE … AS` and `… AS EXECUTE` fill the table from a query as it is made; a column
     // list and a generated column's `AS` are inside brackets.
     let top = |w: &str| (after..s.t.len()).any(|k| s.depth(k) == 0 && s.is(k, w));
@@ -406,6 +435,9 @@ fn alter(s: &Toks<'_>, t: &Target<'_>) -> Verdict {
     if table && s.is(i, "ONLY") {
         i += 1;
     }
+    if let Some(no) = target_refused(s, 1, i, false) {
+        return no;
+    }
     let Some(i) = subject_end(s, i) else { return not_listed(s) };
     if s.owner_to_at_end() == Some(i) {
         return owners(t);
@@ -452,7 +484,92 @@ fn grant(s: &Toks<'_>, t: &Target<'_>) -> Verdict {
     if matches!(s.word(on + 1).as_deref(), Some("DATABASE" | "TABLESPACE" | "FOREIGN" | "PARAMETER" | "ALL")) {
         return not_listed(s);
     }
-    owners(t)
+    // Without Keep owners nothing of it runs.
+    if !t.keep_owners {
+        return owners(t);
+    }
+    // pg_dump names the kind of every object it grants on.
+    let Some(name) = object_kind(s, on + 1) else {
+        return refuse("a GRANT or REVOKE that does not name the kind of its object");
+    };
+    target_refused(s, on + 1, name, false).unwrap_or_else(|| owners(t))
+}
+
+/// `COMMENT ON` and `SECURITY LABEL … ON` the object at `at`: one of [`KINDS`], a column
+/// (`schema.table.column`) or a constraint (`name ON [DOMAIN] schema.object`).
+fn commented(s: &Toks<'_>, at: usize) -> Verdict {
+    if s.is(at, "COLUMN") {
+        return checked(s, at, at + 1, false, Verdict::Pass);
+    }
+    if s.is(at, "CONSTRAINT") {
+        let Some(on) = (at + 1..s.t.len()).find(|&k| s.depth(k) == 0 && s.is(k, "ON")) else { return not_listed(s) };
+        let object = if s.is(on + 1, "DOMAIN") { on + 2 } else { on + 1 };
+        return qualified(s, object).unwrap_or(Verdict::Pass);
+    }
+    match object_kind(s, at) {
+        Some(name) => checked(s, at, name, false, Verdict::Pass),
+        None => not_listed(s),
+    }
+}
+
+/// `verdict`, unless the object named at `name` (of the kind at `kind`) is refused.
+fn checked(s: &Toks<'_>, kind: usize, name: usize, creating: bool, verdict: Verdict) -> Verdict {
+    target_refused(s, kind, name, creating).unwrap_or(verdict)
+}
+
+/// The kinds that live in no schema: their own rules apply.
+const SCHEMALESS: &[&[&str]] = &[&["EXTENSION"], &["LANGUAGE"], &["CAST"], &["ACCESS", "METHOD"], &["LARGE", "OBJECT"], &["TRANSFORM"]];
+
+/// Why the object a statement acts on (named at `name`, of the kind written at `kind`; `kind`
+/// 0 for `COPY` and `INSERT`, whose object is a table) may not be touched; `None` when it may.
+/// An object that lives in a schema is named with its schema, as pg_dump writes every name (it
+/// empties the search path), and that schema is not one of the server's own (`pg_catalog`,
+/// `information_schema`, `pg_toast`, any `pg_…`). A schema itself is not one of those. A trigger,
+/// policy, rule or (made) index is named alone and checked through the table it is on.
+fn target_refused(s: &Toks<'_>, kind: usize, name: usize, creating: bool) -> Option<Verdict> {
+    if SCHEMALESS.iter().any(|k| s.words_are(kind, k)) {
+        return None;
+    }
+    if s.is(kind, "SCHEMA") {
+        return match s.name(name) {
+            Some(n) if system_schema(&n) => Some(Verdict::Refuse { why: format!("the schema {n}, which is the server's own") }),
+            Some(_) => None,
+            None => Some(not_listed(s)),
+        };
+    }
+    let on_table = s.is(kind, "TRIGGER") || s.is(kind, "POLICY") || s.is(kind, "RULE") || (creating && s.is(kind, "INDEX"));
+    if on_table {
+        let on = (name..s.t.len()).find(|&k| s.depth(k) == 0 && s.is(k, "ON"))?;
+        let mut table = on + 1;
+        if s.is(kind, "RULE") && creating {
+            // `CREATE RULE r AS ON <event> TO <table>`.
+            table = (on + 1..s.t.len()).find(|&k| s.depth(k) == 0 && s.is(k, "TO"))? + 1;
+        }
+        if s.is(table, "ONLY") {
+            table += 1;
+        }
+        return qualified(s, table);
+    }
+    qualified(s, name)
+}
+
+/// Why the name at `i` is refused as the target of a statement: not written with its schema, or
+/// in one of the server's own schemas.
+fn qualified(s: &Toks<'_>, i: usize) -> Option<Verdict> {
+    let Some(schema) = s.name(i).filter(|_| s.text(i + 1) == Some(".")) else {
+        return Some(refuse("an object named without its schema; a dump names every object with its schema"));
+    };
+    system_schema(&schema).then(|| Verdict::Refuse { why: format!("an object in {schema}, a schema of the server's own") })
+}
+
+/// `pg_catalog`, `information_schema`, `pg_toast` and every other schema whose name starts `pg_`.
+fn system_schema(name: &str) -> bool {
+    name.starts_with("pg_") || name == "information_schema"
+}
+
+/// The language named at `i` (a word or a string) is `c` or `internal`.
+fn native(s: &Toks<'_>, i: usize) -> bool {
+    s.value(i).is_some_and(|l| l.eq_ignore_ascii_case("c") || l.eq_ignore_ascii_case("internal"))
 }
 
 /// `COPY <table> [(<columns>)] FROM stdin`.
