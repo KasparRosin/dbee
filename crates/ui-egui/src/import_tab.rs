@@ -192,7 +192,7 @@ pub(crate) fn said(draft: &ImportDraft) -> Said {
         _ => "need a value: choose their columns",
     };
     let not_utf8 = match draft.encoding {
-        EncodingFound::NotUtf8 { line, .. } => Some(format!("`{file}` isn't UTF-8 (line {line}): choose its encoding.")),
+        EncodingFound::NotUtf8 { line, .. } => Some(format!("`{file}` isn't UTF-8 (line {line}): save it as UTF-8 and read it again.")),
         _ => None,
     };
     let note = if !draft.needs_value.is_empty() {
