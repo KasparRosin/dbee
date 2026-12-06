@@ -256,7 +256,7 @@ async fn inside(
         return Err(DatabaseError::ReplaceRefused { objects: refused, what_to_do: what }.into_error(format!("{why}; nothing was imported.")));
     }
     // Step 1: what the database holds before.
-    let fk_before = fk_rows(conn).await?;
+    let fk_before = fk_rows(conn, None).await?;
     let views_before = view_states(conn).await?;
     let triggers_before = trigger_states(conn, tables).await?;
     let whole = whole(&objects, made);
@@ -326,7 +326,7 @@ async fn inside(
     }
     // Step 5.
     let mut warnings = Vec::new();
-    let fk_after = fk_rows(conn).await?;
+    let fk_after = fk_rows(conn, Some(fk_before.rows.len())).await?;
     let mut in_file_damage = 0u64;
     let mut first_in_file = None;
     for row in fk_after.rows.iter().filter(|r| !fk_before.has(r)) {
@@ -505,6 +505,9 @@ pub(super) struct Said {
     /// The settings of the whole database the file sets, each with the database's value now
     /// and whether the replace applies it.
     settings: Vec<Setting>,
+    /// Why the replace would be refused whatever the file holds, when it would: more rows of the
+    /// database reference nothing than the replace compares (`fixForeignKeys`).
+    blocked: Option<Words>,
     /// A hash of everything above, of the file as it was read (its length, modification time
     /// and bytes), of the database's schema version and of the row count of each table in
     /// `rowsOf`: `database.import`'s `confirmed`.
@@ -540,6 +543,7 @@ async fn said(conn: &dyn Connection, objects: &[Object], made: &[Made], settings
         objects: objects_made,
         existed: was,
         refused,
+        blocked: past_compared(conn).await?.map(|n| Words::new("fixForeignKeys", format!("{}; nothing would be imported.", past_compared_why(n)))),
         ..Said::default()
     };
     // What the token holds besides: the schema version (any change of the schema) and the rows
@@ -637,16 +641,40 @@ impl FkRows {
     }
 }
 
-async fn fk_rows(conn: &dyn Connection) -> Result<FkRows, EngineError> {
+/// How many rows of the database reference nothing through their foreign keys, when they are
+/// more than the replace compares ([`BASELINE_ROWS`]).
+async fn past_compared(conn: &dyn Connection) -> Result<Option<u64>, EngineError> {
+    let n = rows(conn, "SELECT count(*) FROM pragma_foreign_key_check").await?.first().and_then(|r| r.first()).and_then(|n| n.parse::<u64>().ok());
+    Ok(n.filter(|n| *n > u64::try_from(BASELINE_ROWS).unwrap_or(u64::MAX)))
+}
+
+/// Why a database whose `n` rows reference nothing cannot be replaced into.
+fn past_compared_why(n: u64) -> String {
+    format!(
+        "{n} rows of this database reference nothing through their foreign keys, and dbee compares at most {BASELINE_ROWS} before and after a replace, so it cannot tell whether the file leaves more"
+    )
+}
+
+/// The foreign key check's rows; past [`BASELINE_ROWS`] the replace is refused. `before` is
+/// `None` before the file runs, and after it the number of rows there were before.
+async fn fk_rows(conn: &dyn Connection, before: Option<usize>) -> Result<FkRows, EngineError> {
     let limits = Limits { max_rows: BASELINE_ROWS.saturating_add(1), ..QUERY_LIMITS };
     let r = conn.run_untyped("PRAGMA main.foreign_key_check", limits).await.map_err(|e| db_failed(&e))?;
     // Past the rows it compares, dbee cannot tell an old dangling row from a new one: it refuses.
     if !r.complete || r.rows.len() > BASELINE_ROWS {
-        let why = format!(
-            "{} rows of this database reference nothing through their foreign keys, and dbee compares at most {BASELINE_ROWS} before and after a replace, so it cannot tell whether the file leaves more",
-            r.rows_seen
-        );
-        let what = Words::new("fixForeignKeys", "Delete or correct the rows PRAGMA foreign_key_check lists, or import into a new file.");
+        let n = past_compared(conn).await?.unwrap_or(r.rows_seen);
+        let (why, what) = match before {
+            None => (
+                past_compared_why(n),
+                Words::new("fixForeignKeys", "Delete or correct the rows PRAGMA foreign_key_check lists, or import into a new file."),
+            ),
+            Some(before) => (
+                format!(
+                    "After the file's statements, {n} rows reference nothing through their foreign keys ({before} before), more than the {BASELINE_ROWS} dbee compares, so it cannot tell which of them the file added"
+                ),
+                Words::new("fixForeignKeys", "Correct the file's rows that reference nothing, or import into a new file."),
+            ),
+        };
         return Err(DatabaseError::ReplaceRefused { objects: Vec::new(), what_to_do: what }.into_error(format!("{why}; nothing was imported.")));
     }
     let rows = r
