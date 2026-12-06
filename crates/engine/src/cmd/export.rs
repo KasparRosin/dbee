@@ -1694,7 +1694,10 @@ mod tests {
         std::fs::write(&path, "the user's\n").unwrap();
         let ops = FileOps {
             link: |_, to| {
-                std::fs::write(to, "appeared meanwhile\n")?;
+                // Once, at the first kept name, after the check found it free.
+                if to.to_string_lossy().ends_with("a.csv.dbee-old") {
+                    std::fs::write(to, "appeared meanwhile\n")?;
+                }
                 Err(std::io::Error::other("no links here"))
             },
             ..FileOps::default()
