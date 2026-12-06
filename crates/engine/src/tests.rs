@@ -1988,3 +1988,31 @@ fn reconnect_stops_only_its_own_jobs() {
     assert!(own.is_set(), "the reconnected connection's run is stopped");
     assert_eq!(s.state.transfers.iter().map(|t| t.connection).collect::<Vec<_>>(), [b]);
 }
+
+/// A transfer whose job panics is no longer listed once the job has ended, and `lastTransfer`
+/// says how it ended: the connection does not say "an export is running" until it is closed.
+#[test]
+fn a_transfer_whose_job_panics_is_no_longer_listed() {
+    let mut s = m4_session(false);
+    let connection = s.state.connections[0].id;
+    let started = crate::transfers::Started {
+        kind: crate::transfers::TransferKind::Export,
+        connection,
+        from: crate::transfers::TransferFrom::Table(TableRef { schema: "shop".into(), name: "orders".into() }),
+        file: Some("/tmp/orders.csv".into()),
+        stop: Arc::default(),
+        progress: Arc::default(),
+    };
+    let work = move |_| async move {
+        if connection.0 < u64::MAX {
+            panic!("the transfer panics on purpose");
+        }
+        Ok::<Json, EngineError>(json!({}))
+    };
+    let job = crate::transfers::start(&mut s, "test.transfer", started, work, |_| {});
+    assert_eq!(s.state.transfers.len(), 1);
+    let r = s.wait(job, Duration::from_secs(30));
+    assert_eq!(r.as_ref().map_err(EngineError::code).err(), Some("internal"), "{r:?}");
+    assert!(s.state.transfers.is_empty(), "no longer listed");
+    assert_eq!(s.state.last_transfer.as_ref().map(|l| (l["job"].clone(), l["code"].clone())), Some((json!(job), json!("internal"))));
+}
