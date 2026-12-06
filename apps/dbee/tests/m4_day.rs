@@ -29,6 +29,10 @@
 //! 12. The tree's Import… on `products`: a second file (its own delimiter, decimal comma, columns in
 //!     another order) with UPDATE for a key already there: one row added, one updated, the table
 //!     as the two files say.
+//! 13. On MariaDB (`mariadbnew`): a small database of the day's own, whose key takes its values
+//!     from a sequence, exported with `mariadb-dump`, then File ▸ Import Database… into a new
+//!     database: the notice says the column's default now reads the new database's sequence, the
+//!     tree shows the new database, and it holds the rows. Both databases are dropped at the end.
 //!
 //! It opens a window on the desktop, so `cargo xtask ci` skips it: it runs on a virtual screen,
 //! with the test servers up and the tools installed (the dev image has them):
@@ -43,9 +47,8 @@
 //! Safety: the app gets an isolated run's environment (`common`): a throwaway home, in-memory
 //! secrets and clipboard, the test servers as its only targets and the home and `target/` as its
 //! only folders. Every file the day writes is in the throwaway home. The day reads the seed and
-//! changes nothing in it (steps 11 and 12 write to the SQLite copy in the throwaway home); the one
-//! database it makes (step 9) is dropped when the test ends, also
-//! when it fails; the lock that holds the query back is a session of the test's
+//! changes nothing in it (steps 11 and 12 write to the SQLite copy in the throwaway home); the
+//! databases it makes (steps 9 and 13) are dropped when the test ends, also when it fails; the lock that holds the query back is a session of the test's
 //! own, released when the test ends, also when it fails.
 
 mod common;
@@ -484,4 +487,45 @@ fn m4_day_end_to_end() {
         [["1", "Coffee", "3.25"], ["2", "Tea", "2.75"], ["3", "Cocoa dark", "5.5"], ["4", "Water", "1.25"]],
         "the table as the two files say"
     );
+    close_notices(&mut app);
+
+    // 13. MariaDB: a small database of the day's own, whose key comes from a sequence, exported
+    // with mariadb-dump and imported into a new database through Import Database….
+    let maria = db.server("mariadbnew").unwrap();
+    let (source, made) = (unique("m4day_seq"), unique("m4day_new"));
+    let _made = dbee_testkit::DropAtEnd::new(maria, [format!("DATABASE IF EXISTS `{source}`"), format!("DATABASE IF EXISTS `{made}`")]);
+    dbee_testkit::mysql(
+        maria,
+        &format!(
+            "CREATE DATABASE `{source}`; CREATE SEQUENCE `{source}`.seq START WITH 100; \
+             CREATE TABLE `{source}`.numbered (id INT NOT NULL DEFAULT nextval(`{source}`.seq) PRIMARY KEY, v VARCHAR(8)); \
+             INSERT INTO `{source}`.numbered (v) VALUES ('a'), ('b');"
+        ),
+    )
+    .unwrap();
+    close_all(&mut app);
+    open(&mut app, db, maria, &source);
+    menu(&mut app, "File", "database.export");
+    app.until("the database export's dialog", |app| app.tag("dialog-file").is_some());
+    app.until("the tool found", |app| app.tag("dialog-tool").is_some_and(|t| t["value"]["state"] != "asking"));
+    export_to(&mut app, "dialog-file", &out("numbered.sql"));
+    assert_eq!(notice(&mut app, DUMP_WAIT), format!("Exported {source} to numbered.sql."));
+    close_notices(&mut app);
+    menu(&mut app, "File", "database.import");
+    app.until("the import dialog", |app| app.tag("dialog-file").is_some());
+    app.replace("dialog-file", &out("numbered.sql").display().to_string());
+    app.until("the file read", |app| app.tag("dialog-file-facts").is_some_and(|t| t["value"] != "reading"));
+    app.click("dialog-into-new");
+    app.until("NAME", |app| app.tag("dialog-name").is_some());
+    app.replace("dialog-name", &made);
+    app.until("IMPORT on", |app| app.tag("dialog-ok").is_some_and(|t| t.get("enabled").is_none()));
+    app.shot(&root, "13-mariadb-import-dialog");
+    app.click("dialog-ok");
+    assert_eq!(notice(&mut app, DUMP_WAIT), format!("Imported into the new database {made}."));
+    assert_eq!(app.value("notice-warnings"), json!(["defaultsRepointed"]), "the default now reads the new database's sequence");
+    app.until("the new database in the tree", |app| app.tag(&format!("tree-schema-{made}")).is_some());
+    app.shot(&root, "13-mariadb-import-done");
+    run_query(&mut app, &format!("SELECT id, v FROM `{made}`.numbered ORDER BY id"));
+    let got: Vec<Vec<String>> = (0..2).map(|r| cells(&mut app, r, 2)).collect();
+    assert_eq!(got, [["100", "a"], ["101", "b"]], "the file's rows, there");
 }
