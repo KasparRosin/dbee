@@ -78,8 +78,8 @@ pub(super) struct Replace {
     pub confirmed: Option<String>,
 }
 
-/// The most rows of the foreign key check kept as the baseline; past it, rows are counted per
-/// table and parent.
+/// The most rows of the foreign key check compared before and after; past it, the replace is
+/// refused.
 const BASELINE_ROWS: usize = 10_000;
 /// The most objects and counters of the database a replace reads.
 const OBJECTS_READ: usize = 1_000_000;
@@ -450,7 +450,11 @@ fn plan_of<'a>(objects: &'a [Object], made: &[Made]) -> (Vec<&'a Object>, Vec<De
     for o in objects.iter().filter(|o| o.kind != "table" && o.kind != "view") {
         let on_dropped = dropped.contains(o.on.as_str());
         match made.iter().find(|m| m.name == o.name) {
-            Some(m) if m.kind == o.kind && on_dropped => existed.push(o),
+            // The table it is on is part of what it is: the file makes it again only on the same table.
+            Some(m) if m.kind == o.kind && on_dropped && m.on.as_deref() == Some(o.on.as_str()) => existed.push(o),
+            Some(m) if m.kind == o.kind && on_dropped => {
+                refused.push(refuse(o, format!("main.{}, while the file's {} {} is on {}", o.on, m.kind, m.name, m.on.as_deref().unwrap_or("nothing"))))
+            }
             Some(m) if m.kind == o.kind => refused.push(refuse(o, format!("main.{}, which the file does not replace", o.on))),
             Some(m) => refused.push(refuse(o, format!("the file's {} {}", m.kind, m.name))),
             None if on_dropped => refused.push(refuse(o, format!("main.{}", o.on))),
@@ -573,22 +577,29 @@ struct FkRow {
     fkid: String,
 }
 
-/// The foreign key check's rows, up to [`BASELINE_ROWS`]; `counted` when there were more.
+/// The foreign key check's rows, at most [`BASELINE_ROWS`].
 struct FkRows {
     rows: Vec<FkRow>,
-    counted: bool,
 }
 
 impl FkRows {
     fn has(&self, r: &FkRow) -> bool {
-        self.rows.contains(r) || (self.counted && self.rows.iter().any(|b| b.table == r.table && b.parent == r.parent))
+        self.rows.contains(r)
     }
 }
 
 async fn fk_rows(conn: &dyn Connection) -> Result<FkRows, EngineError> {
     let limits = Limits { max_rows: BASELINE_ROWS.saturating_add(1), ..QUERY_LIMITS };
     let r = conn.run_untyped("PRAGMA main.foreign_key_check", limits).await.map_err(|e| db_failed(&e))?;
-    let counted = !r.complete || r.rows.len() > BASELINE_ROWS;
+    // Past the rows it compares, dbee cannot tell an old dangling row from a new one: it refuses.
+    if !r.complete || r.rows.len() > BASELINE_ROWS {
+        let why = format!(
+            "{} rows of this database reference nothing through their foreign keys, and dbee compares at most {BASELINE_ROWS} before and after a replace, so it cannot tell whether the file leaves more",
+            r.rows_seen
+        );
+        let what = Words::new("fixForeignKeys", "Delete or correct the rows PRAGMA foreign_key_check lists, or import into a new file.");
+        return Err(DatabaseError::ReplaceRefused { objects: Vec::new(), what_to_do: what }.into_error(format!("{why}; nothing was imported.")));
+    }
     let rows = r
         .rows
         .into_iter()
@@ -603,8 +614,8 @@ async fn fk_rows(conn: &dyn Connection) -> Result<FkRows, EngineError> {
             }
         })
         .collect();
-    let rows = if counted { rows } else { keyed(conn, rows).await? };
-    Ok(FkRows { rows, counted })
+    let rows = keyed(conn, rows).await?;
+    Ok(FkRows { rows })
 }
 
 /// The rows of `rows` that SQLite gives without a rowid (those of a `WITHOUT ROWID` table), each
@@ -646,7 +657,9 @@ async fn keyed(conn: &dyn Connection, checked: Vec<FkRow>) -> Result<Vec<FkRow>,
         }
         let mut shown = Vec::new();
         for k in key.iter().filter_map(|r| r.first()) {
-            shown.push(format!("quote(c.{})", ident(k)?));
+            // The value's type and every byte of it: quote() of text stops at a NUL.
+            let k = ident(k)?;
+            shown.push(format!("typeof(c.{k}) || ' ' || quote(CAST(c.{k} AS BLOB))"));
         }
         let found = if on.is_empty() || shown.is_empty() {
             Vec::new()
