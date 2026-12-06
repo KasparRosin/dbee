@@ -423,7 +423,9 @@ async fn into_new(
             }
             // A cancel kills the tool, which then ends the output early or fails: that is the
             // cancel, not the file or the tool failing.
-            if stop.is_set() {
+            // A cancel that came once COMMIT was on its way did not stop it: the failure is the
+            // COMMIT's own.
+            if stop.is_set() && !gate.committing() {
                 return Err(cancelled().into());
             }
             if let Some(failed) = ended.and_then(|e| restore_failed(&e, &shown)) {

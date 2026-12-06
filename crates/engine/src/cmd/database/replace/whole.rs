@@ -178,7 +178,9 @@ pub(super) async fn run(plan: &Replace, facts: &Inspected, side: SideConnect, st
             }
             // A cancel kills the tool, which then ends its output early or fails: that is the
             // cancel, not the tool failing.
-            if stop.is_set() {
+            // A cancel that came once COMMIT was on its way did not stop it: the failure is the
+            // COMMIT's own.
+            if stop.is_set() && !gate.committing() {
                 return Err(cancelled().into());
             }
             if let Some(failed) = tool.as_ref().and_then(|(_, ended, shown)| restore_failed(ended, shown)) {

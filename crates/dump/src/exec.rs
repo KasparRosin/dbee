@@ -29,7 +29,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
-use dbee_driver::transfer::{BytesIn, PIPELINE, Progress};
+use dbee_driver::transfer::{BytesIn, PIPELINE, Progress, Step};
 use dbee_driver::{ApplyGate, Connection, DbError, Meaning, QUERY_LIMITS, ServerError};
 use dbee_sql::Dialect;
 use dbee_sql::dumpfilter::Verdict;
@@ -457,6 +457,8 @@ async fn run_reading(
                 rollback(x.conn).await;
                 return Err(ExecError::Cancelled);
             }
+            // From here a cancel no longer stops the run: the transfer says so.
+            x.progress.set_step(Some(Step::Committing));
             match x.conn.import_statement(b"COMMIT").await {
                 Ok(_) => Ok(r.done),
                 Err(DbError::Server(error)) => {

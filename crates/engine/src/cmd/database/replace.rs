@@ -225,7 +225,9 @@ async fn run(plan: Replace, side: SideConnect, stop: &Stop, progress: &Progress)
         Ok(done) => done,
         Err(e) => {
             conn.close().await;
-            if stop.is_set() {
+            // A cancel that came once COMMIT was on its way did not stop it: the failure is the
+            // COMMIT's own.
+            if stop.is_set() && !gate.committing() {
                 return Err(cancelled().into());
             }
             if let Some(failed) = key_failed(&e, &p.keys, &after).map(Failed::from).or_else(|| rows_kept(&e, &p.set)) {
