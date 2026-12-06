@@ -784,6 +784,57 @@ fn a_cancel_during_pg_restore_answers_cancelled() {
     assert_eq!(s.inspect()["transfers"], json!([]));
 }
 
+/// What `pg_restore` writes goes through the allowlist as a plain file does: a stub that writes a
+/// dump holding an INSERT into a catalog is refused as `dumpRefused`, and no database is left.
+#[test]
+fn pg_restore_s_output_goes_through_the_allowlist() {
+    require_testdb!();
+    let server = pg14();
+    let script = format!(
+        "cat <<'DUMP'\n{PG_HEAD}CREATE TABLE public.made (a int);\nINSERT INTO pg_catalog.pg_authid (rolname) VALUES ('m4b_evil');\n{PG_END}DUMP\n"
+    );
+    let (mut s, path, _home) = with_stub_tools(server, stub_set(&script, 0o755));
+    let (name, _drop, _one) = new_database(server);
+    let e = import_err(&mut s, json!({ "path": path, "into": "new", "name": name }));
+    assert_eq!(e.code(), "dumpRefused", "{e} {}", e.data());
+    assert!(e.data()["statement"].as_str().is_some_and(|st| st.contains("pg_authid")), "{}", e.data());
+    assert_eq!(ours(server), Vec::<String>::new(), "the new database was dropped");
+    assert_eq!(dbee_testkit::psql(server, "SELECT count(*) FROM pg_roles WHERE rolname = 'm4b_evil'").unwrap().trim(), "0");
+}
+
+/// An archive is handed to `pg_restore` by its absolute path only: named relatively (also by a
+/// name beginning with `-`, which the tool would read as an option) it is refused before the
+/// tool runs it, and no database is left.
+#[test]
+fn an_archive_named_by_a_relative_path_never_reaches_pg_restore() {
+    require_testdb!();
+    let server = pg14();
+    let tools = stub_set("echo ran >> \"$(dirname \"$0\")/restore.log\"\nexit 1\n", 0o755);
+    let mut s = on(server);
+    let real = file(&s, "real.dump");
+    export(&mut s, &real, json!({ "format": "archive" }));
+    s.set_tool_dirs(vec![tools.clone()]);
+    let cwd = std::env::current_dir().unwrap();
+    let up = "../".repeat(cwd.components().count().saturating_sub(1));
+    let relative = PathBuf::from(up).join(real.strip_prefix("/").unwrap());
+    struct Gone(PathBuf);
+    impl Drop for Gone {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let dashed = cwd.join("-m4b-archive.dump");
+    std::fs::copy(&real, &dashed).unwrap();
+    let _gone = Gone(dashed);
+    for path in [relative, PathBuf::from("-m4b-archive.dump")] {
+        let (name, _drop, _one) = new_database(server);
+        let e = import_err(&mut s, json!({ "path": path, "into": "new", "name": name }));
+        assert!(e.to_string().contains("absolute path"), "{}: {e} [{}] {}", path.display(), e.code(), e.data());
+        assert!(!tools.join("restore.log").exists(), "{}: pg_restore ran", path.display());
+        assert_eq!(ours(server), Vec::<String>::new(), "{}", path.display());
+    }
+}
+
 /// A `pg_restore` another user could have replaced (writable by others) is never run, not even
 /// for its version: the import answers that no usable tool was found, names why, and makes no
 /// database.
