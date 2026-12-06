@@ -144,6 +144,9 @@ pub(crate) struct ImportForm {
     again: bool,
     /// The schema whose list of what goes was last brought into view.
     rows_shown_for: Option<String>,
+    /// A whole replace's confirmation: for what it showed, which of its parts (the sentence, then
+    /// each line) have been whole in view.
+    parts_seen: Option<(Shown, Vec<bool>)>,
 }
 
 impl ImportForm {
@@ -196,6 +199,7 @@ impl ImportForm {
             refusal_new: false,
             again: false,
             rows_shown_for: None,
+            parts_seen: None,
         }
     }
 
@@ -964,26 +968,40 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut ImportForm, pickers: &mut pic
                 // What the engine said the replace does, object by object; without its answer,
                 // the MySQL family's line of what is kept.
                 let lines = whole_lines(&facts);
-                let mut r = said.clone();
+                let mut parts = vec![said.rect];
                 // PostgreSQL's line of what is kept was not true of a whole replace: without the
                 // engine's lists nothing is said to be kept.
                 if lines.is_empty() && form.mysql() {
                     let kept = KEPT_MYSQL;
-                    r = ui.add(egui::Label::new(Text::Small.rich(kept).color(t.text_muted)).wrap());
+                    let r = ui.add(egui::Label::new(Text::Small.rich(kept).color(t.text_muted)).wrap());
                     tags.tag_value("dialog-replace-kept", &r, kept);
+                    parts.push(r.rect);
                 }
                 for (tag, words, danger) in &lines {
                     let colour = if *danger { t.danger } else { t.text };
-                    r = ui.add(egui::Label::new(words.small_job(colour)).wrap());
+                    let r = ui.add(egui::Label::new(words.small_job(colour)).wrap());
                     tags.tag_value(tag, &r, words.to_string());
+                    parts.push(r.rect);
                 }
-                // REPLACE just chosen: what it drops comes into view, also in a short window,
-                // and REPLACE waits until it has shown whole.
+                let all = parts.iter().fold(said.rect, |a, b| a.union(*b));
+                // REPLACE just chosen: what it drops comes into view, also in a short window.
                 if chosen_now {
-                    into_view(ui, said.rect.top(), said.rect.union(r.rect));
+                    into_view(ui, said.rect.top(), all);
                 }
-                if seen(ui, said.rect.union(r.rect)) {
-                    form.read_shown = form.shown();
+                // REPLACE waits until the sentence and each line have been whole in view, each
+                // at its time, for the answer on the screen: in a short window they may not fit
+                // in view together.
+                let now = form.shown();
+                let seen_now: Vec<bool> = parts.iter().map(|p| seen(ui, *p)).collect();
+                let was = form.parts_seen.take();
+                form.parts_seen = now.clone().map(|now| match was {
+                    Some((was, before)) if was == now && before.len() == seen_now.len() => {
+                        (now, before.iter().zip(&seen_now).map(|(a, b)| *a || *b).collect())
+                    }
+                    _ => (now, seen_now),
+                });
+                if form.parts_seen.as_ref().is_some_and(|(_, all)| all.iter().all(|s| *s)) {
+                    form.read_shown = now;
                 }
             }
             None => {}
