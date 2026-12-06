@@ -1885,16 +1885,19 @@ fn close_asks_once_for_export_transaction_and_text() {
     assert!(s.state.connections[0].transaction.is_some(), "the transaction is still open");
 }
 
-/// One confirmation that names every loss closes: the transfer is stopped, the text dropped.
+/// One confirmation that names every loss is not asked again: the transfer is told to stop. This
+/// stand-in transfer never ends, so after the wait the connection stays open and says so
+/// (`transferStillStopping`).
 #[test]
 fn one_confirmation_covers_every_loss() {
     let mut s = m4_session(false);
     pending(&mut s, &["transferRunning", "queryText", "stagedEdits"]);
     let stop = Arc::clone(&s.state.transfers[0].stop);
-    let r = s.execute("connection.close", json!({ "accept": ["transferRunning", "queryText", "stagedEdits"] }));
-    assert!(matches!(r, Ok(Outcome::Done(_))), "{r:?}");
-    assert!(s.state.connections.is_empty() && s.state.tabs.is_empty());
+    // A close that stops a transfer is a job: it stops the transfer, waits for it, then closes.
+    let params = json!({ "accept": ["transferRunning", "queryText", "stagedEdits"] });
+    let r = s.run_blocking("connection.close", params, std::time::Duration::from_secs(30));
     assert!(stop.is_set(), "the transfer was told to stop");
+    assert_eq!(r.as_ref().map_err(EngineError::code).err(), Some("transferStillStopping"), "{r:?}");
     // With a transaction, the confirmation names how it ends: a job that ends it, then closes
     // (the stand-in server here cannot run the ROLLBACK; the servers' tests run it).
     let mut s = m4_session(false);
