@@ -489,6 +489,25 @@ fn close_loses(
     let rest = losses.iter().map(|l| l.what()).filter(|w| *w != dbee_engine::cmd::connection::TRANSFER_RUNNING).map(str::to_owned).collect();
     Dialog::CloseLoses { prompt: asked, confirm, rest, job, rerun: on_connection(rerun, connection) }
 }
+/// A close question follows its losses: when what the close would cost changes under it (the
+/// export it names ends, text is typed in a query tab), it is asked again in place, with the
+/// losses as they are now and their `confirm`, so the answer covers what the question shows.
+fn follow_losses(app: &mut DbeeApp) {
+    let Some(Dialog::CloseLoses { confirm, rerun, .. }) = &app.view.dialog else { return };
+    let Some(id) = closed_id(rerun) else { return };
+    let losses = dbee_engine::cmd::connection::close_losses(&app.session, id);
+    let now = dbee_engine::cmd::connection::losses_token(id, &losses);
+    if now == *confirm {
+        return;
+    }
+    let Some(Dialog::CloseLoses { rerun, .. }) = app.view.dialog.take() else { return };
+    let message = if losses.is_empty() { NOTHING_LOST } else { "" };
+    app.view.dialog = Some(close_loses(app, (id, &losses), now, message, rerun));
+}
+
+/// A close question whose losses have all gone meanwhile.
+const NOTHING_LOST: &str = "Nothing is lost now.";
+
 
 /// The title and button of a confirm dialog; both re-run the command with `force`.
 fn confirm_words(what: &str, origin: Origin) -> (&'static str, &'static str) {
@@ -699,6 +718,7 @@ enum Act {
 
 /// Draws the dialog, if any, and acts on its buttons.
 pub(crate) fn show(app: &mut DbeeApp, ctx: &egui::Context) {
+    follow_losses(app);
     after_stop(app, ctx);
     if matches!(app.view.dialog, Some(Dialog::Export(_))) {
         export(app, ctx);

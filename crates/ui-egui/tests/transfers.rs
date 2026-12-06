@@ -768,27 +768,55 @@ fn closing_the_connection_asks_and_stop_export_stops_it() {
     assert!(!path.exists(), "and left no file");
 }
 
-/// A loss that comes after the question was asked is asked about again with the whole list: the
-/// answer covered the export only, so the close asks about the text typed meanwhile and closes
-/// nothing unasked.
+/// A loss that comes after the question was asked joins the question before it is answered: the
+/// text typed meanwhile is named beside the export, and CANCEL then keeps both.
 #[test]
-fn after_stop_the_closes_other_questions_are_still_asked() {
+fn a_loss_that_comes_under_the_question_joins_it() {
     let db = dbee_testkit::require_testdb!();
     let (mut ui, _) = exporting(db, 300);
     menu(&mut ui, "File", "connection.close");
     assert_eq!(ui.value("dialog-text"), json!("An export to orders.csv is still running. Disconnecting stops it, and no file is left."));
     ui.execute("tab.newQuery", json!({ "text": "select 1 -- not saved" }));
-    ui.click("dialog-ok");
-    ui.until("the question again", |ui| {
-        ui.tag("dialog-text").is_some_and(|t| t["value"].as_str().is_some_and(|s| s.ends_with("The text of 1 query tab will be lost.")))
-    });
-    assert_eq!(ui.document()["screen"], "workspace", "not closed before the new loss is answered");
+    ui.frame();
+    assert_eq!(
+        ui.value("dialog-text"),
+        json!("An export to orders.csv is still running. Disconnecting stops it, and no file is left. The text of 1 query tab will be lost.")
+    );
+    ui.click("dialog-cancel");
+    ui.frame();
+    assert!(!transfers(&mut ui).is_empty(), "the export still runs");
+    assert_eq!(ui.document()["screen"], "workspace");
+    ui.execute("export.cancel", json!({}));
 }
 
-/// The answer covers what the question showed, not kinds of loss: a second tab of text typed
-/// after the question is asked about again, and nothing closes meanwhile.
+/// The tester's stale question: an export that ends while the question is up leaves it, and the
+/// question says so; once nothing is lost it says that, and its button closes.
 #[test]
-fn a_loss_of_the_same_kind_after_the_question_is_asked_about_again() {
+fn an_export_that_ends_under_the_question_leaves_it() {
+    let db = dbee_testkit::require_testdb!();
+    let (mut ui, _) = exporting(db, 300);
+    ui.execute("tab.newQuery", json!({ "text": "select 1 -- not saved" }));
+    ui.frame();
+    menu(&mut ui, "File", "connection.close");
+    assert_eq!(
+        ui.value("dialog-text"),
+        json!("An export to orders.csv is still running. Disconnecting stops it, and no file is left. The text of 1 query tab will be lost.")
+    );
+    ui.execute("export.cancel", json!({}));
+    ui.until("the export ended", |ui| transfers(ui).is_empty());
+    ui.frame();
+    assert_eq!(ui.value("dialog-text"), json!("The text of 1 query tab will be lost."), "the export left the question");
+    ui.execute("query.setText", json!({ "text": "" }));
+    ui.frame();
+    assert_eq!(ui.value("dialog-text"), json!("Nothing is lost now."));
+    ui.click("dialog-ok");
+    ui.until("the connection closed", |ui| ui.document()["screen"] == "connections");
+}
+
+/// The question counts what is lost now, not kinds of loss: a second tab of text typed while it is
+/// up is counted before the answer.
+#[test]
+fn a_loss_of_the_same_kind_under_the_question_is_counted() {
     let db = dbee_testkit::require_testdb!();
     let mut ui = on_orders(db);
     ui.execute("tab.newQuery", json!({ "text": "select 1 -- one" }));
@@ -796,9 +824,10 @@ fn a_loss_of_the_same_kind_after_the_question_is_asked_about_again() {
     menu(&mut ui, "File", "connection.close");
     assert_eq!(ui.value("dialog-text"), json!("The text of 1 query tab will be lost."));
     ui.execute("tab.newQuery", json!({ "text": "select 2 -- two" }));
+    ui.frame();
+    assert_eq!(ui.value("dialog-text"), json!("The text of 2 query tabs will be lost."));
     ui.click("dialog-ok");
-    ui.until("the question again", |ui| ui.tag("dialog-text").is_some_and(|t| t["value"] == json!("The text of 2 query tabs will be lost.")));
-    assert_eq!(ui.document()["screen"], "workspace", "not closed before the new loss is answered");
+    ui.until("the connection closed", |ui| ui.document()["screen"] == "connections");
 }
 
 /// An export and unsaved query text: one question names both; CANCEL leaves the export running
