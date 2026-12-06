@@ -104,16 +104,21 @@ pub fn detect(head: &[u8]) -> Detected {
     Detected { encoding, bom: false }
 }
 
-/// A character the encoding does not define, at its place.
+/// A character the encoding does not define, at its place; `cut` when it is a character the
+/// file's end cuts (an odd last byte of UTF-16, a lead surrogate with nothing after it).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NotInEncoding {
     pub encoding: &'static str,
     pub line: u64,
     pub byte: u64,
+    pub cut: bool,
 }
 
 impl fmt::Display for NotInEncoding {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.cut {
+            return write!(f, "the file ends in the middle of a {} character at byte {} of line {}", self.encoding, self.byte, self.line);
+        }
         write!(f, "byte {} of line {} is not {} text", self.byte, self.line, self.encoding)
     }
 }
@@ -218,11 +223,12 @@ impl<R: Read> Decoded<R> {
         }
     }
 
-    /// Stops the text at the next character, which the encoding does not define.
-    fn refuse(&mut self) {
+    /// Stops the text at the next character, which the encoding does not define, or which the
+    /// file's end cuts (`cut`).
+    fn refuse(&mut self, cut: bool) {
         // After a `\r` the next character starts a line, unless it is a `\n`, which this is not.
         let (line, byte) = if self.after_cr { (self.line.saturating_add(1), 1) } else { (self.line, self.byte) };
-        self.failed = Some(NotInEncoding { encoding: self.encoding.label(), line, byte });
+        self.failed = Some(NotInEncoding { encoding: self.encoding.label(), line, byte, cut });
     }
 
     /// Adds `c`, `width` bytes of the file, to the decoded text and moves the place on.
@@ -281,7 +287,7 @@ impl<R: Read> Decoded<R> {
                         Some(high) => match table.get(usize::from(high)).copied().filter(|&u| u != 0).and_then(|u| char::from_u32(u32::from(u))) {
                             Some(c) => c,
                             None => {
-                                self.refuse();
+                                self.refuse(false);
                                 return Ok(());
                             }
                         },
@@ -304,11 +310,12 @@ impl<R: Read> Decoded<R> {
                             if rest.len() < 4 && !self.eof {
                                 break;
                             }
-                            self.refuse();
+                            // A lead surrogate with no whole unit after it: the file ends there.
+                            self.refuse(true);
                             return Ok(());
                         };
                         if !(0xDC00..0xE000).contains(&second) {
-                            self.refuse();
+                            self.refuse(false);
                             return Ok(());
                         }
                         let code = 0x10000 + ((u32::from(first) - 0xD800) << 10) + (u32::from(second) - 0xDC00);
@@ -317,7 +324,7 @@ impl<R: Read> Decoded<R> {
                         (char::from_u32(u32::from(first)), 2)
                     };
                     let Some(c) = c else {
-                        self.refuse();
+                        self.refuse(false);
                         return Ok(());
                     };
                     self.put(c, width);
@@ -325,7 +332,7 @@ impl<R: Read> Decoded<R> {
                 }
                 // One byte left at the file's end: a cut character.
                 if self.eof && self.at < self.end {
-                    self.refuse();
+                    self.refuse(true);
                 }
             }
         }
@@ -348,7 +355,8 @@ impl<R: Read> Read for Decoded<R> {
             self.decode()?;
             if !more && self.out.is_empty() && self.failed.is_none() {
                 if self.at < self.end {
-                    self.refuse();
+                    // Bytes the file's end left without a whole character.
+                    self.refuse(true);
                     continue;
                 }
                 return Ok(0);
@@ -425,16 +433,28 @@ mod tests {
         // An unpaired high surrogate at byte 5 of line 2 (the file's bytes: `1,` is 4 of them).
         let mut bytes = utf16("a\n1,", false);
         bytes.extend([0x00, 0xD8, 0x61, 0x00]);
-        assert_eq!(all(&bytes, Encoding::Utf16Le).unwrap_err(), NotInEncoding { encoding: "UTF-16", line: 2, byte: 5 });
+        assert_eq!(all(&bytes, Encoding::Utf16Le).unwrap_err(), NotInEncoding { encoding: "UTF-16", line: 2, byte: 5, cut: false });
         // A low surrogate alone; a lone `\r` ends line 1.
         let mut bytes = utf16("x\ry", true);
         bytes.extend([0xDC, 0x00]);
-        assert_eq!(all(&bytes, Encoding::Utf16Be).unwrap_err(), NotInEncoding { encoding: "UTF-16", line: 2, byte: 3 });
-        // Cut by the file's end: one byte, or a high surrogate.
-        assert_eq!(all(&[0x61, 0x00, 0x62], Encoding::Utf16Le).unwrap_err().byte, 3);
-        assert_eq!(all(&[0x61, 0x00, 0x3D, 0xD8], Encoding::Utf16Le).unwrap_err().byte, 3);
+        assert_eq!(all(&bytes, Encoding::Utf16Be).unwrap_err(), NotInEncoding { encoding: "UTF-16", line: 2, byte: 3, cut: false });
+        // Cut by the file's end: one byte, a high surrogate, a high surrogate and one byte; in
+        // either order. Where the cut character starts, and `cut`.
+        for (bytes, e) in [
+            (&[0x61, 0x00, 0x0A, 0x00, 0x62][..], Encoding::Utf16Le),
+            (&[0x61, 0x00, 0x0A, 0x00, 0x3D, 0xD8], Encoding::Utf16Le),
+            (&[0x61, 0x00, 0x0A, 0x00, 0x3D, 0xD8, 0x41], Encoding::Utf16Le),
+            (&[0x00, 0x61, 0x00, 0x0A, 0x00], Encoding::Utf16Be),
+            (&[0x00, 0x61, 0x00, 0x0A, 0xD8, 0x3D], Encoding::Utf16Be),
+            (&[0x00, 0x61, 0x00, 0x0A, 0xD8, 0x3D, 0xDC], Encoding::Utf16Be),
+        ] {
+            assert_eq!(all(bytes, e).unwrap_err(), NotInEncoding { encoding: "UTF-16", line: 2, byte: 1, cut: true }, "{bytes:?}");
+        }
+        // The same high surrogate with one more character after it: not cut, a wrong unit.
+        let e = all(&[0x61, 0x00, 0x0A, 0x00, 0x3D, 0xD8, 0x78, 0x00], Encoding::Utf16Le).unwrap_err();
+        assert_eq!(e, NotInEncoding { encoding: "UTF-16", line: 2, byte: 1, cut: false });
         // Bytes Windows-1252 and Windows-1257 do not define.
-        assert_eq!(all(b"ok\nab\x81", Encoding::Windows1252).unwrap_err(), NotInEncoding { encoding: "Windows-1252", line: 2, byte: 3 });
+        assert_eq!(all(b"ok\nab\x81", Encoding::Windows1252).unwrap_err(), NotInEncoding { encoding: "Windows-1252", line: 2, byte: 3, cut: false });
         assert_eq!(all(b"\xA1", Encoding::Windows1257).unwrap_err().encoding, "Windows-1257");
         assert_eq!(all(&[], Encoding::Utf16).unwrap(), "");
     }

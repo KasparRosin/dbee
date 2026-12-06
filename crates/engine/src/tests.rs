@@ -1625,6 +1625,7 @@ fn words_warnings_and_step_shapes() {
             "routineGrantsNotKept",
             "foreignKeyDamagedBefore",
             "viewBrokenBefore",
+            "foreignKeyDamagedInFile",
             "settingNotCopied",
             "sessionSettingsUnknown",
             "columnRenamed",
