@@ -638,6 +638,23 @@ pub fn rows_table(st: &Statement) -> Option<(Option<String>, String)> {
     }
 }
 
+/// A part of a table that a `--clean` dump drops on its own: a constraint (`ALTER TABLE [IF
+/// EXISTS] [ONLY] <schema>.<table> DROP CONSTRAINT [IF EXISTS] <name>`, `table` set) or an index
+/// (`DROP INDEX [IF EXISTS] <schema>.<name>`, `table` empty); names folded as the server folds
+/// them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Part {
+    pub schema: String,
+    pub table: String,
+    pub name: String,
+}
+
+/// The part a statement drops on its own, as [`Part`] describes the two forms; `None` for any
+/// other statement, and for a name of other than two parts.
+pub fn dropped_part(_st: &Statement) -> Option<Part> {
+    None
+}
+
 /// Whether the statement writes a large object as pg_dump does (`SELECT pg_catalog.lo_create(…)`,
 /// `lo_open`, `lowrite`, `lo_close`, `lo_from_bytea`, `lo_unlink`).
 pub fn large_object(st: &Statement) -> bool {

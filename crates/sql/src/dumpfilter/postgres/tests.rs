@@ -1042,3 +1042,31 @@ fn a_replace_matches_kind_and_signature_and_refuses_cascade() {
         assert!(matches!(v(refused), Verdict::Refuse { .. }), "{refused}: {:?}", v(refused));
     }
 }
+
+/// The part of a table a `--clean` dump drops on its own is read as pg_dump writes it, with and
+/// without `--if-exists`, quoted names folded as the server folds them; any other form is not
+/// one.
+#[test]
+fn a_part_a_clean_dump_drops_on_its_own() {
+    let p = |schema: &str, table: &str, name: &str| Some(Part { schema: schema.into(), table: table.into(), name: name.into() });
+    assert_eq!(dropped_part(&st("ALTER TABLE ONLY sc.pt1 DROP CONSTRAINT pt1_pkey;")), p("sc", "pt1", "pt1_pkey"));
+    assert_eq!(dropped_part(&st("ALTER TABLE IF EXISTS ONLY \"S c\".\"P\" DROP CONSTRAINT IF EXISTS \"K\";")), p("S c", "P", "K"));
+    assert_eq!(dropped_part(&st("ALTER TABLE sc.pt1 DROP CONSTRAINT pt1_pkey;")), p("sc", "pt1", "pt1_pkey"));
+    assert_eq!(dropped_part(&st("DROP INDEX sc.pt1_k_v_idx;")), p("sc", "", "pt1_k_v_idx"));
+    assert_eq!(dropped_part(&st("DROP INDEX IF EXISTS Sc.I;")), p("sc", "", "i"));
+    for none in [
+        "DROP INDEX i;",
+        "DROP INDEX sc.i, sc.j;",
+        "DROP INDEX sc.i CASCADE;",
+        "DROP INDEX CONCURRENTLY sc.i;",
+        "ALTER TABLE ONLY sc.p DROP CONSTRAINT k CASCADE;",
+        "ALTER TABLE ONLY sc.p DROP CONSTRAINT k, DROP CONSTRAINT j;",
+        "ALTER TABLE ONLY p DROP CONSTRAINT k;",
+        "ALTER TABLE ONLY a.sc.p DROP CONSTRAINT k;",
+        "ALTER TABLE ONLY sc.p ADD CONSTRAINT k PRIMARY KEY (id);",
+        "ALTER TABLE ONLY sc.p DROP COLUMN k;",
+        "DROP TABLE sc.p;",
+    ] {
+        assert_eq!(dropped_part(&st(none)), None, "{none}");
+    }
+}

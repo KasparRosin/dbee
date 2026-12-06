@@ -253,37 +253,36 @@ const PG_HEAD: &str = "--\n-- PostgreSQL database dump\n--\n\n-- Dumped from dat
 const PG_END: &str = "\n--\n-- PostgreSQL database dump complete\n--\n\n";
 const PREFIX: &str = "m4_imp";
 
-/// The databases on `server` whose names start with this file's prefix, but those that were there
-/// when this test binary first looked (an earlier run's, which no test here made and none drops).
+/// The databases on `server` that this test made: those named as [`new_database`] last named
+/// one on this thread, or that name followed by more words (`<name> dbname=postgres`). Another
+/// test's database is never seen, whenever it is made or dropped (a job of a test that failed may
+/// still make one after that test's guard ran).
 fn ours(server: &Server) -> Vec<String> {
-    static FIRST: std::sync::Mutex<Vec<(u16, Vec<String>)>> = std::sync::Mutex::new(Vec::new());
-    let read = || -> Vec<String> {
-        let names =
-            dbee_testkit::psql(server, &format!("SELECT datname FROM pg_database WHERE starts_with(datname, '{PREFIX}_') ORDER BY 1")).unwrap();
-        names.lines().map(str::to_owned).collect()
-    };
-    let mut first = FIRST.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if !first.iter().any(|(port, _)| *port == server.port) {
-        let now = read();
-        first.push((server.port, now));
-    }
-    let old = first.iter().find(|(port, _)| *port == server.port).map(|(_, names)| names.clone()).unwrap_or_default();
-    drop(first);
-    read().into_iter().filter(|n| !old.contains(n)).collect()
+    let Some(mine) = MINE.with(|m| m.borrow().clone()) else { return Vec::new() };
+    let names = dbee_testkit::psql(server, &format!("SELECT datname FROM pg_database WHERE starts_with(datname, '{PREFIX}_') ORDER BY 1")).unwrap();
+    names
+        .lines()
+        .filter(|n| n.strip_prefix(mine.as_str()).is_some_and(|rest| !rest.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')))
+        .map(str::to_owned)
+        .collect()
 }
 
-/// A fresh name for a new database, and a guard that drops it at the end, also after a failed
-/// assertion. The tests that make databases run one at a time, so that each can check that its
-/// database is gone ([`ours`]) without seeing another test's in flight.
+thread_local! {
+    /// The name [`new_database`] last gave the test running on this thread.
+    static MINE: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The tests that make databases take turns, so that two never wait on each other's server work.
 static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// A fresh name, this binary's turn for making databases, and the guard that drops it; bound as
-/// `(name, _one, _drop)`: variables drop in reverse order, so the database is dropped
-/// before the next test may take the turn and look for databases left behind.
+/// A fresh name for a new database, this binary's turn for making databases, and a guard that
+/// drops it at the end, also after a failed assertion; bound as `(name, _one, _drop)`: variables
+/// drop in reverse order, so the database is dropped before the next test takes the turn. [`ours`]
+/// then sees only databases of this name.
 fn new_database(server: &'static Server) -> (String, std::sync::MutexGuard<'static, ()>, DropAtEnd<'static>) {
     let one = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    ours(server);
     let name = dbee_testkit::unique(PREFIX);
+    MINE.with(|m| *m.borrow_mut() = Some(name.clone()));
     let guard = DropAtEnd::new(server, [format!("DATABASE IF EXISTS \"{name}\" WITH (FORCE)")]);
     (name, one, guard)
 }
