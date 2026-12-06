@@ -4095,3 +4095,66 @@ fn a_cancel_during_a_replace_s_commit_is_not_said_over_committed_rows() {
         assert_eq!(rows_of(server, &src, "sc.t"), "(2,new)", "{}", server.name);
     }
 }
+
+/// A statement the allowlist refuses at the end of a plain file (a publication after 1,000,000
+/// COPY rows) is refused before any row loads: the import answers `dumpRefused` naming it, and
+/// its progress never counts a row.
+#[test]
+fn a_refused_statement_at_a_files_end_is_refused_before_any_row_loads() {
+    require_testdb!();
+    let server = pgnew();
+    let mut s = on(server);
+    let (name, _one, _drop) = new_database(server);
+    let path = file(&s, "late-refusal.sql");
+    {
+        use std::io::Write;
+        let mut f = std::io::BufWriter::new(std::fs::File::create(&path).unwrap());
+        write!(f, "{PG_HEAD}CREATE TABLE public.big (a bigint, b text);\nCOPY public.big (a, b) FROM stdin;\n").unwrap();
+        for i in 0..1_000_000u64 {
+            writeln!(f, "{i}\trow {i}").unwrap();
+        }
+        write!(f, "\\.\n\nCREATE PUBLICATION late FOR ALL TABLES;\n{PG_END}").unwrap();
+    }
+    let job = match s.execute("database.import", json!({ "path": path, "into": "new", "name": name })) {
+        Ok(dbee_engine::Outcome::Started(job)) => job,
+        other => panic!("not started: {other:?}"),
+    };
+    let mut most = 0u64;
+    // Until the failed import cleans up (its step) or is gone.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    while std::time::Instant::now() < deadline {
+        let t = s.inspect()["transfers"][0].clone();
+        most = most.max(t["rows"].as_u64().unwrap_or(0));
+        if t.is_null() || t["step"] == "cleaning" {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let e = s.wait(job, T).unwrap_err();
+    assert_eq!(e.code(), "dumpRefused", "{e} {}", e.data());
+    assert!(e.data()["statement"].as_str().is_some_and(|st| st.contains("PUBLICATION")), "{e} {}", e.data());
+    assert_eq!(most, 0, "rows loaded before the refusal");
+    assert_eq!(ours(server), Vec::<String>::new(), "the new database was dropped");
+}
+
+/// A whole replace whose file has, near its end, a statement the server fails and after it one
+/// the allowlist refuses: the refusal comes first, before anything of the file runs, and the
+/// database is as it was.
+#[test]
+fn a_whole_replace_refuses_a_late_statement_before_anything_runs() {
+    require_testdb!();
+    let server = pgnew();
+    let (mut s, src, _gone) = source_database(server, &WHOLE_SETUP.map(String::from));
+    let path = file(&s, "whole-late.sql");
+    pg_dump_sc(server, &src, &path, &["--clean"]);
+    let clean = std::fs::read_to_string(&path).unwrap();
+    let end = "\n--\n-- PostgreSQL database dump complete";
+    // Rows 1 and 2 of sc.c are in the file: the server fails this INSERT on the key.
+    let late = "INSERT INTO sc.c VALUES (1, 1);\nCOMMENT ON TABLE keep.k IS 'x';";
+    std::fs::write(&path, clean.replacen(end, &format!("\n{late}\n{end}"), 1)).unwrap();
+    let before = whole_of(server, &src);
+    let e = import_err(&mut s, json!({ "path": path, "into": "replace" }));
+    assert_eq!(e.code(), "dumpRefused", "{e} {}", e.data());
+    assert!(e.data()["statement"].as_str().is_some_and(|st| st.contains("keep.k")), "{e} {}", e.data());
+    assert_eq!(whole_of(server, &src), before);
+}
