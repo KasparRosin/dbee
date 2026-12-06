@@ -929,7 +929,10 @@ fn query_export(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> 
     let c = s.state.connection(Which::Tab(q.id)).ok_or_else(|| disabled(super::NOT_CONNECTED))?;
     let statement = outcome.statement.to_string();
     let result = Arc::clone(&outcome.result);
-    let plan = RerunPlan::of(c, q, &statement, &result);
+    // Where the statement ran, not where the tab is now: a later statement of the same run may
+    // have moved the session (`SELECT …; USE prod;`).
+    let ran_in = outcome.ran_in.clone().unwrap_or_else(|| c.starts_in(q));
+    let plan = RerunPlan::of(c, ran_in.clone(), &statement, &result, outcome.session);
     let sql_table = sql_name(&q.title);
     if dialog_param(params)? {
         let ext = load_export_options(s.config_dir.as_deref()).format;
@@ -945,7 +948,7 @@ fn query_export(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> 
             "why": if result.complete { None } else { plan.why.clone() },
             "differs": if result.complete || plan.why.is_some() { Vec::new() } else { plan.differs.clone() },
             "transactionOpen": c.transaction().is_some(),
-            "database": c.starts_in(q).summary(),
+            "database": ran_in.summary(),
             "suggested": format!("{}-{}.{ext}", file_name_part(&sql_table), stamp()),
             // The table a SQL file's INSERTs name.
             "sqlTable": sql_table,
@@ -1065,7 +1068,9 @@ struct RerunPlan {
 }
 
 impl RerunPlan {
-    fn of(c: &crate::Connected, q: &crate::state::QueryTab, statement: &str, result: &dbee_core::ResultSet) -> RerunPlan {
+    /// `session`: [`crate::Connected::session_moves`] as it was when the result was made.
+    /// `current`: the database the statement ran in.
+    fn of(c: &crate::Connected, current: crate::state::CurrentDatabase, statement: &str, result: &dbee_core::ResultSet, session: u64) -> RerunPlan {
         let d = c.dialect;
         let kind = c.config.kind;
         let shown = thousands(result.rows.len() as u64);
@@ -1077,7 +1082,6 @@ impl RerunPlan {
             _ => Settings::None,
         };
         let variables = dbee_sql::rerun::user_variables(d, statement);
-        let current = c.starts_in(q);
         let database = current.database.clone().filter(|_| d == dbee_sql::Dialect::MySql);
         let failed = c.transaction().is_some_and(|t| t.state == dbee_driver::TransactionState::Failed);
         let unreadable = c.query.as_ref().is_none_or(|q| q.is_closed()) || c.query_run.is_some() || failed;
@@ -1086,7 +1090,19 @@ impl RerunPlan {
             Some("locksRows") => {
                 Some(words("locksRows", format!("This statement locks rows, so it won't run again: only the {shown} rows shown are saved.")))
             }
+            Some("changesSession") => Some(words(
+                "changesSession",
+                format!("This statement sets a user variable, so it won't run again: only the {shown} rows shown are saved."),
+            )),
             Some(code) => Some(words(code, format!("This statement may change data, so it won't run again: only the {shown} rows shown are saved."))),
+            // Another statement on the session (in any tab) may have changed what this one reads.
+            None if session != c.session_moves => Some(words(
+                "sessionChanged",
+                format!(
+                    "A statement run since this result was made may have changed what it reads (a SET, USE, temporary table or rollback), \
+                     so the query won't run again: only the {shown} rows shown are saved."
+                ),
+            )),
             None if unreadable => match variables.first() {
                 Some(v) => Some(
                     words(
@@ -1270,6 +1286,40 @@ fn mysql_steps(rows: &[Vec<Option<String>>], d: dbee_sql::Dialect) -> Result<Vec
 /// MariaDB's settings a re-run copies when the session's own cannot be listed.
 const FIXED_LIST: &[&str] = &["time_zone", "sql_mode", "div_precision_increment", "group_concat_max_len", "sql_select_limit", "max_join_size"];
 
+/// The first table the statement names that is a temporary table of the tab's session, read on
+/// its query connection: a re-run on a connection of its own would not see it, or would read the
+/// permanent table it hides. Postgres lists the session's temporary schema, SQLite its `temp`
+/// schema; MySQL and MariaDB list no session's temporary tables, so each name is asked for with
+/// `SHOW CREATE TABLE`, which says `TEMPORARY` (a name that is no table there is no temporary one).
+/// Names are compared without case: a name too many refuses a re-run, never one too few.
+async fn temporary_table_read(job: &Rerun) -> Result<Option<String>, DbError> {
+    let names = dbee_sql::rerun::tables_named(job.dialect, &job.statement);
+    if names.is_empty() {
+        return Ok(None);
+    }
+    let q = &job.query;
+    let listed = match job.dialect {
+        dbee_sql::Dialect::Postgres => "SELECT relname FROM pg_catalog.pg_class WHERE relnamespace = pg_catalog.pg_my_temp_schema()",
+        dbee_sql::Dialect::Sqlite => "SELECT name FROM sqlite_temp_master WHERE type IN ('table', 'view')",
+        dbee_sql::Dialect::MySql => {
+            for name in names {
+                let Ok(ident) = job.dialect.ident(&name) else { continue };
+                let Ok(rs) = q.run(&format!("SHOW CREATE TABLE {ident}"), SETTINGS_LIMITS).await else { continue };
+                let temporary = rs.rows.first().and_then(|r| r.get(1)).and_then(Option::as_deref).is_some_and(|create| {
+                    create.split_whitespace().take(2).map(str::to_ascii_uppercase).eq(["CREATE", "TEMPORARY"].map(str::to_owned))
+                });
+                if temporary {
+                    return Ok(Some(name));
+                }
+            }
+            return Ok(None);
+        }
+    };
+    let rs = q.run(listed, SETTINGS_LIMITS).await?;
+    let temporary: Vec<&str> = rs.rows.iter().filter_map(|r| r.first().and_then(Option::as_deref)).collect();
+    Ok(names.into_iter().find(|n| temporary.iter().any(|t| t.eq_ignore_ascii_case(n))))
+}
+
 /// The statements that give a fresh connection the tab's session, read on the tab's query
 /// connection: each with the setting it copies.
 ///
@@ -1390,6 +1440,14 @@ async fn export_rerun(
     stop: Arc<Stop>,
     progress: Arc<Progress>,
 ) -> Result<Json, EngineError> {
+    if let Some(table) = temporary_table_read(&job).await.map_err(|e| db_failed(&e))? {
+        let message = format!(
+            "The statement reads `{table}`, a temporary table of this tab's session, which dbee cannot read from another connection, \
+             so it did not run it again. The {} rows shown can still be exported.",
+            job.shown
+        );
+        return Err(TransferError::RerunTemporaryTable { shown: job.shown, table }.into_error(message));
+    }
     let (copy, unknown) = read_session(&job).await.map_err(|e| db_failed(&e))?;
     let conn = open.await.map_err(|e| db_failed(&e.into_db_error()))?;
     let d = job.dialect;
@@ -1677,6 +1735,7 @@ mod tests {
                 query: None,
                 query_database: crate::state::CurrentDatabase::default(),
                 query_run: None,
+                session_moves: 0,
                 transaction: None,
                 tunnel: None,
                 credentials: Default::default(),
