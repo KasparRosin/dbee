@@ -756,43 +756,85 @@ fn a_pg_restore_writable_by_others_is_not_run() {
     assert_eq!(ours(server), Vec::<String>::new());
 }
 
-/// A routine named `begin` (written unquoted by pg_dump) and a rule of two actions (in brackets,
-/// with a `;` between them) are each one statement, as the server reads them: plain and as an
-/// archive, on pg14 and the newest, they import into a new database and work there.
+/// A set whose `pg_restore` is older than its `pg_dump` says (only `pg_dump` is asked for its
+/// version): an archive of format 1.16 (pg_dump 17 and newer) goes to `pg_restore` 14, which
+/// cannot read it. The import answers `toolFailed` with that tool's own first error line, and
+/// leaves no database.
+#[test]
+fn an_older_pg_restore_beside_a_newer_pg_dump_fails_in_its_own_words() {
+    require_testdb!();
+    let server = pgnew();
+    let set = found_major(&search(&ToolEnv::of_this_machine(Vec::new(), Vec::new()), ToolFamily::Postgres), ToolFamily::Postgres, 14);
+    let set = require_tool!(set, "pg_restore 14");
+    let tools = stub_set("exit 1\n", 0o755);
+    std::fs::remove_file(tools.join("pg_restore")).unwrap();
+    std::os::unix::fs::symlink(set.restore_program().unwrap(), tools.join("pg_restore")).unwrap();
+    let (mut s, path, _home) = with_stub_tools(server, tools);
+    let (name, _drop, _one) = new_database(server);
+    let e = import_err(&mut s, json!({ "path": path, "into": "new", "name": name }));
+    assert_eq!(e.code(), "toolFailed", "{e} {}", e.data());
+    assert_eq!(e.data()["tool"], "pg_restore", "{}", e.data());
+    assert!(e.data()["firstLine"].as_str().unwrap().contains("unsupported version"), "{}", e.data());
+    assert_eq!(ours(server), Vec::<String>::new());
+}
+
+/// A routine named `begin` (written unquoted by pg_dump), one returning a type named `begin` and
+/// one whose body is `RETURN begin`, and a rule of two actions (in brackets, with a `;` between
+/// them) are each one statement, as the server reads them: plain and as an archive, on pg14 and
+/// the newest, they import into a new database and work there.
 #[test]
 fn a_routine_named_begin_and_a_rule_of_two_actions_import() {
     require_testdb!();
     for server in [pg14(), pgnew()] {
-        let mut s = on(server);
-        let sc = dbee_testkit::unique("m4_split");
-        let _schema = DropAtEnd::new(server, [format!("SCHEMA IF EXISTS {sc} CASCADE")]);
-        for sql in [
-            format!("CREATE SCHEMA {sc}"),
-            format!("CREATE TABLE {sc}.t (a int)"),
-            format!("CREATE TABLE {sc}.u (a int)"),
-            format!("CREATE TABLE {sc}.v (a int)"),
-            format!("CREATE FUNCTION {sc}.begin() RETURNS int LANGUAGE sql AS 'SELECT 7'"),
-            format!("CREATE PROCEDURE {sc}.end(x int) LANGUAGE sql BEGIN ATOMIC INSERT INTO {sc}.v VALUES (x); END"),
-            format!("CREATE RULE two AS ON INSERT TO {sc}.t DO INSTEAD (INSERT INTO {sc}.u VALUES (new.a); INSERT INTO {sc}.v VALUES (new.a + 1))"),
-        ] {
-            dbee_testkit::psql(server, &sql).unwrap_or_else(|e| panic!("{}: setup: {e}", server.name));
-        }
+        let setup = [
+            "CREATE SCHEMA sc",
+            "CREATE TABLE sc.t (a int)",
+            "CREATE TABLE sc.u (a int)",
+            "CREATE TABLE sc.v (a int)",
+            "CREATE TYPE sc.begin AS (a int)",
+            "CREATE FUNCTION sc.begin() RETURNS int LANGUAGE sql AS 'SELECT 7'",
+            "CREATE FUNCTION sc.made() RETURNS sc.begin LANGUAGE sql AS 'SELECT ROW(8)::sc.begin'",
+            "CREATE FUNCTION sc.back(begin int) RETURNS int LANGUAGE sql RETURN begin",
+            "CREATE PROCEDURE sc.end(x int) LANGUAGE sql BEGIN ATOMIC INSERT INTO sc.v VALUES (x); END",
+            "CREATE RULE two AS ON INSERT TO sc.t DO INSTEAD (INSERT INTO sc.u VALUES (new.a); INSERT INTO sc.v VALUES (new.a + 1))",
+        ]
+        .map(String::from);
+        let (mut s, _source, _gone) = source_database(server, &setup);
         for format in ["sql", "archive"] {
             let path = file(&s, &format!("split.{format}"));
             export(&mut s, &path, json!({ "format": format }));
             let (name, _drop, _one) = new_database(server);
             s.run_blocking("database.import", json!({ "path": path, "into": "new", "name": name }), T)
                 .unwrap_or_else(|e| panic!("{} {format}: {e} [{}] {}", server.name, e.code(), e.data()));
-            assert_eq!(psql_on(server, &name, &format!("SELECT {sc}.begin()")), "7", "{} {format}", server.name);
-            psql_on(server, &name, &format!("CALL {sc}.end(1)"));
-            psql_on(server, &name, &format!("INSERT INTO {sc}.t VALUES (10)"));
-            let rows = format!("SELECT (SELECT string_agg(a::text, ',' ORDER BY a) FROM {sc}.u) || '/' || (SELECT string_agg(a::text, ',' ORDER BY a) FROM {sc}.v)");
-            assert_eq!(psql_on(server, &name, &rows), "10/1,11", "{} {format}", server.name);
+            let got = psql_on(server, &name, "SELECT sc.begin() || '/' || (sc.made()).a || '/' || sc.back(9)");
+            assert_eq!(got, "7/8/9", "{} {format}", server.name);
+            psql_on(server, &name, "CALL sc.end(1)");
+            psql_on(server, &name, "INSERT INTO sc.t VALUES (10)");
+            let rows = "SELECT (SELECT string_agg(a::text, ',' ORDER BY a) FROM sc.u) || '/' || (SELECT string_agg(a::text, ',' ORDER BY a) FROM sc.v)";
+            assert_eq!(psql_on(server, &name, rows), "10/1,11", "{} {format}", server.name);
         }
     }
 }
 
 // ---- SQL-standard bodies -----------------------------------------------------------------------
+
+/// A database of the test's own on `server`, `m4_src_<unique>` (never a seed database, which
+/// every test reads), made by running `setup` in it one statement at a time, with a guard that
+/// drops it; and a session connected to it.
+fn source_database(server: &'static Server, setup: &[String]) -> (TestSession, String, DropAtEnd<'static>) {
+    let name = dbee_testkit::unique("m4_src");
+    let guard = DropAtEnd::new(server, [format!("DATABASE IF EXISTS \"{name}\" WITH (FORCE)")]);
+    dbee_testkit::psql(server, &format!("CREATE DATABASE \"{name}\"")).unwrap_or_else(|e| panic!("{}: {e}", server.name));
+    for sql in setup {
+        psql_on(server, &name, sql);
+    }
+    let mut s = session();
+    let mut config = server_config(server);
+    config.database = name.clone();
+    let id = save(&mut s, config, Some(pw()));
+    open(&mut s, json!({ "id": id }));
+    (s, name, guard)
+}
 
 /// Functions and procedures with an SQL-standard body (`BEGIN ATOMIC … END`, PostgreSQL 14 and
 /// newer), as pg_dump writes them, import into a new database and run there: a `CASE` inside, a
@@ -801,26 +843,23 @@ fn a_routine_named_begin_and_a_rule_of_two_actions_import() {
 fn sql_standard_bodies_import_and_run() {
     require_testdb!();
     for server in [pg14(), pgnew()] {
-        let mut s = on(server);
-        let sc = dbee_testkit::unique("m4_atomic");
-        let _schema = DropAtEnd::new(server, [format!("SCHEMA IF EXISTS {sc} CASCADE")]);
-        let setup = format!(
-            "CREATE SCHEMA {sc};
-CREATE TABLE {sc}.t (a int, note text);
-CREATE FUNCTION {sc}.f(x int) RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT CASE WHEN x > 0 THEN x + 1 ELSE 0 END; END;
-CREATE PROCEDURE {sc}.p(x int) LANGUAGE sql BEGIN ATOMIC INSERT INTO {sc}.t VALUES (x, 'END;'); INSERT INTO {sc}.t VALUES (CASE x WHEN 1 THEN 10 ELSE 20 END, 'two'); END;"
-        );
-        dbee_testkit::psql(server, &setup).unwrap_or_else(|e| panic!("{}: setup: {e}", server.name));
+        let setup = [
+            "CREATE SCHEMA sc".to_owned(),
+            "CREATE TABLE sc.t (a int, note text)".to_owned(),
+            "CREATE FUNCTION sc.f(x int) RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT CASE WHEN x > 0 THEN x + 1 ELSE 0 END; END".to_owned(),
+            "CREATE PROCEDURE sc.p(x int) LANGUAGE sql BEGIN ATOMIC INSERT INTO sc.t VALUES (x, 'END;'); INSERT INTO sc.t VALUES (CASE x WHEN 1 THEN 10 ELSE 20 END, 'two'); END".to_owned(),
+        ];
+        let (mut s, _source, _gone) = source_database(server, &setup);
         for format in ["sql", "archive"] {
             let path = file(&s, &format!("atomic.{format}"));
             export(&mut s, &path, json!({ "format": format }));
             let (name, _drop, _one) = new_database(server);
             s.run_blocking("database.import", json!({ "path": path, "into": "new", "name": name }), T)
                 .unwrap_or_else(|e| panic!("{} {format}: {e} [{}] {}", server.name, e.code(), e.data()));
-            assert_eq!(psql_on(server, &name, &format!("SELECT {sc}.f(2)")), "3", "{} {format}", server.name);
-            psql_on(server, &name, &format!("CALL {sc}.p(1)"));
-            let rows = format!("SELECT string_agg(a || ':' || note, ',' ORDER BY a) FROM {sc}.t");
-            assert_eq!(psql_on(server, &name, &rows), "1:END;,10:two", "{} {format}", server.name);
+            assert_eq!(psql_on(server, &name, "SELECT sc.f(2)"), "3", "{} {format}", server.name);
+            psql_on(server, &name, "CALL sc.p(1)");
+            let rows = "SELECT string_agg(a || ':' || note, ',' ORDER BY a) FROM sc.t";
+            assert_eq!(psql_on(server, &name, rows), "1:END;,10:two", "{} {format}", server.name);
         }
     }
 }
