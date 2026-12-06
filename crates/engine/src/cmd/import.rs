@@ -202,8 +202,12 @@ pub struct NewTable {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct NewColumn {
-    /// The file column it comes from.
+    /// The name of the file column it comes from.
     pub from: String,
+    /// The place of that file column in the file (0-based, as `fileColumns[].index`): it tells
+    /// apart two file columns of one name. Without it, `from` must name one file column only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub index: Option<usize>,
     pub name: String,
     pub r#type: String,
     pub key: bool,
@@ -771,6 +775,7 @@ impl NewAsk {
                         }
                         Ok(NewColumn {
                             from: p::str(c, "from")?.to_owned(),
+                            index: p::opt_usize(c, "index")?,
                             name: p::str(c, "name")?.to_owned(),
                             r#type,
                             key: p::bool_or(c, "key", false)?,
@@ -864,13 +869,12 @@ fn plan_new_table(ask: &NewAsk, nr: &NewRead) -> Result<NewTable, EngineError> {
     let id_key = ddl::name_key(d, "id");
     let (mut columns, add_id) = match &ask.columns {
         Some(given) => {
-            for c in given {
-                if !file.contains(&c.from) {
-                    return Err(bad(format!("`newColumns[].from`: the file has no column {:?}", c.from)));
-                }
+            let mut placed = given.clone();
+            for c in &mut placed {
+                c.index = Some(file_column_of(c, file)?);
             }
             let add_id = ask.add_id.unwrap_or_else(|| !given.iter().any(|c| c.key && c.include));
-            (given.clone(), add_id)
+            (placed, add_id)
         }
         None => {
             // The file's first `id` whose values can be a key is the key; else dbee adds its own.
@@ -903,7 +907,15 @@ fn plan_new_table(ask: &NewAsk, nr: &NewRead) -> Result<NewTable, EngineError> {
                 .zip(names)
                 .zip(types)
                 .enumerate()
-                .map(|(i, ((from, name), r#type))| NewColumn { from: from.clone(), name, r#type, key: key == Some(i), include: true, problem: None })
+                .map(|(i, ((from, name), r#type))| NewColumn {
+                    from: from.clone(),
+                    index: Some(i),
+                    name,
+                    r#type,
+                    key: key == Some(i),
+                    include: true,
+                    problem: None,
+                })
                 .collect();
             (columns, key.is_none())
         }
@@ -923,8 +935,7 @@ fn plan_new_table(ask: &NewAsk, nr: &NewRead) -> Result<NewTable, EngineError> {
             };
             Some(ColumnProblem { code: "nameTwice".into(), message: format!("Another column is named {}{how}.", c.name) })
         } else if c.key && !add_id {
-            let at = file.iter().position(|f| *f == c.from);
-            match at.and_then(|i| nr.scan.keys.get(i).copied().flatten()) {
+            match c.index.and_then(|i| nr.scan.keys.get(i).copied().flatten()) {
                 Some(KeyCheck::Twice { row }) => Some(ColumnProblem {
                     code: "keyNotUnique".into(),
                     message: format!("Row {row} repeats a value of {}: a key's values must all differ.", c.from),
@@ -949,12 +960,33 @@ fn plan_new_table(ask: &NewAsk, nr: &NewRead) -> Result<NewTable, EngineError> {
     })
 }
 
-/// The included columns of `nt` as the engine's statements take them, each with its file column.
+/// The place in `file` of the file column `c` comes from: its `index` (whose column must be named
+/// `from`, unless `from` is empty), else the one file column named `from`.
+fn file_column_of(c: &NewColumn, file: &[String]) -> Result<usize, EngineError> {
+    match c.index {
+        Some(i) => match file.get(i) {
+            Some(name) if c.from.is_empty() || *name == c.from => Ok(i),
+            Some(name) => Err(bad(format!("`newColumns[].index` {i} is the file column {name:?}, not {:?}", c.from))),
+            None => Err(bad(format!("`newColumns[].index`: the file has no column {i}"))),
+        },
+        None => {
+            let mut hits = file.iter().enumerate().filter(|(_, f)| **f == c.from).map(|(i, _)| i);
+            let first = hits.next().ok_or_else(|| bad(format!("`newColumns[].from`: the file has no column {:?}", c.from)))?;
+            if hits.next().is_some() {
+                return Err(bad(format!("`newColumns[].from`: the file has more than one column {:?}: give `index` to say which", c.from)));
+            }
+            Ok(first)
+        }
+    }
+}
+
+/// The included columns of `nt` as the engine's statements take them, each with its file column
+/// (every column of `nt` has its `index`: [`plan_new_table`] gives it).
 fn new_columns_of(d: Dialect, nt: &NewTable, file: &[String]) -> (Vec<ddl::NewColumn>, Vec<(ColumnInfo, usize)>) {
     let mut ddl_columns = Vec::new();
     let mut fed = Vec::new();
     for c in nt.columns.iter().filter(|c| c.include) {
-        let Some(at) = file.iter().position(|f| *f == c.from) else { continue };
+        let Some(at) = c.index.filter(|i| *i < file.len()) else { continue };
         let column = ddl::NewColumn { name: c.name.clone(), type_sql: c.r#type.clone(), key: c.key && !nt.add_id };
         fed.push((ddl::column_info(d, &column), at));
         ddl_columns.push(column);
