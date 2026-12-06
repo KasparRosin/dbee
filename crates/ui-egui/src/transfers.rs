@@ -615,7 +615,8 @@ impl ExportCell {
             (None, Some(hover)) => r.hint(hover.as_str()),
             (None, None) => r,
         };
-        tags.tag_value_as(id, &r, json!({ "state": state, "share": share }), self.cell != Cell::Off);
+        // On when a click does something: CANCEL, or the export's dialog.
+        tags.tag_value_as(id, &r, json!({ "state": state, "share": share }), self.click(Json::Null).is_some());
     }
 }
 
