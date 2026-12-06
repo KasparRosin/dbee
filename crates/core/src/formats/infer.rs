@@ -45,6 +45,8 @@ pub struct Infer {
     boolean: bool,
     date: bool,
     timestamp: bool,
+    /// A timestamp seen has a zone after its time.
+    zoned: bool,
     json: bool,
     max_chars: usize,
     values: u64,
@@ -53,7 +55,7 @@ pub struct Infer {
 
 impl Infer {
     pub fn new(read_as: ReadAs) -> Infer {
-        Infer { read_as, integer: true, decimal: true, boolean: true, date: true, timestamp: true, json: true, max_chars: 0, values: 0, nulls: 0 }
+        Infer { read_as, integer: true, decimal: true, boolean: true, date: true, timestamp: true, zoned: false, json: true, max_chars: 0, values: 0, nulls: 0 }
     }
 
     pub fn add(&mut self, value: &RawValue) {
@@ -88,6 +90,7 @@ impl Infer {
             _ => None,
         };
         self.timestamp &= iso.is_some();
+        self.zoned |= iso.as_deref().is_some_and(has_zone);
         self.date &= iso.as_deref().is_some_and(|d| d.trim().len() == 10);
         self.json &= is_json;
     }
@@ -103,6 +106,8 @@ impl Infer {
             Kind::Bool
         } else if self.date {
             Kind::Date
+        } else if self.timestamp && self.zoned {
+            Kind::TimestampZone
         } else if self.timestamp {
             Kind::Timestamp
         } else if self.json {
@@ -120,6 +125,13 @@ fn written_as_text(text: &str) -> bool {
     let t = text.trim();
     let unsigned = t.strip_prefix('-').unwrap_or(t);
     t.starts_with('+') || (unsigned.starts_with('0') && unsigned.as_bytes().get(1).is_some_and(u8::is_ascii_digit))
+}
+
+/// An ISO date and time ([`is_iso_date`]) with a zone after the time: `Z`, or an offset (`+05:30`,
+/// `-0500`, `+05`), which a time has no other `+` or `-` for.
+fn has_zone(text: &str) -> bool {
+    let time = text.trim().get(10..).unwrap_or_default();
+    !time.is_empty() && (time.ends_with(['Z', 'z']) || time.contains(['+', '-']))
 }
 
 /// `YYYY-MM-DD` at the start of `text`, nothing or a time after it.
