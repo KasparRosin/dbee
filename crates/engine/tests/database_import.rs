@@ -273,10 +273,12 @@ fn import_err(s: &mut TestSession, params: Json) -> dbee_engine::EngineError {
     }
 }
 
-/// A file that carries its own `COMMIT`, through the real command: that `COMMIT` cannot end dbee's
-/// transaction early, the refusal after it rolls everything back, and the new database is gone.
+/// A file that carries its own `COMMIT` and a statement the allowlist refuses after it, through
+/// the real command: the refusal names that statement and its line, and the new database is gone.
+/// (Whether rows before the file's `COMMIT` stay is not shown here: the database they would stay
+/// in is dropped.)
 #[test]
-fn a_file_with_its_own_commit_changes_nothing_and_leaves_no_database() {
+fn a_file_with_its_own_commit_is_refused_and_leaves_no_database() {
     require_testdb!();
     for server in [pg14(), pgnew()] {
         let mut s = on(server);
@@ -418,4 +420,106 @@ fn psql_on(server: &Server, db: &str, sql: &str) -> String {
         let r = conn.run_untyped(sql, dbee_driver::QUERY_LIMITS).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
         r.rows.first().and_then(|row| row.first()).and_then(|c| c.clone()).unwrap_or_default()
     })
+}
+
+/// A gzipped plain dump imports as the plain one does: the file is read through gunzip by its
+/// content, not its name.
+#[test]
+fn a_gzipped_plain_dump_imports_into_a_new_database() {
+    require_testdb!();
+    let server = pg14();
+    let mut s = on(server);
+    let path = file(&s, "zipped.sql");
+    export(&mut s, &path, json!({ "format": "sql" }));
+    let gz = gzipped(&path);
+    let (name, _drop, _one) = new_database(server);
+    let done = s
+        .run_blocking("database.import", json!({ "path": gz, "into": "new", "name": name }), T)
+        .unwrap_or_else(|e| panic!("{e} [{}] {}", e.code(), e.data()));
+    assert_eq!(done["path"], json!(gz));
+    let q = "SELECT (SELECT count(*) FROM shop.orders) || '/' || (SELECT count(*) FROM shop.customers)";
+    assert_eq!(psql_on(server, &name, q), psql_on(server, "dbee", q));
+}
+
+/// Through the test sshd: the new database is made and filled through the connection's tunnel.
+#[test]
+fn restore_into_a_new_database_through_the_sshd() {
+    let db = require_testdb!();
+    let server = pg14();
+    let mut s = common::session_in(dbee_testkit::temp_home(Some(&db.keys.plain), Some(&db.sshd.known_hosts_line)));
+    let c = dbee_config::ConnectionConfig {
+        host: server.name.clone(),
+        port: server.service_port,
+        ssh: Some(common::ssh_config(dbee_config::SshAuth::Key { path: None })),
+        ..server_config(server)
+    };
+    let id = save(&mut s, c, Some(pw()));
+    open(&mut s, json!({ "id": id }));
+    let path = file(&s, "tunnel.sql");
+    export(&mut s, &path, json!({ "format": "sql" }));
+    let (name, _drop, _one) = new_database(server);
+    let done = s
+        .run_blocking("database.import", json!({ "path": path, "into": "new", "name": name }), T)
+        .unwrap_or_else(|e| panic!("{e} [{}] {}", e.code(), e.data()));
+    assert_eq!(done["database"], json!(name));
+    let q = "SELECT count(*) FROM shop.orders";
+    assert_eq!(psql_on(server, &name, q), psql_on(server, "dbee", q));
+}
+
+/// A cancel while the file's rows go in: the transaction is rolled back, the new database
+/// dropped, and the answer is `cancelled`.
+#[test]
+fn cancel_drops_the_new_database() {
+    require_testdb!();
+    let server = pgnew();
+    let mut s = on(server);
+    let (name, _drop, _one) = new_database(server);
+    let path = file(&s, "big.sql");
+    // Enough COPY rows that the run is still in them when the cancel comes: 6,000,000 rows.
+    {
+        use std::io::Write;
+        let mut f = std::io::BufWriter::new(std::fs::File::create(&path).unwrap());
+        write!(f, "{PG_HEAD}CREATE TABLE public.big (a bigint, b text);\nCOPY public.big (a, b) FROM stdin;\n").unwrap();
+        for i in 0..6_000_000u64 {
+            writeln!(f, "{i}\trow {i}").unwrap();
+        }
+        write!(f, "\\.\n{PG_END}").unwrap();
+    }
+    let job = match s.execute("database.import", json!({ "path": path, "into": "new", "name": name })) {
+        Ok(dbee_engine::Outcome::Started(job)) => job,
+        other => panic!("not started: {other:?}"),
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !ours(server).contains(&name) {
+        assert!(std::time::Instant::now() < deadline, "the new database was never made");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    s.run_blocking("import.cancel", json!({ "job": job.0 }), T).unwrap();
+    let e = s.wait(job, T).unwrap_err();
+    assert_eq!(e.code(), "cancelled", "{e} {}", e.data());
+    assert_eq!(ours(server), Vec::<String>::new(), "the new database was dropped");
+    assert_eq!(s.inspect()["transfers"], json!([]));
+}
+
+/// An archive written by `pg_dump` 14 (the export's choice for a PostgreSQL 14 server) reads with
+/// the same counts as its own `pg_restore -l` lists: the table of contents of format 1.14.
+#[test]
+fn archive_counts_from_a_pg_dump_14_archive() {
+    require_testdb!();
+    let server = pg14();
+    require_tool!(found_major(&search(&ToolEnv::of_this_machine(Vec::new(), Vec::new()), ToolFamily::Postgres), ToolFamily::Postgres, 14), "pg_dump 14");
+    let mut s = on(server);
+    let archive = file(&s, "c14.dump");
+    export(&mut s, &archive, json!({ "format": "archive" }));
+    let f = facts(&mut s, &archive);
+    assert!(f["madeBy"]["version"].as_str().unwrap().starts_with("14."), "{f}");
+    let tables = listed(&archive, "TABLE", 14);
+    assert!(tables > 5, "{tables}");
+    assert_eq!(f["objects"]["tables"], json!(tables), "{f}");
+    assert_eq!(f["tables"].as_array().map(Vec::len), Some(tables), "{f}");
+    let views = listed(&archive, "VIEW", 14) + listed(&archive, "MATERIALIZED", 14);
+    assert_eq!(f["objects"]["views"], json!(views), "{f}");
+    let triggers = listed(&archive, "TRIGGER", 14);
+    assert_eq!(f["objects"]["triggers"], json!(triggers), "{f}");
 }
