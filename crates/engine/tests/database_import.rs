@@ -3501,6 +3501,31 @@ fn a_replace_without_an_inspection_s_token_is_refused() {
     }
 }
 
+/// A whole replace from an archive of the whole database keeps the extension the database has
+/// as it is (its members, one added since the export among them), the file's `DROP EXTENSION`
+/// left out, and replaces the rest.
+#[test]
+fn a_whole_replace_keeps_the_database_s_extension() {
+    require_testdb!();
+    let mut setup = WHOLE_SETUP.map(String::from).to_vec();
+    setup.push("CREATE EXTENSION IF NOT EXISTS citext SCHEMA keep".into());
+    setup.push("CREATE TABLE sc.ci (c keep.citext)".into());
+    setup.push("INSERT INTO sc.ci VALUES ('A')".into());
+    for server in [pg14(), pgnew()] {
+        let (mut s, src, _gone) = source_database(server, &setup);
+        let path = file(&s, &format!("extension-{}.dump", server.name));
+        export(&mut s, &path, json!({ "format": "archive" }));
+        psql_on(server, &src, "CREATE FUNCTION keep.extra() RETURNS int LANGUAGE sql AS 'SELECT 1'");
+        psql_on(server, &src, "ALTER EXTENSION citext ADD FUNCTION keep.extra()");
+        psql_on(server, &src, "DELETE FROM sc.ci");
+        let members = "SELECT count(*) FROM pg_depend d JOIN pg_extension e ON e.oid = d.refobjid WHERE e.extname = 'citext' AND d.deptype = 'e'";
+        let before = psql_on(server, &src, members);
+        import(&mut s, json!({ "path": path, "into": "replace" })).unwrap_or_else(|e| panic!("{}: {e} [{}] {}", server.name, e.code(), e.data()));
+        assert_eq!(psql_on(server, &src, members), before, "{}", server.name);
+        assert_eq!(rows_of(server, &src, "sc.ci"), "(A)", "{}", server.name);
+    }
+}
+
 /// An index of the name of one the file makes, that the database has on another relation than
 /// the file's (a table the file does not make, a constraint's index there, a materialized view
 /// the file does not make, a key's index of the file's name), is refused by name before

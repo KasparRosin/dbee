@@ -1015,7 +1015,6 @@ fn a_replace_matches_kind_and_signature_and_refuses_cascade() {
         "COMMENT ON FUNCTION sc.f(x integer, y text) IS 'x';",
         "DROP FUNCTION sc.g(a integer);",
         "SELECT pg_catalog.setval('sc.idt_id_seq', 3, true);",
-        "DROP EXTENSION IF EXISTS hstore;",
         "COMMENT ON EXTENSION hstore IS 'x';",
         "COMMENT ON SCHEMA sc IS 'x';",
         "DROP COLLATION sc.coll;",
@@ -1041,6 +1040,22 @@ fn a_replace_matches_kind_and_signature_and_refuses_cascade() {
     ] {
         assert!(matches!(v(refused), Verdict::Refuse { .. }), "{refused}: {:?}", v(refused));
     }
+}
+
+/// A replace keeps the extension the database has, as it keeps a schema: the file's drop of an
+/// extension it makes is left out (its `CREATE EXTENSION IF NOT EXISTS` then leaves it as it is);
+/// the drop of one it does not make is refused.
+#[test]
+fn a_replace_leaves_out_the_drop_of_an_extension() {
+    let made = made_by(&["CREATE EXTENSION IF NOT EXISTS hstore WITH SCHEMA sc;", "CREATE TABLE sc.p (id integer);"]);
+    let schemas = vec!["sc".to_owned()];
+    let t = Target { keep_owners: false, file_has_drops: true, schemas: &schemas, settings: None, rows: None };
+    for kept in ["DROP EXTENSION IF EXISTS hstore;", "DROP EXTENSION hstore;"] {
+        let v = replace_statement(&st(kept), &t, &made);
+        assert!(matches!(v, Verdict::Drop { .. }), "{kept}: {v:?}");
+    }
+    assert!(matches!(replace_statement(&st("DROP EXTENSION IF EXISTS citext;"), &t, &made), Verdict::Refuse { .. }));
+    assert!(matches!(replace_statement(&st("DROP EXTENSION IF EXISTS hstore, citext;"), &t, &made), Verdict::Refuse { .. }));
 }
 
 /// A routine's array arguments are read as the catalog writes them (`integer[]`), a VARIADIC one
