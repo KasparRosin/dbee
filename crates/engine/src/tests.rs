@@ -983,8 +983,8 @@ fn m4_commands_answer_comes_later() {
     let import = s.state.open_import(c, crate::cmd::import::ImportInto::Table(TableRef { schema: "shop".into(), name: "orders".into() }));
     s.state.active = Some(query);
     // `table.export`, `schema.exportTables`, `query.export` (`crates/engine/tests/export.rs`,
-    // `query_export.rs`), `database.findTools` (`cmd::database`'s tests) and `database.inspectFile`
-    // (`crates/engine/tests/database_import.rs`) run.
+    // `query_export.rs`), `database.findTools` and `database.setTool` (`cmd::database`'s tests)
+    // and `database.inspectFile` (`crates/engine/tests/database_import.rs`) run.
     let runs = [
         (
             "table.import",
@@ -993,7 +993,6 @@ fn m4_commands_answer_comes_later() {
         ("schema.importNewTable", json!({ "schema": "shop", "path": "/tmp/in.json", "newColumns": [{ "from": "a", "name": "a", "type": "text" }] })),
         ("import.preview", json!({ "tab": import.0, "path": "/tmp/in.csv", "encoding": "windows-1257", "rows": 100 })),
         ("database.import", json!({ "path": "/tmp/shop.dump", "into": "replace" })),
-        ("database.setTool", json!({ "family": "postgres", "path": null })),
         ("database.undoInterrupted", json!({ "journal": "1" })),
     ];
     for (id, params) in runs {
@@ -1500,8 +1499,10 @@ fn tool_paths_in_an_isolated_run_lie_in_its_folders() {
     }
     let mut s = m4_session(false);
     let set = |s: &mut Session, path: &std::path::Path| s.execute("database.setTool", json!({ "family": "postgres", "path": path }));
-    // Not isolated: any absolute path is taken (its run comes later).
-    assert_eq!(set(&mut s, &elsewhere.join("pg_dump")).unwrap_err().code(), "disabled");
+    // Taken: past the folder check (its search runs as a job).
+    let taken = |r: Result<Outcome, EngineError>| !matches!(r, Err(EngineError::Db { code: "config", .. }) | Err(EngineError::BadParams { .. }));
+    // Not isolated: any absolute path is taken.
+    assert!(taken(set(&mut s, &elsewhere.join("pg_dump"))));
     s.allowed_dirs = Some(vec![home.clone()]);
     let e = set(&mut s, &elsewhere.join("pg_dump")).unwrap_err();
     assert_eq!((e.code(), e.data()["path"].clone()), ("config", json!(elsewhere.join("pg_dump"))), "{e:?}");
@@ -1509,10 +1510,10 @@ fn tool_paths_in_an_isolated_run_lie_in_its_folders() {
     s.set_tool_dirs(vec![tools.clone()]);
     for inside in [home.join("bin/pg_dump"), tools.join("pg_dump")] {
         std::fs::create_dir_all(inside.parent().unwrap()).unwrap();
-        assert_eq!(set(&mut s, &inside).unwrap_err().code(), "disabled", "{inside:?}");
+        assert!(taken(set(&mut s, &inside)), "{inside:?}");
     }
     // Forgetting the pick names no path.
-    assert_eq!(s.execute("database.setTool", json!({ "family": "postgres", "path": null })).unwrap_err().code(), "disabled");
+    assert!(taken(s.execute("database.setTool", json!({ "family": "postgres", "path": null }))));
     std::fs::remove_dir_all(&base).unwrap();
 }
 
