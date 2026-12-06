@@ -208,10 +208,13 @@ pub enum WarningCode {
     /// An export to JSON, JSON Lines or SQL: a column whose name the result has twice was
     /// written under a new name (the object).
     ColumnRenamed,
+    /// A query re-run exported as SQL on MySQL or MariaDB: the tab's time zone is the server's
+    /// `SYSTEM` zone, which the file cannot name, so it sets no zone for its loader.
+    ZoneNotNamed,
 }
 
 impl WarningCode {
-    pub const ALL: [WarningCode; 9] = [
+    pub const ALL: [WarningCode; 10] = [
         WarningCode::SequenceNotAdvanced,
         WarningCode::ContentlessFullText,
         WarningCode::SettingDropped,
@@ -221,6 +224,7 @@ impl WarningCode {
         WarningCode::SettingNotCopied,
         WarningCode::SessionSettingsUnknown,
         WarningCode::ColumnRenamed,
+        WarningCode::ZoneNotNamed,
     ];
 
     /// The code as serialized (`sequenceNotAdvanced`, …).
@@ -235,6 +239,7 @@ impl WarningCode {
             WarningCode::SettingNotCopied => "settingNotCopied",
             WarningCode::SessionSettingsUnknown => "sessionSettingsUnknown",
             WarningCode::ColumnRenamed => "columnRenamed",
+            WarningCode::ZoneNotNamed => "zoneNotNamed",
         }
     }
 

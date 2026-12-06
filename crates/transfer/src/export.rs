@@ -34,10 +34,10 @@ pub enum Format {
         table: String,
         columns: Vec<ColumnInfo>,
         literals: bool,
-        /// The values were read by a session that prints them plainly (Postgres in ISO style,
-        /// MySQL in UTC): the file starts with what its loader needs to read them the same
-        /// ([`InsertWriter::start`]). Not for rows held as another session printed them.
-        plainly: bool,
+        /// What the file starts with so that its loader reads the values as the session that
+        /// read them printed them (MySQL's `SET time_zone`, Postgres's `DateStyle`); empty for
+        /// nothing.
+        head: String,
     },
 }
 
@@ -78,7 +78,7 @@ impl Writer {
                 Writer::Json(w)
             }
             Format::JsonLines => Writer::JsonLines(JsonLinesWriter::new(columns)),
-            Format::Sql { dialect, table, columns: known, literals, plainly } => {
+            Format::Sql { dialect, table, columns: known, literals, head } => {
                 let infos = columns
                     .iter()
                     .map(|c| {
@@ -92,9 +92,7 @@ impl Writer {
                     })
                     .collect();
                 let w = InsertWriter::new(*dialect, table, infos).map_err(invalid)?.literal_cells(*literals);
-                if *plainly {
-                    w.start(out)?;
-                }
+                out.push_str(head)?;
                 Writer::Sql(w)
             }
         };
@@ -342,12 +340,12 @@ mod tests {
         };
         assert_eq!(write(Format::Json), "[\n  {\"id\": 1},\n  {\"id\": null}\n]\n");
         assert_eq!(write(Format::JsonLines), "{\"id\": 1}\n{\"id\": null}\n");
-        let sql = Format::Sql { dialect: Dialect::Sqlite, table: "t".into(), columns: Vec::new(), literals: false, plainly: false };
+        let sql = Format::Sql { dialect: Dialect::Sqlite, table: "t".into(), columns: Vec::new(), literals: false, head: String::new() };
         assert_eq!(write(sql), "INSERT INTO \"t\" (\"id\") VALUES\n  (1),\n  (NULL);\n");
         // A value SQL cannot write is InvalidData, not a file's error.
         let bin = vec![dbee_core::Column { name: "b".into(), class: dbee_core::TypeClass::Binary, ..dbee_core::Column::default() }];
         let mut rx = stream(vec![RowsMsg::Columns(bin), RowsMsg::Batch(vec![vec![Some("zz".into())]])]);
-        let sql = Format::Sql { dialect: Dialect::MySql, table: "t".into(), columns: Vec::new(), literals: false, plainly: false };
+        let sql = Format::Sql { dialect: Dialect::MySql, table: "t".into(), columns: Vec::new(), literals: false, head: String::new() };
         let e = write_rows(&mut rx, &mut Vec::new(), sql, &Progress::default(), &|| false).unwrap_err();
         assert_eq!(e.kind(), std::io::ErrorKind::InvalidData, "{e}");
     }
@@ -363,7 +361,7 @@ mod tests {
             let Ended::StreamEnded(w) = w else { panic!("stopped") };
             w.renamed
         };
-        let sql = |dialect| Format::Sql { dialect, table: "t".into(), columns: Vec::new(), literals: false, plainly: false };
+        let sql = |dialect| Format::Sql { dialect, table: "t".into(), columns: Vec::new(), literals: false, head: String::new() };
         let pair = |a: &str, b: &str| (a.to_owned(), b.to_owned());
         for dialect in [Dialect::MySql, Dialect::Sqlite] {
             assert_eq!(names(&["a", "A", "a_2"], sql(dialect)), [pair("A", "A_3")], "{dialect:?}");

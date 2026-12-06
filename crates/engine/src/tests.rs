@@ -1624,7 +1624,8 @@ fn words_warnings_and_step_shapes() {
             "viewBrokenBefore",
             "settingNotCopied",
             "sessionSettingsUnknown",
-            "columnRenamed"
+            "columnRenamed",
+            "zoneNotNamed"
         ]
         .map(|c| json!(c))
     );
