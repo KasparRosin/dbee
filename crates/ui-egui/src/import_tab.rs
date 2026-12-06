@@ -406,6 +406,13 @@ pub(crate) fn show(app: &mut DbeeApp, ui: &mut egui::Ui, id: TabId) -> bool {
             if page.names.len() != nt.columns.len() {
                 page.names = nt.columns.iter().map(|c| c.name.clone()).collect();
             }
+            // An included column whose NAME is empty: the field's error, and IMPORT off.
+            if page.names.iter().zip(&nt.columns).any(|(name, c)| c.include && name.trim().is_empty())
+                && let Some(s) = said.as_mut()
+                && s.off.is_none()
+            {
+                s.off = Some("A column name can't be empty.".to_owned());
+            }
         }
         let t = theme::tokens(&ctx);
         let body = ui.available_rect_before_wrap();
@@ -436,8 +443,8 @@ pub(crate) fn show(app: &mut DbeeApp, ui: &mut egui::Ui, id: TabId) -> bool {
                 choose = c.clicked();
                 if let Some(f) = facts {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let r = ui.label(Text::Label.rich(s.facts.as_str()).color(t.text_muted));
-                        tags.tag_value("import-facts", &r, s.facts.as_str());
+                        let r = ui.label(Text::Label.rich(f).color(t.text_muted));
+                        tags.tag_value("import-facts", &r, f);
                     });
                 }
             });
@@ -843,7 +850,9 @@ fn new_table_part(
                 let mut chosen = None;
                 let r = Dropdown::new(("newtable-col-type", id.0, n), &c.r#type).width(COLUMNS_TYPE_W).show(ui, |ui| {
                     for ty in &nt.type_choices {
-                        if ui.add(Item::new(ty).choice(Some(*ty == c.r#type))).clicked() {
+                        let item = ui.add(Item::new(ty).choice(Some(*ty == c.r#type)));
+                        tags.tag(&format!("newtable-col-type-{n}-{ty}"), &item);
+                        if item.clicked() {
                             chosen = Some(ty.clone());
                             ui.close();
                         }

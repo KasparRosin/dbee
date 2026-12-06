@@ -438,6 +438,53 @@ fn key_moves_and_include_leaves_a_column_out() {
     assert_eq!(ui.value("import-grid")["columns"], json!(4), "four columns in the preview");
 }
 
+/// A TYPE chosen in COLUMNS reaches `import.preview` with the whole list, and the column shows
+/// the draft's type once it is read.
+#[test]
+fn a_changed_type_reaches_the_preview() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = new_table_page(db);
+    let before = ui.document()["import"]["draft"]["newTable"].clone();
+    assert_eq!(before["columns"][2]["type"], json!("numeric"));
+    ui.click("newtable-col-type-2");
+    ui.frame();
+    ui.click("newtable-col-type-2-text");
+    ui.until("the new type read", |ui| ui.document()["import"]["draft"]["newTable"]["columns"][2]["type"] == json!("text"));
+    ui.frame();
+    let after = ui.document()["import"]["draft"]["newTable"].clone();
+    for n in [0, 1, 3, 4] {
+        assert_eq!(after["columns"][n], before["columns"][n], "the other columns sent as they were");
+    }
+    assert_eq!(ui.value("newtable-col-type-2"), json!("text"));
+}
+
+/// A draft with dbee's added key column: its row comes first with KEY on and `id  added`;
+/// unticking it reads the preview again without it.
+#[test]
+fn the_added_id_row_comes_first_and_can_be_left_out() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = new_table_page(db);
+    let mut draft = ui.document()["import"]["draft"].clone();
+    draft["newTable"]["addId"] = json!(true);
+    for c in draft["newTable"]["columns"].as_array_mut().into_iter().flatten() {
+        c["key"] = json!(false);
+    }
+    ui.execute("test.fakeTransfer", json!({ "preview": draft }));
+    ui.focus("import-file");
+    ui.key("Enter");
+    ui.until("the draft with the added id", |ui| ui.document()["import"]["draft"]["newTable"]["addId"] == json!(true));
+    ui.frame();
+    assert_eq!(ui.value("newtable-columns"), json!({ "columns": 5, "addId": true }));
+    assert_eq!(ui.value("newtable-key-id"), json!(true), "the added column is the key");
+    assert!(ui.drawn("newtable-key-id").top() < ui.drawn("newtable-key-0").top(), "it comes first");
+    assert!(ui.texts().iter().any(|(_, g)| g.text() == "id  added"), "named as added");
+    ui.execute("test.fakeTransfer", json!({ "preview": "newTable" }));
+    ui.click("newtable-include-id");
+    ui.until("read without it", |ui| ui.document()["import"]["draft"]["newTable"]["addId"] == json!(false));
+    ui.frame();
+    assert!(ui.tag("newtable-key-id").is_none(), "its row is gone");
+}
+
 /// An empty TABLE name: the field's error, the reason beside it, IMPORT off with the same words.
 #[test]
 fn an_empty_table_name_stops_the_import() {
@@ -449,6 +496,21 @@ fn an_empty_table_name_stops_the_import() {
     ui.frame();
     ui.frame();
     assert_eq!(ui.value("newtable-error"), json!("A name can't be empty."));
+    assert!(!enabled(&mut ui, "import-run"), "IMPORT off");
+}
+
+/// An empty column NAME: the field's error, and IMPORT off with the reason (the page never sends
+/// the old name in its place).
+#[test]
+fn an_empty_column_name_stops_the_import() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = new_table_page(db);
+    ui.focus("newtable-col-name-1");
+    ui.ctrl("A");
+    ui.key("Backspace");
+    ui.frame();
+    ui.frame();
+    assert_eq!(ui.value("newtable-col-name-1"), json!(""));
     assert!(!enabled(&mut ui, "import-run"), "IMPORT off");
 }
 
