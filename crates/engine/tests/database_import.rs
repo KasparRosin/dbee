@@ -1011,6 +1011,27 @@ fn sql_standard_bodies_import_and_run() {
     }
 }
 
+/// A function whose SQL-standard body holds 250,000 statements (about 2.5 MiB as pg_dump writes
+/// it), after half a million comment lines: `database.inspectFile` reads the file and the import
+/// makes the function, which runs.
+#[test]
+fn a_long_sql_standard_body_imports_after_many_comment_lines() {
+    require_testdb!();
+    let server = pg14();
+    let setup = [format!("CREATE FUNCTION public.a2() RETURNS int LANGUAGE sql BEGIN ATOMIC {} SELECT 7; END", "SELECT 1;\n".repeat(250_000))];
+    let (mut s, _source, _gone) = source_database(server, &setup);
+    let dumped = file(&s, "atomic_long.sql");
+    export(&mut s, &dumped, json!({ "format": "sql" }));
+    let text = std::fs::read_to_string(&dumped).unwrap();
+    let path = file(&s, "atomic_long_commented.sql");
+    std::fs::write(&path, format!("{}{text}", "-- a licence line\n".repeat(500_000))).unwrap();
+    s.run_blocking("database.inspectFile", json!({ "path": path }), T).unwrap_or_else(|e| panic!("{e} [{}] {}", e.code(), e.data()));
+    let (name, _drop, _one) = new_database(server);
+    s.run_blocking("database.import", json!({ "path": path, "into": "new", "name": name }), std::time::Duration::from_secs(300))
+        .unwrap_or_else(|e| panic!("{e} [{}] {}", e.code(), e.data()));
+    assert_eq!(psql_on(server, &name, "SELECT public.a2()"), "7");
+}
+
 // ---- replacing the rows of tables from a file of rows -------------------------------------------
 
 /// Every row of `table` on `db`, as text, in one line: what a replace is compared by.

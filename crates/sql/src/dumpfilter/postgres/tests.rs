@@ -655,6 +655,15 @@ fn sql_standard_bodies_pass_as_definitions() {
     refused("CREATE FUNCTION pg_catalog.f() RETURNS integer LANGUAGE sql BEGIN ATOMIC SELECT 1; END;");
 }
 
+/// An SQL-standard body as long as pg_dump 14 writes one of 250,000 statements (about 2.5 MiB)
+/// is one statement and passes whole.
+#[test]
+fn a_long_sql_standard_body_passes_whole() {
+    let sql = format!("CREATE FUNCTION public.f() RETURNS integer\n    LANGUAGE sql\n    BEGIN ATOMIC\n{} SELECT 7;\nEND;", " SELECT 1;\n".repeat(250_000));
+    assert_eq!(pieces(&sql).len(), 1);
+    passes(&sql);
+}
+
 /// A name of three parts (`<database>.<schema>.<object>`, which the server takes for the current
 /// database) is refused: a dump never writes one.
 #[test]

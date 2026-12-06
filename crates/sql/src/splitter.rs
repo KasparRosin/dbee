@@ -980,7 +980,48 @@ mod tests {
         assert_eq!(got.map(|p| p.len()), Ok(1));
     }
 
-    /// A body whose blocks the splitter counts keeps its tokens: one of more than it keeps is
+    /// Comments and blank lines before a statement count against no cap and are not kept: half a
+    /// million comment lines in a row, before a statement, on each dialect.
+    #[test]
+    fn comments_before_a_statement_count_against_no_cap() {
+        for d in [Dialect::Postgres, Dialect::MySql, Dialect::Sqlite] {
+            let (got, _) = after_fill(d, b"SELECT 1;\n", b"-- c\n\n", 500_000 * 6, b"CREATE TABLE t (a int);\n");
+            assert_eq!(got.map(|p| p.len()), Ok(2), "{d:?}");
+            // Nor against the cap of bytes: 3 MiB of comments before a statement under a 1 MiB cap.
+            let mut s = Splitter::new(d).with_cap(1 << 20);
+            let mut n = 0;
+            let chunk = b"/* c */ -- c\n".repeat(5000);
+            for _ in 0..(3 << 20) / chunk.len() {
+                s.push(&chunk).unwrap();
+                while s.next_piece().unwrap().is_some() {
+                    n += 1;
+                }
+            }
+            s.push(b"SELECT 1;\n").unwrap();
+            s.finish();
+            while s.next_piece().unwrap().is_some() {
+                n += 1;
+            }
+            assert_eq!(n, 1, "{d:?}");
+        }
+    }
+
+    /// An SQL-standard body as long as a real one (pg_dump 14 writes 250,000 statements in about
+    /// 2.5 MiB) is one statement; a MySQL routine and a SQLite trigger of as many statements too.
+    #[test]
+    fn a_body_as_long_as_a_statement_may_be_is_one_statement() {
+        let bodies: [(Dialect, &[u8], &[u8], &[u8]); 3] = [
+            (Dialect::Postgres, b"CREATE FUNCTION public.f() RETURNS integer\n    LANGUAGE sql\n    BEGIN ATOMIC\n", b" SELECT 1;\n", b" SELECT 7;\nEND;\n"),
+            (Dialect::MySql, b"CREATE PROCEDURE p() BEGIN\n", b"  IF 1 THEN SELECT 1; END IF;\n", b"END;\n"),
+            (Dialect::Sqlite, b"CREATE TRIGGER t AFTER INSERT ON x BEGIN\n", b" SELECT 1;\n", b"END;\n"),
+        ];
+        for (d, head, fill, tail) in bodies {
+            let (got, _) = after_fill(d, head, fill, 250_000 * fill.len(), tail);
+            assert_eq!(got.map(|p| p.iter().filter(|p| matches!(p, Piece::Statement(_))).count()), Ok(1), "{d:?}");
+        }
+    }
+
+    /// A body is capped as a statement is: one of more tokens than a statement may have is
     /// refused while it is read, not at the end of the file.
     #[test]
     fn a_body_of_too_many_tokens_is_refused_while_it_is_read() {
@@ -990,10 +1031,10 @@ mod tests {
             (Dialect::Sqlite, b"CREATE TRIGGER t AFTER INSERT ON x BEGIN "),
         ];
         for (d, head) in bodies {
-            let (got, pushed) = after_fill(d, head, b";", 3 << 20, b"");
+            let (got, pushed) = after_fill(d, head, b";", 40 << 20, b"");
             let e = got.map(|p| p.len()).unwrap_err();
             assert!(e.to_string().starts_with("line 1: the statement has more than"), "{d:?}: {e}");
-            assert!(pushed < 3 << 20, "{d:?}: read to the end ({pushed} bytes) before refusing");
+            assert!(pushed < 40 << 20, "{d:?}: read to the end ({pushed} bytes) before refusing");
         }
     }
 
@@ -1017,7 +1058,13 @@ mod tests {
         assert_eq!(run(Splitter::new(Dialect::Postgres).with_tokens(6, 7), b"SELECT 1, 2;"), Err(SplitError::TooManyTokens { line: 1, cap: 6 }));
         let body = b"SELECT 1;\n\nCREATE FUNCTION f() RETURNS int BEGIN ATOMIC SELECT 1; END;";
         assert_eq!(run(Splitter::new(Dialect::Postgres).with_tokens(100, 100), body), Ok(2));
-        assert_eq!(run(Splitter::new(Dialect::Postgres).with_tokens(100, 8), body), Err(SplitError::TooManyTokens { line: 3, cap: 8 }));
+        // A body is capped as any statement is, not by the tokens kept at once.
+        let long = format!("SELECT 1;\n\nCREATE FUNCTION f() RETURNS int BEGIN ATOMIC {} END;", "SELECT 1; ".repeat(50));
+        assert_eq!(run(Splitter::new(Dialect::Postgres).with_tokens(1000, 40), long.as_bytes()), Ok(2));
+        assert_eq!(run(Splitter::new(Dialect::Postgres).with_tokens(60, 40), long.as_bytes()), Err(SplitError::TooManyTokens { line: 3, cap: 60 }));
+        // Whitespace and comments before a statement count against neither cap.
+        let lead = format!("{}SELECT 1, 2;", "-- c\n\n".repeat(50));
+        assert_eq!(run(Splitter::new(Dialect::Postgres).with_tokens(7, 7), lead.as_bytes()), Ok(1));
         // A literal is one token however long: 20 MiB of it pass, and COPY data is no statement.
         let (got, _) = after_fill(Dialect::Postgres, b"SELECT '", b"x", 20 << 20, b"';\n");
         assert_eq!(got.map(|p| p.len()), Ok(1));
