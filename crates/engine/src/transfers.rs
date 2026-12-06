@@ -220,10 +220,14 @@ pub enum WarningCode {
     /// A query re-run exported as SQL on MySQL or MariaDB: the tab's time zone is the server's
     /// `SYSTEM` zone, which the file cannot name, so it sets no zone for its loader.
     ZoneNotNamed,
+    /// A MySQL-family import into a new database: column defaults that read a sequence of the
+    /// file's own database were made to read the new database's sequence of that name; `object`
+    /// is the first table, the message gives the count.
+    DefaultsRepointed,
 }
 
 impl WarningCode {
-    pub const ALL: [WarningCode; 14] = [
+    pub const ALL: [WarningCode; 15] = [
         WarningCode::SequenceNotAdvanced,
         WarningCode::ContentlessFullText,
         WarningCode::SettingDropped,
@@ -238,6 +242,7 @@ impl WarningCode {
         WarningCode::TriggersLeftOut,
         WarningCode::MaskingPoliciesLeftOut,
         WarningCode::ZoneNotNamed,
+        WarningCode::DefaultsRepointed,
     ];
 
     /// The code as serialized (`sequenceNotAdvanced`, …).
@@ -257,6 +262,7 @@ impl WarningCode {
             WarningCode::TriggersLeftOut => "triggersLeftOut",
             WarningCode::MaskingPoliciesLeftOut => "maskingPoliciesLeftOut",
             WarningCode::ZoneNotNamed => "zoneNotNamed",
+            WarningCode::DefaultsRepointed => "defaultsRepointed",
         }
     }
 
