@@ -505,6 +505,9 @@ pub(crate) fn scan_one(d: Dialect, sql: &str, from: usize, how: &ScanFrom<'_>, s
     let mut plain = true;
     // An executable comment is open: a `;` in it ends no statement, as on the server.
     let mut executable = false;
+    // Brackets open in the statement, where they keep a `;`.
+    let mut brackets = 0usize;
+    let counts_brackets = lex.separator == Separator::SemicolonOutsideBrackets;
     // Bytes before `pos` are done with (a delimiter inside a token).
     let mut pos = from;
     let mut k = 0usize;
@@ -592,7 +595,14 @@ pub(crate) fn scan_one(d: Dialect, sql: &str, from: usize, how: &ScanFrom<'_>, s
             body = lex.bodies.body(sql, &s.toks, 0);
             plain = matches!(body, Body::Plain);
         }
-        if t.kind == TokenKind::Semicolon && body.depth() == 0 && !executable {
+        if counts_brackets {
+            match sql.get(t.range.clone()) {
+                Some("(") => brackets = brackets.saturating_add(1),
+                Some(")") => brackets = brackets.saturating_sub(1),
+                _ => {}
+            }
+        }
+        if t.kind == TokenKind::Semicolon && body.depth() == 0 && brackets == 0 && !executable {
             if let Some(range) = cur.take() {
                 return Scan::Statement { range, end: t.range.end, terminated: true };
             }
@@ -901,9 +911,9 @@ mod tests {
     }
 
     /// A PostgreSQL function or procedure with an SQL-standard body (`BEGIN ATOMIC … END`) is one
-    /// statement, its `;`s kept, read as `psql` reads it: after `CREATE [OR REPLACE] FUNCTION |
-    /// PROCEDURE`, outside brackets, `BEGIN` opens a block, `CASE` one inside a block, `END`
-    /// closes one. Nothing else changes its split.
+    /// statement, its `;`s kept: after `CREATE [OR REPLACE] FUNCTION | PROCEDURE`, outside
+    /// brackets, `BEGIN ATOMIC` opens a block, `CASE` one inside a block, `END` closes one.
+    /// Nothing else changes its split.
     #[test]
     fn postgres_sql_standard_bodies() {
         let pg = Dialect::Postgres;
@@ -934,6 +944,42 @@ mod tests {
             pieces(pg, "CREATE FUNCTION f() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT 1;"),
             ["CREATE FUNCTION f() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT 1;"]
         );
+    }
+
+    /// A routine named `begin` (pg_dump writes the name unquoted) opens no block: the statement
+    /// ends at its `;`, where the server's grammar ends it.
+    #[test]
+    fn postgres_a_routine_named_begin_ends_at_its_semicolon() {
+        let pg = Dialect::Postgres;
+        let f = "CREATE FUNCTION public.begin() RETURNS integer\n    LANGUAGE sql\n    AS $$SELECT 7$$";
+        assert_eq!(
+            pieces(pg, &format!("{f};\nALTER FUNCTION public.begin() OWNER TO o;\nSELECT 2;")),
+            [f, "ALTER FUNCTION public.begin() OWNER TO o", "SELECT 2"]
+        );
+        let p = "CREATE PROCEDURE public.begin() LANGUAGE sql BEGIN ATOMIC SELECT 1; END";
+        assert_eq!(pieces(pg, &format!("{p}; SELECT 3")), [p, "SELECT 3"]);
+        let named = "CREATE FUNCTION public.f(begin integer) RETURNS integer LANGUAGE sql BEGIN /* c */ ATOMIC SELECT begin; END";
+        assert_eq!(pieces(pg, &format!("{named}; SELECT 4")), [named, "SELECT 4"]);
+        for f in [
+            "CREATE FUNCTION public.made() RETURNS public.begin LANGUAGE sql AS 'SELECT 1'",
+            "CREATE FUNCTION public.made() RETURNS begin LANGUAGE sql AS 'SELECT 1'",
+            "CREATE FUNCTION public.back(begin integer) RETURNS integer LANGUAGE sql RETURN begin",
+            "CREATE OR REPLACE FUNCTION begin() RETURNS integer LANGUAGE sql RETURN 1",
+        ] {
+            assert_eq!(pieces(pg, &format!("{f}; SELECT 5")), [f, "SELECT 5"]);
+        }
+    }
+
+    /// A `;` inside brackets ends no PostgreSQL statement: a rule of several actions, as pg_dump
+    /// writes it, is one. MySQL and SQLite end a statement at any `;`.
+    #[test]
+    fn postgres_semicolons_in_brackets_end_nothing() {
+        let rule = "CREATE RULE r AS\n    ON INSERT TO public.t DO INSTEAD ( INSERT INTO public.u (a)\n  VALUES (new.a);\n DELETE FROM public.v\n  WHERE (v.a = new.a);\n)";
+        assert_eq!(pieces(Dialect::Postgres, &format!("{rule};\nSELECT 1;")), [rule, "SELECT 1"]);
+        assert_eq!(pieces(Dialect::Postgres, "SELECT (1; SELECT 2"), ["SELECT (1; SELECT 2"]);
+        assert_eq!(pieces(Dialect::Postgres, "SELECT 1); SELECT 2"), ["SELECT 1)", "SELECT 2"]);
+        assert_eq!(pieces(Dialect::MySql, "SELECT (1; SELECT 2)"), ["SELECT (1", "SELECT 2)"]);
+        assert_eq!(pieces(Dialect::Sqlite, "SELECT (1; SELECT 2)"), ["SELECT (1", "SELECT 2)"]);
     }
 
     #[test]

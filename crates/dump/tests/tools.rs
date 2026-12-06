@@ -846,3 +846,24 @@ fn a_tool_that_does_not_answer_in_time_says_so() {
     assert!(!found[0].no_answer, "{found:?}");
     assert_eq!(choose(&found, &Need::Export { family: ToolFamily::Postgres, server: v(18, 0) }).misfits[0], Some(Misfit::NoVersion));
 }
+
+/// A Postgres set's `pg_restore` a run starts is the real file the search checked, as its
+/// `pg_dump` is: a link re-pointed after the search does not change what runs.
+#[test]
+fn the_run_starts_the_pg_restore_the_search_checked() {
+    let root = scratch("restore-program");
+    let real = root.join("real");
+    pg_set(&real, "18.1", None);
+    let other = root.join("other");
+    pg_set(&other, "18.1", None);
+    let bin = root.join("bin");
+    stub(&bin, "pg_dump", "pg_dump (PostgreSQL) 18.1", None);
+    std::os::unix::fs::symlink(real.join("pg_restore"), bin.join("pg_restore")).unwrap();
+    let mut e = env(&root.join("no-os-folders"));
+    e.path = vec![bin.clone()];
+    let found = search(&e, ToolFamily::Postgres).found;
+    assert_eq!(found.len(), 1, "{found:?}");
+    std::fs::remove_file(bin.join("pg_restore")).unwrap();
+    std::os::unix::fs::symlink(other.join("pg_restore"), bin.join("pg_restore")).unwrap();
+    assert_eq!(found[0].restore_program(), Some(std::fs::canonicalize(real.join("pg_restore")).unwrap().as_path()));
+}

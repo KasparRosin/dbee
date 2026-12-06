@@ -61,7 +61,24 @@ pub struct InsertWriter {
     tuple: String,
 }
 
-/// The first line of a MySQL file of `INSERT`s read in UTC ([`InsertWriter::start`]).
+/// The first line of every file of `INSERT`s ([`InsertWriter::start`]): a comment naming it as
+/// rows dbee wrote and the engine whose literals it holds, which an import reads to know the file.
+/// MariaDB's files are MySQL's: the same literals. No version and no table name.
+pub fn file_mark(dialect: Dialect) -> &'static str {
+    match dialect {
+        Dialect::Postgres => "-- dbee rows export (PostgreSQL)\n",
+        Dialect::MySql => "-- dbee rows export (MySQL)\n",
+        Dialect::Sqlite => "-- dbee rows export (SQLite)\n",
+    }
+}
+
+/// The last line of every file of `INSERT`s ([`InsertWriter::end`]), after its last statement:
+/// a file without it was cut (a partial copy, a full disk), so an import that replaces a table's
+/// rows with the file's can refuse it rather than load fewer rows.
+pub const FILE_END: &str = "-- dbee rows export complete\n";
+
+/// The line of a MySQL file of `INSERT`s read in UTC that sets its loader's zone to the same
+/// ([`InsertWriter::start`]).
 pub const MYSQL_FILE_HEAD: &str = "SET time_zone = '+00:00';\n";
 
 /// The line that sets a MySQL loader's session to the time zone `zone` (as the server names it:
@@ -117,15 +134,13 @@ impl InsertWriter {
         self
     }
 
-    /// What the file says before its first row so that a loader reads its values as they were
-    /// written: MySQL's `TIMESTAMP` values are written in UTC (the export's session reads them
-    /// in `+00:00`), so the file sets the loading session's zone to the same. Nothing on other
-    /// engines: Postgres values are written in ISO style, which every `DateStyle` reads.
-    pub fn start<S: Sink>(&self, out: &mut S) -> Result<(), S::Error> {
-        match self.dialect {
-            Dialect::MySql => out.push_str(MYSQL_FILE_HEAD),
-            _ => Ok(()),
-        }
+    /// What the file says before its first row: [`file_mark`]'s line, which names the file as a
+    /// file of rows dbee wrote for this dialect's engine, then `head`, what a loader needs to read
+    /// the values as they were printed ([`MYSQL_FILE_HEAD`], [`mysql_zone_head`],
+    /// [`postgres_style_head`]; empty for nothing).
+    pub fn start<S: Sink>(&self, out: &mut S, head: &str) -> Result<(), S::Error> {
+        out.push_str(file_mark(self.dialect))?;
+        out.push_str(head)
     }
 
     /// One row. A value without a literal ends the export with its error: nothing of the row is
@@ -179,6 +194,12 @@ impl InsertWriter {
         if self.in_statement > 0 { self.end_statement(out) } else { Ok(()) }
     }
 
+    /// The file's end: [`InsertWriter::finish`], then [`FILE_END`], also when no row was written.
+    pub fn end<S: Sink>(&mut self, out: &mut S) -> Result<(), S::Error> {
+        self.finish(out)?;
+        out.push_str(FILE_END)
+    }
+
     fn end_statement<S: Sink>(&mut self, out: &mut S) -> Result<(), S::Error> {
         self.in_statement = 0;
         self.statement_bytes = 0;
@@ -206,6 +227,28 @@ mod tests {
         }
         let Ok(()) = w.finish(&mut out);
         out
+    }
+
+    #[test]
+    fn every_file_starts_with_its_mark_then_its_head() {
+        let w = |d| InsertWriter::new(d, "t", vec![col("id", TypeClass::Number, "int")]).unwrap();
+        let start = |d, head: &str| {
+            let mut out = String::new();
+            let Ok(()) = w(d).start(&mut out, head);
+            out
+        };
+        assert_eq!(start(Dialect::Postgres, ""), "-- dbee rows export (PostgreSQL)\n");
+        assert_eq!(start(Dialect::MySql, MYSQL_FILE_HEAD), "-- dbee rows export (MySQL)\nSET time_zone = '+00:00';\n");
+        assert_eq!(start(Dialect::Sqlite, ""), "-- dbee rows export (SQLite)\n");
+        // Its last line, after the last statement, and in a file of no rows too.
+        let mut w = w(Dialect::MySql);
+        let mut out = String::new();
+        let Ok(()) = w.end(&mut out);
+        assert_eq!(out, "-- dbee rows export complete\n");
+        let mut out = String::new();
+        w.row(&mut out, &[Some("1".into())]).unwrap();
+        let Ok(()) = w.end(&mut out);
+        assert_eq!(out, "INSERT INTO `t` (`id`) VALUES\n  (1);\n-- dbee rows export complete\n");
     }
 
     #[test]

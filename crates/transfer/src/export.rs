@@ -92,7 +92,7 @@ impl Writer {
                     })
                     .collect();
                 let w = InsertWriter::new(*dialect, table, infos).map_err(invalid)?.literal_cells(*literals);
-                out.push_str(head)?;
+                w.start(out, head)?;
                 Writer::Sql(w)
             }
         };
@@ -115,7 +115,7 @@ impl Writer {
         match self {
             Writer::Csv(_) | Writer::JsonLines(_) => Ok(()),
             Writer::Json(w) => w.finish(out),
-            Writer::Sql(w) => w.finish(out),
+            Writer::Sql(w) => w.end(out),
         }
     }
 }
@@ -341,7 +341,12 @@ mod tests {
         assert_eq!(write(Format::Json), "[\n  {\"id\": 1},\n  {\"id\": null}\n]\n");
         assert_eq!(write(Format::JsonLines), "{\"id\": 1}\n{\"id\": null}\n");
         let sql = Format::Sql { dialect: Dialect::Sqlite, table: "t".into(), columns: Vec::new(), literals: false, head: String::new() };
-        assert_eq!(write(sql), "INSERT INTO \"t\" (\"id\") VALUES\n  (1),\n  (NULL);\n");
+        assert_eq!(write(sql), "-- dbee rows export (SQLite)\nINSERT INTO \"t\" (\"id\") VALUES\n  (1),\n  (NULL);\n-- dbee rows export complete\n");
+        // A table of no rows: its file still names itself and ends whole.
+        let sql = Format::Sql { dialect: Dialect::Sqlite, table: "t".into(), columns: Vec::new(), literals: false, head: String::new() };
+        let mut out = Vec::new();
+        write_rows(&mut stream(vec![RowsMsg::Columns(columns.clone())]), &mut out, sql, &Progress::default(), &|| false).unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), "-- dbee rows export (SQLite)\n-- dbee rows export complete\n");
         // A value SQL cannot write is InvalidData, not a file's error.
         let bin = vec![dbee_core::Column { name: "b".into(), class: dbee_core::TypeClass::Binary, ..dbee_core::Column::default() }];
         let mut rx = stream(vec![RowsMsg::Columns(bin), RowsMsg::Batch(vec![vec![Some("zz".into())]])]);
