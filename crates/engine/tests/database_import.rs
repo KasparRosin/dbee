@@ -3408,6 +3408,64 @@ fn gone_of(list: &Json) -> Vec<(String, String, String)> {
     out
 }
 
+/// Seven tables of `sc` with 1,500 columns each, every column commented when `commented`.
+fn wide_tables(commented: bool) -> String {
+    let comments = if commented { "FOR i IN 1..1500 LOOP EXECUTE format('COMMENT ON COLUMN sc.w%s.c%s IS %L', t, i, 'file'); END LOOP;" } else { "" };
+    format!(
+        "DO $$ BEGIN FOR t IN 1..7 LOOP EXECUTE format('CREATE TABLE sc.w%s (%s)', t, \
+         (SELECT string_agg(format('c%s int', i), ', ') FROM generate_series(1, 1500) i)); {comments} END LOOP; END $$"
+    )
+}
+
+/// What goes with the replaced tables is counted whole however much of it the file makes again:
+/// with 10,500 column comments the file makes again sorted before them, a table's comment and a
+/// column comment only the database has are both in `gone` and `goneCount` is 2, before and after
+/// the confirmed replace; with 10,500 column comments only the database has, `goneCount` is
+/// 10,500 and `gone` lists the first of them.
+#[test]
+fn gone_counts_everything_however_much_the_file_makes_again() {
+    require_testdb!();
+    for server in [pg14(), pgnew()] {
+        let setup = ["CREATE SCHEMA sc".to_owned(), wide_tables(true), "CREATE TABLE sc.z (id int, v int)".to_owned()];
+        let (mut s, src, _gone) = source_database(server, &setup);
+        let path = file(&s, &format!("wide-{}.sql", server.name));
+        pg_dump_sc(server, &src, &path, &["--clean", "--if-exists"]);
+        psql_on(server, &src, "COMMENT ON COLUMN sc.z.v IS 'db only'");
+        psql_on(server, &src, "COMMENT ON TABLE sc.z IS 'db only table'");
+        let r = facts(&mut s, &path)["replaces"].clone();
+        let expected = vec![
+            ("column comment".to_owned(), "sc.z".to_owned(), "v".to_owned()),
+            ("comment".to_owned(), "sc.z".to_owned(), String::new()),
+        ];
+        assert_eq!((gone_of(&r["gone"]), &r["goneCount"]), (expected.clone(), &json!(2)), "{}", server.name);
+        let done = s
+            .run_blocking("database.import", json!({ "path": path, "into": "replace", "confirmed": r["token"] }), T)
+            .unwrap_or_else(|e| panic!("{}: {e} [{}] {}", server.name, e.code(), e.data()));
+        assert_eq!((gone_of(&done["replaced"]["gone"]), &done["replaced"]["goneCount"]), (expected, &json!(2)), "{}", server.name);
+
+        let setup = ["CREATE SCHEMA sc".to_owned(), wide_tables(false)];
+        let (mut s, src, _gone) = source_database(server, &setup);
+        let path = file(&s, &format!("wide-db-{}.sql", server.name));
+        pg_dump_sc(server, &src, &path, &["--clean", "--if-exists"]);
+        psql_on(
+            server,
+            &src,
+            "DO $$ BEGIN FOR t IN 1..7 LOOP FOR i IN 1..1500 LOOP EXECUTE format('COMMENT ON COLUMN sc.w%s.c%s IS %L', t, i, 'db'); END LOOP; END LOOP; END $$",
+        );
+        let r = facts(&mut s, &path)["replaces"].clone();
+        assert_eq!(r["goneCount"], json!(10_500), "{}", server.name);
+        assert_eq!(r["gone"].as_array().map(Vec::len), Some(100), "{}", server.name);
+        assert_eq!(r["gone"][0]["table"], json!("sc.w1"), "{}", server.name);
+        // One more comment past the listed ones changes what was confirmed.
+        psql_on(server, &src, "COMMENT ON COLUMN sc.w7.c1500 IS 'changed'");
+        psql_on(server, &src, "COMMENT ON COLUMN sc.w7.c1499 IS NULL");
+        import_err(&mut s, json!({ "path": path, "into": "replace", "confirmed": r["token"] }));
+        let again = facts(&mut s, &path)["replaces"].clone();
+        assert_eq!(again["goneCount"], json!(10_499), "{}", server.name);
+        assert_ne!(again["token"], r["token"], "{}", server.name);
+    }
+}
+
 /// A whole replace says before and after what it takes along that the file does not make again:
 /// what the database has on a replaced table (a trigger, a rule, a policy, the table's and a
 /// column's comment, the row-security flags, a replica identity), each with the statement that
