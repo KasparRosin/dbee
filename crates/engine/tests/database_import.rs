@@ -866,6 +866,34 @@ fn a_routine_named_begin_and_a_rule_of_two_actions_import() {
     }
 }
 
+/// An import into a new database whose name is taken changes nothing of the database that has
+/// it: the server refuses the `CREATE DATABASE`, which is also the only check of the name (no
+/// earlier one can go stale), and the cleanup drops only a database the import made. The
+/// database keeps its table and rows. On SQLite the same for a file that exists.
+#[test]
+fn an_import_into_a_name_already_taken_changes_nothing() {
+    require_testdb!();
+    for server in [pg14(), pgnew()] {
+        let setup = ["CREATE TABLE kept (a int)", "INSERT INTO kept VALUES (1), (2)"].map(String::from);
+        let (mut s, taken, _gone) = source_database(server, &setup);
+        let path = file(&s, "whole.sql");
+        export(&mut s, &path, json!({ "format": "sql" }));
+        let e = import_err(&mut s, json!({ "path": path, "into": "new", "name": taken }));
+        assert!(e.to_string().contains("already exists"), "{}: {e} [{}] {}", server.name, e.code(), e.data());
+        assert_eq!(psql_on(server, &taken, "SELECT string_agg(a::text, ',' ORDER BY a) FROM kept"), "1,2", "{}", server.name);
+        assert_eq!(s.inspect()["transfers"], json!([]));
+    }
+    let t = target(Kind::Sqlite);
+    let mut s = connected_to(&t);
+    let path = file(&s, "whole.sqlite.sql");
+    export(&mut s, &path, json!({}));
+    let into = file(&s, "taken.db");
+    std::fs::write(&into, b"someone else's file").unwrap();
+    let e = import_err(&mut s, json!({ "path": path, "into": "new", "file": into }));
+    assert!(e.to_string().contains("taken.db"), "{e} [{}] {}", e.code(), e.data());
+    assert_eq!(std::fs::read(&into).unwrap(), b"someone else's file");
+}
+
 // ---- SQL-standard bodies -----------------------------------------------------------------------
 
 /// A database of the test's own on `server`, `m4_src_<unique>` (never a seed database, which
