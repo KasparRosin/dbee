@@ -4,6 +4,7 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use dbee_config::{ALLOW_PUBLIC_KEY, ConnectionConfig, SslMode};
 use dbee_core::ResultSet;
@@ -27,6 +28,9 @@ use crate::wire::{MAX_PAYLOAD, Packets, Stream};
 
 /// The largest payload dbee reads before the login is done.
 const LOGIN_MAX_PAYLOAD: usize = 64 * 1024;
+
+/// How long [`MySqlConnection::close`] waits for an operation that holds the session to let go.
+const CLOSE_WAIT: Duration = Duration::from_secs(5);
 
 /// The browse and transfer connections' mode: strict values, and backslashes as plain characters in strings.
 /// Works when the server's mode is empty.
@@ -607,6 +611,33 @@ impl MySqlConnection {
     /// the connection is dropped.
     pub(crate) fn mark_closed(&self) {
         self.closed.store(true, Ordering::Release);
+    }
+
+    /// Ends the session now: marked closed, then its stream shut once the operation that holds
+    /// it (if any) lets go, at most [`CLOSE_WAIT`] later; a cancel is sent first so a running
+    /// statement lets go. The server ends the session when its stream ends and rolls back a
+    /// transaction it left open. A stream not reached in time is shut when the connection is
+    /// dropped.
+    pub async fn close(&self) {
+        self.mark_closed();
+        let mut session = match self.session.try_lock() {
+            Ok(session) => session,
+            Err(_) => {
+                if self.canceller.cancel().await.is_err() {
+                    log::info!("mysql: a cancel before close was not delivered");
+                }
+                match tokio::time::timeout(CLOSE_WAIT, self.session.lock()).await {
+                    Ok(session) => session,
+                    Err(_) => {
+                        log::info!("mysql: the session was busy past the close's wait");
+                        return;
+                    }
+                }
+            }
+        };
+        if let Err(e) = session.packets.shutdown().await {
+            log::debug!("mysql: closing the stream failed: {}", e.kind());
+        }
     }
 
     /// Sets the session's tracking up again as the setup left it, after a statement that turned

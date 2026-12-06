@@ -134,3 +134,27 @@ async fn cancel_stops_a_running_import_statement() {
         assert_eq!(text(&c, "SELECT 1").await, "1", "the connection goes on");
     }
 }
+
+#[tokio::test]
+async fn close_ends_the_session_and_rolls_back_its_transaction() {
+    let db = require_testdb!();
+    for s in db.servers_of(&[Kind::MySql, Kind::MariaDb]) {
+        let c = open(s, db).await;
+        let other = open(s, db).await;
+        let id = text(&c, "SELECT CONNECTION_ID()").await;
+        ok(&c, b"BEGIN").await;
+        ok(&c, b"CREATE TEMPORARY TABLE open_work (a int)").await;
+        c.close().await;
+        assert!(c.is_closed(), "{}", s.name);
+        assert_eq!(c.run_untyped("SELECT 1", QUERY_LIMITS).await.unwrap_err(), DbError::ConnectionLost, "{}", s.name);
+        let start = Instant::now();
+        loop {
+            let n = text(&other, &format!("SELECT count(*) FROM information_schema.processlist WHERE id = {id}")).await;
+            if n == "0" {
+                break;
+            }
+            assert!(start.elapsed() < Duration::from_secs(5), "{}: session {id} still on the server", s.name);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+}

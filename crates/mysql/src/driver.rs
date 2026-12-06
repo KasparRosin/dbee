@@ -49,6 +49,10 @@ impl Connection for MySqlConnection {
         MySqlConnection::is_closed(self)
     }
 
+    fn close(&self) -> BoxFuture<'_, ()> {
+        Box::pin(MySqlConnection::close(self))
+    }
+
     fn canceller(&self) -> Arc<dyn Cancel> {
         Arc::new(MySqlConnection::canceller(self))
     }
