@@ -1013,7 +1013,12 @@ mod tests {
     #[test]
     fn a_body_as_long_as_a_statement_may_be_is_one_statement() {
         let bodies: [(Dialect, &[u8], &[u8], &[u8]); 3] = [
-            (Dialect::Postgres, b"CREATE FUNCTION public.f() RETURNS integer\n    LANGUAGE sql\n    BEGIN ATOMIC\n", b" SELECT 1;\n", b" SELECT 7;\nEND;\n"),
+            (
+                Dialect::Postgres,
+                b"CREATE FUNCTION public.f() RETURNS integer\n    LANGUAGE sql\n    BEGIN ATOMIC\n",
+                b" SELECT 1;\n",
+                b" SELECT 7;\nEND;\n",
+            ),
             (Dialect::MySql, b"CREATE PROCEDURE p() BEGIN\n", b"  IF 1 THEN SELECT 1; END IF;\n", b"END;\n"),
             (Dialect::Sqlite, b"CREATE TRIGGER t AFTER INSERT ON x BEGIN\n", b" SELECT 1;\n", b"END;\n"),
         ];

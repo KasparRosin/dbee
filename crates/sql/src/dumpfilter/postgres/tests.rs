@@ -659,7 +659,8 @@ fn sql_standard_bodies_pass_as_definitions() {
 /// is one statement and passes whole.
 #[test]
 fn a_long_sql_standard_body_passes_whole() {
-    let sql = format!("CREATE FUNCTION public.f() RETURNS integer\n    LANGUAGE sql\n    BEGIN ATOMIC\n{} SELECT 7;\nEND;", " SELECT 1;\n".repeat(250_000));
+    let sql =
+        format!("CREATE FUNCTION public.f() RETURNS integer\n    LANGUAGE sql\n    BEGIN ATOMIC\n{} SELECT 7;\nEND;", " SELECT 1;\n".repeat(250_000));
     assert_eq!(pieces(&sql).len(), 1);
     passes(&sql);
 }
