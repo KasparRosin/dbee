@@ -938,8 +938,10 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut ImportForm, pickers: &mut pic
                 // the MySQL family's line of what is kept.
                 let lines = whole_lines(&facts);
                 let mut r = said.clone();
-                if lines.is_empty() {
-                    let kept = if form.mysql() { KEPT_MYSQL } else { KEPT };
+                // PostgreSQL's line of what is kept was not true of a whole replace: without the
+                // engine's lists nothing is said to be kept.
+                if lines.is_empty() && form.mysql() {
+                    let kept = KEPT_MYSQL;
                     r = ui.add(egui::Label::new(Text::Small.rich(kept).color(t.text_muted)).wrap());
                     tags.tag_value("dialog-replace-kept", &r, kept);
                 }
