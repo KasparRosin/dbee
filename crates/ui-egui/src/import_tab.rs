@@ -905,7 +905,11 @@ fn new_table_part(
                 if let Some(name) = page.names.get_mut(n) {
                     let empty = name.trim().is_empty();
                     let twice = c.include && c.problem.as_ref().is_some_and(|p| p.code == "nameTwice");
-                    let r = ui.add(Input::data(name).error(empty || twice).desired_width(COLUMNS_NAME_W).id(egui::Id::new(("newtable-col-name", id.0, n))));
+                    let r = ui.add(Input::data(name).error(empty || twice).desired_width(COLUMNS_NAME_W).id(egui::Id::new((
+                        "newtable-col-name",
+                        id.0,
+                        n,
+                    ))));
                     tags.tag_value(&format!("newtable-col-name-{n}"), &r, name.as_str());
                     send = r.lost_focus() && name.trim() != c.name && !name.trim().is_empty();
                 }
