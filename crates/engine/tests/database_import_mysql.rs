@@ -690,3 +690,30 @@ fn a_new_database_that_cannot_be_dropped_is_named() {
         assert!(databases(server).contains(new), "{}: the database stays", server.name);
     }
 }
+
+/// An account that may not set another account as a definer imports a dump whose trigger names
+/// one (`DEFINER=`, as mysqldump always writes): the server's error 1227 is known
+/// (`definerNotAllowed`) and the answer says what to do, and the new database is gone.
+#[test]
+fn a_definer_the_account_may_not_set_is_explained() {
+    require_testdb!();
+    for server in servers() {
+        let (n, _made) = names(server, 1);
+        let new = &n[0];
+        let user = dbee_testkit::unique("m4_my_definer");
+        let _user = DropAtEnd::new(server, [format!("USER IF EXISTS '{user}'@'%'")]);
+        dbee_testkit::mysql(server, &format!("CREATE USER '{user}'@'%' IDENTIFIED BY '{}'; GRANT ALL ON `{new}`.* TO '{user}'@'%'", pw())).unwrap();
+        let mut s = session();
+        let config = dbee_config::ConnectionConfig { user: user.clone(), database: String::new(), ..config_for(&dbee_testkit::target(server)) };
+        let id = save(&mut s, config, Some(pw()));
+        open(&mut s, json!({ "id": id }));
+        let path = file(&s, "definer.sql");
+        let body = "CREATE TABLE t (a INT);\nDELIMITER ;;\n/*!50003 CREATE*/ /*!50017 DEFINER=`root`@`localhost`*/ /*!50003 TRIGGER tr BEFORE INSERT ON t FOR EACH ROW SET NEW.a = NEW.a + 1 */;;\nDELIMITER ;\n";
+        std::fs::write(&path, mysqldump_file(body)).unwrap();
+        let before = databases(server);
+        let e = import(&mut s, &path, new).unwrap_err();
+        assert_eq!(e.data()["known"], "definerNotAllowed", "{}: {e} {}", server.name, e.data());
+        assert!(e.to_string().contains("DEFINER="), "{}: {e}", server.name);
+        assert_eq!(databases(server), before, "{}: the new database is gone", server.name);
+    }
+}
