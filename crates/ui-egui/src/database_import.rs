@@ -99,6 +99,9 @@ pub(crate) struct ImportForm {
     focused: bool,
     /// CHOOSE TOOL… and CHANGE.
     pub(crate) tool_pick: ToolPick,
+    /// An interrupted replace of this database is listed (`State::leftovers`): REPLACE waits for
+    /// its UNDO.
+    pub(crate) interrupted: bool,
 }
 
 impl ImportForm {
@@ -140,11 +143,17 @@ impl ImportForm {
             keep_owners: false,
             focused: false,
             tool_pick: ToolPick::default(),
+            interrupted: false,
         }
     }
 
     pub(crate) fn connection(&self) -> &Json {
         &self.connection
+    }
+
+    /// The database the file goes into.
+    pub(crate) fn database(&self) -> &str {
+        &self.database
     }
 
     fn mysql(&self) -> bool {
@@ -236,6 +245,9 @@ impl ImportForm {
             return Some(why.to_string());
         }
         let Some(into) = self.into else { return Some(CHOOSE_INTO.to_owned()) };
+        if into == "replace" && self.interrupted {
+            return Some(format!("An earlier import into {} was interrupted: undo it first.", self.database));
+        }
         if into == "new" && !self.sqlite() && self.name.trim().is_empty() {
             return Some(NO_NAME.to_owned());
         }
@@ -450,8 +462,14 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut ImportForm, pickers: &mut pic
     let says = tool_says(&tool, "pg_restore", &form.server).refused_pick(form.tool_pick.refused.as_deref());
     let mut asked = form.tool_pick.picked(pickers).map_or(Act::None, |path| Act::SetTool(Some(path)));
     let (mut choose, mut choose_target, mut entered) = (false, false, false);
-    let text =
-        Words::from("Into ").name(form.connection_name.as_str()).plain(" · ").name(form.database.as_str()).plain(format!(", {}.", form.server));
+    // What the file goes into: a new database (or file) on the connection, or the database
+    // REPLACE replaces.
+    let end = if form.server.is_empty() { ".".to_owned() } else { format!(", {}.", form.server) };
+    let text = match form.into {
+        Some("new") if form.sqlite() => Words::from("Into a new file").plain(end),
+        Some("new") => Words::from("Into a new database on ").name(form.connection_name.as_str()).plain(end),
+        _ => Words::from("Into ").name(form.database.as_str()).plain(" on ").name(form.connection_name.as_str()).plain(end),
+    };
     let replace = form.into == Some("replace");
     let id = egui::Id::new("dbee-dialog").with("importDatabase");
     let t = theme::tokens(ctx);
@@ -523,6 +541,8 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut ImportForm, pickers: &mut pic
             let r = r.clone().hint(hover);
             tags.tag(tag, &r);
         }
+        // NEW DATABASE just chosen: NAME comes into view, also in a short window.
+        let to_name = into != form.into;
         form.into = into;
         match form.into {
             Some("new") if form.sqlite() => {
@@ -547,6 +567,9 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut ImportForm, pickers: &mut pic
                 }
                 entered |= field.input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 tags.tag_value("dialog-name", &field.input, form.name.as_str());
+                if to_name {
+                    field.input.scroll_to_me(None);
+                }
             }
             Some(_) => {
                 ui.add_space(DIALOG_BODY_GAP);
@@ -782,5 +805,25 @@ mod tests {
         assert!(p.get("name").is_none() && p.get("database").is_none(), "PostgreSQL replaces the open database");
         form.ticked = vec![false];
         assert_eq!(form.params(), Err(TICK_ONE.to_owned()));
+    }
+
+    /// While an interrupted replace of this database waits for UNDO, REPLACE is off with the
+    /// reason; NEW DATABASE is not.
+    #[test]
+    fn replace_waits_for_the_undo_of_an_interrupted_one() {
+        let home = dbee_testkit::temp_home(None, None);
+        let data = json!({ "connection": 1, "database": "app-db-1", "folder": home.home });
+        let mut form = ImportForm::new(&data, Some(DbKind::MySql), ("App", "MySQL 8.4.3"), "", None, None);
+        let path = home.home.join("app.sql");
+        std::fs::write(&path, b"-- MySQL dump").unwrap();
+        form.file.text = path.display().to_string();
+        form.inspected(&path.display().to_string(), &Ok(plain()));
+        form.into = Some("replace");
+        assert!(form.params().is_ok(), "nothing listed: REPLACE may run");
+        form.interrupted = true;
+        assert_eq!(form.params(), Err("An earlier import into app-db-1 was interrupted: undo it first.".to_owned()));
+        form.into = Some("new");
+        form.name = "app_copy".into();
+        assert!(form.params().is_ok(), "a new database is not held up");
     }
 }

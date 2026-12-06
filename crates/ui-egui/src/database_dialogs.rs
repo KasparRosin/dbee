@@ -49,7 +49,9 @@ use crate::components::button::{BoxButton, TextButton};
 use crate::components::check_list::{self, CheckList, Item as ListItem};
 use crate::components::checkbox::Checkbox;
 use crate::components::dialog::{self, Button};
+use crate::components::dropdown::Dropdown;
 use crate::components::input::{Input, label};
+use crate::components::menu::Item;
 use crate::components::segmented::Segmented;
 use crate::components::tooltip::Hint;
 use crate::connections::tilde;
@@ -72,6 +74,10 @@ const KEEP_OWNERS_HOVER: &str = "Off: the file makes no owners and no GRANTs, so
 /// The line under the list when every table is ticked.
 const ONLY_TABLES: &str = "Only tables: views, functions and other objects are left out.";
 /// The line under the tool line when the tool is 17 or newer.
+/// Why EXPORT is off while a MySQL or MariaDB connection without a default database has none chosen.
+const CHOOSE_DATABASE: &str = "Choose the database to export.";
+/// DATABASE's width.
+const DATABASE_W: f32 = 320.0;
 const NEEDS_17: &str = "The file will need PostgreSQL tools 17 or newer to read it.";
 /// SCOPE and FORMAT side by side, 16 apart; SCOPE's column as wide as its segments, so the
 /// labels over them do not stretch the dialog past its 440.
@@ -107,6 +113,9 @@ pub(crate) struct DatabaseForm {
     /// The connection's name and the database, for the text line, the file name and the notice.
     connection_name: String,
     database: String,
+    /// DATABASE's choices: the server's databases, when the connection names none (MySQL and
+    /// MariaDB); empty when the dialog opened on a database.
+    databases: Vec<String>,
     /// Every table: schema and name.
     tables: Vec<(String, String)>,
     ticked: Vec<bool>,
@@ -165,12 +174,21 @@ impl DatabaseForm {
             .as_array()
             .map(|t| t.iter().filter_map(|t| Some((t["schema"].as_str()?.to_owned(), t["table"].as_str()?.to_owned()))).collect())
             .unwrap_or_default();
-        let database = data["database"].as_str().filter(|d| !d.is_empty()).unwrap_or(database).to_owned();
+        let named = data["database"].as_str().filter(|d| !d.is_empty());
+        // A MySQL or MariaDB connection without a default database: the user chooses one, none is
+        // guessed.
+        let choose = named.is_none() && matches!(kind, Some(DbKind::MySql | DbKind::MariaDb));
+        let database = if choose { "" } else { named.unwrap_or(database) }.to_owned();
+        let databases: Vec<String> = match choose {
+            true => data["databases"].as_array().map(|d| d.iter().filter_map(|d| d.as_str().map(str::to_owned)).collect()).unwrap_or_default(),
+            false => Vec::new(),
+        };
         let mut form = DatabaseForm {
             connection: data["connection"].clone(),
             kind,
             connection_name: connection_name.to_owned(),
             database,
+            databases,
             ticked: vec![false; tables.len()],
             tables,
             what: "both",
@@ -193,6 +211,20 @@ impl DatabaseForm {
         form.suggested = named.strip_suffix(".dump").or_else(|| named.strip_suffix(".sql")).unwrap_or(&named).to_owned();
         form.name_file();
         form
+    }
+
+    /// DATABASE shows: the dialog opened on a MySQL or MariaDB connection without a database.
+    fn chooses_database(&self) -> bool {
+        matches!(self.kind, Some(DbKind::MySql | DbKind::MariaDb)) && (self.database.is_empty() || !self.databases.is_empty())
+    }
+
+    /// DATABASE chose `database`: the params name it, and FILE's name follows unless one was
+    /// typed (its time stamp kept).
+    fn choose_database(&mut self, database: &str) {
+        let stamp = stamp_of(&self.suggested).unwrap_or_default();
+        self.database = database.to_owned();
+        self.suggested = format!("{}{stamp}", file_part(database));
+        self.name_file();
     }
 
     fn postgres(&self) -> bool {
@@ -239,6 +271,9 @@ impl DatabaseForm {
 
     /// The params EXPORT runs `database.export` with, or why it cannot run yet (said under FILE).
     fn params(&mut self) -> Result<Json, &'static str> {
+        if self.chooses_database() && self.database.is_empty() {
+            return Err(CHOOSE_DATABASE);
+        }
         let path = self.file.whole()?;
         let mut params = json!({ "connection": self.connection, "path": path, "what": self.what, "force": self.file.there() });
         if matches!(self.kind, Some(DbKind::MySql | DbKind::MariaDb)) {
@@ -299,6 +334,14 @@ impl DatabaseForm {
             filters: vec![(words.to_owned(), ext)],
         }
     }
+}
+
+/// The time stamp a suggested name ends in (`-2026-12-05-1432`), if it ends in one.
+fn stamp_of(name: &str) -> Option<String> {
+    let at = name.len().checked_sub(16)?;
+    let stamp = name.get(at..)?;
+    let digits = stamp.chars().enumerate().all(|(i, c)| if [0, 5, 8, 11].contains(&i) { c == '-' } else { c.is_ascii_digit() });
+    digits.then(|| stamp.to_owned())
 }
 
 /// `name` fit for a file name: a path separator becomes `_`.
@@ -700,6 +743,29 @@ fn tables_said(n: usize) -> String {
     }
 }
 
+/// DATABASE: the server's databases, none chosen until the user picks one (the connection names
+/// none). `dialog-database`'s value is the database chosen, `null` before.
+fn database_part(ui: &mut egui::Ui, form: &mut DatabaseForm, tags: &mut Tags) {
+    label(ui, "Database", |_| {});
+    let shown = if form.database.is_empty() { "Choose a database" } else { form.database.as_str() };
+    let mut chosen: Option<String> = None;
+    let combo = Dropdown::new("dbee-export-database", shown).width(DATABASE_W).muted(form.database.is_empty()).list_height(320.0).show(ui, |ui| {
+        for (i, d) in form.databases.iter().enumerate() {
+            let r = ui.add(Item::new(d).choice(Some(*d == form.database)));
+            tags.tag_value_as(&format!("dialog-database-{i}"), &r, d.as_str(), true);
+            if r.clicked() {
+                chosen = Some(d.clone());
+                ui.close();
+            }
+        }
+    });
+    let value = if form.database.is_empty() { Json::Null } else { json!(form.database) };
+    tags.tag_value("dialog-database", &combo.response, value);
+    if let Some(d) = chosen {
+        form.choose_database(&d);
+    }
+}
+
 /// Draws the dialog for `form` with the tool as the window knows it, and acts on it.
 pub(crate) fn draw(ctx: &egui::Context, form: &mut DatabaseForm, tool: &Tool, pickers: &mut picker::Pickers, tags: &mut Tags) -> Act {
     if form.file.picked(pickers) {
@@ -713,7 +779,10 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut DatabaseForm, tool: &Tool, pi
     let mut asked = form.tool_pick.picked(pickers).map_or(Act::None, |path| Act::SetTool(Some(path)));
     let mut choose = false;
     let mut entered = false;
-    let text = Words::default().name(form.connection_name.as_str()).plain(" · ").name(form.database.as_str()).plain(tables_said(form.tables.len()));
+    let text = match form.database.is_empty() {
+        true => Words::default().name(form.connection_name.as_str()).plain(": choose its database."),
+        false => Words::default().name(form.connection_name.as_str()).plain(" · ").name(form.database.as_str()).plain(tables_said(form.tables.len())),
+    };
     let id = egui::Id::new("dbee-dialog").with("exportDatabase");
     let t = theme::tokens(ctx);
     let shown = dialog::Dialog::new(id, "Export database")
@@ -724,6 +793,10 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut DatabaseForm, tool: &Tool, pi
             // window too; the line naming the tool that runs stays under FILE.
             if first {
                 tool_part(ui, &says, form.needs_17, tags, &mut asked);
+                ui.add_space(DIALOG_BODY_GAP);
+            }
+            if form.chooses_database() {
+                database_part(ui, form, tags);
                 ui.add_space(DIALOG_BODY_GAP);
             }
             let before = (form.what, form.whole, form.archive, form.picked().len());
@@ -819,8 +892,11 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut DatabaseForm, tool: &Tool, pi
             if !first {
                 tool_part(ui, &says, form.needs_17, tags, &mut asked);
             }
-            buttons[0].enabled =
-                !form.file.text.trim().is_empty() && (form.whole || form.ticked.contains(&true)) && says.off.is_none() && unfit.is_none();
+            buttons[0].enabled = !form.file.text.trim().is_empty()
+                && (form.whole || form.ticked.contains(&true))
+                && says.off.is_none()
+                && unfit.is_none()
+                && !(form.chooses_database() && form.database.is_empty());
         })
         .buttons([Button::primary("Export", "dialog-ok"), Button::outline("Cancel", "dialog-cancel")])
         .enter_presses_main()
@@ -828,7 +904,13 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut DatabaseForm, tool: &Tool, pi
     if let Some(r) = &shown.text {
         tags.tag_value_as("dialog-text", r, text.to_string(), true);
     }
-    let why_off = if !form.whole && !form.ticked.contains(&true) { Some(TICK_ONE.to_owned()) } else { says.off.clone().or_else(|| unfit.clone()) };
+    let why_off = if form.chooses_database() && form.database.is_empty() {
+        Some(CHOOSE_DATABASE.to_owned())
+    } else if !form.whole && !form.ticked.contains(&true) {
+        Some(TICK_ONE.to_owned())
+    } else {
+        says.off.clone().or_else(|| unfit.clone())
+    };
     for (button, r) in &shown.buttons {
         let r = match (&why_off, button.tag) {
             (Some(why), "dialog-ok") => r.clone().hint_disabled(why.as_str()),
@@ -947,6 +1029,31 @@ mod tests {
         assert!(p.get("database").is_none(), "PostgreSQL: the connection's database");
         form.file.text = home.home.join("nowhere").join("x.sql").display().to_string();
         assert_eq!(form.params(), Err(crate::export_dialog::NO_FOLDER));
+    }
+
+    /// MySQL or MariaDB without a default database: the data names none and lists the server's
+    /// databases. The dialog guesses none (not the connection's name), so EXPORT says to choose
+    /// one first.
+    #[test]
+    fn without_a_database_the_dialog_guesses_none() {
+        let home = dbee_testkit::temp_home(None, None);
+        let d = json!({ "connection": 1, "database": null, "databases": ["scratch", "shop"], "folder": "/tmp/x", "needsTool17": false,
+                        "tool": null, "suggested": null, "tables": [] });
+        let mut form = DatabaseForm::new(&d, Some(DbKind::MySql), ("mysql80", "MySQL 8.0.40"), "mysql80", None);
+        form.file.text = home.home.join("x.sql").display().to_string();
+        assert_eq!(form.params(), Err("Choose the database to export."));
+        assert!(form.chooses_database() && form.databases == ["scratch", "shop"], "DATABASE lists the server's databases");
+        let mut d = d.clone();
+        d["suggested"] = json!("database-2026-12-06-0156.sql");
+        let mut form = DatabaseForm::new(&d, Some(DbKind::MariaDb), ("mariadbnew", "MariaDB 11.8"), "mariadbnew", None);
+        form.folder = home.home.clone();
+        form.choose_database("shop");
+        assert_eq!(
+            form.params().map(|p| (p["database"].clone(), p["path"].clone())),
+            Ok((json!("shop"), json!(home.home.join("shop-2026-12-06-0156.sql"))))
+        );
+        let named = DatabaseForm::new(&data(), Some(DbKind::MySql), ("mysql80", ""), "", None);
+        assert!(!named.chooses_database(), "a database named: no DATABASE");
     }
 
     use dbee_engine::cmd::database::{InstallHint, Refusal, Repository, ToolFound, ToolNeed, ToolState};

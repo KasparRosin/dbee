@@ -17,7 +17,8 @@
 //!
 //! A disconnect or a quit (`connection.close`'s `needsConfirm` `closeLoses`) asks one question
 //! that names every loss ([`crate::close_prompt`], [`Dialog::CloseLoses`]); nothing is stopped
-//! before the answer. The answer runs the close again with `accept` (every loss it named) and,
+//! before the answer. The answer runs the close again with the question's `confirm` (every loss it
+//! showed, exactly) and,
 //! with a transaction, `end`; with a transfer among the losses the window stops the transfer
 //! first and runs the close once it has ended (at most [`STOP_WAIT`]): a disconnect whose
 //! transfer outlives the wait stays connected and says so, and only a quit the user confirmed
@@ -53,7 +54,7 @@ use dbee_engine::{ConnectionId, EndAbout, EngineError, JobId, Json, Need, Outcom
 use egui::Key;
 use serde_json::json;
 
-use crate::app::{Origin, reason, sentence};
+use crate::app::{Notice, Origin, reason, sentence};
 use crate::automation::Tags;
 use crate::components::checkbox::Checkbox;
 use crate::components::dialog::{self, Button};
@@ -67,12 +68,15 @@ use crate::{connections, workspace};
 const OK: usize = 0;
 const CANCEL: usize = 1;
 
+/// The `what` of the `Quit anyway?` a quit asks itself when a connection only has runs going
+/// ([`quit_close`]): its answer runs the close unforced.
+pub(crate) const QUIT_STOPS: &str = "quitStops";
+
 /// How long a close or quit waits for a transfer it stopped to end before it closes anyway.
 pub(crate) const STOP_WAIT: Duration = Duration::from_secs(10);
 
-/// A running transfer as the close and quit prompts say it: its job,
-/// whether it exports, the sentence that it runs, the prompt's last sentence for a close and for a
-/// quit, and the waiting line after QUIT ANYWAY.
+/// A running transfer the answered close stops: its job, whether it exports, the sentence that it
+/// runs, and the waiting line after QUIT ANYWAY.
 #[derive(Clone, Debug)]
 pub(crate) struct Stopped {
     job: JobId,
@@ -80,8 +84,6 @@ pub(crate) struct Stopped {
     connection: ConnectionId,
     export: bool,
     lead: Words,
-    close: &'static str,
-    quit: &'static str,
     waiting: Words,
 }
 
@@ -112,23 +114,7 @@ impl Stopped {
                 (named("Importing into ", &database, " is still running."), named("Stopping the import into ", &database, "…"))
             }
         };
-        let (close, quit) = match (t.kind, &t.from, &file) {
-            (TransferKind::Export, TransferFrom::Schema(_), None) => ("Stopping it leaves no files.", "Quitting stops it, and no files are left."),
-            (TransferKind::Export | TransferKind::DatabaseExport, ..) => ("Stopping it leaves no file.", "Quitting stops it, and no file is left."),
-            (TransferKind::Import, ..) => ("Stopping it writes nothing.", "Quitting stops it. Nothing is written."),
-            (TransferKind::DatabaseImport, ..) => ("Stopping it changes nothing.", "Quitting stops it, and nothing is changed."),
-        };
-        Stopped { job: t.job, connection: t.connection, export: t.kind.is_export(), lead, close, quit, waiting }
-    }
-
-    /// The prompt's title and main button: `Stop the export?` and STOP EXPORT, or for a quit
-    /// `Quit anyway?` and QUIT ANYWAY.
-    fn words(&self, quit: bool) -> (&'static str, &'static str, &'static str) {
-        match (quit, self.export) {
-            (true, _) => ("Quit anyway?", "Quit anyway", "dialog-ok"),
-            (false, true) => ("Stop the export?", "Stop export", "dialog-stop"),
-            (false, false) => ("Stop the import?", "Stop import", "dialog-stop"),
-        }
+        Stopped { job: t.job, connection: t.connection, export: t.kind.is_export(), lead, waiting }
     }
 }
 
@@ -359,13 +345,13 @@ pub(crate) enum Dialog {
     /// Something will be lost: the engine's message, or for a quit what still runs and what is
     /// lost.
     Confirm { text: Words, what: String, rerun: Rerun },
-    /// Closing (or quitting) would stop a transfer: STOP EXPORT / STOP IMPORT, or QUIT ANYWAY.
-    StopTransfer { stopped: Stopped, text: Words, rerun: Rerun },
     /// After QUIT ANYWAY, the quit prompt waits with its buttons off for the transfer to end.
     Waiting { stopped: Stopped, after: AfterStop },
     /// The one question of a disconnect or a quit: every loss the close would cost; the answer
-    /// accepts each (`accept`), the transfer `job` stopped first.
-    CloseLoses { prompt: crate::close_prompt::Prompt, accept: Vec<String>, job: Option<JobId>, rerun: Rerun },
+    /// covers exactly what it showed (the engine's `confirm`), the transfer `job` stopped first.
+    /// `rest`: the `what`s it showed besides the transfer, which the close covers once the window
+    /// has stopped the transfer itself (the transfer gone, `confirm` no longer matches).
+    CloseLoses { prompt: crate::close_prompt::Prompt, confirm: String, rest: Vec<String>, job: Option<JobId>, rerun: Rerun },
     /// Closing would drop a transaction: COMMIT, ROLLBACK or CANCEL.
     EndTransaction { ask: EndAsk, rerun: Rerun },
     /// Deleting a saved connection (and its secrets).
@@ -399,7 +385,7 @@ impl Dialog {
             Dialog::Secret { ask: SecretAsk::Passphrase { .. }, .. } => "passphrase",
             Dialog::Secret { ask: SecretAsk::Password, .. } => "password",
             Dialog::Secret { ask: SecretAsk::SshPassword, .. } => "sshPassword",
-            Dialog::Confirm { .. } | Dialog::StopTransfer { .. } | Dialog::Waiting { .. } => "confirm",
+            Dialog::Confirm { .. } | Dialog::Waiting { .. } => "confirm",
             Dialog::EndTransaction { .. } => "transactionEnd",
             // The transaction's question when it asks about one, else a confirm, as before.
             Dialog::CloseLoses { prompt, .. } if prompt.title.ends_with("transaction?") => "transactionEnd",
@@ -448,18 +434,6 @@ pub(crate) fn ask(app: &mut DbeeApp, e: &EngineError, rerun: Rerun) -> bool {
             let keep = keep_of(app, &rerun);
             secret(SecretAsk::SshPassword, keep, rerun, app)
         }
-        Need::Confirm { what } if what == dbee_engine::cmd::connection::TRANSFER_RUNNING && transfer_of(app, &rerun).is_some() => {
-            let state = app.session.state();
-            let Some(t) = transfer_of(app, &rerun) else { return false };
-            let stopped = Stopped::of(state, t);
-            let text = if rerun.origin == Origin::Quit {
-                let id = closed_id(&rerun).unwrap_or(t.connection);
-                Stops::on(state, id).said_after(stopped.lead.clone().plain(" ").plain(stopped.quit))
-            } else {
-                stopped.lead.clone().plain(" ").plain(stopped.close)
-            };
-            Dialog::StopTransfer { stopped, text, rerun }
-        }
         Need::Confirm { what } => {
             let text = match rerun.origin {
                 Origin::Quit => quit_text(app, &rerun, message),
@@ -467,7 +441,10 @@ pub(crate) fn ask(app: &mut DbeeApp, e: &EngineError, rerun: Rerun) -> bool {
             };
             Dialog::Confirm { text, what: what.clone(), rerun }
         }
-        Need::CloseLoses { connection, losses } => close_loses(app, *connection, losses, message, rerun),
+        Need::CloseLoses { connection, losses } => {
+            let confirm = e.data()["confirm"].as_str().unwrap_or_default().to_owned();
+            close_loses(app, (*connection, losses), confirm, message, rerun)
+        }
         Need::EndTransaction { state, about, name, lost, running } => {
             let connection = closed_connection(app, rerun.command, &rerun.params).unwrap_or_else(|| name.clone());
             let quit = rerun.origin == Origin::Quit;
@@ -483,25 +460,34 @@ pub(crate) fn ask(app: &mut DbeeApp, e: &EngineError, rerun: Rerun) -> bool {
 }
 
 /// The one question of a disconnect or a quit ([`crate::close_prompt`]): every loss the close
-/// would cost, and for a quit what else still runs. Its answer accepts every loss it named.
-fn close_loses(app: &DbeeApp, connection: ConnectionId, losses: &[dbee_engine::cmd::connection::Loss], message: &str, rerun: Rerun) -> Dialog {
-    use crate::close_prompt::{Answer, Loss, Prompt, prompt};
+/// would cost, and for a quit what else still runs. Its answer sends the question's `confirm`,
+/// which covers exactly the losses it showed.
+fn close_loses(
+    app: &DbeeApp,
+    (connection, losses): (ConnectionId, &[dbee_engine::cmd::connection::Loss]),
+    confirm: String,
+    message: &str,
+    rerun: Rerun,
+) -> Dialog {
     let data = json!({ "losses": losses });
     let quit = rerun.origin == Origin::Quit;
-    let accept: Vec<String> = losses.iter().map(|l| l.what().to_owned()).collect();
     let job = losses.iter().find_map(|l| match l {
         dbee_engine::cmd::connection::Loss::TransferRunning { job, .. } => Some(*job),
         _ => None,
     });
-    let mut asked = prompt(&Loss::list(&data), quit).unwrap_or_else(|| Prompt {
-        title: if quit { "Quit anyway?" } else { "Disconnect anyway?" },
-        text: Words::from(message),
-        buttons: vec![(if quit { "Quit anyway" } else { "Disconnect anyway" }, "dialog-ok", Answer::Accept)],
-    });
+    let name = app.session.state().connection(Which::Id(connection)).map(|c| c.config.display_name());
+    let lost = name.and_then(|n| message.strip_prefix(format!("Disconnect from {n}? ").as_str())).unwrap_or(message);
+    let mut asked = crate::close_prompt::asked(&data, lost, quit);
     if quit {
-        asked.text = Stops::on(app.session.state(), connection).said_after(asked.text);
+        let mut stops = Stops::on(app.session.state(), connection);
+        // A query running in the open transaction is named by the transaction's sentence.
+        if losses.iter().any(|l| matches!(l, dbee_engine::cmd::connection::Loss::OpenTransaction { running: Some(_), .. })) {
+            stops.queries.clear();
+        }
+        asked.text = stops.said_after(asked.text);
     }
-    Dialog::CloseLoses { prompt: asked, accept, job, rerun: on_connection(rerun, connection) }
+    let rest = losses.iter().map(|l| l.what()).filter(|w| *w != dbee_engine::cmd::connection::TRANSFER_RUNNING).map(str::to_owned).collect();
+    Dialog::CloseLoses { prompt: asked, confirm, rest, job, rerun: on_connection(rerun, connection) }
 }
 
 /// The title and button of a confirm dialog; both re-run the command with `force`.
@@ -538,14 +524,6 @@ pub(crate) fn quit_asks(state: &State) -> bool {
     state.connections.iter().any(|c| {
         c.transaction().is_some() || loses(state, c.id) || !Stops::on(state, c.id).is_empty() || state.transfers.iter().any(|t| t.connection == c.id)
     })
-}
-
-/// The transfer running on the connection `rerun`'s close acts on (the active one when it names
-/// none).
-fn transfer_of<'a>(app: &'a DbeeApp, rerun: &Rerun) -> Option<&'a Transfer> {
-    let state = app.session.state();
-    let id = closed_id(rerun).or_else(|| state.connection(Which::Active).map(|c| c.id))?;
-    state.transfers.iter().find(|t| t.connection == id)
 }
 
 /// A close waiting for its stopped transfer: once the transfer has ended it runs again unforced
@@ -611,14 +589,16 @@ fn loses(state: &State, id: ConnectionId) -> bool {
 
 /// Quitting's turn for connection `id`: `connection.close` with its questions, worded for quitting.
 /// A connection that loses only a run still going would close without asking, so `Quit anyway?`
-/// asks first here.
+/// asks first here, and its answer runs the close unforced ([`QUIT_STOPS`]). With a transfer
+/// running the close asks the one question, which names the transfer and the runs.
 pub(crate) fn quit_close(app: &mut DbeeApp, id: ConnectionId) {
     let state = app.session.state();
     let Some(c) = state.connection(Which::Id(id)) else { return };
     let stops = Stops::on(state, id);
     let rerun = Rerun { command: connections::CLOSE, params: json!({ "connection": id.0 }), origin: Origin::Quit };
-    if c.transaction().is_none() && !loses(state, id) && !stops.is_empty() {
-        app.view.dialog = Some(Dialog::Confirm { text: stops.said_after(Words::default()), what: String::new(), rerun });
+    let transfer = state.transfers.iter().any(|t| t.connection == id);
+    if c.transaction().is_none() && !loses(state, id) && !transfer && !stops.is_empty() {
+        app.view.dialog = Some(Dialog::Confirm { text: stops.said_after(Words::default()), what: QUIT_STOPS.into(), rerun });
         return;
     }
     app.start(rerun.command, rerun.params, rerun.origin);
@@ -713,9 +693,7 @@ enum Act {
     Rerun(Rerun),
     ParseUrl(String),
     Delete(String),
-    /// STOP EXPORT, STOP IMPORT or QUIT ANYWAY on a running transfer.
-    StopTransfer,
-    /// The one question answered: the close's params with `accept` (and `end`).
+    /// The one question answered: the close's params with `confirm` (and `end`).
     CloseAnswered(Json),
 }
 
@@ -781,21 +759,26 @@ pub(crate) fn show(app: &mut DbeeApp, ctx: &egui::Context) {
             connections::delete(app, &id);
         }
         Act::CloseAnswered(params) => {
-            let Some(Dialog::CloseLoses { job, rerun, .. }) = app.view.dialog.take() else { return };
+            let Some(Dialog::CloseLoses { job, rest, rerun, .. }) = app.view.dialog.take() else { return };
             let rerun = Rerun { params, ..rerun };
             let state = app.session.state();
             let running = job.and_then(|job| state.transfers.iter().find(|t| t.job == job)).map(|t| Stopped::of(state, t));
             match running {
                 // Stopped after the answer, and the close runs once it has ended (as STOP EXPORT).
-                Some(stopped) => stop_then_close(app, stopped, rerun),
+                Some(stopped) => {
+                    // The window stops the transfer itself, so the close it runs after covers what
+                    // else the question showed, by kind.
+                    let mut params = rerun.params;
+                    if let Some(p) = params.as_object_mut() {
+                        p.remove("confirm");
+                    }
+                    let rerun = Rerun { params: with(params, "accept", json!(rest)), ..rerun };
+                    stop_then_close(app, stopped, rerun);
+                }
                 None => {
                     app.start(rerun.command, rerun.params, rerun.origin);
                 }
             }
-        }
-        Act::StopTransfer => {
-            let Some(Dialog::StopTransfer { stopped, rerun, .. }) = app.view.dialog.take() else { return };
-            stop_then_close(app, stopped, rerun);
         }
     }
 }
@@ -838,8 +821,7 @@ fn export(app: &mut DbeeApp, ctx: &egui::Context) {
                     _ => false,
                 };
                 if !kept {
-                    app.view.dialog = None;
-                    app.notice(Kind::Error, crate::app::notice_text(&e));
+                    closed_refused(app, &e);
                 }
             }
         },
@@ -929,12 +911,19 @@ fn export_database(app: &mut DbeeApp, ctx: &egui::Context) {
                     _ => false,
                 };
                 if !kept {
-                    app.view.dialog = None;
-                    app.notice(Kind::Error, crate::app::notice_text(&e));
+                    closed_refused(app, &e);
                 }
             }
         },
     }
+}
+
+/// A transfer's dialog was refused at once with `e`, for a reason that is not its own (another
+/// export runs, the connection went): the dialog closes and the notice saying why stays until
+/// closed, as a failure does, since the words the user was reading went with the dialog.
+fn closed_refused(app: &mut DbeeApp, e: &EngineError) {
+    app.view.dialog = None;
+    app.post(Notice::new(Kind::Error, crate::app::notice_text(e)).stays());
 }
 
 /// Import Database… ([`crate::database_import`]): FILE is read by `database.inspectFile` each
@@ -962,8 +951,10 @@ fn import_database(app: &mut DbeeApp, ctx: &egui::Context) {
         }
     }
     let asked = {
-        let DbeeApp { view, tags, .. } = app;
+        let DbeeApp { view, tags, session, .. } = app;
         let Some(Dialog::ImportDatabase(form)) = view.dialog.as_mut() else { return };
+        let connection = form.connection().as_u64();
+        form.interrupted = session.state().leftovers.iter().any(|l| Some(l.connection.0) == connection && l.target == form.database());
         crate::database_import::draw(ctx, form, &mut view.pick, tags)
     };
     match asked {
@@ -996,8 +987,7 @@ fn import_database(app: &mut DbeeApp, ctx: &egui::Context) {
                     _ => false,
                 };
                 if !kept {
-                    app.view.dialog = None;
-                    app.notice(Kind::Error, crate::app::notice_text(&e));
+                    closed_refused(app, &e);
                 }
             }
         },
@@ -1166,6 +1156,9 @@ fn draw(ctx: &egui::Context, dialog: &mut Dialog, tags: &mut Tags) -> Act {
             let (heading, button) = confirm_words(what, rerun.origin);
             let shown = dialog::Dialog::new(id, heading).text(text.clone()).buttons([Button::danger(button, "dialog-ok"), cancel]).show(ctx);
             match tagged(tags, &shown, &*text) {
+                Some(OK) if what.as_str() == QUIT_STOPS => {
+                    Act::Rerun(Rerun { command: rerun.command, params: rerun.params.take(), origin: rerun.origin })
+                }
                 Some(OK) => {
                     let params = with(rerun.params.take(), "force", json!(true));
                     Act::Rerun(Rerun { command: rerun.command, params, origin: rerun.origin })
@@ -1174,20 +1167,10 @@ fn draw(ctx: &egui::Context, dialog: &mut Dialog, tags: &mut Tags) -> Act {
                 None => Act::None,
             }
         }
-        Dialog::StopTransfer { stopped, text, rerun } => {
-            let (heading, button, tag) = stopped.words(rerun.origin == Origin::Quit);
-            let shown = dialog::Dialog::new(id, heading).text(text.clone()).buttons([Button::danger(button, tag), cancel]).show(ctx);
-            match tagged(tags, &shown, &*text) {
-                Some(OK) => Act::StopTransfer,
-                Some(_) => Act::Cancel,
-                None => Act::None,
-            }
-        }
         Dialog::Waiting { stopped, .. } => {
             // The quit prompt as it was, its buttons off, the text line saying what it waits for.
-            let (heading, button, tag) = stopped.words(true);
-            let buttons = [Button::danger(button, tag).enabled(false), Button::outline("Cancel", "dialog-cancel").enabled(false)];
-            let shown = dialog::Dialog::new(id, heading).text(stopped.waiting.clone()).buttons(buttons).show(ctx);
+            let buttons = [Button::danger("Quit anyway", "dialog-ok").enabled(false), Button::outline("Cancel", "dialog-cancel").enabled(false)];
+            let shown = dialog::Dialog::new(id, "Quit anyway?").text(stopped.waiting.clone()).buttons(buttons).show(ctx);
             tagged(tags, &shown, &stopped.waiting);
             if let Some(r) = &shown.text {
                 tags.tag_value_as("dialog-waiting", r, stopped.waiting.to_string(), true);
@@ -1195,7 +1178,7 @@ fn draw(ctx: &egui::Context, dialog: &mut Dialog, tags: &mut Tags) -> Act {
             ctx.request_repaint_after(Duration::from_millis(100));
             Act::None
         }
-        Dialog::CloseLoses { prompt, accept, rerun, .. } => {
+        Dialog::CloseLoses { prompt, confirm, rerun, .. } => {
             use crate::close_prompt::Answer;
             let commits = prompt.buttons.iter().any(|b| b.2 == Answer::Commit);
             let mut buttons: Vec<Button> = prompt
@@ -1216,7 +1199,7 @@ fn draw(ctx: &egui::Context, dialog: &mut Dialog, tags: &mut Tags) -> Act {
                 Some(i) if i == last => return Act::Cancel,
                 Some(i) => prompt.buttons.get(i).map(|b| b.2),
             };
-            let mut params = with(rerun.params.clone(), "accept", json!(accept));
+            let mut params = with(rerun.params.clone(), "confirm", json!(confirm));
             match answer {
                 Some(Answer::Commit) => params = with(params, "end", json!("commit")),
                 Some(Answer::Rollback) => params = with(params, "end", json!("rollback")),
@@ -1333,7 +1316,6 @@ mod tests {
         Rerun(&'static str, Json),
         ParseUrl(String),
         Delete(String),
-        StopTransfer,
         CloseAnswered(Json),
     }
 
@@ -1361,7 +1343,6 @@ mod tests {
                     Act::Rerun(r) => Some(Done::Rerun(r.command, r.params)),
                     Act::ParseUrl(url) => Some(Done::ParseUrl(url)),
                     Act::Delete(id) => Some(Done::Delete(id)),
-                    Act::StopTransfer => Some(Done::StopTransfer),
                     Act::CloseAnswered(params) => Some(Done::CloseAnswered(params)),
                 };
                 s.done.extend(done);
@@ -1402,9 +1383,9 @@ mod tests {
         }
     }
 
-    /// The one question for an export, an open transaction and query text: COMMIT accepts every
-    /// loss it named and ends the transaction with a commit; ROLLBACK with a rollback; a question
-    /// with no transaction accepts the losses alone.
+    /// The one question for an export, an open transaction and query text: COMMIT sends the
+    /// question's `confirm` and ends the transaction with a commit; ROLLBACK with a rollback; a
+    /// question with no transaction sends `confirm` alone.
     #[test]
     fn the_close_question_accepts_every_loss_it_named() {
         use crate::close_prompt::{Loss, prompt};
@@ -1412,27 +1393,27 @@ mod tests {
             { "what": "transferRunning", "job": 7, "kind": "export", "file": "/home/k/orders.csv" },
             { "what": "openTransaction", "state": "open", "about": "connection", "name": "Shop", "running": null },
             { "what": "queryText", "tabs": 2 } ] });
-        let close = |accept: &[&str], losses: &Json| Dialog::CloseLoses {
+        let close = |confirm: &str, losses: &Json| Dialog::CloseLoses {
             prompt: prompt(&Loss::list(losses), false).unwrap(),
-            accept: accept.iter().map(|a| (*a).to_owned()).collect(),
+            confirm: confirm.to_owned(),
+            rest: Vec::new(),
             job: None,
             rerun: Rerun { command: connections::CLOSE, params: json!({ "connection": 1 }), origin: Origin::Menu },
         };
-        let all = ["transferRunning", "openTransaction", "queryText"];
         for (button, end) in [("Commit", "commit"), ("Rollback", "rollback")] {
-            let mut h = open(Theme::Light, close(&all, &losses));
+            let mut h = open(Theme::Light, close("5c0e3d2a9b41f7e8", &losses));
             assert_eq!(h.state().dialog.name(), "transactionEnd");
             h.get_by_label(button).click();
             h.run();
-            let want = json!({ "connection": 1, "accept": all, "end": end });
+            let want = json!({ "connection": 1, "confirm": "5c0e3d2a9b41f7e8", "end": end });
             assert_eq!(h.state().done, [Done::CloseAnswered(want)], "{button}");
         }
         let text = json!({ "losses": [{ "what": "queryText", "tabs": 2 }] });
-        let mut h = open(Theme::Light, close(&["queryText"], &text));
+        let mut h = open(Theme::Light, close("0d1e2f3a4b5c6d7e", &text));
         assert_eq!(h.state().dialog.name(), "confirm");
         h.get_by_label("Disconnect anyway").click();
         h.run();
-        assert_eq!(h.state().done, [Done::CloseAnswered(json!({ "connection": 1, "accept": ["queryText"] }))]);
+        assert_eq!(h.state().done, [Done::CloseAnswered(json!({ "connection": 1, "confirm": "0d1e2f3a4b5c6d7e" }))]);
     }
 
     /// What quitting stops: these queries running, and these tables' Applies.
@@ -1767,6 +1748,19 @@ mod tests {
                 "Quit anyway",
                 None,
                 Done::Rerun(connections::CLOSE, json!({ "connection": 1, "force": true })),
+            ),
+            (
+                Dialog::Confirm {
+                    text: Words::default().name("Query 1").plain(" is still running. Quitting stops it."),
+                    what: QUIT_STOPS.into(),
+                    rerun: Rerun { command: connections::CLOSE, params: json!({ "connection": 1 }), origin: Origin::Quit },
+                },
+                Some("Query 1 is still running. Quitting stops it."),
+                vec!["dialog-text", "dialog-ok", "dialog-cancel"],
+                "Quit anyway",
+                None,
+                // Not forced: a transfer started meanwhile is asked about, not stopped unnamed.
+                Done::Rerun(connections::CLOSE, json!({ "connection": 1 })),
             ),
             (
                 Dialog::DeleteConnection { id: "c1".into(), name: "Shop live".into() },

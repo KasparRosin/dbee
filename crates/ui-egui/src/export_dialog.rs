@@ -165,7 +165,7 @@ impl ExportForm {
         let staged = data["staged"].as_u64().unwrap_or(0);
         let scope = scope(&qualified(&schema, &table), on_tab, data["filtered"] == true, data["total"].as_u64(), staged);
         ExportForm::of(data["connection"].clone(), Target::Table { schema, table: table.clone(), tab: on_tab }, scope, options)
-            .with(table, start_folder(data, &["folder"]).join(name))
+            .with(table, start_folder(data).join(name))
     }
 
     /// The form's common start: the options as the engine kept them, nothing typed yet.
@@ -215,7 +215,7 @@ impl ExportForm {
         let target =
             Target::Query { tab: data["tab"].as_u64().unwrap_or(0), result: data["result"].as_u64().unwrap_or(0), shown: !complete && !rerun };
         let mut form = ExportForm::of(Json::Null, target, query_scope(title, shown, complete, rerun, seen, why), options)
-            .with(sql_table, start_folder(data, &["folder"]).join(name));
+            .with(sql_table, start_folder(data).join(name));
         form.differs = differs;
         form
     }
@@ -227,7 +227,7 @@ impl ExportForm {
         let schema = data["schema"].as_str().unwrap_or_default().to_owned();
         let names: Vec<String> =
             data["tables"].as_array().map(|t| t.iter().filter_map(|t| t["name"].as_str().map(str::to_owned)).collect()).unwrap_or_default();
-        let folder = start_folder(data, &["folder"]).join(suggested(data, || schema.clone()));
+        let folder = start_folder(data).join(suggested(data, || schema.clone()));
         let scope = Words::from("One file per table from ").name(schema.as_str()).plain(", into a folder.");
         let target = Target::Tables { schema, ticked: vec![true; names.len()], names };
         ExportForm::of(data["connection"].clone(), target, scope, Options::from(&data["options"])).with(String::new(), folder)
@@ -773,10 +773,9 @@ fn suggested(data: &Json, fallback: impl FnOnce() -> String) -> String {
     data["suggested"].as_str().filter(|s| !s.is_empty() && !s.contains(['/', '\\'])).map_or_else(fallback, str::to_owned)
 }
 
-/// The folder FILE starts in: the first of the engine's `keys` it sends (the last export
-/// folder), else the default.
-fn start_folder(data: &Json, keys: &[&str]) -> PathBuf {
-    keys.iter().find_map(|k| data[*k].as_str()).map(PathBuf::from).or_else(default_folder).unwrap_or_default()
+/// The folder FILE starts in: the engine's `folder` (the last export folder), else the default.
+fn start_folder(data: &Json) -> PathBuf {
+    data["folder"].as_str().map(PathBuf::from).or_else(default_folder).unwrap_or_default()
 }
 
 /// What FILE's row saw this frame.

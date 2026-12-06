@@ -104,6 +104,12 @@ fn a_fake_export_runs_commits_and_ends_in_the_footer() {
     ui.until("committing", |ui| ui.tag("status-transfer-step").is_some());
     assert_eq!(ui.value("status-transfer-step"), json!("committing"));
     assert_eq!(ui.tag("status-cancel").and_then(|c| c.get("enabled").cloned()), Some(json!(false)), "CANCEL off while it commits");
+    // The table bar's EXPORT cell cancels nothing while it commits, and says it is off.
+    ui.click("table-export");
+    ui.frame();
+    assert_eq!(ui.value("status-transfer-step"), json!("committing"), "a click cancels nothing");
+    let cell = ui.tag("table-export").expect("the EXPORT cell");
+    assert_eq!(cell.get("enabled"), Some(&json!(false)), "not a live control while it commits: {cell}");
     ui.until("the transfer's end", |ui| ui.tag("status-transfer").is_none());
     assert!(transfers(&mut ui).is_empty());
 }
@@ -779,6 +785,22 @@ fn after_stop_the_closes_other_questions_are_still_asked() {
     assert_eq!(ui.document()["screen"], "workspace", "not closed before the new loss is answered");
 }
 
+/// The answer covers what the question showed, not kinds of loss: a second tab of text typed
+/// after the question is asked about again, and nothing closes meanwhile.
+#[test]
+fn a_loss_of_the_same_kind_after_the_question_is_asked_about_again() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = on_orders(db);
+    ui.execute("tab.newQuery", json!({ "text": "select 1 -- one" }));
+    ui.frame();
+    menu(&mut ui, "File", "connection.close");
+    assert_eq!(ui.value("dialog-text"), json!("The text of 1 query tab will be lost."));
+    ui.execute("tab.newQuery", json!({ "text": "select 2 -- two" }));
+    ui.click("dialog-ok");
+    ui.until("the question again", |ui| ui.tag("dialog-text").is_some_and(|t| t["value"] == json!("The text of 2 query tabs will be lost.")));
+    assert_eq!(ui.document()["screen"], "workspace", "not closed before the new loss is answered");
+}
+
 /// An export and unsaved query text: one question names both; CANCEL leaves the export running
 /// and the connection open.
 #[test]
@@ -918,6 +940,57 @@ fn quitting_with_only_an_export_asks_then_waits_for_it() {
     assert!(!path.exists());
 }
 
+/// A quit with a query running and an export, and nothing else to lose: the one question names
+/// both, and CANCEL stops neither.
+#[test]
+fn a_quit_with_a_query_running_names_the_export_too() {
+    let db = dbee_testkit::require_testdb!();
+    let (mut ui, _) = exporting(db, 300);
+    ui.execute("tab.newQuery", json!({ "text": "select pg_sleep(30)" }));
+    ui.ok("engine.execute", json!({ "command": "query.run", "params": {}, "wait": false }));
+    ui.until("the query running", |ui| !ui.document()["query"]["running"].is_null());
+    ui.execute("query.setText", json!({ "text": "" }));
+    ui.frame();
+    close_request(&mut ui);
+    let text = ui.value("dialog-text");
+    assert!(
+        text.as_str().is_some_and(|t| t.starts_with("An export to orders.csv is still running. Quitting stops it, and no file is left. ")
+            && t.ends_with(" is still running. Quitting stops it.")),
+        "the query and the export: {text}"
+    );
+    ui.click("dialog-cancel");
+    for _ in 0..3 {
+        ui.frame();
+    }
+    assert!(!transfers(&mut ui).is_empty(), "the export still runs");
+    assert!(!ui.document()["query"]["running"].is_null(), "the query still runs");
+    ui.execute("query.cancel", json!({}));
+    ui.execute("export.cancel", json!({}));
+}
+
+/// A query running inside the open transaction is named once in the quit question: by the
+/// transaction's sentence, not again as a query that quitting stops.
+#[test]
+fn a_query_running_in_the_transaction_is_named_once_when_quitting() {
+    let db = dbee_testkit::require_testdb!();
+    let (mut ui, _) = exporting(db, 300);
+    ui.execute("tab.newQuery", json!({ "text": "begin" }));
+    ui.execute("query.run", json!({}));
+    ui.execute("query.setText", json!({ "text": "select pg_sleep(30)" }));
+    ui.ok("engine.execute", json!({ "command": "query.run", "params": {}, "wait": false }));
+    ui.until("the query running", |ui| !ui.document()["query"]["running"].is_null());
+    ui.execute("query.setText", json!({ "text": "" }));
+    ui.frame();
+    close_request(&mut ui);
+    let text = ui.value("dialog-text");
+    let said = text.as_str().unwrap_or_default();
+    assert_eq!(said.matches(" is still running").count(), 2, "the export and the transaction's query, each once: {said}");
+    ui.click("dialog-cancel");
+    ui.frame();
+    ui.execute("query.cancel", json!({}));
+    ui.execute("export.cancel", json!({}));
+}
+
 #[test]
 fn a_quit_closes_after_ten_seconds_if_the_export_never_ends() {
     let db = dbee_testkit::require_testdb!();
@@ -956,6 +1029,37 @@ fn an_interrupted_replace_offers_undo() {
     assert!(ui.tag("notice-2").is_none(), "told once");
     ui.click("notice-action");
     ui.frames_while(|_| true, 3.0, |ui, _| assert!(ui.tag("notice-action").is_none(), "not told again while it undoes"));
+}
+
+/// UNDO done: a notice says the database is back as it was, and the UNDO notice does not come
+/// back (the replace is no longer listed).
+#[test]
+fn a_finished_undo_says_the_database_is_back() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = on_orders(db);
+    ui.execute("test.fakeTransfer", json!({ "leftover": "app_db", "ms": 300 }));
+    ui.until("the UNDO notice", |ui| ui.tag("notice-action").is_some_and(|t| t["value"] == "Undo"));
+    ui.click("notice-action");
+    let back = |ui: &mut Ui| ui.tag("notice").is_some_and(|t| t["value"] == "app_db is back as it was before the import.");
+    ui.until("the undo's notice", back);
+    ui.frames_while(|_| true, 2.0, |ui, _| assert!(ui.tag("notice-action").is_none_or(|t| t["value"] != "Undo"), "not told again"));
+}
+
+/// UNDO that fails says why, and the UNDO notice follows at once: the replace is still listed,
+/// so it can be undone again.
+#[test]
+fn a_failed_undo_says_why_and_offers_undo_again() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = on_orders(db);
+    ui.execute("test.fakeTransfer", json!({ "leftover": "app_db", "ms": 300, "fail": { "code": "server", "afterMs": 100 } }));
+    ui.until("the UNDO notice", |ui| ui.tag("notice-action").is_some_and(|t| t["value"] == "Undo"));
+    ui.click("notice-action");
+    ui.until("the failure", |ui| {
+        ui.inspect()["automation"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|w| w["value"].as_str().is_some_and(|v| v.starts_with("Putting app_db back as it was failed"))))
+    });
+    ui.until("UNDO again", |ui| ui.inspect()["automation"].as_array().is_some_and(|a| a.iter().any(|w| w["value"] == "Undo")));
 }
 
 /// Unarmed, the real `mysqldump` on mysql80 through Export Database…: the file holds the
@@ -1407,6 +1511,65 @@ fn a_cut_result_that_cannot_run_again_saves_the_rows_shown() {
     }
 }
 
+/// A cut result whose re-run the server refuses (the statement writes: `nextval`, which the re-run's
+/// read-only transaction refuses) says so in a notice that stays, and its EXPORT ROWS SHOWN writes
+/// the 10,000 rows the tab shows into the file asked for. The sequence moved for the tab's own
+/// run only.
+#[test]
+fn a_refused_rerun_exports_the_rows_shown_from_its_notice() {
+    let db = dbee_testkit::require_testdb!();
+    let t = Scratch::new(db, "rerun_seq", |n| format!("CREATE TABLE scratch.{n} (id serial)"));
+    let seq = format!("scratch.{}_id_seq", t.0);
+    let mut ui = ran(db, &format!("select nextval('{seq}') as n from generate_series(1, 10001)"));
+    query_dialog(&mut ui);
+    let text = ui.value("dialog-text");
+    assert!(text.as_str().is_some_and(|t| t.ends_with("The query runs again to write them.")), "words cannot tell: {text}");
+    let path = ui.home.home.join("seq.csv");
+    type_file(&mut ui, &path);
+    ui.click("dialog-ok");
+    ui.until("the notice", |ui| ui.tag("notice").is_some());
+    assert_eq!(ui.value("notice"), json!("The statement tried to write, so dbee did not run it again. No file was written."));
+    assert_eq!(ui.value("notice-action"), json!("Export rows shown"));
+    assert!(!path.exists(), "nothing written");
+    ui.click("notice-action");
+    let exported = |ui: &mut Ui| ui.tag("notice").is_some_and(|n| n["value"].as_str().is_some_and(|s| s.starts_with("Exported")));
+    ui.until("the export's notice", exported);
+    assert_eq!(ui.value("notice"), json!("Exported 10,000 rows to seq.csv."));
+    let file = std::fs::read_to_string(&path).unwrap();
+    let lines: Vec<&str> = file.lines().collect();
+    assert_eq!(
+        (lines.len(), lines.first().copied(), lines.get(1).copied(), lines.last().copied()),
+        (10_001, Some("n"), Some("1"), Some("10000")),
+        "the header and the rows the tab shows"
+    );
+    let last = dbee_testkit::psql(pg14_server(db), &format!("SELECT last_value FROM {seq}")).unwrap();
+    assert_eq!(last.trim(), "10001", "the sequence moved for the tab's run only");
+}
+
+/// An export refused at once for a reason that is not FILE's (another export started meanwhile)
+/// closes its dialog and says why in a notice that stays until closed: the dialog the user was
+/// reading is gone, so its words must not go by themselves.
+#[test]
+fn a_refusal_that_closes_the_dialog_says_why_until_closed() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = on_orders(db);
+    ui.execute("test.fakeTransfer", json!({ "ms": 60000, "stopMs": 100 }));
+    export_dialog(&mut ui);
+    let path = ui.home.home.join("second.csv");
+    type_file(&mut ui, &path);
+    start_export(&mut ui);
+    ui.until("the first export", |ui| !transfers(ui).is_empty());
+    ui.click("dialog-ok");
+    ui.frame();
+    assert!(dialog(&mut ui).is_null(), "the refusal is not FILE's: the dialog closes");
+    ui.until("the notice", |ui| ui.tag("notice").is_some());
+    assert_eq!(ui.value("notice"), json!("An export is running."));
+    ui.frames_while(|_| true, 10.0, |_, _| {});
+    assert!(ui.tag("notice").is_some(), "it stays until closed, well past a notice's 4 s");
+    ui.click("status-cancel");
+    ui.until("the transfer gone", |ui| ui.tag("status-transfer").is_none());
+}
+
 #[test]
 fn the_result_bars_export_runs_cancels_and_says_why_it_is_off() {
     let db = dbee_testkit::require_testdb!();
@@ -1764,6 +1927,27 @@ fn a_missing_restore_tool_comes_first_in_the_small_window() {
     let tool = ui.drawn("dialog-tool");
     assert!(tool.bottom() < 420.0, "in view");
     assert!(!enabled(&mut ui, "dialog-ok"));
+}
+
+/// Import Database's text line follows INTO: a new database on the connection, or the database
+/// REPLACE goes into; at 640 × 420 NEW DATABASE brings NAME into view above the buttons.
+#[test]
+fn the_import_dialogs_text_follows_into_and_name_is_in_view() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = Ui::connected_in(db, egui::vec2(640.0, 420.0));
+    ui.execute("test.fakeTransfer", json!({}));
+    import_dialog(&mut ui, "shop.dump");
+    ui.click("dialog-into-new");
+    ui.frame();
+    ui.frame();
+    let text = ui.value("dialog-text");
+    assert!(text.as_str().is_some_and(|t| t.starts_with("Into a new database on pg14, ")), "{text}");
+    let (name, ok) = (ui.drawn("dialog-name"), ui.drawn("dialog-ok"));
+    assert!(name.height() >= 27.0 && name.bottom() <= ok.top() - 20.0, "NAME whole, above the buttons' gap: {name:?}, {ok:?}");
+    ui.click("dialog-into-replace");
+    ui.frame();
+    let text = ui.value("dialog-text");
+    assert!(text.as_str().is_some_and(|t| t.starts_with("Into dbee on pg14, ")), "{text}");
 }
 
 /// `ui.inspect` names the widget that has the keyboard (`focused: true`), so a client can follow
