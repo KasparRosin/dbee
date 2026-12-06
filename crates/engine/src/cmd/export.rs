@@ -1461,6 +1461,43 @@ fn cancel(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
 
 #[cfg(test)]
 mod tests {
+    /// Only the read-only transaction's refusal reads as "the statement tried to write": any other
+    /// server error of a re-run keeps the server's words and code.
+    #[test]
+    fn a_rerun_failing_on_the_server_keeps_its_words_and_code() {
+        let server = |code: &str, message: &str| {
+            DbError::Server(Box::new(dbee_driver::ServerError {
+                code: code.into(),
+                code_label: None,
+                message: message.into(),
+                detail: None,
+                hint: None,
+                position: None,
+                meaning: None,
+            }))
+        };
+        for (code, message) in [
+            ("42P01", "relation \"shop.gone\" does not exist"),
+            ("22012", "division by zero"),
+            ("1146", "Table 'shop.gone' doesn't exist"),
+            ("1365", "Division by 0"),
+        ] {
+            let e = refused_write(db_failed(&server(code, message)), 7);
+            assert_eq!(e.code(), "server", "{code}");
+            assert_eq!(e.data().get("serverCode").and_then(Json::as_str), Some(code));
+            assert!(e.to_string().contains(message), "{code}: {e}");
+        }
+        for e in [
+            db_failed(&server("25006", "cannot execute INSERT in a read-only transaction")),
+            db_failed(&server("1792", "Cannot execute statement in a READ ONLY transaction.")),
+            db_failed(&DbError::ReadOnly { message: "read-only".into() }),
+        ] {
+            let e = refused_write(e, 7);
+            assert_eq!(e.code(), "rerunWrites");
+            assert!(e.to_string().contains("The 7 rows shown can still be exported"), "{e}");
+        }
+    }
+
     /// The MySQL re-run's copy of a session, from rows as a server with the performance schema
     /// lists a thread's variables that differ from the global ones.
     #[test]
