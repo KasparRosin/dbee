@@ -602,3 +602,91 @@ fn functions_in_c_refused() {
     }
     passes("CREATE FUNCTION public.f() RETURNS integer LANGUAGE plpgsql AS $$ BEGIN RETURN 1; END $$;");
 }
+
+/// A name of three parts (`<database>.<schema>.<object>`, which the server takes for the current
+/// database) is refused: a dump never writes one. Merge gate #10's statements.
+#[test]
+fn three_part_names_refused() {
+    let authid = "dbee.pg_catalog.pg_authid (oid, rolname, rolsuper, rolinherit, rolcreaterole, rolcreatedb, rolcanlogin, rolreplication, rolbypassrls, rolconnlimit, rolpassword, rolvaliduntil)";
+    let insert = format!("INSERT INTO {authid} VALUES ('987654', 'gate10_evil', true, true, true, true, true, true, true, -1, NULL, NULL);");
+    let copy = format!("COPY {authid} FROM stdin;\n987654\tgate10_copy\tt\tt\tt\tt\tt\tt\tt\t-1\t\\N\t\\N\n\\.\n");
+    for sql in [
+        insert.as_str(),
+        copy.as_str(),
+        "CREATE OR REPLACE FUNCTION dbee.pg_catalog.setval(regclass, bigint) RETURNS bigint LANGUAGE sql AS 'SELECT 1::bigint';",
+        "CREATE FUNCTION dbee.pg_catalog.gate_fn() RETURNS int LANGUAGE sql AS 'SELECT 1';",
+        "CREATE TABLE dbee.pg_catalog.gate_x (a int);",
+        "CREATE TABLE dbee.information_schema.gate_x (a int);",
+        "ALTER TABLE dbee.pg_catalog.pg_authid ALTER COLUMN rolname SET STATISTICS 1;",
+        "ALTER TABLE ONLY dbee.pg_catalog.pg_class ENABLE ROW LEVEL SECURITY;",
+        "ALTER FUNCTION dbee.pg_catalog.pg_read_file(text) OWNER TO postgres;",
+        "GRANT EXECUTE ON FUNCTION dbee.pg_catalog.pg_read_file(text) TO PUBLIC;",
+        "GRANT SELECT ON TABLE dbee.pg_catalog.pg_authid TO PUBLIC;",
+        "COMMENT ON TABLE dbee.pg_catalog.pg_authid IS 'x';",
+        "COMMENT ON COLUMN dbee.pg_catalog.pg_authid.rolname IS 'x';",
+        "DROP FUNCTION dbee.pg_catalog.pg_read_file(text);",
+        "CREATE INDEX gate_ci ON dbee.pg_catalog.pg_authid (rolname);",
+        "CREATE TRIGGER gate_tr AFTER INSERT ON dbee.pg_catalog.pg_authid FOR EACH ROW EXECUTE FUNCTION public.gate_tf();",
+        "CREATE POLICY gate_pol ON dbee.pg_catalog.pg_authid USING (true);",
+        "CREATE RULE gate_r AS ON INSERT TO dbee.pg_catalog.pg_authid DO INSTEAD NOTHING;",
+        "REFRESH MATERIALIZED VIEW dbee.pg_catalog.gate_none;",
+        "CREATE TABLE public.\"x\".\"y\".z (a int);",
+    ] {
+        if sql.starts_with("GRANT") || sql.starts_with("ALTER FUNCTION") {
+            assert!(matches!(verdict(sql, &keep()), Verdict::Refuse { .. }), "{sql}: {:?}", verdict(sql, &keep()));
+        } else {
+            refused(sql);
+        }
+    }
+    // A column is named `schema.table.column`.
+    passes("COMMENT ON COLUMN public.t.a IS 'x';");
+}
+
+/// Every object of a statement that names several is checked, as is a table a new table
+/// inherits from or is a partition of. Merge gate #10's statements.
+#[test]
+fn every_object_named_is_checked() {
+    for sql in [
+        "GRANT SELECT ON TABLE public.gate_t, pg_catalog.pg_authid TO PUBLIC;",
+        "GRANT EXECUTE ON FUNCTION public.gate_tf(), pg_catalog.pg_read_file(text) TO PUBLIC;",
+        "GRANT CREATE ON SCHEMA public, pg_catalog TO PUBLIC;",
+        "REVOKE ALL ON TABLE public.gate_t, pg_catalog.pg_class FROM PUBLIC;",
+    ] {
+        assert!(matches!(verdict(sql, &keep()), Verdict::Refuse { .. }), "{sql}: {:?}", verdict(sql, &keep()));
+    }
+    for sql in [
+        "DROP TABLE public.gate_t, pg_catalog.pg_authid;",
+        "DROP FUNCTION public.gate_tf(), pg_catalog.pg_read_file(text);",
+        "CREATE TABLE public.gate_i (a int) INHERITS (pg_catalog.pg_authid);",
+        "CREATE TABLE public.gate_i2 (a int) INHERITS (public.p, pg_catalog.pg_class);",
+        "CREATE TABLE public.gate_p PARTITION OF pg_catalog.pg_class FOR VALUES IN (1);",
+    ] {
+        refused(sql);
+    }
+    passes("GRANT SELECT ON TABLE public.a, public.b TO PUBLIC;");
+    passes("DROP TABLE public.a, public.b;");
+    passes("CREATE TABLE public.c (a int) INHERITS (public.p);");
+}
+
+/// A language is a plain word or a plain quoted string, as pg_dump writes it; C and internal are
+/// refused however they are spelled. Merge gate #10's statements.
+#[test]
+fn a_language_spelled_otherwise_refused() {
+    for sql in [
+        "CREATE FUNCTION public.gate_c() RETURNS language_handler AS '$libdir/plpgsql', 'plpgsql_call_handler' LANGUAGE E'c';",
+        "CREATE FUNCTION public.gate_c() RETURNS language_handler AS '$libdir/plpgsql', 'plpgsql_call_handler' LANGUAGE $$c$$;",
+        "CREATE FUNCTION public.gate_c() RETURNS language_handler AS '$libdir/plpgsql', 'plpgsql_call_handler' LANGUAGE $q$c$q$;",
+        "CREATE FUNCTION public.gate_c() RETURNS language_handler AS '$libdir/plpgsql', 'plpgsql_call_handler' LANGUAGE U&'c';",
+        "CREATE FUNCTION public.gate_c() RETURNS language_handler AS '$libdir/plpgsql', 'plpgsql_call_handler' LANGUAGE e'c';",
+        "CREATE FUNCTION public.gate_i(int4, int4) RETURNS int4 AS 'int4pl' LANGUAGE $$internal$$;",
+        "CREATE FUNCTION public.gate_i(int4, int4) RETURNS int4 AS 'int4pl' LANGUAGE E'internal';",
+        "CREATE PROCEDURE public.gate_cp() AS '$libdir/plpgsql', 'plpgsql_call_handler' LANGUAGE $$c$$;",
+        "CREATE OR REPLACE FUNCTION public.gate_c2() RETURNS int AS 'int4pl' LANGUAGE E'internal';",
+        "CREATE FUNCTION public.gate_q() RETURNS int LANGUAGE \"c\" AS '$libdir/x', 'y';",
+        "CREATE FUNCTION public.gate_s() RETURNS int LANGUAGE E'sql' AS 'SELECT 1';",
+    ] {
+        refused(sql);
+    }
+    passes("CREATE FUNCTION public.f() RETURNS integer LANGUAGE 'plpgsql' AS $$ BEGIN RETURN 1; END $$;");
+    passes("CREATE FUNCTION public.f() RETURNS integer LANGUAGE sql AS 'SELECT 1';");
+}

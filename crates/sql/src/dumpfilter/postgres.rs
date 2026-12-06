@@ -140,7 +140,7 @@ pub fn statement(st: &Statement, t: &Target<'_>) -> Verdict {
             Some(after) => {
                 let name = if s.words_are(after, &["IF", "EXISTS"]) { after + 2 } else { after };
                 let name = if s.is(name, "CONCURRENTLY") { name + 1 } else { name };
-                checked(&s, 1, name, false, Verdict::Pass)
+                each_refused(&s, 1, name, false).unwrap_or(Verdict::Pass)
             }
             None => not_listed(&s),
         },
@@ -340,6 +340,31 @@ fn create(s: &Toks<'_>, t: &Target<'_>) -> Verdict {
     if let Some(no) = target_refused(s, i, name, true) {
         return no;
     }
+    // The tables a new table inherits from or is a partition of: the file's own, as a dump writes them.
+    if s.is(i, "TABLE") || s.words_are(i, &["FOREIGN", "TABLE"]) {
+        for k in after..s.t.len() {
+            if s.depth(k) != 0 {
+                continue;
+            }
+            if s.words_are(k, &["PARTITION", "OF"])
+                && let Some(no) = qualified(s, k + 2)
+            {
+                return no;
+            }
+            if s.is(k, "INHERITS") && s.text(k + 1) == Some("(") {
+                let mut j = k + 2;
+                loop {
+                    if let Some(no) = qualified(s, j) {
+                        return no;
+                    }
+                    match s.skip_name(j) {
+                        Some(next) if s.text(next) == Some(",") => j = next + 1,
+                        _ => break,
+                    }
+                }
+            }
+        }
+    }
     if s.is(i, "SCHEMA") {
         // A schema as pg_dump makes it: its name alone; a schema element would run with it.
         let end = name + 1;
@@ -348,8 +373,14 @@ fn create(s: &Toks<'_>, t: &Target<'_>) -> Verdict {
             return refuse("a CREATE SCHEMA with more than its name, which a dump writes alone");
         }
     }
-    if (s.is(i, "FUNCTION") || s.is(i, "PROCEDURE")) && (after..s.t.len()).any(|k| s.depth(k) == 0 && s.is(k, "LANGUAGE") && native(s, k + 1)) {
-        return refuse("a function written in C, which loads a library into the server: dbee does not import it");
+    if s.is(i, "FUNCTION") || s.is(i, "PROCEDURE") {
+        let languages: Vec<usize> = (after..s.t.len()).filter(|&k| s.depth(k) == 0 && s.is(k, "LANGUAGE")).map(|k| k + 1).collect();
+        if languages.iter().any(|&k| !plain_language(s, k)) {
+            return refuse("a language written other than as a word or a plain quoted string, as a dump writes it");
+        }
+        if languages.iter().any(|&k| native(s, k)) {
+            return refuse("a function written in C, which loads a library into the server: dbee does not import it");
+        }
     }
     // `CREATE TABLE … AS` and `… AS EXECUTE` fill the table from a query as it is made; a column
     // list and a generated column's `AS` are inside brackets.
@@ -492,14 +523,14 @@ fn grant(s: &Toks<'_>, t: &Target<'_>) -> Verdict {
     let Some(name) = object_kind(s, on + 1) else {
         return refuse("a GRANT or REVOKE that does not name the kind of its object");
     };
-    target_refused(s, on + 1, name, false).unwrap_or_else(|| owners(t))
+    each_refused(s, on + 1, name, false).unwrap_or_else(|| owners(t))
 }
 
 /// `COMMENT ON` and `SECURITY LABEL … ON` the object at `at`: one of [`KINDS`], a column
 /// (`schema.table.column`) or a constraint (`name ON [DOMAIN] schema.object`).
 fn commented(s: &Toks<'_>, at: usize) -> Verdict {
     if s.is(at, "COLUMN") {
-        return checked(s, at, at + 1, false, Verdict::Pass);
+        return qualified_parts(s, at + 1, 3).unwrap_or(Verdict::Pass);
     }
     if s.is(at, "CONSTRAINT") {
         let Some(on) = (at + 1..s.t.len()).find(|&k| s.depth(k) == 0 && s.is(k, "ON")) else { return not_listed(s) };
@@ -553,18 +584,68 @@ fn target_refused(s: &Toks<'_>, kind: usize, name: usize, creating: bool) -> Opt
     qualified(s, name)
 }
 
-/// Why the name at `i` is refused as the target of a statement: not written with its schema, or
-/// in one of the server's own schemas.
+/// Why the name at `i` is refused as the target of a statement: not written with its schema, of
+/// more than two parts, or in one of the server's own schemas.
 fn qualified(s: &Toks<'_>, i: usize) -> Option<Verdict> {
+    qualified_parts(s, i, 2)
+}
+
+/// [`qualified`] for a name of at most `most` parts (a column's is `schema.table.column`). The
+/// server reads `<database>.<schema>.<object>` as the current database's object, so a longer
+/// name than a dump writes is refused whatever its first part is.
+fn qualified_parts(s: &Toks<'_>, i: usize, most: usize) -> Option<Verdict> {
     let Some(schema) = s.name(i).filter(|_| s.text(i + 1) == Some(".")) else {
         return Some(refuse("an object named without its schema; a dump names every object with its schema"));
     };
+    if name_parts(s, i) > most {
+        return Some(refuse("a name of more parts than a dump writes (its schema and its name)"));
+    }
     system_schema(&schema).then(|| Verdict::Refuse { why: format!("an object in {schema}, a schema of the server's own") })
+}
+
+/// How many dotted parts the name at `i` has.
+fn name_parts(s: &Toks<'_>, i: usize) -> usize {
+    let mut parts = 1;
+    let mut k = i + 1;
+    while s.text(k) == Some(".") && s.text(k + 1).is_some() {
+        parts += 1;
+        k += 2;
+    }
+    parts
+}
+
+/// Why one of the objects of a comma list starting at `name` (`a, b` in `GRANT … ON TABLE a, b`,
+/// `DROP TABLE a, b`; a routine's with its arguments) is refused as the target of the kind at
+/// `kind`; `None` when none is.
+fn each_refused(s: &Toks<'_>, kind: usize, name: usize, creating: bool) -> Option<Verdict> {
+    let mut i = name;
+    loop {
+        if let Some(no) = target_refused(s, kind, i, creating) {
+            return Some(no);
+        }
+        let mut next = s.skip_name(i)?;
+        if s.text(next) == Some("(") {
+            next = s.close_of(next)? + 1;
+        }
+        if s.text(next) != Some(",") || s.depth(next) != s.depth(i) {
+            return None;
+        }
+        i = next + 1;
+    }
 }
 
 /// `pg_catalog`, `information_schema`, `pg_toast` and every other schema whose name starts `pg_`.
 fn system_schema(name: &str) -> bool {
     name.starts_with("pg_") || name == "information_schema"
+}
+
+/// The language at `i` is written as pg_dump writes one: a word, or a plain `'…'` string.
+fn plain_language(s: &Toks<'_>, i: usize) -> bool {
+    match s.kind(i) {
+        Some(TokenKind::Keyword | TokenKind::Ident) => true,
+        Some(TokenKind::String) => s.text(i).is_some_and(|x| x.starts_with('\'')),
+        _ => false,
+    }
 }
 
 /// The language named at `i` (a word or a string) is `c` or `internal`.
