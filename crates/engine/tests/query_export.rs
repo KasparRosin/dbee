@@ -470,6 +470,7 @@ fn a_hostile_type_name_cannot_end_the_insert() {
     let statements = dbee_sql::lexer::statements(dbee_sql::Dialect::Postgres, &text);
     assert_eq!(statements.len(), 1, "{text}");
     assert!(statements.iter().all(|r| text[r.clone()].starts_with("INSERT INTO \"copy\"")), "{text}");
+    assert!(text.starts_with("-- dbee rows export (PostgreSQL)\n") && text.ends_with(";\n-- dbee rows export complete\n"), "{text}");
     assert!(!text.contains("DROP TABLE") || text.contains(&format!("\"{}\"", ty.replace('"', "\"\""))), "{text}");
 }
 
@@ -873,8 +874,9 @@ fn a_sql_rerun_runs_in_the_tabs_time_zone() {
         let done = run(s, "query.export", json!({ "path": path, "format": "sql", "sqlTable": back }));
         assert_eq!((&done["rows"], &done["scope"]), (&json!(10_001), &json!("all")), "{name}: {done}");
         let text = std::fs::read_to_string(&path).unwrap();
-        assert!(text.starts_with("SET time_zone = '+05:45';\n"), "{name}: {:?}", text.lines().next());
+        assert!(text.starts_with("-- dbee rows export (MySQL)\nSET time_zone = '+05:45';\n"), "{name}: {:?}", text.lines().next());
         assert!(text.contains("'2025-01-01 05:45:00'") && !text.contains("'2025-01-01 00:00:00'"), "{name}: computed in the tab's zone");
+        assert!(text.ends_with(";\n-- dbee rows export complete\n"), "{name}: the file says it is whole");
         // The file up to its first INSERT's end, loaded on a session in UTC.
         let first_insert = text.find("INSERT").and_then(|at| text[at..].find(";\n").map(|end| at + end + 2)).unwrap();
         if let Err(e) = t.sql(&format!("SET time_zone = '+00:00'; USE scratch;\n{}", &text[..first_insert])) {
@@ -889,6 +891,6 @@ fn a_sql_rerun_runs_in_the_tabs_time_zone() {
         let path = folder.0.join("sys.sql");
         let done = run(s, "query.export", json!({ "path": path, "format": "sql", "sqlTable": "x" }));
         assert!(done["warnings"].as_array().unwrap().iter().any(|w| w["code"] == "zoneNotNamed"), "{name}: {done}");
-        assert!(std::fs::read_to_string(&path).unwrap().starts_with("INSERT INTO "), "{name}");
+        assert!(std::fs::read_to_string(&path).unwrap().starts_with("-- dbee rows export (MySQL)\nINSERT INTO "), "{name}");
     });
 }

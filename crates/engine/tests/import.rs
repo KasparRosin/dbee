@@ -968,3 +968,57 @@ fn booleans_fill_a_new_true_false_column() {
         assert_eq!(q(&t, &format!("SELECT n, {truth} FROM {schema}.{table} ORDER BY n")), "1|1\n2|0\n3|", "{}", t.name());
     }
 }
+
+/// A new table's key value missing in a row past the part the scan reads (the scan is made to stop
+/// after about 128 KiB, two of the reader's reads): dbee refuses that row before it is sent, naming it, and nothing is left;
+/// as a whole number key and as a text key, on every engine. Needs the `fakes` feature for the
+/// scan's limit (`cargo test -p dbee-engine --features fakes --test import`).
+#[cfg(feature = "fakes")]
+#[test]
+fn a_key_value_missing_past_the_scan_is_refused_naming_its_row() {
+    let _db = dbee_testkit::require_testdb!();
+    let mut text = String::from("code,n\n");
+    for i in 1..=20_000u32 {
+        // Row 18,000 (near 190 KB) has no key value; the scan stops before 132 KB.
+        if i == 18_000 {
+            text.push_str(",18000\n");
+        } else {
+            text.push_str(&format!("{i},{i}\n"));
+        }
+    }
+    let (_dir, path) = file("late.csv", text.as_bytes());
+    for t in common::engine_targets() {
+        let schema = t.schema("scratch").to_owned();
+        let (number, words) = match kind_of(&t) {
+            DbKind::Postgres => ("bigint", "text"),
+            DbKind::Sqlite => ("INTEGER", "TEXT"),
+            _ => ("BIGINT", "VARCHAR(255)"),
+        };
+        for key_type in [number, words] {
+            let table = dbee_testkit::unique("late_key");
+            let _guard = dropped_at_end(&t, &schema, &table);
+            let mut s = connected_to(&t);
+            s.set_scan_bytes(100_000);
+            let columns = json!([
+                { "from": "code", "name": "code", "type": key_type, "key": true, "include": true },
+                { "from": "n", "name": "n", "type": number, "key": false, "include": true },
+            ]);
+            let e = s
+                .run_blocking(
+                    "schema.importNewTable",
+                    json!({ "schema": schema, "path": path, "table": table, "newColumns": columns, "addId": false }),
+                    common::T,
+                )
+                .map(|done| panic!("{} {key_type}: imported {done}", t.name()))
+                .unwrap_err();
+            assert_eq!(
+                (e.code(), &e.data()["row"], &e.data()["column"]),
+                ("badValue", &json!(18_000), &json!("code")),
+                "{} {key_type}: {e}",
+                t.name()
+            );
+            assert!(e.to_string().contains("Row 18000"), "{} {key_type}: {e}", t.name());
+            assert!(!exists(&t, &schema, &table), "{} {key_type}: nothing is left", t.name());
+        }
+    }
+}

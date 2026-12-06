@@ -125,16 +125,18 @@ fn sample(path: &Path) -> Result<String, ReadError> {
 /// header, cannot be opened, or is not UTF-8 before its header is an error; any later failure is
 /// [`FileRead::error`].
 pub fn read_file(path: &Path, kind: FileKind, delimiter: Option<u8>, keep: usize) -> Result<FileRead, ReadError> {
-    read_file_seeing(path, kind, delimiter, keep, None)
+    read_file_seeing(path, kind, delimiter, keep, SCAN_BYTES, None)
 }
 
-/// [`read_file`], with `seen` given each record the scan reads: the column names so far and the
-/// record's values for them (a key a JSON record lacks is NULL).
+/// [`read_file`] up to `scan_bytes` in place of [`SCAN_BYTES`], with `seen` given each record the
+/// scan reads: the column names so far and the record's values for them (a key a JSON record
+/// lacks is NULL).
 pub fn read_file_seeing(
     path: &Path,
     kind: FileKind,
     delimiter: Option<u8>,
     keep: usize,
+    scan_bytes: u64,
     mut seen: Option<&mut dyn FnMut(&[String], &[RawValue])>,
 ) -> Result<FileRead, ReadError> {
     let sample = sample(path)?;
@@ -142,7 +144,7 @@ pub fn read_file_seeing(
     let read = Arc::new(AtomicU64::new(0));
     let source = BufReader::new(Counted { inner: file, read: Arc::clone(&read) });
     let started = Instant::now();
-    let more = || read.load(Ordering::Relaxed) < SCAN_BYTES && started.elapsed() < SCAN_TIME;
+    let more = || read.load(Ordering::Relaxed) < scan_bytes && started.elapsed() < SCAN_TIME;
     let mut out =
         FileRead { bom: false, sniffed: Sniffed::default(), columns: Vec::new(), rows: Vec::new(), records: 0, complete: false, error: None };
     match kind {
@@ -333,6 +335,7 @@ pub fn scan_for_new_table(
     read_as: ReadAs,
     d: Dialect,
     check: &KeysToCheck,
+    scan_bytes: u64,
 ) -> Result<(FileRead, NewScan), ReadError> {
     use dbee_core::formats::infer::Infer;
     let mut infer: Vec<Infer> = Vec::new();
@@ -374,7 +377,7 @@ pub fn scan_for_new_table(
             }
         }
     };
-    let read = read_file_seeing(path, kind, delimiter, keep, Some(&mut visit))?;
+    let read = read_file_seeing(path, kind, delimiter, keep, scan_bytes, Some(&mut visit))?;
     let n = read.columns.len();
     let mut guesses: Vec<_> = infer.iter().map(Infer::guess).collect();
     guesses.resize(n, Infer::new(read_as).guess());
@@ -843,6 +846,15 @@ fn batches(plan: &ImportPlan) -> tokio::sync::mpsc::Receiver<Result<Batch, Impor
                                 return;
                             }
                         }
+                    }
+                    // A new table's key needs a value in every row: checked here, before the row is
+                    // sent, as the scan that planned the table may have stopped before this row.
+                    if plan.create.is_some()
+                        && let Some((c, _)) = plan.key.iter().find(|k| out.get(**k).is_none_or(Option::is_none)).and_then(|k| plan.columns.get(*k))
+                    {
+                        let message = "has no value, and the table's key needs one in every row".to_owned();
+                        send(Err(ImportFailed::Value(Problem { row, line: Some(line), column: c.name.clone(), message })));
+                        return;
                     }
                     batch.rows.push((row, line, out));
                     if batch.rows.len() >= BATCH_ROWS || bytes >= BATCH_BYTES {
