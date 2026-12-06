@@ -663,6 +663,16 @@ async fn no_outside_dependents(conn: &dyn Connection, made: &[Made]) -> Result<(
     let shown = one.schema.as_ref().map_or_else(|| one.name.clone(), |s| format!("{s}.{}", one.name));
     let misplaced = one.kind == "index"
         && made.iter().any(|m| m.on.is_some() && Some(&m.schema) == one.schema.as_ref() && m.name == one.name);
+    if matches!(one.kind.as_str(), "partition" | "inheriting table")
+        && made.iter().any(|m| m.class == "relation" && Some(&m.schema) == one.schema.as_ref() && m.name == one.name)
+    {
+        let how = if one.kind == "partition" { "a partition" } else { "an inheriting child" };
+        let why = format!(
+            "The table {shown} is {how} of {} in the database, which the file does not make: the replace would take it and its rows out of {}",
+            one.depends_on, one.depends_on
+        );
+        return Err(refused(found, "detachFirst", why));
+    }
     let why = if one.kind == "extension" {
         format!("The extension {shown} holds {}, which the file replaces: a replace never drops what an extension holds", one.depends_on)
     } else if misplaced {
@@ -773,19 +783,38 @@ pub(in crate::cmd::database) async fn outside_dependents(conn: &dyn Connection, 
     Ok(found)
 }
 
-/// The indexes of the database named as one the file makes that are on another relation than the
-/// file makes it on (an index of a table the file does not make, a constraint's index, an index
-/// of a materialized view): the file's drop of its own index would take that one. Each as an
-/// `index` with the relation it is on as `dependsOn`; at most REPLACES_LISTED.
+/// The relations of the database named as one the file makes that the replace would take from
+/// a table the file does not make: a table that is a partition (`partition`) or an inheriting
+/// child (`inheriting table`) of one, with that parent as `dependsOn`, whose rows it would take
+/// out of the parent; and an index on another relation than the file makes it on (an index of a
+/// table the file does not make, a constraint's index, an index of a materialized view), with
+/// that relation as `dependsOn`, which the file's drop of its own index would take. At most
+/// REPLACES_LISTED.
 async fn elsewhere(conn: &dyn Connection, made: &[Made]) -> Result<Vec<Dependent>, Failed> {
+    let mut found = Vec::new();
+    if let Some(list) = values(made)? {
+        // A table of the file that is a partition or child of a table the file does not make.
+        let sql = format!(
+            "WITH f(s, n, k) AS (VALUES {list}) \
+             SELECT DISTINCT CASE WHEN c.relispartition THEN 'partition' ELSE 'inheriting table' END, n.nspname::pg_catalog.text, \
+               c.relname::pg_catalog.text, pn.nspname::pg_catalog.text || '.' || p.relname::pg_catalog.text \
+             FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+             JOIN f ON f.s = n.nspname AND f.n = c.relname AND f.k = 'relation' \
+             JOIN pg_catalog.pg_inherits i ON i.inhrelid = c.oid JOIN pg_catalog.pg_class p ON p.oid = i.inhparent \
+             JOIN pg_catalog.pg_namespace pn ON pn.oid = p.relnamespace \
+             WHERE c.relkind IN ('r', 'p', 'f') AND NOT EXISTS (SELECT 1 FROM f g WHERE g.s = pn.nspname AND g.n = p.relname AND g.k = 'relation') \
+             ORDER BY 2, 3, 4 LIMIT {REPLACES_LISTED}"
+        );
+        found = dependents(rows(conn, &sql).await?);
+    }
     let mut out = Vec::new();
     for m in made.iter().filter(|m| m.class == "relation" && m.in_schema()) {
         if let Some(on) = &m.on {
             out.push(format!("({}, {}, {})", lit(&m.schema)?, lit(&m.name)?, lit(on)?));
         }
     }
-    if out.is_empty() {
-        return Ok(Vec::new());
+    if out.is_empty() || found.len() >= REPLACES_LISTED {
+        return Ok(found);
     }
     let sql = format!(
         "WITH f(s, n, t) AS (VALUES {}) \
@@ -797,7 +826,9 @@ async fn elsewhere(conn: &dyn Connection, made: &[Made]) -> Result<Vec<Dependent
          ORDER BY 2, 3, 4 LIMIT {REPLACES_LISTED}",
         out.join(", ")
     );
-    Ok(dependents(rows(conn, &sql).await?))
+    found.extend(dependents(rows(conn, &sql).await?));
+    found.truncate(REPLACES_LISTED);
+    Ok(found)
 }
 
 /// The owners and rights of the database's objects that the file's objects replace, which a
