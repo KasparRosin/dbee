@@ -2,7 +2,7 @@
 //! column names, its first records and a count of the rest ([`read_file`]); the file's columns
 //! matched with the table's ([`match_columns`]); and the preview on the server, which writes the
 //! first rows into a temporary table shaped like the target and reads back what it stored
-//! ([`preview_on`]), the target left as it was.
+//! ([`preview_on`]), the target left as it was; and the import itself ([`import_rows`]).
 
 use std::fs::File;
 use std::io::{BufReader, Read};
@@ -19,9 +19,14 @@ use dbee_core::formats::json::JsonReader;
 use dbee_core::formats::jsonl::JsonLinesReader;
 use dbee_core::formats::read::{RawValue, ReadError, ReadErrorKind, ReadLimits};
 use dbee_core::formats::sniff::{Sniffed, sniff_csv, sniff_values};
+use dbee_driver::ApplyGate;
+use dbee_driver::transfer::{Progress, Step};
 use dbee_driver::{Connection, DbError, Limits};
 use dbee_sql::Dialect;
-use dbee_sql::insert::{PREVIEW_SEQ, preview_create, preview_drop, preview_insert, preview_select, preview_table};
+use dbee_sql::insert::{
+    BATCH_BYTES, BATCH_ROWS, ImportSqlError, PREVIEW_SEQ, Row, insert_rows, preselect_keys, preview_create, preview_drop, preview_insert,
+    preview_select, preview_table, sequence_catch_up, sequence_privilege, update_rows,
+};
 
 /// The most of a file the preview's scan reads to count its records.
 pub const SCAN_BYTES: u64 = 64 * 1024 * 1024;
@@ -540,4 +545,401 @@ mod tests {
             assert_eq!(match_columns(&file, &table, &given, false), Err(BadMapping { column: column.into(), why }), "{why}");
         }
     }
+}
+
+// ---- the import --------------------------------------------------------------------------------
+
+/// What a row whose key the table holds already does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SameKey {
+    /// The import fails at the first one.
+    Stop,
+    /// It is written over the table's row.
+    Update,
+    /// It is left out.
+    Skip,
+}
+
+/// One import into an existing table.
+#[derive(Clone, Debug)]
+pub struct ImportPlan {
+    pub path: std::path::PathBuf,
+    pub kind: FileKind,
+    pub delimiter: Option<u8>,
+    pub read_as: ReadAs,
+    pub table: TableRef,
+    /// The file's column names, as the preview read them (a JSON record's values are found by them).
+    pub file_columns: Vec<String>,
+    /// A value holding a NUL is refused before it is sent (the engine cannot store one).
+    pub refuse_nul: bool,
+    /// The table columns that take a value, each with the file column it comes from.
+    pub columns: Vec<(ColumnInfo, usize)>,
+    /// The key's columns, as indexes into `columns`, when every one of them takes a value;
+    /// empty: rows are added.
+    pub key: Vec<usize>,
+    pub same_key: SameKey,
+}
+
+/// What an import did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Counts {
+    pub inserted: u64,
+    pub updated: u64,
+    pub skipped: u64,
+}
+
+/// Why an import wrote nothing.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ImportFailed {
+    /// The file could not be read at this point.
+    Read(ReadError),
+    /// A value the converter refuses.
+    Value(Problem),
+    /// `SameKey::Stop` met a key the table holds: its record, line and key values.
+    SameKey { row: u64, line: u64, key: Vec<(String, Option<String>)> },
+    /// The server refused a row: the record and line, the first column whose value fails alone
+    /// (`None` when none does), and the server's error. `rows` is the batch's first and last record
+    /// when no single row fails alone (a key twice across the batch).
+    Server { row: Option<u64>, line: Option<u64>, rows: (u64, u64), column: Option<String>, error: Box<DbError> },
+    /// The connection or the transaction failed.
+    Db(DbError),
+    /// Stopped before COMMIT: rolled back.
+    Cancelled,
+}
+
+/// One batch of the file: each record's number, line and values for the plan's columns.
+struct Batch {
+    rows: Vec<(u64, u64, Vec<Option<String>>)>,
+}
+
+/// Reads the file on a thread of its own and sends it a batch at a time, at most [`BATCH_ROWS`]
+/// rows and about [`BATCH_BYTES`] of values; a read or conversion failure is the last message.
+fn batches(plan: &ImportPlan) -> tokio::sync::mpsc::Receiver<Result<Batch, ImportFailed>> {
+    let (tx, rx) = tokio::sync::mpsc::channel(2);
+    let plan = plan.clone();
+    std::thread::spawn(move || {
+        let send = |m| tx.blocking_send(m).is_ok();
+        let mut records = match records(&plan.path, plan.kind, plan.delimiter, &plan.file_columns) {
+            Ok(r) => r,
+            Err(e) => {
+                send(Err(ImportFailed::Read(e)));
+                return;
+            }
+        };
+        let mut batch = Batch { rows: Vec::new() };
+        let mut bytes = 0usize;
+        loop {
+            match records.next() {
+                Ok(None) => {
+                    if !batch.rows.is_empty() {
+                        send(Ok(batch));
+                    }
+                    return;
+                }
+                Err(e) => {
+                    send(Err(ImportFailed::Read(e)));
+                    return;
+                }
+                Ok(Some((row, line, values))) => {
+                    let mut out = Vec::with_capacity(plan.columns.len());
+                    for (c, from) in &plan.columns {
+                        match convert(values.get(*from).unwrap_or(&RawValue::Null), c.class, plan.read_as) {
+                            Ok(Some(v)) if plan.refuse_nul && v.contains('\0') => {
+                                let message = "holds a NUL character, which an import into this database cannot write".to_string();
+                                send(Err(ImportFailed::Value(Problem { row, line: Some(line), column: c.name.clone(), message })));
+                                return;
+                            }
+                            Ok(v) => {
+                                bytes = bytes.saturating_add(v.as_ref().map_or(4, String::len));
+                                out.push(v);
+                            }
+                            Err(e) => {
+                                send(Err(ImportFailed::Value(Problem { row, line: Some(line), column: c.name.clone(), message: e.0 })));
+                                return;
+                            }
+                        }
+                    }
+                    batch.rows.push((row, line, out));
+                    if batch.rows.len() >= BATCH_ROWS || bytes >= BATCH_BYTES {
+                        if !send(Ok(std::mem::replace(&mut batch, Batch { rows: Vec::new() }))) {
+                            return;
+                        }
+                        bytes = 0;
+                    }
+                }
+            }
+        }
+    });
+    rx
+}
+
+/// A file's records one at a time, each with its values in the order of `columns` (a CSV file's
+/// header order; a JSON record's values by key, NULL for a key it lacks).
+struct Records {
+    next: Box<dyn FnMut() -> Result<Option<(u64, u64, Vec<RawValue>)>, ReadError> + Send>,
+}
+
+impl Records {
+    fn next(&mut self) -> Result<Option<(u64, u64, Vec<RawValue>)>, ReadError> {
+        (self.next)()
+    }
+}
+
+fn records(path: &Path, kind: FileKind, delimiter: Option<u8>, columns: &[String]) -> Result<Records, ReadError> {
+    let source = BufReader::new(File::open(path).map_err(|e| io_error(&e))?);
+    let next: Box<dyn FnMut() -> Result<Option<(u64, u64, Vec<RawValue>)>, ReadError> + Send> = match kind {
+        FileKind::Csv => {
+            let d = match delimiter {
+                Some(d) => d,
+                None => sniff_csv(&sample(path)?).delimiter.byte(),
+            };
+            let mut r = CsvReader::new(source, d, ReadLimits::FILE)?;
+            Box::new(move || Ok(r.next_record()?.map(|rec| (rec.row, rec.line, rec.values))))
+        }
+        FileKind::Json | FileKind::Jsonl => {
+            let columns = columns.to_vec();
+            let align = move |rec: dbee_core::formats::json::JsonRecord| {
+                let mut fields = rec.fields;
+                let values =
+                    columns.iter().map(|c| fields.iter().position(|(k, _)| k == c).map_or(RawValue::Null, |at| fields.swap_remove(at).1)).collect();
+                (rec.row, rec.line, values)
+            };
+            if kind == FileKind::Json {
+                let mut r = JsonReader::new(source, ReadLimits::FILE)?;
+                Box::new(move || Ok(r.next_record()?.map(&align)))
+            } else {
+                let mut r = JsonLinesReader::new(source, ReadLimits::FILE)?;
+                Box::new(move || Ok(r.next_record()?.map(&align)))
+            }
+        }
+    };
+    Ok(Records { next })
+}
+
+const RUN: Limits = Limits { max_rows: BATCH_ROWS + 1, max_bytes: 64 * 1024 * 1024 };
+
+async fn exec(conn: &Arc<dyn Connection>, sql: &str) -> Result<dbee_core::ResultSet, DbError> {
+    conn.run(sql, RUN).await
+}
+
+fn sql_failed(e: ImportSqlError) -> ImportFailed {
+    ImportFailed::Db(DbError::Other(e.to_string()))
+}
+
+/// The import of `plan` on `conn`, in one transaction and no savepoint per batch: each batch's
+/// keys pre-selected (`FOR UPDATE`) when the key takes values from the file, then one multi-row
+/// `INSERT` of the new rows and one `UPDATE` of the existing ones (`SameKey::Update`). A failing
+/// statement rolls everything back, and the failing batch is replayed row by row in a new
+/// transaction, which is rolled back too, to name the row and its column. Postgres sequences the
+/// columns own are moved past the imported values before the COMMIT (a warning when the session
+/// may not). A stop marks `gate` cancelled and the caller cancels the statement that runs; once `gate` commits the COMMIT runs to its end
+/// with the step `Committing`.
+pub async fn import_rows(
+    conn: &Arc<dyn Connection>,
+    plan: &ImportPlan,
+    gate: &ApplyGate,
+    progress: &Progress,
+) -> Result<(Counts, Vec<String>), ImportFailed> {
+    let d = conn.dialect();
+    let mut warnings = Vec::new();
+    let columns: Vec<&ColumnInfo> = plan.columns.iter().map(|(c, _)| c).collect();
+    let key: Vec<&ColumnInfo> = plan.key.iter().filter_map(|i| columns.get(*i).copied()).collect();
+    let set: Vec<&ColumnInfo> = (0..columns.len()).filter(|i| !plan.key.contains(i)).filter_map(|i| columns.get(i).copied()).collect();
+    // Sequences: checked before anything is written, moved before the COMMIT.
+    let mut sequences: Vec<&ColumnInfo> = Vec::new();
+    for c in columns.iter().filter(|c| c.class == dbee_core::TypeClass::Number) {
+        if let Some(check) = sequence_privilege(d, &plan.table, c).map_err(sql_failed)? {
+            let may = exec(conn, &check).await.map_err(ImportFailed::Db)?;
+            let may = may.rows.first().and_then(|r| r.first()).and_then(Clone::clone).is_none_or(|v| v == "t" || v == "true");
+            if may {
+                sequences.push(*c);
+            } else {
+                warnings.push(c.name.clone());
+            }
+        }
+    }
+    exec(conn, d.begin_write()).await.map_err(ImportFailed::Db)?;
+    let mut counts = Counts::default();
+    let mut rx = batches(plan);
+    let outcome: Result<(), ImportFailed> = async {
+        while let Some(batch) = rx.recv().await {
+            if gate.cancelled() {
+                return Err(ImportFailed::Cancelled);
+            }
+            let batch = batch?;
+            let rows: Vec<Row> = batch.rows.iter().map(|(_, _, v)| v.clone()).collect();
+            let existing: Vec<usize> = if key.is_empty() {
+                Vec::new()
+            } else {
+                let keys: Vec<Row> = rows.iter().map(|r| plan.key.iter().map(|i| r.get(*i).cloned().flatten()).collect()).collect();
+                let found = exec(conn, &preselect_keys(d, &plan.table, &key, &keys).map_err(sql_failed)?).await;
+                let found =
+                    found.map_err(|e| ImportFailed::Server { row: None, line: None, rows: span(&batch), column: None, error: Box::new(e) })?;
+                found.rows.iter().filter_map(|r| r.first().cloned().flatten()).filter_map(|n| n.parse::<usize>().ok()).collect()
+            };
+            if plan.same_key == SameKey::Stop
+                && let Some(first) = existing.first().and_then(|i| batch.rows.get(*i))
+            {
+                let values = &first.2;
+                let key = plan.key.iter().filter_map(|i| Some((columns.get(*i)?.name.clone(), values.get(*i).cloned().flatten()))).collect();
+                return Err(ImportFailed::SameKey { row: first.0, line: first.1, key });
+            }
+            let new: Vec<Row> = rows.iter().enumerate().filter(|(i, _)| !existing.contains(i)).map(|(_, r)| r.clone()).collect();
+            let mut statements = Vec::new();
+            if !new.is_empty() {
+                statements.push(insert_rows(d, &plan.table, &columns, &new).map_err(sql_failed)?);
+            }
+            if plan.same_key == SameKey::Update && !existing.is_empty() {
+                let old: Vec<Row> = existing
+                    .iter()
+                    .filter_map(|i| rows.get(*i))
+                    .map(|r| {
+                        plan.key
+                            .iter()
+                            .chain((0..columns.len()).filter(|i| !plan.key.contains(i)).collect::<Vec<_>>().iter())
+                            .map(|i| r.get(*i).cloned().flatten())
+                            .collect()
+                    })
+                    .collect();
+                if let Some(update) = update_rows(d, &plan.table, &key, &set, &old).map_err(sql_failed)? {
+                    statements.push(update);
+                }
+            }
+            for s in &statements {
+                if let Err(e) = exec(conn, s).await {
+                    // A stop cancels the statement that runs: the import ends as stopped.
+                    if gate.cancelled() {
+                        return Err(ImportFailed::Cancelled);
+                    }
+                    if !matches!(e, DbError::Server(_)) || ends_the_transaction(&e) {
+                        return Err(ImportFailed::Server { row: None, line: None, rows: span(&batch), column: None, error: Box::new(e) });
+                    }
+                    let _ = exec(conn, "ROLLBACK").await;
+                    return Err(replay(conn, plan, &batch, &existing, e).await);
+                }
+            }
+            let n = u64::try_from(rows.len()).unwrap_or(u64::MAX);
+            let e = u64::try_from(existing.len()).unwrap_or(u64::MAX);
+            counts.inserted = counts.inserted.saturating_add(n.saturating_sub(e));
+            match plan.same_key {
+                SameKey::Update => counts.updated = counts.updated.saturating_add(e),
+                SameKey::Skip | SameKey::Stop => counts.skipped = counts.skipped.saturating_add(e),
+            }
+            progress.rows.fetch_add(n, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+    .await;
+    if let Err(failed) = outcome {
+        let _ = exec(conn, "ROLLBACK").await;
+        return Err(if gate.cancelled() { ImportFailed::Cancelled } else { failed });
+    }
+    for c in sequences {
+        if let Some(catch_up) = sequence_catch_up(d, &plan.table, c).map_err(sql_failed)?
+            && let Err(e) = exec(conn, &catch_up).await
+        {
+            let _ = exec(conn, "ROLLBACK").await;
+            return Err(ImportFailed::Db(e));
+        }
+    }
+    if !gate.commit() {
+        let _ = exec(conn, "ROLLBACK").await;
+        return Err(ImportFailed::Cancelled);
+    }
+    progress.set_step(Some(Step::Committing));
+    exec(conn, "COMMIT").await.map_err(ImportFailed::Db)?;
+    Ok((counts, warnings))
+}
+
+/// The first and last record of a batch.
+fn span(b: &Batch) -> (u64, u64) {
+    (b.rows.first().map_or(0, |r| r.0), b.rows.last().map_or(0, |r| r.0))
+}
+
+/// MySQL's errors after which InnoDB may have rolled the transaction back already: a deadlock
+/// (1213), a lock wait timeout (1205), a savepoint that is gone (1305). The import ends on them
+/// with no replay.
+fn ends_the_transaction(e: &DbError) -> bool {
+    matches!(e, DbError::Server(s) if ["1213", "1205", "1305"].contains(&s.code.as_str()))
+}
+
+/// After the rollback, the failing batch again in a transaction of its own, a row at a time under
+/// a savepoint, to name the first row the server refuses and, tried a cell at a time in the
+/// preview's temporary table, its column; rolled back at the end. No single row failing alone (a
+/// key twice in the batch) names the batch's records with the server's first error.
+async fn replay(conn: &Arc<dyn Connection>, plan: &ImportPlan, batch: &Batch, existing: &[usize], first: DbError) -> ImportFailed {
+    let d = conn.dialect();
+    let columns: Vec<&ColumnInfo> = plan.columns.iter().map(|(c, _)| c).collect();
+    let key: Vec<&ColumnInfo> = plan.key.iter().filter_map(|i| columns.get(*i).copied()).collect();
+    let others: Vec<usize> = (0..columns.len()).filter(|i| !plan.key.contains(i)).collect();
+    let set: Vec<&ColumnInfo> = others.iter().filter_map(|i| columns.get(*i).copied()).collect();
+    let whole = ImportFailed::Server { row: None, line: None, rows: span(batch), column: None, error: Box::new(first) };
+    if exec(conn, d.begin_write()).await.is_err() {
+        return whole;
+    }
+    let mut found = None;
+    for (i, (row, line, values)) in batch.rows.iter().enumerate() {
+        let is_old = existing.contains(&i);
+        let statement = if is_old {
+            match plan.same_key {
+                SameKey::Skip | SameKey::Stop => continue,
+                SameKey::Update => {
+                    let ordered: Row = plan.key.iter().chain(others.iter()).map(|c| values.get(*c).cloned().flatten()).collect();
+                    match update_rows(d, &plan.table, &key, &set, &[ordered]) {
+                        Ok(Some(s)) => s,
+                        _ => continue,
+                    }
+                }
+            }
+        } else {
+            match insert_rows(d, &plan.table, &columns, std::slice::from_ref(values)) {
+                Ok(s) => s,
+                Err(_) => continue,
+            }
+        };
+        if exec(conn, "SAVEPOINT dbee_row").await.is_err() {
+            break;
+        }
+        match exec(conn, &statement).await {
+            Ok(_) => {
+                let _ = exec(conn, "RELEASE SAVEPOINT dbee_row").await;
+            }
+            Err(e) => {
+                let _ = exec(conn, "ROLLBACK TO SAVEPOINT dbee_row").await;
+                found = Some((*row, *line, values.clone(), e));
+                break;
+            }
+        }
+    }
+    let result = match found {
+        None => whole,
+        Some((row, line, values, error)) => {
+            let column = probe(conn, plan, &columns, &values).await;
+            ImportFailed::Server { row: Some(row), line: Some(line), rows: (row, row), column, error: Box::new(error) }
+        }
+    };
+    let _ = exec(conn, "ROLLBACK").await;
+    if d == Dialect::MySql
+        && let Ok(drop) = preview_drop(d, &plan.table.schema)
+    {
+        let _ = exec(conn, &drop).await;
+    }
+    result
+}
+
+/// The first of `columns` whose value of `values` the server refuses alone, tried in the
+/// preview's temporary table.
+async fn probe(conn: &Arc<dyn Connection>, plan: &ImportPlan, columns: &[&ColumnInfo], values: &[Option<String>]) -> Option<String> {
+    let d = conn.dialect();
+    for s in preview_create(d, &plan.table, columns).ok()? {
+        exec(conn, &s).await.ok()?;
+    }
+    let guarded = d == Dialect::Postgres;
+    for (k, (c, v)) in columns.iter().zip(values).enumerate() {
+        let one = preview_insert(d, &plan.table.schema, u64::try_from(k).unwrap_or(0), &[*c], std::slice::from_ref(v)).ok()?;
+        if attempt(conn, guarded, one, RUN).await.ok()?.is_err() {
+            return Some(c.name.clone());
+        }
+    }
+    None
 }
