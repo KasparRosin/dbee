@@ -1234,3 +1234,18 @@ fn what_a_dump_makes_on_a_table() {
         assert_eq!(part(none), None, "{none}");
     }
 }
+
+/// A routine whose argument's type is read from a table (`%TYPE`, `%ROWTYPE`) has no drop dbee
+/// writes: the server would resolve that type when the drop runs, before the file makes the table.
+#[test]
+fn no_drop_is_written_for_an_argument_typed_from_a_table() {
+    for sql in [
+        "CREATE OR REPLACE FUNCTION a.g(x a.t.c%TYPE) RETURNS integer LANGUAGE sql AS 'SELECT 3';",
+        "CREATE FUNCTION a.g(x a.t%ROWTYPE, y integer) RETURNS integer LANGUAGE sql AS 'SELECT 3';",
+        "CREATE PROCEDURE a.p(IN x a.t.c % type) LANGUAGE sql AS 'SELECT 3';",
+    ] {
+        let d = drop_of(&st(sql));
+        assert!(d.as_ref().is_err_and(|kind| kind.contains("a.g") || kind.contains("a.p")), "{sql}: {d:?}");
+    }
+    assert_eq!(drop_of(&st("CREATE FUNCTION a.g(x integer) RETURNS integer LANGUAGE sql AS 'SELECT 3';")).ok().flatten().as_deref(), Some("DROP FUNCTION IF EXISTS \"a\".\"g\"(integer);"));
+}

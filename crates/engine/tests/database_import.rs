@@ -3526,6 +3526,41 @@ fn a_whole_replace_keeps_the_database_s_extension() {
     }
 }
 
+/// A file made without DROPs whose routine takes an argument written as a column's type
+/// (`%TYPE`) or a table's row type (`%ROWTYPE`) is refused before anything changes, naming the
+/// routine: the drop dbee would write resolves that type before the file runs, when it may be
+/// another (here `a.t.c` is text in the database and integer in the file, so the drop of
+/// `a.g(a.t.c%TYPE)` would take `a.g(text)`, an overload the file does not make).
+#[test]
+fn a_dump_without_drops_with_a_type_read_from_a_table_is_refused() {
+    require_testdb!();
+    let setup = [
+        "CREATE SCHEMA a",
+        "CREATE TABLE a.t (c text)",
+        "CREATE FUNCTION a.g(integer) RETURNS int LANGUAGE sql AS 'SELECT 1'",
+        "CREATE FUNCTION a.g(text) RETURNS int LANGUAGE sql AS 'SELECT 2'",
+    ];
+    for server in [pg14(), pgnew()] {
+        for arg in ["x a.t.c%TYPE", "x a.t%ROWTYPE"] {
+            let (mut s, src, _gone) = source_database(server, &setup.map(String::from));
+            let path = file(&s, &format!("typeof-{}.sql", server.name));
+            let body = format!("CREATE TABLE a.t (c integer);\nCREATE OR REPLACE FUNCTION a.g({arg}) RETURNS int LANGUAGE sql AS 'SELECT 3';\n");
+            std::fs::write(&path, format!("{PG_HEAD}{body}{PG_END}")).unwrap();
+            let before = whole_of(server, &src);
+            let e = import_err(&mut s, json!({ "path": path, "into": "replace" }));
+            assert_eq!(
+                (e.code(), e.data()["whatToDo"]["code"].as_str()),
+                ("replaceRefused", Some("useCleanFile")),
+                "{} {arg}: {e} {}",
+                server.name,
+                e.data()
+            );
+            assert!(e.to_string().contains("a.g"), "{} {arg}: {e}", server.name);
+            assert_eq!(whole_of(server, &src), before, "{} {arg}", server.name);
+        }
+    }
+}
+
 /// An index of the name of one the file makes, that the database has on another relation than
 /// the file's (a table the file does not make, a constraint's index there, a materialized view
 /// the file does not make, a key's index of the file's name), is refused by name before
