@@ -1235,6 +1235,33 @@ enum SessionStep {
     Setting { name: String, value: String },
 }
 
+/// The steps that copy MySQL session variables, from rows of (name, value) as
+/// `performance_schema.variables_by_thread` or the fixed list give them: each `SET SESSION` with
+/// the variable it copies. Left out: a variable [`NOT_COPIED`], one of the text's encoding
+/// ([`is_encoding_setting`]), a NULL, and a name that is not letters, digits and `_`. A value is
+/// written bare when it is a number, else as the dialect's literal.
+fn mysql_steps(rows: &[Vec<Option<String>>], d: dbee_sql::Dialect) -> Result<Vec<(SessionStep, String)>, DbError> {
+    let mut out = Vec::new();
+    for row in rows {
+        let [Some(name), Some(value)] = row.as_slice() else { continue };
+        let name = name.to_ascii_lowercase();
+        if NOT_COPIED.contains(&name.as_str())
+            || is_encoding_setting(&name)
+            || name.is_empty()
+            || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            continue;
+        }
+        let value = if !value.is_empty() && value.parse::<f64>().is_ok() {
+            value.clone()
+        } else {
+            d.literal(value).map_err(|e| DbError::Other(e.to_string()))?
+        };
+        out.push((SessionStep::Sql(format!("SET SESSION {name} = {value}")), name));
+    }
+    Ok(out)
+}
+
 /// MariaDB's settings a re-run copies when the session's own cannot be listed.
 const FIXED_LIST: &[&str] = &["time_zone", "sql_mode", "div_precision_increment", "group_concat_max_len", "sql_select_limit", "max_join_size"];
 
@@ -1314,20 +1341,7 @@ async fn read_session(job: &Rerun) -> Result<(Vec<(SessionStep, String)>, bool),
                     FIXED_LIST.iter().zip(values).map(|(n, v)| vec![Some((*n).to_owned()), v]).collect()
                 }
             };
-            for row in &rows {
-                let [Some(name), Some(value)] = row.as_slice() else { continue };
-                let name = name.to_ascii_lowercase();
-                // A name as the server lists them: letters, digits and `_` only.
-                if NOT_COPIED.contains(&name.as_str())
-                    || is_encoding_setting(&name)
-                    || name.is_empty()
-                    || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-                {
-                    continue;
-                }
-                let value = if !value.is_empty() && value.parse::<f64>().is_ok() { value.clone() } else { lit(value)? };
-                out.push((SessionStep::Sql(format!("SET SESSION {name} = {value}")), name));
-            }
+            out.extend(mysql_steps(&rows, d)?);
             if !job.variables.is_empty() {
                 let names = job
                     .variables
@@ -1447,6 +1461,52 @@ fn cancel(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
 
 #[cfg(test)]
 mod tests {
+    /// The MySQL re-run's copy of a session, from rows as a server with the performance schema
+    /// lists a thread's variables that differ from the global ones.
+    #[test]
+    fn the_mysql_rerun_never_copies_encoding_settings() {
+        let row = |n: &str, v: Option<&str>| vec![Some(n.to_owned()), v.map(str::to_owned)];
+        let rows = vec![
+            row("character_set_client", Some("latin1")),
+            row("character_set_connection", Some("latin1")),
+            row("character_set_results", Some("latin1")),
+            row("CHARACTER_SET_DATABASE", Some("latin1")),
+            row("character_set_filesystem", Some("binary")),
+            row("collation_connection", Some("latin1_swedish_ci")),
+            row("Collation_Database", Some("latin1_swedish_ci")),
+            row("autocommit", Some("OFF")),
+            row("session_track_schema", Some("OFF")),
+            row("transaction_read_only", Some("ON")),
+            row("sql_mode", Some("ANSI_QUOTES,NO_BACKSLASH_ESCAPES")),
+            row("time_zone", Some("+02:00")),
+            row("max_join_size", Some("1000")),
+            row("lc_time_names", Some("it'IT\\")),
+            row("sql_select_limit", None),
+            row("x; DROP TABLE t", Some("1")),
+            row("", Some("1")),
+            vec![Some("only_a_name".to_owned())],
+        ];
+        let steps = mysql_steps(&rows, dbee_sql::Dialect::MySql).unwrap();
+        let sql: Vec<String> = steps
+            .iter()
+            .map(|(step, _)| match step {
+                SessionStep::Sql(sql) => sql.clone(),
+                SessionStep::Setting { name, .. } => panic!("a Postgres step: {name}"),
+            })
+            .collect();
+        assert_eq!(
+            sql,
+            [
+                "SET SESSION sql_mode = 'ANSI_QUOTES,NO_BACKSLASH_ESCAPES'",
+                "SET SESSION time_zone = '+02:00'",
+                "SET SESSION max_join_size = 1000",
+                "SET SESSION lc_time_names = _utf8mb4 X'69742749545C'",
+            ]
+        );
+        let names: Vec<&str> = steps.iter().map(|(_, name)| name.as_str()).collect();
+        assert_eq!(names, ["sql_mode", "time_zone", "max_join_size", "lc_time_names"]);
+    }
+
     use std::time::{Duration, Instant};
 
     /// The names in `dir`, sorted.
