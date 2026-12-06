@@ -1002,7 +1002,11 @@ fn a_sqlite_database_exports_for_real_from_the_dialog() {
     let text = std::fs::read_to_string(&path).unwrap();
     assert!(text.contains("CREATE TABLE customers"), "the table");
     assert!(text.contains("'Customer 1'") && text.contains("'Customer 500'"), "every row");
-    assert!(text.ends_with("COMMIT;\n-- dbee SQLite dump complete\n"), "the file ends as a complete dump does: {:?}", &text[text.len().saturating_sub(80)..]);
+    assert!(
+        text.ends_with("COMMIT;\n-- dbee SQLite dump complete\n"),
+        "the file ends as a complete dump does: {:?}",
+        &text[text.len().saturating_sub(80)..]
+    );
 }
 
 /// The file name FILE ends in.

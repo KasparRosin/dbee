@@ -228,7 +228,11 @@ fn show_in_folder(app: &mut DbeeApp, params: Json) -> Result<Outcome, EngineErro
     }
     // An isolated run shows only what lies in its own folders.
     if let Some(allowed) = app.session.allowed_dirs() {
-        dbee_engine::allowed_file(allowed, &path).map_err(|e| EngineError::Db { code: "config", message: e.to_string(), data: json!({ "path": path }) })?;
+        dbee_engine::allowed_file(allowed, &path).map_err(|e| EngineError::Db {
+            code: "config",
+            message: e.to_string(),
+            data: json!({ "path": path }),
+        })?;
     }
     app.show_in_folder(&path).map_err(|why| EngineError::Db {
         code: "opener",
