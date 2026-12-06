@@ -1683,3 +1683,232 @@ fn a_rule_or_a_trigger_that_keeps_rows_fails_the_replace() {
         }
     }
 }
+
+// ---- a whole dump replacing the open database -----------------------------------------------------
+
+/// Everything a whole replace may change on `db`, in one line: in every schema but the server's
+/// own, each relation with its kind and owner, each constraint, index, sequence value, trigger,
+/// routine and view definition, and every table's rows (hashed).
+fn whole_of(server: &Server, db: &str) -> String {
+    let user = "n.nspname NOT LIKE 'pg\\_%' AND n.nspname <> 'information_schema'";
+    let part = |x: &str, from: &str| format!("(SELECT string_agg(x, ',' ORDER BY x) FROM (SELECT {x} AS x FROM {from} WHERE {user}) q)");
+    let parts = [
+        part(
+            "n.nspname || '.' || c.relname || ':' || c.relkind::text || ':' || c.relowner::regrole::text",
+            "pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace",
+        ),
+        part(
+            "n.nspname || '.' || o.conname || ':' || pg_get_constraintdef(o.oid) || ':' || o.convalidated::text",
+            "pg_constraint o JOIN pg_namespace n ON n.oid = o.connamespace",
+        ),
+        part("n.nspname || '.' || i.indexname || ':' || i.indexdef", "pg_indexes i JOIN pg_namespace n ON n.nspname = i.schemaname"),
+        part(
+            "sq.schemaname || '.' || sq.sequencename || ':' || coalesce(sq.last_value::text, 'unset')",
+            "pg_sequences sq JOIN pg_namespace n ON n.nspname = sq.schemaname",
+        ),
+        part(
+            "n.nspname || '.' || c.relname || '.' || t.tgname || ':' || t.tgenabled::text",
+            "pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid JOIN pg_namespace n ON n.oid = c.relnamespace AND NOT t.tgisinternal",
+        ),
+        part("n.nspname || '.' || p.proname || ':' || md5(p.prosrc)", "pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace"),
+        part("v.schemaname || '.' || v.viewname || ':' || md5(v.definition)", "pg_views v JOIN pg_namespace n ON n.nspname = v.schemaname"),
+        part(
+            "n.nspname || '.' || c.relname || '=' || md5(query_to_xml(format('SELECT x::text FROM %s x ORDER BY 1', c.oid::regclass), false, true, '')::text)",
+            "pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace AND c.relkind IN ('r', 'p')",
+        ),
+    ];
+    psql_on(server, db, &format!("SELECT concat_ws(' / ', {})", parts.join(", ")))
+}
+
+/// The source of the whole-replace tests: schema `sc` (a serial key, a foreign key, a view, a
+/// function, a trigger, an index, rows), a table of `sc` that the dumps leave out, and schema
+/// `keep` that no dump holds.
+const WHOLE_SETUP: [&str; 15] = [
+    "CREATE SCHEMA sc",
+    "CREATE TABLE sc.p (id serial PRIMARY KEY, name text)",
+    "CREATE TABLE sc.c (id int PRIMARY KEY, p int REFERENCES sc.p (id))",
+    "CREATE VIEW sc.v AS SELECT id, name FROM sc.p",
+    "CREATE FUNCTION sc.f(x int) RETURNS int LANGUAGE sql AS 'SELECT x + 1'",
+    "CREATE FUNCTION sc.stamp() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN NEW.name := coalesce(NEW.name, 'none'); RETURN NEW; END$$",
+    "CREATE TRIGGER stamp BEFORE INSERT ON sc.p FOR EACH ROW EXECUTE FUNCTION sc.stamp()",
+    "CREATE INDEX p_name ON sc.p (name)",
+    "INSERT INTO sc.p (name) VALUES ('a'), ('b;'' DROP TABLE keep.k; --')",
+    "INSERT INTO sc.c VALUES (1, 1), (2, 2)",
+    "CREATE TABLE sc.mine (x int)",
+    "INSERT INTO sc.mine VALUES (7)",
+    "CREATE SCHEMA keep",
+    "CREATE TABLE keep.k (x int)",
+    "INSERT INTO keep.k VALUES (1)",
+];
+
+/// `pg_dump` of `server`'s major: schema `sc` of `db` without `sc.mine`, plain, with `extra`.
+fn pg_dump_sc(server: &Server, db: &str, path: &Path, extra: &[&str]) {
+    let set = found_major(&search(&ToolEnv::of_this_machine(Vec::new(), Vec::new()), ToolFamily::Postgres), ToolFamily::Postgres, server.major())
+        .unwrap_or_else(|| panic!("no pg_dump {} on this machine", server.major()));
+    let out = Command::new(set.path_of("pg_dump"))
+        .env_clear()
+        .env("PGPASSWORD", pw())
+        .args(["--no-password", "-h", "127.0.0.1", "-p", &server.port.to_string(), "-U", "postgres", "--schema=sc", "--exclude-table=sc.mine", "-f"])
+        .arg(path)
+        .args(extra)
+        .arg(db)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+}
+
+/// What the tests change in the source after its dump: rows, a column, an index, a view gone, a
+/// sequence moved.
+const WHOLE_CHANGES: [&str; 6] = [
+    "UPDATE sc.p SET name = 'changed'",
+    "INSERT INTO sc.c VALUES (3, 1)",
+    "ALTER TABLE sc.p ADD COLUMN extra int",
+    "CREATE INDEX c_p ON sc.c (p)",
+    "DROP VIEW sc.v",
+    "SELECT setval('sc.p_id_seq', 500)",
+];
+
+/// A whole dump made with `--clean` (and `--clean --if-exists`) by the real pg_dump of the
+/// server's own major replaces the open database: every object the file makes is as the file
+/// made it, rows included; a table of the same schema that the file does not hold, and another
+/// schema, are as they were.
+#[test]
+fn a_clean_dump_replaces_the_open_database() {
+    require_testdb!();
+    for server in [pg14(), pgnew()] {
+        let (mut s, src, _gone) = source_database(server, &WHOLE_SETUP.map(String::from));
+        for (i, extra) in [&["--clean"][..], &["--clean", "--if-exists"]].into_iter().enumerate() {
+            let path = file(&s, &format!("whole{i}-{}.sql", server.name));
+            pg_dump_sc(server, &src, &path, extra);
+            let dumped = whole_of(server, &src);
+            for sql in WHOLE_CHANGES {
+                psql_on(server, &src, sql);
+            }
+            assert_ne!(whole_of(server, &src), dumped);
+            // Said before the user confirms: what the file makes, what of it the database has,
+            // the user's triggers on the tables it replaces, nothing refused.
+            let said = s.run_blocking("database.inspectFile", json!({ "path": path }), T).unwrap();
+            let r = &said["replaces"];
+            for name in ["sc.p", "sc.c", "sc.v", "sc.f", "sc.p_id_seq", "sc.p_name"] {
+                assert!(r["objects"].as_array().unwrap().contains(&json!(name)), "{} {extra:?}: {name} in {said}", server.name);
+            }
+            assert!(r["existed"].as_array().unwrap().contains(&json!("sc.p")), "{said}");
+            assert!(!r["existed"].as_array().unwrap().contains(&json!("sc.v")), "the view was dropped since: {said}");
+            assert_eq!(r["rowsOf"], json!(["sc.c", "sc.p"]), "{said}");
+            assert_eq!(r["triggers"], json!([{ "table": "sc.p", "name": "stamp" }]), "{said}");
+            assert_eq!(r["refused"], json!([]), "{said}");
+            let done = s
+                .run_blocking("database.import", json!({ "path": path, "into": "replace" }), T)
+                .unwrap_or_else(|e| panic!("{} {extra:?}: {e} [{}] {}", server.name, e.code(), e.data()));
+            assert_eq!(done["into"], "replace", "{done}");
+            let made = done["replaced"]["objects"].to_string();
+            for name in ["sc.p", "sc.c", "sc.v", "sc.f", "sc.p_id_seq"] {
+                assert!(made.contains(&format!("\"{name}\"")), "{} {extra:?}: {name} in {made}", server.name);
+            }
+            assert!(!made.contains("sc.mine") && !made.contains("keep."), "{made}");
+            assert_eq!(whole_of(server, &src), dumped, "{} {extra:?}", server.name);
+            assert_eq!(replacing(&s), None);
+        }
+    }
+}
+
+/// A whole replace that fails or is refused leaves the database exactly as it was: a statement
+/// the server rejects at the end of the file; the file's own `COMMIT` followed by a failure (the
+/// executor never sends it, so nothing before it stays); a statement naming an object the file
+/// does not make (dropping it, commenting on it, writing rows into it), refused before it runs;
+/// a view outside the file reading a table the file replaces, refused before anything changes
+/// and named; a file that drops nothing.
+#[test]
+fn a_failed_or_refused_whole_replace_changes_nothing() {
+    require_testdb!();
+    for server in [pg14(), pgnew()] {
+        let (mut s, src, _gone) = source_database(server, &WHOLE_SETUP.map(String::from));
+        let path = file(&s, &format!("whole-{}.sql", server.name));
+        pg_dump_sc(server, &src, &path, &["--clean"]);
+        let clean = std::fs::read_to_string(&path).unwrap();
+        let plain = file(&s, &format!("plain-{}.sql", server.name));
+        pg_dump_sc(server, &src, &plain, &[]);
+        for sql in WHOLE_CHANGES {
+            psql_on(server, &src, sql);
+        }
+        let end = "\n--\n-- PostgreSQL database dump complete";
+        let at_end = |extra: &str| clean.replacen(end, &format!("\n{extra}\n{end}"), 1);
+        let after_drops = |extra: &str| {
+            let first_create = clean.find("\nCREATE ").unwrap();
+            format!("{}\n{extra}\n{}", &clean[..first_create], &clean[first_create..])
+        };
+        let cases: Vec<(&str, &[&str], String)> = vec![
+            ("server", &["server", "database"], at_end("INSERT INTO sc.c VALUES (1, 1);")),
+            ("own COMMIT", &["server", "database"], at_end("COMMIT;\nINSERT INTO sc.c VALUES (1, 1);")),
+            ("drop outside", &["dumpRefused"], after_drops("DROP TABLE keep.k;")),
+            ("drop sc.mine", &["dumpRefused"], after_drops("DROP TABLE sc.mine;")),
+            ("comment outside", &["dumpRefused"], at_end("COMMENT ON TABLE keep.k IS 'x';")),
+            ("rows outside", &["dumpRefused"], at_end("INSERT INTO keep.k VALUES (2);")),
+        ];
+        let before = whole_of(server, &src);
+        for (what, codes, text) in &cases {
+            let path = file(&s, &format!("bad-{}.sql", what.replace(' ', "-")));
+            std::fs::write(&path, text).unwrap();
+            let e = import_err(&mut s, json!({ "path": path, "into": "replace" }));
+            assert!(codes.contains(&e.code()), "{} {what}: {e} [{}] {}", server.name, e.code(), e.data());
+            assert_eq!(whole_of(server, &src), before, "{} {what}", server.name);
+            assert_eq!(replacing(&s), None, "{} {what}", server.name);
+        }
+        // A file without DROPs is not yet replaced from.
+        let e = import_err(&mut s, json!({ "path": plain, "into": "replace" }));
+        assert!(matches!(e.code(), "replaceRefused" | "badParams"), "{}: {e} [{}]", server.name, e.code());
+        assert_eq!(whole_of(server, &src), before, "{} no drops", server.name);
+        // A view outside the file that reads a table the file replaces.
+        psql_on(server, &src, "CREATE VIEW keep.kv AS SELECT name FROM sc.p");
+        let said = s.run_blocking("database.inspectFile", json!({ "path": path }), T).unwrap();
+        assert_eq!(said["replaces"]["refused"][0]["name"], "kv", "said before: {said}");
+        let before = whole_of(server, &src);
+        let e = import_err(&mut s, json!({ "path": path, "into": "replace" }));
+        assert_eq!(e.code(), "replaceRefused", "{}: {e} {}", server.name, e.data());
+        let named = &e.data()["objects"][0];
+        assert_eq!(
+            (&named["schema"], &named["name"], &named["dependsOn"]),
+            (&json!("keep"), &json!("kv"), &json!("sc.p")),
+            "{}: {}",
+            server.name,
+            e.data()
+        );
+        assert_eq!(whole_of(server, &src), before, "{} outside view", server.name);
+    }
+}
+
+/// A cancel, and a connection the server ends, while the whole replace waits on another
+/// session's lock on a table it replaces: each leaves the database exactly as it was.
+#[test]
+fn a_cancel_or_a_lost_connection_during_a_whole_replace_changes_nothing() {
+    require_testdb!();
+    for server in [pg14(), pgnew()] {
+        let (mut s, src, _gone) = source_database(server, &WHOLE_SETUP.map(String::from));
+        let path = file(&s, &format!("held-{}.sql", server.name));
+        pg_dump_sc(server, &src, &path, &["--clean"]);
+        for sql in WHOLE_CHANGES {
+            psql_on(server, &src, sql);
+        }
+        let before = whole_of(server, &src);
+        for how in ["cancel", "terminate"] {
+            let holder = Holder::new(server, &src, &["BEGIN", "SELECT count(*) FROM sc.c"]);
+            let job = match s.execute("database.import", json!({ "path": path, "into": "replace" })) {
+                Ok(dbee_engine::Outcome::Started(job)) => job,
+                other => panic!("not started: {other:?}"),
+            };
+            let pid = running(server, &src, "");
+            if how == "cancel" {
+                s.run_blocking("import.cancel", json!({ "job": job.0 }), T).unwrap();
+            } else {
+                assert_eq!(psql_on(server, &src, &format!("SELECT pg_terminate_backend({pid})")), "t");
+            }
+            let e = s.wait(job, T).unwrap_err();
+            let codes: &[&str] = if how == "cancel" { &["cancelled"] } else { &["connectionLost", "server"] };
+            assert!(codes.contains(&e.code()), "{} {how}: {e} [{}] {}", server.name, e.code(), e.data());
+            drop(holder);
+            assert_eq!(whole_of(server, &src), before, "{} {how}", server.name);
+            assert_eq!(s.inspect()["transfers"], json!([]));
+            assert_eq!(replacing(&s), None, "{} {how}", server.name);
+        }
+    }
+}

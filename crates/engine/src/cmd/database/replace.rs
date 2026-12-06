@@ -42,6 +42,8 @@ use crate::transfers::side::SideConnect;
 use crate::transfers::{Failed, Started, TransferFrom, TransferKind, Words, cancelled, db_failed};
 use crate::{ConnectionId, EngineError, Json, Outcome, Session, Which};
 
+pub(super) mod whole;
+
 /// What the command decided, for the job.
 pub(super) struct Replace {
     pub connection: ConnectionId,
@@ -86,6 +88,10 @@ async fn run(plan: Replace, side: SideConnect, stop: &Stop, progress: &Progress)
         Err(e) => Err(e.to_string()),
     };
     let facts = read.map_err(|os| read_failed(plan.path.clone(), os))?;
+    // A dump that makes objects replaces them; a file of rows replaces rows.
+    if !facts.data_only && facts.engine == Some("PostgreSQL") && facts.tool.as_ref().is_none_or(|(t, _)| t != "dbee") {
+        return whole::run(&plan, &facts, side, stop, progress).await;
+    }
     let maker = check_file(&facts)?;
     let made_by = facts.tool.as_ref().map(|(tool, version)| MadeBy { tool: tool.clone(), version: version.clone() }).unwrap_or_default();
     let conn = side.open(Purpose::Transfer, stop).await.map_err(|e| db_failed(&e.into_db_error()))?;

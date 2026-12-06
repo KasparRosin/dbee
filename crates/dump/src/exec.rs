@@ -85,6 +85,24 @@ impl Filter for PostgresFilter<'_> {
     }
 }
 
+/// The PostgreSQL allowlist for a whole dump replacing the open database: as [`PostgresFilter`],
+/// with every statement held to the objects the file makes
+/// ([`dbee_sql::dumpfilter::postgres::replace_statement`]).
+pub struct ReplaceFilter<'a> {
+    pub target: dbee_sql::dumpfilter::postgres::Target<'a>,
+    /// What the file makes, `(schema, name)`: all the run may touch.
+    pub objects: &'a [(String, String)],
+}
+
+impl Filter for ReplaceFilter<'_> {
+    fn statement(&mut self, st: &Statement) -> Verdict {
+        dbee_sql::dumpfilter::postgres::replace_statement(st, &self.target, self.objects)
+    }
+    fn line(&mut self, l: &Line) -> Verdict {
+        dbee_sql::dumpfilter::postgres::line(l)
+    }
+}
+
 /// The most sequence values one file of rows may set.
 pub const SEQUENCES_MAX: usize = 100_000;
 

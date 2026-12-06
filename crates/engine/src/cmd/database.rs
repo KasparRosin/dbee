@@ -486,6 +486,18 @@ pub struct Replaces {
     pub rule_count: u64,
     pub policies: Vec<OnTable>,
     pub policy_count: u64,
+    /// A whole dump: the objects it makes, `schema.name`, each dropped (when the database has
+    /// it) and made again from the file. For a whole dump `schema` is empty, `tables` empty and
+    /// `rowsOf` the tables of the database that the file replaces.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub objects: Option<Vec<String>>,
+    /// A whole dump: those of `objects` the database has now.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub existed: Option<Vec<String>>,
+    /// A whole dump: objects outside the file that depend on one it replaces (at most
+    /// [`REPLACES_LISTED`]); when there are any, REPLACE is refused naming them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refused: Option<Vec<Dependent>>,
 }
 
 /// A trigger, rule or policy and the table it is on (`schema.name`).

@@ -1,0 +1,241 @@
+//! `database.import` with `into: "replace"` on PostgreSQL for a whole dump made with `--clean`:
+//! the objects the file makes replace the open database's objects of the same names, all or
+//! nothing, in one transaction on dbee's own connection; everything the file does not make stays.
+//!
+//! Before anything changes, the file is read once for the objects its `CREATE` statements make
+//! (each as its schema and name; an index in its table's schema). That list is the whole of what
+//! the run may touch: a statement that names anything else, as its subject or as an object it
+//! ties that to, is refused before it runs, and so is a sequence value set on a sequence outside
+//! it and a large object. A schema is never dropped (it may hold objects the file does not make):
+//! the file's `DROP SCHEMA` is left out and its `CREATE SCHEMA` made `IF NOT EXISTS`. An object
+//! outside the file that depends on one the file replaces (a view, a rule, a foreign key, a
+//! column default, a trigger, a policy, a routine with an SQL-standard body) is refused before
+//! anything changes, each named: the file's `DROP`s would fail on it. The file's own drops carry
+//! no `CASCADE`, so the server refuses the same, inside the transaction, should the catalog
+//! change between the check and the run. Ownership and grants are not set (Keep owners is off):
+//! the objects made again belong to the importing account.
+
+use dbee_driver::transfer::Progress;
+use dbee_driver::{ApplyGate, Connection, Purpose};
+use dbee_dump::exec::{self, Exec, ReplaceFilter};
+use dbee_dump::inspect::{Inspected, Kind};
+use dbee_dump::plan::{WHOLE_OBJECTS_MAX, whole_objects};
+use dbee_sql::dumpfilter::postgres::Target as PgTarget;
+use dbee_sql::dumpfilter::trailer::Maker;
+use serde_json::json;
+
+use super::{Replace, column, lit, refused, rows};
+use crate::Json;
+use crate::cmd::database::import::exec_failed;
+use crate::cmd::database::inspect::read_failed;
+use crate::cmd::database::{Dependent, MadeBy};
+use crate::jobs::Stop;
+use crate::transfers::side::SideConnect;
+use crate::transfers::{Failed, cancelled, db_failed};
+
+/// Replaces the open database's objects with those of the whole dump `facts` describes.
+pub(super) async fn run(plan: &Replace, facts: &Inspected, side: SideConnect, stop: &Stop, progress: &Progress) -> Result<Json, Failed> {
+    let maker = whole_maker(facts)?;
+    if plan.schema.is_some() {
+        return Err(
+            crate::cmd::bad("`schema` names where a file of rows goes; a whole dump replaces the objects it makes in their own schemas").into()
+        );
+    }
+    let (path, compressed) = (plan.path.clone(), facts.compressed);
+    let read = match tokio::task::spawn_blocking(move || whole_objects(&path, compressed)).await {
+        Ok(r) => r,
+        Err(e) => Err(e.to_string()),
+    };
+    let file = read.map_err(|os| read_failed(plan.path.clone(), os))?;
+    if !file.has_drops {
+        let why =
+            "This file drops nothing before it makes its objects (it was made without --clean), so dbee does not replace from it yet".to_owned();
+        return Err(refused(Vec::new(), "useCleanFile", why));
+    }
+    if file.objects.len() > WHOLE_OBJECTS_MAX {
+        return Err(crate::cmd::bad(format!("the file makes more than {WHOLE_OBJECTS_MAX} objects")).into());
+    }
+    let conn = side.open(Purpose::Transfer, stop).await.map_err(|e| db_failed(&e.into_db_error()))?;
+    let existed = existing(conn.as_ref(), &file.objects).await?;
+    no_outside_dependents(conn.as_ref(), &file.objects).await?;
+    if stop.is_set() {
+        return Err(cancelled().into());
+    }
+    let schemas = column(conn.as_ref(), "SELECT nspname FROM pg_catalog.pg_namespace").await?;
+    let settings = column(conn.as_ref(), "SELECT name FROM pg_catalog.pg_settings").await?;
+    let target = PgTarget { keep_owners: false, file_has_drops: true, schemas: &schemas, settings: Some(&settings), rows: None };
+    let mut filter = ReplaceFilter { target, objects: &file.objects };
+    let gate = ApplyGate::default();
+    let x = Exec { conn: conn.as_ref(), file: &plan.path, maker, filter: &mut filter, progress, gate: &gate };
+    let mut running = std::pin::pin!(exec::run(x));
+    let ran = tokio::select! {
+        biased;
+        ran = &mut running => ran,
+        () = stop.stopped() => {
+            if gate.cancel() && conn.canceller().cancel().await.is_err() {
+                log::info!("a cancel request was not delivered");
+            }
+            running.await
+        }
+    };
+    let done = match ran {
+        Ok(done) => done,
+        Err(e) => {
+            // The executor's ROLLBACK may not have reached the server: ending the session rolls
+            // back whatever it left open before the failure is reported.
+            conn.close().await;
+            if stop.is_set() {
+                return Err(cancelled().into());
+            }
+            let made_by = facts.tool.as_ref().map(|(tool, version)| MadeBy { tool: tool.clone(), version: version.clone() }).unwrap_or_default();
+            return Err(exec_failed(e, &plan.path, made_by).into());
+        }
+    };
+    conn.close().await;
+    let shown = |o: &(String, String)| format!("{}.{}", o.0, o.1);
+    Ok(json!({
+        "into": "replace",
+        "database": Json::Null,
+        "path": plan.path,
+        "statements": done.statements,
+        "rows": done.rows,
+        "warnings": [],
+        "tool": Json::Null,
+        "replaced": {
+            "objects": file.objects.iter().map(shown).collect::<Vec<_>>(),
+            "existed": existed,
+        },
+    }))
+}
+
+/// The trailer a whole PostgreSQL dump must end with, or why it cannot replace the database.
+fn whole_maker(facts: &Inspected) -> Result<Maker, Failed> {
+    if facts.kind == Kind::PgArchive {
+        return Err(crate::cmd::bad(
+            "an archive does not yet replace the open database: import it into a new database, or replace from a plain file made with --clean",
+        )
+        .into());
+    }
+    if facts.kind != Kind::PgSql {
+        return Err(crate::cmd::bad("only a PostgreSQL dump or a file of rows replaces into an open PostgreSQL database").into());
+    }
+    match facts.maker().filter(|_| facts.complete == Some(true)) {
+        Some(maker) => Ok(maker),
+        None => {
+            let made_by = facts.tool.as_ref().map(|(tool, version)| MadeBy { tool: tool.clone(), version: version.clone() }).unwrap_or_default();
+            Err(crate::cmd::database::DatabaseError::DumpIncomplete { made_by }
+                .into_error("The file ends early: it has no end mark, so it was cut; nothing was imported.")
+                .into())
+        }
+    }
+}
+
+/// The tables (plain and partitioned) of the database that the file's objects replace, in schema
+/// and name order.
+pub(in crate::cmd::database) async fn tables_of(conn: &dyn Connection, objects: &[(String, String)]) -> Result<Vec<super::Rel>, Failed> {
+    if objects.is_empty() {
+        return Ok(Vec::new());
+    }
+    let sql = format!(
+        "WITH f(s, n) AS (VALUES {}) SELECT c.oid::text, n.nspname::text, c.relname::text, c.relkind::text FROM pg_catalog.pg_class c \
+         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace JOIN f ON f.s = n.nspname AND f.n = c.relname \
+         WHERE c.relkind IN ('r', 'p') ORDER BY 2, 3",
+        values(objects)?
+    );
+    Ok(rows(conn, &sql).await?.into_iter().filter_map(super::rel_of).collect())
+}
+
+/// `objects` as a `VALUES` list of `(schema, name)` literals.
+fn values(objects: &[(String, String)]) -> Result<String, Failed> {
+    let mut out = Vec::with_capacity(objects.len());
+    for (schema, name) in objects {
+        out.push(format!("({}, {})", lit(schema)?, lit(name)?));
+    }
+    Ok(out.join(", "))
+}
+
+/// The objects of the database that the file's objects replace, by kind: relations, routines
+/// and types of the same schema and name.
+const SAME_NAMED: &str = "SELECT 'pg_catalog.pg_class'::pg_catalog.regclass::pg_catalog.oid AS classid, c.oid AS objid FROM pg_catalog.pg_class c \
+       JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace JOIN f ON f.s = n.nspname AND f.n = c.relname \
+     UNION ALL SELECT 'pg_catalog.pg_type'::pg_catalog.regclass::pg_catalog.oid, c.reltype FROM pg_catalog.pg_class c \
+       JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace JOIN f ON f.s = n.nspname AND f.n = c.relname WHERE c.reltype <> 0 \
+     UNION ALL SELECT 'pg_catalog.pg_proc'::pg_catalog.regclass::pg_catalog.oid, p.oid FROM pg_catalog.pg_proc p \
+       JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace JOIN f ON f.s = n.nspname AND f.n = p.proname \
+     UNION ALL SELECT 'pg_catalog.pg_type'::pg_catalog.regclass::pg_catalog.oid, t.oid FROM pg_catalog.pg_type t \
+       JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace JOIN f ON f.s = n.nspname AND f.n = t.typname";
+
+/// The file's objects that the database has now, as `schema.name`, each once.
+pub(in crate::cmd::database) async fn existing(conn: &dyn Connection, objects: &[(String, String)]) -> Result<Vec<String>, Failed> {
+    if objects.is_empty() {
+        return Ok(Vec::new());
+    }
+    let sql = format!(
+        "WITH f(s, n) AS (VALUES {}), o AS ({SAME_NAMED}) \
+         SELECT DISTINCT i.schema || '.' || i.name FROM o, pg_catalog.pg_identify_object(o.classid, o.objid, 0) i \
+         WHERE i.schema IS NOT NULL AND i.name IS NOT NULL ORDER BY 1",
+        values(objects)?
+    );
+    column(conn, &sql).await
+}
+
+/// Refuses when an object outside the file depends on one the file replaces: each is named,
+/// with what it depends on.
+async fn no_outside_dependents(conn: &dyn Connection, objects: &[(String, String)]) -> Result<(), Failed> {
+    let found = outside_dependents(conn, objects).await?;
+    let Some(one) = found.first() else { return Ok(()) };
+    let shown = one.schema.as_ref().map_or_else(|| one.name.clone(), |s| format!("{s}.{}", one.name));
+    let why = format!(
+        "The {} {shown} depends on {}, which the file replaces, and is not in the file: export it with the rest, or drop it first",
+        one.kind, one.depends_on
+    );
+    Err(refused(found, "exportDependents", why))
+}
+
+/// The objects outside the file that depend on one the file replaces, at most 100, each with
+/// what it depends on. A rule, a column default, a constraint, a trigger and a policy count as
+/// their table's (a view as itself); one whose table the file makes goes and comes with it.
+pub(in crate::cmd::database) async fn outside_dependents(conn: &dyn Connection, objects: &[(String, String)]) -> Result<Vec<Dependent>, Failed> {
+    if objects.is_empty() {
+        return Ok(Vec::new());
+    }
+    let class = |name: &str| format!("'pg_catalog.{name}'::pg_catalog.regclass::pg_catalog.oid");
+    let sql = format!(
+        "WITH f(s, n) AS (VALUES {list}), o AS ({SAME_NAMED}), \
+         d AS (SELECT d.refclassid, d.refobjid, \
+             CASE d.classid \
+               WHEN {rewrite} THEN (SELECT r.ev_class FROM pg_catalog.pg_rewrite r WHERE r.oid = d.objid) \
+               WHEN {attrdef} THEN (SELECT a.adrelid FROM pg_catalog.pg_attrdef a WHERE a.oid = d.objid) \
+               WHEN {constraint} THEN (SELECT CASE WHEN c.conrelid <> 0 THEN c.conrelid ELSE c.contypid END FROM pg_catalog.pg_constraint c WHERE c.oid = d.objid) \
+               WHEN {trigger} THEN (SELECT t.tgrelid FROM pg_catalog.pg_trigger t WHERE t.oid = d.objid) \
+               WHEN {policy} THEN (SELECT p.polrelid FROM pg_catalog.pg_policy p WHERE p.oid = d.objid) \
+               ELSE d.objid END AS owner, \
+             CASE \
+               WHEN d.classid IN ({rewrite}, {attrdef}, {trigger}, {policy}) THEN {pgclass} \
+               WHEN d.classid = {constraint} THEN (SELECT CASE WHEN c.conrelid <> 0 THEN {pgclass} ELSE {pgtype} END FROM pg_catalog.pg_constraint c WHERE c.oid = d.objid) \
+               ELSE d.classid END AS ownerclass \
+           FROM pg_catalog.pg_depend d JOIN o ON o.classid = d.refclassid AND o.objid = d.refobjid WHERE d.deptype = 'n') \
+         SELECT DISTINCT i.type, coalesce(i.schema, ''), coalesce(i.name, i.identity), r.identity \
+         FROM d, pg_catalog.pg_identify_object(d.ownerclass, d.owner, 0) i, pg_catalog.pg_identify_object(d.refclassid, d.refobjid, 0) r \
+         WHERE NOT EXISTS (SELECT 1 FROM o WHERE o.classid = d.ownerclass AND o.objid = d.owner) \
+         ORDER BY 2, 3, 1, 4 LIMIT 100",
+        list = values(objects)?,
+        rewrite = class("pg_rewrite"),
+        attrdef = class("pg_attrdef"),
+        constraint = class("pg_constraint"),
+        trigger = class("pg_trigger"),
+        policy = class("pg_policy"),
+        pgclass = class("pg_class"),
+        pgtype = class("pg_type"),
+    );
+    let found: Vec<Dependent> = rows(conn, &sql)
+        .await?
+        .into_iter()
+        .filter_map(|row| {
+            let mut c = row.into_iter();
+            let (kind, schema, name, depends_on) = (c.next()?, c.next()?, c.next()?, c.next()?);
+            Some(Dependent { kind, schema: (!schema.is_empty()).then_some(schema), name, depends_on })
+        })
+        .collect();
+    Ok(found)
+}

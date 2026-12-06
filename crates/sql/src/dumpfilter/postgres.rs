@@ -145,10 +145,119 @@ pub fn line(l: &Line) -> Verdict {
 
 /// What a statement gets.
 pub fn statement(st: &Statement, t: &Target<'_>) -> Verdict {
+    checked_statement(st, t).0
+}
+
+/// [`statement`]'s verdict, with every object name the statement holds as its subject or as an
+/// object it ties that to, each as `(schema, name)` folded as the server folds names (a column's
+/// as its table's).
+fn checked_statement(st: &Statement, t: &Target<'_>) -> (Verdict, Vec<(String, String)>) {
+    let Ok(text) = std::str::from_utf8(&st.text) else {
+        return (refuse("the statement is not UTF-8"), Vec::new());
+    };
+    let s = Toks::new(text);
+    let verdict = verdict_of(st, &s, t);
+    (verdict, s.seen.into_inner())
+}
+
+/// Why a replace of the open database refuses or rewrites a statement of a whole dump, else
+/// [`statement`]'s verdict. `objects` are what the file makes, as `(schema, name)` folded as the
+/// server folds names: a statement naming anything else (as its subject or as an object it ties
+/// that to) is refused, and so is a sequence value set outside them and a large object. A schema
+/// is never dropped, since it may hold objects the file does not make: its `DROP SCHEMA` is left
+/// out, and its `CREATE SCHEMA` made `IF NOT EXISTS` when the schema is there.
+pub fn replace_statement(st: &Statement, t: &Target<'_>, objects: &[(String, String)]) -> Verdict {
     let Ok(text) = std::str::from_utf8(&st.text) else {
         return refuse("the statement is not UTF-8");
     };
     let s = Toks::new(text);
+    if s.words_are(0, &["DROP", "SCHEMA"]) {
+        return Verdict::Drop { why: SCHEMA_KEPT };
+    }
+    if large_object(st) {
+        return refuse("a large object, which a replace of the database does not change");
+    }
+    if s.is(0, "SELECT") && s.is(3, "setval") {
+        let Some(q) = s.value(5).as_deref().and_then(sequence_name) else {
+            return refuse("a sequence named other than in two parts, as a dump names one");
+        };
+        if !objects.contains(&q) {
+            return Verdict::Refuse {
+                why: format!("the sequence {}.{}, which the file does not make: a replace changes only what the file makes", q.0, q.1),
+            };
+        }
+    }
+    // An existing schema is kept, so its CREATE becomes IF NOT EXISTS.
+    let kept = Target { file_has_drops: false, ..*t };
+    let (verdict, seen) = checked_statement(st, &kept);
+    if matches!(verdict, Verdict::Pass | Verdict::Rewrite { .. })
+        && let Some((schema, name)) = seen.into_iter().find(|n| !objects.contains(n))
+    {
+        return Verdict::Refuse { why: format!("{schema}.{name}, which the file does not make: a replace changes only what the file makes") };
+    }
+    // What the file drops may be gone from the database already: the file makes it again.
+    if verdict == Verdict::Pass
+        && s.is(0, "DROP")
+        && let Some(after) = object_kind(&s, 1)
+        && !s.words_are(after, &["IF", "EXISTS"])
+        && let Some(tok) = s.t.get(after)
+    {
+        let mut text = s.src.get(..tok.range.start).unwrap_or("").as_bytes().to_vec();
+        text.extend_from_slice(b"IF EXISTS ");
+        text.extend_from_slice(s.src.get(tok.range.start..).unwrap_or("").as_bytes());
+        return Verdict::Rewrite { text, why: DROP_IF_EXISTS };
+    }
+    verdict
+}
+
+/// Why a replace of the open database drops an object only if it exists.
+pub const DROP_IF_EXISTS: &str = "an object the file drops may be gone from the database already";
+
+/// Why a replace of the open database leaves out a file's `DROP SCHEMA`.
+pub const SCHEMA_KEPT: &str = "a replace keeps every schema, which may hold objects the file does not make";
+
+/// The object a `CREATE` statement makes in a schema, as `(schema, name)` folded as the server
+/// folds names; an index in its table's schema. `None` for any other statement, and for a
+/// `CREATE` of what lives in no schema or goes with its table (a schema itself, an extension, a
+/// trigger, a rule, a policy).
+pub fn made(st: &Statement) -> Option<(String, String)> {
+    let text = std::str::from_utf8(&st.text).ok()?;
+    let s = Toks::new(text);
+    if !s.is(0, "CREATE") {
+        return None;
+    }
+    let mut i = 1;
+    loop {
+        match s.word(i).as_deref() {
+            Some("OR") if s.is(i + 1, "REPLACE") => i += 2,
+            Some("UNIQUE" | "UNLOGGED" | "DEFAULT" | "TRUSTED" | "PROCEDURAL" | "CONSTRAINT") => i += 1,
+            _ => break,
+        }
+    }
+    let after = object_kind(&s, i)?;
+    let mut name = after;
+    if s.words_are(name, &["IF", "NOT", "EXISTS"]) {
+        name += 3;
+    }
+    if s.is(i, "INDEX") {
+        if s.is(name, "CONCURRENTLY") {
+            name += 1;
+        }
+        let index = s.name(name)?;
+        let on = (name..s.t.len()).find(|&k| s.depth(k) == 0 && s.is(k, "ON"))?;
+        let table = if s.is(on + 1, "ONLY") { on + 2 } else { on + 1 };
+        let schema = s.name(table).filter(|_| s.text(table + 1) == Some("."))?;
+        return Some((schema, index));
+    }
+    if SCHEMALESS.iter().any(|k| s.words_are(i, k)) || ["SCHEMA", "TRIGGER", "RULE", "POLICY"].iter().any(|w| s.is(i, w)) {
+        return None;
+    }
+    let schema = s.name(name).filter(|_| s.text(name + 1) == Some("."))?;
+    Some((schema, s.name(name + 2)?))
+}
+
+/// [`statement`]'s verdict on the statement `s` reads.
+fn verdict_of(st: &Statement, s: &Toks<'_>, t: &Target<'_>) -> Verdict {
     if s.t.is_empty() {
         return Verdict::Drop { why: "an empty statement" };
     }
@@ -158,42 +267,42 @@ pub fn statement(st: &Statement, t: &Target<'_>) -> Verdict {
         return refuse("UESCAPE after a quoted name or a string, which a dump never writes");
     }
     if let Some(r) = &t.rows {
-        return rows_statement(st, &s, t, r);
+        return rows_statement(st, s, t, r);
     }
     match s.word(0).as_deref() {
-        Some("SET") => set(&s, t),
+        Some("SET") => set(s, t),
         Some("RESET") if s.words_are(1, &["SESSION", "AUTHORIZATION"]) && s.t.len() == 3 => owners(t),
-        Some("SELECT") => select(&s, t),
-        Some("CREATE" | "ALTER") if !literal_bound(&s) => {
+        Some("SELECT") => select(s, t),
+        Some("CREATE" | "ALTER") if !literal_bound(s) => {
             refuse("a partition bound other than literals, which the server evaluates as the statement runs")
         }
-        Some("CREATE") => create(&s, t),
-        Some("ALTER") => alter(&s, t),
-        Some("DROP") => match object_kind(&s, 1) {
+        Some("CREATE") => create(s, t),
+        Some("ALTER") => alter(s, t),
+        Some("DROP") => match object_kind(s, 1) {
             Some(after) => {
                 let name = if s.words_are(after, &["IF", "EXISTS"]) { after + 2 } else { after };
                 let name = if s.is(name, "CONCURRENTLY") { name + 1 } else { name };
-                each_refused(&s, 1, name, false).unwrap_or(Verdict::Pass)
+                each_refused(s, 1, name, false).unwrap_or(Verdict::Pass)
             }
-            None => not_listed(&s),
+            None => not_listed(s),
         },
-        Some("COMMENT") if s.is(1, "ON") => commented(&s, 2),
+        Some("COMMENT") if s.is(1, "ON") => commented(s, 2),
         Some("SECURITY") if s.is(1, "LABEL") => {
             let on = if s.is(2, "FOR") { 4 } else { 2 };
-            if s.is(on, "ON") { commented(&s, on + 1) } else { not_listed(&s) }
+            if s.is(on, "ON") { commented(s, on + 1) } else { not_listed(s) }
         }
-        Some("GRANT" | "REVOKE") => grant(&s, t),
-        Some("COPY") => checked(&s, 0, 1, false, copy(st, &s)),
-        Some("INSERT") => checked(&s, 0, 2, false, insert(&s, false)),
+        Some("GRANT" | "REVOKE") => grant(s, t),
+        Some("COPY") => checked(s, 0, 1, false, copy(st, s)),
+        Some("INSERT") => checked(s, 0, 2, false, insert(s, false)),
         Some("REFRESH") if s.words_are(1, &["MATERIALIZED", "VIEW"]) => {
             let name = if s.is(3, "CONCURRENTLY") { 4 } else { 3 };
-            checked(&s, 1, name, false, Verdict::Pass)
+            checked(s, 1, name, false, Verdict::Pass)
         }
         Some("BEGIN" | "COMMIT") if s.t.len() == 1 => Verdict::Drop { why: FRAMING },
         Some("BEGIN" | "COMMIT" | "END" | "ROLLBACK" | "ABORT" | "START" | "SAVEPOINT" | "RELEASE" | "PREPARE") => {
             refuse("transaction control other than a bare BEGIN or COMMIT")
         }
-        _ => not_listed(&s),
+        _ => not_listed(s),
     }
 }
 
@@ -857,7 +966,13 @@ fn qualified_parts(s: &Toks<'_>, i: usize, least: usize, most: usize) -> Option<
     if parts < least {
         return Some(refuse("a column named without its table's schema; a dump names it schema.table.column"));
     }
-    system_schema(&schema).then(|| Verdict::Refuse { why: format!("an object in {schema}, a schema of the server's own") })
+    if system_schema(&schema) {
+        return Some(Verdict::Refuse { why: format!("an object in {schema}, a schema of the server's own") });
+    }
+    // An operator's name is a symbol, kept as written.
+    let object = s.name(i + 2).or_else(|| s.text(i + 2).map(str::to_owned)).unwrap_or_default();
+    s.seen.borrow_mut().push((schema, object));
+    None
 }
 
 /// How many dotted parts the name at `i` has.
@@ -1096,6 +1211,8 @@ struct Toks<'a> {
     t: Vec<Token>,
     /// The parenthesis depth before each token.
     depths: Vec<u32>,
+    /// Every name [`qualified_parts`] accepted, as `(schema, object)`.
+    seen: std::cell::RefCell<Vec<(String, String)>>,
 }
 
 impl<'a> Toks<'a> {
@@ -1114,7 +1231,7 @@ impl<'a> Toks<'a> {
                 depth = depth.saturating_add(1);
             }
         }
-        Toks { src, t, depths }
+        Toks { src, t, depths, seen: std::cell::RefCell::new(Vec::new()) }
     }
 
     fn text(&self, i: usize) -> Option<&'a str> {

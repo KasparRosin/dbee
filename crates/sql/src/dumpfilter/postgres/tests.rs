@@ -906,3 +906,68 @@ fn rows_refuse_everything_else() {
     // A dump's own rules are unchanged: a CAST value is still refused there.
     refused("INSERT INTO shop.t (a) VALUES (CAST('1' AS integer));");
 }
+
+/// What a `CREATE` makes, as a replace lists it: schema and name folded as the server folds them,
+/// an index in its table's schema; nothing for what lives in no schema or goes with its table.
+#[test]
+fn the_object_a_create_makes() {
+    let o = |schema: &str, name: &str| Some((schema.to_owned(), name.to_owned()));
+    assert_eq!(made(&st("CREATE TABLE Sc.\"Odd T\" (a int);")), o("sc", "Odd T"));
+    assert_eq!(made(&st("CREATE OR REPLACE VIEW sc.v AS SELECT 1;")), o("sc", "v"));
+    assert_eq!(made(&st("CREATE FUNCTION sc.f(x integer) RETURNS integer LANGUAGE sql AS 'SELECT x';")), o("sc", "f"));
+    assert_eq!(made(&st("CREATE UNIQUE INDEX p_name ON ONLY sc.p USING btree (name);")), o("sc", "p_name"));
+    assert_eq!(made(&st("CREATE SEQUENCE sc.s START WITH 1;")), o("sc", "s"));
+    assert_eq!(made(&st("CREATE MATERIALIZED VIEW sc.m AS SELECT 1 WITH NO DATA;")), o("sc", "m"));
+    for none in [
+        "CREATE SCHEMA sc;",
+        "CREATE EXTENSION IF NOT EXISTS hstore WITH SCHEMA public;",
+        "CREATE TRIGGER t BEFORE INSERT ON sc.p FOR EACH ROW EXECUTE FUNCTION sc.f();",
+        "CREATE POLICY p ON sc.p USING (true);",
+        "INSERT INTO sc.p VALUES (1);",
+    ] {
+        assert_eq!(made(&st(none)), None, "{none}");
+    }
+}
+
+/// A replace of the open database runs only what touches the objects the file makes: a name
+/// outside them (as subject, column, referenced table, sequence) is refused; a schema is never
+/// dropped and is made only if it is not there; a drop is of what exists.
+#[test]
+fn a_replace_touches_only_what_the_file_makes() {
+    let objects = vec![("sc".to_owned(), "p".to_owned()), ("sc".to_owned(), "p_id_seq".to_owned()), ("sc".to_owned(), "p_name".to_owned())];
+    let schemas = vec!["sc".to_owned()];
+    let t = Target { keep_owners: false, file_has_drops: true, schemas: &schemas, settings: None, rows: None };
+    let v = |sql: &str| replace_statement(&st(sql), &t, &objects);
+    for pass in [
+        "CREATE TABLE sc.p (id integer, name text);",
+        "ALTER TABLE ONLY sc.p ADD CONSTRAINT p_pkey PRIMARY KEY (id);",
+        "ALTER SEQUENCE sc.p_id_seq OWNED BY sc.p.id;",
+        "COPY sc.p (id, name) FROM stdin;\n\\.\n",
+        "SELECT pg_catalog.setval('sc.p_id_seq', 2, true);",
+        "CREATE INDEX p_name ON sc.p USING btree (name);",
+        "DROP INDEX IF EXISTS sc.p_name;",
+        "COMMENT ON COLUMN sc.p.name IS 'x';",
+    ] {
+        assert_eq!(v(pass), Verdict::Pass, "{pass}");
+    }
+    for refused in [
+        "DROP TABLE keep.k;",
+        "DROP TABLE IF EXISTS sc.mine;",
+        "INSERT INTO keep.k VALUES (1);",
+        "COMMENT ON TABLE keep.k IS 'x';",
+        "COMMENT ON COLUMN keep.k.x IS 'x';",
+        "ALTER TABLE ONLY sc.p ADD CONSTRAINT f FOREIGN KEY (id) REFERENCES keep.k(x);",
+        "ALTER TABLE ONLY keep.k ADD CONSTRAINT f FOREIGN KEY (x) REFERENCES sc.p(id);",
+        "SELECT pg_catalog.setval('keep.s', 2, true);",
+        "SELECT pg_catalog.lo_create('16397');",
+        "CREATE TRIGGER t BEFORE INSERT ON keep.k FOR EACH ROW EXECUTE FUNCTION sc.f();",
+    ] {
+        assert!(matches!(v(refused), Verdict::Refuse { .. }), "{refused}: {:?}", v(refused));
+    }
+    assert_eq!(v("DROP SCHEMA sc;"), Verdict::Drop { why: SCHEMA_KEPT });
+    assert_eq!(v("DROP SCHEMA IF EXISTS sc;"), Verdict::Drop { why: SCHEMA_KEPT });
+    assert!(matches!(v("CREATE SCHEMA sc;"), Verdict::Rewrite { text, .. } if text.starts_with(b"CREATE SCHEMA IF NOT EXISTS sc")), "{:?}", v("CREATE SCHEMA sc;"));
+    assert_eq!(v("CREATE SCHEMA other;"), Verdict::Pass);
+    assert!(matches!(v("DROP TABLE sc.p;"), Verdict::Rewrite { text, .. } if text.starts_with(b"DROP TABLE IF EXISTS sc.p")), "{:?}", v("DROP TABLE sc.p;"));
+    assert_eq!(v("DROP TABLE IF EXISTS sc.p;"), Verdict::Pass);
+}

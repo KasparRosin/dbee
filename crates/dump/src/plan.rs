@@ -5,8 +5,8 @@ use std::io::{BufReader, ErrorKind, Read};
 use std::path::Path;
 
 use dbee_sql::Dialect;
-use dbee_sql::dumpfilter::postgres::{large_object, rows_sequence, rows_table};
-use dbee_sql::splitter::{Piece, Splitter};
+use dbee_sql::dumpfilter::postgres::{Facts, large_object, made, rows_sequence, rows_table};
+use dbee_sql::splitter::{Piece, Splitter, Statement};
 
 /// The most tables one file of rows may fill.
 pub const ROWS_TABLES_MAX: usize = 1000;
@@ -30,14 +30,60 @@ pub struct RowsFile {
 
 /// What the PostgreSQL file of rows at `path` fills. `compressed`: the file is gzip.
 pub fn rows_tables(path: &Path, compressed: bool) -> Result<RowsFile, String> {
-    let f = File::open(path).map_err(|e| e.to_string())?;
-    if compressed { tables_in(flate2::read::MultiGzDecoder::new(BufReader::new(f))) } else { tables_in(f) }
+    let mut out = RowsFile::default();
+    each_statement(path, compressed, |st| take(st, &mut out))?;
+    Ok(out)
 }
 
 /// [`rows_tables`] of what `r` reads.
-fn tables_in(mut r: impl Read) -> Result<RowsFile, String> {
-    let mut split = Splitter::new(Dialect::Postgres);
+#[cfg(test)]
+fn tables_in(r: impl Read) -> Result<RowsFile, String> {
     let mut out = RowsFile::default();
+    statements_in(r, &mut |st| take(st, &mut out))?;
+    Ok(out)
+}
+
+/// The most objects one whole dump may make for a replace of the open database.
+pub const WHOLE_OBJECTS_MAX: usize = 100_000;
+
+/// What a whole PostgreSQL dump makes, for a replace of the open database.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WholeFile {
+    /// The objects its `CREATE` statements make in a schema, `(schema, name)` folded as the server
+    /// folds names (an index in its table's schema), each once, in file order; at most
+    /// [`WHOLE_OBJECTS_MAX`] + 1.
+    pub objects: Vec<(String, String)>,
+    /// It drops what it makes before making it (`--clean`).
+    pub has_drops: bool,
+}
+
+/// What the whole PostgreSQL dump at `path` makes. `compressed`: the file is gzip.
+pub fn whole_objects(path: &Path, compressed: bool) -> Result<WholeFile, String> {
+    let mut out = WholeFile::default();
+    let mut facts = Facts::default();
+    let mut seen = std::collections::HashSet::new();
+    each_statement(path, compressed, |st| {
+        facts.see(st);
+        if let Some(o) = made(st)
+            && out.objects.len() <= WHOLE_OBJECTS_MAX
+            && seen.insert(o.clone())
+        {
+            out.objects.push(o);
+        }
+    })?;
+    out.has_drops = facts.has_drops;
+    Ok(out)
+}
+
+/// Calls `f` with each statement of the PostgreSQL file at `path`, in order.
+fn each_statement(path: &Path, compressed: bool, mut f: impl FnMut(&Statement)) -> Result<(), String> {
+    let file = File::open(path).map_err(|e| e.to_string())?;
+    if compressed { statements_in(flate2::read::MultiGzDecoder::new(BufReader::new(file)), &mut f) } else { statements_in(file, &mut f) }
+}
+
+/// Calls `f` with each statement of what `r` reads, in order.
+fn statements_in(mut r: impl Read, f: &mut dyn FnMut(&Statement)) -> Result<(), String> {
+    let mut split = Splitter::new(Dialect::Postgres);
     let mut buf = vec![0u8; crate::exec::CHUNK];
     loop {
         let n = match r.read(&mut buf) {
@@ -47,32 +93,37 @@ fn tables_in(mut r: impl Read) -> Result<RowsFile, String> {
             Err(e) => return Err(e.to_string()),
         };
         split.push(buf.get(..n).unwrap_or(&[])).map_err(|e| e.to_string())?;
-        take(&mut split, &mut out)?;
+        ready(&mut split, f)?;
     }
     split.finish();
-    take(&mut split, &mut out)?;
-    Ok(out)
+    ready(&mut split, f)
 }
 
-/// What the statements `split` has ready fill, added to `out`.
-fn take(split: &mut Splitter, out: &mut RowsFile) -> Result<(), String> {
+/// Calls `f` with each statement `split` has ready.
+fn ready(split: &mut Splitter, f: &mut dyn FnMut(&Statement)) -> Result<(), String> {
     while let Some(piece) = split.next_piece().map_err(|e| e.to_string())? {
-        let Piece::Statement(st) = piece else { continue };
-        out.large_objects |= large_object(&st);
-        if let Some(q) = rows_sequence(&st)
-            && out.sequences.len() <= ROWS_TABLES_MAX
-            && !out.sequences.contains(&q)
-        {
-            out.sequences.push(q);
-        }
-        if let Some(t) = rows_table(&st)
-            && out.tables.len() <= ROWS_TABLES_MAX
-            && !out.tables.contains(&t)
-        {
-            out.tables.push(t);
+        if let Piece::Statement(st) = piece {
+            f(&st);
         }
     }
     Ok(())
+}
+
+/// What statement `st` of a file of rows fills, added to `out`.
+fn take(st: &Statement, out: &mut RowsFile) {
+    out.large_objects |= large_object(st);
+    if let Some(q) = rows_sequence(st)
+        && out.sequences.len() <= ROWS_TABLES_MAX
+        && !out.sequences.contains(&q)
+    {
+        out.sequences.push(q);
+    }
+    if let Some(t) = rows_table(st)
+        && out.tables.len() <= ROWS_TABLES_MAX
+        && !out.tables.contains(&t)
+    {
+        out.tables.push(t);
+    }
 }
 
 #[cfg(test)]
