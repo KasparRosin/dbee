@@ -279,8 +279,11 @@ impl App {
         [r[0], r[1], r[2], r[3]]
     }
 
+    /// `ui.click` on `id`; a click on a widget drawn on when it was asked for must land (the
+    /// window says whether the widget was still there and on when the press came).
     pub fn click(&mut self, id: &str) {
-        self.ok("ui.click", json!({ "id": id }));
+        let r = self.ok("ui.click", json!({ "id": id }));
+        assert!(r["on"] != true || r["landed"] == true, "the click on `{id}` did not land: the widget was gone or off when the press came ({r})");
     }
 
     /// The widgets of `ids` that were drawn lie inside the window, and no two overlap (by more

@@ -129,6 +129,8 @@ pub(crate) struct DatabaseForm {
     folder: PathBuf,
     /// The engine's name for the file (`shop-2026-12-05-1432.dump`), without its extension.
     suggested: String,
+    /// DATABASE picked this database: the engine is to be asked for its tables and file name.
+    pub(crate) to_ask: Option<String>,
     /// The `database.findTools` job the dialog started.
     pub(crate) looking: Option<JobId>,
     /// The dialog has started its search for the tool.
@@ -199,6 +201,7 @@ impl DatabaseForm {
             file: FileField::default().within(allowed),
             folder: data["folder"].as_str().map(PathBuf::from).or_else(default_folder).unwrap_or_default(),
             suggested: String::new(),
+            to_ask: None,
             looking: None,
             searched: false,
             told: None,
@@ -218,13 +221,35 @@ impl DatabaseForm {
         matches!(self.kind, Some(DbKind::MySql | DbKind::MariaDb)) && (self.database.is_empty() || !self.databases.is_empty())
     }
 
-    /// DATABASE chose `database`: the params name it, and FILE's name follows unless one was
-    /// typed (its time stamp kept).
+    /// DATABASE chose `database`: the params name it, and the engine is asked for its tables and
+    /// its file name ([`DatabaseForm::answered`]); until then the list of tables is empty.
     fn choose_database(&mut self, database: &str) {
-        let stamp = stamp_of(&self.suggested).unwrap_or_default();
+        if self.database != database {
+            self.tables.clear();
+            self.ticked.clear();
+        }
         self.database = database.to_owned();
-        self.suggested = format!("{}{stamp}", file_part(database));
-        self.name_file();
+        self.to_ask = Some(database.to_owned());
+    }
+
+    /// The engine's dialog data for the database DATABASE chose: its tables, and FILE's name
+    /// unless one was typed. `false` when `data` is of another database or connection (a pick
+    /// made since), and the form is left as it is.
+    pub(crate) fn answered(&mut self, data: &Json) -> bool {
+        let of = data["database"].as_str().filter(|d| !d.is_empty());
+        if !self.chooses_database() || of != Some(self.database.as_str()) || data["connection"] != self.connection {
+            return false;
+        }
+        self.tables = data["tables"]
+            .as_array()
+            .map(|t| t.iter().filter_map(|t| Some((t["schema"].as_str()?.to_owned(), t["table"].as_str()?.to_owned()))).collect())
+            .unwrap_or_default();
+        self.ticked = vec![false; self.tables.len()];
+        if let Some(named) = data["suggested"].as_str().filter(|n| !n.is_empty() && !n.contains(['/', '\\'])) {
+            self.suggested = named.strip_suffix(".dump").or_else(|| named.strip_suffix(".sql")).unwrap_or(named).to_owned();
+            self.name_file();
+        }
+        true
     }
 
     fn postgres(&self) -> bool {
@@ -334,14 +359,6 @@ impl DatabaseForm {
             filters: vec![(words.to_owned(), ext)],
         }
     }
-}
-
-/// The time stamp a suggested name ends in (`-2026-12-05-1432`), if it ends in one.
-fn stamp_of(name: &str) -> Option<String> {
-    let at = name.len().checked_sub(16)?;
-    let stamp = name.get(at..)?;
-    let digits = stamp.chars().enumerate().all(|(i, c)| if [0, 5, 8, 11].contains(&i) { c == '-' } else { c.is_ascii_digit() });
-    digits.then(|| stamp.to_owned())
 }
 
 /// `name` fit for a file name: a path separator becomes `_`.
@@ -1049,9 +1066,20 @@ mod tests {
         let mut form = DatabaseForm::new(&d, Some(DbKind::MariaDb), ("mariadbnew", "MariaDB 11.8"), "mariadbnew", None);
         form.folder = home.home.clone();
         form.choose_database("shop");
+        assert_eq!(form.to_ask.as_deref(), Some("shop"), "the engine is asked for shop's tables and name");
+        // The engine's answer for another database (a pick made since) changes nothing; shop's
+        // brings its tables and FILE's name.
+        let answer = |db: &str| {
+            json!({ "connection": 1, "database": db, "databases": ["scratch", "shop"], "suggested": format!("{db}-2026-12-06-0157.sql"),
+                    "tables": [{ "schema": db, "table": "orders" }, { "schema": db, "table": "customers" }] })
+        };
+        assert!(!form.answered(&answer("scratch")));
+        assert!(form.tables.is_empty());
+        assert!(form.answered(&answer("shop")));
+        assert_eq!(form.tables.len(), 2);
         assert_eq!(
             form.params().map(|p| (p["database"].clone(), p["path"].clone())),
-            Ok((json!("shop"), json!(home.home.join("shop-2026-12-06-0156.sql"))))
+            Ok((json!("shop"), json!(home.home.join("shop-2026-12-06-0157.sql"))))
         );
         let named = DatabaseForm::new(&data(), Some(DbKind::MySql), ("mysql80", ""), "", None);
         assert!(!named.chooses_database(), "a database named: no DATABASE");

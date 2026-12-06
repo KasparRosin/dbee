@@ -603,8 +603,6 @@ fn functions_in_c_refused() {
     passes("CREATE FUNCTION public.f() RETURNS integer LANGUAGE plpgsql AS $$ BEGIN RETURN 1; END $$;");
 }
 
-/// A name of three parts (`<database>.<schema>.<object>`, which the server takes for the current
-/// database) is refused: a dump never writes one. Merge gate #10's statements.
 /// pg_dump never writes `UESCAPE`: after a quoted name it changes what the name reads, so every
 /// statement with one after a quoted name or a string is refused.
 #[test]
@@ -642,6 +640,12 @@ fn uescape_refused() {
 /// statements of the body are its definition, run only when it is called.
 #[test]
 fn sql_standard_bodies_pass_as_definitions() {
+    for sql in [
+        "CREATE FUNCTION public.f(x integer) RETURNS integer\n    LANGUAGE sql\n    BEGIN ATOMIC\n SELECT CASE WHEN (x > 0) THEN (x + 1) ELSE 0 END AS \"case\";\nEND;",
+        "CREATE PROCEDURE public.p(IN x integer)\n    LANGUAGE sql\n    BEGIN ATOMIC\n INSERT INTO public.t (a, note)\n   VALUES (x, 'END;');\n INSERT INTO public.t (a)\n   VALUES (CASE x WHEN 1 THEN 10 ELSE 20 END);\nEND;",
+    ] {
+        assert_eq!(pieces(sql).len(), 1, "{sql}: split into {:?}", pieces(sql));
+    }
     passes(
         "CREATE FUNCTION public.f(x integer) RETURNS integer\n    LANGUAGE sql\n    BEGIN ATOMIC\n SELECT CASE WHEN (x > 0) THEN (x + 1) ELSE 0 END AS \"case\";\nEND;",
     );
@@ -652,6 +656,8 @@ fn sql_standard_bodies_pass_as_definitions() {
     refused("CREATE FUNCTION pg_catalog.f() RETURNS integer LANGUAGE sql BEGIN ATOMIC SELECT 1; END;");
 }
 
+/// A name of three parts (`<database>.<schema>.<object>`, which the server takes for the current
+/// database) is refused: a dump never writes one.
 #[test]
 fn three_part_names_refused() {
     let authid = "dbee.pg_catalog.pg_authid (oid, rolname, rolsuper, rolinherit, rolcreaterole, rolcreatedb, rolcanlogin, rolreplication, rolbypassrls, rolconnlimit, rolpassword, rolvaliduntil)";
@@ -690,7 +696,7 @@ fn three_part_names_refused() {
 }
 
 /// Every object of a statement that names several is checked, as is a table a new table
-/// inherits from or is a partition of. Merge gate #10's statements.
+/// inherits from or is a partition of.
 #[test]
 fn every_object_named_is_checked() {
     for sql in [
@@ -716,7 +722,7 @@ fn every_object_named_is_checked() {
 }
 
 /// A language is a plain word or a plain quoted string, as pg_dump writes it; C and internal are
-/// refused however they are spelled. Merge gate #10's statements.
+/// refused however they are spelled.
 #[test]
 fn a_language_spelled_otherwise_refused() {
     for sql in [
@@ -736,4 +742,73 @@ fn a_language_spelled_otherwise_refused() {
     }
     passes("CREATE FUNCTION public.f() RETURNS integer LANGUAGE 'plpgsql' AS $$ BEGIN RETURN 1; END $$;");
     passes("CREATE FUNCTION public.f() RETURNS integer LANGUAGE sql AS 'SELECT 1';");
+}
+
+/// Every object a statement ties its subject to goes through the same check as the subject:
+/// the table a table inherits from or becomes a partition of, a partition index, the column that
+/// owns a sequence, a referenced table, a constraint trigger's other table, the table statistics
+/// are on, a table copied with `LIKE` or a type a table is `OF`, the table a rule's action writes
+/// to, the schemas of default privileges, and a commented column's table.
+#[test]
+fn every_object_a_statement_ties_to_is_checked() {
+    for sql in [
+        "ALTER TABLE public.gate_t INHERIT pg_catalog.pg_authid;",
+        "ALTER TABLE public.gate_t INHERIT gate_p;",
+        "ALTER TABLE public.gate_p ATTACH PARTITION pg_catalog.pg_authid FOR VALUES IN (1);",
+        "ALTER TABLE public.gate_p ATTACH PARTITION dbee.pg_catalog.pg_authid FOR VALUES IN (1);",
+        "ALTER TABLE ONLY public.gate_p ATTACH PARTITION gate_x FOR VALUES IN (1);",
+        "ALTER INDEX public.gate_i ATTACH PARTITION pg_catalog.pg_authid_oid_index;",
+        "ALTER SEQUENCE public.gate_s OWNED BY pg_catalog.pg_authid.oid;",
+        "ALTER SEQUENCE public.gate_s OWNED BY dbee.pg_catalog.pg_authid.oid;",
+        "ALTER SEQUENCE public.gate_s OWNED BY gate_t.a;",
+        "ALTER TABLE ONLY public.gate_t ADD CONSTRAINT gate_fk FOREIGN KEY (a) REFERENCES pg_catalog.pg_authid(oid);",
+        "ALTER TABLE ONLY public.gate_t ADD CONSTRAINT gate_fk FOREIGN KEY (a) REFERENCES dbee.pg_catalog.pg_authid(oid);",
+        "CREATE TABLE public.gate_r (o oid REFERENCES pg_catalog.pg_authid(oid));",
+        "CREATE TABLE public.gate_r (o oid, FOREIGN KEY (o) REFERENCES pg_catalog.pg_authid (oid));",
+        "CREATE CONSTRAINT TRIGGER gate_tr AFTER INSERT ON public.gate_t FROM pg_catalog.pg_authid FOR EACH ROW EXECUTE FUNCTION public.gate_tf();",
+        "CREATE STATISTICS public.gate_st ON relname, relkind FROM pg_catalog.pg_class;",
+        "CREATE STATISTICS public.gate_st (ndistinct) ON a, b FROM dbee.pg_catalog.pg_class;",
+        "CREATE TABLE public.gate_c (LIKE pg_catalog.pg_authid INCLUDING ALL);",
+        "CREATE TABLE public.gate_c (a int, LIKE pg_catalog.pg_authid);",
+        "CREATE TABLE public.gate_c OF pg_catalog.gate_none;",
+        "CREATE RULE gate_r AS ON INSERT TO public.gate_t DO INSTEAD INSERT INTO pg_catalog.pg_authid (oid, rolname) VALUES ('987654', 'gate_evil');",
+        "CREATE RULE gate_r AS ON INSERT TO public.gate_t DO ALSO UPDATE pg_catalog.pg_class SET relname = 'x';",
+        "CREATE RULE gate_r AS ON INSERT TO public.gate_t DO ALSO DELETE FROM ONLY pg_catalog.pg_authid;",
+        "CREATE RULE gate_r AS ON INSERT TO public.gate_t DO ALSO (INSERT INTO public.u VALUES (1); DELETE FROM pg_catalog.pg_authid);",
+        "COMMENT ON COLUMN gate_t.a IS 'x';",
+        "ALTER DEFAULT PRIVILEGES IN SCHEMA pg_catalog GRANT SELECT ON TABLES TO PUBLIC;",
+        "ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA public, information_schema GRANT SELECT ON TABLES TO PUBLIC;",
+    ] {
+        refused(sql);
+    }
+    for sql in [
+        "ALTER TABLE ONLY public.c INHERIT public.p;",
+        "ALTER TABLE ONLY public.gate_p ATTACH PARTITION public.gate_x FOR VALUES IN (1);",
+        "ALTER INDEX public.i ATTACH PARTITION public.i_1;",
+        "ALTER SEQUENCE public.s OWNED BY public.\"gate_t\".a;",
+        "ALTER TABLE ONLY public.t ADD CONSTRAINT fk FOREIGN KEY (a) REFERENCES public.p(id) ON DELETE CASCADE;",
+        "CREATE CONSTRAINT TRIGGER tr AFTER INSERT ON public.t FROM public.o DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION public.f();",
+        "CREATE STATISTICS public.st ON a, b FROM public.t;",
+        "CREATE TABLE public.t OF public.typ;",
+        "CREATE TABLE public.t (a text, b text, CONSTRAINT c CHECK ((a ~~ b)), CHECK (a LIKE b));",
+        "CREATE RULE r AS ON INSERT TO public.t DO INSTEAD INSERT INTO public.u (a) VALUES (new.a);",
+        "CREATE RULE r AS ON UPDATE TO public.t DO INSTEAD NOTHING;",
+        "CREATE RULE \"_RETURN\" AS ON SELECT TO public.v DO INSTEAD SELECT t.a FROM public.t FOR UPDATE OF t;",
+        "COMMENT ON COLUMN public.t.a IS 'x';",
+        "ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA public GRANT SELECT ON TABLES TO PUBLIC;",
+        "DROP OPERATOR public.=== (integer, integer);",
+    ] {
+        passes(sql);
+    }
+}
+
+/// A list whose item is not a plain name (an operator, a large object's number) stops being read
+/// there: such a list is refused, since a dump names one object in each `DROP` and `GRANT`.
+#[test]
+fn a_list_item_that_is_not_a_name_ends_the_check_by_refusing() {
+    refused("DROP OPERATOR public.=== (integer, integer), pg_catalog.+ (integer, integer);");
+    refused("DROP OPERATOR public.===, pg_catalog.+;");
+    let grant = "GRANT SELECT ON LARGE OBJECT 1, 2 TO PUBLIC;";
+    assert!(matches!(verdict(grant, &keep()), Verdict::Refuse { .. }), "{grant}: {:?}", verdict(grant, &keep()));
+    passes("GRANT SELECT ON LARGE OBJECT 1 TO PUBLIC;");
 }

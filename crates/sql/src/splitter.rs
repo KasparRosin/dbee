@@ -746,9 +746,10 @@ mod tests {
         assert_eq!(pieces.len(), 2, "{pieces:?}");
         assert_eq!(statement(&pieces[0]).text, &input[..input.iter().position(|&b| b == b'\n').unwrap() - 1]);
         assert_eq!(statement(&pieces[1]).text, b"SELECT `n\xe9;`");
-        for d in [Dialect::Postgres, Dialect::Sqlite] {
-            assert_eq!(split(d, input), Err(SplitError::Encoding { line: 1 }), "{d:?}");
-        }
+        assert_eq!(split(Dialect::Sqlite, input), Err(SplitError::Encoding { line: 1 }));
+        // PostgreSQL reads `'\xc3''\\'` as one string, and the `;` after it is inside a bracket, so
+        // the statement runs on into a string the text never closes.
+        assert_eq!(split(Dialect::Postgres, input), Err(SplitError::Cut { line: 1, what: Cut::Statement }));
     }
 
     #[test]

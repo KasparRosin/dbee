@@ -915,6 +915,27 @@ fn save_puts_the_card_in_the_list() {
     assert_eq!(ui.value("conn-port"), "5432");
 }
 
+/// A click by id follows its widget: the window shrinks between the click asked for and the
+/// press, the form's bar moves up with it, and TEST is still the button pressed (a port that is
+/// no number says so at once).
+#[test]
+fn a_click_follows_its_widget_when_it_moves() {
+    let mut ui = ui();
+    ui.replace("conn-port", "54x");
+    assert!(ui.tag("conn-error").is_none());
+    let before = ui.centre("conn-test");
+    let rx = ui.send("ui.click", json!({ "id": "conn-test" }));
+    let size = ui.harness.ctx.content_rect().size();
+    ui.harness.set_size(egui::vec2(size.x, size.y - 160.0));
+    let r = ui.reply(&rx, "ui.click");
+    assert_eq!(r["ok"], true, "{r}");
+    assert!(r["result"]["y"].as_f64().unwrap() < f64::from(before.y) - 100.0, "the press went where TEST is now: {r}");
+    assert_eq!(r["result"]["landed"], true, "{r}");
+    ui.frame();
+    let error = ui.tag("conn-error").unwrap_or_else(|| panic!("TEST was pressed: {r}"));
+    assert!(error["value"].as_str().unwrap().contains("port"), "{error}");
+}
+
 #[test]
 fn inline_error_on_refused_port() {
     let mut ui = ui();

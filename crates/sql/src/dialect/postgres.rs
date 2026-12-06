@@ -48,7 +48,7 @@ pub(crate) const RULES: Rules = Rules {
         cr_ends_line_comment: true,
         nested_block_comments: true,
         executable_comments: false,
-        separator: Separator::Semicolon,
+        separator: Separator::SemicolonOutsideBrackets,
         bodies: Bodies::Atomic,
         lookahead: 4,
     },
@@ -77,24 +77,30 @@ pub(super) fn routine_header(sql: &str, toks: &[Token], k: usize) -> bool {
     }
 }
 
-/// Counts the blocks of an SQL-standard body as `psql` does, so that dbee and the server's own
-/// client end the statement at the same `;`: outside brackets, `BEGIN` opens a block, `CASE` one
-/// inside a block, and `END` closes one.
+/// Counts the blocks of an SQL-standard body, so that dbee ends the statement where the server's
+/// grammar does: outside brackets, `BEGIN ATOMIC` opens a block, `CASE` one inside a block, and
+/// `END` closes one. A `BEGIN` without `ATOMIC` after it opens nothing: it is a name (a routine
+/// called `begin`, which pg_dump writes unquoted), and PostgreSQL has no other block there. `psql`
+/// counts every `BEGIN` and so joins such a routine to the statements after it.
 #[derive(Default)]
 pub(crate) struct Atomic {
     pub(super) depth: usize,
     brackets: usize,
+    /// The last significant token was a `BEGIN` outside brackets.
+    begin: bool,
 }
 
 impl Atomic {
     pub(super) fn step(&mut self, sql: &str, toks: &[Token], k: usize) {
         let Some(t) = toks.get(k) else { return };
+        let begin = std::mem::take(&mut self.begin);
         match sql.get(t.range.clone()) {
             Some("(") => self.brackets = self.brackets.saturating_add(1),
             Some(")") => self.brackets = self.brackets.saturating_sub(1),
             _ if self.brackets > 0 => {}
             _ => match word(sql, t) {
-                Some(w) if w.eq_ignore_ascii_case("begin") => self.depth = self.depth.saturating_add(1),
+                Some(w) if w.eq_ignore_ascii_case("begin") => self.begin = true,
+                Some(w) if w.eq_ignore_ascii_case("atomic") && begin => self.depth = self.depth.saturating_add(1),
                 Some(w) if w.eq_ignore_ascii_case("case") && self.depth > 0 => self.depth = self.depth.saturating_add(1),
                 Some(w) if w.eq_ignore_ascii_case("end") => self.depth = self.depth.saturating_sub(1),
                 _ => {}

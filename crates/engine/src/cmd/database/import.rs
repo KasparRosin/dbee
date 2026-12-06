@@ -259,7 +259,10 @@ async fn into_new(
         if !plan.path.is_absolute() {
             return Err(super::bad("the archive must be named by an absolute path").into());
         }
-        let mut cmd = ToolCommand::new(found.path_of("pg_restore"), run);
+        // The file the search checked, not the name it was found by: a link re-pointed since
+        // cannot change what runs.
+        let program = found.restore_program().ok_or_else(|| super::bad("the PostgreSQL set has no pg_restore"))?;
+        let mut cmd = ToolCommand::new(program, run);
         cmd.option("--file", "-").map_err(|e| super::bad(e.to_string()))?;
         cmd.args.push(plan.path.clone().into_os_string());
         let shown = cmd.shown();
@@ -308,7 +311,11 @@ async fn into_new(
             if let Some(c) = &canceller {
                 c.cancel();
             }
-            // A cancel kills the tool: that is the cancel, not the tool failing.
+            // A cancel kills the tool, which then ends the output early or fails: that is the
+            // cancel, not the file or the tool failing.
+            if stop.is_set() {
+                return Err(cancelled().into());
+            }
             let failed_tool =
                 ended.filter(|_| !stop.is_set()).and_then(|e| e.lock().unwrap_or_else(PoisonError::into_inner).take()).filter(|e| !e.success());
             if let Some(t) = failed_tool {

@@ -497,7 +497,9 @@ fn database_failure(code: &str, data: &Json, message: &str, database: &str, side
         "dumpRefused" => {
             let why = data["why"]["message"].as_str().unwrap_or(message).trim().trim_end_matches('.');
             let what = data["whatToDo"]["message"].as_str().map(|w| format!(" {}", w.trim())).unwrap_or_default();
-            at_line().plain(format!(": {why}.")).plain(tail).plain(what)
+            // A refusal of the whole file (rows only) has no line: its why is the sentence.
+            let said = if data["line"].is_u64() { at_line().plain(format!(": {why}.")) } else { Words::from(format!("{why}.")) };
+            said.plain(tail).plain(what)
         }
         "dumpIncomplete" => Words::default().name(file).plain(" ends in the middle of a statement: it was cut short.").plain(tail),
         // The SSH server's doing, not the database's: where the connection was to go, and the
@@ -852,6 +854,20 @@ mod tests {
             "The import ran into another session's changes (a deadlock). Nothing was changed. Try again."
         );
         assert!(imported(true, Err(EngineError::Db { code: "cancelled", message: "c".into(), data: json!({}) })).is_none(), "a cancel says nothing");
+    }
+
+    /// A file of rows only, refused before anything is made, says why as a sentence of its own (no
+    /// line to point at, and the file is the subject already), then what to do.
+    #[test]
+    fn a_rows_only_file_says_why_in_its_own_sentence() {
+        let refused = json!({
+            "why": { "code": "rowsOnly", "message": "This file holds rows only: it makes no tables, so it loads only into a database that already has its tables." },
+            "whatToDo": { "code": "importIntoItsTables", "message": "Import it into the database that has these tables, or export the whole database with Export Database… to make a new one." }
+        });
+        assert_eq!(
+            import_failed(false, "dumpRefused", "m", refused),
+            "This file holds rows only: it makes no tables, so it loads only into a database that already has its tables. No database was left behind. Import it into the database that has these tables, or export the whole database with Export Database… to make a new one."
+        );
     }
 
     /// A finished import says what it imported: a replace its exact counts and what it kept, a new

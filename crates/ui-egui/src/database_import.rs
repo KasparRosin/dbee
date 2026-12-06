@@ -208,7 +208,7 @@ impl ImportForm {
                     .unwrap_or_default();
                 self.ticked = vec![true; self.tables.len()];
                 if !self.named {
-                    self.name = suggested_name(facts);
+                    self.name = facts["suggestedName"].as_str().unwrap_or_default().to_owned();
                 }
                 if facts["hasOwners"] != true {
                     self.keep_owners = false;
@@ -300,26 +300,6 @@ impl ImportForm {
         Ask { title: "Import database from", wanted: Wanted::Open, dir, filters: vec![("Database files".to_owned(), exts)] }
     }
 }
-
-/// NEW DATABASE's name from a file's facts: its database and the day it was made, lowercased,
-/// with `_` for what is not a letter or digit (`shop_2026_12_04`), cut to PostgreSQL's 63 bytes
-/// on a character's edge; empty when the file names no database.
-fn suggested_name(facts: &Json) -> String {
-    let Some(db) = facts["source"]["database"].as_str().filter(|d| !d.is_empty()) else { return String::new() };
-    let day = facts["made"].as_str().and_then(|m| m.get(..10)).unwrap_or_default();
-    let raw = if day.is_empty() { db.to_owned() } else { format!("{db}_{day}") };
-    let mut name = String::new();
-    for c in raw.chars().flat_map(char::to_lowercase).map(|c| if c.is_alphanumeric() { c } else { '_' }) {
-        if name.len() + c.len_utf8() > MAX_NAME_BYTES {
-            break;
-        }
-        name.push(c);
-    }
-    name
-}
-
-/// The longest name PostgreSQL keeps whole (`NAMEDATALEN` − 1), in bytes.
-const MAX_NAME_BYTES: usize = 63;
 
 /// The fact line: what the file is, from its facts.
 pub(crate) fn fact_line(facts: &Json) -> Words {
@@ -699,7 +679,7 @@ mod tests {
                 "madeBy": { "tool": "pg_dump", "version": "18.7" }, "made": "2026-12-04 14:32:00", "complete": true, "hasDrops": true,
                 "hasOwners": true, "dataOnly": false, "fits": true, "why": null, "whatToDo": null, "tool": null,
                 "objects": { "tables": 48, "views": 3, "routines": 2, "triggers": 0, "events": 0 },
-                "tables": [{ "schema": "public", "table": "orders" }] })
+                "tables": [{ "schema": "public", "table": "orders" }], "suggestedName": "shop_2026_12_04" })
     }
 
     /// An archive whose table list dbee could not read lists nothing and says it imports whole;
@@ -785,17 +765,6 @@ mod tests {
             replace_sentence(&data, "shop", None).to_string(),
             "Empties the tables this file fills in shop and fills them from the file. Their structure stays."
         );
-    }
-
-    #[test]
-    fn new_databases_name_comes_from_the_files_database_and_day() {
-        assert_eq!(suggested_name(&archive()), "shop_2026_12_04");
-        assert_eq!(suggested_name(&plain()), "shop");
-        assert_eq!(suggested_name(&json!({ "source": { "database": "App-DB" } })), "app_db");
-        assert_eq!(suggested_name(&json!({ "source": null })), "");
-        assert_eq!(suggested_name(&json!({ "source": { "database": "Ärger" } })), "ärger", "every letter lowercased");
-        let long = suggested_name(&json!({ "source": { "database": "é".repeat(40) }, "made": "2026-12-04T14:32:00Z" }));
-        assert!(long.len() <= 63 && long.chars().all(|c| c == 'é'), "cut at 63 bytes on a character: {long}");
     }
 
     #[test]

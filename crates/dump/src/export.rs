@@ -257,8 +257,8 @@ pub struct MyRights {
     pub missing: Vec<(MyObjects, &'static str)>,
 }
 
-/// At most this many `SHOW GRANTS` lines are read; an account with more is taken to lack what
-/// those read do not grant.
+/// At most this many `SHOW GRANTS` lines are read; an account with more has rights dbee does not
+/// know, so nothing is left out for it.
 pub const MY_GRANT_LINES_MAX: usize = 10_000;
 
 /// Reads `grants` (the lines of `SHOW GRANTS` of the current account) for `database`, a database
@@ -271,11 +271,16 @@ pub const MY_GRANT_LINES_MAX: usize = 10_000;
 ///   `mysql.proc` (MariaDB also `SHOW CREATE ROUTINE`); without it a routine's body reads as
 ///   NULL, or the routine not at all.
 ///
-/// `ALL PRIVILEGES` holds every one. Grants through roles are not read: such an account is taken
-/// to lack what its own lines do not grant.
 /// - masking policies, when `masking` (the tool dumps them): `SELECT` on
 ///   `mysql.column_masking_policy` (`mysqldump` stops without it).
+///
+/// `ALL PRIVILEGES` holds every one. What the lines cannot tell is taken as held, so the tool
+/// tries and says itself what it cannot read: an account granted a role (whose rights the lines
+/// do not show), and more lines than [`MY_GRANT_LINES_MAX`].
 pub fn my_rights(grants: &[String], database: &str, family: crate::tools::ToolFamily, server: crate::tools::Version, masking: bool) -> MyRights {
+    if grants.len() > MY_GRANT_LINES_MAX || grants.iter().any(|g| role_grant(g)) {
+        return MyRights::default();
+    }
     let held: Vec<(Vec<String>, Scope)> = grants.iter().take(MY_GRANT_LINES_MAX).filter_map(|g| grant_line(g)).collect();
     let has = |privilege: &str, on_database: bool| {
         held.iter().any(|(privs, scope)| {
@@ -317,6 +322,11 @@ pub fn my_rights(grants: &[String], database: &str, family: crate::tools::ToolFa
         missing.push((MyObjects::MaskingPolicies, "SELECT on mysql.column_masking_policy"));
     }
     MyRights { missing }
+}
+
+/// `GRANT <role>[, …] TO …`: a role granted to the account, with no `ON`.
+fn role_grant(line: &str) -> bool {
+    line.trim().strip_prefix("GRANT ").and_then(|rest| rest.split_once(" TO ")).is_some_and(|(roles, _)| !roles.contains(" ON "))
 }
 
 /// What a grant line is on.
@@ -576,12 +586,30 @@ mod tests {
         assert_eq!(my_rights(&grants(&other), "shop_1", Mysql, v(8, 0, 40), false).missing.len(), 3);
         // An unescaped `_` in a grant is any one character, as the server reads it.
         assert_eq!(my_rights(&grants(&["GRANT EVENT ON `shop_1`.* TO `u`@`%`"]), "shopx1", Mysql, v(8, 0, 40), false).missing.len(), 2);
-        // Global SELECT or SHOW_ROUTINE shows MySQL 8's routines; roles' lines are not read.
-        let global =
-            ["GRANT SELECT, EVENT, TRIGGER ON *.* TO `u`@`%`", "GRANT `r`@`%` TO `u`@`%`", "GRANT EXECUTE ON PROCEDURE `shop_1`.`p` TO `u`@`%`"];
+        // Global SELECT or SHOW_ROUTINE shows MySQL 8's routines; a routine's own grant is no right
+        // on the database.
+        let global = ["GRANT SELECT, EVENT, TRIGGER ON *.* TO `u`@`%`", "GRANT EXECUTE ON PROCEDURE `shop_1`.`p` TO `u`@`%`"];
         assert_eq!(missing(&global, Mysql, v(8, 0, 40), true), []);
         assert_eq!(missing(&["GRANT SHOW_ROUTINE,EVENT,TRIGGER ON *.* TO `u`@`%`"], Mysql, v(8, 4, 0), false), []);
         assert_eq!(missing(&["nothing dbee reads"], Mysql, v(8, 0, 40), false).len(), 3);
+    }
+
+    /// An account granted a role, whose rights its own lines do not show, and a reply of more
+    /// lines than are read: what the account may read is not known, so nothing is left out and the
+    /// tool tries.
+    #[test]
+    fn my_rights_not_known_leave_nothing_out() {
+        use crate::tools::{ToolFamily::*, Version};
+        let v = Version { major: 8, minor: 0, patch: 40 };
+        let ro = "GRANT USAGE ON *.* TO `ro`@`%`";
+        for role in ["GRANT `reader`@`%` TO `ro`@`%`", "GRANT `reader`@`%`,`dumper`@`%` TO `ro`@`%`", "GRANT `reader` TO `ro`@`%`"] {
+            assert_eq!(my_rights(&grants(&[ro, role]), "shop_1", Mysql, v, true).missing, [], "{role}");
+            assert_eq!(my_rights(&grants(&[ro, role]), "shop_1", Mariadb, v, false).missing, [], "{role}");
+        }
+        assert_eq!(my_rights(&grants(&[ro, "GRANT PROXY ON ``@`` TO `ro`@`%`"]), "shop_1", Mysql, v, false).missing.len(), 3);
+        let many: Vec<String> = std::iter::repeat_n(ro.to_owned(), MY_GRANT_LINES_MAX + 1).collect();
+        assert_eq!(my_rights(&many, "shop_1", Mysql, v, false).missing, []);
+        assert_eq!(my_rights(&many[..MY_GRANT_LINES_MAX], "shop_1", Mysql, v, false).missing.len(), 3);
     }
 
     /// What the account may not read is not asked for: no `--events`, no `--routines`,
