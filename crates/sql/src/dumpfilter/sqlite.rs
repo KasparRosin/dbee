@@ -106,7 +106,7 @@ pub fn touch(st: &Statement) -> Touch {
             let on = match kind {
                 "index" | "trigger" => {
                     let end = (i..s.t.len()).find(|&k| s.is(k, "BEGIN")).unwrap_or(s.t.len());
-                    (i + 1..end).find(|&k| s.depth(k) == 0 && s.is(k, "ON")).and_then(|k| folded(k + 1))
+                    (i + 1..end).find(|&k| s.depth(k) == 0 && s.is(k, "ON")).and_then(|k| s.on_table(k + 1))
                 }
                 _ => None,
             };
@@ -147,6 +147,14 @@ fn create(s: &Toks<'_>) -> Verdict {
     }
     if s.name(i).is_none_or(|n| n.to_ascii_lowercase().starts_with("sqlite_")) {
         return refuse("a CREATE of one of SQLite's own names");
+    }
+    // An index or a trigger on a table of another schema than `main`.
+    if (1..i).any(|k| s.is(k, "INDEX") || s.is(k, "TRIGGER")) {
+        let end = (i..s.t.len()).find(|&k| s.is(k, "BEGIN")).unwrap_or(s.t.len());
+        let on = (i + 1..end).find(|&k| s.depth(k) == 0 && s.is(k, "ON"));
+        if on.is_some_and(|k| s.text(k + 2) == Some(".") && !s.name(k + 1).is_some_and(|n| n.eq_ignore_ascii_case("main"))) {
+            return refuse("an index or a trigger on a table of another schema than main");
+        }
     }
     // `CREATE TABLE … AS SELECT` fills the table from a query as it is made; a generated
     // column's `AS` is inside brackets.
@@ -315,6 +323,17 @@ impl<'a> Toks<'a> {
             TokenKind::QuotedIdent | TokenKind::String => unquoted(text, '\\'),
             _ => None,
         }
+    }
+
+    /// The table named at `i`, `main.` before it read as SQLite reads it, folded; another schema
+    /// is kept in the name (`temp.t`), so that it never equals a table of `main`.
+    fn on_table(&self, i: usize) -> Option<String> {
+        let first = self.name(i)?.to_ascii_lowercase();
+        if self.text(i + 1) != Some(".") {
+            return Some(first);
+        }
+        let table = self.name(i + 2)?.to_ascii_lowercase();
+        Some(if first == "main" { table } else { format!("{first}.{table}") })
     }
 
     fn name_is(&self, i: usize, name: &str) -> bool {

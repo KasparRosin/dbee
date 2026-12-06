@@ -274,7 +274,7 @@ async fn inside(
     }
     // Step 3.
     let held = Held(Arc::clone(shared));
-    let mut filter = ReplaceFilter { tables, views: views_of(made) };
+    let mut filter = ReplaceFilter { tables, views: views_of(made), triggers: Vec::new() };
     let gate = ApplyGate::default();
     let mut running = std::pin::pin!(exec::run(Exec { conn: &held, file: &plan.path, maker, filter: &mut filter, progress, gate: &gate }));
     let ran = tokio::select! {
@@ -741,6 +741,8 @@ async fn rows_up_to(conn: &dyn Connection, sql: &str, max: usize) -> Result<Vec<
 struct ReplaceFilter<'a> {
     tables: &'a HashSet<String>,
     views: HashSet<String>,
+    /// The file's triggers made so far: the table each is on, its name, its line.
+    triggers: Vec<(String, String, u64)>,
 }
 
 impl Filter for ReplaceFilter<'_> {
@@ -752,6 +754,18 @@ impl Filter for ReplaceFilter<'_> {
         match allowlist::touch(st) {
             Touch::Fills(t) if !self.tables.contains(&t) && !OWN_TABLES.contains(&t.as_str()) => {
                 Verdict::Refuse { why: format!("rows for {t}, which the file does not make: a replace changes only what the file makes") }
+            }
+            // A trigger the file made would run as the file writes its table, and its body may
+            // write any table of the database: the shell and dbee write triggers after the rows.
+            Touch::Fills(t) if self.triggers.iter().any(|(on, _, _)| *on == t) => {
+                let (_, name, line) = self.triggers.iter().find(|(on, _, _)| *on == t).cloned().unwrap_or_default();
+                Verdict::Refuse {
+                    why: format!("rows for {t} after the file's trigger {name} on it (line {line}), which would run as they go in: a replace runs no trigger of the file on its own rows"),
+                }
+            }
+            Touch::Creates { kind: "trigger", name, on: Some(on) } if self.tables.contains(&on) || self.views.contains(&on) => {
+                self.triggers.push((on, name, st.line));
+                verdict
             }
             Touch::Creates { kind, name, on: Some(on) } if !self.tables.contains(&on) && !self.views.contains(&on) => Verdict::Refuse {
                 why: format!("the {kind} {name} on {on}, which the file does not make: a replace changes only what the file makes"),
