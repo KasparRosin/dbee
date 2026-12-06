@@ -2216,7 +2216,6 @@ fn a_dump_imports_into_a_new_postgres_database_and_opens_there() {
 /// database: the facts say `Data only.`, and IMPORT is refused in the engine's words, a sentence
 /// of its own, with no database made.
 #[test]
-#[ignore = "the engine runs this file (its facts say `dataOnly`) and fails on its COPY instead of refusing it as `rowsOnly`: asked of lane B"]
 fn a_file_of_rows_only_is_refused_as_a_new_database_in_its_words() {
     let db = dbee_testkit::require_testdb!();
     let name = dbee_testkit::unique("m4_win");
