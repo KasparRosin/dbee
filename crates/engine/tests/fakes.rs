@@ -1148,9 +1148,10 @@ fn fake_inspect_file_says_what_a_replace_would_do() {
     arm(&mut s, json!({}));
     let whole = run(&mut s, "database.inspectFile", json!({ "path": path("shop.sql") }));
     let r = &whole["replaces"];
-    for key in ["objects", "existed", "refused", "lost", "rowsOf", "triggers", "triggerCount", "token"] {
+    for key in ["objects", "existed", "refused", "lost", "rowsOf", "triggers", "triggerCount", "gone", "goneCount", "token"] {
         assert!(r.get(key).is_some(), "{key}: {whole}");
     }
+    assert_eq!((r["gone"].as_array().map(Vec::len), &r["goneCount"], &r["gone"][0]["kind"]), (Some(2), &json!(2), &json!("comment")), "{whole}");
     assert_eq!((&r["refused"], &r["lost"][0]["owner"], r.get("picked")), (&json!([]), &json!("app_owner"), None), "{whole}");
     assert_eq!(r["token"].as_str().map(str::len), Some(16), "{whole}");
 

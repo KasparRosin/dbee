@@ -3194,3 +3194,100 @@ fn existed_names_the_routines_the_database_has() {
         assert_eq!(done["replaced"]["existed"], expected, "{}: {done}", server.name);
     }
 }
+
+/// What the tests add to `sc.p` and `sc.c` after their dump: a trigger calling a function outside
+/// the file, a policy, the row-security flags, comments, a rule and a replica identity. None of it
+/// holds data or belongs to an object outside the tables, so it does not refuse the replace.
+const MADE_AFTER_THE_DUMP: [&str; 10] = [
+    "CREATE FUNCTION keep.tf() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN RETURN NEW; END$$",
+    "CREATE TRIGGER kt BEFORE UPDATE ON sc.p FOR EACH ROW EXECUTE FUNCTION keep.tf()",
+    "CREATE POLICY kp ON sc.p USING (id > 0)",
+    "ALTER TABLE sc.p ENABLE ROW LEVEL SECURITY",
+    "ALTER TABLE sc.p FORCE ROW LEVEL SECURITY",
+    "COMMENT ON TABLE sc.p IS 'it''s p'",
+    "COMMENT ON COLUMN sc.p.name IS 'the name'",
+    "CREATE RULE kr AS ON UPDATE TO sc.c DO ALSO NOTIFY m4_kr",
+    "ALTER TABLE sc.c REPLICA IDENTITY FULL",
+    "COMMENT ON TABLE sc.c IS 'changed after the dump'",
+];
+
+/// `(kind, table, name)` of each entry of a `gone` list, sorted.
+fn gone_of(list: &Json) -> Vec<(String, String, String)> {
+    let mut out: Vec<_> = list
+        .as_array()
+        .unwrap_or_else(|| panic!("no gone list: {list}"))
+        .iter()
+        .map(|g| (g["kind"].as_str().unwrap().to_owned(), g["table"].as_str().unwrap().to_owned(), g["name"].as_str().unwrap_or("").to_owned()))
+        .collect();
+    out.sort();
+    out
+}
+
+/// A whole replace says before and after what it takes along that the file does not make again:
+/// what the database has on a replaced table (a trigger, a rule, a policy, the table's and a
+/// column's comment, the row-security flags, a replica identity), each with the statement that
+/// makes it again; what the file makes again (its own trigger, its table's comment) is not listed.
+/// Running those statements after the replace gives each back. A plain `--clean` file and an
+/// archive alike.
+#[test]
+fn a_whole_replace_names_what_goes_with_a_table_and_is_not_made_again() {
+    require_testdb!();
+    let expected: Vec<(String, String, String)> = [
+        ("column comment", "sc.p", "name"),
+        ("comment", "sc.p", ""),
+        ("forced row security", "sc.p", ""),
+        ("policy", "sc.p", "kp"),
+        ("replica identity", "sc.c", ""),
+        ("row security", "sc.p", ""),
+        ("rule", "sc.c", "kr"),
+        ("trigger", "sc.p", "kt"),
+    ]
+    .iter()
+    .map(|(k, t, n)| ((*k).to_owned(), (*t).to_owned(), (*n).to_owned()))
+    .collect();
+    for server in [pg14(), pgnew()] {
+        for archive in [false, true] {
+            let what = format!("{} {}", server.name, if archive { "archive" } else { "plain file" });
+            let (mut s, src, _gone) = source_database(server, &WHOLE_SETUP.map(String::from));
+            psql_on(server, &src, "COMMENT ON TABLE sc.c IS 'in the file'");
+            let path = file(&s, &format!("gone-{}-{archive}.dump", server.name));
+            if archive {
+                pg_dump_sc(server, &src, &path, &["-Fc"]);
+            } else {
+                pg_dump_sc(server, &src, &path, &["--clean"]);
+            }
+            for sql in MADE_AFTER_THE_DUMP {
+                psql_on(server, &src, sql);
+            }
+            let said = s.run_blocking("database.inspectFile", json!({ "path": path }), T).unwrap();
+            let r = &said["replaces"];
+            assert_eq!(r["refused"], json!([]), "{what}: {said}");
+            assert_eq!(gone_of(&r["gone"]), expected, "{what}: {said}");
+            assert_eq!(r["goneCount"], json!(expected.len()), "{what}: {said}");
+            for g in r["gone"].as_array().unwrap() {
+                assert!(g["makeAgain"].as_str().is_some_and(|m| !m.is_empty()), "{what}: {g}");
+                assert!(g["message"].as_str().is_some_and(|m| m.contains(g["table"].as_str().unwrap())), "{what}: {g}");
+            }
+            let done = s
+                .run_blocking("database.import", json!({ "path": path, "into": "replace", "confirmed": r["token"] }), T)
+                .unwrap_or_else(|e| panic!("{what}: {e} [{}] {}", e.code(), e.data()));
+            assert_eq!(gone_of(&done["replaced"]["gone"]), expected, "{what}: {done}");
+            let state = "SELECT concat_ws(' / ', obj_description('sc.p'::regclass, 'pg_class'), col_description('sc.p'::regclass, 2), \
+                         (SELECT relrowsecurity::text || relforcerowsecurity::text || (SELECT relreplident::text FROM pg_class WHERE oid = 'sc.c'::regclass) \
+                          FROM pg_class WHERE oid = 'sc.p'::regclass), \
+                         (SELECT string_agg(polname, ',') FROM pg_policy WHERE polrelid = 'sc.p'::regclass), \
+                         (SELECT string_agg(tgname, ',' ORDER BY tgname) FROM pg_trigger WHERE tgrelid = 'sc.p'::regclass AND NOT tgisinternal), \
+                         (SELECT string_agg(rulename, ',') FROM pg_rewrite WHERE ev_class = 'sc.c'::regclass), \
+                         obj_description('sc.c'::regclass, 'pg_class'))";
+            assert_eq!(psql_on(server, &src, state), "falsefalsed / stamp / in the file", "{what}: all of it went, the file's own came back");
+            for g in done["replaced"]["gone"].as_array().unwrap() {
+                psql_on(server, &src, g["makeAgain"].as_str().unwrap());
+            }
+            assert_eq!(
+                psql_on(server, &src, state),
+                "it's p / the name / truetruef / kp / kt,stamp / kr / in the file",
+                "{what}: each statement gives its part back"
+            );
+        }
+    }
+}
