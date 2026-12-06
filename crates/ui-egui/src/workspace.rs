@@ -124,6 +124,7 @@ impl Workspace {
 struct TabView {
     id: TabId,
     query: bool,
+    import: bool,
     /// What the tab shows: `orders [2]`.
     title: String,
     hover: String,
@@ -566,6 +567,7 @@ fn strip(app: &mut DbeeApp, ui: &mut egui::Ui, acts: &mut Vec<Act>) -> f32 {
         .map(|tab| TabView {
             id: tab.id(),
             query: matches!(tab, Tab::Query(_)),
+            import: matches!(tab, Tab::Import(_)),
             title: tab_title(tab),
             hover: tab.title(),
             active: st.active == Some(tab.id()),
@@ -575,7 +577,11 @@ fn strip(app: &mut DbeeApp, ui: &mut egui::Ui, acts: &mut Vec<Act>) -> f32 {
         .collect();
     let tags = &mut app.tags;
     let strip = tabs.iter().map(|view| {
-        let one = if view.query { tab::Tab::query(&view.title) } else { tab::Tab::table(&view.title) };
+        let one = match (view.query, view.import) {
+            (true, _) => tab::Tab::query(&view.title),
+            (_, true) => tab::Tab::import(&view.title),
+            _ => tab::Tab::table(&view.title),
+        };
         one.id_salt(view.id.0).active(view.active).unsaved(view.dirty).busy(view.busy)
     });
     let shown = tab::Strip::new(strip.collect()).show(ui, |i, shown| {
