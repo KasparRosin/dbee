@@ -1065,7 +1065,10 @@ fn a_routine_s_array_arguments_read_as_the_catalog_writes_them() {
     let schemas = vec!["sc".to_owned()];
     let t = Target { keep_owners: false, file_has_drops: true, schemas: &schemas, settings: None, rows: None };
     let v = |sql: &str| replace_statement(&st(sql), &t, &made);
-    for pass in ["DROP FUNCTION IF EXISTS sc.arr(integer[], timestamp with time zone, character varying);", "DROP FUNCTION sc.vf(a integer, b integer, VARIADIC c integer[]);"] {
+    for pass in [
+        "DROP FUNCTION IF EXISTS sc.arr(integer[], timestamp with time zone, character varying);",
+        "DROP FUNCTION sc.vf(a integer, b integer, VARIADIC c integer[]);",
+    ] {
         assert!(!matches!(v(pass), Verdict::Refuse { .. }), "{pass}: {:?}", v(pass));
     }
     match v("DROP FUNCTION sc.arr(text[]);") {
