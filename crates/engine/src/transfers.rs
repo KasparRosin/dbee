@@ -299,6 +299,10 @@ pub enum TransferError {
     /// tab's session, which a connection of its own would not see (or would read the permanent
     /// table of that name instead): not run again, no file left; the `shown` rows can be exported.
     RerunTemporaryTable { shown: u64, table: String },
+    /// `staleResult`: a query result's export named the tab's run (`run`) that made the result,
+    /// and the result at that place is now another run's (its number, `run`; null when the place
+    /// holds none): nothing was written.
+    StaleResult { run: Option<u64> },
 }
 
 impl TransferError {
@@ -316,6 +320,7 @@ impl TransferError {
             TransferError::Cancelled {} => "cancelled",
             TransferError::RerunWrites { .. } => "rerunWrites",
             TransferError::RerunTemporaryTable { .. } => "rerunTemporaryTable",
+            TransferError::StaleResult { .. } => "staleResult",
         }
     }
 

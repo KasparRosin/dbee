@@ -555,6 +555,22 @@ pub fn mysql(server: &Server, sql: &str) -> Result<String, String> {
     }
 }
 
+/// The largest packet `mysqldump` and `mariadb-dump` take, in bytes: a dump of a row larger than
+/// the tool's packet limit ends in "lost connection".
+pub const DUMP_PACKET: u64 = 1 << 30;
+
+/// A `mysqldump` or `mariadb-dump` of `server` run as dbee runs one, whatever the machine's option
+/// files say: `--no-defaults` (no `/etc/mysql`, no `~/.my.cnf`; it must come first), the packet
+/// limit [`DUMP_PACKET`], `127.0.0.1` and the server's port, as root, the password in `MYSQL_PWD`,
+/// never on the command line. The caller adds TLS, the options and the databases.
+pub fn dump_command(tool: &Path, server: &Server) -> Result<Command, String> {
+    let db = testdb().ok_or_else(|| not_up().to_owned())?;
+    let mut c = Command::new(tool);
+    c.env("MYSQL_PWD", &db.password).arg("--no-defaults").arg(format!("--max-allowed-packet={DUMP_PACKET}"));
+    c.args(["--host=127.0.0.1", &format!("--port={}", server.port), "--user=root"]);
+    Ok(c)
+}
+
 /// Run `sql` on a server with its kind's client, as [`KindInfo::user`] on
 /// [`KindInfo::database`]: one line per row, the values separated by `|`, NULL as an empty value
 /// (`psql -At`'s shape, on every kind). Returns stdout, or stderr on error.

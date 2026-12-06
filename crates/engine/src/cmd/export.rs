@@ -71,7 +71,7 @@ pub(crate) const SPECS: &[CommandSpec] = &[
         label: "Export Result…",
         menu: &["Query"],
         shortcut: None,
-        params: "{tab?, result?, format?, path, header?, delimiter?, sqlTable?, rows?: \"all\" | \"shown\", force?, dialog?}",
+        params: "{tab?, result?, run?, format?, path, header?, delimiter?, sqlTable?, rows?: \"all\" | \"shown\", force?, dialog?}",
         enabled: result_exportable,
         run: query_export,
         journal: false,
@@ -1009,6 +1009,13 @@ fn query_export(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> 
         return Err(EngineError::Busy("the tab's run is going".into()));
     }
     let index = p::opt_usize(params, "result")?.unwrap_or(q.shown);
+    // `run`: the result asked for is the one of that run, or a later run has replaced it.
+    if let Some(run) = p::opt_usize(params, "run")?
+        && q.results.get(index).is_none_or(|o| u64::try_from(run).ok() != Some(o.run))
+    {
+        let message = "The tab has run again since: the result asked for is gone. Nothing was written.";
+        return Err(TransferError::StaleResult { run: q.results.get(index).map(|o| o.run) }.into_error(message));
+    }
     let outcome = q.results.get(index).ok_or_else(|| disabled(NO_RESULT))?;
     let c = s.state.connection(Which::Tab(q.id)).ok_or_else(|| disabled(super::NOT_CONNECTED))?;
     let statement = outcome.statement.to_string();
