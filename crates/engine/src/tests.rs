@@ -988,10 +988,7 @@ fn m4_commands_answer_comes_later() {
     // encoding (`import.rs`), `database.findTools`
     // and `database.setTool` (`cmd::database`'s tests) and `database.inspectFile`
     // (`crates/engine/tests/database_import.rs`) run.
-    let runs = [
-        ("database.import", json!({ "path": "/tmp/shop.dump", "into": "replace" })),
-        ("database.undoInterrupted", json!({ "journal": "1" })),
-    ];
+    let runs = [("database.import", json!({ "path": "/tmp/shop.dump", "into": "replace" })), ("database.undoInterrupted", json!({ "journal": "1" }))];
     for (id, params) in runs {
         assert_eq!(s.execute(id, params), Err(EngineError::Disabled { id: id.into(), why: cmd::COMES_LATER.into() }), "{id}");
     }
