@@ -276,6 +276,15 @@ pub trait Connection: Send + Sync + 'static {
     /// error's packet has no report, so the driver asks with a ping), SQLite in its autocommit flag.
     /// No statement is sent. `Unknown` when the driver cannot tell, as on a closed connection.
     fn transaction(&self) -> BoxFuture<'_, TransactionState>;
+    /// Ends the session for sure, whatever state its last operation left it in: every later
+    /// operation fails with [`DbError::ConnectionLost`], and a transaction left open is rolled
+    /// back. A server's session ends with its socket, and a server rolls back what a session
+    /// left open when the session ends; SQLite rolls back in-process. For a caller that must
+    /// know an operation that failed half-way changed nothing before it says so, when the
+    /// connection may no longer carry a `ROLLBACK` (a protocol exchange that went out of step).
+    fn close(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async {})
+    }
 
     /// Runs one statement of a dump file as **one** protocol message that the server itself
     /// refuses to read as two commands, so a text the import's splitter read differently from the
