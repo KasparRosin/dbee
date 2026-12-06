@@ -3386,6 +3386,48 @@ fn a_file_changed_since_inspected_is_not_replaced_under_its_token() {
     }
 }
 
+/// A replace without `confirmed` is refused before anything is read or locked, for every kind of
+/// file: rows, a whole plain dump, an archive, tables picked from an archive. The refusal says to
+/// inspect the file first, and the database is as it was.
+#[test]
+fn a_replace_without_an_inspection_s_token_is_refused() {
+    require_testdb!();
+    let rows = "-- dbee rows export (PostgreSQL)\nINSERT INTO \"mine\" (\"x\") VALUES\n  (CAST('8' AS integer));\n-- dbee rows export complete\n";
+    for server in [pg14(), pgnew()] {
+        let (mut s, src, _gone) = source_database(server, &WHOLE_SETUP.map(String::from));
+        let plain = file(&s, &format!("unconfirmed-{}.sql", server.name));
+        pg_dump_sc(server, &src, &plain, &["--clean"]);
+        let archive = file(&s, &format!("unconfirmed-{}.dump", server.name));
+        export(&mut s, &archive, json!({ "format": "archive" }));
+        let own_rows = file(&s, &format!("unconfirmed-rows-{}.sql", server.name));
+        std::fs::write(&own_rows, rows).unwrap();
+        for sql in WHOLE_CHANGES {
+            psql_on(server, &src, sql);
+        }
+        let before = whole_of(server, &src);
+        let mine = rows_of(server, &src, "sc.mine");
+        for (what, params) in [
+            ("rows", json!({ "path": own_rows, "into": "replace", "schema": "sc" })),
+            ("plain", json!({ "path": plain, "into": "replace" })),
+            ("archive", json!({ "path": archive, "into": "replace" })),
+            ("picked", json!({ "path": archive, "into": "replace", "tables": [{ "schema": "keep", "table": "k" }] })),
+        ] {
+            let e = import_err(&mut s, params);
+            assert_eq!(
+                (e.code(), e.data()["whatToDo"]["code"].as_str()),
+                ("replaceRefused", Some("inspectFirst")),
+                "{} {what}: {e} {}",
+                server.name,
+                e.data()
+            );
+            assert!(e.to_string().contains("inspect"), "{} {what}: {e}", server.name);
+            assert_eq!(whole_of(server, &src), before, "{} {what}", server.name);
+            assert_eq!(rows_of(server, &src, "sc.mine"), mine, "{} {what}", server.name);
+            assert_eq!(replacing(&s), None, "{} {what}", server.name);
+        }
+    }
+}
+
 /// `replaces.existed` and `replaced.existed` name the routines the database has with the argument
 /// types the file makes them with, as `objects` names them: a function, a procedure with an OUT
 /// argument, an aggregate, a function of a type of the file's schema, one of two overloads of
