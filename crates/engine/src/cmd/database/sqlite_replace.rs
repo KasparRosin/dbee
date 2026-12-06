@@ -28,7 +28,9 @@
 //!    (`foreignKeyFails`), unless both its table and its parent are the file's (the file's own
 //!    damage: `foreignKeyDamagedInFile`); rows of the baseline are said (`foreignKeyDamagedBefore`).
 //!    A view that read before and fails now fails the import (`viewBroken`); one that failed
-//!    before is said (`viewBrokenBefore`);
+//!    before is said (`viewBrokenBefore`). The triggers of a table the file does not make that
+//!    compiled before and fail to now fail it (`triggerBroken`): their bodies may read a table
+//!    the file replaces;
 //! 6. `COMMIT`.
 //!
 //! **Other connections of dbee to the file** (the browse and the query connection) read the
@@ -255,6 +257,7 @@ async fn inside(
     // Step 1: what the database holds before.
     let fk_before = fk_rows(conn).await?;
     let views_before = view_states(conn).await?;
+    let triggers_before = trigger_states(conn, tables).await?;
     let counters =
         if has_table(conn, "sqlite_sequence").await? { rows(conn, "SELECT name, seq FROM main.sqlite_sequence").await? } else { Vec::new() };
     // Step 2: triggers, views and indexes first, then the tables.
@@ -376,6 +379,17 @@ async fn inside(
             }),
             None => {}
         }
+    }
+    let triggers_after = trigger_states(conn, tables).await?;
+    for (table, error) in triggers_after.iter().filter_map(|(t, e)| e.as_ref().map(|e| (t, e))) {
+        if !triggers_before.iter().any(|(t, e)| t == table && e.is_none()) {
+            continue;
+        }
+        let lit = Dialect::Sqlite.literal(table).map_err(|e| crate::cmd::bad(e.to_string()))?;
+        let sql = format!("SELECT name FROM main.sqlite_schema WHERE type = 'trigger' AND tbl_name = {lit} ORDER BY name");
+        let names: Vec<String> = rows(conn, &sql).await?.into_iter().filter_map(|r| r.into_iter().next()).collect();
+        let message = format!("The triggers of {table} ({}) no longer compile after the replace ({error}); nothing was imported.", names.join(", "));
+        return Err(DatabaseError::TriggerBroken { table: format!("main.{table}"), triggers: names, error: error.clone() }.into_error(message));
     }
     progress.bytes.store(std::fs::metadata(&plan.path).map(|m| m.len()).unwrap_or(0), Ordering::Relaxed);
     let mut objects_made: Vec<String> = made.iter().map(|m| format!("main.{}", m.name)).collect();
@@ -598,6 +612,45 @@ async fn view_states(conn: &dyn Connection) -> Result<Vec<(String, Option<String
         let sql = format!("SELECT * FROM main.{} LIMIT 0", Dialect::Sqlite.ident(&name).map_err(|e| crate::cmd::bad(e.to_string()))?);
         let error = conn.run_untyped(&sql, QUERY_LIMITS).await.err().map(|e| e.to_string());
         out.push((name, error));
+    }
+    Ok(out)
+}
+
+/// Each table of the database the file does not make that has triggers, and the error SQLite
+/// gives compiling an `INSERT`, an `UPDATE` of every column and a `DELETE` on it, `None` when
+/// they compile. `EXPLAIN` compiles a statement with the bodies of the triggers it would fire,
+/// without running it: a trigger body reading a column or table the replace took away fails
+/// here, where it would otherwise fail only at the next write of the table.
+async fn trigger_states(conn: &dyn Connection, tables: &HashSet<String>) -> Result<Vec<(String, Option<String>)>, EngineError> {
+    let on = rows(conn, "SELECT DISTINCT tbl_name FROM main.sqlite_schema WHERE type = 'trigger' ORDER BY 1").await?;
+    let d = Dialect::Sqlite;
+    let ident = |n: &str| d.ident(n).map_err(|e| crate::cmd::bad(e.to_string()));
+    let mut out = Vec::new();
+    for table in on.into_iter().filter_map(|r| r.into_iter().next()).filter(|t| !tables.contains(&t.to_ascii_lowercase())).take(VIEWS_MAX) {
+        if !has_table(conn, &table).await? {
+            // A view's INSTEAD OF triggers: the view check reads the view.
+            continue;
+        }
+        let t = ident(&table)?;
+        let lit = d.literal(&table).map_err(|e| crate::cmd::bad(e.to_string()))?;
+        let columns = rows(conn, &format!("SELECT name FROM pragma_table_info({lit}, 'main')")).await?;
+        let mut set = Vec::new();
+        for c in columns.iter().filter_map(|r| r.first()) {
+            let c = ident(c)?;
+            set.push(format!("{c} = {c}"));
+        }
+        let mut error = None;
+        let mut sql = vec![format!("EXPLAIN INSERT INTO main.{t} DEFAULT VALUES"), format!("EXPLAIN DELETE FROM main.{t}")];
+        if !set.is_empty() {
+            sql.push(format!("EXPLAIN UPDATE main.{t} SET {}", set.join(", ")));
+        }
+        for s in sql {
+            if let Err(e) = conn.run_untyped(&s, Limits { max_rows: 0, ..QUERY_LIMITS }).await {
+                error = Some(e.to_string());
+                break;
+            }
+        }
+        out.push((table, error));
     }
     Ok(out)
 }

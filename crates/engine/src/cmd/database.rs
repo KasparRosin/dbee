@@ -292,6 +292,10 @@ pub enum DatabaseError {
     /// `viewBroken`: a view that read before the replace fails after it (SQLite); nothing is
     /// committed. `error` is the database's words.
     ViewBroken { view: String, error: String },
+    /// `triggerBroken`: the triggers of a table the file does not make compiled before the
+    /// replace and fail to after it (SQLite); nothing is committed. `error` is the database's
+    /// words.
+    TriggerBroken { table: String, triggers: Vec<String>, error: String },
 }
 
 impl DatabaseError {
@@ -310,6 +314,7 @@ impl DatabaseError {
             DatabaseError::ReplaceRunning { .. } => "replaceRunning",
             DatabaseError::ForwardRefused { .. } => "forwardRefused",
             DatabaseError::ViewBroken { .. } => "viewBroken",
+            DatabaseError::TriggerBroken { .. } => "triggerBroken",
         }
     }
 
