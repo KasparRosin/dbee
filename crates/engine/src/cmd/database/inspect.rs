@@ -159,6 +159,7 @@ pub(super) fn inspect_file(s: &mut Session, params: &crate::Json) -> Result<Outc
     let id = super::connection_param(s, params)?;
     let path = super::needed_path(s, params, "path")?;
     let schema = crate::cmd::p::opt_str(params, "schema")?.map(str::to_owned);
+    let tables = super::tables_param(params, "tables")?;
     #[cfg(feature = "fakes")]
     if s.fakes.is_some() {
         return Err(super::comes_later());
@@ -180,6 +181,7 @@ pub(super) fn inspect_file(s: &mut Session, params: &crate::Json) -> Result<Outc
         (Some(id), Some(t)) if t.kind == DbKind::Postgres => tools::export_ask(s, id, false),
         _ => None,
     };
+    let run_base = s.allowed_dirs.as_ref().and_then(|d| d.first().cloned()).unwrap_or_else(std::env::temp_dir);
     let job = s.spawn_job("database.inspectFile", async move {
         let file = path.clone();
         let read = tokio::task::spawn_blocking(move || inspect::inspect(&file)).await;
@@ -188,7 +190,15 @@ pub(super) fn inspect_file(s: &mut Session, params: &crate::Json) -> Result<Outc
             Err(e) => Err(e.to_string()),
         };
         let r = match read {
-            Ok(read) => Ok(finish(read, to, lister, ask, &path, schema).await),
+            // Tables picked from an archive: what a replace of them would do, or why they cannot
+            // be picked, as the import answers it.
+            Ok(read) => match &tables {
+                Some(t) => match super::import::pick(&path, read.kind, t).await {
+                    Ok(picked) => Ok(finish(read, to, lister, ask, &path, schema, run_base, Some(&picked)).await),
+                    Err(e) => Err(e),
+                },
+                None => Ok(finish(read, to, lister, ask, &path, schema, run_base, None).await),
+            },
             Err(os) => Err(read_failed(path, os)),
         };
         let apply: crate::Apply = Box::new(move |_: &mut Session| {
@@ -213,6 +223,8 @@ async fn finish(
     ask: Option<tools::Ask>,
     path: &std::path::Path,
     schema: Option<String>,
+    run_base: PathBuf,
+    picked: Option<&dbee_dump::pick::Picked>,
 ) -> FileFacts {
     let conn = match lister {
         Some(open) => open.await.ok(),
@@ -224,21 +236,17 @@ async fn finish(
     };
     let rows_into_postgres =
         read.data_only && matches!(read.kind, Kind::PgSql | Kind::Sql) && to.as_ref().is_some_and(|t| t.kind == DbKind::Postgres);
-    let whole_into_postgres = !read.data_only && read.kind == Kind::PgSql && to.as_ref().is_some_and(|t| t.kind == DbKind::Postgres);
-    let replaces = match &conn {
-        Some(conn) if rows_into_postgres => replaces(conn.as_ref(), path, read.compressed, schema).await,
-        Some(conn) if whole_into_postgres => whole_replaces(conn.as_ref(), path, read.compressed).await,
-        _ => None,
-    }
-    .map(super::replace::sealed);
-    if let Some(r) = &replaces {
-        super::replace::keep(r);
-    }
-    let tool = match ask {
+    let into_postgres = to.as_ref().is_some_and(|t| t.kind == DbKind::Postgres);
+    let whole_into_postgres = !read.data_only && read.kind == Kind::PgSql && into_postgres;
+    let (tool, restore) = match ask {
         Some(mut ask) if read.kind == Kind::PgArchive => {
+            let runs = super::import::restore_ask(&ask, read.archive_format);
             ask.need = Need::PgImport { archive: read.archive_format.unwrap_or(ArchiveFormat { major: 1, minor: 16 }) };
             let looked = tokio::task::spawn_blocking(move || {
-                let mut state = tools::look(&search(&ask.env, ask.family), &ask).state;
+                let found = search(&ask.env, ask.family);
+                // The `pg_restore` a replace would run, as its job looks for it.
+                let run_tool = tools::look(&found, &runs).tool;
+                let mut state = tools::look(&found, &ask).state;
                 // `pg_restore -f -` never connects: no TLS rule applies to it.
                 if !state.sandboxed {
                     state.refusal = None;
@@ -254,13 +262,25 @@ async fn finish(
                     f.tool = "pg_restore".into();
                     f.path = restore(&f.path);
                 }
-                state
+                (state, run_tool)
             })
             .await;
-            looked.ok()
+            looked.ok().map_or((None, None), |(state, restore)| (Some(state), restore))
         }
-        _ => None,
+        _ => (None, None),
     };
+    // pg_restore reads no gzipped archive.
+    let archive_into_postgres = !read.data_only && !read.compressed && read.kind == Kind::PgArchive && into_postgres;
+    let replaces = match (&conn, restore) {
+        (Some(conn), _) if rows_into_postgres => replaces(conn.as_ref(), path, read.compressed, schema).await,
+        (Some(conn), _) if whole_into_postgres => whole_replaces(conn.as_ref(), path, read.compressed).await,
+        (Some(conn), Some(found)) if archive_into_postgres => archive_replaces(conn.as_ref(), path, &found, &run_base, picked).await,
+        _ => None,
+    }
+    .map(super::replace::sealed);
+    if let Some(r) = &replaces {
+        super::replace::keep(r);
+    }
     let stem = path.file_name().map(|n| n.to_string_lossy().into_owned());
     let max = to.as_ref().map_or(inspect::PG_NAME_BYTES, |t| name_bytes(t.kind));
     let suggested = inspect::suggested_name(read.database.as_deref(), read.made.as_deref(), stem.as_deref(), &taken, max);
@@ -296,14 +316,43 @@ pub(super) async fn replaces(conn: &dyn Connection, path: &std::path::Path, comp
 pub(super) async fn whole_replaces(conn: &dyn Connection, path: &std::path::Path, compressed: bool) -> Option<Replaces> {
     let file = path.to_owned();
     let made = tokio::task::spawn_blocking(move || dbee_dump::plan::whole_objects(&file, compressed)).await.ok()?.ok()?;
-    let mut objects = made.objects;
-    objects.truncate(dbee_dump::plan::WHOLE_OBJECTS_MAX);
-    let mut made = made.made;
-    made.truncate(dbee_dump::plan::WHOLE_OBJECTS_MAX);
-    let existed = super::replace::whole::existing(conn, &made).await.ok()?;
-    let refused = super::replace::whole::outside_dependents(conn, &made).await.ok()?;
-    let lost = super::replace::whole::lost(conn, &made).await.ok()?;
-    let set = super::replace::whole::tables_of(conn, &made).await.ok()?;
+    whole_replaces_of(conn, &made).await
+}
+
+/// [`whole_replaces`] of the archive at `path`, as `found`'s `pg_restore --clean --if-exists
+/// --schema-only` writes it (in a run folder of its own under `run_base`); `None` also when the tool fails.
+async fn archive_replaces(
+    conn: &dyn Connection,
+    path: &std::path::Path,
+    found: &dbee_dump::tools::Found,
+    run_base: &std::path::Path,
+    picked: Option<&dbee_dump::pick::Picked>,
+) -> Option<Replaces> {
+    let run = dbee_dump::secrets::RunDir::create(run_base).ok()?;
+    let r = super::import::restore_start(&run, found, path, &super::replace::whole::RESTORE_MADE, picked).ok()?;
+    let (out, ended, shown) = (r.out, r.ended, r.shown);
+    let read = tokio::task::spawn_blocking(move || dbee_dump::plan::whole_objects_in(out)).await.ok()?;
+    if super::import::restore_failed(&ended, &shown).is_some() {
+        return None;
+    }
+    whole_replaces_of(conn, &read.ok()?).await.map(|r| with_picked(r, picked))
+}
+
+/// `r` naming the tables `picked` restores, when tables are picked.
+pub(super) fn with_picked(r: Replaces, picked: Option<&dbee_dump::pick::Picked>) -> Replaces {
+    let picked = picked.map(|p| p.tables.iter().map(|(schema, name)| dbee_core::TableRef { schema: schema.clone(), name: name.clone() }).collect());
+    Replaces { picked, ..r }
+}
+
+/// [`whole_replaces`] of what a whole dump makes, read before (`file`).
+pub(super) async fn whole_replaces_of(conn: &dyn Connection, file: &dbee_dump::plan::WholeFile) -> Option<Replaces> {
+    let max = dbee_dump::plan::WHOLE_OBJECTS_MAX;
+    let objects = file.objects.get(..max.min(file.objects.len())).unwrap_or_default();
+    let made = file.made.get(..max.min(file.made.len())).unwrap_or_default();
+    let existed = super::replace::whole::existing(conn, made).await.ok()?;
+    let refused = super::replace::whole::outside_dependents(conn, made).await.ok()?;
+    let lost = super::replace::whole::lost(conn, made).await.ok()?;
+    let set = super::replace::whole::tables_of(conn, made).await.ok()?;
     let rows_of: Vec<String> = set.iter().map(super::replace::Rel::shown).collect();
     let code = if set.is_empty() { Replaces::default() } else { users_code(conn, &set).await? };
     Some(Replaces {

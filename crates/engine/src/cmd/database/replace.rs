@@ -60,6 +60,10 @@ pub(super) struct Replace {
     pub schema: Option<String>,
     /// The token of the inspection the user confirmed (`replaces.token`); `None`: no check.
     pub confirmed: Option<String>,
+    /// Where `pg_restore` is looked for, for an archive; `None` when the connection is gone.
+    pub restore: Option<super::import::Restore>,
+    /// The tables picked from an archive; `None`: all of it.
+    pub tables: Option<Vec<dbee_core::TableRef>>,
 }
 
 /// Starts the replace job; the command answers `Started` at once.
@@ -87,8 +91,27 @@ pub(super) fn start(s: &mut Session, plan: Replace) -> Result<Outcome, EngineErr
     if let Some(c) = s.state.connection_mut(Which::Id(plan.connection)) {
         c.replacing = Some((job, database));
     }
+    let connection = plan.connection;
     let work = move |_: crate::JobId| async move { run(plan, side, &stop, &progress).await };
-    Ok(Outcome::Started(crate::transfers::start(s, "database.import", t, work, |_| {})))
+    // Once the replace has committed, the open table tabs of the connection show the rows it
+    // has now (a tab with staged edits keeps them and its rows).
+    let then = move |s: &mut Session| {
+        let tabs: Vec<crate::TabId> = s
+            .state
+            .tabs
+            .iter()
+            .filter_map(|t| match t {
+                crate::Tab::Table(t) if t.connection == connection => Some(t.id),
+                _ => None,
+            })
+            .collect();
+        for tab in tabs {
+            if let Err(e) = crate::cmd::table::reload_tab(s, tab) {
+                log::info!("a table tab was not reloaded after a replace: {}", e.code());
+            }
+        }
+    };
+    Ok(Outcome::Started(crate::transfers::start(s, "database.import", t, work, then)))
 }
 
 async fn run(plan: Replace, side: SideConnect, stop: &Stop, progress: &Progress) -> Result<Json, Failed> {
@@ -98,6 +121,18 @@ async fn run(plan: Replace, side: SideConnect, stop: &Stop, progress: &Progress)
         Err(e) => Err(e.to_string()),
     };
     let facts = read.map_err(|os| read_failed(plan.path.clone(), os))?;
+    if plan.tables.is_some() && (facts.kind != dbee_dump::inspect::Kind::PgArchive || facts.data_only) {
+        return Err(crate::cmd::bad("tables are picked only from a PostgreSQL archive that makes them: import the whole file").into());
+    }
+    if facts.kind == dbee_dump::inspect::Kind::PgArchive && facts.compressed {
+        return Err(crate::cmd::bad("pg_restore does not read a gzipped archive: unzip it, then replace from the archive").into());
+    }
+    if facts.kind == dbee_dump::inspect::Kind::PgArchive && facts.data_only {
+        return Err(crate::cmd::bad(
+            "an archive of rows only does not replace the rows of tables: export the rows as SQL, or replace from an archive of the whole database",
+        )
+        .into());
+    }
     // A dump that makes objects replaces them; a file of rows replaces rows.
     if !facts.data_only && facts.engine == Some("PostgreSQL") && facts.tool.as_ref().is_none_or(|(t, _)| t != "dbee") {
         return whole::run(&plan, &facts, side, stop, progress).await;
@@ -280,7 +315,7 @@ async fn checked_tables(conn: &dyn Connection, schema: &str, named: Vec<Named>) 
     let refused = |name: &str, why: String| {
         let dependent =
             Dependent { kind: "table".into(), schema: Some(schema.to_owned()), name: name.to_owned(), depends_on: String::new(), change: None };
-        let what = Words::new("checkTable", why.clone());
+        let what = Words::new("checkTable", what_to_do("checkTable"));
         Failed::from(DatabaseError::ReplaceRefused { objects: vec![dependent], what_to_do: what }.into_error(format!("{why}; nothing was imported.")))
     };
     let mut tables = Vec::with_capacity(named.len());
@@ -413,10 +448,28 @@ pub(super) async fn relations(conn: &dyn Connection, schema: &str, tables: &[Str
     Ok(out)
 }
 
-/// The refusal of a replace before anything changes: `objects`, and why.
+/// The refusal of a replace before anything changes: `objects`, and why; `whatToDo` says what
+/// the user can do about it.
 pub(super) fn refused(objects: Vec<Dependent>, code: &str, why: String) -> Failed {
-    let what = Words::new(code, why.clone());
+    let what = Words::new(code, what_to_do(code));
     Failed::from(DatabaseError::ReplaceRefused { objects, what_to_do: what }.into_error(format!("{why}; nothing was imported.")))
+}
+
+/// What the user can do about a refused replace of `code`.
+fn what_to_do(code: &str) -> &'static str {
+    match code {
+        "otherSchema" => "Choose a schema of your own as SCHEMA, the one the file's tables are in.",
+        "checkTable" => "Choose the schema that has the file's tables as SCHEMA, or import the file into a new database.",
+        "dropRule" => "Drop the rule first, or import the file into a new database.",
+        "checkSequence" => "Choose the schema that has the sequence as SCHEMA, or remove the file's setval line for it.",
+        "fillReferencingTables" => "Export the referencing tables' rows too and import them together, or empty those tables first.",
+        "rowsKept" => "Disable the trigger that keeps the rows, import again, then enable it.",
+        "exportDependents" => "Export those objects together with the rest, or drop them first; then inspect the file again.",
+        "useCleanFile" => {
+            "Export the database again as an archive with Export Database…, or with pg_dump --clean, or import the file into a new database."
+        }
+        _ => "Inspect the file again and confirm what it shows.",
+    }
 }
 
 /// Checks everything the file and the catalog say before anything changes, and decides what
@@ -505,8 +558,10 @@ async fn no_outside_keys(conn: &dyn Connection, set: &[Rel]) -> Result<(), Faile
     objects.dedup();
     let Some(one) = objects.first() else { return Ok(()) };
     let why = format!(
-        "The foreign key {} references {}, whose rows the file replaces: a file of rows replaces only tables no other table references",
-        one.name, one.depends_on
+        "The foreign key {}.{} references {}, whose rows the file replaces: a file of rows replaces only tables no other table references",
+        one.schema.as_deref().unwrap_or_default(),
+        one.name,
+        one.depends_on
     );
     Err(refused(objects, "fillReferencingTables", why))
 }

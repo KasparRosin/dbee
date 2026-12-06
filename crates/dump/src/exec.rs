@@ -367,6 +367,16 @@ pub async fn run_piped(x: Exec<'_>, out: Box<dyn Read + Send>) -> Result<Done, E
     .await
 }
 
+/// [`run_piped`] on a PostgreSQL connection whose transaction the caller has begun, as
+/// [`run_begun`] runs a file.
+pub async fn run_piped_begun(x: Exec<'_>, out: Box<dyn Read + Send>) -> Result<Done, ExecError> {
+    run_reading(x, &[], &[], true, move |tx| {
+        let n = Arc::new(AtomicU64::new(0));
+        read_from(Box::new(Counted { inner: out, n: Arc::clone(&n) }), &n, &tx);
+    })
+    .await
+}
+
 /// The run itself, its bytes from `reader` (on a blocking thread) into the channel it is given.
 async fn run_reading(
     x: Exec<'_>,
