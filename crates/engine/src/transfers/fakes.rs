@@ -1787,6 +1787,13 @@ fn database_import(s: &mut Session, params: &Json, st: Settings) -> Result<Outco
             r.insert("gone".into(), json!(gone));
         }
         m.insert("replaced".into(), replaced);
+        // A pick into a new database names what it leaves out of a picked table.
+        let picks = !replace && ctx.kind == DbKind::Postgres && params.get("tables").is_some_and(Json::is_array);
+        let left_out = json!({ "count": 1, "listed": [{
+            "kind": "policy", "schema": "public", "name": "orders by_customer",
+            "why": "it needs the table public.customers, which is not picked",
+        }] });
+        m.insert("pickLeftOut".into(), if picks { left_out } else { Json::Null });
     }
     let statements = ["CREATE TABLE public.orders", "COPY public.orders", "CREATE INDEX orders_placed_idx", "ALTER TABLE public.invoices"];
     let plan = Plan {

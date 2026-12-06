@@ -460,7 +460,21 @@ async fn into_new(
         "tool": restore.as_ref().map(|(_, f)| super::ToolChosen { tool: "pg_restore".into(), path: f.path_of("pg_restore").display().to_string(), ..tools::chosen_of(f) }),
         "replaced": Json::Null,
         "picked": picked.map(picked_json),
+        "pickLeftOut": picked.map(left_out_json),
     }))
+}
+
+/// What a pick leaves out of a new database because it also needs a table or view that is not
+/// picked: `{count, listed: [{kind, schema, name, why}]}`, `name` as the archive names it (one
+/// on a table as `<table> <name>`).
+pub(super) fn left_out_json(p: &Picked) -> Json {
+    let kind = |desc: &str| match desc {
+        "FK CONSTRAINT" => "foreign key".to_owned(),
+        other => other.to_lowercase(),
+    };
+    let listed: Vec<Json> =
+        p.left_out.iter().map(|u| json!({ "kind": kind(&u.desc), "schema": u.schema, "name": u.name, "why": u.why })).collect();
+    json!({ "count": p.left_out_count, "listed": listed })
 }
 
 /// The tables a pick restores, as the answer names them.

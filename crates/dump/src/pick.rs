@@ -69,7 +69,16 @@ pub struct Picked {
     /// The tables restored, `(schema, name)`, in the archive's order: those picked and the
     /// partitions they bring.
     pub tables: Vec<(String, String)>,
+    /// What belongs to a restored table and is left out because it also needs a table or view
+    /// that is not restored (a policy, a rule, a trigger, a foreign key …), in the archive's
+    /// order, at most [`LEFT_OUT_LISTED`]; `why` names what it needs.
+    pub left_out: Vec<Unplaced>,
+    /// How many such entries there are, listed or not.
+    pub left_out_count: usize,
 }
+
+/// The most entries [`Picked::left_out`] lists.
+pub const LEFT_OUT_LISTED: usize = 100;
 
 /// The `--use-list` for the tables `picked` (`(schema, name)`) of the archive whose table of
 /// contents is `toc`, or what cannot be placed.
@@ -188,6 +197,19 @@ pub fn use_list(toc: &[TocEntry], picked: &[(String, String)]) -> Result<Picked,
             break;
         }
     }
+    // What belongs to a restored table itself and was not let in: it needs something unpicked.
+    let mut left_out = Vec::new();
+    let mut left_out_count = 0usize;
+    for e in toc.iter().filter(|e| BELONGS.contains(&e.desc.as_str()) && !set.contains(&e.id) && e.deps.iter().any(|d| tables.contains(d))) {
+        left_out_count += 1;
+        if left_out.len() < LEFT_OUT_LISTED {
+            let why = match needs(e, &set, &by_id) {
+                Err(r) => format!("it needs the {} {}.{}, which is not picked", r.desc.to_lowercase(), r.namespace, r.tag),
+                Ok(_) => "it needs a table or view that is not picked".to_owned(),
+            };
+            left_out.push(Unplaced { desc: e.desc.clone(), schema: e.namespace.clone(), name: e.tag.clone(), why });
+        }
+    }
     let mut list = String::new();
     let mut restored = Vec::new();
     for e in toc {
@@ -198,7 +220,7 @@ pub fn use_list(toc: &[TocEntry], picked: &[(String, String)]) -> Result<Picked,
             restored.push((e.namespace.clone(), e.tag.clone()));
         }
     }
-    Ok(Picked { list, tables: restored })
+    Ok(Picked { list, tables: restored, left_out, left_out_count })
 }
 
 /// The entries not in `set` that depend, at any depth through entries not in `set`, on a table or
@@ -299,6 +321,32 @@ mod tests {
         let p = pick(&shop(), &[("sc", "p")]).unwrap();
         assert_eq!(ids(&p.list), [1, 2, 3, 4, 5, 6, 9, 10, 13, 14, 15, 16]);
         assert_eq!(p.tables, [("sc".to_owned(), "p".to_owned())]);
+    }
+
+    /// What belongs to a picked table and also needs an unpicked one (a foreign key, a policy,
+    /// a rule) is left out and named with what it needs; a view on the table is not its own and
+    /// is not named, nor is what belongs to an unpicked table.
+    #[test]
+    fn a_pick_names_what_it_leaves_out_of_a_picked_table() {
+        let mut toc = shop();
+        toc.push(e(20, "POLICY", "sc", "c pol", &[7, 8]));
+        toc.push(e(21, "RULE", "sc", "c audit", &[7, 8]));
+        toc.push(e(22, "COMMENT", "sc", "POLICY pol ON c", &[20]));
+        let p = pick(&toc, &[("sc", "c")]).unwrap();
+        let named: Vec<(&str, &str, &str)> = p.left_out.iter().map(|u| (u.desc.as_str(), u.name.as_str(), u.why.as_str())).collect();
+        assert_eq!(
+            named,
+            [
+                ("FK CONSTRAINT", "c c_p_fkey", "it needs the table sc.p, which is not picked"),
+                ("POLICY", "c pol", "it needs the table sc.other, which is not picked"),
+                ("RULE", "c audit", "it needs the table sc.other, which is not picked"),
+            ]
+        );
+        assert_eq!(p.left_out_count, 3);
+        let p = pick(&toc, &[("sc", "c"), ("sc", "p"), ("sc", "other")]).unwrap();
+        assert_eq!((p.left_out.len(), p.left_out_count), (0, 0), "{:?}", p.left_out);
+        let p = pick(&toc, &[("sc", "p")]).unwrap();
+        assert_eq!(p.left_out_count, 0, "{:?}", p.left_out);
     }
 
     /// A foreign key comes only when both of its tables do.
