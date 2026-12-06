@@ -949,18 +949,24 @@ fn records(path: &Path, kind: FileKind, delimiter: Option<u8>, encoding: Encodin
         }
         FileKind::Json | FileKind::Jsonl => {
             let columns = columns.to_vec();
-            let align = move |rec: dbee_core::formats::json::JsonRecord| {
+            // A key outside `columns` (first met past the part of the file the columns were read
+            // from) fails the import: its values are not dropped without a word.
+            let align = move |rec: dbee_core::formats::json::JsonRecord| -> Result<(u64, u64, Vec<RawValue>), ReadError> {
                 let mut fields = rec.fields;
                 let values =
                     columns.iter().map(|c| fields.iter().position(|(k, _)| k == c).map_or(RawValue::Null, |at| fields.swap_remove(at).1)).collect();
-                (rec.row, rec.line, values)
+                if let Some((key, _)) = fields.into_iter().next() {
+                    let key = key.chars().take(200).collect();
+                    return Err(ReadError { row: Some(rec.row), line: rec.line, byte: 1, kind: ReadErrorKind::UnknownKey(key) });
+                }
+                Ok((rec.row, rec.line, values))
             };
             if kind == FileKind::Json {
                 let mut r = JsonReader::new(source, ReadLimits::FILE)?;
-                Box::new(move || Ok(r.next_record()?.map(&align)))
+                Box::new(move || r.next_record()?.map(&align).transpose())
             } else {
                 let mut r = JsonLinesReader::new(source, ReadLimits::FILE)?;
-                Box::new(move || Ok(r.next_record()?.map(&align)))
+                Box::new(move || r.next_record()?.map(&align).transpose())
             }
         }
     };

@@ -97,6 +97,9 @@ pub enum ReadErrorKind {
     Syntax(&'static str),
 }
 
+    /// A JSON record with a key that the records read to find the file's columns do not have:
+    /// no column takes its value.
+    UnknownKey(String),
 /// Where a file could not be read and why: the record (1-based, the CSV header not counted; `None`
 /// before the first, as in the header), the line, and the byte in that line (both 1-based), as the
 /// import page shows them.
@@ -144,6 +147,11 @@ impl fmt::Display for ReadError {
         match self.row {
             Some(row) => write!(f, " (row {row}, line {}, byte {})", self.line, self.byte),
             None => write!(f, " (line {}, byte {})", self.line, self.byte),
+            K::UnknownKey(k) => write!(
+                f,
+                "the object has the key {k:?}, which the part of the file read to find its columns does not have, so its values would be lost: \
+                 give that key a value or null in the file's first object, and preview the file again"
+            )?,
         }
     }
 }
