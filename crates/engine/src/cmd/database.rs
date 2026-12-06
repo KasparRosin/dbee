@@ -19,6 +19,7 @@ mod my_import;
 mod replace;
 mod sqlite_export;
 mod sqlite_import;
+mod sqlite_replace;
 mod tools;
 
 #[cfg(feature = "fakes")]
@@ -56,7 +57,7 @@ pub(crate) const SPECS: &[CommandSpec] = &[
         label: "Import Database…",
         menu: &["File"],
         shortcut: None,
-        params: "{connection?, path, into: \"new\" | \"replace\", name?, file?, database?, schema?, tables?: [{schema, table}], keepOwners?, dialog?}",
+        params: "{connection?, path, into: \"new\" | \"replace\", name?, file?, database?, schema?, tables?: [{schema, table}], keepOwners?, confirmed?, dialog?}",
         enabled: import_enabled,
         run: import,
         journal: false,
@@ -288,6 +289,13 @@ pub enum DatabaseError {
     /// `forwardRefused`: the SSH server did not carry the tool's connection to `host:port` (it
     /// refused the target, or could not reach it); `message` is its reason.
     ForwardRefused { host: String, port: u16, message: String },
+    /// `viewBroken`: a view that read before the replace fails after it (SQLite); nothing is
+    /// committed. `error` is the database's words.
+    ViewBroken { view: String, error: String },
+    /// `triggerBroken`: the triggers of a table the file does not make compiled before the
+    /// replace and fail to after it (SQLite); nothing is committed. `error` is the database's
+    /// words.
+    TriggerBroken { table: String, triggers: Vec<String>, error: String },
 }
 
 impl DatabaseError {
@@ -305,6 +313,8 @@ impl DatabaseError {
             DatabaseError::ForeignKeyFails(_) => "foreignKeyFails",
             DatabaseError::ReplaceRunning { .. } => "replaceRunning",
             DatabaseError::ForwardRefused { .. } => "forwardRefused",
+            DatabaseError::ViewBroken { .. } => "viewBroken",
+            DatabaseError::TriggerBroken { .. } => "triggerBroken",
         }
     }
 
@@ -845,6 +855,13 @@ fn import(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
             run_base: s.allowed_dirs.as_ref().and_then(|d| d.first().cloned()).unwrap_or_else(std::env::temp_dir),
         });
         return replace::start(s, replace::Replace { connection: id, path, schema, confirmed, restore, tables });
+    }
+    if kind == Some(DbKind::Sqlite) && into == "replace" {
+        if let Some(why) = replace_refused(s, id) {
+            let message = why.message.clone();
+            return Err(DatabaseError::ReplaceRefused { objects: Vec::new(), what_to_do: why }.into_error(message));
+        }
+        return sqlite_replace::start(s, sqlite_replace::Replace { connection: id, path, confirmed });
     }
     if kind == Some(DbKind::Sqlite) && into == "new" {
         let file = file.ok_or_else(|| bad("`file` is required for a new SQLite database file (an absolute path)"))?;

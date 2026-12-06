@@ -268,6 +268,11 @@ fn fake_import_preview_gives_the_canned_draft() {
     // The named canned drafts.
     arm(&mut s, json!({ "preview": "notUtf8" }));
     assert_eq!(preview(&mut s, json!({})).unwrap()["encoding"], json!({ "notUtf8": { "line": 3, "byte": 17 } }));
+    // A cut file: `cut` on the encoding and on the problem.
+    arm(&mut s, json!({ "preview": "cut" }));
+    let draft = preview(&mut s, json!({})).unwrap();
+    assert_eq!(draft["encoding"], json!({ "notUtf8": { "line": 3, "byte": 17, "cut": "character" } }));
+    assert_eq!(draft["scan"]["problems"][0]["cut"], "quotedField", "{draft}");
     arm(&mut s, json!({ "preview": "problems" }));
     let problems = &preview(&mut s, json!({})).unwrap()["scan"]["problems"];
     assert_eq!(keys(&problems[0]), ["column", "line", "message", "row"]);

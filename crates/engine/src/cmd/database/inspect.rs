@@ -182,6 +182,15 @@ pub(super) fn inspect_file(s: &mut Session, params: &crate::Json) -> Result<Outc
         _ => None,
     };
     let run_base = s.allowed_dirs.as_ref().and_then(|d| d.first().cloned()).unwrap_or_else(std::env::temp_dir);
+    // An open SQLite database: what a replace with a SQLite dump would do to it.
+    let sqlite = match (id, &to) {
+        (Some(id), Some(t)) if t.kind == DbKind::Sqlite => {
+            let file = s.state.connection(Which::Id(id)).and_then(|c| c.config.file.clone());
+            let driver = crate::cmd::connection::driver_for(&s.drivers, DbKind::Sqlite).ok();
+            file.zip(driver).map(|(file, driver)| (driver, file, s.allowed_dirs.clone()))
+        }
+        _ => None,
+    };
     let job = s.spawn_job("database.inspectFile", async move {
         let file = path.clone();
         let read = tokio::task::spawn_blocking(move || inspect::inspect(&file)).await;
@@ -189,21 +198,35 @@ pub(super) fn inspect_file(s: &mut Session, params: &crate::Json) -> Result<Outc
             Ok(r) => r,
             Err(e) => Err(e.to_string()),
         };
-        let r = match read {
-            // Tables picked from an archive: what a replace of them would do, or why they cannot
-            // be picked, as the import answers it.
-            Ok(read) => match &tables {
-                Some(t) => match super::import::pick(&path, read.kind, t).await {
-                    Ok(picked) => Ok(finish(read, to, lister, ask, &path, schema, run_base, Some(&picked)).await),
-                    Err(e) => Err(e),
-                },
-                None => Ok(finish(read, to, lister, ask, &path, schema, run_base, None).await),
-            },
-            Err(os) => Err(read_failed(path, os)),
+        let (said, r) = match read {
+            Ok(read) => {
+                let said = match sqlite {
+                    Some((driver, db, allowed)) if read.kind == Kind::SqliteSql && !read.data_only => {
+                        super::sqlite_replace::inspect(driver, db, allowed, path.clone(), read.compressed).await
+                    }
+                    _ => None,
+                };
+                // Tables picked from an archive: what a replace of them would do, or why they
+                // cannot be picked, as the import answers it.
+                let finished = match &tables {
+                    Some(t) => match super::import::pick(&path, read.kind, t).await {
+                        Ok(picked) => Ok(finish(read, to, lister, ask, &path, schema, run_base, Some(&picked)).await),
+                        Err(e) => Err(e),
+                    },
+                    None => Ok(finish(read, to, lister, ask, &path, schema, run_base, None).await),
+                };
+                (said, finished)
+            }
+            Err(os) => (None, Err(read_failed(path, os))),
         };
         let apply: crate::Apply = Box::new(move |_: &mut Session| {
             let facts = r?;
-            serde_json::to_value(&facts).map_err(|e| EngineError::Internal { id: "database.inspectFile".into(), msg: e.to_string() })
+            let internal = |e: serde_json::Error| EngineError::Internal { id: "database.inspectFile".into(), msg: e.to_string() };
+            let mut v = serde_json::to_value(&facts).map_err(internal)?;
+            if let (Some(said), Some(o)) = (said, v.as_object_mut()) {
+                o.insert("replaces".into(), serde_json::to_value(&said).map_err(internal)?);
+            }
+            Ok(v)
         });
         apply
     });

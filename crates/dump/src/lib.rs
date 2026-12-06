@@ -18,5 +18,6 @@ pub mod pick;
 pub mod plan;
 pub mod run;
 pub mod secrets;
+pub mod sqlite_plan;
 pub mod tls;
 pub mod tools;

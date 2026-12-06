@@ -47,7 +47,7 @@ pub(crate) const SPECS: &[CommandSpec] = &[CommandSpec {
     label: "Fake Transfers (test)",
     menu: &[],
     shortcut: None,
-    params: "{ms? = 3000, rows? = 48210, total?: n | null, items?, object?, step?: \"committing\" | \"swapping\" | \"undoing\" | \"cleaning\" | [step] | null, stepMs? = 800, stopStep?: \"undoing\" | \"cleaning\" | null, stopMs? = 1000, previewMs? = 150, fail?: {code, afterMs?, known?, object?, count?, serverCode?, why?}, warnings?: [\"sequenceNotAdvanced\" | \"contentlessFullText\" | \"settingDropped\" | \"routineGrantsNotKept\" | \"foreignKeyDamagedBefore\" | \"viewBrokenBefore\"], preview?: \"table\" | \"newTable\" | \"notUtf8\" | \"problems\" | \"needsValue\" | ImportDraft, tools?: \"found\" | \"missing\" | \"sandboxed\" | \"refused\" | \"picked\", facts?: \"plain\" | \"archive\" | \"dataOnly\" | \"compressed\" | \"incomplete\" | \"mismatch\" | \"olderTarget\", dialogs?: {<dialog name>: {<data key>: value}}, leftover?: target}",
+    params: "{ms? = 3000, rows? = 48210, total?: n | null, items?, object?, step?: \"committing\" | \"swapping\" | \"undoing\" | \"cleaning\" | [step] | null, stepMs? = 800, stopStep?: \"undoing\" | \"cleaning\" | null, stopMs? = 1000, previewMs? = 150, fail?: {code, afterMs?, known?, object?, count?, serverCode?, why?}, warnings?: [\"sequenceNotAdvanced\" | \"contentlessFullText\" | \"settingDropped\" | \"routineGrantsNotKept\" | \"foreignKeyDamagedBefore\" | \"viewBrokenBefore\"], preview?: \"table\" | \"newTable\" | \"notUtf8\" | \"cut\" | \"problems\" | \"needsValue\" | ImportDraft, tools?: \"found\" | \"missing\" | \"sandboxed\" | \"refused\" | \"picked\", facts?: \"plain\" | \"archive\" | \"dataOnly\" | \"compressed\" | \"incomplete\" | \"mismatch\" | \"olderTarget\", dialogs?: {<dialog name>: {<data key>: value}}, leftover?: target}",
     enabled: cmd::always,
     run: arm,
     journal: false,
@@ -117,7 +117,7 @@ const KNOWN: &[Cause] = &[
     Cause::DatabaseMissing,
 ];
 
-const PREVIEWS: &[&str] = &["table", "newTable", "notUtf8", "problems", "needsValue"];
+const PREVIEWS: &[&str] = &["table", "newTable", "notUtf8", "cut", "problems", "needsValue"];
 const TOOLS: &[&str] = &["found", "missing", "unknownSystem", "noVersion", "sandboxed", "refused", "picked", "notTrusted", "notAnswered"];
 const FACTS: &[&str] = &["plain", "archive", "dataOnly", "compressed", "incomplete", "mismatch", "olderTarget", "replaceRefused"];
 
@@ -903,7 +903,7 @@ fn failure(fail: &Fail, ctx: &Ctx) -> (EngineError, Option<(String, String)>) {
             "Row 3: valid_from \"31.02.2026\" is not a date.".into(),
         ),
         "badFile" => transfer(
-            TransferError::BadFile { path, row: Some(7), line: Some(8), message: "row 7 has 4 fields; the header has 5".into() },
+            TransferError::BadFile { path, row: Some(7), line: Some(8), message: "row 7 has 4 fields; the header has 5".into(), cut: None },
             "The file cannot be read: row 7 has 4 fields; the header has 5.".into(),
         ),
         "file" => transfer(
@@ -1211,6 +1211,9 @@ fn warning(code: WarningCode) -> Warning {
             "billing.invoices_order_id_fkey",
             "billing.invoices_order_id_fkey already had rows that reference nothing before the import; it was added again without checking them.",
         ),
+        WarningCode::ForeignKeyDamagedInFile => {
+            ("main.child", "2 row(s) of the file's own tables reference nothing in the file (first: child → parent).")
+        }
         WarningCode::ViewBrokenBefore => {
             ("reporting.orders_summary", "reporting.orders_summary already failed before the import; it was left as it was.")
         }
@@ -1628,10 +1631,27 @@ fn canned_draft(name: &str, s: &Session) -> ImportDraft {
             draft.unused = Vec::new();
             draft.rows = draft.rows.into_iter().map(|r| r.into_iter().take(4).chain(std::iter::once(Some("house blend".into()))).collect()).collect();
         }
-        "notUtf8" => draft.encoding = EncodingFound::NotUtf8 { line: 3, byte: 17 },
+        "notUtf8" => draft.encoding = EncodingFound::NotUtf8 { line: 3, byte: 17, cut: None },
+        "cut" => {
+            draft.encoding = EncodingFound::NotUtf8 { line: 3, byte: 17, cut: Some(crate::cmd::import::Cut::Character) };
+            draft.scan.problems = vec![CellProblem {
+                row: 2,
+                line: Some(3),
+                byte: Some(12),
+                column: String::new(),
+                message: "the file ends in the middle of a quoted value that starts here: it was cut".into(),
+                cut: Some(crate::cmd::import::Cut::QuotedField),
+            }];
+        }
         "problems" => {
-            draft.scan.problems =
-                vec![CellProblem { row: 2, line: Some(3), byte: None, column: "price".into(), message: "\"2,8x\" is not a number".into() }];
+            draft.scan.problems = vec![CellProblem {
+                row: 2,
+                line: Some(3),
+                byte: None,
+                column: "price".into(),
+                message: "\"2,8x\" is not a number".into(),
+                cut: None,
+            }];
         }
         _ => {}
     }

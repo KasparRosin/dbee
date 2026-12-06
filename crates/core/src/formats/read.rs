@@ -68,6 +68,9 @@ pub enum ReadErrorKind {
     NotUtf8,
     /// A character the file's chosen encoding (named) does not hold.
     NotInEncoding(&'static str),
+    /// The file ends in the middle of a character of its encoding (named): a cut file, not
+    /// another encoding.
+    Cut(&'static str),
     /// The file starts with a UTF-16 byte order mark.
     Utf16,
     /// Nothing in the file: no header, no array, no object.
@@ -122,8 +125,9 @@ impl fmt::Display for ReadError {
         use ReadErrorKind as K;
         match &self.kind {
             K::Io(e) => return write!(f, "the file could not be read: {e}"),
-            K::NotUtf8 => write!(f, "byte {} of line {} is not UTF-8 text: choose the file's encoding", self.byte, self.line)?,
-            K::NotInEncoding(name) => write!(f, "byte {} of line {} is not {name} text: choose the file's encoding", self.byte, self.line)?,
+            K::NotUtf8 => f.write_str("a byte is not UTF-8 text: choose the file's encoding")?,
+            K::NotInEncoding(name) => write!(f, "a byte is not {name} text: choose the file's encoding")?,
+            K::Cut(name) => write!(f, "the file ends in the middle of a {name} character: it was cut")?,
             K::Utf16 => return f.write_str("the file is UTF-16 text: choose the UTF-16 encoding"),
             K::Empty => return f.write_str("the file holds no rows and no column names"),
             K::ValueTooLong { max } => write!(f, "a value is longer than {}", size(*max))?,
@@ -131,7 +135,7 @@ impl fmt::Display for ReadError {
             K::TooManyColumns { max } => write!(f, "a row has more than {max} values")?,
             K::TooDeep { max } => write!(f, "a value is nested more than {max} levels deep")?,
             K::Ragged { expected, found } => write!(f, "the row has {found} fields, where the header has {expected}")?,
-            K::OpenQuote => f.write_str("a quoted field is not closed before the end of the file")?,
+            K::OpenQuote => f.write_str("the file ends in the middle of a quoted value that starts here: it was cut")?,
             K::AfterQuote => f.write_str("a quoted field has text after its closing quote")?,
             K::DuplicateKey(k) => write!(f, "the object has the key {k:?} twice")?,
             K::NotAnObject => f.write_str("the row is not a JSON object")?,
@@ -215,6 +219,11 @@ impl<R: Read> Input<R> {
         self.line
     }
 
+    /// The line and the byte in the line of the next byte.
+    pub(crate) fn place(&self) -> (u64, u64) {
+        (self.line, self.byte)
+    }
+
     /// Reads more bytes after those not yet taken, moving them to the front when the buffer is full.
     fn fill_more(&mut self) -> Result<(), ReadError> {
         if self.end == self.buf.len() {
@@ -237,7 +246,8 @@ impl<R: Read> Input<R> {
                 Err(e) => {
                     // A decoded file's text stops where its encoding does not hold a character.
                     if let Some(at) = e.get_ref().and_then(|inner| inner.downcast_ref::<crate::formats::encoding::NotInEncoding>()) {
-                        return Err(ReadError { row: None, line: at.line, byte: at.byte, kind: ReadErrorKind::NotInEncoding(at.encoding) });
+                        let kind = if at.cut { ReadErrorKind::Cut(at.encoding) } else { ReadErrorKind::NotInEncoding(at.encoding) };
+                        return Err(ReadError { row: None, line: at.line, byte: at.byte, kind });
                     }
                     return Err(self.error(None, ReadErrorKind::Io(e.to_string())));
                 }
@@ -259,11 +269,13 @@ impl<R: Read> Input<R> {
     }
 
     /// Takes the next byte; `None` at the end of the file. A byte that breaks UTF-8 is
-    /// [`ReadErrorKind::NotUtf8`] at its place, as is a character the file's end cuts.
+    /// [`ReadErrorKind::NotUtf8`] at its place; a character the file's end cuts is
+    /// [`ReadErrorKind::Cut`] where it starts.
     pub(crate) fn next(&mut self, row: Option<u64>) -> Result<Option<u8>, ReadError> {
         let Some(b) = self.peek()? else {
             if self.utf8.0 > 0 {
-                return Err(self.not_utf8(row));
+                let (line, byte) = self.started;
+                return Err(ReadError { row, line, byte, kind: ReadErrorKind::Cut("UTF-8") });
             }
             return Ok(None);
         };
@@ -378,12 +390,31 @@ mod tests {
             // Not UTF-8: where the byte is.
             let e = all(b"ab\ncd\xFFe", step).unwrap_err();
             assert_eq!((e.line, e.byte, e.kind), (2, 3, ReadErrorKind::NotUtf8), "step {step}");
-            for bad in [&b"\xC0\xAF"[..], b"\xED\xA0\x80", b"\xF4\x90\x80\x80", b"\xE2\x82", b"\x80", b"\xF8"] {
+            for bad in [&b"\xC0\xAF"[..], b"\xED\xA0\x80", b"\xF4\x90\x80\x80", b"\xE2\x82x", b"\x80", b"\xF8"] {
                 assert_eq!(all(bad, step).unwrap_err().kind, ReadErrorKind::NotUtf8, "{bad:?}");
+            }
+            // A character the file's end cuts, where it starts: the file was cut.
+            for cut in [&b"ab\nc\xC3"[..], b"ab\nc\xE2\x82", b"ab\nc\xF0\x9F\x90"] {
+                let e = all(cut, step).unwrap_err();
+                assert_eq!((e.line, e.byte, e.kind), (2, 2, ReadErrorKind::Cut("UTF-8")), "{cut:?} step {step}");
+                // The same bytes and one more character: not cut, a wrong byte.
+                let more = [cut, b"x"].concat();
+                assert_eq!(all(&more, step).unwrap_err().kind, ReadErrorKind::NotUtf8, "{more:?} step {step}");
             }
             assert_eq!(all(b"\xFF\xFEa\0", step).unwrap_err().kind, ReadErrorKind::Utf16);
             assert_eq!(all(b"", step), Ok((Vec::new(), 1)));
         }
+    }
+
+    /// What an encoding error says leaves its place to `line` and `byte`.
+    #[test]
+    fn encoding_errors_do_not_repeat_their_place() {
+        for kind in [ReadErrorKind::NotUtf8, ReadErrorKind::NotInEncoding("UTF-16"), ReadErrorKind::Cut("UTF-16"), ReadErrorKind::OpenQuote] {
+            let e = ReadError { row: None, line: 3, byte: 11, kind };
+            assert!(!e.what().contains("11") && !e.what().contains('3'), "{}", e.what());
+        }
+        let e = ReadError { row: None, line: 3, byte: 11, kind: ReadErrorKind::Cut("UTF-16") };
+        assert_eq!(e.what(), "the file ends in the middle of a UTF-16 character: it was cut");
     }
 
     #[test]
