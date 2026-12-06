@@ -274,7 +274,16 @@ fn pragma(s: &Toks<'_>) -> Verdict {
     let integer = equals && n == number_at + 1 && s.kind(number_at) == Some(TokenKind::Number);
     match name.as_str() {
         "foreign_keys" if s.text(2) == Some("=") && n == 4 && s.is(3, "OFF") => Verdict::Drop { why: FRAMING },
-        "user_version" | "application_id" if integer && s.text(number_at).is_some_and(|t| t.bytes().all(|b| b.is_ascii_digit())) => Verdict::Pass,
+        "user_version" | "application_id" if integer && s.text(number_at).is_some_and(|t| t.bytes().all(|b| b.is_ascii_digit())) => {
+            // SQLite stores a signed 32-bit integer, and 0 for a value outside it.
+            let negative = number_at == 4 || s.text(2) == Some("=-");
+            let value = s.text(number_at).and_then(|t| t.parse::<i64>().ok()).map(|v| if negative { -v } else { v });
+            if value.is_some_and(|v| i32::try_from(v).is_ok()) {
+                Verdict::Pass
+            } else {
+                Verdict::Refuse { why: format!("PRAGMA {name} is set to a number SQLite cannot store (it takes -2147483648 to 2147483647)") }
+            }
+        }
         _ => Verdict::Refuse { why: format!("PRAGMA {name} is not something a SQLite dump may contain") },
     }
 }
