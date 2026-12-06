@@ -769,7 +769,10 @@ fn find_tools(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
             let state = looked.map_err(|e| internal(e.to_string()))?.state;
             let result = serde_json::to_value(&state).map_err(|e| internal(e.to_string()))?;
             s.state.tools.retain(|(c, _)| *c != id);
-            if s.state.connection(Which::Id(id)).is_some() {
+            // A tool that did not answer in time may on a less busy moment: not kept, so the
+            // next export or LOOK AGAIN asks it again.
+            let unanswered = state.found.iter().any(|f| f.why.as_ref().is_some_and(|w| w.code == "notAnswered"));
+            if s.state.connection(Which::Id(id)).is_some() && !unanswered {
                 s.state.tools.push((id, state));
             }
             Ok(result)

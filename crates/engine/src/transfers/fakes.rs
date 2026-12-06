@@ -118,7 +118,7 @@ const KNOWN: &[Cause] = &[
 ];
 
 const PREVIEWS: &[&str] = &["table", "newTable", "notUtf8", "problems", "needsValue"];
-const TOOLS: &[&str] = &["found", "missing", "sandboxed", "refused", "picked"];
+const TOOLS: &[&str] = &["found", "missing", "sandboxed", "refused", "picked", "notTrusted", "notAnswered"];
 const FACTS: &[&str] = &["plain", "archive", "dataOnly", "compressed", "incomplete", "mismatch", "olderTarget"];
 
 /// A session's fakes, once `test.fakeTransfer` armed them.
@@ -629,6 +629,17 @@ fn tool_state(case: &str, family: ToolFamily, server: &str, tool: &str) -> ToolS
             }),
             ..base
         },
+        // The fitting tool lies in a folder others may write to: listed, never run, nothing chosen.
+        "notTrusted" => {
+            let folder = fitting.path.rsplit_once('/').map_or("", |(f, _)| f).to_owned();
+            let why = Words::new("notTrusted", format!("not run: {folder} is writable by others"));
+            ToolState { found: vec![ToolFound { version: String::new(), fits: false, why: Some(why), ..fitting }, other], ..base }
+        }
+        // The fitting tool did not answer `--version` in time: nothing chosen, nothing kept.
+        "notAnswered" => {
+            let why = Words::new("notAnswered", "did not answer in time; LOOK AGAIN asks it again");
+            ToolState { found: vec![ToolFound { version: String::new(), fits: false, why: Some(why), ..fitting }, other], ..base }
+        }
         _ => ToolState { chosen: chosen(case == "picked"), found: vec![fitting, other], ..base },
     }
 }
@@ -1655,7 +1666,9 @@ fn find_tools(s: &mut Session, params: &Json, st: Settings) -> Result<Outcome, E
     let result = serde_json::to_value(&state).map_err(|e| EngineError::Internal { id: "database.findTools".into(), msg: e.to_string() });
     let keep: Box<dyn FnOnce(&mut Session) + Send> = Box::new(move |s: &mut Session| {
         s.state.tools.retain(|(c, _)| *c != id);
-        if s.state.connection(Which::Id(id)).is_some() {
+        // As the real search: a state with a tool that did not answer in time is not kept.
+        let unanswered = state.found.iter().any(|f| f.why.as_ref().is_some_and(|w| w.code == "notAnswered"));
+        if s.state.connection(Which::Id(id)).is_some() && !unanswered {
             s.state.tools.push((id, state));
         }
     });

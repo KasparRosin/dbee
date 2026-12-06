@@ -234,6 +234,7 @@ fn misfit_code(m: &Misfit) -> &'static str {
     match m {
         Misfit::WrongFamily { .. } => "otherFamily",
         Misfit::NoVersion => "noVersion",
+        Misfit::NoAnswer => "notAnswered",
         Misfit::NotTrusted(_) => "notTrusted",
         Misfit::OlderThan(_) | Misfit::CannotReadArchive(_) => "tooOld",
     }

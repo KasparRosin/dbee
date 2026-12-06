@@ -96,8 +96,10 @@ impl Need {
 pub enum Misfit {
     /// A tool of another family: MariaDB's `mysqldump` for a MySQL server.
     WrongFamily { is: ToolFamily, needed: ToolFamily },
-    /// It did not answer `--version` with a line dbee reads (in time, short enough).
+    /// It did not answer `--version` with a line dbee reads (short enough).
     NoVersion,
+    /// It was still running when its `--version` passed the search's limit.
+    NoAnswer,
     /// Older than the server: the text is [`Need::at_least`].
     OlderThan(String),
     /// A `pg_restore` too old for the archive's format.
@@ -113,6 +115,7 @@ impl Misfit {
         match self {
             Misfit::WrongFamily { is, needed } => format!("{}'s tool, not {}'s", product(*is), product(*needed)),
             Misfit::NoVersion => "did not tell its version".into(),
+            Misfit::NoAnswer => "did not answer in time; LOOK AGAIN asks it again".into(),
             Misfit::OlderThan(v) => format!("older than {v}"),
             Misfit::CannotReadArchive(a) => format!("cannot read archive format {}.{}", a.major, a.minor),
             Misfit::NotTrusted(what) => format!("not run: {what}"),
@@ -166,6 +169,9 @@ pub fn choose(found: &[Found], need: &Need) -> Verdict {
 fn misfit(found: &Found, need: &Need) -> Option<Misfit> {
     if let Some(what) = &found.not_trusted {
         return Some(Misfit::NotTrusted(what.clone()));
+    }
+    if found.no_answer {
+        return Some(Misfit::NoAnswer);
     }
     let Some(r) = &found.reported else {
         return Some(Misfit::NoVersion);

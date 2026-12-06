@@ -153,6 +153,8 @@ fn pg_wrapper_is_skipped() {
     pg_set(&root.join("usr/lib/postgresql/14/bin"), "14.25", Some(&log));
     let mut e = env(&root);
     e.path = vec![usr_bin];
+    // A stub starts slowly on a loaded machine; this test is about which file runs.
+    e.probe_limit = std::time::Duration::from_secs(60);
 
     let found = search(&e, ToolFamily::Postgres).found;
     assert_eq!(found.len(), 1, "{found:?}");
@@ -422,9 +424,9 @@ fn at_most_32_candidates_and_a_5s_limit() {
     let took = start.elapsed();
     assert!(took >= Duration::from_secs(5) && took < Duration::from_secs(15), "{took:?}");
     assert_eq!(found.len(), 2);
-    assert_eq!(found[0].reported, None);
+    assert_eq!((found[0].reported.as_ref(), found[0].no_answer), (None, true));
     assert_eq!(found[1].reported.as_ref().map(|r| r.text.as_str()), Some("8.0.46"));
-    assert_eq!(choose(&found, &Need::Export { family: ToolFamily::Mysql, server: v(8, 0) }).misfits[0], Some(Misfit::NoVersion));
+    assert_eq!(choose(&found, &Need::Export { family: ToolFamily::Mysql, server: v(8, 0) }).misfits[0], Some(Misfit::NoAnswer));
 
     // A first line longer than 256 bytes is no version.
     let root = scratch("long");
@@ -764,4 +766,36 @@ fn a_tool_whose_plugin_folder_or_plugin_others_can_write_is_not_run() {
     std::fs::create_dir_all(root.join("lib").join("plugin")).unwrap();
     let (found, ran) = search_one(&bin, &log);
     assert!(ran && found.not_trusted.is_none(), "{found:?}");
+}
+
+// ---- a version probe that does not answer in time ----------------------------------------------
+
+#[test]
+fn a_tool_that_does_not_answer_in_time_says_so() {
+    let root = scratch("slow");
+    let dir = root.join("usr/lib/postgresql/18/bin");
+    pg_set(&dir, "18.7", None);
+    // pg_dump answers only after 3 s.
+    let slow = "#!/bin/sh\nsleep 3\necho 'pg_dump (PostgreSQL) 18.7'\n";
+    std::fs::write(dir.join("pg_dump"), slow).unwrap();
+    let mut e = env(&root);
+    e.probe_limit = std::time::Duration::from_millis(300);
+    let found = search(&e, ToolFamily::Postgres).found;
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].no_answer, "{found:?}");
+    assert_eq!(found[0].reported, None);
+    let verdict = choose(&found, &Need::Export { family: ToolFamily::Postgres, server: v(18, 0) });
+    assert_eq!(verdict.chosen, None);
+    assert_eq!(verdict.misfits[0], Some(Misfit::NoAnswer));
+    // With time enough it answers.
+    e.probe_limit = std::time::Duration::from_secs(60);
+    let found = search(&e, ToolFamily::Postgres).found;
+    assert!(!found[0].no_answer, "{found:?}");
+    assert_eq!(found[0].reported.as_ref().map(|r| r.version), Some(Version { major: 18, minor: 7, patch: 0 }));
+    // A tool that answers at once without a version is not one that did not answer.
+    std::fs::write(dir.join("pg_dump"), "#!/bin/sh\necho 'no version here'\n").unwrap();
+    e.probe_limit = std::time::Duration::from_millis(300);
+    let found = search(&e, ToolFamily::Postgres).found;
+    assert!(!found[0].no_answer, "{found:?}");
+    assert_eq!(choose(&found, &Need::Export { family: ToolFamily::Postgres, server: v(18, 0) }).misfits[0], Some(Misfit::NoVersion));
 }

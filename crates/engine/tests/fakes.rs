@@ -500,6 +500,17 @@ fn fake_tools_found_missing_sandboxed_refused() {
 
     arm(&mut s, json!({ "tools": "picked" }));
     assert_eq!(run(&mut s, "database.findTools", json!({}))["chosen"]["picked"], true);
+
+    // A tool in a folder others may write to: listed with why, never chosen.
+    arm(&mut s, json!({ "tools": "notTrusted" }));
+    let untrusted = run(&mut s, "database.findTools", json!({}));
+    assert_eq!((&untrusted["chosen"], &untrusted["found"][0]["why"]["code"]), (&Json::Null, &json!("notTrusted")), "{untrusted}");
+    assert!(untrusted["found"][0]["why"]["message"].as_str().unwrap().starts_with("not run: "), "{untrusted}");
+    // A tool that did not answer in time: said so, and the state is not kept.
+    arm(&mut s, json!({ "tools": "notAnswered" }));
+    let silent = run(&mut s, "database.findTools", json!({}));
+    assert_eq!((&silent["chosen"], &silent["found"][0]["why"]["code"]), (&Json::Null, &json!("notAnswered")), "{silent}");
+    assert_eq!(s.inspect()["tools"], json!([]), "not kept");
 }
 
 /// Armed, the tool states and a failed database export carry what the real commands send: the
