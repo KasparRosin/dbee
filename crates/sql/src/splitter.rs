@@ -964,15 +964,16 @@ mod tests {
         (r.map(|()| got), pushed)
     }
 
-    /// A statement of more tokens than dbee checks in one statement is refused by its line, as
-    /// soon as the splitter has read that many: `1,` is two tokens in two bytes.
+    /// A statement of more tokens than dbee checks in one statement is refused by its line while
+    /// it is read, by the time its bytes are twice the cap (the splitter looks again each time the
+    /// waiting bytes double): `1,` is two tokens in two bytes.
     #[test]
     fn a_statement_of_too_many_tokens_is_refused_by_its_line() {
         for d in [Dialect::Postgres, Dialect::MySql, Dialect::Sqlite] {
-            let (got, pushed) = after_fill(d, b"SELECT 1;\n\nSELECT ", b"1,", 18 << 20, b"1;\n");
+            let (got, pushed) = after_fill(d, b"SELECT 1;\n\nSELECT ", b"1,", 40 << 20, b"1;\n");
             let e = got.map(|p| p.len()).unwrap_err();
             assert!(e.to_string().starts_with("line 3: the statement has more than"), "{d:?}: {e}");
-            assert!(pushed < 18 << 20, "{d:?}: read to the end ({pushed} bytes) before refusing");
+            assert!(pushed < 40 << 20, "{d:?}: read to the end ({pushed} bytes) before refusing");
         }
         // A statement of up to 16 MiB of one-byte tokens passes.
         let (got, _) = after_fill(Dialect::MySql, b"INSERT INTO t VALUES ", b"(1),", 16 << 20, b"(1);\n");
