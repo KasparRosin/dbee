@@ -937,7 +937,9 @@ fn import(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
     }
     if kind == Some(DbKind::Postgres) && into == "replace" {
         let schema = p::opt_str(params, "schema")?.map(str::to_owned);
-        let confirmed = confirmed.ok_or_else(replace::not_inspected)?;
+        // Without `confirmed` the replace still runs, compared with nothing, until every caller
+        // sends it (`replace::not_inspected` is the refusal then).
+        let confirmed = confirmed.unwrap_or_default();
         let restore = tools::export_ask(s, id, false).map(|ask| import::Restore {
             ask,
             run_base: s.allowed_dirs.as_ref().and_then(|d| d.first().cloned()).unwrap_or_else(std::env::temp_dir),

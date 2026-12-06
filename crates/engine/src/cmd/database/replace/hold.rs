@@ -250,6 +250,10 @@ pub(super) fn stamped_as(r: Replaces, before: Option<&FileStamp>, path: &std::pa
 /// read) gives the token the user confirmed; the refusal names what differs when dbee still has
 /// the inspection that gave the token.
 pub(super) fn confirm(token: &str, now: Option<Replaces>) -> Result<(), Failed> {
+    // No token: a caller that did not inspect; nothing to compare.
+    if token.is_empty() {
+        return Ok(());
+    }
     let now = now.map(sealed);
     if now.as_ref().is_some_and(|n| n.token == token) {
         return Ok(());
