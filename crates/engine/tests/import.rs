@@ -970,6 +970,30 @@ fn booleans_fill_a_new_true_false_column() {
     }
 }
 
+/// A typed name longer than the engine keeps (PostgreSQL 63 bytes, MySQL and MariaDB 64
+/// characters) is refused before anything runs, so the result never names a table the server
+/// stored under a cut name.
+#[test]
+fn a_new_table_name_longer_than_the_engine_keeps_is_refused() {
+    let _db = dbee_testkit::require_testdb!();
+    let (_dir, path) = file("long.csv", b"code,n\nA,1\n");
+    for t in common::engine_targets().into_iter().filter(|t| kind_of(t) != DbKind::Sqlite) {
+        let schema = t.schema("scratch").to_owned();
+        let base = dbee_testkit::unique("long");
+        let table = format!("{base}_{}", "x".repeat(70 - base.len()));
+        let cut: String = table.chars().take(63).collect();
+        let _guard = dropped_at_end(&t, &schema, &table);
+        let _guard2 = dropped_at_end(&t, &schema, &cut);
+        let mut s = connected_to(&t);
+        let e = s
+            .run_blocking("schema.importNewTable", json!({ "schema": schema, "path": path, "table": table }), common::T)
+            .map(|done| panic!("{}: imported {done}", t.name()))
+            .unwrap_err();
+        assert_eq!(e.code(), "badParams", "{}: {e} {}", t.name(), e.data());
+        assert!(!exists(&t, &schema, &cut), "{}: nothing was made", t.name());
+    }
+}
+
 /// A scan that read no whole record (its first record is larger than the part the scan reads):
 /// it knows nothing of the key, so it calls no row keyless; the key is judged row by row during
 /// the import, and a file whose every row has its key imports. Needs the `fakes` feature for the
