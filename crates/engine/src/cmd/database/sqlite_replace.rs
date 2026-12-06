@@ -164,7 +164,7 @@ async fn run(
         conn.close().await;
         return Err(db_failed(&e));
     }
-    let ran = inside(&conn, &plan, &brings.made, brings.stamp, &tables, maker, made_by, stop, progress).await;
+    let ran = inside(&conn, &plan, &brings.made, &brings.settings, brings.stamp, &tables, maker, made_by, stop, progress).await;
     let ran = match ran {
         Ok(_) if stop.is_set() => Err(cancelled()),
         other => other,
@@ -227,6 +227,7 @@ async fn inside(
     shared: &Arc<dyn Connection>,
     plan: &Replace,
     made: &[Made],
+    settings: &[(String, String)],
     stamp: Stamp,
     tables: &HashSet<String>,
     maker: dbee_sql::dumpfilter::trailer::Maker,
@@ -237,7 +238,7 @@ async fn inside(
     let conn = shared.as_ref();
     let objects = objects(conn).await?;
     if let Some(token) = &plan.confirmed {
-        let now = said(conn, &objects, made, stamp).await?;
+        let now = said(conn, &objects, made, settings, stamp).await?;
         if &now.token != token {
             return Err(changed());
         }
@@ -258,6 +259,8 @@ async fn inside(
     let fk_before = fk_rows(conn).await?;
     let views_before = view_states(conn).await?;
     let triggers_before = trigger_states(conn, tables).await?;
+    let whole = whole(&objects, made);
+    let set = settings_of(conn, settings, whole).await?;
     let counters =
         if has_table(conn, "sqlite_sequence").await? { rows(conn, "SELECT name, quote(seq) FROM main.sqlite_sequence").await? } else { Vec::new() };
     // Step 2: triggers, views and indexes first, then the tables.
@@ -274,7 +277,7 @@ async fn inside(
     }
     // Step 3.
     let held = Held(Arc::clone(shared));
-    let mut filter = ReplaceFilter { tables, views: views_of(made), triggers: Vec::new() };
+    let mut filter = ReplaceFilter { tables, views: views_of(made), triggers: Vec::new(), whole };
     let gate = ApplyGate::default();
     let mut running = std::pin::pin!(exec::run(Exec { conn: &held, file: &plan.path, maker, filter: &mut filter, progress, gate: &gate }));
     let ran = tokio::select! {
@@ -365,6 +368,16 @@ async fn inside(
             message: format!("{} row(s) referenced nothing before the replace and still do (first: {} → {}).", old.len(), row.table, row.parent),
         });
     }
+    for s in set.iter().filter(|s| !s.applied) {
+        warnings.push(Warning {
+            code: WarningCode::SettingDropped,
+            object: None,
+            message: format!(
+                "The file's PRAGMA {} = {} was not applied: the file does not make every table of the database, so it stays {}.",
+                s.name, s.file, s.was
+            ),
+        });
+    }
     let views_after = view_states(conn).await?;
     for (view, error) in views_after.iter().filter_map(|(v, e)| e.as_ref().map(|e| (v, e))) {
         match views_before.iter().find(|(v, _)| v.eq_ignore_ascii_case(view)) {
@@ -405,6 +418,7 @@ async fn inside(
         "warnings": warnings,
         "tool": Json::Null,
         "replaced": { "objects": objects_made, "existed": was },
+        "settings": set,
     }))
 }
 
@@ -488,6 +502,9 @@ pub(super) struct Said {
     /// refused naming them.
     refused: Vec<Dependent>,
     lost: Vec<Json>,
+    /// The settings of the whole database the file sets, each with the database's value now
+    /// and whether the replace applies it.
+    settings: Vec<Setting>,
     /// A hash of everything above, of the file as it was read (its length, modification time
     /// and bytes), of the database's schema version and of the row count of each table in
     /// `rowsOf`: `database.import`'s `confirmed`.
@@ -495,7 +512,7 @@ pub(super) struct Said {
 }
 
 /// [`Said`] of the database's `objects` and the file's `made`, read on `conn`.
-async fn said(conn: &dyn Connection, objects: &[Object], made: &[Made], stamp: Stamp) -> Result<Said, EngineError> {
+async fn said(conn: &dyn Connection, objects: &[Object], made: &[Made], settings: &[(String, String)], stamp: Stamp) -> Result<Said, EngineError> {
     let (existed, mut refused) = plan_of(objects, made);
     refused.truncate(REPLACES_LISTED);
     let main = |n: &str| format!("main.{n}");
@@ -514,7 +531,9 @@ async fn said(conn: &dyn Connection, objects: &[Object], made: &[Made], stamp: S
     objects_made.sort();
     let mut was: Vec<String> = existed.iter().map(|o| main(&o.shown)).collect();
     was.sort();
+    let set = settings_of(conn, settings, whole(objects, made)).await?;
     let mut out = Said {
+        settings: set,
         rows_of: rows_of.iter().map(|o| main(&o.shown)).collect(),
         triggers,
         trigger_count,
@@ -542,6 +561,37 @@ async fn said(conn: &dyn Connection, objects: &[Object], made: &[Made], stamp: S
     Ok(out)
 }
 
+/// A setting of the whole database a SQLite dump sets (`PRAGMA user_version` or
+/// `application_id`): the database's value, the file's, and whether the replace applies it.
+#[derive(Clone, Debug, Default, Serialize)]
+pub(super) struct Setting {
+    name: String,
+    was: String,
+    file: String,
+    applied: bool,
+}
+
+/// Whether the file makes every table of the database: only then are the settings of the whole
+/// database the file's to set.
+fn whole(objects: &[Object], made: &[Made]) -> bool {
+    objects.iter().filter(|o| o.kind == "table").all(|o| made.iter().any(|m| m.kind == "table" && m.name == o.name))
+}
+
+/// The file's settings, the last value of each, against the database's values now.
+async fn settings_of(conn: &dyn Connection, file: &[(String, String)], whole: bool) -> Result<Vec<Setting>, EngineError> {
+    let mut out: Vec<Setting> = Vec::new();
+    for (name, value) in file {
+        if let Some(s) = out.iter_mut().find(|s| s.name == *name) {
+            s.file.clone_from(value);
+            continue;
+        }
+        // `name` is one the allowlist passes: user_version or application_id.
+        let was = rows(conn, &format!("PRAGMA main.{name}")).await?.first().and_then(|r| r.first().cloned()).unwrap_or_default();
+        out.push(Setting { name: name.clone(), was, file: value.clone(), applied: whole });
+    }
+    Ok(out)
+}
+
 /// `database.inspectFile`'s `replaces` for the SQLite dump at `path` and the SQLite database
 /// `db`, read in one read transaction of a connection of its own; `None` when the file or the
 /// database cannot be read (the replace itself then says why).
@@ -551,7 +601,7 @@ pub(super) async fn inspect(driver: Arc<dyn Driver>, db: PathBuf, allowed: Optio
     let read = async {
         conn.import_statement(b"BEGIN").await.map_err(|e| db_failed(&e))?;
         let objects = objects(conn.as_ref()).await?;
-        said(conn.as_ref(), &objects, &brings.made, brings.stamp).await
+        said(conn.as_ref(), &objects, &brings.made, &brings.settings, brings.stamp).await
     }
     .await;
     let _ = conn.import_statement(b"ROLLBACK").await;
@@ -768,6 +818,8 @@ struct ReplaceFilter<'a> {
     views: HashSet<String>,
     /// The file's triggers made so far: the table each is on, its name, its line.
     triggers: Vec<(String, String, u64)>,
+    /// The file makes every table of the database: its settings of the whole database apply.
+    whole: bool,
 }
 
 impl Filter for ReplaceFilter<'_> {
@@ -790,6 +842,7 @@ impl Filter for ReplaceFilter<'_> {
                     ),
                 }
             }
+            Touch::Sets { .. } if !self.whole => Verdict::Drop { why: "a setting of the whole database, which a file of only some of its tables does not set" },
             Touch::Creates { kind: "trigger", name, on: Some(on) } if self.tables.contains(&on) || self.views.contains(&on) => {
                 self.triggers.push((on, name, st.line));
                 verdict

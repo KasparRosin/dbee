@@ -30,6 +30,8 @@ pub struct SqliteFile {
     pub made: Vec<Made>,
     /// The tables its `INSERT INTO` statements fill, each once, in file order.
     pub fills: Vec<String>,
+    /// The `PRAGMA user_version` and `application_id` it sets, name and value, in file order.
+    pub settings: Vec<(String, String)>,
     /// The file as it was read.
     pub stamp: Stamp,
 }
@@ -140,6 +142,12 @@ fn take(split: &mut Splitter, out: &mut SqliteFile) -> Result<(), String> {
                     }
                     out.fills.push(table);
                 }
+            }
+            Touch::Sets { name, value } => {
+                if out.settings.len() >= OBJECTS_MAX {
+                    return Err(format!("the file sets more than {OBJECTS_MAX} settings"));
+                }
+                out.settings.push((name, value));
             }
             Touch::ClearsCounters | Touch::Nothing => {}
         }
