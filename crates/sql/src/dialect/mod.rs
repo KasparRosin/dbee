@@ -233,6 +233,9 @@ pub(crate) enum DoubleQuote {
 pub(crate) enum Separator {
     /// `;`.
     Semicolon,
+    /// `;` outside brackets: a rule's actions in brackets keep theirs, as the server's grammar
+    /// and `psql` read them.
+    SemicolonOutsideBrackets,
     /// `;`, or what a `DELIMITER` line sets.
     DelimiterCommand,
 }

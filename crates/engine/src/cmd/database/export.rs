@@ -162,7 +162,7 @@ async fn export(
     let tool_version = tool.reported.as_ref().map(|r| r.version).unwrap_or(plan.server);
     // A picked table comes with its partitions and inheritance children: `--table` alone takes
     // none of them, so an older tool is given each by name.
-    export.and_children = tool_version.major >= PG_TABLE_AND_CHILDREN;
+    export.and_children = takes_and_children(tool.reported.as_ref().map(|r| r.version));
     let control: Control = if !export.tables.is_empty() && !export.and_children {
         let conn = tokio::select! {
             c = control => c.map_err(|e| Failed::from(db_error(&e.into_db_error())))?,
@@ -266,6 +266,12 @@ async fn export(
 
 /// The control connection, opened or still to open.
 type Control = std::pin::Pin<Box<dyn Future<Output = Result<Arc<dyn Connection>, SideError>> + Send>>;
+
+/// Whether a `pg_dump` of `version` takes `--table-and-children`. A tool whose version is not
+/// known is given each child by name, which every version reads.
+fn takes_and_children(version: Option<dbee_dump::tools::Version>) -> bool {
+    version.is_some_and(|v| v.major >= PG_TABLE_AND_CHILDREN)
+}
 
 /// The partitions and inheritance children of `tables` that are not among them, read from the
 /// catalog of `conn`'s database; refused beyond [`PG_CHILDREN_MAX`].
@@ -539,5 +545,22 @@ pub(super) fn pg_export(what: Option<&str>, format: Option<&str>, tables: Option
         tables: tables.unwrap_or_default().into_iter().map(|t| (t.schema, t.name)).collect(),
         keep_owners,
         and_children: false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dbee_dump::tools::Version;
+
+    /// `--table-and-children` from `pg_dump` 16 on; a tool whose version is not known is given
+    /// each child by name.
+    #[test]
+    fn an_unknown_tool_version_names_each_child() {
+        let v = |major| Some(Version { major, minor: 0, patch: 0 });
+        assert!(takes_and_children(v(16)));
+        assert!(takes_and_children(v(18)));
+        assert!(!takes_and_children(v(15)));
+        assert!(!takes_and_children(None));
     }
 }

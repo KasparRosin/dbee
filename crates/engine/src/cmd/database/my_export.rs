@@ -136,7 +136,8 @@ pub(super) async fn run(
 }
 
 /// What `SHOW GRANTS` on `conn` says the account may not read of the plan's database; nothing
-/// when the grants cannot be read (the tool then says what it cannot read).
+/// when the grants cannot be read or not all of them were (the tool then says what it cannot
+/// read).
 async fn left_out(
     conn: impl Future<Output = Result<Arc<dyn Connection>, SideError>>,
     plan: &Plan,
@@ -148,6 +149,11 @@ async fn left_out(
         conn.run("SHOW GRANTS", Limits { max_rows: MY_GRANT_LINES_MAX, max_bytes: 4 * 1024 * 1024 }).await
     };
     match tokio::time::timeout(GRANTS_LIMIT, read).await {
+        // A cut reply cannot tell what the account lacks: the tool tries everything.
+        Ok(Ok(rows)) if !rows.complete => {
+            log::info!("the account's grants were more than {MY_GRANT_LINES_MAX} lines");
+            Vec::new()
+        }
         Ok(Ok(rows)) => {
             let lines: Vec<String> = rows.rows.into_iter().filter_map(|row| row.into_iter().next().flatten()).collect();
             my_rights(&lines, &plan.database, family, plan.server, masking).missing

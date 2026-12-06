@@ -16,6 +16,7 @@
 //! | `CREATE`, `DROP`, `COMMENT ON`, `SECURITY LABEL … ON` an object of [`KINDS`] | pass; `CREATE SCHEMA` may become `IF NOT EXISTS` |
 //! | `ALTER TABLE`/`VIEW`/`MATERIALIZED VIEW` with one of the actions `pg_dump` writes | pass |
 //! | `ALTER SEQUENCE … OWNED BY`, `ALTER INDEX … ATTACH PARTITION`, `ALTER DOMAIN … ADD CONSTRAINT` | pass |
+//! | any of these naming an object of the server's own, as its subject or as an object it ties that to | refuse |
 //! | `ALTER … OWNER TO`, `ALTER DEFAULT PRIVILEGES`, `GRANT`/`REVOKE … ON` an object | pass with Keep owners, drop without |
 //! | `COPY <table> [(<columns>)] FROM stdin` | pass: its data goes through `copy_in` |
 //! | `INSERT INTO <table> [(<columns>)] [OVERRIDING SYSTEM VALUE] VALUES …` of literals (`--inserts`) | pass |
@@ -342,33 +343,8 @@ fn create(s: &Toks<'_>, t: &Target<'_>) -> Verdict {
     if s.is(i, "INDEX") && s.is(name, "CONCURRENTLY") {
         name += 1;
     }
-    if let Some(no) = target_refused(s, i, name, true) {
+    if let Some(no) = target_refused(s, i, name, true).or_else(|| created_ties(s, i, after, name)) {
         return no;
-    }
-    // The tables a new table inherits from or is a partition of: the file's own, as a dump writes them.
-    if s.is(i, "TABLE") || s.words_are(i, &["FOREIGN", "TABLE"]) {
-        for k in after..s.t.len() {
-            if s.depth(k) != 0 {
-                continue;
-            }
-            if s.words_are(k, &["PARTITION", "OF"])
-                && let Some(no) = qualified(s, k + 2)
-            {
-                return no;
-            }
-            if s.is(k, "INHERITS") && s.text(k + 1) == Some("(") {
-                let mut j = k + 2;
-                loop {
-                    if let Some(no) = qualified(s, j) {
-                        return no;
-                    }
-                    match s.skip_name(j) {
-                        Some(next) if s.text(next) == Some(",") => j = next + 1,
-                        _ => break,
-                    }
-                }
-            }
-        }
     }
     if s.is(i, "SCHEMA") {
         // A schema as pg_dump makes it: its name alone; a schema element would run with it.
@@ -408,6 +384,84 @@ fn create(s: &Toks<'_>, t: &Target<'_>) -> Verdict {
         }
     }
     Verdict::Pass
+}
+
+/// Why an object a new object of the kind at `kind` (named at `name`, its kind's words ending at
+/// `after`) is tied to is refused, by the same check as the object itself: a table's parents and
+/// the tables it references, copies (`LIKE`) or is typed by (`OF`); a constraint trigger's other
+/// table; the table statistics are on; the tables a rule's action writes to.
+fn created_ties(s: &Toks<'_>, kind: usize, after: usize, name: usize) -> Option<Verdict> {
+    let top = |k: usize| s.depth(k) == 0;
+    if s.is(kind, "TABLE") || s.words_are(kind, &["FOREIGN", "TABLE"]) {
+        if let Some(no) = references(s, after) {
+            return Some(no);
+        }
+        if let Some(end) = s.skip_name(name)
+            && s.is(end, "OF")
+            && let Some(no) = qualified(s, end + 1)
+        {
+            return Some(no);
+        }
+        for k in after..s.t.len() {
+            // `LIKE` as an element of the column list, not inside an expression.
+            let element = s.depth(k) == 1 && k > 0 && matches!(s.text(k - 1), Some("(" | ","));
+            let at = if element && s.is(k, "LIKE") {
+                Some(k + 1)
+            } else if top(k) && s.words_are(k, &["PARTITION", "OF"]) {
+                Some(k + 2)
+            } else {
+                None
+            };
+            if let Some(no) = at.and_then(|at| qualified(s, at)) {
+                return Some(no);
+            }
+            if top(k) && s.is(k, "INHERITS") && s.text(k + 1) == Some("(") {
+                let mut j = k + 2;
+                loop {
+                    if let Some(no) = qualified(s, j) {
+                        return Some(no);
+                    }
+                    match s.skip_name(j) {
+                        Some(next) if s.text(next) == Some(",") => j = next + 1,
+                        _ => break,
+                    }
+                }
+            }
+        }
+        return None;
+    }
+    if s.is(kind, "TRIGGER") || s.is(kind, "STATISTICS") {
+        let from = (after..s.t.len()).find(|&k| top(k) && s.is(k, "FROM"))?;
+        return qualified(s, from + 1);
+    }
+    if s.is(kind, "RULE") {
+        let action = (after..s.t.len()).find(|&k| top(k) && s.is(k, "DO"))?;
+        for k in action + 1..s.t.len() {
+            let starts = matches!(s.text(k - 1), Some("(" | ";")) || s.is(k - 1, "DO") || s.is(k - 1, "INSTEAD") || s.is(k - 1, "ALSO");
+            if !starts {
+                continue;
+            }
+            let mut table = if s.words_are(k, &["INSERT", "INTO"]) || s.words_are(k, &["DELETE", "FROM"]) {
+                k + 2
+            } else if s.is(k, "UPDATE") {
+                k + 1
+            } else {
+                continue;
+            };
+            if s.is(table, "ONLY") {
+                table += 1;
+            }
+            if let Some(no) = qualified(s, table) {
+                return Some(no);
+            }
+        }
+    }
+    None
+}
+
+/// Why a table a `REFERENCES` from `from` on names is refused.
+fn references(s: &Toks<'_>, from: usize) -> Option<Verdict> {
+    (from..s.t.len()).filter(|&k| s.is(k, "REFERENCES")).find_map(|k| qualified(s, k + 1))
 }
 
 /// Whether a partition bound (`FOR VALUES …` outside brackets, to the statement's end) holds only
@@ -461,7 +515,9 @@ fn table_action(s: &Toks<'_>, i: usize) -> bool {
 
 fn alter(s: &Toks<'_>, t: &Target<'_>) -> Verdict {
     if s.words_are(1, &["DEFAULT", "PRIVILEGES"]) {
-        return owners(t);
+        // The schemas it applies in are checked as any schema a statement names.
+        let schemas = (3..s.t.len()).find(|&k| s.depth(k) == 0 && s.words_are(k, &["IN", "SCHEMA"]));
+        return schemas.and_then(|k| each_refused(s, k + 1, k + 2, false)).unwrap_or_else(|| owners(t));
     }
     let Some(mut i) = object_kind(s, 1) else { return not_listed(s) };
     let table = s.is(1, "TABLE") || s.is(1, "VIEW") || s.words_are(1, &["MATERIALIZED", "VIEW"]);
@@ -475,6 +531,9 @@ fn alter(s: &Toks<'_>, t: &Target<'_>) -> Verdict {
         return no;
     }
     let Some(i) = subject_end(s, i) else { return not_listed(s) };
+    if let Some(no) = altered_ties(s, i, table) {
+        return no;
+    }
     if s.owner_to_at_end() == Some(i) {
         return owners(t);
     }
@@ -488,6 +547,22 @@ fn alter(s: &Toks<'_>, t: &Target<'_>) -> Verdict {
         || (s.is(1, "INDEX") && (s.words_are(i, &["ATTACH", "PARTITION"]) || (s.words_are(i, &["ALTER", "COLUMN"]) && s.is(i + 3, "SET"))))
         || (s.is(1, "DOMAIN") && s.words_are(i, &["ADD", "CONSTRAINT"]));
     if ok { Verdict::Pass } else { not_listed(s) }
+}
+
+/// Why an object an `ALTER` whose action starts at `i` ties its subject to is refused: a parent
+/// (`INHERIT`), a partition (`ATTACH PARTITION`), the column owning a sequence (`OWNED BY`, named
+/// `schema.table.column`), a referenced table.
+fn altered_ties(s: &Toks<'_>, i: usize, table: bool) -> Option<Verdict> {
+    if table && s.is(i, "INHERIT") {
+        return qualified(s, i + 1);
+    }
+    if (table || s.is(1, "INDEX")) && s.words_are(i, &["ATTACH", "PARTITION"]) {
+        return qualified(s, i + 2);
+    }
+    if s.is(1, "SEQUENCE") && s.words_are(i, &["OWNED", "BY"]) && !s.is(i + 2, "NONE") {
+        return qualified_parts(s, i + 2, 3, 3);
+    }
+    if table { references(s, i) } else { None }
 }
 
 /// The index after the object an `ALTER` names at `i`: a dotted name, a large object's number,
@@ -535,7 +610,7 @@ fn grant(s: &Toks<'_>, t: &Target<'_>) -> Verdict {
 /// (`schema.table.column`) or a constraint (`name ON [DOMAIN] schema.object`).
 fn commented(s: &Toks<'_>, at: usize) -> Verdict {
     if s.is(at, "COLUMN") {
-        return qualified_parts(s, at + 1, 3).unwrap_or(Verdict::Pass);
+        return qualified_parts(s, at + 1, 3, 3).unwrap_or(Verdict::Pass);
     }
     if s.is(at, "CONSTRAINT") {
         let Some(on) = (at + 1..s.t.len()).find(|&k| s.depth(k) == 0 && s.is(k, "ON")) else { return not_listed(s) };
@@ -592,18 +667,23 @@ fn target_refused(s: &Toks<'_>, kind: usize, name: usize, creating: bool) -> Opt
 /// Why the name at `i` is refused as the target of a statement: not written with its schema, of
 /// more than two parts, or in one of the server's own schemas.
 fn qualified(s: &Toks<'_>, i: usize) -> Option<Verdict> {
-    qualified_parts(s, i, 2)
+    qualified_parts(s, i, 2, 2)
 }
 
-/// [`qualified`] for a name of at most `most` parts (a column's is `schema.table.column`). The
-/// server reads `<database>.<schema>.<object>` as the current database's object, so a longer
-/// name than a dump writes is refused whatever its first part is.
-fn qualified_parts(s: &Toks<'_>, i: usize, most: usize) -> Option<Verdict> {
+/// [`qualified`] for a name of `least` to `most` parts (a column's is `schema.table.column`).
+/// The server reads `<database>.<schema>.<object>` as the current database's object, so a longer
+/// name than a dump writes is refused whatever its first part is; and a column's first part is
+/// its table's schema only when it has all three.
+fn qualified_parts(s: &Toks<'_>, i: usize, least: usize, most: usize) -> Option<Verdict> {
     let Some(schema) = s.name(i).filter(|_| s.text(i + 1) == Some(".")) else {
         return Some(refuse("an object named without its schema; a dump names every object with its schema"));
     };
-    if name_parts(s, i) > most {
+    let parts = name_parts(s, i);
+    if parts > most {
         return Some(refuse("a name of more parts than a dump writes (its schema and its name)"));
+    }
+    if parts < least {
+        return Some(refuse("a column named without its table's schema; a dump names it schema.table.column"));
     }
     system_schema(&schema).then(|| Verdict::Refuse { why: format!("an object in {schema}, a schema of the server's own") })
 }
@@ -628,15 +708,27 @@ fn each_refused(s: &Toks<'_>, kind: usize, name: usize, creating: bool) -> Optio
         if let Some(no) = target_refused(s, kind, i, creating) {
             return Some(no);
         }
-        let mut next = s.skip_name(i)?;
-        if s.text(next) == Some("(") {
-            next = s.close_of(next)? + 1;
-        }
+        let read = s.skip_name(i).and_then(|next| if s.text(next) == Some("(") { s.close_of(next).map(|c| c + 1) } else { Some(next) });
+        let Some(next) = read else {
+            // An item that is not a plain name (an operator, a large object's number) cannot be
+            // stepped over, so the items after it would go unchecked: a dump names one object.
+            return list_after(s, i).then(|| refuse("a list whose items are not all plain names; a dump names one object at a time"));
+        };
         if s.text(next) != Some(",") || s.depth(next) != s.depth(i) {
             return None;
         }
         i = next + 1;
     }
+}
+
+/// Whether a `,` at the depth of `i` follows it before the list ends (`TO`, `FROM`, `CASCADE`,
+/// `RESTRICT` or the statement's end).
+fn list_after(s: &Toks<'_>, i: usize) -> bool {
+    let d = s.depth(i);
+    (i..s.t.len())
+        .filter(|&k| s.depth(k) == d)
+        .take_while(|&k| !(s.is(k, "TO") || s.is(k, "FROM") || s.is(k, "CASCADE") || s.is(k, "RESTRICT")))
+        .any(|k| s.text(k) == Some(","))
 }
 
 /// `pg_catalog`, `information_schema`, `pg_toast` and every other schema whose name starts `pg_`.

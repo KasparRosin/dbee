@@ -1919,6 +1919,24 @@ fn one_confirmation_covers_every_loss() {
     assert!(matches!(s.execute("connection.close", params), Ok(Outcome::Started(_))), "accepted, not asked again");
 }
 
+/// While a connection is being opened (an OPEN of another database replaces its connection once
+/// that is open), no transfer can start: the OPEN stops only the transfers it was told about.
+#[test]
+fn no_transfer_starts_while_an_open_is_in_flight() {
+    let mut s = m4_session(false);
+    let id = s.state.connections[0].id;
+    let before = crate::transfers::side::SideConnect::of(&s, id).err();
+    assert_ne!(before.as_ref().map(EngineError::code), Some("busy"), "{before:?}");
+    let job = s.spawn_attempt(crate::cmd::connection::OPEN, |stop| async move {
+        stop.stopped().await;
+        let apply: crate::Apply = Box::new(|_: &mut Session| Ok(crate::cmd::ignored()));
+        apply
+    });
+    let e = crate::transfers::side::SideConnect::of(&s, id).err();
+    assert_eq!(e.as_ref().map(EngineError::code), Some("busy"), "{e:?}");
+    let _ = s.jobs.stop(job);
+}
+
 /// A confirmation that covers fewer losses than are pending when it arrives answers again with
 /// the whole list and stops nothing.
 #[test]
