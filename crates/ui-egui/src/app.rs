@@ -441,6 +441,11 @@ impl Notice {
 
     /// What DETAILS after `and N more` warnings runs: `command` with `params`.
     #[cfg_attr(not(test), expect(dead_code, reason = "the import screens will post these"))]
+    /// The same outcome as `other`: the same words with the same action and DETAILS.
+    pub(crate) fn same_outcome(&self, other: &Notice) -> bool {
+        self.text == other.text && self.action == other.action && self.details == other.details
+    }
+
     pub(crate) fn details(mut self, command: &'static str, params: Json) -> Notice {
         self.details = Some(NoticeAction { label: "Details".into(), command, params });
         self
@@ -764,7 +769,7 @@ impl DbeeApp {
     /// already past), and one that stays until closed (a failure, warnings) waits and shows again
     /// once there is room.
     pub(crate) fn post(&mut self, notice: Notice) {
-        if self.view.notices.iter().any(|n| n.text == notice.text) {
+        if self.view.notices.iter().any(|n| n.same_outcome(&notice)) {
             return;
         }
         // Full: the oldest timed notice gives way; one that stays until closed never does (a
@@ -810,7 +815,7 @@ impl DbeeApp {
     /// text with the same action and DETAILS) goes, and this one shows as the newest, its time
     /// from now. The same words for another folder or with other DETAILS are another outcome.
     pub(crate) fn post_afresh(&mut self, notice: Notice) {
-        self.view.notices.retain(|n| !(n.text == notice.text && n.action == notice.action && n.details == notice.details));
+        self.view.notices.retain(|n| !n.same_outcome(&notice));
         self.post(notice);
     }
 
