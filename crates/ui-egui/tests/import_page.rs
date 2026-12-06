@@ -785,3 +785,27 @@ fn a_new_table_import_says_what_it_created() {
     }
     assert!(ui.texts().iter().any(|(_, g)| g.text() == "Created shop.prices with 1,204 rows."), "the notice");
 }
+
+/// The stroke colours of the rings drawn inside `within` (the key icon's bow).
+fn rings_in(ui: &Ui, within: egui::Rect) -> Vec<egui::Color32> {
+    ui.shapes()
+        .into_iter()
+        .filter_map(|(_, s)| match s {
+            egui::Shape::Circle(c) if within.contains(c.center) && c.stroke.width > 0.0 => Some(c.stroke.color),
+            _ => None,
+        })
+        .collect()
+}
+
+/// KEY says which column is the key by its colour, as the grid's header does: the key colour on,
+/// faint off; and the read-as row stands above TABLE and COLUMNS, as on the import page, since
+/// how the file is read comes before what is made of it.
+#[test]
+fn the_key_on_is_drawn_in_the_key_colour_and_read_as_comes_first() {
+    let db = dbee_testkit::require_testdb!();
+    let ui = new_table_page(db);
+    let t = dbee_ui_egui::theme::tokens(&ui.harness.ctx);
+    assert_eq!(rings_in(&ui, ui.drawn("newtable-key-0")), [t.key], "`id`, the key");
+    assert_eq!(rings_in(&ui, ui.drawn("newtable-key-1")), [t.text_faint], "`product`, not the key");
+    assert!(ui.drawn("import-delimiter").bottom() <= ui.drawn("newtable-name").top(), "DELIMITER above TABLE");
+}

@@ -950,8 +950,8 @@ fn a_disconnect_whose_export_outlives_the_wait_stays_connected_and_says_so() {
     assert!(ui.tag("status-cancel").is_none(), "STOPPING stands in CANCEL's place");
     ui.until("the notice", |ui| ui.tag("notice").is_some());
     let said = ui.value("notice");
-    let want = format!("It is still stopping, so dbee stayed connected to {name}: disconnect again once it has stopped.");
-    assert!(!name.is_empty() && said.as_str().is_some_and(|s| s.ends_with(&want)), "the connection named: {said}");
+    let want = format!("An export to orders.csv is still stopping, so dbee stayed connected to {name}: disconnect again once it has stopped.");
+    assert!(!name.is_empty() && said == json!(want), "the engine's words, the connection named: {said}");
     assert_eq!(ui.document()["screen"], "workspace", "still connected");
     assert!(ui.inspect()["dialog"].is_null(), "nothing asked meanwhile");
 }
@@ -2216,7 +2216,6 @@ fn a_dump_imports_into_a_new_postgres_database_and_opens_there() {
 /// database: the facts say `Data only.`, and IMPORT is refused in the engine's words, a sentence
 /// of its own, with no database made.
 #[test]
-#[ignore = "the engine runs this file (its facts say `dataOnly`) and fails on its COPY instead of refusing it as `rowsOnly`: asked of lane B"]
 fn a_file_of_rows_only_is_refused_as_a_new_database_in_its_words() {
     let db = dbee_testkit::require_testdb!();
     let name = dbee_testkit::unique("m4_win");
@@ -2285,4 +2284,107 @@ fn a_sqlite_dump_imports_into_a_new_file_and_opens_it() {
     ui.until("the new file open", |ui| ui.document()["connection"].to_string().contains("copy.sqlite"));
     query_on(&mut ui, sql);
     assert_eq!(cells(&mut ui, 1, 4), seed, "the new file holds the seed's rows");
+}
+
+/// The query export dialog is bound to the run its result came from: when the tab runs again while
+/// the dialog is open, EXPORT is refused (the engine's `staleResult`), the dialog closes, and a
+/// notice that stays says so in plain words; no file is written.
+#[test]
+fn an_export_of_a_result_the_tab_has_run_past_is_refused_in_words() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = ran(db, "select id from shop.orders order by id limit 3");
+    let first = ui.document()["query"]["results"][0]["run"].clone();
+    query_dialog(&mut ui);
+    let path = ui.home.home.join("stale.csv");
+    type_file(&mut ui, &path);
+    ui.execute("query.run", json!({}));
+    ui.until("the tab's next run", |ui| {
+        ui.document()["query"]["running"].is_null() && ui.document()["query"]["results"][0]["run"].as_u64().is_some_and(|r| json!(r) != first)
+    });
+    ui.click("dialog-ok");
+    ui.until("the notice", |ui| ui.tag("notice").is_some());
+    assert_eq!(ui.value("notice"), json!("The tab has run again since: the result asked for is gone. Nothing was written."));
+    assert!(dialog(&mut ui).is_null(), "the dialog of a result that is gone closes");
+    assert!(transfers(&mut ui).is_empty() && !path.exists(), "nothing written");
+}
+
+/// The window stops nothing itself: when a loss came after the question was answered, the close
+/// asks again, and CANCEL on that second question leaves the export running and the connection
+/// open.
+#[test]
+fn a_cancelled_second_question_leaves_the_export_running() {
+    let db = dbee_testkit::require_testdb!();
+    let (mut ui, _) = exporting(db, 300);
+    menu(&mut ui, "File", "connection.close");
+    assert_eq!(ui.value("dialog-text"), json!("An export to orders.csv is still running. Disconnecting stops it, and no file is left."));
+    ui.execute("tab.newQuery", json!({ "text": "select 1 -- not saved" }));
+    ui.click("dialog-ok");
+    ui.until("the question again", |ui| {
+        ui.tag("dialog-text").is_some_and(|t| t["value"].as_str().is_some_and(|s| s.ends_with("The text of 1 query tab will be lost.")))
+    });
+    ui.click_when_on("dialog-cancel");
+    for _ in 0..5 {
+        ui.frame();
+    }
+    assert_eq!(transfers(&mut ui).len(), 1, "the export goes on");
+    assert_eq!(ui.document()["screen"], "workspace", "still connected");
+    ui.execute("export.cancel", json!({}));
+}
+
+/// A disconnect answered COMMIT whose commit fails: the engine ends the transaction before it
+/// stops anything, so the export goes on, the connection stays, and the failure is said.
+#[test]
+fn a_commit_that_fails_on_disconnect_leaves_the_export_running() {
+    let db = dbee_testkit::require_testdb!();
+    let table = common::Scratch::new(db, "deferred", |n| {
+        format!("CREATE TABLE scratch.{n} (id int PRIMARY KEY, parent int REFERENCES scratch.{n} (id) DEFERRABLE INITIALLY DEFERRED)")
+    });
+    let (mut ui, _) = exporting(db, 300);
+    ui.execute("tab.newQuery", json!({ "text": format!("begin; insert into scratch.{} values (1, 99)", table.0) }));
+    ui.execute("query.run", json!({}));
+    ui.until("the transaction open", |ui| ui.document()["query"]["running"].is_null());
+    ui.execute("query.setText", json!({ "text": "" }));
+    menu(&mut ui, "File", "connection.close");
+    assert_eq!(dialog(&mut ui), json!("transactionEnd"), "the transaction is the question");
+    ui.click("dialog-ok");
+    ui.until("the failure said", |ui| ui.tag("notice").is_some_and(|n| n["value"].as_str().is_some_and(|s| s.starts_with("The commit failed"))));
+    assert_eq!(ui.document()["screen"], "workspace", "still connected");
+    assert_eq!(transfers(&mut ui).len(), 1, "the export goes on");
+    ui.execute("export.cancel", json!({}));
+}
+
+/// A press with the pointer at `at`: down in one frame, up in the next, wherever it lands.
+fn press_at(ui: &mut Ui, at: egui::Pos2) {
+    ui.hover(at);
+    let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    ui.frame_with(vec![button(true)]);
+    ui.frame_with(vec![button(false)]);
+}
+
+/// A close question whose losses change under it because a job ended (the export it named
+/// stopped) is asked again in place and holds its answers: a press on DISCONNECT within the hold
+/// does nothing, and the same press once the hold is over answers it.
+#[test]
+fn a_question_changed_by_an_ended_job_takes_a_press_only_after_its_hold() {
+    let db = dbee_testkit::require_testdb!();
+    let (mut ui, _) = exporting(db, 100);
+    ui.execute("tab.newQuery", json!({ "text": "select 1 -- not saved" }));
+    ui.frame();
+    menu(&mut ui, "File", "connection.close");
+    let before = ui.value("dialog-text");
+    ui.execute("export.cancel", json!({}));
+    ui.until("the question asked again in place", |ui| ui.tag("dialog-text").is_some_and(|t| t["value"] != before));
+    let at = ui.drawn("dialog-ok").center();
+    press_at(&mut ui, at);
+    for _ in 0..3 {
+        ui.frame();
+    }
+    assert_eq!(ui.document()["screen"], "workspace", "a press within the hold does nothing");
+    assert_eq!(dialog(&mut ui), json!("confirm"), "the question still up");
+    std::thread::sleep(std::time::Duration::from_millis(700));
+    ui.frame();
+    ui.frame();
+    let at = ui.drawn("dialog-ok").center();
+    press_at(&mut ui, at);
+    ui.until("the connection closed", |ui| ui.document()["screen"] == "connections");
 }

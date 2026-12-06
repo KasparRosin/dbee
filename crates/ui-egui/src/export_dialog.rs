@@ -113,9 +113,11 @@ enum Target {
     /// A table: the active tab's rows, filtered and sorted as it shows them (`tab`), else the
     /// whole table.
     Table { schema: String, table: String, tab: bool },
-    /// Result `result` of tab `tab`; `shown`: only the rows shown are written (`rows: "shown"`),
-    /// because the result is cut and the engine won't run the statement again.
-    Query { tab: u64, result: u64, shown: bool },
+    /// Result `result` of tab `tab`, made by the tab's run `run` (sent, so the engine refuses
+    /// the export once the tab shows another run's result there); `shown`: only the rows shown
+    /// are written (`rows: "shown"`), because the result is cut and the engine won't run the
+    /// statement again.
+    Query { tab: u64, result: u64, run: Option<u64>, shown: bool },
     /// The tables of `schema` the engine listed, `ticked` one flag each.
     Tables { schema: String, names: Vec<String>, ticked: Vec<bool> },
 }
@@ -194,8 +196,8 @@ impl ExportForm {
 
     /// The form for `query.export`'s dialog data `data` (`queryExport`): the result's name as its
     /// result tab's title reads (`title`), TABLE NAME's start as the engine's `sqlTable`, and the
-    /// rows the server sent (`seen`, for a cut result).
-    pub(crate) fn query(data: &Json, title: &str, seen: Option<u64>) -> ExportForm {
+    /// rows the server sent (`seen`, for a cut result), bound to the tab's run `run` that made it.
+    pub(crate) fn query(data: &Json, title: &str, seen: Option<u64>, run: Option<u64>) -> ExportForm {
         let options = Options::from(&data["options"]);
         let sql_table = data["sqlTable"].as_str().unwrap_or_default().to_owned();
         let name = suggested(data, || format!("{sql_table}.{}", options.format.id()));
@@ -213,7 +215,7 @@ impl ExportForm {
             data["differs"].as_array().map(|items| items.iter().map(Differ::of).collect()).unwrap_or_default()
         };
         let target =
-            Target::Query { tab: data["tab"].as_u64().unwrap_or(0), result: data["result"].as_u64().unwrap_or(0), shown: !complete && !rerun };
+            Target::Query { tab: data["tab"].as_u64().unwrap_or(0), result: data["result"].as_u64().unwrap_or(0), run, shown: !complete && !rerun };
         let mut form = ExportForm::of(Json::Null, target, query_scope(title, shown, complete, rerun, seen, why), options)
             .with(sql_table, start_folder(data).join(name));
         form.differs = differs;
@@ -299,9 +301,12 @@ impl ExportForm {
                 params["schema"] = json!(schema);
                 params["table"] = json!(table);
             }
-            Target::Query { tab, result, shown } => {
+            Target::Query { tab, result, run, shown } => {
                 params["tab"] = json!(tab);
                 params["result"] = json!(result);
+                if let Some(run) = run {
+                    params["run"] = json!(run);
+                }
                 if *shown {
                     params["rows"] = json!("shown");
                 }
@@ -1024,7 +1029,7 @@ mod tests {
                     "suggested": null, "options": { "format": "json" } })
         };
         for (complete, rerun, rows, differs) in [(true, false, None, 0), (false, true, None, 1), (false, false, Some("shown"), 0)] {
-            let mut form = ExportForm::query(&data(complete, rerun), "select 1", Some(9));
+            let mut form = ExportForm::query(&data(complete, rerun), "select 1", Some(9), Some(4));
             assert_eq!((form.name(), form.command()), ("queryExport", "query.export"));
             assert_eq!(form.differs.len(), differs, "differs only for a re-run");
             form.file.text = home.home.join("q.json").display().to_string();
@@ -1032,6 +1037,7 @@ mod tests {
             assert_eq!((p["tab"].clone(), p["result"].clone(), p["format"].clone()), (json!(7), json!(1), json!("json")));
             assert_eq!(p.get("rows").and_then(Json::as_str), rows, "complete {complete}, rerun {rerun}");
             assert!(p.get("schema").is_none());
+            assert_eq!(p["run"], json!(4), "bound to the run the dialog was opened on");
         }
     }
 
@@ -1106,7 +1112,7 @@ mod tests {
     #[test]
     fn a_query_results_table_name_is_the_engines() {
         let data = json!({ "tab": 2, "result": 0, "suggested": "query_1-2026-12-05-1432.csv", "sqlTable": "sales_q3", "folder": "/tmp/x" });
-        let form = ExportForm::query(&data, "select 1", None);
+        let form = ExportForm::query(&data, "select 1", None, None);
         assert_eq!(form.sql_table, "sales_q3");
     }
 
