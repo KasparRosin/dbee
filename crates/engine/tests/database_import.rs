@@ -249,7 +249,8 @@ const PREFIX: &str = "m4_imp";
 fn ours(server: &Server) -> Vec<String> {
     static FIRST: std::sync::Mutex<Vec<(u16, Vec<String>)>> = std::sync::Mutex::new(Vec::new());
     let read = || -> Vec<String> {
-        let names = dbee_testkit::psql(server, &format!("SELECT datname FROM pg_database WHERE starts_with(datname, '{PREFIX}_') ORDER BY 1")).unwrap();
+        let names =
+            dbee_testkit::psql(server, &format!("SELECT datname FROM pg_database WHERE starts_with(datname, '{PREFIX}_') ORDER BY 1")).unwrap();
         names.lines().map(str::to_owned).collect()
     };
     let mut first = FIRST.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
