@@ -652,12 +652,15 @@ struct FileOps {
 
 impl Default for FileOps {
     fn default() -> FileOps {
-        FileOps {
-            link: |from, to| std::fs::hard_link(from, to),
-            copy: |from, to| std::fs::copy(from, to),
-            rename: |from, to| std::fs::rename(from, to),
-        }
+        FileOps { link: |from, to| std::fs::hard_link(from, to), copy: copy_new, rename: |from, to| std::fs::rename(from, to) }
     }
+}
+
+/// `from` copied to `to`, a name no file has: a file there is never replaced (`AlreadyExists`).
+fn copy_new(from: &Path, to: &Path) -> std::io::Result<u64> {
+    let mut source = std::fs::File::open(from)?;
+    let mut made = std::fs::OpenOptions::new().write(true).create_new(true).open(to)?;
+    std::io::copy(&mut source, &mut made)
 }
 
 /// The files an export replaces, each kept under another name in its folder until the export is
@@ -669,21 +672,29 @@ struct Asides {
 }
 
 impl Asides {
-    /// Keeps `path` aside.
+    /// Keeps `path` aside, under the first kept name that is free. Neither the link nor the copy
+    /// replaces a file: one that appears at a name meanwhile stays, and the next name is tried.
     fn keep(&mut self, path: &std::path::Path) -> std::io::Result<()> {
-        let aside = (0..ASIDE_TRIES)
-            .map(|n| aside_path(path, n))
-            .find(|aside| std::fs::symlink_metadata(aside).is_err())
-            .ok_or_else(|| std::io::Error::other("every name to keep it aside under is taken"))?;
-        if (self.ops.link)(path, &aside).is_err()
-            && let Err(e) = (self.ops.copy)(path, &aside)
-        {
-            // A copy that stopped part way is not the user's file.
-            let _ = std::fs::remove_file(&aside);
-            return Err(e);
+        for aside in (0..ASIDE_TRIES).map(|n| aside_path(path, n)) {
+            if std::fs::symlink_metadata(&aside).is_ok() {
+                continue;
+            }
+            let linked = (self.ops.link)(path, &aside);
+            if linked.is_err() {
+                match (self.ops.copy)(path, &aside) {
+                    Ok(_) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => {
+                        // A copy that stopped part way is not the user's file: it made the name.
+                        let _ = std::fs::remove_file(&aside);
+                        return Err(e);
+                    }
+                }
+            }
+            self.kept.push((path.to_owned(), aside));
+            return Ok(());
         }
-        self.kept.push((path.to_owned(), aside));
-        Ok(())
+        Err(std::io::Error::other("every name to keep it aside under is taken"))
     }
 
     fn has(&self, path: &std::path::Path) -> bool {
@@ -1671,6 +1682,27 @@ mod tests {
         let left: Vec<String> = names(&home.home).into_iter().filter(|n| n.contains("dbee-old")).collect();
         assert_eq!(left, Vec::<String>::new(), "no half copy left");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "the user's\n");
+    }
+
+    /// A file that appears at the kept-aside name between the check and the link is never
+    /// replaced, also where the file system has no links and the file is copied: the file is kept
+    /// under the next name.
+    #[test]
+    fn a_file_appearing_at_the_kept_name_is_never_replaced() {
+        let home = dbee_testkit::temp_home(None, None);
+        let path = home.home.join("a.csv");
+        std::fs::write(&path, "the user's\n").unwrap();
+        let ops = FileOps {
+            link: |_, to| {
+                std::fs::write(to, "appeared meanwhile\n")?;
+                Err(std::io::Error::other("no links here"))
+            },
+            ..FileOps::default()
+        };
+        let mut asides = Asides { kept: Vec::new(), ops };
+        asides.keep(&path).unwrap();
+        assert_eq!(std::fs::read_to_string(home.home.join("a.csv.dbee-old")).unwrap(), "appeared meanwhile\n");
+        assert_eq!(std::fs::read_to_string(home.home.join("a.csv.1.dbee-old")).unwrap(), "the user's\n");
     }
 
     /// A file is kept aside beside itself, under its own name and `.dbee-old`, numbered when that
