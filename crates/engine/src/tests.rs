@@ -889,6 +889,7 @@ fn m4_session(read_only: bool) -> Session {
         query: None,
         query_database: CurrentDatabase::default(),
         query_run: None,
+        session_moves: 0,
         transaction: None,
         tunnel: None,
         credentials: Default::default(),
@@ -983,13 +984,10 @@ fn m4_commands_answer_comes_later() {
     let import = s.state.open_import(c, crate::cmd::import::ImportInto::Table(TableRef { schema: "shop".into(), name: "orders".into() }));
     s.state.active = Some(query);
     // `table.export`, `schema.exportTables`, `query.export` (`crates/engine/tests/export.rs`,
-    // `query_export.rs`), `database.findTools` and `database.setTool` (`cmd::database`'s tests)
-    // and `database.inspectFile` (`crates/engine/tests/database_import.rs`) run.
+    // `query_export.rs`), `table.import` (`import.rs`), `database.findTools` and `database.setTool`
+    // (`cmd::database`'s tests) and `database.inspectFile` (`crates/engine/tests/database_import.rs`)
+    // run.
     let runs = [
-        (
-            "table.import",
-            json!({ "schema": "shop", "table": "orders", "path": "/tmp/in.csv", "sameKey": "skip", "columns": [{ "table": "id", "from": 0 }, { "table": "note", "from": null }] }),
-        ),
         ("schema.importNewTable", json!({ "schema": "shop", "path": "/tmp/in.json", "newColumns": [{ "from": "a", "name": "a", "type": "text" }] })),
         ("import.preview", json!({ "tab": import.0, "path": "/tmp/in.csv", "encoding": "windows-1257", "rows": 100 })),
         ("database.import", json!({ "path": "/tmp/shop.dump", "into": "replace" })),
@@ -1896,16 +1894,19 @@ fn close_asks_once_for_export_transaction_and_text() {
     assert!(s.state.connections[0].transaction.is_some(), "the transaction is still open");
 }
 
-/// One confirmation that names every loss closes: the transfer is stopped, the text dropped.
+/// One confirmation that names every loss is not asked again: the transfer is told to stop. This
+/// stand-in transfer never ends, so after the wait the connection stays open and says so
+/// (`transferStillStopping`).
 #[test]
 fn one_confirmation_covers_every_loss() {
     let mut s = m4_session(false);
     pending(&mut s, &["transferRunning", "queryText", "stagedEdits"]);
     let stop = Arc::clone(&s.state.transfers[0].stop);
-    let r = s.execute("connection.close", json!({ "accept": ["transferRunning", "queryText", "stagedEdits"] }));
-    assert!(matches!(r, Ok(Outcome::Done(_))), "{r:?}");
-    assert!(s.state.connections.is_empty() && s.state.tabs.is_empty());
+    // A close that stops a transfer is a job: it stops the transfer, waits for it, then closes.
+    let params = json!({ "accept": ["transferRunning", "queryText", "stagedEdits"] });
+    let r = s.run_blocking("connection.close", params, std::time::Duration::from_secs(30));
     assert!(stop.is_set(), "the transfer was told to stop");
+    assert_eq!(r.as_ref().map_err(EngineError::code).err(), Some("transferStillStopping"), "{r:?}");
     // With a transaction, the confirmation names how it ends: a job that ends it, then closes
     // (the stand-in server here cannot run the ROLLBACK; the servers' tests run it).
     let mut s = m4_session(false);
@@ -1994,4 +1995,32 @@ fn reconnect_stops_only_its_own_jobs() {
     assert!(!stop_b.is_set(), "the other connection's transfer runs on");
     assert!(own.is_set(), "the reconnected connection's run is stopped");
     assert_eq!(s.state.transfers.iter().map(|t| t.connection).collect::<Vec<_>>(), [b]);
+}
+
+/// A transfer whose job panics is no longer listed once the job has ended, and `lastTransfer`
+/// says how it ended: the connection does not say "an export is running" until it is closed.
+#[test]
+fn a_transfer_whose_job_panics_is_no_longer_listed() {
+    let mut s = m4_session(false);
+    let connection = s.state.connections[0].id;
+    let started = crate::transfers::Started {
+        kind: crate::transfers::TransferKind::Export,
+        connection,
+        from: crate::transfers::TransferFrom::Table(TableRef { schema: "shop".into(), name: "orders".into() }),
+        file: Some("/tmp/orders.csv".into()),
+        stop: Arc::default(),
+        progress: Arc::default(),
+    };
+    let work = move |_| async move {
+        if connection.0 < u64::MAX {
+            panic!("the transfer panics on purpose");
+        }
+        Ok::<Json, EngineError>(json!({}))
+    };
+    let job = crate::transfers::start(&mut s, "test.transfer", started, work, |_| {});
+    assert_eq!(s.state.transfers.len(), 1);
+    let r = s.wait(job, Duration::from_secs(30));
+    assert_eq!(r.as_ref().map_err(EngineError::code).err(), Some("internal"), "{r:?}");
+    assert!(s.state.transfers.is_empty(), "no longer listed");
+    assert_eq!(s.state.last_transfer.as_ref().map(|l| (l["job"].clone(), l["code"].clone())), Some((json!(job), json!("internal"))));
 }

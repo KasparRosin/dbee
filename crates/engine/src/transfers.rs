@@ -290,6 +290,10 @@ pub enum TransferError {
     /// `rerunWrites`: a query result's re-run tried to write and its read-only transaction
     /// refused it: nothing was written and no file left; the `shown` rows held can be exported.
     RerunWrites { shown: u64 },
+    /// `rerunTemporaryTable`: a query result's statement reads `table`, a temporary table of the
+    /// tab's session, which a connection of its own would not see (or would read the permanent
+    /// table of that name instead): not run again, no file left; the `shown` rows can be exported.
+    RerunTemporaryTable { shown: u64, table: String },
 }
 
 impl TransferError {
@@ -306,6 +310,7 @@ impl TransferError {
             TransferError::BadMapping { .. } => "badMapping",
             TransferError::Cancelled {} => "cancelled",
             TransferError::RerunWrites { .. } => "rerunWrites",
+            TransferError::RerunTemporaryTable { .. } => "rerunTemporaryTable",
         }
     }
 

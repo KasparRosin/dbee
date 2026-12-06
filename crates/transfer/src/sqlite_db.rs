@@ -36,13 +36,14 @@
 //! insert, which the import refuses). A contentless FTS5 table (`content=''`) cannot give its rows
 //! back: its `CREATE` only, and the warning `contentlessFullText` names it.
 
+use std::collections::HashSet;
 use std::io::Write;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use dbee_core::Cell;
 use dbee_driver::transfer::{Progress, RowsMsg, RowsOut};
-use dbee_driver::{CATALOG_LIMITS, Connection, DbError};
+use dbee_driver::{CATALOG_LIMITS, Connection, DbError, SchemaEntry};
 use dbee_sql::Dialect;
 use dbee_sql::lexer::{TokenKind, tokenize};
 
@@ -134,8 +135,16 @@ pub async fn export<W: Write + Send + 'static>(
     progress: Arc<Progress>,
     stopped: Stopped,
 ) -> (Option<W>, Result<Dumped, DumpError>) {
-    let mut d =
-        Dump { conn: Arc::clone(conn), out: Some(out), text: String::new(), dumped: Dumped::default(), progress, stopped, encoding: Encoding::Utf8 };
+    let mut d = Dump {
+        conn: Arc::clone(conn),
+        out: Some(out),
+        text: String::new(),
+        dumped: Dumped::default(),
+        progress,
+        stopped,
+        encoding: Encoding::Utf8,
+        alone: HashSet::new(),
+    };
     let result = match conn.run("BEGIN", CATALOG_LIMITS).await {
         Ok(_) => {
             let r = d.all().await;
@@ -160,6 +169,8 @@ struct Dump<W> {
     stopped: Stopped,
     /// How the database stores text, which `hex()` of a text gives.
     encoding: Encoding,
+    /// The schema entries (name, SQL) that SQLite reads as one statement making that one object.
+    alone: HashSet<(String, String)>,
 }
 
 /// How a database stores text (`PRAGMA encoding`).
@@ -186,6 +197,18 @@ impl<W: Write + Send + 'static> Dump<W> {
             Some("UTF-16be") => Encoding::Utf16Be,
             _ => Encoding::Utf8,
         };
+        // SQLite decides what it reads as one statement: every entry is judged by its own parser,
+        // built in the dump's order (tables first) into a scratch database.
+        let schema = self.rows("SELECT type, name, sql FROM sqlite_schema WHERE sql IS NOT NULL ORDER BY type <> 'table', rowid").await?;
+        let entries: Vec<SchemaEntry> = schema
+            .into_iter()
+            .filter_map(|row| match <[Cell; 3]>::try_from(row) {
+                Ok([Some(kind), Some(name), Some(sql)]) => Some(SchemaEntry { kind, name, sql }),
+                _ => None,
+            })
+            .collect();
+        let alone = self.conn.schema_entries_alone(&entries).await?;
+        self.alone = entries.into_iter().zip(alone).filter(|(_, one)| *one).map(|(e, _)| (e.name, e.sql)).collect();
         let tables = self
             .rows(
                 "SELECT s.name, s.sql, l.type, l.wr FROM sqlite_schema AS s, pragma_table_list AS l \
@@ -350,7 +373,8 @@ impl<W: Write + Send + 'static> Dump<W> {
 
     /// A schema object's SQL as a statement: a line comment at its end gets a line break first.
     fn statement(&mut self, name: &str, sql: &str) -> Result<(), DumpError> {
-        let written = schema_statement(sql).ok_or_else(|| {
+        let one = self.alone.contains(&(name.to_owned(), sql.to_owned()));
+        let written = schema_statement(sql).filter(|_| one).ok_or_else(|| {
             DumpError::Invalid(format!(
                 "the schema entry of {name} is not one CREATE statement alone, so a load of the file could run more than it: \
                  dbee did not export the database"
@@ -383,7 +407,13 @@ fn schema_statement(sql: &str) -> Option<String> {
     let starts_create =
         sql.get(..6).is_some_and(|head| head.eq_ignore_ascii_case("create")) && sql.as_bytes().get(6).is_some_and(u8::is_ascii_whitespace);
     let dot_line = sql.lines().skip(1).any(|line| line.trim_start_matches([' ', '\t', '\r', '\x0c', '\x0b']).starts_with('.'));
-    if !starts_create || dot_line {
+    // The shell also ends a statement at a line that is only `/` or `go`.
+    let end_line = sql.lines().any(|line| {
+        let word = line.trim_matches([' ', '\t', '\r', '\x0c', '\x0b']);
+        word == "/" || word.eq_ignore_ascii_case("go")
+    });
+    // SQLite's parser stops at a NUL; the shell drops the rest of that line and reads on.
+    if !starts_create || dot_line || end_line || sql.contains('\0') {
         return None;
     }
     let mut written = sql.to_owned();

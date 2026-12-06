@@ -55,6 +55,8 @@ pub(crate) const RULES: Rules = Rules {
     // A quoted name keeps its case; a name is cut to NAMEDATALEN - 1 = 63 bytes.
     names_fold_case: false,
     name_limit: Some(super::NameLimit::Bytes(63)),
+    begin_write: "BEGIN",
+    transactional_ddl: true,
     refuse,
 };
 
@@ -150,6 +152,12 @@ pub(crate) fn is_operator_name(name: &str) -> bool {
 /// A value to write, cast to [`write_type`].
 pub(super) fn value(column: &ColumnInfo, text: &str) -> Result<String, SqlError> {
     typed(text, write_type(column))
+}
+
+/// NULL cast to [`write_type`], when that reads as a type name.
+pub(super) fn null_value(column: &ColumnInfo) -> String {
+    let t = write_type(column);
+    if is_type_name(t) { format!("CAST(NULL AS {t})") } else { "NULL".to_string() }
 }
 
 /// A value of the row's key, cast to the column's own type: the server sent it, so it fits.

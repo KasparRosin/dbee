@@ -1458,6 +1458,7 @@ fn apply_open(
         query: None,
         query_database: CurrentDatabase::default(),
         query_run: None,
+        session_moves: 0,
         transaction: None,
         tunnel,
         credentials,
@@ -1780,10 +1781,41 @@ fn close(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
             end = Some(End::Rollback);
         }
     }
+    // A confirmed close with transfers running: they are stopped only after the transaction
+    // ended as the user chose, and the connection closes only once they have ended.
+    let transfers: Vec<_> = s.state.transfers.iter().filter(|t| t.connection == id).map(|t| (Arc::clone(&t.stop), s.jobs.sent(t.job))).collect();
+    if !force && !transfers.is_empty() {
+        return query::end_stop_then_close(s, id, end, CLOSE, transfers, move |s| {
+            if let Some(t) = s.state.transfers.iter().find(|t| t.connection == id) {
+                return Err(still_stopping(s, id, t));
+            }
+            close_now(s, id).ok_or_else(|| disabled(NOT_CONNECTED))
+        });
+    }
     if let Some(end) = end {
         return query::end_then_close(s, Some(id), end, CLOSE, move |s| close_now(s, id));
     }
     close_now(s, id).map(Outcome::Done).ok_or_else(|| disabled(NOT_CONNECTED))
+}
+
+/// `transferStillStopping {connection, job, file?}`: transfer `t` of connection `id` had not ended
+/// within the wait of an accepted close, so the connection stays open.
+fn still_stopping(s: &Session, id: ConnectionId, t: &crate::transfers::Transfer) -> EngineError {
+    let name = s.state.connection(Which::Id(id)).map(|c| c.config.display_name()).unwrap_or_default();
+    let file = t.file.as_ref().and_then(|f| f.file_name()).map(|f| f.to_string_lossy().into_owned());
+    let what = match (t.kind.id(), &file) {
+        ("export", Some(f)) => format!("An export to {f}"),
+        ("import", Some(f)) => format!("An import from {f}"),
+        ("databaseExport", _) => "A database export".to_owned(),
+        ("databaseImport", _) => "A database import".to_owned(),
+        ("import", None) => "An import".to_owned(),
+        _ => "An export".to_owned(),
+    };
+    EngineError::Db {
+        code: "transferStillStopping",
+        message: format!("{what} is still stopping, so dbee stayed connected to {name}: disconnect again once it has stopped."),
+        data: json!({ "connection": id, "job": t.job, "file": t.file }),
+    }
 }
 
 /// The `accept` param: the `what`s of [`Loss`] a confirmation covers.

@@ -248,7 +248,7 @@ fn fake_import_preview_gives_the_canned_draft() {
     assert_eq!(d["applied"], d["byName"]);
     assert_eq!(d["applied"][4], json!({ "table": "currency", "from": null }), "a table column the file lacks takes its default");
     assert_eq!(d["unused"], json!([4]), "a file column no table column takes");
-    assert_eq!((&d["key"], &d["sameKey"], &d["needsValue"]), (&json!(["id"]), &json!("stop"), &json!([])));
+    assert_eq!((&d["key"], &d["sameKey"], &d["needsValue"]), (&json!(["id"]), &Json::Null, &json!([])));
     assert_eq!(d["rows"].as_array().unwrap().len(), 3);
     assert_eq!(d["rows"][0][2], "3.50", "as the server stores it");
     assert_eq!((&d["encoding"], &d["scan"]), (&json!("utf8"), &json!({ "records": 3, "complete": true, "problems": [] })));
@@ -1033,4 +1033,42 @@ fn a_fake_refuses_an_out_of_range_ms() {
         let e = s.execute("test.fakeTransfer", json!({ "ms": ms })).unwrap_err();
         assert_eq!(e.code(), "badParams", "{ms}: {e}");
     }
+}
+
+/// A confirmed disconnect whose transfer has not ended 10 s after it was stopped answers
+/// `transferStillStopping`, and the connection stays open and usable.
+#[cfg(feature = "fakes")]
+#[test]
+fn a_transfer_still_stopping_keeps_the_connection() {
+    let mut s = sqlite(json!({ "ms": 60000, "stopMs": 14000 }));
+    let (schema, table) = a_table(&s);
+    let file = s.home.home.join("out.csv");
+    let job = started(s.execute("table.export", json!({ "schema": schema, "table": table, "path": file })));
+    let e = s.execute("connection.close", json!({})).unwrap_err();
+    assert_eq!(e.data()["what"], "closeLoses", "{e}");
+    let close = started(s.execute("connection.close", json!({ "confirm": e.data()["confirm"] })));
+    let e = s.wait(close, T).unwrap_err();
+    assert_eq!(e.code(), "transferStillStopping", "{e}");
+    assert_eq!((&e.data()["job"], &e.data()["file"]), (&json!(job), &json!(file)), "{}", e.data());
+    assert!(e.to_string().starts_with("An export to out.csv is still stopping, so dbee stayed connected to "), "{e}");
+    assert_eq!(s.state().connections.len(), 1);
+    run(&mut s, "schema.refresh", json!({}));
+    assert_eq!(s.wait(job, T).unwrap_err().code(), "cancelled");
+}
+
+/// `previewMs` makes an armed preview read that long, so the page's reading state can be shown.
+#[cfg(feature = "fakes")]
+#[test]
+fn an_armed_preview_reads_for_preview_ms() {
+    let mut s = sqlite(json!({ "previewMs": 1500 }));
+    let (schema, table) = a_table(&s);
+    let tab = run(&mut s, "table.import", json!({ "schema": schema, "table": table, "dialog": true }))["tab"].clone();
+    let file = s.home.home.join("prices.csv");
+    let began = std::time::Instant::now();
+    let job = started(s.execute("import.preview", json!({ "tab": tab, "path": file })));
+    std::thread::sleep(std::time::Duration::from_millis(700));
+    assert_eq!(s.inspect()["import"]["previewing"], json!(job), "still reading");
+    s.wait(job, T).unwrap();
+    assert!(began.elapsed() >= std::time::Duration::from_millis(1500), "{:?}", began.elapsed());
+    assert_eq!(s.inspect()["import"]["previewing"], Json::Null);
 }

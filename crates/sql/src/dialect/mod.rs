@@ -92,6 +92,10 @@ pub(crate) struct Rules {
     pub names_fold_case: bool,
     /// The longest name the engine keeps, if it has a limit.
     pub name_limit: Option<NameLimit>,
+    /// [`Dialect::begin_write`].
+    pub begin_write: &'static str,
+    /// [`Dialect::transactional_ddl`].
+    pub transactional_ddl: bool,
     /// Why a statement is not sent, on a connection that is read-only or not ([`Dialect::refusal`]).
     pub refuse: fn(&Code<'_>, bool) -> Option<Refusal>,
 }
@@ -394,6 +398,26 @@ impl Dialect {
             Values::Literal if sqlite::is_bare_number(column, text) => Ok(text.to_string()),
             _ => self.value(column, text),
         }
+    }
+
+    /// NULL for the column: on Postgres cast to the type a value of it is written as, so a column
+    /// of a derived table whose rows are all NULL still has the column's type.
+    pub fn null_value(self, column: &ColumnInfo) -> String {
+        match self.rules().values {
+            Values::Cast => postgres::null_value(column),
+            Values::Literal | Values::BareNumbers => "NULL".to_string(),
+        }
+    }
+
+    /// The statement that opens a transaction that writes: SQLite's takes the write lock at once,
+    /// so no other writer comes between a read of the table and the writes that follow it.
+    pub fn begin_write(self) -> &'static str {
+        self.rules().begin_write
+    }
+
+    /// `CREATE TABLE` is undone by a rollback (Postgres, SQLite); MySQL commits before it.
+    pub fn transactional_ddl(self) -> bool {
+        self.rules().transactional_ddl
     }
 
     /// A value of the row's key, which the server sent.

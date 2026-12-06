@@ -1035,8 +1035,27 @@ impl DbeeApp {
         if command == "database.export" && dialogs::reopened(self, job, &result) {
             return;
         }
+        // A read of another file the import page refused says why under its FILE.
+        if command == "import.preview"
+            && let Err(e) = &result
+            && crate::import_tab::preview_refused(self, &params, e)
+        {
+            return;
+        }
         // An import the import page ran ends on its page.
         if matches!(command, "table.import" | "schema.importNewTable") && job.is_some() && crate::import_tab::ended(self, &params, &result) {
+            return;
+        }
+        // UNDO's end; a failed one leaves the replace listed, so its UNDO notice comes again.
+        if command == "database.undoInterrupted" && job.is_some() {
+            let journal = params["journal"].as_str().unwrap_or_default().to_owned();
+            let target = self.session.state().leftovers.iter().find(|l| l.journal == journal).map(|l| l.target.clone()).unwrap_or_default();
+            if result.is_err() {
+                self.view.leftovers_told.retain(|j| *j != journal);
+            }
+            if let Some(notice) = crate::transfers::undo_ended(&result, &target) {
+                self.post_afresh(notice);
+            }
             return;
         }
         // A transfer's job that ended says how in its own notice.

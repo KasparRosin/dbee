@@ -94,6 +94,11 @@ pub struct Connected {
     /// The query session's transaction, as the driver reported it after the last run, commit or
     /// rollback on the query connection; read it through [`Connected::transaction`].
     pub(crate) transaction: Option<Transaction>,
+    /// Moves whenever the query session may have changed what a statement reads: a statement run
+    /// on it that is not a plain read (`SET`, `USE`, `CREATE TEMPORARY …`, a write, `SELECT @n :=`),
+    /// a commit or rollback, a new query connection. A result keeps its value
+    /// ([`StatementOutcome::session`]); a re-run is offered only while it has not moved.
+    pub(crate) session_moves: u64,
     /// The SSH tunnel both connections run through, when the config has one.
     pub(crate) tunnel: Option<Arc<Tunnel>>,
     /// What the connect used, kept in memory for reconnects (and the query connection).
@@ -413,12 +418,17 @@ pub struct StatementOutcome {
     /// With a sort: grid row `i` is `result.rows[order[i]]`. Behind `Arc`, as the result is; a new
     /// sort is a new list, which is how the value view knows its row may have changed.
     pub(crate) order: Option<Arc<[u32]>>,
+    /// [`Connected::session_moves`] as it was right after the statement ran.
+    pub(crate) session: u64,
+    /// The database the query session was in right after the statement ran, as far as known;
+    /// `None` for a result that did not come from a run.
+    pub(crate) ran_in: Option<CurrentDatabase>,
 }
 
 impl StatementOutcome {
     /// A statement's result as received, unsorted, without its text.
     pub fn new(range: Range<usize>, result: Arc<ResultSet>, ms: u64) -> StatementOutcome {
-        StatementOutcome { range, statement: Arc::from(""), result, ms, sort: None, order: None }
+        StatementOutcome { range, statement: Arc::from(""), result, ms, sort: None, order: None, session: 0, ran_in: None }
     }
 
     /// The same, with the text of the statement that made it.

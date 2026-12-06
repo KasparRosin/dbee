@@ -103,6 +103,18 @@ pub struct ReadError {
     pub kind: ReadErrorKind,
 }
 
+impl ReadError {
+    /// Why the file could not be read, without where: [`ReadError::row`], `line` and `byte` say that.
+    pub fn what(&self) -> String {
+        let full = self.to_string();
+        let place = match self.row {
+            Some(row) => format!(" (row {row}, line {}, byte {})", self.line, self.byte),
+            None => format!(" (line {}, byte {})", self.line, self.byte),
+        };
+        full.strip_suffix(place.as_str()).map_or_else(|| full.clone(), str::to_owned)
+    }
+}
+
 impl fmt::Display for ReadError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         use ReadErrorKind as K;

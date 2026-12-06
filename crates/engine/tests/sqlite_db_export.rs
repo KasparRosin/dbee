@@ -381,3 +381,113 @@ fn a_schema_entry_with_a_shell_command_is_not_exported() {
     }
     assert!(!marker.exists());
 }
+
+/// A schema entry written by hand, `entry` in place of `name`'s SQL (made as `create`), exported:
+/// the export's error, or the file it wrote after the stock `sqlite3` shell loaded it, which
+/// must not have made `marker`.
+fn export_hand_made(
+    sqlite3: &impl AsRef<std::ffi::OsStr>,
+    create: &str,
+    name: &str,
+    entry: &str,
+    marker: &std::path::Path,
+    files: &mut Files,
+) -> Result<String, String> {
+    let db = files.path("sqlite");
+    let made = Command::new(sqlite3)
+        .args(["-cmd", ".dbconfig defensive off"])
+        .arg(&db)
+        .arg(format!("{create} PRAGMA writable_schema = ON; UPDATE sqlite_schema SET sql = '{}' WHERE name = '{name}';", entry.replace('\'', "''")))
+        .output()
+        .unwrap();
+    assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+    let exported = runtime().block_on(async {
+        let conn = open(&db, false).await;
+        let (out, result) = export(&conn, Vec::new(), Arc::new(Progress::default()), Arc::new(|| false)).await;
+        result.map(|_| String::from_utf8(out.unwrap()).unwrap())
+    });
+    match exported {
+        Ok(sql) => {
+            let file = files.path("sql");
+            std::fs::write(&file, &sql).unwrap();
+            let loaded = Command::new(sqlite3).arg(files.path("sqlite")).stdin(std::fs::File::open(&file).unwrap()).output().unwrap();
+            assert!(!marker.exists(), "loading the export ran a program:\n{sql}\n{}", String::from_utf8_lossy(&loaded.stderr));
+            Ok(sql)
+        }
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// A trigger whose body names a column `begin`: SQLite ends the trigger at the first `END` after a
+/// `;` and reads what follows as statements of their own (the shell's `edit()` runs a program).
+/// SQLite's own parser judges the entry: the export refuses it, naming it.
+#[test]
+fn a_trigger_that_sqlite_ends_early_is_not_exported() {
+    let sqlite3 = dbee_testkit::require_tool!(dbee_testkit::on_path("sqlite3"), "sqlite3");
+    let mut files = Files::new();
+    let marker = files.path("ran");
+    let entry =
+        format!("CREATE TRIGGER tr AFTER INSERT ON t BEGIN SELECT 1 AS begin; END;\nSELECT edit('', 'touch {}');\nSELECT 1 AS end", marker.display());
+    let r =
+        export_hand_made(&sqlite3, "CREATE TABLE t(a); CREATE TRIGGER tr AFTER INSERT ON t BEGIN SELECT 1; END;", "tr", &entry, &marker, &mut files);
+    let e = r.expect_err("exported");
+    assert!(e.contains("schema entry of tr "), "{e}");
+    assert!(!marker.exists());
+}
+
+/// A view with a division on a line of its own: the shell ends a statement at a line that is only
+/// `/` (or `go`), so the file would not read back as the view; it is refused, naming it.
+#[test]
+fn a_view_with_a_slash_line_is_not_exported() {
+    let sqlite3 = dbee_testkit::require_tool!(dbee_testkit::on_path("sqlite3"), "sqlite3");
+    let mut files = Files::new();
+    let marker = files.path("ran");
+    let r = export_hand_made(
+        &sqlite3,
+        "CREATE TABLE t(a); CREATE VIEW v AS SELECT 1 AS x;",
+        "v",
+        "CREATE VIEW v AS SELECT 4\n/\n2 AS x",
+        &marker,
+        &mut files,
+    );
+    let e = r.expect_err("exported");
+    assert!(e.contains("schema entry of v "), "{e}");
+}
+
+/// A NUL inside a schema entry: SQLite's parser stops at it, and the `sqlite3` shell drops the
+/// rest of that line and joins the next, so what follows a comment's start on the NUL's line
+/// would run on a load. The export refuses the entry, naming it; loading never runs a program.
+#[test]
+fn a_schema_entry_with_a_nul_is_not_exported() {
+    let sqlite3 = dbee_testkit::require_tool!(dbee_testkit::on_path("sqlite3"), "sqlite3");
+    let mut files = Files::new();
+    let db = files.path("sqlite");
+    let marker = files.path("ran");
+    let set = format!(
+        "CREATE TABLE t(a); PRAGMA writable_schema = ON; UPDATE sqlite_schema SET sql = 'CREATE TABLE t(a)' || char(0) || ' /*' || char(10) || \
+         ';SELECT edit('''', ''touch {}'');' || char(10) || '-- */' WHERE name = 't';",
+        marker.display()
+    );
+    let made = Command::new(&sqlite3).args(["-cmd", ".dbconfig defensive off"]).arg(&db).arg(set).output().unwrap();
+    assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+    let exported = runtime().block_on(async {
+        let conn = open(&db, false).await;
+        let (out, result) = export(&conn, Vec::new(), Arc::new(Progress::default()), Arc::new(|| false)).await;
+        result.map(|_| out.unwrap())
+    });
+    match exported {
+        Ok(sql) => {
+            let file = files.path("sql");
+            std::fs::write(&file, &sql).unwrap();
+            let loaded = Command::new(&sqlite3).arg(files.path("sqlite")).stdin(std::fs::File::open(&file).unwrap()).output().unwrap();
+            panic!(
+                "exported; loading it ran a program: {}\n{}\n{}",
+                marker.exists(),
+                String::from_utf8_lossy(&sql).replace('\0', "<NUL>"),
+                String::from_utf8_lossy(&loaded.stderr)
+            );
+        }
+        Err(e) => assert!(e.to_string().contains("schema entry of t "), "{e}"),
+    }
+    assert!(!marker.exists());
+}
