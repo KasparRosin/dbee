@@ -198,11 +198,9 @@ fn what_a_drop_would_take_along_is_refused_before_anything_changes() {
 }
 
 /// Rows of a table the file does not make that the new rows leave referencing nothing fail the
-/// replace (`foreignKeyFails`, naming the table and its parent); rows that referenced nothing
-/// before are kept and said (`foreignKeyDamagedBefore`). A view of the database that the new
-/// tables break fails it; one broken before is said (`viewBrokenBefore`).
+/// replace (`foreignKeyFails`, naming the table and its parent), and the database is as it was.
 #[test]
-fn new_damage_fails_and_old_damage_is_said() {
+fn new_foreign_key_damage_fails() {
     let sqlite3 = dbee_testkit::require_tool!(dbee_testkit::on_path("sqlite3"), "sqlite3");
     // `kept` row 1 references parent 5, which the file's parent lacks.
     let (mut s, db, dump) = with_target(&sqlite3, &TARGET.replace("('mine', 1)", "('mine', 5)"));
@@ -211,29 +209,40 @@ fn new_damage_fails_and_old_damage_is_said() {
     assert_eq!(e.code(), "foreignKeyFails", "{e} {}", e.data());
     assert!(e.to_string().contains("kept") && e.to_string().contains("parent"), "{e}");
     assert_eq!(content(&sqlite3, &db), before);
+}
 
-    // Referencing nothing already: kept, and said.
+/// A row that referenced nothing before the replace and still does is kept, and said
+/// (`foreignKeyDamagedBefore`).
+#[test]
+fn old_foreign_key_damage_is_said() {
+    let sqlite3 = dbee_testkit::require_tool!(dbee_testkit::on_path("sqlite3"), "sqlite3");
     let (mut s, db, dump) = with_target(&sqlite3, &TARGET.replace("('mine', 1)", "('mine', 99)"));
-    let done = replace(&mut s, &dump).unwrap_or_else(|e| panic!("{e} {}", e.data()));
+    assert_eq!(shell(&sqlite3, &db, "PRAGMA foreign_key_check"), "kept|1|parent|0\n");
+    let done = replace(&mut s, &dump).unwrap_or_else(|e| panic!("{e} [{}] {}", e.code(), e.data()));
     let warnings = done["warnings"].to_string();
     assert!(warnings.contains("foreignKeyDamagedBefore"), "{done}");
+    assert!(!warnings.contains("foreignKeyDamagedInFile"), "{done}");
     assert_eq!(shell(&sqlite3, &db, "SELECT p FROM kept"), "99\n");
+}
 
-    // A view of the database reading a column the new parent lacks.
-    let broken = format!("{TARGET}CREATE VIEW reads_gone AS SELECT name, id FROM parent WHERE name <> '';");
-    let (mut s, db, _) = with_target(&sqlite3, &broken);
-    let dir = db.parent().unwrap().to_path_buf();
-    let src = dir.join("renamed.sqlite");
-    shell(&sqlite3, &src, "CREATE TABLE parent(id INTEGER PRIMARY KEY, title TEXT);");
-    let dump = dir.join("renamed.sql");
-    std::fs::write(&dump, shell(&sqlite3, &src, ".dump")).unwrap();
+/// A view of the database that read before and that the new tables break fails the replace
+/// (`viewBroken`, naming it), the database as it was; a view that did not read before is said
+/// (`viewBrokenBefore`) and the replace goes on. Every row of the database still references a
+/// row after this file, so the view is the only thing the replace breaks.
+#[test]
+fn a_broken_view_fails_and_one_broken_before_is_said() {
+    let sqlite3 = dbee_testkit::require_tool!(dbee_testkit::on_path("sqlite3"), "sqlite3");
+    // The database's parent has a column `gone` the file's parent lacks.
+    let broken = format!("{TARGET}ALTER TABLE parent ADD COLUMN gone TEXT; CREATE VIEW reads_gone AS SELECT gone FROM parent;");
+    let (mut s, db, dump) = with_target(&sqlite3, &broken);
     let before = content(&sqlite3, &db);
     let e = refused(replace(&mut s, &dump), "view");
+    assert_eq!(e.code(), "viewBroken", "{e} {}", e.data());
     assert!(e.to_string().contains("reads_gone"), "{e} [{}] {}", e.code(), e.data());
     assert_eq!(content(&sqlite3, &db), before);
     // Broken before: said.
-    let (mut s, _, _) = with_target(&sqlite3, &format!("{TARGET}CREATE VIEW reads_gone AS SELECT gone FROM kept;"));
-    let done = replace(&mut s, &dump).unwrap_or_else(|e| panic!("{e} {}", e.data()));
+    let (mut s, _, dump) = with_target(&sqlite3, &format!("{TARGET}CREATE TABLE gone(x); CREATE VIEW reads_gone AS SELECT x FROM gone; DROP TABLE gone;"));
+    let done = replace(&mut s, &dump).unwrap_or_else(|e| panic!("{e} [{}] {}", e.code(), e.data()));
     assert!(done["warnings"].to_string().contains("viewBrokenBefore"), "{done}");
 }
 
