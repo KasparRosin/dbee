@@ -1055,7 +1055,15 @@ async fn new_table_job(
             } => Err(ImportFailed::Cancelled),
         }
     };
-    let (counts, _) = outcome.map_err(|f| new_table_failed(&table, &ask.path, f))?;
+    let partial = !nr.read.complete;
+    let (counts, _) = outcome.map_err(|f| {
+        let column = failed_column(&f).filter(|_| partial);
+        let e = new_table_failed(&table, &ask.path, f);
+        match column {
+            Some(c) => from_first_part(e, &c),
+            None => e,
+        }
+    })?;
     // The catalog with the new table, read on this connection (a failed read leaves it to a refresh).
     if let Ok(Ok(read)) = tokio::time::timeout(CATALOG_READ, conn.load_catalog()).await
         && let Ok(mut slot) = catalog.lock()
@@ -1076,6 +1084,28 @@ async fn new_table_job(
 
 /// The longest the job of an import into a new table reads the catalog after it.
 const CATALOG_READ: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// The column a failed import names, when it names one.
+fn failed_column(f: &dbee_transfer::import::ImportFailed) -> Option<String> {
+    use dbee_transfer::import::ImportFailed as F;
+    match f {
+        F::Value(p) => Some(p.column.clone()),
+        F::Server { column, .. } => column.clone(),
+        F::NotDropped { first, .. } => failed_column(first),
+        _ => None,
+    }
+}
+
+/// `e`, a failure at a value of `column` of a new table whose types were suggested from the part
+/// of the file the scan read, which was not all of it: the message says so.
+fn from_first_part(mut e: EngineError, column: &str) -> EngineError {
+    if let EngineError::Db { message, .. } = &mut e {
+        message.push_str(&format!(
+            " dbee read only the first part of the file to suggest the type of column {column}: give it a type every value of the file fits (text takes any) and import again."
+        ));
+    }
+    e
+}
 
 /// An import into a new table that failed, as `schema.importNewTable` answers it: the table is
 /// not there (rolled back, or dropped again), unless it could not be dropped, which the message
