@@ -111,6 +111,9 @@ fn remove(file: &Path) {
 /// into SQLite.
 fn check_file(facts: &Inspected) -> Result<(Maker, MadeBy), EngineError> {
     let made_by = facts.tool.as_ref().map(|(tool, version)| MadeBy { tool: tool.clone(), version: version.clone() }).unwrap_or_default();
+    if facts.data_only && matches!(facts.kind, Kind::SqliteSql | Kind::Sql) {
+        return Err(super::import::rows_only(facts));
+    }
     match facts.kind {
         Kind::SqliteSql => {}
         Kind::Sql => {
