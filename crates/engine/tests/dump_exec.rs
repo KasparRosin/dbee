@@ -468,3 +468,26 @@ async fn mysql_character_set_other_than_utf8_family_ends_the_load() {
         assert_eq!(text(c.as_ref(), "SELECT GROUP_CONCAT(a) FROM t").await, "1", "{}", s.name);
     }
 }
+
+#[tokio::test]
+async fn pg_file_commit_then_a_server_rejection_after_a_pipeline_changes_nothing() {
+    let db = require_testdb!();
+    let mut files = Files(Vec::new());
+    for s in db.servers_of(&[Kind::Postgres]) {
+        let c = open(s, db).await;
+        victim(c.as_ref()).await;
+        // The file's COMMIT is in the first pipeline, were it sent; the first pipeline is sent
+        // full, and the server then rejects a statement of the second (no such table).
+        let missing = dbee_testkit::unique("no_table");
+        let mut file = String::from("INSERT INTO victim VALUES (4);\nCOMMIT;\n");
+        for _ in 1..dbee_driver::transfer::PIPELINE {
+            file.push_str("INSERT INTO victim VALUES (5);\n");
+        }
+        file.push_str(&format!("INSERT INTO {missing} VALUES (1);\n{PG_END}"));
+        let f = files.write(file.as_bytes());
+        let line = dbee_driver::transfer::PIPELINE as u64 + 2;
+        let e = exec(c.as_ref(), &f, Maker::PgDump, &mut pg_filter()).await.unwrap_err();
+        assert!(matches!(&e, ExecError::Server { line: l, error, .. } if *l == line && error.code == "42P01"), "{}: {e:?}", s.name);
+        assert_eq!(victims(c.as_ref()).await, "3", "{}", s.name);
+    }
+}
