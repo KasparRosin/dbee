@@ -503,11 +503,16 @@ fn m4_day_end_to_end() {
         ),
     )
     .unwrap();
+    // Without a database, so that the tree lists every database of the server.
     close_all(&mut app);
-    open(&mut app, db, maria, &source);
+    open(&mut app, db, maria, "");
     menu(&mut app, "File", "database.export");
     app.until("the database export's dialog", |app| app.tag("dialog-file").is_some());
-    app.until("the tool found", |app| app.tag("dialog-tool").is_some_and(|t| t["value"]["state"] != "asking"));
+    app.click("dialog-database");
+    app.until("DATABASE's list", |app| app.tag("dialog-database-0").is_some());
+    let mine = (0..512).find(|i| app.tag(&format!("dialog-database-{i}")).is_some_and(|t| t["value"] == json!(source))).expect("the source listed");
+    app.click(&format!("dialog-database-{mine}"));
+    app.until("the tool found", |app| app.tag("dialog-tool").is_some_and(|t| t["value"]["state"] == "found"));
     export_to(&mut app, "dialog-file", &out("numbered.sql"));
     assert_eq!(notice(&mut app, DUMP_WAIT), format!("Exported {source} to numbered.sql."));
     close_notices(&mut app);
