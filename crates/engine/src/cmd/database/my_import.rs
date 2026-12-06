@@ -56,8 +56,15 @@ fn quoted(name: &str) -> String {
     format!("`{}`", name.replace('`', "``"))
 }
 
-/// Checks a new database's name: what MySQL and MariaDB take as one.
+/// Checks a new database's name: what MySQL and MariaDB take as one, its length counted in
+/// characters, not bytes.
 pub(super) fn check_name(name: &str) -> Result<(), EngineError> {
+    if name.is_empty() {
+        return Err(super::bad("`name` must name the new database"));
+    }
+    if name.contains('\0') {
+        return Err(super::bad("`name` holds a NUL character, which MySQL and MariaDB do not take in a database name"));
+    }
     let chars = name.chars().count();
     if chars > NAME_CHARS {
         return Err(super::bad(format!("`name` is {chars} characters; MySQL and MariaDB take at most {NAME_CHARS}")));
