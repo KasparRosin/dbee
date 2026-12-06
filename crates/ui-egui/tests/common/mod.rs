@@ -317,6 +317,14 @@ impl Ui {
         self.tag(id).unwrap_or_else(|| panic!("no widget `{id}` was drawn"))["value"].clone()
     }
 
+    /// The `value`s of automation entries `ids`, all read from one drawn frame (one `ui.inspect`):
+    /// for things the window draws from the same state, which separate reads would take from
+    /// different frames while a job runs. Each must have been drawn.
+    pub fn values<const N: usize>(&mut self, ids: [&str; N]) -> [Json; N] {
+        let i = self.inspect();
+        ids.map(|id| tag_in(&i, id).unwrap_or_else(|| panic!("no widget `{id}` was drawn"))["value"].clone())
+    }
+
     /// The centre of automation entry `id`.
     pub fn centre(&mut self, id: &str) -> Pos2 {
         let tag = self.tag(id).unwrap_or_else(|| panic!("no widget `{id}`"));
