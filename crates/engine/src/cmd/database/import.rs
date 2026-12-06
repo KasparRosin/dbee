@@ -89,7 +89,7 @@ async fn run(plan: NewDatabase, control: SideConnect, target: SideConnect, stop:
         Ok(done) => Ok(done),
         Err(e) => {
             progress.set_step(Some(Step::Cleaning));
-            // The import's own connection is closed by now; a session still on the database
+            // The import's own connection is ended by now; a session still on the database
             // (none of dbee's) is ended by the drop.
             let drop = format!("DROP DATABASE IF EXISTS {} WITH (FORCE)", quoted(&plan.name));
             if let Err(d) = control.run_untyped(&drop, QUERY_LIMITS).await {
@@ -154,7 +154,15 @@ async fn into_new(
             running.await
         }
     };
-    let done = ran.map_err(|e| exec_failed(e, &plan.path))?;
+    let done = match ran {
+        Ok(done) => done,
+        Err(e) => {
+            // The executor's ROLLBACK may not have reached the server: ending the session rolls
+            // back whatever it left open before the failure is reported.
+            conn.close().await;
+            return Err(exec_failed(e, &plan.path));
+        }
+    };
     progress.bytes.store(std::fs::metadata(&plan.path).map(|m| m.len()).unwrap_or(0), Ordering::Relaxed);
     let warnings: Vec<Warning> = done
         .settings_dropped
