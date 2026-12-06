@@ -932,3 +932,66 @@ fn dependents(rows: Vec<Vec<String>>) -> Vec<Dependent> {
         })
         .collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use dbee_core::{Catalog, ResultSet};
+    use dbee_driver::{ApplyError, ApplyGate, BoxFuture, Cancel, Connection, DbError, DbFuture, Limits, ServerInfo, TransactionState};
+    use dbee_sql::Dialect;
+
+    use crate::turns::tests::Quick;
+
+    /// A connection whose every query answers a page the driver cut before its first row, as it
+    /// cuts a row larger than a page's bytes.
+    #[derive(Default)]
+    struct CutPage(Quick);
+
+    impl Connection for CutPage {
+        fn info(&self) -> &ServerInfo {
+            self.0.info()
+        }
+        fn dialect(&self) -> Dialect {
+            Dialect::Postgres
+        }
+        fn is_closed(&self) -> bool {
+            false
+        }
+        fn canceller(&self) -> std::sync::Arc<dyn Cancel> {
+            self.0.canceller()
+        }
+        fn run<'a>(&'a self, sql: &'a str, limits: Limits) -> DbFuture<'a, ResultSet> {
+            self.run_untyped(sql, limits)
+        }
+        fn run_untyped<'a>(&'a self, _: &'a str, _: Limits) -> DbFuture<'a, ResultSet> {
+            Box::pin(async { Ok(ResultSet { complete: false, ..ResultSet::default() }) })
+        }
+        fn scalar_u64<'a>(&'a self, _: &'a str) -> DbFuture<'a, u64> {
+            Box::pin(async { Err(DbError::Other("not in this test".into())) })
+        }
+        fn load_catalog(&self) -> DbFuture<'_, Catalog> {
+            Box::pin(async { Ok(Catalog::default()) })
+        }
+        fn apply<'a>(&'a self, _: &'a [String], _: &'a ApplyGate) -> BoxFuture<'a, Result<u64, ApplyError>> {
+            Box::pin(async { Err(ApplyError { index: 0, error: DbError::Other("not in this test".into()) }) })
+        }
+        fn transaction(&self) -> BoxFuture<'_, TransactionState> {
+            Box::pin(async { TransactionState::Idle })
+        }
+        fn close(&self) -> BoxFuture<'_, ()> {
+            Box::pin(async {})
+        }
+    }
+
+    /// A page cut before its first row (one catalog row larger than a page) refuses the replace;
+    /// it never reads as the end of what goes with the tables.
+    #[test]
+    fn a_page_cut_before_its_first_row_refuses_the_replace() {
+        let set = [super::super::Rel { oid: "16384".into(), schema: "sc".into(), name: "t".into(), kind: "r".into() }];
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let read = rt.block_on(super::gone(&CutPage::default(), &set, &[]));
+        let Err(e) = read else { panic!("a cut page was read as the end") };
+        let e = &e.0.0;
+        assert_eq!(e.code(), "replaceRefused", "{e}");
+        assert_eq!(e.data()["whatToDo"]["code"], "importIntoNew", "{e} {}", e.data());
+    }
+}
