@@ -85,7 +85,7 @@ fn filter(file: &[u8], keep_owners: bool, what: &str) -> BTreeMap<String, String
         pieces.push(p);
     }
     let schemas = vec!["public".to_owned()];
-    let t = Target { keep_owners, file_has_drops: facts.has_drops, schemas: &schemas, settings: None };
+    let t = Target { keep_owners, file_has_drops: facts.has_drops, schemas: &schemas, settings: None, rows: None };
     let mut seen = BTreeMap::new();
     for p in &pieces {
         let (key, v) = match p {

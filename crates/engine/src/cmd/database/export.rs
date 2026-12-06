@@ -144,7 +144,7 @@ async fn export(
                 DatabaseError::ToolRefused(r).into_error(message)
             }
             None => {
-                let message = tools::missing_message(&state.needs);
+                let message = tools::missing_message(&state.needs, "export this database");
                 DatabaseError::ToolMissing(Box::new(state)).into_error(message)
             }
         }

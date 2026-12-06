@@ -1306,6 +1306,7 @@ pub(crate) fn reopen_unsaved(
         });
         apply
     });
+    s.state.reopening = Some((job, closing));
     Ok(Outcome::Started(job))
 }
 

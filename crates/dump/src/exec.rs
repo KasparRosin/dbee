@@ -67,6 +67,11 @@ const CHARSETS: [&str; 4] = ["utf8mb4", "utf8mb3", "utf8", "binary"];
 pub trait Filter: Send {
     fn statement(&mut self, st: &Statement) -> Verdict;
     fn line(&mut self, l: &Line) -> Verdict;
+    /// Statements the filter held back, run after the file's last and before `COMMIT`, each as
+    /// one statement, with the file's line it starts on. None unless a filter says otherwise.
+    fn before_commit(&mut self) -> Vec<(u64, Vec<u8>)> {
+        Vec::new()
+    }
     /// How the MySQL-family session reads text, as the server says after a statement that can
     /// change it: its `sql_mode` and its client and connection character sets and collation.
     /// `Err(why)` stops the run there, before the next statement.
@@ -84,6 +89,46 @@ impl Filter for PostgresFilter<'_> {
     }
     fn line(&mut self, l: &Line) -> Verdict {
         dbee_sql::dumpfilter::postgres::line(l)
+    }
+}
+
+/// The most sequence values one file of rows may set.
+pub const SEQUENCES_MAX: usize = 100_000;
+
+/// The PostgreSQL allowlist in its rows mode, for a replace of rows: as [`PostgresFilter`], with
+/// each sequence value the file sets held back to run once every row is in, just before
+/// `COMMIT` ([`Filter::before_commit`]): PostgreSQL keeps a sequence's value when the
+/// transaction that set it rolls back, so a file that fails later leaves every sequence as it
+/// was.
+pub struct RowsFilter<'a> {
+    target: dbee_sql::dumpfilter::postgres::Target<'a>,
+    held: Vec<(u64, Vec<u8>)>,
+}
+
+impl<'a> RowsFilter<'a> {
+    pub fn new(target: dbee_sql::dumpfilter::postgres::Target<'a>) -> RowsFilter<'a> {
+        RowsFilter { target, held: Vec::new() }
+    }
+}
+
+impl Filter for RowsFilter<'_> {
+    fn statement(&mut self, st: &Statement) -> Verdict {
+        match dbee_sql::dumpfilter::postgres::statement(st, &self.target) {
+            Verdict::Drop { why } if why == dbee_sql::dumpfilter::postgres::SEQUENCE_AT_END => {
+                if self.held.len() >= SEQUENCES_MAX {
+                    return Verdict::Refuse { why: format!("more than {SEQUENCES_MAX} sequence values in one file") };
+                }
+                self.held.push((st.line, st.text.clone()));
+                Verdict::Drop { why }
+            }
+            other => other,
+        }
+    }
+    fn line(&mut self, l: &Line) -> Verdict {
+        dbee_sql::dumpfilter::postgres::line(l)
+    }
+    fn before_commit(&mut self) -> Vec<(u64, Vec<u8>)> {
+        std::mem::take(&mut self.held)
     }
 }
 
@@ -237,9 +282,25 @@ pub fn classify_server(e: &ServerError) -> Option<Classified> {
 
 /// Runs the file. See the module's text for the route and the guard.
 pub async fn run(x: Exec<'_>) -> Result<Done, ExecError> {
+    run_with(x, &[]).await
+}
+
+/// [`run`], with dbee's own statements `before` run inside the guard's transaction before the
+/// file's first (PostgreSQL and SQLite: an error in them rolls back as the file's would).
+pub async fn run_with(x: Exec<'_>, before: &[String]) -> Result<Done, ExecError> {
+    run_around(x, before, &[]).await
+}
+
+/// [`run_with`], with dbee's own statements `after` run once the file's last statement has run
+/// and its deferred keys are checked (`SET CONSTRAINTS ALL IMMEDIATE`), before what the filter
+/// held back ([`Filter::before_commit`]) and `COMMIT`: an error in them rolls back as the file's
+/// would.
+pub async fn run_around(x: Exec<'_>, before: &[String], after: &[String]) -> Result<Done, ExecError> {
     let path = x.file.to_path_buf();
     let maker = x.maker;
-    // A gzip file is read whole for its end: a cancel meanwhile stops the reading and the run.
+    // A gzip file is read whole for its end: a cancel meanwhile answers at once, and `stopped`
+    // stops the reading thread too, which would otherwise read a large file to its end after the
+    // run has ended.
     let stopped = Arc::new(AtomicBool::new(false));
     let flag = Arc::clone(&stopped);
     let mut checking = tokio::task::spawn_blocking(move || check(&path, maker, &flag));
@@ -261,7 +322,7 @@ pub async fn run(x: Exec<'_>) -> Result<Done, ExecError> {
         Err(e) => return Err(ExecError::Read(e.to_string())),
     };
     let path = x.file.to_path_buf();
-    run_reading(x, move |tx| read(&path, gzip, &tx)).await
+    run_reading(x, before, after, move |tx| read(&path, gzip, &tx)).await
 }
 
 /// Runs what `out` gives instead of the file: a tool's output (`pg_restore -f -`, an archive
@@ -269,7 +330,7 @@ pub async fn run(x: Exec<'_>) -> Result<Done, ExecError> {
 /// file's is again before `COMMIT`; `out` must answer an error rather than its end when the tool
 /// failed, so that a failed tool's output is rolled back, never committed. `x.file` is not read.
 pub async fn run_piped(x: Exec<'_>, out: Box<dyn Read + Send>) -> Result<Done, ExecError> {
-    run_reading(x, move |tx| {
+    run_reading(x, &[], &[], move |tx| {
         let n = Arc::new(AtomicU64::new(0));
         read_from(Box::new(Counted { inner: out, n: Arc::clone(&n) }), &n, &tx);
     })
@@ -277,7 +338,12 @@ pub async fn run_piped(x: Exec<'_>, out: Box<dyn Read + Send>) -> Result<Done, E
 }
 
 /// The run itself, its bytes from `reader` (on a blocking thread) into the channel it is given.
-async fn run_reading(x: Exec<'_>, reader: impl FnOnce(mpsc::Sender<Chunk>) + Send + 'static) -> Result<Done, ExecError> {
+async fn run_reading(
+    x: Exec<'_>,
+    before: &[String],
+    after: &[String],
+    reader: impl FnOnce(mpsc::Sender<Chunk>) + Send + 'static,
+) -> Result<Done, ExecError> {
     let maker = x.maker;
     let (tx, rx) = mpsc::channel(4);
     tokio::task::spawn_blocking(move || reader(tx));
@@ -312,7 +378,21 @@ async fn run_reading(x: Exec<'_>, reader: impl FnOnce(mpsc::Sender<Chunk>) + Sen
     if let Some(begin) = transaction {
         x.conn.import_statement(begin).await.map_err(|e| r.db_error(None, String::new(), e))?;
     }
-    let ran = r.all().await;
+    let mut ran = Ok(());
+    for sql in before {
+        if let Err(e) = x.conn.import_statement(sql.as_bytes()).await {
+            ran = Err(r.db_error(None, sql.clone(), e));
+            break;
+        }
+    }
+    let ran = match ran {
+        Ok(()) => r.all().await,
+        failed => failed,
+    };
+    let ran = match ran {
+        Ok(()) => r.held_back(dialect, after).await,
+        failed => failed,
+    };
     match (ran, transaction) {
         (Ok(()), Some(_)) => {
             if !x.gate.commit() {
@@ -705,6 +785,33 @@ impl Runner<'_> {
                 Some(_) | None => return Err(ExecError::Split(SplitError::Cut { line, what: Cut::CopyData })),
             }
         }
+    }
+
+    /// Runs the caller's `after` and then what the filter held back for the end
+    /// ([`Filter::before_commit`]), after the file's last statement: on PostgreSQL first
+    /// `SET CONSTRAINTS ALL IMMEDIATE`, so that a deferred key the rows break fails here, before
+    /// anything held back runs, and not at `COMMIT`.
+    async fn held_back(&mut self, dialect: Dialect, after: &[String]) -> Result<(), ExecError> {
+        let held = self.filter.before_commit();
+        if held.is_empty() && after.is_empty() {
+            return Ok(());
+        }
+        let mut all: Vec<(Option<u64>, Vec<u8>)> = Vec::with_capacity(held.len().saturating_add(after.len()).saturating_add(1));
+        if dialect == Dialect::Postgres {
+            all.push((None, b"SET CONSTRAINTS ALL IMMEDIATE".to_vec()));
+        }
+        all.extend(after.iter().map(|sql| (None, sql.as_bytes().to_vec())));
+        all.extend(held.into_iter().map(|(line, sql)| (Some(line), sql)));
+        for (line, sql) in all {
+            if self.gate.cancelled() {
+                return Err(ExecError::Cancelled);
+            }
+            if let Err(e) = self.conn.import_statement(&sql).await {
+                return Err(self.db_error(line, statement_head(&sql), e));
+            }
+            self.done.statements = self.done.statements.saturating_add(1);
+        }
+        Ok(())
     }
 
     fn db_error(&self, line: Option<u64>, statement: String, e: DbError) -> ExecError {

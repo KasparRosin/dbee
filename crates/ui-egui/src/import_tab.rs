@@ -11,12 +11,17 @@
 //! choice (STOP, UPDATE, SKIP, none chosen at first) or what stands in its place, the rows shown
 //! of the file's, CANCEL and IMPORT. What stops the import is said on the page and on IMPORT's
 //! hover; at 640 × 420 the note line and the band come before the grid, so they show unscrolled.
+//! The bottom bar is pinned to the page's foot; what is above it scrolls as one page when the
+//! window is too short for it and for the grid's header and three rows, which the grid never
+//! gives up.
 //!
 //! Everything the page says of the file is the engine's draft (`ImportDraft`): the window works out
 //! nothing the engine does. Each choice reruns `import.preview` with the whole matching as
 //! `columns: [{table, from: index | null}]` and the read-as choices.
 //!
 //! Automation ids: `import-file`, `import-choose`, `import-facts` (value: the facts),
+//! `import-encoding` (shown when the file is not read as UTF-8; value: the param, or null while a
+//! file that is not UTF-8 waits for a choice) and, while its list is open, `import-encoding-<param>`,
 //! `import-delimiter`, `import-decimal`, `import-dates` (values: the param), `import-note` (value:
 //! the line), `import-match-by-name`, `import-band` (value `{heading, message}`), `import-grid`
 //! (value `{rows, columns, dimmed}`), `import-from-<n>` for the table's n-th column (value `{table,
@@ -59,6 +64,10 @@ use crate::tree::thousands;
 const COLUMN_MIN_W: f32 = 96.0;
 /// The FROM row's height, its dropdowns centred in it.
 const FROM_ROW_H: f32 = 36.0;
+/// FILE is never narrower than this; the file's facts beside it give way first.
+const FILE_LEAST_W: f32 = 160.0;
+/// The grid is never shorter than its header and this many rows: a shorter page scrolls.
+const GRID_LEAST_ROWS: f32 = 3.0;
 /// The row-number gutter, where the FROM row's label stands.
 const GUTTER_W: f32 = 48.0;
 /// Between a label and its dropdown, and between the read-as pairs.
@@ -75,6 +84,16 @@ const DATES: [(DateOrder, &str, &str); 3] = [
     (DateOrder::Dmy, "dmy", "Day first  01.02.2026"),
     (DateOrder::Mdy, "mdy", "Month first  02/01/2026"),
 ];
+/// ENCODING's words for the engine's `encoding` values; a value not named here is shown as it is.
+const ENCODING_WORDS: [(&str, &str); 6] = [
+    ("utf-8", "UTF-8"),
+    ("utf-16", "UTF-16"),
+    ("utf-16le", "UTF-16, little-endian"),
+    ("utf-16be", "UTF-16, big-endian"),
+    ("windows-1252", "Windows-1252, Western"),
+    ("windows-1257", "Windows-1257, Baltic"),
+];
+const ENCODING_W: f32 = 200.0;
 const SAME_KEY: [(Option<&str>, &str); 3] = [(Some("stop"), "Stop"), (Some("update"), "Update"), (Some("skip"), "Skip")];
 const SAME_KEY_HOVERS: [&str; 3] =
     ["Nothing is written; dbee names the row.", "The file's row replaces the table's.", "The table's row stays; the file's is left out."];
@@ -95,6 +114,8 @@ pub(crate) struct Page {
     names: Vec<String>,
     /// The file TABLE and the NAMEs were typed for: another file starts again on the engine's names.
     named_for: Option<std::path::PathBuf>,
+    /// The page has been drawn once with the pointer at rest: the keyboard was put on an empty FILE.
+    focused: bool,
 }
 
 /// One table column as the FROM row shows it.
@@ -197,7 +218,7 @@ pub(crate) fn said(draft: &ImportDraft) -> Said {
         _ => "need a value: choose their columns",
     };
     let not_utf8 = match draft.encoding {
-        EncodingFound::NotUtf8 { line, .. } => Some(format!("`{file}` isn't UTF-8 (line {line}): save it as UTF-8 and read it again.")),
+        EncodingFound::NotUtf8 { line, .. } => Some(format!("`{file}` isn't UTF-8 (line {line}): choose its encoding.")),
         _ => None,
     };
     let note = if !draft.needs_value.is_empty() {
@@ -246,7 +267,7 @@ pub(crate) fn said(draft: &ImportDraft) -> Said {
         }
     };
     let off = if not_utf8.is_some() {
-        Some("Save the file as UTF-8 and read it again.".to_owned())
+        Some("Choose the file's encoding.".to_owned())
     } else if let Some((line, true)) = note.as_ref().filter(|_| !draft.needs_value.is_empty()) {
         Some(line.clone())
     } else if !matched {
@@ -370,7 +391,27 @@ fn read_as(draft: &ImportDraft) -> Json {
     if let Some(d) = draft.used.delimiter.filter(|_| draft.format == FileFormat::Csv) {
         p["delimiter"] = json!(d.to_string());
     }
+    if let Some(e) = encoding_param(&draft.encoding) {
+        p["encoding"] = json!(e);
+    }
     p
+}
+
+/// The `encoding` param that reads the file as `found` says it was read, when it is one the user
+/// chose or dbee found other than UTF-8; `None` lets dbee detect it again.
+fn encoding_param(found: &EncodingFound) -> Option<&'static str> {
+    match found {
+        EncodingFound::Utf16 => Some("utf-16"),
+        EncodingFound::Windows1252 => Some("windows-1252"),
+        EncodingFound::Windows1257 => Some("windows-1257"),
+        _ => None,
+    }
+}
+
+/// ENCODING shows when the file is not UTF-8, or was read as another encoding, so that a choice or
+/// a guess can be changed.
+fn shows_encoding(found: &EncodingFound) -> bool {
+    !matches!(found, EncodingFound::Utf8 | EncodingFound::Utf8Bom)
 }
 
 /// What the page asked for this frame.
@@ -460,7 +501,39 @@ pub(crate) fn show(app: &mut DbeeApp, ui: &mut egui::Ui, id: TabId) -> bool {
         let body = ui.available_rect_before_wrap();
         let mut ui = ui.new_child(UiBuilder::new().id_salt(("dbee-import", id.0)).max_rect(body).layout(Layout::top_down(Align::Min)));
         ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
-        ui.scope(|ui| {
+        // The bottom bar is pinned to the page's foot, so IMPORT is in view however short the
+        // window; on a page too narrow for the same-key choice beside ROWS, CANCEL and IMPORT, the
+        // choice takes a line of its own above them. Everything above it scrolls as one page.
+        let draft = tab.draft.as_deref();
+        let bottom_h = match (draft, said.as_ref()) {
+            (Some(_), Some(s)) if bottom_width(&ui, s, &run) > body.width() => 2.0 * BAR_H,
+            (Some(_), Some(_)) => BAR_H,
+            _ => 0.0,
+        };
+        let split = (body.bottom() - bottom_h).max(body.top());
+        let page_h = split - body.top();
+        let names = page.names.clone();
+        let table_name = page.table.clone().unwrap_or_default();
+        let base = |draft: &ImportDraft, said: &Said| {
+            let mut p = read_as(draft);
+            p["tab"] = json!(id.0);
+            p["path"] = json!(draft.path);
+            match &draft.new_table {
+                Some(nt) => {
+                    p["newColumns"] = new_columns(nt, &names, None);
+                    p["addId"] = json!(nt.add_id);
+                    p["table"] = json!(table_name.trim());
+                }
+                None => p["columns"] = columns(said, None),
+            }
+            p
+        };
+        let mut top =
+            ui.new_child(UiBuilder::new().max_rect(Rect::from_min_max(body.min, pos2(body.right(), split))).layout(Layout::top_down(Align::Min)));
+        top.spacing_mut().item_spacing = vec2(0.0, 0.0);
+        ScrollArea::vertical().id_salt(("import-page-scroll", id.0)).auto_shrink([false, false]).show(&mut top, |ui| {
+            ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+            let start = ui.cursor().top();
             // ---- the file bar
             let mut choose = false;
             let mut enter = false;
@@ -472,12 +545,23 @@ pub(crate) fn show(app: &mut DbeeApp, ui: &mut egui::Ui, id: TabId) -> bool {
                 ui.add_space(LABEL_GAP);
                 // While the preview is read again the fact says so; the draft's facts come back with it.
                 let facts = said.as_ref().filter(|_| !stale).map(|s| if busy { "Reading…" } else { s.facts.as_str() });
-                let facts_w = facts.map_or(0.0, |f| ui.painter().layout_job(Text::Label.job(f, t.text_muted)).size().x);
-                let choose_w = BoxButton::outline("Choose").width(ui);
-                let w = (ui.available_width() - choose_w - BUTTON_GAP - facts_w - PAIR_GAP).max(120.0);
+                let facts_w = |f: &str| ui.painter().layout_job(Text::Label.job(f, t.text_muted)).size().x + PAIR_GAP;
+                let room = ui.available_width() - BoxButton::outline("Choose").width(ui) - BUTTON_GAP;
+                // The facts stand beside FILE while FILE keeps its least width; a narrower page
+                // leaves them out: ROWS and the grid say them.
+                let facts = facts.filter(|f| room - facts_w(f) >= FILE_LEAST_W);
+                let w = (room - facts.map_or(0.0, facts_w)).max(FILE_LEAST_W);
                 let r =
                     ui.add(Input::data(&mut page.file).error(page.file_error.is_some()).desired_width(w).id(egui::Id::new(("import-file", id.0))));
                 tags.tag_value("import-file", &r, page.file.as_str());
+                // A new page starts on FILE. Not in a frame with a press: egui gives the keyboard
+                // up there for the click elsewhere.
+                if !page.focused && !ui.input(|i| i.pointer.any_pressed() || i.pointer.any_click()) {
+                    page.focused = true;
+                    if page.file.is_empty() {
+                        r.request_focus();
+                    }
+                }
                 enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 ui.add_space(BUTTON_GAP);
                 let c = ui.add(BoxButton::outline("Choose"));
@@ -522,24 +606,12 @@ pub(crate) fn show(app: &mut DbeeApp, ui: &mut egui::Ui, id: TabId) -> bool {
                 });
                 return;
             };
-            let names = page.names.clone();
-            let table_name = page.table.clone().unwrap_or_default();
-            let base = || {
-                let mut p = read_as(draft);
-                p["tab"] = json!(id.0);
-                p["path"] = json!(draft.path);
-                match &draft.new_table {
-                    Some(nt) => {
-                        p["newColumns"] = new_columns(nt, &names, None);
-                        p["addId"] = json!(nt.add_id);
-                        p["table"] = json!(table_name.trim());
-                    }
-                    None => p["columns"] = columns(said, None),
-                }
-                p
-            };
             // ---- the read-as row: its pairs go on as many lines as the page's width needs
-            let pairs: Vec<ReadAs> = READ_AS.into_iter().filter(|p| draft.format == FileFormat::Csv || *p != ReadAs::Delimiter).collect();
+            let pairs: Vec<ReadAs> = READ_AS
+                .into_iter()
+                .filter(|p| draft.format == FileFormat::Csv || *p != ReadAs::Delimiter)
+                .filter(|p| *p != ReadAs::Encoding || shows_encoding(&draft.encoding))
+                .collect();
             let widths: Vec<f32> =
                 pairs.iter().map(|p| ui.painter().layout_job(Text::Label.job(p.label(), t.text_muted)).size().x + LABEL_GAP + p.width()).collect();
             for line in read_as_lines(&widths, ui.available_width() - 2.0 * FILTER_BAR_PAD_X) {
@@ -552,7 +624,7 @@ pub(crate) fn show(app: &mut DbeeApp, ui: &mut egui::Ui, id: TabId) -> bool {
                             ui.label(Text::Label.rich(pair.label()).color(t.text_muted));
                             ui.add_space(LABEL_GAP);
                             if let Some(p) = read_as_pair(ui, id, *pair, draft, tags) {
-                                let mut params = base();
+                                let mut params = base(draft, said);
                                 params[pair.param()] = json!(p);
                                 asked.push(Asked::Preview(params));
                             }
@@ -602,21 +674,20 @@ pub(crate) fn show(app: &mut DbeeApp, ui: &mut egui::Ui, id: TabId) -> bool {
                 let shown = band.show(ui, egui::Id::new(("import-band", id.0)));
                 tags.tag_value("import-band", &shown.response, json!({ "heading": heading, "message": message }));
             }
-            // ---- the bottom bar, laid out from the bottom so the grid takes the rest
-            // On a page too narrow for the same-key choice beside ROWS, CANCEL and IMPORT, the
-            // choice takes a line of its own above them.
-            let rest = ui.available_rect_before_wrap();
-            let rows = if bottom_width(ui, said, &run) > rest.width() { 2.0 } else { 1.0 };
-            let split = (rest.bottom() - rows * BAR_H).max(rest.top());
-            let mut bottom = ui.new_child(
-                UiBuilder::new().max_rect(Rect::from_min_max(pos2(rest.left(), split), rest.max)).layout(Layout::left_to_right(Align::Center)),
-            );
-            bottom_bar(&mut bottom, page, said, (busy, &run), tags, &mut asked, base);
-            // ---- the grid with its FROM row
-            let mut grid =
-                ui.new_child(UiBuilder::new().max_rect(Rect::from_min_max(rest.min, pos2(rest.right(), split))).layout(Layout::top_down(Align::Min)));
+            // ---- the grid with its FROM row: the room left above the bottom bar, never less than
+            // its header and three rows; a page too short for that scrolls to it.
+            let from_row = if draft.new_table.is_none() { FROM_ROW_H } else { 0.0 };
+            let room = (page_h - (ui.cursor().top() - start)).max(from_row + GRID_HEADER_H + GRID_LEAST_ROWS * ROW_H);
+            let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), room), Sense::hover());
+            let mut grid = ui.new_child(UiBuilder::new().max_rect(rect).layout(Layout::top_down(Align::Min)));
             grid_part(&mut grid, id, draft, said, busy || running || stale, tags, &mut asked);
         });
+        // ---- the bottom bar
+        if let (Some(draft), Some(said)) = (draft, said.as_ref()) {
+            let foot = Rect::from_min_max(pos2(body.left(), split), body.max);
+            let mut bottom = ui.new_child(UiBuilder::new().max_rect(foot).layout(Layout::left_to_right(Align::Center)));
+            bottom_bar(&mut bottom, page, said, (busy, &run), tags, &mut asked, || base(draft, said));
+        }
     }
     for a in asked {
         match a {
@@ -672,16 +743,18 @@ fn bar(ui: &mut egui::Ui, h: f32, add: impl FnOnce(&mut egui::Ui)) {
 /// The read-as row's choices, in their order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ReadAs {
+    Encoding,
     Delimiter,
     Decimal,
     Dates,
 }
 
-const READ_AS: [ReadAs; 3] = [ReadAs::Delimiter, ReadAs::Decimal, ReadAs::Dates];
+const READ_AS: [ReadAs; 4] = [ReadAs::Encoding, ReadAs::Delimiter, ReadAs::Decimal, ReadAs::Dates];
 
 impl ReadAs {
     fn label(self) -> &'static str {
         match self {
+            ReadAs::Encoding => "Encoding",
             ReadAs::Delimiter => "Delimiter",
             ReadAs::Decimal => "Decimal",
             ReadAs::Dates => "Dates",
@@ -690,6 +763,7 @@ impl ReadAs {
 
     fn width(self) -> f32 {
         match self {
+            ReadAs::Encoding => ENCODING_W,
             ReadAs::Delimiter => DELIMITER_W,
             ReadAs::Decimal => DECIMAL_W,
             ReadAs::Dates => DATES_W,
@@ -699,6 +773,7 @@ impl ReadAs {
     /// Its key in `import.preview`'s params.
     fn param(self) -> &'static str {
         match self {
+            ReadAs::Encoding => "encoding",
             ReadAs::Delimiter => "delimiter",
             ReadAs::Decimal => "decimal",
             ReadAs::Dates => "dates",
@@ -730,6 +805,30 @@ fn read_as_lines(widths: &[f32], room: f32) -> Vec<Vec<usize>> {
 /// One read-as dropdown, opening on what the last preview used; the value chosen when it differs.
 fn read_as_pair(ui: &mut egui::Ui, id: TabId, pair: ReadAs, draft: &ImportDraft, tags: &mut Tags) -> Option<String> {
     match pair {
+        ReadAs::Encoding => {
+            // Not UTF-8 and nothing chosen yet: no value, the choice waits.
+            let now = encoding_param(&draft.encoding);
+            let unread = matches!(draft.encoding, EncodingFound::NotUtf8 { .. });
+            let word = |e: &str| ENCODING_WORDS.iter().find(|w| w.0 == e).map_or_else(|| e.to_owned(), |w| w.1.to_owned());
+            let shown = match (now, unread) {
+                (Some(e), _) => word(e),
+                (None, true) => "Choose".to_owned(),
+                (None, false) => word("utf-8"),
+            };
+            let mut chosen = None;
+            let r = Dropdown::new(("import-encoding", id.0), &shown).width(ENCODING_W).muted(unread).error(unread).show(ui, |ui| {
+                for &e in dbee_engine::cmd::import::ENCODINGS {
+                    let item = ui.add(Item::new(&word(e)).choice(Some(now == Some(e))));
+                    tags.tag(&format!("import-encoding-{e}"), &item);
+                    if item.clicked() {
+                        chosen = Some(e);
+                        ui.close();
+                    }
+                }
+            });
+            tags.tag_value("import-encoding", &r.response, json!(now));
+            chosen.filter(|c| Some(*c) != now).map(str::to_owned)
+        }
         ReadAs::Delimiter => {
             let now = draft.used.delimiter.unwrap_or(',');
             // A delimiter the list does not name is shown as the character the preview used.
@@ -783,6 +882,20 @@ const COLUMNS_NAME_W: f32 = 200.0;
 const COLUMNS_TYPE_W: f32 = 160.0;
 const COLUMNS_KEY_W: f32 = 32.0;
 const COLUMNS_INCLUDE_W: f32 = 32.0;
+/// On a narrow page NAME and then TYPE give way down to these, so FROM FILE keeps
+/// [`COLUMNS_FROM_LEAST_W`] as long as it can; TYPE keeps room for a name such as `DATETIME(6)`.
+const COLUMNS_NAME_NARROW_W: f32 = 96.0;
+const COLUMNS_TYPE_NARROW_W: f32 = 112.0;
+const COLUMNS_FROM_LEAST_W: f32 = 80.0;
+
+/// NAME's and TYPE's widths on a COLUMNS row `room` wide: their full widths while FROM FILE keeps
+/// its least width; a narrower page shrinks NAME first, then TYPE, neither below its narrow width.
+fn columns_widths(room: f32) -> (f32, f32) {
+    let left = room - COLUMNS_KEY_W - COLUMNS_INCLUDE_W - 32.0 - 2.0 * BUTTON_GAP - COLUMNS_FROM_LEAST_W;
+    let name = (left - COLUMNS_TYPE_W).clamp(COLUMNS_NAME_NARROW_W, COLUMNS_NAME_W);
+    let ty = (left - name).clamp(COLUMNS_TYPE_NARROW_W, COLUMNS_TYPE_W);
+    (name, ty)
+}
 
 /// A new table's name row (`TABLE public.` and the name) and its COLUMNS: per file column KEY (at
 /// most one, a click on the one on turns it off), INCLUDE, NAME, TYPE (the engine's names) and the
@@ -825,14 +938,15 @@ fn new_table_part(
         });
     });
     // COLUMNS: its header, then a row per column.
+    let (name_w, type_w) = columns_widths(ui.available_width() - 2.0 * FILTER_BAR_PAD_X);
     let (head, _) = ui.allocate_exact_size(vec2(ui.available_width(), GRID_HEADER_H), Sense::hover());
     ui.painter().rect_filled(head, 0.0, t.fill);
     let mut x = head.left() + FILTER_BAR_PAD_X;
     for (words, w) in [
         ("Key", COLUMNS_KEY_W),
         ("Include", COLUMNS_INCLUDE_W + 32.0),
-        ("Name", COLUMNS_NAME_W + BUTTON_GAP),
-        ("Type", COLUMNS_TYPE_W + BUTTON_GAP),
+        ("Name", name_w + BUTTON_GAP),
+        ("Type", type_w + BUTTON_GAP),
         ("From file", 0.0),
     ] {
         let g = ui.painter().layout_job(Text::Label.job(words, t.text_muted));
@@ -906,11 +1020,7 @@ fn new_table_part(
                 if let Some(name) = page.names.get_mut(n) {
                     let empty = name.trim().is_empty();
                     let twice = c.include && c.problem.as_ref().is_some_and(|p| p.code == "nameTwice");
-                    let r = ui.add(Input::data(name).error(empty || twice).desired_width(COLUMNS_NAME_W).id(egui::Id::new((
-                        "newtable-col-name",
-                        id.0,
-                        n,
-                    ))));
+                    let r = ui.add(Input::data(name).error(empty || twice).desired_width(name_w).id(egui::Id::new(("newtable-col-name", id.0, n))));
                     tags.tag_value(&format!("newtable-col-name-{n}"), &r, name.as_str());
                     send = r.lost_focus() && name.trim() != c.name && !name.trim().is_empty();
                 }
@@ -919,7 +1029,7 @@ fn new_table_part(
                 }
                 ui.add_space(BUTTON_GAP);
                 let mut chosen = None;
-                let r = Dropdown::new(("newtable-col-type", id.0, n), &c.r#type).width(COLUMNS_TYPE_W).show(ui, |ui| {
+                let r = Dropdown::new(("newtable-col-type", id.0, n), &c.r#type).width(type_w).show(ui, |ui| {
                     for ty in &nt.type_choices {
                         let item = ui.add(Item::new(ty).choice(Some(*ty == c.r#type)));
                         tags.tag(&format!("newtable-col-type-{n}-{ty}"), &item);
@@ -1451,8 +1561,25 @@ mod tests {
         let mut j = canned();
         j["encoding"] = json!({ "notUtf8": { "line": 3, "byte": 17 } });
         let s = said(&draft(j));
-        assert_eq!(s.note, Some(("`prices.csv` isn't UTF-8 (line 3): save it as UTF-8 and read it again.".to_owned(), true)));
-        assert_eq!(s.off.as_deref(), Some("Save the file as UTF-8 and read it again."));
+        assert_eq!(s.note, Some(("`prices.csv` isn't UTF-8 (line 3): choose its encoding.".to_owned(), true)));
+        assert_eq!(s.off.as_deref(), Some("Choose the file's encoding."));
+    }
+
+    /// The encoding a preview read the file with goes into the next preview and the import; a
+    /// file read as UTF-8, or not UTF-8 with nothing chosen, sends none, so dbee detects it.
+    #[test]
+    fn the_encoding_read_with_is_asked_again() {
+        let mut j = canned();
+        j["encoding"] = json!("windows1257");
+        assert_eq!(read_as(&draft(j.clone()))["encoding"], json!("windows-1257"));
+        j["encoding"] = json!("utf16");
+        assert_eq!(read_as(&draft(j.clone()))["encoding"], json!("utf-16"));
+        for e in [json!("utf8"), json!("utf8Bom"), json!({ "notUtf8": { "line": 3, "byte": 17 } })] {
+            j["encoding"] = e.clone();
+            assert!(read_as(&draft(j.clone())).get("encoding").is_none(), "{e}");
+        }
+        assert!(!shows_encoding(&EncodingFound::Utf8) && !shows_encoding(&EncodingFound::Utf8Bom));
+        assert!(shows_encoding(&EncodingFound::Windows1252) && shows_encoding(&EncodingFound::NotUtf8 { line: 1, byte: 1 }));
     }
 
     /// The note line and the key line draw their names in the data face, without the backticks.

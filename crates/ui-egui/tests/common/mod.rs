@@ -930,3 +930,27 @@ pub fn end_own_sessions(server: &Server, before: &std::collections::BTreeSet<u32
     let sql = format!("SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity WHERE pid IN ({})", mine.join(", "));
     dbee_testkit::psql(server, &sql).unwrap();
 }
+
+/// The import page scrolled down from its file bar, a wheel turn at a time, until `import-grid`
+/// shows at least `least` points of its height (at most six turns); `each` checked after every
+/// turn. Where the grid was drawn then.
+pub fn scroll_to_grid(ui: &mut Ui, least: f32, mut each: impl FnMut(&Ui)) -> egui::Rect {
+    let over = ui.drawn("import-file").right_center() + egui::vec2(8.0, 0.0);
+    for _ in 0..6 {
+        if ui.tag("import-grid").is_some_and(|g| g["visible"] != json!(false)) && ui.drawn("import-grid").height() >= least {
+            break;
+        }
+        ui.hover(over);
+        ui.frame_with(vec![egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, -2000.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        for _ in 0..12 {
+            ui.frame();
+        }
+        each(ui);
+    }
+    ui.drawn("import-grid")
+}
