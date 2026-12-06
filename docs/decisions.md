@@ -1,6 +1,6 @@
 # Decisions
 
-> **Last reviewed:** 2026-11-23 · **Last updated:** 2026-12-06 · **Change:** minor (a version floor for the MySQL-family dump tools)
+> **Last reviewed:** 2026-11-23 · **Last updated:** 2026-12-06 · **Change:** minor (the two transfer crates, SQLite's own dump, dump import by dbee's driver)
 
 Significant decisions, newest last. Add an entry for every significant dependency, platform or process choice.
 
@@ -391,3 +391,19 @@ Significant decisions, newest last. Add an entry for every significant dependenc
 
 - **Decision:** A MySQL or MariaDB export runs only a tool with the fix that keeps a server's names and comments from running client commands when the file is loaded: `mysqldump` 8.0.37 in the 8.0 series, any 8.4 or newer (never 5.7 or 8.1 to 8.3); `mariadb-dump` 10.5.25, 10.6.18, 10.11.8, 11.0.6, 11.1.5, 11.2.4, 11.4.2, any 11.5 or newer (never 10.4, 10.7 to 10.10 or 11.3). An older tool is listed as "older than <version>".
 - **Why:** The file is plain SQL meant for `mysql` or `mariadb`; the PostgreSQL side already needs `pg_dump`'s `\restrict` fix for the same reason. The MySQL rows come from CVE-2024-21096 ("8.0.36 and prior and 8.3.0 and prior" affected, fixed in 8.0.37 and 8.4.0); the MariaDB rows from MDEV-33727's fix versions ("mariadb-dump trusts the server and does not validate the data", which adds the sandbox line).
+
+## 2026-12-05: Two crates for transfers: `dump` runs tools, `transfer` is dbee's own code
+
+- **Decision:** whole-database export and import with each engine's own tools, and the running of a dump file, are `crates/dump` (L4): finding the tools, the TLS plan and bridge, the runner, the allowlisted executor. Export and import with dbee's own code, handed an open connection (rows into a CSV, JSON, JSON Lines or SQL file, a file into a table, SQLite's dump), are `crates/transfer` (L4). Both sit below the engine and are registered in `xtask/src/layers.rs`.
+- **Why:** the two share no code. `transfer` depends on `core`, `driver` and `sql` only and starts no program; `dump` starts programs, opens sockets (the TLS bridge, through `ssh`'s loopback forward) and holds the password files. Keeping them apart means a table export never links the tool runner, and what starts programs is one crate to read.
+
+## 2026-12-05: A SQLite database is exported by dbee itself
+
+- **Decision:** a SQLite database export is written by dbee (`crates/transfer/src/sqlite_db.rs`), in the shape of the `sqlite3` shell's `.dump`, read through the driver in one read transaction. It ends with the line `-- dbee SQLite dump complete`. Each schema entry's text is checked by SQLite itself before it is written, so a hand-made database file cannot put a second statement or a shell command into the dump. Reals are written exactly (`-0.0`, `1e999` for infinity).
+- **Why:** a SQLite user has no `pg_dump` to install, and the shell's `.dump` writes reals in a form that does not round-trip. A file dbee writes is one dbee reads back through the same allowlist as a shell's.
+
+## 2026-12-05: A dump file is imported by dbee's own driver, and is trusted like a program
+
+- **Decision:** a dump is not fed to `psql` or `mysql`. dbee reads the file, splits it into statements (`dbee_sql::splitter`), checks each against an allowlist of what the dump tool writes (`dbee_sql::dumpfilter`) and sends each as one protocol message that the server refuses to read as two. PostgreSQL and SQLite run the whole file in one transaction that dbee commits only after it has seen the file's last line, which the tool writes at the end; anything not on the list, and a file without that line, is refused and nothing is committed. The file goes into a database or file dbee made first and removes if the import fails.
+- **Why:** no client tool is needed, `psql`'s and the shell's own commands (`\!`, `.shell`, `source`) never run, and a text the splitter and the server read differently fails instead of running unchecked.
+- **What is not prevented:** a dump may define functions, views, triggers, defaults, checks, expression indexes, materialized views, extensions and casts, and their code runs with the importing account's rights when later statements of the file use them (an insert into a table with a trigger, `REFRESH MATERIALIZED VIEW`, building an index). Imported by a superuser, such a file can read files on the server and create roles. dbee asks the user to import only a dump they would trust as a program, and to use an account that owns only the target database for a file that is not their own.
