@@ -3419,3 +3419,157 @@ fn an_open_tab_of_a_replaced_table_shows_the_files_rows() {
     ui.until("the replace's notice", |ui| ui.tag("notice").is_some_and(|n| n["value"].as_str().is_some_and(|s| s.starts_with("Replaced"))));
     ui.until("the tab's new page", |ui| ui.table()["loading"].is_null() && cells(ui, 1, 2) == [["20", "new"]]);
 }
+
+/// A file in the `sqlite3` shell's `.dump` form that makes `customers` again with 300 rows (its
+/// ids and names as `small_sqlite` has them) and makes `notes`, new.
+fn sqlite_shell_dump(path: &std::path::Path) {
+    let mut text = String::from(
+        "PRAGMA foreign_keys=OFF;\nBEGIN TRANSACTION;\nCREATE TABLE customers (id INTEGER PRIMARY KEY, name TEXT NOT NULL, email TEXT);\n",
+    );
+    for i in 1..=300 {
+        text.push_str(&format!("INSERT INTO customers VALUES({i},'Customer {i}','again{i}@example.com');\n"));
+    }
+    text.push_str("CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT);\nINSERT INTO notes VALUES(1,'from the file');\nCOMMIT;\n");
+    std::fs::write(path, text).unwrap();
+}
+
+/// Every value the dialog shows, as one text, to look for words that do not belong.
+fn dialog_words(ui: &mut Ui) -> String {
+    let all = ui.inspect()["automation"].as_array().cloned().unwrap_or_default();
+    all.iter()
+        .filter(|t| t["id"].as_str().is_some_and(|id| id.starts_with("dialog")))
+        .filter_map(|t| t["value"].as_str().map(str::to_owned))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Unarmed, SQLite: a file in the `sqlite3` shell's form replacing the open database of the
+/// test's own. REPLACE chosen lists what the engine said it drops and makes again and what it
+/// makes new, with no word of owners, grants or schemas; REPLACE replaces with the token of that
+/// answer, and the database then holds the file's rows and its new table, its other tables kept.
+#[test]
+fn a_sqlite_replace_lists_what_it_makes_again_and_new_and_replaces() {
+    let _db = dbee_testkit::require_testdb!();
+    let mut ui = Ui::fresh(egui::vec2(1400.0, 900.0));
+    let file = small_sqlite(&ui.home.home.join("files"));
+    ui.execute("connection.openFile", json!({ "path": file }));
+    ui.until("the workspace", |ui| ui.inspect()["screen"] == "workspace");
+    let dump = ui.home.home.join("shell.sql");
+    sqlite_shell_dump(&dump);
+    import_file(&mut ui, &dump);
+    assert_eq!(ui.value("dialog-file-facts"), json!("Plain SQL for SQLite."));
+    ui.click("dialog-into-replace");
+    ui.until("REPLACE on", |ui| enabled(ui, "dialog-ok"));
+    let again = ui.value("dialog-replace-again");
+    assert!(again.as_str().is_some_and(|s| s.contains("main.customers") && !s.contains("notes")), "{again}");
+    let new = ui.value("dialog-replace-new");
+    assert!(new.as_str().is_some_and(|s| s.contains("main.notes")), "{new}");
+    assert!(ui.tag("dialog-replace-refused").is_none() && ui.tag("dialog-keep-owners").is_none());
+    let words = dialog_words(&mut ui).to_lowercase();
+    for postgres in ["owner", "grant", "schema", "function"] {
+        assert!(!words.contains(postgres), "no `{postgres}` on SQLite: {words}");
+    }
+    ui.click("dialog-ok");
+    let ended = |ui: &mut Ui| ui.tag("notice").is_some_and(|n| n["value"].as_str().is_some_and(|s| !s.starts_with("Importing")));
+    ui.until("the replace's notice", ended);
+    let c = rusqlite::Connection::open(&file).unwrap();
+    let read = |sql: &str| c.query_row(sql, [], |r| r.get::<_, String>(0)).unwrap();
+    assert_eq!(
+        read("select (select count(*) from customers) || ' ' || email from customers where id = 7"),
+        "300 again7@example.com",
+        "the file's rows"
+    );
+    assert_eq!(read("select body from notes"), "from the file", "the new table");
+    assert_eq!(read("select cast(count(*) as text) from orders"), "600", "a table the file does not make, kept");
+}
+
+/// Unarmed, SQLite: the database changes after REPLACE showed what it does (a table added by
+/// another program). REPLACE sends the token of the answer on the screen, so the engine refuses;
+/// the dialog comes back saying so, nothing changed, and REPLACE is on again only for the new
+/// answer.
+#[test]
+fn a_sqlite_replace_of_a_database_changed_since_it_was_shown_comes_back_to_the_dialog() {
+    let _db = dbee_testkit::require_testdb!();
+    let mut ui = Ui::fresh(egui::vec2(1400.0, 900.0));
+    let file = small_sqlite(&ui.home.home.join("files"));
+    ui.execute("connection.openFile", json!({ "path": file }));
+    ui.until("the workspace", |ui| ui.inspect()["screen"] == "workspace");
+    let dump = ui.home.home.join("shell.sql");
+    sqlite_shell_dump(&dump);
+    import_file(&mut ui, &dump);
+    ui.click("dialog-into-replace");
+    ui.until("REPLACE on", |ui| enabled(ui, "dialog-ok"));
+    let c = rusqlite::Connection::open(&file).unwrap();
+    c.execute_batch("CREATE TABLE late (x INTEGER); INSERT INTO late VALUES (1);").unwrap();
+    ui.click("dialog-ok");
+    ui.until("the refusal in the dialog", |ui| ui.tag("dialog-refusal").is_some());
+    let said = format!("{} {}", ui.value("dialog-refusal"), ui.tag("dialog-refusal-what-to-do").map(|t| t["value"].clone()).unwrap_or_default());
+    assert!(said.contains("changed since"), "{said}");
+    let read = |sql: &str| c.query_row(sql, [], |r| r.get::<_, String>(0)).unwrap();
+    assert_eq!(
+        read("select (select count(*) from customers) || ' ' || email from customers where id = 7"),
+        "300 zoë@example.com",
+        "nothing replaced"
+    );
+    assert_eq!(read("select cast(count(*) as text) from sqlite_master where name = 'notes'"), "0", "nothing made");
+    ui.until("REPLACE on again for the new answer", |ui| enabled(ui, "dialog-ok"));
+}
+
+/// Unarmed, SQLite: a trigger of the database on a table the file makes again, which the file
+/// does not make: the engine refuses it in advance; the dialog names it in its danger line and
+/// REPLACE stays off.
+#[test]
+fn a_sqlite_replace_the_engine_refuses_names_why_and_stays_off() {
+    let _db = dbee_testkit::require_testdb!();
+    let mut ui = Ui::fresh(egui::vec2(1400.0, 900.0));
+    let file = small_sqlite(&ui.home.home.join("files"));
+    let c = rusqlite::Connection::open(&file).unwrap();
+    c.execute_batch("CREATE TABLE log (at TEXT); CREATE TRIGGER customers_log AFTER INSERT ON customers BEGIN INSERT INTO log VALUES ('x'); END;")
+        .unwrap();
+    ui.execute("connection.openFile", json!({ "path": file }));
+    ui.until("the workspace", |ui| ui.inspect()["screen"] == "workspace");
+    let dump = ui.home.home.join("shell.sql");
+    sqlite_shell_dump(&dump);
+    import_file(&mut ui, &dump);
+    ui.click("dialog-into-replace");
+    ui.until("the refusal", |ui| ui.tag("dialog-replace-refused").is_some());
+    let refused = ui.value("dialog-replace-refused");
+    assert!(refused.as_str().is_some_and(|s| s.contains("customers_log")), "{refused}");
+    for _ in 0..10 {
+        ui.frame();
+        assert!(!enabled(&mut ui, "dialog-ok"), "REPLACE off while the engine refuses it");
+    }
+}
+
+/// Unarmed, MySQL and MariaDB: REPLACE is not offered yet. Chosen, it says so in one plain
+/// sentence and stays off; nothing is said of what it would drop.
+#[test]
+fn replace_is_off_on_mysql_and_mariadb_with_one_sentence() {
+    let db = dbee_testkit::require_testdb!();
+    for (name, product) in [("mysql80", "MySQL"), ("mariadbnew", "MariaDB")] {
+        let server = db.server(name).unwrap();
+        let t = dbee_testkit::target(server);
+        let mut ui = connected_to_target(db, &t, None, egui::vec2(1400.0, 900.0));
+        let path = ui.home.home.join("parts.sql");
+        std::fs::write(
+            &path,
+            "-- MySQL dump 10.13  Distrib 8.0.46, for Linux (x86_64)\n--\n-- Host: 127.0.0.1    Database: shop\n\
+             -- ------------------------------------------------------\n-- Server version\t8.0.46\n\n\
+             CREATE TABLE `parts` (`id` int NOT NULL, PRIMARY KEY (`id`));\nINSERT INTO `parts` VALUES (1);\n\
+             -- Dump completed on 2026-12-06 06:00:00\n",
+        )
+        .unwrap();
+        import_file(&mut ui, &path);
+        ui.click("dialog-into-replace");
+        for _ in 0..10 {
+            ui.frame();
+            assert!(!enabled(&mut ui, "dialog-ok"), "{name}: REPLACE off");
+        }
+        assert_eq!(
+            ui.value("dialog-replace-unavailable"),
+            json!(format!("Replacing a database is not available on {product} yet. Import into a new database instead.")),
+            "{name}"
+        );
+        assert!(ui.tag("dialog-replace-sentence").is_none() && ui.tag("dialog-replace-kept").is_none(), "{name}: nothing said of what it drops");
+    }
+}

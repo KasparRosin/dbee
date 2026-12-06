@@ -23,6 +23,7 @@
 //! `dialog-into` (value `new`, `replace` or null) and `dialog-into-new`, `dialog-into-replace`,
 //! `dialog-name`, `dialog-target-file`, `dialog-replace-sentence`, `dialog-replace-kept`,
 //! `dialog-tables-*`, `dialog-tables-unread` (an archive whose table list dbee can't read),
+//! `dialog-replace-unavailable` (MySQL and MariaDB: REPLACE is not offered yet),
 //! `dialog-keep-owners`, the tool's ids as Export Database… has them,
 //! `dialog-ok` (value `{label, style}`), `dialog-cancel`; `dialog-body` while the body scrolls (the
 //! scrolling body, a stop of Tab), and in a short window `dialog-note` (the line under the buttons, while REPLACE
@@ -66,8 +67,6 @@ const ONLY_TABLES: &str = "Only tables: views, functions and other objects are l
 /// In place of TABLES for an archive whose table list dbee can't read.
 const TABLES_UNREAD: &str = "dbee can't pick tables from this archive: it imports the whole file.";
 const KEPT: &str = "Foreign keys from other tables and the grants here are kept.";
-const KEPT_MYSQL: &str =
-    "Foreign keys from other tables, the grants and the definers here are kept; each replaced table takes the file's AUTO_INCREMENT counter.";
 const OWNERS_PG: &str =
     "Off: what the file makes belongs to you, and its GRANTs don't run. On: the file's owners and grants, which must exist on this server.";
 const OWNERS_NONE: &str = "This file names no owners or grants.";
@@ -148,10 +147,10 @@ pub(crate) struct ImportForm {
     rows_shown_for: Option<String>,
     /// A whole replace's confirmation: for what it showed, which of its parts (the sentence, then
     /// each line) have been whole in view.
+    parts_seen: Option<(Shown, Vec<bool>)>,
     /// REPLACE was chosen and its confirmation is taller than the body's view: the body scrolls to
     /// its sentence until the sentence has been in view.
     to_sentence: bool,
-    parts_seen: Option<(Shown, Vec<bool>)>,
 }
 
 impl ImportForm {
@@ -204,8 +203,8 @@ impl ImportForm {
             refusal_new: false,
             again: false,
             rows_shown_for: None,
-            to_sentence: false,
             parts_seen: None,
+            to_sentence: false,
         }
     }
 
@@ -383,6 +382,9 @@ impl ImportForm {
             return Some(why.to_string());
         }
         let Some(into) = self.into else { return Some(CHOOSE_INTO.to_owned()) };
+        if let Some(later) = self.replace_unavailable().filter(|_| into == "replace") {
+            return Some(later);
+        }
         if into == "replace" && self.interrupted {
             return Some(format!("An earlier import into {} was interrupted: undo it first.", self.database));
         }
@@ -409,6 +411,16 @@ impl ImportForm {
             return Some(TICK_ONE.to_owned());
         }
         None
+    }
+
+    /// On MySQL and MariaDB a file does not replace the database yet: what REPLACE says there.
+    fn replace_unavailable(&self) -> Option<String> {
+        let product = match self.kind {
+            Some(DbKind::MySql) => "MySQL",
+            Some(DbKind::MariaDb) => "MariaDB",
+            _ => return None,
+        };
+        Some(format!("Replacing a database is not available on {product} yet. Import into a new database instead."))
     }
 
     fn file_name(&self) -> String {
@@ -582,6 +594,7 @@ pub(crate) fn replace_sentence(facts: &Json, database: &str, ticked: Option<usiz
                 .collect();
             format!("the {} the file brings", and_list(&parts))
         }
+        _ if facts["kind"] == "sqliteSql" => "the tables and views this file makes".to_owned(),
         _ => "the tables, views and functions this file makes".to_owned(),
     };
     let from = if archive || ticked.is_some() { " from " } else { " in " };
@@ -843,6 +856,11 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut ImportForm, pickers: &mut pic
     let id = egui::Id::new("dbee-dialog").with("importDatabase");
     let t = theme::tokens(ctx);
     let main = if replace { Button::danger("Replace", "dialog-ok") } else { Button::primary("Import", "dialog-ok") };
+    // In a short window the confirmation may be taller than the body's view: the line under the
+    // buttons says why REPLACE is off while only what has not been in view yet keeps it off. Its
+    // room is kept in every state of the dialog, so the view does not change as it comes and goes.
+    // It follows the frame before (REPLACE's own state is this frame's).
+    let unseen = replace && form.off().is_none() && says.off.is_none() && !form.replace_read();
     let mut shown_dialog = dialog::Dialog::new(id, "Import database").text(text.clone()).body(|ui, buttons| {
         ui.spacing_mut().item_spacing.y = 0.0;
         // A tool state that stops the import comes first, so a short window shows it too.
@@ -856,11 +874,6 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut ImportForm, pickers: &mut pic
         let facts_error = form.facts.as_ref().and_then(file_error);
         let stops = form.unread.clone().map(|u| (Words::from(u), None)).or(facts_error);
         let path_error = form.file.error.clone();
-    // In a short window the confirmation may be taller than the body's view: the line under the
-    // buttons says why REPLACE is off while only what has not been in view yet keeps it off. Its
-    // room is kept in every state of the dialog, so the view does not change as it comes and goes.
-    // It follows the frame before (REPLACE's own state is this frame's).
-    let unseen = replace && form.off().is_none() && says.off.is_none() && !form.replace_read();
         if path_error.is_none() {
             form.file.error = stops.as_ref().map(|(w, _)| w.to_string());
         }
@@ -915,7 +928,11 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut ImportForm, pickers: &mut pic
         for ((v, _), r) in INTO.iter().zip(&seg.segments) {
             let (tag, hover) = match *v {
                 Some("new") => ("dialog-into-new", NEW_HOVER.to_owned()),
-                _ => ("dialog-into-replace", format!("Drops what the file brings from {} and makes it again from the file.", form.database)),
+                _ => (
+                    "dialog-into-replace",
+                    form.replace_unavailable()
+                        .unwrap_or_else(|| format!("Drops what the file brings from {} and makes it again from the file.", form.database)),
+                ),
             };
             let r = r.clone().hint(hover);
             tags.tag(tag, &r);
@@ -954,6 +971,13 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut ImportForm, pickers: &mut pic
                     field.input.scroll_to_me(None);
                 }
             }
+            Some(_) if form.mysql() => {
+                if let Some(later) = form.replace_unavailable() {
+                    ui.add_space(DIALOG_BODY_GAP);
+                    let r = ui.add(egui::Label::new(Text::Body.rich(later.as_str()).color(t.text)).wrap());
+                    tags.tag_value("dialog-replace-unavailable", &r, later);
+                }
+            }
             Some(_) if rows.is_some() => {
                 if let Some(r) = &rows {
                     rows_replace(ui, form, r, chosen_now, short, tags);
@@ -976,18 +1000,10 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut ImportForm, pickers: &mut pic
                 let said = ui.add(egui::Label::new(sentence.job(t.text)).wrap());
                 tags.tag_value("dialog-replace-sentence", &said, sentence.to_string());
                 ui.add_space(FIELD_GAP);
-                // What the engine said the replace does, object by object; without its answer,
-                // the MySQL family's line of what is kept.
+                // What the engine said the replace does, object by object: without its lists
+                // nothing is said to be kept.
                 let lines = whole_lines(&facts);
                 let mut parts = vec![said.rect];
-                // PostgreSQL's line of what is kept was not true of a whole replace: without the
-                // engine's lists nothing is said to be kept.
-                if lines.is_empty() && form.mysql() {
-                    let kept = KEPT_MYSQL;
-                    let r = ui.add(egui::Label::new(Text::Small.rich(kept).color(t.text_muted)).wrap());
-                    tags.tag_value("dialog-replace-kept", &r, kept);
-                    parts.push(r.rect);
-                }
                 for (tag, words, danger) in &lines {
                     let colour = if *danger { t.danger } else { t.text };
                     let r = ui.add(egui::Label::new(words.small_job(colour)).wrap());
@@ -1000,6 +1016,14 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut ImportForm, pickers: &mut pic
                 let tall = all.height() + 2.0 * FIELD_GAP > ui.clip_rect().height();
                 if chosen_now && !tall {
                     into_view(ui, said.rect.top(), all);
+                }
+                form.to_sentence |= chosen_now && tall;
+                if form.to_sentence && seen(ui, said.rect) {
+                    form.to_sentence = false;
+                } else if form.to_sentence {
+                    let from = said.rect.top() - FIELD_GAP;
+                    let top = egui::Rect::from_x_y_ranges(all.x_range(), from..=said.rect.bottom());
+                    ui.scroll_to_rect_animation(top, Some(egui::Align::TOP), egui::style::ScrollAnimation::none());
                 }
                 // REPLACE waits until the sentence and each line have been whole in view, each
                 // at its time, for the answer on the screen: in a short window they may not fit
@@ -1017,14 +1041,6 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut ImportForm, pickers: &mut pic
                     form.read_shown = now;
                 }
             }
-                form.to_sentence |= chosen_now && tall;
-                if form.to_sentence && seen(ui, said.rect) {
-                    form.to_sentence = false;
-                } else if form.to_sentence {
-                    let from = said.rect.top() - FIELD_GAP;
-                    let top = egui::Rect::from_x_y_ranges(all.x_range(), from..=said.rect.bottom());
-                    ui.scroll_to_rect_animation(top, Some(egui::Align::TOP), egui::style::ScrollAnimation::none());
-                }
             None => {}
         }
         if !form.tables.is_empty() {
@@ -1048,7 +1064,7 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut ImportForm, pickers: &mut pic
             ui.add_space(DIALOG_BODY_GAP);
             let has_owners = form.facts.as_ref().is_some_and(|f| f["hasOwners"] == true);
             let r = ui.add_enabled(has_owners, Checkbox::new(&mut form.keep_owners, "Keep owners and grants"));
-            let hover = owners_hover(has_owners, form.mysql(), replace);
+            let hover = owners_hover(has_owners, form.mysql(), replace && !form.mysql());
             let r = if has_owners { r.hint(hover) } else { r.hint_disabled(hover) };
             tags.tag_value("dialog-keep-owners", &r, form.keep_owners);
         }
@@ -1072,12 +1088,21 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut ImportForm, pickers: &mut pic
         buttons[0].enabled = form.off().is_none() && says.off.is_none() && (!replace || form.replace_read());
     });
     shown_dialog = shown_dialog.buttons([main, Button::outline("Cancel", "dialog-cancel")]);
+    if short {
+        shown_dialog = shown_dialog.note(unseen.then(|| Words::from(READ_FIRST)));
+    }
     if !replace {
         shown_dialog = shown_dialog.enter_presses_main();
     }
     let shown = shown_dialog.show(ctx);
     if let Some(r) = &shown.text {
         tags.tag_value_as("dialog-text", r, text.to_string(), true);
+    }
+    if let Some(r) = &shown.body {
+        tags.tag("dialog-body", r);
+    }
+    if let Some(r) = &shown.note {
+        tags.tag_value_as("dialog-note", r, READ_FIRST, true);
     }
     let why_off = form.off().or_else(|| says.off.clone()).or_else(|| (replace && !form.replace_read()).then(|| READ_FIRST.to_owned()));
     for (button, r) in &shown.buttons {
@@ -1088,9 +1113,6 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut ImportForm, pickers: &mut pic
         let value = if button.tag == "dialog-ok" {
             json!({ "label": button.label, "style": if replace { "danger" } else { "primary" } })
         } else {
-    if short {
-        shown_dialog = shown_dialog.note(unseen.then(|| Words::from(READ_FIRST)));
-    }
             json!(button.label)
         };
         tags.tag_value_as(button.tag, &r, value, button.enabled);
@@ -1098,12 +1120,6 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut ImportForm, pickers: &mut pic
     let live = shown.buttons.first().is_some_and(|(b, _)| b.enabled);
     if choose {
         let ask = form.ask();
-    if let Some(r) = &shown.body {
-        tags.tag("dialog-body", r);
-    }
-    if let Some(r) = &shown.note {
-        tags.tag_value_as("dialog-note", r, READ_FIRST, true);
-    }
         form.file.choose(pickers, ask, ctx);
     }
     if choose_target {
@@ -1427,15 +1443,35 @@ mod tests {
         assert_eq!(form.params(), Err(TICK_ONE.to_owned()));
     }
 
+    /// On MySQL and MariaDB REPLACE is off with one sentence; NEW DATABASE is not.
+    #[test]
+    fn replace_is_not_offered_on_the_mysql_family() {
+        let home = dbee_testkit::temp_home(None, None);
+        let path = home.home.join("app.sql");
+        std::fs::write(&path, b"-- MySQL dump").unwrap();
+        for (kind, product) in [(DbKind::MySql, "MySQL"), (DbKind::MariaDb, "MariaDB")] {
+            let data = json!({ "connection": 1, "database": "app", "folder": home.home });
+            let mut form = ImportForm::new(&data, Some(kind), ("App", "8.4.3"), "", None, None);
+            form.file.text = path.display().to_string();
+            form.inspected(&path.display().to_string(), None, None, &Ok(plain()));
+            form.into = Some("replace");
+            let later = format!("Replacing a database is not available on {product} yet. Import into a new database instead.");
+            assert_eq!(form.params(), Err(later));
+            form.into = Some("new");
+            form.name = "app_copy".into();
+            assert!(form.params().is_ok(), "{product}: a new database is offered");
+        }
+    }
+
     /// While an interrupted replace of this database waits for UNDO, REPLACE is off with the
     /// reason; NEW DATABASE is not.
     #[test]
     fn replace_waits_for_the_undo_of_an_interrupted_one() {
         let home = dbee_testkit::temp_home(None, None);
         let data = json!({ "connection": 1, "database": "app-db-1", "folder": home.home });
-        let mut form = ImportForm::new(&data, Some(DbKind::MySql), ("App", "MySQL 8.4.3"), "", None, None);
+        let mut form = ImportForm::new(&data, Some(DbKind::Postgres), ("App", "PostgreSQL 17.2"), "", None, None);
         let path = home.home.join("app.sql");
-        std::fs::write(&path, b"-- MySQL dump").unwrap();
+        std::fs::write(&path, b"-- PostgreSQL database dump").unwrap();
         form.file.text = path.display().to_string();
         form.inspected(&path.display().to_string(), None, None, &Ok(plain()));
         form.into = Some("replace");
