@@ -1077,10 +1077,25 @@ impl DbeeApp {
                 if let Err(e) = &result {
                     log::debug!("command {command} from the UI: {}", e.code());
                 }
+                let forced = self.quit_forced(command, &params, origin, &result);
                 dialogs::ended(self, &ending, result);
+                if let Some(forced) = forced {
+                    let _ = self.start(command, forced, origin);
+                }
             }
             None => self.outcome(command, params, origin, job, result),
         }
+    }
+
+    /// A quit's close whose transfer outlived the engine's wait: the user said QUIT ANYWAY, so the
+    /// quit goes on with the close forced (its params).
+    fn quit_forced(&self, command: &str, params: &Json, origin: Origin, result: &Result<Json, EngineError>) -> Option<Json> {
+        let still = matches!(result, Err(e) if e.code() == dialogs::STILL_STOPPING);
+        (command == connections::CLOSE && origin == Origin::Quit && still).then(|| {
+            let mut forced = params.clone();
+            forced["force"] = json!(true);
+            forced
+        })
     }
 
     /// The outcome of a command [`DbeeApp::start`] ran (`job` when it ran as one).
@@ -1149,15 +1164,7 @@ impl DbeeApp {
             }
             return;
         }
-        // A quit's close whose transfer outlived the engine's wait: the user said QUIT ANYWAY, so
-        // the quit goes on forced.
-        if command == connections::CLOSE
-            && origin == Origin::Quit
-            && let Err(e) = &result
-            && e.code() == dialogs::STILL_STOPPING
-        {
-            let mut forced = params;
-            forced["force"] = json!(true);
+        if let Some(forced) = self.quit_forced(command, &params, origin, &result) {
             let _ = self.start(command, forced, origin);
             return;
         }

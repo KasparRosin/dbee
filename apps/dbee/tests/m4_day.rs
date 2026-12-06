@@ -22,7 +22,13 @@
 //! 8. On MariaDB (`mariadbnew`, database `shop`): the same with `mariadb-dump`.
 //! 9. Back on `pg14`: File ▸ Import Database… of a plain dump into a new database; OPEN goes there,
 //!    and its table holds the file's rows. The new database is dropped at the end.
-//! 10. A SQLite file (the seed): File ▸ Export Database… writes dbee's own dump, with every customer.
+//! 10. A SQLite file (a copy of the seed): File ▸ Export Database… writes dbee's own dump, with every
+//!     customer.
+//! 11. The tree's Import as new table… on its `main`: a CSV file becomes the table `products`, which
+//!     holds the file's rows.
+//! 12. The tree's Import… on `products`: a second file (its own delimiter, decimal comma, columns in
+//!     another order) with UPDATE for a key already there: one row added, one updated, the table
+//!     as the two files say.
 //!
 //! It opens a window on the desktop, so `cargo xtask ci` skips it: it runs on a virtual screen,
 //! with the test servers up and the tools installed (the dev image has them):
@@ -37,7 +43,8 @@
 //! Safety: the app gets an isolated run's environment (`common`): a throwaway home, in-memory
 //! secrets and clipboard, the test servers as its only targets and the home and `target/` as its
 //! only folders. Every file the day writes is in the throwaway home. The day reads the seed and
-//! changes nothing in it; the one database it makes (step 9) is dropped when the test ends, also
+//! changes nothing in it (steps 11 and 12 write to the SQLite copy in the throwaway home); the one
+//! database it makes (step 9) is dropped when the test ends, also
 //! when it fails; the lock that holds the query back is a session of the test's
 //! own, released when the test ends, also when it fails.
 
@@ -179,6 +186,17 @@ fn export_to(app: &mut App, id: &str, path: &Path) {
     app.click("dialog-ok");
     app.inspect();
     assert_eq!(app.inspect()["dialog"], Json::Null, "EXPORT started it");
+}
+
+/// The import page's FILE set to `path` and read: the engine's draft of it, no read pending.
+fn read_file(app: &mut App, path: &Path) {
+    app.replace("import-file", &path.display().to_string());
+    app.key("Enter");
+    app.until("the file read", |app| {
+        let d = app.document();
+        d["import"]["draft"]["path"] == json!(path) && d["import"]["previewing"].is_null()
+    });
+    app.inspect();
 }
 
 /// The query tab's result held, after `sql` ran from its own tab.
@@ -423,4 +441,47 @@ fn m4_day_end_to_end() {
     assert!(missing.is_empty(), "every customer: {} missing, {:?}…", missing.len(), missing.first());
     assert!(dump.ends_with("COMMIT;\n-- dbee SQLite dump complete\n"), "a complete dump");
     app.shot(&root, "10-sqlite-done");
+    close_notices(&mut app);
+
+    // 11. A CSV file as a new table, through the tree's Import as new table….
+    let products = out("products.csv");
+    std::fs::write(&products, "id,product,price\n1,Coffee,3.25\n2,Tea,2.75\n3,Cocoa,4.5\n").unwrap();
+    app.right_click("tree-schema-main");
+    app.inspect();
+    app.click("tree-menu-import-new-table");
+    app.until("the new-table page", |app| app.tag("import-file").is_some());
+    read_file(&mut app, &products);
+    assert_eq!(app.value("newtable-name"), json!("products"), "the file's name");
+    app.shot(&root, "11-new-table-page");
+    app.click("import-run");
+    assert_eq!(notice(&mut app, common::WAIT), "Created main.products with 3 rows.");
+    app.shot(&root, "11-new-table-done");
+    run_query(&mut app, "SELECT id, product, price FROM products ORDER BY id");
+    let got: Vec<Vec<String>> = (0..3).map(|r| cells(&mut app, r, 3)).collect();
+    assert_eq!(got, [["1", "Coffee", "3.25"], ["2", "Tea", "2.75"], ["3", "Cocoa", "4.5"]], "the table holds the file");
+    close_notices(&mut app);
+
+    // 12. A second file into that table, through the tree's Import…: UPDATE for a key already there.
+    let more = out("products-more.csv");
+    std::fs::write(&more, "price;id;product\n5,5;3;Cocoa dark\n1,25;4;Water\n").unwrap();
+    app.until("products in the tree", |app| app.tag("tree-table-main.products").is_some());
+    app.right_click("tree-table-main.products");
+    app.inspect();
+    app.click("tree-menu-import");
+    app.until("the import page", |app| app.tag("import-file").is_some());
+    read_file(&mut app, &more);
+    assert_eq!(app.value("import-decimal"), json!("comma"), "the engine read the decimal comma");
+    app.click("import-same-key-update");
+    app.inspect();
+    app.shot(&root, "12-import-page");
+    app.click("import-run");
+    assert_eq!(notice(&mut app, common::WAIT), "Imported 2 rows into products: 1 added, 1 updated.");
+    app.shot(&root, "12-import-done");
+    run_query(&mut app, "SELECT id, product, price FROM products ORDER BY id");
+    let got: Vec<Vec<String>> = (0..4).map(|r| cells(&mut app, r, 3)).collect();
+    assert_eq!(
+        got,
+        [["1", "Coffee", "3.25"], ["2", "Tea", "2.75"], ["3", "Cocoa dark", "5.5"], ["4", "Water", "1.25"]],
+        "the table as the two files say"
+    );
 }
