@@ -105,7 +105,7 @@ pub(crate) const SPECS: &[CommandSpec] = &[
         label: "Open Database",
         menu: &[],
         shortcut: None,
-        params: "{database, force?}",
+        params: "{connection?, database, force?}",
         enabled: connected,
         run: open_database,
         journal: false,
@@ -805,7 +805,8 @@ fn undo_interrupted(s: &mut Session, params: &Json) -> Result<Outcome, EngineErr
     Err(comes_later())
 }
 
-/// `{database, force?}`: the open connection's config with only `database` changed, opened
+/// `{connection?, database, force?}`: the named open connection's (else the active one's) config
+/// with only `database` changed, opened
 /// unsaved under a new id with the credentials the closing connection holds in memory, then the
 /// secret store's for the saved connection (whose rule does not compare the database). Asks
 /// `connection.close`'s questions first, unless `force`.

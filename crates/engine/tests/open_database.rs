@@ -106,3 +106,22 @@ fn sqlite_has_no_other_database_to_open() {
         assert_eq!(connections(s).len(), 1);
     });
 }
+
+#[test]
+fn open_database_acts_only_on_the_connection_it_names() {
+    require_testdb!();
+    let mut s = session();
+    open(&mut s, json!({ "config": pg14_config(), "password": pw() }));
+    let first = only(&s)["connection"].clone();
+    s.run_blocking("connection.close", json!({ "force": true }), T).unwrap();
+    open(&mut s, json!({ "config": pg14_config(), "password": pw() }));
+    let second = only(&s)["connection"].clone();
+    assert_ne!(first, second);
+    // OPEN offered for a connection that has since closed does not act on the one open now.
+    let e = s.run_blocking("connection.openDatabase", json!({ "connection": first, "database": "postgres" }), T).unwrap_err();
+    assert!(e.to_string().contains("is open"), "{e}");
+    let c = only(&s);
+    assert_eq!((c["connection"].clone(), c["database"].clone()), (second.clone(), json!("dbee")), "{c}");
+    let r = s.run_blocking("connection.openDatabase", json!({ "connection": second, "database": "postgres" }), T).unwrap();
+    assert_eq!(r["connection"]["database"], "postgres", "{r}");
+}
