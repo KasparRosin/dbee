@@ -4158,3 +4158,36 @@ fn a_whole_replace_refuses_a_late_statement_before_anything_runs() {
     assert!(e.data()["statement"].as_str().is_some_and(|st| st.contains("keep.k")), "{e} {}", e.data());
     assert_eq!(whole_of(server, &src), before);
 }
+
+/// A file rewritten in place while a confirmed whole replace waits for another session's lock
+/// (the same length, another row, its modification time given back) is not replaced: the
+/// replace is refused `changedSinceInspected` and the table keeps its rows; with and without the
+/// file's own DROPs.
+#[test]
+fn a_file_rewritten_while_the_replace_waits_for_a_lock_is_refused() {
+    require_testdb!();
+    for server in [pg14(), pgnew()] {
+        for extra in [&["--clean"][..], &[][..]] {
+            let (mut s, src, _gone) = source_database(server, &WHOLE_SETUP.map(String::from));
+            let path = file(&s, &format!("gap-{}-{}.sql", server.name, extra.len()));
+            pg_dump_sc(server, &src, &path, extra);
+            psql_on(server, &src, "UPDATE sc.p SET name = 'db'");
+            let before = rows_of(server, &src, "sc.p");
+            let holder = Holder::new(server, &src, &["BEGIN", "LOCK TABLE sc.p IN ACCESS SHARE MODE"]);
+            let job = match execute_import(&mut s, json!({ "path": path, "into": "replace" })) {
+                Ok(dbee_engine::Outcome::Started(job)) => job,
+                other => panic!("not started: {other:?}"),
+            };
+            says_it_waits(&s);
+            swap_in_place(&path, "1\ta\n", "1\tz\n");
+            drop(holder);
+            let e = match s.wait(job, T) {
+                Ok(done) => panic!("{} {extra:?}: replaced: {done}; sc.p now {}", server.name, rows_of(server, &src, "sc.p")),
+                Err(e) => e,
+            };
+            let what = &e.data()["whatToDo"]["code"];
+            assert_eq!((e.code(), what), ("replaceRefused", &json!("changedSinceInspected")), "{} {extra:?}: {e} {}", server.name, e.data());
+            assert_eq!(rows_of(server, &src, "sc.p"), before, "{} {extra:?}", server.name);
+        }
+    }
+}
