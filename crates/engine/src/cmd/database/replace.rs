@@ -124,6 +124,9 @@ async fn run(plan: Replace, side: SideConnect, stop: &Stop, progress: &Progress)
     if plan.tables.is_some() && (facts.kind != dbee_dump::inspect::Kind::PgArchive || facts.data_only) {
         return Err(crate::cmd::bad("tables are picked only from a PostgreSQL archive that makes them: import the whole file").into());
     }
+    if facts.kind == dbee_dump::inspect::Kind::PgArchive && facts.compressed {
+        return Err(crate::cmd::bad("pg_restore does not read a gzipped archive: unzip it, then replace from the archive").into());
+    }
     if facts.kind == dbee_dump::inspect::Kind::PgArchive && facts.data_only {
         return Err(crate::cmd::bad(
             "an archive of rows only does not replace the rows of tables: export the rows as SQL, or replace from an archive of the whole database",
@@ -462,7 +465,9 @@ fn what_to_do(code: &str) -> &'static str {
         "fillReferencingTables" => "Export the referencing tables' rows too and import them together, or empty those tables first.",
         "rowsKept" => "Disable the trigger that keeps the rows, import again, then enable it.",
         "exportDependents" => "Export those objects together with the rest, or drop them first; then inspect the file again.",
-        "useCleanFile" => "Export the database again as an archive with Export Database…, or with pg_dump --clean, or import the file into a new database.",
+        "useCleanFile" => {
+            "Export the database again as an archive with Export Database…, or with pg_dump --clean, or import the file into a new database."
+        }
         _ => "Inspect the file again and confirm what it shows.",
     }
 }

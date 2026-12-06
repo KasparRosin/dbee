@@ -269,7 +269,8 @@ async fn finish(
         }
         _ => (None, None),
     };
-    let archive_into_postgres = !read.data_only && read.kind == Kind::PgArchive && into_postgres;
+    // pg_restore reads no gzipped archive.
+    let archive_into_postgres = !read.data_only && !read.compressed && read.kind == Kind::PgArchive && into_postgres;
     let replaces = match (&conn, restore) {
         (Some(conn), _) if rows_into_postgres => replaces(conn.as_ref(), path, read.compressed, schema).await,
         (Some(conn), _) if whole_into_postgres => whole_replaces(conn.as_ref(), path, read.compressed).await,

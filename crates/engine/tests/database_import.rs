@@ -2763,7 +2763,14 @@ fn picked_tables_replace_only_themselves_in_the_open_database() {
         let archive = file(&s, &format!("pick-replace-{}.dump", server.name));
         export(&mut s, &archive, json!({ "format": "archive" }));
         let kept = "UPDATE sc.other SET x = 8";
-        for sql in ["UPDATE sc.p SET name = 'changed'", "ALTER TABLE sc.p ADD COLUMN extra int", "DROP INDEX sc.p_name", "DELETE FROM sc.c", "DELETE FROM sc.pt", kept] {
+        for sql in [
+            "UPDATE sc.p SET name = 'changed'",
+            "ALTER TABLE sc.p ADD COLUMN extra int",
+            "DROP INDEX sc.p_name",
+            "DELETE FROM sc.c",
+            "DELETE FROM sc.pt",
+            kept,
+        ] {
             psql_on(server, &src, sql);
         }
         // sc.p alone: sc.c's key references it.
@@ -2780,7 +2787,8 @@ fn picked_tables_replace_only_themselves_in_the_open_database() {
         let picked = json!([{ "schema": "sc", "table": "p" }, { "schema": "sc", "table": "c" }, { "schema": "sc", "table": "pt" }]);
         let said = s.run_blocking("database.inspectFile", json!({ "path": archive, "tables": picked }), T).unwrap();
         let r = &said["replaces"];
-        let names: Vec<&str> = r["picked"].as_array().unwrap_or_else(|| panic!("no picked: {said}")).iter().map(|t| t["table"].as_str().unwrap()).collect();
+        let names: Vec<&str> =
+            r["picked"].as_array().unwrap_or_else(|| panic!("no picked: {said}")).iter().map(|t| t["table"].as_str().unwrap()).collect();
         for t in ["p", "c", "pt", "pt1", "pt1a", "pt2"] {
             assert!(names.contains(&t), "{}: {t} in {said}", server.name);
         }
@@ -2809,7 +2817,12 @@ fn picked_tables_replace_only_themselves_in_the_open_database() {
 fn a_refused_replace_says_what_to_do_and_names_the_key_with_its_schema() {
     require_testdb!();
     let server = pg14();
-    let setup = ["CREATE SCHEMA sc", "CREATE TABLE sc.p (id int PRIMARY KEY)", "CREATE SCHEMA other", "CREATE TABLE other.child (id int REFERENCES sc.p (id))"];
+    let setup = [
+        "CREATE SCHEMA sc",
+        "CREATE TABLE sc.p (id int PRIMARY KEY)",
+        "CREATE SCHEMA other",
+        "CREATE TABLE other.child (id int REFERENCES sc.p (id))",
+    ];
     let (mut s, src, _gone) = source_database(server, &setup.map(String::from));
     let path = file(&s, "refs.sql");
     std::fs::write(&path, "-- dbee rows export (PostgreSQL)\nINSERT INTO \"p\" (\"id\") VALUES (1);\n-- dbee rows export complete\n").unwrap();

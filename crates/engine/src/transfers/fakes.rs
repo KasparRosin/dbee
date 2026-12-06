@@ -31,8 +31,8 @@ use serde_json::{Map, json};
 
 use super::{Failed, Progress, ServerError, Started, Step, TransferError, TransferFrom, TransferKind, Warning, WarningCode, Words};
 use crate::cmd::database::{
-    Cause, DatabaseError, Dependent, DumpKind, DumpSource, FileFacts, ForeignKeyFails, FormatFit, Leftover, MadeBy, ObjectCounts, Refusal, Replaced,
-    Lost, OnTable, Replaces, ToolChosen, ToolFailed, ToolFound, ToolNeed, ToolState, Versions,
+    Cause, DatabaseError, Dependent, DumpKind, DumpSource, FileFacts, ForeignKeyFails, FormatFit, Leftover, Lost, MadeBy, ObjectCounts, OnTable,
+    Refusal, Replaced, Replaces, ToolChosen, ToolFailed, ToolFound, ToolNeed, ToolState, Versions,
 };
 use crate::cmd::import::{
     CellProblem, DateOrder, Decimal, EncodingFound, FileColumn, FileFormat, Formats, ImportDraft, ImportInto, Mapping, NewColumn, NewTable, Scan,
@@ -786,7 +786,13 @@ fn fake_replaces(case: &str, data_only: bool, params: &Json) -> Replaces {
         objects.extend([public("orders_id_seq"), public("orders_pkey"), public("order_totals")]);
     }
     let refused = if case == "replaceRefused" {
-        vec![Dependent { kind: "view".into(), schema: Some("reports".into()), name: "order_summary".into(), depends_on: public("orders"), change: None }]
+        vec![Dependent {
+            kind: "view".into(),
+            schema: Some("reports".into()),
+            name: "order_summary".into(),
+            depends_on: public("orders"),
+            change: None,
+        }]
     } else {
         Vec::new()
     };

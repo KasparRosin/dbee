@@ -30,8 +30,8 @@ use dbee_driver::transfer::Progress;
 use dbee_driver::{ApplyGate, Connection, Purpose};
 use dbee_dump::exec::{self, Exec, ReplaceFilter};
 use dbee_dump::inspect::{Inspected, Kind};
-use dbee_dump::plan::{WHOLE_OBJECTS_MAX, WholeFile, whole_objects, whole_objects_in};
 use dbee_dump::pick::Picked;
+use dbee_dump::plan::{WHOLE_OBJECTS_MAX, WholeFile, whole_objects, whole_objects_in};
 use dbee_dump::secrets::RunDir;
 use dbee_dump::tools::Found;
 use dbee_sql::dumpfilter::postgres::Made;
@@ -57,7 +57,8 @@ pub(in crate::cmd::database) const RESTORE_CLEAN: [&str; 2] = ["--clean", "--if-
 /// not be read for it.
 pub(in crate::cmd::database) const RESTORE_MADE: [&str; 3] = ["--clean", "--if-exists", "--schema-only"];
 
-/// Where a whole replace's SQL comes from.
+/// Where a whole replace's SQL comes from; one per replace.
+#[allow(clippy::large_enum_variant)]
 enum Source {
     /// The file itself, complete by its maker's trailer.
     File(Maker),
@@ -230,7 +231,7 @@ async fn archive_objects(plan: &Replace, run: &RunDir, found: &Found, picked: Op
         Ok(r) => r,
         Err(e) => Err(e.to_string()),
     };
-    read.map_err(|os| read_failed(plan.path.clone(), os))
+    read.map_err(|os| Failed::from(read_failed(plan.path.clone(), os)))
 }
 
 /// Opens the replace's transaction on `conn` and locks, `ACCESS EXCLUSIVE`, the tables of the
