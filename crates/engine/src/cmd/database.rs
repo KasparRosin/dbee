@@ -1256,6 +1256,18 @@ mod tests {
         assert_eq!(s.inspect()["tools"], json!([]));
     }
 
+    /// A tool that does not answer `--version` within the probe's limit is listed `notAnswered`,
+    /// and the state is not kept: the next export or LOOK AGAIN asks it again.
+    #[test]
+    fn a_probe_past_its_limit_is_not_cached() {
+        dbee_testkit::require_testdb!();
+        let (slow, _) = stub_set_of("14.25", "sleep 8");
+        let mut s = isolated_on_pg14(&slow).unwrap();
+        let state = find_tools(&mut s);
+        assert_eq!((&state["chosen"], &state["found"][0]["why"]["code"]), (&json!(null), &json!("notAnswered")), "{state}");
+        assert_eq!(s.inspect()["tools"], json!([]));
+    }
+
     /// Without a cached state the export searches in its job, so a missing tool comes late, as
     /// the job's error; once `database.findTools` has cached it, the export answers at once.
     #[test]
