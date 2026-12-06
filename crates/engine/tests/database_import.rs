@@ -2408,3 +2408,75 @@ fn inspect_names_the_grants_and_owners_a_dump_replace_loses() {
         assert!(!lost.iter().any(|l| l["object"] == json!("sc.v")), "the view has no grants and the importer owns it: {said}");
     }
 }
+
+/// A whole replace refuses, before anything changes and naming it, whatever a `DROP` of the
+/// file's objects would take along outside the file, whatever its class: a statistics object on
+/// a table the file replaces (in another schema, and in the file's own schema), a publication's
+/// hold on such a table, an event trigger running a function the file replaces, an extension
+/// holding a function the file replaces. A publication of all tables, and (PostgreSQL 15 and
+/// newer) of the tables of the file's schema, hold no table by name: the replace goes through and
+/// the table is in them again afterwards. Each on pg14 and the newest, the whole database
+/// compared.
+#[test]
+fn a_whole_replace_refuses_whatever_a_drop_takes_along_of_any_class() {
+    require_testdb!();
+    let pre = ["CREATE FUNCTION sc.evf() RETURNS event_trigger LANGUAGE plpgsql AS $$BEGIN END$$"];
+    let pubs = |server: &Server, db: &str| {
+        psql_on(server, db, "SELECT coalesce(string_agg(pubname || ':' || schemaname || '.' || tablename, ',' ORDER BY 1), '') FROM pg_publication_tables")
+    };
+    for server in [pg14(), pgnew()] {
+        let evt = dbee_testkit::unique("m4_evt");
+        let publication = dbee_testkit::unique("m4_pub");
+        let mut cases: Vec<(&str, Vec<String>, Option<(&str, &str)>)> = vec![
+            ("statistics outside", vec!["CREATE STATISTICS keep.st ON id, name FROM sc.p".into()], Some(("statistics object", "st"))),
+            ("statistics in the file's schema", vec!["CREATE STATISTICS sc.st2 ON id, name FROM sc.p".into()], Some(("statistics object", "st2"))),
+            ("publication of the table", vec![format!("CREATE PUBLICATION {publication} FOR TABLE sc.p")], Some(("publication relation", ""))),
+            ("event trigger", vec![format!("CREATE EVENT TRIGGER {evt} ON ddl_command_start EXECUTE FUNCTION sc.evf()")], Some(("event trigger", ""))),
+            (
+                "extension holding a file's function",
+                vec!["CREATE EXTENSION IF NOT EXISTS citext SCHEMA keep".into(), "ALTER EXTENSION citext ADD FUNCTION sc.f(int)".into()],
+                Some(("extension", "citext")),
+            ),
+            ("publication of all tables", vec![format!("CREATE PUBLICATION {publication} FOR ALL TABLES")], None),
+        ];
+        if server.major() >= 15 {
+            cases.push(("publication of the schema", vec![format!("CREATE PUBLICATION {publication} FOR TABLES IN SCHEMA sc")], None));
+        }
+        for (what, post, refused) in cases {
+            let mut setup = WHOLE_SETUP.map(String::from).to_vec();
+            setup.extend(pre.map(String::from));
+            let (mut s, src, _gone) = source_database(server, &setup);
+            let path = file(&s, &format!("any-{}-{}.sql", what.replace(' ', "-"), server.name));
+            pg_dump_sc(server, &src, &path, &["--clean"]);
+            let dumped = whole_of(server, &src);
+            for sql in &post {
+                psql_on(server, &src, sql);
+            }
+            let before = (whole_of(server, &src), more_of(server, &src), pubs(server, &src));
+            let said = s.run_blocking("database.inspectFile", json!({ "path": path }), T).unwrap();
+            let listed = said["replaces"]["refused"].as_array().cloned().unwrap_or_default();
+            let named = |objects: &[Json], (kind, name): (&str, &str)| objects.iter().any(|o| o["kind"] == kind && (name.is_empty() || o["name"] == name));
+            match refused {
+                Some(one) => {
+                    assert!(named(&listed, one), "{} {what}: inspectFile names {one:?}: {said}", server.name);
+                    let e = import_err(&mut s, json!({ "path": path, "into": "replace" }));
+                    assert_eq!(e.code(), "replaceRefused", "{} {what}: {e} {}", server.name, e.data());
+                    let objects = e.data()["objects"].as_array().cloned().unwrap_or_default();
+                    assert!(named(&objects, one), "{} {what}: {}", server.name, e.data());
+                    assert_eq!((whole_of(server, &src), more_of(server, &src), pubs(server, &src)), before, "{} {what}", server.name);
+                }
+                None => {
+                    assert_eq!(listed, Vec::<Json>::new(), "{} {what}: {said}", server.name);
+                    s.run_blocking("database.import", json!({ "path": path, "into": "replace" }), T)
+                        .unwrap_or_else(|e| panic!("{} {what}: {e} [{}] {}", server.name, e.code(), e.data()));
+                    assert_eq!(whole_of(server, &src), dumped, "{} {what}", server.name);
+                    assert_eq!(pubs(server, &src), before.2, "{} {what}: the publication holds the same tables", server.name);
+                }
+            }
+            assert_eq!(replacing(&s), None, "{} {what}", server.name);
+            if what.starts_with("event") {
+                psql_on(server, &src, &format!("DROP EVENT TRIGGER {evt}"));
+            }
+        }
+    }
+}
