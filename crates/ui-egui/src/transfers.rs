@@ -841,7 +841,8 @@ mod tests {
         let mut shown = all.clone();
         shown["rows"] = json!("shown");
         let fail = |params: &Json, code: &'static str, message: &str| {
-            let rerun = !message.starts_with("relation");
+            // As the engine marks them: a re-run's failures only.
+            let rerun = code == "rerunWrites" || message.starts_with("The query could not run again");
             let e = EngineError::Db { code, message: message.into(), data: json!({ "shown": 10_000, "rerun": rerun }) };
             ended("query.export", params, &Err(e), "", None).flatten().unwrap_or_else(|| panic!("a notice"))
         };
