@@ -950,8 +950,8 @@ fn a_disconnect_whose_export_outlives_the_wait_stays_connected_and_says_so() {
     assert!(ui.tag("status-cancel").is_none(), "STOPPING stands in CANCEL's place");
     ui.until("the notice", |ui| ui.tag("notice").is_some());
     let said = ui.value("notice");
-    let want = format!("It is still stopping, so dbee stayed connected to {name}: disconnect again once it has stopped.");
-    assert!(!name.is_empty() && said.as_str().is_some_and(|s| s.ends_with(&want)), "the connection named: {said}");
+    let want = format!("An export to orders.csv is still stopping, so dbee stayed connected to {name}: disconnect again once it has stopped.");
+    assert!(!name.is_empty() && said == json!(want), "the engine's words, the connection named: {said}");
     assert_eq!(ui.document()["screen"], "workspace", "still connected");
     assert!(ui.inspect()["dialog"].is_null(), "nothing asked meanwhile");
 }
@@ -2306,4 +2306,49 @@ fn an_export_of_a_result_the_tab_has_run_past_is_refused_in_words() {
     assert_eq!(ui.value("notice"), json!("The tab has run again since: the result asked for is gone. Nothing was written."));
     assert!(dialog(&mut ui).is_null(), "the dialog of a result that is gone closes");
     assert!(transfers(&mut ui).is_empty() && !path.exists(), "nothing written");
+}
+
+/// The window stops nothing itself: when a loss came after the question was answered, the close
+/// asks again, and CANCEL on that second question leaves the export running and the connection
+/// open.
+#[test]
+fn a_cancelled_second_question_leaves_the_export_running() {
+    let db = dbee_testkit::require_testdb!();
+    let (mut ui, _) = exporting(db, 300);
+    menu(&mut ui, "File", "connection.close");
+    assert_eq!(ui.value("dialog-text"), json!("An export to orders.csv is still running. Disconnecting stops it, and no file is left."));
+    ui.execute("tab.newQuery", json!({ "text": "select 1 -- not saved" }));
+    ui.click("dialog-ok");
+    ui.until("the question again", |ui| {
+        ui.tag("dialog-text").is_some_and(|t| t["value"].as_str().is_some_and(|s| s.ends_with("The text of 1 query tab will be lost.")))
+    });
+    ui.click_when_on("dialog-cancel");
+    for _ in 0..5 {
+        ui.frame();
+    }
+    assert_eq!(transfers(&mut ui).len(), 1, "the export goes on");
+    assert_eq!(ui.document()["screen"], "workspace", "still connected");
+    ui.execute("export.cancel", json!({}));
+}
+
+/// A disconnect answered COMMIT whose commit fails: the engine ends the transaction before it
+/// stops anything, so the export goes on, the connection stays, and the failure is said.
+#[test]
+fn a_commit_that_fails_on_disconnect_leaves_the_export_running() {
+    let db = dbee_testkit::require_testdb!();
+    let table = common::Scratch::new(db, "deferred", |n| {
+        format!("CREATE TABLE scratch.{n} (id int PRIMARY KEY, parent int REFERENCES scratch.{n} (id) DEFERRABLE INITIALLY DEFERRED)")
+    });
+    let (mut ui, _) = exporting(db, 300);
+    ui.execute("tab.newQuery", json!({ "text": format!("begin; insert into scratch.{} values (1, 99)", table.0) }));
+    ui.execute("query.run", json!({}));
+    ui.until("the transaction open", |ui| ui.document()["query"]["running"].is_null());
+    ui.execute("query.setText", json!({ "text": "" }));
+    menu(&mut ui, "File", "connection.close");
+    assert_eq!(dialog(&mut ui), json!("transactionEnd"), "the transaction is the question");
+    ui.click("dialog-ok");
+    ui.until("the failure said", |ui| ui.tag("notice").is_some_and(|n| n["value"].as_str().is_some_and(|s| s.starts_with("The commit failed"))));
+    assert_eq!(ui.document()["screen"], "workspace", "still connected");
+    assert_eq!(transfers(&mut ui).len(), 1, "the export goes on");
+    ui.execute("export.cancel", json!({}));
 }

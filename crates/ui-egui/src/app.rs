@@ -308,9 +308,6 @@ pub(crate) struct View {
     /// The query editor's share of a query tab's height: the split between it and the results,
     /// the same for every query tab, for the window's run ([`crate::query_tab`]).
     pub query_split: f32,
-    /// A close the user let stop a transfer (STOP EXPORT): it runs again once the transfer has
-    /// ended ([`crate::dialogs::AfterStop`]).
-    pub after_stop: Option<crate::dialogs::AfterStop>,
     /// Why Export Database…'s search for the tool could not run, while its dialog shows.
     pub tool_search_failed: Option<String>,
     /// Export Database…'s form while the export it started runs: a `toolMissing` or
@@ -337,7 +334,6 @@ impl View {
             quick: QuickSearch::default(),
             quick_refocus: None,
             dialog: None,
-            after_stop: None,
             tool_search_failed: None,
             sent_database: None,
             ran: 0,
@@ -1151,6 +1147,18 @@ impl DbeeApp {
                 }
                 self.post_afresh(notice);
             }
+            return;
+        }
+        // A quit's close whose transfer outlived the engine's wait: the user said QUIT ANYWAY, so
+        // the quit goes on forced.
+        if command == connections::CLOSE
+            && origin == Origin::Quit
+            && let Err(e) = &result
+            && e.code() == dialogs::STILL_STOPPING
+        {
+            let mut forced = params;
+            forced["force"] = json!(true);
+            let _ = self.start(command, forced, origin);
             return;
         }
         match origin {
