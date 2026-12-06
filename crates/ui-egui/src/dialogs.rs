@@ -303,10 +303,22 @@ pub(crate) fn ended(app: &mut DbeeApp, ending: &Ending, result: Result<Json, Eng
             Some(FAILED_COMMIT) => app.notice_again(Kind::Error, failed(FAILED_COMMIT)),
             _ => app.notice_again(Kind::Success, Words::from(done).name(ending.connection.as_str())),
         },
-        // The engine ended the transaction as answered before it stopped the transfer: said
-        // first, then that the connection stayed.
+        // The engine ended the transaction before it stopped the transfer: how (`ended`, and
+        // `note` as a close that went through says it) first, then that the connection stayed.
         Err(e) if e.code() == STILL_STOPPING => {
-            let text = Words::from(done).name(ending.connection.as_str()).plain(". ").plain(crate::app::notice_text(&e));
+            let data = e.data();
+            let stayed = crate::app::notice_text(&e);
+            let how = match (data["ended"].as_str(), data["note"].as_str()) {
+                (_, Some(NO_TRANSACTION)) => None,
+                (_, Some(FAILED_COMMIT)) => Some(Words::from(failed(FAILED_COMMIT).trim_end_matches('.').to_owned())),
+                (Some("rollback"), _) => Some(Words::from("Rolled back on ").name(ending.connection.as_str())),
+                (Some("commit"), _) => Some(Words::from("Committed on ").name(ending.connection.as_str())),
+                _ => Some(Words::from(done).name(ending.connection.as_str())),
+            };
+            let text = match how {
+                Some(how) => how.plain(". ").plain(stayed),
+                None => Words::from(stayed),
+            };
             app.notice_again(Kind::Error, text);
         }
         Err(e) => app.notice_again(Kind::Error, failed(&reason(&e))),
@@ -1301,6 +1313,30 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    /// A close whose transfer was still stopping says how the engine ended the transaction, from
+    /// its `ended` and `note`, before the engine's words that the connection stayed.
+    #[test]
+    fn a_close_still_stopping_says_how_the_transaction_ended() {
+        let home = temp_home(None, None);
+        let options = SessionOptions {
+            config_dir: Some(home.home.join("config")),
+            secrets: Some(Arc::new(MemoryStore::default())),
+            ..SessionOptions::default()
+        };
+        let mut app = DbeeApp::new(Session::new(options).unwrap(), None);
+        let stayed = "The transfer is still stopping, so the connection stays open.";
+        let mut said = |data: Json| {
+            app.view.notices.clear();
+            let e = EngineError::Db { code: STILL_STOPPING, message: stayed.into(), data };
+            ended(&mut app, &Ending { commit: true, connection: "Shop".into() }, Err(e));
+            app.view.notices.back().map(|n| n.text.to_string()).unwrap_or_default()
+        };
+        assert_eq!(said(json!({ "ended": "rollback" })), format!("Rolled back on Shop. {stayed}"), "what the engine did, not what was asked");
+        assert_eq!(said(json!({ "ended": "commit" })), format!("Committed on Shop. {stayed}"));
+        assert_eq!(said(json!({ "ended": "commit", "note": NO_TRANSACTION })), stayed, "no transaction: nothing ended");
+        assert!(said(json!({ "ended": "commit", "note": FAILED_COMMIT })).starts_with("The commit failed: the transaction had failed"));
+    }
 
     /// Two replaces of rows running at once (on two connections): each refusal before anything
     /// changed opens its own form again, whichever job ends first; a code the window does not

@@ -390,11 +390,13 @@ fn warned(notice: Notice, done: &Json) -> Notice {
 }
 
 /// A cut result's re-run that was refused or failed (`e`): one sentence of what happened, one of
-/// what the user can still do, the rows shown counted as the tab counts them. `None` for a server
-/// error that did not come from a re-run (the engine's words do not begin `The query could not run
-/// again`): an export of a held result that failed.
+/// what the user can still do, the rows shown counted as the tab counts them. `None` for a failure
+/// the engine does not mark `rerun` (an export of a held result, a refusal before the job).
 fn rerun_refused(e: &EngineError) -> Option<Words> {
     let data = e.data();
+    if data["rerun"] != true {
+        return None;
+    }
     let can = match data["shown"].as_u64() {
         Some(1) => " The 1 row shown can still be exported.".to_owned(),
         Some(n) => format!(" The {} rows shown can still be exported.", thousands(n)),
@@ -408,10 +410,11 @@ fn rerun_refused(e: &EngineError) -> Option<Words> {
         ("rerunTemporaryTable", None) => Words::from(
             "The statement reads a temporary table of this tab's session that another connection cannot read, so dbee did not run it again.",
         ),
-        // The server's words: the engine's sentence up to what it says can still be done.
+        // The engine's words up to what it says can still be done, after the words that say the
+        // query could not run again (written here when the engine's own do not begin so).
         _ => {
             let said = crate::app::reason(e);
-            let said = said.strip_prefix(RERUN_FAILED)?.to_owned();
+            let said = said.strip_prefix(RERUN_FAILED).map_or_else(|| lower_first(&said), str::to_owned);
             let cut = said.rfind(" The ").filter(|at| said.get(*at..).is_some_and(|rest| rest.contains(" shown can still be exported")));
             let said = cut.and_then(|at| said.get(..at)).unwrap_or(said.as_str());
             let said = said.trim().trim_end_matches('.');
@@ -421,7 +424,7 @@ fn rerun_refused(e: &EngineError) -> Option<Words> {
     Some(happened.plain(can))
 }
 
-/// How the engine begins the words of a re-run the server refused.
+/// How the words of a re-run that failed begin.
 const RERUN_FAILED: &str = "The query could not run again: ";
 
 /// What every failed export's line ends with.
@@ -833,7 +836,8 @@ mod tests {
         let mut shown = all.clone();
         shown["rows"] = json!("shown");
         let fail = |params: &Json, code: &'static str, message: &str| {
-            let e = EngineError::Db { code, message: message.into(), data: json!({ "shown": 10_000 }) };
+            let rerun = !message.starts_with("relation");
+            let e = EngineError::Db { code, message: message.into(), data: json!({ "shown": 10_000, "rerun": rerun }) };
             ended("query.export", params, &Err(e), "", None).flatten().unwrap_or_else(|| panic!("a notice"))
         };
         let wrote = "The statement tried to write, so dbee did not run it again. Nothing was written. The 10000 rows shown can still be exported.";
@@ -850,6 +854,10 @@ mod tests {
             "one sentence of what happened, one of what can be done"
         );
         assert_eq!(n.action.map(|a| a.label), Some("Export rows shown".to_owned()));
+        // A re-run that failed in words of the engine's own (a lost connection): said as a re-run's.
+        let lost = EngineError::Db { code: "connectionLost", message: "The connection was lost.".into(), data: json!({ "shown": 3, "rerun": true }) };
+        let n = ended("query.export", &all, &Err(lost), "", None).flatten().unwrap_or_else(|| panic!("a notice"));
+        assert_eq!(n.text.to_string(), "The query could not run again: the connection was lost. The 3 rows shown can still be exported.");
         let n = fail(&all, "server", "relation \"scratch.gone\" does not exist (SQLSTATE 42P01)");
         assert_eq!(
             n.text.to_string(),
@@ -860,7 +868,7 @@ mod tests {
         let e = EngineError::Db {
             code: "rerunTemporaryTable",
             message: "The statement reads `orders`, a temporary table of this tab's session, which dbee cannot read from another connection, so it did not run it again. The 10000 rows shown can still be exported.".into(),
-            data: json!({ "shown": 10_000, "table": "orders" }),
+            data: json!({ "shown": 10_000, "table": "orders", "rerun": true }),
         };
         let n = ended("query.export", &all, &Err(e), "", None).flatten().unwrap_or_else(|| panic!("a notice"));
         assert_eq!(
