@@ -2051,3 +2051,32 @@ fn a_transfer_whose_job_panics_is_no_longer_listed() {
     assert!(s.state.transfers.is_empty(), "no longer listed");
     assert_eq!(s.state.last_transfer.as_ref().map(|l| (l["job"].clone(), l["code"].clone())), Some((json!(job), json!("internal"))));
 }
+
+/// A replace's marker on its connection ends with its job, also when the job panics and its
+/// result is never applied: the connection's tables are not left waiting for a replace that ended.
+#[test]
+fn a_replace_whose_job_panics_leaves_no_marker() {
+    let mut s = m4_session(false);
+    let connection = s.state.connections[0].id;
+    let started = crate::transfers::Started {
+        kind: crate::transfers::TransferKind::DatabaseImport,
+        connection,
+        from: crate::transfers::TransferFrom::Database(Some("shop".into())),
+        file: Some("/tmp/rows.sql".into()),
+        stop: Arc::default(),
+        progress: Arc::default(),
+    };
+    let marked = s.jobs.next_id();
+    s.state.connections[0].replacing = Some((marked, "shop".into()));
+    let work = move |_| async move {
+        if connection.0 < u64::MAX {
+            panic!("the replace panics on purpose");
+        }
+        Ok::<Json, EngineError>(json!({}))
+    };
+    let job = crate::transfers::start(&mut s, "database.import", started, work, |_| {});
+    assert_eq!(job, marked);
+    let r = s.wait(job, Duration::from_secs(30));
+    assert_eq!(r.as_ref().map_err(EngineError::code).err(), Some("internal"), "{r:?}");
+    assert_eq!(s.state.connections[0].replacing, None);
+}
