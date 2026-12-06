@@ -1964,7 +1964,7 @@ mod tests {
         assert_eq!(h.state().view.notices.len(), 2, "two folders, two outcomes");
         h.state_mut().post_afresh(exported("/b/orders.csv"));
         assert_eq!(h.state().view.notices.len(), 2, "the same outcome again shows once");
-        let failed = |details: &str| Notice::new(Kind::Error, "The export failed.".to_owned()).details("ui.toggleValueWrap", json!({ "d": details }));
+        let failed = |details: &str| Notice::new(Kind::Error, "The export failed.".to_owned()).stays().details("ui.toggleValueWrap", json!({ "d": details }));
         h.state_mut().post_afresh(failed("one"));
         h.state_mut().post_afresh(failed("two"));
         assert_eq!(h.state().view.notices.len(), 4, "other DETAILS, another outcome");
