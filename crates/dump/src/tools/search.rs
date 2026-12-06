@@ -17,7 +17,7 @@ use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::{Os, Reported, ToolEnv, ToolFamily, parse_version_line};
 
@@ -389,7 +389,20 @@ fn probe(file: &Path, folder: &Path, limit: Duration) -> (Option<Reported>, bool
     if let Some(root) = std::env::var_os("SystemRoot").filter(|_| cfg!(windows)) {
         command.env("SystemRoot", root);
     }
-    let Ok(mut child) = command.spawn() else { return (None, false) };
+    let started = Instant::now();
+    let mut child = loop {
+        match command.spawn() {
+            Ok(child) => break child,
+            // A file open for writing cannot be started (`ETXTBSY`): one its installer is writing,
+            // or one whose write handle a process started at that moment inherited until it
+            // starts its own program.
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && started.elapsed() < limit => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(_) => return (None, false),
+        }
+    };
+    let limit = limit.saturating_sub(started.elapsed());
     let mut late = false;
     let line = child.stdout.take().and_then(|stdout| {
         let (tx, rx) = mpsc::channel();
