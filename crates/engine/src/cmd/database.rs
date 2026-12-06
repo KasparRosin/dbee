@@ -57,7 +57,7 @@ pub(crate) const SPECS: &[CommandSpec] = &[
         label: "Import Database…",
         menu: &["File"],
         shortcut: None,
-        params: "{connection?, path, into: \"new\" | \"replace\", name?, file?, database?, schema?, tables?: [{schema, table}], keepOwners?, dialog?}",
+        params: "{connection?, path, into: \"new\" | \"replace\", name?, file?, database?, schema?, tables?: [{schema, table}], keepOwners?, confirmed?, dialog?}",
         enabled: import_enabled,
         run: import,
         journal: false,
@@ -782,6 +782,7 @@ fn import(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
     let file = transfer_path(s, params, "file")?;
     tables_param(params, "tables")?;
     let keep_owners = p::bool_or(params, "keepOwners", false)?;
+    let confirmed = p::opt_str(params, "confirmed")?.map(str::to_owned);
     // Armed, the fake runs from here on: after every real refusal.
     #[cfg(feature = "fakes")]
     if s.fakes.is_some() {
@@ -808,7 +809,7 @@ fn import(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
             let message = why.message.clone();
             return Err(DatabaseError::ReplaceRefused { objects: Vec::new(), what_to_do: why }.into_error(message));
         }
-        return sqlite_replace::start(s, sqlite_replace::Replace { connection: id, path });
+        return sqlite_replace::start(s, sqlite_replace::Replace { connection: id, path, confirmed });
     }
     if kind == Some(DbKind::Sqlite) && into == "new" {
         let file = file.ok_or_else(|| bad("`file` is required for a new SQLite database file (an absolute path)"))?;

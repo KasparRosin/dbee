@@ -52,16 +52,17 @@ use dbee_driver::{
 };
 use dbee_dump::exec::{self, Exec, Filter};
 use dbee_dump::inspect::{self};
-use dbee_dump::sqlite_plan::{Made, sqlite_file};
+use dbee_dump::sqlite_plan::{self, Made, Stamp, sqlite_file};
 use dbee_sql::Dialect;
 use dbee_sql::dumpfilter::Verdict;
 use dbee_sql::dumpfilter::sqlite::{self as allowlist, Touch};
 use dbee_sql::splitter::{Line, Statement};
+use serde::Serialize;
 use serde_json::json;
 
 use super::import::exec_failed;
 use super::inspect::read_failed;
-use super::{DatabaseError, Dependent, ForeignKeyFails};
+use super::{DatabaseError, Dependent, ForeignKeyFails, OnTable, REPLACES_LISTED};
 use crate::jobs::Stop;
 use crate::transfers::{Started, TransferFrom, TransferKind, Warning, WarningCode, Words, cancelled, db_failed};
 use crate::{ConnectionId, EngineError, Json, Outcome, Session, Which};
@@ -71,6 +72,8 @@ pub(super) struct Replace {
     pub connection: ConnectionId,
     /// The dump.
     pub path: PathBuf,
+    /// The token of the inspection the user confirmed ([`Said::token`]); `None`: no check.
+    pub confirmed: Option<String>,
 }
 
 /// The most rows of the foreign key check kept as the baseline; past it, rows are counted per
@@ -148,10 +151,7 @@ async fn run(
     if stop.is_set() {
         return Err(cancelled());
     }
-    let config = ConnectionConfig { name: "replace".into(), kind: DbKind::Sqlite, file: Some(db.clone()), ..ConnectionConfig::default() };
-    let target =
-        Target { config: &config, password: None, tunnel: None, purpose: Purpose::Transfer, create_file: false, allowed_dirs: allowed.as_deref() };
-    let conn = driver.connect(target).await.map_err(|e| db_failed(&e))?;
+    let conn = connect(driver.as_ref(), &db, allowed.as_deref()).await.map_err(|e| db_failed(&e))?;
     // Off outside any transaction (inside one SQLite ignores it): a dropped parent table takes no
     // rows of its children along, and the file's rows go in in any order.
     let begun = async {
@@ -162,7 +162,7 @@ async fn run(
         conn.close().await;
         return Err(db_failed(&e));
     }
-    let ran = inside(&conn, &plan, &brings.made, &tables, maker, made_by, stop, progress).await;
+    let ran = inside(&conn, &plan, &brings.made, brings.stamp, &tables, maker, made_by, stop, progress).await;
     let ran = match ran {
         Ok(_) if stop.is_set() => Err(cancelled()),
         other => other,
@@ -185,6 +185,13 @@ async fn run(
     };
     conn.close().await;
     ended
+}
+
+/// A connection of the replace's own to the database file `db`.
+async fn connect(driver: &dyn Driver, db: &std::path::Path, allowed: Option<&[PathBuf]>) -> Result<Arc<dyn Connection>, dbee_driver::DbError> {
+    let config = ConnectionConfig { name: "replace".into(), kind: DbKind::Sqlite, file: Some(db.to_owned()), ..ConnectionConfig::default() };
+    let target = Target { config: &config, password: None, tunnel: None, purpose: Purpose::Transfer, create_file: false, allowed_dirs: allowed };
+    driver.connect(target).await
 }
 
 /// SQLite's own tables a dump writes rows into.
@@ -218,6 +225,7 @@ async fn inside(
     shared: &Arc<dyn Connection>,
     plan: &Replace,
     made: &[Made],
+    stamp: Stamp,
     tables: &HashSet<String>,
     maker: dbee_sql::dumpfilter::trailer::Maker,
     made_by: super::MadeBy,
@@ -225,46 +233,15 @@ async fn inside(
     progress: &Progress,
 ) -> Result<Json, EngineError> {
     let conn = shared.as_ref();
-    let objects: Vec<Object> =
-        rows_up_to(conn, "SELECT type, name, tbl_name FROM main.sqlite_schema WHERE name NOT LIKE 'sqlite\\_%' ESCAPE '\\'", OBJECTS_READ)
-            .await?
-            .into_iter()
-            .filter_map(|r| {
-                let mut c = r.into_iter();
-                let (kind, shown, on) = (c.next()?, c.next()?, c.next()?);
-                Some(Object { name: shown.to_ascii_lowercase(), kind, shown, on: on.to_ascii_lowercase() })
-            })
-            .collect();
-    let in_file = |kind: &str, name: &str| made.iter().any(|m| m.kind == kind && m.name == name);
+    let objects = objects(conn).await?;
+    if let Some(token) = &plan.confirmed {
+        let now = said(conn, &objects, made, stamp).await?;
+        if &now.token != token {
+            return Err(changed());
+        }
+    }
     // Step 2's refusals, every one named, before anything is dropped.
-    let mut refused = Vec::new();
-    let mut existed = Vec::new();
-    for o in &objects {
-        if let Some(m) = made.iter().find(|m| m.name == o.name) {
-            if m.kind != o.kind {
-                refused.push(Dependent {
-                    kind: o.kind.clone(),
-                    schema: Some("main".into()),
-                    name: o.shown.clone(),
-                    depends_on: format!("the file's {} {}", m.kind, m.name),
-                });
-            } else {
-                existed.push(o);
-            }
-        }
-    }
-    let dropped: HashSet<&str> = existed.iter().filter(|o| o.kind == "table" || o.kind == "view").map(|o| o.name.as_str()).collect();
-    for o in &objects {
-        let taken = (o.kind == "index" || o.kind == "trigger") && dropped.contains(o.on.as_str()) && !in_file(&o.kind, &o.name);
-        if taken {
-            refused.push(Dependent {
-                kind: o.kind.clone(),
-                schema: Some("main".into()),
-                name: o.shown.clone(),
-                depends_on: format!("main.{}", o.on),
-            });
-        }
-    }
+    let (existed, refused) = plan_of(&objects, made);
     if !refused.is_empty() {
         let names: Vec<String> = refused.iter().map(|d| format!("{} {}", d.kind, d.name)).collect();
         let why = format!(
@@ -312,6 +289,17 @@ async fn inside(
         Err(_) if stop.is_set() => return Err(cancelled()),
         Err(e) => return Err(exec_failed(e, &plan.path, made_by)),
     };
+    // The file the executor read is the one that was confirmed.
+    if plan.confirmed.is_some() {
+        let path = plan.path.clone();
+        let now = match tokio::task::spawn_blocking(move || sqlite_plan::stamp(&path)).await {
+            Ok(r) => r,
+            Err(e) => Err(e.to_string()),
+        };
+        if now.as_ref().ok() != Some(&stamp) {
+            return Err(changed());
+        }
+    }
     // Step 4: the counters of tables the file does not make, as they were.
     if has_table(conn, "sqlite_sequence").await? {
         let lit = |v: &str| d.literal(v).map_err(|e| crate::cmd::bad(e.to_string()));
@@ -404,6 +392,160 @@ async fn inside(
         "tool": Json::Null,
         "replaced": { "objects": objects_made, "existed": was },
     }))
+}
+
+/// Every object of the database but SQLite's own, as `sqlite_schema` lists them.
+async fn objects(conn: &dyn Connection) -> Result<Vec<Object>, EngineError> {
+    let sql = "SELECT type, name, tbl_name FROM main.sqlite_schema WHERE name NOT LIKE 'sqlite\\_%' ESCAPE '\\'";
+    Ok(rows_up_to(conn, sql, OBJECTS_READ)
+        .await?
+        .into_iter()
+        .filter_map(|r| {
+            let mut c = r.into_iter();
+            let (kind, shown, on) = (c.next()?, c.next()?, c.next()?);
+            Some(Object { name: shown.to_ascii_lowercase(), kind, shown, on: on.to_ascii_lowercase() })
+        })
+        .collect())
+}
+
+/// Of the database's `objects`, those the file makes again (same kind and name), and those the
+/// replace refuses to drop: an object of a name the file makes but another kind, and an index
+/// or a trigger a dropped table or view would take along that the file does not make again.
+fn plan_of<'a>(objects: &'a [Object], made: &[Made]) -> (Vec<&'a Object>, Vec<Dependent>) {
+    let in_file = |kind: &str, name: &str| made.iter().any(|m| m.kind == kind && m.name == name);
+    let mut refused = Vec::new();
+    let mut existed = Vec::new();
+    for o in objects {
+        if let Some(m) = made.iter().find(|m| m.name == o.name) {
+            if m.kind != o.kind {
+                refused.push(Dependent {
+                    kind: o.kind.clone(),
+                    schema: Some("main".into()),
+                    name: o.shown.clone(),
+                    depends_on: format!("the file's {} {}", m.kind, m.name),
+                });
+            } else {
+                existed.push(o);
+            }
+        }
+    }
+    let dropped: HashSet<&str> = existed.iter().filter(|o| o.kind == "table" || o.kind == "view").map(|o| o.name.as_str()).collect();
+    for o in objects {
+        let taken = (o.kind == "index" || o.kind == "trigger") && dropped.contains(o.on.as_str()) && !in_file(&o.kind, &o.name);
+        if taken {
+            refused.push(Dependent {
+                kind: o.kind.clone(),
+                schema: Some("main".into()),
+                name: o.shown.clone(),
+                depends_on: format!("main.{}", o.on),
+            });
+        }
+    }
+    (existed, refused)
+}
+
+/// What a replace with a SQLite dump would do on the open SQLite database, said before it runs:
+/// `database.inspectFile`'s `replaces`, in the shape PostgreSQL's has. `schema` and `tables` are
+/// empty, and `rules`, `policies` and `lost` too: SQLite has none of them.
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Said {
+    schema: String,
+    tables: Vec<String>,
+    /// The database's tables the file replaces, rows and all, `main.<name>`.
+    rows_of: Vec<String>,
+    /// The database's triggers on those tables (at most [`REPLACES_LISTED`]).
+    triggers: Vec<OnTable>,
+    trigger_count: u64,
+    rules: Vec<OnTable>,
+    rule_count: u64,
+    policies: Vec<OnTable>,
+    policy_count: u64,
+    /// Every object the file makes, `main.<name>`, names folded.
+    objects: Vec<String>,
+    /// Those of them the database has now, as it spells them.
+    existed: Vec<String>,
+    /// What the replace would refuse to drop (at most [`REPLACES_LISTED`]); REPLACE is then
+    /// refused naming them.
+    refused: Vec<Dependent>,
+    lost: Vec<Json>,
+    /// A hash of everything above, of the file as it was read (its length, modification time
+    /// and bytes), of the database's schema version and of the row count of each table in
+    /// `rowsOf`: `database.import`'s `confirmed`.
+    token: String,
+}
+
+/// [`Said`] of the database's `objects` and the file's `made`, read on `conn`.
+async fn said(conn: &dyn Connection, objects: &[Object], made: &[Made], stamp: Stamp) -> Result<Said, EngineError> {
+    let (existed, mut refused) = plan_of(objects, made);
+    refused.truncate(REPLACES_LISTED);
+    let main = |n: &str| format!("main.{n}");
+    let mut rows_of: Vec<&Object> = existed.iter().copied().filter(|o| o.kind == "table").collect();
+    rows_of.sort_by(|a, b| a.name.cmp(&b.name));
+    let replaced: HashSet<&str> = rows_of.iter().map(|o| o.name.as_str()).collect();
+    let mut triggers: Vec<OnTable> = objects
+        .iter()
+        .filter(|o| o.kind == "trigger" && replaced.contains(o.on.as_str()))
+        .map(|o| OnTable { table: main(&o.on), name: o.shown.clone() })
+        .collect();
+    triggers.sort_by(|a, b| (&a.table, &a.name).cmp(&(&b.table, &b.name)));
+    let trigger_count = u64::try_from(triggers.len()).unwrap_or(u64::MAX);
+    triggers.truncate(REPLACES_LISTED);
+    let mut objects_made: Vec<String> = made.iter().map(|m| main(&m.name)).collect();
+    objects_made.sort();
+    let mut was: Vec<String> = existed.iter().map(|o| main(&o.shown)).collect();
+    was.sort();
+    let mut out = Said {
+        rows_of: rows_of.iter().map(|o| main(&o.shown)).collect(),
+        triggers,
+        trigger_count,
+        objects: objects_made,
+        existed: was,
+        refused,
+        ..Said::default()
+    };
+    // What the token holds besides: the schema version (any change of the schema) and the rows
+    // of the tables the file replaces.
+    let version = rows(conn, "PRAGMA main.schema_version").await?.first().and_then(|r| r.first().cloned()).unwrap_or_default();
+    let mut counts = Vec::with_capacity(rows_of.len());
+    for o in &rows_of {
+        let sql = format!("SELECT count(*) FROM main.{}", Dialect::Sqlite.ident(&o.shown).map_err(|e| crate::cmd::bad(e.to_string()))?);
+        counts.push(rows(conn, &sql).await?.first().and_then(|r| r.first().cloned()).unwrap_or_default());
+    }
+    let text = serde_json::to_string(&out).unwrap_or_default();
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let rest = format!("\n{}:{}:{}\n{version}\n{}", stamp.bytes, stamp.hash, stamp.modified, counts.join(","));
+    for b in text.bytes().chain(rest.bytes()) {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    out.token = format!("{h:016x}");
+    Ok(out)
+}
+
+/// `database.inspectFile`'s `replaces` for the SQLite dump at `path` and the SQLite database
+/// `db`, read in one read transaction of a connection of its own; `None` when the file or the
+/// database cannot be read (the replace itself then says why).
+pub(super) async fn inspect(driver: Arc<dyn Driver>, db: PathBuf, allowed: Option<Vec<PathBuf>>, path: PathBuf, compressed: bool) -> Option<Said> {
+    let brings = tokio::task::spawn_blocking(move || sqlite_file(&path, compressed)).await.ok()?.ok()?;
+    let conn = connect(driver.as_ref(), &db, allowed.as_deref()).await.ok()?;
+    let read = async {
+        conn.import_statement(b"BEGIN").await.map_err(|e| db_failed(&e))?;
+        let objects = objects(conn.as_ref()).await?;
+        said(conn.as_ref(), &objects, &brings.made, brings.stamp).await
+    }
+    .await;
+    let _ = conn.import_statement(b"ROLLBACK").await;
+    conn.close().await;
+    read.ok()
+}
+
+/// `replaceRefused` `changedSinceInspected`: the database or the file is not what the confirmed
+/// inspection read.
+fn changed() -> EngineError {
+    let why = "The database or the file changed since the file was inspected, so the replace would not do what was confirmed: inspect the file again and confirm what it shows";
+    DatabaseError::ReplaceRefused { objects: Vec::new(), what_to_do: Words::new("changedSinceInspected", why) }
+        .into_error(format!("{why}; nothing was imported."))
 }
 
 /// A row of `PRAGMA foreign_key_check`.

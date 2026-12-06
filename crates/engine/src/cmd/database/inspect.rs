@@ -180,6 +180,15 @@ pub(super) fn inspect_file(s: &mut Session, params: &crate::Json) -> Result<Outc
         (Some(id), Some(t)) if t.kind == DbKind::Postgres => tools::export_ask(s, id, false),
         _ => None,
     };
+    // An open SQLite database: what a replace with a SQLite dump would do to it.
+    let sqlite = match (id, &to) {
+        (Some(id), Some(t)) if t.kind == DbKind::Sqlite => {
+            let file = s.state.connection(Which::Id(id)).and_then(|c| c.config.file.clone());
+            let driver = crate::cmd::connection::driver_for(&s.drivers, DbKind::Sqlite).ok();
+            file.zip(driver).map(|(file, driver)| (driver, file, s.allowed_dirs.clone()))
+        }
+        _ => None,
+    };
     let job = s.spawn_job("database.inspectFile", async move {
         let file = path.clone();
         let read = tokio::task::spawn_blocking(move || inspect::inspect(&file)).await;
@@ -187,13 +196,26 @@ pub(super) fn inspect_file(s: &mut Session, params: &crate::Json) -> Result<Outc
             Ok(r) => r,
             Err(e) => Err(e.to_string()),
         };
-        let r = match read {
-            Ok(read) => Ok(finish(read, to, lister, ask, &path, schema).await),
-            Err(os) => Err(read_failed(path, os)),
+        let (said, r) = match read {
+            Ok(read) => {
+                let said = match sqlite {
+                    Some((driver, db, allowed)) if read.kind == Kind::SqliteSql && !read.data_only => {
+                        super::sqlite_replace::inspect(driver, db, allowed, path.clone(), read.compressed).await
+                    }
+                    _ => None,
+                };
+                (said, Ok(finish(read, to, lister, ask, &path, schema).await))
+            }
+            Err(os) => (None, Err(read_failed(path, os))),
         };
         let apply: crate::Apply = Box::new(move |_: &mut Session| {
             let facts = r?;
-            serde_json::to_value(&facts).map_err(|e| EngineError::Internal { id: "database.inspectFile".into(), msg: e.to_string() })
+            let internal = |e: serde_json::Error| EngineError::Internal { id: "database.inspectFile".into(), msg: e.to_string() };
+            let mut v = serde_json::to_value(&facts).map_err(internal)?;
+            if let (Some(said), Some(o)) = (said, v.as_object_mut()) {
+                o.insert("replaces".into(), serde_json::to_value(&said).map_err(internal)?);
+            }
+            Ok(v)
         });
         apply
     });

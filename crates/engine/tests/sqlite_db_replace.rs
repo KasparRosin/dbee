@@ -241,7 +241,8 @@ fn a_broken_view_fails_and_one_broken_before_is_said() {
     assert!(e.to_string().contains("reads_gone"), "{e} [{}] {}", e.code(), e.data());
     assert_eq!(content(&sqlite3, &db), before);
     // Broken before: said.
-    let (mut s, _, dump) = with_target(&sqlite3, &format!("{TARGET}CREATE TABLE gone(x); CREATE VIEW reads_gone AS SELECT x FROM gone; DROP TABLE gone;"));
+    let (mut s, _, dump) =
+        with_target(&sqlite3, &format!("{TARGET}CREATE TABLE gone(x); CREATE VIEW reads_gone AS SELECT x FROM gone; DROP TABLE gone;"));
     let done = replace(&mut s, &dump).unwrap_or_else(|e| panic!("{e} [{}] {}", e.code(), e.data()));
     assert!(done["warnings"].to_string().contains("viewBrokenBefore"), "{done}");
 }
@@ -380,4 +381,101 @@ fn a_killed_replace_leaves_the_database_as_it_was() {
     child.kill().unwrap();
     child.wait().unwrap();
     assert_eq!(content(&sqlite3, &db), before);
+}
+
+fn inspect(s: &mut TestSession, path: &Path) -> Json {
+    s.run_blocking("database.inspectFile", json!({ "path": path }), T).unwrap_or_else(|e| panic!("inspectFile: {e} [{}] {}", e.code(), e.data()))
+}
+
+fn replace_confirmed(s: &mut TestSession, path: &Path, token: &Json) -> Result<Json, EngineError> {
+    s.run_blocking("database.import", json!({ "path": path, "into": "replace", "confirmed": token }), T)
+}
+
+#[track_caller]
+fn changed_since_inspected(r: Result<Json, EngineError>, what: &str) {
+    let e = refused(r, what);
+    assert_eq!((e.code(), &e.data()["whatToDo"]["code"]), ("replaceRefused", &json!("changedSinceInspected")), "{what}: {e} {}", e.data());
+    assert!(e.to_string().ends_with("nothing was imported."), "{what}: {e}");
+}
+
+/// `database.inspectFile` on an open SQLite database says what a replace with a SQLite dump
+/// does: the objects the file makes, those the database has, the tables whose rows go, the
+/// triggers on them, nothing refused, and a token; the same file and database give the same
+/// token, and the import confirmed with it runs. The token does not run a second replace: the
+/// database changed.
+#[test]
+fn inspect_file_says_what_the_replace_does_and_its_token_runs_it() {
+    let sqlite3 = dbee_testkit::require_tool!(dbee_testkit::on_path("sqlite3"), "sqlite3");
+    let (mut s, db, dump) = with_target(&sqlite3, TARGET);
+    let facts = inspect(&mut s, &dump);
+    let r = &facts["replaces"];
+    assert_eq!(names(&r["objects"]), ["main.child", "main.child_parent", "main.child_touch", "main.named", "main.parent"], "{facts}");
+    assert_eq!(names(&r["existed"]), ["main.child", "main.parent"], "{r}");
+    assert_eq!(names(&r["rowsOf"]), ["main.child", "main.parent"], "{r}");
+    assert_eq!((&r["refused"], &r["triggers"], &r["triggerCount"], &r["lost"]), (&json!([]), &json!([]), &json!(0), &json!([])), "{r}");
+    assert_eq!((&r["schema"], &r["tables"], &r["rules"], &r["policies"]), (&json!(""), &json!([]), &json!([]), &json!([])), "{r}");
+    let token = r["token"].clone();
+    assert!(token.as_str().is_some_and(|t| t.len() == 16 && t.chars().all(|c| c.is_ascii_hexdigit())), "{r}");
+    assert_eq!(inspect(&mut s, &dump)["replaces"]["token"], token, "the same file and database");
+    let done = replace_confirmed(&mut s, &dump, &token).unwrap_or_else(|e| panic!("{e} [{}] {}", e.code(), e.data()));
+    assert_eq!(done["into"], "replace", "{done}");
+    assert_eq!(shell(&sqlite3, &db, "SELECT name FROM parent ORDER BY id"), "one\ntwo's\n");
+    let before = content(&sqlite3, &db);
+    changed_since_inspected(replace_confirmed(&mut s, &dump, &token), "a second replace");
+    changed_since_inspected(replace_confirmed(&mut s, &dump, &json!("0123456789abcdef")), "a token dbee never gave");
+    assert_eq!(content(&sqlite3, &db), before);
+}
+
+/// What a replace would refuse and the triggers on the tables it replaces are said before it
+/// runs, each named.
+#[test]
+fn inspect_file_names_what_the_replace_refuses_and_the_triggers() {
+    let sqlite3 = dbee_testkit::require_tool!(dbee_testkit::on_path("sqlite3"), "sqlite3");
+    let extra = "CREATE INDEX parent_name ON parent(name);\
+        CREATE TRIGGER parent_log AFTER INSERT ON parent BEGIN INSERT INTO kept(v) VALUES ('log'); END;";
+    let (mut s, _db, dump) = with_target(&sqlite3, &format!("{TARGET}{extra}"));
+    let r = inspect(&mut s, &dump)["replaces"].clone();
+    assert_eq!(
+        r["refused"],
+        json!([
+            { "kind": "index", "schema": "main", "name": "parent_name", "dependsOn": "main.parent" },
+            { "kind": "trigger", "schema": "main", "name": "parent_log", "dependsOn": "main.parent" },
+        ]),
+        "{r}"
+    );
+    assert_eq!((&r["triggers"], &r["triggerCount"]), (&json!([{ "table": "main.parent", "name": "parent_log" }]), &json!(1)), "{r}");
+    let e = refused(replace_confirmed(&mut s, &dump, &r["token"]), "refused");
+    assert_eq!(e.data()["whatToDo"]["code"], "exportDependents", "{e} {}", e.data());
+}
+
+/// A replace confirmed with an inspection's token is refused, changing nothing, when the
+/// database or the file is no longer what was inspected: a table added, rows added to a table
+/// the file replaces, an index added to a table it does not make, other bytes in the file (with
+/// its modification time put back), a file with one line more.
+#[test]
+fn a_confirmed_replace_is_refused_when_the_database_or_the_file_changed() {
+    let sqlite3 = dbee_testkit::require_tool!(dbee_testkit::on_path("sqlite3"), "sqlite3");
+    for change in ["CREATE TABLE added(x);", "INSERT INTO parent VALUES (7, 'seven');", "CREATE INDEX kept_v ON kept(v);"] {
+        let (mut s, db, dump) = with_target(&sqlite3, TARGET);
+        let token = inspect(&mut s, &dump)["replaces"]["token"].clone();
+        shell(&sqlite3, &db, change);
+        let before = content(&sqlite3, &db);
+        changed_since_inspected(replace_confirmed(&mut s, &dump, &token), change);
+        assert_eq!(content(&sqlite3, &db), before, "{change}");
+    }
+    let edits: [(&str, fn(&str) -> String); 2] =
+        [("other bytes", |t: &str| t.replacen("'one'", "'onE'", 1)), ("a line more", |t: &str| t.replacen("COMMIT;", "-- one line more\nCOMMIT;", 1))];
+    for (what, edit) in edits {
+        let (mut s, db, dump) = with_target(&sqlite3, TARGET);
+        let token = inspect(&mut s, &dump)["replaces"]["token"].clone();
+        let modified = std::fs::metadata(&dump).unwrap().modified().unwrap();
+        let text = std::fs::read_to_string(&dump).unwrap();
+        let edited = edit(&text);
+        assert_ne!(edited, text, "{what}");
+        std::fs::write(&dump, edited).unwrap();
+        std::fs::File::options().write(true).open(&dump).unwrap().set_modified(modified).unwrap();
+        let before = content(&sqlite3, &db);
+        changed_since_inspected(replace_confirmed(&mut s, &dump, &token), what);
+        assert_eq!(content(&sqlite3, &db), before, "{what}");
+    }
 }
