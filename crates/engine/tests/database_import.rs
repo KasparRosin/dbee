@@ -4137,9 +4137,8 @@ fn a_refused_statement_at_a_files_end_is_refused_before_any_row_loads() {
     assert_eq!(ours(server), Vec::<String>::new(), "the new database was dropped");
 }
 
-/// A whole replace whose file has, near its end, a statement the server fails and after it one
-/// the allowlist refuses: the refusal comes first, before anything of the file runs, and the
-/// database is as it was.
+/// A whole replace whose file has, near its end, a statement the allowlist refuses after
+/// 1,000,000 COPY rows: the refusal comes before any row loads, and the database is as it was.
 #[test]
 fn a_whole_replace_refuses_a_late_statement_before_anything_runs() {
     require_testdb!();
@@ -4148,14 +4147,31 @@ fn a_whole_replace_refuses_a_late_statement_before_anything_runs() {
     let path = file(&s, "whole-late.sql");
     pg_dump_sc(server, &src, &path, &["--clean"]);
     let clean = std::fs::read_to_string(&path).unwrap();
-    let end = "\n--\n-- PostgreSQL database dump complete";
-    // Rows 1 and 2 of sc.c are in the file: the server fails this INSERT on the key.
-    let late = "INSERT INTO sc.c VALUES (1, 1);\nCOMMENT ON TABLE keep.k IS 'x';";
-    std::fs::write(&path, clean.replacen(end, &format!("\n{late}\n{end}"), 1)).unwrap();
+    let mut late = String::from("CREATE TABLE sc.big (a bigint, b text);\nCOPY sc.big (a, b) FROM stdin;\n");
+    for i in 0..1_000_000u64 {
+        late.push_str(&format!("{i}\trow {i}\n"));
+    }
+    late.push_str("\\.\n\nCOMMENT ON TABLE keep.k IS 'x';");
+    std::fs::write(&path, at_end(&clean, &late)).unwrap();
     let before = whole_of(server, &src);
-    let e = import_err(&mut s, json!({ "path": path, "into": "replace" }));
+    let job = match execute_import(&mut s, json!({ "path": path, "into": "replace" })) {
+        Ok(dbee_engine::Outcome::Started(job)) => job,
+        other => panic!("not started: {other:?}"),
+    };
+    let mut most = 0u64;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    while std::time::Instant::now() < deadline {
+        let t = s.inspect()["transfers"][0].clone();
+        most = most.max(t["rows"].as_u64().unwrap_or(0));
+        if t.is_null() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let e = s.wait(job, T).unwrap_err();
     assert_eq!(e.code(), "dumpRefused", "{e} {}", e.data());
     assert!(e.data()["statement"].as_str().is_some_and(|st| st.contains("keep.k")), "{e} {}", e.data());
+    assert_eq!(most, 0, "rows loaded before the refusal");
     assert_eq!(whole_of(server, &src), before);
 }
 
