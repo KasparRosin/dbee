@@ -491,3 +491,49 @@ async fn pg_file_commit_then_a_server_rejection_after_a_pipeline_changes_nothing
         assert_eq!(victims(c.as_ref()).await, "3", "{}", s.name);
     }
 }
+
+#[tokio::test]
+async fn pg_file_cut_after_the_check_is_not_committed() {
+    let db = require_testdb!();
+    let mut files = Files(Vec::new());
+    for s in db.servers_of(&[Kind::Postgres]) {
+        let c = open(s, db).await;
+        let holder = open(s, db).await;
+        victim(c.as_ref()).await;
+        let key = i64::from(std::process::id() % 1_000_000) * 1000 + 7;
+        sql(holder.as_ref(), &format!("SELECT pg_advisory_lock({key})")).await;
+        // The first statement waits for the lock the test holds; meanwhile the file is cut
+        // after about 1 MiB, far past what the reader has read ahead, and its trailer is gone.
+        let mut file = format!("SELECT pg_advisory_xact_lock({key});\n");
+        let mut cut_at = 0;
+        let mut i = 0u64;
+        while file.len() < 2 << 20 {
+            if cut_at == 0 && file.len() >= 1 << 20 {
+                cut_at = file.len() as u64;
+            }
+            file.push_str(&format!("INSERT INTO victim VALUES ({i});\n"));
+            i += 1;
+        }
+        file.push_str(PG_END);
+        let f = files.write(file.as_bytes());
+        let progress = Progress::default();
+        let gate = ApplyGate::default();
+        let mut filter = Unchecked(&[]);
+        let running = run(Exec { conn: c.as_ref(), file: &f, maker: Maker::PgDump, filter: &mut filter, progress: &progress, gate: &gate });
+        let cutting = async {
+            let waiting = format!("SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted AND objid = {key}");
+            for _ in 0..400 {
+                if text(holder.as_ref(), &waiting).await == "1" {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+            std::fs::OpenOptions::new().write(true).open(&f).unwrap().set_len(cut_at).unwrap();
+            sql(holder.as_ref(), &format!("SELECT pg_advisory_unlock({key})")).await;
+        };
+        let (e, ()) = tokio::join!(running, cutting);
+        assert_eq!(e, Err(ExecError::Incomplete), "{}", s.name);
+        assert_eq!(victims(c.as_ref()).await, "3", "{}", s.name);
+        assert_eq!(text(c.as_ref(), "SELECT 1").await, "1", "the connection goes on");
+    }
+}

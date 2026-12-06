@@ -7,6 +7,8 @@
 //! Before any statement runs, the file's last bytes are read for its maker's trailer
 //! ([`trailer::complete`]); a file without it is [`ExecError::Incomplete`]. A gzip file is
 //! decompressed once for that check (its tail is only known at its end) and once for the run.
+//! The run reads the file again, so it checks the trailer once more in the bytes it read itself
+//! before `COMMIT`: a file cut or replaced in between is rolled back, not committed.
 //!
 //! **The guard.** PostgreSQL and SQLite run the whole file inside dbee's own transaction (`BEGIN`,
 //! SQLite's `BEGIN IMMEDIATE`), committed only after the last statement ran and when the
@@ -241,6 +243,8 @@ pub async fn run(x: Exec<'_>) -> Result<Done, ExecError> {
         split: Splitter::new(dialect),
         rx,
         eof: false,
+        maker,
+        tail: Vec::new(),
         batch: Batch::new(BATCH_BYTES),
         done: Done::default(),
     };
@@ -391,6 +395,10 @@ struct Runner<'a> {
     split: Splitter,
     rx: mpsc::Receiver<Chunk>,
     eof: bool,
+    /// Whose trailer the run must see at the end of the bytes it read.
+    maker: Maker,
+    /// The last bytes the run read, at most `2 × trailer::TAIL`.
+    tail: Vec<u8>,
     /// Postgres: statements waiting to be sent as one pipeline.
     batch: Batch,
     done: Done,
@@ -440,6 +448,7 @@ impl Runner<'_> {
             match self.rx.recv().await {
                 Some(Ok((data, read))) => {
                     self.progress.bytes.store(read, Ordering::Relaxed);
+                    self.keep_tail(&data);
                     self.split.push(&data).map_err(ExecError::Split)?;
                 }
                 Some(Err(e)) => return Err(ExecError::Read(e)),
@@ -478,7 +487,27 @@ impl Runner<'_> {
                 }
             }
         }
-        self.flush().await
+        self.flush().await?;
+        // The file may have changed since its completeness was checked: what counts is the end
+        // of the bytes this run read and ran.
+        if !trailer::complete(self.maker, &self.tail) {
+            return Err(ExecError::Incomplete);
+        }
+        Ok(())
+    }
+
+    /// Keeps the last [`trailer::TAIL`] bytes read (or more, up to twice that).
+    fn keep_tail(&mut self, data: &[u8]) {
+        let keep = trailer::TAIL;
+        if data.len() >= keep {
+            self.tail.clear();
+            self.tail.extend_from_slice(data.get(data.len().saturating_sub(keep)..).unwrap_or(&[]));
+            return;
+        }
+        self.tail.extend_from_slice(data);
+        if self.tail.len() > keep.saturating_mul(2) {
+            self.tail.drain(..self.tail.len().saturating_sub(keep));
+        }
     }
 
     async fn statement(&mut self, mut st: Statement) -> Result<(), ExecError> {
