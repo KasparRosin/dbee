@@ -605,6 +605,53 @@ fn functions_in_c_refused() {
 
 /// A name of three parts (`<database>.<schema>.<object>`, which the server takes for the current
 /// database) is refused: a dump never writes one. Merge gate #10's statements.
+/// pg_dump never writes `UESCAPE`: after a quoted name it changes what the name reads, so every
+/// statement with one after a quoted name or a string is refused.
+#[test]
+fn uescape_refused() {
+    for sql in [
+        "CREATE FUNCTION dbee.U&\"pg_catalog\" UESCAPE '!'.gate13_fn() RETURNS int LANGUAGE sql AS 'SELECT 1';",
+        "CREATE OR REPLACE FUNCTION dbee.U&\"pg_catalog\" UESCAPE '!'.setval(regclass, bigint) RETURNS bigint LANGUAGE sql AS 'SELECT 1::bigint';",
+        "CREATE TABLE dbee.U&\"information_schema\" UESCAPE '!'.gate13_x (a int);",
+        "CREATE TABLE dbee.U&\"pg_catalog\" UESCAPE '!'.gate13_x (a int);",
+        "GRANT SELECT ON TABLE dbee.U&\"pg_catalog\" UESCAPE '!'.pg_authid TO PUBLIC;",
+        "GRANT EXECUTE ON FUNCTION dbee.U&\"pg_catalog\" UESCAPE '!'.pg_read_file(text) TO PUBLIC;",
+        "COMMENT ON TABLE dbee.U&\"pg_catalog\" UESCAPE '!'.pg_authid IS 'gate13';",
+        "CREATE INDEX gate13_ci ON dbee.U&\"pg_catalog\" UESCAPE '!'.pg_authid (rolname);",
+        "COMMENT ON COLUMN dbee.U&\"pg_catalog\" UESCAPE '!'.pg_authid.rolname IS 'gate13';",
+        "REFRESH MATERIALIZED VIEW dbee.U&\"pg_catalog\" UESCAPE '!'.gate_none;",
+        "GRANT SELECT ON TABLE public.U&\"gate_t\" UESCAPE '!', pg_catalog.pg_authid TO PUBLIC;",
+        "GRANT EXECUTE ON FUNCTION public.U&\"gate_fn\" UESCAPE '!'(), pg_catalog.pg_read_file(text) TO PUBLIC;",
+        "GRANT CREATE ON SCHEMA U&\"public\" UESCAPE '!', pg_catalog TO PUBLIC;",
+        "DROP TABLE IF EXISTS public.U&\"gate_x\" UESCAPE '!', information_schema.sql_features;",
+        "DROP VIEW public.U&\"gate_v\" UESCAPE '!', information_schema.tables;",
+        "DROP FUNCTION public.U&\"gate_fn\" UESCAPE '!'(), pg_catalog.pg_read_file(text);",
+        "CREATE TABLE public.gate13_c () INHERITS (public.U&\"gate_t\" UESCAPE '!', pg_catalog.pg_authid);",
+        "SELECT pg_catalog.set_config(U&'search_path' UESCAPE '!', '', false);",
+    ] {
+        assert!(matches!(verdict(sql, &keep()), Verdict::Refuse { .. }), "{sql}: {:?}", verdict(sql, &keep()));
+        if !sql.starts_with("GRANT") {
+            refused(sql);
+        }
+    }
+    // A column named uescape, as pg_dump writes it, is a name like any other.
+    passes("CREATE TABLE public.t (uescape integer);");
+}
+
+/// A function and a procedure with an SQL-standard body, as pg_dump writes them, pass whole: the
+/// statements of the body are its definition, run only when it is called.
+#[test]
+fn sql_standard_bodies_pass_as_definitions() {
+    passes(
+        "CREATE FUNCTION public.f(x integer) RETURNS integer\n    LANGUAGE sql\n    BEGIN ATOMIC\n SELECT CASE WHEN (x > 0) THEN (x + 1) ELSE 0 END AS \"case\";\nEND;",
+    );
+    passes(
+        "CREATE PROCEDURE public.p(IN x integer)\n    LANGUAGE sql\n    BEGIN ATOMIC\n INSERT INTO public.t (a, note)\n   VALUES (x, 'END;');\n INSERT INTO public.t (a)\n   VALUES (CASE x WHEN 1 THEN 10 ELSE 20 END);\nEND;",
+    );
+    // Its own target is judged as any function's.
+    refused("CREATE FUNCTION pg_catalog.f() RETURNS integer LANGUAGE sql BEGIN ATOMIC SELECT 1; END;");
+}
+
 #[test]
 fn three_part_names_refused() {
     let authid = "dbee.pg_catalog.pg_authid (oid, rolname, rolsuper, rolinherit, rolcreaterole, rolcreatedb, rolcanlogin, rolreplication, rolbypassrls, rolconnlimit, rolpassword, rolvaliduntil)";

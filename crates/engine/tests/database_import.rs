@@ -689,3 +689,36 @@ fn a_failing_pg_restore_commits_nothing() {
     assert!(e.data()["firstLine"].as_str().unwrap().contains("could not read from input file"), "{}", e.data());
     assert_eq!(ours(server), Vec::<String>::new(), "the new database was dropped");
 }
+
+// ---- SQL-standard bodies -----------------------------------------------------------------------
+
+/// Functions and procedures with an SQL-standard body (`BEGIN ATOMIC … END`, PostgreSQL 14 and
+/// newer), as pg_dump writes them, import into a new database and run there: a `CASE` inside, a
+/// second statement inside, a string holding `END;`; plain and as an archive.
+#[test]
+fn sql_standard_bodies_import_and_run() {
+    require_testdb!();
+    for server in [pg14(), pgnew()] {
+        let mut s = on(server);
+        let sc = dbee_testkit::unique("m4_atomic");
+        let _schema = DropAtEnd::new(server, [format!("SCHEMA IF EXISTS {sc} CASCADE")]);
+        let setup = format!(
+            "CREATE SCHEMA {sc};
+CREATE TABLE {sc}.t (a int, note text);
+CREATE FUNCTION {sc}.f(x int) RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT CASE WHEN x > 0 THEN x + 1 ELSE 0 END; END;
+CREATE PROCEDURE {sc}.p(x int) LANGUAGE sql BEGIN ATOMIC INSERT INTO {sc}.t VALUES (x, 'END;'); INSERT INTO {sc}.t VALUES (CASE x WHEN 1 THEN 10 ELSE 20 END, 'two'); END;"
+        );
+        dbee_testkit::psql(server, &setup).unwrap_or_else(|e| panic!("{}: setup: {e}", server.name));
+        for format in ["sql", "archive"] {
+            let path = file(&s, &format!("atomic.{format}"));
+            export(&mut s, &path, json!({ "format": format }));
+            let (name, _drop, _one) = new_database(server);
+            s.run_blocking("database.import", json!({ "path": path, "into": "new", "name": name }), T)
+                .unwrap_or_else(|e| panic!("{} {format}: {e} [{}] {}", server.name, e.code(), e.data()));
+            assert_eq!(psql_on(server, &name, &format!("SELECT {sc}.f(2)")), "3", "{} {format}", server.name);
+            psql_on(server, &name, &format!("CALL {sc}.p(1)"));
+            let rows = format!("SELECT string_agg(a || ':' || note, ',' ORDER BY a) FROM {sc}.t");
+            assert_eq!(psql_on(server, &name, &rows), "1:END;,10:two", "{} {format}", server.name);
+        }
+    }
+}
