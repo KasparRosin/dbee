@@ -102,11 +102,16 @@ pub fn use_list(toc: &[TocEntry], picked: &[(String, String)]) -> Result<Picked,
     // A partitioned table brings its partitions, at every level.
     for _ in 0..PASSES {
         let before = set.len();
+        // The attachment is tagged with the partition's name; its other table is the parent.
         let partitions: Vec<i64> = toc
             .iter()
-            .filter(|e| e.desc == "TABLE ATTACH" && e.deps.iter().any(|d| set.contains(d)))
-            .flat_map(|e| e.deps.iter().copied())
-            .filter(|d| by_id.get(d).is_some_and(|t| t.desc == "TABLE"))
+            .filter(|e| e.desc == "TABLE ATTACH")
+            .filter_map(|e| {
+                let ends: Vec<&TocEntry> = e.deps.iter().filter_map(|d| by_id.get(d).copied()).filter(|t| t.desc == "TABLE").collect();
+                let child = ends.iter().find(|t| t.tag == e.tag && t.namespace == e.namespace)?;
+                let parent = ends.iter().find(|t| !(t.tag == e.tag && t.namespace == e.namespace))?;
+                set.contains(&parent.id).then_some(child.id)
+            })
             .collect();
         set.extend(partitions);
         if set.len() == before {
