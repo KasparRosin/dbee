@@ -4,10 +4,11 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use dbee_config::{ALLOW_PUBLIC_KEY, ConnectionConfig, SslMode};
 use dbee_core::ResultSet;
-use dbee_driver::transfer::RowsOut;
+use dbee_driver::transfer::{RowsOut, StatementDone};
 use dbee_driver::{
     CONNECT_TIMEOUT, DbError, Limits, MAX_MESSAGE, MAX_VERSION, Purpose, QUERY_LIMITS, ServerInfo, Target, connect_first, kept_text, tls, within,
 };
@@ -27,6 +28,9 @@ use crate::wire::{MAX_PAYLOAD, Packets, Stream};
 
 /// The largest payload dbee reads before the login is done.
 const LOGIN_MAX_PAYLOAD: usize = 64 * 1024;
+
+/// How long [`MySqlConnection::close`] waits for an operation that holds the session to let go.
+const CLOSE_WAIT: Duration = Duration::from_secs(5);
 
 /// The browse and transfer connections' mode: strict values, and backslashes as plain characters in strings.
 /// Works when the server's mode is empty.
@@ -220,15 +224,33 @@ impl Session {
         answer
     }
 
+    /// Run `sql`, bytes as they are, as one `COM_QUERY`, reading its rows and dropping them: a
+    /// statement of a dump file. What it did, and whether it returned rows.
+    pub(crate) async fn import(&mut self, sql: &[u8]) -> Result<(StatementDone, bool), DbError> {
+        self.send_bytes(sql).await?;
+        let mut said = Said::default();
+        let limits = Limits { max_rows: 0, ..dbee_driver::QUERY_LIMITS };
+        let answer =
+            result::read_result(&mut self.packets, self.caps, self.flavor, self.extended_metadata, self.tracks_schema, limits, &mut said).await;
+        self.heard(&said, answer.is_ok());
+        let r = answer?;
+        Ok((StatementDone { rows_affected: r.rows_affected, no_backslash_escapes: said.no_backslash_escapes }, !r.columns.is_empty()))
+    }
+
     /// Send `sql` as a new `COM_QUERY`.
     async fn send_query(&mut self, sql: &str) -> Result<(), DbError> {
-        if names_session_track(sql) {
+        self.send_bytes(sql.as_bytes()).await
+    }
+
+    /// Send `sql`, bytes as they are, as a new `COM_QUERY`.
+    async fn send_bytes(&mut self, sql: &[u8]) -> Result<(), DbError> {
+        if names_session_track(&String::from_utf8_lossy(sql)) {
             self.tracks_schema = false;
         }
         self.packets.reset();
         let mut command = Vec::with_capacity(sql.len().saturating_add(1));
         command.push(Command::COM_QUERY as u8);
-        command.extend_from_slice(sql.as_bytes());
+        command.extend_from_slice(sql);
         self.packets.write(&command).await
     }
 
@@ -601,6 +623,33 @@ impl MySqlConnection {
     /// the connection is dropped.
     pub(crate) fn mark_closed(&self) {
         self.closed.store(true, Ordering::Release);
+    }
+
+    /// Ends the session now: marked closed, then its stream shut once the operation that holds
+    /// it (if any) lets go, at most [`CLOSE_WAIT`] later; a cancel is sent first so a running
+    /// statement lets go. The server ends the session when its stream ends and rolls back a
+    /// transaction it left open. A stream not reached in time is shut when the connection is
+    /// dropped.
+    pub async fn close(&self) {
+        self.mark_closed();
+        let mut session = match self.session.try_lock() {
+            Ok(session) => session,
+            Err(_) => {
+                if self.canceller.cancel().await.is_err() {
+                    log::info!("mysql: a cancel before close was not delivered");
+                }
+                match tokio::time::timeout(CLOSE_WAIT, self.session.lock()).await {
+                    Ok(session) => session,
+                    Err(_) => {
+                        log::info!("mysql: the session was busy past the close's wait");
+                        return;
+                    }
+                }
+            }
+        };
+        if let Err(e) = session.packets.shutdown().await {
+            log::debug!("mysql: closing the stream failed: {}", e.kind());
+        }
     }
 
     /// Sets the session's tracking up again as the setup left it, after a statement that turned

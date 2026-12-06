@@ -361,6 +361,33 @@ impl Progress {
     }
 }
 
+/// What one statement of a dump file did ([`Connection::import_statement`](crate::Connection::import_statement)).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StatementDone {
+    /// The rows it changed, as the server counted them; `None` when it said nothing.
+    pub rows_affected: Option<u64>,
+    /// MySQL and MariaDB: whether the session reads a backslash in a string as a plain character
+    /// (`NO_BACKSLASH_ESCAPES`) after it, from the server's status flags; `None` elsewhere, or when
+    /// no OK packet came.
+    pub no_backslash_escapes: Option<bool>,
+}
+
+/// COPY data chunks a dump file's `COPY … FROM stdin` reads, in order, as the file holds them
+/// ([`Connection::copy_in`](crate::Connection::copy_in)). The data ends when every sender is gone.
+pub struct BytesIn(pub mpsc::Receiver<Vec<u8>>);
+
+impl BytesIn {
+    /// A channel of at most `chunks` chunks in flight: the sender waits while it is full.
+    pub fn channel(chunks: usize) -> (mpsc::Sender<Vec<u8>>, BytesIn) {
+        let (tx, rx) = mpsc::channel(chunks.max(1));
+        (tx, BytesIn(rx))
+    }
+}
+
+/// The most statements [`Connection::import_statements`](crate::Connection::import_statements)
+/// keeps in flight at once.
+pub const PIPELINE: usize = 64;
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::Ordering;

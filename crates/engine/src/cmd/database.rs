@@ -12,8 +12,11 @@
 //! tabs' refusals).
 
 mod export;
+mod import;
+mod inspect;
 mod my_export;
 mod sqlite_export;
+mod sqlite_import;
 mod tools;
 
 #[cfg(feature = "fakes")]
@@ -26,13 +29,13 @@ use serde::Serialize;
 use serde_json::json;
 
 use super::{
-    CommandSpec, always, bad, comes_later, connected, connection_param, dialog_param, needed_connection, needed_path, needs_db, p, transfer_path,
-    writable,
+    CommandSpec, always, bad, comes_later, connected, connection_param, dialog_param, needed_connection, needed_path, needs_db, open_dialog, p,
+    transfer_path, writable,
 };
 pub use dbee_dump::run::Cause;
 
-use crate::transfers::{ServerError, Words};
-use crate::{ConnectionId, EngineError, Json, Outcome, Session, UiRequest, Which};
+use crate::transfers::{ServerError, Words, part_failed};
+use crate::{ConnectionId, EngineError, Json, Outcome, Session, Which};
 
 pub(crate) const SPECS: &[CommandSpec] = &[
     CommandSpec {
@@ -106,7 +109,7 @@ pub(crate) const SPECS: &[CommandSpec] = &[
         label: "Open Database",
         menu: &[],
         shortcut: None,
-        params: "{database, force?}",
+        params: "{connection?, database, force?, accept?, confirm?}",
         enabled: connected,
         run: open_database,
         journal: false,
@@ -147,6 +150,10 @@ pub struct FormatFit {
     pub format: String,
     pub fits: bool,
     pub needs: ToolNeed,
+    /// What a file of this format written by the chosen tool needs to be restored: `pg_restore`
+    /// (an archive) or `psql` (plain SQL) of 17 or newer when `pg_dump` 17 or newer writes it;
+    /// `None` when any version reads it, or no tool is chosen.
+    pub restore_needs: Option<ToolNeed>,
 }
 
 /// A refusal known before a run: `ToolState.refusal`, and `toolRefused`'s `data`.
@@ -445,6 +452,10 @@ pub struct FileFacts {
     /// errors say what it cannot take.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub older_target: Option<Versions>,
+    /// The name NEW DATABASE proposes: the file's database and the day it was made
+    /// (`shop_2026_12_04`), else the file's name; lower case, other characters `_`; cut to the
+    /// engine's limit on a character boundary; `_2`, `_3`, … when the server has that name.
+    pub suggested_name: Option<String>,
 }
 
 /// The server a file was dumped from, as far as its header says.
@@ -535,11 +546,6 @@ fn database_of(s: &Session, id: ConnectionId, params: &Json) -> Result<Option<St
     Ok(s.state.connection(Which::Id(id)).map(|c| c.config.database.clone()).filter(|d| !d.is_empty()))
 }
 
-fn open_dialog(s: &mut Session, name: &'static str, data: Json) -> Result<Outcome, EngineError> {
-    s.ui_requests.push(UiRequest::Dialog { name, data });
-    Ok(Outcome::Done(json!({ "dialog": name })))
-}
-
 fn export(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
     let id = needed_connection(s, params)?;
     let database = database_of(s, id, params)?;
@@ -549,11 +555,13 @@ fn export(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
             .connection(Which::Id(id))
             .map(|c| counted_tables(c, database.as_deref()).map(|t| json!({ "schema": t.table.schema, "table": t.table.name })).collect())
             .unwrap_or_default();
+        let databases = s.state.connection(Which::Id(id)).and_then(server_databases);
         let tool = s.state.tools.iter().find(|(c, _)| *c == id).map(|(_, t)| t.clone());
         let needs_tool17 = needs_tool17(s, id, tool.as_ref());
         let data = json!({
             "connection": id,
             "database": database,
+            "databases": databases,
             "tables": tables,
             "tool": tool,
             "suggested": suggested_name(database.as_deref()),
@@ -574,17 +582,25 @@ fn export(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
     if kind != DbKind::Postgres && format == Some("archive") {
         return Err(bad("only a PostgreSQL database exports as an archive; this one exports as plain SQL (`format: \"sql\"`)"));
     }
-    // The MySQL-family tools dump the tables of one database: a picked table names it as its schema.
+    // The MySQL-family tools dump the tables of one database: a picked table names it as its
+    // schema. Without one, none is guessed.
     if matches!(kind, DbKind::MySql | DbKind::MariaDb) {
-        let exported = database.as_deref().unwrap_or(&c.config.database);
+        let Some(exported) = database.as_deref() else {
+            return Err(bad("the connection has no default database: name the database to export (`database`)"));
+        };
         if let Some(t) = tables.iter().flatten().find(|t| t.schema != exported) {
             return Err(bad(format!("{}.{} is not a table of {exported}, the database exported", t.schema, t.name)));
         }
     }
+    // Postgres: the picked tables are the connection's database's, whose catalog lists them.
+    if kind == DbKind::Postgres && tables.is_some() && database.as_deref().is_some_and(|d| d != c.config.database) {
+        return Err(bad(format!("tables can be picked only in {}, the connection's database", c.config.database)));
+    }
     let ask = tools::export_ask(s, id, kind == DbKind::Postgres && format == Some("sql"));
     // An isolated run: the tool's target is checked like `connection.open`'s, before any tool or
-    // bridge starts (through SSH the SSH server counts; the bridge resolves the host itself).
-    crate::allowed::check_target(s.allowed_targets.as_deref(), &c.config)?;
+    // bridge starts (through SSH the SSH server counts; the bridge resolves the host itself; a
+    // file is no target).
+    crate::allowed::check(s.allowed_targets.as_deref(), &c.config)?;
     // What `database.findTools` found, until LOOK AGAIN runs it again: a refusal or a missing
     // tool is answered at once (the export's job searches only without it).
     if let Some((_, cached)) = s.state.tools.iter().find(|(c, _)| *c == id) {
@@ -599,10 +615,10 @@ fn export(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
     }
     // The destination, at once: a file there is asked about, a folder refused.
     if !force && std::fs::symlink_metadata(&path).is_ok() {
-        return Err(export::part_failed(&path, dbee_driver::PartError::Exists(path.clone())));
+        return Err(part_failed(&path, dbee_driver::PartError::Exists(path.clone())));
     }
     if path.is_dir() {
-        return Err(export::part_failed(&path, dbee_driver::PartError::NotAFile(path.clone())));
+        return Err(part_failed(&path, dbee_driver::PartError::NotAFile(path.clone())));
     }
     let password = c.credentials.password.clone().unwrap_or_default();
     let unfit = match kind {
@@ -657,6 +673,14 @@ fn export(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
     export::start(s, plan)
 }
 
+/// The databases a MySQL-family export can name (the dialog's DATABASE choice): every database
+/// of the server but its own system ones, as the catalog lists them; `None` on other engines,
+/// whose export is of the connection's database.
+fn server_databases(c: &crate::state::Connected) -> Option<Vec<String>> {
+    matches!(c.config.kind, DbKind::MySql | DbKind::MariaDb)
+        .then(|| c.catalog.schemas.iter().filter(|sc| !sc.system).map(|sc| sc.name.clone()).collect())
+}
+
 /// The tables an export of `database` counts, in the dialog, the progress and the result alike:
 /// on Postgres the connection's database's (every schema but the system's), on MySQL and
 /// MariaDB, whose catalog lists every database of the server as a schema, only `database`'s (the
@@ -681,36 +705,76 @@ fn suggested_name(database: Option<&str>) -> String {
     format!("{}-{}.dump", not_a_device(file_name_part(stem)), stamp())
 }
 
-/// The dialog's `needsTool17`: the file will need a tool of 17 or newer to read it.
-/// From the tool `database.findTools` chose when it ran; else from the server, whose own major
-/// or a newer one an export runs.
-fn needs_tool17(s: &Session, id: ConnectionId, tool: Option<&ToolState>) -> bool {
+/// The dialog's `needsTool17`: the file will need a tool of 17 or newer to read it. Known only
+/// from the tool `database.findTools` chose (an older server may get a newer tool); before that,
+/// `true` only when the server is 17 or newer (its export never runs an older tool), else `None`:
+/// the tool state's `formats[].restoreNeeds` says it once the search ran.
+fn needs_tool17(s: &Session, id: ConnectionId, tool: Option<&ToolState>) -> Option<bool> {
     let from_tool = tool.and_then(|t| t.chosen.as_ref()).and_then(|c| dbee_dump::tools::Version::parse(&c.version)).map(|v| v.major >= 17);
     let from_server =
         || s.state.connection(Which::Id(id)).is_some_and(|c| c.config.kind == DbKind::Postgres && export::pg_version(c.info.version_num).major >= 17);
-    from_tool.unwrap_or_else(from_server)
+    from_tool.or_else(|| from_server().then_some(true))
 }
 
 fn import(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
     let id = needed_connection(s, params)?;
     let database = database_of(s, id, params)?;
     if dialog_param(params)? {
-        let data = json!({ "connection": id, "database": database, "folder": load_folder(s.config_dir.as_deref(), Folder::Import) });
+        let data = json!({
+            "connection": id,
+            "database": database,
+            "folder": load_folder(s.config_dir.as_deref(), Folder::Import),
+            "replaceRefused": replace_refused(s, id),
+        });
         return open_dialog(s, "importDatabase", data);
     }
-    needed_path(s, params, "path")?;
-    p::opt_one_of(params, "into", &["new", "replace"])?.ok_or_else(|| bad("`into` is required (\"new\" or \"replace\")"))?;
-    p::opt_str(params, "name")?;
-    transfer_path(s, params, "file")?;
+    let path = needed_path(s, params, "path")?;
+    let into = p::opt_one_of(params, "into", &["new", "replace"])?.ok_or_else(|| bad("`into` is required (\"new\" or \"replace\")"))?;
+    let name = p::opt_str(params, "name")?.map(str::to_owned);
+    let file = transfer_path(s, params, "file")?;
     tables_param(params, "tables")?;
-    p::bool_or(params, "keepOwners", false)?;
+    let keep_owners = p::bool_or(params, "keepOwners", false)?;
+    // Armed, the fake runs from here on: after every real refusal.
+    #[cfg(feature = "fakes")]
+    if s.fakes.is_some() {
+        return Err(comes_later());
+    }
+    let kind = s.state.connection(Which::Id(id)).map(|c| c.config.kind);
+    if kind == Some(DbKind::Postgres) && into == "new" {
+        let name = name.ok_or_else(|| bad("`name` is required for a new database"))?;
+        import::check_name(&name)?;
+        return import::start(s, import::NewDatabase { connection: id, path, name, keep_owners });
+    }
+    if kind == Some(DbKind::Sqlite) && into == "new" {
+        let file = file.ok_or_else(|| bad("`file` is required for a new SQLite database file (an absolute path)"))?;
+        return sqlite_import::start(s, sqlite_import::NewFile { connection: id, path, file });
+    }
     Err(comes_later())
 }
 
+/// Why REPLACE cannot start on connection `id` as things stand, `None` when it can: the import
+/// dialog's `replaceRefused`, so it says so before IMPORT. A replace interrupted earlier must be
+/// undone first; a replace ends the connection's transaction and reloads its tables, so an open
+/// transaction and changes staged in a table tab would be lost.
+fn replace_refused(s: &Session, id: ConnectionId) -> Option<Words> {
+    if let Some(l) = s.state.leftovers.iter().find(|l| l.connection == id) {
+        let message = format!("An earlier replace of {} was interrupted. Undo it before replacing again.", l.target);
+        return Some(Words::new("interruptedReplace", message));
+    }
+    let c = s.state.connection(Which::Id(id))?;
+    if c.transaction().is_some() {
+        return Some(Words::new("openTransaction", "A transaction is open on this connection. Commit or roll it back before replacing."));
+    }
+    let tabs = s.state.tabs.iter().filter(|t| t.connection() == Some(id) && matches!(t, crate::state::Tab::Table(t) if t.has_staged_edits())).count();
+    if tabs > 0 {
+        let which = if tabs == 1 { "A table tab has".to_owned() } else { format!("{tabs} table tabs have") };
+        return Some(Words::new("stagedEdits", format!("{which} changes not applied. Apply or discard them before replacing.")));
+    }
+    None
+}
+
 fn inspect_file(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
-    connection_param(s, params)?;
-    needed_path(s, params, "path")?;
-    Err(comes_later())
+    inspect::inspect_file(s, params)
 }
 
 /// Searches for the connection's export tool in a job (a search may take minutes: 32 candidates,
@@ -731,7 +795,10 @@ fn find_tools(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
             let state = looked.map_err(|e| internal(e.to_string()))?.state;
             let result = serde_json::to_value(&state).map_err(|e| internal(e.to_string()))?;
             s.state.tools.retain(|(c, _)| *c != id);
-            if s.state.connection(Which::Id(id)).is_some() {
+            // A tool that did not answer in time may on a less busy moment: not kept, so the
+            // next export or LOOK AGAIN asks it again.
+            let unanswered = state.found.iter().any(|f| f.why.as_ref().is_some_and(|w| w.code == "notAnswered"));
+            if s.state.connection(Which::Id(id)).is_some() && !unanswered {
                 s.state.tools.push((id, state));
             }
             Ok(result)
@@ -741,24 +808,67 @@ fn find_tools(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
     Ok(Outcome::Started(job))
 }
 
+/// `{connection?, family, path}`: CHOOSE TOOL…. `path` is a folder holding the family's tool
+/// (Postgres: `pg_dump` and `pg_restore`), or `null` to forget the pick. The folder alone is
+/// searched (a job: running a tool for its version takes up to 5 s), against what the
+/// connection's export needs; a tool there that fits is kept as the pick for the family and the
+/// answer is that folder's tool state. One that cannot be used is refused (`toolRefused`,
+/// `why.code` `pickUnfit`) in words the dialog shows, and nothing is kept. Either way the
+/// connections' cached tool states go, so the next export searches again.
 fn set_tool(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
     let family = p::str(params, "family")?;
-    ToolFamily::parse(family).ok_or_else(|| bad("`family` must be one of postgres, mysql, mariadb"))?;
+    let family = ToolFamily::parse(family).ok_or_else(|| bad("`family` must be one of postgres, mysql, mariadb"))?;
     if params.get("path").is_none() {
         return Err(bad("`path` is required (an absolute path, or null to forget the pick)"));
     }
-    if let Some(path) = p::opt_path(params, "path")?
+    let folder = p::opt_path(params, "path")?;
+    if let Some(path) = &folder
         && let Some(allowed) = s.allowed_dirs.as_deref()
     {
         // An isolated run: the run's folders or `DBEE_TOOLS_PATH`'s.
         let folders: Vec<_> = allowed.iter().chain(&s.tool_dirs).cloned().collect();
-        crate::allowed_file(&folders, &path).map_err(|e| EngineError::Db {
-            code: "config",
-            message: e.to_string(),
-            data: json!({ "path": path }),
-        })?;
+        crate::allowed_file(&folders, path).map_err(|e| EngineError::Db { code: "config", message: e.to_string(), data: json!({ "path": path }) })?;
     }
-    Err(comes_later())
+    #[cfg(feature = "fakes")]
+    if s.fakes.is_some() {
+        return Err(comes_later());
+    }
+    let id = needed_connection(s, params)?;
+    let mut ask = tools::export_ask(s, id, false).ok_or_else(|| bad("this connection needs no tool"))?;
+    if ask.family != family {
+        return Err(bad(format!("the connection's tools are {}'s, not {}'s", ask.family.as_str(), family.as_str())));
+    }
+    let config_dir = s.config_dir.clone();
+    let pick = folder.as_ref().map(|f| f.join(tools::pick_name(family)));
+    if let Some(pick) = &pick {
+        ask.env = tools::only_the_pick(&ask.env, family, pick);
+    } else {
+        // Forgotten: the search order without a pick.
+        ask.env.picks.clear();
+    }
+    let job = s.spawn_job("database.setTool", async move {
+        let looked = tokio::task::spawn_blocking(move || {
+            let looked = tools::look(&dbee_dump::tools::search(&ask.env, ask.family), &ask);
+            (looked, ask)
+        })
+        .await;
+        let apply: crate::Apply = Box::new(move |s: &mut Session| {
+            let internal = |msg: String| EngineError::Internal { id: "database.setTool".into(), msg };
+            let (looked, ask) = looked.map_err(|e| internal(e.to_string()))?;
+            if let (Some(pick), Some(folder)) = (&pick, &folder) {
+                if let Some(why) = tools::pick_unfit(&looked.state, folder, &ask) {
+                    return Err(DatabaseError::ToolRefused(why.clone()).into_error(why.why.message));
+                }
+                dbee_config::settings::save_tool_pick(config_dir.as_deref(), family, Some(pick)).map_err(|e| internal(e.to_string()))?;
+            } else {
+                dbee_config::settings::save_tool_pick(config_dir.as_deref(), family, None).map_err(|e| internal(e.to_string()))?;
+            }
+            s.state.tools.clear();
+            serde_json::to_value(&looked.state).map_err(|e| internal(e.to_string()))
+        });
+        apply
+    });
+    Ok(Outcome::Started(job))
 }
 
 fn undo_interrupted(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
@@ -767,16 +877,61 @@ fn undo_interrupted(s: &mut Session, params: &Json) -> Result<Outcome, EngineErr
     Err(comes_later())
 }
 
-/// `{database, force?}`: the open connection's config with only `database` changed, opened
-/// unsaved with its in-memory credentials, after `connection.close`'s questions unless `force`.
-/// It does not run yet.
+/// `{connection?, database, force?, accept?, confirm?}`: the named open connection's (else the active
+/// one's) config with only `database` changed (on SQLite: `file`, `database` being the other
+/// file's absolute path), opened
+/// unsaved under a new id with the credentials the closing connection holds in memory, then the
+/// secret store's for the saved connection (whose rule does not compare the database). Asks
+/// `connection.close`'s one question first (`needsConfirm` `closeLoses`), unless `force`,
+/// `accept` names every loss pending, or `confirm` is the question's token and the losses pending
+/// are still the ones it listed.
 fn open_database(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
-    needed_connection(s, params)?;
-    if p::str(params, "database")?.is_empty() {
+    let id = needed_connection(s, params)?;
+    let database = p::str(params, "database")?;
+    if database.is_empty() {
         return Err(bad("`database` must name a database"));
     }
-    p::bool_or(params, "force", false)?;
-    Err(comes_later())
+    let force = p::bool_or(params, "force", false)?;
+    let accept = super::connection::accepted(params)?;
+    let confirm = p::opt_str(params, "confirm")?;
+    // A SQLite connection is one file: OPEN names another file, as an import into a new file made
+    // it, by its absolute path.
+    let file = if s.state.connection(Which::Id(id)).is_some_and(|c| c.config.kind == DbKind::Sqlite) {
+        let path = transfer_path(s, params, "database")?.ok_or_else(|| bad("`database` must name a database file"))?;
+        if !path.is_file() {
+            return Err(bad(format!("`database` names no database file: {}", path.display())));
+        }
+        Some(path)
+    } else {
+        None
+    };
+    if !force {
+        // Closing the connection rolls back a transaction on it: accepting it is enough, and the
+        // question says so.
+        super::connection::close_questions(s, id, &format!("Open {database}?"), &accept, confirm, false).map_err(|e| rolls_back(e, database))?;
+    }
+    let c = s.state.connection(Which::Id(id)).ok_or_else(|| bad("no open connection"))?;
+    let config = match file {
+        Some(file) => dbee_config::ConnectionConfig { file: Some(file), ..c.config.clone() },
+        None => dbee_config::ConnectionConfig { database: database.to_owned(), ..c.config.clone() },
+    };
+    let credentials = c.credentials.clone();
+    super::connection::reopen_unsaved(s, id, config, credentials)
+}
+
+/// `connection.close`'s question for an OPEN: after the sentence on an open transaction, that
+/// opening `database` rolls it back (OPEN offers no commit).
+fn rolls_back(e: EngineError, database: &str) -> EngineError {
+    let EngineError::Needs { need: crate::Need::CloseLoses { connection, losses }, message } = e else { return e };
+    let why = losses.iter().find_map(|l| match l {
+        super::connection::Loss::OpenTransaction { why, .. } => Some(why.clone()),
+        _ => None,
+    });
+    let message = match why {
+        Some(why) => message.replacen(&why, &format!("{why} Opening {database} rolls it back."), 1),
+        None => message,
+    };
+    EngineError::Needs { need: crate::Need::CloseLoses { connection, losses }, message }
 }
 
 #[cfg(test)]
@@ -876,6 +1031,61 @@ mod tests {
             assert!(!s.busy());
         }
         assert!(!mark.exists());
+    }
+
+    // ---- database.setTool ------------------------------------------------------------------------
+
+    /// A Postgres set of `version` in `dir`.
+    fn set_in(dir: &std::path::Path, version: &str) {
+        std::fs::create_dir_all(dir).unwrap();
+        for tool in ["pg_dump", "pg_restore"] {
+            let part = dir.join(format!("{tool}.part"));
+            std::fs::write(&part, format!("#!/bin/sh\necho '{tool} (PostgreSQL) {version}'\n")).unwrap();
+            std::fs::set_permissions(&part, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::rename(&part, dir.join(tool)).unwrap();
+        }
+    }
+
+    fn set_tool(s: &mut Session, path: serde_json::Value) -> Result<serde_json::Value, crate::EngineError> {
+        s.run_blocking("database.setTool", json!({ "family": "postgres", "path": path }), T)
+    }
+
+    /// A folder whose tool is too old for the server is refused in words, and nothing is kept; one
+    /// that fits becomes the pick, wins the search over the other tools, and drops the cached
+    /// states; `null` forgets it.
+    #[test]
+    fn set_tool_checks_version_keeps_the_pick_and_null_clears() {
+        dbee_testkit::require_testdb!();
+        let (dir, _) = stub_set_of("18.1", "");
+        let mut s = isolated_on_pg14(&dir).unwrap();
+        let config = dir.join("config");
+        std::fs::create_dir_all(&config).unwrap();
+        s.config_dir = Some(config.clone());
+        let (old, new) = (dir.join("old"), dir.join("new"));
+        set_in(&old, "13.9");
+        set_in(&new, "14.25");
+        // The search without a pick takes the 18.1 set; it is cached.
+        assert_eq!(find_tools(&mut s)["chosen"]["path"], json!(dir.join("pg_dump")));
+        assert_ne!(s.inspect()["tools"], json!([]));
+
+        let e = set_tool(&mut s, json!(old)).unwrap_err();
+        assert_eq!((e.code(), e.data()["why"]["code"].clone()), ("toolRefused", json!("pickUnfit")), "{e}");
+        assert_eq!(e.to_string(), format!("{} is 13.9, older than 14.", old.join("pg_dump").display()));
+        assert_eq!(dbee_config::settings::load_tool_pick(Some(&config), ToolFamily::Postgres), None, "nothing kept");
+        std::fs::create_dir_all(dir.join("empty")).unwrap();
+        let e = set_tool(&mut s, json!(dir.join("empty"))).unwrap_err();
+        assert!(e.to_string().ends_with("has no pg_dump that dbee can run."), "{e}");
+
+        let state = set_tool(&mut s, json!(new)).unwrap_or_else(|e| panic!("{e} {}", e.data()));
+        assert_eq!((&state["chosen"]["path"], &state["chosen"]["picked"]), (&json!(new.join("pg_dump")), &json!(true)), "{state}");
+        assert_eq!(dbee_config::settings::load_tool_pick(Some(&config), ToolFamily::Postgres), Some(new.join("pg_dump")));
+        assert_eq!(s.inspect()["tools"], json!([]), "the cached state is dropped");
+        // The pick wins over the newer set the search order has.
+        assert_eq!(find_tools(&mut s)["chosen"]["path"], json!(new.join("pg_dump")));
+
+        set_tool(&mut s, Json::Null).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(dbee_config::settings::load_tool_pick(Some(&config), ToolFamily::Postgres), None);
+        assert_eq!(find_tools(&mut s)["chosen"]["path"], json!(dir.join("pg_dump")));
     }
 
     // ---- database.findTools ---------------------------------------------------------------------
@@ -1046,6 +1256,18 @@ mod tests {
         assert_eq!(s.inspect()["tools"], json!([]));
     }
 
+    /// A tool that does not answer `--version` within the probe's limit is listed `notAnswered`,
+    /// and the state is not kept: the next export or LOOK AGAIN asks it again.
+    #[test]
+    fn a_probe_past_its_limit_is_not_cached() {
+        dbee_testkit::require_testdb!();
+        let (slow, _) = stub_set_of("14.25", "sleep 8");
+        let mut s = isolated_on_pg14(&slow).unwrap();
+        let state = find_tools(&mut s);
+        assert_eq!((&state["chosen"], &state["found"][0]["why"]["code"]), (&json!(null), &json!("notAnswered")), "{state}");
+        assert_eq!(s.inspect()["tools"], json!([]));
+    }
+
     /// Without a cached state the export searches in its job, so a missing tool comes late, as
     /// the job's error; once `database.findTools` has cached it, the export answers at once.
     #[test]
@@ -1163,5 +1385,19 @@ mod tests {
         assert!(!s.busy(), "refused before any job started");
         assert!(!mark.exists(), "no tool was started, not even for its version");
         assert!(!dir.join("d.sql").exists());
+    }
+
+    /// A replace interrupted earlier on the connection is named before any other reason.
+    #[test]
+    fn replace_refused_names_an_interrupted_replace() {
+        let mut s = Session::new(SessionOptions::default()).unwrap();
+        let id = crate::ConnectionId(7);
+        assert_eq!(super::replace_refused(&s, id), None);
+        s.state.leftovers.push(super::Leftover { connection: id, journal: "j1".into(), target: "shop".into() });
+        let w = super::replace_refused(&s, id).unwrap();
+        assert_eq!(w.code, "interruptedReplace");
+        assert!(w.message.contains("shop") && w.message.contains("Undo it"), "{}", w.message);
+        // Another connection's leftover is not this one's.
+        assert_eq!(super::replace_refused(&s, crate::ConnectionId(8)), None);
     }
 }

@@ -14,6 +14,7 @@ pub mod connect;
 pub mod driver;
 mod error;
 mod guard;
+mod import;
 pub mod query;
 pub mod stream;
 pub mod structure;

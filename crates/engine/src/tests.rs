@@ -983,7 +983,8 @@ fn m4_commands_answer_comes_later() {
     let import = s.state.open_import(c, crate::cmd::import::ImportInto::Table(TableRef { schema: "shop".into(), name: "orders".into() }));
     s.state.active = Some(query);
     // `table.export`, `schema.exportTables`, `query.export` (`crates/engine/tests/export.rs`,
-    // `query_export.rs`) and `database.findTools` (`cmd::database`'s tests) run.
+    // `query_export.rs`), `database.findTools` and `database.setTool` (`cmd::database`'s tests)
+    // and `database.inspectFile` (`crates/engine/tests/database_import.rs`) run.
     let runs = [
         (
             "table.import",
@@ -992,8 +993,6 @@ fn m4_commands_answer_comes_later() {
         ("schema.importNewTable", json!({ "schema": "shop", "path": "/tmp/in.json", "newColumns": [{ "from": "a", "name": "a", "type": "text" }] })),
         ("import.preview", json!({ "tab": import.0, "path": "/tmp/in.csv", "encoding": "windows-1257", "rows": 100 })),
         ("database.import", json!({ "path": "/tmp/shop.dump", "into": "replace" })),
-        ("database.inspectFile", json!({ "path": "/tmp/shop.dump" })),
-        ("database.setTool", json!({ "family": "postgres", "path": null })),
         ("database.undoInterrupted", json!({ "journal": "1" })),
     ];
     for (id, params) in runs {
@@ -1234,15 +1233,15 @@ fn open_database_is_registered_and_needs_a_connection() {
     let spec = cmd::find("connection.openDatabase").unwrap();
     assert!(!spec.journal && !spec.undoable, "neither journaled nor undoable");
     assert_eq!((info.enabled, info.disabled_reason.as_deref()), (false, Some(cmd::NOT_CONNECTED)));
-    // Connected, read-only or not, it is on; its run is not there yet, after its params are read.
+    // Connected, read-only or not, it is on: its params are read, then the open starts.
     for read_only in [false, true] {
         let mut s = m4_session(read_only);
         assert_eq!(s.enabled("connection.openDatabase"), Ok(()));
-        let e = s.execute("connection.openDatabase", json!({ "database": "shop_new", "force": true })).unwrap_err();
-        assert_eq!(e, EngineError::Disabled { id: "connection.openDatabase".into(), why: cmd::COMES_LATER.into() });
         for params in [json!({}), json!({ "database": "" }), json!({ "database": 7 }), json!({ "database": "x", "force": "yes" })] {
             assert!(matches!(s.execute("connection.openDatabase", params.clone()), Err(EngineError::BadParams { .. })), "{params}");
         }
+        let o = s.execute("connection.openDatabase", json!({ "database": "shop_new", "force": true }));
+        assert!(!matches!(&o, Err(EngineError::Disabled { why, .. }) if why == cmd::COMES_LATER), "{o:?}");
     }
 }
 
@@ -1439,6 +1438,7 @@ fn database_error_data_shapes() {
         what_to_do: None,
         tool: None,
         older_target: Some(versions),
+        suggested_name: Some("shop_2026_12_04".into()),
     };
     assert_eq!(
         serde_json::to_value(&facts).unwrap(),
@@ -1451,6 +1451,7 @@ fn database_error_data_shapes() {
             "objects": { "tables": 48, "views": 3, "routines": 0, "triggers": 0, "events": 0 },
             "fits": true, "why": null, "whatToDo": null, "tool": null,
             "olderTarget": { "file": "PostgreSQL 18", "server": "PostgreSQL 14" },
+            "suggestedName": "shop_2026_12_04",
         })
     );
     let plain = FileFacts { kind: DumpKind::Sql, ..Default::default() };
@@ -1482,7 +1483,8 @@ fn database_error_data_shapes() {
             other => panic!("{id}: {other:?}"),
         }
     };
-    assert_eq!(dialog(&mut s, "database.export")["needsTool17"], json!(false));
+    // Not known before a search chose a tool, unless the server is 17 or newer.
+    assert_eq!(dialog(&mut s, "database.export")["needsTool17"], Json::Null);
     query_with_result(&mut s);
     assert_eq!(dialog(&mut s, "query.export")["differs"], json!([]));
 }
@@ -1498,8 +1500,10 @@ fn tool_paths_in_an_isolated_run_lie_in_its_folders() {
     }
     let mut s = m4_session(false);
     let set = |s: &mut Session, path: &std::path::Path| s.execute("database.setTool", json!({ "family": "postgres", "path": path }));
-    // Not isolated: any absolute path is taken (its run comes later).
-    assert_eq!(set(&mut s, &elsewhere.join("pg_dump")).unwrap_err().code(), "disabled");
+    // Taken: past the folder check (its search runs as a job).
+    let taken = |r: Result<Outcome, EngineError>| !matches!(r, Err(EngineError::Db { code: "config", .. }) | Err(EngineError::BadParams { .. }));
+    // Not isolated: any absolute path is taken.
+    assert!(taken(set(&mut s, &elsewhere.join("pg_dump"))));
     s.allowed_dirs = Some(vec![home.clone()]);
     let e = set(&mut s, &elsewhere.join("pg_dump")).unwrap_err();
     assert_eq!((e.code(), e.data()["path"].clone()), ("config", json!(elsewhere.join("pg_dump"))), "{e:?}");
@@ -1507,10 +1511,10 @@ fn tool_paths_in_an_isolated_run_lie_in_its_folders() {
     s.set_tool_dirs(vec![tools.clone()]);
     for inside in [home.join("bin/pg_dump"), tools.join("pg_dump")] {
         std::fs::create_dir_all(inside.parent().unwrap()).unwrap();
-        assert_eq!(set(&mut s, &inside).unwrap_err().code(), "disabled", "{inside:?}");
+        assert!(taken(set(&mut s, &inside)), "{inside:?}");
     }
     // Forgetting the pick names no path.
-    assert_eq!(s.execute("database.setTool", json!({ "family": "postgres", "path": null })).unwrap_err().code(), "disabled");
+    assert!(taken(s.execute("database.setTool", json!({ "family": "postgres", "path": null }))));
     std::fs::remove_dir_all(&base).unwrap();
 }
 
@@ -1623,7 +1627,11 @@ fn words_warnings_and_step_shapes() {
             "viewBrokenBefore",
             "settingNotCopied",
             "sessionSettingsUnknown",
-            "columnRenamed"
+            "columnRenamed",
+            "eventsLeftOut",
+            "routinesLeftOut",
+            "triggersLeftOut",
+            "maskingPoliciesLeftOut",
         ]
         .map(|c| json!(c))
     );

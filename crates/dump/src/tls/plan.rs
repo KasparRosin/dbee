@@ -11,7 +11,7 @@
 //! | | verify-ca | `sslmode=verify-ca sslrootcert=<ca>`; refused without a CA file, as dbee's driver refuses it |
 //! | | verify-full | `sslmode=verify-full sslrootcert=<ca>`, without a CA `sslrootcert=system` on libpq 16 or newer, refused on older |
 //! | MySQL, MariaDB | disable, or prefer when browse got none | the bridge relays plain bytes; MySQL `--ssl-mode=DISABLED` (`--get-server-public-key` where dbee's driver would use the server's RSA key), MariaDB `--skip-ssl` |
-//! | | prefer, browse got TLS | the bridge, upstream `require` |
+//! | | prefer, browse got TLS | the bridge, upstream `require` without the saved CA: `prefer` checks no certificate |
 //! | | require, verify-ca, verify-full | the bridge, upstream the saved mode and CA; verify-ca refused without a CA file |
 //!
 //! Through the bridge the tool is always told to verify it, against the bridge's one-run CA: MySQL
@@ -178,8 +178,11 @@ pub fn tls_plan(input: &TlsInput) -> Result<ToolTls, TlsRefusal> {
     };
     if input.family != ToolFamily::Postgres {
         let tool_tls = matches!(mode, Require | VerifyCa | VerifyFull);
+        // `prefer` checks no certificate, as dbee's own connection does not: a CA file left in
+        // the settings is not used.
+        let ca = if input.mode == Prefer { None } else { input.ca.clone() };
         return Ok(ToolTls::Bridge(if tool_tls {
-            BridgeTls { upstream: Some((mode, input.ca.clone())), tool: ToolSide::Verify }
+            BridgeTls { upstream: Some((mode, ca)), tool: ToolSide::Verify }
         } else {
             // dbee's driver lets the server's RSA key protect the password only when no
             // encryption was chosen, through the tunnel, or with the option on.
@@ -278,7 +281,10 @@ mod tests {
                             // the tunnel, or the option (crates/mysql/src/connect.rs `server_key`).
                             let key = |mode| ToolSide::Plain { public_key: via == Via::Ssh || mode == Disable || allow };
                             assert_eq!(my(Disable), bridge(None, key(Disable)));
-                            assert_eq!(my(Prefer), if browse { bridge(Some(Require), ToolSide::Verify) } else { bridge(None, key(Prefer)) });
+                            // `prefer` checks no certificate, as dbee's own connection does not
+                            // (`(Prefer, _)` is `NoVerify` in the driver): a saved CA file is not used.
+                            let prefer_tls = Ok(ToolTls::Bridge(BridgeTls { upstream: Some((Require, None)), tool: ToolSide::Verify }));
+                            assert_eq!(my(Prefer), if browse { prefer_tls } else { bridge(None, key(Prefer)) });
                             assert_eq!(my(Require), bridge(Some(Require), ToolSide::Verify));
                             assert_eq!(
                                 my(VerifyCa),

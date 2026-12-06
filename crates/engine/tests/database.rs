@@ -285,6 +285,107 @@ fn database_export_pg14_uses_pg_dump_14() {
     assert_eq!(archive_tables(&set.path_of("pg_restore"), &path, "TABLE DATA"), shop_tables(server, "r"));
 }
 
+/// What `pg_restore -l` lists of the archive at `file`: the names of `schema`'s entries of type
+/// `what` (`TABLE DATA`, `SEQUENCE SET`), sorted.
+fn archive_entries(pg_restore: &Path, file: &Path, what: &str, schema: &str) -> Vec<String> {
+    let marker = format!(" {what} {schema} ");
+    let out = std::process::Command::new(pg_restore).arg("-l").arg(file).output().unwrap();
+    assert!(out.status.success(), "pg_restore -l: {}", String::from_utf8_lossy(&out.stderr));
+    let mut names: Vec<String> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| l.split_once(marker.as_str()).map(|(_, rest)| rest.split(' ').next().unwrap_or_default().to_owned()))
+        .collect();
+    names.sort();
+    names
+}
+
+/// The rows of each `COPY <table> …` block of the plain SQL `text`, by table.
+fn copied_rows(text: &str) -> std::collections::BTreeMap<String, usize> {
+    let mut rows = std::collections::BTreeMap::new();
+    let mut current: Option<String> = None;
+    for line in text.lines() {
+        match &current {
+            Some(_) if line == "\\." => current = None,
+            Some(table) => *rows.entry(table.clone()).or_insert(0) += 1,
+            None => {
+                if let Some(rest) = line.strip_prefix("COPY ") {
+                    let table = rest.split(' ').next().unwrap().to_owned();
+                    rows.insert(table.clone(), 0);
+                    current = Some(table);
+                }
+            }
+        }
+    }
+    rows
+}
+
+/// A picked partitioned table comes with every partition's rows, and a picked inheritance parent
+/// with its children's, on a tool older than 16 (each listed from the catalog) and a newer one
+/// (`--table-and-children`); a picked table's owned sequence comes with it.
+#[test]
+fn a_picked_partitioned_table_brings_its_partitions_rows() {
+    require_testdb!();
+    let _one = serial();
+    for server in [common::pg14(), pgnew()] {
+        let set = require_tool!(set_of(server.major()), format!("pg_dump {}", server.major()));
+        let restore = set.path_of("pg_restore");
+        let (parent, child) = (dbee_testkit::unique("m4b_inh"), dbee_testkit::unique("m4b_inh_child"));
+        let _ = dbee_testkit::psql(
+            server,
+            "DO $$DECLARE r record; BEGIN FOR r IN SELECT relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'public' AND relname LIKE 'm4b\\_inh%' AND relkind = 'r' LOOP EXECUTE format('DROP TABLE IF EXISTS public.%I CASCADE', r.relname); END LOOP; END$$",
+        );
+        let _drop = dbee_testkit::DropAtEnd::new(server, [format!("TABLE IF EXISTS public.{parent} CASCADE")]);
+        dbee_testkit::psql(
+            server,
+            &format!(
+                "CREATE TABLE public.{parent} (id int); CREATE TABLE public.{child} () INHERITS (public.{parent}); \
+                 INSERT INTO public.{parent} VALUES (1); INSERT INTO public.{child} VALUES (2), (3)"
+            ),
+        )
+        .unwrap();
+        let mut s = direct(server, |_| {});
+        let dir = out_dir(&s, &format!("parts-{}", server.major()));
+        let picked =
+            json!([{ "schema": "shop", "table": "events" }, { "schema": "shop", "table": "customers" }, { "schema": "public", "table": parent }]);
+        let archive = dir.join("picked.dump");
+        let done = s.run_blocking("database.export", json!({ "path": archive, "tables": picked }), T).unwrap_or_else(|e| panic!("{e} {}", e.data()));
+        let partitions = ["events_2025".to_owned(), "events_2026".to_owned()];
+        let what = format!("pg{} with tool {}: {done}", server.major(), done["tool"]["version"]);
+        assert_eq!(
+            archive_entries(&restore, &archive, "TABLE DATA", "shop"),
+            ["customers".to_owned(), partitions[0].clone(), partitions[1].clone()],
+            "{what}"
+        );
+        let mut inherited = vec![parent.clone(), child.clone()];
+        inherited.sort();
+        assert_eq!(archive_entries(&restore, &archive, "TABLE DATA", "public"), inherited, "{what}");
+        assert_eq!(archive_entries(&restore, &archive, "SEQUENCE SET", "shop"), ["customers_id_seq"], "{what}");
+        let plain = dir.join("picked.sql");
+        s.run_blocking("database.export", json!({ "path": plain, "tables": picked, "format": "sql" }), T)
+            .unwrap_or_else(|e| panic!("{e} {}", e.data()));
+        let rows = copied_rows(&std::fs::read_to_string(&plain).unwrap());
+        let count = |from: &str| dbee_testkit::psql(server, &format!("SELECT count(*) FROM {from}")).unwrap().trim().parse::<usize>().unwrap();
+        for p in &partitions {
+            assert_eq!(rows.get(&format!("shop.{p}")), Some(&count(&format!("ONLY shop.{p}"))), "{what}: {rows:?}");
+        }
+        assert_eq!(rows.get(&format!("public.{child}")), Some(&2), "{what}: {rows:?}");
+        assert_eq!(rows.values().sum::<usize>(), count("shop.events") + count("ONLY shop.customers") + 3, "{what}: {rows:?}");
+    }
+}
+
+/// On Postgres, tables are picked in the connection's database only: another database's are
+/// refused before anything runs.
+#[test]
+fn picked_tables_of_another_postgres_database_are_refused() {
+    require_testdb!();
+    let mut s = direct(pgnew(), |_| {});
+    let path = out_dir(&s, "other").join("x.dump");
+    let e = s
+        .execute("database.export", json!({ "path": path, "database": "postgres", "tables": [{ "schema": "shop", "table": "events" }] }))
+        .unwrap_err();
+    assert_eq!(e.code(), "badParams", "{e}");
+}
+
 /// The export dialog says a ≥ 17 tool will be needed to read the file of a 17+ server, and not
 /// for pg14's.
 #[test]
@@ -300,8 +401,40 @@ fn needs_tool17_set_for_pgnew() {
     };
     let mut s = direct(pgnew(), |_| {});
     assert_eq!(dialog(&mut s)["needsTool17"], true);
+    // pg14 before a search: not known, as a tool of 17 or newer may be chosen.
     let mut s = direct(common::pg14(), |_| {});
+    assert_eq!(dialog(&mut s)["needsTool17"], Json::Null);
+}
+
+/// On pg14 with `pg_dump` 18 chosen (the user's pick), the tool state says per format what the
+/// file will need to be restored, and the dialog says a ≥ 17 tool will be needed; with the
+/// server's own 14, nothing is needed.
+#[test]
+fn restore_needs_follows_the_chosen_tool_on_pg14() {
+    require_testdb!();
+    let env = ToolEnv::of_this_machine(Vec::new(), Vec::new());
+    let set18 = require_tool!(found_major(&search(&env, ToolFamily::Postgres), ToolFamily::Postgres, 18), "pg_dump 18");
+    let set14 = require_tool!(found_major(&search(&env, ToolFamily::Postgres), ToolFamily::Postgres, 14), "pg_dump 14");
+    let dialog = |s: &mut TestSession| {
+        s.run_blocking("database.export", json!({ "dialog": true }), T).unwrap();
+        match s.take_ui_requests().pop() {
+            Some(dbee_engine::UiRequest::Dialog { name: "exportDatabase", data }) => data,
+            other => panic!("{other:?}"),
+        }
+    };
+    let mut s = direct(common::pg14(), |_| {});
+    let needs = |state: &Json| -> Vec<Json> { state["formats"].as_array().unwrap().iter().map(|f| f["restoreNeeds"].clone()).collect() };
+    let state = s.run_blocking("database.findTools", json!({}), T).unwrap();
+    assert_eq!(state["chosen"]["path"], json!(set14.path_of("pg_dump")), "{state}");
+    assert_eq!(needs(&state), [Json::Null, Json::Null], "{state}");
     assert_eq!(dialog(&mut s)["needsTool17"], false);
+
+    let picked = s.run_blocking("database.setTool", json!({ "family": "postgres", "path": set18.folder }), T).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(picked["chosen"]["path"], json!(set18.path_of("pg_dump")), "{picked}");
+    let state = s.run_blocking("database.findTools", json!({}), T).unwrap();
+    assert_eq!(state["chosen"]["path"], json!(set18.path_of("pg_dump")), "{state}");
+    assert_eq!(needs(&state), [json!({ "tool": "pg_restore", "atLeast": "17" }), json!({ "tool": "psql", "atLeast": "17" })], "{state}");
+    assert_eq!(dialog(&mut s)["needsTool17"], true);
 }
 
 /// While `pg_dump` runs, the password is on neither its command line nor in its environment, and
@@ -665,8 +798,8 @@ fn tool_state_says_which_formats_the_tool_fits() {
     assert_eq!(
         state["formats"],
         json!([
-            { "format": "archive", "fits": true, "needs": { "tool": "pg_dump", "atLeast": "14" } },
-            { "format": "sql", "fits": false, "needs": { "tool": "pg_dump", "atLeast": "14.19" } },
+            { "format": "archive", "fits": true, "needs": { "tool": "pg_dump", "atLeast": "14" }, "restoreNeeds": null },
+            { "format": "sql", "fits": false, "needs": { "tool": "pg_dump", "atLeast": "14.19" }, "restoreNeeds": null },
         ]),
         "{state}"
     );
@@ -688,9 +821,48 @@ fn each_format_fits_by_its_own_choice() {
     assert_eq!(
         state["formats"],
         json!([
-            { "format": "archive", "fits": true, "needs": { "tool": "pg_dump", "atLeast": "14" } },
-            { "format": "sql", "fits": true, "needs": { "tool": "pg_dump", "atLeast": "14.19" } },
+            { "format": "archive", "fits": true, "needs": { "tool": "pg_dump", "atLeast": "14" }, "restoreNeeds": null },
+            { "format": "sql", "fits": true, "needs": { "tool": "pg_dump", "atLeast": "14.19" }, "restoreNeeds": null },
         ]),
         "{state}"
     );
+}
+
+/// The import dialog's data for the session's connection.
+fn import_dialog_of(s: &mut TestSession) -> Json {
+    s.run_blocking("database.import", json!({ "dialog": true }), T).unwrap();
+    match s.take_ui_requests().pop() {
+        Some(dbee_engine::UiRequest::Dialog { name: "importDatabase", data }) => data,
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn import_dialog_says_why_replace_cannot_start() {
+    require_testdb!();
+    let mut s = common::connected();
+    assert_eq!(import_dialog_of(&mut s)["replaceRefused"], Json::Null);
+    common::run(&mut s, "tab.newQuery", json!({ "text": "BEGIN" }));
+    common::run(&mut s, "query.run", json!({}));
+    let data = import_dialog_of(&mut s);
+    assert_eq!(data["replaceRefused"]["code"], "openTransaction", "{data}");
+    assert!(data["replaceRefused"]["message"].as_str().is_some_and(|m| m.contains("Commit or roll it back")), "{data}");
+    common::run(&mut s, "query.setText", json!({ "text": "ROLLBACK" }));
+    common::run(&mut s, "query.run", json!({}));
+    assert_eq!(import_dialog_of(&mut s)["replaceRefused"], Json::Null);
+}
+
+/// A change staged in a table tab and not applied: REPLACE would lose it. Nothing is applied.
+#[test]
+fn import_dialog_names_staged_edits() {
+    require_testdb!();
+    let mut s = common::connected();
+    common::open_table(&mut s, "shop", "customers");
+    assert_eq!(import_dialog_of(&mut s)["replaceRefused"], Json::Null);
+    common::set_cell(&mut s, 0, "note", "staged by a test, never applied");
+    let data = import_dialog_of(&mut s);
+    assert_eq!(data["replaceRefused"]["code"], "stagedEdits", "{data}");
+    assert!(data["replaceRefused"]["message"].as_str().is_some_and(|m| m.starts_with("A table tab has changes not applied")), "{data}");
+    common::run(&mut s, "edit.reset", json!({}));
+    assert_eq!(import_dialog_of(&mut s)["replaceRefused"], Json::Null);
 }

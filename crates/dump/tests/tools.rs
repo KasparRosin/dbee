@@ -153,6 +153,8 @@ fn pg_wrapper_is_skipped() {
     pg_set(&root.join("usr/lib/postgresql/14/bin"), "14.25", Some(&log));
     let mut e = env(&root);
     e.path = vec![usr_bin];
+    // A stub starts slowly on a loaded machine; this test is about which file runs.
+    e.probe_limit = std::time::Duration::from_secs(60);
 
     let found = search(&e, ToolFamily::Postgres).found;
     assert_eq!(found.len(), 1, "{found:?}");
@@ -422,9 +424,9 @@ fn at_most_32_candidates_and_a_5s_limit() {
     let took = start.elapsed();
     assert!(took >= Duration::from_secs(5) && took < Duration::from_secs(15), "{took:?}");
     assert_eq!(found.len(), 2);
-    assert_eq!(found[0].reported, None);
+    assert_eq!((found[0].reported.as_ref(), found[0].no_answer), (None, true));
     assert_eq!(found[1].reported.as_ref().map(|r| r.text.as_str()), Some("8.0.46"));
-    assert_eq!(choose(&found, &Need::Export { family: ToolFamily::Mysql, server: v(8, 0) }).misfits[0], Some(Misfit::NoVersion));
+    assert_eq!(choose(&found, &Need::Export { family: ToolFamily::Mysql, server: v(8, 0) }).misfits[0], Some(Misfit::NoAnswer));
 
     // A first line longer than 256 bytes is no version.
     let root = scratch("long");
@@ -518,6 +520,53 @@ fn real_tools_in_the_dev_image_are_found() {
     let i = choose(&ma, &Need::Export { family: ToolFamily::Mariadb, server: v(13, 0) }).chosen.unwrap();
     assert_eq!(ma[i].path_of("mariadb-dump"), Path::new("/usr/bin/mariadb-dump"));
     assert_eq!(ma[i].reported.as_ref().map(|r| r.text.as_str()), Some("13.0.2"));
+}
+
+/// A MySQL-family export needs a tool with the client-command fix: `mysqldump` 8.0.37 in 8.0,
+/// any 8.4 or newer, never 5.7 or 8.1 to 8.3; `mariadb-dump` 10.5.25, 10.6.18, 10.11.8, 11.0.6,
+/// 11.1.5, 11.2.4, 11.4.2, any 11.5 or newer. A misfit says the version needed.
+#[test]
+fn mysql_family_export_needs_the_client_command_fix() {
+    let line = |family: ToolFamily, version: &str| match family {
+        ToolFamily::Mysql => format!("mysqldump  Ver {version} for Linux on x86_64 (MySQL Community Server - GPL)"),
+        _ => format!("mariadb-dump from {version}-MariaDB, client 10.20 for debian-linux-gnu (x86_64)"),
+    };
+    let root = scratch("client-fix");
+    std::fs::create_dir_all(root.join("usr/bin")).unwrap();
+    stub(&root.join("usr/bin"), "mysqldump", "mysqldump  Ver 8.0.36 for Linux on x86_64 (MySQL Community Server - GPL)", None);
+    let base = search(&env(&root), ToolFamily::Mysql).found.into_iter().next().unwrap();
+    let verdict = |family: ToolFamily, tool: &str, server: Version| {
+        let mut one = base.clone();
+        one.reported = parse_version_line(&line(family, tool));
+        assert!(one.reported.is_some(), "{tool}");
+        choose(&[one], &Need::Export { family, server }).misfits[0].clone()
+    };
+    use ToolFamily::*;
+    let older = |v: &str| Some(Misfit::OlderThan(v.into()));
+    for (family, tool, server, misfit) in [
+        (Mysql, "8.0.36", v(8, 0), older("8.0.37")),
+        (Mysql, "8.0.37", v(8, 0), None),
+        (Mysql, "5.7.44", v(5, 7), older("8.0.37")),
+        (Mysql, "8.3.0", v(8, 0), older("8.4")),
+        (Mysql, "8.4.0", v(8, 4), None),
+        (Mysql, "9.1.0", v(8, 0), None),
+        (Mysql, "26.10.0", v(5, 7), None),
+        (Mariadb, "10.11.6", v(10, 11), older("10.11.8")),
+        (Mariadb, "10.11.8", v(10, 11), None),
+        (Mariadb, "10.4.34", v(10, 4), older("10.5.25")),
+        (Mariadb, "10.6.17", v(10, 6), older("10.6.18")),
+        (Mariadb, "11.3.2", v(11, 3), older("11.4.2")),
+        (Mariadb, "11.4.1", v(11, 4), older("11.4.2")),
+        (Mariadb, "11.8.2", v(10, 11), None),
+        (Mariadb, "13.0.2", v(13, 0), None),
+    ] {
+        assert_eq!(verdict(family, tool, server), misfit, "{family:?} {tool} for {server:?}");
+    }
+    let need = |family, server| Need::Export { family, server };
+    assert_eq!(
+        [need(Mysql, v(8, 0)), need(Mysql, v(5, 7)), need(Mysql, v(8, 4)), need(Mariadb, v(10, 11)), need(Mariadb, v(11, 8))].map(|n| n.at_least()),
+        ["8.0.37", "8.0.37", "8.4", "10.11.8", "11.8"].map(String::from)
+    );
 }
 
 /// A plain-SQL export needs a `pg_dump` whose minor has the `\restrict` fix (a hostile server's
@@ -712,4 +761,88 @@ fn the_run_starts_the_file_the_search_checked() {
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].program(), std::fs::canonicalize(real.join("mysqldump")).unwrap());
     assert_eq!(found[0].path_of("mysqldump"), bin.join("mysqldump"), "listed by the path it was found by");
+}
+
+/// The version probe runs the file the search checked (links resolved), not the link: a link
+/// re-pointed after the check would otherwise run once unchecked.
+#[test]
+fn the_probe_runs_the_checked_file_not_the_link() {
+    let root = scratch("probe-real");
+    let log = root.join("ran.log");
+    let real = root.join("real");
+    pg_set(&real, "18.1", Some(&log));
+    let listed = root.join("listed");
+    std::fs::create_dir_all(&listed).unwrap();
+    for tool in ["pg_dump", "pg_restore"] {
+        std::os::unix::fs::symlink(real.join(tool), listed.join(tool)).unwrap();
+    }
+    let mut e = ToolEnv::listed_only(vec![listed.clone()], Vec::new(), std::slice::from_ref(&root));
+    e.path = Vec::new();
+    let found = search(&e, ToolFamily::Postgres);
+    assert_eq!(found.found.len(), 1, "{:?}", found.found);
+    let ran = log_lines(&log);
+    assert!(!ran.is_empty() && ran.iter().all(|l| l.starts_with(&*real.to_string_lossy())), "ran: {ran:?}");
+}
+
+/// A MySQL-family tool loads client plugins from `<its folder>/../lib/plugin`: a plugin folder,
+/// or a plugin in it, that others can write makes the tool one others could change, and it is
+/// not run.
+#[test]
+fn a_tool_whose_plugin_folder_or_plugin_others_can_write_is_not_run() {
+    for (name, folder_mode, file_mode) in [("trust-plugins", 0o777, 0o644), ("trust-plugin", 0o755, 0o666)] {
+        let root = scratch(name);
+        let log = root.join("ran.log");
+        let bin = root.join("bin");
+        stub(&bin, "mysqldump", MYSQLDUMP, Some(&log));
+        let plugins = root.join("lib").join("plugin");
+        std::fs::create_dir_all(&plugins).unwrap();
+        let plugin = plugins.join("auth.so");
+        std::fs::write(&plugin, b"").unwrap();
+        chmod(&plugin, file_mode);
+        chmod(&plugins, folder_mode);
+        let (found, ran) = search_one(&bin, &log);
+        chmod(&plugins, 0o755);
+        let bad = if file_mode == 0o666 { plugin } else { plugins };
+        assert_not_trusted(&found, ran, &bad);
+    }
+    // A clean plugin folder is no reason.
+    let root = scratch("trust-plugins-clean");
+    let log = root.join("ran.log");
+    let bin = root.join("bin");
+    stub(&bin, "mysqldump", MYSQLDUMP, Some(&log));
+    std::fs::create_dir_all(root.join("lib").join("plugin")).unwrap();
+    let (found, ran) = search_one(&bin, &log);
+    assert!(ran && found.not_trusted.is_none(), "{found:?}");
+}
+
+// ---- a version probe that does not answer in time ----------------------------------------------
+
+#[test]
+fn a_tool_that_does_not_answer_in_time_says_so() {
+    let root = scratch("slow");
+    let dir = root.join("usr/lib/postgresql/18/bin");
+    pg_set(&dir, "18.7", None);
+    // pg_dump answers only after 3 s.
+    let slow = "#!/bin/sh\nsleep 3\necho 'pg_dump (PostgreSQL) 18.7'\n";
+    std::fs::write(dir.join("pg_dump"), slow).unwrap();
+    let mut e = env(&root);
+    e.probe_limit = std::time::Duration::from_millis(300);
+    let found = search(&e, ToolFamily::Postgres).found;
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].no_answer, "{found:?}");
+    assert_eq!(found[0].reported, None);
+    let verdict = choose(&found, &Need::Export { family: ToolFamily::Postgres, server: v(18, 0) });
+    assert_eq!(verdict.chosen, None);
+    assert_eq!(verdict.misfits[0], Some(Misfit::NoAnswer));
+    // With time enough it answers.
+    e.probe_limit = std::time::Duration::from_secs(60);
+    let found = search(&e, ToolFamily::Postgres).found;
+    assert!(!found[0].no_answer, "{found:?}");
+    assert_eq!(found[0].reported.as_ref().map(|r| r.version), Some(Version { major: 18, minor: 7, patch: 0 }));
+    // A tool that answers at once without a version is not one that did not answer.
+    std::fs::write(dir.join("pg_dump"), "#!/bin/sh\necho 'no version here'\n").unwrap();
+    e.probe_limit = std::time::Duration::from_millis(300);
+    let found = search(&e, ToolFamily::Postgres).found;
+    assert!(!found[0].no_answer, "{found:?}");
+    assert_eq!(choose(&found, &Need::Export { family: ToolFamily::Postgres, server: v(18, 0) }).misfits[0], Some(Misfit::NoVersion));
 }
