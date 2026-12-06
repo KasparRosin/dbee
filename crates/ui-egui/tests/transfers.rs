@@ -2219,8 +2219,10 @@ fn above_the_buttons(ui: &mut Ui, id: &str, line: f32) {
     assert!(r.bottom() <= ok.top() - 20.0, "`{id}` above the buttons' gap: {r:?}, {ok:?}");
 }
 
-/// Import Database… at 640 × 420: a refused file says why above the buttons; REPLACE chosen
-/// brings its sentence and what is kept into view, and REPLACE is on only once they show.
+/// Import Database… at 640 × 420: a refused file says why above the buttons. REPLACE chosen
+/// brings its sentence into view; the confirmation is taller than the body's view, so REPLACE
+/// stays off, and the line under the buttons says why, until every part of it has been in view:
+/// Page Down pages through it; Tab reaches the body after its last control, and Home goes back to FILE.
 #[test]
 fn what_import_database_must_say_is_in_view_in_the_small_window() {
     let db = dbee_testkit::require_testdb!();
@@ -2233,8 +2235,33 @@ fn what_import_database_must_say_is_in_view_in_the_small_window() {
     ui.execute("test.fakeTransfer", json!({}));
     import_dialog(&mut ui, "shop.sql");
     ui.click("dialog-into-replace");
-    ui.until("REPLACE on", |ui| enabled(ui, "dialog-ok"));
+    let above = |ui: &mut Ui| {
+        ui.tag("dialog-replace-sentence").is_some() && rect(ui, "dialog-replace-sentence").bottom() <= rect(ui, "dialog-ok").top() - 20.0
+    };
+    ui.until("REPLACE's sentence in view", above);
     above_the_buttons(&mut ui, "dialog-replace-sentence", 32.0);
+    assert!(!enabled(&mut ui, "dialog-ok"), "REPLACE off while parts of what it replaces have not been in view");
+    assert_eq!(
+        ui.tag("dialog-note").map(|n| n["value"].clone()),
+        Some(json!("Scroll through what is replaced first.")),
+        "the line under the buttons says why"
+    );
+    let mut pages = 0;
+    while !enabled(&mut ui, "dialog-ok") && pages < 20 {
+        press(&mut ui, "PageDown");
+        pages += 1;
+    }
+    assert!(pages > 0 && enabled(&mut ui, "dialog-ok"), "REPLACE on once Page Down has brought every part into view ({pages} pages)");
+    assert_eq!(ui.tag("dialog-note"), None, "nothing under the buttons once REPLACE is on");
+    let mut trail = Vec::new();
+    while trail.last().map(String::as_str) != Some("dialog-body") && trail.len() < 40 {
+        trail.push(press(&mut ui, "Tab"));
+    }
+    assert_eq!(trail.last().map(String::as_str), Some("dialog-body"), "Tab reaches the body: {trail:?}");
+    assert_eq!(trail.iter().rev().nth(1).map(String::as_str), Some("dialog-keep-owners"), "the body after its last control: {trail:?}");
+    press(&mut ui, "Home");
+    above_the_buttons(&mut ui, "dialog-file", 16.0);
+    assert!(enabled(&mut ui, "dialog-ok"), "what has been in view for this answer stays counted");
 }
 
 /// The widget that has the keyboard, by its automation id (empty when none has it).

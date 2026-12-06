@@ -24,7 +24,9 @@
 //! `dialog-name`, `dialog-target-file`, `dialog-replace-sentence`, `dialog-replace-kept`,
 //! `dialog-tables-*`, `dialog-tables-unread` (an archive whose table list dbee can't read),
 //! `dialog-keep-owners`, the tool's ids as Export Database… has them,
-//! `dialog-ok` (value `{label, style}`), `dialog-cancel`.
+//! `dialog-ok` (value `{label, style}`), `dialog-cancel`; `dialog-body` while the body scrolls (the
+//! scrolling body, a stop of Tab), and in a short window `dialog-note` (the line under the buttons, while REPLACE
+//! waits for parts not yet in view).
 
 use std::path::{Path, PathBuf};
 
@@ -58,7 +60,7 @@ const CHOOSE_FILE: &str = "Choose a file to import.";
 const NO_NAME: &str = "A name can't be empty.";
 /// Why REPLACE is off until its sentence has shown whole: in a short window it may stand below
 /// the body's fold.
-const READ_FIRST: &str = "Read what REPLACE drops first: it is above.";
+const READ_FIRST: &str = "Scroll through what is replaced first.";
 /// The line under the list when a table is left out.
 const ONLY_TABLES: &str = "Only tables: views, functions and other objects are left out.";
 /// In place of TABLES for an archive whose table list dbee can't read.
@@ -146,6 +148,9 @@ pub(crate) struct ImportForm {
     rows_shown_for: Option<String>,
     /// A whole replace's confirmation: for what it showed, which of its parts (the sentence, then
     /// each line) have been whole in view.
+    /// REPLACE was chosen and its confirmation is taller than the body's view: the body scrolls to
+    /// its sentence until the sentence has been in view.
+    to_sentence: bool,
     parts_seen: Option<(Shown, Vec<bool>)>,
 }
 
@@ -199,6 +204,7 @@ impl ImportForm {
             refusal_new: false,
             again: false,
             rows_shown_for: None,
+            to_sentence: false,
             parts_seen: None,
         }
     }
@@ -850,6 +856,11 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut ImportForm, pickers: &mut pic
         let facts_error = form.facts.as_ref().and_then(file_error);
         let stops = form.unread.clone().map(|u| (Words::from(u), None)).or(facts_error);
         let path_error = form.file.error.clone();
+    // In a short window the confirmation may be taller than the body's view: the line under the
+    // buttons says why REPLACE is off while only what has not been in view yet keeps it off. Its
+    // room is kept in every state of the dialog, so the view does not change as it comes and goes.
+    // It follows the frame before (REPLACE's own state is this frame's).
+    let unseen = replace && form.off().is_none() && says.off.is_none() && !form.replace_read();
         if path_error.is_none() {
             form.file.error = stops.as_ref().map(|(w, _)| w.to_string());
         }
@@ -984,8 +995,10 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut ImportForm, pickers: &mut pic
                     parts.push(r.rect);
                 }
                 let all = parts.iter().fold(said.rect, |a, b| a.union(*b));
-                // REPLACE just chosen: what it drops comes into view, also in a short window.
-                if chosen_now {
+                // REPLACE just chosen: what it drops comes into view, also in a short window; when
+                // it is taller than the view, from its sentence down.
+                let tall = all.height() + 2.0 * FIELD_GAP > ui.clip_rect().height();
+                if chosen_now && !tall {
                     into_view(ui, said.rect.top(), all);
                 }
                 // REPLACE waits until the sentence and each line have been whole in view, each
@@ -1004,6 +1017,14 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut ImportForm, pickers: &mut pic
                     form.read_shown = now;
                 }
             }
+                form.to_sentence |= chosen_now && tall;
+                if form.to_sentence && seen(ui, said.rect) {
+                    form.to_sentence = false;
+                } else if form.to_sentence {
+                    let from = said.rect.top() - FIELD_GAP;
+                    let top = egui::Rect::from_x_y_ranges(all.x_range(), from..=said.rect.bottom());
+                    ui.scroll_to_rect_animation(top, Some(egui::Align::TOP), egui::style::ScrollAnimation::none());
+                }
             None => {}
         }
         if !form.tables.is_empty() {
@@ -1067,6 +1088,9 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut ImportForm, pickers: &mut pic
         let value = if button.tag == "dialog-ok" {
             json!({ "label": button.label, "style": if replace { "danger" } else { "primary" } })
         } else {
+    if short {
+        shown_dialog = shown_dialog.note(unseen.then(|| Words::from(READ_FIRST)));
+    }
             json!(button.label)
         };
         tags.tag_value_as(button.tag, &r, value, button.enabled);
@@ -1074,6 +1098,12 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut ImportForm, pickers: &mut pic
     let live = shown.buttons.first().is_some_and(|(b, _)| b.enabled);
     if choose {
         let ask = form.ask();
+    if let Some(r) = &shown.body {
+        tags.tag("dialog-body", r);
+    }
+    if let Some(r) = &shown.note {
+        tags.tag_value_as("dialog-note", r, READ_FIRST, true);
+    }
         form.file.choose(pickers, ask, ctx);
     }
     if choose_target {
