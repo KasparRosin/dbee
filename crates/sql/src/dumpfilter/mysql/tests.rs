@@ -699,3 +699,83 @@ fn a_sequence_default_of_the_files_own_database_reads_the_new_ones() {
     let v = Filter::new().statement(&st("CREATE TABLE t (a int DEFAULT nextval(`mysql`.`user`))"), &t);
     assert_eq!(v, Verdict::Rewrite { text: b"CREATE TABLE t (a int DEFAULT nextval(`m4_new`.`user`))".to_vec(), why: REPOINTED });
 }
+
+/// A word of a statement a dump may not run is refused where a statement can start inside a body,
+/// whatever leads there: the body's start, `;`, `BEGIN`, `THEN`, `ELSE`, `DO`, `LOOP`, `REPEAT`, a
+/// label, a handler's conditions, a routine's or trigger's header.
+#[test]
+fn a_statement_word_at_any_statement_start_of_a_body_refused() {
+    for head in [
+        "RESET MASTER",
+        "RESET REPLICA",
+        "KILL 1",
+        "KILL QUERY 1",
+        "FLUSH PRIVILEGES",
+        "PURGE BINARY LOGS TO 'x'",
+        "GRANT ALL ON *.* TO evil",
+        "REVOKE ALL ON *.* FROM root",
+        "INSTALL PLUGIN x SONAME 'x.so'",
+        "CLONE LOCAL DATA DIRECTORY = '/tmp/x'",
+        "CHANGE MASTER TO MASTER_HOST = 'x'",
+        "START SLAVE",
+        "START REPLICA",
+        "STOP SLAVE",
+        "SHUTDOWN",
+        "SET PASSWORD = 'x'",
+        "SET password = 'x'",
+        "SET PASSWORD FOR root = 'x'",
+        "SET GLOBAL read_only = 1",
+        "SET @@global.read_only = 1",
+        "SET @a = 1, @@GLOBAL.read_only = 1",
+        "SET PERSIST max_connections = 1",
+        "SET sql_log_bin = 0",
+    ] {
+        for sql in [
+            format!("CREATE PROCEDURE p() BEGIN {head}; END"),
+            format!("CREATE PROCEDURE p() BEGIN SELECT 1; {head}; END"),
+            format!("CREATE PROCEDURE p() {head}"),
+            format!("CREATE PROCEDURE p(IN x INT) COMMENT 'c' MODIFIES SQL DATA SQL SECURITY INVOKER {head}"),
+            format!("CREATE FUNCTION f() RETURNS INT DETERMINISTIC BEGIN {head}; RETURN 1; END"),
+            format!("CREATE PROCEDURE p() BEGIN IF 1 THEN {head}; ELSE {head}; END IF; END"),
+            format!("CREATE PROCEDURE p() BEGIN IF 1 THEN SELECT 1; ELSEIF 2 THEN {head}; END IF; END"),
+            format!("CREATE PROCEDURE p() BEGIN WHILE 1 DO {head}; END WHILE; END"),
+            format!("CREATE PROCEDURE p() BEGIN l: LOOP {head}; END LOOP; END"),
+            format!("CREATE PROCEDURE p() BEGIN REPEAT {head}; UNTIL 1 END REPEAT; END"),
+            format!("CREATE PROCEDURE p() BEGIN l: {head}; END"),
+            format!("CREATE PROCEDURE p() BEGIN CASE 1 WHEN 1 THEN {head}; END CASE; END"),
+            format!("CREATE PROCEDURE p() BEGIN DECLARE CONTINUE HANDLER FOR SQLEXCEPTION {head}; SELECT 1; END"),
+            format!("CREATE PROCEDURE p() BEGIN DECLARE c CONDITION FOR 1062; DECLARE EXIT HANDLER FOR c, SQLSTATE VALUE '42000', NOT FOUND {head}; END"),
+            format!("CREATE PROCEDURE p() BEGIN DECLARE EXIT HANDLER FOR 1062 BEGIN {head}; END; END"),
+            format!("CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW {head}"),
+            format!("CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW FOLLOWS other {head}"),
+            format!("CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW BEGIN {head}; END"),
+            format!("CREATE EVENT e ON SCHEDULE EVERY 1 DAY DO {head}"),
+            format!("CREATE EVENT e ON SCHEDULE EVERY 1 DAY DO BEGIN {head}; END"),
+            format!("/*!50003 CREATE*/ /*!50020 DEFINER=`root`@`localhost`*/ /*!50003 PROCEDURE `p`()\nBEGIN\n  {head};\nEND */"),
+        ] {
+            refused(&sql);
+        }
+    }
+}
+
+/// Names people give columns and variables that are also words of statements a dump may not run
+/// (`password`, `reset`, `master`, `global`, `kill`, `flush`), unquoted inside a body where only a
+/// name or a value can stand: they pass.
+#[test]
+fn unquoted_names_like_reset_and_password_in_bodies_pass() {
+    for sql in [
+        "CREATE PROCEDURE p(IN who INT, IN pw VARCHAR(40)) BEGIN DECLARE reset INT DEFAULT 1; UPDATE users SET password = pw, reset = reset + 1, master = 1, global = 2 WHERE id = who; IF reset > 0 THEN UPDATE users SET kill = 3, flush = 4 WHERE id = who; END IF; END",
+        "CREATE FUNCTION f(who INT) RETURNS VARCHAR(40) READS SQL DATA RETURN (SELECT password FROM users WHERE id = who)",
+        "CREATE PROCEDURE p() BEGIN SELECT password, reset, master, global FROM users WHERE kill = 0 AND flush = 1; END",
+        "CREATE PROCEDURE p() BEGIN INSERT INTO users (password, reset) VALUES ('x', 0); END",
+        "CREATE PROCEDURE p() BEGIN SELECT CASE WHEN 1 THEN password ELSE master END FROM users; END",
+        "CREATE PROCEDURE p() BEGIN SET @x = (SELECT reset FROM users LIMIT 1); END",
+        "CREATE TRIGGER tr BEFORE UPDATE ON users FOR EACH ROW BEGIN SET NEW.reset = NEW.reset + 10; SET NEW.password = UPPER(NEW.password); END",
+        "CREATE TRIGGER tr BEFORE UPDATE ON users FOR EACH ROW SET NEW.reset = OLD.reset",
+        "CREATE EVENT e ON SCHEDULE EVERY 1 DAY DO UPDATE users SET reset = 0, password = NULL",
+        "CREATE PROCEDURE p() BEGIN SELECT @@global.max_connections; END",
+        "CREATE VIEW v AS SELECT password, reset FROM users",
+    ] {
+        passes(sql);
+    }
+}

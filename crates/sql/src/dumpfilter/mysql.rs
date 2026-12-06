@@ -33,13 +33,19 @@
 //! | `/*M!999999\- enable the sandbox mode */` | drop: a client command |
 //! | anything else, a client command (`\!`, `source`, `system`), two statements in one | refuse |
 //!
-//! Anywhere in a statement, bodies included, these are refused: grants, users and roles,
-//! `INSTALL`/`UNINSTALL`, `SHUTDOWN`, `KILL`, `LOAD DATA`/`XML`, `INTO OUTFILE`/`DUMPFILE`,
-//! `FLUSH`, `PURGE`, `RESET`, `CHANGE MASTER`/`REPLICATION`, `CLONE`, `GLOBAL`, `PERSIST`,
-//! `SQL_LOG_BIN`, a password, a server, a tablespace, and `PREPARE`/`EXECUTE`/`DEALLOCATE`
-//! outside a procedure's body. A procedure may build a statement from a string, which nothing
-//! here can read: it runs only when called, after the import, with its definer's or caller's
-//! rights.
+//! Where a statement can start, at the top or anywhere inside a body (after `;`, `BEGIN`, `THEN`,
+//! `ELSE`, `DO`, `LOOP`, `REPEAT`, a label, a handler's conditions, a routine's header), these
+//! are refused: `GRANT`, `REVOKE`, `INSTALL`/`UNINSTALL`, `SHUTDOWN`, `RESTART`, `KILL`, `FLUSH`,
+//! `PURGE`, `RESET`, `CLONE`, `CHANGE`, `START` (but `START TRANSACTION`), `STOP`, `BINLOG`,
+//! `LOAD`, and a `SET` of a `GLOBAL` or `PERSIST` setting or a password. Elsewhere those words are
+//! names (`UPDATE users SET password = …`, a variable `reset`), which people write unquoted in
+//! bodies. Where the reading of a header is not sure, more positions count as a statement's
+//! start, never fewer. Anywhere at all: `INTO OUTFILE`/`DUMPFILE`, `INFILE`, `IDENTIFIED`,
+//! `SONAME`, `SQL_LOG_BIN`, `PERSIST_ONLY`, a tablespace, a data or index directory, a
+//! `CONNECTION`; users, roles, servers, databases and the instance after `CREATE`, `DROP`,
+//! `ALTER` or `RENAME`; `PREPARE`/`EXECUTE`/`DEALLOCATE` outside a procedure's body. A procedure
+//! may build a statement from a string, which nothing here can read: it runs only when called,
+//! after the import, with its definer's or caller's rights.
 
 use crate::Dialect;
 use crate::lexer::{Token, TokenKind, tokenize};
@@ -77,28 +83,13 @@ const QUOTE_MODES: &[&str] = &["ANSI_QUOTES", "NO_BACKSLASH_ESCAPES", "ANSI", "D
 const SERVER_DATABASES: &[&str] = &["mysql", "sys", "performance_schema"];
 
 /// Words refused anywhere in a statement: what reaches past the new database, the session or the
-/// server's data.
+/// server's data, and is never a name a dump's own objects or bodies use.
 const NEVER: &[&str] = &[
-    "GRANT",
-    "REVOKE",
-    "INSTALL",
-    "UNINSTALL",
-    "SHUTDOWN",
-    "KILL",
     "OUTFILE",
     "DUMPFILE",
     "INFILE",
-    "FLUSH",
-    "PURGE",
-    "RESET",
-    "MASTER",
-    "REPLICATION",
-    "CLONE",
-    "GLOBAL",
-    "PERSIST",
     "PERSIST_ONLY",
     "SQL_LOG_BIN",
-    "PASSWORD",
     "IDENTIFIED",
     "SONAME",
     "TABLESPACE",
@@ -109,7 +100,160 @@ const NEVER: &[&str] = &[
 
 /// Words refused anywhere after one of `CREATE`, `DROP`, `ALTER`, `RENAME`: objects of the server,
 /// not of a database.
-const SERVER_OBJECTS: &[&str] = &["DATABASE", "SCHEMA", "USER", "ROLE", "SERVER"];
+const SERVER_OBJECTS: &[&str] = &["DATABASE", "SCHEMA", "USER", "ROLE", "SERVER", "INSTANCE"];
+
+/// Statement words refused where a statement can start: each begins a statement that reaches past
+/// the new database. As a name (a column, a variable) they are harmless, and people use some
+/// (`password`, `reset`, `master`) as names in routine bodies.
+const HEADS: &[&str] = &[
+    "GRANT", "REVOKE", "INSTALL", "UNINSTALL", "SHUTDOWN", "RESTART", "KILL", "FLUSH", "PURGE", "RESET", "CLONE", "CHANGE", "STOP", "BINLOG",
+    "LOAD",
+];
+
+/// Words refused in a `SET` that starts a statement inside a body, except as a part after a `.`
+/// (`NEW.password`): what sets a global or persisted setting, or a password.
+const SET_WORDS: &[&str] = &["GLOBAL", "PERSIST", "PASSWORD"];
+
+/// The words that a statement inside a body may start right after: the end of the one before,
+/// a block's start, a branch's or a loop's.
+const OPENERS: &[&str] = &["BEGIN", "THEN", "ELSE", "DO", "LOOP", "REPEAT"];
+
+/// The routine characteristics that may stand between a procedure's parameters and its body.
+fn characteristic(s: &Toks<'_>, i: usize) -> Option<usize> {
+    if s.is(i, "COMMENT") && s.kind(i + 1) == Some(TokenKind::String) {
+        return Some(i + 2);
+    }
+    for words in [
+        &["LANGUAGE", "SQL"][..],
+        &["NOT", "DETERMINISTIC"],
+        &["DETERMINISTIC"],
+        &["CONTAINS", "SQL"],
+        &["NO", "SQL"],
+        &["READS", "SQL", "DATA"],
+        &["MODIFIES", "SQL", "DATA"],
+        &["SQL", "SECURITY", "DEFINER"],
+        &["SQL", "SECURITY", "INVOKER"],
+    ] {
+        if s.words_are(i, words) {
+            return Some(i + words.len());
+        }
+    }
+    None
+}
+
+/// Every index at which a statement may start: the statement's first token, and in a body each
+/// token a statement inside it can start at. Where the reading is not sure (a function's header,
+/// a handler's conditions), more indices count, not fewer: a name there is then read as a
+/// statement word, which only refuses more.
+fn heads(s: &Toks<'_>, body: Option<&str>) -> Vec<bool> {
+    let n = s.t.len();
+    let mut head = vec![false; n];
+    fn mark(k: usize, head: &mut [bool]) {
+        if let Some(h) = head.get_mut(k) {
+            *h = true;
+        }
+    }
+    mark(0, &mut head);
+    let Some(kind) = body else { return head };
+    let at = create_kind(s).unwrap_or(0);
+    match kind {
+        "PROCEDURE" | "FUNCTION" => {
+            let open = (at..n).find(|&k| s.text(k) == Some("("));
+            let close = open.and_then(|o| s.close_of(o));
+            let Some(close) = close else {
+                // No parameter list where one must be: every token counts.
+                return vec![true; n];
+            };
+            if kind == "PROCEDURE" {
+                let mut i = close + 1;
+                while let Some(next) = characteristic(s, i) {
+                    i = next;
+                }
+                mark(i, &mut head);
+            } else {
+                // A function's return type and characteristics, up to its body's block: a `SET`
+                // there is a character set's (`CHARACTER SET utf8mb4`) when `CHARACTER` is before it.
+                for k in close + 1..n {
+                    if s.depth(k) != s.depth(close) {
+                        continue;
+                    }
+                    if !(s.is(k, "SET") && s.is(k.wrapping_sub(1), "CHARACTER")) {
+                        mark(k, &mut head);
+                    }
+                    if s.is(k, "BEGIN") {
+                        break;
+                    }
+                }
+            }
+        }
+        "TRIGGER" => {
+            let Some(row) = (at..n).find(|&k| s.words_are(k, &["FOR", "EACH", "ROW"])) else { return vec![true; n] };
+            let after = row + 3;
+            mark(after, &mut head);
+            if s.is(after, "FOLLOWS") || s.is(after, "PRECEDES") {
+                mark(after + 2, &mut head);
+            }
+        }
+        _ => {}
+    }
+    for k in 0..n {
+        let opener = s.text(k) == Some(";") || OPENERS.iter().any(|w| s.is(k, w));
+        // A label: `name:` not followed by `=` (`:=` assigns).
+        let label = s.text(k) == Some(":") && k > 0 && s.name(k - 1).is_some() && s.text(k + 1) != Some("=");
+        if opener || label {
+            mark(k + 1, &mut head);
+        }
+        if s.words_are(k, &["HANDLER", "FOR"]) {
+            // `FOR <condition>, …`: SQLSTATE [VALUE] '…', NOT FOUND, or one word or number.
+            let mut i = k + 2;
+            loop {
+                mark(i, &mut head);
+                i = if s.is(i, "SQLSTATE") {
+                    if s.is(i + 1, "VALUE") { i + 3 } else { i + 2 }
+                } else if s.words_are(i, &["NOT", "FOUND"]) {
+                    i + 2
+                } else {
+                    i + 1
+                };
+                if s.text(i) != Some(",") {
+                    mark(i, &mut head);
+                    break;
+                }
+                i += 1;
+            }
+        }
+    }
+    head
+}
+
+/// A statement word of [`HEADS`] where a statement starts, and in a `SET` there a word of
+/// [`SET_WORDS`] (up to the `SET`'s end).
+fn heads_refused(s: &Toks<'_>, body: Option<&str>) -> Option<Verdict> {
+    let head = heads(s, body);
+    for (k, _) in head.iter().enumerate().filter(|(_, h)| **h) {
+        let Some(w) = s.word(k) else { continue };
+        if HEADS.contains(&w.as_str()) || (w == "START" && !s.is(k + 1, "TRANSACTION")) {
+            return Some(Verdict::Refuse { why: format!("{w}, a statement that reaches past the new database") });
+        }
+        if w != "SET" || s.is(k.wrapping_sub(1), "CHARACTER") {
+            continue;
+        }
+        let depth = s.depth(k);
+        for j in k + 1..s.t.len() {
+            if s.depth(j) == depth && s.text(j) == Some(";") {
+                break;
+            }
+            let Some(x) = s.word(j) else { continue };
+            let part = s.text(j - 1) == Some(".");
+            // `@name` is a user variable's name; `@@GLOBAL` is a scope.
+            let user_variable = s.text(j - 1) == Some("@") && s.text(j.wrapping_sub(2)) != Some("@");
+            if SET_WORDS.contains(&x.as_str()) && !part && !(x == "PASSWORD" && user_variable) {
+                return Some(Verdict::Refuse { why: format!("SET … {x}, which reaches past the new database") });
+            }
+        }
+    }
+    None
+}
 
 /// The dynamic-statement words, allowed in a procedure's body only.
 const DYNAMIC: &[&str] = &["PREPARE", "EXECUTE", "DEALLOCATE"];
@@ -175,7 +319,7 @@ impl Filter {
             Some("UNLOCK") if s.is(1, "TABLES") && s.t.len() == 2 => return Verdict::Drop { why: LOCKS },
             _ => {}
         }
-        if let Some(no) = words_refused(&s, body) {
+        if let Some(no) = words_refused(&s, body).or_else(|| heads_refused(&s, body)) {
             return no;
         }
         let repoints = match self.repoints(&s, t) {

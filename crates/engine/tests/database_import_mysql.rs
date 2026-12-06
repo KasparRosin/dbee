@@ -401,3 +401,43 @@ fn mysql80_dump_into_mysql57_fails_unchanged_naming_versions() {
     assert!(e.data()["message"].as_str().is_some_and(|m| m.contains("utf8mb4_0900_ai_ci")), "the server's words unchanged: {}", e.data());
     assert_eq!(databases(into), before);
 }
+
+/// Routine, trigger and event bodies as people write them, with unquoted names that are also
+/// words of statements a dump may not run (`password`, `reset`, `master`, `global`,
+/// `flush`): a real dump of such a database imports on every MySQL-family server, and the
+/// routines work in the copy.
+#[test]
+fn bodies_with_unquoted_names_like_reset_and_password_import() {
+    require_testdb!();
+    for server in servers() {
+        let mut s = on(server);
+        let (n, _drop, _one) = names(server, 2);
+        let (source, new) = (&n[0], &n[1]);
+        let sql = format!(
+            "CREATE DATABASE `{source}` CHARACTER SET utf8mb4; USE `{source}`; \
+             CREATE TABLE users (id INT PRIMARY KEY, password VARCHAR(40), reset INT, master INT, global INT, flush INT); \
+             INSERT INTO users VALUES (1, 'old', 0, 0, 0, 0); \
+             \nDELIMITER //\n\
+             CREATE PROCEDURE set_password(IN who INT, IN pw VARCHAR(40)) BEGIN \
+               DECLARE reset INT DEFAULT 1; \
+               UPDATE users SET password = pw, reset = reset + 1, master = 1, global = 2 WHERE id = who; \
+               IF reset > 0 THEN UPDATE users SET flush = 4 WHERE id = who; END IF; \
+             END // \n\
+             CREATE FUNCTION password_of(who INT) RETURNS VARCHAR(40) READS SQL DATA RETURN (SELECT password FROM users WHERE id = who) // \n\
+             CREATE TRIGGER users_bu BEFORE UPDATE ON users FOR EACH ROW BEGIN SET NEW.reset = NEW.reset + 10; END // \n\
+             \nDELIMITER ;\n"
+        );
+        dbee_testkit::mysql(server, &sql).unwrap();
+        let (tool, tls) = own_tool(server);
+        let path = file(&s, "names.sql");
+        dump(&tool, tls, server, source, &["--routines", "--triggers"], &path);
+        let done = imported(&mut s, &path, new);
+        assert_eq!(done["database"], json!(new), "{}", server.name);
+        let call = |db: &str| {
+            dbee_testkit::mysql(server, &format!("CALL `{db}`.set_password(1, 'new'); SELECT `{db}`.password_of(1), reset, master, global, flush FROM `{db}`.users"))
+                .unwrap()
+        };
+        assert_eq!(call(new), call(source), "{}", server.name);
+        assert!(call(new).starts_with("new"), "{}", server.name);
+    }
+}
