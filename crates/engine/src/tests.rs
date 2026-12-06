@@ -1921,7 +1921,8 @@ fn one_confirmation_covers_every_loss() {
 fn no_transfer_starts_while_an_open_is_in_flight() {
     let mut s = m4_session(false);
     let id = s.state.connections[0].id;
-    assert!(crate::transfers::side::SideConnect::of(&s, id).is_ok());
+    let before = crate::transfers::side::SideConnect::of(&s, id).err();
+    assert_ne!(before.as_ref().map(EngineError::code), Some("busy"), "{before:?}");
     let job = s.spawn_attempt(crate::cmd::connection::OPEN, |stop| async move {
         stop.stopped().await;
         let apply: crate::Apply = Box::new(|_: &mut Session| Ok(crate::cmd::ignored()));

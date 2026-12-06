@@ -768,7 +768,8 @@ fn an_older_pg_restore_beside_a_newer_pg_dump_fails_in_its_own_words() {
     let set = require_tool!(set, "pg_restore 14");
     let tools = stub_set("exit 1\n", 0o755);
     std::fs::remove_file(tools.join("pg_restore")).unwrap();
-    std::os::unix::fs::symlink(set.restore_program().unwrap(), tools.join("pg_restore")).unwrap();
+    // A copy: an isolated run takes only tools that lie in its own folders.
+    std::fs::copy(set.restore_program().unwrap(), tools.join("pg_restore")).unwrap();
     let (mut s, path, _home) = with_stub_tools(server, tools);
     let (name, _drop, _one) = new_database(server);
     let e = import_err(&mut s, json!({ "path": path, "into": "new", "name": name }));
