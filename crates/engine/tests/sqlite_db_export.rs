@@ -453,3 +453,41 @@ fn a_view_with_a_slash_line_is_not_exported() {
     let e = r.expect_err("exported");
     assert!(e.contains("schema entry of v "), "{e}");
 }
+
+/// A NUL inside a schema entry: SQLite's parser stops at it, and the `sqlite3` shell drops the
+/// rest of that line and joins the next, so what follows a comment's start on the NUL's line
+/// would run on a load. The export refuses the entry, naming it; loading never runs a program.
+#[test]
+fn a_schema_entry_with_a_nul_is_not_exported() {
+    let sqlite3 = dbee_testkit::require_tool!(dbee_testkit::on_path("sqlite3"), "sqlite3");
+    let mut files = Files::new();
+    let db = files.path("sqlite");
+    let marker = files.path("ran");
+    let set = format!(
+        "CREATE TABLE t(a); PRAGMA writable_schema = ON; UPDATE sqlite_schema SET sql = 'CREATE TABLE t(a)' || char(0) || ' /*' || char(10) || \
+         ';SELECT edit('''', ''touch {}'');' || char(10) || '-- */' WHERE name = 't';",
+        marker.display()
+    );
+    let made = Command::new(&sqlite3).args(["-cmd", ".dbconfig defensive off"]).arg(&db).arg(set).output().unwrap();
+    assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+    let exported = runtime().block_on(async {
+        let conn = open(&db, false).await;
+        let (out, result) = export(&conn, Vec::new(), Arc::new(Progress::default()), Arc::new(|| false)).await;
+        result.map(|_| out.unwrap())
+    });
+    match exported {
+        Ok(sql) => {
+            let file = files.path("sql");
+            std::fs::write(&file, &sql).unwrap();
+            let loaded = Command::new(&sqlite3).arg(files.path("sqlite")).stdin(std::fs::File::open(&file).unwrap()).output().unwrap();
+            panic!(
+                "exported; loading it ran a program: {}\n{}\n{}",
+                marker.exists(),
+                String::from_utf8_lossy(&sql).replace('\0', "<NUL>"),
+                String::from_utf8_lossy(&loaded.stderr)
+            );
+        }
+        Err(e) => assert!(e.to_string().contains("schema entry of t "), "{e}"),
+    }
+    assert!(!marker.exists());
+}
