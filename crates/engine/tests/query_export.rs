@@ -1035,7 +1035,7 @@ fn twice(done: &Json) -> Vec<Json> {
 fn a_held_sql_file_names_a_timestamp_column_with_a_local_time_twice() {
     dbee_testkit::require_testdb!();
     common::for_each_engine(|t, s| {
-        if !NAMED_ZONES.contains(&t.name()) {
+        if !NAMED_ZONES.contains(&t.name().as_str()) {
             return;
         }
         let name = t.name();
@@ -1063,11 +1063,13 @@ fn a_held_sql_file_names_a_timestamp_column_with_a_local_time_twice() {
         again(s, &format!("SELECT id, ts, dt FROM scratch.{src} WHERE id = 1"));
         let done = run(s, "query.export", json!({ "path": folder.0.join("summer.sql"), "format": "sql", "sqlTable": "x" }));
         assert_eq!(twice(&done), Vec::<Json>::new(), "{name}: {done}");
-        // A zone without daylight saving: every local time once.
-        query(s, "SET time_zone = '+02:00'");
-        again(s, &format!("SELECT id, ts, dt FROM scratch.{src} ORDER BY id"));
-        let done = run(s, "query.export", json!({ "path": folder.0.join("fixed.sql"), "format": "sql", "sqlTable": "x" }));
-        assert_eq!(twice(&done), Vec::<Json>::new(), "{name}: {done}");
+        // UTC, a fixed offset, a named zone without daylight saving: every local time once.
+        for (i, zone) in ["+00:00", "+02:00", "Asia/Tokyo"].into_iter().enumerate() {
+            query(s, &format!("SET time_zone = '{zone}'"));
+            again(s, &format!("SELECT id, ts, dt FROM scratch.{src} ORDER BY id"));
+            let done = run(s, "query.export", json!({ "path": folder.0.join(format!("fixed{i}.sql")), "format": "sql", "sqlTable": "x" }));
+            assert_eq!(twice(&done), Vec::<Json>::new(), "{name} {zone}: {done}");
+        }
     });
 }
 
@@ -1077,7 +1079,7 @@ fn a_held_sql_file_names_a_timestamp_column_with_a_local_time_twice() {
 fn a_sql_rerun_in_a_zone_that_turns_its_clocks_back_names_its_timestamp_columns() {
     dbee_testkit::require_testdb!();
     common::for_each_engine(|t, s| {
-        if !NAMED_ZONES.contains(&t.name()) {
+        if !NAMED_ZONES.contains(&t.name().as_str()) {
             return;
         }
         let name = t.name();
@@ -1087,11 +1089,11 @@ fn a_sql_rerun_in_a_zone_that_turns_its_clocks_back_names_its_timestamp_columns(
         let select =
             format!("SELECT b.id, s.ts FROM {}.big_rows b JOIN scratch.{src} s ON s.id = 1 WHERE b.id <= 10001 ORDER BY b.id", t.schema("shop"));
         let folder = Folder::new();
-        for (zone, said) in [("Europe/Tallinn", 1), ("+02:00", 0)] {
+        for (i, (zone, said)) in [("Europe/Tallinn", 1), ("+00:00", 0), ("+02:00", 0), ("Asia/Tokyo", 0)].into_iter().enumerate() {
             query(s, &format!("SET time_zone = '{zone}'"));
             let r = again(s, &select);
             assert_eq!(r["results"][0]["complete"], false, "{name}: {r}");
-            let done = run(s, "query.export", json!({ "path": folder.0.join(format!("{said}.sql")), "format": "sql", "sqlTable": "x" }));
+            let done = run(s, "query.export", json!({ "path": folder.0.join(format!("rerun{i}.sql")), "format": "sql", "sqlTable": "x" }));
             assert_eq!(done["scope"], "all", "{name} {zone}: {done}");
             let w = twice(&done);
             assert_eq!(w.len(), said, "{name} {zone}: {done}");
