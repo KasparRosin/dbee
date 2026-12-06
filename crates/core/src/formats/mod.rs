@@ -5,12 +5,17 @@
 //!   and an empty string `""`, so the two stay apart.
 //!
 //! An import reads a file through the readers: [`csv::CsvReader`], [`json::JsonReader`] and
-//! [`jsonl::JsonLinesReader`], each a record at a time, held to [`read::ReadLimits`].
+//! [`jsonl::JsonLinesReader`], each a record at a time, held to [`read::ReadLimits`]; [`sniff`]
+//! guesses how a file reads, [`convert`] turns its values into what a column takes, and [`infer`]
+//! says what kind of values a column holds.
 
+pub mod convert;
 pub mod csv;
+pub mod infer;
 pub mod json;
 pub mod jsonl;
 pub mod read;
 pub mod sink;
+pub mod sniff;
 
 pub use sink::Sink;

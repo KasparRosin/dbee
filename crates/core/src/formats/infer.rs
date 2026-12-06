@@ -1,0 +1,180 @@
+//! The kind of values a file's column holds, for the types an import into a new table suggests:
+//! the narrowest kind every value of the column fits, read as [`ReadAs`] says.
+
+use super::convert::{ReadAs, date_time, number};
+use super::read::RawValue;
+
+/// The kind of a column's values, narrowest first within each family.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// Whole numbers that fit 64 bits.
+    Integer,
+    /// Numbers.
+    Decimal,
+    /// `true` and `false` (JSON's, or the words).
+    Bool,
+    /// Dates without a time.
+    Date,
+    /// Dates, some with a time.
+    Timestamp,
+    /// JSON objects and arrays.
+    Json,
+    /// Anything else, and a column with no value but NULL.
+    Text,
+}
+
+/// What [`Infer`] found of one column.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ColumnGuess {
+    pub kind: Kind,
+    /// The longest value, in characters, as the file holds it.
+    pub max_chars: usize,
+    /// The values that were not NULL, and those that were.
+    pub values: u64,
+    pub nulls: u64,
+}
+
+/// One column's values seen one at a time ([`Infer::add`]); [`Infer::guess`] says what they are.
+#[derive(Clone, Debug)]
+pub struct Infer {
+    read_as: ReadAs,
+    integer: bool,
+    decimal: bool,
+    boolean: bool,
+    date: bool,
+    timestamp: bool,
+    json: bool,
+    max_chars: usize,
+    values: u64,
+    nulls: u64,
+}
+
+impl Infer {
+    pub fn new(read_as: ReadAs) -> Infer {
+        Infer { read_as, integer: true, decimal: true, boolean: true, date: true, timestamp: true, json: true, max_chars: 0, values: 0, nulls: 0 }
+    }
+
+    pub fn add(&mut self, value: &RawValue) {
+        let text = match value {
+            RawValue::Null => {
+                self.nulls = self.nulls.saturating_add(1);
+                return;
+            }
+            RawValue::Text(t) | RawValue::Number(t) | RawValue::Json(t) => t.as_str(),
+            RawValue::Bool(b) => {
+                if *b {
+                    "true"
+                } else {
+                    "false"
+                }
+            }
+        };
+        self.values = self.values.saturating_add(1);
+        self.max_chars = self.max_chars.max(text.chars().count());
+        let is_json = matches!(value, RawValue::Json(_));
+        let n = match value {
+            RawValue::Number(n) => Some(n.clone()),
+            RawValue::Text(t) => number(t, self.read_as.decimal).ok(),
+            _ => None,
+        };
+        self.decimal &= n.is_some();
+        self.integer &= n.as_deref().is_some_and(|n| n.parse::<i64>().is_ok());
+        self.boolean &= matches!(value, RawValue::Bool(_)) || ["true", "false"].iter().any(|w| text.trim().eq_ignore_ascii_case(w));
+        let iso = match value {
+            RawValue::Text(t) => date_time(t, self.read_as.dates).ok().filter(|d| is_iso_date(d)),
+            _ => None,
+        };
+        self.timestamp &= iso.is_some();
+        self.date &= iso.as_deref().is_some_and(|d| d.trim().len() == 10);
+        self.json &= is_json;
+    }
+
+    pub fn guess(&self) -> ColumnGuess {
+        let kind = if self.values == 0 {
+            Kind::Text
+        } else if self.integer {
+            Kind::Integer
+        } else if self.decimal {
+            Kind::Decimal
+        } else if self.boolean {
+            Kind::Bool
+        } else if self.date {
+            Kind::Date
+        } else if self.timestamp {
+            Kind::Timestamp
+        } else if self.json {
+            Kind::Json
+        } else {
+            Kind::Text
+        };
+        ColumnGuess { kind, max_chars: self.max_chars, values: self.values, nulls: self.nulls }
+    }
+}
+
+/// `YYYY-MM-DD` at the start of `text`, nothing or a time after it.
+fn is_iso_date(text: &str) -> bool {
+    let b = text.trim().as_bytes();
+    let digits = |r: std::ops::Range<usize>| b.get(r).is_some_and(|s| s.iter().all(u8::is_ascii_digit));
+    digits(0..4)
+        && b.get(4) == Some(&b'-')
+        && digits(5..7)
+        && b.get(7) == Some(&b'-')
+        && digits(8..10)
+        && b.get(10).is_none_or(|c| matches!(*c, b' ' | b'T'))
+}
+
+#[cfg(test)]
+mod tests {
+    use proptest::prelude::*;
+
+    use super::*;
+    use crate::formats::convert::{DateOrder, Decimal};
+
+    fn guess(values: &[RawValue], read_as: ReadAs) -> Kind {
+        let mut i = Infer::new(read_as);
+        for v in values {
+            i.add(v);
+        }
+        i.guess().kind
+    }
+
+    fn texts(values: &[&str]) -> Vec<RawValue> {
+        values.iter().map(|v| if v.is_empty() { RawValue::Null } else { RawValue::Text((*v).to_owned()) }).collect()
+    }
+
+    #[test]
+    fn infer_classes_per_column() {
+        let comma = ReadAs { decimal: Decimal::Comma, dates: DateOrder::Dmy };
+        let point = ReadAs::default();
+        assert_eq!(guess(&texts(&["1", "", "-42", "1.234"]), comma), Kind::Integer, "a point groups thousands");
+        assert_eq!(guess(&texts(&["1", "3,50"]), comma), Kind::Decimal);
+        assert_eq!(guess(&texts(&["1", "3,50"]), point), Kind::Text);
+        assert_eq!(guess(&texts(&["99999999999999999999"]), point), Kind::Decimal, "past 64 bits");
+        assert_eq!(guess(&texts(&["true", "FALSE"]), point), Kind::Bool);
+        assert_eq!(guess(&[RawValue::Bool(true), RawValue::Null], point), Kind::Bool);
+        assert_eq!(guess(&texts(&["01.03.2026", "28.02.2026"]), comma), Kind::Date);
+        assert_eq!(guess(&texts(&["01.03.2026", "28.02.2026 13:45"]), comma), Kind::Timestamp);
+        assert_eq!(guess(&texts(&["31.02.2026"]), comma), Kind::Text, "no such day");
+        assert_eq!(guess(&texts(&["2026-03-01"]), point), Kind::Date);
+        assert_eq!(guess(&[RawValue::Json("{\"a\": 1}".into()), RawValue::Json("[]".into())], point), Kind::Json);
+        assert_eq!(guess(&[RawValue::Number("12345678901234567890.5".into())], point), Kind::Decimal);
+        assert_eq!(guess(&texts(&["Ann", "1"]), point), Kind::Text);
+        assert_eq!(guess(&texts(&["", ""]), point), Kind::Text, "only NULLs");
+        let mut i = Infer::new(point);
+        for v in texts(&["héllo", "", "a"]) {
+            i.add(&v);
+        }
+        assert_eq!(i.guess(), ColumnGuess { kind: Kind::Text, max_chars: 5, values: 2, nulls: 1 });
+    }
+
+    proptest! {
+        #[test]
+        fn infer_never_panics(values in prop::collection::vec(".{0,20}", 0..10)) {
+            let mut i = Infer::new(ReadAs { decimal: Decimal::Comma, dates: DateOrder::Mdy });
+            for v in values {
+                i.add(&RawValue::Text(v));
+            }
+            let _ = i.guess();
+        }
+    }
+}
