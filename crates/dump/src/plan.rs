@@ -5,7 +5,7 @@ use std::io::{BufReader, ErrorKind, Read};
 use std::path::Path;
 
 use dbee_sql::Dialect;
-use dbee_sql::dumpfilter::postgres::{Facts, Made, large_object, makes, rows_sequence, rows_table};
+use dbee_sql::dumpfilter::postgres::{Facts, Made, TablePart, large_object, makes, on_table, rows_sequence, rows_table};
 use dbee_sql::splitter::{Piece, Splitter, Statement};
 
 /// The most tables one file of rows may fill.
@@ -59,6 +59,10 @@ pub struct WholeFile {
     pub made: Vec<Made>,
     /// It drops what it makes before making it (`--clean`).
     pub has_drops: bool,
+    /// What it makes on its tables after their `CREATE` ([`on_table`]): triggers, rules,
+    /// policies, comments, the row-security flags, replica identities; each once, at most
+    /// [`WHOLE_OBJECTS_MAX`].
+    pub parts: Vec<TablePart>,
 }
 
 /// What the whole PostgreSQL dump at `path` makes. `compressed`: the file is gzip.
@@ -74,8 +78,15 @@ pub fn whole_objects_in(r: impl Read) -> Result<WholeFile, String> {
     let mut facts = Facts::default();
     let mut seen = std::collections::HashSet::new();
     let mut kinds = std::collections::HashSet::new();
+    let mut parts = std::collections::HashSet::new();
     statements_in(r, &mut |st| {
         facts.see(st);
+        if let Some(p) = on_table(st)
+            && out.parts.len() < WHOLE_OBJECTS_MAX
+            && parts.insert(p.clone())
+        {
+            out.parts.push(p);
+        }
         let Some(m) = makes(st) else { return };
         if out.made.len() > WHOLE_OBJECTS_MAX || !kinds.insert(m.clone()) {
             return;

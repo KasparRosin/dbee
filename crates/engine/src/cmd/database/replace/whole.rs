@@ -40,7 +40,7 @@ use dbee_dump::plan::{WHOLE_OBJECTS_MAX, WholeFile, whole_objects, whole_objects
 use dbee_dump::secrets::RunDir;
 use dbee_dump::tools::Found;
 use dbee_sql::dumpfilter::postgres::Target as PgTarget;
-use dbee_sql::dumpfilter::postgres::{Made, Part};
+use dbee_sql::dumpfilter::postgres::{Made, Part, TablePart};
 use dbee_sql::dumpfilter::trailer::Maker;
 use serde_json::json;
 
@@ -48,7 +48,7 @@ use super::{Replace, column, lit, refused, rows};
 use crate::Json;
 use crate::cmd::database::import::{self, exec_failed, restore_failed, restore_start};
 use crate::cmd::database::inspect::read_failed;
-use crate::cmd::database::{Dependent, LeftOut, Lost, MadeBy, REPLACES_LISTED};
+use crate::cmd::database::{Dependent, Gone, LeftOut, Lost, MadeBy, REPLACES_LISTED, gone_words};
 use crate::jobs::Stop;
 use crate::transfers::side::SideConnect;
 use crate::transfers::{Failed, cancelled, db_failed};
@@ -118,7 +118,7 @@ pub(super) async fn run(plan: &Replace, facts: &Inspected, side: SideConnect, st
         Source::Archive(_, _, picked) => picked.as_ref(),
         Source::File(_) => None,
     };
-    let (existed, inherited) = match locked(conn.as_ref(), plan, &file, picked, stop, progress).await {
+    let (existed, inherited, gone) = match locked(conn.as_ref(), plan, &file, picked, stop, progress).await {
         Ok(found) => found,
         Err(e) => {
             conn.close().await;
@@ -227,6 +227,8 @@ pub(super) async fn run(plan: &Replace, facts: &Inspected, side: SideConnect, st
             "existed": existed,
             "picked": picked,
             "leftOut": left_out,
+            "gone": gone.0,
+            "goneCount": gone.1,
         },
     }))
 }
@@ -260,7 +262,8 @@ async fn archive_objects(plan: &Replace, run: &RunDir, found: &Found, picked: Op
 /// database that the file's objects replace, before its first DROP; then checks again what
 /// would refuse the replace, and compares what the user confirmed (`picked`: the tables picked
 /// from an archive, which the confirmation names). The objects of `file` that the database has,
-/// and the parts of its tables whose own DROP the run leaves out ([`inherited`]).
+/// the parts of its tables whose own DROP the run leaves out ([`inherited`]), and what goes with
+/// its tables that the file does not make again ([`gone`]).
 async fn locked(
     conn: &dyn Connection,
     plan: &Replace,
@@ -268,7 +271,7 @@ async fn locked(
     picked: Option<&Picked>,
     stop: &Stop,
     progress: &Progress,
-) -> Result<(Vec<String>, Vec<(Part, String)>), Failed> {
+) -> Result<(Vec<String>, Vec<(Part, String)>, (Vec<Gone>, u64)), Failed> {
     let made = &file.made;
     super::hold::begin(conn).await?;
     let mut steps = Vec::new();
@@ -284,7 +287,8 @@ async fn locked(
         };
         super::hold::confirm(token, now)?;
     }
-    Ok((existing(conn, made).await?, inherited(conn, made).await?))
+    let gone = gone(conn, &tables_of(conn, made).await?, &file.parts).await?;
+    Ok((existing(conn, made).await?, inherited(conn, made).await?, gone))
 }
 
 /// The tables of the database that the file's relations replace, in schema and name order: what
@@ -339,6 +343,67 @@ async fn inherited(conn: &dyn Connection, made: &[Made]) -> Result<Vec<(Part, St
             Some((Part { schema, table, name }, parent))
         })
         .collect())
+}
+
+/// The most rows [`gone`] reads of the catalog before it leaves out what the file makes again.
+const GONE_READ: usize = 10_000;
+
+/// What the database has on the tables of `set` (those the file replaces) that the DROP of each
+/// takes along and that the file does not make again (`parts`): its triggers (not a key's own,
+/// nor a partition's copy of its parent's), rules, row-security policies, the table's and its
+/// columns' comments, the row-security flags and a replica identity other than the default; each
+/// with the statement that makes it again, where the catalog can write one. The first
+/// REPLACES_LISTED, in schema, table, kind and name order, and how many there are.
+pub(in crate::cmd::database) async fn gone(conn: &dyn Connection, set: &[super::Rel], parts: &[TablePart]) -> Result<(Vec<Gone>, u64), Failed> {
+    if set.is_empty() {
+        return Ok((Vec::new(), 0));
+    }
+    let oids = super::oid_list(set)?;
+    let sql = format!(
+        "WITH t AS (SELECT c.oid, n.nspname::text AS s, c.relname::text AS n, c.relrowsecurity, c.relforcerowsecurity, \
+           c.relreplident, pg_catalog.format('%I.%I', n.nspname, c.relname) AS q FROM pg_catalog.pg_class c \
+           JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE c.oid IN ({oids})) \
+         SELECT 'trigger', t.s, t.n, g.tgname::text, pg_catalog.pg_get_triggerdef(g.oid) || ';' FROM t \
+           JOIN pg_catalog.pg_trigger g ON g.tgrelid = t.oid AND NOT g.tgisinternal AND g.tgparentid = 0 \
+         UNION ALL SELECT 'rule', t.s, t.n, w.rulename::text, pg_catalog.pg_get_ruledef(w.oid) FROM t \
+           JOIN pg_catalog.pg_rewrite w ON w.ev_class = t.oid AND w.rulename <> '_RETURN' \
+         UNION ALL SELECT 'policy', t.s, t.n, p.polname::text, pg_catalog.format('CREATE POLICY %I ON %s AS %s FOR %s TO %s%s%s;', p.polname, t.q, \
+             CASE WHEN p.polpermissive THEN 'PERMISSIVE' ELSE 'RESTRICTIVE' END, \
+             CASE p.polcmd WHEN 'r' THEN 'SELECT' WHEN 'a' THEN 'INSERT' WHEN 'w' THEN 'UPDATE' WHEN 'd' THEN 'DELETE' ELSE 'ALL' END, \
+             (SELECT pg_catalog.string_agg(CASE WHEN x = 0 THEN 'PUBLIC' ELSE pg_catalog.quote_ident(pg_catalog.pg_get_userbyid(x)) END, ', ') \
+               FROM pg_catalog.unnest(p.polroles) x), \
+             coalesce(' USING (' || pg_catalog.pg_get_expr(p.polqual, p.polrelid) || ')', ''), \
+             coalesce(' WITH CHECK (' || pg_catalog.pg_get_expr(p.polwithcheck, p.polrelid) || ')', '')) FROM t \
+           JOIN pg_catalog.pg_policy p ON p.polrelid = t.oid \
+         UNION ALL SELECT 'comment', t.s, t.n, '', pg_catalog.format('COMMENT ON TABLE %s IS %L;', t.q, d.description) FROM t \
+           JOIN pg_catalog.pg_description d ON d.objoid = t.oid AND d.classoid = 'pg_catalog.pg_class'::pg_catalog.regclass AND d.objsubid = 0 \
+         UNION ALL SELECT 'column comment', t.s, t.n, a.attname::text, pg_catalog.format('COMMENT ON COLUMN %s.%I IS %L;', t.q, a.attname, d.description) FROM t \
+           JOIN pg_catalog.pg_description d ON d.objoid = t.oid AND d.classoid = 'pg_catalog.pg_class'::pg_catalog.regclass AND d.objsubid > 0 \
+           JOIN pg_catalog.pg_attribute a ON a.attrelid = t.oid AND a.attnum = d.objsubid AND NOT a.attisdropped \
+         UNION ALL SELECT 'row security', t.s, t.n, '', pg_catalog.format('ALTER TABLE %s ENABLE ROW LEVEL SECURITY;', t.q) FROM t WHERE t.relrowsecurity \
+         UNION ALL SELECT 'forced row security', t.s, t.n, '', pg_catalog.format('ALTER TABLE %s FORCE ROW LEVEL SECURITY;', t.q) FROM t WHERE t.relforcerowsecurity \
+         UNION ALL SELECT 'replica identity', t.s, t.n, '', CASE t.relreplident WHEN 'f' THEN pg_catalog.format('ALTER TABLE %s REPLICA IDENTITY FULL;', t.q) \
+             WHEN 'n' THEN pg_catalog.format('ALTER TABLE %s REPLICA IDENTITY NOTHING;', t.q) \
+             ELSE (SELECT pg_catalog.format('ALTER TABLE %s REPLICA IDENTITY USING INDEX %I;', t.q, i.relname) FROM pg_catalog.pg_index x \
+               JOIN pg_catalog.pg_class i ON i.oid = x.indexrelid WHERE x.indrelid = t.oid AND x.indisreplident LIMIT 1) END \
+           FROM t WHERE t.relreplident <> 'd' \
+         ORDER BY 2, 3, 1, 4 LIMIT {GONE_READ}"
+    );
+    let mut out = Vec::new();
+    let mut count = 0u64;
+    for row in rows(conn, &sql).await? {
+        let mut c = row.into_iter();
+        let (Some(kind), Some(schema), Some(table), Some(name), Some(again)) = (c.next(), c.next(), c.next(), c.next(), c.next()) else { continue };
+        if parts.iter().any(|p| p.kind == kind && p.schema == schema && p.table == table && p.name == name) {
+            continue;
+        }
+        count += 1;
+        if out.len() < REPLACES_LISTED {
+            let words = gone_words(&kind, &schema, &table, &name);
+            out.push(Gone { kind, table: format!("{schema}.{table}"), name: (!name.is_empty()).then_some(name), make_again: (!again.is_empty()).then_some(again), message: words });
+        }
+    }
+    Ok((out, count))
 }
 
 /// The trailer a whole PostgreSQL dump must end with, or why it cannot replace the database.

@@ -408,6 +408,86 @@ pub fn makes(st: &Statement) -> Option<Made> {
     Some(Made { class, schema, name: object, args })
 }
 
+/// A part of a table that a statement of a whole dump makes and the table's `CREATE` does not.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct TablePart {
+    /// `trigger`, `rule`, `policy`, `comment` (the table's), `column comment`, `row security`,
+    /// `forced row security` or `replica identity`.
+    pub kind: &'static str,
+    pub schema: String,
+    pub table: String,
+    /// A trigger's, rule's or policy's name, a column comment's column; empty for the others.
+    pub name: String,
+}
+
+/// What statement `st` of a whole dump makes on a table, as [`TablePart`]: `CREATE TRIGGER`,
+/// `CREATE RULE`, `CREATE POLICY`, `COMMENT ON TABLE` and `COMMENT ON COLUMN` (not `IS NULL`),
+/// `ALTER TABLE … ENABLE` / `FORCE ROW LEVEL SECURITY` and `… REPLICA IDENTITY`; `None` for any
+/// other statement and for a name without its schema.
+pub fn on_table(st: &Statement) -> Option<TablePart> {
+    let text = std::str::from_utf8(&st.text).ok()?;
+    let s = Toks::new(text);
+    let table_at = |i: usize| -> Option<(String, String)> {
+        let schema = s.name(i).filter(|_| s.text(i + 1) == Some("."))?;
+        Some((schema, s.name(i + 2)?))
+    };
+    let part = |kind: &'static str, (schema, table): (String, String), name: String| Some(TablePart { kind, schema, table, name });
+    if s.is(0, "CREATE") {
+        let mut i = 1;
+        if s.words_are(i, &["OR", "REPLACE"]) {
+            i += 2;
+        }
+        if s.is(i, "CONSTRAINT") {
+            i += 1;
+        }
+        let (kind, on) = match s.word(i).as_deref() {
+            Some("TRIGGER") => ("trigger", "ON"),
+            Some("RULE") => ("rule", "TO"),
+            Some("POLICY") => ("policy", "ON"),
+            _ => return None,
+        };
+        let name = s.name(i + 1)?;
+        let at = (i + 2..s.t.len()).find(|&k| s.depth(k) == 0 && s.is(k, on))?;
+        let at = if s.is(at + 1, "ONLY") { at + 2 } else { at + 1 };
+        return part(kind, table_at(at)?, name);
+    }
+    if s.words_are(0, &["COMMENT", "ON"]) {
+        let is = (2..s.t.len()).rev().find(|&k| s.depth(k) == 0 && s.is(k, "IS"))?;
+        if s.is(is + 1, "NULL") {
+            return None;
+        }
+        if s.is(2, "TABLE") && is == 6 {
+            return part("comment", table_at(3)?, String::new());
+        }
+        if s.is(2, "COLUMN") && is == 8 && s.text(6) == Some(".") {
+            return part("column comment", table_at(3)?, s.name(7)?);
+        }
+        return None;
+    }
+    if s.words_are(0, &["ALTER", "TABLE"]) {
+        let mut i = 2;
+        if s.words_are(i, &["IF", "EXISTS"]) {
+            i += 2;
+        }
+        if s.is(i, "ONLY") {
+            i += 1;
+        }
+        let table = table_at(i)?;
+        let what = i + 3;
+        let kind = if s.words_are(what, &["ENABLE", "ROW", "LEVEL", "SECURITY"]) {
+            "row security"
+        } else if s.words_are(what, &["FORCE", "ROW", "LEVEL", "SECURITY"]) {
+            "forced row security"
+        } else if s.words_are(what, &["REPLICA", "IDENTITY"]) {
+            "replica identity"
+        } else {
+            return None;
+        };
+        return part(kind, table, String::new());
+    }
+    None
+}
+
 /// The index a key makes with its table's `ALTER TABLE [IF EXISTS] [ONLY] <schema>.<table> ADD
 /// CONSTRAINT <name> PRIMARY KEY | UNIQUE | EXCLUDE …` (as pg_dump writes a key): named as the
 /// constraint, in the table's schema. `None` for any other statement.

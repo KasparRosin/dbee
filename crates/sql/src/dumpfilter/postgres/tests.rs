@@ -1089,3 +1089,29 @@ fn a_key_makes_an_index_of_its_name() {
         assert_eq!(makes(&st(none)), None, "{none}");
     }
 }
+
+/// The parts of a table a dump makes after the table: each with its table and name; a comment set
+/// to NULL, a name without its schema and any other statement make none.
+#[test]
+fn what_a_dump_makes_on_a_table() {
+    let part = |sql: &str| on_table(&st(sql)).map(|p| (p.kind, p.schema, p.table, p.name));
+    let of = |kind: &'static str, table: &str, name: &str| Some((kind, "sc".to_owned(), table.to_owned(), name.to_owned()));
+    assert_eq!(part("CREATE TRIGGER kt BEFORE UPDATE ON sc.p FOR EACH ROW EXECUTE FUNCTION keep.tf();"), of("trigger", "p", "kt"));
+    assert_eq!(part("CREATE CONSTRAINT TRIGGER \"Ct\" AFTER INSERT ON sc.\"P q\" FOR EACH ROW EXECUTE FUNCTION sc.f();"), of("trigger", "P q", "Ct"));
+    assert_eq!(part("CREATE RULE kr AS ON UPDATE TO sc.c DO ALSO NOTIFY m4;"), of("rule", "c", "kr"));
+    assert_eq!(part("CREATE POLICY kp ON sc.p USING ((id > 0));"), of("policy", "p", "kp"));
+    assert_eq!(part("COMMENT ON TABLE sc.p IS 'it''s p';"), of("comment", "p", ""));
+    assert_eq!(part("COMMENT ON COLUMN sc.p.name IS 'the name';"), of("column comment", "p", "name"));
+    assert_eq!(part("ALTER TABLE sc.p ENABLE ROW LEVEL SECURITY;"), of("row security", "p", ""));
+    assert_eq!(part("ALTER TABLE ONLY sc.p FORCE ROW LEVEL SECURITY;"), of("forced row security", "p", ""));
+    assert_eq!(part("ALTER TABLE ONLY sc.c REPLICA IDENTITY FULL;"), of("replica identity", "c", ""));
+    for none in [
+        "COMMENT ON TABLE sc.p IS NULL;",
+        "COMMENT ON VIEW sc.v IS 'x';",
+        "CREATE TRIGGER kt BEFORE UPDATE ON p FOR EACH ROW EXECUTE FUNCTION f();",
+        "ALTER TABLE ONLY sc.p ADD CONSTRAINT p_pkey PRIMARY KEY (id);",
+        "CREATE TABLE sc.p (id integer);",
+    ] {
+        assert_eq!(part(none), None, "{none}");
+    }
+}

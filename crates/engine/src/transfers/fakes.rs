@@ -31,8 +31,8 @@ use serde_json::{Map, json};
 
 use super::{Failed, Progress, ServerError, Started, Step, TransferError, TransferFrom, TransferKind, Warning, WarningCode, Words};
 use crate::cmd::database::{
-    Cause, DatabaseError, Dependent, DumpKind, DumpSource, FileFacts, ForeignKeyFails, FormatFit, LeftOut, Leftover, Lost, MadeBy, ObjectCounts,
-    OnTable, Refusal, Replaced, Replaces, ToolChosen, ToolFailed, ToolFound, ToolNeed, ToolState, Versions,
+    Cause, DatabaseError, Dependent, DumpKind, DumpSource, FileFacts, ForeignKeyFails, FormatFit, Gone, LeftOut, Leftover, Lost, MadeBy, ObjectCounts,
+    OnTable, Refusal, Replaced, Replaces, ToolChosen, ToolFailed, ToolFound, ToolNeed, ToolState, Versions, gone_words,
 };
 use crate::cmd::import::{
     CellProblem, DateOrder, Decimal, EncodingFound, FileColumn, FileFormat, Formats, ImportDraft, ImportInto, Mapping, NewColumn, NewTable, Scan,
@@ -821,6 +821,23 @@ fn fake_replaces(case: &str, data_only: bool, params: &Json) -> Replaces {
                 message: "The replace makes public.order_total(integer) again: it is made again owned by the importing account, not app_owner; the replace gives PUBLIC EXECUTE back: that right was revoked, and the function is made again with the server's default rights.".into(),
             },
         ]),
+        gone: Some(vec![
+            Gone {
+                kind: "comment".into(),
+                table: public("orders"),
+                name: None,
+                make_again: Some("COMMENT ON TABLE public.orders IS 'Orders as placed';".into()),
+                message: gone_words("comment", "public", "orders", ""),
+            },
+            Gone {
+                kind: "policy".into(),
+                table: public("orders"),
+                name: Some("orders_by_owner".into()),
+                make_again: Some("CREATE POLICY orders_by_owner ON public.orders AS PERMISSIVE FOR ALL TO PUBLIC USING ((owner = CURRENT_USER));".into()),
+                message: gone_words("policy", "public", "orders", "orders_by_owner"),
+            },
+        ]),
+        gone_count: Some(2),
         picked,
         token,
         ..Replaces::default()
@@ -1745,6 +1762,9 @@ fn database_import(s: &mut Session, params: &Json, st: Settings) -> Result<Outco
             let left =
                 LeftOut { kind: "constraint".into(), object: "public.orders_2026.orders_2026_pkey".into(), taken_with: "public.orders".into() };
             r.insert("leftOut".into(), json!([left]));
+            let gone = fake_replaces("plain", false, &Json::Null).gone.unwrap_or_default();
+            r.insert("goneCount".into(), json!(gone.len()));
+            r.insert("gone".into(), json!(gone));
         }
         m.insert("replaced".into(), replaced);
     }

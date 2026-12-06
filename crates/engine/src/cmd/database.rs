@@ -508,6 +508,13 @@ pub struct Replaces {
     /// as the importing account, without those grants.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lost: Option<Vec<Lost>>,
+    /// A whole dump: what the database has on the tables it replaces that goes with them and
+    /// that the file does not make again (at most [`REPLACES_LISTED`]), each with the statement
+    /// that makes it again; `goneCount` is the whole number.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gone: Option<Vec<Gone>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gone_count: Option<u64>,
     /// Tables picked from an archive: those the replace restores (the picked ones and their
     /// partitions); `objects` is then what they bring, and nothing else of the archive is touched.
     #[serde(skip_serializing_if = "Option::is_none", serialize_with = "table_items")]
@@ -531,6 +538,38 @@ pub struct FileStamp {
     pub modified: Option<u64>,
     /// FNV-1a, 64 bits, of the file's bytes, as hex.
     pub hash: String,
+}
+
+/// Something a whole replace takes along with a table it drops that the file does not make
+/// again: after the replace the database no longer has it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Gone {
+    /// `trigger`, `rule`, `policy`, `comment` (the table's), `column comment`, `row security`,
+    /// `forced row security` or `replica identity`.
+    pub kind: String,
+    /// The table it is on, `schema.name`.
+    pub table: String,
+    /// A trigger's, rule's or policy's name, a column comment's column; `None` for the others.
+    pub name: Option<String>,
+    /// The statement that makes it again on the table the file makes, as the catalog writes it;
+    /// `None` when the catalog cannot write one.
+    pub make_again: Option<String>,
+    /// What goes, in words.
+    pub message: String,
+}
+
+/// What goes with `schema.table` (`kind`, `name`), in words.
+pub(crate) fn gone_words(kind: &str, schema: &str, table: &str, name: &str) -> String {
+    let what = match kind {
+        "comment" => format!("The comment on {schema}.{table}"),
+        "column comment" => format!("The comment on the column {schema}.{table}.{name}"),
+        "row security" => format!("Row-level security on {schema}.{table}"),
+        "forced row security" => format!("Row-level security forced on {schema}.{table} for its owner"),
+        "replica identity" => format!("The replica identity of {schema}.{table}"),
+        other => format!("The {other} {name} on {schema}.{table}"),
+    };
+    format!("{what} goes with the table, and the file does not make it again.")
 }
 
 /// An object a whole replace makes again without its owner or grants, or with a right the
