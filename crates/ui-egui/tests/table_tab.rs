@@ -2527,6 +2527,40 @@ fn no_value_panel_control_overlaps_another() {
     assert_eq!(ui.table()["edits"]["count"], 0, "nothing staged");
 }
 
+/// At 640 × 420 the table bar keeps IMPORT and EXPORT (their words may go, their icons stay):
+/// both whole inside the body, clear of the bar's other controls, with the value panel shut and
+/// open; a click on EXPORT opens its dialog.
+#[test]
+fn at_640_import_and_export_stay_in_the_table_bar() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = Ui::connected_in(db, egui::vec2(640.0, 420.0));
+    ui.open("shop", "orders");
+    ui.until("the page", loaded);
+    let bar = ["table-refresh", "row-add", "page-count", "table-import", "table-export", "value-toggle"];
+    for on in [false, true] {
+        panel(&mut ui, on);
+        ui.frame();
+        let at = if on { "the panel open" } else { "the panel shut" };
+        let body = ui.tab_x();
+        for id in ["table-import", "table-export"] {
+            let r = ui.rect(id).unwrap_or_else(|| panic!("{at}: `{id}` drawn"));
+            assert!(r.left() >= body.min && r.right() <= body.max + 0.5, "{at}: `{id}` {r:?} whole inside the body {body:?}");
+            assert!(r.width() >= 26.0 && r.height() >= 26.0, "{at}: `{id}` whole: {r:?}");
+        }
+        let drawn: Vec<(&str, egui::Rect)> = bar.iter().filter_map(|id| ui.rect(id).map(|r| (*id, r))).collect();
+        for (i, (a, ra)) in drawn.iter().enumerate() {
+            for (b, rb) in &drawn[i + 1..] {
+                let o = ra.intersect(*rb);
+                assert!(!o.is_positive() || o.area() <= 0.5, "{at}: `{a}` {ra:?} over `{b}` {rb:?}");
+            }
+        }
+    }
+    panel(&mut ui, false);
+    ui.frame();
+    ui.click("table-export");
+    ui.until("the export dialog", |ui| ui.tag("dialog-file").is_some());
+}
+
 /// At 640 × 420 with the value panel shut the table bar keeps its controls: the view switch,
 /// REFRESH, + ROW and COUNT are drawn whole (REFRESH and + ROW may lose their words).
 #[test]
