@@ -422,37 +422,33 @@ async fn objects(conn: &dyn Connection) -> Result<Vec<Object>, EngineError> {
         .collect())
 }
 
-/// Of the database's `objects`, those the file makes again (same kind and name), and those the
-/// replace refuses to drop: an object of a name the file makes but another kind, and an index
-/// or a trigger a dropped table or view would take along that the file does not make again.
+/// Of the database's `objects`, those the file makes again, and those the replace refuses to
+/// drop. SQLite has one namespace for tables, views, indexes and triggers, so a name the file
+/// makes is the database's object of that name whatever its kind. A table or view of the same
+/// kind is replaced; an index or trigger of the same kind only when it is on a table or view the
+/// file replaces. Refused, each named: an object of a name the file makes but another kind; an
+/// index or trigger of a name the file makes on a table or view the file does not replace; and an
+/// index or trigger a dropped table or view would take along that the file does not make again.
 fn plan_of<'a>(objects: &'a [Object], made: &[Made]) -> (Vec<&'a Object>, Vec<Dependent>) {
-    let in_file = |kind: &str, name: &str| made.iter().any(|m| m.kind == kind && m.name == name);
+    let refuse = |o: &Object, depends_on: String| Dependent { kind: o.kind.clone(), schema: Some("main".into()), name: o.shown.clone(), depends_on, change: None };
     let mut refused = Vec::new();
     let mut existed = Vec::new();
-    for o in objects {
-        if let Some(m) = made.iter().find(|m| m.name == o.name) {
-            if m.kind != o.kind {
-                refused.push(Dependent {
-                    kind: o.kind.clone(),
-                    schema: Some("main".into()),
-                    name: o.shown.clone(),
-                    depends_on: format!("the file's {} {}", m.kind, m.name),
-                });
-            } else {
-                existed.push(o);
-            }
+    for o in objects.iter().filter(|o| o.kind == "table" || o.kind == "view") {
+        match made.iter().find(|m| m.name == o.name) {
+            Some(m) if m.kind == o.kind => existed.push(o),
+            Some(m) => refused.push(refuse(o, format!("the file's {} {}", m.kind, m.name))),
+            None => {}
         }
     }
-    let dropped: HashSet<&str> = existed.iter().filter(|o| o.kind == "table" || o.kind == "view").map(|o| o.name.as_str()).collect();
-    for o in objects {
-        let taken = (o.kind == "index" || o.kind == "trigger") && dropped.contains(o.on.as_str()) && !in_file(&o.kind, &o.name);
-        if taken {
-            refused.push(Dependent {
-                kind: o.kind.clone(),
-                schema: Some("main".into()),
-                name: o.shown.clone(),
-                depends_on: format!("main.{}", o.on),
-            });
+    let dropped: HashSet<&str> = existed.iter().map(|o| o.name.as_str()).collect();
+    for o in objects.iter().filter(|o| o.kind != "table" && o.kind != "view") {
+        let on_dropped = dropped.contains(o.on.as_str());
+        match made.iter().find(|m| m.name == o.name) {
+            Some(m) if m.kind == o.kind && on_dropped => existed.push(o),
+            Some(m) if m.kind == o.kind => refused.push(refuse(o, format!("main.{}, which the file does not replace", o.on))),
+            Some(m) => refused.push(refuse(o, format!("the file's {} {}", m.kind, m.name))),
+            None if on_dropped => refused.push(refuse(o, format!("main.{}", o.on))),
+            None => {}
         }
     }
     (existed, refused)
@@ -601,7 +597,71 @@ async fn fk_rows(conn: &dyn Connection) -> Result<FkRows, EngineError> {
             }
         })
         .collect();
+    let rows = if counted { rows } else { keyed(conn, rows).await? };
     Ok(FkRows { rows, counted })
+}
+
+/// The rows of `rows` that SQLite gives without a rowid (those of a `WITHOUT ROWID` table), each
+/// replaced by the rows its foreign key finds nothing for, named by their primary key's values
+/// (`key (…)` in `rowid`), so that one such row is never taken for another. The rows are read by
+/// the foreign key's own columns; when they are not as many as SQLite counted, the replace
+/// cannot tell them apart and fails.
+async fn keyed(conn: &dyn Connection, checked: Vec<FkRow>) -> Result<Vec<FkRow>, EngineError> {
+    let d = Dialect::Sqlite;
+    let lit = |v: &str| d.literal(v).map_err(|e| crate::cmd::bad(e.to_string()));
+    let ident = |v: &str| d.ident(v).map_err(|e| crate::cmd::bad(e.to_string()));
+    let (mut out, unnamed): (Vec<FkRow>, Vec<FkRow>) = checked.into_iter().partition(|r| r.rowid.is_some());
+    let mut groups: Vec<(&str, &str, &str)> = unnamed.iter().map(|r| (r.table.as_str(), r.parent.as_str(), r.fkid.as_str())).collect();
+    groups.sort_unstable();
+    groups.dedup();
+    for (table, parent, fkid) in groups {
+        let counted = unnamed.iter().filter(|r| (r.table.as_str(), r.parent.as_str(), r.fkid.as_str()) == (table, parent, fkid)).count();
+        let key = rows(conn, &format!("SELECT name FROM pragma_table_info({}, 'main') WHERE pk > 0 ORDER BY pk", lit(table)?)).await?;
+        let pairs =
+            rows(conn, &format!("SELECT \"from\", \"to\" FROM pragma_foreign_key_list({}, 'main') WHERE id = {} ORDER BY seq", lit(table)?, fkid.parse::<u64>().unwrap_or(0)))
+                .await?;
+        let parent_key = rows(conn, &format!("SELECT name FROM pragma_table_info({}, 'main') WHERE pk > 0 ORDER BY pk", lit(parent)?)).await?;
+        let mut on = Vec::new();
+        let mut set = Vec::new();
+        for (i, pair) in pairs.iter().enumerate() {
+            let from = ident(pair.first().map_or("", String::as_str))?;
+            let to = match pair.get(1).filter(|t| !t.is_empty()) {
+                Some(to) => to.clone(),
+                None => parent_key.get(i).and_then(|r| r.first()).cloned().unwrap_or_default(),
+            };
+            on.push(format!("p.{} = c.{from}", ident(&to)?));
+            set.push(format!("c.{from} IS NOT NULL"));
+        }
+        let mut shown = Vec::new();
+        for k in key.iter().filter_map(|r| r.first()) {
+            shown.push(format!("quote(c.{})", ident(k)?));
+        }
+        let found = if on.is_empty() || shown.is_empty() {
+            Vec::new()
+        } else {
+            let sql = format!(
+                "SELECT {} FROM main.{} c WHERE {} AND NOT EXISTS (SELECT 1 FROM main.{} p WHERE {})",
+                shown.join(" || ',' || "),
+                ident(table)?,
+                set.join(" AND "),
+                ident(parent)?,
+                on.join(" AND ")
+            );
+            rows_up_to(conn, &sql, BASELINE_ROWS).await?
+        };
+        if found.len() != counted {
+            let message = format!(
+                "dbee cannot tell apart the rows of {table} that reference nothing in {parent} ({counted} by SQLite's check, {} by their key); nothing was imported.",
+                found.len()
+            );
+            return Err(crate::cmd::bad(message));
+        }
+        for r in found {
+            let k = r.into_iter().next().unwrap_or_default();
+            out.push(FkRow { table: table.to_owned(), rowid: Some(format!("key ({k})")), parent: parent.to_owned(), fkid: fkid.to_owned() });
+        }
+    }
+    Ok(out)
 }
 
 /// Each view of the database and the error reading it gives, `None` when it reads.
