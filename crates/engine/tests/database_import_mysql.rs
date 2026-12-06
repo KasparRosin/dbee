@@ -675,7 +675,10 @@ fn a_new_database_that_cannot_be_dropped_is_named() {
         let _user = DropAtEnd::new(server, [format!("USER IF EXISTS '{user}'@'%'")]);
         dbee_testkit::mysql(
             server,
-            &format!("CREATE USER '{user}'@'%' IDENTIFIED BY '{}'; GRANT ALL ON `{new}`.* TO '{user}'@'%'; REVOKE DROP ON `{new}`.* FROM '{user}'@'%'", pw()),
+            &format!(
+                "CREATE USER '{user}'@'%' IDENTIFIED BY '{}'; GRANT ALL ON `{new}`.* TO '{user}'@'%'; REVOKE DROP ON `{new}`.* FROM '{user}'@'%'",
+                pw()
+            ),
         )
         .unwrap();
         let mut s = session();
