@@ -158,3 +158,31 @@ fn values_nest_only_as_the_shell_writes_them() {
         refused(sql);
     }
 }
+
+fn touched(sql: &str) -> Touch {
+    match pieces(sql).into_iter().next() {
+        Some(Piece::Statement(st)) => touch(&st),
+        other => panic!("{sql}: {other:?}"),
+    }
+}
+
+/// What a replace reads of each statement: the kind and name of what it makes, the table an
+/// index or a trigger is on, the table it fills; names folded as SQLite compares them.
+#[test]
+fn touch_names_what_a_statement_makes_or_fills() {
+    let made = |kind: &'static str, name: &str, on: Option<&str>| Touch::Creates { kind, name: name.into(), on: on.map(str::to_owned) };
+    assert_eq!(touched("CREATE TABLE \"Odd \"\"T\"\"\" (a, b);"), made("table", "odd \"t\"", None));
+    assert_eq!(touched("CREATE TABLE IF NOT EXISTS t(x);"), made("table", "t", None));
+    assert_eq!(touched("CREATE VIRTUAL TABLE docs USING fts5(body);"), made("table", "docs", None));
+    assert_eq!(touched("CREATE UNIQUE INDEX i ON \"Child\" (a);"), made("index", "i", Some("child")));
+    assert_eq!(touched("CREATE VIEW v AS SELECT * FROM t;"), made("view", "v", None));
+    assert_eq!(
+        touched("CREATE TRIGGER tr AFTER UPDATE OF a ON T BEGIN UPDATE other SET x = 1 WHERE id IN (SELECT id FROM t2); END;"),
+        made("trigger", "tr", Some("t"))
+    );
+    assert_eq!(touched("INSERT INTO \"Parent\" VALUES (1);"), Touch::Fills("parent".into()));
+    assert_eq!(touched("INSERT INTO sqlite_sequence VALUES ('t', 3);"), Touch::Fills("sqlite_sequence".into()));
+    assert_eq!(touched("DELETE FROM sqlite_sequence;"), Touch::ClearsCounters);
+    assert_eq!(touched("PRAGMA user_version = 7;"), Touch::Nothing);
+    assert_eq!(touched("COMMIT;"), Touch::Nothing);
+}

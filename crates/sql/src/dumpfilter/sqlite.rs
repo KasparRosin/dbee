@@ -59,6 +59,65 @@ pub fn statement(st: &Statement) -> Verdict {
     }
 }
 
+/// What a statement the allowlist passes makes or writes, for a replace of an open database:
+/// each name as SQLite compares names, ASCII letters lower case.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Touch {
+    /// `CREATE <kind> <name>`, `kind` one of `table` (a virtual one too), `index`, `view` and
+    /// `trigger`; `on`: the table an index or a trigger is on.
+    Creates { kind: &'static str, name: String, on: Option<String> },
+    /// `INSERT INTO <table>`.
+    Fills(String),
+    /// `DELETE FROM sqlite_sequence`: every table's counter.
+    ClearsCounters,
+    /// Nothing of the database's objects: a `PRAGMA`, `ANALYZE`, the framing.
+    Nothing,
+}
+
+/// What `st` makes or writes ([`Touch`]); [`Touch::Nothing`] for a statement [`statement`] does
+/// not pass as one of these.
+pub fn touch(st: &Statement) -> Touch {
+    let Ok(text) = std::str::from_utf8(&st.text) else { return Touch::Nothing };
+    let s = Toks::new(text);
+    let folded = |i: usize| s.name(i).map(|n| n.to_ascii_lowercase());
+    match s.word(0).as_deref() {
+        Some("CREATE") => {
+            let mut i = 1;
+            if s.is(i, "UNIQUE") {
+                i += 1;
+            }
+            let kind = if s.is(i, "VIRTUAL") && s.is(i + 1, "TABLE") {
+                i += 1;
+                "table"
+            } else {
+                match s.word(i).as_deref() {
+                    Some("TABLE") => "table",
+                    Some("INDEX") => "index",
+                    Some("VIEW") => "view",
+                    Some("TRIGGER") => "trigger",
+                    _ => return Touch::Nothing,
+                }
+            };
+            i += 1;
+            if s.is(i, "IF") && s.is(i + 1, "NOT") && s.is(i + 2, "EXISTS") {
+                i += 3;
+            }
+            let Some(name) = folded(i) else { return Touch::Nothing };
+            let on = match kind {
+                "index" | "trigger" => {
+                    let end = (i..s.t.len()).find(|&k| s.is(k, "BEGIN")).unwrap_or(s.t.len());
+                    (i + 1..end).find(|&k| s.depth(k) == 0 && s.is(k, "ON")).and_then(|k| folded(k + 1))
+                }
+                _ => None,
+            };
+            Touch::Creates { kind, name, on }
+        }
+        Some("INSERT") if s.is(1, "INTO") => folded(2).map_or(Touch::Nothing, Touch::Fills),
+        Some("DELETE") if s.is(1, "FROM") && s.name_is(2, "sqlite_sequence") => Touch::ClearsCounters,
+        _ => Touch::Nothing,
+    }
+}
+
 fn refuse(why: &str) -> Verdict {
     Verdict::Refuse { why: why.to_owned() }
 }
