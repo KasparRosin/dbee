@@ -386,8 +386,8 @@ pub(crate) struct Notice {
     pub held: Option<f64>,
 }
 
-/// OPEN after an import into a new PostgreSQL database: the connection the import ran on and
-/// `connection.openDatabase`'s params for it. `kind` gives an open connection's database type.
+/// OPEN after an import into a new PostgreSQL database or SQLite file: the connection the import ran on
+/// and `connection.openDatabase`'s params for it (the file by its path). `kind` gives an open connection's type.
 pub(crate) fn open_after(
     command: &str,
     params: &Json,
@@ -398,10 +398,13 @@ pub(crate) fn open_after(
         return None;
     }
     let connection = ConnectionId(params.get("connection")?.as_u64()?);
-    if kind(connection)? != dbee_config::DbKind::Postgres {
-        return None;
-    }
-    let made = result.as_ref().ok()?.get("database")?.as_str()?;
+    // A new PostgreSQL database by its name; a new SQLite file by its path.
+    let made = match kind(connection)? {
+        dbee_config::DbKind::Postgres => "database",
+        dbee_config::DbKind::Sqlite => "file",
+        _ => return None,
+    };
+    let made = result.as_ref().ok()?.get(made)?.as_str()?;
     Some((connection, json!({ "connection": connection.0, "database": made })))
 }
 
@@ -2036,6 +2039,7 @@ mod tests {
         let kind = |c: ConnectionId| match c.0 {
             2 => Some(DbKind::Postgres),
             3 => Some(DbKind::MySql),
+            4 => Some(DbKind::Sqlite),
             _ => None,
         };
         let made: Result<Json, EngineError> = Ok(json!({ "database": "shop_2" }));
@@ -2046,6 +2050,12 @@ mod tests {
             "bound to connection 2"
         );
         assert_eq!(open_after("database.import", &new(json!(3)), &made, kind), None, "MySQL: no OPEN");
+        let file: Result<Json, EngineError> = Ok(json!({ "database": null, "file": "/home/k/copy.sqlite" }));
+        assert_eq!(
+            open_after("database.import", &new(json!(4)), &file, kind),
+            Some((ConnectionId(4), json!({ "connection": 4, "database": "/home/k/copy.sqlite" }))),
+            "SQLite: OPEN opens the new file"
+        );
         assert_eq!(open_after("database.import", &new(Json::Null), &made, kind), None, "no connection named: no OPEN");
         assert_eq!(open_after("database.import", &new(json!(9)), &made, kind), None, "a connection no longer open: no OPEN");
         let replace = json!({ "connection": 2, "path": "/tmp/shop.dump", "into": "replace" });
