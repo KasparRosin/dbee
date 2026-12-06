@@ -20,6 +20,8 @@
 //! `columns: [{table, from: index | null}]` and the read-as choices.
 //!
 //! Automation ids: `import-file`, `import-choose`, `import-facts` (value: the facts),
+//! `import-encoding` (shown when the file is not read as UTF-8; value: the param, or null while a
+//! file that is not UTF-8 waits for a choice) and, while its list is open, `import-encoding-<param>`,
 //! `import-delimiter`, `import-decimal`, `import-dates` (values: the param), `import-note` (value:
 //! the line), `import-match-by-name`, `import-band` (value `{heading, message}`), `import-grid`
 //! (value `{rows, columns, dimmed}`), `import-from-<n>` for the table's n-th column (value `{table,
@@ -82,6 +84,16 @@ const DATES: [(DateOrder, &str, &str); 3] = [
     (DateOrder::Dmy, "dmy", "Day first  01.02.2026"),
     (DateOrder::Mdy, "mdy", "Month first  02/01/2026"),
 ];
+/// ENCODING's words for the engine's `encoding` values; a value not named here is shown as it is.
+const ENCODING_WORDS: [(&str, &str); 6] = [
+    ("utf-8", "UTF-8"),
+    ("utf-16", "UTF-16"),
+    ("utf-16le", "UTF-16, little-endian"),
+    ("utf-16be", "UTF-16, big-endian"),
+    ("windows-1252", "Windows-1252, Western"),
+    ("windows-1257", "Windows-1257, Baltic"),
+];
+const ENCODING_W: f32 = 200.0;
 const SAME_KEY: [(Option<&str>, &str); 3] = [(Some("stop"), "Stop"), (Some("update"), "Update"), (Some("skip"), "Skip")];
 const SAME_KEY_HOVERS: [&str; 3] =
     ["Nothing is written; dbee names the row.", "The file's row replaces the table's.", "The table's row stays; the file's is left out."];
@@ -206,7 +218,7 @@ pub(crate) fn said(draft: &ImportDraft) -> Said {
         _ => "need a value: choose their columns",
     };
     let not_utf8 = match draft.encoding {
-        EncodingFound::NotUtf8 { line, .. } => Some(format!("`{file}` isn't UTF-8 (line {line}): save it as UTF-8 and read it again.")),
+        EncodingFound::NotUtf8 { line, .. } => Some(format!("`{file}` isn't UTF-8 (line {line}): choose its encoding.")),
         _ => None,
     };
     let note = if !draft.needs_value.is_empty() {
@@ -255,7 +267,7 @@ pub(crate) fn said(draft: &ImportDraft) -> Said {
         }
     };
     let off = if not_utf8.is_some() {
-        Some("Save the file as UTF-8 and read it again.".to_owned())
+        Some("Choose the file's encoding.".to_owned())
     } else if let Some((line, true)) = note.as_ref().filter(|_| !draft.needs_value.is_empty()) {
         Some(line.clone())
     } else if !matched {
@@ -379,7 +391,27 @@ fn read_as(draft: &ImportDraft) -> Json {
     if let Some(d) = draft.used.delimiter.filter(|_| draft.format == FileFormat::Csv) {
         p["delimiter"] = json!(d.to_string());
     }
+    if let Some(e) = encoding_param(&draft.encoding) {
+        p["encoding"] = json!(e);
+    }
     p
+}
+
+/// The `encoding` param that reads the file as `found` says it was read, when it is one the user
+/// chose or dbee found other than UTF-8; `None` lets dbee detect it again.
+fn encoding_param(found: &EncodingFound) -> Option<&'static str> {
+    match found {
+        EncodingFound::Utf16 => Some("utf-16"),
+        EncodingFound::Windows1252 => Some("windows-1252"),
+        EncodingFound::Windows1257 => Some("windows-1257"),
+        _ => None,
+    }
+}
+
+/// ENCODING shows when the file is not UTF-8, or was read as another encoding, so that a choice or
+/// a guess can be changed.
+fn shows_encoding(found: &EncodingFound) -> bool {
+    !matches!(found, EncodingFound::Utf8 | EncodingFound::Utf8Bom)
 }
 
 /// What the page asked for this frame.
@@ -575,7 +607,11 @@ pub(crate) fn show(app: &mut DbeeApp, ui: &mut egui::Ui, id: TabId) -> bool {
                 return;
             };
             // ---- the read-as row: its pairs go on as many lines as the page's width needs
-            let pairs: Vec<ReadAs> = READ_AS.into_iter().filter(|p| draft.format == FileFormat::Csv || *p != ReadAs::Delimiter).collect();
+            let pairs: Vec<ReadAs> = READ_AS
+                .into_iter()
+                .filter(|p| draft.format == FileFormat::Csv || *p != ReadAs::Delimiter)
+                .filter(|p| *p != ReadAs::Encoding || shows_encoding(&draft.encoding))
+                .collect();
             let widths: Vec<f32> =
                 pairs.iter().map(|p| ui.painter().layout_job(Text::Label.job(p.label(), t.text_muted)).size().x + LABEL_GAP + p.width()).collect();
             for line in read_as_lines(&widths, ui.available_width() - 2.0 * FILTER_BAR_PAD_X) {
@@ -707,16 +743,18 @@ fn bar(ui: &mut egui::Ui, h: f32, add: impl FnOnce(&mut egui::Ui)) {
 /// The read-as row's choices, in their order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ReadAs {
+    Encoding,
     Delimiter,
     Decimal,
     Dates,
 }
 
-const READ_AS: [ReadAs; 3] = [ReadAs::Delimiter, ReadAs::Decimal, ReadAs::Dates];
+const READ_AS: [ReadAs; 4] = [ReadAs::Encoding, ReadAs::Delimiter, ReadAs::Decimal, ReadAs::Dates];
 
 impl ReadAs {
     fn label(self) -> &'static str {
         match self {
+            ReadAs::Encoding => "Encoding",
             ReadAs::Delimiter => "Delimiter",
             ReadAs::Decimal => "Decimal",
             ReadAs::Dates => "Dates",
@@ -725,6 +763,7 @@ impl ReadAs {
 
     fn width(self) -> f32 {
         match self {
+            ReadAs::Encoding => ENCODING_W,
             ReadAs::Delimiter => DELIMITER_W,
             ReadAs::Decimal => DECIMAL_W,
             ReadAs::Dates => DATES_W,
@@ -734,6 +773,7 @@ impl ReadAs {
     /// Its key in `import.preview`'s params.
     fn param(self) -> &'static str {
         match self {
+            ReadAs::Encoding => "encoding",
             ReadAs::Delimiter => "delimiter",
             ReadAs::Decimal => "decimal",
             ReadAs::Dates => "dates",
@@ -765,6 +805,30 @@ fn read_as_lines(widths: &[f32], room: f32) -> Vec<Vec<usize>> {
 /// One read-as dropdown, opening on what the last preview used; the value chosen when it differs.
 fn read_as_pair(ui: &mut egui::Ui, id: TabId, pair: ReadAs, draft: &ImportDraft, tags: &mut Tags) -> Option<String> {
     match pair {
+        ReadAs::Encoding => {
+            // Not UTF-8 and nothing chosen yet: no value, the choice waits.
+            let now = encoding_param(&draft.encoding);
+            let unread = matches!(draft.encoding, EncodingFound::NotUtf8 { .. });
+            let word = |e: &str| ENCODING_WORDS.iter().find(|w| w.0 == e).map_or_else(|| e.to_owned(), |w| w.1.to_owned());
+            let shown = match (now, unread) {
+                (Some(e), _) => word(e),
+                (None, true) => "Choose".to_owned(),
+                (None, false) => word("utf-8"),
+            };
+            let mut chosen = None;
+            let r = Dropdown::new(("import-encoding", id.0), &shown).width(ENCODING_W).muted(unread).error(unread).show(ui, |ui| {
+                for &e in dbee_engine::cmd::import::ENCODINGS {
+                    let item = ui.add(Item::new(&word(e)).choice(Some(now == Some(e))));
+                    tags.tag(&format!("import-encoding-{e}"), &item);
+                    if item.clicked() {
+                        chosen = Some(e);
+                        ui.close();
+                    }
+                }
+            });
+            tags.tag_value("import-encoding", &r.response, json!(now));
+            chosen.filter(|c| Some(*c) != now).map(str::to_owned)
+        }
         ReadAs::Delimiter => {
             let now = draft.used.delimiter.unwrap_or(',');
             // A delimiter the list does not name is shown as the character the preview used.
@@ -1497,8 +1561,25 @@ mod tests {
         let mut j = canned();
         j["encoding"] = json!({ "notUtf8": { "line": 3, "byte": 17 } });
         let s = said(&draft(j));
-        assert_eq!(s.note, Some(("`prices.csv` isn't UTF-8 (line 3): save it as UTF-8 and read it again.".to_owned(), true)));
-        assert_eq!(s.off.as_deref(), Some("Save the file as UTF-8 and read it again."));
+        assert_eq!(s.note, Some(("`prices.csv` isn't UTF-8 (line 3): choose its encoding.".to_owned(), true)));
+        assert_eq!(s.off.as_deref(), Some("Choose the file's encoding."));
+    }
+
+    /// The encoding a preview read the file with goes into the next preview and the import; a
+    /// file read as UTF-8, or not UTF-8 with nothing chosen, sends none, so dbee detects it.
+    #[test]
+    fn the_encoding_read_with_is_asked_again() {
+        let mut j = canned();
+        j["encoding"] = json!("windows1257");
+        assert_eq!(read_as(&draft(j.clone()))["encoding"], json!("windows-1257"));
+        j["encoding"] = json!("utf16");
+        assert_eq!(read_as(&draft(j.clone()))["encoding"], json!("utf-16"));
+        for e in [json!("utf8"), json!("utf8Bom"), json!({ "notUtf8": { "line": 3, "byte": 17 } })] {
+            j["encoding"] = e.clone();
+            assert!(read_as(&draft(j.clone())).get("encoding").is_none(), "{e}");
+        }
+        assert!(!shows_encoding(&EncodingFound::Utf8) && !shows_encoding(&EncodingFound::Utf8Bom));
+        assert!(shows_encoding(&EncodingFound::Windows1252) && shows_encoding(&EncodingFound::NotUtf8 { line: 1, byte: 1 }));
     }
 
     /// The note line and the key line draw their names in the data face, without the backticks.

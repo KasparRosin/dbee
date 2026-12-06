@@ -923,3 +923,52 @@ fn small_new_table_page(db: &dbee_testkit::TestDb) -> Ui {
     ui.frame();
     ui
 }
+
+// ---- ENCODING ---------------------------------------------------------------------------------
+
+/// A file that is not UTF-8 (armed): ENCODING stands first in the read-as row with nothing
+/// chosen, the note says which line and asks for the encoding, IMPORT is off with the same ask;
+/// its list is the engine's encodings, and a choice reads the file again.
+#[test]
+fn a_file_not_in_utf8_asks_for_its_encoding_and_reads_again_with_it() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = page_with(db, json!("notUtf8"));
+    assert_eq!(ui.value("import-encoding"), json!(null), "nothing chosen");
+    assert_eq!(ui.value("import-note"), json!("`prices.csv` isn't UTF-8 (line 3): choose its encoding."));
+    assert!(!enabled(&mut ui, "import-run"), "IMPORT waits for the encoding");
+    assert!(ui.drawn("import-encoding").right() <= ui.drawn("import-delimiter").left(), "ENCODING first");
+    ui.click("import-encoding");
+    ui.until("ENCODING's list", |ui| ui.tag("import-encoding-windows-1252").is_some());
+    for e in dbee_engine::cmd::import::ENCODINGS {
+        assert!(ui.tag(&format!("import-encoding-{e}")).is_some(), "{e} listed");
+    }
+    let seq = ui.document()["import"]["seq"].clone();
+    ui.click("import-encoding-windows-1252");
+    ui.until("the file read again", |ui| ui.document()["import"]["seq"] != seq && ui.document()["import"]["previewing"].is_null());
+}
+
+/// A file read as UTF-8 shows no ENCODING.
+#[test]
+fn a_utf8_file_shows_no_encoding() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = page_with(db, json!("table"));
+    assert!(ui.tag("import-encoding").is_none());
+}
+
+/// At 640 × 420 every control Tab reaches on the import page, the part that scrolls included
+/// (the read-as row, the FROM dropdowns), is brought into view when it gets the keyboard.
+#[test]
+fn tab_brings_each_control_of_the_small_page_into_view() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = small_page(db, "table");
+    ui.focus("import-file");
+    // Tags are clipped to what shows, so a control out of view is shorter than its 24.
+    let mut seen: Vec<(String, f64)> = Vec::new();
+    while seen.last().is_none_or(|(id, _)| id != "import-same-key-stop") && seen.len() < 40 {
+        let id = press(&mut ui, "Tab");
+        let shown = ui.tag(&id).map_or(0.0, |t| t["rect"][3].as_f64().unwrap_or(0.0));
+        seen.push((id, shown));
+    }
+    let hidden: Vec<&(String, f64)> = seen.iter().filter(|(_, h)| *h < 24.0).collect();
+    assert!(hidden.is_empty(), "out of view when focused: {hidden:?} (of {seen:?})");
+}
