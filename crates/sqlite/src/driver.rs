@@ -77,6 +77,10 @@ impl Connection for SqliteConnection {
         Box::pin(SqliteConnection::stream(self, sql, out))
     }
 
+    fn stream_literals<'a>(&'a self, sql: &'a str, out: RowsOut) -> DbFuture<'a, StreamEnd> {
+        Box::pin(SqliteConnection::stream_literals(self, sql, out))
+    }
+
     fn transaction(&self) -> BoxFuture<'_, TransactionState> {
         Box::pin(SqliteConnection::transaction(self))
     }

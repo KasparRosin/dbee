@@ -11,11 +11,10 @@ use std::time::{Duration, Instant};
 
 use dbee_config::{ConnectionConfig, DbKind};
 use dbee_core::{Cell, Column, ResultSet};
-use dbee_driver::transfer::{BATCH_BYTES, BATCH_ROWS, BATCHES_IN_FLIGHT, RowsMsg, RowsOut, StreamEnd, row_cost};
+use dbee_driver::transfer::{BATCH_BYTES, BATCH_ROWS, BATCHES_IN_FLIGHT, RowsIn, RowsMsg, RowsOut, StreamEnd, row_cost};
 use dbee_driver::{Connection, DbError, Purpose, QUERY_LIMITS, Target, TransactionState};
 use dbee_sqlite::{SqliteConnection, connect};
 use dbee_testkit::{Kind, TestTarget, repo_root, targets_of, unique};
-use tokio::sync::mpsc::Receiver;
 
 fn config(file: &Path) -> ConnectionConfig {
     ConnectionConfig { name: "test sqlite".into(), kind: DbKind::Sqlite, file: Some(file.to_path_buf()), ..ConnectionConfig::default() }
@@ -77,7 +76,7 @@ impl Got {
     }
 }
 
-async fn drain(rx: &mut Receiver<RowsMsg>, got: &mut Got) {
+async fn drain(rx: &mut RowsIn, got: &mut Got) {
     while let Some(msg) = rx.recv().await {
         match msg {
             RowsMsg::Columns(c) if got.columns.is_none() && got.batches.is_empty() => got.columns = Some(c),
@@ -190,7 +189,7 @@ async fn stream_refuses_a_row_over_the_cap() {
     goes_on(&c).await;
 }
 
-async fn until_full(rx: &Receiver<RowsMsg>) {
+async fn until_full(rx: &RowsIn) {
     let deadline = Instant::now() + Duration::from_secs(60);
     while rx.len() < BATCHES_IN_FLIGHT {
         assert!(Instant::now() < deadline, "the stream never filled the channel");

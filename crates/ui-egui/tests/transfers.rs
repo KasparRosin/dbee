@@ -867,6 +867,12 @@ fn a_disconnect_whose_export_outlives_the_wait_stays_connected_and_says_so() {
     menu(&mut ui, "File", "connection.close");
     assert_eq!(ui.value("dialog-ok"), json!("Disconnect anyway"));
     ui.click("dialog-ok");
+    // While the window waits for the export to stop: no question, still connected, and the
+    // footer says STOPPING where CANCEL was.
+    ui.until("STOPPING", |ui| ui.tag("status-stopping").is_some());
+    assert!(ui.inspect()["dialog"].is_null(), "nothing asked while it waits");
+    assert_eq!(ui.document()["screen"], "workspace", "still connected while it waits");
+    assert!(ui.tag("status-cancel").is_none(), "STOPPING stands in CANCEL's place");
     ui.until("the notice", |ui| ui.tag("notice").is_some());
     let said = ui.value("notice");
     let want = format!("It is still stopping, so dbee stayed connected to {name}: disconnect again once it has stopped.");
@@ -954,7 +960,7 @@ fn an_interrupted_replace_offers_undo() {
 
 /// Unarmed, the real `mysqldump` on mysql80 through Export Database…: the file holds the
 /// database's tables and every row (the first and the last customer), and no `CREATE DATABASE` or
-/// `USE` that would send an import elsewhere.
+/// `USE` that would send an import elsewhere; it ends with the tool's own line of a complete dump.
 #[test]
 fn a_mysql_database_exports_for_real_from_the_dialog() {
     let db = dbee_testkit::require_testdb!();
@@ -971,10 +977,12 @@ fn a_mysql_database_exports_for_real_from_the_dialog() {
     assert!(text.contains("CREATE TABLE `customers`") && text.contains("CREATE TABLE `orders`"), "the tables");
     assert!(text.contains("'customer1@example.com'") && text.contains("'customer500@example.com'"), "every row");
     assert!(!text.contains("CREATE DATABASE") && !text.lines().any(|l| l.starts_with("USE ")), "no database of its own");
+    let last = text.trim_end().lines().last().unwrap_or_default();
+    assert!(last.starts_with("-- Dump completed"), "the file ends as a complete dump does: {last}");
 }
 
 /// Unarmed, dbee's own SQLite dump through Export Database…: the file builds the seed's tables
-/// with every row in the sqlite3 shell's form.
+/// with every row in the sqlite3 shell's form, and ends with its COMMIT and the line of a complete dump.
 #[test]
 fn a_sqlite_database_exports_for_real_from_the_dialog() {
     let _db = dbee_testkit::require_testdb!();
@@ -994,6 +1002,11 @@ fn a_sqlite_database_exports_for_real_from_the_dialog() {
     let text = std::fs::read_to_string(&path).unwrap();
     assert!(text.contains("CREATE TABLE customers"), "the table");
     assert!(text.contains("'Customer 1'") && text.contains("'Customer 500'"), "every row");
+    assert!(
+        text.ends_with("COMMIT;\n-- dbee SQLite dump complete\n"),
+        "the file ends as a complete dump does: {:?}",
+        &text[text.len().saturating_sub(80)..]
+    );
 }
 
 /// The file name FILE ends in.
@@ -1439,16 +1452,29 @@ fn a_missing_tool_shows_the_block_and_look_again_finds_it() {
     ui.execute("test.fakeTransfer", json!({ "tools": "missing" }));
     database_dialog(&mut ui);
     assert_eq!(ui.value("dialog-tool")["state"], json!("missing"));
-    assert!(ui.texts().iter().any(|(_, g)| g.text().starts_with("dbee needs pg_dump 14 or newer for PostgreSQL 14.")), "the block's first line");
+    // The block draws the engine's tool state as given: read it back, not the fake's words.
+    let d = ui.document();
+    let state = d["tools"].as_array().and_then(|t| t.iter().find(|t| t["tools"]["family"] == "postgres")).map(|t| t["tools"].clone());
+    let state = state.unwrap_or_else(|| panic!("the tool state: {}", d["tools"]));
+    let (tool, at_least) = (state["needs"]["tool"].as_str().unwrap_or_default(), state["needs"]["atLeast"].as_str().unwrap_or_default());
+    let first = format!("dbee needs {tool} {at_least} or newer for PostgreSQL ");
+    assert!(ui.texts().iter().any(|(_, g)| g.text().starts_with(&first)), "the block's first line: {first}");
     let found = ui.value("dialog-tool-found");
-    assert!(found.as_str().is_some_and(|f| f.starts_with("Found: pg_dump ") && f.contains("older than 14")), "{found}");
-    assert_eq!(ui.value("dialog-install"), json!("sudo apt install postgresql-client-18"));
-    let note = ui.value("dialog-install-note");
-    assert!(note.as_str().is_some_and(|n| n.ends_with("From the PostgreSQL Apt Repository:")), "{note}");
+    let found_tool = state["found"][0]["tool"].as_str().unwrap_or_default();
+    assert!(
+        found.as_str().is_some_and(|f| f.starts_with(&format!("Found: {found_tool} ")) && f.contains(&format!("older than {at_least}"))),
+        "{found}"
+    );
+    assert_eq!(ui.value("dialog-install"), state["install"]["line"], "the install line as the engine gives it");
+    if let Some(repo) = state["install"]["repository"]["name"].as_str().filter(|_| state["install"]["repository"]["needed"] == true) {
+        let note = ui.value("dialog-install-note");
+        assert!(note.as_str().is_some_and(|n| n.ends_with(&format!("From the {repo}:"))), "{note}");
+    }
     assert!(!enabled(&mut ui, "dialog-ok"), "EXPORT off without a tool");
     let ok = ui.drawn("dialog-ok").center();
     ui.rest(ok);
-    assert!(ui.texts().iter().any(|(_, g)| g.text() == "dbee needs pg_dump 14 or newer."), "its reason on hover");
+    let why = format!("dbee needs {tool} {at_least} or newer.");
+    assert!(ui.texts().iter().any(|(_, g)| g.text() == why), "its reason on hover: {why}");
     ui.hover_away();
     ui.click("dialog-copy-install");
     ui.frame();

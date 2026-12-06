@@ -19,6 +19,9 @@ mod sqlite_export;
 mod sqlite_import;
 mod tools;
 
+#[cfg(feature = "fakes")]
+pub(crate) use tools::{install, misfit_words};
+
 use dbee_config::DbKind;
 use dbee_config::settings::{Folder, ToolFamily, load_folder};
 use dbee_core::TableRef;
@@ -106,7 +109,7 @@ pub(crate) const SPECS: &[CommandSpec] = &[
         label: "Open Database",
         menu: &[],
         shortcut: None,
-        params: "{connection?, database, force?, accept?}",
+        params: "{connection?, database, force?, accept?, confirm?}",
         enabled: connected,
         run: open_database,
         journal: false,
@@ -851,13 +854,14 @@ fn undo_interrupted(s: &mut Session, params: &Json) -> Result<Outcome, EngineErr
     Err(comes_later())
 }
 
-/// `{connection?, database, force?, accept?}`: the named open connection's (else the active
+/// `{connection?, database, force?, accept?, confirm?}`: the named open connection's (else the active
 /// one's) config with only `database` changed (on SQLite: `file`, `database` being the other
 /// file's absolute path), opened
 /// unsaved under a new id with the credentials the closing connection holds in memory, then the
 /// secret store's for the saved connection (whose rule does not compare the database). Asks
-/// `connection.close`'s one question first (`needsConfirm` `closeLoses`), unless `force` or
-/// `accept` names every loss pending.
+/// `connection.close`'s one question first (`needsConfirm` `closeLoses`), unless `force`,
+/// `accept` names every loss pending, or `confirm` is the question's token and the losses pending
+/// are still the ones it listed.
 fn open_database(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
     let id = needed_connection(s, params)?;
     let database = p::str(params, "database")?;
@@ -866,6 +870,7 @@ fn open_database(s: &mut Session, params: &Json) -> Result<Outcome, EngineError>
     }
     let force = p::bool_or(params, "force", false)?;
     let accept = super::connection::accepted(params)?;
+    let confirm = p::opt_str(params, "confirm")?;
     // A SQLite connection is one file: OPEN names another file, as an import into a new file made
     // it, by its absolute path.
     let file = if s.state.connection(Which::Id(id)).is_some_and(|c| c.config.kind == DbKind::Sqlite) {
@@ -880,7 +885,8 @@ fn open_database(s: &mut Session, params: &Json) -> Result<Outcome, EngineError>
     if !force {
         // Closing the connection rolls back a transaction on it: accepting it is enough, and the
         // question says so.
-        super::connection::close_questions(s, id, &format!("Open {database}?"), &accept, false).map_err(|e| rolls_back(e, database))?;
+        super::connection::close_questions(s, id, &format!("Open {database}?"), &accept, confirm, false)
+            .map_err(|e| rolls_back(e, database))?;
     }
     let c = s.state.connection(Which::Id(id)).ok_or_else(|| bad("no open connection"))?;
     let config = match file {

@@ -31,8 +31,8 @@ use serde_json::{Map, json};
 
 use super::{Failed, Progress, ServerError, Started, Step, TransferError, TransferFrom, TransferKind, Warning, WarningCode, Words};
 use crate::cmd::database::{
-    Cause, DatabaseError, Dependent, DumpKind, DumpSource, FileFacts, ForeignKeyFails, FormatFit, InstallHint, Leftover, MadeBy, ObjectCounts,
-    Refusal, Replaced, Repository, ToolChosen, ToolFailed, ToolFound, ToolNeed, ToolState, Versions,
+    Cause, DatabaseError, Dependent, DumpKind, DumpSource, FileFacts, ForeignKeyFails, FormatFit, Leftover, MadeBy, ObjectCounts, Refusal, Replaced,
+    ToolChosen, ToolFailed, ToolFound, ToolNeed, ToolState, Versions,
 };
 use crate::cmd::import::{
     CellProblem, DateOrder, Decimal, EncodingFound, FileColumn, FileFormat, Formats, ImportDraft, ImportInto, Mapping, NewColumn, NewTable, SameKey,
@@ -118,7 +118,7 @@ const KNOWN: &[Cause] = &[
 ];
 
 const PREVIEWS: &[&str] = &["table", "newTable", "notUtf8", "problems", "needsValue"];
-const TOOLS: &[&str] = &["found", "missing", "sandboxed", "refused", "picked", "notTrusted", "notAnswered"];
+const TOOLS: &[&str] = &["found", "missing", "unknownSystem", "noVersion", "sandboxed", "refused", "picked", "notTrusted", "notAnswered"];
 const FACTS: &[&str] = &["plain", "archive", "dataOnly", "compressed", "incomplete", "mismatch", "olderTarget"];
 
 /// A session's fakes, once `test.fakeTransfer` armed them.
@@ -532,10 +532,13 @@ fn dump_tool(family: ToolFamily) -> &'static str {
 /// The tool an archive's import needs.
 const RESTORE: &str = "pg_restore";
 
-/// A [`ToolState`] for `tool` as `database.findTools` would find it, for case `case` of [`TOOLS`].
+/// A [`ToolState`] for `tool` as `database.findTools` would find it on Ubuntu 26.04, for case
+/// `case` of [`TOOLS`], built by the real rules: `install` by `install_hint` (`unknownSystem`: a
+/// system dbee knows no package of), a misfit's words as the real search words them.
 fn tool_state(case: &str, family: ToolFamily, server: &str, tool: &str) -> ToolState {
+    use dbee_dump::tools::{Misfit, Os, OsRelease, Version, install_hint};
     let at_least = needed(family, server);
-    let other_family = |name: &str| Some(Words::new("otherFamily", format!("{name}'s, not the server's")));
+    let other_family = |is: ToolFamily| Some(cmd::database::misfit_words(&Misfit::WrongFamily { is, needed: family }));
     let (fitting, other) = match family {
         ToolFamily::Postgres => {
             let older = at_least.parse::<u32>().map_or(13, |m| m.saturating_sub(1).max(9));
@@ -546,7 +549,7 @@ fn tool_state(case: &str, family: ToolFamily, server: &str, tool: &str) -> ToolS
                     version: format!("{older}.22"),
                     path: format!("/usr/lib/postgresql/{older}/bin/{tool}"),
                     fits: false,
-                    why: Some(Words::new("tooOld", format!("older than {at_least}"))),
+                    why: Some(cmd::database::misfit_words(&Misfit::OlderThan(at_least.clone()))),
                 },
             )
         }
@@ -557,7 +560,7 @@ fn tool_state(case: &str, family: ToolFamily, server: &str, tool: &str) -> ToolS
                 version: "11.8.3".into(),
                 path: "/usr/bin/mariadb-dump".into(),
                 fits: false,
-                why: other_family("MariaDB"),
+                why: other_family(ToolFamily::Mariadb),
             },
         ),
         ToolFamily::Mariadb => (
@@ -567,11 +570,18 @@ fn tool_state(case: &str, family: ToolFamily, server: &str, tool: &str) -> ToolS
                 version: "8.4.6".into(),
                 path: "/usr/bin/mysqldump".into(),
                 fits: false,
-                why: other_family("MySQL"),
+                why: other_family(ToolFamily::Mysql),
             },
         ),
     };
     let chosen = |picked: bool| Some(ToolChosen { tool: fitting.tool.clone(), version: fitting.version.clone(), path: fitting.path.clone(), picked });
+    // The other MySQL-family client, found in `/usr/bin`, is the package manager's.
+    let other_installed = family != ToolFamily::Postgres;
+    let hint = |id: &str, version_id: &str| {
+        let release = OsRelease { id: id.into(), version_id: version_id.into() };
+        let needs = Version::parse(&at_least).unwrap_or(Version { major: 0, minor: 0, patch: 0 });
+        Some(cmd::database::install(install_hint(Os::Linux, Some(&release), family, needs, other_installed)))
+    };
     let base = ToolState {
         family: family.as_str().into(),
         needs: ToolNeed { tool: tool.into(), at_least: at_least.clone() },
@@ -579,36 +589,13 @@ fn tool_state(case: &str, family: ToolFamily, server: &str, tool: &str) -> ToolS
         ..ToolState::default()
     };
     match case {
-        "missing" => ToolState {
-            found: vec![other],
-            install: Some(match family {
-                ToolFamily::Postgres => InstallHint {
-                    os: "Ubuntu".into(),
-                    os_version: "26.04".into(),
-                    line: "sudo apt install postgresql-client-18".into(),
-                    repository: Some(Repository { name: "PostgreSQL Apt Repository".into(), needed: true }),
-                    distro_gives: Some("PostgreSQL 16".into()),
-                    conflicts: None,
-                },
-                ToolFamily::Mysql => InstallHint {
-                    os: "Ubuntu".into(),
-                    os_version: "26.04".into(),
-                    line: "sudo apt install mysql-client".into(),
-                    repository: None,
-                    distro_gives: Some("MySQL 26.10".into()),
-                    conflicts: Some("mariadb-client".into()),
-                },
-                ToolFamily::Mariadb => InstallHint {
-                    os: "Ubuntu".into(),
-                    os_version: "26.04".into(),
-                    line: "sudo apt install mariadb-client".into(),
-                    repository: None,
-                    distro_gives: Some("MariaDB 13.0".into()),
-                    conflicts: Some("mysql-client".into()),
-                },
-            }),
-            ..base
-        },
+        "missing" => ToolState { found: vec![other], install: hint("ubuntu", "26.04"), ..base },
+        "unknownSystem" => ToolState { found: vec![other], install: hint("solus", "4.7"), ..base },
+        "noVersion" => {
+            let silent =
+                ToolFound { version: String::new(), fits: false, why: Some(cmd::database::misfit_words(&Misfit::NoVersion)), ..fitting.clone() };
+            ToolState { found: vec![silent, other], install: hint("ubuntu", "26.04"), ..base }
+        }
         "sandboxed" => ToolState {
             sandboxed: true,
             refusal: Some(Refusal {
@@ -632,13 +619,15 @@ fn tool_state(case: &str, family: ToolFamily, server: &str, tool: &str) -> ToolS
         // The fitting tool lies in a folder others may write to: listed, never run, nothing chosen.
         "notTrusted" => {
             let folder = fitting.path.rsplit_once('/').map_or("", |(f, _)| f).to_owned();
-            let why = Words::new("notTrusted", format!("not run: {folder} is writable by others"));
-            ToolState { found: vec![ToolFound { version: String::new(), fits: false, why: Some(why), ..fitting }, other], ..base }
+            let why = cmd::database::misfit_words(&Misfit::NotTrusted(format!("{folder} is writable by others")));
+            let untrusted = ToolFound { version: String::new(), fits: false, why: Some(why), ..fitting.clone() };
+            ToolState { found: vec![untrusted, other], install: hint("ubuntu", "26.04"), ..base }
         }
         // The fitting tool did not answer `--version` in time: nothing chosen, nothing kept.
         "notAnswered" => {
-            let why = Words::new("notAnswered", "did not answer in time; LOOK AGAIN asks it again");
-            ToolState { found: vec![ToolFound { version: String::new(), fits: false, why: Some(why), ..fitting }, other], ..base }
+            let why = cmd::database::misfit_words(&Misfit::NoAnswer);
+            let silent = ToolFound { version: String::new(), fits: false, why: Some(why), ..fitting.clone() };
+            ToolState { found: vec![silent, other], install: hint("ubuntu", "26.04"), ..base }
         }
         _ => ToolState { chosen: chosen(case == "picked"), found: vec![fitting, other], ..base },
     }

@@ -1246,13 +1246,45 @@ fn open_database_is_registered_and_needs_a_connection() {
     }
 }
 
+/// A confirmation covers what its question showed: the question's `confirm` token, sent back,
+/// closes only while the losses pending are still the ones it listed; else the question comes
+/// again with the new list.
+#[test]
+fn a_confirmation_covers_what_the_question_showed() {
+    let token = |e: &EngineError| e.data()["confirm"].as_str().map(str::to_owned).unwrap_or_else(|| panic!("no token: {}", e.data()));
+    let mut s = m4_session(false);
+    pending(&mut s, &["queryText"]);
+    let first = token(&s.execute("connection.close", json!({})).unwrap_err());
+    // One tab with text has become two: asked again.
+    pending(&mut s, &["queryText"]);
+    let e = s.execute("connection.close", json!({ "confirm": first })).unwrap_err();
+    assert_eq!(e.code(), "needsConfirm");
+    assert_eq!(s.state.connections.len(), 1);
+    let second = token(&e);
+    assert_ne!(first, second);
+    assert_eq!(s.execute("connection.close", json!({ "confirm": second })).map(|o| matches!(o, Outcome::Done(_))), Ok(true));
+    // A transfer that ended while another started: not the one the question named.
+    let mut s = m4_session(false);
+    pending(&mut s, &["transferRunning"]);
+    let asked = token(&s.execute("connection.close", json!({})).unwrap_err());
+    s.state.transfers.clear();
+    pending(&mut s, &["transferRunning"]);
+    if let Some(t) = s.state.transfers.first_mut() {
+        t.job = crate::JobId(78);
+    }
+    let e = s.execute("connection.close", json!({ "confirm": asked })).unwrap_err();
+    assert_eq!(e.code(), "needsConfirm");
+    assert!(s.state.transfers.iter().all(|t| !t.stop.is_set()), "nothing stopped");
+    assert!(matches!(s.execute("connection.close", json!({ "confirm": 7 })), Err(EngineError::BadParams { .. })));
+}
+
 /// `connection.close`'s question, asked through `close_questions` with another sentence, as
 /// `connection.openDatabase` asks it, and by `connection.close`: the same code, `data` and words
 /// after the sentence.
 #[test]
 fn close_questions_are_one_function() {
     use crate::cmd::connection::close_questions;
-    let asked = |s: &Session| close_questions(s, s.state.connections[0].id, "Open shop_new?", &[], false).err();
+    let asked = |s: &Session| close_questions(s, s.state.connections[0].id, "Open shop_new?", &[], None, false).err();
     let same = |s: &mut Session| {
         let f = asked(s).expect("a question");
         let c = s.execute("connection.close", json!({})).expect_err("a question");
@@ -1272,10 +1304,10 @@ fn close_questions_are_one_function() {
     same(&mut s);
     // With `ending`, only a transfer is asked about.
     let id = s.state.connections[0].id;
-    assert!(close_questions(&s, id, "Open shop_new?", &[], true).is_err());
-    assert!(close_questions(&s, id, "Open shop_new?", &["transferRunning"], true).is_ok());
+    assert!(close_questions(&s, id, "Open shop_new?", &[], None, true).is_err());
+    assert!(close_questions(&s, id, "Open shop_new?", &["transferRunning"], None, true).is_ok());
     s.state.transfers.clear();
-    assert_eq!(close_questions(&s, id, "Open shop_new?", &[], true), Ok(true));
+    assert_eq!(close_questions(&s, id, "Open shop_new?", &[], None, true), Ok(true));
     assert!(matches!(s.execute("connection.close", json!({ "force": true })), Ok(Outcome::Done(_))));
     assert!(s.state.connections.is_empty());
 }

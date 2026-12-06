@@ -268,7 +268,7 @@ pub(crate) const SPECS: &[CommandSpec] = &[
         label: "Disconnect",
         menu: &["File"],
         shortcut: Some("Ctrl+Shift+Q"),
-        params: "{connection?, force?, accept?: [\"transferRunning\", \"openTransaction\", \"queryText\", \"stagedEdits\"], end?: \"commit\" or \"rollback\"}",
+        params: "{connection?, force?, confirm?: \"<the question's confirm>\", accept?: [\"transferRunning\", \"openTransaction\", \"queryText\", \"stagedEdits\"], end?: \"commit\" or \"rollback\"}",
         enabled: connected,
         run: close,
         journal: true,
@@ -1754,8 +1754,10 @@ fn refresh(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
 /// everything the close would lose ([`close_questions`]: `needsConfirm` [`Need::CloseLoses`]), and
 /// stops nothing: a running transfer, a transaction on its query session (open, failed or
 /// unknown), the text of its query tabs, the staged edits of its table tabs. It goes ahead only
-/// when `accept` names every loss pending at that moment; `end` (`"commit"` or `"rollback"`)
-/// accepts the transaction, the text and the edits, never a transfer.
+/// when `confirm` is the question's own `confirm` and the losses pending are still the ones it
+/// listed (else the question comes again, with the new list), or when `accept` names the kind of
+/// every loss pending at that moment; `end` (`"commit"` or `"rollback"`) accepts the transaction,
+/// the text and the edits, never a transfer.
 ///
 /// With a transaction accepted it is a job that ends the transaction first (`end`, else a
 /// rollback), and closes unless that fails ([`query::end_then_close`]). Its tabs close, which is
@@ -1768,11 +1770,12 @@ fn close(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
     let force = p::bool_or(params, "force", false)?;
     let mut end = End::param(params)?;
     let accept = accepted(params)?;
+    let confirm = p::opt_str(params, "confirm")?;
     let id = needed_connection(s, params)?;
     let c = s.state.connection(Which::Id(id)).ok_or_else(|| disabled(NOT_CONNECTED))?;
     if !force {
         let question = format!("Disconnect from {}?", c.config.display_name());
-        let in_transaction = close_questions(s, id, &question, &accept, end.is_some())?;
+        let in_transaction = close_questions(s, id, &question, &accept, confirm, end.is_some())?;
         if in_transaction && end.is_none() {
             end = Some(End::Rollback);
         }
@@ -1855,13 +1858,32 @@ impl Loss {
 /// the whole list. `connection.close` asks it unless `force`. A connection that is not open asks
 /// nothing.
 /// The losses `accept` names are answered. Once every one is: whether a transaction is among them.
-pub(crate) fn close_questions(s: &Session, id: ConnectionId, question: &str, accept: &[&str], ending: bool) -> Result<bool, EngineError> {
+/// Also answered by `confirm`: the `confirm` of an earlier question ([`losses_token`]), which
+/// answers every loss while the losses pending are the ones it listed.
+pub(crate) fn close_questions(
+    s: &Session,
+    id: ConnectionId,
+    question: &str,
+    accept: &[&str],
+    confirm: Option<&str>,
+    ending: bool,
+) -> Result<bool, EngineError> {
     let losses = close_losses(s, id);
-    let covered = |l: &Loss| accept.contains(&l.what()) || (ending && !matches!(l, Loss::TransferRunning { .. }));
+    let confirmed = confirm.is_some_and(|t| t == losses_token(id, &losses));
+    let covered = |l: &Loss| confirmed || accept.contains(&l.what()) || (ending && !matches!(l, Loss::TransferRunning { .. }));
     if !losses.iter().all(covered) {
         return Err(close_loses(id, losses, question));
     }
     Ok(losses.iter().any(|l| matches!(l, Loss::OpenTransaction { .. })))
+}
+
+/// What a question about `losses` on connection `id` showed, as a short token (its `confirm`): the
+/// same losses give the same token, other ones (another transfer, more tabs with text) another.
+pub fn losses_token(id: ConnectionId, losses: &[Loss]) -> String {
+    let text = serde_json::to_string(&(id, losses)).unwrap_or_default();
+    // FNV-1a, 64 bits: a fingerprint against a list changed meanwhile, not a secret.
+    let hash = text.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
+    format!("{hash:016x}")
 }
 
 /// The question of [`close_questions`] for `losses`: its sentence says each one after `question`.

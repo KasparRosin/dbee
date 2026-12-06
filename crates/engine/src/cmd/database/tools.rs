@@ -106,7 +106,7 @@ pub(crate) fn look(search: &Search, ask: &Ask) -> Looked {
             version: f.reported.as_ref().map(|r| r.text.clone()).unwrap_or_default(),
             path: f.path_of(&f.tool).display().to_string(),
             fits: m.is_none(),
-            why: m.as_ref().map(|m| Words::new(misfit_code(m), m.why())),
+            why: m.as_ref().map(misfit_words),
         })
         .collect();
     let tool = chosen.and_then(|i| search.found.get(i)).cloned();
@@ -229,6 +229,11 @@ pub(super) fn chosen_of(tool: &Found) -> ToolChosen {
     }
 }
 
+/// Why a found tool does not fit, as `ToolFound.why` says it.
+pub(crate) fn misfit_words(m: &Misfit) -> Words {
+    Words::new(misfit_code(m), m.why())
+}
+
 /// The word code of a misfit.
 fn misfit_code(m: &Misfit) -> &'static str {
     match m {
@@ -241,7 +246,7 @@ fn misfit_code(m: &Misfit) -> &'static str {
 }
 
 /// The table's hint as the engine answers it.
-pub(super) fn install(hint: Hint) -> InstallHint {
+pub(crate) fn install(hint: Hint) -> InstallHint {
     InstallHint {
         os: hint.os,
         os_version: hint.os_version,

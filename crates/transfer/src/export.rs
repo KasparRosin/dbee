@@ -13,10 +13,9 @@ use dbee_core::formats::csv::{CsvOptions, CsvWriter};
 use dbee_core::formats::json::JsonWriter;
 use dbee_core::formats::jsonl::JsonLinesWriter;
 use dbee_core::{Cell, Column, ColumnInfo};
-use dbee_driver::transfer::{Progress, RowsMsg};
+use dbee_driver::transfer::{Progress, RowsIn, RowsMsg};
 use dbee_sql::Dialect;
 use dbee_sql::export::{InsertError, InsertWriter};
-use tokio::sync::mpsc::Receiver;
 
 /// The format a file is written in.
 #[derive(Clone, Debug, PartialEq)]
@@ -28,10 +27,13 @@ pub enum Format {
     JsonLines,
     /// `INSERT` statements into `table` in `dialect`'s literals. `columns` are what the catalog
     /// knows of the result's columns, matched by name; a column it lacks is written by its class.
+    /// With `literals`, each cell is already its value's literal, as the driver's
+    /// `Connection::stream_literals` sends it, and is written as it is.
     Sql {
         dialect: Dialect,
         table: String,
         columns: Vec<ColumnInfo>,
+        literals: bool,
     },
 }
 
@@ -50,7 +52,11 @@ impl Writer {
         let (named, renamed) = match format {
             Format::Csv(_) => (None, Vec::new()),
             _ => {
-                let (names, renamed) = one_name_each(columns.iter().map(|c| c.name.as_str()));
+                let dialect = match format {
+                    Format::Sql { dialect, .. } => Some(*dialect),
+                    _ => None,
+                };
+                let (names, renamed) = one_name_each(columns.iter().map(|c| c.name.as_str()), dialect);
                 let named: Vec<Column> = columns.iter().zip(names).map(|(c, name)| Column { name, ..c.clone() }).collect();
                 (Some(named), renamed)
             }
@@ -68,7 +74,7 @@ impl Writer {
                 Writer::Json(w)
             }
             Format::JsonLines => Writer::JsonLines(JsonLinesWriter::new(columns)),
-            Format::Sql { dialect, table, columns: known } => {
+            Format::Sql { dialect, table, columns: known, literals } => {
                 let infos = columns
                     .iter()
                     .map(|c| {
@@ -81,7 +87,7 @@ impl Writer {
                         })
                     })
                     .collect();
-                Writer::Sql(InsertWriter::new(*dialect, table, infos).map_err(invalid)?)
+                Writer::Sql(InsertWriter::new(*dialect, table, infos).map_err(invalid)?.literal_cells(*literals))
             }
         };
         Ok((writer, renamed))
@@ -119,27 +125,32 @@ fn result_type_sql(dialect: Dialect, type_label: &str) -> String {
 }
 
 /// One name per column: a name met again becomes `<name>_<n>`, `n` the first from 2 up that
-/// gives a name no other column has. The names, and each renamed column's `(old, new)`.
-pub fn one_name_each<'a>(names: impl Iterator<Item = &'a str>) -> (Vec<String>, Vec<(String, String)>) {
+/// gives a name no other column has. With a `dialect` (an SQL file), names are compared as its
+/// engine compares column names ([`Dialect::column_key`]: MySQL and SQLite ignore case) and a new
+/// name is kept within its engine's limit ([`Dialect::name_with_suffix`]); without one (JSON
+/// keys), exactly. The names, and each renamed column's `(old, new)`.
+pub fn one_name_each<'a>(names: impl Iterator<Item = &'a str>, dialect: Option<Dialect>) -> (Vec<String>, Vec<(String, String)>) {
+    let key = |name: &str| dialect.map_or_else(|| name.to_owned(), |d| d.column_key(name));
     let given: Vec<&str> = names.collect();
-    let mut taken: std::collections::HashSet<String> = given.iter().map(|n| (*n).to_owned()).collect();
+    let mut taken: std::collections::HashSet<String> = given.iter().map(|n| key(n)).collect();
     let mut seen = std::collections::HashSet::new();
     let mut renamed = Vec::new();
     let out = given
         .iter()
         .map(|name| {
-            if seen.insert(*name) {
+            if seen.insert(key(name)) {
                 return (*name).to_owned();
             }
             let mut n = 2u64;
             let new = loop {
-                let candidate = format!("{name}_{n}");
-                if !taken.contains(&candidate) {
+                let suffix = format!("_{n}");
+                let candidate = dialect.map_or_else(|| format!("{name}{suffix}"), |d| d.name_with_suffix(name, &suffix));
+                if !taken.contains(&key(&candidate)) {
                     break candidate;
                 }
                 n = n.saturating_add(1);
             };
-            taken.insert(new.clone());
+            taken.insert(key(&new));
             renamed.push(((*name).to_owned(), new.clone()));
             new
         })
@@ -179,13 +190,7 @@ pub enum Ended {
 /// the format's closing text goes out (JSON's `]`, SQL's last `;`). Blocking: run it where a
 /// thread may wait (`spawn_blocking`). A write that fails ends it with that error, as does a value
 /// the format cannot write (kind `InvalidData`); the caller then drops `rx`, and the stream ends.
-pub fn write_rows<W: Write>(
-    rx: &mut Receiver<RowsMsg>,
-    out: &mut W,
-    format: Format,
-    progress: &Progress,
-    stopped: &dyn Fn() -> bool,
-) -> std::io::Result<Ended> {
+pub fn write_rows<W: Write>(rx: &mut RowsIn, out: &mut W, format: Format, progress: &Progress, stopped: &dyn Fn() -> bool) -> std::io::Result<Ended> {
     let mut sink = Counting { out, bytes: 0 };
     let mut writer: Option<Writer> = None;
     let mut written = Written::default();
@@ -259,20 +264,21 @@ mod tests {
     }
 
     /// The writer's view of a stream that sends `msgs` and ends.
-    fn stream(msgs: Vec<RowsMsg>) -> Receiver<RowsMsg> {
-        let (tx, rx) = tokio::sync::mpsc::channel(msgs.len().max(1));
+    fn stream(msgs: Vec<RowsMsg>) -> RowsIn {
+        assert!(msgs.len() <= dbee_driver::transfer::BATCHES_IN_FLIGHT, "the channel holds them all");
+        let (tx, rx) = RowsOut::channel();
         for m in msgs {
-            tx.try_send(m).unwrap();
+            tx.blocking_send(m, &|| false).unwrap();
         }
         rx
     }
 
     #[test]
     fn a_repeated_name_gets_the_first_free_suffix() {
-        let (names, renamed) = one_name_each(["a", "a", "a_2", "b", "a"].into_iter());
+        let (names, renamed) = one_name_each(["a", "a", "a_2", "b", "a"].into_iter(), None);
         assert_eq!(names, ["a", "a_3", "a_2", "b", "a_4"]);
         assert_eq!(renamed, [("a".to_owned(), "a_3".to_owned()), ("a".to_owned(), "a_4".to_owned())]);
-        assert_eq!(one_name_each(["x", "y"].into_iter()), (vec!["x".to_owned(), "y".to_owned()], Vec::new()));
+        assert_eq!(one_name_each(["x", "y"].into_iter(), None), (vec!["x".to_owned(), "y".to_owned()], Vec::new()));
     }
 
     #[test]
@@ -328,14 +334,40 @@ mod tests {
         };
         assert_eq!(write(Format::Json), "[\n  {\"id\": 1},\n  {\"id\": null}\n]\n");
         assert_eq!(write(Format::JsonLines), "{\"id\": 1}\n{\"id\": null}\n");
-        let sql = Format::Sql { dialect: Dialect::Sqlite, table: "t".into(), columns: Vec::new() };
+        let sql = Format::Sql { dialect: Dialect::Sqlite, table: "t".into(), columns: Vec::new(), literals: false };
         assert_eq!(write(sql), "INSERT INTO \"t\" (\"id\") VALUES\n  (1),\n  (NULL);\n");
         // A value SQL cannot write is InvalidData, not a file's error.
         let bin = vec![dbee_core::Column { name: "b".into(), class: dbee_core::TypeClass::Binary, ..dbee_core::Column::default() }];
         let mut rx = stream(vec![RowsMsg::Columns(bin), RowsMsg::Batch(vec![vec![Some("zz".into())]])]);
-        let sql = Format::Sql { dialect: Dialect::MySql, table: "t".into(), columns: Vec::new() };
+        let sql = Format::Sql { dialect: Dialect::MySql, table: "t".into(), columns: Vec::new(), literals: false };
         let e = write_rows(&mut rx, &mut Vec::new(), sql, &Progress::default(), &|| false).unwrap_err();
         assert_eq!(e.kind(), std::io::ErrorKind::InvalidData, "{e}");
+    }
+
+    /// A name met again is compared as the file's engine compares column names (MySQL and SQLite
+    /// ignore case), and a new name stays within the engine's length for a name.
+    #[test]
+    fn repeated_names_are_renamed_as_the_dialect_compares_them() {
+        let names = |names: &[&str], format: Format| {
+            let columns: Vec<dbee_core::Column> = names.iter().map(|n| dbee_core::Column::untyped(n)).collect();
+            let mut out = Vec::new();
+            let w = write_rows(&mut stream(vec![RowsMsg::Columns(columns)]), &mut out, format, &Progress::default(), &|| false).unwrap();
+            let Ended::StreamEnded(w) = w else { panic!("stopped") };
+            w.renamed
+        };
+        let sql = |dialect| Format::Sql { dialect, table: "t".into(), columns: Vec::new(), literals: false };
+        let pair = |a: &str, b: &str| (a.to_owned(), b.to_owned());
+        for dialect in [Dialect::MySql, Dialect::Sqlite] {
+            assert_eq!(names(&["a", "A", "a_2"], sql(dialect)), [pair("A", "A_3")], "{dialect:?}");
+        }
+        assert!(names(&["a", "A"], sql(Dialect::Postgres)).is_empty(), "Postgres keeps a quoted name's case");
+        assert!(names(&["a", "A"], Format::Json).is_empty(), "JSON keys are exact");
+        // MySQL names hold 64 characters, Postgres's 63 bytes.
+        let long = "é".repeat(64);
+        let renamed = names(&[&long, &long], sql(Dialect::MySql));
+        assert_eq!(renamed, [pair(&long, &format!("{}_2", "é".repeat(62)))]);
+        let renamed = names(&[&long, &long], sql(Dialect::Postgres));
+        assert_eq!(renamed, [pair(&long, &format!("{}_2", "é".repeat(30)))]);
     }
 
     /// A file that fails mid-way: its error, and the stream's sender sees the receiver go.

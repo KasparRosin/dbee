@@ -42,6 +42,11 @@ const BROWSE_AUTOCOMMIT: &str = "SET SESSION autocommit = 1";
 /// A transfer's connection commits only when the transfer does.
 const TRANSFER_AUTOCOMMIT: &str = "SET SESSION autocommit = 0";
 
+/// How long the server waits, while it sends a result, for the client to take more: an hour where
+/// its default is 60 seconds. A stream stops reading while its writer is behind (a slow disk or
+/// network share), and the server would end the connection after the default.
+const LONG_WRITES: &str = "SET SESSION net_write_timeout = 3600";
+
 /// Has the server report, in each OK packet, the database a statement made current.
 const TRACK_SCHEMA: &str = "SET SESSION session_track_schema = ON";
 
@@ -104,6 +109,8 @@ pub(crate) struct Session {
     /// The server reports, in its OK packets, the database each statement makes current. Off for
     /// good once a statement of the user's names `session_track`: it may have turned the reports off.
     tracks_schema: bool,
+    /// The server waits [`LONG_WRITES`] for a stream's reader, set before the session's first stream.
+    long_writes: bool,
     /// The address a direct connection reached; `None` through a tunnel.
     reached: Option<SocketAddr>,
     /// What the last command's OK packets said of read-only mode ([`crate::guard`]).
@@ -183,6 +190,7 @@ impl Session {
             tls: config,
             used_server_key,
             tracks_schema: false,
+            long_writes: false,
             reached,
             mode: ModeReport::Silent,
             backslash_escapes: true,
@@ -205,6 +213,10 @@ impl Session {
     /// Run `sql` as one `COM_QUERY` and stream its one result set into `out`
     /// ([`result::stream_result`]); the rows sent.
     pub(crate) async fn stream(&mut self, sql: &str, out: &RowsOut) -> Result<Streamed, DbError> {
+        if !self.long_writes {
+            self.query(LONG_WRITES, QUERY_LIMITS).await?;
+            self.long_writes = true;
+        }
         self.send_query(sql).await?;
         let mut said = Said::default();
         let answer = result::stream_result(&mut self.packets, self.caps, self.flavor, self.extended_metadata, out, &mut said).await;
@@ -677,6 +689,7 @@ mod tests {
             tls: None,
             used_server_key: false,
             tracks_schema: true,
+            long_writes: false,
             reached: None,
             mode: ModeReport::Silent,
             backslash_escapes: true,

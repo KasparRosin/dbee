@@ -84,7 +84,15 @@ pub(crate) enum CellText<'a> {
     Text(&'a [u8]),
     /// Bytes, written `X'…'` in uppercase hex.
     Blob(&'a [u8]),
+    /// Text as a SQL literal: `'…'`, each `'` doubled.
+    Quoted(&'a str),
+    /// Text that is not UTF-8 or holds a NUL, as a SQL literal of its bytes: `CAST(X'…' AS TEXT)`.
+    CastText(&'a [u8]),
 }
+
+/// What [`CellText::CastText`] adds around its hex.
+const CAST_HEAD: &str = "CAST(X'";
+const CAST_TAIL: &str = "' AS TEXT)";
 
 /// The length of U+FFFD in UTF-8, which stands for each invalid sequence.
 const REPLACEMENT_LEN: usize = '\u{FFFD}'.len_utf8();
@@ -98,6 +106,8 @@ impl CellText<'_> {
                 sum.saturating_add(chunk.valid().len()).saturating_add(replaced)
             }),
             CellText::Blob(bytes) => bytes.len().saturating_mul(2).saturating_add(3),
+            CellText::Quoted(text) => text.len().saturating_add(text.matches('\'').count()).saturating_add(2),
+            CellText::CastText(bytes) => bytes.len().saturating_mul(2).saturating_add(CAST_HEAD.len() + CAST_TAIL.len()),
         }
     }
 
@@ -105,18 +115,34 @@ impl CellText<'_> {
         match self {
             CellText::Number(text) => text,
             CellText::Text(bytes) => String::from_utf8_lossy(bytes).into_owned(),
-            CellText::Blob(bytes) => {
-                let mut text = String::with_capacity(bytes.len().saturating_mul(2).saturating_add(3));
-                text.push_str("X'");
-                for &b in bytes {
-                    text.push(hex_digit(b >> 4));
-                    text.push(hex_digit(b & 0x0F));
+            CellText::Blob(bytes) => hex_between("X'", bytes, "'"),
+            CellText::Quoted(text) => {
+                let mut out = String::with_capacity(self.len());
+                out.push('\'');
+                for piece in text.split_inclusive('\'') {
+                    out.push_str(piece);
+                    if piece.ends_with('\'') {
+                        out.push('\'');
+                    }
                 }
-                text.push('\'');
-                text
+                out.push('\'');
+                out
             }
+            CellText::CastText(bytes) => hex_between(CAST_HEAD, bytes, CAST_TAIL),
         }
     }
+}
+
+/// `bytes` in uppercase hex between `head` and `tail`.
+fn hex_between(head: &str, bytes: &[u8], tail: &str) -> String {
+    let mut text = String::with_capacity(bytes.len().saturating_mul(2).saturating_add(head.len() + tail.len()));
+    text.push_str(head);
+    for &b in bytes {
+        text.push(hex_digit(b >> 4));
+        text.push(hex_digit(b & 0x0F));
+    }
+    text.push_str(tail);
+    text
 }
 
 /// The uppercase hex digit of `n`, which is below 16.
@@ -252,6 +278,26 @@ mod tests {
                 prop_assert!(text[2..text.len() - 1].bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_lowercase()));
             } else {
                 prop_assert_eq!(text, String::from_utf8_lossy(&bytes).into_owned());
+            }
+        }
+
+        /// A text value's SQL literal: its length is its text's, and `'…'` holds the text with each
+        /// quote doubled; bytes that are not UTF-8 or hold a NUL go as hex.
+        #[test]
+        fn a_literals_length_is_its_texts(bytes in mostly_text()) {
+            let cell = match std::str::from_utf8(&bytes) {
+                Ok(text) if !text.contains('\0') => CellText::Quoted(text),
+                _ => CellText::CastText(&bytes),
+            };
+            let quoted = matches!(cell, CellText::Quoted(_));
+            let len = cell.len();
+            let text = cell.into_string();
+            prop_assert_eq!(len, text.len());
+            if quoted {
+                let inner = &text[1..text.len() - 1];
+                prop_assert_eq!(inner.replace("''", "'").into_bytes(), bytes);
+            } else {
+                prop_assert!(text.starts_with("CAST(X'") && text.ends_with("' AS TEXT)"));
             }
         }
 

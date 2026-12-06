@@ -260,7 +260,7 @@ fn table_bar_tags(
     words: (&str, &str),
     why: (Option<&str>, Option<&str>, Option<&str>),
     (open, narrow): (bool, bool),
-    export: &ExportCell,
+    (export, import_off): (&ExportCell, Option<&str>),
 ) -> Option<(&'static str, Json)> {
     let (rows, count) = words;
     let (refresh_blocked, add_blocked, count_blocked) = why;
@@ -305,7 +305,11 @@ fn table_bar_tags(
         tags.tag_value("table-loading", &r, "Loading");
     }
     if let Some(r) = shown.import {
-        tags.tag_value_as("table-import", &r, "Import", false);
+        let r = match import_off {
+            Some(why) => r.hint_disabled(why),
+            None => r.hint("Import rows from a CSV or JSON file"),
+        };
+        tags.tag_value_as("table-import", &r, "Import", import_off.is_none());
     }
     if let Some(r) = shown.export {
         export.tag(tags, "table-export", r);
@@ -320,6 +324,7 @@ fn table_bar_tags(
         TableAsked::Count => ("table.count", json!({})),
         TableAsked::Value => ("ui.toggleValuePanel", json!({})),
         TableAsked::Export => return export.click(json!({ "dialog": true })),
+        TableAsked::Import => ("table.import", json!({ "dialog": true })),
     })
 }
 
@@ -367,7 +372,7 @@ fn structure_bar_tags(shown: TableShown, tags: &mut Tags, facts: &str, refresh_b
         TableAsked::Refresh => ("table.refresh", json!({})),
         TableAsked::Cancel => ("table.cancel", json!({})),
         // The structure state has none of these.
-        TableAsked::AddRow | TableAsked::Count | TableAsked::Value | TableAsked::Export => return None,
+        TableAsked::AddRow | TableAsked::Count | TableAsked::Value | TableAsked::Export | TableAsked::Import => return None,
     })
 }
 
@@ -713,10 +718,11 @@ pub(crate) fn show(app: &mut DbeeApp, ui: &mut egui::Ui, id: TabId) -> bool {
             value_off: narrow,
         };
         let export = export_cell(session, tab);
-        let drawn = table_bar.show_with(&mut top, export.cell);
+        let import_off = session.enabled("table.import").err().map(|why| crate::transfers::words(&why));
+        let drawn = table_bar.show_io(&mut top, export.cell, Some(import_off.is_none()));
         let words = (count.words(shown), count_text(tab.total, estimate));
         let why = (refresh_blocked, edit_blocked.as_deref(), count_blocked);
-        runs.extend(table_bar_tags(drawn, tags, (&words.0, &words.1), why, (open, narrow), &export));
+        runs.extend(table_bar_tags(drawn, tags, (&words.0, &words.1), why, (open, narrow), (&export, import_off.as_deref())));
         // Under the table bar down to the paging bar: the band and the grid, with the value panel
         // at their right while it shows.
         let below = top.available_rect_before_wrap().top().min(split);

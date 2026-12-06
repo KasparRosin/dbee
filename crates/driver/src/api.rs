@@ -265,6 +265,13 @@ pub trait Connection: Send + Sync + 'static {
     fn stream<'a>(&'a self, _sql: &'a str, _out: RowsOut) -> DbFuture<'a, StreamEnd> {
         Box::pin(async { Err(DbError::Other("this connection cannot stream rows yet".into())) })
     }
+    /// [`Connection::stream`], each value sent as the engine's own SQL literal of the value as it
+    /// is stored, NULL as `None`: for an engine whose values each keep a type of their own,
+    /// whatever their column declares (SQLite), so that a file of `INSERT`s loads back the same
+    /// types and values. Drivers whose values take their column's type refuse.
+    fn stream_literals<'a>(&'a self, _sql: &'a str, _out: RowsOut) -> DbFuture<'a, StreamEnd> {
+        Box::pin(async { Err(DbError::Other("this connection cannot stream values as SQL literals".into())) })
+    }
     /// Sets the session setting `name` to `value`, both sent as bound values in one statement,
     /// so no text of theirs is read as SQL and no session setting changes how they are read.
     /// Drivers without settings of this kind refuse.

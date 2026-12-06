@@ -1,6 +1,9 @@
 //! CSV.
 
+use std::io::Read;
+
 use super::Sink;
+use super::read::{Input, RawValue, ReadError, ReadErrorKind, ReadLimits, Taken};
 use crate::cell::{Cell, Column};
 
 /// What separates a CSV record's fields.
@@ -73,27 +76,59 @@ impl CsvWriter {
     }
 
     fn record<'a, S: Sink>(&self, out: &mut S, fields: impl Iterator<Item = Option<&'a str>>) -> Result<(), S::Error> {
-        let d = self.options.delimiter.byte();
-        for (i, v) in fields.enumerate() {
-            if i > 0 {
-                out.push_byte(d)?;
-            }
-            match v {
-                None => {}
-                Some("") => out.push_str("\"\"")?,
-                Some(v) if needs_quotes(v, d) => quoted(out, v)?,
-                Some(v) => out.push_str(v)?,
-            }
-        }
+        self.fields(out, |f| fields.into_iter().try_for_each(f))?;
         out.push_byte(b'\n')
+    }
+
+    /// One record's fields without its line break: `each` calls the function it is given with each
+    /// field in turn, stopping at its first error.
+    pub fn fields<S: Sink>(
+        &self,
+        out: &mut S,
+        each: impl FnOnce(&mut dyn FnMut(Option<&str>) -> Result<(), S::Error>) -> Result<(), S::Error>,
+    ) -> Result<(), S::Error> {
+        let d = self.options.delimiter.byte();
+        delimited_fields(out, d, each, |out, v| match v {
+            "" => out.push_str("\"\""),
+            v if needs_quotes(v, d) => quoted(out, v),
+            v => out.push_str(v),
+        })
     }
 }
 
+/// A record's fields separated by `delimiter`, each value written by `field`, NULL as nothing.
+/// The delimiters before a value are written together, so a row of many NULLs costs little more
+/// than counting them. `each` calls the function it is given with each field in turn.
+pub fn delimited_fields<S: Sink>(
+    out: &mut S,
+    delimiter: u8,
+    each: impl FnOnce(&mut dyn FnMut(Option<&str>) -> Result<(), S::Error>) -> Result<(), S::Error>,
+    field: impl Fn(&mut S, &str) -> Result<(), S::Error>,
+) -> Result<(), S::Error> {
+    let (mut first, mut owed) = (true, 0usize);
+    each(&mut |v| {
+        if !std::mem::take(&mut first) {
+            owed = owed.saturating_add(1);
+        }
+        match v {
+            Some(v) => {
+                out.push_repeated(delimiter, std::mem::take(&mut owed))?;
+                field(out, v)
+            }
+            None => Ok(()),
+        }
+    })?;
+    out.push_repeated(delimiter, owed)
+}
+
 /// Whether a CSV field `s` must be quoted with `delimiter`: it holds the delimiter, a quote, `\n`
-/// or `\r`. (An empty string is quoted too, to keep it apart from NULL: [`CsvWriter`].)
+/// or `\r`; it is exactly `\.`, which alone on a line ends the data of Postgres's
+/// `COPY … FROM STDIN` before 18; or it starts with U+FEFF, which at the file's start a reader
+/// takes for a byte order mark. (An empty string is quoted too, to keep it apart from NULL:
+/// [`CsvWriter`].)
 pub fn needs_quotes(s: &str, delimiter: u8) -> bool {
     // One fast search per character beats one pass that compares each byte with them all.
-    [char::from(delimiter), '"', '\n', '\r'].iter().any(|&c| s.contains(c))
+    s == "\\." || s.starts_with('\u{feff}') || [char::from(delimiter), '"', '\n', '\r'].iter().any(|&c| s.contains(c))
 }
 
 /// `s` in double quotes, each `"` in it doubled.
@@ -106,6 +141,167 @@ pub fn quoted<S: Sink>(out: &mut S, s: &str) -> Result<(), S::Error> {
         out.push_str(part)?;
     }
     out.push_byte(b'"')
+}
+
+/// One record of a file: its 1-based number (a CSV header not counted), the line it starts on, and
+/// its values.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Record {
+    pub row: u64,
+    pub line: u64,
+    pub values: Vec<RawValue>,
+}
+
+/// Reads CSV a record at a time: [`CsvReader::new`] reads the header, [`CsvReader::next_record`]
+/// each record after it, nothing more of the file held than one record and a chunk of bytes.
+///
+/// The rules are the writer's ([`CsvWriter`]) read back: a bare empty field is NULL and a quoted
+/// `""` the empty text; a field in quotes may hold anything, `""` in it being one quote; a record
+/// ends at `\n`, `\r\n` or `\r` outside quotes. A quote inside a field that did not start with one
+/// is kept as text. Every record must have the header's field count (a ragged row is an error that
+/// names it), except an empty line in a file of several columns, which is skipped. A UTF-8 byte
+/// order mark is skipped.
+pub struct CsvReader<R> {
+    input: Input<R>,
+    delimiter: u8,
+    limits: ReadLimits,
+    header: Vec<String>,
+    rows: u64,
+}
+
+impl<R: Read> CsvReader<R> {
+    /// The reader of `source` with `delimiter` (an ASCII byte other than a quote or a line break),
+    /// its header read: [`ReadErrorKind::Empty`] when the file has none.
+    pub fn new(source: R, delimiter: u8, limits: ReadLimits) -> Result<CsvReader<R>, ReadError> {
+        let input = Input::new(source)?;
+        if !delimiter.is_ascii() || matches!(delimiter, b'"' | b'\r' | b'\n') {
+            return Err(input.error(None, ReadErrorKind::Syntax("a delimiter other than a quote or a line break")));
+        }
+        let mut reader = CsvReader { input, delimiter, limits, header: Vec::new(), rows: 0 };
+        let Some((_, names)) = reader.record(None)? else { return Err(reader.input.error(None, ReadErrorKind::Empty)) };
+        reader.header = names.into_iter().map(|v| v.text().unwrap_or_default().to_owned()).collect();
+        Ok(reader)
+    }
+
+    /// The header's names, in file order (a bare empty name is `""`).
+    pub fn header(&self) -> &[String] {
+        &self.header
+    }
+
+    /// The file started with a UTF-8 byte order mark.
+    pub fn bom(&self) -> bool {
+        self.input.bom()
+    }
+
+    /// The next record; `None` after the last.
+    pub fn next_record(&mut self) -> Result<Option<Record>, ReadError> {
+        loop {
+            let row = self.rows.saturating_add(1);
+            let Some((line, values)) = self.record(Some(row))? else { return Ok(None) };
+            if values.len() != self.header.len() {
+                if values == [RawValue::Null] && self.header.len() > 1 {
+                    continue;
+                }
+                let kind = ReadErrorKind::Ragged { expected: self.header.len(), found: values.len() };
+                return Err(ReadError { row: Some(row), line, byte: 1, kind });
+            }
+            self.rows = row;
+            return Ok(Some(Record { row, line, values }));
+        }
+    }
+
+    /// The next record's line and fields; `None` at the end of the file.
+    fn record(&mut self, row: Option<u64>) -> Result<Option<(u64, Vec<RawValue>)>, ReadError> {
+        let line = self.input.line();
+        if self.input.peek()?.is_none() {
+            return Ok(None);
+        }
+        let mut values = Vec::new();
+        let mut bytes = 0usize;
+        loop {
+            if values.len() >= self.limits.columns {
+                return Err(self.input.error(row, ReadErrorKind::TooManyColumns { max: self.limits.columns }));
+            }
+            let (value, ended) = self.field(row, self.limits.value.min(self.limits.record.saturating_sub(bytes)))?;
+            bytes = bytes.saturating_add(value.text().map_or(0, str::len));
+            values.push(value);
+            if ended {
+                return Ok(Some((line, values)));
+            }
+        }
+    }
+
+    /// One field, and whether it ended its record. `max` is what is left of the caps: a field past
+    /// it is too long, for the value's cap or the record's.
+    fn field(&mut self, row: Option<u64>, max: usize) -> Result<(RawValue, bool), ReadError> {
+        let too_long = |input: &Input<R>, limits: &ReadLimits| {
+            let kind = if max >= limits.value {
+                ReadErrorKind::ValueTooLong { max: limits.value }
+            } else {
+                ReadErrorKind::RecordTooLong { max: limits.record }
+            };
+            input.error(row, kind)
+        };
+        let mut text = Taken::new(max);
+        if self.input.peek()? == Some(b'"') {
+            self.input.next(row)?;
+            loop {
+                match self.input.next(row)? {
+                    None => return Err(self.input.error(row, ReadErrorKind::OpenQuote)),
+                    Some(b'"') if self.input.peek()? == Some(b'"') => {
+                        self.input.next(row)?;
+                        if !text.push(b'"') {
+                            return Err(too_long(&self.input, &self.limits));
+                        }
+                    }
+                    Some(b'"') => break,
+                    Some(b) => {
+                        if !text.push(b) {
+                            return Err(too_long(&self.input, &self.limits));
+                        }
+                    }
+                }
+            }
+            let ended = match self.input.peek()? {
+                Some(b) if b == self.delimiter => false,
+                None | Some(b'\r' | b'\n') => true,
+                Some(_) => return Err(self.input.error(row, ReadErrorKind::AfterQuote)),
+            };
+            self.end_field(row)?;
+            return Ok((RawValue::Text(text.text()), ended));
+        }
+        loop {
+            match self.input.peek()? {
+                Some(b) if b == self.delimiter => {
+                    self.end_field(row)?;
+                    return Ok((bare(text), false));
+                }
+                None | Some(b'\r' | b'\n') => {
+                    self.end_field(row)?;
+                    return Ok((bare(text), true));
+                }
+                Some(b) => {
+                    self.input.next(row)?;
+                    if !text.push(b) {
+                        return Err(too_long(&self.input, &self.limits));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Takes what ends a field: its delimiter, or its record's line break (`\r\n` as one).
+    fn end_field(&mut self, row: Option<u64>) -> Result<(), ReadError> {
+        if self.input.next(row)? == Some(b'\r') && self.input.peek()? == Some(b'\n') {
+            self.input.next(row)?;
+        }
+        Ok(())
+    }
+}
+
+/// A field without quotes: NULL when empty.
+fn bare(text: Taken) -> RawValue {
+    if text.bytes.is_empty() { RawValue::Null } else { RawValue::Text(text.text()) }
 }
 
 #[cfg(test)]
@@ -227,12 +423,167 @@ mod tests {
     fn csv_no_byte_order_mark() {
         let text = csv(comma(), &["ü"], &[vec![Some("\u{feff}x")]]);
         assert!(text.starts_with("ü\n"), "{text:?}");
-        // A BOM inside a value is the value's own, kept.
-        assert_eq!(text, "ü\n\u{feff}x\n");
+        // A BOM at a value's start is the value's own, kept, in quotes: no reader takes it for the
+        // file's mark, also in the file's first field.
+        assert_eq!(text, "ü\n\"\u{feff}x\"\n");
+        assert_eq!(csv(comma(), &["\u{feff}id"], &[]), "\"\u{feff}id\"\n");
+    }
+
+    /// `\.` alone on a line ends the data of Postgres's `COPY … FROM STDIN` before 18: a field
+    /// that is exactly `\.` is quoted, which every CSV reader reads as the same text.
+    #[test]
+    fn csv_quotes_a_lone_backslash_dot() {
+        assert_eq!(csv(comma(), &["a"], &[vec![Some("\\.")], vec![Some("\\.x")]]), "a\n\"\\.\"\n\\.x\n");
+        assert_eq!(csv(comma(), &["\\."], &[]), "\"\\.\"\n");
     }
 
     fn cell() -> impl Strategy<Value = Option<String>> {
         prop::option::of(prop_oneof![".*", "[,;\t\"\r\n a]{0,6}"])
+    }
+
+    /// Every record of `text` with `delimiter`: the header, then each record's row, line and values.
+    fn read_all(text: &[u8], delimiter: u8, limits: ReadLimits) -> Result<(Vec<String>, Vec<Record>), ReadError> {
+        let mut r = CsvReader::new(text, delimiter, limits)?;
+        let mut records = Vec::new();
+        while let Some(rec) = r.next_record()? {
+            records.push(rec);
+        }
+        Ok((r.header().to_vec(), records))
+    }
+
+    fn texts(records: &[Record]) -> Vec<Vec<Option<&str>>> {
+        records.iter().map(|r| r.values.iter().map(RawValue::text).collect()).collect()
+    }
+
+    #[test]
+    fn csv_reader_bare_empty_is_null_quoted_empty_is_empty() {
+        let (header, records) = read_all(b"a,b,c\n,\"\",x\n\"\",,\n", b',', ReadLimits::FILE).unwrap();
+        assert_eq!(header, ["a", "b", "c"]);
+        assert_eq!(records[0].values, [RawValue::Null, RawValue::Text(String::new()), RawValue::Text("x".into())]);
+        assert_eq!(records[1].values, [RawValue::Text(String::new()), RawValue::Null, RawValue::Null]);
+        // One column: an empty line is NULL, `""` the empty text, with or without a last line break.
+        for text in [&b"a\n\n\"\"\n"[..], b"a\n\n\"\""] {
+            let (_, records) = read_all(text, b',', ReadLimits::FILE).unwrap();
+            assert_eq!(texts(&records), [vec![None], vec![Some("")]], "{text:?}");
+        }
+        // Several columns: an empty line is no row.
+        let (_, records) = read_all(b"a;b\n1;2\n\n3;4\n", b';', ReadLimits::FILE).unwrap();
+        assert_eq!(texts(&records), [vec![Some("1"), Some("2")], vec![Some("3"), Some("4")]]);
+        assert_eq!((records[1].row, records[1].line), (2, 4));
+    }
+
+    #[test]
+    fn csv_reader_quotes_newlines_crlf_bom() {
+        let text = "\u{feff}id\tnote\r\n1\t\"two\r\nlines, \"\"quoted\"\"\"\r\n2\tsay \"hi\"\r3\t\"\"\"\"\n4\tlast";
+        let mut r = CsvReader::new(text.as_bytes(), b'\t', ReadLimits::FILE).unwrap();
+        assert!(r.bom(), "the byte order mark is taken, not a name's");
+        assert_eq!(r.header(), ["id", "note"]);
+        let mut got = Vec::new();
+        while let Some(rec) = r.next_record().unwrap() {
+            got.push((rec.row, rec.line, rec.values.iter().map(|v| v.text().map(str::to_owned)).collect::<Vec<_>>()));
+        }
+        let s = |v: &str| Some(v.to_owned());
+        assert_eq!(
+            got,
+            [
+                (1, 2, vec![s("1"), s("two\r\nlines, \"quoted\"")]),
+                // A quote inside a field that did not start with one is text.
+                (2, 4, vec![s("2"), s("say \"hi\"")]),
+                (3, 5, vec![s("3"), s("\"")]),
+                (4, 6, vec![s("4"), s("last")]),
+            ]
+        );
+        assert!(!CsvReader::new(&b"a\n1\n"[..], b',', ReadLimits::FILE).unwrap().bom());
+        // An open quote, text after a closing quote: where they are.
+        let e = read_all(b"a,b\n1,\"open\n", b',', ReadLimits::FILE).unwrap_err();
+        assert_eq!((e.row, e.line, e.kind), (Some(1), 3, ReadErrorKind::OpenQuote));
+        let e = read_all(b"a,b\n1,2\n3,\"x\"y\n", b',', ReadLimits::FILE).unwrap_err();
+        assert_eq!((e.row, e.line, e.byte, e.kind), (Some(2), 3, 6, ReadErrorKind::AfterQuote));
+        // Not UTF-8: the line and the byte.
+        let e = read_all(b"a,b\n1,caf\xE9\n", b',', ReadLimits::FILE).unwrap_err();
+        assert_eq!((e.row, e.line, e.byte, e.kind), (Some(1), 2, 6, ReadErrorKind::NotUtf8));
+        // No header: nothing to read.
+        assert_eq!(read_all(b"", b',', ReadLimits::FILE).unwrap_err().kind, ReadErrorKind::Empty);
+        assert_eq!(read_all(b"\xEF\xBB\xBF", b',', ReadLimits::FILE).unwrap_err().kind, ReadErrorKind::Empty);
+        assert!(matches!(read_all(b"a\n", b'"', ReadLimits::FILE).unwrap_err().kind, ReadErrorKind::Syntax(_)));
+    }
+
+    #[test]
+    fn csv_reader_ragged_row_is_named() {
+        let e = read_all(b"id,name\n1,Ann\n2,Bo,extra\n3,Cy\n", b',', ReadLimits::FILE).unwrap_err();
+        assert_eq!((e.row, e.line, e.kind.clone()), (Some(2), 3, ReadErrorKind::Ragged { expected: 2, found: 3 }));
+        assert_eq!(e.to_string(), "the row has 3 fields, where the header has 2 (row 2, line 3, byte 1)");
+        let e = read_all(b"id,name\n1\n", b',', ReadLimits::FILE).unwrap_err();
+        assert_eq!(e.kind, ReadErrorKind::Ragged { expected: 2, found: 1 });
+        // A record over several lines is named by the line it starts on.
+        let e = read_all(b"a,b\n\"x\ny\",1,2\n", b',', ReadLimits::FILE).unwrap_err();
+        assert_eq!((e.row, e.line), (Some(1), 2));
+    }
+
+    #[test]
+    fn csv_reader_caps_values_records_and_columns() {
+        let limits = ReadLimits { value: 4, record: 6, columns: 3, depth: 128 };
+        assert!(read_all(b"a,b\n1234,12\n", b',', limits).is_ok());
+        let e = read_all(b"a,b\n12345,1\n", b',', limits).unwrap_err();
+        assert_eq!((e.row, e.kind), (Some(1), ReadErrorKind::ValueTooLong { max: 4 }));
+        assert_eq!(read_all(b"a,b\n\"12345\",1\n", b',', limits).unwrap_err().kind, ReadErrorKind::ValueTooLong { max: 4 });
+        assert_eq!(read_all(b"a,b\n1234,123\n", b',', limits).unwrap_err().kind, ReadErrorKind::RecordTooLong { max: 6 });
+        assert_eq!(read_all(b"a,b,c,d\n", b',', limits).unwrap_err().kind, ReadErrorKind::TooManyColumns { max: 3 });
+        assert_eq!(read_all(b"a\n,,,\n", b',', limits).unwrap_err().kind, ReadErrorKind::TooManyColumns { max: 3 });
+        assert_eq!(ReadLimits::FILE, ReadLimits { value: 256 * 1024 * 1024, record: 256 * 1024 * 1024, columns: 10_000, depth: 128 });
+    }
+
+    /// A source that hands out at most `step` bytes a read, so records cross the reader's chunks.
+    struct Steps<'a>(&'a [u8], usize);
+
+    impl std::io::Read for Steps<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = self.1.min(buf.len()).min(self.0.len());
+            buf[..n].copy_from_slice(&self.0[..n]);
+            self.0 = &self.0[n..];
+            Ok(n)
+        }
+    }
+
+    proptest! {
+        /// Any bytes, any delimiter, small caps: an answer, never a panic, and only as many values
+        /// as the caps allow.
+        #[test]
+        fn csv_reader_never_panics(bytes in prop::collection::vec(any::<u8>(), 0..400), d in prop::sample::select(vec![b',', b';', b'\t', b'"']), step in 1usize..9) {
+            let limits = ReadLimits { value: 16, record: 40, columns: 6, depth: 4 };
+            if let Ok(mut r) = CsvReader::new(Steps(&bytes, step), d, limits) {
+                prop_assert!(r.header().len() <= 6);
+                while let Ok(Some(rec)) = r.next_record() {
+                    prop_assert!(rec.values.len() == r.header().len() && rec.values.iter().all(|v| v.text().map_or(0, str::len) <= 16));
+                }
+            }
+        }
+
+        /// What the writer writes, the reader reads back: the names, and each cell, NULL and `""`
+        /// kept apart, whatever the chunks the file comes in.
+        #[test]
+        fn csv_written_reads_back(
+            delimiter in prop::sample::select(Delimiter::ALL.to_vec()),
+            names in prop::collection::vec(".*", 1..5),
+            rows in prop::collection::vec(prop::collection::vec(cell(), 5), 0..6),
+            step in 1usize..64,
+        ) {
+            let columns: Vec<Column> = names.iter().map(|n| Column::untyped(n)).collect();
+            let rows: Vec<Vec<Option<String>>> = rows.into_iter().map(|r| r.into_iter().take(names.len()).collect()).collect();
+            let w = CsvWriter::new(CsvOptions { delimiter, header: true });
+            let mut out = String::new();
+            let Ok(()) = w.start(&mut out, &columns);
+            for row in &rows {
+                let Ok(()) = w.row(&mut out, row);
+            }
+            let mut r = CsvReader::new(Steps(out.as_bytes(), step), delimiter.byte(), ReadLimits::FILE).unwrap();
+            prop_assert_eq!(r.header(), &names[..]);
+            let mut back = Vec::new();
+            while let Some(rec) = r.next_record().unwrap() {
+                back.push(rec.values.iter().map(|v| v.text().map(str::to_owned)).collect::<Vec<_>>());
+            }
+            prop_assert_eq!(back, rows);
+        }
     }
 
     proptest! {
