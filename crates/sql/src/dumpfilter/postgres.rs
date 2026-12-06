@@ -532,6 +532,13 @@ pub fn drop_of(st: &Statement) -> Result<Option<String>, String> {
         if args.contains(" order by ") || args.starts_with("order by ") {
             return Err(cannot());
         }
+        // A type read from a table (`%TYPE`, `%ROWTYPE`) is resolved when the drop runs, before
+        // the file makes that table: the drop could take an overload the file does not make. A
+        // table's row type written by its name is the same type object before and after, by name.
+        if args.contains('%') {
+            let shown = if m.in_schema() { format!("{}.{}", m.schema, m.name) } else { m.name.clone() };
+            return Err(format!("{} {shown}, whose argument types are read from a table (%TYPE or %ROWTYPE)", kind_words.to_ascii_lowercase()));
+        }
         return Ok(Some(format!("DROP {kind_words} IF EXISTS {name}({args});")));
     }
     Ok(Some(format!("DROP {kind_words} IF EXISTS {name};")))
