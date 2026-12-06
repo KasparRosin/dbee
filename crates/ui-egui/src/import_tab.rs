@@ -33,7 +33,6 @@ use egui::{Align, Layout, Rect, ScrollArea, Sense, UiBuilder, pos2, vec2};
 use serde_json::json;
 
 use crate::app::{DbeeApp, Notice, Origin};
-use crate::components::toast::Kind;
 use crate::automation::Tags;
 use crate::components::button::{BoxButton, IconButton, TextButton};
 use crate::components::checkbox::Checkbox;
@@ -43,6 +42,7 @@ use crate::components::icon::Icon;
 use crate::components::input::Input;
 use crate::components::menu::Item;
 use crate::components::segmented::Segmented;
+use crate::components::toast::Kind;
 use crate::components::tooltip::Hint;
 use crate::connections::tilde;
 use crate::picker::{self, Answer, Ask, Wanted};
@@ -719,7 +719,16 @@ const COLUMNS_INCLUDE_W: f32 = 32.0;
 /// file column it comes from; dbee's added `id` first while the draft adds one. A change reruns
 /// the preview with the whole list; a NAME is sent once it loses the keyboard.
 #[allow(clippy::too_many_arguments)]
-fn new_table_part(ui: &mut egui::Ui, id: TabId, draft: &ImportDraft, nt: &NewTable, page: &mut Page, off: bool, tags: &mut Tags, asked: &mut Vec<Asked>) {
+fn new_table_part(
+    ui: &mut egui::Ui,
+    id: TabId,
+    draft: &ImportDraft,
+    nt: &NewTable,
+    page: &mut Page,
+    off: bool,
+    tags: &mut Tags,
+    asked: &mut Vec<Asked>,
+) {
     let t = theme::tokens(ui.ctx());
     let preview = |columns: Json, add_id: bool| {
         let mut p = read_as(draft);
@@ -749,7 +758,13 @@ fn new_table_part(ui: &mut egui::Ui, id: TabId, draft: &ImportDraft, nt: &NewTab
     let (head, _) = ui.allocate_exact_size(vec2(ui.available_width(), GRID_HEADER_H), Sense::hover());
     ui.painter().rect_filled(head, 0.0, t.fill);
     let mut x = head.left() + FILTER_BAR_PAD_X;
-    for (words, w) in [("Key", COLUMNS_KEY_W), ("Include", COLUMNS_INCLUDE_W + 32.0), ("Name", COLUMNS_NAME_W + BUTTON_GAP), ("Type", COLUMNS_TYPE_W + BUTTON_GAP), ("From file", 0.0)] {
+    for (words, w) in [
+        ("Key", COLUMNS_KEY_W),
+        ("Include", COLUMNS_INCLUDE_W + 32.0),
+        ("Name", COLUMNS_NAME_W + BUTTON_GAP),
+        ("Type", COLUMNS_TYPE_W + BUTTON_GAP),
+        ("From file", 0.0),
+    ] {
         let g = ui.painter().layout_job(Text::Label.job(words, t.text_muted));
         ui.painter().galley(pos2(x, head.center().y - g.size().y / 2.0), g, t.text_muted);
         x += w;
@@ -760,7 +775,8 @@ fn new_table_part(ui: &mut egui::Ui, id: TabId, draft: &ImportDraft, nt: &NewTab
     let row = |ui: &mut egui::Ui, add: &mut dyn FnMut(&mut egui::Ui)| {
         let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), COLUMNS_ROW_H), Sense::hover());
         ui.painter().hline(rect.x_range(), rect.bottom() - 0.5, egui::Stroke::new(1.0, t.line));
-        let mut child = ui.new_child(UiBuilder::new().max_rect(rect.shrink2(vec2(FILTER_BAR_PAD_X, 0.0))).layout(Layout::left_to_right(Align::Center)));
+        let mut child =
+            ui.new_child(UiBuilder::new().max_rect(rect.shrink2(vec2(FILTER_BAR_PAD_X, 0.0))).layout(Layout::left_to_right(Align::Center)));
         child.spacing_mut().item_spacing = vec2(0.0, 0.0);
         if off {
             child.disable();
@@ -805,7 +821,12 @@ fn new_table_part(ui: &mut egui::Ui, id: TabId, draft: &ImportDraft, nt: &NewTab
                 }
                 let mut send = false;
                 if let Some(name) = page.names.get_mut(n) {
-                    let r = ui.add(Input::data(name).error(name.trim().is_empty()).desired_width(COLUMNS_NAME_W).id(egui::Id::new(("newtable-col-name", id.0, n))));
+                    let empty = name.trim().is_empty();
+                    let r = ui.add(Input::data(name).error(empty).desired_width(COLUMNS_NAME_W).id(egui::Id::new((
+                        "newtable-col-name",
+                        id.0,
+                        n,
+                    ))));
                     tags.tag_value(&format!("newtable-col-name-{n}"), &r, name.as_str());
                     send = r.lost_focus() && name.trim() != c.name && !name.trim().is_empty();
                 }
@@ -1067,18 +1088,18 @@ fn grid_part(ui: &mut egui::Ui, id: TabId, draft: &ImportDraft, said: &Said, bus
         let total: f32 = GUTTER_W + widths.iter().sum::<f32>();
         // The FROM row; a new table has none: its COLUMNS are its matching.
         if draft.new_table.is_none() {
-        let (row, _) = ui.allocate_exact_size(vec2(total, FROM_ROW_H), Sense::hover());
-        ui.painter().rect_filled(row, 0.0, t.card);
-        ui.painter().hline(row.x_range(), row.bottom() - 0.5, egui::Stroke::new(1.0, t.line));
-        let label = ui.painter().layout_job(Text::Label.job("From", t.text_muted));
-        ui.painter().galley(pos2(row.left() + 12.0, row.center().y - label.size().y / 2.0), label, t.text_muted);
-        let mut x = row.left() + GUTTER_W;
-        for (c, (f, w)) in said.from.iter().zip(&widths).enumerate() {
-            let cell = Rect::from_min_size(pos2(x + 4.0, row.top()), vec2(w - 8.0, FROM_ROW_H));
-            let mut child = ui.new_child(UiBuilder::new().max_rect(cell).layout(Layout::left_to_right(Align::Center)));
-            from_dropdown(&mut child, id, c, f, draft, said, busy, tags, asked);
-            x += w;
-        }
+            let (row, _) = ui.allocate_exact_size(vec2(total, FROM_ROW_H), Sense::hover());
+            ui.painter().rect_filled(row, 0.0, t.card);
+            ui.painter().hline(row.x_range(), row.bottom() - 0.5, egui::Stroke::new(1.0, t.line));
+            let label = ui.painter().layout_job(Text::Label.job("From", t.text_muted));
+            ui.painter().galley(pos2(row.left() + 12.0, row.center().y - label.size().y / 2.0), label, t.text_muted);
+            let mut x = row.left() + GUTTER_W;
+            for (c, (f, w)) in said.from.iter().zip(&widths).enumerate() {
+                let cell = Rect::from_min_size(pos2(x + 4.0, row.top()), vec2(w - 8.0, FROM_ROW_H));
+                let mut child = ui.new_child(UiBuilder::new().max_rect(cell).layout(Layout::left_to_right(Align::Center)));
+                from_dropdown(&mut child, id, c, f, draft, said, busy, tags, asked);
+                x += w;
+            }
         }
         // The header: name and type, the key's mark.
         let (head, _) = ui.allocate_exact_size(vec2(total, GRID_HEADER_H), Sense::hover());
