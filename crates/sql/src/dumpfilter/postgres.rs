@@ -334,23 +334,39 @@ fn routine_args(s: &Toks<'_>, kind: usize, name: usize) -> Option<String> {
         if toks.is_empty() || (out && !procedure) {
             continue;
         }
-        // Written as the catalog writes a type: words apart, `.`, `(`, `)`, `[` and `]` against
-        // what is next to them (`integer[]`, `sc.ty`, `numeric(10, 2)`).
+        // Written as the catalog writes an argument's type: words apart, `.` against what is
+        // next to it, without a type modifier (the server ignores it: `numeric(10, 2)` is
+        // `numeric`) and with one `[]` for an array of any dimensions (`integer[]`).
         let mut arg = String::new();
-        let mut open_before = true;
+        let (mut parens, mut brackets, mut joined) = (0u32, 0u32, true);
         for &j in &toks {
             let text = s.text(j).unwrap_or("");
-            if !open_before && !matches!(text, "." | "(" | ")" | "[" | "]" | ",") {
-                arg.push(' ');
+            match text {
+                "(" => parens += 1,
+                ")" => parens = parens.saturating_sub(1),
+                "[" => {
+                    if brackets == 0 && parens == 0 && !arg.ends_with("[]") {
+                        arg.push_str("[]");
+                    }
+                    brackets += 1;
+                }
+                "]" => brackets = brackets.saturating_sub(1),
+                _ if parens > 0 || brackets > 0 => {}
+                "." => {
+                    arg.push('.');
+                    joined = true;
+                }
+                _ => {
+                    if !joined {
+                        arg.push(' ');
+                    }
+                    match s.kind(j) {
+                        Some(TokenKind::QuotedIdent) => arg.push_str(text),
+                        _ => arg.push_str(&text.to_ascii_lowercase()),
+                    }
+                    joined = false;
+                }
             }
-            match s.kind(j) {
-                Some(TokenKind::QuotedIdent) => arg.push_str(text),
-                _ => arg.push_str(&text.to_ascii_lowercase()),
-            }
-            if text == "," {
-                arg.push(' ');
-            }
-            open_before = matches!(text, "." | "(" | "[" | ",");
         }
         args.push(arg);
     }
