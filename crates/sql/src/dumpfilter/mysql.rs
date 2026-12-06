@@ -52,8 +52,10 @@
 //! `SONAME`, `SQL_LOG_BIN`, `PERSIST_ONLY`, a tablespace, a data or index directory, a
 //! `CONNECTION`; users, roles, servers, databases and the instance after `CREATE`, `DROP`,
 //! `ALTER` or `RENAME`; `PREPARE`/`EXECUTE`/`DEALLOCATE` outside a procedure's body. A procedure
-//! may build a statement from a string, which nothing here can read: it runs only when called,
-//! after the import, with its definer's or caller's rights.
+//! may build a statement from a string, which nothing here can read, and run it whenever it is
+//! called: by a trigger the import's own rows fire, or by an event the file makes, which the
+//! server runs on its schedule (with `event_scheduler` on, the default from MySQL 8.0), during
+//! the import too and before it commits, with the event's definer's rights.
 
 use crate::Dialect;
 use crate::lexer::{Lexer, Reading, STATEMENT_TOKENS, Token, TokenKind, tokenize};
