@@ -655,7 +655,11 @@ pub fn constraints_made(st: &Statement) -> Vec<TablePart> {
     let Some(open) = (i + 3..s.t.len()).find(|&k| s.depth(k) == 0 && s.text(k) == Some("(")) else { return Vec::new() };
     let Some(close) = s.close_of(open) else { return Vec::new() };
     let inner = s.depth(open) + 1;
-    (open + 1..close).filter(|&k| s.depth(k) == inner && s.is(k, "CONSTRAINT")).filter_map(|k| s.name(k + 1)).map(|name| part(table.clone(), name)).collect()
+    (open + 1..close)
+        .filter(|&k| s.depth(k) == inner && s.is(k, "CONSTRAINT"))
+        .filter_map(|k| s.name(k + 1))
+        .map(|name| part(table.clone(), name))
+        .collect()
 }
 
 /// The index a key makes with its table's `ALTER TABLE [IF EXISTS] [ONLY] <schema>.<table> ADD

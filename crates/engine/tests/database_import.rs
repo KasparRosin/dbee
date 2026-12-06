@@ -257,7 +257,11 @@ fn tables_where_nothing_can_be_picked_are_refused_before_anything_starts() {
     std::fs::write(&dump, shell(&db, ".dump")).unwrap();
     shell(&db, "INSERT INTO a VALUES (3); INSERT INTO b VALUES (4);");
     let before = shell(&db, ".dump");
-    let id = save(&mut s, dbee_config::ConnectionConfig { name: "picked".into(), kind: dbee_config::DbKind::Sqlite, file: Some(db.clone()), ..Default::default() }, None);
+    let id = save(
+        &mut s,
+        dbee_config::ConnectionConfig { name: "picked".into(), kind: dbee_config::DbKind::Sqlite, file: Some(db.clone()), ..Default::default() },
+        None,
+    );
     open(&mut s, json!({ "id": id }));
     let e = import_err(&mut s, json!({ "path": dump, "into": "replace", "tables": tables }));
     refused(&e, "SQLite replace");
@@ -3600,7 +3604,16 @@ fn a_whole_replace_names_the_constraints_it_takes_along() {
             for g in done["replaced"]["gone"].as_array().unwrap() {
                 psql_on(server, &src, g["makeAgain"].as_str().unwrap());
             }
-            assert_eq!(psql_on(server, &src, constraints), format!("{all},c_keep,p_name_u,p_short").split(',').collect::<std::collections::BTreeSet<_>>().into_iter().collect::<Vec<_>>().join(","), "{what}");
+            assert_eq!(
+                psql_on(server, &src, constraints),
+                format!("{all},c_keep,p_name_u,p_short")
+                    .split(',')
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .into_iter()
+                    .collect::<Vec<_>>()
+                    .join(","),
+                "{what}"
+            );
             if archive {
                 let picked = json!([{ "schema": "sc", "table": "c" }]);
                 let said = s.run_blocking("database.inspectFile", json!({ "path": path, "tables": picked }), T).unwrap();
