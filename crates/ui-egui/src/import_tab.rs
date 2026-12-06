@@ -853,6 +853,7 @@ fn new_table_part(
                 tags.tag_value("newtable-key-id", &k, true);
                 let mut include = true;
                 let c = ui.add_sized(vec2(COLUMNS_INCLUDE_W + 32.0, COLUMNS_ROW_H), Checkbox::new(&mut include, ""));
+                c.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, c.enabled(), true, format!("Include {}", nt.id_name)));
                 tags.tag_value("newtable-include-id", &c, true);
                 if k.clicked() || c.clicked() {
                     change = Some(preview(new_columns(nt, &names, None), false));
@@ -874,6 +875,8 @@ fn new_table_part(
                 }
                 let mut include = c.include;
                 let i = ui.add_sized(vec2(COLUMNS_INCLUDE_W + 32.0, COLUMNS_ROW_H), Checkbox::new(&mut include, ""));
+                // No words beside it: its name for a screen reader says which column it keeps.
+                i.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, i.enabled(), c.include, format!("Include {}", c.name)));
                 tags.tag_value(&format!("newtable-include-{n}"), &i, c.include);
                 if include != c.include {
                     let flip = move |o: &mut NewColumn| o.include = include;
@@ -1064,9 +1067,9 @@ pub(crate) fn ended(app: &mut DbeeApp, params: &Json, result: &Result<Json, Engi
         }
         Err(e) if e.code() == "cancelled" => {}
         Err(e) => {
-            app.view.imports.entry(id).or_default().failed = Some(e.to_string());
+            app.view.imports.entry(id).or_default().failed = Some(crate::app::reason(e));
             if app.session.state().active != Some(id) {
-                let text = Words::from("The import into ").name(table.name.as_str()).plain(" failed. Nothing was written.");
+                let text = Words::from("The import into ").name(table.name.as_str()).plain(" failed. Nothing was imported.");
                 app.post_afresh(Notice::new(Kind::Error, text).stays());
             }
         }
@@ -1292,6 +1295,9 @@ fn from_dropdown(
             )
         })
         .inner;
+    // Named for the table column it feeds, not only the file column it shows.
+    let feeds = format!("{} from {}", f.table, f.words);
+    shown.response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, shown.response.enabled(), &feeds));
     tags.tag_value(&tag, &shown.response, value);
     if let Some(to) = chosen.filter(|to| *to != f.index) {
         let mut p = read_as(draft);
