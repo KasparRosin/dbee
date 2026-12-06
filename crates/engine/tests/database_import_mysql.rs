@@ -495,7 +495,11 @@ fn control_connection_killed_during_the_load_leaves_nothing() {
         let control: Vec<String> = session_ids(server).into_iter().filter(|id| !before.contains(id) && *id != load).collect();
         assert!(!control.is_empty(), "{}: the control connection is listed", server.name);
         for id in &control {
-            dbee_testkit::mysql(server, &format!("KILL {id}")).unwrap();
+            // A session of another test may have ended since it was listed: the server answers
+            // 1094 (unknown thread id), and there is nothing left to kill.
+            if let Err(e) = dbee_testkit::mysql(server, &format!("KILL {id}")) {
+                assert!(e.to_string().contains("1094"), "{}: KILL {id}: {e}", server.name);
+            }
         }
         let e = s.wait(job, T).unwrap_err();
         assert_eq!(e.code(), "server", "{}: {e} {}", server.name, e.data());

@@ -1393,9 +1393,19 @@ fn refused(column: &str, why: &str) -> EngineError {
 /// The page's choices applied to `draft`: `columns` replaces those table columns' sources in
 /// `applied` (the others keep the name match's), and `unused`, `needsValue` and `rows` follow;
 /// `newColumns` and `addId` replace the new table's; `delimiter`, `decimal` and `dates` go into
-/// `used`. A row's value for a file column comes from the draft's own rows where its `applied`
+/// `used`; `encoding` is what the draft says the file was read in. A row's value for a file column comes from the draft's own rows where its `applied`
 /// took that column, else from the column's example.
 fn remap(draft: &mut ImportDraft, params: &Json) -> Result<(), EngineError> {
+    if let Some(e) = p::opt_one_of(params, "encoding", crate::cmd::import::ENCODINGS)? {
+        draft.encoding = match e {
+            "utf-8" => EncodingFound::Utf8,
+            "utf-16" => EncodingFound::Utf16,
+            "utf-16le" => EncodingFound::Utf16Le,
+            "utf-16be" => EncodingFound::Utf16Be,
+            "windows-1252" => EncodingFound::Windows1252,
+            _ => EncodingFound::Windows1257,
+        };
+    }
     if let Some(d) = p::opt_str(params, "delimiter")? {
         draft.used.delimiter = d.chars().next();
     }
@@ -1532,6 +1542,7 @@ fn canned_draft(name: &str, s: &Session) -> ImportDraft {
         key: Some(vec!["id".into()]),
         same_key: None,
         rows,
+        encodings: crate::cmd::import::ENCODINGS.iter().map(|e| (*e).to_owned()).collect(),
         ..ImportDraft::default()
     };
     match name {

@@ -206,6 +206,7 @@ fn a_rerun_refused_by_the_read_only_transaction_says_so() {
         let e = common::run_err(s, "query.export", json!({ "path": folder.0.join("f.csv") }));
         assert_eq!(e.code(), "rerunWrites", "{name}: {e} {}", e.data());
         assert_eq!(e.data()["shown"], 10_000, "{name}: {}", e.data());
+        assert_eq!(e.data()["rerun"], true, "{name}: the failure came from the re-run: {}", e.data());
         let said = e.to_string();
         assert!(said.contains("tried to write") && said.contains("not run it again") && said.contains("Nothing was written"), "{name}: {said}");
         assert!(!said.contains("read-only"), "{name}: {said}");
@@ -784,6 +785,7 @@ fn a_temporary_table_hiding_a_permanent_one_is_not_read_again() {
         };
         assert_eq!(e.code(), "rerunTemporaryTable", "{name}: {e}");
         assert_eq!((&e.data()["shown"], &e.data()["table"]), (&json!(10_000), &json!(table)), "{name}: {}", e.data());
+        assert_eq!(e.data()["rerun"], true, "{name}: the failure came from the re-run: {}", e.data());
         assert_eq!(folder.names(), Vec::<String>::new(), "{name}: no file");
         let done = run(s, "query.export", json!({ "path": folder.0.join("shown.csv"), "rows": "shown" }));
         assert_eq!(done["rows"], 10_000, "{name}");
@@ -937,6 +939,59 @@ fn a_held_sql_file_names_the_zone_its_values_are_in() {
         let path = folder.0.join("sys.sql");
         let done = run(s, "query.export", json!({ "path": path, "format": "sql", "sqlTable": "x" }));
         assert!(done["warnings"].as_array().unwrap().iter().any(|w| w["code"] == "zoneNotNamed"), "{name}: {done}");
+        assert!(std::fs::read_to_string(&path).unwrap().starts_with("-- dbee rows export (MySQL)\nINSERT INTO "), "{name}");
+    });
+}
+
+/// MySQL and MariaDB: a held result's SQL file reads the zone on the tab's session. While another
+/// statement runs on that session the export does not wait for it, and when the session is gone
+/// the export does not fail: either way the file is written without the zone, and says so.
+#[test]
+fn a_held_sql_file_of_a_busy_or_dead_session_is_written_without_the_zone() {
+    dbee_testkit::require_testdb!();
+    common::for_each_engine(|t, s| {
+        if !is_mysql_family(t) {
+            return;
+        }
+        let name = t.name();
+        let folder = Folder::new();
+        let said = |done: &Json| {
+            let warnings = done["warnings"].as_array().cloned().unwrap_or_default();
+            let w = warnings.iter().find(|w| w["code"] == "zoneNotNamed").unwrap_or_else(|| panic!("{name}: no zoneNotNamed: {done}"));
+            w["message"].as_str().unwrap_or_default().to_owned()
+        };
+        query(s, "SET time_zone = '+05:45'");
+        let r = again(s, "SELECT CONNECTION_ID() AS cid, FROM_UNIXTIME(1735689600) AS ts");
+        assert_eq!(r["results"][0]["complete"], true, "{name}: {r}");
+        let held = s.state().active.unwrap();
+        // Another tab's statement holds the session: the export does not wait for it.
+        run(s, "tab.newQuery", json!({ "text": "SELECT SLEEP(4)" }));
+        let sleeping = started(s.execute("query.run", json!({})));
+        run(s, "tab.activate", json!({ "tab": held.0 }));
+        let began = Instant::now();
+        let path = folder.0.join("busy.sql");
+        let done = run(s, "query.export", json!({ "path": path, "format": "sql", "sqlTable": "x" }));
+        assert!(began.elapsed() < Duration::from_secs(3), "{name}: waited {:?} for the other statement", began.elapsed());
+        assert!(said(&done).contains("running"), "{name}: {done}");
+        assert!(std::fs::read_to_string(&path).unwrap().starts_with("-- dbee rows export (MySQL)\nINSERT INTO "), "{name}");
+        s.wait(sleeping, T).unwrap_or_else(|e| panic!("{name}: {e}"));
+        run(s, "tab.activate", json!({ "tab": held.0 }));
+        // The session's id, from the result itself.
+        let ids = folder.0.join("id.csv");
+        run(s, "query.export", json!({ "path": ids, "format": "csv" }));
+        let id = records(&ids).first().and_then(|r| r.split(',').next().map(str::to_owned)).unwrap_or_default();
+        assert!(!id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()), "{name}: {id:?}");
+        if let Err(e) = t.sql(&format!("KILL {id}")) {
+            panic!("{name}: {e}");
+        }
+        let path = folder.0.join("dead.sql");
+        let done = run(s, "query.export", json!({ "path": path, "format": "sql", "sqlTable": "x" }));
+        assert!(said(&done).contains("could not read"), "{name}: {done}");
+        assert!(std::fs::read_to_string(&path).unwrap().starts_with("-- dbee rows export (MySQL)\nINSERT INTO "), "{name}");
+        // Again, once dbee knows the session is gone.
+        let path = folder.0.join("gone.sql");
+        let done = run(s, "query.export", json!({ "path": path, "format": "sql", "sqlTable": "x" }));
+        said(&done);
         assert!(std::fs::read_to_string(&path).unwrap().starts_with("-- dbee rows export (MySQL)\nINSERT INTO "), "{name}");
     });
 }

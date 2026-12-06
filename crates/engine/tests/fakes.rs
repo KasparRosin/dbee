@@ -321,6 +321,11 @@ fn an_armed_preview_keeps_its_draft_on_the_tab() {
     assert_eq!(draft["rows"][0], json!([null, "house blend", "3.50", "2026-03-01", "3.50"]));
     assert_eq!((&draft["unused"], &draft["needsValue"]), (&json!([0, 1]), &json!(["id"])), "the key has no source now");
     assert_eq!(draft["used"]["delimiter"], ",");
+    assert_eq!(
+        draft["encodings"],
+        json!(["utf-8", "utf-16", "utf-16le", "utf-16be", "windows-1252", "windows-1257"]),
+        "the encodings to choose, as a real draft lists them"
+    );
 
     // A mapping the table refuses: the real refusal, and the draft stays.
     for (columns, why) in [
@@ -333,6 +338,12 @@ fn an_armed_preview_keeps_its_draft_on_the_tab() {
         assert_eq!((e.code(), &e.data()["why"]), ("badMapping", &json!(why)), "{e}");
     }
     assert_eq!(s.inspect()["import"]["draft"], draft, "a refused preview keeps the last draft");
+
+    // A chosen encoding is the draft's, as the real preview says what it read the file in.
+    for (given, read) in [("windows-1257", "windows1257"), ("utf-16be", "utf16be"), ("utf-8", "utf8")] {
+        let d = s.run_blocking("import.preview", json!({ "tab": tab, "path": file, "encoding": given }), T).unwrap();
+        assert_eq!(d["encoding"], read, "{given}: {d}");
+    }
 
     // Only an import tab previews.
     run(&mut s, "table.open", json!({ "schema": schema, "table": table }));

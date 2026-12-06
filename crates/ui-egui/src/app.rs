@@ -313,6 +313,9 @@ pub(crate) struct View {
     /// Export Database…'s form while the export it started runs: a `toolMissing` or
     /// `toolRefused` its job ends with reopens it ([`crate::dialogs::reopened`]).
     pub sent_database: Option<(JobId, Box<crate::database_dialogs::DatabaseForm>)>,
+    /// Import Database…'s form while the replace of rows it started runs: a refusal before
+    /// anything changed reopens it ([`crate::dialogs::import_refused`]).
+    pub sent_import: Option<(JobId, Box<crate::database_import::ImportForm>)>,
     /// Commands run and jobs ended so far: what the window shows from the engine may have
     /// changed since a count it saw.
     pub ran: u64,
@@ -336,6 +339,7 @@ impl View {
             dialog: None,
             tool_search_failed: None,
             sent_database: None,
+            sent_import: None,
             ran: 0,
             losses_asked: None,
             exported_from: Vec::new(),
@@ -1110,6 +1114,10 @@ impl DbeeApp {
         }
         // A database export that found no tool, or was refused one, says so in its dialog.
         if command == "database.export" && dialogs::reopened(self, job, &result) {
+            return;
+        }
+        // A replace of rows refused before anything changed says so in its dialog.
+        if command == "database.import" && dialogs::import_refused(self, job, &result) {
             return;
         }
         // A read of another file the import page refused says why under its FILE.

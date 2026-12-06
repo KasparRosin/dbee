@@ -263,6 +263,8 @@ impl<R: Read> Decoded<R> {
                 _ => 0,
             };
             self.at += skip;
+            // The mark is bytes of the file's first line: a place in that line counts them.
+            self.byte = self.byte.saturating_add(skip as u64);
             self.started = true;
         }
         match self.encoding {
@@ -452,6 +454,92 @@ mod tests {
             let text = all(&defined, e).unwrap();
             assert_eq!(text.chars().count(), defined.len(), "{e:?}");
             assert!(text.chars().zip(&defined).all(|(c, b)| *b >= 0x80 || u32::from(c) == u32::from(*b)), "{e:?}: ASCII as it is");
+        }
+    }
+
+    /// A source that hands out at most `n` bytes a read.
+    struct Reads<'a>(&'a [u8], usize);
+
+    impl Read for Reads<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = self.1.min(buf.len()).min(self.0.len());
+            let (now, rest) = self.0.split_at(n);
+            buf[..n].copy_from_slice(now);
+            self.0 = rest;
+            Ok(n)
+        }
+    }
+
+    fn decoded(bytes: &[u8], e: Encoding, n: usize) -> Result<String, NotInEncoding> {
+        let mut got = Vec::new();
+        match Decoded::new(Reads(bytes, n), e).read_to_end(&mut got) {
+            Ok(_) => Ok(String::from_utf8(got).unwrap()),
+            Err(err) => Err(err.into_inner().unwrap().downcast::<NotInEncoding>().map(|b| *b).unwrap()),
+        }
+    }
+
+    /// A UTF-16 file larger than the decoder's input buffer: a surrogate pair cut by the buffer's
+    /// end (in both orders, with and without a mark), read in whole buffers, a byte short of one
+    /// and a byte past one, is the same text; an unpaired surrogate there is found at its byte.
+    #[test]
+    fn utf16_across_the_input_buffers_end() {
+        for big in [false, true] {
+            for mark in [false, true] {
+                // The pair's first byte at CHUNK - 2, CHUNK - 1 (only reached through an odd
+                // read) and CHUNK, counted in the file's bytes.
+                for before in [CHUNK / 2 - 2, CHUNK / 2 - 1, CHUNK / 2] {
+                    let fill = before - usize::from(mark);
+                    let text = format!("{}\u{1F600}\u{E9}\n{}\u{10348}z", "a".repeat(fill), "b".repeat(CHUNK / 2 + 3));
+                    let mut bytes = match (mark, big) {
+                        (false, _) => Vec::new(),
+                        (true, false) => vec![0xFF, 0xFE],
+                        (true, true) => vec![0xFE, 0xFF],
+                    };
+                    bytes.extend(utf16(&text, big));
+                    let order = if big { Encoding::Utf16Be } else { Encoding::Utf16Le };
+                    for n in [CHUNK, CHUNK - 1, CHUNK + 1, 3, 1] {
+                        let got = decoded(&bytes, order, n).unwrap_or_else(|e| panic!("big {big} mark {mark} before {before} n {n}: {e}"));
+                        assert!(got == text, "big {big} mark {mark} before {before} n {n}: {} chars", got.chars().count());
+                    }
+                    // The pair's second half replaced by a letter: unpaired, at the pair's byte.
+                    let at = 2 * before;
+                    let mut broken = bytes.clone();
+                    let letter = if big { [0x00, 0x61] } else { [0x61, 0x00] };
+                    broken[at + 2..at + 4].copy_from_slice(&letter);
+                    for n in [CHUNK, CHUNK - 1, CHUNK + 1] {
+                        let e = decoded(&broken, order, n).unwrap_err();
+                        assert_eq!((e.line, e.byte), (1, at as u64 + 1), "big {big} mark {mark} before {before} n {n}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// The reader's caps count the decoded text: a value of UTF-16 text past the value's cap is
+    /// refused as such, one at the cap is read.
+    #[test]
+    fn a_value_past_the_cap_through_utf16_is_refused() {
+        use crate::formats::csv::CsvReader;
+        use crate::formats::read::{ReadErrorKind, ReadLimits};
+        let limits = ReadLimits { value: 8, record: 64, columns: 3, depth: 128 };
+        let read = |text: &str, n: usize| {
+            let bytes = utf16(text, false);
+            let mut r = CsvReader::new(Decoded::new(Reads(&bytes, n), Encoding::Utf16Le), b',', limits)?;
+            let mut values = Vec::new();
+            while let Some(rec) = r.next_record()? {
+                values.extend(rec.values.iter().map(|v| v.text().unwrap_or_default().to_owned()));
+            }
+            Ok::<_, crate::formats::read::ReadError>(values)
+        };
+        for n in [1, 3, CHUNK] {
+            // Four 2-byte letters: 8 bytes of UTF-8, 8 bytes of UTF-16.
+            assert_eq!(read("a,b\n\u{F5}\u{F5}\u{F5}\u{F5},1\n", n).unwrap(), ["\u{F5}\u{F5}\u{F5}\u{F5}", "1"], "n {n}");
+            // Three 4-byte characters: 12 bytes of UTF-8 and of UTF-16.
+            let e = read("a,b\n1,\u{1F600}\u{1F600}\u{1F600}\n", n).unwrap_err();
+            assert_eq!((e.row, e.kind), (Some(1), ReadErrorKind::ValueTooLong { max: 8 }), "n {n}");
+            // Nine ASCII letters: 9 bytes of UTF-8, 18 of UTF-16.
+            let e = read("a,b\n\"aaaaaaaaa\",1\n", n).unwrap_err();
+            assert_eq!((e.row, e.kind), (Some(1), ReadErrorKind::ValueTooLong { max: 8 }), "n {n}");
         }
     }
 }

@@ -246,6 +246,30 @@ fn mapping_errors_each_why() {
     assert_eq!(draft["byName"], json!([{ "table": "id", "from": 0 }, { "table": "code", "from": 1 }, { "table": "total", "from": null }]));
 }
 
+/// A delimiter outside ASCII is refused alike by the preview (into a table and as a new table),
+/// by the import into a table and by the import as a new table: none reads past it.
+#[test]
+fn a_delimiter_outside_ascii_is_refused_by_every_import_command() {
+    let mut s = sqlite();
+    let (schema, table) = a_table(&s);
+    let (_dir, path) = file("d.csv", "a\u{e9}b\n1\u{e9}2\n".as_bytes());
+    let into = tab_of(&run(&mut s, "table.import", json!({ "schema": schema, "table": table, "dialog": true })));
+    let new = tab_of(&run(&mut s, "schema.importNewTable", json!({ "schema": schema, "dialog": true })));
+    for (id, params) in [
+        ("import.preview", json!({ "tab": into, "path": path, "delimiter": "\u{e9}" })),
+        ("import.preview", json!({ "tab": new, "path": path, "delimiter": "\u{e9}" })),
+        ("table.import", json!({ "schema": schema, "table": table, "path": path, "delimiter": "\u{e9}", "sameKey": "stop" })),
+        ("schema.importNewTable", json!({ "schema": schema, "path": path, "table": "delimited", "delimiter": "\u{e9}" })),
+    ] {
+        let e = match s.run_blocking(id, params.clone(), common::T) {
+            Ok(done) => panic!("{id} {params}: not refused: {done}"),
+            Err(e) => e,
+        };
+        assert_eq!(e.code(), "badParams", "{id} {params}: {e}");
+        assert!(e.to_string().contains("ASCII"), "{id} {params}: {e}");
+    }
+}
+
 #[test]
 fn one_file_column_feeds_two_table_columns() {
     let _db = dbee_testkit::require_testdb!();

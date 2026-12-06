@@ -300,8 +300,23 @@ fn held(db: &TestDb) -> (Scratch, Ui, dbee_testkit::Held) {
     ui.until("the page", loaded);
     let lock = dbee_testkit::hold(pg14_server(db), &format!("LOCK TABLE scratch.{} IN ACCESS EXCLUSIVE MODE", table.0)).unwrap();
     drop(ui.send("engine.execute", json!({ "command": "table.refresh", "params": {}, "wait": false })));
-    ui.until("the held page load", |ui| !ui.table()["loading"].is_null());
+    load_waits_for_the_lock(&mut ui, db, &table.0);
     (table, ui, lock)
+}
+
+/// Frames until the page load REFRESH started waits on the server for `scratch.<table>`'s lock.
+/// The tab names its load as the job starts, before the job holds the browse connection's turn;
+/// a structure read asked before then can take the turn first, read the catalog, which the lock
+/// does not hold back, and end.
+fn load_waits_for_the_lock(ui: &mut Ui, db: &TestDb, table: &str) {
+    ui.until("the held page load", |ui| !ui.table()["loading"].is_null());
+    let sql =
+        format!("SELECT count(*) FROM pg_stat_activity WHERE application_name = 'dbee' AND wait_event_type = 'Lock' AND query LIKE '%{table}%'");
+    let start = std::time::Instant::now();
+    while dbee_testkit::psql(pg14_server(db), &sql).unwrap().trim() == "0" {
+        assert!(start.elapsed() < WAIT, "the page load waits for the lock");
+        ui.frame();
+    }
 }
 
 /// Whether the active table tab's structure read runs, read from the window itself.
@@ -889,7 +904,7 @@ fn the_structure_view_never_draws_one_thing_over_another() {
     ui.until("the rows", |ui| ui.tag("grid-header-0").is_some());
     let lock = dbee_testkit::hold(pg14_server(db), &format!("LOCK TABLE scratch.{} IN ACCESS EXCLUSIVE MODE", table.0)).unwrap();
     drop(ui.send("engine.execute", json!({ "command": "table.refresh", "params": {}, "wait": false })));
-    ui.until("the held page load", |ui| !ui.table()["loading"].is_null());
+    load_waits_for_the_lock(&mut ui, db, &table.0);
     drop(ui.send("engine.execute", json!({ "command": "table.view", "params": { "view": "structure" }, "wait": false })));
     ui.frames_while(reading, 0.4, |_, _| {});
     assert!(ui.shows("table-cancel") && ui.shows("table-loading"), "the read's loading state shows");

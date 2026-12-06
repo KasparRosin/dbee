@@ -9,7 +9,8 @@ use super::read::RawValue;
 use crate::cell::TypeClass;
 
 /// The decimal mark of a file's numbers.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum Decimal {
     /// `12.50`, thousands as `,` or a space: `1,234.50`.
     #[default]
@@ -19,7 +20,8 @@ pub enum Decimal {
 }
 
 /// The order of the day, month and year in a file's dates.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum DateOrder {
     /// `2026-02-01`.
     #[default]
