@@ -739,7 +739,11 @@ fn a_file_of_some_tables_keeps_the_database_s_user_version() {
     let ours = dir.join("versioned.sql");
     {
         let mut from = session();
-        let id = save(&mut from, ConnectionConfig { name: "v".into(), kind: DbKind::Sqlite, file: Some(src.clone()), ..ConnectionConfig::default() }, None);
+        let id = save(
+            &mut from,
+            ConnectionConfig { name: "v".into(), kind: DbKind::Sqlite, file: Some(src.clone()), ..ConnectionConfig::default() },
+            None,
+        );
         open(&mut from, json!({ "id": id }));
         from.run_blocking("database.export", json!({ "path": ours }), T).unwrap_or_else(|e| panic!("export: {e} {}", e.data()));
     }

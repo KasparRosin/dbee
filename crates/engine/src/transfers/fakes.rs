@@ -1588,8 +1588,14 @@ fn canned_draft(name: &str, s: &Session) -> ImportDraft {
             }];
         }
         "problems" => {
-            draft.scan.problems =
-                vec![CellProblem { row: 2, line: Some(3), byte: None, column: "price".into(), message: "\"2,8x\" is not a number".into(), cut: None }];
+            draft.scan.problems = vec![CellProblem {
+                row: 2,
+                line: Some(3),
+                byte: None,
+                column: "price".into(),
+                message: "\"2,8x\" is not a number".into(),
+                cut: None,
+            }];
         }
         _ => {}
     }

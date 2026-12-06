@@ -1243,11 +1243,7 @@ fn not_utf8_reports_line_and_byte() {
     assert_eq!(draft["encoding"], "utf16", "{draft}");
     let problem = &draft["scan"]["problems"][0];
     // `B2,2,` is ten bytes of the file: the surrogate starts at byte 11 of line 3.
-    assert_eq!(
-        problem,
-        &json!({ "row": 2, "line": 3, "byte": 11, "message": "a byte is not UTF-16 text: choose the file's encoding" }),
-        "{draft}"
-    );
+    assert_eq!(problem, &json!({ "row": 2, "line": 3, "byte": 11, "message": "a byte is not UTF-16 text: choose the file's encoding" }), "{draft}");
     let e = s.run_blocking("table.import", json!({ "tab": tab, "path": path, "encoding": "utf-16" }), common::T).unwrap_err();
     assert_eq!((e.code(), &e.data()["line"]), ("badFile", &json!(3)), "{e} {}", e.data());
     assert_eq!(q(&t, &format!("SELECT count(*) FROM {schema}.{table}")), "0", "nothing was written");

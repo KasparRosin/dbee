@@ -430,7 +430,13 @@ async fn objects(conn: &dyn Connection) -> Result<Vec<Object>, EngineError> {
 /// index or trigger of a name the file makes on a table or view the file does not replace; and an
 /// index or trigger a dropped table or view would take along that the file does not make again.
 fn plan_of<'a>(objects: &'a [Object], made: &[Made]) -> (Vec<&'a Object>, Vec<Dependent>) {
-    let refuse = |o: &Object, depends_on: String| Dependent { kind: o.kind.clone(), schema: Some("main".into()), name: o.shown.clone(), depends_on, change: None };
+    let refuse = |o: &Object, depends_on: String| Dependent {
+        kind: o.kind.clone(),
+        schema: Some("main".into()),
+        name: o.shown.clone(),
+        depends_on,
+        change: None,
+    };
     let mut refused = Vec::new();
     let mut existed = Vec::new();
     for o in objects.iter().filter(|o| o.kind == "table" || o.kind == "view") {
@@ -617,9 +623,15 @@ async fn keyed(conn: &dyn Connection, checked: Vec<FkRow>) -> Result<Vec<FkRow>,
     for (table, parent, fkid) in groups {
         let counted = unnamed.iter().filter(|r| (r.table.as_str(), r.parent.as_str(), r.fkid.as_str()) == (table, parent, fkid)).count();
         let key = rows(conn, &format!("SELECT name FROM pragma_table_info({}, 'main') WHERE pk > 0 ORDER BY pk", lit(table)?)).await?;
-        let pairs =
-            rows(conn, &format!("SELECT \"from\", \"to\" FROM pragma_foreign_key_list({}, 'main') WHERE id = {} ORDER BY seq", lit(table)?, fkid.parse::<u64>().unwrap_or(0)))
-                .await?;
+        let pairs = rows(
+            conn,
+            &format!(
+                "SELECT \"from\", \"to\" FROM pragma_foreign_key_list({}, 'main') WHERE id = {} ORDER BY seq",
+                lit(table)?,
+                fkid.parse::<u64>().unwrap_or(0)
+            ),
+        )
+        .await?;
         let parent_key = rows(conn, &format!("SELECT name FROM pragma_table_info({}, 'main') WHERE pk > 0 ORDER BY pk", lit(parent)?)).await?;
         let mut on = Vec::new();
         let mut set = Vec::new();
@@ -760,7 +772,9 @@ impl Filter for ReplaceFilter<'_> {
             Touch::Fills(t) if self.triggers.iter().any(|(on, _, _)| *on == t) => {
                 let (_, name, line) = self.triggers.iter().find(|(on, _, _)| *on == t).cloned().unwrap_or_default();
                 Verdict::Refuse {
-                    why: format!("rows for {t} after the file's trigger {name} on it (line {line}), which would run as they go in: a replace runs no trigger of the file on its own rows"),
+                    why: format!(
+                        "rows for {t} after the file's trigger {name} on it (line {line}), which would run as they go in: a replace runs no trigger of the file on its own rows"
+                    ),
                 }
             }
             Touch::Creates { kind: "trigger", name, on: Some(on) } if self.tables.contains(&on) || self.views.contains(&on) => {
