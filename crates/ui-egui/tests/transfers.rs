@@ -1138,6 +1138,40 @@ fn a_mysql_database_exports_for_real_from_the_dialog() {
     assert!(last.starts_with("-- Dump completed"), "the file ends as a complete dump does: {last}");
 }
 
+/// Unarmed, mysql80 saved without a database: Export Database… shows DATABASE with nothing
+/// chosen and EXPORT off; picking `shop` asks the engine for shop's tables (the count the server
+/// has) and FILE's name; EXPORT then writes shop's tables and rows with the real `mysqldump`.
+#[test]
+fn the_database_choice_exports_the_picked_database_for_real() {
+    let db = dbee_testkit::require_testdb!();
+    let server = db.server("mysql80").unwrap();
+    let t = dbee_testkit::target(server);
+    let mut ui = connected_to_target(db, &t, None, egui::vec2(1400.0, 900.0));
+    database_dialog(&mut ui);
+    assert_eq!(ui.value("dialog-database"), Json::Null, "nothing chosen");
+    assert!(!enabled(&mut ui, "dialog-ok"), "EXPORT off until a database is chosen");
+    ui.click("dialog-database");
+    ui.until("DATABASE's list", |ui| ui.tag("dialog-database-0").is_some());
+    let shop = (0..64).find(|i| ui.tag(&format!("dialog-database-{i}")).is_some_and(|t| t["value"] == "shop")).expect("shop listed");
+    ui.click(&format!("dialog-database-{shop}"));
+    let count =
+        dbee_testkit::mysql(server, "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'shop' AND table_type = 'BASE TABLE'")
+            .unwrap();
+    let want = format!("{} · shop, {} tables.", t.name(), count.trim());
+    ui.until("shop's tables from the engine", |ui| ui.value("dialog-text") == json!(want));
+    let file = file_name(&mut ui);
+    assert!(file.starts_with("shop-") && file.ends_with(".sql"), "FILE named after shop: {file}");
+    let path = ui.home.home.join("picked.sql");
+    type_file(&mut ui, &path);
+    ui.until("EXPORT on", |ui| enabled(ui, "dialog-ok"));
+    ui.click("dialog-ok");
+    ui.until("the notice", |ui| ui.tag("notice").is_some());
+    assert_eq!(ui.value("notice"), json!("Exported shop to picked.sql."));
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains("CREATE TABLE `customers`") && text.contains("CREATE TABLE `orders`"), "shop's tables");
+    assert!(text.contains("'customer1@example.com'") && text.contains("'customer500@example.com'"), "every row");
+}
+
 /// Unarmed, dbee's own SQLite dump through Export Database…: the file builds the seed's tables
 /// with every row in the sqlite3 shell's form, and ends with its COMMIT and the line of a complete dump.
 #[test]

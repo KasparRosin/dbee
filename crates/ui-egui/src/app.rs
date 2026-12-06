@@ -1312,6 +1312,12 @@ impl DbeeApp {
                     self.view.dialog = Some(Dialog::Export(Box::new(form)));
                 }
                 dbee_engine::UiRequest::Dialog { name: "exportDatabase", data } => {
+                    // The answer to DATABASE's pick goes into the dialog that asked.
+                    if let Some(Dialog::ExportDatabase(open)) = self.view.dialog.as_mut()
+                        && open.answered(&data)
+                    {
+                        continue;
+                    }
                     let form = self.database_form(&data);
                     self.view.tool_search_failed = None;
                     self.view.dialog = Some(Dialog::ExportDatabase(Box::new(form)));

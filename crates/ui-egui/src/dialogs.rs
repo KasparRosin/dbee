@@ -905,11 +905,19 @@ fn export_database(app: &mut DbeeApp, ctx: &egui::Context) {
         app.view.tool_search_failed = Some(why.clone());
         tool = Tool::Failed(why);
     }
-    let asked = {
+    let (asked, to_ask) = {
         let DbeeApp { view, tags, .. } = app;
         let Some(Dialog::ExportDatabase(form)) = view.dialog.as_mut() else { return };
-        crate::database_dialogs::draw(ctx, form, &tool, &mut view.pick, tags)
+        let asked = crate::database_dialogs::draw(ctx, form, &tool, &mut view.pick, tags);
+        (asked, form.to_ask.take())
     };
+    // DATABASE picked: the engine answers that database's dialog data (its tables, the file's
+    // name), which the open form takes.
+    if let Some(database) = to_ask
+        && let Err(e) = app.run("database.export", json!({ "dialog": true, "connection": connection, "database": database }))
+    {
+        app.notice(Kind::Error, crate::app::notice_text(&e));
+    }
     match asked {
         Asked::None => {}
         Asked::Cancel => {
