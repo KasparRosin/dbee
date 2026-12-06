@@ -35,6 +35,7 @@ use egui::{Event, Key, Modifiers, PointerButton, Pos2};
 use serde_json::{Map, json};
 
 use crate::DbeeApp;
+use crate::automation::Tags;
 
 /// How long a reply waits when the request gives no `timeoutMs`.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
@@ -361,17 +362,38 @@ fn ui_inspect(app: &DbeeApp, ctx: &egui::Context) -> Json {
 
 /// The input `ui.click`, `ui.key` and `ui.text` queue: one batch of events per frame, fed into
 /// the frame's raw input before it runs ([`DbeeApp::feed_input`]).
+///
+/// A click on a widget by id aims at it again in each frame it is fed to: the pointer goes where
+/// the widget was drawn in the frame before, the frame egui hits the press against. Between the
+/// request and the press two frames run, and a job ending in them can move the widget (a dialog
+/// growing by a line). Its reply says whether the press landed on the widget, drawn on.
 #[derive(Debug, Default)]
 pub(crate) struct Input {
-    batches: VecDeque<(Vec<Event>, Option<u64>)>,
+    batches: VecDeque<Batch>,
     /// Tickets whose last batch was fed, with the number of frames drawn before that frame.
     fed: Vec<(u64, u64)>,
+    /// A click's press fed to the frame that runs now: its ticket, the widget, where it went,
+    /// and whether the widget was drawn on in the frame it was aimed by.
+    pressed: Option<(u64, String, Pos2, bool)>,
+    /// Where each aimed press went, and whether it landed on its widget drawn on, by ticket.
+    landed: Vec<(u64, Pos2, bool)>,
     next: u64,
 }
 
+/// One frame's events; the request's ticket and whether this is its last batch; the widget id a
+/// click aims at.
+#[derive(Debug)]
+struct Batch {
+    events: Vec<Event>,
+    ticket: u64,
+    last: bool,
+    aim: Option<String>,
+}
+
 impl Input {
-    /// Queues `batches` (one per frame); the ticket is fed with the last.
-    fn push(&mut self, batches: Vec<Vec<Event>>) -> Option<u64> {
+    /// Queues `batches` (one per frame), each aimed at widget `aim` when it is a click by id;
+    /// the ticket is fed with the last.
+    fn push(&mut self, batches: Vec<Vec<Event>>, aim: Option<&str>) -> Option<u64> {
         if self.batches.len().saturating_add(batches.len()) > MAX_QUEUED_BATCHES {
             return None;
         }
@@ -379,39 +401,70 @@ impl Input {
         let ticket = self.next;
         let last = batches.len().saturating_sub(1);
         for (i, events) in batches.into_iter().enumerate() {
-            self.batches.push_back((events, (i == last).then_some(ticket)));
+            self.batches.push_back(Batch { events, ticket, last: i == last, aim: aim.map(str::to_owned) });
         }
         Some(ticket)
     }
 
-    /// Feeds the next batch into the raw input of the frame after `frames` drawn frames.
-    pub(crate) fn feed(&mut self, raw: &mut egui::RawInput, frames: u64) {
-        if let Some((events, ticket)) = self.batches.pop_front() {
-            raw.events.extend(events);
-            if let Some(t) = ticket {
-                self.fed.push((t, frames));
+    /// Feeds the next batch into the raw input of the frame after `frames` drawn frames; `tags`
+    /// are that drawn frame's. A click by id goes where the widget was drawn there (egui hits a
+    /// press against the frame before), or where it was asked for when it is not drawn in view.
+    /// A press fed to the last frame is judged first: it landed when its widget was drawn on
+    /// both in the frame it was aimed by (the one egui hits it against) and in the frame it went to.
+    pub(crate) fn feed(&mut self, raw: &mut egui::RawInput, frames: u64, tags: &Tags) {
+        if let Some((ticket, id, pos, aimed_on)) = self.pressed.take() {
+            self.landed.push((ticket, pos, aimed_on && tags.on(&id)));
+        }
+        let Some(Batch { mut events, ticket, last, aim }) = self.batches.pop_front() else { return };
+        if let Some(id) = aim {
+            let now = tags.rect(&id).map(|r| r.center());
+            let mut press = None;
+            for e in &mut events {
+                match e {
+                    Event::PointerMoved(pos) => *pos = now.unwrap_or(*pos),
+                    Event::PointerButton { pos, pressed, .. } => {
+                        *pos = now.unwrap_or(*pos);
+                        if *pressed {
+                            press = Some(*pos);
+                        }
+                    }
+                    _ => {}
+                }
             }
+            let on = tags.on(&id);
+            self.pressed = press.map(|pos| (ticket, id, pos, on));
+        }
+        raw.events.extend(events);
+        if last {
+            self.fed.push((ticket, frames));
         }
     }
 
-    /// The frame that received `ticket`'s last batch has run (`frames` drawn by now).
-    fn delivered(&mut self, ticket: u64, frames: u64) -> bool {
-        match self.fed.iter().position(|&(t, at)| t == ticket && at < frames) {
-            Some(i) => {
-                self.fed.swap_remove(i);
-                true
-            }
-            None => false,
+    /// The frame that received `ticket`'s last batch has run (`frames` drawn by now): `Some`,
+    /// with where an aimed click's press went and whether it landed, once that is known.
+    fn delivered(&mut self, ticket: u64, frames: u64) -> Option<Option<(Pos2, bool)>> {
+        let i = self.fed.iter().position(|&(t, at)| t == ticket && at < frames)?;
+        if self.pressed.as_ref().is_some_and(|p| p.0 == ticket) {
+            // Judged when the next frame is fed: wait for it.
+            return None;
         }
+        self.fed.swap_remove(i);
+        let landed = self.landed.iter().position(|l| l.0 == ticket).map(|j| self.landed.swap_remove(j)).map(|(_, pos, on)| (pos, on));
+        Some(landed)
     }
 
     pub(crate) fn pending(&self) -> bool {
-        !self.batches.is_empty()
+        !self.batches.is_empty() || self.pressed.is_some()
     }
 }
 
 fn input(app: &mut DbeeApp, batches: Vec<Vec<Event>>, result: Json) -> Handled {
-    match app.input.push(batches) {
+    aimed(app, batches, None, result)
+}
+
+/// [`input`] for a click aimed at widget `aim`.
+fn aimed(app: &mut DbeeApp, batches: Vec<Vec<Event>>, aim: Option<&str>, result: Json) -> Handled {
+    match app.input.push(batches, aim) {
         Some(ticket) => Handled::Later(Wait::Input { ticket, result }),
         None => Handled::Now(error("busy", "too much input is waiting for frames", json!({}))),
     }
@@ -463,6 +516,7 @@ fn click(app: &mut DbeeApp, p: &Json) -> Handled {
         Ok(m) => m,
         Err(reply) => return Handled::Now(reply),
     };
+    let aim = p.get("id").and_then(Json::as_str);
     let pos = match p.get("id") {
         Some(Json::String(id)) => match app.tags.rect(id) {
             Some(r) => r.center(),
@@ -495,7 +549,10 @@ fn click(app: &mut DbeeApp, p: &Json) -> Handled {
     }
     // The pointer moves first, so the widget under it is hovered when the button goes down.
     let batches = with_modifiers(m, vec![vec![Event::PointerMoved(pos)], presses]);
-    input(app, batches, json!({ "x": pos.x, "y": pos.y }))
+    // `on`: the widget was drawn on when the click was asked for; a click meant for it.
+    let on = aim.is_some_and(|id| app.tags.on(id));
+    let result = if aim.is_some() { json!({ "x": pos.x, "y": pos.y, "on": on }) } else { json!({ "x": pos.x, "y": pos.y }) };
+    aimed(app, batches, aim, result)
 }
 
 /// `ui.focus {id}`: gives the keyboard to widget `id`, drawn in view in the last frame, as Tab
@@ -750,7 +807,17 @@ pub(crate) fn answer_deferred(
                 finished.iter_mut().find(|f| f.as_ref().is_some_and(|(j, _)| j == job)).and_then(Option::take).map(|(_, result)| reply_of(result))
             }
             Wait::Idle => idle.then(|| ok(json!({}))),
-            Wait::Input { ticket, result } => app.input.delivered(*ticket, frames).then(|| ok(std::mem::take(result))),
+            Wait::Input { ticket, result } => app.input.delivered(*ticket, frames).map(|aimed| {
+                let mut result = std::mem::take(result);
+                if let Some((pos, landed)) = aimed
+                    && let Some(r) = result.as_object_mut()
+                {
+                    r.insert("x".into(), json!(pos.x));
+                    r.insert("y".into(), json!(pos.y));
+                    r.insert("landed".into(), json!(landed));
+                }
+                ok(result)
+            }),
             Wait::Shot { token, file, asked } => {
                 if !*asked {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::new(*token)));
