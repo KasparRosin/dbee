@@ -508,7 +508,10 @@ fn cancel_drops_the_new_database() {
 fn archive_counts_from_a_pg_dump_14_archive() {
     require_testdb!();
     let server = pg14();
-    require_tool!(found_major(&search(&ToolEnv::of_this_machine(Vec::new(), Vec::new()), ToolFamily::Postgres), ToolFamily::Postgres, 14), "pg_dump 14");
+    require_tool!(
+        found_major(&search(&ToolEnv::of_this_machine(Vec::new(), Vec::new()), ToolFamily::Postgres), ToolFamily::Postgres, 14),
+        "pg_dump 14"
+    );
     let mut s = on(server);
     let archive = file(&s, "c14.dump");
     export(&mut s, &archive, json!({ "format": "archive" }));
