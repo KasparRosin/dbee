@@ -909,12 +909,17 @@ fn import(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
     let tables = tables_param(params, "tables")?;
     let keep_owners = p::bool_or(params, "keepOwners", false)?;
     let confirmed = p::opt_str(params, "confirmed")?.map(str::to_owned);
+    let kind = s.state.connection(Which::Id(id)).map(|c| c.config.kind);
+    if tables.is_some() && kind != Some(DbKind::Postgres) {
+        return Err(bad(
+            "tables are picked only from a PostgreSQL archive (pg_dump's custom format) imported into a PostgreSQL connection: import the whole file without picking tables",
+        ));
+    }
     // Armed, the fake runs from here on: after every real refusal.
     #[cfg(feature = "fakes")]
     if s.fakes.is_some() {
         return Err(comes_later());
     }
-    let kind = s.state.connection(Which::Id(id)).map(|c| c.config.kind);
     if kind == Some(DbKind::Postgres) && into == "new" {
         let name = name.ok_or_else(|| bad("`name` is required for a new database"))?;
         import::check_name(&name)?;
