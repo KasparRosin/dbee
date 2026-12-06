@@ -93,7 +93,7 @@ fn read_file(ui: &mut Ui, path: &std::path::Path) {
 }
 
 /// The import page into `made`, its file `text` written to `<name>.csv` and read.
-fn page_into(db: &dbee_testkit::TestDb, t: &TestTarget, made: &Made<'_>, text: &str) -> Ui {
+fn page_into(db: &dbee_testkit::TestDb, t: &TestTarget, made: &Made<'_>, text: impl AsRef<[u8]>) -> Ui {
     let mut ui = window_on(db, t);
     ui.execute("table.import", json!({ "schema": made.schema, "table": made.name, "dialog": true }));
     ui.frame();
@@ -568,4 +568,99 @@ fn the_wide_file_makes_a_new_table_in_the_small_window() {
 #[test]
 fn the_wide_file_makes_a_new_table_in_the_large_window() {
     the_wide_file_makes_a_new_table_in(egui::vec2(1280.0, 800.0));
+}
+
+// ---- The file's encoding, unarmed --------------------------------------------------------------
+
+/// `Kõrvits` and `äöü šž` in Windows-1257 (õ F5, ä E4, ö F6, ü FC, š F0, ž FE): not UTF-8.
+const BALTIC: &[u8] = b"id,product,price,valid_from,note\n1,K\xF5rvits,3.50,2026-03-01,\xE4\xF6\xFC \xF0\xFE\n";
+
+/// The rows `made` holds after [`BALTIC`]'s row went in beside the one it had.
+fn baltic_rows(t: &TestTarget) -> String {
+    format!("1|Kõrvits|{}|2026-03-01|äöü šž\n2|Old|{}|2020-01-01|old\n", decimal(t, "3.50"), decimal(t, "1.00"))
+}
+
+/// ENCODING opened and `encoding` (the engine's param value) chosen; the preview read again.
+fn choose_encoding(ui: &mut Ui, encoding: &str, read_as: &str) {
+    ui.click("import-encoding");
+    ui.frame();
+    ui.click(&format!("import-encoding-{encoding}"));
+    ui.until("the file read again", |ui| {
+        ui.document()["import"]["draft"]["encoding"] == json!(read_as) && ui.document()["import"]["previewing"].is_null()
+    });
+    ui.frame();
+}
+
+/// IMPORT pressed with UPDATE for a key the table holds; the page's notice waited for.
+fn import_it(ui: &mut Ui, at: &str) {
+    ui.click("import-same-key-update");
+    ui.frame();
+    assert!(enabled(ui, "import-run"), "{at}: IMPORT on");
+    ui.click("import-run");
+    ui.until("the notice", |ui| ui.tag("notice").is_some_and(|n| n["value"].as_str().is_some_and(|v| v.starts_with("Imported"))));
+}
+
+/// A Windows-1257 file on PostgreSQL and SQLite: read as UTF-8 the page names the file and its
+/// line and IMPORT is off; Windows-1257 chosen, the cells show õ, ä, ö, ü, š and ž, and the table
+/// holds them after IMPORT.
+#[test]
+fn a_windows_1257_file_imports_once_its_encoding_is_chosen() {
+    let db = dbee_testkit::require_testdb!();
+    let mut all = families(db);
+    all.remove(1);
+    for t in &all {
+        let at = t.name();
+        let made = prices_table(t);
+        let mut ui = page_into(db, t, &made, BALTIC);
+        assert_eq!(ui.value("import-note"), json!(format!("`{}.csv` isn't UTF-8 (line 2): choose its encoding.", made.name)), "{at}");
+        assert_eq!(ui.value("import-encoding"), json!(null), "{at}: nothing chosen yet");
+        assert!(!enabled(&mut ui, "import-run"), "{at}: IMPORT off");
+        choose_encoding(&mut ui, "windows-1257", "windows1257");
+        assert_eq!(ui.value("import-encoding"), json!("windows-1257"), "{at}");
+        assert!(ui.tag("import-note").is_none(), "{at}: no note: {:?}", ui.tag("import-note"));
+        assert_eq!(ui.value("import-cell-0-1")["text"], json!("Kõrvits"), "{at}");
+        assert_eq!(ui.value("import-cell-0-4")["text"], json!("äöü šž"), "{at}");
+        import_it(&mut ui, &at);
+        drop(ui);
+        assert_eq!(rows_of(t, &made), baltic_rows(t), "{at}: the table holds the file's letters");
+    }
+}
+
+/// A UTF-16 file without a byte order mark on PostgreSQL: dbee reads it as UTF-16 by itself,
+/// ENCODING shows the order it found, and the table holds the file's letters after IMPORT.
+#[test]
+fn a_utf_16_file_is_read_as_such_and_imports() {
+    let db = dbee_testkit::require_testdb!();
+    let t = families(db).remove(0);
+    let made = prices_table(&t);
+    let text = "id,product,price,valid_from,note\n1,Kõrvits,3.50,2026-03-01,äöü šž\n";
+    let bytes: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let mut ui = page_into(db, &t, &made, bytes);
+    assert_eq!(ui.document()["import"]["draft"]["encoding"], json!("utf16le"));
+    assert_eq!(ui.value("import-encoding"), json!("utf-16le"), "ENCODING shows what was found");
+    assert_eq!(ui.value("import-cell-0-4")["text"], json!("äöü šž"));
+    import_it(&mut ui, "pg14");
+    drop(ui);
+    assert_eq!(rows_of(&t, &made), baltic_rows(&t), "the table holds the file's letters");
+}
+
+/// The Windows-1257 file and an empty line, UTF-16 chosen for it (its odd length ends inside a
+/// character): the page says which byte of which line is not UTF-16 text, and IMPORT stays off.
+#[test]
+fn a_file_not_in_the_chosen_encoding_is_said_and_keeps_import_off() {
+    let db = dbee_testkit::require_testdb!();
+    let t = families(db).remove(0);
+    let made = prices_table(&t);
+    let file = [BALTIC, b"\n"].concat();
+    assert!(file.len() % 2 == 1, "an odd length: the last UTF-16 character is cut");
+    let before = rows_of(&t, &made);
+    let mut ui = page_into(db, &t, &made, file);
+    choose_encoding(&mut ui, "utf-16le", "utf16le");
+    let band = ui.value("import-band");
+    assert!(band["message"].as_str().is_some_and(|m| m.contains("is not UTF-16 text: choose the file's encoding")), "the page says so: {band}");
+    ui.click("import-same-key-update");
+    ui.frame();
+    assert!(!enabled(&mut ui, "import-run"), "IMPORT off");
+    drop(ui);
+    assert_eq!(rows_of(&t, &made), before, "the table as it was");
 }
