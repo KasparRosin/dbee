@@ -415,3 +415,26 @@ async fn stream_million_rows_rate_and_memory() {
     t.close().await;
 }
 
+/// The server ends a connection whose client takes nothing for `net_write_timeout` (60 seconds by
+/// default) while it sends a result; a stream sets it long, so a writer held up for longer still
+/// gets every row.
+#[tokio::test]
+#[ignore = "timing: pauses the reader for 70 seconds"]
+async fn a_reader_paused_70_seconds_still_gets_every_row() {
+    let db = require_testdb!();
+    let s = db.server("mysql80").expect("the mysql80 test server");
+    let c = open(s, db).await;
+    let (out, mut rx) = RowsOut::channel();
+    let streaming = tokio::spawn({
+        let c = Arc::clone(&c);
+        async move { Connection::stream(&*c, &hundred_megabytes(), out).await }
+    });
+    until_full(&rx, &s.name).await;
+    tokio::time::sleep(Duration::from_secs(70)).await;
+    let mut got = Got { columns: None, batches: Vec::new(), out_of_order: false, end: Err(DbError::Other("not ended".into())) };
+    drain(&mut rx, &mut got).await;
+    got.end = streaming.await.unwrap();
+    assert_eq!(got.end, Ok(StreamEnd { rows: 100_000 }), "{}", s.name);
+    assert_eq!(got.rows().len(), 100_000);
+    assert_eq!(ok(&c, "SELECT @@SESSION.net_write_timeout").await.rows, [[Some("3600".to_owned())]]);
+}
