@@ -1767,13 +1767,13 @@ fn pg_dump_sc(server: &Server, db: &str, path: &Path, extra: &[&str]) {
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
 }
 
-/// What the tests change in the source after its dump: rows, a column, an index, a view gone, a
-/// sequence moved.
+/// What the tests change in the source after its dump: rows, a column, an index and a view gone,
+/// a sequence moved.
 const WHOLE_CHANGES: [&str; 6] = [
     "UPDATE sc.p SET name = 'changed'",
     "INSERT INTO sc.c VALUES (3, 1)",
     "ALTER TABLE sc.p ADD COLUMN extra int",
-    "CREATE INDEX c_p ON sc.c (p)",
+    "DROP INDEX sc.p_name",
     "DROP VIEW sc.v",
     "SELECT setval('sc.p_id_seq', 500)",
 ];
@@ -1922,3 +1922,275 @@ fn a_cancel_or_a_lost_connection_during_a_whole_replace_changes_nothing() {
         }
     }
 }
+
+/// `text` with `extra` before its first `CREATE`, after the drops a `--clean` dump begins with.
+fn after_drops(text: &str, extra: &str) -> String {
+    let first_create = text.find("\nCREATE ").unwrap();
+    format!("{}\n{extra}\n{}", &text[..first_create], &text[first_create..])
+}
+
+/// `text` with `extra` before pg_dump's last line.
+fn at_end(text: &str, extra: &str) -> String {
+    let end = "\n--\n-- PostgreSQL database dump complete";
+    text.replacen(end, &format!("\n{extra}\n{end}"), 1)
+}
+
+/// What the whole-replace refusal tests also read, past [`whole_of`]: extensions, casts,
+/// collations, schema comments and every routine with its arguments.
+fn more_of(server: &Server, db: &str) -> String {
+    psql_on(
+        server,
+        db,
+        "SELECT concat_ws(' / ', (SELECT string_agg(extname || ':' || extnamespace::regnamespace::text, ',' ORDER BY extname) FROM pg_extension), \
+           (SELECT string_agg(castsource::regtype::text || '->' || casttarget::regtype::text, ',' ORDER BY 1) FROM pg_cast WHERE oid >= 16384), \
+           (SELECT string_agg(collnamespace::regnamespace::text || '.' || collname, ',' ORDER BY 1) FROM pg_collation WHERE oid >= 16384), \
+           (SELECT string_agg(nspname || ':' || coalesce(obj_description(oid, 'pg_namespace'), '-'), ',' ORDER BY 1) FROM pg_namespace WHERE nspname NOT LIKE 'pg\\_%'), \
+           (SELECT string_agg(p.oid::regprocedure::text, ',' ORDER BY 1) FROM pg_proc p WHERE p.oid >= 16384))",
+    )
+}
+
+/// A whole replace refuses, before anything changes, what a `DROP` of the file's objects would
+/// take along or reach outside them: a partition outside the file of a partitioned table it
+/// replaces, a sequence outside the file owned by one of its columns, an index outside the file
+/// on one of its tables (each named, as `inspectFile` names them first); and a statement of the
+/// file that reaches outside it by `CASCADE`, by naming an object of no schema the file does not
+/// make (an extension, a cast), a schema the file makes nothing in, another overload of a routine
+/// it makes, or an object of another kind under a name it makes. Each leaves the database exactly
+/// as it was.
+#[test]
+fn a_whole_replace_refuses_what_a_drop_would_take_along_or_reach() {
+    require_testdb!();
+    let pre = [
+        "CREATE TABLE sc.pt (k int, v text) PARTITION BY RANGE (k)",
+        "CREATE TABLE sc.pt1 PARTITION OF sc.pt FOR VALUES FROM (0) TO (10)",
+        "INSERT INTO sc.pt VALUES (1, 'one')",
+        "CREATE COLLATION sc.coll FROM \"C\"",
+    ];
+    let same = |t: String| t;
+    type Edit = Box<dyn Fn(String) -> String>;
+    let cases: Vec<(&str, Vec<&str>, Edit, &str, Option<(&str, &str)>)> = vec![
+        (
+            "outside partition",
+            vec!["CREATE TABLE keep.pt2 PARTITION OF sc.pt FOR VALUES FROM (10) TO (20)", "INSERT INTO sc.pt VALUES (15, 'kept')"],
+            Box::new(same),
+            "replaceRefused",
+            Some(("keep", "pt2")),
+        ),
+        (
+            "outside owned sequence",
+            vec!["CREATE SEQUENCE sc.s_extra OWNED BY sc.p.id", "SELECT setval('sc.s_extra', 42)"],
+            Box::new(same),
+            "replaceRefused",
+            Some(("sc", "s_extra")),
+        ),
+        ("outside index", vec!["CREATE INDEX k_idx ON sc.p (name)"], Box::new(same), "replaceRefused", Some(("sc", "k_idx"))),
+        (
+            "collation cascade",
+            vec!["CREATE TABLE keep.kc (x text COLLATE sc.coll, y int)", "INSERT INTO keep.kc VALUES ('kept', 1)"],
+            Box::new(|t: String| t.replace("DROP COLLATION sc.coll;", "DROP COLLATION sc.coll CASCADE;")),
+            "replaceRefused dumpRefused",
+            None,
+        ),
+        ("drop table cascade", vec![], Box::new(|t: String| t.replace("DROP TABLE sc.p;", "DROP TABLE sc.p CASCADE;")), "dumpRefused", None),
+        (
+            "drop extension",
+            vec!["CREATE EXTENSION IF NOT EXISTS citext SCHEMA keep"],
+            Box::new(|t: String| after_drops(&t, "DROP EXTENSION citext;")),
+            "dumpRefused",
+            None,
+        ),
+        (
+            "comment outside schema and extension",
+            vec!["CREATE EXTENSION IF NOT EXISTS citext SCHEMA keep"],
+            Box::new(|t: String| at_end(&t, "COMMENT ON SCHEMA keep IS 'taken';\nCOMMENT ON EXTENSION citext IS 'taken';")),
+            "dumpRefused",
+            None,
+        ),
+        (
+            "drop outside cast",
+            vec![
+                "CREATE DOMAIN keep.d AS int",
+                "CREATE FUNCTION keep.cf(text) RETURNS keep.d LANGUAGE sql AS 'SELECT 1'",
+                "CREATE CAST (text AS keep.d) WITH FUNCTION keep.cf(text)",
+            ],
+            Box::new(|t: String| after_drops(&t, "DROP CAST (text AS keep.d);")),
+            "dumpRefused",
+            None,
+        ),
+        (
+            "drop outside overload",
+            vec!["CREATE FUNCTION sc.f(x text) RETURNS text LANGUAGE sql AS 'SELECT x'"],
+            Box::new(|t: String| after_drops(&t, "DROP FUNCTION sc.f(text);")),
+            "dumpRefused",
+            None,
+        ),
+        (
+            "drop a table named as a file's function",
+            vec!["CREATE TABLE sc.f (z int)", "INSERT INTO sc.f VALUES (9)"],
+            Box::new(|t: String| after_drops(&t, "DROP TABLE sc.f;")),
+            "dumpRefused",
+            None,
+        ),
+    ];
+    for server in [pg14(), pgnew()] {
+        for (what, post, edit, codes, named) in &cases {
+            let mut setup = WHOLE_SETUP.map(String::from).to_vec();
+            setup.extend(pre.map(String::from));
+            let (mut s, src, _gone) = source_database(server, &setup);
+            let path = file(&s, &format!("take-{}-{}.sql", what.replace(' ', "-"), server.name));
+            pg_dump_sc(server, &src, &path, &["--clean"]);
+            for sql in post {
+                psql_on(server, &src, sql);
+            }
+            let text = std::fs::read_to_string(&path).unwrap();
+            std::fs::write(&path, edit(text)).unwrap();
+            let before = (whole_of(server, &src), more_of(server, &src));
+            if let Some((schema, name)) = named {
+                let said = s.run_blocking("database.inspectFile", json!({ "path": path }), T).unwrap();
+                let refused = said["replaces"]["refused"].as_array().cloned().unwrap_or_default();
+                assert!(
+                    refused.iter().any(|o| o["schema"] == json!(schema) && o["name"] == json!(name)),
+                    "{} {what}: inspectFile names {schema}.{name}: {said}",
+                    server.name
+                );
+            }
+            let e = import_err(&mut s, json!({ "path": path, "into": "replace" }));
+            assert!(codes.split(' ').any(|c| c == e.code()), "{} {what}: {e} [{}] {}", server.name, e.code(), e.data());
+            if let Some((schema, name)) = named {
+                let objects = e.data()["objects"].as_array().cloned().unwrap_or_default();
+                assert!(objects.iter().any(|o| o["schema"] == json!(schema) && o["name"] == json!(name)), "{} {what}: {}", server.name, e.data());
+            }
+            assert_eq!((whole_of(server, &src), more_of(server, &src)), before, "{} {what}", server.name);
+            assert_eq!(replacing(&s), None, "{} {what}", server.name);
+        }
+    }
+}
+
+/// A real `--clean` dump replaces the database when an overload of one of its routines lives
+/// outside the file: the file's routine is made again, the other overload is kept as it was.
+#[test]
+fn a_whole_replace_keeps_an_overload_the_file_does_not_make() {
+    require_testdb!();
+    for server in [pg14(), pgnew()] {
+        let (mut s, src, _gone) = source_database(server, &WHOLE_SETUP.map(String::from));
+        let path = file(&s, &format!("overload-{}.sql", server.name));
+        pg_dump_sc(server, &src, &path, &["--clean"]);
+        let dumped = whole_of(server, &src);
+        psql_on(server, &src, "CREATE FUNCTION sc.f(x text) RETURNS text LANGUAGE sql AS 'SELECT x || x'");
+        let other = |server: &Server| psql_on(server, &src, "SELECT sc.f('ab'::text)");
+        s.run_blocking("database.import", json!({ "path": path, "into": "replace" }), T)
+            .unwrap_or_else(|e| panic!("{}: {e} [{}] {}", server.name, e.code(), e.data()));
+        assert_eq!(other(server), "abab", "{}", server.name);
+        psql_on(server, &src, "DROP FUNCTION sc.f(text)");
+        assert_eq!(whole_of(server, &src), dumped, "{}", server.name);
+    }
+}
+
+/// `pg_dump` of `server`'s major on `db` into `path`, with `args`.
+fn pg_dump_args(server: &Server, db: &str, path: &Path, args: &[&str]) {
+    let set = found_major(&search(&ToolEnv::of_this_machine(Vec::new(), Vec::new()), ToolFamily::Postgres), ToolFamily::Postgres, server.major())
+        .unwrap_or_else(|| panic!("no pg_dump {} on this machine", server.major()));
+    let out = Command::new(set.path_of("pg_dump"))
+        .env_clear()
+        .env("PGPASSWORD", pw())
+        .args(["--no-password", "-h", "127.0.0.1", "-p", &server.port.to_string(), "-U", "postgres", "-f"])
+        .arg(path)
+        .args(args)
+        .arg(db)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+}
+
+/// Tables with identity columns (`GENERATED ALWAYS` and `GENERATED BY DEFAULT`), whose sequences
+/// pg_dump makes through `ALTER TABLE … ADD GENERATED … AS IDENTITY (SEQUENCE NAME …)`, replace
+/// from a real `--clean` dump and equal the dumped state, sequence values included.
+#[test]
+fn identity_columns_replace_from_a_real_clean_dump() {
+    require_testdb!();
+    let setup = [
+        "CREATE SCHEMA sc",
+        "CREATE TABLE sc.ia (id int GENERATED ALWAYS AS IDENTITY PRIMARY KEY, x int)",
+        "CREATE TABLE sc.ib (id bigint GENERATED BY DEFAULT AS IDENTITY (START WITH 10 INCREMENT BY 5), x int)",
+        "INSERT INTO sc.ia (x) VALUES (1), (2)",
+        "INSERT INTO sc.ib (x) VALUES (1)",
+    ];
+    for server in [pg14(), pgnew()] {
+        let (mut s, src, _gone) = source_database(server, &setup.map(String::from));
+        let path = file(&s, &format!("identity-{}.sql", server.name));
+        pg_dump_args(server, &src, &path, &["--clean", "--schema=sc"]);
+        let dumped = whole_of(server, &src);
+        for sql in ["INSERT INTO sc.ia (x) VALUES (3)", "UPDATE sc.ib SET x = 7", "SELECT setval(pg_get_serial_sequence('sc.ib', 'id'), 500)"] {
+            psql_on(server, &src, sql);
+        }
+        assert_ne!(whole_of(server, &src), dumped);
+        s.run_blocking("database.import", json!({ "path": path, "into": "replace" }), T)
+            .unwrap_or_else(|e| panic!("{}: {e} [{}] {}", server.name, e.code(), e.data()));
+        assert_eq!(whole_of(server, &src), dumped, "{}", server.name);
+    }
+}
+
+/// A schema of many kinds (an enum, a domain, a generated column, partitions, a view chain, a
+/// materialized view, row security with a policy, comments, a foreign key with ON DELETE
+/// CASCADE, an expression index on a routine of the file) replaces from real dumps of the server's
+/// own pg_dump, plain and gzipped, with and without `--if-exists`, as INSERTs, and of the whole
+/// database, and equals the dumped state.
+#[test]
+fn real_dumps_of_many_kinds_replace_and_equal_the_dumped_state() {
+    require_testdb!();
+    let setup = [
+        "CREATE SCHEMA rich",
+        "CREATE TYPE rich.mood AS ENUM ('sad', 'ok', 'happy')",
+        "CREATE DOMAIN rich.pos AS int CHECK (VALUE > 0)",
+        "CREATE TABLE rich.t (id serial PRIMARY KEY, m rich.mood, p rich.pos, g int GENERATED ALWAYS AS (p * 2) STORED, note text)",
+        "INSERT INTO rich.t (m, p, note) VALUES ('ok', 1, E'tab\\there'), ('happy', 2, E'line\\nbreak'), (NULL, 3, NULL)",
+        "CREATE TABLE rich.part (k int, v text) PARTITION BY LIST (k)",
+        "CREATE TABLE rich.part_a PARTITION OF rich.part FOR VALUES IN (1, 2)",
+        "CREATE TABLE rich.part_b PARTITION OF rich.part FOR VALUES IN (3)",
+        "INSERT INTO rich.part VALUES (1, 'x'), (3, 'y')",
+        "CREATE VIEW rich.v1 AS SELECT id, p FROM rich.t",
+        "CREATE VIEW rich.v2 AS SELECT id FROM rich.v1 WHERE p > 1",
+        "CREATE MATERIALIZED VIEW rich.mv AS SELECT count(*) AS n FROM rich.t",
+        "CREATE TABLE rich.sec (owner text, x int)",
+        "ALTER TABLE rich.sec ENABLE ROW LEVEL SECURITY",
+        "CREATE POLICY own ON rich.sec USING (owner = current_user)",
+        "INSERT INTO rich.sec VALUES ('postgres', 1)",
+        "COMMENT ON TABLE rich.t IS 'the table'",
+        "CREATE TABLE rich.child (id int REFERENCES rich.t (id) ON DELETE CASCADE, c text)",
+        "INSERT INTO rich.child VALUES (1, 'c1')",
+        "CREATE FUNCTION rich.twice(x int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT x * 2'",
+        "CREATE INDEX t_expr ON rich.t (rich.twice(p))",
+        "CREATE SCHEMA keep",
+        "CREATE TABLE keep.k (x int)",
+        "INSERT INTO keep.k VALUES (1)",
+    ];
+    let changes = [
+        "INSERT INTO rich.t (m, p) VALUES ('sad', 9)",
+        "DELETE FROM rich.child",
+        "DROP VIEW rich.v2",
+        "INSERT INTO rich.part VALUES (2, 'z')",
+        "REFRESH MATERIALIZED VIEW rich.mv",
+    ];
+    let variants: [&[&str]; 5] = [
+        &["--clean", "-n", "rich"],
+        &["--clean", "--if-exists", "-n", "rich"],
+        &["--clean", "--inserts", "-n", "rich"],
+        &["--clean", "-Z", "6", "-n", "rich"],
+        &["--clean", "--if-exists"],
+    ];
+    for server in [pg14(), pgnew()] {
+        for args in variants {
+            let (mut s, src, _gone) = source_database(server, &setup.map(String::from));
+            let path = file(&s, &format!("rich-{}.sql", args.join("").replace(' ', "")));
+            pg_dump_args(server, &src, &path, args);
+            let dumped = whole_of(server, &src);
+            for sql in changes {
+                psql_on(server, &src, sql);
+            }
+            s.run_blocking("database.import", json!({ "path": path, "into": "replace" }), T)
+                .unwrap_or_else(|e| panic!("{} {args:?}: {e} [{}] {}", server.name, e.code(), e.data()));
+            assert_eq!(whole_of(server, &src), dumped, "{} {args:?}", server.name);
+        }
+    }
+}
+

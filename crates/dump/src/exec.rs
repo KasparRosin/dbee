@@ -97,13 +97,13 @@ impl Filter for PostgresFilter<'_> {
 /// ([`dbee_sql::dumpfilter::postgres::replace_statement`]).
 pub struct ReplaceFilter<'a> {
     pub target: dbee_sql::dumpfilter::postgres::Target<'a>,
-    /// What the file makes, `(schema, name)`: all the run may touch.
-    pub objects: &'a [(String, String)],
+    /// What the file makes, with each object's class: all the run may touch.
+    pub made: &'a [dbee_sql::dumpfilter::postgres::Made],
 }
 
 impl Filter for ReplaceFilter<'_> {
     fn statement(&mut self, st: &Statement) -> Verdict {
-        dbee_sql::dumpfilter::postgres::replace_statement(st, &self.target, self.objects)
+        dbee_sql::dumpfilter::postgres::replace_statement(st, &self.target, self.made)
     }
     fn line(&mut self, l: &Line) -> Verdict {
         dbee_sql::dumpfilter::postgres::line(l)

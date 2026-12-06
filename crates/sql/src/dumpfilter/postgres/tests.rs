@@ -934,7 +934,12 @@ fn the_object_a_create_makes() {
 /// dropped and is made only if it is not there; a drop is of what exists.
 #[test]
 fn a_replace_touches_only_what_the_file_makes() {
-    let objects = vec![("sc".to_owned(), "p".to_owned()), ("sc".to_owned(), "p_id_seq".to_owned()), ("sc".to_owned(), "p_name".to_owned())];
+    let objects = made_by(&[
+        "CREATE TABLE sc.p (id integer, name text);",
+        "CREATE SEQUENCE sc.p_id_seq;",
+        "CREATE INDEX p_name ON sc.p USING btree (name);",
+        "CREATE SCHEMA other;",
+    ]);
     let schemas = vec!["sc".to_owned()];
     let t = Target { keep_owners: false, file_has_drops: true, schemas: &schemas, settings: None, rows: None };
     let v = |sql: &str| replace_statement(&st(sql), &t, &objects);
@@ -978,4 +983,62 @@ fn a_replace_touches_only_what_the_file_makes() {
         v("DROP TABLE sc.p;")
     );
     assert_eq!(v("DROP TABLE IF EXISTS sc.p;"), Verdict::Pass);
+}
+
+/// What a file's statements make, as [`makes`] lists it.
+fn made_by(file: &[&str]) -> Vec<Made> {
+    file.iter().filter_map(|sql| makes(&st(sql))).collect()
+}
+
+/// A replace matches a statement's subject by its class and a routine's by its argument types;
+/// an object of no schema only when the file makes it; a schema only when the file makes it or
+/// makes objects in it; and refuses CASCADE, which takes along what the file does not make.
+#[test]
+fn a_replace_matches_kind_and_signature_and_refuses_cascade() {
+    let made = made_by(&[
+        "CREATE SCHEMA sc;",
+        "CREATE TABLE sc.p (id integer, name text);",
+        "CREATE FUNCTION sc.f(x integer, y text DEFAULT 'a,b') RETURNS integer LANGUAGE sql AS 'SELECT x';",
+        "CREATE FUNCTION sc.g(a integer, OUT b integer) RETURNS integer LANGUAGE sql AS 'SELECT a';",
+        "CREATE COLLATION sc.coll (provider = libc, locale = 'C');",
+        "CREATE TABLE sc.idt (id integer NOT NULL);",
+        "ALTER TABLE sc.idt ALTER COLUMN id ADD GENERATED ALWAYS AS IDENTITY (\n    SEQUENCE NAME sc.idt_id_seq\n    START WITH 1\n);",
+        "CREATE EXTENSION IF NOT EXISTS hstore WITH SCHEMA sc;",
+    ]);
+    assert!(made.contains(&Made { class: "relation".into(), schema: "sc".into(), name: "idt_id_seq".into(), args: None }), "{made:?}");
+    let schemas = vec!["sc".to_owned(), "keep".to_owned()];
+    let t = Target { keep_owners: false, file_has_drops: true, schemas: &schemas, settings: None, rows: None };
+    let v = |sql: &str| replace_statement(&st(sql), &t, &made);
+    for pass in [
+        "DROP FUNCTION sc.f(x integer, y text);",
+        "DROP FUNCTION IF EXISTS sc.f(integer, text);",
+        "COMMENT ON FUNCTION sc.f(x integer, y text) IS 'x';",
+        "DROP FUNCTION sc.g(a integer);",
+        "SELECT pg_catalog.setval('sc.idt_id_seq', 3, true);",
+        "DROP EXTENSION IF EXISTS hstore;",
+        "COMMENT ON EXTENSION hstore IS 'x';",
+        "COMMENT ON SCHEMA sc IS 'x';",
+        "DROP COLLATION sc.coll;",
+        "DROP TABLE sc.p;",
+        "ALTER TABLE ONLY sc.p ADD CONSTRAINT f FOREIGN KEY (id) REFERENCES sc.p(id) ON DELETE CASCADE ON UPDATE CASCADE;",
+    ] {
+        assert!(!matches!(v(pass), Verdict::Refuse { .. }), "{pass}: {:?}", v(pass));
+    }
+    for refused in [
+        "DROP FUNCTION sc.f(text);",
+        "DROP FUNCTION sc.f(integer);",
+        "DROP FUNCTION sc.f;",
+        "DROP TABLE sc.f;",
+        "DROP VIEW sc.f;",
+        "DROP FUNCTION sc.p(integer);",
+        "DROP COLLATION sc.coll CASCADE;",
+        "DROP TABLE sc.p CASCADE;",
+        "DROP EXTENSION citext;",
+        "COMMENT ON EXTENSION citext IS 'x';",
+        "COMMENT ON SCHEMA keep IS 'x';",
+        "DROP CAST (text AS keep.d);",
+        "DROP LANGUAGE plperl;",
+    ] {
+        assert!(matches!(v(refused), Verdict::Refuse { .. }), "{refused}: {:?}", v(refused));
+    }
 }

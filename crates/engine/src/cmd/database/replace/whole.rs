@@ -3,14 +3,17 @@
 //! nothing, in one transaction on dbee's own connection; everything the file does not make stays.
 //!
 //! Before anything changes, the file is read once for the objects its `CREATE` statements make
-//! (each as its schema and name; an index in its table's schema). That list is the whole of what
-//! the run may touch: a statement that names anything else, as its subject or as an object it
-//! ties that to, is refused before it runs, and so is a sequence value set on a sequence outside
-//! it and a large object. A schema is never dropped (it may hold objects the file does not make):
+//! (each as its class, schema and name, a routine with its argument types; an index in its
+//! table's schema; an identity column's sequence). That list is the whole of what the run may
+//! touch: a statement that names anything else, as its subject or as an object it ties that to,
+//! or whose subject is of another class or another routine's overload, is refused before it
+//! runs, and so is `CASCADE`, a sequence value set on a sequence outside it and a large object. A schema is never dropped (it may hold objects the file does not make):
 //! the file's `DROP SCHEMA` is left out and its `CREATE SCHEMA` made `IF NOT EXISTS`. An object
 //! outside the file that depends on one the file replaces (a view, a rule, a foreign key, a
 //! column default, a trigger, a policy, a routine with an SQL-standard body) is refused before
-//! anything changes, each named: the file's `DROP`s would fail on it. The file's own drops carry
+//! anything changes, each named: the file's `DROP`s would fail on it. So is a relation outside the
+//! file that a `DROP` of one the file replaces would take along without a word (a partition, a
+//! sequence owned by one of its columns, an index the file does not make). The file's own drops carry
 //! no `CASCADE`, so the server refuses the same, inside the transaction, should the catalog
 //! change between the check and the run. Ownership and grants are not set (Keep owners is off):
 //! the objects made again belong to the importing account.
@@ -20,6 +23,7 @@ use dbee_driver::{ApplyGate, Connection, Purpose};
 use dbee_dump::exec::{self, Exec, ReplaceFilter};
 use dbee_dump::inspect::{Inspected, Kind};
 use dbee_dump::plan::{WHOLE_OBJECTS_MAX, whole_objects};
+use dbee_sql::dumpfilter::postgres::Made;
 use dbee_sql::dumpfilter::postgres::Target as PgTarget;
 use dbee_sql::dumpfilter::trailer::Maker;
 use serde_json::json;
@@ -28,7 +32,7 @@ use super::{Replace, column, lit, refused, rows};
 use crate::Json;
 use crate::cmd::database::import::exec_failed;
 use crate::cmd::database::inspect::read_failed;
-use crate::cmd::database::{Dependent, MadeBy};
+use crate::cmd::database::{Dependent, MadeBy, REPLACES_LISTED};
 use crate::jobs::Stop;
 use crate::transfers::side::SideConnect;
 use crate::transfers::{Failed, cancelled, db_failed};
@@ -52,19 +56,19 @@ pub(super) async fn run(plan: &Replace, facts: &Inspected, side: SideConnect, st
             "This file drops nothing before it makes its objects (it was made without --clean), so dbee does not replace from it yet".to_owned();
         return Err(refused(Vec::new(), "useCleanFile", why));
     }
-    if file.objects.len() > WHOLE_OBJECTS_MAX {
+    if file.made.len() > WHOLE_OBJECTS_MAX {
         return Err(crate::cmd::bad(format!("the file makes more than {WHOLE_OBJECTS_MAX} objects")).into());
     }
     let conn = side.open(Purpose::Transfer, stop).await.map_err(|e| db_failed(&e.into_db_error()))?;
-    let existed = existing(conn.as_ref(), &file.objects).await?;
-    no_outside_dependents(conn.as_ref(), &file.objects).await?;
+    let existed = existing(conn.as_ref(), &file.made).await?;
+    no_outside_dependents(conn.as_ref(), &file.made).await?;
     if stop.is_set() {
         return Err(cancelled().into());
     }
     let schemas = column(conn.as_ref(), "SELECT nspname FROM pg_catalog.pg_namespace").await?;
     let settings = column(conn.as_ref(), "SELECT name FROM pg_catalog.pg_settings").await?;
     let target = PgTarget { keep_owners: false, file_has_drops: true, schemas: &schemas, settings: Some(&settings), rows: None };
-    let mut filter = ReplaceFilter { target, objects: &file.objects };
+    let mut filter = ReplaceFilter { target, made: &file.made };
     let gate = ApplyGate::default();
     let x = Exec { conn: conn.as_ref(), file: &plan.path, maker, filter: &mut filter, progress, gate: &gate };
     let mut running = std::pin::pin!(exec::run(x));
@@ -132,57 +136,74 @@ fn whole_maker(facts: &Inspected) -> Result<Maker, Failed> {
 
 /// The tables (plain and partitioned) of the database that the file's objects replace, in schema
 /// and name order.
-pub(in crate::cmd::database) async fn tables_of(conn: &dyn Connection, objects: &[(String, String)]) -> Result<Vec<super::Rel>, Failed> {
-    if objects.is_empty() {
-        return Ok(Vec::new());
-    }
+pub(in crate::cmd::database) async fn tables_of(conn: &dyn Connection, made: &[Made]) -> Result<Vec<super::Rel>, Failed> {
+    let Some(list) = values(made)? else { return Ok(Vec::new()) };
     let sql = format!(
-        "WITH f(s, n) AS (VALUES {}) SELECT c.oid::text, n.nspname::text, c.relname::text, c.relkind::text FROM pg_catalog.pg_class c \
-         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace JOIN f ON f.s = n.nspname AND f.n = c.relname \
-         WHERE c.relkind IN ('r', 'p') ORDER BY 2, 3",
-        values(objects)?
+        "WITH f(s, n, k) AS (VALUES {list}) SELECT c.oid::text, n.nspname::text, c.relname::text, c.relkind::text FROM pg_catalog.pg_class c \
+         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace JOIN f ON f.s = n.nspname AND f.n = c.relname AND f.k = 'relation' \
+         WHERE c.relkind IN ('r', 'p') ORDER BY 2, 3"
     );
     Ok(rows(conn, &sql).await?.into_iter().filter_map(super::rel_of).collect())
 }
 
-/// `objects` as a `VALUES` list of `(schema, name)` literals.
-fn values(objects: &[(String, String)]) -> Result<String, Failed> {
-    let mut out = Vec::with_capacity(objects.len());
-    for (schema, name) in objects {
-        out.push(format!("({}, {})", lit(schema)?, lit(name)?));
+/// The objects of `made` that live in a schema as a `VALUES` list of `(schema, name, class)`
+/// literals; `None` when there are none.
+fn values(made: &[Made]) -> Result<Option<String>, Failed> {
+    let mut out = Vec::with_capacity(made.len());
+    for m in made.iter().filter(|m| m.in_schema()) {
+        out.push(format!("({}, {}, {})", lit(&m.schema)?, lit(&m.name)?, lit(&m.class)?));
     }
-    Ok(out.join(", "))
+    Ok((!out.is_empty()).then(|| out.join(", ")))
 }
 
-/// The objects of the database that the file's objects replace, by kind: relations, routines
-/// and types of the same schema and name.
+/// The objects of the database that the file's objects replace: those of the same schema, name
+/// and class (a relation and its row type; a routine of the name, whatever its arguments; a type,
+/// a collation, a conversion, a text search object, an operator or operator class or family, a
+/// statistics object).
 const SAME_NAMED: &str = "SELECT 'pg_catalog.pg_class'::pg_catalog.regclass::pg_catalog.oid AS classid, c.oid AS objid FROM pg_catalog.pg_class c \
-       JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace JOIN f ON f.s = n.nspname AND f.n = c.relname \
+       JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace JOIN f ON f.s = n.nspname AND f.n = c.relname AND f.k = 'relation' \
      UNION ALL SELECT 'pg_catalog.pg_type'::pg_catalog.regclass::pg_catalog.oid, c.reltype FROM pg_catalog.pg_class c \
-       JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace JOIN f ON f.s = n.nspname AND f.n = c.relname WHERE c.reltype <> 0 \
+       JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace JOIN f ON f.s = n.nspname AND f.n = c.relname AND f.k = 'relation' WHERE c.reltype <> 0 \
      UNION ALL SELECT 'pg_catalog.pg_proc'::pg_catalog.regclass::pg_catalog.oid, p.oid FROM pg_catalog.pg_proc p \
-       JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace JOIN f ON f.s = n.nspname AND f.n = p.proname \
+       JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace JOIN f ON f.s = n.nspname AND f.n = p.proname AND f.k = 'routine' \
      UNION ALL SELECT 'pg_catalog.pg_type'::pg_catalog.regclass::pg_catalog.oid, t.oid FROM pg_catalog.pg_type t \
-       JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace JOIN f ON f.s = n.nspname AND f.n = t.typname";
+       JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace JOIN f ON f.s = n.nspname AND f.n = t.typname AND f.k = 'type' \
+     UNION ALL SELECT 'pg_catalog.pg_collation'::pg_catalog.regclass::pg_catalog.oid, x.oid FROM pg_catalog.pg_collation x \
+       JOIN pg_catalog.pg_namespace n ON n.oid = x.collnamespace JOIN f ON f.s = n.nspname AND f.n = x.collname AND f.k = 'collation' \
+     UNION ALL SELECT 'pg_catalog.pg_conversion'::pg_catalog.regclass::pg_catalog.oid, x.oid FROM pg_catalog.pg_conversion x \
+       JOIN pg_catalog.pg_namespace n ON n.oid = x.connamespace JOIN f ON f.s = n.nspname AND f.n = x.conname AND f.k = 'conversion' \
+     UNION ALL SELECT 'pg_catalog.pg_ts_config'::pg_catalog.regclass::pg_catalog.oid, x.oid FROM pg_catalog.pg_ts_config x \
+       JOIN pg_catalog.pg_namespace n ON n.oid = x.cfgnamespace JOIN f ON f.s = n.nspname AND f.n = x.cfgname AND f.k = 'text search configuration' \
+     UNION ALL SELECT 'pg_catalog.pg_ts_dict'::pg_catalog.regclass::pg_catalog.oid, x.oid FROM pg_catalog.pg_ts_dict x \
+       JOIN pg_catalog.pg_namespace n ON n.oid = x.dictnamespace JOIN f ON f.s = n.nspname AND f.n = x.dictname AND f.k = 'text search dictionary' \
+     UNION ALL SELECT 'pg_catalog.pg_ts_parser'::pg_catalog.regclass::pg_catalog.oid, x.oid FROM pg_catalog.pg_ts_parser x \
+       JOIN pg_catalog.pg_namespace n ON n.oid = x.prsnamespace JOIN f ON f.s = n.nspname AND f.n = x.prsname AND f.k = 'text search parser' \
+     UNION ALL SELECT 'pg_catalog.pg_ts_template'::pg_catalog.regclass::pg_catalog.oid, x.oid FROM pg_catalog.pg_ts_template x \
+       JOIN pg_catalog.pg_namespace n ON n.oid = x.tmplnamespace JOIN f ON f.s = n.nspname AND f.n = x.tmplname AND f.k = 'text search template' \
+     UNION ALL SELECT 'pg_catalog.pg_operator'::pg_catalog.regclass::pg_catalog.oid, x.oid FROM pg_catalog.pg_operator x \
+       JOIN pg_catalog.pg_namespace n ON n.oid = x.oprnamespace JOIN f ON f.s = n.nspname AND f.n = x.oprname AND f.k = 'operator' \
+     UNION ALL SELECT 'pg_catalog.pg_opclass'::pg_catalog.regclass::pg_catalog.oid, x.oid FROM pg_catalog.pg_opclass x \
+       JOIN pg_catalog.pg_namespace n ON n.oid = x.opcnamespace JOIN f ON f.s = n.nspname AND f.n = x.opcname AND f.k = 'operator class' \
+     UNION ALL SELECT 'pg_catalog.pg_opfamily'::pg_catalog.regclass::pg_catalog.oid, x.oid FROM pg_catalog.pg_opfamily x \
+       JOIN pg_catalog.pg_namespace n ON n.oid = x.opfnamespace JOIN f ON f.s = n.nspname AND f.n = x.opfname AND f.k = 'operator family' \
+     UNION ALL SELECT 'pg_catalog.pg_statistic_ext'::pg_catalog.regclass::pg_catalog.oid, x.oid FROM pg_catalog.pg_statistic_ext x \
+       JOIN pg_catalog.pg_namespace n ON n.oid = x.stxnamespace JOIN f ON f.s = n.nspname AND f.n = x.stxname AND f.k = 'statistics'";
 
 /// The file's objects that the database has now, as `schema.name`, each once.
-pub(in crate::cmd::database) async fn existing(conn: &dyn Connection, objects: &[(String, String)]) -> Result<Vec<String>, Failed> {
-    if objects.is_empty() {
-        return Ok(Vec::new());
-    }
+pub(in crate::cmd::database) async fn existing(conn: &dyn Connection, made: &[Made]) -> Result<Vec<String>, Failed> {
+    let Some(list) = values(made)? else { return Ok(Vec::new()) };
     let sql = format!(
-        "WITH f(s, n) AS (VALUES {}), o AS ({SAME_NAMED}) \
+        "WITH f(s, n, k) AS (VALUES {list}), o AS ({SAME_NAMED}) \
          SELECT DISTINCT i.schema || '.' || i.name FROM o, pg_catalog.pg_identify_object(o.classid, o.objid, 0) i \
-         WHERE i.schema IS NOT NULL AND i.name IS NOT NULL ORDER BY 1",
-        values(objects)?
+         WHERE i.schema IS NOT NULL AND i.name IS NOT NULL ORDER BY 1"
     );
     column(conn, &sql).await
 }
 
 /// Refuses when an object outside the file depends on one the file replaces: each is named,
 /// with what it depends on.
-async fn no_outside_dependents(conn: &dyn Connection, objects: &[(String, String)]) -> Result<(), Failed> {
-    let found = outside_dependents(conn, objects).await?;
+async fn no_outside_dependents(conn: &dyn Connection, made: &[Made]) -> Result<(), Failed> {
+    let found = outside_dependents(conn, made).await?;
     let Some(one) = found.first() else { return Ok(()) };
     let shown = one.schema.as_ref().map_or_else(|| one.name.clone(), |s| format!("{s}.{}", one.name));
     let why = format!(
@@ -194,14 +215,15 @@ async fn no_outside_dependents(conn: &dyn Connection, objects: &[(String, String
 
 /// The objects outside the file that depend on one the file replaces, at most 100, each with
 /// what it depends on. A rule, a column default, a constraint, a trigger and a policy count as
-/// their table's (a view as itself); one whose table the file makes goes and comes with it.
-pub(in crate::cmd::database) async fn outside_dependents(conn: &dyn Connection, objects: &[(String, String)]) -> Result<Vec<Dependent>, Failed> {
-    if objects.is_empty() {
-        return Ok(Vec::new());
-    }
+/// their table's (a view as itself); one whose table the file makes goes and comes with it. Then
+/// the relations outside the file that a drop of one it replaces would take along: reached from
+/// it through automatic dependencies (a partition, an owned sequence, an index), not as a part of
+/// something (a key's index, a table's TOAST table and its index), and not made by the file.
+pub(in crate::cmd::database) async fn outside_dependents(conn: &dyn Connection, made: &[Made]) -> Result<Vec<Dependent>, Failed> {
+    let Some(list) = values(made)? else { return Ok(Vec::new()) };
     let class = |name: &str| format!("'pg_catalog.{name}'::pg_catalog.regclass::pg_catalog.oid");
     let sql = format!(
-        "WITH f(s, n) AS (VALUES {list}), o AS ({SAME_NAMED}), \
+        "WITH f(s, n, k) AS (VALUES {list}), o AS ({SAME_NAMED}), \
          d AS (SELECT d.refclassid, d.refobjid, \
              CASE d.classid \
                WHEN {rewrite} THEN (SELECT r.ev_class FROM pg_catalog.pg_rewrite r WHERE r.oid = d.objid) \
@@ -219,7 +241,6 @@ pub(in crate::cmd::database) async fn outside_dependents(conn: &dyn Connection, 
          FROM d, pg_catalog.pg_identify_object(d.ownerclass, d.owner, 0) i, pg_catalog.pg_identify_object(d.refclassid, d.refobjid, 0) r \
          WHERE NOT EXISTS (SELECT 1 FROM o WHERE o.classid = d.ownerclass AND o.objid = d.owner) \
          ORDER BY 2, 3, 1, 4 LIMIT 100",
-        list = values(objects)?,
         rewrite = class("pg_rewrite"),
         attrdef = class("pg_attrdef"),
         constraint = class("pg_constraint"),
@@ -228,14 +249,36 @@ pub(in crate::cmd::database) async fn outside_dependents(conn: &dyn Connection, 
         pgclass = class("pg_class"),
         pgtype = class("pg_type"),
     );
-    let found: Vec<Dependent> = rows(conn, &sql)
-        .await?
-        .into_iter()
+    let mut found = dependents(rows(conn, &sql).await?);
+    if found.len() < REPLACES_LISTED {
+        let along = format!(
+            "WITH RECURSIVE f(s, n, k) AS (VALUES {list}), o AS ({SAME_NAMED}), \
+             t(classid, objid, rootclass, rootid, edge, inside, depth) AS ( \
+               SELECT d.classid, d.objid, d.refclassid, d.refobjid, d.deptype, d.deptype = 'i', 1 FROM pg_catalog.pg_depend d \
+                 JOIN o ON o.classid = d.refclassid AND o.objid = d.refobjid WHERE d.deptype IN ('a', 'i') \
+               UNION SELECT d.classid, d.objid, t.rootclass, t.rootid, d.deptype, t.inside OR d.deptype = 'i', t.depth + 1 FROM pg_catalog.pg_depend d \
+                 JOIN t ON t.classid = d.refclassid AND t.objid = d.refobjid WHERE d.deptype IN ('a', 'i') AND t.depth < 8) \
+             SELECT DISTINCT i.type, coalesce(i.schema, ''), coalesce(i.name, i.identity), r.identity \
+             FROM t JOIN pg_catalog.pg_class c ON t.classid = {pgclass} AND c.oid = t.objid, \
+               pg_catalog.pg_identify_object(t.classid, t.objid, 0) i, pg_catalog.pg_identify_object(t.rootclass, t.rootid, 0) r \
+             WHERE t.edge = 'a' AND NOT t.inside AND c.relkind IN ('r', 'p', 'S', 'v', 'm', 'f', 'i', 'I') \
+               AND NOT EXISTS (SELECT 1 FROM o WHERE o.classid = t.classid AND o.objid = t.objid) \
+             ORDER BY 2, 3, 1, 4 LIMIT {REPLACES_LISTED}",
+            pgclass = class("pg_class"),
+        );
+        found.extend(dependents(rows(conn, &along).await?));
+        found.truncate(REPLACES_LISTED);
+    }
+    Ok(found)
+}
+
+/// `(kind, schema, name, depends on)` rows as the objects a refusal names.
+fn dependents(rows: Vec<Vec<String>>) -> Vec<Dependent> {
+    rows.into_iter()
         .filter_map(|row| {
             let mut c = row.into_iter();
             let (kind, schema, name, depends_on) = (c.next()?, c.next()?, c.next()?, c.next()?);
             Some(Dependent { kind, schema: (!schema.is_empty()).then_some(schema), name, depends_on })
         })
-        .collect();
-    Ok(found)
+        .collect()
 }

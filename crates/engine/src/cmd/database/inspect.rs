@@ -294,9 +294,11 @@ async fn whole_replaces(conn: &dyn Connection, path: &std::path::Path, compresse
     let made = tokio::task::spawn_blocking(move || dbee_dump::plan::whole_objects(&file, compressed)).await.ok()?.ok()?;
     let mut objects = made.objects;
     objects.truncate(dbee_dump::plan::WHOLE_OBJECTS_MAX);
-    let existed = super::replace::whole::existing(conn, &objects).await.ok()?;
-    let refused = super::replace::whole::outside_dependents(conn, &objects).await.ok()?;
-    let set = super::replace::whole::tables_of(conn, &objects).await.ok()?;
+    let mut made = made.made;
+    made.truncate(dbee_dump::plan::WHOLE_OBJECTS_MAX);
+    let existed = super::replace::whole::existing(conn, &made).await.ok()?;
+    let refused = super::replace::whole::outside_dependents(conn, &made).await.ok()?;
+    let set = super::replace::whole::tables_of(conn, &made).await.ok()?;
     let rows_of: Vec<String> = set.iter().map(super::replace::Rel::shown).collect();
     let code = if set.is_empty() { Replaces::default() } else { users_code(conn, &set).await? };
     Some(Replaces {

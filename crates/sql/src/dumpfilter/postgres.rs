@@ -148,25 +148,55 @@ pub fn statement(st: &Statement, t: &Target<'_>) -> Verdict {
     checked_statement(st, t).0
 }
 
+/// What [`checked_statement`] answers: the verdict, the names it holds and its subjects.
+type Checked = (Verdict, Vec<(String, String)>, Vec<Made>);
+
 /// [`statement`]'s verdict, with every object name the statement holds as its subject or as an
 /// object it ties that to, each as `(schema, name)` folded as the server folds names (a column's
-/// as its table's).
-fn checked_statement(st: &Statement, t: &Target<'_>) -> (Verdict, Vec<(String, String)>) {
+/// as its table's), and the objects it acts on with their class ([`Made`]).
+fn checked_statement(st: &Statement, t: &Target<'_>) -> Checked {
     let Ok(text) = std::str::from_utf8(&st.text) else {
-        return (refuse("the statement is not UTF-8"), Vec::new());
+        return (refuse("the statement is not UTF-8"), Vec::new(), Vec::new());
     };
     let s = Toks::new(text);
     let verdict = verdict_of(st, &s, t);
-    (verdict, s.seen.into_inner())
+    (verdict, s.seen.into_inner(), s.subjects.into_inner())
+}
+
+/// An object a whole dump makes, as a replace of the open database matches the file's statements
+/// against it: its class (`relation` for a table, view, materialized view, sequence, index or
+/// foreign table, which share one namespace; `type` for a type or domain; `routine` for a
+/// function, procedure or aggregate; `schema`; otherwise its kind's words in lower case, such as
+/// `collation` or `extension`), its schema (empty for a schema and for what lives in none), its
+/// name as the server folds it (a cast's as `(source as target)`), and a routine's argument types.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Made {
+    pub class: String,
+    pub schema: String,
+    pub name: String,
+    /// A routine's argument types, as [`routine_args`] reads them; `None` for every other class.
+    pub args: Option<String>,
+}
+
+impl Made {
+    /// Whether this object lives in a schema (it is not a schema, an extension, a cast …).
+    pub fn in_schema(&self) -> bool {
+        !self.schema.is_empty()
+    }
 }
 
 /// Why a replace of the open database refuses or rewrites a statement of a whole dump, else
-/// [`statement`]'s verdict. `objects` are what the file makes, as `(schema, name)` folded as the
-/// server folds names: a statement naming anything else (as its subject or as an object it ties
-/// that to) is refused, and so is a sequence value set outside them and a large object. A schema
-/// is never dropped, since it may hold objects the file does not make: its `DROP SCHEMA` is left
-/// out, and its `CREATE SCHEMA` made `IF NOT EXISTS` when the schema is there.
-pub fn replace_statement(st: &Statement, t: &Target<'_>, objects: &[(String, String)]) -> Verdict {
+/// [`statement`]'s verdict. `made` is what the file makes ([`makes`]): a statement naming
+/// anything else (as its subject or as an object it ties that to) is refused, and so is a sequence
+/// value set outside it and a large object. The subject of a statement must be of the class the
+/// file makes under that name, and a routine of the same argument types, so that a drop never
+/// reaches an object of another kind or an overload the file does not make. An object that lives
+/// in no schema (an extension, a cast, a language …) is touched only when the file makes it, a
+/// schema only when the file makes it or makes objects in it. `CASCADE` is refused (a foreign
+/// key's `ON DELETE CASCADE` aside): it would take along objects the file does not make. A
+/// schema is never dropped, since it may hold objects the file does not make: its `DROP SCHEMA`
+/// is left out, and its `CREATE SCHEMA` made `IF NOT EXISTS` when the schema is there.
+pub fn replace_statement(st: &Statement, t: &Target<'_>, made: &[Made]) -> Verdict {
     let Ok(text) = std::str::from_utf8(&st.text) else {
         return refuse("the statement is not UTF-8");
     };
@@ -177,23 +207,33 @@ pub fn replace_statement(st: &Statement, t: &Target<'_>, objects: &[(String, Str
     if large_object(st) {
         return refuse("a large object, which a replace of the database does not change");
     }
+    let outside = |schema: &str, name: &str| !made.iter().any(|m| m.in_schema() && m.schema == schema && m.name == name);
     if s.is(0, "SELECT") && s.is(3, "setval") {
         let Some(q) = s.value(5).as_deref().and_then(sequence_name) else {
             return refuse("a sequence named other than in two parts, as a dump names one");
         };
-        if !objects.contains(&q) {
+        if outside(&q.0, &q.1) {
             return Verdict::Refuse {
                 why: format!("the sequence {}.{}, which the file does not make: a replace changes only what the file makes", q.0, q.1),
             };
         }
     }
+    if (1..s.t.len()).any(|k| s.is(k, "CASCADE") && !(s.is(k - 1, "DELETE") || s.is(k - 1, "UPDATE"))) {
+        return refuse("CASCADE, which would take along objects the file does not make: a replace changes only what the file makes");
+    }
     // An existing schema is kept, so its CREATE becomes IF NOT EXISTS.
     let kept = Target { file_has_drops: false, ..*t };
-    let (verdict, seen) = checked_statement(st, &kept);
-    if matches!(verdict, Verdict::Pass | Verdict::Rewrite { .. })
-        && let Some((schema, name)) = seen.into_iter().find(|n| !objects.contains(n))
-    {
+    let (verdict, seen, subjects) = checked_statement(st, &kept);
+    if !matches!(verdict, Verdict::Pass | Verdict::Rewrite { .. }) {
+        return verdict;
+    }
+    if let Some((schema, name)) = seen.into_iter().find(|n| outside(&n.0, &n.1)) {
         return Verdict::Refuse { why: format!("{schema}.{name}, which the file does not make: a replace changes only what the file makes") };
+    }
+    for subject in subjects {
+        if let Some(why) = not_made(&subject, made) {
+            return Verdict::Refuse { why };
+        }
     }
     // What the file drops may be gone from the database already: the file makes it again.
     if verdict == Verdict::Pass
@@ -208,6 +248,162 @@ pub fn replace_statement(st: &Statement, t: &Target<'_>, objects: &[(String, Str
         return Verdict::Rewrite { text, why: DROP_IF_EXISTS };
     }
     verdict
+}
+
+/// Why the subject of a statement is not an object the file makes, in words; `None` when it is.
+fn not_made(subject: &Made, made: &[Made]) -> Option<String> {
+    let shown = if subject.in_schema() { format!("{}.{}", subject.schema, subject.name) } else { subject.name.clone() };
+    let ok = match subject.class.as_str() {
+        "schema" => made.iter().any(|m| (m.class == "schema" && m.name == subject.name) || m.schema == subject.name),
+        "routine" => {
+            subject.args.is_some()
+                && made.iter().any(|m| m.class == "routine" && m.schema == subject.schema && m.name == subject.name && m.args == subject.args)
+        }
+        _ => made.iter().any(|m| m.class == subject.class && m.schema == subject.schema && m.name == subject.name),
+    };
+    if ok {
+        return None;
+    }
+    Some(match subject.class.as_str() {
+        "schema" => format!("the schema {shown}, in which the file makes nothing: a replace changes only what the file makes"),
+        "routine" => format!(
+            "the routine {shown}({}), which the file does not make with these argument types: a replace changes only what the file makes",
+            subject.args.as_deref().unwrap_or("")
+        ),
+        class => format!("the {class} {shown}, which the file does not make: a replace changes only what the file makes"),
+    })
+}
+
+/// The class of objects the kind written at `kind` names (see [`Made`]); `kind` 0 for `COPY` and
+/// `INSERT`, whose object is a table.
+fn class_of(s: &Toks<'_>, kind: usize) -> String {
+    if kind == 0 {
+        return "relation".into();
+    }
+    let words: Vec<String> = match KINDS.iter().find(|k| s.words_are(kind, k)) {
+        Some(k) => k.iter().map(|w| w.to_ascii_lowercase()).collect(),
+        None => return String::new(),
+    };
+    match words.join(" ").as_str() {
+        "table" | "view" | "materialized view" | "sequence" | "index" | "foreign table" => "relation".into(),
+        "type" | "domain" => "type".into(),
+        "function" | "procedure" | "aggregate" | "routine" => "routine".into(),
+        other => other.to_owned(),
+    }
+}
+
+/// A routine's argument types from the list after its name at `name` (`f(x integer, OUT y text
+/// DEFAULT 1)`): each argument without its name, its `DEFAULT` and its mode, an `OUT` argument
+/// left out of a function's (it does not tell overloads apart; a procedure's does), in lower case,
+/// `, `-separated. `None` when no list follows the name.
+fn routine_args(s: &Toks<'_>, kind: usize, name: usize) -> Option<String> {
+    let open = s.skip_name(name)?;
+    if s.text(open) != Some("(") {
+        return None;
+    }
+    let close = s.close_of(open)?;
+    let inner = s.depth(open) + 1;
+    let procedure = s.is(kind, "PROCEDURE");
+    let mut args = Vec::new();
+    let mut start = open + 1;
+    for k in open + 1..=close {
+        if !(k == close || (s.depth(k) == inner && s.text(k) == Some(","))) {
+            continue;
+        }
+        let mut toks: Vec<usize> = (start..k).collect();
+        start = k + 1;
+        if let Some(cut) = toks.iter().position(|&j| s.depth(j) == inner && (s.is(j, "DEFAULT") || s.text(j) == Some("="))) {
+            toks.truncate(cut);
+        }
+        let mut out = false;
+        if let Some(&first) = toks.first()
+            && matches!(s.word(first).as_deref(), Some("IN" | "OUT" | "INOUT" | "VARIADIC"))
+            && toks.len() > 1
+        {
+            out = s.is(first, "OUT");
+            toks.remove(0);
+        }
+        if toks.len() > 1
+            && let (Some(&first), Some(&second)) = (toks.first(), toks.get(1))
+            && matches!(s.kind(first), Some(TokenKind::Ident | TokenKind::QuotedIdent | TokenKind::Keyword))
+            && !matches!(s.text(second), Some("." | "(" | "["))
+            && !matches!(s.word(first).as_deref(), Some("DOUBLE" | "CHARACTER" | "CHAR" | "BIT" | "TIMESTAMP" | "TIME" | "INTERVAL" | "NATIONAL"))
+        {
+            toks.remove(0);
+        }
+        if toks.is_empty() || (out && !procedure) {
+            continue;
+        }
+        let words: Vec<String> = toks
+            .iter()
+            .map(|&j| match s.kind(j) {
+                Some(TokenKind::QuotedIdent) => s.text(j).unwrap_or("").to_owned(),
+                _ => s.text(j).unwrap_or("").to_ascii_lowercase(),
+            })
+            .collect();
+        args.push(words.join(" ").replace(" . ", ".").replace(" ( ", "(").replace(" )", ")").replace(" [", "["));
+    }
+    Some(args.join(", "))
+}
+
+/// The key a replace matches an object that lives in no schema by: a cast's `(source as target)`
+/// in lower case, a transform's `for <type> language <language>`, else its name.
+fn schemaless_key(s: &Toks<'_>, kind: usize, name: usize) -> Option<String> {
+    let words =
+        |from: usize, to: usize| -> String { (from..to).filter_map(|j| s.text(j)).map(str::to_ascii_lowercase).collect::<Vec<_>>().join(" ") };
+    if s.is(kind, "CAST") {
+        let open = (name..s.t.len()).find(|&k| s.text(k) == Some("("))?;
+        let close = s.close_of(open)?;
+        return Some(words(open, close + 1));
+    }
+    if s.is(kind, "TRANSFORM") {
+        let language = (name..s.t.len()).find(|&k| s.is(k, "LANGUAGE"))?;
+        return Some(words(name, language + 2));
+    }
+    s.name(name)
+}
+
+/// What a statement of a whole dump makes, as a replace of the open database lists it ([`Made`]):
+/// the object of a `CREATE` (an index in its table's schema; nothing for a trigger, rule or
+/// policy, which go with their table), a schema it creates, and the sequence of an identity
+/// column (`ALTER TABLE … ADD GENERATED … AS IDENTITY (SEQUENCE NAME …)`).
+pub fn makes(st: &Statement) -> Option<Made> {
+    let text = std::str::from_utf8(&st.text).ok()?;
+    let s = Toks::new(text);
+    if s.is(0, "ALTER") && s.is(1, "TABLE") {
+        let at = (2..s.t.len()).find(|&k| s.words_are(k, &["SEQUENCE", "NAME"]) && (2..k).any(|j| s.words_are(j, &["AS", "IDENTITY"])))?;
+        let schema = s.name(at + 2).filter(|_| s.text(at + 3) == Some("."))?;
+        return Some(Made { class: "relation".into(), schema, name: s.name(at + 4)?, args: None });
+    }
+    if !s.is(0, "CREATE") {
+        return None;
+    }
+    let mut i = 1;
+    loop {
+        match s.word(i).as_deref() {
+            Some("OR") if s.is(i + 1, "REPLACE") => i += 2,
+            Some("UNIQUE" | "UNLOGGED" | "DEFAULT" | "TRUSTED" | "PROCEDURAL" | "CONSTRAINT") => i += 1,
+            _ => break,
+        }
+    }
+    let after = object_kind(&s, i)?;
+    let mut name = after;
+    if s.words_are(name, &["IF", "NOT", "EXISTS"]) {
+        name += 3;
+    }
+    if ["TRIGGER", "RULE", "POLICY"].iter().any(|w| s.is(i, w)) {
+        return None;
+    }
+    if s.is(i, "SCHEMA") {
+        return Some(Made { class: "schema".into(), schema: String::new(), name: s.name(name)?, args: None });
+    }
+    if SCHEMALESS.iter().any(|k| s.words_are(i, k)) {
+        return Some(Made { class: class_of(&s, i), schema: String::new(), name: schemaless_key(&s, i, name)?, args: None });
+    }
+    let (schema, object) = made(st)?;
+    let class = class_of(&s, i);
+    let args = if class == "routine" { routine_args(&s, i, name) } else { None };
+    Some(Made { class, schema, name: object, args })
 }
 
 /// Why a replace of the open database drops an object only if it exists.
@@ -920,12 +1116,18 @@ const SCHEMALESS: &[&[&str]] = &[&["EXTENSION"], &["LANGUAGE"], &["CAST"], &["AC
 /// policy, rule or (made) index is named alone and checked through the table it is on.
 fn target_refused(s: &Toks<'_>, kind: usize, name: usize, creating: bool) -> Option<Verdict> {
     if SCHEMALESS.iter().any(|k| s.words_are(kind, k)) {
+        if let Some(key) = schemaless_key(s, kind, name) {
+            s.subjects.borrow_mut().push(Made { class: class_of(s, kind), schema: String::new(), name: key, args: None });
+        }
         return None;
     }
     if s.is(kind, "SCHEMA") {
         return match s.name(name) {
             Some(n) if system_schema(&n) => Some(Verdict::Refuse { why: format!("the schema {n}, which is the server's own") }),
-            Some(_) => None,
+            Some(n) => {
+                s.subjects.borrow_mut().push(Made { class: "schema".into(), schema: String::new(), name: n, args: None });
+                None
+            }
             None => Some(not_listed(s)),
         };
     }
@@ -942,7 +1144,17 @@ fn target_refused(s: &Toks<'_>, kind: usize, name: usize, creating: bool) -> Opt
         }
         return qualified(s, table);
     }
-    qualified(s, name)
+    let no = qualified(s, name);
+    if no.is_none()
+        && let (Some(schema), Some(object)) = (s.name(name), s.name(name + 2))
+    {
+        let class = class_of(s, kind);
+        let args = if class == "routine" { routine_args(s, kind, name) } else { None };
+        if !class.is_empty() {
+            s.subjects.borrow_mut().push(Made { class, schema, name: object, args });
+        }
+    }
+    no
 }
 
 /// Why the name at `i` is refused as the target of a statement: not written with its schema, of
@@ -1213,6 +1425,8 @@ struct Toks<'a> {
     depths: Vec<u32>,
     /// Every name [`qualified_parts`] accepted, as `(schema, object)`.
     seen: std::cell::RefCell<Vec<(String, String)>>,
+    /// The object each statement acts on, as [`target_refused`] accepted it, with its class.
+    subjects: std::cell::RefCell<Vec<Made>>,
 }
 
 impl<'a> Toks<'a> {
@@ -1231,7 +1445,7 @@ impl<'a> Toks<'a> {
                 depth = depth.saturating_add(1);
             }
         }
-        Toks { src, t, depths, seen: std::cell::RefCell::new(Vec::new()) }
+        Toks { src, t, depths, seen: std::cell::RefCell::new(Vec::new()), subjects: std::cell::RefCell::new(Vec::new()) }
     }
 
     fn text(&self, i: usize) -> Option<&'a str> {
