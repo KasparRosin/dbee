@@ -669,7 +669,7 @@ fn refused_line(facts: &Json) -> Option<Words> {
 }
 
 /// The lines of a whole replace's confirmation, from the engine's `replaces` (`objects`,
-/// `existed`, `lost`, `refused`): its tag, its words, whether it stops REPLACE. Empty when the
+/// `existed`, `lost`, `triggers`, `rules`, `policies`, `refused`): its tag, its words, whether it stops REPLACE. Empty when the
 /// engine said none of it.
 fn whole_lines(facts: &Json) -> Vec<(&'static str, Words, bool)> {
     let r = &facts["replaces"];
@@ -711,11 +711,42 @@ fn whole_lines(facts: &Json) -> Vec<(&'static str, Words, bool)> {
             false,
         ));
     }
+    // What the database has on the tables now, as the engine named it: which of these the file
+    // makes again it does not say, so the sentence over them holds either way.
+    let on = |k: &str| -> Vec<(String, String)> {
+        r[k].as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|v| Some((v["name"].as_str()?.to_owned(), v["table"].as_str()?.to_owned())))
+            .collect()
+    };
+    let on_now: Vec<(&'static str, &'static str, Vec<(String, String)>, u64)> = [
+        ("dialog-replace-triggers", "Triggers: ", "triggers", "triggerCount"),
+        ("dialog-replace-rules", "Rules: ", "rules", "ruleCount"),
+        ("dialog-replace-policies", "Policies: ", "policies", "policyCount"),
+    ]
+    .into_iter()
+    .map(|(tag, words, k, n)| {
+        let listed = on(k);
+        let whole = r[n].as_u64().unwrap_or(0).max(listed.len() as u64);
+        (tag, words, listed, whole)
+    })
+    .filter(|(.., whole)| *whole > 0)
+    .collect();
+    if !on_now.is_empty() {
+        lines.push(("dialog-replace-on-now", Words::from(ON_NOW), false));
+    }
+    for (tag, words, listed, whole) in &on_now {
+        lines.push((*tag, named_on(words, listed, *whole), false));
+    }
     if let Some(refused) = refused_line(facts) {
         lines.push(("dialog-replace-refused", refused, true));
     }
     lines
 }
+
+/// Said over the triggers, rules and policies on the tables a whole replace drops.
+const ON_NOW: &str = "On these tables now. After the replace only what the file makes is there:";
 
 /// What REPLACE of a file of rows does: `Deletes every row of these 3 tables in public and fills
 /// them from the file. Their structure stays.`, counting every relation whose rows go.

@@ -2062,9 +2062,16 @@ fn plain_sql_has_no_tool_line_and_replace_turns_the_button_danger() {
     ui.frame();
     let sentence = ui.value("dialog-replace-sentence");
     assert!(sentence.as_str().is_some_and(|s| s.starts_with("Drops the tables, views and functions this file makes in dbee")), "{sentence}");
-    // The test fakes give no `replaces` for this file: nothing is said to be kept that the
-    // engine did not say.
-    assert!(ui.tag("dialog-replace-kept").is_none() && ui.tag("dialog-replace-again").is_none());
+    let again = ui.value("dialog-replace-again");
+    assert!(again.as_str().is_some_and(|a| a.starts_with("Dropped and made again from the file, with their rows: public.customers")), "{again}");
+    assert_eq!(ui.value("dialog-replace-new"), json!("Made new: public.invoices."));
+    assert_eq!(
+        ui.value("dialog-replace-lost"),
+        json!("Made again as you, so these lose their owner and grants here: public.orders (owner app_owner; grants reporting SELECT).")
+    );
+    assert_eq!(ui.value("dialog-replace-on-now"), json!("On these tables now. After the replace only what the file makes is there:"));
+    assert_eq!(ui.value("dialog-replace-triggers"), json!("Triggers: orders_stamp on public.orders."));
+    assert!(ui.tag("dialog-replace-kept").is_none(), "nothing is said to be kept that the engine did not say");
     assert_eq!(ui.value("dialog-ok"), json!({ "label": "Replace", "style": "danger" }));
     ui.focus("dialog-file");
     ui.key("Enter");
