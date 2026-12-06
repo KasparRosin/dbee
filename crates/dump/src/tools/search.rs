@@ -426,6 +426,29 @@ mod tests {
     use super::*;
     use proptest::prelude::*;
 
+    /// A tool file still open for writing cannot be started (`ETXTBSY`): the probe tries again
+    /// until it is closed, within the limit.
+    #[cfg(unix)]
+    #[test]
+    fn a_tool_open_for_writing_for_a_moment_is_probed_once_closed() {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let dir = dbee_testkit::repo_root().join("target").join("dump-tools").join(dbee_testkit::unique("busy"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("pg_dump");
+        let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o755).open(&path).unwrap();
+        f.write_all(b"#!/bin/sh\necho 'pg_dump (PostgreSQL) 14.25'\n").unwrap();
+        let closer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            drop(f);
+        });
+        let (reported, late) = probe(&path, &dir, Duration::from_secs(10));
+        closer.join().unwrap();
+        assert_eq!(reported.map(|r| (r.version.major, r.version.minor)), Some((14, 25)));
+        assert!(!late);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn first_line_keeps_at_most_256_bytes() {
         assert_eq!(first_line(&b"pg_dump (PostgreSQL) 18.7\nmore"[..]).as_deref(), Some("pg_dump (PostgreSQL) 18.7"));
