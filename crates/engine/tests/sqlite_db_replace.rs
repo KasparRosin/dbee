@@ -897,7 +897,30 @@ fn more_dangling_rows_than_compared_refuse_the_replace() {
         let before = content(&sqlite3, &db);
         let e = refused(replace(&mut s, &dump), table);
         assert_eq!(e.code(), "replaceRefused", "{table}: {e} {}", e.data());
-        assert!(e.to_string().contains("10001") && e.to_string().contains("10000"), "{table}: {e}");
+        assert!(e.to_string().contains("10002 rows of this database") && e.to_string().contains("10000"), "{table}: {e}");
         assert_eq!(content(&sqlite3, &db), before, "{table}");
     }
+}
+
+/// As many rows referencing nothing as dbee compares, and the file adds one: the replace is
+/// refused saying how many there are after the file's statements and how many before, nothing
+/// changed. A database already past that number: `inspectFile`'s `replaces.blocked` says so
+/// before anything runs.
+#[test]
+fn past_the_compared_rows_the_refusal_counts_before_and_after_and_inspect_says_it_first() {
+    let sqlite3 = dbee_testkit::require_tool!(dbee_testkit::on_path("sqlite3"), "sqlite3");
+    let many = "CREATE TABLE many(id INTEGER PRIMARY KEY, p INTEGER REFERENCES parent(id));\
+        WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 10000) INSERT INTO many SELECT i, 99 FROM n;";
+    let (mut s, db, dump) = with_target(&sqlite3, &format!("{TARGET}{many}"));
+    assert_eq!(inspect(&mut s, &dump)["replaces"]["blocked"], Json::Null);
+    let file = with_extra(&dump, "CREATE INDEX", "INSERT INTO child VALUES (100, 77, 'references nothing', NULL);", "orphan.sql");
+    let before = content(&sqlite3, &db);
+    let e = refused(replace(&mut s, &file), "orphan");
+    assert_eq!(e.code(), "replaceRefused", "{e} {}", e.data());
+    assert!(e.to_string().contains("10001 rows reference nothing") && e.to_string().contains("(10000 before)"), "{e}");
+    assert_eq!(content(&sqlite3, &db), before);
+    shell(&sqlite3, &db, "INSERT INTO many VALUES (10001, 99);");
+    let r = inspect(&mut s, &dump)["replaces"].clone();
+    assert_eq!(r["blocked"]["code"], "fixForeignKeys", "{r}");
+    assert!(r["blocked"]["message"].as_str().unwrap().starts_with("10001 rows of this database reference nothing"), "{r}");
 }
