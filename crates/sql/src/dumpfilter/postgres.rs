@@ -371,9 +371,11 @@ pub fn makes(st: &Statement) -> Option<Made> {
     let text = std::str::from_utf8(&st.text).ok()?;
     let s = Toks::new(text);
     if s.is(0, "ALTER") && s.is(1, "TABLE") {
-        let at = (2..s.t.len()).find(|&k| s.words_are(k, &["SEQUENCE", "NAME"]) && (2..k).any(|j| s.words_are(j, &["AS", "IDENTITY"])))?;
-        let schema = s.name(at + 2).filter(|_| s.text(at + 3) == Some("."))?;
-        return Some(Made { class: "relation".into(), schema, name: s.name(at + 4)?, args: None });
+        if let Some(at) = (2..s.t.len()).find(|&k| s.words_are(k, &["SEQUENCE", "NAME"]) && (2..k).any(|j| s.words_are(j, &["AS", "IDENTITY"]))) {
+            let schema = s.name(at + 2).filter(|_| s.text(at + 3) == Some("."))?;
+            return Some(Made { class: "relation".into(), schema, name: s.name(at + 4)?, args: None });
+        }
+        return key_index(&s);
     }
     if !s.is(0, "CREATE") {
         return None;
@@ -404,6 +406,30 @@ pub fn makes(st: &Statement) -> Option<Made> {
     let class = class_of(&s, i);
     let args = if class == "routine" { routine_args(&s, i, name) } else { None };
     Some(Made { class, schema, name: object, args })
+}
+
+/// The index a key makes with its table's `ALTER TABLE [IF EXISTS] [ONLY] <schema>.<table> ADD
+/// CONSTRAINT <name> PRIMARY KEY | UNIQUE | EXCLUDE …` (as pg_dump writes a key): named as the
+/// constraint, in the table's schema. `None` for any other statement.
+fn key_index(s: &Toks<'_>) -> Option<Made> {
+    let mut i = 2;
+    if s.words_are(i, &["IF", "EXISTS"]) {
+        i += 2;
+    }
+    if s.is(i, "ONLY") {
+        i += 1;
+    }
+    if name_parts(s, i) != 2 {
+        return None;
+    }
+    let schema = s.name(i)?;
+    let at = i + 3;
+    if !s.words_are(at, &["ADD", "CONSTRAINT"]) {
+        return None;
+    }
+    let name = s.name(at + 2)?;
+    let indexed = s.words_are(at + 3, &["PRIMARY", "KEY"]) || s.is(at + 3, "UNIQUE") || s.is(at + 3, "EXCLUDE");
+    indexed.then_some(Made { class: "relation".into(), schema, name, args: None })
 }
 
 /// Why a replace of the open database drops an object only if it exists.

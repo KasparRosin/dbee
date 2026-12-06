@@ -1070,3 +1070,22 @@ fn a_part_a_clean_dump_drops_on_its_own() {
         assert_eq!(dropped_part(&st(none)), None, "{none}");
     }
 }
+
+/// A key pg_dump adds to a table makes an index of the constraint's name in the table's schema
+/// (`ALTER INDEX <parent key> ATTACH PARTITION <partition key>` names it); a foreign key or a
+/// check makes none.
+#[test]
+fn a_key_makes_an_index_of_its_name() {
+    let index = |schema: &str, name: &str| Some(Made { class: "relation".into(), schema: schema.into(), name: name.into(), args: None });
+    assert_eq!(makes(&st("ALTER TABLE ONLY sc.pt ADD CONSTRAINT pt_pkey PRIMARY KEY (k);")), index("sc", "pt_pkey"));
+    assert_eq!(makes(&st("ALTER TABLE ONLY sc2.pt3 ADD CONSTRAINT \"Pt3 Key\" UNIQUE (k, v);")), index("sc2", "Pt3 Key"));
+    assert_eq!(makes(&st("ALTER TABLE sc.r ADD CONSTRAINT r_ex EXCLUDE USING gist (p WITH &&);")), index("sc", "r_ex"));
+    for none in [
+        "ALTER TABLE ONLY sc.c ADD CONSTRAINT c_p FOREIGN KEY (p) REFERENCES sc.p(id);",
+        "ALTER TABLE sc.c ADD CONSTRAINT c_chk CHECK (p > 0) NOT VALID;",
+        "ALTER TABLE ONLY sc.p ALTER COLUMN id SET DEFAULT 1;",
+        "ALTER TABLE ONLY p ADD CONSTRAINT p_pkey PRIMARY KEY (id);",
+    ] {
+        assert_eq!(makes(&st(none)), None, "{none}");
+    }
+}
