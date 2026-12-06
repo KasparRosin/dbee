@@ -219,9 +219,14 @@ pub(crate) fn ended(command: &str, params: &Json, result: &Result<Json, EngineEr
             Some(warned(Notice::new(Kind::Success, text).action("Open folder", "ui.showInFolder", json!({ "path": path })), done))
         }
         Err(e) if e.code() == "cancelled" => None,
-        // A cut result's re-run that failed: the rows the tab shows are still there, and EXPORT
-        // ROWS SHOWN writes them to the same file.
-        Err(e) if command == "query.export" && params["rows"] != "shown" && matches!(e.code(), "rerunWrites" | "rerunTemporaryTable" | "server") => {
+        // A cut result's re-run that failed (the engine marks it `rerun`), or a server error of
+        // an export of all rows: the rows the tab shows are still there, and EXPORT ROWS SHOWN
+        // writes them to the same file.
+        Err(e)
+            if command == "query.export"
+                && params["rows"] != "shown"
+                && (e.data()["rerun"] == true || matches!(e.code(), "rerunWrites" | "rerunTemporaryTable" | "server")) =>
+        {
             let mut shown = params.clone();
             shown["rows"] = json!("shown");
             let text = rerun_refused(e).unwrap_or_else(|| {
