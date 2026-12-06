@@ -8,7 +8,9 @@
 //! touch: a statement that names anything else, as its subject or as an object it ties that to,
 //! or whose subject is of another class or another routine's overload, is refused before it
 //! runs, and so is `CASCADE`, a sequence value set on a sequence outside it and a large object. A schema is never dropped (it may hold objects the file does not make):
-//! the file's `DROP SCHEMA` is left out and its `CREATE SCHEMA` made `IF NOT EXISTS`. An object
+//! the file's `DROP SCHEMA` is left out and its `CREATE SCHEMA` made `IF NOT EXISTS`. Nor is an
+//! extension: the file's `DROP EXTENSION` is left out, so the database's keeps its version and
+//! members. An object
 //! outside the file that depends on one the file replaces (a view, a rule, a foreign key, a
 //! column default, a trigger, a policy, a routine with an SQL-standard body) is refused before
 //! anything changes, each named: the file's `DROP`s would fail on it. So is a relation outside the

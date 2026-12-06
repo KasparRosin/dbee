@@ -198,7 +198,9 @@ impl Made {
 /// schema only when the file makes it or makes objects in it. `CASCADE` is refused (a foreign
 /// key's `ON DELETE CASCADE` aside): it would take along objects the file does not make. A
 /// schema is never dropped, since it may hold objects the file does not make: its `DROP SCHEMA`
-/// is left out, and its `CREATE SCHEMA` made `IF NOT EXISTS` when the schema is there.
+/// is left out, and its `CREATE SCHEMA` made `IF NOT EXISTS` when the schema is there. Nor is an
+/// extension the file makes: its `DROP EXTENSION` is left out, so that the database's keeps its
+/// version and members (pg_dump makes it `IF NOT EXISTS`).
 pub fn replace_statement(st: &Statement, t: &Target<'_>, made: &[Made]) -> Verdict {
     let Ok(text) = std::str::from_utf8(&st.text) else {
         return refuse("the statement is not UTF-8");
@@ -237,6 +239,9 @@ pub fn replace_statement(st: &Statement, t: &Target<'_>, made: &[Made]) -> Verdi
         if let Some(why) = not_made(&subject, made) {
             return Verdict::Refuse { why };
         }
+    }
+    if s.words_are(0, &["DROP", "EXTENSION"]) {
+        return Verdict::Drop { why: EXTENSION_KEPT };
     }
     // What the file drops may be gone from the database already: the file makes it again.
     if verdict == Verdict::Pass
@@ -716,6 +721,10 @@ fn key_index(s: &Toks<'_>) -> Option<Made> {
 
 /// Why a replace of the open database drops an object only if it exists.
 pub const DROP_IF_EXISTS: &str = "an object the file drops may be gone from the database already";
+
+/// Why a replace of the open database leaves out a file's `DROP EXTENSION` of an extension it
+/// makes.
+pub const EXTENSION_KEPT: &str = "a replace keeps an extension the database has, with its version and members";
 
 /// Why a replace of the open database leaves out a file's `DROP SCHEMA`.
 pub const SCHEMA_KEPT: &str = "a replace keeps every schema, which may hold objects the file does not make";
