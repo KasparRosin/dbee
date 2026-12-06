@@ -1353,7 +1353,9 @@ dependencies = [
  "kurbo",
  "log",
  "rfd",
+ "rusqlite",
  "serde_json",
+ "tokio",
  "vello_cpu",
  "zbus",
 ]
