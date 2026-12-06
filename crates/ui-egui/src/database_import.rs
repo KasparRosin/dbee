@@ -62,6 +62,8 @@ const NO_NAME: &str = "A name can't be empty.";
 /// Why REPLACE is off until its sentence has shown whole: in a short window it may stand below
 /// the body's fold.
 const READ_FIRST: &str = "Scroll through what is replaced first.";
+/// The frames in which the body is put at a new confirmation's sentence, at most.
+const SENTENCE_TRIES: u8 = 10;
 /// The line under the list when a table is left out.
 /// Under the TABLES list while REPLACE is chosen.
 const REPLACE_TAKES_ALL: &str = "Tables can be picked when importing into a new database; a replace takes every table of the archive.";
@@ -152,9 +154,10 @@ pub(crate) struct ImportForm {
     /// A whole replace's confirmation: for what it showed, which of its parts (the sentence, then
     /// each line) have been whole in view.
     parts_seen: Option<(Shown, Vec<bool>)>,
-    /// REPLACE was chosen and its confirmation is taller than the body's view: the body scrolls to
-    /// its sentence until the sentence has been in view.
-    to_sentence: bool,
+    /// REPLACE was chosen, or a new answer came, and its confirmation is taller than the body's
+    /// view: the frames left in which the body is put at its sentence, until the sentence is in
+    /// view or the user scrolls. Never again for the same answer.
+    to_sentence: u8,
     /// A read of the same file gave another table list than before, so every table was ticked again.
     ticks_reset: bool,
 }
@@ -210,7 +213,7 @@ impl ImportForm {
             again: false,
             rows_shown_for: None,
             parts_seen: None,
-            to_sentence: false,
+            to_sentence: 0,
             ticks_reset: false,
         }
     }
@@ -1055,17 +1058,14 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut ImportForm, pickers: &mut pic
                 if chosen_now && !tall {
                     into_view(ui, said.rect.top(), all);
                 }
-                form.to_sentence |= chosen_now && tall;
-                if form.to_sentence && seen(ui, said.rect) {
-                    form.to_sentence = false;
-                } else if form.to_sentence {
-                    let from = said.rect.top() - FIELD_GAP;
-                    let top = egui::Rect::from_x_y_ranges(all.x_range(), from..=said.rect.bottom());
-                    ui.scroll_to_rect_animation(top, Some(egui::Align::TOP), egui::style::ScrollAnimation::none());
+                if chosen_now && tall {
+                    form.to_sentence = SENTENCE_TRIES;
                 }
+                view_from_sentence(ui, form, said.rect);
                 // REPLACE waits until the sentence and each line have been whole in view, each
                 // at its time, for the answer on the screen: in a short window they may not fit
                 // in view together.
+                page_by_parts(ui, &parts);
                 credit(ui, form, &parts);
             }
             None => {}
@@ -1132,7 +1132,10 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut ImportForm, pickers: &mut pic
         buttons[0].enabled = form.off().is_none() && says.off.is_none() && (!replace || form.replace_read());
     });
     shown_dialog = shown_dialog.buttons([main, Button::outline("Cancel", "dialog-cancel")]);
-    if short {
+    // Also in a tall window whose body scrolls (as it did in the frame before): a refusal above
+    // the buttons can push what REPLACE waits for below the fold there too.
+    let scrolls = ctx.data(|d| d.get_temp::<bool>(id.with("scrolls"))).unwrap_or(false);
+    if short || scrolls {
         shown_dialog = shown_dialog.note(unseen.then(|| Words::from(READ_FIRST)));
     }
     if !replace {
@@ -1237,7 +1240,7 @@ fn rows_replace(ui: &mut egui::Ui, form: &mut ImportForm, r: &Replaces, chosen_n
     }
     let unread = form.schema_unread();
     ui.add_space(FIELD_GAP);
-    let (said, list, parts) = ui
+    let (said, parts) = ui
         .scope(|ui| {
             if unread {
                 ui.multiply_opacity(0.5);
@@ -1297,13 +1300,13 @@ fn rows_replace(ui: &mut egui::Ui, form: &mut ImportForm, r: &Replaces, chosen_n
             let k = ui.add(egui::Label::new(Text::Small.rich(KEPT).color(t.text_muted)).wrap());
             tags.tag_value("dialog-replace-kept", &k, KEPT);
             parts.push(k.rect);
-            (said.rect, outer, parts)
+            (said.rect, parts)
         })
         .inner;
-    // REPLACE just chosen, or the engine's answer for another schema in: the sentence and the
-    // list come into view, also in a short window. Not while a read runs: the list on the screen
-    // is not yet the one REPLACE waits for, and the refusal that came back with the dialog takes
-    // the scroll in that frame.
+    // REPLACE just chosen, or the engine's answer for another schema in: the sentence, the list
+    // and the lines under it come into view, also in a short window. Not while a read runs: the
+    // list on the screen is not yet the one REPLACE waits for, and the refusal that came back
+    // with the dialog takes the scroll in that frame.
     // Each answer's list comes into view once: a schema picked away and back, whose answer for
     // the other was dropped, still brings its new list into view.
     let answered = !unread && form.reading.is_none() && form.rows_shown_for != Some(form.answers);
@@ -1312,22 +1315,68 @@ fn rows_replace(ui: &mut egui::Ui, form: &mut ImportForm, r: &Replaces, chosen_n
         // the view starts at the sentence: what follows is paged to, each part counted in turn.
         let all = parts.iter().fold(said, |a, b| a.union(*b));
         if all.height() + 2.0 * FIELD_GAP > ui.clip_rect().height() {
-            form.to_sentence = true;
+            form.to_sentence = SENTENCE_TRIES;
         } else {
-            into_view(ui, said.top(), list);
+            into_view(ui, said.top(), all);
         }
         form.rows_shown_for = Some(form.answers);
     }
-    if form.to_sentence && seen(ui, said) {
-        form.to_sentence = false;
-    } else if form.to_sentence {
-        let top = egui::Rect::from_x_y_ranges(said.x_range(), (said.top() - FIELD_GAP)..=said.bottom());
-        ui.scroll_to_rect_animation(top, Some(egui::Align::TOP), egui::style::ScrollAnimation::none());
-    }
+    view_from_sentence(ui, form, said);
     // REPLACE waits until the sentence, the list and each line under it have been whole in view,
     // each at its time: in a short window they may not fit in view together.
     if !unread {
+        page_by_parts(ui, &parts);
         credit(ui, form, &parts);
+    }
+}
+
+/// When the confirmation was just put on the screen and is taller than the body's view, puts the
+/// view at its sentence `said`, for at most [`SENTENCE_TRIES`] frames that draw: no more once the
+/// sentence is in view, once the user scrolls, presses a key or the pointer, or once the frames
+/// are spent (a sentence that never fits whole), so the view stays where the user puts it.
+fn view_from_sentence(ui: &egui::Ui, form: &mut ImportForm, said: egui::Rect) {
+    if form.to_sentence == 0 || ui.is_sizing_pass() {
+        return;
+    }
+    // The input of the frame that put the confirmation on the screen (the click or the key that
+    // chose REPLACE) is not a scroll away from it.
+    let first = form.to_sentence == SENTENCE_TRIES;
+    let user = !first
+        && ui.input(|i| {
+            i.pointer.any_down() || i.events.iter().any(|e| matches!(e, egui::Event::Key { pressed: true, .. } | egui::Event::MouseWheel { .. }))
+        });
+    if user || seen(ui, said) {
+        form.to_sentence = 0;
+    } else {
+        form.to_sentence = form.to_sentence.saturating_sub(1);
+        let top = egui::Rect::from_x_y_ranges(said.x_range(), (said.top() - FIELD_GAP)..=said.bottom());
+        ui.scroll_to_rect_animation(top, Some(egui::Align::TOP), egui::style::ScrollAnimation::none());
+    }
+}
+
+/// Page Down and Page Up through the confirmation `parts` a part at a time: Page Down puts the
+/// first part cut by the view's bottom edge at its top, Page Up puts the last part cut by its top
+/// edge at its bottom, so every part that fits the view is whole in it on some page. A part
+/// taller than the view, or none cut, leaves the key to the body's own paging.
+fn page_by_parts(ui: &egui::Ui, parts: &[egui::Rect]) {
+    if ui.is_sizing_pass() || egui::Popup::is_any_open(ui.ctx()) {
+        return;
+    }
+    let view = ui.clip_rect();
+    let fits = |p: &&egui::Rect| p.height() >= 1.0 && p.height() + FIELD_GAP <= view.height();
+    let down = parts.iter().filter(fits).find(|p| p.top() > view.top() && p.bottom() > view.bottom());
+    let up = parts.iter().filter(fits).rev().find(|p| p.bottom() < view.bottom() && p.top() < view.top());
+    if let Some(p) = down
+        && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::PageDown))
+    {
+        let top = egui::Rect::from_x_y_ranges(p.x_range(), (p.top() - FIELD_GAP)..=p.top());
+        ui.scroll_to_rect_animation(top, Some(egui::Align::TOP), egui::style::ScrollAnimation::none());
+    }
+    if let Some(p) = up
+        && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::PageUp))
+    {
+        let bottom = egui::Rect::from_x_y_ranges(p.x_range(), p.bottom()..=(p.bottom() + FIELD_GAP));
+        ui.scroll_to_rect_animation(bottom, Some(egui::Align::BOTTOM), egui::style::ScrollAnimation::none());
     }
 }
 
