@@ -163,6 +163,7 @@ pub fn use_list(toc: &[TocEntry], picked: &[(String, String)]) -> Result<Picked,
         return Err(unplaced);
     }
     // What belongs to what is restored, as long as everything it needs is placed.
+    let unplaceable = reaching_unpicked(toc, &set);
     for _ in 0..PASSES {
         let before = set.len();
         for e in toc.iter().filter(|e| BELONGS.contains(&e.desc.as_str())) {
@@ -173,6 +174,9 @@ pub fn use_list(toc: &[TocEntry], picked: &[(String, String)]) -> Result<Picked,
             // lies in a picked table's schema does not belong to the table.
             let through = |d: &i64| set.contains(d) && by_id.get(d).is_some_and(|x| x.desc != "SCHEMA");
             if !e.deps.iter().any(through) {
+                continue;
+            }
+            if unplaceable.contains(&e.id) {
                 continue;
             }
             if let Ok(more) = needs(e, &set, &by_id) {
@@ -195,6 +199,34 @@ pub fn use_list(toc: &[TocEntry], picked: &[(String, String)]) -> Result<Picked,
         }
     }
     Ok(Picked { list, tables: restored })
+}
+
+/// The entries not in `set` that depend, at any depth through entries not in `set`, on a table or
+/// view not in `set`: what [`needs`] refuses, found for all entries in one walk back from those
+/// relations over the dependencies, so that a long chain is walked once, not once for each entry
+/// that reaches it.
+fn reaching_unpicked(toc: &[TocEntry], set: &HashSet<i64>) -> HashSet<i64> {
+    let mut dependents: HashMap<i64, Vec<i64>> = HashMap::new();
+    for e in toc {
+        for d in &e.deps {
+            dependents.entry(*d).or_default().push(e.id);
+        }
+    }
+    let mut out = HashSet::new();
+    let mut stack = Vec::new();
+    for e in toc.iter().filter(|e| RELATIONS.contains(&e.desc.as_str()) && !set.contains(&e.id)) {
+        if out.insert(e.id) {
+            stack.push(e.id);
+        }
+    }
+    while let Some(b) = stack.pop() {
+        for x in dependents.get(&b).into_iter().flatten() {
+            if !set.contains(x) && out.insert(*x) {
+                stack.push(*x);
+            }
+        }
+    }
+    out
 }
 
 /// Every entry `e` depends on, at any depth, that is not in `set` yet: `Err` with the first table

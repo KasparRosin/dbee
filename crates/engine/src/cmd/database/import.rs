@@ -302,7 +302,11 @@ pub(super) async fn pick(path: &std::path::Path, kind: Kind, tables: &[dbee_core
             .into_error("dbee cannot read this archive's table of contents, so tables cannot be picked from it; nothing was imported."));
     };
     let wanted: Vec<(String, String)> = tables.iter().map(|t| (t.schema.clone(), t.name.clone())).collect();
-    dbee_dump::pick::use_list(&toc, &wanted).map_err(|unplaced| {
+    // Off the async workers: a table of contents may hold hundreds of thousands of entries.
+    let picked = tokio::task::spawn_blocking(move || dbee_dump::pick::use_list(&toc, &wanted))
+        .await
+        .map_err(|e| EngineError::Internal { id: "database.import".into(), msg: e.to_string() })?;
+    picked.map_err(|unplaced| {
         let first = unplaced.first().map(|u| format!("{}.{}", u.schema, u.name));
         let whys: Vec<&str> = unplaced.iter().take(10).map(|u| u.why.as_str()).collect();
         let more = unplaced.len().saturating_sub(10);
