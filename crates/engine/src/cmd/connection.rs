@@ -1289,7 +1289,11 @@ pub(crate) fn reopen_unsaved(
         let apply: Apply = Box::new(move |s: &mut Session| {
             if result.is_ok() && !stop.is_set() {
                 if let Some(t) = s.state.transfers.iter().find(|t| t.connection == closing) {
-                    let other = config.file.as_deref().and_then(Path::file_name).map_or_else(|| config.database.clone(), |f| f.to_string_lossy().into_owned());
+                    let other = config
+                        .file
+                        .as_deref()
+                        .and_then(Path::file_name)
+                        .map_or_else(|| config.database.clone(), |f| f.to_string_lossy().into_owned());
                     let e = still_stopping(s, closing, t, Then::Open(&other));
                     if let Ok((opened, _)) = result {
                         s.jobs.spawn_detached(opened.close());
@@ -1847,7 +1851,9 @@ fn still_stopping(s: &Session, id: ConnectionId, t: &crate::transfers::Transfer,
         code: "transferStillStopping",
         message: match then {
             Then::Close => format!("{what} is still stopping, so dbee stayed connected to {name}: disconnect again once it has stopped."),
-            Then::Open(other) => format!("{what} is still stopping, so dbee did not open {other} and stayed connected to {name}: open it again once it has stopped."),
+            Then::Open(other) => {
+                format!("{what} is still stopping, so dbee did not open {other} and stayed connected to {name}: open it again once it has stopped.")
+            }
         },
         data: json!({ "connection": id, "job": t.job, "file": t.file }),
     }
