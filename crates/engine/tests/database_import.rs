@@ -4276,3 +4276,50 @@ fn a_rows_file_setting_more_sequences_than_checked_says_the_limit() {
     assert!(e.to_string().contains(&format!("more than {} sequences", dbee_dump::plan::ROWS_TABLES_MAX)), "{e}");
     assert_eq!(rows_of(server, &src, "sc.t"), "", "nothing changed");
 }
+
+/// A file written in place while a confirmed whole replace reads it (after the check under the
+/// locks; the same length, its modification time given back) is not committed: the replace
+/// rolls back, is refused `changedSinceInspected`, and the table keeps its rows.
+#[test]
+fn a_file_written_while_the_replace_reads_it_is_not_committed() {
+    require_testdb!();
+    let server = pgnew();
+    let (mut s, src, _gone) = source_database(server, &WHOLE_SETUP.map(String::from));
+    let path = file(&s, "during.sql");
+    pg_dump_sc(server, &src, &path, &["--clean"]);
+    let clean = std::fs::read_to_string(&path).unwrap();
+    let mut big = String::from("CREATE TABLE sc.big (a bigint, b text);\nCOPY sc.big (a, b) FROM stdin;\n");
+    for i in 0..1_000_000u64 {
+        big.push_str(&format!("{i}\trow {i}\n"));
+    }
+    big.push_str("\\.\n");
+    let text = at_end(&clean, &big);
+    std::fs::write(&path, &text).unwrap();
+    psql_on(server, &src, "UPDATE sc.p SET name = 'db'");
+    let before = rows_of(server, &src, "sc.p");
+    let job = match execute_import(&mut s, json!({ "path": path, "into": "replace" })) {
+        Ok(dbee_engine::Outcome::Started(job)) => job,
+        other => panic!("not started: {other:?}"),
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while s.inspect()["transfers"][0]["rows"].as_u64().unwrap_or(0) == 0 {
+        assert!(std::time::Instant::now() < deadline, "no row loaded");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    // In place, without truncating: the reader sees the same length throughout.
+    let at = text.find("1\ta\n").unwrap() as u64;
+    let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+    {
+        use std::io::{Seek, Write};
+        let mut f = std::fs::File::options().write(true).open(&path).unwrap();
+        f.seek(std::io::SeekFrom::Start(at)).unwrap();
+        f.write_all(b"1\tz\n").unwrap();
+        f.set_modified(modified).unwrap();
+    }
+    let e = match s.wait(job, T) {
+        Ok(done) => panic!("committed: {done}; sc.p now {}", rows_of(server, &src, "sc.p")),
+        Err(e) => e,
+    };
+    assert_eq!((e.code(), &e.data()["whatToDo"]["code"]), ("replaceRefused", &json!("changedSinceInspected")), "{e} {}", e.data());
+    assert_eq!(rows_of(server, &src, "sc.p"), before);
+}
