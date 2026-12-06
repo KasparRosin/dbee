@@ -152,7 +152,7 @@ pub fn key_fits(d: Dialect, guess: &ColumnGuess) -> bool {
 }
 
 /// `CREATE TABLE table (columns)`: `added_id`'s column first when given (then it is the key),
-/// else a `PRIMARY KEY` of the columns marked `key`, if any. Each type must be a choice
+/// else a `PRIMARY KEY` of the columns marked `key`, if any, each of them `NOT NULL`. Each type must be a choice
 /// ([`is_choice`]).
 pub fn create_table(d: Dialect, table: &TableRef, columns: &[NewColumn], added_id_name: Option<&str>) -> Result<String, ImportSqlError> {
     if columns.is_empty() && added_id_name.is_none() {
@@ -166,7 +166,9 @@ pub fn create_table(d: Dialect, table: &TableRef, columns: &[NewColumn], added_i
         if !is_choice(d, &c.type_sql) {
             return Err(ImportSqlError::Type(c.type_sql.clone()));
         }
-        parts.push(format!("{} {}", d.ident(&c.name)?, c.type_sql));
+        // A key column is NOT NULL on every engine (SQLite's key would otherwise take NULL).
+        let not_null = if c.key && added_id_name.is_none() { " NOT NULL" } else { "" };
+        parts.push(format!("{} {}{not_null}", d.ident(&c.name)?, c.type_sql));
     }
     let key: Vec<String> = columns.iter().filter(|c| c.key).map(|c| d.ident(&c.name)).collect::<Result<_, _>>()?;
     if added_id_name.is_none() && !key.is_empty() {
