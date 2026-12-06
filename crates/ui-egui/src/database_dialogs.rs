@@ -50,8 +50,8 @@ use crate::components::check_list::{self, CheckList, Item as ListItem};
 use crate::components::checkbox::Checkbox;
 use crate::components::dialog::{self, Button};
 use crate::components::dropdown::Dropdown;
-use crate::components::menu::Item;
 use crate::components::input::{Input, label};
+use crate::components::menu::Item;
 use crate::components::segmented::Segmented;
 use crate::components::tooltip::Hint;
 use crate::connections::tilde;
@@ -1048,7 +1048,10 @@ mod tests {
         let mut form = DatabaseForm::new(&d, Some(DbKind::MariaDb), ("mariadbnew", "MariaDB 11.8"), "mariadbnew", None);
         form.folder = home.home.clone();
         form.choose_database("shop");
-        assert_eq!(form.params().map(|p| (p["database"].clone(), p["path"].clone())), Ok((json!("shop"), json!(home.home.join("shop-2026-12-06-0156.sql")))));
+        assert_eq!(
+            form.params().map(|p| (p["database"].clone(), p["path"].clone())),
+            Ok((json!("shop"), json!(home.home.join("shop-2026-12-06-0156.sql"))))
+        );
         let named = DatabaseForm::new(&data(), Some(DbKind::MySql), ("mysql80", ""), "", None);
         assert!(!named.chooses_database(), "a database named: no DATABASE");
     }

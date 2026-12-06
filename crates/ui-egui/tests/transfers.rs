@@ -1054,7 +1054,11 @@ fn a_failed_undo_says_why_and_offers_undo_again() {
     ui.execute("test.fakeTransfer", json!({ "leftover": "app_db", "ms": 300, "fail": { "code": "server", "afterMs": 100 } }));
     ui.until("the UNDO notice", |ui| ui.tag("notice-action").is_some_and(|t| t["value"] == "Undo"));
     ui.click("notice-action");
-    ui.until("the failure", |ui| ui.inspect()["automation"].as_array().is_some_and(|a| a.iter().any(|w| w["value"].as_str().is_some_and(|v| v.starts_with("Putting app_db back as it was failed")))));
+    ui.until("the failure", |ui| {
+        ui.inspect()["automation"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|w| w["value"].as_str().is_some_and(|v| v.starts_with("Putting app_db back as it was failed"))))
+    });
     ui.until("UNDO again", |ui| ui.inspect()["automation"].as_array().is_some_and(|a| a.iter().any(|w| w["value"] == "Undo")));
 }
 
