@@ -3464,6 +3464,105 @@ fn gone_counts_everything_however_much_the_file_makes_again() {
     }
 }
 
+/// Another role's operators `public.=(oid, integer)` and `public.<>(oid, integer)`, an exact match
+/// for a catalog read comparing an `oid` with `0`, never run in dbee's own reads: inspecting a
+/// whole dump, replacing from it and replacing rows from a file of rows leave the table their
+/// function writes to empty. PostgreSQL 14, where every role may create in `public`.
+#[test]
+fn another_role_s_operators_in_public_never_run_in_dbee_s_reads() {
+    require_testdb!();
+    let server = pg14();
+    let role = dbee_testkit::unique("m4_cotenant");
+    let _role = DropAtEnd::new(server, [format!("ROLE IF EXISTS {role}")]);
+    let (mut s, src, _gone) = source_database(server, &WHOLE_SETUP.map(String::from));
+    let path = file(&s, "cotenant.sql");
+    pg_dump_sc(server, &src, &path, &["--clean"]);
+    let rows = file(&s, "cotenant-rows.sql");
+    std::fs::write(&rows, "-- dbee rows export (PostgreSQL)\nINSERT INTO \"mine\" (\"x\") VALUES (8);\n-- dbee rows export complete\n").unwrap();
+    psql_on(server, &src, &format!("CREATE ROLE {role}"));
+    psql_on(server, &src, &format!("GRANT CREATE ON SCHEMA public TO {role}"));
+    let owned = |what: &str| format!("ALTER {what} OWNER TO {role}");
+    for sql in [
+        "CREATE TABLE public.ran (x text)".to_owned(),
+        "CREATE FUNCTION public.ne(oid, integer) RETURNS boolean LANGUAGE sql AS $$ INSERT INTO public.ran VALUES ('ne'); SELECT pg_catalog.oidne($1, $2::pg_catalog.oid) $$".to_owned(),
+        "CREATE FUNCTION public.eq(oid, integer) RETURNS boolean LANGUAGE sql AS $$ INSERT INTO public.ran VALUES ('eq'); SELECT pg_catalog.oideq($1, $2::pg_catalog.oid) $$".to_owned(),
+        "CREATE OPERATOR public.<> (LEFTARG = oid, RIGHTARG = integer, FUNCTION = public.ne)".to_owned(),
+        "CREATE OPERATOR public.= (LEFTARG = oid, RIGHTARG = integer, FUNCTION = public.eq)".to_owned(),
+        owned("TABLE public.ran"),
+        owned("FUNCTION public.ne(oid, integer)"),
+        owned("FUNCTION public.eq(oid, integer)"),
+        owned("OPERATOR public.<> (oid, integer)"),
+        owned("OPERATOR public.= (oid, integer)"),
+    ] {
+        psql_on(server, &src, &sql);
+    }
+    let ran = |what: &str| assert_eq!(psql_on(server, &src, "SELECT count(*) FROM public.ran"), "0", "{what}");
+    let said = facts(&mut s, &path);
+    assert!(said["replaces"]["objects"].is_array(), "{said}");
+    ran("inspectFile");
+    s.run_blocking("database.import", json!({ "path": path, "into": "replace", "confirmed": said["replaces"]["token"] }), T)
+        .unwrap_or_else(|e| panic!("{e} [{}] {}", e.code(), e.data()));
+    ran("a whole replace");
+    s.run_blocking("database.import", json!({ "path": rows, "into": "replace", "schema": "sc" }), T)
+        .unwrap_or_else(|e| panic!("{e} [{}] {}", e.code(), e.data()));
+    ran("a rows replace");
+}
+
+/// A constraint the database has on a replaced table and the file does not make again goes with
+/// the table and is named in `gone` with the statement that adds it again: a CHECK, a UNIQUE and a
+/// foreign key to a table outside the file, added after the dump, from a plain `--clean` file and
+/// from an archive; the file's own keys are not named. Picking `sc.c` alone from the archive
+/// leaves out its foreign key to `sc.p`, which is named the same way. Each statement gives its
+/// constraint back.
+#[test]
+fn a_whole_replace_names_the_constraints_it_takes_along() {
+    require_testdb!();
+    let after = [
+        "CREATE TABLE keep.t (id int PRIMARY KEY)",
+        "INSERT INTO keep.t VALUES (1), (2), (3)",
+        "ALTER TABLE sc.p ADD CONSTRAINT p_short CHECK (length(name) < 100)",
+        "ALTER TABLE sc.p ADD CONSTRAINT p_name_u UNIQUE (name)",
+        "ALTER TABLE sc.c ADD CONSTRAINT c_keep FOREIGN KEY (id) REFERENCES keep.t (id)",
+    ];
+    let constraints = "SELECT string_agg(conname::text, ',' ORDER BY conname::text COLLATE \"C\") FROM pg_constraint WHERE conrelid IN ('sc.p'::regclass, 'sc.c'::regclass) AND contype <> 'n'";
+    let named = |list: &[(&str, &str)]| -> Vec<(String, String, String)> {
+        list.iter().map(|(t, n)| ("constraint".to_owned(), (*t).to_owned(), (*n).to_owned())).collect()
+    };
+    for server in [pg14(), pgnew()] {
+        for archive in [false, true] {
+            let what = format!("{} {}", server.name, if archive { "archive" } else { "plain file" });
+            let (mut s, src, _gone) = source_database(server, &WHOLE_SETUP.map(String::from));
+            let path = file(&s, &format!("constraints-{}-{archive}.dump", server.name));
+            pg_dump_sc(server, &src, &path, if archive { &["-Fc"] } else { &["--clean"] });
+            let all = psql_on(server, &src, constraints);
+            for sql in after {
+                psql_on(server, &src, sql);
+            }
+            let expected = named(&[("sc.c", "c_keep"), ("sc.p", "p_name_u"), ("sc.p", "p_short")]);
+            let said = facts(&mut s, &path);
+            let r = &said["replaces"];
+            assert_eq!(r["refused"], json!([]), "{what}: {said}");
+            assert_eq!(gone_of(&r["gone"]), expected, "{what}: {said}");
+            let done = s
+                .run_blocking("database.import", json!({ "path": path, "into": "replace", "confirmed": r["token"] }), T)
+                .unwrap_or_else(|e| panic!("{what}: {e} [{}] {}", e.code(), e.data()));
+            assert_eq!(gone_of(&done["replaced"]["gone"]), expected, "{what}: {done}");
+            assert_eq!(psql_on(server, &src, constraints), all, "{what}: the file's own came back, the others went");
+            for g in done["replaced"]["gone"].as_array().unwrap() {
+                psql_on(server, &src, g["makeAgain"].as_str().unwrap());
+            }
+            assert_eq!(psql_on(server, &src, constraints), format!("{all},c_keep,p_name_u,p_short").split(',').collect::<std::collections::BTreeSet<_>>().into_iter().collect::<Vec<_>>().join(","), "{what}");
+            if archive {
+                let picked = json!([{ "schema": "sc", "table": "c" }]);
+                let said = s.run_blocking("database.inspectFile", json!({ "path": path, "tables": picked }), T).unwrap();
+                let r = &said["replaces"];
+                let gone = gone_of(&r["gone"]);
+                assert!(gone.contains(&("constraint".to_owned(), "sc.c".to_owned(), "c_p_fkey".to_owned())), "{what} picked: {said}");
+            }
+        }
+    }
+}
+
 /// A whole replace says before and after what it takes along that the file does not make again:
 /// what the database has on a replaced table (a trigger, a rule, a policy, the table's and a
 /// column's comment, the row-security flags, a replica identity), each with the statement that
