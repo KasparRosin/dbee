@@ -1292,7 +1292,12 @@ fn a_tool_of_17_or_newer_says_what_the_file_needs() {
     let mut ui = on_orders(db);
     ui.execute("test.fakeTransfer", json!({ "dialogs": { "exportDatabase": { "needsTool17": true } } }));
     database_dialog(&mut ui);
-    assert_eq!(ui.value("dialog-needs-tool17"), json!("The file will need PostgreSQL tools 17 or newer to read it."));
+    // The fakes' tool is pg_dump 18.1: its state names the tool each format's file needs.
+    ui.until("the tool found", |ui| ui.tag("dialog-tool").is_some_and(|t| t["value"]["state"] == "found"));
+    assert_eq!(ui.value("dialog-needs-tool17"), json!("The file will need pg_restore 17 or newer to read it."));
+    ui.click("dialog-format-sql");
+    ui.frame();
+    assert_eq!(ui.value("dialog-needs-tool17"), json!("The file will need psql 17 or newer to read it."));
 }
 
 #[test]

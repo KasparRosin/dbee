@@ -480,7 +480,7 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut ImportForm, pickers: &mut pic
         // A tool state that stops the import comes first, so a short window shows it too.
         let first = says.off.is_some();
         if first {
-            tool_part(ui, &says, false, tags, &mut asked);
+            tool_part(ui, &says, None, tags, &mut asked);
             ui.add_space(DIALOG_BODY_GAP);
         }
         label(ui, "File", |_| {});
@@ -633,7 +633,7 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut ImportForm, pickers: &mut pic
             tags.tag_value("dialog-keep-owners", &r, form.keep_owners);
         }
         if !first {
-            tool_part(ui, &says, false, tags, &mut asked);
+            tool_part(ui, &says, None, tags, &mut asked);
         }
         buttons[0].enabled = form.off().is_none() && says.off.is_none() && (!replace || form.replace_read);
     });
