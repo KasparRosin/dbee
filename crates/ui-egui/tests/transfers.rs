@@ -1284,7 +1284,8 @@ fn the_database_export_dialog_opens_on_postgres() {
     assert_eq!((tool["state"].clone(), tool["tool"].clone()), (json!("found"), json!("pg_dump")), "{tool}");
     assert!(tool["path"].as_str().is_some_and(|p| p.ends_with("/pg_dump")), "{tool}");
     assert!(ui.texts().iter().any(|(_, g)| g.text().starts_with("Runs pg_dump ") && g.text().contains("/usr/lib/postgresql/")), "the tool line");
-    assert!(ui.tag("dialog-needs-tool17").is_none());
+    // The newest pg_dump runs (18), whose archive an older pg_restore can't read.
+    assert_eq!(ui.value("dialog-needs-tool17"), json!("The file will need pg_restore 17 or newer to read it."));
     assert!(enabled(&mut ui, "dialog-ok"), "EXPORT on");
 }
 
