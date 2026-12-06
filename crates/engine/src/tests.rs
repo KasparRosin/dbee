@@ -1633,7 +1633,8 @@ fn words_warnings_and_step_shapes() {
             "routinesLeftOut",
             "triggersLeftOut",
             "maskingPoliciesLeftOut",
-            "zoneNotNamed"
+            "zoneNotNamed",
+            "defaultsRepointed"
         ]
         .map(|c| json!(c))
     );

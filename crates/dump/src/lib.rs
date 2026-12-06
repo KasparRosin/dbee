@@ -11,6 +11,7 @@
 
 pub mod command;
 pub mod exec;
+pub mod exec_mysql;
 pub mod export;
 pub mod inspect;
 pub mod run;
