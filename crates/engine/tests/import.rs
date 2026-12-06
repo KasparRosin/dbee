@@ -1245,7 +1245,7 @@ fn not_utf8_reports_line_and_byte() {
     // `B2,2,` is ten bytes of the file: the surrogate starts at byte 11 of line 3.
     assert_eq!(
         problem,
-        &json!({ "row": 2, "line": 3, "byte": 11, "message": "byte 11 of line 3 is not UTF-16 text: choose the file's encoding" }),
+        &json!({ "row": 2, "line": 3, "byte": 11, "message": "a byte is not UTF-16 text: choose the file's encoding" }),
         "{draft}"
     );
     let e = s.run_blocking("table.import", json!({ "tab": tab, "path": path, "encoding": "utf-16" }), common::T).unwrap_err();
@@ -1253,7 +1253,7 @@ fn not_utf8_reports_line_and_byte() {
     assert_eq!(q(&t, &format!("SELECT count(*) FROM {schema}.{table}")), "0", "nothing was written");
     let (_d, cp) = file("bad1252.csv", b"code,price,note\nA1,1,\x81\n");
     let draft = run(&mut s, "import.preview", json!({ "tab": tab, "path": cp, "encoding": "windows-1252" }));
-    assert_eq!(draft["scan"]["problems"][0]["message"], "byte 6 of line 2 is not Windows-1252 text: choose the file's encoding", "{draft}");
+    assert_eq!(draft["scan"]["problems"][0]["message"], "a byte is not Windows-1252 text: choose the file's encoding", "{draft}");
 }
 
 /// Every byte of Windows-1252 and Windows-1257 decodes as `iconv` decodes it, and the bytes it
@@ -1281,4 +1281,57 @@ fn windows_tables_match_iconv() {
             assert_eq!(mine, theirs, "{name} byte {b:#04X}");
         }
     }
+}
+
+/// `table.import` of `path` fails with `badFile` at `line`, with `cut` (absent: `Null`), and
+/// writes nothing.
+#[track_caller]
+fn bad_file(s: &mut TestSession, t: &TestTarget, target: (&str, &str, u64), path: &std::path::Path, encoding: &str, line: u64, cut: Json) {
+    let (schema, table, tab) = target;
+    let e = s.run_blocking("table.import", json!({ "tab": tab, "path": path, "encoding": encoding }), common::T).unwrap_err();
+    assert_eq!((e.code(), &e.data()["line"], &e.data()["cut"]), ("badFile", &json!(line), &cut), "{e} {}", e.data());
+    assert_eq!(q(t, &format!("SELECT count(*) FROM {schema}.{table}")), "0", "nothing was written");
+}
+
+/// A file whose end cuts a character (UTF-8, UTF-16) or a quoted value is told apart from a
+/// file in another encoding: `cut` says which, on the draft's `encoding` (UTF-8), on the scan's
+/// problem (its words say the file was cut, without repeating the place) and on
+/// `table.import`'s `badFile`, which writes nothing. An open quote is where its field starts. The
+/// same bytes with one more character after them are a wrong byte, as before.
+#[test]
+fn a_cut_file_is_told_apart_from_a_wrong_encoding() {
+    let t = common::engine_targets().into_iter().find(TestTarget::is_file).unwrap();
+    let (schema, table, _guard) = notes(&t);
+    let mut s = connected_to(&t);
+    let tab = tab_of(&run(&mut s, "table.import", json!({ "schema": schema, "table": table, "dialog": true })));
+    let target = (schema.as_str(), table.as_str(), tab);
+    // UTF-8 cut inside ü: `B2,2,` is five bytes, the character starts at byte 6.
+    let (_d1, cut8) = file("cut8.csv", b"code,price,note\nA1,1,x\nB2,2,\xC3");
+    let draft = run(&mut s, "import.preview", json!({ "tab": tab, "path": cut8 }));
+    assert_eq!(draft["encoding"], json!({ "notUtf8": { "line": 3, "byte": 6, "cut": "character" } }), "{draft}");
+    bad_file(&mut s, &t, target, &cut8, "utf-8", 3, json!("character"));
+    let (_d2, more8) = file("more8.csv", b"code,price,note\nA1,1,x\nB2,2,\xC3x\n");
+    let draft = run(&mut s, "import.preview", json!({ "tab": tab, "path": more8 }));
+    assert_eq!(draft["encoding"], json!({ "notUtf8": { "line": 3, "byte": 6 } }), "{draft}");
+    bad_file(&mut s, &t, target, &more8, "utf-8", 3, Json::Null);
+    // UTF-16 without its last byte: `y` starts at byte 11 of line 3.
+    let mut bytes = utf16("code,price,note\nA1,1,x\nB2,2,y", false, true);
+    bytes.pop();
+    let (_d3, cut16) = file("cut16.csv", &bytes);
+    let draft = run(&mut s, "import.preview", json!({ "tab": tab, "path": cut16, "encoding": "utf-16" }));
+    assert_eq!(
+        draft["scan"]["problems"][0],
+        json!({ "row": 2, "line": 3, "byte": 11, "message": "the file ends in the middle of a UTF-16 character: it was cut", "cut": "character" }),
+        "{draft}"
+    );
+    bad_file(&mut s, &t, target, &cut16, "utf-16", 3, json!("character"));
+    // A quoted value the file's end leaves open: where it starts, line 3, not the file's last.
+    let (_d4, open) = file("open.csv", b"code,price,note\nA1,1,x\nB2,2,\"open\nmore\n");
+    let draft = run(&mut s, "import.preview", json!({ "tab": tab, "path": open }));
+    assert_eq!(
+        draft["scan"]["problems"][0],
+        json!({ "row": 2, "line": 3, "byte": 6, "message": "the file ends in the middle of a quoted value that starts here: it was cut", "cut": "quotedField" }),
+        "{draft}"
+    );
+    bad_file(&mut s, &t, target, &open, "utf-8", 3, json!("quotedField"));
 }

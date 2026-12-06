@@ -291,8 +291,16 @@ pub enum TransferError {
     SameKey { row: u64, line: Option<u64>, key: Json },
     /// `badValue`: a value the chosen number or date format cannot read.
     BadValue { row: u64, line: Option<u64>, column: String, value: String },
-    /// `badFile`: not CSV or JSON as expected (a ragged row, bad JSON, not UTF-8).
-    BadFile { path: PathBuf, row: Option<u64>, line: Option<u64>, message: String },
+    /// `badFile`: not CSV or JSON as expected (a ragged row, bad JSON, not UTF-8); `cut` when the
+    /// file ends in the middle of a character or a quoted value.
+    BadFile {
+        path: PathBuf,
+        row: Option<u64>,
+        line: Option<u64>,
+        message: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cut: Option<crate::cmd::import::Cut>,
+    },
     /// `file`: the file cannot be opened, read, written or renamed.
     File { path: PathBuf, os: String },
     /// `noColumns`: no file column matches a table column.
