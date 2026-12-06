@@ -319,8 +319,8 @@ async fn into_new(
                 c.cancel();
             }
             // A cancel kills the tool, which then ends the output early or fails: that is the
-            // cancel, not the file or the tool failing.
-            if stop.is_set() {
+            // cancel, not the file or the tool failing. A COMMIT already sent is not cancelled.
+            if stop.is_set() && !matches!(e, ExecError::CommitUnknown(_)) {
                 return Err(cancelled().into());
             }
             let failed_tool =
@@ -428,14 +428,29 @@ pub(super) fn exec_failed(e: ExecError, path: &std::path::Path, made_by: MadeBy)
     }
 }
 
-/// The failure `e` of the run into the new database `name`, as the import answers it.
-fn run_failed(e: ExecError, path: &std::path::Path, _name: &str) -> Failed {
-    exec_failed(e, path, MadeBy { tool: "pg_dump".into(), version: None }).into()
+/// The failure `e` of the run into the new database `name`, as the import answers it. When the
+/// answer to its COMMIT was lost, the import may have committed whole: the database is kept and
+/// named in `data.leftDatabase`, and the message says so.
+fn run_failed(e: ExecError, path: &std::path::Path, name: &str) -> Failed {
+    let unknown = matches!(e, ExecError::CommitUnknown(_));
+    let mut failed: Failed = exec_failed(e, path, MadeBy { tool: "pg_dump".into(), version: None }).into();
+    if unknown && let EngineError::Db { message, data, .. } = &mut failed.0.0 {
+        let before = message.trim_end_matches('.').to_owned();
+        *message = format!("{before}. The new database {name} was kept, as it may hold the whole import: look at it, then use it or drop it.");
+        if !data.is_object() {
+            *data = json!({});
+        }
+        if let Some(o) = data.as_object_mut() {
+            o.insert("leftDatabase".into(), json!(name));
+        }
+    }
+    failed
 }
 
-/// Whether the new database of the failed import is dropped.
-fn drops_new(_failed: &Failed) -> bool {
-    true
+/// Whether the new database of the failed import is dropped: not when the failure names it as
+/// left on the server.
+fn drops_new(failed: &Failed) -> bool {
+    failed.0.0.data().get("leftDatabase").is_none()
 }
 
 #[cfg(test)]
