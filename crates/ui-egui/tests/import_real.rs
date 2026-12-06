@@ -492,3 +492,73 @@ fn a_key_value_missing_far_into_the_file_names_its_row_and_leaves_no_table() {
         assert!(!exists(&t, &made), "{at}: no table left");
     }
 }
+
+/// A file of fourteen columns and forty rows: `id` the key, the rest text.
+fn wide_file() -> String {
+    let mut text = String::from("id");
+    for c in 1..14 {
+        text.push_str(&format!(",field_{c}"));
+    }
+    text.push('\n');
+    for r in 1..=40 {
+        text.push_str(&r.to_string());
+        for c in 1..14 {
+            text.push_str(&format!(",r{r}c{c}"));
+        }
+        text.push('\n');
+    }
+    text
+}
+
+/// The wide file as a new table on SQLite in a window `size`: IMPORT stays in view at the page's
+/// foot whatever the page above it holds; TYPE in COLUMNS keeps a width that shows its name; the
+/// grid gets the room left, never less than its header and three rows, and a page too short for
+/// that scrolls to it without the grid ever reaching the bottom bar; IMPORT pressed there makes
+/// the table, and it holds the file.
+fn the_wide_file_makes_a_new_table_in(size: egui::Vec2) {
+    let db = dbee_testkit::require_testdb!();
+    let t = families(db).remove(2);
+    let made = scratch_name(&t, "imp_wide");
+    let mut ui = connected_to_target(db, &t, None, size);
+    ui.execute("schema.importNewTable", json!({ "schema": made.schema, "dialog": true }));
+    ui.frame();
+    ui.until("the new-table page", |ui| ui.tag("import-file").is_some());
+    let path = ui.home.home.join(format!("{}.csv", made.name));
+    let text = wide_file();
+    std::fs::write(&path, &text).unwrap();
+    read_file(&mut ui, &path);
+    let at = format!("{} x {}", size.x, size.y);
+    let window = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+    let whole = |ui: &Ui, id: &str| {
+        let r = ui.drawn(id);
+        assert!(window.contains_rect(r) && r.height() >= 24.0 && r.width() >= 60.0, "{at}: {id} whole in the window: {r:?}");
+        r
+    };
+    whole(&ui, "import-run");
+    assert!(ui.drawn("newtable-col-type-0").width() >= 110.0, "{at}: TYPE wide enough for its name: {:?}", ui.drawn("newtable-col-type-0"));
+    // Scrolled down from the file bar until the grid's least height is in view.
+    let least = 30.0 + 3.0 * 26.0;
+    let grid = common::scroll_to_grid(&mut ui, least, |ui| {
+        whole(ui, "import-run");
+    });
+    assert!(grid.height() >= least, "{at}: the grid shows its header and three rows: {grid:?}");
+    let foot = whole(&ui, "import-cancel").top().min(whole(&ui, "import-run").top());
+    assert!(grid.bottom() <= foot, "{at}: the grid {grid:?} ends above the bottom bar at {foot}");
+    // IMPORT from here makes the table, holding the file.
+    ui.click("import-run");
+    ui.until("the page closed", |ui| import_tabs(ui).is_empty());
+    let columns: Vec<String> = std::iter::once("id".to_owned()).chain((1..14).map(|c| format!("field_{c}"))).collect();
+    let rows = t.sql(&format!("SELECT {} FROM {} ORDER BY id", columns.join(", "), made.qualified())).unwrap();
+    let file: String = text.lines().skip(1).map(|l| format!("{}\n", l.replace(',', "|"))).collect();
+    assert_eq!(rows, file, "{at}: the new table holds the file");
+}
+
+#[test]
+fn the_wide_file_makes_a_new_table_in_the_small_window() {
+    the_wide_file_makes_a_new_table_in(egui::vec2(640.0, 420.0));
+}
+
+#[test]
+fn the_wide_file_makes_a_new_table_in_the_large_window() {
+    the_wide_file_makes_a_new_table_in(egui::vec2(1280.0, 800.0));
+}

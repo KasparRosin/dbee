@@ -309,6 +309,20 @@ fn small_page(db: &dbee_testkit::TestDb, preview: &str) -> Ui {
     ui
 }
 
+/// At 640 × 420 the grid is given its FROM row, its header and three rows, never only its header:
+/// the page scrolls to it, and IMPORT stays in view at the page's foot meanwhile.
+#[test]
+fn the_small_window_gives_the_grid_three_rows_and_keeps_import_in_view() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = small_page(db, "table");
+    let window = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(640.0, 420.0));
+    let grid = common::scroll_to_grid(&mut ui, 36.0 + 30.0 + 3.0 * 26.0, |ui| {
+        assert!(window.contains_rect(ui.drawn("import-run")) && ui.drawn("import-run").height() >= 24.0, "IMPORT in view");
+    });
+    assert!(grid.height() >= 36.0 + 30.0 + 3.0 * 26.0, "the grid's FROM row, header and three rows: {grid:?}");
+    assert!(grid.bottom() <= ui.drawn("import-same-key").top() + 0.5, "the grid {grid:?} above the bottom bar");
+}
+
 /// At 640 × 420 the read-as row keeps DELIMITER, DECIMAL and DATES whole and apart, and the bottom
 /// bar keeps the same-key choice clear of ROWS, CANCEL and IMPORT, all in view; the key column's
 /// mark is the key icon, not a letter, and no line shows a name's backticks.
