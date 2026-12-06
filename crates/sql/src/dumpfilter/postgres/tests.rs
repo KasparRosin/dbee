@@ -1043,6 +1043,37 @@ fn a_replace_matches_kind_and_signature_and_refuses_cascade() {
     }
 }
 
+/// A routine's array arguments are read as the catalog writes them (`integer[]`), a VARIADIC one
+/// too, so that the routine's own DROP passes and a refusal names its types as the server does.
+#[test]
+fn a_routine_s_array_arguments_read_as_the_catalog_writes_them() {
+    let made = made_by(&[
+        "CREATE FUNCTION sc.arr(integer[], timestamp with time zone, character varying) RETURNS integer LANGUAGE sql AS 'SELECT 1';",
+        "CREATE FUNCTION sc.vf(a integer, b integer DEFAULT 3, VARIADIC c integer[] DEFAULT '{}'::integer[]) RETURNS integer LANGUAGE sql AS 'SELECT a';",
+        "CREATE FUNCTION sc.n(x numeric(10,2), y timestamp(3) with time zone) RETURNS integer LANGUAGE sql AS 'SELECT 1';",
+    ]);
+    let args: Vec<Option<&str>> = made.iter().map(|m| m.args.as_deref()).collect();
+    assert_eq!(
+        args,
+        [
+            Some("integer[], timestamp with time zone, character varying"),
+            Some("integer, integer, integer[]"),
+            Some("numeric(10, 2), timestamp(3) with time zone"),
+        ],
+        "{made:?}"
+    );
+    let schemas = vec!["sc".to_owned()];
+    let t = Target { keep_owners: false, file_has_drops: true, schemas: &schemas, settings: None, rows: None };
+    let v = |sql: &str| replace_statement(&st(sql), &t, &made);
+    for pass in ["DROP FUNCTION IF EXISTS sc.arr(integer[], timestamp with time zone, character varying);", "DROP FUNCTION sc.vf(a integer, b integer, VARIADIC c integer[]);"] {
+        assert!(!matches!(v(pass), Verdict::Refuse { .. }), "{pass}: {:?}", v(pass));
+    }
+    match v("DROP FUNCTION sc.arr(text[]);") {
+        Verdict::Refuse { why } => assert!(why.starts_with("the routine sc.arr(text[]),"), "{why}"),
+        other => panic!("not refused: {other:?}"),
+    }
+}
+
 /// The part of a table a `--clean` dump drops on its own is read as pg_dump writes it, with and
 /// without `--if-exists`, quoted names folded as the server folds them; any other form is not
 /// one.

@@ -3164,7 +3164,7 @@ fn a_file_changed_since_inspected_is_not_replaced_under_its_token() {
 /// `replaces.existed` and `replaced.existed` name the routines the database has with the argument
 /// types the file makes them with, as `objects` names them: a function, a procedure with an OUT
 /// argument, an aggregate, a function of a type of the file's schema, one of two overloads of
-/// which the file makes one. A routine the file makes that is gone, or whose name the database has
+/// which the file makes one, a function of array arguments and one with a VARIADIC array. A routine the file makes that is gone, or whose name the database has
 /// only with other argument types, is not listed: the replace makes it new.
 #[test]
 fn existed_names_the_routines_the_database_has() {
@@ -3179,6 +3179,8 @@ fn existed_names_the_routines_the_database_has() {
         "CREATE FUNCTION sc.fm(x sc.mood, y character varying) RETURNS text LANGUAGE sql AS 'SELECT x::text || y'",
         "CREATE FUNCTION sc.gone(x int) RETURNS int LANGUAGE sql AS 'SELECT x'",
         "CREATE FUNCTION sc.g(x int) RETURNS int LANGUAGE sql AS 'SELECT x'",
+        "CREATE FUNCTION sc.arr(int[], timestamptz, varchar) RETURNS int LANGUAGE sql AS 'SELECT 1'",
+        "CREATE FUNCTION sc.vf(a int, b int DEFAULT 3, VARIADIC c int[] DEFAULT '{}') RETURNS int LANGUAGE sql AS 'SELECT a'",
     ];
     for server in [pg14(), pgnew()] {
         let (mut s, src, _gone) = source_database(server, &setup.map(String::from));
@@ -3194,7 +3196,7 @@ fn existed_names_the_routines_the_database_has() {
         }
         let said = s.run_blocking("database.inspectFile", json!({ "path": path }), T).unwrap();
         let r = &said["replaces"];
-        let expected = json!(["sc.ag", "sc.f", "sc.fm", "sc.mood", "sc.pr", "sc.t", "sc.t_pkey"]);
+        let expected = json!(["sc.ag", "sc.arr", "sc.f", "sc.fm", "sc.mood", "sc.pr", "sc.t", "sc.t_pkey", "sc.vf"]);
         assert_eq!(r["existed"], expected, "{}: {said}", server.name);
         for name in ["sc.gone", "sc.g"] {
             assert!(r["objects"].as_array().unwrap().contains(&json!(name)), "{}: {name} in {said}", server.name);
