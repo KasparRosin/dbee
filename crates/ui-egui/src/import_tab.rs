@@ -1592,7 +1592,7 @@ mod tests {
             assert!(read_as(&draft(j.clone())).get("encoding").is_none(), "{e}");
         }
         assert!(!shows_encoding(&EncodingFound::Utf8) && !shows_encoding(&EncodingFound::Utf8Bom));
-        assert!(shows_encoding(&EncodingFound::Windows1252) && shows_encoding(&EncodingFound::NotUtf8 { line: 1, byte: 1 }));
+        assert!(shows_encoding(&EncodingFound::Windows1252) && shows_encoding(&EncodingFound::NotUtf8 { line: 1, byte: 1, cut: None }));
     }
 
     /// The note line and the key line draw their names in the data face, without the backticks.

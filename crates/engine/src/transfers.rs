@@ -200,6 +200,9 @@ pub enum WarningCode {
     ForeignKeyDamagedBefore,
     /// A view already failed before the replace; it was left as it was.
     ViewBrokenBefore,
+    /// Rows of the file's own tables reference nothing among the file's tables: imported as the
+    /// file has them (the count in the message, `object` the first table).
+    ForeignKeyDamagedInFile,
     /// A query re-run: a setting of the tab's session the fresh connection refused.
     SettingNotCopied,
     /// A query re-run: the tab's session settings could not all be read (MySQL without
@@ -227,13 +230,14 @@ pub enum WarningCode {
 }
 
 impl WarningCode {
-    pub const ALL: [WarningCode; 15] = [
+    pub const ALL: [WarningCode; 16] = [
         WarningCode::SequenceNotAdvanced,
         WarningCode::ContentlessFullText,
         WarningCode::SettingDropped,
         WarningCode::RoutineGrantsNotKept,
         WarningCode::ForeignKeyDamagedBefore,
         WarningCode::ViewBrokenBefore,
+        WarningCode::ForeignKeyDamagedInFile,
         WarningCode::SettingNotCopied,
         WarningCode::SessionSettingsUnknown,
         WarningCode::ColumnRenamed,
@@ -254,6 +258,7 @@ impl WarningCode {
             WarningCode::RoutineGrantsNotKept => "routineGrantsNotKept",
             WarningCode::ForeignKeyDamagedBefore => "foreignKeyDamagedBefore",
             WarningCode::ViewBrokenBefore => "viewBrokenBefore",
+            WarningCode::ForeignKeyDamagedInFile => "foreignKeyDamagedInFile",
             WarningCode::SettingNotCopied => "settingNotCopied",
             WarningCode::SessionSettingsUnknown => "sessionSettingsUnknown",
             WarningCode::ColumnRenamed => "columnRenamed",
@@ -286,8 +291,16 @@ pub enum TransferError {
     SameKey { row: u64, line: Option<u64>, key: Json },
     /// `badValue`: a value the chosen number or date format cannot read.
     BadValue { row: u64, line: Option<u64>, column: String, value: String },
-    /// `badFile`: not CSV or JSON as expected (a ragged row, bad JSON, not UTF-8).
-    BadFile { path: PathBuf, row: Option<u64>, line: Option<u64>, message: String },
+    /// `badFile`: not CSV or JSON as expected (a ragged row, bad JSON, not UTF-8); `cut` when the
+    /// file ends in the middle of a character or a quoted value.
+    BadFile {
+        path: PathBuf,
+        row: Option<u64>,
+        line: Option<u64>,
+        message: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cut: Option<crate::cmd::import::Cut>,
+    },
     /// `file`: the file cannot be opened, read, written or renamed.
     File { path: PathBuf, os: String },
     /// `noColumns`: no file column matches a table column.

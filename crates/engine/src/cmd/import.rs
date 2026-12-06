@@ -31,7 +31,7 @@ use dbee_core::ColumnInfo;
 use dbee_core::formats::convert::ReadAs;
 pub use dbee_core::formats::convert::{DateOrder, Decimal};
 use dbee_core::formats::encoding::Encoding;
-use dbee_core::formats::read::ReadError;
+use dbee_core::formats::read::{ReadError, ReadErrorKind};
 use dbee_core::formats::sniff::Sniffed;
 use dbee_sql::Dialect;
 use dbee_sql::ddl;
@@ -266,11 +266,40 @@ pub enum EncodingFound {
     Utf16Be,
     Windows1252,
     Windows1257,
-    /// Not valid UTF-8, and no `encoding` was given: where the first bad byte is.
+    /// Not valid UTF-8, and no `encoding` was given: where the first bad byte is. `cut`
+    /// (`"character"`) when the file ends in the middle of a character instead: a cut file.
     NotUtf8 {
         line: u64,
         byte: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cut: Option<Cut>,
     },
+}
+
+/// What the file ends in the middle of, when it was cut: a character of its encoding, or a quoted
+/// CSV value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Cut {
+    Character,
+    QuotedField,
+}
+
+impl Cut {
+    /// What a read error says the file was cut in; `None` when it was not cut.
+    pub fn of(kind: &ReadErrorKind) -> Option<Cut> {
+        match kind {
+            ReadErrorKind::Cut(_) => Some(Cut::Character),
+            ReadErrorKind::OpenQuote => Some(Cut::QuotedField),
+            _ => None,
+        }
+    }
+}
+
+/// Whether a read stopped where the text stopped being UTF-8, or where the file's end cut a UTF-8
+/// character: the draft's `encoding` says so, not its problems.
+fn stops_utf8(kind: &ReadErrorKind) -> bool {
+    matches!(kind, ReadErrorKind::NotUtf8 | ReadErrorKind::Cut("UTF-8"))
 }
 
 /// The local scan of the file: up to 64 MiB or 5 s.
@@ -298,6 +327,9 @@ pub struct CellProblem {
     #[serde(skip_serializing_if = "String::is_empty")]
     pub column: String,
     pub message: String,
+    /// The file ends in the middle of a character or of a quoted value here: it was cut.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cut: Option<Cut>,
 }
 
 // ---- params -------------------------------------------------------------------------------------
@@ -320,7 +352,7 @@ fn chosen_encoding(params: &Json) -> Result<Option<Encoding>, EngineError> {
 fn encoding_found(read: &FileRead) -> EncodingFound {
     match read.encoding.encoding {
         Encoding::Utf8 => match &read.error {
-            Some(e) if e.kind == dbee_core::formats::read::ReadErrorKind::NotUtf8 => EncodingFound::NotUtf8 { line: e.line, byte: e.byte },
+            Some(e) if stops_utf8(&e.kind) => EncodingFound::NotUtf8 { line: e.line, byte: e.byte, cut: Cut::of(&e.kind) },
             _ if read.bom => EncodingFound::Utf8Bom,
             _ => EncodingFound::Utf8,
         },
@@ -1263,7 +1295,7 @@ async fn preview_job(
     let encoding = encoding_found(&read);
     let mut problems = Vec::new();
     if let Some(e) = &read.error
-        && e.kind != dbee_core::formats::read::ReadErrorKind::NotUtf8
+        && !stops_utf8(&e.kind)
     {
         problems.push(CellProblem {
             row: e.row.unwrap_or(read.records.saturating_add(1)),
@@ -1271,6 +1303,7 @@ async fn preview_job(
             byte: Some(e.byte),
             column: String::new(),
             message: e.what(),
+            cut: Cut::of(&e.kind),
         });
     }
     // The columns that take a value from the file, with where it comes from.
@@ -1282,6 +1315,7 @@ async fn preview_job(
         byte: None,
         column: p.column,
         message: p.message,
+        cut: None,
     }));
     let mut stored_rows: Vec<Vec<Option<String>>> = vec![Vec::new(); values.len()];
     if !fed.is_empty() && !values.is_empty() {
@@ -1293,7 +1327,7 @@ async fn preview_job(
             if let Some((row, line, _)) = read.rows.get(i)
                 && problems.len() < dbee_transfer::import::MAX_PROBLEMS
             {
-                problems.push(CellProblem { row: *row, line: Some(*line), byte: None, column: column.unwrap_or_default(), message });
+                problems.push(CellProblem { row: *row, line: Some(*line), byte: None, column: column.unwrap_or_default(), message, cut: None });
             }
         }
         stored_rows = stored.rows;
@@ -1400,7 +1434,7 @@ async fn new_preview_job(
     let encoding = encoding_found(&nr.read);
     let mut problems = Vec::new();
     if let Some(e) = &nr.read.error
-        && e.kind != dbee_core::formats::read::ReadErrorKind::NotUtf8
+        && !stops_utf8(&e.kind)
     {
         problems.push(CellProblem {
             row: e.row.unwrap_or(nr.read.records.saturating_add(1)),
@@ -1408,6 +1442,7 @@ async fn new_preview_job(
             byte: Some(e.byte),
             column: String::new(),
             message: e.what(),
+            cut: Cut::of(&e.kind),
         });
     }
     let (ddl_columns, fed) = new_columns_of(d, &nt, &nr.read.columns);
@@ -1419,6 +1454,7 @@ async fn new_preview_job(
         byte: None,
         column: p.column,
         message: p.message,
+        cut: None,
     }));
     let can_make =
         nt.columns.iter().filter(|c| c.include).all(|c| !c.name.trim().is_empty() && c.problem.as_ref().is_none_or(|p| p.code != "nameTwice"));
@@ -1432,7 +1468,7 @@ async fn new_preview_job(
             if let Some((row, line, _)) = nr.read.rows.get(i)
                 && problems.len() < dbee_transfer::import::MAX_PROBLEMS
             {
-                problems.push(CellProblem { row: *row, line: Some(*line), byte: None, column: column.unwrap_or_default(), message });
+                problems.push(CellProblem { row: *row, line: Some(*line), byte: None, column: column.unwrap_or_default(), message, cut: None });
             }
         }
         stored_rows = stored.rows;
@@ -1488,7 +1524,7 @@ fn file_refused(path: &std::path::Path, e: &ReadError) -> EngineError {
         dbee_core::formats::read::ReadErrorKind::Io(os) => {
             TransferError::File { path: path.to_owned(), os: os.clone() }.into_error(format!("The file cannot be opened: {os}."))
         }
-        _ => TransferError::BadFile { path: path.to_owned(), row: e.row, line: Some(e.line), message: e.to_string() }
+        _ => TransferError::BadFile { path: path.to_owned(), row: e.row, line: Some(e.line), message: e.to_string(), cut: Cut::of(&e.kind) }
             .into_error(format!("The file cannot be read: {e}.")),
     }
 }

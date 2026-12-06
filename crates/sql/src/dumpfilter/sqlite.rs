@@ -59,6 +59,65 @@ pub fn statement(st: &Statement) -> Verdict {
     }
 }
 
+/// What a statement the allowlist passes makes or writes, for a replace of an open database:
+/// each name as SQLite compares names, ASCII letters lower case.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Touch {
+    /// `CREATE <kind> <name>`, `kind` one of `table` (a virtual one too), `index`, `view` and
+    /// `trigger`; `on`: the table an index or a trigger is on.
+    Creates { kind: &'static str, name: String, on: Option<String> },
+    /// `INSERT INTO <table>`.
+    Fills(String),
+    /// `DELETE FROM sqlite_sequence`: every table's counter.
+    ClearsCounters,
+    /// Nothing of the database's objects: a `PRAGMA`, `ANALYZE`, the framing.
+    Nothing,
+}
+
+/// What `st` makes or writes ([`Touch`]); [`Touch::Nothing`] for a statement [`statement`] does
+/// not pass as one of these.
+pub fn touch(st: &Statement) -> Touch {
+    let Ok(text) = std::str::from_utf8(&st.text) else { return Touch::Nothing };
+    let s = Toks::new(text);
+    let folded = |i: usize| s.name(i).map(|n| n.to_ascii_lowercase());
+    match s.word(0).as_deref() {
+        Some("CREATE") => {
+            let mut i = 1;
+            if s.is(i, "UNIQUE") {
+                i += 1;
+            }
+            let kind = if s.is(i, "VIRTUAL") && s.is(i + 1, "TABLE") {
+                i += 1;
+                "table"
+            } else {
+                match s.word(i).as_deref() {
+                    Some("TABLE") => "table",
+                    Some("INDEX") => "index",
+                    Some("VIEW") => "view",
+                    Some("TRIGGER") => "trigger",
+                    _ => return Touch::Nothing,
+                }
+            };
+            i += 1;
+            if s.is(i, "IF") && s.is(i + 1, "NOT") && s.is(i + 2, "EXISTS") {
+                i += 3;
+            }
+            let Some(name) = folded(i) else { return Touch::Nothing };
+            let on = match kind {
+                "index" | "trigger" => {
+                    let end = (i..s.t.len()).find(|&k| s.is(k, "BEGIN")).unwrap_or(s.t.len());
+                    (i + 1..end).find(|&k| s.depth(k) == 0 && s.is(k, "ON")).and_then(|k| s.on_table(k + 1))
+                }
+                _ => None,
+            };
+            Touch::Creates { kind, name, on }
+        }
+        Some("INSERT") if s.is(1, "INTO") => folded(2).map_or(Touch::Nothing, Touch::Fills),
+        Some("DELETE") if s.is(1, "FROM") && s.name_is(2, "sqlite_sequence") => Touch::ClearsCounters,
+        _ => Touch::Nothing,
+    }
+}
+
 fn refuse(why: &str) -> Verdict {
     Verdict::Refuse { why: why.to_owned() }
 }
@@ -88,6 +147,14 @@ fn create(s: &Toks<'_>) -> Verdict {
     }
     if s.name(i).is_none_or(|n| n.to_ascii_lowercase().starts_with("sqlite_")) {
         return refuse("a CREATE of one of SQLite's own names");
+    }
+    // An index or a trigger on a table of another schema than `main`.
+    if (1..i).any(|k| s.is(k, "INDEX") || s.is(k, "TRIGGER")) {
+        let end = (i..s.t.len()).find(|&k| s.is(k, "BEGIN")).unwrap_or(s.t.len());
+        let on = (i + 1..end).find(|&k| s.depth(k) == 0 && s.is(k, "ON"));
+        if on.is_some_and(|k| s.text(k + 2) == Some(".") && !s.name(k + 1).is_some_and(|n| n.eq_ignore_ascii_case("main"))) {
+            return refuse("an index or a trigger on a table of another schema than main");
+        }
     }
     // `CREATE TABLE … AS SELECT` fills the table from a query as it is made; a generated
     // column's `AS` is inside brackets.
@@ -256,6 +323,17 @@ impl<'a> Toks<'a> {
             TokenKind::QuotedIdent | TokenKind::String => unquoted(text, '\\'),
             _ => None,
         }
+    }
+
+    /// The table named at `i`, `main.` before it read as SQLite reads it, folded; another schema
+    /// is kept in the name (`temp.t`), so that it never equals a table of `main`.
+    fn on_table(&self, i: usize) -> Option<String> {
+        let first = self.name(i)?.to_ascii_lowercase();
+        if self.text(i + 1) != Some(".") {
+            return Some(first);
+        }
+        let table = self.name(i + 2)?.to_ascii_lowercase();
+        Some(if first == "main" { table } else { format!("{first}.{table}") })
     }
 
     fn name_is(&self, i: usize, name: &str) -> bool {
