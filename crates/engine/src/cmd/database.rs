@@ -593,8 +593,9 @@ fn export(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
     }
     let ask = tools::export_ask(s, id, kind == DbKind::Postgres && format == Some("sql"));
     // An isolated run: the tool's target is checked like `connection.open`'s, before any tool or
-    // bridge starts (through SSH the SSH server counts; the bridge resolves the host itself).
-    crate::allowed::check_target(s.allowed_targets.as_deref(), &c.config)?;
+    // bridge starts (through SSH the SSH server counts; the bridge resolves the host itself; a
+    // file is no target).
+    crate::allowed::check(s.allowed_targets.as_deref(), &c.config)?;
     // What `database.findTools` found, until LOOK AGAIN runs it again: a refusal or a missing
     // tool is answered at once (the export's job searches only without it).
     if let Some((_, cached)) = s.state.tools.iter().find(|(c, _)| *c == id) {

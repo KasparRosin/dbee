@@ -337,6 +337,26 @@ fn sqlite_database_export_command() {
     assert_eq!(sha3(&sqlite3, &back), sha3(&sqlite3, &copy));
 }
 
+/// An isolated run, whose list holds only servers, exports a SQLite file in its own folders: a
+/// file is no target (as `connection.open` has it).
+#[test]
+fn sqlite_database_export_in_an_isolated_run() {
+    require_tool!(dbee_testkit::on_path("sqlite3"), "sqlite3");
+    let dir = dbee_testkit::repo_root().join("target").join("sqlite-db");
+    std::fs::create_dir_all(&dir).unwrap();
+    let seed = dbee_testkit::sqlite_seeded(&dir);
+    let mut s = common::session_adjusted(|o| o.allowed_targets = Some(vec![("127.0.0.1".into(), 1)]));
+    let copy = s.home.home.join("db.sqlite");
+    std::fs::copy(&seed, &copy).unwrap();
+    let c = ConnectionConfig { name: "file".into(), kind: DbKind::Sqlite, file: Some(copy), ..ConnectionConfig::default() };
+    let id = save(&mut s, c, None);
+    open(&mut s, json!({ "id": id }));
+    let path = out_dir(&s).join("isolated.sql");
+    let done = s.run_blocking("database.export", json!({ "path": path }), T).unwrap_or_else(|e| panic!("{e} [{}] {}", e.code(), e.data()));
+    assert_eq!(done["path"], json!(path), "{done}");
+    assert!(std::fs::metadata(&path).unwrap().len() > 0);
+}
+
 /// A cancel in the middle of the rows leaves no file.
 #[test]
 fn sqlite_cancel_mid_stream_leaves_no_file() {
