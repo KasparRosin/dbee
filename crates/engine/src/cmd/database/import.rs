@@ -114,7 +114,8 @@ async fn run(plan: NewDatabase, control: SideConnect, target: SideConnect, stop:
         _ => None,
     };
     let control = control.open(Purpose::Browse, stop).await.map_err(|e| db_failed(&e.into_db_error()))?;
-    let made = format!("CREATE DATABASE {}", quoted(&plan.name));
+    // From `template0`, as a restore wants: `template1` may hold objects and settings of its own.
+    let made = format!("CREATE DATABASE {} TEMPLATE template0", quoted(&plan.name));
     control.run_untyped(&made, QUERY_LIMITS).await.map_err(|e| db_failed(&e))?;
     let ran = into_new(&plan, &facts, maker, restore, target, stop, progress).await;
     match ran {
