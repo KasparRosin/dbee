@@ -230,6 +230,55 @@ fn older_target_is_reported() {
     assert_eq!(f["fits"], true, "tried, not refused");
 }
 
+/// `tables` picks tables from a PostgreSQL archive only; given where nothing can be picked, the
+/// import is refused in words before it starts and changes nothing: a replace of an open SQLite
+/// database (both of the file's tables would be replaced), a new SQLite file (none is made), a new
+/// MySQL database (none is made).
+#[test]
+fn tables_where_nothing_can_be_picked_are_refused_before_anything_starts() {
+    require_testdb!();
+    let sqlite3 = require_tool!(dbee_testkit::on_path("sqlite3"), "sqlite3");
+    let shell = |db: &Path, sql: &str| {
+        let out = Command::new(&sqlite3).arg(db).arg(sql).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let refused = |e: &dbee_engine::EngineError, what: &str| {
+        assert_eq!(e.code(), "badParams", "{what}: {e}");
+        assert!(e.to_string().contains("PostgreSQL archive"), "{what}: {e}");
+    };
+    let tables = json!([{ "schema": "main", "table": "a" }]);
+    let mut s = session();
+    let dir = s.home.home.join("dbs");
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("picked.sqlite");
+    shell(&db, "CREATE TABLE a (x); CREATE TABLE b (y); INSERT INTO a VALUES (1); INSERT INTO b VALUES (2);");
+    let dump = dir.join("picked.sql");
+    std::fs::write(&dump, shell(&db, ".dump")).unwrap();
+    shell(&db, "INSERT INTO a VALUES (3); INSERT INTO b VALUES (4);");
+    let before = shell(&db, ".dump");
+    let id = save(&mut s, dbee_config::ConnectionConfig { name: "picked".into(), kind: dbee_config::DbKind::Sqlite, file: Some(db.clone()), ..Default::default() }, None);
+    open(&mut s, json!({ "id": id }));
+    let e = import_err(&mut s, json!({ "path": dump, "into": "replace", "tables": tables }));
+    refused(&e, "SQLite replace");
+    assert_eq!(shell(&db, ".dump"), before);
+    let new = dir.join("new.sqlite");
+    let e = import_err(&mut s, json!({ "path": dump, "into": "new", "file": new, "tables": tables }));
+    refused(&e, "new SQLite file");
+    assert!(!new.exists(), "{}", new.display());
+
+    let t = target(Kind::MySql);
+    let server = t.server().unwrap();
+    let mut my = connected_to(&t);
+    let path = file(&my, "picked-my.sql");
+    export(&mut my, &path, json!({ "database": "shop" }));
+    let name = dbee_testkit::unique("m4_pick");
+    let _gone = DropAtEnd::new(server, [format!("DATABASE IF EXISTS `{name}`")]);
+    let e = import_err(&mut my, json!({ "path": path, "into": "new", "name": name, "tables": [{ "schema": "shop", "table": "customers" }] }));
+    refused(&e, "new MySQL database");
+    assert_eq!(dbee_testkit::mysql(server, &format!("SHOW DATABASES LIKE '{name}'")).unwrap().trim(), "", "{name}");
+}
+
 #[test]
 fn mismatch_kinds_refused() {
     require_testdb!();
