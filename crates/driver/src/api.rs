@@ -247,6 +247,13 @@ pub trait Connection: Send + Sync + 'static {
     fn run<'a>(&'a self, sql: &'a str, limits: Limits) -> DbFuture<'a, ResultSet>;
     /// Columns untyped (table pages take them from the catalog).
     fn run_untyped<'a>(&'a self, sql: &'a str, limits: Limits) -> DbFuture<'a, ResultSet>;
+    /// [`Connection::run`], with what a SQL file needs to write each kept value as the literal of
+    /// its own type, for an engine whose values each keep one whatever their column declares
+    /// (SQLite), counted against `limits.max_bytes` with the rows. `None` from drivers whose
+    /// values take their column's type.
+    fn run_holding_literals<'a>(&'a self, sql: &'a str, limits: Limits) -> DbFuture<'a, (ResultSet, Option<crate::HeldLiterals>)> {
+        Box::pin(async move { Ok((self.run(sql, limits).await?, None)) })
+    }
     /// The first cell of the first row as an unsigned integer (a count).
     fn scalar_u64<'a>(&'a self, sql: &'a str) -> DbFuture<'a, u64>;
     fn load_catalog(&self) -> DbFuture<'_, Catalog>;

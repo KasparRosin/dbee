@@ -670,6 +670,83 @@ fn sqlite_sql_export_keeps_each_values_storage_class() {
     assert_eq!(shell(&back, &probe), want, "every cell keeps its type and value: {text}");
 }
 
+/// The same for a query tab's result held in memory, which is written without the server: a
+/// complete result, and the rows shown of a cut one (which cannot be read again), each load back
+/// with every cell's type and value, sorted rows included. Loaded by `sqlite3`.
+#[test]
+fn a_held_sqlite_result_keeps_each_values_storage_class_in_sql() {
+    let sqlite3 = dbee_testkit::require_tool!(dbee_testkit::on_path("sqlite3"), "sqlite3");
+    let shell = |file: &Path, sql: &str| {
+        use std::io::Write as _;
+        let mut child = std::process::Command::new(&sqlite3)
+            .arg(file)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(sql.as_bytes()).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "{sql}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let ddl = "CREATE TABLE t(id INTEGER PRIMARY KEY, anything, txt TEXT, bin BLOB, num NUMERIC);\n";
+    let mut s = common::session();
+    let source = s.home.home.join("held.sqlite");
+    // Five rows of every class in every column, then 10,000 more, so `SELECT *` is cut.
+    shell(
+        &source,
+        &format!(
+            "{ddl}INSERT INTO t VALUES \
+             (1, 42, X'00FF', 'abc', 'not a number'), \
+             (2, 0.30000000000000004, 'it''s', X'', 1e300), \
+             (3, 'text', CAST(X'610062' AS TEXT), 1.5, X'01'), \
+             (4, X'0102', 9007199254740993, -7, 2.5), \
+             (5, NULL, CAST(X'FF61' AS TEXT), 'x', 0.1);\n\
+             WITH RECURSIVE n(i) AS (SELECT 6 UNION ALL SELECT i + 1 FROM n WHERE i < 10005) \
+             INSERT INTO t SELECT i, i * 0.1, 'r', X'AB', i FROM n;"
+        ),
+    );
+    let c =
+        dbee_config::ConnectionConfig { name: "file".into(), kind: dbee_config::DbKind::Sqlite, file: Some(source.clone()), ..Default::default() };
+    let id = save(&mut s, c, None);
+    open(&mut s, json!({ "id": id }));
+    let out = s.home.home.join("out");
+    std::fs::create_dir_all(&out).unwrap();
+    let cell = |c: &str| format!("typeof({c}) || ':' || CASE typeof({c}) WHEN 'real' THEN printf('%!.17g', {c}) ELSE hex({c}) END");
+    let probe = |rows: &str| {
+        format!("SELECT id, {}, {}, {}, {} FROM t WHERE id {rows} ORDER BY id;", cell("anything"), cell("txt"), cell("bin"), cell("num"))
+    };
+    let loaded = |text: &str, name: &str| {
+        let back = out.join(name);
+        shell(&back, &format!("{ddl}{text}"));
+        back
+    };
+    // A complete result, sorted in memory by a column of mixed classes.
+    run(&mut s, "tab.newQuery", json!({ "text": "SELECT * FROM t WHERE id <= 5" }));
+    let r = run(&mut s, "query.run", json!({}));
+    assert_eq!(r["results"][0]["complete"], true, "{r}");
+    run(&mut s, "query.sortResult", json!({ "column": 1, "dir": "desc" }));
+    let path = out.join("all.sql");
+    let done = run(&mut s, "query.export", json!({ "path": path, "format": "sql", "sqlTable": "t" }));
+    assert_eq!((&done["rows"], &done["scope"]), (&json!(5), &json!("all")), "{done}");
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.starts_with("-- dbee rows export (SQLite)\nINSERT INTO ") && text.ends_with(";\n-- dbee rows export complete\n"), "{text}");
+    let want = shell(&source, &probe("<= 5"));
+    assert!(want.contains("integer:3432") && want.contains("real:0.30000000000000004") && want.contains("text:FF61"), "{want}");
+    assert_eq!(shell(&loaded(&text, "all.sqlite"), &probe("<= 5")), want, "every cell keeps its type and value: {text}");
+    // The rows shown of a cut result.
+    run(&mut s, "query.setText", json!({ "text": "SELECT * FROM t ORDER BY id" }));
+    let r = run(&mut s, "query.run", json!({}));
+    assert_eq!(r["results"][0]["complete"], false, "{r}");
+    let path = out.join("shown.sql");
+    let done = run(&mut s, "query.export", json!({ "path": path, "format": "sql", "sqlTable": "t", "rows": "shown" }));
+    assert_eq!((&done["rows"], &done["scope"]), (&json!(10_000), &json!("shown")), "{done}");
+    let back = loaded(&std::fs::read_to_string(&path).unwrap(), "shown.sqlite");
+    assert_eq!(shell(&back, &probe("<= 10000")), shell(&source, &probe("<= 10000")), "every cell keeps its type and value");
+    assert_eq!(shell(&back, "SELECT count(*) FROM t;"), "10000\n");
+}
+
 // ---- a table tab's filters and sort; several tables -------------------------------------------
 
 /// `cells` as one CSV record by the writer's rules: NULL a bare empty field, the empty string

@@ -7,10 +7,12 @@
 //! An import reads a file through the readers: [`csv::CsvReader`], [`json::JsonReader`] and
 //! [`jsonl::JsonLinesReader`], each a record at a time, held to [`read::ReadLimits`]; [`sniff`]
 //! guesses how a file reads, [`convert`] turns its values into what a column takes, and [`infer`]
-//! says what kind of values a column holds.
+//! says what kind of values a column holds. A file in another encoding than UTF-8 is decoded to
+//! it first ([`encoding`]).
 
 pub mod convert;
 pub mod csv;
+pub mod encoding;
 pub mod infer;
 pub mod json;
 pub mod jsonl;
