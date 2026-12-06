@@ -382,13 +382,9 @@ pub fn scan_for_new_table(
     let mut guesses: Vec<_> = infer.iter().map(Infer::guess).collect();
     guesses.resize(n, Infer::new(read_as).guess());
     let mut keys: Vec<Option<KeyCheck>> = seen.into_iter().map(|k| k.map(|k| k.check)).collect();
+    // A column of which no record was read (the first record is larger than the scan's part)
+    // stays `None`: the scan knows nothing of it, and the import checks every row's key value.
     keys.resize(n, None);
-    // A column checked but no record read: nothing makes it a key.
-    for (i, k) in keys.iter_mut().enumerate() {
-        if k.is_none() && read.columns.get(i).is_some_and(|c| tracked(c)) {
-            *k = Some(KeyCheck::Empty { row: 1 });
-        }
-    }
     Ok((read, NewScan { guesses, keys }))
 }
 

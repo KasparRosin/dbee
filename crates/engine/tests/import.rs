@@ -969,6 +969,41 @@ fn booleans_fill_a_new_true_false_column() {
     }
 }
 
+/// A scan that read no whole record (its first record is larger than the part the scan reads):
+/// it knows nothing of the key, so it calls no row keyless; the key is judged row by row during
+/// the import, and a file whose every row has its key imports. Needs the `fakes` feature for the
+/// scan's limit.
+#[cfg(feature = "fakes")]
+#[test]
+fn a_scan_that_read_no_record_says_nothing_of_the_key() {
+    let _db = dbee_testkit::require_testdb!();
+    let text = format!("code,note\n1,{}\n2,b\n3,c\n", "x".repeat(300_000));
+    let (_dir, path) = file("wide_first.csv", text.as_bytes());
+    for t in common::engine_targets() {
+        let schema = t.schema("scratch").to_owned();
+        let (number, words) = match kind_of(&t) {
+            DbKind::Postgres => ("bigint", "text"),
+            DbKind::Sqlite => ("INTEGER", "TEXT"),
+            _ => ("BIGINT", "LONGTEXT"),
+        };
+        let table = dbee_testkit::unique("wide_key");
+        let _guard = dropped_at_end(&t, &schema, &table);
+        let mut s = connected_to(&t);
+        s.set_scan_bytes(65_536);
+        let columns = json!([
+            { "from": "code", "name": "code", "type": number, "key": true, "include": true },
+            { "from": "note", "name": "note", "type": words, "key": false, "include": true },
+        ]);
+        let done = s.run_blocking(
+            "schema.importNewTable",
+            json!({ "schema": schema, "path": path, "table": table, "newColumns": columns, "addId": false }),
+            common::T,
+        );
+        done.unwrap_or_else(|e| panic!("{}: {e} {}", t.name(), e.data()));
+        assert_eq!(q(&t, &format!("SELECT code FROM {schema}.{table} ORDER BY code")), "1\n2\n3", "{}", t.name());
+    }
+}
+
 /// A new table's key value missing in a row past the part the scan reads (the scan is made to stop
 /// after about 128 KiB, two of the reader's reads): dbee refuses that row before it is sent, naming it, and nothing is left;
 /// as a whole number key and as a text key, on every engine. Needs the `fakes` feature for the
