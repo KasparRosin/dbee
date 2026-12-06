@@ -580,8 +580,12 @@ fn fake_tool_states_match_the_real_shapes() {
 fn fake_tool_states_and_failures_send_the_real_shapes() {
     let db = dbee_testkit::require_testdb!();
     let mut s = connected_to(&dbee_testkit::target(db.server("pg14").unwrap()));
-    let format =
-        |format: &str, fits: bool, at_least: &str| json!({ "format": format, "fits": fits, "needs": { "tool": "pg_dump", "atLeast": at_least } });
+    // The fakes' fitting tool is 18.1: what it writes needs 17 or newer to restore.
+    let format = |format: &str, fits: bool, at_least: &str| {
+        let restore = if format == "archive" { "pg_restore" } else { "psql" };
+        let restore_needs = if fits { json!({ "tool": restore, "atLeast": "17" }) } else { Json::Null };
+        json!({ "format": format, "fits": fits, "needs": { "tool": "pg_dump", "atLeast": at_least }, "restoreNeeds": restore_needs })
+    };
     for (case, fits) in [("found", true), ("picked", true), ("missing", false), ("sandboxed", false), ("refused", false)] {
         arm(&mut s, json!({ "tools": case }));
         let state = run(&mut s, "database.findTools", json!({}));

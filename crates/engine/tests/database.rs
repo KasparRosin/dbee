@@ -332,11 +332,7 @@ fn restore_needs_follows_the_chosen_tool_on_pg14() {
     assert_eq!(picked["chosen"]["path"], json!(set18.path_of("pg_dump")), "{picked}");
     let state = s.run_blocking("database.findTools", json!({}), T).unwrap();
     assert_eq!(state["chosen"]["path"], json!(set18.path_of("pg_dump")), "{state}");
-    assert_eq!(
-        needs(&state),
-        [json!({ "tool": "pg_restore", "atLeast": "17" }), json!({ "tool": "psql", "atLeast": "17" })],
-        "{state}"
-    );
+    assert_eq!(needs(&state), [json!({ "tool": "pg_restore", "atLeast": "17" }), json!({ "tool": "psql", "atLeast": "17" })], "{state}");
     assert_eq!(dialog(&mut s)["needsTool17"], true);
 }
 
@@ -701,8 +697,8 @@ fn tool_state_says_which_formats_the_tool_fits() {
     assert_eq!(
         state["formats"],
         json!([
-            { "format": "archive", "fits": true, "needs": { "tool": "pg_dump", "atLeast": "14" } },
-            { "format": "sql", "fits": false, "needs": { "tool": "pg_dump", "atLeast": "14.19" } },
+            { "format": "archive", "fits": true, "needs": { "tool": "pg_dump", "atLeast": "14" }, "restoreNeeds": null },
+            { "format": "sql", "fits": false, "needs": { "tool": "pg_dump", "atLeast": "14.19" }, "restoreNeeds": null },
         ]),
         "{state}"
     );
@@ -724,8 +720,8 @@ fn each_format_fits_by_its_own_choice() {
     assert_eq!(
         state["formats"],
         json!([
-            { "format": "archive", "fits": true, "needs": { "tool": "pg_dump", "atLeast": "14" } },
-            { "format": "sql", "fits": true, "needs": { "tool": "pg_dump", "atLeast": "14.19" } },
+            { "format": "archive", "fits": true, "needs": { "tool": "pg_dump", "atLeast": "14" }, "restoreNeeds": null },
+            { "format": "sql", "fits": true, "needs": { "tool": "pg_dump", "atLeast": "14.19" }, "restoreNeeds": null },
         ]),
         "{state}"
     );
