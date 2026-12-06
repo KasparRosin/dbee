@@ -1535,7 +1535,15 @@ fn refused_write(e: EngineError, shown: u64) -> EngineError {
     let server_code = e.data().get("serverCode").and_then(Json::as_str).map(str::to_owned);
     let refused = e.code() == "readOnly" || (e.code() == "server" && matches!(server_code.as_deref(), Some("25006" | "1792")));
     if !refused {
-        return e;
+        // Any other refusal: the server's own words, in the user's terms around them.
+        return match e {
+            EngineError::Db { code: "server", message, data } => EngineError::Db {
+                code: "server",
+                message: format!("The query could not run again: {}. The {shown} rows shown can still be exported.", message.trim_end_matches('.')),
+                data,
+            },
+            other => other,
+        };
     }
     let message =
         format!("The statement tried to write, so dbee did not run it again. Nothing was written. The {shown} rows shown can still be exported.");
@@ -1573,6 +1581,9 @@ mod tests {
             assert_eq!(e.code(), "server", "{code}");
             assert_eq!(e.data().get("serverCode").and_then(Json::as_str), Some(code));
             assert!(e.to_string().contains(message), "{code}: {e}");
+            // In the user's terms around the server's words: what did not happen, what still can.
+            assert!(e.to_string().starts_with("The query could not run again: "), "{code}: {e}");
+            assert!(e.to_string().ends_with("The 7 rows shown can still be exported."), "{code}: {e}");
         }
         for e in [
             db_failed(&server("25006", "cannot execute INSERT in a read-only transaction")),
