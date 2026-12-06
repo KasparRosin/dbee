@@ -1483,7 +1483,8 @@ fn database_error_data_shapes() {
             other => panic!("{id}: {other:?}"),
         }
     };
-    assert_eq!(dialog(&mut s, "database.export")["needsTool17"], json!(false));
+    // Not known before a search chose a tool, unless the server is 17 or newer.
+    assert_eq!(dialog(&mut s, "database.export")["needsTool17"], Json::Null);
     query_with_result(&mut s);
     assert_eq!(dialog(&mut s, "query.export")["differs"], json!([]));
 }

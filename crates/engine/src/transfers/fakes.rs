@@ -652,6 +652,9 @@ fn formats(family: ToolFamily, server: &str, tool: &str, runs: bool) -> Vec<Form
             format: format.into(),
             fits: runs,
             needs: ToolNeed { tool: need.tool().into(), at_least: need.at_least() },
+            // The fitting Postgres tool is 18.1: what it writes needs 17 or newer to restore.
+            restore_needs: (runs && family == ToolFamily::Postgres)
+                .then(|| ToolNeed { tool: if format == "archive" { "pg_restore" } else { "psql" }.into(), at_least: "17".into() }),
         })
         .collect()
 }

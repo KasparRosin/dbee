@@ -300,8 +300,44 @@ fn needs_tool17_set_for_pgnew() {
     };
     let mut s = direct(pgnew(), |_| {});
     assert_eq!(dialog(&mut s)["needsTool17"], true);
+    // pg14 before a search: not known, as a tool of 17 or newer may be chosen.
     let mut s = direct(common::pg14(), |_| {});
+    assert_eq!(dialog(&mut s)["needsTool17"], Json::Null);
+}
+
+/// On pg14 with `pg_dump` 18 chosen (the user's pick), the tool state says per format what the
+/// file will need to be restored, and the dialog says a ≥ 17 tool will be needed; with the
+/// server's own 14, nothing is needed.
+#[test]
+fn restore_needs_follows_the_chosen_tool_on_pg14() {
+    require_testdb!();
+    let env = ToolEnv::of_this_machine(Vec::new(), Vec::new());
+    let set18 = require_tool!(found_major(&search(&env, ToolFamily::Postgres), ToolFamily::Postgres, 18), "pg_dump 18");
+    let set14 = require_tool!(found_major(&search(&env, ToolFamily::Postgres), ToolFamily::Postgres, 14), "pg_dump 14");
+    let dialog = |s: &mut TestSession| {
+        s.run_blocking("database.export", json!({ "dialog": true }), T).unwrap();
+        match s.take_ui_requests().pop() {
+            Some(dbee_engine::UiRequest::Dialog { name: "exportDatabase", data }) => data,
+            other => panic!("{other:?}"),
+        }
+    };
+    let mut s = direct(common::pg14(), |_| {});
+    let needs = |state: &Json| -> Vec<Json> { state["formats"].as_array().unwrap().iter().map(|f| f["restoreNeeds"].clone()).collect() };
+    let state = s.run_blocking("database.findTools", json!({}), T).unwrap();
+    assert_eq!(state["chosen"]["path"], json!(set14.path_of("pg_dump")), "{state}");
+    assert_eq!(needs(&state), [Json::Null, Json::Null], "{state}");
     assert_eq!(dialog(&mut s)["needsTool17"], false);
+
+    let picked = s.run_blocking("database.setTool", json!({ "family": "postgres", "path": set18.folder }), T).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(picked["chosen"]["path"], json!(set18.path_of("pg_dump")), "{picked}");
+    let state = s.run_blocking("database.findTools", json!({}), T).unwrap();
+    assert_eq!(state["chosen"]["path"], json!(set18.path_of("pg_dump")), "{state}");
+    assert_eq!(
+        needs(&state),
+        [json!({ "tool": "pg_restore", "atLeast": "17" }), json!({ "tool": "psql", "atLeast": "17" })],
+        "{state}"
+    );
+    assert_eq!(dialog(&mut s)["needsTool17"], true);
 }
 
 /// While `pg_dump` runs, the password is on neither its command line nor in its environment, and

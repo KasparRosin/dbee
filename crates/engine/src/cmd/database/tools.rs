@@ -160,11 +160,12 @@ fn formats(search: &Search, ask: &Ask) -> Vec<FormatFit> {
         .map(|(format, need)| {
             let ask = Ask { need, ..ask.clone() };
             let (chosen, refusal) = pick(search, &ask, &choose(&search.found, &need));
-            FormatFit {
-                format: format.into(),
-                fits: !search.sandboxed && chosen.is_some() && refusal.is_none(),
-                needs: ToolNeed { tool: need.tool().into(), at_least: need.at_least() },
-            }
+            let fits = !search.sandboxed && chosen.is_some() && refusal.is_none();
+            let major = chosen.and_then(|i| search.found.get(i)).and_then(|f| f.reported.as_ref()).map(|r| r.version.major);
+            // pg_dump 17 and newer write what older pg_restore and psql cannot read.
+            let restore_needs = (fits && ask.family == ToolFamily::Postgres && major.is_some_and(|m| m >= 17))
+                .then(|| ToolNeed { tool: if format == "archive" { "pg_restore" } else { "psql" }.into(), at_least: "17".into() });
+            FormatFit { format: format.into(), fits, needs: ToolNeed { tool: need.tool().into(), at_least: need.at_least() }, restore_needs }
         })
         .collect()
 }

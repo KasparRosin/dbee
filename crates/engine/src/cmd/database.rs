@@ -150,6 +150,10 @@ pub struct FormatFit {
     pub format: String,
     pub fits: bool,
     pub needs: ToolNeed,
+    /// What a file of this format written by the chosen tool needs to be restored: `pg_restore`
+    /// (an archive) or `psql` (plain SQL) of 17 or newer when `pg_dump` 17 or newer writes it;
+    /// `None` when any version reads it, or no tool is chosen.
+    pub restore_needs: Option<ToolNeed>,
 }
 
 /// A refusal known before a run: `ToolState.refusal`, and `toolRefused`'s `data`.
@@ -683,14 +687,15 @@ fn suggested_name(database: Option<&str>) -> String {
     format!("{}-{}.dump", not_a_device(file_name_part(stem)), stamp())
 }
 
-/// The dialog's `needsTool17`: the file will need a tool of 17 or newer to read it.
-/// From the tool `database.findTools` chose when it ran; else from the server, whose own major
-/// or a newer one an export runs.
-fn needs_tool17(s: &Session, id: ConnectionId, tool: Option<&ToolState>) -> bool {
+/// The dialog's `needsTool17`: the file will need a tool of 17 or newer to read it. Known only
+/// from the tool `database.findTools` chose (an older server may get a newer tool); before that,
+/// `true` only when the server is 17 or newer (its export never runs an older tool), else `None`:
+/// the tool state's `formats[].restoreNeeds` says it once the search ran.
+fn needs_tool17(s: &Session, id: ConnectionId, tool: Option<&ToolState>) -> Option<bool> {
     let from_tool = tool.and_then(|t| t.chosen.as_ref()).and_then(|c| dbee_dump::tools::Version::parse(&c.version)).map(|v| v.major >= 17);
     let from_server =
         || s.state.connection(Which::Id(id)).is_some_and(|c| c.config.kind == DbKind::Postgres && export::pg_version(c.info.version_num).major >= 17);
-    from_tool.unwrap_or_else(from_server)
+    from_tool.or_else(|| from_server().then_some(true))
 }
 
 fn import(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
