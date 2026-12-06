@@ -1,6 +1,6 @@
 # Importing and exporting
 
-> **Last reviewed:** 2026-12-06 · **Last updated:** 2026-12-06 · **Change:** major (new document)
+> **Last reviewed:** 2026-12-06 · **Last updated:** 2026-12-06 · **Change:** major (new document; second pass: encodings, MySQL and MariaDB dump import, replacing rows or a whole dump in PostgreSQL)
 
 dbee exports a table, the rows a table tab shows, several tables or a query result to CSV, JSON, JSON Lines or SQL. It exports a whole database as a dump file, and imports a dump into a new database. On PostgreSQL it can also replace rows or objects of the open database from a file. It imports a CSV, JSON or JSON Lines file into a table, or as a new table. Every step below is also a command: [`control-protocol.md`](control-protocol.md) has the shapes, [`agents.md`](agents.md) an example.
 
@@ -251,6 +251,7 @@ What dbee refuses, before anything changes:
 - a table the file names that is not in SCHEMA, is not a table, or has a name starting `pg_`; a schema of the server's own;
 - a sequence the file sets that SCHEMA does not have;
 - large objects in the file;
+- a file exported from an empty table, which names no table to replace;
 - more than 1,000 tables.
 
 A trigger or rule that keeps a row the delete meant to remove fails the import after the delete, which rolls back, so the table is never left with old and new rows together. When dbee refuses before changing anything, the dialog comes back with the reason above the buttons, and you can pick another SCHEMA.

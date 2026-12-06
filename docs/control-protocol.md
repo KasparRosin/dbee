@@ -1,6 +1,6 @@
 # dbee control protocol
 
-> **Last reviewed:** 2026-11-23 · **Last updated:** 2026-12-06 · **Change:** minor (import and export commands; `openedUrl`: the page goes to the desktop's opener, and a failure to open it is a notice; `query.sortResult`)
+> **Last reviewed:** 2026-11-23 · **Last updated:** 2026-12-06 · **Change:** minor (import and export commands, their encodings, replace and confirmation token, a transfer's progress; `openedUrl`: the page goes to the desktop's opener, and a failure to open it is a notice; `query.sortResult`)
 
 The desktop app takes a control port, so agents and tests can drive the real window:
 
