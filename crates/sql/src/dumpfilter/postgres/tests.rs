@@ -1077,6 +1077,75 @@ fn a_routine_s_array_arguments_read_as_the_catalog_writes_them() {
     }
 }
 
+/// The drop dbee writes for what a statement of a dump without `--clean` makes is exact: the
+/// object's kind, its quoted schema and name, a routine's argument types, a trigger, rule or
+/// policy on its table, a constraint the file adds and a default it sets, each `IF EXISTS`;
+/// nothing for what makes nothing to drop; the kind's words for an object whose drop is not
+/// written.
+#[test]
+fn the_drop_of_what_a_dump_without_clean_makes() {
+    let d = |sql: &str| drop_of(&st(sql));
+    let some = |sql: &str| Ok(Some(sql.to_owned()));
+    assert_eq!(d("CREATE TABLE sc.\"T\" (id integer);"), some("DROP TABLE IF EXISTS \"sc\".\"T\";"));
+    assert_eq!(d("CREATE UNLOGGED TABLE Sc.t (id integer);"), some("DROP TABLE IF EXISTS \"sc\".\"t\";"));
+    assert_eq!(d("CREATE MATERIALIZED VIEW sc.mv AS SELECT 1 WITH NO DATA;"), some("DROP MATERIALIZED VIEW IF EXISTS \"sc\".\"mv\";"));
+    assert_eq!(d("CREATE OR REPLACE VIEW sc.v AS SELECT 1;"), some("DROP VIEW IF EXISTS \"sc\".\"v\";"));
+    assert_eq!(d("CREATE UNIQUE INDEX i ON sc.t USING btree (id);"), some("DROP INDEX IF EXISTS \"sc\".\"i\";"));
+    assert_eq!(d("CREATE SEQUENCE sc.s START WITH 1;"), some("DROP SEQUENCE IF EXISTS \"sc\".\"s\";"));
+    assert_eq!(d("CREATE TYPE sc.mood AS ENUM ('a');"), some("DROP TYPE IF EXISTS \"sc\".\"mood\";"));
+    assert_eq!(d("CREATE DOMAIN sc.pos AS integer;"), some("DROP DOMAIN IF EXISTS \"sc\".\"pos\";"));
+    assert_eq!(d("CREATE STATISTICS sc.st ON id, name FROM sc.t;"), some("DROP STATISTICS IF EXISTS \"sc\".\"st\";"));
+    assert_eq!(d("CREATE SCHEMA sc;"), some("DROP SCHEMA IF EXISTS \"sc\";"));
+    assert_eq!(d("CREATE EXTENSION IF NOT EXISTS hstore WITH SCHEMA sc;"), some("DROP EXTENSION IF EXISTS \"hstore\";"));
+    assert_eq!(
+        d("CREATE FUNCTION sc.f(x integer[], VARIADIC y text[] DEFAULT '{}') RETURNS integer LANGUAGE sql AS 'SELECT 1';"),
+        some("DROP FUNCTION IF EXISTS \"sc\".\"f\"(integer[], text[]);")
+    );
+    assert_eq!(d("CREATE PROCEDURE sc.p(IN a integer) LANGUAGE sql AS 'SELECT 1';"), some("DROP PROCEDURE IF EXISTS \"sc\".\"p\"(integer);"));
+    assert_eq!(d("CREATE AGGREGATE sc.ag(integer) (SFUNC = int4pl, STYPE = integer);"), some("DROP AGGREGATE IF EXISTS \"sc\".\"ag\"(integer);"));
+    assert_eq!(
+        d("CREATE TRIGGER tg BEFORE INSERT ON sc.t FOR EACH ROW EXECUTE FUNCTION sc.f();"),
+        some("DROP TRIGGER IF EXISTS \"tg\" ON \"sc\".\"t\";")
+    );
+    assert_eq!(d("CREATE POLICY own ON sc.t USING (true);"), some("DROP POLICY IF EXISTS \"own\" ON \"sc\".\"t\";"));
+    assert_eq!(d("CREATE RULE r AS ON UPDATE TO sc.t DO ALSO NOTIFY x;"), some("DROP RULE IF EXISTS \"r\" ON \"sc\".\"t\";"));
+    assert_eq!(
+        d("ALTER TABLE ONLY sc.t ADD CONSTRAINT t_pkey PRIMARY KEY (id);"),
+        some("ALTER TABLE IF EXISTS ONLY \"sc\".\"t\" DROP CONSTRAINT IF EXISTS \"t_pkey\";")
+    );
+    assert_eq!(
+        d("ALTER TABLE sc.t ADD CONSTRAINT c CHECK (id > 0) NOT VALID;"),
+        some("ALTER TABLE IF EXISTS \"sc\".\"t\" DROP CONSTRAINT IF EXISTS \"c\";")
+    );
+    assert_eq!(
+        d("ALTER TABLE ONLY sc.t ALTER COLUMN id SET DEFAULT nextval('sc.s'::regclass);"),
+        some("ALTER TABLE IF EXISTS ONLY \"sc\".\"t\" ALTER COLUMN \"id\" DROP DEFAULT;")
+    );
+    for none in [
+        "ALTER SEQUENCE sc.s OWNED BY sc.t.id;",
+        "ALTER TABLE sc.t ALTER COLUMN id ADD GENERATED ALWAYS AS IDENTITY (SEQUENCE NAME sc.t_id_seq START WITH 1);",
+        "ALTER TABLE ONLY sc.p ATTACH PARTITION sc.p1 FOR VALUES IN (1);",
+        "ALTER INDEX sc.p_pkey ATTACH PARTITION sc.p1_pkey;",
+        "ALTER TABLE sc.t OWNER TO x;",
+        "COMMENT ON TABLE sc.t IS 'x';",
+        "COPY sc.t (id) FROM stdin;",
+        "SELECT pg_catalog.setval('sc.s', 1, true);",
+        "GRANT SELECT ON TABLE sc.t TO PUBLIC;",
+    ] {
+        assert_eq!(d(none), Ok(None), "{none}");
+    }
+    for (sql, kind) in [
+        ("CREATE OPERATOR sc.=== (LEFTARG = integer, RIGHTARG = integer, FUNCTION = int4eq);", "operator"),
+        ("CREATE CAST (text AS sc.d) WITH FUNCTION sc.cf(text);", "cast"),
+        ("CREATE EVENT TRIGGER e ON ddl_command_start EXECUTE FUNCTION sc.f();", "event trigger"),
+        ("CREATE OPERATOR FAMILY sc.fam USING btree;", "operator family"),
+        ("CREATE FOREIGN TABLE sc.ft (x integer) SERVER s;", "foreign table"),
+        ("CREATE AGGREGATE sc.pct(double precision ORDER BY double precision) (SFUNC = f, STYPE = internal);", "aggregate"),
+    ] {
+        assert_eq!(d(sql), Err(kind.to_owned()), "{sql}");
+    }
+}
+
 /// The part of a table a `--clean` dump drops on its own is read as pg_dump writes it, with and
 /// without `--if-exists`, quoted names folded as the server folds them; any other form is not
 /// one.

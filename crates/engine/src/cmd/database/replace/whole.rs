@@ -1,4 +1,4 @@
-//! `database.import` with `into: "replace"` on PostgreSQL for a whole dump made with `--clean`:
+//! `database.import` with `into: "replace"` on PostgreSQL for a whole dump:
 //! the objects the file makes replace the open database's objects of the same names, all or
 //! nothing, in one transaction on dbee's own connection; everything the file does not make stays.
 //!
@@ -24,6 +24,15 @@
 //! parts (a constraint not the table's own and inherited, an attached index, of a table the file
 //! makes under a parent the file makes), and the file's DROP of each is left out and named in
 //! `replaced.leftOut`.
+//!
+//! A file made without `--clean` (it drops nothing) replaces the same way: dbee writes the drop
+//! of each object the file's own statements make, as `pg_dump --clean --if-exists` writes it
+//! (each `IF EXISTS`; a routine with its argument types; a trigger, rule or policy on its table;
+//! a constraint the file adds and a column default it sets), and runs them in reverse file order
+//! inside the transaction before the file's statements, each through the same filter as the
+//! file's own. Nothing else is dropped: no `CASCADE`, no pattern. A file that makes an object
+//! whose exact drop dbee does not write (an operator, a cast, a language …) is refused naming
+//! its kind. A file that holds any `DROP` of its own is run as its maker wrote it: dbee adds none.
 //!
 //! An archive is written as SQL by `pg_restore --clean --if-exists -f -`, twice: the first output
 //! (`--schema-only`) is read for the objects the archive makes, before anything changes; the second
@@ -101,9 +110,12 @@ pub(super) async fn run(plan: &Replace, facts: &Inspected, side: SideConnect, st
         }
         Source::Archive(run, found, picked) => archive_objects(plan, run, found, picked.as_ref(), stop).await?,
     };
-    if !file.has_drops {
-        let why =
-            "This file drops nothing before it makes its objects (it was made without --clean), so dbee does not replace from it yet".to_owned();
+    if !file.has_drops
+        && let Some(kind) = &file.undroppable
+    {
+        let why = format!(
+            "This file was made without --clean, so dbee writes the drop of each object it makes; it cannot write the exact drop of the file's {kind}"
+        );
         return Err(refused(Vec::new(), "useCleanFile", why));
     }
     if file.made.len() > WHOLE_OBJECTS_MAX {
@@ -130,6 +142,17 @@ pub(super) async fn run(plan: &Replace, facts: &Inspected, side: SideConnect, st
     let target = PgTarget { keep_owners: false, file_has_drops: true, schemas: &schemas, settings: Some(&settings), rows: None };
     let parts: Vec<Part> = inherited.iter().map(|(part, _)| part.clone()).collect();
     let mut filter = ReplaceFilter { target, made: &file.made, inherited: &parts, left_out: Vec::new() };
+    let drops = if file.has_drops {
+        Vec::new()
+    } else {
+        match own_drops(&file.drops, &mut filter) {
+            Ok(d) => d,
+            Err(e) => {
+                conn.close().await;
+                return Err(e);
+            }
+        }
+    };
     let gate = ApplyGate::default();
     let (maker, restoring) = match &source {
         Source::File(maker) => (*maker, None),
@@ -150,7 +173,7 @@ pub(super) async fn run(plan: &Replace, facts: &Inspected, side: SideConnect, st
         let mut running = std::pin::pin!(async move {
             match piped {
                 Some(out) => exec::run_piped_begun(x, Box::new(out)).await,
-                None => exec::run_begun(x, &[], &[]).await,
+                None => exec::run_begun(x, &drops, &[]).await,
             }
         });
         tokio::select! {
@@ -233,6 +256,30 @@ pub(super) async fn run(plan: &Replace, facts: &Inspected, side: SideConnect, st
             "goneCount": gone.1,
         },
     }))
+}
+
+/// The drops dbee writes for a file made without `--clean` (`drops`, in file order), in reverse
+/// order, each through `filter` as the file's own statements go: a drop it rewrites runs as
+/// rewritten, one it leaves out (a schema's; a partition's part its table's DROP takes along) is
+/// left out, and one it refuses refuses the replace before anything changes.
+fn own_drops(drops: &[String], filter: &mut ReplaceFilter<'_>) -> Result<Vec<String>, Failed> {
+    use dbee_dump::exec::Filter;
+    use dbee_sql::dumpfilter::Verdict;
+    let mut out = Vec::with_capacity(drops.len());
+    for sql in drops.iter().rev() {
+        let st = dbee_dump::plan::statements_of(sql).map_err(crate::cmd::bad)?.into_iter().next();
+        let Some(st) = st else { continue };
+        match filter.statement(&st) {
+            Verdict::Pass => out.push(sql.clone()),
+            Verdict::Rewrite { text, .. } => out.push(String::from_utf8_lossy(&text).into_owned()),
+            Verdict::Drop { .. } => {}
+            Verdict::Refuse { why } => {
+                let why = format!("This file was made without --clean, and the drop dbee writes for one of its objects ({sql}) is refused: {why}");
+                return Err(refused(Vec::new(), "useCleanFile", why));
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// The objects the archive at `plan.path` makes, from a first run of `pg_restore` whose output is

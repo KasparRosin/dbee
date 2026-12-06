@@ -5,7 +5,7 @@ use std::io::{BufReader, ErrorKind, Read};
 use std::path::Path;
 
 use dbee_sql::Dialect;
-use dbee_sql::dumpfilter::postgres::{Facts, Made, TablePart, large_object, makes, on_table, rows_sequence, rows_table};
+use dbee_sql::dumpfilter::postgres::{Facts, Made, TablePart, drop_of, large_object, makes, on_table, rows_sequence, rows_table};
 use dbee_sql::splitter::{Piece, Splitter, Statement};
 
 /// The most tables one file of rows may fill.
@@ -63,6 +63,13 @@ pub struct WholeFile {
     /// policies, comments, the row-security flags, replica identities; each once, at most
     /// [`WHOLE_OBJECTS_MAX`].
     pub parts: Vec<TablePart>,
+    /// The statements that drop what it makes ([`drop_of`]), each once, in the file order of
+    /// the statement that first makes it; at most [`WHOLE_OBJECTS_MAX`] + 1. A file made without
+    /// `--clean` replaces with these, run in reverse order, before its own statements.
+    pub drops: Vec<String>,
+    /// The first object it makes whose exact drop is not written ([`drop_of`]'s `Err`): its
+    /// kind's words, such as `operator`.
+    pub undroppable: Option<String>,
 }
 
 /// What the whole PostgreSQL dump at `path` makes. `compressed`: the file is gzip.
@@ -79,6 +86,7 @@ pub fn whole_objects_in(r: impl Read) -> Result<WholeFile, String> {
     let mut seen = std::collections::HashSet::new();
     let mut kinds = std::collections::HashSet::new();
     let mut parts = std::collections::HashSet::new();
+    let mut drops = std::collections::HashSet::new();
     statements_in(r, &mut |st| {
         facts.see(st);
         if let Some(p) = on_table(st)
@@ -86,6 +94,13 @@ pub fn whole_objects_in(r: impl Read) -> Result<WholeFile, String> {
             && parts.insert(p.clone())
         {
             out.parts.push(p);
+        }
+        match drop_of(st) {
+            Ok(Some(d)) if out.drops.len() <= WHOLE_OBJECTS_MAX && drops.insert(d.clone()) => out.drops.push(d),
+            Ok(_) => {}
+            Err(kind) => {
+                out.undroppable.get_or_insert(kind);
+            }
         }
         let Some(m) = makes(st) else { return };
         if out.made.len() > WHOLE_OBJECTS_MAX || !kinds.insert(m.clone()) {
@@ -98,6 +113,13 @@ pub fn whole_objects_in(r: impl Read) -> Result<WholeFile, String> {
         out.made.push(m);
     })?;
     out.has_drops = facts.has_drops;
+    Ok(out)
+}
+
+/// The statements of the PostgreSQL text `sql`, in order.
+pub fn statements_of(sql: &str) -> Result<Vec<Statement>, String> {
+    let mut out = Vec::new();
+    statements_in(sql.as_bytes(), &mut |st| out.push(st.clone()))?;
     Ok(out)
 }
 
@@ -176,6 +198,28 @@ mod tests {
     fn counting_stops_one_past_the_limit() {
         let text: String = (0..ROWS_TABLES_MAX + 5).map(|i| format!("INSERT INTO t{i} VALUES (1);\n")).collect();
         assert_eq!(tables_of(&text).len(), ROWS_TABLES_MAX + 1);
+    }
+
+    /// The drops of what a whole dump makes are each once, in the order of the statement that
+    /// first makes each (a view made twice, as pg_dump writes a view in a loop of views); the
+    /// first object whose drop is not written is named.
+    #[test]
+    fn the_drops_of_a_whole_dump_once_each_in_file_order() {
+        let text = "CREATE SCHEMA sc;\nCREATE TABLE sc.t (id integer);\nCREATE VIEW sc.v AS SELECT 1 AS a;\n\
+                    CREATE OR REPLACE VIEW sc.v AS SELECT id AS a FROM sc.t;\nALTER TABLE ONLY sc.t ADD CONSTRAINT t_pkey PRIMARY KEY (id);\n\
+                    CREATE OPERATOR sc.=== (LEFTARG = integer, RIGHTARG = integer, FUNCTION = int4eq);\nCREATE CAST (text AS integer) WITH INOUT;\n";
+        let read = whole_objects_in(text.as_bytes()).unwrap();
+        assert_eq!(
+            read.drops,
+            [
+                "DROP SCHEMA IF EXISTS \"sc\";",
+                "DROP TABLE IF EXISTS \"sc\".\"t\";",
+                "DROP VIEW IF EXISTS \"sc\".\"v\";",
+                "ALTER TABLE IF EXISTS ONLY \"sc\".\"t\" DROP CONSTRAINT IF EXISTS \"t_pkey\";",
+            ]
+        );
+        assert_eq!(read.undroppable.as_deref(), Some("operator"));
+        assert!(!read.has_drops);
     }
 
     /// A large object's bytes, as pg_dump writes them, are seen; a string naming one is not.

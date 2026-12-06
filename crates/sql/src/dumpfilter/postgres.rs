@@ -419,6 +419,119 @@ pub fn makes(st: &Statement) -> Option<Made> {
     Some(Made { class, schema, name: object, args })
 }
 
+/// The kinds of object whose exact drop [`drop_of`] writes.
+const DROPPABLE: &[&[&str]] = &[
+    &["TABLE"],
+    &["FOREIGN", "TABLE"],
+    &["VIEW"],
+    &["MATERIALIZED", "VIEW"],
+    &["SEQUENCE"],
+    &["INDEX"],
+    &["TYPE"],
+    &["DOMAIN"],
+    &["COLLATION"],
+    &["CONVERSION"],
+    &["STATISTICS"],
+    &["TEXT", "SEARCH", "CONFIGURATION"],
+    &["TEXT", "SEARCH", "DICTIONARY"],
+    &["TEXT", "SEARCH", "PARSER"],
+    &["TEXT", "SEARCH", "TEMPLATE"],
+    &["FUNCTION"],
+    &["PROCEDURE"],
+    &["AGGREGATE"],
+    &["SCHEMA"],
+    &["EXTENSION"],
+];
+
+/// `name` quoted as an identifier.
+fn quoted(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+/// The statement that drops what statement `st` of a whole dump made without `--clean` makes, as
+/// `pg_dump --clean --if-exists` writes it: `DROP <kind> IF EXISTS` of a `CREATE`'s object (a
+/// routine with its argument types, a trigger, rule or policy on its table), `ALTER TABLE IF
+/// EXISTS … DROP CONSTRAINT IF EXISTS` of a constraint `ALTER TABLE … ADD CONSTRAINT` adds, and
+/// `… ALTER COLUMN … DROP DEFAULT` of a default `ALTER TABLE … ALTER COLUMN … SET DEFAULT` sets.
+/// `Ok(None)` for a statement that makes nothing of its own to drop (rows, comments, grants, an
+/// owner, a sequence's owning column, an identity, an attached partition …). `Err` with the
+/// kind's words, in lower case, for a `CREATE` of an object whose exact drop this does not write
+/// (an operator, a cast, a language, an event trigger …) and for one it cannot read.
+pub fn drop_of(st: &Statement) -> Result<Option<String>, String> {
+    let text = std::str::from_utf8(&st.text).map_err(|_| "statement that is not UTF-8".to_owned())?;
+    let s = Toks::new(text);
+    if s.words_are(0, &["ALTER", "TABLE"]) {
+        return Ok(alter_table_undone(&s));
+    }
+    if !s.is(0, "CREATE") {
+        return Ok(None);
+    }
+    let mut i = 1;
+    loop {
+        match s.word(i).as_deref() {
+            Some("OR") if s.is(i + 1, "REPLACE") => i += 2,
+            Some("UNIQUE" | "UNLOGGED" | "DEFAULT" | "TRUSTED" | "PROCEDURAL" | "CONSTRAINT") => i += 1,
+            _ => break,
+        }
+    }
+    let words = |from: usize, to: usize| (from..to).filter_map(|k| s.word(k)).collect::<Vec<_>>().join(" ");
+    if let Some(on) = match s.word(i).as_deref() {
+        Some("TRIGGER") => Some("TRIGGER"),
+        Some("RULE") => Some("RULE"),
+        Some("POLICY") => Some("POLICY"),
+        _ => None,
+    } {
+        let p = on_table(st).ok_or_else(|| on.to_ascii_lowercase())?;
+        return Ok(Some(format!("DROP {on} IF EXISTS {} ON {}.{};", quoted(&p.name), quoted(&p.schema), quoted(&p.table))));
+    }
+    let Some(kind) = DROPPABLE.iter().find(|k| s.words_are(i, k)) else {
+        let others: [&[&str]; 3] = [&["EVENT", "TRIGGER"], &["FOREIGN", "DATA", "WRAPPER"], &["USER", "MAPPING"]];
+        let after = object_kind(&s, i).or_else(|| others.iter().find(|k| s.words_are(i, k)).map(|k| i + k.len())).unwrap_or(i + 1);
+        return Err(words(i, after).to_ascii_lowercase());
+    };
+    let kind_words = kind.join(" ");
+    let cannot = || kind_words.to_ascii_lowercase();
+    let m = makes(st).ok_or_else(cannot)?;
+    let name = if m.in_schema() { format!("{}.{}", quoted(&m.schema), quoted(&m.name)) } else { quoted(&m.name) };
+    if m.class == "routine" {
+        let args = m.args.as_deref().ok_or_else(cannot)?;
+        // An ordered-set aggregate's arguments (`ORDER BY`) are not written back here.
+        if args.contains(" order by ") || args.starts_with("order by ") {
+            return Err(cannot());
+        }
+        return Ok(Some(format!("DROP {kind_words} IF EXISTS {name}({args});")));
+    }
+    Ok(Some(format!("DROP {kind_words} IF EXISTS {name};")))
+}
+
+/// What undoes an `ALTER TABLE` of a whole dump made without `--clean`: the `DROP CONSTRAINT` of
+/// a constraint it adds, the `DROP DEFAULT` of a column default it sets, keeping its `ONLY`.
+fn alter_table_undone(s: &Toks<'_>) -> Option<String> {
+    let mut i = 2;
+    if s.words_are(i, &["IF", "EXISTS"]) {
+        i += 2;
+    }
+    let only = s.is(i, "ONLY");
+    if only {
+        i += 1;
+    }
+    if name_parts(s, i) != 2 {
+        return None;
+    }
+    let table = format!("{}.{}", quoted(&s.name(i)?), quoted(&s.name(i + 2)?));
+    let only = if only { "ONLY " } else { "" };
+    let at = i + 3;
+    if s.words_are(at, &["ADD", "CONSTRAINT"]) {
+        let name = s.name(at + 2)?;
+        return Some(format!("ALTER TABLE IF EXISTS {only}{table} DROP CONSTRAINT IF EXISTS {};", quoted(&name)));
+    }
+    if s.words_are(at, &["ALTER", "COLUMN"]) && s.words_are(at + 3, &["SET", "DEFAULT"]) {
+        let column = s.name(at + 2)?;
+        return Some(format!("ALTER TABLE IF EXISTS {only}{table} ALTER COLUMN {} DROP DEFAULT;", quoted(&column)));
+    }
+    None
+}
+
 /// A part of a table that a statement of a whole dump makes and the table's `CREATE` does not.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct TablePart {
