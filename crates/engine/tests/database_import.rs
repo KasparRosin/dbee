@@ -2925,7 +2925,8 @@ fn whatever_befalls_either_pg_restore_run_the_database_stays_as_it_was() {
         }
         let tools = counting_restore(server, &archive, "cat \"$d/first.sql\"\n");
         let mut s = stub_session(server, &src, tools.clone(), &home);
-        import(&mut s, json!({ "path": archive, "into": "replace", "confirmed": token })).unwrap_or_else(|e| panic!("{}: {e} [{}] {}", server.name, e.code(), e.data()));
+        import(&mut s, json!({ "path": archive, "into": "replace", "confirmed": token }))
+            .unwrap_or_else(|e| panic!("{}: {e} [{}] {}", server.name, e.code(), e.data()));
         assert_eq!(std::fs::read_to_string(tools.join("count")).unwrap().trim(), "2", "{}", server.name);
         assert_eq!(whole_of(server, &src), dumped, "{}", server.name);
     }
