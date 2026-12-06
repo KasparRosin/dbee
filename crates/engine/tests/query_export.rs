@@ -792,3 +792,51 @@ fn a_temporary_table_hiding_a_permanent_one_is_not_read_again() {
     });
 }
 
+/// A SQL file loads back to the same values on a session that prints them otherwise. MySQL and
+/// MariaDB: `TIMESTAMP` values read in the tab's zone `+02:00`, loaded by the family's client in
+/// `+00:00`, are the same instants. Postgres: dates read in the tab's `DateStyle = 'SQL, DMY'`,
+/// loaded by psql in `ISO, MDY`, are the same days.
+#[test]
+fn a_sql_file_loads_back_the_same_values_in_another_zone_and_date_style() {
+    dbee_testkit::require_testdb!();
+    common::for_each_engine(|t, s| {
+        let name = t.name();
+        let (src, back) = (unique("qexport_tz"), unique("qexport_tz_back"));
+        let (setting, column, fill, load) = match kind(t) {
+            dbee_config::DbKind::Sqlite => return,
+            dbee_config::DbKind::Postgres => (
+                "SET DateStyle = 'SQL, DMY'",
+                "DATE",
+                format!("INSERT INTO scratch.{src} SELECT n, DATE '2000-01-13' + n FROM generate_series(1, 10001) AS n"),
+                "SET DateStyle = 'ISO, MDY'; SET search_path = scratch;",
+            ),
+            _ => (
+                "SET time_zone = '+02:00'",
+                "TIMESTAMP NULL",
+                format!("INSERT INTO scratch.{src} SELECT id, FROM_UNIXTIME(1700000000 + id * 3600) FROM shop.big_rows WHERE id <= 10001"),
+                "SET time_zone = '+00:00'; USE scratch;",
+            ),
+        };
+        let _src = scratch_table(t, &src, &format!("CREATE TABLE {{t}} (id INT PRIMARY KEY, v {column})"));
+        let _back = scratch_table(t, &back, &format!("CREATE TABLE {{t}} (id INT PRIMARY KEY, v {column})"));
+        q(t, &fill);
+        query(s, setting);
+        let r = again(s, &format!("SELECT id, v FROM scratch.{src} ORDER BY id"));
+        assert_eq!(r["results"][0]["complete"], false, "{name}");
+        let folder = Folder::new();
+        let path = folder.0.join("v.sql");
+        let done = run(s, "query.export", json!({ "path": path, "format": "sql", "sqlTable": back }));
+        assert_eq!(done["rows"], 10_001, "{name}: {done}");
+        let text = std::fs::read_to_string(&path).unwrap();
+        // The file up to its first INSERT's end: what a client takes on its command line.
+        let first_insert = text.find("INSERT").and_then(|at| text[at..].find(";\n").map(|end| at + end + 2)).unwrap();
+        let head = &text[..first_insert];
+        if let Err(e) = t.sql(&format!("{load}\n{head}")) {
+            panic!("{name}: the file does not load: {e}; it starts {:?}", text.lines().take(3).collect::<Vec<_>>());
+        }
+        let loaded = q(t, &format!("SELECT count(*) FROM scratch.{back}"));
+        assert_ne!(loaded, "0", "{name}");
+        let same = q(t, &format!("SELECT count(*) FROM scratch.{src} a JOIN scratch.{back} b ON b.id = a.id AND b.v = a.v"));
+        assert_eq!(same, loaded, "{name}: it starts {:?}", text.lines().take(3).collect::<Vec<_>>());
+    });
+}

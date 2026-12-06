@@ -255,7 +255,7 @@ fn written_format(
             if sql_table.trim().is_empty() || sql_table.contains('\0') {
                 return Err(bad("`sqlTable` names the table the INSERTs write into"));
             }
-            Format::Sql { dialect, table: sql_table.to_owned(), columns, literals: false }
+            Format::Sql { dialect, table: sql_table.to_owned(), columns, literals: false, plainly: false }
         }
         _ => Format::Csv(csv),
     })
@@ -341,15 +341,39 @@ async fn stream_into(
     // SQLite's values each keep a type of their own, whatever their column declares: in SQL each
     // is written as the literal of its own type, which the driver gives.
     let format = match format {
-        Format::Sql { dialect: dialect @ dbee_sql::Dialect::Sqlite, table, columns, .. } => Format::Sql { dialect, table, columns, literals: true },
+        Format::Sql { dialect, table, columns, .. } => {
+            Format::Sql { dialect, table, columns, literals: dialect == dbee_sql::Dialect::Sqlite, plainly: true }
+        }
         other => other,
     };
     let literals = matches!(format, Format::Sql { literals: true, .. });
+    if let Format::Sql { dialect, .. } = &format {
+        print_plainly(conn, *dialect, stop).await?;
+    }
     write_from(part, format, stop, progress, |out| {
         let rows = if literals { conn.stream_literals(sql, out) } else { conn.stream(sql, out) };
         stoppable(conn.canceller(), rows, stop)
     })
     .await
+}
+
+/// Sets how `conn`'s session prints values for a SQL file, after any settings a re-run copied:
+/// Postgres in ISO style (`DateStyle`, which every loader's `DateStyle` reads back, and
+/// `IntervalStyle`) with every float digit kept (`extra_float_digits`); MySQL and MariaDB in UTC,
+/// which the file's first line gives its loader ([`dbee_sql::export::MYSQL_FILE_HEAD`]), so a
+/// `TIMESTAMP` loads back as the same instant on a server in any zone.
+async fn print_plainly(conn: &Arc<dyn dbee_driver::Connection>, dialect: dbee_sql::Dialect, stop: &Arc<Stop>) -> Result<(), EngineError> {
+    let steps: &[(&str, &str)] = match dialect {
+        dbee_sql::Dialect::Postgres => &[("DateStyle", "ISO"), ("IntervalStyle", "postgres"), ("extra_float_digits", "1")],
+        _ => &[],
+    };
+    for (name, value) in steps {
+        stoppable(conn.canceller(), conn.set_setting(name, value), stop).await.map_err(|e| db_failed(&e))?;
+    }
+    if dialect == dbee_sql::Dialect::MySql {
+        stoppable(conn.canceller(), conn.run_untyped("SET SESSION time_zone = '+00:00'", SETTINGS_LIMITS), stop).await.map_err(|e| db_failed(&e))?;
+    }
+    Ok(())
 }
 
 /// What `feed` sends into its [`RowsOut`] written to `part` in `format` on a blocking thread: the
