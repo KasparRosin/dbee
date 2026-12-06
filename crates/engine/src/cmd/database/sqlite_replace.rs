@@ -842,7 +842,9 @@ impl Filter for ReplaceFilter<'_> {
                     ),
                 }
             }
-            Touch::Sets { .. } if !self.whole => Verdict::Drop { why: "a setting of the whole database, which a file of only some of its tables does not set" },
+            Touch::Sets { .. } if !self.whole => {
+                Verdict::Drop { why: "a setting of the whole database, which a file of only some of its tables does not set" }
+            }
             Touch::Creates { kind: "trigger", name, on: Some(on) } if self.tables.contains(&on) || self.views.contains(&on) => {
                 self.triggers.push((on, name, st.line));
                 verdict
