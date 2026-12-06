@@ -726,10 +726,9 @@ fn a_name_the_file_makes_never_drops_an_outside_object() {
 
 /// `PRAGMA user_version` and `application_id` belong to the whole database. A file that makes only
 /// some of the database's tables does not set them: the database's values stay, and the answer
-/// says the file's were not applied. (A file that makes every table applies them, and both
-/// `replaces` and the result say so: not tested here yet.)
+/// says the file's were not applied. A file that makes every table applies them; `replaces` and
+/// the result say so.
 #[test]
-#[ignore = "the replace applies the file's user_version and application_id without a word, whatever the file makes"]
 fn a_file_of_some_tables_keeps_the_database_s_user_version() {
     let sqlite3 = dbee_testkit::require_tool!(dbee_testkit::on_path("sqlite3"), "sqlite3");
     let (mut s, db, _) = with_target(&sqlite3, &format!("{TARGET}PRAGMA application_id = 11;"));
@@ -749,7 +748,19 @@ fn a_file_of_some_tables_keeps_the_database_s_user_version() {
     }
     let done = replace(&mut s, &ours).unwrap_or_else(|e| panic!("{e} [{}] {}", e.code(), e.data()));
     assert_eq!(shell(&sqlite3, &db, "PRAGMA user_version; PRAGMA application_id;"), "3\n11\n", "the table kept is not the file's: {done}");
-    assert!(done["warnings"].to_string().contains("user_version"), "{done}");
+    assert!(done["warnings"].to_string().contains("PRAGMA user_version = 7 was not applied"), "{done}");
+    assert_eq!(done["settings"][0], json!({ "name": "user_version", "was": "3", "file": "7", "applied": false }), "{done}");
+
+    // A file that makes every table of the database sets them, and says so before and after.
+    let only = "CREATE TABLE parent(id INTEGER PRIMARY KEY, name TEXT NOT NULL); CREATE TABLE child(id INTEGER PRIMARY KEY, note TEXT);\
+        PRAGMA user_version = 3;";
+    let (mut s, db, _) = with_target(&sqlite3, only);
+    let said = inspect(&mut s, &ours)["replaces"].clone();
+    assert_eq!(said["settings"][0], json!({ "name": "user_version", "was": "3", "file": "7", "applied": true }), "{said}");
+    let done = replace_confirmed(&mut s, &ours, &said["token"]).unwrap_or_else(|e| panic!("{e} [{}] {}", e.code(), e.data()));
+    assert_eq!(shell(&sqlite3, &db, "PRAGMA user_version"), "7\n", "{done}");
+    assert_eq!(done["settings"][0]["applied"], true, "{done}");
+    assert!(!done["warnings"].to_string().contains("settingDropped"), "{done}");
 }
 
 /// The shell dump of the source with `extra` placed before the first statement that starts
@@ -886,7 +897,30 @@ fn more_dangling_rows_than_compared_refuse_the_replace() {
         let before = content(&sqlite3, &db);
         let e = refused(replace(&mut s, &dump), table);
         assert_eq!(e.code(), "replaceRefused", "{table}: {e} {}", e.data());
-        assert!(e.to_string().contains("10001") && e.to_string().contains("10000"), "{table}: {e}");
+        assert!(e.to_string().contains("10001 rows of this database") && e.to_string().contains("10000"), "{table}: {e}");
         assert_eq!(content(&sqlite3, &db), before, "{table}");
     }
+}
+
+/// As many rows referencing nothing as dbee compares, and the file adds one: the replace is
+/// refused saying how many there are after the file's statements and how many before, nothing
+/// changed. A database already past that number: `inspectFile`'s `replaces.blocked` says so
+/// before anything runs.
+#[test]
+fn past_the_compared_rows_the_refusal_counts_before_and_after_and_inspect_says_it_first() {
+    let sqlite3 = dbee_testkit::require_tool!(dbee_testkit::on_path("sqlite3"), "sqlite3");
+    let many = "CREATE TABLE many(id INTEGER PRIMARY KEY, p INTEGER REFERENCES parent(id));\
+        WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 10000) INSERT INTO many SELECT i, 99 FROM n;";
+    let (mut s, db, dump) = with_target(&sqlite3, &format!("{TARGET}{many}"));
+    assert_eq!(inspect(&mut s, &dump)["replaces"]["blocked"], Json::Null);
+    let file = with_extra(&dump, "CREATE TRIGGER", "INSERT INTO child VALUES (100, 77, 'references nothing', NULL);", "orphan.sql");
+    let before = content(&sqlite3, &db);
+    let e = refused(replace(&mut s, &file), "orphan");
+    assert_eq!(e.code(), "replaceRefused", "{e} {}", e.data());
+    assert!(e.to_string().contains("10001 rows reference nothing") && e.to_string().contains("(10000 before)"), "{e}");
+    assert_eq!(content(&sqlite3, &db), before);
+    shell(&sqlite3, &db, "INSERT INTO many VALUES (10001, 99);");
+    let r = inspect(&mut s, &dump)["replaces"].clone();
+    assert_eq!(r["blocked"]["code"], "fixForeignKeys", "{r}");
+    assert!(r["blocked"]["message"].as_str().unwrap().starts_with("10001 rows of this database reference nothing"), "{r}");
 }

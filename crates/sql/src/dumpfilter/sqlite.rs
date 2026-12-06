@@ -70,6 +70,9 @@ pub enum Touch {
     Fills(String),
     /// `DELETE FROM sqlite_sequence`: every table's counter.
     ClearsCounters,
+    /// `PRAGMA user_version = n` or `PRAGMA application_id = n`: a setting of the whole
+    /// database, `name` lower case, `value` the integer as written.
+    Sets { name: String, value: String },
     /// Nothing of the database's objects: a `PRAGMA`, `ANALYZE`, the framing.
     Nothing,
 }
@@ -114,6 +117,12 @@ pub fn touch(st: &Statement) -> Touch {
         }
         Some("INSERT") if s.is(1, "INTO") => folded(2).map_or(Touch::Nothing, Touch::Fills),
         Some("DELETE") if s.is(1, "FROM") && s.name_is(2, "sqlite_sequence") => Touch::ClearsCounters,
+        Some("PRAGMA") if matches!(pragma(&s), Verdict::Pass) => {
+            let name = s.name(1).map(|n| n.to_ascii_lowercase()).unwrap_or_default();
+            let negative = s.text(3) == Some("-") || s.text(2) == Some("=-");
+            let digits = s.t.len().checked_sub(1).and_then(|last| s.text(last)).unwrap_or("0");
+            Touch::Sets { name, value: format!("{}{digits}", if negative { "-" } else { "" }) }
+        }
         _ => Touch::Nothing,
     }
 }
