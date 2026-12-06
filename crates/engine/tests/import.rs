@@ -970,6 +970,42 @@ fn booleans_fill_a_new_true_false_column() {
     }
 }
 
+/// A table of the new table's name made by another connection after this session read its
+/// catalog: the import's `CREATE TABLE` fails, the import fails with the server's words, and the
+/// other connection's table keeps its row: a table the import did not make is never dropped.
+#[test]
+fn a_table_made_meanwhile_by_another_connection_is_left_as_it_was() {
+    let _db = dbee_testkit::require_testdb!();
+    let (_dir, path) = file("meanwhile.csv", b"code,n\nA,1\nB,2\n");
+    for t in common::engine_targets() {
+        let schema = t.schema("scratch").to_owned();
+        let table = dbee_testkit::unique("meanwhile");
+        let _guard = dropped_at_end(&t, &schema, &table);
+        let mut s = connected_to(&t);
+        let (number, words) = match kind_of(&t) {
+            DbKind::Postgres => ("bigint", "text"),
+            DbKind::Sqlite => ("INTEGER", "TEXT"),
+            _ => ("BIGINT", "VARCHAR(255)"),
+        };
+        q(&t, &format!("CREATE TABLE {schema}.{table} (other int)"));
+        q(&t, &format!("INSERT INTO {schema}.{table} VALUES (7)"));
+        let columns = json!([
+            { "from": "code", "name": "code", "type": words, "key": true, "include": true },
+            { "from": "n", "name": "n", "type": number, "key": false, "include": true },
+        ]);
+        let e = s
+            .run_blocking(
+                "schema.importNewTable",
+                json!({ "schema": schema, "path": path, "table": table, "newColumns": columns, "addId": false }),
+                common::T,
+            )
+            .map(|done| panic!("{}: imported {done}", t.name()))
+            .unwrap_err();
+        assert_eq!(e.code(), "server", "{}: {e} {}", t.name(), e.data());
+        assert_eq!(q(&t, &format!("SELECT other FROM {schema}.{table}")), "7", "{}: the other table is as it was", t.name());
+    }
+}
+
 /// A typed name longer than the engine keeps (PostgreSQL 63 bytes, MySQL and MariaDB 64
 /// characters) is refused before anything runs, so the result never names a table the server
 /// stored under a cut name.
