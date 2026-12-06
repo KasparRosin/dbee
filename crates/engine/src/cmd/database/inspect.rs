@@ -302,6 +302,7 @@ pub(super) async fn whole_replaces(conn: &dyn Connection, path: &std::path::Path
     made.truncate(dbee_dump::plan::WHOLE_OBJECTS_MAX);
     let existed = super::replace::whole::existing(conn, &made).await.ok()?;
     let refused = super::replace::whole::outside_dependents(conn, &made).await.ok()?;
+    let lost = super::replace::whole::lost(conn, &made).await.ok()?;
     let set = super::replace::whole::tables_of(conn, &made).await.ok()?;
     let rows_of: Vec<String> = set.iter().map(super::replace::Rel::shown).collect();
     let code = if set.is_empty() { Replaces::default() } else { users_code(conn, &set).await? };
@@ -310,6 +311,7 @@ pub(super) async fn whole_replaces(conn: &dyn Connection, path: &std::path::Path
         objects: Some(objects.iter().map(|(s, n)| format!("{s}.{n}")).collect()),
         existed: Some(existed),
         refused: Some(refused),
+        lost: Some(lost),
         ..code
     })
 }

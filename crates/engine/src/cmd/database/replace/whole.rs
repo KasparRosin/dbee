@@ -34,7 +34,7 @@ use super::{Replace, column, lit, refused, rows};
 use crate::Json;
 use crate::cmd::database::import::exec_failed;
 use crate::cmd::database::inspect::read_failed;
-use crate::cmd::database::{Dependent, MadeBy, REPLACES_LISTED};
+use crate::cmd::database::{Dependent, Lost, MadeBy, REPLACES_LISTED};
 use crate::jobs::Stop;
 use crate::transfers::side::SideConnect;
 use crate::transfers::{Failed, cancelled, db_failed};
@@ -316,6 +316,39 @@ pub(in crate::cmd::database) async fn outside_dependents(conn: &dyn Connection, 
         found.truncate(REPLACES_LISTED);
     }
     Ok(found)
+}
+
+/// The owners and grants of the database's objects that the file's objects replace, which a
+/// replace does not set again (Keep owners is off): each object whose owner is not the importing
+/// account or that has grants beyond its owner's, at most REPLACES_LISTED.
+pub(in crate::cmd::database) async fn lost(conn: &dyn Connection, made: &[Made]) -> Result<Vec<Lost>, Failed> {
+    let Some(list) = values(made)? else { return Ok(Vec::new()) };
+    let class = |name: &str| format!("'pg_catalog.{name}'::pg_catalog.regclass::pg_catalog.oid");
+    let sql = format!(
+        "WITH f(s, n, k) AS (VALUES {list}), o AS ({SAME_NAMED}), \
+         x AS (SELECT o.classid, o.objid, c.relowner AS owner, c.relacl AS acl FROM o JOIN pg_catalog.pg_class c ON o.classid = {pgclass} AND c.oid = o.objid \
+           UNION ALL SELECT o.classid, o.objid, p.proowner, p.proacl FROM o JOIN pg_catalog.pg_proc p ON o.classid = {pgproc} AND p.oid = o.objid \
+           UNION ALL SELECT o.classid, o.objid, t.typowner, t.typacl FROM o JOIN pg_catalog.pg_type t ON o.classid = {pgtype} AND t.oid = o.objid AND t.typrelid = 0) \
+         SELECT i.type, i.schema || '.' || i.name, x.owner::pg_catalog.regrole::text, \
+           coalesce((SELECT pg_catalog.string_agg(CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE a.grantee::pg_catalog.regrole::text END || ' ' || a.privilege_type, ', ' ORDER BY 1) \
+             FROM pg_catalog.aclexplode(x.acl) a WHERE a.grantee <> x.owner), '') \
+         FROM x, pg_catalog.pg_identify_object(x.classid, x.objid, 0) i \
+         WHERE i.schema IS NOT NULL AND (x.owner <> (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = current_user) \
+           OR EXISTS (SELECT 1 FROM pg_catalog.aclexplode(x.acl) a WHERE a.grantee <> x.owner)) \
+         ORDER BY 2, 1 LIMIT {REPLACES_LISTED}",
+        pgclass = class("pg_class"),
+        pgproc = class("pg_proc"),
+        pgtype = class("pg_type"),
+    );
+    Ok(rows(conn, &sql)
+        .await?
+        .into_iter()
+        .filter_map(|row| {
+            let mut c = row.into_iter();
+            let (kind, object, owner, grants) = (c.next()?, c.next()?, c.next()?, c.next()?);
+            Some(Lost { kind, object, owner, grants: grants.split(", ").filter(|g| !g.is_empty()).map(str::to_owned).collect() })
+        })
+        .collect())
 }
 
 /// `(kind, schema, name, depends on)` rows as the objects a refusal names.

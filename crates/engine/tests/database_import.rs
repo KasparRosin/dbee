@@ -2375,3 +2375,33 @@ fn a_replace_refuses_when_the_database_changed_since_inspected() {
     }
 }
 
+/// Before a whole replace, `inspectFile` names what it would lose of the objects it replaces:
+/// their grants beyond the owner's and an owner other than the importing account (a replace
+/// makes each object again as that account, without the grants).
+#[test]
+fn inspect_names_the_grants_and_owners_a_dump_replace_loses() {
+    require_testdb!();
+    for server in [pg14(), pgnew()] {
+        // The role is dropped after the database that holds its grants.
+        let role = dbee_testkit::unique("m4_lost");
+        let _role = DropAtEnd::new(server, [format!("ROLE IF EXISTS \"{role}\"")]);
+        dbee_testkit::psql(server, &format!("CREATE ROLE \"{role}\"")).unwrap();
+        let (mut s, src, _gone) = source_database(server, &WHOLE_SETUP.map(String::from));
+        let path = file(&s, &format!("lost-{}.sql", server.name));
+        pg_dump_sc(server, &src, &path, &["--clean"]);
+        for sql in [
+            "GRANT SELECT ON sc.p TO PUBLIC".to_owned(),
+            format!("GRANT INSERT ON sc.c TO \"{role}\""),
+            format!("ALTER FUNCTION sc.f(int) OWNER TO \"{role}\""),
+        ] {
+            psql_on(server, &src, &sql);
+        }
+        let said = s.run_blocking("database.inspectFile", json!({ "path": path }), T).unwrap();
+        let lost = said["replaces"]["lost"].as_array().cloned().unwrap_or_else(|| panic!("no lost: {said}"));
+        let find = |object: &str| lost.iter().find(|l| l["object"] == json!(object)).cloned().unwrap_or_else(|| panic!("{object} not in {said}"));
+        assert_eq!(find("sc.p")["grants"], json!(["PUBLIC SELECT"]), "{said}");
+        assert_eq!(find("sc.c")["grants"], json!([format!("{role} INSERT")]), "{said}");
+        assert_eq!(find("sc.f")["owner"], json!(role), "{said}");
+        assert!(!lost.iter().any(|l| l["object"] == json!("sc.v")), "the view has no grants and the importer owns it: {said}");
+    }
+}

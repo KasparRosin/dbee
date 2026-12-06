@@ -503,9 +503,27 @@ pub struct Replaces {
     /// [`REPLACES_LISTED`]); when there are any, REPLACE is refused naming them.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub refused: Option<Vec<Dependent>>,
+    /// A whole dump: the objects it replaces whose owner is not the importing account or that
+    /// have grants beyond their owner's (at most [`REPLACES_LISTED`]): a replace makes each again
+    /// as the importing account, without those grants.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lost: Option<Vec<Lost>>,
     /// A hash of everything above: `database.import`'s `confirmed`, so that the import refuses
     /// when the database no longer gives the same.
     pub token: String,
+}
+
+/// An object a whole replace makes again without its owner or grants.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct Lost {
+    /// The server's word for its kind (`table`, `function`, …).
+    pub kind: String,
+    /// `schema.name`.
+    pub object: String,
+    /// Its owner now.
+    pub owner: String,
+    /// Its grants beyond its owner's, each `<role> <privilege>` (`PUBLIC SELECT`).
+    pub grants: Vec<String>,
 }
 
 /// A trigger, rule or policy and the table it is on (`schema.name`).
