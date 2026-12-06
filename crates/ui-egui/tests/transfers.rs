@@ -1615,7 +1615,7 @@ fn a_refused_rerun_exports_the_rows_shown_from_its_notice() {
     type_file(&mut ui, &path);
     ui.click("dialog-ok");
     ui.until("the notice", |ui| ui.tag("notice").is_some());
-    assert_eq!(ui.value("notice"), json!("The statement tried to write, so dbee did not run it again. No file was written."));
+    assert_eq!(ui.value("notice"), json!("The statement tried to write, so dbee did not run it again. The 10,000 rows shown can still be exported."));
     assert_eq!(ui.value("notice-action"), json!("Export rows shown"));
     assert!(!path.exists(), "nothing written");
     ui.click("notice-action");
@@ -1631,6 +1631,32 @@ fn a_refused_rerun_exports_the_rows_shown_from_its_notice() {
     );
     let last = dbee_testkit::psql(pg14_server(db), &format!("SELECT last_value FROM {seq}")).unwrap();
     assert_eq!(last.trim(), "10001", "the sequence moved for the tab's run only");
+}
+
+/// Unarmed: a cut result of a temporary table of the tab's session: the re-run is refused, the
+/// notice names the table and offers the rows shown, and EXPORT ROWS SHOWN writes them.
+#[test]
+fn a_rerun_of_a_temporary_table_offers_the_rows_shown() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = ran(db, "create temp table m4_tt as select generate_series(1, 10001) as n; select n from m4_tt order by n");
+    query_dialog(&mut ui);
+    let path = ui.home.home.join("tt.csv");
+    type_file(&mut ui, &path);
+    ui.click("dialog-ok");
+    ui.until("the notice", |ui| ui.tag("notice").is_some_and(|n| n["value"].as_str().is_some_and(|s| !s.starts_with("Exporting"))));
+    assert_eq!(
+        ui.value("notice"),
+        json!(
+            "The statement reads m4_tt, a temporary table of this tab's session that another connection cannot read, so dbee did not run it again. The 10,000 rows shown can still be exported."
+        )
+    );
+    assert!(!path.exists(), "nothing written");
+    ui.click("notice-action");
+    let exported = |ui: &mut Ui| ui.tag("notice").is_some_and(|n| n["value"].as_str().is_some_and(|s| s.starts_with("Exported")));
+    ui.until("the export's notice", exported);
+    let file = std::fs::read_to_string(&path).unwrap();
+    let lines: Vec<&str> = file.lines().collect();
+    assert_eq!((lines.len(), lines.get(1).copied(), lines.last().copied()), (10_001, Some("1"), Some("10000")), "the rows the tab shows");
 }
 
 /// EXPORT ROWS SHOWN is the offer of the result its re-run was refused for: once the tab runs
@@ -2387,4 +2413,98 @@ fn a_question_changed_by_an_ended_job_takes_a_press_only_after_its_hold() {
     let at = ui.drawn("dialog-ok").center();
     press_at(&mut ui, at);
     ui.until("the connection closed", |ui| ui.document()["screen"] == "connections");
+}
+
+/// The export of `exporting` with `stop_ms`, and a transaction open on the query session holding
+/// a row inserted into a scratch table of pg14 (dropped at the end): the window, the table's name
+/// and the connection's name.
+fn exporting_in_a_transaction(db: &dbee_testkit::TestDb, stop_ms: u64) -> (Ui, common::Scratch, String) {
+    let table = common::Scratch::new(db, "ended", |n| format!("CREATE TABLE scratch.{n} (id int)"));
+    let (mut ui, _) = exporting(db, stop_ms);
+    ui.execute("tab.newQuery", json!({ "text": format!("begin; insert into scratch.{} values (1)", table.0) }));
+    ui.execute("query.run", json!({}));
+    ui.until("the transaction open", |ui| ui.document()["query"]["running"].is_null());
+    ui.execute("query.setText", json!({ "text": "" }));
+    ui.frame();
+    let name = ui.value("status-connection").as_str().unwrap_or_default().to_owned();
+    assert!(!name.is_empty(), "the connection's name");
+    (ui, table, name)
+}
+
+/// The rows of scratch table `table` on pg14, as the server has them committed.
+fn committed_rows(db: &dbee_testkit::TestDb, table: &common::Scratch) -> String {
+    dbee_testkit::psql(pg14_server(db), &format!("SELECT count(*) FROM scratch.{}", table.0)).unwrap().trim().to_owned()
+}
+
+/// A disconnect answered COMMIT whose export outlives the engine's wait: the engine committed
+/// before it stopped the export, so the one notice says it was committed, then the engine's words
+/// for the connection that stayed.
+#[test]
+fn a_committed_disconnect_whose_export_outlives_the_wait_says_it_committed() {
+    let db = dbee_testkit::require_testdb!();
+    let (mut ui, table, name) = exporting_in_a_transaction(db, 30_000);
+    menu(&mut ui, "File", "connection.close");
+    assert_eq!(dialog(&mut ui), json!("transactionEnd"), "the transaction is the question");
+    ui.click("dialog-ok");
+    ui.until("the notice", |ui| ui.tag("notice").is_some_and(|n| n["value"].as_str().is_some_and(|s| s.contains("still stopping"))));
+    assert_eq!(
+        ui.value("notice"),
+        json!(format!(
+            "Committed on {name}. An export to orders.csv is still stopping, so dbee stayed connected to {name}: disconnect again once it has stopped."
+        ))
+    );
+    assert_eq!(committed_rows(db, &table), "1", "committed");
+    assert_eq!(ui.document()["screen"], "workspace", "still connected");
+    ui.execute("export.cancel", json!({}));
+}
+
+/// A quit answered ROLLBACK whose export outlives the engine's wait: the transaction was rolled
+/// back, and the quit goes on as the user said, so the window closes.
+#[test]
+fn a_quit_answered_rollback_whose_export_outlives_the_wait_still_quits() {
+    let db = dbee_testkit::require_testdb!();
+    let (mut ui, table, _) = exporting_in_a_transaction(db, 120_000);
+    close_request(&mut ui);
+    assert_eq!(dialog(&mut ui), json!("transactionEnd"), "the transaction is the question");
+    ui.click("dialog-rollback");
+    ui.until("the window to close", |ui| closed(ui));
+    assert_eq!(committed_rows(db, &table), "0", "rolled back");
+}
+
+/// OPEN of a new database while an export of the connection runs and outlives the engine's wait:
+/// the one question, then the engine's words that dbee did not open it and stayed connected, and
+/// the window is still on the old database.
+#[test]
+fn an_open_whose_export_outlives_the_wait_stays_on_the_old_database() {
+    let db = dbee_testkit::require_testdb!();
+    let name = dbee_testkit::unique("m4_win");
+    let _drop = dbee_testkit::DropAtEnd::new(pg14_server(db), [format!("DATABASE IF EXISTS \"{name}\" WITH (FORCE)")]);
+    let mut ui = on_orders(db);
+    let connection = ui.value("status-connection").as_str().unwrap_or_default().to_owned();
+    let path = ui.home.home.join(format!("{name}.sql"));
+    std::fs::write(&path, format!("{PG_HEAD}CREATE TABLE public.parts (id integer);\n{PG_END}")).unwrap();
+    import_file(&mut ui, &path);
+    ui.click("dialog-into-new");
+    ui.until("IMPORT on", |ui| enabled(ui, "dialog-ok"));
+    ui.click("dialog-ok");
+    ui.until("OPEN", |ui| ui.tag("notice-action").is_some_and(|a| a["value"] == "Open"));
+    ui.execute("test.fakeTransfer", json!({ "ms": 60000, "stopMs": 30_000 }));
+    start_export(&mut ui);
+    ui.until("the export running", |ui| !transfers(ui).is_empty());
+    ui.click("notice-action");
+    ui.until("the question", |ui| !dialog(ui).is_null());
+    ui.click("dialog-ok");
+    ui.until("the notice", |ui| ui.tag("notice").is_some_and(|n| n["value"].as_str().is_some_and(|s| s.contains("still stopping"))));
+    assert_eq!(
+        ui.value("notice"),
+        json!(format!(
+            "An export to orders.csv is still stopping, so dbee did not open {name} and stayed connected to {connection}: open it again once it has stopped."
+        ))
+    );
+    let tabs = ui.document()["tabs"].clone();
+    let orders =
+        tabs.as_array().is_some_and(|t| t.iter().any(|t| t["kind"] == "table" && t["title"].as_str().is_some_and(|s| s.ends_with("orders"))));
+    assert!(orders, "still on the old database, its table tab open: {tabs}");
+    assert_eq!(ui.value("status-connection"), json!(connection));
+    ui.execute("export.cancel", json!({}));
 }

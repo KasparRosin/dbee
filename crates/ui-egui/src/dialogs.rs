@@ -303,7 +303,12 @@ pub(crate) fn ended(app: &mut DbeeApp, ending: &Ending, result: Result<Json, Eng
             Some(FAILED_COMMIT) => app.notice_again(Kind::Error, failed(FAILED_COMMIT)),
             _ => app.notice_again(Kind::Success, Words::from(done).name(ending.connection.as_str())),
         },
-        Err(e) if e.code() == STILL_STOPPING => app.notice_again(Kind::Error, crate::app::notice_text(&e)),
+        // The engine ended the transaction as answered before it stopped the transfer: said
+        // first, then that the connection stayed.
+        Err(e) if e.code() == STILL_STOPPING => {
+            let text = Words::from(done).name(ending.connection.as_str()).plain(". ").plain(crate::app::notice_text(&e));
+            app.notice_again(Kind::Error, text);
+        }
         Err(e) => app.notice_again(Kind::Error, failed(&reason(&e))),
     }
 }

@@ -221,14 +221,19 @@ pub(crate) fn ended(command: &str, params: &Json, result: &Result<Json, EngineEr
         Err(e) if e.code() == "cancelled" => None,
         // A cut result's re-run that failed: the rows the tab shows are still there, and EXPORT
         // ROWS SHOWN writes them to the same file.
-        Err(e) if command == "query.export" && params["rows"] != "shown" && matches!(e.code(), "rerunWrites" | "server") => {
-            let text = match e.code() {
-                "rerunWrites" => format!("The statement tried to write, so dbee did not run it again.{NONE_WRITTEN}"),
-                _ => format!("The export failed: {}.{NONE_WRITTEN}", lower_first(crate::app::reason(e).trim().trim_end_matches('.'))),
-            };
+        Err(e) if command == "query.export" && params["rows"] != "shown" && matches!(e.code(), "rerunWrites" | "rerunTemporaryTable" | "server") => {
             let mut shown = params.clone();
             shown["rows"] = json!("shown");
-            Some(Notice::new(Kind::Error, text.as_str()).stays().action(EXPORT_SHOWN, "query.export", shown))
+            let text = rerun_refused(e).unwrap_or_else(|| {
+                Words::from(format!("The export failed: {}.{NONE_WRITTEN}", lower_first(crate::app::reason(e).trim().trim_end_matches('.'))))
+            });
+            Some(Notice::new(Kind::Error, text).stays().action(EXPORT_SHOWN, "query.export", shown))
+        }
+        // A job that failed inside dbee: said plainly, its own words behind DETAILS.
+        Err(e) if e.code() == "internal" => {
+            let text = format!("The export stopped on an error inside dbee.{NONE_WRITTEN}");
+            let params = json!({ "title": "The export failed", "text": text, "output": e.to_string() });
+            Some(Notice::new(Kind::Error, text.as_str()).stays().action("Details", crate::output_dialog::SHOW_OUTPUT, params))
         }
         Err(e) => {
             // The engine writes a path in the home folder as `~/…` itself.
@@ -371,6 +376,41 @@ fn warned(notice: Notice, done: &Json) -> Notice {
         .flatten()
         .fold(notice, |n, w| n.warning(w["code"].as_str().unwrap_or_default(), w["object"].as_str(), w["message"].as_str().unwrap_or_default()))
 }
+
+/// A cut result's re-run that was refused or failed (`e`): one sentence of what happened, one of
+/// what the user can still do, the rows shown counted as the tab counts them. `None` for a server
+/// error that did not come from a re-run (the engine's words do not begin `The query could not run
+/// again`): an export of a held result that failed.
+fn rerun_refused(e: &EngineError) -> Option<Words> {
+    let data = e.data();
+    let can = match data["shown"].as_u64() {
+        Some(1) => " The 1 row shown can still be exported.".to_owned(),
+        Some(n) => format!(" The {} rows shown can still be exported.", thousands(n)),
+        None => " The rows shown can still be exported.".to_owned(),
+    };
+    let happened = match (e.code(), data["table"].as_str()) {
+        ("rerunWrites", _) => Words::from("The statement tried to write, so dbee did not run it again."),
+        ("rerunTemporaryTable", Some(table)) => Words::from("The statement reads ")
+            .name(table)
+            .plain(", a temporary table of this tab's session that another connection cannot read, so dbee did not run it again."),
+        ("rerunTemporaryTable", None) => Words::from(
+            "The statement reads a temporary table of this tab's session that another connection cannot read, so dbee did not run it again.",
+        ),
+        // The server's words: the engine's sentence up to what it says can still be done.
+        _ => {
+            let said = crate::app::reason(e);
+            let said = said.strip_prefix(RERUN_FAILED)?.to_owned();
+            let cut = said.rfind(" The ").filter(|at| said.get(*at..).is_some_and(|rest| rest.contains(" shown can still be exported")));
+            let said = cut.and_then(|at| said.get(..at)).unwrap_or(said.as_str());
+            let said = said.trim().trim_end_matches('.');
+            Words::from(format!("{RERUN_FAILED}{said}."))
+        }
+    };
+    Some(happened.plain(can))
+}
+
+/// How the engine begins the words of a re-run the server refused.
+const RERUN_FAILED: &str = "The query could not run again: ";
 
 /// What every failed export's line ends with.
 const NONE_WRITTEN: &str = " No file was written.";
@@ -779,15 +819,66 @@ mod tests {
         };
         let wrote = "The statement tried to write, so dbee did not run it again. Nothing was written. The 10000 rows shown can still be exported.";
         let n = fail(&all, "rerunWrites", wrote);
-        assert_eq!(n.text.to_string(), "The statement tried to write, so dbee did not run it again. No file was written.");
+        assert_eq!(n.text.to_string(), "The statement tried to write, so dbee did not run it again. The 10,000 rows shown can still be exported.");
         assert!(n.stays, "a failure stays until closed");
         let a = n.action.unwrap_or_else(|| panic!("EXPORT ROWS SHOWN"));
         assert_eq!((a.label.as_str(), a.command, &a.params), ("Export rows shown", "query.export", &shown));
-        let n = fail(&all, "server", "relation \"scratch.gone\" does not exist (SQLSTATE 42P01)");
-        assert_eq!(n.text.to_string(), "The export failed: relation \"scratch.gone\" does not exist (SQLSTATE 42P01). No file was written.");
+        let gone = "The query could not run again: relation \"scratch.gone\" does not exist. The 10000 rows shown can still be exported.";
+        let n = fail(&all, "server", gone);
+        assert_eq!(
+            n.text.to_string(),
+            "The query could not run again: relation \"scratch.gone\" does not exist. The 10,000 rows shown can still be exported.",
+            "one sentence of what happened, one of what can be done"
+        );
         assert_eq!(n.action.map(|a| a.label), Some("Export rows shown".to_owned()));
+        let n = fail(&all, "server", "relation \"scratch.gone\" does not exist (SQLSTATE 42P01)");
+        assert_eq!(
+            n.text.to_string(),
+            "The export failed: relation \"scratch.gone\" does not exist (SQLSTATE 42P01). No file was written.",
+            "a held result's export the server failed: not a re-run"
+        );
+        // A statement that reads a temporary table of the tab's session: the same offer.
+        let e = EngineError::Db {
+            code: "rerunTemporaryTable",
+            message: "The statement reads `orders`, a temporary table of this tab's session, which dbee cannot read from another connection, so it did not run it again. The 10000 rows shown can still be exported.".into(),
+            data: json!({ "shown": 10_000, "table": "orders" }),
+        };
+        let n = ended("query.export", &all, &Err(e), "", None).flatten().unwrap_or_else(|| panic!("a notice"));
+        assert_eq!(
+            n.text.to_string(),
+            "The statement reads orders, a temporary table of this tab's session that another connection cannot read, so dbee did not run it again. The 10,000 rows shown can still be exported."
+        );
+        assert!(n.stays);
+        assert_eq!(n.action.map(|a| (a.label, a.params)), Some(("Export rows shown".to_owned(), shown.clone())));
         assert!(fail(&shown, "server", "the server went away").action.is_none(), "the rows shown failed themselves");
         assert!(fail(&all, "file", "dbee can't write ~/f.csv: permission denied").action.is_none(), "a file's error");
+    }
+
+    /// An export whose job panicked (`internal`): said plainly, the panic's words behind DETAILS.
+    #[test]
+    fn a_panicked_export_says_so_plainly_with_details() {
+        let e = EngineError::Internal { id: "table.export".into(), msg: "index out of bounds".into() };
+        let n =
+            ended("table.export", &json!({ "schema": "shop", "table": "orders" }), &Err(e), "", None).flatten().unwrap_or_else(|| panic!("a notice"));
+        assert_eq!(n.text.to_string(), "The export stopped on an error inside dbee. No file was written.");
+        assert!(n.stays, "a failure stays until closed");
+        let a = n.action.unwrap_or_else(|| panic!("DETAILS"));
+        assert_eq!(a.label, "Details");
+        assert!(a.params["output"].as_str().is_some_and(|o| o.contains("index out of bounds")), "{}", a.params);
+    }
+
+    /// A query export's warning that the file cannot name the values' zone (`zoneNotNamed`) is on
+    /// the success notice in the engine's words, under its code.
+    #[test]
+    fn a_zone_the_file_cannot_name_is_a_warning_on_the_notice() {
+        let message = "The values are in the server's own time zone (SYSTEM), which the file cannot name: load it on a session in that zone, or TIMESTAMP values may load as other instants.";
+        let done = json!({ "path": "/h/r.sql", "rows": 3, "warnings": [{ "code": "zoneNotNamed", "message": message }] });
+        let n = ended("query.export", &json!({ "tab": 3, "path": "/h/r.sql", "format": "sql" }), &Ok(done), "", None)
+            .flatten()
+            .unwrap_or_else(|| panic!("a notice"));
+        assert_eq!(n.text.to_string(), "Exported 3 rows to r.sql.");
+        let said: Vec<(String, String)> = n.warnings.iter().map(|w| (w.code.clone(), w.words.to_string())).collect();
+        assert_eq!(said, [("zoneNotNamed".to_owned(), message.to_owned())]);
     }
 
     /// A statement the server rejected, or one refused before it ran, has DETAILS with the

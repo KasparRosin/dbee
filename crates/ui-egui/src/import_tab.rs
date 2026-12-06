@@ -62,6 +62,8 @@ use crate::tree::thousands;
 const COLUMN_MIN_W: f32 = 96.0;
 /// The FROM row's height, its dropdowns centred in it.
 const FROM_ROW_H: f32 = 36.0;
+/// FILE is never narrower than this; the file's facts beside it give way first.
+const FILE_LEAST_W: f32 = 160.0;
 /// The grid is never shorter than its header and this many rows: a shorter page scrolls.
 const GRID_LEAST_ROWS: f32 = 3.0;
 /// The row-number gutter, where the FROM row's label stands.
@@ -492,7 +494,8 @@ pub(crate) fn show(app: &mut DbeeApp, ui: &mut egui::Ui, id: TabId) -> bool {
             }
             p
         };
-        let mut top = ui.new_child(UiBuilder::new().max_rect(Rect::from_min_max(body.min, pos2(body.right(), split))).layout(Layout::top_down(Align::Min)));
+        let mut top =
+            ui.new_child(UiBuilder::new().max_rect(Rect::from_min_max(body.min, pos2(body.right(), split))).layout(Layout::top_down(Align::Min)));
         top.spacing_mut().item_spacing = vec2(0.0, 0.0);
         ScrollArea::vertical().id_salt(("import-page-scroll", id.0)).auto_shrink([false, false]).show(&mut top, |ui| {
             ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
@@ -508,9 +511,12 @@ pub(crate) fn show(app: &mut DbeeApp, ui: &mut egui::Ui, id: TabId) -> bool {
                 ui.add_space(LABEL_GAP);
                 // While the preview is read again the fact says so; the draft's facts come back with it.
                 let facts = said.as_ref().filter(|_| !stale).map(|s| if busy { "Reading…" } else { s.facts.as_str() });
-                let facts_w = facts.map_or(0.0, |f| ui.painter().layout_job(Text::Label.job(f, t.text_muted)).size().x);
-                let choose_w = BoxButton::outline("Choose").width(ui);
-                let w = (ui.available_width() - choose_w - BUTTON_GAP - facts_w - PAIR_GAP).max(120.0);
+                let facts_w = |f: &str| ui.painter().layout_job(Text::Label.job(f, t.text_muted)).size().x + PAIR_GAP;
+                let room = ui.available_width() - BoxButton::outline("Choose").width(ui) - BUTTON_GAP;
+                // The facts stand beside FILE while FILE keeps its least width; a narrower page
+                // leaves them out: ROWS and the grid say them.
+                let facts = facts.filter(|f| room - facts_w(f) >= FILE_LEAST_W);
+                let w = (room - facts.map_or(0.0, facts_w)).max(FILE_LEAST_W);
                 let r =
                     ui.add(Input::data(&mut page.file).error(page.file_error.is_some()).desired_width(w).id(egui::Id::new(("import-file", id.0))));
                 tags.tag_value("import-file", &r, page.file.as_str());
@@ -940,11 +946,7 @@ fn new_table_part(
                 if let Some(name) = page.names.get_mut(n) {
                     let empty = name.trim().is_empty();
                     let twice = c.include && c.problem.as_ref().is_some_and(|p| p.code == "nameTwice");
-                    let r = ui.add(Input::data(name).error(empty || twice).desired_width(name_w).id(egui::Id::new((
-                        "newtable-col-name",
-                        id.0,
-                        n,
-                    ))));
+                    let r = ui.add(Input::data(name).error(empty || twice).desired_width(name_w).id(egui::Id::new(("newtable-col-name", id.0, n))));
                     tags.tag_value(&format!("newtable-col-name-{n}"), &r, name.as_str());
                     send = r.lost_focus() && name.trim() != c.name && !name.trim().is_empty();
                 }

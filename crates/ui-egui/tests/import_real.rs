@@ -535,6 +535,13 @@ fn the_wide_file_makes_a_new_table_in(size: egui::Vec2) {
         r
     };
     whole(&ui, "import-run");
+    // FILE, CHOOSE and the file's facts (when there is room for them) apart.
+    let choose = ui.drawn("import-choose");
+    assert!(!ui.drawn("import-file").intersects(choose), "{at}: FILE and CHOOSE apart");
+    if ui.tag("import-facts").is_some() {
+        let facts = ui.drawn("import-facts");
+        assert!(facts.left() >= choose.right(), "{at}: the facts {facts:?} right of CHOOSE {choose:?}");
+    }
     assert!(ui.drawn("newtable-col-type-0").width() >= 110.0, "{at}: TYPE wide enough for its name: {:?}", ui.drawn("newtable-col-type-0"));
     // Scrolled down from the file bar until the grid's least height is in view.
     let least = 30.0 + 3.0 * 26.0;
