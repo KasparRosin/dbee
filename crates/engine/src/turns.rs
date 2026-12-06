@@ -122,6 +122,11 @@ impl Connection for InTurn {
             self.conn.transaction().await
         })
     }
+
+    /// Not in turn: a close must reach a connection whose operation holds the turn.
+    fn close(&self) -> BoxFuture<'_, ()> {
+        self.conn.close()
+    }
 }
 
 /// [`jobs::stoppable`] for `statement` on `conn` once its turn comes. Stopped before then, it
@@ -246,6 +251,10 @@ pub(crate) mod tests {
         }
         fn transaction(&self) -> BoxFuture<'_, TransactionState> {
             Box::pin(async { TransactionState::Idle })
+        }
+
+        fn close(&self) -> BoxFuture<'_, ()> {
+            Box::pin(async {})
         }
     }
 }

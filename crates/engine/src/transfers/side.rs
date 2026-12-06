@@ -80,6 +80,12 @@ impl SideConnect {
         SideConnect { driver, config: Box::new(config), password, tunnel: None, allowed_dirs: None, browse_tls: None }
     }
 
+    /// The same connection's settings on another database of its server.
+    pub(crate) fn with_database(mut self, database: &str) -> SideConnect {
+        self.config.database = database.to_owned();
+        self
+    }
+
     /// Connects for `purpose`, unless `stop` is set first.
     pub(crate) async fn open(mut self, purpose: Purpose, stop: &Stop) -> Result<Arc<dyn Connection>, SideError> {
         if stop.is_set() {

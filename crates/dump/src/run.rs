@@ -259,7 +259,7 @@ fn classify_line(line: &str) -> Option<Classified> {
 
 /// The text after the first `start` in `line` up to `end`, at most [`OBJECT_MAX`] characters;
 /// `None` when it is not closed or empty.
-fn between(line: &str, start: &str, end: char) -> Option<String> {
+pub(crate) fn between(line: &str, start: &str, end: char) -> Option<String> {
     let at = line.to_lowercase().find(&start.to_lowercase())?;
     // Lowercasing can change byte lengths; take the original text only where they agree.
     let rest = line.get(at.checked_add(start.len())?..)?;

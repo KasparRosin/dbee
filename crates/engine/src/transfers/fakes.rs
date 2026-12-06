@@ -118,7 +118,7 @@ const KNOWN: &[Cause] = &[
 ];
 
 const PREVIEWS: &[&str] = &["table", "newTable", "notUtf8", "problems", "needsValue"];
-const TOOLS: &[&str] = &["found", "missing", "unknownSystem", "noVersion", "sandboxed", "refused", "picked"];
+const TOOLS: &[&str] = &["found", "missing", "unknownSystem", "noVersion", "sandboxed", "refused", "picked", "notTrusted", "notAnswered"];
 const FACTS: &[&str] = &["plain", "archive", "dataOnly", "compressed", "incomplete", "mismatch", "olderTarget"];
 
 /// A session's fakes, once `test.fakeTransfer` armed them.
@@ -616,6 +616,19 @@ fn tool_state(case: &str, family: ToolFamily, server: &str, tool: &str) -> ToolS
             }),
             ..base
         },
+        // The fitting tool lies in a folder others may write to: listed, never run, nothing chosen.
+        "notTrusted" => {
+            let folder = fitting.path.rsplit_once('/').map_or("", |(f, _)| f).to_owned();
+            let why = cmd::database::misfit_words(&Misfit::NotTrusted(format!("{folder} is writable by others")));
+            let untrusted = ToolFound { version: String::new(), fits: false, why: Some(why), ..fitting.clone() };
+            ToolState { found: vec![untrusted, other], install: hint("ubuntu", "26.04"), ..base }
+        }
+        // The fitting tool did not answer `--version` in time: nothing chosen, nothing kept.
+        "notAnswered" => {
+            let why = cmd::database::misfit_words(&Misfit::NoAnswer);
+            let silent = ToolFound { version: String::new(), fits: false, why: Some(why), ..fitting.clone() };
+            ToolState { found: vec![silent, other], install: hint("ubuntu", "26.04"), ..base }
+        }
         _ => ToolState { chosen: chosen(case == "picked"), found: vec![fitting, other], ..base },
     }
 }
@@ -639,6 +652,9 @@ fn formats(family: ToolFamily, server: &str, tool: &str, runs: bool) -> Vec<Form
             format: format.into(),
             fits: runs,
             needs: ToolNeed { tool: need.tool().into(), at_least: need.at_least() },
+            // The fitting Postgres tool is 18.1: what it writes needs 17 or newer to restore.
+            restore_needs: (runs && family == ToolFamily::Postgres)
+                .then(|| ToolNeed { tool: if format == "archive" { "pg_restore" } else { "psql" }.into(), at_least: "17".into() }),
         })
         .collect()
 }
@@ -685,6 +701,13 @@ fn file_facts(case: &str, kind: DbKind, database: &str, restore: Option<ToolStat
         has_drops: true,
         has_owners: kind == DbKind::Postgres,
         fits: true,
+        suggested_name: Some(dbee_dump::inspect::suggested_name(
+            Some(database),
+            Some("2026-12-01 14:30:00"),
+            None,
+            &[],
+            dbee_dump::inspect::PG_NAME_BYTES,
+        )),
         ..FileFacts::default()
     };
     let archive = || {
@@ -1121,6 +1144,15 @@ fn warning(code: WarningCode) -> Warning {
         }
         WarningCode::SettingNotCopied => ("lock_timeout", "The setting lock_timeout was not copied: the server refused it."),
         WarningCode::ColumnRenamed => ("id_2", "The result has the column id more than once: one of them is written as id_2."),
+        WarningCode::EventsLeftOut => ("shop", "The file holds none of shop's events: the account lacks the EVENT right to read them."),
+        WarningCode::RoutinesLeftOut => {
+            ("shop", "The file holds none of shop's procedures and functions: the account lacks the SHOW_ROUTINE right to read them.")
+        }
+        WarningCode::TriggersLeftOut => ("shop", "The file holds none of shop's triggers: the account lacks the TRIGGER right to read them."),
+        WarningCode::MaskingPoliciesLeftOut => (
+            "shop",
+            "The file holds none of shop's masking policies: the account lacks the SELECT on mysql.column_masking_policy right to read them.",
+        ),
         WarningCode::SessionSettingsUnknown => {
             return Warning { code, object: None, message: "Some of the tab's settings could not be read; the query ran again without them.".into() };
         }
@@ -1635,7 +1667,9 @@ fn find_tools(s: &mut Session, params: &Json, st: Settings) -> Result<Outcome, E
     let result = serde_json::to_value(&state).map_err(|e| EngineError::Internal { id: "database.findTools".into(), msg: e.to_string() });
     let keep: Box<dyn FnOnce(&mut Session) + Send> = Box::new(move |s: &mut Session| {
         s.state.tools.retain(|(c, _)| *c != id);
-        if s.state.connection(Which::Id(id)).is_some() {
+        // As the real search: a state with a tool that did not answer in time is not kept.
+        let unanswered = state.found.iter().any(|f| f.why.as_ref().is_some_and(|w| w.code == "notAnswered"));
+        if s.state.connection(Which::Id(id)).is_some() && !unanswered {
             s.state.tools.push((id, state));
         }
     });

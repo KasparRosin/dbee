@@ -20,7 +20,10 @@ use dbee_driver::transfer::{Progress, Step};
 use dbee_driver::{Connection, DbError, Limits, PartFile, Purpose, TlsState};
 use dbee_dump::command::ToolCommand;
 use dbee_dump::command::pg::{PgTarget, connect, forward_accepts};
-use dbee_dump::export::{Format, MyExport, PgExport, What, application_name, pg_cancel_sql, pg_dump_args, pg_progress_table};
+use dbee_dump::export::{
+    Format, MyExport, PG_CHILDREN_MAX, PG_TABLE_AND_CHILDREN, PgExport, What, application_name, pg_cancel_sql, pg_children_sql, pg_dump_args,
+    pg_progress_table,
+};
 use dbee_dump::run::{self, Ended};
 use dbee_dump::secrets::{RunDir, SecretError};
 use dbee_dump::tls::{TlsInput, ToolTls, Via, tls_plan};
@@ -29,10 +32,10 @@ use dbee_ssh::Tunnel;
 use serde_json::json;
 
 use super::{DatabaseError, Refusal, ToolFailed, tools};
+use crate::cmd::connection::db_error;
 use crate::jobs::Stop;
-pub(super) use crate::transfers::part_failed;
 use crate::transfers::side::{SideError, open_side_connection};
-use crate::transfers::{Failed, Started, TransferFrom, TransferKind, Words, blocking, cancelled, file_failed};
+use crate::transfers::{Failed, Started, TransferFrom, TransferKind, Words, blocking, cancelled, file_failed, part_failed};
 use crate::{ConnectionId, EngineError, Json, Outcome, Session};
 
 /// How long a cancel waits for its control connection and its two statements.
@@ -86,6 +89,8 @@ pub(super) fn start(s: &mut Session, plan: Plan) -> Result<Outcome, EngineError>
         // The control connection a cancel ends the backend from: opened only then, so with a stop
         // of its own.
         Export::Pg(_) => Some(open_side_connection(s, plan.connection, Purpose::Browse, Arc::new(Stop::default()))?),
+        // The connection that reads what the account may read, unless only rows are dumped.
+        Export::My(ref e) if e.what != What::Data => Some(open_side_connection(s, plan.connection, Purpose::Browse, Arc::new(Stop::default()))?),
         // The connection the dump reads through.
         Export::Sqlite => Some(open_side_connection(s, plan.connection, Purpose::Transfer, Arc::clone(&stop))?),
         Export::My(_) => None,
@@ -108,7 +113,7 @@ async fn export(
     job: u64,
     stop: &Arc<Stop>,
     progress: &Arc<Progress>,
-    control: Option<impl Future<Output = Result<Arc<dyn Connection>, SideError>> + Send>,
+    control: Option<impl Future<Output = Result<Arc<dyn Connection>, SideError>> + Send + 'static>,
 ) -> Result<Json, Failed> {
     if let Export::Sqlite = plan.export {
         let control = control.ok_or_else(|| Failed::from(internal("no connection to read the database through")))?;
@@ -145,16 +150,30 @@ async fn export(
         }
         .into());
     };
-    let export = match &plan.export {
+    let mut export = match &plan.export {
         Export::Pg(e) => e.clone(),
         Export::My(e) => {
             let e = e.clone();
-            return super::my_export::run(plan, e, tool, run, stop, progress).await;
+            return super::my_export::run(plan, e, tool, run, stop, progress, control).await;
         }
         Export::Sqlite => return Err(internal("SQLite needs no tool").into()),
     };
     let control = control.ok_or_else(|| Failed::from(internal("no control connection for the cancel")))?;
     let tool_version = tool.reported.as_ref().map(|r| r.version).unwrap_or(plan.server);
+    // A picked table comes with its partitions and inheritance children: `--table` alone takes
+    // none of them, so an older tool is given each by name.
+    export.and_children = tool_version.major >= PG_TABLE_AND_CHILDREN;
+    let control: Control = if !export.tables.is_empty() && !export.and_children {
+        let conn = tokio::select! {
+            c = control => c.map_err(|e| Failed::from(db_error(&e.into_db_error())))?,
+            () = stop.stopped() => return Err(cancelled().into()),
+        };
+        let children = pg_children(conn.as_ref(), &export.tables).await?;
+        export.tables.extend(children);
+        Box::pin(std::future::ready(Ok(conn)))
+    } else {
+        Box::pin(control)
+    };
     let via = if plan.tunnel.is_some() { Via::Ssh } else { Via::Direct };
     let input = TlsInput {
         family: ToolFamily::Postgres,
@@ -243,6 +262,30 @@ async fn export(
     let dest = blocking(move || part.finish()).await?.map_err(|e| part_failed(&plan.path, e))?;
     let chosen = tools::chosen_of(&tool);
     Ok(json!({ "path": dest, "tables": tables, "bytes": bytes, "tool": chosen }))
+}
+
+/// The control connection, opened or still to open.
+type Control = std::pin::Pin<Box<dyn Future<Output = Result<Arc<dyn Connection>, SideError>> + Send>>;
+
+/// The partitions and inheritance children of `tables` that are not among them, read from the
+/// catalog of `conn`'s database; refused beyond [`PG_CHILDREN_MAX`].
+async fn pg_children(conn: &dyn Connection, tables: &[(String, String)]) -> Result<Vec<(String, String)>, Failed> {
+    let max_rows = PG_CHILDREN_MAX.saturating_add(1);
+    let rows = conn.run(&pg_children_sql(tables), Limits { max_rows, max_bytes: 16 * 1024 * 1024 }).await.map_err(|e| Failed::from(db_error(&e)))?;
+    if rows.rows.len() > PG_CHILDREN_MAX || !rows.complete {
+        return Err(crate::cmd::bad(format!(
+            "the picked tables have more than {PG_CHILDREN_MAX} partitions; export the whole database, or use pg_dump 16 or newer"
+        ))
+        .into());
+    }
+    Ok(rows
+        .rows
+        .into_iter()
+        .filter_map(|row| {
+            let mut cells = row.into_iter();
+            Some((cells.next()??, cells.next()??))
+        })
+        .collect())
 }
 
 /// What the copy of a tool's output gave: its bytes, and its first and last bytes to check it.
@@ -480,6 +523,7 @@ pub(super) fn my_export(what: Option<&str>, tables: Option<Vec<dbee_core::TableR
             _ => What::Both,
         },
         tables: tables.unwrap_or_default().into_iter().map(|t| t.name).collect(),
+        leave_out: Vec::new(),
     }
 }
 
@@ -494,5 +538,6 @@ pub(super) fn pg_export(what: Option<&str>, format: Option<&str>, tables: Option
         },
         tables: tables.unwrap_or_default().into_iter().map(|t| (t.schema, t.name)).collect(),
         keep_owners,
+        and_children: false,
     }
 }

@@ -11,12 +11,13 @@
 //! Accepting ([`serve`]) knows nothing of what a connection carries: [`relay`] is one way to handle
 //! a connection, copying bytes both ways; `dbee-dump`'s TLS bridge is another, on the same loop.
 
+use std::collections::VecDeque;
 use std::future::Future;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 
 use tokio::net::{TcpListener, TcpStream};
-use tokio::task::{JoinHandle, JoinSet};
+use tokio::task::{JoinError, JoinHandle, JoinSet};
 
 use crate::peer::Gate;
 use crate::{SshError, Tunnel, address};
@@ -99,51 +100,86 @@ impl Tunnel {
 /// Accepts up to `max_accepts` connections that `gate` admits and hands each to `handle` on a task
 /// of its own; a connection the gate refuses is closed at once and uses up no accept (after
 /// [`REFUSED_MAX`] of them the listener closes). Each connection is decided on a task of its own,
-/// so one that waits for the gate (another process's, before the program is known) never holds
-/// up the program's; at most [`REFUSED_MAX`] wait at once. The listener is closed as the last one
-/// is taken, before it is handled, and connections still waiting for the gate then are closed. A
-/// failed accept counts too, so a broken listener cannot spin. Ends when every handler has ended;
-/// cancelling it cancels them. Public for the other handlers of a loopback listener
-/// (`dbee-dump`'s TLS bridge), so the limit, the gate and the lifetime are kept in one place.
+/// so a slow decision (another process's connection, before its program is known) runs beside the
+/// others; at most [`REFUSED_MAX`] are being decided at once. Connections are served in the order
+/// they were accepted: each waits for the decisions of those accepted before it, and one refused
+/// frees the next at once, so of two connections the gate admits the first accepted is the one
+/// served when one accept is left. The listener is closed as the last one is taken, before it is
+/// handled, and connections still waiting for the gate then are closed. A failed accept counts
+/// too, so a broken listener cannot spin. Ends when every handler has ended; cancelling it cancels
+/// them. Public for the other handlers of a loopback listener (`dbee-dump`'s TLS bridge), so the
+/// limit, the gate and the lifetime are kept in one place.
 pub async fn serve<F, H>(listener: TcpListener, max_accepts: usize, gate: Arc<Gate>, handle: H)
 where
     H: Fn(TcpStream) -> F,
     F: Future<Output = ()> + Send + 'static,
 {
     let mut handlers = JoinSet::new();
-    let mut deciding: JoinSet<Option<TcpStream>> = JoinSet::new();
+    let mut deciding = Deciding::default();
     let (mut taken, mut refused) = (0usize, 0usize);
     while taken < max_accepts {
-        tokio::select! {
-            accepted = listener.accept(), if deciding.len() < REFUSED_MAX => match accepted {
-                Ok((client, _)) => {
-                    let gate = Arc::clone(&gate);
-                    deciding.spawn(async move { gate.admits(&client).await.then_some(client) });
-                }
-                Err(e) => {
-                    log::warn!("ssh: the forward could not accept a connection: {e}");
-                    taken = taken.saturating_add(1);
-                }
-            },
-            Some(decided) = deciding.join_next(), if !deciding.is_empty() => match decided {
-                Ok(Some(client)) => {
+        let room = deciding.0.len() < REFUSED_MAX;
+        let event = {
+            // Only the decision of the connection accepted first is awaited; the later ones run
+            // on their own tasks meanwhile.
+            let first = deciding.0.front_mut();
+            tokio::select! {
+                accepted = listener.accept(), if room => Event::Accepted(accepted.map(|(client, _)| client)),
+                decided = async move {
+                    match first {
+                        Some(task) => task.await,
+                        None => std::future::pending().await,
+                    }
+                } => Event::Decided(decided),
+            }
+        };
+        match event {
+            Event::Accepted(Ok(client)) => {
+                let gate = Arc::clone(&gate);
+                deciding.0.push_back(tokio::spawn(async move { gate.admits(&client).await.then_some(client) }));
+            }
+            Event::Accepted(Err(e)) => {
+                log::warn!("ssh: the forward could not accept a connection: {e}");
+                taken = taken.saturating_add(1);
+            }
+            Event::Decided(decided) => {
+                deciding.0.pop_front();
+                if let Ok(Some(client)) = decided {
                     taken = taken.saturating_add(1);
                     handlers.spawn(handle(client));
-                }
-                _ => {
+                } else {
                     refused = refused.saturating_add(1);
                     if refused >= REFUSED_MAX {
                         log::warn!("ssh: a loopback listener closed after {REFUSED_MAX} connections from other processes");
                         break;
                     }
                 }
-            },
+            }
         }
     }
     drop(listener);
     // Connections still waiting for the gate are closed with their tasks.
-    deciding.shutdown().await;
+    drop(deciding);
     while handlers.join_next().await.is_some() {}
+}
+
+/// What [`serve`] waited for.
+enum Event {
+    Accepted(std::io::Result<TcpStream>),
+    Decided(Result<Option<TcpStream>, JoinError>),
+}
+
+/// The gate's decisions under way, in the order their connections were accepted; dropped (also
+/// when [`serve`] is cancelled), it stops them, which closes their connections.
+#[derive(Default)]
+struct Deciding(VecDeque<JoinHandle<Option<TcpStream>>>);
+
+impl Drop for Deciding {
+    fn drop(&mut self) {
+        for task in &self.0 {
+            task.abort();
+        }
+    }
 }
 
 /// Carries `client` to `host:port` through a new channel, both ways, until both sides are done.

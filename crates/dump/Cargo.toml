@@ -18,6 +18,10 @@ dbee-config = { workspace = true }
 # client-side TLS settings for the bridge's upstream.
 dbee-ssh = { workspace = true }
 dbee-driver = { workspace = true }
+# The dump file's statements, split and checked against its tool's allowlist before they run.
+dbee-sql = { workspace = true }
+# `.sql.gz` dump files, read by content; the default Rust backend (miniz_oxide), no C library.
+flate2 = "1.1"
 tokio = { workspace = true }
 tokio-rustls = { workspace = true }
 rustls = { workspace = true }

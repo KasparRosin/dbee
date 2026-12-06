@@ -1245,6 +1245,40 @@ fn start_open(s: &mut Session, mut config: ConnectionConfig, create_file: bool, 
     Ok(Outcome::Started(job))
 }
 
+/// Opens `config` in place of connection `closing` under a new id, unsaved, with `credentials`
+/// first and then what the secret store keeps for `config.id` (as [`reuse`] allows it): the open
+/// job of `connection.openDatabase`. Nothing is kept or saved. `closing` closes only once the new
+/// connection is open: an open that fails or is cancelled leaves it as it was.
+pub(crate) fn reopen_unsaved(
+    s: &mut Session,
+    closing: ConnectionId,
+    config: ConnectionConfig,
+    credentials: Credentials,
+) -> Result<Outcome, EngineError> {
+    not_opening(s)?;
+    let allowed_dirs = may_reach(s, &config)?;
+    let driver = driver_for(&s.drivers, config.kind)?;
+    let saved = saved_settings(s, &config);
+    let (env, store) = (s.ssh.clone(), s.secrets.clone());
+    let job = s.spawn_attempt(OPEN, move |stop| async move {
+        let creds = unless_stopped(&stop, fill_from_store(credentials, store, &config, saved)).await;
+        let config = ConnectionConfig { id: new_id(), ..config };
+        let result = match &creds {
+            Some(creds) => connect_and_load(driver.as_ref(), &config, allowed_dirs.as_deref(), false, &env, creds, &stop).await,
+            None => Err(attempt_cancelled()),
+        };
+        let ask = Asked { keep: None, save: None };
+        let apply: Apply = Box::new(move |s: &mut Session| {
+            if result.is_ok() && !stop.is_set() {
+                close_now(s, closing);
+            }
+            apply_open(s, config, creds.unwrap_or_default(), result, ask, &stop)
+        });
+        apply
+    });
+    Ok(Outcome::Started(job))
+}
+
 /// A database type that opens a file: its label and its file extensions.
 struct FileType<K> {
     kind: K,
@@ -1753,7 +1787,7 @@ fn close(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
 }
 
 /// The `accept` param: the `what`s of [`Loss`] a confirmation covers.
-fn accepted(params: &Json) -> Result<Vec<&'static str>, EngineError> {
+pub(crate) fn accepted(params: &Json) -> Result<Vec<&'static str>, EngineError> {
     let Some(items) = p::opt_array(params, "accept")? else { return Ok(Vec::new()) };
     items
         .iter()

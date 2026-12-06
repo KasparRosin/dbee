@@ -1197,8 +1197,10 @@ version = "0.3.4"
 dependencies = [
  "dbee-config",
  "dbee-driver",
+ "dbee-sql",
  "dbee-ssh",
  "dbee-testkit",
+ "flate2",
  "log",
  "proptest",
  "rcgen",

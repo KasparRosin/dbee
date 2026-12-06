@@ -208,10 +208,19 @@ pub enum WarningCode {
     /// An export to JSON, JSON Lines or SQL: a column whose name the result has twice was
     /// written under a new name (the object).
     ColumnRenamed,
+    /// A MySQL-family database export: the account may not read the database's events (the
+    /// right is named in the message); the file holds none.
+    EventsLeftOut,
+    /// The same for routines.
+    RoutinesLeftOut,
+    /// The same for triggers.
+    TriggersLeftOut,
+    /// The same for MySQL's masking policies.
+    MaskingPoliciesLeftOut,
 }
 
 impl WarningCode {
-    pub const ALL: [WarningCode; 9] = [
+    pub const ALL: [WarningCode; 13] = [
         WarningCode::SequenceNotAdvanced,
         WarningCode::ContentlessFullText,
         WarningCode::SettingDropped,
@@ -221,6 +230,10 @@ impl WarningCode {
         WarningCode::SettingNotCopied,
         WarningCode::SessionSettingsUnknown,
         WarningCode::ColumnRenamed,
+        WarningCode::EventsLeftOut,
+        WarningCode::RoutinesLeftOut,
+        WarningCode::TriggersLeftOut,
+        WarningCode::MaskingPoliciesLeftOut,
     ];
 
     /// The code as serialized (`sequenceNotAdvanced`, …).
@@ -235,6 +248,10 @@ impl WarningCode {
             WarningCode::SettingNotCopied => "settingNotCopied",
             WarningCode::SessionSettingsUnknown => "sessionSettingsUnknown",
             WarningCode::ColumnRenamed => "columnRenamed",
+            WarningCode::EventsLeftOut => "eventsLeftOut",
+            WarningCode::RoutinesLeftOut => "routinesLeftOut",
+            WarningCode::TriggersLeftOut => "triggersLeftOut",
+            WarningCode::MaskingPoliciesLeftOut => "maskingPoliciesLeftOut",
         }
     }
 
