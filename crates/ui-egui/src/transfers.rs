@@ -468,6 +468,8 @@ impl Side<'_> {
 const NOTHING_CHANGED: &str = " Nothing was changed.";
 /// What a failed import into a new database ends with: the new database is dropped again.
 const NONE_LEFT: &str = " No database was left behind.";
+/// What an import into a new database refused before it made one ends with.
+const NONE_MADE: &str = " No database was made.";
 
 /// Why a database export or import failed, from the engine's error `code`, `data` and
 /// `message`: a tool failure whose cause the engine knows (`known`, about `object`) in its own
@@ -539,6 +541,11 @@ fn database_failure(code: &str, data: &Json, message: &str, database: &str, side
             let what = data["whatToDo"]["message"].as_str().map(|w| format!(" {}", w.trim())).unwrap_or_default();
             // A refusal of the whole file (rows only) has no line: its why is the sentence.
             let said = if data["line"].is_u64() { at_line().plain(format!(": {why}.")) } else { Words::from(format!("{why}.")) };
+            // A file of rows only is refused before a new database is made: none was dropped.
+            let tail = match side {
+                Side::Import { replace: false, .. } if data["why"]["code"] == "rowsOnly" => NONE_MADE,
+                _ => tail,
+            };
             said.plain(tail).plain(what)
         }
         "dumpIncomplete" => Words::default().name(file).plain(" ends in the middle of a statement: it was cut short.").plain(tail),
@@ -957,7 +964,7 @@ mod tests {
         });
         assert_eq!(
             import_failed(false, "dumpRefused", "m", refused),
-            "This file holds rows only: it makes no tables, so it loads only into a database that already has its tables. No database was left behind. Import it into the database that has these tables, or export the whole database with Export Database… to make a new one."
+            "This file holds rows only: it makes no tables, so it loads only into a database that already has its tables. No database was made. Import it into the database that has these tables, or export the whole database with Export Database… to make a new one."
         );
     }
 

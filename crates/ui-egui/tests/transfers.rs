@@ -2350,7 +2350,7 @@ fn a_file_of_rows_only_is_refused_as_a_new_database_in_its_words() {
     assert_eq!(
         ui.value("notice"),
         json!(
-            "This file holds rows only: it makes no tables, so it loads only into a database that already has its tables. No database was left behind. Import it into the database that has these tables, or export the whole database with Export Database… to make a new one."
+            "This file holds rows only: it makes no tables, so it loads only into a database that already has its tables. No database was made. Import it into the database that has these tables, or export the whole database with Export Database… to make a new one."
         )
     );
     assert!(no_database(db, &name), "no database made");
