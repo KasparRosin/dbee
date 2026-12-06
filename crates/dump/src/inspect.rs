@@ -314,11 +314,17 @@ fn cut_chars(s: &str, max: usize) -> String {
     s.chars().take(max).collect()
 }
 
-/// The date of MySQL's and MariaDB's last line, `-- Dump completed on 2026-12-05 21:00:00`.
+/// The date of MySQL's and MariaDB's last line, `-- Dump completed on 2026-12-05 21:00:00`. The
+/// tools pad an hour below 10 with a space (`2026-12-06  0:05:03`); the date is given with a zero.
 fn mysql_made(tail: &[u8]) -> Option<String> {
     let text = String::from_utf8_lossy(tail);
     let line = text.lines().rev().find(|l| l.starts_with("-- Dump completed on "))?;
     let date = line.strip_prefix("-- Dump completed on ")?.trim();
+    let padded = match (date.get(..10), date.get(10..12), date.get(12..)) {
+        (Some(day), Some("  "), Some(time)) => format!("{day} 0{time}"),
+        _ => date.to_owned(),
+    };
+    let date = padded.as_str();
     let ok = date.len() == 19
         && date.bytes().enumerate().all(|(i, b)| {
             if matches!(i, 4 | 7) {
@@ -661,6 +667,13 @@ mod tests {
         let f = read(b"CREATE TABLE t (a int);\n");
         assert_eq!((f.kind, f.engine, f.complete), (Kind::Sql, None, None));
         assert_eq!(read(b"").kind, Kind::Sql);
+    }
+
+    #[test]
+    fn mysql_made_reads_an_hour_padded_with_a_space() {
+        assert_eq!(mysql_made(b"\n-- Dump completed on 2026-12-06  0:05:03\n").as_deref(), Some("2026-12-06 00:05:03"));
+        assert_eq!(mysql_made(b"\n-- Dump completed on 2026-12-05 21:00:07\n").as_deref(), Some("2026-12-05 21:00:07"));
+        assert_eq!(mysql_made(b"\n-- Dump completed on 2026-12-06  x:05:03\n"), None);
     }
 
     #[test]
