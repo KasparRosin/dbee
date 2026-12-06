@@ -591,13 +591,15 @@ fn sql_export_round_trips_on_each_engine() {
         let done = run(&mut s, "table.export", json!({ "schema": schema, "table": table, "path": path, "format": "sql", "sqlTable": copy }));
         assert_eq!(done["rows"], json!(3), "{name}");
         let text = std::fs::read_to_string(&path).unwrap();
-        // MySQL's file first sets the zone its TIMESTAMP values were read in.
-        let first = if matches!(common::kind_of(&t), dbee_config::DbKind::MySql | dbee_config::DbKind::MariaDb) {
-            "SET time_zone = '+00:00';\nINSERT INTO "
-        } else {
-            "INSERT INTO "
+        // The file names itself and its engine; MySQL's then sets the zone its TIMESTAMP values
+        // were read in.
+        let first = match common::kind_of(&t) {
+            dbee_config::DbKind::MySql | dbee_config::DbKind::MariaDb => "-- dbee rows export (MySQL)\nSET time_zone = '+00:00';\nINSERT INTO ",
+            dbee_config::DbKind::Postgres => "-- dbee rows export (PostgreSQL)\nINSERT INTO ",
+            _ => "-- dbee rows export (SQLite)\nINSERT INTO ",
         };
         assert!(text.starts_with(first), "{name}: {text}");
+        assert!(text.ends_with(";\n-- dbee rows export complete\n"), "{name}: the file says it is whole: {text}");
         let into = match common::kind_of(&t) {
             dbee_config::DbKind::Postgres => format!("SET search_path = {schema};\n{text}"),
             dbee_config::DbKind::Sqlite => text.clone(),
@@ -658,6 +660,7 @@ fn sqlite_sql_export_keeps_each_values_storage_class() {
     let done = run(&mut s, "table.export", json!({ "schema": "main", "table": "t", "path": path, "format": "sql", "sqlTable": "t" }));
     assert_eq!(done["rows"], json!(5));
     let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.starts_with("-- dbee rows export (SQLite)\n") && text.ends_with(";\n-- dbee rows export complete\n"), "{text}");
     let back = out.join("back.sqlite");
     shell(&back, &format!("{ddl}{text}"));
     let cell = |c: &str| format!("typeof({c}) || ':' || CASE typeof({c}) WHEN 'real' THEN printf('%!.17g', {c}) ELSE hex({c}) END");
