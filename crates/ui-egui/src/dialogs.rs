@@ -897,10 +897,13 @@ fn closed_refused(app: &mut DbeeApp, e: &EngineError) {
 fn import_database(app: &mut DbeeApp, ctx: &egui::Context) {
     use crate::database_dialogs::Act as Asked;
     let Some(Dialog::ImportDatabase(form)) = app.view.dialog.as_mut() else { return };
-    if let Some(path) = form.next_read() {
-        let params = json!({ "connection": form.connection(), "path": path });
+    if let Some((path, schema)) = form.next_read() {
+        let mut params = json!({ "connection": form.connection(), "path": path });
+        if let Some(schema) = &schema {
+            params["schema"] = json!(schema);
+        }
         if let Some(Dialog::ImportDatabase(form)) = app.view.dialog.as_mut() {
-            form.reading(None);
+            form.reading(None, schema.clone());
         }
         match app.start_or_refused("database.inspectFile", params) {
             Ok(job) => {
@@ -910,7 +913,7 @@ fn import_database(app: &mut DbeeApp, ctx: &egui::Context) {
             }
             Err(e) => {
                 if let Some(Dialog::ImportDatabase(form)) = app.view.dialog.as_mut() {
-                    form.inspected(&path.display().to_string(), &Err(e));
+                    form.inspected(&path.display().to_string(), schema.as_deref(), &Err(e));
                 }
             }
         }
@@ -919,7 +922,11 @@ fn import_database(app: &mut DbeeApp, ctx: &egui::Context) {
         let DbeeApp { view, tags, session, .. } = app;
         let Some(Dialog::ImportDatabase(form)) = view.dialog.as_mut() else { return };
         let connection = form.connection().as_u64();
-        form.interrupted = session.state().leftovers.iter().any(|l| Some(l.connection.0) == connection && l.target == form.database());
+        let state = session.state();
+        form.interrupted = state.leftovers.iter().any(|l| Some(l.connection.0) == connection && l.target == form.database());
+        let open = connection.map(dbee_engine::ConnectionId).map_or(Which::Active, Which::Id);
+        form.schemas =
+            state.connection(open).map(|c| c.catalog.schemas.iter().filter(|s| !s.system).map(|s| s.name.clone()).collect()).unwrap_or_default();
         crate::database_import::draw(ctx, form, &mut view.pick, tags)
     };
     match asked {
@@ -944,7 +951,14 @@ fn import_database(app: &mut DbeeApp, ctx: &egui::Context) {
             app.copy_text(line);
             app.notice_again(Kind::Success, "Copied");
         }
-        Asked::Export(params) => match app.start_or_refused("database.import", params) {
+        Asked::Export(params) => match app.start_or_refused("database.import", params.clone()) {
+            // A replace of rows keeps its form while it runs: a refusal its job ends with before
+            // anything changed opens the dialog again with it ([`import_refused`]).
+            Ok(Some(job)) if params["into"] == "replace" && params.get("schema").is_some() => {
+                if let Some(Dialog::ImportDatabase(form)) = app.view.dialog.take() {
+                    app.view.sent_import = Some((job, form));
+                }
+            }
             Ok(_) => app.view.dialog = None,
             Err(e) => {
                 let kept = match app.view.dialog.as_mut() {
@@ -963,7 +977,41 @@ fn import_database(app: &mut DbeeApp, ctx: &egui::Context) {
 /// it still names that file. `true` when the answer was the dialog's.
 pub(crate) fn inspected(app: &mut DbeeApp, params: &Json, result: &Result<Json, EngineError>) -> bool {
     let Some(Dialog::ImportDatabase(form)) = app.view.dialog.as_mut() else { return false };
-    form.inspected(params["path"].as_str().unwrap_or_default(), result);
+    form.inspected(params["path"].as_str().unwrap_or_default(), params["schema"].as_str(), result);
+    true
+}
+
+/// The errors a replace of rows ends with before anything changed, which its dialog shows: the
+/// file or the catalog refused (`replaceRefused`, but `rowsKept`, found after the rows went and
+/// rolled back), a statement the import does not run (`dumpRefused`), a file cut short.
+fn refused_before_any_change(code: &str, data: &Json) -> bool {
+    match code {
+        "replaceRefused" => data["whatToDo"]["code"] != "rowsKept",
+        "dumpRefused" | "dumpIncomplete" => true,
+        _ => false,
+    }
+}
+
+/// A replace of rows' job `job` ended with `result`: a refusal before anything changed opens its
+/// dialog again, as it was, with the refusal in the engine's words above the buttons, when no
+/// other dialog shows. `true` when it did; the form kept for the job is dropped either way.
+pub(crate) fn import_refused(app: &mut DbeeApp, job: Option<JobId>, result: &Result<Json, EngineError>) -> bool {
+    let Some((sent, _)) = &app.view.sent_import else { return false };
+    if job != Some(*sent) {
+        return false;
+    }
+    let Some((_, mut form)) = app.view.sent_import.take() else { return false };
+    let Err(e) = result else { return false };
+    let data = e.data();
+    if app.view.dialog.is_some() || !refused_before_any_change(e.code(), &data) {
+        return false;
+    }
+    let why = crate::app::notice_text(e);
+    // A refusal's `whatToDo` may repeat its why: said once.
+    let what = data["whatToDo"]["message"].as_str().map(str::trim).filter(|w| !w.is_empty() && !why.starts_with(*w)).map(str::to_owned);
+    form.refusal = Some((why, what));
+    form.refusal_new = true;
+    app.view.dialog = Some(Dialog::ImportDatabase(form));
     true
 }
 

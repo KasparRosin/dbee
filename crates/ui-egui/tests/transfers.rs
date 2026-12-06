@@ -2656,3 +2656,165 @@ fn a_mysqldump_file_imports_into_a_new_mysql_or_mariadb_database() {
         assert_eq!(got, want, "{name}: one database more, the new one");
     }
 }
+
+// ---- Replace the rows of tables from a file of rows, unarmed --------------------------------
+
+/// A file of rows as dbee writes it: three rows of `orders` (partitioned: one in each partition)
+/// and `notes`, for the schema the import names.
+const ROWS_FILE: &str = "-- dbee rows export (PostgreSQL)\n\
+INSERT INTO \"orders\" (\"id\", \"at\", \"note\") VALUES\n  (CAST('10' AS integer), CAST('2025' AS integer), CAST('new' AS text)),\n  (CAST('11' AS integer), CAST('2026' AS integer), CAST('new' AS text));\n\
+INSERT INTO \"notes\" (\"id\", \"b\") VALUES\n  (CAST('20' AS integer), CAST('new' AS text));\n\
+-- dbee rows export complete\n";
+
+/// A new database on `server` (dropped at the end) for [`ROWS_FILE`]: in `sc` the partitioned
+/// `orders` with two partitions, `notes` with a user's trigger and a policy, and `kept`, which the
+/// file does not name; in `sc2` the same tables, `notes` with a rule; in `sc3` the same tables,
+/// `notes` referenced by `refs`.
+fn rows_database(db: &'static dbee_testkit::TestDb, server: &'static dbee_testkit::Server) -> (String, dbee_testkit::DropAtEnd<'static>) {
+    let name = dbee_testkit::unique("m4_rows");
+    let guard = dbee_testkit::DropAtEnd::new(server, [format!("DATABASE IF EXISTS \"{name}\" WITH (FORCE)")]);
+    dbee_testkit::psql(server, &format!("CREATE DATABASE \"{name}\"")).unwrap();
+    for sql in [
+        "CREATE SCHEMA sc",
+        "CREATE TABLE sc.orders (id int, at int, note text) PARTITION BY RANGE (at)",
+        "CREATE TABLE sc.orders_2025 PARTITION OF sc.orders FOR VALUES FROM (2025) TO (2026)",
+        "CREATE TABLE sc.orders_2026 PARTITION OF sc.orders FOR VALUES FROM (2026) TO (2027)",
+        "CREATE TABLE sc.notes (id int PRIMARY KEY, b text)",
+        "CREATE TABLE sc.kept (id int, b text)",
+        "CREATE FUNCTION sc.noop() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN RETURN NULL; END$$",
+        "CREATE TRIGGER audit_notes AFTER INSERT OR DELETE ON sc.notes FOR EACH ROW EXECUTE FUNCTION sc.noop()",
+        "ALTER TABLE sc.notes ENABLE ROW LEVEL SECURITY",
+        "CREATE POLICY own_rows ON sc.notes USING (id > 0)",
+        "INSERT INTO sc.orders VALUES (1, 2025, 'old'), (2, 2026, 'old')",
+        "INSERT INTO sc.notes VALUES (1, 'old')",
+        "INSERT INTO sc.kept VALUES (1, 'kept')",
+        "CREATE SCHEMA sc2",
+        "CREATE TABLE sc2.orders (id int, at int, note text)",
+        "CREATE TABLE sc2.notes (id int PRIMARY KEY, b text)",
+        "CREATE RULE keep_old AS ON DELETE TO sc2.notes DO INSTEAD NOTHING",
+        "INSERT INTO sc2.notes VALUES (5, 'sc2')",
+        "CREATE SCHEMA sc3",
+        "CREATE TABLE sc3.orders (id int, at int, note text)",
+        "CREATE TABLE sc3.notes (id int PRIMARY KEY, b text)",
+        "CREATE TABLE sc3.refs (id int REFERENCES sc3.notes (id))",
+        "INSERT INTO sc3.notes VALUES (7, 'sc3')",
+        "INSERT INTO sc3.refs VALUES (7)",
+    ] {
+        sql_on(db, server, &name, sql);
+    }
+    (name, guard)
+}
+
+/// The rows of every table of [`rows_database`], one line each, read on the server.
+fn every_table(db: &dbee_testkit::TestDb, server: &dbee_testkit::Server, name: &str) -> Vec<String> {
+    let tables = ["sc.orders_2025", "sc.orders_2026", "sc.notes", "sc.kept", "sc2.orders", "sc2.notes", "sc3.orders", "sc3.notes", "sc3.refs"];
+    tables
+        .iter()
+        .map(|t| format!("{t}: {}", sql_on(db, server, name, &format!("SELECT coalesce(string_agg(x::text, ' ' ORDER BY x::text), '') FROM {t} x"))))
+        .collect()
+}
+
+/// SCHEMA's list opened and `schema` picked from it.
+fn choose_schema(ui: &mut Ui, schema: &str) {
+    ui.click("dialog-schema");
+    ui.frame();
+    let item = (0..50).map(|i| format!("dialog-schema-{i}")).find(|id| ui.tag(id).is_some_and(|t| t["value"] == schema));
+    ui.click(&item.unwrap_or_else(|| panic!("`{schema}` in SCHEMA's list")));
+    ui.frame();
+}
+
+/// Unarmed on pg14 and the newest PostgreSQL: a file of rows into the open database. REPLACE
+/// shows SCHEMA on the connection's schema; picked, `sc` is asked of the engine, and every
+/// relation whose rows go (the partitions too), the user's trigger and the policy are on the
+/// screen before REPLACE is on. REPLACE: the notice counts them, the tables hold the file's rows,
+/// and every other table is as it was.
+#[test]
+fn a_rows_replace_lists_what_it_deletes_then_replaces_only_that() {
+    let db = dbee_testkit::require_testdb!();
+    for server in ["pg14", "pgnew"] {
+        let server = db.server(server).unwrap();
+        let (name, _drop) = rows_database(db, server);
+        let before = every_table(db, server, &name);
+        let mut ui = connected_to_target(db, &dbee_testkit::target(server), Some(&name), egui::vec2(1400.0, 900.0));
+        let path = ui.home.home.join("rows.sql");
+        std::fs::write(&path, ROWS_FILE).unwrap();
+        import_file(&mut ui, &path);
+        let facts = ui.value("dialog-file-facts");
+        assert!(facts.as_str().is_some_and(|f| f.ends_with("Data only.")), "{}: {facts}", server.name);
+        ui.click("dialog-into-replace");
+        ui.until("SCHEMA", |ui| ui.tag("dialog-schema").is_some());
+        assert_eq!(ui.value("dialog-schema"), json!("public"), "{}: the connection's schema first", server.name);
+        choose_schema(&mut ui, "sc");
+        let all = json!(["sc.notes", "sc.orders", "sc.orders_2025", "sc.orders_2026"]);
+        ui.until("the relations of sc", |ui| ui.tag("dialog-rows-of").is_some_and(|t| t["value"] == all));
+        assert_eq!(
+            ui.value("dialog-replace-sentence"),
+            json!("Deletes every row of these 4 tables in sc and fills them from the file. Their structure stays.")
+        );
+        assert_eq!(ui.value("dialog-replace-triggers"), json!("These run for every row deleted and added: audit_notes on sc.notes."));
+        assert_eq!(
+            ui.value("dialog-replace-policies"),
+            json!("Row security is off for the import, so these policies don't apply: own_rows on sc.notes.")
+        );
+        ui.until("REPLACE on", |ui| enabled(ui, "dialog-ok"));
+        ui.click("dialog-ok");
+        let ended = |ui: &mut Ui| ui.tag("notice").is_some_and(|n| n["value"].as_str().is_some_and(|s| !s.starts_with("Importing")));
+        ui.until("the replace's notice", ended);
+        assert_eq!(ui.value("notice"), json!("Replaced the rows of 4 tables in sc from rows.sql: 3 rows."), "{}", server.name);
+        drop(ui);
+        let mut want = before.clone();
+        want[0] = "sc.orders_2025: (10,2025,new)".into();
+        want[1] = "sc.orders_2026: (11,2026,new)".into();
+        want[2] = "sc.notes: (20,new)".into();
+        assert_eq!(every_table(db, server, &name), want, "{}: the file's rows, and every other table as it was", server.name);
+    }
+}
+
+/// Unarmed on pg14 and the newest PostgreSQL: SCHEMA changed asks the engine again; a rule on a
+/// table whose rows go turns REPLACE off with the rule's sentence; a key from a table outside the
+/// file is refused at REPLACE in the engine's words, the dialog open again with them, and no
+/// table changed.
+#[test]
+fn a_rule_or_an_outside_key_stops_a_rows_replace_in_the_dialog() {
+    let db = dbee_testkit::require_testdb!();
+    for server in ["pg14", "pgnew"] {
+        let server = db.server(server).unwrap();
+        let (name, _drop) = rows_database(db, server);
+        let before = every_table(db, server, &name);
+        let mut ui = connected_to_target(db, &dbee_testkit::target(server), Some(&name), egui::vec2(1400.0, 900.0));
+        let path = ui.home.home.join("rows.sql");
+        std::fs::write(&path, ROWS_FILE).unwrap();
+        import_file(&mut ui, &path);
+        ui.click("dialog-into-replace");
+        ui.until("SCHEMA", |ui| ui.tag("dialog-schema").is_some());
+        choose_schema(&mut ui, "sc2");
+        ui.until("the rule", |ui| ui.tag("dialog-replace-rule").is_some());
+        assert_eq!(
+            ui.value("dialog-replace-rule"),
+            json!("A rule on sc2.notes (keep_old) changes what a delete does, so dbee won't replace it."),
+            "{}",
+            server.name
+        );
+        assert_eq!(ui.value("dialog-rows-of"), json!(["sc2.notes", "sc2.orders"]));
+        ui.frame();
+        assert!(!enabled(&mut ui, "dialog-ok"), "{}: REPLACE off for a rule", server.name);
+        choose_schema(&mut ui, "sc3");
+        ui.until("the relations of sc3", |ui| ui.tag("dialog-rows-of").is_some_and(|t| t["value"] == json!(["sc3.notes", "sc3.orders"])));
+        assert!(ui.tag("dialog-replace-rule").is_none(), "{}: no rule in sc3", server.name);
+        ui.until("REPLACE on", |ui| enabled(ui, "dialog-ok"));
+        ui.click("dialog-ok");
+        ui.until("the refusal in the dialog", |ui| ui.tag("dialog-refusal").is_some());
+        assert_eq!(dialog(&mut ui), json!("importDatabase"), "{}", server.name);
+        let refusal = ui.value("dialog-refusal");
+        assert!(
+            refusal
+                .as_str()
+                .is_some_and(|r| r.starts_with("The foreign key refs.refs_id_fkey references sc3.notes") && r.ends_with("nothing was imported.")),
+            "{}: the engine's words: {refusal}",
+            server.name
+        );
+        assert_eq!(ui.value("dialog-schema"), json!("sc3"), "{}: as it was", server.name);
+        drop(ui);
+        assert_eq!(every_table(db, server, &name), before, "{}: no table changed", server.name);
+    }
+}

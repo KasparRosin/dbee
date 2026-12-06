@@ -1353,6 +1353,7 @@ dependencies = [
  "log",
  "rfd",
  "serde_json",
+ "tokio",
  "vello_cpu",
  "zbus",
 ]

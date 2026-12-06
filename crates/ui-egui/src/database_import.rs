@@ -36,14 +36,16 @@ use crate::automation::Tags;
 use crate::components::check_list::{self, CheckList, Item as ListItem};
 use crate::components::checkbox::Checkbox;
 use crate::components::dialog::{self, Button};
+use crate::components::dropdown::Dropdown;
 use crate::components::input::{Field, Input, label};
+use crate::components::menu::Item;
 use crate::components::segmented::Segmented;
 use crate::components::tooltip::Hint;
 use crate::connections::tilde;
 use crate::database_dialogs::{Act, Tool, ToolPick, tool_part, tool_says};
 use crate::export_dialog::{FileField, SHORT_WINDOW, TICK_ONE, default_folder};
 use crate::picker::{self, Ask, Wanted};
-use crate::theme::size::{CHECK_LIST_ROWS, CHECK_LIST_SHORT_ROWS, DIALOG_BODY_GAP, FIELD_GAP};
+use crate::theme::size::{CHECK_LIST_ROW_H, CHECK_LIST_ROWS, CHECK_LIST_SHORT_ROWS, DIALOG_BODY_GAP, FIELD_GAP, INSET, RADIUS_CONTROL};
 use crate::theme::{self, Text, Words};
 use crate::tree::thousands;
 
@@ -69,8 +71,11 @@ const OWNERS_PG: &str =
 const OWNERS_NONE: &str = "This file names no owners or grants.";
 const OWNERS_MYSQL: &str = "Off: new views, routines and triggers get you as their definer. On: the file's definers, which must exist here, and your login needs the privilege to create objects for them.";
 const OWNERS_REPLACE: &str = "What the file replaces keeps the owners and grants it has here.";
-/// NAME's width.
+/// NAME's width, and SCHEMA's.
 const NAME_W: f32 = 240.0;
+/// The rows ROWS DELETED shows before it scrolls, and in a short window.
+const ROWS_OF_ROWS: usize = 6;
+const ROWS_OF_SHORT_ROWS: usize = 3;
 
 /// The import database dialog's state.
 #[derive(Debug)]
@@ -106,9 +111,19 @@ pub(crate) struct ImportForm {
     /// An interrupted replace of this database is listed (`State::leftovers`): REPLACE waits for
     /// its UNDO.
     pub(crate) interrupted: bool,
-    /// REPLACE's sentence and the line of what is kept have shown whole in the body's view once
-    /// since the file was read.
+    /// REPLACE's sentence and the line of what is kept (for a file of rows, the list of what it
+    /// deletes) have shown whole in the body's view once since the file was read.
     replace_read: bool,
+    /// A file of rows on PostgreSQL: SCHEMA, the schema its rows go into (the engine's until one
+    /// is picked), and the schema the last read of the file asked for.
+    pub(crate) schema: Option<String>,
+    asked_schema: Option<String>,
+    /// The open connection's own schemas, as the tree lists them, for SCHEMA's list.
+    pub(crate) schemas: Vec<String>,
+    /// Why the engine refused REPLACE before anything changed, in its words, and what to do;
+    /// `refusal_new` until it has been scrolled into view.
+    pub(crate) refusal: Option<(String, Option<String>)>,
+    pub(crate) refusal_new: bool,
 }
 
 impl ImportForm {
@@ -152,6 +167,11 @@ impl ImportForm {
             tool_pick: ToolPick::default(),
             interrupted: false,
             replace_read: false,
+            schema: None,
+            asked_schema: None,
+            schemas: Vec::new(),
+            refusal: None,
+            refusal_new: false,
         }
     }
 
@@ -172,24 +192,47 @@ impl ImportForm {
         self.kind == Some(DbKind::Sqlite)
     }
 
-    /// The path `database.inspectFile` should read now: FILE when it names a file not read yet
-    /// and no read runs. A path the dialog may not look at is left to the engine to read.
-    pub(crate) fn next_read(&mut self) -> Option<PathBuf> {
+    /// The path `database.inspectFile` should read now, and the schema to ask for: FILE when it
+    /// names a file not read yet (the engine's schema) and no read runs; the same file of rows
+    /// again when SCHEMA names another schema than it was read for. A path the dialog may not look
+    /// at is left to the engine to read.
+    pub(crate) fn next_read(&mut self) -> Option<(PathBuf, Option<String>)> {
         let text = self.file.text.trim().to_owned();
-        if text.is_empty() || self.reading.is_some() || self.read.as_deref() == Some(text.as_str()) {
+        if text.is_empty() || self.reading.is_some() {
             return None;
         }
+        if self.read.as_deref() == Some(text.as_str()) {
+            let asked = self.schema.is_some() && self.schema != self.asked_schema && self.replaces().is_some();
+            return asked.then(|| self.file.whole().ok().map(|path| (path, self.schema.clone()))).flatten();
+        }
         let path = self.file.whole().ok()?;
-        (self.file.there() || !self.file.may_look(&path)).then_some(path)
+        (self.file.there() || !self.file.may_look(&path)).then_some((path, None))
     }
 
-    /// The read of FILE started (`job`, or answered at once when `None`).
-    pub(crate) fn reading(&mut self, job: Option<JobId>) {
-        self.read = Some(self.file.text.trim().to_owned());
+    /// The read of FILE for `schema` started (`job`, or answered at once when `None`). Another
+    /// file starts over; the same file read for another schema keeps its facts until the answer.
+    pub(crate) fn reading(&mut self, job: Option<JobId>, schema: Option<String>) {
+        let text = self.file.text.trim().to_owned();
+        if self.read.as_deref() != Some(text.as_str()) {
+            self.facts = None;
+            self.unread = None;
+            self.schema = None;
+        }
+        self.read = Some(text);
         self.reading = job;
-        self.facts = None;
-        self.unread = None;
+        self.asked_schema = schema;
         self.replace_read = false;
+        self.refusal = None;
+    }
+
+    /// What a replace of the file's rows deletes, as the engine said for the schema SCHEMA names.
+    pub(crate) fn replaces(&self) -> Option<Replaces> {
+        self.facts.as_ref().and_then(Replaces::of)
+    }
+
+    /// SCHEMA names another schema than the one the file's facts were read for: their answer waits.
+    fn schema_unread(&self) -> bool {
+        self.replaces().is_some_and(|r| Some(r.schema.as_str()) != self.schema.as_deref())
     }
 
     /// LOOK AGAIN: FILE is read again, and with it the tool it needs.
@@ -198,19 +241,31 @@ impl ImportForm {
         self.facts = None;
         self.unread = None;
         self.replace_read = false;
+        self.refusal = None;
         self.tables.clear();
         self.ticked.clear();
     }
 
-    /// `database.inspectFile` of `path` answered `result`: kept when FILE still names it.
-    pub(crate) fn inspected(&mut self, path: &str, result: &Result<Json, EngineError>) {
-        self.reading = None;
+    /// `database.inspectFile` of `path` for `schema` answered `result`: kept when FILE still
+    /// names it and it was asked for the schema last asked; an answer for an earlier choice of
+    /// SCHEMA is dropped.
+    pub(crate) fn inspected(&mut self, path: &str, schema: Option<&str>, result: &Result<Json, EngineError>) {
         if self.file.path() != Path::new(path) {
+            self.reading = None;
             self.read = None;
             return;
         }
+        if schema != self.asked_schema.as_deref() {
+            return;
+        }
+        self.reading = None;
         match result {
             Ok(facts) => {
+                // The engine's schema is SCHEMA's until another is picked.
+                if let Some(said) = facts["replaces"]["schema"].as_str() {
+                    self.schema = Some(said.to_owned());
+                    self.asked_schema = Some(said.to_owned());
+                }
                 self.tables = facts["tables"]
                     .as_array()
                     .map(|t| t.iter().filter_map(|t| Some((t["schema"].as_str()?.to_owned(), t["table"].as_str()?.to_owned()))).collect())
@@ -258,6 +313,14 @@ impl ImportForm {
         if into == "replace" && self.interrupted {
             return Some(format!("An earlier import into {} was interrupted: undo it first.", self.database));
         }
+        if into == "replace" && self.schema_unread() {
+            return Some(format!("Reading what the file replaces in {}…", self.schema.as_deref().unwrap_or_default()));
+        }
+        if into == "replace"
+            && let Some(rule) = self.replaces().and_then(|r| rule_line(&r))
+        {
+            return Some(rule.to_string());
+        }
         if into == "new" && !self.sqlite() && self.name.trim().is_empty() {
             return Some(NO_NAME.to_owned());
         }
@@ -286,7 +349,11 @@ impl ImportForm {
             ("new", true) => params["file"] = json!(self.target.whole().map_err(str::to_owned)?),
             ("new", false) => params["name"] = json!(self.name.trim()),
             _ if self.mysql() => params["database"] = json!(self.database),
-            _ => {}
+            _ => {
+                if let Some(schema) = self.schema.as_ref().filter(|_| self.replaces().is_some()) {
+                    params["schema"] = json!(schema);
+                }
+            }
         }
         if let Some(tables) = self.narrowed() {
             params["tables"] = Json::Array(tables);
@@ -440,6 +507,101 @@ pub(crate) fn replace_sentence(facts: &Json, database: &str, ticked: Option<usiz
         .plain(" stays.")
 }
 
+/// What a replace of a file's rows deletes on PostgreSQL, from `database.inspectFile`'s
+/// `replaces`: the schema it was read for, every relation whose rows go (`schema.name`, partitions
+/// among them), and the user's triggers, rules and policies on them, each list as long as the
+/// engine lists it with its whole count.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Replaces {
+    pub(crate) schema: String,
+    pub(crate) rows_of: Vec<String>,
+    triggers: Vec<(String, String)>,
+    trigger_count: u64,
+    rules: Vec<(String, String)>,
+    policies: Vec<(String, String)>,
+    policy_count: u64,
+}
+
+impl Replaces {
+    /// The `replaces` of a file's facts; `None` when the engine gave none.
+    pub(crate) fn of(facts: &Json) -> Option<Replaces> {
+        let r = facts.get("replaces").filter(|r| r.is_object())?;
+        let names = |k: &str| -> Vec<String> {
+            r[k].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect()).unwrap_or_default()
+        };
+        let on = |k: &str| -> Vec<(String, String)> {
+            r[k].as_array()
+                .map(|a| a.iter().filter_map(|v| Some((v["name"].as_str()?.to_owned(), v["table"].as_str()?.to_owned()))).collect())
+                .unwrap_or_default()
+        };
+        let (triggers, rules, policies) = (on("triggers"), on("rules"), on("policies"));
+        let count = |k: &str, listed: usize| r[k].as_u64().unwrap_or(0).max(listed as u64);
+        Some(Replaces {
+            schema: r["schema"].as_str().unwrap_or_default().to_owned(),
+            rows_of: names("rowsOf"),
+            trigger_count: count("triggerCount", triggers.len()),
+            policy_count: count("policyCount", policies.len()),
+            triggers,
+            rules,
+            policies,
+        })
+    }
+}
+
+/// What REPLACE of a file of rows does: `Deletes every row of these 3 tables in public and fills
+/// them from the file. Their structure stays.`, counting every relation whose rows go.
+pub(crate) fn rows_sentence(r: &Replaces) -> Words {
+    let (what, them, its) = match r.rows_of.len() {
+        1 => ("this table".to_owned(), "it", "Its"),
+        n => (format!("these {} tables", thousands(n as u64)), "them", "Their"),
+    };
+    Words::from(format!("Deletes every row of {what} in "))
+        .name(r.schema.as_str())
+        .plain(format!(" and fills {them} from the file. {its} structure stays."))
+}
+
+/// `after` and then `` `name` on `table` `` for each of `listed`, joined by commas, `and N more`
+/// past them up to `count`, and a full stop.
+fn named_on(after: &str, listed: &[(String, String)], count: u64) -> Words {
+    let mut w = Words::from(after);
+    for (i, (name, table)) in listed.iter().enumerate() {
+        if i > 0 {
+            w = w.plain(", ");
+        }
+        w = w.name(name.as_str()).plain(" on ").name(table.as_str());
+    }
+    let more = count.saturating_sub(listed.len() as u64);
+    if more > 0 {
+        w = w.plain(format!(" and {} more", thousands(more)));
+    }
+    w.plain(".")
+}
+
+/// The user's triggers on the relations whose rows go: they run for each row deleted and added.
+pub(crate) fn triggers_line(r: &Replaces) -> Option<Words> {
+    (r.trigger_count > 0).then(|| named_on("These run for every row deleted and added: ", &r.triggers, r.trigger_count))
+}
+
+/// The policies on those relations: row security is off for the import.
+pub(crate) fn policies_line(r: &Replaces) -> Option<Words> {
+    (r.policy_count > 0).then(|| named_on("Row security is off for the import, so these policies don't apply: ", &r.policies, r.policy_count))
+}
+
+/// A rule on a relation whose rows go: the engine refuses the replace, and this says why.
+pub(crate) fn rule_line(r: &Replaces) -> Option<Words> {
+    let (name, table) = r.rules.first()?;
+    Some(
+        Words::from("A rule on ")
+            .name(table.as_str())
+            .plain(" (")
+            .name(name.as_str())
+            .plain(") changes what a delete does, so dbee won't replace it."),
+    )
+}
+
+/// What to do about a rule.
+const RULE_WHAT_TO_DO: &str = "Drop the rule, or import into a new database.";
+
 /// `a`, `a and b`, `a, b and c`.
 pub(crate) fn and_list(parts: &[String]) -> String {
     match parts {
@@ -550,6 +712,7 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut ImportForm, pickers: &mut pic
         // INTO just chosen: NAME, or what REPLACE drops, comes into view, also in a short window.
         let chosen_now = into != form.into;
         form.into = into;
+        let rows = form.replaces();
         match form.into {
             Some("new") if form.sqlite() => {
                 ui.add_space(DIALOG_BODY_GAP);
@@ -577,6 +740,11 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut ImportForm, pickers: &mut pic
                     field.input.scroll_to_me(None);
                 }
             }
+            Some(_) if rows.is_some() => {
+                if let Some(r) = &rows {
+                    rows_replace(ui, form, r, chosen_now, short, tags);
+                }
+            }
             Some(_) => {
                 ui.add_space(DIALOG_BODY_GAP);
                 let narrowed = form.narrowed().map(|t| t.len());
@@ -593,7 +761,7 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut ImportForm, pickers: &mut pic
                 if chosen_now {
                     r.scroll_to_me(None);
                 }
-                if ui.clip_rect().contains_rect(said.rect.union(r.rect)) {
+                if seen(ui, said.rect.union(r.rect)) {
                     form.replace_read = true;
                 }
             }
@@ -634,6 +802,20 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut ImportForm, pickers: &mut pic
         }
         if !first {
             tool_part(ui, &says, None, tags, &mut asked);
+        }
+        // What the engine refused REPLACE for, above the buttons, in its words.
+        if let Some((why, what)) = form.refusal.clone() {
+            ui.add_space(DIALOG_BODY_GAP);
+            let r = ui.add(egui::Label::new(Text::Body.rich(why.as_str()).color(t.danger)).wrap());
+            tags.tag_value("dialog-refusal", &r, why.as_str());
+            if let Some(what) = &what {
+                ui.add_space(4.0);
+                let w = ui.add(egui::Label::new(Text::Small.rich(what.as_str()).color(t.text_muted)).wrap());
+                tags.tag_value("dialog-refusal-what-to-do", &w, what.as_str());
+            }
+            if std::mem::take(&mut form.refusal_new) {
+                r.scroll_to_me(None);
+            }
         }
         buttons[0].enabled = form.off().is_none() && says.off.is_none() && (!replace || form.replace_read);
     });
@@ -684,6 +866,103 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut ImportForm, pickers: &mut pic
         Some(0) => run(form),
         _ if enter && live => run(form),
         _ => asked,
+    }
+}
+
+/// Whether `rect` lies whole in the part of `ui` the user sees: a sizing pass, which draws
+/// nothing, never counts.
+fn seen(ui: &egui::Ui, rect: egui::Rect) -> bool {
+    !ui.is_sizing_pass() && ui.is_visible() && ui.clip_rect().intersect(ui.ctx().content_rect()).contains_rect(rect)
+}
+
+/// REPLACE of a file of rows on PostgreSQL: SCHEMA, the sentence, ROWS DELETED (every relation
+/// whose rows go), the user's triggers and policies on them or the rule that stops it, and the
+/// kept line. While SCHEMA's answer is read they dim; REPLACE waits until the sentence and the
+/// list have been whole in view once.
+fn rows_replace(ui: &mut egui::Ui, form: &mut ImportForm, r: &Replaces, chosen_now: bool, short: bool, tags: &mut Tags) {
+    let t = theme::tokens(ui.ctx());
+    ui.add_space(DIALOG_BODY_GAP);
+    label(ui, "Schema", |_| {});
+    let shown = form.schema.clone().unwrap_or_default();
+    let mut names = form.schemas.clone();
+    if !shown.is_empty() && !names.contains(&shown) {
+        names.insert(0, shown.clone());
+    }
+    let mut chosen = None;
+    let combo = Dropdown::new("dbee-import-schema", &shown).width(NAME_W).list_height(320.0).show(ui, |ui| {
+        for (i, name) in names.iter().enumerate() {
+            let item = ui.add(Item::new(name).choice(Some(*name == shown)));
+            tags.tag_value_as(&format!("dialog-schema-{i}"), &item, name.as_str(), true);
+            if item.clicked() {
+                chosen = Some(name.clone());
+                ui.close();
+            }
+        }
+    });
+    tags.tag_value("dialog-schema", &combo.response, shown.as_str());
+    if let Some(name) = chosen.filter(|name| *name != shown) {
+        form.schema = Some(name);
+        form.refusal = None;
+        form.replace_read = false;
+    }
+    let unread = form.schema_unread();
+    ui.add_space(FIELD_GAP);
+    let (said, list) = ui
+        .scope(|ui| {
+            if unread {
+                ui.multiply_opacity(0.5);
+            }
+            let sentence = rows_sentence(r);
+            let said = ui.add(egui::Label::new(sentence.job(t.text)).wrap());
+            tags.tag_value("dialog-replace-sentence", &said, sentence.to_string());
+            ui.add_space(FIELD_GAP);
+            label(ui, &format!("Rows deleted · {}", thousands(r.rows_of.len() as u64)), |_| {});
+            let most = if short { ROWS_OF_SHORT_ROWS } else { ROWS_OF_ROWS };
+            let height = r.rows_of.len().clamp(1, most) as f32 * CHECK_LIST_ROW_H + 2.0;
+            let (outer, list) = ui.allocate_exact_size(egui::vec2(ui.available_width(), height), egui::Sense::hover());
+            ui.painter().rect_filled(outer, egui::CornerRadius::same(RADIUS_CONTROL), t.card);
+            let inner = outer.shrink(1.0);
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(egui::Layout::top_down(egui::Align::Min)));
+            child.set_clip_rect(inner.intersect(ui.clip_rect()));
+            egui::ScrollArea::vertical().id_salt("dbee-import-rows-of").auto_shrink(false).max_height(inner.height()).show(&mut child, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                for name in &r.rows_of {
+                    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), CHECK_LIST_ROW_H), egui::Sense::hover());
+                    if ui.is_rect_visible(rect) {
+                        let galley = ui.painter().layout_job(Text::Data.job(name, t.text));
+                        let at = egui::pos2(rect.left() + INSET, rect.center().y - galley.size().y / 2.0);
+                        ui.painter().with_clip_rect(rect.intersect(ui.clip_rect())).galley(at, galley, t.text);
+                    }
+                }
+            });
+            tags.tag_value("dialog-rows-of", &list, json!(r.rows_of));
+            if let Some(rule) = rule_line(r) {
+                ui.add_space(FIELD_GAP);
+                let w = ui.add(egui::Label::new(rule.small_job(t.danger)).wrap());
+                tags.tag_value("dialog-replace-rule", &w, rule.to_string());
+                ui.add(egui::Label::new(Text::Small.rich(RULE_WHAT_TO_DO).color(t.text_muted)).wrap());
+            } else if let Some(run) = triggers_line(r) {
+                ui.add_space(FIELD_GAP);
+                let w = ui.add(egui::Label::new(run.small_job(t.text)).wrap());
+                tags.tag_value("dialog-replace-triggers", &w, run.to_string());
+            }
+            if let Some(off) = policies_line(r) {
+                ui.add_space(FIELD_GAP);
+                let w = ui.add(egui::Label::new(off.small_job(t.text_muted)).wrap());
+                tags.tag_value("dialog-replace-policies", &w, off.to_string());
+            }
+            ui.add_space(FIELD_GAP);
+            let k = ui.add(egui::Label::new(Text::Small.rich(KEPT).color(t.text_muted)).wrap());
+            tags.tag_value("dialog-replace-kept", &k, KEPT);
+            (said.rect, outer)
+        })
+        .inner;
+    // REPLACE just chosen: SCHEMA, the sentence and the list come into view, also in a short window.
+    if chosen_now {
+        ui.scroll_to_rect(said.union(list), None);
+    }
+    if !unread && seen(ui, said.union(list)) {
+        form.replace_read = true;
     }
 }
 
@@ -794,10 +1073,10 @@ mod tests {
         assert_eq!(form.next_read(), None, "no file there yet");
         std::fs::write(&path, b"PGDMP").unwrap();
         form.file.forget();
-        assert_eq!(form.next_read(), Some(path.clone()));
-        form.reading(None);
+        assert_eq!(form.next_read(), Some((path.clone(), None)));
+        form.reading(None, None);
         assert_eq!(form.next_read(), None, "read once");
-        form.inspected(&path.display().to_string(), &Ok(archive()));
+        form.inspected(&path.display().to_string(), None, &Ok(archive()));
         assert_eq!(form.params(), Err(CHOOSE_INTO.to_owned()), "nothing chosen at first");
         form.into = Some("new");
         let p = form.params().unwrap();
@@ -820,7 +1099,7 @@ mod tests {
         let path = home.home.join("app.sql");
         std::fs::write(&path, b"-- MySQL dump").unwrap();
         form.file.text = path.display().to_string();
-        form.inspected(&path.display().to_string(), &Ok(plain()));
+        form.inspected(&path.display().to_string(), None, &Ok(plain()));
         form.into = Some("replace");
         assert!(form.params().is_ok(), "nothing listed: REPLACE may run");
         form.interrupted = true;
@@ -828,5 +1107,124 @@ mod tests {
         form.into = Some("new");
         form.name = "app_copy".into();
         assert!(form.params().is_ok(), "a new database is not held up");
+    }
+
+    /// A file of rows for the open PostgreSQL database, as `database.inspectFile` reads it for
+    /// `schema`: what its replace deletes, and what of the user's is on those tables.
+    fn rows(schema: &str) -> Json {
+        let mut f = plain();
+        f["dataOnly"] = json!(true);
+        f["replaces"] = json!({
+            "schema": schema, "tables": ["orders", "notes"],
+            "rowsOf": [format!("{schema}.notes"), format!("{schema}.orders"), format!("{schema}.orders_2025")],
+            "triggers": [{ "table": format!("{schema}.notes"), "name": "audit_notes" }], "triggerCount": 1,
+            "rules": [], "ruleCount": 0,
+            "policies": [{ "table": format!("{schema}.notes"), "name": "own_rows" }], "policyCount": 1,
+        });
+        f
+    }
+
+    /// The sentence counts every relation whose rows go, partitions among them; one is `this table`.
+    #[test]
+    fn the_rows_sentence_counts_every_relation_whose_rows_go() {
+        let r = Replaces::of(&rows("sc")).unwrap();
+        assert_eq!(rows_sentence(&r).to_string(), "Deletes every row of these 3 tables in sc and fills them from the file. Their structure stays.");
+        let mut one = rows("sc");
+        one["replaces"]["rowsOf"] = json!(["sc.notes"]);
+        let r = Replaces::of(&one).unwrap();
+        assert_eq!(rows_sentence(&r).to_string(), "Deletes every row of this table in sc and fills it from the file. Its structure stays.");
+        assert!(Replaces::of(&plain()).is_none(), "no replaces: no list");
+    }
+
+    /// Triggers and policies are named with their tables; past the ones the engine lists, the
+    /// count says how many more.
+    #[test]
+    fn triggers_and_policies_are_named_and_counted() {
+        let r = Replaces::of(&rows("sc")).unwrap();
+        assert_eq!(triggers_line(&r).map(|w| w.to_string()).as_deref(), Some("These run for every row deleted and added: audit_notes on sc.notes."));
+        assert_eq!(
+            policies_line(&r).map(|w| w.to_string()).as_deref(),
+            Some("Row security is off for the import, so these policies don't apply: own_rows on sc.notes.")
+        );
+        let mut many = rows("sc");
+        many["replaces"]["triggers"] = json!([{ "table": "sc.a", "name": "t1" }, { "table": "sc.b", "name": "t2" }]);
+        many["replaces"]["triggerCount"] = json!(105);
+        many["replaces"]["policies"] = json!([]);
+        many["replaces"]["policyCount"] = json!(0);
+        let r = Replaces::of(&many).unwrap();
+        assert_eq!(
+            triggers_line(&r).map(|w| w.to_string()).as_deref(),
+            Some("These run for every row deleted and added: t1 on sc.a, t2 on sc.b and 103 more.")
+        );
+        assert!(policies_line(&r).is_none(), "no policy: no line");
+    }
+
+    /// A rule on a relation whose rows go turns REPLACE off with the rule's sentence.
+    #[test]
+    fn a_rule_turns_replace_off_and_says_why() {
+        let home = dbee_testkit::temp_home(None, None);
+        let data = json!({ "connection": 1, "database": "shop", "folder": home.home });
+        let mut form = ImportForm::new(&data, Some(DbKind::Postgres), ("Shop local", "PostgreSQL 14.25"), "", None, None);
+        let path = home.home.join("rows.sql");
+        std::fs::write(&path, b"-- dbee rows export (PostgreSQL)").unwrap();
+        form.file.text = path.display().to_string();
+        let mut f = rows("sc");
+        f["replaces"]["rules"] = json!([{ "table": "sc.notes", "name": "keep_old" }]);
+        f["replaces"]["ruleCount"] = json!(1);
+        form.reading(None, None);
+        form.inspected(&path.display().to_string(), None, &Ok(f));
+        form.into = Some("replace");
+        let rule = "A rule on sc.notes (keep_old) changes what a delete does, so dbee won't replace it.";
+        assert_eq!(form.params(), Err(rule.to_owned()));
+    }
+
+    /// SCHEMA starts on the engine's schema; another one is asked of the engine again, REPLACE
+    /// waits for its answer, an answer for an earlier choice is dropped, and the params name the
+    /// schema.
+    #[test]
+    fn another_schema_is_asked_again_and_named_in_the_params() {
+        let home = dbee_testkit::temp_home(None, None);
+        let data = json!({ "connection": 1, "database": "shop", "folder": home.home });
+        let mut form = ImportForm::new(&data, Some(DbKind::Postgres), ("Shop local", "PostgreSQL 14.25"), "", None, None);
+        let path = home.home.join("rows.sql");
+        std::fs::write(&path, b"-- dbee rows export (PostgreSQL)").unwrap();
+        let shown = path.display().to_string();
+        form.file.text = shown.clone();
+        assert_eq!(form.next_read(), Some((path.clone(), None)), "the engine's schema first");
+        form.reading(None, None);
+        form.inspected(&shown, None, &Ok(rows("public")));
+        assert_eq!(form.schema.as_deref(), Some("public"), "the engine's schema chosen");
+        assert_eq!(form.next_read(), None, "nothing to ask");
+        form.into = Some("replace");
+        assert_eq!(form.params().map(|p| p["schema"].clone()), Ok(json!("public")));
+        form.schema = Some("sc".into());
+        assert_eq!(form.next_read(), Some((path.clone(), Some("sc".into()))), "asked again");
+        form.reading(None, Some("sc".into()));
+        assert_eq!(form.params(), Err("Reading what the file replaces in sc…".to_owned()));
+        form.inspected(&shown, Some("public"), &Ok(rows("public")));
+        assert!(form.params().is_err(), "an answer for an earlier choice is dropped");
+        form.inspected(&shown, Some("sc"), &Ok(rows("sc")));
+        assert_eq!(form.params().map(|p| p["schema"].clone()), Ok(json!("sc")));
+        assert_eq!(form.replaces().map(|r| r.rows_of.len()), Some(3));
+    }
+
+    /// REPLACE waits for what it deletes to be seen: a sizing pass lays the body out without
+    /// drawing it, so what it holds never counts as seen there, nor outside the window.
+    #[test]
+    fn a_sizing_pass_never_counts_as_seen() {
+        let ctx = egui::Context::default();
+        let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(640.0, 420.0))), ..Default::default() };
+        let mut said = Vec::new();
+        let mut out = ctx.run_ui(input, |ui| {
+            said.clear();
+            let inside = egui::Rect::from_min_size(egui::pos2(20.0, 20.0), egui::vec2(100.0, 40.0));
+            said.push(("shown", seen(ui, inside)));
+            ui.scope_builder(egui::UiBuilder::new().sizing_pass(), |ui| said.push(("sizing pass", seen(ui, inside))));
+            ui.scope_builder(egui::UiBuilder::new().invisible(), |ui| said.push(("invisible", seen(ui, inside))));
+            said.push(("below the window", seen(ui, inside.translate(egui::vec2(0.0, 600.0)))));
+        });
+        // No painter takes the font atlas here.
+        out.textures_delta.clear();
+        assert_eq!(said, [("shown", true), ("sizing pass", false), ("invisible", false), ("below the window", false)]);
     }
 }
