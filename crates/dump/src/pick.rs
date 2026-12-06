@@ -310,6 +310,28 @@ mod tests {
         assert_eq!(named, ["v", "nope"]);
     }
 
+    /// Many entries belonging to a picked table that each reach, through a long chain of
+    /// functions, a view that is not picked: each is left out, and the pick answers in time,
+    /// the chain walked once rather than once for each entry.
+    #[test]
+    fn a_long_chain_to_an_unpicked_view_is_walked_once() {
+        const N: i64 = 10_000;
+        let mut toc = vec![e(1, "SCHEMA", "", "s", &[]), e(2, "TABLE", "s", "t", &[1]), e(3, "VIEW", "s", "v", &[1])];
+        let chain = 10;
+        for i in 0..N {
+            let next = if i + 1 < N { chain + i + 1 } else { 3 };
+            toc.push(e(chain + i, "FUNCTION", "s", &format!("f{i}"), &[next]));
+        }
+        let comments = chain + N;
+        for i in 0..N {
+            toc.push(e(comments + i, "COMMENT", "s", &format!("c{i}"), &[2, chain]));
+        }
+        let started = std::time::Instant::now();
+        let p = pick(&toc, &[("s", "t")]).unwrap();
+        assert!(started.elapsed() < std::time::Duration::from_secs(3), "{:?}", started.elapsed());
+        assert_eq!(ids(&p.list), [2]);
+    }
+
     proptest::proptest! {
         /// Any table of contents (dependencies in circles, on entries it lacks, on themselves)
         /// and any pick: an answer, no panic; every listed id is one of the archive's.
