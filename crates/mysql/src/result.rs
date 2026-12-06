@@ -1,7 +1,7 @@
 //! The server's answer to a command: OK and ERR packets, and result sets with their rows.
 
 use dbee_core::{Cell, Column, DatabaseAfter, ResultSet, TypeClass};
-use dbee_driver::transfer::{BATCH_BYTES, BATCH_ROWS, RowsMsg, RowsOut};
+use dbee_driver::transfer::{Batcher, RowsMsg, RowsOut, STREAM_ROW_BYTES};
 use dbee_driver::{DbError, Limits, ROW_COST, cell_cost, column_cost, kept_text};
 use mysql_common::constants::{CapabilityFlags, SessionStateType, StatusFlags};
 use mysql_common::io::ParseBuf;
@@ -311,23 +311,29 @@ fn row_cells<'p>(packet: &'p [u8], count: usize, classes: impl Iterator<Item = T
     Ok((cells, bytes))
 }
 
-/// The most one streamed row may hold, as [`cell_cost`] counts it, and the largest row packet a
-/// stream reads: what a query tab keeps of a whole result ([`dbee_driver::QUERY_LIMITS`]).
-const STREAM_ROW_BYTES: usize = dbee_driver::QUERY_LIMITS.max_bytes;
+/// What a stream holds itself to: the most one row may hold, as [`cell_cost`] counts it (also the
+/// largest row packet it reads), and the most the result's columns may hold, as [`column_cost`]
+/// counts them.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct StreamCaps {
+    pub(crate) row: usize,
+    pub(crate) columns: usize,
+}
 
-/// The most a streamed result's columns may hold, as [`column_cost`] counts them: as much as a
-/// query tab's whole result.
-const STREAM_COLUMN_BYTES: usize = dbee_driver::QUERY_LIMITS.max_bytes;
+/// A stream's caps: a row and the columns may each hold what a query tab keeps of a whole result
+/// ([`dbee_driver::QUERY_LIMITS`]).
+pub(crate) const STREAM_LIMITS: StreamCaps = StreamCaps { row: STREAM_ROW_BYTES, columns: dbee_driver::QUERY_LIMITS.max_bytes };
 
 /// Read the answer to a command as a stream into `out`: the one result set's columns
-/// first, then its rows in batches of at most [`BATCH_ROWS`] rows and [`BATCH_BYTES`], as
+/// first, then its rows in batches of at most [`BATCH_ROWS`](dbee_driver::transfer::BATCH_ROWS) rows and
+/// [`BATCH_BYTES`](dbee_driver::transfer::BATCH_BYTES), as
 /// [`cell_cost`] counts them, a larger row a batch of its own. While `out` is full this waits,
 /// reading nothing more from the socket, so TCP holds the server back: besides the messages in
 /// `out`, it holds the batch it fills and one row. The rows it sent, once the answer is read to
 /// its end.
 ///
-/// The caps are per row and per result's columns, not per result: a row over
-/// [`STREAM_ROW_BYTES`], its packet included, or columns over [`STREAM_COLUMN_BYTES`] end it in
+/// The caps ([`STREAM_LIMITS`]) are per row and per result's columns, not per result: a row over its
+/// cap, its packet's header included, or columns over theirs end it in
 /// [`DbError::Other`], with the rest of the answer unread. An answer of no result set, or of more
 /// than one (dbee never sets `CLIENT_MULTI_STATEMENTS`, so only a `CALL` can return two), is
 /// [`Streamed::Refused`] once all of it is read, later results unkept. An ERR packet ends it
@@ -341,6 +347,19 @@ pub(crate) async fn stream_result(
     extended_metadata: bool,
     out: &RowsOut,
     said: &mut Said,
+) -> Result<Streamed, DbError> {
+    stream_result_within(p, caps, flavor, extended_metadata, out, said, STREAM_LIMITS).await
+}
+
+/// [`stream_result`] held to `limits`.
+async fn stream_result_within(
+    p: &mut Packets,
+    caps: CapabilityFlags,
+    flavor: Flavor,
+    extended_metadata: bool,
+    out: &RowsOut,
+    said: &mut Said,
+    limits: StreamCaps,
 ) -> Result<Streamed, DbError> {
     let mut sent = None;
     let mut more_sets = false;
@@ -362,7 +381,7 @@ pub(crate) async fn stream_result(
                 status
             }
             _ => {
-                let (rows, status, mode) = stream_rows(p, &first, caps, flavor, extended_metadata, out).await?;
+                let (rows, status, mode) = stream_rows(p, &first, caps, flavor, extended_metadata, out, limits).await?;
                 sent = Some(rows);
                 said.note(mode, status);
                 status
@@ -396,6 +415,7 @@ async fn stream_rows(
     flavor: Flavor,
     extended_metadata: bool,
     out: &RowsOut,
+    limits: StreamCaps,
 ) -> Result<(u64, StatusFlags, ModeReport), DbError> {
     let count = column_count(first)?;
     let mut columns = Vec::new();
@@ -403,46 +423,34 @@ async fn stream_rows(
     for _ in 0..count {
         let column = next_column(p, extended_metadata).await?;
         bytes = bytes.saturating_add(column_cost(&column));
-        if bytes > STREAM_COLUMN_BYTES {
-            return Err(DbError::Other(format!("the result's columns hold more than {}", dbee_driver::size_text(STREAM_COLUMN_BYTES))));
+        if bytes > limits.columns {
+            return Err(DbError::Other(format!("the result's columns hold more than {}", dbee_driver::size_text(limits.columns))));
         }
         columns.push(column);
     }
     let old_eof = end_of_columns(p, caps).await?;
     let classes: Vec<TypeClass> = columns.iter().map(|c| c.class).collect();
     out.send(RowsMsg::Columns(columns)).await?;
-    let mut rows: u64 = 0;
-    let mut batch: Vec<Vec<Cell>> = Vec::new();
-    let mut batch_bytes: usize = 0;
+    let mut batcher = Batcher::with_row_cap(limits.row);
     loop {
         // The packet goes before the batch is sent: only its cells are held while waiting.
         let (row, row_bytes) = {
-            let packet = p.read_up_to(STREAM_ROW_BYTES, "row").await?;
+            let packet = p.read_up_to(limits.row, "row").await?;
             if packet.first() == Some(&0xFF) {
                 return Err(errors::from_err_packet(&packet, caps, flavor));
             }
             if let Some((status, _, mode)) = rows_end(&packet, caps, old_eof)? {
-                if !batch.is_empty() {
+                if let Some(batch) = batcher.rest() {
                     out.send(RowsMsg::Batch(batch)).await?;
                 }
-                return Ok((rows, status, mode));
+                return Ok((batcher.rows(), status, mode));
             }
             let (cells, row_bytes) = row_cells(&packet, count, classes.iter().copied())?;
-            if row_bytes > STREAM_ROW_BYTES {
-                return Err(DbError::Other(format!("the server sent a row larger than {}", dbee_driver::size_text(STREAM_ROW_BYTES))));
-            }
+            batcher.admit(row_bytes)?;
             (cells.into_iter().map(|cell| cell.map(CellText::into_string)).collect::<Vec<Cell>>(), row_bytes)
         };
-        if !batch.is_empty() && batch_bytes.saturating_add(row_bytes) > BATCH_BYTES {
-            out.send(RowsMsg::Batch(std::mem::take(&mut batch))).await?;
-            batch_bytes = 0;
-        }
-        batch.push(row);
-        batch_bytes = batch_bytes.saturating_add(row_bytes);
-        rows = rows.saturating_add(1);
-        if batch.len() >= BATCH_ROWS {
-            out.send(RowsMsg::Batch(std::mem::take(&mut batch))).await?;
-            batch_bytes = 0;
+        if let Some(batch) = batcher.push(row, row_bytes) {
+            out.send(RowsMsg::Batch(batch)).await?;
         }
     }
 }
@@ -474,7 +482,7 @@ fn parse_row(payload: &[u8], count: usize) -> Result<Vec<Option<&[u8]>>, DbError
 pub(crate) mod tests {
     use proptest::prelude::*;
 
-    use dbee_driver::transfer::BATCHES_IN_FLIGHT;
+    use dbee_driver::transfer::{BATCH_ROWS, BATCHES_IN_FLIGHT};
 
     use super::*;
     use crate::wire::tests::{frame, packets};
@@ -953,6 +961,54 @@ pub(crate) mod tests {
         drop(out);
         let batches: Vec<RowsMsg> = sent(&mut rx).await.into_iter().filter(|m| matches!(m, RowsMsg::Batch(_))).collect();
         assert_eq!(batches, [RowsMsg::Batch(vec![vec![Some("x".into())]]), RowsMsg::Batch(vec![vec![Some("x".into())]])]);
+    }
+
+    /// [`stream_of`] held to `limits`; what the reader got.
+    async fn stream_within(input: Vec<u8>, limits: StreamCaps) -> (Result<Streamed, DbError>, Vec<RowsMsg>) {
+        let (out, mut rx) = RowsOut::channel();
+        let (mut p, _) = packets(input);
+        let ended = stream_result_within(&mut p, STREAM_CAPS, Flavor::MySql, false, &out, &mut Said::default(), limits).await;
+        drop(out);
+        (ended, sent(&mut rx).await)
+    }
+
+    #[tokio::test]
+    async fn a_streamed_row_over_the_cap_is_refused_from_its_header() {
+        let limits = StreamCaps { row: 100, columns: dbee_driver::QUERY_LIMITS.max_bytes };
+        // A row packet whose header says 1000 bytes, and 10 of them sent: reading them would end
+        // in a lost connection, so the refusal comes from the header alone.
+        let head = [frame(&[1], 0), frame(&column_def_of("c", VAR_STRING), 1)].concat();
+        let forged = [&head[..], &[0xE8, 0x03, 0x00, 2], &[b'v'; 10]].concat();
+        let (ended, got) = stream_within(forged, limits).await;
+        assert_eq!(ended, Err(DbError::Other("the server sent a row larger than 100 bytes".into())));
+        assert!(matches!(&got[..], [RowsMsg::Columns(_)]), "no rows: {got:?}");
+        // A packet under the cap whose cells, as kept, are over it: refused before it is built.
+        let value = [b'v'; 90];
+        let (ended, got) = stream_within(result_set_of("c", VAR_STRING, &[&value[..]]), limits).await;
+        assert_eq!(ended, Err(DbError::Other("a row of the result holds more than 100 bytes, more than one row may hold".into())));
+        assert!(matches!(&got[..], [RowsMsg::Columns(_)]), "no rows: {got:?}");
+        // The same row under the stream's own caps.
+        let (ended, _) = stream_within(result_set_of("c", VAR_STRING, &[&value[..]]), STREAM_LIMITS).await;
+        assert_eq!(ended, Ok(Streamed::Rows(1)));
+    }
+
+    #[tokio::test]
+    async fn streamed_columns_over_the_cap_are_refused() {
+        let one = column_cost(&{
+            let (mut p, _) = packets(frame(&column_def_of("c", VAR_STRING), 0));
+            next_column(&mut p, false).await.unwrap()
+        });
+        let input = || {
+            let payloads =
+                [vec![2], column_def_of("c", VAR_STRING), column_def_of("c", VAR_STRING), vec![1, b'x', 1, b'y'], vec![0xFE, 0, 0, 2, 0, 0, 0]];
+            payloads.iter().enumerate().map(|(i, p)| frame(p, u8::try_from(i).unwrap())).collect::<Vec<_>>().concat()
+        };
+        let (ended, got) = stream_within(input(), StreamCaps { row: STREAM_ROW_BYTES, columns: 2 * one - 1 }).await;
+        let Err(DbError::Other(e)) = ended else { panic!("{ended:?}") };
+        assert!(e.starts_with("the result's columns hold more than "), "{e}");
+        assert!(got.is_empty(), "nothing sent: {got:?}");
+        let (ended, _) = stream_within(input(), StreamCaps { row: STREAM_ROW_BYTES, columns: 2 * one }).await;
+        assert_eq!(ended, Ok(Streamed::Rows(1)));
     }
 
     #[tokio::test]
