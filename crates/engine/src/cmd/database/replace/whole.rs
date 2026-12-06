@@ -122,6 +122,7 @@ pub(super) async fn run(plan: &Replace, facts: &Inspected, side: SideConnect, st
         return Err(crate::cmd::bad(format!("the file makes more than {WHOLE_OBJECTS_MAX} objects")).into());
     }
     let conn = side.open(Purpose::Transfer, stop).await.map_err(|e| db_failed(&e.into_db_error()))?;
+    super::catalog_path(conn.as_ref()).await?;
     no_outside_dependents(conn.as_ref(), &file.made).await?;
     if stop.is_set() {
         return Err(cancelled().into());
@@ -421,13 +422,13 @@ pub(in crate::cmd::database) async fn gone(conn: &dyn Connection, set: &[super::
            JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE c.oid IN ({oids})) \
          SELECT k, s, n, name, again FROM ( \
          SELECT 'trigger'::text AS k, t.s AS s, t.n AS n, g.tgname::text AS name, pg_catalog.pg_get_triggerdef(g.oid) || ';' AS again FROM t \
-           JOIN pg_catalog.pg_trigger g ON g.tgrelid = t.oid AND NOT g.tgisinternal AND g.tgparentid = 0 \
+           JOIN pg_catalog.pg_trigger g ON g.tgrelid = t.oid AND NOT g.tgisinternal AND g.tgparentid = 0::pg_catalog.oid \
          UNION ALL SELECT 'rule', t.s, t.n, w.rulename::text, pg_catalog.pg_get_ruledef(w.oid) FROM t \
            JOIN pg_catalog.pg_rewrite w ON w.ev_class = t.oid AND w.rulename <> '_RETURN' \
          UNION ALL SELECT 'policy', t.s, t.n, p.polname::text, pg_catalog.format('CREATE POLICY %I ON %s AS %s FOR %s TO %s%s%s;', p.polname, t.q, \
              CASE WHEN p.polpermissive THEN 'PERMISSIVE' ELSE 'RESTRICTIVE' END, \
              CASE p.polcmd WHEN 'r' THEN 'SELECT' WHEN 'a' THEN 'INSERT' WHEN 'w' THEN 'UPDATE' WHEN 'd' THEN 'DELETE' ELSE 'ALL' END, \
-             (SELECT pg_catalog.string_agg(CASE WHEN x = 0 THEN 'PUBLIC' ELSE pg_catalog.quote_ident(pg_catalog.pg_get_userbyid(x)) END, ', ') \
+             (SELECT pg_catalog.string_agg(CASE WHEN x = 0::pg_catalog.oid THEN 'PUBLIC' ELSE pg_catalog.quote_ident(pg_catalog.pg_get_userbyid(x)) END, ', ') \
                FROM pg_catalog.unnest(p.polroles) x), \
              coalesce(' USING (' || pg_catalog.pg_get_expr(p.polqual, p.polrelid) || ')', ''), \
              coalesce(' WITH CHECK (' || pg_catalog.pg_get_expr(p.polwithcheck, p.polrelid) || ')', '')) FROM t \
@@ -541,7 +542,7 @@ fn values(made: &[Made]) -> Result<Option<String>, Failed> {
 const SAME_NAMED: &str = "SELECT 'pg_catalog.pg_class'::pg_catalog.regclass::pg_catalog.oid AS classid, c.oid AS objid FROM pg_catalog.pg_class c \
        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace JOIN f ON f.s = n.nspname AND f.n = c.relname AND f.k = 'relation' \
      UNION ALL SELECT 'pg_catalog.pg_type'::pg_catalog.regclass::pg_catalog.oid, c.reltype FROM pg_catalog.pg_class c \
-       JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace JOIN f ON f.s = n.nspname AND f.n = c.relname AND f.k = 'relation' WHERE c.reltype <> 0 \
+       JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace JOIN f ON f.s = n.nspname AND f.n = c.relname AND f.k = 'relation' WHERE c.reltype <> 0::pg_catalog.oid \
      UNION ALL SELECT 'pg_catalog.pg_proc'::pg_catalog.regclass::pg_catalog.oid, p.oid FROM pg_catalog.pg_proc p \
        JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace JOIN f ON f.s = n.nspname AND f.n = p.proname AND f.k = 'routine' \
      UNION ALL SELECT 'pg_catalog.pg_type'::pg_catalog.regclass::pg_catalog.oid, t.oid FROM pg_catalog.pg_type t \
@@ -705,13 +706,13 @@ pub(in crate::cmd::database) async fn outside_dependents(conn: &dyn Connection, 
                  CASE d.classid \
                    WHEN {rewrite} THEN (SELECT r.ev_class FROM pg_catalog.pg_rewrite r WHERE r.oid = d.objid) \
                    WHEN {attrdef} THEN (SELECT a.adrelid FROM pg_catalog.pg_attrdef a WHERE a.oid = d.objid) \
-                   WHEN {constraint} THEN (SELECT CASE WHEN c.conrelid <> 0 THEN c.conrelid ELSE c.contypid END FROM pg_catalog.pg_constraint c WHERE c.oid = d.objid) \
+                   WHEN {constraint} THEN (SELECT CASE WHEN c.conrelid <> 0::pg_catalog.oid THEN c.conrelid ELSE c.contypid END FROM pg_catalog.pg_constraint c WHERE c.oid = d.objid) \
                    WHEN {trigger} THEN (SELECT t.tgrelid FROM pg_catalog.pg_trigger t WHERE t.oid = d.objid) \
                    WHEN {policy} THEN (SELECT p.polrelid FROM pg_catalog.pg_policy p WHERE p.oid = d.objid) \
                    ELSE d.objid END AS owner, \
                  CASE \
                    WHEN d.classid IN ({rewrite}, {attrdef}, {trigger}, {policy}) THEN {pgclass} \
-                   WHEN d.classid = {constraint} THEN (SELECT CASE WHEN c.conrelid <> 0 THEN {pgclass} ELSE {pgtype} END FROM pg_catalog.pg_constraint c WHERE c.oid = d.objid) \
+                   WHEN d.classid = {constraint} THEN (SELECT CASE WHEN c.conrelid <> 0::pg_catalog.oid THEN {pgclass} ELSE {pgtype} END FROM pg_catalog.pg_constraint c WHERE c.oid = d.objid) \
                    ELSE d.classid END AS ownerclass \
                FROM pg_catalog.pg_depend d JOIN g ON g.classid = d.refclassid AND g.objid = d.refobjid WHERE d.deptype = 'n') \
              SELECT DISTINCT i.type, coalesce(i.schema, ''), coalesce(i.name, i.identity), r.identity \
@@ -744,12 +745,12 @@ pub(in crate::cmd::database) async fn outside_dependents(conn: &dyn Connection, 
 pub(in crate::cmd::database) async fn lost(conn: &dyn Connection, made: &[Made]) -> Result<Vec<Lost>, Failed> {
     let Some(list) = values(made)? else { return Ok(Vec::new()) };
     let class = |name: &str| format!("'pg_catalog.{name}'::pg_catalog.regclass::pg_catalog.oid");
-    let role = "CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE a.grantee::pg_catalog.regrole::text END";
+    let role = "CASE WHEN a.grantee = 0::pg_catalog.oid THEN 'PUBLIC' ELSE a.grantee::pg_catalog.regrole::text END";
     let sql = format!(
         "WITH f(s, n, k) AS (VALUES {list}), o AS ({SAME_NAMED}), \
          x AS (SELECT o.classid, o.objid, c.relowner AS owner, c.relacl AS acl, NULL::\"char\" AS dk FROM o JOIN pg_catalog.pg_class c ON o.classid = {pgclass} AND c.oid = o.objid \
            UNION ALL SELECT o.classid, o.objid, p.proowner, p.proacl, 'f' FROM o JOIN pg_catalog.pg_proc p ON o.classid = {pgproc} AND p.oid = o.objid \
-           UNION ALL SELECT o.classid, o.objid, t.typowner, t.typacl, 'T' FROM o JOIN pg_catalog.pg_type t ON o.classid = {pgtype} AND t.oid = o.objid AND t.typrelid = 0), \
+           UNION ALL SELECT o.classid, o.objid, t.typowner, t.typacl, 'T' FROM o JOIN pg_catalog.pg_type t ON o.classid = {pgtype} AND t.oid = o.objid AND t.typrelid = 0::pg_catalog.oid), \
          y AS (SELECT x.classid, x.objid, x.owner, \
            x.owner <> (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = current_user) AS other, \
            coalesce((SELECT pg_catalog.string_agg(g, ', ' ORDER BY g) FROM ( \
@@ -759,8 +760,8 @@ pub(in crate::cmd::database) async fn lost(conn: &dyn Connection, made: &[Made])
                  WHERE x.classid = {pgclass} AND t.attrelid = x.objid AND t.attnum > 0 AND NOT t.attisdropped AND a.grantee <> x.owner) q), '') AS grants, \
            coalesce((SELECT pg_catalog.string_agg('PUBLIC ' || d.privilege_type, ', ' ORDER BY d.privilege_type) \
              FROM pg_catalog.aclexplode(pg_catalog.acldefault(x.dk, x.owner)) d \
-             WHERE x.dk IS NOT NULL AND x.acl IS NOT NULL AND d.grantee = 0 \
-               AND NOT EXISTS (SELECT 1 FROM pg_catalog.aclexplode(x.acl) a WHERE a.grantee = 0 AND a.privilege_type = d.privilege_type)), '') AS back \
+             WHERE x.dk IS NOT NULL AND x.acl IS NOT NULL AND d.grantee = 0::pg_catalog.oid \
+               AND NOT EXISTS (SELECT 1 FROM pg_catalog.aclexplode(x.acl) a WHERE a.grantee = 0::pg_catalog.oid AND a.privilege_type = d.privilege_type)), '') AS back \
            FROM x) \
          SELECT i.type, coalesce(i.schema || '.' || i.name, i.identity), y.owner::pg_catalog.regrole::text, y.grants, y.back, y.other::text \
          FROM y, pg_catalog.pg_identify_object(y.classid, y.objid, 0) i \

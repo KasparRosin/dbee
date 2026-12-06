@@ -155,6 +155,7 @@ async fn run(plan: Replace, side: SideConnect, stop: &Stop, progress: &Progress)
             .await?
             .ok_or_else(|| crate::cmd::bad("the connection has no current schema: name the schema the rows go into"))?,
     };
+    catalog_path(conn.as_ref()).await?;
     let (path, compressed) = (plan.path.clone(), facts.compressed);
     let named = match tokio::task::spawn_blocking(move || rows_tables(&path, compressed)).await {
         Ok(r) => r,
@@ -357,6 +358,14 @@ async fn checked_tables(conn: &dyn Connection, schema: &str, named: Vec<Named>) 
         }
     }
     Ok(tables)
+}
+
+/// Sets `conn`'s search path to `pg_catalog, pg_temp` for the session, before dbee's own reads of
+/// the catalog: an operator or function another role made in a schema of the default path (in
+/// `public`, by default, up to PostgreSQL 14) is then never chosen for them, and the definitions
+/// the catalog prints name every object with its schema.
+pub(in crate::cmd::database) async fn catalog_path(conn: &dyn Connection) -> Result<(), Failed> {
+    first(conn, "SELECT pg_catalog.set_config('search_path', 'pg_catalog, pg_temp', false)").await.map(|_| ())
 }
 
 async fn first(conn: &dyn Connection, sql: &str) -> Result<Option<String>, Failed> {
@@ -603,7 +612,7 @@ async fn keys_among(conn: &dyn Connection, set: &[Rel]) -> Result<Vec<Key>, Fail
          FROM pg_catalog.pg_constraint con \
          JOIN pg_catalog.pg_class cl ON cl.oid = con.conrelid JOIN pg_catalog.pg_namespace cn ON cn.oid = cl.relnamespace \
          JOIN pg_catalog.pg_class pl ON pl.oid = con.confrelid JOIN pg_catalog.pg_namespace pn ON pn.oid = pl.relnamespace \
-         WHERE con.contype = 'f' AND con.conparentid = 0 AND con.conrelid IN ({list}) AND con.confrelid IN ({list}) ORDER BY 2, 3, 1"
+         WHERE con.contype = 'f' AND con.conparentid = 0::pg_catalog.oid AND con.conrelid IN ({list}) AND con.confrelid IN ({list}) ORDER BY 2, 3, 1"
     );
     let mut keys = Vec::new();
     for row in rows(conn, &sql).await? {

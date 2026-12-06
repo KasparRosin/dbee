@@ -257,6 +257,18 @@ async fn finish(
         Some(conn) => conn.list_databases().await.unwrap_or_default(),
         None => Vec::new(),
     };
+    // The schema a file of rows goes into by default is read before the path is set for the
+    // catalog reads, which would make it `pg_catalog`.
+    let mut schema = schema;
+    let conn = match conn {
+        Some(conn) if to.as_ref().is_some_and(|t| t.kind == DbKind::Postgres) => {
+            if schema.is_none() {
+                schema = first_column(conn.as_ref(), "SELECT pg_catalog.current_schema()").await.and_then(|c| c.into_iter().next());
+            }
+            super::replace::catalog_path(conn.as_ref()).await.ok().map(|()| conn)
+        }
+        other => other,
+    };
     let rows_into_postgres =
         read.data_only && matches!(read.kind, Kind::PgSql | Kind::Sql) && to.as_ref().is_some_and(|t| t.kind == DbKind::Postgres);
     let into_postgres = to.as_ref().is_some_and(|t| t.kind == DbKind::Postgres);
