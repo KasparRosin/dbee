@@ -48,6 +48,11 @@ impl Connection for PgConnection {
         PgConnection::is_closed(self)
     }
 
+    fn close(&self) -> BoxFuture<'_, ()> {
+        PgConnection::close(self);
+        Box::pin(async {})
+    }
+
     fn canceller(&self) -> Arc<dyn Cancel> {
         Arc::new(PgConnection::canceller(self))
     }

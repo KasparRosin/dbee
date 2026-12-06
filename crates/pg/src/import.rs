@@ -75,7 +75,9 @@ pub async fn import_statements(conn: &PgConnection, sql: &[Vec<u8>]) -> Result<u
 }
 
 /// `Connection::copy_in`: `sql`, a `COPY … FROM STDIN`, with `data` sent verbatim as its COPY data;
-/// the rows copied. Anything that is not a COPY is refused before it is sent.
+/// the rows copied. Anything that is not a COPY is refused before it is sent. A COPY the server
+/// rejects as it starts ends the connection ([`PgConnection::close`]): its error is returned and
+/// every later operation fails with `ConnectionLost`.
 pub async fn copy_in(conn: &PgConnection, sql: &str, mut data: BytesIn) -> Result<u64, DbError> {
     writable(conn)?;
     let is_copy = sql.trim_start().get(..4).is_some_and(|w| w.eq_ignore_ascii_case("COPY"));
@@ -83,7 +85,21 @@ pub async fn copy_in(conn: &PgConnection, sql: &str, mut data: BytesIn) -> Resul
         return Err(DbError::Other("copy_in runs a COPY … FROM STDIN only".into()));
     }
     let _guard = conn.lock().await?;
-    let sink = conn.client().copy_in::<_, Cursor<Vec<u8>>>(sql).await.map_err(|e| conn.error(&e))?;
+    // Prepared on its own, so a COPY the server refuses to parse is answered in step.
+    let statement = conn.client().prepare(sql).await.map_err(|e| conn.error(&e))?;
+    let sink = match conn.client().copy_in::<_, Cursor<Vec<u8>>>(&statement).await {
+        Ok(sink) => sink,
+        Err(e) => {
+            // A COPY the server rejects as it starts (a missing table or column, a permission)
+            // has its error and ReadyForQuery read here; tokio-postgres then still sends a
+            // CopyFail and a Sync, whose second ReadyForQuery arrives with no request waiting
+            // for it, or is read as the next request's answer. The session cannot be trusted
+            // from here: it is ended, and the server rolls back what it left open.
+            let error = conn.error(&e);
+            conn.close();
+            return Err(error);
+        }
+    };
     let mut sink = std::pin::pin!(sink);
     while let Some(chunk) = data.0.recv().await {
         sink.send(Cursor::new(chunk)).await.map_err(|e| conn.error(&e))?;

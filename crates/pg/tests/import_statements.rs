@@ -149,3 +149,68 @@ async fn cancel_stops_a_running_import_statement() {
         assert_eq!(text(&c, "SELECT 1").await, "1", "the connection goes on");
     }
 }
+
+/// Whether the server still has a session with process id `pid`, asked until it has none or
+/// `limit` passed.
+async fn session_gone(other: &PgConnection, pid: &str, limit: Duration) -> bool {
+    let start = Instant::now();
+    loop {
+        let n = text(other, &format!("SELECT count(*) FROM pg_stat_activity WHERE pid = {pid}")).await;
+        if n == "0" {
+            return true;
+        }
+        if start.elapsed() > limit {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[tokio::test]
+async fn a_copy_rejected_as_it_starts_ends_the_session() {
+    let db = require_testdb!();
+    for s in db.servers_of(&[Kind::Postgres]) {
+        let c = open(s, db).await;
+        let other = open(s, db).await;
+        let pid = text(&c, "SELECT pg_backend_pid()").await;
+        ok(&c, "BEGIN").await;
+        ok(&c, "CREATE TEMP TABLE kept (a int)").await;
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        drop(tx);
+        let e = c.copy_in("COPY no_such_table_here FROM STDIN", BytesIn(rx)).await.unwrap_err();
+        assert!(e.to_string().contains("no_such_table_here"), "{}: {e}", s.name);
+        // Ended at once, before the server's late answer could be read as the next request's.
+        assert!(c.is_closed(), "{}: the session is still taken as usable", s.name);
+        assert_eq!(c.run_untyped("SELECT 1", QUERY_LIMITS).await.unwrap_err(), DbError::ConnectionLost, "{}", s.name);
+        assert!(session_gone(&other, &pid, Duration::from_secs(5)).await, "{}: session {pid} still on the server", s.name);
+    }
+}
+
+#[tokio::test]
+async fn a_copy_the_server_cannot_parse_leaves_the_session_usable() {
+    let db = require_testdb!();
+    for s in db.servers_of(&[Kind::Postgres]) {
+        let c = open(s, db).await;
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        drop(tx);
+        let e = c.copy_in("COPY FROM FROM STDIN", BytesIn(rx)).await.unwrap_err();
+        assert!(e.to_string().contains("syntax"), "{}: {e}", s.name);
+        assert_eq!(text(&c, "SELECT 1").await, "1", "{}", s.name);
+    }
+}
+
+#[tokio::test]
+async fn close_ends_the_session_and_rolls_back_its_transaction() {
+    let db = require_testdb!();
+    for s in db.servers_of(&[Kind::Postgres]) {
+        let c = open(s, db).await;
+        let other = open(s, db).await;
+        let pid = text(&c, "SELECT pg_backend_pid()").await;
+        ok(&c, "BEGIN").await;
+        ok(&c, "CREATE TEMP TABLE open_work (a int)").await;
+        Connection::close(c.as_ref()).await;
+        assert!(c.is_closed(), "{}", s.name);
+        assert_eq!(c.run_untyped("SELECT 1", QUERY_LIMITS).await.unwrap_err(), DbError::ConnectionLost, "{}", s.name);
+        assert!(session_gone(&other, &pid, Duration::from_secs(5)).await, "{}: session {pid} still on the server", s.name);
+    }
+}

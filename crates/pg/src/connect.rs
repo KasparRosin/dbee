@@ -68,7 +68,7 @@ pub struct PgConnection {
     /// What the stream's taps saw of the server's ReadyForQuery messages ([`crate::tap`]).
     status: watch::Receiver<Seen>,
     /// The task that drives the connection, stopped once it is dropped.
-    _task: Task,
+    task: Task,
 }
 
 impl std::fmt::Debug for PgConnection {
@@ -132,6 +132,15 @@ impl PgConnection {
     /// `PgConnection` is dropped, so the engine must drop it and reconnect.
     pub(crate) fn mark_closed(&self) {
         self.closed.store(true, Ordering::Release);
+    }
+
+    /// Ends the session now: marked closed, and the task that drives it stopped, which drops the
+    /// socket (or the tunnel's channel). The server ends the session when its socket closes and
+    /// rolls back a transaction it left open; nothing more is sent, so no answer can be read as
+    /// another request's.
+    pub fn close(&self) {
+        self.mark_closed();
+        self.task.handle.abort();
     }
 
     /// Map an error of an operation on this connection; a lost session marks it closed.
@@ -420,7 +429,7 @@ async fn open(t: &Target<'_>, tls: &Tls, runtime: &Handle) -> Result<PgConnectio
         check_due,
         visible_schemas,
         status,
-        _task: task,
+        task,
     })
 }
 
