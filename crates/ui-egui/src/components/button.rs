@@ -232,23 +232,31 @@ pub struct IconButton {
     on: Option<bool>,
     label: Option<String>,
     look: Option<Look>,
+    ink: Option<Color32>,
 }
 
 impl IconButton {
     /// A `line_strong` edge and no ground of its own: the filter bar's add, remove and raw SQL.
     pub fn boxed(icon: Icon) -> IconButton {
-        IconButton { icon, style: IconStyle::Boxed, on: None, label: None, look: None }
+        IconButton { icon, style: IconStyle::Boxed, on: None, label: None, look: None, ink: None }
     }
 
     /// No edge: the paging arrows.
     pub fn plain(icon: Icon) -> IconButton {
-        IconButton { icon, style: IconStyle::Plain, on: None, label: None, look: None }
+        IconButton { icon, style: IconStyle::Plain, on: None, label: None, look: None, ink: None }
     }
 
     /// A toggle, on or off (the raw SQL toggle). On, a boxed one has a `fill` ground inside its
     /// edge, hovered or not; a plain one has no on look.
     pub fn on(mut self, on: bool) -> IconButton {
         self.on = Some(on);
+        self
+    }
+
+    /// The icon in `ink` instead of `text` while it is enabled: a plain toggle whose on and off
+    /// are told apart by colour (a new table's KEY: `key` on, `text_faint` off).
+    pub fn ink(mut self, ink: Color32) -> IconButton {
+        self.ink = Some(ink);
         self
     }
 
@@ -285,7 +293,7 @@ impl Widget for IconButton {
         } else if look.hovered && !look.disabled {
             p.rect_filled(rect, radius, t.hover);
         }
-        self.icon.paint(&p, rect.center(), if look.disabled { t.text_faint } else { t.text });
+        self.icon.paint(&p, rect.center(), if look.disabled { t.text_faint } else { self.ink.unwrap_or(t.text) });
         match (self.style, look.focused) {
             (IconStyle::Boxed, true) => focus::own_edge(&p, rect, RADIUS_CONTROL),
             (IconStyle::Boxed, false) => {
@@ -755,7 +763,7 @@ mod tests {
                         ui.add_space(ROOM);
                         ui.horizontal(|ui| {
                             ui.add_space(ROOM);
-                            let b = IconButton { icon: Icon::Plus, style, on: None, label: None, look: None };
+                            let b = IconButton { icon: Icon::Plus, style, on: None, label: None, look: None, ink: None };
                             at = match state {
                                 "disabled" => ui.add_enabled(false, b).rect,
                                 "hover" => ui.add(b.look(hovered)).rect,
