@@ -661,3 +661,32 @@ fn a_statement_of_too_many_tokens_is_refused_at_inspection_and_import() {
         assert_eq!(databases(server), before, "{}: nothing was made", server.name);
     }
 }
+
+/// A failed import whose new database cannot be dropped after the failure (the account may make
+/// it but not drop it) names that database in the answer (`leftDatabase`) and does not say that
+/// nothing was imported: the database stays, with what loaded before the failure.
+#[test]
+fn a_new_database_that_cannot_be_dropped_is_named() {
+    require_testdb!();
+    for server in servers() {
+        let (n, _made) = names(server, 1);
+        let new = &n[0];
+        let user = dbee_testkit::unique("m4_my_nodrop");
+        let _user = DropAtEnd::new(server, [format!("USER IF EXISTS '{user}'@'%'")]);
+        dbee_testkit::mysql(
+            server,
+            &format!("CREATE USER '{user}'@'%' IDENTIFIED BY '{}'; GRANT ALL ON `{new}`.* TO '{user}'@'%'; REVOKE DROP ON `{new}`.* FROM '{user}'@'%'", pw()),
+        )
+        .unwrap();
+        let mut s = session();
+        let config = dbee_config::ConnectionConfig { user: user.clone(), database: String::new(), ..config_for(&dbee_testkit::target(server)) };
+        let id = save(&mut s, config, Some(pw()));
+        open(&mut s, json!({ "id": id }));
+        let path = file(&s, "nodrop.sql");
+        std::fs::write(&path, mysqldump_file("CREATE TABLE t (a INT);\nINSERT INTO t VALUES (1);\nSHUTDOWN;\n")).unwrap();
+        let e = import(&mut s, &path, new).unwrap_err();
+        assert_eq!(e.data()["leftDatabase"], json!(new), "{}: {e} {}", server.name, e.data());
+        assert!(e.to_string().contains(new.as_str()) && !e.to_string().contains("nothing was imported"), "{}: {e}", server.name);
+        assert!(databases(server).contains(new), "{}: the database stays", server.name);
+    }
+}
