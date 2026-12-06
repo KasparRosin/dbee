@@ -70,7 +70,8 @@ mod tests {
     use crate::exec::{self, Exec, ExecError};
 
     /// A MySQL-family session that runs every statement it is sent and answers every query with
-    /// one row: `answer`, as the server's session state would read.
+    /// one row: a session reading UTF-8 in the default mode the first time (the check before the
+    /// file's first statement), `answer` from then on, as the server's session state would read.
     struct Session {
         info: ServerInfo,
         answer: [&'static str; 4],
@@ -124,7 +125,9 @@ mod tests {
         }
         fn run_untyped<'a>(&'a self, sql: &'a str, _: Limits) -> DbFuture<'a, ResultSet> {
             self.log(sql);
-            let row = self.answer.iter().map(|a| Some((*a).to_owned())).collect();
+            let first = self.sent().iter().filter(|s| s.contains("@@SESSION.sql_mode")).count() == 1;
+            let answer = if first { UTF8 } else { self.answer };
+            let row = answer.iter().map(|a| Some((*a).to_owned())).collect();
             Box::pin(async move { Ok(ResultSet { rows: vec![row], rows_seen: 1, complete: true, ..ResultSet::default() }) })
         }
         fn scalar_u64<'a>(&'a self, _: &'a str) -> DbFuture<'a, u64> {
@@ -147,6 +150,9 @@ mod tests {
             Box::pin(async { Ok(StatementDone { rows_affected: Some(0), no_backslash_escapes: Some(false) }) })
         }
     }
+
+    /// A session reading UTF-8 in the default mode.
+    const UTF8: [&str; 4] = ["", "utf8mb4", "utf8mb4", "utf8mb4_0900_ai_ci"];
 
     const FILE: &str = "SET NAMES utf8mb4;\nCREATE TABLE t (a int);\n-- Dump completed on 2026-12-06 12:00:00\n";
 
@@ -172,11 +178,10 @@ mod tests {
     /// stops there: the next statement is never sent.
     #[test]
     fn a_session_the_server_says_reads_text_otherwise_stops_the_load_after_its_set() {
-        let utf8 = ["", "utf8mb4", "utf8mb4", "utf8mb4_0900_ai_ci"];
-        let (done, sent) = run(utf8);
+        let (done, sent) = run(UTF8);
         assert!(done.is_ok(), "{done:?}");
         assert!(sent.iter().any(|s| s.contains("CREATE TABLE")), "{sent:?}");
-        assert_eq!(sent.iter().filter(|s| s.contains("@@SESSION.sql_mode")).count(), 1, "asked once, after the SET: {sent:?}");
+        assert_eq!(sent.iter().filter(|s| s.contains("@@SESSION.sql_mode")).count(), 2, "asked before the file and after the SET: {sent:?}");
         for (answer, says) in [
             (["ANSI_QUOTES", "utf8mb4", "utf8mb4", "utf8mb4_0900_ai_ci"], "ANSI_QUOTES"),
             (["NO_BACKSLASH_ESCAPES", "utf8mb4", "utf8mb4", "utf8mb4_0900_ai_ci"], "NO_BACKSLASH_ESCAPES"),
