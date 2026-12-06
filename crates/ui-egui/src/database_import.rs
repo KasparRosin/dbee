@@ -933,14 +933,21 @@ fn rows_replace(ui: &mut egui::Ui, form: &mut ImportForm, r: &Replaces, chosen_n
             ui.add_space(FIELD_GAP);
             label(ui, &format!("Rows deleted · {}", thousands(r.rows_of.len() as u64)), |_| {});
             let most = if short { ROWS_OF_SHORT_ROWS } else { ROWS_OF_ROWS };
-            let height = r.rows_of.len().clamp(1, most) as f32 * CHECK_LIST_ROW_H + 2.0;
+            // Past its rows the list shows half of the next one, and its scrollbar, so that it
+            // is seen to go on.
+            let more = r.rows_of.len() > most;
+            let shown = if more { most as f32 + 0.5 } else { r.rows_of.len().max(1) as f32 };
+            let height = shown * CHECK_LIST_ROW_H + 2.0;
             let (outer, list) = ui.allocate_exact_size(egui::vec2(ui.available_width(), height), egui::Sense::hover());
             ui.painter().rect_filled(outer, egui::CornerRadius::same(RADIUS_CONTROL), t.card);
             ui.painter().rect_stroke(outer, egui::CornerRadius::same(RADIUS_CONTROL), egui::Stroke::new(1.0, t.line), egui::StrokeKind::Inside);
             let inner = outer.shrink(1.0);
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(egui::Layout::top_down(egui::Align::Min)));
             child.set_clip_rect(inner.intersect(ui.clip_rect()));
-            egui::ScrollArea::vertical().id_salt("dbee-import-rows-of").auto_shrink(false).max_height(inner.height()).show(&mut child, |ui| {
+            let bar =
+                if more { egui::scroll_area::ScrollBarVisibility::AlwaysVisible } else { egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded };
+            let area = egui::ScrollArea::vertical().id_salt("dbee-import-rows-of").auto_shrink(false).max_height(inner.height());
+            area.scroll_bar_visibility(bar).show(&mut child, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 for name in &r.rows_of {
                     let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), CHECK_LIST_ROW_H), egui::Sense::hover());

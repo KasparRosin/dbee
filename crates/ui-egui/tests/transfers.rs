@@ -2895,3 +2895,35 @@ fn a_rows_replace_brings_its_list_into_view_in_the_small_window() {
     assert!(list.top() >= 0.0 && list.bottom() <= 420.0, "the list in view: {list:?}");
     assert!(ui.tag("dialog-keep-owners").is_none(), "no owners for rows");
 }
+
+/// Unarmed on pg14: a list of what goes that is longer than its frame (`orders` with 40
+/// partitions, and `notes`: 42 relations) shows half of the row after its last whole one, at
+/// 1400 × 900 (6 rows) and at 640 × 420 (3 rows); REPLACE turns on once the frame has been in view.
+#[test]
+fn a_long_rows_replace_list_shows_that_it_goes_on() {
+    let db = dbee_testkit::require_testdb!();
+    let server = pg14_server(db);
+    let name = dbee_testkit::unique("m4_rows");
+    let _drop = dbee_testkit::DropAtEnd::new(server, [format!("DATABASE IF EXISTS \"{name}\" WITH (FORCE)")]);
+    dbee_testkit::psql(server, &format!("CREATE DATABASE \"{name}\"")).unwrap();
+    sql_on(db, server, &name, "CREATE SCHEMA wide");
+    sql_on(db, server, &name, "CREATE TABLE wide.orders (id int, at int, note text) PARTITION BY RANGE (at)");
+    for year in 2000..2040 {
+        sql_on(db, server, &name, &format!("CREATE TABLE wide.orders_{year} PARTITION OF wide.orders FOR VALUES FROM ({year}) TO ({})", year + 1));
+    }
+    sql_on(db, server, &name, "CREATE TABLE wide.notes (id int PRIMARY KEY, b text)");
+    let row = dbee_ui_egui::theme::size::ROW_H;
+    for (size, rows) in [(egui::vec2(1400.0, 900.0), 6.5), (egui::vec2(640.0, 420.0), 3.5)] {
+        let mut ui = connected_to_target(db, &dbee_testkit::target(server), Some(&name), size);
+        let path = ui.home.home.join("rows.sql");
+        std::fs::write(&path, ROWS_FILE).unwrap();
+        import_file(&mut ui, &path);
+        ui.click("dialog-into-replace");
+        ui.until("SCHEMA", |ui| ui.tag("dialog-schema").is_some());
+        choose_schema(&mut ui, "wide");
+        ui.until("the relations of wide", |ui| ui.tag("dialog-rows-of").is_some_and(|t| t["value"].as_array().is_some_and(|a| a.len() == 42)));
+        let list = rect(&mut ui, "dialog-rows-of");
+        assert_eq!(list.height(), rows * row + 2.0, "{size:?}: {rows} rows show: {list:?}");
+        ui.until("REPLACE on", |ui| enabled(ui, "dialog-ok"));
+    }
+}
