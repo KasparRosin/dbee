@@ -283,3 +283,143 @@ fn closing_the_page_while_it_imports_asks_once() {
     drop(held);
     assert_eq!(rows_of(&t, &made), before, "the table as it was");
 }
+
+// ---- Import as a new table ------------------------------------------------------------------
+
+/// The new-table file: `id` unique, a header with a space, a decimal point, year-first dates.
+const PRODUCTS: &str = "id,Product Name,price,added\n1,Coffee,3.50,2026-03-01\n2,Tea,2.80,2026-03-15\n";
+
+/// The new-table page in `t`'s scratch place with `text` read from `<made.name>.csv`.
+fn new_table_page(db: &dbee_testkit::TestDb, t: &TestTarget, made: &Made<'_>, text: &str) -> Ui {
+    let mut ui = window_on(db, t);
+    ui.execute("schema.importNewTable", json!({ "schema": made.schema, "dialog": true }));
+    ui.frame();
+    ui.until("the new-table page", |ui| ui.tag("import-file").is_some());
+    let path = ui.home.home.join(format!("{}.csv", made.name));
+    std::fs::write(&path, text).unwrap();
+    read_file(&mut ui, &path);
+    ui
+}
+
+/// `n`'s NAME typed as `name` and sent (Enter), then the preview read again.
+fn rename(ui: &mut Ui, n: usize, name: &str) {
+    let id = format!("newtable-col-name-{n}");
+    ui.focus(&id);
+    ui.ctrl("A");
+    ui.text(name);
+    ui.key("Enter");
+    ui.until("the name read", |ui| {
+        ui.document()["import"]["draft"]["newTable"]["columns"][n]["name"] == json!(name) && ui.document()["import"]["previewing"].is_null()
+    });
+    ui.frame();
+}
+
+/// The engine's names for `t`: its key's, its decimal's, its date's and its text's type.
+fn types(t: &TestTarget) -> [&'static str; 4] {
+    match t.kind() {
+        Kind::Postgres => ["bigint", "numeric", "date", "text"],
+        Kind::Sqlite => ["INTEGER", "NUMERIC", "DATE", "TEXT"],
+        _ => ["BIGINT", "DECIMAL(65,30)", "DATE", "TEXT"],
+    }
+}
+
+/// The real new-table import on one family: the engine's names and types; a column renamed;
+/// a type changed; KEY off brings the added id, on again takes it away; a name the engine takes
+/// as another's is said on its column with IMPORT off; the import; the table opened; its rows.
+fn the_file_makes_a_new_table(t: &TestTarget) {
+    let db = dbee_testkit::require_testdb!();
+    let made = scratch_name(t, "imp_new");
+    let mut ui = new_table_page(db, t, &made, PRODUCTS);
+    let at = t.name();
+    let [key_type, decimal_type, date_type, text_type] = types(t);
+    // The engine's suggestion.
+    assert_eq!(ui.value("newtable-name"), json!(made.name), "{at}: the file's name");
+    assert_eq!(ui.value("newtable-columns"), json!({ "columns": 4, "addId": false }), "{at}");
+    assert_eq!(ui.value("newtable-key-0"), json!(true), "{at}: `id` is the key");
+    assert_eq!(ui.value("newtable-col-name-1"), json!("Product Name"), "{at}");
+    assert_eq!(ui.value("newtable-col-type-0"), json!(key_type), "{at}");
+    assert_eq!(ui.value("newtable-col-type-2"), json!(decimal_type), "{at}");
+    assert_eq!(ui.value("newtable-col-type-3"), json!(date_type), "{at}");
+    // A column renamed, a type changed.
+    rename(&mut ui, 1, "product");
+    ui.click("newtable-col-type-2");
+    ui.frame();
+    ui.click(&format!("newtable-col-type-2-{text_type}"));
+    ui.until("the new type read", |ui| {
+        ui.document()["import"]["draft"]["newTable"]["columns"][2]["type"] == json!(text_type) && ui.document()["import"]["previewing"].is_null()
+    });
+    ui.frame();
+    assert_eq!(ui.value("import-cell-0-2")["text"], json!("3.50"), "{at}: the price as text");
+    // KEY off: dbee's added id; on again: gone.
+    ui.click("newtable-key-0");
+    ui.until("the added id", |ui| ui.document()["import"]["draft"]["newTable"]["addId"] == json!(true) && ui.document()["import"]["previewing"].is_null());
+    ui.frame();
+    assert_eq!(ui.value("newtable-key-id"), json!(true), "{at}: the added column is the key");
+    ui.click("newtable-key-0");
+    ui.until("the key back", |ui| ui.document()["import"]["draft"]["newTable"]["addId"] == json!(false) && ui.document()["import"]["previewing"].is_null());
+    ui.frame();
+    assert!(ui.tag("newtable-key-id").is_none(), "{at}: no added id");
+    // A second `id`: said on its column, IMPORT off with the same words.
+    rename(&mut ui, 3, "id");
+    let problem = ui.tag("newtable-col-problem-3").map(|p| p["value"].clone());
+    assert_eq!(problem.as_ref().map(|p| p["code"].clone()), Some(json!("nameTwice")), "{at}: {problem:?}");
+    assert!(!enabled(&mut ui, "import-run"), "{at}: IMPORT off");
+    let words = problem.and_then(|p| p["message"].as_str().map(str::to_owned)).unwrap_or_default();
+    let run = ui.drawn("import-run").center();
+    ui.rest(run);
+    assert!(!words.is_empty() && ui.texts().iter().any(|(_, g)| g.text() == words), "{at}: IMPORT's hover says {words:?}");
+    ui.hover_away();
+    rename(&mut ui, 3, "added");
+    assert!(ui.tag("newtable-col-problem-3").is_none(), "{at}: the problem gone");
+    // The import: the page closes, the new table opens, the notice says what was made.
+    assert!(enabled(&mut ui, "import-run"), "{at}");
+    ui.click("import-run");
+    ui.until("the page closed", |ui| import_tabs(ui).is_empty());
+    ui.until("the notice", |ui| ui.tag("notice").is_some());
+    assert_eq!(ui.value("notice"), json!(format!("Created {} with 2 rows.", made.qualified())), "{at}");
+    ui.until("the table open", |ui| {
+        let d = ui.document();
+        let active = d["tabs"].as_array().and_then(|tabs| tabs.iter().find(|tab| tab["id"] == d["active"]).cloned());
+        active.is_some_and(|tab| tab["kind"] == "table" && tab["title"].as_str().is_some_and(|s| s.ends_with(&made.name)))
+    });
+    let rows = t.sql(&format!("SELECT id, product, price, added FROM {} ORDER BY id", made.qualified())).unwrap();
+    assert_eq!(rows, "1|Coffee|3.50|2026-03-01\n2|Tea|2.80|2026-03-15\n", "{at}: the new table holds the file");
+}
+
+#[test]
+fn a_file_makes_a_new_postgres_table_through_the_page() {
+    let db = dbee_testkit::require_testdb!();
+    the_file_makes_a_new_table(&families(db).remove(0));
+}
+
+#[test]
+fn a_file_makes_a_new_mysql_table_through_the_page() {
+    let db = dbee_testkit::require_testdb!();
+    the_file_makes_a_new_table(&families(db).remove(1));
+}
+
+#[test]
+fn a_file_makes_a_new_sqlite_table_through_the_page() {
+    let db = dbee_testkit::require_testdb!();
+    the_file_makes_a_new_table(&families(db).remove(2));
+}
+
+/// KEY on a column whose values repeat: the engine's `keyNotUnique` is said on that column and
+/// IMPORT is off; nothing is made.
+#[test]
+fn a_key_whose_values_repeat_is_said_on_its_column() {
+    let db = dbee_testkit::require_testdb!();
+    let t = families(db).remove(0);
+    let made = scratch_name(&t, "imp_new");
+    let mut ui = new_table_page(db, &t, &made, "id,code\n1,A\n2,A\n");
+    ui.click("newtable-key-1");
+    ui.until("the key on `code`", |ui| {
+        ui.document()["import"]["draft"]["newTable"]["columns"][1]["key"] == json!(true) && ui.document()["import"]["previewing"].is_null()
+    });
+    ui.frame();
+    let problem = ui.tag("newtable-col-problem-1").map(|p| p["value"].clone());
+    assert_eq!(problem.as_ref().map(|p| p["code"].clone()), Some(json!("keyNotUnique")), "{problem:?}");
+    assert!(!enabled(&mut ui, "import-run"), "IMPORT off");
+    let there = t.sql(&format!("SELECT count(*) FROM pg_tables WHERE schemaname = 'scratch' AND tablename = '{}'", made.name)).unwrap();
+    assert_eq!(there.trim(), "0", "nothing made");
+}

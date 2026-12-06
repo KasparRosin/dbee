@@ -24,7 +24,12 @@
 //! index>` and `import-from-<n>-default`, `import-cell-<row>-<column>` (value `{text, failed}`),
 //! `import-same-key` (value: the answer or null) and `import-same-key-stop`, `-update`, `-skip`,
 //! `import-key-line` (value: the line in the choice's place), `import-rows`, `import-cancel`,
-//! `import-run` (value `{state}`; off with the reason on hover).
+//! `import-run` (value `{state}`; off with the reason on hover). A new table's page adds
+//! `newtable-name`, `newtable-error`, `newtable-columns` (value `{columns, addId}`), per column
+//! `newtable-key-<n>`, `newtable-include-<n>`, `newtable-col-name-<n>`, `newtable-col-type-<n>`
+//! (and `newtable-col-type-<n>-<type>` while its list is open), `newtable-col-problem-<n>` for the
+//! first column the engine says can't be made as it is (value `{code, message}`), and
+//! `newtable-key-id`, `newtable-include-id` for dbee's added key.
 
 use dbee_engine::cmd::import::{DateOrder, Decimal, EncodingFound, FileFormat, ImportDraft, ImportInto, NewColumn, NewTable};
 use dbee_engine::transfers::TransferFrom;
@@ -298,8 +303,13 @@ fn said_new(draft: &ImportDraft, nt: &NewTable, said: Said) -> Said {
         let column = from.iter().position(|f| f.table == p.column || f.words == p.column)?;
         Some((usize::try_from(p.row - 1).ok()?, column))
     });
+    // A column the engine says can't be made as it is (a name taken twice, a key whose values
+    // repeat): its own words.
+    let problem = nt.columns.iter().filter(|c| c.include).find_map(|c| c.problem.as_ref());
     let off = if from.is_empty() {
         Some("No column is included.".to_owned())
+    } else if let Some(p) = problem {
+        Some(p.message.clone())
     } else if let Some((heading, _)) = &said.band {
         Some(format!("{heading}."))
     } else if draft.scan.records == Some(0) {
@@ -831,6 +841,15 @@ fn new_table_part(
     }
     let r = ui.interact(head, egui::Id::new(("newtable-columns", id.0)), Sense::hover());
     tags.tag_value("newtable-columns", &r, json!({ "columns": nt.columns.len(), "addId": nt.add_id }));
+    // The first column the engine says can't be made as it is: its words on one line under the
+    // header, and its NAME with the error edge when the name is the problem.
+    let problem = nt.columns.iter().enumerate().filter(|(_, c)| c.include).find_map(|(n, c)| c.problem.as_ref().map(|p| (n, p)));
+    if let Some((n, p)) = problem {
+        bar(ui, ROW_H, |ui| {
+            let r = ui.add(egui::Label::new(Words::from(p.message.as_str()).small_job(t.danger)).truncate());
+            tags.tag_value(&format!("newtable-col-problem-{n}"), &r, json!({ "code": p.code, "message": p.message }));
+        });
+    }
     let mut change: Option<Asked> = None;
     let row = |ui: &mut egui::Ui, add: &mut dyn FnMut(&mut egui::Ui)| {
         let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), COLUMNS_ROW_H), Sense::hover());
@@ -885,7 +904,8 @@ fn new_table_part(
                 let mut send = false;
                 if let Some(name) = page.names.get_mut(n) {
                     let empty = name.trim().is_empty();
-                    let r = ui.add(Input::data(name).error(empty).desired_width(COLUMNS_NAME_W).id(egui::Id::new(("newtable-col-name", id.0, n))));
+                    let twice = c.include && c.problem.as_ref().is_some_and(|p| p.code == "nameTwice");
+                    let r = ui.add(Input::data(name).error(empty || twice).desired_width(COLUMNS_NAME_W).id(egui::Id::new(("newtable-col-name", id.0, n))));
                     tags.tag_value(&format!("newtable-col-name-{n}"), &r, name.as_str());
                     send = r.lost_focus() && name.trim() != c.name && !name.trim().is_empty();
                 }
