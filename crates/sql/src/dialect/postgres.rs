@@ -52,6 +52,9 @@ pub(crate) const RULES: Rules = Rules {
         lookahead: 4,
     },
     keywords: KEYWORDS,
+    // A quoted name keeps its case; a name is cut to NAMEDATALEN - 1 = 63 bytes.
+    names_fold_case: false,
+    name_limit: Some(super::NameLimit::Bytes(63)),
     refuse,
 };
 
