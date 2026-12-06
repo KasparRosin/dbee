@@ -572,20 +572,21 @@ fn closing_the_tab_of_a_running_import_asks_and_stops_it() {
 }
 
 /// A file that holds one key twice gives the same outcome wherever the batches end: the two rows
-/// next to each other (one batch) and 1,100 rows apart (two batches). `stop` fails naming the
-/// second row and writes nothing; `skip` keeps the first and counts the second skipped; `update`
-/// lets the later row win and counts it updated.
+/// next to each other (one batch) and 1,100 rows apart (two batches), the second written the same
+/// (`1`) or written differently but equal to the server (`01`). `stop` fails naming the second
+/// row and writes nothing; `skip` keeps the first and counts the second skipped; `update` lets
+/// the later row win and counts it updated.
 #[test]
 fn one_key_twice_in_the_file_is_the_same_in_one_batch_or_two() {
     let _db = dbee_testkit::require_testdb!();
     for t in common::engine_targets() {
-        let name = t.name();
-        for apart in [0u32, 1_100] {
+        for (apart, twin) in [(0u32, "1"), (1_100, "1"), (0, "01"), (1_100, "01")] {
+            let name = format!("{} {twin}", t.name());
             let mut csv = String::from("id,code,note\n1,A1,first\n");
             for n in 0..apart {
                 csv.push_str(&format!("{},F{n},filler\n", 100 + n));
             }
-            csv.push_str("1,A1,second\n");
+            csv.push_str(&format!("{twin},A1,second\n"));
             let second_row = json!(apart + 2);
             let (_dir, path) = file("twice.csv", csv.as_bytes());
             for same in ["stop", "skip", "update"] {

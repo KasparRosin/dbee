@@ -919,11 +919,13 @@ fn sql_failed(e: ImportSqlError) -> ImportFailed {
     ImportFailed::Db(DbError::Other(e.to_string()))
 }
 
-/// The import of `plan` on `conn`, in one transaction and no savepoint per batch: each batch's
-/// keys pre-selected (`FOR UPDATE`) when the key takes values from the file, then one multi-row
-/// `INSERT` of the new rows and one `UPDATE` of the existing ones (`SameKey::Update`). A failing
-/// statement rolls everything back, and the failing batch is replayed row by row in a new
-/// transaction, which is rolled back too, to name the row and its column. Postgres sequences the
+/// The import of `plan` on `conn`, in one transaction: each batch's keys pre-selected (`FOR
+/// UPDATE`) when the key takes values from the file, then one multi-row `INSERT` of the new rows
+/// and one `UPDATE` of the existing ones (`SameKey::Update`). A batch with a key runs under a
+/// savepoint, and when the server refuses it, it runs again a row at a time ([`row_by_row`]),
+/// which names a row the server refuses alone. A batch without a key that the server refuses
+/// rolls everything back, and is replayed row by row in a new transaction, which is rolled back
+/// too, to name the row and its column. Postgres sequences the
 /// columns own are moved past the imported values before the COMMIT (a warning when the session
 /// may not). A stop marks `gate` cancelled and the caller cancels the statement that runs; once `gate` commits the COMMIT runs to its end
 /// with the step `Committing`.
@@ -1058,18 +1060,44 @@ async fn import_into(
                     statements.push(update);
                 }
             }
+            // A batch with a key runs under a savepoint: when the server refuses it, the batch is
+            // undone alone and run again a row at a time, each row's key looked up first, so that
+            // keys the server calls equal although the file writes them differently (`1`, `01`;
+            // on MySQL `a` and `A `) meet as one key wherever the batches end.
+            let guarded = !key.is_empty() && !statements.is_empty();
+            if guarded {
+                exec(conn, "SAVEPOINT dbee_batch").await.map_err(ImportFailed::Db)?;
+            }
+            let mut refused = None;
             for s in &statements {
                 if let Err(e) = exec(conn, s).await {
-                    // A stop cancels the statement that runs: the import ends as stopped.
-                    if gate.cancelled() {
-                        return Err(ImportFailed::Cancelled);
-                    }
-                    if !matches!(e, DbError::Server(_)) || ends_the_transaction(&e) {
-                        return Err(ImportFailed::Server { row: None, line: None, rows: span(&batch), column: None, error: Box::new(e) });
-                    }
+                    refused = Some(e);
+                    break;
+                }
+            }
+            if let Some(e) = refused {
+                // A stop cancels the statement that runs: the import ends as stopped.
+                if gate.cancelled() {
+                    return Err(ImportFailed::Cancelled);
+                }
+                if !matches!(e, DbError::Server(_)) || ends_the_transaction(&e) {
+                    return Err(ImportFailed::Server { row: None, line: None, rows: span(&batch), column: None, error: Box::new(e) });
+                }
+                if !guarded {
                     let _ = exec(conn, "ROLLBACK").await;
                     return Err(replay(conn, plan, &batch, &existing, e).await);
                 }
+                exec(conn, "ROLLBACK TO SAVEPOINT dbee_batch").await.map_err(ImportFailed::Db)?;
+                let one = row_by_row(conn, plan, &batch, gate).await?;
+                counts.inserted = counts.inserted.saturating_add(one.inserted);
+                counts.updated = counts.updated.saturating_add(one.updated);
+                counts.skipped = counts.skipped.saturating_add(one.skipped);
+                let _ = exec(conn, "RELEASE SAVEPOINT dbee_batch").await;
+                progress.rows.fetch_add(u64::try_from(rows.len()).unwrap_or(u64::MAX), Ordering::Relaxed);
+                continue;
+            }
+            if guarded {
+                exec(conn, "RELEASE SAVEPOINT dbee_batch").await.map_err(ImportFailed::Db)?;
             }
             let n = u64::try_from(rows.len()).unwrap_or(u64::MAX);
             let e = u64::try_from(existing.len()).unwrap_or(u64::MAX);
@@ -1187,6 +1215,73 @@ async fn replay(conn: &Arc<dyn Connection>, plan: &ImportPlan, batch: &Batch, ex
         let _ = exec(conn, &drop).await;
     }
     result
+}
+
+/// A batch the server refused as a whole, run again a row at a time in the import's transaction:
+/// each row's key is looked up first, so the server decides which keys are equal; a key it finds
+/// goes as `same_key` says. A row the server refuses alone fails the import, naming it and, tried
+/// a cell at a time, its column.
+async fn row_by_row(conn: &Arc<dyn Connection>, plan: &ImportPlan, batch: &Batch, gate: &ApplyGate) -> Result<Counts, ImportFailed> {
+    let d = conn.dialect();
+    let columns: Vec<&ColumnInfo> = plan.columns.iter().map(|(c, _)| c).collect();
+    let key: Vec<&ColumnInfo> = plan.key.iter().filter_map(|i| columns.get(*i).copied()).collect();
+    let others: Vec<usize> = (0..columns.len()).filter(|i| !plan.key.contains(i)).collect();
+    let set: Vec<&ColumnInfo> = others.iter().filter_map(|i| columns.get(*i).copied()).collect();
+    let mut counts = Counts::default();
+    for (row, line, values) in &batch.rows {
+        if gate.cancelled() {
+            return Err(ImportFailed::Cancelled);
+        }
+        let k: Row = plan.key.iter().map(|i| values.get(*i).cloned().flatten()).collect();
+        // A key with a NULL equals no other row's.
+        let there = if k.iter().all(Option::is_some) {
+            let found = exec(conn, &preselect_keys(d, &plan.table, &key, std::slice::from_ref(&k)).map_err(sql_failed)?).await;
+            let found = found.map_err(|e| ImportFailed::Server { row: Some(*row), line: Some(*line), rows: (*row, *row), column: None, error: Box::new(e) })?;
+            !found.rows.is_empty()
+        } else {
+            false
+        };
+        let statement = match (there, plan.same_key) {
+            (true, SameKey::Stop) => {
+                let key = plan.key.iter().filter_map(|i| Some((columns.get(*i)?.name.clone(), values.get(*i).cloned().flatten()))).collect();
+                return Err(ImportFailed::SameKey { row: *row, line: *line, key });
+            }
+            (true, SameKey::Skip) => {
+                counts.skipped = counts.skipped.saturating_add(1);
+                continue;
+            }
+            (true, SameKey::Update) => {
+                let ordered: Row = plan.key.iter().chain(others.iter()).map(|c| values.get(*c).cloned().flatten()).collect();
+                match update_rows(d, &plan.table, &key, &set, &[ordered]).map_err(sql_failed)? {
+                    Some(s) => s,
+                    None => {
+                        counts.updated = counts.updated.saturating_add(1);
+                        continue;
+                    }
+                }
+            }
+            (false, _) => insert_rows(d, &plan.table, &columns, std::slice::from_ref(values)).map_err(sql_failed)?,
+        };
+        if let Err(error) = exec(conn, &statement).await {
+            if gate.cancelled() {
+                return Err(ImportFailed::Cancelled);
+            }
+            let _ = exec(conn, "ROLLBACK TO SAVEPOINT dbee_batch").await;
+            let column = if matches!(error, DbError::Server(_)) && !ends_the_transaction(&error) { probe(conn, plan, &columns, values).await } else { None };
+            if d == Dialect::MySql
+                && let Ok(drop) = preview_drop(d, &plan.table.schema)
+            {
+                let _ = exec(conn, &drop).await;
+            }
+            return Err(ImportFailed::Server { row: Some(*row), line: Some(*line), rows: (*row, *row), column, error: Box::new(error) });
+        }
+        if there {
+            counts.updated = counts.updated.saturating_add(1);
+        } else {
+            counts.inserted = counts.inserted.saturating_add(1);
+        }
+    }
+    Ok(counts)
 }
 
 /// The first of `columns` whose value of `values` the server refuses alone, tried in the
