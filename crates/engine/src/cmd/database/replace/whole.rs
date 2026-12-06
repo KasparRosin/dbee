@@ -320,7 +320,8 @@ pub(in crate::cmd::database) async fn outside_dependents(conn: &dyn Connection, 
 
 /// The owners and grants of the database's objects that the file's objects replace, which a
 /// replace does not set again (Keep owners is off): each object whose owner is not the importing
-/// account or that has grants beyond its owner's, at most REPLACES_LISTED.
+/// account or that has grants beyond its owner's, at most REPLACES_LISTED; a routine is named
+/// with its argument types (`sc.f(integer)`).
 pub(in crate::cmd::database) async fn lost(conn: &dyn Connection, made: &[Made]) -> Result<Vec<Lost>, Failed> {
     let Some(list) = values(made)? else { return Ok(Vec::new()) };
     let class = |name: &str| format!("'pg_catalog.{name}'::pg_catalog.regclass::pg_catalog.oid");
@@ -329,7 +330,7 @@ pub(in crate::cmd::database) async fn lost(conn: &dyn Connection, made: &[Made])
          x AS (SELECT o.classid, o.objid, c.relowner AS owner, c.relacl AS acl FROM o JOIN pg_catalog.pg_class c ON o.classid = {pgclass} AND c.oid = o.objid \
            UNION ALL SELECT o.classid, o.objid, p.proowner, p.proacl FROM o JOIN pg_catalog.pg_proc p ON o.classid = {pgproc} AND p.oid = o.objid \
            UNION ALL SELECT o.classid, o.objid, t.typowner, t.typacl FROM o JOIN pg_catalog.pg_type t ON o.classid = {pgtype} AND t.oid = o.objid AND t.typrelid = 0) \
-         SELECT i.type, i.schema || '.' || i.name, x.owner::pg_catalog.regrole::text, \
+         SELECT i.type, coalesce(i.schema || '.' || i.name, i.identity), x.owner::pg_catalog.regrole::text, \
            coalesce((SELECT pg_catalog.string_agg(CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE a.grantee::pg_catalog.regrole::text END || ' ' || a.privilege_type, ', ' ORDER BY 1) \
              FROM pg_catalog.aclexplode(x.acl) a WHERE a.grantee <> x.owner), '') \
          FROM x, pg_catalog.pg_identify_object(x.classid, x.objid, 0) i \

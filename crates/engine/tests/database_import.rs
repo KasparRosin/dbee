@@ -1268,8 +1268,11 @@ fn row_security_and_triggers_on_a_replaced_table() {
         let catalog = catalog_of(server, &src);
         // Said before the replace runs: what it empties, and what of the user's runs as it does.
         let f = s.run_blocking("database.inspectFile", json!({ "path": files[0], "schema": "sc" }), T).unwrap();
+        let mut said = f["replaces"].clone();
+        let token = said.as_object_mut().and_then(|r| r.remove("token"));
+        assert!(token.as_ref().and_then(Json::as_str).is_some_and(|t| t.len() == 16), "{}: {f}", server.name);
         assert_eq!(
-            f["replaces"],
+            said,
             json!({
                 "schema": "sc", "tables": ["r"], "rowsOf": ["sc.r"],
                 "triggers": [{ "table": "sc.r", "name": "logged" }], "triggerCount": 1,
@@ -2401,7 +2404,7 @@ fn inspect_names_the_grants_and_owners_a_dump_replace_loses() {
         let find = |object: &str| lost.iter().find(|l| l["object"] == json!(object)).cloned().unwrap_or_else(|| panic!("{object} not in {said}"));
         assert_eq!(find("sc.p")["grants"], json!(["PUBLIC SELECT"]), "{said}");
         assert_eq!(find("sc.c")["grants"], json!([format!("{role} INSERT")]), "{said}");
-        assert_eq!(find("sc.f")["owner"], json!(role), "{said}");
+        assert_eq!(find("sc.f(integer)")["owner"], json!(role), "{said}");
         assert!(!lost.iter().any(|l| l["object"] == json!("sc.v")), "the view has no grants and the importer owns it: {said}");
     }
 }
