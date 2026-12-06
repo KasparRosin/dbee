@@ -284,6 +284,18 @@ fn import_ended(params: &Json, result: &Result<Json, EngineError>, database: &st
     match result {
         Ok(done) => {
             let text = match (&done["replaced"], done["file"].as_str(), done["database"].as_str()) {
+                // The rows of tables: every relation whose rows went, and the rows the file added.
+                (r, _, _) if r["rowsOf"].is_array() => {
+                    let n = r["rowsOf"].as_array().map_or(0, Vec::len) as u64;
+                    let tables = if n == 1 { "1 table".to_owned() } else { format!("{} tables", thousands(n)) };
+                    let rows = done["rows"].as_u64().unwrap_or(0);
+                    let rows = if rows == 1 { "1 row".to_owned() } else { format!("{} rows", thousands(rows)) };
+                    Words::from(format!("Replaced the rows of {tables} in "))
+                        .name(done["schema"].as_str().unwrap_or_default())
+                        .plain(" from ")
+                        .name(file.as_str())
+                        .plain(format!(": {rows}."))
+                }
                 (r, _, _) if r.is_object() => {
                     let into = done["database"].as_str().unwrap_or(database);
                     Words::from("Imported ").name(file.as_str()).plain(" into ").name(into).plain(replaced_words(r))
