@@ -577,7 +577,9 @@ pub(crate) fn show(app: &mut DbeeApp, ui: &mut egui::Ui, id: TabId) -> bool {
                 let _ = app.start(command, params, Origin::Menu);
             }
             Asked::Cancel => {
-                let _ = app.start("import.cancel", json!({}), Origin::Menu);
+                // This page's import by its job, whichever connection is active.
+                let job = app.session.state().transfers.iter().find(|t| !t.kind.is_export() && matches!(t.from, TransferFrom::Tab(f) if f == id)).map(|t| t.job);
+                let _ = app.start("import.cancel", json!({ "job": job }), Origin::Menu);
             }
             Asked::Close => {
                 app.view.imports.remove(&id);
