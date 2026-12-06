@@ -97,3 +97,20 @@ async fn cancel_stops_a_running_import_statement() {
     assert!(at.elapsed() < Duration::from_secs(5));
     assert_eq!(text(&c, "SELECT 1").await, "1", "the connection goes on");
 }
+
+#[tokio::test]
+async fn close_rolls_back_its_transaction_and_frees_the_file() {
+    let (f, c) = Fresh::new().await;
+    c.import_statement(b"CREATE TABLE kept (a)").await.unwrap();
+    c.import_statement(b"BEGIN IMMEDIATE").await.unwrap();
+    c.import_statement(b"INSERT INTO kept VALUES (1)").await.unwrap();
+    c.close().await;
+    assert!(c.is_closed());
+    assert_eq!(c.run_untyped("SELECT 1", QUERY_LIMITS).await.unwrap_err(), DbError::ConnectionLost);
+    // Another connection to the file sees no row and can write: no lock is left on it.
+    let cfg = config(&f.0);
+    let t = Target { config: &cfg, password: None, tunnel: None, purpose: Purpose::Transfer, create_file: false, allowed_dirs: None };
+    let second = connect(t).await.unwrap();
+    assert_eq!(text(&second, "SELECT count(*) FROM kept").await, "0");
+    second.import_statement(b"INSERT INTO kept VALUES (2)").await.unwrap();
+}

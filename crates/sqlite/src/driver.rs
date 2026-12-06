@@ -41,6 +41,10 @@ impl Connection for SqliteConnection {
         SqliteConnection::is_closed(self)
     }
 
+    fn close(&self) -> BoxFuture<'_, ()> {
+        Box::pin(SqliteConnection::close(self))
+    }
+
     fn canceller(&self) -> Arc<dyn Cancel> {
         Arc::new(SqliteConnection::canceller(self))
     }
