@@ -1066,6 +1066,18 @@ fn a_file_that_cannot_be_written_is_said_in_plain_words() {
     // A reason of dbee's own stays as it is.
     let e = crate::transfers::file_failed(path, "it is not a folder");
     assert_eq!(e.to_string(), "dbee can't write /home/someone/ro/x.csv: it is not a folder.");
+    // Inside the home folder the words say `~`; the data keeps the whole path.
+    use crate::transfers::as_said;
+    let home = std::path::Path::new("/home/someone");
+    assert_eq!(as_said(path, Some(home)), "~/ro/x.csv");
+    assert_eq!(as_said(home, Some(home)), "~");
+    assert_eq!(as_said(std::path::Path::new("/home/someone2/x.csv"), Some(home)), "/home/someone2/x.csv");
+    assert_eq!(as_said(path, None), "/home/someone/ro/x.csv");
+    if let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from).filter(|h| h.is_absolute()) {
+        let e = crate::transfers::file_failed(&home.join("ro/x.csv"), "it is not a folder");
+        assert_eq!(e.to_string(), "dbee can't write ~/ro/x.csv: it is not a folder.");
+        assert_eq!(e.data()["path"], json!(home.join("ro/x.csv")));
+    }
 }
 
 /// A file name over 255 bytes is refused as too long, also in an isolated run, whose folder
@@ -1181,7 +1193,7 @@ fn close_with_a_transfer_running_needs_confirm() {
     assert_eq!(s.enabled("export.cancel"), Ok(()));
     let e = s.execute("connection.close", json!({})).unwrap_err();
     assert_eq!(e.code(), "needsConfirm");
-    assert_eq!(e.data(), json!({ "what": "transferRunning" }));
+    assert_eq!(e.data()["losses"][0]["what"], "transferRunning", "{}", e.data());
     assert!(e.to_string().contains("An export (/tmp/orders.csv) is still running"), "{e}");
     assert_eq!(s.state.connections.len(), 1, "nothing closed");
     // Cancel stops it once; an import's cancel leaves an export alone.
@@ -1234,43 +1246,36 @@ fn open_database_is_registered_and_needs_a_connection() {
     }
 }
 
-/// `connection.close`'s questions, asked through `close_questions` with another sentence, as
-/// `connection.openDatabase` asks them, and by `connection.close` as before: the same code,
-/// `data` and words after the sentence, in the same order.
+/// `connection.close`'s question, asked through `close_questions` with another sentence, as
+/// `connection.openDatabase` asks it, and by `connection.close`: the same code, `data` and words
+/// after the sentence.
 #[test]
 fn close_questions_are_one_function() {
     use crate::cmd::connection::close_questions;
-    let asked = |s: &Session| close_questions(s, s.state.connections[0].id, "Open shop_new?", false).err();
-    let same = |s: &mut Session, code: &str| {
+    let asked = |s: &Session| close_questions(s, s.state.connections[0].id, "Open shop_new?", &[], false).err();
+    let same = |s: &mut Session| {
         let f = asked(s).expect("a question");
         let c = s.execute("connection.close", json!({})).expect_err("a question");
         assert_eq!(s.state.connections.len(), 1, "a question closes nothing");
-        assert_eq!((f.code(), f.data()), (code, c.data()), "{f:?} / {c:?}");
-        assert_eq!(c.code(), code);
+        assert_eq!((f.code(), f.data()), ("needsConfirm", c.data()), "{f:?} / {c:?}");
         let (f, c) = (f.to_string(), c.to_string());
         assert!(f.starts_with("Open shop_new?") && c.starts_with("Disconnect from "), "{f} / {c}");
         assert_eq!(f.strip_prefix("Open shop_new?"), c.split_once('?').map(|(_, rest)| rest), "the same words after the sentence");
     };
-    // Nothing to lose: no question, and the close closes.
     let mut s = m4_session(false);
     assert_eq!(asked(&s), None);
-    // Text in a query tab, then a transaction on the query session, then a transfer: each question
-    // comes before the one before it, as `connection.close` asks them.
-    let t = new_query(&mut s, "select 1");
-    let connection = s.state.connections[0].id;
-    if let Some(Tab::Query(q)) = s.state.tab_mut(t) {
-        q.connection = Some(connection);
-    }
-    same(&mut s, "needsConfirm");
-    assert_eq!(asked(&s).unwrap().data(), json!({ "what": "queryText" }));
-    let quick: Arc<dyn dbee_driver::Connection> = Arc::new(crate::turns::tests::Quick::default());
-    s.state.connections[0].query = Some(quick);
-    s.state.connections[0].transaction = Some(crate::state::Transaction { state: dbee_driver::TransactionState::Open, tab: None });
-    same(&mut s, "needsTransactionEnd");
-    running_transfer(&mut s, crate::transfers::TransferKind::Import);
-    same(&mut s, "needsConfirm");
-    assert_eq!(asked(&s).unwrap().data(), json!({ "what": "transferRunning" }));
-    // `connection.close` itself is as it was: force closes, questions or not.
+    pending(&mut s, &["queryText"]);
+    same(&mut s);
+    pending(&mut s, &["openTransaction"]);
+    same(&mut s);
+    pending(&mut s, &["transferRunning"]);
+    same(&mut s);
+    // With `ending`, only a transfer is asked about.
+    let id = s.state.connections[0].id;
+    assert!(close_questions(&s, id, "Open shop_new?", &[], true).is_err());
+    assert!(close_questions(&s, id, "Open shop_new?", &["transferRunning"], true).is_ok());
+    s.state.transfers.clear();
+    assert_eq!(close_questions(&s, id, "Open shop_new?", &[], true), Ok(true));
     assert!(matches!(s.execute("connection.close", json!({ "force": true })), Ok(Outcome::Done(_))));
     assert!(s.state.connections.is_empty());
 }
@@ -1491,8 +1496,8 @@ fn forced_close_stops_and_drops_the_transfer() {
     assert!(s.state.transfers.is_empty() && s.inspect()["transfers"] == json!([]));
 }
 
-/// `end` (COMMIT or ROLLBACK first) answers the transaction question, not the transfer's: a close
-/// with `end` still asks `transferRunning`, and closes nothing.
+/// `end` (COMMIT or ROLLBACK first) answers the transaction, not the transfer: a close with `end`
+/// still asks, and closes nothing.
 #[test]
 fn close_with_end_still_asks_transfer_running() {
     for end in ["commit", "rollback"] {
@@ -1502,7 +1507,7 @@ fn close_with_end_still_asks_transfer_running() {
         s.state.connections[0].transaction = Some(crate::state::Transaction { state: dbee_driver::TransactionState::Open, tab: None });
         running_transfer(&mut s, crate::transfers::TransferKind::Import);
         let e = s.execute("connection.close", json!({ "end": end })).unwrap_err();
-        assert_eq!((e.code(), e.data()), ("needsConfirm", json!({ "what": "transferRunning" })), "{end}: {e:?}");
+        assert_eq!((e.code(), &e.data()["what"]), ("needsConfirm", &json!("closeLoses")), "{end}: {e:?}");
         assert_eq!((s.state.connections.len(), s.state.transfers.len()), (1, 1), "{end}: nothing closed or stopped");
         assert!(!s.state.transfers[0].stop.is_set());
     }
@@ -1587,7 +1592,8 @@ fn words_warnings_and_step_shapes() {
             "foreignKeyDamagedBefore",
             "viewBrokenBefore",
             "settingNotCopied",
-            "sessionSettingsUnknown"
+            "sessionSettingsUnknown",
+            "columnRenamed"
         ]
         .map(|c| json!(c))
     );
@@ -1750,4 +1756,204 @@ fn keys_of(v: &Json) -> Vec<&str> {
     let mut k: Vec<&str> = v.as_object().map(|o| o.keys().map(String::as_str).collect()).unwrap_or_default();
     k.sort_unstable();
     k
+}
+
+// ---- one question per close ------------------------------------------------------------------
+
+/// Gives the session's connection the losses named: a running export, an open transaction on
+/// its query session, text in a query tab, a staged change in a table tab.
+fn pending(s: &mut Session, losses: &[&str]) {
+    let connection = s.state.connections[0].id;
+    for loss in losses {
+        match *loss {
+            "transferRunning" => {
+                running_transfer(s, crate::transfers::TransferKind::Export);
+            }
+            "openTransaction" => {
+                let quick: Arc<dyn dbee_driver::Connection> = Arc::new(crate::turns::tests::Quick::default());
+                s.state.connections[0].query = Some(quick);
+                s.state.connections[0].transaction = Some(crate::state::Transaction { state: dbee_driver::TransactionState::Open, tab: None });
+            }
+            "queryText" => {
+                let t = new_query(s, "select 1");
+                if let Some(Tab::Query(q)) = s.state.tab_mut(t) {
+                    q.connection = Some(connection);
+                }
+            }
+            "stagedEdits" => {
+                let t = table_tab(s);
+                if let Some(Tab::Table(t)) = s.state.tab_mut(t) {
+                    t.connection = connection;
+                }
+            }
+            other => panic!("no loss {other}"),
+        }
+    }
+}
+
+/// The `losses` of the one question an unconfirmed close answers with `params`, after checking
+/// that it is that question and that nothing was closed or stopped.
+fn close_loses(s: &mut Session, params: Json) -> Vec<Json> {
+    let e = s.execute("connection.close", params.clone()).expect_err("a question");
+    assert_eq!(e.code(), "needsConfirm", "{params}: {e}");
+    let data = e.data();
+    assert_eq!((&data["what"], &data["connection"]), (&json!("closeLoses"), &json!(s.state.connections[0].id)), "{data}");
+    assert!(e.to_string().starts_with("Disconnect from "), "{e}");
+    assert_eq!(s.state.connections.len(), 1, "a question closes nothing");
+    assert!(s.state.transfers.iter().all(|t| !t.stop.is_set()), "a question stops nothing");
+    data["losses"].as_array().cloned().unwrap_or_else(|| panic!("no losses: {data}"))
+}
+
+fn whats(losses: &[Json]) -> Vec<&str> {
+    let mut w: Vec<&str> = losses.iter().map(|l| l["what"].as_str().unwrap_or_default()).collect();
+    w.sort_unstable();
+    w
+}
+
+/// Each loss alone, and two and three together: one answer that lists every loss.
+#[test]
+fn close_asks_once_for_every_pending_loss() {
+    let all = ["openTransaction", "queryText", "stagedEdits", "transferRunning"];
+    let mut sets: Vec<Vec<&str>> = all.iter().map(|w| vec![*w]).collect();
+    sets.push(vec!["transferRunning", "queryText"]);
+    sets.push(vec!["transferRunning", "openTransaction"]);
+    sets.push(vec!["openTransaction", "queryText", "transferRunning"]);
+    sets.push(all.to_vec());
+    for set in sets {
+        let mut s = m4_session(false);
+        pending(&mut s, &set);
+        let losses = close_loses(&mut s, json!({}));
+        let mut want = set.clone();
+        want.sort_unstable();
+        assert_eq!(whats(&losses), want, "{set:?}");
+    }
+}
+
+/// The items' shapes, as the window reads them.
+#[test]
+fn close_loses_items_shapes() {
+    let mut s = m4_session(false);
+    pending(&mut s, &["transferRunning", "openTransaction", "queryText", "stagedEdits"]);
+    let name = s.state.connections[0].config.display_name();
+    let losses = close_loses(&mut s, json!({}));
+    let item = |what: &str| losses.iter().find(|l| l["what"] == what).cloned().unwrap_or_else(|| panic!("no {what}: {losses:?}"));
+    assert_eq!(item("transferRunning"), json!({ "what": "transferRunning", "job": 77, "kind": "export", "file": "/tmp/orders.csv" }));
+    assert_eq!(item("openTransaction"), json!({ "what": "openTransaction", "state": "open", "about": "connection", "name": name, "running": null }));
+    assert_eq!(item("queryText"), json!({ "what": "queryText", "tabs": 1 }));
+    assert_eq!(item("stagedEdits"), json!({ "what": "stagedEdits", "tabs": 1 }));
+}
+
+/// A close with export, transaction and text pending answers once; the export still runs after it.
+#[test]
+fn close_asks_once_for_export_transaction_and_text() {
+    let mut s = m4_session(false);
+    pending(&mut s, &["transferRunning", "openTransaction", "queryText"]);
+    let e = s.execute("connection.close", json!({})).unwrap_err();
+    let message = e.to_string();
+    assert!(message.contains("An export (/tmp/orders.csv) is still running"), "{message}");
+    assert!(message.contains("transaction"), "{message}");
+    assert!(message.contains("The text of 1 query tab will be lost."), "{message}");
+    assert_eq!(s.state.transfers.len(), 1);
+    assert!(!s.state.transfers[0].stop.is_set(), "the export still runs");
+    assert!(s.state.connections[0].transaction.is_some(), "the transaction is still open");
+}
+
+/// One confirmation that names every loss closes: the transfer is stopped, the text dropped.
+#[test]
+fn one_confirmation_covers_every_loss() {
+    let mut s = m4_session(false);
+    pending(&mut s, &["transferRunning", "queryText", "stagedEdits"]);
+    let stop = Arc::clone(&s.state.transfers[0].stop);
+    let r = s.execute("connection.close", json!({ "accept": ["transferRunning", "queryText", "stagedEdits"] }));
+    assert!(matches!(r, Ok(Outcome::Done(_))), "{r:?}");
+    assert!(s.state.connections.is_empty() && s.state.tabs.is_empty());
+    assert!(stop.is_set(), "the transfer was told to stop");
+    // With a transaction, the confirmation names how it ends: a job that ends it, then closes
+    // (the stand-in server here cannot run the ROLLBACK; the servers' tests run it).
+    let mut s = m4_session(false);
+    pending(&mut s, &["transferRunning", "openTransaction", "queryText"]);
+    let params = json!({ "accept": ["transferRunning", "openTransaction", "queryText"], "end": "rollback" });
+    assert!(matches!(s.execute("connection.close", params), Ok(Outcome::Started(_))), "accepted, not asked again");
+}
+
+/// A confirmation that covers fewer losses than are pending when it arrives answers again with
+/// the whole list and stops nothing.
+#[test]
+fn a_confirmation_of_fewer_losses_asks_again() {
+    let mut s = m4_session(false);
+    pending(&mut s, &["queryText"]);
+    assert_eq!(whats(&close_loses(&mut s, json!({}))), ["queryText"]);
+    // Meanwhile an export started.
+    pending(&mut s, &["transferRunning"]);
+    let losses = close_loses(&mut s, json!({ "accept": ["queryText"] }));
+    assert_eq!(whats(&losses), ["queryText", "transferRunning"]);
+    // `end` answers the transaction and the text, never the transfer.
+    pending(&mut s, &["openTransaction"]);
+    let losses = close_loses(&mut s, json!({ "end": "rollback" }));
+    assert_eq!(whats(&losses), ["openTransaction", "queryText", "transferRunning"]);
+    assert_eq!(s.state.transfers.len(), 1);
+}
+
+/// Nothing pending: no question, the close closes.
+#[test]
+fn close_with_nothing_pending_needs_no_answer() {
+    let mut s = m4_session(false);
+    assert!(matches!(s.execute("connection.close", json!({})), Ok(Outcome::Done(_))));
+    assert!(s.state.connections.is_empty());
+}
+
+/// `force` closes whatever is pending, as before (a confirmed quit).
+#[test]
+fn forced_close_is_unchanged() {
+    let mut s = m4_session(false);
+    pending(&mut s, &["transferRunning", "openTransaction", "queryText", "stagedEdits"]);
+    let stop = Arc::clone(&s.state.transfers[0].stop);
+    assert!(matches!(s.execute("connection.close", json!({ "force": true })), Ok(Outcome::Done(_))));
+    assert!(s.state.connections.is_empty() && stop.is_set());
+    // A bad `accept` is refused.
+    let mut s = m4_session(false);
+    for accept in [json!("queryText"), json!([1]), json!(["nothing"])] {
+        let r = s.execute("connection.close", json!({ "accept": accept }));
+        assert!(matches!(r, Err(EngineError::BadParams { .. })), "{accept}: {r:?}");
+    }
+}
+
+/// A reconnect stops its own connection's jobs and leaves another connection's transfer running.
+/// Only one connection opens through the commands; the second is the first's copy, put in the
+/// state.
+#[test]
+fn reconnect_stops_only_its_own_jobs() {
+    use crate::transfers::{Started, TransferFrom, TransferKind};
+    let home = dbee_testkit::temp_home(None, None);
+    let config = dbee_config::ConnectionConfig { kind: dbee_config::DbKind::Sqlite, file: Some(home.home.join("t.sqlite")), ..Default::default() };
+    let mut s = Session::new(SessionOptions { drivers: dbee_drivers::all(), ..options() }).unwrap();
+    let t = Duration::from_secs(30);
+    s.run_blocking("connection.open", json!({ "config": config, "createFile": true }), t).unwrap();
+    let a = s.state.connections[0].id;
+    let mut other = s.state.connections[0].clone();
+    other.id = s.state.take_connection_id();
+    let b = other.id;
+    s.state.connections.push(other);
+    let start = |s: &mut Session, connection| {
+        let stop = Arc::new(crate::jobs::Stop::default());
+        let started = Started {
+            kind: TransferKind::Export,
+            connection,
+            from: TransferFrom::Schema("main".into()),
+            file: None,
+            stop: Arc::clone(&stop),
+            progress: Arc::default(),
+        };
+        crate::transfers::start(s, "schema.exportTables", started, |_| std::future::pending::<Result<Json, EngineError>>(), |_| {});
+        stop
+    };
+    let stop_b = start(&mut s, b);
+    // A query run of its own on the reconnected connection: stopped.
+    let own = Arc::new(crate::jobs::Stop::default());
+    let run = s.spawn_stoppable_job("test.pending", Arc::clone(&own), async { std::future::pending::<crate::Apply>().await });
+    s.state.connections[0].query_run = Some(QueryRun { job: run, stop: Arc::clone(&own) });
+    s.run_blocking("connection.reconnect", json!({ "connection": a.0 }), t).unwrap();
+    assert!(!stop_b.is_set(), "the other connection's transfer runs on");
+    assert!(own.is_set(), "the reconnected connection's run is stopped");
+    assert_eq!(s.state.transfers.iter().map(|t| t.connection).collect::<Vec<_>>(), [b]);
 }

@@ -59,9 +59,10 @@ pub(crate) const RULES: Rules = Rules {
 };
 
 /// `'value'`, but `_utf8mb4 X'…'` when it holds a backslash, whose escaping depends on the
-/// session's `sql_mode`, or a NUL, so that none reaches the statement as a raw byte.
+/// session's `sql_mode`, a NUL, so that none reaches the statement as a raw byte, or a CR, which
+/// the stock `mysql` client drops from a CR LF when it reads a file.
 pub(super) fn literal(value: &str) -> Result<String, SqlError> {
-    if !value.contains(['\\', '\0']) {
+    if !value.contains(['\\', '\0', '\r']) {
         return quoted(value, '\'');
     }
     let hex: String = value.bytes().map(|b| format!("{b:02X}")).collect();

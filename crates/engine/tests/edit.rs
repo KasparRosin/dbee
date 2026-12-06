@@ -478,7 +478,7 @@ fn paging_with_staged_edits_is_disabled() {
         assert_eq!(s.state().tabs.len(), 1);
         // So does disconnecting.
         let e = refused(s, "connection.close", json!({}));
-        assert_eq!((e.code(), e.data()["what"].as_str()), ("needsConfirm", Some("stagedEdits")));
+        assert_eq!((e.code(), e.data()["losses"][0]["what"].as_str()), ("needsConfirm", Some("stagedEdits")), "{}", e.data());
         // After a reset the bar's filter applies and paging works.
         run(s, "edit.reset", json!({}));
         assert_eq!(run(s, "table.setFilters", json!({}))["rows"], 1);

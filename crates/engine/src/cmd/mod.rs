@@ -248,6 +248,12 @@ pub(crate) fn dialog_param(params: &Json) -> Result<bool, EngineError> {
     p::bool_or(params, "dialog", false)
 }
 
+/// Opens the dialog `name` with `data`: what a menu-style invocation does instead of running.
+pub(crate) fn open_dialog(s: &mut Session, name: &'static str, data: Json) -> Result<Outcome, EngineError> {
+    s.ui_requests.push(crate::UiRequest::Dialog { name, data });
+    Ok(Outcome::Done(serde_json::json!({ "dialog": name })))
+}
+
 /// A file or folder param as a transfer takes it ([`p::opt_path`]), checked in an isolated run
 /// against the run's folders (`dbee_driver::allowed_file`): outside them it is a `config` error
 /// naming the path.
