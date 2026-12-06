@@ -737,15 +737,23 @@ fn a_failing_pg_restore_commits_nothing() {
     require_testdb!();
     let server = pg14();
     let script = format!(
-        "cat <<'DUMP'\n{PG_HEAD}CREATE TABLE public.made (a int);\n{PG_END}DUMP\necho 'pg_restore: error: could not read from input file: end of file' >&2\nexit 1\n"
+        "env > \"$(dirname \"$0\")/env.log\"\ncat <<'DUMP'\n{PG_HEAD}CREATE TABLE public.made (a int);\n{PG_END}DUMP\necho 'pg_restore: error: could not read from input file: end of file' >&2\nexit 1\n"
     );
-    let (mut s, path, _home) = with_stub_tools(server, stub_set(&script, 0o755));
+    let tools = stub_set(&script, 0o755);
+    let (mut s, path, _home) = with_stub_tools(server, tools.clone());
     let (name, _drop, _one) = new_database(server);
     let e = import_err(&mut s, json!({ "path": path, "into": "new", "name": name }));
     assert_eq!(e.code(), "toolFailed", "{e} {}", e.data());
     assert_eq!((&e.data()["tool"], &e.data()["exit"]), (&json!("pg_restore"), &json!(1)), "{}", e.data());
     assert!(e.data()["firstLine"].as_str().unwrap().contains("could not read from input file"), "{}", e.data());
     assert_eq!(ours(server), Vec::<String>::new(), "the new database was dropped");
+    // pg_restore runs with an environment built from nothing: no PG… variable, no HOME, no PATH
+    // (the shell running the stub adds its own PWD, and perhaps SHLVL and `_`).
+    let env = std::fs::read_to_string(tools.join("env.log")).unwrap();
+    let mut names: Vec<&str> =
+        env.lines().filter_map(|l| l.split_once('=').map(|(n, _)| n)).filter(|n| !matches!(*n, "PWD" | "OLDPWD" | "SHLVL" | "_")).collect();
+    names.sort_unstable();
+    assert_eq!(names, ["LANG", "LC_ALL"], "{env}");
 }
 
 /// A cancel while `pg_restore` still writes: the tool is stopped, what ran is rolled back, the new
