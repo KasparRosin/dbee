@@ -423,6 +423,14 @@ pub(crate) fn show(app: &mut DbeeApp, ui: &mut egui::Ui, id: TabId) -> bool {
                 s.off = Some("A column name can't be empty.".to_owned());
             }
         }
+        // FILE names a file the draft is not of (typed, or its read refused): IMPORT would send
+        // the draft's file, so it waits for FILE's file to be read.
+        if let (Some(d), Some(s)) = (tab.draft.as_deref(), said.as_mut())
+            && crate::export_dialog::untilde(page.file.trim()) != d.path
+            && s.off.is_none()
+        {
+            s.off = Some("Press Enter to read the file named in FILE.".to_owned());
+        }
         let t = theme::tokens(&ctx);
         let body = ui.available_rect_before_wrap();
         let mut ui = ui.new_child(UiBuilder::new().id_salt(("dbee-import", id.0)).max_rect(body).layout(Layout::top_down(Align::Min)));

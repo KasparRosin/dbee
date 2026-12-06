@@ -166,6 +166,28 @@ fn the_old_rows_dim_while_the_preview_is_read_again() {
 /// note line says it in danger, and IMPORT is off with the same words, all in view at 640 × 420.
 #[test]
 fn a_column_that_needs_a_value_stops_the_import_in_view() {
+/// FILE names another file whose preview was refused: the old draft is of the first file, so
+/// IMPORT is off until FILE's file has been read.
+#[test]
+fn import_is_off_while_file_names_a_file_the_draft_is_not_of() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = page_with(db, json!("table"));
+    ui.click("import-same-key-skip");
+    ui.frame();
+    assert!(enabled(&mut ui, "import-run"), "the read file may be imported");
+    ui.execute("test.fakeTransfer", json!({ "preview": "table", "fail": { "code": "badFile" } }));
+    let other = ui.home.home.join("other.csv");
+    std::fs::write(&other, "id;product\n1;Tea\n").unwrap();
+    ui.focus("import-file");
+    ui.ctrl("A");
+    ui.text(&other.display().to_string());
+    ui.key("Enter");
+    ui.frame();
+    ui.until("the refused read", |ui| ui.document()["import"]["previewing"].is_null());
+    ui.frame();
+    assert!(!enabled(&mut ui, "import-run"), "not the first file's rows under the second file's name");
+}
+
     let db = dbee_testkit::require_testdb!();
     let mut ui = page_with(db, json!("needsValue"));
     let words = "`currency` needs a value: choose its column from the file.";
