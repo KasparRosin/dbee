@@ -616,7 +616,7 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut ImportForm, pickers: &mut pic
                 hover = format!("{hover}\n{OWNERS_REPLACE}");
             }
             let r = if has_owners { r.hint(hover) } else { r.hint_disabled(hover) };
-            tags.tag_value_as("dialog-keep-owners", &r, form.keep_owners, has_owners);
+            tags.tag_value("dialog-keep-owners", &r, form.keep_owners);
         }
         if !first {
             tool_part(ui, &says, false, tags, &mut asked);
