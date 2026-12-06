@@ -1390,6 +1390,7 @@ fn database_error_data_shapes() {
                     schema: Some("reports".into()),
                     name: "daily".into(),
                     depends_on: "shop.orders".into(),
+                    change: None,
                 }],
                 what_to_do: Words::new("dropFirst", "Export them with the tables, or drop them first."),
             },

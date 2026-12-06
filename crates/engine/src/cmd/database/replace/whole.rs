@@ -16,7 +16,9 @@
 //! sequence owned by one of its columns, an index the file does not make). The file's own drops carry
 //! no `CASCADE`, so the server refuses the same, inside the transaction, should the catalog
 //! change between the check and the run. Ownership and grants are not set (Keep owners is off):
-//! the objects made again belong to the importing account.
+//! the objects made again belong to the importing account. Before the first DROP the transaction
+//! locks the tables and views the file replaces, saying what it waits for, and, with
+//! `confirmed`, compares what `inspectFile` showed.
 
 use dbee_driver::transfer::Progress;
 use dbee_driver::{ApplyGate, Connection, Purpose};
@@ -60,18 +62,24 @@ pub(super) async fn run(plan: &Replace, facts: &Inspected, side: SideConnect, st
         return Err(crate::cmd::bad(format!("the file makes more than {WHOLE_OBJECTS_MAX} objects")).into());
     }
     let conn = side.open(Purpose::Transfer, stop).await.map_err(|e| db_failed(&e.into_db_error()))?;
-    let existed = existing(conn.as_ref(), &file.made).await?;
     no_outside_dependents(conn.as_ref(), &file.made).await?;
     if stop.is_set() {
         return Err(cancelled().into());
     }
+    let existed = match locked(conn.as_ref(), plan, &file.made, facts.compressed, stop, progress).await {
+        Ok(existed) => existed,
+        Err(e) => {
+            conn.close().await;
+            return Err(e);
+        }
+    };
     let schemas = column(conn.as_ref(), "SELECT nspname FROM pg_catalog.pg_namespace").await?;
     let settings = column(conn.as_ref(), "SELECT name FROM pg_catalog.pg_settings").await?;
     let target = PgTarget { keep_owners: false, file_has_drops: true, schemas: &schemas, settings: Some(&settings), rows: None };
     let mut filter = ReplaceFilter { target, made: &file.made };
     let gate = ApplyGate::default();
     let x = Exec { conn: conn.as_ref(), file: &plan.path, maker, filter: &mut filter, progress, gate: &gate };
-    let mut running = std::pin::pin!(exec::run(x));
+    let mut running = std::pin::pin!(exec::run_begun(x, &[], &[]));
     let ran = tokio::select! {
         biased;
         ran = &mut running => ran,
@@ -110,6 +118,44 @@ pub(super) async fn run(plan: &Replace, facts: &Inspected, side: SideConnect, st
             "existed": existed,
         },
     }))
+}
+
+/// Opens the replace's transaction on `conn` and locks, `ACCESS EXCLUSIVE`, the tables and views
+/// of the database that the file's objects replace, before its first DROP; then checks again what
+/// would refuse the replace, and compares what the user confirmed. The objects of `made` that
+/// the database has.
+async fn locked(
+    conn: &dyn Connection,
+    plan: &Replace,
+    made: &[Made],
+    compressed: bool,
+    stop: &Stop,
+    progress: &Progress,
+) -> Result<Vec<String>, Failed> {
+    super::hold::begin(conn).await?;
+    let mut steps = Vec::new();
+    for r in relations_of(conn, made).await? {
+        steps.push((format!("LOCK TABLE {} IN ACCESS EXCLUSIVE MODE", r.quoted()?), r.shown()));
+    }
+    super::hold::take(conn, &steps, stop, progress).await?;
+    no_outside_dependents(conn, made).await?;
+    if let Some(token) = &plan.confirmed {
+        let now = crate::cmd::database::inspect::whole_replaces(conn, &plan.path, compressed).await;
+        super::hold::confirm(token, now)?;
+    }
+    existing(conn, made).await
+}
+
+/// The tables and views of the database that the file's relations replace, in schema and name
+/// order: what `LOCK TABLE` takes.
+async fn relations_of(conn: &dyn Connection, made: &[Made]) -> Result<Vec<super::Rel>, Failed> {
+    let Some(list) = values(made)? else { return Ok(Vec::new()) };
+    let sql = format!(
+        "WITH f(s, n, k) AS (VALUES {list}) SELECT c.oid::text, n.nspname::text, c.relname::text, c.relkind::text FROM pg_catalog.pg_class c \
+         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace JOIN f ON f.s = n.nspname AND f.n = c.relname AND f.k = 'relation' \
+         WHERE c.relkind IN ('r', 'p', 'v') ORDER BY 2, 3"
+    );
+    Ok(rows(conn, &sql).await?.into_iter().filter_map(super::rel_of).collect())
 }
 
 /// The trailer a whole PostgreSQL dump must end with, or why it cannot replace the database.
@@ -278,7 +324,7 @@ fn dependents(rows: Vec<Vec<String>>) -> Vec<Dependent> {
         .filter_map(|row| {
             let mut c = row.into_iter();
             let (kind, schema, name, depends_on) = (c.next()?, c.next()?, c.next()?, c.next()?);
-            Some(Dependent { kind, schema: (!schema.is_empty()).then_some(schema), name, depends_on })
+            Some(Dependent { kind, schema: (!schema.is_empty()).then_some(schema), name, depends_on, change: None })
         })
         .collect()
 }

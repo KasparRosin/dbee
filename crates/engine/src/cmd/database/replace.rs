@@ -2,6 +2,11 @@
 //! own rows files, `pg_dump --data-only`): the rows of the tables the file fills are replaced,
 //! all or nothing, in one transaction on dbee's own connection.
 //!
+//! The transaction first takes the locks of what the file replaces ([`hold`]): another session
+//! that writes to those tables or uses those sequences makes the import wait, saying so, and its
+//! rows never stay beside the file's. With `confirmed`, the import then reads again what
+//! `inspectFile` showed and refuses when it is not the same.
+//!
 //! Before anything changes, the file is read once for the tables its `INSERT` and `COPY`
 //! statements name. They go into one schema, the import's `schema` (else the connection's
 //! `current_schema()`): each must be a table of that schema, and a name beginning `pg_` is
@@ -42,7 +47,10 @@ use crate::transfers::side::SideConnect;
 use crate::transfers::{Failed, Started, TransferFrom, TransferKind, Words, cancelled, db_failed};
 use crate::{ConnectionId, EngineError, Json, Outcome, Session, Which};
 
+mod hold;
 pub(super) mod whole;
+
+pub(super) use hold::{keep, sealed};
 
 /// What the command decided, for the job.
 pub(super) struct Replace {
@@ -50,6 +58,8 @@ pub(super) struct Replace {
     pub path: PathBuf,
     /// The schema the rows go into; `None`: the connection's `current_schema()`.
     pub schema: Option<String>,
+    /// The token of the inspection the user confirmed (`replaces.token`); `None`: no check.
+    pub confirmed: Option<String>,
 }
 
 /// Starts the replace job; the command answers `Started` at once.
@@ -110,10 +120,17 @@ async fn run(plan: Replace, side: SideConnect, stop: &Stop, progress: &Progress)
     if named.large_objects {
         return Err(large_objects().into());
     }
-    let p = plan_rows(conn.as_ref(), &schema, named).await?;
+    let first = plan_rows(conn.as_ref(), &schema, named.clone()).await?;
     if stop.is_set() {
         return Err(cancelled().into());
     }
+    let p = match locked(conn.as_ref(), &plan, &schema, named, &first, facts.compressed, stop, progress).await {
+        Ok(p) => p,
+        Err(e) => {
+            conn.close().await;
+            return Err(e);
+        }
+    };
     let d = Dialect::Postgres;
     let quoted = |name: &str| d.ident(name).map_err(|e| Failed::from(crate::cmd::bad(e.to_string())));
     let mut before = vec![format!("SET LOCAL search_path = pg_catalog, {}, pg_temp", quoted(&schema)?), "SET LOCAL row_security = off".to_owned()];
@@ -134,15 +151,9 @@ async fn run(plan: Replace, side: SideConnect, stop: &Stop, progress: &Progress)
     for (i, r) in p.set.iter().enumerate() {
         before.push(kept_check(i, r)?);
     }
-    let mut after = Vec::with_capacity(p.keys.len().saturating_add(p.sequences.len()));
+    let mut after = Vec::with_capacity(p.keys.len());
     for k in &p.keys {
         after.push(format!("ALTER TABLE {} ADD CONSTRAINT {} {}", k.on, quoted(&k.name)?, k.definition));
-    }
-    // A sequence's value is kept in the transaction only once the sequence was rewritten in it:
-    // `RESTART` rewrites it, and the file's own `setval` then runs on the rewritten one, both
-    // undone by a rollback.
-    for q in &p.sequences {
-        after.push(format!("ALTER SEQUENCE {}.{} RESTART", quoted(&schema)?, quoted(q)?));
     }
     let settings = column(conn.as_ref(), "SELECT name FROM pg_catalog.pg_settings").await?;
     let tables = p.tables.clone();
@@ -155,7 +166,7 @@ async fn run(plan: Replace, side: SideConnect, stop: &Stop, progress: &Progress)
     });
     let gate = ApplyGate::default();
     let x = Exec { conn: conn.as_ref(), file: &plan.path, maker, filter: &mut filter, progress, gate: &gate };
-    let mut running = std::pin::pin!(exec::run_around(x, &before, &after));
+    let mut running = std::pin::pin!(exec::run_begun(x, &before, &after));
     let ran = tokio::select! {
         biased;
         ran = &mut running => ran,
@@ -195,6 +206,42 @@ async fn run(plan: Replace, side: SideConnect, stop: &Stop, progress: &Progress)
     }))
 }
 
+/// Opens the replace's transaction on `conn` and takes, before anything changes, the locks of
+/// what `first` (the plan read before the transaction) replaces: each table it fills (with its
+/// partitions and children), `EXCLUSIVE` so that other sessions may still read the old rows, or
+/// `ACCESS EXCLUSIVE` when foreign keys among them are set aside for the run; and each sequence
+/// the file sets, rewritten by `RESTART` so that its value is kept in the transaction (the
+/// file's own `setval` then runs on the rewritten one, both undone by a rollback). Then the plan
+/// is read again, as the replace will run it, and compared with what the user confirmed.
+#[allow(clippy::too_many_arguments)]
+async fn locked(
+    conn: &dyn Connection,
+    plan: &Replace,
+    schema: &str,
+    named: dbee_dump::plan::RowsFile,
+    first: &RowsPlan,
+    compressed: bool,
+    stop: &Stop,
+    progress: &Progress,
+) -> Result<RowsPlan, Failed> {
+    hold::begin(conn).await?;
+    let mode = if first.keys.is_empty() { "EXCLUSIVE" } else { "ACCESS EXCLUSIVE" };
+    let mut steps = Vec::with_capacity(first.filled.len().saturating_add(first.sequences.len()));
+    for t in &first.filled {
+        steps.push((format!("LOCK TABLE {} IN {mode} MODE", t.quoted()?), t.shown()));
+    }
+    for q in &first.sequences {
+        steps.push((format!("ALTER SEQUENCE {}.{} RESTART", ident(schema)?, ident(q)?), format!("{schema}.{q}")));
+    }
+    hold::take(conn, &steps, stop, progress).await?;
+    let p = plan_rows(conn, schema, named).await?;
+    if let Some(token) = &plan.confirmed {
+        let now = super::inspect::replaces(conn, &plan.path, compressed, Some(schema.to_owned())).await;
+        hold::confirm(token, now)?;
+    }
+    Ok(p)
+}
+
 /// The trailer the file must end with, or why it cannot replace rows on PostgreSQL.
 fn check_file(facts: &Inspected) -> Result<dbee_sql::dumpfilter::trailer::Maker, EngineError> {
     if !facts.data_only && facts.tool.as_ref().is_some_and(|(t, _)| t == "dbee") {
@@ -231,7 +278,8 @@ async fn checked_tables(conn: &dyn Connection, schema: &str, named: Vec<Named>) 
         return Err(crate::cmd::bad(format!("the file fills more than {ROWS_TABLES_MAX} tables")).into());
     }
     let refused = |name: &str, why: String| {
-        let dependent = Dependent { kind: "table".into(), schema: Some(schema.to_owned()), name: name.to_owned(), depends_on: String::new() };
+        let dependent =
+            Dependent { kind: "table".into(), schema: Some(schema.to_owned()), name: name.to_owned(), depends_on: String::new(), change: None };
         let what = Words::new("checkTable", why.clone());
         Failed::from(DatabaseError::ReplaceRefused { objects: vec![dependent], what_to_do: what }.into_error(format!("{why}; nothing was imported.")))
     };
@@ -301,7 +349,7 @@ impl Rel {
         format!("{}.{}", self.schema, self.name)
     }
 
-    fn quoted(&self) -> Result<String, Failed> {
+    pub(super) fn quoted(&self) -> Result<String, Failed> {
         Ok(format!("{}.{}", ident(&self.schema)?, ident(&self.name)?))
     }
 }
@@ -366,7 +414,7 @@ pub(super) async fn relations(conn: &dyn Connection, schema: &str, tables: &[Str
 }
 
 /// The refusal of a replace before anything changes: `objects`, and why.
-fn refused(objects: Vec<Dependent>, code: &str, why: String) -> Failed {
+pub(super) fn refused(objects: Vec<Dependent>, code: &str, why: String) -> Failed {
     let what = Words::new(code, why.clone());
     Failed::from(DatabaseError::ReplaceRefused { objects, what_to_do: what }.into_error(format!("{why}; nothing was imported.")))
 }
@@ -392,7 +440,8 @@ async fn plan_rows(conn: &dyn Connection, schema: &str, file: dbee_dump::plan::R
             lit(&name)?
         );
         if in_schema != schema || first(conn, &sql).await?.as_deref() != Some("S") {
-            let dependent = Dependent { kind: "sequence".into(), schema: Some(in_schema.clone()), name: name.clone(), depends_on: String::new() };
+            let dependent =
+                Dependent { kind: "sequence".into(), schema: Some(in_schema.clone()), name: name.clone(), depends_on: String::new(), change: None };
             let why = format!("The file sets the sequence {in_schema}.{name}, which {schema} does not have");
             return Err(refused(vec![dependent], "checkSequence", why));
         }
@@ -416,7 +465,7 @@ async fn no_rules(conn: &dyn Connection, set: &[Rel]) -> Result<(), Failed> {
         .filter_map(|row| {
             let mut c = row.into_iter();
             let (name, in_schema, table) = (c.next()?, c.next()?, c.next()?);
-            Some(Dependent { kind: "rule".into(), depends_on: format!("{in_schema}.{table}"), schema: Some(in_schema), name })
+            Some(Dependent { kind: "rule".into(), depends_on: format!("{in_schema}.{table}"), schema: Some(in_schema), name, change: None })
         })
         .collect();
     let Some(one) = objects.first() else { return Ok(()) };
@@ -450,7 +499,7 @@ async fn no_outside_keys(conn: &dyn Connection, set: &[Rel]) -> Result<(), Faile
         .filter_map(|row| {
             let mut c = row.into_iter();
             let (name, in_schema, table, parent) = (c.next()?, c.next()?, c.next()?, c.next()?);
-            Some(Dependent { kind: "foreignKey".into(), schema: Some(in_schema), name: format!("{table}.{name}"), depends_on: parent })
+            Some(Dependent { kind: "foreignKey".into(), schema: Some(in_schema), name: format!("{table}.{name}"), depends_on: parent, change: None })
         })
         .collect();
     objects.dedup();
@@ -523,7 +572,7 @@ fn rows_kept(e: &ExecError, set: &[Rel]) -> Option<Failed> {
     let digits: String = at.chars().take_while(char::is_ascii_digit).collect();
     let r = set.get(digits.parse::<usize>().ok()?)?;
     let shown = r.shown();
-    let dependent = Dependent { kind: "table".into(), schema: Some(r.schema.clone()), name: r.name.clone(), depends_on: String::new() };
+    let dependent = Dependent { kind: "table".into(), schema: Some(r.schema.clone()), name: r.name.clone(), depends_on: String::new(), change: None };
     let why = format!(
         "{shown} kept rows when dbee deleted them (a trigger of the table's can keep a row), so its rows would not be replaced as the file says"
     );

@@ -229,7 +229,11 @@ async fn finish(
         Some(conn) if rows_into_postgres => replaces(conn.as_ref(), path, read.compressed, schema).await,
         Some(conn) if whole_into_postgres => whole_replaces(conn.as_ref(), path, read.compressed).await,
         _ => None,
-    };
+    }
+    .map(super::replace::sealed);
+    if let Some(r) = &replaces {
+        super::replace::keep(r);
+    }
     let tool = match ask {
         Some(mut ask) if read.kind == Kind::PgArchive => {
             ask.need = Need::PgImport { archive: read.archive_format.unwrap_or(ArchiveFormat { major: 1, minor: 16 }) };
@@ -266,7 +270,7 @@ async fn finish(
 /// What a replace with the file of rows at `path` would empty in `schema` (else the
 /// connection's current schema), and the triggers, rules and policies on those tables; `None`
 /// when the file or the catalog cannot be read (the replace itself then says why).
-async fn replaces(conn: &dyn Connection, path: &std::path::Path, compressed: bool, schema: Option<String>) -> Option<Replaces> {
+pub(super) async fn replaces(conn: &dyn Connection, path: &std::path::Path, compressed: bool, schema: Option<String>) -> Option<Replaces> {
     let file = path.to_owned();
     let named = tokio::task::spawn_blocking(move || dbee_dump::plan::rows_tables(&file, compressed)).await.ok()?.ok()?;
     let schema = match schema {
@@ -289,7 +293,7 @@ async fn replaces(conn: &dyn Connection, path: &std::path::Path, compressed: boo
 /// database has, the user's triggers, rules and policies on the tables it replaces, and the
 /// objects outside the file that would make it refuse; `None` when the file or the catalog
 /// cannot be read (the replace itself then says why).
-async fn whole_replaces(conn: &dyn Connection, path: &std::path::Path, compressed: bool) -> Option<Replaces> {
+pub(super) async fn whole_replaces(conn: &dyn Connection, path: &std::path::Path, compressed: bool) -> Option<Replaces> {
     let file = path.to_owned();
     let made = tokio::task::spawn_blocking(move || dbee_dump::plan::whole_objects(&file, compressed)).await.ok()?.ok()?;
     let mut objects = made.objects;

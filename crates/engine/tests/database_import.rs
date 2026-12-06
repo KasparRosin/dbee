@@ -1381,6 +1381,11 @@ struct Holder {
 
 impl Holder {
     fn new(server: &'static Server, db: &str, sqls: &[&str]) -> Holder {
+        Holder::ending(server, db, sqls, "ROLLBACK")
+    }
+
+    /// A session on `db` that runs `sqls` and holds what they took until dropped, then runs `end`.
+    fn ending(server: &'static Server, db: &str, sqls: &[&str], end: &'static str) -> Holder {
         let (tx, rx) = std::sync::mpsc::channel::<()>();
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
         let db = db.to_owned();
@@ -1408,7 +1413,7 @@ impl Holder {
                 }
                 let _ = ready_tx.send(Ok(()));
                 let _ = rx.recv();
-                let _ = conn.run_untyped("ROLLBACK", dbee_driver::QUERY_LIMITS).await;
+                let _ = conn.run_untyped(end, dbee_driver::QUERY_LIMITS).await;
                 conn.close().await;
             });
         });
@@ -2191,6 +2196,182 @@ fn real_dumps_of_many_kinds_replace_and_equal_the_dumped_state() {
                 .unwrap_or_else(|e| panic!("{} {args:?}: {e} [{}] {}", server.name, e.code(), e.data()));
             assert_eq!(whole_of(server, &src), dumped, "{} {args:?}", server.name);
         }
+    }
+}
+
+/// Waits, at most 60 s, until the running import's progress says it waits for another session;
+/// the progress's object then.
+fn says_it_waits(s: &TestSession) -> String {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        let transfers = s.inspect()["transfers"].clone();
+        if let Some(o) = transfers[0]["object"].as_str()
+            && o.starts_with("waiting for another session")
+        {
+            return o.to_owned();
+        }
+        assert!(std::time::Instant::now() < deadline, "the import never said it waits: {transfers}");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+/// The job a started command answers.
+fn started(s: &mut TestSession, params: Json) -> dbee_engine::JobId {
+    match s.execute("database.import", params) {
+        Ok(dbee_engine::Outcome::Started(job)) => job,
+        other => panic!("not started: {other:?}"),
+    }
+}
+
+/// A replace of rows locks the tables it replaces before it deletes a row: another session's
+/// INSERT made before the replace and committed after it makes the replace wait, its progress
+/// naming the table, and the committed row does not stay beside the file's rows. A sequence the
+/// file sets that another session holds makes it wait the same, naming the sequence. A cancel
+/// during the wait ends it and changes nothing.
+#[test]
+fn a_rows_replace_locks_its_tables_first_and_says_what_it_waits_for() {
+    require_testdb!();
+    let setup = ["CREATE SCHEMA sc", "CREATE TABLE sc.t (id int PRIMARY KEY, b text)", "INSERT INTO sc.t VALUES (1, 'old')", "CREATE SEQUENCE sc.s"];
+    let text = "-- dbee rows export (PostgreSQL)\nSELECT pg_catalog.setval('sc.s', 5, true);\nINSERT INTO \"t\" (\"id\", \"b\") VALUES\n  (CAST('10' AS integer), CAST('new' AS text));\n-- dbee rows export complete\n";
+    for server in [pg14(), pgnew()] {
+        let (mut s, src, _gone) = source_database(server, &setup.map(String::from));
+        let path = file(&s, &format!("locked-{}.sql", server.name));
+        std::fs::write(&path, text).unwrap();
+        let params = json!({ "path": path, "into": "replace", "schema": "sc" });
+
+        // Cancelled while it waits: nothing changed.
+        let holder = Holder::new(server, &src, &["BEGIN", "INSERT INTO sc.t VALUES (76, 'other')"]);
+        let before = (rows_of(server, &src, "sc.t"), sequences_of(server, &src));
+        let job = started(&mut s, params.clone());
+        assert_eq!(says_it_waits(&s), "waiting for another session to release sc.t", "{}", server.name);
+        s.run_blocking("import.cancel", json!({ "job": job.0 }), T).unwrap();
+        let e = s.wait(job, T).unwrap_err();
+        assert_eq!(e.code(), "cancelled", "{}: {e} {}", server.name, e.data());
+        drop(holder);
+        assert_eq!((rows_of(server, &src, "sc.t"), sequences_of(server, &src)), before, "{}: a cancelled wait", server.name);
+        assert_eq!(replacing(&s), None);
+
+        // Another session's row, committed after the replace began, does not stay.
+        let holder = Holder::ending(server, &src, &["BEGIN", "INSERT INTO sc.t VALUES (77, 'other')"], "COMMIT");
+        let job = started(&mut s, params.clone());
+        assert_eq!(says_it_waits(&s), "waiting for another session to release sc.t", "{}", server.name);
+        drop(holder);
+        s.wait(job, T).unwrap_or_else(|e| panic!("{}: {e} [{}] {}", server.name, e.code(), e.data()));
+        assert_eq!(rows_of(server, &src, "sc.t"), "(10,new)", "{}", server.name);
+
+        // A sequence another session holds.
+        let holder = Holder::new(server, &src, &["BEGIN", "SELECT nextval('sc.s')"]);
+        let job = started(&mut s, params.clone());
+        assert_eq!(says_it_waits(&s), "waiting for another session to release sc.s", "{}", server.name);
+        drop(holder);
+        s.wait(job, T).unwrap_or_else(|e| panic!("{}: {e} [{}] {}", server.name, e.code(), e.data()));
+        assert_eq!((rows_of(server, &src, "sc.t"), sequences_of(server, &src)), ("(10,new)".to_owned(), "sc.s=5:true".to_owned()), "{}", server.name);
+    }
+}
+
+/// A replace from a dump locks the tables it replaces before its first DROP: another session's
+/// INSERT, made before and committed after the replace began, makes it wait, its progress naming
+/// the table; the database then equals the dump. A cancel during the wait changes nothing.
+#[test]
+fn a_dump_replace_locks_its_tables_first_and_says_what_it_waits_for() {
+    require_testdb!();
+    for server in [pg14(), pgnew()] {
+        let (mut s, src, _gone) = source_database(server, &WHOLE_SETUP.map(String::from));
+        let path = file(&s, &format!("locked-dump-{}.sql", server.name));
+        pg_dump_sc(server, &src, &path, &["--clean"]);
+        let dumped = whole_of(server, &src);
+        for sql in WHOLE_CHANGES {
+            psql_on(server, &src, sql);
+        }
+        let params = json!({ "path": path, "into": "replace" });
+        let before = whole_of(server, &src);
+        let holder = Holder::new(server, &src, &["BEGIN", "INSERT INTO sc.c VALUES (8, 1)"]);
+        let job = started(&mut s, params.clone());
+        assert_eq!(says_it_waits(&s), "waiting for another session to release sc.c", "{}", server.name);
+        s.run_blocking("import.cancel", json!({ "job": job.0 }), T).unwrap();
+        let e = s.wait(job, T).unwrap_err();
+        assert_eq!(e.code(), "cancelled", "{}: {e} {}", server.name, e.data());
+        drop(holder);
+        assert_eq!(whole_of(server, &src), before, "{}: a cancelled wait", server.name);
+
+        let holder = Holder::ending(server, &src, &["BEGIN", "INSERT INTO sc.c VALUES (9, 1)"], "COMMIT");
+        let job = started(&mut s, params.clone());
+        assert_eq!(says_it_waits(&s), "waiting for another session to release sc.c", "{}", server.name);
+        drop(holder);
+        s.wait(job, T).unwrap_or_else(|e| panic!("{}: {e} [{}] {}", server.name, e.code(), e.data()));
+        assert_eq!(whole_of(server, &src), dumped, "{}", server.name);
+    }
+}
+
+/// What the user confirmed is what happens: `inspectFile`'s `replaces` carries a token, and an
+/// import given it as `confirmed` refuses, naming what differs and changing nothing, when the
+/// database changed in between (a partition added to a table whose rows go; a trigger added on
+/// a table a dump replaces); and when the token is not one dbee gave. The token of a new
+/// inspection replaces.
+#[test]
+fn a_replace_refuses_when_the_database_changed_since_inspected() {
+    require_testdb!();
+    let setup = [
+        "CREATE SCHEMA sc",
+        "CREATE TABLE sc.pt (k int) PARTITION BY RANGE (k)",
+        "CREATE TABLE sc.pt1 PARTITION OF sc.pt FOR VALUES FROM (0) TO (10)",
+        "INSERT INTO sc.pt VALUES (1)",
+    ];
+    let text = "-- dbee rows export (PostgreSQL)\nINSERT INTO \"pt\" (\"k\") VALUES\n  (CAST('2' AS integer));\n-- dbee rows export complete\n";
+    for server in [pg14(), pgnew()] {
+        let (mut s, src, _gone) = source_database(server, &setup.map(String::from));
+        let path = file(&s, &format!("confirmed-{}.sql", server.name));
+        std::fs::write(&path, text).unwrap();
+        let said = s.run_blocking("database.inspectFile", json!({ "path": path, "schema": "sc" }), T).unwrap();
+        assert_eq!(said["replaces"]["rowsOf"], json!(["sc.pt", "sc.pt1"]), "{said}");
+        let token = said["replaces"]["token"].as_str().unwrap_or_else(|| panic!("no token: {said}")).to_owned();
+        psql_on(server, &src, "CREATE TABLE sc.pt2 PARTITION OF sc.pt FOR VALUES FROM (10) TO (20)");
+        psql_on(server, &src, "INSERT INTO sc.pt VALUES (15)");
+        let before = rows_of(server, &src, "sc.pt");
+        let e = import_err(&mut s, json!({ "path": path, "into": "replace", "schema": "sc", "confirmed": token }));
+        assert_eq!(
+            (e.code(), e.data()["whatToDo"]["code"].as_str()),
+            ("replaceRefused", Some("changedSinceInspected")),
+            "{}: {e} {}",
+            server.name,
+            e.data()
+        );
+        let named = &e.data()["objects"][0];
+        assert_eq!(
+            (&named["kind"], &named["schema"], &named["name"], &named["change"]),
+            (&json!("table"), &json!("sc"), &json!("pt2"), &json!("new")),
+            "{}",
+            e.data()
+        );
+        assert_eq!(rows_of(server, &src, "sc.pt"), before, "{}", server.name);
+        let e = import_err(&mut s, json!({ "path": path, "into": "replace", "schema": "sc", "confirmed": "not a token" }));
+        assert_eq!((e.code(), e.data()["whatToDo"]["code"].as_str()), ("replaceRefused", Some("changedSinceInspected")), "{}", e.data());
+        assert_eq!(rows_of(server, &src, "sc.pt"), before, "{}", server.name);
+        let said = s.run_blocking("database.inspectFile", json!({ "path": path, "schema": "sc" }), T).unwrap();
+        let again = said["replaces"]["token"].as_str().unwrap().to_owned();
+        assert_ne!(again, token);
+        s.run_blocking("database.import", json!({ "path": path, "into": "replace", "schema": "sc", "confirmed": again }), T)
+            .unwrap_or_else(|e| panic!("{}: {e} [{}] {}", server.name, e.code(), e.data()));
+        assert_eq!(rows_of(server, &src, "sc.pt"), "(2)", "{}", server.name);
+
+        // A dump: a trigger added on a table it replaces.
+        let (mut s, src, _gone) = source_database(server, &WHOLE_SETUP.map(String::from));
+        let path = file(&s, &format!("confirmed-dump-{}.sql", server.name));
+        pg_dump_sc(server, &src, &path, &["--clean"]);
+        let said = s.run_blocking("database.inspectFile", json!({ "path": path }), T).unwrap();
+        let token = said["replaces"]["token"].as_str().unwrap().to_owned();
+        psql_on(server, &src, "CREATE TRIGGER late BEFORE UPDATE ON sc.p FOR EACH ROW EXECUTE FUNCTION sc.stamp()");
+        let before = whole_of(server, &src);
+        let e = import_err(&mut s, json!({ "path": path, "into": "replace", "confirmed": token }));
+        assert_eq!(e.data()["whatToDo"]["code"], "changedSinceInspected", "{}: {e} {}", server.name, e.data());
+        let named = &e.data()["objects"][0];
+        assert_eq!(
+            (&named["kind"], &named["name"], &named["dependsOn"], &named["change"]),
+            (&json!("trigger"), &json!("late"), &json!("sc.p"), &json!("new")),
+            "{}",
+            e.data()
+        );
+        assert_eq!(whole_of(server, &src), before, "{}", server.name);
     }
 }
 

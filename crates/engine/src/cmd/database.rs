@@ -388,6 +388,10 @@ pub struct Dependent {
     pub name: String,
     /// The replaced table it depends on, qualified.
     pub depends_on: String,
+    /// When a confirmed replace finds the database changed since its inspection: `new`, listed
+    /// now and not then, or `gone`, listed then and not now.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub change: Option<String>,
 }
 
 /// `foreignKeyFails`'s `data`.
@@ -499,6 +503,9 @@ pub struct Replaces {
     /// [`REPLACES_LISTED`]); when there are any, REPLACE is refused naming them.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub refused: Option<Vec<Dependent>>,
+    /// A hash of everything above: `database.import`'s `confirmed`, so that the import refuses
+    /// when the database no longer gives the same.
+    pub token: String,
 }
 
 /// A trigger, rule or policy and the table it is on (`schema.name`).
@@ -791,6 +798,7 @@ fn import(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
     let file = transfer_path(s, params, "file")?;
     tables_param(params, "tables")?;
     let keep_owners = p::bool_or(params, "keepOwners", false)?;
+    let confirmed = p::opt_str(params, "confirmed")?.map(str::to_owned);
     // Armed, the fake runs from here on: after every real refusal.
     #[cfg(feature = "fakes")]
     if s.fakes.is_some() {
@@ -810,7 +818,7 @@ fn import(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
     }
     if kind == Some(DbKind::Postgres) && into == "replace" {
         let schema = p::opt_str(params, "schema")?.map(str::to_owned);
-        return replace::start(s, replace::Replace { connection: id, path, schema });
+        return replace::start(s, replace::Replace { connection: id, path, schema, confirmed });
     }
     if kind == Some(DbKind::Sqlite) && into == "new" {
         let file = file.ok_or_else(|| bad("`file` is required for a new SQLite database file (an absolute path)"))?;
