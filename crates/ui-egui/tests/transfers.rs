@@ -2971,7 +2971,7 @@ fn a_rule_or_an_outside_key_stops_a_rows_replace_in_the_dialog() {
         assert!(
             refusal
                 .as_str()
-                .is_some_and(|r| r.starts_with("The foreign key refs.refs_id_fkey references sc3.notes") && r.ends_with("nothing was imported.")),
+                .is_some_and(|r| r.starts_with("The foreign key sc3.refs.refs_id_fkey references sc3.notes") && r.ends_with("nothing was imported.")),
             "{}: the engine's words: {refusal}",
             server.name
         );
