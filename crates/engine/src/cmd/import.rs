@@ -620,6 +620,16 @@ fn new_table_import(s: &mut Session, params: &Json) -> Result<Outcome, EngineErr
     if name.trim().is_empty() {
         return Err(bad("`table` must not be empty"));
     }
+    // PostgreSQL stores a longer name cut (63 bytes) without a word; MySQL and MariaDB refuse one
+    // over 64 characters. Either way the table would not be under the name the result gives.
+    if dialect.name_with_suffix(&name, "") != name {
+        let limit = if dialect == Dialect::Postgres {
+            "PostgreSQL keeps at most 63 bytes of a name"
+        } else {
+            "MySQL and MariaDB take at most 64 characters in a name"
+        };
+        return Err(bad(format!("`table` is too long for the new table: {limit}")));
+    }
     let catalog = super::table::catalog(s, Which::Id(connection))?;
     let same = |n: &str| if dialect == Dialect::MySql { n == name } else { ddl::name_key(dialect, n) == ddl::name_key(dialect, &name) };
     if let Some(there) = catalog.schemas.iter().filter(|sc| sc.name == schema).flat_map(|sc| &sc.tables).find(|t| same(&t.table.name)) {

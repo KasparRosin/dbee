@@ -57,7 +57,8 @@ const CANCEL_POLL: Duration = Duration::from_millis(50);
 /// How long a rollback after a failure may take before the caller drops the connection.
 const ROLLBACK_WAIT: Duration = Duration::from_secs(5);
 /// What dbee runs on a MySQL-family session to learn how it reads quotes and bytes.
-const SESSION_STATE: &str = "SELECT @@SESSION.sql_mode, @@SESSION.character_set_client";
+const SESSION_STATE: &str =
+    "SELECT @@SESSION.sql_mode, @@SESSION.character_set_client, @@SESSION.character_set_connection, @@SESSION.collation_connection";
 /// The client character sets in which a byte 0x5C is always a backslash.
 const CHARSETS: [&str; 4] = ["utf8mb4", "utf8mb3", "utf8", "binary"];
 
@@ -70,6 +71,12 @@ pub trait Filter: Send {
     /// one statement, with the file's line it starts on. None unless a filter says otherwise.
     fn before_commit(&mut self) -> Vec<(u64, Vec<u8>)> {
         Vec::new()
+    }
+    /// How the MySQL-family session reads text, as the server says after a statement that can
+    /// change it: its `sql_mode` and its client and connection character sets and collation.
+    /// `Err(why)` stops the run there, before the next statement.
+    fn session(&mut self, _sql_mode: &str, _charsets: &[&str]) -> Result<(), String> {
+        Ok(())
     }
 }
 
@@ -616,7 +623,7 @@ impl Runner<'_> {
 
     async fn all(&mut self) -> Result<(), ExecError> {
         if self.dialect == Dialect::MySql {
-            self.session_state(0).await?;
+            self.session_state(0, String::new()).await?;
         }
         while let Some(p) = self.piece().await? {
             if self.gate.cancelled() {
@@ -700,28 +707,35 @@ impl Runner<'_> {
             return Ok(());
         }
         let conn = self.conn;
-        let done = conn.import_statement(&text).await.map_err(|e| self.db_error(Some(st.line), head, e))?;
+        let done = conn.import_statement(&text).await.map_err(|e| self.db_error(Some(st.line), head.clone(), e))?;
         self.rows(done.rows_affected.unwrap_or(0));
         if self.dialect == Dialect::MySql {
             if let Some(no_escapes) = done.no_backslash_escapes {
+                if no_escapes && let Err(why) = self.filter.session("NO_BACKSLASH_ESCAPES", &[]) {
+                    return Err(ExecError::Refused { why, line: st.line, statement: head });
+                }
                 let reading = Reading { backslash_escapes: !no_escapes, ..self.split.reading() };
                 self.split.set_reading(reading);
             }
             if st.keywords.first().is_some_and(|k| k == "SET") {
-                self.session_state(st.line).await?;
+                self.session_state(st.line, head).await?;
             }
         }
         Ok(())
     }
 
     /// Reads how the MySQL-family session reads quotes and bytes, and tells the splitter.
-    async fn session_state(&mut self, line: u64) -> Result<(), ExecError> {
+    async fn session_state(&mut self, line: u64, head: String) -> Result<(), ExecError> {
         let conn = self.conn;
         let r = conn.run_untyped(SESSION_STATE, QUERY_LIMITS).await.map_err(|e| self.db_error(Some(line), SESSION_STATE.into(), e))?;
         let row = r.rows.first();
         let cell = |i: usize| row.and_then(|r| r.get(i)).and_then(|c| c.clone()).unwrap_or_default();
         let mode = cell(0).to_ascii_uppercase();
         let charset = cell(1).to_ascii_lowercase();
+        let (connection, collation) = (cell(2), cell(3));
+        if let Err(why) = self.filter.session(&mode, &[&charset, &connection, &collation]) {
+            return Err(ExecError::Refused { why, line, statement: head });
+        }
         if !CHARSETS.contains(&charset.as_str()) {
             return Err(ExecError::Charset { line, charset });
         }

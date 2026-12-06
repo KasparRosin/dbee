@@ -572,20 +572,21 @@ fn closing_the_tab_of_a_running_import_asks_and_stops_it() {
 }
 
 /// A file that holds one key twice gives the same outcome wherever the batches end: the two rows
-/// next to each other (one batch) and 1,100 rows apart (two batches). `stop` fails naming the
-/// second row and writes nothing; `skip` keeps the first and counts the second skipped; `update`
-/// lets the later row win and counts it updated.
+/// next to each other (one batch) and 1,100 rows apart (two batches), the second written the same
+/// (`1`) or written differently but equal to the server (`01`). `stop` fails naming the second
+/// row and writes nothing; `skip` keeps the first and counts the second skipped; `update` lets
+/// the later row win and counts it updated.
 #[test]
 fn one_key_twice_in_the_file_is_the_same_in_one_batch_or_two() {
     let _db = dbee_testkit::require_testdb!();
     for t in common::engine_targets() {
-        let name = t.name();
-        for apart in [0u32, 1_100] {
+        for (apart, twin) in [(0u32, "1"), (1_100, "1"), (0, "01"), (1_100, "01")] {
+            let name = format!("{} {twin}", t.name());
             let mut csv = String::from("id,code,note\n1,A1,first\n");
             for n in 0..apart {
                 csv.push_str(&format!("{},F{n},filler\n", 100 + n));
             }
-            csv.push_str("1,A1,second\n");
+            csv.push_str(&format!("{twin},A1,second\n"));
             let second_row = json!(apart + 2);
             let (_dir, path) = file("twice.csv", csv.as_bytes());
             for same in ["stop", "skip", "update"] {
@@ -966,6 +967,101 @@ fn booleans_fill_a_new_true_false_column() {
         done.unwrap_or_else(|e| panic!("{}: {e} {}", t.name(), e.data()));
         let truth = if kind_of(&t) == DbKind::Postgres { "CAST(ok AS integer)" } else { "ok" };
         assert_eq!(q(&t, &format!("SELECT n, {truth} FROM {schema}.{table} ORDER BY n")), "1|1\n2|0\n3|", "{}", t.name());
+    }
+}
+
+/// A table of the new table's name made by another connection after this session read its
+/// catalog: the import's `CREATE TABLE` fails, the import fails with the server's words, and the
+/// other connection's table keeps its row: a table the import did not make is never dropped.
+#[test]
+fn a_table_made_meanwhile_by_another_connection_is_left_as_it_was() {
+    let _db = dbee_testkit::require_testdb!();
+    let (_dir, path) = file("meanwhile.csv", b"code,n\nA,1\nB,2\n");
+    for t in common::engine_targets() {
+        let schema = t.schema("scratch").to_owned();
+        let table = dbee_testkit::unique("meanwhile");
+        let _guard = dropped_at_end(&t, &schema, &table);
+        let mut s = connected_to(&t);
+        let (number, words) = match kind_of(&t) {
+            DbKind::Postgres => ("bigint", "text"),
+            DbKind::Sqlite => ("INTEGER", "TEXT"),
+            _ => ("BIGINT", "VARCHAR(255)"),
+        };
+        q(&t, &format!("CREATE TABLE {schema}.{table} (other int)"));
+        q(&t, &format!("INSERT INTO {schema}.{table} VALUES (7)"));
+        let columns = json!([
+            { "from": "code", "name": "code", "type": words, "key": true, "include": true },
+            { "from": "n", "name": "n", "type": number, "key": false, "include": true },
+        ]);
+        let e = s
+            .run_blocking(
+                "schema.importNewTable",
+                json!({ "schema": schema, "path": path, "table": table, "newColumns": columns, "addId": false }),
+                common::T,
+            )
+            .map(|done| panic!("{}: imported {done}", t.name()))
+            .unwrap_err();
+        assert_eq!(e.code(), "server", "{}: {e} {}", t.name(), e.data());
+        assert_eq!(q(&t, &format!("SELECT other FROM {schema}.{table}")), "7", "{}: the other table is as it was", t.name());
+    }
+}
+
+/// A typed name longer than the engine keeps (PostgreSQL 63 bytes, MySQL and MariaDB 64
+/// characters) is refused before anything runs, so the result never names a table the server
+/// stored under a cut name.
+#[test]
+fn a_new_table_name_longer_than_the_engine_keeps_is_refused() {
+    let _db = dbee_testkit::require_testdb!();
+    let (_dir, path) = file("long.csv", b"code,n\nA,1\n");
+    for t in common::engine_targets().into_iter().filter(|t| kind_of(t) != DbKind::Sqlite) {
+        let schema = t.schema("scratch").to_owned();
+        let base = dbee_testkit::unique("long");
+        let table = format!("{base}_{}", "x".repeat(70 - base.len()));
+        let cut: String = table.chars().take(63).collect();
+        let _guard = dropped_at_end(&t, &schema, &table);
+        let _guard2 = dropped_at_end(&t, &schema, &cut);
+        let mut s = connected_to(&t);
+        let e = s
+            .run_blocking("schema.importNewTable", json!({ "schema": schema, "path": path, "table": table }), common::T)
+            .map(|done| panic!("{}: imported {done}", t.name()))
+            .unwrap_err();
+        assert_eq!(e.code(), "badParams", "{}: {e} {}", t.name(), e.data());
+        assert!(!exists(&t, &schema, &cut), "{}: nothing was made", t.name());
+    }
+}
+
+/// A scan that read no whole record (its first record is larger than the part the scan reads):
+/// it knows nothing of the key, so it calls no row keyless; the key is judged row by row during
+/// the import, and a file whose every row has its key imports. Needs the `fakes` feature for the
+/// scan's limit.
+#[cfg(feature = "fakes")]
+#[test]
+fn a_scan_that_read_no_record_says_nothing_of_the_key() {
+    let _db = dbee_testkit::require_testdb!();
+    let text = format!("code,note\n1,{}\n2,b\n3,c\n", "x".repeat(300_000));
+    let (_dir, path) = file("wide_first.csv", text.as_bytes());
+    for t in common::engine_targets() {
+        let schema = t.schema("scratch").to_owned();
+        let (number, words) = match kind_of(&t) {
+            DbKind::Postgres => ("bigint", "text"),
+            DbKind::Sqlite => ("INTEGER", "TEXT"),
+            _ => ("BIGINT", "LONGTEXT"),
+        };
+        let table = dbee_testkit::unique("wide_key");
+        let _guard = dropped_at_end(&t, &schema, &table);
+        let mut s = connected_to(&t);
+        s.set_scan_bytes(65_536);
+        let columns = json!([
+            { "from": "code", "name": "code", "type": number, "key": true, "include": true },
+            { "from": "note", "name": "note", "type": words, "key": false, "include": true },
+        ]);
+        let done = s.run_blocking(
+            "schema.importNewTable",
+            json!({ "schema": schema, "path": path, "table": table, "newColumns": columns, "addId": false }),
+            common::T,
+        );
+        done.unwrap_or_else(|e| panic!("{}: {e} {}", t.name(), e.data()));
+        assert_eq!(q(&t, &format!("SELECT code FROM {schema}.{table} ORDER BY code")), "1\n2\n3", "{}", t.name());
     }
 }
 

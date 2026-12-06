@@ -11,6 +11,9 @@
 //! choice (STOP, UPDATE, SKIP, none chosen at first) or what stands in its place, the rows shown
 //! of the file's, CANCEL and IMPORT. What stops the import is said on the page and on IMPORT's
 //! hover; at 640 × 420 the note line and the band come before the grid, so they show unscrolled.
+//! The bottom bar is pinned to the page's foot; what is above it scrolls as one page when the
+//! window is too short for it and for the grid's header and three rows, which the grid never
+//! gives up.
 //!
 //! Everything the page says of the file is the engine's draft (`ImportDraft`): the window works out
 //! nothing the engine does. Each choice reruns `import.preview` with the whole matching as
@@ -24,7 +27,12 @@
 //! index>` and `import-from-<n>-default`, `import-cell-<row>-<column>` (value `{text, failed}`),
 //! `import-same-key` (value: the answer or null) and `import-same-key-stop`, `-update`, `-skip`,
 //! `import-key-line` (value: the line in the choice's place), `import-rows`, `import-cancel`,
-//! `import-run` (value `{state}`; off with the reason on hover).
+//! `import-run` (value `{state}`; off with the reason on hover). A new table's page adds
+//! `newtable-name`, `newtable-error`, `newtable-columns` (value `{columns, addId}`), per column
+//! `newtable-key-<n>`, `newtable-include-<n>`, `newtable-col-name-<n>`, `newtable-col-type-<n>`
+//! (and `newtable-col-type-<n>-<type>` while its list is open), `newtable-col-problem-<n>` for the
+//! first column the engine says can't be made as it is (value `{code, message}`), and
+//! `newtable-key-id`, `newtable-include-id` for dbee's added key.
 
 use dbee_engine::cmd::import::{DateOrder, Decimal, EncodingFound, FileFormat, ImportDraft, ImportInto, NewColumn, NewTable};
 use dbee_engine::transfers::TransferFrom;
@@ -54,6 +62,10 @@ use crate::tree::thousands;
 const COLUMN_MIN_W: f32 = 96.0;
 /// The FROM row's height, its dropdowns centred in it.
 const FROM_ROW_H: f32 = 36.0;
+/// FILE is never narrower than this; the file's facts beside it give way first.
+const FILE_LEAST_W: f32 = 160.0;
+/// The grid is never shorter than its header and this many rows: a shorter page scrolls.
+const GRID_LEAST_ROWS: f32 = 3.0;
 /// The row-number gutter, where the FROM row's label stands.
 const GUTTER_W: f32 = 48.0;
 /// Between a label and its dropdown, and between the read-as pairs.
@@ -298,8 +310,13 @@ fn said_new(draft: &ImportDraft, nt: &NewTable, said: Said) -> Said {
         let column = from.iter().position(|f| f.table == p.column || f.words == p.column)?;
         Some((usize::try_from(p.row - 1).ok()?, column))
     });
+    // A column the engine says can't be made as it is (a name taken twice, a key whose values
+    // repeat): its own words.
+    let problem = nt.columns.iter().filter(|c| c.include).find_map(|c| c.problem.as_ref());
     let off = if from.is_empty() {
         Some("No column is included.".to_owned())
+    } else if let Some(p) = problem {
+        Some(p.message.clone())
     } else if let Some((heading, _)) = &said.band {
         Some(format!("{heading}."))
     } else if draft.scan.records == Some(0) {
@@ -450,7 +467,39 @@ pub(crate) fn show(app: &mut DbeeApp, ui: &mut egui::Ui, id: TabId) -> bool {
         let body = ui.available_rect_before_wrap();
         let mut ui = ui.new_child(UiBuilder::new().id_salt(("dbee-import", id.0)).max_rect(body).layout(Layout::top_down(Align::Min)));
         ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
-        ui.scope(|ui| {
+        // The bottom bar is pinned to the page's foot, so IMPORT is in view however short the
+        // window; on a page too narrow for the same-key choice beside ROWS, CANCEL and IMPORT, the
+        // choice takes a line of its own above them. Everything above it scrolls as one page.
+        let draft = tab.draft.as_deref();
+        let bottom_h = match (draft, said.as_ref()) {
+            (Some(_), Some(s)) if bottom_width(&ui, s, &run) > body.width() => 2.0 * BAR_H,
+            (Some(_), Some(_)) => BAR_H,
+            _ => 0.0,
+        };
+        let split = (body.bottom() - bottom_h).max(body.top());
+        let page_h = split - body.top();
+        let names = page.names.clone();
+        let table_name = page.table.clone().unwrap_or_default();
+        let base = |draft: &ImportDraft, said: &Said| {
+            let mut p = read_as(draft);
+            p["tab"] = json!(id.0);
+            p["path"] = json!(draft.path);
+            match &draft.new_table {
+                Some(nt) => {
+                    p["newColumns"] = new_columns(nt, &names, None);
+                    p["addId"] = json!(nt.add_id);
+                    p["table"] = json!(table_name.trim());
+                }
+                None => p["columns"] = columns(said, None),
+            }
+            p
+        };
+        let mut top =
+            ui.new_child(UiBuilder::new().max_rect(Rect::from_min_max(body.min, pos2(body.right(), split))).layout(Layout::top_down(Align::Min)));
+        top.spacing_mut().item_spacing = vec2(0.0, 0.0);
+        ScrollArea::vertical().id_salt(("import-page-scroll", id.0)).auto_shrink([false, false]).show(&mut top, |ui| {
+            ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+            let start = ui.cursor().top();
             // ---- the file bar
             let mut choose = false;
             let mut enter = false;
@@ -462,9 +511,12 @@ pub(crate) fn show(app: &mut DbeeApp, ui: &mut egui::Ui, id: TabId) -> bool {
                 ui.add_space(LABEL_GAP);
                 // While the preview is read again the fact says so; the draft's facts come back with it.
                 let facts = said.as_ref().filter(|_| !stale).map(|s| if busy { "Reading…" } else { s.facts.as_str() });
-                let facts_w = facts.map_or(0.0, |f| ui.painter().layout_job(Text::Label.job(f, t.text_muted)).size().x);
-                let choose_w = BoxButton::outline("Choose").width(ui);
-                let w = (ui.available_width() - choose_w - BUTTON_GAP - facts_w - PAIR_GAP).max(120.0);
+                let facts_w = |f: &str| ui.painter().layout_job(Text::Label.job(f, t.text_muted)).size().x + PAIR_GAP;
+                let room = ui.available_width() - BoxButton::outline("Choose").width(ui) - BUTTON_GAP;
+                // The facts stand beside FILE while FILE keeps its least width; a narrower page
+                // leaves them out: ROWS and the grid say them.
+                let facts = facts.filter(|f| room - facts_w(f) >= FILE_LEAST_W);
+                let w = (room - facts.map_or(0.0, facts_w)).max(FILE_LEAST_W);
                 let r =
                     ui.add(Input::data(&mut page.file).error(page.file_error.is_some()).desired_width(w).id(egui::Id::new(("import-file", id.0))));
                 tags.tag_value("import-file", &r, page.file.as_str());
@@ -512,26 +564,6 @@ pub(crate) fn show(app: &mut DbeeApp, ui: &mut egui::Ui, id: TabId) -> bool {
                 });
                 return;
             };
-            // ---- a new table: its name row and its COLUMNS
-            if let Some(nt) = &draft.new_table {
-                new_table_part(ui, id, draft, nt, page, busy || running, tags, &mut asked);
-            }
-            let names = page.names.clone();
-            let table_name = page.table.clone().unwrap_or_default();
-            let base = || {
-                let mut p = read_as(draft);
-                p["tab"] = json!(id.0);
-                p["path"] = json!(draft.path);
-                match &draft.new_table {
-                    Some(nt) => {
-                        p["newColumns"] = new_columns(nt, &names, None);
-                        p["addId"] = json!(nt.add_id);
-                        p["table"] = json!(table_name.trim());
-                    }
-                    None => p["columns"] = columns(said, None),
-                }
-                p
-            };
             // ---- the read-as row: its pairs go on as many lines as the page's width needs
             let pairs: Vec<ReadAs> = READ_AS.into_iter().filter(|p| draft.format == FileFormat::Csv || *p != ReadAs::Delimiter).collect();
             let widths: Vec<f32> =
@@ -546,13 +578,17 @@ pub(crate) fn show(app: &mut DbeeApp, ui: &mut egui::Ui, id: TabId) -> bool {
                             ui.label(Text::Label.rich(pair.label()).color(t.text_muted));
                             ui.add_space(LABEL_GAP);
                             if let Some(p) = read_as_pair(ui, id, *pair, draft, tags) {
-                                let mut params = base();
+                                let mut params = base(draft, said);
                                 params[pair.param()] = json!(p);
                                 asked.push(Asked::Preview(params));
                             }
                         }
                     });
                 });
+            }
+            // ---- a new table: its name row and its COLUMNS, under the read-as row
+            if let Some(nt) = &draft.new_table {
+                new_table_part(ui, id, draft, nt, page, busy || running, tags, &mut asked);
             }
             // ---- the note line, MATCH BY NAME at its right
             if said.note.is_some() || said.match_by_name {
@@ -592,21 +628,20 @@ pub(crate) fn show(app: &mut DbeeApp, ui: &mut egui::Ui, id: TabId) -> bool {
                 let shown = band.show(ui, egui::Id::new(("import-band", id.0)));
                 tags.tag_value("import-band", &shown.response, json!({ "heading": heading, "message": message }));
             }
-            // ---- the bottom bar, laid out from the bottom so the grid takes the rest
-            // On a page too narrow for the same-key choice beside ROWS, CANCEL and IMPORT, the
-            // choice takes a line of its own above them.
-            let rest = ui.available_rect_before_wrap();
-            let rows = if bottom_width(ui, said, &run) > rest.width() { 2.0 } else { 1.0 };
-            let split = (rest.bottom() - rows * BAR_H).max(rest.top());
-            let mut bottom = ui.new_child(
-                UiBuilder::new().max_rect(Rect::from_min_max(pos2(rest.left(), split), rest.max)).layout(Layout::left_to_right(Align::Center)),
-            );
-            bottom_bar(&mut bottom, page, said, (busy, &run), tags, &mut asked, base);
-            // ---- the grid with its FROM row
-            let mut grid =
-                ui.new_child(UiBuilder::new().max_rect(Rect::from_min_max(rest.min, pos2(rest.right(), split))).layout(Layout::top_down(Align::Min)));
+            // ---- the grid with its FROM row: the room left above the bottom bar, never less than
+            // its header and three rows; a page too short for that scrolls to it.
+            let from_row = if draft.new_table.is_none() { FROM_ROW_H } else { 0.0 };
+            let room = (page_h - (ui.cursor().top() - start)).max(from_row + GRID_HEADER_H + GRID_LEAST_ROWS * ROW_H);
+            let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), room), Sense::hover());
+            let mut grid = ui.new_child(UiBuilder::new().max_rect(rect).layout(Layout::top_down(Align::Min)));
             grid_part(&mut grid, id, draft, said, busy || running || stale, tags, &mut asked);
         });
+        // ---- the bottom bar
+        if let (Some(draft), Some(said)) = (draft, said.as_ref()) {
+            let foot = Rect::from_min_max(pos2(body.left(), split), body.max);
+            let mut bottom = ui.new_child(UiBuilder::new().max_rect(foot).layout(Layout::left_to_right(Align::Center)));
+            bottom_bar(&mut bottom, page, said, (busy, &run), tags, &mut asked, || base(draft, said));
+        }
     }
     for a in asked {
         match a {
@@ -773,6 +808,20 @@ const COLUMNS_NAME_W: f32 = 200.0;
 const COLUMNS_TYPE_W: f32 = 160.0;
 const COLUMNS_KEY_W: f32 = 32.0;
 const COLUMNS_INCLUDE_W: f32 = 32.0;
+/// On a narrow page NAME and then TYPE give way down to these, so FROM FILE keeps
+/// [`COLUMNS_FROM_LEAST_W`] as long as it can; TYPE keeps room for a name such as `DATETIME(6)`.
+const COLUMNS_NAME_NARROW_W: f32 = 96.0;
+const COLUMNS_TYPE_NARROW_W: f32 = 112.0;
+const COLUMNS_FROM_LEAST_W: f32 = 80.0;
+
+/// NAME's and TYPE's widths on a COLUMNS row `room` wide: their full widths while FROM FILE keeps
+/// its least width; a narrower page shrinks NAME first, then TYPE, neither below its narrow width.
+fn columns_widths(room: f32) -> (f32, f32) {
+    let left = room - COLUMNS_KEY_W - COLUMNS_INCLUDE_W - 32.0 - 2.0 * BUTTON_GAP - COLUMNS_FROM_LEAST_W;
+    let name = (left - COLUMNS_TYPE_W).clamp(COLUMNS_NAME_NARROW_W, COLUMNS_NAME_W);
+    let ty = (left - name).clamp(COLUMNS_TYPE_NARROW_W, COLUMNS_TYPE_W);
+    (name, ty)
+}
 
 /// A new table's name row (`TABLE public.` and the name) and its COLUMNS: per file column KEY (at
 /// most one, a click on the one on turns it off), INCLUDE, NAME, TYPE (the engine's names) and the
@@ -815,14 +864,15 @@ fn new_table_part(
         });
     });
     // COLUMNS: its header, then a row per column.
+    let (name_w, type_w) = columns_widths(ui.available_width() - 2.0 * FILTER_BAR_PAD_X);
     let (head, _) = ui.allocate_exact_size(vec2(ui.available_width(), GRID_HEADER_H), Sense::hover());
     ui.painter().rect_filled(head, 0.0, t.fill);
     let mut x = head.left() + FILTER_BAR_PAD_X;
     for (words, w) in [
         ("Key", COLUMNS_KEY_W),
         ("Include", COLUMNS_INCLUDE_W + 32.0),
-        ("Name", COLUMNS_NAME_W + BUTTON_GAP),
-        ("Type", COLUMNS_TYPE_W + BUTTON_GAP),
+        ("Name", name_w + BUTTON_GAP),
+        ("Type", type_w + BUTTON_GAP),
         ("From file", 0.0),
     ] {
         let g = ui.painter().layout_job(Text::Label.job(words, t.text_muted));
@@ -831,6 +881,15 @@ fn new_table_part(
     }
     let r = ui.interact(head, egui::Id::new(("newtable-columns", id.0)), Sense::hover());
     tags.tag_value("newtable-columns", &r, json!({ "columns": nt.columns.len(), "addId": nt.add_id }));
+    // The first column the engine says can't be made as it is: its words on one line under the
+    // header, and its NAME with the error edge when the name is the problem.
+    let problem = nt.columns.iter().enumerate().filter(|(_, c)| c.include).find_map(|(n, c)| c.problem.as_ref().map(|p| (n, p)));
+    if let Some((n, p)) = problem {
+        bar(ui, ROW_H, |ui| {
+            let r = ui.add(egui::Label::new(Words::from(p.message.as_str()).small_job(t.danger)).truncate());
+            tags.tag_value(&format!("newtable-col-problem-{n}"), &r, json!({ "code": p.code, "message": p.message }));
+        });
+    }
     let mut change: Option<Asked> = None;
     let row = |ui: &mut egui::Ui, add: &mut dyn FnMut(&mut egui::Ui)| {
         let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), COLUMNS_ROW_H), Sense::hover());
@@ -849,7 +908,7 @@ fn new_table_part(
         // dbee's added key column.
         if nt.add_id {
             row(ui, &mut |ui| {
-                let k = ui.add_sized(vec2(COLUMNS_KEY_W, COLUMNS_ROW_H), IconButton::plain(Icon::Key).on(true));
+                let k = ui.add_sized(vec2(COLUMNS_KEY_W, COLUMNS_ROW_H), IconButton::plain(Icon::Key).on(true).ink(t.key));
                 tags.tag_value("newtable-key-id", &k, true);
                 let mut include = true;
                 let c = ui.add_sized(vec2(COLUMNS_INCLUDE_W + 32.0, COLUMNS_ROW_H), Checkbox::new(&mut include, ""));
@@ -864,7 +923,8 @@ fn new_table_part(
         }
         for (n, c) in nt.columns.iter().enumerate() {
             row(ui, &mut |ui| {
-                let k = ui.add_sized(vec2(COLUMNS_KEY_W, COLUMNS_ROW_H), IconButton::plain(Icon::Key).on(c.key));
+                let ink = if c.key { t.key } else { t.text_faint };
+                let k = ui.add_sized(vec2(COLUMNS_KEY_W, COLUMNS_ROW_H), IconButton::plain(Icon::Key).on(c.key).ink(ink));
                 tags.tag_value(&format!("newtable-key-{n}"), &k, c.key);
                 if k.clicked() {
                     // At most one key: this one moves it here, or turns it off.
@@ -885,7 +945,8 @@ fn new_table_part(
                 let mut send = false;
                 if let Some(name) = page.names.get_mut(n) {
                     let empty = name.trim().is_empty();
-                    let r = ui.add(Input::data(name).error(empty).desired_width(COLUMNS_NAME_W).id(egui::Id::new(("newtable-col-name", id.0, n))));
+                    let twice = c.include && c.problem.as_ref().is_some_and(|p| p.code == "nameTwice");
+                    let r = ui.add(Input::data(name).error(empty || twice).desired_width(name_w).id(egui::Id::new(("newtable-col-name", id.0, n))));
                     tags.tag_value(&format!("newtable-col-name-{n}"), &r, name.as_str());
                     send = r.lost_focus() && name.trim() != c.name && !name.trim().is_empty();
                 }
@@ -894,7 +955,7 @@ fn new_table_part(
                 }
                 ui.add_space(BUTTON_GAP);
                 let mut chosen = None;
-                let r = Dropdown::new(("newtable-col-type", id.0, n), &c.r#type).width(COLUMNS_TYPE_W).show(ui, |ui| {
+                let r = Dropdown::new(("newtable-col-type", id.0, n), &c.r#type).width(type_w).show(ui, |ui| {
                     for ty in &nt.type_choices {
                         let item = ui.add(Item::new(ty).choice(Some(*ty == c.r#type)));
                         tags.tag(&format!("newtable-col-type-{n}-{ty}"), &item);
@@ -1067,7 +1128,7 @@ pub(crate) fn ended(app: &mut DbeeApp, params: &Json, result: &Result<Json, Engi
         }
         Err(e) if e.code() == "cancelled" => {}
         Err(e) => {
-            app.view.imports.entry(id).or_default().failed = Some(crate::app::reason(e));
+            app.view.imports.entry(id).or_default().failed = Some(said_once(&crate::app::reason(e)));
             if app.session.state().active != Some(id) {
                 let text = Words::from("The import into ").name(table.name.as_str()).plain(" failed. Nothing was imported.");
                 app.post_afresh(Notice::new(Kind::Error, text).stays());
@@ -1075,6 +1136,19 @@ pub(crate) fn ended(app: &mut DbeeApp, params: &Json, result: &Result<Json, Engi
         }
     }
     true
+}
+
+/// The engine's words for a failed import under the band `Nothing was imported`, without their
+/// own closing `Nothing was imported.` (or `; nothing was imported.`): the heading says it.
+fn said_once(message: &str) -> String {
+    let m = message.trim_end();
+    if let Some(rest) = m.strip_suffix(" Nothing was imported.") {
+        rest.to_owned()
+    } else if let Some(rest) = m.strip_suffix("; nothing was imported.") {
+        format!("{rest}.")
+    } else {
+        m.to_owned()
+    }
 }
 
 /// `Imported 1,204 rows into prices: 1,180 added, 24 updated.`; without a key (`keyed` false)
@@ -1455,6 +1529,14 @@ mod tests {
         assert_eq!(imported(&done, "prices", false), Words::from("Imported 1,204 rows into ").name("prices").plain("."));
         let one = json!({ "rows": 1, "inserted": 0, "updated": 0, "skipped": 1 });
         assert_eq!(imported(&one, "prices", true).to_string(), "Imported 1 row into prices: 0 added, 1 skipped.");
+    }
+
+    /// A failure's words drop their own `Nothing was imported.`, which the band's heading says.
+    #[test]
+    fn a_failure_says_nothing_was_imported_once() {
+        assert_eq!(said_once("Row 2: s.t already has a row with id 2. Nothing was imported."), "Row 2: s.t already has a row with id 2.");
+        assert_eq!(said_once("The connection was lost at row 812; nothing was imported."), "The connection was lost at row 812.");
+        assert_eq!(said_once("Row 2: an earlier row has id 7 too. No table was made."), "Row 2: an earlier row has id 7 too. No table was made.");
     }
 
     /// The scan stopped before the end: the rows are not counted; past the preview, the bottom

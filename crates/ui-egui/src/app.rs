@@ -308,9 +308,6 @@ pub(crate) struct View {
     /// The query editor's share of a query tab's height: the split between it and the results,
     /// the same for every query tab, for the window's run ([`crate::query_tab`]).
     pub query_split: f32,
-    /// A close the user let stop a transfer (STOP EXPORT): it runs again once the transfer has
-    /// ended ([`crate::dialogs::AfterStop`]).
-    pub after_stop: Option<crate::dialogs::AfterStop>,
     /// Why Export Database…'s search for the tool could not run, while its dialog shows.
     pub tool_search_failed: Option<String>,
     /// Export Database…'s form while the export it started runs: a `toolMissing` or
@@ -337,7 +334,6 @@ impl View {
             quick: QuickSearch::default(),
             quick_refocus: None,
             dialog: None,
-            after_stop: None,
             tool_search_failed: None,
             sent_database: None,
             ran: 0,
@@ -433,18 +429,13 @@ pub(crate) struct NoticeWarning {
     pub words: Words,
 }
 
-/// A query tab's result as it was shown: the tab, the result's place, and the result itself.
-#[derive(Clone, Debug)]
+/// A query tab's result as it was shown: the tab, the result's place, and the tab's run that made
+/// it, as the engine numbers runs.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Shown {
     tab: TabId,
     place: usize,
-    result: std::sync::Weak<dbee_core::ResultSet>,
-}
-
-impl PartialEq for Shown {
-    fn eq(&self, other: &Shown) -> bool {
-        self.tab == other.tab && self.place == other.place && self.result.ptr_eq(&other.result)
-    }
+    run: u64,
 }
 
 impl Shown {
@@ -453,14 +444,13 @@ impl Shown {
         let tab = TabId(params.get("tab")?.as_u64()?);
         let place = usize::try_from(params.get("result")?.as_u64()?).ok()?;
         let Some(dbee_engine::Tab::Query(q)) = state.tab(tab) else { return None };
-        let result = std::sync::Arc::downgrade(&q.results.get(place)?.result);
-        Some(Shown { tab, place, result })
+        Some(Shown { tab, place, run: q.results.get(place)?.run })
     }
 
-    /// The tab still shows this result at its place.
+    /// The tab still shows this run's result at its place.
     pub(crate) fn still(&self, state: &dbee_engine::State) -> bool {
         let Some(dbee_engine::Tab::Query(q)) = state.tab(self.tab) else { return false };
-        q.results.get(self.place).is_some_and(|o| std::ptr::eq(std::sync::Arc::as_ptr(&o.result), self.result.as_ptr()))
+        q.results.get(self.place).is_some_and(|o| o.run == self.run)
     }
 }
 
@@ -990,7 +980,13 @@ impl DbeeApp {
         let statement = data["statement"].as_str().unwrap_or_default();
         let title = crate::query_tab::result_title(state.dialect(Which::Tab(tab)), statement);
         let seen = data["rowsSeen"].as_u64();
-        crate::export_dialog::ExportForm::query(data, &title, seen).within(self.allowed_dirs())
+        // The run that made the result the dialog is about, as the engine numbers it.
+        let place = data["result"].as_u64().and_then(|r| usize::try_from(r).ok());
+        let run = match (state.tab(tab), place) {
+            (Some(dbee_engine::Tab::Query(q)), Some(place)) => q.results.get(place).map(|o| o.run),
+            _ => None,
+        };
+        crate::export_dialog::ExportForm::query(data, &title, seen, run).within(self.allowed_dirs())
     }
 
     /// Export Database…'s form for `database.export`'s dialog data: the connection's engine,
@@ -1081,10 +1077,25 @@ impl DbeeApp {
                 if let Err(e) = &result {
                     log::debug!("command {command} from the UI: {}", e.code());
                 }
+                let forced = self.quit_forced(command, &params, origin, &result);
                 dialogs::ended(self, &ending, result);
+                if let Some(forced) = forced {
+                    let _ = self.start(command, forced, origin);
+                }
             }
             None => self.outcome(command, params, origin, job, result),
         }
+    }
+
+    /// A quit's close whose transfer outlived the engine's wait: the user said QUIT ANYWAY, so the
+    /// quit goes on with the close forced (its params).
+    fn quit_forced(&self, command: &str, params: &Json, origin: Origin, result: &Result<Json, EngineError>) -> Option<Json> {
+        let still = matches!(result, Err(e) if e.code() == dialogs::STILL_STOPPING);
+        (command == connections::CLOSE && origin == Origin::Quit && still).then(|| {
+            let mut forced = params.clone();
+            forced["force"] = json!(true);
+            forced
+        })
     }
 
     /// The outcome of a command [`DbeeApp::start`] ran (`job` when it ran as one).
@@ -1151,6 +1162,10 @@ impl DbeeApp {
                 }
                 self.post_afresh(notice);
             }
+            return;
+        }
+        if let Some(forced) = self.quit_forced(command, &params, origin, &result) {
+            let _ = self.start(command, forced, origin);
             return;
         }
         match origin {

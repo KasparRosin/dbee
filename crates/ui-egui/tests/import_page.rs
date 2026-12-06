@@ -309,6 +309,20 @@ fn small_page(db: &dbee_testkit::TestDb, preview: &str) -> Ui {
     ui
 }
 
+/// At 640 × 420 the grid is given its FROM row, its header and three rows, never only its header:
+/// the page scrolls to it, and IMPORT stays in view at the page's foot meanwhile.
+#[test]
+fn the_small_window_gives_the_grid_three_rows_and_keeps_import_in_view() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = small_page(db, "table");
+    let window = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(640.0, 420.0));
+    let grid = common::scroll_to_grid(&mut ui, 36.0 + 30.0 + 3.0 * 26.0, |ui| {
+        assert!(window.contains_rect(ui.drawn("import-run")) && ui.drawn("import-run").height() >= 24.0, "IMPORT in view");
+    });
+    assert!(grid.height() >= 36.0 + 30.0 + 3.0 * 26.0, "the grid's FROM row, header and three rows: {grid:?}");
+    assert!(grid.bottom() <= ui.drawn("import-same-key").top() + 0.5, "the grid {grid:?} above the bottom bar");
+}
+
 /// At 640 × 420 the read-as row keeps DELIMITER, DECIMAL and DATES whole and apart, and the bottom
 /// bar keeps the same-key choice clear of ROWS, CANCEL and IMPORT, all in view; the key column's
 /// mark is the key icon, not a letter, and no line shows a name's backticks.
@@ -784,4 +798,28 @@ fn a_new_table_import_says_what_it_created() {
         ui.frame();
     }
     assert!(ui.texts().iter().any(|(_, g)| g.text() == "Created shop.prices with 1,204 rows."), "the notice");
+}
+
+/// The stroke colours of the rings drawn inside `within` (the key icon's bow).
+fn rings_in(ui: &Ui, within: egui::Rect) -> Vec<egui::Color32> {
+    ui.shapes()
+        .into_iter()
+        .filter_map(|(_, s)| match s {
+            egui::Shape::Circle(c) if within.contains(c.center) && c.stroke.width > 0.0 => Some(c.stroke.color),
+            _ => None,
+        })
+        .collect()
+}
+
+/// KEY says which column is the key by its colour, as the grid's header does: the key colour on,
+/// faint off; and the read-as row stands above TABLE and COLUMNS, as on the import page, since
+/// how the file is read comes before what is made of it.
+#[test]
+fn the_key_on_is_drawn_in_the_key_colour_and_read_as_comes_first() {
+    let db = dbee_testkit::require_testdb!();
+    let ui = new_table_page(db);
+    let t = dbee_ui_egui::theme::tokens(&ui.harness.ctx);
+    assert_eq!(rings_in(&ui, ui.drawn("newtable-key-0")), [t.key], "`id`, the key");
+    assert_eq!(rings_in(&ui, ui.drawn("newtable-key-1")), [t.text_faint], "`product`, not the key");
+    assert!(ui.drawn("import-delimiter").bottom() <= ui.drawn("newtable-name").top(), "DELIMITER above TABLE");
 }
