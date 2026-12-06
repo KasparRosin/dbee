@@ -167,6 +167,18 @@ mod tests {
         assert_eq!(i.guess(), ColumnGuess { kind: Kind::Text, max_chars: 5, values: 2, nulls: 1 });
     }
 
+    /// A number written with a leading zero or a plus sign (a postal code, an account number, a
+    /// phone number) is text: a number column would drop the zeros and the sign.
+    #[test]
+    fn leading_zeros_and_a_plus_keep_a_column_text() {
+        let point = ReadAs::default();
+        assert_eq!(guess(&texts(&["007", "123"]), point), Kind::Text);
+        assert_eq!(guess(&texts(&["+3725551234"]), point), Kind::Text);
+        assert_eq!(guess(&texts(&["-01.5"]), point), Kind::Text);
+        assert_eq!(guess(&texts(&["0", "0.5", "-0.25", "10"]), point), Kind::Decimal);
+        assert_eq!(guess(&texts(&["0", "10", "-3"]), point), Kind::Integer);
+    }
+
     proptest! {
         #[test]
         fn infer_never_panics(values in prop::collection::vec(".{0,20}", 0..10)) {
