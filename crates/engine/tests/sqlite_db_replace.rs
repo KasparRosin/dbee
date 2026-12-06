@@ -726,10 +726,9 @@ fn a_name_the_file_makes_never_drops_an_outside_object() {
 
 /// `PRAGMA user_version` and `application_id` belong to the whole database. A file that makes only
 /// some of the database's tables does not set them: the database's values stay, and the answer
-/// says the file's were not applied. (A file that makes every table applies them, and both
-/// `replaces` and the result say so: not tested here yet.)
+/// says the file's were not applied. A file that makes every table applies them; `replaces` and
+/// the result say so.
 #[test]
-#[ignore = "the replace applies the file's user_version and application_id without a word, whatever the file makes"]
 fn a_file_of_some_tables_keeps_the_database_s_user_version() {
     let sqlite3 = dbee_testkit::require_tool!(dbee_testkit::on_path("sqlite3"), "sqlite3");
     let (mut s, db, _) = with_target(&sqlite3, &format!("{TARGET}PRAGMA application_id = 11;"));
@@ -749,7 +748,19 @@ fn a_file_of_some_tables_keeps_the_database_s_user_version() {
     }
     let done = replace(&mut s, &ours).unwrap_or_else(|e| panic!("{e} [{}] {}", e.code(), e.data()));
     assert_eq!(shell(&sqlite3, &db, "PRAGMA user_version; PRAGMA application_id;"), "3\n11\n", "the table kept is not the file's: {done}");
-    assert!(done["warnings"].to_string().contains("user_version"), "{done}");
+    assert!(done["warnings"].to_string().contains("PRAGMA user_version = 7 was not applied"), "{done}");
+    assert_eq!(done["settings"][0], json!({ "name": "user_version", "was": "3", "file": "7", "applied": false }), "{done}");
+
+    // A file that makes every table of the database sets them, and says so before and after.
+    let only = "CREATE TABLE parent(id INTEGER PRIMARY KEY, name TEXT NOT NULL); CREATE TABLE child(id INTEGER PRIMARY KEY, note TEXT);\
+        PRAGMA user_version = 3;";
+    let (mut s, db, _) = with_target(&sqlite3, only);
+    let said = inspect(&mut s, &ours)["replaces"].clone();
+    assert_eq!(said["settings"][0], json!({ "name": "user_version", "was": "3", "file": "7", "applied": true }), "{said}");
+    let done = replace_confirmed(&mut s, &ours, &said["token"]).unwrap_or_else(|e| panic!("{e} [{}] {}", e.code(), e.data()));
+    assert_eq!(shell(&sqlite3, &db, "PRAGMA user_version"), "7\n", "{done}");
+    assert_eq!(done["settings"][0]["applied"], true, "{done}");
+    assert!(!done["warnings"].to_string().contains("settingDropped"), "{done}");
 }
 
 /// The shell dump of the source with `extra` placed before the first statement that starts
