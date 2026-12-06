@@ -3104,3 +3104,48 @@ fn inspect_names_a_right_the_replace_gives_back_and_a_column_grant() {
         assert_eq!(psql_on(server, &src, public_may), "true", "{}: the replace gives PUBLIC the right back, as said", server.name);
     }
 }
+
+/// Writes `from` → `to` once into the file at `path` and gives the file back its modification
+/// time, so that only its content differs from what was inspected.
+fn swap_in_place(path: &Path, from: &str, to: &str) {
+    let modified = std::fs::metadata(path).unwrap().modified().unwrap();
+    let text = std::fs::read_to_string(path).unwrap();
+    assert!(text.contains(from), "{from:?} in {}", path.display());
+    std::fs::write(path, text.replacen(from, to, 1)).unwrap();
+    std::fs::File::options().write(true).open(path).unwrap().set_modified(modified).unwrap();
+}
+
+/// A file changed on disk after `inspectFile` (the same objects and the same length, other rows,
+/// its modification time given back) is not replaced under the inspection's token: the replace
+/// refuses `changedSinceInspected`, saying the file changed, and changes nothing; a whole dump and
+/// a file of rows alike.
+#[test]
+fn a_file_changed_since_inspected_is_not_replaced_under_its_token() {
+    require_testdb!();
+    for server in [pg14(), pgnew()] {
+        let (mut s, src, _gone) = source_database(server, &WHOLE_SETUP.map(String::from));
+        let path = file(&s, &format!("swapped-{}.sql", server.name));
+        pg_dump_sc(server, &src, &path, &["--clean"]);
+        psql_on(server, &src, "UPDATE sc.p SET name = 'changed'");
+        let said = s.run_blocking("database.inspectFile", json!({ "path": path }), T).unwrap();
+        let token = said["replaces"]["token"].as_str().unwrap_or_else(|| panic!("no token: {said}")).to_owned();
+        swap_in_place(&path, "1\ta\n", "1\tz\n");
+        let before = whole_of(server, &src);
+        let e = import_err(&mut s, json!({ "path": path, "into": "replace", "confirmed": token }));
+        assert_eq!(e.data()["whatToDo"]["code"], "changedSinceInspected", "{}: {e} {}", server.name, e.data());
+        assert!(e.to_string().contains("file changed"), "{}: {e}", server.name);
+        assert_eq!(whole_of(server, &src), before, "{}", server.name);
+
+        let (mut s, src, _gone) = source_database(server, &["CREATE TABLE t (k int)".to_owned(), "INSERT INTO t VALUES (1)".to_owned()]);
+        let path = file(&s, &format!("swapped-rows-{}.sql", server.name));
+        let text = "-- dbee rows export (PostgreSQL)\nINSERT INTO \"t\" (\"k\") VALUES\n  (CAST('2' AS integer));\n-- dbee rows export complete\n";
+        std::fs::write(&path, text).unwrap();
+        let said = s.run_blocking("database.inspectFile", json!({ "path": path, "schema": "public" }), T).unwrap();
+        let token = said["replaces"]["token"].as_str().unwrap_or_else(|| panic!("no token: {said}")).to_owned();
+        swap_in_place(&path, "'2'", "'3'");
+        let e = import_err(&mut s, json!({ "path": path, "into": "replace", "schema": "public", "confirmed": token }));
+        assert_eq!(e.data()["whatToDo"]["code"], "changedSinceInspected", "{}: {e} {}", server.name, e.data());
+        assert!(e.to_string().contains("file changed"), "{}: {e}", server.name);
+        assert_eq!(rows_of(server, &src, "t"), "(1)", "{}", server.name);
+    }
+}

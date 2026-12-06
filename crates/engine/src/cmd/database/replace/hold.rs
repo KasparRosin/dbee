@@ -10,7 +10,7 @@
 use dbee_driver::transfer::Progress;
 use dbee_driver::{Connection, DbError};
 
-use crate::cmd::database::{Dependent, OnTable, REPLACES_LISTED, Replaces};
+use crate::cmd::database::{Dependent, FileStamp, OnTable, REPLACES_LISTED, Replaces};
 use crate::jobs::Stop;
 use crate::transfers::{Failed, cancelled, db_failed};
 
@@ -161,6 +161,44 @@ fn differs(was: &Replaces, now: &Replaces) -> Vec<Dependent> {
     out
 }
 
+/// The file at `path` as it is now: its length, modification time and a hash of its bytes
+/// (FNV-1a, 64 bits, as hex), read in pieces; `None` when it cannot be read.
+pub(in crate::cmd::database) async fn stamp(path: &std::path::Path) -> Option<FileStamp> {
+    let path = path.to_owned();
+    let read = tokio::task::spawn_blocking(move || -> Option<FileStamp> {
+        use std::io::Read;
+        let mut f = std::fs::File::open(&path).ok()?;
+        let modified = f
+            .metadata()
+            .ok()?
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut length: u64 = 0;
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            let n = f.read(&mut buf).ok()?;
+            if n == 0 {
+                break;
+            }
+            for b in buf.get(..n)? {
+                h ^= u64::from(*b);
+                h = h.wrapping_mul(0x0100_0000_01b3);
+            }
+            length = length.saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
+        }
+        Some(FileStamp { length, modified, hash: format!("{h:016x}") })
+    });
+    read.await.ok().flatten()
+}
+
+/// `r` with the stamp of the file at `path` ([`stamp`]).
+pub(in crate::cmd::database) async fn stamped(r: Replaces, path: &std::path::Path) -> Replaces {
+    Replaces { file: stamp(path).await, ..r }
+}
+
 /// Refuses unless `now` (what the replace reads in its transaction, `None` when it could not be
 /// read) gives the token the user confirmed; the refusal names what differs when dbee still has
 /// the inspection that gave the token.
@@ -169,10 +207,16 @@ pub(super) fn confirm(token: &str, now: Option<Replaces>) -> Result<(), Failed> 
     if now.as_ref().is_some_and(|n| n.token == token) {
         return Ok(());
     }
-    let objects = match (kept(token), &now) {
-        (Some(was), Some(now)) => differs(&was, now),
+    let was = kept(token);
+    let objects = match (&was, &now) {
+        (Some(was), Some(now)) => differs(was, now),
         _ => Vec::new(),
     };
-    let why = "The database changed since the file was inspected, so the replace would not do what was confirmed: inspect the file again and confirm what it shows".to_owned();
+    let why = if matches!((&was, &now), (Some(was), Some(now)) if was.file != now.file) {
+        "The file changed on disk since it was inspected, so the replace would not run what was confirmed: inspect the file again and confirm what it shows"
+    } else {
+        "The database changed since the file was inspected, so the replace would not do what was confirmed: inspect the file again and confirm what it shows"
+    };
+    let why = why.to_owned();
     Err(super::refused(objects, "changedSinceInspected", why))
 }

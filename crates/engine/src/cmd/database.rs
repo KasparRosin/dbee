@@ -512,9 +512,25 @@ pub struct Replaces {
     /// partitions); `objects` is then what they bring, and nothing else of the archive is touched.
     #[serde(skip_serializing_if = "Option::is_none", serialize_with = "table_items")]
     pub picked: Option<Vec<TableRef>>,
+    /// The file as inspected (its length, modification time and a hash of its bytes), so that
+    /// the token covers what the file says as well as what the database has.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file: Option<FileStamp>,
     /// A hash of everything above: `database.import`'s `confirmed`, so that the import refuses
-    /// when the database no longer gives the same.
+    /// when the database or the file no longer gives the same.
     pub token: String,
+}
+
+/// A file as `inspectFile` read it, in [`Replaces`]: a replace confirmed with its token
+/// refuses when the file is not the same.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileStamp {
+    pub length: u64,
+    /// Milliseconds since 1970; `None` when the system does not say.
+    pub modified: Option<u64>,
+    /// FNV-1a, 64 bits, of the file's bytes, as hex.
+    pub hash: String,
 }
 
 /// An object a whole replace makes again without its owner or grants, or with a right the

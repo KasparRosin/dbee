@@ -50,7 +50,7 @@ use crate::{ConnectionId, EngineError, Json, Outcome, Session, Which};
 mod hold;
 pub(super) mod whole;
 
-pub(super) use hold::{keep, sealed};
+pub(super) use hold::{keep, sealed, stamped};
 
 /// What the command decided, for the job.
 pub(super) struct Replace {
@@ -271,7 +271,10 @@ async fn locked(
     hold::take(conn, &steps, stop, progress).await?;
     let p = plan_rows(conn, schema, named).await?;
     if let Some(token) = &plan.confirmed {
-        let now = super::inspect::replaces(conn, &plan.path, compressed, Some(schema.to_owned())).await;
+        let now = match super::inspect::replaces(conn, &plan.path, compressed, Some(schema.to_owned())).await {
+            Some(r) => Some(hold::stamped(r, &plan.path).await),
+            None => None,
+        };
         hold::confirm(token, now)?;
     }
     Ok(p)

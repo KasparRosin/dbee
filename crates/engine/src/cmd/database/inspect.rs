@@ -276,8 +276,12 @@ async fn finish(
         (Some(conn), _) if whole_into_postgres => whole_replaces(conn.as_ref(), path, read.compressed).await,
         (Some(conn), Some(found)) if archive_into_postgres => archive_replaces(conn.as_ref(), path, &found, &run_base, picked).await,
         _ => None,
-    }
-    .map(super::replace::sealed);
+    };
+    // The token covers the file as read now: a replace confirmed with it reads the file again.
+    let replaces = match replaces {
+        Some(r) => Some(super::replace::sealed(super::replace::stamped(r, path).await)),
+        None => None,
+    };
     if let Some(r) = &replaces {
         super::replace::keep(r);
     }

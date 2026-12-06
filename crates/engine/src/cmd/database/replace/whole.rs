@@ -278,7 +278,10 @@ async fn locked(
     super::hold::take(conn, &steps, stop, progress).await?;
     no_outside_dependents(conn, made).await?;
     if let Some(token) = &plan.confirmed {
-        let now = crate::cmd::database::inspect::whole_replaces_of(conn, file).await.map(|r| crate::cmd::database::inspect::with_picked(r, picked));
+        let now = match crate::cmd::database::inspect::whole_replaces_of(conn, file).await {
+            Some(r) => Some(super::hold::stamped(crate::cmd::database::inspect::with_picked(r, picked), &plan.path).await),
+            None => None,
+        };
         super::hold::confirm(token, now)?;
     }
     Ok((existing(conn, made).await?, inherited(conn, made).await?))
