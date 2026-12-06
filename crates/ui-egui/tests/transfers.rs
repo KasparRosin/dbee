@@ -1992,7 +1992,13 @@ fn a_new_postgres_database_offers_open() {
     import_dialog(&mut ui, "shop.dump");
     ui.click("dialog-into-new");
     ui.frame();
+    // Each step says when it is the one that did not happen: INTO chosen, IMPORT on, the click
+    // started the import.
+    assert_eq!(ui.value("dialog-into"), json!("new"), "NEW DATABASE chosen");
+    ui.until("IMPORT on", |ui| enabled(ui, "dialog-ok"));
     ui.click("dialog-ok");
+    ui.frame();
+    assert!(dialog(&mut ui).is_null(), "IMPORT started it");
     ui.until("the notice", |ui| ui.tag("notice").is_some());
     assert_eq!(ui.value("notice"), json!("Imported into the new database dbee_2026_12_01."));
     assert_eq!(ui.value("notice-action"), json!("Open"), "OPEN switches the connection to it");
