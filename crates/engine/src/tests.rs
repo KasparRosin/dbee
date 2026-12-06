@@ -985,11 +985,10 @@ fn m4_commands_answer_comes_later() {
     s.state.active = Some(query);
     // `table.export`, `schema.exportTables`, `query.export` (`crates/engine/tests/export.rs`,
     // `query_export.rs`), `table.import` and `schema.importNewTable` (`import.rs`), `database.findTools`
-    // and `database.setTool` (`cmd::database`'s tests) and `database.inspectFile`
-    // (`crates/engine/tests/database_import.rs`) run.
+    // and `database.setTool` (`cmd::database`'s tests), `database.inspectFile` and
+    // `database.import` on PostgreSQL (`crates/engine/tests/database_import.rs`) run.
     let runs = [
         ("import.preview", json!({ "tab": import.0, "path": "/tmp/in.csv", "encoding": "windows-1257", "rows": 100 })),
-        ("database.import", json!({ "path": "/tmp/shop.dump", "into": "replace" })),
         ("database.undoInterrupted", json!({ "journal": "1" })),
     ];
     for (id, params) in runs {
@@ -1440,6 +1439,7 @@ fn database_error_data_shapes() {
         tool: None,
         older_target: Some(versions),
         suggested_name: Some("shop_2026_12_04".into()),
+        replaces: None,
     };
     assert_eq!(
         serde_json::to_value(&facts).unwrap(),
@@ -1920,21 +1920,27 @@ fn one_confirmation_covers_every_loss() {
     assert!(matches!(s.execute("connection.close", params), Ok(Outcome::Started(_))), "accepted, not asked again");
 }
 
-/// While a connection is being opened (an OPEN of another database replaces its connection once
-/// that is open), no transfer can start: the OPEN stops only the transfers it was told about.
+/// While another database is being opened in place of a connection, no transfer of that
+/// connection can start: the OPEN stops only the transfers it was told about. Opening a new
+/// connection, or replacing another one, leaves its transfers free to start.
 #[test]
-fn no_transfer_starts_while_an_open_is_in_flight() {
+fn no_transfer_starts_on_a_connection_being_replaced() {
     let mut s = m4_session(false);
     let id = s.state.connections[0].id;
-    let before = crate::transfers::side::SideConnect::of(&s, id).err();
-    assert_ne!(before.as_ref().map(EngineError::code), Some("busy"), "{before:?}");
+    let other = crate::ConnectionId(id.0 + 100);
+    // A side connection of the stand-in session may fail for other reasons; only `busy` counts.
+    let busy = |s: &Session| crate::transfers::side::SideConnect::of(s, id).err().is_some_and(|e| e.code() == "busy");
+    assert!(!busy(&s));
     let job = s.spawn_attempt(crate::cmd::connection::OPEN, |stop| async move {
         stop.stopped().await;
         let apply: crate::Apply = Box::new(|_: &mut Session| Ok(crate::cmd::ignored()));
         apply
     });
-    let e = crate::transfers::side::SideConnect::of(&s, id).err();
-    assert_eq!(e.as_ref().map(EngineError::code), Some("busy"), "{e:?}");
+    assert!(!busy(&s), "an open of a new connection");
+    s.state.reopening = Some((job, other));
+    assert!(!busy(&s), "another connection being replaced");
+    s.state.reopening = Some((job, id));
+    assert!(busy(&s), "this connection being replaced");
     let _ = s.jobs.stop(job);
 }
 
@@ -2046,4 +2052,33 @@ fn a_transfer_whose_job_panics_is_no_longer_listed() {
     assert_eq!(r.as_ref().map_err(EngineError::code).err(), Some("internal"), "{r:?}");
     assert!(s.state.transfers.is_empty(), "no longer listed");
     assert_eq!(s.state.last_transfer.as_ref().map(|l| (l["job"].clone(), l["code"].clone())), Some((json!(job), json!("internal"))));
+}
+
+/// A replace's marker on its connection ends with its job, also when the job panics and its
+/// result is never applied: the connection's tables are not left waiting for a replace that ended.
+#[test]
+fn a_replace_whose_job_panics_leaves_no_marker() {
+    let mut s = m4_session(false);
+    let connection = s.state.connections[0].id;
+    let started = crate::transfers::Started {
+        kind: crate::transfers::TransferKind::DatabaseImport,
+        connection,
+        from: crate::transfers::TransferFrom::Database(Some("shop".into())),
+        file: Some("/tmp/rows.sql".into()),
+        stop: Arc::default(),
+        progress: Arc::default(),
+    };
+    let marked = s.jobs.next_id();
+    s.state.connections[0].replacing = Some((marked, "shop".into()));
+    let work = move |_| async move {
+        if connection.0 < u64::MAX {
+            panic!("the replace panics on purpose");
+        }
+        Ok::<Json, EngineError>(json!({}))
+    };
+    let job = crate::transfers::start(&mut s, "database.import", started, work, |_| {});
+    assert_eq!(job, marked);
+    let r = s.wait(job, Duration::from_secs(30));
+    assert_eq!(r.as_ref().map_err(EngineError::code).err(), Some("internal"), "{r:?}");
+    assert_eq!(s.state.connections[0].replacing, None);
 }

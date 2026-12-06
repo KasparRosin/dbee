@@ -757,6 +757,9 @@ impl Session {
     /// are not known.
     fn job_ended(&mut self, job: JobId) {
         for c in &mut self.state.connections {
+            if c.replacing.as_ref().is_some_and(|(replace, _)| *replace == job) {
+                c.replacing = None;
+            }
             if c.query_run.as_ref().is_some_and(|run| run.job == job) {
                 c.query_run = None;
                 c.query_database.known = false;

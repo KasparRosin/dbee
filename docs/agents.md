@@ -21,6 +21,17 @@ The control channel (§2) and the isolated runs for checking UI work (§4) exist
 
 Replies look like `{"id":2,"ok":true,"result":{…}}` or `{"id":2,"ok":false,"error":"…","code":"…","data":{…}}`. A command that starts a job is answered when the job ends. Method table: [`control-protocol.md`](control-protocol.md).
 
+Exporting and importing are commands too ([`control-protocol.md`](control-protocol.md#import-and-export); the user's view is [`import-export.md`](import-export.md)). Paths are absolute, and in an isolated run inside the run's folders. A transfer answers when it ends, so give a long one `timeoutMs`, or send `wait: false` and read `document.inspect`'s `transfers` and `lastTransfer`:
+
+```jsonc
+{"id":4,"method":"engine.execute","params":{"command":"table.export","params":{"schema":"shop","table":"customers","format":"csv","path":"/home/me/customers.csv"}}}
+{"id":4,"ok":true,"result":{"path":"/home/me/customers.csv","rows":500,"bytes":41230,"scope":"all","warnings":[],"job":7,"ms":120}}
+{"id":5,"method":"engine.execute","params":{"command":"table.import","params":{"schema":"shop","table":"products","path":"/home/me/products.csv","sameKey":"update"}}}
+{"id":5,"ok":true,"result":{"inserted":1,"updated":1,"skipped":0,"rows":2,"warnings":[],"job":8,"ms":90}}
+```
+
+A file already there is a `needsConfirm` (`overwriteFile`); run again with `force: true`. To see what an import will store first, open its page with `table.import {schema, table, dialog: true}` (it answers `{tab}`) and send `import.preview {tab, path}`. Stop a transfer with `export.cancel` or `import.cancel`.
+
 ## 3. Command line (planned)
 
 Every command is one shell call away: `dbee-cli exec <id> k=v…`, `run <script.jsonl>`, `query --connection <name> <sql>`. Output is JSON; exit status is 0 on success, 1 when a command fails and 2 on a usage error. Reference: [`cli.md`](cli.md).

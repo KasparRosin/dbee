@@ -91,6 +91,7 @@ impl Inspected {
             Kind::MysqlSql | Kind::MariadbSql => Some(Maker::MysqlDump),
             Kind::SqliteSql if self.tool.as_ref().is_some_and(|(t, _)| t == "dbee") => Some(Maker::DbeeSqlite),
             Kind::SqliteSql => Some(Maker::Sqlite3Shell),
+            Kind::Sql if self.tool.as_ref().is_some_and(|(t, _)| t == "dbee") => Some(Maker::DbeeRows),
             Kind::PgArchive | Kind::Sql => None,
         }
     }
@@ -662,7 +663,9 @@ mod tests {
         let pg = "INSERT INTO \"orders\" (\"id\", \"note\") VALUES\n  (CAST('1' AS integer), CAST('a' AS text));\n";
         let f = rows("-- dbee rows export (PostgreSQL)\n", pg);
         assert_eq!((f.kind, f.engine, f.tool.clone()), (Kind::Sql, Some("PostgreSQL"), Some(("dbee".into(), None))), "{f:?}");
-        assert!(f.data_only && f.complete.is_none() && !f.has_drops, "{f:?}");
+        assert!(f.data_only && f.complete == Some(false) && !f.has_drops, "without its last line it is not complete: {f:?}");
+        let f = rows("-- dbee rows export (PostgreSQL)\n", &format!("{pg}-- dbee rows export complete\n"));
+        assert_eq!((f.complete, f.maker()), (Some(true), Some(Maker::DbeeRows)), "{f:?}");
         let my = "SET time_zone = '+00:00';\nINSERT INTO `my``t` (`id`, `n`) VALUES\n  (1, 'it''s \\\\ x');\n";
         let f = rows("-- dbee rows export (MySQL)\n", my);
         assert_eq!((f.kind, f.engine, f.tool.clone()), (Kind::Sql, Some("MySQL"), Some(("dbee".into(), None))), "{f:?}");

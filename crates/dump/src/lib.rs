@@ -14,6 +14,7 @@ pub mod exec;
 pub mod exec_mysql;
 pub mod export;
 pub mod inspect;
+pub mod plan;
 pub mod run;
 pub mod secrets;
 pub mod tls;
