@@ -449,6 +449,9 @@ fn a_refused_read_of_another_file_says_why_under_file() {
     assert!(said.as_ref().and_then(Json::as_str).is_some_and(|s| !s.is_empty()), "the reason under FILE: {said:?}");
     assert!(ui.tag("notice").is_none(), "not a notice: {:?}", ui.tag("notice"));
     assert!(!enabled(&mut ui, "import-run"));
+    // The rows and facts still shown are the first file's: dimmed, and no facts beside FILE.
+    assert_eq!(ui.value("import-grid")["dimmed"], json!(true), "the old rows dimmed");
+    assert!(ui.tag("import-facts").is_none(), "no facts of another file beside FILE: {:?}", ui.tag("import-facts"));
     let run = ui.drawn("import-run").center();
     ui.rest(run);
     let said = said.and_then(|s| s.as_str().map(str::to_owned)).unwrap_or_default();

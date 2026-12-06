@@ -391,6 +391,9 @@ pub(crate) fn show(app: &mut DbeeApp, ui: &mut egui::Ui, id: TabId) -> bool {
             }
         }
         let busy = tab.previewing.is_some();
+        // FILE's file could not be read: what the page still shows is another file's, so its
+        // rows are dimmed and its facts are not said beside FILE.
+        let stale = page.file_error.is_some() && tab.draft.as_ref().is_some_and(|d| crate::export_dialog::untilde(page.file.trim()) != d.path);
         // The page's import: the transfer started from this tab.
         let transfer = session.state().transfers.iter().find(|t| !t.kind.is_export() && matches!(t.from, TransferFrom::Tab(f) if f == id));
         let running = tab.running.is_some() || transfer.is_some();
@@ -446,7 +449,7 @@ pub(crate) fn show(app: &mut DbeeApp, ui: &mut egui::Ui, id: TabId) -> bool {
                 ui.label(Text::Label.rich("File").color(t.text_muted));
                 ui.add_space(LABEL_GAP);
                 // While the preview is read again the fact says so; the draft's facts come back with it.
-                let facts = said.as_ref().map(|s| if busy { "Reading…" } else { s.facts.as_str() });
+                let facts = said.as_ref().filter(|_| !stale).map(|s| if busy { "Reading…" } else { s.facts.as_str() });
                 let facts_w = facts.map_or(0.0, |f| ui.painter().layout_job(Text::Label.job(f, t.text_muted)).size().x);
                 let choose_w = BoxButton::outline("Choose").width(ui);
                 let w = (ui.available_width() - choose_w - BUTTON_GAP - facts_w - PAIR_GAP).max(120.0);
@@ -590,7 +593,7 @@ pub(crate) fn show(app: &mut DbeeApp, ui: &mut egui::Ui, id: TabId) -> bool {
             // ---- the grid with its FROM row
             let mut grid =
                 ui.new_child(UiBuilder::new().max_rect(Rect::from_min_max(rest.min, pos2(rest.right(), split))).layout(Layout::top_down(Align::Min)));
-            grid_part(&mut grid, id, draft, said, busy || running, tags, &mut asked);
+            grid_part(&mut grid, id, draft, said, busy || running || stale, tags, &mut asked);
         });
     }
     for a in asked {
@@ -1210,16 +1213,7 @@ fn grid_part(ui: &mut egui::Ui, id: TabId, draft: &ImportDraft, said: &Said, bus
 }
 
 #[allow(clippy::too_many_arguments)]
-fn from_dropdown(
-    ui: &mut egui::Ui,
-    id: TabId,
-    f: &From,
-    draft: &ImportDraft,
-    said: &Said,
-    busy: bool,
-    tags: &mut Tags,
-    asked: &mut Vec<Asked>,
-) {
+fn from_dropdown(ui: &mut egui::Ui, id: TabId, f: &From, draft: &ImportDraft, said: &Said, busy: bool, tags: &mut Tags, asked: &mut Vec<Asked>) {
     let tag = format!("import-from-{}", f.table);
     let value = json!({ "from": if f.generated || f.index.is_none() { Json::Null } else { json!(f.words) }, "index": f.index, "generated": f.generated, "needsValue": f.needs_value });
     if f.generated {
