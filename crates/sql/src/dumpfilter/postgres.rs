@@ -334,14 +334,25 @@ fn routine_args(s: &Toks<'_>, kind: usize, name: usize) -> Option<String> {
         if toks.is_empty() || (out && !procedure) {
             continue;
         }
-        let words: Vec<String> = toks
-            .iter()
-            .map(|&j| match s.kind(j) {
-                Some(TokenKind::QuotedIdent) => s.text(j).unwrap_or("").to_owned(),
-                _ => s.text(j).unwrap_or("").to_ascii_lowercase(),
-            })
-            .collect();
-        args.push(words.join(" ").replace(" . ", ".").replace(" ( ", "(").replace(" )", ")").replace(" [", "["));
+        // Written as the catalog writes a type: words apart, `.`, `(`, `)`, `[` and `]` against
+        // what is next to them (`integer[]`, `sc.ty`, `numeric(10, 2)`).
+        let mut arg = String::new();
+        let mut open_before = true;
+        for &j in &toks {
+            let text = s.text(j).unwrap_or("");
+            if !open_before && !matches!(text, "." | "(" | ")" | "[" | "]" | ",") {
+                arg.push(' ');
+            }
+            match s.kind(j) {
+                Some(TokenKind::QuotedIdent) => arg.push_str(text),
+                _ => arg.push_str(&text.to_ascii_lowercase()),
+            }
+            if text == "," {
+                arg.push(' ');
+            }
+            open_before = matches!(text, "." | "(" | "[" | ",");
+        }
+        args.push(arg);
     }
     Some(args.join(", "))
 }
