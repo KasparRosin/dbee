@@ -150,7 +150,6 @@ fn derived(d: Dialect, names: &[String], tuples: &[Vec<String>]) -> String {
     }
 }
 
-
 /// The most digits a key's exact number is written with: MySQL reads a longer number literal as
 /// a double, and no integer or DECIMAL column holds more.
 const KEY_DIGITS: usize = 65;

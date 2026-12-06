@@ -251,9 +251,11 @@ impl<R: Read> CsvReader<R> {
                     None => {
                         // Cut when the quote opened on the file's last line: nothing but line
                         // breaks after the value's first one.
-                        let last_line = text.bytes.iter().position(|b| matches!(b, b'\n' | b'\r')).is_none_or(|at| {
-                            text.bytes.get(at..).unwrap_or_default().iter().all(|b| matches!(b, b'\n' | b'\r'))
-                        });
+                        let last_line = text
+                            .bytes
+                            .iter()
+                            .position(|b| matches!(b, b'\n' | b'\r'))
+                            .is_none_or(|at| text.bytes.get(at..).unwrap_or_default().iter().all(|b| matches!(b, b'\n' | b'\r')));
                         let kind = if last_line { ReadErrorKind::OpenQuote } else { ReadErrorKind::UnclosedQuote };
                         return Err(ReadError { row, line, byte, kind });
                     }

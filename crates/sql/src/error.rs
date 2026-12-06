@@ -42,7 +42,9 @@ impl fmt::Display for SqlError {
             SqlError::BadBinary => f.write_str("the binary value is not valid hex"),
             SqlError::NoComparison { type_name, op } => write!(f, "{type_name} values can't be compared with {op}; choose another comparison"),
             SqlError::UnsafeName(name) => write!(f, "the server named a type or operator {name:?}, which dbee does not write into a statement"),
-            SqlError::InexactKey => f.write_str("the key value is not a number written in digits, so it cannot be compared with the table's keys exactly"),
+            SqlError::InexactKey => {
+                f.write_str("the key value is not a number written in digits, so it cannot be compared with the table's keys exactly")
+            }
         }
     }
 }
