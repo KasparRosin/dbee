@@ -17,6 +17,8 @@ pub enum Kind {
     Date,
     /// Dates, some with a time.
     Timestamp,
+    /// Dates with a time, some with a zone (`Z` or an offset after the time).
+    TimestampZone,
     /// JSON objects and arrays.
     Json,
     /// Anything else, and a column with no value but NULL.
@@ -163,6 +165,11 @@ mod tests {
         assert_eq!(guess(&[RawValue::Bool(true), RawValue::Null], point), Kind::Bool);
         assert_eq!(guess(&texts(&["01.03.2026", "28.02.2026"]), comma), Kind::Date);
         assert_eq!(guess(&texts(&["01.03.2026", "28.02.2026 13:45"]), comma), Kind::Timestamp);
+        // A time with `Z` or an offset after it: the instant is kept only with its zone.
+        let iso = ReadAs { decimal: Decimal::Point, dates: DateOrder::Ymd };
+        assert_eq!(guess(&texts(&["2026-03-01T10:00:00Z", "2026-03-01T10:00:00-05:00"]), iso), Kind::TimestampZone);
+        assert_eq!(guess(&texts(&["2026-03-01 10:00:00", "2026-03-01T10:00:00+0530"]), iso), Kind::TimestampZone);
+        assert_eq!(guess(&texts(&["2026-03-01 10:00:00", "2026-03-02"]), iso), Kind::Timestamp);
         assert_eq!(guess(&texts(&["31.02.2026"]), comma), Kind::Text, "no such day");
         assert_eq!(guess(&texts(&["2026-03-01"]), point), Kind::Date);
         assert_eq!(guess(&[RawValue::Json("{\"a\": 1}".into()), RawValue::Json("[]".into())], point), Kind::Json);

@@ -1546,6 +1546,25 @@ fn a_late_value_the_suggested_type_does_not_take_names_the_column() {
     }
 }
 
+/// A new PostgreSQL table from a file of times with `Z` and with an offset keeps each instant:
+/// two times five hours apart stay five hours apart.
+#[test]
+fn a_new_postgres_tables_times_with_a_zone_keep_their_instant() {
+    let _db = dbee_testkit::require_testdb!();
+    let (_dir, path) = file("zoned.jsonl", b"{\"n\":1,\"at\":\"2026-03-01T10:00:00Z\"}\n{\"n\":2,\"at\":\"2026-03-01T10:00:00-05:00\"}\n");
+    for t in common::engine_targets().into_iter().filter(|t| kind_of(t) == DbKind::Postgres) {
+        let schema = t.schema("scratch").to_owned();
+        let new = dbee_testkit::unique("zoned");
+        let _guard = dropped_at_end(&t, &schema, &new);
+        let mut s = connected_to(&t);
+        s.run_blocking("schema.importNewTable", json!({ "schema": schema, "path": path, "table": new }), common::T)
+            .unwrap_or_else(|e| panic!("{}: {e}", t.name()));
+        let epoch = |n: u32| format!("(SELECT extract(epoch FROM at) FROM {schema}.{new} WHERE n = {n})");
+        let gap = q(&t, &format!("SELECT ({} - {})::bigint", epoch(2), epoch(1)));
+        assert_eq!(gap, "18000", "{}", t.name());
+    }
+}
+
 /// A JSON column fed from a JSON Lines file, as dbee's own export writes one: a JSON string is
 /// stored as that string (`"123"` stays a string, a string that spells an object stays a
 /// string), an object and a number as themselves, and JSON `null` as SQL NULL; a CSV file's text

@@ -250,6 +250,16 @@ fn guess(kind: Kind, max_chars: usize) -> ColumnGuess {
     ColumnGuess { kind, max_chars, values: 1, nulls: 0 }
 }
 
+/// Times with a zone: PostgreSQL keeps the instant in `timestamptz` (`timestamp` drops the zone);
+/// MySQL's DATETIME and SQLite's DATETIME take them as before.
+#[test]
+fn times_with_a_zone_are_suggested_a_type_that_keeps_it() {
+    let cols = [(guess(Kind::TimestampZone, 25), false)];
+    assert_eq!(suggest(Dialect::Postgres, &cols, true), ["timestamptz"]);
+    assert_eq!(suggest(Dialect::MySql, &cols, true), ["DATETIME(6)"]);
+    assert_eq!(suggest(Dialect::Sqlite, &cols, true), ["DATETIME"]);
+}
+
 #[test]
 fn suggested_types_per_engine() {
     let cols = [

@@ -79,14 +79,14 @@ fn suggest_one(d: Dialect, guess: &ColumnGuess, key: bool, whole: bool) -> Strin
         (Dialect::Postgres, Kind::Decimal) => "numeric",
         (Dialect::Postgres, Kind::Bool) => "boolean",
         (Dialect::Postgres, Kind::Date) => "date",
-        (Dialect::Postgres, Kind::Timestamp) => "timestamp",
+        (Dialect::Postgres, Kind::Timestamp | Kind::TimestampZone) => "timestamp",
         (Dialect::Postgres, Kind::Json) => "jsonb",
         (Dialect::Postgres, Kind::Text) => "text",
         (Dialect::MySql, Kind::Integer) => "BIGINT",
         (Dialect::MySql, Kind::Decimal) => "DECIMAL(65,30)",
         (Dialect::MySql, Kind::Bool) => "TINYINT(1)",
         (Dialect::MySql, Kind::Date) => "DATE",
-        (Dialect::MySql, Kind::Timestamp) => "DATETIME(6)",
+        (Dialect::MySql, Kind::Timestamp | Kind::TimestampZone) => "DATETIME(6)",
         (Dialect::MySql, Kind::Json) => "JSON",
         // Sized from the values only when they are all of the file's: past the part a scan read a
         // value may be longer. Then the widest a key can be, and TEXT for every other column.
@@ -99,7 +99,7 @@ fn suggest_one(d: Dialect, guess: &ColumnGuess, key: bool, whole: bool) -> Strin
         (Dialect::Sqlite, Kind::Decimal) => "NUMERIC",
         (Dialect::Sqlite, Kind::Bool) => "BOOLEAN",
         (Dialect::Sqlite, Kind::Date) => "DATE",
-        (Dialect::Sqlite, Kind::Timestamp) => "DATETIME",
+        (Dialect::Sqlite, Kind::Timestamp | Kind::TimestampZone) => "DATETIME",
         (Dialect::Sqlite, Kind::Json | Kind::Text) => "TEXT",
     };
     t.to_string()
