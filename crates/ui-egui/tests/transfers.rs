@@ -3097,6 +3097,39 @@ fn a_replace_of_a_database_changed_since_its_list_was_seen_comes_back_to_the_dia
     assert_eq!(ui.value("notice"), json!("Replaced the rows of 43 tables in public from rows.sql: 3 rows."));
 }
 
+/// Unarmed on pg14: a whole dump made with `--clean` replacing the open database of the test's
+/// own. REPLACE shows the whole replace's confirmation (no ROWS DELETED list, no SCHEMA): the
+/// sentence and what is dropped and made again, from the engine's answer; pressed, the
+/// replace runs and the table holds the file's rows.
+#[test]
+fn a_whole_clean_dump_replaces_the_open_database_through_its_own_confirmation() {
+    let db = dbee_testkit::require_testdb!();
+    let server = pg14_server(db);
+    let name = dbee_testkit::unique("m4_whole");
+    let _drop = dbee_testkit::DropAtEnd::new(server, [format!("DATABASE IF EXISTS \"{name}\" WITH (FORCE)")]);
+    dbee_testkit::psql(server, &format!("CREATE DATABASE \"{name}\"")).unwrap();
+    sql_on(db, server, &name, "CREATE TABLE public.parts (id integer, label text)");
+    sql_on(db, server, &name, "INSERT INTO public.parts VALUES (9, 'old')");
+    let size = egui::vec2(1400.0, 900.0);
+    let mut ui = connected_to_target(db, &dbee_testkit::target(server), Some(&name), size);
+    let path = ui.home.home.join("whole.sql");
+    let body = "DROP TABLE public.parts;\nCREATE TABLE public.parts (id integer, label text);\nCOPY public.parts (id, label) FROM stdin;\n1\tbolt\n2\tnut\n\\.\n";
+    std::fs::write(&path, format!("{PG_HEAD}{body}{PG_END}")).unwrap();
+    import_file(&mut ui, &path);
+    ui.click("dialog-into-replace");
+    ui.until("the engine's answer", |ui| ui.tag("dialog-replace-again").is_some() || ui.tag("dialog-rows-of").is_some());
+    assert!(ui.tag("dialog-rows-of").is_none() && ui.tag("dialog-schema").is_none(), "not a replace of rows");
+    assert_eq!(ui.value("dialog-replace-again"), json!("Dropped and made again from the file, with their rows: public.parts."));
+    ui.until("REPLACE on", |ui| enabled(ui, "dialog-ok"));
+    ui.click("dialog-ok");
+    let ended = |ui: &mut Ui| ui.tag("notice").is_some_and(|n| n["value"].as_str().is_some_and(|s| !s.starts_with("Importing")));
+    ui.until("the replace's notice", ended);
+    let said = ui.value("notice");
+    assert!(said.as_str().is_some_and(|s| s.starts_with("Imported whole.sql into")), "{said}");
+    drop(ui);
+    assert_eq!(sql_on(db, server, &name, "SELECT string_agg(id || ' ' || label, ',' ORDER BY id) FROM public.parts").trim(), "1 bolt,2 nut");
+}
+
 /// Unarmed, at 640 × 420: once the engine has answered for the schema picked, the sentence and
 /// the list of what goes come into view, so REPLACE turns on without a scroll by hand; the box
 /// for owners, which a replace of rows does not use, is not drawn.
