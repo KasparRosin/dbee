@@ -93,25 +93,34 @@ pub(super) fn start(s: &mut Session, plan: Replace) -> Result<Outcome, EngineErr
     }
     let connection = plan.connection;
     let work = move |_: crate::JobId| async move { run(plan, side, &stop, &progress).await };
-    // Once the replace has committed, the open table tabs of the connection show the rows it
-    // has now (a tab with staged edits keeps them and its rows).
+    // Once the replace has committed, the catalog is read again (a whole replace may change a
+    // table's columns); then the open table tabs of the connection show the rows it has now (a
+    // tab with staged edits keeps them and its rows).
     let then = move |s: &mut Session| {
-        let tabs: Vec<crate::TabId> = s
-            .state
-            .tabs
-            .iter()
-            .filter_map(|t| match t {
-                crate::Tab::Table(t) if t.connection == connection => Some(t.id),
-                _ => None,
-            })
-            .collect();
-        for tab in tabs {
-            if let Err(e) = crate::cmd::table::reload_tab(s, tab) {
-                log::info!("a table tab was not reloaded after a replace: {}", e.code());
-            }
+        if let Err(e) = crate::cmd::connection::refresh_then(s, connection, move |s| reload_tabs(s, connection)) {
+            log::info!("the catalog was not read again after a replace: {}", e.code());
+            reload_tabs(s, connection);
         }
     };
     Ok(Outcome::Started(crate::transfers::start(s, "database.import", t, work, then)))
+}
+
+/// Loads again the open table tabs of `connection` (a tab with staged edits keeps them).
+fn reload_tabs(s: &mut Session, connection: crate::ConnectionId) {
+    let tabs: Vec<crate::TabId> = s
+        .state
+        .tabs
+        .iter()
+        .filter_map(|t| match t {
+            crate::Tab::Table(t) if t.connection == connection => Some(t.id),
+            _ => None,
+        })
+        .collect();
+    for tab in tabs {
+        if let Err(e) = crate::cmd::table::reload_tab(s, tab) {
+            log::info!("a table tab was not reloaded after a replace: {}", e.code());
+        }
+    }
 }
 
 async fn run(plan: Replace, side: SideConnect, stop: &Stop, progress: &Progress) -> Result<Json, Failed> {
