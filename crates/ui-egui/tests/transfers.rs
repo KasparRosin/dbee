@@ -3272,10 +3272,14 @@ fn wide_rows_of() -> Json {
     json!(all)
 }
 
-/// Frames until REPLACE is on; in every frame it is on, ROWS DELETED lists exactly `want` and
-/// lies whole inside the window.
+/// Frames until REPLACE is on, paging down while the line under the buttons says to; in every
+/// frame it is on, ROWS DELETED lists exactly `want` and lies whole inside the window.
 fn replace_on_only_for(ui: &mut Ui, size: egui::Vec2, want: &Json, at: &str) {
-    ui.until("REPLACE on", |ui| {
+    // Pages down to the body's end, then up, as a user who reads the line does: a refusal that
+    // came back with the dialog may have left the sentence above the view.
+    let mut key = "PageDown";
+    let mut was: Option<Json> = None;
+    ui.until(&format!("REPLACE on ({at})"), |ui| {
         let on = enabled(ui, "dialog-ok");
         if on {
             let list = ui.tag("dialog-rows-of").unwrap_or_else(|| panic!("{at}: REPLACE on without ROWS DELETED"));
@@ -3284,9 +3288,14 @@ fn replace_on_only_for(ui: &mut Ui, size: egui::Vec2, want: &Json, at: &str) {
                 let r = rect(ui, "dialog-rows-of");
                 assert!(r.top() >= 0.0 && r.bottom() <= size.y, "{at}: REPLACE on with the list out of view: {r:?}");
             }
-        } else if size.y <= 500.0 {
-            // In the small window the lines under the list count too: page down to them.
-            ui.key("PageDown");
+        } else if ui.tag("dialog-note").is_some() {
+            // The line under the buttons says to scroll through what is replaced.
+            let now = ui.tag("dialog-replace-sentence").map(|t| t["rect"].clone());
+            if was.is_some() && now == was {
+                key = if key == "PageDown" { "PageUp" } else { "PageDown" };
+            }
+            was = now;
+            ui.key(key);
         }
         on
     });
@@ -3310,9 +3319,277 @@ fn a_long_rows_replace_list_shows_that_it_goes_on() {
         import_file(&mut ui, &path);
         ui.click("dialog-into-replace");
         ui.until("the relations of public", |ui| ui.tag("dialog-rows-of").is_some_and(|t| t["value"] == wide_rows_of()));
-        let list = rect(&mut ui, "dialog-rows-of");
+        // Measured once the list's frame is whole in the body's view: a list cut by the view's
+        // edge would measure short.
+        let list = whole_in_view(&mut ui, "dialog-rows-of");
         assert_eq!(list.height(), rows * row + 2.0, "{size:?}: {rows} rows show: {list:?}");
         replace_on_only_for(&mut ui, size, &wide_rows_of(), &format!("{size:?}"));
+    }
+}
+
+/// The view of the dialog's body: its scrolling rect when it scrolls, else the window.
+fn body_view(ui: &mut Ui) -> egui::Rect {
+    let n = |r: &Json, i: usize| r[i].as_f64().unwrap_or_default() as f32;
+    match ui.tag("dialog-body").and_then(|t| t.get("rect").cloned()) {
+        Some(r) => egui::Rect::from_min_size(egui::pos2(n(&r, 0), n(&r, 1)), egui::vec2(n(&r, 2), n(&r, 3))),
+        None => egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(10_000.0, 10_000.0)),
+    }
+}
+
+/// One wheel turn of `dy` points over the dialog's body (down is negative), off the ROWS DELETED
+/// list, which scrolls by itself.
+fn wheel(ui: &mut Ui, dy: f32) {
+    let view = body_view(ui);
+    let mut at = view.center();
+    if let Some(list) = ui.tag("dialog-rows-of").filter(|t| t.get("visible") != Some(&json!(false))).map(|_| rect(ui, "dialog-rows-of"))
+        && list.contains(at)
+    {
+        at.y = if list.top() - view.top() > view.bottom() - list.bottom() { view.top() + 3.0 } else { view.bottom() - 3.0 };
+    }
+    ui.hover(at);
+    ui.frame_with(vec![egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: egui::vec2(0.0, dy),
+        phase: egui::TouchPhase::Move,
+        modifiers: egui::Modifiers::NONE,
+    }]);
+}
+
+/// The rect of `id` once it lies whole in the body's view, the body wheeled towards it a little at a time.
+fn whole_in_view(ui: &mut Ui, id: &str) -> egui::Rect {
+    for _ in 0..80 {
+        // Read from one drawn frame.
+        let i = ui.inspect();
+        let at = |id: &str| {
+            tag_in(&i, id).and_then(|t| t.get("rect").cloned()).map(|r| {
+                let n = |k: usize| r[k].as_f64().unwrap_or_default() as f32;
+                egui::Rect::from_min_size(egui::pos2(n(0), n(1)), egui::vec2(n(2), n(3)))
+            })
+        };
+        // A row of a list below the view may not be listed at all.
+        let Some(r) = at(id) else {
+            wheel(ui, -40.0);
+            continue;
+        };
+        let view = at("dialog-body").unwrap_or(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(10_000.0, 10_000.0)));
+        let visible = tag_in(&i, id).is_some_and(|t| t.get("visible") != Some(&json!(false)));
+        // A part in view is listed cut to the view: whole only when it ends short of both edges.
+        if visible && r.height() > 0.0 && r.top() > view.top() + 0.5 && r.bottom() < view.bottom() - 0.5 {
+            return r;
+        }
+        let down = r.center().y > view.center().y;
+        wheel(ui, if down { -12.0 } else { 12.0 });
+    }
+    panic!("{id} never whole in the body's view")
+}
+
+/// The top of `id` as drawn: where it is when out of view, the part in view else.
+fn top_of(ui: &mut Ui, id: &str) -> f32 {
+    rect(ui, id).top()
+}
+
+/// Unarmed on pg14, at 640 × 420: the confirmation of a rows replace is taller than the body's
+/// view, so the view is put at its sentence once; a user who wheels away at once, from the frame
+/// REPLACE is chosen on, is never pulled back, and REPLACE comes on once every part has been
+/// whole in view, in the order the user scrolled through them.
+#[test]
+fn a_rows_replace_scrolled_away_at_once_stays_where_the_user_put_it() {
+    let db = dbee_testkit::require_testdb!();
+    let server = pg14_server(db);
+    let (name, _drop) = wide_database(db, server);
+    let size = egui::vec2(640.0, 420.0);
+    let mut ui = connected_to_target(db, &dbee_testkit::target(server), Some(&name), size);
+    let path = ui.home.home.join("rows.sql");
+    std::fs::write(&path, ROWS_FILE).unwrap();
+    import_file(&mut ui, &path);
+    ui.click("dialog-into-replace");
+    // A wheel turn down in every frame from the choice on, until some frames after the answer.
+    let mut after = None;
+    let mut last: Option<f32> = None;
+    for f in 0..400 {
+        wheel(&mut ui, -20.0);
+        if ui.tag("dialog-rows-of").is_some_and(|t| t["value"] == wide_rows_of()) {
+            let at = after.get_or_insert(f);
+            if f >= *at + 8 {
+                break;
+            }
+        }
+        if let Some(top) = ui.tag("dialog-replace-sentence").map(|_| top_of(&mut ui, "dialog-replace-sentence")) {
+            if let Some(was) = last {
+                assert!(top <= was + 0.5, "frame {f}: the view moved back up by itself: the sentence from {was} to {top}");
+            }
+            last = Some(top);
+        }
+    }
+    assert!(after.is_some(), "the answer for public");
+    let kept_at = top_of(&mut ui, "dialog-replace-kept");
+    for f in 0..20 {
+        ui.frame();
+        assert_eq!(top_of(&mut ui, "dialog-replace-kept"), kept_at, "still frame {f}: the view stays where the user put it");
+    }
+    // Back up to the sentence, then down a notch at a time: on once each part has been whole in view.
+    for _ in 0..20 {
+        wheel(&mut ui, 120.0);
+    }
+    let mut on = false;
+    for _ in 0..200 {
+        if enabled(&mut ui, "dialog-ok") {
+            on = true;
+            break;
+        }
+        wheel(&mut ui, -15.0);
+    }
+    assert!(on, "REPLACE on once every part has been whole in view");
+}
+
+/// The command line of `pg_dump` for `server`: the server's own major on pg14, else the newest
+/// installed, as the import reads it.
+fn pg_dump(db: &dbee_testkit::TestDb, server: &dbee_testkit::Server, name: &str, path: &std::path::Path, extra: &[&str]) {
+    let major = if server.name == "pg14" {
+        "14".to_owned()
+    } else {
+        let mut v: Vec<u32> = std::fs::read_dir("/usr/lib/postgresql").unwrap().filter_map(|e| e.ok()?.file_name().to_str()?.parse().ok()).collect();
+        v.sort();
+        v.last().unwrap().to_string()
+    };
+    let out = std::process::Command::new(format!("/usr/lib/postgresql/{major}/bin/pg_dump"))
+        .env("PGPASSWORD", &db.password)
+        .args(["--no-password", "-h", "127.0.0.1", "-p", &server.port.to_string(), "-U", "postgres", "-f"])
+        .arg(path)
+        .args(extra)
+        .arg(name)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+}
+
+/// Unarmed on pg14: a data-only archive and a gzipped archive, of which the engine cannot say
+/// what a replace would change (no `replaces`): under REPLACE the dialog says so, no sentence of
+/// what is replaced, and REPLACE stays off.
+#[test]
+fn an_archive_whose_replace_the_engine_cannot_read_keeps_replace_off() {
+    let db = dbee_testkit::require_testdb!();
+    let server = pg14_server(db);
+    for kind in ["data-only", "gzipped"] {
+        let name = dbee_testkit::unique("m4_b1");
+        let _drop = dbee_testkit::DropAtEnd::new(server, [format!("DATABASE IF EXISTS \"{name}\" WITH (FORCE)")]);
+        dbee_testkit::psql(server, &format!("CREATE DATABASE \"{name}\"")).unwrap();
+        sql_on(db, server, &name, "CREATE TABLE public.solo (x int)");
+        sql_on(db, server, &name, "INSERT INTO public.solo VALUES (1)");
+        let mut ui = connected_to_target(db, &dbee_testkit::target(server), Some(&name), egui::vec2(1400.0, 900.0));
+        let raw = ui.home.home.join("r.dump");
+        let path = if kind == "data-only" {
+            pg_dump(db, server, &name, &raw, &["-Fc", "--data-only"]);
+            raw
+        } else {
+            pg_dump(db, server, &name, &raw, &["-Fc"]);
+            let gz = ui.home.home.join("r.dump.gz");
+            let st = std::process::Command::new("sh").arg("-c").arg(format!("gzip -c '{}' > '{}'", raw.display(), gz.display())).status().unwrap();
+            assert!(st.success());
+            gz
+        };
+        import_file(&mut ui, &path);
+        ui.click("dialog-into-replace");
+        ui.until("what REPLACE says", |ui| ui.tag("dialog-replace-unread").is_some() || enabled(ui, "dialog-ok"));
+        for f in 0..30 {
+            assert!(!enabled(&mut ui, "dialog-ok"), "{kind} frame {f}: REPLACE off without the engine's list");
+            ui.frame();
+        }
+        let why = ui.value("dialog-replace-unread");
+        assert!(why.as_str().is_some_and(|w| w.starts_with("dbee could not read what this file would replace in")), "{kind}: {why}");
+        assert!(ui.tag("dialog-replace-sentence").is_none(), "{kind}: nothing said of what it replaces");
+    }
+}
+
+/// The ticks the TABLES list shows, by its rows' tags, each row brought into view to be read.
+fn ticks(ui: &mut Ui, tables: &[&str]) -> Vec<Json> {
+    tables
+        .iter()
+        .map(|t| {
+            let row = format!("dialog-tables-row-{t}");
+            whole_in_view(ui, &row);
+            ui.tag(&row).map(|r| r["value"].clone()).unwrap_or(Json::Null)
+        })
+        .collect()
+}
+
+/// Unarmed on pg14, at both sizes: an archive with a table unticked under a new database; INTO
+/// switched to REPLACE shows every table ticked, and the list does not change by a click and the
+/// keyboard never reaches it; back to a new database the user's ticks are there again; REPLACE replaces the whole
+/// archive, as its lines say, the unticked table too.
+#[test]
+fn an_archive_replace_takes_every_table_whatever_was_ticked() {
+    let db = dbee_testkit::require_testdb!();
+    let server = pg14_server(db);
+    let tables = ["pick.a", "pick.b", "pick.c"];
+    for size in SIZES {
+        let at = format!("{size:?}");
+        let name = dbee_testkit::unique("m4_b2");
+        let _drop = dbee_testkit::DropAtEnd::new(server, [format!("DATABASE IF EXISTS \"{name}\" WITH (FORCE)")]);
+        dbee_testkit::psql(server, &format!("CREATE DATABASE \"{name}\"")).unwrap();
+        sql_on(db, server, &name, "CREATE SCHEMA pick");
+        for t in tables {
+            sql_on(db, server, &name, &format!("CREATE TABLE {t} (x int)"));
+            sql_on(db, server, &name, &format!("INSERT INTO {t} VALUES (1)"));
+        }
+        let mut ui = connected_to_target(db, &dbee_testkit::target(server), Some(&name), size);
+        let path = ui.home.home.join("pick.dump");
+        pg_dump(db, server, &name, &path, &["-Fc", "-n", "pick"]);
+        for t in tables {
+            sql_on(db, server, &name, &format!("INSERT INTO {t} VALUES (2)"));
+        }
+        import_file(&mut ui, &path);
+        whole_in_view(&mut ui, "dialog-into-new");
+        ui.click("dialog-into-new");
+        ui.frame();
+        whole_in_view(&mut ui, "dialog-tables-row-pick.b");
+        ui.click("dialog-tables-row-pick.b");
+        ui.frame();
+        assert_eq!(ticks(&mut ui, &tables), [json!(true), json!(false), json!(true)], "{at}: b unticked");
+        whole_in_view(&mut ui, "dialog-into-replace");
+        ui.click("dialog-into-replace");
+        ui.until("the engine's answer", |ui| ui.tag("dialog-replace-again").is_some());
+        assert_eq!(ticks(&mut ui, &tables), vec![json!(true); 3], "{at}: under REPLACE every table shows ticked");
+        assert!(ui.value("dialog-replace-again").as_str().is_some_and(|l| l.contains("pick.b")), "{at}: the lines name the unticked table");
+        whole_in_view(&mut ui, "dialog-tables-row-pick.b");
+        ui.click("dialog-tables-row-pick.b");
+        ui.frame();
+        assert_eq!(ticks(&mut ui, &tables), vec![json!(true); 3], "{at}: a click does not change the list");
+        for _ in 0..25 {
+            ui.key("Tab");
+            ui.frame();
+            let all = ui.inspect()["automation"].as_array().cloned().unwrap_or_default();
+            let focused = all.iter().find(|t| t["focused"] == true).and_then(|t| t["id"].as_str().map(str::to_owned)).unwrap_or_default();
+            assert!(
+                !focused.starts_with("dialog-tables-row-") && !focused.starts_with("dialog-tables"),
+                "{at}: the keyboard reaches no row of the list: {focused}"
+            );
+            if focused == "dialog-ok" || focused == "dialog-cancel" {
+                break;
+            }
+        }
+        whole_in_view(&mut ui, "dialog-into-new");
+        ui.click("dialog-into-new");
+        ui.frame();
+        assert_eq!(ticks(&mut ui, &tables), [json!(true), json!(false), json!(true)], "{at}: back to a new database, the user's ticks");
+        whole_in_view(&mut ui, "dialog-into-replace");
+        ui.click("dialog-into-replace");
+        ui.frame();
+        replace_comes_on(&mut ui);
+        ui.click("dialog-ok");
+        let ended = |ui: &mut Ui| {
+            ui.tag("notice").is_some_and(|n| n["value"].as_str().is_some_and(|s| !s.starts_with("Importing"))) || ui.tag("dialog-refusal").is_some()
+        };
+        ui.until("the replace's end", ended);
+        assert!(ui.tag("dialog-refusal").is_none(), "{at}: no refusal: {:?}", ui.tag("dialog-refusal"));
+        drop(ui);
+        for t in tables {
+            assert_eq!(
+                sql_on(db, server, &name, &format!("SELECT string_agg(x::text, ',' ORDER BY x) FROM {t}")).trim(),
+                "1",
+                "{at}: {t} as in the archive"
+            );
+        }
     }
 }
 
