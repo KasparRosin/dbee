@@ -268,7 +268,8 @@ async fn no_outside_dependents(conn: &dyn Connection, made: &[Made]) -> Result<(
 /// The objects outside the file that depend on one the file replaces, at most 100, each with
 /// what it depends on. What a `DROP` without `CASCADE` of the replaced objects removes is read
 /// first: the objects the file replaces and, at any depth, everything that depends on one of
-/// them automatically or internally (`pg_depend` types `a`, `i`, `P`, `S`). Of that, only parts of
+/// them automatically or internally (`pg_depend` types `a`, `i`, `P`, `S`; not a column's
+/// dependency on its own table, such as a partition key's). Of that, only parts of
 /// what the file makes may go: anything reached through an internal dependency (a table's TOAST
 /// table, its row and array types, a key's index, an identity's sequence, a view's rule), and a
 /// constraint, column default, trigger, policy or rule of a table that goes; an index,
@@ -300,7 +301,8 @@ pub(in crate::cmd::database) async fn outside_dependents(conn: &dyn Connection, 
          c(classid, objid, rootclass, rootid, edge, inside, depth) AS ( \
            SELECT o.classid, o.objid, o.classid, o.objid, 'n'::\"char\", false, 0 FROM o \
            UNION SELECT d.classid, d.objid, c.rootclass, c.rootid, d.deptype, c.inside OR d.deptype = 'i', c.depth + 1 FROM pg_catalog.pg_depend d \
-             JOIN c ON c.classid = d.refclassid AND c.objid = d.refobjid WHERE d.deptype IN ('a', 'i', 'P', 'S') AND c.depth < 8)"
+             JOIN c ON c.classid = d.refclassid AND c.objid = d.refobjid WHERE d.deptype IN ('a', 'i', 'P', 'S') AND c.depth < 8 \
+             AND NOT (d.classid = d.refclassid AND d.objid = d.refobjid))"
     );
     let taken = format!(
         "{gone} \
