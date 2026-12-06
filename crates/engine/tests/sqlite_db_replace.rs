@@ -832,3 +832,61 @@ fn a_view_s_trigger_that_the_replace_breaks_fails_it() {
     assert_eq!((&e.data()["table"], &e.data()["triggers"]), (&json!("main.ov"), &json!(["ovi"])), "{}", e.data());
     assert_eq!(schema_and_rows(&sqlite3, &db), before);
 }
+
+/// The table an index or a trigger is on is part of what it is: the database's index or
+/// trigger on a table the file replaces is made again only by the file's of that name on the
+/// same table; one of that name on another of the file's tables is refused by name, nothing
+/// changed.
+#[test]
+fn an_index_or_trigger_of_a_replaced_table_is_not_replaced_by_one_on_another_table() {
+    let sqlite3 = dbee_testkit::require_tool!(dbee_testkit::on_path("sqlite3"), "sqlite3");
+    // The file makes child_parent and child_touch on child.
+    for (extra, named) in [
+        ("CREATE UNIQUE INDEX child_parent ON parent(name);", "child_parent"),
+        ("CREATE TRIGGER child_touch AFTER UPDATE ON parent BEGIN SELECT 1; END;", "child_touch"),
+    ] {
+        let (mut s, db, dump) = with_target(&sqlite3, &format!("{TARGET}{extra}"));
+        let before = schema_and_rows(&sqlite3, &db);
+        let said = inspect(&mut s, &dump)["replaces"]["refused"].to_string();
+        assert!(said.contains(named), "{extra}: inspectFile: {said}");
+        let e = refused(replace(&mut s, &dump), extra);
+        assert_eq!(e.code(), "replaceRefused", "{extra}: {e} {}", e.data());
+        assert!(e.data().to_string().contains(named), "{extra}: {}", e.data());
+        assert_eq!(schema_and_rows(&sqlite3, &db), before, "{extra}");
+    }
+}
+
+/// Keys of a `WITHOUT ROWID` table that differ only after a NUL are told apart: an old dangling
+/// row `k\0 1` does not hide a new one `k\0 2`.
+#[test]
+fn without_rowid_keys_that_differ_after_a_nul_are_told_apart() {
+    let sqlite3 = dbee_testkit::require_tool!(dbee_testkit::on_path("sqlite3"), "sqlite3");
+    let outside = "CREATE TABLE wr(k TEXT PRIMARY KEY, p INTEGER REFERENCES parent(id)) WITHOUT ROWID;\
+        INSERT INTO wr VALUES ('k' || char(0) || '1', 99), ('k' || char(0) || '2', 5);";
+    let (mut s, db, dump) = with_target(&sqlite3, &format!("{TARGET}{outside}"));
+    let before = content(&sqlite3, &db);
+    let e = refused(replace(&mut s, &dump), "a new dangling row behind a NUL");
+    assert_eq!(e.code(), "foreignKeyFails", "{e} {}", e.data());
+    assert_eq!(content(&sqlite3, &db), before);
+}
+
+/// More rows referencing nothing before the replace than dbee compares, and one new: the replace
+/// is refused, saying how many there were and how many dbee compares, nothing changed; it never
+/// calls rows it did not compare old damage. With a rowid and without one.
+#[test]
+fn more_dangling_rows_than_compared_refuse_the_replace() {
+    let sqlite3 = dbee_testkit::require_tool!(dbee_testkit::on_path("sqlite3"), "sqlite3");
+    for table in [
+        "CREATE TABLE many(id INTEGER PRIMARY KEY, p INTEGER REFERENCES parent(id));",
+        "CREATE TABLE many(id INTEGER PRIMARY KEY, p INTEGER REFERENCES parent(id)) WITHOUT ROWID;",
+    ] {
+        let fill = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 10001) INSERT INTO many SELECT i, 99 FROM n;\
+            INSERT INTO many VALUES (20000, 5);";
+        let (mut s, db, dump) = with_target(&sqlite3, &format!("{TARGET}{table}{fill}"));
+        let before = content(&sqlite3, &db);
+        let e = refused(replace(&mut s, &dump), table);
+        assert_eq!(e.code(), "replaceRefused", "{table}: {e} {}", e.data());
+        assert!(e.to_string().contains("10001") && e.to_string().contains("10000"), "{table}: {e}");
+        assert_eq!(content(&sqlite3, &db), before, "{table}");
+    }
+}
