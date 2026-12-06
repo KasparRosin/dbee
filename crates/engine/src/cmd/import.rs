@@ -1345,7 +1345,7 @@ async fn preview_job(
     }
     // The columns that take a value from the file, with where it comes from.
     let fed: Vec<(&ColumnInfo, usize)> = plan.columns.iter().zip(&matching.applied).filter_map(|(c, (_, from))| from.map(|f| (c, f))).collect();
-    let (values, converted_problems) = converted(&read.rows, &fed, core_read_as(&used));
+    let (values, converted_problems) = converted(&read.rows, &fed, core_read_as(&used), plan.file.kind != FileKind::Csv);
     problems.extend(converted_problems.into_iter().map(|p| CellProblem {
         row: p.row,
         line: p.line,
@@ -1484,7 +1484,7 @@ async fn new_preview_job(
     }
     let (ddl_columns, fed) = new_columns_of(d, &nt, &nr.read.columns);
     let fed_refs: Vec<(&ColumnInfo, usize)> = fed.iter().map(|(c, i)| (c, *i)).collect();
-    let (values, converted_problems) = converted(&nr.read.rows, &fed_refs, core_read_as(&nr.used));
+    let (values, converted_problems) = converted(&nr.read.rows, &fed_refs, core_read_as(&nr.used), ask.file.kind != FileKind::Csv);
     problems.extend(converted_problems.into_iter().map(|p| CellProblem {
         row: p.row,
         line: p.line,

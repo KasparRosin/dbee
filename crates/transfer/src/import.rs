@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use dbee_core::ColumnInfo;
 use dbee_core::TableRef;
-use dbee_core::formats::convert::{ReadAs, convert};
+use dbee_core::formats::convert::{ReadAs, convert_from};
 use dbee_core::formats::csv::CsvReader;
 use dbee_core::formats::encoding::{DETECT_BYTES, Decoded, Detected, Encoding, detect};
 use dbee_core::formats::json::JsonReader;
@@ -542,16 +542,22 @@ pub struct Problem {
 }
 
 /// The values of `rows` (record, line, values in file order) for the `applied` columns that have
-/// a source, each converted for its column ([`convert`]): the rows and the values that could not
+/// a source, each converted for its column ([`convert_from`]; `json_file` for a JSON or JSON
+/// Lines file): the rows and the values that could not
 /// be converted.
-pub fn converted(rows: &[(u64, u64, Vec<RawValue>)], columns: &[(&ColumnInfo, usize)], read_as: ReadAs) -> (Vec<Vec<Option<String>>>, Vec<Problem>) {
+pub fn converted(
+    rows: &[(u64, u64, Vec<RawValue>)],
+    columns: &[(&ColumnInfo, usize)],
+    read_as: ReadAs,
+    json_file: bool,
+) -> (Vec<Vec<Option<String>>>, Vec<Problem>) {
     let mut problems = Vec::new();
     let out = rows
         .iter()
         .map(|(row, line, values)| {
             columns
                 .iter()
-                .map(|(c, from)| match convert(values.get(*from).unwrap_or(&RawValue::Null), c.class, read_as) {
+                .map(|(c, from)| match convert_from(values.get(*from).unwrap_or(&RawValue::Null), c.class, read_as, json_file) {
                     Ok(v) => v,
                     Err(e) => {
                         if problems.len() < MAX_PROBLEMS {
@@ -885,7 +891,7 @@ fn batches(plan: &ImportPlan) -> tokio::sync::mpsc::Receiver<Result<Batch, Impor
                 Ok(Some((row, line, values))) => {
                     let mut out = Vec::with_capacity(plan.columns.len());
                     for (c, from) in &plan.columns {
-                        match convert(values.get(*from).unwrap_or(&RawValue::Null), c.class, plan.read_as) {
+                        match convert_from(values.get(*from).unwrap_or(&RawValue::Null), c.class, plan.read_as, plan.kind != FileKind::Csv) {
                             Ok(Some(v)) if plan.refuse_nul && v.contains('\0') => {
                                 let message = "holds a NUL character, which an import into this database cannot write".to_string();
                                 send(Err(ImportFailed::Value(Problem { row, line: Some(line), column: c.name.clone(), message })));
