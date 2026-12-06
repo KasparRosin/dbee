@@ -894,3 +894,26 @@ fn a_sql_rerun_runs_in_the_tabs_time_zone() {
         assert!(std::fs::read_to_string(&path).unwrap().starts_with("-- dbee rows export (MySQL)\nINSERT INTO "), "{name}");
     });
 }
+
+/// Each result of a query tab carries the number of the run that made it; `query.export` given
+/// that number refuses (`staleResult`) once the tab has run again, and writes no file, so a
+/// request made for an old result never writes a newer run's rows.
+#[test]
+fn an_export_named_for_an_earlier_run_is_refused() {
+    dbee_testkit::require_testdb!();
+    let t = common::pg14_target();
+    let mut s: TestSession = connected_to(&t);
+    let first = query(&mut s, "SELECT 1 AS a");
+    let second = again(&mut s, "SELECT 2 AS a");
+    let (old, new) = (first["results"][0]["run"].as_u64().unwrap(), second["results"][0]["run"].as_u64().unwrap());
+    assert_ne!(old, new, "{first} {second}");
+    let folder = Folder::new();
+    let e = s.run_blocking("query.export", json!({ "path": folder.0.join("old.csv"), "result": 0, "run": old }), common::T).unwrap_err();
+    assert_eq!((e.code(), &e.data()["run"]), ("staleResult", &json!(new)), "{e}");
+    let e = s.run_blocking("query.export", json!({ "path": folder.0.join("gone.csv"), "result": 1, "run": new }), common::T).unwrap_err();
+    assert_eq!((e.code(), &e.data()["run"]), ("staleResult", &Json::Null), "{e}");
+    assert_eq!(folder.names(), Vec::<String>::new(), "no file");
+    let done = run(&mut s, "query.export", json!({ "path": folder.0.join("new.csv"), "result": 0, "run": new }));
+    assert_eq!(done["rows"], 1, "{done}");
+    assert_eq!(records(&folder.0.join("new.csv")), ["2"]);
+}
