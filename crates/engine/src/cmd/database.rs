@@ -388,6 +388,10 @@ pub struct Dependent {
     pub name: String,
     /// The replaced table it depends on, qualified.
     pub depends_on: String,
+    /// When a confirmed replace finds the database changed since its inspection: `new`, listed
+    /// now and not then, or `gone`, listed then and not now.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub change: Option<String>,
 }
 
 /// `foreignKeyFails`'s `data`.
@@ -487,6 +491,39 @@ pub struct Replaces {
     pub rule_count: u64,
     pub policies: Vec<OnTable>,
     pub policy_count: u64,
+    /// A whole dump: the objects it makes, `schema.name`, each dropped (when the database has
+    /// it) and made again from the file. For a whole dump `schema` is empty, `tables` empty and
+    /// `rowsOf` the tables of the database that the file replaces.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub objects: Option<Vec<String>>,
+    /// A whole dump: those of `objects` the database has now.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub existed: Option<Vec<String>>,
+    /// A whole dump: objects outside the file that depend on one it replaces (at most
+    /// [`REPLACES_LISTED`]); when there are any, REPLACE is refused naming them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refused: Option<Vec<Dependent>>,
+    /// A whole dump: the objects it replaces whose owner is not the importing account or that
+    /// have grants beyond their owner's (at most [`REPLACES_LISTED`]): a replace makes each again
+    /// as the importing account, without those grants.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lost: Option<Vec<Lost>>,
+    /// A hash of everything above: `database.import`'s `confirmed`, so that the import refuses
+    /// when the database no longer gives the same.
+    pub token: String,
+}
+
+/// An object a whole replace makes again without its owner or grants.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct Lost {
+    /// The server's word for its kind (`table`, `function`, …).
+    pub kind: String,
+    /// `schema.name`.
+    pub object: String,
+    /// Its owner now.
+    pub owner: String,
+    /// Its grants beyond its owner's, each `<role> <privilege>` (`PUBLIC SELECT`).
+    pub grants: Vec<String>,
 }
 
 /// A trigger, rule or policy and the table it is on (`schema.name`).
@@ -614,6 +651,8 @@ fn export(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
         });
         return open_dialog(s, "exportDatabase", data);
     }
+    // Whether or not the export opens a connection of dbee's, it is a transfer of this connection.
+    crate::transfers::side::not_being_replaced(s, id)?;
     let what = p::opt_one_of(params, "what", &["both", "structure", "data"])?;
     let format = p::opt_one_of(params, "format", &["archive", "sql"])?;
     let tables = tables_param(params, "tables")?;
@@ -777,6 +816,7 @@ fn import(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
     let file = transfer_path(s, params, "file")?;
     tables_param(params, "tables")?;
     let keep_owners = p::bool_or(params, "keepOwners", false)?;
+    let confirmed = p::opt_str(params, "confirmed")?.map(str::to_owned);
     // Armed, the fake runs from here on: after every real refusal.
     #[cfg(feature = "fakes")]
     if s.fakes.is_some() {
@@ -796,7 +836,7 @@ fn import(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
     }
     if kind == Some(DbKind::Postgres) && into == "replace" {
         let schema = p::opt_str(params, "schema")?.map(str::to_owned);
-        return replace::start(s, replace::Replace { connection: id, path, schema });
+        return replace::start(s, replace::Replace { connection: id, path, schema, confirmed });
     }
     if kind == Some(DbKind::Sqlite) && into == "new" {
         let file = file.ok_or_else(|| bad("`file` is required for a new SQLite database file (an absolute path)"))?;
