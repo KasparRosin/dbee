@@ -35,8 +35,8 @@ use crate::cmd::database::{
     ToolChosen, ToolFailed, ToolFound, ToolNeed, ToolState, Versions,
 };
 use crate::cmd::import::{
-    CellProblem, DateOrder, Decimal, EncodingFound, FileColumn, FileFormat, Formats, ImportDraft, ImportInto, Mapping, NewColumn, NewTable, SameKey,
-    Scan, TableColumn,
+    CellProblem, DateOrder, Decimal, EncodingFound, FileColumn, FileFormat, Formats, ImportDraft, ImportInto, Mapping, NewColumn, NewTable, Scan,
+    TableColumn,
 };
 use crate::cmd::{self, COMES_LATER, CommandSpec, bad, p};
 use crate::jobs::Stop;
@@ -1470,7 +1470,7 @@ fn canned_draft(name: &str, s: &Session) -> ImportDraft {
         needs_value: if needs_value { vec!["currency".into()] } else { Vec::new() },
         scan: Scan { records: Some(3), complete: true, problems: Vec::new() },
         key: Some(vec!["id".into()]),
-        same_key: SameKey::Stop,
+        same_key: None,
         rows,
         ..ImportDraft::default()
     };
@@ -1503,7 +1503,8 @@ fn canned_draft(name: &str, s: &Session) -> ImportDraft {
         }
         "notUtf8" => draft.encoding = EncodingFound::NotUtf8 { line: 3, byte: 17 },
         "problems" => {
-            draft.scan.problems = vec![CellProblem { row: 2, line: Some(3), column: "price".into(), message: "\"2,8x\" is not a number".into() }];
+            draft.scan.problems =
+                vec![CellProblem { row: 2, line: Some(3), byte: None, column: "price".into(), message: "\"2,8x\" is not a number".into() }];
         }
         _ => {}
     }

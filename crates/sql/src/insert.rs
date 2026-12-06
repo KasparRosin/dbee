@@ -252,16 +252,17 @@ pub fn preview_create(d: Dialect, table: &TableRef, columns: &[&ColumnInfo]) -> 
         Dialect::Sqlite => format!("CREATE TEMP TABLE {} AS", d.ident(PREVIEW_TABLE)?),
         Dialect::MySql => format!("CREATE TEMPORARY TABLE {temp} AS"),
     };
-    // MySQL copies a column's NOT NULL into a table made from a SELECT, unless the column comes
-    // from the outer side of an outer join; a cell tried alone must not fail on the others.
-    let from = match d {
-        Dialect::MySql => format!("(SELECT 1 AS dbee_one) AS dbee_o LEFT JOIN {} AS {TARGET} ON 1 = 0", d.table(table)?),
-        Dialect::Postgres | Dialect::Sqlite => format!("{} AS {TARGET}", d.table(table)?),
+    // MySQL copies a column's NOT NULL into a table made from a SELECT (MySQL 5.7 also from the
+    // inner side of a LEFT JOIN that is always false); a column of a UNION with a row of NULLs
+    // takes NULL. A cell tried alone must not fail on the others.
+    let nulls = match d {
+        Dialect::MySql => format!(" UNION ALL SELECT NULL{} FROM DUAL WHERE 1 = 0", ", NULL".repeat(names.len())),
+        Dialect::Postgres | Dialect::Sqlite => String::new(),
     };
     let selected: Vec<String> = names.iter().map(|n| format!("{TARGET}.{n}")).collect();
     Ok(vec![
         preview_drop(d, &table.schema)?,
-        format!("{create} SELECT 0 AS {}, {} FROM {from} WHERE 1 = 0", d.ident(PREVIEW_SEQ)?, selected.join(", ")),
+        format!("{create} SELECT 0 AS {}, {} FROM {} AS {TARGET} WHERE 1 = 0{nulls}", d.ident(PREVIEW_SEQ)?, selected.join(", "), d.table(table)?),
     ])
 }
 
@@ -308,7 +309,7 @@ pub fn sequence_catch_up(d: Dialect, table: &TableRef, column: &ColumnInfo) -> R
     let table_sql = d.table(table)?;
     let name = d.ident(&column.name)?;
     Ok(Some(format!(
-        "SELECT pg_catalog.setval(CAST(s.seq AS pg_catalog.regclass), m.top) \
+        "SELECT pg_catalog.setval(CAST(s.seq AS pg_catalog.regclass), CAST(m.top AS bigint)) \
          FROM (SELECT pg_catalog.pg_get_serial_sequence({}, {}) AS seq) AS s, (SELECT pg_catalog.max({name}) AS top FROM {table_sql}) AS m \
          WHERE s.seq IS NOT NULL AND m.top IS NOT NULL AND m.top > (SELECT COALESCE(q.last_value, q.start_value - 1) FROM pg_catalog.pg_sequences AS q \
          WHERE pg_catalog.format('%I.%I', q.schemaname, q.sequencename) = s.seq)",
