@@ -12,7 +12,9 @@
 //!
 //! - **Never either:** a call of a function whose effect a read-only transaction does not stop:
 //!   on Postgres `dblink…`, `pg_advisory_…` and `pg_try_advisory_…` (but their `_xact_` forms,
-//!   released with the transaction), `pg_notify`, `pg_terminate_backend`, `pg_cancel_backend`, `lo_…`; on MySQL and
+//!   released with the transaction), `pg_notify`, `pg_terminate_backend`, `pg_cancel_backend`, `lo_…`,
+//!   `pg_stat_reset…`, and the administration functions on configuration, logs, the write-ahead log,
+//!   replication and backups (`pg_reload_conf`, `pg_switch_wal`, …), a quoted name too; on MySQL and
 //!   MariaDB `GET_LOCK`, `RELEASE_LOCK`, `RELEASE_ALL_LOCKS`.
 //!
 //! What words cannot tell, a function that writes (`SELECT nextval('s')`, a user's function), the
@@ -57,6 +59,31 @@ const MAIN_WORDS: &[&str] = &["SELECT", "VALUES", "TABLE", "INSERT", "UPDATE", "
 /// The words that write inside a `WITH`.
 const WRITES: &[&str] = &["INSERT", "UPDATE", "DELETE", "MERGE"];
 
+/// Postgres functions whose effect a read-only transaction does not stop (besides the families
+/// [`acts_outside`] matches by prefix): messages to other sessions, ending them, the server's files,
+/// configuration, logs, write-ahead log, replication and backups.
+const PG_OUTSIDE: &[&str] = &[
+    "pg_notify",
+    "pg_terminate_backend",
+    "pg_cancel_backend",
+    "pg_reload_conf",
+    "pg_rotate_logfile",
+    "pg_switch_wal",
+    "pg_switch_xlog",
+    "pg_create_restore_point",
+    "pg_promote",
+    "pg_drop_replication_slot",
+    "pg_copy_physical_replication_slot",
+    "pg_copy_logical_replication_slot",
+    "pg_replication_slot_advance",
+    "pg_logical_emit_message",
+    "pg_log_backend_memory_contexts",
+    "pg_backup_start",
+    "pg_backup_stop",
+    "pg_start_backup",
+    "pg_stop_backup",
+];
+
 /// Whether `name`, a function called, has an effect a read-only transaction does not stop.
 fn acts_outside(d: Dialect, name: &str) -> bool {
     let n = name.to_ascii_lowercase();
@@ -65,10 +92,26 @@ fn acts_outside(d: Dialect, name: &str) -> bool {
             n.starts_with("dblink")
                 || ((n.starts_with("pg_advisory_") || n.starts_with("pg_try_advisory_")) && !n.contains("_advisory_xact_"))
                 || n.starts_with("lo_")
-                || ["pg_notify", "pg_terminate_backend", "pg_cancel_backend"].contains(&n.as_str())
+                || n.starts_with("pg_stat_reset")
+                || n.starts_with("pg_replication_origin_")
+                || n.starts_with("pg_wal_replay_")
+                || n.starts_with("pg_file_")
+                || (n.starts_with("pg_create_") && n.ends_with("_replication_slot"))
+                || PG_OUTSIDE.contains(&n.as_str())
         }
         Dialect::MySql => ["get_lock", "release_lock", "release_all_locks"].contains(&n.as_str()),
         _ => false,
+    }
+}
+
+/// The name of `token` when it can name a function: a word, or a quoted name read as the server
+/// reads it.
+fn called_name(text: &str, token: Option<&Token>) -> Option<String> {
+    let t = token?;
+    let raw = text.get(t.range.clone())?;
+    match t.kind {
+        TokenKind::QuotedIdent => unquoted(raw, '\\'),
+        _ => code_word(text, t).map(str::to_owned),
     }
 }
 
@@ -156,9 +199,13 @@ fn verdict_read(d: Dialect, text: &str, reading: Reading) -> Verdict {
         .is_some_and(|t| text.get(t.range.clone()).is_some_and(|w| w.eq_ignore_ascii_case("WITH")));
     let mut locks = false;
     for i in 0..tokens.len() {
-        let Some(w) = word(i) else { continue };
+        // A call: a name, bare or quoted, before `(`.
         let called = tokens.get(i + 1).is_some_and(|t| text.get(t.range.clone()) == Some("("));
-        if w.eq_ignore_ascii_case("INTO") || (first_is_with && is(w, WRITES)) || (called && acts_outside(d, w)) {
+        if called && called_name(text, tokens.get(i)).is_some_and(|name| acts_outside(d, &name)) {
+            return Verdict::ChangesData;
+        }
+        let Some(w) = word(i) else { continue };
+        if w.eq_ignore_ascii_case("INTO") || (first_is_with && is(w, WRITES)) {
             return Verdict::ChangesData;
         }
         // EXPLAIN ANALYZE runs the statement it explains.
@@ -363,7 +410,31 @@ mod tests {
             assert_eq!(verdict(Dialect::Postgres, sql), ChangesData, "{sql}");
             assert_eq!(verdict(Dialect::MySql, sql), Reads, "{sql}");
         }
-        for sql in ["SELECT pg_advisory_xact_lock(1)", "SELECT 'pg_advisory_lock(1)'", "SELECT pg_advisory_lock FROM t"] {
+        // A quoted name calls the function too; the administration functions with outside effects.
+        for sql in [
+            "SELECT \"pg_advisory_lock\"(1)",
+            "SELECT pg_catalog.\"pg_notify\"('c', 'x')",
+            "SELECT pg_reload_conf()",
+            "SELECT pg_rotate_logfile()",
+            "SELECT pg_switch_wal()",
+            "SELECT pg_stat_reset()",
+            "SELECT pg_stat_reset_shared('bgwriter')",
+            "SELECT pg_create_restore_point('x')",
+            "SELECT pg_create_logical_replication_slot('s', 'test_decoding')",
+            "SELECT pg_drop_replication_slot('s')",
+            "SELECT pg_logical_emit_message(false, 'p', 'm')",
+            "SELECT pg_promote()",
+            "SELECT pg_wal_replay_pause()",
+        ] {
+            assert_eq!(verdict(Dialect::Postgres, sql), ChangesData, "{sql}");
+        }
+        assert_eq!(verdict(Dialect::MySql, "SELECT `get_lock`('x', 0)"), ChangesData);
+        for sql in [
+            "SELECT pg_advisory_xact_lock(1)",
+            "SELECT 'pg_advisory_lock(1)'",
+            "SELECT pg_advisory_lock FROM t",
+            "SELECT \"pg_advisory_lock\" FROM t",
+        ] {
             assert_eq!(verdict(Dialect::Postgres, sql), Reads, "{sql}");
         }
         for sql in ["SELECT GET_LOCK('x', 0)", "SELECT release_lock('x')", "SELECT RELEASE_ALL_LOCKS()"] {
