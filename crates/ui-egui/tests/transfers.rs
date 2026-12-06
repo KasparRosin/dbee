@@ -1575,6 +1575,39 @@ fn a_refused_rerun_exports_the_rows_shown_from_its_notice() {
     assert_eq!(last.trim(), "10001", "the sequence moved for the tab's run only");
 }
 
+/// EXPORT ROWS SHOWN is the offer of the result its re-run was refused for: once the tab runs
+/// another statement the offer is gone, and a click where it was writes no file.
+#[test]
+fn the_rows_shown_offer_goes_when_the_tab_runs_again() {
+    let db = dbee_testkit::require_testdb!();
+    let t = Scratch::new(db, "rerun_gone", |n| format!("CREATE TABLE scratch.{n} (id serial)"));
+    let seq = format!("scratch.{}_id_seq", t.0);
+    let mut ui = ran(db, &format!("select nextval('{seq}') as n from generate_series(1, 10001)"));
+    query_dialog(&mut ui);
+    let path = ui.home.home.join("gone.csv");
+    type_file(&mut ui, &path);
+    ui.click("dialog-ok");
+    ui.until("the offer", |ui| ui.tag("notice-action").is_some());
+    let at = ui.centre("notice-action");
+    ui.execute("query.setText", json!({ "text": "select 2 as other" }));
+    ui.execute("query.run", json!({}));
+    ui.until("the other result", |ui| {
+        ui.document()["query"]["running"].is_null() && ui.document()["query"]["results"][0]["columns"][0]["name"] == json!("other")
+    });
+    ui.frame();
+    assert!(ui.tag("notice-action").is_none(), "the offer went with its result");
+    ui.frame_with(vec![
+        egui::Event::PointerMoved(at),
+        egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() },
+        egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() },
+    ]);
+    for _ in 0..20 {
+        ui.frame();
+    }
+    assert!(transfers(&mut ui).is_empty(), "no export started");
+    assert!(!path.exists(), "no file written");
+}
+
 /// An export refused at once for a reason that is not FILE's (another export started meanwhile)
 /// closes its dialog and says why in a notice that stays until closed: the dialog the user was
 /// reading is gone, so its words must not go by themselves.
