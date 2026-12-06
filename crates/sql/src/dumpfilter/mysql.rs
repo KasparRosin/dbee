@@ -215,6 +215,10 @@ fn heads(s: &Toks<'_>, body: Option<&str>) -> Vec<bool> {
         if opener || label {
             mark(k + 1, &mut head);
         }
+        // MariaDB's `BEGIN NOT ATOMIC` opens a block as `BEGIN` does.
+        if s.is(k, "BEGIN") && s.words_are(k + 1, &["NOT", "ATOMIC"]) {
+            mark(k + 3, &mut head);
+        }
         if s.words_are(k, &["HANDLER", "FOR"]) {
             // `FOR <condition>, …`: SQLSTATE [VALUE] '…', NOT FOUND, or one word or number.
             let mut i = k + 2;

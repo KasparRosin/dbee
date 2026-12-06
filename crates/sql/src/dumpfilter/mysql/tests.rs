@@ -882,3 +882,28 @@ fn a_quote_inside_a_version_gated_comment_that_runs_past_its_end_refused() {
         assert!(!gated_comment_misread(sql), "{sql}");
     }
 }
+
+/// MariaDB's `BEGIN NOT ATOMIC` opens a block as `BEGIN` does: the statement after it is a
+/// statement start, also after a label and with comments or line breaks between the words.
+#[test]
+fn a_statement_word_after_begin_not_atomic_refused() {
+    for sql in [
+        "CREATE PROCEDURE p() BEGIN NOT ATOMIC GRANT ALL ON *.* TO u; END",
+        "CREATE PROCEDURE p() BEGIN NOT ATOMIC KILL 1; END",
+        "CREATE PROCEDURE p() BEGIN NOT ATOMIC SET GLOBAL general_log = 1; END",
+        "CREATE EVENT e ON SCHEDULE EVERY 1 HOUR DO BEGIN NOT ATOMIC SET GLOBAL general_log = 1; END",
+        "CREATE PROCEDURE p() lbl: BEGIN NOT ATOMIC KILL 1; END",
+        "CREATE PROCEDURE p() BEGIN lbl: BEGIN NOT ATOMIC KILL 1; END; END",
+        "CREATE PROCEDURE p() BEGIN /* c */ NOT -- c\n ATOMIC\n\tKILL 1; END",
+        "CREATE PROCEDURE p() BEGIN  NOT  /*!100000 ATOMIC */ KILL 1; END",
+        "CREATE PROCEDURE p() BEGIN IF 1 THEN BEGIN NOT ATOMIC KILL 1; END; END IF; END",
+        "CREATE PROCEDURE p() BEGIN DECLARE EXIT HANDLER FOR SQLEXCEPTION BEGIN NOT ATOMIC KILL 1; END; SELECT 1; END",
+        "CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW BEGIN NOT ATOMIC KILL 1; END",
+        "CREATE FUNCTION f() RETURNS INT BEGIN NOT ATOMIC KILL 1; RETURN 1; END",
+        "BEGIN NOT ATOMIC KILL 1; END",
+    ] {
+        refused(sql);
+    }
+    passes("CREATE PROCEDURE p() BEGIN NOT ATOMIC SELECT 1; END");
+}
+
