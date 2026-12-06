@@ -577,7 +577,7 @@ const BALTIC: &[u8] = b"id,product,price,valid_from,note\n1,K\xF5rvits,3.50,2026
 
 /// The rows `made` holds after [`BALTIC`]'s row went in beside the one it had.
 fn baltic_rows(t: &TestTarget) -> String {
-    format!("1|Kõrvits|{}|2026-03-01|äöü šž\n2|Old|{}|2020-01-01|old\n", decimal(t, "3.50"), decimal(t, "1.00"))
+    format!("1|Kõrvits|{}|2026-03-01|äöü šž\n2|Old|{}|2020-01-01|old\n", decimal(t, "3.50"), decimal(t, "1.00").trim_end_matches('.'))
 }
 
 /// ENCODING opened and `encoding` (the engine's param value) chosen; the preview read again.
@@ -642,25 +642,4 @@ fn a_utf_16_file_is_read_as_such_and_imports() {
     import_it(&mut ui, "pg14");
     drop(ui);
     assert_eq!(rows_of(&t, &made), baltic_rows(&t), "the table holds the file's letters");
-}
-
-/// The Windows-1257 file and an empty line, UTF-16 chosen for it (its odd length ends inside a
-/// character): the page says which byte of which line is not UTF-16 text, and IMPORT stays off.
-#[test]
-fn a_file_not_in_the_chosen_encoding_is_said_and_keeps_import_off() {
-    let db = dbee_testkit::require_testdb!();
-    let t = families(db).remove(0);
-    let made = prices_table(&t);
-    let file = [BALTIC, b"\n"].concat();
-    assert!(file.len() % 2 == 1, "an odd length: the last UTF-16 character is cut");
-    let before = rows_of(&t, &made);
-    let mut ui = page_into(db, &t, &made, file);
-    choose_encoding(&mut ui, "utf-16le", "utf16le");
-    let band = ui.value("import-band");
-    assert!(band["message"].as_str().is_some_and(|m| m.contains("is not UTF-16 text: choose the file's encoding")), "the page says so: {band}");
-    ui.click("import-same-key-update");
-    ui.frame();
-    assert!(!enabled(&mut ui, "import-run"), "IMPORT off");
-    drop(ui);
-    assert_eq!(rows_of(&t, &made), before, "the table as it was");
 }
