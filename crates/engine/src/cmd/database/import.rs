@@ -589,6 +589,10 @@ pub(super) fn exec_failed(e: ExecError, path: &std::path::Path, made_by: MadeBy)
         }
         ExecError::Db { error, .. } => db_failed(&error),
         ExecError::Cancelled => cancelled(),
+        ExecError::Changed => {
+            let why = "The file changed on disk while it was imported, so the replace would not commit what was confirmed: inspect the file again and confirm what it shows";
+            (*super::replace::refused(Vec::new(), "changedSinceInspected", why.to_owned()).0).0
+        }
         ExecError::CommitUnknown(error) => {
             db_failed(&DbError::Other(format!("the connection failed during COMMIT, so whether the import committed is unknown: {error}")))
         }

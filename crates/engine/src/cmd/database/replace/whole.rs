@@ -183,7 +183,8 @@ pub(super) async fn run(plan: &Replace, facts: &Inspected, side: SideConnect, st
         None => (None, None),
     };
     let ran = {
-        let x = Exec { conn: conn.as_ref(), file: &plan.path, maker, filter: &mut filter, progress, gate: &gate };
+        let mut checked = super::hold::Unchanged { inner: &mut filter, before: stamp.as_ref(), path: &plan.path };
+        let x = Exec { conn: conn.as_ref(), file: &plan.path, maker, filter: &mut checked, progress, gate: &gate };
         let mut running = std::pin::pin!(async move {
             match piped {
                 Some(out) => exec::run_piped_begun(x, Box::new(out)).await,

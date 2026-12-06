@@ -78,6 +78,11 @@ pub trait Filter: Send {
     fn session(&mut self, _sql_mode: &str, _charsets: &[&str]) -> Result<(), String> {
         Ok(())
     }
+    /// Whether the file is still the one the caller checked, asked once everything of it has
+    /// run and before `COMMIT`: `false` rolls back ([`ExecError::Changed`]).
+    fn file_unchanged(&mut self) -> bool {
+        true
+    }
 }
 
 /// The PostgreSQL allowlist over the target's facts.
@@ -231,6 +236,8 @@ pub struct Done {
 pub enum ExecError {
     /// The file lacks its maker's trailer, or its gzip data ends early: nothing ran.
     Incomplete,
+    /// The file changed on disk while it was read ([`Filter::file_unchanged`]): rolled back.
+    Changed,
     /// The file could not be read.
     Read(String),
     /// The splitter stopped (a statement cut at the file's end, one too long, not UTF-8).
@@ -264,6 +271,7 @@ impl std::fmt::Display for ExecError {
             ExecError::Db { line: Some(line), error } => write!(f, "line {line}: {error}"),
             ExecError::Db { line: None, error } => write!(f, "{error}"),
             ExecError::Cancelled => f.write_str("cancelled; nothing was committed"),
+            ExecError::Changed => write!(f, "the file changed on disk while it was imported"),
             ExecError::CommitUnknown(e) => write!(f, "the connection failed during COMMIT, so the outcome is unknown: {e}"),
         }
     }
@@ -467,6 +475,10 @@ async fn run_reading(
     let ran = match ran {
         Ok(()) => r.held_back(dialect, after).await,
         failed => failed,
+    };
+    let ran = match ran {
+        Ok(()) if !r.filter.file_unchanged() => Err(ExecError::Changed),
+        other => other,
     };
     match (ran, transaction) {
         (Ok(()), Some(_)) => {

@@ -291,6 +291,35 @@ pub(super) fn stamped_as(r: Replaces, before: Option<&Stamped>, path: &std::path
     Replaces { file, ..r }
 }
 
+/// `inner` with one more question before `COMMIT`: whether the system still says of the file at
+/// `path` what it said as its stamp's hash began ([`Seen`]). A write while the run read it (or
+/// while `pg_restore` read it) moves its change time: the run rolls back.
+pub(super) struct Unchanged<'a> {
+    pub inner: &'a mut dyn dbee_dump::exec::Filter,
+    pub before: Option<&'a Stamped>,
+    pub path: &'a std::path::Path,
+}
+
+impl dbee_dump::exec::Filter for Unchanged<'_> {
+    fn statement(&mut self, st: &dbee_sql::splitter::Statement) -> dbee_sql::dumpfilter::Verdict {
+        self.inner.statement(st)
+    }
+    fn line(&mut self, l: &dbee_sql::splitter::Line) -> dbee_sql::dumpfilter::Verdict {
+        self.inner.line(l)
+    }
+    fn before_commit(&mut self) -> Vec<(u64, Vec<u8>)> {
+        self.inner.before_commit()
+    }
+    fn session(&mut self, sql_mode: &str, charsets: &[&str]) -> Result<(), String> {
+        self.inner.session(sql_mode, charsets)
+    }
+    fn file_unchanged(&mut self) -> bool {
+        let Some(before) = self.before else { return false };
+        let now = std::fs::File::open(self.path).ok().and_then(|f| f.metadata().ok()).map(|m| seen_of(&m));
+        self.inner.file_unchanged() && now == Some(before.seen)
+    }
+}
+
 /// Refuses unless `now` (what the replace reads in its transaction, `None` when it could not be
 /// read) gives the token the user confirmed; the refusal names what differs when dbee still has
 /// the inspection that gave the token.

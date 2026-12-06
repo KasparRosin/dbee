@@ -207,7 +207,8 @@ async fn run(plan: Replace, side: SideConnect, stop: &Stop, progress: &Progress)
         rows: Some(Rows { schema: &schema, tables: &tables, sequences: &p.sequences }),
     });
     let gate = ApplyGate::default();
-    let x = Exec { conn: conn.as_ref(), file: &plan.path, maker, filter: &mut filter, progress, gate: &gate };
+    let mut checked = hold::Unchanged { inner: &mut filter, before: stamp.as_ref(), path: &plan.path };
+    let x = Exec { conn: conn.as_ref(), file: &plan.path, maker, filter: &mut checked, progress, gate: &gate };
     let mut running = std::pin::pin!(exec::run_begun(x, &before, &after));
     let ran = tokio::select! {
         biased;
