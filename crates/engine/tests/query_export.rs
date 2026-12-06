@@ -637,8 +637,9 @@ fn repeated_column_names_are_renamed_in_json_jsonl_and_sql() {
                 assert_eq!(done["warnings"], json!([]), "{name}: {done}");
                 continue;
             }
-            assert_eq!(done["warnings"][0]["code"], "columnRenamed", "{name} {format}: {done}");
-            assert_eq!(done["warnings"][0]["object"], "a_3", "{name} {format}: {done}");
+            // MySQL's SQL file may also say its zone cannot be named (`zoneNotNamed`).
+            let renamed = done["warnings"].as_array().unwrap().iter().find(|w| w["code"] == "columnRenamed").cloned().unwrap_or_default();
+            assert_eq!(renamed["object"], "a_3", "{name} {format}: {done}");
             // Each key once, in the result's order, with its own value (a number, or on SQLite,
             // where an expression has no declared type, its text).
             let pairs = |row: &Json| -> Vec<(String, String)> {
@@ -888,6 +889,51 @@ fn a_sql_rerun_runs_in_the_tabs_time_zone() {
         assert_eq!(same, loaded, "{name}: the same instants and the same computed value");
         query(s, "SET time_zone = 'SYSTEM'");
         again(s, &big(t, "id", 10_001));
+        let path = folder.0.join("sys.sql");
+        let done = run(s, "query.export", json!({ "path": path, "format": "sql", "sqlTable": "x" }));
+        assert!(done["warnings"].as_array().unwrap().iter().any(|w| w["code"] == "zoneNotNamed"), "{name}: {done}");
+        assert!(std::fs::read_to_string(&path).unwrap().starts_with("-- dbee rows export (MySQL)\nINSERT INTO "), "{name}");
+    });
+}
+
+/// MySQL and MariaDB: a result held in memory was printed in the tab's time zone, so its SQL file
+/// names that zone, and a session in UTC loads its `TIMESTAMP` values as the same instants. The
+/// server's own zone (`SYSTEM`) cannot be named, nor a zone the tab may have left since the
+/// result was made: the result says so.
+#[test]
+fn a_held_sql_file_names_the_zone_its_values_are_in() {
+    dbee_testkit::require_testdb!();
+    common::for_each_engine(|t, s| {
+        if !is_mysql_family(t) {
+            return;
+        }
+        let name = t.name();
+        let back = unique("qexport_heldzone_back");
+        let _back = scratch_table(t, &back, "CREATE TABLE {t} (id INT PRIMARY KEY, ts TIMESTAMP NULL)");
+        query(s, "SET time_zone = '+05:45'");
+        let select = format!("SELECT id, FROM_UNIXTIME(1735689600 + id) AS ts FROM {}.big_rows WHERE id <= 3 ORDER BY id", t.schema("shop"));
+        let r = again(s, &select);
+        assert_eq!(r["results"][0]["complete"], true, "{name}: {r}");
+        let folder = Folder::new();
+        let path = folder.0.join("held.sql");
+        let done = run(s, "query.export", json!({ "path": path, "format": "sql", "sqlTable": back }));
+        assert_eq!((&done["rows"], &done["scope"]), (&json!(3), &json!("all")), "{name}: {done}");
+        assert_eq!(done["warnings"], json!([]), "{name}");
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.starts_with("-- dbee rows export (MySQL)\nSET time_zone = '+05:45';\nINSERT INTO "), "{name}: {text}");
+        if let Err(e) = t.sql(&format!("SET time_zone = '+00:00'; USE scratch;\n{text}")) {
+            panic!("{name}: the file does not load: {e}");
+        }
+        let same = q(t, &format!("SELECT count(*) FROM scratch.{back} WHERE UNIX_TIMESTAMP(ts) = 1735689600 + id"));
+        assert_eq!(same, "3", "{name}: the same instants");
+        // The zone changed after the result: the file cannot say which zone its values are in.
+        again(s, &format!("{select}; SET time_zone = '+01:00'"));
+        let path = folder.0.join("moved.sql");
+        let done = run(s, "query.export", json!({ "path": path, "format": "sql", "sqlTable": "x", "result": 0 }));
+        assert!(done["warnings"].as_array().unwrap().iter().any(|w| w["code"] == "zoneNotNamed"), "{name}: {done}");
+        assert!(std::fs::read_to_string(&path).unwrap().starts_with("-- dbee rows export (MySQL)\nINSERT INTO "), "{name}");
+        query(s, "SET time_zone = 'SYSTEM'");
+        again(s, &select);
         let path = folder.0.join("sys.sql");
         let done = run(s, "query.export", json!({ "path": path, "format": "sql", "sqlTable": "x" }));
         assert!(done["warnings"].as_array().unwrap().iter().any(|w| w["code"] == "zoneNotNamed"), "{name}: {done}");

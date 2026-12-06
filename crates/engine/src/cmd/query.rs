@@ -463,16 +463,17 @@ async fn run_statements(via: Via, text: String, ranges: Vec<Range<usize>>, setup
             }
             let limits = Limits { max_rows: if left == 0 { 0 } else { RUN_LIMITS.max_rows }, max_bytes: left };
             let sent = Instant::now();
-            let ran_one = run_one(conn.as_ref(), sql, limits, &stop).await;
+            let ran_one = jobs::stoppable(conn.canceller(), conn.run_holding_literals(sql, limits), &stop).await;
             let ms = ms_since(sent);
             if dbee_sql::rerun::changes_session(setup.dialect, sql) {
                 ran.moved = ran.moved.saturating_add(1);
             }
             match ran_one {
-                Ok(result) => {
+                Ok((result, literals)) => {
                     ran.current = ran.current.after(&result.database_after, moves);
-                    left = left.saturating_sub(dbee_driver::result_cost(&result));
+                    left = left.saturating_sub(dbee_driver::result_cost(&result)).saturating_sub(literals.as_ref().map_or(0, |l| l.cost()));
                     let mut outcome = StatementOutcome::new(range, Arc::new(result), ms).with_statement(sql);
+                    outcome.literals = literals.map(Arc::new);
                     outcome.session = ran.moved;
                     outcome.ran_in = Some(ran.current.clone());
                     ran.outcomes.push(outcome);

@@ -66,6 +66,8 @@ pub enum ReadErrorKind {
     Io(String),
     /// A byte that is not part of UTF-8 text.
     NotUtf8,
+    /// A character the file's chosen encoding (named) does not hold.
+    NotInEncoding(&'static str),
     /// The file starts with a UTF-16 byte order mark.
     Utf16,
     /// Nothing in the file: no header, no array, no object.
@@ -121,6 +123,7 @@ impl fmt::Display for ReadError {
         match &self.kind {
             K::Io(e) => return write!(f, "the file could not be read: {e}"),
             K::NotUtf8 => write!(f, "byte {} of line {} is not UTF-8 text: choose the file's encoding", self.byte, self.line)?,
+            K::NotInEncoding(name) => write!(f, "byte {} of line {} is not {name} text: choose the file's encoding", self.byte, self.line)?,
             K::Utf16 => return f.write_str("the file is UTF-16 text: choose the UTF-16 encoding"),
             K::Empty => return f.write_str("the file holds no rows and no column names"),
             K::ValueTooLong { max } => write!(f, "a value is longer than {}", size(*max))?,
@@ -231,7 +234,13 @@ impl<R: Read> Input<R> {
                     return Ok(());
                 }
                 Err(e) if e.kind() == ErrorKind::Interrupted => {}
-                Err(e) => return Err(self.error(None, ReadErrorKind::Io(e.to_string()))),
+                Err(e) => {
+                    // A decoded file's text stops where its encoding does not hold a character.
+                    if let Some(at) = e.get_ref().and_then(|inner| inner.downcast_ref::<crate::formats::encoding::NotInEncoding>()) {
+                        return Err(ReadError { row: None, line: at.line, byte: at.byte, kind: ReadErrorKind::NotInEncoding(at.encoding) });
+                    }
+                    return Err(self.error(None, ReadErrorKind::Io(e.to_string())));
+                }
             }
         }
     }

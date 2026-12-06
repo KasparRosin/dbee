@@ -882,3 +882,49 @@ fn a_quote_inside_a_version_gated_comment_that_runs_past_its_end_refused() {
         assert!(!gated_comment_misread(sql), "{sql}");
     }
 }
+
+/// MariaDB's `BEGIN NOT ATOMIC` opens a block as `BEGIN` does: the statement after it is a
+/// statement start, also after a label and with comments or line breaks between the words.
+#[test]
+fn a_statement_word_after_begin_not_atomic_refused() {
+    for sql in [
+        "CREATE PROCEDURE p() BEGIN NOT ATOMIC GRANT ALL ON *.* TO u; END",
+        "CREATE PROCEDURE p() BEGIN NOT ATOMIC KILL 1; END",
+        "CREATE PROCEDURE p() BEGIN NOT ATOMIC SET GLOBAL general_log = 1; END",
+        "CREATE EVENT e ON SCHEDULE EVERY 1 HOUR DO BEGIN NOT ATOMIC SET GLOBAL general_log = 1; END",
+        "CREATE PROCEDURE p() lbl: BEGIN NOT ATOMIC KILL 1; END",
+        "CREATE PROCEDURE p() BEGIN lbl: BEGIN NOT ATOMIC KILL 1; END; END",
+        "CREATE PROCEDURE p() BEGIN /* c */ NOT -- c\n ATOMIC\n\tKILL 1; END",
+        "CREATE PROCEDURE p() BEGIN  NOT  /*!100000 ATOMIC */ KILL 1; END",
+        "CREATE PROCEDURE p() BEGIN IF 1 THEN BEGIN NOT ATOMIC KILL 1; END; END IF; END",
+        "CREATE PROCEDURE p() BEGIN DECLARE EXIT HANDLER FOR SQLEXCEPTION BEGIN NOT ATOMIC KILL 1; END; SELECT 1; END",
+        "CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW BEGIN NOT ATOMIC KILL 1; END",
+        "CREATE FUNCTION f() RETURNS INT BEGIN NOT ATOMIC KILL 1; RETURN 1; END",
+        "BEGIN NOT ATOMIC KILL 1; END",
+    ] {
+        refused(sql);
+    }
+    passes("CREATE PROCEDURE p() BEGIN NOT ATOMIC SELECT 1; END");
+}
+
+/// A body may not set how text is read in any spelling: `@@SESSION.` and `@@LOCAL.` before the
+/// setting's name are the same setting.
+#[test]
+fn a_body_setting_a_reading_setting_by_its_scope_refused() {
+    for set in [
+        "SET @@session.sql_mode = 'ANSI_QUOTES'",
+        "SET @@local.sql_mode = 'ANSI_QUOTES'",
+        "SET @@SESSION.SQL_MODE = 'ANSI_QUOTES'",
+        "SET @@session.character_set_client = 'gbk'",
+        "SET @@local.character_set_client = 'gbk'",
+        "SET @@session.collation_connection = 'gbk_bin'",
+        "SET @@session.character_set_connection = 'gbk'",
+        "SET @a = 1, @@session.sql_mode = 'ANSI_QUOTES'",
+        "SET SESSION sql_mode = 'ANSI_QUOTES'",
+        "SET LOCAL sql_mode = 'ANSI_QUOTES'",
+    ] {
+        refused(&format!("CREATE PROCEDURE p() BEGIN {set}; END"));
+        refused(&format!("CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW {set}"));
+    }
+    passes("CREATE TRIGGER tr BEFORE UPDATE ON t FOR EACH ROW SET NEW.sql_mode = OLD.sql_mode");
+}

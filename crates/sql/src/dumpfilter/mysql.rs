@@ -215,6 +215,10 @@ fn heads(s: &Toks<'_>, body: Option<&str>) -> Vec<bool> {
         if opener || label {
             mark(k + 1, &mut head);
         }
+        // MariaDB's `BEGIN NOT ATOMIC` opens a block as `BEGIN` does.
+        if s.is(k, "BEGIN") && s.words_are(k + 1, &["NOT", "ATOMIC"]) {
+            mark(k + 3, &mut head);
+        }
         if s.words_are(k, &["HANDLER", "FOR"]) {
             // `FOR <condition>, …`: SQLSTATE [VALUE] '…', NOT FOUND, or one word or number.
             let mut i = k + 2;
@@ -256,7 +260,10 @@ fn heads_refused(s: &Toks<'_>, body: Option<&str>) -> Option<Verdict> {
                 break;
             }
             let Some(x) = s.word(j) else { continue };
-            let part = s.text(j - 1) == Some(".");
+            // A name's part after a dot is not a setting's, but after `@@SESSION.` or `@@LOCAL.`
+            // it is the session's own setting.
+            let scoped = (s.is(j.wrapping_sub(2), "SESSION") || s.is(j.wrapping_sub(2), "LOCAL")) && s.text(j.wrapping_sub(3)) == Some("@");
+            let part = s.text(j - 1) == Some(".") && !scoped;
             // `@name` is a user variable's name; `@@GLOBAL` is a scope.
             let user_variable = s.text(j - 1) == Some("@") && s.text(j.wrapping_sub(2)) != Some("@");
             if SET_WORDS.contains(&x.as_str()) && !part && !(x == "PASSWORD" && user_variable) {
