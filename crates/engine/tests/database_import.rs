@@ -3474,7 +3474,8 @@ fn wide_tables(commented: bool) -> String {
 /// with 10,500 column comments the file makes again sorted before them, a table's comment and a
 /// column comment only the database has are both in `gone` and `goneCount` is 2, before and after
 /// the confirmed replace; with 10,500 column comments only the database has, `goneCount` is
-/// 10,500 and `gone` lists the first of them.
+/// 10,500 and `gone` lists the first of them; a change past the listed ones (the count the same)
+/// refuses a replace confirmed before it.
 #[test]
 fn gone_counts_everything_however_much_the_file_makes_again() {
     require_testdb!();
@@ -3507,12 +3508,11 @@ fn gone_counts_everything_however_much_the_file_makes_again() {
         assert_eq!(r["goneCount"], json!(10_500), "{}", server.name);
         assert_eq!(r["gone"].as_array().map(Vec::len), Some(100), "{}", server.name);
         assert_eq!(r["gone"][0]["table"], json!("sc.w1"), "{}", server.name);
-        // One more comment past the listed ones changes what was confirmed.
+        // A comment past the listed ones changed, the count the same: what was confirmed changed.
         psql_on(server, &src, "COMMENT ON COLUMN sc.w7.c1500 IS 'changed'");
-        psql_on(server, &src, "COMMENT ON COLUMN sc.w7.c1499 IS NULL");
         import_err(&mut s, json!({ "path": path, "into": "replace", "confirmed": r["token"] }));
         let again = facts(&mut s, &path)["replaces"].clone();
-        assert_eq!(again["goneCount"], json!(10_499), "{}", server.name);
+        assert_eq!((&again["goneCount"], &again["gone"]), (&r["goneCount"], &r["gone"]), "{}", server.name);
         assert_ne!(again["token"], r["token"], "{}", server.name);
     }
 }
