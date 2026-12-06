@@ -189,7 +189,7 @@ fn new_database_on_each_mysql_family_server() {
 }
 
 /// Every option set of each tool of the machine, from every server it can dump, into a new
-/// database on that server: each loads.
+/// database on that server: each loads, but for the combinations the end of the test names.
 #[test]
 fn default_files_of_every_tool_load() {
     require_testdb!();
@@ -200,6 +200,7 @@ fn default_files_of_every_tool_load() {
     let options: [&[&str]; 4] =
         [&[], &["--single-transaction", "--routines", "--events"], &["--skip-extended-insert", "--hex-blob"], &["--routines", "--databases"]];
     let mut loaded = 0;
+    let mut failed: Vec<String> = Vec::new();
     for server in servers() {
         let mut s = on(server);
         let (n, _drop, _one) = names(server, 1 + tools.len() * options.len());
@@ -224,7 +225,11 @@ fn default_files_of_every_tool_load() {
                     // Another family's tool may write what this server cannot read (a collation,
                     // a clause): a server's own refusal, and nothing left.
                     Err(e) if e.code() == "server" && !tool.ends_with(if server.kind == Kind::MariaDb { "mariadb-dump" } else { "mysqldump" }) => {
-                        eprintln!("{} {o:?} into {}: {e}", tool.display(), server.name);
+                        let code = e.data()["serverCode"].as_str().unwrap_or("").to_owned();
+                        eprintln!("CROSS {} {o:?} into {}: [{code}] {e}", tool.display(), server.name);
+                        failed.push(format!("{} {} {code}", tool.file_name().unwrap().to_string_lossy(), server.name));
+                        // The file was made from this very server: no version is named as the reason.
+                        assert!(!e.to_string().contains("this server is"), "{e}");
                         assert!(!databases(server).contains(new));
                     }
                     Err(e) => panic!("{} {o:?} on {}: {e} [{}] {}", tool.display(), server.name, e.code(), e.data()),
@@ -233,6 +238,12 @@ fn default_files_of_every_tool_load() {
         }
     }
     assert!(loaded >= 20, "{loaded} files loaded");
+    // MySQL's mysqldump does not know MariaDB's sequences: it writes the table whose default
+    // reads one, but not the sequence, so MariaDB refuses that table (1146). Every other
+    // combination of tool and server loads.
+    failed.sort();
+    failed.dedup();
+    assert_eq!(failed, ["mysqldump mariadb1011 1146", "mysqldump mariadbnew 1146"]);
 }
 
 /// The same import through the test sshd.
@@ -439,5 +450,53 @@ fn bodies_with_unquoted_names_like_reset_and_password_import() {
         };
         assert_eq!(call(new), call(source), "{}", server.name);
         assert!(call(new).starts_with("new"), "{}", server.name);
+    }
+}
+
+/// The ids of the server's sessions, but this query's own.
+fn session_ids(server: &Server) -> Vec<String> {
+    let all = dbee_testkit::mysql(server, "SELECT id FROM information_schema.processlist WHERE id <> CONNECTION_ID()").unwrap();
+    all.lines().map(str::to_owned).collect()
+}
+
+/// The connection that made the new database is ended by the server while the file loads, and a
+/// later statement of the file fails: the import fails with the server's words for that
+/// statement, and the new database is still dropped (through a connection opened again for it).
+#[test]
+fn control_connection_killed_during_the_load_leaves_nothing() {
+    require_testdb!();
+    for server in servers() {
+        let mut s = on(server);
+        let (n, _drop, _one) = names(server, 1);
+        let new = &n[0];
+        let path = file(&s, "killed.sql");
+        let body = "CREATE TABLE t (a INT);\nDELIMITER ;;\nCREATE TRIGGER slow BEFORE INSERT ON t FOR EACH ROW SET NEW.a = NEW.a + SLEEP(3) ;;\nDELIMITER ;\nINSERT INTO t VALUES (1);\nINSERT INTO missing VALUES (2);\n";
+        std::fs::write(&path, mysqldump_file(body)).unwrap();
+        let before = session_ids(server);
+        let job = match s.execute("database.import", json!({ "path": path, "into": "new", "name": new })) {
+            Ok(Outcome::Started(job)) => job,
+            other => panic!("not started: {other:?}"),
+        };
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let inserting = format!("SELECT id FROM information_schema.processlist WHERE db = '{new}' AND info LIKE 'INSERT%'");
+        let load = loop {
+            let id = dbee_testkit::mysql(server, &inserting).unwrap();
+            if !id.trim().is_empty() {
+                break id.trim().to_owned();
+            }
+            assert!(Instant::now() < deadline, "{}: the load never reached the insert", server.name);
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        let control: Vec<String> = session_ids(server).into_iter().filter(|id| !before.contains(id) && *id != load).collect();
+        assert!(!control.is_empty(), "{}: the control connection is listed", server.name);
+        for id in &control {
+            dbee_testkit::mysql(server, &format!("KILL {id}")).unwrap();
+        }
+        let e = s.wait(job, T).unwrap_err();
+        assert_eq!(e.code(), "server", "{}: {e} {}", server.name, e.data());
+        assert!(e.to_string().contains("missing"), "{}: the user reads the failing statement's words: {e}", server.name);
+        assert!(!databases(server).contains(new), "{}: the new database was dropped", server.name);
+        assert_eq!(sessions_on(server, new), "", "{}: no session is left on it", server.name);
+        assert_eq!(s.inspect()["transfers"], json!([]));
     }
 }

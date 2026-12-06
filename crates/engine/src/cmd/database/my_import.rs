@@ -8,6 +8,11 @@
 //! cancelled. A cancel stops the running statement and then ends the load connection by its id
 //! (`KILL`) before the drop, so no statement of the file runs after it. When the control
 //! connection itself was lost meanwhile, the drop goes through a new one.
+//!
+//! When dbee itself ends between the `CREATE DATABASE` and the drop (a crash, a killed process,
+//! the machine off), the new database stays, part loaded, under the name the user gave. It is
+//! not looked for at the next connect: nothing but that name tells it from a database the user
+//! made, and dropping a database on a guess could take one in use. The user drops it.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -118,27 +123,35 @@ async fn run(plan: NewDatabase, sides: [SideConnect; 3], stop: &Stop, progress: 
 }
 
 /// Drops the new database of a failed load, first ending the load connection (`load_id`) if it
-/// is still there. A control connection that was lost meanwhile is opened again for it.
+/// is still there. When the control connection fails at it (the server ended it meanwhile, which
+/// the client learns only when it next speaks), the two run again on a connection opened for it.
 async fn drop_new(name: &str, browse: Arc<dyn Connection>, reconnect: SideConnect, load_id: Option<u64>) {
-    let drop = format!("DROP DATABASE IF EXISTS {}", quoted(name));
-    let mut conn = browse;
-    if conn.is_closed() {
-        // The job's stop is set on a cancel; the drop must still connect.
-        match reconnect.open(Purpose::Browse, &Stop::default()).await {
-            Ok(c) => conn = c,
-            Err(e) => {
-                log::warn!("the new database of a failed import could not be dropped: no connection ({})", e.into_db_error());
-                return;
-            }
+    if !browse.is_closed() && end_and_drop(browse.as_ref(), name, load_id).await.is_ok() {
+        return;
+    }
+    // The job's stop is set on a cancel; the drop must still connect.
+    let conn = match reconnect.open(Purpose::Browse, &Stop::default()).await {
+        Ok(c) => c,
+        Err(e) => {
+            log::warn!("the new database of a failed import could not be dropped: no connection ({})", e.into_db_error());
+            return;
         }
-    }
-    if let Some(id) = load_id {
-        // Unknown thread when it has ended already: nothing to end.
-        let _ = conn.run_untyped(&format!("KILL {id}"), QUERY_LIMITS).await;
-    }
-    if let Err(d) = conn.run_untyped(&drop, QUERY_LIMITS).await {
+    };
+    if let Err(d) = end_and_drop(conn.as_ref(), name, load_id).await {
         log::warn!("the new database of a failed import could not be dropped: {}", d.code());
     }
+}
+
+/// `KILL <load_id>` (an unknown thread is one that has ended already: nothing to end), then
+/// `DROP DATABASE IF EXISTS`.
+async fn end_and_drop(conn: &dyn Connection, name: &str, load_id: Option<u64>) -> Result<(), dbee_driver::DbError> {
+    if let Some(id) = load_id
+        && let Err(e) = conn.run_untyped(&format!("KILL {id}"), QUERY_LIMITS).await
+        && conn.is_closed()
+    {
+        return Err(e);
+    }
+    conn.run_untyped(&format!("DROP DATABASE IF EXISTS {}", quoted(name)), QUERY_LIMITS).await.map(|_| ())
 }
 
 /// Every database of the server the login can see.
@@ -283,9 +296,16 @@ fn failed(e: ExecError, plan: &NewDatabase, facts: &Inspected, browse: &dyn Conn
 /// The file's server and this one, `("MySQL 8.0.46", "MySQL 5.7.44")`, when they differ.
 fn versions(facts: &Inspected, browse: &dyn Connection) -> Option<(String, String)> {
     let info = browse.info();
-    let file = format!("{} {}", facts.engine?, facts.server_version.as_deref()?);
-    let server = format!("{} {}", info.product, info.version);
+    let file = format!("{} {}", facts.engine?, plain_version(facts.server_version.as_deref()?));
+    let server = format!("{} {}", info.product, plain_version(&info.version));
     (file != server).then_some((file, server))
+}
+
+/// A server's version number without what MySQL's tools and MariaDB put around it:
+/// `5.5.5-10.11.19-MariaDB-ubu2204` (MariaDB as `mysqldump` reads it) is `10.11.19`.
+fn plain_version(v: &str) -> &str {
+    let v = v.strip_prefix("5.5.5-").unwrap_or(v);
+    v.split('-').next().unwrap_or(v)
 }
 
 /// A database the import made is dropped here, never one that was there before: `CREATE
@@ -304,5 +324,12 @@ mod tests {
         assert!(check_name("a/b").is_err());
         assert!(check_name("a.b").is_err());
         assert_eq!(quoted("a`b"), "`a``b`");
+    }
+
+    #[test]
+    fn a_version_as_the_tools_write_it_is_the_servers_number() {
+        assert_eq!(plain_version("5.5.5-10.11.19-MariaDB-ubu2204"), "10.11.19");
+        assert_eq!(plain_version("13.0.2-MariaDB-ubu2604"), "13.0.2");
+        assert_eq!(plain_version("8.0.46"), "8.0.46");
     }
 }
