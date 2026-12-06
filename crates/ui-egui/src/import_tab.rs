@@ -11,6 +11,9 @@
 //! choice (STOP, UPDATE, SKIP, none chosen at first) or what stands in its place, the rows shown
 //! of the file's, CANCEL and IMPORT. What stops the import is said on the page and on IMPORT's
 //! hover; at 640 × 420 the note line and the band come before the grid, so they show unscrolled.
+//! The bottom bar is pinned to the page's foot; what is above it scrolls as one page when the
+//! window is too short for it and for the grid's header and three rows, which the grid never
+//! gives up.
 //!
 //! Everything the page says of the file is the engine's draft (`ImportDraft`): the window works out
 //! nothing the engine does. Each choice reruns `import.preview` with the whole matching as
@@ -59,6 +62,10 @@ use crate::tree::thousands;
 const COLUMN_MIN_W: f32 = 96.0;
 /// The FROM row's height, its dropdowns centred in it.
 const FROM_ROW_H: f32 = 36.0;
+/// FILE is never narrower than this; the file's facts beside it give way first.
+const FILE_LEAST_W: f32 = 160.0;
+/// The grid is never shorter than its header and this many rows: a shorter page scrolls.
+const GRID_LEAST_ROWS: f32 = 3.0;
 /// The row-number gutter, where the FROM row's label stands.
 const GUTTER_W: f32 = 48.0;
 /// Between a label and its dropdown, and between the read-as pairs.
@@ -460,7 +467,39 @@ pub(crate) fn show(app: &mut DbeeApp, ui: &mut egui::Ui, id: TabId) -> bool {
         let body = ui.available_rect_before_wrap();
         let mut ui = ui.new_child(UiBuilder::new().id_salt(("dbee-import", id.0)).max_rect(body).layout(Layout::top_down(Align::Min)));
         ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
-        ui.scope(|ui| {
+        // The bottom bar is pinned to the page's foot, so IMPORT is in view however short the
+        // window; on a page too narrow for the same-key choice beside ROWS, CANCEL and IMPORT, the
+        // choice takes a line of its own above them. Everything above it scrolls as one page.
+        let draft = tab.draft.as_deref();
+        let bottom_h = match (draft, said.as_ref()) {
+            (Some(_), Some(s)) if bottom_width(&ui, s, &run) > body.width() => 2.0 * BAR_H,
+            (Some(_), Some(_)) => BAR_H,
+            _ => 0.0,
+        };
+        let split = (body.bottom() - bottom_h).max(body.top());
+        let page_h = split - body.top();
+        let names = page.names.clone();
+        let table_name = page.table.clone().unwrap_or_default();
+        let base = |draft: &ImportDraft, said: &Said| {
+            let mut p = read_as(draft);
+            p["tab"] = json!(id.0);
+            p["path"] = json!(draft.path);
+            match &draft.new_table {
+                Some(nt) => {
+                    p["newColumns"] = new_columns(nt, &names, None);
+                    p["addId"] = json!(nt.add_id);
+                    p["table"] = json!(table_name.trim());
+                }
+                None => p["columns"] = columns(said, None),
+            }
+            p
+        };
+        let mut top =
+            ui.new_child(UiBuilder::new().max_rect(Rect::from_min_max(body.min, pos2(body.right(), split))).layout(Layout::top_down(Align::Min)));
+        top.spacing_mut().item_spacing = vec2(0.0, 0.0);
+        ScrollArea::vertical().id_salt(("import-page-scroll", id.0)).auto_shrink([false, false]).show(&mut top, |ui| {
+            ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+            let start = ui.cursor().top();
             // ---- the file bar
             let mut choose = false;
             let mut enter = false;
@@ -472,9 +511,12 @@ pub(crate) fn show(app: &mut DbeeApp, ui: &mut egui::Ui, id: TabId) -> bool {
                 ui.add_space(LABEL_GAP);
                 // While the preview is read again the fact says so; the draft's facts come back with it.
                 let facts = said.as_ref().filter(|_| !stale).map(|s| if busy { "Reading…" } else { s.facts.as_str() });
-                let facts_w = facts.map_or(0.0, |f| ui.painter().layout_job(Text::Label.job(f, t.text_muted)).size().x);
-                let choose_w = BoxButton::outline("Choose").width(ui);
-                let w = (ui.available_width() - choose_w - BUTTON_GAP - facts_w - PAIR_GAP).max(120.0);
+                let facts_w = |f: &str| ui.painter().layout_job(Text::Label.job(f, t.text_muted)).size().x + PAIR_GAP;
+                let room = ui.available_width() - BoxButton::outline("Choose").width(ui) - BUTTON_GAP;
+                // The facts stand beside FILE while FILE keeps its least width; a narrower page
+                // leaves them out: ROWS and the grid say them.
+                let facts = facts.filter(|f| room - facts_w(f) >= FILE_LEAST_W);
+                let w = (room - facts.map_or(0.0, facts_w)).max(FILE_LEAST_W);
                 let r =
                     ui.add(Input::data(&mut page.file).error(page.file_error.is_some()).desired_width(w).id(egui::Id::new(("import-file", id.0))));
                 tags.tag_value("import-file", &r, page.file.as_str());
@@ -522,22 +564,6 @@ pub(crate) fn show(app: &mut DbeeApp, ui: &mut egui::Ui, id: TabId) -> bool {
                 });
                 return;
             };
-            let names = page.names.clone();
-            let table_name = page.table.clone().unwrap_or_default();
-            let base = || {
-                let mut p = read_as(draft);
-                p["tab"] = json!(id.0);
-                p["path"] = json!(draft.path);
-                match &draft.new_table {
-                    Some(nt) => {
-                        p["newColumns"] = new_columns(nt, &names, None);
-                        p["addId"] = json!(nt.add_id);
-                        p["table"] = json!(table_name.trim());
-                    }
-                    None => p["columns"] = columns(said, None),
-                }
-                p
-            };
             // ---- the read-as row: its pairs go on as many lines as the page's width needs
             let pairs: Vec<ReadAs> = READ_AS.into_iter().filter(|p| draft.format == FileFormat::Csv || *p != ReadAs::Delimiter).collect();
             let widths: Vec<f32> =
@@ -552,7 +578,7 @@ pub(crate) fn show(app: &mut DbeeApp, ui: &mut egui::Ui, id: TabId) -> bool {
                             ui.label(Text::Label.rich(pair.label()).color(t.text_muted));
                             ui.add_space(LABEL_GAP);
                             if let Some(p) = read_as_pair(ui, id, *pair, draft, tags) {
-                                let mut params = base();
+                                let mut params = base(draft, said);
                                 params[pair.param()] = json!(p);
                                 asked.push(Asked::Preview(params));
                             }
@@ -602,21 +628,20 @@ pub(crate) fn show(app: &mut DbeeApp, ui: &mut egui::Ui, id: TabId) -> bool {
                 let shown = band.show(ui, egui::Id::new(("import-band", id.0)));
                 tags.tag_value("import-band", &shown.response, json!({ "heading": heading, "message": message }));
             }
-            // ---- the bottom bar, laid out from the bottom so the grid takes the rest
-            // On a page too narrow for the same-key choice beside ROWS, CANCEL and IMPORT, the
-            // choice takes a line of its own above them.
-            let rest = ui.available_rect_before_wrap();
-            let rows = if bottom_width(ui, said, &run) > rest.width() { 2.0 } else { 1.0 };
-            let split = (rest.bottom() - rows * BAR_H).max(rest.top());
-            let mut bottom = ui.new_child(
-                UiBuilder::new().max_rect(Rect::from_min_max(pos2(rest.left(), split), rest.max)).layout(Layout::left_to_right(Align::Center)),
-            );
-            bottom_bar(&mut bottom, page, said, (busy, &run), tags, &mut asked, base);
-            // ---- the grid with its FROM row
-            let mut grid =
-                ui.new_child(UiBuilder::new().max_rect(Rect::from_min_max(rest.min, pos2(rest.right(), split))).layout(Layout::top_down(Align::Min)));
+            // ---- the grid with its FROM row: the room left above the bottom bar, never less than
+            // its header and three rows; a page too short for that scrolls to it.
+            let from_row = if draft.new_table.is_none() { FROM_ROW_H } else { 0.0 };
+            let room = (page_h - (ui.cursor().top() - start)).max(from_row + GRID_HEADER_H + GRID_LEAST_ROWS * ROW_H);
+            let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), room), Sense::hover());
+            let mut grid = ui.new_child(UiBuilder::new().max_rect(rect).layout(Layout::top_down(Align::Min)));
             grid_part(&mut grid, id, draft, said, busy || running || stale, tags, &mut asked);
         });
+        // ---- the bottom bar
+        if let (Some(draft), Some(said)) = (draft, said.as_ref()) {
+            let foot = Rect::from_min_max(pos2(body.left(), split), body.max);
+            let mut bottom = ui.new_child(UiBuilder::new().max_rect(foot).layout(Layout::left_to_right(Align::Center)));
+            bottom_bar(&mut bottom, page, said, (busy, &run), tags, &mut asked, || base(draft, said));
+        }
     }
     for a in asked {
         match a {
@@ -783,6 +808,20 @@ const COLUMNS_NAME_W: f32 = 200.0;
 const COLUMNS_TYPE_W: f32 = 160.0;
 const COLUMNS_KEY_W: f32 = 32.0;
 const COLUMNS_INCLUDE_W: f32 = 32.0;
+/// On a narrow page NAME and then TYPE give way down to these, so FROM FILE keeps
+/// [`COLUMNS_FROM_LEAST_W`] as long as it can; TYPE keeps room for a name such as `DATETIME(6)`.
+const COLUMNS_NAME_NARROW_W: f32 = 96.0;
+const COLUMNS_TYPE_NARROW_W: f32 = 112.0;
+const COLUMNS_FROM_LEAST_W: f32 = 80.0;
+
+/// NAME's and TYPE's widths on a COLUMNS row `room` wide: their full widths while FROM FILE keeps
+/// its least width; a narrower page shrinks NAME first, then TYPE, neither below its narrow width.
+fn columns_widths(room: f32) -> (f32, f32) {
+    let left = room - COLUMNS_KEY_W - COLUMNS_INCLUDE_W - 32.0 - 2.0 * BUTTON_GAP - COLUMNS_FROM_LEAST_W;
+    let name = (left - COLUMNS_TYPE_W).clamp(COLUMNS_NAME_NARROW_W, COLUMNS_NAME_W);
+    let ty = (left - name).clamp(COLUMNS_TYPE_NARROW_W, COLUMNS_TYPE_W);
+    (name, ty)
+}
 
 /// A new table's name row (`TABLE public.` and the name) and its COLUMNS: per file column KEY (at
 /// most one, a click on the one on turns it off), INCLUDE, NAME, TYPE (the engine's names) and the
@@ -825,14 +864,15 @@ fn new_table_part(
         });
     });
     // COLUMNS: its header, then a row per column.
+    let (name_w, type_w) = columns_widths(ui.available_width() - 2.0 * FILTER_BAR_PAD_X);
     let (head, _) = ui.allocate_exact_size(vec2(ui.available_width(), GRID_HEADER_H), Sense::hover());
     ui.painter().rect_filled(head, 0.0, t.fill);
     let mut x = head.left() + FILTER_BAR_PAD_X;
     for (words, w) in [
         ("Key", COLUMNS_KEY_W),
         ("Include", COLUMNS_INCLUDE_W + 32.0),
-        ("Name", COLUMNS_NAME_W + BUTTON_GAP),
-        ("Type", COLUMNS_TYPE_W + BUTTON_GAP),
+        ("Name", name_w + BUTTON_GAP),
+        ("Type", type_w + BUTTON_GAP),
         ("From file", 0.0),
     ] {
         let g = ui.painter().layout_job(Text::Label.job(words, t.text_muted));
@@ -906,11 +946,7 @@ fn new_table_part(
                 if let Some(name) = page.names.get_mut(n) {
                     let empty = name.trim().is_empty();
                     let twice = c.include && c.problem.as_ref().is_some_and(|p| p.code == "nameTwice");
-                    let r = ui.add(Input::data(name).error(empty || twice).desired_width(COLUMNS_NAME_W).id(egui::Id::new((
-                        "newtable-col-name",
-                        id.0,
-                        n,
-                    ))));
+                    let r = ui.add(Input::data(name).error(empty || twice).desired_width(name_w).id(egui::Id::new(("newtable-col-name", id.0, n))));
                     tags.tag_value(&format!("newtable-col-name-{n}"), &r, name.as_str());
                     send = r.lost_focus() && name.trim() != c.name && !name.trim().is_empty();
                 }
@@ -919,7 +955,7 @@ fn new_table_part(
                 }
                 ui.add_space(BUTTON_GAP);
                 let mut chosen = None;
-                let r = Dropdown::new(("newtable-col-type", id.0, n), &c.r#type).width(COLUMNS_TYPE_W).show(ui, |ui| {
+                let r = Dropdown::new(("newtable-col-type", id.0, n), &c.r#type).width(type_w).show(ui, |ui| {
                     for ty in &nt.type_choices {
                         let item = ui.add(Item::new(ty).choice(Some(*ty == c.r#type)));
                         tags.tag(&format!("newtable-col-type-{n}-{ty}"), &item);
