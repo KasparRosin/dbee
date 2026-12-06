@@ -1,0 +1,374 @@
+//! `database.import {into: "replace"}` on an open SQLite database: a dump of the `sqlite3`
+//! shell's `.dump` or of dbee's own export replaces the objects the file makes, in one
+//! `BEGIN IMMEDIATE` on dbee's own connection to the file, and leaves everything else of the
+//! database as it was. A failure, a refusal or a cancel leaves the whole database as it was:
+//! each test compares the file's whole content before and after. Every file lives in the test
+//! session's own home.
+#![cfg(unix)]
+
+mod common;
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use common::{T, TestSession, open, save, session};
+use dbee_config::{ConnectionConfig, DbKind};
+use dbee_engine::{EngineError, Json};
+use serde_json::json;
+
+/// The open database: two tables the file replaces, one it does not know, with a counter, a view
+/// on it and a key into a replaced table.
+const TARGET: &str = "CREATE TABLE parent(id INTEGER PRIMARY KEY, name TEXT NOT NULL);\
+    CREATE TABLE child(id INTEGER PRIMARY KEY AUTOINCREMENT, parent INTEGER REFERENCES parent(id), note TEXT);\
+    INSERT INTO parent VALUES (1, 'old one'), (5, 'old five');\
+    INSERT INTO child(parent, note) VALUES (1, 'old child');\
+    CREATE TABLE kept(k INTEGER PRIMARY KEY AUTOINCREMENT, v TEXT, p INTEGER REFERENCES parent(id));\
+    INSERT INTO kept(v, p) VALUES ('mine', 1), ('mine too', NULL);\
+    DELETE FROM kept WHERE k = 2;\
+    CREATE VIEW kept_view AS SELECT v FROM kept;\
+    CREATE VIEW kept_named AS SELECT k.v, p.name FROM kept k JOIN parent p ON p.id = k.p;\
+    PRAGMA user_version = 3;";
+
+/// What the file was dumped from: the same two tables, other columns and rows, an index, a view
+/// and a trigger.
+const SOURCE: &str = "CREATE TABLE parent(id INTEGER PRIMARY KEY, name TEXT NOT NULL, extra TEXT);\
+    CREATE TABLE child(id INTEGER PRIMARY KEY AUTOINCREMENT, parent INTEGER REFERENCES parent(id), note TEXT, data BLOB);\
+    INSERT INTO parent VALUES (1, 'one', 'x'), (2, 'two''s', NULL);\
+    INSERT INTO child(parent, note, data) VALUES (1, 'a' || char(10) || 'b', X'00ff'), (2, 'semi; colon', NULL), (2, NULL, X'');\
+    CREATE INDEX child_parent ON child(parent);\
+    CREATE VIEW named AS SELECT c.id, p.name FROM child c JOIN parent p ON p.id = c.parent;\
+    CREATE TRIGGER child_touch AFTER UPDATE ON child BEGIN UPDATE child SET note = 'touched' WHERE id = new.id; END;";
+
+fn shell(sqlite3: &Path, db: &Path, command: &str) -> String {
+    let out = Command::new(sqlite3).arg(db).arg(command).output().unwrap();
+    assert!(out.status.success(), "sqlite3 {command}: {}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8(out.stdout).unwrap()
+}
+
+/// The database's whole content: the shell's dump, its user version, every counter.
+fn content(sqlite3: &Path, db: &Path) -> String {
+    format!("{}\n{}", shell(sqlite3, db, ".dump"), shell(sqlite3, db, "PRAGMA user_version"))
+}
+
+/// A session with the target database open (made from `target`) and the source's shell dump
+/// beside it: the session, the target, the dump.
+fn with_target(sqlite3: &Path, target: &str) -> (TestSession, PathBuf, PathBuf) {
+    let mut s = session();
+    let dir = s.home.home.join("dbs");
+    std::fs::create_dir_all(&dir).unwrap();
+    let src = dir.join("source.sqlite");
+    shell(sqlite3, &src, SOURCE);
+    let dump = dir.join("source.sql");
+    std::fs::write(&dump, shell(sqlite3, &src, ".dump")).unwrap();
+    let db = dir.join("target.sqlite");
+    shell(sqlite3, &db, target);
+    let id =
+        save(&mut s, ConnectionConfig { name: "target".into(), kind: DbKind::Sqlite, file: Some(db.clone()), ..ConnectionConfig::default() }, None);
+    open(&mut s, json!({ "id": id }));
+    (s, db, dump)
+}
+
+fn replace(s: &mut TestSession, path: &Path) -> Result<Json, EngineError> {
+    s.run_blocking("database.import", json!({ "path": path, "into": "replace" }), T)
+}
+
+fn names(v: &Json) -> Vec<String> {
+    let mut out: Vec<String> = v.as_array().unwrap_or_else(|| panic!("not a list: {v}")).iter().map(|n| n.as_str().unwrap().to_owned()).collect();
+    out.sort();
+    out
+}
+
+#[track_caller]
+fn refused(r: Result<Json, EngineError>, what: &str) -> EngineError {
+    match r {
+        Ok(done) => panic!("{what}: replaced: {done}"),
+        Err(e) => e,
+    }
+}
+
+/// The shell's dump, dbee's own export and that export gzipped each replace the tables, index,
+/// view and trigger the file makes, with the file's rows; the table the file does not know keeps
+/// its rows, its counter, its views and its key into a replaced table.
+#[test]
+fn a_dump_replaces_what_it_makes_and_keeps_the_rest() {
+    let sqlite3 = dbee_testkit::require_tool!(dbee_testkit::on_path("sqlite3"), "sqlite3");
+    let (s, _db, shell_dump) = with_target(&sqlite3, TARGET);
+    let dir = shell_dump.parent().unwrap().to_path_buf();
+    // dbee's own export of the source, from a session of its own.
+    let ours = dir.join("dbee.sql");
+    {
+        let mut src = session();
+        let id = save(
+            &mut src,
+            ConnectionConfig { name: "source".into(), kind: DbKind::Sqlite, file: Some(dir.join("source.sqlite")), ..ConnectionConfig::default() },
+            None,
+        );
+        open(&mut src, json!({ "id": id }));
+        src.run_blocking("database.export", json!({ "path": ours }), T).unwrap_or_else(|e| panic!("export: {e} {}", e.data()));
+    }
+    assert!(Command::new("gzip").arg("-kf").arg(&ours).status().unwrap().success());
+    let ours_gz = dir.join("dbee.sql.gz");
+    let source = dir.join("source.sqlite");
+    for dump in [&shell_dump, &ours, &ours_gz] {
+        let what = dump.display().to_string();
+        // A fresh target for each file.
+        let (mut s2, db, _) = with_target(&sqlite3, TARGET);
+        let done = replace(&mut s2, dump).unwrap_or_else(|e| panic!("{what}: {e} [{}] {}", e.code(), e.data()));
+        assert_eq!(done["into"], "replace", "{what}: {done}");
+        assert_eq!(
+            names(&done["replaced"]["objects"]),
+            ["main.child", "main.child_parent", "main.child_touch", "main.named", "main.parent"],
+            "{what}: {done}"
+        );
+        assert_eq!(names(&done["replaced"]["existed"]), ["main.child", "main.parent"], "{what}: {done}");
+        for table in ["parent", "child"] {
+            let sql = format!("SELECT * FROM {table} ORDER BY 1");
+            assert_eq!(shell(&sqlite3, &db, &sql), shell(&sqlite3, &source, &sql), "{what}: {table}");
+        }
+        assert_eq!(shell(&sqlite3, &db, "SELECT * FROM named ORDER BY id"), shell(&sqlite3, &source, "SELECT * FROM named ORDER BY id"), "{what}");
+        let schema = "SELECT type, name, tbl_name FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' ORDER BY name";
+        assert_eq!(
+            shell(&sqlite3, &db, schema),
+            "table|child|child\nindex|child_parent|child\ntrigger|child_touch|child\ntable|kept|kept\nview|kept_named|kept_named\nview|kept_view|kept_view\nview|named|named\ntable|parent|parent\n",
+            "{what}"
+        );
+        assert_eq!(shell(&sqlite3, &db, "SELECT k, v, p FROM kept"), "1|mine|1\n", "{what}: the table the file does not make");
+        assert_eq!(shell(&sqlite3, &db, "SELECT * FROM kept_named"), "mine|one\n", "{what}: its view reads the new parent");
+        let counters = shell(&sqlite3, &db, "SELECT name, seq FROM sqlite_sequence ORDER BY name");
+        assert_eq!(counters, "child|3\nkept|2\n", "{what}: the counter of the table the file does not make is kept");
+        assert_eq!(shell(&sqlite3, &db, "PRAGMA foreign_key_check"), "", "{what}");
+    }
+    drop(s);
+}
+
+/// A failure at any point leaves the database as it was, byte for byte of its content: a
+/// statement the server rejects after the file's objects were dropped and made again, a
+/// statement the allowlist refuses, a cut file, and a file that fills a table it does not make.
+#[test]
+fn a_failing_replace_leaves_the_database_as_it_was() {
+    let sqlite3 = dbee_testkit::require_tool!(dbee_testkit::on_path("sqlite3"), "sqlite3");
+    let (mut s, db, dump) = with_target(&sqlite3, TARGET);
+    let before = content(&sqlite3, &db);
+    let text = std::fs::read_to_string(&dump).unwrap();
+    let at = text.rfind("COMMIT;").unwrap();
+    let inside = |extra: &str| format!("{}{extra}\n{}", &text[..at], &text[at..]);
+    let dir = dump.parent().unwrap().to_path_buf();
+    let cases = [
+        ("rejected", inside("INSERT INTO parent VALUES (1, 'twice', NULL);"), "server"),
+        ("refused", inside("ATTACH DATABASE ':memory:' AS m;"), "dumpRefused"),
+        ("outside table", inside("INSERT INTO kept(v) VALUES ('theirs');"), "dumpRefused"),
+        ("cut", text[..at].to_owned(), "dumpIncomplete"),
+        // Last: it replaces.
+        ("outside counter", inside("INSERT INTO sqlite_sequence VALUES ('kept', 0);"), ""),
+    ];
+    for (what, file_text, code) in cases {
+        let file = dir.join(format!("{}.sql", what.replace(' ', "_")));
+        std::fs::write(&file, &file_text).unwrap();
+        match replace(&mut s, &file) {
+            Err(e) => assert!(code.is_empty() || e.code() == code, "{what}: {e} [{}] {}", e.code(), e.data()),
+            Ok(done) if code.is_empty() => {
+                // A counter the file sets for a table it does not make is not taken.
+                assert_eq!(shell(&sqlite3, &db, "SELECT seq FROM sqlite_sequence WHERE name = 'kept'"), "2\n", "{what}: {done}");
+                continue;
+            }
+            Ok(done) => panic!("{what}: replaced: {done}"),
+        }
+        assert_eq!(content(&sqlite3, &db), before, "{what}: the database changed");
+    }
+}
+
+/// What the file makes cannot take along what it does not make: an index or a trigger of the
+/// database on a table the file replaces, and an object of the file's name but another kind,
+/// are refused before anything changes, each named.
+#[test]
+fn what_a_drop_would_take_along_is_refused_before_anything_changes() {
+    let sqlite3 = dbee_testkit::require_tool!(dbee_testkit::on_path("sqlite3"), "sqlite3");
+    for (extra, named) in [
+        ("CREATE INDEX parent_name ON parent(name);", "parent_name"),
+        ("CREATE TRIGGER parent_log AFTER INSERT ON parent BEGIN INSERT INTO kept(v) VALUES ('log'); END;", "parent_log"),
+        ("DROP VIEW kept_view; CREATE TABLE named(x); INSERT INTO named VALUES (1);", "named"),
+    ] {
+        let (mut s, db, dump) = with_target(&sqlite3, &format!("{TARGET}{extra}"));
+        let before = content(&sqlite3, &db);
+        let e = refused(replace(&mut s, &dump), extra);
+        assert_eq!(e.code(), "replaceRefused", "{extra}: {e} {}", e.data());
+        assert!(e.data().to_string().contains(named), "{extra}: {}", e.data());
+        assert_eq!(content(&sqlite3, &db), before, "{extra}");
+    }
+}
+
+/// Rows of a table the file does not make that the new rows leave referencing nothing fail the
+/// replace (`foreignKeyFails`, naming the table and its parent); rows that referenced nothing
+/// before are kept and said (`foreignKeyDamagedBefore`). A view of the database that the new
+/// tables break fails it; one broken before is said (`viewBrokenBefore`).
+#[test]
+fn new_damage_fails_and_old_damage_is_said() {
+    let sqlite3 = dbee_testkit::require_tool!(dbee_testkit::on_path("sqlite3"), "sqlite3");
+    // `kept` row 1 references parent 5, which the file's parent lacks.
+    let (mut s, db, dump) = with_target(&sqlite3, &TARGET.replace("('mine', 1)", "('mine', 5)"));
+    let before = content(&sqlite3, &db);
+    let e = refused(replace(&mut s, &dump), "dangling");
+    assert_eq!(e.code(), "foreignKeyFails", "{e} {}", e.data());
+    assert!(e.to_string().contains("kept") && e.to_string().contains("parent"), "{e}");
+    assert_eq!(content(&sqlite3, &db), before);
+
+    // Referencing nothing already: kept, and said.
+    let (mut s, db, dump) = with_target(&sqlite3, &TARGET.replace("('mine', 1)", "('mine', 99)"));
+    let done = replace(&mut s, &dump).unwrap_or_else(|e| panic!("{e} {}", e.data()));
+    let warnings = done["warnings"].to_string();
+    assert!(warnings.contains("foreignKeyDamagedBefore"), "{done}");
+    assert_eq!(shell(&sqlite3, &db, "SELECT p FROM kept"), "99\n");
+
+    // A view of the database reading a column the new parent lacks.
+    let broken = format!("{TARGET}CREATE VIEW reads_gone AS SELECT name, id FROM parent WHERE name <> '';");
+    let (mut s, db, _) = with_target(&sqlite3, &broken);
+    let dir = db.parent().unwrap().to_path_buf();
+    let src = dir.join("renamed.sqlite");
+    shell(&sqlite3, &src, "CREATE TABLE parent(id INTEGER PRIMARY KEY, title TEXT);");
+    let dump = dir.join("renamed.sql");
+    std::fs::write(&dump, shell(&sqlite3, &src, ".dump")).unwrap();
+    let before = content(&sqlite3, &db);
+    let e = refused(replace(&mut s, &dump), "view");
+    assert!(e.to_string().contains("reads_gone"), "{e} [{}] {}", e.code(), e.data());
+    assert_eq!(content(&sqlite3, &db), before);
+    // Broken before: said.
+    let (mut s, _, _) = with_target(&sqlite3, &format!("{TARGET}CREATE VIEW reads_gone AS SELECT gone FROM kept;"));
+    let done = replace(&mut s, &dump).unwrap_or_else(|e| panic!("{e} {}", e.data()));
+    assert!(done["warnings"].to_string().contains("viewBrokenBefore"), "{done}");
+}
+
+/// A transaction open on dbee's own query connection refuses the replace before it starts
+/// (`replaceRefused`); another program holding a write transaction on the file makes the
+/// replace's `BEGIN IMMEDIATE` wait its turn and then fail, changing nothing. A read-only file is
+/// refused, unchanged.
+#[test]
+fn a_file_held_or_read_only_is_left_as_it_was() {
+    let sqlite3 = dbee_testkit::require_tool!(dbee_testkit::on_path("sqlite3"), "sqlite3");
+    let (mut s, db, dump) = with_target(&sqlite3, TARGET);
+    let before = content(&sqlite3, &db);
+    s.run_blocking("tab.newQuery", json!({ "text": "BEGIN; INSERT INTO kept(v) VALUES ('held');" }), T).unwrap();
+    s.run_blocking("query.run", json!({}), T).unwrap_or_else(|e| panic!("{e}"));
+    let e = refused(replace(&mut s, &dump), "own transaction");
+    assert_eq!(e.code(), "replaceRefused", "{e} {}", e.data());
+    s.run_blocking("query.rollback", json!({}), T).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(content(&sqlite3, &db), before);
+
+    // The shell holds a write transaction until its input ends.
+    let mut holder = Command::new(&sqlite3).arg(&db).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::null()).spawn().unwrap();
+    {
+        use std::io::Write;
+        let input = holder.stdin.as_mut().unwrap();
+        input.write_all(b"BEGIN IMMEDIATE;\nINSERT INTO kept(v) VALUES ('shell');\n").unwrap();
+        input.flush().unwrap();
+    }
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let e = refused(replace(&mut s, &dump), "held by another program");
+    assert!(!e.code().is_empty(), "{e} [{}] {}", e.code(), e.data());
+    drop(holder.stdin.take());
+    holder.wait().unwrap();
+    assert_eq!(content(&sqlite3, &db), before);
+
+    let (mut s, db, dump) = with_target(&sqlite3, TARGET);
+    let before = content(&sqlite3, &db);
+    let mut perms = std::fs::metadata(&db).unwrap().permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o444);
+    std::fs::set_permissions(&db, perms).unwrap();
+    let e = refused(replace(&mut s, &dump), "read-only");
+    assert!(!e.code().is_empty(), "{e}");
+    assert_eq!(content(&sqlite3, &db), before);
+}
+
+/// A database in WAL mode is replaced as one transaction too: a reader of dbee's other
+/// connection sees the old objects until the COMMIT, and the new ones after it.
+#[test]
+fn a_wal_database_is_replaced_whole() {
+    let sqlite3 = dbee_testkit::require_tool!(dbee_testkit::on_path("sqlite3"), "sqlite3");
+    let (mut s, db, dump) = with_target(&sqlite3, &format!("PRAGMA journal_mode = WAL;{TARGET}"));
+    let done = replace(&mut s, &dump).unwrap_or_else(|e| panic!("{e} {}", e.data()));
+    assert_eq!(done["into"], "replace");
+    assert_eq!(shell(&sqlite3, &db, "SELECT name FROM parent ORDER BY id"), "one\ntwo's\n");
+    assert_eq!(shell(&sqlite3, &db, "PRAGMA journal_mode"), "wal\n");
+}
+
+/// The source's shell dump with `n` more rows of `parent` before its last `COMMIT;`: a file the
+/// replace takes a while over.
+fn long_dump(dump: &Path, n: u32) -> PathBuf {
+    let text = std::fs::read_to_string(dump).unwrap();
+    let at = text.rfind("COMMIT;").unwrap();
+    let mut out = String::with_capacity(text.len() + n as usize * 48);
+    out.push_str(&text[..at]);
+    for i in 0..n {
+        out.push_str(&format!("INSERT INTO parent VALUES({}, 'row {i} of many', NULL);\n", 1000 + i));
+    }
+    out.push_str(&text[at..]);
+    let long = dump.with_file_name("long.sql");
+    std::fs::write(&long, out).unwrap();
+    long
+}
+
+/// Waits (at most 60 s) until `db`'s rollback journal is there: the replace has begun writing.
+fn journal_appears(db: &Path) -> PathBuf {
+    let journal = PathBuf::from(format!("{}-journal", db.display()));
+    let began = std::time::Instant::now();
+    while !journal.exists() {
+        assert!(began.elapsed() < std::time::Duration::from_secs(60), "no journal within 60 s");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    journal
+}
+
+/// A cancel while the file runs: the replace ends cancelled and the database is as it was.
+#[test]
+fn a_cancelled_replace_leaves_the_database_as_it_was() {
+    let sqlite3 = dbee_testkit::require_tool!(dbee_testkit::on_path("sqlite3"), "sqlite3");
+    let (mut s, db, dump) = with_target(&sqlite3, TARGET);
+    let before = content(&sqlite3, &db);
+    let long = long_dump(&dump, 400_000);
+    let job = match s.execute("database.import", json!({ "path": long, "into": "replace" })) {
+        Ok(dbee_engine::Outcome::Started(job)) => job,
+        other => panic!("not started: {other:?}"),
+    };
+    journal_appears(&db);
+    s.run_blocking("import.cancel", json!({ "job": job.0 }), T).unwrap();
+    let e = match s.wait(job, T) {
+        Ok(done) => panic!("not cancelled: {done}"),
+        Err(e) => e,
+    };
+    assert_eq!(e.code(), "cancelled", "{e} {}", e.data());
+    assert_eq!(content(&sqlite3, &db), before);
+}
+
+/// The replace run by the kill test's child process, which the parent kills while it writes.
+/// Does nothing unless the parent set `DBEE_REPLACE_CHILD` to the database and the dump.
+#[test]
+fn child_of_the_kill_test() {
+    let Ok(paths) = std::env::var("DBEE_REPLACE_CHILD") else { return };
+    let (db, dump) = paths.split_once('\n').unwrap();
+    let mut s = session();
+    let id =
+        save(&mut s, ConnectionConfig { name: "target".into(), kind: DbKind::Sqlite, file: Some(db.into()), ..ConnectionConfig::default() }, None);
+    open(&mut s, json!({ "id": id }));
+    let _ = s.run_blocking("database.import", json!({ "path": dump, "into": "replace" }), std::time::Duration::from_secs(300));
+}
+
+/// dbee killed while the replace writes: the next open of the file finds the database as it was
+/// (SQLite rolls the unfinished transaction back from its journal).
+#[test]
+fn a_killed_replace_leaves_the_database_as_it_was() {
+    let sqlite3 = dbee_testkit::require_tool!(dbee_testkit::on_path("sqlite3"), "sqlite3");
+    let (_s, db, dump) = with_target(&sqlite3, TARGET);
+    let before = content(&sqlite3, &db);
+    let long = long_dump(&dump, 1_000_000);
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "child_of_the_kill_test", "--nocapture", "--test-threads=1"])
+        .env("DBEE_REPLACE_CHILD", format!("{}\n{}", db.display(), long.display()))
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let journal = journal_appears(&db);
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    assert!(journal.exists(), "the replace ended before the kill: the test proves nothing");
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert_eq!(content(&sqlite3, &db), before);
+}

@@ -19,6 +19,7 @@ mod my_import;
 mod replace;
 mod sqlite_export;
 mod sqlite_import;
+mod sqlite_replace;
 mod tools;
 
 #[cfg(feature = "fakes")]
@@ -288,6 +289,9 @@ pub enum DatabaseError {
     /// `forwardRefused`: the SSH server did not carry the tool's connection to `host:port` (it
     /// refused the target, or could not reach it); `message` is its reason.
     ForwardRefused { host: String, port: u16, message: String },
+    /// `viewBroken`: a view that read before the replace fails after it (SQLite); nothing is
+    /// committed. `error` is the database's words.
+    ViewBroken { view: String, error: String },
 }
 
 impl DatabaseError {
@@ -305,6 +309,7 @@ impl DatabaseError {
             DatabaseError::ForeignKeyFails(_) => "foreignKeyFails",
             DatabaseError::ReplaceRunning { .. } => "replaceRunning",
             DatabaseError::ForwardRefused { .. } => "forwardRefused",
+            DatabaseError::ViewBroken { .. } => "viewBroken",
         }
     }
 
@@ -797,6 +802,13 @@ fn import(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
     if kind == Some(DbKind::Postgres) && into == "replace" {
         let schema = p::opt_str(params, "schema")?.map(str::to_owned);
         return replace::start(s, replace::Replace { connection: id, path, schema });
+    }
+    if kind == Some(DbKind::Sqlite) && into == "replace" {
+        if let Some(why) = replace_refused(s, id) {
+            let message = why.message.clone();
+            return Err(DatabaseError::ReplaceRefused { objects: Vec::new(), what_to_do: why }.into_error(message));
+        }
+        return sqlite_replace::start(s, sqlite_replace::Replace { connection: id, path });
     }
     if kind == Some(DbKind::Sqlite) && into == "new" {
         let file = file.ok_or_else(|| bad("`file` is required for a new SQLite database file (an absolute path)"))?;

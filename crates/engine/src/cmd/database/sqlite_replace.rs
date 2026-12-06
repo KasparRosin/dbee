@@ -1,0 +1,557 @@
+//! `database.import` with `into: "replace"` on an open SQLite database: a dump of the `sqlite3`
+//! shell's `.dump` or of dbee's own export replaces the objects it makes, and everything else of
+//! the database stays.
+//!
+//! **One transaction, not a copy swapped in.** The run is one `BEGIN IMMEDIATE` on dbee's own
+//! connection to the database file, with `foreign_keys` off on that connection: SQLite's own
+//! journal (rollback journal or WAL, whichever the file uses) makes the change all or nothing,
+//! through a failure, a cancel, a killed dbee or a lost machine alike: the next open of the file
+//! rolls an unfinished transaction back. A copy built beside the file and renamed over it would
+//! be atomic only for the file itself, not for its `-journal`, `-wal` and `-shm` files, would cut
+//! off every other connection's open handle to the old file (they would go on reading and
+//! writing a file no longer under that name), and would need room for a second database on the
+//! same filesystem.
+//!
+//! Inside the transaction, in order:
+//! 1. what the database holds is read: its objects, the rows its foreign keys already find
+//!    nothing for (`PRAGMA foreign_key_check`, the baseline), which views read without an error,
+//!    and the counters of `AUTOINCREMENT` tables;
+//! 2. each object the file makes that the database has, of the same kind and name, is dropped.
+//!    An object of the file's name but another kind, and an index or a trigger a dropped table or
+//!    view would take along that the file does not make again, are refused before anything is
+//!    dropped, each named;
+//! 3. the file runs through the executor and the SQLite allowlist, which here also refuses rows
+//!    for a table the file does not make, and an index or trigger on one;
+//! 4. the counters of the tables the file does not make are put back as they were (a dump
+//!    clears every counter);
+//! 5. a row the foreign key check finds that is not in the baseline fails the import
+//!    (`foreignKeyFails`), unless both its table and its parent are the file's (the file's own
+//!    damage: `foreignKeyDamagedInFile`); rows of the baseline are said (`foreignKeyDamagedBefore`).
+//!    A view that read before and fails now fails the import (`viewBroken`); one that failed
+//!    before is said (`viewBrokenBefore`);
+//! 6. `COMMIT`.
+//!
+//! **Other connections of dbee to the file** (the browse and the query connection) read the
+//! database as it was until the `COMMIT`; a write of theirs waits for the replace (up to the
+//! driver's busy timeout, then fails), and the catalog is read again when the replace ends. A
+//! transaction of theirs that already writes makes the replace's `BEGIN IMMEDIATE` wait and then
+//! fail, before anything changed. In WAL mode a reader keeps the snapshot it started with; with
+//! a rollback journal the `COMMIT` waits for readers to finish (the busy timeout), and fails
+//! without a change when they do not.
+
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
+use dbee_config::{ConnectionConfig, DbKind};
+use dbee_core::{Catalog, ResultSet};
+use dbee_driver::transfer::{Progress, StatementDone};
+use dbee_driver::{
+    ApplyError, ApplyGate, BoxFuture, Cancel, Connection, DbFuture, Driver, Limits, Purpose, QUERY_LIMITS, ServerInfo, Target, TransactionState,
+};
+use dbee_dump::exec::{self, Exec, Filter};
+use dbee_dump::inspect::{self};
+use dbee_dump::sqlite_plan::{Made, sqlite_file};
+use dbee_sql::Dialect;
+use dbee_sql::dumpfilter::Verdict;
+use dbee_sql::dumpfilter::sqlite::{self as allowlist, Touch};
+use dbee_sql::splitter::{Line, Statement};
+use serde_json::json;
+
+use super::import::exec_failed;
+use super::inspect::read_failed;
+use super::{DatabaseError, Dependent, ForeignKeyFails};
+use crate::jobs::Stop;
+use crate::transfers::{Started, TransferFrom, TransferKind, Warning, WarningCode, Words, cancelled, db_failed};
+use crate::{ConnectionId, EngineError, Json, Outcome, Session, Which};
+
+/// What the command decided, for the job.
+pub(super) struct Replace {
+    pub connection: ConnectionId,
+    /// The dump.
+    pub path: PathBuf,
+}
+
+/// The most rows of the foreign key check kept as the baseline; past it, rows are counted per
+/// table and parent.
+const BASELINE_ROWS: usize = 10_000;
+/// The most objects and counters of the database a replace reads.
+const OBJECTS_READ: usize = 1_000_000;
+/// The most views checked before and after.
+const VIEWS_MAX: usize = 10_000;
+
+/// Starts the replace job; the command answers `Started` at once.
+pub(super) fn start(s: &mut Session, plan: Replace) -> Result<Outcome, EngineError> {
+    s.browse(Which::Id(plan.connection))?;
+    let c = s.state.connection(Which::Id(plan.connection)).ok_or_else(|| crate::cmd::disabled(crate::cmd::NOT_CONNECTED))?;
+    let file = c.config.file.clone().ok_or_else(|| crate::cmd::bad("the connection names no database file"))?;
+    if file == plan.path {
+        return Err(crate::cmd::bad("`path` is the open database itself; name a dump file"));
+    }
+    let shown = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let driver = crate::cmd::connection::driver_for(&s.drivers, DbKind::Sqlite)?;
+    let allowed = s.allowed_dirs.clone();
+    let size = std::fs::metadata(&plan.path).map(|m| m.len()).ok();
+    let progress = Arc::new(Progress::new(None, size, None));
+    let stop = Arc::new(Stop::default());
+    let connection = plan.connection;
+    let t = Started {
+        kind: TransferKind::DatabaseImport,
+        connection,
+        from: TransferFrom::Database(Some(shown.clone())),
+        file: Some(plan.path.clone()),
+        stop: Arc::clone(&stop),
+        progress: Arc::clone(&progress),
+    };
+    // Cleared when the job ends, however it ends.
+    let job = s.jobs.next_id();
+    if let Some(c) = s.state.connection_mut(Which::Id(connection)) {
+        c.replacing = Some((job, shown));
+    }
+    let work = move |_: crate::JobId| async move { run(plan, file, driver, allowed, &stop, &progress).await };
+    let then = move |s: &mut Session| {
+        // What the database holds changed: its catalog is read again.
+        let _ = s.execute("schema.refresh", json!({ "connection": connection }));
+    };
+    Ok(Outcome::Started(crate::transfers::start(s, "database.import", t, work, then)))
+}
+
+async fn run(
+    plan: Replace,
+    db: PathBuf,
+    driver: Arc<dyn Driver>,
+    allowed: Option<Vec<PathBuf>>,
+    stop: &Stop,
+    progress: &Progress,
+) -> Result<Json, EngineError> {
+    let file = plan.path.clone();
+    let read = match tokio::task::spawn_blocking(move || inspect::inspect(&file)).await {
+        Ok(r) => r,
+        Err(e) => Err(e.to_string()),
+    };
+    let facts = read.map_err(|os| read_failed(plan.path.clone(), os))?;
+    let (maker, made_by) = super::sqlite_import::check_file(&facts)?;
+    let (path, compressed) = (plan.path.clone(), facts.compressed);
+    let brings = match tokio::task::spawn_blocking(move || sqlite_file(&path, compressed)).await {
+        Ok(r) => r,
+        Err(e) => Err(e.to_string()),
+    };
+    let brings = brings.map_err(|os| read_failed(plan.path.clone(), os))?;
+    let tables: HashSet<String> = brings.made.iter().filter(|m| m.kind == "table").map(|m| m.name.clone()).collect();
+    if let Some(t) = brings.fills.iter().find(|t| !tables.contains(*t) && !OWN_TABLES.contains(&t.as_str())) {
+        return Err(outside(t, "fills"));
+    }
+    if let Some(m) = brings.made.iter().find(|m| m.on.as_ref().is_some_and(|on| !tables.contains(on) && !views_of(&brings.made).contains(on))) {
+        return Err(outside(m.on.as_deref().unwrap_or_default(), &format!("makes the {} {} on", m.kind, m.name)));
+    }
+    if stop.is_set() {
+        return Err(cancelled());
+    }
+    let config = ConnectionConfig { name: "replace".into(), kind: DbKind::Sqlite, file: Some(db.clone()), ..ConnectionConfig::default() };
+    let target =
+        Target { config: &config, password: None, tunnel: None, purpose: Purpose::Transfer, create_file: false, allowed_dirs: allowed.as_deref() };
+    let conn = driver.connect(target).await.map_err(|e| db_failed(&e))?;
+    // Off outside any transaction (inside one SQLite ignores it): a dropped parent table takes no
+    // rows of its children along, and the file's rows go in in any order.
+    let begun = async {
+        conn.import_statement(b"PRAGMA foreign_keys = OFF").await?;
+        conn.import_statement(b"BEGIN IMMEDIATE").await
+    };
+    if let Err(e) = begun.await {
+        conn.close().await;
+        return Err(db_failed(&e));
+    }
+    let ran = inside(&conn, &plan, &brings.made, &tables, maker, made_by, stop, progress).await;
+    let ran = match ran {
+        Ok(_) if stop.is_set() => Err(cancelled()),
+        other => other,
+    };
+    if ran.is_ok() {
+        progress.set_step(Some(dbee_driver::transfer::Step::Committing));
+    }
+    let ended = match ran {
+        Ok(result) => match conn.import_statement(b"COMMIT").await {
+            Ok(_) => Ok(result),
+            Err(e) => {
+                let _ = conn.import_statement(b"ROLLBACK").await;
+                Err(db_failed(&e))
+            }
+        },
+        Err(e) => {
+            let _ = conn.import_statement(b"ROLLBACK").await;
+            Err(e)
+        }
+    };
+    conn.close().await;
+    ended
+}
+
+/// SQLite's own tables a dump writes rows into.
+const OWN_TABLES: [&str; 2] = ["sqlite_sequence", "sqlite_stat1"];
+
+fn views_of(made: &[Made]) -> HashSet<String> {
+    made.iter().filter(|m| m.kind == "view").map(|m| m.name.clone()).collect()
+}
+
+/// The refusal of a file that reaches `table`, which it does not make.
+fn outside(table: &str, what: &str) -> EngineError {
+    let why = Words::new("outsideTheFile", format!("The file {what} {table}, which it does not make: a replace changes only what the file makes."));
+    let what_to_do = Words::new("exportTogether", "Export the database again with that table, or import into a new file.");
+    let message = format!("{} Nothing was imported.", why.message);
+    DatabaseError::DumpRefused { why, object: Some(table.to_owned()), statement: None, line: None, what_to_do }.into_error(message)
+}
+
+/// An object of the database: kind, name and the table it is on, as `sqlite_schema` has them,
+/// names folded.
+struct Object {
+    kind: String,
+    name: String,
+    /// As the database spells it.
+    shown: String,
+    on: String,
+}
+
+/// The replace inside its transaction (the module's steps 1 to 5); the caller commits.
+#[allow(clippy::too_many_arguments)]
+async fn inside(
+    shared: &Arc<dyn Connection>,
+    plan: &Replace,
+    made: &[Made],
+    tables: &HashSet<String>,
+    maker: dbee_sql::dumpfilter::trailer::Maker,
+    made_by: super::MadeBy,
+    stop: &Stop,
+    progress: &Progress,
+) -> Result<Json, EngineError> {
+    let conn = shared.as_ref();
+    let objects: Vec<Object> =
+        rows_up_to(conn, "SELECT type, name, tbl_name FROM main.sqlite_schema WHERE name NOT LIKE 'sqlite\\_%' ESCAPE '\\'", OBJECTS_READ)
+            .await?
+            .into_iter()
+            .filter_map(|r| {
+                let mut c = r.into_iter();
+                let (kind, shown, on) = (c.next()?, c.next()?, c.next()?);
+                Some(Object { name: shown.to_ascii_lowercase(), kind, shown, on: on.to_ascii_lowercase() })
+            })
+            .collect();
+    let in_file = |kind: &str, name: &str| made.iter().any(|m| m.kind == kind && m.name == name);
+    // Step 2's refusals, every one named, before anything is dropped.
+    let mut refused = Vec::new();
+    let mut existed = Vec::new();
+    for o in &objects {
+        if let Some(m) = made.iter().find(|m| m.name == o.name) {
+            if m.kind != o.kind {
+                refused.push(Dependent {
+                    kind: o.kind.clone(),
+                    schema: Some("main".into()),
+                    name: o.shown.clone(),
+                    depends_on: format!("the file's {} {}", m.kind, m.name),
+                });
+            } else {
+                existed.push(o);
+            }
+        }
+    }
+    let dropped: HashSet<&str> = existed.iter().filter(|o| o.kind == "table" || o.kind == "view").map(|o| o.name.as_str()).collect();
+    for o in &objects {
+        let taken = (o.kind == "index" || o.kind == "trigger") && dropped.contains(o.on.as_str()) && !in_file(&o.kind, &o.name);
+        if taken {
+            refused.push(Dependent {
+                kind: o.kind.clone(),
+                schema: Some("main".into()),
+                name: o.shown.clone(),
+                depends_on: format!("main.{}", o.on),
+            });
+        }
+    }
+    if !refused.is_empty() {
+        let names: Vec<String> = refused.iter().map(|d| format!("{} {}", d.kind, d.name)).collect();
+        let why = format!(
+            "The replace would drop {} of this database, which the file does not make again: {}",
+            if refused.len() == 1 { "an object" } else { "objects" },
+            names.join(", ")
+        );
+        let what = Words::new("exportDependents", "Export those objects with the tables (or the whole database), or drop them first.");
+        return Err(DatabaseError::ReplaceRefused { objects: refused, what_to_do: what }.into_error(format!("{why}; nothing was imported.")));
+    }
+    // Step 1: what the database holds before.
+    let fk_before = fk_rows(conn).await?;
+    let views_before = view_states(conn).await?;
+    let counters =
+        if has_table(conn, "sqlite_sequence").await? { rows(conn, "SELECT name, seq FROM main.sqlite_sequence").await? } else { Vec::new() };
+    // Step 2: triggers, views and indexes first, then the tables.
+    let d = Dialect::Sqlite;
+    let ident = |n: &str| d.ident(n).map_err(|e| crate::cmd::bad(e.to_string()));
+    for kind in ["trigger", "view", "index", "table"] {
+        for o in existed.iter().filter(|o| o.kind == kind) {
+            let sql = format!("DROP {} main.{}", kind.to_ascii_uppercase(), ident(&o.shown)?);
+            conn.import_statement(sql.as_bytes()).await.map_err(|e| db_failed(&e))?;
+        }
+    }
+    if stop.is_set() {
+        return Err(cancelled());
+    }
+    // Step 3.
+    let held = Held(Arc::clone(shared));
+    let mut filter = ReplaceFilter { tables, views: views_of(made) };
+    let gate = ApplyGate::default();
+    let mut running = std::pin::pin!(exec::run(Exec { conn: &held, file: &plan.path, maker, filter: &mut filter, progress, gate: &gate }));
+    let ran = tokio::select! {
+        biased;
+        ran = &mut running => ran,
+        () = stop.stopped() => {
+            if gate.cancel() && conn.canceller().cancel().await.is_err() {
+                log::info!("a cancel request was not delivered");
+            }
+            running.await
+        }
+    };
+    let done = match ran {
+        Ok(done) => done,
+        Err(_) if stop.is_set() => return Err(cancelled()),
+        Err(e) => return Err(exec_failed(e, &plan.path, made_by)),
+    };
+    // Step 4: the counters of tables the file does not make, as they were.
+    if has_table(conn, "sqlite_sequence").await? {
+        let lit = |v: &str| d.literal(v).map_err(|e| crate::cmd::bad(e.to_string()));
+        let mut keep = Vec::new();
+        for t in tables {
+            keep.push(lit(t)?);
+        }
+        let list = if keep.is_empty() { "''".to_owned() } else { keep.join(", ") };
+        let mut sql = vec![format!("DELETE FROM main.sqlite_sequence WHERE lower(name) NOT IN ({list})")];
+        for c in counters.iter().filter(|c| c.first().is_some_and(|n| !tables.contains(&n.to_ascii_lowercase()))) {
+            let (name, seq) = (c.first().cloned().unwrap_or_default(), c.get(1).cloned().unwrap_or_default());
+            let seq: i64 = seq.parse().unwrap_or(0);
+            sql.push(format!("INSERT INTO main.sqlite_sequence(name, seq) VALUES ({}, {seq})", lit(&name)?));
+        }
+        for s in sql {
+            conn.import_statement(s.as_bytes()).await.map_err(|e| db_failed(&e))?;
+        }
+    }
+    // Step 5.
+    let mut warnings = Vec::new();
+    let fk_after = fk_rows(conn).await?;
+    let mut in_file_damage = 0u64;
+    let mut first_in_file = None;
+    for row in fk_after.rows.iter().filter(|r| !fk_before.has(r)) {
+        let (table, parent) = (row.table.to_ascii_lowercase(), row.parent.to_ascii_lowercase());
+        if tables.contains(&table) && tables.contains(&parent) {
+            in_file_damage = in_file_damage.saturating_add(1);
+            first_in_file.get_or_insert_with(|| row.clone());
+            continue;
+        }
+        let message = format!(
+            "Rows of {} would reference nothing in {} (its row {}); nothing was imported.",
+            row.table,
+            row.parent,
+            row.rowid.as_deref().unwrap_or("without a rowid")
+        );
+        return Err(DatabaseError::ForeignKeyFails(ForeignKeyFails {
+            constraint: format!("{}'s foreign key {}", row.table, row.fkid),
+            table: format!("main.{}", row.table),
+            references: format!("main.{}", row.parent),
+            sample: json!({ "rowid": row.rowid }),
+        })
+        .into_error(message));
+    }
+    if let Some(row) = first_in_file {
+        warnings.push(Warning {
+            code: WarningCode::ForeignKeyDamagedInFile,
+            object: Some(format!("main.{}", row.table)),
+            message: format!(
+                "{in_file_damage} row(s) of the file's own tables reference nothing in the file (first: {} → {}).",
+                row.table, row.parent
+            ),
+        });
+    }
+    let old: Vec<&FkRow> = fk_after.rows.iter().filter(|r| fk_before.has(r)).collect();
+    if let Some(row) = old.first() {
+        warnings.push(Warning {
+            code: WarningCode::ForeignKeyDamagedBefore,
+            object: Some(format!("main.{}", row.table)),
+            message: format!("{} row(s) referenced nothing before the replace and still do (first: {} → {}).", old.len(), row.table, row.parent),
+        });
+    }
+    let views_after = view_states(conn).await?;
+    for (view, error) in views_after.iter().filter_map(|(v, e)| e.as_ref().map(|e| (v, e))) {
+        match views_before.iter().find(|(v, _)| v.eq_ignore_ascii_case(view)) {
+            Some((_, None)) => {
+                let message = format!("The view {view} no longer reads after the replace ({error}); nothing was imported.");
+                return Err(DatabaseError::ViewBroken { view: format!("main.{view}"), error: error.clone() }.into_error(message));
+            }
+            Some((_, Some(_))) => warnings.push(Warning {
+                code: WarningCode::ViewBrokenBefore,
+                object: Some(format!("main.{view}")),
+                message: format!("The view {view} did not read before the replace either: {error}"),
+            }),
+            None => {}
+        }
+    }
+    progress.bytes.store(std::fs::metadata(&plan.path).map(|m| m.len()).unwrap_or(0), Ordering::Relaxed);
+    let mut objects_made: Vec<String> = made.iter().map(|m| format!("main.{}", m.name)).collect();
+    objects_made.sort();
+    let mut was: Vec<String> = existed.iter().map(|o| format!("main.{}", o.shown)).collect();
+    was.sort();
+    Ok(json!({
+        "into": "replace",
+        "database": Json::Null,
+        "path": plan.path,
+        "statements": done.statements,
+        "rows": done.rows,
+        "warnings": warnings,
+        "tool": Json::Null,
+        "replaced": { "objects": objects_made, "existed": was },
+    }))
+}
+
+/// A row of `PRAGMA foreign_key_check`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FkRow {
+    table: String,
+    rowid: Option<String>,
+    parent: String,
+    fkid: String,
+}
+
+/// The foreign key check's rows, up to [`BASELINE_ROWS`]; `counted` when there were more.
+struct FkRows {
+    rows: Vec<FkRow>,
+    counted: bool,
+}
+
+impl FkRows {
+    fn has(&self, r: &FkRow) -> bool {
+        self.rows.contains(r) || (self.counted && self.rows.iter().any(|b| b.table == r.table && b.parent == r.parent))
+    }
+}
+
+async fn fk_rows(conn: &dyn Connection) -> Result<FkRows, EngineError> {
+    let limits = Limits { max_rows: BASELINE_ROWS.saturating_add(1), ..QUERY_LIMITS };
+    let r = conn.run_untyped("PRAGMA main.foreign_key_check", limits).await.map_err(|e| db_failed(&e))?;
+    let counted = !r.complete || r.rows.len() > BASELINE_ROWS;
+    let rows = r
+        .rows
+        .into_iter()
+        .take(BASELINE_ROWS)
+        .map(|row| {
+            let mut c = row.into_iter();
+            FkRow {
+                table: c.next().flatten().unwrap_or_default(),
+                rowid: c.next().flatten(),
+                parent: c.next().flatten().unwrap_or_default(),
+                fkid: c.next().flatten().unwrap_or_default(),
+            }
+        })
+        .collect();
+    Ok(FkRows { rows, counted })
+}
+
+/// Each view of the database and the error reading it gives, `None` when it reads.
+async fn view_states(conn: &dyn Connection) -> Result<Vec<(String, Option<String>)>, EngineError> {
+    let names = rows(conn, "SELECT name FROM main.sqlite_schema WHERE type = 'view'").await?;
+    let mut out = Vec::new();
+    for name in names.into_iter().filter_map(|r| r.into_iter().next()).take(VIEWS_MAX) {
+        let sql = format!("SELECT * FROM main.{} LIMIT 0", Dialect::Sqlite.ident(&name).map_err(|e| crate::cmd::bad(e.to_string()))?);
+        let error = conn.run_untyped(&sql, QUERY_LIMITS).await.err().map(|e| e.to_string());
+        out.push((name, error));
+    }
+    Ok(out)
+}
+
+async fn has_table(conn: &dyn Connection, name: &str) -> Result<bool, EngineError> {
+    let sql = format!(
+        "SELECT count(*) FROM main.sqlite_schema WHERE type = 'table' AND name = {}",
+        Dialect::Sqlite.literal(name).map_err(|e| crate::cmd::bad(e.to_string()))?
+    );
+    Ok(rows(conn, &sql).await?.first().and_then(|r| r.first()).is_some_and(|n| n != "0"))
+}
+
+async fn rows(conn: &dyn Connection, sql: &str) -> Result<Vec<Vec<String>>, EngineError> {
+    rows_up_to(conn, sql, QUERY_LIMITS.max_rows).await
+}
+
+/// The rows of `sql`; more than `max` refuses the replace, as what is past them is not known.
+async fn rows_up_to(conn: &dyn Connection, sql: &str, max: usize) -> Result<Vec<Vec<String>>, EngineError> {
+    let r = conn.run_untyped(sql, Limits { max_rows: max.saturating_add(1), ..QUERY_LIMITS }).await.map_err(|e| db_failed(&e))?;
+    if !r.complete || r.rows.len() > max {
+        return Err(crate::cmd::bad(format!("the database holds more than {max} objects or counters for one replace")));
+    }
+    Ok(r.rows.into_iter().map(|row| row.into_iter().map(Option::unwrap_or_default).collect()).collect())
+}
+
+/// The SQLite allowlist for a replace: as for a new file, and rows only for the tables the file
+/// makes (and SQLite's own two a dump writes), an index or a trigger only on its tables or views.
+struct ReplaceFilter<'a> {
+    tables: &'a HashSet<String>,
+    views: HashSet<String>,
+}
+
+impl Filter for ReplaceFilter<'_> {
+    fn statement(&mut self, st: &Statement) -> Verdict {
+        let verdict = allowlist::statement(st);
+        if matches!(verdict, Verdict::Refuse { .. }) {
+            return verdict;
+        }
+        match allowlist::touch(st) {
+            Touch::Fills(t) if !self.tables.contains(&t) && !OWN_TABLES.contains(&t.as_str()) => {
+                Verdict::Refuse { why: format!("rows for {t}, which the file does not make: a replace changes only what the file makes") }
+            }
+            Touch::Creates { kind, name, on: Some(on) } if !self.tables.contains(&on) && !self.views.contains(&on) => Verdict::Refuse {
+                why: format!("the {kind} {name} on {on}, which the file does not make: a replace changes only what the file makes"),
+            },
+            _ => verdict,
+        }
+    }
+    fn line(&mut self, l: &Line) -> Verdict {
+        allowlist::line(l)
+    }
+}
+
+/// The replace's connection as the executor sees it: its `BEGIN IMMEDIATE` and `COMMIT` are not
+/// sent, as the replace holds the transaction itself and commits only after its checks; every
+/// other statement, a `ROLLBACK` among them, is.
+struct Held(Arc<dyn Connection>);
+
+impl Connection for Held {
+    fn info(&self) -> &ServerInfo {
+        self.0.info()
+    }
+    fn dialect(&self) -> Dialect {
+        self.0.dialect()
+    }
+    fn is_closed(&self) -> bool {
+        self.0.is_closed()
+    }
+    fn canceller(&self) -> Arc<dyn Cancel> {
+        self.0.canceller()
+    }
+    fn run<'a>(&'a self, sql: &'a str, limits: Limits) -> DbFuture<'a, ResultSet> {
+        self.0.run(sql, limits)
+    }
+    fn run_untyped<'a>(&'a self, sql: &'a str, limits: Limits) -> DbFuture<'a, ResultSet> {
+        self.0.run_untyped(sql, limits)
+    }
+    fn scalar_u64<'a>(&'a self, sql: &'a str) -> DbFuture<'a, u64> {
+        self.0.scalar_u64(sql)
+    }
+    fn load_catalog(&self) -> DbFuture<'_, Catalog> {
+        self.0.load_catalog()
+    }
+    fn apply<'a>(&'a self, statements: &'a [String], gate: &'a ApplyGate) -> BoxFuture<'a, Result<u64, ApplyError>> {
+        self.0.apply(statements, gate)
+    }
+    fn transaction(&self) -> BoxFuture<'_, TransactionState> {
+        self.0.transaction()
+    }
+    fn close(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async {})
+    }
+    fn import_statement<'a>(&'a self, sql: &'a [u8]) -> DbFuture<'a, StatementDone> {
+        if sql == b"BEGIN IMMEDIATE" || sql == b"COMMIT" {
+            return Box::pin(async { Ok(StatementDone::default()) });
+        }
+        self.0.import_statement(sql)
+    }
+}
