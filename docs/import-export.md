@@ -2,7 +2,7 @@
 
 > **Last reviewed:** 2026-12-06 · **Last updated:** 2026-12-06 · **Change:** major (new document; second pass: encodings, MySQL and MariaDB dump import, replacing rows or a whole dump in PostgreSQL)
 
-dbee exports a table, the rows a table tab shows, several tables or a query result to CSV, JSON, JSON Lines or SQL. It exports a whole database as a dump file, and imports a dump into a new database. On PostgreSQL it can also replace rows or objects of the open database from a file. It imports a CSV, JSON or JSON Lines file into a table, or as a new table. Every step below is also a command: [`control-protocol.md`](control-protocol.md) has the shapes, [`agents.md`](agents.md) an example.
+dbee exports a table, the rows a table tab shows, several tables or a query result to CSV, JSON, JSON Lines or SQL. It exports a whole database as a dump file, and imports a dump into a new database. On PostgreSQL it can also replace rows or objects of the open database from a file, and on SQLite the objects of the open database from a dump. It imports a CSV, JSON or JSON Lines file into a table, or as a new table. Every step below is also a command: [`control-protocol.md`](control-protocol.md) has the shapes, [`agents.md`](agents.md) an example.
 
 What each needs on your machine:
 

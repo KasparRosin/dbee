@@ -223,8 +223,8 @@ These are engine commands, run with `engine.execute {command, params}` like the 
 
 | Command | Params | Result |
 |---|---|---|
-| `database.inspectFile` | `{path, connection?, schema?}` | the file's facts |
-| `database.import` | `{connection?, path, into: "new" \| "replace", name?, file?, schema?, confirmed?, keepOwners?, dialog?}` | `{into, database, path, statements, rows, warnings, tool, replaced}`, by case below |
+| `database.inspectFile` | `{path, connection?, schema?, tables?: [{schema, table}]}` | the file's facts |
+| `database.import` | `{connection?, path, into: "new" \| "replace", name?, file?, schema?, tables?: [{schema, table}], confirmed?, keepOwners?, dialog?}` | `{into, database, path, statements, rows, warnings, tool, replaced}`, by case below |
 | `connection.openDatabase` | `{connection?, database, force?, accept?, confirm?}` | as `connection.open` |
 
 `database.inspectFile` is a job that reads the file without running any of it. Facts: `{kind, compressed, source: {engine, version, database}, madeBy: {tool, version}, made, archiveFormat?, complete, hasDrops, hasOwners, dataOnly, tables?, objects?, fits, why, whatToDo, tool, olderTarget?, suggestedName, replaces?}`. `kind` is `pgArchive`, `pgSql`, `mysqlSql`, `mariadbSql`, `sqliteSql` or `sql`. `complete` is `null` for a file with no known last line. `fits` says whether the file can go into the connection; if not, `why` and `whatToDo` are `{code, message}` (`otherEngine`, `useOtherConnection`). `tool` is the tool state for the `pg_restore` an archive needs. `olderTarget` is `{file, server}` when the file is from a newer PostgreSQL. `tables?` (an archive's tables to pick, as for `database.import`) is read as there. `replaces` is there for a SQLite connection and a SQLite dump too, and for a PostgreSQL connection and a PostgreSQL file of `kind` `pgSql` or a plain SQL file of rows, and only when the file and the catalog could be read; see "What a replace says first".
