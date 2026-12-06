@@ -56,7 +56,7 @@ pub(crate) const SPECS: &[CommandSpec] = &[
         label: "Import Database…",
         menu: &["File"],
         shortcut: None,
-        params: "{connection?, path, into: \"new\" | \"replace\", name?, file?, database?, schema?, tables?: [{schema, table}], keepOwners?, dialog?}",
+        params: "{connection?, path, into: \"new\" | \"replace\", name?, file?, database?, schema?, tables?: [{schema, table}], keepOwners?, confirmed?, dialog?}",
         enabled: import_enabled,
         run: import,
         journal: false,
@@ -67,7 +67,7 @@ pub(crate) const SPECS: &[CommandSpec] = &[
         label: "Inspect Dump File",
         menu: &[],
         shortcut: None,
-        params: "{path, connection?, schema?}",
+        params: "{path, connection?, schema?, tables?: [{schema, table}]}",
         enabled: always,
         run: inspect_file,
         journal: false,
@@ -1515,5 +1515,20 @@ mod tests {
         assert!(w.message.contains("shop") && w.message.contains("Undo it"), "{}", w.message);
         // Another connection's leftover is not this one's.
         assert_eq!(super::replace_refused(&s, crate::ConnectionId(8)), None);
+    }
+
+    /// The params `database.import` and `database.inspectFile` document name every key the
+    /// commands read.
+    #[test]
+    fn import_and_inspect_document_every_param_they_read() {
+        let params = |id: &str| super::SPECS.iter().find(|c| c.id == id).map(|c| c.params).unwrap_or_default();
+        let import = params("database.import");
+        for key in ["connection?", "path", "into:", "name?", "file?", "schema?", "tables?", "keepOwners?", "confirmed?", "dialog?"] {
+            assert!(import.contains(key), "database.import: {key} in {import}");
+        }
+        let inspect = params("database.inspectFile");
+        for key in ["path", "connection?", "schema?", "tables?"] {
+            assert!(inspect.contains(key), "database.inspectFile: {key} in {inspect}");
+        }
     }
 }
