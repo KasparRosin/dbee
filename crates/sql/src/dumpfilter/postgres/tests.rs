@@ -150,7 +150,6 @@ fn owner_grant_session_authorization_follow_keep_owners() {
         "ALTER TYPE public.mood OWNER TO postgres;",
         "GRANT SELECT ON TABLE public.t TO app;",
         "GRANT ALL ON SCHEMA public TO PUBLIC;",
-        "REVOKE ALL ON SCHEMA public FROM PUBLIC;",
         "GRANT SELECT(a) ON TABLE public.t TO app;",
         "GRANT SELECT ON LARGE OBJECT 16400 TO app;",
         "SET SESSION AUTHORIZATION 'app';",
@@ -1041,4 +1040,28 @@ fn a_replace_matches_kind_and_signature_and_refuses_cascade() {
     ] {
         assert!(matches!(v(refused), Verdict::Refuse { .. }), "{refused}: {:?}", v(refused));
     }
+}
+
+/// A REVOKE from PUBLIC names no role and only narrows what everyone may do with an object the
+/// file makes (a SECURITY DEFINER function closed to PUBLIC stays closed): it runs with owners
+/// kept or not. A REVOKE that names a role, and every GRANT, follow Keep owners.
+#[test]
+fn a_revoke_from_public_runs_without_keep_owners() {
+    for sql in [
+        "REVOKE ALL ON SCHEMA public FROM PUBLIC;",
+        "REVOKE ALL ON FUNCTION public.f(integer, text) FROM PUBLIC;",
+        "REVOKE USAGE ON TYPE public.mood FROM PUBLIC CASCADE;",
+    ] {
+        assert_eq!(verdict(sql, &keep()), Verdict::Pass, "{sql}");
+        assert_eq!(verdict(sql, &no_owners()), Verdict::Pass, "{sql}");
+    }
+    for sql in [
+        "REVOKE ALL ON FUNCTION public.f(integer) FROM app;",
+        "REVOKE ALL ON FUNCTION public.f(integer) FROM PUBLIC, app;",
+        "GRANT ALL ON FUNCTION public.f(integer) TO PUBLIC;",
+    ] {
+        assert_eq!(verdict(sql, &no_owners()), Verdict::Drop { why: OWNERS_OFF }, "{sql}");
+    }
+    // Its object is checked as any statement's: another schema's is refused.
+    assert!(matches!(verdict("REVOKE ALL ON FUNCTION pg_catalog.f() FROM PUBLIC;", &no_owners()), Verdict::Refuse { .. }));
 }
