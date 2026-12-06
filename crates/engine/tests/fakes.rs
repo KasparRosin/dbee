@@ -1040,3 +1040,20 @@ fn a_transfer_still_stopping_keeps_the_connection() {
     run(&mut s, "schema.refresh", json!({}));
     assert_eq!(s.wait(job, T).unwrap_err().code(), "cancelled");
 }
+
+/// `previewMs` makes an armed preview read that long, so the page's reading state can be shown.
+#[cfg(feature = "fakes")]
+#[test]
+fn an_armed_preview_reads_for_preview_ms() {
+    let mut s = sqlite(json!({ "previewMs": 1500 }));
+    let (schema, table) = a_table(&s);
+    let tab = run(&mut s, "table.import", json!({ "schema": schema, "table": table, "dialog": true }))["tab"].clone();
+    let file = s.home.home.join("prices.csv");
+    let began = std::time::Instant::now();
+    let job = started(s.execute("import.preview", json!({ "tab": tab, "path": file })));
+    std::thread::sleep(std::time::Duration::from_millis(700));
+    assert_eq!(s.inspect()["import"]["previewing"], json!(job), "still reading");
+    s.wait(job, T).unwrap();
+    assert!(began.elapsed() >= std::time::Duration::from_millis(1500), "{:?}", began.elapsed());
+    assert_eq!(s.inspect()["import"]["previewing"], Json::Null);
+}

@@ -47,7 +47,7 @@ pub(crate) const SPECS: &[CommandSpec] = &[CommandSpec {
     label: "Fake Transfers (test)",
     menu: &[],
     shortcut: None,
-    params: "{ms? = 3000, rows? = 48210, total?: n | null, items?, object?, step?: \"committing\" | \"swapping\" | \"undoing\" | \"cleaning\" | [step] | null, stepMs? = 800, stopStep?: \"undoing\" | \"cleaning\" | null, stopMs? = 1000, fail?: {code, afterMs?, known?, object?, count?, serverCode?, why?}, warnings?: [\"sequenceNotAdvanced\" | \"contentlessFullText\" | \"settingDropped\" | \"routineGrantsNotKept\" | \"foreignKeyDamagedBefore\" | \"viewBrokenBefore\"], preview?: \"table\" | \"newTable\" | \"notUtf8\" | \"problems\" | \"needsValue\" | ImportDraft, tools?: \"found\" | \"missing\" | \"sandboxed\" | \"refused\" | \"picked\", facts?: \"plain\" | \"archive\" | \"dataOnly\" | \"compressed\" | \"incomplete\" | \"mismatch\" | \"olderTarget\", dialogs?: {<dialog name>: {<data key>: value}}, leftover?: target}",
+    params: "{ms? = 3000, rows? = 48210, total?: n | null, items?, object?, step?: \"committing\" | \"swapping\" | \"undoing\" | \"cleaning\" | [step] | null, stepMs? = 800, stopStep?: \"undoing\" | \"cleaning\" | null, stopMs? = 1000, previewMs? = 150, fail?: {code, afterMs?, known?, object?, count?, serverCode?, why?}, warnings?: [\"sequenceNotAdvanced\" | \"contentlessFullText\" | \"settingDropped\" | \"routineGrantsNotKept\" | \"foreignKeyDamagedBefore\" | \"viewBrokenBefore\"], preview?: \"table\" | \"newTable\" | \"notUtf8\" | \"problems\" | \"needsValue\" | ImportDraft, tools?: \"found\" | \"missing\" | \"sandboxed\" | \"refused\" | \"picked\", facts?: \"plain\" | \"archive\" | \"dataOnly\" | \"compressed\" | \"incomplete\" | \"mismatch\" | \"olderTarget\", dialogs?: {<dialog name>: {<data key>: value}}, leftover?: target}",
     enabled: cmd::always,
     run: arm,
     journal: false,
@@ -145,6 +145,8 @@ struct Settings {
     /// `None`: the kind's own.
     stop_step: Option<Option<Step>>,
     stop_ms: u64,
+    /// How long an armed preview reads.
+    preview_ms: u64,
     fail: Option<Fail>,
     warnings: Vec<WarningCode>,
     preview: Preview,
@@ -166,6 +168,7 @@ impl Default for Settings {
             step_ms: 800,
             stop_step: None,
             stop_ms: 1000,
+            preview_ms: 150,
             fail: None,
             warnings: Vec::new(),
             preview: Preview::Named(None),
@@ -321,6 +324,7 @@ fn settings_of(params: &Json) -> Result<Settings, EngineError> {
         step_ms: ms(params, "stepMs", d.step_ms)?,
         stop_step: opt_step(params, "stopStep", &[Step::Undoing, Step::Cleaning])?,
         stop_ms: ms(params, "stopMs", d.stop_ms)?,
+        preview_ms: ms(params, "previewMs", d.preview_ms)?,
         fail: params.get("fail").filter(|f| !f.is_null()).map(fail_of).transpose()?,
         warnings,
         preview,
@@ -344,7 +348,7 @@ fn arm(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
     }
     let st = s.fakes.as_ref().map(|f| f.settings.clone()).unwrap_or_default();
     let mut answer = params.as_object().cloned().unwrap_or_default();
-    for (key, v) in [("ms", st.ms), ("rows", st.rows), ("stepMs", st.step_ms), ("stopMs", st.stop_ms)] {
+    for (key, v) in [("ms", st.ms), ("rows", st.rows), ("stepMs", st.step_ms), ("stopMs", st.stop_ms), ("previewMs", st.preview_ms)] {
         answer.insert(key.into(), json!(v));
     }
     Ok(Outcome::Done(Json::Object(answer)))
@@ -1090,8 +1094,19 @@ fn write_all(writes: &[(PathBuf, String)]) -> Result<u64, EngineError> {
 
 /// A job that only waits a moment, then answers `result` after `then` changed the state.
 fn quick(s: &mut Session, id: &'static str, result: Result<Json, EngineError>, then: Option<Box<dyn FnOnce(&mut Session) + Send>>) -> Outcome {
+    quick_after(s, id, result, then, QUICK)
+}
+
+/// [`quick`], taking `wait`.
+fn quick_after(
+    s: &mut Session,
+    id: &'static str,
+    result: Result<Json, EngineError>,
+    then: Option<Box<dyn FnOnce(&mut Session) + Send>>,
+    wait: Duration,
+) -> Outcome {
     Outcome::Started(s.spawn_job(id, async move {
-        tokio::time::sleep(QUICK).await;
+        tokio::time::sleep(wait).await;
         let apply: crate::Apply = Box::new(move |s: &mut Session| {
             if result.is_ok()
                 && let Some(then) = then
@@ -1287,6 +1302,7 @@ fn preview(s: &mut Session, params: &Json, st: Settings) -> Result<Outcome, Engi
     let tab = p::tab_id(params, "tab")?;
     let path = cmd::needed_path(s, params, "path")?;
     let new_table = matches!(cmd::import::import_tab(s, tab)?.into, ImportInto::NewTable { .. });
+    let wait = Duration::from_millis(st.preview_ms);
     let mut draft = match &st.preview {
         Preview::Draft(d) => (**d).clone(),
         Preview::Named(name) => canned_draft(name.as_deref().unwrap_or(if new_table { "newTable" } else { "table" }), s),
@@ -1311,7 +1327,7 @@ fn preview(s: &mut Session, params: &Json, st: Settings) -> Result<Outcome, Engi
             i.draft = Some(Arc::new(draft));
         }
     });
-    let outcome = quick(s, "import.preview", result, Some(keep));
+    let outcome = quick_after(s, "import.preview", result, Some(keep), wait);
     if let (Outcome::Started(job), Some(Tab::Import(i))) = (&outcome, s.state.tab_mut(tab)) {
         i.previewing = Some(*job);
         i.seq = seq;
