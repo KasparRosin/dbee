@@ -3083,7 +3083,8 @@ fn a_replace_of_a_database_changed_since_its_list_was_seen_comes_back_to_the_dia
     ui.until("the refusal in the dialog", |ui| ui.tag("dialog-refusal").is_some());
     let what = ui.value("dialog-refusal-what-to-do");
     assert!(
-        what.as_str().is_some_and(|w| w.starts_with("New since it was read: table public.orders_2040.") && w.ends_with("REPLACE waits until you have seen what it now replaces.")),
+        what.as_str().is_some_and(|w| w.starts_with("New since it was read: table public.orders_2040.")
+            && w.ends_with("REPLACE waits until you have seen what it now replaces.")),
         "{what}"
     );
     assert!(!enabled(&mut ui, "dialog-ok"), "REPLACE off in the frame the dialog is back");

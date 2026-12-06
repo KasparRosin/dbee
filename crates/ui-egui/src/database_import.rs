@@ -658,13 +658,18 @@ fn refused_line(facts: &Json) -> Option<Words> {
 fn whole_lines(facts: &Json) -> Vec<(&'static str, Words, bool)> {
     let r = &facts["replaces"];
     let Some(objects) = r["objects"].as_array() else { return Vec::new() };
-    let names = |v: &Json| -> Vec<String> { v.as_array().map(|a| a.iter().filter_map(|n| n.as_str().map(str::to_owned)).collect()).unwrap_or_default() };
+    let names =
+        |v: &Json| -> Vec<String> { v.as_array().map(|a| a.iter().filter_map(|n| n.as_str().map(str::to_owned)).collect()).unwrap_or_default() };
     let existed = names(&r["existed"]);
     let objects: Vec<String> = objects.iter().filter_map(|n| n.as_str().map(str::to_owned)).collect();
     let (again, new): (Vec<String>, Vec<String>) = objects.into_iter().partition(|o| existed.contains(o));
     let mut lines = Vec::new();
     if !again.is_empty() {
-        lines.push(("dialog-replace-again", Words::from(format!("Dropped and made again from the file, with their rows: {}.", some_names(&again))), false));
+        lines.push((
+            "dialog-replace-again",
+            Words::from(format!("Dropped and made again from the file, with their rows: {}.", some_names(&again))),
+            false,
+        ));
     }
     if !new.is_empty() {
         lines.push(("dialog-replace-new", Words::from(format!("Made new: {}.", some_names(&new))), false));
@@ -1205,7 +1210,11 @@ mod tests {
             [
                 ("dialog-replace-again", "Dropped and made again from the file, with their rows: sc.p and sc.p_id_seq.".to_owned(), false),
                 ("dialog-replace-new", "Made new: sc.n.".to_owned(), false),
-                ("dialog-replace-lost", "Made again as you, so these lose their owner and grants here: sc.p (owner app; grants PUBLIC SELECT).".to_owned(), false),
+                (
+                    "dialog-replace-lost",
+                    "Made again as you, so these lose their owner and grants here: sc.p (owner app; grants PUBLIC SELECT).".to_owned(),
+                    false
+                ),
             ]
         );
         let home = dbee_testkit::temp_home(None, None);
