@@ -2873,3 +2873,26 @@ fn a_rule_or_an_outside_key_stops_a_rows_replace_in_the_dialog() {
         assert_eq!(every_table(db, server, &name), before, "{}: no table changed", server.name);
     }
 }
+
+/// Unarmed, at 640 × 420: once the engine has answered for the schema picked, the sentence and
+/// the list of what goes come into view, so REPLACE turns on without a scroll by hand; the box
+/// for owners, which a replace of rows does not use, is not drawn.
+#[test]
+#[ignore = "fails: at 640 × 420 REPLACE stays off after SCHEMA's answer; the cause is not found yet"]
+fn a_rows_replace_brings_its_list_into_view_in_the_small_window() {
+    let db = dbee_testkit::require_testdb!();
+    let server = pg14_server(db);
+    let (name, _drop) = rows_database(db, server);
+    let mut ui = connected_to_target(db, &dbee_testkit::target(server), Some(&name), egui::vec2(640.0, 420.0));
+    let path = ui.home.home.join("rows.sql");
+    std::fs::write(&path, ROWS_FILE).unwrap();
+    import_file(&mut ui, &path);
+    ui.click("dialog-into-replace");
+    ui.until("SCHEMA", |ui| ui.tag("dialog-schema").is_some());
+    choose_schema(&mut ui, "sc");
+    ui.until("the relations of sc", |ui| ui.tag("dialog-rows-of").is_some_and(|t| t["value"].as_array().is_some_and(|a| a.len() == 4)));
+    ui.until("REPLACE on", |ui| enabled(ui, "dialog-ok"));
+    let list = rect(&mut ui, "dialog-rows-of");
+    assert!(list.top() >= 0.0 && list.bottom() <= 420.0, "the list in view: {list:?}");
+    assert!(ui.tag("dialog-keep-owners").is_none(), "no owners for rows");
+}

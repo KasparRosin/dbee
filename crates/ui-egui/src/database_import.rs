@@ -124,6 +124,8 @@ pub(crate) struct ImportForm {
     /// `refusal_new` until it has been scrolled into view.
     pub(crate) refusal: Option<(String, Option<String>)>,
     pub(crate) refusal_new: bool,
+    /// The schema whose list of what goes was last brought into view.
+    rows_shown_for: Option<String>,
 }
 
 impl ImportForm {
@@ -172,6 +174,7 @@ impl ImportForm {
             schemas: Vec::new(),
             refusal: None,
             refusal_new: false,
+            rows_shown_for: None,
         }
     }
 
@@ -217,6 +220,7 @@ impl ImportForm {
             self.facts = None;
             self.unread = None;
             self.schema = None;
+            self.rows_shown_for = None;
         }
         self.read = Some(text);
         self.reading = job;
@@ -783,7 +787,8 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut ImportForm, pickers: &mut pic
             let r = ui.add(egui::Label::new(Text::Small.rich(TABLES_UNREAD).color(t.text_muted)).wrap());
             tags.tag_value("dialog-tables-unread", &r, TABLES_UNREAD);
         }
-        if !form.sqlite() && form.facts.is_some() {
+        // A replace of rows makes nothing, so it has no owners to keep.
+        if !form.sqlite() && form.facts.is_some() && !(replace && rows.is_some()) {
             ui.add_space(DIALOG_BODY_GAP);
             let has_owners = form.facts.as_ref().is_some_and(|f| f["hasOwners"] == true);
             let r = ui.add_enabled(has_owners, Checkbox::new(&mut form.keep_owners, "Keep owners and grants"));
@@ -877,8 +882,8 @@ fn seen(ui: &egui::Ui, rect: egui::Rect) -> bool {
 
 /// REPLACE of a file of rows on PostgreSQL: SCHEMA, the sentence, ROWS DELETED (every relation
 /// whose rows go), the user's triggers and policies on them or the rule that stops it, and the
-/// kept line. While SCHEMA's answer is read they dim; REPLACE waits until the sentence and the
-/// list have been whole in view once.
+/// kept line. While SCHEMA's answer is read they dim; REPLACE waits until the list has been whole
+/// in view once.
 fn rows_replace(ui: &mut egui::Ui, form: &mut ImportForm, r: &Replaces, chosen_now: bool, short: bool, tags: &mut Tags) {
     let t = theme::tokens(ui.ctx());
     ui.add_space(DIALOG_BODY_GAP);
@@ -921,6 +926,7 @@ fn rows_replace(ui: &mut egui::Ui, form: &mut ImportForm, r: &Replaces, chosen_n
             let height = r.rows_of.len().clamp(1, most) as f32 * CHECK_LIST_ROW_H + 2.0;
             let (outer, list) = ui.allocate_exact_size(egui::vec2(ui.available_width(), height), egui::Sense::hover());
             ui.painter().rect_filled(outer, egui::CornerRadius::same(RADIUS_CONTROL), t.card);
+            ui.painter().rect_stroke(outer, egui::CornerRadius::same(RADIUS_CONTROL), egui::Stroke::new(1.0, t.line), egui::StrokeKind::Inside);
             let inner = outer.shrink(1.0);
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(egui::Layout::top_down(egui::Align::Min)));
             child.set_clip_rect(inner.intersect(ui.clip_rect()));
@@ -957,11 +963,16 @@ fn rows_replace(ui: &mut egui::Ui, form: &mut ImportForm, r: &Replaces, chosen_n
             (said.rect, outer)
         })
         .inner;
-    // REPLACE just chosen: SCHEMA, the sentence and the list come into view, also in a short window.
-    if chosen_now {
+    // REPLACE just chosen, or the engine's answer for another schema in: the sentence and the
+    // list come into view, also in a short window.
+    let answered = !unread && form.rows_shown_for.as_deref() != Some(r.schema.as_str());
+    if chosen_now || answered {
         ui.scroll_to_rect(said.union(list), None);
+        form.rows_shown_for = Some(r.schema.clone());
     }
-    if !unread && seen(ui, said.union(list)) {
+    // In a short window the sentence and the list may not fit in view together: REPLACE waits
+    // for the list, what it deletes.
+    if !unread && seen(ui, list) {
         form.replace_read = true;
     }
 }
