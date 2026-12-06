@@ -88,6 +88,8 @@ pub(crate) struct Page {
     /// NAME as typed, by its place in the draft's columns.
     table: Option<String>,
     names: Vec<String>,
+    /// The file TABLE and the NAMEs were typed for: another file starts again on the engine's names.
+    named_for: Option<std::path::PathBuf>,
 }
 
 /// One table column as the FROM row shows it.
@@ -395,6 +397,13 @@ pub(crate) fn show(app: &mut DbeeApp, ui: &mut egui::Ui, id: TabId) -> bool {
         let run = Run::of(transfer);
         let mut said = tab.draft.as_deref().map(said);
         // A new table: TABLE and each NAME start as the draft says, then as typed.
+        if let Some(d) = tab.draft.as_deref()
+            && page.named_for.as_ref() != Some(&d.path)
+        {
+            page.named_for = Some(d.path.clone());
+            page.table = None;
+            page.names.clear();
+        }
         if let Some(nt) = tab.draft.as_ref().and_then(|d| d.new_table.as_ref()) {
             let table = page.table.get_or_insert_with(|| nt.name.clone());
             if table.trim().is_empty()

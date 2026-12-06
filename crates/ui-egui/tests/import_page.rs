@@ -527,3 +527,27 @@ fn a_new_table_import_says_what_it_created() {
     }
     assert!(ui.texts().iter().any(|(_, g)| g.text() == "Created shop.prices with 1,204 rows."), "the notice");
 }
+/// A second file gets the engine's names for it: what was typed for the first file's TABLE is not
+/// carried over, even when the column count is the same.
+#[test]
+fn a_second_file_takes_the_engines_names_not_the_first_files() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = new_table_page(db);
+    ui.focus("newtable-name");
+    ui.ctrl("A");
+    ui.text("my_prices");
+    ui.frame();
+    assert_eq!(ui.value("newtable-name"), json!("my_prices"));
+    let other = ui.home.home.join("other.csv");
+    std::fs::write(&other, "id;product;price;valid_from;note\n2;Tea;2,10;02.03.2026;green\n").unwrap();
+    ui.focus("import-file");
+    ui.ctrl("A");
+    ui.text(&other.display().to_string());
+    ui.key("Enter");
+    ui.until("the second file read", |ui| {
+        ui.document()["import"]["draft"]["path"].as_str().is_some_and(|p| p.ends_with("other.csv")) && ui.document()["import"]["previewing"].is_null()
+    });
+    ui.frame();
+    assert_eq!(ui.value("newtable-name"), json!("prices"), "the engine's name for the new file");
+}
+
