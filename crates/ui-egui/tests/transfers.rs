@@ -1486,6 +1486,30 @@ fn a_refused_rerun_exports_the_rows_shown_from_its_notice() {
     assert_eq!(last.trim(), "10001", "the sequence moved for the tab's run only");
 }
 
+/// An export refused at once for a reason that is not FILE's (another export started meanwhile)
+/// closes its dialog and says why in a notice that stays until closed: the dialog the user was
+/// reading is gone, so its words must not go by themselves.
+#[test]
+fn a_refusal_that_closes_the_dialog_says_why_until_closed() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = on_orders(db);
+    ui.execute("test.fakeTransfer", json!({ "ms": 60000, "stopMs": 100 }));
+    export_dialog(&mut ui);
+    let path = ui.home.home.join("second.csv");
+    type_file(&mut ui, &path);
+    start_export(&mut ui);
+    ui.until("the first export", |ui| !transfers(ui).is_empty());
+    ui.click("dialog-ok");
+    ui.frame();
+    assert!(dialog(&mut ui).is_null(), "the refusal is not FILE's: the dialog closes");
+    ui.until("the notice", |ui| ui.tag("notice").is_some());
+    assert_eq!(ui.value("notice"), json!("An export is running."));
+    ui.frames_while(|_| true, 10.0, |_, _| {});
+    assert!(ui.tag("notice").is_some(), "it stays until closed, well past a notice's 4 s");
+    ui.click("status-cancel");
+    ui.until("the transfer gone", |ui| ui.tag("status-transfer").is_none());
+}
+
 #[test]
 fn the_result_bars_export_runs_cancels_and_says_why_it_is_off() {
     let db = dbee_testkit::require_testdb!();

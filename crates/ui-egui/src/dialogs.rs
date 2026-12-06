@@ -54,7 +54,7 @@ use dbee_engine::{ConnectionId, EndAbout, EngineError, JobId, Json, Need, Outcom
 use egui::Key;
 use serde_json::json;
 
-use crate::app::{Origin, reason, sentence};
+use crate::app::{Notice, Origin, reason, sentence};
 use crate::automation::Tags;
 use crate::components::checkbox::Checkbox;
 use crate::components::dialog::{self, Button};
@@ -816,8 +816,7 @@ fn export(app: &mut DbeeApp, ctx: &egui::Context) {
                     _ => false,
                 };
                 if !kept {
-                    app.view.dialog = None;
-                    app.notice(Kind::Error, crate::app::notice_text(&e));
+                    closed_refused(app, &e);
                 }
             }
         },
@@ -907,12 +906,19 @@ fn export_database(app: &mut DbeeApp, ctx: &egui::Context) {
                     _ => false,
                 };
                 if !kept {
-                    app.view.dialog = None;
-                    app.notice(Kind::Error, crate::app::notice_text(&e));
+                    closed_refused(app, &e);
                 }
             }
         },
     }
+}
+
+/// A transfer's dialog was refused at once with `e`, for a reason that is not its own (another
+/// export runs, the connection went): the dialog closes and the notice saying why stays until
+/// closed, as a failure does, since the words the user was reading went with the dialog.
+fn closed_refused(app: &mut DbeeApp, e: &EngineError) {
+    app.view.dialog = None;
+    app.post(Notice::new(Kind::Error, crate::app::notice_text(e)).stays());
 }
 
 /// Import Database… ([`crate::database_import`]): FILE is read by `database.inspectFile` each
@@ -976,8 +982,7 @@ fn import_database(app: &mut DbeeApp, ctx: &egui::Context) {
                     _ => false,
                 };
                 if !kept {
-                    app.view.dialog = None;
-                    app.notice(Kind::Error, crate::app::notice_text(&e));
+                    closed_refused(app, &e);
                 }
             }
         },
