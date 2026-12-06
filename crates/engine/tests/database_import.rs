@@ -2422,7 +2422,11 @@ fn a_whole_replace_refuses_whatever_a_drop_takes_along_of_any_class() {
     require_testdb!();
     let pre = ["CREATE FUNCTION sc.evf() RETURNS event_trigger LANGUAGE plpgsql AS $$BEGIN END$$"];
     let pubs = |server: &Server, db: &str| {
-        psql_on(server, db, "SELECT coalesce(string_agg(pubname || ':' || schemaname || '.' || tablename, ',' ORDER BY 1), '') FROM pg_publication_tables")
+        psql_on(
+            server,
+            db,
+            "SELECT coalesce(string_agg(pubname || ':' || schemaname || '.' || tablename, ',' ORDER BY pubname, schemaname, tablename), '') FROM pg_publication_tables",
+        )
     };
     for server in [pg14(), pgnew()] {
         let evt = dbee_testkit::unique("m4_evt");
@@ -2431,7 +2435,11 @@ fn a_whole_replace_refuses_whatever_a_drop_takes_along_of_any_class() {
             ("statistics outside", vec!["CREATE STATISTICS keep.st ON id, name FROM sc.p".into()], Some(("statistics object", "st"))),
             ("statistics in the file's schema", vec!["CREATE STATISTICS sc.st2 ON id, name FROM sc.p".into()], Some(("statistics object", "st2"))),
             ("publication of the table", vec![format!("CREATE PUBLICATION {publication} FOR TABLE sc.p")], Some(("publication relation", ""))),
-            ("event trigger", vec![format!("CREATE EVENT TRIGGER {evt} ON ddl_command_start EXECUTE FUNCTION sc.evf()")], Some(("event trigger", ""))),
+            (
+                "event trigger",
+                vec![format!("CREATE EVENT TRIGGER {evt} ON ddl_command_start EXECUTE FUNCTION sc.evf()")],
+                Some(("event trigger", "")),
+            ),
             (
                 "extension holding a file's function",
                 vec!["CREATE EXTENSION IF NOT EXISTS citext SCHEMA keep".into(), "ALTER EXTENSION citext ADD FUNCTION sc.f(int)".into()],
@@ -2455,7 +2463,8 @@ fn a_whole_replace_refuses_whatever_a_drop_takes_along_of_any_class() {
             let before = (whole_of(server, &src), more_of(server, &src), pubs(server, &src));
             let said = s.run_blocking("database.inspectFile", json!({ "path": path }), T).unwrap();
             let listed = said["replaces"]["refused"].as_array().cloned().unwrap_or_default();
-            let named = |objects: &[Json], (kind, name): (&str, &str)| objects.iter().any(|o| o["kind"] == kind && (name.is_empty() || o["name"] == name));
+            let named =
+                |objects: &[Json], (kind, name): (&str, &str)| objects.iter().any(|o| o["kind"] == kind && (name.is_empty() || o["name"] == name));
             match refused {
                 Some(one) => {
                     assert!(named(&listed, one), "{} {what}: inspectFile names {one:?}: {said}", server.name);
