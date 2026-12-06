@@ -445,8 +445,11 @@ fn bodies_with_unquoted_names_like_reset_and_password_import() {
         let done = imported(&mut s, &path, new);
         assert_eq!(done["database"], json!(new), "{}", server.name);
         let call = |db: &str| {
-            dbee_testkit::mysql(server, &format!("CALL `{db}`.set_password(1, 'new'); SELECT `{db}`.password_of(1), reset, master, global, flush FROM `{db}`.users"))
-                .unwrap()
+            dbee_testkit::mysql(
+                server,
+                &format!("CALL `{db}`.set_password(1, 'new'); SELECT `{db}`.password_of(1), reset, master, global, flush FROM `{db}`.users"),
+            )
+            .unwrap()
         };
         assert_eq!(call(new), call(source), "{}", server.name);
         assert!(call(new).starts_with("new"), "{}", server.name);
@@ -513,7 +516,9 @@ fn a_file_cannot_make_the_server_read_it_otherwise_than_the_check() {
         let (live, new) = (&n[0], &n[1]);
         dbee_testkit::mysql(server, &format!("CREATE DATABASE `{live}`; CREATE TABLE `{live}`.keep (a INT); INSERT INTO `{live}`.keep VALUES (7);"))
             .unwrap();
-        let trigger = format!("CREATE TABLE t (a INT);\nCREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW DELETE FROM \"{live}\".\"keep\";\nINSERT INTO t VALUES (1);\n");
+        let trigger = format!(
+            "CREATE TABLE t (a INT);\nCREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW DELETE FROM \"{live}\".\"keep\";\nINSERT INTO t VALUES (1);\n"
+        );
         let event = format!("CREATE TABLE t (a INT);\nCREATE EVENT ev ON SCHEDULE AT CURRENT_TIMESTAMP DO DELETE FROM \"{live}\".\"keep\";\n");
         let files = [
             // The mode laundered through a user variable, as the merge gate's file did.
@@ -529,7 +534,9 @@ fn a_file_cannot_make_the_server_read_it_otherwise_than_the_check() {
             "SET @c='gbk';\nSET character_set_client=@c;\nCREATE TABLE t (a INT);\n".to_owned(),
             // A version-gated comment the server skips (its version is above every server's) whose
             // quote the check would read as opening a string that hides the rest of the body.
-            format!("CREATE TABLE t (a INT);\nDELIMITER ;;\nCREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW BEGIN SET @a = 1 /*!99999 ' */; DELETE FROM `{live}`.keep; -- ' */;\nEND ;;\nDELIMITER ;\nINSERT INTO t VALUES (1);\n"),
+            format!(
+                "CREATE TABLE t (a INT);\nDELIMITER ;;\nCREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW BEGIN SET @a = 1 /*!99999 ' */; DELETE FROM `{live}`.keep; -- ' */;\nEND ;;\nDELIMITER ;\nINSERT INTO t VALUES (1);\n"
+            ),
             // Names written as double-quoted strings where only a name stands.
             format!("CREATE TABLE t (a INT);\nDELIMITER ;;\nCREATE PROCEDURE p() BEGIN DELETE FROM \"{live}\".\"keep\"; END ;;\nDELIMITER ;\n"),
         ];
@@ -556,8 +563,11 @@ fn an_existing_database_name_is_left_as_it_was() {
         let mut s = on(server);
         let (n, _drop, _one) = names(server, 1);
         let there = &n[0];
-        dbee_testkit::mysql(server, &format!("CREATE DATABASE `{there}`; CREATE TABLE `{there}`.keep (a INT); INSERT INTO `{there}`.keep VALUES (42);"))
-            .unwrap();
+        dbee_testkit::mysql(
+            server,
+            &format!("CREATE DATABASE `{there}`; CREATE TABLE `{there}`.keep (a INT); INSERT INTO `{there}`.keep VALUES (42);"),
+        )
+        .unwrap();
         let path = file(&s, "exists.sql");
         std::fs::write(&path, mysqldump_file("CREATE TABLE t (a INT);\nINSERT INTO t VALUES (1);\n")).unwrap();
         let e = import(&mut s, &path, there).unwrap_err();

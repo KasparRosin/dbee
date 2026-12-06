@@ -289,7 +289,8 @@ async fn reads_as_the_allowlist(conn: &dyn Connection) -> Result<(), EngineError
     match dbee_sql::dumpfilter::mysql::session_refused(&mode, &[&client, &connection, &collation]) {
         Some(why) => {
             let words = Words::new("notAllowed", format!("{why}."));
-            let what = Words::new("serverSettings", "Set the account's or the server's sql_mode and character set to the defaults, and import again.");
+            let what =
+                Words::new("serverSettings", "Set the account's or the server's sql_mode and character set to the defaults, and import again.");
             Err(DatabaseError::DumpRefused { why: words, object: None, statement: None, line: None, what_to_do: what }
                 .into_error(format!("The new database's session would read the file otherwise than dbee checks it: {why}; nothing was imported.")))
         }

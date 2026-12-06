@@ -1236,7 +1236,13 @@ async fn row_by_row(conn: &Arc<dyn Connection>, plan: &ImportPlan, batch: &Batch
         // A key with a NULL equals no other row's.
         let there = if k.iter().all(Option::is_some) {
             let found = exec(conn, &preselect_keys(d, &plan.table, &key, std::slice::from_ref(&k)).map_err(sql_failed)?).await;
-            let found = found.map_err(|e| ImportFailed::Server { row: Some(*row), line: Some(*line), rows: (*row, *row), column: None, error: Box::new(e) })?;
+            let found = found.map_err(|e| ImportFailed::Server {
+                row: Some(*row),
+                line: Some(*line),
+                rows: (*row, *row),
+                column: None,
+                error: Box::new(e),
+            })?;
             !found.rows.is_empty()
         } else {
             false
@@ -1267,7 +1273,8 @@ async fn row_by_row(conn: &Arc<dyn Connection>, plan: &ImportPlan, batch: &Batch
                 return Err(ImportFailed::Cancelled);
             }
             let _ = exec(conn, "ROLLBACK TO SAVEPOINT dbee_batch").await;
-            let column = if matches!(error, DbError::Server(_)) && !ends_the_transaction(&error) { probe(conn, plan, &columns, values).await } else { None };
+            let column =
+                if matches!(error, DbError::Server(_)) && !ends_the_transaction(&error) { probe(conn, plan, &columns, values).await } else { None };
             if d == Dialect::MySql
                 && let Ok(drop) = preview_drop(d, &plan.table.schema)
             {

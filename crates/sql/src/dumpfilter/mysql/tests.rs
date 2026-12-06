@@ -747,7 +747,9 @@ fn a_statement_word_at_any_statement_start_of_a_body_refused() {
             format!("CREATE PROCEDURE p() BEGIN l: {head}; END"),
             format!("CREATE PROCEDURE p() BEGIN CASE 1 WHEN 1 THEN {head}; END CASE; END"),
             format!("CREATE PROCEDURE p() BEGIN DECLARE CONTINUE HANDLER FOR SQLEXCEPTION {head}; SELECT 1; END"),
-            format!("CREATE PROCEDURE p() BEGIN DECLARE c CONDITION FOR 1062; DECLARE EXIT HANDLER FOR c, SQLSTATE VALUE '42000', NOT FOUND {head}; END"),
+            format!(
+                "CREATE PROCEDURE p() BEGIN DECLARE c CONDITION FOR 1062; DECLARE EXIT HANDLER FOR c, SQLSTATE VALUE '42000', NOT FOUND {head}; END"
+            ),
             format!("CREATE PROCEDURE p() BEGIN DECLARE EXIT HANDLER FOR 1062 BEGIN {head}; END; END"),
             format!("CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW {head}"),
             format!("CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW FOLLOWS other {head}"),
@@ -815,9 +817,21 @@ fn a_reading_setting_comes_only_from_a_literal_or_its_own_saved_value() {
     }
     for sqls in [
         &["/*!40101 SET @OLD_SQL_MODE=@@SQL_MODE, SQL_MODE='NO_AUTO_VALUE_ON_ZERO' */", "/*!40101 SET SQL_MODE=@OLD_SQL_MODE */"][..],
-        &["/*!40101 SET @saved_cs_client     = @@character_set_client */", "/*!50503 SET character_set_client = utf8mb4 */", "/*!40101 SET character_set_client = @saved_cs_client */"],
-        &["/*!50003 SET @saved_sql_mode       = @@sql_mode */", "/*!50003 SET sql_mode              = 'ONLY_FULL_GROUP_BY' */", "/*!50003 SET sql_mode              = @saved_sql_mode */"],
-        &["/*!50003 SET @saved_col_connection = @@collation_connection */", "/*!50003 SET collation_connection  = utf8mb4_0900_ai_ci */", "/*!50003 SET collation_connection  = @saved_col_connection */"],
+        &[
+            "/*!40101 SET @saved_cs_client     = @@character_set_client */",
+            "/*!50503 SET character_set_client = utf8mb4 */",
+            "/*!40101 SET character_set_client = @saved_cs_client */",
+        ],
+        &[
+            "/*!50003 SET @saved_sql_mode       = @@sql_mode */",
+            "/*!50003 SET sql_mode              = 'ONLY_FULL_GROUP_BY' */",
+            "/*!50003 SET sql_mode              = @saved_sql_mode */",
+        ],
+        &[
+            "/*!50003 SET @saved_col_connection = @@collation_connection */",
+            "/*!50003 SET collation_connection  = utf8mb4_0900_ai_ci */",
+            "/*!50003 SET collation_connection  = @saved_col_connection */",
+        ],
         &["/*!40101 SET @OLD_CHARACTER_SET_RESULTS=@@CHARACTER_SET_RESULTS */", "/*!40101 SET CHARACTER_SET_RESULTS=@OLD_CHARACTER_SET_RESULTS */"],
         &["/*!40103 SET @OLD_TIME_ZONE=@@TIME_ZONE */", "/*!40103 SET TIME_ZONE=@OLD_TIME_ZONE */"],
     ] {
@@ -859,7 +873,7 @@ fn a_quote_inside_a_version_gated_comment_that_runs_past_its_end_refused() {
     ] {
         assert!(gated_comment_misread(sql), "{sql}");
     }
-    refused("CREATE PROCEDURE p() BEGIN SELECT 1 /*!99999 ' */; DELETE FROM shop.keep; -- ' */");
+    refused("CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW SET @a = 1 /*!99999 ' */, @b = (SELECT a FROM shop.keep) -- ' */");
     for sql in [
         "/*!50003 CREATE*/ /*!50003 PROCEDURE `p`() BEGIN /* a comment */ SELECT 'a */ b'; END */",
         "/*!40101 SET NAMES utf8mb4 */",

@@ -92,19 +92,8 @@ const SERVER_DATABASES: &[&str] = &["mysql", "sys", "performance_schema"];
 
 /// Words refused anywhere in a statement: what reaches past the new database, the session or the
 /// server's data, and is never a name a dump's own objects or bodies use.
-const NEVER: &[&str] = &[
-    "OUTFILE",
-    "DUMPFILE",
-    "INFILE",
-    "PERSIST_ONLY",
-    "SQL_LOG_BIN",
-    "IDENTIFIED",
-    "SONAME",
-    "TABLESPACE",
-    "LOGFILE",
-    "DIRECTORY",
-    "CONNECTION",
-];
+const NEVER: &[&str] =
+    &["OUTFILE", "DUMPFILE", "INFILE", "PERSIST_ONLY", "SQL_LOG_BIN", "IDENTIFIED", "SONAME", "TABLESPACE", "LOGFILE", "DIRECTORY", "CONNECTION"];
 
 /// Words refused anywhere after one of `CREATE`, `DROP`, `ALTER`, `RENAME`: objects of the server,
 /// not of a database.
@@ -114,7 +103,20 @@ const SERVER_OBJECTS: &[&str] = &["DATABASE", "SCHEMA", "USER", "ROLE", "SERVER"
 /// the new database. As a name (a column, a variable) they are harmless, and people use some
 /// (`password`, `reset`, `master`) as names in routine bodies.
 const HEADS: &[&str] = &[
-    "GRANT", "REVOKE", "INSTALL", "UNINSTALL", "SHUTDOWN", "RESTART", "KILL", "FLUSH", "PURGE", "RESET", "CLONE", "CHANGE", "STOP", "BINLOG",
+    "GRANT",
+    "REVOKE",
+    "INSTALL",
+    "UNINSTALL",
+    "SHUTDOWN",
+    "RESTART",
+    "KILL",
+    "FLUSH",
+    "PURGE",
+    "RESET",
+    "CLONE",
+    "CHANGE",
+    "STOP",
+    "BINLOG",
     "LOAD",
 ];
 
@@ -324,7 +326,9 @@ impl Filter {
             return no;
         }
         if gated_comment_misread(&s.src) {
-            return refuse("a version-gated comment whose first */ falls inside a string, a quoted name or a comment: a server that skips the comment reads the rest otherwise");
+            return refuse(
+                "a version-gated comment whose first */ falls inside a string, a quoted name or a comment: a server that skips the comment reads the rest otherwise",
+            );
         }
         let body = body_kind(&s);
         if st.inner_semicolon && body.is_none() {
@@ -421,7 +425,9 @@ impl Filter {
                         match source {
                             Source::User(v) if reading && !saved(&v) => {
                                 return Verdict::Refuse {
-                                    why: format!("{name} set from @{v}, which does not hold the saved {name}: only a literal or the setting's own saved value is read"),
+                                    why: format!(
+                                        "{name} set from @{v}, which does not hold the saved {name}: only a literal or the setting's own saved value is read"
+                                    ),
                                 };
                             }
                             Source::Setting(other) if reading && other != name => {
