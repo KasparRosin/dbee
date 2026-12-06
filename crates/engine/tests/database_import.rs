@@ -2631,3 +2631,127 @@ fn whatever_befalls_either_pg_restore_run_the_database_stays_as_it_was() {
         assert_eq!(whole_of(server, &src), dumped, "{}", server.name);
     }
 }
+
+// ---- picking tables from an archive --------------------------------------------------------------
+
+/// The source of the picking tests: in schema `sc`, `p` (a serial key, a check, an index, a
+/// trigger on a function, a comment, rows), `c` referencing it, a partitioned `pt` with two
+/// levels of partitions and an index, and `other` beside them.
+const PICK_P: [&str; 10] = [
+    "CREATE SCHEMA sc",
+    "CREATE TABLE sc.p (id serial PRIMARY KEY, name text CHECK (name <> ''))",
+    "CREATE INDEX p_name ON sc.p (name)",
+    "CREATE FUNCTION sc.stamp() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN NEW.name := coalesce(NEW.name, 'none'); RETURN NEW; END$$",
+    "CREATE TRIGGER stamp BEFORE INSERT ON sc.p FOR EACH ROW EXECUTE FUNCTION sc.stamp()",
+    "COMMENT ON TABLE sc.p IS 'picked'",
+    "INSERT INTO sc.p (name) VALUES ('a'), ('b;'' DROP TABLE sc.other; --')",
+    "SELECT setval('sc.p_id_seq', 40)",
+    "CREATE TABLE sc.c (id int PRIMARY KEY, p int)",
+    "INSERT INTO sc.c VALUES (1, 1), (2, 2)",
+];
+const PICK_FK: &str = "ALTER TABLE sc.c ADD CONSTRAINT c_p FOREIGN KEY (p) REFERENCES sc.p (id)";
+const PICK_PT: [&str; 6] = [
+    "CREATE TABLE sc.pt (k int, v text) PARTITION BY RANGE (k)",
+    "CREATE TABLE sc.pt1 PARTITION OF sc.pt FOR VALUES FROM (0) TO (10) PARTITION BY RANGE (k)",
+    "CREATE TABLE sc.pt1a PARTITION OF sc.pt1 FOR VALUES FROM (0) TO (5)",
+    "CREATE TABLE sc.pt2 PARTITION OF sc.pt FOR VALUES FROM (10) TO (20)",
+    "CREATE INDEX pt_k ON sc.pt (k)",
+    "INSERT INTO sc.pt VALUES (1, 'one'), (15, 'fifteen')",
+];
+const PICK_OTHER: [&str; 2] = ["CREATE TABLE sc.other (x int)", "INSERT INTO sc.other VALUES (7)"];
+
+/// Everything of the picking tests' source, in order.
+fn pick_source() -> Vec<String> {
+    let mut all: Vec<String> = PICK_P.iter().map(|s| (*s).to_owned()).collect();
+    all.push(PICK_FK.to_owned());
+    all.extend(PICK_PT.map(String::from));
+    all.extend(PICK_OTHER.map(String::from));
+    all
+}
+
+/// An import of `tables` picked from `archive` into a new database, which then equals, by
+/// [`whole_of`], a database made by `expected` alone.
+fn picked_equals(s: &mut TestSession, server: &'static Server, archive: &Path, tables: Json, expected: &[String], what: &str) {
+    let (name, _drop, _one) = new_database(server);
+    let done = s
+        .run_blocking("database.import", json!({ "path": archive, "into": "new", "name": name, "tables": tables }), T)
+        .unwrap_or_else(|e| panic!("{} {what}: {e} [{}] {}", server.name, e.code(), e.data()));
+    let (_e, expect, _gone) = source_database(server, expected);
+    assert_eq!(whole_of(server, &name), whole_of(server, &expect), "{} {what}: {done}", server.name);
+}
+
+/// A table picked from dbee's own archive goes into a new database with its key, check, index,
+/// trigger and the function it calls, its comment, its owned sequence at its value, and its
+/// rows; nothing of the tables not picked, no foreign key to one. Picked with the table it
+/// references, the foreign key comes too. The answer names the tables restored.
+#[test]
+fn picked_table_keeps_key_index_constraints_sequence() {
+    require_testdb!();
+    for server in [pg14(), pgnew()] {
+        let (mut s, _src, _gone) = source_database(server, &pick_source());
+        let archive = file(&s, &format!("pick-{}.dump", server.name));
+        export(&mut s, &archive, json!({ "format": "archive" }));
+        let said = facts(&mut s, &archive);
+        assert!(said["tables"].as_array().unwrap().contains(&json!({ "schema": "sc", "table": "p" })), "{said}");
+        let p: Vec<String> = PICK_P[..8].iter().map(|s| (*s).to_owned()).collect();
+        picked_equals(&mut s, server, &archive, json!([{ "schema": "sc", "table": "p" }]), &p, "p alone");
+        let mut c: Vec<String> = vec![PICK_P[0].to_owned()];
+        c.extend(PICK_P[8..].iter().map(|s| (*s).to_owned()));
+        picked_equals(&mut s, server, &archive, json!([{ "schema": "sc", "table": "c" }]), &c, "c alone: no key to p");
+        let mut both: Vec<String> = PICK_P.iter().map(|s| (*s).to_owned()).collect();
+        both.push(PICK_FK.to_owned());
+        picked_equals(&mut s, server, &archive, json!([{ "schema": "sc", "table": "c" }, { "schema": "sc", "table": "p" }]), &both, "c and p");
+    }
+}
+
+/// A partitioned table picked brings its partitions at every level, attached, with their rows
+/// and the index; a partition picked without its partitioned table is refused by name before
+/// anything is made.
+#[test]
+fn partition_attach_kept() {
+    require_testdb!();
+    for server in [pg14(), pgnew()] {
+        let (mut s, _src, _gone) = source_database(server, &pick_source());
+        let archive = file(&s, &format!("pick-pt-{}.dump", server.name));
+        export(&mut s, &archive, json!({ "format": "archive" }));
+        let mut pt = vec![PICK_P[0].to_owned()];
+        pt.extend(PICK_PT.map(String::from));
+        picked_equals(&mut s, server, &archive, json!([{ "schema": "sc", "table": "pt" }]), &pt, "pt");
+        let (name, _drop, _one) = new_database(server);
+        let e = import_err(&mut s, json!({ "path": archive, "into": "new", "name": name, "tables": [{ "schema": "sc", "table": "pt1a" }] }));
+        assert_eq!((e.code(), e.data()["why"]["code"].as_str()), ("dumpRefused", Some("cannotPlace")), "{}: {e} {}", server.name, e.data());
+        assert_eq!(e.data()["object"], "sc.pt1a", "{}", e.data());
+        assert!(e.to_string().contains("sc.pt1"), "{e}");
+        assert_eq!(ours(server), Vec::<String>::new(), "{}", server.name);
+    }
+}
+
+/// A foreign key comes only when both of its tables are picked (`fk_kept_only_when_both_ends_exist`
+/// is shown inside [`picked_table_keeps_key_index_constraints_sequence`]); a table the archive
+/// does not hold and a plain file are refused, and an archive whose table of contents cannot be
+/// read whole refuses picking: each before anything is made.
+#[test]
+fn unparsable_toc_refuses_picking() {
+    require_testdb!();
+    let server = pg14();
+    let (mut s, _src, _gone) = source_database(server, &pick_source());
+    let archive = file(&s, "pick-cut.dump");
+    export(&mut s, &archive, json!({ "format": "archive" }));
+    let bytes = std::fs::read(&archive).unwrap();
+    let cut = file(&s, "cut.dump");
+    std::fs::write(&cut, &bytes[..400.min(bytes.len())]).unwrap();
+    let plain = file(&s, "pick.sql");
+    export(&mut s, &plain, json!({ "format": "sql" }));
+    let picked = json!([{ "schema": "sc", "table": "p" }]);
+    let cases = [
+        (cut, picked.clone(), "dumpRefused", Some("listingUnread")),
+        (archive.clone(), json!([{ "schema": "sc", "table": "nope" }]), "dumpRefused", Some("cannotPlace")),
+        (plain, picked, "badParams", None),
+    ];
+    for (path, tables, code, why) in cases {
+        let (name, _drop, _one) = new_database(server);
+        let e = import_err(&mut s, json!({ "path": path, "into": "new", "name": name, "tables": tables }));
+        assert_eq!((e.code(), e.data()["why"]["code"].as_str()), (code, why), "{}: {e} {}", path.display(), e.data());
+        assert_eq!(ours(server), Vec::<String>::new(), "{}", path.display());
+    }
+}
