@@ -136,3 +136,25 @@ fn create_table_as_refused() {
     refused("CREATE TABLE x AS SELECT * FROM other;");
     passes("CREATE TABLE g(a INTEGER, b INTEGER GENERATED ALWAYS AS (a * 2) STORED);");
 }
+
+#[test]
+fn values_nest_only_as_the_shell_writes_them() {
+    for sql in [
+        "INSERT INTO t VALUES(replace(replace('a\\nb\\r','\\n',char(10)),'\\r',char(13)));",
+        "INSERT INTO t VALUES(replace('a\\rb','\\r',char(13)));",
+    ] {
+        passes(sql);
+    }
+    for sql in [
+        "INSERT INTO t VALUES (replace(replace(replace(replace(replace(replace('aaaaaaaaaa', 'a', 'aaaaaaaaaa'), 'a', 'aaaaaaaaaa'), 'a', 'aaaaaaaaaa'), 'a', 'aaaaaaaaaa'), 'a', 'aaaaaaaaaa'), 'a', 'aaaaaaaaaa'));",
+        "INSERT INTO t VALUES (replace('aaaa', 'a', 'aaaaaaaaaaaaaaaaaaaa'));",
+        "INSERT INTO t VALUES (replace(replace(replace('a\\n','\\n',char(10)),'\\n',char(10)),'\\n',char(10)));",
+        "INSERT INTO t VALUES (replace('a', '\\n', char(65)));",
+        "INSERT INTO t VALUES (char(10));",
+        "INSERT INTO t VALUES (unistr('a') || 'b');",
+        "INSERT INTO t VALUES (CAST(1 + 1 AS TEXT));",
+        "INSERT INTO t VALUES (replace(AS, TEXT, BLOB), 1);",
+    ] {
+        refused(sql);
+    }
+}

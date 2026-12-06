@@ -123,37 +123,66 @@ fn insert(s: &Toks<'_>) -> Verdict {
     if literal_rows(s, i + 1) { Verdict::Pass } else { refuse("an INSERT whose values are not all literals") }
 }
 
-/// The functions a dump's values may call: the shell writes text with line breaks as
-/// `replace(…, '\n', char(10))` and other control characters through `unistr('…')`; dbee writes
-/// text that is not UTF-8 as `CAST(X'…' AS TEXT)`.
-const VALUE_FUNCTIONS: &[&str] = &["REPLACE", "CHAR", "UNISTR", "CAST"];
+/// How deep the shell nests `replace(…)` in one value: once for `\n`, once for `\r`.
+const REPLACES: u8 = 2;
 
-/// The rows after `VALUES` hold literals only: numbers (signed), strings, blobs (`X'…'`),
-/// `NULL`, and the calls of [`VALUE_FUNCTIONS`] on those. Anything else is refused.
+/// The rows after `VALUES` hold literals only, in the forms the tools write: numbers (signed),
+/// strings, blobs (`X'…'`), `NULL`; dbee's `CAST(<string or blob> AS TEXT)` for text that is not
+/// UTF-8; the shell's `unistr('…')` for control characters, and its
+/// `replace(<value>, '\n', char(10))` and `replace(<value>, '\r', char(13))` for line breaks,
+/// nested at most [`REPLACES`] deep. Each `replace` only shortens its value, so no row grows
+/// past the statement's own size. Anything else is refused.
 fn literal_rows(s: &Toks<'_>, from: usize) -> bool {
     let mut i = from;
-    while i < s.t.len() {
-        let text = s.text(i).unwrap_or("");
-        let ok = match text {
-            "(" | ")" | "," => true,
-            "-" | "+" => s.kind(i + 1) == Some(TokenKind::Number),
-            _ => match s.kind(i) {
-                Some(TokenKind::String | TokenKind::Number) => true,
-                Some(TokenKind::Keyword | TokenKind::Ident) => {
-                    let w = text.to_ascii_uppercase();
-                    let call = VALUE_FUNCTIONS.contains(&w.as_str()) && s.text(i + 1) == Some("(");
-                    let cast_part = matches!(w.as_str(), "AS" | "TEXT" | "BLOB") && s.depth(i) > 1;
-                    call || cast_part || w == "NULL"
-                }
-                _ => false,
-            },
-        };
-        if !ok {
+    loop {
+        if s.text(i) != Some("(") {
             return false;
         }
         i += 1;
+        loop {
+            let Some(next) = value(s, i, REPLACES) else { return false };
+            i = next;
+            match s.text(i) {
+                Some(",") => i += 1,
+                Some(")") => {
+                    i += 1;
+                    break;
+                }
+                _ => return false,
+            }
+        }
+        match s.text(i) {
+            None => return true,
+            Some(",") => i += 1,
+            _ => return false,
+        }
     }
-    true
+}
+
+/// The index after one value at `i`, in [`literal_rows`]'s forms; `None` when it is not one.
+fn value(s: &Toks<'_>, i: usize, replaces: u8) -> Option<usize> {
+    if matches!(s.text(i), Some("-" | "+")) && s.kind(i + 1) == Some(TokenKind::Number) {
+        return Some(i + 2);
+    }
+    if matches!(s.kind(i), Some(TokenKind::String | TokenKind::Number)) || s.is(i, "NULL") {
+        return Some(i + 1);
+    }
+    let string = |k: usize| s.kind(k) == Some(TokenKind::String);
+    let call = |k: usize, f: &str| s.is(k, f) && s.text(k + 1) == Some("(");
+    if call(i, "CAST") && string(i + 2) && s.is(i + 3, "AS") && (s.is(i + 4, "TEXT") || s.is(i + 4, "BLOB")) && s.text(i + 5) == Some(")") {
+        return Some(i + 6);
+    }
+    if call(i, "UNISTR") && string(i + 2) && s.text(i + 3) == Some(")") {
+        return Some(i + 4);
+    }
+    if call(i, "REPLACE") && replaces > 0 {
+        let k = value(s, i + 2, replaces - 1)?;
+        let shape = matches!((s.text(k + 1), s.text(k + 5)), (Some("'\\n'"), Some("10")) | (Some("'\\r'"), Some("13")));
+        let framed =
+            s.text(k) == Some(",") && s.text(k + 2) == Some(",") && call(k + 3, "CHAR") && s.text(k + 6) == Some(")") && s.text(k + 7) == Some(")");
+        return (shape && framed).then_some(k + 8);
+    }
+    None
 }
 
 /// `PRAGMA foreign_keys=OFF` (framing), `PRAGMA user_version = n`, `PRAGMA application_id = n`.
