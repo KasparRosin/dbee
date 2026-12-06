@@ -116,6 +116,17 @@ fn cells(app: &mut App, row: usize, columns: usize) -> Vec<String> {
     (0..columns).map(|c| app.value(&format!("grid-cell-{row}-{c}"))["text"].as_str().unwrap_or_default().to_owned()).collect()
 }
 
+/// Every connection closed (one window holds one at a time), whatever it would lose.
+fn close_all(app: &mut App) {
+    for _ in 0..3 {
+        if app.document()["screen"] == "connections" {
+            break;
+        }
+        app.execute("connection.close", json!({ "force": true }));
+    }
+    app.until("every connection closed", |app| app.document()["screen"] == "connections");
+}
+
 /// A connection to `server`, opened through the engine's `connection.open`.
 fn open(app: &mut App, db: &TestDb, server: &Server, database: &str) {
     let kind = if server.name.starts_with("pg") {
@@ -350,6 +361,7 @@ fn m4_day_end_to_end() {
 
     // 8. MariaDB: the database through mariadb-dump.
     let maria = db.server("mariadbnew").unwrap();
+    close_all(&mut app);
     open(&mut app, db, maria, "shop");
     menu(&mut app, "File", "database.export");
     app.until("the database export's dialog", |app| app.tag("dialog-file").is_some());
@@ -368,6 +380,7 @@ fn m4_day_end_to_end() {
     // 9. A plain dump into a new PostgreSQL database, and OPEN there.
     let name = unique("m4day");
     let _new = dbee_testkit::DropAtEnd::new(pg, [format!("DATABASE IF EXISTS \"{name}\" WITH (FORCE)")]);
+    close_all(&mut app);
     open(&mut app, db, pg, "dbee");
     let file = out(&format!("{name}.sql"));
     let copy = "COPY public.parts (id, label) FROM stdin;\n1\tbolt\n2\tnut é\n3\t\\N\n\\.\n";
@@ -393,13 +406,7 @@ fn m4_day_end_to_end() {
 
     // 10. SQLite: Export Database… writes dbee's own dump of the seed.
     let seed = dbee_testkit::sqlite_seeded(&home.home.join("files"));
-    for _ in 0..3 {
-        if app.document()["screen"] == "connections" {
-            break;
-        }
-        app.execute("connection.close", json!({ "force": true }));
-    }
-    app.until("every connection closed", |app| app.document()["screen"] == "connections");
+    close_all(&mut app);
     app.execute("connection.openFile", json!({ "path": seed }));
     app.until("the SQLite file open", |app| app.document()["screen"] == "workspace" && app.tag("tree-table-main.customers").is_some());
     run_query(&mut app, "SELECT count(*) FROM customers");
