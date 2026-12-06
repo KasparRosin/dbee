@@ -479,7 +479,12 @@ fn close_loses(
     let lost = name.and_then(|n| message.strip_prefix(format!("Disconnect from {n}? ").as_str())).unwrap_or(message);
     let mut asked = crate::close_prompt::asked(&data, lost, quit);
     if quit {
-        asked.text = Stops::on(app.session.state(), connection).said_after(asked.text);
+        let mut stops = Stops::on(app.session.state(), connection);
+        // A query running in the open transaction is named by the transaction's sentence.
+        if losses.iter().any(|l| matches!(l, dbee_engine::cmd::connection::Loss::OpenTransaction { running: Some(_), .. })) {
+            stops.queries.clear();
+        }
+        asked.text = stops.said_after(asked.text);
     }
     let rest = losses.iter().map(|l| l.what()).filter(|w| *w != dbee_engine::cmd::connection::TRANSFER_RUNNING).map(str::to_owned).collect();
     Dialog::CloseLoses { prompt: asked, confirm, rest, job, rerun: on_connection(rerun, connection) }

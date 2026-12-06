@@ -104,6 +104,12 @@ fn a_fake_export_runs_commits_and_ends_in_the_footer() {
     ui.until("committing", |ui| ui.tag("status-transfer-step").is_some());
     assert_eq!(ui.value("status-transfer-step"), json!("committing"));
     assert_eq!(ui.tag("status-cancel").and_then(|c| c.get("enabled").cloned()), Some(json!(false)), "CANCEL off while it commits");
+    // The table bar's EXPORT cell cancels nothing while it commits, and says it is off.
+    ui.click("table-export");
+    ui.frame();
+    assert_eq!(ui.value("status-transfer-step"), json!("committing"), "a click cancels nothing");
+    let cell = ui.tag("table-export").expect("the EXPORT cell");
+    assert_eq!(cell.get("enabled"), Some(&json!(false)), "not a live control while it commits: {cell}");
     ui.until("the transfer's end", |ui| ui.tag("status-transfer").is_none());
     assert!(transfers(&mut ui).is_empty());
 }
@@ -958,6 +964,29 @@ fn a_quit_with_a_query_running_names_the_export_too() {
     }
     assert!(!transfers(&mut ui).is_empty(), "the export still runs");
     assert!(!ui.document()["query"]["running"].is_null(), "the query still runs");
+    ui.execute("query.cancel", json!({}));
+    ui.execute("export.cancel", json!({}));
+}
+
+/// A query running inside the open transaction is named once in the quit question: by the
+/// transaction's sentence, not again as a query that quitting stops.
+#[test]
+fn a_query_running_in_the_transaction_is_named_once_when_quitting() {
+    let db = dbee_testkit::require_testdb!();
+    let (mut ui, _) = exporting(db, 300);
+    ui.execute("tab.newQuery", json!({ "text": "begin" }));
+    ui.execute("query.run", json!({}));
+    ui.execute("query.setText", json!({ "text": "select pg_sleep(30)" }));
+    ui.ok("engine.execute", json!({ "command": "query.run", "params": {}, "wait": false }));
+    ui.until("the query running", |ui| !ui.document()["query"]["running"].is_null());
+    ui.execute("query.setText", json!({ "text": "" }));
+    ui.frame();
+    close_request(&mut ui);
+    let text = ui.value("dialog-text");
+    let said = text.as_str().unwrap_or_default();
+    assert_eq!(said.matches(" is still running").count(), 2, "the export and the transaction's query, each once: {said}");
+    ui.click("dialog-cancel");
+    ui.frame();
     ui.execute("query.cancel", json!({}));
     ui.execute("export.cancel", json!({}));
 }
