@@ -2480,3 +2480,31 @@ fn a_whole_replace_refuses_whatever_a_drop_takes_along_of_any_class() {
         }
     }
 }
+
+/// A view the file makes, owned by a role that may only read its base table, does not fail the
+/// replace: views are not locked before the first DROP (a `LOCK TABLE` on a view checks its
+/// owner's rights on the base tables), their DROP locks them. The database then equals the dump.
+#[test]
+fn a_view_owned_by_another_role_does_not_fail_the_replace() {
+    require_testdb!();
+    for server in [pg14(), pgnew()] {
+        let role = dbee_testkit::unique("m4_viewer");
+        let _role = DropAtEnd::new(server, [format!("ROLE IF EXISTS \"{role}\"")]);
+        dbee_testkit::psql(server, &format!("CREATE ROLE \"{role}\"")).unwrap();
+        let (mut s, src, _gone) = source_database(server, &WHOLE_SETUP.map(String::from));
+        let path = file(&s, &format!("viewer-{}.sql", server.name));
+        pg_dump_sc(server, &src, &path, &["--clean", "--no-owner"]);
+        let dumped = whole_of(server, &src);
+        for sql in [
+            format!("GRANT USAGE ON SCHEMA sc TO \"{role}\""),
+            format!("GRANT SELECT ON sc.p TO \"{role}\""),
+            format!("ALTER VIEW sc.v OWNER TO \"{role}\""),
+            "UPDATE sc.p SET name = 'changed'".to_owned(),
+        ] {
+            psql_on(server, &src, &sql);
+        }
+        s.run_blocking("database.import", json!({ "path": path, "into": "replace" }), T)
+            .unwrap_or_else(|e| panic!("{}: {e} [{}] {}", server.name, e.code(), e.data()));
+        assert_eq!(whole_of(server, &src), dumped, "{}", server.name);
+    }
+}
