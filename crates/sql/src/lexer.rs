@@ -957,6 +957,14 @@ mod tests {
         assert_eq!(pieces(pg, &format!("{p}; SELECT 3")), [p, "SELECT 3"]);
         let named = "CREATE FUNCTION public.f(begin integer) RETURNS integer LANGUAGE sql BEGIN /* c */ ATOMIC SELECT begin; END";
         assert_eq!(pieces(pg, &format!("{named}; SELECT 4")), [named, "SELECT 4"]);
+        for f in [
+            "CREATE FUNCTION public.made() RETURNS public.begin LANGUAGE sql AS 'SELECT 1'",
+            "CREATE FUNCTION public.made() RETURNS begin LANGUAGE sql AS 'SELECT 1'",
+            "CREATE FUNCTION public.back(begin integer) RETURNS integer LANGUAGE sql RETURN begin",
+            "CREATE OR REPLACE FUNCTION begin() RETURNS integer LANGUAGE sql RETURN 1",
+        ] {
+            assert_eq!(pieces(pg, &format!("{f}; SELECT 5")), [f, "SELECT 5"]);
+        }
     }
 
     /// A `;` inside brackets ends no PostgreSQL statement: a rule of several actions, as pg_dump
