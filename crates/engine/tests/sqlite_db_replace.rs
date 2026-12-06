@@ -804,3 +804,31 @@ fn a_file_trigger_before_its_table_s_rows_is_refused() {
     replace(&mut s, &after).unwrap_or_else(|e| panic!("{e} [{}] {}", e.code(), e.data()));
     assert_eq!(shell(&sqlite3, &db, "SELECT v FROM kept"), "mine\n", "the trigger did not run");
 }
+
+/// An outside table's `AUTOINCREMENT` counter is put back exactly as it was, of its own type,
+/// after a file that clears every counter: a counter of `1000.0` stays `1000.0`.
+#[test]
+fn an_outside_counter_is_put_back_as_it_was() {
+    let sqlite3 = dbee_testkit::require_tool!(dbee_testkit::on_path("sqlite3"), "sqlite3");
+    let (mut s, db, dump) = with_target(&sqlite3, &format!("{TARGET}UPDATE sqlite_sequence SET seq = 1000.0 WHERE name = 'kept';"));
+    assert!(std::fs::read_to_string(&dump).unwrap().contains("DELETE FROM sqlite_sequence;"));
+    replace(&mut s, &dump).unwrap_or_else(|e| panic!("{e} [{}] {}", e.code(), e.data()));
+    assert_eq!(shell(&sqlite3, &db, "SELECT seq, typeof(seq) FROM sqlite_sequence WHERE name = 'kept'"), "1000.0|real\n");
+}
+
+/// The `INSTEAD OF` trigger of a view the file does not make, whose body writes a column of a
+/// table the file replaces that the file's table lacks: the replace fails (`triggerBroken`,
+/// naming the view and the trigger), the database as it was.
+#[test]
+fn a_view_s_trigger_that_the_replace_breaks_fails_it() {
+    let sqlite3 = dbee_testkit::require_tool!(dbee_testkit::on_path("sqlite3"), "sqlite3");
+    let view = "ALTER TABLE parent ADD COLUMN gone TEXT;\
+        CREATE VIEW ov AS SELECT v FROM kept;\
+        CREATE TRIGGER ovi INSTEAD OF INSERT ON ov BEGIN INSERT INTO parent(id, name, gone) VALUES (100, new.v, 'x'); END;";
+    let (mut s, db, dump) = with_target(&sqlite3, &format!("{TARGET}{view}"));
+    let before = schema_and_rows(&sqlite3, &db);
+    let e = refused(replace(&mut s, &dump), "a view's trigger");
+    assert_eq!(e.code(), "triggerBroken", "{e} {}", e.data());
+    assert_eq!((&e.data()["table"], &e.data()["triggers"]), (&json!("main.ov"), &json!(["ovi"])), "{}", e.data());
+    assert_eq!(schema_and_rows(&sqlite3, &db), before);
+}
