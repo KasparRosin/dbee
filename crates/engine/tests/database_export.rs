@@ -298,6 +298,40 @@ fn database_export_on_each_mysql_family_server() {
     assert!(ran.len() >= 18, "{ran:?}");
 }
 
+/// A cell larger than `mysqldump`'s own packet limit (24 MiB) exports whole: dbee gives the tool
+/// the largest limit it takes. On the MySQL servers of version 8 and newer (a MariaDB server's
+/// own limit, 16 MiB, holds no larger cell), in a database of the test's own.
+#[test]
+fn a_cell_larger_than_the_tool_s_default_packet_exports_whole() {
+    let db = require_testdb!();
+    require_tools();
+    let _one = serial();
+    const CELL: usize = 30 << 20;
+    let mut ran = 0;
+    for server in db.servers_of(&[Kind::MySql]).into_iter().filter(|s| s.major() >= 8) {
+        let name = dbee_testkit::unique("m4b_big");
+        let _gone = dbee_testkit::DropAtEnd::new(server, [format!("DATABASE IF EXISTS `{name}`")]);
+        let sql = format!(
+            "CREATE DATABASE `{name}`; CREATE TABLE `{name}`.t (id INT PRIMARY KEY, b LONGBLOB); INSERT INTO `{name}`.t VALUES (1, REPEAT('ab', {}))",
+            CELL / 2
+        );
+        dbee_testkit::mysql(server, &sql).unwrap();
+        let length = dbee_testkit::mysql(server, &format!("SELECT LENGTH(b) FROM `{name}`.t")).unwrap();
+        assert_eq!(length.trim(), CELL.to_string(), "{}: the cell was stored whole", server.name);
+        let mut s = session();
+        let id = save(&mut s, ConnectionConfig { database: name.clone(), ..config(server, SslMode::Disable, None) }, Some(pw()));
+        open(&mut s, json!({ "id": id }));
+        let path = out_dir(&s).join("big.sql");
+        s.run_blocking("database.export", json!({ "path": path }), T).unwrap_or_else(|e| panic!("{}: {e} [{}] {}", server.name, e.code(), e.data()));
+        let text = std::fs::read_to_string(&path).unwrap();
+        let hex = text.find("(1,0x").map(|at| &text[at + 5..]).and_then(|rest| rest.split(')').next()).unwrap_or("");
+        assert_eq!(hex.len(), CELL * 2, "{}: the cell's length in the file", server.name);
+        assert!(hex.as_bytes().chunks(4).all(|c| c == b"6162"), "{}: the cell's bytes", server.name);
+        ran += 1;
+    }
+    assert!(ran >= 2, "{ran}");
+}
+
 /// Every MySQL-family server through the test sshd, the host the server's service name (which
 /// resolves only behind the sshd).
 #[test]
