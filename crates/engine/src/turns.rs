@@ -81,6 +81,13 @@ impl Connection for InTurn {
         })
     }
 
+    fn run_holding_literals<'a>(&'a self, sql: &'a str, limits: Limits) -> DbFuture<'a, (ResultSet, Option<dbee_driver::HeldLiterals>)> {
+        Box::pin(async move {
+            let _turn = self.turn().await;
+            self.conn.run_holding_literals(sql, limits).await
+        })
+    }
+
     fn scalar_u64<'a>(&'a self, sql: &'a str) -> DbFuture<'a, u64> {
         Box::pin(async move {
             let _turn = self.turn().await;

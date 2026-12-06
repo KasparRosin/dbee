@@ -39,23 +39,25 @@ fn databases(server: &Server) -> Vec<String> {
     dbee_testkit::mysql(server, "SHOW DATABASES").unwrap().lines().map(str::to_owned).collect()
 }
 
-fn ours(server: &Server) -> Vec<String> {
-    databases(server).into_iter().filter(|d| d.starts_with(&format!("{PREFIX}_"))).collect()
-}
-
-/// The tests that make databases run one at a time: each drops the leftovers of the prefix first.
+/// The tests that make databases run one at a time, so that a test comparing a server's database
+/// list before and after sees only its own.
 static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// `n` fresh database names on `server`, an earlier run's leftovers dropped first, with a guard
-/// that drops them at the end.
-fn names(server: &'static Server, n: usize) -> (Vec<String>, DropAtEnd<'static>, std::sync::MutexGuard<'static, ()>) {
+/// A test's databases and its turn: the databases are dropped before the next test's turn starts
+/// (fields drop in their order), so that test's list of databases never holds them.
+struct Made {
+    _drop: DropAtEnd<'static>,
+    _one: std::sync::MutexGuard<'static, ()>,
+}
+
+/// `n` fresh database names on `server`, unique to this test, with a guard that drops exactly
+/// them at the end, also after a failed assertion. Nothing is dropped by a name's prefix: tests of
+/// other binaries may hold databases of the same prefix at the same time.
+fn names(server: &'static Server, n: usize) -> (Vec<String>, Made) {
     let one = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    for old in ours(server) {
-        let _ = dbee_testkit::mysql(server, &format!("DROP DATABASE IF EXISTS `{old}`"));
-    }
     let names: Vec<String> = (0..n).map(|_| dbee_testkit::unique(PREFIX)).collect();
     let guard = DropAtEnd::new(server, names.iter().map(|n| format!("DATABASE IF EXISTS `{n}`")));
-    (names, guard, one)
+    (names, Made { _drop: guard, _one: one })
 }
 
 /// A database with what a dump writes: tables (bytes that are not UTF-8 among the values), a
@@ -150,7 +152,7 @@ fn new_database_on_each_mysql_family_server() {
     require_testdb!();
     for server in servers() {
         let mut s = on(server);
-        let (n, _drop, _one) = names(server, 2);
+        let (n, _made) = names(server, 2);
         let (source, new) = (&n[0], &n[1]);
         make_source(server, source);
         let (tool, tls) = own_tool(server);
@@ -203,7 +205,7 @@ fn default_files_of_every_tool_load() {
     let mut failed: Vec<String> = Vec::new();
     for server in servers() {
         let mut s = on(server);
-        let (n, _drop, _one) = names(server, 1 + tools.len() * options.len());
+        let (n, _made) = names(server, 1 + tools.len() * options.len());
         make_source(server, &n[0]);
         let mut k = 1;
         for (tool, tls) in &tools {
@@ -256,7 +258,7 @@ fn through_the_sshd() {
         let config = common::via_ssh_to(server, &config_for(&dbee_testkit::target(server)), SshAuth::Key { path: None });
         open(&mut s, json!({ "config": config, "password": pw() }));
         assert_eq!(s.inspect()["connection"]["ssh"], true);
-        let (n, _drop, _one) = names(server, 2);
+        let (n, _made) = names(server, 2);
         make_source(server, &n[0]);
         let (tool, tls) = own_tool(server);
         let path = file(&s, "ssh.sql");
@@ -281,7 +283,7 @@ fn the_n1_file_drops_nothing_in_the_live_target() {
     require_testdb!();
     for server in servers() {
         let mut s = on(server);
-        let (n, _drop, _one) = names(server, 2);
+        let (n, _made) = names(server, 2);
         let (live, new) = (&n[0], &n[1]);
         dbee_testkit::mysql(server, &format!("CREATE DATABASE `{live}`; CREATE TABLE `{live}`.keep (a INT); INSERT INTO `{live}`.keep VALUES (7);"))
             .unwrap();
@@ -303,7 +305,7 @@ fn other_database_qualifier_refused_nothing_created() {
     require_testdb!();
     for server in servers() {
         let mut s = on(server);
-        let (n, _drop, _one) = names(server, 2);
+        let (n, _made) = names(server, 2);
         let (live, new) = (&n[0], &n[1]);
         dbee_testkit::mysql(server, &format!("CREATE DATABASE `{live}`; CREATE TABLE `{live}`.keep (a INT); INSERT INTO `{live}`.keep VALUES (7);"))
             .unwrap();
@@ -340,7 +342,7 @@ fn cancel_kills_the_load_connection_and_drops_the_database() {
     require_testdb!();
     for server in servers() {
         let mut s = on(server);
-        let (n, _drop, _one) = names(server, 1);
+        let (n, _made) = names(server, 1);
         let new = &n[0];
         let path = file(&s, "slow.sql");
         let body = "CREATE TABLE t (a INT);\nDELIMITER ;;\nCREATE TRIGGER slow BEFORE INSERT ON t FOR EACH ROW SET NEW.a = NEW.a + SLEEP(60) ;;\nDELIMITER ;\nINSERT INTO t VALUES (1);\nINSERT INTO t VALUES (2);\n";
@@ -373,7 +375,7 @@ fn cancel_kills_the_load_connection_and_drops_the_database() {
 fn mariadb13_dump_into_mariadb1011() {
     require_testdb!();
     let (from, into) = (server("mariadbnew"), server("mariadb1011"));
-    let (n, _drop, _one) = names(from, 1);
+    let (n, _made) = names(from, 1);
     let m = [dbee_testkit::unique(PREFIX)];
     let _drop2 = DropAtEnd::new(into, [format!("DATABASE IF EXISTS `{}`", m[0])]);
     make_source(from, &n[0]);
@@ -397,7 +399,7 @@ fn mariadb13_dump_into_mariadb1011() {
 fn mysql80_dump_into_mysql57_fails_unchanged_naming_versions() {
     require_testdb!();
     let (from, into) = (server("mysql80"), server("mysql57"));
-    let (n, _drop, _one) = names(from, 1);
+    let (n, _made) = names(from, 1);
     let m = dbee_testkit::unique(PREFIX);
     let _drop2 = DropAtEnd::new(into, [format!("DATABASE IF EXISTS `{m}`")]);
     make_source(from, &n[0]);
@@ -422,7 +424,7 @@ fn bodies_with_unquoted_names_like_reset_and_password_import() {
     require_testdb!();
     for server in servers() {
         let mut s = on(server);
-        let (n, _drop, _one) = names(server, 2);
+        let (n, _made) = names(server, 2);
         let (source, new) = (&n[0], &n[1]);
         let sql = format!(
             "CREATE DATABASE `{source}` CHARACTER SET utf8mb4; USE `{source}`; \
@@ -470,7 +472,7 @@ fn control_connection_killed_during_the_load_leaves_nothing() {
     require_testdb!();
     for server in servers() {
         let mut s = on(server);
-        let (n, _drop, _one) = names(server, 1);
+        let (n, _made) = names(server, 1);
         let new = &n[0];
         let path = file(&s, "killed.sql");
         let body = "CREATE TABLE t (a INT);\nDELIMITER ;;\nCREATE TRIGGER slow BEFORE INSERT ON t FOR EACH ROW SET NEW.a = NEW.a + SLEEP(3) ;;\nDELIMITER ;\nINSERT INTO t VALUES (1);\nINSERT INTO missing VALUES (2);\n";
@@ -512,7 +514,7 @@ fn a_file_cannot_make_the_server_read_it_otherwise_than_the_check() {
     require_testdb!();
     for server in servers() {
         let mut s = on(server);
-        let (n, _drop, _one) = names(server, 2);
+        let (n, _made) = names(server, 2);
         let (live, new) = (&n[0], &n[1]);
         dbee_testkit::mysql(server, &format!("CREATE DATABASE `{live}`; CREATE TABLE `{live}`.keep (a INT); INSERT INTO `{live}`.keep VALUES (7);"))
             .unwrap();
@@ -561,7 +563,7 @@ fn an_existing_database_name_is_left_as_it_was() {
     require_testdb!();
     for server in servers() {
         let mut s = on(server);
-        let (n, _drop, _one) = names(server, 1);
+        let (n, _made) = names(server, 1);
         let there = &n[0];
         dbee_testkit::mysql(
             server,

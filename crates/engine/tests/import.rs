@@ -1118,3 +1118,143 @@ fn a_key_value_missing_past_the_scan_is_refused_naming_its_row() {
         }
     }
 }
+
+// ---- the file's encoding ---------------------------------------------------------------------
+
+/// `text` as UTF-16 in the order `big` says, with a byte order mark when `bom`.
+fn utf16(text: &str, big: bool, bom: bool) -> Vec<u8> {
+    let mut out = match (bom, big) {
+        (false, _) => Vec::new(),
+        (true, false) => vec![0xFF, 0xFE],
+        (true, true) => vec![0xFE, 0xFF],
+    };
+    out.extend(text.encode_utf16().flat_map(|u| if big { u.to_be_bytes() } else { u.to_le_bytes() }));
+    out
+}
+
+/// A UTF-16 file, little- and big-endian, with and without a byte order mark, is found as such
+/// and imported with every character, on every engine; the draft lists the encodings to choose.
+#[test]
+fn utf16_bom_read() {
+    let _db = dbee_testkit::require_testdb!();
+    let csv = "code,price,note\nA1,12.5,Õun šokolaad 😀\nB2,3,žürii \"q\"\n";
+    for t in common::engine_targets() {
+        for (big, bom, found) in [(false, true, "utf16"), (true, true, "utf16"), (false, false, "utf16le"), (true, false, "utf16be")] {
+            let (schema, table, _guard) = notes(&t);
+            let what = format!("{} big {big} bom {bom}", t.name());
+            let (_dir, path) = file("u.csv", &utf16(csv, big, bom));
+            let (mut s, draft, r) = import_from_tab(&t, &schema, &table, &path, json!([]), json!({}));
+            assert_eq!(draft["encoding"], found, "{what}: {draft}");
+            assert_eq!(draft["encodings"], json!(["utf-8", "utf-16", "utf-16le", "utf-16be", "windows-1252", "windows-1257"]), "{what}");
+            assert_eq!(draft["fileColumns"][2]["example"], "Õun šokolaad 😀", "{what}: {draft}");
+            r.unwrap_or_else(|e| panic!("{what}: {e} {}", e.data()));
+            let notes = q(&t, &format!("SELECT note FROM {schema}.{table} ORDER BY code"));
+            // MySQL's client prints a double quote as it is, the others too.
+            assert_eq!(notes, "Õun šokolaad 😀\nžürii \"q\"", "{what}");
+            // Chosen, the order wins over what the file looks like: read big-endian as little,
+            // the header is other characters and no column matches.
+            let tab = tab_of(&run(&mut s, "table.import", json!({ "schema": schema, "table": table, "dialog": true })));
+            let other = if big { "utf-16le" } else { "utf-16be" };
+            let draft = run(&mut s, "import.preview", json!({ "tab": tab, "path": path, "encoding": other }));
+            assert_ne!(draft["fileColumns"][0]["name"], "code", "{what}: {draft}");
+        }
+    }
+}
+
+/// Windows-1257 is never guessed: without `encoding` the file is not UTF-8 at its first
+/// Estonian letter; with it, every letter is read and imported, into a table and into a new one.
+/// Windows-1252 given over a UTF-8 byte order mark reads the mark as its three characters.
+#[test]
+fn windows_1257_estonian_letters() {
+    let _db = dbee_testkit::require_testdb!();
+    // "code,price,note" then "Õun", "šokolaad žürii", "Äär öö €" in Windows-1257.
+    let bytes: &[u8] = b"code,price,note\nA1,1,\xD5un\nB2,2,\xF0okolaad \xFE\xFCrii\nC3,3,\xC4\xE4r \xF6\xF6 \x80\n";
+    let want = "Õun\nšokolaad žürii\nÄär öö €";
+    for t in common::engine_targets() {
+        let (schema, table, _guard) = notes(&t);
+        let (_dir, path) = file("et.csv", bytes);
+        let (_s, r) = preview_of(&t, &schema, &table, &path, json!({}));
+        let draft = r.unwrap_or_else(|e| panic!("{}: {e}", t.name()));
+        assert_eq!(draft["encoding"], json!({ "notUtf8": { "line": 2, "byte": 6 } }), "{}: {draft}", t.name());
+        let mut s = connected_to(&t);
+        let tab = tab_of(&run(&mut s, "table.import", json!({ "schema": schema, "table": table, "dialog": true })));
+        let draft = run(&mut s, "import.preview", json!({ "tab": tab, "path": path, "encoding": "windows-1257" }));
+        assert_eq!(draft["encoding"], "windows1257", "{}: {draft}", t.name());
+        let r = s.run_blocking("table.import", json!({ "tab": tab, "path": path, "encoding": "windows-1257", "sameKey": "stop" }), common::T);
+        r.unwrap_or_else(|e| panic!("{}: {e} {}", t.name(), e.data()));
+        drop(s);
+        assert_eq!(q(&t, &format!("SELECT note FROM {schema}.{table} ORDER BY code")), want, "{}", t.name());
+        // A new table from the same file.
+        let new = dbee_testkit::unique("enc");
+        let _new = dropped_at_end(&t, &schema, &new);
+        let (mut s, tab, draft) = new_table_preview(&t, &schema, &path, json!({ "encoding": "windows-1257", "table": new }));
+        assert_eq!(draft["encoding"], "windows1257", "{}: {draft}", t.name());
+        let done = s.run_blocking("schema.importNewTable", json!({ "tab": tab, "path": path, "table": new, "encoding": "windows-1257" }), common::T);
+        done.unwrap_or_else(|e| panic!("{}: {e} {}", t.name(), e.data()));
+        assert_eq!(q(&t, &format!("SELECT note FROM {schema}.{} ORDER BY code", quoted(&t, &new))), want, "{}", t.name());
+    }
+    let mut s = sqlite();
+    let (schema, table) = a_table(&s);
+    let tab = tab_of(&run(&mut s, "table.import", json!({ "schema": schema, "table": table, "dialog": true })));
+    let (_d, marked) = file("m.csv", b"\xEF\xBB\xBFa,b\n1,2\n");
+    let draft = run(&mut s, "import.preview", json!({ "tab": tab, "path": marked, "encoding": "windows-1252" }));
+    assert_eq!((&draft["encoding"], &draft["fileColumns"][0]["name"]), (&json!("windows1252"), &json!("ï»¿a")), "{draft}");
+    let e = s.run_blocking("import.preview", json!({ "tab": tab, "path": marked, "encoding": "latin-9" }), common::T).unwrap_err();
+    assert_eq!(e.code(), "badParams");
+}
+
+/// A character the chosen encoding does not hold (an unpaired UTF-16 surrogate, a byte
+/// Windows-1252 leaves undefined) is a problem of its row, named by its line and byte in the
+/// preview, and the import fails naming them and writes nothing.
+#[test]
+fn not_utf8_reports_line_and_byte() {
+    let t = common::engine_targets().into_iter().find(TestTarget::is_file).unwrap();
+    let (schema, table, _guard) = notes(&t);
+    let mut s = connected_to(&t);
+    let tab = tab_of(&run(&mut s, "table.import", json!({ "schema": schema, "table": table, "dialog": true })));
+    let mut bytes = utf16("code,price,note\nA1,1,x\nB2,2,", false, true);
+    bytes.extend([0x00, 0xD8, 0x61, 0x00, 0x0A, 0x00]);
+    let (_dir, path) = file("bad16.csv", &bytes);
+    let draft = run(&mut s, "import.preview", json!({ "tab": tab, "path": path, "encoding": "utf-16" }));
+    assert_eq!(draft["encoding"], "utf16", "{draft}");
+    let problem = &draft["scan"]["problems"][0];
+    // `B2,2,` is ten bytes of the file: the surrogate starts at byte 11 of line 3.
+    assert_eq!(
+        problem,
+        &json!({ "row": 2, "line": 3, "byte": 11, "message": "byte 11 of line 3 is not UTF-16 text: choose the file's encoding" }),
+        "{draft}"
+    );
+    let e = s.run_blocking("table.import", json!({ "tab": tab, "path": path, "encoding": "utf-16" }), common::T).unwrap_err();
+    assert_eq!((e.code(), &e.data()["line"]), ("badFile", &json!(3)), "{e} {}", e.data());
+    assert_eq!(q(&t, &format!("SELECT count(*) FROM {schema}.{table}")), "0", "nothing was written");
+    let (_d, cp) = file("bad1252.csv", b"code,price,note\nA1,1,\x81\n");
+    let draft = run(&mut s, "import.preview", json!({ "tab": tab, "path": cp, "encoding": "windows-1252" }));
+    assert_eq!(draft["scan"]["problems"][0]["message"], "byte 6 of line 2 is not Windows-1252 text: choose the file's encoding", "{draft}");
+}
+
+/// Every byte of Windows-1252 and Windows-1257 decodes as `iconv` decodes it, and the bytes it
+/// leaves undefined are refused.
+#[test]
+fn windows_tables_match_iconv() {
+    let iconv = dbee_testkit::require_tool!(dbee_testkit::on_path("iconv"), "iconv");
+    for (name, encoding) in
+        [("WINDOWS-1252", dbee_core::formats::encoding::Encoding::Windows1252), ("WINDOWS-1257", dbee_core::formats::encoding::Encoding::Windows1257)]
+    {
+        for b in 0x80u8..=0xFF {
+            use std::io::{Read as _, Write as _};
+            let mut child = std::process::Command::new(&iconv)
+                .args(["-f", name, "-t", "UTF-8"])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            child.stdin.take().unwrap().write_all(&[b]).unwrap();
+            let out = child.wait_with_output().unwrap();
+            let theirs = out.status.success().then(|| String::from_utf8(out.stdout).unwrap());
+            let mut ours = String::new();
+            let mine = dbee_core::formats::encoding::Decoded::new(&[b][..], encoding).read_to_string(&mut ours).ok().map(|_| ours);
+            assert_eq!(mine, theirs, "{name} byte {b:#04X}");
+        }
+    }
+}

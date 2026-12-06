@@ -823,3 +823,152 @@ fn the_key_on_is_drawn_in_the_key_colour_and_read_as_comes_first() {
     assert_eq!(rings_in(&ui, ui.drawn("newtable-key-1")), [t.text_faint], "`product`, not the key");
     assert!(ui.drawn("import-delimiter").bottom() <= ui.drawn("newtable-name").top(), "DELIMITER above TABLE");
 }
+
+// ---- The keyboard ---------------------------------------------------------------------------
+
+/// The widget that has the keyboard, by its automation id (empty when none has it).
+fn focused_id(ui: &mut Ui) -> String {
+    let all = ui.inspect()["automation"].as_array().cloned().unwrap_or_default();
+    all.iter().find(|t| t["focused"] == true).and_then(|t| t["id"].as_str().map(str::to_owned)).unwrap_or_default()
+}
+
+/// Presses `key` and returns the id of the widget that has the keyboard then.
+fn press(ui: &mut Ui, key: &str) -> String {
+    ui.key(key);
+    ui.frame();
+    ui.frame();
+    focused_id(ui)
+}
+
+/// Tab from where the keyboard is until `id` has it, at most `most` times: the ids passed.
+fn tab_to(ui: &mut Ui, id: &str, most: usize) -> Vec<String> {
+    let mut trail = Vec::new();
+    while trail.last().map(String::as_str) != Some(id) && trail.len() < most {
+        trail.push(press(ui, "Tab"));
+    }
+    assert_eq!(trail.last().map(String::as_str), Some(id), "Tab reaches `{id}`: {trail:?}");
+    trail
+}
+
+/// The import page opens with the keyboard on FILE; by keys alone the same-key choice is
+/// answered (Tab to it, Space) and IMPORT is reached by Tab and run with Enter.
+#[test]
+fn the_import_page_is_driven_by_keys_alone() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = on_orders(db);
+    ui.execute("test.fakeTransfer", json!({ "preview": "table", "ms": 300 }));
+    file_menu(&mut ui, "table.import");
+    ui.until("the import page", |ui| ui.tag("import-file").is_some());
+    ui.frame();
+    assert_eq!(focused_id(&mut ui), "import-file", "the keyboard starts on FILE");
+    let path = ui.home.home.join("prices.csv");
+    std::fs::write(&path, "id;product;price;valid_from;note\n1;Coffee;3,50;01.03.2026;house blend\n").unwrap();
+    ui.text(&path.display().to_string());
+    ui.key("Enter");
+    ui.frame();
+    ui.until("the draft", |ui| ui.tag("import-grid").is_some() && ui.document()["import"]["previewing"].is_null());
+    ui.frame();
+    ui.focus("import-file");
+    let trail = tab_to(&mut ui, "import-same-key-stop", 40);
+    assert!(!trail.contains(&"import-run".to_owned()), "IMPORT is off until answered, so Tab passes it: {trail:?}");
+    press(&mut ui, "Space");
+    assert_eq!(ui.value("import-same-key"), json!("stop"), "Space chose STOP");
+    tab_to(&mut ui, "import-run", 40);
+    ui.key("Enter");
+    ui.frame();
+    ui.until("the import started", |ui| ui.tag("import-run").is_none_or(|t| t["value"]["state"] != "ready"));
+}
+
+/// The new-table page opens with the keyboard on FILE, and IMPORT is reached by Tab past every
+/// COLUMNS row and run with Enter, also at 640 × 420.
+#[test]
+fn the_new_table_page_reaches_import_by_tab() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = on_orders(db);
+    ui.execute("test.fakeTransfer", json!({ "preview": "newTable", "ms": 300 }));
+    ui.execute("schema.importNewTable", json!({ "schema": "shop", "dialog": true }));
+    ui.frame();
+    ui.until("the new-table page", |ui| ui.tag("import-file").is_some());
+    ui.frame();
+    assert_eq!(focused_id(&mut ui), "import-file", "the keyboard starts on FILE");
+    drop(ui);
+    let mut ui = small_new_table_page(db);
+    ui.focus("import-file");
+    let trail = tab_to(&mut ui, "import-run", 80);
+    assert!(trail.contains(&"newtable-name".to_owned()), "TABLE's name on the way: {trail:?}");
+    let run = ui.drawn("import-run");
+    assert!(run.height() >= 27.0 && run.bottom() <= 420.0, "IMPORT in view: {run:?}");
+    ui.key("Enter");
+    ui.frame();
+    ui.until("the import started", |ui| ui.tag("import-run").is_none_or(|t| t["value"]["state"] != "ready"));
+}
+
+/// The new-table page at 640 × 420 with a file read through the armed new-table draft.
+fn small_new_table_page(db: &dbee_testkit::TestDb) -> Ui {
+    let mut ui = Ui::connected_in(db, egui::vec2(640.0, 420.0));
+    ui.open("shop", "orders");
+    ui.until("the page", |ui| ui.table()["loading"].is_null());
+    ui.execute("test.fakeTransfer", json!({ "preview": "newTable", "ms": 300 }));
+    ui.execute("schema.importNewTable", json!({ "schema": "shop", "dialog": true }));
+    ui.frame();
+    ui.until("the new-table page", |ui| ui.tag("import-file").is_some());
+    let path = ui.home.home.join("prices.csv");
+    std::fs::write(&path, "id;product;price;valid_from;note\n1;Coffee;3,50;01.03.2026;house blend\n").unwrap();
+    ui.focus("import-file");
+    ui.ctrl("A");
+    ui.text(&path.display().to_string());
+    ui.key("Enter");
+    ui.frame();
+    ui.until("the draft", |ui| ui.tag("newtable-columns").is_some() && ui.document()["import"]["previewing"].is_null());
+    ui.frame();
+    ui
+}
+
+// ---- ENCODING ---------------------------------------------------------------------------------
+
+/// A file that is not UTF-8 (armed): ENCODING stands first in the read-as row with nothing
+/// chosen, the note says which line and asks for the encoding, IMPORT is off with the same ask;
+/// its list is the engine's encodings, and a choice reads the file again.
+#[test]
+fn a_file_not_in_utf8_asks_for_its_encoding_and_reads_again_with_it() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = page_with(db, json!("notUtf8"));
+    assert_eq!(ui.value("import-encoding"), json!(null), "nothing chosen");
+    assert_eq!(ui.value("import-note"), json!("`prices.csv` isn't UTF-8 (line 3): choose its encoding."));
+    assert!(!enabled(&mut ui, "import-run"), "IMPORT waits for the encoding");
+    assert!(ui.drawn("import-encoding").right() <= ui.drawn("import-delimiter").left(), "ENCODING first");
+    ui.click("import-encoding");
+    ui.until("ENCODING's list", |ui| ui.tag("import-encoding-windows-1252").is_some());
+    for e in dbee_engine::cmd::import::ENCODINGS {
+        assert!(ui.tag(&format!("import-encoding-{e}")).is_some(), "{e} listed");
+    }
+    let seq = ui.document()["import"]["seq"].clone();
+    ui.click("import-encoding-windows-1252");
+    ui.until("the file read again", |ui| ui.document()["import"]["seq"] != seq && ui.document()["import"]["previewing"].is_null());
+}
+
+/// A file read as UTF-8 shows no ENCODING.
+#[test]
+fn a_utf8_file_shows_no_encoding() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = page_with(db, json!("table"));
+    assert!(ui.tag("import-encoding").is_none());
+}
+
+/// At 640 × 420 every control Tab reaches on the import page, the part that scrolls included
+/// (the read-as row, the FROM dropdowns), is brought into view when it gets the keyboard.
+#[test]
+fn tab_brings_each_control_of_the_small_page_into_view() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = small_page(db, "table");
+    ui.focus("import-file");
+    // Tags are clipped to what shows, so a control out of view is shorter than its 24.
+    let mut seen: Vec<(String, f64)> = Vec::new();
+    while seen.last().is_none_or(|(id, _)| id != "import-same-key-stop") && seen.len() < 40 {
+        let id = press(&mut ui, "Tab");
+        let shown = ui.tag(&id).map_or(0.0, |t| t["rect"][3].as_f64().unwrap_or(0.0));
+        seen.push((id, shown));
+    }
+    let hidden: Vec<&(String, f64)> = seen.iter().filter(|(_, h)| *h < 24.0).collect();
+    assert!(hidden.is_empty(), "out of view when focused: {hidden:?} (of {seen:?})");
+}

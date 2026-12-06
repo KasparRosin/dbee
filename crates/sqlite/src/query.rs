@@ -3,7 +3,7 @@
 
 use dbee_core::{Column, ResultSet};
 use dbee_driver::transfer::StatementDone;
-use dbee_driver::{DbError, Limits, QUERY_LIMITS, ROW_COST, TransactionState, cell_cost, column_cost};
+use dbee_driver::{DbError, HeldLiterals, Limits, QUERY_LIMITS, ROW_COST, Stored, TransactionState, cell_cost, column_cost};
 use dbee_sql::Dialect;
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, Statement};
@@ -46,6 +46,14 @@ impl SqliteConnection {
         self.run_as(sql, limits, Columns::Untyped).await
     }
 
+    /// [`SqliteConnection::run`], with each kept value's storage class and, where its shown text
+    /// cannot give it, its literal ([`HeldLiterals`]), counted against `limits.max_bytes`.
+    pub async fn run_holding_literals(&self, sql: &str, limits: Limits) -> Result<(ResultSet, Option<HeldLiterals>), DbError> {
+        let _turn = self.lock().await?;
+        let sql = sql.to_owned();
+        self.blocking(move |s, running| run_text_holding(s, running, &sql, limits, Columns::Typed, true)).await
+    }
+
     /// The first cell of the first row as an unsigned integer (a count).
     pub async fn scalar_u64(&self, sql: &str) -> Result<u64, DbError> {
         let result = self.run_as(sql, Limits { max_rows: 1, ..QUERY_LIMITS }, Columns::Unnamed).await?;
@@ -77,7 +85,7 @@ impl SqliteConnection {
         self.blocking(move |s, running| {
             s.refused.store(0, std::sync::atomic::Ordering::Relaxed);
             let limits = Limits { max_rows: 0, ..QUERY_LIMITS };
-            let r = statement(s, running, &text, 0, text.len(), limits, Columns::Unnamed)
+            let (r, _) = statement(s, running, &text, 0, text.len(), limits, Columns::Unnamed, false)
                 .map_err(|e| interrupted_or(running, errors::refused(e, s.refused.load(std::sync::atomic::Ordering::Relaxed))))?;
             Ok(StatementDone { rows_affected: r.rows_affected, no_backslash_escapes: None })
         })
@@ -93,27 +101,39 @@ impl SqliteConnection {
 
 /// Run every statement of `sql` on `s` in turn, as [`SqliteConnection::run`] describes.
 pub(crate) fn run_text(s: &mut Session, running: &Running, sql: &str, limits: Limits, columns: Columns) -> Result<ResultSet, DbError> {
+    run_text_holding(s, running, sql, limits, columns, false).map(|(result, _)| result)
+}
+
+/// [`run_text`], with the kept result's [`HeldLiterals`] when `hold`.
+fn run_text_holding(
+    s: &mut Session,
+    running: &Running,
+    sql: &str,
+    limits: Limits,
+    columns: Columns,
+    hold: bool,
+) -> Result<(ResultSet, Option<HeldLiterals>), DbError> {
     if sql.contains('\0') {
         return Err(DbError::Other(NUL.into()));
     }
-    let mut kept: Option<ResultSet> = None;
+    let mut kept: Option<(ResultSet, Option<HeldLiterals>)> = None;
     let mut affected = None;
     for range in dbee_sql::lexer::statements(Dialect::Sqlite, sql) {
         if running.interrupted() {
             return Err(DbError::Cancelled);
         }
         s.refused.store(0, std::sync::atomic::Ordering::Relaxed);
-        let result = statement(s, running, sql, range.start, range.end, limits, columns)
+        let (result, held) = statement(s, running, sql, range.start, range.end, limits, columns, hold)
             .map_err(|e| interrupted_or(running, errors::refused(e, s.refused.load(std::sync::atomic::Ordering::Relaxed))))?;
         affected = result.rows_affected.or(affected);
-        if !result.columns.is_empty() || kept.as_ref().is_none_or(|k| k.columns.is_empty()) {
+        if !result.columns.is_empty() || kept.as_ref().is_none_or(|(k, _)| k.columns.is_empty()) {
             // A result with rows outranks one without.
-            kept = Some(result);
+            kept = Some((result, held));
         }
     }
-    let mut result = kept.unwrap_or(ResultSet { complete: true, ..ResultSet::default() });
+    let (mut result, held) = kept.unwrap_or((ResultSet { complete: true, ..ResultSet::default() }, hold.then(|| HeldLiterals::new(0))));
     result.rows_affected = affected;
-    Ok(result)
+    Ok((result, held))
 }
 
 /// `e`, or [`DbError::Cancelled`] when dbee interrupted the call: SQLite does not always say so
@@ -124,7 +144,9 @@ pub(crate) fn interrupted_or(running: &Running, e: DbError) -> DbError {
     if running.interrupted() { DbError::Cancelled } else { e }
 }
 
-/// Prepare and step the statement at bytes `start..end` of `sql`.
+/// Prepare and step the statement at bytes `start..end` of `sql`; with `hold`, also the kept
+/// values' [`HeldLiterals`].
+#[allow(clippy::too_many_arguments)]
 fn statement(
     s: &mut Session,
     running: &Running,
@@ -133,7 +155,8 @@ fn statement(
     end: usize,
     limits: Limits,
     columns: Columns,
-) -> Result<ResultSet, DbError> {
+    hold: bool,
+) -> Result<(ResultSet, Option<HeldLiterals>), DbError> {
     let failed = |e: rusqlite::Error| errors::in_text(e, sql, start);
     let text = sql.get(start..end).ok_or_else(|| DbError::Other("the statement is not in the text".into()))?;
     let c = &s.conn;
@@ -152,6 +175,7 @@ fn statement(
     let mut reals = Reals { conn: c, cast: None };
     let mut set = ResultSet { complete: true, ..ResultSet::default() };
     let mut described: Option<Vec<Column>> = None;
+    let mut held: Option<HeldLiterals> = None;
     let mut bytes: usize = 0;
     let mut rows = st.raw_query();
     while let Some(row) = rows.next().map_err(failed)? {
@@ -161,6 +185,9 @@ fn statement(
             bytes = named.iter().map(column_cost).fold(0, usize::saturating_add);
             if bytes > limits.max_bytes {
                 return Err(DbError::TooLarge { left: limits.max_bytes });
+            }
+            if hold {
+                held = Some(HeldLiterals::new(named.len()));
             }
             described = Some(named);
         }
@@ -174,15 +201,25 @@ fn statement(
             continue;
         }
         let mut cells = Vec::with_capacity(width);
+        let mut stored = Vec::with_capacity(if held.is_some() { width } else { 0 });
         for i in 0..width {
-            cells.push(cell(row.get_ref(i).map_err(errors::from_sqlite)?, &mut reals).map_err(failed)?);
+            let v = row.get_ref(i).map_err(errors::from_sqlite)?;
+            let c = cell(v, &mut reals).map_err(failed)?;
+            if held.is_some() {
+                stored.push(stored_of(v, c.as_ref()));
+            }
+            cells.push(c);
         }
         let row_bytes = cells.iter().fold(ROW_COST, |sum, cell| sum.saturating_add(cell_cost(cell.as_ref().map(CellText::len))));
+        let row_bytes = stored.iter().fold(row_bytes, |sum, (_, exact)| sum.saturating_add(HeldLiterals::cell_cost(exact.as_deref())));
         if bytes.saturating_add(row_bytes) > limits.max_bytes {
             set.complete = false;
             continue;
         }
         bytes = bytes.saturating_add(row_bytes);
+        if let Some(held) = held.as_mut() {
+            held.push_row(stored);
+        }
         set.rows.push(cells.into_iter().map(|cell| cell.map(CellText::into_string)).collect());
     }
     drop(rows);
@@ -194,6 +231,7 @@ fn statement(
         Some(named) => named,
         None => describe(&st, columns)?,
     };
+    let held = if hold { Some(held.unwrap_or_else(|| HeldLiterals::new(set.columns.len()))) } else { None };
     set.rows_affected = if c.total_changes() != changes_before {
         Some(c.changes())
     } else if set.columns.is_empty() {
@@ -201,7 +239,26 @@ fn statement(
     } else {
         None
     };
-    Ok(set)
+    Ok((set, held))
+}
+
+/// `v`'s storage class, and its literal when its shown text `shown` cannot give it: a real whose
+/// shown digits are not its literal ([`real_literal`]), text that is not UTF-8 or holds a NUL.
+fn stored_of(v: ValueRef<'_>, shown: Option<&CellText<'_>>) -> (Stored, Option<String>) {
+    match v {
+        ValueRef::Null => (Stored::Null, None),
+        ValueRef::Integer(_) => (Stored::Integer, None),
+        ValueRef::Real(x) => {
+            let exact = real_literal(x);
+            let same = matches!(shown, Some(CellText::Number(text)) if *text == exact);
+            (Stored::Real, (!same).then_some(exact))
+        }
+        ValueRef::Text(_) => match literal(v) {
+            Some(CellText::Quoted(_)) | None => (Stored::Text, None),
+            Some(other) => (Stored::Text, Some(other.into_string())),
+        },
+        ValueRef::Blob(_) => (Stored::Blob, None),
+    }
 }
 
 /// The statement's result columns, as `columns` asks.
@@ -352,7 +409,7 @@ mod tests {
         let _call = running.start();
         assert!(running.interrupt());
         let sql = "CREATE TABLE never (a INTEGER)";
-        assert_eq!(statement(&mut s, &running, sql, 0, sql.len(), QUERY_LIMITS, Columns::Typed).err(), Some(DbError::Cancelled));
+        assert_eq!(statement(&mut s, &running, sql, 0, sql.len(), QUERY_LIMITS, Columns::Typed, false).err(), Some(DbError::Cancelled));
         // SQLite cleared its own interrupt at the prepare: only dbee's mark kept the step from running.
         let made = s.conn.query_row("SELECT count(*) FROM sqlite_schema WHERE name = 'never'", [], |row| row.get::<_, i64>(0)).unwrap();
         assert_eq!(made, 0);

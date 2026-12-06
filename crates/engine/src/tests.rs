@@ -984,13 +984,11 @@ fn m4_commands_answer_comes_later() {
     let import = s.state.open_import(c, crate::cmd::import::ImportInto::Table(TableRef { schema: "shop".into(), name: "orders".into() }));
     s.state.active = Some(query);
     // `table.export`, `schema.exportTables`, `query.export` (`crates/engine/tests/export.rs`,
-    // `query_export.rs`), `table.import` and `schema.importNewTable` (`import.rs`), `database.findTools`
-    // and `database.setTool` (`cmd::database`'s tests), `database.inspectFile` and
-    // `database.import` on PostgreSQL (`crates/engine/tests/database_import.rs`) run.
-    let runs = [
-        ("import.preview", json!({ "tab": import.0, "path": "/tmp/in.csv", "encoding": "windows-1257", "rows": 100 })),
-        ("database.undoInterrupted", json!({ "journal": "1" })),
-    ];
+    // `query_export.rs`), `table.import`, `schema.importNewTable` and `import.preview` in any
+    // encoding (`import.rs`), `database.findTools` and `database.setTool` (`cmd::database`'s
+    // tests), `database.inspectFile` and `database.import` on PostgreSQL
+    // (`crates/engine/tests/database_import.rs`) run.
+    let runs = [("database.undoInterrupted", json!({ "journal": "1" }))];
     for (id, params) in runs {
         assert_eq!(s.execute(id, params), Err(EngineError::Disabled { id: id.into(), why: cmd::COMES_LATER.into() }), "{id}");
     }

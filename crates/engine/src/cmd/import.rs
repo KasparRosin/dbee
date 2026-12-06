@@ -6,14 +6,17 @@
 //! focuses an **import tab** ([`ImportTab`]) and returns `{tab}`, and each `import.preview` on it
 //! replaces the tab's draft ([`ImportDraft`]).
 //!
-//! The preview of a UTF-8 file into a table reads the file, matches its columns with the table's
+//! A file is read in the encoding the user chose (`encoding`), else in the one its first bytes say
+//! (UTF-8 or UTF-16; Windows-1252 and Windows-1257 are never guessed), decoded to UTF-8 before
+//! the readers and their caps see it.
+//!
+//! The preview of a file into a table reads the file, matches its columns with the table's
 //! (`badMapping` refuses a matching), converts the first rows and stores them in a temporary
 //! table on a side connection, which is rolled back: the draft shows the values as the server
 //! stored them, and the target is left as it was. Into a new table, the preview suggests the
 //! table's name, its columns' names and types and its key from the file, takes the page's
 //! changes (`newColumns`, `addId`, `table`), says each column's own problem, and stores the first
-//! rows in a temporary table of the chosen types. Other encodings answer [`super::COMES_LATER`]
-//! after their params' shapes are parsed.
+//! rows in a temporary table of the chosen types.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -26,6 +29,7 @@ use serde_json::json;
 
 use dbee_core::ColumnInfo;
 use dbee_core::formats::convert::{DateOrder as CoreDateOrder, Decimal as CoreDecimal, ReadAs};
+use dbee_core::formats::encoding::Encoding;
 use dbee_core::formats::read::ReadError;
 use dbee_core::formats::sniff::Sniffed;
 use dbee_sql::Dialect;
@@ -35,7 +39,9 @@ use dbee_transfer::import::{
     scan_for_new_table,
 };
 
-use super::{CommandSpec, bad, comes_later, connected, dialog_param, needed_connection, needed_path, p, writable};
+#[cfg(feature = "fakes")]
+use super::comes_later;
+use super::{CommandSpec, bad, connected, dialog_param, needed_connection, needed_path, p, writable};
 use crate::transfers::{TransferError, db_failed};
 use crate::{ConnectionId, EngineError, JobId, Json, Outcome, Session, Tab, TabId, Which};
 
@@ -145,6 +151,8 @@ pub struct ImportDraft {
     pub new_table: Option<NewTable>,
     /// The first rows by `applied`, as the server will store them; `None` is NULL.
     pub rows: Vec<Vec<Option<String>>>,
+    /// The `encoding` param's values, to choose from.
+    pub encodings: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -265,7 +273,13 @@ pub enum EncodingFound {
     #[default]
     Utf8,
     Utf8Bom,
+    /// UTF-16 with a byte order mark, in either order.
     Utf16,
+    /// UTF-16 without a byte order mark, detected or chosen.
+    #[serde(rename = "utf16le")]
+    Utf16Le,
+    #[serde(rename = "utf16be")]
+    Utf16Be,
     Windows1252,
     Windows1257,
     /// Not valid UTF-8, and no `encoding` was given: where the first bad byte is.
@@ -310,7 +324,34 @@ pub const PREVIEW_MAX_ROWS: usize = 100;
 pub const PREVIEW_ROWS: usize = 20;
 
 /// The encodings an import reads (its `encoding` param).
-pub const ENCODINGS: &[&str] = &["utf-8", "utf-16", "windows-1252", "windows-1257"];
+pub const ENCODINGS: &[&str] = &["utf-8", "utf-16", "utf-16le", "utf-16be", "windows-1252", "windows-1257"];
+
+/// The encoding the `encoding` param names; `None` detects it.
+fn chosen_encoding(params: &Json) -> Result<Option<Encoding>, EngineError> {
+    Ok(p::opt_one_of(params, "encoding", ENCODINGS)?.and_then(Encoding::named))
+}
+
+/// What a draft says the file was read in: UTF-16 with or without its mark; UTF-8 with its mark,
+/// or where it stopped being UTF-8.
+fn encoding_found(read: &FileRead) -> EncodingFound {
+    match read.encoding.encoding {
+        Encoding::Utf8 => match &read.error {
+            Some(e) if e.kind == dbee_core::formats::read::ReadErrorKind::NotUtf8 => EncodingFound::NotUtf8 { line: e.line, byte: e.byte },
+            _ if read.bom => EncodingFound::Utf8Bom,
+            _ => EncodingFound::Utf8,
+        },
+        Encoding::Utf16 | Encoding::Utf16Le | Encoding::Utf16Be if read.encoding.bom => EncodingFound::Utf16,
+        Encoding::Utf16 | Encoding::Utf16Le => EncodingFound::Utf16Le,
+        Encoding::Utf16Be => EncodingFound::Utf16Be,
+        Encoding::Windows1252 => EncodingFound::Windows1252,
+        Encoding::Windows1257 => EncodingFound::Windows1257,
+    }
+}
+
+/// [`ENCODINGS`], as a draft lists them.
+fn encodings() -> Vec<String> {
+    ENCODINGS.iter().map(|e| (*e).to_owned()).collect()
+}
 
 /// `enabled` of the imports: on a connection that may write, with no other transfer on it.
 fn import_enabled(s: &Session) -> Result<(), String> {
@@ -387,9 +428,6 @@ fn table_import(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> 
         Some(_) => Some(dbee_transfer::import::SameKey::Stop),
         None => None,
     };
-    if p::opt_str(params, "encoding")?.is_some_and(|e| e != "utf-8") {
-        return Err(comes_later());
-    }
     // The table: `schema` and `table`, or the import tab's (or a table tab's) table.
     let tab = named_tab(s, params, connection)?.map(Tab::id);
     let table = dialog_table(s, params, connection)?;
@@ -428,6 +466,7 @@ fn table_import(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> 
         fold: dialect.column_key("A") == dialect.column_key("a"),
         nul_ok: dialect.literal("\0").is_ok(),
         same_key,
+        encoding: chosen_encoding(params)?,
     };
     let stop = Arc::new(crate::jobs::Stop::default());
     let progress = Arc::new(dbee_driver::transfer::Progress::new(None, None, None));
@@ -464,6 +503,8 @@ struct ImportAsk {
     /// The engine stores a NUL in text.
     nul_ok: bool,
     same_key: Option<dbee_transfer::import::SameKey>,
+    /// The `encoding` param: `None` detects it.
+    encoding: Option<Encoding>,
 }
 
 /// The import's job: the file's columns read and matched as the preview matches them (the
@@ -477,7 +518,8 @@ async fn import_job(
 ) -> Result<Json, EngineError> {
     use dbee_transfer::import::{ImportFailed, ImportPlan, SameKey as Same, import_rows};
     let (path, kind, delimiter) = (ask.path.clone(), ask.kind, ask.delimiter);
-    let read = crate::transfers::blocking(move || read_file(&path, kind, delimiter, PREVIEW_ROWS)).await?;
+    let encoding = ask.encoding;
+    let read = crate::transfers::blocking(move || read_file(&path, kind, delimiter, PREVIEW_ROWS, encoding)).await?;
     let read = read.map_err(|e| file_refused(&ask.path, &e))?;
     if let Some(e) = &read.error {
         return Err(file_refused(&ask.path, e));
@@ -518,6 +560,7 @@ async fn import_job(
         path: ask.path.clone(),
         kind: ask.kind,
         delimiter: ask.delimiter.or((ask.kind == FileKind::Csv).then(|| detected.delimiter.byte())),
+        encoding: read.encoding.encoding,
         read_as,
         table: ask.table.clone(),
         file_columns: read.columns.clone(),
@@ -609,9 +652,6 @@ fn new_table_import(s: &mut Session, params: &Json) -> Result<Outcome, EngineErr
     read_params(params)?;
     new_columns_param(params)?;
     p::bool_or(params, "addId", false)?;
-    if p::opt_str(params, "encoding")?.is_some_and(|e| e != "utf-8") {
-        return Err(comes_later());
-    }
     let tab = named_tab(s, params, connection)?.map(Tab::id);
     let schema = dialog_schema(s, params, connection)?;
     let dialect = s.state.dialect(Which::Id(connection));
@@ -695,6 +735,8 @@ struct NewAsk {
     add_id: Option<bool>,
     /// How far the scan that checks the key reads ([`dbee_transfer::import::SCAN_BYTES`]).
     scan_bytes: u64,
+    /// The `encoding` param: `None` detects it.
+    encoding: Option<Encoding>,
 }
 
 impl NewAsk {
@@ -742,6 +784,7 @@ impl NewAsk {
             },
             delimiter,
             scan_bytes: dbee_transfer::import::SCAN_BYTES,
+            encoding: chosen_encoding(params)?,
             decimal: p::opt_str(params, "decimal")?.map(|d| if d == "comma" { Decimal::Comma } else { Decimal::Point }),
             dates: p::opt_str(params, "dates")?.map(|d| match d {
                 "dmy" => DateOrder::Dmy,
@@ -789,7 +832,8 @@ struct NewRead {
 async fn read_for_new_table(ask: &NewAsk, keep: usize) -> Result<NewRead, EngineError> {
     let (path, kind, delimiter) = (ask.path.clone(), ask.kind, ask.delimiter);
     let guessed = if ask.decimal.is_none() || ask.dates.is_none() {
-        let first = crate::transfers::blocking(move || read_file(&path, kind, delimiter, keep)).await?;
+        let encoding = ask.encoding;
+        let first = crate::transfers::blocking(move || read_file(&path, kind, delimiter, keep, encoding)).await?;
         let first = first.map_err(|e| file_refused(&ask.path, &e))?;
         formats_of(&first.sniffed, first.bom, kind)
     } else {
@@ -801,8 +845,9 @@ async fn read_for_new_table(ask: &NewAsk, keep: usize) -> Result<NewRead, Engine
         Some(cols) => KeysToCheck { names: cols.iter().filter(|c| c.key && c.include).map(|c| c.from.clone()).collect(), id: false },
         None => KeysToCheck { names: Vec::new(), id: true },
     };
-    let (path, d, scan_bytes) = (ask.path.clone(), ask.dialect, ask.scan_bytes);
-    let scanned = crate::transfers::blocking(move || scan_for_new_table(&path, kind, delimiter, keep, read_as, d, &check, scan_bytes)).await?;
+    let (path, d, scan_bytes, encoding) = (ask.path.clone(), ask.dialect, ask.scan_bytes, ask.encoding);
+    let scanned =
+        crate::transfers::blocking(move || scan_for_new_table(&path, kind, delimiter, keep, encoding, read_as, d, &check, scan_bytes)).await?;
     let (read, scan) = scanned.map_err(|e| file_refused(&ask.path, &e))?;
     let detected = formats_of(&read.sniffed, read.bom, kind);
     let mut used = detected.clone();
@@ -956,6 +1001,7 @@ async fn new_table_job(
         path: ask.path.clone(),
         kind: ask.kind,
         delimiter: ask.delimiter.or((ask.kind == FileKind::Csv).then(|| nr.read.sniffed.delimiter.byte())),
+        encoding: nr.read.encoding.encoding,
         read_as: core_read_as(&nr.used),
         table: table.clone(),
         file_columns: nr.read.columns.clone(),
@@ -1180,6 +1226,8 @@ struct PreviewPlan {
     key: Option<Vec<String>>,
     given: Vec<(String, Source)>,
     fold: bool,
+    /// The `encoding` param: `None` detects it.
+    encoding: Option<Encoding>,
 }
 
 fn preview(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
@@ -1197,10 +1245,6 @@ fn preview(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
     // Armed, the fakes' canned draft answers instead.
     #[cfg(feature = "fakes")]
     if s.fakes.is_some() {
-        return Err(comes_later());
-    }
-    // Files in other encodings are read in later versions.
-    if p::opt_str(params, "encoding")?.is_some_and(|e| e != "utf-8") {
         return Err(comes_later());
     }
     let table = match &import.into {
@@ -1250,6 +1294,7 @@ fn preview(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
         key,
         given: given_columns(params)?,
         fold: dialect.column_key("A") == dialect.column_key("a"),
+        encoding: chosen_encoding(params)?,
     };
     let stop = Arc::new(crate::jobs::Stop::default());
     let open = crate::transfers::side::open_side_connection(s, import.connection, dbee_driver::Purpose::Transfer, Arc::clone(&stop))?;
@@ -1286,8 +1331,8 @@ async fn preview_job(
     open: impl std::future::Future<Output = Result<Arc<dyn dbee_driver::Connection>, crate::transfers::side::SideError>> + Send,
     plan: PreviewPlan,
 ) -> Result<ImportDraft, EngineError> {
-    let (path, kind, delimiter, keep) = (plan.path.clone(), plan.kind, plan.delimiter, plan.keep);
-    let read = crate::transfers::blocking(move || read_file(&path, kind, delimiter, keep)).await?;
+    let (path, kind, delimiter, keep, encoding) = (plan.path.clone(), plan.kind, plan.delimiter, plan.keep, plan.encoding);
+    let read = crate::transfers::blocking(move || read_file(&path, kind, delimiter, keep, encoding)).await?;
     let read = read.map_err(|e| file_refused(&plan.path, &e))?;
     let bytes = std::fs::metadata(&plan.path).map(|m| m.len()).unwrap_or(0);
     let detected = formats_of(&read.sniffed, read.bom, kind);
@@ -1302,20 +1347,18 @@ async fn preview_job(
         used.dates = d;
     }
     let matching = match_columns(&read.columns, &plan.columns, &plan.given, plan.fold).map_err(|b| mapping_refused(&b))?;
-    let mut encoding = if read.bom { EncodingFound::Utf8Bom } else { EncodingFound::Utf8 };
+    let encoding = encoding_found(&read);
     let mut problems = Vec::new();
-    if let Some(e) = &read.error {
-        if e.kind == dbee_core::formats::read::ReadErrorKind::NotUtf8 {
-            encoding = EncodingFound::NotUtf8 { line: e.line, byte: e.byte };
-        } else {
-            problems.push(CellProblem {
-                row: e.row.unwrap_or(read.records.saturating_add(1)),
-                line: Some(e.line),
-                byte: Some(e.byte),
-                column: String::new(),
-                message: e.what(),
-            });
-        }
+    if let Some(e) = &read.error
+        && e.kind != dbee_core::formats::read::ReadErrorKind::NotUtf8
+    {
+        problems.push(CellProblem {
+            row: e.row.unwrap_or(read.records.saturating_add(1)),
+            line: Some(e.line),
+            byte: Some(e.byte),
+            column: String::new(),
+            message: e.what(),
+        });
     }
     // The columns that take a value from the file, with where it comes from.
     let fed: Vec<(&ColumnInfo, usize)> = plan.columns.iter().zip(&matching.applied).filter_map(|(c, (_, from))| from.map(|f| (c, f))).collect();
@@ -1387,6 +1430,7 @@ async fn preview_job(
         unused: matching.unused,
         needs_value: matching.needs_value,
         encoding,
+        encodings: encodings(),
         scan: Scan { records: Some(read.records), complete: read.complete && read.error.is_none(), problems },
         key: plan.key,
         same_key: None,
@@ -1440,20 +1484,18 @@ async fn new_preview_job(
     let nr = read_for_new_table(&ask, keep).await?;
     let nt = plan_new_table(&ask, &nr)?;
     let bytes = std::fs::metadata(&ask.path).map(|m| m.len()).unwrap_or(0);
-    let mut encoding = if nr.read.bom { EncodingFound::Utf8Bom } else { EncodingFound::Utf8 };
+    let encoding = encoding_found(&nr.read);
     let mut problems = Vec::new();
-    if let Some(e) = &nr.read.error {
-        if e.kind == dbee_core::formats::read::ReadErrorKind::NotUtf8 {
-            encoding = EncodingFound::NotUtf8 { line: e.line, byte: e.byte };
-        } else {
-            problems.push(CellProblem {
-                row: e.row.unwrap_or(nr.read.records.saturating_add(1)),
-                line: Some(e.line),
-                byte: Some(e.byte),
-                column: String::new(),
-                message: e.what(),
-            });
-        }
+    if let Some(e) = &nr.read.error
+        && e.kind != dbee_core::formats::read::ReadErrorKind::NotUtf8
+    {
+        problems.push(CellProblem {
+            row: e.row.unwrap_or(nr.read.records.saturating_add(1)),
+            line: Some(e.line),
+            byte: Some(e.byte),
+            column: String::new(),
+            message: e.what(),
+        });
     }
     let (ddl_columns, fed) = new_columns_of(d, &nt, &nr.read.columns);
     let fed_refs: Vec<(&ColumnInfo, usize)> = fed.iter().map(|(c, i)| (c, *i)).collect();
@@ -1519,6 +1561,7 @@ async fn new_preview_job(
             .map(|(index, name)| FileColumn { index, name: name.clone(), example: first.get(index).and_then(|v| v.text()).map(str::to_owned) })
             .collect(),
         encoding,
+        encodings: encodings(),
         scan: Scan { records: Some(nr.read.records), complete: nr.read.complete && nr.read.error.is_none(), problems },
         new_table: Some(nt),
         rows,

@@ -73,6 +73,10 @@ impl Connection for SqliteConnection {
         Box::pin(SqliteConnection::apply(self, statements, gate))
     }
 
+    fn run_holding_literals<'a>(&'a self, sql: &'a str, limits: Limits) -> DbFuture<'a, (ResultSet, Option<dbee_driver::HeldLiterals>)> {
+        Box::pin(SqliteConnection::run_holding_literals(self, sql, limits))
+    }
+
     fn stream<'a>(&'a self, sql: &'a str, out: RowsOut) -> DbFuture<'a, StreamEnd> {
         Box::pin(SqliteConnection::stream(self, sql, out))
     }
