@@ -587,6 +587,10 @@ fn export(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
             return Err(bad(format!("{}.{} is not a table of {exported}, the database exported", t.schema, t.name)));
         }
     }
+    // Postgres: the picked tables are the connection's database's, whose catalog lists them.
+    if kind == DbKind::Postgres && tables.is_some() && database.as_deref().is_some_and(|d| d != c.config.database) {
+        return Err(bad(format!("tables can be picked only in {}, the connection's database", c.config.database)));
+    }
     let ask = tools::export_ask(s, id, kind == DbKind::Postgres && format == Some("sql"));
     // An isolated run: the tool's target is checked like `connection.open`'s, before any tool or
     // bridge starts (through SSH the SSH server counts; the bridge resolves the host itself).

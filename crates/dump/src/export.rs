@@ -42,11 +42,19 @@ pub struct PgExport {
     /// Plain SQL keeps `OWNER TO` and `GRANT` lines; else they are left out. This applies to plain
     /// SQL only: an archive keeps them, and its restore decides.
     pub keep_owners: bool,
+    /// Each table is given with `--table-and-children` (`pg_dump` 16 and newer): its partitions,
+    /// at every level, and its inheritance children come with it. Else with `--table`, which
+    /// takes the table alone: the caller then lists those itself ([`pg_children_sql`]).
+    pub and_children: bool,
 }
 
+/// The first `pg_dump` with `--table-and-children`.
+pub const PG_TABLE_AND_CHILDREN: u32 = 16;
+
 /// Adds `pg_dump`'s export arguments: the format, `--verbose` (the progress lines), what to dump,
-/// and each table as a quoted pattern in its own `--table=` argument, so no name becomes an
-/// option or a wildcard. The connection is [`crate::command::pg::connect`]'s.
+/// and each table as a quoted pattern in its own `--table=` (or `--table-and-children=`)
+/// argument, so no name becomes an option or a wildcard. The connection is
+/// [`crate::command::pg::connect`]'s.
 pub fn pg_dump_args(cmd: &mut ToolCommand, e: &PgExport) -> Result<(), CommandError> {
     cmd.flag(match e.format {
         Format::Archive => "--format=custom",
@@ -69,9 +77,29 @@ pub fn pg_dump_args(cmd: &mut ToolCommand, e: &PgExport) -> Result<(), CommandEr
         if schema.is_empty() || table.is_empty() {
             return Err(CommandError::EmptyName);
         }
-        cmd.option("--table", pg_pattern(schema, table))?;
+        cmd.option(if e.and_children { "--table-and-children" } else { "--table" }, pg_pattern(schema, table))?;
     }
     Ok(())
+}
+
+/// At most this many partitions and inheritance children are listed for a `pg_dump` older than
+/// 16; a pick with more is refused (each is one argument of the tool's command line).
+pub const PG_CHILDREN_MAX: usize = 10_000;
+
+/// The statement that lists every partition (at every level) and inheritance child of `tables`
+/// that is not itself one of them, as rows `(schema, name)` ordered by schema and name: what
+/// `pg_dump --table-and-children` would take with them. Names are `E'…'` literals with `\` and
+/// `'` doubled, so the statement means the same whatever `standard_conforming_strings` is.
+pub fn pg_children_sql(tables: &[(String, String)]) -> String {
+    let picked: Vec<String> = tables.iter().map(|(schema, table)| format!("({}, {})", e_literal(schema), e_literal(table))).collect();
+    format!(
+        "WITH RECURSIVE picked(oid) AS (SELECT c.oid FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+         WHERE (n.nspname::text, c.relname::text) IN (VALUES {})), \
+         tree(oid) AS (SELECT oid FROM picked UNION SELECT i.inhrelid FROM pg_catalog.pg_inherits i JOIN tree t ON i.inhparent = t.oid) \
+         SELECT n.nspname, c.relname FROM tree t JOIN pg_catalog.pg_class c ON c.oid = t.oid JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+         WHERE t.oid NOT IN (SELECT oid FROM picked) ORDER BY 1, 2",
+        picked.join(", ")
+    )
 }
 
 /// `"schema"."table"` as a `pg_dump` pattern: inside double quotes every character is itself (no
@@ -94,14 +122,17 @@ pub fn application_name(job: u64) -> String {
     format!("dbee-export-{job}-{:016x}", crate::secrets::random_u64())
 }
 
+/// `v` as `E'…'` with `\` and `'` doubled: one literal whatever `standard_conforming_strings` is.
+fn e_literal(v: &str) -> String {
+    format!("E'{}'", v.replace('\\', "\\\\").replace('\'', "''"))
+}
+
 /// The statements a cancel runs on dbee's control connection, in order: cancel the query of the
 /// backend whose `application_name` is exactly `application_name`, of this login, on `database`,
 /// then end it. Each answers how many it reached. Never by a prefix or pattern.
 pub fn pg_cancel_sql(application_name: &str, database: &str) -> [String; 2] {
-    // `E'…'` with `\` and `'` doubled is one literal whatever `standard_conforming_strings` is
-    // (the database name comes from a caller's param; the driver binds no parameters).
-    let literal = |v: &str| format!("E'{}'", v.replace('\\', "\\\\").replace('\'', "''"));
-    let (name, database) = (literal(application_name), literal(database));
+    // The database name comes from a caller's param; the driver binds no parameters.
+    let (name, database) = (e_literal(application_name), e_literal(database));
     let of = |f: &str| {
         format!(
             "SELECT count({f}(pid)) FROM pg_stat_activity WHERE application_name = {name} AND usename = current_user AND datname = {database} AND pid <> pg_backend_pid()"
@@ -224,7 +255,7 @@ mod tests {
     }
 
     fn export(format: Format, what: What) -> PgExport {
-        PgExport { format, what, tables: Vec::new(), keep_owners: false }
+        PgExport { format, what, tables: Vec::new(), keep_owners: false, and_children: false }
     }
 
     #[test]
@@ -249,6 +280,18 @@ mod tests {
         assert!(matches!(pg_dump_args(&mut cmd, &empty), Err(CommandError::EmptyName)));
         let nul = PgExport { tables: vec![("shop".into(), "a\0b".into())], ..export(Format::Archive, What::Both) };
         assert!(matches!(pg_dump_args(&mut cmd, &nul), Err(CommandError::Nul)));
+    }
+
+    /// A 16+ tool takes each picked table with its partitions and inheritance children; an older
+    /// one gets each by name.
+    #[test]
+    fn picked_tables_take_their_children() {
+        let tables = vec![("shop".into(), "events".into())];
+        let e = PgExport { tables, and_children: true, ..export(Format::Archive, What::Both) };
+        assert_eq!(args(&e), ["--format=custom", "--verbose", "--table-and-children=\"shop\".\"events\""]);
+        let sql = pg_children_sql(&[("sh'op".into(), "a\\b".into()), ("shop".into(), "events".into())]);
+        assert!(sql.contains("IN (VALUES (E'sh''op', E'a\\\\b'), (E'shop', E'events'))"), "{sql}");
+        assert!(sql.contains("pg_catalog.pg_inherits"), "{sql}");
     }
 
     #[test]
