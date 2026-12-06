@@ -3784,6 +3784,55 @@ fn a_sqlite_replace_lists_what_it_makes_again_and_new_and_replaces() {
     assert_eq!(read("select cast(count(*) as text) from orders"), "600", "a table the file does not make, kept");
 }
 
+/// Unarmed, SQLite: dbee's own export of a file with a trigger and an index, given back to
+/// REPLACE on the open file: nothing is refused and the answer has a token, so REPLACE comes on
+/// once its confirmation has been seen; while it is off, a line on the screen says why.
+#[test]
+fn a_sqlite_replace_from_dbees_own_export_with_a_trigger_comes_on() {
+    let _db = dbee_testkit::require_testdb!();
+    let size = egui::vec2(1400.0, 900.0);
+    let mut ui = Ui::fresh(size);
+    let dir = ui.home.home.join("files");
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("small.sqlite");
+    let c = rusqlite::Connection::open(&file).unwrap();
+    c.execute_batch(
+        "CREATE TABLE a (id INTEGER PRIMARY KEY, v TEXT); INSERT INTO a VALUES (1, 'old'); CREATE TABLE b (x INTEGER); INSERT INTO b VALUES (7); \
+         CREATE INDEX a_v ON a (v); CREATE TRIGGER a_t AFTER INSERT ON a BEGIN SELECT 1; END; PRAGMA user_version = 3;",
+    )
+    .unwrap();
+    drop(c);
+    ui.execute("connection.openFile", json!({ "path": file }));
+    ui.until("the workspace", |ui| ui.inspect()["screen"] == "workspace");
+    let dump = dir.join("d.sql");
+    let r = ui.call("engine.execute", json!({ "command": "database.export", "params": { "path": dump } }));
+    assert_eq!(r["ok"], true, "{r}");
+    // Rows change after the export, as they do in use.
+    let c = rusqlite::Connection::open(&file).unwrap();
+    c.execute_batch("INSERT INTO a VALUES (5, 'after export'); DELETE FROM b; INSERT INTO b VALUES (8);").unwrap();
+    drop(c);
+    import_file(&mut ui, &dump);
+    ui.click("dialog-into-replace");
+    let mut on = false;
+    for _ in 0..200 {
+        if enabled(&mut ui, "dialog-ok") {
+            on = true;
+            break;
+        }
+        ui.frame();
+    }
+    let i = ui.inspect();
+    let shown: Vec<String> = i["automation"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .filter(|t| t["id"].as_str().is_some_and(|id| id.starts_with("dialog-")))
+        .map(|t| format!("{} {} {}", t["id"], t["rect"], t["value"]))
+        .collect();
+    assert!(on, "REPLACE on for an answer with nothing refused and a token: {shown:#?}");
+}
+
 /// Unarmed, SQLite: the database changes after REPLACE showed what it does (a table added by
 /// another program). REPLACE sends the token of the answer on the screen, so the engine refuses;
 /// the dialog comes back saying so, nothing changed, and REPLACE is on again only for the new
