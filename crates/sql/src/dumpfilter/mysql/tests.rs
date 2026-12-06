@@ -907,3 +907,24 @@ fn a_statement_word_after_begin_not_atomic_refused() {
     passes("CREATE PROCEDURE p() BEGIN NOT ATOMIC SELECT 1; END");
 }
 
+/// A body may not set how text is read in any spelling: `@@SESSION.` and `@@LOCAL.` before the
+/// setting's name are the same setting.
+#[test]
+fn a_body_setting_a_reading_setting_by_its_scope_refused() {
+    for set in [
+        "SET @@session.sql_mode = 'ANSI_QUOTES'",
+        "SET @@local.sql_mode = 'ANSI_QUOTES'",
+        "SET @@SESSION.SQL_MODE = 'ANSI_QUOTES'",
+        "SET @@session.character_set_client = 'gbk'",
+        "SET @@local.character_set_client = 'gbk'",
+        "SET @@session.collation_connection = 'gbk_bin'",
+        "SET @@session.character_set_connection = 'gbk'",
+        "SET @a = 1, @@session.sql_mode = 'ANSI_QUOTES'",
+        "SET SESSION sql_mode = 'ANSI_QUOTES'",
+        "SET LOCAL sql_mode = 'ANSI_QUOTES'",
+    ] {
+        refused(&format!("CREATE PROCEDURE p() BEGIN {set}; END"));
+        refused(&format!("CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW {set}"));
+    }
+    passes("CREATE TRIGGER tr BEFORE UPDATE ON t FOR EACH ROW SET NEW.sql_mode = OLD.sql_mode");
+}
