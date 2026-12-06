@@ -2970,6 +2970,52 @@ fn picked_table_keeps_key_index_constraints_sequence() {
     }
 }
 
+/// A table picked from an archive into a new database without the tables its policy, rule and
+/// foreign key also reach: the answer's `pickLeftOut` names each, with what it needs; picked
+/// with those tables, nothing is left out. A whole import has no `pickLeftOut`.
+#[test]
+fn a_pick_into_a_new_database_names_what_it_leaves_out() {
+    require_testdb!();
+    let setup = [
+        "CREATE SCHEMA sc",
+        "CREATE TABLE sc.tenants (id int PRIMARY KEY)",
+        "CREATE TABLE sc.audit (note text)",
+        "CREATE TABLE sc.docs (id int PRIMARY KEY, tenant int REFERENCES sc.tenants (id))",
+        "ALTER TABLE sc.docs ENABLE ROW LEVEL SECURITY",
+        "CREATE POLICY mine ON sc.docs AS RESTRICTIVE USING (tenant IN (SELECT id FROM sc.tenants))",
+        "CREATE RULE noted AS ON INSERT TO sc.docs DO ALSO INSERT INTO sc.audit VALUES ('doc')",
+    ];
+    for server in [pg14(), pgnew()] {
+        let (mut s, _src, _gone) = source_database(server, &setup.map(String::from));
+        let archive = file(&s, &format!("leftout-{}.dump", server.name));
+        export(&mut s, &archive, json!({ "format": "archive" }));
+        let (name, _one, _drop) = new_database(server);
+        let done = s
+            .run_blocking("database.import", json!({ "path": archive, "into": "new", "name": name, "tables": [{ "schema": "sc", "table": "docs" }] }), T)
+            .unwrap_or_else(|e| panic!("{}: {e} [{}] {}", server.name, e.code(), e.data()));
+        let left = &done["pickLeftOut"];
+        let kinds: Vec<(&str, &str)> =
+            left["listed"].as_array().unwrap().iter().map(|l| (l["kind"].as_str().unwrap(), l["why"].as_str().unwrap())).collect();
+        for (kind, needs) in [("policy", "sc.tenants"), ("rule", "sc.audit"), ("foreign key", "sc.tenants")] {
+            assert!(kinds.iter().any(|(k, why)| *k == kind && why.contains(needs)), "{} {kind}: {done}", server.name);
+        }
+        assert_eq!(left["count"], json!(3), "{}: {done}", server.name);
+        drop((_one, _drop));
+        let (name, _one, _drop) = new_database(server);
+        let all = json!([{ "schema": "sc", "table": "docs" }, { "schema": "sc", "table": "tenants" }, { "schema": "sc", "table": "audit" }]);
+        let done = s
+            .run_blocking("database.import", json!({ "path": archive, "into": "new", "name": name, "tables": all }), T)
+            .unwrap_or_else(|e| panic!("{}: {e} [{}] {}", server.name, e.code(), e.data()));
+        assert_eq!(done["pickLeftOut"], json!({ "count": 0, "listed": [] }), "{}: {done}", server.name);
+        drop((_one, _drop));
+        let (name, _one, _drop) = new_database(server);
+        let done = s
+            .run_blocking("database.import", json!({ "path": archive, "into": "new", "name": name }), T)
+            .unwrap_or_else(|e| panic!("{}: {e} [{}] {}", server.name, e.code(), e.data()));
+        assert_eq!(done["pickLeftOut"], Json::Null, "{}: {done}", server.name);
+    }
+}
+
 /// A partitioned table picked brings its partitions at every level, attached, with their rows
 /// and the index; a partition picked without its partitioned table is refused by name before
 /// anything is made.
