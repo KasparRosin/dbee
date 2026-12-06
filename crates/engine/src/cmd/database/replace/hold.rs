@@ -209,7 +209,11 @@ fn seen_of(meta: &std::fs::Metadata) -> Seen {
     }
     #[cfg(not(unix))]
     {
-        let modified = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(-1, |d| i128::try_from(d.as_nanos()).unwrap_or(-1));
+        let modified = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(-1, |d| i128::try_from(d.as_nanos()).unwrap_or(-1));
         [0, 0, i128::from(meta.len()), modified, 0, 0, 0]
     }
 }
