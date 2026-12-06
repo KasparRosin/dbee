@@ -17,7 +17,7 @@
 //! no `CASCADE`, so the server refuses the same, inside the transaction, should the catalog
 //! change between the check and the run. Ownership and grants are not set (Keep owners is off):
 //! the objects made again belong to the importing account. Before the first DROP the transaction
-//! locks the tables and views the file replaces, saying what it waits for, and, with
+//! locks the tables the file replaces, saying what it waits for, and, with
 //! `confirmed`, compares what `inspectFile` showed.
 
 use dbee_driver::transfer::Progress;
@@ -120,8 +120,8 @@ pub(super) async fn run(plan: &Replace, facts: &Inspected, side: SideConnect, st
     }))
 }
 
-/// Opens the replace's transaction on `conn` and locks, `ACCESS EXCLUSIVE`, the tables and views
-/// of the database that the file's objects replace, before its first DROP; then checks again what
+/// Opens the replace's transaction on `conn` and locks, `ACCESS EXCLUSIVE`, the tables of the
+/// database that the file's objects replace, before its first DROP; then checks again what
 /// would refuse the replace, and compares what the user confirmed. The objects of `made` that
 /// the database has.
 async fn locked(
@@ -146,14 +146,16 @@ async fn locked(
     existing(conn, made).await
 }
 
-/// The tables and views of the database that the file's relations replace, in schema and name
-/// order: what `LOCK TABLE` takes.
+/// The tables of the database that the file's relations replace, in schema and name order: what
+/// `LOCK TABLE` takes. Views are left to their own `DROP`, which locks them: a `LOCK TABLE` on a
+/// view checks its owner's rights on its base tables, and an owner that may only read them would
+/// fail the replace.
 async fn relations_of(conn: &dyn Connection, made: &[Made]) -> Result<Vec<super::Rel>, Failed> {
     let Some(list) = values(made)? else { return Ok(Vec::new()) };
     let sql = format!(
         "WITH f(s, n, k) AS (VALUES {list}) SELECT c.oid::text, n.nspname::text, c.relname::text, c.relkind::text FROM pg_catalog.pg_class c \
          JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace JOIN f ON f.s = n.nspname AND f.n = c.relname AND f.k = 'relation' \
-         WHERE c.relkind IN ('r', 'p', 'v') ORDER BY 2, 3"
+         WHERE c.relkind IN ('r', 'p') ORDER BY 2, 3"
     );
     Ok(rows(conn, &sql).await?.into_iter().filter_map(super::rel_of).collect())
 }
