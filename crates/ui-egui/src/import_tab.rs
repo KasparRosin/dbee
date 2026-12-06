@@ -929,7 +929,7 @@ fn bottom_bar(
             Some(why) if !running => r.hint_disabled(why.as_str()),
             _ => r,
         };
-        tags.tag_value_as("import-run", &r, json!({ "state": run.state, "words": run.words }), off.is_none() && !running);
+        tags.tag_value_as("import-run", &r, json!({ "state": run.state, "words": run.words }), r.enabled());
         if r.clicked() {
             let mut p = base();
             if let Some(answer) = page.same_key {
@@ -947,7 +947,7 @@ fn bottom_bar(
             "committing" => ui.add_enabled(false, BoxButton::outline("Cancel")).hint_disabled(COMMITTING),
             _ => ui.add_enabled(false, BoxButton::outline("Stopping")),
         };
-        tags.tag_value_as("import-cancel", &c, json!(run.state), matches!(run.state, "ready" | "running"));
+        tags.tag_value_as("import-cancel", &c, json!(run.state), c.enabled());
         if c.clicked() {
             asked.push(if running { Asked::Cancel } else { Asked::Close });
         }
