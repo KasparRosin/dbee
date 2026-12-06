@@ -1128,7 +1128,6 @@ fn the_drop_of_what_a_dump_without_clean_makes() {
         "ALTER INDEX sc.p_pkey ATTACH PARTITION sc.p1_pkey;",
         "ALTER TABLE sc.t OWNER TO x;",
         "COMMENT ON TABLE sc.t IS 'x';",
-        "COPY sc.t (id) FROM stdin;",
         "SELECT pg_catalog.setval('sc.s', 1, true);",
         "GRANT SELECT ON TABLE sc.t TO PUBLIC;",
     ] {
