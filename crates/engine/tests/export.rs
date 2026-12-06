@@ -992,6 +992,56 @@ fn an_unfinished_export_removes_the_empty_folder_it_made_on_close() {
     });
 }
 
+/// A confirmed disconnect while a several-table export runs: the close stops the export, waits
+/// until it has ended `cancelled` with nothing left, and only then closes.
+#[test]
+fn an_accepted_close_stops_the_export_then_closes() {
+    dbee_testkit::require_testdb!();
+    let code = unfinished_into_a_new_folder(|s| {
+        let e = s.execute("connection.close", json!({})).unwrap_err();
+        assert_eq!(e.data()["what"], "closeLoses", "{e}");
+        let done = match s.execute("connection.close", json!({ "confirm": e.data()["confirm"] })) {
+            Ok(Outcome::Started(close)) => s.wait(close, T).unwrap_or_else(|e| panic!("{e} {}", e.data())),
+            other => panic!("the close waits for the export: {other:?}"),
+        };
+        assert!(done.get("closed").is_some(), "{done}");
+        assert!(s.state().connections.is_empty(), "closed after the export ended");
+    });
+    assert_eq!(code, "cancelled");
+}
+
+/// A confirmed disconnect that commits: when the COMMIT fails (a deferred foreign key), the close
+/// stops there: the export still runs and the connection stays open.
+#[test]
+fn an_accepted_close_whose_commit_fails_stops_nothing() {
+    dbee_testkit::require_testdb!();
+    let t = common::pg14_target();
+    let (parent, child, view, key) = (unique("close_p"), unique("close_c"), unique("close_v"), unique("close_lock"));
+    let _p = scratch_table(&t, &parent, "CREATE TABLE {t} (id int PRIMARY KEY)");
+    let _c = scratch_table(&t, &child, &format!("CREATE TABLE {{t}} (pid int REFERENCES scratch.{parent} DEFERRABLE INITIALLY DEFERRED)"));
+    let _v = Scratch(&t, vec![format!("VIEW IF EXISTS scratch.{view}")]);
+    q(&t, &format!("CREATE VIEW scratch.{view} AS SELECT g FROM generate_series(1, 10) AS g WHERE {}", t.waits_for_lock_sql(&key)));
+    let mut s = connected(&t);
+    let folder = Folder::new();
+    let hold = t.hold_lock(&key).unwrap();
+    let export = started(s.execute("schema.exportTables", json!({ "schema": "scratch", "tables": [view], "folder": folder.0.join("out") })));
+    run(&mut s, "tab.newQuery", json!({ "text": format!("BEGIN; INSERT INTO scratch.{child} VALUES (999)") }));
+    run(&mut s, "query.run", json!({}));
+    let e = s.execute("connection.close", json!({})).unwrap_err();
+    assert_eq!(e.data()["what"], "closeLoses", "{e}");
+    let r = match s.execute("connection.close", json!({ "confirm": e.data()["confirm"], "end": "commit" })) {
+        Ok(Outcome::Started(close)) => s.wait(close, T),
+        other => panic!("{other:?}"),
+    };
+    let e = r.unwrap_err();
+    assert_eq!(e.data()["serverCode"], "23503", "{e} {}", e.data());
+    assert_eq!(s.state().connections.len(), 1, "the connection stays open");
+    assert!(s.state().transfers.iter().any(|t| t.job == export), "the export still runs");
+    run(&mut s, "export.cancel", json!({ "job": export }));
+    assert_eq!(s.wait(export, T).unwrap_err().code(), "cancelled");
+    drop(hold);
+}
+
 /// Through the test sshd on `pgnew` and `mariadbnew`: a filtered tab and several tables.
 #[test]
 fn table_export_through_the_sshd_per_family() {

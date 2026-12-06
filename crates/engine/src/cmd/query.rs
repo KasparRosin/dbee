@@ -1026,6 +1026,87 @@ fn commit_lost() -> EngineError {
     EngineError::Db { code: DbError::ConnectionLost.code(), message: COMMIT_SESSION_LOST.into(), data: json!({}) }
 }
 
+/// How long an accepted close waits for the transfers it stopped to end.
+pub(crate) const TRANSFER_STOP_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// [`end_then_close`] for a close of connection `id` that also stops its transfers: a job that
+/// ends the transaction first when `end` is given (a COMMIT that fails ends the job there: no
+/// transfer is stopped, nothing else changes), then stops `transfers` (each one's stop and the
+/// [`Sent`] of its result) and waits up to [`TRANSFER_STOP_WAIT`] for their results, which the
+/// session applies before this job's; then `close` runs. Its result is `close`'s, with `ended` and
+/// `note?` as [`end_then_close`]'s when `end` was given.
+pub(crate) fn end_stop_then_close(
+    s: &mut Session,
+    id: ConnectionId,
+    end: Option<End>,
+    label: &'static str,
+    transfers: Vec<(Arc<Stop>, Option<Sent>)>,
+    close: impl FnOnce(&mut Session) -> Result<Json, EngineError> + Send + 'static,
+) -> Result<Outcome, EngineError> {
+    let mut after = Vec::new();
+    if end.is_some() {
+        let runs = runs_going(s, id);
+        if let Some(why) = busy(s, id)
+            && !s.state.connection(Which::Id(id)).and_then(|c| c.query_run.as_ref()).is_some_and(|run| runs.iter().any(|(job, _)| *job == run.job))
+        {
+            return Err(EngineError::Busy(why));
+        }
+        if !runs.is_empty() && end == Some(End::Commit) {
+            return Err(bad(ONLY_ROLLBACK));
+        }
+        for (job, _) in &runs {
+            s.jobs.stop(*job);
+            after.extend(s.jobs.sent(*job));
+        }
+    }
+    let ending = match (end, s.state.connection(Which::Id(id))) {
+        (Some(_), Some(c)) => ending(c, after),
+        _ => Ending::Nothing(NO_TRANSACTION),
+    };
+    let sends = match &ending {
+        Ending::Send { at, .. } => Some(at.id),
+        Ending::Nothing(_) | Ending::Lost { .. } => None,
+    };
+    let how = end.unwrap_or(End::Rollback);
+    let stop = Arc::new(Stop::default());
+    let job_stop = Arc::clone(&stop);
+    let job = s.spawn_stoppable_job(label, Arc::clone(&stop), async move {
+        let ran = run_end(ending, how, &job_stop).await;
+        let went = match &ran {
+            EndRan::Nothing(_) => true,
+            EndRan::Sent { sent, .. } => sent.is_ok(),
+            EndRan::Lost { .. } => how == End::Rollback,
+        };
+        if went {
+            for (stop, _) in &transfers {
+                stop.stop();
+            }
+            let all = async {
+                for sent in transfers.iter().filter_map(|(_, sent)| sent.as_ref()) {
+                    sent.wait().await;
+                }
+            };
+            let _ = tokio::time::timeout(TRANSFER_STOP_WAIT, all).await;
+        }
+        let apply: Apply = Box::new(move |s: &mut Session| {
+            let Some(done) = apply_end(s, how, ran)? else { return Ok(ignored()) };
+            let mut result = close(s)?;
+            if let Some(end) = end {
+                result["ended"] = json!(end.name());
+                if let Some(note) = done.note {
+                    result["note"] = json!(note);
+                }
+            }
+            Ok(result)
+        });
+        apply
+    });
+    if let Some(c) = sends.and_then(|id| s.state.connection_mut(Which::Id(id))) {
+        c.query_run = Some(QueryRun { job, stop });
+    }
+    Ok(Outcome::Started(job))
+}
+
 /// Starts the job that ends the query session's transaction as `ending` says, labelled `label`;
 /// `then` makes the job's result of what it did, on the caller's thread. A job that sends counts
 /// as the connection's run.

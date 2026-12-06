@@ -1019,3 +1019,24 @@ fn a_fake_refuses_an_out_of_range_ms() {
         assert_eq!(e.code(), "badParams", "{ms}: {e}");
     }
 }
+
+/// A confirmed disconnect whose transfer has not ended 10 s after it was stopped answers
+/// `transferStillStopping`, and the connection stays open and usable.
+#[cfg(feature = "fakes")]
+#[test]
+fn a_transfer_still_stopping_keeps_the_connection() {
+    let mut s = sqlite(json!({ "ms": 60000, "stopMs": 14000 }));
+    let (schema, table) = a_table(&s);
+    let file = s.home.home.join("out.csv");
+    let job = started(s.execute("table.export", json!({ "schema": schema, "table": table, "path": file })));
+    let e = s.execute("connection.close", json!({})).unwrap_err();
+    assert_eq!(e.data()["what"], "closeLoses", "{e}");
+    let close = started(s.execute("connection.close", json!({ "confirm": e.data()["confirm"] })));
+    let e = s.wait(close, T).unwrap_err();
+    assert_eq!(e.code(), "transferStillStopping", "{e}");
+    assert_eq!((&e.data()["job"], &e.data()["file"]), (&json!(job), &json!(file)), "{}", e.data());
+    assert!(e.to_string().starts_with("An export to out.csv is still stopping, so dbee stayed connected to "), "{e}");
+    assert_eq!(s.state().connections.len(), 1);
+    run(&mut s, "schema.refresh", json!({}));
+    assert_eq!(s.wait(job, T).unwrap_err().code(), "cancelled");
+}
