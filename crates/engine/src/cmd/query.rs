@@ -1062,7 +1062,8 @@ pub(crate) const TRANSFER_STOP_WAIT: std::time::Duration = std::time::Duration::
 /// transfer is stopped, nothing else changes), then stops `transfers` (each one's stop and the
 /// [`Sent`] of its result) and waits up to [`TRANSFER_STOP_WAIT`] for their results, which the
 /// session applies before this job's; then `close` runs. Its result is `close`'s, with `ended` and
-/// `note?` as [`end_then_close`]'s when `end` was given.
+/// `note?` as [`end_then_close`]'s when `end` was given; so is the data of its failure
+/// (`transferStillStopping`), as the transaction ended all the same.
 pub(crate) fn end_stop_then_close(
     s: &mut Session,
     id: ConnectionId,
@@ -1118,14 +1119,27 @@ pub(crate) fn end_stop_then_close(
         }
         let apply: Apply = Box::new(move |s: &mut Session| {
             let Some(done) = apply_end(s, how, ran)? else { return Ok(ignored()) };
-            let mut result = close(s)?;
-            if let Some(end) = end {
-                result["ended"] = json!(end.name());
-                if let Some(note) = done.note {
-                    result["note"] = json!(note);
+            // How the transaction ended, said by the close and by its failure alike: it ended
+            // even when the connection stays open.
+            let said = |v: &mut Json| {
+                if let (Some(end), Some(m)) = (end, v.as_object_mut()) {
+                    m.insert("ended".into(), json!(end.name()));
+                    if let Some(note) = done.note {
+                        m.insert("note".into(), json!(note));
+                    }
                 }
+            };
+            match close(s) {
+                Ok(mut result) => {
+                    said(&mut result);
+                    Ok(result)
+                }
+                Err(EngineError::Db { code, message, mut data }) => {
+                    said(&mut data);
+                    Err(EngineError::Db { code, message, data })
+                }
+                Err(e) => Err(e),
             }
-            Ok(result)
         });
         apply
     });
