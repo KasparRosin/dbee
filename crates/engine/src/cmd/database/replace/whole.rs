@@ -412,15 +412,65 @@ const SAME_NAMED: &str = "SELECT 'pg_catalog.pg_class'::pg_catalog.regclass::pg_
      UNION ALL SELECT 'pg_catalog.pg_statistic_ext'::pg_catalog.regclass::pg_catalog.oid, x.oid FROM pg_catalog.pg_statistic_ext x \
        JOIN pg_catalog.pg_namespace n ON n.oid = x.stxnamespace JOIN f ON f.s = n.nspname AND f.n = x.stxname AND f.k = 'statistics'";
 
-/// The file's objects that the database has now, as `schema.name`, each once.
+/// The file's objects that the database has now, as `schema.name` (a routine too, as `objects`
+/// names it), each once, in order. A routine counts only when the database has it with the
+/// argument types the file makes it with: another overload of its name stays and is not it.
 pub(in crate::cmd::database) async fn existing(conn: &dyn Connection, made: &[Made]) -> Result<Vec<String>, Failed> {
     let Some(list) = values(made)? else { return Ok(Vec::new()) };
+    // `pg_identify_object` gives a routine no name (its arguments are part of it): routines are
+    // compared below, by their argument types.
     let sql = format!(
         "WITH f(s, n, k) AS (VALUES {list}), o AS ({SAME_NAMED}) \
          SELECT DISTINCT i.schema || '.' || i.name FROM o, pg_catalog.pg_identify_object(o.classid, o.objid, 0) i \
          WHERE i.schema IS NOT NULL AND i.name IS NOT NULL ORDER BY 1"
     );
-    column(conn, &sql).await
+    let mut out = column(conn, &sql).await?;
+    for (schema, name) in routines_there(conn, made).await? {
+        let shown = format!("{schema}.{name}");
+        if !out.contains(&shown) {
+            out.push(shown);
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
+/// The routines of `made` that the database has with the same argument types, as `(schema,
+/// name)`. The catalog's types are written as a dump writes them: a type of `pg_catalog` alone,
+/// any other with its schema; compared in lower case, as the file's are read. A routine of the
+/// file whose arguments could not be read counts when any routine of its name is there.
+async fn routines_there(conn: &dyn Connection, made: &[Made]) -> Result<Vec<(String, String)>, Failed> {
+    let routines: Vec<&Made> = made.iter().filter(|m| m.class == "routine" && m.in_schema()).collect();
+    if routines.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut names = Vec::with_capacity(routines.len());
+    for m in &routines {
+        names.push(format!("({}, {})", lit(&m.schema)?, lit(&m.name)?));
+    }
+    let shown = "CASE WHEN tn.nspname = 'pg_catalog' OR pg_catalog.format_type(a.t, NULL) LIKE '%.%' THEN pg_catalog.format_type(a.t, NULL) \
+                 ELSE pg_catalog.quote_ident(tn.nspname) || '.' || pg_catalog.format_type(a.t, NULL) END";
+    let sql = format!(
+        "WITH f(s, n) AS (VALUES {}) \
+         SELECT DISTINCT n.nspname::text, p.proname::text, coalesce((SELECT pg_catalog.string_agg({shown}, ', ' ORDER BY a.ord) \
+           FROM pg_catalog.unnest(CASE WHEN p.prokind = 'p' AND p.proallargtypes IS NOT NULL THEN p.proallargtypes ELSE p.proargtypes::pg_catalog.oid[] END) \
+             WITH ORDINALITY a(t, ord) JOIN pg_catalog.pg_type ty ON ty.oid = a.t JOIN pg_catalog.pg_namespace tn ON tn.oid = ty.typnamespace), '') \
+         FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace JOIN f ON f.s = n.nspname AND f.n = p.proname",
+        names.join(", ")
+    );
+    let there = rows(conn, &sql).await?;
+    let mut out = Vec::new();
+    for m in routines {
+        let found = there.iter().any(|row| {
+            let mut c = row.iter();
+            let (Some(schema), Some(name), Some(args)) = (c.next(), c.next(), c.next()) else { return false };
+            *schema == m.schema && *name == m.name && m.args.as_deref().is_none_or(|a| a == args.to_lowercase())
+        });
+        if found {
+            out.push((m.schema.clone(), m.name.clone()));
+        }
+    }
+    Ok(out)
 }
 
 /// Refuses when an object outside the file depends on one the file replaces: each is named,
