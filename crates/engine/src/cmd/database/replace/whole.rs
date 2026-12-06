@@ -469,7 +469,9 @@ pub(in crate::cmd::database) async fn gone(conn: &dyn Connection, set: &[super::
         }
         for row in page.rows {
             let mut c = row.into_iter().map(Option::unwrap_or_default);
-            let (Some(kind), Some(schema), Some(table), Some(name), Some(make)) = (c.next(), c.next(), c.next(), c.next(), c.next()) else { continue };
+            let (Some(kind), Some(schema), Some(table), Some(name), Some(make)) = (c.next(), c.next(), c.next(), c.next(), c.next()) else {
+                continue;
+            };
             let made_again = again.contains(&(kind.as_str(), schema.as_str(), table.as_str(), name.as_str()));
             after = Some([kind.clone(), schema.clone(), table.clone(), name.clone()]);
             if made_again {

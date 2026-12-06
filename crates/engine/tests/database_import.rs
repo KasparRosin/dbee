@@ -3433,10 +3433,8 @@ fn gone_counts_everything_however_much_the_file_makes_again() {
         psql_on(server, &src, "COMMENT ON COLUMN sc.z.v IS 'db only'");
         psql_on(server, &src, "COMMENT ON TABLE sc.z IS 'db only table'");
         let r = facts(&mut s, &path)["replaces"].clone();
-        let expected = vec![
-            ("column comment".to_owned(), "sc.z".to_owned(), "v".to_owned()),
-            ("comment".to_owned(), "sc.z".to_owned(), String::new()),
-        ];
+        let expected =
+            vec![("column comment".to_owned(), "sc.z".to_owned(), "v".to_owned()), ("comment".to_owned(), "sc.z".to_owned(), String::new())];
         assert_eq!((gone_of(&r["gone"]), &r["goneCount"]), (expected.clone(), &json!(2)), "{}", server.name);
         let done = s
             .run_blocking("database.import", json!({ "path": path, "into": "replace", "confirmed": r["token"] }), T)
