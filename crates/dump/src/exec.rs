@@ -47,6 +47,9 @@ pub const STATEMENT_CHARS: usize = 120;
 pub const OBJECT_CHARS: usize = 60;
 /// The most dropped settings an import names.
 pub const SETTINGS_KEPT: usize = 64;
+/// The most statement bytes a Postgres pipeline holds before it is sent: a statement longer
+/// than this goes alone.
+pub const BATCH_BYTES: usize = 32 << 20;
 /// How long a rollback after a failure may take before the caller drops the connection.
 const ROLLBACK_WAIT: Duration = Duration::from_secs(5);
 /// What dbee runs on a MySQL-family session to learn how it reads quotes and bytes.
@@ -238,8 +241,7 @@ pub async fn run(x: Exec<'_>) -> Result<Done, ExecError> {
         split: Splitter::new(dialect),
         rx,
         eof: false,
-        batch: Vec::new(),
-        batch_at: Vec::new(),
+        batch: Batch::new(BATCH_BYTES),
         done: Done::default(),
     };
     if x.gate.cancelled() {
@@ -389,10 +391,40 @@ struct Runner<'a> {
     split: Splitter,
     rx: mpsc::Receiver<Chunk>,
     eof: bool,
-    /// Postgres: statements waiting to be sent as one pipeline, and each one's line and head.
-    batch: Vec<Vec<u8>>,
-    batch_at: Vec<(u64, String)>,
+    /// Postgres: statements waiting to be sent as one pipeline.
+    batch: Batch,
     done: Done,
+}
+
+/// Postgres statements waiting to be sent as one pipeline, each with its line and head.
+#[derive(Default)]
+struct Batch {
+    texts: Vec<Vec<u8>>,
+    at: Vec<(u64, String)>,
+    bytes: usize,
+    cap: usize,
+}
+
+impl Batch {
+    fn new(cap: usize) -> Batch {
+        Batch { cap, ..Batch::default() }
+    }
+
+    /// Whether the waiting statements must be sent before one of `len` bytes joins them.
+    fn full_for(&self, len: usize) -> bool {
+        !self.texts.is_empty() && (self.texts.len() >= PIPELINE || self.bytes.saturating_add(len) > self.cap)
+    }
+
+    fn push(&mut self, text: Vec<u8>, line: u64, head: String) {
+        self.bytes = self.bytes.saturating_add(text.len());
+        self.texts.push(text);
+        self.at.push((line, head));
+    }
+
+    fn take(&mut self) -> (Vec<Vec<u8>>, Vec<(u64, String)>) {
+        self.bytes = 0;
+        (std::mem::take(&mut self.texts), std::mem::take(&mut self.at))
+    }
 }
 
 impl Runner<'_> {
@@ -449,9 +481,11 @@ impl Runner<'_> {
         self.flush().await
     }
 
-    async fn statement(&mut self, st: Statement) -> Result<(), ExecError> {
+    async fn statement(&mut self, mut st: Statement) -> Result<(), ExecError> {
+        let head = statement_head(&st.text);
         let text = match self.filter.statement(&st) {
-            Verdict::Pass => st.text.clone(),
+            // Moved, not copied: a waiting pipeline holds each statement's text once.
+            Verdict::Pass => std::mem::take(&mut st.text),
             Verdict::Rewrite { text, .. } => text,
             Verdict::Drop { why } => {
                 self.done.dropped = self.done.dropped.saturating_add(1);
@@ -463,32 +497,27 @@ impl Runner<'_> {
                     self.done.settings_dropped.push(name);
                 }
                 if st.copy_from_stdin {
-                    return Err(ExecError::Refused {
-                        why: "a COPY whose data would not be read".into(),
-                        line: st.line,
-                        statement: statement_head(&st.text),
-                    });
+                    return Err(ExecError::Refused { why: "a COPY whose data would not be read".into(), line: st.line, statement: head });
                 }
                 return Ok(());
             }
-            Verdict::Refuse { why } => return Err(ExecError::Refused { why, line: st.line, statement: statement_head(&st.text) }),
+            Verdict::Refuse { why } => return Err(ExecError::Refused { why, line: st.line, statement: head }),
         };
         self.progress.set_object(Some(statement_object(&text)));
         if st.copy_from_stdin {
             self.flush().await?;
-            return self.copy(&st, &text).await;
+            return self.copy(st.line, head, &text).await;
         }
         self.done.statements = self.done.statements.saturating_add(1);
         if self.dialect == Dialect::Postgres {
-            self.batch.push(text);
-            self.batch_at.push((st.line, statement_head(&st.text)));
-            if self.batch.len() >= PIPELINE {
+            if self.batch.full_for(text.len()) {
                 self.flush().await?;
             }
+            self.batch.push(text, st.line, head);
             return Ok(());
         }
         let conn = self.conn;
-        let done = conn.import_statement(&text).await.map_err(|e| self.db_error(Some(st.line), statement_head(&st.text), e))?;
+        let done = conn.import_statement(&text).await.map_err(|e| self.db_error(Some(st.line), head, e))?;
         self.rows(done.rows_affected.unwrap_or(0));
         if self.dialect == Dialect::MySql {
             if let Some(no_escapes) = done.no_backslash_escapes {
@@ -525,14 +554,13 @@ impl Runner<'_> {
 
     /// Sends the waiting Postgres statements as one pipeline.
     async fn flush(&mut self) -> Result<(), ExecError> {
-        if self.batch.is_empty() {
+        if self.batch.texts.is_empty() {
             return Ok(());
         }
         if self.gate.cancelled() {
             return Err(ExecError::Cancelled);
         }
-        let batch = std::mem::take(&mut self.batch);
-        let at = std::mem::take(&mut self.batch_at);
+        let (batch, at) = self.batch.take();
         let conn = self.conn;
         match conn.import_statements(&batch).await {
             Ok(rows) => {
@@ -547,18 +575,17 @@ impl Runner<'_> {
     }
 
     /// `COPY … FROM stdin` with the data the splitter hands out up to its `\.` line.
-    async fn copy(&mut self, st: &Statement, text: &[u8]) -> Result<(), ExecError> {
-        let head = statement_head(&st.text);
+    async fn copy(&mut self, line: u64, head: String, text: &[u8]) -> Result<(), ExecError> {
         let Ok(sql) = std::str::from_utf8(text) else {
-            return Err(ExecError::Split(SplitError::Encoding { line: st.line }));
+            return Err(ExecError::Split(SplitError::Encoding { line }));
         };
         let (tx, data) = BytesIn::channel(4);
         let conn = self.conn;
         let copying = conn.copy_in(sql, data);
-        let fed = self.feed(tx, st.line);
+        let fed = self.feed(tx, line);
         let (copied, fed) = tokio::join!(copying, fed);
         fed?;
-        let rows = copied.map_err(|e| self.db_error(Some(st.line), head, e))?;
+        let rows = copied.map_err(|e| self.db_error(Some(line), head, e))?;
         self.done.statements = self.done.statements.saturating_add(1);
         self.rows(rows);
         Ok(())
@@ -648,6 +675,26 @@ mod tests {
         let s = "é".repeat(500);
         assert_eq!(statement_head(s.as_bytes()).chars().count(), STATEMENT_CHARS);
         assert_eq!(statement_head(b"SELECT 1"), "SELECT 1");
+    }
+
+    #[test]
+    fn batch_is_sent_before_it_passes_its_byte_cap() {
+        let mut b = Batch::new(100);
+        assert!(!b.full_for(1000), "a statement over the cap goes alone, not refused");
+        b.push(vec![b'x'; 60], 1, String::new());
+        assert!(!b.full_for(40));
+        assert!(b.full_for(41));
+        b.push(vec![b'x'; 40], 2, String::new());
+        assert!(b.full_for(1));
+        let (texts, at) = b.take();
+        assert_eq!((texts.len(), at.len()), (2, 2));
+        assert!(!b.full_for(100));
+        let mut b = Batch::new(usize::MAX);
+        for i in 0..PIPELINE {
+            assert!(!b.full_for(1));
+            b.push(vec![b'x'], i as u64, String::new());
+        }
+        assert!(b.full_for(1), "and by its count");
     }
 
     #[test]
