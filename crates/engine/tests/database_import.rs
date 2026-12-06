@@ -811,7 +811,8 @@ fn a_routine_named_begin_and_a_rule_of_two_actions_import() {
             assert_eq!(got, "7/8/9", "{} {format}", server.name);
             psql_on(server, &name, "CALL sc.end(1)");
             psql_on(server, &name, "INSERT INTO sc.t VALUES (10)");
-            let rows = "SELECT (SELECT string_agg(a::text, ',' ORDER BY a) FROM sc.u) || '/' || (SELECT string_agg(a::text, ',' ORDER BY a) FROM sc.v)";
+            let rows =
+                "SELECT (SELECT string_agg(a::text, ',' ORDER BY a) FROM sc.u) || '/' || (SELECT string_agg(a::text, ',' ORDER BY a) FROM sc.v)";
             assert_eq!(psql_on(server, &name, rows), "10/1,11", "{} {format}", server.name);
         }
     }

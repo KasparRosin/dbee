@@ -209,7 +209,17 @@ pub fn search(env: &ToolEnv, family: ToolFamily) -> Search {
                 not_trusted = plugins_not_trusted(&real);
             }
             let (reported, no_answer) = if not_trusted.is_some() { (None, false) } else { probe(&real, &source.folder, env.probe_limit) };
-            found.push(Found { tool: name, folder: source.folder.clone(), reported, no_answer, picked: source.picked, not_trusted, real, restore, suffix });
+            found.push(Found {
+                tool: name,
+                folder: source.folder.clone(),
+                reported,
+                no_answer,
+                picked: source.picked,
+                not_trusted,
+                real,
+                restore,
+                suffix,
+            });
         }
     }
     Search { found, sandboxed: false }

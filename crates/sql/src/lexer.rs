@@ -952,7 +952,10 @@ mod tests {
     fn postgres_a_routine_named_begin_ends_at_its_semicolon() {
         let pg = Dialect::Postgres;
         let f = "CREATE FUNCTION public.begin() RETURNS integer\n    LANGUAGE sql\n    AS $$SELECT 7$$";
-        assert_eq!(pieces(pg, &format!("{f};\nALTER FUNCTION public.begin() OWNER TO o;\nSELECT 2;")), [f, "ALTER FUNCTION public.begin() OWNER TO o", "SELECT 2"]);
+        assert_eq!(
+            pieces(pg, &format!("{f};\nALTER FUNCTION public.begin() OWNER TO o;\nSELECT 2;")),
+            [f, "ALTER FUNCTION public.begin() OWNER TO o", "SELECT 2"]
+        );
         let p = "CREATE PROCEDURE public.begin() LANGUAGE sql BEGIN ATOMIC SELECT 1; END";
         assert_eq!(pieces(pg, &format!("{p}; SELECT 3")), [p, "SELECT 3"]);
         let named = "CREATE FUNCTION public.f(begin integer) RETURNS integer LANGUAGE sql BEGIN /* c */ ATOMIC SELECT begin; END";
