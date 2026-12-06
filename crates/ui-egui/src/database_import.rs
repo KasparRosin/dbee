@@ -63,6 +63,10 @@ const NO_NAME: &str = "A name can't be empty.";
 /// the body's fold.
 const READ_FIRST: &str = "Scroll through what is replaced first.";
 /// The line under the list when a table is left out.
+/// Under the TABLES list while REPLACE is chosen.
+const REPLACE_TAKES_ALL: &str = "Tables can be picked when importing into a new database; a replace takes every table of the archive.";
+/// Over the TABLES list when a read of the same file listed other tables.
+const TICKS_RESET: &str = "The file lists other tables than before, so every table is ticked again.";
 const ONLY_TABLES: &str = "Only tables: views, functions and other objects are left out.";
 /// In place of TABLES for an archive whose table list dbee can't read.
 const TABLES_UNREAD: &str = "dbee can't pick tables from this archive: it imports the whole file.";
@@ -143,14 +147,16 @@ pub(crate) struct ImportForm {
     pub(crate) refusal_new: bool,
     /// The next read is the one [`ImportForm::ask_again`] asked for: the refusal stays above it.
     again: bool,
-    /// The schema whose list of what goes was last brought into view.
-    rows_shown_for: Option<String>,
+    /// The engine's answer (its number) whose list of what goes was last brought into view.
+    rows_shown_for: Option<u64>,
     /// A whole replace's confirmation: for what it showed, which of its parts (the sentence, then
     /// each line) have been whole in view.
     parts_seen: Option<(Shown, Vec<bool>)>,
     /// REPLACE was chosen and its confirmation is taller than the body's view: the body scrolls to
     /// its sentence until the sentence has been in view.
     to_sentence: bool,
+    /// A read of the same file gave another table list than before, so every table was ticked again.
+    ticks_reset: bool,
 }
 
 impl ImportForm {
@@ -205,6 +211,7 @@ impl ImportForm {
             rows_shown_for: None,
             parts_seen: None,
             to_sentence: false,
+            ticks_reset: false,
         }
     }
 
@@ -305,6 +312,7 @@ impl ImportForm {
 
     /// LOOK AGAIN: FILE is read again, and with it the tool it needs.
     pub(crate) fn read_again(&mut self) {
+        self.ticks_reset = false;
         self.read = None;
         self.facts = None;
         self.unread = None;
@@ -337,11 +345,17 @@ impl ImportForm {
                     self.schema = Some(said.to_owned());
                     self.asked_schema = Some(said.to_owned());
                 }
-                self.tables = facts["tables"]
+                let tables: Vec<(String, String)> = facts["tables"]
                     .as_array()
                     .map(|t| t.iter().filter_map(|t| Some((t["schema"].as_str()?.to_owned(), t["table"].as_str()?.to_owned()))).collect())
                     .unwrap_or_default();
-                self.ticked = vec![true; self.tables.len()];
+                // The user's ticks stay while the file lists the same tables; another list ticks
+                // every table again, and the dialog says so.
+                if tables != self.tables || self.ticked.len() != tables.len() {
+                    self.ticks_reset = !self.tables.is_empty() && tables != self.tables;
+                    self.ticked = vec![true; tables.len()];
+                    self.tables = tables;
+                }
                 if !self.named {
                     self.name = facts["suggestedName"].as_str().unwrap_or_default().to_owned();
                 }
@@ -365,7 +379,8 @@ impl ImportForm {
 
     /// The tables ticked, when fewer than all.
     fn narrowed(&self) -> Option<Vec<Json>> {
-        (self.ticked.contains(&false))
+        // A replace takes every table of the archive.
+        (self.into != Some("replace") && self.ticked.contains(&false))
             .then(|| self.tables.iter().zip(&self.ticked).filter(|(_, t)| **t).map(|((s, t), _)| json!({ "schema": s, "table": t })).collect())
     }
 
@@ -391,6 +406,9 @@ impl ImportForm {
         if into == "replace" && (self.schema_unread() || (self.reading.is_some() && self.replaces().is_some())) {
             return Some(format!("Reading what the file replaces in {}…", self.schema.as_deref().unwrap_or_default()));
         }
+        if into == "replace" && !self.replaces_read() {
+            return Some(self.unread_replace());
+        }
         if into == "replace"
             && let Some(refused) = self.facts.as_ref().and_then(refused_line)
         {
@@ -407,10 +425,24 @@ impl ImportForm {
         if into == "new" && self.sqlite() && self.target.text.trim().is_empty() {
             return Some(CHOOSE_FILE.to_owned());
         }
-        if !self.ticked.is_empty() && !self.ticked.contains(&true) {
+        if into != "replace" && !self.ticked.is_empty() && !self.ticked.contains(&true) {
             return Some(TICK_ONE.to_owned());
         }
         None
+    }
+
+    /// The engine said what a replace of the file would change, with the token of that answer:
+    /// without both, REPLACE stays off.
+    fn replaces_read(&self) -> bool {
+        self.facts.as_ref().is_some_and(|f| f["replaces"].is_object() && f["replaces"]["token"].as_str().is_some_and(|t| !t.is_empty()))
+    }
+
+    /// Why REPLACE is off when the engine could not say what the replace would change.
+    fn unread_replace(&self) -> String {
+        format!(
+            "dbee could not read what this file would replace in {}, so it won't replace. Look again, or import into a new database.",
+            self.database
+        )
     }
 
     /// On MySQL and MariaDB a file does not replace the database yet: what REPLACE says there.
@@ -450,12 +482,12 @@ impl ImportForm {
         }
         // The replace acts only if the database (and file) are still as the answer on the screen
         // said, whose list REPLACE waited to be seen.
-        if into == "replace"
-            && let Some(token) = self.facts.as_ref().and_then(|f| f["replaces"]["token"].as_str())
-        {
-            params["confirmed"] = json!(token);
+        if into == "replace" {
+            let token = self.facts.as_ref().and_then(|f| f["replaces"]["token"].as_str()).filter(|t| !t.is_empty());
+            params["confirmed"] = json!(token.ok_or_else(|| self.unread_replace())?);
         }
-        if !self.sqlite() {
+        // A replace makes what it replaces as the importing account: owners are not kept.
+        if !self.sqlite() && into != "replace" {
             params["keepOwners"] = json!(self.keep_owners);
         }
         Ok(params)
@@ -984,6 +1016,12 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut ImportForm, pickers: &mut pic
                 }
             }
             // Nothing is said of what REPLACE does before the engine has read the file.
+            Some(_) if form.facts.is_some() && !form.replaces_read() => {
+                ui.add_space(DIALOG_BODY_GAP);
+                let why = form.unread_replace();
+                let r = ui.add(egui::Label::new(Text::Body.rich(why.as_str()).color(t.danger)).wrap());
+                tags.tag_value("dialog-replace-unread", &r, why);
+            }
             Some(_) if form.facts.is_none() => {
                 if form.unread.is_none() {
                     ui.add_space(DIALOG_BODY_GAP);
@@ -1028,18 +1066,7 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut ImportForm, pickers: &mut pic
                 // REPLACE waits until the sentence and each line have been whole in view, each
                 // at its time, for the answer on the screen: in a short window they may not fit
                 // in view together.
-                let now = form.shown();
-                let seen_now: Vec<bool> = parts.iter().map(|p| seen(ui, *p)).collect();
-                let was = form.parts_seen.take();
-                form.parts_seen = now.clone().map(|now| match was {
-                    Some((was, before)) if was == now && before.len() == seen_now.len() => {
-                        (now, before.iter().zip(&seen_now).map(|(a, b)| *a || *b).collect())
-                    }
-                    _ => (now, seen_now),
-                });
-                if form.parts_seen.as_ref().is_some_and(|(_, all)| all.iter().all(|s| *s)) {
-                    form.read_shown = now;
-                }
+                credit(ui, form, &parts);
             }
             None => {}
         }
@@ -1047,9 +1074,25 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut ImportForm, pickers: &mut pic
             ui.add_space(DIALOG_BODY_GAP);
             let items: Vec<ListItem<'_>> = form.tables.iter().map(|(s, n)| ListItem { schema: Some(s.as_str()), name: n }).collect();
             let rows = if short { CHECK_LIST_SHORT_ROWS } else { CHECK_LIST_ROWS };
-            let list = CheckList::new("import-database-tables", "Tables", &items, &mut form.ticked).rows(rows).show(ui);
-            check_list::tag(tags, "dialog-tables", &items, &form.ticked, &list);
-            if form.ticked.contains(&false) && form.ticked.contains(&true) {
+            if form.ticks_reset {
+                let r = ui.add(egui::Label::new(Text::Small.rich(TICKS_RESET).color(t.text_muted)).wrap());
+                tags.tag_value("dialog-tables-reset", &r, TICKS_RESET);
+                ui.add_space(FIELD_GAP);
+            }
+            if replace {
+                // A replace takes every table: the list shows them all ticked and cannot change.
+                let mut all = vec![true; form.tables.len()];
+                let list =
+                    ui.add_enabled_ui(false, |ui| CheckList::new("import-database-tables", "Tables", &items, &mut all).rows(rows).show(ui)).inner;
+                check_list::tag(tags, "dialog-tables", &items, &all, &list);
+                ui.add_space(FIELD_GAP);
+                let r = ui.add(egui::Label::new(Text::Small.rich(REPLACE_TAKES_ALL).color(t.text_muted)).wrap());
+                tags.tag_value("dialog-tables-replace", &r, REPLACE_TAKES_ALL);
+            } else {
+                let list = CheckList::new("import-database-tables", "Tables", &items, &mut form.ticked).rows(rows).show(ui);
+                check_list::tag(tags, "dialog-tables", &items, &form.ticked, &list);
+            }
+            if !replace && form.ticked.contains(&false) && form.ticked.contains(&true) {
                 ui.add_space(FIELD_GAP);
                 ui.add(egui::Label::new(Text::Small.rich(ONLY_TABLES).color(t.text_muted)).wrap());
             }
@@ -1060,7 +1103,8 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut ImportForm, pickers: &mut pic
             tags.tag_value("dialog-tables-unread", &r, TABLES_UNREAD);
         }
         // A replace of rows makes nothing, so it has no owners to keep.
-        if !form.sqlite() && form.facts.is_some() && !(replace && rows.is_some()) {
+        // A replace makes what it replaces as the importing account: there are no owners to keep.
+        if !form.sqlite() && form.facts.is_some() && !replace {
             ui.add_space(DIALOG_BODY_GAP);
             let has_owners = form.facts.as_ref().is_some_and(|f| f["hasOwners"] == true);
             let r = ui.add_enabled(has_owners, Checkbox::new(&mut form.keep_owners, "Keep owners and grants"));
@@ -1147,9 +1191,9 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut ImportForm, pickers: &mut pic
 }
 
 /// Whether `rect` lies whole in the part of `ui` the user sees: a sizing pass, which draws
-/// nothing, never counts.
+/// nothing, never counts, nor does a part of no height.
 fn seen(ui: &egui::Ui, rect: egui::Rect) -> bool {
-    !ui.is_sizing_pass() && ui.is_visible() && ui.clip_rect().intersect(ui.ctx().content_rect()).contains_rect(rect)
+    rect.height() >= 1.0 && !ui.is_sizing_pass() && ui.is_visible() && ui.clip_rect().intersect(ui.ctx().content_rect()).contains_rect(rect)
 }
 
 /// Scrolls the dialog's body so that `whole` is in view with a gap below it, and as much above it
@@ -1193,7 +1237,7 @@ fn rows_replace(ui: &mut egui::Ui, form: &mut ImportForm, r: &Replaces, chosen_n
     }
     let unread = form.schema_unread();
     ui.add_space(FIELD_GAP);
-    let (said, list) = ui
+    let (said, list, parts) = ui
         .scope(|ui| {
             if unread {
                 ui.multiply_opacity(0.5);
@@ -1230,40 +1274,76 @@ fn rows_replace(ui: &mut egui::Ui, form: &mut ImportForm, r: &Replaces, chosen_n
                 }
             });
             tags.tag_value("dialog-rows-of", &list, json!(r.rows_of));
+            let mut parts = vec![said.rect, outer];
             if let Some(rule) = rule_line(r) {
                 ui.add_space(FIELD_GAP);
                 let w = ui.add(egui::Label::new(rule.small_job(t.danger)).wrap());
                 tags.tag_value("dialog-replace-rule", &w, rule.to_string());
-                ui.add(egui::Label::new(Text::Small.rich(RULE_WHAT_TO_DO).color(t.text_muted)).wrap());
+                let what = ui.add(egui::Label::new(Text::Small.rich(RULE_WHAT_TO_DO).color(t.text_muted)).wrap());
+                parts.extend([w.rect, what.rect]);
             } else if let Some(run) = triggers_line(r) {
                 ui.add_space(FIELD_GAP);
                 let w = ui.add(egui::Label::new(run.small_job(t.text)).wrap());
                 tags.tag_value("dialog-replace-triggers", &w, run.to_string());
+                parts.push(w.rect);
             }
             if let Some(off) = policies_line(r) {
                 ui.add_space(FIELD_GAP);
                 let w = ui.add(egui::Label::new(off.small_job(t.text_muted)).wrap());
                 tags.tag_value("dialog-replace-policies", &w, off.to_string());
+                parts.push(w.rect);
             }
             ui.add_space(FIELD_GAP);
             let k = ui.add(egui::Label::new(Text::Small.rich(KEPT).color(t.text_muted)).wrap());
             tags.tag_value("dialog-replace-kept", &k, KEPT);
-            (said.rect, outer)
+            parts.push(k.rect);
+            (said.rect, outer, parts)
         })
         .inner;
     // REPLACE just chosen, or the engine's answer for another schema in: the sentence and the
     // list come into view, also in a short window. Not while a read runs: the list on the screen
     // is not yet the one REPLACE waits for, and the refusal that came back with the dialog takes
     // the scroll in that frame.
-    let answered = !unread && form.reading.is_none() && form.rows_shown_for.as_deref() != Some(r.schema.as_str());
+    // Each answer's list comes into view once: a schema picked away and back, whose answer for
+    // the other was dropped, still brings its new list into view.
+    let answered = !unread && form.reading.is_none() && form.rows_shown_for != Some(form.answers);
     if chosen_now || answered {
-        into_view(ui, said.top(), list);
-        form.rows_shown_for = Some(r.schema.clone());
+        // When the sentence, the list and the lines under it do not fit in the view together,
+        // the view starts at the sentence: what follows is paged to, each part counted in turn.
+        let all = parts.iter().fold(said, |a, b| a.union(*b));
+        if all.height() + 2.0 * FIELD_GAP > ui.clip_rect().height() {
+            form.to_sentence = true;
+        } else {
+            into_view(ui, said.top(), list);
+        }
+        form.rows_shown_for = Some(form.answers);
     }
-    // In a short window the sentence and the list may not fit in view together: REPLACE waits
-    // for the list, what it deletes.
-    if !unread && seen(ui, list) {
-        form.read_shown = form.shown();
+    if form.to_sentence && seen(ui, said) {
+        form.to_sentence = false;
+    } else if form.to_sentence {
+        let top = egui::Rect::from_x_y_ranges(said.x_range(), (said.top() - FIELD_GAP)..=said.bottom());
+        ui.scroll_to_rect_animation(top, Some(egui::Align::TOP), egui::style::ScrollAnimation::none());
+    }
+    // REPLACE waits until the sentence, the list and each line under it have been whole in view,
+    // each at its time: in a short window they may not fit in view together.
+    if !unread {
+        credit(ui, form, &parts);
+    }
+}
+
+/// Credits each of `parts` of the confirmation on the screen that is whole in view now, for the
+/// answer it shows; once every part has been, REPLACE may act on that answer. A new answer, or
+/// another choice on the screen, starts over.
+fn credit(ui: &egui::Ui, form: &mut ImportForm, parts: &[egui::Rect]) {
+    let now = form.shown();
+    let seen_now: Vec<bool> = parts.iter().map(|p| seen(ui, *p)).collect();
+    let was = form.parts_seen.take();
+    form.parts_seen = now.clone().map(|now| match was {
+        Some((was, before)) if was == now && before.len() == seen_now.len() => (now, before.iter().zip(&seen_now).map(|(a, b)| *a || *b).collect()),
+        _ => (now, seen_now),
+    });
+    if form.parts_seen.as_ref().is_some_and(|(_, all)| all.iter().all(|s| *s)) {
+        form.read_shown = now;
     }
 }
 
@@ -1437,10 +1517,41 @@ mod tests {
         assert_eq!((p["into"].clone(), p["name"].clone(), p["keepOwners"].clone()), (json!("new"), json!("shop_2026_12_04"), json!(false)));
         assert!(p.get("tables").is_none(), "every table: no list");
         form.into = Some("replace");
+        let unread = "dbee could not read what this file would replace in shop, so it won't replace. Look again, or import into a new database.";
+        assert_eq!(form.params(), Err(unread.to_owned()), "no `replaces`: no replace");
+        let mut read = archive();
+        read["replaces"] =
+            json!({ "schema": "", "rowsOf": [], "objects": [], "existed": [], "refused": [], "lost": [], "token": "0123456789abcdef" });
+        form.inspected(&path.display().to_string(), None, None, &Ok(read));
         let p = form.params().unwrap();
         assert!(p.get("name").is_none() && p.get("database").is_none(), "PostgreSQL replaces the open database");
+        assert_eq!((p["confirmed"].clone(), p.get("keepOwners")), (json!("0123456789abcdef"), None), "the answer's token; no owners kept");
         form.ticked = vec![false];
+        let p = form.params().unwrap();
+        assert!(p.get("tables").is_none(), "a replace takes every table: {p}");
+        form.into = Some("new");
         assert_eq!(form.params(), Err(TICK_ONE.to_owned()));
+    }
+
+    /// A read of the same file keeps the user's ticks; one that lists other tables ticks them all
+    /// again and says so.
+    #[test]
+    fn a_read_of_the_same_tables_keeps_the_ticks() {
+        let home = dbee_testkit::temp_home(None, None);
+        let data = json!({ "connection": 1, "database": "shop", "folder": home.home });
+        let mut form = ImportForm::new(&data, Some(DbKind::Postgres), ("Shop local", "PostgreSQL 14.25"), "", None, None);
+        let path = home.home.join("shop.dump");
+        std::fs::write(&path, b"PGDMP").unwrap();
+        form.file.text = path.display().to_string();
+        let mut two = archive();
+        two["tables"] = json!([{ "schema": "public", "table": "a" }, { "schema": "public", "table": "b" }]);
+        form.inspected(&path.display().to_string(), None, None, &Ok(two.clone()));
+        form.ticked = vec![true, false];
+        form.inspected(&path.display().to_string(), None, None, &Ok(two.clone()));
+        assert_eq!((form.ticked.clone(), form.ticks_reset), (vec![true, false], false), "the same list: the user's ticks");
+        two["tables"] = json!([{ "schema": "public", "table": "a" }, { "schema": "public", "table": "c" }]);
+        form.inspected(&path.display().to_string(), None, None, &Ok(two));
+        assert_eq!((form.ticked.clone(), form.ticks_reset), (vec![true, true], true), "another list: all ticked, and said");
     }
 
     /// On MySQL and MariaDB REPLACE is off with one sentence; NEW DATABASE is not.
@@ -1473,7 +1584,10 @@ mod tests {
         let path = home.home.join("app.sql");
         std::fs::write(&path, b"-- PostgreSQL database dump").unwrap();
         form.file.text = path.display().to_string();
-        form.inspected(&path.display().to_string(), None, None, &Ok(plain()));
+        let mut read = plain();
+        read["replaces"] =
+            json!({ "schema": "", "rowsOf": [], "objects": [], "existed": [], "refused": [], "lost": [], "token": "0123456789abcdef" });
+        form.inspected(&path.display().to_string(), None, None, &Ok(read));
         form.into = Some("replace");
         assert!(form.params().is_ok(), "nothing listed: REPLACE may run");
         form.interrupted = true;
@@ -1494,6 +1608,7 @@ mod tests {
             "triggers": [{ "table": format!("{schema}.notes"), "name": "audit_notes" }], "triggerCount": 1,
             "rules": [], "ruleCount": 0,
             "policies": [{ "table": format!("{schema}.notes"), "name": "own_rows" }], "policyCount": 1,
+            "token": format!("token-{schema}"),
         });
         f
     }

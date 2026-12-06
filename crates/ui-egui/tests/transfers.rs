@@ -2258,7 +2258,8 @@ fn what_import_database_must_say_is_in_view_in_the_small_window() {
         trail.push(press(&mut ui, "Tab"));
     }
     assert_eq!(trail.last().map(String::as_str), Some("dialog-body"), "Tab reaches the body: {trail:?}");
-    assert_eq!(trail.iter().rev().nth(1).map(String::as_str), Some("dialog-keep-owners"), "the body after its last control: {trail:?}");
+    assert_eq!(trail.iter().rev().nth(1).map(String::as_str), Some("dialog-into-replace"), "the body after its last control: {trail:?}");
+    assert!(ui.tag("dialog-keep-owners").is_none(), "a replace makes what it replaces as you: no owners to keep");
     press(&mut ui, "Home");
     above_the_buttons(&mut ui, "dialog-file", 16.0);
     assert!(enabled(&mut ui, "dialog-ok"), "what has been in view for this answer stays counted");
@@ -2952,7 +2953,7 @@ fn a_rows_replace_lists_what_it_deletes_then_replaces_only_that() {
             ui.value("dialog-replace-policies"),
             json!("Row security is off for the import, so these policies don't apply: own_rows on sc.notes.")
         );
-        ui.until("REPLACE on", |ui| enabled(ui, "dialog-ok"));
+        replace_comes_on(&mut ui);
         ui.click("dialog-ok");
         let ended = |ui: &mut Ui| ui.tag("notice").is_some_and(|n| n["value"].as_str().is_some_and(|s| !s.starts_with("Importing")));
         ui.until("the replace's notice", ended);
@@ -2997,7 +2998,7 @@ fn a_rule_or_an_outside_key_stops_a_rows_replace_in_the_dialog() {
         choose_schema(&mut ui, "sc3");
         ui.until("the relations of sc3", |ui| ui.tag("dialog-rows-of").is_some_and(|t| t["value"] == json!(["sc3.notes", "sc3.orders"])));
         assert!(ui.tag("dialog-replace-rule").is_none(), "{}: no rule in sc3", server.name);
-        ui.until("REPLACE on", |ui| enabled(ui, "dialog-ok"));
+        replace_comes_on(&mut ui);
         ui.click("dialog-ok");
         ui.until("the refusal in the dialog", |ui| ui.tag("dialog-refusal").is_some());
         assert_eq!(dialog(&mut ui), json!("importDatabase"), "{}", server.name);
@@ -3050,6 +3051,10 @@ fn a_schema_picked_back_waits_for_its_own_new_answer() {
                 pressed = true;
                 break;
             }
+            // In the small window every part must have been in view: page down to them.
+            if size.y <= 500.0 && f % 5 == 4 {
+                ui.key("PageDown");
+            }
             ui.frame();
         }
         assert!(pressed, "{at}: REPLACE on once public's new list was seen");
@@ -3079,7 +3084,7 @@ fn a_refused_replace_reads_again_before_replace_is_on() {
         ui.until("SCHEMA", |ui| ui.tag("dialog-schema").is_some());
         choose_schema(&mut ui, "sc3");
         ui.until("the relations of sc3", |ui| ui.tag("dialog-rows-of").is_some_and(|t| t["value"] == json!(["sc3.notes", "sc3.orders"])));
-        ui.until("REPLACE on", |ui| enabled(ui, "dialog-ok"));
+        replace_comes_on(&mut ui);
         ui.click("dialog-ok");
         ui.until("the refusal in the dialog", |ui| ui.tag("dialog-refusal").is_some());
         assert!(!enabled(&mut ui, "dialog-ok"), "{at}: REPLACE off in the frame the dialog is back");
@@ -3152,7 +3157,7 @@ fn a_whole_clean_dump_replaces_the_open_database_through_its_own_confirmation() 
     ui.until("the engine's answer", |ui| ui.tag("dialog-replace-again").is_some() || ui.tag("dialog-rows-of").is_some());
     assert!(ui.tag("dialog-rows-of").is_none() && ui.tag("dialog-schema").is_none(), "not a replace of rows");
     assert_eq!(ui.value("dialog-replace-again"), json!("Dropped and made again from the file, with their rows: public.parts."));
-    ui.until("REPLACE on", |ui| enabled(ui, "dialog-ok"));
+    replace_comes_on(&mut ui);
     ui.click("dialog-ok");
     let ended = |ui: &mut Ui| ui.tag("notice").is_some_and(|n| n["value"].as_str().is_some_and(|s| !s.starts_with("Importing")));
     ui.until("the replace's notice", ended);
@@ -3189,7 +3194,7 @@ fn a_whole_replace_names_the_triggers_rules_and_policies_on_its_tables() {
     assert_eq!(ui.value("dialog-replace-triggers"), json!("Triggers: parts_stamp on public.parts."));
     assert_eq!(ui.value("dialog-replace-rules"), json!("Rules: parts_keep on public.parts."));
     assert_eq!(ui.value("dialog-replace-policies"), json!("Policies: parts_seen on public.parts."));
-    ui.until("REPLACE on", |ui| enabled(ui, "dialog-ok"));
+    replace_comes_on(&mut ui);
     let policies = rect(&mut ui, "dialog-replace-policies");
     assert!(policies.top() >= 0.0 && policies.bottom() <= size.y, "the last line in view: {policies:?}");
     ui.click("dialog-ok");
@@ -3215,9 +3220,21 @@ fn a_rows_replace_brings_its_list_into_view_in_the_small_window() {
     ui.until("SCHEMA", |ui| ui.tag("dialog-schema").is_some());
     choose_schema(&mut ui, "sc");
     ui.until("the relations of sc", |ui| ui.tag("dialog-rows-of").is_some_and(|t| t["value"].as_array().is_some_and(|a| a.len() == 4)));
-    ui.until("REPLACE on", |ui| enabled(ui, "dialog-ok"));
+    for _ in 0..5 {
+        ui.frame();
+    }
     let list = rect(&mut ui, "dialog-rows-of");
     assert!(list.top() >= 0.0 && list.bottom() <= 420.0, "the list in view: {list:?}");
+    // Every line under the list counts, as the list does: REPLACE is off until each has been in view.
+    let (kept, ok) = (rect(&mut ui, "dialog-replace-kept"), rect(&mut ui, "dialog-ok"));
+    let kept_seen = kept.height() >= 15.0 && kept.bottom() <= ok.top() - 20.0;
+    assert!(kept_seen || !enabled(&mut ui, "dialog-ok"), "REPLACE off while the line under the list has not been in view: {kept:?}");
+    let mut pages = 0;
+    while !enabled(&mut ui, "dialog-ok") && pages < 10 {
+        press(&mut ui, "PageDown");
+        pages += 1;
+    }
+    assert!(enabled(&mut ui, "dialog-ok"), "REPLACE on once every part has been in view ({pages} pages)");
     assert!(ui.tag("dialog-keep-owners").is_none(), "no owners for rows");
 }
 
@@ -3263,8 +3280,13 @@ fn replace_on_only_for(ui: &mut Ui, size: egui::Vec2, want: &Json, at: &str) {
         if on {
             let list = ui.tag("dialog-rows-of").unwrap_or_else(|| panic!("{at}: REPLACE on without ROWS DELETED"));
             assert_eq!(&list["value"], want, "{at}: REPLACE on for another list");
-            let r = rect(ui, "dialog-rows-of");
-            assert!(r.top() >= 0.0 && r.bottom() <= size.y, "{at}: REPLACE on with the list out of view: {r:?}");
+            if size.y > 500.0 {
+                let r = rect(ui, "dialog-rows-of");
+                assert!(r.top() >= 0.0 && r.bottom() <= size.y, "{at}: REPLACE on with the list out of view: {r:?}");
+            }
+        } else if size.y <= 500.0 {
+            // In the small window the lines under the list count too: page down to them.
+            ui.key("PageDown");
         }
         on
     });
@@ -3377,6 +3399,8 @@ fn a_rows_replace_is_driven_by_keys_alone() {
         press(&mut ui, "Space");
         assert_eq!(ui.value("dialog-into"), json!("replace"), "{at}: Space chose REPLACE");
         ui.until("the relations of public", |ui| ui.tag("dialog-rows-of").is_some_and(|t| t["value"] == wide_rows_of()));
+        // Page Down through what is replaced: every part must have been in view.
+        replace_comes_on(&mut ui);
         let mut trail: Vec<(String, egui::Rect)> = Vec::new();
         while trail.last().is_none_or(|(id, _)| id != "dialog-ok") && trail.len() < 20 {
             let id = press(&mut ui, "Tab");
@@ -3414,7 +3438,7 @@ fn an_open_tab_of_a_replaced_table_shows_the_files_rows() {
     ui.click("dialog-into-replace");
     ui.until("SCHEMA", |ui| ui.tag("dialog-schema").is_some());
     choose_schema(&mut ui, "sc");
-    ui.until("REPLACE on", |ui| enabled(ui, "dialog-ok"));
+    replace_comes_on(&mut ui);
     ui.click("dialog-ok");
     ui.until("the replace's notice", |ui| ui.tag("notice").is_some_and(|n| n["value"].as_str().is_some_and(|s| s.starts_with("Replaced"))));
     ui.until("the tab's new page", |ui| ui.table()["loading"].is_null() && cells(ui, 1, 2) == [["20", "new"]]);
@@ -3459,7 +3483,7 @@ fn a_sqlite_replace_lists_what_it_makes_again_and_new_and_replaces() {
     import_file(&mut ui, &dump);
     assert_eq!(ui.value("dialog-file-facts"), json!("Plain SQL for SQLite."));
     ui.click("dialog-into-replace");
-    ui.until("REPLACE on", |ui| enabled(ui, "dialog-ok"));
+    replace_comes_on(&mut ui);
     let again = ui.value("dialog-replace-again");
     assert!(again.as_str().is_some_and(|s| s.contains("main.customers") && !s.contains("notes")), "{again}");
     let new = ui.value("dialog-replace-new");
@@ -3498,7 +3522,7 @@ fn a_sqlite_replace_of_a_database_changed_since_it_was_shown_comes_back_to_the_d
     sqlite_shell_dump(&dump);
     import_file(&mut ui, &dump);
     ui.click("dialog-into-replace");
-    ui.until("REPLACE on", |ui| enabled(ui, "dialog-ok"));
+    replace_comes_on(&mut ui);
     let c = rusqlite::Connection::open(&file).unwrap();
     c.execute_batch("CREATE TABLE late (x INTEGER); INSERT INTO late VALUES (1);").unwrap();
     ui.click("dialog-ok");
@@ -3572,4 +3596,40 @@ fn replace_is_off_on_mysql_and_mariadb_with_one_sentence() {
         );
         assert!(ui.tag("dialog-replace-sentence").is_none() && ui.tag("dialog-replace-kept").is_none(), "{name}: nothing said of what it drops");
     }
+}
+
+/// Unarmed, SQLite: a file of rows only (no table it makes) under REPLACE. The engine says nothing
+/// of what such a replace would change, so REPLACE stays off and the dialog says why; the window's
+/// own sentence is not a confirmation.
+#[test]
+fn a_replace_the_engine_could_not_read_stays_off_and_says_why() {
+    let _db = dbee_testkit::require_testdb!();
+    let mut ui = Ui::fresh(egui::vec2(1400.0, 900.0));
+    let file = small_sqlite(&ui.home.home.join("files"));
+    ui.execute("connection.openFile", json!({ "path": file }));
+    ui.until("the workspace", |ui| ui.inspect()["screen"] == "workspace");
+    let dump = ui.home.home.join("rows.sql");
+    std::fs::write(&dump, "PRAGMA foreign_keys=OFF;\nBEGIN TRANSACTION;\nINSERT INTO customers VALUES(1001,'More','more@example.com');\nCOMMIT;\n")
+        .unwrap();
+    import_file(&mut ui, &dump);
+    ui.click("dialog-into-replace");
+    for _ in 0..30 {
+        ui.frame();
+        assert!(!enabled(&mut ui, "dialog-ok"), "REPLACE off without the engine's list");
+    }
+    let why = ui.value("dialog-replace-unread");
+    assert!(why.as_str().is_some_and(|w| w.starts_with("dbee could not read what this file would replace")), "{why}");
+    assert!(ui.tag("dialog-replace-sentence").is_none(), "no sentence of the window's own");
+}
+
+/// Frames until REPLACE is on, paging the dialog's body down while it is off: in a small window
+/// every part of what is replaced must have been in view first.
+fn replace_comes_on(ui: &mut Ui) {
+    ui.until("REPLACE on", |ui| {
+        let on = enabled(ui, "dialog-ok");
+        if !on {
+            ui.key("PageDown");
+        }
+        on
+    });
 }
