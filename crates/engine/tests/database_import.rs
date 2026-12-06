@@ -3323,3 +3323,39 @@ fn an_open_tab_shows_the_columns_a_whole_replace_made() {
         assert_eq!(cells(&mut s), json!([["1", "file", "5"]]), "{}", server.name);
     }
 }
+
+/// A cancel sent while a replace's `COMMIT` runs (a deferred trigger makes it slow) does not stop
+/// it: while it commits the transfer says `committing` and cannot be cancelled, and the answer is
+/// the replace done, with the file's rows in the table.
+#[test]
+fn a_cancel_during_a_replace_s_commit_is_not_said_over_committed_rows() {
+    require_testdb!();
+    for server in [pg14(), pgnew()] {
+        let setup = [
+            "CREATE SCHEMA sc",
+            "CREATE TABLE sc.t (id int PRIMARY KEY, b text)",
+            "INSERT INTO sc.t VALUES (1, 'old')",
+            "CREATE FUNCTION sc.slow() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN PERFORM pg_sleep(3); RETURN NULL; END$$",
+            "CREATE CONSTRAINT TRIGGER slow AFTER INSERT ON sc.t DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION sc.slow()",
+        ];
+        let (mut s, src, _gone) = source_database(server, &setup.map(String::from));
+        let path = file(&s, &format!("slow-commit-{}.sql", server.name));
+        let text = "-- dbee rows export (PostgreSQL)\nINSERT INTO \"t\" (\"id\", \"b\") VALUES\n  (CAST('2' AS integer), CAST('new' AS text));\n-- dbee rows export complete\n";
+        std::fs::write(&path, text).unwrap();
+        let job = started(&mut s, json!({ "path": path, "into": "replace", "schema": "sc" }));
+        running(server, &src, "COMMIT");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let shown = loop {
+            let t = s.inspect()["transfers"][0].clone();
+            if t["step"] == "committing" || std::time::Instant::now() > deadline {
+                break t;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        assert_eq!((&shown["step"], &shown["cancellable"]), (&json!("committing"), &json!(false)), "{}: {shown}", server.name);
+        s.run_blocking("import.cancel", json!({ "job": job.0 }), T).unwrap();
+        let done = s.wait(job, T).unwrap_or_else(|e| panic!("{}: {e} [{}] {}", server.name, e.code(), e.data()));
+        assert_eq!(done["into"], "replace", "{}: {done}", server.name);
+        assert_eq!(rows_of(server, &src, "sc.t"), "(2,new)", "{}", server.name);
+    }
+}
