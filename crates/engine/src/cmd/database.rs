@@ -609,7 +609,7 @@ fn export(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
             return Err(DatabaseError::ToolRefused(r.clone()).into_error(message));
         }
         if cached.chosen.is_none() {
-            let message = tools::missing_message(&cached.needs);
+            let message = tools::missing_message(&cached.needs, "export this database");
             return Err(DatabaseError::ToolMissing(Box::new(cached.clone())).into_error(message));
         }
     }

@@ -208,7 +208,7 @@ async fn restore_tool(r: &Restore, facts: &Inspected, stop: &Stop) -> Result<(Ru
                 DatabaseError::ToolRefused(refusal).into_error(message)
             }
             None => {
-                let message = tools::missing_message(&state.needs);
+                let message = tools::missing_message(&state.needs, "import this file");
                 DatabaseError::ToolMissing(Box::new(state)).into_error(message)
             }
         });

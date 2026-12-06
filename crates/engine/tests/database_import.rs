@@ -749,6 +749,7 @@ fn a_pg_restore_writable_by_others_is_not_run() {
     let (name, _drop, _one) = new_database(server);
     let e = import_err(&mut s, json!({ "path": path, "into": "new", "name": name }));
     assert_eq!(e.code(), "toolMissing", "{e} {}", e.data());
+    assert!(e.to_string().ends_with("it is needed to import this file."), "{e}");
     let data = e.data().to_string();
     assert!(data.contains("notTrusted") && data.contains("writable by others"), "{data}");
     let ran = std::fs::read_to_string(tools.join("ran.log")).unwrap_or_default();
