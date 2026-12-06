@@ -439,13 +439,13 @@ impl Notice {
         self
     }
 
-    /// What DETAILS after `and N more` warnings runs: `command` with `params`.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the import screens will post these"))]
     /// The same outcome as `other`: the same words with the same action and DETAILS.
     pub(crate) fn same_outcome(&self, other: &Notice) -> bool {
         self.text == other.text && self.action == other.action && self.details == other.details
     }
 
+    /// What DETAILS after `and N more` warnings runs: `command` with `params`.
+    #[cfg_attr(not(test), expect(dead_code, reason = "the import screens will post these"))]
     pub(crate) fn details(mut self, command: &'static str, params: Json) -> Notice {
         self.details = Some(NoticeAction { label: "Details".into(), command, params });
         self
