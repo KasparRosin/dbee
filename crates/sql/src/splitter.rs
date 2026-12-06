@@ -904,6 +904,67 @@ mod tests {
         assert_eq!((s.buf.len(), s.buf.capacity()), (len, capacity), "nothing reserved for the refused bytes");
     }
 
+    /// The next piece after pushing `head`, `fill` to `bytes` bytes in pieces, and `tail`, or the
+    /// error that came first; and how many bytes were pushed by then.
+    fn after_fill(d: Dialect, head: &[u8], fill: &[u8], bytes: usize, tail: &[u8]) -> (Result<Vec<Piece>, SplitError>, usize) {
+        let mut s = Splitter::new(d);
+        let mut got = Vec::new();
+        let mut take = |s: &mut Splitter| -> Result<(), SplitError> {
+            while let Some(p) = s.next_piece()? {
+                got.push(p);
+            }
+            Ok(())
+        };
+        let chunk = fill.repeat((64 << 10) / fill.len());
+        let mut pushed = 0usize;
+        let mut step = || -> Result<(), SplitError> {
+            s.push(head)?;
+            take(&mut s)?;
+            while pushed < bytes {
+                s.push(&chunk)?;
+                pushed += chunk.len();
+                take(&mut s)?;
+            }
+            s.push(tail)?;
+            s.finish();
+            take(&mut s)
+        };
+        let r = step();
+        (r.map(|()| got), pushed)
+    }
+
+    /// A statement of more tokens than dbee checks in one statement is refused by its line, as
+    /// soon as the splitter has read that many: `1,` is two tokens in two bytes.
+    #[test]
+    fn a_statement_of_too_many_tokens_is_refused_by_its_line() {
+        for d in [Dialect::Postgres, Dialect::MySql, Dialect::Sqlite] {
+            let (got, pushed) = after_fill(d, b"SELECT 1;\n\nSELECT ", b"1,", 18 << 20, b"1;\n");
+            let e = got.map(|p| p.len()).unwrap_err();
+            assert!(e.to_string().starts_with("line 3: the statement has more than"), "{d:?}: {e}");
+            assert!(pushed < 18 << 20, "{d:?}: read to the end ({pushed} bytes) before refusing");
+        }
+        // A statement of up to 16 MiB of one-byte tokens passes.
+        let (got, _) = after_fill(Dialect::MySql, b"INSERT INTO t VALUES ", b"(1),", 16 << 20, b"(1);\n");
+        assert_eq!(got.map(|p| p.len()), Ok(1));
+    }
+
+    /// A body whose blocks the splitter counts keeps its tokens: one of more than it keeps is
+    /// refused while it is read, not at the end of the file.
+    #[test]
+    fn a_body_of_too_many_tokens_is_refused_while_it_is_read() {
+        let bodies: [(Dialect, &[u8]); 3] = [
+            (Dialect::Postgres, b"CREATE FUNCTION f("),
+            (Dialect::MySql, b"CREATE PROCEDURE p() BEGIN "),
+            (Dialect::Sqlite, b"CREATE TRIGGER t AFTER INSERT ON x BEGIN "),
+        ];
+        for (d, head) in bodies {
+            let (got, pushed) = after_fill(d, head, b";", 3 << 20, b"");
+            let e = got.map(|p| p.len()).unwrap_err();
+            assert!(e.to_string().starts_with("line 1: the statement has more than"), "{d:?}: {e}");
+            assert!(pushed < 3 << 20, "{d:?}: read to the end ({pushed} bytes) before refusing");
+        }
+    }
+
     #[test]
     fn cut_final_statement_is_reported() {
         assert_eq!(split(Dialect::Postgres, b"SELECT 1;\n\nSELECT 2"), Err(SplitError::Cut { line: 3, what: Cut::Statement }));
