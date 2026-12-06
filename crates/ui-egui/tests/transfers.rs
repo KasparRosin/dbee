@@ -2285,3 +2285,25 @@ fn a_sqlite_dump_imports_into_a_new_file_and_opens_it() {
     query_on(&mut ui, sql);
     assert_eq!(cells(&mut ui, 1, 4), seed, "the new file holds the seed's rows");
 }
+
+/// The query export dialog is bound to the run its result came from: when the tab runs again while
+/// the dialog is open, EXPORT is refused (the engine's `staleResult`), the dialog closes, and a
+/// notice that stays says so in plain words; no file is written.
+#[test]
+fn an_export_of_a_result_the_tab_has_run_past_is_refused_in_words() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = ran(db, "select id from shop.orders order by id limit 3");
+    let first = ui.document()["query"]["results"][0]["run"].clone();
+    query_dialog(&mut ui);
+    let path = ui.home.home.join("stale.csv");
+    type_file(&mut ui, &path);
+    ui.execute("query.run", json!({}));
+    ui.until("the tab's next run", |ui| {
+        ui.document()["query"]["running"].is_null() && ui.document()["query"]["results"][0]["run"].as_u64().is_some_and(|r| json!(r) != first)
+    });
+    ui.click("dialog-ok");
+    ui.until("the notice", |ui| ui.tag("notice").is_some());
+    assert_eq!(ui.value("notice"), json!("The tab has run again since: the result asked for is gone. Nothing was written."));
+    assert!(dialog(&mut ui).is_null(), "the dialog of a result that is gone closes");
+    assert!(transfers(&mut ui).is_empty() && !path.exists(), "nothing written");
+}
