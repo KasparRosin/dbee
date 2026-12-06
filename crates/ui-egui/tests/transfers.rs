@@ -1115,36 +1115,41 @@ fn a_failed_undo_says_why_and_offers_undo_again() {
     ui.until("UNDO again", |ui| ui.inspect()["automation"].as_array().is_some_and(|a| a.iter().any(|w| w["value"] == "Undo")));
 }
 
-/// Unarmed, the real `mysqldump` on mysql80 through Export Database…: the file holds the
-/// database's tables and every row (the first and the last customer), and no `CREATE DATABASE` or
-/// `USE` that would send an import elsewhere; it ends with the tool's own line of a complete dump.
+/// Unarmed, the real `mysqldump` on mysql80 through Export Database… of a small database of the
+/// test's own: the file holds the database's tables and every row (the first and the last
+/// customer), and no `CREATE DATABASE` or `USE` that would send an import elsewhere; it ends with
+/// the tool's own line of a complete dump.
 #[test]
 fn a_mysql_database_exports_for_real_from_the_dialog() {
     let db = dbee_testkit::require_testdb!();
-    let t = dbee_testkit::target(db.server("mysql80").unwrap());
-    let mut ui = connected_to_target(db, &t, Some("shop"), egui::vec2(1400.0, 900.0));
+    let server = db.server("mysql80").unwrap();
+    let (name, _drop) = small_mysql(server);
+    let t = dbee_testkit::target(server);
+    let mut ui = connected_to_target(db, &t, Some(&name), egui::vec2(1400.0, 900.0));
     database_dialog(&mut ui);
     assert_eq!(ui.value("dialog-tool")["state"], json!("found"), "the real tool: {}", ui.value("dialog-tool"));
     let path = ui.home.home.join("shop-real.sql");
     type_file(&mut ui, &path);
     ui.click("dialog-ok");
     ui.until("the notice", |ui| ui.tag("notice").is_some());
-    assert_eq!(ui.value("notice"), json!("Exported shop to shop-real.sql."));
+    assert_eq!(ui.value("notice"), json!(format!("Exported {name} to shop-real.sql.")));
     let text = std::fs::read_to_string(&path).unwrap();
     assert!(text.contains("CREATE TABLE `customers`") && text.contains("CREATE TABLE `orders`"), "the tables");
-    assert!(text.contains("'customer1@example.com'") && text.contains("'customer500@example.com'"), "every row");
+    assert!(text.contains("'customer1@example.com'") && text.contains("'customer300@example.com'"), "every row");
     assert!(!text.contains("CREATE DATABASE") && !text.lines().any(|l| l.starts_with("USE ")), "no database of its own");
     let last = text.trim_end().lines().last().unwrap_or_default();
     assert!(last.starts_with("-- Dump completed"), "the file ends as a complete dump does: {last}");
 }
 
 /// Unarmed, mysql80 saved without a database: Export Database… shows DATABASE with nothing
-/// chosen and EXPORT off; picking `shop` asks the engine for shop's tables (the count the server
-/// has) and FILE's name; EXPORT then writes shop's tables and rows with the real `mysqldump`.
+/// chosen and EXPORT off; picking a small database of the test's own asks the engine for its
+/// tables (the count the server has) and FILE's name; EXPORT then writes its tables and rows with
+/// the real `mysqldump`.
 #[test]
 fn the_database_choice_exports_the_picked_database_for_real() {
     let db = dbee_testkit::require_testdb!();
     let server = db.server("mysql80").unwrap();
+    let (name, _drop) = small_mysql(server);
     let t = dbee_testkit::target(server);
     let mut ui = connected_to_target(db, &t, None, egui::vec2(1400.0, 900.0));
     database_dialog(&mut ui);
@@ -1152,33 +1157,31 @@ fn the_database_choice_exports_the_picked_database_for_real() {
     assert!(!enabled(&mut ui, "dialog-ok"), "EXPORT off until a database is chosen");
     ui.click("dialog-database");
     ui.until("DATABASE's list", |ui| ui.tag("dialog-database-0").is_some());
-    let shop = (0..64).find(|i| ui.tag(&format!("dialog-database-{i}")).is_some_and(|t| t["value"] == "shop")).expect("shop listed");
-    ui.click(&format!("dialog-database-{shop}"));
-    let count =
-        dbee_testkit::mysql(server, "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'shop' AND table_type = 'BASE TABLE'")
-            .unwrap();
-    let want = format!("{} · shop, {} tables.", t.name(), count.trim());
-    ui.until("shop's tables from the engine", |ui| ui.value("dialog-text") == json!(want));
+    let mine = (0..512).find(|i| ui.tag(&format!("dialog-database-{i}")).is_some_and(|t| t["value"] == json!(name))).expect("the database listed");
+    ui.click(&format!("dialog-database-{mine}"));
+    let want = format!("{} · {name}, 2 tables.", t.name());
+    ui.until("its tables from the engine", |ui| ui.value("dialog-text") == json!(want));
     let file = file_name(&mut ui);
-    assert!(file.starts_with("shop-") && file.ends_with(".sql"), "FILE named after shop: {file}");
+    assert!(file.starts_with(&format!("{name}-")) && file.ends_with(".sql"), "FILE named after it: {file}");
     let path = ui.home.home.join("picked.sql");
     type_file(&mut ui, &path);
     ui.until("EXPORT on", |ui| enabled(ui, "dialog-ok"));
     ui.click("dialog-ok");
     ui.until("the notice", |ui| ui.tag("notice").is_some());
-    assert_eq!(ui.value("notice"), json!("Exported shop to picked.sql."));
+    assert_eq!(ui.value("notice"), json!(format!("Exported {name} to picked.sql.")));
     let text = std::fs::read_to_string(&path).unwrap();
-    assert!(text.contains("CREATE TABLE `customers`") && text.contains("CREATE TABLE `orders`"), "shop's tables");
-    assert!(text.contains("'customer1@example.com'") && text.contains("'customer500@example.com'"), "every row");
+    assert!(text.contains("CREATE TABLE `customers`") && text.contains("CREATE TABLE `orders`"), "its tables");
+    assert!(text.contains("'customer1@example.com'") && text.contains("'customer300@example.com'"), "every row");
 }
 
-/// Unarmed, dbee's own SQLite dump through Export Database…: the file builds the seed's tables
-/// with every row in the sqlite3 shell's form, and ends with its COMMIT and the line of a complete dump.
+/// Unarmed, dbee's own SQLite dump through Export Database… of a small database of the test's
+/// own: the file builds its tables, index and view with every row in the sqlite3 shell's form, and
+/// ends with its COMMIT and the line of a complete dump.
 #[test]
 fn a_sqlite_database_exports_for_real_from_the_dialog() {
     let _db = dbee_testkit::require_testdb!();
     let mut ui = Ui::fresh(egui::vec2(1400.0, 900.0));
-    let file = dbee_testkit::sqlite_seeded(&ui.home.home.join("files"));
+    let file = small_sqlite(&ui.home.home.join("files"));
     ui.execute("connection.openFile", json!({ "path": file }));
     ui.until("the workspace", |ui| ui.inspect()["screen"] == "workspace");
     menu(&mut ui, "File", "database.export");
@@ -1191,13 +1194,60 @@ fn a_sqlite_database_exports_for_real_from_the_dialog() {
     let said = ui.value("notice");
     assert!(said.as_str().is_some_and(|s| s.starts_with("Exported ") && s.ends_with(" to seed-real.sql.")), "{said}");
     let text = std::fs::read_to_string(&path).unwrap();
-    assert!(text.contains("CREATE TABLE customers"), "the table");
-    assert!(text.contains("'Customer 1'") && text.contains("'Customer 500'"), "every row");
+    assert!(
+        text.contains("CREATE TABLE customers") && text.contains("CREATE INDEX orders_customer") && text.contains("CREATE VIEW big_orders"),
+        "the tables, the index, the view"
+    );
+    assert!(text.contains("'Customer 1'") && text.contains("'Customer 300'") && text.contains("zoë@example.com"), "every row");
     assert!(
         text.ends_with("COMMIT;\n-- dbee SQLite dump complete\n"),
         "the file ends as a complete dump does: {:?}",
         &text[text.len().saturating_sub(80)..]
     );
+}
+
+/// A small SQLite database of the test's own, `dir/small.sqlite`: `customers` (300 rows, `Customer
+/// 1` to `Customer 300`, one name past ASCII), `orders` (600 rows) with a foreign key to it and an
+/// index, and the view `big_orders`. A whole-database test exports and imports it in a few
+/// seconds on any machine, where the seed's 1.5 million rows take minutes on a slow one.
+fn small_sqlite(dir: &std::path::Path) -> std::path::PathBuf {
+    std::fs::create_dir_all(dir).unwrap();
+    let path = dir.join("small.sqlite");
+    let c = rusqlite::Connection::open(&path).unwrap();
+    c.execute_batch(
+        "CREATE TABLE customers (id INTEGER PRIMARY KEY, name TEXT NOT NULL, email TEXT);
+         WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 300)
+           INSERT INTO customers SELECT i, 'Customer ' || i, 'customer' || i || '@example.com' FROM n;
+         UPDATE customers SET email = 'zoë@example.com' WHERE id = 7;
+         CREATE TABLE orders (id INTEGER PRIMARY KEY, customer_id INTEGER NOT NULL REFERENCES customers (id), total REAL);
+         WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 600)
+           INSERT INTO orders SELECT i, 1 + i % 300, i * 1.5 FROM n;
+         CREATE INDEX orders_customer ON orders (customer_id);
+         CREATE VIEW big_orders AS SELECT * FROM orders WHERE total > 500;",
+    )
+    .unwrap();
+    path
+}
+
+/// A small MySQL database of the test's own on `server` (dropped at the end): `customers` (300
+/// rows, `customer1@example.com` to `customer300@example.com`) and `orders` with a foreign key to
+/// it. A whole-database export of it takes seconds; the seed's `shop` holds a million rows.
+fn small_mysql(server: &'static dbee_testkit::Server) -> (String, dbee_testkit::DropAtEnd<'static>) {
+    let name = dbee_testkit::unique("m4_small");
+    let guard = dbee_testkit::DropAtEnd::new(server, [format!("DATABASE IF EXISTS `{name}`")]);
+    dbee_testkit::mysql(
+        server,
+        &format!(
+            "CREATE DATABASE `{name}`; \
+             CREATE TABLE `{name}`.customers (id INT PRIMARY KEY, email VARCHAR(64)); \
+             INSERT INTO `{name}`.customers (id, email) WITH RECURSIVE s(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM s WHERE n < 300) \
+               SELECT n, CONCAT('customer', n, '@example.com') FROM s; \
+             CREATE TABLE `{name}`.orders (id INT PRIMARY KEY, customer_id INT, FOREIGN KEY (customer_id) REFERENCES `{name}`.customers (id)); \
+             INSERT INTO `{name}`.orders VALUES (1, 1), (2, 300);"
+        ),
+    )
+    .unwrap();
+    (name, guard)
 }
 
 /// The file name FILE ends in.
@@ -2361,18 +2411,20 @@ fn a_file_of_rows_only_is_refused_as_a_new_database_in_its_words() {
     assert!(no_database(db, &name), "no database made");
 }
 
-/// Unarmed, SQLite: the seed exported by Export Database…, then imported by Import Database…
-/// into a new file; OPEN opens that file (`connection.openDatabase`), and it holds the seed's rows.
+/// Unarmed, SQLite: a small database of the test's own exported by Export Database…, then
+/// imported by Import Database… into a new file; OPEN opens that file
+/// (`connection.openDatabase`), and it holds the same rows, its view reading them as before.
 #[test]
 fn a_sqlite_dump_imports_into_a_new_file_and_opens_it() {
     let _db = dbee_testkit::require_testdb!();
     let mut ui = Ui::fresh(egui::vec2(1400.0, 900.0));
-    let file = dbee_testkit::sqlite_seeded(&ui.home.home.join("files"));
+    let file = small_sqlite(&ui.home.home.join("files"));
     ui.execute("connection.openFile", json!({ "path": file }));
     ui.until("the workspace", |ui| ui.inspect()["screen"] == "workspace");
-    let sql = "select count(*), min(name), max(name), sum(id) from customers";
+    let sql = "select count(*), min(email), max(email), sum(id), (select count(*) || '/' || sum(total) from big_orders) from customers";
     query_on(&mut ui, sql);
-    let seed = cells(&mut ui, 1, 4);
+    let seed = cells(&mut ui, 1, 5);
+    assert_eq!(seed[0][0], "300", "the small database's rows: {seed:?}");
     menu(&mut ui, "File", "database.export");
     ui.until("the database export's dialog", |ui| ui.tag("dialog-file").is_some());
     let dump = ui.home.home.join("seed.sql");
@@ -2404,7 +2456,7 @@ fn a_sqlite_dump_imports_into_a_new_file_and_opens_it() {
     ui.click_when_on("dialog-ok");
     ui.until("the new file open", |ui| ui.document()["connection"].to_string().contains("copy.sqlite"));
     query_on(&mut ui, sql);
-    assert_eq!(cells(&mut ui, 1, 4), seed, "the new file holds the seed's rows");
+    assert_eq!(cells(&mut ui, 1, 5), seed, "the new file holds the same rows");
 }
 
 /// The query export dialog is bound to the run its result came from: when the tab runs again while
