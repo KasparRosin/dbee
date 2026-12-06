@@ -810,7 +810,30 @@ fn an_export_that_ends_under_the_question_leaves_it() {
     ui.frame();
     assert_eq!(ui.value("dialog-text"), json!("Nothing is lost now."));
     assert_eq!(ui.value("dialog-ok"), json!("Disconnect"), "nothing left to lose: DISCONNECT, not DISCONNECT ANYWAY");
+    ui.click_when_on("dialog-ok");
+    ui.until("the connection closed", |ui| ui.document()["screen"] == "connections");
+}
+
+/// A close question asked again in place takes no answer at once: a press that comes in the frame
+/// it changed, or just after, was meant for the question as it was. Its answers show off, then
+/// come on, and only then does a press answer it.
+#[test]
+fn a_close_question_that_changed_takes_no_press_at_once() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = on_orders(db);
+    ui.execute("tab.newQuery", json!({ "text": "select 1 -- not saved" }));
+    ui.frame();
+    menu(&mut ui, "File", "connection.close");
+    assert_eq!(ui.value("dialog-text"), json!("The text of 1 query tab will be lost."));
+    ui.execute("query.setText", json!({ "text": "" }));
     ui.click("dialog-ok");
+    for _ in 0..3 {
+        ui.frame();
+    }
+    assert_eq!(ui.document()["screen"], "workspace", "the press met the changed question and did nothing");
+    assert_eq!(ui.value("dialog-text"), json!("Nothing is lost now."));
+    assert_eq!(ui.tag("dialog-ok").and_then(|t| t.get("enabled").cloned()), Some(json!(false)), "DISCONNECT off while held");
+    ui.click_when_on("dialog-ok");
     ui.until("the connection closed", |ui| ui.document()["screen"] == "connections");
 }
 
@@ -827,7 +850,7 @@ fn a_loss_of_the_same_kind_under_the_question_is_counted() {
     ui.execute("tab.newQuery", json!({ "text": "select 2 -- two" }));
     ui.frame();
     assert_eq!(ui.value("dialog-text"), json!("The text of 2 query tabs will be lost."));
-    ui.click("dialog-ok");
+    ui.click_when_on("dialog-ok");
     ui.until("the connection closed", |ui| ui.document()["screen"] == "connections");
 }
 
@@ -2056,4 +2079,152 @@ fn inspect_names_the_focused_widget() {
         .filter_map(|t| t["id"].as_str().map(str::to_owned))
         .collect();
     assert_eq!(focused, ["dialog-format-csv"], "one widget, the one with the keyboard");
+}
+
+// ---- Import a database, unarmed ------------------------------------------------------------
+
+/// The head and the last lines pg_dump writes in a plain file.
+const PG_HEAD: &str = "--\n-- PostgreSQL database dump\n--\n\n-- Dumped from database version 14.0\n-- Dumped by pg_dump version 14.0\n\n";
+const PG_END: &str = "\n--\n-- PostgreSQL database dump complete\n--\n\n";
+
+/// File ▸ Import Database… with FILE set to `path`, and frames until the dialog has read it, for
+/// real.
+fn import_file(ui: &mut Ui, path: &std::path::Path) {
+    menu(ui, "File", "database.import");
+    ui.until("the import dialog", |ui| ui.tag("dialog-file").is_some());
+    type_file(ui, path);
+    ui.until("the file read", |ui| ui.tag("dialog-file-facts").is_some_and(|t| t["value"] != "reading") || ui.tag("dialog-file-error").is_some());
+}
+
+/// `sql` run in a new query tab on the open connection, and frames until its result shows.
+fn query_on(ui: &mut Ui, sql: &str) {
+    ui.execute("tab.newQuery", json!({ "text": sql }));
+    ui.execute("query.run", json!({}));
+    ui.until("the result", |ui| {
+        ui.document()["query"]["running"].is_null() && ui.document()["query"]["results"].as_array().is_some_and(|r| !r.is_empty())
+    });
+    ui.frame();
+}
+
+/// The first `rows` × `columns` cells of the result the query tab shows, as the grid draws them.
+fn cells(ui: &mut Ui, rows: usize, columns: usize) -> Vec<Vec<String>> {
+    (0..rows)
+        .map(|r| (0..columns).map(|c| ui.value(&format!("grid-cell-{r}-{c}"))["text"].as_str().unwrap_or_default().to_owned()).collect())
+        .collect()
+}
+
+/// A new database `name` does not exist on pg14.
+fn no_database(db: &dbee_testkit::TestDb, name: &str) -> bool {
+    dbee_testkit::psql(pg14_server(db), &format!("SELECT count(*) FROM pg_database WHERE datname = '{name}'")).unwrap().trim() == "0"
+}
+
+/// Unarmed, a plain pg_dump file into a new PostgreSQL database through Import Database…: the
+/// file read and its facts said, the trust line, NAME the engine's `suggestedName` (a plain file
+/// names no database, so the file's name), IMPORT, the notice, OPEN (`connection.openDatabase`),
+/// and there the table holds the file's rows, a NULL and a letter past ASCII among them.
+#[test]
+fn a_dump_imports_into_a_new_postgres_database_and_opens_there() {
+    let db = dbee_testkit::require_testdb!();
+    let name = dbee_testkit::unique("m4_win");
+    let _drop = dbee_testkit::DropAtEnd::new(pg14_server(db), [format!("DATABASE IF EXISTS \"{name}\" WITH (FORCE)")]);
+    let mut ui = on_orders(db);
+    let path = ui.home.home.join(format!("{name}.sql"));
+    let copy = "COPY public.parts (id, label) FROM stdin;\n1\tbolt\n2\tnut é\n3\t\\N\n\\.\n";
+    std::fs::write(&path, format!("{PG_HEAD}CREATE TABLE public.parts (id integer, label text);\n{copy}{PG_END}")).unwrap();
+    import_file(&mut ui, &path);
+    assert_eq!(ui.value("dialog-file-facts"), json!("Plain SQL from PostgreSQL 14.0."));
+    assert_eq!(
+        ui.value("dialog-trust"),
+        json!(
+            "Its statements run on pg14 with every right of the account dbee signs in as. Import only a file you trust, as you would run a program."
+        )
+    );
+    ui.click("dialog-into-new");
+    ui.until("NAME", |ui| ui.tag("dialog-name").is_some());
+    assert_eq!(ui.value("dialog-name"), json!(name), "NAME: the engine's suggested name, the file's");
+    ui.until("IMPORT on", |ui| enabled(ui, "dialog-ok"));
+    ui.click("dialog-ok");
+    let imported = |ui: &mut Ui| ui.tag("notice").is_some_and(|n| n["value"].as_str().is_some_and(|s| s.starts_with("Imported")));
+    ui.until("the import's notice", imported);
+    assert_eq!(ui.value("notice"), json!(format!("Imported into the new database {name}.")));
+    assert_eq!(ui.value("notice-action"), json!("Open"));
+    ui.click("notice-action");
+    ui.until("the new database open", |ui| ui.tag("tree-table-public.parts").is_some());
+    query_on(&mut ui, "select id, label from public.parts order by id");
+    assert_eq!(cells(&mut ui, 3, 2), [["1", "bolt"], ["2", "nut é"], ["3", "NULL"]], "the file's rows, there");
+}
+
+/// Unarmed, a file of rows only (no CREATE: as `pg_dump --data-only` writes) offered as a new
+/// database: the facts say `Data only.`, and IMPORT is refused in the engine's words, a sentence
+/// of its own, with no database made.
+#[test]
+#[ignore = "the engine runs this file (its facts say `dataOnly`) and fails on its COPY instead of refusing it as `rowsOnly`: asked of lane B"]
+fn a_file_of_rows_only_is_refused_as_a_new_database_in_its_words() {
+    let db = dbee_testkit::require_testdb!();
+    let name = dbee_testkit::unique("m4_win");
+    let _drop = dbee_testkit::DropAtEnd::new(pg14_server(db), [format!("DATABASE IF EXISTS \"{name}\" WITH (FORCE)")]);
+    let mut ui = on_orders(db);
+    let path = ui.home.home.join(format!("{name}.sql"));
+    std::fs::write(&path, format!("{PG_HEAD}COPY public.parts (id, label) FROM stdin;\n1\tbolt\n\\.\n{PG_END}")).unwrap();
+    import_file(&mut ui, &path);
+    let facts = ui.value("dialog-file-facts");
+    assert!(facts.as_str().is_some_and(|f| f.ends_with(" Data only.")), "{facts}");
+    ui.click("dialog-into-new");
+    ui.until("IMPORT on", |ui| enabled(ui, "dialog-ok"));
+    ui.click("dialog-ok");
+    let refused = |ui: &mut Ui| ui.tag("notice").is_some_and(|n| n["value"].as_str().is_some_and(|s| s.contains("rows only")));
+    ui.until("the refusal", refused);
+    assert_eq!(
+        ui.value("notice"),
+        json!(
+            "This file holds rows only: it makes no tables, so it loads only into a database that already has its tables. No database was left behind. Import it into the database that has these tables, or export the whole database with Export Database… to make a new one."
+        )
+    );
+    assert!(no_database(db, &name), "no database made");
+}
+
+/// Unarmed, SQLite: the seed exported by Export Database…, then imported by Import Database…
+/// into a new file; OPEN opens that file (`connection.openDatabase`), and it holds the seed's rows.
+#[test]
+fn a_sqlite_dump_imports_into_a_new_file_and_opens_it() {
+    let _db = dbee_testkit::require_testdb!();
+    let mut ui = Ui::fresh(egui::vec2(1400.0, 900.0));
+    let file = dbee_testkit::sqlite_seeded(&ui.home.home.join("files"));
+    ui.execute("connection.openFile", json!({ "path": file }));
+    ui.until("the workspace", |ui| ui.inspect()["screen"] == "workspace");
+    let sql = "select count(*), min(name), max(name), sum(id) from customers";
+    query_on(&mut ui, sql);
+    let seed = cells(&mut ui, 1, 4);
+    menu(&mut ui, "File", "database.export");
+    ui.until("the database export's dialog", |ui| ui.tag("dialog-file").is_some());
+    let dump = ui.home.home.join("seed.sql");
+    type_file(&mut ui, &dump);
+    ui.click("dialog-ok");
+    let exported = |ui: &mut Ui| ui.tag("notice").is_some_and(|n| n["value"].as_str().is_some_and(|s| s.starts_with("Exported")));
+    ui.until("the export's notice", exported);
+    import_file(&mut ui, &dump);
+    assert_eq!(ui.value("dialog-file-facts"), json!("Plain SQL for SQLite."));
+    ui.click("dialog-into-new");
+    ui.until("NEW FILE", |ui| ui.tag("dialog-target-file").is_some());
+    let target = ui.home.home.join("files").join("copy.sqlite");
+    ui.focus("dialog-target-file");
+    ui.ctrl("A");
+    ui.text(&target.display().to_string());
+    ui.frame();
+    ui.until("IMPORT on", |ui| enabled(ui, "dialog-ok"));
+    ui.click("dialog-ok");
+    let imported = |ui: &mut Ui| ui.tag("notice").is_some_and(|n| n["value"].as_str().is_some_and(|s| s.starts_with("Imported")));
+    ui.until("the import's notice", imported);
+    let said = ui.value("notice");
+    assert!(said.as_str().is_some_and(|s| s.contains("copy.sqlite")), "{said}");
+    assert_eq!(ui.value("notice-action"), json!("Open"), "OPEN opens the new file");
+    ui.click("notice-action");
+    // The query tab's text is lost by the open: the close's one question, answered.
+    ui.until("OPEN's question", |ui| ui.tag("dialog-ok").is_some());
+    let asked = ui.value("dialog-text");
+    assert!(asked.as_str().is_some_and(|t| t.contains("query tab")), "{asked}");
+    ui.click_when_on("dialog-ok");
+    ui.until("the new file open", |ui| ui.document()["connection"].to_string().contains("copy.sqlite"));
+    query_on(&mut ui, sql);
+    assert_eq!(cells(&mut ui, 1, 4), seed, "the new file holds the seed's rows");
 }

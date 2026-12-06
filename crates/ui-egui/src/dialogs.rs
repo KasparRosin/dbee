@@ -351,7 +351,8 @@ pub(crate) enum Dialog {
     /// covers exactly what it showed (the engine's `confirm`), the transfer `job` stopped first.
     /// `rest`: the `what`s it showed besides the transfer, which the close covers once the window
     /// has stopped the transfer itself (the transfer gone, `confirm` no longer matches).
-    CloseLoses { prompt: crate::close_prompt::Prompt, confirm: String, rest: Vec<String>, job: Option<JobId>, rerun: Rerun },
+    /// `held`: asked again in place, its answers take no input until then ([`CHANGED_HOLD`]).
+    CloseLoses { prompt: crate::close_prompt::Prompt, confirm: String, rest: Vec<String>, job: Option<JobId>, held: Option<Instant>, rerun: Rerun },
     /// Closing would drop a transaction: COMMIT, ROLLBACK or CANCEL.
     EndTransaction { ask: EndAsk, rerun: Rerun },
     /// Deleting a saved connection (and its secrets).
@@ -486,7 +487,7 @@ fn close_loses(
         asked.text = stops.said_after(asked.text);
     }
     let rest = losses.iter().map(|l| l.what()).filter(|w| *w != dbee_engine::cmd::connection::TRANSFER_RUNNING).map(str::to_owned).collect();
-    Dialog::CloseLoses { prompt: asked, confirm, rest, job, rerun: on_connection(rerun, connection) }
+    Dialog::CloseLoses { prompt: asked, confirm, rest, job, held: None, rerun: on_connection(rerun, connection) }
 }
 
 /// A close question follows its losses: when what the close would cost changes under it (the
@@ -512,8 +513,17 @@ fn follow_losses(app: &mut DbeeApp) {
     }
     let Some(Dialog::CloseLoses { rerun, .. }) = app.view.dialog.take() else { return };
     let message = if losses.is_empty() { NOTHING_LOST } else { "" };
-    app.view.dialog = Some(close_loses(app, (id, &losses), now, message, rerun));
+    let mut asked = close_loses(app, (id, &losses), now, message, rerun);
+    // A press meant for the question as it was must not answer the new one.
+    if let Dialog::CloseLoses { held, .. } = &mut asked {
+        *held = Instant::now().checked_add(CHANGED_HOLD);
+    }
+    app.view.dialog = Some(asked);
 }
+
+/// How long a close question asked again in place takes no answer: its buttons show off, so the
+/// change is seen, and a press or Enter already on its way meets nothing.
+pub(crate) const CHANGED_HOLD: Duration = Duration::from_millis(600);
 
 /// How long a close question goes without asking the engine for its losses when nothing ran.
 const LOSSES_CALM: Duration = Duration::from_millis(500);
@@ -1210,9 +1220,13 @@ fn draw(ctx: &egui::Context, dialog: &mut Dialog, tags: &mut Tags) -> Act {
             ctx.request_repaint_after(Duration::from_millis(100));
             Act::None
         }
-        Dialog::CloseLoses { prompt, confirm, rerun, .. } => {
+        Dialog::CloseLoses { prompt, confirm, held, rerun, .. } => {
             use crate::close_prompt::Answer;
             let commits = prompt.buttons.iter().any(|b| b.2 == Answer::Commit);
+            let wait = held.and_then(|until| until.checked_duration_since(Instant::now())).filter(|w| !w.is_zero());
+            if let Some(wait) = wait {
+                ctx.request_repaint_after(wait);
+            }
             let mut buttons: Vec<Button> = prompt
                 .buttons
                 .iter()
@@ -1432,6 +1446,7 @@ mod tests {
             confirm: confirm.to_owned(),
             rest: Vec::new(),
             job: None,
+            held: None,
             rerun: Rerun { command: connections::CLOSE, params: json!({ "connection": 1 }), origin: Origin::Menu },
         };
         for (button, end) in [("Commit", "commit"), ("Rollback", "rollback")] {
@@ -1448,6 +1463,44 @@ mod tests {
         h.get_by_label("Disconnect anyway").click();
         h.run();
         assert_eq!(h.state().done, [Done::CloseAnswered(json!({ "connection": 1, "confirm": "0d1e2f3a4b5c6d7e" }))]);
+    }
+
+    /// A close question asked again in place (a rollback that became a commit when its query
+    /// ended) takes no press and no Enter while it is held: its answers show off, CANCEL stays on.
+    /// Once the hold is over COMMIT answers it.
+    #[test]
+    fn a_close_question_asked_again_takes_no_answer_while_held() {
+        use crate::close_prompt::prompt;
+        use dbee_engine::cmd::connection::Loss;
+        let losses = [Loss::OpenTransaction { state: "open", about: "connection", name: "Shop".into(), running: None, why: String::new() }];
+        let held = Instant::now() + Duration::from_secs(60);
+        let dialog = Dialog::CloseLoses {
+            prompt: prompt(&losses, false).unwrap(),
+            confirm: "5c0e3d2a9b41f7e8".to_owned(),
+            rest: Vec::new(),
+            job: None,
+            held: Some(held),
+            rerun: Rerun { command: connections::CLOSE, params: json!({ "connection": 1 }), origin: Origin::Menu },
+        };
+        let mut h = open(Theme::Light, dialog);
+        h.run();
+        for id in ["dialog-ok", "dialog-rollback"] {
+            assert_eq!(entry(&h, id).and_then(|e| e.get("enabled").cloned()), Some(json!(false)), "{id} off while held");
+        }
+        assert!(entry(&h, "dialog-cancel").is_some_and(|e| e.get("enabled").is_none()), "CANCEL on");
+        h.get_by_label("Commit").click();
+        h.run();
+        h.key_press(Key::Enter);
+        h.run();
+        assert_eq!(h.state().done, [], "no answer while held");
+        if let Dialog::CloseLoses { held, .. } = &mut h.state_mut().dialog {
+            *held = Some(Instant::now());
+        }
+        h.run();
+        h.get_by_label("Commit").click();
+        h.run();
+        let want = json!({ "connection": 1, "confirm": "5c0e3d2a9b41f7e8", "end": "commit" });
+        assert_eq!(h.state().done, [Done::CloseAnswered(want)]);
     }
 
     /// What quitting stops: these queries running, and these tables' Applies.
