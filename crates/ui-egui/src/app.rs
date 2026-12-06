@@ -316,6 +316,11 @@ pub(crate) struct View {
     /// Export Database…'s form while the export it started runs: a `toolMissing` or
     /// `toolRefused` its job ends with reopens it ([`crate::dialogs::reopened`]).
     pub sent_database: Option<(JobId, Box<crate::database_dialogs::DatabaseForm>)>,
+    /// Commands run and jobs ended so far: what the window shows from the engine may have
+    /// changed since a count it saw.
+    pub ran: u64,
+    /// When the close question last asked the engine for its losses, and [`View::ran`] then.
+    pub losses_asked: Option<(u64, Instant)>,
 }
 
 impl View {
@@ -332,6 +337,8 @@ impl View {
             after_stop: None,
             tool_search_failed: None,
             sent_database: None,
+            ran: 0,
+            losses_asked: None,
             imports: std::collections::HashMap::new(),
             notices: VecDeque::new(),
             notices_dropped: 0,
@@ -737,6 +744,7 @@ impl DbeeApp {
 
     /// Runs command `id`: a UI-only command ([`crate::ui_commands`]) or the engine's.
     pub fn run(&mut self, id: &str, params: Json) -> Result<Outcome, EngineError> {
+        self.view.ran = self.view.ran.wrapping_add(1);
         match ui_commands::find(id) {
             Some(c) => ui_commands::run(self, c, params),
             None => self.session.execute(id, params),
@@ -1220,6 +1228,9 @@ impl DbeeApp {
         }
         // 1. Job results, and the pages whose opener ended in failure.
         let finished = self.session.pump();
+        if !finished.is_empty() {
+            self.view.ran = self.view.ran.wrapping_add(1);
+        }
         while let Ok((url, why, told)) = self.not_opened.1.try_recv() {
             // A frame that comes long after (the window was minimized) lets it go: the notice
             // would put the address over a clipboard that has moved on.

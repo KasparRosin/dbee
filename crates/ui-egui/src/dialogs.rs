@@ -492,9 +492,19 @@ fn close_loses(
 /// A close question follows its losses: when what the close would cost changes under it (the
 /// export it names ends, text is typed in a query tab), it is asked again in place, with the
 /// losses as they are now and their `confirm`, so the answer covers what the question shows.
+/// It asks the engine again only when a command ran or a job ended since it last asked, or
+/// [`LOSSES_CALM`] has gone by.
 fn follow_losses(app: &mut DbeeApp) {
-    let Some(Dialog::CloseLoses { confirm, rerun, .. }) = &app.view.dialog else { return };
+    let Some(Dialog::CloseLoses { confirm, rerun, .. }) = &app.view.dialog else {
+        app.view.losses_asked = None;
+        return;
+    };
     let Some(id) = closed_id(rerun) else { return };
+    let ran = app.view.ran;
+    if app.view.losses_asked.is_some_and(|(seen, at)| seen == ran && at.elapsed() < LOSSES_CALM) {
+        return;
+    }
+    app.view.losses_asked = Some((ran, Instant::now()));
     let losses = dbee_engine::cmd::connection::close_losses(&app.session, id);
     let now = dbee_engine::cmd::connection::losses_token(id, &losses);
     if now == *confirm {
@@ -504,6 +514,9 @@ fn follow_losses(app: &mut DbeeApp) {
     let message = if losses.is_empty() { NOTHING_LOST } else { "" };
     app.view.dialog = Some(close_loses(app, (id, &losses), now, message, rerun));
 }
+
+/// How long a close question goes without asking the engine for its losses when nothing ran.
+const LOSSES_CALM: Duration = Duration::from_millis(500);
 
 /// A close question whose losses have all gone meanwhile.
 const NOTHING_LOST: &str = "Nothing is lost now.";
