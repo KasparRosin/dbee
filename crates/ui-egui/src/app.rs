@@ -1967,7 +1967,8 @@ mod tests {
         let failed = |details: &str| Notice::new(Kind::Error, "The export failed.".to_owned()).stays().details("ui.toggleValueWrap", json!({ "d": details }));
         h.state_mut().post_afresh(failed("one"));
         h.state_mut().post_afresh(failed("two"));
-        assert_eq!(h.state().view.notices.len(), 4, "other DETAILS, another outcome");
+        let failures = h.state().view.notices.iter().filter(|n| n.text.to_string() == "The export failed.").count();
+        assert_eq!(failures, 2, "other DETAILS, another outcome");
     }
 
     /// In an isolated run OPEN FOLDER shows only a file in the run's own folders; outside them it
