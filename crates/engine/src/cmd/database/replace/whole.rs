@@ -527,24 +527,36 @@ pub(in crate::cmd::database) async fn outside_dependents(conn: &dyn Connection, 
     Ok(found)
 }
 
-/// The owners and grants of the database's objects that the file's objects replace, which a
+/// The owners and rights of the database's objects that the file's objects replace, which a
 /// replace does not set again (Keep owners is off): each object whose owner is not the importing
-/// account or that has grants beyond its owner's, at most REPLACES_LISTED; a routine is named
-/// with its argument types (`sc.f(integer)`).
+/// account, that has grants beyond its owner's (a grant on one of a table's columns among them,
+/// as `<role> <privilege> (<column>)`), or that lacks a right the server gives PUBLIC by default
+/// on a new object of its kind (EXECUTE on a routine, USAGE on a type), which the replace gives
+/// back; at most REPLACES_LISTED; a routine is named with its argument types (`sc.f(integer)`).
 pub(in crate::cmd::database) async fn lost(conn: &dyn Connection, made: &[Made]) -> Result<Vec<Lost>, Failed> {
     let Some(list) = values(made)? else { return Ok(Vec::new()) };
     let class = |name: &str| format!("'pg_catalog.{name}'::pg_catalog.regclass::pg_catalog.oid");
+    let role = "CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE a.grantee::pg_catalog.regrole::text END";
     let sql = format!(
         "WITH f(s, n, k) AS (VALUES {list}), o AS ({SAME_NAMED}), \
-         x AS (SELECT o.classid, o.objid, c.relowner AS owner, c.relacl AS acl FROM o JOIN pg_catalog.pg_class c ON o.classid = {pgclass} AND c.oid = o.objid \
-           UNION ALL SELECT o.classid, o.objid, p.proowner, p.proacl FROM o JOIN pg_catalog.pg_proc p ON o.classid = {pgproc} AND p.oid = o.objid \
-           UNION ALL SELECT o.classid, o.objid, t.typowner, t.typacl FROM o JOIN pg_catalog.pg_type t ON o.classid = {pgtype} AND t.oid = o.objid AND t.typrelid = 0) \
-         SELECT i.type, coalesce(i.schema || '.' || i.name, i.identity), x.owner::pg_catalog.regrole::text, \
-           coalesce((SELECT pg_catalog.string_agg(CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE a.grantee::pg_catalog.regrole::text END || ' ' || a.privilege_type, ', ' ORDER BY 1) \
-             FROM pg_catalog.aclexplode(x.acl) a WHERE a.grantee <> x.owner), '') \
-         FROM x, pg_catalog.pg_identify_object(x.classid, x.objid, 0) i \
-         WHERE i.schema IS NOT NULL AND (x.owner <> (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = current_user) \
-           OR EXISTS (SELECT 1 FROM pg_catalog.aclexplode(x.acl) a WHERE a.grantee <> x.owner)) \
+         x AS (SELECT o.classid, o.objid, c.relowner AS owner, c.relacl AS acl, NULL::\"char\" AS dk FROM o JOIN pg_catalog.pg_class c ON o.classid = {pgclass} AND c.oid = o.objid \
+           UNION ALL SELECT o.classid, o.objid, p.proowner, p.proacl, 'f' FROM o JOIN pg_catalog.pg_proc p ON o.classid = {pgproc} AND p.oid = o.objid \
+           UNION ALL SELECT o.classid, o.objid, t.typowner, t.typacl, 'T' FROM o JOIN pg_catalog.pg_type t ON o.classid = {pgtype} AND t.oid = o.objid AND t.typrelid = 0), \
+         y AS (SELECT x.classid, x.objid, x.owner, \
+           x.owner <> (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = current_user) AS other, \
+           coalesce((SELECT pg_catalog.string_agg(g, ', ' ORDER BY g) FROM ( \
+               SELECT {role} || ' ' || a.privilege_type AS g FROM pg_catalog.aclexplode(x.acl) a WHERE a.grantee <> x.owner \
+               UNION ALL SELECT {role} || ' ' || a.privilege_type || ' (' || t.attname::text || ')' \
+                 FROM pg_catalog.pg_attribute t, pg_catalog.aclexplode(t.attacl) a \
+                 WHERE x.classid = {pgclass} AND t.attrelid = x.objid AND t.attnum > 0 AND NOT t.attisdropped AND a.grantee <> x.owner) q), '') AS grants, \
+           coalesce((SELECT pg_catalog.string_agg('PUBLIC ' || d.privilege_type, ', ' ORDER BY d.privilege_type) \
+             FROM pg_catalog.aclexplode(pg_catalog.acldefault(x.dk, x.owner)) d \
+             WHERE x.dk IS NOT NULL AND x.acl IS NOT NULL AND d.grantee = 0 \
+               AND NOT EXISTS (SELECT 1 FROM pg_catalog.aclexplode(x.acl) a WHERE a.grantee = 0 AND a.privilege_type = d.privilege_type)), '') AS back \
+           FROM x) \
+         SELECT i.type, coalesce(i.schema || '.' || i.name, i.identity), y.owner::pg_catalog.regrole::text, y.grants, y.back, y.other::text \
+         FROM y, pg_catalog.pg_identify_object(y.classid, y.objid, 0) i \
+         WHERE i.schema IS NOT NULL AND (y.other OR y.grants <> '' OR y.back <> '') \
          ORDER BY 2, 1 LIMIT {REPLACES_LISTED}",
         pgclass = class("pg_class"),
         pgproc = class("pg_proc"),
@@ -555,10 +567,31 @@ pub(in crate::cmd::database) async fn lost(conn: &dyn Connection, made: &[Made])
         .into_iter()
         .filter_map(|row| {
             let mut c = row.into_iter();
-            let (kind, object, owner, grants) = (c.next()?, c.next()?, c.next()?, c.next()?);
-            Some(Lost { kind, object, owner, grants: grants.split(", ").filter(|g| !g.is_empty()).map(str::to_owned).collect() })
+            let (kind, object, owner, grants, back, other) = (c.next()?, c.next()?, c.next()?, c.next()?, c.next()?, c.next()?);
+            let list = |v: &str| v.split(", ").filter(|g| !g.is_empty()).map(str::to_owned).collect::<Vec<_>>();
+            let (grants, gives_back) = (list(&grants), list(&back));
+            let message = lost_words(&kind, &object, &owner, other == "true", &grants, &gives_back);
+            Some(Lost { kind, object, owner, grants, gives_back, message })
         })
         .collect())
+}
+
+/// What a replace does to `object`'s owner and rights, in words.
+fn lost_words(kind: &str, object: &str, owner: &str, other_owner: bool, grants: &[String], gives_back: &[String]) -> String {
+    let mut said = Vec::new();
+    if other_owner {
+        said.push(format!("it is made again owned by the importing account, not {owner}"));
+    }
+    if !grants.is_empty() {
+        said.push(format!("its grants ({}) are not made again", grants.join(", ")));
+    }
+    if !gives_back.is_empty() {
+        said.push(format!(
+            "the replace gives {} back: that right was revoked, and the {kind} is made again with the server's default rights",
+            gives_back.join(", ")
+        ));
+    }
+    format!("The replace makes {object} again: {}.", said.join("; "))
 }
 
 /// `(kind, schema, name, depends on)` rows as the objects a refusal names.

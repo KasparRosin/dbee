@@ -517,8 +517,10 @@ pub struct Replaces {
     pub token: String,
 }
 
-/// An object a whole replace makes again without its owner or grants.
+/// An object a whole replace makes again without its owner or grants, or with a right the
+/// server gives by default that it had revoked.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Lost {
     /// The server's word for its kind (`table`, `function`, …).
     pub kind: String,
@@ -526,8 +528,15 @@ pub struct Lost {
     pub object: String,
     /// Its owner now.
     pub owner: String,
-    /// Its grants beyond its owner's, each `<role> <privilege>` (`PUBLIC SELECT`).
+    /// Its grants beyond its owner's, each `<role> <privilege>` (`PUBLIC SELECT`); a grant on one
+    /// of a table's columns as `<role> <privilege> (<column>)`.
     pub grants: Vec<String>,
+    /// The rights the server gives PUBLIC on a new object of its kind (EXECUTE on a routine,
+    /// USAGE on a type) that were revoked from it: the replace gives them back, each
+    /// `PUBLIC <privilege>`.
+    pub gives_back: Vec<String>,
+    /// What the replace does to its owner and rights, in words.
+    pub message: String,
 }
 
 /// A trigger, rule or policy and the table it is on (`schema.name`).

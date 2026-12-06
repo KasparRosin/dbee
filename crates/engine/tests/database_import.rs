@@ -3068,3 +3068,37 @@ fn a_partitioned_table_with_a_key_replaces_from_a_real_clean_dump() {
         }
     }
 }
+
+/// `inspectFile` names a right a whole replace gives back: a function whose EXECUTE was revoked
+/// from PUBLIC is made again with the server's default rights, so PUBLIC may execute it again
+/// after the replace (`givesBack`, and its words say so); and a grant on a column, which the
+/// replace loses with its table. After the replace PUBLIC can indeed execute the function.
+#[test]
+fn inspect_names_a_right_the_replace_gives_back_and_a_column_grant() {
+    require_testdb!();
+    for server in [pg14(), pgnew()] {
+        // The role is dropped after the database that holds its grants.
+        let role = dbee_testkit::unique("m4_col");
+        let _role = DropAtEnd::new(server, [format!("ROLE IF EXISTS \"{role}\"")]);
+        dbee_testkit::psql(server, &format!("CREATE ROLE \"{role}\"")).unwrap();
+        let (mut s, src, _gone) = source_database(server, &WHOLE_SETUP.map(String::from));
+        let path = file(&s, &format!("widened-{}.sql", server.name));
+        pg_dump_sc(server, &src, &path, &["--clean"]);
+        psql_on(server, &src, "REVOKE EXECUTE ON FUNCTION sc.f(int) FROM PUBLIC");
+        psql_on(server, &src, &format!("GRANT SELECT (name) ON sc.p TO \"{role}\""));
+        let said = s.run_blocking("database.inspectFile", json!({ "path": path }), T).unwrap();
+        let lost = said["replaces"]["lost"].as_array().cloned().unwrap_or_else(|| panic!("no lost: {said}"));
+        let find = |object: &str| lost.iter().find(|l| l["object"] == json!(object)).cloned().unwrap_or_else(|| panic!("{object} not in {said}"));
+        let f = find("sc.f(integer)");
+        assert_eq!(f["givesBack"], json!(["PUBLIC EXECUTE"]), "{said}");
+        let words = f["message"].as_str().unwrap_or_default();
+        assert!(words.contains("PUBLIC") && words.contains("EXECUTE") && words.contains("back"), "{said}");
+        assert_eq!(find("sc.p")["grants"], json!([format!("{role} SELECT (name)")]), "{said}");
+        assert_eq!(find("sc.p")["givesBack"], json!([]), "{said}");
+        let public_may = "SELECT has_function_privilege('public', 'sc.f(int)', 'EXECUTE')::text";
+        assert_eq!(psql_on(server, &src, public_may), "false", "{}", server.name);
+        s.run_blocking("database.import", json!({ "path": path, "into": "replace", "confirmed": said["replaces"]["token"] }), T)
+            .unwrap_or_else(|e| panic!("{}: {e} [{}] {}", server.name, e.code(), e.data()));
+        assert_eq!(psql_on(server, &src, public_may), "true", "{}: the replace gives PUBLIC the right back, as said", server.name);
+    }
+}

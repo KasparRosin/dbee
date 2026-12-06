@@ -803,7 +803,24 @@ fn fake_replaces(case: &str, data_only: bool, params: &Json) -> Replaces {
         existed: Some(objects.iter().filter(|o| !o.ends_with("invoices")).cloned().collect()),
         objects: Some(objects),
         refused: Some(refused),
-        lost: Some(vec![Lost { kind: "table".into(), object: public("orders"), owner: "app_owner".into(), grants: vec!["reporting SELECT".into()] }]),
+        lost: Some(vec![
+            Lost {
+                kind: "table".into(),
+                object: public("orders"),
+                owner: "app_owner".into(),
+                grants: vec!["reporting SELECT".into(), "reporting UPDATE (status)".into()],
+                gives_back: Vec::new(),
+                message: "The replace makes public.orders again: it is made again owned by the importing account, not app_owner; its grants (reporting SELECT, reporting UPDATE (status)) are not made again.".into(),
+            },
+            Lost {
+                kind: "function".into(),
+                object: format!("{}(integer)", public("order_total")),
+                owner: "app_owner".into(),
+                grants: Vec::new(),
+                gives_back: vec!["PUBLIC EXECUTE".into()],
+                message: "The replace makes public.order_total(integer) again: it is made again owned by the importing account, not app_owner; the replace gives PUBLIC EXECUTE back: that right was revoked, and the function is made again with the server's default rights.".into(),
+            },
+        ]),
         picked,
         token,
         ..Replaces::default()
