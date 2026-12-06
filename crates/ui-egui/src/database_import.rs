@@ -462,8 +462,14 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut ImportForm, pickers: &mut pic
     let says = tool_says(&tool, "pg_restore", &form.server).refused_pick(form.tool_pick.refused.as_deref());
     let mut asked = form.tool_pick.picked(pickers).map_or(Act::None, |path| Act::SetTool(Some(path)));
     let (mut choose, mut choose_target, mut entered) = (false, false, false);
-    let text =
-        Words::from("Into ").name(form.connection_name.as_str()).plain(" · ").name(form.database.as_str()).plain(format!(", {}.", form.server));
+    // What the file goes into: a new database (or file) on the connection, or the database
+    // REPLACE replaces.
+    let end = if form.server.is_empty() { ".".to_owned() } else { format!(", {}.", form.server) };
+    let text = match form.into {
+        Some("new") if form.sqlite() => Words::from("Into a new file").plain(end),
+        Some("new") => Words::from("Into a new database on ").name(form.connection_name.as_str()).plain(end),
+        _ => Words::from("Into ").name(form.database.as_str()).plain(" on ").name(form.connection_name.as_str()).plain(end),
+    };
     let replace = form.into == Some("replace");
     let id = egui::Id::new("dbee-dialog").with("importDatabase");
     let t = theme::tokens(ctx);
@@ -535,6 +541,8 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut ImportForm, pickers: &mut pic
             let r = r.clone().hint(hover);
             tags.tag(tag, &r);
         }
+        // NEW DATABASE just chosen: NAME comes into view, also in a short window.
+        let to_name = into != form.into;
         form.into = into;
         match form.into {
             Some("new") if form.sqlite() => {
@@ -559,6 +567,9 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut ImportForm, pickers: &mut pic
                 }
                 entered |= field.input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 tags.tag_value("dialog-name", &field.input, form.name.as_str());
+                if to_name {
+                    field.input.scroll_to_me(None);
+                }
             }
             Some(_) => {
                 ui.add_space(DIALOG_BODY_GAP);

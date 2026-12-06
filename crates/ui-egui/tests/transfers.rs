@@ -1869,6 +1869,27 @@ fn a_missing_restore_tool_comes_first_in_the_small_window() {
     assert!(!enabled(&mut ui, "dialog-ok"));
 }
 
+/// Import Database's text line follows INTO: a new database on the connection, or the database
+/// REPLACE goes into; at 640 × 420 NEW DATABASE brings NAME into view above the buttons.
+#[test]
+fn the_import_dialogs_text_follows_into_and_name_is_in_view() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = Ui::connected_in(db, egui::vec2(640.0, 420.0));
+    ui.execute("test.fakeTransfer", json!({}));
+    import_dialog(&mut ui, "shop.dump");
+    ui.click("dialog-into-new");
+    ui.frame();
+    ui.frame();
+    let text = ui.value("dialog-text");
+    assert!(text.as_str().is_some_and(|t| t.starts_with("Into a new database on pg14, ")), "{text}");
+    let (name, ok) = (ui.drawn("dialog-name"), ui.drawn("dialog-ok"));
+    assert!(name.height() >= 27.0 && name.bottom() <= ok.top() - 20.0, "NAME whole, above the buttons' gap: {name:?}, {ok:?}");
+    ui.click("dialog-into-replace");
+    ui.frame();
+    let text = ui.value("dialog-text");
+    assert!(text.as_str().is_some_and(|t| t.starts_with("Into dbee on pg14, ")), "{text}");
+}
+
 /// `ui.inspect` names the widget that has the keyboard (`focused: true`), so a client can follow
 /// the Tab order.
 #[test]
