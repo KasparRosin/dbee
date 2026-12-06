@@ -19,12 +19,21 @@
 //! the objects made again belong to the importing account. Before the first DROP the transaction
 //! locks the tables and views the file replaces, saying what it waits for, and, with
 //! `confirmed`, compares what `inspectFile` showed.
+//!
+//! An archive is written as SQL by `pg_restore --clean --if-exists -f -`, twice: the first output
+//! (`--schema-only`) is read for the objects the archive makes, before anything changes; the second
+//! runs inside the transaction, held to those objects, so that anything it names beyond them is
+//! refused before it runs. A `pg_restore` that fails, is killed or is cancelled during either run leaves the database
+//! as it was: what the second wrote is rolled back.
 
 use dbee_driver::transfer::Progress;
 use dbee_driver::{ApplyGate, Connection, Purpose};
 use dbee_dump::exec::{self, Exec, ReplaceFilter};
 use dbee_dump::inspect::{Inspected, Kind};
-use dbee_dump::plan::{WHOLE_OBJECTS_MAX, whole_objects};
+use dbee_dump::plan::{WHOLE_OBJECTS_MAX, WholeFile, whole_objects, whole_objects_in};
+use dbee_dump::pick::Picked;
+use dbee_dump::secrets::RunDir;
+use dbee_dump::tools::Found;
 use dbee_sql::dumpfilter::postgres::Made;
 use dbee_sql::dumpfilter::postgres::Target as PgTarget;
 use dbee_sql::dumpfilter::trailer::Maker;
@@ -32,27 +41,60 @@ use serde_json::json;
 
 use super::{Replace, column, lit, refused, rows};
 use crate::Json;
-use crate::cmd::database::import::exec_failed;
+use crate::cmd::database::import::{self, exec_failed, restore_failed, restore_start};
 use crate::cmd::database::inspect::read_failed;
 use crate::cmd::database::{Dependent, Lost, MadeBy, REPLACES_LISTED};
 use crate::jobs::Stop;
 use crate::transfers::side::SideConnect;
 use crate::transfers::{Failed, cancelled, db_failed};
 
+/// What `pg_restore` is asked for an archive replacing the open database: drops before the
+/// objects it makes, each `IF EXISTS`.
+pub(in crate::cmd::database) const RESTORE_CLEAN: [&str; 2] = ["--clean", "--if-exists"];
+
+/// [`RESTORE_CLEAN`] without the rows, for reading what an archive makes: everything it makes is
+/// made before its rows (its data only fills, sets and refreshes what it made), so the rows need
+/// not be read for it.
+pub(in crate::cmd::database) const RESTORE_MADE: [&str; 3] = ["--clean", "--if-exists", "--schema-only"];
+
+/// Where a whole replace's SQL comes from.
+enum Source {
+    /// The file itself, complete by its maker's trailer.
+    File(Maker),
+    /// `pg_restore`'s output for the archive, of the tables picked when some are.
+    Archive(RunDir, Found, Option<Picked>),
+}
+
 /// Replaces the open database's objects with those of the whole dump `facts` describes.
 pub(super) async fn run(plan: &Replace, facts: &Inspected, side: SideConnect, stop: &Stop, progress: &Progress) -> Result<Json, Failed> {
-    let maker = whole_maker(facts)?;
     if plan.schema.is_some() {
         return Err(
             crate::cmd::bad("`schema` names where a file of rows goes; a whole dump replaces the objects it makes in their own schemas").into()
         );
     }
-    let (path, compressed) = (plan.path.clone(), facts.compressed);
-    let read = match tokio::task::spawn_blocking(move || whole_objects(&path, compressed)).await {
-        Ok(r) => r,
-        Err(e) => Err(e.to_string()),
+    let source = match facts.kind {
+        Kind::PgArchive => {
+            let picked = match &plan.tables {
+                Some(tables) => Some(import::pick(&plan.path, facts.kind, tables).await?),
+                None => None,
+            };
+            let r = plan.restore.as_ref().ok_or_else(|| crate::cmd::bad("no open connection to search pg_restore for"))?;
+            let (run, found) = import::restore_tool(r, facts, stop).await?;
+            Source::Archive(run, found, picked)
+        }
+        _ => Source::File(whole_maker(facts)?),
     };
-    let file = read.map_err(|os| read_failed(plan.path.clone(), os))?;
+    let file = match &source {
+        Source::File(_) => {
+            let (path, compressed) = (plan.path.clone(), facts.compressed);
+            let read = match tokio::task::spawn_blocking(move || whole_objects(&path, compressed)).await {
+                Ok(r) => r,
+                Err(e) => Err(e.to_string()),
+            };
+            read.map_err(|os| read_failed(plan.path.clone(), os))?
+        }
+        Source::Archive(run, found, picked) => archive_objects(plan, run, found, picked.as_ref(), stop).await?,
+    };
     if !file.has_drops {
         let why =
             "This file drops nothing before it makes its objects (it was made without --clean), so dbee does not replace from it yet".to_owned();
@@ -66,7 +108,11 @@ pub(super) async fn run(plan: &Replace, facts: &Inspected, side: SideConnect, st
     if stop.is_set() {
         return Err(cancelled().into());
     }
-    let existed = match locked(conn.as_ref(), plan, &file.made, facts.compressed, stop, progress).await {
+    let picked = match &source {
+        Source::Archive(_, _, picked) => picked.as_ref(),
+        Source::File(_) => None,
+    };
+    let existed = match locked(conn.as_ref(), plan, &file, picked, stop, progress).await {
         Ok(existed) => existed,
         Err(e) => {
             conn.close().await;
@@ -78,12 +124,34 @@ pub(super) async fn run(plan: &Replace, facts: &Inspected, side: SideConnect, st
     let target = PgTarget { keep_owners: false, file_has_drops: true, schemas: &schemas, settings: Some(&settings), rows: None };
     let mut filter = ReplaceFilter { target, made: &file.made };
     let gate = ApplyGate::default();
+    let (maker, restoring) = match &source {
+        Source::File(maker) => (*maker, None),
+        Source::Archive(run, found, picked) => match restore_start(run, found, &plan.path, &RESTORE_CLEAN, picked.as_ref()) {
+            Ok(r) => (Maker::PgDump, Some(r)),
+            Err(e) => {
+                conn.close().await;
+                return Err(e.into());
+            }
+        },
+    };
     let x = Exec { conn: conn.as_ref(), file: &plan.path, maker, filter: &mut filter, progress, gate: &gate };
-    let mut running = std::pin::pin!(exec::run_begun(x, &[], &[]));
+    let (piped, tool) = match restoring {
+        Some(r) => (Some(r.out), Some((r.canceller, r.ended, r.shown))),
+        None => (None, None),
+    };
+    let mut running = std::pin::pin!(async move {
+        match piped {
+            Some(out) => exec::run_piped_begun(x, Box::new(out)).await,
+            None => exec::run_begun(x, &[], &[]).await,
+        }
+    });
     let ran = tokio::select! {
         biased;
         ran = &mut running => ran,
         () = stop.stopped() => {
+            if let Some((c, _, _)) = &tool {
+                c.cancel();
+            }
             if gate.cancel() && conn.canceller().cancel().await.is_err() {
                 log::info!("a cancel request was not delivered");
             }
@@ -96,8 +164,16 @@ pub(super) async fn run(plan: &Replace, facts: &Inspected, side: SideConnect, st
             // The executor's ROLLBACK may not have reached the server: ending the session rolls
             // back whatever it left open before the failure is reported.
             conn.close().await;
+            if let Some((c, _, _)) = &tool {
+                c.cancel();
+            }
+            // A cancel kills the tool, which then ends its output early or fails: that is the
+            // cancel, not the tool failing.
             if stop.is_set() {
                 return Err(cancelled().into());
+            }
+            if let Some(failed) = tool.as_ref().and_then(|(_, ended, shown)| restore_failed(ended, shown)) {
+                return Err(failed);
             }
             let made_by = facts.tool.as_ref().map(|(tool, version)| MadeBy { tool: tool.clone(), version: version.clone() }).unwrap_or_default();
             return Err(exec_failed(e, &plan.path, made_by).into());
@@ -105,6 +181,17 @@ pub(super) async fn run(plan: &Replace, facts: &Inspected, side: SideConnect, st
     };
     conn.close().await;
     let shown = |o: &(String, String)| format!("{}.{}", o.0, o.1);
+    let (tool, picked) = match &source {
+        Source::Archive(_, f, picked) => (
+            json!(crate::cmd::database::ToolChosen {
+                tool: "pg_restore".into(),
+                path: f.path_of("pg_restore").display().to_string(),
+                ..crate::cmd::database::tools::chosen_of(f)
+            }),
+            picked.as_ref().map_or(Json::Null, import::picked_json),
+        ),
+        Source::File(_) => (Json::Null, Json::Null),
+    };
     Ok(json!({
         "into": "replace",
         "database": Json::Null,
@@ -112,26 +199,53 @@ pub(super) async fn run(plan: &Replace, facts: &Inspected, side: SideConnect, st
         "statements": done.statements,
         "rows": done.rows,
         "warnings": [],
-        "tool": Json::Null,
+        "tool": tool,
         "replaced": {
             "objects": file.objects.iter().map(shown).collect::<Vec<_>>(),
             "existed": existed,
+            "picked": picked,
         },
     }))
 }
 
+/// The objects the archive at `plan.path` makes, from a first run of `pg_restore` whose output is
+/// only read: `toolFailed` when the tool fails or is killed, `cancelled` (the tool stopped) on a
+/// cancel.
+async fn archive_objects(plan: &Replace, run: &RunDir, found: &Found, picked: Option<&Picked>, stop: &Stop) -> Result<WholeFile, Failed> {
+    let r = restore_start(run, found, &plan.path, &RESTORE_MADE, picked)?;
+    let (out, canceller, ended, shown) = (r.out, r.canceller, r.ended, r.shown);
+    let mut reading = tokio::task::spawn_blocking(move || whole_objects_in(out));
+    let read = tokio::select! {
+        read = &mut reading => read,
+        () = stop.stopped() => {
+            canceller.cancel();
+            let _ = reading.await;
+            return Err(cancelled().into());
+        }
+    };
+    if let Some(failed) = restore_failed(&ended, &shown) {
+        return Err(failed);
+    }
+    let read = match read {
+        Ok(r) => r,
+        Err(e) => Err(e.to_string()),
+    };
+    read.map_err(|os| read_failed(plan.path.clone(), os))
+}
+
 /// Opens the replace's transaction on `conn` and locks, `ACCESS EXCLUSIVE`, the tables and views
 /// of the database that the file's objects replace, before its first DROP; then checks again what
-/// would refuse the replace, and compares what the user confirmed. The objects of `made` that
-/// the database has.
+/// would refuse the replace, and compares what the user confirmed (`picked`: the tables picked
+/// from an archive, which the confirmation names). The objects of `file` that the database has.
 async fn locked(
     conn: &dyn Connection,
     plan: &Replace,
-    made: &[Made],
-    compressed: bool,
+    file: &WholeFile,
+    picked: Option<&Picked>,
     stop: &Stop,
     progress: &Progress,
 ) -> Result<Vec<String>, Failed> {
+    let made = &file.made;
     super::hold::begin(conn).await?;
     let mut steps = Vec::new();
     for r in relations_of(conn, made).await? {
@@ -140,7 +254,7 @@ async fn locked(
     super::hold::take(conn, &steps, stop, progress).await?;
     no_outside_dependents(conn, made).await?;
     if let Some(token) = &plan.confirmed {
-        let now = crate::cmd::database::inspect::whole_replaces(conn, &plan.path, compressed).await;
+        let now = crate::cmd::database::inspect::whole_replaces_of(conn, file).await.map(|r| crate::cmd::database::inspect::with_picked(r, picked));
         super::hold::confirm(token, now)?;
     }
     existing(conn, made).await
@@ -160,12 +274,6 @@ async fn relations_of(conn: &dyn Connection, made: &[Made]) -> Result<Vec<super:
 
 /// The trailer a whole PostgreSQL dump must end with, or why it cannot replace the database.
 fn whole_maker(facts: &Inspected) -> Result<Maker, Failed> {
-    if facts.kind == Kind::PgArchive {
-        return Err(crate::cmd::bad(
-            "an archive does not yet replace the open database: import it into a new database, or replace from a plain file made with --clean",
-        )
-        .into());
-    }
     if facts.kind != Kind::PgSql {
         return Err(crate::cmd::bad("only a PostgreSQL dump or a file of rows replaces into an open PostgreSQL database").into());
     }

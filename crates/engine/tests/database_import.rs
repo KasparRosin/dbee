@@ -2461,8 +2461,7 @@ fn the_newest_archive_replaces_a_database_on_14() {
     for sql in WHOLE_CHANGES {
         psql_on(old, &src, sql);
     }
-    s.run_blocking("database.import", json!({ "path": path, "into": "replace" }), T)
-        .unwrap_or_else(|e| panic!("{e} [{}] {}", e.code(), e.data()));
+    s.run_blocking("database.import", json!({ "path": path, "into": "replace" }), T).unwrap_or_else(|e| panic!("{e} [{}] {}", e.code(), e.data()));
     assert_eq!(whole_of(old, &src), dumped);
 }
 
@@ -2534,18 +2533,12 @@ fn stub_session(server: &'static Server, db: &str, tools: PathBuf, home: &dbee_t
 /// run's number in `$n`; `first.sql` beside it is what the real `pg_restore --clean --if-exists`
 /// of the server's major writes for `archive`.
 fn counting_restore(server: &Server, archive: &Path, script: &str) -> PathBuf {
-    let counted = format!(
-        "d=\"$(dirname \"$0\")\"\nn=$(cat \"$d/count\" 2>/dev/null || echo 0)\nn=$((n+1))\necho $n > \"$d/count\"\n{script}"
-    );
+    let counted = format!("d=\"$(dirname \"$0\")\"\nn=$(cat \"$d/count\" 2>/dev/null || echo 0)\nn=$((n+1))\necho $n > \"$d/count\"\n{script}");
     let tools = stub_set(&counted, 0o755);
     let set = found_major(&search(&ToolEnv::of_this_machine(Vec::new(), Vec::new()), ToolFamily::Postgres), ToolFamily::Postgres, server.major())
         .unwrap_or_else(|| panic!("no pg_restore {} on this machine", server.major()));
-    let out = Command::new(set.path_of("pg_restore"))
-        .args(["--clean", "--if-exists", "-f"])
-        .arg(tools.join("first.sql"))
-        .arg(archive)
-        .output()
-        .unwrap();
+    let out =
+        Command::new(set.path_of("pg_restore")).args(["--clean", "--if-exists", "-f"]).arg(tools.join("first.sql")).arg(archive).output().unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     tools
 }
@@ -2753,5 +2746,137 @@ fn unparsable_toc_refuses_picking() {
         let e = import_err(&mut s, json!({ "path": path, "into": "new", "name": name, "tables": tables }));
         assert_eq!((e.code(), e.data()["why"]["code"].as_str()), (code, why), "{}: {e} {}", path.display(), e.data());
         assert_eq!(ours(server), Vec::<String>::new(), "{}", path.display());
+    }
+}
+
+/// Tables picked from dbee's own archive replace those tables in the open database, and only
+/// them: `inspectFile` with the same `tables` names the tables restored (`picked`), lists in
+/// `objects` what they bring and nothing else of the archive, and refuses nothing; the import
+/// confirmed with its token leaves the database equal to its exported state for those tables
+/// and as it was for the rest. A table picked that another table's foreign key references,
+/// without that table, is refused naming that table, with the database as it was.
+#[test]
+fn picked_tables_replace_only_themselves_in_the_open_database() {
+    require_testdb!();
+    for server in [pg14(), pgnew()] {
+        let (mut s, src, _gone) = source_database(server, &pick_source());
+        let archive = file(&s, &format!("pick-replace-{}.dump", server.name));
+        export(&mut s, &archive, json!({ "format": "archive" }));
+        let kept = "UPDATE sc.other SET x = 8";
+        for sql in ["UPDATE sc.p SET name = 'changed'", "ALTER TABLE sc.p ADD COLUMN extra int", "DROP INDEX sc.p_name", "DELETE FROM sc.c", "DELETE FROM sc.pt", kept] {
+            psql_on(server, &src, sql);
+        }
+        // sc.p alone: sc.c's key references it.
+        let before = whole_of(server, &src);
+        let p_alone = json!([{ "schema": "sc", "table": "p" }]);
+        let said = s.run_blocking("database.inspectFile", json!({ "path": archive, "tables": p_alone }), T).unwrap();
+        let named_c = |objects: &Json| objects.as_array().is_some_and(|o| o.iter().any(|x| x["schema"] == "sc" && x["name"] == "c"));
+        assert!(named_c(&said["replaces"]["refused"]), "{}: {said}", server.name);
+        let e = import_err(&mut s, json!({ "path": archive, "into": "replace", "tables": p_alone }));
+        assert_eq!(e.code(), "replaceRefused", "{}: {e} {}", server.name, e.data());
+        assert!(named_c(&e.data()["objects"]), "{}", e.data());
+        assert_eq!(whole_of(server, &src), before, "{}", server.name);
+
+        let picked = json!([{ "schema": "sc", "table": "p" }, { "schema": "sc", "table": "c" }, { "schema": "sc", "table": "pt" }]);
+        let said = s.run_blocking("database.inspectFile", json!({ "path": archive, "tables": picked }), T).unwrap();
+        let r = &said["replaces"];
+        let names: Vec<&str> = r["picked"].as_array().unwrap_or_else(|| panic!("no picked: {said}")).iter().map(|t| t["table"].as_str().unwrap()).collect();
+        for t in ["p", "c", "pt", "pt1", "pt1a", "pt2"] {
+            assert!(names.contains(&t), "{}: {t} in {said}", server.name);
+        }
+        let objects = r["objects"].as_array().unwrap();
+        for name in ["sc.p", "sc.c", "sc.p_id_seq", "sc.p_name", "sc.pt1a"] {
+            assert!(objects.contains(&json!(name)), "{}: {name} in {said}", server.name);
+        }
+        assert!(!objects.contains(&json!("sc.other")), "{}: {said}", server.name);
+        assert_eq!(r["refused"], json!([]), "{said}");
+        let token = r["token"].as_str().unwrap().to_owned();
+        let done = s
+            .run_blocking("database.import", json!({ "path": archive, "into": "replace", "tables": picked, "confirmed": token }), T)
+            .unwrap_or_else(|e| panic!("{}: {e} [{}] {}", server.name, e.code(), e.data()));
+        assert_eq!(done["replaced"]["picked"].as_array().map(Vec::len), Some(6), "{done}");
+        let mut expected = pick_source();
+        expected.push(kept.to_owned());
+        let (_e, expect, _gone2) = source_database(server, &expected);
+        assert_eq!(whole_of(server, &src), whole_of(server, &expect), "{}", server.name);
+    }
+}
+
+/// A refused replace says what to do in words of their own, not the refusal's again, and names a
+/// foreign key with its schema and table: a file of rows filling a table that another table's
+/// key references; a whole dump without DROPs.
+#[test]
+fn a_refused_replace_says_what_to_do_and_names_the_key_with_its_schema() {
+    require_testdb!();
+    let server = pg14();
+    let setup = ["CREATE SCHEMA sc", "CREATE TABLE sc.p (id int PRIMARY KEY)", "CREATE SCHEMA other", "CREATE TABLE other.child (id int REFERENCES sc.p (id))"];
+    let (mut s, src, _gone) = source_database(server, &setup.map(String::from));
+    let path = file(&s, "refs.sql");
+    std::fs::write(&path, "-- dbee rows export (PostgreSQL)\nINSERT INTO \"p\" (\"id\") VALUES (1);\n-- dbee rows export complete\n").unwrap();
+    let e = import_err(&mut s, json!({ "path": path, "into": "replace", "schema": "sc" }));
+    let what = e.data()["whatToDo"].clone();
+    assert_eq!((e.code(), &what["code"]), ("replaceRefused", &json!("fillReferencingTables")), "{e} {}", e.data());
+    assert!(e.to_string().contains("other.child.child_id_fkey"), "{e}");
+    assert!(what["message"].as_str().unwrap().starts_with("Export the referencing tables"), "{what}");
+    let plain = file(&s, "plain.sql");
+    pg_dump_args(server, &src, &plain, &["--schema=sc"]);
+    let e = import_err(&mut s, json!({ "path": plain, "into": "replace" }));
+    let what = e.data()["whatToDo"].clone();
+    assert_eq!(what["code"], "useCleanFile", "{e} {}", e.data());
+    assert!(what["message"].as_str().unwrap().contains("archive"), "{what}");
+    assert!(!e.to_string().starts_with(what["message"].as_str().unwrap()), "{e}");
+}
+
+/// A new database that a failed import could not drop afterwards is named in the answer:
+/// `leftDatabase` in its data and a sentence in its message. The session dbee would drop it from
+/// is ended by the server while `pg_restore` still writes; then `pg_restore` fails.
+#[test]
+fn a_new_database_a_failed_import_could_not_drop_is_named() {
+    require_testdb!();
+    let server = pg14();
+    let (_s0, src, _gone) = source_database(server, &["CREATE TABLE t (a int)".to_owned()]);
+    let home = dbee_testkit::temp_home(None, None);
+    let archive = home.home.join("left.dump");
+    pg_dump_args(server, &src, &archive, &["-Fc"]);
+    let script = format!(
+        "d=\"$(dirname \"$0\")\"\ncat <<'DUMP'\n{PG_HEAD}CREATE TABLE public.made (a int);\nDUMP\ni=0\nwhile [ ! -e \"$d/go\" ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i+1)); done\necho 'pg_restore: error: bad block' >&2\nexit 1\n"
+    );
+    let tools = stub_set(&script, 0o755);
+    let mut s = stub_session(server, &src, tools.clone(), &home);
+    let (name, _drop, _one) = new_database(server);
+    let job = started(&mut s, json!({ "path": archive, "into": "new", "name": name }));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !ours(server).contains(&name) {
+        assert!(std::time::Instant::now() < deadline, "the new database was never made");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    psql_on(server, "postgres", &format!("SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity WHERE datname = '{src}'"));
+    std::fs::write(tools.join("go"), "").unwrap();
+    let e = s.wait(job, T).unwrap_err();
+    assert_eq!(e.data()["leftDatabase"], json!(name), "{e} {}", e.data());
+    assert!(e.to_string().contains(&format!("The new database {name} could not be dropped")), "{e}");
+}
+
+/// An open table tab of a table whose rows a replace deleted and filled again shows the file's
+/// rows once the replace has ended, without a refresh by hand.
+#[test]
+fn an_open_tab_of_a_replaced_table_shows_the_files_rows() {
+    require_testdb!();
+    for server in [pg14(), pgnew()] {
+        let setup = ["CREATE SCHEMA sc", "CREATE TABLE sc.notes (id int PRIMARY KEY, b text)", "INSERT INTO sc.notes VALUES (1, 'old')"];
+        let (mut s, _src, _gone) = source_database(server, &setup.map(String::from));
+        common::open_table(&mut s, "sc", "notes");
+        let cells = |s: &mut TestSession| common::run(s, "table.read", json!({}))["rows"].clone();
+        assert_eq!(cells(&mut s), json!([["1", "old"]]), "{}", server.name);
+        let path = file(&s, "notes.sql");
+        std::fs::write(&path, "-- dbee rows export (PostgreSQL)\nINSERT INTO \"notes\" (\"id\", \"b\") VALUES\n  (CAST('20' AS integer), CAST('new' AS text));\n-- dbee rows export complete\n").unwrap();
+        s.run_blocking("database.import", json!({ "path": path, "into": "replace", "schema": "sc" }), T)
+            .unwrap_or_else(|e| panic!("{}: {e} [{}] {}", server.name, e.code(), e.data()));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while cells(&mut s) != json!([["20", "new"]]) {
+            assert!(std::time::Instant::now() < deadline, "{}: the tab still shows {}", server.name, cells(&mut s));
+            let _ = s.pump();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
     }
 }

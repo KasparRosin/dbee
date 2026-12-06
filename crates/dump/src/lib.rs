@@ -6,7 +6,7 @@
 //! per-run folder, [`command`] builds the tool's arguments and environment, and [`run`] starts it
 //! on pipes, keeps its last output lines and stops it. [`export`] holds a database export's own
 //! arguments, progress lines and cancel. [`exec`] runs a dump file's statements through dbee's own
-//! driver connection.
+//! driver connection. [`pick`] builds the `--use-list` of tables picked from an archive.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 pub mod command;
@@ -14,6 +14,7 @@ pub mod exec;
 pub mod exec_mysql;
 pub mod export;
 pub mod inspect;
+pub mod pick;
 pub mod plan;
 pub mod run;
 pub mod secrets;
