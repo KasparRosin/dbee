@@ -1012,7 +1012,7 @@ fn sql_standard_bodies_import_and_run() {
 }
 
 /// A function whose SQL-standard body holds 250,000 statements (about 2.5 MiB as pg_dump writes
-/// it), after half a million comment lines: `database.inspectFile` reads the file and the import
+/// it), after half a million comment lines before its statement: `database.inspectFile` reads the file and the import
 /// makes the function, which runs.
 #[test]
 fn a_long_sql_standard_body_imports_after_many_comment_lines() {
@@ -1024,7 +1024,10 @@ fn a_long_sql_standard_body_imports_after_many_comment_lines() {
     export(&mut s, &dumped, json!({ "format": "sql" }));
     let text = std::fs::read_to_string(&dumped).unwrap();
     let path = file(&s, "atomic_long_commented.sql");
-    std::fs::write(&path, format!("{}{text}", "-- a licence line\n".repeat(500_000))).unwrap();
+    // After pg_dump's own head, which says which tool made the file.
+    let commented = text.replacen("CREATE FUNCTION", &format!("{}CREATE FUNCTION", "-- a licence line\n".repeat(500_000)), 1);
+    assert!(commented.len() > text.len());
+    std::fs::write(&path, commented).unwrap();
     s.run_blocking("database.inspectFile", json!({ "path": path }), T).unwrap_or_else(|e| panic!("{e} [{}] {}", e.code(), e.data()));
     let (name, _drop, _one) = new_database(server);
     s.run_blocking("database.import", json!({ "path": path, "into": "new", "name": name }), std::time::Duration::from_secs(300))
