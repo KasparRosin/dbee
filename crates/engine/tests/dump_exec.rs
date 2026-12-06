@@ -1,7 +1,9 @@
 //! The dump executor (`dbee_dump::exec`) against the test servers: a file's statements through
 //! dbee's own connection inside the engine's guard, checked by the dump filter, the file's
-//! completeness read before anything runs. Every table here is a temporary one of the test's own
-//! session, and every file is removed at the end.
+//! completeness read before anything runs. The PostgreSQL tables are `scratch.<unique>` ones (the
+//! allowlist takes only names written with their schema, and none in a schema of the server's own,
+//! so no temporary table), each dropped at its test's end, also after a failed assertion; MySQL's
+//! are temporary ones of the test's own session. Every file is removed at the end.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -17,7 +19,7 @@ use dbee_sql::dumpfilter::Verdict;
 use dbee_sql::dumpfilter::postgres::Target as PgTarget;
 use dbee_sql::dumpfilter::trailer::Maker;
 use dbee_sql::splitter::{Cut, Line, SplitError, Statement};
-use dbee_testkit::{Kind, Server, TestDb, require_testdb};
+use dbee_testkit::{DropAtEnd, Kind, Server, TestDb, require_testdb};
 
 const PG_END: &str = "\n--\n-- PostgreSQL database dump complete\n--\n";
 const MY_END: &str = "\n-- Dump completed on 2026-12-05 21:00:00\n";
@@ -125,14 +127,22 @@ async fn exec(c: &dyn Connection, file: &Path, maker: Maker, filter: &mut dyn Fi
     run(Exec { conn: c, file, maker, filter, progress: &progress, gate: &gate }).await
 }
 
-/// A temporary `victim` table of three rows.
-async fn victim(c: &dyn Connection) {
-    sql(c, "CREATE TEMP TABLE victim (a int)").await;
-    sql(c, "INSERT INTO victim VALUES (1), (2), (3)").await;
+/// A `scratch.<unique>` table of the test's own on `s`, dropped when the guard goes.
+fn scratch(s: &'static Server) -> (String, DropAtEnd<'static>) {
+    let name = format!("scratch.{}", dbee_testkit::unique("exec"));
+    (name.clone(), DropAtEnd::table(s, &name))
 }
 
-async fn victims(c: &dyn Connection) -> String {
-    text(c, "SELECT count(*) FROM victim").await
+/// A `victim` table of three rows: its name and its guard.
+async fn victim(c: &dyn Connection, s: &'static Server) -> (String, DropAtEnd<'static>) {
+    let (v, drop) = scratch(s);
+    sql(c, &format!("CREATE TABLE {v} (a int)")).await;
+    sql(c, &format!("INSERT INTO {v} VALUES (1), (2), (3)")).await;
+    (v, drop)
+}
+
+async fn victims(c: &dyn Connection, v: &str) -> String {
+    text(c, &format!("SELECT count(*) FROM {v}")).await
 }
 
 #[tokio::test]
@@ -141,11 +151,11 @@ async fn pg_file_with_its_own_commit_changes_nothing() {
     let mut files = Files(Vec::new());
     for s in db.servers_of(&[Kind::Postgres]) {
         let c = open(s, db).await;
-        victim(c.as_ref()).await;
+        let (v, _drop) = victim(c.as_ref(), s).await;
         // The file's own COMMIT is dropped: dbee's transaction holds the whole file, and the
         // refusal four lines on rolls all of it back.
         let f = files.write(
-            format!("INSERT INTO victim VALUES (4);\nCOMMIT;\nINSERT INTO victim VALUES (5);\nSET standard_conforming_strings = off;\n{PG_END}")
+            format!("INSERT INTO {v} VALUES (4);\nCOMMIT;\nINSERT INTO {v} VALUES (5);\nSET standard_conforming_strings = off;\n{PG_END}")
                 .as_bytes(),
         );
         let e = exec(c.as_ref(), &f, Maker::PgDump, &mut pg_filter()).await.unwrap_err();
@@ -154,17 +164,17 @@ async fn pg_file_with_its_own_commit_changes_nothing() {
             "{}: {e:?}",
             s.name
         );
-        assert_eq!(victims(c.as_ref()).await, "3", "{}", s.name);
+        assert_eq!(victims(c.as_ref(), &v).await, "3", "{}", s.name);
         // The architecture review's file, past a filter that let all of it through: the server
         // reads the hidden text as several commands and refuses it, and the DELETE is rolled back.
-        let hidden = "DELETE FROM victim;\nSET standard_conforming_strings = off;\nSELECT '\\' , ' ; COMMIT; SELECT ' ';\n-- '\n;\nSELECT 1/0;\n";
+        let hidden = format!("DELETE FROM {v};\nSET standard_conforming_strings = off;\nSELECT '\\' , ' ; COMMIT; SELECT ' ';\n-- '\n;\nSELECT 1/0;\n");
         let f = files.write(format!("{hidden}{PG_END}").as_bytes());
         let e = exec(c.as_ref(), &f, Maker::PgDump, &mut Unchecked(&[])).await.unwrap_err();
         match &e {
             ExecError::Server { line: 3, error, .. } => assert!(error.message.contains("multiple commands"), "{}: {e:?}", s.name),
             _ => panic!("{}: {e:?}", s.name),
         }
-        assert_eq!(victims(c.as_ref()).await, "3", "{}", s.name);
+        assert_eq!(victims(c.as_ref(), &v).await, "3", "{}", s.name);
     }
 }
 
@@ -174,19 +184,20 @@ async fn pg_statements_pipelined_and_copy_in_used() {
     let mut files = Files(Vec::new());
     for s in db.servers_of(&[Kind::Postgres]) {
         let c = open(s, db).await;
-        sql(c.as_ref(), "CREATE TEMP TABLE cp (a int, b text)").await;
+        let (cp, _drop) = scratch(s);
+        sql(c.as_ref(), &format!("CREATE TABLE {cp} (a int, b text)")).await;
         let mut file = String::from("BEGIN;\n");
         for i in 0..100 {
-            file.push_str(&format!("INSERT INTO cp VALUES ({i}, 'row');\n"));
+            file.push_str(&format!("INSERT INTO {cp} VALUES ({i}, 'row');\n"));
         }
-        file.push_str("COPY cp (a, b) FROM stdin;\n100\t; COMMIT; --\n101\t\\N\n\\.\nINSERT INTO cp VALUES (102, 'last');\nCOMMIT;\n");
+        file.push_str(&format!("COPY {cp} (a, b) FROM stdin;\n100\t; COMMIT; --\n101\t\\N\n\\.\nINSERT INTO {cp} VALUES (102, 'last');\nCOMMIT;\n"));
         file.push_str(PG_END);
         let f = files.write(file.as_bytes());
         let done = exec(c.as_ref(), &f, Maker::PgDump, &mut pg_filter()).await.unwrap_or_else(|e| panic!("{}: {e:?}", s.name));
         assert_eq!((done.statements, done.rows, done.dropped), (102, 103, 2), "{}", s.name);
-        assert_eq!(text(c.as_ref(), "SELECT count(*) FROM cp").await, "103");
-        assert_eq!(text(c.as_ref(), "SELECT b FROM cp WHERE a = 100").await, "; COMMIT; --");
-        assert_eq!(text(c.as_ref(), "SELECT count(*) FROM cp WHERE b IS NULL").await, "1");
+        assert_eq!(text(c.as_ref(), &format!("SELECT count(*) FROM {cp}")).await, "103");
+        assert_eq!(text(c.as_ref(), &format!("SELECT b FROM {cp} WHERE a = 100")).await, "; COMMIT; --");
+        assert_eq!(text(c.as_ref(), &format!("SELECT count(*) FROM {cp} WHERE b IS NULL")).await, "1");
         // dbee's transaction committed and ended.
         assert_eq!(text(c.as_ref(), "SELECT 1").await, "1");
     }
@@ -198,11 +209,11 @@ async fn refusal_names_statement_and_line_nothing_committed() {
     let mut files = Files(Vec::new());
     for s in db.servers_of(&[Kind::Postgres]) {
         let c = open(s, db).await;
-        victim(c.as_ref()).await;
-        let f = files.write(format!("INSERT INTO victim VALUES (4);\n\nDO $$BEGIN DELETE FROM victim; END$$;\n{PG_END}").as_bytes());
+        let (v, _drop) = victim(c.as_ref(), s).await;
+        let f = files.write(format!("INSERT INTO {v} VALUES (4);\n\nDO $$BEGIN DELETE FROM {v}; END$$;\n{PG_END}").as_bytes());
         let e = exec(c.as_ref(), &f, Maker::PgDump, &mut pg_filter()).await.unwrap_err();
         assert!(matches!(&e, ExecError::Refused { line: 3, statement, .. } if statement.starts_with("DO $$BEGIN")), "{}: {e:?}", s.name);
-        assert_eq!(victims(c.as_ref()).await, "3", "{}", s.name);
+        assert_eq!(victims(c.as_ref(), &v).await, "3", "{}", s.name);
     }
 }
 
@@ -212,12 +223,12 @@ async fn incomplete_known_file_is_dump_incomplete_before_anything_runs() {
     let mut files = Files(Vec::new());
     for s in db.servers_of(&[Kind::Postgres]) {
         let c = open(s, db).await;
-        victim(c.as_ref()).await;
-        let whole = format!("INSERT INTO victim VALUES (4);\n{PG_END}");
-        let cut = files.write(b"INSERT INTO victim VALUES (4);\n");
+        let (v, _drop) = victim(c.as_ref(), s).await;
+        let whole = format!("INSERT INTO {v} VALUES (4);\n{PG_END}");
+        let cut = files.write(format!("INSERT INTO {v} VALUES (4);\n").as_bytes());
         assert_eq!(exec(c.as_ref(), &cut, Maker::PgDump, &mut pg_filter()).await, Err(ExecError::Incomplete), "{}", s.name);
         // Another maker's trailer is not this one's.
-        let other = files.write(format!("INSERT INTO victim VALUES (4);\n{MY_END}").as_bytes());
+        let other = files.write(format!("INSERT INTO {v} VALUES (4);\n{MY_END}").as_bytes());
         assert_eq!(exec(c.as_ref(), &other, Maker::PgDump, &mut pg_filter()).await, Err(ExecError::Incomplete));
         // A gzip file cut short: its decompressed tail is never reached.
         let gz = gzip(whole.as_bytes());
@@ -225,7 +236,7 @@ async fn incomplete_known_file_is_dump_incomplete_before_anything_runs() {
         assert_eq!(exec(c.as_ref(), &cut_gz, Maker::PgDump, &mut pg_filter()).await, Err(ExecError::Incomplete));
         let empty = files.write(b"");
         assert_eq!(exec(c.as_ref(), &empty, Maker::PgDump, &mut pg_filter()).await, Err(ExecError::Incomplete));
-        assert_eq!(victims(c.as_ref()).await, "3", "{}", s.name);
+        assert_eq!(victims(c.as_ref(), &v).await, "3", "{}", s.name);
     }
 }
 
@@ -235,12 +246,12 @@ async fn cut_final_statement_refused() {
     let mut files = Files(Vec::new());
     for s in db.servers_of(&[Kind::Postgres]) {
         let c = open(s, db).await;
-        victim(c.as_ref()).await;
+        let (v, _drop) = victim(c.as_ref(), s).await;
         // The trailer is there, but the last statement never ends: its text runs into it.
-        let f = files.write(format!("INSERT INTO victim VALUES (4);\nINSERT INTO victim VALUES (5)\n{PG_END}").as_bytes());
+        let f = files.write(format!("INSERT INTO {v} VALUES (4);\nINSERT INTO {v} VALUES (5)\n{PG_END}").as_bytes());
         let e = exec(c.as_ref(), &f, Maker::PgDump, &mut pg_filter()).await.unwrap_err();
         assert_eq!(e, ExecError::Split(SplitError::Cut { line: 2, what: Cut::Statement }), "{}", s.name);
-        assert_eq!(victims(c.as_ref()).await, "3", "{}", s.name);
+        assert_eq!(victims(c.as_ref(), &v).await, "3", "{}", s.name);
     }
 }
 
@@ -250,10 +261,10 @@ async fn gzip_detected_by_content_multi_member() {
     let mut files = Files(Vec::new());
     for s in db.servers_of(&[Kind::Postgres]) {
         let c = open(s, db).await;
-        victim(c.as_ref()).await;
+        let (v, _drop) = victim(c.as_ref(), s).await;
         // Two gzip members, one after the other, in a file named `.sql`.
-        let mut gz = gzip(b"INSERT INTO victim VALUES (4);\n");
-        gz.extend(gzip(format!("INSERT INTO victim VALUES (5);\n{PG_END}").as_bytes()));
+        let mut gz = gzip(format!("INSERT INTO {v} VALUES (4);\n").as_bytes());
+        gz.extend(gzip(format!("INSERT INTO {v} VALUES (5);\n{PG_END}").as_bytes()));
         let f = files.write(&gz);
         let progress = Progress::new(None, Some(gz.len() as u64), None);
         let gate = ApplyGate::default();
@@ -261,7 +272,7 @@ async fn gzip_detected_by_content_multi_member() {
             .await
             .unwrap_or_else(|e| panic!("{}: {e:?}", s.name));
         assert_eq!(done.statements, 2);
-        assert_eq!(victims(c.as_ref()).await, "5", "{}", s.name);
+        assert_eq!(victims(c.as_ref(), &v).await, "5", "{}", s.name);
         // Progress counts the compressed bytes.
         assert_eq!(progress.bytes.load(std::sync::atomic::Ordering::Relaxed), gz.len() as u64);
     }
@@ -273,10 +284,10 @@ async fn cancel_before_commit_rolls_back_pg() {
     let mut files = Files(Vec::new());
     for s in db.servers_of(&[Kind::Postgres]) {
         let c = open(s, db).await;
-        victim(c.as_ref()).await;
+        let (v, _drop) = victim(c.as_ref(), s).await;
         let mut file = String::new();
         for i in 0..300 {
-            file.push_str(&format!("INSERT INTO victim VALUES ({i});\n"));
+            file.push_str(&format!("INSERT INTO {v} VALUES ({i});\n"));
         }
         file.push_str(PG_END);
         let f = files.write(file.as_bytes());
@@ -286,7 +297,7 @@ async fn cancel_before_commit_rolls_back_pg() {
         let mut filter = CancelAt { inner: pg_filter(), gate: &gate, at: 200 };
         let e = run(Exec { conn: c.as_ref(), file: &f, maker: Maker::PgDump, filter: &mut filter, progress: &progress, gate: &gate }).await;
         assert_eq!(e, Err(ExecError::Cancelled), "{}", s.name);
-        assert_eq!(victims(c.as_ref()).await, "3", "{}", s.name);
+        assert_eq!(victims(c.as_ref(), &v).await, "3", "{}", s.name);
         assert_eq!(text(c.as_ref(), "SELECT 1").await, "1", "the connection goes on");
     }
 }
@@ -297,8 +308,8 @@ async fn stop_set_holds_back_commit() {
     let mut files = Files(Vec::new());
     for s in db.servers_of(&[Kind::Postgres]) {
         let c = open(s, db).await;
-        victim(c.as_ref()).await;
-        let f = files.write(format!("INSERT INTO victim VALUES (4);\nINSERT INTO victim VALUES (5);\n{PG_END}").as_bytes());
+        let (v, _drop) = victim(c.as_ref(), s).await;
+        let f = files.write(format!("INSERT INTO {v} VALUES (4);\nINSERT INTO {v} VALUES (5);\n{PG_END}").as_bytes());
         let progress = Progress::default();
         let gate = ApplyGate::default();
         // The stop comes with the last statement: every statement is read, none committed.
@@ -306,7 +317,7 @@ async fn stop_set_holds_back_commit() {
         let e = run(Exec { conn: c.as_ref(), file: &f, maker: Maker::PgDump, filter: &mut filter, progress: &progress, gate: &gate }).await;
         assert_eq!(e, Err(ExecError::Cancelled), "{}", s.name);
         assert!(!gate.committing());
-        assert_eq!(victims(c.as_ref()).await, "3", "{}", s.name);
+        assert_eq!(victims(c.as_ref(), &v).await, "3", "{}", s.name);
     }
 }
 
@@ -332,10 +343,10 @@ async fn progress_share_from_bytes_read() {
     let mut files = Files(Vec::new());
     let s = db.servers_of(&[Kind::Postgres]).next().unwrap();
     let c = open(s, db).await;
-    victim(c.as_ref()).await;
+    let (v, _drop) = victim(c.as_ref(), s).await;
     let mut file = String::new();
     for i in 0..4000 {
-        file.push_str(&format!("INSERT INTO victim VALUES ({i});\n"));
+        file.push_str(&format!("INSERT INTO {v} VALUES ({i});\n"));
     }
     file.push_str(PG_END);
     let f = files.write(file.as_bytes());
@@ -347,7 +358,7 @@ async fn progress_share_from_bytes_read() {
     assert!(first > 0 && first < file.len() as u64, "{first} of {}", file.len());
     assert_eq!(progress.share(), Some(1.0));
     assert_eq!(progress.rows.load(std::sync::atomic::Ordering::Relaxed), 4000);
-    assert_eq!(victims(c.as_ref()).await, "4003");
+    assert_eq!(victims(c.as_ref(), &v).await, "4003");
 }
 
 #[tokio::test]
@@ -356,15 +367,16 @@ async fn server_rejection_names_line_statement_and_server_message() {
     let mut files = Files(Vec::new());
     for s in db.servers_of(&[Kind::Postgres]) {
         let c = open(s, db).await;
-        sql(c.as_ref(), "CREATE TEMP TABLE t (a int PRIMARY KEY)").await;
+        let (t, _drop) = scratch(s);
+        sql(c.as_ref(), &format!("CREATE TABLE {t} (a int PRIMARY KEY)")).await;
         // In the middle of a pipeline: the line is the failing statement's own.
         let f = files.write(
-            format!("INSERT INTO t VALUES (1);\nINSERT INTO t VALUES (2);\n\nINSERT INTO t VALUES (1);\nINSERT INTO t VALUES (3);\n{PG_END}")
+            format!("INSERT INTO {t} VALUES (1);\nINSERT INTO {t} VALUES (2);\n\nINSERT INTO {t} VALUES (1);\nINSERT INTO {t} VALUES (3);\n{PG_END}")
                 .as_bytes(),
         );
         match exec(c.as_ref(), &f, Maker::PgDump, &mut pg_filter()).await {
             Err(ExecError::Server { line, statement, error, known }) => {
-                assert_eq!((line, statement.as_str(), error.code.as_str(), known), (4, "INSERT INTO t VALUES (1)", "23505", None), "{}", s.name);
+                assert_eq!((line, statement.as_str(), error.code.as_str(), known), (4, format!("INSERT INTO {t} VALUES (1)").as_str(), "23505", None), "{}", s.name);
                 assert!(error.detail.as_deref().is_some_and(|d| d.contains("already exists")), "{error:?}");
             }
             other => panic!("{}: {other:?}", s.name),
@@ -377,7 +389,7 @@ async fn server_rejection_names_line_statement_and_server_message() {
             }
             other => panic!("{}: {other:?}", s.name),
         }
-        assert_eq!(text(c.as_ref(), "SELECT count(*) FROM t").await, "0", "{}", s.name);
+        assert_eq!(text(c.as_ref(), &format!("SELECT count(*) FROM {t}")).await, "0", "{}", s.name);
     }
     for s in db.servers_of(&[Kind::MySql, Kind::MariaDb]) {
         let c = open(s, db).await;
@@ -475,20 +487,20 @@ async fn pg_file_commit_then_a_server_rejection_after_a_pipeline_changes_nothing
     let mut files = Files(Vec::new());
     for s in db.servers_of(&[Kind::Postgres]) {
         let c = open(s, db).await;
-        victim(c.as_ref()).await;
+        let (v, _drop) = victim(c.as_ref(), s).await;
         // The file's COMMIT is in the first pipeline, were it sent; the first pipeline is sent
         // full, and the server then rejects a statement of the second (no such table).
         let missing = dbee_testkit::unique("no_table");
-        let mut file = String::from("INSERT INTO victim VALUES (4);\nCOMMIT;\n");
+        let mut file = format!("INSERT INTO {v} VALUES (4);\nCOMMIT;\n");
         for _ in 1..dbee_driver::transfer::PIPELINE {
-            file.push_str("INSERT INTO victim VALUES (5);\n");
+            file.push_str(&format!("INSERT INTO {v} VALUES (5);\n"));
         }
-        file.push_str(&format!("INSERT INTO {missing} VALUES (1);\n{PG_END}"));
+        file.push_str(&format!("INSERT INTO scratch.{missing} VALUES (1);\n{PG_END}"));
         let f = files.write(file.as_bytes());
         let line = dbee_driver::transfer::PIPELINE as u64 + 2;
         let e = exec(c.as_ref(), &f, Maker::PgDump, &mut pg_filter()).await.unwrap_err();
         assert!(matches!(&e, ExecError::Server { line: l, error, .. } if *l == line && error.code == "42P01"), "{}: {e:?}", s.name);
-        assert_eq!(victims(c.as_ref()).await, "3", "{}", s.name);
+        assert_eq!(victims(c.as_ref(), &v).await, "3", "{}", s.name);
     }
 }
 
@@ -499,7 +511,7 @@ async fn pg_file_cut_after_the_check_is_not_committed() {
     for s in db.servers_of(&[Kind::Postgres]) {
         let c = open(s, db).await;
         let holder = open(s, db).await;
-        victim(c.as_ref()).await;
+        let (v, _drop) = victim(c.as_ref(), s).await;
         let key = i64::from(std::process::id() % 1_000_000) * 1000 + 7;
         sql(holder.as_ref(), &format!("SELECT pg_advisory_lock({key})")).await;
         // The first statement waits for the lock the test holds; meanwhile the file is cut
@@ -511,7 +523,7 @@ async fn pg_file_cut_after_the_check_is_not_committed() {
             if cut_at == 0 && file.len() >= 1 << 20 {
                 cut_at = file.len() as u64;
             }
-            file.push_str(&format!("INSERT INTO victim VALUES ({i});\n"));
+            file.push_str(&format!("INSERT INTO {v} VALUES ({i});\n"));
             i += 1;
         }
         file.push_str(PG_END);
@@ -533,7 +545,7 @@ async fn pg_file_cut_after_the_check_is_not_committed() {
         };
         let (e, ()) = tokio::join!(running, cutting);
         assert_eq!(e, Err(ExecError::Incomplete), "{}", s.name);
-        assert_eq!(victims(c.as_ref()).await, "3", "{}", s.name);
+        assert_eq!(victims(c.as_ref(), &v).await, "3", "{}", s.name);
         assert_eq!(text(c.as_ref(), "SELECT 1").await, "1", "the connection goes on");
     }
 }
