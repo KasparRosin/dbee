@@ -763,7 +763,7 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut ImportForm, pickers: &mut pic
                 // REPLACE just chosen: what it drops comes into view, also in a short window,
                 // and REPLACE waits until it has shown whole.
                 if chosen_now {
-                    r.scroll_to_me(None);
+                    into_view(ui, said.rect.top(), said.rect.union(r.rect));
                 }
                 if seen(ui, said.rect.union(r.rect)) {
                     form.replace_read = true;
@@ -880,6 +880,16 @@ fn seen(ui: &egui::Ui, rect: egui::Rect) -> bool {
     !ui.is_sizing_pass() && ui.is_visible() && ui.clip_rect().intersect(ui.ctx().content_rect()).contains_rect(rect)
 }
 
+/// Scrolls the dialog's body so that `whole` is in view with a gap below it, and as much above it
+/// as there is room for, from `from` down. Without the gap, egui scrolls `whole`'s bottom onto the
+/// view's edge and then rounds the rows to whole pixels: at 640 × 420 the list ended 0.6 past an
+/// edge at 335.4, was never whole in view, and REPLACE stayed off.
+fn into_view(ui: &egui::Ui, from: f32, whole: egui::Rect) {
+    let bottom = whole.bottom() + FIELD_GAP;
+    let top = (from - FIELD_GAP).max(bottom - ui.clip_rect().height()).min(whole.top());
+    ui.scroll_to_rect(egui::Rect::from_x_y_ranges(whole.x_range(), top..=bottom), None);
+}
+
 /// REPLACE of a file of rows on PostgreSQL: SCHEMA, the sentence, ROWS DELETED (every relation
 /// whose rows go), the user's triggers and policies on them or the rule that stops it, and the
 /// kept line. While SCHEMA's answer is read they dim; REPLACE waits until the list has been whole
@@ -967,7 +977,7 @@ fn rows_replace(ui: &mut egui::Ui, form: &mut ImportForm, r: &Replaces, chosen_n
     // list come into view, also in a short window.
     let answered = !unread && form.rows_shown_for.as_deref() != Some(r.schema.as_str());
     if chosen_now || answered {
-        ui.scroll_to_rect(said.union(list), None);
+        into_view(ui, said.top(), list);
         form.rows_shown_for = Some(r.schema.clone());
     }
     // In a short window the sentence and the list may not fit in view together: REPLACE waits

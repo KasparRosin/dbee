@@ -2878,7 +2878,6 @@ fn a_rule_or_an_outside_key_stops_a_rows_replace_in_the_dialog() {
 /// the list of what goes come into view, so REPLACE turns on without a scroll by hand; the box
 /// for owners, which a replace of rows does not use, is not drawn.
 #[test]
-#[ignore = "fails: at 640 × 420 REPLACE stays off after SCHEMA's answer; the cause is not found yet"]
 fn a_rows_replace_brings_its_list_into_view_in_the_small_window() {
     let db = dbee_testkit::require_testdb!();
     let server = pg14_server(db);
