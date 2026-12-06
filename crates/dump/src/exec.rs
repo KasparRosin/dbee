@@ -569,6 +569,72 @@ impl<R: Read> Read for Counted<R> {
     }
 }
 
+/// The first statement or client line of the file at `path` (gzipped or not) that `filter`
+/// refuses, as the run would refuse it ([`ExecError::Refused`]), found before anything of the file
+/// runs; nothing is sent anywhere. A file that cannot be split is left to the run, which says
+/// where. [`ExecError::Cancelled`] once `quit` is set.
+pub fn first_refused(path: &Path, dialect: Dialect, filter: &mut dyn Filter, quit: &AtomicBool) -> Result<(), ExecError> {
+    let mut f = File::open(path).map_err(|e| ExecError::Read(e.to_string()))?;
+    let mut head = [0u8; 2];
+    let n = read_full(&mut f, &mut head).map_err(|e| ExecError::Read(e.to_string()))?;
+    let gzip = is_gzip(head.get(..n).unwrap_or(&[]));
+    f.seek(SeekFrom::Start(0)).map_err(|e| ExecError::Read(e.to_string()))?;
+    let mut r: Box<dyn Read> = if gzip { Box::new(flate2::read::MultiGzDecoder::new(BufReader::new(f))) } else { Box::new(BufReader::new(f)) };
+    let mut split = Splitter::new(dialect);
+    let mut buf = vec![0u8; CHUNK];
+    let mut eof = false;
+    loop {
+        loop {
+            let piece = match split.next_piece() {
+                Ok(Some(p)) => p,
+                Ok(None) => break,
+                Err(_) => return Ok(()),
+            };
+            match piece {
+                Piece::Statement(st) => match filter.statement(&st) {
+                    Verdict::Refuse { why } => return Err(ExecError::Refused { why, line: st.line, statement: statement_head(&st.text) }),
+                    Verdict::Drop { .. } if st.copy_from_stdin => {
+                        return Err(ExecError::Refused { why: "a COPY whose data would not be read".into(), line: st.line, statement: statement_head(&st.text) });
+                    }
+                    _ => {}
+                },
+                Piece::Line(l) => match filter.line(&l) {
+                    Verdict::Drop { .. } => {}
+                    Verdict::Refuse { why } => return Err(ExecError::Refused { why, line: l.line, statement: statement_head(&l.text) }),
+                    Verdict::Pass | Verdict::Rewrite { .. } => {
+                        return Err(ExecError::Refused {
+                            why: "a client command line is never sent to the server".into(),
+                            line: l.line,
+                            statement: statement_head(&l.text),
+                        });
+                    }
+                },
+                Piece::CopyData { .. } | Piece::CopyEnd { .. } => {}
+            }
+        }
+        if eof {
+            return Ok(());
+        }
+        if quit.load(Ordering::Relaxed) {
+            return Err(ExecError::Cancelled);
+        }
+        match r.read(&mut buf) {
+            Ok(0) => {
+                eof = true;
+                split.finish();
+            }
+            Ok(k) => {
+                if split.push(buf.get(..k).unwrap_or(&[])).is_err() {
+                    return Ok(());
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            // A gzip stream that ends early or is damaged: the run says so.
+            Err(_) => return Ok(()),
+        }
+    }
+}
+
 /// Reads the file into `tx` in chunks; the channel's end is the file's. Stops when the run
 /// stops listening.
 fn read(path: &Path, gzip: bool, tx: &mpsc::Sender<Chunk>) {

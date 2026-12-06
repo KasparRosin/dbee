@@ -9,7 +9,7 @@
 
 use std::io::Read;
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use dbee_config::DbKind;
@@ -115,6 +115,17 @@ async fn run(plan: NewDatabase, control: SideConnect, target: SideConnect, stop:
         (Kind::PgArchive, None) => return Err(super::bad("no open connection to search pg_restore for").into()),
         _ => None,
     };
+    if restore.is_none() {
+        // The verdicts that refuse do not depend on the target's schemas or settings: none is
+        // read, and nothing is made before the file has been checked.
+        let keep_owners = plan.keep_owners;
+        let has_drops = facts.has_drops;
+        let check = move |path: &std::path::Path, quit: &AtomicBool| {
+            let target = PgTarget { keep_owners, file_has_drops: has_drops, schemas: &[], settings: None, rows: None };
+            exec::first_refused(path, dbee_sql::Dialect::Postgres, &mut PostgresFilter(target), quit)
+        };
+        refused_before(&plan.path, check, stop).await.map_err(|e| exec_failed(e, &plan.path, MadeBy { tool: "pg_dump".into(), version: None }))?;
+    }
     let control = control.open(Purpose::Browse, stop).await.map_err(|e| db_failed(&e.into_db_error()))?;
     let made = format!("CREATE DATABASE {}", quoted(&plan.name));
     control.run_untyped(&made, QUERY_LIMITS).await.map_err(|e| db_failed(&e))?;
@@ -300,6 +311,26 @@ pub(super) async fn or_stopped<T>(work: impl std::future::Future<Output = Result
     tokio::select! {
         r = work => r.map_err(Failed::from),
         () = stop.stopped() => Err(cancelled().into()),
+    }
+}
+
+/// `check` of the plain file at `path` ([`exec::first_refused`]) on a blocking thread, before
+/// anything of the file runs: the first statement the allowlist refuses, so that a refusal near
+/// the file's end comes before its rows load. A cancel ends it at once.
+pub(super) async fn refused_before<F>(path: &std::path::Path, check: F, stop: &Stop) -> Result<(), ExecError>
+where
+    F: FnOnce(&std::path::Path, &AtomicBool) -> Result<(), ExecError> + Send + 'static,
+{
+    let quit = Arc::new(AtomicBool::new(false));
+    let (file, reader_quit) = (path.to_owned(), Arc::clone(&quit));
+    let checked = tokio::task::spawn_blocking(move || check(&file, &reader_quit));
+    tokio::select! {
+        // A check that ended without its answer leaves the file to the run.
+        r = checked => r.unwrap_or(Ok(())),
+        () = stop.stopped() => {
+            quit.store(true, Ordering::Relaxed);
+            Err(ExecError::Cancelled)
+        }
     }
 }
 

@@ -123,6 +123,16 @@ pub(super) async fn run(plan: &Replace, facts: &Inspected, side: SideConnect, st
     if file.made.len() > WHOLE_OBJECTS_MAX {
         return Err(crate::cmd::bad(format!("the file makes more than {WHOLE_OBJECTS_MAX} objects")).into());
     }
+    if matches!(source, Source::File(_)) {
+        let made = file.made.clone();
+        let check = move |path: &std::path::Path, quit: &std::sync::atomic::AtomicBool| {
+            let target = PgTarget { keep_owners: false, file_has_drops: true, schemas: &[], settings: None, rows: None };
+            let mut filter = Ahead(ReplaceFilter { target, made: &made, inherited: &[], left_out: Vec::new() });
+            exec::first_refused(path, dbee_sql::Dialect::Postgres, &mut filter, quit)
+        };
+        let made_by = facts.tool.as_ref().map(|(tool, version)| MadeBy { tool: tool.clone(), version: version.clone() }).unwrap_or_default();
+        import::refused_before(&plan.path, check, stop).await.map_err(|e| exec_failed(e, &plan.path, made_by))?;
+    }
     let conn = side.open(Purpose::Transfer, stop).await.map_err(|e| db_failed(&e.into_db_error()))?;
     super::catalog_path(conn.as_ref()).await?;
     no_outside_dependents(conn.as_ref(), &file.made).await?;
@@ -260,6 +270,22 @@ pub(super) async fn run(plan: &Replace, facts: &Inspected, side: SideConnect, st
             "goneCount": gone.count,
         },
     }))
+}
+
+/// [`ReplaceFilter`] as the check before the run sees it ([`exec::first_refused`]): the parts the
+/// run leaves out are known only under its locks, so the file's DROP of a part is not judged here.
+struct Ahead<'a>(ReplaceFilter<'a>);
+
+impl exec::Filter for Ahead<'_> {
+    fn statement(&mut self, st: &dbee_sql::splitter::Statement) -> dbee_sql::dumpfilter::Verdict {
+        if dbee_sql::dumpfilter::postgres::dropped_part(st).is_some() {
+            return dbee_sql::dumpfilter::Verdict::Pass;
+        }
+        exec::Filter::statement(&mut self.0, st)
+    }
+    fn line(&mut self, l: &dbee_sql::splitter::Line) -> dbee_sql::dumpfilter::Verdict {
+        exec::Filter::line(&mut self.0, l)
+    }
 }
 
 /// The drops dbee writes for a file made without `--clean` (`drops`, in file order), in reverse
