@@ -437,12 +437,15 @@ fn from_ids_never_collide_whatever_the_column_names() {
     });
     let mut ui = page_with(db, draft);
     let ids: Vec<String> = names.iter().map(|n| from(&mut ui, n)).collect();
+    // With `a`'s list open its rows' ids stand beside the other dropdowns' (`…-default`, `…-0`).
+    ui.click(&ids[0]);
+    ui.frame();
     let all: Vec<String> =
         ui.inspect()["automation"].as_array().cloned().unwrap_or_default().iter().filter_map(|w| w["id"].as_str().map(str::to_owned)).collect();
+    assert!(all.iter().any(|a| a.starts_with(&format!("{}-", ids[0]))), "`a`'s list is open: {all:?}");
     for id in &ids {
         assert_eq!(all.iter().filter(|a| *a == id).count(), 1, "`{id}` once among {all:?}");
     }
-    ui.click(&ids[0]);
     ui.frame();
     let rows: Vec<String> = all_ids(&mut ui).into_iter().filter(|i| i.starts_with(&format!("{}-", ids[0]))).collect();
     let mut unique = rows.clone();
