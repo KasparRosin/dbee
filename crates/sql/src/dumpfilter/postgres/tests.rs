@@ -1044,13 +1044,13 @@ fn a_replace_matches_kind_and_signature_and_refuses_cascade() {
 }
 
 /// A routine's array arguments are read as the catalog writes them (`integer[]`), a VARIADIC one
-/// too, so that the routine's own DROP passes and a refusal names its types as the server does.
+/// too, and a type without its modifier, which the server ignores in a signature, so that the routine's own DROP passes and a refusal names its types as the server does.
 #[test]
 fn a_routine_s_array_arguments_read_as_the_catalog_writes_them() {
     let made = made_by(&[
         "CREATE FUNCTION sc.arr(integer[], timestamp with time zone, character varying) RETURNS integer LANGUAGE sql AS 'SELECT 1';",
         "CREATE FUNCTION sc.vf(a integer, b integer DEFAULT 3, VARIADIC c integer[] DEFAULT '{}'::integer[]) RETURNS integer LANGUAGE sql AS 'SELECT a';",
-        "CREATE FUNCTION sc.n(x numeric(10,2), y timestamp(3) with time zone) RETURNS integer LANGUAGE sql AS 'SELECT 1';",
+        "CREATE FUNCTION sc.n(x numeric(10,2), y timestamp(3) with time zone, z integer[][]) RETURNS integer LANGUAGE sql AS 'SELECT 1';",
     ]);
     let args: Vec<Option<&str>> = made.iter().map(|m| m.args.as_deref()).collect();
     assert_eq!(
@@ -1058,7 +1058,7 @@ fn a_routine_s_array_arguments_read_as_the_catalog_writes_them() {
         [
             Some("integer[], timestamp with time zone, character varying"),
             Some("integer, integer, integer[]"),
-            Some("numeric(10, 2), timestamp(3) with time zone"),
+            Some("numeric, timestamp with time zone, integer[]"),
         ],
         "{made:?}"
     );
