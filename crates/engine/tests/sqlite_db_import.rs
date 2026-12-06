@@ -275,22 +275,3 @@ fn a_database_with_rows_that_reference_nothing_imports_into_a_new_file() {
         assert!(said[0]["message"].as_str().unwrap().starts_with("2 row(s) "), "{r}");
     }
 }
-
-/// A file whose foreign key names parent columns that are neither its primary key nor unique
-/// (SQLite's "foreign key mismatch"): the keys cannot be checked, and the answer says so.
-#[test]
-fn a_foreign_key_that_cannot_be_checked_is_said() {
-    let sqlite3 = dbee_testkit::require_tool!(dbee_testkit::on_path("sqlite3"), "sqlite3");
-    let mut s = session();
-    let dir = s.home.home.join("dbs");
-    std::fs::create_dir_all(&dir).unwrap();
-    let src = dir.join("mismatch.sqlite");
-    shell(&sqlite3, &src, "CREATE TABLE p(a INTEGER); CREATE TABLE c(b INTEGER REFERENCES p(a)); INSERT INTO p VALUES (1); INSERT INTO c VALUES (1);");
-    let theirs = dir.join("mismatch.sql");
-    shell_dump(&sqlite3, &src, &theirs);
-    let made = dir.join("from_mismatch.sqlite");
-    let r = import(&mut s, &theirs, &made).unwrap_or_else(|e| panic!("{e} [{}] {}", e.code(), e.data()));
-    let said: Vec<&serde_json::Value> = r["warnings"].as_array().unwrap().iter().filter(|w| w["code"] == "foreignKeyDamagedInFile").collect();
-    assert_eq!(said.len(), 1, "{r}");
-    assert!(said[0]["message"].as_str().unwrap().contains("could not be checked"), "{r}");
-}

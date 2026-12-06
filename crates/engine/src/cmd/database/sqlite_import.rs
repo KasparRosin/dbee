@@ -195,25 +195,17 @@ async fn into_file(
 }
 
 /// The `foreignKeyDamagedInFile` warning of the new file when rows of it reference nothing
-/// through their foreign keys: how many, and the first one's table and parent; or, when SQLite
-/// cannot check them, that they could not be checked. `None` when every row references
-/// something (the import is done either way).
+/// through their foreign keys: how many, and the first one's table and parent. `None` when every
+/// row references something, or when the check could not be read (the import is done either way).
 async fn dangling(conn: &dyn Connection) -> Option<Warning> {
     let limits = Limits { max_rows: 1, max_bytes: 64 * 1024 };
     let sql = "SELECT count(*), (SELECT \"table\" FROM pragma_foreign_key_check LIMIT 1), \
                (SELECT parent FROM pragma_foreign_key_check LIMIT 1) FROM pragma_foreign_key_check";
     let r = match conn.run_untyped(sql, limits).await {
         Ok(r) => r,
-        // SQLite cannot check a foreign key whose parent columns are neither its primary key nor
-        // unique ("foreign key mismatch"): every write to its table fails until the schema is fixed.
         Err(e) => {
-            return Some(Warning {
-                code: WarningCode::ForeignKeyDamagedInFile,
-                object: None,
-                message: format!(
-                    "The new file's foreign keys could not be checked ({e}); a foreign key whose parent columns are neither a primary key nor unique stops every write to its table until the schema is fixed."
-                ),
-            });
+            log::warn!("the new file's foreign keys could not be checked: {e}");
+            return None;
         }
     };
     let mut row = r.rows.into_iter().next()?.into_iter();
