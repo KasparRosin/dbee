@@ -219,6 +219,17 @@ pub(crate) fn ended(command: &str, params: &Json, result: &Result<Json, EngineEr
             Some(warned(Notice::new(Kind::Success, text).action("Open folder", "ui.showInFolder", json!({ "path": path })), done))
         }
         Err(e) if e.code() == "cancelled" => None,
+        // A cut result's re-run that failed: the rows the tab shows are still there, and EXPORT
+        // ROWS SHOWN writes them to the same file.
+        Err(e) if command == "query.export" && params["rows"] != "shown" && matches!(e.code(), "rerunWrites" | "server") => {
+            let text = match e.code() {
+                "rerunWrites" => format!("The statement tried to write, so dbee did not run it again.{NONE_WRITTEN}"),
+                _ => format!("The export failed: {}.{NONE_WRITTEN}", lower_first(e.to_string().trim().trim_end_matches('.'))),
+            };
+            let mut shown = params.clone();
+            shown["rows"] = json!("shown");
+            Some(Notice::new(Kind::Error, text.as_str()).stays().action(EXPORT_SHOWN, "query.export", shown))
+        }
         Err(e) => {
             // The engine writes a path in the home folder as `~/…` itself.
             let why = e.to_string();
@@ -346,6 +357,8 @@ fn warned(notice: Notice, done: &Json) -> Notice {
 
 /// What every failed export's line ends with.
 const NONE_WRITTEN: &str = " No file was written.";
+/// The action on a failed re-run's notice: the same export, of the rows the tab shows.
+const EXPORT_SHOWN: &str = "Export rows shown";
 
 /// The session's `lastTransfer` (`last`) when it is job `job`'s (every failed transfer's names
 /// its job), so a failure's DETAILS never shows another transfer's output.
@@ -729,6 +742,32 @@ mod tests {
         let a = n.action.unwrap_or_else(|| panic!("DETAILS"));
         assert_eq!((a.label.as_str(), &a.params["output"]), ("Details", &json!("permission denied for table orders\nHINT: Ask the table's owner.")));
         assert!(failed(json!({ "message": "permission denied for table orders" })).action.is_none(), "nothing more to show");
+    }
+
+    /// A cut result's re-run that failed offers the rows the tab shows: the write the read-only
+    /// run refused in the window's words, a server's error in its own; EXPORT ROWS SHOWN runs the
+    /// same export with `rows: "shown"`, and the notice stays. An export of the rows shown, or a
+    /// file's error, offers nothing more.
+    #[test]
+    fn a_failed_rerun_offers_the_rows_shown() {
+        let all = json!({ "tab": 3, "result": 1, "path": "/h/f.csv", "format": "csv" });
+        let mut shown = all.clone();
+        shown["rows"] = json!("shown");
+        let fail = |params: &Json, code: &'static str, message: &str| {
+            let e = EngineError::Db { code, message: message.into(), data: json!({ "shown": 10_000 }) };
+            ended("query.export", params, &Err(e), "", None).flatten().unwrap_or_else(|| panic!("a notice"))
+        };
+        let wrote = "The statement tried to write, so dbee did not run it again. Nothing was written. The 10000 rows shown can still be exported.";
+        let n = fail(&all, "rerunWrites", wrote);
+        assert_eq!(n.text.to_string(), "The statement tried to write, so dbee did not run it again. No file was written.");
+        assert!(n.stays, "a failure stays until closed");
+        let a = n.action.unwrap_or_else(|| panic!("EXPORT ROWS SHOWN"));
+        assert_eq!((a.label.as_str(), a.command, &a.params), ("Export rows shown", "query.export", &shown));
+        let n = fail(&all, "server", "relation \"scratch.gone\" does not exist (SQLSTATE 42P01)");
+        assert_eq!(n.text.to_string(), "The export failed: relation \"scratch.gone\" does not exist (SQLSTATE 42P01). No file was written.");
+        assert_eq!(n.action.map(|a| a.label), Some("Export rows shown".to_owned()));
+        assert!(fail(&shown, "server", "the server went away").action.is_none(), "the rows shown failed themselves");
+        assert!(fail(&all, "file", "dbee can't write ~/f.csv: permission denied").action.is_none(), "a file's error");
     }
 
     /// A statement the server rejected, or one refused before it ran, has DETAILS with the

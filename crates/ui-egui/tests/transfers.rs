@@ -1451,6 +1451,41 @@ fn a_cut_result_that_cannot_run_again_saves_the_rows_shown() {
     }
 }
 
+/// A cut result whose re-run the server refuses (the statement writes: `nextval`, which the re-run's
+/// read-only transaction refuses) says so in a notice that stays, and its EXPORT ROWS SHOWN writes
+/// the 10,000 rows the tab shows into the file asked for. The sequence moved for the tab's own
+/// run only.
+#[test]
+fn a_refused_rerun_exports_the_rows_shown_from_its_notice() {
+    let db = dbee_testkit::require_testdb!();
+    let t = Scratch::new(db, "rerun_seq", |n| format!("CREATE TABLE scratch.{n} (id serial)"));
+    let seq = format!("scratch.{}_id_seq", t.0);
+    let mut ui = ran(db, &format!("select nextval('{seq}') as n from generate_series(1, 10001)"));
+    query_dialog(&mut ui);
+    let text = ui.value("dialog-text");
+    assert!(text.as_str().is_some_and(|t| t.ends_with("The query runs again to write them.")), "words cannot tell: {text}");
+    let path = ui.home.home.join("seq.csv");
+    type_file(&mut ui, &path);
+    ui.click("dialog-ok");
+    ui.until("the notice", |ui| ui.tag("notice").is_some());
+    assert_eq!(ui.value("notice"), json!("The statement tried to write, so dbee did not run it again. No file was written."));
+    assert_eq!(ui.value("notice-action"), json!("Export rows shown"));
+    assert!(!path.exists(), "nothing written");
+    ui.click("notice-action");
+    let exported = |ui: &mut Ui| ui.tag("notice").is_some_and(|n| n["value"].as_str().is_some_and(|s| s.starts_with("Exported")));
+    ui.until("the export's notice", exported);
+    assert_eq!(ui.value("notice"), json!("Exported 10,000 rows to seq.csv."));
+    let file = std::fs::read_to_string(&path).unwrap();
+    let lines: Vec<&str> = file.lines().collect();
+    assert_eq!(
+        (lines.len(), lines.first().copied(), lines.get(1).copied(), lines.last().copied()),
+        (10_001, Some("n"), Some("1"), Some("10000")),
+        "the header and the rows the tab shows"
+    );
+    let last = dbee_testkit::psql(pg14_server(db), &format!("SELECT last_value FROM {seq}")).unwrap();
+    assert_eq!(last.trim(), "10001", "the sequence moved for the tab's run only");
+}
+
 #[test]
 fn the_result_bars_export_runs_cancels_and_says_why_it_is_off() {
     let db = dbee_testkit::require_testdb!();
