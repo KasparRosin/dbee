@@ -289,6 +289,8 @@ impl ImportForm {
             self.read = None;
         }
         self.read_shown = None;
+        // The new answer's list comes into view as a first answer's does.
+        self.rows_shown_for = None;
         self.again = true;
     }
 
