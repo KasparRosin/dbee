@@ -509,9 +509,10 @@ async fn run_one(conn: &dyn Connection, sql: &str, limits: Limits, stop: &Stop) 
 // ---- applying a run --------------------------------------------------------------------------
 
 /// The result as `query.run`, `query.showResult` and `inspect()` show it: `{statement, start,
-/// end, columns, rows, rowsSeen, complete, rowsAffected, ms, sort}`, `rows` being the rows kept,
-/// `ms` how long the statement took and `sort` the column its rows are sorted by in memory
-/// ([`sort_json`]), null as received.
+/// end, columns, rows, rowsSeen, complete, rowsAffected, ms, sort, run}`, `rows` being the rows
+/// kept, `ms` how long the statement took, `sort` the column its rows are sorted by in memory
+/// ([`sort_json`]), null as received, and `run` the number of the tab's run that made it
+/// ([`StatementOutcome::run`]), which `query.export` takes to refuse a later run's result.
 fn outcome_json(statement: usize, o: &StatementOutcome) -> Json {
     let r = &o.result;
     json!({
@@ -525,6 +526,7 @@ fn outcome_json(statement: usize, o: &StatementOutcome) -> Json {
         "rowsAffected": r.rows_affected,
         "ms": o.ms,
         "sort": sort_json(o),
+        "run": o.run,
     })
 }
 
@@ -680,6 +682,10 @@ fn apply_run(s: &mut Session, tab: TabId, id: ConnectionId, generation: &Weak<In
         q.database = current.database;
     }
     q.running = None;
+    q.runs = q.runs.saturating_add(1);
+    for o in &mut outcomes {
+        o.run = q.runs;
+    }
     q.results = outcomes;
     q.shown = q.results.len().saturating_sub(1);
     q.selection = fitting(q.selection, q.shown_result().map(|o| o.result.as_ref()));

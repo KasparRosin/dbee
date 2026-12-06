@@ -197,6 +197,11 @@ impl Tags {
         self.entry(id).filter(|e| e.visible).map(|e| e.rect)
     }
 
+    /// `id` was drawn in view and on: a click there is meant to act.
+    pub fn on(&self, id: &str) -> bool {
+        self.entry(id).is_some_and(|e| e.visible && e.enabled)
+    }
+
     /// The egui widget `id` names, when it was drawn in view, enabled, and can take the keyboard
     /// (`ui.focus`).
     pub fn focusable(&self, id: &str) -> Option<egui::Id> {

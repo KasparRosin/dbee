@@ -377,6 +377,9 @@ pub struct QueryTab {
     pub shown: usize,
     /// Why the last run stopped early: an error, or a cancel.
     pub error: Option<QueryError>,
+    /// How many runs' results the tab has been given: the last one's number, which its results
+    /// carry as [`StatementOutcome::run`].
+    pub runs: u64,
     /// The database each run starts in, made current first with the dialect's `USE` when the query
     /// connection is not known to be there already. After a run that got past it, it becomes the
     /// database the driver says the run left the connection in, so a `USE` in the text sticks to
@@ -387,7 +390,19 @@ pub struct QueryTab {
 impl QueryTab {
     /// A tab with `text` that has not run, on no connection, with no database of its own.
     pub fn new(id: TabId, title: String, text: String) -> QueryTab {
-        QueryTab { id, connection: None, title, text, running: None, selection: None, results: Vec::new(), shown: 0, error: None, database: None }
+        QueryTab {
+            id,
+            connection: None,
+            title,
+            text,
+            running: None,
+            selection: None,
+            results: Vec::new(),
+            shown: 0,
+            error: None,
+            runs: 0,
+            database: None,
+        }
     }
 
     /// The result the grid shows, when there is one.
@@ -420,6 +435,10 @@ pub struct StatementOutcome {
     pub(crate) order: Option<Arc<[u32]>>,
     /// [`Connected::session_moves`] as it was right after the statement ran.
     pub(crate) session: u64,
+    /// The number of the tab's run that made it ([`QueryTab::runs`]), so that a request made for
+    /// one result is not applied to a later run's result at the same place; 0 for a result that
+    /// did not come from a run.
+    pub run: u64,
     /// The database the query session was in right after the statement ran, as far as known;
     /// `None` for a result that did not come from a run.
     pub(crate) ran_in: Option<CurrentDatabase>,
@@ -428,7 +447,7 @@ pub struct StatementOutcome {
 impl StatementOutcome {
     /// A statement's result as received, unsorted, without its text.
     pub fn new(range: Range<usize>, result: Arc<ResultSet>, ms: u64) -> StatementOutcome {
-        StatementOutcome { range, statement: Arc::from(""), result, ms, sort: None, order: None, session: 0, ran_in: None }
+        StatementOutcome { range, statement: Arc::from(""), result, ms, sort: None, order: None, session: 0, run: 0, ran_in: None }
     }
 
     /// The same, with the text of the statement that made it.

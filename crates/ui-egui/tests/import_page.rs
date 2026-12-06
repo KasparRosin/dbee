@@ -164,7 +164,8 @@ fn the_old_rows_dim_while_the_preview_is_read_again() {
     while start.elapsed() < std::time::Duration::from_secs(20) {
         std::thread::sleep(std::time::Duration::from_millis(10));
         ui.frame();
-        let (grid, fact) = (ui.value("import-grid"), ui.value("import-facts"));
+        // One frame's grid and facts: both come from the same state of the preview.
+        let [grid, fact] = ui.values(["import-grid", "import-facts"]);
         seen.push((grid["dimmed"].clone(), fact.clone()));
         if grid["dimmed"] == json!(false) {
             break;
