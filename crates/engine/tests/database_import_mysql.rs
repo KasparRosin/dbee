@@ -546,3 +546,23 @@ fn a_file_cannot_make_the_server_read_it_otherwise_than_the_check() {
         }
     }
 }
+
+/// A new database's name that is already a database of the server: `CREATE DATABASE` fails, the
+/// import fails with the server's words, and that database is left as it was.
+#[test]
+fn an_existing_database_name_is_left_as_it_was() {
+    require_testdb!();
+    for server in servers() {
+        let mut s = on(server);
+        let (n, _drop, _one) = names(server, 1);
+        let there = &n[0];
+        dbee_testkit::mysql(server, &format!("CREATE DATABASE `{there}`; CREATE TABLE `{there}`.keep (a INT); INSERT INTO `{there}`.keep VALUES (42);"))
+            .unwrap();
+        let path = file(&s, "exists.sql");
+        std::fs::write(&path, mysqldump_file("CREATE TABLE t (a INT);\nINSERT INTO t VALUES (1);\n")).unwrap();
+        let e = import(&mut s, &path, there).unwrap_err();
+        assert_eq!((e.code(), e.data()["serverCode"].as_str()), ("server", Some("1007")), "{}: {e} {}", server.name, e.data());
+        assert_eq!(dbee_testkit::mysql(server, &format!("SELECT a FROM `{there}`.keep")).unwrap(), "42\n", "{}", server.name);
+        assert_eq!(dbee_testkit::mysql(server, &format!("SHOW TABLES FROM `{there}`")).unwrap(), "keep\n", "{}", server.name);
+    }
+}
