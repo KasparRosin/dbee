@@ -2408,3 +2408,226 @@ fn inspect_names_the_grants_and_owners_a_dump_replace_loses() {
         assert!(!lost.iter().any(|l| l["object"] == json!("sc.v")), "the view has no grants and the importer owns it: {said}");
     }
 }
+
+// ---- an archive replacing the open database ------------------------------------------------------
+
+/// dbee's own Export Database… as an archive (its default) replaces the database it was exported
+/// from after that database changed: `inspectFile` says what the archive makes and what of it the
+/// database has, with a token, nothing refused; the import given that token as `confirmed` names
+/// the `pg_restore` that ran, and the whole database equals the exported state again.
+#[test]
+fn own_archive_export_replaces_the_database_it_came_from() {
+    require_testdb!();
+    for server in [pg14(), pgnew()] {
+        let (mut s, src, _gone) = source_database(server, &WHOLE_SETUP.map(String::from));
+        let path = file(&s, &format!("own-{}.dump", server.name));
+        export(&mut s, &path, json!({ "format": "archive" }));
+        let dumped = whole_of(server, &src);
+        for sql in WHOLE_CHANGES {
+            psql_on(server, &src, sql);
+        }
+        assert_ne!(whole_of(server, &src), dumped);
+        let said = s.run_blocking("database.inspectFile", json!({ "path": path }), T).unwrap();
+        let r = &said["replaces"];
+        for name in ["sc.p", "sc.c", "sc.v", "sc.f", "sc.p_id_seq", "sc.p_name", "sc.mine", "keep.k"] {
+            assert!(r["objects"].as_array().is_some_and(|o| o.contains(&json!(name))), "{}: {name} in {said}", server.name);
+        }
+        assert!(r["existed"].as_array().unwrap().contains(&json!("sc.p")), "{said}");
+        assert_eq!(r["refused"], json!([]), "{said}");
+        let token = r["token"].as_str().unwrap_or_else(|| panic!("no token: {said}")).to_owned();
+        let done = s
+            .run_blocking("database.import", json!({ "path": path, "into": "replace", "confirmed": token }), T)
+            .unwrap_or_else(|e| panic!("{}: {e} [{}] {}", server.name, e.code(), e.data()));
+        assert_eq!((&done["into"], &done["tool"]["tool"]), (&json!("replace"), &json!("pg_restore")), "{done}");
+        assert!(done["replaced"]["objects"].as_array().unwrap().contains(&json!("keep.k")), "{done}");
+        assert_eq!(whole_of(server, &src), dumped, "{}", server.name);
+        assert_eq!(replacing(&s), None);
+        assert_eq!(s.inspect()["transfers"], json!([]));
+    }
+}
+
+/// An archive of the newest server, written by the newest `pg_dump` (a format pg_restore 14
+/// cannot read), replaces a database on PostgreSQL 14 that holds the same objects: the newest
+/// `pg_restore` writes it as SQL, and the database equals its state before it changed.
+#[test]
+fn the_newest_archive_replaces_a_database_on_14() {
+    require_testdb!();
+    let (old, new) = (pg14(), pgnew());
+    let (mut s_new, _src_new, _gone_new) = source_database(new, &WHOLE_SETUP.map(String::from));
+    let path = file(&s_new, "newest.dump");
+    export(&mut s_new, &path, json!({ "format": "archive" }));
+    let (mut s, src, _gone) = source_database(old, &WHOLE_SETUP.map(String::from));
+    let dumped = whole_of(old, &src);
+    for sql in WHOLE_CHANGES {
+        psql_on(old, &src, sql);
+    }
+    s.run_blocking("database.import", json!({ "path": path, "into": "replace" }), T)
+        .unwrap_or_else(|e| panic!("{e} [{}] {}", e.code(), e.data()));
+    assert_eq!(whole_of(old, &src), dumped);
+}
+
+/// What a plain `--clean` file is refused for, an archive is refused for too, named by
+/// `inspectFile` first and by the import, with the whole database as it was: a partition in
+/// another schema of a partitioned table the archive replaces, a sequence outside it owned by one
+/// of its columns, a view outside it that reads one of its tables.
+#[test]
+fn an_archive_replace_refuses_what_hangs_on_its_objects_outside_it() {
+    require_testdb!();
+    let pre = [
+        "CREATE TABLE sc.pt (k int, v text) PARTITION BY RANGE (k)",
+        "CREATE TABLE sc.pt1 PARTITION OF sc.pt FOR VALUES FROM (0) TO (10)",
+        "INSERT INTO sc.pt VALUES (1, 'one')",
+    ];
+    let cases: [(&str, &[&str], (&str, &str)); 3] = [
+        (
+            "outside partition",
+            &["CREATE TABLE keep.pt2 PARTITION OF sc.pt FOR VALUES FROM (10) TO (20)", "INSERT INTO sc.pt VALUES (15, 'kept')"],
+            ("keep", "pt2"),
+        ),
+        ("outside owned sequence", &["CREATE SEQUENCE sc.s_extra OWNED BY sc.p.id", "SELECT setval('sc.s_extra', 42)"], ("sc", "s_extra")),
+        ("outside view", &["CREATE VIEW keep.kv AS SELECT name FROM sc.p"], ("keep", "kv")),
+    ];
+    for server in [pg14(), pgnew()] {
+        for (what, post, (schema, name)) in cases {
+            let mut setup = WHOLE_SETUP.map(String::from).to_vec();
+            setup.extend(pre.map(String::from));
+            let (mut s, src, _gone) = source_database(server, &setup);
+            let path = file(&s, &format!("archive-{}-{}.dump", what.replace(' ', "-"), server.name));
+            pg_dump_sc(server, &src, &path, &["-Fc"]);
+            for sql in post {
+                psql_on(server, &src, sql);
+            }
+            let before = (whole_of(server, &src), more_of(server, &src));
+            let said = s.run_blocking("database.inspectFile", json!({ "path": path }), T).unwrap();
+            let refused = said["replaces"]["refused"].as_array().cloned().unwrap_or_default();
+            assert!(
+                refused.iter().any(|o| o["schema"] == json!(schema) && o["name"] == json!(name)),
+                "{} {what}: inspectFile names {schema}.{name}: {said}",
+                server.name
+            );
+            let e = import_err(&mut s, json!({ "path": path, "into": "replace" }));
+            assert_eq!(e.code(), "replaceRefused", "{} {what}: {e} {}", server.name, e.data());
+            let objects = e.data()["objects"].as_array().cloned().unwrap_or_default();
+            assert!(objects.iter().any(|o| o["schema"] == json!(schema) && o["name"] == json!(name)), "{} {what}: {}", server.name, e.data());
+            assert_eq!((whole_of(server, &src), more_of(server, &src)), before, "{} {what}", server.name);
+            assert_eq!(replacing(&s), None, "{} {what}", server.name);
+        }
+    }
+}
+
+/// A session that looks for tools only in `tools`, connected to `db` on `server`, with `home` as
+/// its one allowed folder.
+fn stub_session(server: &'static Server, db: &str, tools: PathBuf, home: &dbee_testkit::TempHome) -> TestSession {
+    let mut s = common::session_adjusted(|o| {
+        o.allowed_targets = Some(vec![("127.0.0.1".into(), server.port)]);
+        o.allowed_dirs = Some(vec![home.home.clone()]);
+    });
+    s.set_tool_dirs(vec![tools]);
+    let mut config = server_config(server);
+    config.database = db.to_owned();
+    let id = save(&mut s, config, Some(pw()));
+    open(&mut s, json!({ "id": id }));
+    s
+}
+
+/// A stand-in `pg_restore` that counts its runs in `count` beside it and runs `script` with the
+/// run's number in `$n`; `first.sql` beside it is what the real `pg_restore --clean --if-exists`
+/// of the server's major writes for `archive`.
+fn counting_restore(server: &Server, archive: &Path, script: &str) -> PathBuf {
+    let counted = format!(
+        "d=\"$(dirname \"$0\")\"\nn=$(cat \"$d/count\" 2>/dev/null || echo 0)\nn=$((n+1))\necho $n > \"$d/count\"\n{script}"
+    );
+    let tools = stub_set(&counted, 0o755);
+    let set = found_major(&search(&ToolEnv::of_this_machine(Vec::new(), Vec::new()), ToolFamily::Postgres), ToolFamily::Postgres, server.major())
+        .unwrap_or_else(|| panic!("no pg_restore {} on this machine", server.major()));
+    let out = Command::new(set.path_of("pg_restore"))
+        .args(["--clean", "--if-exists", "-f"])
+        .arg(tools.join("first.sql"))
+        .arg(archive)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    tools
+}
+
+/// The runs a [`counting_restore`] made, at most `at_least` waited for 20 s.
+fn runs_reach(tools: &Path, at_least: u32) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        let n: u32 = std::fs::read_to_string(tools.join("count")).ok().and_then(|t| t.trim().parse().ok()).unwrap_or(0);
+        if n >= at_least {
+            return;
+        }
+        assert!(std::time::Instant::now() < deadline, "pg_restore ran {n} times, not {at_least}");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+/// An archive replace runs `pg_restore` twice: once to learn what the archive makes, once for the
+/// run inside the transaction. Whatever goes wrong with either run leaves the whole database as it
+/// was: a second output that names an object the first did not (refused before it runs), a
+/// `pg_restore` that fails or is killed partway through its first or second output (`toolFailed`),
+/// and a cancel while either run writes (`cancelled`, without waiting for the tool). A stand-in
+/// that writes the real output both times replaces.
+#[test]
+fn whatever_befalls_either_pg_restore_run_the_database_stays_as_it_was() {
+    require_testdb!();
+    // `half`: the first half of the real output, through the drops and into the first CREATEs.
+    let half = "head -c $(( $(wc -c < \"$d/first.sql\") / 2 )) \"$d/first.sql\"";
+    let cases: Vec<(&str, String, &str, u32)> = vec![
+        (
+            "second names more",
+            "if [ $n = 1 ]; then cat \"$d/first.sql\"; else sed 's/^CREATE TABLE sc.c /DROP TABLE IF EXISTS keep.k;\\nCREATE TABLE sc.c /' \"$d/first.sql\"; fi\n".to_owned(),
+            "dumpRefused",
+            0,
+        ),
+        ("first fails", format!("{half}\necho 'pg_restore: error: bad block' >&2\nexit 1\n"), "toolFailed", 0),
+        ("first killed", format!("{half}\nkill -9 $$\n"), "toolFailed", 0),
+        ("first cancelled", format!("{half}\nexec sleep 60\n"), "cancelled", 1),
+        (
+            "second fails",
+            format!("if [ $n = 1 ]; then cat \"$d/first.sql\"; exit 0; fi\n{half}\necho 'pg_restore: error: bad block' >&2\nexit 1\n"),
+            "toolFailed",
+            0,
+        ),
+        ("second killed", format!("if [ $n = 1 ]; then cat \"$d/first.sql\"; exit 0; fi\n{half}\nkill -9 $$\n"), "toolFailed", 0),
+        ("second cancelled", format!("if [ $n = 1 ]; then cat \"$d/first.sql\"; exit 0; fi\n{half}\nexec sleep 60\n"), "cancelled", 2),
+    ];
+    for server in [pg14(), pgnew()] {
+        let (_s, src, _gone) = source_database(server, &WHOLE_SETUP.map(String::from));
+        let home = dbee_testkit::temp_home(None, None);
+        let archive = home.home.join("sc.dump");
+        pg_dump_sc(server, &src, &archive, &["-Fc"]);
+        let dumped = whole_of(server, &src);
+        for sql in WHOLE_CHANGES {
+            psql_on(server, &src, sql);
+        }
+        let before = whole_of(server, &src);
+        for (what, script, code, cancel_at) in &cases {
+            let tools = counting_restore(server, &archive, script);
+            let mut s = stub_session(server, &src, tools.clone(), &home);
+            let job = started(&mut s, json!({ "path": archive, "into": "replace" }));
+            if *cancel_at > 0 {
+                runs_reach(&tools, *cancel_at);
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                let asked = std::time::Instant::now();
+                s.run_blocking("import.cancel", json!({ "job": job.0 }), T).unwrap();
+                let e = s.wait(job, T).unwrap_err();
+                assert_eq!(e.code(), *code, "{} {what}: {e} {}", server.name, e.data());
+                assert!(asked.elapsed() < std::time::Duration::from_secs(10), "{} {what}: the cancel waited for the tool", server.name);
+            } else {
+                let e = s.wait(job, T).unwrap_err();
+                assert_eq!(e.code(), *code, "{} {what}: {e} {}", server.name, e.data());
+            }
+            assert_eq!(whole_of(server, &src), before, "{} {what}", server.name);
+            assert_eq!(replacing(&s), None, "{} {what}", server.name);
+            assert_eq!(s.inspect()["transfers"], json!([]), "{} {what}", server.name);
+        }
+        let tools = counting_restore(server, &archive, "cat \"$d/first.sql\"\n");
+        let mut s = stub_session(server, &src, tools.clone(), &home);
+        s.run_blocking("database.import", json!({ "path": archive, "into": "replace" }), T)
+            .unwrap_or_else(|e| panic!("{}: {e} [{}] {}", server.name, e.code(), e.data()));
+        assert_eq!(std::fs::read_to_string(tools.join("count")).unwrap().trim(), "2", "{}", server.name);
+        assert_eq!(whole_of(server, &src), dumped, "{}", server.name);
+    }
+}
