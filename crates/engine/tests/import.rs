@@ -532,3 +532,41 @@ fn import_cancel_writes_nothing() {
     drop(held);
     assert_eq!(q(&t, &format!("SELECT count(*) FROM {schema}.{table}")), "0");
 }
+
+#[test]
+fn closing_the_tab_of_a_running_import_asks_and_stops_it() {
+    let _db = dbee_testkit::require_testdb!();
+    let t = common::pg14_target();
+    let (schema, table, _guard) = notes(&t);
+    let (_dir, path) = file("c.csv", b"code\nA1\nB2\n");
+    // Another session holds the table, so the import waits at its INSERT.
+    let held = dbee_testkit::hold(t.server().unwrap(), &format!("LOCK TABLE {schema}.{table} IN EXCLUSIVE MODE")).unwrap();
+    let mut s = connected_to(&t);
+    let tab = tab_of(&run(&mut s, "table.import", json!({ "schema": schema, "table": table, "dialog": true })));
+    let job = match s.execute("table.import", json!({ "tab": tab, "path": path })) {
+        Ok(dbee_engine::Outcome::Started(job)) => job,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(s.inspect()["import"]["running"], json!(job), "the tab names its import");
+    common::until_sql(
+        &t,
+        &format!("SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE 'INSERT INTO%{table}%'"),
+        "1",
+        "the import to wait",
+    );
+    let e = s.run_blocking("tab.close", json!({ "tab": tab }), common::T).unwrap_err();
+    assert_eq!(e.code(), "needsConfirm", "{e}");
+    let data = e.data();
+    assert_eq!(data["what"], "closeLoses", "{data}");
+    assert_eq!(data["losses"], json!([{ "what": "transferRunning", "job": job, "kind": "import", "file": path }]), "{data}");
+    // Nothing is stopped before the answer; a wrong token asks again.
+    assert_eq!(s.inspect()["import"]["running"], json!(job));
+    let again = s.run_blocking("tab.close", json!({ "tab": tab, "confirm": "0000000000000000" }), common::T).unwrap_err();
+    assert_eq!(again.code(), "needsConfirm");
+    run(&mut s, "tab.close", json!({ "tab": tab, "confirm": data["confirm"] }));
+    assert_eq!(s.inspect()["import"], Json::Null, "the tab is closed");
+    let e = s.wait(job, common::T).unwrap_err();
+    assert_eq!(e.code(), "cancelled", "{e}");
+    drop(held);
+    assert_eq!(q(&t, &format!("SELECT count(*) FROM {schema}.{table}")), "0");
+}
