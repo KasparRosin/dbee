@@ -160,7 +160,7 @@ async fn into_new(
             // The executor's ROLLBACK may not have reached the server: ending the session rolls
             // back whatever it left open before the failure is reported.
             conn.close().await;
-            return Err(exec_failed(e, &plan.path));
+            return Err(exec_failed(e, &plan.path, MadeBy { tool: "pg_dump".into(), version: None }));
         }
     };
     progress.bytes.store(std::fs::metadata(&plan.path).map(|m| m.len()).unwrap_or(0), Ordering::Relaxed);
@@ -190,12 +190,11 @@ async fn column(conn: &dyn Connection, sql: &str) -> Result<Vec<String>, EngineE
     Ok(r.rows.into_iter().filter_map(|row| row.into_iter().next().flatten()).collect())
 }
 
-/// An executor's error as the command answers it.
-fn exec_failed(e: ExecError, path: &std::path::Path) -> EngineError {
+/// An executor's error as the command answers it; `made_by`, the tool that made the file.
+pub(super) fn exec_failed(e: ExecError, path: &std::path::Path, made_by: MadeBy) -> EngineError {
     let message = e.to_string();
     match e {
-        ExecError::Incomplete => DatabaseError::DumpIncomplete { made_by: MadeBy { tool: "pg_dump".into(), version: None } }
-            .into_error(format!("{message}; nothing was imported.")),
+        ExecError::Incomplete => DatabaseError::DumpIncomplete { made_by }.into_error(format!("{message}; nothing was imported.")),
         ExecError::Read(os) => read_failed(path.to_owned(), os),
         ExecError::Split(e) => {
             let line = match &e {

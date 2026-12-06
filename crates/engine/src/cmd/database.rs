@@ -16,6 +16,7 @@ mod import;
 mod inspect;
 mod my_export;
 mod sqlite_export;
+mod sqlite_import;
 mod tools;
 
 use dbee_config::DbKind;
@@ -704,7 +705,7 @@ fn import(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
     let path = needed_path(s, params, "path")?;
     let into = p::opt_one_of(params, "into", &["new", "replace"])?.ok_or_else(|| bad("`into` is required (\"new\" or \"replace\")"))?;
     let name = p::opt_str(params, "name")?.map(str::to_owned);
-    transfer_path(s, params, "file")?;
+    let file = transfer_path(s, params, "file")?;
     tables_param(params, "tables")?;
     let keep_owners = p::bool_or(params, "keepOwners", false)?;
     // Armed, the fake runs from here on: after every real refusal.
@@ -717,6 +718,10 @@ fn import(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
         let name = name.ok_or_else(|| bad("`name` is required for a new database"))?;
         import::check_name(&name)?;
         return import::start(s, import::NewDatabase { connection: id, path, name, keep_owners });
+    }
+    if kind == Some(DbKind::Sqlite) && into == "new" {
+        let file = file.ok_or_else(|| bad("`file` is required for a new SQLite database file (an absolute path)"))?;
+        return sqlite_import::start(s, sqlite_import::NewFile { connection: id, path, file });
     }
     Err(comes_later())
 }

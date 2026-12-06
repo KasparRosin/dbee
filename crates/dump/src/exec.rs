@@ -78,6 +78,18 @@ impl Filter for PostgresFilter<'_> {
     }
 }
 
+/// The SQLite allowlist: what the `sqlite3` shell's `.dump` and dbee's own export write.
+pub struct SqliteFilter;
+
+impl Filter for SqliteFilter {
+    fn statement(&mut self, st: &Statement) -> Verdict {
+        dbee_sql::dumpfilter::sqlite::statement(st)
+    }
+    fn line(&mut self, l: &Line) -> Verdict {
+        dbee_sql::dumpfilter::sqlite::line(l)
+    }
+}
+
 /// One run of a file on a connection.
 pub struct Exec<'a> {
     /// dbee's own connection to the target (`Purpose::Transfer`); its dialect picks the guard.
