@@ -419,18 +419,7 @@ async fn open(t: &Target<'_>, tls: &Tls, runtime: &Handle) -> Result<PgConnectio
     let route = Route { host: cfg.host.clone(), way };
     let canceller = Canceller { token: client.cancel_token(), tls: tls.clone(), over_tls, route, on_its_way: Arc::default(), asked: Arc::default() };
     let check_due = AtomicBool::new(false);
-    Ok(PgConnection {
-        client,
-        lock: Mutex::new(()),
-        info,
-        closed,
-        canceller,
-        read_only: cfg.read_only,
-        check_due,
-        visible_schemas,
-        status,
-        task,
-    })
+    Ok(PgConnection { client, lock: Mutex::new(()), info, closed, canceller, read_only: cfg.read_only, check_due, visible_schemas, status, task })
 }
 
 /// Connects to the addresses `host` gives, in turn, as tokio-postgres does (TLS still checks
