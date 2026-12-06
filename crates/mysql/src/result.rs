@@ -877,7 +877,7 @@ pub(crate) mod tests {
     }
 
     /// Everything a stream sent.
-    async fn sent(rx: &mut tokio::sync::mpsc::Receiver<RowsMsg>) -> Vec<RowsMsg> {
+    async fn sent(rx: &mut dbee_driver::transfer::RowsIn) -> Vec<RowsMsg> {
         let mut all = Vec::new();
         while let Some(msg) = rx.recv().await {
             all.push(msg);

@@ -5,10 +5,10 @@
 //! driver implements.
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use dbee_core::{Cell, Column};
-use tokio::sync::mpsc;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError, mpsc};
 
 use crate::DbError;
 
@@ -19,6 +19,10 @@ pub const BATCH_ROWS: usize = 1_000;
 pub const BATCH_BYTES: usize = 4 * 1024 * 1024;
 /// The most messages a stream has sent that the reader has not taken yet; the driver waits there.
 pub const BATCHES_IN_FLIGHT: usize = 4;
+/// The most bytes, counted with [`row_cost`], the batches a stream has sent and the reader has not
+/// taken yet may hold together; the driver waits there too. A batch larger than this is sent only
+/// into an empty channel, so at most one such batch waits.
+pub const BYTES_IN_FLIGHT: usize = BATCHES_IN_FLIGHT * BATCH_BYTES;
 
 /// What a stream sends: its columns once, first, then its rows in batches.
 #[derive(Debug, Clone, PartialEq)]
@@ -27,22 +31,60 @@ pub enum RowsMsg {
     Batch(Vec<Vec<Cell>>),
 }
 
+impl RowsMsg {
+    /// What it holds against [`BYTES_IN_FLIGHT`]: a batch's rows as [`row_cost`] counts them, the
+    /// columns nothing.
+    fn cost(&self) -> usize {
+        match self {
+            RowsMsg::Columns(_) => 0,
+            RowsMsg::Batch(rows) => {
+                rows.iter().fold(0usize, |sum, row| sum.saturating_add(row_cost(row.iter().map(|c| c.as_ref().map(String::len)))))
+            }
+        }
+    }
+}
+
+/// A message and the share of [`BYTES_IN_FLIGHT`] it holds until the reader takes it.
+type Held = (RowsMsg, Option<OwnedSemaphorePermit>);
+
 /// Where a driver streams a statement's rows: a channel holding at most [`BATCHES_IN_FLIGHT`]
-/// messages, so a writer that is behind holds the driver back (and through it the server).
+/// messages and [`BYTES_IN_FLIGHT`], so a writer that is behind holds the driver back (and through
+/// it the server).
 #[derive(Debug, Clone)]
-pub struct RowsOut(mpsc::Sender<RowsMsg>);
+pub struct RowsOut {
+    tx: mpsc::Sender<Held>,
+    bytes: Arc<Semaphore>,
+}
+
+/// The reader's end of a [`RowsOut`]: a message's bytes are free for the driver once it is taken.
+#[derive(Debug)]
+pub struct RowsIn {
+    rx: mpsc::Receiver<Held>,
+    bytes: Arc<Semaphore>,
+}
+
+/// The permits a message of `cost` takes: its cost, at most the whole budget.
+fn permits(cost: usize) -> u32 {
+    u32::try_from(cost.min(BYTES_IN_FLIGHT)).unwrap_or(u32::MAX)
+}
 
 impl RowsOut {
     /// A stream's end and the reader's.
-    pub fn channel() -> (RowsOut, mpsc::Receiver<RowsMsg>) {
+    pub fn channel() -> (RowsOut, RowsIn) {
         let (tx, rx) = mpsc::channel(BATCHES_IN_FLIGHT);
-        (RowsOut(tx), rx)
+        let bytes = Arc::new(Semaphore::new(BYTES_IN_FLIGHT));
+        (RowsOut { tx, bytes: Arc::clone(&bytes) }, RowsIn { rx, bytes })
     }
 
-    /// Sends `msg`, waiting while the reader is [`BATCHES_IN_FLIGHT`] behind. A reader that is gone
-    /// (its writer failed, or the transfer stopped) is [`DbError::Cancelled`]: the stream stops.
+    /// Sends `msg`, waiting while the reader is [`BATCHES_IN_FLIGHT`] or [`BYTES_IN_FLIGHT`]
+    /// behind. A reader that is gone (its writer failed, or the transfer stopped) is
+    /// [`DbError::Cancelled`]: the stream stops.
     pub async fn send(&self, msg: RowsMsg) -> Result<(), DbError> {
-        self.0.send(msg).await.map_err(|_| DbError::Cancelled)
+        let permit = match permits(msg.cost()) {
+            0 => None,
+            n => Some(Arc::clone(&self.bytes).acquire_many_owned(n).await.map_err(|_| DbError::Cancelled)?),
+        };
+        self.tx.send((msg, permit)).await.map_err(|_| DbError::Cancelled)
     }
 
     /// [`RowsOut::send`] from a thread that may block (a driver stepping on `spawn_blocking`, as
@@ -50,20 +92,73 @@ impl RowsOut {
     /// asks `stopped` every millisecond: once it says so, the send gives up with
     /// [`DbError::Cancelled`], so a cancel stops a stream also while nothing is read.
     pub fn blocking_send(&self, msg: RowsMsg, stopped: &dyn Fn() -> bool) -> Result<(), DbError> {
-        let mut msg = msg;
+        let wait = || {
+            if stopped() {
+                return Err(DbError::Cancelled);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            Ok(())
+        };
+        let permit = match permits(msg.cost()) {
+            0 => None,
+            n => loop {
+                match Arc::clone(&self.bytes).try_acquire_many_owned(n) {
+                    Ok(p) => break Some(p),
+                    Err(TryAcquireError::Closed) => return Err(DbError::Cancelled),
+                    Err(TryAcquireError::NoPermits) => wait()?,
+                }
+            },
+        };
+        let mut held = (msg, permit);
         loop {
-            match self.0.try_send(msg) {
+            match self.tx.try_send(held) {
                 Ok(()) => return Ok(()),
                 Err(mpsc::error::TrySendError::Closed(_)) => return Err(DbError::Cancelled),
                 Err(mpsc::error::TrySendError::Full(back)) => {
-                    if stopped() {
-                        return Err(DbError::Cancelled);
-                    }
-                    msg = back;
-                    std::thread::sleep(std::time::Duration::from_millis(1));
+                    wait()?;
+                    held = back;
                 }
             }
         }
+    }
+}
+
+impl RowsIn {
+    /// The next message; `None` once the stream ended and everything was taken.
+    pub async fn recv(&mut self) -> Option<RowsMsg> {
+        self.rx.recv().await.map(|(msg, _)| msg)
+    }
+
+    /// [`RowsIn::recv`] from a thread that may block, never from inside an async task.
+    pub fn blocking_recv(&mut self) -> Option<RowsMsg> {
+        self.rx.blocking_recv().map(|(msg, _)| msg)
+    }
+
+    /// The next message if one is waiting.
+    pub fn try_recv(&mut self) -> Result<RowsMsg, mpsc::error::TryRecvError> {
+        self.rx.try_recv().map(|(msg, _)| msg)
+    }
+
+    /// The messages waiting.
+    pub fn len(&self) -> usize {
+        self.rx.len()
+    }
+
+    /// Whether no message waits.
+    pub fn is_empty(&self) -> bool {
+        self.rx.is_empty()
+    }
+
+    /// The bytes of [`BYTES_IN_FLIGHT`] the waiting messages hold.
+    pub fn bytes_waiting(&self) -> usize {
+        BYTES_IN_FLIGHT.saturating_sub(self.bytes.available_permits())
+    }
+}
+
+impl Drop for RowsIn {
+    /// A driver waiting for room in [`BYTES_IN_FLIGHT`] learns that nobody reads any more.
+    fn drop(&mut self) {
+        self.bytes.close();
     }
 }
 
@@ -348,6 +443,48 @@ mod tests {
         assert_eq!(rx.len(), BATCHES_IN_FLIGHT);
         drop(rx);
         assert_eq!(out.blocking_send(RowsMsg::Batch(Vec::new()), &|| false), Err(DbError::Cancelled));
+    }
+
+    /// The bound is in bytes as well as messages: batches of large rows hold the driver back while
+    /// the channel still has room for more messages.
+    #[test]
+    fn the_byte_budget_holds_the_sender_back() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        rt.block_on(async {
+            let (out, mut rx) = RowsOut::channel();
+            let seven_mib = "s".repeat(7 * 1024 * 1024);
+            let batch = |text: &str| RowsMsg::Batch(vec![vec![Some(text.to_owned())]]);
+            let soon = std::time::Duration::from_millis(200);
+            out.send(RowsMsg::Columns(Vec::new())).await.unwrap();
+            out.send(batch(&seven_mib)).await.unwrap();
+            out.send(batch(&seven_mib)).await.unwrap();
+            assert!(rx.bytes_waiting() > 14 * 1024 * 1024 && rx.bytes_waiting() <= BYTES_IN_FLIGHT, "{}", rx.bytes_waiting());
+            // Three messages wait, one more would fit by count, but not by bytes.
+            assert!(tokio::time::timeout(soon, out.send(batch(&seven_mib))).await.is_err(), "the third batch waits");
+            assert_eq!(rx.len(), 3);
+            assert!(matches!(rx.recv().await, Some(RowsMsg::Columns(_))));
+            assert!(tokio::time::timeout(soon, out.send(batch(&seven_mib))).await.is_err(), "the columns freed no bytes");
+            assert!(matches!(rx.recv().await, Some(RowsMsg::Batch(_))));
+            assert_eq!(tokio::time::timeout(soon, out.send(batch(&seven_mib))).await, Ok(Ok(())), "a batch taken makes room");
+            // A batch larger than the whole budget goes only into a channel without bytes waiting.
+            let huge = "h".repeat(BYTES_IN_FLIGHT + 1);
+            assert!(tokio::time::timeout(soon, out.send(batch(&huge))).await.is_err());
+            while rx.try_recv().is_ok() {}
+            assert_eq!(rx.bytes_waiting(), 0);
+            assert_eq!(tokio::time::timeout(soon, out.send(batch(&huge))).await, Ok(Ok(())));
+            assert_eq!(rx.bytes_waiting(), BYTES_IN_FLIGHT);
+            // The blocking send waits for bytes too, and a stop or a reader gone ends the wait.
+            assert_eq!(out.blocking_send(batch(&seven_mib), &|| true), Err(DbError::Cancelled));
+            let waiting = tokio::spawn({
+                let out = out.clone();
+                let seven_mib = seven_mib.clone();
+                async move { out.send(RowsMsg::Batch(vec![vec![Some(seven_mib)]])).await }
+            });
+            tokio::task::yield_now().await;
+            drop(rx);
+            assert_eq!(tokio::time::timeout(soon, waiting).await.unwrap().unwrap(), Err(DbError::Cancelled));
+            assert_eq!(out.blocking_send(batch(&seven_mib), &|| false), Err(DbError::Cancelled));
+        });
     }
 
     #[test]

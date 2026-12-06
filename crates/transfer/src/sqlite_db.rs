@@ -408,7 +408,7 @@ fn write_inserts<W: Write>(
     pending: &str,
     head: &str,
     encoding: Encoding,
-    rx: &mut tokio::sync::mpsc::Receiver<RowsMsg>,
+    rx: &mut dbee_driver::transfer::RowsIn,
     progress: &Progress,
     stopped: &dyn Fn() -> bool,
 ) -> Result<(u64, u64), DumpError> {

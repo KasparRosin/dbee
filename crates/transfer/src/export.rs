@@ -13,10 +13,9 @@ use dbee_core::formats::csv::{CsvOptions, CsvWriter};
 use dbee_core::formats::json::JsonWriter;
 use dbee_core::formats::jsonl::JsonLinesWriter;
 use dbee_core::{Cell, Column, ColumnInfo};
-use dbee_driver::transfer::{Progress, RowsMsg};
+use dbee_driver::transfer::{Progress, RowsIn, RowsMsg};
 use dbee_sql::Dialect;
 use dbee_sql::export::{InsertError, InsertWriter};
-use tokio::sync::mpsc::Receiver;
 
 /// The format a file is written in.
 #[derive(Clone, Debug, PartialEq)]
@@ -183,7 +182,7 @@ pub enum Ended {
 /// thread may wait (`spawn_blocking`). A write that fails ends it with that error, as does a value
 /// the format cannot write (kind `InvalidData`); the caller then drops `rx`, and the stream ends.
 pub fn write_rows<W: Write>(
-    rx: &mut Receiver<RowsMsg>,
+    rx: &mut RowsIn,
     out: &mut W,
     format: Format,
     progress: &Progress,
@@ -262,10 +261,11 @@ mod tests {
     }
 
     /// The writer's view of a stream that sends `msgs` and ends.
-    fn stream(msgs: Vec<RowsMsg>) -> Receiver<RowsMsg> {
-        let (tx, rx) = tokio::sync::mpsc::channel(msgs.len().max(1));
+    fn stream(msgs: Vec<RowsMsg>) -> RowsIn {
+        assert!(msgs.len() <= dbee_driver::transfer::BATCHES_IN_FLIGHT, "the channel holds them all");
+        let (tx, rx) = RowsOut::channel();
         for m in msgs {
-            tx.try_send(m).unwrap();
+            tx.blocking_send(m, &|| false).unwrap();
         }
         rx
     }
