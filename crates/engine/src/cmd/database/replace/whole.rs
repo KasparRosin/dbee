@@ -59,7 +59,7 @@ use super::{Replace, column, lit, refused, rows};
 use crate::Json;
 use crate::cmd::database::import::{self, exec_failed, restore_failed, restore_start};
 use crate::cmd::database::inspect::read_failed;
-use crate::cmd::database::{Dependent, FileStamp, Gone, LeftOut, Lost, MadeBy, REPLACES_LISTED, gone_words};
+use crate::cmd::database::{Dependent, Gone, LeftOut, Lost, MadeBy, REPLACES_LISTED, gone_words};
 use crate::jobs::Stop;
 use crate::transfers::side::SideConnect;
 use crate::transfers::{Failed, cancelled, db_failed};

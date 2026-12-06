@@ -42,7 +42,7 @@ use serde_json::json;
 
 use super::import::exec_failed;
 use super::inspect::read_failed;
-use super::{DatabaseError, Dependent, FileStamp, ForeignKeyFails, MadeBy};
+use super::{DatabaseError, Dependent, ForeignKeyFails, MadeBy};
 use crate::jobs::Stop;
 use crate::transfers::side::SideConnect;
 use crate::transfers::{Failed, Started, TransferFrom, TransferKind, Words, cancelled, db_failed};
