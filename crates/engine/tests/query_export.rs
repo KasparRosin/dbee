@@ -1084,7 +1084,8 @@ fn a_sql_rerun_in_a_zone_that_turns_its_clocks_back_names_its_timestamp_columns(
         let src = unique("qexport_twice_rerun");
         let _src = scratch_table(t, &src, "CREATE TABLE {t} (id INT PRIMARY KEY, ts TIMESTAMP NULL)");
         q(t, &format!("SET time_zone = '+00:00'; INSERT INTO scratch.{src} VALUES (1, '2026-10-25 00:30:00'); SELECT 1"));
-        let select = format!("SELECT b.id, s.ts FROM {}.big_rows b JOIN scratch.{src} s ON s.id = 1 WHERE b.id <= 10001 ORDER BY b.id", t.schema("shop"));
+        let select =
+            format!("SELECT b.id, s.ts FROM {}.big_rows b JOIN scratch.{src} s ON s.id = 1 WHERE b.id <= 10001 ORDER BY b.id", t.schema("shop"));
         let folder = Folder::new();
         for (zone, said) in [("Europe/Tallinn", 1), ("+02:00", 0)] {
             query(s, &format!("SET time_zone = '{zone}'"));
