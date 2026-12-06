@@ -5,7 +5,8 @@
 
 mod common;
 
-use common::{Ui, connected_to_target};
+use common::{Setup, Ui, config_of, connected_to_target};
+use dbee_ui_egui::DbeeApp;
 use dbee_testkit::{DropAtEnd, Kind, TestTarget};
 use serde_json::json;
 
@@ -213,7 +214,8 @@ fn the_same_key_with_stop_writes_nothing_and_names_the_row() {
     ui.click("import-run");
     ui.until("the band", |ui| ui.tag("import-band").is_some_and(|t| t["value"]["heading"] == json!("Nothing was imported")));
     let message = ui.value("import-band")["message"].clone();
-    assert!(message.as_str().is_some_and(|m| m.contains("Row 2")), "the row named: {message}");
+    assert!(message.as_str().is_some_and(|m| m.starts_with("Row 2")), "the row named: {message}");
+    assert!(message.as_str().is_some_and(|m| !m.to_lowercase().contains("nothing was imported")), "said once, by the heading: {message}");
     assert_eq!(import_tabs(&mut ui).len(), 1, "the page stays");
     assert_eq!(rows_of(&t, &made), before, "the table as it was");
 }
@@ -422,4 +424,67 @@ fn a_key_whose_values_repeat_is_said_on_its_column() {
     assert!(!enabled(&mut ui, "import-run"), "IMPORT off");
     let there = t.sql(&format!("SELECT count(*) FROM pg_tables WHERE schemaname = 'scratch' AND tablename = '{}'", made.name)).unwrap();
     assert_eq!(there.trim(), "0", "nothing made");
+}
+
+/// Whether `made` is a table on `t`.
+fn exists(t: &TestTarget, made: &Made<'_>) -> bool {
+    let (schema, name) = (made.schema, &made.name);
+    let sql = match t.kind() {
+        Kind::Postgres => format!("SELECT count(*) FROM pg_tables WHERE schemaname = '{schema}' AND tablename = '{name}'"),
+        Kind::Sqlite => format!("SELECT count(*) FROM sqlite_master WHERE name = '{name}'"),
+        _ => format!("SELECT count(*) FROM information_schema.tables WHERE table_schema = '{schema}' AND table_name = '{name}'"),
+    };
+    t.sql(&sql).unwrap().trim() != "0"
+}
+
+/// A new table whose key, `code`, has no value in row 18,000 when the import reads the file, past
+/// what the import's own scan reads first (about 100 KB here): the import fails, the band names the row and the column in the engine's words,
+/// says once that nothing was imported, the page stays, and no table is left, on each family.
+#[test]
+fn a_key_value_missing_far_into_the_file_names_its_row_and_leaves_no_table() {
+    let db = dbee_testkit::require_testdb!();
+    // The file as the preview reads it, every key there; then, before IMPORT, the last row's
+    // key gone, as when the file is changed between the two.
+    let mut whole = String::from("code,name\n");
+    for n in 1..18_000 {
+        whole.push_str(&format!("c{n},item {n}\n"));
+    }
+    let text = format!("{whole}c18000,the last\n");
+    let changed = format!("{whole},the last\n");
+    for t in families(db) {
+        let at = t.name();
+        let made = scratch_name(&t, "imp_new");
+        let mut config = config_of(&t);
+        if matches!(t.kind(), Kind::MySql | Kind::MariaDb) {
+            config.database = "scratch".into();
+        }
+        let make: common::MakeApp = Box::new(|mut session, rx| {
+            session.set_scan_bytes(100_000);
+            DbeeApp::new(session, Some(rx))
+        });
+        let mut ui = Ui::connected_with(db, Setup { size: SIZE, config: Some(config), app: Some(make), ..Setup::default() });
+        ui.execute("schema.importNewTable", json!({ "schema": made.schema, "dialog": true }));
+        ui.frame();
+        ui.until("the new-table page", |ui| ui.tag("import-file").is_some());
+        let path = ui.home.home.join(format!("{}.csv", made.name));
+        std::fs::write(&path, &text).unwrap();
+        read_file(&mut ui, &path);
+        ui.click("newtable-key-0");
+        ui.until("the key on `code`", |ui| {
+            ui.document()["import"]["draft"]["newTable"]["columns"][0]["key"] == json!(true) && ui.document()["import"]["previewing"].is_null()
+        });
+        ui.frame();
+        assert!(ui.tag("newtable-col-problem-0").is_none(), "{at}: every key there in the file read");
+        std::fs::write(&path, &changed).unwrap();
+        ui.click("import-run");
+        ui.until("the band", |ui| ui.tag("import-band").is_some_and(|t| t["value"]["heading"] == json!("Nothing was imported")));
+        assert_eq!(
+            ui.value("import-band")["message"],
+            json!("Row 18000: code: has no value, and the table's key needs one in every row."),
+            "{at}"
+        );
+        assert_eq!(import_tabs(&mut ui).len(), 1, "{at}: the page stays");
+        ui.until("IMPORT back", |ui| enabled(ui, "import-run"));
+        assert!(!exists(&t, &made), "{at}: no table left");
+    }
 }

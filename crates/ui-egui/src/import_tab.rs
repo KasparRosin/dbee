@@ -1087,7 +1087,7 @@ pub(crate) fn ended(app: &mut DbeeApp, params: &Json, result: &Result<Json, Engi
         }
         Err(e) if e.code() == "cancelled" => {}
         Err(e) => {
-            app.view.imports.entry(id).or_default().failed = Some(crate::app::reason(e));
+            app.view.imports.entry(id).or_default().failed = Some(said_once(&crate::app::reason(e)));
             if app.session.state().active != Some(id) {
                 let text = Words::from("The import into ").name(table.name.as_str()).plain(" failed. Nothing was imported.");
                 app.post_afresh(Notice::new(Kind::Error, text).stays());
@@ -1095,6 +1095,19 @@ pub(crate) fn ended(app: &mut DbeeApp, params: &Json, result: &Result<Json, Engi
         }
     }
     true
+}
+
+/// The engine's words for a failed import under the band `Nothing was imported`, without their
+/// own closing `Nothing was imported.` (or `; nothing was imported.`): the heading says it.
+fn said_once(message: &str) -> String {
+    let m = message.trim_end();
+    if let Some(rest) = m.strip_suffix(" Nothing was imported.") {
+        rest.to_owned()
+    } else if let Some(rest) = m.strip_suffix("; nothing was imported.") {
+        format!("{rest}.")
+    } else {
+        m.to_owned()
+    }
 }
 
 /// `Imported 1,204 rows into prices: 1,180 added, 24 updated.`; without a key (`keyed` false)
@@ -1475,6 +1488,14 @@ mod tests {
         assert_eq!(imported(&done, "prices", false), Words::from("Imported 1,204 rows into ").name("prices").plain("."));
         let one = json!({ "rows": 1, "inserted": 0, "updated": 0, "skipped": 1 });
         assert_eq!(imported(&one, "prices", true).to_string(), "Imported 1 row into prices: 0 added, 1 skipped.");
+    }
+
+    /// A failure's words drop their own `Nothing was imported.`, which the band's heading says.
+    #[test]
+    fn a_failure_says_nothing_was_imported_once() {
+        assert_eq!(said_once("Row 2: s.t already has a row with id 2. Nothing was imported."), "Row 2: s.t already has a row with id 2.");
+        assert_eq!(said_once("The connection was lost at row 812; nothing was imported."), "The connection was lost at row 812.");
+        assert_eq!(said_once("Row 2: an earlier row has id 7 too. No table was made."), "Row 2: an earlier row has id 7 too. No table was made.");
     }
 
     /// The scan stopped before the end: the rows are not counted; past the preview, the bottom
