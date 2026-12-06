@@ -172,3 +172,28 @@ fn open_database_asks_once_for_every_loss() {
     assert_eq!(r["connection"]["database"], "postgres", "{r}");
     assert_eq!(only(&s)["transaction"], Json::Null);
 }
+
+/// The question's `confirm` answers it only while the losses pending are the ones it listed: a
+/// transaction begun between the question and the answer asks again, and the question then says
+/// that opening rolls it back.
+#[test]
+fn open_database_confirm_holds_only_for_the_losses_it_listed() {
+    require_testdb!();
+    let mut s = session();
+    open(&mut s, json!({ "config": pg14_config(), "password": pw() }));
+    s.execute("tab.newQuery", json!({ "text": "select 1" })).unwrap();
+    let e = s.run_blocking("connection.openDatabase", json!({ "database": "postgres" }), T).unwrap_err();
+    let token = e.data()["confirm"].as_str().unwrap().to_owned();
+    // A transaction begins before the answer comes.
+    s.execute("tab.newQuery", json!({ "text": "BEGIN" })).unwrap();
+    s.run_blocking("query.run", json!({}), T).unwrap();
+    let e = s.run_blocking("connection.openDatabase", json!({ "database": "postgres", "confirm": token }), T).unwrap_err();
+    assert_eq!(e.data()["what"], "closeLoses", "{e}");
+    assert!(e.to_string().contains("Opening postgres rolls it back."), "{e}");
+    assert_eq!(only(&s)["database"], "dbee", "nothing opened");
+    let token = e.data()["confirm"].as_str().unwrap().to_owned();
+    let r = s
+        .run_blocking("connection.openDatabase", json!({ "database": "postgres", "confirm": token }), T)
+        .unwrap_or_else(|e| panic!("{e} [{}]", e.code()));
+    assert_eq!(r["connection"]["database"], "postgres", "{r}");
+}
