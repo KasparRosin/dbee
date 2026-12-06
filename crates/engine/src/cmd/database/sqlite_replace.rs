@@ -259,7 +259,7 @@ async fn inside(
     let views_before = view_states(conn).await?;
     let triggers_before = trigger_states(conn, tables).await?;
     let counters =
-        if has_table(conn, "sqlite_sequence").await? { rows(conn, "SELECT name, seq FROM main.sqlite_sequence").await? } else { Vec::new() };
+        if has_table(conn, "sqlite_sequence").await? { rows(conn, "SELECT name, quote(seq) FROM main.sqlite_sequence").await? } else { Vec::new() };
     // Step 2: triggers, views and indexes first, then the tables.
     let d = Dialect::Sqlite;
     let ident = |n: &str| d.ident(n).map_err(|e| crate::cmd::bad(e.to_string()));
@@ -313,8 +313,8 @@ async fn inside(
         let list = if keep.is_empty() { "''".to_owned() } else { keep.join(", ") };
         let mut sql = vec![format!("DELETE FROM main.sqlite_sequence WHERE lower(name) NOT IN ({list})")];
         for c in counters.iter().filter(|c| c.first().is_some_and(|n| !tables.contains(&n.to_ascii_lowercase()))) {
-            let (name, seq) = (c.first().cloned().unwrap_or_default(), c.get(1).cloned().unwrap_or_default());
-            let seq: i64 = seq.parse().unwrap_or(0);
+            // `seq` as SQLite's quote() wrote it: the value as it was, of its own type.
+            let (name, seq) = (c.first().cloned().unwrap_or_default(), c.get(1).cloned().unwrap_or_else(|| "NULL".into()));
             sql.push(format!("INSERT INTO main.sqlite_sequence(name, seq) VALUES ({}, {seq})", lit(&name)?));
         }
         for s in sql {
@@ -381,8 +381,8 @@ async fn inside(
         }
     }
     let triggers_after = trigger_states(conn, tables).await?;
-    for (table, error) in triggers_after.iter().filter_map(|(t, e)| e.as_ref().map(|e| (t, e))) {
-        if !triggers_before.iter().any(|(t, e)| t == table && e.is_none()) {
+    for (table, write, error) in triggers_after.iter().filter_map(|(t, w, e)| e.as_ref().map(|e| (t, w, e))) {
+        if !triggers_before.iter().any(|(t, w, e)| t == table && w == write && e.is_none()) {
             continue;
         }
         let lit = Dialect::Sqlite.literal(table).map_err(|e| crate::cmd::bad(e.to_string()))?;
@@ -430,13 +430,7 @@ async fn objects(conn: &dyn Connection) -> Result<Vec<Object>, EngineError> {
 /// index or trigger of a name the file makes on a table or view the file does not replace; and an
 /// index or trigger a dropped table or view would take along that the file does not make again.
 fn plan_of<'a>(objects: &'a [Object], made: &[Made]) -> (Vec<&'a Object>, Vec<Dependent>) {
-    let refuse = |o: &Object, depends_on: String| Dependent {
-        kind: o.kind.clone(),
-        schema: Some("main".into()),
-        name: o.shown.clone(),
-        depends_on,
-        change: None,
-    };
+    let refuse = |o: &Object, depends_on: String| Dependent { kind: o.kind.clone(), schema: Some("main".into()), name: o.shown.clone(), depends_on, change: None };
     let mut refused = Vec::new();
     let mut existed = Vec::new();
     for o in objects.iter().filter(|o| o.kind == "table" || o.kind == "view") {
@@ -623,15 +617,9 @@ async fn keyed(conn: &dyn Connection, checked: Vec<FkRow>) -> Result<Vec<FkRow>,
     for (table, parent, fkid) in groups {
         let counted = unnamed.iter().filter(|r| (r.table.as_str(), r.parent.as_str(), r.fkid.as_str()) == (table, parent, fkid)).count();
         let key = rows(conn, &format!("SELECT name FROM pragma_table_info({}, 'main') WHERE pk > 0 ORDER BY pk", lit(table)?)).await?;
-        let pairs = rows(
-            conn,
-            &format!(
-                "SELECT \"from\", \"to\" FROM pragma_foreign_key_list({}, 'main') WHERE id = {} ORDER BY seq",
-                lit(table)?,
-                fkid.parse::<u64>().unwrap_or(0)
-            ),
-        )
-        .await?;
+        let pairs =
+            rows(conn, &format!("SELECT \"from\", \"to\" FROM pragma_foreign_key_list({}, 'main') WHERE id = {} ORDER BY seq", lit(table)?, fkid.parse::<u64>().unwrap_or(0)))
+                .await?;
         let parent_key = rows(conn, &format!("SELECT name FROM pragma_table_info({}, 'main') WHERE pk > 0 ORDER BY pk", lit(parent)?)).await?;
         let mut on = Vec::new();
         let mut set = Vec::new();
@@ -688,41 +676,42 @@ async fn view_states(conn: &dyn Connection) -> Result<Vec<(String, Option<String
     Ok(out)
 }
 
-/// Each table of the database the file does not make that has triggers, and the error SQLite
-/// gives compiling an `INSERT`, an `UPDATE` of every column and a `DELETE` on it, `None` when
-/// they compile. `EXPLAIN` compiles a statement with the bodies of the triggers it would fire,
+/// Each table or view of the database the file does not make that has triggers, with each of an
+/// `INSERT`, a `DELETE` and an `UPDATE` of every column on it, and the error SQLite gives
+/// compiling that statement, `None` when it compiles (a view's write compiles only through its
+/// `INSTEAD OF` trigger). `EXPLAIN` compiles a statement with the bodies of the triggers it would fire,
 /// without running it: a trigger body reading a column or table the replace took away fails
 /// here, where it would otherwise fail only at the next write of the table.
-async fn trigger_states(conn: &dyn Connection, tables: &HashSet<String>) -> Result<Vec<(String, Option<String>)>, EngineError> {
+async fn trigger_states(conn: &dyn Connection, tables: &HashSet<String>) -> Result<Vec<(String, &'static str, Option<String>)>, EngineError> {
     let on = rows(conn, "SELECT DISTINCT tbl_name FROM main.sqlite_schema WHERE type = 'trigger' ORDER BY 1").await?;
     let d = Dialect::Sqlite;
     let ident = |n: &str| d.ident(n).map_err(|e| crate::cmd::bad(e.to_string()));
     let mut out = Vec::new();
     for table in on.into_iter().filter_map(|r| r.into_iter().next()).filter(|t| !tables.contains(&t.to_ascii_lowercase())).take(VIEWS_MAX) {
-        if !has_table(conn, &table).await? {
-            // A view's INSTEAD OF triggers: the view check reads the view.
-            continue;
-        }
         let t = ident(&table)?;
         let lit = d.literal(&table).map_err(|e| crate::cmd::bad(e.to_string()))?;
         let columns = rows(conn, &format!("SELECT name FROM pragma_table_info({lit}, 'main')")).await?;
         let mut set = Vec::new();
+        let mut named = Vec::new();
         for c in columns.iter().filter_map(|r| r.first()) {
             let c = ident(c)?;
             set.push(format!("{c} = {c}"));
+            named.push(c);
         }
-        let mut error = None;
-        let mut sql = vec![format!("EXPLAIN INSERT INTO main.{t} DEFAULT VALUES"), format!("EXPLAIN DELETE FROM main.{t}")];
+        let insert = if named.is_empty() {
+            format!("EXPLAIN INSERT INTO main.{t} DEFAULT VALUES")
+        } else {
+            let list = named.join(", ");
+            format!("EXPLAIN INSERT INTO main.{t}({list}) SELECT {list} FROM main.{t} WHERE 0")
+        };
+        let mut sql = vec![("insert", insert), ("delete", format!("EXPLAIN DELETE FROM main.{t}"))];
         if !set.is_empty() {
-            sql.push(format!("EXPLAIN UPDATE main.{t} SET {}", set.join(", ")));
+            sql.push(("update", format!("EXPLAIN UPDATE main.{t} SET {}", set.join(", "))));
         }
-        for s in sql {
-            if let Err(e) = conn.run_untyped(&s, Limits { max_rows: 0, ..QUERY_LIMITS }).await {
-                error = Some(e.to_string());
-                break;
-            }
+        for (write, s) in sql {
+            let error = conn.run_untyped(&s, Limits { max_rows: 0, ..QUERY_LIMITS }).await.err().map(|e| e.to_string());
+            out.push((table.clone(), write, error));
         }
-        out.push((table, error));
     }
     Ok(out)
 }
@@ -772,9 +761,7 @@ impl Filter for ReplaceFilter<'_> {
             Touch::Fills(t) if self.triggers.iter().any(|(on, _, _)| *on == t) => {
                 let (_, name, line) = self.triggers.iter().find(|(on, _, _)| *on == t).cloned().unwrap_or_default();
                 Verdict::Refuse {
-                    why: format!(
-                        "rows for {t} after the file's trigger {name} on it (line {line}), which would run as they go in: a replace runs no trigger of the file on its own rows"
-                    ),
+                    why: format!("rows for {t} after the file's trigger {name} on it (line {line}), which would run as they go in: a replace runs no trigger of the file on its own rows"),
                 }
             }
             Touch::Creates { kind: "trigger", name, on: Some(on) } if self.tables.contains(&on) || self.views.contains(&on) => {
