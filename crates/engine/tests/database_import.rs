@@ -2525,3 +2525,37 @@ fn a_view_owned_by_another_role_does_not_fail_the_replace() {
         assert_eq!(whole_of(server, &src), dumped, "{}", server.name);
     }
 }
+
+/// A new database is made from `template0`, as the PostgreSQL manual says for a restore, not from
+/// `template1`, whose objects and settings it would take along. Shown by a session held on
+/// `template1`, which a CREATE DATABASE from it refuses ("being accessed by other users").
+#[test]
+fn a_new_database_is_made_from_template0() {
+    require_testdb!();
+    for server in [pg14(), pgnew()] {
+        let mut s = on(server);
+        let (name, _drop, _one) = new_database(server);
+        let path = file(&s, "t0.sql");
+        std::fs::write(&path, format!("{PG_HEAD}CREATE TABLE public.t (a int);\nINSERT INTO public.t VALUES (1);\n{PG_END}")).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let held = rt.block_on(async {
+            let mut c = server_config(server);
+            c.database = "template1".into();
+            let password = pw();
+            let target = dbee_driver::Target {
+                config: &c,
+                password: Some(&password),
+                tunnel: None,
+                purpose: dbee_driver::Purpose::Browse,
+                create_file: false,
+                allowed_dirs: None,
+            };
+            dbee_drivers::all().for_kind(dbee_config::DbKind::Postgres).unwrap().connect(target).await.unwrap()
+        });
+        let done = s.run_blocking("database.import", json!({ "path": path, "into": "new", "name": name }), T);
+        drop(held);
+        let done = done.unwrap_or_else(|e| panic!("{}: {e} [{}] {}", server.name, e.code(), e.data()));
+        assert_eq!(done["database"], json!(name), "{}", server.name);
+        assert_eq!(psql_on(server, &name, "SELECT count(*) FROM public.t"), "1", "{}", server.name);
+    }
+}
