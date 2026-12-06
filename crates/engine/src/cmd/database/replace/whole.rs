@@ -348,7 +348,7 @@ async fn locked(
     plan: &Replace,
     file: &WholeFile,
     picked: Option<&Picked>,
-    stamp: Option<&FileStamp>,
+    stamp: Option<&super::hold::Stamped>,
     stop: &Stop,
     progress: &Progress,
 ) -> Result<(Vec<String>, Vec<(Part, String)>, GoneRead), Failed> {

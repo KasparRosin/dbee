@@ -266,7 +266,7 @@ async fn locked(
     named: dbee_dump::plan::RowsFile,
     first: &RowsPlan,
     compressed: bool,
-    stamp: Option<&FileStamp>,
+    stamp: Option<&hold::Stamped>,
     stop: &Stop,
     progress: &Progress,
 ) -> Result<RowsPlan, Failed> {
