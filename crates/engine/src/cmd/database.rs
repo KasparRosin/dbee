@@ -198,7 +198,7 @@ pub struct ToolFound {
     pub why: Option<Words>,
 }
 
-/// Arch §5.1's install hint, as the dialog shows it.
+/// How to install a missing tool on one system, as the dialog shows it.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InstallHint {
