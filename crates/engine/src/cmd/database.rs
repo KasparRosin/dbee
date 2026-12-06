@@ -782,24 +782,67 @@ fn find_tools(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
     Ok(Outcome::Started(job))
 }
 
+/// `{connection?, family, path}`: CHOOSE TOOL…. `path` is a folder holding the family's tool
+/// (Postgres: `pg_dump` and `pg_restore`), or `null` to forget the pick. The folder alone is
+/// searched (a job: running a tool for its version takes up to 5 s), against what the
+/// connection's export needs; a tool there that fits is kept as the pick for the family and the
+/// answer is that folder's tool state. One that cannot be used is refused (`toolRefused`,
+/// `why.code` `pickUnfit`) in words the dialog shows, and nothing is kept. Either way the
+/// connections' cached tool states go, so the next export searches again.
 fn set_tool(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
     let family = p::str(params, "family")?;
-    ToolFamily::parse(family).ok_or_else(|| bad("`family` must be one of postgres, mysql, mariadb"))?;
+    let family = ToolFamily::parse(family).ok_or_else(|| bad("`family` must be one of postgres, mysql, mariadb"))?;
     if params.get("path").is_none() {
         return Err(bad("`path` is required (an absolute path, or null to forget the pick)"));
     }
-    if let Some(path) = p::opt_path(params, "path")?
+    let folder = p::opt_path(params, "path")?;
+    if let Some(path) = &folder
         && let Some(allowed) = s.allowed_dirs.as_deref()
     {
         // An isolated run: the run's folders or `DBEE_TOOLS_PATH`'s.
         let folders: Vec<_> = allowed.iter().chain(&s.tool_dirs).cloned().collect();
-        crate::allowed_file(&folders, &path).map_err(|e| EngineError::Db {
-            code: "config",
-            message: e.to_string(),
-            data: json!({ "path": path }),
-        })?;
+        crate::allowed_file(&folders, path).map_err(|e| EngineError::Db { code: "config", message: e.to_string(), data: json!({ "path": path }) })?;
     }
-    Err(comes_later())
+    #[cfg(feature = "fakes")]
+    if s.fakes.is_some() {
+        return Err(comes_later());
+    }
+    let id = needed_connection(s, params)?;
+    let mut ask = tools::export_ask(s, id, false).ok_or_else(|| bad("this connection needs no tool"))?;
+    if ask.family != family {
+        return Err(bad(format!("the connection's tools are {}'s, not {}'s", ask.family.as_str(), family.as_str())));
+    }
+    let config_dir = s.config_dir.clone();
+    let pick = folder.as_ref().map(|f| f.join(tools::pick_name(family)));
+    if let Some(pick) = &pick {
+        ask.env = tools::only_the_pick(&ask.env, family, pick);
+    } else {
+        // Forgotten: the search order without a pick.
+        ask.env.picks.clear();
+    }
+    let job = s.spawn_job("database.setTool", async move {
+        let looked = tokio::task::spawn_blocking(move || {
+            let looked = tools::look(&dbee_dump::tools::search(&ask.env, ask.family), &ask);
+            (looked, ask)
+        })
+        .await;
+        let apply: crate::Apply = Box::new(move |s: &mut Session| {
+            let internal = |msg: String| EngineError::Internal { id: "database.setTool".into(), msg };
+            let (looked, ask) = looked.map_err(|e| internal(e.to_string()))?;
+            if let (Some(pick), Some(folder)) = (&pick, &folder) {
+                if let Some(why) = tools::pick_unfit(&looked.state, folder, &ask) {
+                    return Err(DatabaseError::ToolRefused(why.clone()).into_error(why.why.message));
+                }
+                dbee_config::settings::save_tool_pick(config_dir.as_deref(), family, Some(pick)).map_err(|e| internal(e.to_string()))?;
+            } else {
+                dbee_config::settings::save_tool_pick(config_dir.as_deref(), family, None).map_err(|e| internal(e.to_string()))?;
+            }
+            s.state.tools.clear();
+            serde_json::to_value(&looked.state).map_err(|e| internal(e.to_string()))
+        });
+        apply
+    });
+    Ok(Outcome::Started(job))
 }
 
 fn undo_interrupted(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
@@ -932,6 +975,61 @@ mod tests {
             assert!(!s.busy());
         }
         assert!(!mark.exists());
+    }
+
+    // ---- database.setTool ------------------------------------------------------------------------
+
+    /// A Postgres set of `version` in `dir`.
+    fn set_in(dir: &std::path::Path, version: &str) {
+        std::fs::create_dir_all(dir).unwrap();
+        for tool in ["pg_dump", "pg_restore"] {
+            let part = dir.join(format!("{tool}.part"));
+            std::fs::write(&part, format!("#!/bin/sh\necho '{tool} (PostgreSQL) {version}'\n")).unwrap();
+            std::fs::set_permissions(&part, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::rename(&part, dir.join(tool)).unwrap();
+        }
+    }
+
+    fn set_tool(s: &mut Session, path: serde_json::Value) -> Result<serde_json::Value, crate::EngineError> {
+        s.run_blocking("database.setTool", json!({ "family": "postgres", "path": path }), T)
+    }
+
+    /// A folder whose tool is too old for the server is refused in words, and nothing is kept; one
+    /// that fits becomes the pick, wins the search over the other tools, and drops the cached
+    /// states; `null` forgets it.
+    #[test]
+    fn set_tool_checks_version_keeps_the_pick_and_null_clears() {
+        dbee_testkit::require_testdb!();
+        let (dir, _) = stub_set_of("18.1", "");
+        let mut s = isolated_on_pg14(&dir).unwrap();
+        let config = dir.join("config");
+        std::fs::create_dir_all(&config).unwrap();
+        s.config_dir = Some(config.clone());
+        let (old, new) = (dir.join("old"), dir.join("new"));
+        set_in(&old, "13.9");
+        set_in(&new, "14.25");
+        // The search without a pick takes the 18.1 set; it is cached.
+        assert_eq!(find_tools(&mut s)["chosen"]["path"], json!(dir.join("pg_dump")));
+        assert_ne!(s.inspect()["tools"], json!([]));
+
+        let e = set_tool(&mut s, json!(old)).unwrap_err();
+        assert_eq!((e.code(), e.data()["why"]["code"].clone()), ("toolRefused", json!("pickUnfit")), "{e}");
+        assert_eq!(e.to_string(), format!("{} is 13.9, older than 14.", old.join("pg_dump").display()));
+        assert_eq!(dbee_config::settings::load_tool_pick(Some(&config), ToolFamily::Postgres), None, "nothing kept");
+        std::fs::create_dir_all(dir.join("empty")).unwrap();
+        let e = set_tool(&mut s, json!(dir.join("empty"))).unwrap_err();
+        assert!(e.to_string().ends_with("has no pg_dump that dbee can run."), "{e}");
+
+        let state = set_tool(&mut s, json!(new)).unwrap_or_else(|e| panic!("{e} {}", e.data()));
+        assert_eq!((&state["chosen"]["path"], &state["chosen"]["picked"]), (&json!(new.join("pg_dump")), &json!(true)), "{state}");
+        assert_eq!(dbee_config::settings::load_tool_pick(Some(&config), ToolFamily::Postgres), Some(new.join("pg_dump")));
+        assert_eq!(s.inspect()["tools"], json!([]), "the cached state is dropped");
+        // The pick wins over the newer set the search order has.
+        assert_eq!(find_tools(&mut s)["chosen"]["path"], json!(new.join("pg_dump")));
+
+        set_tool(&mut s, Json::Null).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(dbee_config::settings::load_tool_pick(Some(&config), ToolFamily::Postgres), None);
+        assert_eq!(find_tools(&mut s)["chosen"]["path"], json!(dir.join("pg_dump")));
     }
 
     // ---- database.findTools ---------------------------------------------------------------------

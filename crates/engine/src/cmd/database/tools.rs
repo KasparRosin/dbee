@@ -251,3 +251,48 @@ pub(super) fn install(hint: Hint) -> InstallHint {
         conflicts: hint.conflicts,
     }
 }
+
+/// The file a pick of `family` names in its folder: a Postgres set by its `pg_dump`.
+pub(super) fn pick_name(family: ToolFamily) -> &'static str {
+    match family {
+        ToolFamily::Postgres => "pg_dump",
+        ToolFamily::Mysql => "mysqldump",
+        ToolFamily::Mariadb => "mariadb-dump",
+    }
+}
+
+/// `env` searching only `pick`: no `PATH`, `DBEE_TOOLS_PATH` or OS folders.
+pub(super) fn only_the_pick(env: &ToolEnv, family: ToolFamily, pick: &std::path::Path) -> ToolEnv {
+    ToolEnv {
+        path: Vec::new(),
+        tools_path: Vec::new(),
+        program_files: None,
+        root: PathBuf::new(),
+        picks: vec![(family, pick.to_path_buf())],
+        ..env.clone()
+    }
+}
+
+/// Why the tool state of a search of `folder` alone leaves nothing to use, in the dialog's words
+/// (`/opt/x/pg_dump is 14.25, older than 18.`); `None` when its tool is chosen.
+pub(super) fn pick_unfit(state: &ToolState, folder: &std::path::Path, ask: &Ask) -> Option<Refusal> {
+    if state.chosen.as_ref().is_some_and(|c| c.picked) && state.refusal.is_none() {
+        return None;
+    }
+    let tool = ask.need.tool();
+    let message = match state.found.first() {
+        None => format!("{} has no {tool} that dbee can run.", folder.display()),
+        Some(f) => {
+            let why = f.why.as_ref().map_or_else(|| "not usable here".to_owned(), |w| w.message.clone());
+            if f.version.is_empty() { format!("{} {why}.", f.path) } else { format!("{} is {}, {why}.", f.path, f.version) }
+        }
+    };
+    let message = match (&state.refusal, state.found.first().is_some_and(|f| f.fits)) {
+        (Some(r), true) => r.why.message.clone(),
+        _ => message,
+    };
+    Some(Refusal {
+        why: Words::new("pickUnfit", message),
+        what_to_do: Words::new("pickAnother", format!("Choose a folder with {tool} {} or newer.", ask.need.at_least())),
+    })
+}
