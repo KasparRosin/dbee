@@ -12,7 +12,8 @@ What each needs on your machine:
 | Export of a PostgreSQL, MySQL or MariaDB database | that engine's own dump tool (see [Installing the database tools](#installing-the-database-tools)) |
 | Export of a SQLite database | nothing: dbee writes the dump itself |
 | Import of a dump into a new PostgreSQL database, SQLite file, or MySQL or MariaDB database | nothing, except `pg_restore` for a PostgreSQL archive |
-| Replacing rows or objects of the open PostgreSQL database from a file | nothing |
+| Replacing rows or objects of the open PostgreSQL database from a file | nothing, except `pg_restore` for an archive |
+| Replacing the objects of the open SQLite database from a dump | nothing |
 
 Only one export or import runs on a connection at a time. An import needs a connection that may write; every export works on a read-only one.
 
@@ -97,6 +98,7 @@ Good to know:
 - Text in a MySQL or MariaDB column that is not valid UTF-8 is written with the replacement character, without a warning.
 - A table's export reads it on a connection of its own, in a transaction that changes nothing, and holds at most 16 MiB of rows in memory however big the table is. One measurement, on a development build against a server on the same machine: 1,000,000 rows (21.8 MB of CSV) took 0.6 to 1.0 s, depending on the engine.
 - The dialog counts the tab's staged changes: they are not in the file.
+- A query result exported as SQL from MySQL or MariaDB holds each `TIMESTAMP` as the server printed it, in the tab's time zone. In a zone with daylight saving, the two instants of the hour the clocks repeat print alike, and the file loads both as one of them. dbee does not repair this; it warns (`localTimeTwice`), naming the column, how many values fall in such an hour and the first, and says what to do: run the query on a session whose time zone is `'+00:00'` and export again. When the result is run again for the file, dbee cannot see the values: it warns for every `TIMESTAMP` column when the zone changes its offset in any year from 1970 to 2037. A table exported from the tree or a table tab is written in `'+00:00'` and keeps every instant.
 
 ## Exporting a database
 
@@ -139,6 +141,8 @@ dbee tells UTF-8 and UTF-16 by itself: from the byte order mark, or, in UTF-16 w
 
 1. If the page says "`<file>` isn't UTF-8 (line N): choose its encoding.", open ENCODING and choose the file's: UTF-8, UTF-16, UTF-16, little-endian, UTF-16, big-endian, Windows-1252, Western or Windows-1257, Baltic.
 2. Look at the first rows in the grid: they are read in the encoding you chose. If an accent is wrong, choose another.
+
+A file that ends in the middle of a character, or inside a quoted CSV value, is called cut: the message says "it was cut" and names the line where that character or value starts, instead of asking for another encoding. Export the file again or copy it whole.
 
 A character the chosen encoding does not define stops the read: the page names its line and the byte in that line, and nothing is imported. Windows-1252 leaves bytes 0x81, 0x8D, 0x8F, 0x90 and 0x9D undefined, Windows-1257 more. An unpaired UTF-16 surrogate and a character cut by the end of the file are refused the same way.
 
@@ -204,17 +208,30 @@ What is refused, before anything changes:
 - any statement not on the list of what the tool writes: `DO`, `CALL`, changing roles or the database itself, `COPY` to or from a server file or program, `ALTER SYSTEM`, other `SET`s, transaction control other than a bare `BEGIN` and `COMMIT`, psql commands other than `\restrict`, functions written in C or `internal`, and on SQLite `ATTACH`, `VACUUM`, other `PRAGMA`s and shell dot-commands;
 - on PostgreSQL, an object named with three parts, or in `pg_catalog`, `information_schema` or another `pg_` schema; a name without its schema;
 - on SQLite, a new file name that has a `-journal`, `-wal` or `-shm` file beside it, or a file that already exists;
-- on MySQL and MariaDB (when a statement is refused after the load began, the new database is dropped), a NAME that already exists as a database, that is empty or longer than 63 bytes, ends in a space or holds `/`, `\` or `.`; a statement outside what the two tools write (`GRANT`, `KILL`, `LOAD`, `INTO OUTFILE`, `CREATE USER`, a second database, a `SET` of a global setting, and others); a table made with `DATA DIRECTORY`, `CONNECTION=`, or an engine outside the list of what the tools write (InnoDB, MyISAM, Memory, Aria, Archive, CSV, BLACKHOLE, MERGE, RocksDB, SEQUENCE); a session whose `sql_mode` or character set the checks cannot read as the server does, which the message names so that you can reset the account's or server's default.
+- on MySQL and MariaDB (when a statement is refused after the load began, the new database is dropped), a NAME that already exists as a database, that is empty or longer than 64 characters, ends in a space or holds `/`, `\` or `.`; a statement outside what the two tools write (`GRANT`, `KILL`, `LOAD`, `INTO OUTFILE`, `CREATE USER`, a second database, a `SET` of a global setting, and others); a table made with `DATA DIRECTORY`, `CONNECTION=`, or an engine outside the list of what the tools write (InnoDB, MyISAM, Memory, Aria, Archive, CSV, BLACKHOLE, MERGE, RocksDB, SEQUENCE); a session whose `sql_mode` or character set the checks cannot read as the server does, which the message names so that you can reset the account's or server's default.
 
 Good to know:
 
-- PostgreSQL and SQLite imports run in one transaction. After a failure or a cancel dbee drops the new database or removes the new file. If dbee is killed during the import, or cannot reach the server to drop the database, the new PostgreSQL database stays: drop it yourself.
+- PostgreSQL and SQLite imports run in one transaction. After a failure or a cancel dbee drops the new database or removes the new file. If dbee is killed during the import, the new PostgreSQL database stays: drop it yourself. If dbee cannot reach the server to drop it, the error names it (`leftDatabase`) and says to drop it yourself.
 - MySQL and MariaDB commit each statement as it runs, so the new database is the safeguard: dbee makes it first, loads the file through a second connection, and drops it after a failure or a cancel (a cancel ends the load connection first, so no statement of the file runs after it). If dbee is killed, or cannot reach the server, the new database stays with part of the file in it, under the name you gave: drop it yourself. dbee does not look for it later.
+- A new MySQL or MariaDB database's NAME can be up to 64 characters, letters with accents included.
 - A MySQL or MariaDB file whose column defaults read a sequence of its own database gets the new database's sequence of that name, and a warning says how many.
 - A routine, trigger or event that the file defines keeps its `DEFINER`, and a body may not change `sql_mode` or the character sets.
 - When the file comes from another server version, a statement the server refuses stops the import and the notice names both versions.
+- A SQLite dump whose rows reference nothing through their foreign keys imports into a new file as the file has them, and the notice warns (`foreignKeyDamagedInFile`) with how many rows and the first table pair.
 - On failure, DETAILS shows the line number, the statement and the server's full error. COPY ALL copies all three.
 - A statement over 256 MiB in a dump is refused.
+
+### What a dump import does not do
+
+- **Picking tables.** Tables can be picked when importing only from a PostgreSQL archive (see [Picking tables](#picking-tables-from-an-archive)). On MySQL, MariaDB and SQLite, and from a plain SQL file, a dump is imported whole: pick the tables when exporting (**File ▸ Export Database…** with the tables ticked).
+- **Replacing a MySQL or MariaDB database.** A MySQL or MariaDB dump is imported into a new database. Replacing an open MySQL or MariaDB database in place is not in dbee yet.
+
+### Picking tables from an archive
+
+`database.import {path, into: "new", name, tables: [{schema, table}]}` restores only those tables from a PostgreSQL archive (the default **Archive** format of Export Database…) into the new database. Each picked table brings its rows, key and other constraints, indexes, triggers (and the functions they call), rules, policies, column defaults, comments, grants, the sequences its columns own, and its partitions at every level, and what they need that is not a table (schemas, types, functions, extensions). A foreign key comes only when the table it references is picked too.
+
+dbee refuses before it makes anything, naming each, a table the archive does not hold, a view (only tables are picked), a partition whose parent is not picked, and a table that needs another table that is not picked. Pick those too, or import the whole archive. At most 10,000 tables can be picked. `database.inspectFile {path, tables}` says the same before you import.
 
 ### Import only a dump you would trust as a program
 
@@ -258,35 +275,73 @@ A trigger or rule that keeps a row the delete meant to remove fails the import a
 
 If the new rows leave a foreign key among the replaced tables pointing at nothing, the import fails naming the key and one value, and nothing changes.
 
-When it is done, the notice says how many tables' rows were replaced in which schema, and how many rows were added. Open table tabs are not reloaded: reload them to see the new rows.
+When it is done, the notice says how many tables' rows were replaced in which schema, and how many rows were added. When it is done dbee reads the catalog again and reloads the open table tabs; a tab with changes not applied, or showing STRUCTURE, keeps what it shows.
 
-## Replacing from a whole `pg_dump --clean` file (PostgreSQL)
+## Replacing the open PostgreSQL database from a whole dump
 
-Replaces the objects a plain SQL dump makes, with their rows, in the open database. Everything the file does not make stays: other tables, other schemas, and the schemas themselves (a replace never drops a schema: the file's `DROP SCHEMA` is left out, and its `CREATE SCHEMA` gets `IF NOT EXISTS`).
+Replaces the objects a dump makes, with their rows, in the open database. The dump is an archive (the default **Archive** format of Export Database…) or a plain SQL file made with `pg_dump --clean`. Everything the file does not make stays: other tables, other schemas, and the schemas themselves (a replace never drops a schema: the file's `DROP SCHEMA` is left out, and its `CREATE SCHEMA` gets `IF NOT EXISTS`).
 
 There is no undo. dbee runs the whole file in one transaction, so a failure or a cancel changes nothing, but once it commits the old objects and their rows are gone, and **owners and grants are lost** (see below). Take a dump of the database first.
 
 Do not use the Import Database… window for this file: it shows the file as a replace of rows, and REPLACE fails with nothing changed. Use the control channel (the commands are in [`control-protocol.md`](control-protocol.md#dumps)):
 
-1. Make the file as plain SQL with the drop statements: `pg_dump --clean --if-exists …`. A file made without `--clean`, which has no `DROP` statements, is refused for now. dbee adds `IF EXISTS` to a `DROP` that lacks it. An archive does not replace yet: import it into a new database, or dump again as plain SQL.
-2. Send `database.inspectFile {path, connection}`. Read `replaces`: `objects` (what the file makes), `existed` (which of them the database has now), `refused` (what blocks the replace), `lost` (the owners and grants that go) and `token`.
+1. Have the file: an archive, or plain SQL from `pg_dump --clean --if-exists …`. dbee adds `IF EXISTS` to a `DROP` that lacks it.
+2. Send `database.inspectFile {path, connection}`. Read `replaces`: `objects` (what the file makes), `existed` (which of them the database has now), `refused` (what blocks the replace), `lost` (the owners and grants that go), `gone` (what the replace removes and does not make again) and `token`.
 3. Send `database.import {path, into: "replace", confirmed: <token>}`.
+
+An archive needs a `pg_restore` that reads its format (see [Installing the database tools](#installing-the-database-tools)); dbee runs it twice, once to read what the archive makes and once inside the replace's transaction, held to those objects. A gzipped archive must be unzipped first. An archive of rows only (`--data-only`) does not replace tables. To replace only some tables, add `tables` to both commands (see [Picking tables](#picking-tables-from-an-archive)): the replace then makes and replaces only what those tables bring, and a picked table that a table outside the pick references is refused until that table is picked too.
+
+A plain SQL file without `DROP` statements (`pg_dump`'s default output, and dbee's own plain SQL export) does not replace the open database. Export it again as an archive (the default), or with `pg_dump --clean`, or import the file into a new database.
 
 Refused before anything changes, each object named in `replaces.refused` (up to 100):
 
 - anything outside the file that depends on an object the file replaces, because the file's `DROP` would fail on it: a view, a rule, a foreign key from another table, a column default, a trigger, a policy, a routine with an SQL-standard body, an event trigger that runs a replaced function;
-- anything a `DROP` would take along without a word: a partition in another schema, a sequence owned by one of the replaced columns, an index or statistics object the file does not make, a publication that lists a replaced table by name, an extension that owns a replaced object, and an object of a kind dbee does not know. A publication `FOR ALL TABLES`, or `FOR TABLES IN SCHEMA`, is not a reason: the table is in it again afterwards;
+- anything a `DROP` would take along without a word: a partition in another schema, a sequence owned by one of the replaced columns, an index or statistics object the file does not make, a publication that lists a replaced table by name, an extension that owns a replaced object, and an object of a kind dbee does not know. A publication `FOR ALL TABLES`, or `FOR TABLES IN SCHEMA`, is not a reason: the table is in it again afterwards.
+
 To go on, drop what blocks, or include it in the dump.
 
 Refused when dbee reaches the statement, as `dumpRefused`, and rolled back, so nothing changes: `DROP … CASCADE` in the file; a statement that names an object the file does not make, or a sequence value set on a sequence the file does not make; large objects in the file.
 
-What is lost: ownership and grants are not set again. Each replaced object is made by your login, without the grants it had. `replaces.lost` lists the objects whose owner is not your login or that have grants beyond their owner's, with the owner and each grant. `keepOwners` has no effect on a replace.
+What is lost: ownership and grants are not set again. Each replaced object is made by your login, without the grants it had. `replaces.lost` lists the objects whose owner is not your login or that have grants beyond their owner's, with the owner and each grant, a column's grant included. An object made again also gets the server's default rights: where a right was revoked from PUBLIC (for example `EXECUTE` on a function), the replace gives it back, and `lost[].givesBack` says so. `keepOwners` has no effect on a replace.
+
+What goes with a table: when the database has, on a table the file replaces, a trigger, rule, policy, comment (the table's or a column's), row security on or forced, or a replica identity that the file does not make again, the `DROP` takes it along. `replaces.gone` lists each, with `makeAgain`, the statement that makes it again, or `null` when dbee cannot write one. What the file makes again is not listed.
+
+A partitioned table with a primary key replaces from a real `pg_dump --clean` file: the file's drop of each partition's copy of its parent's key (and of an index attached to its parent's) is left out, since the drop of the parent takes them along, and the result lists them under `replaced.leftOut`.
 
 When another session holds a lock: dbee locks the tables the file replaces (`ACCESS EXCLUSIVE`) before the first `DROP`. While another session holds one, the progress says `waiting for another session to release <schema.table>`. It waits until that session's transaction ends (or the session does); CANCEL ends it with nothing changed. dbee tries each lock for 100 ms before it says so.
 
-"The database changed since the file was inspected" means: the `confirmed` token no longer matches what dbee reads again inside its transaction, after the locks. Something it lists changed in between (a table, trigger, rule, policy, what exists, what refuses, who owns what). The replace is refused and nothing changes; the error names what is new or gone, when dbee still has that inspection. Inspect again, read, and confirm with the new token. A call without `confirmed` is not compared.
+"The database changed since the file was inspected" means: the `confirmed` token no longer matches what dbee reads again inside its transaction, after the locks. Something it lists changed in between (a table, trigger, rule, policy, what exists, what refuses, who owns what, what goes with a table). The replace is refused and nothing changes; the error names what is new or gone, when dbee still has that inspection. Inspect again, read, and confirm with the new token. A call without `confirmed` is not compared. The token also covers the dump file itself (its length, modification time and a hash of its bytes), so a file changed on disk since it was inspected is refused too, even when its length and time are the same.
 
-A replace that fails on a statement the server refuses ends with the server's error and nothing changed. Afterwards the tree still shows the old structure: choose **View ▸ Refresh Schema**, and reload open table tabs. The file may make at most 100,000 objects.
+A replace that fails on a statement the server refuses ends with the server's error and nothing changed. The file may make at most 100,000 objects. When it is done, dbee reads the catalog again and reloads the open table tabs, as after a replace of rows.
+
+## Replacing the open SQLite database from a dump
+
+Replaces the tables, views, indexes and triggers a SQLite dump makes (from the `sqlite3` shell's `.dump` or dbee's own SQLite export, plain or gzipped), with their rows. Everything else in the database stays, with its rows and its AUTOINCREMENT counters, exactly as they were.
+
+There is no undo. The replace is one transaction (`BEGIN IMMEDIATE`) on a connection of its own: a failure, a cancel, a killed dbee or a lost machine leaves the database as it was, since SQLite rolls an unfinished transaction back when the file is next opened. Once it commits, the old objects and rows are gone. Other connections of dbee to the file read the old database until the commit.
+
+Run it through the control channel (the commands are in [`control-protocol.md`](control-protocol.md#dumps)):
+
+1. Send `database.inspectFile {path, connection}`. `replaces` says which tables lose their rows (`rowsOf`), which objects the file makes (`objects`), which of them exist (`existed`), your triggers on the replaced tables (`triggers`) and what would be refused (`refused`), with a `token`.
+2. Send `database.import {path, into: "replace", confirmed: <token>}`.
+
+An open transaction of dbee's own on the file, or changes staged in a table tab, refuse the replace at once. Another program's write lock makes it wait, then fail with nothing changed.
+
+Refused before anything changes, each named:
+
+- an index or trigger of the database on a replaced table or view that the file does not make again, and one of the same name that the file makes on another table: the file replaces an object only together with the table it is on;
+- an object of the file's name but another kind (a view where the database has a table, and so on);
+- a file that fills a table it does not make, or makes an index or trigger on one (`dumpRefused`), and a file whose trigger on one of its own tables comes before that table's rows (the `sqlite3` shell and dbee write triggers after the rows). A name written `main.x` is read as `x`; another schema is refused.
+
+The replace fails, with nothing changed, if it would:
+
+- leave rows of another table, or of the file's tables, pointing at nothing through a foreign key that did not before (`foreignKeyFails`, naming the table, its parent and one row; a `WITHOUT ROWID` table's row by its key). Rows that already pointed at nothing are kept and warned about (`foreignKeyDamagedBefore`); rows of the file's own tables that point at nothing among themselves are warned about too (`foreignKeyDamagedInFile`);
+- break a view that read before (`viewBroken`); a view that was broken already is warned about (`viewBrokenBefore`);
+- break a trigger of a table or view the file does not make, by reading a column or table the replace no longer has (`triggerBroken`).
+
+More than 10,000 rows that point at nothing in the database make dbee refuse the replace before it starts, because it compares them before and after: correct them (`PRAGMA foreign_key_check` lists them) or import into a new file.
+
+A token covers the file, the database's schema and the row count of each table whose rows go: a change to any of them, the file's modification time included, refuses the confirmed replace (`changedSinceInspected`; this one does not say what changed): inspect again. A dump of every table of the database also sets the database's `user_version` and `application_id`; a dump of some tables keeps the database's values. `replaces.settings` says which, and a `settingDropped` warning names a value that was not applied. When it is done, dbee reads the catalog again.
 
 ## While a transfer runs
 
