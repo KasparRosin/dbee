@@ -885,8 +885,7 @@ fn open_database(s: &mut Session, params: &Json) -> Result<Outcome, EngineError>
     if !force {
         // Closing the connection rolls back a transaction on it: accepting it is enough, and the
         // question says so.
-        super::connection::close_questions(s, id, &format!("Open {database}?"), &accept, confirm, false)
-            .map_err(|e| rolls_back(e, database))?;
+        super::connection::close_questions(s, id, &format!("Open {database}?"), &accept, confirm, false).map_err(|e| rolls_back(e, database))?;
     }
     let c = s.state.connection(Which::Id(id)).ok_or_else(|| bad("no open connection"))?;
     let config = match file {
