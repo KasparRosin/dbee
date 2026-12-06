@@ -94,15 +94,32 @@ impl Filter for PostgresFilter<'_> {
 
 /// The PostgreSQL allowlist for a whole dump replacing the open database: as [`PostgresFilter`],
 /// with every statement held to the objects the file makes
-/// ([`dbee_sql::dumpfilter::postgres::replace_statement`]).
+/// ([`dbee_sql::dumpfilter::postgres::replace_statement`]); the file's DROP of a part in
+/// `inherited` is left out and kept in `left_out`.
 pub struct ReplaceFilter<'a> {
     pub target: dbee_sql::dumpfilter::postgres::Target<'a>,
     /// What the file makes, with each object's class: all the run may touch.
     pub made: &'a [dbee_sql::dumpfilter::postgres::Made],
+    /// The parts of the file's tables that the server refuses to drop alone and that the DROP of
+    /// their table takes along (a partition's copy of its parent's key, an index attached to its
+    /// parent's): the file's own DROP of each is left out.
+    pub inherited: &'a [dbee_sql::dumpfilter::postgres::Part],
+    /// Those of `inherited` whose DROP the file holds and the run left out, each once, in file
+    /// order.
+    pub left_out: Vec<dbee_sql::dumpfilter::postgres::Part>,
 }
 
 impl Filter for ReplaceFilter<'_> {
     fn statement(&mut self, st: &Statement) -> Verdict {
+        use dbee_sql::dumpfilter::postgres::{INHERITED_LEFT_OUT, dropped_part};
+        if let Some(part) = dropped_part(st)
+            && self.inherited.contains(&part)
+        {
+            if !self.left_out.contains(&part) {
+                self.left_out.push(part);
+            }
+            return Verdict::Drop { why: INHERITED_LEFT_OUT };
+        }
         dbee_sql::dumpfilter::postgres::replace_statement(st, &self.target, self.made)
     }
     fn line(&mut self, l: &Line) -> Verdict {

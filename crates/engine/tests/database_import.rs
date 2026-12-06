@@ -3014,34 +3014,57 @@ fn a_view_owned_by_another_role_does_not_fail_the_replace() {
     }
 }
 
-/// A partitioned table two levels deep with a primary key and a unique index attached at every
-/// level replaces from a real `pg_dump --clean` (with and without `--if-exists`) and equals the
-/// dumped state. The dump drops each partition's inherited key on its own (`ALTER TABLE ONLY
-/// <partition> DROP CONSTRAINT`), which the server refuses with 42P16 inside one transaction.
+/// A partitioned table with a primary key and a unique index, partitioned two levels deep and
+/// with a partition in another schema, replaces from a real `pg_dump --clean` of both schemas
+/// (with and without `--if-exists`), and the database equals the dumped state. The dump drops each
+/// partition's copy of the key on its own, which the server refuses (42P16: an inherited
+/// constraint); the table's own DROP takes that copy along, so the replace leaves that statement
+/// out and names it in `leftOut`. Dumped without the other schema, that partition is refused by
+/// name and nothing changes.
 #[test]
-#[ignore = "the replace fails with 42P16 at the dump's DROP of a partition's inherited key: those DROPs are not yet left out"]
 fn a_partitioned_table_with_a_key_replaces_from_a_real_clean_dump() {
     require_testdb!();
     let setup = [
         "CREATE SCHEMA sc",
+        "CREATE SCHEMA sc2",
         "CREATE TABLE sc.pt (k int, v text, PRIMARY KEY (k)) PARTITION BY RANGE (k)",
         "CREATE UNIQUE INDEX pt_kv ON sc.pt (k, v)",
         "CREATE TABLE sc.pt1 PARTITION OF sc.pt FOR VALUES FROM (0) TO (10) PARTITION BY RANGE (k)",
         "CREATE TABLE sc.pt1a PARTITION OF sc.pt1 FOR VALUES FROM (0) TO (5)",
         "CREATE TABLE sc.pt2 PARTITION OF sc.pt FOR VALUES FROM (10) TO (20)",
-        "INSERT INTO sc.pt VALUES (1, 'a'), (15, 'b')",
+        "CREATE TABLE sc2.pt3 PARTITION OF sc.pt FOR VALUES FROM (20) TO (30)",
+        "INSERT INTO sc.pt VALUES (1, 'a'), (15, 'b'), (25, 'c')",
     ];
     for server in [pg14(), pgnew()] {
         for extra in [&["--clean"][..], &["--clean", "--if-exists"]] {
             let (mut s, src, _gone) = source_database(server, &setup.map(String::from));
             let path = file(&s, &format!("pk-parts-{}-{}.sql", server.name, extra.len()));
-            pg_dump_args(server, &src, &path, &[extra, &["--schema=sc"][..]].concat());
+            pg_dump_args(server, &src, &path, &[extra, &["--schema=sc", "--schema=sc2"][..]].concat());
+            let only_sc = file(&s, &format!("pk-parts-sc-{}-{}.sql", server.name, extra.len()));
+            pg_dump_args(server, &src, &only_sc, &[extra, &["--schema=sc"][..]].concat());
             let dumped = whole_of(server, &src);
             psql_on(server, &src, "UPDATE sc.pt SET v = 'changed'");
             psql_on(server, &src, "INSERT INTO sc.pt VALUES (2, 'new')");
-            s.run_blocking("database.import", json!({ "path": path, "into": "replace" }), T)
+            let before = whole_of(server, &src);
+            let e = import_err(&mut s, json!({ "path": only_sc, "into": "replace" }));
+            assert_eq!(e.code(), "replaceRefused", "{} {extra:?}: {e} {}", server.name, e.data());
+            let objects = e.data()["objects"].as_array().cloned().unwrap_or_default();
+            assert!(objects.iter().any(|o| o["schema"] == "sc2" && o["name"] == "pt3"), "{} {extra:?}: {}", server.name, e.data());
+            assert_eq!(whole_of(server, &src), before, "{} {extra:?}: a refused replace changes nothing", server.name);
+            let done = s
+                .run_blocking("database.import", json!({ "path": path, "into": "replace" }), T)
                 .unwrap_or_else(|e| panic!("{} {extra:?}: {e} [{}] {}", server.name, e.code(), e.data()));
             assert_eq!(whole_of(server, &src), dumped, "{} {extra:?}", server.name);
+            let left = done["replaced"]["leftOut"].as_array().cloned().unwrap_or_else(|| panic!("no leftOut: {done}"));
+            for (object, with) in [("sc.pt1.pt1_pkey", "sc.pt"), ("sc.pt1a.pt1a_pkey", "sc.pt1"), ("sc.pt2.pt2_pkey", "sc.pt"), ("sc2.pt3.pt3_pkey", "sc.pt")] {
+                assert!(
+                    left.contains(&json!({ "kind": "constraint", "object": object, "takenWith": with })),
+                    "{} {extra:?}: {object} left out: {done}",
+                    server.name
+                );
+            }
+            assert!(left.iter().all(|l| l["kind"] == "constraint" || l["kind"] == "index"), "{done}");
+            assert!(!left.iter().any(|l| l["object"] == "sc.pt.pt_pkey"), "the parent's own key is dropped as the file says: {done}");
         }
     }
 }

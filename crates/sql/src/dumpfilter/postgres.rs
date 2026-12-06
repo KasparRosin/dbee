@@ -651,9 +651,40 @@ pub struct Part {
 
 /// The part a statement drops on its own, as [`Part`] describes the two forms; `None` for any
 /// other statement, and for a name of other than two parts.
-pub fn dropped_part(_st: &Statement) -> Option<Part> {
-    None
+pub fn dropped_part(st: &Statement) -> Option<Part> {
+    let text = std::str::from_utf8(&st.text).ok()?;
+    let s = Toks::new(text);
+    let end = |i: usize| i == s.t.len() || (s.text(i) == Some(";") && i + 1 == s.t.len());
+    let if_exists = |i: usize| if s.words_are(i, &["IF", "EXISTS"]) { i + 2 } else { i };
+    let two = |i: usize| -> Option<(String, String, usize)> {
+        if name_parts(&s, i) != 2 {
+            return None;
+        }
+        Some((s.name(i)?, s.name(i + 2)?, i + 3))
+    };
+    if s.words_are(0, &["DROP", "INDEX"]) {
+        let (schema, name, after) = two(if_exists(2))?;
+        return end(after).then_some(Part { schema, table: String::new(), name });
+    }
+    if !s.words_are(0, &["ALTER", "TABLE"]) {
+        return None;
+    }
+    let mut i = if_exists(2);
+    if s.is(i, "ONLY") {
+        i += 1;
+    }
+    let (schema, table, i) = two(i)?;
+    if !s.words_are(i, &["DROP", "CONSTRAINT"]) {
+        return None;
+    }
+    let i = if_exists(i + 2);
+    let name = s.name(i)?;
+    end(i + 1).then_some(Part { schema, table, name })
 }
+
+/// Why a replace of the open database leaves out a file's DROP of a partition's copy of its
+/// parent's constraint or index: the server refuses it alone, and the DROP of its table takes it.
+pub const INHERITED_LEFT_OUT: &str = "a partition's copy of its parent's constraint or index goes with its table";
 
 /// Whether the statement writes a large object as pg_dump does (`SELECT pg_catalog.lo_create(…)`,
 /// `lo_open`, `lowrite`, `lo_close`, `lo_from_bytea`, `lo_unlink`).

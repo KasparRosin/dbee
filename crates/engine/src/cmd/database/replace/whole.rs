@@ -18,7 +18,12 @@
 //! change between the check and the run. Ownership and grants are not set (Keep owners is off):
 //! the objects made again belong to the importing account. Before the first DROP the transaction
 //! locks the tables the file replaces, saying what it waits for, and, with
-//! `confirmed`, compares what `inspectFile` showed.
+//! `confirmed`, compares what `inspectFile` showed. A `--clean` dump drops each partition's copy
+//! of its parent's key (and an index attached to its parent's) on its own, which the server
+//! refuses (42P16) and which the DROP of the partition takes along anyway: the catalog names those
+//! parts (a constraint not the table's own and inherited, an attached index, of a table the file
+//! makes under a parent the file makes), and the file's DROP of each is left out and named in
+//! `replaced.leftOut`.
 //!
 //! An archive is written as SQL by `pg_restore --clean --if-exists -f -`, twice: the first output
 //! (`--schema-only`) is read for the objects the archive makes, before anything changes; the second
@@ -34,7 +39,7 @@ use dbee_dump::pick::Picked;
 use dbee_dump::plan::{WHOLE_OBJECTS_MAX, WholeFile, whole_objects, whole_objects_in};
 use dbee_dump::secrets::RunDir;
 use dbee_dump::tools::Found;
-use dbee_sql::dumpfilter::postgres::Made;
+use dbee_sql::dumpfilter::postgres::{Made, Part};
 use dbee_sql::dumpfilter::postgres::Target as PgTarget;
 use dbee_sql::dumpfilter::trailer::Maker;
 use serde_json::json;
@@ -43,7 +48,7 @@ use super::{Replace, column, lit, refused, rows};
 use crate::Json;
 use crate::cmd::database::import::{self, exec_failed, restore_failed, restore_start};
 use crate::cmd::database::inspect::read_failed;
-use crate::cmd::database::{Dependent, Lost, MadeBy, REPLACES_LISTED};
+use crate::cmd::database::{Dependent, LeftOut, Lost, MadeBy, REPLACES_LISTED};
 use crate::jobs::Stop;
 use crate::transfers::side::SideConnect;
 use crate::transfers::{Failed, cancelled, db_failed};
@@ -113,8 +118,8 @@ pub(super) async fn run(plan: &Replace, facts: &Inspected, side: SideConnect, st
         Source::Archive(_, _, picked) => picked.as_ref(),
         Source::File(_) => None,
     };
-    let existed = match locked(conn.as_ref(), plan, &file, picked, stop, progress).await {
-        Ok(existed) => existed,
+    let (existed, inherited) = match locked(conn.as_ref(), plan, &file, picked, stop, progress).await {
+        Ok(found) => found,
         Err(e) => {
             conn.close().await;
             return Err(e);
@@ -123,7 +128,8 @@ pub(super) async fn run(plan: &Replace, facts: &Inspected, side: SideConnect, st
     let schemas = column(conn.as_ref(), "SELECT nspname FROM pg_catalog.pg_namespace").await?;
     let settings = column(conn.as_ref(), "SELECT name FROM pg_catalog.pg_settings").await?;
     let target = PgTarget { keep_owners: false, file_has_drops: true, schemas: &schemas, settings: Some(&settings), rows: None };
-    let mut filter = ReplaceFilter { target, made: &file.made };
+    let parts: Vec<Part> = inherited.iter().map(|(part, _)| part.clone()).collect();
+    let mut filter = ReplaceFilter { target, made: &file.made, inherited: &parts, left_out: Vec::new() };
     let gate = ApplyGate::default();
     let (maker, restoring) = match &source {
         Source::File(maker) => (*maker, None),
@@ -135,28 +141,30 @@ pub(super) async fn run(plan: &Replace, facts: &Inspected, side: SideConnect, st
             }
         },
     };
-    let x = Exec { conn: conn.as_ref(), file: &plan.path, maker, filter: &mut filter, progress, gate: &gate };
     let (piped, tool) = match restoring {
         Some(r) => (Some(r.out), Some((r.canceller, r.ended, r.shown))),
         None => (None, None),
     };
-    let mut running = std::pin::pin!(async move {
-        match piped {
-            Some(out) => exec::run_piped_begun(x, Box::new(out)).await,
-            None => exec::run_begun(x, &[], &[]).await,
-        }
-    });
-    let ran = tokio::select! {
-        biased;
-        ran = &mut running => ran,
-        () = stop.stopped() => {
-            if let Some((c, _, _)) = &tool {
-                c.cancel();
+    let ran = {
+        let x = Exec { conn: conn.as_ref(), file: &plan.path, maker, filter: &mut filter, progress, gate: &gate };
+        let mut running = std::pin::pin!(async move {
+            match piped {
+                Some(out) => exec::run_piped_begun(x, Box::new(out)).await,
+                None => exec::run_begun(x, &[], &[]).await,
             }
-            if gate.cancel() && conn.canceller().cancel().await.is_err() {
-                log::info!("a cancel request was not delivered");
+        });
+        tokio::select! {
+            biased;
+            ran = &mut running => ran,
+            () = stop.stopped() => {
+                if let Some((c, _, _)) = &tool {
+                    c.cancel();
+                }
+                if gate.cancel() && conn.canceller().cancel().await.is_err() {
+                    log::info!("a cancel request was not delivered");
+                }
+                running.await
             }
-            running.await
         }
     };
     let done = match ran {
@@ -181,6 +189,19 @@ pub(super) async fn run(plan: &Replace, facts: &Inspected, side: SideConnect, st
         }
     };
     conn.close().await;
+    let left_out: Vec<LeftOut> = filter
+        .left_out
+        .iter()
+        .map(|part| {
+            let taken_with = inherited.iter().find(|(p, _)| p == part).map(|(_, parent)| parent.clone()).unwrap_or_default();
+            let (kind, object) = if part.table.is_empty() {
+                ("index", format!("{}.{}", part.schema, part.name))
+            } else {
+                ("constraint", format!("{}.{}.{}", part.schema, part.table, part.name))
+            };
+            LeftOut { kind: kind.into(), object, taken_with }
+        })
+        .collect();
     let shown = |o: &(String, String)| format!("{}.{}", o.0, o.1);
     let (tool, picked) = match &source {
         Source::Archive(_, f, picked) => (
@@ -205,6 +226,7 @@ pub(super) async fn run(plan: &Replace, facts: &Inspected, side: SideConnect, st
             "objects": file.objects.iter().map(shown).collect::<Vec<_>>(),
             "existed": existed,
             "picked": picked,
+            "leftOut": left_out,
         },
     }))
 }
@@ -237,7 +259,8 @@ async fn archive_objects(plan: &Replace, run: &RunDir, found: &Found, picked: Op
 /// Opens the replace's transaction on `conn` and locks, `ACCESS EXCLUSIVE`, the tables of the
 /// database that the file's objects replace, before its first DROP; then checks again what
 /// would refuse the replace, and compares what the user confirmed (`picked`: the tables picked
-/// from an archive, which the confirmation names). The objects of `file` that the database has.
+/// from an archive, which the confirmation names). The objects of `file` that the database has,
+/// and the parts of its tables whose own DROP the run leaves out ([`inherited`]).
 async fn locked(
     conn: &dyn Connection,
     plan: &Replace,
@@ -245,7 +268,7 @@ async fn locked(
     picked: Option<&Picked>,
     stop: &Stop,
     progress: &Progress,
-) -> Result<Vec<String>, Failed> {
+) -> Result<(Vec<String>, Vec<(Part, String)>), Failed> {
     let made = &file.made;
     super::hold::begin(conn).await?;
     let mut steps = Vec::new();
@@ -258,7 +281,7 @@ async fn locked(
         let now = crate::cmd::database::inspect::whole_replaces_of(conn, file).await.map(|r| crate::cmd::database::inspect::with_picked(r, picked));
         super::hold::confirm(token, now)?;
     }
-    existing(conn, made).await
+    Ok((existing(conn, made).await?, inherited(conn, made).await?))
 }
 
 /// The tables of the database that the file's relations replace, in schema and name order: what
@@ -273,6 +296,46 @@ async fn relations_of(conn: &dyn Connection, made: &[Made]) -> Result<Vec<super:
          WHERE c.relkind IN ('r', 'p') ORDER BY 2, 3"
     );
     Ok(rows(conn, &sql).await?.into_iter().filter_map(super::rel_of).collect())
+}
+
+/// The most parts of partitions a replace leaves out of the file ([`inherited`]); past it, the
+/// server's own refusal ends the replace with nothing changed.
+const INHERITED_MAX: usize = 10_000;
+
+/// The parts of the file's tables that the server refuses to drop alone and that the DROP of
+/// their table takes along, each with the parent table it comes from (`schema.name`): a
+/// constraint that is not the table's own (`conislocal` false) and comes from a parent
+/// (`coninhcount` > 0), and an index attached to an index of a parent; the table and that parent
+/// both relations the file makes. At most [`INHERITED_MAX`], in schema, table and name order.
+async fn inherited(conn: &dyn Connection, made: &[Made]) -> Result<Vec<(Part, String)>, Failed> {
+    let Some(list) = values(made)? else { return Ok(Vec::new()) };
+    let sql = format!(
+        "WITH f(s, n, k) AS (VALUES {list}), r AS (SELECT c.oid FROM pg_catalog.pg_class c \
+           JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace JOIN f ON f.s = n.nspname AND f.n = c.relname AND f.k = 'relation' \
+           WHERE c.relkind IN ('r', 'p')) \
+         SELECT n.nspname::text, c.relname::text, o.conname::text, min(pn.nspname::text || '.' || pc.relname::text) FROM pg_catalog.pg_constraint o \
+           JOIN pg_catalog.pg_class c ON c.oid = o.conrelid JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+           JOIN pg_catalog.pg_inherits h ON h.inhrelid = c.oid JOIN pg_catalog.pg_class pc ON pc.oid = h.inhparent \
+           JOIN pg_catalog.pg_namespace pn ON pn.oid = pc.relnamespace \
+           WHERE NOT o.conislocal AND o.coninhcount > 0 AND c.oid IN (SELECT oid FROM r) AND pc.oid IN (SELECT oid FROM r) \
+           GROUP BY 1, 2, 3 \
+         UNION ALL SELECT n.nspname::text, '', i.relname::text, min(pn.nspname::text || '.' || pt.relname::text) FROM pg_catalog.pg_index x \
+           JOIN pg_catalog.pg_class i ON i.oid = x.indexrelid JOIN pg_catalog.pg_namespace n ON n.oid = i.relnamespace \
+           JOIN pg_catalog.pg_inherits h ON h.inhrelid = i.oid JOIN pg_catalog.pg_index px ON px.indexrelid = h.inhparent \
+           JOIN pg_catalog.pg_class pt ON pt.oid = px.indrelid JOIN pg_catalog.pg_namespace pn ON pn.oid = pt.relnamespace \
+           WHERE x.indrelid IN (SELECT oid FROM r) AND px.indrelid IN (SELECT oid FROM r) \
+           GROUP BY 1, 2, 3 \
+         ORDER BY 1, 2, 3 LIMIT {INHERITED_MAX}"
+    );
+    Ok(rows(conn, &sql)
+        .await?
+        .into_iter()
+        .filter_map(|row| {
+            let mut c = row.into_iter();
+            let (schema, table, name, parent) = (c.next()?, c.next()?, c.next()?, c.next()?);
+            Some((Part { schema, table, name }, parent))
+        })
+        .collect())
 }
 
 /// The trailer a whole PostgreSQL dump must end with, or why it cannot replace the database.

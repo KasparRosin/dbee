@@ -568,6 +568,20 @@ pub struct Replaced {
     pub grants_kept: bool,
 }
 
+/// A statement of the file a whole PostgreSQL replace did not run (`replaced.leftOut`): the DROP
+/// of a partition's copy of its parent's constraint, or of an index attached to its parent's
+/// index, which the server refuses alone and the DROP of its table takes along.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LeftOut {
+    /// `constraint` or `index`.
+    pub kind: String,
+    /// `schema.table.constraint`, or `schema.index`.
+    pub object: String,
+    /// The parent table it comes from, `schema.name`.
+    pub taken_with: String,
+}
+
 /// `tables` as the commands take them: `[{schema, table}]`.
 fn table_items<S: serde::Serializer>(tables: &Option<Vec<TableRef>>, s: S) -> Result<S::Ok, S::Error> {
     match tables {
