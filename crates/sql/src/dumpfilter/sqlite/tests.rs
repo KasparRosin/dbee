@@ -213,3 +213,26 @@ fn a_qualified_name_after_on_is_its_table() {
         refused(sql);
     }
 }
+
+/// SQLite stores `user_version` and `application_id` as signed 32-bit integers and stores 0 for
+/// a value outside that range: such a value is refused by its line, before anything runs, rather
+/// than reported as applied.
+#[test]
+fn a_setting_outside_the_signed_32_bit_range_is_refused() {
+    for sql in [
+        "PRAGMA user_version = 2147483647;",
+        "PRAGMA user_version = -2147483648;",
+        "PRAGMA application_id=-2147483648;",
+        "PRAGMA application_id = 0;",
+    ] {
+        passes(sql);
+    }
+    for sql in [
+        "PRAGMA user_version = 2147483648;",
+        "PRAGMA user_version = -2147483649;",
+        "PRAGMA application_id=-2147483649;",
+        "PRAGMA application_id = 99999999999999999999999999;",
+    ] {
+        refused(sql);
+    }
+}
