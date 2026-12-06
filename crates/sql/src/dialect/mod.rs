@@ -33,6 +33,15 @@ impl Dialect {
     }
 }
 
+/// The longest name an engine keeps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NameLimit {
+    /// At most this many bytes of UTF-8 (Postgres: 63; a longer name is cut).
+    Bytes(usize),
+    /// At most this many characters (MySQL and MariaDB: 64; a longer name is refused).
+    Chars(usize),
+}
+
 /// How one engine writes and reads SQL. Each engine's `RULES` names every field.
 pub(crate) struct Rules {
     /// The quote around an identifier; one inside it is doubled.
@@ -79,6 +88,10 @@ pub(crate) struct Rules {
     pub lex: LexRules,
     /// The keywords for highlighting: lowercase, sorted, unique.
     pub keywords: &'static [&'static str],
+    /// Two column names that differ only in ASCII case name one column.
+    pub names_fold_case: bool,
+    /// The longest name the engine keeps, if it has a limit.
+    pub name_limit: Option<NameLimit>,
     /// Why a statement is not sent, on a connection that is read-only or not ([`Dialect::refusal`]).
     pub refuse: fn(&Code<'_>, bool) -> Option<Refusal>,
 }
@@ -313,6 +326,32 @@ impl Dialect {
     /// True when `word` is one of the engine's keywords, in any case.
     pub fn is_keyword(self, word: &str) -> bool {
         self.rules().keywords.binary_search_by(|k| k.bytes().cmp(word.bytes().map(|b| b.to_ascii_lowercase()))).is_ok()
+    }
+
+    /// What two column names that name one column have in common: the name itself, or on an
+    /// engine that ignores case in column names, the name with its ASCII letters in lower case.
+    pub fn column_key(self, name: &str) -> String {
+        if self.rules().names_fold_case { name.to_ascii_lowercase() } else { name.to_owned() }
+    }
+
+    /// `name` with `suffix` after it, `name` cut short (on a character) where the two would pass
+    /// the engine's limit for a name.
+    pub fn name_with_suffix(self, name: &str, suffix: &str) -> String {
+        let keep = match self.rules().name_limit {
+            None => name.len(),
+            Some(NameLimit::Bytes(max)) => {
+                let mut end = max.saturating_sub(suffix.len()).min(name.len());
+                while !name.is_char_boundary(end) {
+                    end -= 1;
+                }
+                end
+            }
+            Some(NameLimit::Chars(max)) => {
+                let chars = max.saturating_sub(suffix.chars().count());
+                name.char_indices().nth(chars).map_or(name.len(), |(at, _)| at)
+            }
+        };
+        format!("{}{suffix}", name.get(..keep).unwrap_or_default())
     }
 
     /// `"name"` or `` `name` ``, the engine's quote doubled inside it. NUL is an error.

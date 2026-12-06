@@ -163,7 +163,7 @@ fn real_text(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
 pub const REAL_TEXT: &str = "dbee_real_text";
 
 /// `x` as SQL that reads back as the same double.
-fn real_literal(x: f64) -> String {
+pub(crate) fn real_literal(x: f64) -> String {
     if x.is_infinite() {
         return if x > 0.0 { "1e999".into() } else { "-1e999".into() };
     }

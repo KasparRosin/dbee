@@ -55,6 +55,9 @@ pub(crate) const RULES: Rules = Rules {
         lookahead: 4,
     },
     keywords: KEYWORDS,
+    // Column names ignore case on every platform; a name holds at most 64 characters.
+    names_fold_case: true,
+    name_limit: Some(super::NameLimit::Chars(64)),
     refuse,
 };
 

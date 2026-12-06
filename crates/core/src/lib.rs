@@ -1,6 +1,7 @@
 //! dbee core (layer L0): cells, result sets, the schema model, grid text, copy formats, the file formats and the in-memory sort of a result.
 //!
-//! Plain values with serde shapes (camelCase); no I/O, no database, no UI.
+//! Plain values with serde shapes (camelCase); no database, no UI, and no file or network of its own: the file
+//! readers read whatever `std::io::Read` they are given.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 pub mod cell;

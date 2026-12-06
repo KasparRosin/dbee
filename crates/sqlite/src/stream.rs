@@ -9,6 +9,7 @@
 //! UTF-8 are refused as in a run; the interrupt stops it as it stops a run, also while it waits
 //! for the reader.
 
+use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -18,7 +19,7 @@ use dbee_sql::Dialect;
 
 use crate::connect::{Running, Session, SqliteConnection};
 use crate::errors::{self, PARAMETERS};
-use crate::query::{Columns, NUL, Reals, cell, describe, interrupted_or};
+use crate::query::{Columns, NUL, Reals, cell, describe, interrupted_or, literal};
 use crate::values::CellText;
 
 const ONE_STATEMENT: &str = "exactly one statement can be streamed";
@@ -42,14 +43,41 @@ impl SqliteConnection {
     /// [`SqliteConnection::stream`], with each row capped at `row_cap` bytes as [`row_cost`]
     /// counts them; the tests set it low.
     pub async fn stream_capped(&self, sql: &str, out: RowsOut, row_cap: usize) -> Result<StreamEnd, DbError> {
+        self.stream_as(sql, Sending { out, row_cap, values: Values::Text }).await
+    }
+
+    /// [`SqliteConnection::stream`], each value sent as the SQL literal of its own storage class,
+    /// whatever its column declares (`query::literal`): what a file of `INSERT`s needs to load back
+    /// the same types and values.
+    pub async fn stream_literals(&self, sql: &str, out: RowsOut) -> Result<StreamEnd, DbError> {
+        self.stream_as(sql, Sending { out, row_cap: STREAM_ROW_BYTES, values: Values::Literals }).await
+    }
+
+    async fn stream_as(&self, sql: &str, into: Sending) -> Result<StreamEnd, DbError> {
         let _turn = self.lock().await?;
         let gone: Arc<AtomicBool> = Arc::default();
         let abandoned = Abandoned(Some(Arc::clone(&gone)));
         let sql = sql.to_owned();
-        let streamed = self.blocking(move |s, running| stream_text(s, running, &sql, &out, row_cap, &gone)).await;
+        let streamed = self.blocking(move |s, running| stream_text(s, running, &sql, &into, &gone)).await;
         abandoned.disarm();
         streamed
     }
+}
+
+/// How a stream sends each value.
+#[derive(Clone, Copy)]
+enum Values {
+    /// As a run shows it.
+    Text,
+    /// As the SQL literal of its own storage class.
+    Literals,
+}
+
+/// Where a stream's rows go, each row's cap, and how its values are sent.
+struct Sending {
+    out: RowsOut,
+    row_cap: usize,
+    values: Values,
 }
 
 /// Set when the stream's future is dropped before its call ended: the call, which runs on, stops
@@ -71,7 +99,7 @@ impl Drop for Abandoned {
 }
 
 /// [`SqliteConnection::stream`]'s work, on the blocking thread.
-fn stream_text(s: &mut Session, running: &Running, sql: &str, out: &RowsOut, row_cap: usize, gone: &AtomicBool) -> Result<StreamEnd, DbError> {
+fn stream_text(s: &mut Session, running: &Running, sql: &str, into: &Sending, gone: &AtomicBool) -> Result<StreamEnd, DbError> {
     if sql.contains('\0') {
         return Err(DbError::Other(NUL.into()));
     }
@@ -79,23 +107,21 @@ fn stream_text(s: &mut Session, running: &Running, sql: &str, out: &RowsOut, row
     let [range] = ranges.as_slice() else { return Err(DbError::Other(ONE_STATEMENT.into())) };
     s.refused.store(0, Ordering::Relaxed);
     let stopped = || running.interrupted() || gone.load(Ordering::Acquire);
-    stream_statement(s, running, sql, range.start, range.end, out, row_cap, &stopped)
+    stream_statement(s, running, sql, range.clone(), into, &stopped)
         .map_err(|e| interrupted_or(running, errors::refused(e, s.refused.load(Ordering::Relaxed))))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn stream_statement(
     s: &mut Session,
     running: &Running,
     sql: &str,
-    start: usize,
-    end: usize,
-    out: &RowsOut,
-    row_cap: usize,
+    range: Range<usize>,
+    into: &Sending,
     stopped: &dyn Fn() -> bool,
 ) -> Result<StreamEnd, DbError> {
-    let failed = |e: rusqlite::Error| errors::in_text(e, sql, start);
-    let text = sql.get(start..end).ok_or_else(|| DbError::Other("the statement is not in the text".into()))?;
+    let Sending { out, row_cap, values } = into;
+    let failed = |e: rusqlite::Error| errors::in_text(e, sql, range.start);
+    let text = sql.get(range.clone()).ok_or_else(|| DbError::Other("the statement is not in the text".into()))?;
     let c = &s.conn;
     let mut st = c.prepare(text).map_err(failed)?;
     if st.parameter_count() > 0 {
@@ -110,7 +136,7 @@ fn stream_statement(
         return Err(DbError::Cancelled);
     }
     let mut reals = Reals { conn: c, cast: None };
-    let mut batcher = Batcher::with_row_cap(row_cap);
+    let mut batcher = Batcher::with_row_cap(*row_cap);
     let mut width: Option<usize> = None;
     let mut rows = st.raw_query();
     while let Some(row) = rows.next().map_err(failed)? {
@@ -130,7 +156,11 @@ fn stream_statement(
         };
         let mut cells = Vec::with_capacity(n);
         for i in 0..n {
-            cells.push(cell(row.get_ref(i).map_err(errors::from_sqlite)?, &mut reals).map_err(failed)?);
+            let v = row.get_ref(i).map_err(errors::from_sqlite)?;
+            cells.push(match values {
+                Values::Text => cell(v, &mut reals).map_err(failed)?,
+                Values::Literals => literal(v),
+            });
         }
         let cost = row_cost(cells.iter().map(|cell| cell.as_ref().map(CellText::len)));
         batcher.admit(cost)?;

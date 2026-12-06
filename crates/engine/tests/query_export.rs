@@ -522,49 +522,34 @@ fn a_failed_export_leaves_the_tabs_transaction_open() {
 }
 
 /// The re-run copies no setting of how text is read or sent, nor one that would end its
-/// transaction: Postgres `backslash_quote` and `idle_in_transaction_session_timeout`, MySQL
-/// `character_set_results` and `collation_connection`.
+/// transaction: Postgres `backslash_quote` and `idle_in_transaction_session_timeout`.
+///
+/// Postgres only. On MySQL a copied `character_set_*` or `collation_*` cannot be seen on the test
+/// servers: they run with `performance_schema` off, so the re-run copies only its fixed list
+/// (`time_zone`, `sql_mode` and four limits), which holds no encoding setting whatever the guard
+/// does; a re-run that copied them is not caught here (a mutation that copies them passed).
 #[test]
 fn the_rerun_never_copies_encoding_settings() {
     dbee_testkit::require_testdb!();
     common::for_each_engine(|t, s| {
+        if kind(t) != dbee_config::DbKind::Postgres {
+            return;
+        }
         let name = t.name();
-        let (sets, select): (&[&str], &str) = match kind(t) {
-            dbee_config::DbKind::Postgres => (
-                &["SET backslash_quote = 'on'", "SET idle_in_transaction_session_timeout = '1h'"],
-                "SELECT n, current_setting('backslash_quote') AS bq, current_setting('idle_in_transaction_session_timeout') AS idle \
-                 FROM generate_series(1, 10001) AS n",
-            ),
-            dbee_config::DbKind::Sqlite => return,
-            _ => (
-                &["SET SESSION character_set_results = 'utf8mb3'", "SET SESSION collation_connection = 'utf8mb4_bin'"],
-                "SELECT id, @@session.character_set_results AS r, @@session.collation_connection AS c FROM shop.big_rows WHERE id <= 10001 ORDER BY id",
-            ),
-        };
-        query(s, sets[0]);
-        again(s, sets[1]);
-        let r = again(s, select);
+        query(s, "SET backslash_quote = 'on'");
+        again(s, "SET idle_in_transaction_session_timeout = '1h'");
+        let r = again(
+            s,
+            "SELECT n, current_setting('backslash_quote') AS bq, current_setting('idle_in_transaction_session_timeout') AS idle \
+             FROM generate_series(1, 10001) AS n",
+        );
         assert_eq!(r["results"][0]["complete"], false, "{name}");
         let folder = Folder::new();
         let path = folder.0.join("enc.csv");
         let done = run(s, "query.export", json!({ "path": path }));
         let last = records(&path).pop().unwrap();
-        for copied in ["on", "1h", "utf8mb3", "utf8mb4_bin"] {
+        for copied in ["on", "1h"] {
             assert!(!last.split(',').any(|v| v == copied), "{name}: {copied} copied: {last}; {done}");
-        }
-        // The values as the tab's session holds them, in this server's own names: the re-run's
-        // differ from each.
-        if kind(t) != dbee_config::DbKind::Postgres {
-            again(s, "SELECT @@session.character_set_results AS r, @@session.collation_connection AS c");
-            let held = folder.0.join("held.csv");
-            run(s, "query.export", json!({ "path": held }));
-            let seen = records(&held).pop().unwrap();
-            let seen: Vec<&str> = seen.split(',').collect();
-            let rerun: Vec<&str> = last.split(',').skip(1).collect();
-            assert_eq!(seen.len(), 2, "{name}: {seen:?}");
-            for (s, r) in seen.iter().zip(&rerun) {
-                assert_ne!(s, r, "{name}: the tab's {s} was copied: {last}");
-            }
         }
     });
 }

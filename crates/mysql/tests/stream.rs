@@ -10,12 +10,11 @@ use std::time::{Duration, Instant};
 
 use dbee_config::{ConnectionConfig, DbKind, SshAuth, SshConfig, SslMode};
 use dbee_core::{Cell, Column, ResultSet};
-use dbee_driver::transfer::{BATCH_BYTES, BATCH_ROWS, BATCHES_IN_FLIGHT, RowsMsg, RowsOut, StreamEnd};
+use dbee_driver::transfer::{BATCH_BYTES, BATCH_ROWS, BATCHES_IN_FLIGHT, RowsIn, RowsMsg, RowsOut, StreamEnd};
 use dbee_driver::{Connection, DbError, Purpose, QUERY_LIMITS, ROW_COST, Target, cell_cost};
 use dbee_mysql::{MySqlConnection, connect};
 use dbee_ssh::{AgentSource, SshEnv, SshSecrets, Tunnel};
 use dbee_testkit::{Kind, Server, TestDb, require_testdb, temp_home};
-use tokio::sync::mpsc::Receiver;
 
 fn mysql_servers(db: &TestDb) -> impl Iterator<Item = &Server> {
     db.servers_of(&[Kind::MySql, Kind::MariaDb])
@@ -72,7 +71,7 @@ impl Got {
     }
 }
 
-async fn drain(rx: &mut Receiver<RowsMsg>, got: &mut Got) {
+async fn drain(rx: &mut RowsIn, got: &mut Got) {
     while let Some(msg) = rx.recv().await {
         match msg {
             RowsMsg::Columns(c) if got.columns.is_none() && got.batches.is_empty() => got.columns = Some(c),
@@ -182,7 +181,7 @@ async fn command_of(watcher: &MySqlConnection, id: u64) -> Option<String> {
 }
 
 /// Waits until the reader `rx` holds every message the channel takes: the driver can send no more.
-async fn until_full(rx: &Receiver<RowsMsg>, name: &str) {
+async fn until_full(rx: &RowsIn, name: &str) {
     let deadline = Instant::now() + Duration::from_secs(60);
     while rx.len() < BATCHES_IN_FLIGHT {
         assert!(Instant::now() < deadline, "{name}: the stream never filled the channel");
@@ -414,4 +413,28 @@ async fn stream_million_rows_rate_and_memory() {
         }
     }
     t.close().await;
+}
+
+/// The server ends a connection whose client takes nothing for `net_write_timeout` (60 seconds by
+/// default) while it sends a result; a stream sets it long, so a writer held up for longer still
+/// gets every row.
+#[tokio::test]
+#[ignore = "timing: pauses the reader for 70 seconds"]
+async fn a_reader_paused_70_seconds_still_gets_every_row() {
+    let db = require_testdb!();
+    let s = db.server("mysql80").expect("the mysql80 test server");
+    let c = open(s, db).await;
+    let (out, mut rx) = RowsOut::channel();
+    let streaming = tokio::spawn({
+        let c = Arc::clone(&c);
+        async move { Connection::stream(&*c, &hundred_megabytes(), out).await }
+    });
+    until_full(&rx, &s.name).await;
+    tokio::time::sleep(Duration::from_secs(70)).await;
+    let mut got = Got { columns: None, batches: Vec::new(), out_of_order: false, end: Err(DbError::Other("not ended".into())) };
+    drain(&mut rx, &mut got).await;
+    got.end = streaming.await.unwrap();
+    assert_eq!(got.end, Ok(StreamEnd { rows: 100_000 }), "{}", s.name);
+    assert_eq!(got.rows().len(), 100_000);
+    assert_eq!(ok(&c, "SELECT @@SESSION.net_write_timeout").await.rows, [[Some("3600".to_owned())]]);
 }

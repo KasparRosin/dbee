@@ -255,7 +255,7 @@ fn written_format(
             if sql_table.trim().is_empty() || sql_table.contains('\0') {
                 return Err(bad("`sqlTable` names the table the INSERTs write into"));
             }
-            Format::Sql { dialect, table: sql_table.to_owned(), columns }
+            Format::Sql { dialect, table: sql_table.to_owned(), columns, literals: false }
         }
         _ => Format::Csv(csv),
     })
@@ -338,7 +338,18 @@ async fn stream_into(
     stop: &Arc<Stop>,
     progress: Arc<Progress>,
 ) -> Result<(PartFile, Written), EngineError> {
-    write_from(part, format, stop, progress, |out| stoppable(conn.canceller(), conn.stream(sql, out), stop)).await
+    // SQLite's values each keep a type of their own, whatever their column declares: in SQL each
+    // is written as the literal of its own type, which the driver gives.
+    let format = match format {
+        Format::Sql { dialect: dialect @ dbee_sql::Dialect::Sqlite, table, columns, .. } => Format::Sql { dialect, table, columns, literals: true },
+        other => other,
+    };
+    let literals = matches!(format, Format::Sql { literals: true, .. });
+    write_from(part, format, stop, progress, |out| {
+        let rows = if literals { conn.stream_literals(sql, out) } else { conn.stream(sql, out) };
+        stoppable(conn.canceller(), rows, stop)
+    })
+    .await
 }
 
 /// What `feed` sends into its [`RowsOut`] written to `part` in `format` on a blocking thread: the
@@ -449,6 +460,8 @@ fn export_tables(s: &mut Session, params: &Json) -> Result<Outcome, EngineError>
         let written = written_format(format, csv, dialect, name, info.columns.clone())?;
         work.push(OneTable { table, path, sql, format: written });
     }
+    // Files an export of a dbee that has ended kept aside here go back first.
+    let restored = put_back_kept_asides(&folder);
     // Files there are replaced only when told: one question for all of them.
     let there: Vec<PathBuf> = work.iter().filter(|w| std::fs::symlink_metadata(&w.path).is_ok()).map(|w| w.path.clone()).collect();
     if !there.is_empty() && !force {
@@ -476,7 +489,7 @@ fn export_tables(s: &mut Session, params: &Json) -> Result<Outcome, EngineError>
     let stop = Arc::new(Stop::default());
     let progress = Arc::new(Progress::new(None, None, Some(u64::try_from(work.len()).unwrap_or(u64::MAX))));
     let open = crate::transfers::side::open_side_connection(s, id, Purpose::Transfer, Arc::clone(&stop))?;
-    let job = SeveralTables { folder: folder.clone(), made, force, there, allowed: s.allowed_dirs.clone(), tables: work };
+    let job = SeveralTables { folder: folder.clone(), made, force, there, allowed: s.allowed_dirs.clone(), tables: work, restored };
     let run = export_several(open, job, first, Arc::clone(&stop), Arc::clone(&progress));
     let then = keep_choices(format, header, delimiter, folder.parent().map(Path::to_path_buf));
     let started = Started { kind: TransferKind::Export, connection: id, from: TransferFrom::Schema(schema), file: None, stop, progress };
@@ -501,6 +514,8 @@ struct SeveralTables {
     there: Vec<PathBuf>,
     allowed: Option<Vec<PathBuf>>,
     tables: Vec<OneTable>,
+    /// The files an ended dbee's export had kept aside, put back before this one started.
+    restored: Vec<Json>,
 }
 
 /// Several tables into one folder on one side connection, one after another, all or nothing:
@@ -514,7 +529,7 @@ async fn export_several(
     stop: Arc<Stop>,
     progress: Arc<Progress>,
 ) -> Result<Json, EngineError> {
-    let SeveralTables { folder, made, force, there, allowed, tables } = job;
+    let SeveralTables { folder, made, force, there, allowed, tables, restored } = job;
     let parts = write_several(open, &tables, first, force, allowed.as_deref(), &stop, &progress).await?;
     // A stop that came while the last table was written places nothing.
     if stop.is_set() {
@@ -529,8 +544,8 @@ async fn export_several(
             if there.contains(&t.path)
                 && let Err(e) = asides.keep(&t.path)
             {
-                asides.restore();
-                return Err(file_failed(&t.path, e.to_string()));
+                let left = asides.restore();
+                return Err(with_kept_aside(file_failed(&t.path, e.to_string()), left));
             }
         }
     }
@@ -569,12 +584,16 @@ async fn export_several(
                 let _ = std::fs::remove_file(path);
             }
         }
-        asides.restore();
-        return Err(e);
+        let left = asides.restore();
+        return Err(with_kept_aside(e, left));
     }
     asides.drop_all();
     made.keep();
-    Ok(json!({ "folder": folder, "files": files, "rows": rows, "bytes": bytes, "warnings": warnings }))
+    let mut done = json!({ "folder": folder, "files": files, "rows": rows, "bytes": bytes, "warnings": warnings });
+    if !restored.is_empty() {
+        done["restored"] = json!(restored);
+    }
+    Ok(done)
 }
 
 /// The folder a several-table export made, removed when the export does not finish, however it
@@ -607,41 +626,138 @@ impl Drop for MadeFolder {
     }
 }
 
+/// The file operations [`Asides`] makes, apart so that the tests can make each fail.
+#[derive(Clone, Copy)]
+struct FileOps {
+    link: fn(&Path, &Path) -> std::io::Result<()>,
+    copy: fn(&Path, &Path) -> std::io::Result<u64>,
+    rename: fn(&Path, &Path) -> std::io::Result<()>,
+}
+
+impl Default for FileOps {
+    fn default() -> FileOps {
+        FileOps {
+            link: |from, to| std::fs::hard_link(from, to),
+            copy: |from, to| std::fs::copy(from, to),
+            rename: |from, to| std::fs::rename(from, to),
+        }
+    }
+}
+
 /// The files an export replaces, each kept under another name in its folder until the export is
 /// placed: a second link to the same file, or a copy where the file system has no links.
 #[derive(Default)]
-struct Asides(Vec<(PathBuf, PathBuf)>);
+struct Asides {
+    kept: Vec<(PathBuf, PathBuf)>,
+    ops: FileOps,
+}
 
 impl Asides {
     /// Keeps `path` aside.
     fn keep(&mut self, path: &std::path::Path) -> std::io::Result<()> {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let aside = path.with_file_name(format!(".dbee-{}-{n}.dbee-old", std::process::id()));
-        if std::fs::hard_link(path, &aside).is_err() {
-            std::fs::copy(path, &aside)?;
+        let aside = aside_path(path, n);
+        if (self.ops.link)(path, &aside).is_err()
+            && let Err(e) = (self.ops.copy)(path, &aside)
+        {
+            // A copy that stopped part way is not the user's file.
+            let _ = std::fs::remove_file(&aside);
+            return Err(e);
         }
-        self.0.push((path.to_owned(), aside));
+        self.kept.push((path.to_owned(), aside));
         Ok(())
     }
 
     fn has(&self, path: &std::path::Path) -> bool {
-        self.0.iter().any(|(p, _)| p == path)
+        self.kept.iter().any(|(p, _)| p == path)
     }
 
-    /// Each file back at its own name, as it was.
-    fn restore(&mut self) {
-        for (path, aside) in self.0.drain(..) {
-            let _ = std::fs::rename(&aside, &path);
-        }
+    /// Each file back at its own name, as it was: each `(path, aside)` that could not be.
+    fn restore(&mut self) -> Vec<(PathBuf, PathBuf)> {
+        let rename = self.ops.rename;
+        self.kept.drain(..).filter(|(path, aside)| rename(aside, path).is_err()).collect()
     }
 
     /// The export is placed: the files it replaced go.
     fn drop_all(&mut self) {
-        for (_, aside) in self.0.drain(..) {
+        for (_, aside) in self.kept.drain(..) {
             let _ = std::fs::remove_file(aside);
         }
     }
+}
+
+/// `e`, saying for each file that could not be put back where it is kept now (`data.keptAside`).
+fn with_kept_aside(e: EngineError, left: Vec<(PathBuf, PathBuf)>) -> EngineError {
+    let EngineError::Db { code, mut message, mut data } = e else { return e };
+    if left.is_empty() {
+        return EngineError::Db { code, message, data };
+    }
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    for (path, aside) in &left {
+        let (path_said, aside_said) = (crate::transfers::as_said(path, home.as_deref()), crate::transfers::as_said(aside, home.as_deref()));
+        message.push_str(&format!(" dbee could not put {path_said} back as it was: that file is now {aside_said}."));
+    }
+    let kept: Vec<Json> = left.iter().map(|(path, aside)| json!({ "path": path, "keptAs": aside })).collect();
+    match data.as_object_mut() {
+        Some(fields) => {
+            fields.insert("keptAside".into(), json!(kept));
+        }
+        None => data = json!({ "keptAside": kept }),
+    }
+    EngineError::Db { code, message, data }
+}
+
+/// The end of the name a file kept aside has.
+const ASIDE_END: &str = ".dbee-old";
+
+/// The name `path` is kept aside under, in its folder: `.dbee-<pid>-<n>-<name>.dbee-old`, so that
+/// a later export can put it back should this dbee end first; without the name when the name is
+/// not UTF-8 or the whole would be longer than a file system takes (such a file is put back only
+/// by the export that kept it).
+fn aside_path(path: &Path, n: u64) -> PathBuf {
+    let head = format!(".dbee-{}-{n}", std::process::id());
+    let named = path.file_name().and_then(|name| name.to_str()).map(|name| format!("{head}-{name}{ASIDE_END}"));
+    path.with_file_name(named.filter(|name| name.len() <= NAME_BYTES).unwrap_or_else(|| format!("{head}{ASIDE_END}")))
+}
+
+/// The process id and the file name in the name of a file kept aside, `.dbee-<pid>-<n>-<name>.dbee-old`.
+fn kept_aside_name(name: &str) -> Option<(u32, &str)> {
+    let rest = name.strip_prefix(".dbee-")?.strip_suffix(ASIDE_END)?;
+    let (pid, rest) = rest.split_once('-')?;
+    let (n, original) = rest.split_once('-')?;
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let a_name = !original.is_empty() && original != "." && original != ".." && !original.contains(['/', '\\']);
+    (digits(pid) && digits(n) && a_name).then_some(())?;
+    Some((pid.parse().ok()?, original))
+}
+
+/// Whether process `pid` has ended, where dbee can tell: on Linux, by `/proc`. Elsewhere it
+/// never says so.
+fn process_gone(pid: u32) -> bool {
+    let proc = Path::new("/proc");
+    cfg!(target_os = "linux") && proc.join("self").exists() && !proc.join(pid.to_string()).exists()
+}
+
+/// Puts back each file in `folder` that a forced several-table export of a dbee that has ended
+/// kept aside (that dbee ended before it put the file back or removed it), each under its own
+/// name: `{path, keptAs}` for each.
+fn put_back_kept_asides(folder: &Path) -> Vec<Json> {
+    let Ok(entries) = std::fs::read_dir(folder) else { return Vec::new() };
+    let mut back = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some((pid, original)) = name.to_str().and_then(kept_aside_name) else { continue };
+        if pid == std::process::id() || !process_gone(pid) {
+            continue;
+        }
+        let (aside, path) = (entry.path(), folder.join(original));
+        match std::fs::rename(&aside, &path) {
+            Ok(()) => back.push(json!({ "path": path, "keptAs": aside })),
+            Err(e) => log::warn!("{} was not put back as {}: {e}", aside.display(), path.display()),
+        }
+    }
+    back
 }
 
 /// Every table of `tables` written to its part file, closed: the parts and what each holds.
@@ -1119,6 +1235,33 @@ enum SessionStep {
     Setting { name: String, value: String },
 }
 
+/// The steps that copy MySQL session variables, from rows of (name, value) as
+/// `performance_schema.variables_by_thread` or the fixed list give them: each `SET SESSION` with
+/// the variable it copies. Left out: a variable [`NOT_COPIED`], one of the text's encoding
+/// ([`is_encoding_setting`]), a NULL, and a name that is not letters, digits and `_`. A value is
+/// written bare when it is a number, else as the dialect's literal.
+fn mysql_steps(rows: &[Vec<Option<String>>], d: dbee_sql::Dialect) -> Result<Vec<(SessionStep, String)>, DbError> {
+    let mut out = Vec::new();
+    for row in rows {
+        let [Some(name), Some(value)] = row.as_slice() else { continue };
+        let name = name.to_ascii_lowercase();
+        if NOT_COPIED.contains(&name.as_str())
+            || is_encoding_setting(&name)
+            || name.is_empty()
+            || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            continue;
+        }
+        let value = if !value.is_empty() && value.parse::<f64>().is_ok() {
+            value.clone()
+        } else {
+            d.literal(value).map_err(|e| DbError::Other(e.to_string()))?
+        };
+        out.push((SessionStep::Sql(format!("SET SESSION {name} = {value}")), name));
+    }
+    Ok(out)
+}
+
 /// MariaDB's settings a re-run copies when the session's own cannot be listed.
 const FIXED_LIST: &[&str] = &["time_zone", "sql_mode", "div_precision_increment", "group_concat_max_len", "sql_select_limit", "max_join_size"];
 
@@ -1198,20 +1341,7 @@ async fn read_session(job: &Rerun) -> Result<(Vec<(SessionStep, String)>, bool),
                     FIXED_LIST.iter().zip(values).map(|(n, v)| vec![Some((*n).to_owned()), v]).collect()
                 }
             };
-            for row in &rows {
-                let [Some(name), Some(value)] = row.as_slice() else { continue };
-                let name = name.to_ascii_lowercase();
-                // A name as the server lists them: letters, digits and `_` only.
-                if NOT_COPIED.contains(&name.as_str())
-                    || is_encoding_setting(&name)
-                    || name.is_empty()
-                    || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-                {
-                    continue;
-                }
-                let value = if !value.is_empty() && value.parse::<f64>().is_ok() { value.clone() } else { lit(value)? };
-                out.push((SessionStep::Sql(format!("SET SESSION {name} = {value}")), name));
-            }
+            out.extend(mysql_steps(&rows, d)?);
             if !job.variables.is_empty() {
                 let names = job
                     .variables
@@ -1331,7 +1461,156 @@ fn cancel(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
 
 #[cfg(test)]
 mod tests {
+    /// Only the read-only transaction's refusal reads as "the statement tried to write": any other
+    /// server error of a re-run keeps the server's words and code.
+    #[test]
+    fn a_rerun_failing_on_the_server_keeps_its_words_and_code() {
+        let server = |code: &str, message: &str| {
+            DbError::Server(Box::new(dbee_driver::ServerError {
+                code: code.into(),
+                code_label: None,
+                message: message.into(),
+                detail: None,
+                hint: None,
+                position: None,
+                meaning: None,
+            }))
+        };
+        for (code, message) in [
+            ("42P01", "relation \"shop.gone\" does not exist"),
+            ("22012", "division by zero"),
+            ("1146", "Table 'shop.gone' doesn't exist"),
+            ("1365", "Division by 0"),
+        ] {
+            let e = refused_write(db_failed(&server(code, message)), 7);
+            assert_eq!(e.code(), "server", "{code}");
+            assert_eq!(e.data().get("serverCode").and_then(Json::as_str), Some(code));
+            assert!(e.to_string().contains(message), "{code}: {e}");
+        }
+        for e in [
+            db_failed(&server("25006", "cannot execute INSERT in a read-only transaction")),
+            db_failed(&server("1792", "Cannot execute statement in a READ ONLY transaction.")),
+            db_failed(&DbError::ReadOnly { message: "read-only".into() }),
+        ] {
+            let e = refused_write(e, 7);
+            assert_eq!(e.code(), "rerunWrites");
+            assert!(e.to_string().contains("The 7 rows shown can still be exported"), "{e}");
+        }
+    }
+
+    /// The MySQL re-run's copy of a session, from rows as a server with the performance schema
+    /// lists a thread's variables that differ from the global ones.
+    #[test]
+    fn the_mysql_rerun_never_copies_encoding_settings() {
+        let row = |n: &str, v: Option<&str>| vec![Some(n.to_owned()), v.map(str::to_owned)];
+        let rows = vec![
+            row("character_set_client", Some("latin1")),
+            row("character_set_connection", Some("latin1")),
+            row("character_set_results", Some("latin1")),
+            row("CHARACTER_SET_DATABASE", Some("latin1")),
+            row("character_set_filesystem", Some("binary")),
+            row("collation_connection", Some("latin1_swedish_ci")),
+            row("Collation_Database", Some("latin1_swedish_ci")),
+            row("autocommit", Some("OFF")),
+            row("session_track_schema", Some("OFF")),
+            row("transaction_read_only", Some("ON")),
+            row("sql_mode", Some("ANSI_QUOTES,NO_BACKSLASH_ESCAPES")),
+            row("time_zone", Some("+02:00")),
+            row("max_join_size", Some("1000")),
+            row("lc_time_names", Some("it'IT\\")),
+            row("sql_select_limit", None),
+            row("x; DROP TABLE t", Some("1")),
+            row("", Some("1")),
+            vec![Some("only_a_name".to_owned())],
+        ];
+        let steps = mysql_steps(&rows, dbee_sql::Dialect::MySql).unwrap();
+        let sql: Vec<String> = steps
+            .iter()
+            .map(|(step, _)| match step {
+                SessionStep::Sql(sql) => sql.clone(),
+                SessionStep::Setting { name, .. } => panic!("a Postgres step: {name}"),
+            })
+            .collect();
+        assert_eq!(
+            sql,
+            [
+                "SET SESSION sql_mode = 'ANSI_QUOTES,NO_BACKSLASH_ESCAPES'",
+                "SET SESSION time_zone = '+02:00'",
+                "SET SESSION max_join_size = 1000",
+                "SET SESSION lc_time_names = _utf8mb4 X'69742749545C'",
+            ]
+        );
+        let names: Vec<&str> = steps.iter().map(|(_, name)| name.as_str()).collect();
+        assert_eq!(names, ["sql_mode", "time_zone", "max_join_size", "lc_time_names"]);
+    }
+
     use std::time::{Duration, Instant};
+
+    /// The names in `dir`, sorted.
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        names
+    }
+
+    /// A file system without links whose copy stops part way: the half copy kept aside goes, and
+    /// the export fails before it replaces anything.
+    #[test]
+    fn a_partial_copy_kept_aside_is_removed() {
+        let home = dbee_testkit::temp_home(None, None);
+        let path = home.home.join("a.csv");
+        std::fs::write(&path, "the user's\n").unwrap();
+        let ops = FileOps {
+            link: |_, _| Err(std::io::Error::other("no links here")),
+            copy: |_, to| {
+                std::fs::write(to, "the u")?;
+                Err(std::io::Error::other("the disk is full"))
+            },
+            ..FileOps::default()
+        };
+        let mut asides = Asides { kept: Vec::new(), ops };
+        assert!(asides.keep(&path).is_err());
+        let left: Vec<String> = names(&home.home).into_iter().filter(|n| n.contains("dbee-old")).collect();
+        assert_eq!(left, Vec::<String>::new(), "no half copy left");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "the user's\n");
+    }
+
+    /// A file is kept aside under a name that says whose and which file it was, when that name
+    /// fits; only such names are read back.
+    #[test]
+    fn kept_aside_names_read_back() {
+        let aside = aside_path(Path::new("/d/a-b.csv"), 7);
+        let name = aside.file_name().unwrap().to_str().unwrap().to_owned();
+        assert_eq!(name, format!(".dbee-{}-7-a-b.csv.dbee-old", std::process::id()));
+        assert_eq!(kept_aside_name(&name), Some((std::process::id(), "a-b.csv")));
+        let long = format!("/d/{}", "x".repeat(250));
+        assert_eq!(aside_path(Path::new(&long), 3).file_name().unwrap().to_str().unwrap(), format!(".dbee-{}-3.dbee-old", std::process::id()));
+        for not in [".dbee-1-2.dbee-old", ".dbee-1-x-a.dbee-old", ".dbee--2-a.dbee-old", ".dbee-1-2-...dbee-old", ".dbee-1-2-.dbee-old", "a.dbee-old"]
+        {
+            assert_eq!(kept_aside_name(not), None, "{not}");
+        }
+        assert_eq!(kept_aside_name(".dbee-1-2-a.dbee-old.dbee-old"), Some((1, "a.dbee-old")));
+    }
+
+    /// A file kept aside that cannot be put back: the error names where it is.
+    #[test]
+    fn a_failed_put_back_names_where_the_file_is_kept() {
+        let home = dbee_testkit::temp_home(None, None);
+        let path = home.home.join("a.csv");
+        std::fs::write(&path, "the user's\n").unwrap();
+        let ops = FileOps { rename: |_, _| Err(std::io::Error::other("refused")), ..FileOps::default() };
+        let mut asides = Asides { kept: Vec::new(), ops };
+        asides.keep(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let left = asides.restore();
+        let aside = home.home.join(names(&home.home).into_iter().find(|n| n.ends_with(".dbee-old")).unwrap());
+        assert_eq!(std::fs::read_to_string(&aside).unwrap(), "the user's\n");
+        let e = with_kept_aside(file_failed(&path, "it failed"), left);
+        let EngineError::Db { message, data, .. } = &e else { panic!("{e:?}") };
+        let aside_name = aside.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(message.contains(&aside_name), "{message}");
+        assert_eq!(data["keptAside"], json!([{ "path": path, "keptAs": aside }]), "{data}");
+    }
 
     use dbee_core::{Catalog, RelKind, SchemaInfo, TableInfo};
 
@@ -1572,6 +1851,7 @@ mod tests {
             there: Vec::new(),
             allowed: None,
             tables: vec![table],
+            restored: Vec::new(),
         };
         (folder, job, first)
     }
