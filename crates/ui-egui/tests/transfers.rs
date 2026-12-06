@@ -3035,36 +3035,31 @@ fn a_schema_picked_back_waits_for_its_own_new_answer() {
 /// Unarmed on pg14: a replace refused before anything changed brings the dialog back with the
 /// refusal, and the database may have changed since the list was read: the dialog reads the file
 /// again, REPLACE is off from the frame the dialog is back until that new answer's list has been
-/// seen, and the refusal stays in view meanwhile.
+/// brought into view and seen, at 1400 × 900 and at 640 × 420, and the refusal stays.
 #[test]
 fn a_refused_replace_reads_again_before_replace_is_on() {
     let db = dbee_testkit::require_testdb!();
     let server = pg14_server(db);
-    let (name, _drop) = rows_database(db, server);
-    let mut ui = connected_to_target(db, &dbee_testkit::target(server), Some(&name), egui::vec2(1400.0, 900.0));
-    let path = ui.home.home.join("rows.sql");
-    std::fs::write(&path, ROWS_FILE).unwrap();
-    import_file(&mut ui, &path);
-    ui.click("dialog-into-replace");
-    ui.until("SCHEMA", |ui| ui.tag("dialog-schema").is_some());
-    choose_schema(&mut ui, "sc3");
-    ui.until("the relations of sc3", |ui| ui.tag("dialog-rows-of").is_some_and(|t| t["value"] == json!(["sc3.notes", "sc3.orders"])));
-    ui.until("REPLACE on", |ui| enabled(ui, "dialog-ok"));
-    ui.click("dialog-ok");
-    ui.until("the refusal in the dialog", |ui| ui.tag("dialog-refusal").is_some());
-    assert!(!enabled(&mut ui, "dialog-ok"), "REPLACE off in the frame the dialog is back");
-    let mut on = false;
-    for f in 0..600 {
-        if enabled(&mut ui, "dialog-ok") {
-            assert_eq!(ui.value("dialog-rows-of"), json!(["sc3.notes", "sc3.orders"]), "frame {f}");
-            on = true;
-            break;
-        }
-        assert!(ui.tag("dialog-refusal").is_some(), "frame {f}: the refusal stays in view");
-        ui.frame();
+    for size in SIZES {
+        let at = format!("{size:?}");
+        let (name, _drop) = rows_database(db, server);
+        let mut ui = connected_to_target(db, &dbee_testkit::target(server), Some(&name), size);
+        let path = ui.home.home.join("rows.sql");
+        std::fs::write(&path, ROWS_FILE).unwrap();
+        import_file(&mut ui, &path);
+        ui.click("dialog-into-replace");
+        ui.until("SCHEMA", |ui| ui.tag("dialog-schema").is_some());
+        choose_schema(&mut ui, "sc3");
+        ui.until("the relations of sc3", |ui| ui.tag("dialog-rows-of").is_some_and(|t| t["value"] == json!(["sc3.notes", "sc3.orders"])));
+        ui.until("REPLACE on", |ui| enabled(ui, "dialog-ok"));
+        ui.click("dialog-ok");
+        ui.until("the refusal in the dialog", |ui| ui.tag("dialog-refusal").is_some());
+        assert!(!enabled(&mut ui, "dialog-ok"), "{at}: REPLACE off in the frame the dialog is back");
+        // On again only once the list read again has been whole in view, without a scroll by hand.
+        replace_on_only_for(&mut ui, size, &json!(["sc3.notes", "sc3.orders"]), &at);
+        assert_eq!(ui.value("dialog-schema"), json!("sc3"), "{at}");
+        assert!(ui.tag("dialog-refusal").is_some(), "{at}: the refusal stays");
     }
-    assert!(on, "REPLACE on once the list read again was seen");
-    assert_eq!(ui.value("dialog-schema"), json!("sc3"));
 }
 
 /// Unarmed on pg14: the replace carries the token of the list the user saw. A partition added to
