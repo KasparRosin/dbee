@@ -3072,32 +3072,32 @@ fn a_replace_of_a_database_changed_since_its_list_was_seen_comes_back_to_the_dia
     let db = dbee_testkit::require_testdb!();
     let server = pg14_server(db);
     for size in SIZES {
-    let at = format!("{size:?}");
-    let (name, _drop) = wide_database(db, server);
-    let mut ui = connected_to_target(db, &dbee_testkit::target(server), Some(&name), size);
-    let path = ui.home.home.join("rows.sql");
-    std::fs::write(&path, ROWS_FILE).unwrap();
-    import_file(&mut ui, &path);
-    ui.click("dialog-into-replace");
-    replace_on_only_for(&mut ui, size, &wide_rows_of(), &format!("{at}, before"));
-    sql_on(db, server, &name, "CREATE TABLE public.orders_2040 PARTITION OF public.orders FOR VALUES FROM (2040) TO (2041)");
-    ui.click("dialog-ok");
-    ui.until("the refusal in the dialog", |ui| ui.tag("dialog-refusal").is_some());
-    let what = ui.value("dialog-refusal-what-to-do");
-    assert!(
-        what.as_str().is_some_and(|w| w.starts_with("New since it was read: table public.orders_2040.")
-            && w.ends_with("REPLACE waits until you have seen what it now replaces.")),
-        "{at}: {what}"
-    );
-    assert!(!enabled(&mut ui, "dialog-ok"), "{at}: REPLACE off in the frame the dialog is back");
-    let mut now = wide_rows_of();
-    if let Some(all) = now.as_array_mut() {
-        all.push(json!("public.orders_2040"));
-    }
-    replace_on_only_for(&mut ui, size, &now, &format!("{at}, after"));
-    ui.click("dialog-ok");
-    ui.until("the replace's notice", |ui| ui.tag("notice").is_some_and(|n| n["value"].as_str().is_some_and(|s| s.starts_with("Replaced"))));
-    assert_eq!(ui.value("notice"), json!("Replaced the rows of 43 tables in public from rows.sql: 3 rows."), "{at}");
+        let at = format!("{size:?}");
+        let (name, _drop) = wide_database(db, server);
+        let mut ui = connected_to_target(db, &dbee_testkit::target(server), Some(&name), size);
+        let path = ui.home.home.join("rows.sql");
+        std::fs::write(&path, ROWS_FILE).unwrap();
+        import_file(&mut ui, &path);
+        ui.click("dialog-into-replace");
+        replace_on_only_for(&mut ui, size, &wide_rows_of(), &format!("{at}, before"));
+        sql_on(db, server, &name, "CREATE TABLE public.orders_2040 PARTITION OF public.orders FOR VALUES FROM (2040) TO (2041)");
+        ui.click("dialog-ok");
+        ui.until("the refusal in the dialog", |ui| ui.tag("dialog-refusal").is_some());
+        let what = ui.value("dialog-refusal-what-to-do");
+        assert!(
+            what.as_str().is_some_and(|w| w.starts_with("New since it was read: table public.orders_2040.")
+                && w.ends_with("REPLACE waits until you have seen what it now replaces.")),
+            "{at}: {what}"
+        );
+        assert!(!enabled(&mut ui, "dialog-ok"), "{at}: REPLACE off in the frame the dialog is back");
+        let mut now = wide_rows_of();
+        if let Some(all) = now.as_array_mut() {
+            all.push(json!("public.orders_2040"));
+        }
+        replace_on_only_for(&mut ui, size, &now, &format!("{at}, after"));
+        ui.click("dialog-ok");
+        ui.until("the replace's notice", |ui| ui.tag("notice").is_some_and(|n| n["value"].as_str().is_some_and(|s| s.starts_with("Replaced"))));
+        assert_eq!(ui.value("notice"), json!("Replaced the rows of 43 tables in public from rows.sql: 3 rows."), "{at}");
     }
 }
 
