@@ -50,6 +50,40 @@ fn restrict_fix(major: u32) -> Option<(u32, u32)> {
     RESTRICT_FIX.iter().find(|(m, _)| *m == major).copied()
 }
 
+/// The first release of each MySQL series whose `mysqldump` keeps a hostile server's names and
+/// comments from running client commands (`\\!`, `system`) when the file is loaded with `mysql`
+/// (CVE-2024-21096: "8.0.36 and prior and 8.3.0 and prior" affected; 8.0.37 and 8.4.0 fixed).
+/// 5.7 and the 8.1 to 8.3 series never got it.
+const MY_CLIENT_FIX: &[Version] = &[Version { major: 8, minor: 0, patch: 37 }, Version { major: 8, minor: 4, patch: 0 }];
+/// The same for `mariadb-dump`, which from these releases starts its file with the line that puts
+/// the `mariadb` client in sandbox mode (MDEV-33727). 10.4, 10.7 to 10.10 and 11.3 never got it.
+const MARIADB_CLIENT_FIX: &[Version] = &[
+    Version { major: 10, minor: 5, patch: 25 },
+    Version { major: 10, minor: 6, patch: 18 },
+    Version { major: 10, minor: 11, patch: 8 },
+    Version { major: 11, minor: 0, patch: 6 },
+    Version { major: 11, minor: 1, patch: 5 },
+    Version { major: 11, minor: 2, patch: 4 },
+    Version { major: 11, minor: 4, patch: 2 },
+];
+
+/// The lowest MySQL-family tool version with the client-command fix in the series of `v` or
+/// after it: the series' own fixed release; for a series that never got it, the next series'; a
+/// series newer than every row had it from its first release (`None`).
+fn client_fix(family: ToolFamily, v: Version) -> Option<Version> {
+    let fixes = match family {
+        ToolFamily::Mysql => MY_CLIENT_FIX,
+        ToolFamily::Mariadb => MARIADB_CLIENT_FIX,
+        ToolFamily::Postgres => return None,
+    };
+    fixes.iter().find(|f| (f.major, f.minor) >= (v.major, v.minor)).copied()
+}
+
+/// `v` as the dialog says a version: `8.0.37`, or `8.4` for a series' first release.
+fn said(v: Version) -> String {
+    if v.patch == 0 { format!("{}.{}", v.major, v.minor) } else { format!("{}.{}.{}", v.major, v.minor, v.patch) }
+}
+
 /// What a run needs a tool for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Need {
@@ -85,7 +119,11 @@ impl Need {
                 Some((major, minor)) => format!("{major}.{minor}"),
                 None => server.major.to_string(),
             },
-            Need::Export { server, .. } => format!("{}.{}", server.major, server.minor),
+            // At least the server's major.minor, and a release with the client-command fix.
+            Need::Export { family, server } => {
+                let series = Version { major: server.major, minor: server.minor, patch: 0 };
+                said(client_fix(*family, series).map_or(series, |fix| fix.max(series)))
+            }
             Need::PgImport { archive } => READS.iter().find(|(_, f)| f >= archive).map_or(NEWEST_KNOWN_PG.saturating_add(1), |(m, _)| *m).to_string(),
         }
     }
@@ -190,6 +228,11 @@ fn misfit(found: &Found, need: &Need) -> Option<Misfit> {
         {
             Some(Misfit::OlderThan(need.at_least()))
         }
+        // The file is plain SQL meant for the family's client: a tool without the fix never fits.
+        Need::Export { family: family @ (ToolFamily::Mysql | ToolFamily::Mariadb), .. } => match client_fix(*family, r.version) {
+            Some(fix) if r.version < fix => Some(Misfit::OlderThan(said(fix))),
+            _ => None,
+        },
         Need::PgPlainExport { server } if r.version.major < server.major => Some(Misfit::OlderThan(need.at_least())),
         Need::PgPlainExport { .. } => match restrict_fix(r.version.major) {
             Some((major, minor)) if (r.version.major, r.version.minor) < (major, minor) => Some(Misfit::OlderThan(format!("{major}.{minor}"))),

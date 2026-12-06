@@ -522,6 +522,53 @@ fn real_tools_in_the_dev_image_are_found() {
     assert_eq!(ma[i].reported.as_ref().map(|r| r.text.as_str()), Some("13.0.2"));
 }
 
+/// A MySQL-family export needs a tool with the client-command fix: `mysqldump` 8.0.37 in 8.0,
+/// any 8.4 or newer, never 5.7 or 8.1 to 8.3; `mariadb-dump` 10.5.25, 10.6.18, 10.11.8, 11.0.6,
+/// 11.1.5, 11.2.4, 11.4.2, any 11.5 or newer. A misfit says the version needed.
+#[test]
+fn mysql_family_export_needs_the_client_command_fix() {
+    let line = |family: ToolFamily, version: &str| match family {
+        ToolFamily::Mysql => format!("mysqldump  Ver {version} for Linux on x86_64 (MySQL Community Server - GPL)"),
+        _ => format!("mariadb-dump from {version}-MariaDB, client 10.20 for debian-linux-gnu (x86_64)"),
+    };
+    let root = scratch("client-fix");
+    std::fs::create_dir_all(root.join("usr/bin")).unwrap();
+    stub(&root.join("usr/bin"), "mysqldump", "mysqldump  Ver 8.0.36 for Linux on x86_64 (MySQL Community Server - GPL)", None);
+    let base = search(&env(&root), ToolFamily::Mysql).found.into_iter().next().unwrap();
+    let verdict = |family: ToolFamily, tool: &str, server: Version| {
+        let mut one = base.clone();
+        one.reported = parse_version_line(&line(family, tool));
+        assert!(one.reported.is_some(), "{tool}");
+        choose(&[one], &Need::Export { family, server }).misfits[0].clone()
+    };
+    use ToolFamily::*;
+    let older = |v: &str| Some(Misfit::OlderThan(v.into()));
+    for (family, tool, server, misfit) in [
+        (Mysql, "8.0.36", v(8, 0), older("8.0.37")),
+        (Mysql, "8.0.37", v(8, 0), None),
+        (Mysql, "5.7.44", v(5, 7), older("8.0.37")),
+        (Mysql, "8.3.0", v(8, 0), older("8.4")),
+        (Mysql, "8.4.0", v(8, 4), None),
+        (Mysql, "9.1.0", v(8, 0), None),
+        (Mysql, "26.10.0", v(5, 7), None),
+        (Mariadb, "10.11.6", v(10, 11), older("10.11.8")),
+        (Mariadb, "10.11.8", v(10, 11), None),
+        (Mariadb, "10.4.34", v(10, 4), older("10.5.25")),
+        (Mariadb, "10.6.17", v(10, 6), older("10.6.18")),
+        (Mariadb, "11.3.2", v(11, 3), older("11.4.2")),
+        (Mariadb, "11.4.1", v(11, 4), older("11.4.2")),
+        (Mariadb, "11.8.2", v(10, 11), None),
+        (Mariadb, "13.0.2", v(13, 0), None),
+    ] {
+        assert_eq!(verdict(family, tool, server), misfit, "{family:?} {tool} for {server:?}");
+    }
+    let need = |family, server| Need::Export { family, server };
+    assert_eq!(
+        [need(Mysql, v(8, 0)), need(Mysql, v(5, 7)), need(Mysql, v(8, 4)), need(Mariadb, v(10, 11)), need(Mariadb, v(11, 8))].map(|n| n.at_least()),
+        ["8.0.37", "8.0.37", "8.4", "10.11.8", "11.8"].map(String::from)
+    );
+}
+
 /// A plain-SQL export needs a `pg_dump` whose minor has the `\restrict` fix (a hostile server's
 /// names cannot run psql meta-commands when the file is restored): 17.6, 16.10, 15.14, 14.19, 13.22
 /// and every 18. Older minors are misfits that say the version needed; an archive takes any.

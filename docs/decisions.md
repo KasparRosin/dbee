@@ -1,6 +1,6 @@
 # Decisions
 
-> **Last reviewed:** 2026-11-23 · **Last updated:** 2026-11-26 · **Change:** minor (the sort's entry points to gap 89 for where its order differs and to target-app-parity.md for its cost; a page opens through the desktop's opener, not a library)
+> **Last reviewed:** 2026-11-23 · **Last updated:** 2026-12-06 · **Change:** minor (a version floor for the MySQL-family dump tools)
 
 Significant decisions, newest last. Add an entry for every significant dependency, platform or process choice.
 
@@ -386,3 +386,8 @@ Significant decisions, newest last. Add an entry for every significant dependenc
 
 - **Decision:** `dbee-dump` takes `flate2` 1.1 (MIT OR Apache-2.0) with its default features: the Rust backend (`miniz_oxide`), no C library. The import reads a dump file through `MultiGzDecoder` when its first bytes are gzip's, whatever its name, so a file of several gzip members (one `cat a.gz b.gz`) reads whole.
 - **Why:** dump files are commonly kept gzipped (`pg_dump | gzip`, `mysqldump | gzip`), and the import reads every file itself now that no client tool runs at import; std has no gzip. `flate2` was already in `Cargo.lock` (through `png`, `tiff`, `mysql_common` and the SSH crate), so it adds no crate.
+
+## 2026-12-06: A version floor for the MySQL-family dump tools
+
+- **Decision:** A MySQL or MariaDB export runs only a tool with the fix that keeps a server's names and comments from running client commands when the file is loaded: `mysqldump` 8.0.37 in the 8.0 series, any 8.4 or newer (never 5.7 or 8.1 to 8.3); `mariadb-dump` 10.5.25, 10.6.18, 10.11.8, 11.0.6, 11.1.5, 11.2.4, 11.4.2, any 11.5 or newer (never 10.4, 10.7 to 10.10 or 11.3). An older tool is listed as "older than <version>".
+- **Why:** The file is plain SQL meant for `mysql` or `mariadb`; the PostgreSQL side already needs `pg_dump`'s `\restrict` fix for the same reason. The MySQL rows come from CVE-2024-21096 ("8.0.36 and prior and 8.3.0 and prior" affected, fixed in 8.0.37 and 8.4.0); the MariaDB rows from MDEV-33727's fix versions ("mariadb-dump trusts the server and does not validate the data", which adds the sandbox line).
