@@ -1857,7 +1857,7 @@ fn a_clean_dump_replaces_the_open_database() {
 /// executor never sends it, so nothing before it stays); a statement naming an object the file
 /// does not make (dropping it, commenting on it, writing rows into it), refused before it runs;
 /// a view outside the file reading a table the file replaces, refused before anything changes
-/// and named; a file that drops nothing.
+/// and named.
 #[test]
 fn a_failed_or_refused_whole_replace_changes_nothing() {
     require_testdb!();
@@ -1866,8 +1866,6 @@ fn a_failed_or_refused_whole_replace_changes_nothing() {
         let path = file(&s, &format!("whole-{}.sql", server.name));
         pg_dump_sc(server, &src, &path, &["--clean"]);
         let clean = std::fs::read_to_string(&path).unwrap();
-        let plain = file(&s, &format!("plain-{}.sql", server.name));
-        pg_dump_sc(server, &src, &plain, &[]);
         for sql in WHOLE_CHANGES {
             psql_on(server, &src, sql);
         }
@@ -1894,10 +1892,6 @@ fn a_failed_or_refused_whole_replace_changes_nothing() {
             assert_eq!(whole_of(server, &src), before, "{} {what}", server.name);
             assert_eq!(replacing(&s), None, "{} {what}", server.name);
         }
-        // A file without DROPs is not yet replaced from.
-        let e = import_err(&mut s, json!({ "path": plain, "into": "replace" }));
-        assert!(matches!(e.code(), "replaceRefused" | "badParams"), "{}: {e} [{}]", server.name, e.code());
-        assert_eq!(whole_of(server, &src), before, "{} no drops", server.name);
         // A view outside the file that reads a table the file replaces.
         psql_on(server, &src, "CREATE VIEW keep.kv AS SELECT name FROM sc.p");
         let said = s.run_blocking("database.inspectFile", json!({ "path": path }), T).unwrap();
@@ -2160,6 +2154,45 @@ fn identity_columns_replace_from_a_real_clean_dump() {
     }
 }
 
+/// A schema of many kinds: an enum, a domain, a generated column, partitions, a view chain, a
+/// materialized view, row security with a policy, comments, a foreign key with ON DELETE
+/// CASCADE, an expression index on a routine of the file; and schema `keep` beside it.
+const RICH_SETUP: [&str; 24] = [
+    "CREATE SCHEMA rich",
+    "CREATE TYPE rich.mood AS ENUM ('sad', 'ok', 'happy')",
+    "CREATE DOMAIN rich.pos AS int CHECK (VALUE > 0)",
+    "CREATE TABLE rich.t (id serial PRIMARY KEY, m rich.mood, p rich.pos, g int GENERATED ALWAYS AS (p * 2) STORED, note text)",
+    "INSERT INTO rich.t (m, p, note) VALUES ('ok', 1, E'tab\\there'), ('happy', 2, E'line\\nbreak'), (NULL, 3, NULL)",
+    "CREATE TABLE rich.part (k int, v text) PARTITION BY LIST (k)",
+    "CREATE TABLE rich.part_a PARTITION OF rich.part FOR VALUES IN (1, 2)",
+    "CREATE TABLE rich.part_b PARTITION OF rich.part FOR VALUES IN (3)",
+    "INSERT INTO rich.part VALUES (1, 'x'), (3, 'y')",
+    "CREATE VIEW rich.v1 AS SELECT id, p FROM rich.t",
+    "CREATE VIEW rich.v2 AS SELECT id FROM rich.v1 WHERE p > 1",
+    "CREATE MATERIALIZED VIEW rich.mv AS SELECT count(*) AS n FROM rich.t",
+    "CREATE TABLE rich.sec (owner text, x int)",
+    "ALTER TABLE rich.sec ENABLE ROW LEVEL SECURITY",
+    "CREATE POLICY own ON rich.sec USING (owner = current_user)",
+    "INSERT INTO rich.sec VALUES ('postgres', 1)",
+    "COMMENT ON TABLE rich.t IS 'the table'",
+    "CREATE TABLE rich.child (id int REFERENCES rich.t (id) ON DELETE CASCADE, c text)",
+    "INSERT INTO rich.child VALUES (1, 'c1')",
+    "CREATE FUNCTION rich.twice(x int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT x * 2'",
+    "CREATE INDEX t_expr ON rich.t (rich.twice(p))",
+    "CREATE SCHEMA keep",
+    "CREATE TABLE keep.k (x int)",
+    "INSERT INTO keep.k VALUES (1)",
+];
+
+/// What the rich-schema tests change after their dump.
+const RICH_CHANGES: [&str; 5] = [
+    "INSERT INTO rich.t (m, p) VALUES ('sad', 9)",
+    "DELETE FROM rich.child",
+    "DROP VIEW rich.v2",
+    "INSERT INTO rich.part VALUES (2, 'z')",
+    "REFRESH MATERIALIZED VIEW rich.mv",
+];
+
 /// A schema of many kinds (an enum, a domain, a generated column, partitions, a view chain, a
 /// materialized view, row security with a policy, comments, a foreign key with ON DELETE
 /// CASCADE, an expression index on a routine of the file) replaces from real dumps of the server's
@@ -2168,39 +2201,6 @@ fn identity_columns_replace_from_a_real_clean_dump() {
 #[test]
 fn real_dumps_of_many_kinds_replace_and_equal_the_dumped_state() {
     require_testdb!();
-    let setup = [
-        "CREATE SCHEMA rich",
-        "CREATE TYPE rich.mood AS ENUM ('sad', 'ok', 'happy')",
-        "CREATE DOMAIN rich.pos AS int CHECK (VALUE > 0)",
-        "CREATE TABLE rich.t (id serial PRIMARY KEY, m rich.mood, p rich.pos, g int GENERATED ALWAYS AS (p * 2) STORED, note text)",
-        "INSERT INTO rich.t (m, p, note) VALUES ('ok', 1, E'tab\\there'), ('happy', 2, E'line\\nbreak'), (NULL, 3, NULL)",
-        "CREATE TABLE rich.part (k int, v text) PARTITION BY LIST (k)",
-        "CREATE TABLE rich.part_a PARTITION OF rich.part FOR VALUES IN (1, 2)",
-        "CREATE TABLE rich.part_b PARTITION OF rich.part FOR VALUES IN (3)",
-        "INSERT INTO rich.part VALUES (1, 'x'), (3, 'y')",
-        "CREATE VIEW rich.v1 AS SELECT id, p FROM rich.t",
-        "CREATE VIEW rich.v2 AS SELECT id FROM rich.v1 WHERE p > 1",
-        "CREATE MATERIALIZED VIEW rich.mv AS SELECT count(*) AS n FROM rich.t",
-        "CREATE TABLE rich.sec (owner text, x int)",
-        "ALTER TABLE rich.sec ENABLE ROW LEVEL SECURITY",
-        "CREATE POLICY own ON rich.sec USING (owner = current_user)",
-        "INSERT INTO rich.sec VALUES ('postgres', 1)",
-        "COMMENT ON TABLE rich.t IS 'the table'",
-        "CREATE TABLE rich.child (id int REFERENCES rich.t (id) ON DELETE CASCADE, c text)",
-        "INSERT INTO rich.child VALUES (1, 'c1')",
-        "CREATE FUNCTION rich.twice(x int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT x * 2'",
-        "CREATE INDEX t_expr ON rich.t (rich.twice(p))",
-        "CREATE SCHEMA keep",
-        "CREATE TABLE keep.k (x int)",
-        "INSERT INTO keep.k VALUES (1)",
-    ];
-    let changes = [
-        "INSERT INTO rich.t (m, p) VALUES ('sad', 9)",
-        "DELETE FROM rich.child",
-        "DROP VIEW rich.v2",
-        "INSERT INTO rich.part VALUES (2, 'z')",
-        "REFRESH MATERIALIZED VIEW rich.mv",
-    ];
     let variants: [&[&str]; 5] = [
         &["--clean", "-n", "rich"],
         &["--clean", "--if-exists", "-n", "rich"],
@@ -2210,17 +2210,187 @@ fn real_dumps_of_many_kinds_replace_and_equal_the_dumped_state() {
     ];
     for server in [pg14(), pgnew()] {
         for args in variants {
-            let (mut s, src, _gone) = source_database(server, &setup.map(String::from));
+            let (mut s, src, _gone) = source_database(server, &RICH_SETUP.map(String::from));
             let path = file(&s, &format!("rich-{}.sql", args.join("").replace(' ', "")));
             pg_dump_args(server, &src, &path, args);
             let dumped = whole_of(server, &src);
-            for sql in changes {
+            for sql in RICH_CHANGES {
                 psql_on(server, &src, sql);
             }
             s.run_blocking("database.import", json!({ "path": path, "into": "replace" }), T)
                 .unwrap_or_else(|e| panic!("{} {args:?}: {e} [{}] {}", server.name, e.code(), e.data()));
             assert_eq!(whole_of(server, &src), dumped, "{} {args:?}", server.name);
         }
+    }
+}
+
+/// A dump made without `--clean` (it drops nothing) replaces the open database: pg_dump's
+/// default output of the rich schema (plain, as INSERTs, gzipped, and of the whole database) and
+/// dbee's own plain-SQL export of the database, each over a database whose rows, a column, a view
+/// and a materialized view changed since. `inspectFile` refuses nothing and names what the
+/// replace then names; a table and an overload of one of the file's functions made after the
+/// dump, which the file does not make, are kept; everything else equals the dumped state.
+#[test]
+fn dumps_without_drops_replace_and_equal_the_dumped_state() {
+    require_testdb!();
+    let variants: [Option<&[&str]>; 5] =
+        [Some(&["-n", "rich"][..]), Some(&["--inserts", "-n", "rich"][..]), Some(&["-Z", "6", "-n", "rich"][..]), Some(&[][..]), None];
+    let more = [
+        "ALTER TABLE rich.t ADD COLUMN extra int",
+        "UPDATE rich.t SET note = 'changed'",
+        "CREATE TABLE keep.later (x int)",
+        "CREATE FUNCTION rich.twice(x text) RETURNS text LANGUAGE sql IMMUTABLE AS 'SELECT x'",
+    ];
+    for server in [pg14(), pgnew()] {
+        for args in variants {
+            let what = args.map_or_else(|| "dbee's export".to_owned(), |a| format!("pg_dump {a:?}"));
+            let (mut s, src, _gone) = source_database(server, &RICH_SETUP.map(String::from));
+            let path = file(&s, &format!("nodrops-{}.sql", what.replace([' ', '"', '[', ']', ',', '\''], "")));
+            match args {
+                Some(args) => pg_dump_args(server, &src, &path, args),
+                None => export(&mut s, &path, json!({ "format": "sql" })),
+            }
+            let dumped = whole_of(server, &src);
+            for sql in RICH_CHANGES.iter().chain(&more) {
+                psql_on(server, &src, sql);
+            }
+            let said = facts(&mut s, &path);
+            assert_eq!(said["hasDrops"], json!(false), "{} {what}: {said}", server.name);
+            let r = &said["replaces"];
+            assert_eq!(r["refused"], json!([]), "{} {what}: {said}", server.name);
+            assert!(r["existed"].as_array().unwrap().contains(&json!("rich.t")), "{} {what}: {said}", server.name);
+            assert!(!r["objects"].as_array().unwrap().contains(&json!("keep.later")), "{} {what}: {said}", server.name);
+            let done = s
+                .run_blocking("database.import", json!({ "path": path, "into": "replace", "confirmed": r["token"] }), T)
+                .unwrap_or_else(|e| panic!("{} {what}: {e} [{}] {}", server.name, e.code(), e.data()));
+            assert_eq!(done["replaced"]["existed"], r["existed"], "{} {what}: {done}", server.name);
+            assert_eq!(done["replaced"]["objects"], r["objects"], "{} {what}: {done}", server.name);
+            assert_eq!(psql_on(server, &src, "SELECT rich.twice('kept'::text)"), "kept", "{} {what}", server.name);
+            psql_on(server, &src, "DROP FUNCTION rich.twice(text)");
+            psql_on(server, &src, "DROP TABLE keep.later");
+            assert_eq!(whole_of(server, &src), dumped, "{} {what}", server.name);
+            assert_eq!(replacing(&s), None);
+        }
+    }
+}
+
+/// What refuses the replace of a `--clean` dump refuses the same dump made without `--clean`,
+/// named before (by `inspectFile`) and by the refusal, with the database unchanged: a view
+/// outside the file reading a table it replaces, a foreign key outside the file referencing one,
+/// a statistics object outside the file on one, a table outside the file inheriting from one, an
+/// index outside the file on one. A partition the file makes of a parent outside it is refused
+/// too, the database unchanged.
+#[test]
+fn a_dump_without_drops_is_refused_where_a_clean_one_is() {
+    require_testdb!();
+    let cases: [(&str, &[&str], &[&str], Option<(&str, &str)>); 6] = [
+        ("outside view", &[], &["CREATE VIEW keep.kv AS SELECT name FROM sc.p"], Some(("keep", "kv"))),
+        ("outside key", &[], &["CREATE TABLE keep.r (p int REFERENCES sc.p (id))"], Some(("keep", "r"))),
+        ("statistics", &[], &["CREATE STATISTICS keep.st ON id, name FROM sc.p"], Some(("keep", "st"))),
+        ("inheriting child", &[], &["CREATE TABLE keep.kid (y int) INHERITS (sc.p)"], Some(("keep", "kid"))),
+        ("outside index", &[], &["CREATE INDEX k_idx ON sc.p (name)"], Some(("sc", "k_idx"))),
+        (
+            "partition of an outside parent",
+            &["CREATE TABLE keep.pp (k int) PARTITION BY RANGE (k)", "CREATE TABLE sc.pc PARTITION OF keep.pp FOR VALUES FROM (0) TO (10)"],
+            &["INSERT INTO keep.pp VALUES (1)"],
+            None,
+        ),
+    ];
+    for server in [pg14(), pgnew()] {
+        for (what, pre, post, named) in cases {
+            let mut setup = WHOLE_SETUP.map(String::from).to_vec();
+            setup.extend(pre.iter().map(|s| (*s).to_owned()));
+            let (mut s, src, _gone) = source_database(server, &setup);
+            let path = file(&s, &format!("nodrops-{}-{}.sql", what.replace(' ', "-"), server.name));
+            pg_dump_sc(server, &src, &path, &[]);
+            for sql in WHOLE_CHANGES.iter().chain(post) {
+                psql_on(server, &src, sql);
+            }
+            let before = (whole_of(server, &src), more_of(server, &src));
+            let has = |objects: &Json, (schema, name): (&str, &str)| {
+                objects.as_array().is_some_and(|o| o.iter().any(|o| o["schema"] == json!(schema) && o["name"] == json!(name)))
+            };
+            if let Some(one) = named {
+                let said = facts(&mut s, &path);
+                assert!(has(&said["replaces"]["refused"], one), "{} {what}: inspectFile names {one:?}: {said}", server.name);
+            }
+            let e = import_err(&mut s, json!({ "path": path, "into": "replace" }));
+            match named {
+                Some(one) => {
+                    assert_eq!(e.code(), "replaceRefused", "{} {what}: {e} {}", server.name, e.data());
+                    assert!(has(&e.data()["objects"], one), "{} {what}: {}", server.name, e.data());
+                }
+                None => assert!(["replaceRefused", "dumpRefused"].contains(&e.code()), "{} {what}: {e} [{}] {}", server.name, e.code(), e.data()),
+            }
+            assert_eq!((whole_of(server, &src), more_of(server, &src)), before, "{} {what}", server.name);
+            assert_eq!(replacing(&s), None, "{} {what}", server.name);
+        }
+    }
+}
+
+/// A replace from a dump without `--clean` that fails or is stopped after dbee's own drops have
+/// run leaves the database exactly as it was: a statement the server rejects at the end of the
+/// file; a cancel while dbee's drop of the file's sequence waits on another session. A file that
+/// makes an object whose drop dbee does not write (an operator) is refused before anything
+/// changes, naming its kind.
+#[test]
+fn a_dump_without_drops_that_fails_or_is_cancelled_changes_nothing() {
+    require_testdb!();
+    for server in [pg14(), pgnew()] {
+        let (mut s, src, _gone) = source_database(server, &WHOLE_SETUP.map(String::from));
+        let path = file(&s, &format!("nodrops-{}.sql", server.name));
+        pg_dump_sc(server, &src, &path, &[]);
+        let plain = std::fs::read_to_string(&path).unwrap();
+        for sql in WHOLE_CHANGES {
+            psql_on(server, &src, sql);
+        }
+        let before = (whole_of(server, &src), more_of(server, &src));
+        let failing = file(&s, "nodrops-failing.sql");
+        std::fs::write(&failing, at_end(&plain, "INSERT INTO sc.c VALUES (1, 1);")).unwrap();
+        let e = import_err(&mut s, json!({ "path": failing, "into": "replace" }));
+        assert!(["server", "database"].contains(&e.code()), "{}: {e} [{}] {}", server.name, e.code(), e.data());
+        assert_eq!((whole_of(server, &src), more_of(server, &src)), before, "{} failing", server.name);
+        let operator = file(&s, "nodrops-operator.sql");
+        std::fs::write(&operator, at_end(&plain, "CREATE OPERATOR sc.=== (LEFTARG = integer, RIGHTARG = integer, FUNCTION = int4eq);")).unwrap();
+        let e = import_err(&mut s, json!({ "path": operator, "into": "replace" }));
+        assert_eq!((e.code(), &e.data()["whatToDo"]["code"]), ("replaceRefused", &json!("useCleanFile")), "{}: {e} {}", server.name, e.data());
+        assert!(e.to_string().contains("operator"), "{e}");
+        assert_eq!((whole_of(server, &src), more_of(server, &src)), before, "{} operator", server.name);
+        let holder = Holder::new(server, &src, &["BEGIN", "SELECT last_value FROM sc.p_id_seq"]);
+        let job = match s.execute("database.import", json!({ "path": path, "into": "replace" })) {
+            Ok(dbee_engine::Outcome::Started(job)) => job,
+            other => panic!("not started: {other:?}"),
+        };
+        running(server, &src, "DROP SEQUENCE");
+        s.run_blocking("import.cancel", json!({ "job": job.0 }), T).unwrap();
+        let e = s.wait(job, T).unwrap_err();
+        assert_eq!(e.code(), "cancelled", "{}: {e} [{}] {}", server.name, e.code(), e.data());
+        drop(holder);
+        assert_eq!((whole_of(server, &src), more_of(server, &src)), before, "{} cancel", server.name);
+        assert_eq!(replacing(&s), None, "{} cancel", server.name);
+    }
+}
+
+/// A file that holds `DROP`s of its own runs as its maker wrote it: an object it makes without a
+/// drop is made new, and dbee writes no drop for it.
+#[test]
+fn a_file_with_drops_of_its_own_gets_none_from_dbee() {
+    require_testdb!();
+    for server in [pg14(), pgnew()] {
+        let (mut s, src, _gone) = source_database(server, &WHOLE_SETUP.map(String::from));
+        let path = file(&s, &format!("mixed-{}.sql", server.name));
+        pg_dump_sc(server, &src, &path, &["--clean"]);
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, at_end(&text, "CREATE TABLE sc.extra (x int);")).unwrap();
+        let said = facts(&mut s, &path);
+        assert!(said["replaces"]["objects"].as_array().unwrap().contains(&json!("sc.extra")), "{said}");
+        s.run_blocking("database.import", json!({ "path": path, "into": "replace" }), T)
+            .unwrap_or_else(|e| panic!("{}: {e} [{}] {}", server.name, e.code(), e.data()));
+        assert_eq!(psql_on(server, &src, "SELECT count(*) FROM sc.extra"), "0", "{}", server.name);
+        // Made again, the file's CREATE of it fails: dbee did not drop it.
+        let e = import_err(&mut s, json!({ "path": path, "into": "replace" }));
+        assert!(e.to_string().contains("already exists"), "{}: {e} [{}] {}", server.name, e.code(), e.data());
+        assert_eq!(psql_on(server, &src, "SELECT count(*) FROM sc.extra"), "0", "{}", server.name);
     }
 }
 
@@ -2834,7 +3004,7 @@ fn picked_tables_replace_only_themselves_in_the_open_database() {
 
 /// A refused replace says what to do in words of their own, not the refusal's again, and names a
 /// foreign key with its schema and table: a file of rows filling a table that another table's
-/// key references; a whole dump without DROPs.
+/// key references; a whole dump without DROPs that makes an operator.
 #[test]
 fn a_refused_replace_says_what_to_do_and_names_the_key_with_its_schema() {
     require_testdb!();
@@ -2855,6 +3025,8 @@ fn a_refused_replace_says_what_to_do_and_names_the_key_with_its_schema() {
     assert!(what["message"].as_str().unwrap().starts_with("Export the referencing tables"), "{what}");
     let plain = file(&s, "plain.sql");
     pg_dump_args(server, &src, &plain, &["--schema=sc"]);
+    let text = std::fs::read_to_string(&plain).unwrap();
+    std::fs::write(&plain, at_end(&text, "CREATE OPERATOR sc.=== (LEFTARG = integer, RIGHTARG = integer, FUNCTION = int4eq);")).unwrap();
     let e = import_err(&mut s, json!({ "path": plain, "into": "replace" }));
     let what = e.data()["whatToDo"].clone();
     assert_eq!(what["code"], "useCleanFile", "{e} {}", e.data());
