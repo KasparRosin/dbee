@@ -241,7 +241,7 @@ pub(crate) fn said(draft: &ImportDraft) -> Said {
         }
     };
     let off = if not_utf8.is_some() {
-        Some("Choose the file's encoding.".to_owned())
+        Some("Save the file as UTF-8 and read it again.".to_owned())
     } else if let Some((line, true)) = note.as_ref().filter(|_| !draft.needs_value.is_empty()) {
         Some(line.clone())
     } else if !matched {
@@ -713,9 +713,10 @@ fn read_as_pair(ui: &mut egui::Ui, id: TabId, pair: ReadAs, draft: &ImportDraft,
     match pair {
         ReadAs::Delimiter => {
             let now = draft.used.delimiter.unwrap_or(',');
-            let words = DELIMITERS.iter().find(|d| d.0 == now).map_or("Comma  ,", |d| d.1);
+            // A delimiter the list does not name is shown as the character the preview used.
+            let words = DELIMITERS.iter().find(|d| d.0 == now).map_or_else(|| format!("Other  {now}"), |d| d.1.to_owned());
             let mut chosen = None;
-            let r = Dropdown::new(("import-delimiter", id.0), words).width(DELIMITER_W).show(ui, |ui| {
+            let r = Dropdown::new(("import-delimiter", id.0), &words).width(DELIMITER_W).show(ui, |ui| {
                 for (c, w) in DELIMITERS {
                     if ui.add(Item::new(w).choice(Some(c == now))).clicked() {
                         chosen = Some(c);
@@ -1397,8 +1398,8 @@ mod tests {
         let mut j = canned();
         j["encoding"] = json!({ "notUtf8": { "line": 3, "byte": 17 } });
         let s = said(&draft(j));
-        assert_eq!(s.note, Some(("`prices.csv` isn't UTF-8 (line 3): choose its encoding.".to_owned(), true)));
-        assert_eq!(s.off.as_deref(), Some("Choose the file's encoding."));
+        assert_eq!(s.note, Some(("`prices.csv` isn't UTF-8 (line 3): save it as UTF-8 and read it again.".to_owned(), true)));
+        assert_eq!(s.off.as_deref(), Some("Save the file as UTF-8 and read it again."));
     }
 
     /// The note line and the key line draw their names in the data face, without the backticks.
