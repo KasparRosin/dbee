@@ -771,12 +771,6 @@ impl Drop for Users<'_> {
 /// `root` and fresh users per authentication plugin on `server`: (user, plugin). A fresh
 /// `caching_sha2_password` user logs in by full authentication the first time.
 fn users<'a>(db: &TestDb, server: &'a Server) -> (Users<'a>, Vec<(String, &'static str)>) {
-    // Leftovers of an earlier run that was killed.
-    if let Ok(left) = dbee_testkit::mysql(server, "SELECT user FROM mysql.user WHERE user LIKE 'm4brg\\_%'") {
-        for u in left.lines().map(str::trim).filter(|u| !u.is_empty()) {
-            let _ = dbee_testkit::mysql(server, &format!("DROP USER IF EXISTS '{u}'@'%'"));
-        }
-    }
     let root_plugin = match (server.kind, server.major()) {
         (Kind::MySql, 5) | (Kind::MariaDb, _) => "mysql_native_password",
         _ => "caching_sha2_password",

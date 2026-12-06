@@ -92,6 +92,24 @@ impl Filter for PostgresFilter<'_> {
     }
 }
 
+/// The PostgreSQL allowlist for a whole dump replacing the open database: as [`PostgresFilter`],
+/// with every statement held to the objects the file makes
+/// ([`dbee_sql::dumpfilter::postgres::replace_statement`]).
+pub struct ReplaceFilter<'a> {
+    pub target: dbee_sql::dumpfilter::postgres::Target<'a>,
+    /// What the file makes, with each object's class: all the run may touch.
+    pub made: &'a [dbee_sql::dumpfilter::postgres::Made],
+}
+
+impl Filter for ReplaceFilter<'_> {
+    fn statement(&mut self, st: &Statement) -> Verdict {
+        dbee_sql::dumpfilter::postgres::replace_statement(st, &self.target, self.made)
+    }
+    fn line(&mut self, l: &Line) -> Verdict {
+        dbee_sql::dumpfilter::postgres::line(l)
+    }
+}
+
 /// The most sequence values one file of rows may set.
 pub const SEQUENCES_MAX: usize = 100_000;
 
@@ -296,6 +314,18 @@ pub async fn run_with(x: Exec<'_>, before: &[String]) -> Result<Done, ExecError>
 /// held back ([`Filter::before_commit`]) and `COMMIT`: an error in them rolls back as the file's
 /// would.
 pub async fn run_around(x: Exec<'_>, before: &[String], after: &[String]) -> Result<Done, ExecError> {
+    around(x, before, after, false).await
+}
+
+/// [`run_around`] on a PostgreSQL connection whose transaction the caller has begun (`BEGIN`, and
+/// whatever it ran in it, such as the locks it took): the run sends no `BEGIN` and no session
+/// setting of its own, and ends that transaction, committing or rolling back, as [`run_around`]
+/// ends its own.
+pub async fn run_begun(x: Exec<'_>, before: &[String], after: &[String]) -> Result<Done, ExecError> {
+    around(x, before, after, true).await
+}
+
+async fn around(x: Exec<'_>, before: &[String], after: &[String], begun: bool) -> Result<Done, ExecError> {
     let path = x.file.to_path_buf();
     let maker = x.maker;
     // A gzip file is read whole for its end: a cancel meanwhile answers at once, and `stopped`
@@ -322,7 +352,7 @@ pub async fn run_around(x: Exec<'_>, before: &[String], after: &[String]) -> Res
         Err(e) => return Err(ExecError::Read(e.to_string())),
     };
     let path = x.file.to_path_buf();
-    run_reading(x, before, after, move |tx| read(&path, gzip, &tx)).await
+    run_reading(x, before, after, begun, move |tx| read(&path, gzip, &tx)).await
 }
 
 /// Runs what `out` gives instead of the file: a tool's output (`pg_restore -f -`, an archive
@@ -330,7 +360,7 @@ pub async fn run_around(x: Exec<'_>, before: &[String], after: &[String]) -> Res
 /// file's is again before `COMMIT`; `out` must answer an error rather than its end when the tool
 /// failed, so that a failed tool's output is rolled back, never committed. `x.file` is not read.
 pub async fn run_piped(x: Exec<'_>, out: Box<dyn Read + Send>) -> Result<Done, ExecError> {
-    run_reading(x, &[], &[], move |tx| {
+    run_reading(x, &[], &[], false, move |tx| {
         let n = Arc::new(AtomicU64::new(0));
         read_from(Box::new(Counted { inner: out, n: Arc::clone(&n) }), &n, &tx);
     })
@@ -342,6 +372,7 @@ async fn run_reading(
     x: Exec<'_>,
     before: &[String],
     after: &[String],
+    begun: bool,
     reader: impl FnOnce(mpsc::Sender<Chunk>) + Send + 'static,
 ) -> Result<Done, ExecError> {
     let maker = x.maker;
@@ -370,12 +401,12 @@ async fn run_reading(
     if x.gate.cancelled() {
         return Err(ExecError::Cancelled);
     }
-    if dialect == Dialect::Postgres {
+    if dialect == Dialect::Postgres && !begun {
         // Lets the server notice within a second that dbee went away and roll back (14+; an
         // older server refuses the name, and the import goes on without it).
         let _ = x.conn.import_statement(b"SET client_connection_check_interval = 1000").await;
     }
-    if let Some(begin) = transaction {
+    if let Some(begin) = transaction.filter(|_| !begun) {
         x.conn.import_statement(begin).await.map_err(|e| r.db_error(None, String::new(), e))?;
     }
     let mut ran = Ok(());

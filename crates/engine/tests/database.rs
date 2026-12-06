@@ -330,10 +330,6 @@ fn a_picked_partitioned_table_brings_its_partitions_rows() {
         let set = require_tool!(set_of(server.major()), format!("pg_dump {}", server.major()));
         let restore = set.path_of("pg_restore");
         let (parent, child) = (dbee_testkit::unique("m4b_inh"), dbee_testkit::unique("m4b_inh_child"));
-        let _ = dbee_testkit::psql(
-            server,
-            "DO $$DECLARE r record; BEGIN FOR r IN SELECT relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'public' AND relname LIKE 'm4b\\_inh%' AND relkind = 'r' LOOP EXECUTE format('DROP TABLE IF EXISTS public.%I CASCADE', r.relname); END LOOP; END$$",
-        );
         let _drop = dbee_testkit::DropAtEnd::new(server, [format!("TABLE IF EXISTS public.{parent} CASCADE")]);
         dbee_testkit::psql(
             server,
