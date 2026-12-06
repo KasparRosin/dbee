@@ -68,16 +68,37 @@ impl ObjectWriter {
     /// `{"name": value, …}`: every column, the row's cells, `null` for those a short row lacks;
     /// cells past the columns are left out.
     pub fn write<S: Sink>(&self, out: &mut S, cells: &[Cell]) -> Result<(), S::Error> {
+        self.write_fields(out, |f| cells.iter().try_for_each(|c| f(c.as_deref())))
+    }
+
+    /// [`ObjectWriter::write`] of the cells `each` calls the function it is given with, in turn,
+    /// stopping at its first error.
+    pub fn write_fields<S: Sink>(
+        &self,
+        out: &mut S,
+        each: impl FnOnce(&mut dyn FnMut(Option<&str>) -> Result<(), S::Error>) -> Result<(), S::Error>,
+    ) -> Result<(), S::Error> {
         out.push_byte(b'{')?;
-        for (i, (name, class)) in self.names.iter().zip(&self.classes).enumerate() {
-            if i > 0 {
+        let mut i = 0usize;
+        each(&mut |v| self.field(out, &mut i, v))?;
+        while i < self.names.len() {
+            self.field(out, &mut i, None)?;
+        }
+        out.push_byte(b'}')
+    }
+
+    /// Field `i` with value `v`, then the next; past the columns nothing is written.
+    fn field<S: Sink>(&self, out: &mut S, i: &mut usize, v: Option<&str>) -> Result<(), S::Error> {
+        if let (Some(name), Some(class)) = (self.names.get(*i), self.classes.get(*i)) {
+            if *i > 0 {
                 out.push_str(", ")?;
             }
             out.push_str(name)?;
             out.push_str(": ")?;
-            push_value(out, *class, cells.get(i).and_then(Option::as_deref))?;
+            push_value(out, *class, v)?;
         }
-        out.push_byte(b'}')
+        *i = i.saturating_add(1);
+        Ok(())
     }
 }
 

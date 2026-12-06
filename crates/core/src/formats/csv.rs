@@ -73,29 +73,59 @@ impl CsvWriter {
     }
 
     fn record<'a, S: Sink>(&self, out: &mut S, fields: impl Iterator<Item = Option<&'a str>>) -> Result<(), S::Error> {
-        let d = self.options.delimiter.byte();
-        for (i, v) in fields.enumerate() {
-            if i > 0 {
-                out.push_byte(d)?;
-            }
-            match v {
-                None => {}
-                Some("") => out.push_str("\"\"")?,
-                Some(v) if needs_quotes(v, d) => quoted(out, v)?,
-                Some(v) => out.push_str(v)?,
-            }
-        }
+        self.fields(out, |f| fields.into_iter().try_for_each(f))?;
         out.push_byte(b'\n')
+    }
+
+    /// One record's fields without its line break: `each` calls the function it is given with each
+    /// field in turn, stopping at its first error.
+    pub fn fields<S: Sink>(
+        &self,
+        out: &mut S,
+        each: impl FnOnce(&mut dyn FnMut(Option<&str>) -> Result<(), S::Error>) -> Result<(), S::Error>,
+    ) -> Result<(), S::Error> {
+        let d = self.options.delimiter.byte();
+        delimited_fields(out, d, each, |out, v| match v {
+            "" => out.push_str("\"\""),
+            v if needs_quotes(v, d) => quoted(out, v),
+            v => out.push_str(v),
+        })
     }
 }
 
+/// A record's fields separated by `delimiter`, each value written by `field`, NULL as nothing.
+/// The delimiters before a value are written together, so a row of many NULLs costs little more
+/// than counting them. `each` calls the function it is given with each field in turn.
+pub fn delimited_fields<S: Sink>(
+    out: &mut S,
+    delimiter: u8,
+    each: impl FnOnce(&mut dyn FnMut(Option<&str>) -> Result<(), S::Error>) -> Result<(), S::Error>,
+    field: impl Fn(&mut S, &str) -> Result<(), S::Error>,
+) -> Result<(), S::Error> {
+    let (mut first, mut owed) = (true, 0usize);
+    each(&mut |v| {
+        if !std::mem::take(&mut first) {
+            owed = owed.saturating_add(1);
+        }
+        match v {
+            Some(v) => {
+                out.push_repeated(delimiter, std::mem::take(&mut owed))?;
+                field(out, v)
+            }
+            None => Ok(()),
+        }
+    })?;
+    out.push_repeated(delimiter, owed)
+}
+
 /// Whether a CSV field `s` must be quoted with `delimiter`: it holds the delimiter, a quote, `\n`
-/// or `\r`, or it is exactly `\.`, which alone on a line ends the data of Postgres's
-/// `COPY … FROM STDIN` before 18. (An empty string is quoted too, to keep it apart from NULL:
+/// or `\r`; it is exactly `\.`, which alone on a line ends the data of Postgres's
+/// `COPY … FROM STDIN` before 18; or it starts with U+FEFF, which at the file's start a reader
+/// takes for a byte order mark. (An empty string is quoted too, to keep it apart from NULL:
 /// [`CsvWriter`].)
 pub fn needs_quotes(s: &str, delimiter: u8) -> bool {
     // One fast search per character beats one pass that compares each byte with them all.
-    s == "\\." || [char::from(delimiter), '"', '\n', '\r'].iter().any(|&c| s.contains(c))
+    s == "\\." || s.starts_with('\u{feff}') || [char::from(delimiter), '"', '\n', '\r'].iter().any(|&c| s.contains(c))
 }
 
 /// `s` in double quotes, each `"` in it doubled.
@@ -229,8 +259,10 @@ mod tests {
     fn csv_no_byte_order_mark() {
         let text = csv(comma(), &["ü"], &[vec![Some("\u{feff}x")]]);
         assert!(text.starts_with("ü\n"), "{text:?}");
-        // A BOM inside a value is the value's own, kept.
-        assert_eq!(text, "ü\n\u{feff}x\n");
+        // A BOM at a value's start is the value's own, kept, in quotes: no reader takes it for the
+        // file's mark, also in the file's first field.
+        assert_eq!(text, "ü\n\"\u{feff}x\"\n");
+        assert_eq!(csv(comma(), &["\u{feff}id"], &[]), "\"\u{feff}id\"\n");
     }
 
     /// `\.` alone on a line ends the data of Postgres's `COPY … FROM STDIN` before 18: a field
