@@ -281,10 +281,7 @@ async fn locked(
     }
     hold::take(conn, &steps, stop, progress).await?;
     let p = plan_rows(conn, schema, named).await?;
-    let now = match super::inspect::replaces(conn, &plan.path, compressed, Some(schema.to_owned())).await {
-        Some(r) => Some(hold::stamped_as(r, stamp, &plan.path)),
-        None => None,
-    };
+    let now = super::inspect::replaces(conn, &plan.path, compressed, Some(schema.to_owned())).await.map(|r| hold::stamped_as(r, stamp, &plan.path));
     hold::confirm(&plan.confirmed, now)?;
     Ok(p)
 }

@@ -2898,10 +2898,15 @@ fn whatever_befalls_either_pg_restore_run_the_database_stays_as_it_was() {
             psql_on(server, &src, sql);
         }
         let before = whole_of(server, &src);
+        // The token comes from a `pg_restore` that works: each case's own runs are the job's.
+        let good = counting_restore(server, &archive, "cat \"$d/first.sql\"\n");
+        let mut s = stub_session(server, &src, good, &home);
+        let said = s.run_blocking("database.inspectFile", json!({ "path": archive }), T).unwrap();
+        let token = said["replaces"]["token"].as_str().unwrap_or_else(|| panic!("no token: {said}")).to_owned();
         for (what, script, code, cancel_at) in &cases {
             let tools = counting_restore(server, &archive, script);
             let mut s = stub_session(server, &src, tools.clone(), &home);
-            let job = started(&mut s, json!({ "path": archive, "into": "replace" }));
+            let job = started(&mut s, json!({ "path": archive, "into": "replace", "confirmed": token }));
             if *cancel_at > 0 {
                 runs_reach(&tools, *cancel_at);
                 std::thread::sleep(std::time::Duration::from_millis(500));
@@ -2920,7 +2925,7 @@ fn whatever_befalls_either_pg_restore_run_the_database_stays_as_it_was() {
         }
         let tools = counting_restore(server, &archive, "cat \"$d/first.sql\"\n");
         let mut s = stub_session(server, &src, tools.clone(), &home);
-        import(&mut s, json!({ "path": archive, "into": "replace" })).unwrap_or_else(|e| panic!("{}: {e} [{}] {}", server.name, e.code(), e.data()));
+        import(&mut s, json!({ "path": archive, "into": "replace", "confirmed": token })).unwrap_or_else(|e| panic!("{}: {e} [{}] {}", server.name, e.code(), e.data()));
         assert_eq!(std::fs::read_to_string(tools.join("count")).unwrap().trim(), "2", "{}", server.name);
         assert_eq!(whole_of(server, &src), dumped, "{}", server.name);
     }
