@@ -525,6 +525,10 @@ pub struct Replaces {
     pub gone: Option<Vec<Gone>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gone_count: Option<u64>,
+    /// A hash of all that `goneCount` counts, each with its statement, listed or not (FNV-1a, 64
+    /// bits, as hex): the token then covers what goes past the list too.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gone_hash: Option<String>,
     /// Tables picked from an archive: those the replace restores (the picked ones and their
     /// partitions); `objects` is then what they bring, and nothing else of the archive is touched.
     #[serde(skip_serializing_if = "Option::is_none", serialize_with = "table_items")]

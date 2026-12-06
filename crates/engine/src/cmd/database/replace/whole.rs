@@ -253,8 +253,8 @@ pub(super) async fn run(plan: &Replace, facts: &Inspected, side: SideConnect, st
             "existed": existed,
             "picked": picked,
             "leftOut": left_out,
-            "gone": gone.0,
-            "goneCount": gone.1,
+            "gone": gone.listed,
+            "goneCount": gone.count,
         },
     }))
 }
@@ -321,7 +321,7 @@ async fn locked(
     picked: Option<&Picked>,
     stop: &Stop,
     progress: &Progress,
-) -> Result<(Vec<String>, Vec<(Part, String)>, (Vec<Gone>, u64)), Failed> {
+) -> Result<(Vec<String>, Vec<(Part, String)>, GoneRead), Failed> {
     let made = &file.made;
     super::hold::begin(conn).await?;
     let mut steps = Vec::new();
@@ -395,6 +395,14 @@ async fn inherited(conn: &dyn Connection, made: &[Made]) -> Result<Vec<(Part, St
         .collect())
 }
 
+/// What [`gone`] read: the first REPLACES_LISTED, how many there are, and a hash of all of them.
+#[derive(Default)]
+pub(in crate::cmd::database) struct GoneRead {
+    pub listed: Vec<Gone>,
+    pub count: u64,
+    pub hash: String,
+}
+
 /// The rows [`gone`] reads of the catalog at a time, in order, each page from the key the last
 /// one ended at.
 const GONE_PAGE: usize = 10_000;
@@ -412,9 +420,9 @@ pub(in crate::cmd::database) const GONE_READ_MAX: u64 = 1_000_000;
 /// REPLACES_LISTED, in schema, table, kind and name order, and how many there are, all of them
 /// counted: the catalog is read in pages of [`GONE_PAGE`] and what the file makes again is left
 /// out of each page. More than [`GONE_READ_MAX`] rows refuse the replace.
-pub(in crate::cmd::database) async fn gone(conn: &dyn Connection, set: &[super::Rel], parts: &[TablePart]) -> Result<(Vec<Gone>, u64), Failed> {
+pub(in crate::cmd::database) async fn gone(conn: &dyn Connection, set: &[super::Rel], parts: &[TablePart]) -> Result<GoneRead, Failed> {
     if set.is_empty() {
-        return Ok((Vec::new(), 0));
+        return Ok(GoneRead::default());
     }
     let oids = super::oid_list(set)?;
     let base = format!(
@@ -456,6 +464,7 @@ pub(in crate::cmd::database) async fn gone(conn: &dyn Connection, set: &[super::
     let mut out = Vec::new();
     let mut count = 0u64;
     let mut read = 0u64;
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     let mut after: Option<[String; 4]> = None;
     loop {
         let from = match &after {
@@ -484,6 +493,12 @@ pub(in crate::cmd::database) async fn gone(conn: &dyn Connection, set: &[super::
                 continue;
             }
             count += 1;
+            for field in [&kind, &schema, &table, &name, &make] {
+                for b in field.bytes().chain([0u8]) {
+                    hash ^= u64::from(b);
+                    hash = hash.wrapping_mul(0x0100_0000_01b3);
+                }
+            }
             if out.len() < REPLACES_LISTED {
                 let words = gone_words(&kind, &schema, &table, &name);
                 out.push(Gone {
@@ -503,7 +518,7 @@ pub(in crate::cmd::database) async fn gone(conn: &dyn Connection, set: &[super::
             break;
         }
     }
-    Ok((out, count))
+    Ok(GoneRead { listed: out, count, hash: format!("{hash:016x}") })
 }
 
 /// The trailer a whole PostgreSQL dump must end with, or why it cannot replace the database.

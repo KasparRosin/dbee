@@ -392,7 +392,7 @@ pub(super) async fn whole_replaces_of(conn: &dyn Connection, file: &dbee_dump::p
     let refused = super::replace::whole::outside_dependents(conn, made).await.ok()?;
     let lost = super::replace::whole::lost(conn, made).await.ok()?;
     let set = super::replace::whole::tables_of(conn, made).await.ok()?;
-    let (gone, gone_count) = super::replace::whole::gone(conn, &set, &file.parts).await.ok()?;
+    let gone = super::replace::whole::gone(conn, &set, &file.parts).await.ok()?;
     let rows_of: Vec<String> = set.iter().map(super::replace::Rel::shown).collect();
     let code = if set.is_empty() { Replaces::default() } else { users_code(conn, &set).await? };
     Some(Replaces {
@@ -401,8 +401,9 @@ pub(super) async fn whole_replaces_of(conn: &dyn Connection, file: &dbee_dump::p
         existed: Some(existed),
         refused: Some(refused),
         lost: Some(lost),
-        gone: Some(gone),
-        gone_count: Some(gone_count),
+        gone: Some(gone.listed),
+        gone_count: Some(gone.count),
+        gone_hash: Some(gone.hash),
         ..code
     })
 }
