@@ -135,7 +135,7 @@ fn a_column_matched_by_hand_reruns_the_preview_and_match_by_name_resets_it() {
 }
 
 /// While the preview is read again the old rows stay, dimmed, and the file bar's fact says
-/// READING; the new draft comes back at full strength with its facts.
+/// READING; once the read has ended the rows are back at full strength with their facts.
 #[test]
 fn the_old_rows_dim_while_the_preview_is_read_again() {
     let db = dbee_testkit::require_testdb!();
@@ -143,12 +143,16 @@ fn the_old_rows_dim_while_the_preview_is_read_again() {
     let facts = ui.value("import-facts");
     let rows = ui.value("import-grid")["rows"].clone();
     assert_eq!(ui.value("import-grid")["dimmed"], json!(false), "a read draft is not dimmed");
+    // The preview is read for 1.5 s and then refused, so the last draft is kept.
+    ui.execute("test.fakeTransfer", json!({ "preview": "table", "fail": { "code": "badFile", "afterMs": 1500 } }));
     ui.click("import-from-currency");
     ui.frame();
     ui.click("import-from-currency-2");
     // Each frame drawn while the preview runs shows the old rows dimmed and READING.
     let mut seen = Vec::new();
-    for _ in 0..200 {
+    let start = std::time::Instant::now();
+    while start.elapsed() < std::time::Duration::from_secs(20) {
+        std::thread::sleep(std::time::Duration::from_millis(10));
         ui.frame();
         let (grid, fact) = (ui.value("import-grid"), ui.value("import-facts"));
         seen.push((grid["dimmed"].clone(), fact.clone()));
@@ -162,10 +166,6 @@ fn the_old_rows_dim_while_the_preview_is_read_again() {
     assert_eq!(ui.value("import-facts"), facts, "the facts back with the draft");
 }
 
-/// A NOT NULL column without a default and without a source: its FROM has the error edge, the
-/// note line says it in danger, and IMPORT is off with the same words, all in view at 640 × 420.
-#[test]
-fn a_column_that_needs_a_value_stops_the_import_in_view() {
 /// FILE names another file whose preview was refused: the old draft is of the first file, so
 /// IMPORT is off until FILE's file has been read.
 #[test]
@@ -188,6 +188,10 @@ fn import_is_off_while_file_names_a_file_the_draft_is_not_of() {
     assert!(!enabled(&mut ui, "import-run"), "not the first file's rows under the second file's name");
 }
 
+/// A NOT NULL column without a default and without a source: its FROM has the error edge, the
+/// note line says it in danger, and IMPORT is off with the same words, all in view at 640 × 420.
+#[test]
+fn a_column_that_needs_a_value_stops_the_import_in_view() {
     let db = dbee_testkit::require_testdb!();
     let mut ui = page_with(db, json!("needsValue"));
     let words = "`currency` needs a value: choose its column from the file.";
@@ -536,19 +540,6 @@ fn an_empty_column_name_stops_the_import() {
     assert!(!enabled(&mut ui, "import-run"), "IMPORT off");
 }
 
-/// A done import into a new table (armed) closes the page and says what it made.
-#[test]
-fn a_new_table_import_says_what_it_created() {
-    let db = dbee_testkit::require_testdb!();
-    let mut ui = new_table_page(db);
-    ui.execute("test.fakeTransfer", json!({ "preview": "newTable", "ms": 300, "stepMs": 100, "rows": 1204, "total": 1204 }));
-    ui.click("import-run");
-    ui.until("the page closed", |ui| import_tabs(ui).is_empty());
-    for _ in 0..4 {
-        ui.frame();
-    }
-    assert!(ui.texts().iter().any(|(_, g)| g.text() == "Created shop.prices with 1,204 rows."), "the notice");
-}
 /// A second file gets the engine's names for it: what was typed for the first file's TABLE is not
 /// carried over, even when the column count is the same.
 #[test]
@@ -573,3 +564,16 @@ fn a_second_file_takes_the_engines_names_not_the_first_files() {
     assert_eq!(ui.value("newtable-name"), json!("prices"), "the engine's name for the new file");
 }
 
+/// A done import into a new table (armed) closes the page and says what it made.
+#[test]
+fn a_new_table_import_says_what_it_created() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = new_table_page(db);
+    ui.execute("test.fakeTransfer", json!({ "preview": "newTable", "ms": 300, "stepMs": 100, "rows": 1204, "total": 1204 }));
+    ui.click("import-run");
+    ui.until("the page closed", |ui| import_tabs(ui).is_empty());
+    for _ in 0..4 {
+        ui.frame();
+    }
+    assert!(ui.texts().iter().any(|(_, g)| g.text() == "Created shop.prices with 1,204 rows."), "the notice");
+}
