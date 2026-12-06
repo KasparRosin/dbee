@@ -2352,3 +2352,39 @@ fn a_commit_that_fails_on_disconnect_leaves_the_export_running() {
     assert_eq!(transfers(&mut ui).len(), 1, "the export goes on");
     ui.execute("export.cancel", json!({}));
 }
+
+/// A press with the pointer at `at`: down in one frame, up in the next, wherever it lands.
+fn press_at(ui: &mut Ui, at: egui::Pos2) {
+    ui.hover(at);
+    let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    ui.frame_with(vec![button(true)]);
+    ui.frame_with(vec![button(false)]);
+}
+
+/// A close question whose losses change under it because a job ended (the export it named
+/// stopped) is asked again in place and holds its answers: a press on DISCONNECT within the hold
+/// does nothing, and the same press once the hold is over answers it.
+#[test]
+fn a_question_changed_by_an_ended_job_takes_a_press_only_after_its_hold() {
+    let db = dbee_testkit::require_testdb!();
+    let (mut ui, _) = exporting(db, 100);
+    ui.execute("tab.newQuery", json!({ "text": "select 1 -- not saved" }));
+    ui.frame();
+    menu(&mut ui, "File", "connection.close");
+    let before = ui.value("dialog-text");
+    ui.execute("export.cancel", json!({}));
+    ui.until("the question asked again in place", |ui| ui.tag("dialog-text").is_some_and(|t| t["value"] != before));
+    let at = ui.drawn("dialog-ok").center();
+    press_at(&mut ui, at);
+    for _ in 0..3 {
+        ui.frame();
+    }
+    assert_eq!(ui.document()["screen"], "workspace", "a press within the hold does nothing");
+    assert_eq!(dialog(&mut ui), json!("confirm"), "the question still up");
+    std::thread::sleep(std::time::Duration::from_millis(700));
+    ui.frame();
+    ui.frame();
+    let at = ui.drawn("dialog-ok").center();
+    press_at(&mut ui, at);
+    ui.until("the connection closed", |ui| ui.document()["screen"] == "connections");
+}
