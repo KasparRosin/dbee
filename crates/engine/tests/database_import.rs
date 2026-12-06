@@ -3455,6 +3455,46 @@ fn a_replace_without_an_inspection_s_token_is_refused() {
     }
 }
 
+/// An index of the name of one the file makes, that the database has on another relation than
+/// the file's (a table the file does not make, a constraint's index there, a materialized view
+/// the file does not make, a key's index of the file's name), is refused by name before
+/// anything changes, by `inspectFile` and by the replace, for a dump with `--clean` and without:
+/// the file's drop of its index would take that one.
+#[test]
+fn a_whole_replace_refuses_an_index_of_the_file_s_name_on_another_relation() {
+    require_testdb!();
+    let setup = ["CREATE SCHEMA sc", "CREATE TABLE sc.p (id int PRIMARY KEY, name text)", "CREATE INDEX pidx ON sc.p (name)", "INSERT INTO sc.p VALUES (1, 'a')"];
+    let cases: [(&str, &str, &[&str]); 4] = [
+        ("an index on an outside table", "pidx", &["DROP INDEX sc.pidx", "CREATE TABLE sc.other (name text, id int)", "INSERT INTO sc.other VALUES ('x', 1)", "CREATE UNIQUE INDEX pidx ON sc.other (name, id)"]),
+        ("a constraint's index on an outside table", "pidx", &["DROP INDEX sc.pidx", "CREATE TABLE sc.other (name text, id int)", "ALTER TABLE sc.other ADD CONSTRAINT pidx UNIQUE (name, id)"]),
+        ("an index on an outside materialized view", "pidx", &["DROP INDEX sc.pidx", "CREATE MATERIALIZED VIEW sc.mv AS SELECT 1 AS one", "CREATE INDEX pidx ON sc.mv (one)"]),
+        ("a key's index name on an outside table", "p_pkey", &["ALTER TABLE sc.p DROP CONSTRAINT p_pkey", "CREATE TABLE sc.other (id int)", "CREATE UNIQUE INDEX p_pkey ON sc.other (id)"]),
+    ];
+    for server in [pg14(), pgnew()] {
+        for (what, index, changes) in cases {
+            let (mut s, src, _gone) = source_database(server, &setup.map(String::from));
+            let clean = file(&s, &format!("index-clean-{}.sql", server.name));
+            pg_dump_sc(server, &src, &clean, &["--clean"]);
+            let plain = file(&s, &format!("index-plain-{}.sql", server.name));
+            pg_dump_sc(server, &src, &plain, &[]);
+            for sql in changes {
+                psql_on(server, &src, sql);
+            }
+            let before = whole_of(server, &src);
+            for path in [&clean, &plain] {
+                let said = s.run_blocking("database.inspectFile", json!({ "path": path }), T).unwrap();
+                let named = |refused: &Json| refused.as_array().is_some_and(|r| r.iter().any(|d| d["kind"] == "index" && d["schema"] == "sc" && d["name"] == index));
+                assert!(named(&said["replaces"]["refused"]), "{} {what} {}: {said}", server.name, path.display());
+                let e = import_err(&mut s, json!({ "path": path, "into": "replace" }));
+                assert_eq!(e.code(), "replaceRefused", "{} {what}: {e} {}", server.name, e.data());
+                assert!(named(&e.data()["objects"]), "{} {what}: {e} {}", server.name, e.data());
+                assert!(e.to_string().contains(&format!("sc.{index}")), "{} {what}: {e}", server.name);
+                assert_eq!(whole_of(server, &src), before, "{} {what} {}", server.name, path.display());
+            }
+        }
+    }
+}
+
 /// `replaces.existed` and `replaced.existed` name the routines the database has with the argument
 /// types the file makes them with, as `objects` names them: a function, a procedure with an OUT
 /// argument, an aggregate, a function of a type of the file's schema, one of two overloads of
