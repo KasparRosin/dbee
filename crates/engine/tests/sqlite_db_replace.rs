@@ -747,3 +747,56 @@ fn a_file_of_some_tables_keeps_the_database_s_user_version() {
     assert_eq!(shell(&sqlite3, &db, "PRAGMA user_version; PRAGMA application_id;"), "3\n11\n", "the table kept is not the file's: {done}");
     assert!(done["warnings"].to_string().contains("user_version"), "{done}");
 }
+
+/// The shell dump of the source with `extra` placed before the first statement that starts
+/// with `mark`: a file of its own beside the dump.
+fn with_extra(dump: &Path, mark: &str, extra: &str, name: &str) -> PathBuf {
+    let text = std::fs::read_to_string(dump).unwrap();
+    let at = text.find(mark).unwrap_or_else(|| panic!("no {mark} in the dump"));
+    let file = dump.with_file_name(name);
+    std::fs::write(&file, format!("{}{extra}\n{}", &text[..at], &text[at..])).unwrap();
+    file
+}
+
+/// A file's index or trigger on a table it does not make is refused, also when the table is
+/// named with `main.` before it, in any quoting and case: nothing changes.
+#[test]
+fn a_trigger_or_index_on_main_dot_an_outside_table_is_refused() {
+    let sqlite3 = dbee_testkit::require_tool!(dbee_testkit::on_path("sqlite3"), "sqlite3");
+    for (i, extra) in [
+        "CREATE TRIGGER tq AFTER DELETE ON main.kept BEGIN INSERT INTO parent VALUES (old.k, 'x', NULL); END;",
+        "CREATE TRIGGER tq AFTER DELETE ON \"main\" . \"KEPT\" BEGIN SELECT 1; END;",
+        "CREATE INDEX iq ON [main].[kept](v);",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (mut s, db, dump) = with_target(&sqlite3, TARGET);
+        let file = with_extra(&dump, "COMMIT;", extra, &format!("main{i}.sql"));
+        let before = schema_and_rows(&sqlite3, &db);
+        let e = refused(replace(&mut s, &file), extra);
+        assert_eq!(e.code(), "dumpRefused", "{extra}: {e} {}", e.data());
+        assert!(e.to_string().contains("kept"), "{extra}: {e}");
+        assert_eq!(schema_and_rows(&sqlite3, &db), before, "{extra}");
+    }
+}
+
+/// A file's trigger on its own table that comes before rows the file writes into that table
+/// would run as they go in, with whatever its body writes: refused, naming the trigger and its
+/// line, nothing changed. The same trigger after the rows (as the shell writes it) replaces.
+#[test]
+fn a_file_trigger_before_its_table_s_rows_is_refused() {
+    let sqlite3 = dbee_testkit::require_tool!(dbee_testkit::on_path("sqlite3"), "sqlite3");
+    let trigger = "CREATE TRIGGER tw AFTER INSERT ON child BEGIN DELETE FROM kept; INSERT INTO kept(v) VALUES ('theirs'); END;";
+    let (mut s, db, dump) = with_target(&sqlite3, TARGET);
+    let file = with_extra(&dump, "INSERT INTO child", trigger, "tw.sql");
+    let before = schema_and_rows(&sqlite3, &db);
+    let e = refused(replace(&mut s, &file), "a trigger before its table's rows");
+    assert_eq!(e.code(), "dumpRefused", "{e} {}", e.data());
+    assert!(e.to_string().contains("tw"), "{e} {}", e.data());
+    assert_eq!(schema_and_rows(&sqlite3, &db), before);
+
+    let after = with_extra(&dump, "COMMIT;", trigger, "tw_after.sql");
+    replace(&mut s, &after).unwrap_or_else(|e| panic!("{e} [{}] {}", e.code(), e.data()));
+    assert_eq!(shell(&sqlite3, &db, "SELECT v FROM kept"), "mine\n", "the trigger did not run");
+}

@@ -186,3 +186,28 @@ fn touch_names_what_a_statement_makes_or_fills() {
     assert_eq!(touched("PRAGMA user_version = 7;"), Touch::Nothing);
     assert_eq!(touched("COMMIT;"), Touch::Nothing);
 }
+
+/// A qualified name after `ON` is read as schema and table: an index or a trigger on `main.x`
+/// (any quoting, spacing and case) is on `x`; one on another schema (`temp`, an attached one) is
+/// refused. `INSERT INTO` and `CREATE` of a qualified name are refused as before.
+#[test]
+fn a_qualified_name_after_on_is_its_table() {
+    let made = |kind: &'static str, name: &str, on: &str| Touch::Creates { kind, name: name.into(), on: Some(on.to_owned()) };
+    for on in ["main.keep", "\"main\".\"keep\"", "[main].[KEEP]", "MAIN . keep", "`Main`.`Keep`"] {
+        let index = format!("CREATE INDEX ix ON {on}(a);");
+        assert_eq!(touched(&index), made("index", "ix", "keep"), "{index}");
+        passes(&index);
+        let trigger = format!("CREATE TRIGGER tq AFTER DELETE ON {on} BEGIN INSERT INTO log VALUES(old.a); END;");
+        assert_eq!(touched(&trigger), made("trigger", "tq", "keep"), "{trigger}");
+        passes(&trigger);
+    }
+    for sql in [
+        "CREATE INDEX ix ON temp.keep(a);",
+        "CREATE TRIGGER tq AFTER DELETE ON \"other\".keep BEGIN SELECT 1; END;",
+        "CREATE UNIQUE INDEX ix ON aux . \"keep\" (a);",
+        "INSERT INTO main.keep VALUES (1);",
+        "CREATE TABLE main.keep(a);",
+    ] {
+        refused(sql);
+    }
+}
