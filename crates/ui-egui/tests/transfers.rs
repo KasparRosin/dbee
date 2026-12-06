@@ -918,6 +918,34 @@ fn quitting_with_only_an_export_asks_then_waits_for_it() {
     assert!(!path.exists());
 }
 
+/// A quit with a query running and an export, and nothing else to lose: the one question names
+/// both, and CANCEL stops neither.
+#[test]
+fn a_quit_with_a_query_running_names_the_export_too() {
+    let db = dbee_testkit::require_testdb!();
+    let (mut ui, _) = exporting(db, 300);
+    ui.execute("tab.newQuery", json!({ "text": "select pg_sleep(30)" }));
+    ui.ok("engine.execute", json!({ "command": "query.run", "params": {}, "wait": false }));
+    ui.until("the query running", |ui| !ui.document()["query"]["running"].is_null());
+    ui.execute("query.setText", json!({ "text": "" }));
+    ui.frame();
+    close_request(&mut ui);
+    let text = ui.value("dialog-text");
+    assert!(
+        text.as_str().is_some_and(|t| t.starts_with("An export to orders.csv is still running. Quitting stops it, and no file is left. ")
+            && t.ends_with(" is still running. Quitting stops it.")),
+        "the query and the export: {text}"
+    );
+    ui.click("dialog-cancel");
+    for _ in 0..3 {
+        ui.frame();
+    }
+    assert!(!transfers(&mut ui).is_empty(), "the export still runs");
+    assert!(!ui.document()["query"]["running"].is_null(), "the query still runs");
+    ui.execute("query.cancel", json!({}));
+    ui.execute("export.cancel", json!({}));
+}
+
 #[test]
 fn a_quit_closes_after_ten_seconds_if_the_export_never_ends() {
     let db = dbee_testkit::require_testdb!();

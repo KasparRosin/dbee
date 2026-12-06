@@ -67,6 +67,10 @@ use crate::{connections, workspace};
 const OK: usize = 0;
 const CANCEL: usize = 1;
 
+/// The `what` of the `Quit anyway?` a quit asks itself when a connection only has runs going
+/// ([`quit_close`]): its answer runs the close unforced.
+pub(crate) const QUIT_STOPS: &str = "quitStops";
+
 /// How long a close or quit waits for a transfer it stopped to end before it closes anyway.
 pub(crate) const STOP_WAIT: Duration = Duration::from_secs(10);
 
@@ -611,14 +615,16 @@ fn loses(state: &State, id: ConnectionId) -> bool {
 
 /// Quitting's turn for connection `id`: `connection.close` with its questions, worded for quitting.
 /// A connection that loses only a run still going would close without asking, so `Quit anyway?`
-/// asks first here.
+/// asks first here, and its answer runs the close unforced ([`QUIT_STOPS`]). With a transfer
+/// running the close asks the one question, which names the transfer and the runs.
 pub(crate) fn quit_close(app: &mut DbeeApp, id: ConnectionId) {
     let state = app.session.state();
     let Some(c) = state.connection(Which::Id(id)) else { return };
     let stops = Stops::on(state, id);
     let rerun = Rerun { command: connections::CLOSE, params: json!({ "connection": id.0 }), origin: Origin::Quit };
-    if c.transaction().is_none() && !loses(state, id) && !stops.is_empty() {
-        app.view.dialog = Some(Dialog::Confirm { text: stops.said_after(Words::default()), what: String::new(), rerun });
+    let transfer = state.transfers.iter().any(|t| t.connection == id);
+    if c.transaction().is_none() && !loses(state, id) && !transfer && !stops.is_empty() {
+        app.view.dialog = Some(Dialog::Confirm { text: stops.said_after(Words::default()), what: QUIT_STOPS.into(), rerun });
         return;
     }
     app.start(rerun.command, rerun.params, rerun.origin);
@@ -1118,6 +1124,9 @@ fn draw(ctx: &egui::Context, dialog: &mut Dialog, tags: &mut Tags) -> Act {
             let heading = match ask {
                 SecretAsk::Passphrase { .. } => "Key passphrase",
                 SecretAsk::Password => "Database password",
+                Some(OK) if what.as_str() == QUIT_STOPS => {
+                    Act::Rerun(Rerun { command: rerun.command, params: rerun.params.take(), origin: rerun.origin })
+                }
                 SecretAsk::SshPassword => "SSH password",
             };
             let ok_label = if rerun.command == connections::TEST { "Test" } else { "Connect" };
@@ -1708,6 +1717,19 @@ mod tests {
                 Dialog::fill_from_url(vec![DbKind::Postgres]),
                 None,
                 vec!["dialog-url", "dialog-ok", "dialog-cancel"],
+            (
+                Dialog::Confirm {
+                    text: Words::default().name("Query 1").plain(" is still running. Quitting stops it."),
+                    what: QUIT_STOPS.into(),
+                    rerun: Rerun { command: connections::CLOSE, params: json!({ "connection": 1 }), origin: Origin::Quit },
+                },
+                Some("Query 1 is still running. Quitting stops it."),
+                vec!["dialog-text", "dialog-ok", "dialog-cancel"],
+                "Quit anyway",
+                None,
+                // Not forced: a transfer started meanwhile is asked about, not stopped unnamed.
+                Done::Rerun(connections::CLOSE, json!({ "connection": 1 })),
+            ),
                 "Fill",
                 Some("postgres://h/db"),
                 Done::ParseUrl("postgres://h/db".into()),
