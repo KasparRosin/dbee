@@ -196,9 +196,9 @@ fn other_installed(search: &Search, ask: &Ask) -> bool {
     search.found.iter().any(|f| packaged.contains(&f.folder) && f.reported.as_ref().is_some_and(|r| r.family == other))
 }
 
-/// `toolMissing`'s first line.
-pub(super) fn missing_message(needs: &ToolNeed) -> String {
-    format!("No {} {} or newer was found; it is needed to export this database.", needs.tool, needs.at_least)
+/// `toolMissing`'s first line; `to` is what the tool is needed for ("export this database").
+pub(super) fn missing_message(needs: &ToolNeed, to: &str) -> String {
+    format!("No {} {} or newer was found; it is needed to {to}.", needs.tool, needs.at_least)
 }
 
 /// `toolRefused`'s words for a TLS refusal.

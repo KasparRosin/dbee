@@ -13,6 +13,7 @@ pub mod command;
 pub mod exec;
 pub mod export;
 pub mod inspect;
+pub mod plan;
 pub mod run;
 pub mod secrets;
 pub mod tls;

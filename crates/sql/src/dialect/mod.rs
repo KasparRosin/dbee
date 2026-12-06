@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 
 mod mysql;
 mod postgres;
+pub(crate) use postgres::is_type_name as postgres_type_name;
 mod sqlite;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

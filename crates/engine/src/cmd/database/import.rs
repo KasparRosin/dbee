@@ -208,7 +208,7 @@ async fn restore_tool(r: &Restore, facts: &Inspected, stop: &Stop) -> Result<(Ru
                 DatabaseError::ToolRefused(refusal).into_error(message)
             }
             None => {
-                let message = tools::missing_message(&state.needs);
+                let message = tools::missing_message(&state.needs, "import this file");
                 DatabaseError::ToolMissing(Box::new(state)).into_error(message)
             }
         });
@@ -275,8 +275,13 @@ async fn into_new(
     let conn = target.open(Purpose::Transfer, stop).await.map_err(|e| db_failed(&e.into_db_error()))?;
     let schemas = column(conn.as_ref(), "SELECT nspname FROM pg_catalog.pg_namespace").await?;
     let settings = column(conn.as_ref(), "SELECT name FROM pg_catalog.pg_settings").await?;
-    let mut filter =
-        PostgresFilter(PgTarget { keep_owners: plan.keep_owners, file_has_drops: facts.has_drops, schemas: &schemas, settings: Some(&settings) });
+    let mut filter = PostgresFilter(PgTarget {
+        keep_owners: plan.keep_owners,
+        file_has_drops: facts.has_drops,
+        schemas: &schemas,
+        settings: Some(&settings),
+        rows: None,
+    });
     let gate = ApplyGate::default();
     let x = Exec { conn: conn.as_ref(), file: &plan.path, maker, filter: &mut filter, progress, gate: &gate };
     let (piped, canceller, ended, shown) = match tool {

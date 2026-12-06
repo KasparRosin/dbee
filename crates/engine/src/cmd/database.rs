@@ -15,6 +15,7 @@ mod export;
 mod import;
 mod inspect;
 mod my_export;
+mod replace;
 mod sqlite_export;
 mod sqlite_import;
 mod tools;
@@ -54,7 +55,7 @@ pub(crate) const SPECS: &[CommandSpec] = &[
         label: "Import Database…",
         menu: &["File"],
         shortcut: None,
-        params: "{connection?, path, into: \"new\" | \"replace\", name?, file?, database?, tables?: [{schema, table}], keepOwners?, dialog?}",
+        params: "{connection?, path, into: \"new\" | \"replace\", name?, file?, database?, schema?, tables?: [{schema, table}], keepOwners?, dialog?}",
         enabled: import_enabled,
         run: import,
         journal: false,
@@ -65,7 +66,7 @@ pub(crate) const SPECS: &[CommandSpec] = &[
         label: "Inspect Dump File",
         menu: &[],
         shortcut: None,
-        params: "{path, connection?}",
+        params: "{path, connection?, schema?}",
         enabled: always,
         run: inspect_file,
         journal: false,
@@ -198,7 +199,7 @@ pub struct ToolFound {
     pub why: Option<Words>,
 }
 
-/// Arch §5.1's install hint, as the dialog shows it.
+/// How to install a missing tool on one system, as the dialog shows it.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InstallHint {
@@ -456,6 +457,42 @@ pub struct FileFacts {
     /// (`shop_2026_12_04`), else the file's name; lower case, other characters `_`; cut to the
     /// engine's limit on a character boundary; `_2`, `_3`, … when the server has that name.
     pub suggested_name: Option<String>,
+    /// A file of rows inspected for an open PostgreSQL database: what a replace with it would
+    /// empty, and what of the user's would run as it does; absent for every other file.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub replaces: Option<Replaces>,
+}
+
+/// The most objects of one kind [`Replaces`] lists; its counts go on.
+pub const REPLACES_LISTED: usize = 100;
+
+/// What a replace with a file of rows would do on an open PostgreSQL database, said before it
+/// runs: the tables whose rows are deleted, and the triggers, rules and row-security policies on
+/// them, which run (or apply) as the rows are deleted and inserted. Each list holds at most
+/// [`REPLACES_LISTED`]; its count is the whole number.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Replaces {
+    /// The schema the rows go into (the `schema` asked for, else the connection's).
+    pub schema: String,
+    /// The tables the file fills, as the server folds their names.
+    pub tables: Vec<String>,
+    /// Every relation whose rows go, `schema.name`: the tables, and a partitioned table's
+    /// partitions at every level (a plain table's inheritance children keep theirs).
+    pub rows_of: Vec<String>,
+    pub triggers: Vec<OnTable>,
+    pub trigger_count: u64,
+    pub rules: Vec<OnTable>,
+    pub rule_count: u64,
+    pub policies: Vec<OnTable>,
+    pub policy_count: u64,
+}
+
+/// A trigger, rule or policy and the table it is on (`schema.name`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct OnTable {
+    pub table: String,
+    pub name: String,
 }
 
 /// The server a file was dumped from, as far as its header says.
@@ -507,9 +544,14 @@ pub(crate) fn after_connect(_s: &mut Session, _id: ConnectionId) {
 }
 
 /// Why table `table` of connection `id` refuses loads, counts, Apply and refresh now: a replace of
-/// its database runs (`Connected::replacing`). `None` for now: no replace runs yet.
-pub(crate) fn replace_blocks(_s: &Session, _id: ConnectionId, _table: &TableRef) -> Option<String> {
-    None
+/// its database runs (`Connected::replacing`, while its job is among the running transfers).
+pub(crate) fn replace_blocks(s: &Session, id: ConnectionId, _table: &TableRef) -> Option<String> {
+    let (job, database) = s.state.connection(Which::Id(id))?.replacing.as_ref()?;
+    s.state
+        .transfers
+        .iter()
+        .any(|t| t.job == *job)
+        .then(|| format!("An import is replacing rows of {database}'s tables; this table waits until it ends."))
 }
 
 // ---- enabled ------------------------------------------------------------------------------------
@@ -609,7 +651,7 @@ fn export(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
             return Err(DatabaseError::ToolRefused(r.clone()).into_error(message));
         }
         if cached.chosen.is_none() {
-            let message = tools::missing_message(&cached.needs);
+            let message = tools::missing_message(&cached.needs, "export this database");
             return Err(DatabaseError::ToolMissing(Box::new(cached.clone())).into_error(message));
         }
     }
@@ -750,6 +792,10 @@ fn import(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
             run_base: s.allowed_dirs.as_ref().and_then(|d| d.first().cloned()).unwrap_or_else(std::env::temp_dir),
         });
         return import::start(s, import::NewDatabase { connection: id, path, name, keep_owners, restore });
+    }
+    if kind == Some(DbKind::Postgres) && into == "replace" {
+        let schema = p::opt_str(params, "schema")?.map(str::to_owned);
+        return replace::start(s, replace::Replace { connection: id, path, schema });
     }
     if kind == Some(DbKind::Sqlite) && into == "new" {
         let file = file.ok_or_else(|| bad("`file` is required for a new SQLite database file (an absolute path)"))?;

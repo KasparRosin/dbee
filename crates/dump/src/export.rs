@@ -168,7 +168,9 @@ pub const MY_TRAILER: &str = "-- Dump completed";
 ///   one for MySQL's tools from 8.4 on, loaded only from the folder the tool was built for);
 /// - `--verbose` (the progress lines), `--single-transaction` (InnoDB tables read in one
 ///   snapshot; other engines' tables are not), `--default-character-set=utf8mb4` (a 5.7 tool
-///   would read 3-byte `utf8` and lose characters), `--hex-blob`;
+///   would read 3-byte `utf8` and lose characters), `--hex-blob`, `--max-allowed-packet=1G` (the
+///   most either tool takes: `mysqldump`'s own 24 MiB would fail on a larger cell; the tool reads
+///   no option file but dbee's, so nothing else sets it);
 /// - MySQL's tools: `--no-tablespaces` (tablespaces need the PROCESS privilege and belong to the
 ///   server, not the database), `--set-gtid-purged=OFF` (the server's transaction ids are no
 ///   part of one database), and from 8.0 on `--column-statistics=0` (a newer tool would ask an
@@ -195,7 +197,7 @@ pub fn my_dump_args(
     if let Some(dir) = plugin_dir {
         cmd.option("--plugin-dir", dir)?;
     }
-    cmd.flag("--verbose").flag("--single-transaction").flag("--default-character-set=utf8mb4").flag("--hex-blob");
+    cmd.flag("--verbose").flag("--single-transaction").flag("--default-character-set=utf8mb4").flag("--hex-blob").flag("--max-allowed-packet=1G");
     if family == ToolFamily::Mysql {
         cmd.flag("--no-tablespaces").flag("--set-gtid-purged=OFF");
         if tool.major >= 8 {
@@ -630,7 +632,14 @@ mod tests {
     #[test]
     fn mysql_family_args_per_family_and_what() {
         let whole = MyExport { what: What::Both, tables: Vec::new(), leave_out: Vec::new() };
-        let common = ["--plugin-dir=/x/lib/plugin", "--verbose", "--single-transaction", "--default-character-set=utf8mb4", "--hex-blob"];
+        let common = [
+            "--plugin-dir=/x/lib/plugin",
+            "--verbose",
+            "--single-transaction",
+            "--default-character-set=utf8mb4",
+            "--hex-blob",
+            "--max-allowed-packet=1G",
+        ];
         let mysql: Vec<&str> = common
             .iter()
             .copied()

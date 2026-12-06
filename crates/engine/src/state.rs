@@ -897,6 +897,9 @@ pub struct State {
     pub tools: Vec<(ConnectionId, crate::cmd::database::ToolState)>,
     /// Interrupted MySQL-family replaces found on the open connections.
     pub leftovers: Vec<crate::cmd::database::Leftover>,
+    /// The OPEN job that replaces a connection with another database of it, and that connection:
+    /// no transfer of it starts while the job runs.
+    pub reopening: Option<(JobId, ConnectionId)>,
 }
 
 impl State {
@@ -915,6 +918,7 @@ impl State {
             last_transfer: None,
             tools: Vec::new(),
             leftovers: Vec::new(),
+            reopening: None,
         }
     }
 

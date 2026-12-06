@@ -83,7 +83,7 @@ async fn sql(c: &dyn Connection, sql: &str) {
 }
 
 fn pg_filter() -> PostgresFilter<'static> {
-    PostgresFilter(PgTarget { keep_owners: true, file_has_drops: false, schemas: &[], settings: None })
+    PostgresFilter(PgTarget { keep_owners: true, file_has_drops: false, schemas: &[], settings: None, rows: None })
 }
 
 /// Passes every statement but those starting with one of `refuse`; refuses every client line.
