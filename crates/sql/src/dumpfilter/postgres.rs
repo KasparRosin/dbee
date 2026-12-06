@@ -1083,15 +1083,19 @@ fn grant(s: &Toks<'_>, t: &Target<'_>) -> Verdict {
     if matches!(s.word(on + 1).as_deref(), Some("DATABASE" | "TABLESPACE" | "FOREIGN" | "PARAMETER" | "ALL")) {
         return not_listed(s);
     }
-    // Without Keep owners nothing of it runs.
-    if !t.keep_owners {
+    // Without Keep owners nothing of it runs but a REVOKE from PUBLIC alone: it names no role,
+    // and only narrows what everyone may do with an object the file makes.
+    let last = s.t.len().saturating_sub(1);
+    let end = if s.is(last, "CASCADE") || s.is(last, "RESTRICT") { last } else { s.t.len() };
+    let from_public = s.is(0, "REVOKE") && to.is_some_and(|k| s.is(k, "FROM") && s.is(k + 1, "PUBLIC") && k + 2 == end);
+    if !t.keep_owners && !from_public {
         return owners(t);
     }
     // pg_dump names the kind of every object it grants on.
     let Some(name) = object_kind(s, on + 1) else {
         return refuse("a GRANT or REVOKE that does not name the kind of its object");
     };
-    each_refused(s, on + 1, name, false).unwrap_or_else(|| owners(t))
+    each_refused(s, on + 1, name, false).unwrap_or_else(|| if from_public { Verdict::Pass } else { owners(t) })
 }
 
 /// `COMMENT ON` and `SECURITY LABEL … ON` the object at `at`: one of [`KINDS`], a column
