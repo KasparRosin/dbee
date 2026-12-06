@@ -518,6 +518,10 @@ pub struct Replaces {
     /// as the importing account, without those grants.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lost: Option<Vec<Lost>>,
+    /// Tables picked from an archive: those the replace restores (the picked ones and their
+    /// partitions); `objects` is then what they bring, and nothing else of the archive is touched.
+    #[serde(skip_serializing_if = "Option::is_none", serialize_with = "table_items")]
+    pub picked: Option<Vec<TableRef>>,
     /// A hash of everything above: `database.import`'s `confirmed`, so that the import refuses
     /// when the database no longer gives the same.
     pub token: String,
@@ -824,7 +828,7 @@ fn import(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
     let into = p::opt_one_of(params, "into", &["new", "replace"])?.ok_or_else(|| bad("`into` is required (\"new\" or \"replace\")"))?;
     let name = p::opt_str(params, "name")?.map(str::to_owned);
     let file = transfer_path(s, params, "file")?;
-    tables_param(params, "tables")?;
+    let tables = tables_param(params, "tables")?;
     let keep_owners = p::bool_or(params, "keepOwners", false)?;
     let confirmed = p::opt_str(params, "confirmed")?.map(str::to_owned);
     // Armed, the fake runs from here on: after every real refusal.
@@ -842,11 +846,15 @@ fn import(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
             ask,
             run_base: s.allowed_dirs.as_ref().and_then(|d| d.first().cloned()).unwrap_or_else(std::env::temp_dir),
         });
-        return import::start(s, import::NewDatabase { connection: id, path, name, keep_owners, restore });
+        return import::start(s, import::NewDatabase { connection: id, path, name, keep_owners, restore, tables });
     }
     if kind == Some(DbKind::Postgres) && into == "replace" {
         let schema = p::opt_str(params, "schema")?.map(str::to_owned);
-        return replace::start(s, replace::Replace { connection: id, path, schema, confirmed });
+        let restore = tools::export_ask(s, id, false).map(|ask| import::Restore {
+            ask,
+            run_base: s.allowed_dirs.as_ref().and_then(|d| d.first().cloned()).unwrap_or_else(std::env::temp_dir),
+        });
+        return replace::start(s, replace::Replace { connection: id, path, schema, confirmed, restore, tables });
     }
     if kind == Some(DbKind::Sqlite) && into == "replace" {
         if let Some(why) = replace_refused(s, id) {

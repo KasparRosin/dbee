@@ -408,6 +408,26 @@ pub(crate) fn open_after(
     Some((connection, json!({ "connection": connection.0, "database": made })))
 }
 
+/// The `schema.refresh` params after a database import into a new MySQL or MariaDB database:
+/// there a new database is one more in the tree of the connection the import ran on, which the
+/// tree shows once it has read the server again. `None` for another engine, a replace, a failure.
+pub(crate) fn refresh_after(
+    command: &str,
+    params: &Json,
+    result: &Result<Json, EngineError>,
+    kind: impl Fn(ConnectionId) -> Option<dbee_config::DbKind>,
+) -> Option<Json> {
+    if command != "database.import" || params["into"] != "new" {
+        return None;
+    }
+    let connection = ConnectionId(params.get("connection")?.as_u64()?);
+    if !matches!(kind(connection)?, dbee_config::DbKind::MySql | dbee_config::DbKind::MariaDb) {
+        return None;
+    }
+    result.as_ref().ok()?.get("database")?.as_str()?;
+    Some(json!({ "connection": connection.0 }))
+}
+
 /// A warning's line (and any engine word with an `object`): `message` with each part in
 /// backticks marked as a name and its backticks dropped, as the engine marks names; an `object`
 /// the message holds bare is marked too.
@@ -1160,6 +1180,7 @@ impl DbeeApp {
                 if let Some((on, open)) = open_after(command, &params, &result, kind) {
                     notice = notice.action("Open", "connection.openDatabase", open).on(on);
                 }
+                let refresh = refresh_after(command, &params, &result, kind);
                 // EXPORT ROWS SHOWN exports the result the export started from, while the tab
                 // still shows it, and goes with it; none when the tab shows another by now.
                 if command == "query.export" && notice.action.as_ref().is_some_and(|a| a.params["rows"] == "shown") {
@@ -1169,6 +1190,9 @@ impl DbeeApp {
                     }
                 }
                 self.post_afresh(notice);
+                if let Some(params) = refresh {
+                    let _ = self.start("schema.refresh", params, Origin::Menu);
+                }
             }
             return;
         }
@@ -2083,6 +2107,29 @@ mod tests {
         assert_eq!(open_after("database.import", &new(json!(9)), &made, kind), None, "a connection no longer open: no OPEN");
         let replace = json!({ "connection": 2, "path": "/tmp/shop.dump", "into": "replace" });
         assert_eq!(open_after("database.import", &replace, &made, kind), None, "a replace: no OPEN");
+    }
+
+    /// A new MySQL or MariaDB database is read into the tree of the connection the import ran
+    /// on; a PostgreSQL or SQLite one is not (OPEN goes there), nor a replace or a failure.
+    #[test]
+    fn a_new_mysql_database_refreshes_the_imports_own_tree() {
+        use dbee_config::DbKind;
+        let kind = |c: ConnectionId| match c.0 {
+            2 => Some(DbKind::Postgres),
+            3 => Some(DbKind::MySql),
+            5 => Some(DbKind::MariaDb),
+            _ => None,
+        };
+        let made: Result<Json, EngineError> = Ok(json!({ "into": "new", "database": "shop_2" }));
+        let new = |c: Json| json!({ "connection": c, "path": "/tmp/shop.sql", "into": "new", "name": "shop_2" });
+        assert_eq!(refresh_after("database.import", &new(json!(3)), &made, kind), Some(json!({ "connection": 3 })), "MySQL");
+        assert_eq!(refresh_after("database.import", &new(json!(5)), &made, kind), Some(json!({ "connection": 5 })), "MariaDB");
+        assert_eq!(refresh_after("database.import", &new(json!(2)), &made, kind), None, "PostgreSQL: OPEN instead");
+        assert_eq!(refresh_after("database.import", &new(json!(9)), &made, kind), None, "a connection no longer open");
+        let failed: Result<Json, EngineError> = Err(EngineError::Busy("x".into()));
+        assert_eq!(refresh_after("database.import", &new(json!(3)), &failed, kind), None, "a failure");
+        let replace = json!({ "connection": 3, "path": "/tmp/shop.sql", "into": "replace" });
+        assert_eq!(refresh_after("database.import", &replace, &made, kind), None, "a replace");
     }
 
     /// An older notice goes only for the same outcome: the same words with the same action and

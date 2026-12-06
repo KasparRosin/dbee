@@ -63,11 +63,18 @@ pub struct WholeFile {
 
 /// What the whole PostgreSQL dump at `path` makes. `compressed`: the file is gzip.
 pub fn whole_objects(path: &Path, compressed: bool) -> Result<WholeFile, String> {
+    let file = File::open(path).map_err(|e| e.to_string())?;
+    if compressed { whole_objects_in(flate2::read::MultiGzDecoder::new(BufReader::new(file))) } else { whole_objects_in(file) }
+}
+
+/// What the whole PostgreSQL dump that `r` reads makes: [`whole_objects`] of a tool's output
+/// (`pg_restore -f -`, an archive written as SQL). An error of `r` is the answer's.
+pub fn whole_objects_in(r: impl Read) -> Result<WholeFile, String> {
     let mut out = WholeFile::default();
     let mut facts = Facts::default();
     let mut seen = std::collections::HashSet::new();
     let mut kinds = std::collections::HashSet::new();
-    each_statement(path, compressed, |st| {
+    statements_in(r, &mut |st| {
         facts.see(st);
         let Some(m) = makes(st) else { return };
         if out.made.len() > WHOLE_OBJECTS_MAX || !kinds.insert(m.clone()) {
