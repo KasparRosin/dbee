@@ -127,6 +127,11 @@ pub fn statement(st: &Statement, t: &Target<'_>) -> Verdict {
     if s.t.is_empty() {
         return Verdict::Drop { why: "an empty statement" };
     }
+    // `UESCAPE` after a quoted name or a string changes what it reads (`U&"pg_catalog" UESCAPE
+    // '!'`), which the name readers here do not follow; pg_dump never writes one.
+    if (1..s.t.len()).any(|k| s.word(k).as_deref() == Some("UESCAPE") && matches!(s.kind(k - 1), Some(TokenKind::QuotedIdent | TokenKind::String))) {
+        return refuse("UESCAPE after a quoted name or a string, which a dump never writes");
+    }
     match s.word(0).as_deref() {
         Some("SET") => set(&s, t),
         Some("RESET") if s.words_are(1, &["SESSION", "AUTHORIZATION"]) && s.t.len() == 3 => owners(t),

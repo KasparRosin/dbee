@@ -253,9 +253,27 @@ pub async fn run(x: Exec<'_>) -> Result<Done, ExecError> {
         Ok(Err(e)) => return Err(ExecError::Read(e)),
         Err(e) => return Err(ExecError::Read(e.to_string())),
     };
-    let (tx, rx) = mpsc::channel(4);
     let path = x.file.to_path_buf();
-    tokio::task::spawn_blocking(move || read(&path, gzip, &tx));
+    run_reading(x, move |tx| read(&path, gzip, &tx)).await
+}
+
+/// Runs what `out` gives instead of the file: a tool's output (`pg_restore -f -`, an archive
+/// written as SQL). It is read once, to its end, so only the trailer at its end is checked, as a
+/// file's is again before `COMMIT`; `out` must answer an error rather than its end when the tool
+/// failed, so that a failed tool's output is rolled back, never committed. `x.file` is not read.
+pub async fn run_piped(x: Exec<'_>, out: Box<dyn Read + Send>) -> Result<Done, ExecError> {
+    run_reading(x, move |tx| {
+        let n = Arc::new(AtomicU64::new(0));
+        read_from(Box::new(Counted { inner: out, n: Arc::clone(&n) }), &n, &tx);
+    })
+    .await
+}
+
+/// The run itself, its bytes from `reader` (on a blocking thread) into the channel it is given.
+async fn run_reading(x: Exec<'_>, reader: impl FnOnce(mpsc::Sender<Chunk>) + Send + 'static) -> Result<Done, ExecError> {
+    let maker = x.maker;
+    let (tx, rx) = mpsc::channel(4);
+    tokio::task::spawn_blocking(move || reader(tx));
     let dialect = x.conn.dialect();
     let transaction = match dialect {
         Dialect::Postgres => Some(&b"BEGIN"[..]),
@@ -399,7 +417,13 @@ fn read(path: &Path, gzip: bool, tx: &mpsc::Sender<Chunk>) {
     };
     let n = Arc::new(AtomicU64::new(0));
     let counted = Counted { inner: f, n: Arc::clone(&n) };
-    let mut r: Box<dyn Read> = if gzip { Box::new(flate2::read::MultiGzDecoder::new(BufReader::new(counted))) } else { Box::new(counted) };
+    let r: Box<dyn Read> = if gzip { Box::new(flate2::read::MultiGzDecoder::new(BufReader::new(counted))) } else { Box::new(counted) };
+    read_from(r, &n, tx);
+}
+
+/// Reads `r` into `tx` in chunks, each with `n`, the bytes read so far; the channel's end is
+/// `r`'s. Stops when the run stops listening.
+fn read_from(mut r: Box<dyn Read + '_>, n: &AtomicU64, tx: &mpsc::Sender<Chunk>) {
     loop {
         let mut buf = vec![0u8; CHUNK];
         let got = match r.read(&mut buf) {

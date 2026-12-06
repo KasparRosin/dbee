@@ -78,11 +78,31 @@ pub(super) fn mismatch(kind: Kind, to: DbKind) -> (Words, Words) {
     )
 }
 
+/// Whether dbee's rows from `engine` (the engine its first line names) go into `to`.
+fn rows_fit(engine: &str, to: DbKind) -> bool {
+    match engine {
+        "PostgreSQL" => to == DbKind::Postgres,
+        "MySQL" => matches!(to, DbKind::MySql | DbKind::MariaDb),
+        "SQLite" => to == DbKind::Sqlite,
+        _ => true,
+    }
+}
+
+/// Whether the file is SQL rows dbee wrote, and from which engine.
+fn dbee_rows_of(read: &Inspected) -> Option<&'static str> {
+    (read.kind == Kind::Sql && read.tool.as_ref().is_some_and(|(t, _)| t == "dbee")).then_some(read.engine).flatten()
+}
+
 /// The facts as the command answers them.
 fn facts_of(read: &Inspected, to: Option<&For>, tool: Option<super::ToolState>, suggested: Option<String>) -> FileFacts {
-    let fit = to.is_none_or(|t| fits(read.kind, t.kind));
-    let (why, what_to_do) = match to {
-        Some(t) if !fit => {
+    let rows = dbee_rows_of(read);
+    let fit = to.is_none_or(|t| fits(read.kind, t.kind) && rows.is_none_or(|e| rows_fit(e, t.kind)));
+    let (why, what_to_do) = match (to, rows) {
+        (Some(t), Some(engine)) if !fit => (
+            Some(Words::new("otherEngine", format!("This file holds rows dbee exported from {engine}; this connection is {}.", product(t.kind)))),
+            Some(Words::new("useOtherConnection", format!("Import it into a {engine} connection."))),
+        ),
+        (Some(t), None) if !fit => {
             let (why, what) = mismatch(read.kind, t.kind);
             (Some(why), Some(what))
         }
