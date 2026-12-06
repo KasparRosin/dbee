@@ -617,6 +617,41 @@ fn cancel_drops_the_new_database() {
     assert_eq!(s.inspect()["transfers"], json!([]));
 }
 
+/// A cancel while the job reads a large gzip file, before anything else (4 GiB of zeros, in 64
+/// gzip members), ends the job at once, into a new database and replacing the open one.
+#[test]
+fn a_cancel_ends_the_reading_of_a_large_gzip_in_the_job() {
+    require_testdb!();
+    let server = pgnew();
+    let (mut s, _src, _gone) = source_database(server, &["CREATE TABLE t (k int)".to_owned()]);
+    let zeros = file(&s, "zeros.bin");
+    std::fs::File::create(&zeros).unwrap().set_len(64 << 20).unwrap();
+    let member = std::fs::read(gzipped(&zeros)).unwrap();
+    let path = file(&s, "zeros.sql.gz");
+    let mut gz = Vec::with_capacity(member.len() * 64);
+    for _ in 0..64 {
+        gz.extend_from_slice(&member);
+    }
+    std::fs::write(&path, gz).unwrap();
+    let (name, _one, _drop) = new_database(server);
+    for params in [
+        json!({ "path": path, "into": "new", "name": name }),
+        json!({ "path": path, "into": "replace", "confirmed": "not read yet" }),
+    ] {
+        let job = match s.execute("database.import", params.clone()) {
+            Ok(dbee_engine::Outcome::Started(job)) => job,
+            other => panic!("not started: {other:?}"),
+        };
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let at = std::time::Instant::now();
+        s.run_blocking("import.cancel", json!({ "job": job.0 }), T).unwrap();
+        let e = s.wait(job, T).unwrap_err();
+        assert_eq!(e.code(), "cancelled", "{params}: {e} {}", e.data());
+        assert!(at.elapsed() < std::time::Duration::from_secs(1), "{params}: ended {:?} after the cancel", at.elapsed());
+        assert_eq!(s.inspect()["transfers"], json!([]));
+    }
+}
+
 /// An archive written by `pg_dump` 14 (the export's choice for a PostgreSQL 14 server) reads with
 /// the same counts as its own `pg_restore -l` lists: the table of contents of format 1.14.
 #[test]
