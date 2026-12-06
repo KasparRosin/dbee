@@ -150,15 +150,95 @@ fn derived(d: Dialect, names: &[String], tuples: &[Vec<String>]) -> String {
     }
 }
 
-/// The cells of each row, one literal per column.
-fn literals(d: Dialect, columns: &[&ColumnInfo], rows: &[Row]) -> Result<Vec<Vec<String>>, ImportSqlError> {
+
+/// The most digits a key's exact number is written with: MySQL reads a longer number literal as
+/// a double, and no integer or DECIMAL column holds more.
+const KEY_DIGITS: usize = 65;
+
+/// `text`, a number column's value, as a plain decimal (`-12`, `1500`, `2.5`): a sign, digits, an
+/// optional point and an exponent written out. `None` for a word (`NaN`, `inf`), anything that
+/// is not a number, or more than [`KEY_DIGITS`] digits.
+fn exact_number(text: &str) -> Option<String> {
+    let t = text.trim();
+    let (negative, t) = match t.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, t.strip_prefix('+').unwrap_or(t)),
+    };
+    let (mantissa, exponent) = match t.find(['e', 'E']) {
+        Some(at) => (t.get(..at)?, t.get(at + 1..)?.parse::<i64>().ok()?),
+        None => (t, 0),
+    };
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
+    if (whole.is_empty() && fraction.is_empty()) || !digits(whole) || !digits(fraction) {
+        return None;
+    }
+    let all = format!("{whole}{fraction}");
+    let all = all.trim_start_matches('0');
+    if all.is_empty() {
+        return Some("0".to_owned());
+    }
+    // How many of `all`'s digits stand after the point; below zero, zeros follow `all`.
+    let after = i64::try_from(fraction.len()).ok()?.checked_sub(exponent)?;
+    let len = i64::try_from(all.len()).ok()?;
+    let written = if after <= 0 { len.checked_sub(after)? } else { len.max(after) };
+    if written > i64::try_from(KEY_DIGITS).ok()? {
+        return None;
+    }
+    let mut out = String::from(if negative { "-" } else { "" });
+    if after <= 0 {
+        out.push_str(all);
+        out.push_str(&"0".repeat(usize::try_from(-after).ok()?));
+    } else if after >= len {
+        out.push_str("0.");
+        out.push_str(&"0".repeat(usize::try_from(after - len).ok()?));
+        out.push_str(all);
+    } else {
+        let point = usize::try_from(len - after).ok()?;
+        out.push_str(all.get(..point)?);
+        out.push('.');
+        out.push_str(all.get(point..)?);
+    }
+    Some(out)
+}
+
+/// A float column (`float`, `double`, `real`): its values compare as doubles whatever the other
+/// side is.
+fn is_float(column: &ColumnInfo) -> bool {
+    let t = column.type_sql.to_ascii_lowercase();
+    ["float", "double", "real"].iter().any(|f| t.starts_with(f))
+}
+
+/// The literal of one key value in a batch's rows, which the statement compares with the table's
+/// key. MySQL and MariaDB compare a number column with a string as two doubles, which calls keys
+/// equal that differ past the 53rd bit (1400000000000000001 and …002): there a number column's
+/// key goes in as an exact number literal; a value of an integer or decimal column that is not one
+/// is refused. A float column compares as a double anyway, and every other engine compares the
+/// typed value exactly.
+fn key_cell(d: Dialect, column: &ColumnInfo, value: Option<&str>, row: usize) -> Result<String, ImportSqlError> {
+    match value {
+        Some(text) if d == Dialect::MySql && column.class == dbee_core::TypeClass::Number && !is_float(column) => {
+            exact_number(text).ok_or_else(|| ImportSqlError::Cell { row, column: column.name.clone(), error: SqlError::InexactKey })
+        }
+        _ => cell(d, column, value, row),
+    }
+}
+
+/// The cells of each row, one literal per column, the first `key` of them key values
+/// ([`key_cell`]).
+fn key_literals(d: Dialect, columns: &[&ColumnInfo], key: usize, rows: &[Row]) -> Result<Vec<Vec<String>>, ImportSqlError> {
     rows.iter()
         .enumerate()
         .map(|(at, row)| {
             if row.len() != columns.len() {
                 return Err(ImportSqlError::Width { row: at });
             }
-            columns.iter().zip(row).map(|(c, v)| cell(d, c, v.as_deref(), at)).collect()
+            columns
+                .iter()
+                .zip(row)
+                .enumerate()
+                .map(|(i, (c, v))| if i < key { key_cell(d, c, v.as_deref(), at) } else { cell(d, c, v.as_deref(), at) })
+                .collect()
         })
         .collect()
 }
@@ -185,7 +265,7 @@ pub fn preselect_keys(d: Dialect, table: &TableRef, key: &[&ColumnInfo], keys: &
     }
     let mut names = vec![d.ident(ROW_NUMBER)?];
     names.extend(self::names(d, key)?);
-    let tuples = literals(d, key, keys)?
+    let tuples = key_literals(d, key, key.len(), keys)?
         .into_iter()
         .enumerate()
         .map(|(i, mut t)| {
@@ -224,7 +304,7 @@ pub fn update_rows(d: Dialect, table: &TableRef, key: &[&ColumnInfo], set: &[&Co
     }
     let all: Vec<&ColumnInfo> = key.iter().chain(set).copied().collect();
     let names = names(d, &all)?;
-    let tuples = literals(d, &all, rows)?;
+    let tuples = key_literals(d, &all, key.len(), rows)?;
     let target = d.table(table)?;
     let source = derived(d, &names, &tuples);
     let join = key_join(d, key)?;
