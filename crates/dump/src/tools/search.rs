@@ -109,6 +109,8 @@ pub struct Found {
     pub not_trusted: Option<String>,
     /// [`Found::tool`]'s real file, links resolved, as the search checked it.
     real: PathBuf,
+    /// A Postgres set's `pg_restore`, links resolved, as the search checked it.
+    restore: Option<PathBuf>,
     suffix: &'static str,
 }
 
@@ -124,6 +126,12 @@ impl Found {
     /// what runs.
     pub fn program(&self) -> &Path {
         &self.real
+    }
+
+    /// The `pg_restore` a run starts, of a Postgres set: its real file as the search checked it,
+    /// as [`Found::program`] is for the set's `pg_dump`. `None` for any other tool.
+    pub fn restore_program(&self) -> Option<&Path> {
+        self.restore.as_deref()
     }
 }
 
@@ -181,10 +189,14 @@ pub fn search(env: &ToolEnv, family: ToolFamily) -> Search {
                 continue;
             }
             let mut reals = vec![real.clone()];
+            let mut restore = None;
             if family == ToolFamily::Postgres {
-                let restore = source.folder.join(format!("{}{suffix}", PG_SET[1]));
-                match runnable(&restore).filter(|r| confined_in(env, r)) {
-                    Some(r) => reals.push(r),
+                let file = source.folder.join(format!("{}{suffix}", PG_SET[1]));
+                match runnable(&file).filter(|r| confined_in(env, r)) {
+                    Some(r) => {
+                        reals.push(r.clone());
+                        restore = Some(r);
+                    }
                     None => continue,
                 }
             }
@@ -197,7 +209,7 @@ pub fn search(env: &ToolEnv, family: ToolFamily) -> Search {
                 not_trusted = plugins_not_trusted(&real);
             }
             let (reported, no_answer) = if not_trusted.is_some() { (None, false) } else { probe(&real, &source.folder, env.probe_limit) };
-            found.push(Found { tool: name, folder: source.folder.clone(), reported, no_answer, picked: source.picked, not_trusted, real, suffix });
+            found.push(Found { tool: name, folder: source.folder.clone(), reported, no_answer, picked: source.picked, not_trusted, real, restore, suffix });
         }
     }
     Search { found, sandboxed: false }

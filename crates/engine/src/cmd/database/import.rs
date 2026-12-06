@@ -259,7 +259,10 @@ async fn into_new(
         if !plan.path.is_absolute() {
             return Err(super::bad("the archive must be named by an absolute path").into());
         }
-        let mut cmd = ToolCommand::new(found.path_of("pg_restore"), run);
+        // The file the search checked, not the name it was found by: a link re-pointed since
+        // cannot change what runs.
+        let program = found.restore_program().ok_or_else(|| super::bad("the PostgreSQL set has no pg_restore"))?;
+        let mut cmd = ToolCommand::new(program, run);
         cmd.option("--file", "-").map_err(|e| super::bad(e.to_string()))?;
         cmd.args.push(plan.path.clone().into_os_string());
         let shown = cmd.shown();
