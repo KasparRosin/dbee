@@ -14,12 +14,11 @@ use std::time::{Duration, Instant};
 
 use dbee_config::{ConnectionConfig, SshAuth, SshConfig, SslMode};
 use dbee_core::{Cell, Column, ResultSet};
-use dbee_driver::transfer::{BATCH_BYTES, BATCH_ROWS, BATCHES_IN_FLIGHT, RowsMsg, RowsOut, StreamEnd, row_cost};
+use dbee_driver::transfer::{BATCH_BYTES, BATCH_ROWS, BATCHES_IN_FLIGHT, RowsIn, RowsMsg, RowsOut, StreamEnd, row_cost};
 use dbee_driver::{Connection, DbError, Purpose, QUERY_LIMITS, Target, TransactionState};
 use dbee_pg::{PgConnection, connect};
 use dbee_ssh::{AgentSource, SshEnv, SshSecrets, Tunnel};
 use dbee_testkit::{Kind, Server, TestDb, require_testdb, temp_home, unique};
-use tokio::sync::mpsc::Receiver;
 
 fn postgres(db: &TestDb) -> impl Iterator<Item = &Server> {
     db.servers_of(&[Kind::Postgres])
@@ -69,7 +68,7 @@ impl Got {
     }
 }
 
-async fn drain(rx: &mut Receiver<RowsMsg>, got: &mut Got) {
+async fn drain(rx: &mut RowsIn, got: &mut Got) {
     while let Some(msg) = rx.recv().await {
         match msg {
             RowsMsg::Columns(c) if got.columns.is_none() && got.batches.is_empty() => got.columns = Some(c),
@@ -221,7 +220,7 @@ async fn activity_of(watcher: &PgConnection, pid: u64) -> Option<String> {
 }
 
 /// Waits until the reader `rx` holds every message the channel takes: the driver can send no more.
-async fn until_full(rx: &Receiver<RowsMsg>, name: &str) {
+async fn until_full(rx: &RowsIn, name: &str) {
     let deadline = Instant::now() + Duration::from_secs(60);
     while rx.len() < BATCHES_IN_FLIGHT {
         assert!(Instant::now() < deadline, "{name}: the stream never filled the channel");

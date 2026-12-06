@@ -54,6 +54,8 @@ pub struct InsertWriter {
     /// The result's columns, `None` for one left out.
     columns: Vec<Option<ColumnInfo>>,
     every_column_computed: bool,
+    /// Each cell is already its value's SQL literal ([`InsertWriter::literal_cells`]).
+    literal_cells: bool,
     in_statement: usize,
     statement_bytes: usize,
     tuple: String,
@@ -77,7 +79,25 @@ impl InsertWriter {
             };
             format!("INSERT INTO {table_sql} ({}){overriding} VALUES", names.join(", "))
         };
-        Ok(InsertWriter { dialect, head, columns, every_column_computed, in_statement: 0, statement_bytes: 0, tuple: String::new() })
+        Ok(InsertWriter {
+            dialect,
+            head,
+            columns,
+            every_column_computed,
+            literal_cells: false,
+            in_statement: 0,
+            statement_bytes: 0,
+            tuple: String::new(),
+        })
+    }
+
+    /// The writer, told that each cell it is given is already its value's SQL literal in its
+    /// dialect, written as it is: what the SQLite driver streams for an export in SQL, where each
+    /// value keeps a type of its own whatever its column declares. Only a driver's literals may
+    /// be given so.
+    pub fn literal_cells(mut self, literal: bool) -> InsertWriter {
+        self.literal_cells = literal;
+        self
     }
 
     /// One row. A value without a literal ends the export with its error: nothing of the row is
@@ -97,6 +117,7 @@ impl InsertWriter {
             }
             match cells.get(i).and_then(Option::as_deref) {
                 None => self.tuple.push_str("NULL"),
+                Some(text) if self.literal_cells => self.tuple.push_str(text),
                 Some(text) => {
                     let value = self.dialect.export_value(column, text).map_err(|error| InsertError::Value { column: column.name.clone(), error })?;
                     self.tuple.push_str(&value);

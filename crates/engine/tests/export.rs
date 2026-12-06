@@ -607,6 +607,60 @@ fn sql_export_round_trips_on_each_engine() {
     }
 }
 
+/// SQLite stores each value with its own type, whatever the column declares: the SQL export
+/// writes each value as a literal of that type, so a fresh file loaded from it holds the same
+/// type and the same value in every cell (reals to the last bit, text with a NUL, a blob in a
+/// TEXT column, text in a BLOB column, an integer in an untyped column). Loaded by `sqlite3`.
+#[test]
+fn sqlite_sql_export_keeps_each_values_storage_class() {
+    let sqlite3 = dbee_testkit::require_tool!(dbee_testkit::on_path("sqlite3"), "sqlite3");
+    let shell = |file: &Path, sql: &str| {
+        use std::io::Write as _;
+        let mut child = std::process::Command::new(&sqlite3)
+            .arg(file)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(sql.as_bytes()).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "{sql}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let ddl = "CREATE TABLE t(id INTEGER PRIMARY KEY, anything, txt TEXT, bin BLOB, num NUMERIC);\n";
+    let mut s = common::session();
+    let source = s.home.home.join("classes.sqlite");
+    shell(
+        &source,
+        &format!(
+            "{ddl}INSERT INTO t VALUES \
+             (1, 42, X'00FF', 'abc', 'not a number'), \
+             (2, 0.30000000000000004, 'it''s', X'', 1e300), \
+             (3, 'text', CAST(X'610062' AS TEXT), 1.5, X'01'), \
+             (4, X'0102', 9007199254740993, -7, 2.5), \
+             (5, NULL, NULL, 'x', NULL);"
+        ),
+    );
+    let c =
+        dbee_config::ConnectionConfig { name: "file".into(), kind: dbee_config::DbKind::Sqlite, file: Some(source.clone()), ..Default::default() };
+    let id = save(&mut s, c, None);
+    open(&mut s, json!({ "id": id }));
+    let out = s.home.home.join("out");
+    std::fs::create_dir_all(&out).unwrap();
+    let path = out.join("t.sql");
+    let done = run(&mut s, "table.export", json!({ "schema": "main", "table": "t", "path": path, "format": "sql", "sqlTable": "t" }));
+    assert_eq!(done["rows"], json!(5));
+    let text = std::fs::read_to_string(&path).unwrap();
+    let back = out.join("back.sqlite");
+    shell(&back, &format!("{ddl}{text}"));
+    let cell = |c: &str| format!("typeof({c}) || ':' || CASE typeof({c}) WHEN 'real' THEN printf('%!.17g', {c}) ELSE hex({c}) END");
+    let probe = format!("SELECT id, {}, {}, {}, {} FROM t ORDER BY id;", cell("anything"), cell("txt"), cell("bin"), cell("num"));
+    let want = shell(&source, &probe);
+    assert!(want.contains("integer:3432") && want.contains("real:0.30000000000000004"), "{want}");
+    assert_eq!(shell(&back, &probe), want, "every cell keeps its type and value: {text}");
+}
+
 // ---- a table tab's filters and sort; several tables -------------------------------------------
 
 /// `cells` as one CSV record by the writer's rules: NULL a bare empty field, the empty string
@@ -771,6 +825,31 @@ fn export_tables_writes_one_file_each() {
         assert_eq!(e.code(), "badParams", "{name}: {e}");
         assert!(!outer.0.join("x").exists(), "{name}");
     });
+}
+
+/// A file that a forced several-table export kept aside and a dbee that ended meanwhile left
+/// there: the next several-table export into that folder puts it back under its own name and
+/// says so. A file kept aside by a process that still runs is left alone.
+#[test]
+fn a_kept_aside_file_of_a_gone_process_is_put_back() {
+    dbee_testkit::require_testdb!();
+    let t = dbee_testkit::targets_of(&[dbee_testkit::Kind::Sqlite]).pop().expect("the SQLite seed");
+    let schema = t.schema("scratch");
+    let a = unique("export_a");
+    let _a = scratch_table(&t, &a, "CREATE TABLE {t} (id INT PRIMARY KEY)");
+    let mut s = connected(&t);
+    let folder = Folder::new();
+    // No process has this id: it is above any system's highest.
+    let aside = folder.0.join(".dbee-999999999-0-notes.csv.dbee-old");
+    std::fs::write(&aside, "the user's\n").unwrap();
+    let notes = folder.0.join("notes.csv");
+    std::fs::write(&notes, "half an export\n").unwrap();
+    let running = folder.0.join(format!(".dbee-{}-7-mine.csv.dbee-old", std::process::id()));
+    std::fs::write(&running, "kept by a dbee that runs\n").unwrap();
+    let done = run(&mut s, "schema.exportTables", json!({ "schema": schema, "tables": [a], "folder": folder.0 }));
+    assert_eq!(done["restored"], json!([{ "path": notes, "keptAs": aside }]), "{done}");
+    assert_eq!(std::fs::read_to_string(&notes).unwrap(), "the user's\n");
+    assert!(!aside.exists() && running.exists());
 }
 
 /// A table that fails half-way through several: the files written before it go too (one export,

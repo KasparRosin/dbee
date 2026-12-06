@@ -15,6 +15,14 @@ pub trait Sink {
         let one = [b];
         self.push_str(std::str::from_utf8(&one).unwrap_or_default())
     }
+
+    /// The ASCII byte `b`, `n` times (a run of delimiters before a value after NULLs).
+    fn push_repeated(&mut self, b: u8, n: usize) -> Result<(), Self::Error> {
+        for _ in 0..n {
+            self.push_byte(b)?;
+        }
+        Ok(())
+    }
 }
 
 impl Sink for String {
