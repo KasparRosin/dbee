@@ -6,8 +6,8 @@
 mod common;
 
 use common::{Setup, Ui, config_of, connected_to_target};
-use dbee_ui_egui::DbeeApp;
 use dbee_testkit::{DropAtEnd, Kind, TestTarget};
+use dbee_ui_egui::DbeeApp;
 use serde_json::json;
 
 type Json = serde_json::Value;
@@ -65,11 +65,11 @@ fn prices_table(t: &TestTarget) -> Made<'_> {
     let made = scratch_name(t, "imp_prices");
     let q = made.qualified();
     let create = match t.kind() {
-        Kind::Postgres => format!("CREATE TABLE {q} (id integer PRIMARY KEY, product text NOT NULL, price numeric(10,2), valid_from date, note text)"),
+        Kind::Postgres => {
+            format!("CREATE TABLE {q} (id integer PRIMARY KEY, product text NOT NULL, price numeric(10,2), valid_from date, note text)")
+        }
         Kind::Sqlite => format!("CREATE TABLE {q} (id INTEGER PRIMARY KEY, product TEXT NOT NULL, price NUMERIC, valid_from DATE, note TEXT)"),
-        _ => format!(
-            "CREATE TABLE {q} (id INT PRIMARY KEY, product VARCHAR(40) NOT NULL, price DECIMAL(10,2), valid_from DATE, note VARCHAR(40))"
-        ),
+        _ => format!("CREATE TABLE {q} (id INT PRIMARY KEY, product VARCHAR(40) NOT NULL, price DECIMAL(10,2), valid_from DATE, note VARCHAR(40))"),
     };
     t.sql(&format!("{create}; INSERT INTO {q} VALUES (2, 'Old', 1.00, '2020-01-01', 'old')")).unwrap();
     made
@@ -138,7 +138,9 @@ fn the_file_imports_into_the_table(t: &TestTarget) {
     ui.click(&note);
     ui.frame();
     ui.click(&format!("{note}-file-3"));
-    ui.until("the draft with `label`", |ui| ui.document()["import"]["draft"]["applied"][4]["from"] == json!(3) && ui.document()["import"]["previewing"].is_null());
+    ui.until("the draft with `label`", |ui| {
+        ui.document()["import"]["draft"]["applied"][4]["from"] == json!(3) && ui.document()["import"]["previewing"].is_null()
+    });
     ui.frame();
     assert_eq!(ui.value(&note)["from"], json!("label"), "{at}");
     assert!(ui.tag("import-note").is_none(), "{at}: every file column taken: {:?}", ui.tag("import-note"));
@@ -207,7 +209,9 @@ fn the_same_key_with_stop_writes_nothing_and_names_the_row() {
     ui.click(&note);
     ui.frame();
     ui.click(&format!("{note}-file-3"));
-    ui.until("the draft with `label`", |ui| ui.document()["import"]["draft"]["applied"][4]["from"] == json!(3) && ui.document()["import"]["previewing"].is_null());
+    ui.until("the draft with `label`", |ui| {
+        ui.document()["import"]["draft"]["applied"][4]["from"] == json!(3) && ui.document()["import"]["previewing"].is_null()
+    });
     ui.frame();
     ui.click("import-same-key-stop");
     ui.frame();
@@ -354,11 +358,15 @@ fn the_file_makes_a_new_table(t: &TestTarget) {
     assert_eq!(ui.value("import-cell-0-2")["text"], json!("3.50"), "{at}: the price as text");
     // KEY off: dbee's added id; on again: gone.
     ui.click("newtable-key-0");
-    ui.until("the added id", |ui| ui.document()["import"]["draft"]["newTable"]["addId"] == json!(true) && ui.document()["import"]["previewing"].is_null());
+    ui.until("the added id", |ui| {
+        ui.document()["import"]["draft"]["newTable"]["addId"] == json!(true) && ui.document()["import"]["previewing"].is_null()
+    });
     ui.frame();
     assert_eq!(ui.value("newtable-key-id"), json!(true), "{at}: the added column is the key");
     ui.click("newtable-key-0");
-    ui.until("the key back", |ui| ui.document()["import"]["draft"]["newTable"]["addId"] == json!(false) && ui.document()["import"]["previewing"].is_null());
+    ui.until("the key back", |ui| {
+        ui.document()["import"]["draft"]["newTable"]["addId"] == json!(false) && ui.document()["import"]["previewing"].is_null()
+    });
     ui.frame();
     assert!(ui.tag("newtable-key-id").is_none(), "{at}: no added id");
     // A second `id`: said on its column, IMPORT off with the same words.
@@ -478,11 +486,7 @@ fn a_key_value_missing_far_into_the_file_names_its_row_and_leaves_no_table() {
         std::fs::write(&path, &changed).unwrap();
         ui.click("import-run");
         ui.until("the band", |ui| ui.tag("import-band").is_some_and(|t| t["value"]["heading"] == json!("Nothing was imported")));
-        assert_eq!(
-            ui.value("import-band")["message"],
-            json!("Row 18000: code: has no value, and the table's key needs one in every row."),
-            "{at}"
-        );
+        assert_eq!(ui.value("import-band")["message"], json!("Row 18000: code: has no value, and the table's key needs one in every row."), "{at}");
         assert_eq!(import_tabs(&mut ui).len(), 1, "{at}: the page stays");
         ui.until("IMPORT back", |ui| enabled(ui, "import-run"));
         assert!(!exists(&t, &made), "{at}: no table left");
