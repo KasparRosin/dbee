@@ -3024,3 +3024,27 @@ fn another_schema_or_file_turns_replace_off_until_its_list_was_seen() {
         replace_on_only_for(&mut ui, size, &list, &format!("{at}, notes.sql"));
     }
 }
+
+/// Unarmed on pg14: an open table tab of a table whose rows a replace deleted and filled again
+/// shows the file's rows once the replace has ended, without a refresh by hand.
+#[test]
+#[ignore = "waits for the engine: an open table tab of a replaced table is not reloaded yet"]
+fn an_open_tab_of_a_replaced_table_shows_the_files_rows() {
+    let db = dbee_testkit::require_testdb!();
+    let server = pg14_server(db);
+    let (name, _drop) = rows_database(db, server);
+    let mut ui = connected_to_target(db, &dbee_testkit::target(server), Some(&name), egui::vec2(1400.0, 900.0));
+    ui.open("sc", "notes");
+    ui.until("the page", |ui| ui.table()["loading"].is_null() && ui.table()["rows"] == 1);
+    assert_eq!(cells(&mut ui, 1, 2), [["1", "old"]]);
+    let path = ui.home.home.join("rows.sql");
+    std::fs::write(&path, ROWS_FILE).unwrap();
+    import_file(&mut ui, &path);
+    ui.click("dialog-into-replace");
+    ui.until("SCHEMA", |ui| ui.tag("dialog-schema").is_some());
+    choose_schema(&mut ui, "sc");
+    ui.until("REPLACE on", |ui| enabled(ui, "dialog-ok"));
+    ui.click("dialog-ok");
+    ui.until("the replace's notice", |ui| ui.tag("notice").is_some_and(|n| n["value"].as_str().is_some_and(|s| s.starts_with("Replaced"))));
+    ui.until("the tab's new page", |ui| ui.table()["loading"].is_null() && cells(ui, 1, 2) == [["20", "new"]]);
+}
