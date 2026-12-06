@@ -1175,6 +1175,12 @@ fn warning(code: WarningCode) -> Warning {
         WarningCode::SessionSettingsUnknown => {
             return Warning { code, object: None, message: "Some of the tab's settings could not be read; the query ran again without them.".into() };
         }
+        WarningCode::LocalTimeTwice => (
+            "created_at",
+            "2 value(s) of created_at (the first: 2026-10-25 03:30:00) are a local time the tab's time zone has twice, in the hour its clocks \
+             are turned back: the file cannot tell the two instants apart, and loads each as one of them. To keep every instant, run the \
+             query on a session in time zone '+00:00' and export again.",
+        ),
         WarningCode::DefaultsRepointed => {
             ("numbered", "1 column default read a sequence of the file's own database (shop); it reads the new database's sequence of that name.")
         }
