@@ -100,12 +100,27 @@ fn a_failed_open_leaves_the_old_connection_open() {
     s.execute("tab.newQuery", json!({ "text": "select 1" })).unwrap();
 }
 
+/// On SQLite the other database is another file, named by its absolute path (as an import into a
+/// new file made it); a name that is no file is refused and changes nothing.
 #[test]
-fn sqlite_has_no_other_database_to_open() {
+fn sqlite_opens_another_file() {
     common::for_sqlite(|_, s| {
         let e = s.run_blocking("connection.openDatabase", json!({ "database": "other" }), T).unwrap_err();
-        assert!(e.to_string().contains("no other database to open"), "{e}");
+        assert_eq!(e.code(), "badParams", "{e}");
+        let missing = s.home.home.join("missing.sqlite");
+        let e = s.run_blocking("connection.openDatabase", json!({ "database": missing }), T).unwrap_err();
+        assert!(e.to_string().contains("names no database file"), "{e}");
         assert_eq!(connections(s).len(), 1);
+        let other = s.home.home.join("other.sqlite");
+        let made = std::process::Command::new("sqlite3").arg(&other).arg("CREATE TABLE t(a);").status();
+        if !made.is_ok_and(|st| st.success()) {
+            std::fs::write(&other, b"").unwrap();
+        }
+        let r = s.run_blocking("connection.openDatabase", json!({ "database": other }), T).unwrap_or_else(|e| panic!("{e} [{}]", e.code()));
+        assert_eq!(r["connection"]["saved"], false, "{r}");
+        assert_eq!(connections(s).len(), 1);
+        let open = s.state().connection(dbee_engine::Which::Active).unwrap().config.file.clone();
+        assert_eq!(open, Some(other));
     });
 }
 
@@ -142,6 +157,8 @@ fn open_database_asks_once_for_every_loss() {
     whats.sort();
     assert_eq!(whats, ["openTransaction", "queryText"], "{}", e.data());
     assert!(e.to_string().starts_with("Open postgres?"), "{e}");
+    // OPEN has no commit: the question says the transaction will be rolled back.
+    assert!(e.to_string().contains("isn't committed yet. Opening postgres rolls it back."), "{e}");
     // The question ended nothing and opened nothing.
     assert_eq!(only(&s)["database"], "dbee");
     assert!(only(&s)["transaction"].is_object(), "{}", only(&s));

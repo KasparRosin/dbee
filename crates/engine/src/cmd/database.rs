@@ -851,8 +851,9 @@ fn undo_interrupted(s: &mut Session, params: &Json) -> Result<Outcome, EngineErr
     Err(comes_later())
 }
 
-/// `{connection?, database, force?}`: the named open connection's (else the active one's) config
-/// with only `database` changed, opened
+/// `{connection?, database, force?, accept?}`: the named open connection's (else the active
+/// one's) config with only `database` changed (on SQLite: `file`, `database` being the other
+/// file's absolute path), opened
 /// unsaved under a new id with the credentials the closing connection holds in memory, then the
 /// secret store's for the saved connection (whose rule does not compare the database). Asks
 /// `connection.close`'s one question first (`needsConfirm` `closeLoses`), unless `force` or
@@ -865,17 +866,44 @@ fn open_database(s: &mut Session, params: &Json) -> Result<Outcome, EngineError>
     }
     let force = p::bool_or(params, "force", false)?;
     let accept = super::connection::accepted(params)?;
-    if s.state.connection(Which::Id(id)).is_some_and(|c| c.config.kind == DbKind::Sqlite) {
-        return Err(bad("a SQLite connection is one database file: there is no other database to open on it"));
-    }
+    // A SQLite connection is one file: OPEN names another file, as an import into a new file made
+    // it, by its absolute path.
+    let file = if s.state.connection(Which::Id(id)).is_some_and(|c| c.config.kind == DbKind::Sqlite) {
+        let path = transfer_path(s, params, "database")?.ok_or_else(|| bad("`database` must name a database file"))?;
+        if !path.is_file() {
+            return Err(bad(format!("`database` names no database file: {}", path.display())));
+        }
+        Some(path)
+    } else {
+        None
+    };
     if !force {
-        // Closing the connection rolls back a transaction on it: accepting it is enough.
-        super::connection::close_questions(s, id, &format!("Open {database}?"), &accept, false)?;
+        // Closing the connection rolls back a transaction on it: accepting it is enough, and the
+        // question says so.
+        super::connection::close_questions(s, id, &format!("Open {database}?"), &accept, false).map_err(|e| rolls_back(e, database))?;
     }
     let c = s.state.connection(Which::Id(id)).ok_or_else(|| bad("no open connection"))?;
-    let config = dbee_config::ConnectionConfig { database: database.to_owned(), ..c.config.clone() };
+    let config = match file {
+        Some(file) => dbee_config::ConnectionConfig { file: Some(file), ..c.config.clone() },
+        None => dbee_config::ConnectionConfig { database: database.to_owned(), ..c.config.clone() },
+    };
     let credentials = c.credentials.clone();
     super::connection::reopen_unsaved(s, id, config, credentials)
+}
+
+/// `connection.close`'s question for an OPEN: after the sentence on an open transaction, that
+/// opening `database` rolls it back (OPEN offers no commit).
+fn rolls_back(e: EngineError, database: &str) -> EngineError {
+    let EngineError::Needs { need: crate::Need::CloseLoses { connection, losses }, message } = e else { return e };
+    let why = losses.iter().find_map(|l| match l {
+        super::connection::Loss::OpenTransaction { why, .. } => Some(why.clone()),
+        _ => None,
+    });
+    let message = match why {
+        Some(why) => message.replacen(&why, &format!("{why} Opening {database} rolls it back."), 1),
+        None => message,
+    };
+    EngineError::Needs { need: crate::Need::CloseLoses { connection, losses }, message }
 }
 
 #[cfg(test)]
