@@ -104,15 +104,10 @@ fn is_archive(path: &std::path::Path) -> bool {
 }
 
 async fn run(plan: NewDatabase, control: SideConnect, target: SideConnect, stop: &Stop, progress: &Progress) -> Result<Json, Failed> {
-    let file = plan.path.clone();
-    let read = match tokio::task::spawn_blocking(move || inspect::inspect(&file)).await {
-        Ok(r) => r,
-        Err(e) => Err(e.to_string()),
-    };
-    let facts = read.map_err(|os| read_failed(plan.path.clone(), os))?;
+    let facts = inspected(&plan.path, stop).await?;
     let maker = check_file(&facts)?;
     let picked = match &plan.tables {
-        Some(tables) => Some(pick(&plan.path, facts.kind, tables).await?),
+        Some(tables) => Some(or_stopped(pick(&plan.path, facts.kind, tables), stop).await?),
         None => None,
     };
     let restore = match (facts.kind, &plan.restore) {
@@ -278,6 +273,34 @@ pub(super) struct Restoring {
     pub ended: Arc<Mutex<Option<Ended>>>,
     /// The command as the error of a failed run shows it.
     pub shown: String,
+}
+
+/// The file at `path` as [`inspect::inspect`] reads it, on a blocking thread: a cancel ends the
+/// wait at once and the reading at its next piece.
+pub(super) async fn inspected(path: &std::path::Path, stop: &Stop) -> Result<Inspected, Failed> {
+    let quit = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (file, reader_quit) = (path.to_owned(), Arc::clone(&quit));
+    let read = tokio::task::spawn_blocking(move || inspect::inspect_until(&file, &reader_quit));
+    let read = tokio::select! {
+        read = read => match read {
+            Ok(r) => r,
+            Err(e) => Err(e.to_string()),
+        },
+        () = stop.stopped() => {
+            quit.store(true, Ordering::Relaxed);
+            return Err(cancelled().into());
+        }
+    };
+    read.map_err(|os| Failed::from(read_failed(path.to_owned(), os)))
+}
+
+/// `work`'s outcome, or `cancelled` as soon as `stop` is set (what `work` runs on a blocking
+/// thread then ends on its own).
+pub(super) async fn or_stopped<T>(work: impl std::future::Future<Output = Result<T, EngineError>>, stop: &Stop) -> Result<T, Failed> {
+    tokio::select! {
+        r = work => r.map_err(Failed::from),
+        () = stop.stopped() => Err(cancelled().into()),
+    }
 }
 
 /// The `--use-list` for `tables` of the archive at `path`, or why they cannot be picked from it:

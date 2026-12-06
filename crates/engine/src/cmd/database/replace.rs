@@ -34,7 +34,7 @@ use std::sync::atomic::Ordering;
 use dbee_driver::transfer::Progress;
 use dbee_driver::{ApplyGate, Connection, Purpose, QUERY_LIMITS};
 use dbee_dump::exec::{self, Exec, ExecError, RowsFilter};
-use dbee_dump::inspect::{self, Inspected};
+use dbee_dump::inspect::Inspected;
 use dbee_dump::plan::{Named, ROWS_TABLES_MAX, rows_tables};
 use dbee_sql::Dialect;
 use dbee_sql::dumpfilter::postgres::{Rows, Target as PgTarget};
@@ -125,12 +125,7 @@ fn reload_tabs(s: &mut Session, connection: crate::ConnectionId) {
 }
 
 async fn run(plan: Replace, side: SideConnect, stop: &Stop, progress: &Progress) -> Result<Json, Failed> {
-    let file = plan.path.clone();
-    let read = match tokio::task::spawn_blocking(move || inspect::inspect(&file)).await {
-        Ok(r) => r,
-        Err(e) => Err(e.to_string()),
-    };
-    let facts = read.map_err(|os| read_failed(plan.path.clone(), os))?;
+    let facts = super::import::inspected(&plan.path, stop).await?;
     if plan.tables.is_some() && (facts.kind != dbee_dump::inspect::Kind::PgArchive || facts.data_only) {
         return Err(crate::cmd::bad("tables are picked only from a PostgreSQL archive that makes them: import the whole file").into());
     }

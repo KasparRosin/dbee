@@ -92,7 +92,7 @@ pub(super) async fn run(plan: &Replace, facts: &Inspected, side: SideConnect, st
     let source = match facts.kind {
         Kind::PgArchive => {
             let picked = match &plan.tables {
-                Some(tables) => Some(import::pick(&plan.path, facts.kind, tables).await?),
+                Some(tables) => Some(import::or_stopped(import::pick(&plan.path, facts.kind, tables), stop).await?),
                 None => None,
             };
             let r = plan.restore.as_ref().ok_or_else(|| crate::cmd::bad("no open connection to search pg_restore for"))?;

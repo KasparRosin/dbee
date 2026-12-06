@@ -10,6 +10,7 @@
 use std::fs::File;
 use std::io::{BufReader, ErrorKind, Read};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use dbee_sql::Dialect;
 use dbee_sql::dumpfilter::postgres::Facts;
@@ -133,34 +134,48 @@ pub fn toc(path: &Path) -> Result<Option<Vec<TocEntry>>, String> {
 
 /// [`toc`] of the archive `r` reads.
 fn toc_in(r: &mut impl Read) -> Option<Vec<TocEntry>> {
+    toc_limited(r, TOC_DEPS_KEPT)
+}
+
+/// [`toc_in`], kept while all its entries together hold at most `deps_max` dependencies.
+fn toc_limited(r: &mut impl Read, deps_max: u64) -> Option<Vec<TocEntry>> {
     let mut facts = Inspected::default();
-    let mut a = Archive { r, int_size: 4, off_size: 8, version: (0, 0), entries: Some(Vec::new()), deps_kept: 0 };
+    let mut a = Archive { r, int_size: 4, off_size: 8, version: (0, 0), entries: Some(Vec::new()), deps_kept: 0, deps_max };
     let read = a.read(&mut facts);
     read.and(a.entries)
 }
 
 /// Reads the file at `path`. An error is the file's own (it cannot be opened or read).
 pub fn inspect(path: &Path) -> Result<Inspected, String> {
+    inspect_until(path, &AtomicBool::new(false))
+}
+
+/// [`inspect`], ending with an error at the next piece read once `quit` is set.
+pub fn inspect_until(path: &Path, quit: &AtomicBool) -> Result<Inspected, String> {
     let f = File::open(path).map_err(|e| e.to_string())?;
-    inspect_reader(BufReader::new(f))
+    inspect_reader_until(BufReader::new(f), quit)
 }
 
 /// Reads a file's bytes from `r`, as [`inspect`] does.
-pub fn inspect_reader(mut r: impl Read) -> Result<Inspected, String> {
+pub fn inspect_reader(r: impl Read) -> Result<Inspected, String> {
+    inspect_reader_until(r, &AtomicBool::new(false))
+}
+
+fn inspect_reader_until(mut r: impl Read, quit: &AtomicBool) -> Result<Inspected, String> {
     let mut magic = [0u8; 2];
     let n = read_full(&mut r, &mut magic).map_err(|e| e.to_string())?;
     let magic = magic.get(..n).unwrap_or(&[]).to_vec();
     let start = std::io::Cursor::new(magic.clone()).chain(r);
     if is_gzip(&magic) {
-        let mut facts = read_plain_or_archive(flate2::read::MultiGzDecoder::new(start))?;
+        let mut facts = read_plain_or_archive(flate2::read::MultiGzDecoder::new(start), quit)?;
         facts.compressed = true;
         Ok(facts)
     } else {
-        read_plain_or_archive(start)
+        read_plain_or_archive(start, quit)
     }
 }
 
-fn read_plain_or_archive(mut r: impl Read) -> Result<Inspected, String> {
+fn read_plain_or_archive(mut r: impl Read, quit: &AtomicBool) -> Result<Inspected, String> {
     let mut head = vec![0u8; HEAD];
     let mut cut = false;
     // A gzip stream that ends early: what came before it is all there is.
@@ -202,6 +217,9 @@ fn read_plain_or_archive(mut r: impl Read) -> Result<Inspected, String> {
     if !cut && n == HEAD {
         let mut buf = vec![0u8; crate::exec::CHUNK];
         loop {
+            if quit.load(Ordering::Relaxed) {
+                return Err("stopped".into());
+            }
             match r.read(&mut buf) {
                 Ok(0) => break,
                 Ok(k) => take(buf.get(..k).unwrap_or(&[]), &mut scan, &mut tail),
@@ -404,7 +422,7 @@ fn mysql_made(tail: &[u8]) -> Option<String> {
 /// a damaged or newer archive still says what it is.
 fn archive(r: &mut impl Read) -> Inspected {
     let mut facts = Inspected { kind: Kind::PgArchive, engine: Some("PostgreSQL"), ..Inspected::default() };
-    let mut a = Archive { r, int_size: 4, off_size: 8, version: (0, 0), entries: None, deps_kept: 0 };
+    let mut a = Archive { r, int_size: 4, off_size: 8, version: (0, 0), entries: None, deps_kept: 0, deps_max: TOC_DEPS_KEPT };
     let _ = a.read(&mut facts);
     facts
 }
@@ -418,6 +436,8 @@ struct Archive<'r, R> {
     entries: Option<Vec<TocEntry>>,
     /// The dependencies `entries` holds, all entries together.
     deps_kept: u64,
+    /// The most dependencies `entries` may hold ([`TOC_DEPS_KEPT`]).
+    deps_max: u64,
 }
 
 /// `pg_backup` formats: 1 is custom, the one whose table of contents follows its header.
@@ -550,7 +570,7 @@ impl<R: Read> Archive<'_, R> {
                 }
                 if self.entries.is_some() {
                     self.deps_kept = self.deps_kept.saturating_add(1);
-                    if self.deps_kept > TOC_DEPS_KEPT {
+                    if self.deps_kept > self.deps_max {
                         return None;
                     }
                     ids.push(dep.trim().parse::<i64>().ok()?);
@@ -803,6 +823,66 @@ mod tests {
         let name = suggested_name(Some(&long), None, None, std::slice::from_ref(&name), 63);
         assert_eq!(name, format!("{}_2", "é".repeat(30)));
         assert!(name.len() <= 63);
+    }
+
+    /// A custom-format archive (format 1.14) whose table of contents holds `entries`, each
+    /// `(id, desc, tag, deps)` in schema `sc`.
+    fn archive_of(entries: &[(i64, &str, &str, &[i64])]) -> Vec<u8> {
+        let mut b = b"PGDMP\x01\x0e\x00\x04\x08\x01".to_vec();
+        let int = |b: &mut Vec<u8>, v: i64| {
+            b.push(u8::from(v < 0));
+            b.extend_from_slice(&u32::try_from(v.unsigned_abs()).unwrap().to_le_bytes());
+        };
+        let string = |b: &mut Vec<u8>, s: Option<&str>| match s {
+            Some(s) => {
+                int(b, i64::try_from(s.len()).unwrap());
+                b.extend_from_slice(s.as_bytes());
+            }
+            None => int(b, -1),
+        };
+        int(&mut b, 0); // compression
+        for t in [0, 0, 12, 6, 11, 126, 0] {
+            int(&mut b, t);
+        }
+        for s in ["shop", "18.1", "18.1"] {
+            string(&mut b, Some(s));
+        }
+        int(&mut b, i64::try_from(entries.len()).unwrap());
+        for (id, desc, tag, deps) in entries {
+            int(&mut b, *id);
+            int(&mut b, 1);
+            string(&mut b, Some("0"));
+            string(&mut b, Some("0"));
+            string(&mut b, Some(tag));
+            string(&mut b, Some(desc));
+            int(&mut b, 2);
+            for _ in 0..3 {
+                string(&mut b, Some(""));
+            }
+            string(&mut b, Some("sc"));
+            string(&mut b, None);
+            string(&mut b, None);
+            string(&mut b, Some("app"));
+            string(&mut b, Some("false"));
+            for d in *deps {
+                string(&mut b, Some(&d.to_string()));
+            }
+            string(&mut b, None);
+            b.extend_from_slice(&[0u8; 9]);
+        }
+        b
+    }
+
+    /// A table of contents is kept while its dependencies, all entries together, are at most the
+    /// limit given; one more and it is not listed.
+    #[test]
+    fn a_table_of_contents_past_its_dependency_limit_is_not_listed() {
+        let bytes = archive_of(&[(1, "SCHEMA", "sc", &[]), (2, "TABLE", "t", &[1]), (3, "INDEX", "t_i", &[1, 2]), (4, "TABLE DATA", "t", &[2])]);
+        let kept = toc_limited(&mut bytes.as_slice(), 4).expect("listed at its limit");
+        assert_eq!(kept.iter().map(|e| (e.id, e.deps.clone())).collect::<Vec<_>>(), [(1, vec![]), (2, vec![1]), (3, vec![1, 2]), (4, vec![2])]);
+        assert_eq!(kept[2].desc, "INDEX");
+        assert_eq!(toc_limited(&mut bytes.as_slice(), 3), None);
+        assert_eq!(toc_in(&mut bytes.as_slice()).map(|t| t.len()), Some(4));
     }
 
     proptest! {
