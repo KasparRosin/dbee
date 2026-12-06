@@ -54,13 +54,22 @@ fn facts(s: &mut TestSession, path: &Path) -> Json {
     s.run_blocking("database.inspectFile", json!({ "path": path }), T).unwrap_or_else(|e| panic!("inspectFile: {e} [{}] {}", e.code(), e.data()))
 }
 
-/// The plain file and its gzip copy, each read: both say the same but `compressed`.
+/// The plain file and its gzip copy, each read: both say the same but `compressed`, and but
+/// `replaces` for an archive (pg_restore reads no gzipped archive, so a gzipped one replaces
+/// nothing and says so by having none).
 fn both(s: &mut TestSession, path: &Path) -> Json {
     let plain = facts(s, path);
     let mut gz = facts(s, &gzipped(path));
     assert_eq!(gz["compressed"], true, "{gz}");
     gz["compressed"] = json!(false);
-    assert_eq!(plain, gz, "a gzipped file reads as the plain one");
+    let mut compared = plain.clone();
+    if plain["kind"] == "pgArchive"
+        && let Some(m) = compared.as_object_mut()
+    {
+        m.remove("replaces");
+        assert_eq!(gz.get("replaces"), None, "a gzipped archive replaces nothing: {gz}");
+    }
+    assert_eq!(compared, gz, "a gzipped file reads as the plain one");
     plain
 }
 
