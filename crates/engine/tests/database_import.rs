@@ -296,6 +296,29 @@ fn a_file_with_its_own_commit_changes_nothing_and_leaves_no_database() {
     }
 }
 
+#[test]
+fn a_copy_the_server_rejects_leaves_no_database_and_no_session() {
+    require_testdb!();
+    for server in [pg14(), pgnew()] {
+        let mut s = on(server);
+        let (name, _drop, _one) = new_database(server);
+        let path = file(&s, "copy.sql");
+        // The server rejects the COPY as it starts (no such table): the connection that ran it
+        // is not used again.
+        let text = format!(
+            "{PG_HEAD}CREATE TABLE public.kept (a int);\nINSERT INTO public.kept VALUES (4);\nCOPY public.no_such_table (a) FROM stdin;\n1\n\\.\n{PG_END}"
+        );
+        std::fs::write(&path, &text).unwrap();
+        let e = import_err(&mut s, json!({ "path": path, "into": "new", "name": name }));
+        assert_eq!(e.code(), "server", "{}: {e} {}", server.name, e.data());
+        assert_eq!(e.data()["serverCode"], "42P01", "{}", e.data());
+        assert_eq!(ours(server), Vec::<String>::new(), "{}: the new database was dropped", server.name);
+        let sessions = format!("SELECT count(*) FROM pg_stat_activity WHERE datname = '{name}'");
+        assert_eq!(psql_on(server, "dbee", &sessions), "0", "{}", server.name);
+        assert_eq!(s.inspect()["transfers"], json!([]));
+    }
+}
+
 /// A whole plain dump of the seeded database into a new one on the same server: every table and
 /// every row.
 #[test]
