@@ -60,7 +60,15 @@ fn both(s: &mut TestSession, path: &Path) -> Json {
     let mut gz = facts(s, &gzipped(path));
     assert_eq!(gz["compressed"], true, "{gz}");
     gz["compressed"] = json!(false);
-    assert_eq!(plain, gz, "a gzipped file reads as the plain one");
+    // The token covers the file as it is on disk, so the gzipped file's differs.
+    let mut plain_rest = plain.clone();
+    for answer in [&mut plain_rest, &mut gz] {
+        if let Some(replaces) = answer.get_mut("replaces").and_then(Json::as_object_mut) {
+            let token = replaces.remove("token");
+            assert!(token.as_ref().and_then(Json::as_str).is_some_and(|t| !t.is_empty()), "replaces without a token: {replaces:?}");
+        }
+    }
+    assert_eq!(plain_rest, gz, "a gzipped file reads as the plain one but for its token");
     plain
 }
 
