@@ -1,8 +1,8 @@
 //! The one question a disconnect or a quit asks: every loss the close would cost, in one prompt,
 //! and nothing stopped before the answer.
 //!
-//! An unconfirmed close answers `needsConfirm` with `what: "closeLoses"` and a `losses` list
-//! ([`Loss::list`]); [`prompt`] words it:
+//! An unconfirmed close answers `needsConfirm` with `what: "closeLoses"` and the engine's
+//! [`Loss`] list; [`prompt`] words it:
 //! - with a transaction among the losses, the transaction is the question: `Commit the
 //!   transaction?` with COMMIT and ROLLBACK, or `Roll back the transaction?` with ROLLBACK only
 //!   when it failed, its state is unknown, or a query still runs in it. Its sentence comes first;
@@ -14,67 +14,35 @@
 //! question's `confirm` and, with a transaction, `end`. A disconnect is never forced: a close that
 //! finds a loss the answer did not cover asks again.
 
-use dbee_engine::Json;
 use dbee_engine::TransactionState;
+use dbee_engine::cmd::connection::Loss;
 use dbee_engine::transfers::TransferKind;
 
 use crate::theme::Words;
 
-/// One thing a close would cost.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Loss {
-    /// A transfer still running on the connection: its kind, and what names it (a file's name,
-    /// several tables' schema, a database).
-    Transfer { kind: TransferKind, file: Option<String>, schema: Option<String>, database: Option<String> },
-    /// The connection's query session holds a transaction in `state`, named `name`; `running` is
-    /// the title of a query still running in it.
-    Transaction { state: TransactionState, name: String, running: Option<String> },
-    /// Query tabs whose text, and table tabs whose staged changes, would be lost.
-    Unsaved { query_tabs: usize, table_tabs: usize },
+/// The kind of a running transfer as a [`Loss`] names it; `None` for a kind this window does not
+/// know.
+fn transfer_kind(kind: &str) -> Option<TransferKind> {
+    [TransferKind::Export, TransferKind::Import, TransferKind::DatabaseExport, TransferKind::DatabaseImport].into_iter().find(|k| k.id() == kind)
 }
 
-impl Loss {
-    /// The losses of a close's `needsConfirm` data (`{what: "closeLoses", losses: [...]}`), in
-    /// the order the prompt says them. Items of a kind this window does not know are skipped;
-    /// numbers and names are read as given ([`asked`] says such a list in the engine's words).
-    pub fn list(data: &Json) -> Vec<Loss> {
-        let text = |item: &Json, key: &str| item[key].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
-        let count = |item: &Json| item["tabs"].as_u64().and_then(|n| usize::try_from(n).ok()).unwrap_or(0);
-        let mut losses = Vec::new();
-        let (mut query_tabs, mut table_tabs) = (0, 0);
-        for item in data["losses"].as_array().into_iter().flatten() {
-            match item["what"].as_str() {
-                Some("transferRunning") => {
-                    let kind = match item["kind"].as_str() {
-                        Some("export") => TransferKind::Export,
-                        Some("import") => TransferKind::Import,
-                        Some("databaseExport") => TransferKind::DatabaseExport,
-                        Some("databaseImport") => TransferKind::DatabaseImport,
-                        _ => continue,
-                    };
-                    let file =
-                        text(item, "file").map(|f| std::path::Path::new(&f).file_name().map_or(f.clone(), |n| n.to_string_lossy().into_owned()));
-                    losses.push(Loss::Transfer { kind, file, schema: text(item, "schema"), database: text(item, "database") });
-                }
-                Some("openTransaction") => {
-                    let state = match item["state"].as_str() {
-                        Some("open") => TransactionState::Open,
-                        Some("failed") => TransactionState::Failed,
-                        _ => TransactionState::Unknown,
-                    };
-                    let running = item["running"]["title"].as_str().map(str::to_owned);
-                    losses.push(Loss::Transaction { state, name: text(item, "name").unwrap_or_default(), running });
-                }
-                Some("queryText") => query_tabs += count(item),
-                Some("stagedEdits") => table_tabs += count(item),
-                _ => {}
-            }
-        }
-        if query_tabs + table_tabs > 0 {
-            losses.push(Loss::Unsaved { query_tabs, table_tabs });
-        }
-        losses
+/// A transaction's state as a [`Loss`] names it.
+fn transaction_state(state: &str) -> TransactionState {
+    match state {
+        "open" => TransactionState::Open,
+        "failed" => TransactionState::Failed,
+        _ => TransactionState::Unknown,
     }
+}
+
+/// A file's name, without its folder.
+fn file_name(path: &std::path::Path) -> String {
+    path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned())
+}
+
+/// A name the engine gave, when it is one.
+fn named(name: Option<&String>) -> Option<&str> {
+    name.map(|n| n.trim()).filter(|n| !n.is_empty())
 }
 
 /// What a button of the prompt answers.
@@ -106,7 +74,9 @@ pub fn prompt(losses: &[Loss], quit: bool) -> Option<Prompt> {
     let doing = if quit { "Quitting" } else { "Disconnecting" };
     let mut sentences: Vec<Words> = Vec::new();
     let transaction = losses.iter().find_map(|l| match l {
-        Loss::Transaction { state, name, running } => Some((*state, name.as_str(), running.as_deref())),
+        Loss::OpenTransaction { state, name, running, .. } => {
+            Some((transaction_state(state), name.trim(), running.as_ref().map(|r| r.title.as_str())))
+        }
         _ => None,
     });
     if let Some((state, name, running)) = transaction {
@@ -124,14 +94,20 @@ pub fn prompt(losses: &[Loss], quit: bool) -> Option<Prompt> {
         });
     }
     for loss in losses {
-        if let Loss::Transfer { kind, file, schema, database } = loss {
-            sentences.push(transfer_sentence(*kind, file.as_deref(), schema.as_deref(), database.as_deref(), doing));
+        if let Loss::TransferRunning { kind, file, schema, database, .. } = loss
+            && let Some(kind) = transfer_kind(kind)
+        {
+            let file = file.as_deref().map(file_name);
+            sentences.push(transfer_sentence(kind, file.as_deref(), named(schema.as_ref()), named(database.as_ref()), doing));
         }
     }
-    for loss in losses {
-        if let Loss::Unsaved { query_tabs, table_tabs } = loss {
-            sentences.push(Words::from(unsaved_sentence(*query_tabs, *table_tabs)));
-        }
+    let (query_tabs, table_tabs) = losses.iter().fold((0usize, 0usize), |(text, edits), l| match l {
+        Loss::QueryText { tabs } => (text.saturating_add(*tabs), edits),
+        Loss::StagedEdits { tabs } => (text, edits.saturating_add(*tabs)),
+        _ => (text, edits),
+    });
+    if query_tabs + table_tabs > 0 {
+        sentences.push(Words::from(unsaved_sentence(query_tabs, table_tabs)));
     }
     let text = sentences.into_iter().fold(Words::default(), |w, s| if w.to_string().is_empty() { s } else { w.plain(" ").and(&s) });
     let (title, buttons) = match transaction {
@@ -145,22 +121,13 @@ pub fn prompt(losses: &[Loss], quit: bool) -> Option<Prompt> {
     Some(Prompt { title, text, buttons })
 }
 
-/// The prompt for a close's `needsConfirm` `closeLoses` `data`; `lost` is the engine's sentence
-/// for the losses, its question left out. The prompt says every item of the list: when one is of a
-/// kind this window cannot word, the engine's sentence stands for the whole list.
-pub fn asked(data: &Json, lost: &str, quit: bool) -> Prompt {
-    let items = data["losses"].as_array().map(Vec::as_slice).unwrap_or_default();
-    let worded = if items.iter().all(known) { prompt(&Loss::list(data), quit) } else { None };
+/// The prompt for a close's `closeLoses` `losses`; `lost` is the engine's sentence for them, its
+/// question left out. The prompt says every item of the list: when a transfer is of a kind this
+/// window cannot word, the engine's sentence stands for the whole list.
+pub fn asked(losses: &[Loss], lost: &str, quit: bool) -> Prompt {
+    let known = |l: &Loss| !matches!(l, Loss::TransferRunning { kind, .. } if transfer_kind(kind).is_none());
+    let worded = if losses.iter().all(known) { prompt(losses, quit) } else { None };
     worded.unwrap_or_else(|| anyway(Words::from(lost), quit))
-}
-
-/// A loss [`Loss::list`] words: a transfer of a known kind, a transaction, text, edits.
-fn known(item: &Json) -> bool {
-    match item["what"].as_str() {
-        Some("transferRunning") => matches!(item["kind"].as_str(), Some("export" | "import" | "databaseExport" | "databaseImport")),
-        Some("openTransaction" | "queryText" | "stagedEdits") => true,
-        _ => false,
-    }
 }
 
 /// `Disconnect anyway?` or `Quit anyway?` with `text`, its one button accepting every loss.
@@ -209,32 +176,44 @@ fn unsaved_sentence(query_tabs: usize, table_tabs: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    use dbee_engine::{JobId, Running};
+
     use super::*;
-    use serde_json::json;
 
     /// The prompt for `losses` as `(title, text, button labels)`.
-    fn said(losses: Json, quit: bool) -> Option<(&'static str, String, Vec<&'static str>)> {
-        prompt(&Loss::list(&json!({ "what": "closeLoses", "losses": losses })), quit)
-            .map(|p| (p.title, p.text.to_string(), p.buttons.iter().map(|b| b.0).collect()))
+    fn said(losses: Vec<Loss>, quit: bool) -> Option<(&'static str, String, Vec<&'static str>)> {
+        prompt(&losses, quit).map(|p| (p.title, p.text.to_string(), p.buttons.iter().map(|b| b.0).collect()))
     }
 
-    fn export() -> Json {
-        json!({ "what": "transferRunning", "job": 7, "kind": "export", "file": "/home/k/orders.csv" })
+    /// A transfer of `kind` running, named by `file`, `schema` or `database`.
+    fn transfer(kind: &'static str, file: Option<&str>, schema: Option<&str>, database: Option<&str>) -> Loss {
+        let own = |s: Option<&str>| s.map(str::to_owned);
+        Loss::TransferRunning { job: JobId(7), kind, file: file.map(Into::into), schema: own(schema), database: own(database) }
     }
 
-    fn open() -> Json {
-        json!({ "what": "openTransaction", "state": "open", "about": "connection", "name": "Shop", "running": null })
+    fn export() -> Loss {
+        transfer("export", Some("/home/k/orders.csv"), None, None)
     }
 
-    fn text() -> Json {
-        json!({ "what": "queryText", "tabs": 2 })
+    /// A transaction on `Shop` in `state`, with `running` still going in it.
+    fn transaction(state: &'static str, running: Option<&str>) -> Loss {
+        let running = running.map(|t| Running { title: t.to_owned(), count: 1 });
+        Loss::OpenTransaction { state, about: "connection", name: "Shop".into(), running, why: String::new() }
+    }
+
+    fn open() -> Loss {
+        transaction("open", None)
+    }
+
+    fn text() -> Loss {
+        Loss::QueryText { tabs: 2 }
     }
 
     #[test]
     fn one_question_names_every_loss_of_a_disconnect() {
-        assert_eq!(said(json!([]), false), None, "nothing lost, nothing asked");
+        assert_eq!(said(vec![], false), None, "nothing lost, nothing asked");
         assert_eq!(
-            said(json!([export()]), false),
+            said(vec![export()], false),
             Some((
                 "Disconnect anyway?",
                 "An export to orders.csv is still running. Disconnecting stops it, and no file is left.".into(),
@@ -242,11 +221,11 @@ mod tests {
             ))
         );
         assert_eq!(
-            said(json!([text()]), false),
+            said(vec![text()], false),
             Some(("Disconnect anyway?", "The text of 2 query tabs will be lost.".into(), vec!["Disconnect anyway"]))
         );
         assert_eq!(
-            said(json!([export(), text(), { "what": "stagedEdits", "tabs": 1 }]), false),
+            said(vec![export(), text(), Loss::StagedEdits { tabs: 1 }], false),
             Some((
                 "Disconnect anyway?",
                 "An export to orders.csv is still running. Disconnecting stops it, and no file is left. The text of 2 query tabs and the staged changes of 1 table tab will be lost.".into(),
@@ -254,7 +233,7 @@ mod tests {
             ))
         );
         assert_eq!(
-            said(json!([export(), open(), text()]), false),
+            said(vec![export(), open(), text()], false),
             Some((
                 "Commit the transaction?",
                 "Shop has a transaction that isn't committed yet. An export to orders.csv is still running. Disconnecting stops it, and no file is left. The text of 2 query tabs will be lost.".into(),
@@ -263,25 +242,23 @@ mod tests {
             "the transaction is the question, said first, whatever order the list has"
         );
         assert_eq!(
-            said(json!([open(), text()]), false),
+            said(vec![open(), text()], false),
             Some((
                 "Commit the transaction?",
                 "Shop has a transaction that isn't committed yet. The text of 2 query tabs will be lost.".into(),
                 vec!["Commit", "Rollback"]
             ))
         );
-        let failed = json!({ "what": "openTransaction", "state": "failed", "about": "connection", "name": "Shop" });
         assert_eq!(
-            said(json!([export(), failed]), false),
+            said(vec![export(), transaction("failed", None)], false),
             Some((
                 "Roll back the transaction?",
                 "The transaction on Shop failed, so it can only be rolled back. An export to orders.csv is still running. Disconnecting stops it, and no file is left.".into(),
                 vec!["Rollback"]
             ))
         );
-        let running = json!({ "what": "openTransaction", "state": "open", "name": "Shop", "running": { "title": "Query 1", "count": 1 } });
         assert_eq!(
-            said(json!([running]), false).map(|s| (s.0, s.2)),
+            said(vec![transaction("open", Some("Query 1"))], false).map(|s| (s.0, s.2)),
             Some(("Roll back the transaction?", vec!["Rollback"])),
             "a query still running in it can only be rolled back"
         );
@@ -289,31 +266,35 @@ mod tests {
 
     #[test]
     fn a_quit_says_quitting_and_every_transfer_kind_says_what_stopping_leaves() {
-        let one = |item: Json| said(json!([item]), true).map(|s| (s.0, s.1));
+        let one = |item: Loss| said(vec![item], true).map(|s| (s.0, s.1));
         assert_eq!(one(export()), Some(("Quit anyway?", "An export to orders.csv is still running. Quitting stops it, and no file is left.".into())));
         assert_eq!(
-            one(json!({ "what": "transferRunning", "kind": "export", "schema": "public" })).map(|s| s.1),
+            one(transfer("export", None, Some("public"), None)).map(|s| s.1),
             Some("An export of public's tables is still running. Quitting stops it, and no files are left.".into()),
             "several tables: files"
         );
         assert_eq!(
-            one(json!({ "what": "transferRunning", "kind": "databaseExport", "file": "/tmp/shop.dump", "database": "shop" })).map(|s| s.1),
+            one(transfer("databaseExport", Some("/tmp/shop.dump"), None, Some("shop"))).map(|s| s.1),
             Some("Exporting shop is still running. Quitting stops it, and no file is left.".into())
         );
         assert_eq!(
-            one(json!({ "what": "transferRunning", "kind": "import", "file": "/tmp/prices.csv" })).map(|s| s.1),
+            one(transfer("import", Some("/tmp/prices.csv"), None, None)).map(|s| s.1),
             Some("An import from prices.csv is still running. Quitting stops it, and nothing is written.".into())
         );
         assert_eq!(
-            one(json!({ "what": "transferRunning", "kind": "databaseImport", "database": "shop_copy" })).map(|s| s.1),
+            one(transfer("databaseImport", None, None, Some("shop_copy"))).map(|s| s.1),
             Some("Importing into shop_copy is still running. Quitting stops it, and nothing is changed.".into())
         );
-        assert_eq!(one(json!({ "what": "somethingNew" })), None, "an unknown loss alone asks nothing this window can word");
+        assert_eq!(
+            one(transfer("mirror", None, None, None)).map(|s| s.1),
+            Some(String::new()),
+            "a transfer of a kind it does not know is not worded by prompt (asked says the engine's words)"
+        );
     }
 
     #[test]
     fn names_in_the_prompt_are_names() {
-        let p = prompt(&Loss::list(&json!({ "losses": [export(), open()] })), false);
+        let p = prompt(&[export(), open()], false);
         let text = p.map(|p| p.text);
         assert_eq!(text.as_ref().map(Words::name_letters), Some("orders.csv".len()), "the last name is the file's");
     }
@@ -323,15 +304,13 @@ mod tests {
     #[test]
     fn a_loss_this_window_cannot_word_is_said_in_the_engines_words() {
         let message = "An export (/home/k/orders.csv) is still running. Stopping it leaves no file. Shop holds a lock.";
-        let lock = json!({ "what": "lockHeld", "name": "Shop" });
-        let mirror = json!({ "what": "transferRunning", "job": 8, "kind": "mirror" });
-        for (item, quit, title) in [(lock, false, "Disconnect anyway?"), (mirror, true, "Quit anyway?")] {
-            let p = asked(&json!({ "what": "closeLoses", "losses": [export(), item] }), message, quit);
+        for (quit, title) in [(false, "Disconnect anyway?"), (true, "Quit anyway?")] {
+            let p = asked(&[export(), transfer("mirror", None, None, None)], message, quit);
             assert_eq!(p.title, title);
             assert_eq!(p.text.to_string(), "An export (/home/k/orders.csv) is still running. Stopping it leaves no file. Shop holds a lock.");
             assert_eq!(p.buttons.iter().map(|b| b.2).collect::<Vec<_>>(), [Answer::Accept]);
         }
-        let known = asked(&json!({ "losses": [export()] }), message, false);
+        let known = asked(&[export()], message, false);
         assert_eq!(
             known.text.to_string(),
             "An export to orders.csv is still running. Disconnecting stops it, and no file is left.",
