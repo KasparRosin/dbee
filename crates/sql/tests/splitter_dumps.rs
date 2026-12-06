@@ -34,11 +34,8 @@ fn pg_dump_of(tool: &Path, db: &TestDb, server: &Server, flags: &[&str]) -> Vec<
 }
 
 fn mysql_dump_of(tool: &Path, db: &TestDb, server: &Server, flags: &[&str]) -> Vec<u8> {
-    let mut cmd = Command::new(tool);
-    cmd.env("MYSQL_PWD", &db.password)
-        .args(["-h", "127.0.0.1", "-P", &server.port.to_string(), "-u", "root"])
-        .arg(format!("--ssl-ca={}", db.ca_file.display()))
-        .args(flags);
+    let mut cmd = dbee_testkit::dump_command(tool, server).unwrap();
+    cmd.arg(format!("--ssl-ca={}", db.ca_file.display())).args(flags);
     if tool.ends_with("mysqldump") {
         cmd.arg("--ssl-mode=VERIFY_CA");
     }
