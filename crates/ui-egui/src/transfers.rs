@@ -252,6 +252,23 @@ pub(crate) fn ended(command: &str, params: &Json, result: &Result<Json, EngineEr
     })
 }
 
+/// The notice for the end of UNDO (`database.undoInterrupted`) of an interrupted replace of
+/// `target`: the database back as it was, or why putting it back failed, until closed; a cancel
+/// nothing.
+pub(crate) fn undo_ended(result: &Result<Json, EngineError>, target: &str) -> Option<Notice> {
+    match result {
+        Ok(done) => {
+            let target = done["target"].as_str().unwrap_or(target);
+            Some(Notice::new(Kind::Success, Words::default().name(target).plain(" is back as it was before the import.")))
+        }
+        Err(e) if e.code() == "cancelled" => None,
+        Err(e) => {
+            let why = lower_first(&sentence(&crate::app::reason(e)));
+            Some(Notice::new(Kind::Error, Words::from("Putting ").name(target).plain(format!(" back as it was failed: {why}"))).stays())
+        }
+    }
+}
+
 /// The notice for the end of a database import run with `params` into `database`: what was
 /// imported, and on a replace the exact counts it replaced and what it kept; a failure in
 /// [`database_failure`]'s words, until closed; a cancel nothing.

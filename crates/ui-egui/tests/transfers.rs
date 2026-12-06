@@ -1031,6 +1031,33 @@ fn an_interrupted_replace_offers_undo() {
     ui.frames_while(|_| true, 3.0, |ui, _| assert!(ui.tag("notice-action").is_none(), "not told again while it undoes"));
 }
 
+/// UNDO done: a notice says the database is back as it was, and the UNDO notice does not come
+/// back (the replace is no longer listed).
+#[test]
+fn a_finished_undo_says_the_database_is_back() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = on_orders(db);
+    ui.execute("test.fakeTransfer", json!({ "leftover": "app_db", "ms": 300 }));
+    ui.until("the UNDO notice", |ui| ui.tag("notice-action").is_some_and(|t| t["value"] == "Undo"));
+    ui.click("notice-action");
+    let back = |ui: &mut Ui| ui.tag("notice").is_some_and(|t| t["value"] == "app_db is back as it was before the import.");
+    ui.until("the undo's notice", back);
+    ui.frames_while(|_| true, 2.0, |ui, _| assert!(ui.tag("notice-action").is_none_or(|t| t["value"] != "Undo"), "not told again"));
+}
+
+/// UNDO that fails says why, and the UNDO notice follows at once: the replace is still listed,
+/// so it can be undone again.
+#[test]
+fn a_failed_undo_says_why_and_offers_undo_again() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = on_orders(db);
+    ui.execute("test.fakeTransfer", json!({ "leftover": "app_db", "ms": 300, "fail": { "code": "server", "afterMs": 100 } }));
+    ui.until("the UNDO notice", |ui| ui.tag("notice-action").is_some_and(|t| t["value"] == "Undo"));
+    ui.click("notice-action");
+    ui.until("the failure", |ui| ui.inspect()["automation"].as_array().is_some_and(|a| a.iter().any(|w| w["value"].as_str().is_some_and(|v| v.starts_with("Putting app_db back as it was failed")))));
+    ui.until("UNDO again", |ui| ui.inspect()["automation"].as_array().is_some_and(|a| a.iter().any(|w| w["value"] == "Undo")));
+}
+
 /// Unarmed, the real `mysqldump` on mysql80 through Export Database…: the file holds the
 /// database's tables and every row (the first and the last customer), and no `CREATE DATABASE` or
 /// `USE` that would send an import elsewhere; it ends with the tool's own line of a complete dump.
