@@ -31,8 +31,8 @@ use serde_json::{Map, json};
 
 use super::{Failed, Progress, ServerError, Started, Step, TransferError, TransferFrom, TransferKind, Warning, WarningCode, Words};
 use crate::cmd::database::{
-    Cause, DatabaseError, Dependent, DumpKind, DumpSource, FileFacts, ForeignKeyFails, FormatFit, LeftOut, Leftover, Lost, MadeBy, ObjectCounts, OnTable,
-    Refusal, Replaced, Replaces, ToolChosen, ToolFailed, ToolFound, ToolNeed, ToolState, Versions,
+    Cause, DatabaseError, Dependent, DumpKind, DumpSource, FileFacts, ForeignKeyFails, FormatFit, LeftOut, Leftover, Lost, MadeBy, ObjectCounts,
+    OnTable, Refusal, Replaced, Replaces, ToolChosen, ToolFailed, ToolFound, ToolNeed, ToolState, Versions,
 };
 use crate::cmd::import::{
     CellProblem, DateOrder, Decimal, EncodingFound, FileColumn, FileFormat, Formats, ImportDraft, ImportInto, Mapping, NewColumn, NewTable, Scan,
@@ -1742,7 +1742,8 @@ fn database_import(s: &mut Session, params: &Json, st: Settings) -> Result<Outco
         if ctx.kind == DbKind::Postgres
             && let Some(r) = replaced.as_object_mut()
         {
-            let left = LeftOut { kind: "constraint".into(), object: "public.orders_2026.orders_2026_pkey".into(), taken_with: "public.orders".into() };
+            let left =
+                LeftOut { kind: "constraint".into(), object: "public.orders_2026.orders_2026_pkey".into(), taken_with: "public.orders".into() };
             r.insert("leftOut".into(), json!([left]));
         }
         m.insert("replaced".into(), replaced);

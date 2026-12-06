@@ -3056,7 +3056,9 @@ fn a_partitioned_table_with_a_key_replaces_from_a_real_clean_dump() {
                 .unwrap_or_else(|e| panic!("{} {extra:?}: {e} [{}] {}", server.name, e.code(), e.data()));
             assert_eq!(whole_of(server, &src), dumped, "{} {extra:?}", server.name);
             let left = done["replaced"]["leftOut"].as_array().cloned().unwrap_or_else(|| panic!("no leftOut: {done}"));
-            for (object, with) in [("sc.pt1.pt1_pkey", "sc.pt"), ("sc.pt1a.pt1a_pkey", "sc.pt1"), ("sc.pt2.pt2_pkey", "sc.pt"), ("sc2.pt3.pt3_pkey", "sc.pt")] {
+            for (object, with) in
+                [("sc.pt1.pt1_pkey", "sc.pt"), ("sc.pt1a.pt1a_pkey", "sc.pt1"), ("sc.pt2.pt2_pkey", "sc.pt"), ("sc2.pt3.pt3_pkey", "sc.pt")]
+            {
                 assert!(
                     left.contains(&json!({ "kind": "constraint", "object": object, "takenWith": with })),
                     "{} {extra:?}: {object} left out: {done}",
