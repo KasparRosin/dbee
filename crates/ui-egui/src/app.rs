@@ -1035,6 +1035,13 @@ impl DbeeApp {
         if command == "database.export" && dialogs::reopened(self, job, &result) {
             return;
         }
+        // A read of another file the import page refused says why under its FILE.
+        if command == "import.preview"
+            && let Err(e) = &result
+            && crate::import_tab::preview_refused(self, &params, e)
+        {
+            return;
+        }
         // An import the import page ran ends on its page.
         if matches!(command, "table.import" | "schema.importNewTable") && job.is_some() && crate::import_tab::ended(self, &params, &result) {
             return;

@@ -408,6 +408,53 @@ fn a_failed_import_says_nothing_was_imported_on_the_page() {
     assert!(ui.tag("notice").is_none(), "no toast while the page is the active tab");
 }
 
+/// After a failed import, a choice that reads the preview again ends the run's band: what the
+/// page shows next is the new preview's, never the old run's failure over it.
+#[test]
+fn a_new_preview_ends_the_failed_runs_band() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = page_with(db, json!("table"));
+    ui.execute("test.fakeTransfer", json!({ "preview": "table", "ms": 400, "fail": { "code": "server", "afterMs": 100 } }));
+    ui.click("import-same-key-skip");
+    ui.frame();
+    ui.click("import-run");
+    ui.until("the band", |ui| ui.tag("import-band").is_some_and(|t| t["value"]["heading"] == json!("Nothing was imported")));
+    ui.execute("test.fakeTransfer", json!({ "preview": "table" }));
+    ui.click("import-from-currency");
+    ui.frame();
+    ui.click("import-from-currency-2");
+    ui.until("the new draft", |ui| ui.document()["import"]["draft"]["applied"][4]["from"] == json!(2));
+    ui.frame();
+    assert!(ui.tag("import-band").is_none(), "the old run's band went with the new preview: {:?}", ui.tag("import-band"));
+}
+
+/// The read of another file refused: why is said under FILE, where the file was named, not in a
+/// notice, and IMPORT is off with the same words.
+#[test]
+fn a_refused_read_of_another_file_says_why_under_file() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = page_with(db, json!("table"));
+    ui.execute("test.fakeTransfer", json!({ "preview": "table", "fail": { "code": "badFile" } }));
+    let other = ui.home.home.join("other.csv");
+    std::fs::write(&other, "id;product\n1;Tea\n").unwrap();
+    ui.focus("import-file");
+    ui.ctrl("A");
+    ui.text(&other.display().to_string());
+    ui.key("Enter");
+    ui.frame();
+    ui.until("the refused read", |ui| ui.document()["import"]["previewing"].is_null());
+    ui.frame();
+    ui.frame();
+    let said = ui.tag("import-file-error").map(|t| t["value"].clone());
+    assert!(said.as_ref().and_then(Json::as_str).is_some_and(|s| !s.is_empty()), "the reason under FILE: {said:?}");
+    assert!(ui.tag("notice").is_none(), "not a notice: {:?}", ui.tag("notice"));
+    assert!(!enabled(&mut ui, "import-run"));
+    let run = ui.drawn("import-run").center();
+    ui.rest(run);
+    let said = said.and_then(|s| s.as_str().map(str::to_owned)).unwrap_or_default();
+    assert!(ui.texts().iter().any(|(_, g)| g.text() == said), "IMPORT's hover says it too");
+}
+
 // ---- Import as a new table --------------------------------------------------------------
 
 /// The new-table page on `shop` with a file read through the armed new-table draft.

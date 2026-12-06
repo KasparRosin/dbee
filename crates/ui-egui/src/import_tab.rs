@@ -429,7 +429,7 @@ pub(crate) fn show(app: &mut DbeeApp, ui: &mut egui::Ui, id: TabId) -> bool {
             && crate::export_dialog::untilde(page.file.trim()) != d.path
             && s.off.is_none()
         {
-            s.off = Some("Press Enter to read the file named in FILE.".to_owned());
+            s.off = Some(page.file_error.clone().unwrap_or_else(|| "Press Enter to read the file named in FILE.".to_owned()));
         }
         let t = theme::tokens(&ctx);
         let body = ui.available_rect_before_wrap();
@@ -596,6 +596,12 @@ pub(crate) fn show(app: &mut DbeeApp, ui: &mut egui::Ui, id: TabId) -> bool {
     for a in asked {
         match a {
             Asked::Preview(params) => {
+                // What the page shows next is the new preview's: the last run's band ends, and so
+                // does what was said about the last file named.
+                if let Some(page) = app.view.imports.get_mut(&id) {
+                    page.failed = None;
+                    page.file_error = None;
+                }
                 let _ = app.start("import.preview", params, Origin::Menu);
             }
             Asked::Run(params) => {
@@ -991,6 +997,19 @@ fn bottom_width(ui: &egui::Ui, said: &Said, run: &Run) -> f32 {
     let cancel = BoxButton::outline("Cancel").width(ui).max(BoxButton::outline("Stopping").width(ui));
     let end = text(Text::Label.job(&said.rows, t.text_muted)) + PAIR_GAP + cancel + BUTTON_GAP + BoxButton::primary(&run.words).width(ui);
     FILTER_BAR_PAD_X + key + PAIR_GAP + end + FILTER_BAR_PAD_X
+}
+
+/// `import.preview`, run with `params`, refused with `e`: a read of another file than the draft's
+/// (or of the first file) says why under FILE, where the file was named. `true` when it did.
+pub(crate) fn preview_refused(app: &mut DbeeApp, params: &Json, e: &EngineError) -> bool {
+    let Some(id) = params.get("tab").and_then(Json::as_u64).map(TabId) else { return false };
+    let Some(Tab::Import(tab)) = app.session.state().tab(id) else { return false };
+    let Some(path) = params["path"].as_str() else { return false };
+    if tab.draft.as_ref().is_some_and(|d| d.path == std::path::Path::new(path)) {
+        return false;
+    }
+    app.view.imports.entry(id).or_default().file_error = Some(crate::app::notice_text(e));
+    true
 }
 
 /// The end of an import the page ran (`table.import` with `tab`): done closes the page, opens its
