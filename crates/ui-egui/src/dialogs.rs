@@ -1243,6 +1243,7 @@ fn draw(ctx: &egui::Context, dialog: &mut Dialog, tags: &mut Tags) -> Act {
                     (Answer::Rollback, "dialog-rollback") => Button::outline(label, tag),
                     _ => Button::danger(label, tag),
                 })
+                .map(|b| b.enabled(wait.is_none()))
                 .collect();
             buttons.push(cancel);
             let last = buttons.len().saturating_sub(1);
