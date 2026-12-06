@@ -324,25 +324,36 @@ impl Ui {
         Pos2::new(f(0) + f(2) / 2.0, f(1) + f(3) / 2.0)
     }
 
+    /// `ui.click` on `id`. A click on a widget drawn on when it was asked for must land: the
+    /// press goes where the widget is drawn in the frame before it, and the window says whether
+    /// the widget was still there and on. A click on a widget drawn off is a test of nothing
+    /// happening, and may meet nothing.
     pub fn click(&mut self, id: &str) {
-        self.ok("ui.click", json!({ "id": id }));
+        self.click_with(id, json!({}));
     }
 
-    /// `ui.click` on `id` with more params (`count`, `button`, `modifiers`).
+    /// `ui.click` on `id` with more params (`count`, `button`, `modifiers`), as [`Ui::click`].
     pub fn click_with(&mut self, id: &str, params: Json) {
         let mut p = json!({ "id": id });
         if let (Some(p), Json::Object(extra)) = (p.as_object_mut(), params) {
             p.extend(extra);
         }
-        self.ok("ui.click", p);
+        let r = self.ok("ui.click", p);
+        assert!(r["on"] != true || r["landed"] == true, "the click on `{id}` did not land: the widget was gone or off when the press came ({r})");
     }
 
     pub fn right_click(&mut self, id: &str) {
-        self.ok("ui.click", json!({ "id": id, "button": "right" }));
+        self.click_with(id, json!({ "button": "right" }));
     }
 
     pub fn double_click(&mut self, id: &str) {
-        self.ok("ui.click", json!({ "id": id, "count": 2 }));
+        self.click_with(id, json!({ "count": 2 }));
+    }
+
+    /// Runs frames until `id` is drawn on (a dialog's answers held after it changed), then clicks it.
+    pub fn click_when_on(&mut self, id: &str) {
+        self.until(&format!("`{id}` on"), |ui| ui.tag(id).is_some_and(|t| t.get("enabled").is_none()));
+        self.click(id);
     }
 
     pub fn key(&mut self, key: &str) {

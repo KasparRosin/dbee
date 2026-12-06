@@ -771,7 +771,7 @@ impl DbeeApp {
         if !self.carry.is_empty() {
             raw.events.splice(0..0, self.carry.drain(..));
         }
-        self.input.feed(raw, self.frames);
+        self.input.feed(raw, self.frames, &self.tags);
     }
 
     /// Puts `text` on the clipboard at the end of this frame (with [`Clipboard::Memory`], in the
