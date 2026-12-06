@@ -1171,6 +1171,9 @@ fn warning(code: WarningCode) -> Warning {
         WarningCode::SessionSettingsUnknown => {
             return Warning { code, object: None, message: "Some of the tab's settings could not be read; the query ran again without them.".into() };
         }
+        WarningCode::DefaultsRepointed => {
+            ("numbered", "1 column default read a sequence of the file's own database (shop); it reads the new database's sequence of that name.")
+        }
         WarningCode::ZoneNotNamed => {
             return Warning {
                 code,

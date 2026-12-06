@@ -15,6 +15,7 @@ mod export;
 mod import;
 mod inspect;
 mod my_export;
+mod my_import;
 mod sqlite_export;
 mod sqlite_import;
 mod tools;
@@ -754,6 +755,14 @@ fn import(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
     if kind == Some(DbKind::Sqlite) && into == "new" {
         let file = file.ok_or_else(|| bad("`file` is required for a new SQLite database file (an absolute path)"))?;
         return sqlite_import::start(s, sqlite_import::NewFile { connection: id, path, file });
+    }
+    if let Some(kind @ (DbKind::MySql | DbKind::MariaDb)) = kind
+        && into == "new"
+    {
+        let name = name.ok_or_else(|| bad("`name` is required for a new database"))?;
+        import::check_name(&name)?;
+        my_import::check_name(&name)?;
+        return my_import::start(s, my_import::NewDatabase { connection: id, path, name, kind });
     }
     Err(comes_later())
 }
