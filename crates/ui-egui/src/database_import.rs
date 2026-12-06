@@ -139,6 +139,8 @@ pub(crate) struct ImportForm {
     /// `refusal_new` until it has been scrolled into view.
     pub(crate) refusal: Option<(String, Option<String>)>,
     pub(crate) refusal_new: bool,
+    /// The next read is the one [`ImportForm::ask_again`] asked for: the refusal stays above it.
+    again: bool,
     /// The schema whose list of what goes was last brought into view.
     rows_shown_for: Option<String>,
 }
@@ -191,6 +193,7 @@ impl ImportForm {
             schemas: Vec::new(),
             refusal: None,
             refusal_new: false,
+            again: false,
             rows_shown_for: None,
         }
     }
@@ -242,7 +245,9 @@ impl ImportForm {
         self.read = Some(text);
         self.reading = job;
         self.asked_schema = schema;
-        self.refusal = None;
+        if !std::mem::take(&mut self.again) {
+            self.refusal = None;
+        }
     }
 
     /// What REPLACE would act on now: the engine's last answer about the file, for the schema
@@ -252,7 +257,9 @@ impl ImportForm {
     /// confirmation counts only for the `Shown` it was taken of: any change makes another.
     fn shown(&self) -> Option<Shown> {
         let same_file = self.read.as_deref() == Some(self.file.text.trim());
-        let read = same_file && self.facts.is_some() && self.into == Some("replace") && !self.schema_unread();
+        // While any read of this dialog runs, its answer may change what the screen shows: no
+        // sight counts.
+        let read = same_file && self.reading.is_none() && self.facts.is_some() && self.into == Some("replace") && !self.schema_unread();
         read.then(|| Shown { answer: self.answers, into: self.into_chosen, schema: self.schema.clone(), ticked: self.ticked.clone() })
     }
 
@@ -271,6 +278,19 @@ impl ImportForm {
         self.replaces().is_some_and(|r| Some(r.schema.as_str()) != self.schema.as_deref())
     }
 
+    /// The dialog came back after the engine refused what it showed: the file is read again for
+    /// what is on the screen (SCHEMA as picked), and REPLACE waits until the new answer has
+    /// been seen, for the database may have changed since.
+    pub(crate) fn ask_again(&mut self) {
+        if self.schema.is_some() && self.replaces().is_some() {
+            self.asked_schema = None;
+        } else {
+            self.read = None;
+        }
+        self.read_shown = None;
+        self.again = true;
+    }
+
     /// LOOK AGAIN: FILE is read again, and with it the tool it needs.
     pub(crate) fn read_again(&mut self) {
         self.read = None;
@@ -281,23 +301,27 @@ impl ImportForm {
         self.ticked.clear();
     }
 
-    /// `database.inspectFile` of `path` for `schema` answered `result`: kept when FILE still
-    /// names it and it was asked for the schema last asked; an answer for an earlier choice of
-    /// SCHEMA is dropped.
-    pub(crate) fn inspected(&mut self, path: &str, schema: Option<&str>, result: &Result<Json, EngineError>) {
-        if self.file.path() != Path::new(path) {
-            self.reading = None;
-            self.read = None;
-            return;
-        }
-        if schema != self.asked_schema.as_deref() {
+    /// `database.inspectFile` of `path` for `schema`, run as `job` (`None` when it answered at
+    /// once), answered `result`. Only the answer to the latest read is taken, and only while FILE
+    /// still names its file and SCHEMA the schema it was asked for: any other answer is dropped,
+    /// and a read of what the screen shows now follows ([`ImportForm::next_read`]).
+    pub(crate) fn inspected(&mut self, path: &str, schema: Option<&str>, job: Option<JobId>, result: &Result<Json, EngineError>) {
+        if job != self.reading {
             return;
         }
         self.reading = None;
+        if self.file.path() != Path::new(path) {
+            self.read = None;
+            return;
+        }
+        if schema != self.asked_schema.as_deref() || schema.is_some_and(|s| self.schema.as_deref() != Some(s)) {
+            return;
+        }
         match result {
             Ok(facts) => {
-                // The engine's schema is SCHEMA's until another is picked.
-                if let Some(said) = facts["replaces"]["schema"].as_str() {
+                // The engine's schema is SCHEMA's for the first read of a file; after that SCHEMA
+                // is only ever what the user picked.
+                if let Some(said) = facts["replaces"]["schema"].as_str().filter(|_| self.schema.is_none()) {
                     self.schema = Some(said.to_owned());
                     self.asked_schema = Some(said.to_owned());
                 }
@@ -349,7 +373,7 @@ impl ImportForm {
         if into == "replace" && self.interrupted {
             return Some(format!("An earlier import into {} was interrupted: undo it first.", self.database));
         }
-        if into == "replace" && self.schema_unread() {
+        if into == "replace" && (self.schema_unread() || (self.reading.is_some() && self.replaces().is_some())) {
             return Some(format!("Reading what the file replaces in {}…", self.schema.as_deref().unwrap_or_default()));
         }
         if into == "replace"
@@ -1147,7 +1171,7 @@ mod tests {
         assert_eq!(form.next_read(), Some((path.clone(), None)));
         form.reading(None, None);
         assert_eq!(form.next_read(), None, "read once");
-        form.inspected(&path.display().to_string(), None, &Ok(archive()));
+        form.inspected(&path.display().to_string(), None, None, &Ok(archive()));
         assert_eq!(form.params(), Err(CHOOSE_INTO.to_owned()), "nothing chosen at first");
         form.into = Some("new");
         let p = form.params().unwrap();
@@ -1170,7 +1194,7 @@ mod tests {
         let path = home.home.join("app.sql");
         std::fs::write(&path, b"-- MySQL dump").unwrap();
         form.file.text = path.display().to_string();
-        form.inspected(&path.display().to_string(), None, &Ok(plain()));
+        form.inspected(&path.display().to_string(), None, None, &Ok(plain()));
         form.into = Some("replace");
         assert!(form.params().is_ok(), "nothing listed: REPLACE may run");
         form.interrupted = true;
@@ -1243,7 +1267,7 @@ mod tests {
         f["replaces"]["rules"] = json!([{ "table": "sc.notes", "name": "keep_old" }]);
         f["replaces"]["ruleCount"] = json!(1);
         form.reading(None, None);
-        form.inspected(&path.display().to_string(), None, &Ok(f));
+        form.inspected(&path.display().to_string(), None, None, &Ok(f));
         form.into = Some("replace");
         let rule = "A rule on sc.notes (keep_old) changes what a delete does, so dbee won't replace it.";
         assert_eq!(form.params(), Err(rule.to_owned()));
@@ -1263,7 +1287,7 @@ mod tests {
         form.file.text = shown.clone();
         assert_eq!(form.next_read(), Some((path.clone(), None)), "the engine's schema first");
         form.reading(None, None);
-        form.inspected(&shown, None, &Ok(rows("public")));
+        form.inspected(&shown, None, None, &Ok(rows("public")));
         assert_eq!(form.schema.as_deref(), Some("public"), "the engine's schema chosen");
         assert_eq!(form.next_read(), None, "nothing to ask");
         form.into = Some("replace");
@@ -1272,11 +1296,86 @@ mod tests {
         assert_eq!(form.next_read(), Some((path.clone(), Some("sc".into()))), "asked again");
         form.reading(None, Some("sc".into()));
         assert_eq!(form.params(), Err("Reading what the file replaces in sc…".to_owned()));
-        form.inspected(&shown, Some("public"), &Ok(rows("public")));
+        form.inspected(&shown, Some("public"), None, &Ok(rows("public")));
         assert!(form.params().is_err(), "an answer for an earlier choice is dropped");
-        form.inspected(&shown, Some("sc"), &Ok(rows("sc")));
+        form.inspected(&shown, Some("sc"), None, &Ok(rows("sc")));
         assert_eq!(form.params().map(|p| p["schema"].clone()), Ok(json!("sc")));
         assert_eq!(form.replaces().map(|r| r.rows_of.len()), Some(3));
+    }
+
+    /// A form on `rows.sql` read for `public` (job 1), REPLACE chosen and its list seen.
+    fn seen_on_public(home: &dbee_testkit::TempHome) -> (ImportForm, PathBuf, String) {
+        let data = json!({ "connection": 1, "database": "shop", "folder": home.home });
+        let mut form = ImportForm::new(&data, Some(DbKind::Postgres), ("Shop local", "PostgreSQL 14.25"), "", None, None);
+        let path = home.home.join("rows.sql");
+        std::fs::write(&path, b"-- dbee rows export (PostgreSQL)").unwrap();
+        let shown = path.display().to_string();
+        form.file.text = shown.clone();
+        form.reading(Some(JobId(1)), None);
+        form.inspected(&shown, None, Some(JobId(1)), &Ok(rows("public")));
+        form.into = Some("replace");
+        form.read_shown = form.shown();
+        assert!(form.replace_read(), "seen");
+        (form, path, shown)
+    }
+
+    /// SCHEMA public → sc → public with sc's read still running: REPLACE is off while any read
+    /// runs; an answer to an earlier read is dropped; the latest one, for sc, no longer on the
+    /// screen, is dropped too and SCHEMA stays the user's pick; public is asked again, and REPLACE
+    /// waits until that new answer has been seen.
+    #[test]
+    fn only_the_latest_answer_for_the_schema_on_the_screen_is_taken() {
+        let home = dbee_testkit::temp_home(None, None);
+        let (mut form, path, shown) = seen_on_public(&home);
+        form.schema = Some("sc".into());
+        assert_eq!(form.next_read(), Some((path.clone(), Some("sc".into()))));
+        form.reading(Some(JobId(2)), Some("sc".into()));
+        form.schema = Some("public".into());
+        assert!(!form.replace_read(), "REPLACE off while a read runs, though public's list is the one seen");
+        assert_eq!(form.params(), Err("Reading what the file replaces in public…".to_owned()));
+        assert_eq!(form.next_read(), None, "one read at a time");
+        form.inspected(&shown, None, Some(JobId(1)), &Ok(rows("public")));
+        assert_eq!(form.reading, Some(JobId(2)), "an earlier read's answer is dropped");
+        form.inspected(&shown, Some("sc"), Some(JobId(2)), &Ok(rows("sc")));
+        assert_eq!(form.schema.as_deref(), Some("public"), "SCHEMA stays what the user picked");
+        assert_eq!(form.replaces().map(|r| r.schema), Some("public".to_owned()), "sc's answer not taken");
+        assert_eq!(form.next_read(), Some((path.clone(), Some("public".into()))), "public asked again");
+        form.reading(Some(JobId(3)), Some("public".into()));
+        form.inspected(&shown, Some("public"), Some(JobId(3)), &Ok(rows("public")));
+        assert!(!form.replace_read(), "the new answer waits to be seen");
+        form.read_shown = form.shown();
+        assert_eq!(form.params().map(|p| p["schema"].clone()), Ok(json!("public")));
+    }
+
+    /// The engine's schema is SCHEMA's for a file's first read only: an answer that names another
+    /// schema does not move SCHEMA.
+    #[test]
+    fn the_engines_schema_is_taken_for_the_first_read_only() {
+        let home = dbee_testkit::temp_home(None, None);
+        let (mut form, _, shown) = seen_on_public(&home);
+        form.schema = Some("sc".into());
+        form.reading(Some(JobId(2)), Some("sc".into()));
+        form.inspected(&shown, Some("sc"), Some(JobId(2)), &Ok(rows("other")));
+        assert_eq!(form.schema.as_deref(), Some("sc"));
+        assert!(form.params().is_err(), "an answer for another schema than asked: nothing to act on");
+    }
+
+    /// The dialog back after a refusal reads the file again for SCHEMA as picked, keeps the
+    /// refusal in view, and REPLACE waits for the new answer to be seen.
+    #[test]
+    fn a_refused_form_reads_again_before_replace() {
+        let home = dbee_testkit::temp_home(None, None);
+        let (mut form, path, shown) = seen_on_public(&home);
+        form.refusal = Some(("refused".into(), None));
+        form.ask_again();
+        assert!(!form.replace_read(), "the old sight no longer counts");
+        assert_eq!(form.next_read(), Some((path, Some("public".into()))));
+        form.reading(Some(JobId(2)), Some("public".into()));
+        assert!(form.refusal.is_some(), "the refusal stays above the new read");
+        form.inspected(&shown, Some("public"), Some(JobId(2)), &Ok(rows("public")));
+        assert!(!form.replace_read(), "the new answer waits to be seen");
+        form.read_shown = form.shown();
+        assert!(form.replace_read());
     }
 
     /// REPLACE waits for what it deletes to be seen: a sizing pass lays the body out without
