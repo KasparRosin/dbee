@@ -311,7 +311,11 @@ async fn into_new(
             if let Some(c) = &canceller {
                 c.cancel();
             }
-            // A cancel kills the tool: that is the cancel, not the tool failing.
+            // A cancel kills the tool, which then ends the output early or fails: that is the
+            // cancel, not the file or the tool failing.
+            if stop.is_set() {
+                return Err(cancelled().into());
+            }
             let failed_tool =
                 ended.filter(|_| !stop.is_set()).and_then(|e| e.lock().unwrap_or_else(PoisonError::into_inner).take()).filter(|e| !e.success());
             if let Some(t) = failed_tool {
