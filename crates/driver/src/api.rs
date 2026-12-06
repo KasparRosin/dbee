@@ -13,6 +13,14 @@ use dbee_sql::Dialect;
 use dbee_ssh::Tunnel;
 pub use futures_util::future::BoxFuture;
 
+/// One row of SQLite's `sqlite_schema`: its `type`, `name` and `sql`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SchemaEntry {
+    pub kind: String,
+    pub name: String,
+    pub sql: String,
+}
+
 use crate::transfer::{RowsOut, StreamEnd};
 use crate::{ApplyError, ApplyGate, DbError};
 
@@ -271,6 +279,15 @@ pub trait Connection: Send + Sync + 'static {
     /// types and values. Drivers whose values take their column's type refuse.
     fn stream_literals<'a>(&'a self, _sql: &'a str, _out: RowsOut) -> DbFuture<'a, StreamEnd> {
         Box::pin(async { Err(DbError::Other("this connection cannot stream values as SQL literals".into())) })
+    }
+    /// SQLite: for each of `entries`, in order, whether SQLite itself reads its SQL as exactly one
+    /// statement with nothing after it, and whether, built into a scratch database that holds the
+    /// entries before it, that statement makes exactly that object (its type and name, besides
+    /// what SQLite adds for it: automatic indexes, `sqlite_sequence`, a virtual table's shadow
+    /// tables). An entry SQLite cannot build there (an unknown module or function) is judged by
+    /// the first part alone. The connection's own database is not touched. Other drivers refuse.
+    fn schema_entries_alone<'a>(&'a self, _entries: &'a [SchemaEntry]) -> DbFuture<'a, Vec<bool>> {
+        Box::pin(async { Err(DbError::Other("this connection has no SQLite schema to check".into())) })
     }
     /// Sets the session setting `name` to `value`, both sent as bound values in one statement,
     /// so no text of theirs is read as SQL and no session setting changes how they are read.
