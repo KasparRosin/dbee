@@ -60,17 +60,22 @@ impl SideError {
     }
 }
 
+/// `Busy` while an OPEN of another database is replacing connection `id`. That OPEN stops the
+/// transfers it was told about once the other database is open: one started meanwhile would be
+/// neither asked about nor stopped, so no transfer of `id` starts until the OPEN has ended, whether
+/// it opens a side connection or not. Opening any other connection changes nothing here.
+pub(crate) fn not_being_replaced(s: &Session, id: ConnectionId) -> Result<(), EngineError> {
+    if s.state.reopening.is_some_and(|(job, c)| c == id && s.jobs.is_running(job)) {
+        return Err(EngineError::Busy("another database is being opened in place of this one; start this once it is open".into()));
+    }
+    Ok(())
+}
+
 impl SideConnect {
     /// What a side connection of open connection `id` needs, as the session holds it now.
     pub(crate) fn of(s: &Session, id: ConnectionId) -> Result<SideConnect, EngineError> {
         let c = s.state.connection(Which::Id(id)).ok_or_else(|| disabled(NOT_CONNECTED))?;
-        // An OPEN of another database replaces this connection once that is open, stopping the
-        // transfers it was told about: one started meanwhile would be neither asked about nor
-        // stopped, so none starts on it until the OPEN has ended. Opening any other connection
-        // changes nothing here.
-        if s.state.reopening.is_some_and(|(job, c)| c == id && s.jobs.is_running(job)) {
-            return Err(EngineError::Busy("another database is being opened in place of this one; start this once it is open".into()));
-        }
+        not_being_replaced(s, id)?;
         Ok(SideConnect {
             driver: driver_for(&s.drivers, c.config.kind)?,
             config: Box::new(c.config.clone()),

@@ -246,10 +246,16 @@ async fn finish(
     };
     let rows_into_postgres =
         read.data_only && matches!(read.kind, Kind::PgSql | Kind::Sql) && to.as_ref().is_some_and(|t| t.kind == DbKind::Postgres);
+    let whole_into_postgres = !read.data_only && read.kind == Kind::PgSql && to.as_ref().is_some_and(|t| t.kind == DbKind::Postgres);
     let replaces = match &conn {
         Some(conn) if rows_into_postgres => replaces(conn.as_ref(), path, read.compressed, schema).await,
+        Some(conn) if whole_into_postgres => whole_replaces(conn.as_ref(), path, read.compressed).await,
         _ => None,
-    };
+    }
+    .map(super::replace::sealed);
+    if let Some(r) = &replaces {
+        super::replace::keep(r);
+    }
     let tool = match ask {
         Some(mut ask) if read.kind == Kind::PgArchive => {
             ask.need = Need::PgImport { archive: read.archive_format.unwrap_or(ArchiveFormat { major: 1, minor: 16 }) };
@@ -286,7 +292,7 @@ async fn finish(
 /// What a replace with the file of rows at `path` would empty in `schema` (else the
 /// connection's current schema), and the triggers, rules and policies on those tables; `None`
 /// when the file or the catalog cannot be read (the replace itself then says why).
-async fn replaces(conn: &dyn Connection, path: &std::path::Path, compressed: bool, schema: Option<String>) -> Option<Replaces> {
+pub(super) async fn replaces(conn: &dyn Connection, path: &std::path::Path, compressed: bool, schema: Option<String>) -> Option<Replaces> {
     let file = path.to_owned();
     let named = tokio::task::spawn_blocking(move || dbee_dump::plan::rows_tables(&file, compressed)).await.ok()?.ok()?;
     let schema = match schema {
@@ -301,9 +307,43 @@ async fn replaces(conn: &dyn Connection, path: &std::path::Path, compressed: boo
     if set.is_empty() {
         return Some(Replaces { schema, tables, rows_of, ..Replaces::default() });
     }
+    let code = users_code(conn, &set).await?;
+    Some(Replaces { schema, tables, rows_of, ..code })
+}
+
+/// What a replace with the whole dump at `path` would drop and make again, which of it the
+/// database has, the user's triggers, rules and policies on the tables it replaces, and the
+/// objects outside the file that would make it refuse; `None` when the file or the catalog
+/// cannot be read (the replace itself then says why).
+pub(super) async fn whole_replaces(conn: &dyn Connection, path: &std::path::Path, compressed: bool) -> Option<Replaces> {
+    let file = path.to_owned();
+    let made = tokio::task::spawn_blocking(move || dbee_dump::plan::whole_objects(&file, compressed)).await.ok()?.ok()?;
+    let mut objects = made.objects;
+    objects.truncate(dbee_dump::plan::WHOLE_OBJECTS_MAX);
+    let mut made = made.made;
+    made.truncate(dbee_dump::plan::WHOLE_OBJECTS_MAX);
+    let existed = super::replace::whole::existing(conn, &made).await.ok()?;
+    let refused = super::replace::whole::outside_dependents(conn, &made).await.ok()?;
+    let lost = super::replace::whole::lost(conn, &made).await.ok()?;
+    let set = super::replace::whole::tables_of(conn, &made).await.ok()?;
+    let rows_of: Vec<String> = set.iter().map(super::replace::Rel::shown).collect();
+    let code = if set.is_empty() { Replaces::default() } else { users_code(conn, &set).await? };
+    Some(Replaces {
+        rows_of,
+        objects: Some(objects.iter().map(|(s, n)| format!("{s}.{n}")).collect()),
+        existed: Some(existed),
+        refused: Some(refused),
+        lost: Some(lost),
+        ..code
+    })
+}
+
+/// The user's triggers (not a key's own), rules and row-security policies on the relations of
+/// `set`, each list with its whole count, in a [`Replaces`] otherwise empty.
+async fn users_code(conn: &dyn Connection, set: &[super::replace::Rel]) -> Option<Replaces> {
     let d = Dialect::Postgres;
     let mut oids = Vec::with_capacity(set.len());
-    for r in &set {
+    for r in set {
         oids.push(format!("{}::pg_catalog.oid", d.literal(&r.oid).ok()?));
     }
     let oids = oids.join(", ");
@@ -317,7 +357,7 @@ async fn replaces(conn: &dyn Connection, path: &std::path::Path, compressed: boo
     let (triggers, trigger_count) = listed(conn, &on("pg_catalog.pg_trigger", "tgname", "tgrelid", " AND NOT x.tgisinternal")).await?;
     let (rules, rule_count) = listed(conn, &on("pg_catalog.pg_rewrite", "rulename", "ev_class", " AND x.rulename <> '_RETURN'")).await?;
     let (policies, policy_count) = listed(conn, &on("pg_catalog.pg_policy", "polname", "polrelid", "")).await?;
-    Some(Replaces { schema, tables, rows_of, triggers, trigger_count, rules, rule_count, policies, policy_count })
+    Some(Replaces { triggers, trigger_count, rules, rule_count, policies, policy_count, ..Replaces::default() })
 }
 
 /// The `(table, name)` rows of `sql` and the count its third column holds.
