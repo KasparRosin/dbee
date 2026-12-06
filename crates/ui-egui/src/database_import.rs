@@ -714,11 +714,7 @@ fn whole_lines(facts: &Json) -> Vec<(&'static str, Words, bool)> {
     // What the database has on the tables now, as the engine named it: which of these the file
     // makes again it does not say, so the sentence over them holds either way.
     let on = |k: &str| -> Vec<(String, String)> {
-        r[k].as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|v| Some((v["name"].as_str()?.to_owned(), v["table"].as_str()?.to_owned())))
-            .collect()
+        r[k].as_array().into_iter().flatten().filter_map(|v| Some((v["name"].as_str()?.to_owned(), v["table"].as_str()?.to_owned()))).collect()
     };
     let on_now: Vec<(&'static str, &'static str, Vec<(String, String)>, u64)> = [
         ("dialog-replace-triggers", "Triggers: ", "triggers", "triggerCount"),
