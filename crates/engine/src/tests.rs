@@ -983,12 +983,9 @@ fn m4_commands_answer_comes_later() {
     let import = s.state.open_import(c, crate::cmd::import::ImportInto::Table(TableRef { schema: "shop".into(), name: "orders".into() }));
     s.state.active = Some(query);
     // `table.export`, `schema.exportTables`, `query.export` (`crates/engine/tests/export.rs`,
-    // `query_export.rs`) and `database.findTools` (`cmd::database`'s tests) run.
+    // `query_export.rs`), `table.import` (`import.rs`) and `database.findTools` (`cmd::database`'s
+    // tests) run.
     let runs = [
-        (
-            "table.import",
-            json!({ "schema": "shop", "table": "orders", "path": "/tmp/in.csv", "sameKey": "skip", "columns": [{ "table": "id", "from": 0 }, { "table": "note", "from": null }] }),
-        ),
         ("schema.importNewTable", json!({ "schema": "shop", "path": "/tmp/in.json", "newColumns": [{ "from": "a", "name": "a", "type": "text" }] })),
         ("import.preview", json!({ "tab": import.0, "path": "/tmp/in.csv", "encoding": "windows-1257", "rows": 100 })),
         ("database.import", json!({ "path": "/tmp/shop.dump", "into": "replace" })),
