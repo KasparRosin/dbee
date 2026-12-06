@@ -3128,6 +3128,43 @@ fn a_whole_clean_dump_replaces_the_open_database_through_its_own_confirmation() 
     assert_eq!(sql_on(db, server, &name, "SELECT string_agg(id || ' ' || label, ',' ORDER BY id) FROM public.parts").trim(), "1 bolt,2 nut");
 }
 
+/// Unarmed on pg14: a trigger, a rule and a policy made on a table after its dump was taken are
+/// named in the whole replace's confirmation, with the sentence that only what the file makes is
+/// there after the replace; REPLACE waits until they have been in view, and pressed, it runs.
+#[test]
+fn a_whole_replace_names_the_triggers_rules_and_policies_on_its_tables() {
+    let db = dbee_testkit::require_testdb!();
+    let server = pg14_server(db);
+    let name = dbee_testkit::unique("m4_whole");
+    let _drop = dbee_testkit::DropAtEnd::new(server, [format!("DATABASE IF EXISTS \"{name}\" WITH (FORCE)")]);
+    dbee_testkit::psql(server, &format!("CREATE DATABASE \"{name}\"")).unwrap();
+    sql_on(db, server, &name, "CREATE TABLE public.parts (id integer, label text)");
+    sql_on(db, server, &name, "CREATE FUNCTION public.stamp() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$");
+    sql_on(db, server, &name, "CREATE TRIGGER parts_stamp BEFORE INSERT ON public.parts FOR EACH ROW EXECUTE FUNCTION public.stamp()");
+    sql_on(db, server, &name, "CREATE RULE parts_keep AS ON DELETE TO public.parts DO INSTEAD NOTHING");
+    sql_on(db, server, &name, "CREATE POLICY parts_seen ON public.parts USING (true)");
+    let size = egui::vec2(1400.0, 900.0);
+    let mut ui = connected_to_target(db, &dbee_testkit::target(server), Some(&name), size);
+    let path = ui.home.home.join("whole.sql");
+    let body = "DROP TABLE public.parts;\nCREATE TABLE public.parts (id integer, label text);\n";
+    std::fs::write(&path, format!("{PG_HEAD}{body}{PG_END}")).unwrap();
+    import_file(&mut ui, &path);
+    ui.click("dialog-into-replace");
+    ui.until("the engine's answer", |ui| ui.tag("dialog-replace-again").is_some());
+    assert_eq!(ui.value("dialog-replace-on-now"), json!("On these tables now. After the replace only what the file makes is there:"));
+    assert_eq!(ui.value("dialog-replace-triggers"), json!("Triggers: parts_stamp on public.parts."));
+    assert_eq!(ui.value("dialog-replace-rules"), json!("Rules: parts_keep on public.parts."));
+    assert_eq!(ui.value("dialog-replace-policies"), json!("Policies: parts_seen on public.parts."));
+    ui.until("REPLACE on", |ui| enabled(ui, "dialog-ok"));
+    let policies = rect(&mut ui, "dialog-replace-policies");
+    assert!(policies.top() >= 0.0 && policies.bottom() <= size.y, "the last line in view: {policies:?}");
+    ui.click("dialog-ok");
+    let ended = |ui: &mut Ui| ui.tag("notice").is_some_and(|n| n["value"].as_str().is_some_and(|s| !s.starts_with("Importing")));
+    ui.until("the replace's notice", ended);
+    let said = ui.value("notice");
+    assert!(said.as_str().is_some_and(|s| s.starts_with("Imported whole.sql into")), "{said}");
+}
+
 /// Unarmed, at 640 × 420: once the engine has answered for the schema picked, the sentence and
 /// the list of what goes come into view, so REPLACE turns on without a scroll by hand; the box
 /// for owners, which a replace of rows does not use, is not drawn.
