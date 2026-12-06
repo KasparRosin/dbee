@@ -41,7 +41,7 @@
 //! as it was: what the second wrote is rolled back.
 
 use dbee_driver::transfer::Progress;
-use dbee_driver::{ApplyGate, Connection, Purpose};
+use dbee_driver::{ApplyGate, Connection, Purpose, QUERY_LIMITS};
 use dbee_dump::exec::{self, Exec, ReplaceFilter};
 use dbee_dump::inspect::{Inspected, Kind};
 use dbee_dump::pick::Picked;
@@ -394,25 +394,33 @@ async fn inherited(conn: &dyn Connection, made: &[Made]) -> Result<Vec<(Part, St
         .collect())
 }
 
-/// The most rows [`gone`] reads of the catalog before it leaves out what the file makes again.
-const GONE_READ: usize = 10_000;
+/// The rows [`gone`] reads of the catalog at a time, in order, each page from the key the last
+/// one ended at.
+const GONE_PAGE: usize = 10_000;
+
+/// The most rows [`gone`] reads of the catalog in all; past it the replace is refused before
+/// anything changes.
+pub(in crate::cmd::database) const GONE_READ_MAX: u64 = 1_000_000;
 
 /// What the database has on the tables of `set` (those the file replaces) that the DROP of each
 /// takes along and that the file does not make again (`parts`): its triggers (not a key's own,
 /// nor a partition's copy of its parent's), rules, row-security policies, the table's and its
 /// columns' comments, the row-security flags and a replica identity other than the default; each
 /// with the statement that makes it again, where the catalog can write one. The first
-/// REPLACES_LISTED, in schema, table, kind and name order, and how many there are.
+/// REPLACES_LISTED, in schema, table, kind and name order, and how many there are, all of them
+/// counted: the catalog is read in pages of [`GONE_PAGE`] and what the file makes again is left
+/// out of each page. More than [`GONE_READ_MAX`] rows refuse the replace.
 pub(in crate::cmd::database) async fn gone(conn: &dyn Connection, set: &[super::Rel], parts: &[TablePart]) -> Result<(Vec<Gone>, u64), Failed> {
     if set.is_empty() {
         return Ok((Vec::new(), 0));
     }
     let oids = super::oid_list(set)?;
-    let sql = format!(
+    let base = format!(
         "WITH t AS (SELECT c.oid, n.nspname::text AS s, c.relname::text AS n, c.relrowsecurity, c.relforcerowsecurity, \
            c.relreplident, pg_catalog.format('%I.%I', n.nspname, c.relname) AS q FROM pg_catalog.pg_class c \
            JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE c.oid IN ({oids})) \
-         SELECT 'trigger', t.s, t.n, g.tgname::text, pg_catalog.pg_get_triggerdef(g.oid) || ';' FROM t \
+         SELECT k, s, n, name, again FROM ( \
+         SELECT 'trigger'::text AS k, t.s AS s, t.n AS n, g.tgname::text AS name, pg_catalog.pg_get_triggerdef(g.oid) || ';' AS again FROM t \
            JOIN pg_catalog.pg_trigger g ON g.tgrelid = t.oid AND NOT g.tgisinternal AND g.tgparentid = 0 \
          UNION ALL SELECT 'rule', t.s, t.n, w.rulename::text, pg_catalog.pg_get_ruledef(w.oid) FROM t \
            JOIN pg_catalog.pg_rewrite w ON w.ev_class = t.oid AND w.rulename <> '_RETURN' \
@@ -435,27 +443,52 @@ pub(in crate::cmd::database) async fn gone(conn: &dyn Connection, set: &[super::
              WHEN 'n' THEN pg_catalog.format('ALTER TABLE %s REPLICA IDENTITY NOTHING;', t.q) \
              ELSE (SELECT pg_catalog.format('ALTER TABLE %s REPLICA IDENTITY USING INDEX %I;', t.q, i.relname) FROM pg_catalog.pg_index x \
                JOIN pg_catalog.pg_class i ON i.oid = x.indexrelid WHERE x.indrelid = t.oid AND x.indisreplident LIMIT 1) END \
-           FROM t WHERE t.relreplident <> 'd' \
-         ORDER BY 2, 3, 1, 4 LIMIT {GONE_READ}"
+           FROM t WHERE t.relreplident <> 'd') q"
     );
+    let again: std::collections::HashSet<(&str, &str, &str, &str)> =
+        parts.iter().map(|p| (p.kind, p.schema.as_str(), p.table.as_str(), p.name.as_str())).collect();
     let mut out = Vec::new();
     let mut count = 0u64;
-    for row in rows(conn, &sql).await? {
-        let mut c = row.into_iter();
-        let (Some(kind), Some(schema), Some(table), Some(name), Some(again)) = (c.next(), c.next(), c.next(), c.next(), c.next()) else { continue };
-        if parts.iter().any(|p| p.kind == kind && p.schema == schema && p.table == table && p.name == name) {
-            continue;
+    let mut read = 0u64;
+    let mut after: Option<[String; 4]> = None;
+    loop {
+        let from = match &after {
+            Some([k, s, n, name]) => format!(" WHERE (q.s, q.n, q.k, q.name) > ({}, {}, {}, {})", lit(s)?, lit(n)?, lit(k)?, lit(name)?),
+            None => String::new(),
+        };
+        let sql = format!("{base}{from} ORDER BY s, n, k, name LIMIT {GONE_PAGE}");
+        let page = conn.run_untyped(&sql, QUERY_LIMITS).await.map_err(|e| Failed::from(db_failed(&e)))?;
+        // A page the driver cut short (by its bytes) goes on from its last row.
+        let (len, whole) = (page.rows.len(), page.complete);
+        read = read.saturating_add(len as u64);
+        if read > GONE_READ_MAX {
+            let why = format!(
+                "The tables the file replaces carry more than {GONE_READ_MAX} triggers, rules, policies and comments, more than dbee checks before a replace"
+            );
+            return Err(refused(Vec::new(), "importIntoNew", why));
         }
-        count += 1;
-        if out.len() < REPLACES_LISTED {
-            let words = gone_words(&kind, &schema, &table, &name);
-            out.push(Gone {
-                kind,
-                table: format!("{schema}.{table}"),
-                name: (!name.is_empty()).then_some(name),
-                make_again: (!again.is_empty()).then_some(again),
-                message: words,
-            });
+        for row in page.rows {
+            let mut c = row.into_iter().map(Option::unwrap_or_default);
+            let (Some(kind), Some(schema), Some(table), Some(name), Some(make)) = (c.next(), c.next(), c.next(), c.next(), c.next()) else { continue };
+            let made_again = again.contains(&(kind.as_str(), schema.as_str(), table.as_str(), name.as_str()));
+            after = Some([kind.clone(), schema.clone(), table.clone(), name.clone()]);
+            if made_again {
+                continue;
+            }
+            count += 1;
+            if out.len() < REPLACES_LISTED {
+                let words = gone_words(&kind, &schema, &table, &name);
+                out.push(Gone {
+                    kind,
+                    table: format!("{schema}.{table}"),
+                    name: (!name.is_empty()).then_some(name),
+                    make_again: (!make.is_empty()).then_some(make),
+                    message: words,
+                });
+            }
+        }
+        if len == 0 || (whole && len < GONE_PAGE) {
+            break;
         }
     }
     Ok((out, count))

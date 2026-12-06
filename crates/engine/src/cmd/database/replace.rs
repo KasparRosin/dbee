@@ -479,6 +479,7 @@ fn what_to_do(code: &str) -> &'static str {
         "fillReferencingTables" => "Export the referencing tables' rows too and import them together, or empty those tables first.",
         "rowsKept" => "Disable the trigger that keeps the rows, import again, then enable it.",
         "exportDependents" => "Export those objects together with the rest, or drop them first; then inspect the file again.",
+        "importIntoNew" => "Import the file into a new database instead.",
         "useCleanFile" => {
             "Export the database again as an archive with Export Database…, or with pg_dump --clean, or import the file into a new database."
         }
