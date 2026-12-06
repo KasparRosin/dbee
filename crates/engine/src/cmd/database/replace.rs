@@ -4,8 +4,9 @@
 //!
 //! The transaction first takes the locks of what the file replaces ([`hold`]): another session
 //! that writes to those tables or uses those sequences makes the import wait, saying so, and its
-//! rows never stay beside the file's. With `confirmed`, the import then reads again what
-//! `inspectFile` showed and refuses when it is not the same.
+//! rows never stay beside the file's. The import then reads again what `inspectFile` showed
+//! (`confirmed`, required: a replace without it is refused before anything is read) and refuses
+//! when it is not the same.
 //!
 //! Before anything changes, the file is read once for the tables its `INSERT` and `COPY`
 //! statements name. They go into one schema, the import's `schema` (else the connection's
@@ -58,8 +59,8 @@ pub(super) struct Replace {
     pub path: PathBuf,
     /// The schema the rows go into; `None`: the connection's `current_schema()`.
     pub schema: Option<String>,
-    /// The token of the inspection the user confirmed (`replaces.token`); `None`: no check.
-    pub confirmed: Option<String>,
+    /// The token of the inspection the user confirmed (`replaces.token`).
+    pub confirmed: String,
     /// Where `pg_restore` is looked for, for an archive; `None` when the connection is gone.
     pub restore: Option<super::import::Restore>,
     /// The tables picked from an archive; `None`: all of it.
@@ -282,13 +283,11 @@ async fn locked(
     }
     hold::take(conn, &steps, stop, progress).await?;
     let p = plan_rows(conn, schema, named).await?;
-    if let Some(token) = &plan.confirmed {
-        let now = match super::inspect::replaces(conn, &plan.path, compressed, Some(schema.to_owned())).await {
-            Some(r) => Some(hold::stamped(r, &plan.path).await),
-            None => None,
-        };
-        hold::confirm(token, now)?;
-    }
+    let now = match super::inspect::replaces(conn, &plan.path, compressed, Some(schema.to_owned())).await {
+        Some(r) => Some(hold::stamped(r, &plan.path).await),
+        None => None,
+    };
+    hold::confirm(&plan.confirmed, now)?;
     Ok(p)
 }
 
@@ -478,6 +477,13 @@ pub(super) fn refused(objects: Vec<Dependent>, code: &str, why: String) -> Faile
     Failed::from(DatabaseError::ReplaceRefused { objects, what_to_do: what }.into_error(format!("{why}; nothing was imported.")))
 }
 
+/// The refusal of a replace called without `confirmed`: it runs only what an inspection of the
+/// file showed.
+pub(super) fn not_inspected() -> EngineError {
+    let why = "A replace runs only what an inspection of the file showed, and this one was not given it: inspect the file first, then import it with what the inspection answered; nothing was imported.";
+    DatabaseError::ReplaceRefused { objects: Vec::new(), what_to_do: Words::new("inspectFirst", what_to_do("inspectFirst")) }.into_error(why.to_owned())
+}
+
 /// What the user can do about a refused replace of `code`.
 fn what_to_do(code: &str) -> &'static str {
     match code {
@@ -489,6 +495,9 @@ fn what_to_do(code: &str) -> &'static str {
         "rowsKept" => "Disable the trigger that keeps the rows, import again, then enable it.",
         "exportDependents" => "Export those objects together with the rest, or drop them first; then inspect the file again.",
         "importIntoNew" => "Import the file into a new database instead.",
+        "inspectFirst" => {
+            "Inspect the file with database.inspectFile (the same path, schema and tables), then import it again with its replaces.token as confirmed."
+        }
         "useCleanFile" => {
             "Export the database again as an archive with Export Database…, or with pg_dump --clean, or import the file into a new database."
         }

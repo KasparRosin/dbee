@@ -349,8 +349,40 @@ fn new_database(server: &'static Server) -> (String, std::sync::MutexGuard<'stat
     (name, one, guard)
 }
 
+/// `params` of `database.import`, with a replace's `confirmed` set as the window sets it: the
+/// token of `database.inspectFile` of the same path, schema and tables, run now. A file the
+/// inspection gives no token for gets one that matches nothing, so that the replace answers its
+/// own refusal or failure.
+fn confirmed(s: &mut TestSession, mut params: Json) -> Json {
+    if params["into"] != "replace" || params.get("confirmed").is_some() {
+        return params;
+    }
+    let mut ask = json!({ "path": params["path"] });
+    for key in ["connection", "schema", "tables"] {
+        if let Some(v) = params.get(key) {
+            ask[key] = v.clone();
+        }
+    }
+    let said = s.run_blocking("database.inspectFile", ask, T).ok();
+    let token = said.and_then(|f| f["replaces"]["token"].as_str().map(str::to_owned)).unwrap_or_else(|| "no inspection".to_owned());
+    params["confirmed"] = json!(token);
+    params
+}
+
+/// `database.import` with `params`, a replace confirmed by [`confirmed`].
+fn import(s: &mut TestSession, params: Json) -> Result<Json, dbee_engine::EngineError> {
+    let params = confirmed(s, params);
+    s.run_blocking("database.import", params, T)
+}
+
+/// `database.import` with `params` started, a replace confirmed by [`confirmed`].
+fn execute_import(s: &mut TestSession, params: Json) -> Result<dbee_engine::Outcome, dbee_engine::EngineError> {
+    let params = confirmed(s, params);
+    s.execute("database.import", params)
+}
+
 fn import_err(s: &mut TestSession, params: Json) -> dbee_engine::EngineError {
-    match s.run_blocking("database.import", params, T) {
+    match import(s, params) {
         Ok(v) => panic!("imported: {v}"),
         Err(e) => e,
     }
@@ -1148,8 +1180,7 @@ fn own_rows_files_replace_the_rows_of_their_tables() {
         // A file of rows sets no sequence: the catalog is compared with the one after the change.
         let (other, catalog) = (rows_of(server, &src, "sc.other"), catalog_of(server, &src));
         for f in &files {
-            let done = s
-                .run_blocking("database.import", json!({ "path": f, "into": "replace", "schema": "sc" }), T)
+            let done = import(&mut s, json!({ "path": f, "into": "replace", "schema": "sc" }))
                 .unwrap_or_else(|e| panic!("{} {}: {e} [{}] {}", server.name, f.display(), e.code(), e.data()));
             assert_eq!((&done["into"], &done["schema"]), (&json!("replace"), &json!("sc")), "{done}");
             assert_eq!(done["tables"].as_array().map(Vec::len), Some(1), "{done}");
@@ -1164,8 +1195,7 @@ fn own_rows_files_replace_the_rows_of_their_tables() {
         let (before, other_before, catalog) = (all(), rows_of(server, &src, "sc.other"), catalog_of(server, &src));
         change(server);
         psql_on(server, &src, "SELECT setval('sc.\"x\"\"; DROP TABLE sc.t; --_n_seq\"', 500)");
-        let done = s
-            .run_blocking("database.import", json!({ "path": path, "into": "replace", "schema": "sc" }), T)
+        let done = import(&mut s, json!({ "path": path, "into": "replace", "schema": "sc" }))
             .unwrap_or_else(|e| panic!("{} pg_dump: {e} [{}] {}", server.name, e.code(), e.data()));
         assert_eq!(done["tables"].as_array().map(Vec::len), Some(4), "{done}");
         assert_eq!((all(), rows_of(server, &src, "sc.other")), (before, other_before), "{}: pg_dump --data-only", server.name);
@@ -1293,7 +1323,7 @@ fn a_cancel_or_a_lost_connection_during_a_replace_changes_nothing() {
         let path = file(&s, "big.sql");
         copy_file(&path, "sc.big", 3_000_000);
         for (when, how) in [("DELETE", "cancel"), ("DELETE", "terminate"), ("COPY", "cancel"), ("COPY", "terminate")] {
-            let job = match s.execute("database.import", json!({ "path": path, "into": "replace", "schema": "sc" })) {
+            let job = match execute_import(&mut s, json!({ "path": path, "into": "replace", "schema": "sc" })) {
                 Ok(dbee_engine::Outcome::Started(job)) => job,
                 other => panic!("not started: {other:?}"),
             };
@@ -1359,7 +1389,7 @@ fn row_security_and_triggers_on_a_replaced_table() {
         );
         let other = s.run_blocking("database.inspectFile", json!({ "path": files[0] }), T).unwrap();
         assert_eq!(other["replaces"]["schema"], "public", "the connection's schema when none is asked: {other}");
-        s.run_blocking("database.import", json!({ "path": files[0], "into": "replace", "schema": "sc" }), T)
+        import(&mut s, json!({ "path": files[0], "into": "replace", "schema": "sc" }))
             .unwrap_or_else(|e| panic!("{}: {e} [{}] {}", server.name, e.code(), e.data()));
         assert_eq!(rows_of(server, &src, "sc.r"), "(1,one) | (2,two) | (3,three)", "{}", server.name);
         let audit = "SELECT string_agg(what || id, ',' ORDER BY what, id) FROM sc.audit";
@@ -1402,7 +1432,7 @@ fn a_circle_of_foreign_keys_is_replaced_together() {
         let end = "-- dbee rows export complete\n";
         std::fs::write(&path, format!("{}{}", a.strip_suffix(end).unwrap(), b.lines().skip(1).map(|l| format!("{l}\n")).collect::<String>()))
             .unwrap();
-        s.run_blocking("database.import", json!({ "path": path, "into": "replace", "schema": "sc" }), T)
+        import(&mut s, json!({ "path": path, "into": "replace", "schema": "sc" }))
             .unwrap_or_else(|e| panic!("{}: {e} [{}] {}", server.name, e.code(), e.data()));
         assert_eq!(both(), before, "{}", server.name);
         assert_eq!(catalog_of(server, &src), catalog, "{}: the keys are back as they were", server.name);
@@ -1594,7 +1624,7 @@ fn a_replace_sets_its_sequences_with_its_rows_or_not_at_all() {
         .unwrap();
         for how in ["cancel", "terminate"] {
             let held = Holder::new(server, &src, &["BEGIN", "ALTER SEQUENCE sc.s2 INCREMENT BY 1"]);
-            let job = match s.execute("database.import", json!({ "path": path, "into": "replace", "schema": "sc" })) {
+            let job = match execute_import(&mut s, json!({ "path": path, "into": "replace", "schema": "sc" })) {
                 Ok(dbee_engine::Outcome::Started(job)) => job,
                 other => panic!("not started: {other:?}"),
             };
@@ -1628,7 +1658,7 @@ fn a_replace_sets_its_sequences_with_its_rows_or_not_at_all() {
             ),
         )
         .unwrap();
-        s.run_blocking("database.import", json!({ "path": path, "into": "replace", "schema": "sc" }), T)
+        import(&mut s, json!({ "path": path, "into": "replace", "schema": "sc" }))
             .unwrap_or_else(|e| panic!("{}: {e} [{}] {}", server.name, e.code(), e.data()));
         assert_eq!(sequences_of(server, &src), "sc.down=-20:true sc.five=40:true sc.s1=500:true sc.s2=7:false", "{}", server.name);
         let next = "SELECT nextval('sc.s1') || ',' || nextval('sc.s2') || ',' || nextval('sc.down') || ',' || nextval('sc.five')";
@@ -1698,8 +1728,7 @@ fn a_replace_empties_exactly_the_relations_it_names() {
             let said = s.run_blocking("database.inspectFile", json!({ "path": path, "schema": "sc" }), T).unwrap();
             if code.is_empty() {
                 assert_eq!(said["replaces"]["rowsOf"], json!(emptied), "{} case {i}: said before: {said}", server.name);
-                let done = s
-                    .run_blocking("database.import", json!({ "path": path, "into": "replace", "schema": "sc" }), T)
+                let done = import(&mut s, json!({ "path": path, "into": "replace", "schema": "sc" }))
                     .unwrap_or_else(|e| panic!("{} case {i}: {e} [{}] {}", server.name, e.code(), e.data()));
                 assert_eq!(done["replaced"]["rowsOf"], json!(emptied), "{} case {i}: {done}", server.name);
             } else {
@@ -1890,8 +1919,7 @@ fn a_clean_dump_replaces_the_open_database() {
             assert_eq!(r["rowsOf"], json!(["sc.c", "sc.p"]), "{said}");
             assert_eq!(r["triggers"], json!([{ "table": "sc.p", "name": "stamp" }]), "{said}");
             assert_eq!(r["refused"], json!([]), "{said}");
-            let done = s
-                .run_blocking("database.import", json!({ "path": path, "into": "replace" }), T)
+            let done = import(&mut s, json!({ "path": path, "into": "replace" }))
                 .unwrap_or_else(|e| panic!("{} {extra:?}: {e} [{}] {}", server.name, e.code(), e.data()));
             assert_eq!(done["into"], "replace", "{done}");
             let made = done["replaced"]["objects"].to_string();
@@ -1979,7 +2007,7 @@ fn a_cancel_or_a_lost_connection_during_a_whole_replace_changes_nothing() {
         let before = whole_of(server, &src);
         for how in ["cancel", "terminate"] {
             let holder = Holder::new(server, &src, &["BEGIN", "SELECT count(*) FROM sc.c"]);
-            let job = match s.execute("database.import", json!({ "path": path, "into": "replace" })) {
+            let job = match execute_import(&mut s, json!({ "path": path, "into": "replace" })) {
                 Ok(dbee_engine::Outcome::Started(job)) => job,
                 other => panic!("not started: {other:?}"),
             };
@@ -2155,7 +2183,7 @@ fn a_whole_replace_keeps_an_overload_the_file_does_not_make() {
         let dumped = whole_of(server, &src);
         psql_on(server, &src, "CREATE FUNCTION sc.f(x text) RETURNS text LANGUAGE sql AS 'SELECT x || x'");
         let other = |server: &Server| psql_on(server, &src, "SELECT sc.f('ab'::text)");
-        s.run_blocking("database.import", json!({ "path": path, "into": "replace" }), T)
+        import(&mut s, json!({ "path": path, "into": "replace" }))
             .unwrap_or_else(|e| panic!("{}: {e} [{}] {}", server.name, e.code(), e.data()));
         assert_eq!(other(server), "abab", "{}", server.name);
         psql_on(server, &src, "DROP FUNCTION sc.f(text)");
@@ -2201,7 +2229,7 @@ fn identity_columns_replace_from_a_real_clean_dump() {
             psql_on(server, &src, sql);
         }
         assert_ne!(whole_of(server, &src), dumped);
-        s.run_blocking("database.import", json!({ "path": path, "into": "replace" }), T)
+        import(&mut s, json!({ "path": path, "into": "replace" }))
             .unwrap_or_else(|e| panic!("{}: {e} [{}] {}", server.name, e.code(), e.data()));
         assert_eq!(whole_of(server, &src), dumped, "{}", server.name);
     }
@@ -2270,7 +2298,7 @@ fn real_dumps_of_many_kinds_replace_and_equal_the_dumped_state() {
             for sql in RICH_CHANGES {
                 psql_on(server, &src, sql);
             }
-            s.run_blocking("database.import", json!({ "path": path, "into": "replace" }), T)
+            import(&mut s, json!({ "path": path, "into": "replace" }))
                 .unwrap_or_else(|e| panic!("{} {args:?}: {e} [{}] {}", server.name, e.code(), e.data()));
             assert_eq!(whole_of(server, &src), dumped, "{} {args:?}", server.name);
         }
@@ -2410,7 +2438,7 @@ fn a_dump_without_drops_that_fails_or_is_cancelled_changes_nothing() {
         assert!(e.to_string().contains("operator"), "{e}");
         assert_eq!((whole_of(server, &src), more_of(server, &src)), before, "{} operator", server.name);
         let holder = Holder::new(server, &src, &["BEGIN", "SELECT last_value FROM sc.p_id_seq"]);
-        let job = match s.execute("database.import", json!({ "path": path, "into": "replace" })) {
+        let job = match execute_import(&mut s, json!({ "path": path, "into": "replace" })) {
             Ok(dbee_engine::Outcome::Started(job)) => job,
             other => panic!("not started: {other:?}"),
         };
@@ -2437,7 +2465,7 @@ fn a_file_with_drops_of_its_own_gets_none_from_dbee() {
         std::fs::write(&path, at_end(&text, "CREATE TABLE sc.extra (x int);")).unwrap();
         let said = facts(&mut s, &path);
         assert!(said["replaces"]["objects"].as_array().unwrap().contains(&json!("sc.extra")), "{said}");
-        s.run_blocking("database.import", json!({ "path": path, "into": "replace" }), T)
+        import(&mut s, json!({ "path": path, "into": "replace" }))
             .unwrap_or_else(|e| panic!("{}: {e} [{}] {}", server.name, e.code(), e.data()));
         assert_eq!(psql_on(server, &src, "SELECT count(*) FROM sc.extra"), "0", "{}", server.name);
         // Made again, the file's CREATE of it fails: dbee did not drop it.
@@ -2465,7 +2493,7 @@ fn says_it_waits(s: &TestSession) -> String {
 
 /// The job a started command answers.
 fn started(s: &mut TestSession, params: Json) -> dbee_engine::JobId {
-    match s.execute("database.import", params) {
+    match execute_import(s, params) {
         Ok(dbee_engine::Outcome::Started(job)) => job,
         other => panic!("not started: {other:?}"),
     }
@@ -2706,7 +2734,7 @@ fn the_newest_archive_replaces_a_database_on_14() {
     for sql in WHOLE_CHANGES {
         psql_on(old, &src, sql);
     }
-    s.run_blocking("database.import", json!({ "path": path, "into": "replace" }), T).unwrap_or_else(|e| panic!("{e} [{}] {}", e.code(), e.data()));
+    import(&mut s, json!({ "path": path, "into": "replace" })).unwrap_or_else(|e| panic!("{e} [{}] {}", e.code(), e.data()));
     assert_eq!(whole_of(old, &src), dumped);
 }
 
@@ -2863,7 +2891,7 @@ fn whatever_befalls_either_pg_restore_run_the_database_stays_as_it_was() {
         }
         let tools = counting_restore(server, &archive, "cat \"$d/first.sql\"\n");
         let mut s = stub_session(server, &src, tools.clone(), &home);
-        s.run_blocking("database.import", json!({ "path": archive, "into": "replace" }), T)
+        import(&mut s, json!({ "path": archive, "into": "replace" }))
             .unwrap_or_else(|e| panic!("{}: {e} [{}] {}", server.name, e.code(), e.data()));
         assert_eq!(std::fs::read_to_string(tools.join("count")).unwrap().trim(), "2", "{}", server.name);
         assert_eq!(whole_of(server, &src), dumped, "{}", server.name);
@@ -3130,7 +3158,7 @@ fn an_open_tab_of_a_replaced_table_shows_the_files_rows() {
         assert_eq!(cells(&mut s), json!([["1", "old"]]), "{}", server.name);
         let path = file(&s, "notes.sql");
         std::fs::write(&path, "-- dbee rows export (PostgreSQL)\nINSERT INTO \"notes\" (\"id\", \"b\") VALUES\n  (CAST('20' AS integer), CAST('new' AS text));\n-- dbee rows export complete\n").unwrap();
-        s.run_blocking("database.import", json!({ "path": path, "into": "replace", "schema": "sc" }), T)
+        import(&mut s, json!({ "path": path, "into": "replace", "schema": "sc" }))
             .unwrap_or_else(|e| panic!("{}: {e} [{}] {}", server.name, e.code(), e.data()));
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         while cells(&mut s) != json!([["20", "new"]]) {
@@ -3208,7 +3236,7 @@ fn a_whole_replace_refuses_whatever_a_drop_takes_along_of_any_class() {
                 }
                 None => {
                     assert_eq!(listed, Vec::<Json>::new(), "{} {what}: {said}", server.name);
-                    s.run_blocking("database.import", json!({ "path": path, "into": "replace" }), T)
+                    import(&mut s, json!({ "path": path, "into": "replace" }))
                         .unwrap_or_else(|e| panic!("{} {what}: {e} [{}] {}", server.name, e.code(), e.data()));
                     assert_eq!(whole_of(server, &src), dumped, "{} {what}", server.name);
                     assert_eq!(pubs(server, &src), before.2, "{} {what}: the publication holds the same tables", server.name);
@@ -3244,7 +3272,7 @@ fn a_view_owned_by_another_role_does_not_fail_the_replace() {
         ] {
             psql_on(server, &src, &sql);
         }
-        s.run_blocking("database.import", json!({ "path": path, "into": "replace" }), T)
+        import(&mut s, json!({ "path": path, "into": "replace" }))
             .unwrap_or_else(|e| panic!("{}: {e} [{}] {}", server.name, e.code(), e.data()));
         assert_eq!(whole_of(server, &src), dumped, "{}", server.name);
     }
@@ -3287,8 +3315,7 @@ fn a_partitioned_table_with_a_key_replaces_from_a_real_clean_dump() {
             let objects = e.data()["objects"].as_array().cloned().unwrap_or_default();
             assert!(objects.iter().any(|o| o["schema"] == "sc2" && o["name"] == "pt3"), "{} {extra:?}: {}", server.name, e.data());
             assert_eq!(whole_of(server, &src), before, "{} {extra:?}: a refused replace changes nothing", server.name);
-            let done = s
-                .run_blocking("database.import", json!({ "path": path, "into": "replace" }), T)
+            let done = import(&mut s, json!({ "path": path, "into": "replace" }))
                 .unwrap_or_else(|e| panic!("{} {extra:?}: {e} [{}] {}", server.name, e.code(), e.data()));
             assert_eq!(whole_of(server, &src), dumped, "{} {extra:?}", server.name);
             let left = done["replaced"]["leftOut"].as_array().cloned().unwrap_or_else(|| panic!("no leftOut: {done}"));
@@ -3412,7 +3439,7 @@ fn a_replace_without_an_inspection_s_token_is_refused() {
             ("archive", json!({ "path": archive, "into": "replace" })),
             ("picked", json!({ "path": archive, "into": "replace", "tables": [{ "schema": "keep", "table": "k" }] })),
         ] {
-            let e = import_err(&mut s, params);
+            let e = s.run_blocking("database.import", params, T).expect_err("replaced without a token");
             assert_eq!(
                 (e.code(), e.data()["whatToDo"]["code"].as_str()),
                 ("replaceRefused", Some("inspectFirst")),
@@ -3598,7 +3625,7 @@ fn another_role_s_operators_in_public_never_run_in_dbee_s_reads() {
     s.run_blocking("database.import", json!({ "path": path, "into": "replace", "confirmed": said["replaces"]["token"] }), T)
         .unwrap_or_else(|e| panic!("{e} [{}] {}", e.code(), e.data()));
     ran("a whole replace");
-    s.run_blocking("database.import", json!({ "path": rows, "into": "replace", "schema": "sc" }), T)
+    import(&mut s, json!({ "path": rows, "into": "replace", "schema": "sc" }))
         .unwrap_or_else(|e| panic!("{e} [{}] {}", e.code(), e.data()));
     ran("a rows replace");
 }
@@ -3753,7 +3780,7 @@ fn an_open_tab_shows_the_columns_a_whole_replace_made() {
         common::open_table(&mut s, "sc", "t");
         let cells = |s: &mut TestSession| common::run(s, "table.read", json!({}))["rows"].clone();
         assert_eq!(cells(&mut s), json!([["1", "old", "bee"]]), "{}", server.name);
-        s.run_blocking("database.import", json!({ "path": path, "into": "replace" }), T)
+        import(&mut s, json!({ "path": path, "into": "replace" }))
             .unwrap_or_else(|e| panic!("{}: {e} [{}] {}", server.name, e.code(), e.data()));
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         while cells(&mut s) != json!([["1", "file", "5"]]) {

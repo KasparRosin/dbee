@@ -17,8 +17,8 @@
 //! no `CASCADE`, so the server refuses the same, inside the transaction, should the catalog
 //! change between the check and the run. Ownership and grants are not set (Keep owners is off):
 //! the objects made again belong to the importing account. Before the first DROP the transaction
-//! locks the tables the file replaces, saying what it waits for, and, with
-//! `confirmed`, compares what `inspectFile` showed. A `--clean` dump drops each partition's copy
+//! locks the tables the file replaces, saying what it waits for, and compares what
+//! `inspectFile` showed (`confirmed`). A `--clean` dump drops each partition's copy
 //! of its parent's key (and an index attached to its parent's) on its own, which the server
 //! refuses (42P16) and which the DROP of the partition takes along anyway: the catalog names those
 //! parts (a constraint not the table's own and inherited, an attached index, of a table the file
@@ -330,13 +330,11 @@ async fn locked(
     }
     super::hold::take(conn, &steps, stop, progress).await?;
     no_outside_dependents(conn, made).await?;
-    if let Some(token) = &plan.confirmed {
-        let now = match crate::cmd::database::inspect::whole_replaces_of(conn, file).await {
-            Some(r) => Some(super::hold::stamped(crate::cmd::database::inspect::with_picked(r, picked), &plan.path).await),
-            None => None,
-        };
-        super::hold::confirm(token, now)?;
-    }
+    let now = match crate::cmd::database::inspect::whole_replaces_of(conn, file).await {
+        Some(r) => Some(super::hold::stamped(crate::cmd::database::inspect::with_picked(r, picked), &plan.path).await),
+        None => None,
+    };
+    super::hold::confirm(&plan.confirmed, now)?;
     let gone = gone(conn, &tables_of(conn, made).await?, &file.parts).await?;
     Ok((existing(conn, made).await?, inherited(conn, made).await?, gone))
 }
