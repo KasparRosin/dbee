@@ -1943,6 +1943,51 @@ fn no_transfer_starts_on_a_connection_being_replaced() {
     let _ = s.jobs.stop(job);
 }
 
+/// One OPEN at a time: while an OPEN of another database runs, a second `connection.openDatabase`
+/// answers `busy`, so the first's connection stays the
+/// one held back from new transfers until that OPEN ends.
+#[test]
+fn a_second_open_while_one_replaces_a_connection_is_busy() {
+    let mut s = m4_session(false);
+    let id = s.state.connections[0].id;
+    let job = s.spawn_attempt(crate::cmd::connection::OPEN, |stop| async move {
+        stop.stopped().await;
+        let apply: crate::Apply = Box::new(|_: &mut Session| Ok(crate::cmd::ignored()));
+        apply
+    });
+    s.state.reopening = Some((job, id));
+    let e = s.execute("connection.openDatabase", json!({ "connection": id, "database": "other", "force": true })).err().unwrap();
+    assert_eq!(e.code(), "busy", "{e}");
+    assert_eq!(s.state.reopening, Some((job, id)));
+    let gated = crate::transfers::side::SideConnect::of(&s, id).err().is_some_and(|e| e.code() == "busy");
+    assert!(gated, "the first OPEN's connection is still held back");
+    let _ = s.jobs.stop(job);
+}
+
+/// A MySQL-family `database.export` of rows only opens no side connection of the engine's (the
+/// tool connects itself, and needs no control connection), and is held back all the same while an OPEN replaces its connection; so is every
+/// other engine's.
+#[test]
+fn a_database_export_waits_while_its_connection_is_being_replaced() {
+    for kind in [dbee_config::DbKind::MySql, dbee_config::DbKind::MariaDb, dbee_config::DbKind::Postgres] {
+        let mut s = m4_session(false);
+        s.state.connections[0].config.kind = kind;
+        let id = s.state.connections[0].id;
+        let job = s.spawn_attempt(crate::cmd::connection::OPEN, |stop| async move {
+            stop.stopped().await;
+            let apply: crate::Apply = Box::new(|_: &mut Session| Ok(crate::cmd::ignored()));
+            apply
+        });
+        s.state.reopening = Some((job, id));
+        let path = std::env::temp_dir().join(format!("dbee-never-written-{}.sql", std::process::id()));
+        let e = s.execute("database.export", json!({ "connection": id, "path": path, "format": "sql", "what": "data" })).err().unwrap();
+        assert_eq!(e.code(), "busy", "{kind:?}: {e}");
+        assert!(e.to_string().contains("in place of this one"), "{kind:?}: {e}");
+        assert!(!path.exists());
+        let _ = s.jobs.stop(job);
+    }
+}
+
 /// A confirmation that covers fewer losses than are pending when it arrives answers again with
 /// the whole list and stops nothing.
 #[test]

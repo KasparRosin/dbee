@@ -613,6 +613,8 @@ fn export(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
         });
         return open_dialog(s, "exportDatabase", data);
     }
+    // Whether or not the export opens a connection of dbee's, it is a transfer of this connection.
+    crate::transfers::side::not_being_replaced(s, id)?;
     let what = p::opt_one_of(params, "what", &["both", "structure", "data"])?;
     let format = p::opt_one_of(params, "format", &["archive", "sql"])?;
     let tables = tables_param(params, "tables")?;
