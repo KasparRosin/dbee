@@ -321,6 +321,9 @@ pub(crate) struct View {
     pub ran: u64,
     /// When the close question last asked the engine for its losses, and [`View::ran`] then.
     pub losses_asked: Option<(u64, Instant)>,
+    /// Each running query export's job and the result it was started from, as the tab showed
+    /// it then: EXPORT ROWS SHOWN offers those rows only.
+    pub exported_from: Vec<(JobId, Option<Shown>)>,
 }
 
 impl View {
@@ -339,6 +342,7 @@ impl View {
             sent_database: None,
             ran: 0,
             losses_asked: None,
+            exported_from: Vec::new(),
             imports: std::collections::HashMap::new(),
             notices: VecDeque::new(),
             notices_dropped: 0,
@@ -956,6 +960,7 @@ impl DbeeApp {
         // The params are kept to run the command again after a dialog.
         match self.run(command, params.clone()) {
             Ok(Outcome::Started(job)) => {
+                self.bind_export(job, command, &params);
                 self.ui_jobs.push(UiJob { job, command, params, origin, ending });
                 if let Origin::Form(_) = origin {
                     connections::started(self, job, command);
@@ -1036,6 +1041,7 @@ impl DbeeApp {
     pub(crate) fn start_or_refused(&mut self, command: &'static str, params: Json) -> Result<Option<JobId>, EngineError> {
         match self.run(command, params.clone()) {
             Ok(Outcome::Started(job)) => {
+                self.bind_export(job, command, &params);
                 self.ui_jobs.push(UiJob { job, command, params, origin: Origin::Menu, ending: None });
                 Ok(Some(job))
             }
@@ -1044,6 +1050,15 @@ impl DbeeApp {
                 Ok(None)
             }
             Err(e) => Err(e),
+        }
+    }
+
+    /// A query export that started as `job` keeps the result its `params` name, as the tab shows
+    /// it now: EXPORT ROWS SHOWN on its failure offers those rows, never a later run's.
+    fn bind_export(&mut self, job: JobId, command: &str, params: &Json) {
+        if command == "query.export" {
+            let shown = Shown::of(self.session.state(), params);
+            self.view.exported_from.push((job, shown));
         }
     }
 
@@ -1071,6 +1086,7 @@ impl DbeeApp {
 
     /// The outcome of a command [`DbeeApp::start`] ran (`job` when it ran as one).
     fn outcome(&mut self, command: &'static str, params: Json, origin: Origin, job: Option<JobId>, result: Result<Json, EngineError>) {
+        let from = job.and_then(|j| self.view.exported_from.iter().position(|(k, _)| *k == j)).map(|i| self.view.exported_from.swap_remove(i).1);
         if let Err(e) = &result {
             log::debug!("command {command} from the UI: {}", e.code());
         }
@@ -1116,15 +1132,19 @@ impl DbeeApp {
             )
         {
             if let Some(mut notice) = notice {
-                // A new PostgreSQL database opens in this window: the connection the import ran
-                // on, its database changed; OPEN goes once another connection is the open one.
+                // A new PostgreSQL database or SQLite file opens in this window: the connection the
+                // import ran on, its database changed; OPEN goes once another connection is the open one.
                 let kind = |c: ConnectionId| self.session.state().connection(Which::Id(c)).map(|c| c.config.kind);
                 if let Some((on, open)) = open_after(command, &params, &result, kind) {
                     notice = notice.action("Open", "connection.openDatabase", open).on(on);
                 }
-                // EXPORT ROWS SHOWN exports the result the tab shows now, and goes with it.
+                // EXPORT ROWS SHOWN exports the result the export started from, while the tab
+                // still shows it, and goes with it; none when the tab shows another by now.
                 if command == "query.export" && notice.action.as_ref().is_some_and(|a| a.params["rows"] == "shown") {
-                    notice.of = Shown::of(self.session.state(), &params);
+                    match from.flatten().filter(|of| of.still(self.session.state())) {
+                        Some(of) => notice.of = Some(of),
+                        None => notice.action = None,
+                    }
                 }
                 self.post_afresh(notice);
             }

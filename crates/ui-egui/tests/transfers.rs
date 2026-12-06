@@ -1632,6 +1632,30 @@ fn the_rows_shown_offer_goes_when_the_tab_runs_again() {
     assert!(!path.exists(), "no file written");
 }
 
+/// EXPORT ROWS SHOWN is bound to the result the export started from: when the tab runs again
+/// while the export runs and the export then fails, its notice offers nothing, since the rows the
+/// tab shows now are not the ones the export was asked for.
+#[test]
+fn the_rows_shown_offer_is_bound_when_the_export_starts() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = ran(db, "select id from shop.orders order by id limit 3");
+    ui.execute("test.fakeTransfer", json!({ "ms": 60000, "fail": { "code": "server", "afterMs": 3000 } }));
+    query_dialog(&mut ui);
+    let path = ui.home.home.join("bound.csv");
+    type_file(&mut ui, &path);
+    ui.click("dialog-ok");
+    ui.until("the export running", |ui| !transfers(ui).is_empty());
+    ui.execute("query.setText", json!({ "text": "select 2 as other" }));
+    ui.execute("query.run", json!({}));
+    ui.until("the other result", |ui| {
+        ui.document()["query"]["running"].is_null() && ui.document()["query"]["results"][0]["columns"][0]["name"] == json!("other")
+    });
+    assert!(!transfers(&mut ui).is_empty(), "the export still runs when the tab shows the other result");
+    ui.until("the failure's notice", |ui| transfers(ui).is_empty() && ui.tag("notice").is_some());
+    ui.frame();
+    assert!(ui.tag("notice-action").is_none(), "no offer of rows the export was not asked for: {:?}", ui.tag("notice-action"));
+}
+
 /// An export refused at once for a reason that is not FILE's (another export started meanwhile)
 /// closes its dialog and says why in a notice that stays until closed: the dialog the user was
 /// reading is gone, so its words must not go by themselves.
