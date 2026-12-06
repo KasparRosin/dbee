@@ -500,3 +500,49 @@ fn control_connection_killed_during_the_load_leaves_nothing() {
         assert_eq!(s.inspect()["transfers"], json!([]));
     }
 }
+
+/// Files that try to make the server read quotes or bytes otherwise than dbee's check of the file
+/// does, so that a trigger or an event the check reads as harmless reaches another database:
+/// each is refused or stopped, the other database keeps its row, and no database is left.
+#[test]
+fn a_file_cannot_make_the_server_read_it_otherwise_than_the_check() {
+    require_testdb!();
+    for server in servers() {
+        let mut s = on(server);
+        let (n, _drop, _one) = names(server, 2);
+        let (live, new) = (&n[0], &n[1]);
+        dbee_testkit::mysql(server, &format!("CREATE DATABASE `{live}`; CREATE TABLE `{live}`.keep (a INT); INSERT INTO `{live}`.keep VALUES (7);"))
+            .unwrap();
+        let trigger = format!("CREATE TABLE t (a INT);\nCREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW DELETE FROM \"{live}\".\"keep\";\nINSERT INTO t VALUES (1);\n");
+        let event = format!("CREATE TABLE t (a INT);\nCREATE EVENT ev ON SCHEDULE AT CURRENT_TIMESTAMP DO DELETE FROM \"{live}\".\"keep\";\n");
+        let files = [
+            // The mode laundered through a user variable, as the merge gate's file did.
+            format!("SET @X='ANSI_QUOTES';\nSET SQL_MODE=@X;\n{trigger}"),
+            format!("SET @X='ANSI_QUOTES';\nSET SQL_MODE=@X;\n{event}"),
+            format!("SET @X='ANSI_QUOTES';\nSET @@SESSION.sql_mode=@X;\n{trigger}"),
+            format!("SET @X='ANSI_QUOTES';\nSET @a = 1, sql_mode = @X;\n{trigger}"),
+            format!("/*!40101 SET @X='ANSI,NO_BACKSLASH_ESCAPES' */;\n/*!40101 SET SQL_MODE=@X */;\n{trigger}"),
+            // A tool's own variable name, given another value than the setting it saves.
+            format!("SET @OLD_SQL_MODE='ANSI_QUOTES';\nSET SQL_MODE=@OLD_SQL_MODE;\n{trigger}"),
+            format!("SET @OLD_SQL_MODE=@@SQL_MODE;\nSET @OLD_SQL_MODE='ANSI_QUOTES';\nSET SQL_MODE=@OLD_SQL_MODE;\n{trigger}"),
+            // A client character set in which a byte 0x5C can end a character.
+            "SET @c='gbk';\nSET character_set_client=@c;\nCREATE TABLE t (a INT);\n".to_owned(),
+            // A version-gated comment the server skips (its version is above every server's) whose
+            // quote the check would read as opening a string that hides the rest of the body.
+            format!("CREATE TABLE t (a INT);\nDELIMITER ;;\nCREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW BEGIN SET @a = 1 /*!99999 ' */; DELETE FROM `{live}`.keep; -- ' */;\nEND ;;\nDELIMITER ;\nINSERT INTO t VALUES (1);\n"),
+            // Names written as double-quoted strings where only a name stands.
+            format!("CREATE TABLE t (a INT);\nDELIMITER ;;\nCREATE PROCEDURE p() BEGIN DELETE FROM \"{live}\".\"keep\"; END ;;\nDELIMITER ;\n"),
+        ];
+        for (k, body) in files.iter().enumerate() {
+            let path = file(&s, &format!("reading{k}.sql"));
+            std::fs::write(&path, mysqldump_file(body)).unwrap();
+            let before = databases(server);
+            let r = import(&mut s, &path, new);
+            std::thread::sleep(Duration::from_millis(1_500));
+            assert_eq!(dbee_testkit::mysql(server, &format!("SELECT a FROM `{live}`.keep")).unwrap(), "7\n", "{} file {k}: {r:?}", server.name);
+            let e = r.map(|done| panic!("{} file {k}: imported {done}", server.name)).unwrap_err();
+            assert!(matches!(e.code(), "dumpRefused" | "server"), "{} file {k}: {e} {}", server.name, e.data());
+            assert_eq!(databases(server), before, "{} file {k}: no database is left", server.name);
+        }
+    }
+}

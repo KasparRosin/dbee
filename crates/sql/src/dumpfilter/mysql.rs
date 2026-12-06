@@ -2,10 +2,18 @@
 //! for a load into a database of its own (the load connection's current database).
 //!
 //! Each statement is read with the crate's lexer as the server reads it under the quoting the
-//! load keeps (`ANSI_QUOTES` and `NO_BACKSLASH_ESCAPES` off: a `sql_mode` that turns either on is
-//! refused, so the server and this filter always read quotes alike). The text of an executable
-//! comment (`/*!50003 … */`, `/*M!100616 … */`) is read as code, as if every version gate were
-//! open: the stricter reading.
+//! load keeps: `ANSI_QUOTES` and `NO_BACKSLASH_ESCAPES` off, and a client character set in which
+//! a byte below 0x80 is always that ASCII character ([`READ_CHARSETS`]). Three things keep the
+//! server on that reading. The settings of how text is read ([`READING_SETTINGS`]) are set only
+//! from a literal this filter reads and judges, or from a user variable that saved that same
+//! setting (`SET @OLD_SQL_MODE=@@SQL_MODE` … `SET SQL_MODE=@OLD_SQL_MODE`), as the tools write; a
+//! body may not set them. The load reads the session's mode and character sets back from the
+//! server after every `SET` and stops on one this filter does not read alike
+//! ([`session_refused`]), whatever the file did to get there. And a `"…"` string where only a
+//! name stands is refused in any mode. The text of an executable comment (`/*!50003 … */`,
+//! `/*M!100616 … */`) is read as code, as if every version gate were open: the stricter reading;
+//! one whose first `*/` falls inside a string, a quoted name or a line comment is refused, since a
+//! server that skips the comment ends it there.
 //!
 //! **One check of every name.** Wherever a dotted name stands in a statement, a routine, trigger
 //! or event body included, its every part is looked at: a name of three or more parts, or one
@@ -111,8 +119,10 @@ const HEADS: &[&str] = &[
 ];
 
 /// Words refused in a `SET` that starts a statement inside a body, except as a part after a `.`
-/// (`NEW.password`): what sets a global or persisted setting, or a password.
-const SET_WORDS: &[&str] = &["GLOBAL", "PERSIST", "PASSWORD"];
+/// (`NEW.password`): what sets a global or persisted setting, a password, or how the session
+/// reads text.
+const SET_WORDS: &[&str] =
+    &["GLOBAL", "PERSIST", "PASSWORD", "SQL_MODE", "NAMES", "CHARACTER_SET_CLIENT", "CHARACTER_SET_CONNECTION", "COLLATION_CONNECTION"];
 
 /// The words that a statement inside a body may start right after: the end of the one before,
 /// a block's start, a branch's or a loop's.
@@ -285,6 +295,9 @@ pub struct Filter {
     /// An object statement has passed: a `USE` or `CREATE DATABASE` of any database but the
     /// file's own after it is refused.
     started: bool,
+    /// User variables (lower case) that hold a saved setting, each with that setting: the only
+    /// variables a setting of [`READING_SETTINGS`] may be set from.
+    saved: Vec<(String, String)>,
 }
 
 impl Filter {
@@ -307,12 +320,18 @@ impl Filter {
         if let Some(no) = spelling_refused(&s) {
             return no;
         }
+        if let Some(no) = double_quoted_name(&s) {
+            return no;
+        }
+        if gated_comment_misread(&s.src) {
+            return refuse("a version-gated comment whose first */ falls inside a string, a quoted name or a comment: a server that skips the comment reads the rest otherwise");
+        }
         let body = body_kind(&s);
         if st.inner_semicolon && body.is_none() {
             return refuse("two statements in one text, which a dump never writes outside a body");
         }
         match s.word(0).as_deref() {
-            Some("SET") => return set(&s),
+            Some("SET") => return self.set(&s),
             Some("USE") => return self.use_database(&s),
             Some("CREATE") if s.is(1, "DATABASE") || s.is(1, "SCHEMA") => return self.create_database(&s),
             Some("LOCK") if s.is(1, "TABLES") || s.is(1, "TABLE") => return locks(&s, 2),
@@ -349,6 +368,81 @@ impl Filter {
             self.first_repointed = create_kind(&s).and_then(|at| s.name(if s.words_are(at + 1, &["IF", "NOT", "EXISTS"]) { at + 4 } else { at + 1 }));
         }
         Verdict::Rewrite { text: s.replaced(&repoints, &quoted(t.database)), why: REPOINTED }
+    }
+
+    /// `SET` of session settings and user variables as the tools write it.
+    fn set(&mut self, s: &Toks<'_>) -> Verdict {
+        let mut i = 1;
+        let mut dropped = false;
+        loop {
+            // `SET NAMES <charset> [COLLATE <collation>]`
+            if s.is(i, "NAMES") {
+                let Some(cs) = s.value(i + 1) else { return not_listed(s) };
+                if !CHARSETS.iter().any(|c| cs.eq_ignore_ascii_case(c)) {
+                    return Verdict::Refuse { why: format!("SET NAMES {cs}: only the UTF-8 family and binary are read") };
+                }
+                i += 2;
+                if s.is(i, "COLLATE") {
+                    if s.value(i + 1).is_none() {
+                        return not_listed(s);
+                    }
+                    i += 2;
+                }
+            } else {
+                let Some((what, after)) = variable(s, i) else { return not_listed(s) };
+                if !matches!(s.text(after), Some("=")) && !(s.text(after) == Some(":") && s.text(after + 1) == Some("=")) {
+                    return not_listed(s);
+                }
+                let value = if s.text(after) == Some(":") { after + 2 } else { after + 1 };
+                let Some(mut end) = set_value(s, value) else {
+                    return refuse("SET to something other than a literal, a variable or a setting, which a dump never writes");
+                };
+                let source = source_of(s, value);
+                match what {
+                    Var::User(name) => {
+                        self.saved.retain(|(v, _)| *v != name);
+                        if let Source::Setting(setting) = source
+                            && self.saved.len() < SAVED_MAX
+                        {
+                            self.saved.push((name, setting));
+                        }
+                    }
+                    Var::Binlog => dropped = true,
+                    Var::Gtid => {
+                        // `/*!80000 '+'*/ '<set>'`: two strings, the first in an executable comment.
+                        while s.kind(end) == Some(TokenKind::String) {
+                            end += 1;
+                        }
+                        dropped = true;
+                    }
+                    Var::Session(name) => {
+                        let saved = |v: &str| self.saved.iter().any(|(sv, setting)| sv == v && *setting == name);
+                        let reading = READING_SETTINGS.contains(&name.as_str());
+                        match source {
+                            Source::User(v) if reading && !saved(&v) => {
+                                return Verdict::Refuse {
+                                    why: format!("{name} set from @{v}, which does not hold the saved {name}: only a literal or the setting's own saved value is read"),
+                                };
+                            }
+                            Source::Setting(other) if reading && other != name => {
+                                return Verdict::Refuse { why: format!("{name} set from @@{other}, another setting") };
+                            }
+                            _ => {}
+                        }
+                        if let Some(no) = session_value(s, &name, value) {
+                            return no;
+                        }
+                    }
+                }
+                i = end;
+            }
+            match s.text(i) {
+                None => break,
+                Some(",") => i += 1,
+                _ => return not_listed(s),
+            }
+        }
+        if dropped { Verdict::Drop { why: BINLOG } } else { Verdict::Pass }
     }
 
     /// How many column defaults were made to read the new database's sequence, and the first
@@ -608,63 +702,10 @@ fn object(s: &Toks<'_>, i: usize) -> Result<usize, Verdict> {
     Ok(i + 1)
 }
 
-fn set(s: &Toks<'_>) -> Verdict {
-    let mut i = 1;
-    let mut dropped = false;
-    loop {
-        // `SET NAMES <charset> [COLLATE <collation>]`
-        if s.is(i, "NAMES") {
-            let Some(cs) = s.value(i + 1) else { return not_listed(s) };
-            if !CHARSETS.iter().any(|c| cs.eq_ignore_ascii_case(c)) {
-                return Verdict::Refuse { why: format!("SET NAMES {cs}: only the UTF-8 family and binary are read") };
-            }
-            i += 2;
-            if s.is(i, "COLLATE") {
-                if s.value(i + 1).is_none() {
-                    return not_listed(s);
-                }
-                i += 2;
-            }
-        } else {
-            let Some((what, after)) = variable(s, i) else { return not_listed(s) };
-            if !matches!(s.text(after), Some("=")) && !(s.text(after) == Some(":") && s.text(after + 1) == Some("=")) {
-                return not_listed(s);
-            }
-            let value = if s.text(after) == Some(":") { after + 2 } else { after + 1 };
-            let Some(mut end) = set_value(s, value) else {
-                return refuse("SET to something other than a literal, a variable or a setting, which a dump never writes");
-            };
-            match what {
-                Var::User => {}
-                Var::Binlog => dropped = true,
-                Var::Gtid => {
-                    // `/*!80000 '+'*/ '<set>'`: two strings, the first in an executable comment.
-                    while s.kind(end) == Some(TokenKind::String) {
-                        end += 1;
-                    }
-                    dropped = true;
-                }
-                Var::Session(name) => {
-                    if let Some(no) = session_value(s, &name, value) {
-                        return no;
-                    }
-                }
-            }
-            i = end;
-        }
-        match s.text(i) {
-            None => break,
-            Some(",") => i += 1,
-            _ => return not_listed(s),
-        }
-    }
-    if dropped { Verdict::Drop { why: BINLOG } } else { Verdict::Pass }
-}
-
 /// What a `SET` assigns to.
 enum Var {
-    /// `@name`.
-    User,
+    /// `@name`, its name in lower case.
+    User(String),
     /// One of [`SESSION_SETTINGS`], lower case.
     Session(String),
     /// `@@SESSION.SQL_LOG_BIN`.
@@ -677,8 +718,8 @@ enum Var {
 /// `@@GLOBAL.GTID_PURGED`; `None` for anything else.
 fn variable(s: &Toks<'_>, i: usize) -> Option<(Var, usize)> {
     if s.text(i) == Some("@") && s.text(i + 1) != Some("@") {
-        s.name(i + 1)?;
-        return (s.text(i + 2) != Some(".")).then_some((Var::User, i + 2));
+        let name = s.name(i + 1)?.to_lowercase();
+        return (s.text(i + 2) != Some(".")).then_some((Var::User(name), i + 2));
     }
     let (scope, at) = if s.text(i) == Some("@") && s.text(i + 1) == Some("@") {
         if s.text(i + 3) == Some(".") { (s.word(i + 2), i + 4) } else { (None, i + 2) }
@@ -720,6 +761,95 @@ fn set_value(s: &Toks<'_>, i: usize) -> Option<usize> {
     }
 }
 
+/// The settings of how the server reads a statement's text and sends results: set only from a
+/// literal the filter reads, or from a user variable that saved that same setting.
+const READING_SETTINGS: &[&str] = &["sql_mode", "character_set_client", "character_set_results", "collation_connection"];
+
+/// The character sets whose bytes this filter reads as the server does: in each, a byte below
+/// 0x80 is always that ASCII character, so a quote or a backslash is never part of another one.
+pub const READ_CHARSETS: &[&str] = &["utf8mb4", "utf8mb3", "utf8", "binary", "latin1", "ascii"];
+
+/// Why a session that reads text as `sql_mode` and the character sets (or collations) `charsets`
+/// say cannot load a file this filter judged: a mode that changes how quotes or backslashes read,
+/// or a character set in which a byte below 0x80 can be part of a character.
+pub fn session_refused(sql_mode: &str, charsets: &[&str]) -> Option<String> {
+    if let Some(m) = sql_mode.split(',').map(str::trim).find(|m| QUOTE_MODES.iter().any(|q| m.eq_ignore_ascii_case(q))) {
+        return Some(format!("the session's sql_mode holds {m}, which changes how quotes read"));
+    }
+    for c in charsets {
+        let set = c.split('_').next().unwrap_or(c);
+        if !READ_CHARSETS.iter().any(|r| set.eq_ignore_ascii_case(r)) {
+            return Some(format!("the session reads text as {c}, in which a quote's byte can be part of another character"));
+        }
+    }
+    None
+}
+
+/// The most saved settings the filter remembers; a dump saves about ten.
+const SAVED_MAX: usize = 64;
+
+/// Where a `SET` value at `i` comes from.
+enum Source {
+    /// A literal or a word.
+    Literal,
+    /// `@name`, lower case.
+    User(String),
+    /// `@@[SESSION.]name`, lower case.
+    Setting(String),
+}
+
+fn source_of(s: &Toks<'_>, i: usize) -> Source {
+    if s.text(i) != Some("@") {
+        return Source::Literal;
+    }
+    if s.text(i + 1) == Some("@") {
+        let at = if s.text(i + 3) == Some(".") { i + 4 } else { i + 2 };
+        return Source::Setting(s.word(at).unwrap_or_default().to_ascii_lowercase());
+    }
+    Source::User(s.name(i + 1).unwrap_or_default().to_lowercase())
+}
+
+/// The words after which only a table's name stands.
+const BEFORE_A_TABLE: &[&str] = &["FROM", "INTO", "UPDATE", "JOIN", "TABLE", "TRUNCATE", "REFERENCES"];
+
+/// A `"…"` string where only a name can stand: next to a `.` or after a word of
+/// [`BEFORE_A_TABLE`]. The tools write names in backquotes; a session with `ANSI_QUOTES` would
+/// read it as a name the filter never judged.
+fn double_quoted_name(s: &Toks<'_>) -> Option<Verdict> {
+    for k in 0..s.t.len() {
+        let quoted = s.kind(k) == Some(TokenKind::String) && s.text(k).is_some_and(|x| x.starts_with('"'));
+        if !quoted {
+            continue;
+        }
+        let dotted = s.text(k + 1) == Some(".") || (k > 0 && s.text(k - 1) == Some("."));
+        let table = k > 0 && BEFORE_A_TABLE.iter().any(|w| s.is(k - 1, w));
+        if dotted || table {
+            return Some(Verdict::Refuse { why: format!("{} where a name stands: a dump writes names in backquotes", s.text(k).unwrap_or("")) });
+        }
+    }
+    None
+}
+
+/// Whether a version-gated comment's text ends, for a server that skips it, elsewhere than the
+/// filter reads it: such a server ends the comment at its first `*/`, whatever it holds, while
+/// the filter reads the comment's text as code. When that `*/` falls inside a string, a quoted
+/// name or a line comment the filter reads, the two read the rest of the statement differently.
+fn gated_comment_misread(src: &str) -> bool {
+    let toks = tokenize(Dialect::MySql, src);
+    for open in toks.iter().filter(|t| t.kind == TokenKind::ExecutableMark && src.get(t.range.clone()).is_some_and(|x| x.starts_with("/*"))) {
+        let from = open.range.end;
+        let Some(at) = src.get(from..).and_then(|rest| rest.find("*/")).map(|r| from + r) else { return true };
+        let hidden = toks.iter().any(|t| {
+            let block = t.kind == TokenKind::Comment && src.get(t.range.clone()).is_some_and(|x| x.starts_with("/*"));
+            matches!(t.kind, TokenKind::String | TokenKind::QuotedIdent | TokenKind::Comment) && !block && t.range.start < at && at < t.range.end
+        });
+        if hidden {
+            return true;
+        }
+    }
+    false
+}
+
 /// Why setting `name` to the value at `i` is refused: a client character set outside the UTF-8
 /// family, a `sql_mode` that changes how quotes read.
 fn session_value(s: &Toks<'_>, name: &str, i: usize) -> Option<Verdict> {
@@ -731,6 +861,7 @@ fn session_value(s: &Toks<'_>, name: &str, i: usize) -> Option<Verdict> {
         "character_set_client" if !CHARSETS.iter().any(|c| value.eq_ignore_ascii_case(c)) => {
             Some(Verdict::Refuse { why: format!("the client character set {value}: only the UTF-8 family and binary are read") })
         }
+        "character_set_results" | "collation_connection" => session_refused("", &[&value]).map(|why| Verdict::Refuse { why }),
         "sql_mode" => value
             .split(',')
             .map(str::trim)

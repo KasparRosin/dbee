@@ -206,6 +206,7 @@ async fn into_new(
     let id = conn.scalar_u64("SELECT CONNECTION_ID()").await.map_err(|e| db_failed(&e))?;
     *load_id = Some(id);
     plain_quotes(conn.as_ref()).await?;
+    reads_as_the_allowlist(conn.as_ref()).await?;
     let mut filter = MysqlFilter::new(&plan.name, others, facts.database.clone());
     let gate = ApplyGate::default();
     let x = Exec { conn: conn.as_ref(), file: &plan.path, maker: Maker::MysqlDump, filter: &mut filter, progress, gate: &gate };
@@ -275,6 +276,25 @@ async fn plain_quotes(conn: &dyn Connection) -> Result<(), EngineError> {
     let set = format!("SET SESSION sql_mode = '{}'", kept.join(","));
     conn.run_untyped(&set, QUERY_LIMITS).await.map_err(|e| db_failed(&e))?;
     Ok(())
+}
+
+/// The load session as the server reads text before the file's first statement: a mode or a
+/// character set the allowlist does not read as the server does is refused before anything runs.
+async fn reads_as_the_allowlist(conn: &dyn Connection) -> Result<(), EngineError> {
+    let sql = "SELECT @@SESSION.sql_mode, @@SESSION.character_set_client, @@SESSION.character_set_connection, @@SESSION.collation_connection";
+    let r = conn.run_untyped(sql, QUERY_LIMITS).await.map_err(|e| db_failed(&e))?;
+    let row = r.rows.into_iter().next().unwrap_or_default();
+    let cell = |i: usize| row.get(i).cloned().flatten().unwrap_or_default();
+    let (mode, client, connection, collation) = (cell(0), cell(1), cell(2), cell(3));
+    match dbee_sql::dumpfilter::mysql::session_refused(&mode, &[&client, &connection, &collation]) {
+        Some(why) => {
+            let words = Words::new("notAllowed", format!("{why}."));
+            let what = Words::new("serverSettings", "Set the account's or the server's sql_mode and character set to the defaults, and import again.");
+            Err(DatabaseError::DumpRefused { why: words, object: None, statement: None, line: None, what_to_do: what }
+                .into_error(format!("The new database's session would read the file otherwise than dbee checks it: {why}; nothing was imported.")))
+        }
+        None => Ok(()),
+    }
 }
 
 /// The executor's error as the command answers it; a server's refusal of a statement names the

@@ -54,7 +54,7 @@ fn dropped(sql: &str) {
 /// (seen in their default output from every test server).
 #[test]
 fn passes_what_the_tools_write() {
-    for sql in [
+    let all = [
         "/*!40101 SET @OLD_CHARACTER_SET_CLIENT=@@CHARACTER_SET_CLIENT */",
         "/*!50503 SET NAMES utf8mb4 */",
         "/*!40101 SET NAMES utf8mb4 */",
@@ -93,8 +93,10 @@ fn passes_what_the_tools_write() {
         "DO SETVAL(`seq`, 1100, 0)",
         "CREATE SEQUENCE `s` start with 1 minvalue 1 maxvalue 9223372036854775806 increment by 1 cache 1000 nocycle ENGINE=InnoDB",
         "/*!80002 ANALYZE TABLE `t` UPDATE HISTOGRAM ON `a`, `b` WITH 100 BUCKETS */",
-    ] {
-        passes(sql);
+    ];
+    // Through one filter, in this order: a setting is restored from the variable that saved it.
+    for (sql, v) in all.iter().zip(verdicts(&all)) {
+        assert_eq!(v, Verdict::Pass, "{sql}");
     }
 }
 
@@ -183,7 +185,8 @@ fn a_sql_mode_that_changes_quotes_refused() {
     passes(
         "/*!50003 SET sql_mode              = 'ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION' */",
     );
-    passes("/*!50003 SET sql_mode              = @saved_sql_mode */");
+    let v = verdicts(&["/*!50003 SET @saved_sql_mode       = @@sql_mode */", "/*!50003 SET sql_mode              = @saved_sql_mode */"]);
+    assert_eq!(v, [Verdict::Pass, Verdict::Pass]);
     // A "…" string is a name under ANSI_QUOTES: a value written so is refused.
     refused("INSERT INTO t VALUES (\"a\")");
 }
@@ -777,5 +780,91 @@ fn unquoted_names_like_reset_and_password_in_bodies_pass() {
         "CREATE VIEW v AS SELECT password, reset FROM users",
     ] {
         passes(sql);
+    }
+}
+
+/// The verdicts of `sqls` through one filter, in order.
+fn verdicts(sqls: &[&str]) -> Vec<Verdict> {
+    let others = others();
+    let t = Target { database: "m4_new", others: &others, own: None };
+    let mut f = Filter::new();
+    sqls.iter().map(|sql| f.statement(&st(sql), &t)).collect()
+}
+
+/// A setting of how text is read (`sql_mode`, the character sets, the collation) is set only from
+/// a literal the filter reads, or from a user variable that saved that same setting
+/// (`SET @OLD_SQL_MODE=@@SQL_MODE` … `SET SQL_MODE=@OLD_SQL_MODE`), as the tools write; a variable
+/// given anything else is no source for it.
+#[test]
+fn a_reading_setting_comes_only_from_a_literal_or_its_own_saved_value() {
+    for sqls in [
+        &["SET @X='ANSI_QUOTES'", "SET SQL_MODE=@X"][..],
+        &["SET @X='ANSI_QUOTES'", "SET @@SESSION.sql_mode=@X"],
+        &["SET @X='ANSI_QUOTES'", "SET @a = 1, sql_mode = @X"],
+        &["/*!40101 SET @X='ANSI_QUOTES' */", "/*!40101 SET SQL_MODE=@X */"],
+        &["SET @OLD_SQL_MODE='ANSI_QUOTES'", "SET SQL_MODE=@OLD_SQL_MODE"],
+        &["SET @OLD_SQL_MODE=@@SQL_MODE", "SET @OLD_SQL_MODE='ANSI_QUOTES'", "SET SQL_MODE=@OLD_SQL_MODE"],
+        &["SET @OLD_SQL_MODE=@@SQL_MODE", "SET @OLD_SQL_MODE=@X", "SET SQL_MODE=@OLD_SQL_MODE"],
+        &["SET @c=@@character_set_results", "SET character_set_client=@c"],
+        &["SET @c='gbk'", "SET character_set_client=@c"],
+        &["SET @c='gbk'", "SET collation_connection=@c"],
+        &["SET SQL_MODE=@never_set"],
+    ] {
+        let v = verdicts(sqls);
+        assert!(matches!(v.last(), Some(Verdict::Refuse { .. })), "{sqls:?}: {v:?}");
+    }
+    for sqls in [
+        &["/*!40101 SET @OLD_SQL_MODE=@@SQL_MODE, SQL_MODE='NO_AUTO_VALUE_ON_ZERO' */", "/*!40101 SET SQL_MODE=@OLD_SQL_MODE */"][..],
+        &["/*!40101 SET @saved_cs_client     = @@character_set_client */", "/*!50503 SET character_set_client = utf8mb4 */", "/*!40101 SET character_set_client = @saved_cs_client */"],
+        &["/*!50003 SET @saved_sql_mode       = @@sql_mode */", "/*!50003 SET sql_mode              = 'ONLY_FULL_GROUP_BY' */", "/*!50003 SET sql_mode              = @saved_sql_mode */"],
+        &["/*!50003 SET @saved_col_connection = @@collation_connection */", "/*!50003 SET collation_connection  = utf8mb4_0900_ai_ci */", "/*!50003 SET collation_connection  = @saved_col_connection */"],
+        &["/*!40101 SET @OLD_CHARACTER_SET_RESULTS=@@CHARACTER_SET_RESULTS */", "/*!40101 SET CHARACTER_SET_RESULTS=@OLD_CHARACTER_SET_RESULTS */"],
+        &["/*!40103 SET @OLD_TIME_ZONE=@@TIME_ZONE */", "/*!40103 SET TIME_ZONE=@OLD_TIME_ZONE */"],
+    ] {
+        let v = verdicts(sqls);
+        assert!(v.iter().all(|v| *v == Verdict::Pass), "{sqls:?}: {v:?}");
+    }
+}
+
+/// A double-quoted string where only a name can stand (`FROM "x"."y"`, `INTO "x"`, `UPDATE "x"`)
+/// is refused whatever the mode: the tools write names in backquotes, and under `ANSI_QUOTES`
+/// the server reads it as a name the filter never saw.
+#[test]
+fn a_double_quoted_name_refused() {
+    for sql in [
+        "CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW DELETE FROM \"shop\".\"keep\"",
+        "CREATE PROCEDURE p() BEGIN DELETE FROM \"keep\"; END",
+        "CREATE PROCEDURE p() BEGIN INSERT INTO \"keep\" VALUES (1); END",
+        "CREATE PROCEDURE p() BEGIN UPDATE \"keep\" SET a = 1; END",
+        "CREATE PROCEDURE p() BEGIN SELECT a FROM t JOIN \"keep\" ON 1; END",
+        "CREATE VIEW v AS SELECT \"x\".a FROM t AS x",
+        "CREATE EVENT e ON SCHEDULE EVERY 1 DAY DO DELETE FROM \"keep\"",
+    ] {
+        refused(sql);
+    }
+    passes("CREATE PROCEDURE p() BEGIN SELECT \"a string\", CONCAT(\"x\", 'y'); END");
+}
+
+/// A version-gated comment whose text the server skips (its version above the server's) ends at
+/// its first `*/` for the server, whatever quotes it holds: a quote or comment in it that the
+/// filter would read past that `*/` is refused.
+#[test]
+fn a_quote_inside_a_version_gated_comment_that_runs_past_its_end_refused() {
+    for sql in [
+        "CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW BEGIN SET @a = 1 /*!99999 ' */; DELETE FROM shop.keep; -- ' */;\nEND",
+        "CREATE PROCEDURE p() BEGIN SELECT 1 /*!99999 \" */; DELETE FROM shop.keep; -- \" */;\nEND",
+        "CREATE PROCEDURE p() BEGIN SELECT 1 /*!99999 ` */; DELETE FROM shop.keep; -- ` */;\nEND",
+        "INSERT INTO t VALUES (1) /*!99999 -- */",
+        "INSERT INTO t VALUES (1) /*!99999 # */",
+    ] {
+        assert!(gated_comment_misread(sql), "{sql}");
+    }
+    refused("CREATE PROCEDURE p() BEGIN SELECT 1 /*!99999 ' */; DELETE FROM shop.keep; -- ' */");
+    for sql in [
+        "/*!50003 CREATE*/ /*!50003 PROCEDURE `p`() BEGIN /* a comment */ SELECT 'a */ b'; END */",
+        "/*!40101 SET NAMES utf8mb4 */",
+        "INSERT INTO t VALUES ('*/')",
+    ] {
+        assert!(!gated_comment_misread(sql), "{sql}");
     }
 }
