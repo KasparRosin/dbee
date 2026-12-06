@@ -1,0 +1,190 @@
+//! The import page (flows §4, flows-db §10): the tab File ▸ Import into Table… and the tree's
+//! Import… open, read through the armed `import.preview` and its canned draft.
+
+mod common;
+
+use common::Ui;
+use serde_json::json;
+
+type Json = serde_json::Value;
+
+/// pg14 with `shop.orders` open in a table tab.
+fn on_orders(db: &dbee_testkit::TestDb) -> Ui {
+    let mut ui = Ui::connected(db);
+    ui.open("shop", "orders");
+    ui.until("the page", |ui| ui.table()["loading"].is_null());
+    ui
+}
+
+/// File ▸ `id`, then frames for what it opens.
+fn file_menu(ui: &mut Ui, id: &str) {
+    ui.click("menu-File");
+    ui.frame();
+    ui.click(&format!("menu-{id}"));
+    ui.frame();
+    ui.frame();
+}
+
+/// The open tabs of kind `import`.
+fn import_tabs(ui: &mut Ui) -> Vec<Json> {
+    let d = ui.document();
+    d["tabs"].as_array().map(|t| t.iter().filter(|t| t["kind"] == "import").cloned().collect()).unwrap_or_default()
+}
+
+fn enabled(ui: &mut Ui, id: &str) -> bool {
+    ui.tag(id).is_some_and(|t| t.get("enabled") != Some(&json!(false)))
+}
+
+/// The import page on `shop.orders` with a file read through the armed preview `preview`.
+fn page_with(db: &dbee_testkit::TestDb, preview: Json) -> Ui {
+    let mut ui = on_orders(db);
+    ui.execute("test.fakeTransfer", json!({ "preview": preview }));
+    file_menu(&mut ui, "table.import");
+    ui.until("the import page", |ui| ui.tag("import-file").is_some());
+    let path = ui.home.home.join("prices.csv");
+    std::fs::write(&path, "id;product;price;valid_from;note\n1;Coffee;3,50;01.03.2026;house blend\n").unwrap();
+    ui.focus("import-file");
+    ui.ctrl("A");
+    ui.text(&path.display().to_string());
+    ui.key("Enter");
+    ui.frame();
+    ui.until("the draft", |ui| ui.tag("import-grid").is_some() && ui.document()["import"]["previewing"].is_null());
+    ui.frame();
+    ui
+}
+
+/// File ▸ Import into Table… (real, unarmed) opens the import tab for the active table, titled
+/// for it; asked again from its table, it focuses the same tab; the tree's Import… opens the one
+/// for the table clicked.
+#[test]
+fn import_into_table_opens_the_tab_and_focuses_it_again() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = on_orders(db);
+    let orders = ui.document()["active"].clone();
+    file_menu(&mut ui, "table.import");
+    let tabs = import_tabs(&mut ui);
+    assert_eq!(tabs.len(), 1, "{tabs:?}");
+    assert_eq!(tabs[0]["title"], json!("Import into orders"));
+    assert_eq!(ui.document()["active"], tabs[0]["id"], "the page is the active tab");
+    assert!(ui.tag("import-file").is_some() && ui.tag("import-choose").is_some(), "the file bar drawn");
+    ui.execute("tab.activate", json!({ "tab": orders }));
+    ui.frame();
+    file_menu(&mut ui, "table.import");
+    assert_eq!(import_tabs(&mut ui).len(), 1, "no second page");
+    assert_eq!(ui.document()["active"], tabs[0]["id"], "the same page, focused");
+    // The tree's Import… on another table.
+    if ui.tag("tree-table-shop.customers").is_none() {
+        ui.click("tree-schema-shop");
+        ui.frame();
+    }
+    ui.right_click("tree-table-shop.customers");
+    ui.frame();
+    ui.frame();
+    ui.click("tree-menu-import");
+    ui.frame();
+    ui.frame();
+    let tabs = import_tabs(&mut ui);
+    assert_eq!(tabs.len(), 2, "{tabs:?}");
+    assert!(tabs.iter().any(|t| t["title"] == "Import into customers" && ui.document()["active"] == t["id"]), "{tabs:?}");
+}
+
+/// The page opens on the name match: each table column's FROM names its file column, a column
+/// the file lacks reads `default`; the file's facts, the file column no table column takes, the
+/// rows as stored; the same-key choice has no answer, and IMPORT waits for one.
+#[test]
+fn the_page_shows_the_draft_and_waits_for_the_same_key_answer() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = page_with(db, json!("table"));
+    assert_eq!(ui.value("import-facts"), json!("3 rows  5 columns"));
+    assert_eq!(ui.value("import-from-product"), json!({ "from": "product", "index": 1, "generated": false, "needsValue": false }));
+    assert_eq!(ui.value("import-from-currency"), json!({ "from": null, "index": null, "generated": false, "needsValue": false }));
+    assert_eq!(ui.value("import-note"), json!("Not imported: `note`."));
+    assert!(ui.tag("import-match-by-name").is_none(), "matched by name: no MATCH BY NAME");
+    assert_eq!(ui.value("import-cell-0-2")["text"], json!("3.50"), "the value as stored");
+    assert_eq!(ui.value("import-same-key"), json!(null), "nothing preselected");
+    assert!(!enabled(&mut ui, "import-run"), "IMPORT off until answered");
+    let run = ui.drawn("import-run").center();
+    ui.rest(run);
+    assert!(ui.texts().iter().any(|(_, g)| g.text() == "Choose what happens when a row's `id` is already there."), "why, on hover");
+    ui.hover_away();
+    ui.click("import-same-key-skip");
+    ui.frame();
+    assert_eq!(ui.value("import-same-key"), json!("skip"));
+    assert!(enabled(&mut ui, "import-run"));
+}
+
+/// A FROM changed by hand sends the whole matching with indexes: the new draft has it, the page
+/// shows MATCH BY NAME, one file column may feed two table columns, and MATCH BY NAME goes back.
+#[test]
+fn a_column_matched_by_hand_reruns_the_preview_and_match_by_name_resets_it() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = page_with(db, json!("table"));
+    ui.click("import-from-currency");
+    ui.frame();
+    ui.click("import-from-currency-2");
+    ui.until("the new draft", |ui| ui.document()["import"]["draft"]["applied"][4]["from"] == json!(2));
+    ui.frame();
+    let applied = ui.document()["import"]["draft"]["applied"].clone();
+    assert_eq!(applied[2], json!({ "table": "price", "from": 2 }), "price keeps its column: {applied}");
+    assert_eq!(ui.value("import-from-currency")["index"], json!(2));
+    assert!(ui.tag("import-match-by-name").is_some(), "differs from the name match");
+    ui.click("import-match-by-name");
+    ui.until("the name match back", |ui| ui.document()["import"]["draft"]["applied"][4]["from"].is_null());
+    ui.frame();
+    assert!(ui.tag("import-match-by-name").is_none());
+}
+
+/// A NOT NULL column without a default and without a source: its FROM has the error edge, the
+/// note line says it in danger, and IMPORT is off with the same words, all in view at 640 × 420.
+#[test]
+fn a_column_that_needs_a_value_stops_the_import_in_view() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = page_with(db, json!("needsValue"));
+    let words = "`currency` needs a value: choose its column from the file.";
+    assert_eq!(ui.value("import-note"), json!(words));
+    assert_eq!(ui.value("import-from-currency")["needsValue"], json!(true));
+    ui.click("import-same-key-stop");
+    ui.frame();
+    assert!(!enabled(&mut ui, "import-run"));
+    let run = ui.drawn("import-run").center();
+    ui.rest(run);
+    assert!(ui.texts().iter().any(|(_, g)| g.text() == words), "IMPORT's hover");
+}
+
+/// A value the preview can't store: the band names the row and the column with the engine's
+/// words, the cell is marked, IMPORT is off.
+#[test]
+fn a_value_that_cant_be_stored_shows_the_band_and_the_cell() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = page_with(db, json!("problems"));
+    assert_eq!(ui.value("import-band"), json!({ "heading": "Row 2 can't be stored", "message": "price: \"2,8x\" is not a number" }));
+    assert_eq!(ui.value("import-cell-1-2")["failed"], json!(true));
+    ui.click("import-same-key-stop");
+    ui.frame();
+    assert!(!enabled(&mut ui, "import-run"));
+}
+
+/// At 640 × 420 what stops the import (the note line, the band, IMPORT) is drawn inside the
+/// window without scrolling.
+#[test]
+fn what_stops_the_import_is_in_view_in_the_small_window() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = Ui::connected_in(db, egui::vec2(640.0, 420.0));
+    ui.open("shop", "orders");
+    ui.until("the page", |ui| ui.table()["loading"].is_null());
+    ui.execute("test.fakeTransfer", json!({ "preview": "problems" }));
+    file_menu(&mut ui, "table.import");
+    ui.until("the import page", |ui| ui.tag("import-file").is_some());
+    let path = ui.home.home.join("prices.csv");
+    std::fs::write(&path, "id\n1\n").unwrap();
+    ui.focus("import-file");
+    ui.ctrl("A");
+    ui.text(&path.display().to_string());
+    ui.key("Enter");
+    ui.until("the draft", |ui| ui.tag("import-band").is_some());
+    ui.frame();
+    for id in ["import-note", "import-band", "import-run"] {
+        let r = ui.drawn(id);
+        assert!(r.top() >= 0.0 && r.bottom() <= 420.0, "{id} in view: {r:?}");
+    }
+}

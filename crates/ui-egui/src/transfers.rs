@@ -220,7 +220,8 @@ pub(crate) fn ended(command: &str, params: &Json, result: &Result<Json, EngineEr
         }
         Err(e) if e.code() == "cancelled" => None,
         Err(e) => {
-            let why = crate::connections::tilde_in(&e.to_string());
+            // The engine writes a path in the home folder as `~/…` itself.
+            let why = e.to_string();
             let why = why.trim().trim_end_matches('.');
             let text = format!("The export failed: {}. No file was written.", lower_first(why));
             let notice = Notice::new(Kind::Error, text.as_str()).stays();
@@ -346,14 +347,10 @@ fn warned(notice: Notice, done: &Json) -> Notice {
 /// What every failed export's line ends with.
 const NONE_WRITTEN: &str = " No file was written.";
 
-/// The session's `lastTransfer` (`last`) when it is job `job`'s: one that names its job counts
-/// only for that job, so a failure's DETAILS never shows another transfer's output; one that
-/// names none is matched by its error code alone.
+/// The session's `lastTransfer` (`last`) when it is job `job`'s (every failed transfer's names
+/// its job), so a failure's DETAILS never shows another transfer's output.
 pub(crate) fn last_for(last: Option<&Json>, job: Option<dbee_engine::JobId>) -> Option<&Json> {
-    last.filter(|l| match l["job"].as_u64() {
-        Some(j) => job.is_some_and(|k| k.0 == j),
-        None => true,
-    })
+    last.filter(|l| job.is_some_and(|k| l["job"].as_u64() == Some(k.0)))
 }
 
 /// A failed database export's notice, until closed: why, in [`database_failure`]'s words, and
@@ -845,7 +842,10 @@ mod tests {
         assert!(last_for(Some(&last), Some(dbee_engine::JobId(8))).is_none(), "another job's output");
         assert!(last_for(Some(&last), None).is_none(), "no job to match");
         let unnamed = json!({ "code": "toolFailed", "output": "x" });
-        assert!(last_for(Some(&unnamed), Some(dbee_engine::JobId(8))).is_some(), "no job named: matched by its code");
+        assert!(
+            last_for(Some(&unnamed), Some(dbee_engine::JobId(8))).is_none(),
+            "every failed transfer names its job: one that does not is no one's"
+        );
     }
 
     /// A finished export with warnings lists them under its line and stays until closed.
@@ -862,16 +862,6 @@ mod tests {
         let several = json!({ "folder": "/tmp/f", "files": ["a.csv"], "rows": 1, "warnings": [{ "code": "c", "message": "m." }] });
         let notice = ended("schema.exportTables", &json!({}), &Ok(several), "", None).flatten().unwrap_or_else(|| panic!("a notice"));
         assert_eq!(notice.warnings.len(), 1, "several tables list theirs too");
-    }
-
-    /// A failed export names a file in the home folder with `~`, as the dialog's FILE does.
-    #[test]
-    fn a_failed_exports_path_is_written_with_a_tilde() {
-        let Some(home) = dbee_config::home_dir() else { return };
-        let path = home.join("ro").join("x.csv");
-        let e = EngineError::Db { code: "file", message: format!("{} cannot be written: Permission denied", path.display()), data: json!({}) };
-        let notice = ended("table.export", &json!({}), &Err(e), "", None).flatten().unwrap_or_else(|| panic!("a notice"));
-        assert_eq!(notice.text.to_string(), "The export failed: ~/ro/x.csv cannot be written: Permission denied. No file was written.");
     }
 
     #[test]

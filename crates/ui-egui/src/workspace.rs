@@ -515,8 +515,7 @@ fn side(app: &mut DbeeApp, ui: &mut egui::Ui) {
             }
             // Menu-style: each opens its dialog or page (`dialog: true`).
             TreeAct::Export(table) => {
-                // The whole table, whatever a tab of it shows.
-                app.view.export_from_tree = true;
+                // The whole table, whatever a tab of it shows: the engine's data has no `tab`.
                 app.start("table.export", json!({ "schema": table.schema, "table": table.name, "dialog": true }), Origin::Menu);
             }
             TreeAct::Import(table) => {
@@ -633,8 +632,7 @@ fn body(app: &mut DbeeApp, ui: &mut egui::Ui, top: f32, acts: &mut Vec<Act>) -> 
     let mut ui = ui.new_child(egui::UiBuilder::new().id_salt("dbee-tab-body").max_rect(content).layout(Layout::top_down(Align::Min)));
     match (query, import) {
         (true, _) => query_tab::show(app, &mut ui, id),
-        // The import page is not drawn yet: an empty body.
-        (_, true) => false,
+        (_, true) => crate::import_tab::show(app, &mut ui, id),
         _ => table_tab::show(app, &mut ui, id),
     }
 }

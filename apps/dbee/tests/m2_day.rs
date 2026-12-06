@@ -253,7 +253,8 @@ fn switch(app: &mut App, root: &Path, shot: &str, query: &str, name: &str, label
     app.shot(root, shot);
     app.key("Enter");
     app.until("the question", |app| app.inspect()["dialog"] == "confirm");
-    assert_eq!(app.value("dialog-text"), format!("Disconnect from {from}? The text of 1 query tab will be lost."));
+    // One question names every loss (M4.99); the title asks it, so the text says only what is lost.
+    assert_eq!(app.value("dialog-text"), "The text of 1 query tab will be lost.", "switching away from {from}");
     app.click("dialog-ok");
     app.until("the workspace", |app| {
         let d = app.document();
