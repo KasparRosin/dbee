@@ -1154,6 +1154,9 @@ fn warning(code: WarningCode) -> Warning {
             "billing.invoices_order_id_fkey",
             "billing.invoices_order_id_fkey already had rows that reference nothing before the import; it was added again without checking them.",
         ),
+        WarningCode::ForeignKeyDamagedInFile => {
+            ("main.child", "2 row(s) of the file's own tables reference nothing in the file (first: child → parent).")
+        }
         WarningCode::ViewBrokenBefore => {
             ("reporting.orders_summary", "reporting.orders_summary already failed before the import; it was left as it was.")
         }
