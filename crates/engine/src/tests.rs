@@ -1439,6 +1439,7 @@ fn database_error_data_shapes() {
         tool: None,
         older_target: Some(versions),
         suggested_name: Some("shop_2026_12_04".into()),
+        replaces: None,
     };
     assert_eq!(
         serde_json::to_value(&facts).unwrap(),

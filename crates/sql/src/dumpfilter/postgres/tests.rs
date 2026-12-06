@@ -816,7 +816,8 @@ fn a_list_item_that_is_not_a_name_ends_the_check_by_refusing() {
 /// The verdict on `sql` in a file of rows going into the tables `t` and `Odd Name` of `shop`.
 fn rows_verdict(sql: &str) -> Verdict {
     let tables = ["t".to_owned(), "Odd Name".to_owned()];
-    let t = Target { rows: Some(Rows { schema: "shop", tables: &tables }), ..keep() };
+    let sequences = ["t_a_seq".to_owned(), "T \"a\" seq".to_owned(), "s".to_owned()];
+    let t = Target { rows: Some(Rows { schema: "shop", tables: &tables, sequences: &sequences }), ..keep() };
     statement(&st(sql), &t)
 }
 
@@ -832,7 +833,6 @@ fn rows_pass_into_the_checked_tables_of_one_schema() {
         "INSERT INTO shop.t (a) VALUES (1, 'x');",
         "INSERT INTO t VALUES (1);",
         "SELECT pg_catalog.set_config('search_path', '', false);",
-        "SET statement_timeout = 0;",
         "SET DateStyle = 'ISO, MDY';",
         "SET IntervalStyle = 'postgres';",
     ] {
@@ -847,6 +847,17 @@ fn rows_pass_into_the_checked_tables_of_one_schema() {
         "SELECT pg_catalog.setval('SHOP.s', 1);",
     ] {
         assert_eq!(rows_verdict(sql), Verdict::Drop { why: SEQUENCE_AT_END }, "{sql}");
+    }
+    // A timeout of the file's is not run: the replace waits, and the user cancels it.
+    for sql in ["SET statement_timeout = 0;", "SET lock_timeout = '1s';", "SET idle_in_transaction_session_timeout = 0;"] {
+        assert_eq!(rows_verdict(sql), Verdict::Drop { why: TIMEOUT_DROPPED }, "{sql}");
+    }
+    assert_eq!(rows_verdict("SET row_security = off;"), Verdict::Drop { why: ROW_SECURITY_OFF });
+    // Row security set by the file to anything else; a sequence the import did not check.
+    for sql in
+        ["SET row_security = on;", "SET row_security = 'on';", "SET row_security TO DEFAULT;", "SELECT pg_catalog.setval('shop.other_seq', 3, true);"]
+    {
+        assert!(matches!(rows_verdict(sql), Verdict::Refuse { .. }), "{sql}: {:?}", rows_verdict(sql));
     }
 }
 

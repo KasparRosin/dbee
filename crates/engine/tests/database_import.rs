@@ -1001,7 +1001,9 @@ fn rows_of(server: &Server, db: &str, table: &str) -> String {
 }
 
 /// Schema `sc`'s catalog on `db`, in one line: its relations with their kinds and grants, its
-/// constraints, its indexes, its sequences' values and its triggers.
+/// constraints, its indexes, its sequences' values and its triggers (a foreign key's own
+/// triggers are named by the key's number, which a key added again changes: the key itself is
+/// compared).
 fn catalog_of(server: &Server, db: &str) -> String {
     psql_on(
         server,
@@ -1012,7 +1014,7 @@ fn catalog_of(server: &Server, db: &str) -> String {
            (SELECT string_agg(conname::text || ':' || pg_get_constraintdef(oid), ',' ORDER BY conname) FROM pg_constraint WHERE connamespace = 'sc'::regnamespace), \
            (SELECT string_agg(indexname::text || ':' || indexdef, ',' ORDER BY indexname) FROM pg_indexes WHERE schemaname = 'sc'), \
            (SELECT string_agg(sequencename::text || ':' || coalesce(last_value::text, 'unset'), ',' ORDER BY sequencename) FROM pg_sequences WHERE schemaname = 'sc'), \
-           (SELECT string_agg(tgname::text || ':' || tgenabled::text, ',' ORDER BY tgname) FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid WHERE c.relnamespace = 'sc'::regnamespace))",
+           (SELECT string_agg(tgname::text || ':' || tgenabled::text, ',' ORDER BY tgname) FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid WHERE c.relnamespace = 'sc'::regnamespace AND NOT t.tgisinternal))",
     )
 }
 
@@ -1096,7 +1098,17 @@ fn own_rows_files_replace_the_rows_of_their_tables() {
 #[test]
 fn a_failed_or_refused_replace_leaves_every_table_as_it_was() {
     require_testdb!();
-    let server = pg14();
+    for server in [pg14(), pgnew()] {
+        failed_or_refused_replaces_on(server);
+    }
+}
+
+/// The connection's replace marker: `None` once no replace runs.
+fn replacing(s: &TestSession) -> Option<String> {
+    s.state().connection(dbee_engine::Which::Active).and_then(|c| c.replacing.as_ref().map(|(_, db)| db.clone()))
+}
+
+fn failed_or_refused_replaces_on(server: &'static Server) {
     let mut setup = REPLACE_SETUP.map(String::from).to_vec();
     for sql in [
         "CREATE TABLE sc.p (id int PRIMARY KEY)",
@@ -1133,7 +1145,7 @@ fn a_failed_or_refused_replace_leaves_every_table_as_it_was() {
         ("dumpRefused", format!("{head}INSERT INTO \"t\" (\"id\") VALUES ((SELECT 12));\n{end}")),
         ("dumpRefused", format!("{head}INSERT INTO \"t\" (\"id\") VALUES (13);\nDELETE FROM \"other\";\n{end}")),
         ("dumpRefused", format!("{head}COPY \"t\" (\"id\") FROM PROGRAM 'echo 14';\n{end}")),
-        ("dumpRefused", format!("{head}{seq}SELECT pg_catalog.setval('public.s', 1, true);\nINSERT INTO \"t\" (\"id\") VALUES (16);\n{end}")),
+        ("replaceRefused", format!("{head}{seq}SELECT pg_catalog.setval('public.s', 1, true);\nINSERT INTO \"t\" (\"id\") VALUES (16);\n{end}")),
         ("dumpIncomplete", format!("{head}INSERT INTO \"t\" (\"id\") VALUES (15);\n")),
         ("replaceRefused", format!("{head}INSERT INTO \"p\" (\"id\") VALUES (1);\n{end}")),
         ("badParams", format!("--\n-- PostgreSQL database dump\n--\n\nCREATE TABLE sc.n (a int);\nINSERT INTO sc.n VALUES (1);\n{pg_end}")),
@@ -1142,9 +1154,532 @@ fn a_failed_or_refused_replace_leaves_every_table_as_it_was() {
         let path = file(&s, &format!("bad{i}.sql"));
         std::fs::write(&path, text).unwrap();
         let e = import_err(&mut s, json!({ "path": path, "into": "replace", "schema": "sc" }));
-        assert_eq!(e.code(), *code, "case {i}: {e} {}", e.data());
-        assert_eq!(all(), before, "case {i} changed a table");
-        assert_eq!(catalog_of(server, &src), catalog, "case {i} changed the catalog");
-        assert_eq!(s.inspect()["transfers"], json!([]), "case {i}");
+        assert_eq!(e.code(), *code, "{} case {i}: {e} {}", server.name, e.data());
+        assert_eq!(all(), before, "{} case {i} changed a table", server.name);
+        assert_eq!(catalog_of(server, &src), catalog, "{} case {i} changed the catalog", server.name);
+        assert_eq!(s.inspect()["transfers"], json!([]), "{} case {i}", server.name);
+        assert_eq!(replacing(&s), None, "{} case {i}: the replace marker outlived its job", server.name);
+    }
+}
+
+/// A plain file of `pg_dump --data-only`'s shape filling `table` (columns `a bigint, b text`)
+/// with `rows` rows by COPY.
+fn copy_file(path: &Path, table: &str, rows: u64) {
+    use std::io::Write;
+    let mut f = std::io::BufWriter::new(std::fs::File::create(path).unwrap());
+    write!(f, "{PG_HEAD}COPY {table} (a, b) FROM stdin;\n").unwrap();
+    for i in 0..rows {
+        writeln!(f, "{i}\tnew {i}").unwrap();
+    }
+    write!(f, "\\.\n{PG_END}").unwrap();
+}
+
+/// Waits until the import's session on `db` runs a statement starting with `head`; its pid.
+fn running(server: &Server, db: &str, head: &str) -> String {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let sql = format!(
+        "SELECT pid FROM pg_stat_activity WHERE datname = '{db}' AND state = 'active' AND pid <> pg_backend_pid() AND starts_with(query, '{head}')"
+    );
+    loop {
+        let pid = psql_on(server, db, &sql);
+        if !pid.is_empty() {
+            return pid;
+        }
+        assert!(std::time::Instant::now() < deadline, "{}: no statement starting {head} ran", server.name);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+/// A cancel, and a connection the server ends (`pg_terminate_backend` from another session),
+/// while the replace deletes the old rows and while it copies the new ones: each leaves every row
+/// and the catalog as they were, and the connection free for the next import.
+#[test]
+fn a_cancel_or_a_lost_connection_during_a_replace_changes_nothing() {
+    require_testdb!();
+    for server in [pg14(), pgnew()] {
+        let setup = [
+            "CREATE SCHEMA sc".to_owned(),
+            "CREATE TABLE sc.big (a bigint PRIMARY KEY, b text)".to_owned(),
+            "INSERT INTO sc.big SELECT g, 'old ' || g FROM generate_series(1, 2000000) g".to_owned(),
+            "CREATE TABLE sc.n (id serial PRIMARY KEY)".to_owned(),
+            "INSERT INTO sc.n DEFAULT VALUES".to_owned(),
+        ];
+        let (mut s, src, _gone) = source_database(server, &setup);
+        let count = || psql_on(server, &src, "SELECT count(*) || ':' || sum(a) || ':' || max(b) FROM sc.big");
+        let (before, catalog) = (count(), catalog_of(server, &src));
+        let path = file(&s, "big.sql");
+        copy_file(&path, "sc.big", 3_000_000);
+        for (when, how) in [("DELETE", "cancel"), ("DELETE", "terminate"), ("COPY", "cancel"), ("COPY", "terminate")] {
+            let job = match s.execute("database.import", json!({ "path": path, "into": "replace", "schema": "sc" })) {
+                Ok(dbee_engine::Outcome::Started(job)) => job,
+                other => panic!("not started: {other:?}"),
+            };
+            let pid = running(server, &src, when);
+            if how == "cancel" {
+                s.run_blocking("import.cancel", json!({ "job": job.0 }), T).unwrap();
+            } else {
+                assert_eq!(psql_on(server, &src, &format!("SELECT pg_terminate_backend({pid})")), "t");
+            }
+            let e = s.wait(job, T).unwrap_err();
+            let codes: &[&str] = if how == "cancel" { &["cancelled"] } else { &["connectionLost", "server"] };
+            assert!(codes.contains(&e.code()), "{} {how} during {when}: {e} [{}] {}", server.name, e.code(), e.data());
+            assert_eq!(count(), before, "{} {how} during {when}: the rows", server.name);
+            assert_eq!(catalog_of(server, &src), catalog, "{} {how} during {when}: the catalog", server.name);
+            assert_eq!(s.inspect()["transfers"], json!([]));
+            assert_eq!(replacing(&s), None, "{} {how} during {when}", server.name);
+        }
+    }
+}
+
+/// A table with row security that hides rows, and with a user's trigger on insert and delete:
+/// the replace sets every row (the policy hides none from it: the login is a superuser, and row
+/// security is off for the run, so a policy that would hide rows fails the import instead), and
+/// the trigger runs for each row deleted and inserted, as it does for pg_dump's own restore.
+#[test]
+fn row_security_and_triggers_on_a_replaced_table() {
+    require_testdb!();
+    for server in [pg14(), pgnew()] {
+        let setup = [
+            "CREATE SCHEMA sc",
+            "CREATE TABLE sc.r (id int PRIMARY KEY, b text)",
+            "CREATE TABLE sc.audit (what text, id int)",
+            "CREATE FUNCTION sc.log() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN IF TG_OP = 'DELETE' THEN INSERT INTO sc.audit VALUES (TG_OP, OLD.id); RETURN OLD; END IF; INSERT INTO sc.audit VALUES (TG_OP, NEW.id); RETURN NEW; END$$",
+            "CREATE TRIGGER logged AFTER INSERT OR DELETE ON sc.r FOR EACH ROW EXECUTE FUNCTION sc.log()",
+            "INSERT INTO sc.r VALUES (1, 'one'), (2, 'two'), (3, 'three')",
+            "ALTER TABLE sc.r ENABLE ROW LEVEL SECURITY",
+            "ALTER TABLE sc.r FORCE ROW LEVEL SECURITY",
+            "CREATE POLICY first_only ON sc.r USING (id = 1)",
+        ]
+        .map(String::from);
+        let (mut s, src, _gone) = source_database(server, &setup);
+        let files = rows_export(&mut s, "sc", &["r"]);
+        psql_on(server, &src, "INSERT INTO sc.r VALUES (4, 'four')");
+        psql_on(server, &src, "DELETE FROM sc.audit");
+        let catalog = catalog_of(server, &src);
+        // Said before the replace runs: what it empties, and what of the user's runs as it does.
+        let f = s.run_blocking("database.inspectFile", json!({ "path": files[0], "schema": "sc" }), T).unwrap();
+        assert_eq!(
+            f["replaces"],
+            json!({
+                "schema": "sc", "tables": ["r"], "rowsOf": ["sc.r"],
+                "triggers": [{ "table": "sc.r", "name": "logged" }], "triggerCount": 1,
+                "rules": [], "ruleCount": 0,
+                "policies": [{ "table": "sc.r", "name": "first_only" }], "policyCount": 1,
+            }),
+            "{}: {f}",
+            server.name
+        );
+        let other = s.run_blocking("database.inspectFile", json!({ "path": files[0] }), T).unwrap();
+        assert_eq!(other["replaces"]["schema"], "public", "the connection's schema when none is asked: {other}");
+        s.run_blocking("database.import", json!({ "path": files[0], "into": "replace", "schema": "sc" }), T)
+            .unwrap_or_else(|e| panic!("{}: {e} [{}] {}", server.name, e.code(), e.data()));
+        assert_eq!(rows_of(server, &src, "sc.r"), "(1,one) | (2,two) | (3,three)", "{}", server.name);
+        let audit = "SELECT string_agg(what || id, ',' ORDER BY what, id) FROM sc.audit";
+        assert_eq!(psql_on(server, &src, audit), "DELETE1,DELETE2,DELETE3,DELETE4,INSERT1,INSERT2,INSERT3", "{}", server.name);
+        assert_eq!(catalog_of(server, &src), catalog, "{}", server.name);
+    }
+}
+
+/// Tables that reference each other in a circle are replaced together: their keys are set aside
+/// for the run and added again, checked, before `COMMIT`; new rows that break one fail the import
+/// as `foreignKeyFails`, naming it, and change nothing.
+#[test]
+fn a_circle_of_foreign_keys_is_replaced_together() {
+    require_testdb!();
+    for server in [pg14(), pgnew()] {
+        let setup = [
+            "CREATE SCHEMA sc",
+            "CREATE TABLE sc.a (id int PRIMARY KEY, b_id int)",
+            "CREATE TABLE sc.b (id int PRIMARY KEY, a_id int NOT NULL REFERENCES sc.a (id))",
+            "ALTER TABLE sc.a ADD CONSTRAINT a_b FOREIGN KEY (b_id) REFERENCES sc.b (id)",
+            "INSERT INTO sc.a VALUES (1, NULL), (2, NULL)",
+            "INSERT INTO sc.b VALUES (10, 1), (20, 2)",
+            "UPDATE sc.a SET b_id = 10 WHERE id = 1",
+            "UPDATE sc.a SET b_id = 20 WHERE id = 2",
+        ]
+        .map(String::from);
+        let (mut s, src, _gone) = source_database(server, &setup);
+        let files = rows_export(&mut s, "sc", &["a", "b"]);
+        let both = || (rows_of(server, &src, "sc.a"), rows_of(server, &src, "sc.b"));
+        let before = both();
+        psql_on(server, &src, "UPDATE sc.a SET b_id = NULL");
+        psql_on(server, &src, "DELETE FROM sc.b WHERE id = 20");
+        psql_on(server, &src, "DELETE FROM sc.a WHERE id = 2");
+        let catalog = catalog_of(server, &src);
+        // One file at a time would leave the other table's rows referencing nothing: dbee's own
+        // export writes each table to its own file, so both go in one file here.
+        let path = file(&s, "circle.sql");
+        let a = std::fs::read_to_string(&files[0]).unwrap();
+        let b = std::fs::read_to_string(&files[1]).unwrap();
+        let end = "-- dbee rows export complete\n";
+        std::fs::write(&path, format!("{}{}", a.strip_suffix(end).unwrap(), b.lines().skip(1).map(|l| format!("{l}\n")).collect::<String>()))
+            .unwrap();
+        s.run_blocking("database.import", json!({ "path": path, "into": "replace", "schema": "sc" }), T)
+            .unwrap_or_else(|e| panic!("{}: {e} [{}] {}", server.name, e.code(), e.data()));
+        assert_eq!(both(), before, "{}", server.name);
+        assert_eq!(catalog_of(server, &src), catalog, "{}: the keys are back as they were", server.name);
+
+        let broken = file(&s, "broken.sql");
+        std::fs::write(
+            &broken,
+            "-- dbee rows export (PostgreSQL)\nINSERT INTO \"a\" (\"id\", \"b_id\") VALUES\n  (CAST('1' AS integer), CAST('99' AS integer));\n\
+             INSERT INTO \"b\" (\"id\", \"a_id\") VALUES\n  (CAST('10' AS integer), CAST('1' AS integer));\n-- dbee rows export complete\n",
+        )
+        .unwrap();
+        let e = import_err(&mut s, json!({ "path": broken, "into": "replace", "schema": "sc" }));
+        assert_eq!(e.code(), "foreignKeyFails", "{}: {e} {}", server.name, e.data());
+        assert_eq!(e.data()["constraint"], "a_b", "{}", e.data());
+        assert_eq!(e.data()["table"], "sc.a", "{}", e.data());
+        assert_eq!(e.data()["references"], "sc.b", "{}", e.data());
+        assert_eq!(e.data()["sample"], json!({ "b_id": "99" }), "{}", e.data());
+        assert_eq!(both(), before, "{}", server.name);
+        assert_eq!(catalog_of(server, &src), catalog, "{}", server.name);
+        assert_eq!(replacing(&s), None);
+    }
+}
+
+/// `pg_dump --data-only` of a database with a large object writes the object's bytes besides
+/// the rows; a replace of rows does not replace large objects, so the file is refused before
+/// anything changes, in words that say why and what to do.
+#[test]
+fn large_objects_in_a_file_of_rows_are_refused_in_words() {
+    require_testdb!();
+    for server in [pg14(), pgnew()] {
+        let setup = ["CREATE TABLE public.t (a int)", "INSERT INTO public.t VALUES (1)", "SELECT lo_from_bytea(0, 'blob')"].map(String::from);
+        let (mut s, src, _gone) = source_database(server, &setup);
+        let path = file(&s, &format!("lo-{}.sql", server.name));
+        pg_dump_data_only(server, &src, &path, &[]);
+        assert!(std::fs::read_to_string(&path).unwrap().contains("lo_open"), "{}: the file holds a large object", server.name);
+        psql_on(server, &src, "INSERT INTO public.t VALUES (2)");
+        let (rows, objects) = (rows_of(server, &src, "public.t"), psql_on(server, &src, "SELECT count(*) FROM pg_largeobject_metadata"));
+        let e = import_err(&mut s, json!({ "path": path, "into": "replace", "schema": "public" }));
+        assert_eq!(e.code(), "dumpRefused", "{}: {e} {}", server.name, e.data());
+        assert_eq!(e.data()["why"]["code"], "largeObjects", "{}", e.data());
+        assert_eq!(e.data()["whatToDo"]["code"], "leaveOutLargeObjects", "{}", e.data());
+        assert!(e.to_string().contains("large object"), "{e}");
+        assert_eq!(rows_of(server, &src, "public.t"), rows, "{}", server.name);
+        assert_eq!(psql_on(server, &src, "SELECT count(*) FROM pg_largeobject_metadata"), objects);
+        assert_eq!(replacing(&s), None);
+    }
+}
+
+/// A second session on `db` that runs `sqls` and keeps its transaction open until dropped.
+struct Holder {
+    done: Option<std::sync::mpsc::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Holder {
+    fn new(server: &'static Server, db: &str, sqls: &[&str]) -> Holder {
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
+        let db = db.to_owned();
+        let sqls: Vec<String> = sqls.iter().map(|s| (*s).to_owned()).collect();
+        let thread = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            rt.block_on(async {
+                let mut c = server_config(server);
+                c.database = db;
+                let password = pw();
+                let target = dbee_driver::Target {
+                    config: &c,
+                    password: Some(&password),
+                    tunnel: None,
+                    purpose: dbee_driver::Purpose::Browse,
+                    create_file: false,
+                    allowed_dirs: None,
+                };
+                let conn = dbee_drivers::all().for_kind(dbee_config::DbKind::Postgres).unwrap().connect(target).await.unwrap();
+                for sql in &sqls {
+                    if let Err(e) = conn.run_untyped(sql, dbee_driver::QUERY_LIMITS).await {
+                        let _ = ready_tx.send(Err(format!("{sql}: {e}")));
+                        return;
+                    }
+                }
+                let _ = ready_tx.send(Ok(()));
+                let _ = rx.recv();
+                let _ = conn.run_untyped("ROLLBACK", dbee_driver::QUERY_LIMITS).await;
+                conn.close().await;
+            });
+        });
+        ready_rx.recv().unwrap().unwrap();
+        Holder { done: Some(tx), thread: Some(thread) }
+    }
+}
+
+impl Drop for Holder {
+    fn drop(&mut self) {
+        drop(self.done.take());
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+/// Every sequence of `db` with its `last_value` and `is_called`, in one line.
+fn sequences_of(server: &Server, db: &str) -> String {
+    let names = psql_on(
+        server,
+        db,
+        "SELECT string_agg(format('%I.%I', schemaname, sequencename), ',' ORDER BY schemaname, sequencename) FROM pg_sequences WHERE schemaname NOT IN ('pg_catalog', 'information_schema')",
+    );
+    names
+        .split(',')
+        .filter(|n| !n.is_empty())
+        .map(|n| format!("{n}={}", psql_on(server, db, &format!("SELECT last_value || ':' || is_called FROM {n}"))))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The rows of every table of `db` in every schema, but those `except` names (`schema.table`).
+fn every_row_but(server: &Server, db: &str, except: &[&str]) -> Vec<String> {
+    let names = psql_on(
+        server,
+        db,
+        "SELECT string_agg(format('%I.%I', n.nspname, c.relname), ',' ORDER BY n.nspname, c.relname) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+         WHERE c.relkind = 'r' AND n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname NOT LIKE 'pg\\_%'",
+    );
+    names
+        .split(',')
+        .filter(|n| !n.is_empty() && !except.contains(n))
+        .map(|n| {
+            format!("{n}: {}", psql_on(server, db, &format!("SELECT coalesce(string_agg(x::text, ' | ' ORDER BY x::text), '') FROM ONLY {n} x")))
+        })
+        .collect()
+}
+
+/// A replace sets the sequence values its file names with its rows or not at all: a value past a
+/// sequence's maximum, a sequence the schema lacks, a sequence another session holds (the file's
+/// own `lock_timeout` is not run in a replace, so the import waits) ended by the user's cancel or
+/// by a lost connection: each leaves every sequence's `last_value` and `is_called`, and every row,
+/// as they were. A good file sets each sequence exactly as `setval` does, also for a sequence that
+/// counts down and one that steps by 5.
+#[test]
+fn a_replace_sets_its_sequences_with_its_rows_or_not_at_all() {
+    require_testdb!();
+    let head = "-- dbee rows export (PostgreSQL)\n";
+    let end = "-- dbee rows export complete\n";
+    for server in [pg14(), pgnew()] {
+        let setup = [
+            "CREATE SCHEMA sc",
+            "CREATE SEQUENCE sc.s1",
+            "CREATE SEQUENCE sc.s2 MAXVALUE 10",
+            "CREATE SEQUENCE sc.down INCREMENT BY -1",
+            "CREATE SEQUENCE sc.five INCREMENT BY 5",
+            "CREATE TABLE sc.t (id int)",
+            "INSERT INTO sc.t VALUES (1)",
+        ]
+        .map(String::from);
+        let (mut s, src, _gone) = source_database(server, &setup);
+        let state = || (sequences_of(server, &src), rows_of(server, &src, "sc.t"), catalog_of(server, &src));
+        let before = state();
+        let body = |last: &str| format!("{head}INSERT INTO \"t\" (\"id\") VALUES (2);\nSELECT pg_catalog.setval('sc.s1', 500, true);\n{last}{end}");
+        // A value past the maximum; a sequence the schema lacks.
+        for (i, (last, code)) in
+            [("SELECT pg_catalog.setval('sc.s2', 50, true);\n", "server"), ("SELECT pg_catalog.setval('sc.gone', 5, true);\n", "replaceRefused")]
+                .iter()
+                .enumerate()
+        {
+            let path = file(&s, &format!("seq{i}.sql"));
+            std::fs::write(&path, body(last)).unwrap();
+            let e = import_err(&mut s, json!({ "path": path, "into": "replace", "schema": "sc" }));
+            assert_eq!(e.code(), *code, "{} case {i}: {e} {}", server.name, e.data());
+            assert_eq!(state(), before, "{} case {i}", server.name);
+        }
+        // Another session holds sc.s2; the file's lock_timeout is not run, so the import waits
+        // until the user's cancel, or until its connection is ended. (Nothing reads the
+        // sequences while the other session holds one: the read would wait too.)
+        let path = file(&s, "seq-held.sql");
+        std::fs::write(
+            &path,
+            body("SET lock_timeout = '1s';\nSELECT pg_catalog.setval('sc.s2', 5, true);\n").replacen(
+                head,
+                &format!("{head}SET lock_timeout = '1s';\n"),
+                1,
+            ),
+        )
+        .unwrap();
+        for how in ["cancel", "terminate"] {
+            let held = Holder::new(server, &src, &["BEGIN", "ALTER SEQUENCE sc.s2 INCREMENT BY 1"]);
+            let job = match s.execute("database.import", json!({ "path": path, "into": "replace", "schema": "sc" })) {
+                Ok(dbee_engine::Outcome::Started(job)) => job,
+                other => panic!("not started: {other:?}"),
+            };
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            let waiting = "SELECT pid FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid() AND wait_event_type = 'Lock' AND state = 'active'";
+            let pid = loop {
+                let pid = psql_on(server, &src, waiting);
+                if !pid.is_empty() {
+                    break pid;
+                }
+                assert!(std::time::Instant::now() < deadline, "{} {how}: the import never waited on the held sequence", server.name);
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            };
+            if how == "cancel" {
+                s.run_blocking("import.cancel", json!({ "job": job.0 }), T).unwrap();
+            } else {
+                psql_on(server, &src, &format!("SELECT pg_terminate_backend({pid})"));
+            }
+            let e = s.wait(job, T).unwrap_err();
+            let codes: &[&str] = if how == "cancel" { &["cancelled"] } else { &["connectionLost", "server"] };
+            drop(held);
+            assert!(codes.contains(&e.code()), "{} {how}: {e} [{}] {}", server.name, e.code(), e.data());
+            assert_eq!(state(), before, "{} {how}", server.name);
+        }
+        // A good file: each sequence as `setval` sets it, and the next value as it gives it.
+        let path = file(&s, "seq-good.sql");
+        std::fs::write(
+            &path,
+            body(
+                "SELECT pg_catalog.setval('sc.s2', 7, false);\nSELECT pg_catalog.setval('sc.down', -20, true);\nSELECT pg_catalog.setval('sc.five', 40, true);\n",
+            ),
+        )
+        .unwrap();
+        s.run_blocking("database.import", json!({ "path": path, "into": "replace", "schema": "sc" }), T)
+            .unwrap_or_else(|e| panic!("{}: {e} [{}] {}", server.name, e.code(), e.data()));
+        assert_eq!(sequences_of(server, &src), "sc.down=-20:true sc.five=40:true sc.s1=500:true sc.s2=7:false", "{}", server.name);
+        let next = "SELECT nextval('sc.s1') || ',' || nextval('sc.s2') || ',' || nextval('sc.down') || ',' || nextval('sc.five')";
+        assert_eq!(psql_on(server, &src, next), "501,7,-21,45", "{}", server.name);
+        assert_eq!(rows_of(server, &src, "sc.t"), "(2)", "{}", server.name);
+    }
+}
+
+/// A replace empties exactly the relations it says it empties, said before it runs and in its
+/// result: a partitioned table with its partitions at every level; a plain table without its
+/// inheritance children (`ONLY`), one of them in another schema. A foreign key from outside that
+/// set into it, an ancestor of it or a partition of it (any schema, `ON DELETE CASCADE`) is
+/// refused before anything changes. After each, every row of every table outside the set, in
+/// every schema, is as it was.
+#[test]
+fn a_replace_empties_exactly_the_relations_it_names() {
+    require_testdb!();
+    let head = "-- dbee rows export (PostgreSQL)\n";
+    let end = "-- dbee rows export complete\n";
+    for server in [pg14(), pgnew()] {
+        let setup = [
+            "CREATE SCHEMA sc",
+            "CREATE SCHEMA other",
+            "CREATE TABLE sc.parent (id int)",
+            "CREATE TABLE sc.kid (x int) INHERITS (sc.parent)",
+            "CREATE TABLE other.kid2 () INHERITS (sc.parent)",
+            "INSERT INTO sc.parent VALUES (1)",
+            "INSERT INTO sc.kid VALUES (2, 20)",
+            "INSERT INTO other.kid2 VALUES (3)",
+            "CREATE TABLE sc.pt (id int PRIMARY KEY) PARTITION BY RANGE (id)",
+            "CREATE TABLE sc.pt1 PARTITION OF sc.pt FOR VALUES FROM (0) TO (100) PARTITION BY RANGE (id)",
+            "CREATE TABLE other.pt11 PARTITION OF sc.pt1 FOR VALUES FROM (0) TO (50)",
+            "CREATE TABLE sc.pt2 PARTITION OF sc.pt FOR VALUES FROM (100) TO (200)",
+            "INSERT INTO sc.pt VALUES (1), (150)",
+            "CREATE TABLE sc.p (id int PRIMARY KEY) PARTITION BY RANGE (id)",
+            "CREATE TABLE sc.p1 PARTITION OF sc.p FOR VALUES FROM (0) TO (100)",
+            "CREATE TABLE sc.p2 PARTITION OF sc.p FOR VALUES FROM (100) TO (200)",
+            "INSERT INTO sc.p VALUES (1), (150)",
+            "CREATE TABLE other.o (pid int REFERENCES sc.p (id) ON DELETE CASCADE)",
+            "INSERT INTO other.o VALUES (1), (150)",
+            "CREATE TABLE sc.q (id int PRIMARY KEY) PARTITION BY RANGE (id)",
+            "CREATE TABLE sc.q1 PARTITION OF sc.q FOR VALUES FROM (0) TO (100)",
+            "INSERT INTO sc.q VALUES (1)",
+            "CREATE TABLE other.oq (qid int REFERENCES sc.q1 (id) ON DELETE CASCADE)",
+            "INSERT INTO other.oq VALUES (1)",
+            "CREATE TABLE sc.ip (id int)",
+            "CREATE TABLE sc.ic (PRIMARY KEY (id)) INHERITS (sc.ip)",
+            "INSERT INTO sc.ip VALUES (5)",
+            "INSERT INTO sc.ic VALUES (7)",
+            "CREATE TABLE other.oic (id int REFERENCES sc.ic (id) ON DELETE CASCADE)",
+            "INSERT INTO other.oic VALUES (7)",
+        ]
+        .map(String::from);
+        let (mut s, src, _gone) = source_database(server, &setup);
+        // (file body, the relations emptied, or the refusal's code)
+        let cases: [(&str, &[&str], &str); 5] = [
+            ("INSERT INTO \"parent\" (\"id\") VALUES (9);\n", &["sc.parent"], ""),
+            ("INSERT INTO \"pt\" (\"id\") VALUES (2), (120);\n", &["other.pt11", "sc.pt", "sc.pt1", "sc.pt2"], ""),
+            ("INSERT INTO \"ip\" (\"id\") VALUES (6);\n", &["sc.ip"], ""),
+            ("INSERT INTO \"p1\" (\"id\") VALUES (2);\n", &[], "replaceRefused"),
+            ("INSERT INTO \"q\" (\"id\") VALUES (2);\n", &[], "replaceRefused"),
+        ];
+        for (i, (body, emptied, code)) in cases.iter().enumerate() {
+            let path = file(&s, &format!("set{i}.sql"));
+            std::fs::write(&path, format!("{head}{body}{end}")).unwrap();
+            let (rest, catalog) = (every_row_but(server, &src, emptied), catalog_of(server, &src));
+            let said = s.run_blocking("database.inspectFile", json!({ "path": path, "schema": "sc" }), T).unwrap();
+            if code.is_empty() {
+                assert_eq!(said["replaces"]["rowsOf"], json!(emptied), "{} case {i}: said before: {said}", server.name);
+                let done = s
+                    .run_blocking("database.import", json!({ "path": path, "into": "replace", "schema": "sc" }), T)
+                    .unwrap_or_else(|e| panic!("{} case {i}: {e} [{}] {}", server.name, e.code(), e.data()));
+                assert_eq!(done["replaced"]["rowsOf"], json!(emptied), "{} case {i}: {done}", server.name);
+            } else {
+                let e = import_err(&mut s, json!({ "path": path, "into": "replace", "schema": "sc" }));
+                assert_eq!(e.code(), *code, "{} case {i}: {e} {}", server.name, e.data());
+            }
+            assert_eq!(every_row_but(server, &src, emptied), rest, "{} case {i}: a row outside the set changed", server.name);
+            assert_eq!(catalog_of(server, &src), catalog, "{} case {i}", server.name);
+        }
+        assert_eq!(rows_of(server, &src, "sc.parent"), "(2) | (3) | (9)", "{}: the children kept their rows", server.name);
+    }
+}
+
+/// What may not be a replace's schema (the server's own), and a file of rows that holds none,
+/// are refused in words that say so, before anything changes.
+#[test]
+fn a_server_schema_and_a_file_without_rows_are_refused_in_words() {
+    require_testdb!();
+    let server = pg14();
+    let (mut s, src, _gone) = source_database(server, &["CREATE SCHEMA sc".to_owned(), "CREATE TABLE sc.t (id int)".to_owned()]);
+    let head = "-- dbee rows export (PostgreSQL)\n";
+    let end = "-- dbee rows export complete\n";
+    let path = file(&s, "is.sql");
+    std::fs::write(&path, format!("{head}INSERT INTO \"sql_features\" (\"feature_id\") VALUES ('x');\n{end}")).unwrap();
+    for schema in ["information_schema", "pg_catalog", "pg_toast"] {
+        let e = import_err(&mut s, json!({ "path": path, "into": "replace", "schema": schema }));
+        assert_eq!(e.code(), "replaceRefused", "{schema}: {e} {}", e.data());
+        assert!(e.to_string().contains("the server's own"), "{schema}: {e}");
+    }
+    let empty = file(&s, "empty.sql");
+    std::fs::write(&empty, format!("{head}{end}")).unwrap();
+    let e = import_err(&mut s, json!({ "path": empty, "into": "replace", "schema": "sc" }));
+    assert_eq!(e.code(), "dumpRefused", "{e} {}", e.data());
+    assert_eq!(e.data()["why"]["code"], "noRows", "{}", e.data());
+    assert!(e.to_string().contains("no rows"), "{e}");
+    let _ = src;
+}
+
+/// A rule on a table whose rows go is refused before anything changes, named (it can keep the
+/// old rows or write elsewhere); a trigger that keeps rows its DELETE meant to remove fails the
+/// replace, naming the table, and nothing changes, the other table it wrote to included.
+#[test]
+fn a_rule_or_a_trigger_that_keeps_rows_fails_the_replace() {
+    require_testdb!();
+    let head = "-- dbee rows export (PostgreSQL)\n";
+    let end = "-- dbee rows export complete\n";
+    for server in [pg14(), pgnew()] {
+        let setup = [
+            "CREATE SCHEMA sc",
+            "CREATE TABLE sc.t (id int)",
+            "INSERT INTO sc.t VALUES (1)",
+            "CREATE TABLE sc.u (id int)",
+            "INSERT INTO sc.u VALUES (1)",
+            "CREATE TABLE sc.other (id int)",
+            "INSERT INTO sc.other VALUES (1)",
+            "CREATE TABLE sc.w (id int)",
+            "INSERT INTO sc.w VALUES (1)",
+            "CREATE FUNCTION sc.keep() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN DELETE FROM sc.other; RETURN NULL; END$$",
+            "CREATE TRIGGER keep BEFORE DELETE ON sc.w FOR EACH ROW EXECUTE FUNCTION sc.keep()",
+            "CREATE RULE nothing AS ON DELETE TO sc.t DO INSTEAD NOTHING",
+            "CREATE RULE also AS ON DELETE TO sc.u DO ALSO DELETE FROM sc.other",
+        ]
+        .map(String::from);
+        let (mut s, src, _gone) = source_database(server, &setup);
+        for (table, code, named) in [("t", "replaceRefused", "nothing"), ("u", "replaceRefused", "also"), ("w", "replaceRefused", "w")] {
+            let (all, catalog) = (every_row_but(server, &src, &[]), catalog_of(server, &src));
+            let path = file(&s, &format!("keep-{table}.sql"));
+            std::fs::write(&path, format!("{head}INSERT INTO \"{table}\" (\"id\") VALUES (2);\n{end}")).unwrap();
+            let e = import_err(&mut s, json!({ "path": path, "into": "replace", "schema": "sc" }));
+            assert_eq!(e.code(), code, "{} {table}: {e} {}", server.name, e.data());
+            assert!(e.data()["objects"][0]["name"].as_str().unwrap().contains(named), "{} {table}: {}", server.name, e.data());
+            assert_eq!(every_row_but(server, &src, &[]), all, "{} {table}", server.name);
+            assert_eq!(catalog_of(server, &src), catalog, "{} {table}", server.name);
+        }
     }
 }

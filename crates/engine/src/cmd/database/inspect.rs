@@ -1,17 +1,20 @@
 //! `database.inspectFile`: what a dump file is, read in a job without running any of it
 //! ([`dbee_dump::inspect`]), and whether it fits the connection: its engine, the server it came
 //! from against this one, the `pg_restore` a PostgreSQL archive needs, and the name NEW DATABASE
-//! proposes against the databases the server already has.
+//! proposes against the databases the server already has. A file of rows inspected for an open
+//! PostgreSQL database also says what a replace with it would empty, and the user's triggers,
+//! rules and row-security policies on those tables ([`Replaces`]).
 
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use dbee_config::DbKind;
-use dbee_driver::Purpose;
+use dbee_driver::{Connection, Purpose, QUERY_LIMITS};
 use dbee_dump::inspect::{self, Inspected, Kind};
 use dbee_dump::tools::{ArchiveFormat, Need, Version, search};
+use dbee_sql::Dialect;
 
-use super::{DumpKind, DumpSource, FileFacts, MadeBy, ObjectCounts, Versions, tools};
+use super::{DumpKind, DumpSource, FileFacts, MadeBy, ObjectCounts, OnTable, REPLACES_LISTED, Replaces, Versions, tools};
 use crate::jobs::Stop;
 use crate::transfers::side::open_side_connection;
 use crate::transfers::{TransferError, Words};
@@ -137,6 +140,7 @@ fn facts_of(read: &Inspected, to: Option<&For>, tool: Option<super::ToolState>, 
         tool,
         older_target,
         suggested_name: suggested,
+        replaces: None,
     }
 }
 
@@ -154,6 +158,7 @@ fn name_bytes(kind: DbKind) -> usize {
 pub(super) fn inspect_file(s: &mut Session, params: &crate::Json) -> Result<Outcome, EngineError> {
     let id = super::connection_param(s, params)?;
     let path = super::needed_path(s, params, "path")?;
+    let schema = crate::cmd::p::opt_str(params, "schema")?.map(str::to_owned);
     #[cfg(feature = "fakes")]
     if s.fakes.is_some() {
         return Err(super::comes_later());
@@ -183,7 +188,7 @@ pub(super) fn inspect_file(s: &mut Session, params: &crate::Json) -> Result<Outc
             Err(e) => Err(e.to_string()),
         };
         let r = match read {
-            Ok(read) => Ok(finish(read, to, lister, ask, &path).await),
+            Ok(read) => Ok(finish(read, to, lister, ask, &path, schema).await),
             Err(os) => Err(read_failed(path, os)),
         };
         let apply: crate::Apply = Box::new(move |_: &mut Session| {
@@ -207,13 +212,21 @@ async fn finish(
     lister: Option<impl std::future::Future<Output = Result<Arc<dyn dbee_driver::Connection>, crate::transfers::side::SideError>> + Send>,
     ask: Option<tools::Ask>,
     path: &std::path::Path,
+    schema: Option<String>,
 ) -> FileFacts {
-    let taken = match lister {
-        Some(open) => match open.await {
-            Ok(conn) => conn.list_databases().await.unwrap_or_default(),
-            Err(_) => Vec::new(),
-        },
+    let conn = match lister {
+        Some(open) => open.await.ok(),
+        None => None,
+    };
+    let taken = match &conn {
+        Some(conn) => conn.list_databases().await.unwrap_or_default(),
         None => Vec::new(),
+    };
+    let rows_into_postgres =
+        read.data_only && matches!(read.kind, Kind::PgSql | Kind::Sql) && to.as_ref().is_some_and(|t| t.kind == DbKind::Postgres);
+    let replaces = match &conn {
+        Some(conn) if rows_into_postgres => replaces(conn.as_ref(), path, read.compressed, schema).await,
+        _ => None,
     };
     let tool = match ask {
         Some(mut ask) if read.kind == Kind::PgArchive => {
@@ -245,5 +258,61 @@ async fn finish(
     let stem = path.file_name().map(|n| n.to_string_lossy().into_owned());
     let max = to.as_ref().map_or(inspect::PG_NAME_BYTES, |t| name_bytes(t.kind));
     let suggested = inspect::suggested_name(read.database.as_deref(), read.made.as_deref(), stem.as_deref(), &taken, max);
-    facts_of(&read, to.as_ref(), tool, Some(suggested))
+    FileFacts { replaces, ..facts_of(&read, to.as_ref(), tool, Some(suggested)) }
+}
+
+/// What a replace with the file of rows at `path` would empty in `schema` (else the
+/// connection's current schema), and the triggers, rules and policies on those tables; `None`
+/// when the file or the catalog cannot be read (the replace itself then says why).
+async fn replaces(conn: &dyn Connection, path: &std::path::Path, compressed: bool, schema: Option<String>) -> Option<Replaces> {
+    let file = path.to_owned();
+    let named = tokio::task::spawn_blocking(move || dbee_dump::plan::rows_tables(&file, compressed)).await.ok()?.ok()?;
+    let schema = match schema {
+        Some(schema) => schema,
+        None => first_column(conn, "SELECT pg_catalog.current_schema()").await?.into_iter().next()?,
+    };
+    let mut tables: Vec<String> = named.tables.into_iter().map(|(_, t)| t).collect();
+    tables.truncate(dbee_dump::plan::ROWS_TABLES_MAX);
+    let filled = super::replace::relations(conn, &schema, &tables).await.ok()?;
+    let set = super::replace::emptied(conn, &filled).await.ok()?;
+    let rows_of: Vec<String> = set.iter().map(super::replace::Rel::shown).collect();
+    if set.is_empty() {
+        return Some(Replaces { schema, tables, rows_of, ..Replaces::default() });
+    }
+    let d = Dialect::Postgres;
+    let mut oids = Vec::with_capacity(set.len());
+    for r in &set {
+        oids.push(format!("{}::pg_catalog.oid", d.literal(&r.oid).ok()?));
+    }
+    let oids = oids.join(", ");
+    let on = |from: &str, name: &str, rel: &str, extra: &str| {
+        format!(
+            "SELECT n.nspname::text || '.' || c.relname::text, x.{name}::text, count(*) OVER ()::text FROM {from} x \
+             JOIN pg_catalog.pg_class c ON c.oid = x.{rel} JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+             WHERE x.{rel} IN ({oids}){extra} ORDER BY 1, 2 LIMIT {REPLACES_LISTED}"
+        )
+    };
+    let (triggers, trigger_count) = listed(conn, &on("pg_catalog.pg_trigger", "tgname", "tgrelid", " AND NOT x.tgisinternal")).await?;
+    let (rules, rule_count) = listed(conn, &on("pg_catalog.pg_rewrite", "rulename", "ev_class", " AND x.rulename <> '_RETURN'")).await?;
+    let (policies, policy_count) = listed(conn, &on("pg_catalog.pg_policy", "polname", "polrelid", "")).await?;
+    Some(Replaces { schema, tables, rows_of, triggers, trigger_count, rules, rule_count, policies, policy_count })
+}
+
+/// The `(table, name)` rows of `sql` and the count its third column holds.
+async fn listed(conn: &dyn Connection, sql: &str) -> Option<(Vec<OnTable>, u64)> {
+    let r = conn.run_untyped(sql, QUERY_LIMITS).await.ok()?;
+    let mut count = 0;
+    let mut out = Vec::with_capacity(r.rows.len());
+    for row in r.rows {
+        let mut c = row.into_iter();
+        let (table, name, n) = (c.next().flatten()?, c.next().flatten()?, c.next().flatten()?);
+        count = n.parse().unwrap_or(0);
+        out.push(OnTable { table, name });
+    }
+    Some((out, count))
+}
+
+async fn first_column(conn: &dyn Connection, sql: &str) -> Option<Vec<String>> {
+    let r = conn.run_untyped(sql, QUERY_LIMITS).await.ok()?;
+    Some(r.rows.into_iter().filter_map(|row| row.into_iter().next().flatten()).collect())
 }

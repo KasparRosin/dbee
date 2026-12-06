@@ -67,8 +67,8 @@ pub trait Filter: Send {
     fn statement(&mut self, st: &Statement) -> Verdict;
     fn line(&mut self, l: &Line) -> Verdict;
     /// Statements the filter held back, run after the file's last and before `COMMIT`, each as
-    /// one statement. None unless a filter says otherwise.
-    fn before_commit(&mut self) -> Vec<Vec<u8>> {
+    /// one statement, with the file's line it starts on. None unless a filter says otherwise.
+    fn before_commit(&mut self) -> Vec<(u64, Vec<u8>)> {
         Vec::new()
     }
 }
@@ -95,7 +95,7 @@ pub const SEQUENCES_MAX: usize = 100_000;
 /// was.
 pub struct RowsFilter<'a> {
     target: dbee_sql::dumpfilter::postgres::Target<'a>,
-    held: Vec<Vec<u8>>,
+    held: Vec<(u64, Vec<u8>)>,
 }
 
 impl<'a> RowsFilter<'a> {
@@ -111,7 +111,7 @@ impl Filter for RowsFilter<'_> {
                 if self.held.len() >= SEQUENCES_MAX {
                     return Verdict::Refuse { why: format!("more than {SEQUENCES_MAX} sequence values in one file") };
                 }
-                self.held.push(st.text.clone());
+                self.held.push((st.line, st.text.clone()));
                 Verdict::Drop { why }
             }
             other => other,
@@ -120,7 +120,7 @@ impl Filter for RowsFilter<'_> {
     fn line(&mut self, l: &Line) -> Verdict {
         dbee_sql::dumpfilter::postgres::line(l)
     }
-    fn before_commit(&mut self) -> Vec<Vec<u8>> {
+    fn before_commit(&mut self) -> Vec<(u64, Vec<u8>)> {
         std::mem::take(&mut self.held)
     }
 }
@@ -281,6 +281,14 @@ pub async fn run(x: Exec<'_>) -> Result<Done, ExecError> {
 /// [`run`], with dbee's own statements `before` run inside the guard's transaction before the
 /// file's first (PostgreSQL and SQLite: an error in them rolls back as the file's would).
 pub async fn run_with(x: Exec<'_>, before: &[String]) -> Result<Done, ExecError> {
+    run_around(x, before, &[]).await
+}
+
+/// [`run_with`], with dbee's own statements `after` run once the file's last statement has run
+/// and its deferred keys are checked (`SET CONSTRAINTS ALL IMMEDIATE`), before what the filter
+/// held back ([`Filter::before_commit`]) and `COMMIT`: an error in them rolls back as the file's
+/// would.
+pub async fn run_around(x: Exec<'_>, before: &[String], after: &[String]) -> Result<Done, ExecError> {
     let path = x.file.to_path_buf();
     let maker = x.maker;
     // A gzip file is read whole for its end: a cancel meanwhile answers at once, and `stopped`
@@ -307,7 +315,7 @@ pub async fn run_with(x: Exec<'_>, before: &[String]) -> Result<Done, ExecError>
         Err(e) => return Err(ExecError::Read(e.to_string())),
     };
     let path = x.file.to_path_buf();
-    run_reading(x, before, move |tx| read(&path, gzip, &tx)).await
+    run_reading(x, before, after, move |tx| read(&path, gzip, &tx)).await
 }
 
 /// Runs what `out` gives instead of the file: a tool's output (`pg_restore -f -`, an archive
@@ -315,7 +323,7 @@ pub async fn run_with(x: Exec<'_>, before: &[String]) -> Result<Done, ExecError>
 /// file's is again before `COMMIT`; `out` must answer an error rather than its end when the tool
 /// failed, so that a failed tool's output is rolled back, never committed. `x.file` is not read.
 pub async fn run_piped(x: Exec<'_>, out: Box<dyn Read + Send>) -> Result<Done, ExecError> {
-    run_reading(x, &[], move |tx| {
+    run_reading(x, &[], &[], move |tx| {
         let n = Arc::new(AtomicU64::new(0));
         read_from(Box::new(Counted { inner: out, n: Arc::clone(&n) }), &n, &tx);
     })
@@ -323,7 +331,12 @@ pub async fn run_piped(x: Exec<'_>, out: Box<dyn Read + Send>) -> Result<Done, E
 }
 
 /// The run itself, its bytes from `reader` (on a blocking thread) into the channel it is given.
-async fn run_reading(x: Exec<'_>, before: &[String], reader: impl FnOnce(mpsc::Sender<Chunk>) + Send + 'static) -> Result<Done, ExecError> {
+async fn run_reading(
+    x: Exec<'_>,
+    before: &[String],
+    after: &[String],
+    reader: impl FnOnce(mpsc::Sender<Chunk>) + Send + 'static,
+) -> Result<Done, ExecError> {
     let maker = x.maker;
     let (tx, rx) = mpsc::channel(4);
     tokio::task::spawn_blocking(move || reader(tx));
@@ -370,7 +383,7 @@ async fn run_reading(x: Exec<'_>, before: &[String], reader: impl FnOnce(mpsc::S
         failed => failed,
     };
     let ran = match ran {
-        Ok(()) => r.held_back(dialect).await,
+        Ok(()) => r.held_back(dialect, after).await,
         failed => failed,
     };
     match (ran, transaction) {
@@ -760,25 +773,27 @@ impl Runner<'_> {
         }
     }
 
-    /// Runs what the filter held back for the end ([`Filter::before_commit`]), after the file's
-    /// last statement: on PostgreSQL first `SET CONSTRAINTS ALL IMMEDIATE`, so that a deferred
-    /// key the rows break fails here, before anything held back runs, and not at `COMMIT`.
-    async fn held_back(&mut self, dialect: Dialect) -> Result<(), ExecError> {
+    /// Runs the caller's `after` and then what the filter held back for the end
+    /// ([`Filter::before_commit`]), after the file's last statement: on PostgreSQL first
+    /// `SET CONSTRAINTS ALL IMMEDIATE`, so that a deferred key the rows break fails here, before
+    /// anything held back runs, and not at `COMMIT`.
+    async fn held_back(&mut self, dialect: Dialect, after: &[String]) -> Result<(), ExecError> {
         let held = self.filter.before_commit();
-        if held.is_empty() {
+        if held.is_empty() && after.is_empty() {
             return Ok(());
         }
-        let mut all = Vec::with_capacity(held.len().saturating_add(1));
+        let mut all: Vec<(Option<u64>, Vec<u8>)> = Vec::with_capacity(held.len().saturating_add(after.len()).saturating_add(1));
         if dialect == Dialect::Postgres {
-            all.push(b"SET CONSTRAINTS ALL IMMEDIATE".to_vec());
+            all.push((None, b"SET CONSTRAINTS ALL IMMEDIATE".to_vec()));
         }
-        all.extend(held);
-        for sql in all {
+        all.extend(after.iter().map(|sql| (None, sql.as_bytes().to_vec())));
+        all.extend(held.into_iter().map(|(line, sql)| (Some(line), sql)));
+        for (line, sql) in all {
             if self.gate.cancelled() {
                 return Err(ExecError::Cancelled);
             }
             if let Err(e) = self.conn.import_statement(&sql).await {
-                return Err(self.db_error(None, statement_head(&sql), e));
+                return Err(self.db_error(line, statement_head(&sql), e));
             }
             self.done.statements = self.done.statements.saturating_add(1);
         }

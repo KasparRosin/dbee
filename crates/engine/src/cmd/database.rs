@@ -66,7 +66,7 @@ pub(crate) const SPECS: &[CommandSpec] = &[
         label: "Inspect Dump File",
         menu: &[],
         shortcut: None,
-        params: "{path, connection?}",
+        params: "{path, connection?, schema?}",
         enabled: always,
         run: inspect_file,
         journal: false,
@@ -457,6 +457,42 @@ pub struct FileFacts {
     /// (`shop_2026_12_04`), else the file's name; lower case, other characters `_`; cut to the
     /// engine's limit on a character boundary; `_2`, `_3`, … when the server has that name.
     pub suggested_name: Option<String>,
+    /// A file of rows inspected for an open PostgreSQL database: what a replace with it would
+    /// empty, and what of the user's would run as it does; absent for every other file.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub replaces: Option<Replaces>,
+}
+
+/// The most objects of one kind [`Replaces`] lists; its counts go on.
+pub const REPLACES_LISTED: usize = 100;
+
+/// What a replace with a file of rows would do on an open PostgreSQL database, said before it
+/// runs: the tables whose rows are deleted, and the triggers, rules and row-security policies on
+/// them, which run (or apply) as the rows are deleted and inserted. Each list holds at most
+/// [`REPLACES_LISTED`]; its count is the whole number.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Replaces {
+    /// The schema the rows go into (the `schema` asked for, else the connection's).
+    pub schema: String,
+    /// The tables the file fills, as the server folds their names.
+    pub tables: Vec<String>,
+    /// Every relation whose rows go, `schema.name`: the tables, and a partitioned table's
+    /// partitions at every level (a plain table's inheritance children keep theirs).
+    pub rows_of: Vec<String>,
+    pub triggers: Vec<OnTable>,
+    pub trigger_count: u64,
+    pub rules: Vec<OnTable>,
+    pub rule_count: u64,
+    pub policies: Vec<OnTable>,
+    pub policy_count: u64,
+}
+
+/// A trigger, rule or policy and the table it is on (`schema.name`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct OnTable {
+    pub table: String,
+    pub name: String,
 }
 
 /// The server a file was dumped from, as far as its header says.

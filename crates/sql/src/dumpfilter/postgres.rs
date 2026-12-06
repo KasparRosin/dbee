@@ -118,7 +118,17 @@ pub struct Rows<'a> {
     pub schema: &'a str,
     /// The tables' names as the server folds them.
     pub tables: &'a [String],
+    /// The sequences of `schema` whose values the file may set, as the server folds their names.
+    pub sequences: &'a [String],
 }
+
+/// Why a file of rows drops its `SET row_security = off`: the replace runs with it off already.
+pub const ROW_SECURITY_OFF: &str = "the replace runs with row security off";
+
+/// Why a file of rows drops a setting that bounds how long a statement or a lock may take: in a
+/// replace, a timeout of the file's would end the import halfway on another session's lock,
+/// where the user can see it wait and cancel it.
+pub const TIMEOUT_DROPPED: &str = "a replace waits for other sessions' locks and is cancelled by the user, not by the file's timeout";
 
 /// What a client command line gets.
 pub fn line(l: &Line) -> Verdict {
@@ -202,13 +212,36 @@ fn rows_statement(st: &Statement, s: &Toks<'_>, t: &Target<'_>, r: &Rows<'_>) ->
         {
             Verdict::Pass
         }
+        // pg_dump writes `off`, which the replace has set already; anything else would hide rows
+        // from the replace's DELETE.
+        Some("SET") if matches!(s.name(1).as_deref(), Some("row_security")) => {
+            if s.t.len() == 4 && (s.is(2, "TO") || s.text(2) == Some("=")) && s.value(3).is_some_and(|v| v.eq_ignore_ascii_case("off")) {
+                Verdict::Drop { why: ROW_SECURITY_OFF }
+            } else {
+                refuse("row security set by the file to other than off, which would hide rows from the replace")
+            }
+        }
+        Some("SET")
+            if matches!(
+                s.name(1).as_deref(),
+                Some("lock_timeout" | "statement_timeout" | "idle_in_transaction_session_timeout" | "transaction_timeout")
+            ) =>
+        {
+            Verdict::Drop { why: TIMEOUT_DROPPED }
+        }
         Some("SET") => set(s, t),
         Some("SELECT") if s.is(3, "set_config") => select(s, t),
         // A sequence's value, as `--data-only` writes it: only a sequence of the rows' schema,
         // set once every row is in.
         Some("SELECT") if s.is(3, "setval") => {
-            if !s.value(5).as_deref().and_then(sequence_schema).is_some_and(|sc| sc == r.schema) {
+            let Some((schema, name)) = s.value(5).as_deref().and_then(sequence_name) else {
+                return refuse("a sequence named other than in two parts, as a dump names one");
+            };
+            if schema != r.schema {
                 return Verdict::Refuse { why: format!("a sequence value set outside {}, the schema the rows go into", r.schema) };
+            }
+            if !r.sequences.contains(&name) {
+                return Verdict::Refuse { why: format!("the sequence {name}, which the import did not check") };
             }
             match select(s, t) {
                 Verdict::Pass => Verdict::Drop { why: SEQUENCE_AT_END },
@@ -225,12 +258,26 @@ fn rows_statement(st: &Statement, s: &Toks<'_>, t: &Target<'_>, r: &Rows<'_>) ->
 /// rolls back.
 pub const SEQUENCE_AT_END: &str = "a sequence's value is set once every row is in";
 
-/// The schema of a sequence named in a string as pg_dump writes it (`public.s`, `"My S"."s"`):
-/// exactly two parts, folded as the server folds them; `None` for any other name.
-fn sequence_schema(v: &str) -> Option<String> {
+/// A sequence named in a string as pg_dump writes it (`public.s`, `"My S"."s"`): its schema and
+/// name, exactly two parts, folded as the server folds them; `None` for any other name.
+fn sequence_name(v: &str) -> Option<(String, String)> {
     let (schema, rest) = name_part(v)?;
-    let (_, end) = name_part(rest.strip_prefix('.')?)?;
-    end.is_empty().then_some(schema)
+    let (name, end) = name_part(rest.strip_prefix('.')?)?;
+    end.is_empty().then_some((schema, name))
+}
+
+/// The sequence a `SELECT pg_catalog.setval('<schema>.<name>', …)` sets, as `(schema, name)`
+/// folded as the server folds them; `None` for any other statement or name.
+pub fn rows_sequence(st: &Statement) -> Option<(String, String)> {
+    let text = std::str::from_utf8(&st.text).ok()?;
+    let s = Toks::new(text);
+    (s.is(0, "SELECT") && s.is(3, "setval")).then(|| s.value(5).as_deref().and_then(sequence_name)).flatten()
+}
+
+/// Whether `name` is one of the server's own schemas (`pg_catalog`, `information_schema`,
+/// `pg_toast`, any `pg_…`), which no file may write into.
+pub fn is_system_schema(name: &str) -> bool {
+    system_schema(name)
 }
 
 /// The first part of a dotted name in a string, folded as the server folds it, and what follows
@@ -284,6 +331,15 @@ pub fn rows_table(st: &Statement) -> Option<(Option<String>, String)> {
         (Some(table), false) => Some((None, table)),
         _ => None,
     }
+}
+
+/// Whether the statement writes a large object as pg_dump does (`SELECT pg_catalog.lo_create(…)`,
+/// `lo_open`, `lowrite`, `lo_close`, `lo_from_bytea`, `lo_unlink`).
+pub fn large_object(st: &Statement) -> bool {
+    let Ok(text) = std::str::from_utf8(&st.text) else { return false };
+    let s = Toks::new(text);
+    let lo = |i: usize| s.word(i).is_some_and(|f| f.starts_with("LO_") || f == "LOWRITE");
+    s.is(0, "SELECT") && (lo(1) || lo(3))
 }
 
 /// The setting an allowlisted `SET` names, lower case: what a [`SETTING_UNKNOWN`] drop dropped.
