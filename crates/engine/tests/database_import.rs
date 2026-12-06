@@ -1167,7 +1167,7 @@ fn failed_or_refused_replaces_on(server: &'static Server) {
 fn copy_file(path: &Path, table: &str, rows: u64) {
     use std::io::Write;
     let mut f = std::io::BufWriter::new(std::fs::File::create(path).unwrap());
-    write!(f, "{PG_HEAD}COPY {table} (a, b) FROM stdin;\n").unwrap();
+    writeln!(f, "{PG_HEAD}COPY {table} (a, b) FROM stdin;").unwrap();
     for i in 0..rows {
         writeln!(f, "{i}\tnew {i}").unwrap();
     }
