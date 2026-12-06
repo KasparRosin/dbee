@@ -1854,8 +1854,7 @@ fn the_table_bar_matches_ta() {
     without_the_panel(&mut ui);
     assert_eq!(ui.value("table-view-data"), true);
     assert_eq!(ui.value("table-view-structure"), false);
-    assert!(!enabled(&mut ui, "table-import"), "IMPORT off until its page is drawn");
-    for id in ["table-export", "table-refresh", "row-add", "table-view-data", "table-view-structure"] {
+    for id in ["table-import", "table-export", "table-refresh", "row-add", "table-view-data", "table-view-structure"] {
         assert!(enabled(&mut ui, id), "`{id}` on");
     }
     let estimate = ui.value("page-count").as_str().unwrap_or_default().to_string();
