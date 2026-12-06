@@ -19,7 +19,7 @@ use dbee_driver::{ApplyGate, Connection, DbError, Purpose, QUERY_LIMITS};
 use dbee_dump::command::ToolCommand;
 use dbee_dump::exec::{self, Exec, ExecError, PostgresFilter};
 use dbee_dump::inspect::{self, Inspected, Kind};
-use dbee_dump::run::{self as tool_run, Ended, Running};
+use dbee_dump::run::{self as tool_run, Cause, Ended, Running};
 use dbee_dump::secrets::RunDir;
 use dbee_dump::tls::Via;
 use dbee_dump::tools::{ArchiveFormat, Found, Need, search};
@@ -406,7 +406,13 @@ pub(super) fn exec_failed(e: ExecError, path: &std::path::Path, made_by: MadeBy)
                 object: known.and_then(|k| k.object),
                 ..ServerError::default()
             };
-            DatabaseError::Server(r).into_error(format!("{message}; nothing was imported."))
+            let what = match r.known {
+                Some(Cause::DefinerNotAllowed) => {
+                    " The file names another account than yours as a DEFINER=, which only an account allowed to set it (SET_USER_ID or SUPER) may do: import the file as such an account, or remove its DEFINER= clauses."
+                }
+                _ => "",
+            };
+            DatabaseError::Server(r).into_error(format!("{message}; nothing was imported.{what}"))
         }
         ExecError::Charset { .. } => {
             let why = Words::new("notAllowed", format!("{message}."));

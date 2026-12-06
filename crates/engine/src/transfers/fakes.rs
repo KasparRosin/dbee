@@ -108,6 +108,7 @@ const KNOWN: &[Cause] = &[
     Cause::DiskFull,
     Cause::RoleMissing,
     Cause::DefinerMissing,
+    Cause::DefinerNotAllowed,
     Cause::LockTimeout,
     Cause::ArchiveTooNew,
     Cause::AuthPlugin,
