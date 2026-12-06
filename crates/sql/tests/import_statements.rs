@@ -260,13 +260,13 @@ fn suggested_types_per_engine() {
         (guess(Kind::Json, 9), false),
         (guess(Kind::Text, 12), false),
     ];
-    assert_eq!(suggest(Dialect::Postgres, &cols), ["bigint", "numeric", "boolean", "timestamp", "jsonb", "text"]);
-    assert_eq!(suggest(Dialect::MySql, &cols), ["BIGINT", "DECIMAL(65,30)", "TINYINT(1)", "DATETIME(6)", "JSON", "VARCHAR(12)"]);
-    assert_eq!(suggest(Dialect::Sqlite, &cols), ["INTEGER", "NUMERIC", "BOOLEAN", "DATETIME", "TEXT", "TEXT"]);
+    assert_eq!(suggest(Dialect::Postgres, &cols, true), ["bigint", "numeric", "boolean", "timestamp", "jsonb", "text"]);
+    assert_eq!(suggest(Dialect::MySql, &cols, true), ["BIGINT", "DECIMAL(65,30)", "TINYINT(1)", "DATETIME(6)", "JSON", "VARCHAR(12)"]);
+    assert_eq!(suggest(Dialect::Sqlite, &cols, true), ["INTEGER", "NUMERIC", "BOOLEAN", "DATETIME", "TEXT", "TEXT"]);
     for (d, types) in [
-        (Dialect::Postgres, suggest(Dialect::Postgres, &cols)),
-        (Dialect::MySql, suggest(Dialect::MySql, &cols)),
-        (Dialect::Sqlite, suggest(Dialect::Sqlite, &cols)),
+        (Dialect::Postgres, suggest(Dialect::Postgres, &cols, true)),
+        (Dialect::MySql, suggest(Dialect::MySql, &cols, true)),
+        (Dialect::Sqlite, suggest(Dialect::Sqlite, &cols, true)),
     ] {
         assert!(types.iter().all(|t| is_choice(d, t)), "{d:?} {types:?}");
     }
@@ -282,10 +282,10 @@ fn mysql_row_budget_turns_widest_varchar_to_text() {
         (guess(Kind::Text, 10_000), false),
         (guess(Kind::Text, 1500), false),
     ];
-    assert_eq!(suggest(Dialect::MySql, &cols), ["VARCHAR(1500)", "VARCHAR(4000)", "VARCHAR(1500)", "TEXT", "VARCHAR(1500)"]);
+    assert_eq!(suggest(Dialect::MySql, &cols, true), ["VARCHAR(1500)", "VARCHAR(4000)", "VARCHAR(1500)", "TEXT", "VARCHAR(1500)"]);
     // Many columns: as many as needed, widest first, a key never.
     let many: Vec<(ColumnGuess, bool)> = (0..40).map(|i| (guess(Kind::Text, 500 + i), i == 39)).collect();
-    let types = suggest(Dialect::MySql, &many);
+    let types = suggest(Dialect::MySql, &many, true);
     assert_eq!(types[39], "VARCHAR(539)");
     let total: usize =
         types.iter().map(|t| t.strip_prefix("VARCHAR(").and_then(|n| n.strip_suffix(')')).map_or(12, |n| n.parse::<usize>().unwrap() * 4 + 2)).sum();
@@ -297,8 +297,11 @@ fn mysql_row_budget_turns_widest_varchar_to_text() {
 #[test]
 fn mysql_key_varchar_capped_at_768() {
     assert_eq!(MYSQL_KEY_CHARS, 768);
-    assert_eq!(suggest(Dialect::MySql, &[(guess(Kind::Text, 300), true)]), ["VARCHAR(300)"]);
-    assert_eq!(suggest(Dialect::MySql, &[(guess(Kind::Text, 2000), true)]), ["VARCHAR(768)"]);
+    assert_eq!(suggest(Dialect::MySql, &[(guess(Kind::Text, 300), true)], true), ["VARCHAR(300)"]);
+    assert_eq!(suggest(Dialect::MySql, &[(guess(Kind::Text, 2000), true)], true), ["VARCHAR(768)"]);
+    // Values of only the part of the file a scan read: no text column is sized from them.
+    assert_eq!(suggest(Dialect::MySql, &[(guess(Kind::Text, 5), true), (guess(Kind::Text, 5), false)], false), ["VARCHAR(768)", "TEXT"]);
+    assert_eq!(suggest(Dialect::Postgres, &[(guess(Kind::Text, 5), false)], false), ["text"]);
     assert!(key_fits(Dialect::MySql, &guess(Kind::Text, 768)));
     assert!(!key_fits(Dialect::MySql, &guess(Kind::Text, 769)), "longer key values suggest the added id");
     assert!(key_fits(Dialect::Postgres, &guess(Kind::Text, 5000)) && key_fits(Dialect::MySql, &guess(Kind::Integer, 5000)));

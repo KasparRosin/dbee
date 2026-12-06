@@ -71,8 +71,9 @@ pub fn added_id(d: Dialect, name: &str) -> Result<String, SqlError> {
     })
 }
 
-/// The type suggested for one file column whose values are `guess`.
-fn suggest_one(d: Dialect, guess: &ColumnGuess, key: bool) -> String {
+/// The type suggested for one file column whose values are `guess`; `whole`: they are all of the
+/// file's, not only those of the part a scan read.
+fn suggest_one(d: Dialect, guess: &ColumnGuess, key: bool, whole: bool) -> String {
     let t = match (d, guess.kind) {
         (Dialect::Postgres, Kind::Integer) => "bigint",
         (Dialect::Postgres, Kind::Decimal) => "numeric",
@@ -87,6 +88,9 @@ fn suggest_one(d: Dialect, guess: &ColumnGuess, key: bool) -> String {
         (Dialect::MySql, Kind::Date) => "DATE",
         (Dialect::MySql, Kind::Timestamp) => "DATETIME(6)",
         (Dialect::MySql, Kind::Json) => "JSON",
+        // Sized from the values only when they are all of the file's: past the part a scan read a
+        // value may be longer. Then the widest a key can be, and TEXT for every other column.
+        (Dialect::MySql, Kind::Text) if !whole => return if key { format!("VARCHAR({MYSQL_KEY_CHARS})") } else { "TEXT".to_owned() },
         (Dialect::MySql, Kind::Text) => {
             let n = guess.max_chars.max(1);
             return if key { format!("VARCHAR({})", n.min(MYSQL_KEY_CHARS)) } else { format!("VARCHAR({n})") };
@@ -119,11 +123,12 @@ fn mysql_row_bytes(type_sql: &str) -> usize {
     }
 }
 
-/// The types suggested for a file's columns: each by its values ([`ColumnGuess`]), a key column
-/// (`true`) within MySQL's key length, and on MySQL the widest `VARCHAR`s that are not a key made
-/// `TEXT` until the row fits [`MYSQL_ROW_BUDGET`].
-pub fn suggest(d: Dialect, columns: &[(ColumnGuess, bool)]) -> Vec<String> {
-    let mut types: Vec<String> = columns.iter().map(|(g, key)| suggest_one(d, g, *key)).collect();
+/// The types suggested for a file's columns: each by its values ([`ColumnGuess`]; `whole` when
+/// they are all of the file's, else no text column is sized from them), a key column (`true`)
+/// within MySQL's key length, and on MySQL the widest `VARCHAR`s that are not a key made `TEXT`
+/// until the row fits [`MYSQL_ROW_BUDGET`].
+pub fn suggest(d: Dialect, columns: &[(ColumnGuess, bool)], whole: bool) -> Vec<String> {
+    let mut types: Vec<String> = columns.iter().map(|(g, key)| suggest_one(d, g, *key, whole)).collect();
     if d != Dialect::MySql {
         return types;
     }

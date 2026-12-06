@@ -894,7 +894,7 @@ fn plan_new_table(ask: &NewAsk, nr: &NewRead) -> Result<NewTable, EngineError> {
                     (g, key == Some(i))
                 })
                 .collect();
-            let types = ddl::suggest(d, &guesses);
+            let types = ddl::suggest(d, &guesses, nr.read.complete);
             let mut names: Vec<String> = Vec::new();
             for (i, header) in file.iter().enumerate() {
                 let base = header.trim();
