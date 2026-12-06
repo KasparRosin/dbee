@@ -185,7 +185,7 @@ fn create_table_with_added_id_per_dialect() {
     );
     assert_eq!(
         create_table(Dialect::Sqlite, &t(), &[nc("code", "TEXT", true), nc("n", "INTEGER", false)], None).unwrap(),
-        r#"CREATE TABLE "shop"."prices" ("code" TEXT, "n" INTEGER, PRIMARY KEY ("code"))"#
+        r#"CREATE TABLE "shop"."prices" ("code" TEXT NOT NULL, "n" INTEGER, PRIMARY KEY ("code"))"#
     );
     // A type is one of the choices, never text written into the statement as it came.
     assert_eq!(

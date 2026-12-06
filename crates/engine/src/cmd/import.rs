@@ -632,6 +632,8 @@ fn new_table_import(s: &mut Session, params: &Json) -> Result<Outcome, EngineErr
     if s.fakes.is_some() {
         return Err(comes_later());
     }
+    #[cfg(feature = "fakes")]
+    let ask = NewAsk { scan_bytes: s.scan_bytes.unwrap_or(ask.scan_bytes), ..ask };
     let ask = NewAsk { name: Some(name), ..ask };
     let stop = Arc::new(crate::jobs::Stop::default());
     let progress = Arc::new(dbee_driver::transfer::Progress::new(None, None, None));
@@ -681,6 +683,8 @@ struct NewAsk {
     columns: Option<Vec<NewColumn>>,
     /// `addId`: `None` adds the id when no column is the key.
     add_id: Option<bool>,
+    /// How far the scan that checks the key reads ([`dbee_transfer::import::SCAN_BYTES`]).
+    scan_bytes: u64,
 }
 
 impl NewAsk {
@@ -727,6 +731,7 @@ impl NewAsk {
                 None => FileKind::of_path(path),
             },
             delimiter,
+            scan_bytes: dbee_transfer::import::SCAN_BYTES,
             decimal: p::opt_str(params, "decimal")?.map(|d| if d == "comma" { Decimal::Comma } else { Decimal::Point }),
             dates: p::opt_str(params, "dates")?.map(|d| match d {
                 "dmy" => DateOrder::Dmy,
@@ -786,8 +791,8 @@ async fn read_for_new_table(ask: &NewAsk, keep: usize) -> Result<NewRead, Engine
         Some(cols) => KeysToCheck { names: cols.iter().filter(|c| c.key && c.include).map(|c| c.from.clone()).collect(), id: false },
         None => KeysToCheck { names: Vec::new(), id: true },
     };
-    let (path, d) = (ask.path.clone(), ask.dialect);
-    let scanned = crate::transfers::blocking(move || scan_for_new_table(&path, kind, delimiter, keep, read_as, d, &check)).await?;
+    let (path, d, scan_bytes) = (ask.path.clone(), ask.dialect, ask.scan_bytes);
+    let scanned = crate::transfers::blocking(move || scan_for_new_table(&path, kind, delimiter, keep, read_as, d, &check, scan_bytes)).await?;
     let (read, scan) = scanned.map_err(|e| file_refused(&ask.path, &e))?;
     let detected = formats_of(&read.sniffed, read.bom, kind);
     let mut used = detected.clone();

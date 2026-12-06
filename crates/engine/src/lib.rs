@@ -320,6 +320,11 @@ pub struct Session {
     /// The fakes, once `test.fakeTransfer` armed them (the `fakes` feature, [`transfers::fakes`]).
     #[cfg(feature = "fakes")]
     pub(crate) fakes: Option<transfers::fakes::Fakes>,
+    /// How far an import into a new table scans the file to check its key, in place of
+    /// [`dbee_transfer::import::SCAN_BYTES`], so a test reaches a row past the scan with a small
+    /// file ([`Session::set_scan_bytes`]).
+    #[cfg(feature = "fakes")]
+    pub(crate) scan_bytes: Option<u64>,
     journal: Vec<(String, Json)>,
     value_cache: view::Cache,
 }
@@ -365,6 +370,8 @@ impl Session {
             tool_dirs: Vec::new(),
             #[cfg(feature = "fakes")]
             fakes: None,
+            #[cfg(feature = "fakes")]
+            scan_bytes: None,
             journal: Vec::new(),
             value_cache: view::Cache::default(),
         })
@@ -448,6 +455,14 @@ impl Session {
         if self.journal.len() > JOURNAL_MAX {
             self.journal.drain(..JOURNAL_DROP);
         }
+    }
+
+    /// Makes an import into a new table scan only the first `bytes` of its file to check the key
+    /// (rounded up to what one read gives), so a test file of a few kilobytes has rows past the
+    /// scan. Only with the `fakes` feature.
+    #[cfg(feature = "fakes")]
+    pub fn set_scan_bytes(&mut self, bytes: u64) {
+        self.scan_bytes = Some(bytes);
     }
 
     /// Runs a command and, when it starts a job, waits up to `timeout` for the job's result.
