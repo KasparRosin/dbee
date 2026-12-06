@@ -15,6 +15,7 @@ mod export;
 mod import;
 mod inspect;
 mod my_export;
+mod replace;
 mod sqlite_export;
 mod sqlite_import;
 mod tools;
@@ -54,7 +55,7 @@ pub(crate) const SPECS: &[CommandSpec] = &[
         label: "Import Database…",
         menu: &["File"],
         shortcut: None,
-        params: "{connection?, path, into: \"new\" | \"replace\", name?, file?, database?, tables?: [{schema, table}], keepOwners?, dialog?}",
+        params: "{connection?, path, into: \"new\" | \"replace\", name?, file?, database?, schema?, tables?: [{schema, table}], keepOwners?, dialog?}",
         enabled: import_enabled,
         run: import,
         journal: false,
@@ -507,9 +508,14 @@ pub(crate) fn after_connect(_s: &mut Session, _id: ConnectionId) {
 }
 
 /// Why table `table` of connection `id` refuses loads, counts, Apply and refresh now: a replace of
-/// its database runs (`Connected::replacing`). `None` for now: no replace runs yet.
-pub(crate) fn replace_blocks(_s: &Session, _id: ConnectionId, _table: &TableRef) -> Option<String> {
-    None
+/// its database runs (`Connected::replacing`, while its job is among the running transfers).
+pub(crate) fn replace_blocks(s: &Session, id: ConnectionId, _table: &TableRef) -> Option<String> {
+    let (job, database) = s.state.connection(Which::Id(id))?.replacing.as_ref()?;
+    s.state
+        .transfers
+        .iter()
+        .any(|t| t.job == *job)
+        .then(|| format!("An import is replacing rows of {database}'s tables; this table waits until it ends."))
 }
 
 // ---- enabled ------------------------------------------------------------------------------------
@@ -750,6 +756,10 @@ fn import(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
             run_base: s.allowed_dirs.as_ref().and_then(|d| d.first().cloned()).unwrap_or_else(std::env::temp_dir),
         });
         return import::start(s, import::NewDatabase { connection: id, path, name, keep_owners, restore });
+    }
+    if kind == Some(DbKind::Postgres) && into == "replace" {
+        let schema = p::opt_str(params, "schema")?.map(str::to_owned);
+        return replace::start(s, replace::Replace { connection: id, path, schema });
     }
     if kind == Some(DbKind::Sqlite) && into == "new" {
         let file = file.ok_or_else(|| bad("`file` is required for a new SQLite database file (an absolute path)"))?;

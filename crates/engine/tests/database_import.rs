@@ -913,3 +913,159 @@ fn sql_standard_bodies_import_and_run() {
         }
     }
 }
+
+// ---- replacing the rows of tables from a file of rows -------------------------------------------
+
+/// Every row of `table` on `db`, as text, in one line: what a replace is compared by.
+fn rows_of(server: &Server, db: &str, table: &str) -> String {
+    psql_on(server, db, &format!("SELECT coalesce(string_agg(x::text, ' | ' ORDER BY x::text), '') FROM {table} x"))
+}
+
+/// Schema `sc`'s catalog on `db`, in one line: its relations with their kinds and grants, its
+/// constraints, its indexes, its sequences' values and its triggers.
+fn catalog_of(server: &Server, db: &str) -> String {
+    psql_on(
+        server,
+        db,
+        "SELECT concat_ws(' / ', \
+           (SELECT string_agg(c.relname::text || ':' || c.relkind::text || ':' || coalesce(c.relacl::text, '-') || ':' || c.relowner::regrole::text, ',' ORDER BY c.relname) \
+              FROM pg_class c WHERE c.relnamespace = 'sc'::regnamespace), \
+           (SELECT string_agg(conname::text || ':' || pg_get_constraintdef(oid), ',' ORDER BY conname) FROM pg_constraint WHERE connamespace = 'sc'::regnamespace), \
+           (SELECT string_agg(indexname::text || ':' || indexdef, ',' ORDER BY indexname) FROM pg_indexes WHERE schemaname = 'sc'), \
+           (SELECT string_agg(sequencename::text || ':' || coalesce(last_value::text, 'unset'), ',' ORDER BY sequencename) FROM pg_sequences WHERE schemaname = 'sc'), \
+           (SELECT string_agg(tgname::text || ':' || tgenabled::text, ',' ORDER BY tgname) FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid WHERE c.relnamespace = 'sc'::regnamespace))",
+    )
+}
+
+const REPLACE_SETUP: [&str; 9] = [
+    "CREATE SCHEMA sc",
+    "CREATE TABLE sc.t (id int PRIMARY KEY, b text, c timestamptz, d numeric(5,2), e bytea, f int[], g boolean, h jsonb, i interval, j varchar(20)[])",
+    "CREATE TABLE sc.\"Odd Name\" (\"a b\" text, \"Ü\" int)",
+    "CREATE TABLE sc.\"x\"\"; DROP TABLE sc.t; --\" (\"y\"\"; --\" text, n serial)",
+    "INSERT INTO sc.t VALUES (1, E'it''s; DROP TABLE sc.t; --', '2026-12-06 05:00:00.123+05:45', -1.5, '\\x00ff5c27', '{1,NULL,3}', true, '{\"k\": \"v;\\\"q\"}', '1 day 02:00', '{\"a,b\",\"c\"}'), (2, E'back\\\\slash\\nline 😀', NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL)",
+    "INSERT INTO sc.\"Odd Name\" VALUES ('$v$ $$ '' \"', 7), (NULL, NULL)",
+    "INSERT INTO sc.\"x\"\"; DROP TABLE sc.t; --\" (\"y\"\"; --\") VALUES (E'\\\\.\\n\\\\.'), ('-- dbee rows export complete')",
+    "CREATE TABLE sc.other (x int)",
+    "GRANT SELECT ON sc.t TO PUBLIC",
+];
+
+/// The tables of [`REPLACE_SETUP`] that the files fill, as `rows_of` names them.
+const FILLED: [&str; 3] = ["sc.t", "sc.\"Odd Name\"", "sc.\"x\"\"; DROP TABLE sc.t; --\""];
+
+/// dbee's own rows files go back into the tables they came from: each table exported as SQL by
+/// `schema.exportTables` (hostile names and values; one file gzipped), its rows changed, and each
+/// file imported with `into: "replace"` into the open database: every table holds exactly the
+/// exported rows again, other tables and the catalog untouched. Then the same with the real
+/// `pg_dump --data-only` of the schema.
+#[test]
+fn own_rows_files_replace_the_rows_of_their_tables() {
+    require_testdb!();
+    for server in [pg14(), pgnew()] {
+        let (mut s, src, _gone) = source_database(server, &REPLACE_SETUP.map(String::from));
+        psql_on(server, &src, "INSERT INTO sc.other VALUES (5)");
+        let all = || FILLED.map(|t| rows_of(server, &src, t));
+        let before = all();
+        let mut files = rows_export(&mut s, "sc", &["Odd Name", "t", "x\"; DROP TABLE sc.t; --"]);
+        assert_eq!(files.len(), 3, "{files:?}");
+        for f in &files {
+            let text = std::fs::read_to_string(f).unwrap();
+            assert!(text.starts_with("-- dbee rows export (PostgreSQL)\n") && text.ends_with("-- dbee rows export complete\n"), "{text}");
+        }
+        let gz = gzipped(&files[0]);
+        files[0] = gz;
+        let change = |server: &Server| {
+            psql_on(server, &src, "UPDATE sc.t SET b = 'changed'");
+            psql_on(server, &src, "INSERT INTO sc.t (id) VALUES (99)");
+            psql_on(server, &src, "DELETE FROM sc.\"Odd Name\"");
+            psql_on(server, &src, "INSERT INTO sc.\"x\"\"; DROP TABLE sc.t; --\" (\"y\"\"; --\") VALUES ('new')");
+            psql_on(server, &src, "INSERT INTO sc.other VALUES (6)");
+        };
+        change(server);
+        // A file of rows sets no sequence: the catalog is compared with the one after the change.
+        let (other, catalog) = (rows_of(server, &src, "sc.other"), catalog_of(server, &src));
+        for f in &files {
+            let done = s
+                .run_blocking("database.import", json!({ "path": f, "into": "replace", "schema": "sc" }), T)
+                .unwrap_or_else(|e| panic!("{} {}: {e} [{}] {}", server.name, f.display(), e.code(), e.data()));
+            assert_eq!((&done["into"], &done["schema"]), (&json!("replace"), &json!("sc")), "{done}");
+            assert_eq!(done["tables"].as_array().map(Vec::len), Some(1), "{done}");
+        }
+        assert_eq!(all(), before, "{}: the files' rows", server.name);
+        assert_eq!(rows_of(server, &src, "sc.other"), other, "{}: a table no file fills", server.name);
+        assert_eq!(catalog_of(server, &src), catalog, "{}", server.name);
+
+        // pg_dump's own file of the schema's rows, with its sequence's value.
+        let path = file(&s, &format!("data-{}.sql", server.name));
+        pg_dump_data_only(server, &src, &path, &["--schema=sc"]);
+        let (before, other_before, catalog) = (all(), rows_of(server, &src, "sc.other"), catalog_of(server, &src));
+        change(server);
+        psql_on(server, &src, "SELECT setval('sc.\"x\"\"; DROP TABLE sc.t; --_n_seq\"', 500)");
+        let done = s
+            .run_blocking("database.import", json!({ "path": path, "into": "replace", "schema": "sc" }), T)
+            .unwrap_or_else(|e| panic!("{} pg_dump: {e} [{}] {}", server.name, e.code(), e.data()));
+        assert_eq!(done["tables"].as_array().map(Vec::len), Some(4), "{done}");
+        assert_eq!((all(), rows_of(server, &src, "sc.other")), (before, other_before), "{}: pg_dump --data-only", server.name);
+        assert_eq!(catalog_of(server, &src), catalog, "{}: the sequence is back", server.name);
+    }
+}
+
+/// A replace changes the database all or nothing: a file whose last row fails (after a sequence
+/// value it sets), a file refused before anything runs (another schema, a `pg_` name, a table the
+/// schema lacks, a value the server would compute, a second statement, `COPY … FROM PROGRAM`, no
+/// last line, a table another table's foreign key references, a file of a whole dump) each leave
+/// every table and the catalog exactly as they were.
+#[test]
+fn a_failed_or_refused_replace_leaves_every_table_as_it_was() {
+    require_testdb!();
+    let server = pg14();
+    let mut setup = REPLACE_SETUP.map(String::from).to_vec();
+    for sql in [
+        "CREATE TABLE sc.p (id int PRIMARY KEY)",
+        "CREATE TABLE sc.child (id int REFERENCES sc.p (id))",
+        "INSERT INTO sc.p VALUES (1)",
+        "INSERT INTO sc.child VALUES (1)",
+        "CREATE TABLE sc.later (id int PRIMARY KEY, p int REFERENCES sc.p (id) DEFERRABLE INITIALLY DEFERRED)",
+    ] {
+        setup.push(sql.to_owned());
+    }
+    let (mut s, src, _gone) = source_database(server, &setup);
+    let all = || ["sc.t", "sc.\"Odd Name\"", "sc.other", "sc.p", "sc.child", "sc.later"].map(|t| rows_of(server, &src, t));
+    let (before, catalog) = (all(), catalog_of(server, &src));
+    let head = "-- dbee rows export (PostgreSQL)\n";
+    let end = "-- dbee rows export complete\n";
+    let seq = "SELECT pg_catalog.setval('sc.\"x\"\"; DROP TABLE sc.t; --_n_seq\"', 77, true);\n";
+    let pg_end = "\n--\n-- PostgreSQL database dump complete\n--\n\n";
+    let cases: Vec<(&str, String)> = vec![
+        (
+            "server",
+            format!(
+                "{head}{seq}INSERT INTO \"t\" (\"id\", \"b\") VALUES\n  (CAST('10' AS integer), CAST('a' AS text));\nINSERT INTO \"t\" (\"id\") VALUES\n  (CAST('10' AS integer));\n{end}"
+            ),
+        ),
+        // A deferred key that the new rows break fails at the end, after the sequence's value.
+        ("server", format!("{head}{seq}INSERT INTO \"later\" (\"id\", \"p\") VALUES\n  (CAST('1' AS integer), CAST('5' AS integer));\n{end}")),
+        ("replaceRefused", format!("{head}INSERT INTO public.t (id) VALUES (1);\n{end}")),
+        ("replaceRefused", format!("{head}INSERT INTO \"pg_authid\" (\"rolname\") VALUES ('x');\n{end}")),
+        ("replaceRefused", format!("{head}INSERT INTO \"no_such\" (\"a\") VALUES (1);\n{end}")),
+        (
+            "dumpRefused",
+            format!("{head}INSERT INTO \"t\" (\"id\", \"b\") VALUES (CAST('11' AS integer), pg_catalog.pg_read_file('/etc/hostname'));\n{end}"),
+        ),
+        ("dumpRefused", format!("{head}INSERT INTO \"t\" (\"id\") VALUES ((SELECT 12));\n{end}")),
+        ("dumpRefused", format!("{head}INSERT INTO \"t\" (\"id\") VALUES (13);\nDELETE FROM \"other\";\n{end}")),
+        ("dumpRefused", format!("{head}COPY \"t\" (\"id\") FROM PROGRAM 'echo 14';\n{end}")),
+        ("dumpRefused", format!("{head}{seq}SELECT pg_catalog.setval('public.s', 1, true);\nINSERT INTO \"t\" (\"id\") VALUES (16);\n{end}")),
+        ("dumpIncomplete", format!("{head}INSERT INTO \"t\" (\"id\") VALUES (15);\n")),
+        ("replaceRefused", format!("{head}INSERT INTO \"p\" (\"id\") VALUES (1);\n{end}")),
+        ("badParams", format!("--\n-- PostgreSQL database dump\n--\n\nCREATE TABLE sc.n (a int);\nINSERT INTO sc.n VALUES (1);\n{pg_end}")),
+    ];
+    for (i, (code, text)) in cases.iter().enumerate() {
+        let path = file(&s, &format!("bad{i}.sql"));
+        std::fs::write(&path, text).unwrap();
+        let e = import_err(&mut s, json!({ "path": path, "into": "replace", "schema": "sc" }));
+        assert_eq!(e.code(), *code, "case {i}: {e} {}", e.data());
+        assert_eq!(all(), before, "case {i} changed a table");
+        assert_eq!(catalog_of(server, &src), catalog, "case {i} changed the catalog");
+        assert_eq!(s.inspect()["transfers"], json!([]), "case {i}");
+    }
+}
