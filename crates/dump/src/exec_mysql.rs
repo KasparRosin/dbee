@@ -55,3 +55,143 @@ impl Filter for MysqlFilter {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex, PoisonError};
+
+    use dbee_core::{Catalog, ResultSet};
+    use dbee_driver::transfer::{Progress, StatementDone};
+    use dbee_driver::{ApplyError, ApplyGate, BoxFuture, Cancel, Connection, DbError, DbFuture, Limits, ServerInfo, TransactionState};
+    use dbee_sql::Dialect;
+    use dbee_sql::dumpfilter::trailer::Maker;
+
+    use super::MysqlFilter;
+    use crate::exec::{self, Exec, ExecError};
+
+    /// A MySQL-family session that runs every statement it is sent and answers every query with
+    /// one row: `answer`, as the server's session state would read.
+    struct Session {
+        info: ServerInfo,
+        answer: [&'static str; 4],
+        sent: Mutex<Vec<String>>,
+    }
+
+    struct NoCancel;
+
+    impl Cancel for NoCancel {
+        fn cancel(&self) -> DbFuture<'_, ()> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    impl Session {
+        fn new(answer: [&'static str; 4]) -> Session {
+            let info = ServerInfo {
+                product: "MySQL".into(),
+                version: "8.0.0".into(),
+                version_num: 80000,
+                read_only: false,
+                warnings: Vec::new(),
+                tls: None,
+                local: true,
+            };
+            Session { info, answer, sent: Mutex::new(Vec::new()) }
+        }
+        fn sent(&self) -> Vec<String> {
+            self.sent.lock().unwrap_or_else(PoisonError::into_inner).clone()
+        }
+        fn log(&self, sql: &str) {
+            self.sent.lock().unwrap_or_else(PoisonError::into_inner).push(sql.to_owned());
+        }
+    }
+
+    impl Connection for Session {
+        fn info(&self) -> &ServerInfo {
+            &self.info
+        }
+        fn dialect(&self) -> Dialect {
+            Dialect::MySql
+        }
+        fn is_closed(&self) -> bool {
+            false
+        }
+        fn canceller(&self) -> Arc<dyn Cancel> {
+            Arc::new(NoCancel)
+        }
+        fn run<'a>(&'a self, _: &'a str, _: Limits) -> DbFuture<'a, ResultSet> {
+            Box::pin(async { Err(DbError::Other("not in this test".into())) })
+        }
+        fn run_untyped<'a>(&'a self, sql: &'a str, _: Limits) -> DbFuture<'a, ResultSet> {
+            self.log(sql);
+            let row = self.answer.iter().map(|a| Some((*a).to_owned())).collect();
+            Box::pin(async move { Ok(ResultSet { rows: vec![row], rows_seen: 1, complete: true, ..ResultSet::default() }) })
+        }
+        fn scalar_u64<'a>(&'a self, _: &'a str) -> DbFuture<'a, u64> {
+            Box::pin(async { Err(DbError::Other("not in this test".into())) })
+        }
+        fn load_catalog(&self) -> DbFuture<'_, Catalog> {
+            Box::pin(async { Ok(Catalog::default()) })
+        }
+        fn apply<'a>(&'a self, _: &'a [String], _: &'a ApplyGate) -> BoxFuture<'a, Result<u64, ApplyError>> {
+            Box::pin(async { Err(ApplyError { index: 0, error: DbError::Other("not in this test".into()) }) })
+        }
+        fn transaction(&self) -> BoxFuture<'_, TransactionState> {
+            Box::pin(async { TransactionState::Idle })
+        }
+        fn close(&self) -> BoxFuture<'_, ()> {
+            Box::pin(async {})
+        }
+        fn import_statement<'a>(&'a self, sql: &'a [u8]) -> DbFuture<'a, StatementDone> {
+            self.log(&String::from_utf8_lossy(sql));
+            Box::pin(async { Ok(StatementDone { rows_affected: Some(0), no_backslash_escapes: Some(false) }) })
+        }
+    }
+
+    const FILE: &str = "SET NAMES utf8mb4;\nCREATE TABLE t (a int);\n-- Dump completed on 2026-12-06 12:00:00\n";
+
+    /// Runs [`FILE`] into `loaded` on a session that answers `answer` when asked how it reads text.
+    fn run(answer: [&'static str; 4]) -> (Result<exec::Done, ExecError>, Vec<String>) {
+        let conn = Session::new(answer);
+        let mut filter = MysqlFilter::new("loaded", Vec::new(), None);
+        let (progress, gate) = (Progress::new(None, None, None), ApplyGate::default());
+        let file = std::path::Path::new("piped.sql");
+        let x = Exec { conn: &conn, file, maker: Maker::MysqlDump, filter: &mut filter, progress: &progress, gate: &gate };
+        let out: Box<dyn std::io::Read + Send> = Box::new(std::io::Cursor::new(FILE.as_bytes().to_vec()));
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build();
+        let done = match rt {
+            Ok(rt) => rt.block_on(exec::run_piped(x, out)),
+            Err(e) => panic!("no runtime: {e}"),
+        };
+        (done, conn.sent())
+    }
+
+    /// Every statement of the file passes the allowlist, which takes `SET NAMES utf8mb4` to leave
+    /// the session reading quotes and bytes as it does. The server is asked after the `SET`, and
+    /// when its answer differs (a quote mode, a character set whose bytes hide a quote) the load
+    /// stops there: the next statement is never sent.
+    #[test]
+    fn a_session_the_server_says_reads_text_otherwise_stops_the_load_after_its_set() {
+        let utf8 = ["", "utf8mb4", "utf8mb4", "utf8mb4_0900_ai_ci"];
+        let (done, sent) = run(utf8);
+        assert!(done.is_ok(), "{done:?}");
+        assert!(sent.iter().any(|s| s.contains("CREATE TABLE")), "{sent:?}");
+        assert_eq!(sent.iter().filter(|s| s.contains("@@SESSION.sql_mode")).count(), 1, "asked once, after the SET: {sent:?}");
+        for (answer, says) in [
+            (["ANSI_QUOTES", "utf8mb4", "utf8mb4", "utf8mb4_0900_ai_ci"], "ANSI_QUOTES"),
+            (["NO_BACKSLASH_ESCAPES", "utf8mb4", "utf8mb4", "utf8mb4_0900_ai_ci"], "NO_BACKSLASH_ESCAPES"),
+            (["", "sjis", "sjis", "sjis_japanese_ci"], "sjis"),
+            (["", "utf8mb4", "gbk", "gbk_chinese_ci"], "gbk"),
+        ] {
+            let (done, sent) = run(answer);
+            match done {
+                Err(ExecError::Refused { why, line, .. }) => {
+                    assert!(why.contains(says), "{answer:?}: {why}");
+                    assert_eq!(line, 1, "{answer:?}");
+                }
+                other => panic!("{answer:?}: not stopped: {other:?}"),
+            }
+            assert!(!sent.iter().any(|s| s.contains("CREATE TABLE")), "{answer:?}: the next statement was sent: {sent:?}");
+        }
+    }
+}
