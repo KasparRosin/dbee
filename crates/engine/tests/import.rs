@@ -1515,6 +1515,37 @@ fn a_new_tables_text_column_takes_a_longer_value_past_the_scan() {
     }
 }
 
+/// A new table from a file whose scan stops before its end: a value past the scan that its
+/// column's suggested type does not take fails the import at its row, and the message says the
+/// type was suggested from the first part of the file and names the column.
+#[cfg(feature = "fakes")]
+#[test]
+fn a_late_value_the_suggested_type_does_not_take_names_the_column() {
+    let _db = dbee_testkit::require_testdb!();
+    let mut text = String::new();
+    for i in 1..=20_000u32 {
+        text.push_str(&format!("{{\"code\":\"C{i}\",\"price\":1}}\n"));
+    }
+    text.push_str("{\"code\":\"late\",\"price\":\"n/a\"}\n");
+    let (_dir, path) = file("late_type.jsonl", text.as_bytes());
+    for t in common::engine_targets() {
+        let schema = t.schema("scratch").to_owned();
+        let new = dbee_testkit::unique("late_type");
+        let _guard = dropped_at_end(&t, &schema, &new);
+        let mut s = connected_to(&t);
+        s.set_scan_bytes(100_000);
+        let r = s.run_blocking("schema.importNewTable", json!({ "schema": schema, "path": path, "table": new }), common::T);
+        match r {
+            Err(e) => {
+                let m = e.to_string();
+                assert!(m.contains("only the first part of the file") && m.contains("price"), "{}: {m}", t.name());
+            }
+            // SQLite stores the text in an INTEGER column as it is.
+            Ok(done) => assert_eq!(kind_of(&t), DbKind::Sqlite, "{}: {done}", t.name()),
+        }
+    }
+}
+
 /// A JSON column fed from a JSON Lines file, as dbee's own export writes one: a JSON string is
 /// stored as that string (`"123"` stays a string, a string that spells an object stays a
 /// string), an object and a number as themselves, and JSON `null` as SQL NULL; a CSV file's text
