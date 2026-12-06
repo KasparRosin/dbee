@@ -743,7 +743,13 @@ fn import(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
     if kind == Some(DbKind::Postgres) && into == "new" {
         let name = name.ok_or_else(|| bad("`name` is required for a new database"))?;
         import::check_name(&name)?;
-        return import::start(s, import::NewDatabase { connection: id, path, name, keep_owners });
+        // An archive is written as SQL by `pg_restore -f -`: searched for in the job, where the
+        // file's format is known.
+        let restore = tools::export_ask(s, id, false).map(|ask| import::Restore {
+            ask,
+            run_base: s.allowed_dirs.as_ref().and_then(|d| d.first().cloned()).unwrap_or_else(std::env::temp_dir),
+        });
+        return import::start(s, import::NewDatabase { connection: id, path, name, keep_owners, restore });
     }
     if kind == Some(DbKind::Sqlite) && into == "new" {
         let file = file.ok_or_else(|| bad("`file` is required for a new SQLite database file (an absolute path)"))?;
@@ -916,7 +922,14 @@ fn open_database(s: &mut Session, params: &Json) -> Result<Outcome, EngineError>
         None => dbee_config::ConnectionConfig { database: database.to_owned(), ..c.config.clone() },
     };
     let credentials = c.credentials.clone();
-    super::connection::reopen_unsaved(s, id, config, credentials)
+    // Accepted transfers are stopped and waited for once the other database is open, as an
+    // accepted close waits for them; `force` stops them as it closes, without waiting.
+    let stopping = if force {
+        Vec::new()
+    } else {
+        s.state.transfers.iter().filter(|t| t.connection == id).map(|t| (std::sync::Arc::clone(&t.stop), s.jobs.sent(t.job))).collect()
+    };
+    super::connection::reopen_unsaved(s, id, config, credentials, stopping)
 }
 
 /// `connection.close`'s question for an OPEN: after the sentence on an open transaction, that

@@ -81,6 +81,15 @@ impl Connection for SqliteConnection {
         Box::pin(SqliteConnection::stream_literals(self, sql, out))
     }
 
+    fn schema_entries_alone<'a>(&'a self, entries: &'a [dbee_driver::SchemaEntry]) -> DbFuture<'a, Vec<bool>> {
+        let entries = entries.to_vec();
+        Box::pin(async move {
+            let runtime =
+                tokio::runtime::Handle::try_current().map_err(|_| dbee_driver::DbError::Other("SQLite calls need a tokio runtime".into()))?;
+            runtime.spawn_blocking(move || crate::schema_check::alone(&entries)).await.map_err(|e| dbee_driver::DbError::Other(e.to_string()))?
+        })
+    }
+
     fn transaction(&self) -> BoxFuture<'_, TransactionState> {
         Box::pin(SqliteConnection::transaction(self))
     }

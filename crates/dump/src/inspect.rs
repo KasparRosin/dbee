@@ -147,6 +147,9 @@ fn read_plain_or_archive(mut r: impl Read) -> Result<Inspected, String> {
     let dialect = match facts.kind {
         Kind::MysqlSql | Kind::MariadbSql => Dialect::MySql,
         Kind::SqliteSql => Dialect::Sqlite,
+        // dbee's rows of another engine are split as that engine reads them.
+        Kind::Sql if facts.engine == Some("MySQL") => Dialect::MySql,
+        Kind::Sql if facts.engine == Some("SQLite") => Dialect::Sqlite,
         Kind::PgSql | Kind::PgArchive | Kind::Sql => Dialect::Postgres,
     };
     let mut scan = Scan { split: Splitter::new(dialect), failed: false, pg: Facts::default(), drops: false, creates: false, data: false };
@@ -246,6 +249,19 @@ impl Scan {
     }
 }
 
+/// The first line dbee's INSERT writer gives a SQL file of rows, `-- dbee rows export (<engine>)`:
+/// the engine it came from. Only that exact line, and only as a file's first line, names dbee.
+pub const DBEE_ROWS: &str = "-- dbee rows export (";
+
+fn dbee_rows(line: &str) -> Option<&'static str> {
+    match line.strip_prefix(DBEE_ROWS)?.strip_suffix(')')? {
+        "PostgreSQL" => Some("PostgreSQL"),
+        "MySQL" => Some("MySQL"),
+        "SQLite" => Some("SQLite"),
+        _ => None,
+    }
+}
+
 /// The maker's header, from a plain file's first bytes.
 fn header(head: &[u8]) -> Inspected {
     let text = String::from_utf8_lossy(head);
@@ -257,6 +273,11 @@ fn header(head: &[u8]) -> Inspected {
         if first && !line.trim().is_empty() {
             first = false;
             sqlite_pragma = line == "PRAGMA foreign_keys=OFF;";
+            if let Some(engine) = dbee_rows(line) {
+                facts.engine = Some(engine);
+                facts.tool = Some(("dbee".into(), None));
+                return facts;
+            }
         }
         if line == "-- PostgreSQL database dump" {
             facts.kind = Kind::PgSql;
@@ -630,6 +651,36 @@ mod tests {
         // A gzip stream cut short: the file is not whole.
         let g = gzip(whole.as_bytes());
         assert_eq!(read(&g[..g.len() - 12]).complete, Some(false));
+    }
+
+    /// The first line dbee's INSERT writer gives a SQL file of rows names dbee as its maker and
+    /// the engine it came from; the file is rows only. Anywhere but first, or with another word,
+    /// the line is a comment like any other.
+    #[test]
+    fn dbee_rows_export_is_named_by_its_first_line() {
+        let rows = |head: &str, body: &str| read(format!("{head}{body}").as_bytes());
+        let pg = "INSERT INTO \"orders\" (\"id\", \"note\") VALUES\n  (CAST('1' AS integer), CAST('a' AS text));\n";
+        let f = rows("-- dbee rows export (PostgreSQL)\n", pg);
+        assert_eq!((f.kind, f.engine, f.tool.clone()), (Kind::Sql, Some("PostgreSQL"), Some(("dbee".into(), None))), "{f:?}");
+        assert!(f.data_only && f.complete.is_none() && !f.has_drops, "{f:?}");
+        let my = "SET time_zone = '+00:00';\nINSERT INTO `my``t` (`id`, `n`) VALUES\n  (1, 'it''s \\\\ x');\n";
+        let f = rows("-- dbee rows export (MySQL)\n", my);
+        assert_eq!((f.kind, f.engine, f.tool.clone()), (Kind::Sql, Some("MySQL"), Some(("dbee".into(), None))), "{f:?}");
+        assert!(f.data_only, "{f:?}");
+        let f = rows("-- dbee rows export (SQLite)\r\n", "INSERT INTO \"t\" (\"a\") VALUES\n  (X'00FF');\n");
+        assert_eq!((f.engine, f.tool.clone()), (Some("SQLite"), Some(("dbee".into(), None))), "{f:?}");
+        for not_ours in [
+            "-- dbee rows export (Oracle)\n",
+            "-- dbee rows export (PostgreSQL) \n",
+            "\n-- x\n-- dbee rows export (PostgreSQL)\n",
+            "-- dbee rows export\n",
+        ] {
+            let f = rows(not_ours, pg);
+            assert_eq!((f.kind, f.engine, f.tool.clone()), (Kind::Sql, None, None), "{not_ours:?}: {f:?}");
+        }
+        // Not in a known dump's header either.
+        let f = read(format!("{PG_HEAD}-- dbee rows export (MySQL)\nCREATE TABLE public.t (a int);\n{PG_END}").as_bytes());
+        assert_eq!((f.kind, f.engine, f.tool.clone()), (Kind::PgSql, Some("PostgreSQL"), Some(("pg_dump".into(), Some("18.1".into())))), "{f:?}");
     }
 
     #[test]

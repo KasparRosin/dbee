@@ -601,7 +601,7 @@ mod tests {
                     TypeClass::Number if is_json_number(text) => text.to_string(),
                     TypeClass::Bool if ["t", "true", "1"].contains(&text) => "true".to_string(),
                     TypeClass::Bool if ["f", "false", "0"].contains(&text) => "false".to_string(),
-                    TypeClass::Json if json::is_valid(text) => text.to_string(),
+                    TypeClass::Json if json::is_valid(text) => text.replace(['\r', '\n'], " "),
                     _ => json_string(text),
                 }
             };

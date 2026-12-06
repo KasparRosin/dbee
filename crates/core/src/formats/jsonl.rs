@@ -94,6 +94,21 @@ mod tests {
         assert_eq!(lines(&columns, &[]), "", "no rows, no lines");
     }
 
+    /// A JSON value that holds line breaks between its tokens (Postgres `json` keeps its input
+    /// text) stays on its record's line: a database value cannot split a record or forge one.
+    #[test]
+    fn a_json_value_with_line_breaks_stays_on_its_line() {
+        let columns = [column("id", TypeClass::Number), column("doc", TypeClass::Json)];
+        let doc = "{\r\n  \"a\": 1,\n  \"b\": \"x\\ny\"\n}\n{\"forged\": true}";
+        let text = lines(&columns, &[vec![Some("1"), Some("{\n  \"a\": 1,\r\n  \"b\": \"x\\ny\"\r}")], vec![Some("2"), Some(doc)]]);
+        assert_eq!(text.lines().count(), 2, "{text}");
+        let first: serde_json::Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
+        assert_eq!(first["doc"], serde_json::json!({"a": 1, "b": "x\ny"}));
+        // Not one JSON value: written as a string, its line breaks escaped.
+        let second: serde_json::Value = serde_json::from_str(text.lines().nth(1).unwrap()).unwrap();
+        assert_eq!(second["doc"], serde_json::json!(doc));
+    }
+
     fn read_lines(text: &str) -> Result<Vec<JsonRecord>, ReadError> {
         let mut r = JsonLinesReader::new(text.as_bytes(), ReadLimits::FILE)?;
         let mut records = Vec::new();

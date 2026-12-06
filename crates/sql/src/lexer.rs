@@ -900,6 +900,42 @@ mod tests {
         );
     }
 
+    /// A PostgreSQL function or procedure with an SQL-standard body (`BEGIN ATOMIC … END`) is one
+    /// statement, its `;`s kept, read as `psql` reads it: after `CREATE [OR REPLACE] FUNCTION |
+    /// PROCEDURE`, outside brackets, `BEGIN` opens a block, `CASE` one inside a block, `END`
+    /// closes one. Nothing else changes its split.
+    #[test]
+    fn postgres_sql_standard_bodies() {
+        let pg = Dialect::Postgres;
+        let f = "CREATE FUNCTION s.f(x integer) RETURNS integer\n    LANGUAGE sql\n    BEGIN ATOMIC\n SELECT CASE WHEN (x > 0) THEN (x + 1) ELSE 0 END AS \"case\";\n SELECT 'END;';\nEND";
+        assert_eq!(pieces(pg, &format!("{f};\nSELECT 2;")), [f, "SELECT 2"]);
+        let p = "CREATE OR REPLACE PROCEDURE s.p(IN x integer)\n    LANGUAGE sql\n    BEGIN ATOMIC\n INSERT INTO s.t (a, note)\n   VALUES (x, 'END;');\n INSERT INTO s.t (a)\n   VALUES (CASE x WHEN 1 THEN 10 ELSE 20 END);\nEND";
+        assert_eq!(pieces(pg, &format!("{p};\nALTER PROCEDURE s.p(IN x integer) OWNER TO o;")), [p, "ALTER PROCEDURE s.p(IN x integer) OWNER TO o"]);
+        // A `CASE … END` in brackets is not counted, nor is its `END`.
+        let bracketed = "CREATE FUNCTION f() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT (CASE WHEN true THEN 1 END); END";
+        assert_eq!(pieces(pg, &format!("{bracketed}; SELECT 3")), [bracketed, "SELECT 3"]);
+        // Outside a block, `CASE … END` is a plain expression; a `$$` body is one token.
+        assert_eq!(
+            pieces(pg, "CREATE FUNCTION f() RETURNS int RETURN CASE WHEN true THEN 1 END; SELECT 4"),
+            ["CREATE FUNCTION f() RETURNS int RETURN CASE WHEN true THEN 1 END", "SELECT 4"]
+        );
+        assert_eq!(
+            pieces(pg, "CREATE FUNCTION f() RETURNS int AS $$ BEGIN RETURN 1; END $$ LANGUAGE plpgsql; SELECT 5"),
+            ["CREATE FUNCTION f() RETURNS int AS $$ BEGIN RETURN 1; END $$ LANGUAGE plpgsql", "SELECT 5"]
+        );
+        // Not a routine: `BEGIN` and `END` are statements of their own.
+        assert_eq!(pieces(pg, "BEGIN; SELECT 1; END; SELECT 2"), ["BEGIN", "SELECT 1", "END", "SELECT 2"]);
+        assert_eq!(
+            pieces(pg, "CREATE TABLE t (a int); BEGIN; CREATE VIEW v AS SELECT CASE WHEN true THEN 1 END; END;"),
+            ["CREATE TABLE t (a int)", "BEGIN", "CREATE VIEW v AS SELECT CASE WHEN true THEN 1 END", "END"]
+        );
+        // A body cut by the text's end is one statement, unterminated.
+        assert_eq!(
+            pieces(pg, "CREATE FUNCTION f() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT 1;"),
+            ["CREATE FUNCTION f() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT 1;"]
+        );
+    }
+
     #[test]
     fn mysql_blocks_inside_loop_and_repeat() {
         let my = Dialect::MySql;
