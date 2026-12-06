@@ -48,6 +48,7 @@ const ALL_TABS: &str = "All tabs";
 enum Kind {
     Table,
     Query,
+    Import,
 }
 
 /// What a click on a tab asked for.
@@ -90,6 +91,11 @@ impl<'a> Tab<'a> {
         Tab::new(Kind::Query, title)
     }
 
+    /// An import page: the import icon in its icon slot.
+    pub fn import(title: &'a str) -> Tab<'a> {
+        Tab::new(Kind::Import, title)
+    }
+
     fn new(kind: Kind, title: &'a str) -> Tab<'a> {
         Tab { kind, title, active: false, unsaved: false, busy: false, id: None, look: None }
     }
@@ -130,6 +136,7 @@ impl<'a> Tab<'a> {
         match self.kind {
             Kind::Table => Icon::TabTable,
             Kind::Query => Icon::TabQuery,
+            Kind::Import => Icon::Import,
         }
     }
 
@@ -606,6 +613,14 @@ mod tests {
 
     fn close(a: f32, b: f32) -> bool {
         (a - b).abs() <= 0.5
+    }
+
+    /// An import page has the import icon in its slot; a table and a query tab keep theirs.
+    #[test]
+    fn an_import_page_has_the_import_icon() {
+        assert_eq!(Tab::import("Import into orders").icon(), Icon::Import);
+        assert_eq!(Tab::table("orders").icon(), Icon::TabTable);
+        assert_eq!(Tab::query("Query 1").icon(), Icon::TabQuery);
     }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]

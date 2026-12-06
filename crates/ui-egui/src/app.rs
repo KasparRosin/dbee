@@ -373,6 +373,25 @@ pub(crate) struct Notice {
     pub held: Option<f64>,
 }
 
+/// OPEN after an import into a new PostgreSQL database: the connection the import ran on and
+/// `connection.openDatabase`'s params for it. `kind` gives an open connection's database type.
+pub(crate) fn open_after(
+    command: &str,
+    params: &Json,
+    result: &Result<Json, EngineError>,
+    kind: impl Fn(ConnectionId) -> Option<dbee_config::DbKind>,
+) -> Option<(ConnectionId, Json)> {
+    if command != "database.import" || params["into"] != "new" {
+        return None;
+    }
+    let connection = ConnectionId(params.get("connection")?.as_u64()?);
+    if kind(connection)? != dbee_config::DbKind::Postgres {
+        return None;
+    }
+    let made = result.as_ref().ok()?.get("database")?.as_str()?;
+    Some((connection, json!({ "connection": connection.0, "database": made })))
+}
+
 /// A warning's line (and any engine word with an `object`): `message` with each part in
 /// backticks marked as a name and its backticks dropped, as the engine marks names; an `object`
 /// the message holds bare is marked too.
@@ -418,6 +437,11 @@ impl Notice {
     pub(crate) fn warning(mut self, code: impl Into<String>, object: Option<&str>, message: &str) -> Notice {
         self.warnings.push(NoticeWarning { code: code.into(), words: warning_words(object, message) });
         self
+    }
+
+    /// The same outcome as `other`: the same words with the same action and DETAILS.
+    pub(crate) fn same_outcome(&self, other: &Notice) -> bool {
+        self.text == other.text && self.action == other.action && self.details == other.details
     }
 
     /// What DETAILS after `and N more` warnings runs: `command` with `params`.
@@ -745,7 +769,7 @@ impl DbeeApp {
     /// already past), and one that stays until closed (a failure, warnings) waits and shows again
     /// once there is room.
     pub(crate) fn post(&mut self, notice: Notice) {
-        if self.view.notices.iter().any(|n| n.text == notice.text) {
+        if self.view.notices.iter().any(|n| n.same_outcome(&notice)) {
             return;
         }
         // Full: the oldest timed notice gives way; one that stays until closed never does (a
@@ -787,10 +811,11 @@ impl DbeeApp {
         }
     }
 
-    /// Shows `notice`, a finished job's outcome: one with the same text waiting or showing goes,
-    /// and this one shows as the newest, its time from now.
+    /// Shows `notice`, a finished job's outcome: the same outcome waiting or showing (the same
+    /// text with the same action and DETAILS) goes, and this one shows as the newest, its time
+    /// from now. The same words for another folder or with other DETAILS are another outcome.
     pub(crate) fn post_afresh(&mut self, notice: Notice) {
-        self.view.notices.retain(|n| n.text != notice.text);
+        self.view.notices.retain(|n| !n.same_outcome(&notice));
         self.post(notice);
     }
 
@@ -1010,6 +1035,10 @@ impl DbeeApp {
         if command == "database.export" && dialogs::reopened(self, job, &result) {
             return;
         }
+        // An import the import page ran ends on its page.
+        if matches!(command, "table.import" | "schema.importNewTable") && job.is_some() && crate::import_tab::ended(self, &params, &result) {
+            return;
+        }
         // A transfer's job that ended says how in its own notice.
         if job.is_some()
             && let Some(notice) = crate::transfers::ended(
@@ -1021,18 +1050,11 @@ impl DbeeApp {
             )
         {
             if let Some(mut notice) = notice {
-                // A new PostgreSQL database opens in this window: the same connection, its
-                // database changed.
-                let postgres = self.session.state().connection(Which::Active).is_some_and(|c| c.config.kind == dbee_config::DbKind::Postgres);
-                let new_database = postgres && command == "database.import" && params["into"] == "new";
-                if new_database
-                    && let Ok(done) = &result
-                    && let Some(made) = done["database"].as_str()
-                {
-                    notice = notice.action("Open", "connection.openDatabase", json!({ "database": made }));
-                    if let Some(c) = self.session.state().connection(Which::Active) {
-                        notice = notice.on(c.id);
-                    }
+                // A new PostgreSQL database opens in this window: the connection the import ran
+                // on, its database changed; OPEN goes once another connection is the open one.
+                let kind = |c: ConnectionId| self.session.state().connection(Which::Id(c)).map(|c| c.config.kind);
+                if let Some((on, open)) = open_after(command, &params, &result, kind) {
+                    notice = notice.action("Open", "connection.openDatabase", open).on(on);
                 }
                 self.post_afresh(notice);
             }
@@ -1902,6 +1924,76 @@ mod tests {
         until_shown(&mut h);
         assert!(h.state().tags.rect("notice-action").is_none(), "connection 99 is not open: no OPEN");
         assert_eq!(h.state().tags.value("notice-action-2"), Some(&json!("Open folder")), "an action bound to none stays");
+    }
+
+    /// OPEN acts on the connection the import ran on, whichever is active when it ends: its
+    /// params name that connection; an import on another engine, or into a table, has none, and
+    /// one whose connection is not known has none either.
+    #[test]
+    fn open_after_a_new_database_names_the_imports_own_connection() {
+        use dbee_config::DbKind;
+        let kind = |c: ConnectionId| match c.0 {
+            2 => Some(DbKind::Postgres),
+            3 => Some(DbKind::MySql),
+            _ => None,
+        };
+        let made: Result<Json, EngineError> = Ok(json!({ "database": "shop_2" }));
+        let new = |c: Json| json!({ "connection": c, "path": "/tmp/shop.dump", "into": "new" });
+        assert_eq!(
+            open_after("database.import", &new(json!(2)), &made, kind),
+            Some((ConnectionId(2), json!({ "connection": 2, "database": "shop_2" }))),
+            "bound to connection 2"
+        );
+        assert_eq!(open_after("database.import", &new(json!(3)), &made, kind), None, "MySQL: no OPEN");
+        assert_eq!(open_after("database.import", &new(Json::Null), &made, kind), None, "no connection named: no OPEN");
+        assert_eq!(open_after("database.import", &new(json!(9)), &made, kind), None, "a connection no longer open: no OPEN");
+        let replace = json!({ "connection": 2, "path": "/tmp/shop.dump", "into": "replace" });
+        assert_eq!(open_after("database.import", &replace, &made, kind), None, "a replace: no OPEN");
+    }
+
+    /// An older notice goes only for the same outcome: the same words with the same action and
+    /// DETAILS. The same words for another folder, or with other DETAILS, are another outcome.
+    #[test]
+    fn only_the_same_outcome_replaces_an_older_notice() {
+        let (mut h, _tx, _home) = window();
+        let exported = |path: &str| {
+            Notice::new(Kind::Success, "Exported 3 rows to orders.csv.".to_owned()).action("Open folder", "ui.showInFolder", json!({ "path": path }))
+        };
+        h.state_mut().post_afresh(exported("/a/orders.csv"));
+        h.state_mut().post_afresh(exported("/b/orders.csv"));
+        assert_eq!(h.state().view.notices.len(), 2, "two folders, two outcomes");
+        h.state_mut().post_afresh(exported("/b/orders.csv"));
+        assert_eq!(h.state().view.notices.len(), 2, "the same outcome again shows once");
+        let failed =
+            |details: &str| Notice::new(Kind::Error, "The export failed.".to_owned()).stays().details("ui.toggleValueWrap", json!({ "d": details }));
+        h.state_mut().post_afresh(failed("one"));
+        h.state_mut().post_afresh(failed("two"));
+        let failures = h.state().view.notices.iter().filter(|n| n.text.to_string() == "The export failed.").count();
+        assert_eq!(failures, 2, "other DETAILS, another outcome");
+    }
+
+    /// In an isolated run OPEN FOLDER shows only a file in the run's own folders; outside them it
+    /// is refused and nothing is shown.
+    #[test]
+    fn show_in_folder_stays_inside_an_isolated_runs_folders() {
+        let home = temp_home(None, None);
+        let inside = home.home.join("files");
+        std::fs::create_dir_all(&inside).unwrap();
+        std::fs::write(inside.join("orders.csv"), "id\n").unwrap();
+        let session = Session::new(SessionOptions {
+            config_dir: Some(home.home.join("config")),
+            allowed_dirs: Some(vec![inside.clone()]),
+            ..SessionOptions::default()
+        })
+        .unwrap();
+        let mut app = DbeeApp::new(session, None);
+        assert!(app.run("ui.showInFolder", json!({ "path": inside.join("orders.csv") })).is_ok(), "inside: shown");
+        let outside = home.home.join("config");
+        std::fs::create_dir_all(&outside).unwrap();
+        let r = app.run("ui.showInFolder", json!({ "path": outside.join("x.csv") }));
+        assert!(r.is_err(), "outside the run's folders: refused, {r:?}");
+        assert!(app.run("ui.showInFolder", json!({ "path": outside })).is_err(), "a folder outside: refused");
+        assert_eq!(app.opened_folder(), Some(inside.join("orders.csv").as_path()), "nothing outside was shown");
     }
 
     /// The same export twice: its second notice shows as the newest, its time afresh, once.
