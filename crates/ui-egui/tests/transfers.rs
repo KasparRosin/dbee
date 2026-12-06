@@ -1807,6 +1807,26 @@ fn import_database_reads_the_file_and_says_what_it_is() {
 fn plain_sql_has_no_tool_line_and_replace_turns_the_button_danger() {
     let db = dbee_testkit::require_testdb!();
     let mut ui = on_orders(db);
+/// A file read and fit to import: one plain line under its facts says its statements run with
+/// the rights of the account dbee signs in as, and that it is trusted as a program is; it stands
+/// before INTO and the main button, also in the small window.
+#[test]
+fn a_read_dump_says_whose_rights_it_runs_with_before_import() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = Ui::connected_in(db, egui::vec2(640.0, 420.0));
+    ui.execute("test.fakeTransfer", json!({}));
+    import_dialog(&mut ui, "shop.dump");
+    assert_eq!(
+        ui.value("dialog-trust"),
+        json!(
+            "Its statements run on pg14 with every right of the account dbee signs in as. Import only a file you trust, as you would run a program."
+        )
+    );
+    let (facts, trust, into) = (rect(&mut ui, "dialog-file-facts"), rect(&mut ui, "dialog-trust"), rect(&mut ui, "dialog-into"));
+    assert!(facts.bottom() <= trust.top() && trust.bottom() <= into.top(), "facts {facts:?}, then the line {trust:?}, then INTO {into:?}");
+    assert!(trust.top() >= 0.0 && trust.bottom() <= 420.0, "in view: {trust:?}");
+}
+
     ui.execute("test.fakeTransfer", json!({}));
     import_dialog(&mut ui, "shop.sql.gz");
     assert!(ui.value("dialog-file-facts").as_str().is_some_and(|f| f.starts_with("Plain SQL, gzip-compressed, of dbee")), "a .gz is read");

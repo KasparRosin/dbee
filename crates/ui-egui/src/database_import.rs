@@ -7,7 +7,8 @@
 //! `database.inspectFile`, and its facts say what the file is in one grey line under FILE
 //! (`Archive of shop from PostgreSQL 18.7, made 2026-12-04 14:32: 48 tables.`, `Plain SQL,
 //! gzip-compressed, of shop from PostgreSQL 18.7.`, `… Data only.`), with a second one when it
-//! comes from a newer server. A file that does not fit, or is cut short, says why under FILE
+//! comes from a newer server. Under them one plain line says the file's statements run with every
+//! right of the account dbee signs in as, so it is trusted as a program is. A file that does not fit, or is cut short, says why under FILE
 //! instead, and the main button is off.
 //!
 //! INTO (NEW DATABASE, REPLACE) starts with nothing chosen. NEW DATABASE asks for NAME (on SQLite
@@ -18,7 +19,7 @@
 //! block, sandbox or refusal line stand under the rest, as Export Database… draws them.
 //!
 //! Automation ids: `dialog-text`, `dialog-file`, `dialog-file-error`, `dialog-file-what-to-do`,
-//! `dialog-choose`, `dialog-file-facts` (value: the line, or `reading`), `dialog-older-target`,
+//! `dialog-choose`, `dialog-file-facts` (value: the line, or `reading`), `dialog-older-target`, `dialog-trust`,
 //! `dialog-into` (value `new`, `replace` or null) and `dialog-into-new`, `dialog-into-replace`,
 //! `dialog-name`, `dialog-target-file`, `dialog-replace-sentence`, `dialog-replace-kept`,
 //! `dialog-tables-*`, `dialog-tables-unread` (an archive whose table list dbee can't read),
@@ -387,6 +388,17 @@ fn older_line(facts: &Json, connection: &str) -> Option<Words> {
     )
 }
 
+/// What a file that fits is trusted with: its statements run with every right of the account
+/// that imports it (on SQLite, as written), as a program would.
+fn trust_line(sqlite: bool, connection: &str) -> Words {
+    let runs = if sqlite {
+        Words::from("Its statements run as they are written.")
+    } else {
+        Words::from("Its statements run on ").name(connection).plain(" with every right of the account dbee signs in as.")
+    };
+    runs.plain(" Import only a file you trust, as you would run a program.")
+}
+
 /// What stops the file under FILE: the first line (danger) and what to do (small), from its facts.
 pub(crate) fn file_error(facts: &Json) -> Option<(Words, Option<String>)> {
     if facts["fits"] == false {
@@ -519,6 +531,11 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut ImportForm, pickers: &mut pic
                     let r = ui.add(egui::Label::new(older.small_job(t.text_muted)).wrap());
                     tags.tag_value("dialog-older-target", &r, older.to_string());
                 }
+                // Read before INTO and the main button: whose rights the file's statements run with.
+                ui.add_space(FIELD_GAP);
+                let trust = trust_line(form.sqlite(), &form.connection_name);
+                let r = ui.add(egui::Label::new(trust.small_job(t.text)).wrap());
+                tags.tag_value("dialog-trust", &r, trust.to_string());
             }
             (None, None) if form.reading.is_some() => {
                 ui.add_space(4.0);
