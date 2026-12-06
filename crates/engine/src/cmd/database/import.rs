@@ -120,6 +120,7 @@ async fn run(plan: NewDatabase, control: SideConnect, target: SideConnect, stop:
     let ran = into_new(&plan, &facts, maker, restore, target, stop, progress).await;
     match ran {
         Ok(done) => Ok(done),
+        Err(e) if !drops_new(&e) => Err(e),
         Err(e) => {
             progress.set_step(Some(Step::Cleaning));
             // The import's own connection is ended by now; a session still on the database
@@ -327,7 +328,7 @@ async fn into_new(
             if let Some(t) = failed_tool {
                 return Err(super::export::tool_failed(&t, shown));
             }
-            return Err(exec_failed(e, &plan.path, MadeBy { tool: "pg_dump".into(), version: None }).into());
+            return Err(run_failed(e, &plan.path, &plan.name));
         }
     };
     if restore.is_none() {
@@ -424,5 +425,34 @@ pub(super) fn exec_failed(e: ExecError, path: &std::path::Path, made_by: MadeBy)
         ExecError::CommitUnknown(error) => {
             db_failed(&DbError::Other(format!("the connection failed during COMMIT, so whether the import committed is unknown: {error}")))
         }
+    }
+}
+
+/// The failure `e` of the run into the new database `name`, as the import answers it.
+fn run_failed(e: ExecError, path: &std::path::Path, _name: &str) -> Failed {
+    exec_failed(e, path, MadeBy { tool: "pg_dump".into(), version: None }).into()
+}
+
+/// Whether the new database of the failed import is dropped.
+fn drops_new(_failed: &Failed) -> bool {
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A COMMIT whose answer was lost may have committed the whole import: the new database is
+    /// kept and named, not dropped. Any other failure drops it.
+    #[test]
+    fn an_unanswered_commit_keeps_the_new_database_and_names_it() {
+        let path = std::path::Path::new("/dumps/d.sql");
+        let f = run_failed(ExecError::CommitUnknown(DbError::Other("connection reset".into())), path, "m4_new");
+        assert!(!drops_new(&f));
+        let e = &f.0.0;
+        assert!(e.to_string().contains("The new database m4_new was kept"), "{e}");
+        assert!(!e.to_string().contains("nothing was imported"), "{e}");
+        assert_eq!(e.data()["leftDatabase"], "m4_new");
+        assert!(drops_new(&run_failed(ExecError::Cancelled, path, "m4_new")));
     }
 }
