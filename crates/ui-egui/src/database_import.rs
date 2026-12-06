@@ -77,6 +77,16 @@ const NAME_W: f32 = 240.0;
 const ROWS_OF_ROWS: usize = 6;
 const ROWS_OF_SHORT_ROWS: usize = 3;
 
+/// What a confirmation of REPLACE showed: the engine's answer it drew, the choice of INTO it was
+/// drawn under, SCHEMA, and the tables ticked.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Shown {
+    answer: u64,
+    into: u64,
+    schema: Option<String>,
+    ticked: Vec<bool>,
+}
+
 /// The import database dialog's state.
 #[derive(Debug)]
 pub(crate) struct ImportForm {
@@ -111,9 +121,14 @@ pub(crate) struct ImportForm {
     /// An interrupted replace of this database is listed (`State::leftovers`): REPLACE waits for
     /// its UNDO.
     pub(crate) interrupted: bool,
-    /// REPLACE's sentence and the line of what is kept (for a file of rows, the list of what it
-    /// deletes) have shown whole in the body's view once since the file was read.
-    replace_read: bool,
+    /// What was on the screen when REPLACE's sentence and the line of what is kept (for a file
+    /// of rows, the list of what it deletes) last showed whole in the body's view: REPLACE is on
+    /// only while it is still what would be acted on ([`ImportForm::shown`]).
+    read_shown: Option<Shown>,
+    /// Counts the engine's answers about the file, and the choices of INTO: each is another
+    /// screen to read.
+    answers: u64,
+    into_chosen: u64,
     /// A file of rows on PostgreSQL: SCHEMA, the schema its rows go into (the engine's until one
     /// is picked), and the schema the last read of the file asked for.
     pub(crate) schema: Option<String>,
@@ -168,7 +183,9 @@ impl ImportForm {
             focused: false,
             tool_pick: ToolPick::default(),
             interrupted: false,
-            replace_read: false,
+            read_shown: None,
+            answers: 0,
+            into_chosen: 0,
             schema: None,
             asked_schema: None,
             schemas: Vec::new(),
@@ -225,8 +242,23 @@ impl ImportForm {
         self.read = Some(text);
         self.reading = job;
         self.asked_schema = schema;
-        self.replace_read = false;
         self.refusal = None;
+    }
+
+    /// What REPLACE would act on now: the engine's last answer about the file, for the schema
+    /// SCHEMA names, with the tables ticked, under this choice of INTO. `None` while there is no
+    /// answer to act on (FILE names another file than the one read, the file being read,
+    /// another schema's answer awaited). A sight of the
+    /// confirmation counts only for the `Shown` it was taken of: any change makes another.
+    fn shown(&self) -> Option<Shown> {
+        let same_file = self.read.as_deref() == Some(self.file.text.trim());
+        let read = same_file && self.facts.is_some() && self.into == Some("replace") && !self.schema_unread();
+        read.then(|| Shown { answer: self.answers, into: self.into_chosen, schema: self.schema.clone(), ticked: self.ticked.clone() })
+    }
+
+    /// The confirmation has been whole in view as it is now.
+    fn replace_read(&self) -> bool {
+        self.read_shown.is_some() && self.read_shown == self.shown()
     }
 
     /// What a replace of the file's rows deletes, as the engine said for the schema SCHEMA names.
@@ -244,7 +276,6 @@ impl ImportForm {
         self.read = None;
         self.facts = None;
         self.unread = None;
-        self.replace_read = false;
         self.refusal = None;
         self.tables.clear();
         self.ticked.clear();
@@ -282,6 +313,7 @@ impl ImportForm {
                     self.keep_owners = false;
                 }
                 self.facts = Some(facts.clone());
+                self.answers = self.answers.wrapping_add(1);
             }
             Err(e) => self.unread = Some(crate::app::notice_text(e)),
         }
@@ -715,6 +747,9 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut ImportForm, pickers: &mut pic
         }
         // INTO just chosen: NAME, or what REPLACE drops, comes into view, also in a short window.
         let chosen_now = into != form.into;
+        if chosen_now {
+            form.into_chosen = form.into_chosen.wrapping_add(1);
+        }
         form.into = into;
         let rows = form.replaces();
         match form.into {
@@ -749,6 +784,15 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut ImportForm, pickers: &mut pic
                     rows_replace(ui, form, r, chosen_now, short, tags);
                 }
             }
+            // Nothing is said of what REPLACE does before the engine has read the file.
+            Some(_) if form.facts.is_none() => {
+                if form.unread.is_none() {
+                    ui.add_space(DIALOG_BODY_GAP);
+                    let words = format!("Reading {} to say what REPLACE changes…", form.file_name());
+                    let r = ui.add(egui::Label::new(Text::Small.rich(words.as_str()).color(t.text_muted)).wrap());
+                    tags.tag_value("dialog-replace-reading", &r, words);
+                }
+            }
             Some(_) => {
                 ui.add_space(DIALOG_BODY_GAP);
                 let narrowed = form.narrowed().map(|t| t.len());
@@ -763,10 +807,10 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut ImportForm, pickers: &mut pic
                 // REPLACE just chosen: what it drops comes into view, also in a short window,
                 // and REPLACE waits until it has shown whole.
                 if chosen_now {
-                    r.scroll_to_me(None);
+                    into_view(ui, said.rect.top(), said.rect.union(r.rect));
                 }
                 if seen(ui, said.rect.union(r.rect)) {
-                    form.replace_read = true;
+                    form.read_shown = form.shown();
                 }
             }
             None => {}
@@ -822,7 +866,7 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut ImportForm, pickers: &mut pic
                 r.scroll_to_me(None);
             }
         }
-        buttons[0].enabled = form.off().is_none() && says.off.is_none() && (!replace || form.replace_read);
+        buttons[0].enabled = form.off().is_none() && says.off.is_none() && (!replace || form.replace_read());
     });
     shown_dialog = shown_dialog.buttons([main, Button::outline("Cancel", "dialog-cancel")]);
     if !replace {
@@ -832,7 +876,7 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut ImportForm, pickers: &mut pic
     if let Some(r) = &shown.text {
         tags.tag_value_as("dialog-text", r, text.to_string(), true);
     }
-    let why_off = form.off().or_else(|| says.off.clone()).or_else(|| (replace && !form.replace_read).then(|| READ_FIRST.to_owned()));
+    let why_off = form.off().or_else(|| says.off.clone()).or_else(|| (replace && !form.replace_read()).then(|| READ_FIRST.to_owned()));
     for (button, r) in &shown.buttons {
         let r = match (&why_off, button.tag) {
             (Some(why), "dialog-ok") => r.clone().hint_disabled(why.as_str()),
@@ -880,6 +924,16 @@ fn seen(ui: &egui::Ui, rect: egui::Rect) -> bool {
     !ui.is_sizing_pass() && ui.is_visible() && ui.clip_rect().intersect(ui.ctx().content_rect()).contains_rect(rect)
 }
 
+/// Scrolls the dialog's body so that `whole` is in view with a gap below it, and as much above it
+/// as there is room for, from `from` down. Without the gap, egui scrolls `whole`'s bottom onto the
+/// view's edge and then rounds the rows to whole pixels: at 640 × 420 the list ended 0.6 past an
+/// edge at 335.4, was never whole in view, and REPLACE stayed off.
+fn into_view(ui: &egui::Ui, from: f32, whole: egui::Rect) {
+    let bottom = whole.bottom() + FIELD_GAP;
+    let top = (from - FIELD_GAP).max(bottom - ui.clip_rect().height()).min(whole.top());
+    ui.scroll_to_rect(egui::Rect::from_x_y_ranges(whole.x_range(), top..=bottom), None);
+}
+
 /// REPLACE of a file of rows on PostgreSQL: SCHEMA, the sentence, ROWS DELETED (every relation
 /// whose rows go), the user's triggers and policies on them or the rule that stops it, and the
 /// kept line. While SCHEMA's answer is read they dim; REPLACE waits until the list has been whole
@@ -908,7 +962,6 @@ fn rows_replace(ui: &mut egui::Ui, form: &mut ImportForm, r: &Replaces, chosen_n
     if let Some(name) = chosen.filter(|name| *name != shown) {
         form.schema = Some(name);
         form.refusal = None;
-        form.replace_read = false;
     }
     let unread = form.schema_unread();
     ui.add_space(FIELD_GAP);
@@ -923,14 +976,21 @@ fn rows_replace(ui: &mut egui::Ui, form: &mut ImportForm, r: &Replaces, chosen_n
             ui.add_space(FIELD_GAP);
             label(ui, &format!("Rows deleted · {}", thousands(r.rows_of.len() as u64)), |_| {});
             let most = if short { ROWS_OF_SHORT_ROWS } else { ROWS_OF_ROWS };
-            let height = r.rows_of.len().clamp(1, most) as f32 * CHECK_LIST_ROW_H + 2.0;
+            // Past its rows the list shows half of the next one, and its scrollbar, so that it
+            // is seen to go on.
+            let more = r.rows_of.len() > most;
+            let shown = if more { most as f32 + 0.5 } else { r.rows_of.len().max(1) as f32 };
+            let height = shown * CHECK_LIST_ROW_H + 2.0;
             let (outer, list) = ui.allocate_exact_size(egui::vec2(ui.available_width(), height), egui::Sense::hover());
             ui.painter().rect_filled(outer, egui::CornerRadius::same(RADIUS_CONTROL), t.card);
             ui.painter().rect_stroke(outer, egui::CornerRadius::same(RADIUS_CONTROL), egui::Stroke::new(1.0, t.line), egui::StrokeKind::Inside);
             let inner = outer.shrink(1.0);
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(egui::Layout::top_down(egui::Align::Min)));
             child.set_clip_rect(inner.intersect(ui.clip_rect()));
-            egui::ScrollArea::vertical().id_salt("dbee-import-rows-of").auto_shrink(false).max_height(inner.height()).show(&mut child, |ui| {
+            let bar =
+                if more { egui::scroll_area::ScrollBarVisibility::AlwaysVisible } else { egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded };
+            let area = egui::ScrollArea::vertical().id_salt("dbee-import-rows-of").auto_shrink(false).max_height(inner.height());
+            area.scroll_bar_visibility(bar).show(&mut child, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 for name in &r.rows_of {
                     let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), CHECK_LIST_ROW_H), egui::Sense::hover());
@@ -967,13 +1027,13 @@ fn rows_replace(ui: &mut egui::Ui, form: &mut ImportForm, r: &Replaces, chosen_n
     // list come into view, also in a short window.
     let answered = !unread && form.rows_shown_for.as_deref() != Some(r.schema.as_str());
     if chosen_now || answered {
-        ui.scroll_to_rect(said.union(list), None);
+        into_view(ui, said.top(), list);
         form.rows_shown_for = Some(r.schema.clone());
     }
     // In a short window the sentence and the list may not fit in view together: REPLACE waits
     // for the list, what it deletes.
     if !unread && seen(ui, list) {
-        form.replace_read = true;
+        form.read_shown = form.shown();
     }
 }
 
