@@ -255,7 +255,7 @@ fn written_format(
             if sql_table.trim().is_empty() || sql_table.contains('\0') {
                 return Err(bad("`sqlTable` names the table the INSERTs write into"));
             }
-            Format::Sql { dialect, table: sql_table.to_owned(), columns, literals: false }
+            Format::Sql { dialect, table: sql_table.to_owned(), columns, literals: false, plainly: false }
         }
         _ => Format::Csv(csv),
     })
@@ -341,15 +341,39 @@ async fn stream_into(
     // SQLite's values each keep a type of their own, whatever their column declares: in SQL each
     // is written as the literal of its own type, which the driver gives.
     let format = match format {
-        Format::Sql { dialect: dialect @ dbee_sql::Dialect::Sqlite, table, columns, .. } => Format::Sql { dialect, table, columns, literals: true },
+        Format::Sql { dialect, table, columns, .. } => {
+            Format::Sql { dialect, table, columns, literals: dialect == dbee_sql::Dialect::Sqlite, plainly: true }
+        }
         other => other,
     };
     let literals = matches!(format, Format::Sql { literals: true, .. });
+    if let Format::Sql { dialect, .. } = &format {
+        print_plainly(conn, *dialect, stop).await?;
+    }
     write_from(part, format, stop, progress, |out| {
         let rows = if literals { conn.stream_literals(sql, out) } else { conn.stream(sql, out) };
         stoppable(conn.canceller(), rows, stop)
     })
     .await
+}
+
+/// Sets how `conn`'s session prints values for a SQL file, after any settings a re-run copied:
+/// Postgres in ISO style (`DateStyle`, which every loader's `DateStyle` reads back, and
+/// `IntervalStyle`) with every float digit kept (`extra_float_digits`); MySQL and MariaDB in UTC,
+/// which the file's first line gives its loader ([`dbee_sql::export::MYSQL_FILE_HEAD`]), so a
+/// `TIMESTAMP` loads back as the same instant on a server in any zone.
+async fn print_plainly(conn: &Arc<dyn dbee_driver::Connection>, dialect: dbee_sql::Dialect, stop: &Arc<Stop>) -> Result<(), EngineError> {
+    let steps: &[(&str, &str)] = match dialect {
+        dbee_sql::Dialect::Postgres => &[("DateStyle", "ISO"), ("IntervalStyle", "postgres"), ("extra_float_digits", "1")],
+        _ => &[],
+    };
+    for (name, value) in steps {
+        stoppable(conn.canceller(), conn.set_setting(name, value), stop).await.map_err(|e| db_failed(&e))?;
+    }
+    if dialect == dbee_sql::Dialect::MySql {
+        stoppable(conn.canceller(), conn.run_untyped("SET SESSION time_zone = '+00:00'", SETTINGS_LIMITS), stop).await.map_err(|e| db_failed(&e))?;
+    }
+    Ok(())
 }
 
 /// What `feed` sends into its [`RowsOut`] written to `part` in `format` on a blocking thread: the
@@ -628,12 +652,15 @@ struct FileOps {
 
 impl Default for FileOps {
     fn default() -> FileOps {
-        FileOps {
-            link: |from, to| std::fs::hard_link(from, to),
-            copy: |from, to| std::fs::copy(from, to),
-            rename: |from, to| std::fs::rename(from, to),
-        }
+        FileOps { link: |from, to| std::fs::hard_link(from, to), copy: copy_new, rename: |from, to| std::fs::rename(from, to) }
     }
+}
+
+/// `from` copied to `to`, a name no file has: a file there is never replaced (`AlreadyExists`).
+fn copy_new(from: &Path, to: &Path) -> std::io::Result<u64> {
+    let mut source = std::fs::File::open(from)?;
+    let mut made = std::fs::OpenOptions::new().write(true).create_new(true).open(to)?;
+    std::io::copy(&mut source, &mut made)
 }
 
 /// The files an export replaces, each kept under another name in its folder until the export is
@@ -645,21 +672,29 @@ struct Asides {
 }
 
 impl Asides {
-    /// Keeps `path` aside.
+    /// Keeps `path` aside, under the first kept name that is free. Neither the link nor the copy
+    /// replaces a file: one that appears at a name meanwhile stays, and the next name is tried.
     fn keep(&mut self, path: &std::path::Path) -> std::io::Result<()> {
-        let aside = (0..ASIDE_TRIES)
-            .map(|n| aside_path(path, n))
-            .find(|aside| std::fs::symlink_metadata(aside).is_err())
-            .ok_or_else(|| std::io::Error::other("every name to keep it aside under is taken"))?;
-        if (self.ops.link)(path, &aside).is_err()
-            && let Err(e) = (self.ops.copy)(path, &aside)
-        {
-            // A copy that stopped part way is not the user's file.
-            let _ = std::fs::remove_file(&aside);
-            return Err(e);
+        for aside in (0..ASIDE_TRIES).map(|n| aside_path(path, n)) {
+            if std::fs::symlink_metadata(&aside).is_ok() {
+                continue;
+            }
+            let linked = (self.ops.link)(path, &aside);
+            if linked.is_err() {
+                match (self.ops.copy)(path, &aside) {
+                    Ok(_) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => {
+                        // A copy that stopped part way is not the user's file: it made the name.
+                        let _ = std::fs::remove_file(&aside);
+                        return Err(e);
+                    }
+                }
+            }
+            self.kept.push((path.to_owned(), aside));
+            return Ok(());
         }
-        self.kept.push((path.to_owned(), aside));
-        Ok(())
+        Err(std::io::Error::other("every name to keep it aside under is taken"))
     }
 
     fn has(&self, path: &std::path::Path) -> bool {
@@ -929,7 +964,10 @@ fn query_export(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> 
     let c = s.state.connection(Which::Tab(q.id)).ok_or_else(|| disabled(super::NOT_CONNECTED))?;
     let statement = outcome.statement.to_string();
     let result = Arc::clone(&outcome.result);
-    let plan = RerunPlan::of(c, q, &statement, &result);
+    // Where the statement ran, not where the tab is now: a later statement of the same run may
+    // have moved the session (`SELECT …; USE prod;`).
+    let ran_in = outcome.ran_in.clone().unwrap_or_else(|| c.starts_in(q));
+    let plan = RerunPlan::of(c, ran_in.clone(), &statement, &result, outcome.session);
     let sql_table = sql_name(&q.title);
     if dialog_param(params)? {
         let ext = load_export_options(s.config_dir.as_deref()).format;
@@ -945,7 +983,7 @@ fn query_export(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> 
             "why": if result.complete { None } else { plan.why.clone() },
             "differs": if result.complete || plan.why.is_some() { Vec::new() } else { plan.differs.clone() },
             "transactionOpen": c.transaction().is_some(),
-            "database": c.starts_in(q).summary(),
+            "database": ran_in.summary(),
             "suggested": format!("{}-{}.{ext}", file_name_part(&sql_table), stamp()),
             // The table a SQL file's INSERTs name.
             "sqlTable": sql_table,
@@ -1065,7 +1103,9 @@ struct RerunPlan {
 }
 
 impl RerunPlan {
-    fn of(c: &crate::Connected, q: &crate::state::QueryTab, statement: &str, result: &dbee_core::ResultSet) -> RerunPlan {
+    /// `session`: [`crate::Connected::session_moves`] as it was when the result was made.
+    /// `current`: the database the statement ran in.
+    fn of(c: &crate::Connected, current: crate::state::CurrentDatabase, statement: &str, result: &dbee_core::ResultSet, session: u64) -> RerunPlan {
         let d = c.dialect;
         let kind = c.config.kind;
         let shown = thousands(result.rows.len() as u64);
@@ -1077,7 +1117,6 @@ impl RerunPlan {
             _ => Settings::None,
         };
         let variables = dbee_sql::rerun::user_variables(d, statement);
-        let current = c.starts_in(q);
         let database = current.database.clone().filter(|_| d == dbee_sql::Dialect::MySql);
         let failed = c.transaction().is_some_and(|t| t.state == dbee_driver::TransactionState::Failed);
         let unreadable = c.query.as_ref().is_none_or(|q| q.is_closed()) || c.query_run.is_some() || failed;
@@ -1086,7 +1125,19 @@ impl RerunPlan {
             Some("locksRows") => {
                 Some(words("locksRows", format!("This statement locks rows, so it won't run again: only the {shown} rows shown are saved.")))
             }
+            Some("changesSession") => Some(words(
+                "changesSession",
+                format!("This statement sets a user variable, so it won't run again: only the {shown} rows shown are saved."),
+            )),
             Some(code) => Some(words(code, format!("This statement may change data, so it won't run again: only the {shown} rows shown are saved."))),
+            // Another statement on the session (in any tab) may have changed what this one reads.
+            None if session != c.session_moves => Some(words(
+                "sessionChanged",
+                format!(
+                    "A statement run since this result was made may have changed what it reads (a SET, USE, temporary table or rollback), \
+                     so the query won't run again: only the {shown} rows shown are saved."
+                ),
+            )),
             None if unreadable => match variables.first() {
                 Some(v) => Some(
                     words(
@@ -1270,6 +1321,40 @@ fn mysql_steps(rows: &[Vec<Option<String>>], d: dbee_sql::Dialect) -> Result<Vec
 /// MariaDB's settings a re-run copies when the session's own cannot be listed.
 const FIXED_LIST: &[&str] = &["time_zone", "sql_mode", "div_precision_increment", "group_concat_max_len", "sql_select_limit", "max_join_size"];
 
+/// The first table the statement names that is a temporary table of the tab's session, read on
+/// its query connection: a re-run on a connection of its own would not see it, or would read the
+/// permanent table it hides. Postgres lists the session's temporary schema, SQLite its `temp`
+/// schema; MySQL and MariaDB list no session's temporary tables, so each name is asked for with
+/// `SHOW CREATE TABLE`, which says `TEMPORARY` (a name that is no table there is no temporary one).
+/// Names are compared without case: a name too many refuses a re-run, never one too few.
+async fn temporary_table_read(job: &Rerun) -> Result<Option<String>, DbError> {
+    let names = dbee_sql::rerun::tables_named(job.dialect, &job.statement);
+    if names.is_empty() {
+        return Ok(None);
+    }
+    let q = &job.query;
+    let listed = match job.dialect {
+        dbee_sql::Dialect::Postgres => "SELECT relname FROM pg_catalog.pg_class WHERE relnamespace = pg_catalog.pg_my_temp_schema()",
+        dbee_sql::Dialect::Sqlite => "SELECT name FROM sqlite_temp_master WHERE type IN ('table', 'view')",
+        dbee_sql::Dialect::MySql => {
+            for name in names {
+                let Ok(ident) = job.dialect.ident(&name) else { continue };
+                let Ok(rs) = q.run(&format!("SHOW CREATE TABLE {ident}"), SETTINGS_LIMITS).await else { continue };
+                let temporary = rs.rows.first().and_then(|r| r.get(1)).and_then(Option::as_deref).is_some_and(|create| {
+                    create.split_whitespace().take(2).map(str::to_ascii_uppercase).eq(["CREATE", "TEMPORARY"].map(str::to_owned))
+                });
+                if temporary {
+                    return Ok(Some(name));
+                }
+            }
+            return Ok(None);
+        }
+    };
+    let rs = q.run(listed, SETTINGS_LIMITS).await?;
+    let temporary: Vec<&str> = rs.rows.iter().filter_map(|r| r.first().and_then(Option::as_deref)).collect();
+    Ok(names.into_iter().find(|n| temporary.iter().any(|t| t.eq_ignore_ascii_case(n))))
+}
+
 /// The statements that give a fresh connection the tab's session, read on the tab's query
 /// connection: each with the setting it copies.
 ///
@@ -1390,6 +1475,14 @@ async fn export_rerun(
     stop: Arc<Stop>,
     progress: Arc<Progress>,
 ) -> Result<Json, EngineError> {
+    if let Some(table) = temporary_table_read(&job).await.map_err(|e| db_failed(&e))? {
+        let message = format!(
+            "The statement reads `{table}`, a temporary table of this tab's session, which dbee cannot read from another connection, \
+             so it did not run it again. The {} rows shown can still be exported.",
+            job.shown
+        );
+        return Err(TransferError::RerunTemporaryTable { shown: job.shown, table }.into_error(message));
+    }
     let (copy, unknown) = read_session(&job).await.map_err(|e| db_failed(&e))?;
     let conn = open.await.map_err(|e| db_failed(&e.into_db_error()))?;
     let d = job.dialect;
@@ -1453,7 +1546,15 @@ fn refused_write(e: EngineError, shown: u64) -> EngineError {
     let server_code = e.data().get("serverCode").and_then(Json::as_str).map(str::to_owned);
     let refused = e.code() == "readOnly" || (e.code() == "server" && matches!(server_code.as_deref(), Some("25006" | "1792")));
     if !refused {
-        return e;
+        // Any other refusal: the server's own words, in the user's terms around them.
+        return match e {
+            EngineError::Db { code: "server", message, data } => EngineError::Db {
+                code: "server",
+                message: format!("The query could not run again: {}. The {shown} rows shown can still be exported.", message.trim_end_matches('.')),
+                data,
+            },
+            other => other,
+        };
     }
     let message =
         format!("The statement tried to write, so dbee did not run it again. Nothing was written. The {shown} rows shown can still be exported.");
@@ -1491,6 +1592,9 @@ mod tests {
             assert_eq!(e.code(), "server", "{code}");
             assert_eq!(e.data().get("serverCode").and_then(Json::as_str), Some(code));
             assert!(e.to_string().contains(message), "{code}: {e}");
+            // In the user's terms around the server's words: what did not happen, what still can.
+            assert!(e.to_string().starts_with("The query could not run again: "), "{code}: {e}");
+            assert!(e.to_string().ends_with("The 7 rows shown can still be exported."), "{code}: {e}");
         }
         for e in [
             db_failed(&server("25006", "cannot execute INSERT in a read-only transaction")),
@@ -1578,6 +1682,30 @@ mod tests {
         let left: Vec<String> = names(&home.home).into_iter().filter(|n| n.contains("dbee-old")).collect();
         assert_eq!(left, Vec::<String>::new(), "no half copy left");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "the user's\n");
+    }
+
+    /// A file that appears at the kept-aside name between the check and the link is never
+    /// replaced, also where the file system has no links and the file is copied: the file is kept
+    /// under the next name.
+    #[test]
+    fn a_file_appearing_at_the_kept_name_is_never_replaced() {
+        let home = dbee_testkit::temp_home(None, None);
+        let path = home.home.join("a.csv");
+        std::fs::write(&path, "the user's\n").unwrap();
+        let ops = FileOps {
+            link: |_, to| {
+                // Once, at the first kept name, after the check found it free.
+                if to.to_string_lossy().ends_with("a.csv.dbee-old") {
+                    std::fs::write(to, "appeared meanwhile\n")?;
+                }
+                Err(std::io::Error::other("no links here"))
+            },
+            ..FileOps::default()
+        };
+        let mut asides = Asides { kept: Vec::new(), ops };
+        asides.keep(&path).unwrap();
+        assert_eq!(std::fs::read_to_string(home.home.join("a.csv.dbee-old")).unwrap(), "appeared meanwhile\n");
+        assert_eq!(std::fs::read_to_string(home.home.join("a.csv.1.dbee-old")).unwrap(), "the user's\n");
     }
 
     /// A file is kept aside beside itself, under its own name and `.dbee-old`, numbered when that
@@ -1677,6 +1805,7 @@ mod tests {
                 query: None,
                 query_database: crate::state::CurrentDatabase::default(),
                 query_run: None,
+                session_moves: 0,
                 transaction: None,
                 tunnel: None,
                 credentials: Default::default(),

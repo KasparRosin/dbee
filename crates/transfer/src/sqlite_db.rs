@@ -412,7 +412,8 @@ fn schema_statement(sql: &str) -> Option<String> {
         let word = line.trim_matches([' ', '\t', '\r', '\x0c', '\x0b']);
         word == "/" || word.eq_ignore_ascii_case("go")
     });
-    if !starts_create || dot_line || end_line {
+    // SQLite's parser stops at a NUL; the shell drops the rest of that line and reads on.
+    if !starts_create || dot_line || end_line || sql.contains('\0') {
         return None;
     }
     let mut written = sql.to_owned();

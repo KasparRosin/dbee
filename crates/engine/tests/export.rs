@@ -591,7 +591,13 @@ fn sql_export_round_trips_on_each_engine() {
         let done = run(&mut s, "table.export", json!({ "schema": schema, "table": table, "path": path, "format": "sql", "sqlTable": copy }));
         assert_eq!(done["rows"], json!(3), "{name}");
         let text = std::fs::read_to_string(&path).unwrap();
-        assert!(text.starts_with("INSERT INTO "), "{name}: {text}");
+        // MySQL's file first sets the zone its TIMESTAMP values were read in.
+        let first = if matches!(common::kind_of(&t), dbee_config::DbKind::MySql | dbee_config::DbKind::MariaDb) {
+            "SET time_zone = '+00:00';\nINSERT INTO "
+        } else {
+            "INSERT INTO "
+        };
+        assert!(text.starts_with(first), "{name}: {text}");
         let into = match common::kind_of(&t) {
             dbee_config::DbKind::Postgres => format!("SET search_path = {schema};\n{text}"),
             dbee_config::DbKind::Sqlite => text.clone(),

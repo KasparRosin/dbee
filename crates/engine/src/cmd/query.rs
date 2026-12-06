@@ -358,6 +358,10 @@ struct Ran {
     /// Whether the connection's session is in a transaction after the run, as the driver says;
     /// `None` when no connection was reached.
     transaction: Option<TransactionState>,
+    /// How many of the statements sent may have changed the session
+    /// ([`dbee_sql::rerun::changes_session`]): each outcome's `session` counts those up to and with
+    /// it, which applying the run adds to [`Connected::session_moves`].
+    moved: u64,
 }
 
 /// The byte offset in `text` of 1-based character `chars` of the statement at `range`, as the
@@ -394,6 +398,7 @@ async fn run_statements(via: Via, text: String, ranges: Vec<Range<usize>>, setup
         current: setup.current.clone(),
         past_use: false,
         transaction: None,
+        moved: 0,
     };
     let stopped = |statement| Some(Failure { statement, error: DbError::Cancelled, position: None, ms: None });
     if stop.is_set() {
@@ -460,11 +465,17 @@ async fn run_statements(via: Via, text: String, ranges: Vec<Range<usize>>, setup
             let sent = Instant::now();
             let ran_one = run_one(conn.as_ref(), sql, limits, &stop).await;
             let ms = ms_since(sent);
+            if dbee_sql::rerun::changes_session(setup.dialect, sql) {
+                ran.moved = ran.moved.saturating_add(1);
+            }
             match ran_one {
                 Ok(result) => {
                     ran.current = ran.current.after(&result.database_after, moves);
                     left = left.saturating_sub(dbee_driver::result_cost(&result));
-                    ran.outcomes.push(StatementOutcome::new(range, Arc::new(result), ms).with_statement(sql));
+                    let mut outcome = StatementOutcome::new(range, Arc::new(result), ms).with_statement(sql);
+                    outcome.session = ran.moved;
+                    outcome.ran_in = Some(ran.current.clone());
+                    ran.outcomes.push(outcome);
                 }
                 Err(error) => {
                     ran.current = ran.current.after_failure(&error, moves);
@@ -627,21 +638,31 @@ fn apply_run(s: &mut Session, tab: TabId, id: ConnectionId, generation: &Weak<In
     if me.is_some() && c.query_run.as_ref().map(|run| run.job) == me {
         c.query_run = None;
     }
-    let Ran { conn, outcomes, failure, current, past_use, transaction } = ran;
+    let Ran { conn, mut outcomes, failure, current, past_use, transaction, moved } = ran;
     match &conn {
         // Opened by the job: it becomes the session's query connection, with a new session. Without
         // the tab, a lost one is dropped: no open tab ever ran on it.
         Some((used, true)) if c.query.is_none() && (for_tab || !used.is_closed()) => {
             c.query = Some(Arc::clone(used));
             c.transaction = None;
+            c.session_moves = c.session_moves.saturating_add(1);
         }
         Some((used, false)) if !c.query.as_ref().is_some_and(|q| Arc::ptr_eq(q, used)) => return Ok(ignored()),
         _ => {}
+    }
+    // Results of a session that is not the query session's are never run again.
+    let base = match &conn {
+        Some((used, _)) if c.query.as_ref().is_some_and(|q| Arc::ptr_eq(q, used)) => c.session_moves,
+        _ => u64::MAX,
+    };
+    for o in &mut outcomes {
+        o.session = o.session.saturating_add(base);
     }
     if let Some((used, _)) = &conn
         && c.query.as_ref().is_some_and(|q| Arc::ptr_eq(q, used))
     {
         c.query_database = current.clone();
+        c.session_moves = c.session_moves.saturating_add(moved);
         if let Some(state) = transaction {
             c.transaction = Transaction::after(c.transaction, state, tab_open.then_some(tab));
         }
@@ -1213,6 +1234,8 @@ fn apply_end(s: &mut Session, end: End, ran: EndRan) -> Result<Option<EndDone>, 
         return Ok(None);
     }
     c.transaction = Transaction::after(c.transaction, state, None);
+    // A rollback takes back the session's `SET`s made in the transaction.
+    c.session_moves = c.session_moves.saturating_add(1);
     let transaction = c.transaction().map_or(Json::Null, |t| t.summary());
     if let Err(error) = sent {
         return Err(s.db_failed(at.id, &conn, &error));

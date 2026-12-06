@@ -61,6 +61,9 @@ pub struct InsertWriter {
     tuple: String,
 }
 
+/// The first line of a MySQL file of `INSERT`s ([`InsertWriter::start`]).
+pub const MYSQL_FILE_HEAD: &str = "SET time_zone = '+00:00';\n";
+
 impl InsertWriter {
     /// A writer for rows of `columns` (one per cell, in order) into the table named `table`, one
     /// name quoted as the dialect quotes names.
@@ -98,6 +101,17 @@ impl InsertWriter {
     pub fn literal_cells(mut self, literal: bool) -> InsertWriter {
         self.literal_cells = literal;
         self
+    }
+
+    /// What the file says before its first row so that a loader reads its values as they were
+    /// written: MySQL's `TIMESTAMP` values are written in UTC (the export's session reads them
+    /// in `+00:00`), so the file sets the loading session's zone to the same. Nothing on other
+    /// engines: Postgres values are written in ISO style, which every `DateStyle` reads.
+    pub fn start<S: Sink>(&self, out: &mut S) -> Result<(), S::Error> {
+        match self.dialect {
+            Dialect::MySql => out.push_str(MYSQL_FILE_HEAD),
+            _ => Ok(()),
+        }
     }
 
     /// One row. A value without a literal ends the export with its error: nothing of the row is

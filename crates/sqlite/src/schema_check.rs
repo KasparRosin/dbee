@@ -21,6 +21,11 @@ fn objects(db: &Connection) -> Option<HashSet<(String, String)>> {
 }
 
 fn one(db: &Connection, e: &SchemaEntry) -> bool {
+    // SQLite's parser stops at a NUL, where a reader of the file (the `sqlite3` shell drops the
+    // rest of the line) need not: what was judged would not be all that is written.
+    if e.sql.contains('\0') {
+        return false;
+    }
     let Some(before) = objects(db) else { return false };
     let mut batch = Batch::new(db, &e.sql);
     let Ok(Some(mut first)) = batch.next() else { return false };
@@ -67,8 +72,10 @@ mod tests {
             entry("view", "w", "CREATE VIEW w AS SELECT 1; SELECT 2"),
             entry("table", "n", "CREATE TABLE named_otherwise(a)"),
             entry("table", "f", "CREATE VIRTUAL TABLE f USING fts5(a)"),
+            // SQLite's parser stops at a NUL; a file's reader may not.
+            entry("table", "z", "CREATE TABLE z(a)\0 /*\n;SELECT edit('', 'touch x');\n-- */"),
         ];
         let got = alone(&entries).unwrap();
-        assert_eq!(got, vec![true, true, false, true, false, false, true]);
+        assert_eq!(got, vec![true, true, false, true, false, false, true, false]);
     }
 }

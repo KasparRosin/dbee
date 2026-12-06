@@ -659,3 +659,184 @@ fn repeated_column_names_are_renamed_in_json_jsonl_and_sql() {
         }
     });
 }
+
+/// The query session is shared by a connection's tabs. Once a statement that may change what a
+/// result read has run on it since (another tab's `SET`, a `set_config`), the result is not run
+/// again: the dialog says why, an export of all its rows is refused, the rows shown export.
+#[test]
+fn a_session_changed_since_the_result_means_no_rerun() {
+    dbee_testkit::require_testdb!();
+    common::for_each_engine(|t, s| {
+        let (select, changes): (&str, &[&str]) = match kind(t) {
+            dbee_config::DbKind::Postgres => (
+                "SELECT n, current_setting('application_name') AS app FROM generate_series(1, 10001) AS n",
+                &["SET application_name = 'changed'", "SELECT set_config('application_name', 'changed', false)"],
+            ),
+            dbee_config::DbKind::Sqlite => return,
+            _ => (
+                "SELECT id, @@session.div_precision_increment AS dpi FROM shop.big_rows WHERE id <= 10001 ORDER BY id",
+                &["SET SESSION div_precision_increment = 9"],
+            ),
+        };
+        let name = t.name();
+        for change in changes {
+            let r = query(s, select);
+            assert_eq!(r["results"][0]["complete"], false, "{name}");
+            let tab_a = s.inspect()["query"]["tab"].clone();
+            assert_eq!(dialog(s, 0)["rerun"], true, "{name}");
+            query(s, change);
+            run(s, "tab.activate", json!({ "tab": tab_a }));
+            let folder = Folder::new();
+            let path = folder.0.join("all.csv");
+            let d = dialog(s, 0);
+            assert_eq!((&d["rerun"], &d["why"]["code"]), (&json!(false), &json!("sessionChanged")), "{name} {change}: {d}");
+            let e = match s.run_blocking("query.export", json!({ "tab": tab_a, "path": path }), common::T) {
+                Ok(done) => panic!("{name} {change}: run again: {done}, its last row {:?}", records(&path).pop()),
+                Err(e) => e,
+            };
+            assert_eq!(e.code(), "disabled", "{name} {change}: {e}");
+            let done = run(s, "query.export", json!({ "tab": tab_a, "path": folder.0.join("shown.csv"), "rows": "shown" }));
+            assert_eq!((&done["rows"], &done["scope"]), (&json!(10_000), &json!("shown")), "{name}");
+        }
+    });
+}
+
+/// MySQL and MariaDB: `SELECT …; USE other;` in one run. The first result ran in the tab's
+/// database, which its re-run uses, not the one the run ended in.
+#[test]
+fn a_rerun_runs_in_the_database_its_statement_ran_in() {
+    dbee_testkit::require_testdb!();
+    common::for_each_engine(|t, s| {
+        if !is_mysql_family(t) {
+            return;
+        }
+        let name = t.name();
+        query(s, "USE shop");
+        let r = again(s, "SELECT id, DATABASE() AS db FROM shop.big_rows WHERE id <= 10001; USE scratch");
+        assert_eq!(r["results"][0]["complete"], false, "{name}");
+        let d = dialog(s, 0);
+        assert_eq!((&d["rerun"], &d["database"]["database"]), (&json!(true), &json!("shop")), "{name}: {d}");
+        let folder = Folder::new();
+        let path = folder.0.join("db.csv");
+        run(s, "query.export", json!({ "result": 0, "path": path }));
+        assert_eq!(records(&path).pop().unwrap(), "10001,shop", "{name}");
+    });
+}
+
+/// MySQL and MariaDB: a statement that assigns a user variable (`@n := @n + 1`, the row-number
+/// idiom) is not run again: a second run would start from the value the first left.
+#[test]
+fn a_statement_assigning_a_user_variable_is_not_run_again() {
+    dbee_testkit::require_testdb!();
+    common::for_each_engine(|t, s| {
+        if !is_mysql_family(t) {
+            return;
+        }
+        let name = t.name();
+        query(s, "SET @n := 0");
+        let r = again(s, "SELECT @n := @n + 1 AS rn, id FROM shop.big_rows WHERE id <= 10001 ORDER BY id");
+        assert_eq!(r["results"][0]["complete"], false, "{name}");
+        let d = dialog(s, 0);
+        assert_eq!((&d["rerun"], &d["why"]["code"]), (&json!(false), &json!("changesSession")), "{name}: {d}");
+        let folder = Folder::new();
+        let e = s.execute("query.export", json!({ "path": folder.0.join("all.csv") })).unwrap_err();
+        assert_eq!(e.code(), "disabled", "{name}: {e}");
+        let done = run(s, "query.export", json!({ "path": folder.0.join("shown.csv"), "rows": "shown" }));
+        assert_eq!(done["rows"], 10_000, "{name}");
+        assert_eq!(records(&folder.0.join("shown.csv"))[0], "1,1", "{name}");
+    });
+}
+
+/// A temporary table that hides a permanent one of the same name: a connection of its own would
+/// read the permanent table. The re-run is refused (`rerunTemporaryTable`), no file is left, and
+/// the rows shown can still be exported. On every engine.
+#[test]
+fn a_temporary_table_hiding_a_permanent_one_is_not_read_again() {
+    dbee_testkit::require_testdb!();
+    common::for_each_engine(|t, s| {
+        let name = t.name();
+        let table = unique("qexport_hide");
+        let _scratch = scratch_table(t, &table, "CREATE TABLE {t} (id INT PRIMARY KEY)");
+        let scratch = t.schema("scratch");
+        q(t, &format!("INSERT INTO {scratch}.{table} SELECT id FROM {}.big_rows WHERE id <= 20000", t.schema("shop")));
+        match kind(t) {
+            dbee_config::DbKind::Postgres => {
+                query(s, "SET search_path = scratch, public");
+                again(s, &format!("CREATE TEMPORARY TABLE {table} AS SELECT id FROM scratch.{table} WHERE id <= 10001"));
+            }
+            dbee_config::DbKind::Sqlite => {
+                query(s, &format!("CREATE TEMPORARY TABLE {table} AS SELECT id FROM {scratch}.{table} WHERE id <= 10001"));
+            }
+            _ => {
+                query(s, "USE scratch");
+                again(s, &format!("CREATE TEMPORARY TABLE {table} AS SELECT id FROM scratch.{table} WHERE id <= 10001"));
+            }
+        }
+        let r = again(s, &format!("SELECT id FROM {table} ORDER BY id"));
+        assert_eq!((&r["results"][0]["complete"], &r["results"][0]["rows"]), (&json!(false), &json!(10_000)), "{name}: {r}");
+        let folder = Folder::new();
+        let path = folder.0.join("all.csv");
+        let e = match s.run_blocking("query.export", json!({ "path": path }), common::T) {
+            Ok(done) => panic!("{name}: run again: {done}, the file holds {} rows", records(&path).len()),
+            Err(e) => e,
+        };
+        assert_eq!(e.code(), "rerunTemporaryTable", "{name}: {e}");
+        assert_eq!((&e.data()["shown"], &e.data()["table"]), (&json!(10_000), &json!(table)), "{name}: {}", e.data());
+        assert_eq!(folder.names(), Vec::<String>::new(), "{name}: no file");
+        let done = run(s, "query.export", json!({ "path": folder.0.join("shown.csv"), "rows": "shown" }));
+        assert_eq!(done["rows"], 10_000, "{name}");
+        let drop =
+            if kind(t) == dbee_config::DbKind::Postgres { format!("DROP TABLE pg_temp.{table}") } else { format!("DROP TEMPORARY TABLE {table}") };
+        let drop = if kind(t) == dbee_config::DbKind::Sqlite { format!("DROP TABLE temp.{table}") } else { drop };
+        again(s, &drop);
+    });
+}
+
+/// A SQL file loads back to the same values on a session that prints them otherwise. MySQL and
+/// MariaDB: `TIMESTAMP` values read in the tab's zone `+02:00`, loaded by the family's client in
+/// `+00:00`, are the same instants. Postgres: dates read in the tab's `DateStyle = 'SQL, DMY'`,
+/// loaded by psql in `ISO, MDY`, are the same days.
+#[test]
+fn a_sql_file_loads_back_the_same_values_in_another_zone_and_date_style() {
+    dbee_testkit::require_testdb!();
+    common::for_each_engine(|t, s| {
+        let name = t.name();
+        let (src, back) = (unique("qexport_tz"), unique("qexport_tz_back"));
+        let (setting, column, fill, load) = match kind(t) {
+            dbee_config::DbKind::Sqlite => return,
+            dbee_config::DbKind::Postgres => (
+                "SET DateStyle = 'SQL, DMY'",
+                "DATE",
+                format!("INSERT INTO scratch.{src} SELECT n, DATE '2000-01-13' + n FROM generate_series(1, 10001) AS n"),
+                "SET DateStyle = 'ISO, MDY'; SET search_path = scratch;",
+            ),
+            _ => (
+                "SET time_zone = '+02:00'",
+                "TIMESTAMP NULL",
+                format!("INSERT INTO scratch.{src} SELECT id, FROM_UNIXTIME(1700000000 + id * 3600) FROM shop.big_rows WHERE id <= 10001"),
+                "SET time_zone = '+00:00'; USE scratch;",
+            ),
+        };
+        let _src = scratch_table(t, &src, &format!("CREATE TABLE {{t}} (id INT PRIMARY KEY, v {column})"));
+        let _back = scratch_table(t, &back, &format!("CREATE TABLE {{t}} (id INT PRIMARY KEY, v {column})"));
+        q(t, &fill);
+        query(s, setting);
+        let r = again(s, &format!("SELECT id, v FROM scratch.{src} ORDER BY id"));
+        assert_eq!(r["results"][0]["complete"], false, "{name}");
+        let folder = Folder::new();
+        let path = folder.0.join("v.sql");
+        let done = run(s, "query.export", json!({ "path": path, "format": "sql", "sqlTable": back }));
+        assert_eq!(done["rows"], 10_001, "{name}: {done}");
+        let text = std::fs::read_to_string(&path).unwrap();
+        // The file up to its first INSERT's end: what a client takes on its command line.
+        let first_insert = text.find("INSERT").and_then(|at| text[at..].find(";\n").map(|end| at + end + 2)).unwrap();
+        let head = &text[..first_insert];
+        if let Err(e) = t.sql(&format!("{load}\n{head}")) {
+            panic!("{name}: the file does not load: {e}; it starts {:?}", text.lines().take(3).collect::<Vec<_>>());
+        }
+        let loaded = q(t, &format!("SELECT count(*) FROM scratch.{back}"));
+        assert_ne!(loaded, "0", "{name}");
+        let same = q(t, &format!("SELECT count(*) FROM scratch.{src} a JOIN scratch.{back} b ON b.id = a.id AND b.v = a.v"));
+        assert_eq!(same, loaded, "{name}: it starts {:?}", text.lines().take(3).collect::<Vec<_>>());
+    });
+}

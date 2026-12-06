@@ -720,6 +720,14 @@ impl Session {
             Err(e) => Err(e),
         };
         self.job_ended(job);
+        // A transfer whose result was not applied (its job or its `Apply` panicked) is over too:
+        // no longer listed, and `lastTransfer` says how it ended.
+        if let Some(at) = self.state.transfers.iter().position(|t| t.job == job) {
+            self.state.transfers.remove(at);
+            if let Err(e) = &result {
+                self.state.last_transfer = Some(serde_json::json!({ "job": job, "code": e.code(), "message": e.to_string(), "data": e.data() }));
+            }
+        }
         match &result {
             Ok(_) => log::debug!("job {} ({label}): done in {took:?}", job.0),
             Err(e) => log::debug!("job {} ({label}): {} in {took:?}", job.0, e.code()),

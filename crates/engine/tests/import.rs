@@ -570,3 +570,66 @@ fn closing_the_tab_of_a_running_import_asks_and_stops_it() {
     drop(held);
     assert_eq!(q(&t, &format!("SELECT count(*) FROM {schema}.{table}")), "0");
 }
+
+/// A file that holds one key twice gives the same outcome wherever the batches end: the two rows
+/// next to each other (one batch) and 1,100 rows apart (two batches). `stop` fails naming the
+/// second row and writes nothing; `skip` keeps the first and counts the second skipped; `update`
+/// lets the later row win and counts it updated.
+#[test]
+fn one_key_twice_in_the_file_is_the_same_in_one_batch_or_two() {
+    let _db = dbee_testkit::require_testdb!();
+    for t in common::engine_targets() {
+        let name = t.name();
+        for apart in [0u32, 1_100] {
+            let mut csv = String::from("id,code,note\n1,A1,first\n");
+            for n in 0..apart {
+                csv.push_str(&format!("{},F{n},filler\n", 100 + n));
+            }
+            csv.push_str("1,A1,second\n");
+            let second_row = json!(apart + 2);
+            let (_dir, path) = file("twice.csv", csv.as_bytes());
+            for same in ["stop", "skip", "update"] {
+                let (schema, table, _guard) = notes(&t);
+                let mut s = connected_to(&t);
+                let r = s.run_blocking("table.import", json!({ "schema": schema, "table": table, "path": path, "sameKey": same }), common::T);
+                let count = q(&t, &format!("SELECT count(*) FROM {schema}.{table}"));
+                let note = q(&t, &format!("SELECT note FROM {schema}.{table} WHERE id = 1"));
+                match same {
+                    "stop" => {
+                        let e = r.expect_err("stop");
+                        assert_eq!((e.code(), e.data()["row"].clone()), ("sameKey", second_row.clone()), "{name} {apart}: {e} {}", e.data());
+                        assert_eq!(count, "0", "{name} {apart}");
+                    }
+                    _ => {
+                        let done = r.unwrap_or_else(|e| panic!("{name} {apart} {same}: {e} {}", e.data()));
+                        let counts = (done["inserted"].clone(), done["skipped"].clone(), done["updated"].clone());
+                        let want = if same == "skip" { (json!(apart + 1), json!(1), json!(0)) } else { (json!(apart + 1), json!(0), json!(1)) };
+                        assert_eq!(counts, want, "{name} {apart} {same}: {done}");
+                        assert_eq!(note, if same == "skip" { "first" } else { "second" }, "{name} {apart} {same}");
+                        assert_eq!(count, (apart + 1).to_string(), "{name} {apart} {same}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A file of more than one batch whose late row fails leaves the table as it was: the batches
+/// before it are not committed.
+#[test]
+fn a_late_row_failing_after_the_first_batch_writes_nothing() {
+    let _db = dbee_testkit::require_testdb!();
+    for t in common::engine_targets().into_iter().filter(|t| kind_of(t) != DbKind::Sqlite) {
+        let (schema, table, _guard) = notes(&t);
+        let mut csv = String::from("code,note\n");
+        for n in 0..2_500 {
+            csv.push_str(&format!("C{n},a\n"));
+        }
+        csv.push_str("CCCCCCCCCCCCC,too long\n");
+        let (_dir, path) = file("late.csv", csv.as_bytes());
+        let mut s = connected_to(&t);
+        let e = s.run_blocking("table.import", json!({ "schema": schema, "table": table, "path": path }), common::T).unwrap_err();
+        assert_eq!(e.data()["row"], json!(2_501), "{}: {e} {}", t.name(), e.data());
+        assert_eq!(q(&t, &format!("SELECT count(*) FROM {schema}.{table}")), "0", "{}", t.name());
+    }
+}

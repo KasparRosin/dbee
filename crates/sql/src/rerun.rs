@@ -37,6 +37,9 @@ pub enum Verdict {
     ChangesData,
     /// It locks the rows it reads: `locksRows`.
     LocksRows,
+    /// MySQL: it assigns a user variable (`@n := @n + 1`), so a second run starts from the value
+    /// the first left: `changesSession`.
+    ChangesSession,
 }
 
 impl Verdict {
@@ -46,6 +49,7 @@ impl Verdict {
             Verdict::Reads => None,
             Verdict::ChangesData => Some("changesData"),
             Verdict::LocksRows => Some("locksRows"),
+            Verdict::ChangesSession => Some("changesSession"),
         }
     }
 }
@@ -77,6 +81,8 @@ const PG_OUTSIDE: &[&str] = &[
     "pg_copy_logical_replication_slot",
     "pg_replication_slot_advance",
     "pg_logical_emit_message",
+    "pg_logical_slot_get_changes",
+    "pg_logical_slot_get_binary_changes",
     "pg_log_backend_memory_contexts",
     "pg_backup_start",
     "pg_backup_stop",
@@ -173,7 +179,8 @@ pub fn verdict(d: Dialect, text: &str) -> Verdict {
     let strictness = |v: &Verdict| match v {
         Verdict::Reads => 0,
         Verdict::LocksRows => 1,
-        Verdict::ChangesData => 2,
+        Verdict::ChangesSession => 2,
+        Verdict::ChangesData => 3,
     };
     [(true, false), (false, false), (true, true), (false, true)]
         .into_iter()
@@ -198,7 +205,19 @@ fn verdict_read(d: Dialect, text: &str, reading: Reading) -> Verdict {
         .find(|t| text.get(t.range.clone()) != Some("("))
         .is_some_and(|t| text.get(t.range.clone()).is_some_and(|w| w.eq_ignore_ascii_case("WITH")));
     let mut locks = false;
+    let mut assigns = false;
     for i in 0..tokens.len() {
+        // MySQL `@name := …`: the variable's assignment inside a read.
+        if mysql
+            && let Some(at) = tokens.get(i)
+            && text.get(at.range.clone()) == Some("@")
+            && tokens.get(i + 1).is_some_and(|n| n.range.start == at.range.end)
+        {
+            let after: String = tokens.iter().skip(i + 2).take(2).filter_map(|t| text.get(t.range.clone())).collect();
+            if after.starts_with(":=") {
+                assigns = true;
+            }
+        }
         // A call: a name, bare or quoted, before `(`.
         let called = tokens.get(i + 1).is_some_and(|t| text.get(t.range.clone()) == Some("("));
         if called && called_name(text, tokens.get(i)).is_some_and(|name| acts_outside(d, &name)) {
@@ -227,7 +246,31 @@ fn verdict_read(d: Dialect, text: &str, reading: Reading) -> Verdict {
             locks = true;
         }
     }
-    if locks { Verdict::LocksRows } else { Verdict::Reads }
+    match (assigns, locks) {
+        (true, _) => Verdict::ChangesSession,
+        (false, true) => Verdict::LocksRows,
+        (false, false) => Verdict::Reads,
+    }
+}
+
+/// Whether running `text`, one statement, may change what a later statement on the same session
+/// reads: anything but a plain read ([`verdict`]), and a read that calls Postgres's `set_config`.
+/// MySQL's `USE` does not count: a result keeps the database it ran in.
+pub fn changes_session(d: Dialect, text: &str) -> bool {
+    if d == Dialect::MySql && main_word(d, text).as_deref() == Some("USE") {
+        return false;
+    }
+    if verdict(d, text) != Verdict::Reads {
+        return true;
+    }
+    if d != Dialect::Postgres {
+        return false;
+    }
+    let tokens: Vec<Token> = tokenize(d, text).into_iter().filter(code).collect();
+    tokens.windows(2).any(|pair| {
+        let [name, open] = pair else { return false };
+        text.get(open.range.clone()) == Some("(") && called_name(text, Some(name)).is_some_and(|n| n.eq_ignore_ascii_case("set_config"))
+    })
 }
 
 /// The MySQL user variables `text` reads or sets (`@name`, `` @`name` ``, `@'name'`, not the
@@ -395,6 +438,24 @@ mod tests {
         assert_eq!(verdict(Dialect::MySql, "SELECT * FROM t /*!50000 INTO OUTFILE '/tmp/x' */"), ChangesData);
         assert_eq!(verdict(Dialect::MySql, "SELECT * FROM t /* INTO OUTFILE '/tmp/x' */"), Reads);
         assert_eq!((ChangesData.code(), LocksRows.code(), Reads.code()), (Some("changesData"), Some("locksRows"), None));
+        // What moves the session: anything but a read, and Postgres's `set_config`; MySQL's `USE` not.
+        assert!(changes_session(Dialect::Postgres, "SET search_path = b"));
+        assert!(changes_session(Dialect::Postgres, "SELECT pg_catalog.set_config('search_path', 'b', false)"));
+        assert!(changes_session(Dialect::Postgres, "SELECT \"set_config\"('a.b', 'x', false)"));
+        assert!(!changes_session(Dialect::Postgres, "SELECT 'set_config(' AS a"));
+        assert!(changes_session(Dialect::MySql, "SET @n = 1"));
+        assert!(changes_session(Dialect::MySql, "SELECT @n := 1"));
+        assert!(!changes_session(Dialect::MySql, "USE prod"));
+        assert!(!changes_session(Dialect::Sqlite, "SELECT 1"));
+        assert!(changes_session(Dialect::Sqlite, "CREATE TEMP TABLE t (a)"));
+        // A MySQL user variable assigned inside a read: a second run starts where the first left it.
+        assert_eq!(ChangesSession.code(), Some("changesSession"));
+        for sql in ["SELECT @n := @n + 1 AS rn FROM t", "SELECT @`n`:=1", "SELECT a FROM t WHERE (@x := a) > 0 FOR UPDATE"] {
+            assert_eq!(verdict(Dialect::MySql, sql), ChangesSession, "{sql}");
+        }
+        for sql in ["SELECT @n + 1 FROM t", "SELECT @n = 1", "SELECT ':=' AS a, @n"] {
+            assert_eq!(verdict(Dialect::MySql, sql), Reads, "{sql}");
+        }
         // Functions whose effect a read-only transaction does not stop: per engine.
         for sql in [
             "SELECT pg_advisory_lock(1)",
@@ -406,6 +467,8 @@ mod tests {
             "SELECT pg_cancel_backend(42)",
             "SELECT lo_unlink(42)",
             "SELECT a FROM t WHERE pg_advisory_lock(a) IS NOT NULL",
+            "SELECT * FROM pg_logical_slot_get_changes('s', NULL, NULL)",
+            "SELECT * FROM pg_catalog.pg_logical_slot_get_binary_changes('s', NULL, NULL)",
         ] {
             assert_eq!(verdict(Dialect::Postgres, sql), ChangesData, "{sql}");
             assert_eq!(verdict(Dialect::MySql, sql), Reads, "{sql}");

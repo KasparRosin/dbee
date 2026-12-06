@@ -119,6 +119,9 @@ pub fn push_value<S: Sink>(out: &mut S, class: TypeClass, v: Option<&str>) -> Re
             Some(b) => out.push_str(if b { "true" } else { "false" }),
             None => push_string(out, text),
         },
+        // A valid JSON text holds a raw CR or LF only between its tokens, where a space means the
+        // same: written as one, so a value never splits a JSON Lines record (or forges one).
+        TypeClass::Json if crate::json::is_valid(text) && text.contains(['\r', '\n']) => out.push_str(&text.replace(['\r', '\n'], " ")),
         TypeClass::Json if crate::json::is_valid(text) => out.push_str(text),
         _ => push_string(out, text),
     }
