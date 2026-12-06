@@ -2702,9 +2702,11 @@ fn a_mysqldump_file_imports_into_a_new_mysql_or_mariadb_database() {
         assert_eq!(cells(&mut ui, 3, 2), [["1", "bolt"], ["2", "nut é"], ["3", "NULL"]], "{name}: the file's rows, there");
         drop(ui);
         let after = dbee_testkit::mysql(server, "SHOW DATABASES").unwrap();
-        let mut want: Vec<&str> = before.lines().chain([made.as_str()]).collect();
+        // Other tests of the binary make and drop databases of their own (`m4_…`) meanwhile.
+        let kept = |d: &&str| !d.starts_with("m4_") || *d == made;
+        let mut want: Vec<&str> = before.lines().filter(kept).chain([made.as_str()]).collect();
         want.sort_unstable();
-        let mut got: Vec<&str> = after.lines().collect();
+        let mut got: Vec<&str> = after.lines().filter(kept).collect();
         got.sort_unstable();
         assert_eq!(got, want, "{name}: one database more, the new one");
     }
