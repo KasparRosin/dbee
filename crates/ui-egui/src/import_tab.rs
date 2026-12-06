@@ -1145,10 +1145,10 @@ fn grid_part(ui: &mut egui::Ui, id: TabId, draft: &ImportDraft, said: &Said, bus
             let label = ui.painter().layout_job(Text::Label.job("From", t.text_muted));
             ui.painter().galley(pos2(row.left() + 12.0, row.center().y - label.size().y / 2.0), label, t.text_muted);
             let mut x = row.left() + GUTTER_W;
-            for (c, (f, w)) in said.from.iter().zip(&widths).enumerate() {
+            for (f, w) in said.from.iter().zip(&widths) {
                 let cell = Rect::from_min_size(pos2(x + 4.0, row.top()), vec2(w - 8.0, FROM_ROW_H));
                 let mut child = ui.new_child(UiBuilder::new().max_rect(cell).layout(Layout::left_to_right(Align::Center)));
-                from_dropdown(&mut child, id, c, f, draft, said, busy, tags, asked);
+                from_dropdown(&mut child, id, f, draft, said, busy, tags, asked);
                 x += w;
             }
         }
@@ -1213,7 +1213,6 @@ fn grid_part(ui: &mut egui::Ui, id: TabId, draft: &ImportDraft, said: &Said, bus
 fn from_dropdown(
     ui: &mut egui::Ui,
     id: TabId,
-    _c: usize,
     f: &From,
     draft: &ImportDraft,
     said: &Said,
