@@ -420,10 +420,11 @@ fn like(pattern: &str, name: &str) -> bool {
             c => (Some(c), 1),
         };
         for j in 0..n.len() {
-            if can.get(j).copied().unwrap_or(false) && literal.is_none_or(|l| n.get(j) == Some(&l)) {
-                if let Some(slot) = next.get_mut(j + 1) {
-                    *slot = true;
-                }
+            if can.get(j).copied().unwrap_or(false)
+                && literal.is_none_or(|l| n.get(j) == Some(&l))
+                && let Some(slot) = next.get_mut(j + 1)
+            {
+                *slot = true;
             }
         }
         can = next;

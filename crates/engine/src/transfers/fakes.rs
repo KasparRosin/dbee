@@ -1144,6 +1144,15 @@ fn warning(code: WarningCode) -> Warning {
         }
         WarningCode::SettingNotCopied => ("lock_timeout", "The setting lock_timeout was not copied: the server refused it."),
         WarningCode::ColumnRenamed => ("id_2", "The result has the column id more than once: one of them is written as id_2."),
+        WarningCode::EventsLeftOut => ("shop", "The file holds none of shop's events: the account lacks the EVENT right to read them."),
+        WarningCode::RoutinesLeftOut => {
+            ("shop", "The file holds none of shop's procedures and functions: the account lacks the SHOW_ROUTINE right to read them.")
+        }
+        WarningCode::TriggersLeftOut => ("shop", "The file holds none of shop's triggers: the account lacks the TRIGGER right to read them."),
+        WarningCode::MaskingPoliciesLeftOut => (
+            "shop",
+            "The file holds none of shop's masking policies: the account lacks the SELECT on mysql.column_masking_policy right to read them.",
+        ),
         WarningCode::SessionSettingsUnknown => {
             return Warning { code, object: None, message: "Some of the tab's settings could not be read; the query ran again without them.".into() };
         }
