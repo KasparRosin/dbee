@@ -555,11 +555,13 @@ fn export(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
             .connection(Which::Id(id))
             .map(|c| counted_tables(c, database.as_deref()).map(|t| json!({ "schema": t.table.schema, "table": t.table.name })).collect())
             .unwrap_or_default();
+        let databases = s.state.connection(Which::Id(id)).and_then(server_databases);
         let tool = s.state.tools.iter().find(|(c, _)| *c == id).map(|(_, t)| t.clone());
         let needs_tool17 = needs_tool17(s, id, tool.as_ref());
         let data = json!({
             "connection": id,
             "database": database,
+            "databases": databases,
             "tables": tables,
             "tool": tool,
             "suggested": suggested_name(database.as_deref()),
@@ -580,9 +582,12 @@ fn export(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
     if kind != DbKind::Postgres && format == Some("archive") {
         return Err(bad("only a PostgreSQL database exports as an archive; this one exports as plain SQL (`format: \"sql\"`)"));
     }
-    // The MySQL-family tools dump the tables of one database: a picked table names it as its schema.
+    // The MySQL-family tools dump the tables of one database: a picked table names it as its
+    // schema. Without one, none is guessed.
     if matches!(kind, DbKind::MySql | DbKind::MariaDb) {
-        let exported = database.as_deref().unwrap_or(&c.config.database);
+        let Some(exported) = database.as_deref() else {
+            return Err(bad("the connection has no default database: name the database to export (`database`)"));
+        };
         if let Some(t) = tables.iter().flatten().find(|t| t.schema != exported) {
             return Err(bad(format!("{}.{} is not a table of {exported}, the database exported", t.schema, t.name)));
         }
@@ -666,6 +671,14 @@ fn export(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
         items,
     };
     export::start(s, plan)
+}
+
+/// The databases a MySQL-family export can name (the dialog's DATABASE choice): every database
+/// of the server but its own system ones, as the catalog lists them; `None` on other engines,
+/// whose export is of the connection's database.
+fn server_databases(c: &crate::state::Connected) -> Option<Vec<String>> {
+    matches!(c.config.kind, DbKind::MySql | DbKind::MariaDb)
+        .then(|| c.catalog.schemas.iter().filter(|sc| !sc.system).map(|sc| sc.name.clone()).collect())
 }
 
 /// The tables an export of `database` counts, in the dialog, the progress and the result alike:

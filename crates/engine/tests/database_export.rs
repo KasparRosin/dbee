@@ -120,6 +120,31 @@ fn assert_whole(name: &str, text: &str) {
     assert!(!text.contains("CREATE DATABASE") && !text.lines().any(|l| l.starts_with("USE ")), "{name}: names a database");
 }
 
+/// A connection without a default database: the dialog offers the server's databases and picks
+/// none, and the command never guesses one.
+#[test]
+fn a_connection_without_a_database_picks_none() {
+    let db = require_testdb!();
+    let server = db.server("mysql80").unwrap();
+    let mut s = session();
+    let id = save(&mut s, ConnectionConfig { database: String::new(), ..config(server, SslMode::Prefer, None) }, Some(pw()));
+    open(&mut s, json!({ "id": id }));
+    let dialog = dialog_of(&mut s);
+    assert_eq!((&dialog["database"], &dialog["tables"]), (&Json::Null, &json!([])), "{dialog}");
+    let databases: Vec<&str> = dialog["databases"].as_array().unwrap().iter().map(|d| d.as_str().unwrap()).collect();
+    assert!(databases.contains(&"shop"), "{dialog}");
+    assert!(!databases.contains(&"information_schema") && !databases.contains(&"mysql"), "{dialog}");
+    let path = out_dir(&s).join("none.sql");
+    let e = s.execute("database.export", json!({ "path": path })).unwrap_err();
+    assert_eq!(e.code(), "badParams", "{e}");
+    assert!(!path.exists());
+    // With a default database the dialog names it and still lists the others.
+    let mut s = direct(server, SslMode::Prefer, None);
+    let dialog = dialog_of(&mut s);
+    assert_eq!(dialog["database"], json!("shop"), "{dialog}");
+    assert!(dialog["databases"].as_array().unwrap().contains(&json!("shop")), "{dialog}");
+}
+
 /// Every MySQL-family server, directly, in each TLS mode: the dialog, the progress and the result
 /// count the database's tables (not the server's), and the file is a whole dump. MySQL 5.7 in a
 /// TLS mode is refused in the driver's words: its image offers only ciphers rustls lacks.
