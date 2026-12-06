@@ -329,7 +329,7 @@ mod tests {
         let started = std::time::Instant::now();
         let p = pick(&toc, &[("s", "t")]).unwrap();
         assert!(started.elapsed() < std::time::Duration::from_secs(3), "{:?}", started.elapsed());
-        assert_eq!(ids(&p.list), [2]);
+        assert_eq!(ids(&p.list), [1, 2], "the schema and the table, none of the comments or functions");
     }
 
     proptest::proptest! {
