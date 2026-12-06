@@ -64,6 +64,12 @@ impl SideConnect {
     /// What a side connection of open connection `id` needs, as the session holds it now.
     pub(crate) fn of(s: &Session, id: ConnectionId) -> Result<SideConnect, EngineError> {
         let c = s.state.connection(Which::Id(id)).ok_or_else(|| disabled(NOT_CONNECTED))?;
+        // An OPEN in flight replaces its connection once the other database is open, stopping the
+        // transfers it was told about: one started meanwhile would be neither asked about nor
+        // stopped, so none starts until the OPEN has ended.
+        if s.jobs.is_running_label(crate::cmd::connection::OPEN) {
+            return Err(EngineError::Busy("a connection is being opened; start this once it is open".into()));
+        }
         Ok(SideConnect {
             driver: driver_for(&s.drivers, c.config.kind)?,
             config: Box::new(c.config.clone()),
