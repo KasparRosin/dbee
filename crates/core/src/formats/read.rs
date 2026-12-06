@@ -97,13 +97,13 @@ pub enum ReadErrorKind {
     DuplicateKey(String),
     /// A JSON record that is not an object.
     NotAnObject,
+    /// A JSON record with a key that the records read to find the file's columns do not have:
+    /// no column takes its value.
+    UnknownKey(String),
     /// Text that is not JSON where JSON was due (what was expected).
     Syntax(&'static str),
 }
 
-    /// A JSON record with a key that the records read to find the file's columns do not have:
-    /// no column takes its value.
-    UnknownKey(String),
 /// Where a file could not be read and why: the record (1-based, the CSV header not counted; `None`
 /// before the first, as in the header), the line, and the byte in that line (both 1-based), as the
 /// import page shows them.
