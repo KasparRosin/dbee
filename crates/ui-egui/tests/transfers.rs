@@ -1461,7 +1461,10 @@ fn a_missing_tool_shows_the_block_and_look_again_finds_it() {
     assert!(ui.texts().iter().any(|(_, g)| g.text().starts_with(&first)), "the block's first line: {first}");
     let found = ui.value("dialog-tool-found");
     let found_tool = state["found"][0]["tool"].as_str().unwrap_or_default();
-    assert!(found.as_str().is_some_and(|f| f.starts_with(&format!("Found: {found_tool} ")) && f.contains(&format!("older than {at_least}"))), "{found}");
+    assert!(
+        found.as_str().is_some_and(|f| f.starts_with(&format!("Found: {found_tool} ")) && f.contains(&format!("older than {at_least}"))),
+        "{found}"
+    );
     assert_eq!(ui.value("dialog-install"), state["install"]["line"], "the install line as the engine gives it");
     if let Some(repo) = state["install"]["repository"]["name"].as_str().filter(|_| state["install"]["repository"]["needed"] == true) {
         let note = ui.value("dialog-install-note");
