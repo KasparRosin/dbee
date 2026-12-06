@@ -10,15 +10,19 @@
 //! 2. `shop.orders` filtered to `id <= 30` and sorted by `id` descending: its EXPORT writes the
 //!    tab's rows in the tab's order.
 //! 3. The tree's Export Tables… on `shop`: two tables ticked, one file each in a new folder, each
-//!    with every row of its table.
+//!    with every row of its table (its first column's values, as the database holds them).
 //! 4. A query whose result is cut (25,000 rows, 10,000 held): its EXPORT runs the query again and
 //!    writes all of them.
 //! 5. File ▸ Export Database… as SQL: `pg_dump` writes the whole database; its `shop.customers`
-//!    holds every row.
+//!    holds every customer's id.
 //! 6. The same query exported again while the server holds it back: File ▸ Disconnect asks once,
-//!    DISCONNECT ANYWAY stops the export, closes the connection and leaves no file.
+//!    DISCONNECT ANYWAY stops the export, closes the connection and leaves no file, nor a part of one.
 //! 7. On MySQL 8.0 (`mysql80`, database `shop`): File ▸ Export Database… with `mysqldump` writes
-//!    the tables and every customer.
+//!    the tables and every customer's address.
+//! 8. On MariaDB (`mariadbnew`, database `shop`): the same with `mariadb-dump`.
+//! 9. Back on `pg14`: File ▸ Import Database… of a plain dump into a new database; OPEN goes there,
+//!    and its table holds the file's rows. The new database is dropped at the end.
+//! 10. A SQLite file (the seed): File ▸ Export Database… writes dbee's own dump, with every customer.
 //!
 //! It opens a window on the desktop, so `cargo xtask ci` skips it: it runs on a virtual screen,
 //! with the test servers up and the tools installed (the dev image has them):
@@ -33,7 +37,8 @@
 //! Safety: the app gets an isolated run's environment (`common`): a throwaway home, in-memory
 //! secrets and clipboard, the test servers as its only targets and the home and `target/` as its
 //! only folders. Every file the day writes is in the throwaway home. The day reads the seed and
-//! changes nothing on the servers; the lock that holds the query back is a session of the test's
+//! changes nothing in it; the one database it makes (step 9) is dropped when the test ends, also
+//! when it fails; the lock that holds the query back is a session of the test's
 //! own, released when the test ends, also when it fails.
 
 mod common;
@@ -49,9 +54,13 @@ use serde_json::{Value as Json, json};
 /// Where the screenshots go, from the repository root (the app's working directory).
 const SHOTS: &str = "target/m4-day";
 
-/// Where the dev image keeps the database tools: PostgreSQL 18's `pg_dump` (it reads 14 too) and
-/// MySQL's `mysqldump`.
-const TOOLS: [&str; 2] = ["/usr/lib/postgresql/18/bin", "/usr/local/mysql/bin"];
+/// Where the dev image keeps the database tools: PostgreSQL 18's `pg_dump` (it reads 14 too),
+/// MySQL's `mysqldump` and MariaDB's `mariadb-dump`.
+const TOOLS: [&str; 3] = ["/usr/lib/postgresql/18/bin", "/usr/local/mysql/bin", "/usr/bin"];
+
+/// The head and the last lines pg_dump writes in a plain file.
+const PG_HEAD: &str = "--\n-- PostgreSQL database dump\n--\n\n-- Dumped from database version 14.0\n-- Dumped by pg_dump version 14.0\n\n";
+const PG_END: &str = "\n--\n-- PostgreSQL database dump complete\n--\n\n";
 
 /// The longest a whole-database dump may take.
 const DUMP_WAIT: Duration = Duration::from_secs(300);
@@ -87,12 +96,38 @@ fn count(server: &Server, table: &str) -> u64 {
     rows(server, &format!("SELECT count(*) FROM {table}")).first().and_then(|n| n.trim().parse().ok()).unwrap_or_else(|| panic!("a count of {table}"))
 }
 
+/// `values` sorted as numbers where they are numbers, as text after them.
+fn sorted(mut values: Vec<String>) -> Vec<String> {
+    values.sort_by(|a, b| match (a.parse::<i64>(), b.parse::<i64>()) {
+        (Ok(x), Ok(y)) => x.cmp(&y),
+        _ => a.cmp(b),
+    });
+    values
+}
+
+/// The header's first field of a CSV file.
+fn first_column(path: &Path) -> String {
+    let text = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    text.lines().next().and_then(|l| l.split(',').next()).unwrap_or_default().trim_matches('"').to_owned()
+}
+
+/// The cells of row `row` of the result the query tab shows, `columns` of them, as drawn.
+fn cells(app: &mut App, row: usize, columns: usize) -> Vec<String> {
+    (0..columns).map(|c| app.value(&format!("grid-cell-{row}-{c}"))["text"].as_str().unwrap_or_default().to_owned()).collect()
+}
+
 /// A connection to `server`, opened through the engine's `connection.open`.
 fn open(app: &mut App, db: &TestDb, server: &Server, database: &str) {
-    let postgres = server.name.starts_with("pg");
+    let kind = if server.name.starts_with("pg") {
+        "postgres"
+    } else if server.name.starts_with("mariadb") {
+        "mariadb"
+    } else {
+        "mysql"
+    };
     let config = json!({
-        "name": server.name, "kind": if postgres { "postgres" } else { "mysql" }, "host": "127.0.0.1", "port": server.port,
-        "user": if postgres { "postgres" } else { "root" }, "database": database, "sslMode": "prefer",
+        "name": server.name, "kind": kind, "host": "127.0.0.1", "port": server.port,
+        "user": if kind == "postgres" { "postgres" } else { "root" }, "database": database, "sslMode": "prefer",
     });
     app.execute("connection.open", json!({ "config": config, "password": db.password }));
     app.until("the workspace", |app| app.document()["screen"] == "workspace");
@@ -229,7 +264,9 @@ fn m4_day_end_to_end() {
     app.shot(&root, "3-tables-done");
     for t in &picked {
         let file = folder.join(format!("shop.{t}.csv"));
-        assert_eq!(first_fields(&file).len() as u64, count(pg, &format!("shop.{t}")), "{t}: every row");
+        let column = first_column(&file);
+        let held = rows(pg, &format!("SELECT \"{column}\"::text FROM shop.{t}"));
+        assert_eq!(sorted(first_fields(&file)), sorted(held), "{t}: every row's {column}, as the database holds it");
     }
     close_notices(&mut app);
 
@@ -263,8 +300,8 @@ fn m4_day_end_to_end() {
     let copied = dump
         .split_once("COPY shop.customers ")
         .and_then(|(_, rest)| rest.split_once("\n\\.\n"))
-        .map(|(block, _)| block.lines().skip(1).count() as u64);
-    assert_eq!(copied, Some(count(pg, "shop.customers")), "every customer in its COPY");
+        .map(|(block, _)| block.lines().skip(1).map(|l| l.split('\t').next().unwrap_or_default().to_owned()).collect::<Vec<_>>());
+    assert_eq!(copied.map(sorted), Some(rows(pg, "SELECT id FROM shop.customers ORDER BY id")), "every customer's id in its COPY");
     close_notices(&mut app);
 
     // 6. The query exported again, held back by the server; Disconnect asks once and stops it.
@@ -289,6 +326,9 @@ fn m4_day_end_to_end() {
     });
     assert!(app.document()["transfers"].as_array().is_none_or(Vec::is_empty), "the export stopped");
     assert!(!stopped.exists(), "and left no file");
+    let parts: Vec<String> =
+        std::fs::read_dir(&home.home).unwrap().filter_map(|e| e.ok()?.file_name().into_string().ok()).filter(|n| n.contains("stopped")).collect();
+    assert!(parts.is_empty(), "nor a part of one: {parts:?}");
     drop(held);
     close_notices(&mut app);
 
@@ -303,7 +343,77 @@ fn m4_day_end_to_end() {
     assert_eq!(notice(&mut app, DUMP_WAIT), "Exported shop to shop-mysql.sql.");
     let dump = std::fs::read_to_string(out("shop-mysql.sql")).unwrap();
     assert!(dump.contains("CREATE TABLE `customers`") && dump.contains("CREATE TABLE `orders`"), "the tables");
-    let last = count(my, "shop.customers");
-    assert!(dump.contains("'customer1@example.com'") && dump.contains(&format!("'customer{last}@example.com'")), "every customer");
+    let missing: Vec<String> = rows(my, "SELECT email FROM shop.customers").into_iter().filter(|e| !dump.contains(&format!("'{e}'"))).collect();
+    assert!(missing.is_empty(), "every customer's address: {} missing, {:?}…", missing.len(), missing.first());
     app.shot(&root, "7-mysql-done");
+    close_notices(&mut app);
+
+    // 8. MariaDB: the database through mariadb-dump.
+    let maria = db.server("mariadbnew").unwrap();
+    open(&mut app, db, maria, "shop");
+    menu(&mut app, "File", "database.export");
+    app.until("the database export's dialog", |app| app.tag("dialog-file").is_some());
+    app.until("the tool found", |app| app.tag("dialog-tool").is_some_and(|t| t["value"]["state"] != "asking"));
+    assert_eq!(app.value("dialog-tool")["state"], json!("found"), "{}", app.value("dialog-tool"));
+    app.shot(&root, "8-mariadb-dialog");
+    export_to(&mut app, "dialog-file", &out("shop-mariadb.sql"));
+    assert_eq!(notice(&mut app, DUMP_WAIT), "Exported shop to shop-mariadb.sql.");
+    let dump = std::fs::read_to_string(out("shop-mariadb.sql")).unwrap();
+    assert!(dump.contains("CREATE TABLE `customers`") && dump.contains("CREATE TABLE `orders`"), "the tables");
+    let missing: Vec<String> = rows(maria, "SELECT email FROM shop.customers").into_iter().filter(|e| !dump.contains(&format!("'{e}'"))).collect();
+    assert!(missing.is_empty(), "every customer's address: {} missing, {:?}…", missing.len(), missing.first());
+    app.shot(&root, "8-mariadb-done");
+    close_notices(&mut app);
+
+    // 9. A plain dump into a new PostgreSQL database, and OPEN there.
+    let name = unique("m4day");
+    let _new = dbee_testkit::DropAtEnd::new(pg, [format!("DATABASE IF EXISTS \"{name}\" WITH (FORCE)")]);
+    open(&mut app, db, pg, "dbee");
+    let file = out(&format!("{name}.sql"));
+    let copy = "COPY public.parts (id, label) FROM stdin;\n1\tbolt\n2\tnut é\n3\t\\N\n\\.\n";
+    std::fs::write(&file, format!("{PG_HEAD}CREATE TABLE public.parts (id integer, label text);\n{copy}{PG_END}")).unwrap();
+    menu(&mut app, "File", "database.import");
+    app.until("the import dialog", |app| app.tag("dialog-file").is_some());
+    app.replace("dialog-file", &file.display().to_string());
+    app.until("the file read", |app| app.tag("dialog-file-facts").is_some_and(|t| t["value"] != "reading"));
+    app.click("dialog-into-new");
+    app.until("NAME", |app| app.tag("dialog-name").is_some());
+    assert_eq!(app.value("dialog-name"), json!(name), "the engine's name: the file's");
+    app.until("IMPORT on", |app| app.tag("dialog-ok").is_some_and(|t| t.get("enabled").is_none()));
+    app.shot(&root, "9-import-dialog");
+    app.click("dialog-ok");
+    assert_eq!(notice(&mut app, common::WAIT), format!("Imported into the new database {name}."));
+    app.shot(&root, "9-import-done");
+    app.click("notice-action");
+    app.until("the new database open", |app| app.tag("tree-table-public.parts").is_some());
+    run_query(&mut app, "SELECT id, label FROM public.parts ORDER BY id");
+    let got: Vec<Vec<String>> = (0..3).map(|r| cells(&mut app, r, 2)).collect();
+    assert_eq!(got, [["1", "bolt"], ["2", "nut é"], ["3", "NULL"]], "the file's rows, there");
+    close_notices(&mut app);
+
+    // 10. SQLite: Export Database… writes dbee's own dump of the seed.
+    let seed = dbee_testkit::sqlite_seeded(&home.home.join("files"));
+    for _ in 0..3 {
+        if app.document()["screen"] == "connections" {
+            break;
+        }
+        app.execute("connection.close", json!({ "force": true }));
+    }
+    app.until("every connection closed", |app| app.document()["screen"] == "connections");
+    app.execute("connection.openFile", json!({ "path": seed }));
+    app.until("the SQLite file open", |app| app.document()["screen"] == "workspace" && app.tag("tree-table-main.customers").is_some());
+    run_query(&mut app, "SELECT count(*) FROM customers");
+    let customers: u64 = cells(&mut app, 0, 1)[0].replace(',', "").parse().unwrap();
+    menu(&mut app, "File", "database.export");
+    app.until("the database export's dialog", |app| app.tag("dialog-file").is_some());
+    app.shot(&root, "10-sqlite-dialog");
+    export_to(&mut app, "dialog-file", &out("seed.sql"));
+    let said = notice(&mut app, common::WAIT);
+    assert!(said.starts_with("Exported ") && said.ends_with(" to seed.sql."), "{said}");
+    let dump = std::fs::read_to_string(out("seed.sql")).unwrap();
+    assert!(dump.contains("CREATE TABLE customers"), "the table");
+    let missing: Vec<u64> = (1..=customers).filter(|n| !dump.contains(&format!("'Customer {n}'"))).collect();
+    assert!(missing.is_empty(), "every customer: {} missing, {:?}…", missing.len(), missing.first());
+    assert!(dump.ends_with("COMMIT;\n-- dbee SQLite dump complete\n"), "a complete dump");
+    app.shot(&root, "10-sqlite-done");
 }
