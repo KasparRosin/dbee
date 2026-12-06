@@ -916,7 +916,14 @@ fn open_database(s: &mut Session, params: &Json) -> Result<Outcome, EngineError>
         None => dbee_config::ConnectionConfig { database: database.to_owned(), ..c.config.clone() },
     };
     let credentials = c.credentials.clone();
-    super::connection::reopen_unsaved(s, id, config, credentials)
+    // Accepted transfers are stopped and waited for once the other database is open, as an
+    // accepted close waits for them; `force` stops them as it closes, without waiting.
+    let stopping = if force {
+        Vec::new()
+    } else {
+        s.state.transfers.iter().filter(|t| t.connection == id).map(|t| (std::sync::Arc::clone(&t.stop), s.jobs.sent(t.job))).collect()
+    };
+    super::connection::reopen_unsaved(s, id, config, credentials, stopping)
 }
 
 /// `connection.close`'s question for an OPEN: after the sentence on an open transaction, that

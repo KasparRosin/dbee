@@ -1056,6 +1056,53 @@ fn a_transfer_still_stopping_keeps_the_connection() {
     assert_eq!(s.wait(job, T).unwrap_err().code(), "cancelled");
 }
 
+/// An accepted OPEN with a transfer running waits for the transfer as a close does: when it has
+/// not ended 10 s after it was stopped, the other database is not opened, the connection stays as
+/// it was, and the answer says why; when it ends in time, the other database opens.
+#[cfg(feature = "fakes")]
+#[test]
+fn open_database_waits_for_a_transfer_it_stops() {
+    let other_file = |s: &TestSession| {
+        let other = s.home.home.join("other.sqlite");
+        let made = std::process::Command::new("sqlite3").arg(&other).arg("CREATE TABLE t(a);").status();
+        if !made.is_ok_and(|st| st.success()) {
+            std::fs::write(&other, b"").unwrap();
+        }
+        other
+    };
+    let open_file = |s: &TestSession| s.state().connection(Which::Active).unwrap().config.file.clone();
+
+    let mut s = sqlite(json!({ "ms": 60000, "stopMs": 14000 }));
+    let (schema, table) = a_table(&s);
+    let before = open_file(&s);
+    let other = other_file(&s);
+    let file = s.home.home.join("out.csv");
+    let job = started(s.execute("table.export", json!({ "schema": schema, "table": table, "path": file })));
+    let e = s.execute("connection.openDatabase", json!({ "database": other })).unwrap_err();
+    assert_eq!(e.data()["what"], "closeLoses", "{e}");
+    let open = started(s.execute("connection.openDatabase", json!({ "database": other, "accept": ["transferRunning"] })));
+    let e = s.wait(open, T).unwrap_err();
+    assert_eq!(e.code(), "transferStillStopping", "{e}");
+    assert_eq!((&e.data()["job"], &e.data()["file"]), (&json!(job), &json!(file)), "{}", e.data());
+    assert!(e.to_string().starts_with("An export to out.csv is still stopping, so dbee did not open "), "{e}");
+    assert_eq!(s.state().connections.len(), 1);
+    assert_eq!(open_file(&s), before, "the other database was not opened");
+    run(&mut s, "schema.refresh", json!({}));
+    assert_eq!(s.wait(job, T).unwrap_err().code(), "cancelled");
+
+    let mut s = sqlite(json!({ "ms": 60000, "stopMs": 50 }));
+    let (schema, table) = a_table(&s);
+    let other = other_file(&s);
+    let file = s.home.home.join("out.csv");
+    let job = started(s.execute("table.export", json!({ "schema": schema, "table": table, "path": file })));
+    let open = started(s.execute("connection.openDatabase", json!({ "database": other, "accept": ["transferRunning"] })));
+    let r = s.wait(open, T).unwrap_or_else(|e| panic!("{e} [{}]", e.code()));
+    assert_eq!(r["connection"]["saved"], false, "{r}");
+    assert_eq!((s.state().connections.len(), open_file(&s)), (1, Some(other)));
+    assert_eq!(s.wait(job, T).unwrap_err().code(), "cancelled");
+    assert_eq!(s.inspect()["transfers"], json!([]));
+}
+
 /// `previewMs` makes an armed preview read that long, so the page's reading state can be shown.
 #[cfg(feature = "fakes")]
 #[test]
