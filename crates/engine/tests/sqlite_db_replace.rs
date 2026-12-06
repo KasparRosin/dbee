@@ -664,3 +664,86 @@ fn a_wal_database_with_a_reader_is_replaced() {
     reader.wait().unwrap();
     assert_eq!(shell(&sqlite3, &db, "PRAGMA integrity_check"), "ok\n");
 }
+
+/// `PRAGMA foreign_key_check` gives no rowid for a row of a `WITHOUT ROWID` table: an outside
+/// such table with one row that referenced nothing before must not hide a second row the file's
+/// rows leave referencing nothing. That fails the replace (`foreignKeyFails`), the database as it
+/// was; the old row alone passes, said (`foreignKeyDamagedBefore`).
+#[test]
+fn a_new_dangling_row_of_a_without_rowid_table_is_not_hidden_by_an_old_one() {
+    let sqlite3 = dbee_testkit::require_tool!(dbee_testkit::on_path("sqlite3"), "sqlite3");
+    let outside = "CREATE TABLE wr(k TEXT PRIMARY KEY, p INTEGER REFERENCES parent(id)) WITHOUT ROWID;\
+        INSERT INTO wr VALUES ('old', 99), ('fine', 1)";
+    // The file's parent has 1 and 2: `lost` (5) references nothing after it.
+    let (mut s, db, dump) = with_target(&sqlite3, &format!("{TARGET}{outside}, ('lost', 5);"));
+    assert_eq!(shell(&sqlite3, &db, "PRAGMA foreign_key_check(wr)"), "wr||parent|0\n");
+    let before = schema_and_rows(&sqlite3, &db);
+    let e = refused(replace(&mut s, &dump), "a new dangling row");
+    assert_eq!(e.code(), "foreignKeyFails", "{e} {}", e.data());
+    assert!(e.to_string().contains("wr"), "{e}");
+    assert_eq!(schema_and_rows(&sqlite3, &db), before);
+
+    let (mut s, db, dump) = with_target(&sqlite3, &format!("{TARGET}{outside};"));
+    let done = replace(&mut s, &dump).unwrap_or_else(|e| panic!("{e} [{}] {}", e.code(), e.data()));
+    assert!(done["warnings"].to_string().contains("foreignKeyDamagedBefore"), "{done}");
+    assert_eq!(shell(&sqlite3, &db, "SELECT k, p FROM wr ORDER BY k"), "fine|1\nold|99\n");
+}
+
+/// SQLite has one namespace for tables, views, indexes and triggers: a name the file makes that
+/// the database gives to an index or trigger of a table the file does not make, or to an object
+/// of another kind, is refused by name before anything changes, whatever the ASCII case and
+/// quoting of either name. Only an index or trigger on a table the file replaces is dropped.
+#[test]
+fn a_name_the_file_makes_never_drops_an_outside_object() {
+    let sqlite3 = dbee_testkit::require_tool!(dbee_testkit::on_path("sqlite3"), "sqlite3");
+    for (extra, named) in [
+        // The file makes the index child_parent on child and the trigger child_touch on child.
+        ("CREATE INDEX child_parent ON kept(v);", "child_parent"),
+        ("CREATE INDEX \"Child_Parent\" ON kept(v);", "Child_Parent"),
+        ("CREATE TRIGGER child_touch AFTER INSERT ON kept BEGIN SELECT 1; END;", "child_touch"),
+        ("CREATE TRIGGER [CHILD_TOUCH] AFTER INSERT ON kept BEGIN SELECT 1; END;", "CHILD_TOUCH"),
+        // The file makes the view named; the database has a table of that name.
+        ("DROP VIEW kept_view; CREATE TABLE `NAMED`(x); INSERT INTO named VALUES (1);", "NAMED"),
+    ] {
+        let (mut s, db, dump) = with_target(&sqlite3, &format!("{TARGET}{extra}"));
+        let before = schema_and_rows(&sqlite3, &db);
+        let said = inspect(&mut s, &dump)["replaces"]["refused"].to_string();
+        assert!(said.contains(named), "{extra}: inspectFile: {said}");
+        let e = refused(replace(&mut s, &dump), extra);
+        assert_eq!(e.code(), "replaceRefused", "{extra}: {e} {}", e.data());
+        assert!(e.data().to_string().contains(named), "{extra}: {}", e.data());
+        assert_eq!(schema_and_rows(&sqlite3, &db), before, "{extra}");
+    }
+    // The file makes the table parent; the database has a view "PARENT" and no such table.
+    let target = "CREATE TABLE other(x); CREATE VIEW \"PARENT\" AS SELECT x FROM other;";
+    let (mut s, db, dump) = with_target(&sqlite3, target);
+    let before = schema_and_rows(&sqlite3, &db);
+    let e = refused(replace(&mut s, &dump), "a view named like the file's table");
+    assert_eq!(e.code(), "replaceRefused", "{e} {}", e.data());
+    assert!(e.data().to_string().contains("PARENT"), "{}", e.data());
+    assert_eq!(schema_and_rows(&sqlite3, &db), before);
+}
+
+/// `PRAGMA user_version` and `application_id` belong to the whole database. A file that makes only
+/// some of the database's tables does not set them: the database's values stay, and the answer
+/// says the file's were not applied. (A file that makes every table applies them, and both
+/// `replaces` and the result say so: not tested here yet.)
+#[test]
+#[ignore = "the replace applies the file's user_version and application_id without a word, whatever the file makes"]
+fn a_file_of_some_tables_keeps_the_database_s_user_version() {
+    let sqlite3 = dbee_testkit::require_tool!(dbee_testkit::on_path("sqlite3"), "sqlite3");
+    let (mut s, db, _) = with_target(&sqlite3, &format!("{TARGET}PRAGMA application_id = 11;"));
+    let dir = db.parent().unwrap().to_path_buf();
+    let src = dir.join("versioned.sqlite");
+    shell(&sqlite3, &src, &format!("{SOURCE}PRAGMA user_version = 7; PRAGMA application_id = 22;"));
+    let ours = dir.join("versioned.sql");
+    {
+        let mut from = session();
+        let id = save(&mut from, ConnectionConfig { name: "v".into(), kind: DbKind::Sqlite, file: Some(src.clone()), ..ConnectionConfig::default() }, None);
+        open(&mut from, json!({ "id": id }));
+        from.run_blocking("database.export", json!({ "path": ours }), T).unwrap_or_else(|e| panic!("export: {e} {}", e.data()));
+    }
+    let done = replace(&mut s, &ours).unwrap_or_else(|e| panic!("{e} [{}] {}", e.code(), e.data()));
+    assert_eq!(shell(&sqlite3, &db, "PRAGMA user_version; PRAGMA application_id;"), "3\n11\n", "the table kept is not the file's: {done}");
+    assert!(done["warnings"].to_string().contains("user_version"), "{done}");
+}
