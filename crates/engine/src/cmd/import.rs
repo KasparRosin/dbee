@@ -1349,16 +1349,16 @@ async fn preview_job(
     let matching = match_columns(&read.columns, &plan.columns, &plan.given, plan.fold).map_err(|b| mapping_refused(&b))?;
     let encoding = encoding_found(&read);
     let mut problems = Vec::new();
-    if let Some(e) = &read.error {
-        if e.kind != dbee_core::formats::read::ReadErrorKind::NotUtf8 {
-            problems.push(CellProblem {
-                row: e.row.unwrap_or(read.records.saturating_add(1)),
-                line: Some(e.line),
-                byte: Some(e.byte),
-                column: String::new(),
-                message: e.what(),
-            });
-        }
+    if let Some(e) = &read.error
+        && e.kind != dbee_core::formats::read::ReadErrorKind::NotUtf8
+    {
+        problems.push(CellProblem {
+            row: e.row.unwrap_or(read.records.saturating_add(1)),
+            line: Some(e.line),
+            byte: Some(e.byte),
+            column: String::new(),
+            message: e.what(),
+        });
     }
     // The columns that take a value from the file, with where it comes from.
     let fed: Vec<(&ColumnInfo, usize)> = plan.columns.iter().zip(&matching.applied).filter_map(|(c, (_, from))| from.map(|f| (c, f))).collect();
@@ -1486,16 +1486,16 @@ async fn new_preview_job(
     let bytes = std::fs::metadata(&ask.path).map(|m| m.len()).unwrap_or(0);
     let encoding = encoding_found(&nr.read);
     let mut problems = Vec::new();
-    if let Some(e) = &nr.read.error {
-        if e.kind != dbee_core::formats::read::ReadErrorKind::NotUtf8 {
-            problems.push(CellProblem {
-                row: e.row.unwrap_or(nr.read.records.saturating_add(1)),
-                line: Some(e.line),
-                byte: Some(e.byte),
-                column: String::new(),
-                message: e.what(),
-            });
-        }
+    if let Some(e) = &nr.read.error
+        && e.kind != dbee_core::formats::read::ReadErrorKind::NotUtf8
+    {
+        problems.push(CellProblem {
+            row: e.row.unwrap_or(nr.read.records.saturating_add(1)),
+            line: Some(e.line),
+            byte: Some(e.byte),
+            column: String::new(),
+            message: e.what(),
+        });
     }
     let (ddl_columns, fed) = new_columns_of(d, &nt, &nr.read.columns);
     let fed_refs: Vec<(&ColumnInfo, usize)> = fed.iter().map(|(c, i)| (c, *i)).collect();
