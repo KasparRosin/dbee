@@ -7,6 +7,7 @@
 //! read as two, so a text the filter and the server would split differently is an error, never
 //! a statement that was not checked.
 
+pub mod mysql;
 pub mod postgres;
 pub mod sqlite;
 pub mod trailer;
