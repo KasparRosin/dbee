@@ -935,6 +935,7 @@ fn failure(fail: &Fail, ctx: &Ctx) -> (EngineError, Option<(String, String)>) {
                     schema: Some("reporting".into()),
                     name: format!("orders_summary_{}", i + 1),
                     depends_on: "public.orders".into(),
+                    change: None,
                 })
                 .collect();
             database(

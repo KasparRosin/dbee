@@ -147,23 +147,10 @@ fn a_connection_without_a_database_picks_none() {
 
 // ---- What the account may read ----------------------------------------------------------------
 
-/// Drops what an earlier run of these tests left on `server`: databases `m4b_obj%` and
-/// `m4b_back%`, accounts `m4b_ro%`.
-fn drop_rights_leftovers(server: &Server) {
-    let list = |sql: &str| dbee_testkit::mysql(server, sql).unwrap_or_default().lines().map(str::to_owned).collect::<Vec<_>>();
-    for db in list("SELECT SCHEMA_NAME FROM information_schema.SCHEMATA WHERE SCHEMA_NAME LIKE 'm4b\\_obj%' OR SCHEMA_NAME LIKE 'm4b\\_back%'") {
-        let _ = dbee_testkit::mysql(server, &format!("DROP DATABASE IF EXISTS `{db}`"));
-    }
-    for user in list("SELECT user FROM mysql.user WHERE user LIKE 'm4b\\_ro%'") {
-        let _ = dbee_testkit::mysql(server, &format!("DROP USER IF EXISTS '{user}'@'%'"));
-    }
-}
-
 /// A database `m4b_obj_<unique>` on `server` with a table, a trigger on it, a procedure and an
 /// event; and an account `m4b_ro_<unique>` that may read its tables only (no EVENT, no TRIGGER,
 /// nothing that shows routines). Dropped at the end.
 fn objects_db(server: &Server) -> (String, String, dbee_testkit::DropAtEnd<'_>) {
-    drop_rights_leftovers(server);
     let (db, user) = (dbee_testkit::unique("m4b_obj"), dbee_testkit::unique("m4b_ro"));
     let back = format!("m4b_back_{}", &db["m4b_obj_".len()..]);
     let guard = dbee_testkit::DropAtEnd::new(
