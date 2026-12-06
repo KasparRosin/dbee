@@ -190,7 +190,12 @@ impl EngineError {
                     "lost": lost,
                     "running": running.as_ref().map(|r| json!({ "title": r.title, "count": r.count })),
                 }),
-                Need::CloseLoses { connection, losses } => json!({ "what": "closeLoses", "connection": connection, "losses": losses }),
+                Need::CloseLoses { connection, losses } => json!({
+                    "what": "closeLoses",
+                    "connection": connection,
+                    "losses": losses,
+                    "confirm": cmd::connection::losses_token(*connection, losses),
+                }),
                 Need::Password | Need::SshPassword => json!({}),
             },
             EngineError::Db { data, .. } => data.clone(),
