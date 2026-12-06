@@ -263,6 +263,8 @@ impl<R: Read> Decoded<R> {
                 _ => 0,
             };
             self.at += skip;
+            // The mark is bytes of the file's first line: a place in that line counts them.
+            self.byte = self.byte.saturating_add(skip as u64);
             self.started = true;
         }
         match self.encoding {
