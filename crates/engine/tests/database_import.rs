@@ -3149,3 +3149,48 @@ fn a_file_changed_since_inspected_is_not_replaced_under_its_token() {
         assert_eq!(rows_of(server, &src, "t"), "(1)", "{}", server.name);
     }
 }
+
+/// `replaces.existed` and `replaced.existed` name the routines the database has with the argument
+/// types the file makes them with, as `objects` names them: a function, a procedure with an OUT
+/// argument, an aggregate, a function of a type of the file's schema, one of two overloads of
+/// which the file makes one. A routine the file makes that is gone, or whose name the database has
+/// only with other argument types, is not listed: the replace makes it new.
+#[test]
+fn existed_names_the_routines_the_database_has() {
+    require_testdb!();
+    let setup = [
+        "CREATE SCHEMA sc",
+        "CREATE TYPE sc.mood AS ENUM ('ok', 'not')",
+        "CREATE TABLE sc.t (id int PRIMARY KEY, m sc.mood)",
+        "CREATE FUNCTION sc.f(x int) RETURNS int LANGUAGE sql AS 'SELECT x + 1'",
+        "CREATE PROCEDURE sc.pr(a int, OUT b int) LANGUAGE plpgsql AS $$BEGIN b := a; END$$",
+        "CREATE AGGREGATE sc.ag(int) (SFUNC = int4pl, STYPE = int)",
+        "CREATE FUNCTION sc.fm(x sc.mood, y character varying) RETURNS text LANGUAGE sql AS 'SELECT x::text || y'",
+        "CREATE FUNCTION sc.gone(x int) RETURNS int LANGUAGE sql AS 'SELECT x'",
+        "CREATE FUNCTION sc.g(x int) RETURNS int LANGUAGE sql AS 'SELECT x'",
+    ];
+    for server in [pg14(), pgnew()] {
+        let (mut s, src, _gone) = source_database(server, &setup.map(String::from));
+        let path = file(&s, &format!("routines-{}.sql", server.name));
+        pg_dump_sc(server, &src, &path, &["--clean"]);
+        for sql in [
+            "CREATE FUNCTION sc.f(x text) RETURNS text LANGUAGE sql AS 'SELECT x'",
+            "DROP FUNCTION sc.gone(int)",
+            "DROP FUNCTION sc.g(int)",
+            "CREATE FUNCTION sc.g(x text) RETURNS text LANGUAGE sql AS 'SELECT x'",
+        ] {
+            psql_on(server, &src, sql);
+        }
+        let said = s.run_blocking("database.inspectFile", json!({ "path": path }), T).unwrap();
+        let r = &said["replaces"];
+        let expected = json!(["sc.ag", "sc.f", "sc.fm", "sc.mood", "sc.pr", "sc.t", "sc.t_pkey"]);
+        assert_eq!(r["existed"], expected, "{}: {said}", server.name);
+        for name in ["sc.gone", "sc.g"] {
+            assert!(r["objects"].as_array().unwrap().contains(&json!(name)), "{}: {name} in {said}", server.name);
+        }
+        let done = s
+            .run_blocking("database.import", json!({ "path": path, "into": "replace", "confirmed": r["token"] }), T)
+            .unwrap_or_else(|e| panic!("{}: {e} [{}] {}", server.name, e.code(), e.data()));
+        assert_eq!(done["replaced"]["existed"], expected, "{}: {done}", server.name);
+    }
+}
