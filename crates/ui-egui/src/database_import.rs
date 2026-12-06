@@ -624,6 +624,22 @@ impl Replaces {
     }
 }
 
+/// What Keep owners and grants says on hover: what it does on the file's kind of server, and under
+/// REPLACE what becomes of the owners and grants of what is replaced (lost on PostgreSQL, where the
+/// replace makes them again as the importing account).
+fn owners_hover(has_owners: bool, mysql: bool, replace: bool) -> String {
+    let hover = match (has_owners, mysql) {
+        (false, _) => OWNERS_NONE,
+        (true, true) => OWNERS_MYSQL,
+        (true, false) => OWNERS_PG,
+    };
+    match (replace && has_owners, mysql) {
+        (true, true) => format!("{hover}\n{OWNERS_REPLACE}"),
+        (true, false) => format!("{hover}\n{OWNERS_REPLACE_PG}"),
+        (false, _) => hover.to_owned(),
+    }
+}
+
 /// At most this many names in a line of the whole replace's confirmation; the count says the rest.
 const NAMED: usize = 6;
 
@@ -964,16 +980,7 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut ImportForm, pickers: &mut pic
             ui.add_space(DIALOG_BODY_GAP);
             let has_owners = form.facts.as_ref().is_some_and(|f| f["hasOwners"] == true);
             let r = ui.add_enabled(has_owners, Checkbox::new(&mut form.keep_owners, "Keep owners and grants"));
-            let mut hover = if !has_owners {
-                OWNERS_NONE.to_owned()
-            } else if form.mysql() {
-                OWNERS_MYSQL.to_owned()
-            } else {
-                OWNERS_PG.to_owned()
-            };
-            if replace && has_owners {
-                hover = format!("{hover}\n{}", if form.mysql() { OWNERS_REPLACE } else { OWNERS_REPLACE_PG });
-            }
+            let hover = owners_hover(has_owners, form.mysql(), replace);
             let r = if has_owners { r.hint(hover) } else { r.hint_disabled(hover) };
             tags.tag_value("dialog-keep-owners", &r, form.keep_owners);
         }
@@ -1192,6 +1199,17 @@ mod tests {
         json!({ "kind": "pgSql", "compressed": false, "source": { "engine": "PostgreSQL", "version": "18.7", "database": "shop" },
                 "madeBy": { "tool": "pg_dump", "version": "18.7" }, "made": null, "complete": true, "hasDrops": true, "hasOwners": true,
                 "dataOnly": false, "fits": true, "why": null, "whatToDo": null, "tool": null })
+    }
+
+    /// Under REPLACE on PostgreSQL, where a whole replace loses the owners and grants of what it
+    /// makes again, the hover never says they are kept; the MySQL family's does.
+    #[test]
+    fn the_owners_hover_says_a_postgres_replace_does_not_keep_owners() {
+        let pg = owners_hover(true, false, true);
+        assert!(pg.ends_with("its owners and grants here are not kept.") && !pg.contains("keeps"), "{pg}");
+        assert!(owners_hover(true, true, true).ends_with(OWNERS_REPLACE));
+        assert_eq!(owners_hover(true, false, false), OWNERS_PG);
+        assert_eq!(owners_hover(false, false, true), OWNERS_NONE);
     }
 
     /// A whole dump's `replaces`: what is made again, what is new, what loses its owner and
