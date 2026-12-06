@@ -1861,7 +1861,7 @@ fn the_table_bar_matches_ta() {
     assert!(estimate.starts_with('~') && estimate.ends_with(" rows"), "the estimate: {estimate}");
     assert_eq!(ui.value("table-rows"), format!("1–100 of {estimate}"));
     assert!(!hover_says(&mut ui, "table-view-structure", "Structure: not now, the structure view comes in a later step."), "STRUCTURE on");
-    assert!(hover_says(&mut ui, "table-import", dbee_ui_egui::components::table_bars::IMPORT_LATER), "IMPORT says why");
+    assert!(hover_says(&mut ui, "table-import", "Import rows from a CSV or JSON file"), "IMPORT says what it does");
     ui.click("page-count");
     ui.until("the count", |ui| ui.table()["total"]["exact"].is_u64());
     ui.frame();
