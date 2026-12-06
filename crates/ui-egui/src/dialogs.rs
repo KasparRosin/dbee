@@ -489,7 +489,6 @@ pub(crate) fn ask(app: &mut DbeeApp, e: &EngineError, rerun: Rerun) -> bool {
 /// The one question of a disconnect or a quit ([`crate::close_prompt`]): every loss the close
 /// would cost, and for a quit what else still runs. Its answer accepts every loss it named.
 fn close_loses(app: &DbeeApp, connection: ConnectionId, losses: &[dbee_engine::cmd::connection::Loss], message: &str, rerun: Rerun) -> Dialog {
-    use crate::close_prompt::{Answer, Loss, Prompt, prompt};
     let data = json!({ "losses": losses });
     let quit = rerun.origin == Origin::Quit;
     let accept: Vec<String> = losses.iter().map(|l| l.what().to_owned()).collect();
@@ -497,11 +496,9 @@ fn close_loses(app: &DbeeApp, connection: ConnectionId, losses: &[dbee_engine::c
         dbee_engine::cmd::connection::Loss::TransferRunning { job, .. } => Some(*job),
         _ => None,
     });
-    let mut asked = prompt(&Loss::list(&data), quit).unwrap_or_else(|| Prompt {
-        title: if quit { "Quit anyway?" } else { "Disconnect anyway?" },
-        text: Words::from(message),
-        buttons: vec![(if quit { "Quit anyway" } else { "Disconnect anyway" }, "dialog-ok", Answer::Accept)],
-    });
+    let name = app.session.state().connection(Which::Id(connection)).map(|c| c.config.display_name());
+    let lost = name.and_then(|n| message.strip_prefix(format!("Disconnect from {n}? ").as_str())).unwrap_or(message);
+    let mut asked = crate::close_prompt::asked(&data, lost, quit);
     if quit {
         asked.text = Stops::on(app.session.state(), connection).said_after(asked.text);
     }
