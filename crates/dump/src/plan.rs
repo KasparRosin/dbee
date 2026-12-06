@@ -5,7 +5,7 @@ use std::io::{BufReader, ErrorKind, Read};
 use std::path::Path;
 
 use dbee_sql::Dialect;
-use dbee_sql::dumpfilter::postgres::{Facts, Made, TablePart, drop_of, large_object, makes, on_table, rows_sequence, rows_table};
+use dbee_sql::dumpfilter::postgres::{Facts, Made, TablePart, constraints_made, drop_of, large_object, makes, on_table, rows_sequence, rows_table};
 use dbee_sql::splitter::{Piece, Splitter, Statement};
 
 /// The most tables one file of rows may fill.
@@ -59,8 +59,9 @@ pub struct WholeFile {
     pub made: Vec<Made>,
     /// It drops what it makes before making it (`--clean`).
     pub has_drops: bool,
-    /// What it makes on its tables after their `CREATE` ([`on_table`]): triggers, rules,
-    /// policies, comments, the row-security flags, replica identities; each once, at most
+    /// What it makes on its tables beside their columns ([`on_table`], [`constraints_made`]):
+    /// triggers, rules, policies, constraints, comments, the row-security flags, replica
+    /// identities; each once, at most
     /// [`WHOLE_OBJECTS_MAX`].
     pub parts: Vec<TablePart>,
     /// The statements that drop what it makes ([`drop_of`]), each once, in the file order of
@@ -89,11 +90,10 @@ pub fn whole_objects_in(r: impl Read) -> Result<WholeFile, String> {
     let mut drops = std::collections::HashSet::new();
     statements_in(r, &mut |st| {
         facts.see(st);
-        if let Some(p) = on_table(st)
-            && out.parts.len() < WHOLE_OBJECTS_MAX
-            && parts.insert(p.clone())
-        {
-            out.parts.push(p);
+        for p in on_table(st).into_iter().chain(constraints_made(st)) {
+            if out.parts.len() < WHOLE_OBJECTS_MAX && parts.insert(p.clone()) {
+                out.parts.push(p);
+            }
         }
         match drop_of(st) {
             Ok(Some(d)) if out.drops.len() <= WHOLE_OBJECTS_MAX && drops.insert(d.clone()) => out.drops.push(d),

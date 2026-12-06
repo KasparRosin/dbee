@@ -405,8 +405,9 @@ pub(in crate::cmd::database) const GONE_READ_MAX: u64 = 1_000_000;
 
 /// What the database has on the tables of `set` (those the file replaces) that the DROP of each
 /// takes along and that the file does not make again (`parts`): its triggers (not a key's own,
-/// nor a partition's copy of its parent's), rules, row-security policies, the table's and its
-/// columns' comments, the row-security flags and a replica identity other than the default; each
+/// nor a partition's copy of its parent's), rules, row-security policies, constraints (a check,
+/// key, unique, exclusion or foreign key of its own; not NOT NULL, which goes with its column,
+/// nor a partition's copy of its parent's), the table's and its columns' comments, the row-security flags and a replica identity other than the default; each
 /// with the statement that makes it again, where the catalog can write one. The first
 /// REPLACES_LISTED, in schema, table, kind and name order, and how many there are, all of them
 /// counted: the catalog is read in pages of [`GONE_PAGE`] and what the file makes again is left
@@ -433,6 +434,10 @@ pub(in crate::cmd::database) async fn gone(conn: &dyn Connection, set: &[super::
              coalesce(' USING (' || pg_catalog.pg_get_expr(p.polqual, p.polrelid) || ')', ''), \
              coalesce(' WITH CHECK (' || pg_catalog.pg_get_expr(p.polwithcheck, p.polrelid) || ')', '')) FROM t \
            JOIN pg_catalog.pg_policy p ON p.polrelid = t.oid \
+         UNION ALL SELECT 'constraint', t.s, t.n, o.conname::text, \
+             pg_catalog.format('ALTER TABLE %s ADD CONSTRAINT %I %s;', t.q, o.conname, pg_catalog.pg_get_constraintdef(o.oid)) FROM t \
+           JOIN pg_catalog.pg_constraint o ON o.conrelid = t.oid AND o.contype IN ('c', 'f', 'p', 'u', 'x') AND o.conislocal \
+             AND o.conparentid = 0::pg_catalog.oid \
          UNION ALL SELECT 'comment', t.s, t.n, '', pg_catalog.format('COMMENT ON TABLE %s IS %L;', t.q, d.description) FROM t \
            JOIN pg_catalog.pg_description d ON d.objoid = t.oid AND d.classoid = 'pg_catalog.pg_class'::pg_catalog.regclass AND d.objsubid = 0 \
          UNION ALL SELECT 'column comment', t.s, t.n, a.attname::text, pg_catalog.format('COMMENT ON COLUMN %s.%I IS %L;', t.q, a.attname, d.description) FROM t \

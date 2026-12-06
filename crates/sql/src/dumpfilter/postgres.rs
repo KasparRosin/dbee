@@ -535,8 +535,8 @@ fn alter_table_undone(s: &Toks<'_>) -> Option<String> {
 /// A part of a table that a statement of a whole dump makes and the table's `CREATE` does not.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct TablePart {
-    /// `trigger`, `rule`, `policy`, `comment` (the table's), `column comment`, `row security`,
-    /// `forced row security` or `replica identity`.
+    /// `trigger`, `rule`, `policy`, `constraint`, `comment` (the table's), `column comment`,
+    /// `row security`, `forced row security` or `replica identity`.
     pub kind: &'static str,
     pub schema: String,
     pub table: String,
@@ -610,6 +610,52 @@ pub fn on_table(st: &Statement) -> Option<TablePart> {
         return part(kind, table, String::new());
     }
     None
+}
+
+/// The constraints statement `st` of a whole dump makes on a table, each named, as [`TablePart`]s
+/// of kind `constraint`: those `CREATE TABLE <schema>.<table> (…)` declares with `CONSTRAINT
+/// <name>` in its list, and the one `ALTER TABLE [IF EXISTS] [ONLY] <schema>.<table> ADD
+/// CONSTRAINT <name>` adds; none for any other statement and for a table named without its schema.
+pub fn constraints_made(st: &Statement) -> Vec<TablePart> {
+    let Ok(text) = std::str::from_utf8(&st.text) else { return Vec::new() };
+    let s = Toks::new(text);
+    let table_at = |i: usize| -> Option<(String, String)> {
+        if name_parts(&s, i) != 2 {
+            return None;
+        }
+        Some((s.name(i)?, s.name(i + 2)?))
+    };
+    let part = |(schema, table): (String, String), name: String| TablePart { kind: "constraint", schema, table, name };
+    if s.words_are(0, &["ALTER", "TABLE"]) {
+        let mut i = 2;
+        if s.words_are(i, &["IF", "EXISTS"]) {
+            i += 2;
+        }
+        if s.is(i, "ONLY") {
+            i += 1;
+        }
+        let made = table_at(i).zip(s.name(i + 5).filter(|_| s.words_are(i + 3, &["ADD", "CONSTRAINT"])));
+        return made.map(|(table, name)| vec![part(table, name)]).unwrap_or_default();
+    }
+    if !s.is(0, "CREATE") {
+        return Vec::new();
+    }
+    let mut i = 1;
+    if s.is(i, "UNLOGGED") {
+        i += 1;
+    }
+    if !s.is(i, "TABLE") {
+        return Vec::new();
+    }
+    i += 1;
+    if s.words_are(i, &["IF", "NOT", "EXISTS"]) {
+        i += 3;
+    }
+    let Some(table) = table_at(i) else { return Vec::new() };
+    let Some(open) = (i + 3..s.t.len()).find(|&k| s.depth(k) == 0 && s.text(k) == Some("(")) else { return Vec::new() };
+    let Some(close) = s.close_of(open) else { return Vec::new() };
+    let inner = s.depth(open) + 1;
+    (open + 1..close).filter(|&k| s.depth(k) == inner && s.is(k, "CONSTRAINT")).filter_map(|k| s.name(k + 1)).map(|name| part(table.clone(), name)).collect()
 }
 
 /// The index a key makes with its table's `ALTER TABLE [IF EXISTS] [ONLY] <schema>.<table> ADD
