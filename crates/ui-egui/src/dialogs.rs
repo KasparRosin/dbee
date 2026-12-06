@@ -1204,7 +1204,7 @@ fn draw(ctx: &egui::Context, dialog: &mut Dialog, tags: &mut Tags) -> Act {
                 .buttons
                 .iter()
                 .map(|&(label, tag, answer)| match (answer, tag) {
-                    (Answer::Commit, _) => Button::primary(label, tag),
+                    (Answer::Commit | Answer::Close, _) => Button::primary(label, tag),
                     (Answer::Rollback, "dialog-rollback") => Button::outline(label, tag),
                     _ => Button::danger(label, tag),
                 })
@@ -1222,7 +1222,7 @@ fn draw(ctx: &egui::Context, dialog: &mut Dialog, tags: &mut Tags) -> Act {
             match answer {
                 Some(Answer::Commit) => params = with(params, "end", json!("commit")),
                 Some(Answer::Rollback) => params = with(params, "end", json!("rollback")),
-                Some(Answer::Accept) | None => {}
+                Some(Answer::Accept | Answer::Close) | None => {}
             }
             Act::CloseAnswered(params)
         }

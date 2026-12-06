@@ -809,6 +809,7 @@ fn an_export_that_ends_under_the_question_leaves_it() {
     ui.execute("query.setText", json!({ "text": "" }));
     ui.frame();
     assert_eq!(ui.value("dialog-text"), json!("Nothing is lost now."));
+    assert_eq!(ui.value("dialog-ok"), json!("Disconnect"), "nothing left to lose: DISCONNECT, not DISCONNECT ANYWAY");
     ui.click("dialog-ok");
     ui.until("the connection closed", |ui| ui.document()["screen"] == "connections");
 }

@@ -54,6 +54,8 @@ pub enum Answer {
     Rollback,
     /// Close, every loss accepted.
     Accept,
+    /// Close: nothing is lost now.
+    Close,
 }
 
 /// The prompt for a list of losses: its title, its text, and its buttons besides CANCEL (the
@@ -125,6 +127,11 @@ pub fn prompt(losses: &[Loss], quit: bool) -> Option<Prompt> {
 /// question left out. The prompt says every item of the list: when a transfer is of a kind this
 /// window cannot word, the engine's sentence stands for the whole list.
 pub fn asked(losses: &[Loss], lost: &str, quit: bool) -> Prompt {
+    // Nothing left to lose is no alarm: a plain `Disconnect?` (or `Quit?`).
+    if losses.is_empty() {
+        let (title, button) = if quit { ("Quit?", "Quit") } else { ("Disconnect?", "Disconnect") };
+        return Prompt { title, text: Words::from(lost), buttons: vec![(button, "dialog-ok", Answer::Close)] };
+    }
     let known = |l: &Loss| !matches!(l, Loss::TransferRunning { kind, .. } if transfer_kind(kind).is_none());
     let worded = if losses.iter().all(known) { prompt(losses, quit) } else { None };
     worded.unwrap_or_else(|| anyway(Words::from(lost), quit))
@@ -297,6 +304,17 @@ mod tests {
         let p = prompt(&[export(), open()], false);
         let text = p.map(|p| p.text);
         assert_eq!(text.as_ref().map(Words::name_letters), Some("orders.csv".len()), "the last name is the file's");
+    }
+
+    /// A close that has nothing left to lose asks plainly: `Disconnect?` with DISCONNECT, which
+    /// is not a danger button.
+    #[test]
+    fn nothing_left_to_lose_asks_plainly() {
+        for (quit, title, button) in [(false, "Disconnect?", "Disconnect"), (true, "Quit?", "Quit")] {
+            let p = asked(&[], "Nothing is lost now.", quit);
+            assert_eq!((p.title, p.text.to_string()), (title, "Nothing is lost now.".to_owned()));
+            assert_eq!(p.buttons, vec![(button, "dialog-ok", Answer::Close)]);
+        }
     }
 
     /// A loss of a kind this window cannot word is never skipped: the prompt says the engine's
