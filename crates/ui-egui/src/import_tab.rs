@@ -19,7 +19,7 @@
 //! Automation ids: `import-file`, `import-choose`, `import-facts` (value: the facts),
 //! `import-delimiter`, `import-decimal`, `import-dates` (values: the param), `import-note` (value:
 //! the line), `import-match-by-name`, `import-band` (value `{heading, message}`), `import-grid`
-//! (value `{rows, columns}`), `import-from-<table column>` (value `{from, index, generated,
+//! (value `{rows, columns, dimmed}`), `import-from-<table column>` (value `{from, index, generated,
 //! needsValue}`) and, while its list is open, `import-from-<table column>-<file index>` and
 //! `import-from-<table column>-default`, `import-cell-<row>-<column>` (value `{text, failed}`),
 //! `import-same-key` (value: the answer or null) and `import-same-key-stop`, `-update`, `-skip`,
@@ -88,6 +88,8 @@ pub(crate) struct Page {
     /// NAME as typed, by its place in the draft's columns.
     table: Option<String>,
     names: Vec<String>,
+    /// The file TABLE and the NAMEs were typed for: another file starts again on the engine's names.
+    named_for: Option<std::path::PathBuf>,
 }
 
 /// One table column as the FROM row shows it.
@@ -389,12 +391,22 @@ pub(crate) fn show(app: &mut DbeeApp, ui: &mut egui::Ui, id: TabId) -> bool {
             }
         }
         let busy = tab.previewing.is_some();
+        // FILE's file could not be read: what the page still shows is another file's, so its
+        // rows are dimmed and its facts are not said beside FILE.
+        let stale = page.file_error.is_some() && tab.draft.as_ref().is_some_and(|d| crate::export_dialog::untilde(page.file.trim()) != d.path);
         // The page's import: the transfer started from this tab.
         let transfer = session.state().transfers.iter().find(|t| !t.kind.is_export() && matches!(t.from, TransferFrom::Tab(f) if f == id));
         let running = tab.running.is_some() || transfer.is_some();
         let run = Run::of(transfer);
         let mut said = tab.draft.as_deref().map(said);
         // A new table: TABLE and each NAME start as the draft says, then as typed.
+        if let Some(d) = tab.draft.as_deref()
+            && page.named_for.as_ref() != Some(&d.path)
+        {
+            page.named_for = Some(d.path.clone());
+            page.table = None;
+            page.names.clear();
+        }
         if let Some(nt) = tab.draft.as_ref().and_then(|d| d.new_table.as_ref()) {
             let table = page.table.get_or_insert_with(|| nt.name.clone());
             if table.trim().is_empty()
@@ -406,6 +418,21 @@ pub(crate) fn show(app: &mut DbeeApp, ui: &mut egui::Ui, id: TabId) -> bool {
             if page.names.len() != nt.columns.len() {
                 page.names = nt.columns.iter().map(|c| c.name.clone()).collect();
             }
+            // An included column whose NAME is empty: the field's error, and IMPORT off.
+            if page.names.iter().zip(&nt.columns).any(|(name, c)| c.include && name.trim().is_empty())
+                && let Some(s) = said.as_mut()
+                && s.off.is_none()
+            {
+                s.off = Some("A column name can't be empty.".to_owned());
+            }
+        }
+        // FILE names a file the draft is not of (typed, or its read refused): IMPORT would send
+        // the draft's file, so it waits for FILE's file to be read.
+        if let (Some(d), Some(s)) = (tab.draft.as_deref(), said.as_mut())
+            && crate::export_dialog::untilde(page.file.trim()) != d.path
+            && s.off.is_none()
+        {
+            s.off = Some(page.file_error.clone().unwrap_or_else(|| "Press Enter to read the file named in FILE.".to_owned()));
         }
         let t = theme::tokens(&ctx);
         let body = ui.available_rect_before_wrap();
@@ -421,7 +448,9 @@ pub(crate) fn show(app: &mut DbeeApp, ui: &mut egui::Ui, id: TabId) -> bool {
                 }
                 ui.label(Text::Label.rich("File").color(t.text_muted));
                 ui.add_space(LABEL_GAP);
-                let facts_w = said.as_ref().map_or(0.0, |s| ui.painter().layout_job(Text::Label.job(&s.facts, t.text_muted)).size().x);
+                // While the preview is read again the fact says so; the draft's facts come back with it.
+                let facts = said.as_ref().filter(|_| !stale).map(|s| if busy { "Reading…" } else { s.facts.as_str() });
+                let facts_w = facts.map_or(0.0, |f| ui.painter().layout_job(Text::Label.job(f, t.text_muted)).size().x);
                 let choose_w = BoxButton::outline("Choose").width(ui);
                 let w = (ui.available_width() - choose_w - BUTTON_GAP - facts_w - PAIR_GAP).max(120.0);
                 let r =
@@ -432,10 +461,10 @@ pub(crate) fn show(app: &mut DbeeApp, ui: &mut egui::Ui, id: TabId) -> bool {
                 let c = ui.add(BoxButton::outline("Choose"));
                 tags.tag("import-choose", &c);
                 choose = c.clicked();
-                if let Some(s) = &said {
+                if let Some(f) = facts {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let r = ui.label(Text::Label.rich(s.facts.as_str()).color(t.text_muted));
-                        tags.tag_value("import-facts", &r, s.facts.as_str());
+                        let r = ui.label(Text::Label.rich(f).color(t.text_muted));
+                        tags.tag_value("import-facts", &r, f);
                     });
                 }
             });
@@ -564,12 +593,18 @@ pub(crate) fn show(app: &mut DbeeApp, ui: &mut egui::Ui, id: TabId) -> bool {
             // ---- the grid with its FROM row
             let mut grid =
                 ui.new_child(UiBuilder::new().max_rect(Rect::from_min_max(rest.min, pos2(rest.right(), split))).layout(Layout::top_down(Align::Min)));
-            grid_part(&mut grid, id, draft, said, busy || running, tags, &mut asked);
+            grid_part(&mut grid, id, draft, said, busy || running || stale, tags, &mut asked);
         });
     }
     for a in asked {
         match a {
             Asked::Preview(params) => {
+                // What the page shows next is the new preview's: the last run's band ends, and so
+                // does what was said about the last file named.
+                if let Some(page) = app.view.imports.get_mut(&id) {
+                    page.failed = None;
+                    page.file_error = None;
+                }
                 let _ = app.start("import.preview", params, Origin::Menu);
             }
             Asked::Run(params) => {
@@ -818,7 +853,7 @@ fn new_table_part(
                     let on = !c.key;
                     let list: Vec<NewColumn> = nt.columns.iter().enumerate().map(|(m, o)| NewColumn { key: on && m == n, ..o.clone() }).collect();
                     let moved = NewTable { columns: list, ..nt.clone() };
-                    change = Some(preview(new_columns(&moved, &names, None), nt.add_id && !on));
+                    change = Some(preview(new_columns(&moved, &names, None), !on));
                 }
                 let mut include = c.include;
                 let i = ui.add_sized(vec2(COLUMNS_INCLUDE_W + 32.0, COLUMNS_ROW_H), Checkbox::new(&mut include, ""));
@@ -841,7 +876,9 @@ fn new_table_part(
                 let mut chosen = None;
                 let r = Dropdown::new(("newtable-col-type", id.0, n), &c.r#type).width(COLUMNS_TYPE_W).show(ui, |ui| {
                     for ty in &nt.type_choices {
-                        if ui.add(Item::new(ty).choice(Some(*ty == c.r#type))).clicked() {
+                        let item = ui.add(Item::new(ty).choice(Some(*ty == c.r#type)));
+                        tags.tag(&format!("newtable-col-type-{n}-{ty}"), &item);
+                        if item.clicked() {
                             chosen = Some(ty.clone());
                             ui.close();
                         }
@@ -918,7 +955,7 @@ fn bottom_bar(
             Some(why) if !running => r.hint_disabled(why.as_str()),
             _ => r,
         };
-        tags.tag_value_as("import-run", &r, json!({ "state": run.state, "words": run.words }), off.is_none() && !running);
+        tags.tag_value_as("import-run", &r, json!({ "state": run.state, "words": run.words }), r.enabled());
         if r.clicked() {
             let mut p = base();
             if let Some(answer) = page.same_key {
@@ -936,7 +973,7 @@ fn bottom_bar(
             "committing" => ui.add_enabled(false, BoxButton::outline("Cancel")).hint_disabled(COMMITTING),
             _ => ui.add_enabled(false, BoxButton::outline("Stopping")),
         };
-        tags.tag_value_as("import-cancel", &c, json!(run.state), matches!(run.state, "ready" | "running"));
+        tags.tag_value_as("import-cancel", &c, json!(run.state), c.enabled());
         if c.clicked() {
             asked.push(if running { Asked::Cancel } else { Asked::Close });
         }
@@ -965,6 +1002,19 @@ fn bottom_width(ui: &egui::Ui, said: &Said, run: &Run) -> f32 {
     FILTER_BAR_PAD_X + key + PAIR_GAP + end + FILTER_BAR_PAD_X
 }
 
+/// `import.preview`, run with `params`, refused with `e`: a read of another file than the draft's
+/// (or of the first file) says why under FILE, where the file was named. `true` when it did.
+pub(crate) fn preview_refused(app: &mut DbeeApp, params: &Json, e: &EngineError) -> bool {
+    let Some(id) = params.get("tab").and_then(Json::as_u64).map(TabId) else { return false };
+    let Some(Tab::Import(tab)) = app.session.state().tab(id) else { return false };
+    let Some(path) = params["path"].as_str() else { return false };
+    if tab.draft.as_ref().is_some_and(|d| d.path == std::path::Path::new(path)) {
+        return false;
+    }
+    app.view.imports.entry(id).or_default().file_error = Some(crate::app::notice_text(e));
+    true
+}
+
 /// The end of an import the page ran (`table.import` with `tab`): done closes the page, opens its
 /// table and says what was imported; a failure stays on the page as its band, with a notice when
 /// the page is not the active tab; a cancel says nothing. `false` for an import no page ran.
@@ -984,7 +1034,7 @@ pub(crate) fn ended(app: &mut DbeeApp, params: &Json, result: &Result<Json, Engi
         Ok(done) if new => {
             app.view.imports.remove(&id);
             let _ = app.start("tab.close", json!({ "tab": id.0 }), Origin::Menu);
-            let _ = app.start("table.open", json!({ "schema": table.schema, "table": table.name }), Origin::Menu);
+            let _ = app.start("table.open", json!({ "schema": table.schema, "table": table.name, "connection": tab.connection.0 }), Origin::Menu);
             let rows = count(done["rows"].as_u64().unwrap_or(0), "row", "rows");
             let made = Words::from("Created ").name(format!("{}.{}", table.schema, table.name)).plain(format!(" with {rows}."));
             app.post_afresh(Notice::new(Kind::Success, made));
@@ -992,7 +1042,7 @@ pub(crate) fn ended(app: &mut DbeeApp, params: &Json, result: &Result<Json, Engi
         Ok(done) => {
             app.view.imports.remove(&id);
             let _ = app.start("tab.close", json!({ "tab": id.0 }), Origin::Menu);
-            let _ = app.start("table.open", json!({ "schema": table.schema, "table": table.name }), Origin::Menu);
+            let _ = app.start("table.open", json!({ "schema": table.schema, "table": table.name, "connection": tab.connection.0 }), Origin::Menu);
             app.post_afresh(Notice::new(Kind::Success, imported(done, &table.name, params.get("sameKey").is_some())));
         }
         Err(e) if e.code() == "cancelled" => {}
@@ -1086,7 +1136,7 @@ fn grid_part(ui: &mut egui::Ui, id: TabId, draft: &ImportDraft, said: &Said, bus
         .collect();
     let grid = ui.available_rect_before_wrap();
     let r = ui.interact(grid, egui::Id::new(("import-grid", id.0)), Sense::hover());
-    tags.tag_value("import-grid", &r, json!({ "rows": draft.rows.len(), "columns": said.from.len() }));
+    tags.tag_value("import-grid", &r, json!({ "rows": draft.rows.len(), "columns": said.from.len(), "dimmed": busy }));
     ScrollArea::both().id_salt(("import-grid-scroll", id.0)).auto_shrink([false, false]).show(ui, |ui| {
         ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
         let total: f32 = GUTTER_W + widths.iter().sum::<f32>();
@@ -1098,10 +1148,10 @@ fn grid_part(ui: &mut egui::Ui, id: TabId, draft: &ImportDraft, said: &Said, bus
             let label = ui.painter().layout_job(Text::Label.job("From", t.text_muted));
             ui.painter().galley(pos2(row.left() + 12.0, row.center().y - label.size().y / 2.0), label, t.text_muted);
             let mut x = row.left() + GUTTER_W;
-            for (c, (f, w)) in said.from.iter().zip(&widths).enumerate() {
+            for (f, w) in said.from.iter().zip(&widths) {
                 let cell = Rect::from_min_size(pos2(x + 4.0, row.top()), vec2(w - 8.0, FROM_ROW_H));
                 let mut child = ui.new_child(UiBuilder::new().max_rect(cell).layout(Layout::left_to_right(Align::Center)));
-                from_dropdown(&mut child, id, c, f, draft, said, busy, tags, asked);
+                from_dropdown(&mut child, id, f, draft, said, busy, tags, asked);
                 x += w;
             }
         }
@@ -1163,17 +1213,7 @@ fn grid_part(ui: &mut egui::Ui, id: TabId, draft: &ImportDraft, said: &Said, bus
 }
 
 #[allow(clippy::too_many_arguments)]
-fn from_dropdown(
-    ui: &mut egui::Ui,
-    id: TabId,
-    _c: usize,
-    f: &From,
-    draft: &ImportDraft,
-    said: &Said,
-    busy: bool,
-    tags: &mut Tags,
-    asked: &mut Vec<Asked>,
-) {
+fn from_dropdown(ui: &mut egui::Ui, id: TabId, f: &From, draft: &ImportDraft, said: &Said, busy: bool, tags: &mut Tags, asked: &mut Vec<Asked>) {
     let tag = format!("import-from-{}", f.table);
     let value = json!({ "from": if f.generated || f.index.is_none() { Json::Null } else { json!(f.words) }, "index": f.index, "generated": f.generated, "needsValue": f.needs_value });
     if f.generated {

@@ -10,8 +10,8 @@
 //! - the body then says, in this order, the running transfer and what stopping it leaves, then
 //!   the query text and staged changes that will be lost.
 //!
-//! The answer covers every loss the prompt named: the close runs again with `accept` (the
-//! losses' `what`s) and, with a transaction, `end`. A disconnect is never forced: a close that
+//! The answer covers exactly the losses the prompt showed: the close runs again with the
+//! question's `confirm` and, with a transaction, `end`. A disconnect is never forced: a close that
 //! finds a loss the answer did not cover asks again.
 
 use dbee_engine::Json;
@@ -36,7 +36,7 @@ pub enum Loss {
 impl Loss {
     /// The losses of a close's `needsConfirm` data (`{what: "closeLoses", losses: [...]}`), in
     /// the order the prompt says them. Items of a kind this window does not know are skipped;
-    /// numbers and names are read as given.
+    /// numbers and names are read as given ([`asked`] says such a list in the engine's words).
     pub fn list(data: &Json) -> Vec<Loss> {
         let text = |item: &Json, key: &str| item[key].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
         let count = |item: &Json| item["tabs"].as_u64().and_then(|n| usize::try_from(n).ok()).unwrap_or(0);
@@ -143,6 +143,30 @@ pub fn prompt(losses: &[Loss], quit: bool) -> Option<Prompt> {
         None => ("Disconnect anyway?", vec![("Disconnect anyway", "dialog-ok", Answer::Accept)]),
     };
     Some(Prompt { title, text, buttons })
+}
+
+/// The prompt for a close's `needsConfirm` `closeLoses` `data`; `lost` is the engine's sentence
+/// for the losses, its question left out. The prompt says every item of the list: when one is of a
+/// kind this window cannot word, the engine's sentence stands for the whole list.
+pub fn asked(data: &Json, lost: &str, quit: bool) -> Prompt {
+    let items = data["losses"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let worded = if items.iter().all(known) { prompt(&Loss::list(data), quit) } else { None };
+    worded.unwrap_or_else(|| anyway(Words::from(lost), quit))
+}
+
+/// A loss [`Loss::list`] words: a transfer of a known kind, a transaction, text, edits.
+fn known(item: &Json) -> bool {
+    match item["what"].as_str() {
+        Some("transferRunning") => matches!(item["kind"].as_str(), Some("export" | "import" | "databaseExport" | "databaseImport")),
+        Some("openTransaction" | "queryText" | "stagedEdits") => true,
+        _ => false,
+    }
+}
+
+/// `Disconnect anyway?` or `Quit anyway?` with `text`, its one button accepting every loss.
+fn anyway(text: Words, quit: bool) -> Prompt {
+    let (title, button) = if quit { ("Quit anyway?", "Quit anyway") } else { ("Disconnect anyway?", "Disconnect anyway") };
+    Prompt { title, text, buttons: vec![(button, "dialog-ok", Answer::Accept)] }
 }
 
 /// The running transfer and what stopping it leaves: `An export to `orders.csv` is still running.
@@ -292,5 +316,26 @@ mod tests {
         let p = prompt(&Loss::list(&json!({ "losses": [export(), open()] })), false);
         let text = p.map(|p| p.text);
         assert_eq!(text.as_ref().map(Words::name_letters), Some("orders.csv".len()), "the last name is the file's");
+    }
+
+    /// A loss of a kind this window cannot word is never skipped: the prompt says the engine's
+    /// own sentence for the whole list (after its question), and its button accepts all of it.
+    #[test]
+    fn a_loss_this_window_cannot_word_is_said_in_the_engines_words() {
+        let message = "An export (/home/k/orders.csv) is still running. Stopping it leaves no file. Shop holds a lock.";
+        let lock = json!({ "what": "lockHeld", "name": "Shop" });
+        let mirror = json!({ "what": "transferRunning", "job": 8, "kind": "mirror" });
+        for (item, quit, title) in [(lock, false, "Disconnect anyway?"), (mirror, true, "Quit anyway?")] {
+            let p = asked(&json!({ "what": "closeLoses", "losses": [export(), item] }), message, quit);
+            assert_eq!(p.title, title);
+            assert_eq!(p.text.to_string(), "An export (/home/k/orders.csv) is still running. Stopping it leaves no file. Shop holds a lock.");
+            assert_eq!(p.buttons.iter().map(|b| b.2).collect::<Vec<_>>(), [Answer::Accept]);
+        }
+        let known = asked(&json!({ "losses": [export()] }), message, false);
+        assert_eq!(
+            known.text.to_string(),
+            "An export to orders.csv is still running. Disconnecting stops it, and no file is left.",
+            "a known list in the window's words"
+        );
     }
 }
