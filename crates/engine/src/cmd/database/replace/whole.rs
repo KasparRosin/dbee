@@ -495,6 +495,10 @@ pub(in crate::cmd::database) async fn gone(conn: &dyn Connection, set: &[super::
                 });
             }
         }
+        if len == 0 && !whole {
+            let why = "One of the triggers, rules, policies, constraints or comments of the tables the file replaces is larger than dbee reads at once, so dbee cannot say what the replace takes along".to_owned();
+            return Err(refused(Vec::new(), "importIntoNew", why));
+        }
         if len == 0 || (whole && len < GONE_PAGE) {
             break;
         }
