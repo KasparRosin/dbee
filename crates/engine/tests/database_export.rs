@@ -308,7 +308,7 @@ fn a_cell_larger_than_the_tool_s_default_packet_exports_whole() {
     let _one = serial();
     const CELL: usize = 30 << 20;
     let mut ran = 0;
-    for server in db.servers_of(&[Kind::MySql]).into_iter().filter(|s| s.major() >= 8) {
+    for server in db.servers_of(&[Kind::MySql]).filter(|s| s.major() >= 8) {
         let name = dbee_testkit::unique("m4b_big");
         let _gone = dbee_testkit::DropAtEnd::new(server, [format!("DATABASE IF EXISTS `{name}`")]);
         let sql = format!(
