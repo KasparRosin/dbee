@@ -26,7 +26,7 @@ use std::fs::File;
 use std::io::{BufReader, ErrorKind, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use dbee_driver::transfer::{BytesIn, PIPELINE, Progress};
@@ -52,6 +52,8 @@ pub const SETTINGS_KEPT: usize = 64;
 /// The most statement bytes a Postgres pipeline holds before it is sent: a statement longer
 /// than this goes alone.
 pub const BATCH_BYTES: usize = 32 << 20;
+/// How often a run that waits for its completeness check looks for a cancel.
+const CANCEL_POLL: Duration = Duration::from_millis(50);
 /// How long a rollback after a failure may take before the caller drops the connection.
 const ROLLBACK_WAIT: Duration = Duration::from_secs(5);
 /// What dbee runs on a MySQL-family session to learn how it reads quotes and bytes.
@@ -230,7 +232,21 @@ pub fn classify_server(e: &ServerError) -> Option<Classified> {
 pub async fn run(x: Exec<'_>) -> Result<Done, ExecError> {
     let path = x.file.to_path_buf();
     let maker = x.maker;
-    let checked = tokio::task::spawn_blocking(move || check(&path, maker)).await;
+    // A gzip file is read whole for its end: a cancel meanwhile stops the reading and the run.
+    let stopped = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&stopped);
+    let mut checking = tokio::task::spawn_blocking(move || check(&path, maker, &flag));
+    let checked = loop {
+        tokio::select! {
+            r = &mut checking => break r,
+            () = tokio::time::sleep(CANCEL_POLL) => {
+                if x.gate.cancelled() {
+                    stopped.store(true, Ordering::Relaxed);
+                    return Err(ExecError::Cancelled);
+                }
+            }
+        }
+    };
     let gzip = match checked {
         Ok(Ok(Some(gzip))) => gzip,
         Ok(Ok(None)) => return Err(ExecError::Incomplete),
@@ -301,7 +317,8 @@ async fn rollback(conn: &dyn Connection) {
 }
 
 /// Whether the file is complete: `Some(gzip)` when its trailer is there, `None` when not.
-fn check(path: &Path, maker: Maker) -> Result<Option<bool>, String> {
+/// Stops with an error once `stopped` is set.
+fn check(path: &Path, maker: Maker, stopped: &AtomicBool) -> Result<Option<bool>, String> {
     let mut f = File::open(path).map_err(|e| e.to_string())?;
     let mut head = [0u8; 2];
     let n = read_full(&mut f, &mut head).map_err(|e| e.to_string())?;
@@ -312,6 +329,9 @@ fn check(path: &Path, maker: Maker) -> Result<Option<bool>, String> {
         let mut tail = Vec::with_capacity(trailer::TAIL.saturating_mul(3));
         let mut buf = vec![0u8; CHUNK];
         loop {
+            if stopped.load(Ordering::Relaxed) {
+                return Err("stopped".into());
+            }
             match d.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => {

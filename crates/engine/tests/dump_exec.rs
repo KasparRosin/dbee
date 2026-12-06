@@ -155,8 +155,7 @@ async fn pg_file_with_its_own_commit_changes_nothing() {
         // The file's own COMMIT is dropped: dbee's transaction holds the whole file, and the
         // refusal four lines on rolls all of it back.
         let f = files.write(
-            format!("INSERT INTO {v} VALUES (4);\nCOMMIT;\nINSERT INTO {v} VALUES (5);\nSET standard_conforming_strings = off;\n{PG_END}")
-                .as_bytes(),
+            format!("INSERT INTO {v} VALUES (4);\nCOMMIT;\nINSERT INTO {v} VALUES (5);\nSET standard_conforming_strings = off;\n{PG_END}").as_bytes(),
         );
         let e = exec(c.as_ref(), &f, Maker::PgDump, &mut pg_filter()).await.unwrap_err();
         assert!(
@@ -167,7 +166,8 @@ async fn pg_file_with_its_own_commit_changes_nothing() {
         assert_eq!(victims(c.as_ref(), &v).await, "3", "{}", s.name);
         // The architecture review's file, past a filter that let all of it through: the server
         // reads the hidden text as several commands and refuses it, and the DELETE is rolled back.
-        let hidden = format!("DELETE FROM {v};\nSET standard_conforming_strings = off;\nSELECT '\\' , ' ; COMMIT; SELECT ' ';\n-- '\n;\nSELECT 1/0;\n");
+        let hidden =
+            format!("DELETE FROM {v};\nSET standard_conforming_strings = off;\nSELECT '\\' , ' ; COMMIT; SELECT ' ';\n-- '\n;\nSELECT 1/0;\n");
         let f = files.write(format!("{hidden}{PG_END}").as_bytes());
         let e = exec(c.as_ref(), &f, Maker::PgDump, &mut Unchecked(&[])).await.unwrap_err();
         match &e {
@@ -376,7 +376,12 @@ async fn server_rejection_names_line_statement_and_server_message() {
         );
         match exec(c.as_ref(), &f, Maker::PgDump, &mut pg_filter()).await {
             Err(ExecError::Server { line, statement, error, known }) => {
-                assert_eq!((line, statement.as_str(), error.code.as_str(), known), (4, format!("INSERT INTO {t} VALUES (1)").as_str(), "23505", None), "{}", s.name);
+                assert_eq!(
+                    (line, statement.as_str(), error.code.as_str(), known),
+                    (4, format!("INSERT INTO {t} VALUES (1)").as_str(), "23505", None),
+                    "{}",
+                    s.name
+                );
                 assert!(error.detail.as_deref().is_some_and(|d| d.contains("already exists")), "{error:?}");
             }
             other => panic!("{}: {other:?}", s.name),
@@ -548,4 +553,34 @@ async fn pg_file_cut_after_the_check_is_not_committed() {
         assert_eq!(victims(c.as_ref(), &v).await, "3", "{}", s.name);
         assert_eq!(text(c.as_ref(), "SELECT 1").await, "1", "the connection goes on");
     }
+}
+
+/// A cancel during the completeness check of a large gzip file ends the run at once: the check
+/// reads the whole file (its end is only known there), and here that is 4 GiB of zeros.
+#[tokio::test]
+async fn cancel_stops_the_check_of_a_large_gzip() {
+    let db = require_testdb!();
+    let mut files = Files(Vec::new());
+    let s = db.servers_of(&[Kind::Postgres]).next().unwrap();
+    let c = open(s, db).await;
+    // 64 gzip members of 64 MiB of zeros each, one after the other.
+    let member = gzip(&vec![0u8; 64 << 20]);
+    let mut gz = Vec::with_capacity(member.len() * 64);
+    for _ in 0..64 {
+        gz.extend_from_slice(&member);
+    }
+    let f = files.write(&gz);
+    let progress = Progress::default();
+    let gate = ApplyGate::default();
+    let mut filter = pg_filter();
+    let running = run(Exec { conn: c.as_ref(), file: &f, maker: Maker::PgDump, filter: &mut filter, progress: &progress, gate: &gate });
+    let cancelling = async {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        gate.cancel();
+        std::time::Instant::now()
+    };
+    let (r, at) = tokio::join!(running, cancelling);
+    let after = at.elapsed();
+    assert_eq!(r, Err(ExecError::Cancelled));
+    assert!(after < std::time::Duration::from_millis(500), "the run ended {after:?} after the cancel");
 }
