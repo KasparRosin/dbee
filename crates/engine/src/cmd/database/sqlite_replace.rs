@@ -452,9 +452,8 @@ fn plan_of<'a>(objects: &'a [Object], made: &[Made]) -> (Vec<&'a Object>, Vec<De
         match made.iter().find(|m| m.name == o.name) {
             // The table it is on is part of what it is: the file makes it again only on the same table.
             Some(m) if m.kind == o.kind && on_dropped && m.on.as_deref() == Some(o.on.as_str()) => existed.push(o),
-            Some(m) if m.kind == o.kind && on_dropped => {
-                refused.push(refuse(o, format!("main.{}, while the file's {} {} is on {}", o.on, m.kind, m.name, m.on.as_deref().unwrap_or("nothing"))))
-            }
+            Some(m) if m.kind == o.kind && on_dropped => refused
+                .push(refuse(o, format!("main.{}, while the file's {} {} is on {}", o.on, m.kind, m.name, m.on.as_deref().unwrap_or("nothing")))),
             Some(m) if m.kind == o.kind => refused.push(refuse(o, format!("main.{}, which the file does not replace", o.on))),
             Some(m) => refused.push(refuse(o, format!("the file's {} {}", m.kind, m.name))),
             None if on_dropped => refused.push(refuse(o, format!("main.{}", o.on))),
