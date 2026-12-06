@@ -1989,8 +1989,9 @@ fn close_loses(id: ConnectionId, losses: Vec<Loss>, question: &str) -> EngineErr
     EngineError::Needs { need: Need::CloseLoses { connection: id, losses }, message }
 }
 
-/// Everything closing connection `id` loses now, in the order its sentence says them.
-pub(crate) fn close_losses(s: &Session, id: ConnectionId) -> Vec<Loss> {
+/// Everything closing connection `id` loses now, in the order its sentence says them. Read-only:
+/// a close question on screen follows it while it is asked.
+pub fn close_losses(s: &Session, id: ConnectionId) -> Vec<Loss> {
     let Some(c) = s.state.connection(Which::Id(id)) else { return Vec::new() };
     let mut losses = Vec::new();
     if let Some(t) = crate::transfers::running_on(s, id) {

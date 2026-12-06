@@ -224,7 +224,7 @@ pub(crate) fn ended(command: &str, params: &Json, result: &Result<Json, EngineEr
         Err(e) if command == "query.export" && params["rows"] != "shown" && matches!(e.code(), "rerunWrites" | "server") => {
             let text = match e.code() {
                 "rerunWrites" => format!("The statement tried to write, so dbee did not run it again.{NONE_WRITTEN}"),
-                _ => format!("The export failed: {}.{NONE_WRITTEN}", lower_first(e.to_string().trim().trim_end_matches('.'))),
+                _ => format!("The export failed: {}.{NONE_WRITTEN}", lower_first(crate::app::reason(e).trim().trim_end_matches('.'))),
             };
             let mut shown = params.clone();
             shown["rows"] = json!("shown");
@@ -232,7 +232,7 @@ pub(crate) fn ended(command: &str, params: &Json, result: &Result<Json, EngineEr
         }
         Err(e) => {
             // The engine writes a path in the home folder as `~/…` itself.
-            let why = e.to_string();
+            let why = crate::app::reason(e);
             let why = why.trim().trim_end_matches('.');
             let text = format!("The export failed: {}. No file was written.", lower_first(why));
             let notice = Notice::new(Kind::Error, text.as_str()).stays();

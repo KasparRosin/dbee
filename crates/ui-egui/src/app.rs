@@ -316,6 +316,11 @@ pub(crate) struct View {
     /// Export Database…'s form while the export it started runs: a `toolMissing` or
     /// `toolRefused` its job ends with reopens it ([`crate::dialogs::reopened`]).
     pub sent_database: Option<(JobId, Box<crate::database_dialogs::DatabaseForm>)>,
+    /// Commands run and jobs ended so far: what the window shows from the engine may have
+    /// changed since a count it saw.
+    pub ran: u64,
+    /// When the close question last asked the engine for its losses, and [`View::ran`] then.
+    pub losses_asked: Option<(u64, Instant)>,
 }
 
 impl View {
@@ -332,6 +337,8 @@ impl View {
             after_stop: None,
             tool_search_failed: None,
             sent_database: None,
+            ran: 0,
+            losses_asked: None,
             imports: std::collections::HashMap::new(),
             notices: VecDeque::new(),
             notices_dropped: 0,
@@ -366,6 +373,8 @@ pub(crate) struct Notice {
     /// The connection its action acts on, when the command names none (OPEN after an import
     /// into a new database acts on the open connection): the action goes once another is open.
     pub on: Option<ConnectionId>,
+    /// The result its action exports the rows of: the action goes once the tab shows another.
+    pub of: Option<Shown>,
     pub warnings: Vec<NoticeWarning>,
     pub details: Option<NoticeAction>,
     pub stays: bool,
@@ -417,6 +426,37 @@ pub(crate) struct NoticeWarning {
     pub words: Words,
 }
 
+/// A query tab's result as it was shown: the tab, the result's place, and the result itself.
+#[derive(Clone, Debug)]
+pub(crate) struct Shown {
+    tab: TabId,
+    place: usize,
+    result: std::sync::Weak<dbee_core::ResultSet>,
+}
+
+impl PartialEq for Shown {
+    fn eq(&self, other: &Shown) -> bool {
+        self.tab == other.tab && self.place == other.place && self.result.ptr_eq(&other.result)
+    }
+}
+
+impl Shown {
+    /// The result a query export's `params` name (`tab`, `result`), as the tab shows it now.
+    pub(crate) fn of(state: &dbee_engine::State, params: &Json) -> Option<Shown> {
+        let tab = TabId(params.get("tab")?.as_u64()?);
+        let place = usize::try_from(params.get("result")?.as_u64()?).ok()?;
+        let Some(dbee_engine::Tab::Query(q)) = state.tab(tab) else { return None };
+        let result = std::sync::Arc::downgrade(&q.results.get(place)?.result);
+        Some(Shown { tab, place, result })
+    }
+
+    /// The tab still shows this result at its place.
+    pub(crate) fn still(&self, state: &dbee_engine::State) -> bool {
+        let Some(dbee_engine::Tab::Query(q)) = state.tab(self.tab) else { return false };
+        q.results.get(self.place).is_some_and(|o| std::ptr::eq(std::sync::Arc::as_ptr(&o.result), self.result.as_ptr()))
+    }
+}
+
 /// A notice's action: its label (drawn in capitals) and the command a click runs, as the user's,
 /// once: a UI-only command or the engine's.
 #[derive(Clone, Debug, PartialEq)]
@@ -429,7 +469,18 @@ pub(crate) struct NoticeAction {
 impl Notice {
     /// A notice of `kind` saying `text`, with no action, for [`NOTICE_SECS`].
     pub(crate) fn new(kind: Kind, text: impl Into<Words>) -> Notice {
-        Notice { text: text.into(), kind, action: None, on: None, warnings: Vec::new(), details: None, stays: false, until: None, held: None }
+        Notice {
+            text: text.into(),
+            kind,
+            action: None,
+            on: None,
+            of: None,
+            warnings: Vec::new(),
+            details: None,
+            stays: false,
+            until: None,
+            held: None,
+        }
     }
 
     /// With one more warning (a result's `{code, object?, message}`): `message` as a line under
@@ -693,6 +744,7 @@ impl DbeeApp {
 
     /// Runs command `id`: a UI-only command ([`crate::ui_commands`]) or the engine's.
     pub fn run(&mut self, id: &str, params: Json) -> Result<Outcome, EngineError> {
+        self.view.ran = self.view.ran.wrapping_add(1);
         match ui_commands::find(id) {
             Some(c) => ui_commands::run(self, c, params),
             None => self.session.execute(id, params),
@@ -927,14 +979,9 @@ impl DbeeApp {
     fn query_export_form(&self, data: &Json) -> crate::export_dialog::ExportForm {
         let state = self.session.state();
         let tab = TabId(data["tab"].as_u64().unwrap_or(0));
-        let q = match state.tab(tab) {
-            Some(dbee_engine::Tab::Query(q)) => Some(q),
-            _ => None,
-        };
         let statement = data["statement"].as_str().unwrap_or_default();
         let title = crate::query_tab::result_title(state.dialect(Which::Tab(tab)), statement);
-        let index = data["result"].as_u64().and_then(|i| usize::try_from(i).ok()).unwrap_or(0);
-        let seen = q.and_then(|q| q.results.get(index)).map(|o| o.result.rows_seen);
+        let seen = data["rowsSeen"].as_u64();
         crate::export_dialog::ExportForm::query(data, &title, seen).within(self.allowed_dirs())
     }
 
@@ -1075,6 +1122,10 @@ impl DbeeApp {
                 if let Some((on, open)) = open_after(command, &params, &result, kind) {
                     notice = notice.action("Open", "connection.openDatabase", open).on(on);
                 }
+                // EXPORT ROWS SHOWN exports the result the tab shows now, and goes with it.
+                if command == "query.export" && notice.action.as_ref().is_some_and(|a| a.params["rows"] == "shown") {
+                    notice.of = Shown::of(self.session.state(), &params);
+                }
                 self.post_afresh(notice);
             }
             return;
@@ -1177,6 +1228,9 @@ impl DbeeApp {
         }
         // 1. Job results, and the pages whose opener ended in failure.
         let finished = self.session.pump();
+        if !finished.is_empty() {
+            self.view.ran = self.view.ran.wrapping_add(1);
+        }
         while let Ok((url, why, told)) = self.not_opened.1.try_recv() {
             // A frame that comes long after (the window was minimized) lets it go: the notice
             // would put the address over a clipboard that has moved on.
@@ -1327,9 +1381,11 @@ impl DbeeApp {
         }
         self.view.notices.retain(|n| n.until.is_none_or(|until| now < until));
         let open = self.session.state().connection(Which::Active).map(|c| c.id);
+        let state = self.session.state();
         for n in &mut self.view.notices {
-            if n.on.is_some() && n.on != open {
-                (n.action, n.on) = (None, None);
+            let gone = n.of.as_ref().is_some_and(|of| !of.still(state));
+            if gone || (n.on.is_some() && n.on != open) {
+                (n.action, n.on, n.of) = (None, None, None);
             }
         }
         // Above the bars at the window's bottom: the status bar, and a table tab's paging bar (its

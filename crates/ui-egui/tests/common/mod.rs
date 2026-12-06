@@ -375,7 +375,16 @@ impl Ui {
     pub fn until(&mut self, what: &str, mut done: impl FnMut(&mut Ui) -> bool) {
         let start = Instant::now();
         while !done(self) {
-            assert!(start.elapsed() < WAIT, "gave up waiting for {what}");
+            if start.elapsed() >= WAIT {
+                // What the window shows then: its dialog, its notices and its footer's transfer.
+                let tags = self.inspect()["automation"].as_array().cloned().unwrap_or_default();
+                let shown: Vec<String> = tags
+                    .iter()
+                    .filter(|t| t["id"].as_str().is_some_and(|id| id.starts_with("notice") || id.starts_with("status-transfer")))
+                    .map(|t| format!("{}: {}", t["id"], t["value"]))
+                    .collect();
+                panic!("gave up waiting for {what}; dialog {}, {shown:?}", self.inspect()["dialog"]);
+            }
             self.frame();
             std::thread::sleep(Duration::from_millis(5));
         }

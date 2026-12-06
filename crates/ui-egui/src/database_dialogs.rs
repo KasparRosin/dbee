@@ -538,7 +538,7 @@ pub(crate) fn tool_says(tool: &Tool, name: &str, server: &str) -> ToolSays {
             ..blank("asking")
         },
         Tool::Failed(why) => ToolSays {
-            line: Some((Words::from("dbee couldn't look for ").name(name).plain(format!(": {why}")), true)),
+            line: Some((Words::from("dbee couldn't look for ").name(name).plain(format!(": {}.", why.trim().trim_end_matches('.'))), true)),
             off: Some(format!("dbee couldn't look for {name}.")),
             ..blank("failed")
         },
@@ -735,11 +735,12 @@ fn block(ui: &mut egui::Ui, b: &Block, tags: &mut Tags) -> Act {
     act
 }
 
-/// The text line's count of the tables the export can take: `, 1 table`, `, 1,204 tables`.
+/// The text line's count of the tables the export can take, ending its sentence: `, 1 table.`,
+/// `, 1,204 tables.`
 fn tables_said(n: usize) -> String {
     match n {
-        1 => ", 1 table".to_owned(),
-        n => format!(", {} tables", thousands(n as u64)),
+        1 => ", 1 table.".to_owned(),
+        n => format!(", {} tables.", thousands(n as u64)),
     }
 }
 
@@ -1094,6 +1095,10 @@ mod tests {
         assert_eq!(says.state, "failed");
         assert_eq!(says.value["state"], "failed");
         assert_eq!(says.off.as_deref(), Some("dbee couldn't look for pg_dump."), "EXPORT off, saying why");
+        let line = says.line.map(|(w, _)| w.to_string());
+        assert_eq!(line.as_deref(), Some("dbee couldn't look for pg_dump: the PATH could not be read."), "one full stop of its own");
+        let twice = tool_says(&Tool::Failed("it timed out.".into()), "pg_dump", "PostgreSQL 18.7").line.map(|(w, _)| w.to_string());
+        assert_eq!(twice.as_deref(), Some("dbee couldn't look for pg_dump: it timed out."), "never two");
     }
 
     /// Case A on Postgres: what is needed and for which server, what was found and why it does not
@@ -1275,9 +1280,9 @@ mod tests {
 
     #[test]
     fn one_table_is_said_in_the_singular() {
-        assert_eq!(tables_said(1), ", 1 table");
-        assert_eq!(tables_said(0), ", 0 tables");
-        assert_eq!(tables_said(1204), ", 1,204 tables");
+        assert_eq!(tables_said(1), ", 1 table.");
+        assert_eq!(tables_said(0), ", 0 tables.");
+        assert_eq!(tables_said(1204), ", 1,204 tables.");
     }
 
     /// The engine says per format whether the chosen tool makes it: one that doesn't is said

@@ -19,9 +19,9 @@
 //! Automation ids: `import-file`, `import-choose`, `import-facts` (value: the facts),
 //! `import-delimiter`, `import-decimal`, `import-dates` (values: the param), `import-note` (value:
 //! the line), `import-match-by-name`, `import-band` (value `{heading, message}`), `import-grid`
-//! (value `{rows, columns, dimmed}`), `import-from-<table column>` (value `{from, index, generated,
-//! needsValue}`) and, while its list is open, `import-from-<table column>-<file index>` and
-//! `import-from-<table column>-default`, `import-cell-<row>-<column>` (value `{text, failed}`),
+//! (value `{rows, columns, dimmed}`), `import-from-<n>` for the table's n-th column (value `{table,
+//! from, index, generated, needsValue}`) and, while its list is open, `import-from-<n>-file-<file
+//! index>` and `import-from-<n>-default`, `import-cell-<row>-<column>` (value `{text, failed}`),
 //! `import-same-key` (value: the answer or null) and `import-same-key-stop`, `-update`, `-skip`,
 //! `import-key-line` (value: the line in the choice's place), `import-rows`, `import-cancel`,
 //! `import-run` (value `{state}`; off with the reason on hover).
@@ -192,7 +192,7 @@ pub(crate) fn said(draft: &ImportDraft) -> Said {
         _ => "need a value: choose their columns",
     };
     let not_utf8 = match draft.encoding {
-        EncodingFound::NotUtf8 { line, .. } => Some(format!("`{file}` isn't UTF-8 (line {line}): choose its encoding.")),
+        EncodingFound::NotUtf8 { line, .. } => Some(format!("`{file}` isn't UTF-8 (line {line}): save it as UTF-8 and read it again.")),
         _ => None,
     };
     let note = if !draft.needs_value.is_empty() {
@@ -209,13 +209,20 @@ pub(crate) fn said(draft: &ImportDraft) -> Said {
     // The first problem the preview or the scan found.
     let shown = draft.rows.len() as u64;
     let problem = draft.scan.problems.first();
+    // A problem without a column is the row's as read: it names the row and the file's line.
     let band = problem.map(|p| {
-        let heading = if p.row <= shown { format!("Row {} can't be stored", p.row) } else { format!("Row {} can't be read", p.row) };
+        let read = p.column.is_empty() || p.row > shown;
+        let heading = if read { format!("Row {} can't be read", p.row) } else { format!("Row {} can't be stored", p.row) };
         let more = draft.scan.problems.len().saturating_sub(1);
         let tail = if more > 0 { format!(", and {more} more") } else { String::new() };
-        (heading, format!("{}: {}{tail}", p.column, p.message))
+        let message = match (p.column.as_str(), p.line) {
+            ("", Some(line)) => format!("Line {line} of the file: {}{tail}", p.message),
+            ("", None) => format!("{}{tail}", p.message),
+            (column, _) => format!("{column}: {}{tail}", p.message),
+        };
+        (heading, message)
     });
-    let failed = problem.filter(|p| p.row >= 1 && p.row <= shown).and_then(|p| {
+    let failed = problem.filter(|p| p.row >= 1 && p.row <= shown && !p.column.is_empty()).and_then(|p| {
         let column = from.iter().position(|f| f.table == p.column).or_else(|| {
             let file = draft.file_columns.iter().find(|f| f.name == p.column)?.index;
             from.iter().position(|f| f.index == Some(file))
@@ -234,7 +241,7 @@ pub(crate) fn said(draft: &ImportDraft) -> Said {
         }
     };
     let off = if not_utf8.is_some() {
-        Some("Choose the file's encoding.".to_owned())
+        Some("Save the file as UTF-8 and read it again.".to_owned())
     } else if let Some((line, true)) = note.as_ref().filter(|_| !draft.needs_value.is_empty()) {
         Some(line.clone())
     } else if !matched {
@@ -397,7 +404,12 @@ pub(crate) fn show(app: &mut DbeeApp, ui: &mut egui::Ui, id: TabId) -> bool {
         // The page's import: the transfer started from this tab.
         let transfer = session.state().transfers.iter().find(|t| !t.kind.is_export() && matches!(t.from, TransferFrom::Tab(f) if f == id));
         let running = tab.running.is_some() || transfer.is_some();
-        let run = Run::of(transfer);
+        // The job is the tab's before its transfer is listed and after it ends: IMPORT stays off
+        // and CANCEL stops it, not closing the page, until its outcome is in.
+        let run = match transfer {
+            None if running => Run { words: "Importing".to_owned(), state: "running" },
+            _ => Run::of(transfer),
+        };
         let mut said = tab.draft.as_deref().map(said);
         // A new table: TABLE and each NAME start as the draft says, then as typed.
         if let Some(d) = tab.draft.as_deref()
@@ -619,7 +631,11 @@ pub(crate) fn show(app: &mut DbeeApp, ui: &mut egui::Ui, id: TabId) -> bool {
                     .transfers
                     .iter()
                     .find(|t| !t.kind.is_export() && matches!(t.from, TransferFrom::Tab(f) if f == id))
-                    .map(|t| t.job);
+                    .map(|t| t.job)
+                    .or_else(|| match app.session.state().tab(id) {
+                        Some(Tab::Import(t)) => t.running,
+                        _ => None,
+                    });
                 let _ = app.start("import.cancel", json!({ "job": job }), Origin::Menu);
             }
             Asked::Close => {
@@ -706,9 +722,10 @@ fn read_as_pair(ui: &mut egui::Ui, id: TabId, pair: ReadAs, draft: &ImportDraft,
     match pair {
         ReadAs::Delimiter => {
             let now = draft.used.delimiter.unwrap_or(',');
-            let words = DELIMITERS.iter().find(|d| d.0 == now).map_or("Comma  ,", |d| d.1);
+            // A delimiter the list does not name is shown as the character the preview used.
+            let words = DELIMITERS.iter().find(|d| d.0 == now).map_or_else(|| format!("Other  {now}"), |d| d.1.to_owned());
             let mut chosen = None;
-            let r = Dropdown::new(("import-delimiter", id.0), words).width(DELIMITER_W).show(ui, |ui| {
+            let r = Dropdown::new(("import-delimiter", id.0), &words).width(DELIMITER_W).show(ui, |ui| {
                 for (c, w) in DELIMITERS {
                     if ui.add(Item::new(w).choice(Some(c == now))).clicked() {
                         chosen = Some(c);
@@ -836,6 +853,7 @@ fn new_table_part(
                 tags.tag_value("newtable-key-id", &k, true);
                 let mut include = true;
                 let c = ui.add_sized(vec2(COLUMNS_INCLUDE_W + 32.0, COLUMNS_ROW_H), Checkbox::new(&mut include, ""));
+                c.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, c.enabled(), true, format!("Include {}", nt.id_name)));
                 tags.tag_value("newtable-include-id", &c, true);
                 if k.clicked() || c.clicked() {
                     change = Some(preview(new_columns(nt, &names, None), false));
@@ -857,6 +875,8 @@ fn new_table_part(
                 }
                 let mut include = c.include;
                 let i = ui.add_sized(vec2(COLUMNS_INCLUDE_W + 32.0, COLUMNS_ROW_H), Checkbox::new(&mut include, ""));
+                // No words beside it: its name for a screen reader says which column it keeps.
+                i.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, i.enabled(), c.include, format!("Include {}", c.name)));
                 tags.tag_value(&format!("newtable-include-{n}"), &i, c.include);
                 if include != c.include {
                     let flip = move |o: &mut NewColumn| o.include = include;
@@ -1047,9 +1067,9 @@ pub(crate) fn ended(app: &mut DbeeApp, params: &Json, result: &Result<Json, Engi
         }
         Err(e) if e.code() == "cancelled" => {}
         Err(e) => {
-            app.view.imports.entry(id).or_default().failed = Some(e.to_string());
+            app.view.imports.entry(id).or_default().failed = Some(crate::app::reason(e));
             if app.session.state().active != Some(id) {
-                let text = Words::from("The import into ").name(table.name.as_str()).plain(" failed. Nothing was written.");
+                let text = Words::from("The import into ").name(table.name.as_str()).plain(" failed. Nothing was imported.");
                 app.post_afresh(Notice::new(Kind::Error, text).stays());
             }
         }
@@ -1134,92 +1154,110 @@ fn grid_part(ui: &mut egui::Ui, id: TabId, draft: &ImportDraft, said: &Said, bus
             (head.max(cells) + 24.0).clamp(COLUMN_MIN_W, 320.0)
         })
         .collect();
-    let grid = ui.available_rect_before_wrap();
-    let r = ui.interact(grid, egui::Id::new(("import-grid", id.0)), Sense::hover());
-    tags.tag_value("import-grid", &r, json!({ "rows": draft.rows.len(), "columns": said.from.len(), "dimmed": busy }));
-    ScrollArea::both().id_salt(("import-grid-scroll", id.0)).auto_shrink([false, false]).show(ui, |ui| {
-        ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
-        let total: f32 = GUTTER_W + widths.iter().sum::<f32>();
-        // The FROM row; a new table has none: its COLUMNS are its matching.
-        if draft.new_table.is_none() {
-            let (row, _) = ui.allocate_exact_size(vec2(total, FROM_ROW_H), Sense::hover());
-            ui.painter().rect_filled(row, 0.0, t.card);
-            ui.painter().hline(row.x_range(), row.bottom() - 0.5, egui::Stroke::new(1.0, t.line));
-            let label = ui.painter().layout_job(Text::Label.job("From", t.text_muted));
-            ui.painter().galley(pos2(row.left() + 12.0, row.center().y - label.size().y / 2.0), label, t.text_muted);
-            let mut x = row.left() + GUTTER_W;
-            for (f, w) in said.from.iter().zip(&widths) {
-                let cell = Rect::from_min_size(pos2(x + 4.0, row.top()), vec2(w - 8.0, FROM_ROW_H));
-                let mut child = ui.new_child(UiBuilder::new().max_rect(cell).layout(Layout::left_to_right(Align::Center)));
-                from_dropdown(&mut child, id, f, draft, said, busy, tags, asked);
-                x += w;
-            }
-        }
-        // The header: name and type, the key's mark.
-        let (head, _) = ui.allocate_exact_size(vec2(total, GRID_HEADER_H), Sense::hover());
-        ui.painter().rect_filled(head, 0.0, t.fill);
-        ui.painter().hline(head.x_range(), head.bottom() - 0.5, egui::Stroke::new(1.0, t.line));
-        let mut x = head.left() + GUTTER_W;
-        for (f, w) in said.from.iter().zip(&widths) {
-            let cell = Rect::from_min_size(pos2(x, head.top()), vec2(*w, GRID_HEADER_H));
-            let p = ui.painter().with_clip_rect(ui.clip_rect().intersect(cell));
-            let mut left = x + GRID_CELL_PAD_X;
-            // The key column's mark: the key icon, as the table tab's header has it.
-            if f.key {
-                Icon::Key.paint(&p, pos2(left + Icon::Key.size().x / 2.0, head.center().y), t.key);
-                left += Icon::Key.size().x + GRID_HEADER_GAP;
-            }
-            let job = Words::from("").name(f.table.as_str()).plain(format!("  {}", f.type_label));
-            let g = ui.painter().layout_job(job.small_job(t.text));
-            p.galley(pos2(left, head.center().y - g.size().y / 2.0), g, t.text);
-            x += w;
-        }
-        // The rows as they will be stored.
-        let faded = if busy { 0.5 } else { 1.0 };
-        for (r, values) in draft.rows.iter().enumerate() {
-            let (line, _) = ui.allocate_exact_size(vec2(total, ROW_H), Sense::hover());
-            ui.painter().hline(line.x_range(), line.bottom() - 0.5, egui::Stroke::new(1.0, t.line));
-            let n = ui.painter().layout_job(Text::Data.job(&(r + 1).to_string(), t.text_faint));
-            ui.painter().galley(pos2(line.left() + GUTTER_W - 8.0 - n.size().x, line.center().y - n.size().y / 2.0), n, t.text_faint);
-            let mut x = line.left() + GUTTER_W;
-            for (c, w) in widths.iter().enumerate() {
-                let cell = Rect::from_min_size(pos2(x, line.top()), vec2(*w, ROW_H));
-                let failed = said.failed == Some((r, c));
-                let generated = said.from.get(c).is_some_and(|f| f.generated);
-                let value = said.from.get(c).and_then(|f| values.get(f.cell)).cloned().flatten();
-                let from_file = said.from.get(c).is_some_and(|f| f.index.is_some());
-                let (text, colour) = match (&value, from_file, generated) {
-                    (Some(v), _, _) => (v.clone(), t.text),
-                    (None, _, true) => ("generated".to_owned(), t.text_faint),
-                    (None, true, _) => ("NULL".to_owned(), t.text_faint),
-                    (None, false, _) => ("default".to_owned(), t.text_faint),
-                };
-                if failed {
-                    ui.painter().rect_filled(cell.shrink(1.0), 0.0, t.deleted);
-                    ui.painter().rect_stroke(cell.shrink(1.0), 0.0, egui::Stroke::new(1.0, t.danger), egui::StrokeKind::Inside);
+    // The room left above the bottom bar, however little: a short page scrolls the grid in it.
+    let room = ui.available_rect_before_wrap().height().max(0.0);
+    let shown = ScrollArea::both().id_salt(("import-grid-scroll", id.0)).auto_shrink([false, false]).min_scrolled_height(0.0).max_height(room).show(
+        ui,
+        |ui| {
+            ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+            let total: f32 = GUTTER_W + widths.iter().sum::<f32>();
+            // The FROM row; a new table has none: its COLUMNS are its matching.
+            if draft.new_table.is_none() {
+                let (row, _) = ui.allocate_exact_size(vec2(total, FROM_ROW_H), Sense::hover());
+                ui.painter().rect_filled(row, 0.0, t.card);
+                ui.painter().hline(row.x_range(), row.bottom() - 0.5, egui::Stroke::new(1.0, t.line));
+                let label = ui.painter().layout_job(Text::Label.job("From", t.text_muted));
+                ui.painter().galley(pos2(row.left() + 12.0, row.center().y - label.size().y / 2.0), label, t.text_muted);
+                let mut x = row.left() + GUTTER_W;
+                for (n, (f, w)) in said.from.iter().zip(&widths).enumerate() {
+                    let cell = Rect::from_min_size(pos2(x + 4.0, row.top()), vec2(w - 8.0, FROM_ROW_H));
+                    let mut child = ui.new_child(UiBuilder::new().max_rect(cell).layout(Layout::left_to_right(Align::Center)));
+                    from_dropdown(&mut child, (id, n), f, draft, said, busy, tags, asked);
+                    x += w;
                 }
-                let g = ui.painter().layout_job(Text::Data.job(&text, colour.gamma_multiply(faded)));
-                ui.painter().with_clip_rect(cell.shrink2(vec2(8.0, 0.0))).galley(
-                    pos2(cell.left() + 8.0, cell.center().y - g.size().y / 2.0),
-                    g,
-                    colour,
-                );
-                let resp = ui.interact(cell, egui::Id::new(("import-cell", id.0, r, c)), Sense::hover());
-                tags.tag_value(&format!("import-cell-{r}-{c}"), &resp, json!({ "text": value, "failed": failed }));
+            }
+            // The header: name and type, the key's mark.
+            let (head, _) = ui.allocate_exact_size(vec2(total, GRID_HEADER_H), Sense::hover());
+            ui.painter().rect_filled(head, 0.0, t.fill);
+            ui.painter().hline(head.x_range(), head.bottom() - 0.5, egui::Stroke::new(1.0, t.line));
+            let mut x = head.left() + GUTTER_W;
+            for (f, w) in said.from.iter().zip(&widths) {
+                let cell = Rect::from_min_size(pos2(x, head.top()), vec2(*w, GRID_HEADER_H));
+                let p = ui.painter().with_clip_rect(ui.clip_rect().intersect(cell));
+                let mut left = x + GRID_CELL_PAD_X;
+                // The key column's mark: the key icon, as the table tab's header has it.
+                if f.key {
+                    Icon::Key.paint(&p, pos2(left + Icon::Key.size().x / 2.0, head.center().y), t.key);
+                    left += Icon::Key.size().x + GRID_HEADER_GAP;
+                }
+                let job = Words::from("").name(f.table.as_str()).plain(format!("  {}", f.type_label));
+                let g = ui.painter().layout_job(job.small_job(t.text));
+                p.galley(pos2(left, head.center().y - g.size().y / 2.0), g, t.text);
                 x += w;
             }
-        }
-    });
+            // The rows as they will be stored.
+            let faded = if busy { 0.5 } else { 1.0 };
+            for (r, values) in draft.rows.iter().enumerate() {
+                let (line, _) = ui.allocate_exact_size(vec2(total, ROW_H), Sense::hover());
+                ui.painter().hline(line.x_range(), line.bottom() - 0.5, egui::Stroke::new(1.0, t.line));
+                let n = ui.painter().layout_job(Text::Data.job(&(r + 1).to_string(), t.text_faint));
+                ui.painter().galley(pos2(line.left() + GUTTER_W - 8.0 - n.size().x, line.center().y - n.size().y / 2.0), n, t.text_faint);
+                let mut x = line.left() + GUTTER_W;
+                for (c, w) in widths.iter().enumerate() {
+                    let cell = Rect::from_min_size(pos2(x, line.top()), vec2(*w, ROW_H));
+                    let failed = said.failed == Some((r, c));
+                    let generated = said.from.get(c).is_some_and(|f| f.generated);
+                    let value = said.from.get(c).and_then(|f| values.get(f.cell)).cloned().flatten();
+                    let from_file = said.from.get(c).is_some_and(|f| f.index.is_some());
+                    let (text, colour) = match (&value, from_file, generated) {
+                        (Some(v), _, _) => (v.clone(), t.text),
+                        (None, _, true) => ("generated".to_owned(), t.text_faint),
+                        (None, true, _) => ("NULL".to_owned(), t.text_faint),
+                        (None, false, _) => ("default".to_owned(), t.text_faint),
+                    };
+                    if failed {
+                        ui.painter().rect_filled(cell.shrink(1.0), 0.0, t.deleted);
+                        ui.painter().rect_stroke(cell.shrink(1.0), 0.0, egui::Stroke::new(1.0, t.danger), egui::StrokeKind::Inside);
+                    }
+                    let g = ui.painter().layout_job(Text::Data.job(&text, colour.gamma_multiply(faded)));
+                    ui.painter().with_clip_rect(cell.shrink2(vec2(8.0, 0.0))).galley(
+                        pos2(cell.left() + 8.0, cell.center().y - g.size().y / 2.0),
+                        g,
+                        colour,
+                    );
+                    let resp = ui.interact(cell, egui::Id::new(("import-cell", id.0, r, c)), Sense::hover());
+                    tags.tag_value(&format!("import-cell-{r}-{c}"), &resp, json!({ "text": value, "failed": failed }));
+                    x += w;
+                }
+            }
+        },
+    );
+    // Tagged as the scroll area was drawn, so a grid that took more room than it was given shows.
+    let r = ui.interact(shown.inner_rect, egui::Id::new(("import-grid", id.0)), Sense::hover());
+    tags.tag_value("import-grid", &r, json!({ "rows": draft.rows.len(), "columns": said.from.len(), "dimmed": busy }));
 }
 
 #[allow(clippy::too_many_arguments)]
-fn from_dropdown(ui: &mut egui::Ui, id: TabId, f: &From, draft: &ImportDraft, said: &Said, busy: bool, tags: &mut Tags, asked: &mut Vec<Asked>) {
-    let tag = format!("import-from-{}", f.table);
-    let value = json!({ "from": if f.generated || f.index.is_none() { Json::Null } else { json!(f.words) }, "index": f.index, "generated": f.generated, "needsValue": f.needs_value });
+fn from_dropdown(
+    ui: &mut egui::Ui,
+    (id, n): (TabId, usize),
+    f: &From,
+    draft: &ImportDraft,
+    said: &Said,
+    busy: bool,
+    tags: &mut Tags,
+    asked: &mut Vec<Asked>,
+) {
+    // By the table column's place, so no name can make two ids alike.
+    let tag = format!("import-from-{n}");
+    let value = json!({
+        "table": f.table, "from": if f.generated || f.index.is_none() { Json::Null } else { json!(f.words) }, "index": f.index,
+        "generated": f.generated, "needsValue": f.needs_value,
+    });
     if f.generated {
         let r = ui.add_enabled_ui(false, |ui| Dropdown::new(("import-from", id.0, f.table.as_str()), "generated").muted(true).show(ui, |_| ())).inner;
         let r = r.response.hint_disabled(format!("`{}` is worked out by the database.", f.table));
-        tags.tag_value_as(&tag, &r, value, false);
+        tags.tag_value(&tag, &r, value);
         return;
     }
     let mut chosen: Option<Option<usize>> = None;
@@ -1239,7 +1277,7 @@ fn from_dropdown(ui: &mut egui::Ui, id: TabId, f: &From, draft: &ImportDraft, sa
                             words = format!("{words}   → {}", others.join(", "));
                         }
                         let r = ui.add(Item::new(&words).choice(Some(f.index == Some(fc.index))));
-                        tags.tag_value_as(&format!("{tag}-{}", fc.index), &r, fc.name.as_str(), true);
+                        tags.tag_value(&format!("{tag}-file-{}", fc.index), &r, fc.name.as_str());
                         if r.clicked() {
                             chosen = Some(Some(fc.index));
                             ui.close();
@@ -1248,7 +1286,7 @@ fn from_dropdown(ui: &mut egui::Ui, id: TabId, f: &From, draft: &ImportDraft, sa
                     ui.separator();
                     let r = ui.add_enabled(!f.no_default, Item::new("default").choice(Some(f.index.is_none())));
                     let r = if f.no_default { r.hint_disabled(format!("`{}` has no default and can't be empty.", f.table)) } else { r };
-                    tags.tag_value_as(&format!("{tag}-default"), &r, "default", !f.no_default);
+                    tags.tag_value(&format!("{tag}-default"), &r, "default");
                     if r.clicked() {
                         chosen = Some(None);
                         ui.close();
@@ -1257,6 +1295,9 @@ fn from_dropdown(ui: &mut egui::Ui, id: TabId, f: &From, draft: &ImportDraft, sa
             )
         })
         .inner;
+    // Named for the table column it feeds, not only the file column it shows.
+    let feeds = format!("{} from {}", f.table, f.words);
+    shown.response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, shown.response.enabled(), &feeds));
     tags.tag_value(&tag, &shown.response, value);
     if let Some(to) = chosen.filter(|to| *to != f.index) {
         let mut p = read_as(draft);
@@ -1372,8 +1413,8 @@ mod tests {
         let mut j = canned();
         j["encoding"] = json!({ "notUtf8": { "line": 3, "byte": 17 } });
         let s = said(&draft(j));
-        assert_eq!(s.note, Some(("`prices.csv` isn't UTF-8 (line 3): choose its encoding.".to_owned(), true)));
-        assert_eq!(s.off.as_deref(), Some("Choose the file's encoding."));
+        assert_eq!(s.note, Some(("`prices.csv` isn't UTF-8 (line 3): save it as UTF-8 and read it again.".to_owned(), true)));
+        assert_eq!(s.off.as_deref(), Some("Save the file as UTF-8 and read it again."));
     }
 
     /// The note line and the key line draw their names in the data face, without the backticks.

@@ -768,27 +768,56 @@ fn closing_the_connection_asks_and_stop_export_stops_it() {
     assert!(!path.exists(), "and left no file");
 }
 
-/// A loss that comes after the question was asked is asked about again with the whole list: the
-/// answer covered the export only, so the close asks about the text typed meanwhile and closes
-/// nothing unasked.
+/// A loss that comes after the question was asked joins the question before it is answered: the
+/// text typed meanwhile is named beside the export, and CANCEL then keeps both.
 #[test]
-fn after_stop_the_closes_other_questions_are_still_asked() {
+fn a_loss_that_comes_under_the_question_joins_it() {
     let db = dbee_testkit::require_testdb!();
     let (mut ui, _) = exporting(db, 300);
     menu(&mut ui, "File", "connection.close");
     assert_eq!(ui.value("dialog-text"), json!("An export to orders.csv is still running. Disconnecting stops it, and no file is left."));
     ui.execute("tab.newQuery", json!({ "text": "select 1 -- not saved" }));
-    ui.click("dialog-ok");
-    ui.until("the question again", |ui| {
-        ui.tag("dialog-text").is_some_and(|t| t["value"].as_str().is_some_and(|s| s.ends_with("The text of 1 query tab will be lost.")))
-    });
-    assert_eq!(ui.document()["screen"], "workspace", "not closed before the new loss is answered");
+    ui.frame();
+    assert_eq!(
+        ui.value("dialog-text"),
+        json!("An export to orders.csv is still running. Disconnecting stops it, and no file is left. The text of 1 query tab will be lost.")
+    );
+    ui.click("dialog-cancel");
+    ui.frame();
+    assert!(!transfers(&mut ui).is_empty(), "the export still runs");
+    assert_eq!(ui.document()["screen"], "workspace");
+    ui.execute("export.cancel", json!({}));
 }
 
-/// The answer covers what the question showed, not kinds of loss: a second tab of text typed
-/// after the question is asked about again, and nothing closes meanwhile.
+/// The tester's stale question: an export that ends while the question is up leaves it, and the
+/// question says so; once nothing is lost it says that, and its button closes.
 #[test]
-fn a_loss_of_the_same_kind_after_the_question_is_asked_about_again() {
+fn an_export_that_ends_under_the_question_leaves_it() {
+    let db = dbee_testkit::require_testdb!();
+    let (mut ui, _) = exporting(db, 300);
+    ui.execute("tab.newQuery", json!({ "text": "select 1 -- not saved" }));
+    ui.frame();
+    menu(&mut ui, "File", "connection.close");
+    assert_eq!(
+        ui.value("dialog-text"),
+        json!("An export to orders.csv is still running. Disconnecting stops it, and no file is left. The text of 1 query tab will be lost.")
+    );
+    ui.execute("export.cancel", json!({}));
+    ui.until("the export ended", |ui| transfers(ui).is_empty());
+    ui.frame();
+    assert_eq!(ui.value("dialog-text"), json!("The text of 1 query tab will be lost."), "the export left the question");
+    ui.execute("query.setText", json!({ "text": "" }));
+    ui.frame();
+    assert_eq!(ui.value("dialog-text"), json!("Nothing is lost now."));
+    assert_eq!(ui.value("dialog-ok"), json!("Disconnect"), "nothing left to lose: DISCONNECT, not DISCONNECT ANYWAY");
+    ui.click("dialog-ok");
+    ui.until("the connection closed", |ui| ui.document()["screen"] == "connections");
+}
+
+/// The question counts what is lost now, not kinds of loss: a second tab of text typed while it is
+/// up is counted before the answer.
+#[test]
+fn a_loss_of_the_same_kind_under_the_question_is_counted() {
     let db = dbee_testkit::require_testdb!();
     let mut ui = on_orders(db);
     ui.execute("tab.newQuery", json!({ "text": "select 1 -- one" }));
@@ -796,9 +825,10 @@ fn a_loss_of_the_same_kind_after_the_question_is_asked_about_again() {
     menu(&mut ui, "File", "connection.close");
     assert_eq!(ui.value("dialog-text"), json!("The text of 1 query tab will be lost."));
     ui.execute("tab.newQuery", json!({ "text": "select 2 -- two" }));
+    ui.frame();
+    assert_eq!(ui.value("dialog-text"), json!("The text of 2 query tabs will be lost."));
     ui.click("dialog-ok");
-    ui.until("the question again", |ui| ui.tag("dialog-text").is_some_and(|t| t["value"] == json!("The text of 2 query tabs will be lost.")));
-    assert_eq!(ui.document()["screen"], "workspace", "not closed before the new loss is answered");
+    ui.until("the connection closed", |ui| ui.document()["screen"] == "connections");
 }
 
 /// An export and unsaved query text: one question names both; CANCEL leaves the export running
@@ -1138,7 +1168,7 @@ fn the_database_export_dialog_opens_on_postgres() {
     database_dialog(&mut ui);
     assert_eq!(dialog(&mut ui), json!("exportDatabase"));
     let text = ui.value("dialog-text");
-    assert!(text.as_str().is_some_and(|t| t.starts_with("pg14 · dbee, ") && t.ends_with(" tables")), "{text}");
+    assert!(text.as_str().is_some_and(|t| t.starts_with("pg14 · dbee, ") && t.ends_with(" tables.")), "{text}");
     assert_eq!((ui.value("dialog-what"), ui.value("dialog-scope"), ui.value("dialog-format")), (json!("both"), json!("whole"), json!("archive")));
     assert!(ui.tag("dialog-keep-owners").is_none(), "Keep owners only with SQL");
     assert!(ui.tag("dialog-tables-all").is_none(), "no list for the whole database");
@@ -1546,6 +1576,39 @@ fn a_refused_rerun_exports_the_rows_shown_from_its_notice() {
     assert_eq!(last.trim(), "10001", "the sequence moved for the tab's run only");
 }
 
+/// EXPORT ROWS SHOWN is the offer of the result its re-run was refused for: once the tab runs
+/// another statement the offer is gone, and a click where it was writes no file.
+#[test]
+fn the_rows_shown_offer_goes_when_the_tab_runs_again() {
+    let db = dbee_testkit::require_testdb!();
+    let t = Scratch::new(db, "rerun_gone", |n| format!("CREATE TABLE scratch.{n} (id serial)"));
+    let seq = format!("scratch.{}_id_seq", t.0);
+    let mut ui = ran(db, &format!("select nextval('{seq}') as n from generate_series(1, 10001)"));
+    query_dialog(&mut ui);
+    let path = ui.home.home.join("gone.csv");
+    type_file(&mut ui, &path);
+    ui.click("dialog-ok");
+    ui.until("the offer", |ui| ui.tag("notice-action").is_some());
+    let at = ui.centre("notice-action");
+    ui.execute("query.setText", json!({ "text": "select 2 as other" }));
+    ui.execute("query.run", json!({}));
+    ui.until("the other result", |ui| {
+        ui.document()["query"]["running"].is_null() && ui.document()["query"]["results"][0]["columns"][0]["name"] == json!("other")
+    });
+    ui.frame();
+    assert!(ui.tag("notice-action").is_none(), "the offer went with its result");
+    ui.frame_with(vec![
+        egui::Event::PointerMoved(at),
+        egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() },
+        egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() },
+    ]);
+    for _ in 0..20 {
+        ui.frame();
+    }
+    assert!(transfers(&mut ui).is_empty(), "no export started");
+    assert!(!path.exists(), "no file written");
+}
+
 /// An export refused at once for a reason that is not FILE's (another export started meanwhile)
 /// closes its dialog and says why in a notice that stays until closed: the dialog the user was
 /// reading is gone, so its words must not go by themselves.
@@ -1778,6 +1841,26 @@ fn import_dialog(ui: &mut Ui, name: &str) -> std::path::PathBuf {
     path
 }
 
+/// A file read and fit to import: one plain line under its facts says its statements run with
+/// the rights of the account dbee signs in as, and that it is trusted as a program is; it stands
+/// before INTO and the main button, also in the small window.
+#[test]
+fn a_read_dump_says_whose_rights_it_runs_with_before_import() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = Ui::connected_in(db, egui::vec2(640.0, 420.0));
+    ui.execute("test.fakeTransfer", json!({}));
+    import_dialog(&mut ui, "shop.dump");
+    assert_eq!(
+        ui.value("dialog-trust"),
+        json!(
+            "Its statements run on pg14 with every right of the account dbee signs in as. Import only a file you trust, as you would run a program."
+        )
+    );
+    let (facts, trust, into) = (rect(&mut ui, "dialog-file-facts"), rect(&mut ui, "dialog-trust"), rect(&mut ui, "dialog-into"));
+    assert!(facts.bottom() <= trust.top() && trust.bottom() <= into.top(), "facts {facts:?}, then the line {trust:?}, then INTO {into:?}");
+    assert!(trust.top() >= 0.0 && trust.bottom() <= 420.0, "in view: {trust:?}");
+}
+
 #[test]
 fn import_database_reads_the_file_and_says_what_it_is() {
     let db = dbee_testkit::require_testdb!();
@@ -1909,7 +1992,13 @@ fn a_new_postgres_database_offers_open() {
     import_dialog(&mut ui, "shop.dump");
     ui.click("dialog-into-new");
     ui.frame();
+    // Each step says when it is the one that did not happen: INTO chosen, IMPORT on, the click
+    // started the import.
+    assert_eq!(ui.value("dialog-into"), json!("new"), "NEW DATABASE chosen");
+    ui.until("IMPORT on", |ui| enabled(ui, "dialog-ok"));
     ui.click("dialog-ok");
+    ui.frame();
+    assert!(dialog(&mut ui).is_null(), "IMPORT started it");
     ui.until("the notice", |ui| ui.tag("notice").is_some());
     assert_eq!(ui.value("notice"), json!("Imported into the new database dbee_2026_12_01."));
     assert_eq!(ui.value("notice-action"), json!("Open"), "OPEN switches the connection to it");
