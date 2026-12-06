@@ -2594,7 +2594,13 @@ fn a_statement_of_too_many_tokens_is_refused_at_inspection_and_import() {
         let mut s = on(server);
         let (name, _drop, _one) = new_database(server);
         let dir = file(&s, "dense");
-        for (k, head) in [format!("{PG_HEAD}CREATE TABLE public.t (a int);\nINSERT INTO public.t VALUES (1)"), "PRAGMA foreign_keys=OFF;\nBEGIN TRANSACTION;\nCREATE TABLE t(a);\nINSERT INTO t VALUES(1)".to_owned()].iter().enumerate() {
+        for (k, head) in [
+            format!("{PG_HEAD}CREATE TABLE public.t (a int);\nINSERT INTO public.t VALUES (1)"),
+            "PRAGMA foreign_keys=OFF;\nBEGIN TRANSACTION;\nCREATE TABLE t(a);\nINSERT INTO t VALUES(1)".to_owned(),
+        ]
+        .iter()
+        .enumerate()
+        {
             let path = gz_filled(&dir.join(k.to_string()), head, ",(1)", 250, &format!(";\n{PG_END}"));
             assert!(std::fs::metadata(&path).unwrap().len() < 1 << 20);
             let want = format!("line {}: the statement has more than 17825792 words, numbers, names and signs", head.matches('\n').count() + 1);

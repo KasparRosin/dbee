@@ -327,7 +327,9 @@ impl Filter {
         let s = Toks::new(&st.text);
         if s.over {
             return Verdict::Refuse {
-                why: format!("the statement has more than {STATEMENT_TOKENS} words, numbers, names and signs, more than dbee checks in one statement"),
+                why: format!(
+                    "the statement has more than {STATEMENT_TOKENS} words, numbers, names and signs, more than dbee checks in one statement"
+                ),
             };
         }
         if s.t.is_empty() {

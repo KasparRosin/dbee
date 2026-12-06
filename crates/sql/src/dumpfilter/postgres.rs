@@ -702,7 +702,9 @@ fn refuse(why: &str) -> Verdict {
 
 /// The refusal of a statement of more tokens than [`STATEMENT_TOKENS`].
 fn too_many_tokens() -> Verdict {
-    Verdict::Refuse { why: format!("the statement has more than {STATEMENT_TOKENS} words, numbers, names and signs, more than dbee checks in one statement") }
+    Verdict::Refuse {
+        why: format!("the statement has more than {STATEMENT_TOKENS} words, numbers, names and signs, more than dbee checks in one statement"),
+    }
 }
 
 fn not_listed(s: &Toks<'_>) -> Verdict {

@@ -41,7 +41,9 @@ pub fn statement(st: &Statement) -> Verdict {
     };
     let s = Toks::new(text);
     if s.over {
-        return Verdict::Refuse { why: format!("the statement has more than {STATEMENT_TOKENS} words, numbers, names and signs, more than dbee checks in one statement") };
+        return Verdict::Refuse {
+            why: format!("the statement has more than {STATEMENT_TOKENS} words, numbers, names and signs, more than dbee checks in one statement"),
+        };
     }
     if s.t.is_empty() {
         return Verdict::Drop { why: "an empty statement" };
