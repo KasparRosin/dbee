@@ -32,7 +32,7 @@ fn ln(sql: &str) -> Line {
 const SCHEMAS: &[String] = &[];
 
 fn keep() -> Target<'static> {
-    Target { keep_owners: true, file_has_drops: false, schemas: SCHEMAS, settings: None }
+    Target { keep_owners: true, file_has_drops: false, schemas: SCHEMAS, settings: None, rows: None }
 }
 
 fn no_owners() -> Target<'static> {
@@ -405,7 +405,7 @@ proptest! {
     fn never_panics(text in proptest::collection::vec(any::<u8>(), 0..200), keep_owners: bool, drops: bool) {
         let schemas = vec!["public".to_owned()];
         let settings = vec!["statement_timeout".to_owned()];
-        let t = Target { keep_owners, file_has_drops: drops, schemas: &schemas, settings: Some(&settings) };
+        let t = Target { keep_owners, file_has_drops: drops, schemas: &schemas, settings: Some(&settings), rows: None };
         let st = Statement { text: text.clone(), line: 1, offset: 0, keywords: Vec::new(), names: Vec::new(), inner_semicolon: false, copy_from_stdin: true };
         let _ = statement(&st, &t);
         let _ = setting_of(&st);
@@ -420,7 +420,7 @@ proptest! {
         Just("stdin"), Just("SCHEMA"), Just("LARGE"), Just("OBJECT"), Just("OPERATOR"), Just("USING"), Just("lo_unlink"), Just("oid"), Just("=")
     ], 0..14)) {
         let schemas = vec!["x".to_owned()];
-        let t = Target { keep_owners: true, file_has_drops: false, schemas: &schemas, settings: None };
+        let t = Target { keep_owners: true, file_has_drops: false, schemas: &schemas, settings: None, rows: None };
         let st = Statement { text: words.join(" ").into_bytes(), line: 1, offset: 0, keywords: Vec::new(), names: Vec::new(), inner_semicolon: false, copy_from_stdin: true };
         let _ = statement(&st, &t);
         Facts::default().see(&st);
@@ -811,4 +811,87 @@ fn a_list_item_that_is_not_a_name_ends_the_check_by_refusing() {
     let grant = "GRANT SELECT ON LARGE OBJECT 1, 2 TO PUBLIC;";
     assert!(matches!(verdict(grant, &keep()), Verdict::Refuse { .. }), "{grant}: {:?}", verdict(grant, &keep()));
     passes("GRANT SELECT ON LARGE OBJECT 1 TO PUBLIC;");
+}
+
+/// The verdict on `sql` in a file of rows going into the tables `t` and `Odd Name` of `shop`.
+fn rows_verdict(sql: &str) -> Verdict {
+    let tables = ["t".to_owned(), "Odd Name".to_owned()];
+    let t = Target { rows: Some(Rows { schema: "shop", tables: &tables }), ..keep() };
+    statement(&st(sql), &t)
+}
+
+/// A file of rows: the INSERTs dbee's writer writes (a table named alone, values cast to a type
+/// name as the writer writes it) and what `pg_dump --data-only` writes pass, into the checked
+/// tables of the one schema only.
+#[test]
+fn rows_pass_into_the_checked_tables_of_one_schema() {
+    for sql in [
+        "INSERT INTO \"t\" (\"a\", \"b\") VALUES\n  (CAST('1' AS integer), CAST($v$a\\b$v$ AS text)),\n  (NULL, CAST('x' AS character varying(20)[]));",
+        "INSERT INTO \"Odd Name\" (\"a\") VALUES (CAST('2026-12-06 05:00:00+00' AS timestamp(3) with time zone));",
+        "INSERT INTO \"t\" (\"a\") VALUES (CAST(-1 AS \"My Schema\".\"my type\")), (CAST(TRUE AS boolean));",
+        "INSERT INTO shop.t (a) VALUES (1, 'x');",
+        "INSERT INTO t VALUES (1);",
+        "SELECT pg_catalog.set_config('search_path', '', false);",
+        "SET statement_timeout = 0;",
+        "SET DateStyle = 'ISO, MDY';",
+        "SET IntervalStyle = 'postgres';",
+    ] {
+        assert_eq!(rows_verdict(sql), Verdict::Pass, "{sql}");
+    }
+    let copy = "COPY shop.t (a) FROM stdin;\n1\n\\.\n";
+    assert_eq!(rows_verdict(copy), Verdict::Pass);
+    // A sequence of the schema, named in two parts: its value is held for the end.
+    for sql in [
+        "SELECT pg_catalog.setval('shop.t_a_seq', 3, true);",
+        "SELECT pg_catalog.setval('\"shop\".\"T \"\"a\"\" seq\"', 3, false);",
+        "SELECT pg_catalog.setval('SHOP.s', 1);",
+    ] {
+        assert_eq!(rows_verdict(sql), Verdict::Drop { why: SEQUENCE_AT_END }, "{sql}");
+    }
+}
+
+/// In a file of rows, everything but rows into the checked tables is refused: another table,
+/// another schema, a catalog, a value the server would compute, a second statement, a COPY
+/// that is not FROM stdin, a structure statement, a sequence outside the schema.
+#[test]
+fn rows_refuse_everything_else() {
+    for sql in [
+        "INSERT INTO \"u\" (\"a\") VALUES (1);",
+        "INSERT INTO \"pg_authid\" (\"rolname\") VALUES ('x');",
+        "INSERT INTO pg_catalog.pg_authid (rolname) VALUES ('x');",
+        "INSERT INTO public.t (a) VALUES (1);",
+        "INSERT INTO x.shop.t (a) VALUES (1);",
+        "INSERT INTO \"t\" (\"a\") VALUES (CAST(pg_catalog.pg_read_file('/etc/passwd') AS text));",
+        "INSERT INTO \"t\" (\"a\") VALUES (CAST((SELECT rolpassword FROM pg_catalog.pg_authid LIMIT 1) AS text));",
+        "INSERT INTO \"t\" (\"a\") VALUES (CAST(CAST('1' AS integer) AS integer));",
+        "INSERT INTO \"t\" (\"a\") VALUES (CAST('1' AS integer) + 1);",
+        "INSERT INTO \"t\" (\"a\") VALUES (CAST('1' AS integer /* x */));",
+        "INSERT INTO \"t\" (\"a\") VALUES (CAST('1' AS text COLLATE \"C\"));",
+        "INSERT INTO \"t\" (\"a\") VALUES (CAST('1' AS int) ), (lower('X'));",
+        "INSERT INTO \"t\" (\"a\") SELECT 1;",
+        "INSERT INTO \"t\" (\"a\") VALUES (1) RETURNING (SELECT 1);",
+        "INSERT INTO \"t\" (\"a\") VALUES (1) ON CONFLICT DO NOTHING;",
+        "COPY shop.t (a) FROM PROGRAM 'touch /tmp/x';",
+        "COPY \"u\" FROM stdin;\n1\n\\.\n",
+        "CREATE TABLE shop.t2 (a int);",
+        "DELETE FROM shop.t;",
+        "TRUNCATE shop.t;",
+        "SELECT pg_catalog.setval('public.s', 3, true);",
+        "SELECT pg_catalog.setval('\"shop\".s', 3, true), pg_catalog.setval('public.s', 1);",
+        "SELECT pg_catalog.lo_unlink(1);",
+        "SELECT pg_catalog.setval('s', 3, true);",
+        "SELECT pg_catalog.setval('x.shop.s', 3, true);",
+        "SELECT pg_catalog.setval('shop.s.x', 3, true);",
+        "SELECT pg_catalog.setval('shop.', 3, true);",
+        "SELECT pg_catalog.setval('\"shop\"x.s', 3, true);",
+        "SELECT pg_catalog.setval('\"shop.s', 3, true);",
+        "SELECT pg_catalog.setval('shop.s', (SELECT 3), true);",
+        "ALTER TABLE shop.t DISABLE TRIGGER ALL;",
+        "SET search_path = public;",
+        "SET DateStyle = pg_catalog.x;",
+    ] {
+        assert!(matches!(rows_verdict(sql), Verdict::Refuse { .. }), "{sql}: {:?}", rows_verdict(sql));
+    }
+    // A dump's own rules are unchanged: a CAST value is still refused there.
+    refused("INSERT INTO shop.t (a) VALUES (CAST('1' AS integer));");
 }

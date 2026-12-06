@@ -104,6 +104,20 @@ pub struct Target<'a> {
     pub schemas: &'a [String],
     /// The setting names the target server knows (`pg_settings`); `None` when not read.
     pub settings: Option<&'a [String]>,
+    /// A file of rows replacing the rows of tables of one schema; `None` for a dump.
+    pub rows: Option<Rows<'a>>,
+}
+
+/// What a file of rows may fill: the tables of one schema the import checked before it began.
+/// Its statements are rows only (`INSERT … VALUES`, `COPY … FROM stdin`, the settings and
+/// sequence values a dump sets); a table may be named alone, as dbee's own rows files name it,
+/// and is then one of `tables`; named with a schema, that schema is `schema`. A value may be
+/// `CAST(<literal> AS <type name>)`, as dbee's writer writes it.
+#[derive(Clone, Copy, Debug)]
+pub struct Rows<'a> {
+    pub schema: &'a str,
+    /// The tables' names as the server folds them.
+    pub tables: &'a [String],
 }
 
 /// What a client command line gets.
@@ -133,6 +147,9 @@ pub fn statement(st: &Statement, t: &Target<'_>) -> Verdict {
     if (1..s.t.len()).any(|k| s.word(k).as_deref() == Some("UESCAPE") && matches!(s.kind(k - 1), Some(TokenKind::QuotedIdent | TokenKind::String))) {
         return refuse("UESCAPE after a quoted name or a string, which a dump never writes");
     }
+    if let Some(r) = &t.rows {
+        return rows_statement(st, &s, t, r);
+    }
     match s.word(0).as_deref() {
         Some("SET") => set(&s, t),
         Some("RESET") if s.words_are(1, &["SESSION", "AUTHORIZATION"]) && s.t.len() == 3 => owners(t),
@@ -157,7 +174,7 @@ pub fn statement(st: &Statement, t: &Target<'_>) -> Verdict {
         }
         Some("GRANT" | "REVOKE") => grant(&s, t),
         Some("COPY") => checked(&s, 0, 1, false, copy(st, &s)),
-        Some("INSERT") => checked(&s, 0, 2, false, insert(&s)),
+        Some("INSERT") => checked(&s, 0, 2, false, insert(&s, false)),
         Some("REFRESH") if s.words_are(1, &["MATERIALIZED", "VIEW"]) => {
             let name = if s.is(3, "CONCURRENTLY") { 4 } else { 3 };
             checked(&s, 1, name, false, Verdict::Pass)
@@ -167,6 +184,105 @@ pub fn statement(st: &Statement, t: &Target<'_>) -> Verdict {
             refuse("transaction control other than a bare BEGIN or COMMIT")
         }
         _ => not_listed(&s),
+    }
+}
+
+/// A statement of a file of rows: what [`statement`] passes of `INSERT`, `COPY`, `SET`,
+/// `SELECT` and bare `BEGIN`/`COMMIT`, each `INSERT` or `COPY` into one of the tables `r` names.
+fn rows_statement(st: &Statement, s: &Toks<'_>, t: &Target<'_>, r: &Rows<'_>) -> Verdict {
+    match s.word(0).as_deref() {
+        Some("INSERT") => rows_target(s, 2, r).unwrap_or_else(|| insert(s, true)),
+        Some("COPY") => rows_target(s, 1, r).unwrap_or_else(|| copy(st, s)),
+        // How a re-run's rows file reads dates and intervals, as the session that ran it did.
+        Some("SET")
+            if matches!(s.name(1).as_deref(), Some("datestyle" | "intervalstyle"))
+                && s.t.len() == 4
+                && (s.is(2, "TO") || s.text(2) == Some("="))
+                && s.kind(3) == Some(TokenKind::String) =>
+        {
+            Verdict::Pass
+        }
+        Some("SET") => set(s, t),
+        Some("SELECT") if s.is(3, "set_config") => select(s, t),
+        // A sequence's value, as `--data-only` writes it: only a sequence of the rows' schema,
+        // set once every row is in.
+        Some("SELECT") if s.is(3, "setval") => {
+            if !s.value(5).as_deref().and_then(sequence_schema).is_some_and(|sc| sc == r.schema) {
+                return Verdict::Refuse { why: format!("a sequence value set outside {}, the schema the rows go into", r.schema) };
+            }
+            match select(s, t) {
+                Verdict::Pass => Verdict::Drop { why: SEQUENCE_AT_END },
+                other => other,
+            }
+        }
+        Some("BEGIN" | "COMMIT") if s.t.len() == 1 => Verdict::Drop { why: FRAMING },
+        _ => refuse("a statement other than rows, in a file that holds rows only"),
+    }
+}
+
+/// Why a file of rows drops a sequence's value where it stands: the import sets it once every
+/// row is in, just before `COMMIT`, since a sequence keeps a value set in a transaction that
+/// rolls back.
+pub const SEQUENCE_AT_END: &str = "a sequence's value is set once every row is in";
+
+/// The schema of a sequence named in a string as pg_dump writes it (`public.s`, `"My S"."s"`):
+/// exactly two parts, folded as the server folds them; `None` for any other name.
+fn sequence_schema(v: &str) -> Option<String> {
+    let (schema, rest) = name_part(v)?;
+    let (_, end) = name_part(rest.strip_prefix('.')?)?;
+    end.is_empty().then_some(schema)
+}
+
+/// The first part of a dotted name in a string, folded as the server folds it, and what follows
+/// it: a quoted part (`""` for a quote) or a plain one up to a `.` or a quote.
+fn name_part(v: &str) -> Option<(String, &str)> {
+    let Some(rest) = v.strip_prefix('"') else {
+        let end = v.find(['.', '"']).unwrap_or(v.len());
+        return (end > 0).then(|| (v.get(..end).unwrap_or_default().to_ascii_lowercase(), v.get(end..).unwrap_or_default()));
+    };
+    let mut out = String::new();
+    let mut chars = rest.char_indices();
+    while let Some((at, c)) = chars.next() {
+        if c != '"' {
+            out.push(c);
+        } else if rest.get(at + 1..).is_some_and(|r| r.starts_with('"')) {
+            out.push('"');
+            chars.next();
+        } else {
+            return (!out.is_empty()).then(|| (out, rest.get(at + 1..).unwrap_or_default()));
+        }
+    }
+    None
+}
+
+/// Why the table a rows statement names at `i` is refused: not one of `r`'s tables, or named
+/// with a schema other than `r`'s, or with more parts.
+fn rows_target(s: &Toks<'_>, i: usize, r: &Rows<'_>) -> Option<Verdict> {
+    let (schema, table) = match (s.name(i), s.text(i + 1) == Some("."), s.name(i + 2)) {
+        (Some(schema), true, Some(table)) if name_parts(s, i) == 2 => (Some(schema), table),
+        (Some(table), false, _) => (None, table),
+        _ => return Some(refuse("a table named other than as the file's own tables are")),
+    };
+    if schema.is_some_and(|n| n != r.schema) {
+        return Some(Verdict::Refuse { why: format!("a table outside {}, the schema the rows go into", r.schema) });
+    }
+    (!r.tables.contains(&table)).then(|| Verdict::Refuse { why: format!("the table {table}, which the import did not check") })
+}
+
+/// The table an `INSERT INTO` or a `COPY` names, as `(schema, table)` folded as the server folds
+/// them (`None` for a name without its schema); `None` for any other statement or name.
+pub fn rows_table(st: &Statement) -> Option<(Option<String>, String)> {
+    let text = std::str::from_utf8(&st.text).ok()?;
+    let s = Toks::new(text);
+    let at = match s.word(0).as_deref() {
+        Some("INSERT") if s.is(1, "INTO") => 2,
+        Some("COPY") => 1,
+        _ => return None,
+    };
+    match (s.name(at), s.text(at + 1) == Some(".")) {
+        (Some(schema), true) => Some((Some(schema), s.name(at + 2)?)),
+        (Some(table), false) => Some((None, table)),
+        _ => None,
     }
 }
 
@@ -765,7 +881,7 @@ fn copy(st: &Statement, s: &Toks<'_>) -> Verdict {
 }
 
 /// `INSERT INTO <table> [(<columns>)] [OVERRIDING SYSTEM VALUE] VALUES …`, as `--inserts` writes.
-fn insert(s: &Toks<'_>) -> Verdict {
+fn insert(s: &Toks<'_>, casts: bool) -> Verdict {
     let Some(mut i) = s.is(1, "INTO").then(|| s.skip_name(2)).flatten() else { return not_listed(s) };
     if s.text(i) == Some("(") {
         let Some(close) = s.close_of(i) else { return not_listed(s) };
@@ -778,7 +894,7 @@ fn insert(s: &Toks<'_>) -> Verdict {
     if !plain {
         return refuse("an INSERT other than INSERT … VALUES");
     }
-    if literal_rows(s, i + 1) { Verdict::Pass } else { refuse("an INSERT whose values are not all literals") }
+    if literal_rows(s, i + 1, casts) { Verdict::Pass } else { refuse("an INSERT whose values are not all literals") }
 }
 
 /// The rows after `VALUES` hold literals only, as `--inserts` writes them: `(value, …), …`, each
@@ -786,7 +902,7 @@ fn insert(s: &Toks<'_>) -> Verdict {
 /// `false` or a typed literal (`date '…'`), followed by casts to a type name (`::numeric(5,2)[]`),
 /// and then only `,` or `)`. A function call, a subquery, an operator, a second expression or a
 /// column reference is something the server would evaluate, and is refused.
-fn literal_rows(s: &Toks<'_>, from: usize) -> bool {
+fn literal_rows(s: &Toks<'_>, from: usize, casts: bool) -> bool {
     let mut i = from;
     loop {
         if s.text(i) != Some("(") {
@@ -794,7 +910,8 @@ fn literal_rows(s: &Toks<'_>, from: usize) -> bool {
         }
         i += 1;
         loop {
-            let Some(next) = literal_value(s, i) else { return false };
+            let value = if casts { cast_value(s, i).or_else(|| literal_value(s, i)) } else { literal_value(s, i) };
+            let Some(next) = value else { return false };
             i = next;
             match s.text(i) {
                 Some(",") => i += 1,
@@ -841,6 +958,33 @@ fn literal_value(s: &Toks<'_>, mut i: usize) -> Option<usize> {
         };
         i = type_name(s, after)?;
     }
+}
+
+/// The index after `CAST(<literal> AS <type name>)` at `i`, as dbee's writer writes a value: the
+/// literal a string, a number (signed) or `NULL`, `TRUE`, `FALSE`; the type name in the shape the
+/// writer checks its type names against (words, quoted names, dots, a modifier of numbers,
+/// array brackets). Nothing nested, no call.
+fn cast_value(s: &Toks<'_>, i: usize) -> Option<usize> {
+    if !(s.is(i, "CAST") && s.text(i + 1) == Some("(")) {
+        return None;
+    }
+    let close = s.close_of(i + 1)?;
+    let mut k = i + 2;
+    if matches!(s.text(k), Some("-" | "+")) && s.kind(k + 1) == Some(TokenKind::Number) {
+        k += 1;
+    }
+    let literal = matches!(s.kind(k), Some(TokenKind::String | TokenKind::Number)) || ["NULL", "TRUE", "FALSE"].iter().any(|w| s.is(k, w));
+    if !literal || !s.is(k + 1, "AS") || k + 2 >= close {
+        return None;
+    }
+    // A collation is no part of a type name the writer writes.
+    if (k + 2..close).any(|j| s.is(j, "COLLATE")) {
+        return None;
+    }
+    let from = s.t.get(k + 2)?.range.start;
+    let to = s.t.get(close)?.range.start;
+    let name = s.src.get(from..to)?.trim();
+    crate::dialect::postgres_type_name(name).then_some(close + 1)
 }
 
 /// The type names of more than one word a cast may name.

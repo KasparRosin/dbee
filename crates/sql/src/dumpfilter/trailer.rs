@@ -15,6 +15,9 @@ pub enum Maker {
     DbeeSqlite,
     /// The sqlite3 shell's `.dump`: `COMMIT;`.
     Sqlite3Shell,
+    /// dbee's own SQL file of rows (`-- dbee rows export (<engine>)` first):
+    /// `-- dbee rows export complete`.
+    DbeeRows,
 }
 
 /// How many of a file's last bytes [`complete`] needs.
@@ -33,6 +36,7 @@ pub fn complete(maker: Maker, tail: &[u8]) -> bool {
         Maker::MysqlDump => lines.next().is_some_and(|l| l == "-- Dump completed" || l.starts_with("-- Dump completed on ")),
         Maker::DbeeSqlite => lines.next() == Some("-- dbee SQLite dump complete"),
         Maker::Sqlite3Shell => lines.next() == Some("COMMIT;"),
+        Maker::DbeeRows => lines.next() == Some("-- dbee rows export complete"),
     }
 }
 
@@ -43,7 +47,12 @@ mod tests {
     #[test]
     fn a_cut_file_is_incomplete_for_every_maker() {
         // Each file, and where its trailer line starts.
-        let whole: [(Maker, &[u8], &str); 4] = [
+        let whole: [(Maker, &[u8], &str); 5] = [
+            (
+                Maker::DbeeRows,
+                b"-- dbee rows export (PostgreSQL)\nINSERT INTO \"t\" (\"a\") VALUES\n  (1);\n-- dbee rows export complete\n",
+                "-- dbee rows export complete",
+            ),
             (Maker::PgDump, b"COPY t FROM stdin;\n1\n\\.\n\n\n--\n-- PostgreSQL database dump complete\n--\n\n\\unrestrict abc\n\n", "-- PostgreSQL"),
             (Maker::MysqlDump, b"UNLOCK TABLES;\n/*!40101 SET SQL_MODE=@OLD_SQL_MODE */;\n\n-- Dump completed on 2026-12-05 20:00:00\n", "-- Dump"),
             (Maker::DbeeSqlite, b"INSERT INTO t VALUES(1);\nCOMMIT;\n-- dbee SQLite dump complete\n", "-- dbee"),
