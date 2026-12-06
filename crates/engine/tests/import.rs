@@ -614,3 +614,22 @@ fn one_key_twice_in_the_file_is_the_same_in_one_batch_or_two() {
     }
 }
 
+/// A file of more than one batch whose late row fails leaves the table as it was: the batches
+/// before it are not committed.
+#[test]
+fn a_late_row_failing_after_the_first_batch_writes_nothing() {
+    let _db = dbee_testkit::require_testdb!();
+    for t in common::engine_targets().into_iter().filter(|t| kind_of(t) != DbKind::Sqlite) {
+        let (schema, table, _guard) = notes(&t);
+        let mut csv = String::from("code,note\n");
+        for n in 0..2_500 {
+            csv.push_str(&format!("C{n},a\n"));
+        }
+        csv.push_str("CCCCCCCCCCCCC,too long\n");
+        let (_dir, path) = file("late.csv", csv.as_bytes());
+        let mut s = connected_to(&t);
+        let e = s.run_blocking("table.import", json!({ "schema": schema, "table": table, "path": path }), common::T).unwrap_err();
+        assert_eq!(e.data()["row"], json!(2_501), "{}: {e} {}", t.name(), e.data());
+        assert_eq!(q(&t, &format!("SELECT count(*) FROM {schema}.{table}")), "0", "{}", t.name());
+    }
+}
