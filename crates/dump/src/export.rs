@@ -150,7 +150,13 @@ pub struct MyExport {
     pub what: What,
     /// Only these tables of the database; empty: the whole database, with its routines and events.
     pub tables: Vec<String>,
+    /// What the account may not read ([`my_rights`]): left out of the file, so the tool neither
+    /// stops at it nor writes part of it.
+    pub leave_out: Vec<MyObjects>,
 }
+
+/// The first `mysqldump` major measured to dump masking policies (`--skip-masking-policies`).
+pub const MY_MASKING_POLICIES: u32 = 26;
 
 /// The line a complete `mysqldump` or `mariadb-dump` file ends with (`-- Dump completed on …`);
 /// a dump cut short has none.
@@ -168,7 +174,9 @@ pub const MY_TRAILER: &str = "-- Dump completed";
 ///   part of one database), and from 8.0 on `--column-statistics=0` (a newer tool would ask an
 ///   older server for histograms it does not have);
 /// - the whole database: routines, events and triggers; picked tables: their triggers only;
-///   structure only: `--no-data`; data only: `--no-create-info --skip-triggers`;
+///   structure only: `--no-data`; data only: `--no-create-info --skip-triggers`; a kind in
+///   `leave_out` is not asked for (`--skip-triggers`, `--skip-masking-policies` for `mysqldump`
+///   26 and newer);
 /// - `--result-file=<file>` when given: the tool writes the file itself (on Windows, where its
 ///   standard output would translate line ends).
 ///
@@ -194,23 +202,24 @@ pub fn my_dump_args(
             cmd.flag("--column-statistics=0");
         }
     }
-    match (e.what, e.tables.is_empty()) {
-        (What::Data, _) => {
-            cmd.flag("--no-create-info").flag("--skip-triggers");
+    let kept = |o: MyObjects| !e.leave_out.contains(&o);
+    if family == ToolFamily::Mysql && tool.major >= MY_MASKING_POLICIES && !kept(MyObjects::MaskingPolicies) {
+        cmd.flag("--skip-masking-policies");
+    }
+    if e.what == What::Structure {
+        cmd.flag("--no-data");
+    }
+    if e.what == What::Data {
+        cmd.flag("--no-create-info");
+    } else if e.tables.is_empty() {
+        if kept(MyObjects::Routines) {
+            cmd.flag("--routines");
         }
-        (What::Structure, true) => {
-            cmd.flag("--no-data").flag("--routines").flag("--events").flag("--triggers");
-        }
-        (What::Structure, false) => {
-            cmd.flag("--no-data").flag("--triggers");
-        }
-        (What::Both, true) => {
-            cmd.flag("--routines").flag("--events").flag("--triggers");
-        }
-        (What::Both, false) => {
-            cmd.flag("--triggers");
+        if kept(MyObjects::Events) {
+            cmd.flag("--events");
         }
     }
+    cmd.flag(if e.what != What::Data && kept(MyObjects::Triggers) { "--triggers" } else { "--skip-triggers" });
     if let Some(file) = result_file {
         cmd.option("--result-file", file)?;
         cmd.stdout = false;
@@ -226,6 +235,201 @@ pub fn my_dump_args(
 pub fn plugin_dir(real: &Path) -> Option<std::path::PathBuf> {
     let dir = real.parent()?.parent()?.join("lib").join("plugin");
     dir.is_dir().then_some(dir)
+}
+
+// ---- What a MySQL-family account may read ---------------------------------------------------
+
+/// The kinds of object a whole MySQL-family database dump holds besides its tables, which the
+/// server shows the tool only with a right of its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MyObjects {
+    Events,
+    Routines,
+    Triggers,
+    /// MySQL's masking policies, which `mysqldump` from 26 on dumps by default.
+    MaskingPolicies,
+}
+
+/// What `SHOW GRANTS` says the account may read of a database's events, routines and triggers:
+/// for each kind left out, the right it lacks, as the warning names it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MyRights {
+    pub missing: Vec<(MyObjects, &'static str)>,
+}
+
+/// At most this many `SHOW GRANTS` lines are read; an account with more is taken to lack what
+/// those read do not grant.
+pub const MY_GRANT_LINES_MAX: usize = 10_000;
+
+/// Reads `grants` (the lines of `SHOW GRANTS` of the current account) for `database`, a database
+/// of a `family` server at `server`:
+/// - events: `EVENT` on `*.*` or on the database (`SHOW EVENTS` fails without it, and the tool with it);
+/// - triggers: `TRIGGER` on `*.*` or on the database (the server lists only the triggers of tables
+///   the account holds it on);
+/// - routines: MySQL 8.0.20 and newer `SHOW_ROUTINE` or `SELECT` on `*.*`, or `CREATE ROUTINE`,
+///   `ALTER ROUTINE` or `EXECUTE` on `*.*` or on the database; older MySQL and MariaDB `SELECT` on
+///   `mysql.proc` (MariaDB also `SHOW CREATE ROUTINE`); without it a routine's body reads as
+///   NULL, or the routine not at all.
+///
+/// `ALL PRIVILEGES` holds every one. Grants through roles are not read: such an account is taken
+/// to lack what its own lines do not grant.
+/// - masking policies, when `masking` (the tool dumps them): `SELECT` on
+///   `mysql.column_masking_policy` (`mysqldump` stops without it).
+pub fn my_rights(grants: &[String], database: &str, family: crate::tools::ToolFamily, server: crate::tools::Version, masking: bool) -> MyRights {
+    let held: Vec<(Vec<String>, Scope)> = grants.iter().take(MY_GRANT_LINES_MAX).filter_map(|g| grant_line(g)).collect();
+    let has = |privilege: &str, on_database: bool| {
+        held.iter().any(|(privs, scope)| {
+            let fits = match scope {
+                Scope::Global => true,
+                Scope::Database(pattern) => on_database && like(pattern, database),
+                Scope::Table(..) => false,
+            };
+            fits && privs.iter().any(|p| p == privilege || p == "ALL" || p == "ALL PRIVILEGES")
+        })
+    };
+    let reads_mysql = |of: &str| {
+        held.iter().any(|(privs, scope)| {
+            let fits = match scope {
+                Scope::Global => true,
+                Scope::Database(pattern) => like(pattern, "mysql"),
+                Scope::Table(db, table) => like(db, "mysql") && table == of,
+            };
+            fits && privs.iter().any(|p| p == "SELECT" || p == "ALL" || p == "ALL PRIVILEGES")
+        })
+    };
+    let mysql8 = family == crate::tools::ToolFamily::Mysql && (server.major, server.minor, server.patch) >= (8, 0, 20);
+    let routines = if mysql8 {
+        has("SHOW_ROUTINE", false) || has("SELECT", false) || ["CREATE ROUTINE", "ALTER ROUTINE", "EXECUTE"].iter().any(|p| has(p, true))
+    } else {
+        reads_mysql("proc") || (family == crate::tools::ToolFamily::Mariadb && has("SHOW CREATE ROUTINE", true))
+    };
+    let mut missing = Vec::new();
+    if !has("EVENT", true) {
+        missing.push((MyObjects::Events, "EVENT"));
+    }
+    if !routines {
+        missing.push((MyObjects::Routines, if mysql8 { "SHOW_ROUTINE" } else { "SELECT on mysql.proc" }));
+    }
+    if !has("TRIGGER", true) {
+        missing.push((MyObjects::Triggers, "TRIGGER"));
+    }
+    if masking && !reads_mysql("column_masking_policy") {
+        missing.push((MyObjects::MaskingPolicies, "SELECT on mysql.column_masking_policy"));
+    }
+    MyRights { missing }
+}
+
+/// What a grant line is on.
+#[derive(Debug, PartialEq, Eq)]
+enum Scope {
+    Global,
+    /// A database name or pattern (`shop`, `shop\_%`).
+    Database(String),
+    Table(String, String),
+}
+
+/// `GRANT <privileges> ON <object> TO …` as its privileges (upper case) and scope; `None` for a
+/// role's grant, a routine's, a proxy's, or a line dbee does not read.
+fn grant_line(line: &str) -> Option<(Vec<String>, Scope)> {
+    let rest = line.trim().strip_prefix("GRANT ")?;
+    let (privs, rest) = rest.split_once(" ON ")?;
+    let (object, _) = rest.split_once(" TO ")?;
+    let (db, table) = object_of(object.trim())?;
+    let mut list = Vec::new();
+    let (mut depth, mut current) = (0u32, String::new());
+    for c in privs.chars() {
+        match c {
+            '(' => depth = depth.saturating_add(1),
+            ')' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => list.push(std::mem::take(&mut current)),
+            c if depth == 0 => current.push(c),
+            _ => {}
+        }
+    }
+    list.push(current);
+    let privs = list.into_iter().map(|p| p.trim().to_ascii_uppercase()).filter(|p| !p.is_empty()).collect();
+    let scope = match (db, table) {
+        (None, None) => Scope::Global,
+        (Some(db), None) => Scope::Database(db),
+        (Some(db), Some(table)) => Scope::Table(db, table),
+        (None, Some(_)) => return None,
+    };
+    Some((privs, scope))
+}
+
+/// `*.*`, `` `db`.* `` or `` `db`.`table` `` as its names (`None` for `*`).
+fn object_of(object: &str) -> Option<(Option<String>, Option<String>)> {
+    let (db, rest) = name_of(object)?;
+    let rest = rest.strip_prefix('.')?;
+    let (table, rest) = name_of(rest)?;
+    rest.is_empty().then_some((db, table))
+}
+
+/// A leading `*`, `` `name` `` (a `` ` `` doubled inside) or bare name, and what follows it.
+fn name_of(s: &str) -> Option<(Option<String>, &str)> {
+    if let Some(rest) = s.strip_prefix('*') {
+        return Some((None, rest));
+    }
+    if let Some(body) = s.strip_prefix('`') {
+        let mut name = String::new();
+        let mut chars = body.char_indices().peekable();
+        while let Some((i, c)) = chars.next() {
+            if c == '`' {
+                if chars.peek().is_some_and(|(_, n)| *n == '`') {
+                    chars.next();
+                    name.push('`');
+                    continue;
+                }
+                return Some((Some(name), &body[i + 1..]));
+            }
+            name.push(c);
+        }
+        return None;
+    }
+    let end = s.find('.').unwrap_or(s.len());
+    let name = &s[..end];
+    (!name.is_empty() && !name.contains(char::is_whitespace)).then(|| (Some(name.to_owned()), &s[end..]))
+}
+
+/// Whether a grant's database `pattern` takes `name`: `%` any run, `_` any one character, `\` the
+/// next character itself.
+fn like(pattern: &str, name: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let n: Vec<char> = name.chars().collect();
+    // can[j]: the pattern so far takes the first j characters of the name.
+    let mut can = vec![false; n.len().saturating_add(1)];
+    if let Some(first) = can.first_mut() {
+        *first = true;
+    }
+    let mut i = 0;
+    while let Some(&c) = p.get(i) {
+        let mut next = vec![false; can.len()];
+        let (literal, step) = match c {
+            '\\' => (Some(p.get(i + 1).copied().unwrap_or('\\')), 2),
+            '%' => {
+                let mut any = false;
+                for (j, slot) in next.iter_mut().enumerate() {
+                    any = any || can.get(j).copied().unwrap_or(false);
+                    *slot = any;
+                }
+                can = next;
+                i += 1;
+                continue;
+            }
+            '_' => (None, 1),
+            c => (Some(c), 1),
+        };
+        for j in 0..n.len() {
+            if can.get(j).copied().unwrap_or(false) && literal.is_none_or(|l| n.get(j) == Some(&l)) {
+                if let Some(slot) = next.get_mut(j + 1) {
+                    *slot = true;
+                }
+            }
+        }
+        can = next;
+        i += step;
+    }
+    can.last().copied().unwrap_or(false)
 }
 
 /// The table a `mysqldump --verbose` or `mariadb-dump --verbose` line says it now dumps
@@ -337,11 +541,66 @@ mod tests {
         cmd.args.iter().map(|a| a.to_str().unwrap().to_owned()).collect()
     }
 
+    fn grants(lines: &[&str]) -> Vec<String> {
+        lines.iter().map(|l| (*l).to_owned()).collect()
+    }
+
+    /// What `SHOW GRANTS` lets the account read: every kind with `ALL` or the right on `*.*` or
+    /// the database (a pattern too); each kind it lacks, with the right named.
+    #[test]
+    fn my_rights_from_show_grants() {
+        use crate::tools::{ToolFamily::*, Version};
+        let v = |major, minor, patch| Version { major, minor, patch };
+        let missing = |g: &[&str], family, server, masking| my_rights(&grants(g), "shop_1", family, server, masking).missing;
+        let root = ["GRANT ALL PRIVILEGES ON *.* TO `root`@`%` WITH GRANT OPTION"];
+        assert_eq!(missing(&root, Mysql, v(8, 0, 40), true), []);
+        assert_eq!(missing(&root, Mariadb, v(11, 8, 2), false), []);
+        let ro = ["GRANT USAGE ON *.* TO `ro`@`%`", "GRANT SELECT, SHOW VIEW, LOCK TABLES ON `shop_1`.* TO `ro`@`%`"];
+        assert_eq!(
+            missing(&ro, Mysql, v(8, 0, 40), true),
+            [
+                (MyObjects::Events, "EVENT"),
+                (MyObjects::Routines, "SHOW_ROUTINE"),
+                (MyObjects::Triggers, "TRIGGER"),
+                (MyObjects::MaskingPolicies, "SELECT on mysql.column_masking_policy")
+            ]
+        );
+        assert_eq!(missing(&ro, Mariadb, v(10, 11, 8), false)[1], (MyObjects::Routines, "SELECT on mysql.proc"));
+        assert_eq!(missing(&ro, Mysql, v(5, 7, 44), false)[1], (MyObjects::Routines, "SELECT on mysql.proc"));
+        // A pattern takes the database; `\_` is an underscore only; a table grant is not the database's.
+        let pattern = ["GRANT EVENT, TRIGGER, EXECUTE ON `shop\\_%`.* TO `u`@`%`", "GRANT SELECT ON `mysql`.`proc` TO `u`@`%`"];
+        assert_eq!(missing(&pattern, Mysql, v(8, 0, 40), false), []);
+        assert_eq!(missing(&pattern, Mariadb, v(10, 11, 8), false), []);
+        let other = ["GRANT EVENT, TRIGGER ON `shopx1`.* TO `u`@`%`", "GRANT TRIGGER ON `shop_1`.`t` TO `u`@`%`"];
+        assert_eq!(my_rights(&grants(&other), "shop_1", Mysql, v(8, 0, 40), false).missing.len(), 3);
+        // An unescaped `_` in a grant is any one character, as the server reads it.
+        assert_eq!(my_rights(&grants(&["GRANT EVENT ON `shop_1`.* TO `u`@`%`"]), "shopx1", Mysql, v(8, 0, 40), false).missing.len(), 2);
+        // Global SELECT or SHOW_ROUTINE shows MySQL 8's routines; roles' lines are not read.
+        let global =
+            ["GRANT SELECT, EVENT, TRIGGER ON *.* TO `u`@`%`", "GRANT `r`@`%` TO `u`@`%`", "GRANT EXECUTE ON PROCEDURE `shop_1`.`p` TO `u`@`%`"];
+        assert_eq!(missing(&global, Mysql, v(8, 0, 40), true), []);
+        assert_eq!(missing(&["GRANT SHOW_ROUTINE,EVENT,TRIGGER ON *.* TO `u`@`%`"], Mysql, v(8, 4, 0), false), []);
+        assert_eq!(missing(&["nothing dbee reads"], Mysql, v(8, 0, 40), false).len(), 3);
+    }
+
+    /// What the account may not read is not asked for: no `--events`, no `--routines`,
+    /// `--skip-triggers`, and `--skip-masking-policies` only for `mysqldump` 26 and newer.
+    #[test]
+    fn left_out_kinds_are_not_asked_for() {
+        let all = vec![MyObjects::Events, MyObjects::Routines, MyObjects::Triggers, MyObjects::MaskingPolicies];
+        let e = MyExport { what: What::Both, tables: Vec::new(), leave_out: all };
+        let args = my_args(ToolFamily::Mysql, 26, &e, None);
+        assert!(args.contains(&"--skip-masking-policies".to_owned()) && args.contains(&"--skip-triggers".to_owned()), "{args:?}");
+        assert!(!args.iter().any(|a| a == "--events" || a == "--routines" || a == "--triggers"), "{args:?}");
+        assert!(!my_args(ToolFamily::Mysql, 8, &e, None).contains(&"--skip-masking-policies".to_owned()));
+        assert!(!my_args(ToolFamily::Mariadb, 13, &e, None).contains(&"--skip-masking-policies".to_owned()));
+    }
+
     /// The whole database with its routines and events; no `--databases`, so no `CREATE
     /// DATABASE` or `USE`; MySQL's own flags only for MySQL's tools; names after `--`.
     #[test]
     fn mysql_family_args_per_family_and_what() {
-        let whole = MyExport { what: What::Both, tables: Vec::new() };
+        let whole = MyExport { what: What::Both, tables: Vec::new(), leave_out: Vec::new() };
         let common = ["--plugin-dir=/x/lib/plugin", "--verbose", "--single-transaction", "--default-character-set=utf8mb4", "--hex-blob"];
         let mysql: Vec<&str> = common
             .iter()
@@ -357,10 +616,10 @@ mod tests {
         assert_eq!(my_args(ToolFamily::Mysql, 5, &whole, None), five);
         let maria: Vec<&str> = common.iter().copied().chain(["--routines", "--events", "--triggers", "--", "shop"]).collect();
         assert_eq!(my_args(ToolFamily::Mariadb, 13, &whole, None), maria);
-        let picked = MyExport { what: What::Data, tables: vec!["--xml".into(), "a b".into()] };
+        let picked = MyExport { what: What::Data, tables: vec!["--xml".into(), "a b".into()], leave_out: Vec::new() };
         let args = my_args(ToolFamily::Mariadb, 13, &picked, None);
         assert_eq!(args[args.len() - 6..], ["--no-create-info", "--skip-triggers", "--", "shop", "--xml", "a b"]);
-        let structure = MyExport { what: What::Structure, tables: vec!["t".into()] };
+        let structure = MyExport { what: What::Structure, tables: vec!["t".into()], leave_out: Vec::new() };
         assert!(my_args(ToolFamily::Mysql, 8, &structure, None).ends_with(&[
             "--no-data".into(),
             "--triggers".into(),
@@ -377,7 +636,7 @@ mod tests {
     /// standard output from it.
     #[test]
     fn result_file_replaces_standard_output() {
-        let whole = MyExport { what: What::Both, tables: Vec::new() };
+        let whole = MyExport { what: What::Both, tables: Vec::new(), leave_out: Vec::new() };
         let args = my_args(ToolFamily::Mysql, 26, &whole, Some(Path::new("C:\\out\\x.sql.part")));
         assert_eq!(args[args.len() - 3..], ["--result-file=C:\\out\\x.sql.part", "--", "shop"]);
     }

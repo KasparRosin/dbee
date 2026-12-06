@@ -145,6 +145,120 @@ fn a_connection_without_a_database_picks_none() {
     assert!(dialog["databases"].as_array().unwrap().contains(&json!("shop")), "{dialog}");
 }
 
+// ---- What the account may read ----------------------------------------------------------------
+
+/// Drops what an earlier run of these tests left on `server`: databases `m4b_obj%` and
+/// `m4b_back%`, accounts `m4b_ro%`.
+fn drop_rights_leftovers(server: &Server) {
+    let list = |sql: &str| dbee_testkit::mysql(server, sql).unwrap_or_default().lines().map(str::to_owned).collect::<Vec<_>>();
+    for db in list("SELECT SCHEMA_NAME FROM information_schema.SCHEMATA WHERE SCHEMA_NAME LIKE 'm4b\\_obj%' OR SCHEMA_NAME LIKE 'm4b\\_back%'") {
+        let _ = dbee_testkit::mysql(server, &format!("DROP DATABASE IF EXISTS `{db}`"));
+    }
+    for user in list("SELECT user FROM mysql.user WHERE user LIKE 'm4b\\_ro%'") {
+        let _ = dbee_testkit::mysql(server, &format!("DROP USER IF EXISTS '{user}'@'%'"));
+    }
+}
+
+/// A database `m4b_obj_<unique>` on `server` with a table, a trigger on it, a procedure and an
+/// event; and an account `m4b_ro_<unique>` that may read its tables only (no EVENT, no TRIGGER,
+/// nothing that shows routines). Dropped at the end.
+fn objects_db(server: &Server) -> (String, String, dbee_testkit::DropAtEnd<'_>) {
+    drop_rights_leftovers(server);
+    let (db, user) = (dbee_testkit::unique("m4b_obj"), dbee_testkit::unique("m4b_ro"));
+    let back = format!("m4b_back_{}", &db["m4b_obj_".len()..]);
+    let guard = dbee_testkit::DropAtEnd::new(
+        server,
+        [format!("DATABASE IF EXISTS `{db}`"), format!("DATABASE IF EXISTS `{back}`"), format!("USER IF EXISTS '{user}'@'%'")],
+    );
+    let sql = format!(
+        "CREATE DATABASE `{db}`; USE `{db}`; CREATE TABLE t (id INT PRIMARY KEY, n INT); INSERT INTO t VALUES (1, 1); \
+         CREATE TRIGGER t_bump BEFORE INSERT ON t FOR EACH ROW SET NEW.n = NEW.n + 1; \
+         CREATE PROCEDURE p_count() SELECT COUNT(*) FROM t; \
+         CREATE EVENT e_tick ON SCHEDULE EVERY 1 DAY DISABLE DO DELETE FROM t WHERE id < 0; \
+         CREATE USER '{user}'@'%' IDENTIFIED BY '{}'; GRANT SELECT, SHOW VIEW, LOCK TABLES ON `{db}`.* TO '{user}'@'%'",
+        pw()
+    );
+    dbee_testkit::mysql(server, &sql).unwrap();
+    (db, user, guard)
+}
+
+/// The triggers, routines and events of `db` on `server`, as `[triggers, routines, events]`.
+fn objects_in(server: &Server, db: &str) -> [u64; 3] {
+    let count = |table: &str, column: &str| {
+        dbee_testkit::mysql(server, &format!("SELECT COUNT(*) FROM information_schema.{table} WHERE {column} = '{db}'"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap()
+    };
+    [count("TRIGGERS", "TRIGGER_SCHEMA"), count("ROUTINES", "ROUTINE_SCHEMA"), count("EVENTS", "EVENT_SCHEMA")]
+}
+
+/// The family's own client of the dev image, loading `file` into `db` on `server` as root.
+fn load_with_client(server: &Server, db: &str, file: &Path) {
+    let (name, extra): (&str, &[&str]) = match server.kind {
+        Kind::MariaDb => ("mariadb", &["--skip-ssl-verify-server-cert"]),
+        _ => ("mysql", &[]),
+    };
+    let client = require_tool!(dbee_testkit::on_path(name), name);
+    let out = std::process::Command::new(client)
+        .env("MYSQL_PWD", pw())
+        .args(["--host=127.0.0.1", &format!("--port={}", server.port), "--user=root", "--default-character-set=utf8mb4", "--batch"])
+        .args(extra)
+        .arg(db)
+        .stdin(std::fs::File::open(file).unwrap())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{name} {db} < {}: {}", file.display(), String::from_utf8_lossy(&out.stderr));
+}
+
+/// A whole export holds the database's triggers, routines and events, and loads back with the
+/// family's own client into a new database with all three. An account without the rights to read
+/// them gets a file without them and a warning for each, naming the right: never a failure.
+#[test]
+fn routines_events_and_triggers_or_a_warning_for_each() {
+    let db = require_testdb!();
+    require_tools();
+    let _one = serial();
+    for name in ["mysql80", "mariadbnew"] {
+        let server = db.server(name).unwrap();
+        let (objects, user, _drop) = objects_db(server);
+        // Root: every kind, loaded back.
+        let mut s = direct(server, SslMode::Prefer, None);
+        let path = out_dir(&s).join(format!("{name}-all.sql"));
+        let done =
+            s.run_blocking("database.export", json!({ "path": path, "database": objects }), T).unwrap_or_else(|e| panic!("{name}: {e} {}", e.data()));
+        assert_eq!(done["warnings"], json!([]), "{name}: {done}");
+        let text = std::fs::read_to_string(&path).unwrap();
+        for what in ["t_bump", "p_count", "e_tick"] {
+            assert!(text.contains(what), "{name}: no {what} in the file");
+        }
+        let back = format!("m4b_back_{}", &objects["m4b_obj_".len()..]);
+        dbee_testkit::mysql(server, &format!("CREATE DATABASE `{back}`")).unwrap();
+        load_with_client(server, &back, &path);
+        assert_eq!(objects_in(server, &back), [1, 1, 1], "{name}: loaded back");
+        // The account without the rights.
+        let mut s = session();
+        let config = ConnectionConfig { user: user.clone(), database: objects.clone(), ..config(server, SslMode::Prefer, None) };
+        let id = save(&mut s, config, Some(pw()));
+        open(&mut s, json!({ "id": id }));
+        let path = out_dir(&s).join(format!("{name}-ro.sql"));
+        let done = s.run_blocking("database.export", json!({ "path": path }), T).unwrap_or_else(|e| panic!("{name}: {e} {}", e.data()));
+        let warnings = done["warnings"].as_array().unwrap_or_else(|| panic!("{name}: {done}"));
+        let codes: Vec<&str> = warnings.iter().map(|w| w["code"].as_str().unwrap()).collect();
+        // `mysqldump` 26 also reads masking policies, from a table the account may not read.
+        let mut expected = vec!["eventsLeftOut", "routinesLeftOut", "triggersLeftOut"];
+        if name == "mysql80" {
+            expected.push("maskingPoliciesLeftOut");
+        }
+        assert_eq!(codes, expected, "{name}: {done}");
+        assert!(warnings[0]["message"].as_str().unwrap().contains("EVENT"), "{name}: {done}");
+        assert!(warnings[2]["message"].as_str().unwrap().contains("TRIGGER"), "{name}: {done}");
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("CREATE TABLE `t`") && !text.contains("t_bump") && !text.contains("p_count") && !text.contains("e_tick"), "{name}");
+    }
+}
+
 /// Every MySQL-family server, directly, in each TLS mode: the dialog, the progress and the result
 /// count the database's tables (not the server's), and the file is a whole dump. MySQL 5.7 in a
 /// TLS mode is refused in the driver's words: its image offers only ciphers rustls lacks.

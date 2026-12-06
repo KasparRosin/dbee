@@ -89,6 +89,8 @@ pub(super) fn start(s: &mut Session, plan: Plan) -> Result<Outcome, EngineError>
         // The control connection a cancel ends the backend from: opened only then, so with a stop
         // of its own.
         Export::Pg(_) => Some(open_side_connection(s, plan.connection, Purpose::Browse, Arc::new(Stop::default()))?),
+        // The connection that reads what the account may read, unless only rows are dumped.
+        Export::My(ref e) if e.what != What::Data => Some(open_side_connection(s, plan.connection, Purpose::Browse, Arc::new(Stop::default()))?),
         // The connection the dump reads through.
         Export::Sqlite => Some(open_side_connection(s, plan.connection, Purpose::Transfer, Arc::clone(&stop))?),
         Export::My(_) => None,
@@ -152,7 +154,7 @@ async fn export(
         Export::Pg(e) => e.clone(),
         Export::My(e) => {
             let e = e.clone();
-            return super::my_export::run(plan, e, tool, run, stop, progress).await;
+            return super::my_export::run(plan, e, tool, run, stop, progress, control).await;
         }
         Export::Sqlite => return Err(internal("SQLite needs no tool").into()),
     };
@@ -521,6 +523,7 @@ pub(super) fn my_export(what: Option<&str>, tables: Option<Vec<dbee_core::TableR
             _ => What::Both,
         },
         tables: tables.unwrap_or_default().into_iter().map(|t| t.name).collect(),
+        leave_out: Vec::new(),
     }
 }
 
