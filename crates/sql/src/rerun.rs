@@ -81,6 +81,8 @@ const PG_OUTSIDE: &[&str] = &[
     "pg_copy_logical_replication_slot",
     "pg_replication_slot_advance",
     "pg_logical_emit_message",
+    "pg_logical_slot_get_changes",
+    "pg_logical_slot_get_binary_changes",
     "pg_log_backend_memory_contexts",
     "pg_backup_start",
     "pg_backup_stop",
@@ -465,6 +467,8 @@ mod tests {
             "SELECT pg_cancel_backend(42)",
             "SELECT lo_unlink(42)",
             "SELECT a FROM t WHERE pg_advisory_lock(a) IS NOT NULL",
+            "SELECT * FROM pg_logical_slot_get_changes('s', NULL, NULL)",
+            "SELECT * FROM pg_catalog.pg_logical_slot_get_binary_changes('s', NULL, NULL)",
         ] {
             assert_eq!(verdict(Dialect::Postgres, sql), ChangesData, "{sql}");
             assert_eq!(verdict(Dialect::MySql, sql), Reads, "{sql}");
