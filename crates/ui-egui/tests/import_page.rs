@@ -823,3 +823,103 @@ fn the_key_on_is_drawn_in_the_key_colour_and_read_as_comes_first() {
     assert_eq!(rings_in(&ui, ui.drawn("newtable-key-1")), [t.text_faint], "`product`, not the key");
     assert!(ui.drawn("import-delimiter").bottom() <= ui.drawn("newtable-name").top(), "DELIMITER above TABLE");
 }
+
+// ---- The keyboard ---------------------------------------------------------------------------
+
+/// The widget that has the keyboard, by its automation id (empty when none has it).
+fn focused_id(ui: &mut Ui) -> String {
+    let all = ui.inspect()["automation"].as_array().cloned().unwrap_or_default();
+    all.iter().find(|t| t["focused"] == true).and_then(|t| t["id"].as_str().map(str::to_owned)).unwrap_or_default()
+}
+
+/// Presses `key` and returns the id of the widget that has the keyboard then.
+fn press(ui: &mut Ui, key: &str) -> String {
+    ui.key(key);
+    ui.frame();
+    ui.frame();
+    focused_id(ui)
+}
+
+/// Tab from where the keyboard is until `id` has it, at most `most` times: the ids passed.
+fn tab_to(ui: &mut Ui, id: &str, most: usize) -> Vec<String> {
+    let mut trail = Vec::new();
+    while trail.last().map(String::as_str) != Some(id) && trail.len() < most {
+        trail.push(press(ui, "Tab"));
+    }
+    assert_eq!(trail.last().map(String::as_str), Some(id), "Tab reaches `{id}`: {trail:?}");
+    trail
+}
+
+/// The import page opens with the keyboard on FILE; by keys alone the same-key choice is
+/// answered (Tab to it, Space) and IMPORT is reached by Tab and run with Enter.
+#[test]
+fn the_import_page_is_driven_by_keys_alone() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = on_orders(db);
+    ui.execute("test.fakeTransfer", json!({ "preview": "table", "ms": 300 }));
+    file_menu(&mut ui, "table.import");
+    ui.until("the import page", |ui| ui.tag("import-file").is_some());
+    ui.frame();
+    assert_eq!(focused_id(&mut ui), "import-file", "the keyboard starts on FILE");
+    let path = ui.home.home.join("prices.csv");
+    std::fs::write(&path, "id;product;price;valid_from;note\n1;Coffee;3,50;01.03.2026;house blend\n").unwrap();
+    ui.text(&path.display().to_string());
+    ui.key("Enter");
+    ui.frame();
+    ui.until("the draft", |ui| ui.tag("import-grid").is_some() && ui.document()["import"]["previewing"].is_null());
+    ui.frame();
+    ui.focus("import-file");
+    let trail = tab_to(&mut ui, "import-same-key-stop", 40);
+    assert!(!trail.contains(&"import-run".to_owned()), "IMPORT is off until answered, so Tab passes it: {trail:?}");
+    press(&mut ui, "Space");
+    assert_eq!(ui.value("import-same-key"), json!("stop"), "Space chose STOP");
+    tab_to(&mut ui, "import-run", 40);
+    ui.key("Enter");
+    ui.frame();
+    ui.until("the import started", |ui| ui.tag("import-run").is_none_or(|t| t["value"]["state"] != "ready"));
+}
+
+/// The new-table page opens with the keyboard on FILE, and IMPORT is reached by Tab past every
+/// COLUMNS row and run with Enter, also at 640 × 420.
+#[test]
+fn the_new_table_page_reaches_import_by_tab() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = on_orders(db);
+    ui.execute("test.fakeTransfer", json!({ "preview": "newTable", "ms": 300 }));
+    ui.execute("schema.importNewTable", json!({ "schema": "shop", "dialog": true }));
+    ui.frame();
+    ui.until("the new-table page", |ui| ui.tag("import-file").is_some());
+    ui.frame();
+    assert_eq!(focused_id(&mut ui), "import-file", "the keyboard starts on FILE");
+    drop(ui);
+    let mut ui = small_new_table_page(db);
+    ui.focus("import-file");
+    let trail = tab_to(&mut ui, "import-run", 80);
+    assert!(trail.contains(&"newtable-name".to_owned()), "TABLE's name on the way: {trail:?}");
+    let run = ui.drawn("import-run");
+    assert!(run.height() >= 27.0 && run.bottom() <= 420.0, "IMPORT in view: {run:?}");
+    ui.key("Enter");
+    ui.frame();
+    ui.until("the import started", |ui| ui.tag("import-run").is_none_or(|t| t["value"]["state"] != "ready"));
+}
+
+/// The new-table page at 640 × 420 with a file read through the armed new-table draft.
+fn small_new_table_page(db: &dbee_testkit::TestDb) -> Ui {
+    let mut ui = Ui::connected_in(db, egui::vec2(640.0, 420.0));
+    ui.open("shop", "orders");
+    ui.until("the page", |ui| ui.table()["loading"].is_null());
+    ui.execute("test.fakeTransfer", json!({ "preview": "newTable", "ms": 300 }));
+    ui.execute("schema.importNewTable", json!({ "schema": "shop", "dialog": true }));
+    ui.frame();
+    ui.until("the new-table page", |ui| ui.tag("import-file").is_some());
+    let path = ui.home.home.join("prices.csv");
+    std::fs::write(&path, "id;product;price;valid_from;note\n1;Coffee;3,50;01.03.2026;house blend\n").unwrap();
+    ui.focus("import-file");
+    ui.ctrl("A");
+    ui.text(&path.display().to_string());
+    ui.key("Enter");
+    ui.frame();
+    ui.until("the draft", |ui| ui.tag("newtable-columns").is_some() && ui.document()["import"]["previewing"].is_null());
+    ui.frame();
+    ui
+}

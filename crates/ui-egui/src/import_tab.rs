@@ -102,6 +102,8 @@ pub(crate) struct Page {
     names: Vec<String>,
     /// The file TABLE and the NAMEs were typed for: another file starts again on the engine's names.
     named_for: Option<std::path::PathBuf>,
+    /// The page has been drawn once with the pointer at rest: the keyboard was put on an empty FILE.
+    focused: bool,
 }
 
 /// One table column as the FROM row shows it.
@@ -520,6 +522,14 @@ pub(crate) fn show(app: &mut DbeeApp, ui: &mut egui::Ui, id: TabId) -> bool {
                 let r =
                     ui.add(Input::data(&mut page.file).error(page.file_error.is_some()).desired_width(w).id(egui::Id::new(("import-file", id.0))));
                 tags.tag_value("import-file", &r, page.file.as_str());
+                // A new page starts on FILE. Not in a frame with a press: egui gives the keyboard
+                // up there for the click elsewhere.
+                if !page.focused && !ui.input(|i| i.pointer.any_pressed() || i.pointer.any_click()) {
+                    page.focused = true;
+                    if page.file.is_empty() {
+                        r.request_focus();
+                    }
+                }
                 enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 ui.add_space(BUTTON_GAP);
                 let c = ui.add(BoxButton::outline("Choose"));

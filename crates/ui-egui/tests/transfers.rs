@@ -2146,6 +2146,96 @@ fn the_import_dialogs_text_follows_into_and_name_is_in_view() {
     assert!(text.as_str().is_some_and(|t| t.starts_with("Into dbee on pg14, ")), "{text}");
 }
 
+/// `id`'s whole line shows above the dialog's buttons and their gap (tags are clipped to what
+/// shows, so a line cut by the body's edge is shorter than it is).
+fn above_the_buttons(ui: &mut Ui, id: &str, line: f32) {
+    let (r, ok) = (rect(ui, id), rect(ui, "dialog-ok"));
+    assert!(r.height() >= line - 1.0, "`{id}` whole, not {:.1} px of it: {r:?}", r.height());
+    assert!(r.bottom() <= ok.top() - 20.0, "`{id}` above the buttons' gap: {r:?}, {ok:?}");
+}
+
+/// Import Database… at 640 × 420: a refused file says why above the buttons; REPLACE chosen
+/// brings its sentence and what is kept into view, and REPLACE is on only once they show.
+#[test]
+fn what_import_database_must_say_is_in_view_in_the_small_window() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = Ui::connected_in(db, egui::vec2(640.0, 420.0));
+    ui.execute("test.fakeTransfer", json!({ "facts": "mismatch" }));
+    import_dialog(&mut ui, "other.sql");
+    above_the_buttons(&mut ui, "dialog-file-error", 16.0);
+    ui.key("Escape");
+    ui.frame();
+    ui.execute("test.fakeTransfer", json!({}));
+    import_dialog(&mut ui, "shop.sql");
+    ui.click("dialog-into-replace");
+    ui.until("REPLACE on", |ui| enabled(ui, "dialog-ok"));
+    above_the_buttons(&mut ui, "dialog-replace-sentence", 32.0);
+    above_the_buttons(&mut ui, "dialog-replace-kept", 16.0);
+}
+
+/// The widget that has the keyboard, by its automation id (empty when none has it).
+fn focused_id(ui: &mut Ui) -> String {
+    let all = ui.inspect()["automation"].as_array().cloned().unwrap_or_default();
+    all.iter().find(|t| t["focused"] == true).and_then(|t| t["id"].as_str().map(str::to_owned)).unwrap_or_default()
+}
+
+/// Presses `key` and returns the id of the widget that has the keyboard then.
+fn press(ui: &mut Ui, key: &str) -> String {
+    ui.key(key);
+    ui.frame();
+    ui.frame();
+    focused_id(ui)
+}
+
+/// Import Database… by keys alone: the keyboard starts on FILE, a typed path is read, Tab goes
+/// in reading order (CHOOSE, INTO's segments, NAME, the check box, CANCEL, then the main
+/// button), Space chooses, and Enter on IMPORT runs it.
+#[test]
+fn import_database_is_driven_by_keys_alone() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = on_orders(db);
+    ui.execute("test.fakeTransfer", json!({ "ms": 300 }));
+    menu(&mut ui, "File", "database.import");
+    ui.until("the import dialog", |ui| ui.tag("dialog-file").is_some());
+    assert_eq!(focused_id(&mut ui), "dialog-file");
+    let path = ui.home.home.join("shop.sql");
+    std::fs::write(&path, b"-- a dump\n").unwrap();
+    ui.text(&path.display().to_string());
+    ui.until("the file read", |ui| ui.tag("dialog-file-facts").is_some_and(|t| t["value"] != "reading"));
+    assert_eq!(press(&mut ui, "Tab"), "dialog-choose");
+    assert_eq!(press(&mut ui, "Tab"), "dialog-into-new");
+    press(&mut ui, "Space");
+    assert_eq!(ui.value("dialog-into"), json!("new"), "Space chose NEW DATABASE");
+    let trail: Vec<String> = (0..5).map(|_| press(&mut ui, "Tab")).collect();
+    assert_eq!(trail, ["dialog-into-replace", "dialog-name", "dialog-keep-owners", "dialog-cancel", "dialog-ok"], "reading order");
+    ui.key("Enter");
+    ui.frame();
+    ui.frame();
+    assert!(dialog(&mut ui).is_null(), "Enter on IMPORT ran it");
+}
+
+/// Export Database… by keys alone: Tab reaches EXPORT after CANCEL, and Enter on it runs.
+#[test]
+fn export_database_is_driven_by_keys_alone() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = on_orders(db);
+    ui.execute("test.fakeTransfer", json!({ "ms": 300 }));
+    database_dialog(&mut ui);
+    let path = ui.home.home.join("shop.dump");
+    type_file(&mut ui, &path);
+    ui.focus("dialog-file");
+    let mut trail = Vec::new();
+    while trail.last().map(String::as_str) != Some("dialog-ok") && trail.len() < 40 {
+        trail.push(press(&mut ui, "Tab"));
+    }
+    assert_eq!(trail.last().map(String::as_str), Some("dialog-ok"), "EXPORT reached by Tab: {trail:?}");
+    assert_eq!(trail.iter().rev().nth(1).map(String::as_str), Some("dialog-cancel"), "CANCEL, then EXPORT: {trail:?}");
+    ui.key("Enter");
+    ui.frame();
+    ui.frame();
+    assert!(dialog(&mut ui).is_null(), "Enter on EXPORT ran it");
+}
+
 /// `ui.inspect` names the widget that has the keyboard (`focused: true`), so a client can follow
 /// the Tab order.
 #[test]

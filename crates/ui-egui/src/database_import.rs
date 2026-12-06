@@ -54,6 +54,9 @@ const NEW_HOVER: &str = "Makes a new database and imports the file into it. The 
 const CHOOSE_INTO: &str = "Choose where the file goes.";
 const CHOOSE_FILE: &str = "Choose a file to import.";
 const NO_NAME: &str = "A name can't be empty.";
+/// Why REPLACE is off until its sentence has shown whole: in a short window it may stand below
+/// the body's fold.
+const READ_FIRST: &str = "Read what REPLACE drops first: it is above.";
 /// The line under the list when a table is left out.
 const ONLY_TABLES: &str = "Only tables: views, functions and other objects are left out.";
 /// In place of TABLES for an archive whose table list dbee can't read.
@@ -103,6 +106,9 @@ pub(crate) struct ImportForm {
     /// An interrupted replace of this database is listed (`State::leftovers`): REPLACE waits for
     /// its UNDO.
     pub(crate) interrupted: bool,
+    /// REPLACE's sentence and the line of what is kept have shown whole in the body's view once
+    /// since the file was read.
+    replace_read: bool,
 }
 
 impl ImportForm {
@@ -145,6 +151,7 @@ impl ImportForm {
             focused: false,
             tool_pick: ToolPick::default(),
             interrupted: false,
+            replace_read: false,
         }
     }
 
@@ -182,6 +189,7 @@ impl ImportForm {
         self.reading = job;
         self.facts = None;
         self.unread = None;
+        self.replace_read = false;
     }
 
     /// LOOK AGAIN: FILE is read again, and with it the tool it needs.
@@ -189,6 +197,7 @@ impl ImportForm {
         self.read = None;
         self.facts = None;
         self.unread = None;
+        self.replace_read = false;
         self.tables.clear();
         self.ticked.clear();
     }
@@ -538,8 +547,8 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut ImportForm, pickers: &mut pic
             let r = r.clone().hint(hover);
             tags.tag(tag, &r);
         }
-        // NEW DATABASE just chosen: NAME comes into view, also in a short window.
-        let to_name = into != form.into;
+        // INTO just chosen: NAME, or what REPLACE drops, comes into view, also in a short window.
+        let chosen_now = into != form.into;
         form.into = into;
         match form.into {
             Some("new") if form.sqlite() => {
@@ -564,7 +573,7 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut ImportForm, pickers: &mut pic
                 }
                 entered |= field.input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 tags.tag_value("dialog-name", &field.input, form.name.as_str());
-                if to_name {
+                if chosen_now {
                     field.input.scroll_to_me(None);
                 }
             }
@@ -573,12 +582,20 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut ImportForm, pickers: &mut pic
                 let narrowed = form.narrowed().map(|t| t.len());
                 let facts = form.facts.clone().unwrap_or_default();
                 let sentence = replace_sentence(&facts, &form.database, narrowed);
-                let r = ui.add(egui::Label::new(sentence.job(t.text)).wrap());
-                tags.tag_value("dialog-replace-sentence", &r, sentence.to_string());
+                let said = ui.add(egui::Label::new(sentence.job(t.text)).wrap());
+                tags.tag_value("dialog-replace-sentence", &said, sentence.to_string());
                 ui.add_space(FIELD_GAP);
                 let kept = if form.mysql() { KEPT_MYSQL } else { KEPT };
                 let r = ui.add(egui::Label::new(Text::Small.rich(kept).color(t.text_muted)).wrap());
                 tags.tag_value("dialog-replace-kept", &r, kept);
+                // REPLACE just chosen: what it drops comes into view, also in a short window,
+                // and REPLACE waits until it has shown whole.
+                if chosen_now {
+                    r.scroll_to_me(None);
+                }
+                if ui.clip_rect().contains_rect(said.rect.union(r.rect)) {
+                    form.replace_read = true;
+                }
             }
             None => {}
         }
@@ -618,7 +635,7 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut ImportForm, pickers: &mut pic
         if !first {
             tool_part(ui, &says, false, tags, &mut asked);
         }
-        buttons[0].enabled = form.off().is_none() && says.off.is_none();
+        buttons[0].enabled = form.off().is_none() && says.off.is_none() && (!replace || form.replace_read);
     });
     shown_dialog = shown_dialog.buttons([main, Button::outline("Cancel", "dialog-cancel")]);
     if !replace {
@@ -628,7 +645,7 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut ImportForm, pickers: &mut pic
     if let Some(r) = &shown.text {
         tags.tag_value_as("dialog-text", r, text.to_string(), true);
     }
-    let why_off = form.off().or_else(|| says.off.clone());
+    let why_off = form.off().or_else(|| says.off.clone()).or_else(|| (replace && !form.replace_read).then(|| READ_FIRST.to_owned()));
     for (button, r) in &shown.buttons {
         let r = match (&why_off, button.tag) {
             (Some(why), "dialog-ok") => r.clone().hint_disabled(why.as_str()),
