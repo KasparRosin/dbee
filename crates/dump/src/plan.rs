@@ -201,8 +201,10 @@ mod tests {
     }
 
     /// The drops of what a whole dump makes are each once, in the order of the statement that
-    /// first makes each (a view made twice, as pg_dump writes a view in a loop of views); the
-    /// first object whose drop is not written is named.
+    /// first makes each; a view made twice (as pg_dump writes a view in a loop of views: a dummy,
+    /// then `CREATE OR REPLACE VIEW`) is made its dummy again at its second place, as `pg_dump
+    /// --clean` does, so that what it reads can be dropped before it; the first object whose drop
+    /// is not written is named.
     #[test]
     fn the_drops_of_a_whole_dump_once_each_in_file_order() {
         let text = "CREATE SCHEMA sc;\nCREATE TABLE sc.t (id integer);\nCREATE VIEW sc.v AS SELECT 1 AS a;\n\
@@ -215,6 +217,7 @@ mod tests {
                 "DROP SCHEMA IF EXISTS \"sc\";",
                 "DROP TABLE IF EXISTS \"sc\".\"t\";",
                 "DROP VIEW IF EXISTS \"sc\".\"v\";",
+                "CREATE OR REPLACE VIEW sc.v AS SELECT 1 AS a;",
                 "ALTER TABLE IF EXISTS ONLY \"sc\".\"t\" DROP CONSTRAINT IF EXISTS \"t_pkey\";",
             ]
         );

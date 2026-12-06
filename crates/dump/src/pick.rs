@@ -347,6 +347,10 @@ mod tests {
         assert_eq!((p.left_out.len(), p.left_out_count), (0, 0), "{:?}", p.left_out);
         let p = pick(&toc, &[("sc", "p")]).unwrap();
         assert_eq!(p.left_out_count, 0, "{:?}", p.left_out);
+        // A policy of the unpicked sc.c that reads the picked sc.p is sc.c's, not sc.p's.
+        toc.push(e(23, "POLICY", "sc", "c reads_p", &[7, 4]));
+        let p = pick(&toc, &[("sc", "p")]).unwrap();
+        assert_eq!(p.left_out_count, 0, "{:?}", p.left_out);
     }
 
     /// A foreign key comes only when both of its tables do.

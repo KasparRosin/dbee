@@ -4207,3 +4207,72 @@ fn a_file_rewritten_while_the_replace_waits_for_a_lock_is_refused() {
         }
     }
 }
+
+/// A dump made without --clean in which pg_dump makes a view twice (a dummy first, since a
+/// function returns the view's rows and the view reads the function): the replace answers OK, as
+/// the --clean dump of the same database does, and both are there afterwards.
+#[test]
+fn a_dump_without_drops_with_a_view_made_twice_replaces() {
+    require_testdb!();
+    for server in [pg14(), pgnew()] {
+        let setup = [
+            "CREATE SCHEMA sc",
+            "CREATE VIEW sc.v AS SELECT 1 AS x",
+            "CREATE FUNCTION sc.f() RETURNS SETOF sc.v LANGUAGE sql AS 'SELECT 2 AS x'",
+            "CREATE OR REPLACE VIEW sc.v AS SELECT x FROM sc.f() f",
+        ]
+        .map(String::from);
+        let (mut s, src, _gone) = source_database(server, &setup);
+        for extra in [&[][..], &["--clean", "--if-exists"][..]] {
+            let path = file(&s, &format!("twice-{}-{}.sql", server.name, extra.len()));
+            pg_dump_sc(server, &src, &path, extra);
+            let done = import(&mut s, json!({ "path": path, "into": "replace" }))
+                .unwrap_or_else(|e| panic!("{} {extra:?}: {e} [{}] {}", server.name, e.code(), e.data()));
+            assert_eq!(done["into"], "replace", "{}: {done}", server.name);
+            assert_eq!(psql_on(server, &src, "SELECT x FROM sc.v").trim(), "2", "{} {extra:?}", server.name);
+        }
+    }
+}
+
+/// A dump made without --clean that makes an ordered-set aggregate is refused by that kind
+/// (`useCleanFile`), before anything changes: dbee does not write its drop.
+#[test]
+fn a_dump_without_drops_with_an_ordered_set_aggregate_is_refused_by_its_kind() {
+    require_testdb!();
+    let server = pgnew();
+    let setup = [
+        "CREATE SCHEMA sc",
+        "CREATE TABLE sc.a (id int)",
+        "CREATE FUNCTION sc.osf(int[], int) RETURNS int LANGUAGE sql AS 'SELECT 1'",
+        "CREATE AGGREGATE sc.osa(ORDER BY int) (SFUNC = array_append, STYPE = int[], FINALFUNC = sc.osf, FINALFUNC_EXTRA)",
+    ]
+    .map(String::from);
+    let (mut s, src, _gone) = source_database(server, &setup);
+    let path = file(&s, "osa.sql");
+    pg_dump_sc(server, &src, &path, &[]);
+    let before = whole_of(server, &src);
+    let e = import_err(&mut s, json!({ "path": path, "into": "replace" }));
+    assert_eq!((e.code(), &e.data()["whatToDo"]["code"]), ("replaceRefused", &json!("useCleanFile")), "{e} {}", e.data());
+    assert!(e.to_string().contains("ordered-set aggregate"), "{e}");
+    assert_eq!(whole_of(server, &src), before);
+}
+
+/// A file of rows that sets more sequences than a replace checks is refused in words that say
+/// the limit, before anything changes.
+#[test]
+fn a_rows_file_setting_more_sequences_than_checked_says_the_limit() {
+    require_testdb!();
+    let server = pgnew();
+    let (mut s, src, _gone) = source_database(server, &["CREATE SCHEMA sc", "CREATE TABLE sc.t (id int)"].map(String::from));
+    let mut text = String::from("-- dbee rows export (PostgreSQL)\nINSERT INTO \"t\" (\"id\") VALUES (1);\n");
+    for i in 0..=dbee_dump::plan::ROWS_TABLES_MAX {
+        text.push_str(&format!("SELECT pg_catalog.setval('sc.s{i}', 1, true);\n"));
+    }
+    text.push_str("-- dbee rows export complete\n");
+    let path = file(&s, "many-sequences.sql");
+    std::fs::write(&path, text).unwrap();
+    let e = import_err(&mut s, json!({ "path": path, "into": "replace", "schema": "sc" }));
+    assert_eq!((e.code(), &e.data()["whatToDo"]["code"]), ("replaceRefused", &json!("exportInParts")), "{e} {}", e.data());
+    assert!(e.to_string().contains(&format!("more than {} sequences", dbee_dump::plan::ROWS_TABLES_MAX)), "{e}");
+    assert_eq!(rows_of(server, &src, "sc.t"), "", "nothing changed");
+}

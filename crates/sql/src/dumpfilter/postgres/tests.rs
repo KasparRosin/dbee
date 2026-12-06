@@ -1148,13 +1148,17 @@ fn the_drop_of_what_a_dump_without_clean_makes() {
     ] {
         assert_eq!(d(none), Ok(None), "{none}");
     }
+    // A quoted type name with a percent sign is a type of that name, not a type read from a table.
+    let quoted = d("CREATE FUNCTION sc.f(x a.\"p%c\") RETURNS integer LANGUAGE sql AS 'SELECT 1';");
+    assert!(quoted.as_ref().is_ok_and(|q| q.as_deref().is_some_and(|q| q.starts_with("DROP FUNCTION IF EXISTS") && q.contains("p%c"))), "{quoted:?}");
     for (sql, kind) in [
         ("CREATE OPERATOR sc.=== (LEFTARG = integer, RIGHTARG = integer, FUNCTION = int4eq);", "operator"),
         ("CREATE CAST (text AS sc.d) WITH FUNCTION sc.cf(text);", "cast"),
         ("CREATE EVENT TRIGGER e ON ddl_command_start EXECUTE FUNCTION sc.f();", "event trigger"),
         ("CREATE OPERATOR FAMILY sc.fam USING btree;", "operator family"),
         ("CREATE FOREIGN TABLE sc.ft (x integer) SERVER s;", "foreign table"),
-        ("CREATE AGGREGATE sc.pct(double precision ORDER BY double precision) (SFUNC = f, STYPE = internal);", "aggregate"),
+        ("CREATE AGGREGATE sc.pct(double precision ORDER BY double precision) (SFUNC = f, STYPE = internal);", "ordered-set aggregate"),
+        ("CREATE AGGREGATE sc.osa(ORDER BY integer) (SFUNC = array_append, STYPE = integer[], FINALFUNC = sc.osf, FINALFUNC_EXTRA);", "ordered-set aggregate"),
     ] {
         assert_eq!(d(sql), Err(kind.to_owned()), "{sql}");
     }
