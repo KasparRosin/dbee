@@ -3291,3 +3291,33 @@ fn a_whole_replace_names_what_goes_with_a_table_and_is_not_made_again() {
         }
     }
 }
+
+/// After a whole replace that changes a table's columns, its open tab shows the file's columns and
+/// rows, and refreshing it works: the catalog is read again before the tabs load.
+#[test]
+fn an_open_tab_shows_the_columns_a_whole_replace_made() {
+    require_testdb!();
+    for server in [pg14(), pgnew()] {
+        let setup = ["CREATE SCHEMA sc", "CREATE TABLE sc.t (id int PRIMARY KEY, a text, c int)", "INSERT INTO sc.t VALUES (1, 'file', 5)"];
+        let (mut s, src, _gone) = source_database(server, &setup.map(String::from));
+        let path = file(&s, &format!("columns-{}.sql", server.name));
+        pg_dump_sc(server, &src, &path, &["--clean"]);
+        for sql in ["ALTER TABLE sc.t DROP COLUMN c", "ALTER TABLE sc.t ADD COLUMN b text", "UPDATE sc.t SET a = 'old', b = 'bee'"] {
+            psql_on(server, &src, sql);
+        }
+        s.run_blocking("schema.refresh", json!({}), T).unwrap_or_else(|e| panic!("{}: {e}", server.name));
+        common::open_table(&mut s, "sc", "t");
+        let cells = |s: &mut TestSession| common::run(s, "table.read", json!({}))["rows"].clone();
+        assert_eq!(cells(&mut s), json!([["1", "old", "bee"]]), "{}", server.name);
+        s.run_blocking("database.import", json!({ "path": path, "into": "replace" }), T)
+            .unwrap_or_else(|e| panic!("{}: {e} [{}] {}", server.name, e.code(), e.data()));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while cells(&mut s) != json!([["1", "file", "5"]]) {
+            assert!(std::time::Instant::now() < deadline, "{}: the tab still shows {}", server.name, cells(&mut s));
+            let _ = s.pump();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        s.run_blocking("table.refresh", json!({}), T).unwrap_or_else(|e| panic!("{}: table.refresh: {e} [{}]", server.name, e.code()));
+        assert_eq!(cells(&mut s), json!([["1", "file", "5"]]), "{}", server.name);
+    }
+}
