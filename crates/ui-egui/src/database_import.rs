@@ -71,6 +71,7 @@ const OWNERS_PG: &str =
 const OWNERS_NONE: &str = "This file names no owners or grants.";
 const OWNERS_MYSQL: &str = "Off: new views, routines and triggers get you as their definer. On: the file's definers, which must exist here, and your login needs the privilege to create objects for them.";
 const OWNERS_REPLACE: &str = "What the file replaces keeps the owners and grants it has here.";
+const OWNERS_REPLACE_PG: &str = "What the file replaces is made again as you: its owners and grants here are not kept.";
 /// NAME's width, and SCHEMA's.
 const NAME_W: f32 = 240.0;
 /// The rows ROWS DELETED shows before it scrolls, and in a short window.
@@ -321,7 +322,7 @@ impl ImportForm {
             Ok(facts) => {
                 // The engine's schema is SCHEMA's for the first read of a file; after that SCHEMA
                 // is only ever what the user picked.
-                if let Some(said) = facts["replaces"]["schema"].as_str().filter(|_| self.schema.is_none()) {
+                if let Some(said) = facts["replaces"]["schema"].as_str().filter(|s| !s.is_empty() && self.schema.is_none()) {
                     self.schema = Some(said.to_owned());
                     self.asked_schema = Some(said.to_owned());
                 }
@@ -377,6 +378,11 @@ impl ImportForm {
             return Some(format!("Reading what the file replaces in {}…", self.schema.as_deref().unwrap_or_default()));
         }
         if into == "replace"
+            && let Some(refused) = self.facts.as_ref().and_then(refused_line)
+        {
+            return Some(refused.to_string());
+        }
+        if into == "replace"
             && let Some(rule) = self.replaces().and_then(|r| rule_line(&r))
         {
             return Some(rule.to_string());
@@ -417,6 +423,13 @@ impl ImportForm {
         }
         if let Some(tables) = self.narrowed() {
             params["tables"] = Json::Array(tables);
+        }
+        // The replace acts only if the database (and file) are still as the answer on the screen
+        // said, whose list REPLACE waited to be seen.
+        if into == "replace"
+            && let Some(token) = self.facts.as_ref().and_then(|f| f["replaces"]["token"].as_str())
+        {
+            params["confirmed"] = json!(token);
         }
         if !self.sqlite() {
             params["keepOwners"] = json!(self.keep_owners);
@@ -585,7 +598,8 @@ pub(crate) struct Replaces {
 impl Replaces {
     /// The `replaces` of a file's facts; `None` when the engine gave none.
     pub(crate) fn of(facts: &Json) -> Option<Replaces> {
-        let r = facts.get("replaces").filter(|r| r.is_object())?;
+        // A whole dump's answer names the objects the file makes: it is not a replace of rows.
+        let r = facts.get("replaces").filter(|r| r.is_object() && r.get("objects").is_none())?;
         let names = |k: &str| -> Vec<String> {
             r[k].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect()).unwrap_or_default()
         };
@@ -606,6 +620,78 @@ impl Replaces {
             policies,
         })
     }
+}
+
+/// At most this many names in a line of the whole replace's confirmation; the count says the rest.
+const NAMED: usize = 6;
+
+/// `names` joined, at most [`NAMED`] of them, then `and N more`.
+fn some_names(names: &[String]) -> String {
+    let shown = names.iter().take(NAMED).cloned().collect::<Vec<_>>();
+    let more = names.len().saturating_sub(NAMED);
+    let list = and_list(&shown);
+    if more > 0 { format!("{}, and {} more", shown.join(", "), thousands(more as u64)) } else { list }
+}
+
+/// The engine's refusals of a whole replace (`replaces.refused`): what outside the file depends on
+/// what it replaces. `None` when there are none.
+fn refused_line(facts: &Json) -> Option<Words> {
+    let refused = facts["replaces"]["refused"].as_array().filter(|r| !r.is_empty())?;
+    let named: Vec<String> = refused
+        .iter()
+        .map(|o| {
+            let name = match o["schema"].as_str().filter(|s| !s.is_empty()) {
+                Some(schema) => format!("{schema}.{}", o["name"].as_str().unwrap_or_default()),
+                None => o["name"].as_str().unwrap_or_default().to_owned(),
+            };
+            format!("{} {name} (on {})", o["kind"].as_str().unwrap_or("object"), o["dependsOn"].as_str().unwrap_or_default())
+        })
+        .collect();
+    Some(Words::from(format!("dbee won't replace: these are not in the file and depend on what it replaces: {}.", some_names(&named))))
+}
+
+/// The lines of a whole replace's confirmation, from the engine's `replaces` (`objects`,
+/// `existed`, `lost`, `refused`): its tag, its words, whether it stops REPLACE. Empty when the
+/// engine said none of it.
+fn whole_lines(facts: &Json) -> Vec<(&'static str, Words, bool)> {
+    let r = &facts["replaces"];
+    let Some(objects) = r["objects"].as_array() else { return Vec::new() };
+    let names = |v: &Json| -> Vec<String> { v.as_array().map(|a| a.iter().filter_map(|n| n.as_str().map(str::to_owned)).collect()).unwrap_or_default() };
+    let existed = names(&r["existed"]);
+    let objects: Vec<String> = objects.iter().filter_map(|n| n.as_str().map(str::to_owned)).collect();
+    let (again, new): (Vec<String>, Vec<String>) = objects.into_iter().partition(|o| existed.contains(o));
+    let mut lines = Vec::new();
+    if !again.is_empty() {
+        lines.push(("dialog-replace-again", Words::from(format!("Dropped and made again from the file, with their rows: {}.", some_names(&again))), false));
+    }
+    if !new.is_empty() {
+        lines.push(("dialog-replace-new", Words::from(format!("Made new: {}.", some_names(&new))), false));
+    }
+    let lost: Vec<String> = r["lost"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|l| {
+            let object = l["object"].as_str().unwrap_or_default();
+            let grants = names(&l["grants"]);
+            match (l["owner"].as_str().filter(|o| !o.is_empty()), grants.is_empty()) {
+                (Some(owner), true) => format!("{object} (owner {owner})"),
+                (Some(owner), false) => format!("{object} (owner {owner}; grants {})", grants.join(", ")),
+                (None, _) => format!("{object} (grants {})", grants.join(", ")),
+            }
+        })
+        .collect();
+    if !lost.is_empty() {
+        lines.push((
+            "dialog-replace-lost",
+            Words::from(format!("Made again as you, so these lose their owner and grants here: {}.", some_names(&lost))),
+            false,
+        ));
+    }
+    if let Some(refused) = refused_line(facts) {
+        lines.push(("dialog-replace-refused", refused, true));
+    }
+    lines
 }
 
 /// What REPLACE of a file of rows does: `Deletes every row of these 3 tables in public and fills
@@ -825,9 +911,20 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut ImportForm, pickers: &mut pic
                 let said = ui.add(egui::Label::new(sentence.job(t.text)).wrap());
                 tags.tag_value("dialog-replace-sentence", &said, sentence.to_string());
                 ui.add_space(FIELD_GAP);
-                let kept = if form.mysql() { KEPT_MYSQL } else { KEPT };
-                let r = ui.add(egui::Label::new(Text::Small.rich(kept).color(t.text_muted)).wrap());
-                tags.tag_value("dialog-replace-kept", &r, kept);
+                // What the engine said the replace does, object by object; without its answer,
+                // the MySQL family's line of what is kept.
+                let lines = whole_lines(&facts);
+                let mut r = said.clone();
+                if lines.is_empty() {
+                    let kept = if form.mysql() { KEPT_MYSQL } else { KEPT };
+                    r = ui.add(egui::Label::new(Text::Small.rich(kept).color(t.text_muted)).wrap());
+                    tags.tag_value("dialog-replace-kept", &r, kept);
+                }
+                for (tag, words, danger) in &lines {
+                    let colour = if *danger { t.danger } else { t.text };
+                    r = ui.add(egui::Label::new(words.small_job(colour)).wrap());
+                    tags.tag_value(tag, &r, words.to_string());
+                }
                 // REPLACE just chosen: what it drops comes into view, also in a short window,
                 // and REPLACE waits until it has shown whole.
                 if chosen_now {
@@ -868,7 +965,7 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut ImportForm, pickers: &mut pic
                 OWNERS_PG.to_owned()
             };
             if replace && has_owners {
-                hover = format!("{hover}\n{OWNERS_REPLACE}");
+                hover = format!("{hover}\n{}", if form.mysql() { OWNERS_REPLACE } else { OWNERS_REPLACE_PG });
             }
             let r = if has_owners { r.hint(hover) } else { r.hint_disabled(hover) };
             tags.tag_value("dialog-keep-owners", &r, form.keep_owners);
@@ -1088,6 +1185,44 @@ mod tests {
         json!({ "kind": "pgSql", "compressed": false, "source": { "engine": "PostgreSQL", "version": "18.7", "database": "shop" },
                 "madeBy": { "tool": "pg_dump", "version": "18.7" }, "made": null, "complete": true, "hasDrops": true, "hasOwners": true,
                 "dataOnly": false, "fits": true, "why": null, "whatToDo": null, "tool": null })
+    }
+
+    /// A whole dump's `replaces`: what is made again, what is new, what loses its owner and
+    /// grants, each from the engine's lists; a refusal stops REPLACE in its words; the token of
+    /// the answer goes with the replace as `confirmed`; it is not a replace of rows.
+    #[test]
+    fn a_whole_replace_says_what_the_engine_listed_and_sends_its_token() {
+        let mut f = plain();
+        f["replaces"] = json!({ "schema": "", "rowsOf": ["sc.p"], "objects": ["sc.p", "sc.p_id_seq", "sc.n"], "existed": ["sc.p", "sc.p_id_seq"],
+                                "refused": [], "lost": [{ "kind": "table", "object": "sc.p", "owner": "app", "grants": ["PUBLIC SELECT"] }],
+                                "token": "0123456789abcdef" });
+        assert!(Replaces::of(&f).is_none(), "not a replace of rows");
+        let lines: Vec<(&str, String, bool)> = whole_lines(&f).into_iter().map(|(t, w, d)| (t, w.to_string(), d)).collect();
+        assert_eq!(
+            lines,
+            [
+                ("dialog-replace-again", "Dropped and made again from the file, with their rows: sc.p and sc.p_id_seq.".to_owned(), false),
+                ("dialog-replace-new", "Made new: sc.n.".to_owned(), false),
+                ("dialog-replace-lost", "Made again as you, so these lose their owner and grants here: sc.p (owner app; grants PUBLIC SELECT).".to_owned(), false),
+            ]
+        );
+        let home = dbee_testkit::temp_home(None, None);
+        let data = json!({ "connection": 1, "database": "shop", "folder": home.home });
+        let mut form = ImportForm::new(&data, Some(DbKind::Postgres), ("Shop local", "PostgreSQL 14.25"), "", None, None);
+        let path = home.home.join("whole.sql");
+        std::fs::write(&path, b"--").unwrap();
+        form.file.text = path.display().to_string();
+        form.reading(None, None);
+        form.inspected(&path.display().to_string(), None, None, &Ok(f.clone()));
+        form.into = Some("replace");
+        assert_eq!(form.schema, None, "a whole dump has no SCHEMA");
+        let params = form.params().unwrap();
+        assert_eq!((params["confirmed"].clone(), params.get("schema")), (json!("0123456789abcdef"), None));
+        f["replaces"]["refused"] = json!([{ "kind": "view", "schema": "rep", "name": "v", "dependsOn": "sc.p" }]);
+        form.reading(None, None);
+        form.inspected(&path.display().to_string(), None, None, &Ok(f));
+        let why = "dbee won't replace: these are not in the file and depend on what it replaces: view rep.v (on sc.p).";
+        assert_eq!(form.params(), Err(why.to_owned()));
     }
 
     #[test]

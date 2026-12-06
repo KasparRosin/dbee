@@ -2062,7 +2062,14 @@ fn plain_sql_has_no_tool_line_and_replace_turns_the_button_danger() {
     ui.frame();
     let sentence = ui.value("dialog-replace-sentence");
     assert!(sentence.as_str().is_some_and(|s| s.starts_with("Drops the tables, views and functions this file makes in dbee")), "{sentence}");
-    assert_eq!(ui.value("dialog-replace-kept"), json!("Foreign keys from other tables and the grants here are kept."));
+    let again = ui.value("dialog-replace-again");
+    assert!(again.as_str().is_some_and(|a| a.starts_with("Dropped and made again from the file, with their rows: public.customers")), "{again}");
+    assert_eq!(ui.value("dialog-replace-new"), json!("Made new: public.invoices."));
+    assert_eq!(
+        ui.value("dialog-replace-lost"),
+        json!("Made again as you, so these lose their owner and grants here: public.orders (owner app_owner; grants reporting SELECT).")
+    );
+    assert!(ui.tag("dialog-replace-kept").is_none(), "nothing is said to be kept that the engine did not say");
     assert_eq!(ui.value("dialog-ok"), json!({ "label": "Replace", "style": "danger" }));
     ui.focus("dialog-file");
     ui.key("Enter");
@@ -2226,7 +2233,7 @@ fn what_import_database_must_say_is_in_view_in_the_small_window() {
     ui.click("dialog-into-replace");
     ui.until("REPLACE on", |ui| enabled(ui, "dialog-ok"));
     above_the_buttons(&mut ui, "dialog-replace-sentence", 32.0);
-    above_the_buttons(&mut ui, "dialog-replace-kept", 16.0);
+    above_the_buttons(&mut ui, "dialog-replace-lost", 16.0);
 }
 
 /// The widget that has the keyboard, by its automation id (empty when none has it).
@@ -2714,11 +2721,11 @@ fn a_mysqldump_file_imports_into_a_new_mysql_or_mariadb_database() {
 
 /// Unarmed, MariaDB (the newest): a small database of the test's own whose table takes its key
 /// from a sequence, exported by Export Database… with the real `mariadb-dump`, then imported by
-/// Import Database… into a new database: the notice says so and keeps the engine's warning that
-/// the column's default now reads the new database's sequence; the tree shows the new database;
+/// Import Database… into a new database, on a connection that names no database: the notice says
+/// so and keeps the engine's warning that the column's default now reads the new database's
+/// sequence; the tree shows the new database;
 /// and there the default reads the new database's sequence, not the source's.
 #[test]
-#[ignore = "seen failing once on a wait of 60 s (which one not yet known); made to pass before it runs"]
 fn a_mariadb_dump_with_a_sequence_default_imports_and_says_the_default_reads_the_new_sequence() {
     let db = dbee_testkit::require_testdb!();
     let server = db.server("mariadbnew").unwrap();
@@ -2735,9 +2742,13 @@ fn a_mariadb_dump_with_a_sequence_default_imports_and_says_the_default_reads_the
     )
     .unwrap();
     let t = dbee_testkit::target(server);
-    let mut ui = connected_to_target(db, &t, Some(&source), egui::vec2(1400.0, 900.0));
+    let mut ui = connected_to_target(db, &t, None, egui::vec2(1400.0, 900.0));
     database_dialog(&mut ui);
-    assert_eq!(ui.value("dialog-tool")["state"], json!("found"), "the real tool: {}", ui.value("dialog-tool"));
+    ui.click("dialog-database");
+    ui.until("DATABASE's list", |ui| ui.tag("dialog-database-0").is_some());
+    let mine = (0..512).find(|i| ui.tag(&format!("dialog-database-{i}")).is_some_and(|t| t["value"] == json!(source))).expect("the source listed");
+    ui.click(&format!("dialog-database-{mine}"));
+    ui.until("the tool found", |ui| ui.tag("dialog-tool").is_some_and(|t| t["value"]["state"] == "found"));
     let path = ui.home.home.join("numbered.sql");
     type_file(&mut ui, &path);
     ui.click("dialog-ok");
@@ -3054,6 +3065,41 @@ fn a_refused_replace_reads_again_before_replace_is_on() {
     }
     assert!(on, "REPLACE on once the list read again was seen");
     assert_eq!(ui.value("dialog-schema"), json!("sc3"));
+}
+
+/// Unarmed on pg14: the replace carries the token of the list the user saw. A partition added to
+/// `public.orders` after REPLACE turned on: the press is refused before anything changed, the
+/// dialog comes back saying the database changed and what is new, reads the file again, and
+/// REPLACE waits for the new list (43); pressed then, the replace goes through.
+#[test]
+fn a_replace_of_a_database_changed_since_its_list_was_seen_comes_back_to_the_dialog() {
+    let db = dbee_testkit::require_testdb!();
+    let server = pg14_server(db);
+    let (name, _drop) = wide_database(db, server);
+    let size = egui::vec2(1400.0, 900.0);
+    let mut ui = connected_to_target(db, &dbee_testkit::target(server), Some(&name), size);
+    let path = ui.home.home.join("rows.sql");
+    std::fs::write(&path, ROWS_FILE).unwrap();
+    import_file(&mut ui, &path);
+    ui.click("dialog-into-replace");
+    replace_on_only_for(&mut ui, size, &wide_rows_of(), "before");
+    sql_on(db, server, &name, "CREATE TABLE public.orders_2040 PARTITION OF public.orders FOR VALUES FROM (2040) TO (2041)");
+    ui.click("dialog-ok");
+    ui.until("the refusal in the dialog", |ui| ui.tag("dialog-refusal").is_some());
+    let what = ui.value("dialog-refusal-what-to-do");
+    assert!(
+        what.as_str().is_some_and(|w| w.starts_with("New since it was read: table public.orders_2040.") && w.ends_with("REPLACE waits until you have seen what it now replaces.")),
+        "{what}"
+    );
+    assert!(!enabled(&mut ui, "dialog-ok"), "REPLACE off in the frame the dialog is back");
+    let mut now = wide_rows_of();
+    if let Some(all) = now.as_array_mut() {
+        all.push(json!("public.orders_2040"));
+    }
+    replace_on_only_for(&mut ui, size, &now, "after");
+    ui.click("dialog-ok");
+    ui.until("the replace's notice", |ui| ui.tag("notice").is_some_and(|n| n["value"].as_str().is_some_and(|s| s.starts_with("Replaced"))));
+    assert_eq!(ui.value("notice"), json!("Replaced the rows of 43 tables in public from rows.sql: 3 rows."));
 }
 
 /// Unarmed, at 640 × 420: once the engine has answered for the schema picked, the sentence and
