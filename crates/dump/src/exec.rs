@@ -594,7 +594,11 @@ pub fn first_refused(path: &Path, dialect: Dialect, filter: &mut dyn Filter, qui
                 Piece::Statement(st) => match filter.statement(&st) {
                     Verdict::Refuse { why } => return Err(ExecError::Refused { why, line: st.line, statement: statement_head(&st.text) }),
                     Verdict::Drop { .. } if st.copy_from_stdin => {
-                        return Err(ExecError::Refused { why: "a COPY whose data would not be read".into(), line: st.line, statement: statement_head(&st.text) });
+                        return Err(ExecError::Refused {
+                            why: "a COPY whose data would not be read".into(),
+                            line: st.line,
+                            statement: statement_head(&st.text),
+                        });
                     }
                     _ => {}
                 },
