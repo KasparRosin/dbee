@@ -1196,6 +1196,7 @@ name = "dbee-dump"
 version = "0.3.4"
 dependencies = [
  "dbee-config",
+ "dbee-core",
  "dbee-driver",
  "dbee-sql",
  "dbee-ssh",
