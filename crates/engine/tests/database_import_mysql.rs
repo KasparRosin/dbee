@@ -39,20 +39,15 @@ fn databases(server: &Server) -> Vec<String> {
     dbee_testkit::mysql(server, "SHOW DATABASES").unwrap().lines().map(str::to_owned).collect()
 }
 
-fn ours(server: &Server) -> Vec<String> {
-    databases(server).into_iter().filter(|d| d.starts_with(&format!("{PREFIX}_"))).collect()
-}
-
-/// The tests that make databases run one at a time: each drops the leftovers of the prefix first.
+/// The tests that make databases run one at a time, so that a test comparing a server's database
+/// list before and after sees only its own.
 static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// `n` fresh database names on `server`, an earlier run's leftovers dropped first, with a guard
-/// that drops them at the end.
+/// `n` fresh database names on `server`, unique to this test, with a guard that drops exactly
+/// them at the end, also after a failed assertion. Nothing is dropped by a name's prefix: tests of
+/// other binaries may hold databases of the same prefix at the same time.
 fn names(server: &'static Server, n: usize) -> (Vec<String>, DropAtEnd<'static>, std::sync::MutexGuard<'static, ()>) {
     let one = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    for old in ours(server) {
-        let _ = dbee_testkit::mysql(server, &format!("DROP DATABASE IF EXISTS `{old}`"));
-    }
     let names: Vec<String> = (0..n).map(|_| dbee_testkit::unique(PREFIX)).collect();
     let guard = DropAtEnd::new(server, names.iter().map(|n| format!("DATABASE IF EXISTS `{n}`")));
     (names, guard, one)
