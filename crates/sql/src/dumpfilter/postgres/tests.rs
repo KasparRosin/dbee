@@ -966,8 +966,16 @@ fn a_replace_touches_only_what_the_file_makes() {
     }
     assert_eq!(v("DROP SCHEMA sc;"), Verdict::Drop { why: SCHEMA_KEPT });
     assert_eq!(v("DROP SCHEMA IF EXISTS sc;"), Verdict::Drop { why: SCHEMA_KEPT });
-    assert!(matches!(v("CREATE SCHEMA sc;"), Verdict::Rewrite { text, .. } if text.starts_with(b"CREATE SCHEMA IF NOT EXISTS sc")), "{:?}", v("CREATE SCHEMA sc;"));
+    assert!(
+        matches!(v("CREATE SCHEMA sc;"), Verdict::Rewrite { text, .. } if text.starts_with(b"CREATE SCHEMA IF NOT EXISTS sc")),
+        "{:?}",
+        v("CREATE SCHEMA sc;")
+    );
     assert_eq!(v("CREATE SCHEMA other;"), Verdict::Pass);
-    assert!(matches!(v("DROP TABLE sc.p;"), Verdict::Rewrite { text, .. } if text.starts_with(b"DROP TABLE IF EXISTS sc.p")), "{:?}", v("DROP TABLE sc.p;"));
+    assert!(
+        matches!(v("DROP TABLE sc.p;"), Verdict::Rewrite { text, .. } if text.starts_with(b"DROP TABLE IF EXISTS sc.p")),
+        "{:?}",
+        v("DROP TABLE sc.p;")
+    );
     assert_eq!(v("DROP TABLE IF EXISTS sc.p;"), Verdict::Pass);
 }
