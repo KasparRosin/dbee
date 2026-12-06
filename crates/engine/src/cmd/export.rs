@@ -460,8 +460,6 @@ fn export_tables(s: &mut Session, params: &Json) -> Result<Outcome, EngineError>
         let written = written_format(format, csv, dialect, name, info.columns.clone())?;
         work.push(OneTable { table, path, sql, format: written });
     }
-    // Files an export of a dbee that has ended kept aside here go back first.
-    let restored = put_back_kept_asides(&folder);
     // Files there are replaced only when told: one question for all of them.
     let there: Vec<PathBuf> = work.iter().filter(|w| std::fs::symlink_metadata(&w.path).is_ok()).map(|w| w.path.clone()).collect();
     if !there.is_empty() && !force {
@@ -489,7 +487,7 @@ fn export_tables(s: &mut Session, params: &Json) -> Result<Outcome, EngineError>
     let stop = Arc::new(Stop::default());
     let progress = Arc::new(Progress::new(None, None, Some(u64::try_from(work.len()).unwrap_or(u64::MAX))));
     let open = crate::transfers::side::open_side_connection(s, id, Purpose::Transfer, Arc::clone(&stop))?;
-    let job = SeveralTables { folder: folder.clone(), made, force, there, allowed: s.allowed_dirs.clone(), tables: work, restored };
+    let job = SeveralTables { folder: folder.clone(), made, force, there, allowed: s.allowed_dirs.clone(), tables: work };
     let run = export_several(open, job, first, Arc::clone(&stop), Arc::clone(&progress));
     let then = keep_choices(format, header, delimiter, folder.parent().map(Path::to_path_buf));
     let started = Started { kind: TransferKind::Export, connection: id, from: TransferFrom::Schema(schema), file: None, stop, progress };
@@ -514,8 +512,6 @@ struct SeveralTables {
     there: Vec<PathBuf>,
     allowed: Option<Vec<PathBuf>>,
     tables: Vec<OneTable>,
-    /// The files an ended dbee's export had kept aside, put back before this one started.
-    restored: Vec<Json>,
 }
 
 /// Several tables into one folder on one side connection, one after another, all or nothing:
@@ -529,7 +525,7 @@ async fn export_several(
     stop: Arc<Stop>,
     progress: Arc<Progress>,
 ) -> Result<Json, EngineError> {
-    let SeveralTables { folder, made, force, there, allowed, tables, restored } = job;
+    let SeveralTables { folder, made, force, there, allowed, tables } = job;
     let parts = write_several(open, &tables, first, force, allowed.as_deref(), &stop, &progress).await?;
     // A stop that came while the last table was written places nothing.
     if stop.is_set() {
@@ -589,11 +585,7 @@ async fn export_several(
     }
     asides.drop_all();
     made.keep();
-    let mut done = json!({ "folder": folder, "files": files, "rows": rows, "bytes": bytes, "warnings": warnings });
-    if !restored.is_empty() {
-        done["restored"] = json!(restored);
-    }
-    Ok(done)
+    Ok(json!({ "folder": folder, "files": files, "rows": rows, "bytes": bytes, "warnings": warnings }))
 }
 
 /// The folder a several-table export made, removed when the export does not finish, however it
@@ -655,9 +647,10 @@ struct Asides {
 impl Asides {
     /// Keeps `path` aside.
     fn keep(&mut self, path: &std::path::Path) -> std::io::Result<()> {
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let aside = aside_path(path, n);
+        let aside = (0..ASIDE_TRIES)
+            .map(|n| aside_path(path, n))
+            .find(|aside| std::fs::symlink_metadata(aside).is_err())
+            .ok_or_else(|| std::io::Error::other("every name to keep it aside under is taken"))?;
         if (self.ops.link)(path, &aside).is_err()
             && let Err(e) = (self.ops.copy)(path, &aside)
         {
@@ -673,10 +666,16 @@ impl Asides {
         self.kept.iter().any(|(p, _)| p == path)
     }
 
-    /// Each file back at its own name, as it was: each `(path, aside)` that could not be.
+    /// Each file back at its own name, as it was: each `(path, aside)` that could not be. A file
+    /// not replaced yet is still the one at its name (the kept name is a second link to it): a
+    /// rename between two links of one file does nothing and says it went well, so the kept name
+    /// is removed instead.
     fn restore(&mut self) -> Vec<(PathBuf, PathBuf)> {
         let rename = self.ops.rename;
-        self.kept.drain(..).filter(|(path, aside)| rename(aside, path).is_err()).collect()
+        self.kept
+            .drain(..)
+            .filter(|(path, aside)| if same_file(path, aside) { std::fs::remove_file(aside).is_err() } else { rename(aside, path).is_err() })
+            .collect()
     }
 
     /// The export is placed: the files it replaced go.
@@ -710,54 +709,60 @@ fn with_kept_aside(e: EngineError, left: Vec<(PathBuf, PathBuf)>) -> EngineError
 
 /// The end of the name a file kept aside has.
 const ASIDE_END: &str = ".dbee-old";
+/// The names [`aside_path`] tries for one file.
+const ASIDE_TRIES: u64 = 1000;
 
-/// The name `path` is kept aside under, in its folder: `.dbee-<pid>-<n>-<name>.dbee-old`, so that
-/// a later export can put it back should this dbee end first; without the name when the name is
-/// not UTF-8 or the whole would be longer than a file system takes (such a file is put back only
-/// by the export that kept it).
+/// The name `path` is kept aside under while a forced export replaces it, beside it and not
+/// hidden: `<name>.dbee-old`, else `<name>.<n>.dbee-old` (`n` from 1) when that is taken. Should
+/// dbee end before the export finishes, a person finds the previous version next to the file;
+/// nothing reads it back. The name is cut so the whole fits [`NAME_BYTES`], at a character when
+/// it is UTF-8 text and at a byte otherwise.
 fn aside_path(path: &Path, n: u64) -> PathBuf {
-    let head = format!(".dbee-{}-{n}", std::process::id());
-    let named = path.file_name().and_then(|name| name.to_str()).map(|name| format!("{head}-{name}{ASIDE_END}"));
-    path.with_file_name(named.filter(|name| name.len() <= NAME_BYTES).unwrap_or_else(|| format!("{head}{ASIDE_END}")))
+    let end = if n == 0 { ASIDE_END.to_owned() } else { format!(".{n}{ASIDE_END}") };
+    let mut name = cut_name(path.file_name().unwrap_or_default(), NAME_BYTES.saturating_sub(end.len()));
+    name.push(&end);
+    path.with_file_name(name)
 }
 
-/// The process id and the file name in the name of a file kept aside, `.dbee-<pid>-<n>-<name>.dbee-old`.
-fn kept_aside_name(name: &str) -> Option<(u32, &str)> {
-    let rest = name.strip_prefix(".dbee-")?.strip_suffix(ASIDE_END)?;
-    let (pid, rest) = rest.split_once('-')?;
-    let (n, original) = rest.split_once('-')?;
-    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-    let a_name = !original.is_empty() && original != "." && original != ".." && !original.contains(['/', '\\']);
-    (digits(pid) && digits(n) && a_name).then_some(())?;
-    Some((pid.parse().ok()?, original))
-}
-
-/// Whether process `pid` has ended, where dbee can tell: on Linux, by `/proc`. Elsewhere it
-/// never says so.
-fn process_gone(pid: u32) -> bool {
-    let proc = Path::new("/proc");
-    cfg!(target_os = "linux") && proc.join("self").exists() && !proc.join(pid.to_string()).exists()
-}
-
-/// Puts back each file in `folder` that a forced several-table export of a dbee that has ended
-/// kept aside (that dbee ended before it put the file back or removed it), each under its own
-/// name: `{path, keptAs}` for each.
-fn put_back_kept_asides(folder: &Path) -> Vec<Json> {
-    let Ok(entries) = std::fs::read_dir(folder) else { return Vec::new() };
-    let mut back = Vec::new();
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some((pid, original)) = name.to_str().and_then(kept_aside_name) else { continue };
-        if pid == std::process::id() || !process_gone(pid) {
-            continue;
+/// `name` cut to at most `room` bytes.
+fn cut_name(name: &std::ffi::OsStr, room: usize) -> std::ffi::OsString {
+    let text = |t: &str| {
+        let mut at = room.min(t.len());
+        while !t.is_char_boundary(at) {
+            at = at.saturating_sub(1);
         }
-        let (aside, path) = (entry.path(), folder.join(original));
-        match std::fs::rename(&aside, &path) {
-            Ok(()) => back.push(json!({ "path": path, "keptAs": aside })),
-            Err(e) => log::warn!("{} was not put back as {}: {e}", aside.display(), path.display()),
+        std::ffi::OsString::from(t.get(..at).unwrap_or_default())
+    };
+    if let Some(t) = name.to_str() {
+        return text(t);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+        let bytes = name.as_bytes();
+        std::ffi::OsString::from_vec(bytes.get(..room.min(bytes.len())).unwrap_or_default().to_vec())
+    }
+    #[cfg(not(unix))]
+    {
+        text(&name.to_string_lossy())
+    }
+}
+
+/// `a` and `b` are two names of one file (where the system says so: on Unix by device and inode).
+fn same_file(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match (std::fs::symlink_metadata(a), std::fs::symlink_metadata(b)) {
+            (Ok(x), Ok(y)) => x.dev() == y.dev() && x.ino() == y.ino(),
+            _ => false,
         }
     }
-    back
+    #[cfg(not(unix))]
+    {
+        let _ = (a, b);
+        false
+    }
 }
 
 /// Every table of `tables` written to its part file, closed: the parts and what each holds.
@@ -1575,21 +1580,36 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "the user's\n");
     }
 
-    /// A file is kept aside under a name that says whose and which file it was, when that name
-    /// fits; only such names are read back.
+    /// A file is kept aside beside itself, under its own name and `.dbee-old`, numbered when that
+    /// is taken, and cut to fit a file name, also when the name is not UTF-8.
     #[test]
-    fn kept_aside_names_read_back() {
-        let aside = aside_path(Path::new("/d/a-b.csv"), 7);
-        let name = aside.file_name().unwrap().to_str().unwrap().to_owned();
-        assert_eq!(name, format!(".dbee-{}-7-a-b.csv.dbee-old", std::process::id()));
-        assert_eq!(kept_aside_name(&name), Some((std::process::id(), "a-b.csv")));
-        let long = format!("/d/{}", "x".repeat(250));
-        assert_eq!(aside_path(Path::new(&long), 3).file_name().unwrap().to_str().unwrap(), format!(".dbee-{}-3.dbee-old", std::process::id()));
-        for not in [".dbee-1-2.dbee-old", ".dbee-1-x-a.dbee-old", ".dbee--2-a.dbee-old", ".dbee-1-2-...dbee-old", ".dbee-1-2-.dbee-old", "a.dbee-old"]
+    fn aside_names_sit_beside_the_file() {
+        let name = |p: PathBuf| p.file_name().unwrap().to_string_lossy().into_owned();
+        assert_eq!(aside_path(Path::new("/d/a-b.csv"), 0), PathBuf::from("/d/a-b.csv.dbee-old"));
+        assert_eq!(aside_path(Path::new("/d/a-b.csv"), 2), PathBuf::from("/d/a-b.csv.2.dbee-old"));
+        let long = format!("/d/{}", "é".repeat(200));
+        let cut = name(aside_path(Path::new(&long), 12));
+        assert!(cut.len() <= NAME_BYTES && cut.ends_with(".12.dbee-old") && cut.starts_with("éé"), "{cut}");
+        #[cfg(unix)]
         {
-            assert_eq!(kept_aside_name(not), None, "{not}");
+            use std::os::unix::ffi::{OsStrExt, OsStringExt};
+            let odd = std::ffi::OsString::from_vec(vec![b'a', 0xff, b'.', b'c']);
+            let aside = aside_path(&Path::new("/d").join(&odd), 0);
+            assert_eq!(aside.file_name().unwrap().as_bytes(), b"a\xff.c.dbee-old");
         }
-        assert_eq!(kept_aside_name(".dbee-1-2-a.dbee-old.dbee-old"), Some((1, "a.dbee-old")));
+        let home = dbee_testkit::temp_home(None, None);
+        let path = home.home.join("a.csv");
+        std::fs::write(&path, "the user's\n").unwrap();
+        std::fs::write(home.home.join("a.csv.dbee-old"), "an older one\n").unwrap();
+        let mut asides = Asides::default();
+        asides.keep(&path).unwrap();
+        assert!(asides.has(&path));
+        assert_eq!(std::fs::read_to_string(home.home.join("a.csv.1.dbee-old")).unwrap(), "the user's\n");
+        assert_eq!(std::fs::read_to_string(home.home.join("a.csv.dbee-old")).unwrap(), "an older one\n");
+        // Not replaced yet: the kept name goes, the file stays.
+        assert_eq!(asides.restore(), Vec::new());
+        let left: Vec<String> = names(&home.home).into_iter().filter(|n| n.starts_with("a.csv")).collect();
+        assert_eq!(left, vec!["a.csv".to_owned(), "a.csv.dbee-old".to_owned()]);
     }
 
     /// A file kept aside that cannot be put back: the error names where it is.
@@ -1851,7 +1871,6 @@ mod tests {
             there: Vec::new(),
             allowed: None,
             tables: vec![table],
-            restored: Vec::new(),
         };
         (folder, job, first)
     }

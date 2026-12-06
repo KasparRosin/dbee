@@ -827,11 +827,11 @@ fn export_tables_writes_one_file_each() {
     });
 }
 
-/// A file that a forced several-table export kept aside and a dbee that ended meanwhile left
-/// there: the next several-table export into that folder puts it back under its own name and
-/// says so. A file kept aside by a process that still runs is left alone.
+/// An export that only asks whether to replace its files changes nothing on disk, and no export
+/// reads back a file another one left beside its target: `….dbee-old` names and other files of
+/// the folder stay as they are, also when the forced export then replaces its own file.
 #[test]
-fn a_kept_aside_file_of_a_gone_process_is_put_back() {
+fn an_asking_export_changes_nothing_on_disk() {
     dbee_testkit::require_testdb!();
     let t = dbee_testkit::targets_of(&[dbee_testkit::Kind::Sqlite]).pop().expect("the SQLite seed");
     let schema = t.schema("scratch");
@@ -839,17 +839,35 @@ fn a_kept_aside_file_of_a_gone_process_is_put_back() {
     let _a = scratch_table(&t, &a, "CREATE TABLE {t} (id INT PRIMARY KEY)");
     let mut s = connected(&t);
     let folder = Folder::new();
-    // No process has this id: it is above any system's highest.
-    let aside = folder.0.join(".dbee-999999999-0-notes.csv.dbee-old");
-    std::fs::write(&aside, "the user's\n").unwrap();
+    let target = folder.0.join(format!("{schema}.{a}.csv"));
+    std::fs::write(&target, "the last export\n").unwrap();
+    let old_names = [
+        folder.0.join(format!(".dbee-999999999-0-{schema}.{a}.csv.dbee-old")),
+        folder.0.join(format!("{schema}.{a}.csv.dbee-old")),
+        folder.0.join(".dbee-999999999-1-notes.csv.dbee-old"),
+    ];
+    for (i, old) in old_names.iter().enumerate() {
+        std::fs::write(old, format!("older {i}\n")).unwrap();
+    }
     let notes = folder.0.join("notes.csv");
-    std::fs::write(&notes, "half an export\n").unwrap();
-    let running = folder.0.join(format!(".dbee-{}-7-mine.csv.dbee-old", std::process::id()));
-    std::fs::write(&running, "kept by a dbee that runs\n").unwrap();
-    let done = run(&mut s, "schema.exportTables", json!({ "schema": schema, "tables": [a], "folder": folder.0 }));
-    assert_eq!(done["restored"], json!([{ "path": notes, "keptAs": aside }]), "{done}");
-    assert_eq!(std::fs::read_to_string(&notes).unwrap(), "the user's\n");
-    assert!(!aside.exists() && running.exists());
+    std::fs::write(&notes, "written by the user since\n").unwrap();
+    let before = folder.names();
+    let params = json!({ "schema": schema, "tables": [a], "folder": folder.0 });
+    let e = s.execute("schema.exportTables", params.clone()).unwrap_err();
+    assert_eq!((e.code(), e.data()), ("needsConfirm", json!({ "what": "overwriteFiles" })));
+    assert_eq!(folder.names(), before, "a question touches no file");
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "the last export\n");
+    assert_eq!(std::fs::read_to_string(&notes).unwrap(), "written by the user since\n");
+    let mut forced = params;
+    forced["force"] = json!(true);
+    let done = run(&mut s, "schema.exportTables", forced);
+    assert_eq!(done.get("restored"), None, "{done}");
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "id\n");
+    assert_eq!(std::fs::read_to_string(&notes).unwrap(), "written by the user since\n");
+    for (i, old) in old_names.iter().enumerate() {
+        assert_eq!(std::fs::read_to_string(old).unwrap(), format!("older {i}\n"), "{}", old.display());
+    }
+    assert_eq!(folder.names(), before, "no name added or taken away");
 }
 
 /// A table that fails half-way through several: the files written before it go too (one export,
@@ -1032,6 +1050,42 @@ fn a_failed_move_keeps_the_files_that_were_there() {
     let mut want = vec![format!("scratch.{a}.csv"), format!("scratch.{view}.csv")];
     want.sort();
     assert_eq!(names, want, "no part file and no file set aside left");
+    until_statement_gone(&t, &view);
+}
+
+/// The same failure with the held table first: the file of the other table was kept aside but
+/// never replaced when the export failed. It is the user's file, as it was, and no kept-aside
+/// name of the export is left in the folder.
+#[test]
+fn a_failed_move_before_a_file_was_replaced_leaves_no_kept_name() {
+    dbee_testkit::require_testdb!();
+    let t = mysql80();
+    let (_view_guard, view, key) = held_view(&t);
+    let a = unique("export_a");
+    let _a = scratch_table(&t, &a, "CREATE TABLE {t} (id INT PRIMARY KEY)");
+    q(&t, &format!("INSERT INTO scratch.{a} VALUES (1), (2)"));
+    let mut s = connected(&t);
+    let folder = Folder::new();
+    let kept = folder.0.join(format!("scratch.{a}.csv"));
+    std::fs::write(&kept, "keep\n").unwrap();
+    let hold = t.hold_lock(&key).unwrap();
+    let job = started(s.execute("schema.exportTables", json!({ "schema": "scratch", "tables": [view, a], "folder": folder.0, "force": true })));
+    until_held(&mut s);
+    // The held table's file appears while the export runs: it is never replaced, and the export
+    // fails before it reaches the other table's file.
+    let late = folder.0.join(format!("scratch.{view}.csv"));
+    std::fs::write(&late, "theirs\n").unwrap();
+    drop(hold);
+    let e = s.wait(job, T).unwrap_err();
+    assert_eq!(e.code(), "file", "{e}");
+    assert_eq!(e.data().get("keptAside"), None, "{}", e.data());
+    assert_eq!(std::fs::read_to_string(&kept).unwrap(), "keep\n", "the user's file is as it was");
+    assert_eq!(std::fs::read_to_string(&late).unwrap(), "theirs\n");
+    let mut names = folder.names();
+    names.sort();
+    let mut want = vec![format!("scratch.{a}.csv"), format!("scratch.{view}.csv")];
+    want.sort();
+    assert_eq!(names, want, "no part file and no kept-aside name left");
     until_statement_gone(&t, &view);
 }
 
