@@ -25,13 +25,13 @@ use serde::Serialize;
 use serde_json::json;
 
 use super::{
-    CommandSpec, always, bad, comes_later, connected, connection_param, dialog_param, needed_connection, needed_path, needs_db, p, transfer_path,
-    writable,
+    CommandSpec, always, bad, comes_later, connected, connection_param, dialog_param, needed_connection, needed_path, needs_db, open_dialog, p,
+    transfer_path, writable,
 };
 pub use dbee_dump::run::Cause;
 
-use crate::transfers::{ServerError, Words};
-use crate::{ConnectionId, EngineError, Json, Outcome, Session, UiRequest, Which};
+use crate::transfers::{ServerError, Words, part_failed};
+use crate::{ConnectionId, EngineError, Json, Outcome, Session, Which};
 
 pub(crate) const SPECS: &[CommandSpec] = &[
     CommandSpec {
@@ -538,11 +538,6 @@ fn database_of(s: &Session, id: ConnectionId, params: &Json) -> Result<Option<St
     Ok(s.state.connection(Which::Id(id)).map(|c| c.config.database.clone()).filter(|d| !d.is_empty()))
 }
 
-fn open_dialog(s: &mut Session, name: &'static str, data: Json) -> Result<Outcome, EngineError> {
-    s.ui_requests.push(UiRequest::Dialog { name, data });
-    Ok(Outcome::Done(json!({ "dialog": name })))
-}
-
 fn export(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
     let id = needed_connection(s, params)?;
     let database = database_of(s, id, params)?;
@@ -602,10 +597,10 @@ fn export(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
     }
     // The destination, at once: a file there is asked about, a folder refused.
     if !force && std::fs::symlink_metadata(&path).is_ok() {
-        return Err(export::part_failed(&path, dbee_driver::PartError::Exists(path.clone())));
+        return Err(part_failed(&path, dbee_driver::PartError::Exists(path.clone())));
     }
     if path.is_dir() {
-        return Err(export::part_failed(&path, dbee_driver::PartError::NotAFile(path.clone())));
+        return Err(part_failed(&path, dbee_driver::PartError::NotAFile(path.clone())));
     }
     let password = c.credentials.password.clone().unwrap_or_default();
     let unfit = match kind {

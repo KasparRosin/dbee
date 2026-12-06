@@ -30,9 +30,8 @@ use serde_json::json;
 
 use super::{DatabaseError, Refusal, ToolFailed, tools};
 use crate::jobs::Stop;
-pub(super) use crate::transfers::part_failed;
 use crate::transfers::side::{SideError, open_side_connection};
-use crate::transfers::{Failed, Started, TransferFrom, TransferKind, Words, blocking, cancelled, file_failed};
+use crate::transfers::{Failed, Started, TransferFrom, TransferKind, Words, blocking, cancelled, file_failed, part_failed};
 use crate::{ConnectionId, EngineError, Json, Outcome, Session};
 
 /// How long a cancel waits for its control connection and its two statements.
