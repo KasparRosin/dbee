@@ -3561,6 +3561,54 @@ fn a_dump_without_drops_with_a_type_read_from_a_table_is_refused() {
     }
 }
 
+/// A table the file makes that is, in the database, a partition or an inheriting child of a
+/// table the file does not make is refused by name before anything changes, its parent named as
+/// what it depends on, by `inspectFile` and by the replace, for a dump with `--clean` and without:
+/// the replace would take it and its rows out of that parent.
+#[test]
+fn a_whole_replace_refuses_a_table_that_is_a_partition_of_an_outside_parent() {
+    require_testdb!();
+    let setup = ["CREATE SCHEMA sc", "CREATE SCHEMA keep", "CREATE TABLE sc.c (id int, p int)", "INSERT INTO sc.c VALUES (5, 5)"];
+    let cases: [(&str, &str, &[&str]); 2] = [
+        (
+            "a partition",
+            "keep.par",
+            &[
+                "DROP TABLE sc.c",
+                "CREATE TABLE keep.par (id int, p int) PARTITION BY RANGE (id)",
+                "CREATE TABLE sc.c PARTITION OF keep.par FOR VALUES FROM (0) TO (10)",
+                "INSERT INTO keep.par VALUES (1, 1)",
+            ],
+        ),
+        ("an inheriting child", "keep.base", &["DROP TABLE sc.c", "CREATE TABLE keep.base (id int, p int)", "CREATE TABLE sc.c () INHERITS (keep.base)", "INSERT INTO sc.c VALUES (1, 1)"]),
+    ];
+    for server in [pg14(), pgnew()] {
+        for (what, parent, changes) in cases {
+            let (mut s, src, _gone) = source_database(server, &setup.map(String::from));
+            let clean = file(&s, &format!("child-clean-{}.sql", server.name));
+            pg_dump_sc(server, &src, &clean, &["--clean"]);
+            let plain = file(&s, &format!("child-plain-{}.sql", server.name));
+            pg_dump_sc(server, &src, &plain, &[]);
+            for sql in changes {
+                psql_on(server, &src, sql);
+            }
+            let before = whole_of(server, &src);
+            for path in [&clean, &plain] {
+                let named = |refused: &Json| {
+                    refused.as_array().is_some_and(|r| r.iter().any(|d| d["schema"] == "sc" && d["name"] == "c" && d["dependsOn"] == parent))
+                };
+                let said = s.run_blocking("database.inspectFile", json!({ "path": path }), T).unwrap();
+                assert!(named(&said["replaces"]["refused"]), "{} {what} {}: {said}", server.name, path.display());
+                let e = import_err(&mut s, json!({ "path": path, "into": "replace" }));
+                assert_eq!(e.code(), "replaceRefused", "{} {what}: {e} {}", server.name, e.data());
+                assert!(named(&e.data()["objects"]), "{} {what}: {e} {}", server.name, e.data());
+                assert!(e.to_string().contains(parent), "{} {what}: {e}", server.name);
+                assert_eq!(whole_of(server, &src), before, "{} {what} {}", server.name, path.display());
+            }
+        }
+    }
+}
+
 /// An index of the name of one the file makes, that the database has on another relation than
 /// the file's (a table the file does not make, a constraint's index there, a materialized view
 /// the file does not make, a key's index of the file's name), is refused by name before
