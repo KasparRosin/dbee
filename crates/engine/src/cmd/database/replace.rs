@@ -42,7 +42,7 @@ use serde_json::json;
 
 use super::import::exec_failed;
 use super::inspect::read_failed;
-use super::{DatabaseError, Dependent, ForeignKeyFails, MadeBy};
+use super::{DatabaseError, Dependent, FileStamp, ForeignKeyFails, MadeBy};
 use crate::jobs::Stop;
 use crate::transfers::side::SideConnect;
 use crate::transfers::{Failed, Started, TransferFrom, TransferKind, Words, cancelled, db_failed};
@@ -167,10 +167,11 @@ async fn run(plan: Replace, side: SideConnect, stop: &Stop, progress: &Progress)
         return Err(large_objects().into());
     }
     let first = plan_rows(conn.as_ref(), &schema, named.clone()).await?;
+    let stamp = hold::stamp_until_stopped(&plan.path, stop).await?;
     if stop.is_set() {
         return Err(cancelled().into());
     }
-    let p = match locked(conn.as_ref(), &plan, &schema, named, &first, facts.compressed, stop, progress).await {
+    let p = match locked(conn.as_ref(), &plan, &schema, named, &first, facts.compressed, stamp.as_ref(), stop, progress).await {
         Ok(p) => p,
         Err(e) => {
             conn.close().await;
@@ -260,7 +261,8 @@ async fn run(plan: Replace, side: SideConnect, stop: &Stop, progress: &Progress)
 /// `ACCESS EXCLUSIVE` when foreign keys among them are set aside for the run; and each sequence
 /// the file sets, rewritten by `RESTART` so that its value is kept in the transaction (the
 /// file's own `setval` then runs on the rewritten one, both undone by a rollback). Then the plan
-/// is read again, as the replace will run it, and compared with what the user confirmed.
+/// is read again, as the replace will run it, and compared with what the user confirmed: the
+/// file's `stamp` was read before the locks, and under them only its length and time are read.
 #[allow(clippy::too_many_arguments)]
 async fn locked(
     conn: &dyn Connection,
@@ -269,6 +271,7 @@ async fn locked(
     named: dbee_dump::plan::RowsFile,
     first: &RowsPlan,
     compressed: bool,
+    stamp: Option<&FileStamp>,
     stop: &Stop,
     progress: &Progress,
 ) -> Result<RowsPlan, Failed> {
@@ -284,7 +287,7 @@ async fn locked(
     hold::take(conn, &steps, stop, progress).await?;
     let p = plan_rows(conn, schema, named).await?;
     let now = match super::inspect::replaces(conn, &plan.path, compressed, Some(schema.to_owned())).await {
-        Some(r) => Some(hold::stamped(r, &plan.path).await),
+        Some(r) => Some(hold::stamped_as(r, stamp, &plan.path)),
         None => None,
     };
     hold::confirm(&plan.confirmed, now)?;

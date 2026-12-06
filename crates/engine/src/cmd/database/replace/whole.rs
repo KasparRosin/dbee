@@ -59,7 +59,7 @@ use super::{Replace, column, lit, refused, rows};
 use crate::Json;
 use crate::cmd::database::import::{self, exec_failed, restore_failed, restore_start};
 use crate::cmd::database::inspect::read_failed;
-use crate::cmd::database::{Dependent, Gone, LeftOut, Lost, MadeBy, REPLACES_LISTED, gone_words};
+use crate::cmd::database::{Dependent, FileStamp, Gone, LeftOut, Lost, MadeBy, REPLACES_LISTED, gone_words};
 use crate::jobs::Stop;
 use crate::transfers::side::SideConnect;
 use crate::transfers::{Failed, cancelled, db_failed};
@@ -133,7 +133,8 @@ pub(super) async fn run(plan: &Replace, facts: &Inspected, side: SideConnect, st
         Source::Archive(_, _, picked) => picked.as_ref(),
         Source::File(_) => None,
     };
-    let (existed, inherited, gone) = match locked(conn.as_ref(), plan, &file, picked, stop, progress).await {
+    let stamp = super::hold::stamp_until_stopped(&plan.path, stop).await?;
+    let (existed, inherited, gone) = match locked(conn.as_ref(), plan, &file, picked, stamp.as_ref(), stop, progress).await {
         Ok(found) => found,
         Err(e) => {
             conn.close().await;
@@ -321,6 +322,7 @@ async fn locked(
     plan: &Replace,
     file: &WholeFile,
     picked: Option<&Picked>,
+    stamp: Option<&FileStamp>,
     stop: &Stop,
     progress: &Progress,
 ) -> Result<(Vec<String>, Vec<(Part, String)>, GoneRead), Failed> {
@@ -333,7 +335,7 @@ async fn locked(
     super::hold::take(conn, &steps, stop, progress).await?;
     no_outside_dependents(conn, made).await?;
     let now = match crate::cmd::database::inspect::whole_replaces_of(conn, file).await {
-        Some(r) => Some(super::hold::stamped(crate::cmd::database::inspect::with_picked(r, picked), &plan.path).await),
+        Some(r) => Some(super::hold::stamped_as(crate::cmd::database::inspect::with_picked(r, picked), stamp, &plan.path)),
         None => None,
     };
     super::hold::confirm(&plan.confirmed, now)?;
