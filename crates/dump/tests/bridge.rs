@@ -404,6 +404,22 @@ async fn bridge_upstream_rejects_a_wrong_ca() {
     }
 }
 
+/// `prefer` with a CA file left in the connection's settings, after a browse connection with TLS:
+/// dbee's own connection checks no certificate under `prefer`, so neither does the bridge. A
+/// server whose certificate comes from another CA is served.
+#[tokio::test(flavor = "multi_thread")]
+async fn bridge_under_prefer_checks_no_chain_with_a_ca_file() {
+    let run = RunDir::create(&base()).unwrap();
+    let (_, chain, key) = server_cert(run.path(), "server", &["127.0.0.1"]);
+    let (other_ca, _, _) = server_cert(run.path(), "other", &["127.0.0.1"]);
+    let fake = fake_server(greeting(true), Some((chain, key))).await;
+    let bridge = bridge_to(&fake, SslMode::Prefer, &other_ca, &run).await;
+    let r = tool(bridge.port(), run.bridge_ca(), ssl_request(), vec![], false).await;
+    assert_eq!(r.map(|(answer, _)| answer), Ok(b"pong".to_vec()), "{:?}", bridge.error());
+    settled(&fake).await;
+    assert_eq!(bridge.error(), None);
+}
+
 /// A connection to `addr` is refused, or, when it reached the listen queue before the listener
 /// closed, ends without a byte: the bridge never serves it.
 async fn not_served(addr: SocketAddr) {
