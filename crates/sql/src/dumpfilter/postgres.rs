@@ -176,6 +176,9 @@ pub struct Made {
     pub name: String,
     /// A routine's argument types, as [`routine_args`] reads them; `None` for every other class.
     pub args: Option<String>,
+    /// For an index (of `CREATE INDEX` or of a key `ALTER TABLE … ADD CONSTRAINT` makes): the
+    /// name of the relation it is on, which is in the index's schema; `None` for everything else.
+    pub on: Option<String>,
 }
 
 impl Made {
@@ -400,7 +403,7 @@ pub fn makes(st: &Statement) -> Option<Made> {
     if s.is(0, "ALTER") && s.is(1, "TABLE") {
         if let Some(at) = (2..s.t.len()).find(|&k| s.words_are(k, &["SEQUENCE", "NAME"]) && (2..k).any(|j| s.words_are(j, &["AS", "IDENTITY"]))) {
             let schema = s.name(at + 2).filter(|_| s.text(at + 3) == Some("."))?;
-            return Some(Made { class: "relation".into(), schema, name: s.name(at + 4)?, args: None });
+            return Some(Made { class: "relation".into(), schema, name: s.name(at + 4)?, args: None, on: None });
         }
         return key_index(&s);
     }
@@ -424,15 +427,24 @@ pub fn makes(st: &Statement) -> Option<Made> {
         return None;
     }
     if s.is(i, "SCHEMA") {
-        return Some(Made { class: "schema".into(), schema: String::new(), name: s.name(name)?, args: None });
+        return Some(Made { class: "schema".into(), schema: String::new(), name: s.name(name)?, args: None, on: None });
     }
     if SCHEMALESS.iter().any(|k| s.words_are(i, k)) {
-        return Some(Made { class: class_of(&s, i), schema: String::new(), name: schemaless_key(&s, i, name)?, args: None });
+        return Some(Made { class: class_of(&s, i), schema: String::new(), name: schemaless_key(&s, i, name)?, args: None, on: None });
     }
     let (schema, object) = made(st)?;
     let class = class_of(&s, i);
     let args = if class == "routine" { routine_args(&s, i, name) } else { None };
-    Some(Made { class, schema, name: object, args })
+    let on = if s.is(i, "INDEX") { index_on(&s, name) } else { None };
+    Some(Made { class, schema, name: object, args, on })
+}
+
+/// The relation a `CREATE INDEX` whose name is at `name` is on (`ON [ONLY] <schema>.<relation>`),
+/// without its schema.
+fn index_on(s: &Toks<'_>, name: usize) -> Option<String> {
+    let on = (name..s.t.len()).find(|&k| s.depth(k) == 0 && s.is(k, "ON"))?;
+    let table = if s.is(on + 1, "ONLY") { on + 2 } else { on + 1 };
+    s.name(table + 2).filter(|_| s.text(table + 1) == Some("."))
 }
 
 /// The kinds of object whose exact drop [`drop_of`] writes.
@@ -699,7 +711,7 @@ fn key_index(s: &Toks<'_>) -> Option<Made> {
     }
     let name = s.name(at + 2)?;
     let indexed = s.words_are(at + 3, &["PRIMARY", "KEY"]) || s.is(at + 3, "UNIQUE") || s.is(at + 3, "EXCLUDE");
-    indexed.then_some(Made { class: "relation".into(), schema, name, args: None })
+    indexed.then_some(Made { class: "relation".into(), schema, name, args: None, on: s.name(i + 2) })
 }
 
 /// Why a replace of the open database drops an object only if it exists.
@@ -1461,7 +1473,7 @@ const SCHEMALESS: &[&[&str]] = &[&["EXTENSION"], &["LANGUAGE"], &["CAST"], &["AC
 fn target_refused(s: &Toks<'_>, kind: usize, name: usize, creating: bool) -> Option<Verdict> {
     if SCHEMALESS.iter().any(|k| s.words_are(kind, k)) {
         if let Some(key) = schemaless_key(s, kind, name) {
-            s.subjects.borrow_mut().push(Made { class: class_of(s, kind), schema: String::new(), name: key, args: None });
+            s.subjects.borrow_mut().push(Made { class: class_of(s, kind), schema: String::new(), name: key, args: None, on: None });
         }
         return None;
     }
@@ -1469,7 +1481,7 @@ fn target_refused(s: &Toks<'_>, kind: usize, name: usize, creating: bool) -> Opt
         return match s.name(name) {
             Some(n) if system_schema(&n) => Some(Verdict::Refuse { why: format!("the schema {n}, which is the server's own") }),
             Some(n) => {
-                s.subjects.borrow_mut().push(Made { class: "schema".into(), schema: String::new(), name: n, args: None });
+                s.subjects.borrow_mut().push(Made { class: "schema".into(), schema: String::new(), name: n, args: None, on: None });
                 None
             }
             None => Some(not_listed(s)),
@@ -1495,7 +1507,7 @@ fn target_refused(s: &Toks<'_>, kind: usize, name: usize, creating: bool) -> Opt
         let class = class_of(s, kind);
         let args = if class == "routine" { routine_args(s, kind, name) } else { None };
         if !class.is_empty() {
-            s.subjects.borrow_mut().push(Made { class, schema, name: object, args });
+            s.subjects.borrow_mut().push(Made { class, schema, name: object, args, on: None });
         }
     }
     no

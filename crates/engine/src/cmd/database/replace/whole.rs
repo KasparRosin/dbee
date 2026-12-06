@@ -657,8 +657,16 @@ async fn no_outside_dependents(conn: &dyn Connection, made: &[Made]) -> Result<(
     let found = outside_dependents(conn, made).await?;
     let Some(one) = found.first() else { return Ok(()) };
     let shown = one.schema.as_ref().map_or_else(|| one.name.clone(), |s| format!("{s}.{}", one.name));
+    let misplaced = one.kind == "index"
+        && made.iter().any(|m| m.on.is_some() && Some(&m.schema) == one.schema.as_ref() && m.name == one.name);
     let why = if one.kind == "extension" {
         format!("The extension {shown} holds {}, which the file replaces: a replace never drops what an extension holds", one.depends_on)
+    } else if misplaced {
+        let why = format!(
+            "The index {shown} is on {} in the database, and the file makes an index of that name on another table: rename or drop that index first",
+            one.depends_on
+        );
+        return Err(refused(found, "renameIndex", why));
     } else {
         format!(
             "The {} {shown} depends on {}, which the file replaces, and is not in the file: export it with the rest, or drop it first",
@@ -687,6 +695,7 @@ async fn no_outside_dependents(conn: &dyn Connection, made: &[Made]) -> Result<(
 /// named as the extension.
 pub(in crate::cmd::database) async fn outside_dependents(conn: &dyn Connection, made: &[Made]) -> Result<Vec<Dependent>, Failed> {
     let Some(list) = values(made)? else { return Ok(Vec::new()) };
+    let mut found = elsewhere(conn, made).await?;
     let class = |name: &str| format!("'pg_catalog.{name}'::pg_catalog.regclass::pg_catalog.oid");
     let (rewrite, attrdef, constraint, trigger, policy, pgclass, pgtype) = (
         class("pg_rewrite"),
@@ -719,7 +728,9 @@ pub(in crate::cmd::database) async fn outside_dependents(conn: &dyn Connection, 
              JOIN o ON o.classid = {pgclass} AND o.objid = x.indrelid WHERE x.indexrelid = c.objid)) \
          ORDER BY 2, 3, 1, 4 LIMIT {REPLACES_LISTED}"
     );
-    let mut found = dependents(rows(conn, &taken).await?);
+    if found.len() < REPLACES_LISTED {
+        found.extend(dependents(rows(conn, &taken).await?));
+    }
     if found.len() < REPLACES_LISTED {
         let normal = format!(
             "{gone}, \
@@ -756,6 +767,33 @@ pub(in crate::cmd::database) async fn outside_dependents(conn: &dyn Connection, 
     }
     found.truncate(REPLACES_LISTED);
     Ok(found)
+}
+
+/// The indexes of the database named as one the file makes that are on another relation than the
+/// file makes it on (an index of a table the file does not make, a constraint's index, an index
+/// of a materialized view): the file's drop of its own index would take that one. Each as an
+/// `index` with the relation it is on as `dependsOn`; at most REPLACES_LISTED.
+async fn elsewhere(conn: &dyn Connection, made: &[Made]) -> Result<Vec<Dependent>, Failed> {
+    let mut out = Vec::new();
+    for m in made.iter().filter(|m| m.class == "relation" && m.in_schema()) {
+        if let Some(on) = &m.on {
+            out.push(format!("({}, {}, {})", lit(&m.schema)?, lit(&m.name)?, lit(on)?));
+        }
+    }
+    if out.is_empty() {
+        return Ok(Vec::new());
+    }
+    let sql = format!(
+        "WITH f(s, n, t) AS (VALUES {}) \
+         SELECT DISTINCT 'index', n.nspname::pg_catalog.text, c.relname::pg_catalog.text, tn.nspname::pg_catalog.text || '.' || t.relname::pg_catalog.text \
+         FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace JOIN f ON f.s = n.nspname AND f.n = c.relname \
+         JOIN pg_catalog.pg_index x ON x.indexrelid = c.oid JOIN pg_catalog.pg_class t ON t.oid = x.indrelid \
+         JOIN pg_catalog.pg_namespace tn ON tn.oid = t.relnamespace \
+         WHERE tn.nspname <> f.s OR t.relname <> f.t \
+         ORDER BY 2, 3, 4 LIMIT {REPLACES_LISTED}",
+        out.join(", ")
+    );
+    Ok(dependents(rows(conn, &sql).await?))
 }
 
 /// The owners and rights of the database's objects that the file's objects replace, which a

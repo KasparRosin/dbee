@@ -1005,7 +1005,7 @@ fn a_replace_matches_kind_and_signature_and_refuses_cascade() {
         "ALTER TABLE sc.idt ALTER COLUMN id ADD GENERATED ALWAYS AS IDENTITY (\n    SEQUENCE NAME sc.idt_id_seq\n    START WITH 1\n);",
         "CREATE EXTENSION IF NOT EXISTS hstore WITH SCHEMA sc;",
     ]);
-    assert!(made.contains(&Made { class: "relation".into(), schema: "sc".into(), name: "idt_id_seq".into(), args: None }), "{made:?}");
+    assert!(made.contains(&Made { class: "relation".into(), schema: "sc".into(), name: "idt_id_seq".into(), args: None, on: None }), "{made:?}");
     let schemas = vec!["sc".to_owned(), "keep".to_owned()];
     let t = Target { keep_owners: false, file_has_drops: true, schemas: &schemas, settings: None, rows: None };
     let v = |sql: &str| replace_statement(&st(sql), &t, &made);
@@ -1178,10 +1178,12 @@ fn a_part_a_clean_dump_drops_on_its_own() {
 /// check makes none.
 #[test]
 fn a_key_makes_an_index_of_its_name() {
-    let index = |schema: &str, name: &str| Some(Made { class: "relation".into(), schema: schema.into(), name: name.into(), args: None });
-    assert_eq!(makes(&st("ALTER TABLE ONLY sc.pt ADD CONSTRAINT pt_pkey PRIMARY KEY (k);")), index("sc", "pt_pkey"));
-    assert_eq!(makes(&st("ALTER TABLE ONLY sc2.pt3 ADD CONSTRAINT \"Pt3 Key\" UNIQUE (k, v);")), index("sc2", "Pt3 Key"));
-    assert_eq!(makes(&st("ALTER TABLE sc.r ADD CONSTRAINT r_ex EXCLUDE USING gist (p WITH &&);")), index("sc", "r_ex"));
+    let index = |schema: &str, name: &str, on: &str| Some(Made { class: "relation".into(), schema: schema.into(), name: name.into(), args: None, on: Some(on.into()) });
+    assert_eq!(makes(&st("ALTER TABLE ONLY sc.pt ADD CONSTRAINT pt_pkey PRIMARY KEY (k);")), index("sc", "pt_pkey", "pt"));
+    assert_eq!(makes(&st("ALTER TABLE ONLY sc2.pt3 ADD CONSTRAINT \"Pt3 Key\" UNIQUE (k, v);")), index("sc2", "Pt3 Key", "pt3"));
+    assert_eq!(makes(&st("ALTER TABLE sc.r ADD CONSTRAINT r_ex EXCLUDE USING gist (p WITH &&);")), index("sc", "r_ex", "r"));
+    assert_eq!(makes(&st("CREATE UNIQUE INDEX pidx ON sc.\"P q\" USING btree (name);")), index("sc", "pidx", "P q"));
+    assert_eq!(makes(&st("CREATE INDEX pp_k ON ONLY sc.pp USING btree (k);")), index("sc", "pp_k", "pp"));
     for none in [
         "ALTER TABLE ONLY sc.c ADD CONSTRAINT c_p FOREIGN KEY (p) REFERENCES sc.p(id);",
         "ALTER TABLE sc.c ADD CONSTRAINT c_chk CHECK (p > 0) NOT VALID;",

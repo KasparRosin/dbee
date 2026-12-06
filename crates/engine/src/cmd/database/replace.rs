@@ -495,6 +495,7 @@ fn what_to_do(code: &str) -> &'static str {
         "rowsKept" => "Disable the trigger that keeps the rows, import again, then enable it.",
         "exportDependents" => "Export those objects together with the rest, or drop them first; then inspect the file again.",
         "importIntoNew" => "Import the file into a new database instead.",
+        "renameIndex" => "Rename or drop that index in the database, or import the file into a new database; then inspect the file again.",
         "inspectFirst" => {
             "Inspect the file with database.inspectFile (the same path, schema and tables), then import it again with its replaces.token as confirmed."
         }
