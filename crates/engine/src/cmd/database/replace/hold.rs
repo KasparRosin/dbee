@@ -158,7 +158,10 @@ fn differs(was: &Replaces, now: &Replaces) -> Vec<Dependent> {
     };
     lists("owner or grants", lost(&was.lost), lost(&now.lost));
     let gone = |v: &Option<Vec<super::super::Gone>>| {
-        v.iter().flatten().map(|g| (split(&g.table).0, format!("{} {}", g.kind, g.name.as_deref().unwrap_or("")).trim_end().to_owned(), g.table.clone())).collect::<Vec<_>>()
+        v.iter()
+            .flatten()
+            .map(|g| (split(&g.table).0, format!("{} {}", g.kind, g.name.as_deref().unwrap_or("")).trim_end().to_owned(), g.table.clone()))
+            .collect::<Vec<_>>()
     };
     lists("gone with its table", gone(&was.gone), gone(&now.gone));
     out.truncate(REPLACES_LISTED);

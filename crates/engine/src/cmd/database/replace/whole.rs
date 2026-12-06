@@ -400,7 +400,13 @@ pub(in crate::cmd::database) async fn gone(conn: &dyn Connection, set: &[super::
         count += 1;
         if out.len() < REPLACES_LISTED {
             let words = gone_words(&kind, &schema, &table, &name);
-            out.push(Gone { kind, table: format!("{schema}.{table}"), name: (!name.is_empty()).then_some(name), make_again: (!again.is_empty()).then_some(again), message: words });
+            out.push(Gone {
+                kind,
+                table: format!("{schema}.{table}"),
+                name: (!name.is_empty()).then_some(name),
+                make_again: (!again.is_empty()).then_some(again),
+                message: words,
+            });
         }
     }
     Ok((out, count))
