@@ -522,10 +522,6 @@ pub(crate) fn show(app: &mut DbeeApp, ui: &mut egui::Ui, id: TabId) -> bool {
                 });
                 return;
             };
-            // ---- a new table: its name row and its COLUMNS
-            if let Some(nt) = &draft.new_table {
-                new_table_part(ui, id, draft, nt, page, busy || running, tags, &mut asked);
-            }
             let names = page.names.clone();
             let table_name = page.table.clone().unwrap_or_default();
             let base = || {
@@ -563,6 +559,10 @@ pub(crate) fn show(app: &mut DbeeApp, ui: &mut egui::Ui, id: TabId) -> bool {
                         }
                     });
                 });
+            }
+            // ---- a new table: its name row and its COLUMNS, under the read-as row
+            if let Some(nt) = &draft.new_table {
+                new_table_part(ui, id, draft, nt, page, busy || running, tags, &mut asked);
             }
             // ---- the note line, MATCH BY NAME at its right
             if said.note.is_some() || said.match_by_name {
@@ -868,7 +868,7 @@ fn new_table_part(
         // dbee's added key column.
         if nt.add_id {
             row(ui, &mut |ui| {
-                let k = ui.add_sized(vec2(COLUMNS_KEY_W, COLUMNS_ROW_H), IconButton::plain(Icon::Key).on(true));
+                let k = ui.add_sized(vec2(COLUMNS_KEY_W, COLUMNS_ROW_H), IconButton::plain(Icon::Key).on(true).ink(t.key));
                 tags.tag_value("newtable-key-id", &k, true);
                 let mut include = true;
                 let c = ui.add_sized(vec2(COLUMNS_INCLUDE_W + 32.0, COLUMNS_ROW_H), Checkbox::new(&mut include, ""));
@@ -883,7 +883,8 @@ fn new_table_part(
         }
         for (n, c) in nt.columns.iter().enumerate() {
             row(ui, &mut |ui| {
-                let k = ui.add_sized(vec2(COLUMNS_KEY_W, COLUMNS_ROW_H), IconButton::plain(Icon::Key).on(c.key));
+                let ink = if c.key { t.key } else { t.text_faint };
+                let k = ui.add_sized(vec2(COLUMNS_KEY_W, COLUMNS_ROW_H), IconButton::plain(Icon::Key).on(c.key).ink(ink));
                 tags.tag_value(&format!("newtable-key-{n}"), &k, c.key);
                 if k.clicked() {
                     // At most one key: this one moves it here, or turns it off.
