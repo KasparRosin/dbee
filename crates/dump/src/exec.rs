@@ -895,6 +895,31 @@ mod tests {
         ServerError { code: code.into(), code_label: None, message: message.into(), detail: None, hint: None, position: None, meaning: None }
     }
 
+    /// The sequence values a file of rows sets are held until its rows are in, at most
+    /// 16 MiB of statement text in all: past it the file is refused, whatever the
+    /// statements' count.
+    #[test]
+    fn held_sequence_values_are_capped_by_their_bytes() {
+        let (tables, sequences) = (Vec::new(), vec!["seq".to_owned()]);
+        let rows = dbee_sql::dumpfilter::postgres::Rows { schema: "s", tables: &tables, sequences: &sequences };
+        let target = dbee_sql::dumpfilter::postgres::Target { keep_owners: false, file_has_drops: false, schemas: &[], settings: None, rows: Some(rows) };
+        let mut f = RowsFilter::new(target);
+        let wide = format!("SELECT pg_catalog.setval('s.seq', 1, true{});", " ".repeat(1 << 20));
+        let mut refused = false;
+        for st in crate::plan::statements_of(&wide.repeat(20)).unwrap() {
+            match f.statement(&st) {
+                Verdict::Drop { .. } => {}
+                Verdict::Refuse { .. } => {
+                    refused = true;
+                    break;
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        assert!(refused, "20 MiB of held sequence values pass");
+        assert!(f.held.iter().map(|(_, t)| t.len()).sum::<usize>() <= 16 << 20);
+    }
+
     #[test]
     fn known_cause_from_server_code() {
         let cases = [
