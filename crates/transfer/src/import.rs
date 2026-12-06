@@ -15,6 +15,7 @@ use dbee_core::ColumnInfo;
 use dbee_core::TableRef;
 use dbee_core::formats::convert::{ReadAs, convert};
 use dbee_core::formats::csv::CsvReader;
+use dbee_core::formats::encoding::{DETECT_BYTES, Decoded, Detected, Encoding, detect};
 use dbee_core::formats::json::JsonReader;
 use dbee_core::formats::jsonl::JsonLinesReader;
 use dbee_core::formats::read::{RawValue, ReadError, ReadErrorKind, ReadLimits};
@@ -67,6 +68,8 @@ type NextRecord = Box<dyn FnMut() -> Result<Option<dbee_core::formats::json::Jso
 pub struct FileRead {
     /// The file starts with a UTF-8 byte order mark.
     pub bom: bool,
+    /// The encoding it was read in, and whether it starts with that encoding's byte order mark.
+    pub encoding: Detected,
     /// Its delimiter (CSV), decimal mark and date order, guessed from its start.
     pub sniffed: Sniffed,
     /// The column names: a CSV file's header; for JSON every key, in the order first seen.
@@ -100,13 +103,53 @@ fn io_error(e: &std::io::Error) -> ReadError {
     ReadError { row: None, line: 1, byte: 1, kind: ReadErrorKind::Io(e.to_string()) }
 }
 
-/// The start of the file as text, cut at its last whole character (and a byte order mark left out).
-fn sample(path: &Path) -> Result<String, ReadError> {
+/// The encoding `path` is read in: `given`, or what its first bytes say ([`detect`]); and whether
+/// it starts with that encoding's byte order mark. UTF-16 given without an order takes the one
+/// its mark says, else little-endian.
+pub fn file_encoding(path: &Path, given: Option<Encoding>) -> Result<Detected, ReadError> {
     let mut f = File::open(path).map_err(|e| io_error(&e))?;
+    let mut head = vec![0u8; DETECT_BYTES];
+    let mut filled = 0;
+    while filled < head.len() {
+        let n = f.read(head.get_mut(filled..).unwrap_or_default()).map_err(|e| io_error(&e))?;
+        if n == 0 {
+            break;
+        }
+        filled += n;
+    }
+    head.truncate(filled);
+    let marked = |encoding: Encoding, mark: &[u8]| Detected { encoding, bom: head.starts_with(mark) };
+    Ok(match given {
+        None => detect(&head),
+        Some(Encoding::Utf16) if head.starts_with(&[0xFE, 0xFF]) => Detected { encoding: Encoding::Utf16Be, bom: true },
+        Some(Encoding::Utf16 | Encoding::Utf16Le) => marked(Encoding::Utf16Le, &[0xFF, 0xFE]),
+        Some(Encoding::Utf16Be) => marked(Encoding::Utf16Be, &[0xFE, 0xFF]),
+        Some(Encoding::Utf8) => marked(Encoding::Utf8, &[0xEF, 0xBB, 0xBF]),
+        Some(other) => Detected { encoding: other, bom: false },
+    })
+}
+
+/// `source`'s text as UTF-8: as it is in UTF-8 (the readers check it), else decoded.
+fn text_of<R: Read + Send + 'static>(source: R, encoding: Encoding) -> Box<dyn Read + Send> {
+    match encoding {
+        Encoding::Utf8 => Box::new(source),
+        other => Box::new(Decoded::new(source, other)),
+    }
+}
+
+/// The start of the file as text, cut at its last whole character (and a byte order mark left out).
+fn sample(path: &Path, encoding: Encoding) -> Result<String, ReadError> {
+    let mut f = text_of(File::open(path).map_err(|e| io_error(&e))?, encoding);
     let mut buf = vec![0u8; SAMPLE_BYTES];
     let mut filled = 0;
     while filled < buf.len() {
-        let n = f.read(buf.get_mut(filled..).unwrap_or_default()).map_err(|e| io_error(&e))?;
+        let n = match f.read(buf.get_mut(filled..).unwrap_or_default()) {
+            Ok(n) => n,
+            // The text up to a character the encoding does not hold: the readers name its place.
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => 0,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(io_error(&e)),
+        };
         if n == 0 {
             break;
         }
@@ -124,8 +167,9 @@ fn sample(path: &Path) -> Result<String, ReadError> {
 /// up to [`SCAN_BYTES`] or [`SCAN_TIME`]. `delimiter` overrides the guessed one. A file that has no
 /// header, cannot be opened, or is not UTF-8 before its header is an error; any later failure is
 /// [`FileRead::error`].
-pub fn read_file(path: &Path, kind: FileKind, delimiter: Option<u8>, keep: usize) -> Result<FileRead, ReadError> {
-    read_file_seeing(path, kind, delimiter, keep, SCAN_BYTES, None)
+/// `encoding`: the one the user chose; `None` detects it ([`file_encoding`]).
+pub fn read_file(path: &Path, kind: FileKind, delimiter: Option<u8>, keep: usize, encoding: Option<Encoding>) -> Result<FileRead, ReadError> {
+    read_file_seeing(path, kind, delimiter, keep, encoding, SCAN_BYTES, None)
 }
 
 /// [`read_file`] up to `scan_bytes` in place of [`SCAN_BYTES`], with `seen` given each record the
@@ -136,17 +180,27 @@ pub fn read_file_seeing(
     kind: FileKind,
     delimiter: Option<u8>,
     keep: usize,
+    encoding: Option<Encoding>,
     scan_bytes: u64,
     mut seen: Option<&mut dyn FnMut(&[String], &[RawValue])>,
 ) -> Result<FileRead, ReadError> {
-    let sample = sample(path)?;
+    let found = file_encoding(path, encoding)?;
+    let sample = sample(path, found.encoding)?;
     let file = File::open(path).map_err(|e| io_error(&e))?;
     let read = Arc::new(AtomicU64::new(0));
-    let source = BufReader::new(Counted { inner: file, read: Arc::clone(&read) });
+    let source = text_of(BufReader::new(Counted { inner: file, read: Arc::clone(&read) }), found.encoding);
     let started = Instant::now();
     let more = || read.load(Ordering::Relaxed) < scan_bytes && started.elapsed() < SCAN_TIME;
-    let mut out =
-        FileRead { bom: false, sniffed: Sniffed::default(), columns: Vec::new(), rows: Vec::new(), records: 0, complete: false, error: None };
+    let mut out = FileRead {
+        bom: false,
+        encoding: found,
+        sniffed: Sniffed::default(),
+        columns: Vec::new(),
+        rows: Vec::new(),
+        records: 0,
+        complete: false,
+        error: None,
+    };
     match kind {
         FileKind::Csv => {
             let sniffed = sniff_csv(&sample);
@@ -332,6 +386,7 @@ pub fn scan_for_new_table(
     kind: FileKind,
     delimiter: Option<u8>,
     keep: usize,
+    encoding: Option<Encoding>,
     read_as: ReadAs,
     d: Dialect,
     check: &KeysToCheck,
@@ -377,7 +432,7 @@ pub fn scan_for_new_table(
             }
         }
     };
-    let read = read_file_seeing(path, kind, delimiter, keep, scan_bytes, Some(&mut visit))?;
+    let read = read_file_seeing(path, kind, delimiter, keep, encoding, scan_bytes, Some(&mut visit))?;
     let n = read.columns.len();
     let mut guesses: Vec<_> = infer.iter().map(Infer::guess).collect();
     guesses.resize(n, Infer::new(read_as).guess());
@@ -748,6 +803,8 @@ pub struct ImportPlan {
     pub path: std::path::PathBuf,
     pub kind: FileKind,
     pub delimiter: Option<u8>,
+    /// The encoding the preview read the file in.
+    pub encoding: Encoding,
     pub read_as: ReadAs,
     pub table: TableRef,
     /// The file's column names, as the preview read them (a JSON record's values are found by them).
@@ -803,7 +860,7 @@ fn batches(plan: &ImportPlan) -> tokio::sync::mpsc::Receiver<Result<Batch, Impor
     let plan = plan.clone();
     std::thread::spawn(move || {
         let send = |m| tx.blocking_send(m).is_ok();
-        let mut records = match records(&plan.path, plan.kind, plan.delimiter, &plan.file_columns) {
+        let mut records = match records(&plan.path, plan.kind, plan.delimiter, plan.encoding, &plan.file_columns) {
             Ok(r) => r,
             Err(e) => {
                 send(Err(ImportFailed::Read(e)));
@@ -878,13 +935,13 @@ impl Records {
     }
 }
 
-fn records(path: &Path, kind: FileKind, delimiter: Option<u8>, columns: &[String]) -> Result<Records, ReadError> {
-    let source = BufReader::new(File::open(path).map_err(|e| io_error(&e))?);
+fn records(path: &Path, kind: FileKind, delimiter: Option<u8>, encoding: Encoding, columns: &[String]) -> Result<Records, ReadError> {
+    let source = text_of(BufReader::new(File::open(path).map_err(|e| io_error(&e))?), encoding);
     let next: Box<dyn FnMut() -> Result<Option<(u64, u64, Vec<RawValue>)>, ReadError> + Send> = match kind {
         FileKind::Csv => {
             let d = match delimiter {
                 Some(d) => d,
-                None => sniff_csv(&sample(path)?).delimiter.byte(),
+                None => sniff_csv(&sample(path, encoding)?).delimiter.byte(),
             };
             let mut r = CsvReader::new(source, d, ReadLimits::FILE)?;
             Box::new(move || Ok(r.next_record()?.map(|rec| (rec.row, rec.line, rec.values))))
