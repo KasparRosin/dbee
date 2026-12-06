@@ -37,10 +37,12 @@ pub struct Item<'a> {
 }
 
 impl Item<'_> {
-    /// How it reads and is tagged: `public.orders`, or the name alone.
+    /// How its row is tagged: `public.orders`, or the name alone. With a schema, a `.` or `\`
+    /// inside either name is escaped with `\`, so `a.b` · `c` and `a` · `b.c` stay apart.
     pub fn key(&self) -> String {
+        let escaped = |n: &str| n.replace('\\', "\\\\").replace('.', "\\.");
         match self.schema {
-            Some(schema) => format!("{schema}.{}", self.name),
+            Some(schema) => format!("{}.{}", escaped(schema), escaped(self.name)),
             None => self.name.to_owned(),
         }
     }
@@ -352,6 +354,17 @@ mod tests {
         let h = list(Theme::Light, vec![false; 20], CHECK_LIST_ROWS);
         let drawn: Vec<usize> = h.state().drawn.iter().map(|(i, _)| *i).collect();
         assert_eq!(drawn, (0..CHECK_LIST_ROWS - 1).collect::<Vec<_>>());
+    }
+
+    /// A dot inside a schema or a table name does not make two rows one id: `a.b` · `c` and `a`
+    /// · `b.c` are tagged apart; a name without one reads as before.
+    #[test]
+    fn a_dot_in_a_name_does_not_join_two_rows() {
+        let one = Item { schema: Some("a.b"), name: "c" }.key();
+        let other = Item { schema: Some("a"), name: "b.c" }.key();
+        assert_ne!(one, other);
+        assert_eq!(Item { schema: Some("public"), name: "orders" }.key(), "public.orders");
+        assert_eq!(Item { schema: None, name: "a.b" }.key(), "a.b", "without a schema nothing can join");
     }
 
     #[test]
