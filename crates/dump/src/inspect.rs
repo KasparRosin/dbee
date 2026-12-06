@@ -33,6 +33,9 @@ const STRING_MAX: u64 = 1 << 30;
 pub const PG_NAME_BYTES: usize = 63;
 /// The most table-of-contents entries [`toc`] keeps; an archive of more is not listed.
 pub const TOC_ENTRIES_KEPT: u64 = 200_000;
+/// The most dependencies, of all its entries together, [`toc`] keeps; an archive of more is not
+/// listed.
+pub const TOC_DEPS_KEPT: u64 = 4_000_000;
 
 /// One entry of an archive's table of contents, as `pg_restore --use-list` names it by `id`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -131,7 +134,7 @@ pub fn toc(path: &Path) -> Result<Option<Vec<TocEntry>>, String> {
 /// [`toc`] of the archive `r` reads.
 fn toc_in(r: &mut impl Read) -> Option<Vec<TocEntry>> {
     let mut facts = Inspected::default();
-    let mut a = Archive { r, int_size: 4, off_size: 8, version: (0, 0), entries: Some(Vec::new()) };
+    let mut a = Archive { r, int_size: 4, off_size: 8, version: (0, 0), entries: Some(Vec::new()), deps_kept: 0 };
     let read = a.read(&mut facts);
     read.and(a.entries)
 }
@@ -401,7 +404,7 @@ fn mysql_made(tail: &[u8]) -> Option<String> {
 /// a damaged or newer archive still says what it is.
 fn archive(r: &mut impl Read) -> Inspected {
     let mut facts = Inspected { kind: Kind::PgArchive, engine: Some("PostgreSQL"), ..Inspected::default() };
-    let mut a = Archive { r, int_size: 4, off_size: 8, version: (0, 0), entries: None };
+    let mut a = Archive { r, int_size: 4, off_size: 8, version: (0, 0), entries: None, deps_kept: 0 };
     let _ = a.read(&mut facts);
     facts
 }
@@ -413,6 +416,8 @@ struct Archive<'r, R> {
     version: (u8, u8),
     /// The entries read, when they are kept ([`toc`]).
     entries: Option<Vec<TocEntry>>,
+    /// The dependencies `entries` holds, all entries together.
+    deps_kept: u64,
 }
 
 /// `pg_backup` formats: 1 is custom, the one whose table of contents follows its header.
@@ -544,6 +549,10 @@ impl<R: Read> Archive<'_, R> {
                     return None;
                 }
                 if self.entries.is_some() {
+                    self.deps_kept = self.deps_kept.saturating_add(1);
+                    if self.deps_kept > TOC_DEPS_KEPT {
+                        return None;
+                    }
                     ids.push(dep.trim().parse::<i64>().ok()?);
                 }
             }
