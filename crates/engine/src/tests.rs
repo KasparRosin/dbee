@@ -1919,21 +1919,27 @@ fn one_confirmation_covers_every_loss() {
     assert!(matches!(s.execute("connection.close", params), Ok(Outcome::Started(_))), "accepted, not asked again");
 }
 
-/// While a connection is being opened (an OPEN of another database replaces its connection once
-/// that is open), no transfer can start: the OPEN stops only the transfers it was told about.
+/// While another database is being opened in place of a connection, no transfer of that
+/// connection can start: the OPEN stops only the transfers it was told about. Opening a new
+/// connection, or replacing another one, leaves its transfers free to start.
 #[test]
-fn no_transfer_starts_while_an_open_is_in_flight() {
+fn no_transfer_starts_on_a_connection_being_replaced() {
     let mut s = m4_session(false);
     let id = s.state.connections[0].id;
-    let before = crate::transfers::side::SideConnect::of(&s, id).err();
-    assert_ne!(before.as_ref().map(EngineError::code), Some("busy"), "{before:?}");
+    let other = crate::ConnectionId(id.0 + 100);
+    // A side connection of the stand-in session may fail for other reasons; only `busy` counts.
+    let busy = |s: &Session| crate::transfers::side::SideConnect::of(s, id).err().is_some_and(|e| e.code() == "busy");
+    assert!(!busy(&s));
     let job = s.spawn_attempt(crate::cmd::connection::OPEN, |stop| async move {
         stop.stopped().await;
         let apply: crate::Apply = Box::new(|_: &mut Session| Ok(crate::cmd::ignored()));
         apply
     });
-    let e = crate::transfers::side::SideConnect::of(&s, id).err();
-    assert_eq!(e.as_ref().map(EngineError::code), Some("busy"), "{e:?}");
+    assert!(!busy(&s), "an open of a new connection");
+    s.state.reopening = Some((job, other));
+    assert!(!busy(&s), "another connection being replaced");
+    s.state.reopening = Some((job, id));
+    assert!(busy(&s), "this connection being replaced");
     let _ = s.jobs.stop(job);
 }
 
