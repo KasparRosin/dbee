@@ -10,8 +10,8 @@
 //! - the body then says, in this order, the running transfer and what stopping it leaves, then
 //!   the query text and staged changes that will be lost.
 //!
-//! The answer covers every loss the prompt named: the close runs again with `accept` (the
-//! losses' `what`s) and, with a transaction, `end`. A disconnect is never forced: a close that
+//! The answer covers exactly the losses the prompt showed: the close runs again with the
+//! question's `confirm` and, with a transaction, `end`. A disconnect is never forced: a close that
 //! finds a loss the answer did not cover asks again.
 
 use dbee_engine::Json;

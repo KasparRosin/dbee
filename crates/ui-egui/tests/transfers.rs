@@ -779,6 +779,22 @@ fn after_stop_the_closes_other_questions_are_still_asked() {
     assert_eq!(ui.document()["screen"], "workspace", "not closed before the new loss is answered");
 }
 
+/// The answer covers what the question showed, not kinds of loss: a second tab of text typed
+/// after the question is asked about again, and nothing closes meanwhile.
+#[test]
+fn a_loss_of_the_same_kind_after_the_question_is_asked_about_again() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = on_orders(db);
+    ui.execute("tab.newQuery", json!({ "text": "select 1 -- one" }));
+    ui.frame();
+    menu(&mut ui, "File", "connection.close");
+    assert_eq!(ui.value("dialog-text"), json!("The text of 1 query tab will be lost."));
+    ui.execute("tab.newQuery", json!({ "text": "select 2 -- two" }));
+    ui.click("dialog-ok");
+    ui.until("the question again", |ui| ui.tag("dialog-text").is_some_and(|t| t["value"] == json!("The text of 2 query tabs will be lost.")));
+    assert_eq!(ui.document()["screen"], "workspace", "not closed before the new loss is answered");
+}
+
 /// An export and unsaved query text: one question names both; CANCEL leaves the export running
 /// and the connection open.
 #[test]
