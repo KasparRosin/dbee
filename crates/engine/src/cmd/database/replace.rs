@@ -479,7 +479,8 @@ pub(super) fn refused(objects: Vec<Dependent>, code: &str, why: String) -> Faile
 /// file showed.
 pub(super) fn not_inspected() -> EngineError {
     let why = "A replace runs only what an inspection of the file showed, and this one was not given it: inspect the file first, then import it with what the inspection answered; nothing was imported.";
-    DatabaseError::ReplaceRefused { objects: Vec::new(), what_to_do: Words::new("inspectFirst", what_to_do("inspectFirst")) }.into_error(why.to_owned())
+    DatabaseError::ReplaceRefused { objects: Vec::new(), what_to_do: Words::new("inspectFirst", what_to_do("inspectFirst")) }
+        .into_error(why.to_owned())
 }
 
 /// What the user can do about a refused replace of `code`.

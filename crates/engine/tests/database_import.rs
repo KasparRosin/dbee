@@ -634,10 +634,7 @@ fn a_cancel_ends_the_reading_of_a_large_gzip_in_the_job() {
     }
     std::fs::write(&path, gz).unwrap();
     let (name, _one, _drop) = new_database(server);
-    for params in [
-        json!({ "path": path, "into": "new", "name": name }),
-        json!({ "path": path, "into": "replace", "confirmed": "not read yet" }),
-    ] {
+    for params in [json!({ "path": path, "into": "new", "name": name }), json!({ "path": path, "into": "replace", "confirmed": "not read yet" })] {
         let job = match s.execute("database.import", params.clone()) {
             Ok(dbee_engine::Outcome::Started(job)) => job,
             other => panic!("not started: {other:?}"),
@@ -2218,8 +2215,7 @@ fn a_whole_replace_keeps_an_overload_the_file_does_not_make() {
         let dumped = whole_of(server, &src);
         psql_on(server, &src, "CREATE FUNCTION sc.f(x text) RETURNS text LANGUAGE sql AS 'SELECT x || x'");
         let other = |server: &Server| psql_on(server, &src, "SELECT sc.f('ab'::text)");
-        import(&mut s, json!({ "path": path, "into": "replace" }))
-            .unwrap_or_else(|e| panic!("{}: {e} [{}] {}", server.name, e.code(), e.data()));
+        import(&mut s, json!({ "path": path, "into": "replace" })).unwrap_or_else(|e| panic!("{}: {e} [{}] {}", server.name, e.code(), e.data()));
         assert_eq!(other(server), "abab", "{}", server.name);
         psql_on(server, &src, "DROP FUNCTION sc.f(text)");
         assert_eq!(whole_of(server, &src), dumped, "{}", server.name);
@@ -2264,8 +2260,7 @@ fn identity_columns_replace_from_a_real_clean_dump() {
             psql_on(server, &src, sql);
         }
         assert_ne!(whole_of(server, &src), dumped);
-        import(&mut s, json!({ "path": path, "into": "replace" }))
-            .unwrap_or_else(|e| panic!("{}: {e} [{}] {}", server.name, e.code(), e.data()));
+        import(&mut s, json!({ "path": path, "into": "replace" })).unwrap_or_else(|e| panic!("{}: {e} [{}] {}", server.name, e.code(), e.data()));
         assert_eq!(whole_of(server, &src), dumped, "{}", server.name);
     }
 }
@@ -2500,8 +2495,7 @@ fn a_file_with_drops_of_its_own_gets_none_from_dbee() {
         std::fs::write(&path, at_end(&text, "CREATE TABLE sc.extra (x int);")).unwrap();
         let said = facts(&mut s, &path);
         assert!(said["replaces"]["objects"].as_array().unwrap().contains(&json!("sc.extra")), "{said}");
-        import(&mut s, json!({ "path": path, "into": "replace" }))
-            .unwrap_or_else(|e| panic!("{}: {e} [{}] {}", server.name, e.code(), e.data()));
+        import(&mut s, json!({ "path": path, "into": "replace" })).unwrap_or_else(|e| panic!("{}: {e} [{}] {}", server.name, e.code(), e.data()));
         assert_eq!(psql_on(server, &src, "SELECT count(*) FROM sc.extra"), "0", "{}", server.name);
         // Made again, the file's CREATE of it fails: dbee did not drop it.
         let e = import_err(&mut s, json!({ "path": path, "into": "replace" }));
@@ -2926,8 +2920,7 @@ fn whatever_befalls_either_pg_restore_run_the_database_stays_as_it_was() {
         }
         let tools = counting_restore(server, &archive, "cat \"$d/first.sql\"\n");
         let mut s = stub_session(server, &src, tools.clone(), &home);
-        import(&mut s, json!({ "path": archive, "into": "replace" }))
-            .unwrap_or_else(|e| panic!("{}: {e} [{}] {}", server.name, e.code(), e.data()));
+        import(&mut s, json!({ "path": archive, "into": "replace" })).unwrap_or_else(|e| panic!("{}: {e} [{}] {}", server.name, e.code(), e.data()));
         assert_eq!(std::fs::read_to_string(tools.join("count")).unwrap().trim(), "2", "{}", server.name);
         assert_eq!(whole_of(server, &src), dumped, "{}", server.name);
     }
@@ -3026,7 +3019,11 @@ fn a_pick_into_a_new_database_names_what_it_leaves_out() {
         export(&mut s, &archive, json!({ "format": "archive" }));
         let (name, _one, _drop) = new_database(server);
         let done = s
-            .run_blocking("database.import", json!({ "path": archive, "into": "new", "name": name, "tables": [{ "schema": "sc", "table": "docs" }] }), T)
+            .run_blocking(
+                "database.import",
+                json!({ "path": archive, "into": "new", "name": name, "tables": [{ "schema": "sc", "table": "docs" }] }),
+                T,
+            )
             .unwrap_or_else(|e| panic!("{}: {e} [{}] {}", server.name, e.code(), e.data()));
         let left = &done["pickLeftOut"];
         let kinds: Vec<(&str, &str)> =
@@ -3353,8 +3350,7 @@ fn a_view_owned_by_another_role_does_not_fail_the_replace() {
         ] {
             psql_on(server, &src, &sql);
         }
-        import(&mut s, json!({ "path": path, "into": "replace" }))
-            .unwrap_or_else(|e| panic!("{}: {e} [{}] {}", server.name, e.code(), e.data()));
+        import(&mut s, json!({ "path": path, "into": "replace" })).unwrap_or_else(|e| panic!("{}: {e} [{}] {}", server.name, e.code(), e.data()));
         assert_eq!(whole_of(server, &src), dumped, "{}", server.name);
     }
 }
@@ -3615,7 +3611,16 @@ fn a_whole_replace_refuses_a_table_that_is_a_partition_of_an_outside_parent() {
                 "INSERT INTO keep.par VALUES (1, 1)",
             ],
         ),
-        ("an inheriting child", "keep.base", &["DROP TABLE sc.c", "CREATE TABLE keep.base (id int, p int)", "CREATE TABLE sc.c () INHERITS (keep.base)", "INSERT INTO sc.c VALUES (1, 1)"]),
+        (
+            "an inheriting child",
+            "keep.base",
+            &[
+                "DROP TABLE sc.c",
+                "CREATE TABLE keep.base (id int, p int)",
+                "CREATE TABLE sc.c () INHERITS (keep.base)",
+                "INSERT INTO sc.c VALUES (1, 1)",
+            ],
+        ),
     ];
     for server in [pg14(), pgnew()] {
         for (what, parent, changes) in cases {
@@ -3652,12 +3657,38 @@ fn a_whole_replace_refuses_a_table_that_is_a_partition_of_an_outside_parent() {
 #[test]
 fn a_whole_replace_refuses_an_index_of_the_file_s_name_on_another_relation() {
     require_testdb!();
-    let setup = ["CREATE SCHEMA sc", "CREATE TABLE sc.p (id int PRIMARY KEY, name text)", "CREATE INDEX pidx ON sc.p (name)", "INSERT INTO sc.p VALUES (1, 'a')"];
+    let setup = [
+        "CREATE SCHEMA sc",
+        "CREATE TABLE sc.p (id int PRIMARY KEY, name text)",
+        "CREATE INDEX pidx ON sc.p (name)",
+        "INSERT INTO sc.p VALUES (1, 'a')",
+    ];
     let cases: [(&str, &str, &[&str]); 4] = [
-        ("an index on an outside table", "pidx", &["DROP INDEX sc.pidx", "CREATE TABLE sc.other (name text, id int)", "INSERT INTO sc.other VALUES ('x', 1)", "CREATE UNIQUE INDEX pidx ON sc.other (name, id)"]),
-        ("a constraint's index on an outside table", "pidx", &["DROP INDEX sc.pidx", "CREATE TABLE sc.other (name text, id int)", "ALTER TABLE sc.other ADD CONSTRAINT pidx UNIQUE (name, id)"]),
-        ("an index on an outside materialized view", "pidx", &["DROP INDEX sc.pidx", "CREATE MATERIALIZED VIEW sc.mv AS SELECT 1 AS one", "CREATE INDEX pidx ON sc.mv (one)"]),
-        ("a key's index name on an outside table", "p_pkey", &["ALTER TABLE sc.p DROP CONSTRAINT p_pkey", "CREATE TABLE sc.other (id int)", "CREATE UNIQUE INDEX p_pkey ON sc.other (id)"]),
+        (
+            "an index on an outside table",
+            "pidx",
+            &[
+                "DROP INDEX sc.pidx",
+                "CREATE TABLE sc.other (name text, id int)",
+                "INSERT INTO sc.other VALUES ('x', 1)",
+                "CREATE UNIQUE INDEX pidx ON sc.other (name, id)",
+            ],
+        ),
+        (
+            "a constraint's index on an outside table",
+            "pidx",
+            &["DROP INDEX sc.pidx", "CREATE TABLE sc.other (name text, id int)", "ALTER TABLE sc.other ADD CONSTRAINT pidx UNIQUE (name, id)"],
+        ),
+        (
+            "an index on an outside materialized view",
+            "pidx",
+            &["DROP INDEX sc.pidx", "CREATE MATERIALIZED VIEW sc.mv AS SELECT 1 AS one", "CREATE INDEX pidx ON sc.mv (one)"],
+        ),
+        (
+            "a key's index name on an outside table",
+            "p_pkey",
+            &["ALTER TABLE sc.p DROP CONSTRAINT p_pkey", "CREATE TABLE sc.other (id int)", "CREATE UNIQUE INDEX p_pkey ON sc.other (id)"],
+        ),
     ];
     for server in [pg14(), pgnew()] {
         for (what, index, changes) in cases {
@@ -3672,7 +3703,9 @@ fn a_whole_replace_refuses_an_index_of_the_file_s_name_on_another_relation() {
             let before = whole_of(server, &src);
             for path in [&clean, &plain] {
                 let said = s.run_blocking("database.inspectFile", json!({ "path": path }), T).unwrap();
-                let named = |refused: &Json| refused.as_array().is_some_and(|r| r.iter().any(|d| d["kind"] == "index" && d["schema"] == "sc" && d["name"] == index));
+                let named = |refused: &Json| {
+                    refused.as_array().is_some_and(|r| r.iter().any(|d| d["kind"] == "index" && d["schema"] == "sc" && d["name"] == index))
+                };
                 assert!(named(&said["replaces"]["refused"]), "{} {what} {}: {said}", server.name, path.display());
                 let e = import_err(&mut s, json!({ "path": path, "into": "replace" }));
                 assert_eq!(e.code(), "replaceRefused", "{} {what}: {e} {}", server.name, e.data());
@@ -3854,8 +3887,7 @@ fn another_role_s_operators_in_public_never_run_in_dbee_s_reads() {
     s.run_blocking("database.import", json!({ "path": path, "into": "replace", "confirmed": said["replaces"]["token"] }), T)
         .unwrap_or_else(|e| panic!("{e} [{}] {}", e.code(), e.data()));
     ran("a whole replace");
-    import(&mut s, json!({ "path": rows, "into": "replace", "schema": "sc" }))
-        .unwrap_or_else(|e| panic!("{e} [{}] {}", e.code(), e.data()));
+    import(&mut s, json!({ "path": rows, "into": "replace", "schema": "sc" })).unwrap_or_else(|e| panic!("{e} [{}] {}", e.code(), e.data()));
     ran("a rows replace");
 }
 
@@ -4009,8 +4041,7 @@ fn an_open_tab_shows_the_columns_a_whole_replace_made() {
         common::open_table(&mut s, "sc", "t");
         let cells = |s: &mut TestSession| common::run(s, "table.read", json!({}))["rows"].clone();
         assert_eq!(cells(&mut s), json!([["1", "old", "bee"]]), "{}", server.name);
-        import(&mut s, json!({ "path": path, "into": "replace" }))
-            .unwrap_or_else(|e| panic!("{}: {e} [{}] {}", server.name, e.code(), e.data()));
+        import(&mut s, json!({ "path": path, "into": "replace" })).unwrap_or_else(|e| panic!("{}: {e} [{}] {}", server.name, e.code(), e.data()));
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         while cells(&mut s) != json!([["1", "file", "5"]]) {
             assert!(std::time::Instant::now() < deadline, "{}: the tab still shows {}", server.name, cells(&mut s));

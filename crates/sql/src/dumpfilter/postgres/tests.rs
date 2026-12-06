@@ -1193,7 +1193,9 @@ fn a_part_a_clean_dump_drops_on_its_own() {
 /// check makes none.
 #[test]
 fn a_key_makes_an_index_of_its_name() {
-    let index = |schema: &str, name: &str, on: &str| Some(Made { class: "relation".into(), schema: schema.into(), name: name.into(), args: None, on: Some(on.into()) });
+    let index = |schema: &str, name: &str, on: &str| {
+        Some(Made { class: "relation".into(), schema: schema.into(), name: name.into(), args: None, on: Some(on.into()) })
+    };
     assert_eq!(makes(&st("ALTER TABLE ONLY sc.pt ADD CONSTRAINT pt_pkey PRIMARY KEY (k);")), index("sc", "pt_pkey", "pt"));
     assert_eq!(makes(&st("ALTER TABLE ONLY sc2.pt3 ADD CONSTRAINT \"Pt3 Key\" UNIQUE (k, v);")), index("sc2", "Pt3 Key", "pt3"));
     assert_eq!(makes(&st("ALTER TABLE sc.r ADD CONSTRAINT r_ex EXCLUDE USING gist (p WITH &&);")), index("sc", "r_ex", "r"));
@@ -1247,5 +1249,8 @@ fn no_drop_is_written_for_an_argument_typed_from_a_table() {
         let d = drop_of(&st(sql));
         assert!(d.as_ref().is_err_and(|kind| kind.contains("a.g") || kind.contains("a.p")), "{sql}: {d:?}");
     }
-    assert_eq!(drop_of(&st("CREATE FUNCTION a.g(x integer) RETURNS integer LANGUAGE sql AS 'SELECT 3';")).ok().flatten().as_deref(), Some("DROP FUNCTION IF EXISTS \"a\".\"g\"(integer);"));
+    assert_eq!(
+        drop_of(&st("CREATE FUNCTION a.g(x integer) RETURNS integer LANGUAGE sql AS 'SELECT 3';")).ok().flatten().as_deref(),
+        Some("DROP FUNCTION IF EXISTS \"a\".\"g\"(integer);")
+    );
 }

@@ -198,7 +198,8 @@ pub(super) async fn stamp_until_stopped(path: &std::path::Path, stop: &Stop) -> 
 /// The length and modification time of the file at `path`, `None` when it cannot be read.
 fn length_and_time(f: &std::fs::File) -> Option<(u64, Option<u64>)> {
     let meta = f.metadata().ok()?;
-    let modified = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+    let modified =
+        meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
     Some((meta.len(), modified))
 }
 

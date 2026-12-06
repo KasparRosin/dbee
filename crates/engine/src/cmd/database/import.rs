@@ -495,8 +495,7 @@ pub(super) fn left_out_json(p: &Picked) -> Json {
         "FK CONSTRAINT" => "foreign key".to_owned(),
         other => other.to_lowercase(),
     };
-    let listed: Vec<Json> =
-        p.left_out.iter().map(|u| json!({ "kind": kind(&u.desc), "schema": u.schema, "name": u.name, "why": u.why })).collect();
+    let listed: Vec<Json> = p.left_out.iter().map(|u| json!({ "kind": kind(&u.desc), "schema": u.schema, "name": u.name, "why": u.why })).collect();
     json!({ "count": p.left_out_count, "listed": listed })
 }
 

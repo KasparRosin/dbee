@@ -661,8 +661,7 @@ async fn no_outside_dependents(conn: &dyn Connection, made: &[Made]) -> Result<(
     let found = outside_dependents(conn, made).await?;
     let Some(one) = found.first() else { return Ok(()) };
     let shown = one.schema.as_ref().map_or_else(|| one.name.clone(), |s| format!("{s}.{}", one.name));
-    let misplaced = one.kind == "index"
-        && made.iter().any(|m| m.on.is_some() && Some(&m.schema) == one.schema.as_ref() && m.name == one.name);
+    let misplaced = one.kind == "index" && made.iter().any(|m| m.on.is_some() && Some(&m.schema) == one.schema.as_ref() && m.name == one.name);
     if matches!(one.kind.as_str(), "partition" | "inheriting table")
         && made.iter().any(|m| m.class == "relation" && Some(&m.schema) == one.schema.as_ref() && m.name == one.name)
     {
