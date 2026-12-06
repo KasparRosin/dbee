@@ -1,4 +1,4 @@
-//! The import page (flows §4, flows-db §10): the tab File ▸ Import into Table… and the tree's
+//! The import page: the tab File ▸ Import into Table… and the tree's
 //! Import… open, read through the armed `import.preview` and its canned draft.
 
 mod common;
@@ -353,7 +353,7 @@ fn a_failed_import_says_nothing_was_imported_on_the_page() {
     assert!(ui.tag("notice").is_none(), "no toast while the page is the active tab");
 }
 
-// ---- Import as a new table (M4.58) --------------------------------------------------------------
+// ---- Import as a new table --------------------------------------------------------------
 
 /// The new-table page on `shop` with a file read through the armed new-table draft.
 fn new_table_page(db: &dbee_testkit::TestDb) -> Ui {

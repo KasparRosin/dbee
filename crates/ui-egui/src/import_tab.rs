@@ -1,5 +1,5 @@
 //! The import page: a tab that previews one file's import into a table, lets the user say which
-//! file column feeds each table column, and runs it (flows §4, flows-db §10).
+//! file column feeds each table column, and runs it, or makes a new table from the file.
 //!
 //! Top to bottom: the file bar (FILE, CHOOSE, the file's facts at the right: `3 rows  5 columns`);
 //! the read-as row (DELIMITER for CSV, DECIMAL, DATES), each opening on what the preview used; the
