@@ -1487,6 +1487,34 @@ fn a_json_key_first_seen_past_the_scan_refuses_the_import() {
     }
 }
 
+/// A new table from a file whose scan stops before its end: on MySQL and MariaDB a text column is
+/// then not sized from the scanned values, so a value past the scan longer than every scanned
+/// one is stored whole, as on every engine.
+#[cfg(feature = "fakes")]
+#[test]
+fn a_new_tables_text_column_takes_a_longer_value_past_the_scan() {
+    let _db = dbee_testkit::require_testdb!();
+    let mut text = String::new();
+    for i in 1..=20_000u32 {
+        text.push_str(&format!("{{\"code\":\"C{i}\",\"price\":1}}\n"));
+    }
+    text.push_str("{\"code\":\"a code longer than any before it\",\"price\":2}\n");
+    let (_dir, path) = file("long.jsonl", text.as_bytes());
+    for t in common::engine_targets() {
+        let schema = t.schema("scratch").to_owned();
+        let new = dbee_testkit::unique("long_late");
+        let _guard = dropped_at_end(&t, &schema, &new);
+        let mut s = connected_to(&t);
+        s.set_scan_bytes(100_000);
+        let done = s
+            .run_blocking("schema.importNewTable", json!({ "schema": schema, "path": path, "table": new }), common::T)
+            .unwrap_or_else(|e| panic!("{}: {e} {}", t.name(), e.data()));
+        assert_eq!(q(&t, &format!("SELECT count(*) FROM {schema}.{new}")), "20001", "{}: {done}", t.name());
+        assert_eq!(q(&t, &format!("SELECT code FROM {schema}.{new} WHERE price = 2")), "a code longer than any before it", "{}", t.name());
+        assert_eq!(q(&t, &format!("SELECT code FROM {schema}.{new} WHERE code = 'C10000'")), "C10000", "{}", t.name());
+    }
+}
+
 /// A JSON column fed from a JSON Lines file, as dbee's own export writes one: a JSON string is
 /// stored as that string (`"123"` stays a string, a string that spells an object stays a
 /// string), an object and a number as themselves, and JSON `null` as SQL NULL; a CSV file's text
