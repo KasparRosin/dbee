@@ -364,7 +364,15 @@ impl Splitter {
                 let waiting = self.buf.len().saturating_sub(self.start);
                 let next = if waiting <= RESCAN { self.buf.len().saturating_add(1) } else { self.start.saturating_add(waiting.saturating_mul(2)) };
                 // Never wait past the cap: the statement may end before it.
-                self.rescan_at = next.min(self.start.saturating_add(self.cap).saturating_add(1));
+                let mut at = next.min(self.start.saturating_add(self.cap).saturating_add(1));
+                // Nor, once, past as many bytes as a statement may have tokens: a token is at
+                // least one byte, so a statement over that cap is found as soon as its bytes can
+                // hold that many.
+                let tokens = self.start.saturating_add(self.tokens).saturating_add(1);
+                if tokens > self.buf.len() {
+                    at = at.min(tokens);
+                }
+                self.rescan_at = at;
                 Ok(None)
             }
             Scan::Empty => {
