@@ -912,6 +912,29 @@ impl Drop for Scratch {
     }
 }
 
+/// `sql` run on PostgreSQL server `server`'s database `database` through dbee's own driver, as
+/// the test servers' login; the first column of its first row, or empty. For a database a test
+/// made (the seed is only read).
+pub fn sql_on(db: &TestDb, server: &Server, database: &str, sql: &str) -> String {
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    rt.block_on(async {
+        let mut config = server_config(server);
+        config.database = database.into();
+        let target = dbee_driver::Target {
+            config: &config,
+            password: Some(&db.password),
+            tunnel: None,
+            purpose: dbee_driver::Purpose::Browse,
+            create_file: false,
+            allowed_dirs: None,
+        };
+        let conn = dbee_drivers::all().for_kind(DbKind::Postgres).unwrap().connect(target).await.unwrap_or_else(|e| panic!("{database}: {e}"));
+        let r = conn.run_untyped(sql, dbee_driver::QUERY_LIMITS).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+        conn.close().await;
+        r.rows.first().and_then(|row| row.first()).and_then(Clone::clone).unwrap_or_default()
+    })
+}
+
 /// The pids of the sessions on `server` named `dbee` (every dbee connection carries the name),
 /// now.
 pub fn dbee_sessions(server: &Server) -> std::collections::BTreeSet<u32> {

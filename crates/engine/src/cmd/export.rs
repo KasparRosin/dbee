@@ -1073,6 +1073,8 @@ fn query_export(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> 
     let order = outcome.order().cloned();
     let from = TransferFrom::Tab(q.id);
     let query = c.query.as_ref().filter(|q| !q.is_closed()).map(Arc::clone);
+    // A statement running on the query connection (a run of any tab, a commit or a rollback).
+    let session_busy = c.query_run.is_some();
     let read_only = c.config.read_only || c.info.read_only;
     if !held && query.is_none() {
         return Err(disabled(SETTINGS_UNREADABLE));
@@ -1092,10 +1094,13 @@ fn query_export(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> 
     if held {
         let scope = if result.complete { "all" } else { "shown" };
         // A MySQL file says which zone its values were printed in, read from the tab's session
-        // when no statement may have changed it since.
+        // when no statement may have changed it since. The export does not wait for a statement
+        // running on that session: the file is then written without the zone, and says so.
         let zone = match (&written, &query) {
-            (Format::Sql { dialect: dbee_sql::Dialect::MySql, .. }, Some(q)) if !moved_since => Some(Ok(Arc::clone(q))),
-            (Format::Sql { dialect: dbee_sql::Dialect::MySql, .. }, _) => Some(Err(zone_unknown())),
+            (Format::Sql { dialect: dbee_sql::Dialect::MySql, .. }, _) if moved_since => Some(Err(zone_unknown())),
+            (Format::Sql { dialect: dbee_sql::Dialect::MySql, .. }, None) => Some(Err(zone_unread(ZONE_NO_SESSION))),
+            (Format::Sql { dialect: dbee_sql::Dialect::MySql, .. }, Some(_)) if session_busy => Some(Err(zone_unread(ZONE_BUSY))),
+            (Format::Sql { dialect: dbee_sql::Dialect::MySql, .. }, Some(q)) => Some(Ok(Arc::clone(q))),
             _ => None,
         };
         let work = export_held(Held { result, order, literals, zone }, scope, part, written, stop, progress);
@@ -1106,7 +1111,7 @@ fn query_export(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> 
     let open = crate::transfers::side::open_side_connection(s, id, Purpose::Query, Arc::clone(&stop))?;
     let shown = u64::try_from(result.rows.len()).unwrap_or(u64::MAX);
     let job = Rerun { statement, dialect, query, settings: plan.settings, variables: plan.variables, database: plan.database, read_only, shown };
-    let work = export_rerun(open, job, part, written, stop, progress);
+    let work = async move { export_rerun(open, job, part, written, stop, progress).await.map_err(from_rerun) };
     Ok(Outcome::Started(crate::transfers::start(s, "query.export", started, |_| work, then)))
 }
 
@@ -1268,6 +1273,20 @@ struct Held {
     zone: Option<Result<Arc<dyn dbee_driver::Connection>, Warning>>,
 }
 
+/// Why the zone of a held result's SQL file was not read: no session of the tab is open.
+const ZONE_NO_SESSION: &str = "This tab has no open session to read its time zone from";
+/// Why the zone of a held result's SQL file was not read: a statement runs on the tab's session.
+const ZONE_BUSY: &str = "Another statement is running on this tab's session, so dbee did not wait to read its time zone";
+
+/// The [`WarningCode::ZoneNotNamed`] warning of a held result whose zone was not read: `why`.
+fn zone_unread(why: &str) -> Warning {
+    let message = format!(
+        "{why}, so the file cannot name the zone its values are in: load it on a session in that zone, \
+         or TIMESTAMP values may load as other instants."
+    );
+    Warning { code: WarningCode::ZoneNotNamed, object: None, message }
+}
+
 /// The [`WarningCode::ZoneNotNamed`] warning of a held result whose zone may have changed since.
 fn zone_unknown() -> Warning {
     let message = "A statement run since this result was made may have changed the tab's time zone, which the file therefore cannot name: \
@@ -1292,11 +1311,19 @@ async fn export_held(
     let format = match format {
         Format::Sql { dialect, table, columns, head, .. } => {
             let head = match zone {
-                Some(Ok(conn)) => {
-                    let (head, warning) = rerun_head(&conn, dialect, &stop).await?;
-                    warnings.extend(warning);
-                    head
-                }
+                // A session that fails to answer (gone, killed) costs the file its zone, not
+                // the export.
+                Some(Ok(conn)) => match rerun_head(&conn, dialect, &stop).await {
+                    Ok((head, warning)) => {
+                        warnings.extend(warning);
+                        head
+                    }
+                    Err(_) if stop.is_set() => return Err(cancelled()),
+                    Err(e) => {
+                        warnings.push(zone_unread(&format!("dbee could not read this tab's time zone ({})", e.to_string().trim_end_matches('.'))));
+                        head
+                    }
+                },
                 Some(Err(warning)) => {
                     warnings.push(warning);
                     head
@@ -1693,8 +1720,51 @@ fn cancel(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
     crate::transfers::cancel(s, params, true)
 }
 
+/// A re-run's failure, its data saying `rerun: true` (the rows shown can still be saved); a
+/// cancel is not a failure and stays as it is.
+fn from_rerun(e: EngineError) -> EngineError {
+    match e {
+        EngineError::Db { code, message, mut data } if code != "cancelled" => {
+            match &mut data {
+                Json::Object(m) => {
+                    m.insert("rerun".into(), json!(true));
+                }
+                other => *other = json!({ "rerun": true }),
+            }
+            EngineError::Db { code, message, data }
+        }
+        other => other,
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    /// Every failure of a re-run says it came from the re-run; a cancel does not.
+    #[test]
+    fn a_rerun_failure_says_rerun_in_its_data() {
+        let server = DbError::Server(Box::new(dbee_driver::ServerError {
+            code: "42P01".into(),
+            code_label: None,
+            message: "relation \"shop.gone\" does not exist".into(),
+            detail: None,
+            hint: None,
+            position: None,
+            meaning: None,
+        }));
+        for e in [
+            refused_write(db_failed(&server), 7),
+            TransferError::RerunWrites { shown: 7 }.into_error("wrote"),
+            TransferError::RerunTemporaryTable { shown: 7, table: "t".into() }.into_error("temporary"),
+            db_failed(&DbError::ConnectionLost),
+        ] {
+            let code = e.code();
+            let e = from_rerun(e);
+            assert_eq!((e.code(), &e.data()["rerun"]), (code, &json!(true)), "{e} {}", e.data());
+        }
+        let e = from_rerun(cancelled());
+        assert_eq!((e.code(), e.data().get("rerun")), ("cancelled", None), "{}", e.data());
+    }
+
     /// Only the read-only transaction's refusal reads as "the statement tried to write": any other
     /// server error of a re-run keeps the server's words and code.
     #[test]

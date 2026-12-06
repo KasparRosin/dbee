@@ -28,7 +28,8 @@ use dbee_core::RelKind;
 use serde_json::json;
 
 use dbee_core::ColumnInfo;
-use dbee_core::formats::convert::{DateOrder as CoreDateOrder, Decimal as CoreDecimal, ReadAs};
+use dbee_core::formats::convert::ReadAs;
+pub use dbee_core::formats::convert::{DateOrder, Decimal};
 use dbee_core::formats::encoding::Encoding;
 use dbee_core::formats::read::ReadError;
 use dbee_core::formats::sniff::Sniffed;
@@ -174,23 +175,6 @@ pub struct Formats {
     /// Every day is 12 or less, so the order is a guess.
     pub dates_ambiguous: bool,
     pub bom: bool,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum Decimal {
-    #[default]
-    Point,
-    Comma,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum DateOrder {
-    #[default]
-    Ymd,
-    Dmy,
-    Mdy,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -359,18 +343,50 @@ fn import_enabled(s: &Session) -> Result<(), String> {
     crate::transfers::none_running(s)
 }
 
-/// How the file is read: format, encoding, delimiter, decimal mark, date order.
-fn read_params(params: &Json) -> Result<(), EngineError> {
-    p::opt_one_of(params, "format", &["csv", "json", "jsonl"])?;
-    p::opt_one_of(params, "encoding", ENCODINGS)?;
-    if let Some(d) = p::opt_str(params, "delimiter")?
-        && d.chars().count() != 1
-    {
-        return Err(bad("`delimiter` must be one character"));
-    }
-    p::opt_one_of(params, "decimal", &["point", "comma"])?;
-    p::opt_one_of(params, "dates", &["ymd", "dmy", "mdy"])?;
-    Ok(())
+/// How a file is read, as the params say: `None` takes what the file looks like.
+#[derive(Clone, Debug)]
+struct FileSettings {
+    /// `format`, or the file name's extension.
+    kind: FileKind,
+    /// `delimiter`: one ASCII character.
+    delimiter: Option<u8>,
+    decimal: Option<Decimal>,
+    dates: Option<DateOrder>,
+    encoding: Option<Encoding>,
+}
+
+/// The file settings of an import or a preview of `path`: format, encoding, delimiter, decimal
+/// mark, date order. A delimiter that is not one ASCII character is refused.
+fn read_params(params: &Json, path: &std::path::Path) -> Result<FileSettings, EngineError> {
+    let kind = match p::opt_one_of(params, "format", &["csv", "json", "jsonl"])? {
+        Some("json") => FileKind::Json,
+        Some("jsonl") => FileKind::Jsonl,
+        Some(_) => FileKind::Csv,
+        None => FileKind::of_path(path),
+    };
+    let delimiter = match p::opt_str(params, "delimiter")? {
+        None => None,
+        Some(d) => {
+            let mut chars = d.chars();
+            match (chars.next(), chars.next()) {
+                (Some(c), None) if c.is_ascii() => u8::try_from(c).ok(),
+                (Some(_), None) => return Err(bad("`delimiter` must be an ASCII character")),
+                _ => return Err(bad("`delimiter` must be one character")),
+            }
+        }
+    };
+    let decimal = match p::opt_one_of(params, "decimal", &["point", "comma"])? {
+        Some("comma") => Some(Decimal::Comma),
+        Some(_) => Some(Decimal::Point),
+        None => None,
+    };
+    let dates = match p::opt_one_of(params, "dates", &["ymd", "dmy", "mdy"])? {
+        Some("dmy") => Some(DateOrder::Dmy),
+        Some("mdy") => Some(DateOrder::Mdy),
+        Some(_) => Some(DateOrder::Ymd),
+        None => None,
+    };
+    Ok(FileSettings { kind, delimiter, decimal, dates, encoding: chosen_encoding(params)? })
 }
 
 /// `columns`: `[{table, from: "<file column>" | <0-based index> | null}]`, its shape only.
@@ -420,7 +436,7 @@ fn table_import(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> 
     }
     target(params, true)?;
     let path = needed_path(s, params, "path")?;
-    read_params(params)?;
+    let file = read_params(params, &path)?;
     columns_param(params)?;
     let same_key = match p::opt_one_of(params, "sameKey", &["stop", "update", "skip"])? {
         Some("update") => Some(dbee_transfer::import::SameKey::Update),
@@ -446,19 +462,7 @@ fn table_import(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> 
     let dialect = s.state.dialect(Which::Id(connection));
     let ask = ImportAsk {
         path: path.clone(),
-        kind: match p::opt_str(params, "format")? {
-            Some("json") => FileKind::Json,
-            Some("jsonl") => FileKind::Jsonl,
-            Some(_) => FileKind::Csv,
-            None => FileKind::of_path(&path),
-        },
-        delimiter: p::opt_str(params, "delimiter")?.and_then(|d| u8::try_from(u32::from(d.chars().next()?)).ok()),
-        decimal: p::opt_str(params, "decimal")?.map(|d| if d == "comma" { Decimal::Comma } else { Decimal::Point }),
-        dates: p::opt_str(params, "dates")?.map(|d| match d {
-            "dmy" => DateOrder::Dmy,
-            "mdy" => DateOrder::Mdy,
-            _ => DateOrder::Ymd,
-        }),
+        file,
         table: table.clone(),
         columns: info.columns.iter().filter(|c| !c.hidden).cloned().collect(),
         key: info.primary_key.clone(),
@@ -466,7 +470,6 @@ fn table_import(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> 
         fold: dialect.column_key("A") == dialect.column_key("a"),
         nul_ok: dialect.literal("\0").is_ok(),
         same_key,
-        encoding: chosen_encoding(params)?,
     };
     let stop = Arc::new(crate::jobs::Stop::default());
     let progress = Arc::new(dbee_driver::transfer::Progress::new(None, None, None));
@@ -491,10 +494,7 @@ fn table_import(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> 
 /// What `table.import` asks for, taken from the session as it starts.
 struct ImportAsk {
     path: PathBuf,
-    kind: FileKind,
-    delimiter: Option<u8>,
-    decimal: Option<Decimal>,
-    dates: Option<DateOrder>,
+    file: FileSettings,
     table: TableRef,
     columns: Vec<ColumnInfo>,
     key: Vec<String>,
@@ -503,8 +503,6 @@ struct ImportAsk {
     /// The engine stores a NUL in text.
     nul_ok: bool,
     same_key: Option<dbee_transfer::import::SameKey>,
-    /// The `encoding` param: `None` detects it.
-    encoding: Option<Encoding>,
 }
 
 /// The import's job: the file's columns read and matched as the preview matches them (the
@@ -517,8 +515,8 @@ async fn import_job(
     progress: Arc<dbee_driver::transfer::Progress>,
 ) -> Result<Json, EngineError> {
     use dbee_transfer::import::{ImportFailed, ImportPlan, SameKey as Same, import_rows};
-    let (path, kind, delimiter) = (ask.path.clone(), ask.kind, ask.delimiter);
-    let encoding = ask.encoding;
+    let (path, kind, delimiter) = (ask.path.clone(), ask.file.kind, ask.file.delimiter);
+    let encoding = ask.file.encoding;
     let read = crate::transfers::blocking(move || read_file(&path, kind, delimiter, PREVIEW_ROWS, encoding)).await?;
     let read = read.map_err(|e| file_refused(&ask.path, &e))?;
     if let Some(e) = &read.error {
@@ -542,24 +540,12 @@ async fn import_job(
         (false, None) => return Err(bad("`sameKey` is required: the file gives the table's key (\"stop\", \"update\" or \"skip\")")),
     };
     let detected = read.sniffed;
-    let read_as = ReadAs {
-        decimal: match ask.decimal {
-            Some(Decimal::Comma) => CoreDecimal::Comma,
-            Some(Decimal::Point) => CoreDecimal::Point,
-            None => detected.decimal,
-        },
-        dates: match ask.dates {
-            Some(DateOrder::Dmy) => CoreDateOrder::Dmy,
-            Some(DateOrder::Mdy) => CoreDateOrder::Mdy,
-            Some(DateOrder::Ymd) => CoreDateOrder::Ymd,
-            None => detected.dates,
-        },
-    };
+    let read_as = ReadAs { decimal: ask.file.decimal.unwrap_or(detected.decimal), dates: ask.file.dates.unwrap_or(detected.dates) };
     let plan = ImportPlan {
         create: None,
         path: ask.path.clone(),
-        kind: ask.kind,
-        delimiter: ask.delimiter.or((ask.kind == FileKind::Csv).then(|| detected.delimiter.byte())),
+        kind: ask.file.kind,
+        delimiter: ask.file.delimiter.or((ask.file.kind == FileKind::Csv).then(|| detected.delimiter.byte())),
         encoding: read.encoding.encoding,
         read_as,
         table: ask.table.clone(),
@@ -649,13 +635,13 @@ fn new_table_import(s: &mut Session, params: &Json) -> Result<Outcome, EngineErr
     }
     target(params, false)?;
     let path = needed_path(s, params, "path")?;
-    read_params(params)?;
+    let file = read_params(params, &path)?;
     new_columns_param(params)?;
     p::bool_or(params, "addId", false)?;
     let tab = named_tab(s, params, connection)?.map(Tab::id);
     let schema = dialog_schema(s, params, connection)?;
     let dialect = s.state.dialect(Which::Id(connection));
-    let ask = NewAsk::of(params, dialect, &schema, &path)?;
+    let ask = NewAsk::of(params, dialect, &schema, &path, file)?;
     let name = ask.name.clone().unwrap_or_else(|| suggested_table_name(dialect, &path));
     if name.trim().is_empty() {
         return Err(bad("`table` must not be empty"));
@@ -723,10 +709,7 @@ struct NewAsk {
     dialect: Dialect,
     schema: String,
     path: PathBuf,
-    kind: FileKind,
-    delimiter: Option<u8>,
-    decimal: Option<Decimal>,
-    dates: Option<DateOrder>,
+    file: FileSettings,
     /// `table`: the table's name; `None` takes the suggested one.
     name: Option<String>,
     /// `newColumns`: `None` takes the suggested columns.
@@ -735,21 +718,10 @@ struct NewAsk {
     add_id: Option<bool>,
     /// How far the scan that checks the key reads ([`dbee_transfer::import::SCAN_BYTES`]).
     scan_bytes: u64,
-    /// The `encoding` param: `None` detects it.
-    encoding: Option<Encoding>,
 }
 
 impl NewAsk {
-    fn of(params: &Json, dialect: Dialect, schema: &str, path: &std::path::Path) -> Result<NewAsk, EngineError> {
-        let delimiter = match p::opt_str(params, "delimiter")? {
-            None => None,
-            Some(d) => Some(
-                u8::try_from(u32::from(d.chars().next().unwrap_or(',')))
-                    .ok()
-                    .filter(u8::is_ascii)
-                    .ok_or_else(|| bad("`delimiter` must be an ASCII character"))?,
-            ),
-        };
+    fn of(params: &Json, dialect: Dialect, schema: &str, path: &std::path::Path, file: FileSettings) -> Result<NewAsk, EngineError> {
         let columns = match p::opt_array(params, "newColumns")? {
             None => None,
             Some(items) => Some(
@@ -776,21 +748,8 @@ impl NewAsk {
             dialect,
             schema: schema.to_owned(),
             path: path.to_owned(),
-            kind: match p::opt_str(params, "format")? {
-                Some("json") => FileKind::Json,
-                Some("jsonl") => FileKind::Jsonl,
-                Some(_) => FileKind::Csv,
-                None => FileKind::of_path(path),
-            },
-            delimiter,
+            file,
             scan_bytes: dbee_transfer::import::SCAN_BYTES,
-            encoding: chosen_encoding(params)?,
-            decimal: p::opt_str(params, "decimal")?.map(|d| if d == "comma" { Decimal::Comma } else { Decimal::Point }),
-            dates: p::opt_str(params, "dates")?.map(|d| match d {
-                "dmy" => DateOrder::Dmy,
-                "mdy" => DateOrder::Mdy,
-                _ => DateOrder::Ymd,
-            }),
             name: p::opt_str(params, "table")?.map(str::to_owned),
             columns,
             add_id: params.get("addId").and_then(Json::as_bool),
@@ -830,32 +789,33 @@ struct NewRead {
 /// Reads the file for a new table (on a blocking thread): first, when the caller did not say the
 /// decimal mark and the date order, the file's start to guess them, then the scan with them.
 async fn read_for_new_table(ask: &NewAsk, keep: usize) -> Result<NewRead, EngineError> {
-    let (path, kind, delimiter) = (ask.path.clone(), ask.kind, ask.delimiter);
-    let guessed = if ask.decimal.is_none() || ask.dates.is_none() {
-        let encoding = ask.encoding;
+    let (path, kind, delimiter) = (ask.path.clone(), ask.file.kind, ask.file.delimiter);
+    let guessed = if ask.file.decimal.is_none() || ask.file.dates.is_none() {
+        let encoding = ask.file.encoding;
         let first = crate::transfers::blocking(move || read_file(&path, kind, delimiter, keep, encoding)).await?;
         let first = first.map_err(|e| file_refused(&ask.path, &e))?;
         formats_of(&first.sniffed, first.bom, kind)
     } else {
         Formats::default()
     };
-    let read_as = core_read_as(&Formats { decimal: ask.decimal.unwrap_or(guessed.decimal), dates: ask.dates.unwrap_or(guessed.dates), ..guessed });
+    let read_as =
+        core_read_as(&Formats { decimal: ask.file.decimal.unwrap_or(guessed.decimal), dates: ask.file.dates.unwrap_or(guessed.dates), ..guessed });
     // The key columns the page chose, or (suggesting) the file's `id`.
     let check = match &ask.columns {
         Some(cols) => KeysToCheck { names: cols.iter().filter(|c| c.key && c.include).map(|c| c.from.clone()).collect(), id: false },
         None => KeysToCheck { names: Vec::new(), id: true },
     };
-    let (path, d, scan_bytes, encoding) = (ask.path.clone(), ask.dialect, ask.scan_bytes, ask.encoding);
+    let (path, d, scan_bytes, encoding) = (ask.path.clone(), ask.dialect, ask.scan_bytes, ask.file.encoding);
     let scanned =
         crate::transfers::blocking(move || scan_for_new_table(&path, kind, delimiter, keep, encoding, read_as, d, &check, scan_bytes)).await?;
     let (read, scan) = scanned.map_err(|e| file_refused(&ask.path, &e))?;
     let detected = formats_of(&read.sniffed, read.bom, kind);
     let mut used = detected.clone();
-    if let Some(d) = ask.delimiter {
+    if let Some(d) = ask.file.delimiter {
         used.delimiter = Some(char::from(d));
     }
-    used.decimal = ask.decimal.unwrap_or(guessed.decimal);
-    used.dates = ask.dates.unwrap_or(guessed.dates);
+    used.decimal = ask.file.decimal.unwrap_or(guessed.decimal);
+    used.dates = ask.file.dates.unwrap_or(guessed.dates);
     Ok(NewRead { read, scan, detected, used })
 }
 
@@ -999,8 +959,8 @@ async fn new_table_job(
     let plan = ImportPlan {
         create: Some(create),
         path: ask.path.clone(),
-        kind: ask.kind,
-        delimiter: ask.delimiter.or((ask.kind == FileKind::Csv).then(|| nr.read.sniffed.delimiter.byte())),
+        kind: ask.file.kind,
+        delimiter: ask.file.delimiter.or((ask.file.kind == FileKind::Csv).then(|| nr.read.sniffed.delimiter.byte())),
         encoding: nr.read.encoding.encoding,
         read_as: core_read_as(&nr.used),
         table: table.clone(),
@@ -1169,31 +1129,14 @@ fn given_columns(params: &Json) -> Result<Vec<(String, Source)>, EngineError> {
 }
 
 fn core_read_as(f: &Formats) -> ReadAs {
-    ReadAs {
-        decimal: match f.decimal {
-            Decimal::Point => CoreDecimal::Point,
-            Decimal::Comma => CoreDecimal::Comma,
-        },
-        dates: match f.dates {
-            DateOrder::Ymd => CoreDateOrder::Ymd,
-            DateOrder::Dmy => CoreDateOrder::Dmy,
-            DateOrder::Mdy => CoreDateOrder::Mdy,
-        },
-    }
+    ReadAs { decimal: f.decimal, dates: f.dates }
 }
 
 fn formats_of(s: &Sniffed, bom: bool, kind: FileKind) -> Formats {
     Formats {
         delimiter: (kind == FileKind::Csv).then(|| char::from(s.delimiter.byte())),
-        decimal: match s.decimal {
-            CoreDecimal::Point => Decimal::Point,
-            CoreDecimal::Comma => Decimal::Comma,
-        },
-        dates: match s.dates {
-            CoreDateOrder::Ymd => DateOrder::Ymd,
-            CoreDateOrder::Dmy => DateOrder::Dmy,
-            CoreDateOrder::Mdy => DateOrder::Mdy,
-        },
+        decimal: s.decimal,
+        dates: s.dates,
         dates_ambiguous: s.dates_ambiguous,
         bom,
     }
@@ -1216,24 +1159,19 @@ fn mapping_refused(b: &BadMapping) -> EngineError {
 struct PreviewPlan {
     seq: u64,
     path: PathBuf,
-    kind: FileKind,
-    delimiter: Option<u8>,
-    decimal: Option<Decimal>,
-    dates: Option<DateOrder>,
+    file: FileSettings,
     keep: usize,
     table: TableRef,
     columns: Vec<ColumnInfo>,
     key: Option<Vec<String>>,
     given: Vec<(String, Source)>,
     fold: bool,
-    /// The `encoding` param: `None` detects it.
-    encoding: Option<Encoding>,
 }
 
 fn preview(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
     let tab = p::tab_id(params, "tab")?;
     let path = needed_path(s, params, "path")?;
-    read_params(params)?;
+    let file = read_params(params, &path)?;
     columns_param(params)?;
     new_columns_param(params)?;
     p::bool_or(params, "addId", false)?;
@@ -1251,30 +1189,9 @@ fn preview(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
         ImportInto::Table(t) => t,
         ImportInto::NewTable { schema } => {
             let dialect = s.state.dialect(Which::Id(import.connection));
-            let ask = NewAsk::of(params, dialect, schema, &path)?;
+            let ask = NewAsk::of(params, dialect, schema, &path, file)?;
             return new_table_preview(s, tab, import.connection, ask, keep);
         }
-    };
-    let delimiter = match p::opt_str(params, "delimiter")? {
-        None => None,
-        Some(d) => Some(
-            u8::try_from(u32::from(d.chars().next().unwrap_or(',')))
-                .ok()
-                .filter(u8::is_ascii)
-                .ok_or_else(|| bad("`delimiter` must be an ASCII character"))?,
-        ),
-    };
-    let decimal = p::opt_str(params, "decimal")?.map(|d| if d == "comma" { Decimal::Comma } else { Decimal::Point });
-    let dates = p::opt_str(params, "dates")?.map(|d| match d {
-        "dmy" => DateOrder::Dmy,
-        "mdy" => DateOrder::Mdy,
-        _ => DateOrder::Ymd,
-    });
-    let kind = match p::opt_str(params, "format")? {
-        Some("json") => FileKind::Json,
-        Some("jsonl") => FileKind::Jsonl,
-        Some(_) => FileKind::Csv,
-        None => FileKind::of_path(&path),
     };
     let catalog = super::table::catalog(s, Which::Id(import.connection))?;
     let info = super::table::lookup(&catalog, table)?;
@@ -1284,17 +1201,13 @@ fn preview(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
     let plan = PreviewPlan {
         seq,
         path,
-        kind,
-        delimiter,
-        decimal,
-        dates,
+        file,
         keep,
         table: table.clone(),
         columns: info.columns.iter().filter(|c| !c.hidden).cloned().collect(),
         key,
         given: given_columns(params)?,
         fold: dialect.column_key("A") == dialect.column_key("a"),
-        encoding: chosen_encoding(params)?,
     };
     let stop = Arc::new(crate::jobs::Stop::default());
     let open = crate::transfers::side::open_side_connection(s, import.connection, dbee_driver::Purpose::Transfer, Arc::clone(&stop))?;
@@ -1331,19 +1244,19 @@ async fn preview_job(
     open: impl std::future::Future<Output = Result<Arc<dyn dbee_driver::Connection>, crate::transfers::side::SideError>> + Send,
     plan: PreviewPlan,
 ) -> Result<ImportDraft, EngineError> {
-    let (path, kind, delimiter, keep, encoding) = (plan.path.clone(), plan.kind, plan.delimiter, plan.keep, plan.encoding);
+    let (path, kind, delimiter, keep, encoding) = (plan.path.clone(), plan.file.kind, plan.file.delimiter, plan.keep, plan.file.encoding);
     let read = crate::transfers::blocking(move || read_file(&path, kind, delimiter, keep, encoding)).await?;
     let read = read.map_err(|e| file_refused(&plan.path, &e))?;
     let bytes = std::fs::metadata(&plan.path).map(|m| m.len()).unwrap_or(0);
     let detected = formats_of(&read.sniffed, read.bom, kind);
     let mut used = detected.clone();
-    if let Some(d) = plan.delimiter {
+    if let Some(d) = plan.file.delimiter {
         used.delimiter = Some(char::from(d));
     }
-    if let Some(d) = plan.decimal {
+    if let Some(d) = plan.file.decimal {
         used.decimal = d;
     }
-    if let Some(d) = plan.dates {
+    if let Some(d) = plan.file.dates {
         used.dates = d;
     }
     let matching = match_columns(&read.columns, &plan.columns, &plan.given, plan.fold).map_err(|b| mapping_refused(&b))?;
@@ -1546,7 +1459,7 @@ async fn new_preview_job(
         seq,
         path: ask.path.clone(),
         bytes,
-        format: match ask.kind {
+        format: match ask.file.kind {
             FileKind::Csv => FileFormat::Csv,
             FileKind::Json => FileFormat::Json,
             FileKind::Jsonl => FileFormat::Jsonl,

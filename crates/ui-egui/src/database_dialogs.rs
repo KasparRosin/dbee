@@ -609,6 +609,19 @@ pub(crate) fn tool_says(tool: &Tool, name: &str, server: &str) -> ToolSays {
     }
 }
 
+/// What a file of `format` written by the chosen tool will need to be read, as the tool state's
+/// `formats[].restoreNeeds` says: `Some(None)` when any version reads it, `None` when the state
+/// says nothing about it (no tool chosen yet).
+fn restore_needs(tool: &Tool, format: &str) -> Option<Option<String>> {
+    let Tool::Known(t) = tool else { return None };
+    let f = t["formats"].as_array()?.iter().find(|f| f["format"] == format)?;
+    let needs = f.get("restoreNeeds")?;
+    Some(match (needs["tool"].as_str(), needs["atLeast"].as_str()) {
+        (Some(tool), Some(at_least)) => Some(format!("The file will need {tool} {at_least} or newer to read it.")),
+        _ => None,
+    })
+}
+
 /// Why the chosen `format` (`archive`, `sql`) can't be written with the tool as `tool` knows it
 /// (`ToolState.formats`: per format whether the chosen tool makes it, and what it needs):
 /// `Plain SQL needs pg_dump 14.19 or newer.` `None` when it fits, or nothing says.
@@ -628,7 +641,7 @@ fn format_unfit(tool: &Tool, format: &str) -> Option<String> {
 
 /// The tool line, or what stands in its place, with the lines under it; under FILE (`TOOL_GAP`
 /// above it) unless it stops the export, when it comes first in the body.
-pub(crate) fn tool_part(ui: &mut egui::Ui, says: &ToolSays, needs_17: bool, tags: &mut Tags, asked: &mut Act) {
+pub(crate) fn tool_part(ui: &mut egui::Ui, says: &ToolSays, needs: Option<&str>, tags: &mut Tags, asked: &mut Act) {
     let Some((words, danger)) = &says.line else { return };
     let t = theme::tokens(ui.ctx());
     if says.off.is_none() || says.state == "asking" {
@@ -671,9 +684,9 @@ pub(crate) fn tool_part(ui: &mut egui::Ui, says: &ToolSays, needs_17: bool, tags
             act => *asked = act,
         }
     }
-    if needs_17 && says.off.is_none() {
-        let r = ui.add(egui::Label::new(Text::Small.rich(NEEDS_17).color(t.text_muted)).wrap());
-        tags.tag_value("dialog-needs-tool17", &r, NEEDS_17);
+    if let Some(needs) = needs.filter(|_| says.off.is_none()) {
+        let r = ui.add(egui::Label::new(Text::Small.rich(needs).color(t.text_muted)).wrap());
+        tags.tag_value("dialog-needs-tool17", &r, needs);
     }
 }
 
@@ -793,7 +806,10 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut DatabaseForm, tool: &Tool, pi
     let there = form.file.there();
     let says = tool_says(tool, form.tool_name(), &form.server).refused_pick(form.tool_pick.refused.as_deref());
     let first = says.off.is_some() && says.state != "asking";
-    let unfit = if says.off.is_none() && form.postgres() { format_unfit(tool, if form.archive { "archive" } else { "sql" }) } else { None };
+    let format = if form.archive { "archive" } else { "sql" };
+    let unfit = if says.off.is_none() && form.postgres() { format_unfit(tool, format) } else { None };
+    // What the file will need to be read: the chosen tool's word for the format, else the dialog's.
+    let needs = restore_needs(tool, format).unwrap_or_else(|| form.needs_17.then(|| NEEDS_17.to_owned()));
     let mut asked = form.tool_pick.picked(pickers).map_or(Act::None, |path| Act::SetTool(Some(path)));
     let mut choose = false;
     let mut entered = false;
@@ -810,7 +826,7 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut DatabaseForm, tool: &Tool, pi
             // What stops the export comes first, under the text line, so it is in view in a short
             // window too; the line naming the tool that runs stays under FILE.
             if first {
-                tool_part(ui, &says, form.needs_17, tags, &mut asked);
+                tool_part(ui, &says, needs.as_deref(), tags, &mut asked);
                 ui.add_space(DIALOG_BODY_GAP);
             }
             if form.chooses_database() {
@@ -908,7 +924,7 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut DatabaseForm, tool: &Tool, pi
                 note_line(ui, there.then_some(REPLACES), short, "dialog-file-note", tags);
             }
             if !first {
-                tool_part(ui, &says, form.needs_17, tags, &mut asked);
+                tool_part(ui, &says, needs.as_deref(), tags, &mut asked);
             }
             buttons[0].enabled = !form.file.text.trim().is_empty()
                 && (form.whole || form.ticked.contains(&true))
@@ -1324,6 +1340,19 @@ mod tests {
         assert_eq!(format_unfit(&t, "archive"), None);
         assert_eq!(format_unfit(&Tool::Known(json!({ "chosen": null })), "sql"), None, "no formats: nothing said");
         assert_eq!(format_unfit(&Tool::Asking, "sql"), None);
+    }
+
+    /// The chosen tool's word on what its file needs to be read wins over the dialog's: per format,
+    /// the tool and version, or nothing when any version reads it.
+    #[test]
+    fn what_the_file_needs_comes_from_the_chosen_tool() {
+        let t = Tool::Known(json!({ "formats": [
+            { "format": "archive", "fits": true, "restoreNeeds": { "tool": "pg_restore", "atLeast": "17" } },
+            { "format": "sql", "fits": true, "restoreNeeds": null } ] }));
+        assert_eq!(restore_needs(&t, "archive"), Some(Some("The file will need pg_restore 17 or newer to read it.".to_owned())));
+        assert_eq!(restore_needs(&t, "sql"), Some(None), "any version reads it");
+        assert_eq!(restore_needs(&Tool::Known(json!({ "formats": [{ "format": "sql", "fits": true }] })), "sql"), None, "not said");
+        assert_eq!(restore_needs(&Tool::Asking, "sql"), None);
     }
 
     /// A refusal's case is its words' code: a refusal with no `code` of its own is tagged by

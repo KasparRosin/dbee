@@ -1919,6 +1919,25 @@ fn one_confirmation_covers_every_loss() {
     assert!(matches!(s.execute("connection.close", params), Ok(Outcome::Started(_))), "accepted, not asked again");
 }
 
+/// An accepted close with `end` whose transfer does not stop in time stays connected, and its
+/// `transferStillStopping` says how the transaction ended all the same: `ended`, and `note` as a
+/// close that went through says it.
+#[test]
+fn a_close_with_end_whose_transfer_does_not_stop_says_how_the_transaction_ended() {
+    let mut s = m4_session(false);
+    pending(&mut s, &["transferRunning"]);
+    let params = json!({ "accept": ["transferRunning"], "end": "rollback" });
+    let r = s.run_blocking("connection.close", params, std::time::Duration::from_secs(30));
+    let e = match r {
+        Err(e) => e,
+        Ok(done) => panic!("closed: {done}"),
+    };
+    assert_eq!(e.code(), "transferStillStopping", "{e}");
+    assert_eq!(e.data()["ended"], "rollback", "{}", e.data());
+    assert_eq!(e.data()["note"], crate::cmd::query::NO_TRANSACTION, "{}", e.data());
+    assert!(!s.state.connections.is_empty(), "still connected");
+}
+
 /// While another database is being opened in place of a connection, no transfer of that
 /// connection can start: the OPEN stops only the transfers it was told about. Opening a new
 /// connection, or replacing another one, leaves its transfers free to start.

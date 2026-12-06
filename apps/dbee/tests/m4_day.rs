@@ -433,7 +433,7 @@ fn m4_day_end_to_end() {
     app.until("the database export's dialog", |app| app.tag("dialog-file").is_some());
     app.shot(&root, "10-sqlite-dialog");
     export_to(&mut app, "dialog-file", &out("seed.sql"));
-    let said = notice(&mut app, common::WAIT);
+    let said = notice(&mut app, DUMP_WAIT);
     assert!(said.starts_with("Exported ") && said.ends_with(" to seed.sql."), "{said}");
     let dump = std::fs::read_to_string(out("seed.sql")).unwrap();
     assert!(dump.contains("CREATE TABLE customers"), "the table");
