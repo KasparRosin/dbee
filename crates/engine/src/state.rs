@@ -442,12 +442,14 @@ pub struct StatementOutcome {
     /// The database the query session was in right after the statement ran, as far as known;
     /// `None` for a result that did not come from a run.
     pub(crate) ran_in: Option<CurrentDatabase>,
+    /// SQLite: what a SQL file needs to write each held value as the literal of its own type.
+    pub(crate) literals: Option<Arc<dbee_driver::HeldLiterals>>,
 }
 
 impl StatementOutcome {
     /// A statement's result as received, unsorted, without its text.
     pub fn new(range: Range<usize>, result: Arc<ResultSet>, ms: u64) -> StatementOutcome {
-        StatementOutcome { range, statement: Arc::from(""), result, ms, sort: None, order: None, session: 0, run: 0, ran_in: None }
+        StatementOutcome { range, statement: Arc::from(""), result, ms, sort: None, order: None, session: 0, run: 0, ran_in: None, literals: None }
     }
 
     /// The same, with the text of the statement that made it.

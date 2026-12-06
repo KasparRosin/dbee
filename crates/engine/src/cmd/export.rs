@@ -1020,6 +1020,8 @@ fn query_export(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> 
     let c = s.state.connection(Which::Tab(q.id)).ok_or_else(|| disabled(super::NOT_CONNECTED))?;
     let statement = outcome.statement.to_string();
     let result = Arc::clone(&outcome.result);
+    let literals = outcome.literals.clone();
+    let moved_since = outcome.session != c.session_moves;
     // Where the statement ran, not where the tab is now: a later statement of the same run may
     // have moved the session (`SELECT …; USE prod;`).
     let ran_in = outcome.ran_in.clone().unwrap_or_else(|| c.starts_in(q));
@@ -1089,7 +1091,14 @@ fn query_export(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> 
         Started { kind: TransferKind::Export, connection: id, from, file: Some(path), stop: Arc::clone(&stop), progress: Arc::clone(&progress) };
     if held {
         let scope = if result.complete { "all" } else { "shown" };
-        let work = export_held(result, order, scope, part, written, stop, progress);
+        // A MySQL file says which zone its values were printed in, read from the tab's session
+        // when no statement may have changed it since.
+        let zone = match (&written, &query) {
+            (Format::Sql { dialect: dbee_sql::Dialect::MySql, .. }, Some(q)) if !moved_since => Some(Ok(Arc::clone(q))),
+            (Format::Sql { dialect: dbee_sql::Dialect::MySql, .. }, _) => Some(Err(zone_unknown())),
+            _ => None,
+        };
+        let work = export_held(Held { result, order, literals, zone }, scope, part, written, stop, progress);
         return Ok(Outcome::Started(crate::transfers::start(s, "query.export", started, |_| work, then)));
     }
     let query = query.ok_or_else(|| disabled(SETTINGS_UNREADABLE))?;
@@ -1247,24 +1256,73 @@ fn thousands(n: u64) -> String {
     out
 }
 
-/// The rows a result holds written to `part`, in the order the grid shows them (`order`, after a
-/// `query.sortResult`), without the server.
-async fn export_held(
+/// A result held in memory, as an export writes it.
+struct Held {
     result: Arc<dbee_core::ResultSet>,
+    /// The order the grid shows its rows in, after a `query.sortResult`.
     order: Option<Arc<[u32]>>,
+    /// SQLite: each value's own literal.
+    literals: Option<Arc<dbee_driver::HeldLiterals>>,
+    /// MySQL's SQL file: the tab's query connection to read the zone its values were printed in,
+    /// or the warning that it cannot be named.
+    zone: Option<Result<Arc<dyn dbee_driver::Connection>, Warning>>,
+}
+
+/// The [`WarningCode::ZoneNotNamed`] warning of a held result whose zone may have changed since.
+fn zone_unknown() -> Warning {
+    let message = "A statement run since this result was made may have changed the tab's time zone, which the file therefore cannot name: \
+                   load it on a session in the zone the values were printed in, or TIMESTAMP values may load as other instants."
+        .to_owned();
+    Warning { code: WarningCode::ZoneNotNamed, object: None, message }
+}
+
+/// The rows a result holds written to `part`, in the order the grid shows them, without the
+/// server. On SQLite a SQL file writes each value as the literal of its own type, as the run
+/// kept it; on MySQL it starts with the zone its values were printed in ([`rerun_head`]).
+async fn export_held(
+    held: Held,
     scope: &'static str,
     part: PartFile,
     format: Format,
     stop: Arc<Stop>,
     progress: Arc<Progress>,
 ) -> Result<Json, EngineError> {
+    let Held { result, order, literals, zone } = held;
+    let mut warnings = Vec::new();
+    let format = match format {
+        Format::Sql { dialect, table, columns, head, .. } => {
+            let head = match zone {
+                Some(Ok(conn)) => {
+                    let (head, warning) = rerun_head(&conn, dialect, &stop).await?;
+                    warnings.extend(warning);
+                    head
+                }
+                Some(Err(warning)) => {
+                    warnings.push(warning);
+                    head
+                }
+                None => head,
+            };
+            let literal = dialect == dbee_sql::Dialect::Sqlite && literals.is_some();
+            Format::Sql { dialect, table, columns, literals: literal, head }
+        }
+        other => other,
+    };
+    let as_literals = matches!(format, Format::Sql { literals: true, .. }).then_some(literals).flatten();
     let feed_stop = Arc::clone(&stop);
     let feed = move |out: RowsOut| async move {
         out.send(RowsMsg::Columns(result.columns.clone())).await?;
         let n = result.rows.len();
+        // The row shown at `i`, by its place in the result.
         let at = |i: usize| match &order {
-            Some(order) => order.get(i).and_then(|r| result.rows.get(usize::try_from(*r).ok()?)),
-            None => result.rows.get(i),
+            Some(order) => order.get(i).and_then(|r| usize::try_from(*r).ok()),
+            None => Some(i),
+        };
+        let row_of = |r: usize| -> Result<Option<Vec<dbee_core::Cell>>, DbError> {
+            let Some(row) = result.rows.get(r) else { return Ok(None) };
+            let Some(held) = &as_literals else { return Ok(Some(row.clone())) };
+            let cells = row.iter().enumerate().map(|(c, shown)| held.literal(r, c, shown.as_deref())).collect::<Result<Vec<_>, String>>();
+            cells.map(Some).map_err(|e| DbError::Other(format!("a value cannot be written as SQL: {e}")))
         };
         let mut sent = 0u64;
         let mut i = 0;
@@ -1272,7 +1330,10 @@ async fn export_held(
             if feed_stop.is_set() {
                 return Err(DbError::Cancelled);
             }
-            let batch: Vec<Vec<dbee_core::Cell>> = (i..n.min(i + BATCH_ROWS)).filter_map(at).cloned().collect();
+            let mut batch: Vec<Vec<dbee_core::Cell>> = Vec::with_capacity(BATCH_ROWS.min(n - i));
+            for r in (i..n.min(i + BATCH_ROWS)).filter_map(at) {
+                batch.extend(row_of(r)?);
+            }
             sent = sent.saturating_add(batch.len() as u64);
             out.send(RowsMsg::Batch(batch)).await?;
             i += BATCH_ROWS;
@@ -1281,7 +1342,8 @@ async fn export_held(
     };
     let (part, written) = write_from(part, format, &stop, progress, feed).await?;
     let path = finish(part).await?;
-    Ok(json!({ "path": path, "rows": written.rows, "bytes": written.bytes, "scope": scope, "warnings": renamed(&written) }))
+    warnings.extend(renamed(&written));
+    Ok(json!({ "path": path, "rows": written.rows, "bytes": written.bytes, "scope": scope, "warnings": warnings }))
 }
 
 /// A re-run's job: what it runs and what of the tab's session it carries.
