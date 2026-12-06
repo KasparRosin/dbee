@@ -2692,7 +2692,7 @@ fn picked_table_keeps_key_index_constraints_sequence() {
         let archive = file(&s, &format!("pick-{}.dump", server.name));
         export(&mut s, &archive, json!({ "format": "archive" }));
         let said = facts(&mut s, &archive);
-        assert!(said["tables"].as_array().unwrap().contains(&json!({ "schema": "sc", "table": "p" })), "{said}");
+        assert!(said["tables"].as_array().unwrap().contains(&json!({ "schema": "sc", "name": "p" })), "{said}");
         let p: Vec<String> = PICK_P[..8].iter().map(|s| (*s).to_owned()).collect();
         picked_equals(&mut s, server, &archive, json!([{ "schema": "sc", "table": "p" }]), &p, "p alone");
         let mut c: Vec<String> = vec![PICK_P[0].to_owned()];
