@@ -925,7 +925,7 @@ fn import_database(app: &mut DbeeApp, ctx: &egui::Context) {
             }
             Err(e) => {
                 if let Some(Dialog::ImportDatabase(form)) = app.view.dialog.as_mut() {
-                    form.inspected(&path.display().to_string(), schema.as_deref(), &Err(e));
+                    form.inspected(&path.display().to_string(), schema.as_deref(), None, &Err(e));
                 }
             }
         }
@@ -987,9 +987,9 @@ fn import_database(app: &mut DbeeApp, ctx: &egui::Context) {
 
 /// `database.inspectFile`, run with `params`, answered `result`: the import dialog takes it when
 /// it still names that file. `true` when the answer was the dialog's.
-pub(crate) fn inspected(app: &mut DbeeApp, params: &Json, result: &Result<Json, EngineError>) -> bool {
+pub(crate) fn inspected(app: &mut DbeeApp, params: &Json, job: Option<JobId>, result: &Result<Json, EngineError>) -> bool {
     let Some(Dialog::ImportDatabase(form)) = app.view.dialog.as_mut() else { return false };
-    form.inspected(params["path"].as_str().unwrap_or_default(), params["schema"].as_str(), result);
+    form.inspected(params["path"].as_str().unwrap_or_default(), params["schema"].as_str(), job, result);
     true
 }
 
@@ -1022,6 +1022,7 @@ pub(crate) fn import_refused(app: &mut DbeeApp, job: Option<JobId>, result: &Res
     let what = data["whatToDo"]["message"].as_str().map(str::trim).filter(|w| !w.is_empty() && !why.starts_with(*w)).map(str::to_owned);
     form.refusal = Some((why, what));
     form.refusal_new = true;
+    form.ask_again();
     app.view.dialog = Some(Dialog::ImportDatabase(form));
     true
 }

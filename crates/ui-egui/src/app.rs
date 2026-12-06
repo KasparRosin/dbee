@@ -1129,7 +1129,7 @@ impl DbeeApp {
             log::debug!("command {command} from the UI: {}", e.code());
         }
         // The import dialog reads the file it names.
-        if command == "database.inspectFile" && dialogs::inspected(self, &params, &result) {
+        if command == "database.inspectFile" && dialogs::inspected(self, &params, job, &result) {
             return;
         }
         // A database export that found no tool, or was refused one, says so in its dialog.
