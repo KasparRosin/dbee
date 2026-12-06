@@ -115,8 +115,8 @@ pub enum SplitError {
     Delimiter { line: u64 },
     /// A statement with more than [`NAMES`] dotted names.
     TooManyNames { line: u64 },
-    /// A statement of more tokens than dbee checks in one statement ([`STATEMENT_TOKENS`]), or a
-    /// body of more than it keeps to count its blocks ([`BODY_TOKENS`]): `cap`, the one passed.
+    /// A statement of more tokens than dbee checks in one statement ([`STATEMENT_TOKENS`]), or
+    /// more read ahead at once than it keeps ([`BODY_TOKENS`]): `cap`, the one passed.
     TooManyTokens { line: u64, cap: usize },
     /// [`Splitter::push`] after [`Splitter::finish`].
     Finished,
@@ -177,7 +177,7 @@ pub struct Splitter {
     dialect: Dialect,
     reading: Reading,
     cap: usize,
-    /// The most tokens of one statement, and of one body kept at once ([`STATEMENT_TOKENS`],
+    /// The most tokens of one statement, and the most kept at once ([`STATEMENT_TOKENS`],
     /// [`BODY_TOKENS`]).
     tokens: usize,
     body_tokens: usize,
@@ -235,7 +235,7 @@ impl Splitter {
         self
     }
 
-    /// The same with lower caps of tokens, for a statement and for a body (tests).
+    /// The same with lower caps of tokens, for a statement and for those kept at once (tests).
     pub fn with_tokens(mut self, statement: usize, body: usize) -> Splitter {
         self.tokens = statement;
         self.body_tokens = body;
@@ -359,7 +359,9 @@ impl Splitter {
         let scan = scan_one(d, shadow, self.start, &how, &mut |t| meta.see(buf, shadow, t));
         match scan {
             Scan::TooMany { cap } => Err(SplitError::TooManyTokens { line: self.first_line(), cap }),
-            Scan::More => {
+            Scan::More { lead } => {
+                // Whitespace and comments before the statement are handed out: kept for no cap.
+                self.advance(lead);
                 self.over_cap()?;
                 let waiting = self.buf.len().saturating_sub(self.start);
                 let next = if waiting <= RESCAN { self.buf.len().saturating_add(1) } else { self.start.saturating_add(waiting.saturating_mul(2)) };

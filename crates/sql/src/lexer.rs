@@ -47,9 +47,10 @@ impl Reading {
 /// most this many tokens of 24 bytes each and their 4-byte depths: under 500 MiB.
 pub const STATEMENT_TOKENS: usize = 17 << 20;
 
-/// The most tokens the splitter keeps of one body (a MySQL routine's, trigger's or event's, a
-/// PostgreSQL routine's `BEGIN ATOMIC`, a SQLite trigger's), whose blocks it counts by token:
-/// 24 MiB of tokens.
+/// The most tokens the splitter keeps at once while it reads a statement: those it reads ahead of
+/// the one it is at (a statement's first 16 words, the next word in a MySQL routine's body) with
+/// the whitespace and comments among them, 24 MiB of tokens. A body is read token by token, as
+/// any statement is, and capped by [`STATEMENT_TOKENS`].
 pub const BODY_TOKENS: usize = 1 << 20;
 
 /// The tokens of `sql` that `keep` keeps, in a vector of exactly their number, when `sql` has at
@@ -394,8 +395,9 @@ pub(crate) enum Scan {
     Line { range: Range<usize>, end: usize, delimiter: Option<Option<Range<usize>>> },
     /// Only whitespace and comments to the end of the text.
     Empty,
-    /// More text may change what comes next: wait for it.
-    More,
+    /// More text may change what comes next: wait for it. The text before `lead` is only
+    /// whitespace and comments before the statement, which more text does not change.
+    More { lead: usize },
     /// The statement has more tokens than [`ScanFrom::tokens`], or its body more than
     /// [`ScanFrom::body_tokens`]: the cap it passed.
     TooMany { cap: usize },
@@ -418,9 +420,9 @@ pub(crate) struct ScanFrom<'a> {
     /// mysql (also right inside an executable comment, as mariadb-dump's sandbox line), `.` for
     /// the sqlite3 shell.
     pub client_lines: bool,
-    /// The most tokens a statement may have, from where the scan starts.
+    /// The most tokens a statement may have, from its first significant token.
     pub tokens: usize,
-    /// The most tokens kept at once, as a body's are.
+    /// The most tokens kept at once: those read ahead of the one the scan is at.
     pub body_tokens: usize,
 }
 
@@ -436,6 +438,11 @@ struct Stream<'a> {
     /// [`ScanFrom::tokens`] and [`ScanFrom::body_tokens`].
     tokens: usize,
     body_tokens: usize,
+    /// The number of the token the statement's count starts at: the whitespace and comments
+    /// before its first significant token count against no cap.
+    first: usize,
+    /// The end of the whitespace and comments before the statement, read so far.
+    lead: usize,
     /// The cap a token past which was asked for: the scan ends there.
     over: Option<usize>,
 }
@@ -445,7 +452,7 @@ impl Stream<'_> {
     /// [`Stream::over`] then holds).
     fn get(&mut self, k: usize) -> Option<&Token> {
         while self.base.saturating_add(self.toks.len()) <= k {
-            if self.base.saturating_add(self.toks.len()) >= self.tokens {
+            if self.base.saturating_add(self.toks.len()).saturating_sub(self.first) >= self.tokens {
                 self.over = Some(self.tokens);
                 return None;
             }
@@ -539,9 +546,10 @@ fn client_line(d: Dialect, sql: &str, t: &Token) -> bool {
 /// The first statement of `sql` at or after `from`, which is outside any token (the text's start
 /// or a statement's end). `seen` gets each significant token of the statement, in order (in a
 /// statement ended by a `DELIMITER` inside a token, the part before it). One linear pass over the
-/// statement; the tokens it keeps are bounded by its header, except in a body (MySQL routines,
-/// SQLite triggers), whose block counting reads its tokens by number. Past `how.tokens` tokens,
-/// or `how.body_tokens` kept at once, it ends with [`Scan::TooMany`].
+/// statement; it keeps only the tokens it reads ahead (a header's, the next word in a MySQL
+/// routine's body), and none of the whitespace and comments before the statement. Past
+/// `how.tokens` tokens from the statement's first significant one, or `how.body_tokens` kept at
+/// once, it ends with [`Scan::TooMany`].
 pub(crate) fn scan_one(d: Dialect, sql: &str, from: usize, how: &ScanFrom<'_>, seen: &mut dyn FnMut(&Token)) -> Scan {
     let mut s = Stream {
         d,
@@ -552,12 +560,15 @@ pub(crate) fn scan_one(d: Dialect, sql: &str, from: usize, how: &ScanFrom<'_>, s
         base: 0,
         tokens: how.tokens,
         body_tokens: how.body_tokens,
+        first: 0,
+        lead: from,
         over: None,
     };
     let scan = scan_stream(&mut s, from, how, seen);
-    match s.over {
-        Some(cap) => Scan::TooMany { cap },
-        None => scan,
+    match (s.over, scan) {
+        (Some(cap), _) => Scan::TooMany { cap },
+        (None, Scan::More { .. }) => Scan::More { lead: s.lead },
+        (None, scan) => scan,
     }
 }
 
@@ -583,17 +594,19 @@ fn scan_stream(s: &mut Stream<'_>, from: usize, how: &ScanFrom<'_>, seen: &mut d
     loop {
         let Some(t) = s.get(k).cloned() else {
             if how.more {
-                return Scan::More;
+                return Scan::More { lead: 0 };
             }
             return cur.map_or(Scan::Empty, |range| Scan::Statement { range, end: sql.len(), terminated: false });
         };
         if !s.decided(k) {
-            return Scan::More;
+            return Scan::More { lead: 0 };
         }
         if !significant(&t) {
-            if plain && cur.is_some() {
-                s.forget(k.saturating_add(1));
+            if cur.is_none() {
+                s.first = k.saturating_add(1);
+                s.lead = t.range.end;
             }
+            s.forget(k.saturating_add(1));
             k += 1;
             continue;
         }
@@ -605,7 +618,7 @@ fn scan_stream(s: &mut Stream<'_>, from: usize, how: &ScanFrom<'_>, seen: &mut d
         if cur.is_none() {
             let delimiter = lex.separator == Separator::DelimiterCommand && is_word(sql, &t, "delimiter");
             if delimiter || (how.client_lines && client_line(d, sql, &t)) {
-                let Some(end) = line_end(sql, t.range.end, how.more) else { return Scan::More };
+                let Some(end) = line_end(sql, t.range.end, how.more) else { return Scan::More { lead: 0 } };
                 let line = sql.get(t.range.end..end).unwrap_or_default();
                 // A `DELIMITER` naming nothing keeps the one in force: a line of its own.
                 let new = match line.split_ascii_whitespace().next() {
@@ -631,7 +644,7 @@ fn scan_stream(s: &mut Stream<'_>, from: usize, how: &ScanFrom<'_>, seen: &mut d
             while p < t.range.end {
                 // A delimiter cut by the end of the text may still be completed.
                 if how.more && b.len().saturating_sub(p) < delim.len() {
-                    return Scan::More;
+                    return Scan::More { lead: 0 };
                 }
                 if b.get(p..).is_some_and(|rest| rest.starts_with(delim.as_bytes())) {
                     if p > piece {
@@ -658,7 +671,7 @@ fn scan_stream(s: &mut Stream<'_>, from: usize, how: &ScanFrom<'_>, seen: &mut d
         }
         if cur.is_none() {
             if lex.bodies != Bodies::None && s.header(k).is_err() {
-                return Scan::More;
+                return Scan::More { lead: 0 };
             }
             s.forget(k);
             body = lex.bodies.body(sql, &s.toks, 0);
@@ -680,15 +693,13 @@ fn scan_stream(s: &mut Stream<'_>, from: usize, how: &ScanFrom<'_>, seen: &mut d
         }
         if !plain {
             if matches!(body, Body::Compound(_)) && s.next_code(k).is_err() {
-                return Scan::More;
+                return Scan::More { lead: 0 };
             }
             body.step(sql, &s.toks, k.saturating_sub(s.base));
         }
         seen(&t);
         grow(&mut cur, from, t.range.end);
-        if plain {
-            s.forget(k.saturating_add(1));
-        }
+        s.forget(k.saturating_add(1));
         k += 1;
     }
 }
@@ -718,7 +729,7 @@ fn scan_statements(d: Dialect, sql: &str, reading: Reading) -> Vec<Stmt> {
                 }
                 at = end;
             }
-            Scan::Empty | Scan::More | Scan::TooMany { .. } => return out,
+            Scan::Empty | Scan::More { .. } | Scan::TooMany { .. } => return out,
         }
     }
 }
