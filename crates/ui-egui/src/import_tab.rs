@@ -404,7 +404,12 @@ pub(crate) fn show(app: &mut DbeeApp, ui: &mut egui::Ui, id: TabId) -> bool {
         // The page's import: the transfer started from this tab.
         let transfer = session.state().transfers.iter().find(|t| !t.kind.is_export() && matches!(t.from, TransferFrom::Tab(f) if f == id));
         let running = tab.running.is_some() || transfer.is_some();
-        let run = Run::of(transfer);
+        // The job is the tab's before its transfer is listed and after it ends: IMPORT stays off
+        // and CANCEL stops it, not closing the page, until its outcome is in.
+        let run = match transfer {
+            None if running => Run { words: "Importing".to_owned(), state: "running" },
+            _ => Run::of(transfer),
+        };
         let mut said = tab.draft.as_deref().map(said);
         // A new table: TABLE and each NAME start as the draft says, then as typed.
         if let Some(d) = tab.draft.as_deref()
@@ -626,7 +631,11 @@ pub(crate) fn show(app: &mut DbeeApp, ui: &mut egui::Ui, id: TabId) -> bool {
                     .transfers
                     .iter()
                     .find(|t| !t.kind.is_export() && matches!(t.from, TransferFrom::Tab(f) if f == id))
-                    .map(|t| t.job);
+                    .map(|t| t.job)
+                    .or_else(|| match app.session.state().tab(id) {
+                        Some(Tab::Import(t)) => t.running,
+                        _ => None,
+                    });
                 let _ = app.start("import.cancel", json!({ "job": job }), Origin::Menu);
             }
             Asked::Close => {
