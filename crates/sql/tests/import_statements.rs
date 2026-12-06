@@ -3,9 +3,12 @@
 
 use dbee_core::formats::infer::{ColumnGuess, Kind};
 use dbee_core::{ColumnInfo, Generated, TableRef, TypeClass};
-use dbee_sql::ddl::{MYSQL_KEY_CHARS, NewColumn, create_table, is_choice, key_fits, suggest};
+use dbee_sql::ddl::{
+    MYSQL_KEY_CHARS, NewColumn, column_info, create_table, is_choice, key_fits, name_key, preview_create_new, suggest, type_choices,
+};
 use dbee_sql::insert::{
-    ImportSqlError, insert_rows, preselect_keys, preview_create, preview_drop, preview_insert, preview_select, sequence_catch_up, update_rows,
+    ImportSqlError, PREVIEW_SEQ, insert_rows, preselect_keys, preview_create, preview_drop, preview_insert, preview_select, seq_name,
+    sequence_catch_up, update_rows,
 };
 use dbee_sql::lexer::tokenize;
 use dbee_sql::{Dialect, SqlError, TokenKind};
@@ -119,32 +122,35 @@ fn update_join_union_mysql() {
 fn temp_table_forms() {
     let (i, n) = (id(), note());
     assert_eq!(
-        preview_create(Dialect::Postgres, &t(), &[&i, &n]).unwrap(),
+        preview_create(Dialect::Postgres, &t(), &[&i, &n], PREVIEW_SEQ).unwrap(),
         vec![
             r#"DROP TABLE IF EXISTS pg_temp."dbee_preview""#.to_string(),
             r#"CREATE TEMPORARY TABLE "dbee_preview" AS SELECT 0 AS "dbee_seq", dbee_t."id", dbee_t."note" FROM "shop"."prices" AS dbee_t WHERE 1 = 0"#.to_string(),
         ]
     );
     assert_eq!(
-        preview_create(Dialect::MySql, &t(), &[&i, &n]).unwrap(),
+        preview_create(Dialect::MySql, &t(), &[&i, &n], PREVIEW_SEQ).unwrap(),
         vec![
             "DROP TEMPORARY TABLE IF EXISTS `shop`.`dbee_preview`".to_string(),
             "CREATE TEMPORARY TABLE `shop`.`dbee_preview` AS SELECT 0 AS `dbee_seq`, dbee_t.`id`, dbee_t.`note` FROM `shop`.`prices` AS dbee_t WHERE 1 = 0 UNION ALL SELECT NULL, NULL, NULL FROM DUAL WHERE 1 = 0".to_string(),
         ]
     );
     assert_eq!(
-        preview_create(Dialect::Sqlite, &t(), &[&i]).unwrap()[1],
+        preview_create(Dialect::Sqlite, &t(), &[&i], PREVIEW_SEQ).unwrap()[1],
         r#"CREATE TEMP TABLE "dbee_preview" AS SELECT 0 AS "dbee_seq", dbee_t."id" FROM "shop"."prices" AS dbee_t WHERE 1 = 0"#
     );
     assert_eq!(
-        preview_insert(Dialect::Sqlite, "main", 3, &[&i, &n], &row(&[Some("1"), None])).unwrap(),
+        preview_insert(Dialect::Sqlite, "main", PREVIEW_SEQ, 3, &[&i, &n], &row(&[Some("1"), None])).unwrap(),
         r#"INSERT INTO temp."dbee_preview" ("dbee_seq", "id", "note") VALUES (3, 1, NULL)"#
     );
     assert_eq!(
-        preview_insert(Dialect::Postgres, "shop", 0, &[&n], &row(&[Some("x")])).unwrap(),
+        preview_insert(Dialect::Postgres, "shop", PREVIEW_SEQ, 0, &[&n], &row(&[Some("x")])).unwrap(),
         r#"INSERT INTO pg_temp."dbee_preview" ("dbee_seq", "note") VALUES (0, CAST('x' AS text))"#
     );
-    assert_eq!(preview_select(Dialect::MySql, "shop", &[&i, &n]).unwrap(), "SELECT `id`, `note` FROM `shop`.`dbee_preview` ORDER BY `dbee_seq`");
+    assert_eq!(
+        preview_select(Dialect::MySql, "shop", PREVIEW_SEQ, &[&i, &n]).unwrap(),
+        "SELECT `id`, `note` FROM `shop`.`dbee_preview` ORDER BY `dbee_seq`"
+    );
     assert_eq!(preview_drop(Dialect::Sqlite, "main").unwrap(), r#"DROP TABLE IF EXISTS temp."dbee_preview""#);
 }
 
@@ -232,7 +238,7 @@ fn suggested_types_per_engine() {
     ];
     assert_eq!(suggest(Dialect::Postgres, &cols), ["bigint", "numeric", "boolean", "timestamp", "jsonb", "text"]);
     assert_eq!(suggest(Dialect::MySql, &cols), ["BIGINT", "DECIMAL(65,30)", "TINYINT(1)", "DATETIME(6)", "JSON", "VARCHAR(12)"]);
-    assert_eq!(suggest(Dialect::Sqlite, &cols), ["INTEGER", "NUMERIC", "INTEGER", "TEXT", "TEXT", "TEXT"]);
+    assert_eq!(suggest(Dialect::Sqlite, &cols), ["INTEGER", "NUMERIC", "BOOLEAN", "DATETIME", "TEXT", "TEXT"]);
     for (d, types) in [
         (Dialect::Postgres, suggest(Dialect::Postgres, &cols)),
         (Dialect::MySql, suggest(Dialect::MySql, &cols)),
@@ -298,6 +304,130 @@ proptest! {
                         prop_assert!(!tokenize(d, &sql).iter().any(|t| t.kind == TokenKind::Semicolon), "{:?}: {}", d, sql);
                     }
                 }
+            }
+        }
+    }
+}
+
+/// The quoted names of `sql`, unquoted, in order.
+fn quoted_names(d: Dialect, sql: &str) -> Vec<String> {
+    tokenize(d, sql)
+        .iter()
+        .filter(|t| t.kind == TokenKind::QuotedIdent)
+        .map(|t| {
+            let q = &sql[t.range.clone()];
+            let quote = if d == Dialect::MySql { "`" } else { "\"" };
+            q[1..q.len() - 1].replace(&quote.repeat(2), quote)
+        })
+        .collect()
+}
+
+#[test]
+fn the_preview_order_column_meets_no_column_name() {
+    assert_eq!(seq_name(Dialect::Postgres, &["a", "b"]), PREVIEW_SEQ);
+    assert_eq!(seq_name(Dialect::Postgres, &["dbee_seq"]), "dbee_seq_1");
+    assert_eq!(seq_name(Dialect::Postgres, &["DBEE_SEQ"]), PREVIEW_SEQ, "Postgres keeps case");
+    assert_eq!(seq_name(Dialect::MySql, &["DBEE_SEQ", "dbee_seq_1"]), "dbee_seq_2");
+    let c = col("dbee_seq", "text", TypeClass::Text);
+    let seq = seq_name(Dialect::Sqlite, &["dbee_seq"]);
+    let made = preview_create(Dialect::Sqlite, &t(), &[&c], &seq).unwrap();
+    assert!(made[1].starts_with(r#"CREATE TEMP TABLE "dbee_preview" AS SELECT 0 AS "dbee_seq_1", dbee_t."dbee_seq""#), "{made:?}");
+    assert_eq!(
+        preview_insert(Dialect::Sqlite, "main", &seq, 4, &[&c], &[Some("v".into())]).unwrap(),
+        r#"INSERT INTO temp."dbee_preview" ("dbee_seq_1", "dbee_seq") VALUES (4, 'v')"#
+    );
+    assert_eq!(preview_select(Dialect::Sqlite, "main", &seq, &[&c]).unwrap(), r#"SELECT "dbee_seq" FROM temp."dbee_preview" ORDER BY "dbee_seq_1""#);
+}
+
+#[test]
+fn a_new_preview_table_has_the_chosen_types_and_no_key() {
+    let cols = [nc("id", "bigint", true), nc("Nimi", "text", false)];
+    assert_eq!(
+        preview_create_new(Dialect::Postgres, "public", &cols, PREVIEW_SEQ).unwrap(),
+        [
+            r#"DROP TABLE IF EXISTS pg_temp."dbee_preview""#.to_owned(),
+            r#"CREATE TEMPORARY TABLE "dbee_preview" ("dbee_seq" bigint, "id" bigint, "Nimi" text)"#.to_owned()
+        ]
+    );
+    assert_eq!(
+        preview_create_new(Dialect::MySql, "shop", &[nc("v", "VARCHAR(12)", false)], PREVIEW_SEQ).unwrap()[1],
+        "CREATE TEMPORARY TABLE `shop`.`dbee_preview` (`dbee_seq` BIGINT, `v` VARCHAR(12))"
+    );
+    assert_eq!(preview_create_new(Dialect::Sqlite, "main", &[nc("v", "no such", false)], PREVIEW_SEQ), Err(ImportSqlError::Type("no such".into())));
+}
+
+#[test]
+fn each_type_choice_has_the_class_its_driver_gives_it() {
+    let class = |d, ty: &str| column_info(d, &nc("c", ty, false)).class;
+    assert_eq!(class(Dialect::Postgres, "bigint"), TypeClass::Number);
+    assert_eq!(class(Dialect::Postgres, "timestamptz"), TypeClass::DateTime);
+    assert_eq!(class(Dialect::Postgres, "boolean"), TypeClass::Bool);
+    assert_eq!(class(Dialect::MySql, "TINYINT(1)"), TypeClass::Bool);
+    assert_eq!(class(Dialect::MySql, "VARCHAR(30)"), TypeClass::Text);
+    assert_eq!(class(Dialect::MySql, "DECIMAL(12,2)"), TypeClass::Number);
+    assert_eq!(class(Dialect::Sqlite, "DATE"), TypeClass::DateTime);
+    assert_eq!(class(Dialect::Sqlite, "BOOLEAN"), TypeClass::Bool);
+    assert_eq!(class(Dialect::Sqlite, "BLOB"), TypeClass::Binary);
+    for d in Dialect::ALL {
+        assert!(type_choices(d).iter().all(|ty| class(d, ty) != TypeClass::Other), "{d:?}");
+    }
+}
+
+#[test]
+fn names_are_compared_as_the_server_compares_them() {
+    assert_ne!(name_key(Dialect::Postgres, "Id"), name_key(Dialect::Postgres, "id"));
+    assert_eq!(name_key(Dialect::MySql, "Id"), name_key(Dialect::MySql, "id"));
+    assert_eq!(name_key(Dialect::MySql, "ÄRI"), name_key(Dialect::MySql, "äri"));
+    assert_eq!(name_key(Dialect::Sqlite, "Id"), name_key(Dialect::Sqlite, "iD"));
+    assert_ne!(name_key(Dialect::Sqlite, "Ä"), name_key(Dialect::Sqlite, "ä"), "SQLite folds ASCII letters only");
+    // Postgres keeps the first 63 bytes of a name.
+    let long = "n".repeat(70);
+    assert_eq!(name_key(Dialect::Postgres, &long), name_key(Dialect::Postgres, &format!("{}x", "n".repeat(63))));
+}
+
+proptest! {
+    /// Whatever the user types as the table's and the columns' names, and whichever choice of type,
+    /// the `CREATE TABLE` is one statement whose quoted names are exactly those names; a NUL is
+    /// refused, and a type that is not a choice is refused.
+    #[test]
+    fn hostile_new_table_names_and_types_stay_names(
+        table in ".*",
+        names in proptest::collection::vec(".*", 1..6),
+        picks in proptest::collection::vec(0usize..64, 6),
+        key in 0usize..6,
+        add_id in any::<bool>(),
+        bad_type in ".*",
+    ) {
+        for d in Dialect::ALL {
+            let choices = type_choices(d);
+            let cols: Vec<NewColumn> = names
+                .iter()
+                .enumerate()
+                .map(|(i, n)| nc(n, choices[picks[i] % choices.len()], i == key % names.len()))
+                .collect();
+            let target = TableRef { schema: "s".into(), name: table.clone() };
+            let has_nul = table.contains('\0') || names.iter().any(|n| n.contains('\0'));
+            match create_table(d, &target, &cols, add_id.then_some("id")) {
+                Err(e) => prop_assert!(has_nul && e == ImportSqlError::Name(SqlError::Nul), "{:?} {:?}", d, e),
+                Ok(sql) => {
+                    prop_assert!(!has_nul);
+                    prop_assert_eq!(d.misplaced_nul(&sql), None);
+                    prop_assert!(!tokenize(d, &sql).iter().any(|t| t.kind == TokenKind::Semicolon), "{:?}: {}", d, sql);
+                    prop_assert!(literals(d, &sql).is_empty(), "{:?}: {}", d, sql);
+                    let mut want = vec!["s".to_owned(), table.clone()];
+                    if add_id {
+                        want.push("id".to_owned());
+                    }
+                    want.extend(names.iter().cloned());
+                    if !add_id {
+                        want.push(names[key % names.len()].clone());
+                    }
+                    prop_assert_eq!(quoted_names(d, &sql), want, "{:?}: {}", d, sql);
+                }
+            }
+            if !is_choice(d, &bad_type) && !table.contains('\0') {
+                let one = [nc("a", &bad_type, false)];
+                prop_assert_eq!(create_table(d, &target, &one, None).err(), Some(ImportSqlError::Type(bad_type.clone())));
             }
         }
     }

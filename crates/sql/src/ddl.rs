@@ -6,10 +6,10 @@
 //! `TEXT`. An InnoDB key holds at most 3,072 bytes, so a text key is a `VARCHAR(n)` with n at
 //! most [`MYSQL_KEY_CHARS`].
 
-use crate::insert::ImportSqlError;
+use crate::insert::{ImportSqlError, PREVIEW_TABLE, preview_drop, preview_table};
 use crate::{Dialect, SqlError};
-use dbee_core::TableRef;
 use dbee_core::formats::infer::{ColumnGuess, Kind};
+use dbee_core::{ColumnInfo, Generated, Operators, TableRef, TypeClass};
 
 /// The bytes a MySQL row's suggested columns stay under (the engine's limit is 65,535).
 pub const MYSQL_ROW_BUDGET: usize = 65_000;
@@ -33,7 +33,7 @@ pub fn type_choices(d: Dialect) -> &'static [&'static str] {
         Dialect::MySql => {
             &["BIGINT", "INT", "DECIMAL(65,30)", "DOUBLE", "TINYINT(1)", "DATE", "DATETIME(6)", "JSON", "VARCHAR(255)", "TEXT", "LONGTEXT"]
         }
-        Dialect::Sqlite => &["INTEGER", "NUMERIC", "REAL", "TEXT", "BLOB"],
+        Dialect::Sqlite => &["INTEGER", "NUMERIC", "REAL", "BOOLEAN", "DATE", "DATETIME", "TEXT", "BLOB"],
     }
 }
 
@@ -91,9 +91,12 @@ fn suggest_one(d: Dialect, guess: &ColumnGuess, key: bool) -> String {
             let n = guess.max_chars.max(1);
             return if key { format!("VARCHAR({})", n.min(MYSQL_KEY_CHARS)) } else { format!("VARCHAR({n})") };
         }
-        (Dialect::Sqlite, Kind::Integer | Kind::Bool) => "INTEGER",
+        (Dialect::Sqlite, Kind::Integer) => "INTEGER",
         (Dialect::Sqlite, Kind::Decimal) => "NUMERIC",
-        (Dialect::Sqlite, Kind::Date | Kind::Timestamp | Kind::Json | Kind::Text) => "TEXT",
+        (Dialect::Sqlite, Kind::Bool) => "BOOLEAN",
+        (Dialect::Sqlite, Kind::Date) => "DATE",
+        (Dialect::Sqlite, Kind::Timestamp) => "DATETIME",
+        (Dialect::Sqlite, Kind::Json | Kind::Text) => "TEXT",
     };
     t.to_string()
 }
@@ -170,4 +173,88 @@ pub fn create_table(d: Dialect, table: &TableRef, columns: &[NewColumn], added_i
         parts.push(format!("PRIMARY KEY ({})", key.join(", ")));
     }
     Ok(format!("CREATE TABLE {} ({})", d.table(table)?, parts.join(", ")))
+}
+
+/// `name` as the engine compares column names, so two names with the same key are one name to
+/// it: Postgres keeps the first 63 bytes and compares them exactly; MySQL and MariaDB ignore case
+/// and trailing spaces; SQLite ignores the case of ASCII letters only.
+pub fn name_key(d: Dialect, name: &str) -> String {
+    match d {
+        Dialect::Postgres => d.name_with_suffix(name, ""),
+        Dialect::MySql => name.trim_end_matches(' ').to_lowercase(),
+        Dialect::Sqlite => name.to_ascii_lowercase(),
+    }
+}
+
+/// The column a new table's `column` will be, as the catalog would read it: its engine's base
+/// type and the class its driver gives that type, which decide how a file's values are converted
+/// and written for it.
+pub fn column_info(d: Dialect, column: &NewColumn) -> ColumnInfo {
+    let upper = column.type_sql.to_ascii_uppercase();
+    let head = upper.split('(').next().unwrap_or_default().trim().to_owned();
+    let (base, class) = match (d, head.as_str()) {
+        (Dialect::Postgres, "BIGINT") => ("int8", TypeClass::Number),
+        (Dialect::Postgres, "INTEGER") => ("int4", TypeClass::Number),
+        (Dialect::Postgres, "NUMERIC") => ("numeric", TypeClass::Number),
+        (Dialect::Postgres, "DOUBLE PRECISION") => ("float8", TypeClass::Number),
+        (Dialect::Postgres, "BOOLEAN") => ("bool", TypeClass::Bool),
+        (Dialect::Postgres, "DATE") => ("date", TypeClass::DateTime),
+        (Dialect::Postgres, "TIMESTAMP") => ("timestamp", TypeClass::DateTime),
+        (Dialect::Postgres, "TIMESTAMPTZ") => ("timestamptz", TypeClass::DateTime),
+        (Dialect::Postgres, "JSONB") => ("jsonb", TypeClass::Json),
+        (Dialect::Postgres, "TEXT") => ("text", TypeClass::LongText),
+        (Dialect::MySql, "BIGINT" | "INT" | "DECIMAL" | "DOUBLE") => ("", TypeClass::Number),
+        (Dialect::MySql, "TINYINT") => ("", TypeClass::Bool),
+        (Dialect::MySql, "DATE" | "DATETIME") => ("", TypeClass::DateTime),
+        (Dialect::MySql, "JSON") => ("", TypeClass::Json),
+        (Dialect::MySql, "VARCHAR") => ("", TypeClass::Text),
+        (Dialect::MySql, "TEXT" | "LONGTEXT") => ("", TypeClass::LongText),
+        (Dialect::Sqlite, "INTEGER" | "NUMERIC" | "REAL") => ("", TypeClass::Number),
+        (Dialect::Sqlite, "BOOLEAN") => ("", TypeClass::Bool),
+        (Dialect::Sqlite, "DATE" | "DATETIME") => ("", TypeClass::DateTime),
+        (Dialect::Sqlite, "TEXT") => ("", TypeClass::LongText),
+        (Dialect::Sqlite, "BLOB") => ("", TypeClass::Binary),
+        _ => ("", TypeClass::Other),
+    };
+    let base = if base.is_empty() { head.to_ascii_lowercase() } else { base.to_owned() };
+    ColumnInfo {
+        name: column.name.clone(),
+        type_sql: column.type_sql.clone(),
+        base_type: base,
+        class,
+        not_null: column.key,
+        has_default: false,
+        generated: Generated::No,
+        hidden: false,
+        type_label: column.type_sql.clone(),
+        operators: Operators::Unnamed,
+    }
+}
+
+/// The statements that make the preview's temporary table for a new table: the order column
+/// `seq` and `columns` with their chosen types, and no key or other constraint (the file's key is
+/// checked by dbee, so each row is stored and shown on its own); any left from before is dropped
+/// first. Each type must be a choice ([`is_choice`]).
+pub fn preview_create_new(d: Dialect, schema: &str, columns: &[NewColumn], seq: &str) -> Result<Vec<String>, ImportSqlError> {
+    if columns.is_empty() {
+        return Err(ImportSqlError::Empty);
+    }
+    let order = match d {
+        Dialect::Postgres => "bigint",
+        Dialect::MySql => "BIGINT",
+        Dialect::Sqlite => "INTEGER",
+    };
+    let mut parts = vec![format!("{} {order}", d.ident(seq)?)];
+    for c in columns {
+        if !is_choice(d, &c.type_sql) {
+            return Err(ImportSqlError::Type(c.type_sql.clone()));
+        }
+        parts.push(format!("{} {}", d.ident(&c.name)?, c.type_sql));
+    }
+    let create = match d {
+        Dialect::Postgres => format!("CREATE TEMPORARY TABLE {}", d.ident(PREVIEW_TABLE)?),
+        Dialect::Sqlite => format!("CREATE TEMP TABLE {}", d.ident(PREVIEW_TABLE)?),
+        Dialect::MySql => format!("CREATE TEMPORARY TABLE {}", preview_table(d, schema)?),
+    };
+    Ok(vec![preview_drop(d, schema)?, format!("{create} ({})", parts.join(", "))])
 }

@@ -23,9 +23,10 @@ use dbee_driver::ApplyGate;
 use dbee_driver::transfer::{Progress, Step};
 use dbee_driver::{Connection, DbError, Limits};
 use dbee_sql::Dialect;
+use dbee_sql::ddl::{NewColumn, name_key, preview_create_new};
 use dbee_sql::insert::{
-    BATCH_BYTES, BATCH_ROWS, ImportSqlError, PREVIEW_SEQ, Row, insert_rows, preselect_keys, preview_create, preview_drop, preview_insert,
-    preview_select, preview_table, sequence_catch_up, sequence_privilege, update_rows,
+    BATCH_BYTES, BATCH_ROWS, ImportSqlError, Row, insert_rows, preselect_keys, preview_create, preview_drop, preview_insert, preview_select,
+    preview_table, seq_name, sequence_catch_up, sequence_privilege, update_rows,
 };
 
 /// The most of a file the preview's scan reads to count its records.
@@ -124,6 +125,18 @@ fn sample(path: &Path) -> Result<String, ReadError> {
 /// header, cannot be opened, or is not UTF-8 before its header is an error; any later failure is
 /// [`FileRead::error`].
 pub fn read_file(path: &Path, kind: FileKind, delimiter: Option<u8>, keep: usize) -> Result<FileRead, ReadError> {
+    read_file_seeing(path, kind, delimiter, keep, None)
+}
+
+/// [`read_file`], with `seen` given each record the scan reads: the column names so far and the
+/// record's values for them (a key a JSON record lacks is NULL).
+pub fn read_file_seeing(
+    path: &Path,
+    kind: FileKind,
+    delimiter: Option<u8>,
+    keep: usize,
+    mut seen: Option<&mut dyn FnMut(&[String], &[RawValue])>,
+) -> Result<FileRead, ReadError> {
     let sample = sample(path)?;
     let file = File::open(path).map_err(|e| io_error(&e))?;
     let read = Arc::new(AtomicU64::new(0));
@@ -150,6 +163,9 @@ pub fn read_file(path: &Path, kind: FileKind, delimiter: Option<u8>, keep: usize
                 match reader.next_record() {
                     Ok(Some(r)) => {
                         out.records += 1;
+                        if let Some(f) = seen.as_mut() {
+                            f(&out.columns, &r.values);
+                        }
                         if out.rows.len() < keep {
                             out.rows.push((r.row, r.line, r.values));
                         }
@@ -206,6 +222,14 @@ pub fn read_file(path: &Path, kind: FileKind, delimiter: Option<u8>, keep: usize
                         if out.error.is_some() {
                             break;
                         }
+                        if let Some(f) = seen.as_mut() {
+                            let aligned: Vec<RawValue> = out
+                                .columns
+                                .iter()
+                                .map(|c| r.fields.iter().find(|(k, _)| k == c).map_or(RawValue::Null, |(_, v)| v.clone()))
+                                .collect();
+                            f(&out.columns, &aligned);
+                        }
                         if kept.len() < keep {
                             kept.push((r.row, r.line, r.fields));
                         }
@@ -246,6 +270,123 @@ fn not_utf8(e: ReadError, mut out: FileRead) -> Result<FileRead, ReadError> {
     }
     out.error = Some(e);
     Ok(out)
+}
+
+/// The most values of one column the scan for a new table remembers to find a key's value twice.
+pub const KEY_VALUES: usize = 1_000_000;
+
+/// What the scan for a new table found of a file column that may be the key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyCheck {
+    /// No value twice and none empty in the records read (the first [`KEY_VALUES`] values are
+    /// compared).
+    Unique,
+    /// Record `row` has a value an earlier record has.
+    Twice { row: u64 },
+    /// Record `row` has no value (NULL or empty).
+    Empty { row: u64 },
+}
+
+/// What the scan of a file for a new table found, per file column in file order.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct NewScan {
+    /// What the column's values are.
+    pub guesses: Vec<dbee_core::formats::infer::ColumnGuess>,
+    /// For a column checked as a key: whether its values can be one.
+    pub keys: Vec<Option<KeyCheck>>,
+}
+
+/// One column's values seen as a key, by a 128-bit hash of each (as the engine compares text:
+/// MySQL ignores case and trailing spaces).
+struct KeySeen {
+    seen: std::collections::HashSet<u128>,
+    check: KeyCheck,
+}
+
+fn hash128(v: &str) -> u128 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let half = |salt: u8| {
+        let mut h = DefaultHasher::new();
+        salt.hash(&mut h);
+        v.hash(&mut h);
+        h.finish()
+    };
+    (u128::from(half(0)) << 64) | u128::from(half(1))
+}
+
+/// The file columns whose values the scan for a new table checks as a key.
+#[derive(Clone, Debug, Default)]
+pub struct KeysToCheck {
+    /// File columns by name.
+    pub names: Vec<String>,
+    /// Also each file column named `id`, as the engine compares names.
+    pub id: bool,
+}
+
+/// [`read_file`] for an import into a new table: also what each column's values are, read as
+/// `read_as` says, and for each column of `check` whether its values can be the table's key.
+pub fn scan_for_new_table(
+    path: &Path,
+    kind: FileKind,
+    delimiter: Option<u8>,
+    keep: usize,
+    read_as: ReadAs,
+    d: Dialect,
+    check: &KeysToCheck,
+) -> Result<(FileRead, NewScan), ReadError> {
+    use dbee_core::formats::infer::Infer;
+    let mut infer: Vec<Infer> = Vec::new();
+    let mut seen: Vec<Option<KeySeen>> = Vec::new();
+    let mut row = 0u64;
+    let id_key = name_key(d, "id");
+    let tracked = |name: &str| check.names.iter().any(|k| k == name) || (check.id && name_key(d, name) == id_key);
+    let mut visit = |columns: &[String], values: &[RawValue]| {
+        row = row.saturating_add(1);
+        while infer.len() < columns.len() {
+            let name = columns.get(infer.len()).map(String::as_str).unwrap_or_default();
+            seen.push(tracked(name).then(|| KeySeen { seen: std::collections::HashSet::new(), check: KeyCheck::Unique }));
+            infer.push(Infer::new(read_as));
+        }
+        for (i, v) in values.iter().enumerate() {
+            if let Some(inf) = infer.get_mut(i) {
+                inf.add(v);
+            }
+            let Some(Some(k)) = seen.get_mut(i) else { continue };
+            if k.check != KeyCheck::Unique {
+                continue;
+            }
+            let text = match v {
+                RawValue::Null => None,
+                RawValue::Text(t) | RawValue::Number(t) | RawValue::Json(t) => Some(t.clone()),
+                RawValue::Bool(b) => Some(b.to_string()),
+            };
+            match text.filter(|t| !t.is_empty()) {
+                None => k.check = KeyCheck::Empty { row },
+                Some(t) => {
+                    let t = if d == Dialect::MySql { t.trim_end_matches(' ').to_lowercase() } else { t };
+                    let h = hash128(&t);
+                    if k.seen.contains(&h) {
+                        k.check = KeyCheck::Twice { row };
+                    } else if k.seen.len() < KEY_VALUES {
+                        k.seen.insert(h);
+                    }
+                }
+            }
+        }
+    };
+    let read = read_file_seeing(path, kind, delimiter, keep, Some(&mut visit))?;
+    let n = read.columns.len();
+    let mut guesses: Vec<_> = infer.iter().map(Infer::guess).collect();
+    guesses.resize(n, Infer::new(read_as).guess());
+    let mut keys: Vec<Option<KeyCheck>> = seen.into_iter().map(|k| k.map(|k| k.check)).collect();
+    keys.resize(n, None);
+    // A column checked but no record read: nothing makes it a key.
+    for (i, k) in keys.iter_mut().enumerate() {
+        if k.is_none() && read.columns.get(i).is_some_and(|c| tracked(c)) {
+            *k = Some(KeyCheck::Empty { row: 1 });
+        }
+    }
+    Ok((read, NewScan { guesses, keys }))
 }
 
 /// Why a matching was refused: the table column and the reason's code.
@@ -399,6 +540,44 @@ pub async fn preview_on(
     rows: &[Vec<Option<String>>],
 ) -> Result<Stored, DbError> {
     let d = conn.dialect();
+    let seq = seq_of(d, columns);
+    let create = preview_create(d, table, columns, &seq).map_err(|e| DbError::Other(e.to_string()))?;
+    preview_with(conn, &table.schema, create, &seq, columns, rows).await
+}
+
+/// The preview of a new table in `schema` on `conn`: as [`preview_on`], the temporary table made
+/// with `new`'s names and chosen types (`columns` are the same columns as [`ddl::column_info`]
+/// reads them).
+///
+/// [`ddl::column_info`]: dbee_sql::ddl::column_info
+pub async fn preview_new_on(
+    conn: &Arc<dyn Connection>,
+    schema: &str,
+    new: &[NewColumn],
+    columns: &[&ColumnInfo],
+    rows: &[Vec<Option<String>>],
+) -> Result<Stored, DbError> {
+    let d = conn.dialect();
+    let seq = seq_of(d, columns);
+    let create = preview_create_new(d, schema, new, &seq).map_err(|e| DbError::Other(e.to_string()))?;
+    preview_with(conn, schema, create, &seq, columns, rows).await
+}
+
+/// The preview table's order column for `columns`: one no column is named.
+fn seq_of(d: Dialect, columns: &[&ColumnInfo]) -> String {
+    let names: Vec<&str> = columns.iter().map(|c| c.name.as_str()).collect();
+    seq_name(d, &names)
+}
+
+async fn preview_with(
+    conn: &Arc<dyn Connection>,
+    schema: &str,
+    create: Vec<String>,
+    seq_column: &str,
+    columns: &[&ColumnInfo],
+    rows: &[Vec<Option<String>>],
+) -> Result<Stored, DbError> {
+    let d = conn.dialect();
     let sql = |e: dbee_sql::insert::ImportSqlError| DbError::Other(e.to_string());
     let limits = Limits { max_rows: 200, max_bytes: 64 * 1024 * 1024 };
     let run = |s: String| async move { conn.run(&s, limits).await };
@@ -408,7 +587,7 @@ pub async fn preview_on(
     let begin = if d == Dialect::Sqlite { "BEGIN" } else { d.begin_write() };
     run(begin.to_string()).await?;
     let result = async {
-        for s in preview_create(d, table, columns).map_err(sql)? {
+        for s in create {
             run(s).await?;
         }
         let guarded = d == Dialect::Postgres;
@@ -416,7 +595,7 @@ pub async fn preview_on(
         let mut refused_at = Vec::new();
         for (i, row) in rows.iter().enumerate() {
             let seq = u64::try_from(i).unwrap_or(u64::MAX);
-            let insert = match preview_insert(d, &table.schema, seq, columns, row) {
+            let insert = match preview_insert(d, schema, seq_column, seq, columns, row) {
                 Ok(s) => s,
                 Err(e) => {
                     stored.refused.push((i, None, e.to_string()));
@@ -429,7 +608,7 @@ pub async fn preview_on(
                 // one refused names the column. They are deleted before the rows are read back.
                 let mut column = None;
                 for (c, v) in columns.iter().zip(row) {
-                    let one = preview_insert(d, &table.schema, PROBE.saturating_add(seq), &[*c], std::slice::from_ref(v)).map_err(sql)?;
+                    let one = preview_insert(d, schema, seq_column, PROBE.saturating_add(seq), &[*c], std::slice::from_ref(v)).map_err(sql)?;
                     if attempt(conn, guarded, one, limits).await?.is_err() {
                         column = Some(c.name.clone());
                         break;
@@ -439,10 +618,10 @@ pub async fn preview_on(
                 refused_at.push(i);
             }
         }
-        let temp = preview_table(d, &table.schema).map_err(sql)?;
-        let seq_name = d.ident(PREVIEW_SEQ).map_err(|e| DbError::Other(e.to_string()))?;
-        run(format!("DELETE FROM {temp} WHERE {seq_name} >= {PROBE}")).await?;
-        let read = run(preview_select(d, &table.schema, columns).map_err(sql)?).await?;
+        let temp = preview_table(d, schema).map_err(sql)?;
+        let order = d.ident(seq_column).map_err(|e| DbError::Other(e.to_string()))?;
+        run(format!("DELETE FROM {temp} WHERE {order} >= {PROBE}")).await?;
+        let read = run(preview_select(d, schema, seq_column, columns).map_err(sql)?).await?;
         let mut back = read.rows.into_iter();
         for i in 0..rows.len() {
             stored.rows.push(if refused_at.contains(&i) {
@@ -457,7 +636,7 @@ pub async fn preview_on(
     // The rollback ends the temporary table on Postgres and SQLite; MySQL keeps it until dropped.
     let rollback = run("ROLLBACK".to_string()).await;
     if d == Dialect::MySql {
-        let _ = run(preview_drop(d, &table.schema).map_err(sql)?).await;
+        let _ = run(preview_drop(d, schema).map_err(sql)?).await;
     }
     let stored = result?;
     rollback?;
@@ -560,9 +739,13 @@ pub enum SameKey {
     Skip,
 }
 
-/// One import into an existing table.
+/// One import into an existing table, or into a new one that `create` makes.
 #[derive(Clone, Debug)]
 pub struct ImportPlan {
+    /// The `CREATE TABLE` of a new table: run in the import's transaction where the engine undoes
+    /// it on rollback, else (MySQL, MariaDB) on its own before it, and the table dropped again
+    /// when the import fails or is stopped.
+    pub create: Option<String>,
     pub path: std::path::PathBuf,
     pub kind: FileKind,
     pub delimiter: Option<u8>,
@@ -603,6 +786,8 @@ pub enum ImportFailed {
     Server { row: Option<u64>, line: Option<u64>, rows: (u64, u64), column: Option<String>, error: Box<DbError> },
     /// The connection or the transaction failed.
     Db(DbError),
+    /// The import failed as `first` says, and the new table it had made could not be dropped.
+    NotDropped { first: Box<ImportFailed>, error: DbError },
     /// Stopped before COMMIT: rolled back.
     Cancelled,
 }
@@ -741,13 +926,43 @@ pub async fn import_rows(
     progress: &Progress,
 ) -> Result<(Counts, Vec<String>), ImportFailed> {
     let d = conn.dialect();
+    let Some(create) = plan.create.as_deref().filter(|_| !d.transactional_ddl()) else {
+        return import_into(conn, plan, gate, progress).await;
+    };
+    // The CREATE commits on its own: a table the import made and could not fill is dropped. A
+    // CREATE that fails made nothing, so nothing is dropped (a table of that name is not ours).
+    exec(conn, create).await.map_err(ImportFailed::Db)?;
+    let outcome = import_into(conn, plan, gate, progress).await;
+    let Err(first) = outcome else { return outcome };
+    let drop = format!("DROP TABLE {}", d.table(&plan.table).map_err(|e| ImportFailed::Db(DbError::Other(e.to_string())))?);
+    // A stop's cancel of the statement that ran may reach the DROP instead: it is tried again.
+    let mut last = None;
+    for _ in 0..3 {
+        match exec(conn, &drop).await {
+            Ok(_) => return Err(first),
+            Err(e) => last = Some(e),
+        }
+    }
+    Err(ImportFailed::NotDropped { first: Box::new(first), error: last.unwrap_or_else(|| DbError::Other(String::new())) })
+}
+
+/// The import itself, in one transaction; a new table's `create` first in it where the engine
+/// undoes it on rollback.
+async fn import_into(
+    conn: &Arc<dyn Connection>,
+    plan: &ImportPlan,
+    gate: &ApplyGate,
+    progress: &Progress,
+) -> Result<(Counts, Vec<String>), ImportFailed> {
+    let d = conn.dialect();
     let mut warnings = Vec::new();
     let columns: Vec<&ColumnInfo> = plan.columns.iter().map(|(c, _)| c).collect();
     let key: Vec<&ColumnInfo> = plan.key.iter().filter_map(|i| columns.get(*i).copied()).collect();
     let set: Vec<&ColumnInfo> = (0..columns.len()).filter(|i| !plan.key.contains(i)).filter_map(|i| columns.get(i).copied()).collect();
     // Sequences: checked before anything is written, moved before the COMMIT.
     let mut sequences: Vec<&ColumnInfo> = Vec::new();
-    for c in columns.iter().filter(|c| c.class == dbee_core::TypeClass::Number) {
+    // A new table's columns own no sequence: only its added id does, which takes no value.
+    for c in columns.iter().filter(|c| c.class == dbee_core::TypeClass::Number && plan.create.is_none()) {
         if let Some(check) = sequence_privilege(d, &plan.table, c).map_err(sql_failed)? {
             let may = exec(conn, &check).await.map_err(ImportFailed::Db)?;
             let may = may.rows.first().and_then(|r| r.first()).and_then(Clone::clone).is_none_or(|v| v == "t" || v == "true");
@@ -759,6 +974,12 @@ pub async fn import_rows(
         }
     }
     exec(conn, d.begin_write()).await.map_err(ImportFailed::Db)?;
+    if let Some(create) = plan.create.as_deref().filter(|_| d.transactional_ddl())
+        && let Err(e) = exec(conn, create).await
+    {
+        let _ = exec(conn, "ROLLBACK").await;
+        return Err(ImportFailed::Db(e));
+    }
     let mut counts = Counts::default();
     let mut rx = batches(plan);
     let outcome: Result<(), ImportFailed> = async {
@@ -904,6 +1125,12 @@ async fn replay(conn: &Arc<dyn Connection>, plan: &ImportPlan, batch: &Batch, ex
     if exec(conn, d.begin_write()).await.is_err() {
         return whole;
     }
+    if let Some(create) = plan.create.as_deref().filter(|_| d.transactional_ddl())
+        && exec(conn, create).await.is_err()
+    {
+        let _ = exec(conn, "ROLLBACK").await;
+        return whole;
+    }
     let mut found = None;
     for (i, (row, line, values)) in batch.rows.iter().enumerate() {
         let is_old = existing.contains(&i);
@@ -958,12 +1185,13 @@ async fn replay(conn: &Arc<dyn Connection>, plan: &ImportPlan, batch: &Batch, ex
 /// preview's temporary table.
 async fn probe(conn: &Arc<dyn Connection>, plan: &ImportPlan, columns: &[&ColumnInfo], values: &[Option<String>]) -> Option<String> {
     let d = conn.dialect();
-    for s in preview_create(d, &plan.table, columns).ok()? {
+    let seq = seq_of(d, columns);
+    for s in preview_create(d, &plan.table, columns, &seq).ok()? {
         exec(conn, &s).await.ok()?;
     }
     let guarded = d == Dialect::Postgres;
     for (k, (c, v)) in columns.iter().zip(values).enumerate() {
-        let one = preview_insert(d, &plan.table.schema, u64::try_from(k).unwrap_or(0), &[*c], std::slice::from_ref(v)).ok()?;
+        let one = preview_insert(d, &plan.table.schema, &seq, u64::try_from(k).unwrap_or(0), &[*c], std::slice::from_ref(v)).ok()?;
         if attempt(conn, guarded, one, RUN).await.ok()?.is_err() {
             return Some(c.name.clone());
         }

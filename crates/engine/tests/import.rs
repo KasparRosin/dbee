@@ -633,3 +633,338 @@ fn a_late_row_failing_after_the_first_batch_writes_nothing() {
         assert_eq!(q(&t, &format!("SELECT count(*) FROM {schema}.{table}")), "0", "{}", t.name());
     }
 }
+
+// ---- into a new table --------------------------------------------------------------------------
+
+/// `name` quoted for `t`'s engine, as the tests' own SQL writes it.
+fn quoted(t: &TestTarget, name: &str) -> String {
+    match kind_of(t) {
+        DbKind::MySql | DbKind::MariaDb => format!("`{}`", name.replace('`', "``")),
+        DbKind::Postgres | DbKind::Sqlite => format!("\"{}\"", name.replace('"', "\"\"")),
+    }
+}
+
+/// The guard that drops `schema.name` on `t` when the test ends, also when an assertion fails.
+fn dropped_at_end<'a>(t: &'a TestTarget, schema: &str, name: &str) -> Scratch<'a> {
+    Scratch(t, vec![format!("TABLE IF EXISTS {}.{}", quoted(t, schema), quoted(t, name))])
+}
+
+/// The table is on the server.
+fn exists(t: &TestTarget, schema: &str, name: &str) -> bool {
+    t.sql(&format!("SELECT count(*) FROM {}.{}", quoted(t, schema), quoted(t, name))).is_ok()
+}
+
+/// Opens the new-table tab of `schema` on a fresh session and previews `path` with `extra`.
+fn new_table_preview(t: &TestTarget, schema: &str, path: &std::path::Path, extra: Json) -> (TestSession, u64, Json) {
+    let mut s = connected_to(t);
+    let tab = tab_of(&run(&mut s, "schema.importNewTable", json!({ "schema": schema, "dialog": true })));
+    let mut params = json!({ "tab": tab, "path": path });
+    if let (Some(m), Some(e)) = (params.as_object_mut(), extra.as_object()) {
+        m.extend(e.clone());
+    }
+    let draft = s.run_blocking("import.preview", params, common::T).unwrap_or_else(|e| panic!("{}: {e} {}", t.name(), e.data()));
+    (s, tab, draft)
+}
+
+/// The types the new table's page suggests on `t`'s engine for a whole number, a decimal, a date
+/// and text.
+fn suggested(t: &TestTarget) -> [&'static str; 4] {
+    match kind_of(t) {
+        DbKind::Postgres => ["bigint", "numeric", "date", "text"],
+        DbKind::MySql | DbKind::MariaDb => ["BIGINT", "DECIMAL(65,30)", "DATE", "VARCHAR(9)"],
+        DbKind::Sqlite => ["INTEGER", "NUMERIC", "DATE", "TEXT"],
+    }
+}
+
+/// Preview, a renamed column, a changed type, the file's `id` as the key, the import, and the
+/// rows read back against the file, on every engine; the result names the table, the catalog
+/// knows it, and it opens with a key (editable).
+#[test]
+fn new_table_per_engine_opens_editable() {
+    let _db = dbee_testkit::require_testdb!();
+    for t in common::engine_targets() {
+        let schema = t.schema("scratch").to_owned();
+        let table = format!("{} ä\"b.c", dbee_testkit::unique("new"));
+        let _guard = dropped_at_end(&t, &schema, &table);
+        let csv = "id,Product Name,price,made,note\n3,Kohv,\"12,50\",01.02.2026,it's\n1,Tee,\"3,05\",28.02.2026,'); DROP TABLE x; --\n2,Šokolaad,\"100,00\",15.03.2026,\n";
+        let (_dir, path) = file("hinnad.csv", csv.as_bytes());
+        let (mut s, tab, draft) = new_table_preview(&t, &schema, &path, json!({ "decimal": "comma", "dates": "dmy" }));
+        let nt = &draft["newTable"];
+        assert_eq!(nt["name"], "hinnad", "{}: {draft}", t.name());
+        let [int, dec, date, text] = suggested(&t);
+        let cols = nt["columns"].as_array().unwrap_or_else(|| panic!("{}: {draft}", t.name()));
+        let got: Vec<(String, String, bool, bool)> = cols
+            .iter()
+            .map(|c| (c["name"].as_str().unwrap().to_owned(), c["type"].as_str().unwrap().to_owned(), c["key"] == true, c["include"] == true))
+            .collect();
+        assert_eq!(got[0], ("id".to_owned(), int.to_owned(), true, true), "{}: a unique id is the key", t.name());
+        assert_eq!((got[1].0.as_str(), got[2].1.as_str(), got[3].1.as_str()), ("Product Name", dec, date), "{}: {draft}", t.name());
+        assert_eq!(
+            got[4].1,
+            if kind_of(&t) == DbKind::Postgres || kind_of(&t) == DbKind::Sqlite { text.to_owned() } else { "VARCHAR(20)".to_owned() }
+        );
+        assert_eq!(nt["addId"], false, "{}", t.name());
+        assert!(nt["typeChoices"].as_array().unwrap().iter().any(|c| c == text || c == "TEXT"), "{}: {nt}", t.name());
+        assert!(cols.iter().all(|c| c.get("problem").is_none_or(Json::is_null)), "{}: {nt}", t.name());
+        // The rows hold one value per file column, as the server stored them.
+        let made = draft["rows"][0][3].as_str().unwrap_or_default();
+        assert!(made.starts_with("2026-02-01"), "{}: {draft}", t.name());
+        // Renamed, its type changed, `note` left out.
+        let renamed = "Nimi \"naïve\" `x`.y";
+        let text_type = if matches!(kind_of(&t), DbKind::MySql | DbKind::MariaDb) { "TEXT" } else { text };
+        let columns = json!([
+            { "from": "id", "name": "id", "type": int, "key": true, "include": true },
+            { "from": "Product Name", "name": renamed, "type": got[1].1, "key": false, "include": true },
+            { "from": "price", "name": "price", "type": text_type, "key": false, "include": true },
+            { "from": "made", "name": "made", "type": date, "key": false, "include": true },
+            { "from": "note", "name": "note", "type": got[4].1, "key": false, "include": false },
+        ]);
+        let again = run(
+            &mut s,
+            "import.preview",
+            json!({ "tab": tab, "path": path, "newColumns": columns, "addId": false, "table": table, "decimal": "comma", "dates": "dmy" }),
+        );
+        assert_eq!(again["newTable"]["columns"][1]["name"], renamed, "{}: {again}", t.name());
+        assert_eq!(again["newTable"]["name"], table.as_str(), "{}", t.name());
+        assert_eq!(again["rows"][0][2], "12,50", "{}: a text price keeps the file's text: {again}", t.name());
+        let done = s
+            .run_blocking(
+                "schema.importNewTable",
+                json!({ "tab": tab, "path": path, "table": table, "newColumns": columns, "addId": false, "decimal": "comma", "dates": "dmy" }),
+                common::T,
+            )
+            .unwrap_or_else(|e| panic!("{}: {e} {}", t.name(), e.data()));
+        assert_eq!((done["table"].as_str(), done["schema"].as_str()), (Some(table.as_str()), Some(schema.as_str())), "{}: {done}", t.name());
+        assert_eq!((done["inserted"].clone(), done["rows"].clone()), (json!(3), json!(3)), "{}: {done}", t.name());
+        assert_eq!(s.inspect()["import"]["running"], Json::Null, "{}", t.name());
+        let read = q(&t, &format!("SELECT id, {}, price, made FROM {}.{} ORDER BY id", quoted(&t, renamed), quoted(&t, &schema), quoted(&t, &table)));
+        let made: Vec<&str> = read.lines().map(|l| l.rsplit('|').next().unwrap_or_default()).collect();
+        assert_eq!(made.iter().map(|m| m.get(..10).unwrap_or(m)).collect::<Vec<_>>(), ["2026-02-28", "2026-03-15", "2026-02-01"], "{}", t.name());
+        let first: Vec<String> = read.lines().map(|l| l.splitn(4, '|').take(3).collect::<Vec<_>>().join("|")).collect();
+        assert_eq!(first, ["1|Tee|3,05", "2|Šokolaad|100,00", "3|Kohv|12,50"], "{}", t.name());
+        assert!(t.sql(&format!("SELECT note FROM {}.{}", quoted(&t, &schema), quoted(&t, &table))).is_err(), "{}: note was left out", t.name());
+        // The catalog was read again: the table is there with its key, so it opens editable.
+        let c = s.state().connection(Which::Active).unwrap();
+        let info = c.catalog.schemas.iter().flat_map(|sc| &sc.tables).find(|i| i.table.name == table && i.table.schema == schema);
+        let info = info.unwrap_or_else(|| panic!("{}: the catalog was not refreshed", t.name()));
+        assert_eq!((info.primary_key.clone(), info.no_edit_reason.clone()), (vec!["id".to_owned()], None), "{}", t.name());
+        run(&mut s, "table.open", json!({ "schema": schema, "table": table }));
+    }
+}
+
+/// An `id` with a value twice is not suggested as the key: dbee's own id is added (named so as not
+/// to meet the file's `id`). Marked as the key anyway, the column says `keyNotUnique`; two names
+/// the server takes as one say `nameTwice` on the later column; the import is refused and makes
+/// nothing. With the added id the import fills it 1, 2, 3.
+#[test]
+fn id_column_suggested_or_added() {
+    let _db = dbee_testkit::require_testdb!();
+    for t in common::engine_targets() {
+        let schema = t.schema("scratch").to_owned();
+        let table = dbee_testkit::unique("new");
+        let _guard = dropped_at_end(&t, &schema, &table);
+        let (_dir, path) = file("dup.csv", b"id,code\n7,a\n7,b\n9,c\n");
+        let (mut s, tab, draft) = new_table_preview(&t, &schema, &path, json!({}));
+        let nt = &draft["newTable"];
+        assert_eq!((nt["addId"].clone(), nt["columns"][0]["key"].clone()), (json!(true), json!(false)), "{}: {nt}", t.name());
+        let id_name = nt["idName"].as_str().unwrap().to_owned();
+        assert_ne!(id_name.to_ascii_lowercase(), "id", "{}: the added id meets no file column", t.name());
+        let ty = |n: usize| nt["columns"][n]["type"].clone();
+        // The file's id as the key, and `code` renamed to a name the server takes as `id`'s.
+        let twice = if kind_of(&t) == DbKind::Postgres { "id" } else { "ID" };
+        let columns = json!([
+            { "from": "id", "name": "id", "type": ty(0), "key": true, "include": true },
+            { "from": "code", "name": twice, "type": ty(1), "key": false, "include": true },
+        ]);
+        let again = run(&mut s, "import.preview", json!({ "tab": tab, "path": path, "newColumns": columns, "addId": false }));
+        let problem = |n: usize| again["newTable"]["columns"][n]["problem"]["code"].clone();
+        assert_eq!((problem(0), problem(1)), (json!("keyNotUnique"), json!("nameTwice")), "{}: {again}", t.name());
+        assert!(again["newTable"]["columns"][1]["problem"]["message"].as_str().is_some_and(|m| !m.is_empty()));
+        let e = s
+            .run_blocking(
+                "schema.importNewTable",
+                json!({ "tab": tab, "path": path, "table": table, "newColumns": columns, "addId": false }),
+                common::T,
+            )
+            .unwrap_err();
+        assert_eq!(e.code(), "badMapping", "{}: {e}", t.name());
+        assert!(!exists(&t, &schema, &table), "{}: nothing was made", t.name());
+        // Postgres keeps case: `ID` is another name there.
+        if kind_of(&t) == DbKind::Postgres {
+            let other = json!([{ "from": "id", "name": "id", "type": ty(0), "include": true }, { "from": "code", "name": "ID", "type": ty(1), "include": true }]);
+            let ok = run(&mut s, "import.preview", json!({ "tab": tab, "path": path, "newColumns": other, "addId": true }));
+            assert!(ok["newTable"]["columns"].as_array().unwrap().iter().all(|c| c.get("problem").is_none_or(Json::is_null)), "{ok}");
+        }
+        // The suggestion as it is: the added id.
+        let done = s
+            .run_blocking(
+                "schema.importNewTable",
+                json!({ "tab": tab, "path": path, "table": table, "newColumns": nt["columns"], "addId": true }),
+                common::T,
+            )
+            .unwrap_or_else(|e| panic!("{}: {e} {}", t.name(), e.data()));
+        assert_eq!(done["inserted"], json!(3), "{}", t.name());
+        let read = q(&t, &format!("SELECT {}, id, code FROM {}.{} ORDER BY 1", quoted(&t, &id_name), quoted(&t, &schema), quoted(&t, &table)));
+        assert_eq!(read, "1|7|a\n2|7|b\n3|9|c", "{}", t.name());
+    }
+}
+
+/// A table of the name given is refused before anything runs; the table is left as it was.
+#[test]
+fn a_new_table_of_a_name_already_there_is_refused() {
+    let _db = dbee_testkit::require_testdb!();
+    for t in common::engine_targets() {
+        let (schema, table, _guard) = notes(&t);
+        q(&t, &format!("INSERT INTO {schema}.{table} (code) VALUES ('kept')"));
+        let (_dir, path) = file("same.csv", b"code\nA1\n");
+        let mut s = connected_to(&t);
+        let e = s.run_blocking("schema.importNewTable", json!({ "schema": schema, "path": path, "table": table }), common::T).unwrap_err();
+        assert_eq!(e.code(), "badParams", "{}: {e}", t.name());
+        assert!(e.to_string().contains(&table), "{}: {e}", t.name());
+        assert_eq!(q(&t, &format!("SELECT code FROM {schema}.{table}")), "kept", "{}", t.name());
+    }
+}
+
+/// A row the server refuses after the first batch: on MySQL and MariaDB, where `CREATE TABLE`
+/// commits, the table made is dropped again; elsewhere the rollback takes it. Nothing is left.
+#[test]
+fn mysql_new_table_dropped_after_failure() {
+    let _db = dbee_testkit::require_testdb!();
+    for t in common::engine_targets() {
+        let schema = t.schema("scratch").to_owned();
+        let table = dbee_testkit::unique("new");
+        let _guard = dropped_at_end(&t, &schema, &table);
+        let mut csv = String::from("n,word\n");
+        for n in 0..1_500 {
+            csv.push_str(&format!("{n},w{n}\n"));
+        }
+        // Past a 64-bit integer: the converter passes it, the server refuses it.
+        csv.push_str("99999999999999999999999,last\n");
+        let (_dir, path) = file("fail.csv", csv.as_bytes());
+        let mut s = connected_to(&t);
+        let int = suggested(&t)[0];
+        let text = if matches!(kind_of(&t), DbKind::MySql | DbKind::MariaDb) { "VARCHAR(255)" } else { suggested(&t)[3] };
+        let columns = json!([{ "from": "n", "name": "n", "type": int }, { "from": "word", "name": "word", "type": text }]);
+        let r = s.run_blocking(
+            "schema.importNewTable",
+            json!({ "schema": schema, "path": path, "table": table, "newColumns": columns, "addId": true }),
+            common::T,
+        );
+        if kind_of(&t) == DbKind::Sqlite {
+            // SQLite keeps a number too large for an integer as a real: the import goes through.
+            let done = r.unwrap_or_else(|e| panic!("{e}"));
+            assert_eq!(done["inserted"], json!(1_501));
+            continue;
+        }
+        let e = r.unwrap_err();
+        assert_eq!(e.data()["row"], json!(1_501), "{}: {e} {}", t.name(), e.data());
+        assert!(!exists(&t, &schema, &table), "{}: the table is gone", t.name());
+    }
+}
+
+/// Stopped once the table is there (MySQL and MariaDB show it to others, as `CREATE TABLE`
+/// committed): the import ends cancelled and the table is dropped.
+#[test]
+fn mysql_new_table_dropped_after_cancel() {
+    let _db = dbee_testkit::require_testdb!();
+    for t in common::engine_targets().into_iter().filter(|t| matches!(kind_of(t), DbKind::MySql | DbKind::MariaDb)) {
+        let schema = t.schema("scratch").to_owned();
+        let table = dbee_testkit::unique("new");
+        let _guard = dropped_at_end(&t, &schema, &table);
+        let mut csv = String::from("n,word\n");
+        for n in 0..400_000 {
+            csv.push_str(&format!("{n},word number {n}\n"));
+        }
+        let (_dir, path) = file("cancel.csv", csv.as_bytes());
+        let mut s = connected_to(&t);
+        let job = match s.execute("schema.importNewTable", json!({ "schema": schema, "path": path, "table": table })) {
+            Ok(dbee_engine::Outcome::Started(job)) => job,
+            other => panic!("{other:?}"),
+        };
+        common::until_sql(
+            &t,
+            &format!("SELECT count(*) FROM information_schema.tables WHERE table_schema = '{schema}' AND table_name = '{table}'"),
+            "1",
+            "the table to be made",
+        );
+        run(&mut s, "import.cancel", json!({ "job": job }));
+        let e = s.wait(job, common::WATCHDOG).unwrap_err();
+        assert_eq!(e.code(), "cancelled", "{}: {e}", t.name());
+        assert!(!exists(&t, &schema, &table), "{}: the table is gone", t.name());
+    }
+}
+
+/// On MySQL, `id` values longer than an InnoDB key holds suggest the added id; a file of many wide
+/// text columns gets a table within MySQL's row size.
+#[test]
+fn long_key_values_suggest_the_added_id_and_a_wide_csv_new_table_is_created() {
+    let _db = dbee_testkit::require_testdb!();
+    for t in common::engine_targets().into_iter().filter(|t| matches!(kind_of(t), DbKind::MySql | DbKind::MariaDb)) {
+        let schema = t.schema("scratch").to_owned();
+        let long = format!("id,v\n{},a\n{},b\n", "x".repeat(800), "y".repeat(800));
+        let (_dir, path) = file("long.csv", long.as_bytes());
+        let (_s, _tab, draft) = new_table_preview(&t, &schema, &path, json!({}));
+        assert_eq!((draft["newTable"]["addId"].clone(), draft["newTable"]["columns"][0]["key"].clone()), (json!(true), json!(false)), "{}", t.name());
+
+        let table = dbee_testkit::unique("wide");
+        let _guard = dropped_at_end(&t, &schema, &table);
+        let names: Vec<String> = (0..30).map(|n| format!("c{n}")).collect();
+        let mut csv = names.join(",");
+        csv.push('\n');
+        for r in 0..3 {
+            let row: Vec<String> = (0..30).map(|n| format!("{r}{}", "w".repeat(2_000 + n))).collect();
+            csv.push_str(&row.join(","));
+            csv.push('\n');
+        }
+        let (_dir2, wide) = file("wide.csv", csv.as_bytes());
+        let mut s = connected_to(&t);
+        let done = s
+            .run_blocking("schema.importNewTable", json!({ "schema": schema, "path": wide, "table": table }), common::T)
+            .unwrap_or_else(|e| panic!("{}: {e} {}", t.name(), e.data()));
+        assert_eq!(done["inserted"], json!(3), "{}", t.name());
+        assert_eq!(q(&t, &format!("SELECT length(c29) FROM {schema}.{table} ORDER BY id LIMIT 1")), "2030", "{}", t.name());
+    }
+}
+
+/// A table column named as the preview's own order column (`dbee_seq`) is previewed like any other.
+#[test]
+fn a_column_named_dbee_seq_is_previewed() {
+    let _db = dbee_testkit::require_testdb!();
+    for t in common::engine_targets() {
+        let name = dbee_testkit::unique("imp");
+        let schema = t.schema("scratch").to_owned();
+        let _guard = common::scratch_table(&t, &name, "CREATE TABLE {t} (dbee_seq integer, note varchar(20))");
+        let (_dir, path) = file("seq.csv", b"dbee_seq,note\n5,five\n3,three\n");
+        let (_s, r) = preview_of(&t, &schema, &name, &path, json!({}));
+        let draft = r.unwrap_or_else(|e| panic!("{}: {e}", t.name()));
+        assert_eq!(draft["rows"], json!([["5", "five"], ["3", "three"]]), "{}", t.name());
+    }
+}
+
+/// JSON's `true`/`false` and the words fill a new true/false column on every engine.
+#[test]
+fn booleans_fill_a_new_true_false_column() {
+    let _db = dbee_testkit::require_testdb!();
+    for t in common::engine_targets() {
+        let schema = t.schema("scratch").to_owned();
+        let table = dbee_testkit::unique("new");
+        let _guard = dropped_at_end(&t, &schema, &table);
+        let (_dir, path) = file("b.jsonl", b"{\"n\": 1, \"ok\": true}\n{\"n\": 2, \"ok\": false}\n{\"n\": 3, \"ok\": null}\n");
+        let (mut s, tab, draft) = new_table_preview(&t, &schema, &path, json!({}));
+        let ok_type = draft["newTable"]["columns"][1]["type"].clone();
+        assert_eq!(
+            ok_type,
+            json!(match kind_of(&t) {
+                DbKind::Postgres => "boolean",
+                DbKind::MySql | DbKind::MariaDb => "TINYINT(1)",
+                DbKind::Sqlite => "BOOLEAN",
+            }),
+            "{}: {draft}",
+            t.name()
+        );
+        let done = s.run_blocking("schema.importNewTable", json!({ "tab": tab, "path": path, "table": table }), common::T);
+        done.unwrap_or_else(|e| panic!("{}: {e} {}", t.name(), e.data()));
+        let truth = if kind_of(&t) == DbKind::Postgres { "CAST(ok AS integer)" } else { "ok" };
+        assert_eq!(q(&t, &format!("SELECT n, {truth} FROM {schema}.{table} ORDER BY n")), "1|1\n2|0\n3|", "{}", t.name());
+    }
+}
