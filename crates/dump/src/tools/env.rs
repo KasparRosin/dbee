@@ -91,6 +91,8 @@ pub struct ToolEnv {
     /// An isolated run's folders (resolved): a candidate whose file, links followed, lies outside
     /// all of them is not run. `None`: no limit.
     pub confined: Option<Vec<PathBuf>>,
+    /// How long a candidate's `--version` may take ([`PROBE_LIMIT`](super::PROBE_LIMIT)).
+    pub probe_limit: std::time::Duration,
 }
 
 impl ToolEnv {
@@ -107,6 +109,7 @@ impl ToolEnv {
             flatpak: false,
             os_release: None,
             confined: None,
+            probe_limit: super::PROBE_LIMIT,
         }
     }
 
@@ -128,7 +131,18 @@ impl ToolEnv {
         let root = PathBuf::from("/");
         let path = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
         let program_files = if os == Os::Windows { std::env::var_os("ProgramFiles").map(PathBuf::from) } else { None };
-        ToolEnv { os, root, program_files, path, tools_path, picks, flatpak: in_flatpak(), os_release: os_release(os), confined: None }
+        ToolEnv {
+            os,
+            root,
+            program_files,
+            path,
+            tools_path,
+            picks,
+            flatpak: in_flatpak(),
+            os_release: os_release(os),
+            confined: None,
+            probe_limit: super::PROBE_LIMIT,
+        }
     }
 }
 

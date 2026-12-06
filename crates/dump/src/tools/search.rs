@@ -99,6 +99,9 @@ pub struct Found {
     pub folder: PathBuf,
     /// What its version line says; `None` when it gave none in time, or none dbee reads.
     pub reported: Option<Reported>,
+    /// It was still running when its `--version` passed [`ToolEnv::probe_limit`]: a slow or a
+    /// loaded machine, so the find says so and is not kept, and the next search asks again.
+    pub no_answer: bool,
     /// The user's pick.
     pub picked: bool,
     /// Why another user could have replaced it (`/opt/x/bin is writable by others`): such a
@@ -189,9 +192,12 @@ pub fn search(env: &ToolEnv, family: ToolFamily) -> Search {
                 continue;
             }
             // A program another user could have replaced is never run, not even for its version.
-            let not_trusted = reals.iter().find_map(|r| not_trusted(r));
-            let reported = if not_trusted.is_some() { None } else { probe(&file, &source.folder) };
-            found.push(Found { tool: name, folder: source.folder.clone(), reported, picked: source.picked, not_trusted, real, suffix });
+            let mut not_trusted = reals.iter().find_map(|r| not_trusted(r));
+            if family != ToolFamily::Postgres && not_trusted.is_none() {
+                not_trusted = plugins_not_trusted(&real);
+            }
+            let (reported, no_answer) = if not_trusted.is_some() { (None, false) } else { probe(&real, &source.folder, env.probe_limit) };
+            found.push(Found { tool: name, folder: source.folder.clone(), reported, no_answer, picked: source.picked, not_trusted, real, suffix });
         }
     }
     Search { found, sandboxed: false }
@@ -299,6 +305,42 @@ fn not_trusted(real: &Path) -> Option<String> {
     None
 }
 
+/// Why another user could have changed the client plugins a MySQL-family tool at `real` loads
+/// from `<its folder>/../lib/plugin` (the folder `--plugin-dir` names, and the tool's own default):
+/// the folder or what is above it, as [`not_trusted`] checks a tool's, or one of its first
+/// [`MAX_PLUGINS`] files. No such folder: `None`.
+fn plugins_not_trusted(real: &Path) -> Option<String> {
+    let dir = real.parent()?.parent()?.join("lib").join("plugin");
+    let dir = std::fs::canonicalize(&dir).ok().filter(|d| d.is_dir())?;
+    if let Some(why) = not_trusted(&dir) {
+        return Some(why);
+    }
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(e) => return Some(format!("{} could not be checked: {e}", dir.display())),
+    };
+    entries.take(MAX_PLUGINS).flatten().find_map(|entry| only_this(&entry.path()))
+}
+
+/// The most files of a plugin folder [`plugins_not_trusted`] checks.
+const MAX_PLUGINS: usize = 4096;
+
+/// Why others could change the file at `path` itself (its mode), or `None`.
+#[cfg(unix)]
+fn only_this(path: &Path) -> Option<String> {
+    use std::os::unix::fs::PermissionsExt;
+    match std::fs::metadata(path) {
+        Ok(m) if m.permissions().mode() & 0o002 == 0 => None,
+        Ok(_) => Some(format!("{} is writable by others", path.display())),
+        Err(e) => Some(format!("{} could not be checked: {e}", path.display())),
+    }
+}
+
+#[cfg(not(unix))]
+fn only_this(_path: &Path) -> Option<String> {
+    None
+}
+
 #[cfg(not(unix))]
 fn not_trusted(_real: &Path) -> Option<String> {
     None
@@ -315,25 +357,33 @@ fn executable(_meta: &std::fs::Metadata) -> bool {
     true
 }
 
-/// Runs `file --version` within [`PROBE_LIMIT`] and reads its first line. A candidate that does
-/// not answer in time is killed; one whose output is held open by a child of its own leaves only
-/// the reading thread waiting, never the caller.
-fn probe(file: &Path, folder: &Path) -> Option<Reported> {
+/// Runs `file --version` within `limit` and reads its first line, and whether it passed the
+/// limit. A candidate that does not answer in time is killed; one whose output is held open by a
+/// child of its own leaves only the reading thread waiting, never the caller.
+fn probe(file: &Path, folder: &Path, limit: Duration) -> (Option<Reported>, bool) {
     let mut command = Command::new(file);
     command.arg("--version").env_clear().env("LC_ALL", "C").current_dir(folder).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
     // Windows programs need `SystemRoot` to start at all (untested here).
     if let Some(root) = std::env::var_os("SystemRoot").filter(|_| cfg!(windows)) {
         command.env("SystemRoot", root);
     }
-    let mut child = command.spawn().ok()?;
+    let Ok(mut child) = command.spawn() else { return (None, false) };
+    let mut late = false;
     let line = child.stdout.take().and_then(|stdout| {
         let (tx, rx) = mpsc::channel();
         std::thread::Builder::new().name("dbee-tool-version".into()).spawn(move || tx.send(first_line(stdout))).ok()?;
-        rx.recv_timeout(PROBE_LIMIT).ok().flatten()
+        match rx.recv_timeout(limit) {
+            Ok(line) => line,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                late = true;
+                None
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => None,
+        }
     });
     let _ = child.kill();
     let _ = child.wait();
-    parse_version_line(&line?)
+    (line.and_then(|l| parse_version_line(&l)), late)
 }
 
 /// The first line of `out`, when it ends within [`LINE_MAX`] bytes (or the output ends there).

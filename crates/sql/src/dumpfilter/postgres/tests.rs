@@ -1,0 +1,739 @@
+use proptest::prelude::*;
+
+use super::*;
+use crate::splitter::{Piece, Splitter};
+
+/// The pieces of `sql` as the splitter hands them out.
+fn pieces(sql: &str) -> Vec<Piece> {
+    let mut s = Splitter::new(Dialect::Postgres);
+    s.push(sql.as_bytes()).unwrap();
+    s.finish();
+    let mut out = Vec::new();
+    while let Some(p) = s.next_piece().unwrap() {
+        out.push(p);
+    }
+    out
+}
+
+fn st(sql: &str) -> Statement {
+    match pieces(sql).into_iter().next() {
+        Some(Piece::Statement(st)) => st,
+        other => panic!("{sql}: {other:?}"),
+    }
+}
+
+fn ln(sql: &str) -> Line {
+    match pieces(sql).into_iter().next() {
+        Some(Piece::Line(l)) => l,
+        other => panic!("{sql}: {other:?}"),
+    }
+}
+
+const SCHEMAS: &[String] = &[];
+
+fn keep() -> Target<'static> {
+    Target { keep_owners: true, file_has_drops: false, schemas: SCHEMAS, settings: None }
+}
+
+fn no_owners() -> Target<'static> {
+    Target { keep_owners: false, ..keep() }
+}
+
+fn verdict(sql: &str, t: &Target<'_>) -> Verdict {
+    statement(&st(sql), t)
+}
+
+#[track_caller]
+fn refused(sql: &str) {
+    for t in [keep(), no_owners()] {
+        assert!(matches!(verdict(sql, &t), Verdict::Refuse { .. }), "{sql}: {:?}", verdict(sql, &t));
+    }
+}
+
+#[track_caller]
+fn passes(sql: &str) {
+    assert_eq!(verdict(sql, &keep()), Verdict::Pass, "{sql}");
+}
+
+#[test]
+fn set_of_an_unknown_name_dropped_others_pass() {
+    let known: Vec<String> = ["statement_timeout", "lock_timeout", "search_path", "standard_conforming_strings"].map(String::from).to_vec();
+    let t = Target { settings: Some(&known), ..keep() };
+    assert_eq!(verdict("SET statement_timeout = 0;", &t), Verdict::Pass);
+    assert_eq!(verdict("SET lock_timeout TO 0;", &t), Verdict::Pass);
+    assert_eq!(verdict("SET transaction_timeout = 0;", &t), Verdict::Drop { why: SETTING_UNKNOWN });
+    assert_eq!(setting_of(&st("SET transaction_timeout = 0;")).as_deref(), Some("transaction_timeout"));
+    assert_eq!(verdict("SELECT pg_catalog.set_config('search_path', '', false);", &t), Verdict::Pass);
+    // Without the target's list nothing is dropped as unknown.
+    assert_eq!(verdict("SET transaction_timeout = 0;", &keep()), Verdict::Pass);
+    // A name off the allowlist is refused even when the target knows it.
+    let known: Vec<String> = ["application_name", "search_path", "role", "session_replication_role"].map(String::from).to_vec();
+    let t = Target { settings: Some(&known), ..keep() };
+    for sql in ["SET application_name = 'x';", "SET search_path = public;", "SET role = admin;", "SET session_replication_role = replica;"] {
+        assert!(matches!(verdict(sql, &t), Verdict::Refuse { .. }), "{sql}");
+    }
+    // One literal only.
+    refused("SET statement_timeout = 0, 1;");
+    refused("SET LOCAL statement_timeout = 0;");
+    refused("SET statement_timeout = (SELECT 1);");
+}
+
+#[test]
+fn standard_conforming_strings_off_refused() {
+    passes("SET standard_conforming_strings = on;");
+    passes("SET standard_conforming_strings = 'on';");
+    refused("SET standard_conforming_strings = off;");
+    refused("SET standard_conforming_strings = 'off';");
+    refused("SET standard_conforming_strings TO false;");
+    passes("SET default_with_oids = false;");
+    refused("SET default_with_oids = true;");
+}
+
+#[test]
+fn client_encoding_utf8_dropped_others_refused() {
+    for sql in ["SET client_encoding = 'UTF8';", "SET client_encoding = 'utf-8';", "SET client_encoding TO UTF8;"] {
+        assert_eq!(verdict(sql, &keep()), Verdict::Drop { why: ENCODING }, "{sql}");
+    }
+    for sql in ["SET client_encoding = 'SJIS';", "SET client_encoding = 'GBK';", "SET client_encoding = 'LATIN1';"] {
+        refused(sql);
+    }
+}
+
+#[test]
+fn set_config_and_setval_literal_arguments_only() {
+    for sql in [
+        "SELECT pg_catalog.set_config('search_path', '', false);",
+        "SELECT pg_catalog.setval('public.t_id_seq', 42, true);",
+        "SELECT pg_catalog.setval('public.t_id_seq', -5, false);",
+        "SELECT pg_catalog.lo_create('16400');",
+        "SELECT pg_catalog.lo_open('16400', 131072);",
+        "SELECT pg_catalog.lowrite(0, '\\x00ff3b27');",
+        "SELECT pg_catalog.lo_close(0);",
+        "SELECT pg_catalog.lo_unlink('16400');",
+        "SELECT pg_catalog.lo_unlink(oid) FROM pg_catalog.pg_largeobject_metadata WHERE oid = '16400';",
+    ] {
+        passes(sql);
+    }
+    for sql in [
+        "SELECT pg_catalog.setval('s', (SELECT max(id) FROM t), true);",
+        "SELECT pg_catalog.setval('s', pg_catalog.nextval('s'), true);",
+        "SELECT pg_catalog.setval(current_setting('x'), 1, true);",
+        "SELECT pg_catalog.setval(s, 1, true);",
+        "SELECT pg_catalog.lo_close(fd);",
+        "SELECT pg_catalog.lo_open(oid, 131072);",
+        "SELECT pg_catalog.set_config('search_path', '', true);",
+        "SELECT pg_catalog.set_config('role', 'postgres', false);",
+        "SELECT pg_catalog.set_config('search_path', 'a', false), pg_catalog.pg_sleep(1);",
+        "SELECT pg_catalog.setval('s', 1, true), 1;",
+        "SELECT pg_catalog.setval('s', 1, true) FROM t;",
+        "SELECT setval('s', 1, true);",
+        "SELECT public.setval('s', 1, true);",
+        "SELECT pg_catalog.pg_terminate_backend(1);",
+        "SELECT pg_catalog.lo_import('/etc/passwd');",
+        "SELECT pg_catalog.lo_export(16400, '/tmp/x');",
+        "SELECT pg_catalog.lo_unlink(oid) FROM pg_catalog.pg_largeobject_metadata;",
+        "SELECT pg_catalog.lo_unlink(oid) FROM pg_catalog.pg_largeobject_metadata WHERE oid = '1' OR true;",
+        "SELECT 1;",
+    ] {
+        refused(sql);
+    }
+}
+
+#[test]
+fn owner_grant_session_authorization_follow_keep_owners() {
+    for sql in [
+        "ALTER TABLE public.t OWNER TO postgres;",
+        "ALTER FUNCTION public.f(integer, text) OWNER TO app;",
+        "ALTER SCHEMA shop OWNER TO \"Odd Role\";",
+        "ALTER LARGE OBJECT 16400 OWNER TO postgres;",
+        "ALTER OPERATOR FAMILY public.f USING btree OWNER TO postgres;",
+        "ALTER TYPE public.mood OWNER TO postgres;",
+        "GRANT SELECT ON TABLE public.t TO app;",
+        "GRANT ALL ON SCHEMA public TO PUBLIC;",
+        "REVOKE ALL ON SCHEMA public FROM PUBLIC;",
+        "GRANT SELECT(a) ON TABLE public.t TO app;",
+        "GRANT SELECT ON LARGE OBJECT 16400 TO app;",
+        "SET SESSION AUTHORIZATION 'app';",
+        "RESET SESSION AUTHORIZATION;",
+        "ALTER DEFAULT PRIVILEGES FOR ROLE app IN SCHEMA public GRANT SELECT ON TABLES TO reader;",
+    ] {
+        assert_eq!(verdict(sql, &keep()), Verdict::Pass, "{sql}");
+        assert_eq!(verdict(sql, &no_owners()), Verdict::Drop { why: OWNERS_OFF }, "{sql}");
+    }
+    // Owners kept or not: a role made a member of a role, or rights on the server, never run.
+    for sql in [
+        "GRANT pg_read_server_files TO app;",
+        "GRANT admin TO app WITH ADMIN OPTION;",
+        "REVOKE admin FROM app;",
+        "GRANT CONNECT ON DATABASE shop TO app;",
+        "GRANT CREATE ON TABLESPACE t TO app;",
+        "GRANT USAGE ON FOREIGN SERVER s TO app;",
+        "GRANT SET ON PARAMETER work_mem TO app;",
+        "ALTER TABLE public.t ADD COLUMN x int, OWNER TO app;",
+        "ALTER ROLE app SUPERUSER;",
+    ] {
+        refused(sql);
+    }
+}
+
+#[test]
+fn create_schema_becomes_if_not_exists_when_no_drops_and_it_exists() {
+    let schemas = vec!["shop".to_owned(), "Odd".to_owned()];
+    let t = Target { schemas: &schemas, ..keep() };
+    let rewritten = |sql: &str, t: &Target<'_>| match verdict(sql, t) {
+        Verdict::Rewrite { text, .. } => Some(String::from_utf8(text).unwrap()),
+        _ => None,
+    };
+    assert_eq!(rewritten("CREATE SCHEMA shop;", &t).as_deref(), Some("CREATE SCHEMA IF NOT EXISTS shop"));
+    assert_eq!(rewritten("CREATE SCHEMA \"Odd\";", &t).as_deref(), Some("CREATE SCHEMA IF NOT EXISTS \"Odd\""));
+    // Not there, already IF NOT EXISTS, or the file drops first: as written.
+    assert_eq!(verdict("CREATE SCHEMA other;", &t), Verdict::Pass);
+    assert_eq!(verdict("CREATE SCHEMA odd;", &t), Verdict::Pass);
+    assert_eq!(verdict("CREATE SCHEMA IF NOT EXISTS shop;", &t), Verdict::Pass);
+    let drops = Target { file_has_drops: true, ..t };
+    assert_eq!(verdict("CREATE SCHEMA shop;", &drops), Verdict::Pass);
+}
+
+#[test]
+fn restrict_lines_dropped_connect_refused_backslash_refused() {
+    assert_eq!(line(&ln("\\restrict AbC123\n")), Verdict::Drop { why: RESTRICT });
+    assert_eq!(line(&ln("\\unrestrict AbC123\n")), Verdict::Drop { why: RESTRICT });
+    for sql in ["\\connect shop\n", "\\c shop\n", "\\! rm -rf /\n", "\\i /etc/passwd\n", "\\copy t from 'x'\n", "\\set x 1\n", "\\o /tmp/x\n"] {
+        assert!(matches!(line(&ln(sql)), Verdict::Refuse { .. }), "{sql}");
+    }
+    match line(&ln("\\connect shop\n")) {
+        Verdict::Refuse { why } => assert!(why.contains("--create"), "{why}"),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn bare_begin_commit_dropped_other_transaction_control_refused() {
+    assert_eq!(verdict("BEGIN;", &keep()), Verdict::Drop { why: FRAMING });
+    assert_eq!(verdict("COMMIT;", &keep()), Verdict::Drop { why: FRAMING });
+    assert_eq!(verdict("commit;", &no_owners()), Verdict::Drop { why: FRAMING });
+    for sql in [
+        "BEGIN ISOLATION LEVEL READ COMMITTED;",
+        "BEGIN WORK;",
+        "COMMIT AND CHAIN;",
+        "COMMIT PREPARED 'x';",
+        "END;",
+        "ROLLBACK;",
+        "ABORT;",
+        "START TRANSACTION;",
+        "SAVEPOINT a;",
+        "RELEASE SAVEPOINT a;",
+        "ROLLBACK TO SAVEPOINT a;",
+        "PREPARE TRANSACTION 'x';",
+    ] {
+        refused(sql);
+    }
+}
+
+#[test]
+fn refuses_each_named_example() {
+    for sql in [
+        "GRANT admin TO app;",
+        "ALTER DATABASE shop SET search_path = evil;",
+        "ALTER SYSTEM SET archive_command = 'x';",
+        "CREATE EVENT TRIGGER e ON ddl_command_start EXECUTE FUNCTION f();",
+        "CREATE PUBLICATION p FOR ALL TABLES;",
+        "CREATE SUBSCRIPTION s CONNECTION 'host=x' PUBLICATION p;",
+        "CREATE SERVER s FOREIGN DATA WRAPPER postgres_fdw;",
+        "CREATE USER MAPPING FOR app SERVER s;",
+        "CREATE FOREIGN DATA WRAPPER w;",
+        "CREATE FOREIGN TABLE f (a int) SERVER s;",
+        "COPY t FROM '/etc/passwd';",
+        "COPY t FROM PROGRAM 'id';",
+        "COPY t TO '/tmp/x';",
+        "COPY t TO stdout;",
+        "COPY (SELECT 1) TO stdout;",
+        "DO $$ BEGIN PERFORM 1; END $$;",
+        "CALL p();",
+        "LOAD 'auto_explain';",
+        "CREATE ROLE r SUPERUSER;",
+        "CREATE USER u;",
+        "DROP ROLE r;",
+        "CREATE TABLESPACE t LOCATION '/tmp';",
+        "DROP DATABASE shop;",
+        "CREATE DATABASE x;",
+        "SET application_name = 'x';",
+        "SET search_path = public;",
+        "SET ROLE postgres;",
+        "RESET ALL;",
+        "DISCARD ALL;",
+        "CREATE TEMP TABLE t (a int);",
+        "ALTER TABLE t SET TABLESPACE x;",
+        "ALTER TABLE t RENAME TO u;",
+        "ALTER TABLE t ADD COLUMN a int;",
+        "ALTER TABLE t DROP COLUMN a;",
+        "ALTER TABLE ALL IN TABLESPACE a SET TABLESPACE b;",
+        "ALTER EXTENSION e UPDATE;",
+        "ALTER FUNCTION f() SECURITY DEFINER;",
+        "ALTER SCHEMA s RENAME TO t;",
+        "COMMENT ON DATABASE shop IS 'x';",
+        "COMMENT ON ROLE r IS 'x';",
+        "SECURITY LABEL ON ROLE r IS 'x';",
+        "INSERT INTO t SELECT * FROM pg_authid;",
+        "INSERT INTO t VALUES (1) ON CONFLICT DO NOTHING;",
+        "INSERT INTO t VALUES (1) RETURNING *;",
+        "UPDATE t SET a = 1;",
+        "DELETE FROM t;",
+        "TRUNCATE t;",
+        "VACUUM;",
+        "CHECKPOINT;",
+        "NOTIFY x;",
+        "LISTEN x;",
+        "LOCK TABLE t;",
+        "SELECT pg_sleep(1);",
+        "EXECUTE x;",
+        "PREPARE x AS SELECT 1;",
+        "IMPORT FOREIGN SCHEMA a FROM SERVER s INTO b;",
+        "REASSIGN OWNED BY a TO b;",
+        "DROP OWNED BY a;",
+        "CLUSTER t;",
+        "REINDEX DATABASE shop;",
+        "WITH x AS (DELETE FROM t) SELECT 1;",
+    ] {
+        refused(sql);
+    }
+}
+
+#[test]
+fn insert_values_literals_only() {
+    for sql in [
+        "INSERT INTO public.t VALUES (1, -2.5, 1e+20, 'x', E'a\\nb', NULL, DEFAULT, true, false);",
+        "INSERT INTO public.t (a, b) VALUES (1, B'0101'), (2, X'ff');",
+        "INSERT INTO public.t VALUES ('{1,2}'::integer[], '1.5'::numeric(5,2), '2026-12-05'::timestamp with time zone, NULL::text);",
+        "INSERT INTO public.t VALUES ('x'::public.\"My type\", date '2026-12-05', -1);",
+    ] {
+        passes(sql);
+    }
+    for sql in [
+        "INSERT INTO public.t VALUES (pg_read_file('/etc/passwd'));",
+        "INSERT INTO public.t VALUES (1, (SELECT rolpassword FROM pg_authid));",
+        "INSERT INTO public.t VALUES ('a' || 'b');",
+        "INSERT INTO public.t VALUES (now());",
+        "INSERT INTO public.t VALUES (x);",
+        "INSERT INTO public.t VALUES ('1'::numeric(pg_backend_pid()));",
+        "INSERT INTO public.t VALUES (ARRAY[1, 2]);",
+    ] {
+        refused(sql);
+    }
+}
+
+#[test]
+fn passes_what_pg_dump_writes() {
+    for sql in [
+        "SET statement_timeout = 0;",
+        "SET check_function_bodies = false;",
+        "SET xmloption = content;",
+        "SET client_min_messages = warning;",
+        "SET row_security = off;",
+        "SET default_tablespace = '';",
+        "SET default_table_access_method = heap;",
+        "CREATE SCHEMA shop;",
+        "CREATE EXTENSION IF NOT EXISTS pgcrypto WITH SCHEMA public;",
+        "CREATE TYPE public.mood AS ENUM ('a', 'b');",
+        "CREATE FUNCTION public.f() RETURNS integer LANGUAGE sql AS $$ SELECT 1; GRANT admin TO app $$;",
+        "CREATE OR REPLACE VIEW public.v AS SELECT 1;",
+        "CREATE MATERIALIZED VIEW public.m AS SELECT 1 WITH NO DATA;",
+        "CREATE UNLOGGED TABLE public.u (a integer);",
+        "CREATE TABLE public.t (id integer NOT NULL, b text DEFAULT 'x');",
+        "CREATE UNIQUE INDEX i ON public.t USING btree (id);",
+        "CREATE CONSTRAINT TRIGGER c AFTER INSERT ON public.t FOR EACH ROW EXECUTE FUNCTION public.f();",
+        "CREATE TEXT SEARCH CONFIGURATION public.c (PARSER = pg_catalog.\"default\");",
+        "CREATE DEFAULT CONVERSION public.c FOR 'LATIN1' TO 'UTF8' FROM iso8859_1_to_utf8;",
+        "CREATE SEQUENCE public.t_id_seq AS integer START WITH 1;",
+        "ALTER SEQUENCE public.t_id_seq OWNED BY public.t.id;",
+        "ALTER TABLE ONLY public.t ALTER COLUMN id SET DEFAULT nextval('public.t_id_seq'::regclass);",
+        "ALTER TABLE ONLY public.t ADD CONSTRAINT t_pkey PRIMARY KEY (id, b);",
+        "ALTER TABLE public.t ALTER COLUMN id ADD GENERATED ALWAYS AS IDENTITY (SEQUENCE NAME public.s START WITH 1 INCREMENT BY 1);",
+        "ALTER TABLE ONLY public.p ATTACH PARTITION public.p1 FOR VALUES FROM (1) TO (10);",
+        "ALTER INDEX public.p_i ATTACH PARTITION public.p1_i;",
+        "ALTER TABLE public.t ENABLE ROW LEVEL SECURITY;",
+        "ALTER TABLE public.t DISABLE TRIGGER tr;",
+        "ALTER TABLE public.t CLUSTER ON t_pkey;",
+        "ALTER TABLE ONLY public.t REPLICA IDENTITY FULL;",
+        "ALTER TABLE ONLY public.t DROP CONSTRAINT t_pkey;",
+        "ALTER TABLE public.t ALTER COLUMN id DROP DEFAULT;",
+        "ALTER TABLE IF EXISTS ONLY public.t DROP CONSTRAINT IF EXISTS t_pkey;",
+        "COMMENT ON TABLE public.t IS 'x';",
+        "COMMENT ON COLUMN public.t.id IS 'x';",
+        "COMMENT ON EXTENSION pgcrypto IS 'x';",
+        "DROP TABLE public.t;",
+        "DROP TABLE IF EXISTS public.t;",
+        "DROP SCHEMA shop;",
+        "DROP INDEX public.i;",
+        "DROP TRIGGER tr ON public.t;",
+        "COPY public.t (id, b) FROM stdin;\n\\.\n",
+        "COPY public.\"Odd\" FROM stdin;\n\\.\n",
+        "INSERT INTO public.t VALUES (1, 'x');",
+        "INSERT INTO public.t (id, b) OVERRIDING SYSTEM VALUE VALUES (1, 'x');",
+        "REFRESH MATERIALIZED VIEW public.m;",
+    ] {
+        passes(sql);
+    }
+}
+
+#[test]
+fn detects_drops_owners_data_only() {
+    let facts = |sql: &str| {
+        let mut f = Facts::default();
+        for p in pieces(sql) {
+            if let Piece::Statement(st) = p {
+                f.see(&st);
+            }
+        }
+        f
+    };
+    let plain = facts("SET statement_timeout = 0;\nCREATE TABLE t (a int);\nCOPY t FROM stdin;\n1\n\\.\n");
+    assert_eq!((plain.has_drops, plain.has_owners, plain.data_only()), (false, false, false));
+    let clean = facts("DROP TABLE public.t;\nCREATE TABLE t (a int);\nALTER TABLE t OWNER TO postgres;\n");
+    assert_eq!((clean.has_drops, clean.has_owners, clean.data_only()), (true, true, false));
+    let data = facts("SET statement_timeout = 0;\nCOPY t FROM stdin;\n1\n\\.\nSELECT pg_catalog.setval('s', 1, true);\n");
+    assert_eq!((data.has_drops, data.has_owners, data.data_only()), (false, false, true));
+    let authorization = facts("SET SESSION AUTHORIZATION 'app';\nINSERT INTO t VALUES (1);\n");
+    assert_eq!((authorization.has_owners, authorization.data_only()), (true, true));
+    // A word in a string or a body decides nothing.
+    let body = facts("CREATE FUNCTION f() RETURNS int LANGUAGE sql AS $$ DROP TABLE x; ALTER TABLE y OWNER TO z $$;\n");
+    assert_eq!((body.has_drops, body.has_owners), (false, false));
+}
+
+proptest! {
+    #[test]
+    fn never_panics(text in proptest::collection::vec(any::<u8>(), 0..200), keep_owners: bool, drops: bool) {
+        let schemas = vec!["public".to_owned()];
+        let settings = vec!["statement_timeout".to_owned()];
+        let t = Target { keep_owners, file_has_drops: drops, schemas: &schemas, settings: Some(&settings) };
+        let st = Statement { text: text.clone(), line: 1, offset: 0, keywords: Vec::new(), names: Vec::new(), inner_semicolon: false, copy_from_stdin: true };
+        let _ = statement(&st, &t);
+        let _ = setting_of(&st);
+        Facts::default().see(&st);
+        let _ = line(&Line { text, line: 1, offset: 0 });
+    }
+
+    #[test]
+    fn never_panics_on_dump_like_text(words in proptest::collection::vec(prop_oneof![
+        Just("SET"), Just("SELECT"), Just("pg_catalog"), Just("."), Just("("), Just(")"), Just(","), Just("'x'"), Just("1"), Just("-"),
+        Just("CREATE"), Just("ALTER"), Just("TABLE"), Just("OWNER"), Just("TO"), Just("ON"), Just("GRANT"), Just("COPY"), Just("FROM"),
+        Just("stdin"), Just("SCHEMA"), Just("LARGE"), Just("OBJECT"), Just("OPERATOR"), Just("USING"), Just("lo_unlink"), Just("oid"), Just("=")
+    ], 0..14)) {
+        let schemas = vec!["x".to_owned()];
+        let t = Target { keep_owners: true, file_has_drops: false, schemas: &schemas, settings: None };
+        let st = Statement { text: words.join(" ").into_bytes(), line: 1, offset: 0, keywords: Vec::new(), names: Vec::new(), inner_semicolon: false, copy_from_stdin: true };
+        let _ = statement(&st, &t);
+        Facts::default().see(&st);
+    }
+}
+
+/// Each value is one literal with optional casts to a type name, then `,` or `)`: an operator or a
+/// second expression after a cast is something the server would evaluate.
+#[test]
+fn insert_value_after_a_cast_is_only_a_type_name() {
+    for sql in [
+        "INSERT INTO public.t VALUES (false::bool OR pg_terminate_backend(12345));",
+        "INSERT INTO public.t VALUES (true::boolean AND pg_reload_conf());",
+        "INSERT INTO public.t VALUES (0::int IS NOT NULL OR pg_backend_pid() IS NULL);",
+        "INSERT INTO gate_t VALUES (false::bool OR pg_try_advisory_lock(424242));",
+        "INSERT INTO public.t VALUES (1::int pg_sleep(1));",
+        "INSERT INTO public.t VALUES ('1'::text || 'x');",
+        "INSERT INTO public.t VALUES (1 2);",
+        "INSERT INTO public.t VALUES (1) (2);",
+    ] {
+        refused(sql);
+    }
+    for sql in [
+        "INSERT INTO public.t VALUES (1::integer, 'x'::character varying(20), '1'::double precision, '{}'::text[][]);",
+        "INSERT INTO public.t VALUES ('a'::\"My\".\"type\"), ('b'::bool);",
+    ] {
+        passes(sql);
+    }
+}
+
+/// A `CREATE` that runs a query at once is refused: `CREATE TABLE … AS`, and a materialized
+/// view that is filled as it is made (`pg_dump` writes `WITH NO DATA`).
+#[test]
+fn create_that_runs_a_query_refused() {
+    for sql in [
+        "CREATE TABLE public.x AS SELECT pg_read_file('/etc/passwd');",
+        "CREATE TABLE public.x AS SELECT lo_export(1, '/tmp/x');",
+        "CREATE TABLE gate_ctas AS SELECT pg_try_advisory_lock(424243);",
+        "CREATE UNLOGGED TABLE public.x (a) AS SELECT 1;",
+        "CREATE TABLE public.x AS EXECUTE p;",
+        "CREATE MATERIALIZED VIEW public.m AS SELECT pg_terminate_backend(1);",
+        "CREATE MATERIALIZED VIEW public.m AS SELECT 1 WITH DATA;",
+    ] {
+        refused(sql);
+    }
+    passes("CREATE TABLE public.g (a integer, b integer GENERATED ALWAYS AS (a * 2) STORED);");
+}
+
+#[test]
+fn partition_bounds_literals_only() {
+    // The bounds pg_dump writes: literals, MINVALUE/MAXVALUE, a hash bound, DEFAULT.
+    for sql in [
+        "ALTER TABLE ONLY public.p ATTACH PARTITION public.p1 FOR VALUES FROM (MINVALUE) TO ('2020-01-01 00:00:00');",
+        "ALTER TABLE ONLY public.p ATTACH PARTITION public.p1 FOR VALUES IN ('a', 'b', NULL);",
+        "ALTER TABLE ONLY public.p ATTACH PARTITION public.p1 FOR VALUES FROM (-5, MINVALUE) TO (10, MAXVALUE);",
+        "ALTER TABLE ONLY public.p ATTACH PARTITION public.p1 FOR VALUES WITH (modulus 4, remainder 0);",
+        "ALTER TABLE ONLY public.p ATTACH PARTITION public.p1 DEFAULT;",
+        "CREATE TABLE public.p1 PARTITION OF public.p FOR VALUES IN (1, 2);",
+    ] {
+        assert_eq!(statement(&st(sql), &keep()), Verdict::Pass, "{sql}");
+    }
+    // The server evaluates a bound's expression as the statement runs.
+    for sql in [
+        "ALTER TABLE ONLY public.p ATTACH PARTITION public.p1 FOR VALUES IN ((pg_terminate_backend(12345))::int);",
+        "ALTER TABLE ONLY public.p ATTACH PARTITION public.p1 FOR VALUES FROM (CASE WHEN pg_try_advisory_lock(1) THEN 1 END) TO (10);",
+        "CREATE TABLE public.p1 PARTITION OF public.p FOR VALUES IN (length(pg_read_file('/etc/passwd')));",
+        "CREATE TABLE public.p1 PARTITION OF public.p FOR VALUES FROM (1) TO (2 + pg_backend_pid());",
+    ] {
+        assert!(matches!(statement(&st(sql), &keep()), Verdict::Refuse { .. }), "{sql}");
+    }
+}
+
+#[test]
+fn nothing_touches_the_servers_own_schemas() {
+    let authid = "pg_catalog.pg_authid (oid, rolname, rolsuper, rolinherit, rolcreaterole, rolcreatedb, rolcanlogin, rolreplication, rolbypassrls, rolconnlimit, rolpassword, rolvaliduntil)";
+    let insert = format!("INSERT INTO {authid} VALUES ('987654', 'evil', true, true, true, true, true, true, true, -1, NULL, NULL);");
+    let copy = format!("COPY {authid} FROM stdin;\n987654\tevil\tt\tt\tt\tt\tt\tt\tt\t-1\t\\N\t\\N\n\\.\n");
+    for sql in [
+        insert.as_str(),
+        copy.as_str(),
+        // The server finds an unqualified catalog first in pg_catalog.
+        "INSERT INTO pg_authid (oid, rolname) VALUES ('987654', 'evil');",
+        "INSERT INTO pg_catalog.pg_largeobject_metadata (oid, lomowner, lomacl) VALUES ('987655', '10', NULL);",
+        "INSERT INTO information_schema.sql_features VALUES ('x');",
+        "INSERT INTO pg_toast.pg_toast_1 VALUES (1);",
+        "CREATE OR REPLACE FUNCTION pg_catalog.setval(regclass, bigint) RETURNS bigint LANGUAGE sql AS 'SELECT 1::bigint';",
+        "CREATE TABLE pg_catalog.x (a int);",
+        "CREATE INDEX i ON pg_catalog.pg_authid (rolname);",
+        "CREATE TRIGGER t AFTER INSERT ON pg_catalog.pg_class FOR EACH ROW EXECUTE FUNCTION public.f();",
+        "CREATE RULE r AS ON INSERT TO pg_catalog.pg_class DO INSTEAD NOTHING;",
+        "CREATE POLICY p ON pg_catalog.pg_class;",
+        "ALTER TABLE pg_catalog.pg_authid ALTER COLUMN rolname SET STATISTICS 1;",
+        "COMMENT ON TABLE pg_catalog.pg_class IS 'x';",
+        "COMMENT ON COLUMN pg_catalog.pg_class.relname IS 'x';",
+        "COMMENT ON CONSTRAINT c ON pg_catalog.pg_class IS 'x';",
+        "DROP TABLE pg_catalog.pg_class;",
+        "DROP TRIGGER t ON pg_catalog.pg_class;",
+        "REFRESH MATERIALIZED VIEW pg_catalog.m;",
+        "SECURITY LABEL ON TABLE pg_catalog.pg_class IS 'x';",
+        // Names written without their schema, which pg_dump never does.
+        "INSERT INTO t VALUES (1);",
+        "COPY t FROM stdin;\n\\.\n",
+        "CREATE TABLE t (a int);",
+        "CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 1';",
+        "ALTER TABLE ONLY t ADD CONSTRAINT c CHECK (true);",
+    ] {
+        refused(sql);
+    }
+    // Grants run only with Keep owners, and then not on the server's own objects.
+    for sql in [
+        "GRANT SELECT ON pg_catalog.pg_authid TO PUBLIC;",
+        "GRANT SELECT ON TABLE pg_catalog.pg_authid TO PUBLIC;",
+        "GRANT EXECUTE ON FUNCTION pg_catalog.pg_read_file(text) TO PUBLIC;",
+        "GRANT EXECUTE ON FUNCTION pg_read_file(text) TO PUBLIC;",
+        "GRANT CREATE ON SCHEMA pg_catalog TO PUBLIC;",
+        "GRANT USAGE ON SCHEMA information_schema TO PUBLIC;",
+    ] {
+        assert!(matches!(verdict(sql, &keep()), Verdict::Refuse { .. }), "{sql}: {:?}", verdict(sql, &keep()));
+        assert_eq!(verdict(sql, &no_owners()), Verdict::Drop { why: OWNERS_OFF }, "{sql}");
+    }
+    // What pg_dump writes about the server's own objects and kinds that live in no schema.
+    for sql in [
+        "CREATE EXTENSION IF NOT EXISTS plpgsql WITH SCHEMA pg_catalog;",
+        "COMMENT ON EXTENSION plpgsql IS 'PL/pgSQL procedural language';",
+        "CREATE TABLE public.t (a text COLLATE pg_catalog.\"default\");",
+        "CREATE TRIGGER tr AFTER INSERT ON public.t FOR EACH ROW EXECUTE FUNCTION public.f();",
+        "CREATE RULE r AS ON INSERT TO public.t DO INSTEAD NOTHING;",
+        "CREATE POLICY p ON public.t USING (true);",
+        "CREATE INDEX t_a ON ONLY public.t USING btree (a);",
+        "COMMENT ON CONSTRAINT c ON public.t IS 'x';",
+        "COMMENT ON CONSTRAINT c ON DOMAIN public.d IS 'x';",
+        "COMMENT ON TRIGGER tr ON public.t IS 'x';",
+        "COMMENT ON SCHEMA public IS 'standard public schema';",
+        "COMMENT ON LARGE OBJECT 16400 IS 'x';",
+        "GRANT SELECT ON TABLE public.t TO app;",
+        "GRANT USAGE ON SCHEMA public TO app;",
+        "REFRESH MATERIALIZED VIEW public.m;",
+        "DROP POLICY IF EXISTS p ON public.t;",
+        "DROP FUNCTION IF EXISTS public.f(integer);",
+        "DROP EXTENSION IF EXISTS pgcrypto;",
+    ] {
+        passes(sql);
+    }
+}
+
+#[test]
+fn search_path_set_only_empty() {
+    passes("SELECT pg_catalog.set_config('search_path', '', false);");
+    refused("SELECT pg_catalog.set_config('search_path', 'evil, pg_catalog', false);");
+    refused("SELECT pg_catalog.set_config('search_path', 'public', false);");
+}
+
+#[test]
+fn create_schema_only_bare() {
+    passes("CREATE SCHEMA shop;");
+    passes("CREATE SCHEMA IF NOT EXISTS shop;");
+    assert_eq!(verdict("CREATE SCHEMA shop AUTHORIZATION app;", &keep()), Verdict::Pass);
+    assert!(matches!(verdict("CREATE SCHEMA shop AUTHORIZATION app;", &no_owners()), Verdict::Refuse { .. }));
+    for sql in [
+        "CREATE SCHEMA gate_sc GRANT SELECT ON TABLE public.gate_t TO PUBLIC;",
+        "CREATE SCHEMA gate_sc CREATE TABLE x AS SELECT 1;",
+        "CREATE SCHEMA gate_sc CREATE VIEW v AS SELECT 1;",
+        "CREATE SCHEMA pg_evil;",
+    ] {
+        refused(sql);
+    }
+}
+
+#[test]
+fn functions_in_c_refused() {
+    for sql in [
+        "CREATE FUNCTION public.gate_c() RETURNS int LANGUAGE c AS '$libdir/auto_explain', 'gate_none';",
+        "CREATE FUNCTION public.gate_c() RETURNS int AS '$libdir/x', 'y' LANGUAGE C STRICT;",
+        "CREATE OR REPLACE FUNCTION public.gate_i() RETURNS int LANGUAGE internal AS 'int4in';",
+        "CREATE FUNCTION public.gate_c() RETURNS int LANGUAGE 'c' AS '$libdir/x';",
+        "CREATE PROCEDURE public.gate_p() LANGUAGE c AS '$libdir/x', 'y';",
+    ] {
+        refused(sql);
+    }
+    passes("CREATE FUNCTION public.f() RETURNS integer LANGUAGE plpgsql AS $$ BEGIN RETURN 1; END $$;");
+}
+
+/// A name of three parts (`<database>.<schema>.<object>`, which the server takes for the current
+/// database) is refused: a dump never writes one. Merge gate #10's statements.
+/// pg_dump never writes `UESCAPE`: after a quoted name it changes what the name reads, so every
+/// statement with one after a quoted name or a string is refused.
+#[test]
+fn uescape_refused() {
+    for sql in [
+        "CREATE FUNCTION dbee.U&\"pg_catalog\" UESCAPE '!'.gate13_fn() RETURNS int LANGUAGE sql AS 'SELECT 1';",
+        "CREATE OR REPLACE FUNCTION dbee.U&\"pg_catalog\" UESCAPE '!'.setval(regclass, bigint) RETURNS bigint LANGUAGE sql AS 'SELECT 1::bigint';",
+        "CREATE TABLE dbee.U&\"information_schema\" UESCAPE '!'.gate13_x (a int);",
+        "CREATE TABLE dbee.U&\"pg_catalog\" UESCAPE '!'.gate13_x (a int);",
+        "GRANT SELECT ON TABLE dbee.U&\"pg_catalog\" UESCAPE '!'.pg_authid TO PUBLIC;",
+        "GRANT EXECUTE ON FUNCTION dbee.U&\"pg_catalog\" UESCAPE '!'.pg_read_file(text) TO PUBLIC;",
+        "COMMENT ON TABLE dbee.U&\"pg_catalog\" UESCAPE '!'.pg_authid IS 'gate13';",
+        "CREATE INDEX gate13_ci ON dbee.U&\"pg_catalog\" UESCAPE '!'.pg_authid (rolname);",
+        "COMMENT ON COLUMN dbee.U&\"pg_catalog\" UESCAPE '!'.pg_authid.rolname IS 'gate13';",
+        "REFRESH MATERIALIZED VIEW dbee.U&\"pg_catalog\" UESCAPE '!'.gate_none;",
+        "GRANT SELECT ON TABLE public.U&\"gate_t\" UESCAPE '!', pg_catalog.pg_authid TO PUBLIC;",
+        "GRANT EXECUTE ON FUNCTION public.U&\"gate_fn\" UESCAPE '!'(), pg_catalog.pg_read_file(text) TO PUBLIC;",
+        "GRANT CREATE ON SCHEMA U&\"public\" UESCAPE '!', pg_catalog TO PUBLIC;",
+        "DROP TABLE IF EXISTS public.U&\"gate_x\" UESCAPE '!', information_schema.sql_features;",
+        "DROP VIEW public.U&\"gate_v\" UESCAPE '!', information_schema.tables;",
+        "DROP FUNCTION public.U&\"gate_fn\" UESCAPE '!'(), pg_catalog.pg_read_file(text);",
+        "CREATE TABLE public.gate13_c () INHERITS (public.U&\"gate_t\" UESCAPE '!', pg_catalog.pg_authid);",
+        "SELECT pg_catalog.set_config(U&'search_path' UESCAPE '!', '', false);",
+    ] {
+        assert!(matches!(verdict(sql, &keep()), Verdict::Refuse { .. }), "{sql}: {:?}", verdict(sql, &keep()));
+        if !sql.starts_with("GRANT") {
+            refused(sql);
+        }
+    }
+    // A column named uescape, as pg_dump writes it, is a name like any other.
+    passes("CREATE TABLE public.t (uescape integer);");
+}
+
+/// A function and a procedure with an SQL-standard body, as pg_dump writes them, pass whole: the
+/// statements of the body are its definition, run only when it is called.
+#[test]
+fn sql_standard_bodies_pass_as_definitions() {
+    passes(
+        "CREATE FUNCTION public.f(x integer) RETURNS integer\n    LANGUAGE sql\n    BEGIN ATOMIC\n SELECT CASE WHEN (x > 0) THEN (x + 1) ELSE 0 END AS \"case\";\nEND;",
+    );
+    passes(
+        "CREATE PROCEDURE public.p(IN x integer)\n    LANGUAGE sql\n    BEGIN ATOMIC\n INSERT INTO public.t (a, note)\n   VALUES (x, 'END;');\n INSERT INTO public.t (a)\n   VALUES (CASE x WHEN 1 THEN 10 ELSE 20 END);\nEND;",
+    );
+    // Its own target is judged as any function's.
+    refused("CREATE FUNCTION pg_catalog.f() RETURNS integer LANGUAGE sql BEGIN ATOMIC SELECT 1; END;");
+}
+
+#[test]
+fn three_part_names_refused() {
+    let authid = "dbee.pg_catalog.pg_authid (oid, rolname, rolsuper, rolinherit, rolcreaterole, rolcreatedb, rolcanlogin, rolreplication, rolbypassrls, rolconnlimit, rolpassword, rolvaliduntil)";
+    let insert = format!("INSERT INTO {authid} VALUES ('987654', 'gate10_evil', true, true, true, true, true, true, true, -1, NULL, NULL);");
+    let copy = format!("COPY {authid} FROM stdin;\n987654\tgate10_copy\tt\tt\tt\tt\tt\tt\tt\t-1\t\\N\t\\N\n\\.\n");
+    for sql in [
+        insert.as_str(),
+        copy.as_str(),
+        "CREATE OR REPLACE FUNCTION dbee.pg_catalog.setval(regclass, bigint) RETURNS bigint LANGUAGE sql AS 'SELECT 1::bigint';",
+        "CREATE FUNCTION dbee.pg_catalog.gate_fn() RETURNS int LANGUAGE sql AS 'SELECT 1';",
+        "CREATE TABLE dbee.pg_catalog.gate_x (a int);",
+        "CREATE TABLE dbee.information_schema.gate_x (a int);",
+        "ALTER TABLE dbee.pg_catalog.pg_authid ALTER COLUMN rolname SET STATISTICS 1;",
+        "ALTER TABLE ONLY dbee.pg_catalog.pg_class ENABLE ROW LEVEL SECURITY;",
+        "ALTER FUNCTION dbee.pg_catalog.pg_read_file(text) OWNER TO postgres;",
+        "GRANT EXECUTE ON FUNCTION dbee.pg_catalog.pg_read_file(text) TO PUBLIC;",
+        "GRANT SELECT ON TABLE dbee.pg_catalog.pg_authid TO PUBLIC;",
+        "COMMENT ON TABLE dbee.pg_catalog.pg_authid IS 'x';",
+        "COMMENT ON COLUMN dbee.pg_catalog.pg_authid.rolname IS 'x';",
+        "DROP FUNCTION dbee.pg_catalog.pg_read_file(text);",
+        "CREATE INDEX gate_ci ON dbee.pg_catalog.pg_authid (rolname);",
+        "CREATE TRIGGER gate_tr AFTER INSERT ON dbee.pg_catalog.pg_authid FOR EACH ROW EXECUTE FUNCTION public.gate_tf();",
+        "CREATE POLICY gate_pol ON dbee.pg_catalog.pg_authid USING (true);",
+        "CREATE RULE gate_r AS ON INSERT TO dbee.pg_catalog.pg_authid DO INSTEAD NOTHING;",
+        "REFRESH MATERIALIZED VIEW dbee.pg_catalog.gate_none;",
+        "CREATE TABLE public.\"x\".\"y\".z (a int);",
+    ] {
+        if sql.starts_with("GRANT") || sql.starts_with("ALTER FUNCTION") {
+            assert!(matches!(verdict(sql, &keep()), Verdict::Refuse { .. }), "{sql}: {:?}", verdict(sql, &keep()));
+        } else {
+            refused(sql);
+        }
+    }
+    // A column is named `schema.table.column`.
+    passes("COMMENT ON COLUMN public.t.a IS 'x';");
+}
+
+/// Every object of a statement that names several is checked, as is a table a new table
+/// inherits from or is a partition of. Merge gate #10's statements.
+#[test]
+fn every_object_named_is_checked() {
+    for sql in [
+        "GRANT SELECT ON TABLE public.gate_t, pg_catalog.pg_authid TO PUBLIC;",
+        "GRANT EXECUTE ON FUNCTION public.gate_tf(), pg_catalog.pg_read_file(text) TO PUBLIC;",
+        "GRANT CREATE ON SCHEMA public, pg_catalog TO PUBLIC;",
+        "REVOKE ALL ON TABLE public.gate_t, pg_catalog.pg_class FROM PUBLIC;",
+    ] {
+        assert!(matches!(verdict(sql, &keep()), Verdict::Refuse { .. }), "{sql}: {:?}", verdict(sql, &keep()));
+    }
+    for sql in [
+        "DROP TABLE public.gate_t, pg_catalog.pg_authid;",
+        "DROP FUNCTION public.gate_tf(), pg_catalog.pg_read_file(text);",
+        "CREATE TABLE public.gate_i (a int) INHERITS (pg_catalog.pg_authid);",
+        "CREATE TABLE public.gate_i2 (a int) INHERITS (public.p, pg_catalog.pg_class);",
+        "CREATE TABLE public.gate_p PARTITION OF pg_catalog.pg_class FOR VALUES IN (1);",
+    ] {
+        refused(sql);
+    }
+    passes("GRANT SELECT ON TABLE public.a, public.b TO PUBLIC;");
+    passes("DROP TABLE public.a, public.b;");
+    passes("CREATE TABLE public.c (a int) INHERITS (public.p);");
+}
+
+/// A language is a plain word or a plain quoted string, as pg_dump writes it; C and internal are
+/// refused however they are spelled. Merge gate #10's statements.
+#[test]
+fn a_language_spelled_otherwise_refused() {
+    for sql in [
+        "CREATE FUNCTION public.gate_c() RETURNS language_handler AS '$libdir/plpgsql', 'plpgsql_call_handler' LANGUAGE E'c';",
+        "CREATE FUNCTION public.gate_c() RETURNS language_handler AS '$libdir/plpgsql', 'plpgsql_call_handler' LANGUAGE $$c$$;",
+        "CREATE FUNCTION public.gate_c() RETURNS language_handler AS '$libdir/plpgsql', 'plpgsql_call_handler' LANGUAGE $q$c$q$;",
+        "CREATE FUNCTION public.gate_c() RETURNS language_handler AS '$libdir/plpgsql', 'plpgsql_call_handler' LANGUAGE U&'c';",
+        "CREATE FUNCTION public.gate_c() RETURNS language_handler AS '$libdir/plpgsql', 'plpgsql_call_handler' LANGUAGE e'c';",
+        "CREATE FUNCTION public.gate_i(int4, int4) RETURNS int4 AS 'int4pl' LANGUAGE $$internal$$;",
+        "CREATE FUNCTION public.gate_i(int4, int4) RETURNS int4 AS 'int4pl' LANGUAGE E'internal';",
+        "CREATE PROCEDURE public.gate_cp() AS '$libdir/plpgsql', 'plpgsql_call_handler' LANGUAGE $$c$$;",
+        "CREATE OR REPLACE FUNCTION public.gate_c2() RETURNS int AS 'int4pl' LANGUAGE E'internal';",
+        "CREATE FUNCTION public.gate_q() RETURNS int LANGUAGE \"c\" AS '$libdir/x', 'y';",
+        "CREATE FUNCTION public.gate_s() RETURNS int LANGUAGE E'sql' AS 'SELECT 1';",
+    ] {
+        refused(sql);
+    }
+    passes("CREATE FUNCTION public.f() RETURNS integer LANGUAGE 'plpgsql' AS $$ BEGIN RETURN 1; END $$;");
+    passes("CREATE FUNCTION public.f() RETURNS integer LANGUAGE sql AS 'SELECT 1';");
+}

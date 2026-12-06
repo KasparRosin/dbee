@@ -62,6 +62,12 @@ impl Packets {
         self.max = max;
     }
 
+    /// Closes the stream's writing half, which ends a TCP connection or an SSH channel: the
+    /// server ends the session when it reads the end.
+    pub(crate) async fn shutdown(&mut self) -> std::io::Result<()> {
+        self.io.get_mut().shutdown().await
+    }
+
     /// A new exchange (a command) starts: the next packet sent has sequence id 0.
     pub fn reset(&mut self) {
         self.seq = 0;

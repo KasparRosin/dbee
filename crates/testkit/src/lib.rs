@@ -301,14 +301,30 @@ pub fn env_file() -> PathBuf {
 
 /// The test servers when the env file exists and every server answers on its port; read once.
 pub fn testdb() -> Option<&'static TestDb> {
-    static DB: OnceLock<Option<TestDb>> = OnceLock::new();
-    DB.get_or_init(|| load_from(&env_file()).filter(reachable)).as_ref()
+    servers_or_why().as_ref().ok()
+}
+
+/// The test servers, or why there are none; decided once per test process.
+fn servers_or_why() -> &'static Result<TestDb, String> {
+    static DB: OnceLock<Result<TestDb, String>> = OnceLock::new();
+    DB.get_or_init(|| {
+        let path = env_file();
+        let db = load_from(&path).ok_or_else(|| not_up_at(&path).to_owned())?;
+        let ports: Vec<(String, u16)> = db.servers.iter().map(|s| (s.name.clone(), s.port)).chain([("sshd".to_owned(), db.sshd.port)]).collect();
+        match first_silent(&ports, PORT_LIMIT, PORT_TRIES, PORT_PAUSE) {
+            Some(why) => Err(format!("{NOT_UP}: {why}")),
+            None => Ok(db),
+        }
+    })
 }
 
 /// Why [`testdb`] has no servers: [`OLD_ENV`] when the env file is JSON but not this tree's shape,
-/// else [`NOT_UP`].
+/// else [`NOT_UP`] with the server that did not answer, and after how long.
 pub fn not_up() -> &'static str {
-    not_up_at(&env_file())
+    match servers_or_why() {
+        Err(why) => why,
+        Ok(_) => NOT_UP,
+    }
 }
 
 fn not_up_at(path: &Path) -> &'static str {
@@ -357,10 +373,39 @@ fn parse(v: &Value) -> Option<TestDb> {
     })
 }
 
-/// Every published port accepts a TCP connection (an env file can outlive its containers).
-fn reachable(db: &TestDb) -> bool {
-    let ports = db.servers.iter().map(|s| s.port).chain([db.sshd.port]);
-    ports.into_iter().all(|p| TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], p)), Duration::from_secs(2)).is_ok())
+/// How long one connect to a test server's port may take. A loaded machine (a full workspace
+/// test run beside other builds) has been measured to need more than 2 s for one.
+const PORT_LIMIT: Duration = Duration::from_secs(5);
+/// How often a port is tried before its server counts as down.
+const PORT_TRIES: u32 = 3;
+/// The pause between two tries of a port.
+const PORT_PAUSE: Duration = Duration::from_secs(1);
+
+/// The first of `ports` (named) on 127.0.0.1 that accepts no TCP connection in `tries` tries of
+/// at most `limit` each, `pause` apart, said with its name, its port, the last error and the time
+/// spent on it; `None` when every one answers (an env file can outlive its containers).
+fn first_silent(ports: &[(String, u16)], limit: Duration, tries: u32, pause: Duration) -> Option<String> {
+    for (name, port) in ports {
+        let start = std::time::Instant::now();
+        let mut last = None;
+        for n in 0..tries.max(1) {
+            if n > 0 {
+                std::thread::sleep(pause);
+            }
+            match TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], *port)), limit) {
+                Ok(_) => {
+                    last = None;
+                    break;
+                }
+                Err(e) => last = Some(e),
+            }
+        }
+        if let Some(e) = last {
+            let secs = start.elapsed().as_secs_f64();
+            return Some(format!("{name} (port {port}) did not answer: {e} ({} tries, {secs:.1} s)", tries.max(1)));
+        }
+    }
+    None
 }
 
 /// `DBEE_REQUIRE_ORACLES=1`: a test that would skip fails instead.
@@ -1197,6 +1242,25 @@ mod tests {
         assert!(load_from(&path).is_none());
         assert_eq!(not_up_at(&path), NOT_UP);
         assert_eq!(not_up_at(&dir.home.join("missing.json")), NOT_UP);
+    }
+
+    #[test]
+    fn a_port_that_answers_late_is_up_and_a_silent_one_is_named() {
+        // A free port, taken back only after the first try failed.
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let late = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            let listener = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+            let _ = listener.accept();
+        });
+        let ports = vec![("late".to_owned(), port)];
+        assert_eq!(first_silent(&ports, Duration::from_secs(2), 3, Duration::from_millis(500)), None);
+        late.join().unwrap();
+
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let why = first_silent(&[("pg14".to_owned(), silent)], Duration::from_secs(1), 2, Duration::from_millis(100)).unwrap();
+        assert!(why.starts_with(&format!("pg14 (port {silent}) did not answer: ")), "{why}");
+        assert!(why.contains("(2 tries, "), "{why}");
     }
 
     #[test]

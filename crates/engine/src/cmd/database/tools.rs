@@ -160,11 +160,12 @@ fn formats(search: &Search, ask: &Ask) -> Vec<FormatFit> {
         .map(|(format, need)| {
             let ask = Ask { need, ..ask.clone() };
             let (chosen, refusal) = pick(search, &ask, &choose(&search.found, &need));
-            FormatFit {
-                format: format.into(),
-                fits: !search.sandboxed && chosen.is_some() && refusal.is_none(),
-                needs: ToolNeed { tool: need.tool().into(), at_least: need.at_least() },
-            }
+            let fits = !search.sandboxed && chosen.is_some() && refusal.is_none();
+            let major = chosen.and_then(|i| search.found.get(i)).and_then(|f| f.reported.as_ref()).map(|r| r.version.major);
+            // pg_dump 17 and newer write what older pg_restore and psql cannot read.
+            let restore_needs = (fits && ask.family == ToolFamily::Postgres && major.is_some_and(|m| m >= 17))
+                .then(|| ToolNeed { tool: if format == "archive" { "pg_restore" } else { "psql" }.into(), at_least: "17".into() });
+            FormatFit { format: format.into(), fits, needs: ToolNeed { tool: need.tool().into(), at_least: need.at_least() }, restore_needs }
         })
         .collect()
 }
@@ -239,6 +240,7 @@ fn misfit_code(m: &Misfit) -> &'static str {
     match m {
         Misfit::WrongFamily { .. } => "otherFamily",
         Misfit::NoVersion => "noVersion",
+        Misfit::NoAnswer => "notAnswered",
         Misfit::NotTrusted(_) => "notTrusted",
         Misfit::OlderThan(_) | Misfit::CannotReadArchive(_) => "tooOld",
     }
@@ -254,4 +256,49 @@ pub(crate) fn install(hint: Hint) -> InstallHint {
         distro_gives: hint.distro_gives,
         conflicts: hint.conflicts,
     }
+}
+
+/// The file a pick of `family` names in its folder: a Postgres set by its `pg_dump`.
+pub(super) fn pick_name(family: ToolFamily) -> &'static str {
+    match family {
+        ToolFamily::Postgres => "pg_dump",
+        ToolFamily::Mysql => "mysqldump",
+        ToolFamily::Mariadb => "mariadb-dump",
+    }
+}
+
+/// `env` searching only `pick`: no `PATH`, `DBEE_TOOLS_PATH` or OS folders.
+pub(super) fn only_the_pick(env: &ToolEnv, family: ToolFamily, pick: &std::path::Path) -> ToolEnv {
+    ToolEnv {
+        path: Vec::new(),
+        tools_path: Vec::new(),
+        program_files: None,
+        root: PathBuf::new(),
+        picks: vec![(family, pick.to_path_buf())],
+        ..env.clone()
+    }
+}
+
+/// Why the tool state of a search of `folder` alone leaves nothing to use, in the dialog's words
+/// (`/opt/x/pg_dump is 14.25, older than 18.`); `None` when its tool is chosen.
+pub(super) fn pick_unfit(state: &ToolState, folder: &std::path::Path, ask: &Ask) -> Option<Refusal> {
+    if state.chosen.as_ref().is_some_and(|c| c.picked) && state.refusal.is_none() {
+        return None;
+    }
+    let tool = ask.need.tool();
+    let message = match state.found.first() {
+        None => format!("{} has no {tool} that dbee can run.", folder.display()),
+        Some(f) => {
+            let why = f.why.as_ref().map_or_else(|| "not usable here".to_owned(), |w| w.message.clone());
+            if f.version.is_empty() { format!("{} {why}.", f.path) } else { format!("{} is {}, {why}.", f.path, f.version) }
+        }
+    };
+    let message = match (&state.refusal, state.found.first().is_some_and(|f| f.fits)) {
+        (Some(r), true) => r.why.message.clone(),
+        _ => message,
+    };
+    Some(Refusal {
+        why: Words::new("pickUnfit", message),
+        what_to_do: Words::new("pickAnother", format!("Choose a folder with {tool} {} or newer.", ask.need.at_least())),
+    })
 }

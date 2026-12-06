@@ -245,6 +245,8 @@ pub(crate) enum Bodies {
     Compound,
     /// Triggers, their bodies plain statements (SQLite).
     TriggerOnly,
+    /// Functions and procedures with an SQL-standard body, `BEGIN ATOMIC … END` (PostgreSQL).
+    Atomic,
 }
 
 /// The body of the statement being split, counting its blocks.
@@ -253,6 +255,7 @@ pub(crate) enum Body {
     Plain,
     Compound(mysql::Compound),
     Trigger(sqlite::Trigger),
+    Atomic(postgres::Atomic),
 }
 
 impl Bodies {
@@ -261,7 +264,8 @@ impl Bodies {
         match self {
             Bodies::Compound if mysql::routine_header(sql, toks, k) => Body::Compound(mysql::Compound::default()),
             Bodies::TriggerOnly if sqlite::trigger_header(sql, toks, k) => Body::Trigger(sqlite::Trigger::default()),
-            Bodies::None | Bodies::Compound | Bodies::TriggerOnly => Body::Plain,
+            Bodies::Atomic if postgres::routine_header(sql, toks, k) => Body::Atomic(postgres::Atomic::default()),
+            Bodies::None | Bodies::Compound | Bodies::TriggerOnly | Bodies::Atomic => Body::Plain,
         }
     }
 }
@@ -273,6 +277,7 @@ impl Body {
             Body::Plain => 0,
             Body::Compound(c) => c.depth,
             Body::Trigger(t) => t.depth,
+            Body::Atomic(a) => a.depth,
         }
     }
 
@@ -282,6 +287,7 @@ impl Body {
             Body::Plain => {}
             Body::Compound(c) => c.step(sql, toks, k),
             Body::Trigger(t) => t.step(sql, toks, k),
+            Body::Atomic(a) => a.step(sql, toks, k),
         }
     }
 }

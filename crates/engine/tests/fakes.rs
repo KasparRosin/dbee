@@ -500,6 +500,17 @@ fn fake_tools_found_missing_sandboxed_refused() {
 
     arm(&mut s, json!({ "tools": "picked" }));
     assert_eq!(run(&mut s, "database.findTools", json!({}))["chosen"]["picked"], true);
+
+    // A tool in a folder others may write to: listed with why, never chosen.
+    arm(&mut s, json!({ "tools": "notTrusted" }));
+    let untrusted = run(&mut s, "database.findTools", json!({}));
+    assert_eq!((&untrusted["chosen"], &untrusted["found"][0]["why"]["code"]), (&Json::Null, &json!("notTrusted")), "{untrusted}");
+    assert!(untrusted["found"][0]["why"]["message"].as_str().unwrap().starts_with("not run: "), "{untrusted}");
+    // A tool that did not answer in time: said so, and the state is not kept.
+    arm(&mut s, json!({ "tools": "notAnswered" }));
+    let silent = run(&mut s, "database.findTools", json!({}));
+    assert_eq!((&silent["chosen"], &silent["found"][0]["why"]["code"]), (&Json::Null, &json!("notAnswered")), "{silent}");
+    assert_eq!(s.inspect()["tools"], json!([]), "not kept");
 }
 
 /// Armed, each fake tool state is built by the real rules for Ubuntu 26.04: `install` is
@@ -569,8 +580,12 @@ fn fake_tool_states_match_the_real_shapes() {
 fn fake_tool_states_and_failures_send_the_real_shapes() {
     let db = dbee_testkit::require_testdb!();
     let mut s = connected_to(&dbee_testkit::target(db.server("pg14").unwrap()));
-    let format =
-        |format: &str, fits: bool, at_least: &str| json!({ "format": format, "fits": fits, "needs": { "tool": "pg_dump", "atLeast": at_least } });
+    // The fakes' fitting tool is 18.1: what it writes needs 17 or newer to restore.
+    let format = |format: &str, fits: bool, at_least: &str| {
+        let restore = if format == "archive" { "pg_restore" } else { "psql" };
+        let restore_needs = if fits { json!({ "tool": restore, "atLeast": "17" }) } else { Json::Null };
+        json!({ "format": format, "fits": fits, "needs": { "tool": "pg_dump", "atLeast": at_least }, "restoreNeeds": restore_needs })
+    };
     for (case, fits) in [("found", true), ("picked", true), ("missing", false), ("sandboxed", false), ("refused", false)] {
         arm(&mut s, json!({ "tools": case }));
         let state = run(&mut s, "database.findTools", json!({}));
@@ -1039,6 +1054,53 @@ fn a_transfer_still_stopping_keeps_the_connection() {
     assert_eq!(s.state().connections.len(), 1);
     run(&mut s, "schema.refresh", json!({}));
     assert_eq!(s.wait(job, T).unwrap_err().code(), "cancelled");
+}
+
+/// An accepted OPEN with a transfer running waits for the transfer as a close does: when it has
+/// not ended 10 s after it was stopped, the other database is not opened, the connection stays as
+/// it was, and the answer says why; when it ends in time, the other database opens.
+#[cfg(feature = "fakes")]
+#[test]
+fn open_database_waits_for_a_transfer_it_stops() {
+    let other_file = |s: &TestSession| {
+        let other = s.home.home.join("other.sqlite");
+        let made = std::process::Command::new("sqlite3").arg(&other).arg("CREATE TABLE t(a);").status();
+        if !made.is_ok_and(|st| st.success()) {
+            std::fs::write(&other, b"").unwrap();
+        }
+        other
+    };
+    let open_file = |s: &TestSession| s.state().connection(Which::Active).unwrap().config.file.clone();
+
+    let mut s = sqlite(json!({ "ms": 60000, "stopMs": 14000 }));
+    let (schema, table) = a_table(&s);
+    let before = open_file(&s);
+    let other = other_file(&s);
+    let file = s.home.home.join("out.csv");
+    let job = started(s.execute("table.export", json!({ "schema": schema, "table": table, "path": file })));
+    let e = s.execute("connection.openDatabase", json!({ "database": other })).unwrap_err();
+    assert_eq!(e.data()["what"], "closeLoses", "{e}");
+    let open = started(s.execute("connection.openDatabase", json!({ "database": other, "accept": ["transferRunning"] })));
+    let e = s.wait(open, T).unwrap_err();
+    assert_eq!(e.code(), "transferStillStopping", "{e}");
+    assert_eq!((&e.data()["job"], &e.data()["file"]), (&json!(job), &json!(file)), "{}", e.data());
+    assert!(e.to_string().starts_with("An export to out.csv is still stopping, so dbee did not open "), "{e}");
+    assert_eq!(s.state().connections.len(), 1);
+    assert_eq!(open_file(&s), before, "the other database was not opened");
+    run(&mut s, "schema.refresh", json!({}));
+    assert_eq!(s.wait(job, T).unwrap_err().code(), "cancelled");
+
+    let mut s = sqlite(json!({ "ms": 60000, "stopMs": 50 }));
+    let (schema, table) = a_table(&s);
+    let other = other_file(&s);
+    let file = s.home.home.join("out.csv");
+    let job = started(s.execute("table.export", json!({ "schema": schema, "table": table, "path": file })));
+    let open = started(s.execute("connection.openDatabase", json!({ "database": other, "accept": ["transferRunning"] })));
+    let r = s.wait(open, T).unwrap_or_else(|e| panic!("{e} [{}]", e.code()));
+    assert_eq!(r["connection"]["saved"], false, "{r}");
+    assert_eq!((s.state().connections.len(), open_file(&s)), (1, Some(other)));
+    assert_eq!(s.wait(job, T).unwrap_err().code(), "cancelled");
+    assert_eq!(s.inspect()["transfers"], json!([]));
 }
 
 /// `previewMs` makes an armed preview read that long, so the page's reading state can be shown.

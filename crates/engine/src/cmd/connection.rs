@@ -1245,6 +1245,70 @@ fn start_open(s: &mut Session, mut config: ConnectionConfig, create_file: bool, 
     Ok(Outcome::Started(job))
 }
 
+/// Opens `config` in place of connection `closing` under a new id, unsaved, with `credentials`
+/// first and then what the secret store keeps for `config.id` (as [`reuse`] allows it): the open
+/// job of `connection.openDatabase`. Nothing is kept or saved. `closing` closes only once the new
+/// connection is open: an open that fails or is cancelled leaves it as it was.
+///
+/// `stopping` are `closing`'s transfers the user accepted to lose: once the new connection is open
+/// they are stopped and waited for, as an accepted close waits ([`query::TRANSFER_STOP_WAIT`]).
+/// One that has not ended by then keeps `closing` open and the new connection is closed again
+/// (`transferStillStopping`): closing would leave a transfer writing through a connection the
+/// user no longer sees.
+pub(crate) fn reopen_unsaved(
+    s: &mut Session,
+    closing: ConnectionId,
+    config: ConnectionConfig,
+    credentials: Credentials,
+    stopping: Vec<(Arc<Stop>, Option<crate::jobs::Sent>)>,
+) -> Result<Outcome, EngineError> {
+    not_opening(s)?;
+    let allowed_dirs = may_reach(s, &config)?;
+    let driver = driver_for(&s.drivers, config.kind)?;
+    let saved = saved_settings(s, &config);
+    let (env, store) = (s.ssh.clone(), s.secrets.clone());
+    let job = s.spawn_attempt(OPEN, move |stop| async move {
+        let creds = unless_stopped(&stop, fill_from_store(credentials, store, &config, saved)).await;
+        let config = ConnectionConfig { id: new_id(), ..config };
+        let result = match &creds {
+            Some(creds) => connect_and_load(driver.as_ref(), &config, allowed_dirs.as_deref(), false, &env, creds, &stop).await,
+            None => Err(attempt_cancelled()),
+        };
+        if result.is_ok() && !stop.is_set() && !stopping.is_empty() {
+            for (transfer, _) in &stopping {
+                transfer.stop();
+            }
+            let all = async {
+                for sent in stopping.iter().filter_map(|(_, sent)| sent.as_ref()) {
+                    sent.wait().await;
+                }
+            };
+            let _ = tokio::time::timeout(query::TRANSFER_STOP_WAIT, all).await;
+        }
+        let ask = Asked { keep: None, save: None };
+        let apply: Apply = Box::new(move |s: &mut Session| {
+            if result.is_ok() && !stop.is_set() {
+                if let Some(t) = s.state.transfers.iter().find(|t| t.connection == closing) {
+                    let other = config
+                        .file
+                        .as_deref()
+                        .and_then(Path::file_name)
+                        .map_or_else(|| config.database.clone(), |f| f.to_string_lossy().into_owned());
+                    let e = still_stopping(s, closing, t, Then::Open(&other));
+                    if let Ok((opened, _)) = result {
+                        s.jobs.spawn_detached(opened.close());
+                    }
+                    return Err(e);
+                }
+                close_now(s, closing);
+            }
+            apply_open(s, config, creds.unwrap_or_default(), result, ask, &stop)
+        });
+        apply
+    });
+    Ok(Outcome::Started(job))
+}
+
 /// A database type that opens a file: its label and its file extensions.
 struct FileType<K> {
     kind: K,
@@ -1753,7 +1817,7 @@ fn close(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
     if !force && !transfers.is_empty() {
         return query::end_stop_then_close(s, id, end, CLOSE, transfers, move |s| {
             if let Some(t) = s.state.transfers.iter().find(|t| t.connection == id) {
-                return Err(still_stopping(s, id, t));
+                return Err(still_stopping(s, id, t, Then::Close));
             }
             close_now(s, id).ok_or_else(|| disabled(NOT_CONNECTED))
         });
@@ -1764,9 +1828,15 @@ fn close(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
     close_now(s, id).map(Outcome::Done).ok_or_else(|| disabled(NOT_CONNECTED))
 }
 
+/// What waited for a transfer to stop: an accepted close, or an OPEN of database (or file) named.
+enum Then<'a> {
+    Close,
+    Open(&'a str),
+}
+
 /// `transferStillStopping {connection, job, file?}`: transfer `t` of connection `id` had not ended
-/// within the wait of an accepted close, so the connection stays open.
-fn still_stopping(s: &Session, id: ConnectionId, t: &crate::transfers::Transfer) -> EngineError {
+/// within the wait of an accepted close or OPEN, so the connection stays open.
+fn still_stopping(s: &Session, id: ConnectionId, t: &crate::transfers::Transfer, then: Then<'_>) -> EngineError {
     let name = s.state.connection(Which::Id(id)).map(|c| c.config.display_name()).unwrap_or_default();
     let file = t.file.as_ref().and_then(|f| f.file_name()).map(|f| f.to_string_lossy().into_owned());
     let what = match (t.kind.id(), &file) {
@@ -1779,13 +1849,18 @@ fn still_stopping(s: &Session, id: ConnectionId, t: &crate::transfers::Transfer)
     };
     EngineError::Db {
         code: "transferStillStopping",
-        message: format!("{what} is still stopping, so dbee stayed connected to {name}: disconnect again once it has stopped."),
+        message: match then {
+            Then::Close => format!("{what} is still stopping, so dbee stayed connected to {name}: disconnect again once it has stopped."),
+            Then::Open(other) => {
+                format!("{what} is still stopping, so dbee did not open {other} and stayed connected to {name}: open it again once it has stopped.")
+            }
+        },
         data: json!({ "connection": id, "job": t.job, "file": t.file }),
     }
 }
 
 /// The `accept` param: the `what`s of [`Loss`] a confirmation covers.
-fn accepted(params: &Json) -> Result<Vec<&'static str>, EngineError> {
+pub(crate) fn accepted(params: &Json) -> Result<Vec<&'static str>, EngineError> {
     let Some(items) = p::opt_array(params, "accept")? else { return Ok(Vec::new()) };
     items
         .iter()

@@ -290,6 +290,27 @@ impl SqliteConnection {
         }
     }
 
+    /// Ends the session now: marked closed, a running statement interrupted, then, once the call
+    /// that holds the file lets go, a transaction left open rolled back. The file itself closes
+    /// when the connection is dropped.
+    pub async fn close(&self) {
+        self.mark_closed();
+        self.running.interrupt();
+        let Some(shared) = self.shared.as_ref().map(Arc::clone) else { return };
+        let Ok(runtime) = Handle::try_current() else { return };
+        let ended = runtime.spawn_blocking(move || {
+            let session = shared.conn.lock().unwrap_or_else(PoisonError::into_inner);
+            if !session.conn.is_autocommit()
+                && let Err(e) = session.conn.execute_batch("ROLLBACK")
+            {
+                log::warn!("sqlite: the rollback of a closed connection failed: {e}");
+            }
+        });
+        if ended.await.is_err() {
+            log::warn!("sqlite: the rollback of a closed connection stopped unexpectedly");
+        }
+    }
+
     /// Run `work` on the connection on a blocking thread, as one call that a cancel can interrupt.
     /// The caller holds the turn. When the caller's future is dropped, the call still runs to its
     /// end.
