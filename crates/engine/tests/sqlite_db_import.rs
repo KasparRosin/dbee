@@ -107,6 +107,29 @@ fn a_new_file_name_already_taken_is_refused_and_kept() {
     assert_eq!(std::fs::read(&taken).unwrap(), b"mine");
 }
 
+/// A `-journal`, `-wal` or `-shm` file already beside the new name is someone else's: the import
+/// refuses to start and leaves it as it was, even when the file would have failed.
+#[test]
+fn a_journal_beside_the_new_name_is_refused_and_kept() {
+    let sqlite3 = dbee_testkit::require_tool!(dbee_testkit::on_path("sqlite3"), "sqlite3");
+    let (mut s, src) = with_source(&sqlite3);
+    let dump = src.with_file_name("shell.sql");
+    shell_dump(&sqlite3, &src, &dump);
+    let hostile = src.with_file_name("hostile.sql");
+    std::fs::write(&hostile, with_inside(&std::fs::read(&dump).unwrap(), "ATTACH DATABASE 'x' AS y;")).unwrap();
+    for suffix in ["-journal", "-wal", "-shm"] {
+        let new = src.with_file_name(format!("new{suffix}.sqlite"));
+        let beside = PathBuf::from(format!("{}{suffix}", new.display()));
+        std::fs::write(&beside, b"theirs").unwrap();
+        for path in [&dump, &hostile] {
+            let e = import(&mut s, path, &new).unwrap_err();
+            assert_eq!(e.code(), "file", "{suffix}: {e} {}", e.data());
+            assert_eq!(std::fs::read(&beside).unwrap(), b"theirs", "{suffix}");
+            assert!(!new.exists(), "{suffix}");
+        }
+    }
+}
+
 /// The shell's dump of the source with `hostile` put in before its last `COMMIT;`.
 fn with_inside(dump: &[u8], hostile: &str) -> Vec<u8> {
     let text = String::from_utf8(dump.to_vec()).unwrap();

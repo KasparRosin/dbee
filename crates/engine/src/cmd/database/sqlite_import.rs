@@ -65,6 +65,12 @@ async fn run(plan: NewFile, driver: Arc<dyn Driver>, allowed: Option<Vec<PathBuf
     };
     let facts = read.map_err(|os| read_failed(plan.path.clone(), os))?;
     let (maker, made_by) = check_file(&facts)?;
+    // What SQLite keeps beside a database file: one already there is someone else's, which the
+    // cleanup would remove and SQLite might read as the new file's journal.
+    if let Some(beside) = SIDE_FILES.iter().map(|suffix| side_file(&plan.file, suffix)).find(|f| std::fs::symlink_metadata(f).is_ok()) {
+        let message = format!("dbee can't make {}: {} is already beside it.", plan.file.display(), beside.display());
+        return Err(TransferError::File { path: beside, os: "the file exists".into() }.into_error(message));
+    }
     // Made here, empty, so a file that appeared since the command was given is never written to,
     // nor removed by the cleanup.
     if let Err(e) = OpenOptions::new().write(true).create_new(true).open(&plan.file) {
@@ -79,11 +85,20 @@ async fn run(plan: NewFile, driver: Arc<dyn Driver>, allowed: Option<Vec<PathBuf
     ran
 }
 
-/// Removes the new database file and what SQLite keeps beside it.
+/// The files SQLite keeps beside a database file, by the suffix of their names.
+const SIDE_FILES: [&str; 3] = ["-journal", "-wal", "-shm"];
+
+/// `file`'s name with `suffix` added.
+fn side_file(file: &Path, suffix: &str) -> PathBuf {
+    let mut name = file.as_os_str().to_owned();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+/// Removes the new database file and what SQLite kept beside it (none was there before the
+/// import started).
 fn remove(file: &Path) {
-    for suffix in ["", "-journal", "-wal", "-shm"] {
-        let mut name = file.as_os_str().to_owned();
-        name.push(suffix);
+    for name in std::iter::once(file.to_path_buf()).chain(SIDE_FILES.iter().map(|suffix| side_file(file, suffix))) {
         match std::fs::remove_file(&name) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
