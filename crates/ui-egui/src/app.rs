@@ -927,14 +927,9 @@ impl DbeeApp {
     fn query_export_form(&self, data: &Json) -> crate::export_dialog::ExportForm {
         let state = self.session.state();
         let tab = TabId(data["tab"].as_u64().unwrap_or(0));
-        let q = match state.tab(tab) {
-            Some(dbee_engine::Tab::Query(q)) => Some(q),
-            _ => None,
-        };
         let statement = data["statement"].as_str().unwrap_or_default();
         let title = crate::query_tab::result_title(state.dialect(Which::Tab(tab)), statement);
-        let index = data["result"].as_u64().and_then(|i| usize::try_from(i).ok()).unwrap_or(0);
-        let seen = q.and_then(|q| q.results.get(index)).map(|o| o.result.rows_seen);
+        let seen = data["rowsSeen"].as_u64();
         crate::export_dialog::ExportForm::query(data, &title, seen).within(self.allowed_dirs())
     }
 
