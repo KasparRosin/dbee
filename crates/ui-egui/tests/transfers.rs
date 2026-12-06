@@ -3062,7 +3062,6 @@ fn a_refused_replace_reads_again_before_replace_is_on() {
 /// the new list (43) into view, at 1400 × 900 and at 640 × 420, and REPLACE waits for it; pressed
 /// then, the replace goes through.
 #[test]
-#[ignore = "fails: after the refusal for a changed database REPLACE does not come on again within the wait; cause not yet found"]
 fn a_replace_of_a_database_changed_since_its_list_was_seen_comes_back_to_the_dialog() {
     let db = dbee_testkit::require_testdb!();
     let server = pg14_server(db);

@@ -1161,8 +1161,10 @@ fn rows_replace(ui: &mut egui::Ui, form: &mut ImportForm, r: &Replaces, chosen_n
         })
         .inner;
     // REPLACE just chosen, or the engine's answer for another schema in: the sentence and the
-    // list come into view, also in a short window.
-    let answered = !unread && form.rows_shown_for.as_deref() != Some(r.schema.as_str());
+    // list come into view, also in a short window. Not while a read runs: the list on the screen
+    // is not yet the one REPLACE waits for, and the refusal that came back with the dialog takes
+    // the scroll in that frame.
+    let answered = !unread && form.reading.is_none() && form.rows_shown_for.as_deref() != Some(r.schema.as_str());
     if chosen_now || answered {
         into_view(ui, said.top(), list);
         form.rows_shown_for = Some(r.schema.clone());
