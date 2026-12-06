@@ -524,18 +524,20 @@ pub fn drop_of(st: &Statement) -> Result<Option<String>, String> {
     };
     let kind_words = kind.join(" ");
     let cannot = || kind_words.to_ascii_lowercase();
+    // An ordered-set aggregate's `ORDER BY` arguments are not written back here.
+    if kind_words == "AGGREGATE" && (i..s.t.len()).any(|k| s.depth(k) > 0 && s.words_are(k, &["ORDER", "BY"])) {
+        return Err("ordered-set aggregate".to_owned());
+    }
     let m = makes(st).ok_or_else(cannot)?;
     let name = if m.in_schema() { format!("{}.{}", quoted(&m.schema), quoted(&m.name)) } else { quoted(&m.name) };
     if m.class == "routine" {
         let args = m.args.as_deref().ok_or_else(cannot)?;
-        // An ordered-set aggregate's arguments (`ORDER BY`) are not written back here.
-        if args.contains(" order by ") || args.starts_with("order by ") {
-            return Err(cannot());
-        }
         // A type read from a table (`%TYPE`, `%ROWTYPE`) is resolved when the drop runs, before
         // the file makes that table: the drop could take an overload the file does not make. A
         // table's row type written by its name is the same type object before and after, by name.
-        if args.contains('%') {
+        // Outside double quotes: a quoted name may hold a percent sign.
+        let unquoted: String = args.split('"').step_by(2).collect();
+        if unquoted.contains('%') {
             let shown = if m.in_schema() { format!("{}.{}", m.schema, m.name) } else { m.name.clone() };
             return Err(format!("{} {shown}, whose argument types are read from a table (%TYPE or %ROWTYPE)", kind_words.to_ascii_lowercase()));
         }

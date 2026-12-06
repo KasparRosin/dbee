@@ -88,6 +88,8 @@ pub fn whole_objects_in(r: impl Read) -> Result<WholeFile, String> {
     let mut kinds = std::collections::HashSet::new();
     let mut parts = std::collections::HashSet::new();
     let mut drops = std::collections::HashSet::new();
+    // The first `CREATE VIEW` of each view, which a later `CREATE OR REPLACE VIEW` makes again.
+    let mut views: std::collections::HashMap<Made, Vec<u8>> = std::collections::HashMap::new();
     statements_in(r, &mut |st| {
         facts.see(st);
         for p in on_table(st).into_iter().chain(constraints_made(st)) {
@@ -103,6 +105,16 @@ pub fn whole_objects_in(r: impl Read) -> Result<WholeFile, String> {
             }
         }
         let Some(m) = makes(st) else { return };
+        let keywords: Vec<&str> = st.keywords.iter().map(String::as_str).collect();
+        if keywords.starts_with(&["CREATE", "VIEW"]) && views.len() < WHOLE_OBJECTS_MAX {
+            views.entry(m.clone()).or_insert_with(|| st.text.clone());
+        } else if keywords.starts_with(&["CREATE", "OR", "REPLACE", "VIEW"])
+            && let Some(again) = views.get(&m).and_then(|first| dummy_again(first.as_slice()))
+            && out.drops.len() <= WHOLE_OBJECTS_MAX
+            && drops.insert(again.clone())
+        {
+            out.drops.push(again);
+        }
         if out.made.len() > WHOLE_OBJECTS_MAX || !kinds.insert(m.clone()) {
             return;
         }
@@ -114,6 +126,15 @@ pub fn whole_objects_in(r: impl Read) -> Result<WholeFile, String> {
     })?;
     out.has_drops = facts.has_drops;
     Ok(out)
+}
+
+/// The `CREATE VIEW` statement `first` as `CREATE OR REPLACE VIEW`: what `pg_dump --clean` runs
+/// for a view it makes twice before it drops what the view's second form reads. `None` when
+/// `first` is not UTF-8.
+fn dummy_again(first: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(first).ok()?;
+    let rest = text.get("CREATE".len()..)?.trim_start();
+    Some(format!("CREATE OR REPLACE {};", rest.trim_end().trim_end_matches(';').trim_end()))
 }
 
 /// The statements of the PostgreSQL text `sql`, in order.

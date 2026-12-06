@@ -499,6 +499,7 @@ fn what_to_do(code: &str) -> &'static str {
         "inspectFirst" => {
             "Inspect the file with database.inspectFile (the same path, schema and tables), then import it again with its replaces.token as confirmed."
         }
+        "exportInParts" => "Export the rows again in parts that each set fewer sequences (pg_dump -t picks them), and import each part.",
         "useCleanFile" => {
             "Export the database again as an archive with Export Database…, or with pg_dump --clean, or import the file into a new database."
         }
@@ -512,6 +513,10 @@ async fn plan_rows(conn: &dyn Connection, schema: &str, file: dbee_dump::plan::R
     if dbee_sql::dumpfilter::postgres::is_system_schema(schema) {
         let why = format!("{schema} is one of the server's own schemas: a file of rows never replaces rows there");
         return Err(refused(Vec::new(), "otherSchema", why));
+    }
+    if file.sequences.len() > ROWS_TABLES_MAX {
+        let why = format!("The file sets more than {ROWS_TABLES_MAX} sequences, more than dbee checks before a replace");
+        return Err(refused(Vec::new(), "exportInParts", why));
     }
     let tables = checked_tables(conn, schema, file.tables).await?;
     let filled = relations(conn, schema, &tables).await?;
