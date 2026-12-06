@@ -1507,8 +1507,9 @@ fn a_json_column_takes_a_json_files_strings_as_strings() {
     let (_d2, from_csv) = file("docs.csv", b"id,doc\n1,\"{\"\"a\"\":1}\"\n2,123\n");
     for t in common::engine_targets() {
         let (doc_type, type_of) = match kind_of(&t) {
-            DbKind::Postgres => ("jsonb", "COALESCE(jsonb_typeof(doc), 'NULL')"),
-            DbKind::MySql => ("JSON", "COALESCE(LOWER(JSON_TYPE(doc)), 'NULL')"),
+            // `none` for SQL NULL: the MySQL client's helper reads the text `NULL` as SQL NULL.
+            DbKind::Postgres => ("jsonb", "COALESCE(jsonb_typeof(doc), 'none')"),
+            DbKind::MySql => ("JSON", "COALESCE(LOWER(JSON_TYPE(doc)), 'none')"),
             DbKind::MariaDb | DbKind::Sqlite => continue,
         };
         let what = t.name().to_owned();
@@ -1519,7 +1520,7 @@ fn a_json_column_takes_a_json_files_strings_as_strings() {
         let mut s = connected_to(&t);
         run(&mut s, "table.import", json!({ "schema": schema, "table": name, "path": from_json, "sameKey": "stop" }));
         let types = q(&t, &format!("SELECT {type_of} FROM {table} ORDER BY id")).replace("integer", "number");
-        assert_eq!(types, "string\nstring\nobject\nNULL\nstring\nnumber\nstring", "{what}");
+        assert_eq!(types, "string\nstring\nobject\nnone\nstring\nnumber\nstring", "{what}");
         let text = |id: u32| q(&t, &format!("SELECT CAST(doc AS {}) FROM {table} WHERE id = {id}", if doc_type == "JSON" { "CHAR" } else { "text" }));
         assert_eq!((text(1), text(2), text(7)), ("\"123\"".to_owned(), "\"x\"".to_owned(), "\"true\"".to_owned()), "{what}");
         q(&t, &format!("DELETE FROM {table}"));
