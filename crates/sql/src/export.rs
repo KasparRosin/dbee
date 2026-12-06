@@ -61,8 +61,22 @@ pub struct InsertWriter {
     tuple: String,
 }
 
-/// The first line of a MySQL file of `INSERT`s ([`InsertWriter::start`]).
+/// The first line of a MySQL file of `INSERT`s read in UTC ([`InsertWriter::start`]).
 pub const MYSQL_FILE_HEAD: &str = "SET time_zone = '+00:00';\n";
+
+/// The line that sets a MySQL loader's session to the time zone `zone` (as the server names it:
+/// an offset such as `+05:45`, or a zone's name), so that `TIMESTAMP` values read in that zone
+/// load back as the same instants.
+pub fn mysql_zone_head(zone: &str) -> Result<String, SqlError> {
+    Ok(format!("SET time_zone = {};\n", Dialect::MySql.literal(zone)?))
+}
+
+/// The lines that set a Postgres loader's session to the `DateStyle` and `IntervalStyle` the
+/// values were printed in, so that a date such as `13/01/2000` is read in the order it was written.
+pub fn postgres_style_head(date_style: &str, interval_style: &str) -> Result<String, SqlError> {
+    let d = Dialect::Postgres;
+    Ok(format!("SET DateStyle = {};\nSET IntervalStyle = {};\n", d.literal(date_style)?, d.literal(interval_style)?))
+}
 
 impl InsertWriter {
     /// A writer for rows of `columns` (one per cell, in order) into the table named `table`, one

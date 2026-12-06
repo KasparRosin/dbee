@@ -63,18 +63,24 @@ fn quoted(v: &str) -> String {
 /// `value` as a column of `class` takes it: `None` for NULL. A number column's text is a number
 /// with a point (`1.234,50` → `1234.50` with a decimal comma), a date-time column's date part in
 /// ISO order (`01.02.2026` → `2026-02-01` day first, a time after it kept). A JSON `true`/`false`
-/// is `true`/`false`; a number from JSON is kept exactly as written. Anything else is the file's
-/// text.
+/// is `true`/`false`; a number from JSON is kept exactly as written. A true/false column takes
+/// JSON's `true`/`false` and the words `true`/`false` (any case) as `1`/`0`, which every engine
+/// reads as true and false (MySQL's `TINYINT(1)` and SQLite's numbers take no word). Anything else
+/// is the file's text.
 pub fn convert(value: &RawValue, class: TypeClass, read_as: ReadAs) -> Result<Option<String>, ConvertError> {
+    let one_or_zero = |b: bool| Ok(Some(if b { "1" } else { "0" }.to_owned()));
     let text = match value {
         RawValue::Null => return Ok(None),
         // JSON's own numbers already have a point and no grouping.
         RawValue::Number(n) => return Ok(Some(n.clone())),
+        RawValue::Bool(b) if class == TypeClass::Bool => return one_or_zero(*b),
         RawValue::Bool(b) => return Ok(Some(if *b { "true" } else { "false" }.to_owned())),
         RawValue::Json(j) => return Ok(Some(j.clone())),
         RawValue::Text(t) => t,
     };
     match class {
+        TypeClass::Bool if text.trim().eq_ignore_ascii_case("true") => one_or_zero(true),
+        TypeClass::Bool if text.trim().eq_ignore_ascii_case("false") => one_or_zero(false),
         TypeClass::Number => number(text, read_as.decimal).map(Some),
         TypeClass::DateTime => date_time(text, read_as.dates).map(Some),
         _ => Ok(Some(text.clone())),
@@ -278,7 +284,9 @@ mod tests {
         // JSON's numbers and booleans as written.
         let exact = RawValue::Number("12345678901234567890.123456789".into());
         assert_eq!(convert(&exact, TypeClass::Number, comma), Ok(Some("12345678901234567890.123456789".into())));
-        assert_eq!(convert(&RawValue::Bool(true), TypeClass::Bool, point), Ok(Some("true".into())));
+        assert_eq!(convert(&RawValue::Bool(true), TypeClass::Bool, point), Ok(Some("1".into())));
+        assert_eq!(convert(&RawValue::Text(" False".into()), TypeClass::Bool, point), Ok(Some("0".into())));
+        assert_eq!(convert(&RawValue::Bool(false), TypeClass::Text, point), Ok(Some("false".into())));
         assert_eq!(convert(&RawValue::Json("{\"a\": 1}".into()), TypeClass::Json, point), Ok(Some("{\"a\": 1}".into())));
     }
 

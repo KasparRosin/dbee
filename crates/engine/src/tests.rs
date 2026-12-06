@@ -984,11 +984,10 @@ fn m4_commands_answer_comes_later() {
     let import = s.state.open_import(c, crate::cmd::import::ImportInto::Table(TableRef { schema: "shop".into(), name: "orders".into() }));
     s.state.active = Some(query);
     // `table.export`, `schema.exportTables`, `query.export` (`crates/engine/tests/export.rs`,
-    // `query_export.rs`), `table.import` (`import.rs`), `database.findTools` and `database.setTool`
-    // (`cmd::database`'s tests) and `database.inspectFile` (`crates/engine/tests/database_import.rs`)
-    // run.
+    // `query_export.rs`), `table.import` and `schema.importNewTable` (`import.rs`), `database.findTools`
+    // and `database.setTool` (`cmd::database`'s tests) and `database.inspectFile`
+    // (`crates/engine/tests/database_import.rs`) run.
     let runs = [
-        ("schema.importNewTable", json!({ "schema": "shop", "path": "/tmp/in.json", "newColumns": [{ "from": "a", "name": "a", "type": "text" }] })),
         ("import.preview", json!({ "tab": import.0, "path": "/tmp/in.csv", "encoding": "windows-1257", "rows": 100 })),
         ("database.import", json!({ "path": "/tmp/shop.dump", "into": "replace" })),
         ("database.undoInterrupted", json!({ "journal": "1" })),
@@ -1001,6 +1000,10 @@ fn m4_commands_answer_comes_later() {
         ("table.export", json!({ "schema": "shop", "table": "orders", "path": "/tmp/o.csv", "format": "xlsx" })),
         ("table.export", json!({ "schema": "shop", "path": "/tmp/o.csv" })),
         ("import.preview", json!({ "tab": import.0, "path": "/tmp/in.csv", "rows": 101 })),
+        (
+            "schema.importNewTable",
+            json!({ "schema": "shop", "path": "/tmp/in.json", "newColumns": [{ "from": "a", "name": "a", "type": "text); DROP TABLE t; --" }] }),
+        ),
         ("import.preview", json!({ "tab": query.0, "path": "/tmp/in.csv" })),
         ("table.import", json!({ "schema": "shop", "table": "orders", "path": "/tmp/in.csv", "columns": [{ "table": "id", "from": true }] })),
         ("database.import", json!({ "path": "/tmp/shop.dump" })),
@@ -1630,6 +1633,7 @@ fn words_warnings_and_step_shapes() {
             "routinesLeftOut",
             "triggersLeftOut",
             "maskingPoliciesLeftOut",
+            "zoneNotNamed"
         ]
         .map(|c| json!(c))
     );

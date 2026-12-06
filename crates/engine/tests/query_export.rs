@@ -840,3 +840,55 @@ fn a_sql_file_loads_back_the_same_values_in_another_zone_and_date_style() {
         assert_eq!(same, loaded, "{name}: it starts {:?}", text.lines().take(3).collect::<Vec<_>>());
     });
 }
+
+/// MySQL and MariaDB: a cut result exported as SQL runs again in the tab's own time zone, as the
+/// CSV does: a filter on a time literal selects the same rows and a value computed from the zone
+/// is the same. The file's first line gives a loader that zone, so a session in another zone loads
+/// its `TIMESTAMP` values as the same instants. The server's own zone (`SYSTEM`) cannot be named
+/// in a file: the result says so.
+#[test]
+fn a_sql_rerun_runs_in_the_tabs_time_zone() {
+    dbee_testkit::require_testdb!();
+    common::for_each_engine(|t, s| {
+        if !is_mysql_family(t) {
+            return;
+        }
+        let name = t.name();
+        let back = unique("qexport_zone_back");
+        let _back = scratch_table(t, &back, "CREATE TABLE {t} (id INT PRIMARY KEY, at VARCHAR(19), ts TIMESTAMP NULL)");
+        query(s, "SET time_zone = '+05:45'");
+        // 1735689600 is 2025-01-01 00:00:00 UTC: 05:45 in the tab's zone, 00:00 in UTC.
+        let r = again(
+            s,
+            &format!(
+                "SELECT id, CAST(CONVERT_TZ('2025-01-01 00:00:00', '+00:00', @@session.time_zone) AS CHAR) AS at, \
+                 FROM_UNIXTIME(1735689600 + id) AS ts FROM {}.big_rows \
+                 WHERE id <= 10001 AND FROM_UNIXTIME(1735689600) = '2025-01-01 05:45:00' ORDER BY id",
+                t.schema("shop")
+            ),
+        );
+        assert_eq!(r["results"][0]["complete"], false, "{name}: {r}");
+        let folder = Folder::new();
+        let path = folder.0.join("zone.sql");
+        let done = run(s, "query.export", json!({ "path": path, "format": "sql", "sqlTable": back }));
+        assert_eq!((&done["rows"], &done["scope"]), (&json!(10_001), &json!("all")), "{name}: {done}");
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.starts_with("SET time_zone = '+05:45';\n"), "{name}: {:?}", text.lines().next());
+        assert!(text.contains("'2025-01-01 05:45:00'") && !text.contains("'2025-01-01 00:00:00'"), "{name}: computed in the tab's zone");
+        // The file up to its first INSERT's end, loaded on a session in UTC.
+        let first_insert = text.find("INSERT").and_then(|at| text[at..].find(";\n").map(|end| at + end + 2)).unwrap();
+        if let Err(e) = t.sql(&format!("SET time_zone = '+00:00'; USE scratch;\n{}", &text[..first_insert])) {
+            panic!("{name}: the file does not load: {e}");
+        }
+        let loaded = q(t, &format!("SELECT count(*) FROM scratch.{back}"));
+        assert_ne!(loaded, "0", "{name}");
+        let same = q(t, &format!("SELECT count(*) FROM scratch.{back} WHERE UNIX_TIMESTAMP(ts) = 1735689600 + id AND at = '2025-01-01 05:45:00'"));
+        assert_eq!(same, loaded, "{name}: the same instants and the same computed value");
+        query(s, "SET time_zone = 'SYSTEM'");
+        again(s, &big(t, "id", 10_001));
+        let path = folder.0.join("sys.sql");
+        let done = run(s, "query.export", json!({ "path": path, "format": "sql", "sqlTable": "x" }));
+        assert!(done["warnings"].as_array().unwrap().iter().any(|w| w["code"] == "zoneNotNamed"), "{name}: {done}");
+        assert!(std::fs::read_to_string(&path).unwrap().starts_with("INSERT INTO "), "{name}");
+    });
+}

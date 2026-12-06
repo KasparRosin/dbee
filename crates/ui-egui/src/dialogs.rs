@@ -469,7 +469,6 @@ fn close_loses(
     message: &str,
     rerun: Rerun,
 ) -> Dialog {
-    let data = json!({ "losses": losses });
     let quit = rerun.origin == Origin::Quit;
     let job = losses.iter().find_map(|l| match l {
         dbee_engine::cmd::connection::Loss::TransferRunning { job, .. } => Some(*job),
@@ -477,7 +476,7 @@ fn close_loses(
     });
     let name = app.session.state().connection(Which::Id(connection)).map(|c| c.config.display_name());
     let lost = name.and_then(|n| message.strip_prefix(format!("Disconnect from {n}? ").as_str())).unwrap_or(message);
-    let mut asked = crate::close_prompt::asked(&data, lost, quit);
+    let mut asked = crate::close_prompt::asked(losses, lost, quit);
     if quit {
         let mut stops = Stops::on(app.session.state(), connection);
         // A query running in the open transaction is named by the transaction's sentence.
@@ -489,6 +488,38 @@ fn close_loses(
     let rest = losses.iter().map(|l| l.what()).filter(|w| *w != dbee_engine::cmd::connection::TRANSFER_RUNNING).map(str::to_owned).collect();
     Dialog::CloseLoses { prompt: asked, confirm, rest, job, rerun: on_connection(rerun, connection) }
 }
+
+/// A close question follows its losses: when what the close would cost changes under it (the
+/// export it names ends, text is typed in a query tab), it is asked again in place, with the
+/// losses as they are now and their `confirm`, so the answer covers what the question shows.
+/// It asks the engine again only when a command ran or a job ended since it last asked, or
+/// [`LOSSES_CALM`] has gone by.
+fn follow_losses(app: &mut DbeeApp) {
+    let Some(Dialog::CloseLoses { confirm, rerun, .. }) = &app.view.dialog else {
+        app.view.losses_asked = None;
+        return;
+    };
+    let Some(id) = closed_id(rerun) else { return };
+    let ran = app.view.ran;
+    if app.view.losses_asked.is_some_and(|(seen, at)| seen == ran && at.elapsed() < LOSSES_CALM) {
+        return;
+    }
+    app.view.losses_asked = Some((ran, Instant::now()));
+    let losses = dbee_engine::cmd::connection::close_losses(&app.session, id);
+    let now = dbee_engine::cmd::connection::losses_token(id, &losses);
+    if now == *confirm {
+        return;
+    }
+    let Some(Dialog::CloseLoses { rerun, .. }) = app.view.dialog.take() else { return };
+    let message = if losses.is_empty() { NOTHING_LOST } else { "" };
+    app.view.dialog = Some(close_loses(app, (id, &losses), now, message, rerun));
+}
+
+/// How long a close question goes without asking the engine for its losses when nothing ran.
+const LOSSES_CALM: Duration = Duration::from_millis(500);
+
+/// A close question whose losses have all gone meanwhile.
+const NOTHING_LOST: &str = "Nothing is lost now.";
 
 /// The title and button of a confirm dialog; both re-run the command with `force`.
 fn confirm_words(what: &str, origin: Origin) -> (&'static str, &'static str) {
@@ -700,6 +731,7 @@ enum Act {
 /// Draws the dialog, if any, and acts on its buttons.
 pub(crate) fn show(app: &mut DbeeApp, ctx: &egui::Context) {
     after_stop(app, ctx);
+    follow_losses(app);
     if matches!(app.view.dialog, Some(Dialog::Export(_))) {
         export(app, ctx);
         return;
@@ -1185,7 +1217,7 @@ fn draw(ctx: &egui::Context, dialog: &mut Dialog, tags: &mut Tags) -> Act {
                 .buttons
                 .iter()
                 .map(|&(label, tag, answer)| match (answer, tag) {
-                    (Answer::Commit, _) => Button::primary(label, tag),
+                    (Answer::Commit | Answer::Close, _) => Button::primary(label, tag),
                     (Answer::Rollback, "dialog-rollback") => Button::outline(label, tag),
                     _ => Button::danger(label, tag),
                 })
@@ -1203,7 +1235,7 @@ fn draw(ctx: &egui::Context, dialog: &mut Dialog, tags: &mut Tags) -> Act {
             match answer {
                 Some(Answer::Commit) => params = with(params, "end", json!("commit")),
                 Some(Answer::Rollback) => params = with(params, "end", json!("rollback")),
-                Some(Answer::Accept) | None => {}
+                Some(Answer::Accept | Answer::Close) | None => {}
             }
             Act::CloseAnswered(params)
         }
@@ -1388,13 +1420,15 @@ mod tests {
     /// question with no transaction sends `confirm` alone.
     #[test]
     fn the_close_question_accepts_every_loss_it_named() {
-        use crate::close_prompt::{Loss, prompt};
-        let losses = json!({ "losses": [
-            { "what": "transferRunning", "job": 7, "kind": "export", "file": "/home/k/orders.csv" },
-            { "what": "openTransaction", "state": "open", "about": "connection", "name": "Shop", "running": null },
-            { "what": "queryText", "tabs": 2 } ] });
-        let close = |confirm: &str, losses: &Json| Dialog::CloseLoses {
-            prompt: prompt(&Loss::list(losses), false).unwrap(),
+        use crate::close_prompt::prompt;
+        use dbee_engine::cmd::connection::Loss;
+        let losses = vec![
+            Loss::TransferRunning { job: JobId(7), kind: "export", file: Some("/home/k/orders.csv".into()), schema: None, database: None },
+            Loss::OpenTransaction { state: "open", about: "connection", name: "Shop".into(), running: None, why: String::new() },
+            Loss::QueryText { tabs: 2 },
+        ];
+        let close = |confirm: &str, losses: &[Loss]| Dialog::CloseLoses {
+            prompt: prompt(losses, false).unwrap(),
             confirm: confirm.to_owned(),
             rest: Vec::new(),
             job: None,
@@ -1408,7 +1442,7 @@ mod tests {
             let want = json!({ "connection": 1, "confirm": "5c0e3d2a9b41f7e8", "end": end });
             assert_eq!(h.state().done, [Done::CloseAnswered(want)], "{button}");
         }
-        let text = json!({ "losses": [{ "what": "queryText", "tabs": 2 }] });
+        let text = [Loss::QueryText { tabs: 2 }];
         let mut h = open(Theme::Light, close("0d1e2f3a4b5c6d7e", &text));
         assert_eq!(h.state().dialog.name(), "confirm");
         h.get_by_label("Disconnect anyway").click();

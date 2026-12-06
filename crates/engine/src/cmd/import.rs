@@ -9,8 +9,11 @@
 //! The preview of a UTF-8 file into a table reads the file, matches its columns with the table's
 //! (`badMapping` refuses a matching), converts the first rows and stores them in a temporary
 //! table on a side connection, which is rolled back: the draft shows the values as the server
-//! stored them, and the target is left as it was. The import itself, a new table's preview and
-//! other encodings answer [`super::COMES_LATER`] after their params' shapes are parsed.
+//! stored them, and the target is left as it was. Into a new table, the preview suggests the
+//! table's name, its columns' names and types and its key from the file, takes the page's
+//! changes (`newColumns`, `addId`, `table`), says each column's own problem, and stores the first
+//! rows in a temporary table of the chosen types. Other encodings answer [`super::COMES_LATER`]
+//! after their params' shapes are parsed.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -25,7 +28,12 @@ use dbee_core::ColumnInfo;
 use dbee_core::formats::convert::{DateOrder as CoreDateOrder, Decimal as CoreDecimal, ReadAs};
 use dbee_core::formats::read::ReadError;
 use dbee_core::formats::sniff::Sniffed;
-use dbee_transfer::import::{BadMapping, FileKind, Source, converted, match_columns, preview_on, read_file};
+use dbee_sql::Dialect;
+use dbee_sql::ddl;
+use dbee_transfer::import::{
+    BadMapping, FileKind, FileRead, KeyCheck, KeysToCheck, NewScan, Source, converted, match_columns, preview_new_on, preview_on, read_file,
+    scan_for_new_table,
+};
 
 use super::{CommandSpec, bad, comes_later, connected, dialog_param, needed_connection, needed_path, p, writable};
 use crate::transfers::{TransferError, db_failed};
@@ -59,7 +67,7 @@ pub(crate) const SPECS: &[CommandSpec] = &[
         label: "Preview Import",
         menu: &[],
         shortcut: None,
-        params: "{tab, path, format?, encoding?, delimiter?, decimal?, dates?, columns?, newColumns?, addId?, rows?: 1–100 (20)}",
+        params: "{tab, path, format?, encoding?, delimiter?, decimal?, dates?, columns?, newColumns?, addId?, table?, rows?: 1–100 (20)}",
         enabled: writable,
         run: preview,
         journal: false,
@@ -208,6 +216,19 @@ pub struct NewColumn {
     pub r#type: String,
     pub key: bool,
     pub include: bool,
+    /// Why the table cannot be made with this column as it is; left out of the JSON when none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub problem: Option<ColumnProblem>,
+}
+
+/// A new table's column that cannot be made as it is: `code` is `nameTwice` (another included
+/// column, or the added id, has a name the engine takes as the same) or `keyNotUnique` (a key
+/// column whose values repeat or are missing in the rows read).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ColumnProblem {
+    pub code: String,
+    pub message: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -493,6 +514,7 @@ async fn import_job(
         },
     };
     let plan = ImportPlan {
+        create: None,
         path: ask.path.clone(),
         kind: ask.kind,
         delimiter: ask.delimiter.or((ask.kind == FileKind::Csv).then(|| detected.delimiter.byte())),
@@ -539,19 +561,21 @@ async fn import_job(
 
 /// An import that wrote nothing, as `table.import` answers it.
 fn import_failed(ask: &ImportAsk, f: dbee_transfer::import::ImportFailed) -> EngineError {
+    import_failed_of(&ask.table.display(), &ask.path, f)
+}
+
+/// An import into `table` from `path` that wrote nothing.
+fn import_failed_of(table: &str, path: &std::path::Path, f: dbee_transfer::import::ImportFailed) -> EngineError {
     use dbee_transfer::import::ImportFailed as F;
     match f {
-        F::Read(e) => file_refused(&ask.path, &e),
+        F::Read(e) => file_refused(path, &e),
         F::Value(p) => TransferError::BadValue { row: p.row, line: p.line, column: p.column.clone(), value: String::new() }
             .into_error(format!("Row {}: {}: {}. Nothing was imported.", p.row, p.column, p.message)),
         F::SameKey { row, line, key } => {
             let named: serde_json::Map<String, Json> = key.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
             let words: Vec<String> = key.iter().map(|(k, v)| format!("{k} {}", v.as_deref().unwrap_or("NULL"))).collect();
-            TransferError::SameKey { row, line: Some(line), key: Json::Object(named) }.into_error(format!(
-                "Row {row}: {} already has a row with {}. Nothing was imported.",
-                ask.table.display(),
-                words.join(", ")
-            ))
+            TransferError::SameKey { row, line: Some(line), key: Json::Object(named) }
+                .into_error(format!("Row {row}: {table} already has a row with {}. Nothing was imported.", words.join(", ")))
         }
         F::Server { row, rows, column, error, .. } => {
             let at = match (row, &column) {
@@ -569,6 +593,7 @@ fn import_failed(ask: &ImportAsk, f: dbee_transfer::import::ImportFailed) -> Eng
             EngineError::Db { code: base.code(), message: format!("{at}{base} Nothing was imported."), data }
         }
         F::Db(e) => db_failed(&e),
+        F::NotDropped { first, .. } => import_failed_of(table, path, *first),
         F::Cancelled => crate::transfers::cancelled(),
     }
 }
@@ -580,12 +605,407 @@ fn new_table_import(s: &mut Session, params: &Json) -> Result<Outcome, EngineErr
         return Ok(open_tab(s, connection, ImportInto::NewTable { schema }));
     }
     target(params, false)?;
-    needed_path(s, params, "path")?;
-    p::opt_str(params, "table")?;
+    let path = needed_path(s, params, "path")?;
     read_params(params)?;
     new_columns_param(params)?;
     p::bool_or(params, "addId", false)?;
-    Err(comes_later())
+    if p::opt_str(params, "encoding")?.is_some_and(|e| e != "utf-8") {
+        return Err(comes_later());
+    }
+    let tab = named_tab(s, params, connection)?.map(Tab::id);
+    let schema = dialog_schema(s, params, connection)?;
+    let dialect = s.state.dialect(Which::Id(connection));
+    let ask = NewAsk::of(params, dialect, &schema, &path)?;
+    let name = ask.name.clone().unwrap_or_else(|| suggested_table_name(dialect, &path));
+    if name.trim().is_empty() {
+        return Err(bad("`table` must not be empty"));
+    }
+    let catalog = super::table::catalog(s, Which::Id(connection))?;
+    let same = |n: &str| if dialect == Dialect::MySql { n == name } else { ddl::name_key(dialect, n) == ddl::name_key(dialect, &name) };
+    if let Some(there) = catalog.schemas.iter().filter(|sc| sc.name == schema).flat_map(|sc| &sc.tables).find(|t| same(&t.table.name)) {
+        return Err(bad(format!("{} is already in {schema}: choose another name for the new table", there.table.name)));
+    }
+    if let Some(why) = crate::transfers::busy_reason(s, connection) {
+        return Err(super::disabled(why));
+    }
+    #[cfg(feature = "fakes")]
+    if s.fakes.is_some() {
+        return Err(comes_later());
+    }
+    let ask = NewAsk { name: Some(name), ..ask };
+    let stop = Arc::new(crate::jobs::Stop::default());
+    let progress = Arc::new(dbee_driver::transfer::Progress::new(None, None, None));
+    let open = crate::transfers::side::open_side_connection(s, connection, dbee_driver::Purpose::Transfer, Arc::clone(&stop))?;
+    let catalog: Arc<std::sync::Mutex<Option<dbee_core::Catalog>>> = Arc::default();
+    let work = new_table_job(open, ask, Arc::clone(&stop), Arc::clone(&progress), Arc::clone(&catalog));
+    let from = match tab {
+        Some(t) => crate::transfers::TransferFrom::Tab(t),
+        None => crate::transfers::TransferFrom::Schema(schema),
+    };
+    let then = move |s: &mut Session| {
+        // The catalog the job read after the table was made is the connection's when the result
+        // arrives, so the table can be opened at once; without one it is read again.
+        match catalog.lock().ok().and_then(|mut c| c.take()) {
+            Some(read) => {
+                if let Some(c) = s.state.connection_mut(Which::Id(connection)) {
+                    c.catalog = Arc::new(read);
+                }
+            }
+            None => {
+                let _ = s.execute("schema.refresh", json!({ "connection": connection }));
+            }
+        }
+    };
+    let started = crate::transfers::Started { kind: crate::transfers::TransferKind::Import, connection, from, file: Some(path), stop, progress };
+    let job = crate::transfers::start(s, "schema.importNewTable", started, |_| work, then);
+    if let Some(Tab::Import(i)) = tab.and_then(|t| s.state.tab_mut(t)) {
+        i.running = Some(job);
+    }
+    Ok(Outcome::Started(job))
+}
+
+/// What an import into a new table, or its preview, asks for: the file and how it is read, and
+/// what the page changed of the suggestion.
+#[derive(Clone, Debug)]
+struct NewAsk {
+    dialect: Dialect,
+    schema: String,
+    path: PathBuf,
+    kind: FileKind,
+    delimiter: Option<u8>,
+    decimal: Option<Decimal>,
+    dates: Option<DateOrder>,
+    /// `table`: the table's name; `None` takes the suggested one.
+    name: Option<String>,
+    /// `newColumns`: `None` takes the suggested columns.
+    columns: Option<Vec<NewColumn>>,
+    /// `addId`: `None` adds the id when no column is the key.
+    add_id: Option<bool>,
+}
+
+impl NewAsk {
+    fn of(params: &Json, dialect: Dialect, schema: &str, path: &std::path::Path) -> Result<NewAsk, EngineError> {
+        let delimiter = match p::opt_str(params, "delimiter")? {
+            None => None,
+            Some(d) => Some(
+                u8::try_from(u32::from(d.chars().next().unwrap_or(',')))
+                    .ok()
+                    .filter(u8::is_ascii)
+                    .ok_or_else(|| bad("`delimiter` must be an ASCII character"))?,
+            ),
+        };
+        let columns = match p::opt_array(params, "newColumns")? {
+            None => None,
+            Some(items) => Some(
+                items
+                    .iter()
+                    .map(|c| {
+                        let r#type = p::str(c, "type")?.to_owned();
+                        if !ddl::is_choice(dialect, &r#type) {
+                            return Err(bad(format!("`newColumns[].type` {:?} is not a type of this database's list (`typeChoices`)", r#type)));
+                        }
+                        Ok(NewColumn {
+                            from: p::str(c, "from")?.to_owned(),
+                            name: p::str(c, "name")?.to_owned(),
+                            r#type,
+                            key: p::bool_or(c, "key", false)?,
+                            include: p::bool_or(c, "include", true)?,
+                            problem: None,
+                        })
+                    })
+                    .collect::<Result<Vec<_>, EngineError>>()?,
+            ),
+        };
+        Ok(NewAsk {
+            dialect,
+            schema: schema.to_owned(),
+            path: path.to_owned(),
+            kind: match p::opt_str(params, "format")? {
+                Some("json") => FileKind::Json,
+                Some("jsonl") => FileKind::Jsonl,
+                Some(_) => FileKind::Csv,
+                None => FileKind::of_path(path),
+            },
+            delimiter,
+            decimal: p::opt_str(params, "decimal")?.map(|d| if d == "comma" { Decimal::Comma } else { Decimal::Point }),
+            dates: p::opt_str(params, "dates")?.map(|d| match d {
+                "dmy" => DateOrder::Dmy,
+                "mdy" => DateOrder::Mdy,
+                _ => DateOrder::Ymd,
+            }),
+            name: p::opt_str(params, "table")?.map(str::to_owned),
+            columns,
+            add_id: params.get("addId").and_then(Json::as_bool),
+        })
+    }
+}
+
+/// The table name suggested for `path`: its name without the extension, cut to the engine's
+/// limit; `imported` when that leaves nothing.
+fn suggested_table_name(d: Dialect, path: &std::path::Path) -> String {
+    let stem = path.file_stem().map(|s| s.to_string_lossy().trim().to_owned()).unwrap_or_default();
+    let stem = d.name_with_suffix(&stem, "");
+    if stem.trim().is_empty() { "imported".to_owned() } else { stem }
+}
+
+/// `base`, or it with `_2`, `_3`, … after it (cut to the engine's limit), the first that none of
+/// `taken` is as the engine compares names.
+fn free_name(d: Dialect, base: &str, taken: &[String]) -> String {
+    let used = |n: &str| taken.iter().any(|t| ddl::name_key(d, t) == ddl::name_key(d, n));
+    let mut name = d.name_with_suffix(base, "");
+    let mut n = 1u32;
+    while used(&name) {
+        n = n.saturating_add(1);
+        name = d.name_with_suffix(base, &format!("_{n}"));
+    }
+    name
+}
+
+/// The file read for a new table: the read, what each column holds, and how it was read.
+struct NewRead {
+    read: FileRead,
+    scan: NewScan,
+    detected: Formats,
+    used: Formats,
+}
+
+/// Reads the file for a new table (on a blocking thread): first, when the caller did not say the
+/// decimal mark and the date order, the file's start to guess them, then the scan with them.
+async fn read_for_new_table(ask: &NewAsk, keep: usize) -> Result<NewRead, EngineError> {
+    let (path, kind, delimiter) = (ask.path.clone(), ask.kind, ask.delimiter);
+    let guessed = if ask.decimal.is_none() || ask.dates.is_none() {
+        let first = crate::transfers::blocking(move || read_file(&path, kind, delimiter, keep)).await?;
+        let first = first.map_err(|e| file_refused(&ask.path, &e))?;
+        formats_of(&first.sniffed, first.bom, kind)
+    } else {
+        Formats::default()
+    };
+    let read_as = core_read_as(&Formats { decimal: ask.decimal.unwrap_or(guessed.decimal), dates: ask.dates.unwrap_or(guessed.dates), ..guessed });
+    // The key columns the page chose, or (suggesting) the file's `id`.
+    let check = match &ask.columns {
+        Some(cols) => KeysToCheck { names: cols.iter().filter(|c| c.key && c.include).map(|c| c.from.clone()).collect(), id: false },
+        None => KeysToCheck { names: Vec::new(), id: true },
+    };
+    let (path, d) = (ask.path.clone(), ask.dialect);
+    let scanned = crate::transfers::blocking(move || scan_for_new_table(&path, kind, delimiter, keep, read_as, d, &check)).await?;
+    let (read, scan) = scanned.map_err(|e| file_refused(&ask.path, &e))?;
+    let detected = formats_of(&read.sniffed, read.bom, kind);
+    let mut used = detected.clone();
+    if let Some(d) = ask.delimiter {
+        used.delimiter = Some(char::from(d));
+    }
+    used.decimal = ask.decimal.unwrap_or(guessed.decimal);
+    used.dates = ask.dates.unwrap_or(guessed.dates);
+    Ok(NewRead { read, scan, detected, used })
+}
+
+/// The new table the page shows: the suggestion from the file, or the page's columns, with each
+/// included column's problem.
+fn plan_new_table(ask: &NewAsk, nr: &NewRead) -> Result<NewTable, EngineError> {
+    let d = ask.dialect;
+    let file = &nr.read.columns;
+    let id_key = ddl::name_key(d, "id");
+    let (mut columns, add_id) = match &ask.columns {
+        Some(given) => {
+            for c in given {
+                if !file.contains(&c.from) {
+                    return Err(bad(format!("`newColumns[].from`: the file has no column {:?}", c.from)));
+                }
+            }
+            let add_id = ask.add_id.unwrap_or_else(|| !given.iter().any(|c| c.key && c.include));
+            (given.clone(), add_id)
+        }
+        None => {
+            // The file's first `id` whose values can be a key is the key; else dbee adds its own.
+            let key = file.iter().enumerate().position(|(i, name)| {
+                ddl::name_key(d, name) == id_key
+                    && nr.scan.keys.get(i).copied().flatten() == Some(KeyCheck::Unique)
+                    && nr.scan.guesses.get(i).is_some_and(|g| ddl::key_fits(d, g))
+            });
+            let guesses: Vec<(dbee_core::formats::infer::ColumnGuess, bool)> = (0..file.len())
+                .map(|i| {
+                    let g = nr.scan.guesses.get(i).copied().unwrap_or(dbee_core::formats::infer::ColumnGuess {
+                        kind: dbee_core::formats::infer::Kind::Text,
+                        max_chars: 0,
+                        values: 0,
+                        nulls: 0,
+                    });
+                    (g, key == Some(i))
+                })
+                .collect();
+            let types = ddl::suggest(d, &guesses);
+            let mut names: Vec<String> = Vec::new();
+            for (i, header) in file.iter().enumerate() {
+                let base = header.trim();
+                let base = if base.is_empty() { format!("column_{}", i.saturating_add(1)) } else { base.to_owned() };
+                let name = free_name(d, &base, &names);
+                names.push(name);
+            }
+            let columns = file
+                .iter()
+                .zip(names)
+                .zip(types)
+                .enumerate()
+                .map(|(i, ((from, name), r#type))| NewColumn { from: from.clone(), name, r#type, key: key == Some(i), include: true, problem: None })
+                .collect();
+            (columns, key.is_none())
+        }
+    };
+    let included: Vec<String> = columns.iter().filter(|c| c.include).map(|c| c.name.clone()).collect();
+    let id_name = if included.iter().any(|n| ddl::name_key(d, n) == id_key) { free_name(d, "dbee_id", &included) } else { "id".to_owned() };
+    // Each included column's own problem: a name met before (or the added id's), a key whose
+    // values repeat or are missing.
+    let mut seen: Vec<String> = if add_id { vec![ddl::name_key(d, &id_name)] } else { Vec::new() };
+    for c in columns.iter_mut().filter(|c| c.include) {
+        let k = ddl::name_key(d, &c.name);
+        c.problem = if seen.contains(&k) {
+            let how = match d {
+                Dialect::Postgres => "",
+                Dialect::MySql => ", as the database compares names (case does not count)",
+                Dialect::Sqlite => ", as the database compares names (the case of A to Z does not count)",
+            };
+            Some(ColumnProblem { code: "nameTwice".into(), message: format!("Another column is named {}{how}.", c.name) })
+        } else if c.key && !add_id {
+            let at = file.iter().position(|f| *f == c.from);
+            match at.and_then(|i| nr.scan.keys.get(i).copied().flatten()) {
+                Some(KeyCheck::Twice { row }) => Some(ColumnProblem {
+                    code: "keyNotUnique".into(),
+                    message: format!("Row {row} repeats a value of {}: a key's values must all differ.", c.from),
+                }),
+                Some(KeyCheck::Empty { row }) => Some(ColumnProblem {
+                    code: "keyNotUnique".into(),
+                    message: format!("Row {row} has no value for {}: a key needs one in every row.", c.from),
+                }),
+                Some(KeyCheck::Unique) | None => None,
+            }
+        } else {
+            None
+        };
+        seen.push(k);
+    }
+    Ok(NewTable {
+        name: ask.name.clone().filter(|n| !n.trim().is_empty()).unwrap_or_else(|| suggested_table_name(d, &ask.path)),
+        columns,
+        add_id,
+        id_name,
+        type_choices: ddl::type_choices(d).iter().map(|t| (*t).to_owned()).collect(),
+    })
+}
+
+/// The included columns of `nt` as the engine's statements take them, each with its file column.
+fn new_columns_of(d: Dialect, nt: &NewTable, file: &[String]) -> (Vec<ddl::NewColumn>, Vec<(ColumnInfo, usize)>) {
+    let mut ddl_columns = Vec::new();
+    let mut fed = Vec::new();
+    for c in nt.columns.iter().filter(|c| c.include) {
+        let Some(at) = file.iter().position(|f| *f == c.from) else { continue };
+        let column = ddl::NewColumn { name: c.name.clone(), type_sql: c.r#type.clone(), key: c.key && !nt.add_id };
+        fed.push((ddl::column_info(d, &column), at));
+        ddl_columns.push(column);
+    }
+    (ddl_columns, fed)
+}
+
+/// The job of `schema.importNewTable`: the file read and the table planned as the preview plans
+/// it (a column's problem refuses the import, as `badMapping`), then the table made and filled in
+/// one import ([`dbee_transfer::import::import_rows`]).
+async fn new_table_job(
+    open: impl std::future::Future<Output = Result<Arc<dyn dbee_driver::Connection>, crate::transfers::side::SideError>> + Send,
+    ask: NewAsk,
+    stop: Arc<crate::jobs::Stop>,
+    progress: Arc<dbee_driver::transfer::Progress>,
+    catalog: Arc<std::sync::Mutex<Option<dbee_core::Catalog>>>,
+) -> Result<Json, EngineError> {
+    use dbee_transfer::import::{ImportFailed, ImportPlan, SameKey as Same, import_rows};
+    let d = ask.dialect;
+    let nr = read_for_new_table(&ask, PREVIEW_ROWS).await?;
+    if let Some(e) = &nr.read.error {
+        return Err(file_refused(&ask.path, e));
+    }
+    let nt = plan_new_table(&ask, &nr)?;
+    if let Some(c) = nt.columns.iter().find(|c| c.include && c.name.trim().is_empty()) {
+        return Err(bad(format!("the column from {:?} has no name", c.from)));
+    }
+    if let Some((c, p)) = nt.columns.iter().find_map(|c| c.problem.as_ref().map(|p| (c, p))) {
+        return Err(TransferError::BadMapping { column: c.name.clone(), why: p.code.clone() }.into_error(p.message.clone()));
+    }
+    let (ddl_columns, fed) = new_columns_of(d, &nt, &nr.read.columns);
+    if fed.is_empty() {
+        return Err(TransferError::NoColumns { file_columns: nr.read.columns.clone() }.into_error("No column of the file is included.".to_owned()));
+    }
+    let table = TableRef { schema: ask.schema.clone(), name: nt.name.clone() };
+    let create = ddl::create_table(d, &table, &ddl_columns, nt.add_id.then_some(nt.id_name.as_str()))
+        .map_err(|e| bad(format!("the new table cannot be written as SQL: {e}")))?;
+    let key: Vec<usize> = if nt.add_id { Vec::new() } else { ddl_columns.iter().enumerate().filter(|(_, c)| c.key).map(|(i, _)| i).collect() };
+    let plan = ImportPlan {
+        create: Some(create),
+        path: ask.path.clone(),
+        kind: ask.kind,
+        delimiter: ask.delimiter.or((ask.kind == FileKind::Csv).then(|| nr.read.sniffed.delimiter.byte())),
+        read_as: core_read_as(&nr.used),
+        table: table.clone(),
+        file_columns: nr.read.columns.clone(),
+        refuse_nul: d.literal("\0").is_err(),
+        columns: fed,
+        key,
+        same_key: Same::Stop,
+    };
+    let conn = open.await.map_err(|e| db_failed(&e.into_db_error()))?;
+    let gate = dbee_driver::ApplyGate::default();
+    let canceller = conn.canceller();
+    let outcome = {
+        let mut run = std::pin::pin!(import_rows(&conn, &plan, &gate, &progress));
+        tokio::select! {
+            r = &mut run => r,
+            () = async {
+                stop.stopped().await;
+                if gate.cancel() {
+                    let _ = canceller.cancel().await;
+                }
+                std::future::pending::<()>().await
+            } => Err(ImportFailed::Cancelled),
+        }
+    };
+    let (counts, _) = outcome.map_err(|f| new_table_failed(&table, &ask.path, f))?;
+    // The catalog with the new table, read on this connection (a failed read leaves it to a refresh).
+    if let Ok(Ok(read)) = tokio::time::timeout(CATALOG_READ, conn.load_catalog()).await
+        && let Ok(mut slot) = catalog.lock()
+    {
+        *slot = Some(read);
+    }
+    drop(conn);
+    Ok(json!({
+        "table": table.name,
+        "schema": table.schema,
+        "inserted": counts.inserted,
+        "updated": 0,
+        "skipped": 0,
+        "rows": counts.inserted,
+        "warnings": [],
+    }))
+}
+
+/// The longest the job of an import into a new table reads the catalog after it.
+const CATALOG_READ: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// An import into a new table that failed, as `schema.importNewTable` answers it: the table is
+/// not there (rolled back, or dropped again), unless it could not be dropped, which the message
+/// says.
+fn new_table_failed(table: &TableRef, path: &std::path::Path, f: dbee_transfer::import::ImportFailed) -> EngineError {
+    use dbee_transfer::import::ImportFailed as F;
+    match f {
+        F::SameKey { row, line, key } => {
+            let named: serde_json::Map<String, Json> = key.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
+            let words: Vec<String> = key.iter().map(|(k, v)| format!("{k} {}", v.as_deref().unwrap_or("NULL"))).collect();
+            TransferError::SameKey { row, line: Some(line), key: Json::Object(named) }
+                .into_error(format!("Row {row}: an earlier row has {} too, and a key's values must all differ. No table was made.", words.join(", ")))
+        }
+        F::NotDropped { first, error } => {
+            let base = new_table_failed(table, path, *first);
+            let message = format!("{base} The new table {} could not be dropped again ({error}): drop it by hand.", table.display());
+            EngineError::Db { code: base.code(), message, data: base.data() }
+        }
+        other => import_failed_of(&table.display(), path, other),
+    }
 }
 
 /// Opens or focuses the import tab into `into`: `{tab}`.
@@ -764,11 +1184,18 @@ fn preview(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
     if s.fakes.is_some() {
         return Err(comes_later());
     }
-    // Files in other encodings, and the preview of a new table, are read in later versions.
+    // Files in other encodings are read in later versions.
     if p::opt_str(params, "encoding")?.is_some_and(|e| e != "utf-8") {
         return Err(comes_later());
     }
-    let ImportInto::Table(table) = &import.into else { return Err(comes_later()) };
+    let table = match &import.into {
+        ImportInto::Table(t) => t,
+        ImportInto::NewTable { schema } => {
+            let dialect = s.state.dialect(Which::Id(import.connection));
+            let ask = NewAsk::of(params, dialect, schema, &path)?;
+            return new_table_preview(s, tab, import.connection, ask, keep);
+        }
+    };
     let delimiter = match p::opt_str(params, "delimiter")? {
         None => None,
         Some(d) => Some(
@@ -950,6 +1377,137 @@ async fn preview_job(
         same_key: None,
         new_table: None,
         rows,
+    })
+}
+
+/// `import.preview` on a new-table tab: its job, which stores the draft on the tab as the
+/// preview into a table does.
+fn new_table_preview(s: &mut Session, tab: TabId, connection: ConnectionId, ask: NewAsk, keep: usize) -> Result<Outcome, EngineError> {
+    let seq = PREVIEW_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed).saturating_add(1);
+    let stop = Arc::new(crate::jobs::Stop::default());
+    let open = crate::transfers::side::open_side_connection(s, connection, dbee_driver::Purpose::Transfer, Arc::clone(&stop))?;
+    let stopped = Arc::clone(&stop);
+    let job = s.spawn_stoppable_job("import.preview", stop, async move {
+        let r = tokio::select! {
+            r = new_preview_job(open, ask, seq, keep) => r,
+            () = stopped.stopped() => Err(crate::transfers::cancelled()),
+        };
+        let apply: crate::Apply = Box::new(move |s: &mut Session| {
+            let draft = r?;
+            let answer = serde_json::to_value(&draft).map_err(|e| EngineError::Internal { id: "import.preview".into(), msg: e.to_string() })?;
+            if let Some(Tab::Import(i)) = s.state.tab_mut(tab)
+                && i.seq == draft.seq
+            {
+                i.draft = Some(Arc::new(draft));
+            }
+            Ok(answer)
+        });
+        apply
+    });
+    if let Some(Tab::Import(i)) = s.state.tab_mut(tab) {
+        i.previewing = Some(job);
+        i.seq = seq;
+    }
+    Ok(Outcome::Started(job))
+}
+
+/// The preview of a new table: the file read and scanned, the table planned, and the first rows
+/// converted for the chosen types and stored in a temporary table of those types on a side
+/// connection (left out while a column's name is met twice or empty: the server would refuse the
+/// table). `rows` hold one value per file column, as stored; NULL for a column left out.
+async fn new_preview_job(
+    open: impl std::future::Future<Output = Result<Arc<dyn dbee_driver::Connection>, crate::transfers::side::SideError>> + Send,
+    ask: NewAsk,
+    seq: u64,
+    keep: usize,
+) -> Result<ImportDraft, EngineError> {
+    let d = ask.dialect;
+    let nr = read_for_new_table(&ask, keep).await?;
+    let nt = plan_new_table(&ask, &nr)?;
+    let bytes = std::fs::metadata(&ask.path).map(|m| m.len()).unwrap_or(0);
+    let mut encoding = if nr.read.bom { EncodingFound::Utf8Bom } else { EncodingFound::Utf8 };
+    let mut problems = Vec::new();
+    if let Some(e) = &nr.read.error {
+        if e.kind == dbee_core::formats::read::ReadErrorKind::NotUtf8 {
+            encoding = EncodingFound::NotUtf8 { line: e.line, byte: e.byte };
+        } else {
+            problems.push(CellProblem {
+                row: e.row.unwrap_or(nr.read.records.saturating_add(1)),
+                line: Some(e.line),
+                byte: Some(e.byte),
+                column: String::new(),
+                message: e.what(),
+            });
+        }
+    }
+    let (ddl_columns, fed) = new_columns_of(d, &nt, &nr.read.columns);
+    let fed_refs: Vec<(&ColumnInfo, usize)> = fed.iter().map(|(c, i)| (c, *i)).collect();
+    let (values, converted_problems) = converted(&nr.read.rows, &fed_refs, core_read_as(&nr.used));
+    problems.extend(converted_problems.into_iter().map(|p| CellProblem {
+        row: p.row,
+        line: p.line,
+        byte: None,
+        column: p.column,
+        message: p.message,
+    }));
+    let can_make =
+        nt.columns.iter().filter(|c| c.include).all(|c| !c.name.trim().is_empty() && c.problem.as_ref().is_none_or(|p| p.code != "nameTwice"));
+    let mut stored_rows = values.clone();
+    if can_make && !fed.is_empty() && !values.is_empty() {
+        let conn = open.await.map_err(|e| db_failed(&e.into_db_error()))?;
+        let columns: Vec<&ColumnInfo> = fed.iter().map(|(c, _)| c).collect();
+        let stored = preview_new_on(&conn, &ask.schema, &ddl_columns, &columns, &values).await.map_err(|e| db_failed(&e))?;
+        drop(conn);
+        for (i, column, message) in stored.refused {
+            if let Some((row, line, _)) = nr.read.rows.get(i)
+                && problems.len() < dbee_transfer::import::MAX_PROBLEMS
+            {
+                problems.push(CellProblem { row: *row, line: Some(*line), byte: None, column: column.unwrap_or_default(), message });
+            }
+        }
+        stored_rows = stored.rows;
+    }
+    problems.sort_by_key(|p| p.row);
+    problems.truncate(dbee_transfer::import::MAX_PROBLEMS);
+    let width = nr.read.columns.len();
+    let rows = stored_rows
+        .into_iter()
+        .map(|stored| {
+            let mut row: Vec<Option<String>> = vec![None; width];
+            for ((_, at), v) in fed.iter().zip(stored) {
+                if let Some(slot) = row.get_mut(*at)
+                    && slot.is_none()
+                {
+                    *slot = v;
+                }
+            }
+            row
+        })
+        .collect();
+    let first = nr.read.rows.first().map(|(_, _, v)| v.clone()).unwrap_or_default();
+    Ok(ImportDraft {
+        seq,
+        path: ask.path.clone(),
+        bytes,
+        format: match ask.kind {
+            FileKind::Csv => FileFormat::Csv,
+            FileKind::Json => FileFormat::Json,
+            FileKind::Jsonl => FileFormat::Jsonl,
+        },
+        detected: nr.detected.clone(),
+        used: nr.used.clone(),
+        file_columns: nr
+            .read
+            .columns
+            .iter()
+            .enumerate()
+            .map(|(index, name)| FileColumn { index, name: name.clone(), example: first.get(index).and_then(|v| v.text()).map(str::to_owned) })
+            .collect(),
+        encoding,
+        scan: Scan { records: Some(nr.read.records), complete: nr.read.complete && nr.read.error.is_none(), problems },
+        new_table: Some(nt),
+        rows,
+        ..ImportDraft::default()
     })
 }
 

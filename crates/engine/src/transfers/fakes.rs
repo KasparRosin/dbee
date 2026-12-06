@@ -1171,6 +1171,13 @@ fn warning(code: WarningCode) -> Warning {
         WarningCode::SessionSettingsUnknown => {
             return Warning { code, object: None, message: "Some of the tab's settings could not be read; the query ran again without them.".into() };
         }
+        WarningCode::ZoneNotNamed => {
+            return Warning {
+                code,
+                object: None,
+                message: "The values are in the server's own time zone (SYSTEM), which the file cannot name: load it on a session in that zone, or TIMESTAMP values may load as other instants.".into(),
+            };
+        }
     };
     Warning { code, object: Some(object.into()), message: message.into() }
 }
@@ -1410,6 +1417,7 @@ fn remap(draft: &mut ImportDraft, params: &Json) -> Result<(), EngineError> {
                         r#type: p::str(c, "type")?.into(),
                         key: p::bool_or(c, "key", false)?,
                         include: p::bool_or(c, "include", true)?,
+                        problem: None,
                     })
                 })
                 .collect::<Result<_, EngineError>>()?;
@@ -1537,7 +1545,7 @@ fn canned_draft(name: &str, s: &Session) -> ImportDraft {
                 columns: file
                     .iter()
                     .zip(types)
-                    .map(|(f, t)| NewColumn { from: (*f).into(), name: (*f).into(), r#type: t.into(), key: *f == "id", include: true })
+                    .map(|(f, t)| NewColumn { from: (*f).into(), name: (*f).into(), r#type: t.into(), key: *f == "id", include: true, problem: None })
                     .collect(),
                 add_id: false,
                 id_name: "id".into(),

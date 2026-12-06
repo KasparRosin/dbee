@@ -16,8 +16,22 @@ pub const BATCH_ROWS: usize = 1000;
 pub const BATCH_BYTES: usize = 1024 * 1024;
 /// The name of the preview's temporary table.
 pub const PREVIEW_TABLE: &str = "dbee_preview";
-/// The preview table's column that keeps the file's order.
+/// The preview table's column that keeps the file's order, unless a column has that name
+/// ([`seq_name`]).
 pub const PREVIEW_SEQ: &str = "dbee_seq";
+
+/// The name of the preview table's order column: [`PREVIEW_SEQ`], or it with `_1`, `_2`, … after
+/// it, the first that none of `names` is as the engine compares names.
+pub fn seq_name(d: Dialect, names: &[&str]) -> String {
+    let taken = |candidate: &str| names.iter().any(|n| crate::ddl::name_key(d, n) == crate::ddl::name_key(d, candidate));
+    let mut candidate = PREVIEW_SEQ.to_owned();
+    let mut n = 0u32;
+    while taken(&candidate) {
+        n = n.saturating_add(1);
+        candidate = format!("{PREVIEW_SEQ}_{n}");
+    }
+    candidate
+}
 
 /// One row's values, one per column, `None` for NULL.
 pub type Row = Vec<Option<String>>;
@@ -240,8 +254,8 @@ pub fn preview_table(d: Dialect, schema: &str) -> Result<String, ImportSqlError>
 
 /// The statements that make the preview's temporary table: the target's `columns` with their
 /// types and no default, constraint, identity or sequence (so filling it takes no sequence
-/// value), and [`PREVIEW_SEQ`] first; any left from before is dropped first.
-pub fn preview_create(d: Dialect, table: &TableRef, columns: &[&ColumnInfo]) -> Result<Vec<String>, ImportSqlError> {
+/// value), and the order column `seq` ([`seq_name`]) first; any left from before is dropped first.
+pub fn preview_create(d: Dialect, table: &TableRef, columns: &[&ColumnInfo], seq: &str) -> Result<Vec<String>, ImportSqlError> {
     if columns.is_empty() {
         return Err(ImportSqlError::Empty);
     }
@@ -262,31 +276,38 @@ pub fn preview_create(d: Dialect, table: &TableRef, columns: &[&ColumnInfo]) -> 
     let selected: Vec<String> = names.iter().map(|n| format!("{TARGET}.{n}")).collect();
     Ok(vec![
         preview_drop(d, &table.schema)?,
-        format!("{create} SELECT 0 AS {}, {} FROM {} AS {TARGET} WHERE 1 = 0{nulls}", d.ident(PREVIEW_SEQ)?, selected.join(", "), d.table(table)?),
+        format!("{create} SELECT 0 AS {}, {} FROM {} AS {TARGET} WHERE 1 = 0{nulls}", d.ident(seq)?, selected.join(", "), d.table(table)?),
     ])
 }
 
-/// One row into the preview's table: `seq` and the row's values for `columns` (a subset of the
-/// table's, so one cell can be tried alone).
-pub fn preview_insert(d: Dialect, schema: &str, seq: u64, columns: &[&ColumnInfo], row: &[Option<String>]) -> Result<String, ImportSqlError> {
+/// One row into the preview's table: its number `n` in the order column `seq` and the row's values
+/// for `columns` (a subset of the table's, so one cell can be tried alone).
+pub fn preview_insert(
+    d: Dialect,
+    schema: &str,
+    seq: &str,
+    n: u64,
+    columns: &[&ColumnInfo],
+    row: &[Option<String>],
+) -> Result<String, ImportSqlError> {
     if row.len() != columns.len() {
         return Err(ImportSqlError::Width { row: 0 });
     }
-    let mut names = vec![d.ident(PREVIEW_SEQ)?];
+    let mut names = vec![d.ident(seq)?];
     names.extend(self::names(d, columns)?);
-    let mut values = vec![seq.to_string()];
+    let mut values = vec![n.to_string()];
     for (c, v) in columns.iter().zip(row) {
         values.push(cell(d, c, v.as_deref(), 0)?);
     }
     Ok(format!("INSERT INTO {} ({}) VALUES ({})", preview_table(d, schema)?, names.join(", "), values.join(", ")))
 }
 
-/// The preview's rows as the server stored them, in the file's order.
-pub fn preview_select(d: Dialect, schema: &str, columns: &[&ColumnInfo]) -> Result<String, ImportSqlError> {
+/// The preview's rows as the server stored them, in the file's order (the order column `seq`).
+pub fn preview_select(d: Dialect, schema: &str, seq: &str, columns: &[&ColumnInfo]) -> Result<String, ImportSqlError> {
     if columns.is_empty() {
         return Err(ImportSqlError::Empty);
     }
-    Ok(format!("SELECT {} FROM {} ORDER BY {}", names(d, columns)?.join(", "), preview_table(d, schema)?, d.ident(PREVIEW_SEQ)?))
+    Ok(format!("SELECT {} FROM {} ORDER BY {}", names(d, columns)?.join(", "), preview_table(d, schema)?, d.ident(seq)?))
 }
 
 /// Drops the preview's table if it is there.

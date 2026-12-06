@@ -255,7 +255,7 @@ fn written_format(
             if sql_table.trim().is_empty() || sql_table.contains('\0') {
                 return Err(bad("`sqlTable` names the table the INSERTs write into"));
             }
-            Format::Sql { dialect, table: sql_table.to_owned(), columns, literals: false, plainly: false }
+            Format::Sql { dialect, table: sql_table.to_owned(), columns, literals: false, head: String::new() }
         }
         _ => Format::Csv(csv),
     })
@@ -318,7 +318,7 @@ async fn export_table(
     progress: Arc<Progress>,
 ) -> Result<Json, EngineError> {
     let conn = open.await.map_err(|e| db_failed(&e.into_db_error()))?;
-    let (part, written) = stream_into(&conn, &sql, part, format, &stop, progress).await?;
+    let (part, written) = stream_into(&conn, &sql, part, format, &stop, progress, ReadIn::Plainly).await?;
     drop(conn);
     let path = finish(part).await?;
     Ok(json!({ "path": path, "rows": written.rows, "bytes": written.bytes, "scope": "all", "warnings": renamed(&written) }))
@@ -337,19 +337,24 @@ async fn stream_into(
     format: Format,
     stop: &Arc<Stop>,
     progress: Arc<Progress>,
+    read_in: ReadIn,
 ) -> Result<(PartFile, Written), EngineError> {
     // SQLite's values each keep a type of their own, whatever their column declares: in SQL each
     // is written as the literal of its own type, which the driver gives.
     let format = match format {
         Format::Sql { dialect, table, columns, .. } => {
-            Format::Sql { dialect, table, columns, literals: dialect == dbee_sql::Dialect::Sqlite, plainly: true }
+            let head = match read_in {
+                ReadIn::Plainly => {
+                    print_plainly(conn, dialect, stop).await?;
+                    if dialect == dbee_sql::Dialect::MySql { dbee_sql::export::MYSQL_FILE_HEAD.to_owned() } else { String::new() }
+                }
+                ReadIn::AsTheTab { head } => head,
+            };
+            Format::Sql { dialect, table, columns, literals: dialect == dbee_sql::Dialect::Sqlite, head }
         }
         other => other,
     };
     let literals = matches!(format, Format::Sql { literals: true, .. });
-    if let Format::Sql { dialect, .. } = &format {
-        print_plainly(conn, *dialect, stop).await?;
-    }
     write_from(part, format, stop, progress, |out| {
         let rows = if literals { conn.stream_literals(sql, out) } else { conn.stream(sql, out) };
         stoppable(conn.canceller(), rows, stop)
@@ -357,7 +362,51 @@ async fn stream_into(
     .await
 }
 
-/// Sets how `conn`'s session prints values for a SQL file, after any settings a re-run copied:
+/// How the session that reads an export's rows prints them for a SQL file.
+enum ReadIn {
+    /// dbee's own read of a table: printed plainly ([`print_plainly`]), and the file says so.
+    Plainly,
+    /// A re-run of the tab's statement: in exactly the session the tab had, nothing set that could
+    /// change what the statement selects or computes; the file starts with `head`
+    /// ([`rerun_head`]).
+    AsTheTab { head: String },
+}
+
+/// What a re-run's SQL file starts with so that a loader reads its values as the tab's session
+/// printed them, read from the re-run's session after the tab's settings were copied: MySQL's
+/// time zone (none, and a [`WarningCode::ZoneNotNamed`] warning, when it is the server's
+/// `SYSTEM` zone, which a loader elsewhere cannot know); Postgres's `DateStyle` and
+/// `IntervalStyle`. Its float digits stay the tab's: the file holds what the tab printed.
+async fn rerun_head(
+    conn: &Arc<dyn dbee_driver::Connection>,
+    dialect: dbee_sql::Dialect,
+    stop: &Arc<Stop>,
+) -> Result<(String, Option<Warning>), EngineError> {
+    let read = |sql: &'static str| async move {
+        let r = stoppable(conn.canceller(), conn.run_untyped(sql, SETTINGS_LIMITS), stop).await.map_err(|e| db_failed(&e))?;
+        Ok::<Vec<Option<String>>, EngineError>(r.rows.into_iter().next().unwrap_or_default())
+    };
+    let words = |e: dbee_sql::SqlError| EngineError::Internal { id: "query.export".into(), msg: e.to_string() };
+    match dialect {
+        dbee_sql::Dialect::MySql => {
+            let zone = read("SELECT @@session.time_zone").await?.into_iter().next().flatten().unwrap_or_default();
+            if zone.is_empty() || zone.eq_ignore_ascii_case("SYSTEM") {
+                let message = "The values are in the server's own time zone (SYSTEM), which the file cannot name: load it on a session in that zone, or TIMESTAMP values may load as other instants.".to_owned();
+                return Ok((String::new(), Some(Warning { code: WarningCode::ZoneNotNamed, object: None, message })));
+            }
+            Ok((dbee_sql::export::mysql_zone_head(&zone).map_err(words)?, None))
+        }
+        dbee_sql::Dialect::Postgres => {
+            let row = read("SELECT current_setting('DateStyle'), current_setting('IntervalStyle')").await?;
+            let mut it = row.into_iter().map(Option::unwrap_or_default);
+            let (date_style, interval_style) = (it.next().unwrap_or_default(), it.next().unwrap_or_default());
+            Ok((dbee_sql::export::postgres_style_head(&date_style, &interval_style).map_err(words)?, None))
+        }
+        dbee_sql::Dialect::Sqlite => Ok((String::new(), None)),
+    }
+}
+
+/// Sets how `conn`'s session prints values for a SQL file read by dbee itself (never a re-run):
 /// Postgres in ISO style (`DateStyle`, which every loader's `DateStyle` reads back, and
 /// `IntervalStyle`) with every float digit kept (`extra_float_digits`); MySQL and MariaDB in UTC,
 /// which the file's first line gives its loader ([`dbee_sql::export::MYSQL_FILE_HEAD`]), so a
@@ -822,7 +871,7 @@ async fn write_several(
             Some(part) => part,
             None => PartFile::create(&t.path, force, allowed).map_err(|e| part_failed(&t.path, e))?,
         };
-        parts.push(stream_into(&conn, &t.sql, part, t.format.clone(), stop, Arc::clone(progress)).await?);
+        parts.push(stream_into(&conn, &t.sql, part, t.format.clone(), stop, Arc::clone(progress), ReadIn::Plainly).await?);
         progress.items_done.fetch_add(1, std::sync::atomic::Ordering::Release);
     }
     progress.set_object(None);
@@ -1532,7 +1581,17 @@ async fn export_rerun(
     if stop.is_set() {
         return Err(cancelled());
     }
-    let (part, written) = stream_into(&conn, &job.statement, part, format, &stop, progress).await.map_err(|e| refused_write(e, job.shown))?;
+    // The re-run reads in the tab's session as copied: its SQL file says how to read the values.
+    let read_in = match &format {
+        Format::Sql { dialect, .. } => {
+            let (head, warning) = rerun_head(&conn, *dialect, &stop).await?;
+            warnings.extend(warning);
+            ReadIn::AsTheTab { head }
+        }
+        _ => ReadIn::Plainly,
+    };
+    let (part, written) =
+        stream_into(&conn, &job.statement, part, format, &stop, progress, read_in).await.map_err(|e| refused_write(e, job.shown))?;
     drop(conn);
     let path = finish(part).await?;
     warnings.extend(renamed(&written));
