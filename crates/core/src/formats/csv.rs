@@ -244,10 +244,11 @@ impl<R: Read> CsvReader<R> {
         };
         let mut text = Taken::new(max);
         if self.input.peek()? == Some(b'"') {
+            let (line, byte) = self.input.place();
             self.input.next(row)?;
             loop {
                 match self.input.next(row)? {
-                    None => return Err(self.input.error(row, ReadErrorKind::OpenQuote)),
+                    None => return Err(ReadError { row, line, byte, kind: ReadErrorKind::OpenQuote }),
                     Some(b'"') if self.input.peek()? == Some(b'"') => {
                         self.input.next(row)?;
                         if !text.push(b'"') {
@@ -495,8 +496,11 @@ mod tests {
         );
         assert!(!CsvReader::new(&b"a\n1\n"[..], b',', ReadLimits::FILE).unwrap().bom());
         // An open quote, text after a closing quote: where they are.
+        // An open quote is where its field starts, not where the file ends.
         let e = read_all(b"a,b\n1,\"open\n", b',', ReadLimits::FILE).unwrap_err();
-        assert_eq!((e.row, e.line, e.kind), (Some(1), 3, ReadErrorKind::OpenQuote));
+        assert_eq!((e.row, e.line, e.byte, e.kind), (Some(1), 2, 3, ReadErrorKind::OpenQuote));
+        let e = read_all(b"a,b\n1,2\n3,\"open\nmore\nlines", b',', ReadLimits::FILE).unwrap_err();
+        assert_eq!((e.row, e.line, e.byte, e.kind), (Some(2), 3, 3, ReadErrorKind::OpenQuote));
         let e = read_all(b"a,b\n1,2\n3,\"x\"y\n", b',', ReadLimits::FILE).unwrap_err();
         assert_eq!((e.row, e.line, e.byte, e.kind), (Some(2), 3, 6, ReadErrorKind::AfterQuote));
         // Not UTF-8: the line and the byte.

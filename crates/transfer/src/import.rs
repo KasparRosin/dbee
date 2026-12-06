@@ -318,10 +318,11 @@ pub fn read_file_seeing(
     Ok(out)
 }
 
-/// A reader that could not start: a byte that is not UTF-8 is what the file holds, kept as
-/// [`FileRead::error`] with no columns; any other failure is the file's error.
+/// A reader that could not start: a byte that is not UTF-8, or a UTF-8 character the file's end
+/// cuts, is what the file holds, kept as [`FileRead::error`] with no columns; any other failure is
+/// the file's error.
 fn not_utf8(e: ReadError, mut out: FileRead) -> Result<FileRead, ReadError> {
-    if e.kind != ReadErrorKind::NotUtf8 {
+    if !matches!(e.kind, ReadErrorKind::NotUtf8 | ReadErrorKind::Cut("UTF-8")) {
         return Err(e);
     }
     out.error = Some(e);

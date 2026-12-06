@@ -303,10 +303,22 @@ pub(crate) fn ended(app: &mut DbeeApp, ending: &Ending, result: Result<Json, Eng
             Some(FAILED_COMMIT) => app.notice_again(Kind::Error, failed(FAILED_COMMIT)),
             _ => app.notice_again(Kind::Success, Words::from(done).name(ending.connection.as_str())),
         },
-        // The engine ended the transaction as answered before it stopped the transfer: said
-        // first, then that the connection stayed.
+        // The engine ended the transaction before it stopped the transfer: how (`ended`, and
+        // `note` as a close that went through says it) first, then that the connection stayed.
         Err(e) if e.code() == STILL_STOPPING => {
-            let text = Words::from(done).name(ending.connection.as_str()).plain(". ").plain(crate::app::notice_text(&e));
+            let data = e.data();
+            let stayed = crate::app::notice_text(&e);
+            let how = match (data["ended"].as_str(), data["note"].as_str()) {
+                (_, Some(NO_TRANSACTION)) => None,
+                (_, Some(FAILED_COMMIT)) => Some(Words::from(failed(FAILED_COMMIT).trim_end_matches('.').to_owned())),
+                (Some("rollback"), _) => Some(Words::from("Rolled back on ").name(ending.connection.as_str())),
+                (Some("commit"), _) => Some(Words::from("Committed on ").name(ending.connection.as_str())),
+                _ => Some(Words::from(done).name(ending.connection.as_str())),
+            };
+            let text = match how {
+                Some(how) => how.plain(". ").plain(stayed),
+                None => Words::from(stayed),
+            };
             app.notice_again(Kind::Error, text);
         }
         Err(e) => app.notice_again(Kind::Error, failed(&reason(&e))),
@@ -913,7 +925,7 @@ fn import_database(app: &mut DbeeApp, ctx: &egui::Context) {
             }
             Err(e) => {
                 if let Some(Dialog::ImportDatabase(form)) = app.view.dialog.as_mut() {
-                    form.inspected(&path.display().to_string(), schema.as_deref(), &Err(e));
+                    form.inspected(&path.display().to_string(), schema.as_deref(), None, &Err(e));
                 }
             }
         }
@@ -956,7 +968,7 @@ fn import_database(app: &mut DbeeApp, ctx: &egui::Context) {
             // anything changed opens the dialog again with it ([`import_refused`]).
             Ok(Some(job)) if params["into"] == "replace" && params.get("schema").is_some() => {
                 if let Some(Dialog::ImportDatabase(form)) = app.view.dialog.take() {
-                    app.view.sent_import = Some((job, form));
+                    app.view.sent_import.push((job, form));
                 }
             }
             Ok(_) => app.view.dialog = None,
@@ -975,15 +987,17 @@ fn import_database(app: &mut DbeeApp, ctx: &egui::Context) {
 
 /// `database.inspectFile`, run with `params`, answered `result`: the import dialog takes it when
 /// it still names that file. `true` when the answer was the dialog's.
-pub(crate) fn inspected(app: &mut DbeeApp, params: &Json, result: &Result<Json, EngineError>) -> bool {
+pub(crate) fn inspected(app: &mut DbeeApp, params: &Json, job: Option<JobId>, result: &Result<Json, EngineError>) -> bool {
     let Some(Dialog::ImportDatabase(form)) = app.view.dialog.as_mut() else { return false };
-    form.inspected(params["path"].as_str().unwrap_or_default(), params["schema"].as_str(), result);
+    form.inspected(params["path"].as_str().unwrap_or_default(), params["schema"].as_str(), job, result);
     true
 }
 
 /// The errors a replace of rows ends with before anything changed, which its dialog shows: the
 /// file or the catalog refused (`replaceRefused`, but `rowsKept`, found after the rows went and
-/// rolled back), a statement the import does not run (`dumpRefused`), a file cut short.
+/// rolled back), a statement the import does not run (`dumpRefused`), a file cut short. Any
+/// other code, one the engine adds later among them, is a failure notice in the engine's words:
+/// the dialog comes back only for what is known to have changed nothing.
 fn refused_before_any_change(code: &str, data: &Json) -> bool {
     match code {
         "replaceRefused" => data["whatToDo"]["code"] != "rowsKept",
@@ -996,11 +1010,8 @@ fn refused_before_any_change(code: &str, data: &Json) -> bool {
 /// dialog again, as it was, with the refusal in the engine's words above the buttons, when no
 /// other dialog shows. `true` when it did; the form kept for the job is dropped either way.
 pub(crate) fn import_refused(app: &mut DbeeApp, job: Option<JobId>, result: &Result<Json, EngineError>) -> bool {
-    let Some((sent, _)) = &app.view.sent_import else { return false };
-    if job != Some(*sent) {
-        return false;
-    }
-    let Some((_, mut form)) = app.view.sent_import.take() else { return false };
+    let Some(at) = app.view.sent_import.iter().position(|(sent, _)| job == Some(*sent)) else { return false };
+    let (_, mut form) = app.view.sent_import.swap_remove(at);
     let Err(e) = result else { return false };
     let data = e.data();
     if app.view.dialog.is_some() || !refused_before_any_change(e.code(), &data) {
@@ -1011,6 +1022,7 @@ pub(crate) fn import_refused(app: &mut DbeeApp, job: Option<JobId>, result: &Res
     let what = data["whatToDo"]["message"].as_str().map(str::trim).filter(|w| !w.is_empty() && !why.starts_with(*w)).map(str::to_owned);
     form.refusal = Some((why, what));
     form.refusal_new = true;
+    form.ask_again();
     app.view.dialog = Some(Dialog::ImportDatabase(form));
     true
 }
@@ -1302,6 +1314,70 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    /// A close whose transfer was still stopping says how the engine ended the transaction, from
+    /// its `ended` and `note`, before the engine's words that the connection stayed.
+    #[test]
+    fn a_close_still_stopping_says_how_the_transaction_ended() {
+        let home = temp_home(None, None);
+        let options = SessionOptions {
+            config_dir: Some(home.home.join("config")),
+            secrets: Some(Arc::new(MemoryStore::default())),
+            ..SessionOptions::default()
+        };
+        let mut app = DbeeApp::new(Session::new(options).unwrap(), None);
+        let stayed = "The transfer is still stopping, so the connection stays open.";
+        let mut said = |data: Json| {
+            app.view.notices.clear();
+            let e = EngineError::Db { code: STILL_STOPPING, message: stayed.into(), data };
+            ended(&mut app, &Ending { commit: true, connection: "Shop".into() }, Err(e));
+            app.view.notices.back().map(|n| n.text.to_string()).unwrap_or_default()
+        };
+        assert_eq!(said(json!({ "ended": "rollback" })), format!("Rolled back on Shop. {stayed}"), "what the engine did, not what was asked");
+        assert_eq!(said(json!({ "ended": "commit" })), format!("Committed on Shop. {stayed}"));
+        assert_eq!(said(json!({ "ended": "commit", "note": NO_TRANSACTION })), stayed, "no transaction: nothing ended");
+        assert!(said(json!({ "ended": "commit", "note": FAILED_COMMIT })).starts_with("The commit failed: the transaction had failed"));
+    }
+
+    /// Two replaces of rows running at once (on two connections): each refusal before anything
+    /// changed opens its own form again, whichever job ends first; a code the window does not
+    /// know is a notice, not the dialog.
+    #[test]
+    fn each_running_replace_of_rows_keeps_its_own_form() {
+        let home = temp_home(None, None);
+        let options = SessionOptions {
+            config_dir: Some(home.home.join("config")),
+            secrets: Some(Arc::new(MemoryStore::default())),
+            ..SessionOptions::default()
+        };
+        let mut app = DbeeApp::new(Session::new(options).unwrap(), None);
+        let form = |schema: &str| {
+            let mut f = crate::database_import::ImportForm::new(&json!({}), Some(DbKind::Postgres), ("c", "PostgreSQL 18"), "d", None, None);
+            f.schema = Some(schema.to_owned());
+            Box::new(f)
+        };
+        app.view.sent_import.push((JobId(1), form("sales")));
+        app.view.sent_import.push((JobId(2), form("stock")));
+        let refused = |what: &str| -> Result<Json, EngineError> {
+            Err(EngineError::Db { code: "replaceRefused", message: "refused".into(), data: json!({ "whatToDo": { "code": what } }) })
+        };
+        let schema_shown = |app: &DbeeApp| match &app.view.dialog {
+            Some(Dialog::ImportDatabase(f)) => f.schema.clone(),
+            _ => None,
+        };
+        assert!(import_refused(&mut app, Some(JobId(2)), &refused("dropRule")));
+        assert_eq!(schema_shown(&app).as_deref(), Some("stock"), "the second job's form");
+        app.view.dialog = None;
+        assert!(import_refused(&mut app, Some(JobId(1)), &refused("checkSequence")));
+        assert_eq!(schema_shown(&app).as_deref(), Some("sales"), "the first job's form, kept meanwhile");
+        assert!(app.view.sent_import.is_empty());
+        app.view.dialog = None;
+        app.view.sent_import.push((JobId(3), form("sales")));
+        let unknown: Result<Json, EngineError> = Err(EngineError::Db { code: "someLaterCode", message: "x".into(), data: json!({}) });
+        assert!(!import_refused(&mut app, Some(JobId(3)), &unknown), "a code not known: a notice");
+        assert!(!import_refused(&mut app, Some(JobId(3)), &refused("rowsKept")), "the form went with its job");
+        assert!(app.view.dialog.is_none() && app.view.sent_import.is_empty());
+    }
 
     /// A close's rerun after STOP names the connection its question was about; one that named
     /// it already, and any other command, are left as they were.
