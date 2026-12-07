@@ -106,6 +106,8 @@ const ENCODING_WORDS: [(&str, &str); 6] = [
 ];
 const ENCODING_W: f32 = 200.0;
 const SAME_KEY: [(Option<&str>, &str); 3] = [(Some("stop"), "Stop"), (Some("update"), "Update"), (Some("skip"), "Skip")];
+/// Why IMPORT is off while the same-key choice has no answer, on the page's note line.
+const KEY_WHY: &str = "To import, choose STOP, UPDATE or SKIP below.";
 const SAME_KEY_HOVERS: [&str; 3] =
     ["Nothing is written; dbee names the row.", "The file's row replaces the table's.", "The table's row stays; the file's is left out."];
 
@@ -558,6 +560,8 @@ pub(crate) fn show(app: &mut DbeeApp, ui: &mut egui::Ui, id: TabId) -> bool {
         let page_h = split - body.top();
         let names = page.names.clone();
         let table_name = page.table.clone().unwrap_or_default();
+        // IMPORT waits for the same-key answer: the note line says so.
+        let key_why = matches!((said.as_ref().map(|s| &s.key), page.same_key), (Some(KeyLine::Choose(_)), None)).then_some(KEY_WHY);
         let base = |draft: &ImportDraft, said: &Said| {
             let mut p = read_as(draft);
             p["tab"] = json!(id.0);
@@ -686,7 +690,7 @@ pub(crate) fn show(app: &mut DbeeApp, ui: &mut egui::Ui, id: TabId) -> bool {
                 new_table_part(ui, id, draft, nt, page, busy || running, tags, &mut asked);
             }
             // ---- the note line, MATCH BY NAME at its right
-            if said.note.is_some() || said.match_by_name {
+            if said.note.is_some() || said.match_by_name || key_why.is_some() {
                 bar(ui, BAR_H, |ui| {
                     let by_name_w = if said.match_by_name { TextButton::new("Match by name").width(ui) + PAIR_GAP } else { 0.0 };
                     if let Some((line, danger)) = &said.note {
@@ -699,6 +703,18 @@ pub(crate) fn show(app: &mut DbeeApp, ui: &mut egui::Ui, id: TabId) -> bool {
                             })
                             .inner;
                         tags.tag_value("import-note", &r, line.as_str());
+                    }
+                    if let Some(why) = key_why {
+                        if said.note.is_some() {
+                            ui.add_space(PAIR_GAP);
+                        }
+                        let r = ui
+                            .scope(|ui| {
+                                ui.set_max_width((ui.available_width() - by_name_w).max(0.0));
+                                ui.add(egui::Label::new(Text::Small.rich(why).color(t.text_muted)).wrap())
+                            })
+                            .inner;
+                        tags.tag_value("import-why", &r, why);
                     }
                     if said.match_by_name {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
