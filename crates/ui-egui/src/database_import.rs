@@ -2091,4 +2091,26 @@ mod tests {
         facts["replaces"]["refused"] = json!([]);
         assert!(keys_line(&Replaces::of(&facts).unwrap()).is_none());
     }
+
+    /// REPLACE off for a whole replace's refusal, then for rows that reference nothing (which
+    /// comes first): the line under the buttons is told the line the refusal stands in.
+    #[test]
+    fn a_whole_replace_refused_or_blocked_is_named_by_its_line() {
+        let home = dbee_testkit::temp_home(None, None);
+        let data = json!({ "connection": 1, "database": "shop", "folder": home.home });
+        let mut form = ImportForm::new(&data, Some(DbKind::Postgres), ("Shop local", "PostgreSQL 14.25"), "", None, None);
+        form.file.text = home.home.join("shop.sql").display().to_string();
+        let view = json!({ "kind": "view", "schema": "public", "name": "order_totals", "dependsOn": "public.orders" });
+        let mut facts = json!({ "replaces": { "schema": "public", "objects": ["public.orders"], "refused": [view], "token": "0123456789abcdef" } });
+        form.facts = Some(facts.clone());
+        form.into = Some("replace");
+        assert_eq!(form.off(), refused_line(&facts).map(|l| l.to_string()));
+        assert_eq!(form.refusal_note(), Some(("dialog-replace-refused", "Objects outside the file keep Replace off")));
+        facts["replaces"]["blocked"] = json!({ "message": "dbee can't compare the rows that reference nothing." });
+        form.facts = Some(facts.clone());
+        assert_eq!(form.off(), blocked_line(&facts).map(|l| l.to_string()));
+        assert_eq!(form.refusal_note(), Some(("dialog-replace-blocked", "Rows that reference nothing keep Replace off")));
+        form.into = Some("new");
+        assert_eq!(form.refusal_note(), None, "IMPORT is not off for a refusal of REPLACE");
+    }
 }
