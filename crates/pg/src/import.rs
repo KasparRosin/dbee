@@ -144,7 +144,14 @@ mod tests {
         ] {
             assert!(is_query(sql), "{sql}");
         }
-        for sql in ["INSERT INTO public.a VALUES (1);", "-- SELECT\nINSERT INTO a VALUES (1)", "UPDATE a SET x = 1", "CREATE TABLE selected (x int)", "SELECTX", ""] {
+        for sql in [
+            "INSERT INTO public.a VALUES (1);",
+            "-- SELECT\nINSERT INTO a VALUES (1)",
+            "UPDATE a SET x = 1",
+            "CREATE TABLE selected (x int)",
+            "SELECTX",
+            "",
+        ] {
             assert!(!is_query(sql), "{sql}");
         }
     }

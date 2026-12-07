@@ -698,9 +698,10 @@ mod tests {
         assert_eq!(e.data()["leftDatabase"], "m4_new");
         assert!(drops_new(&run_failed(ExecError::Cancelled, path, "m4_new")));
         // The tool, killed once the COMMIT went out, does not answer for the lost COMMIT.
-        let lost = piped_failed(ExecError::CommitUnknown(DbError::Other("connection reset".into())), Some(&killed()), "pg_restore -f - a.dump", |e| {
-            run_failed(e, path, "m4_new")
-        });
+        let lost =
+            piped_failed(ExecError::CommitUnknown(DbError::Other("connection reset".into())), Some(&killed()), "pg_restore -f - a.dump", |e| {
+                run_failed(e, path, "m4_new")
+            });
         assert_ne!(lost.0.0.code(), "toolFailed");
         assert_eq!(lost.0.0.data()["leftDatabase"], "m4_new");
         assert!(!drops_new(&lost));

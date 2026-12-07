@@ -488,7 +488,9 @@ fn what_to_do(code: &str) -> &'static str {
         "checkTable" => "Choose the schema that has the file's tables as SCHEMA, or import the file into a new database.",
         "dropRule" => "Drop the rule first, or import the file into a new database.",
         "checkSequence" => "Choose the schema that has the sequence as SCHEMA, or remove the file's setval line for it.",
-        "fillReferencingTables" => "Export the referencing tables' rows into the same file and import them together, or drop those foreign keys first.",
+        "fillReferencingTables" => {
+            "Export the referencing tables' rows into the same file and import them together, or drop those foreign keys first."
+        }
         "rowsKept" => "Disable the trigger that keeps the rows, import again, then enable it.",
         "exportDependents" => "Export those objects together with the rest, or drop them first; then inspect the file again.",
         "importIntoNew" => "Import the file into a new database instead.",

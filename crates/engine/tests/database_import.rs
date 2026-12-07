@@ -3294,7 +3294,15 @@ fn a_rows_inspection_names_every_key_that_refuses_its_replace() {
         .as_array()
         .unwrap_or_else(|| panic!("no refusal: {said}"))
         .iter()
-        .map(|o| format!("{} {}.{} {}", o["kind"].as_str().unwrap(), o["schema"].as_str().unwrap(), o["name"].as_str().unwrap(), o["dependsOn"].as_str().unwrap()))
+        .map(|o| {
+            format!(
+                "{} {}.{} {}",
+                o["kind"].as_str().unwrap(),
+                o["schema"].as_str().unwrap(),
+                o["name"].as_str().unwrap(),
+                o["dependsOn"].as_str().unwrap()
+            )
+        })
         .collect();
     named.sort();
     assert_eq!(named, ["foreignKey other.child.child_id_fkey sc.p", "foreignKey sc.c.c_p_fkey sc.p"], "{said}");

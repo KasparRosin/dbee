@@ -210,9 +210,10 @@ pub fn use_list(toc: &[TocEntry], picked: &[(String, String)]) -> Result<Picked,
     let mut left_out_count = 0usize;
     // A view on a restored table is not restored with it: only tables are picked.
     let view = |e: &TocEntry| VIEWS.contains(&e.desc.as_str());
-    for e in toc.iter().filter(|e| {
-        !set.contains(&e.id) && e.deps.iter().any(|d| tables.contains(d)) && ((BELONGS.contains(&e.desc.as_str()) && own(e)) || view(e))
-    }) {
+    for e in toc
+        .iter()
+        .filter(|e| !set.contains(&e.id) && e.deps.iter().any(|d| tables.contains(d)) && ((BELONGS.contains(&e.desc.as_str()) && own(e)) || view(e)))
+    {
         left_out_count += 1;
         if left_out.len() < LEFT_OUT_LISTED {
             let why = match needs(e, &set, &by_id) {
