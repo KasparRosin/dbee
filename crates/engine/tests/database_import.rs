@@ -4577,7 +4577,8 @@ fn a_file_written_while_the_replace_reads_it_is_not_committed() {
 /// A write to the file while a replace reads it (the same bytes written again in place, its
 /// modification time given back) rolls back as `changedSinceInspected`, for a replace of rows
 /// and a whole replace, from a plain file, a gzipped one, an archive and an archive's picked
-/// tables: nothing changes.
+/// tables: nothing changes. The write comes once the first rows are counted, which is when a
+/// table's COPY ends: a second large table is still read then (sc.big2, after sc.big).
 #[test]
 fn a_write_while_any_replace_reads_the_file_is_not_committed() {
     require_testdb!();
@@ -4585,6 +4586,8 @@ fn a_write_while_any_replace_reads_the_file_is_not_committed() {
     let mut setup = WHOLE_SETUP.map(String::from).to_vec();
     setup.push("CREATE TABLE sc.big (a bigint, b text)".to_owned());
     setup.push("INSERT INTO sc.big SELECT g, 'row ' || g FROM generate_series(1, 1000000) g".to_owned());
+    setup.push("CREATE TABLE sc.big2 (a bigint, b text)".to_owned());
+    setup.push("INSERT INTO sc.big2 SELECT g, 'row ' || g FROM generate_series(1, 1000000) g".to_owned());
     let (mut s, src, _gone) = source_database(server, &setup);
     let plain = file(&s, "each.sql");
     pg_dump_sc(server, &src, &plain, &["--clean"]);
@@ -4606,11 +4609,13 @@ fn a_write_while_any_replace_reads_the_file_is_not_committed() {
         }
         write!(f, "{PG_END}").unwrap();
     }
-    psql_on(server, &src, "UPDATE sc.p SET name = 'db'; UPDATE sc.big SET b = 'db' WHERE a = 1");
+    psql_on(server, &src, "UPDATE sc.p SET name = 'db'; UPDATE sc.big SET b = 'db' WHERE a = 1; UPDATE sc.big2 SET b = 'zz' WHERE a = 1");
     let before = whole_of(server, &src);
-    let big = || psql_on(server, &src, "SELECT count(*) || ':' || max(b) FROM sc.big");
+    let big = || {
+        psql_on(server, &src, "SELECT (SELECT count(*) || ':' || max(b) FROM sc.big) || ' ' || (SELECT count(*) || ':' || max(b) FROM sc.big2)")
+    };
     let big_before = big();
-    let picked = json!([{ "schema": "sc", "table": "big" }]);
+    let picked = json!([{ "schema": "sc", "table": "big" }, { "schema": "sc", "table": "big2" }]);
     let cases = [
         ("rows", json!({ "path": rows, "into": "replace", "schema": "sc" })),
         ("plain", json!({ "path": plain, "into": "replace" })),
