@@ -382,7 +382,7 @@ fn lit(v: &str) -> Result<String, Failed> {
     Dialect::Postgres.literal(v).map_err(|e| Failed::from(crate::cmd::bad(e.to_string())))
 }
 
-fn ident(v: &str) -> Result<String, Failed> {
+pub(super) fn ident(v: &str) -> Result<String, Failed> {
     Dialect::Postgres.ident(v).map_err(|e| Failed::from(crate::cmd::bad(e.to_string())))
 }
 

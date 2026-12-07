@@ -56,11 +56,6 @@ pub(super) struct Restore {
     pub run_base: PathBuf,
 }
 
-/// A database name as PostgreSQL reads a quoted identifier.
-fn quoted(name: &str) -> String {
-    format!("\"{}\"", name.replace('"', "\"\""))
-}
-
 /// Checks a new database's name: what PostgreSQL takes as a name.
 pub(super) fn check_name(name: &str) -> Result<(), EngineError> {
     if name.is_empty() {
@@ -127,8 +122,10 @@ async fn run(plan: NewDatabase, control: SideConnect, target: SideConnect, stop:
         refused_before(&plan.path, check, stop).await.map_err(|e| exec_failed(e, &plan.path, MadeBy { tool: "pg_dump".into(), version: None }))?;
     }
     let control = control.open(Purpose::Browse, stop).await.map_err(|e| db_failed(&e.into_db_error()))?;
+    // The name holds no NUL (`check_name`), the one thing the quoting refuses.
+    let quoted = super::replace::ident(&plan.name)?;
     // From `template0`, as a restore wants: `template1` may hold objects and settings of its own.
-    let made = format!("CREATE DATABASE {} TEMPLATE template0", quoted(&plan.name));
+    let made = format!("CREATE DATABASE {quoted} TEMPLATE template0");
     control.run_untyped(&made, QUERY_LIMITS).await.map_err(|e| db_failed(&e))?;
     let ran = into_new(&plan, &facts, maker, restore, picked.as_ref(), target, stop, progress).await;
     match ran {
@@ -138,7 +135,7 @@ async fn run(plan: NewDatabase, control: SideConnect, target: SideConnect, stop:
             progress.set_step(Some(Step::Cleaning));
             // The import's own connection is ended by now; a session still on the database
             // (none of dbee's) is ended by the drop.
-            let drop = format!("DROP DATABASE IF EXISTS {} WITH (FORCE)", quoted(&plan.name));
+            let drop = format!("DROP DATABASE IF EXISTS {quoted} WITH (FORCE)");
             if let Err(d) = control.run_untyped(&drop, QUERY_LIMITS).await {
                 log::warn!("the new database of a failed import could not be dropped: {}", d.code());
                 left_behind(&mut e, &plan.name);
