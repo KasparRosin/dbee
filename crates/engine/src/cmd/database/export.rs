@@ -147,18 +147,7 @@ async fn export(
     };
     let run = run.map_err(|e| Failed::from(file_failed(&plan.path, e.to_string())))?;
     let Some(tool) = looked.tool else {
-        let state = looked.state;
-        return Err(match state.refusal.clone() {
-            Some(r) => {
-                let message = r.why.message.clone();
-                DatabaseError::ToolRefused(r).into_error(message)
-            }
-            None => {
-                let message = tools::missing_message(&state.needs, "export this database");
-                DatabaseError::ToolMissing(Box::new(state)).into_error(message)
-            }
-        }
-        .into());
+        return Err(tools::no_tool(looked.state, "export this database").into());
     };
     let mut export = match &plan.export {
         Export::Pg(e) => e.clone(),

@@ -226,17 +226,7 @@ pub(super) async fn restore_tool(r: &Restore, facts: &Inspected, stop: &Stop) ->
     };
     let run = run.map_err(|e| super::bad(format!("dbee's run folder could not be made: {e}")))?;
     let Some(tool) = looked.tool else {
-        let state = looked.state;
-        return Err(match state.refusal.clone() {
-            Some(refusal) => {
-                let message = refusal.why.message.clone();
-                DatabaseError::ToolRefused(refusal).into_error(message)
-            }
-            None => {
-                let message = tools::missing_message(&state.needs, "import this file");
-                DatabaseError::ToolMissing(Box::new(state)).into_error(message)
-            }
-        });
+        return Err(tools::no_tool(looked.state, "import this file"));
     };
     Ok((run, tool))
 }

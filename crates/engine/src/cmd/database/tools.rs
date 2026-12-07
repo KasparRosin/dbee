@@ -197,6 +197,21 @@ pub(super) fn missing_message(needs: &ToolNeed, to: &str) -> String {
     format!("No {} {} or newer was found; it is needed to {to}.", needs.tool, needs.at_least)
 }
 
+/// Why a search that chose no tool ends the command: its refusal (`toolRefused`), else
+/// `toolMissing`, the tool needed to `to` ([`missing_message`]).
+pub(super) fn no_tool(state: ToolState, to: &str) -> crate::EngineError {
+    match state.refusal.clone() {
+        Some(r) => {
+            let message = r.why.message.clone();
+            super::DatabaseError::ToolRefused(r).into_error(message)
+        }
+        None => {
+            let message = missing_message(&state.needs, to);
+            super::DatabaseError::ToolMissing(Box::new(state)).into_error(message)
+        }
+    }
+}
+
 /// `toolRefused`'s words for a TLS refusal.
 pub(super) fn tls_words(r: TlsRefusal) -> Refusal {
     Refusal { why: Words::new(r.code(), r.why()), what_to_do: Words::new("setCaFile", r.what_to_do()) }
