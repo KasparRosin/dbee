@@ -1533,16 +1533,19 @@ fn view_from_sentence(ui: &egui::Ui, form: &mut ImportForm, said: egui::Rect) {
 
 /// Page Down and Page Up through `parts` of the view of `ui` a part at a time: Page Down puts the
 /// first part cut by the view's bottom edge at its top, Page Up puts the last part cut by its top
-/// edge at its bottom, each with `gap` beyond it, so every part that fits the view is whole in it
-/// on some page. A part taller than the view, or none cut, leaves the key to the view around.
+/// edge at its bottom, each with `gap` beyond it, or half the room the part leaves in the view
+/// when that is less, so every part no taller than the view is whole in it on some page. A part
+/// taller than the view, or none cut, leaves the key to the view around.
 fn page_by_parts(ui: &egui::Ui, parts: &[egui::Rect], gap: f32) {
     if ui.is_sizing_pass() || egui::Popup::is_any_open(ui.ctx()) {
         return;
     }
     let view = ui.clip_rect();
-    // egui rounds a part's edges to fractions of a point: one exactly as tall as the view less
-    // the gap can come out a little taller, and is still whole in view to within a pixel.
-    let fits = |p: &&egui::Rect| p.height() >= 1.0 && p.height() + gap <= view.height() + PIXEL;
+    let fits = |p: &&egui::Rect| p.height() >= 1.0 && p.height() <= view.height();
+    // egui scrolls to whole pixels: a part nearly as tall as the view, paged to with the whole
+    // gap beyond it, could end past the other edge by more than a pixel. Half the room on each
+    // side leaves it at most half a pixel past either edge.
+    let beyond = |p: &egui::Rect| gap.min((view.height() - p.height()) / 2.0);
     // A part that ends within a pixel of the edge is whole in view: paging to it again would
     // leave the view where it is, and Page Down would never get past it.
     let down = parts.iter().filter(fits).find(|p| p.top() > view.top() && p.bottom() > view.bottom() + PIXEL);
@@ -1550,13 +1553,13 @@ fn page_by_parts(ui: &egui::Ui, parts: &[egui::Rect], gap: f32) {
     if let Some(p) = down
         && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::PageDown))
     {
-        let top = egui::Rect::from_x_y_ranges(p.x_range(), (p.top() - gap)..=p.top());
+        let top = egui::Rect::from_x_y_ranges(p.x_range(), (p.top() - beyond(p))..=p.top());
         ui.scroll_to_rect_animation(top, Some(egui::Align::TOP), egui::style::ScrollAnimation::none());
     }
     if let Some(p) = up
         && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::PageUp))
     {
-        let bottom = egui::Rect::from_x_y_ranges(p.x_range(), p.bottom()..=(p.bottom() + gap));
+        let bottom = egui::Rect::from_x_y_ranges(p.x_range(), p.bottom()..=(p.bottom() + beyond(p)));
         ui.scroll_to_rect_animation(bottom, Some(egui::Align::BOTTOM), egui::style::ScrollAnimation::none());
     }
 }
