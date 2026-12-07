@@ -39,6 +39,7 @@ use dbee_sql::lexer::Reading;
 use dbee_sql::splitter::{Cut, Line, Piece, SplitError, Splitter, Statement};
 use tokio::sync::mpsc;
 
+use crate::inspect::read_full;
 use crate::run::{Cause, Classified, between};
 
 /// The bytes read from the file at a time.
@@ -550,19 +551,6 @@ fn check(path: &Path, maker: Maker, stopped: &AtomicBool) -> Result<Option<bool>
         tail
     };
     Ok(trailer::complete(maker, &tail).then_some(gzip))
-}
-
-fn read_full(r: &mut impl Read, buf: &mut [u8]) -> std::io::Result<usize> {
-    let mut n = 0;
-    while n < buf.len() {
-        match r.read(buf.get_mut(n..).unwrap_or(&mut [])) {
-            Ok(0) => break,
-            Ok(k) => n = n.saturating_add(k),
-            Err(e) if e.kind() == ErrorKind::Interrupted => {}
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(n)
 }
 
 /// A chunk of the file's (decompressed) bytes, and the file's bytes read so far.
