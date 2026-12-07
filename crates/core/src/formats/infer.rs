@@ -127,11 +127,38 @@ fn written_as_text(text: &str) -> bool {
     t.starts_with('+') || (unsigned.starts_with('0') && unsigned.as_bytes().get(1).is_some_and(u8::is_ascii_digit))
 }
 
-/// An ISO date and time ([`is_iso_date`]) with a zone after the time: `Z`, or an offset (`+05:30`,
-/// `-0500`, `+05`), which a time has no other `+` or `-` for.
+/// An ISO date and time ([`is_iso_date`]) whose time (`HH:MM`, seconds and a fraction optional)
+/// ends in a zone and nothing else: `Z`, or an offset (`+05:30`, `-0500`, `+05`), one space before
+/// it allowed.
 fn has_zone(text: &str) -> bool {
-    let time = text.trim().get(10..).unwrap_or_default();
-    !time.is_empty() && (time.ends_with(['Z', 'z']) || time.contains(['+', '-']))
+    let b = text.trim().as_bytes().get(11..).unwrap_or_default();
+    let digits = |b: &[u8], n: usize| b.len() >= n && b.iter().take(n).all(u8::is_ascii_digit);
+    if !(digits(b, 2) && b.get(2) == Some(&b':') && digits(b.get(3..).unwrap_or_default(), 2)) {
+        return false;
+    }
+    let mut at = 5;
+    if b.get(at) == Some(&b':') && digits(b.get(at + 1..).unwrap_or_default(), 2) {
+        at += 3;
+        if b.get(at) == Some(&b'.') {
+            at += 1;
+            while b.get(at).is_some_and(u8::is_ascii_digit) {
+                at += 1;
+            }
+        }
+    }
+    let mut zone = b.get(at..).unwrap_or_default();
+    if let Some(rest) = zone.strip_prefix(b" ") {
+        zone = rest;
+    }
+    match zone {
+        [b'Z' | b'z'] => true,
+        [b'+' | b'-', h1, h2, rest @ ..] if h1.is_ascii_digit() && h2.is_ascii_digit() => match rest {
+            [] => true,
+            [b':', m1, m2] | [m1, m2] => m1.is_ascii_digit() && m2.is_ascii_digit(),
+            _ => false,
+        },
+        _ => false,
+    }
 }
 
 /// `YYYY-MM-DD` at the start of `text`, nothing or a time after it.
