@@ -870,11 +870,7 @@ fn sqlite_export_of_a_picked_table_holds_its_triggers_named_in_any_case() {
         assert_eq!(done["tables"], json!(1), "{picked}: {done}");
         assert_eq!(
             read_back_both(&mut s, &sqlite3, &path, &queries),
-            [
-                "index items_a\ntable Items\ntable sqlite_sequence\ntrigger items_lo\ntrigger items_up\n",
-                "Items/items_a/1 1\n",
-                "Q/q\nz/Z\n"
-            ],
+            ["index items_a\ntable Items\ntable sqlite_sequence\ntrigger items_lo\ntrigger items_up\n", "Items/items_a/1 1\n", "Q/q\nz/Z\n"],
             "{picked}"
         );
     }
