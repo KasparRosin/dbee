@@ -1067,9 +1067,10 @@ async fn new_table_job(
     let partial = !nr.read.complete;
     let (_, suggestion) = suggested(d, &nr);
     let was_suggested = |name: &str| {
-        nt.columns.iter().find(|c| c.include && c.name == name).is_some_and(|c| {
-            c.index.and_then(|i| suggestion.get(i)).is_some_and(|s| s.eq_ignore_ascii_case(&c.r#type))
-        })
+        nt.columns
+            .iter()
+            .find(|c| c.include && c.name == name)
+            .is_some_and(|c| c.index.and_then(|i| suggestion.get(i)).is_some_and(|s| s.eq_ignore_ascii_case(&c.r#type)))
     };
     let (counts, _) = outcome.map_err(|f| {
         let column = failed_column(&f).filter(|c| partial && was_suggested(c));

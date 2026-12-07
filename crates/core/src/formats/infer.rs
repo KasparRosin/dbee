@@ -55,7 +55,19 @@ pub struct Infer {
 
 impl Infer {
     pub fn new(read_as: ReadAs) -> Infer {
-        Infer { read_as, integer: true, decimal: true, boolean: true, date: true, timestamp: true, zoned: false, json: true, max_chars: 0, values: 0, nulls: 0 }
+        Infer {
+            read_as,
+            integer: true,
+            decimal: true,
+            boolean: true,
+            date: true,
+            timestamp: true,
+            zoned: false,
+            json: true,
+            max_chars: 0,
+            values: 0,
+            nulls: 0,
+        }
     }
 
     pub fn add(&mut self, value: &RawValue) {
