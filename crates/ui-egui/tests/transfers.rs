@@ -2285,6 +2285,44 @@ fn what_import_database_must_say_is_in_view_in_the_small_window() {
     assert!(enabled(&mut ui, "dialog-ok"), "what has been in view for this answer stays counted");
 }
 
+/// Import Database… at 640 × 420, a file of rows whose replace two other tables' foreign keys
+/// refuse: REPLACE stays off with no line under the buttons asking to scroll, Page Down brings
+/// the keys' line whole into the body's view, wrapped inside it, and the line that says how to
+/// read the file again is there.
+#[test]
+fn a_rows_replace_refused_for_outside_keys_is_paged_to_in_the_small_window() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = Ui::connected_in(db, egui::vec2(640.0, 420.0));
+    ui.execute("test.fakeTransfer", json!({ "facts": "rowsRefused" }));
+    import_dialog(&mut ui, "rows.sql");
+    ui.click("dialog-into-replace");
+    ui.until("the keys' line", |ui| ui.tag("dialog-replace-keys").is_some());
+    assert_eq!(
+        ui.value("dialog-replace-keys"),
+        json!(
+            "The foreign keys public.invoices.invoices_order_id_fkey (on public.orders) and public.returns.returns_order_id_fkey (on public.orders) reference tables whose rows the file replaces: a file of rows replaces only tables no other table references."
+        )
+    );
+    assert!(ui.tag("dialog-replace-reread").is_some(), "how to read the file again");
+    // Whole: strictly inside the body's view (a line cut by the view is listed cut to its edge).
+    let whole = |ui: &mut Ui| {
+        let (k, body) = (rect(ui, "dialog-replace-keys"), rect(ui, "dialog-body"));
+        let inside = k.top() > body.top() + 0.01 && k.bottom() < body.bottom() - 0.01;
+        (inside && k.left() >= body.left() && k.right() <= body.right(), k, body)
+    };
+    let mut pages = 0;
+    while !whole(&mut ui).0 && pages < 20 {
+        press(&mut ui, "PageDown");
+        assert!(!enabled(&mut ui, "dialog-ok"), "REPLACE off for the keys");
+        assert_eq!(ui.tag("dialog-note"), None, "nothing under the buttons asks to scroll: the keys keep REPLACE off");
+        pages += 1;
+    }
+    let (inside, keys, body) = whole(&mut ui);
+    assert!(inside, "the keys' line whole in the body's view after {pages} Page Downs: {keys:?} in {body:?}");
+    assert!(keys.height() > 20.0, "the line wraps inside the dialog: {keys:?}");
+    assert!(!enabled(&mut ui, "dialog-ok"), "REPLACE off for the keys");
+}
+
 /// The widget that has the keyboard, by its automation id (empty when none has it).
 fn focused_id(ui: &mut Ui) -> String {
     let all = ui.inspect()["automation"].as_array().cloned().unwrap_or_default();
