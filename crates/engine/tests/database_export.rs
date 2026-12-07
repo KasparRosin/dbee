@@ -830,6 +830,50 @@ fn sqlite_export_writes_counters_only_where_the_file_makes_their_table() {
     assert_eq!(read_back_both(&mut s, &sqlite3, &path, &["SELECT type || ' ' || name FROM sqlite_schema; SELECT * FROM plain"]), ["table plain\n1|v\n"]);
 }
 
+/// A picked table's indexes and triggers are written whatever case their `ON` names it in, the
+/// table picked in any case: SQLite keeps a trigger's table as its `ON` wrote it and matches
+/// names ignoring ASCII case. The triggers come back working; another table's do not come.
+#[test]
+fn sqlite_export_of_a_picked_table_holds_its_triggers_named_in_any_case() {
+    let sqlite3 = require_tool!(dbee_testkit::on_path("sqlite3"), "sqlite3");
+    let file = sqlite_file(
+        &sqlite3,
+        "trigger_case",
+        "CREATE TABLE Items(id INTEGER PRIMARY KEY AUTOINCREMENT, a TEXT, up TEXT);
+         CREATE TABLE plain(k INTEGER PRIMARY KEY, v TEXT);
+         CREATE INDEX items_a ON ITEMS(a);
+         CREATE TRIGGER items_up AFTER INSERT ON ITEMS BEGIN UPDATE Items SET up = upper(new.a) WHERE id = new.id; END;
+         CREATE TRIGGER items_lo AFTER UPDATE OF a ON items BEGIN UPDATE Items SET up = lower(new.a) WHERE id = new.id; END;
+         CREATE TRIGGER plain_up AFTER INSERT ON PLAIN BEGIN UPDATE plain SET v = upper(new.v) WHERE k = new.k; END;
+         INSERT INTO Items(a) VALUES ('x');
+         INSERT INTO plain VALUES (1, 'v');
+         ANALYZE;",
+    );
+    let mut s = sqlite_session(&file);
+    let _ = std::fs::remove_file(&file);
+    let queries = [
+        "SELECT type || ' ' || name FROM sqlite_schema ORDER BY 1",
+        "SELECT tbl || '/' || ifnull(idx, '-') FROM sqlite_stat1 ORDER BY 1",
+        "INSERT INTO Items(a) VALUES ('z'); UPDATE Items SET a = 'Q' WHERE a = 'x'; SELECT a || '/' || up FROM Items ORDER BY id",
+    ];
+    for picked in ["Items", "items", "ITEMS"] {
+        let path = out_dir(&s).join(format!("trigger_case_{picked}.sql"));
+        let done = s
+            .run_blocking("database.export", json!({ "path": path, "tables": [{ "schema": "main", "table": picked }] }), T)
+            .unwrap_or_else(|e| panic!("{picked}: {e} [{}] {}", e.code(), e.data()));
+        assert_eq!(done["tables"], json!(1), "{picked}: {done}");
+        assert_eq!(
+            read_back_both(&mut s, &sqlite3, &path, &queries),
+            [
+                "index items_a\ntable Items\ntable sqlite_sequence\ntable sqlite_stat1\ntrigger items_lo\ntrigger items_up\n",
+                "Items/items_a\n",
+                "Q/q\nz/Z\n"
+            ],
+            "{picked}"
+        );
+    }
+}
+
 /// A file or a folder at the destination is answered in the same words by the table, query and
 /// database exports: one question for a file there, one error for a folder.
 #[test]
