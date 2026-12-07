@@ -739,6 +739,97 @@ fn sqlite_export_of_a_picked_virtual_table_and_of_a_missing_one() {
     assert!(!path.exists(), "no file");
 }
 
+/// `file` read by the `sqlite3` shell into the new database `db`, stopping at the first error:
+/// the shell's words when a statement failed.
+fn sqlite_load_bail(sqlite3: &Path, db: &Path, file: &Path) -> Result<(), String> {
+    let out = std::process::Command::new(sqlite3).arg("-bail").arg(db).stdin(std::fs::File::open(file).unwrap()).output().unwrap();
+    if out.status.success() { Ok(()) } else { Err(String::from_utf8_lossy(&out.stderr).trim().to_owned()) }
+}
+
+/// The exported `path` read whole by `sqlite3 -bail` and by dbee's own import, each into a new
+/// database: each of `queries`' answers, the same in both.
+fn read_back_both(s: &mut TestSession, sqlite3: &Path, path: &Path, queries: &[&str]) -> Vec<String> {
+    let stem = path.file_stem().unwrap().to_string_lossy().into_owned();
+    let (shell, own) = (out_dir(s).join(format!("{stem}.shell.sqlite")), out_dir(s).join(format!("{stem}.own.sqlite")));
+    let text = std::fs::read_to_string(path).unwrap();
+    if let Err(e) = sqlite_load_bail(sqlite3, &shell, path) {
+        panic!("{stem}: sqlite3 stopped: {e}\n{text}");
+    }
+    s.run_blocking("database.import", json!({ "path": path, "into": "new", "file": own }), T)
+        .unwrap_or_else(|e| panic!("{stem}: dbee's import: {e} [{}]\n{text}", e.code()));
+    let answers: Vec<String> = queries.iter().map(|q| sqlite_shell(sqlite3, &shell, q)).collect();
+    let own: Vec<String> = queries.iter().map(|q| sqlite_shell(sqlite3, &own, q)).collect();
+    assert_eq!(own, answers, "{stem}: sqlite3 and dbee read it differently\n{text}");
+    answers
+}
+
+/// Items counts past its largest rowid, never is AUTOINCREMENT without a row ever, plain, wr
+/// (`WITHOUT ROWID`) and docs (FTS5, with a column named like the keyword) have no counter.
+const COUNTERS_FROM: &str = "CREATE TABLE Items(id INTEGER PRIMARY KEY AUTOINCREMENT, a TEXT, up TEXT);
+    CREATE TABLE never(id INTEGER PRIMARY KEY AUTOINCREMENT, n TEXT);
+    CREATE TABLE plain(k INTEGER PRIMARY KEY, v TEXT);
+    CREATE TABLE wr(k TEXT PRIMARY KEY, v INT) WITHOUT ROWID;
+    CREATE VIRTUAL TABLE docs USING fts5(autoincrement);
+    INSERT INTO Items(a) VALUES ('x'), ('y');
+    UPDATE sqlite_sequence SET seq = 40 WHERE name = 'Items';
+    INSERT INTO plain VALUES (1, 'v');
+    INSERT INTO wr VALUES ('k', 1);
+    INSERT INTO docs VALUES ('hello');";
+
+/// A SQLite export writes the AUTOINCREMENT counters where the file makes `sqlite_sequence`: when
+/// a table it writes has AUTOINCREMENT. A file of other tables only (ordinary, `WITHOUT ROWID`,
+/// virtual, or none at all), and the whole database once its only AUTOINCREMENT table was
+/// dropped, hold no counter line, and `sqlite3 -bail` and dbee's import each read them whole. A
+/// written counter comes back exactly, also above its table's largest rowid; a table that never
+/// had a row has none.
+#[test]
+fn sqlite_export_writes_counters_only_where_the_file_makes_their_table() {
+    let sqlite3 = require_tool!(dbee_testkit::on_path("sqlite3"), "sqlite3");
+    let file = sqlite_file(&sqlite3, "counters", COUNTERS_FROM);
+    let mut s = sqlite_session(&file);
+    let _ = std::fs::remove_file(&file);
+    let made = "SELECT type || ' ' || name FROM sqlite_schema WHERE name NOT LIKE 'docs\\_%' ESCAPE '\\' ORDER BY 1";
+    let counters = "SELECT name || '=' || seq FROM sqlite_sequence ORDER BY name";
+    let cases: Vec<(&str, Json, &str, &str)> = vec![
+        ("plain", json!(["plain"]), "table plain\n", ""),
+        ("wr", json!(["wr"]), "table wr\n", ""),
+        ("docs", json!(["docs"]), "table docs\n", ""),
+        ("none", json!([]), "", ""),
+        ("never", json!(["never"]), "table never\ntable sqlite_sequence\n", ""),
+        ("items", json!(["items"]), "table Items\ntable sqlite_sequence\n", "Items=40\n"),
+        ("two", json!(["plain", "Items"]), "table Items\ntable plain\ntable sqlite_sequence\n", "Items=40\n"),
+    ];
+    for (name, picked, tables, counted) in cases {
+        let path = out_dir(&s).join(format!("counters_{name}.sql"));
+        let picked: Vec<Json> = picked.as_array().unwrap().iter().map(|t| json!({ "schema": "main", "table": t })).collect();
+        s.run_blocking("database.export", json!({ "path": path, "tables": picked }), T)
+            .unwrap_or_else(|e| panic!("{name}: {e} [{}] {}", e.code(), e.data()));
+        if tables.contains("sqlite_sequence") {
+            assert_eq!(read_back_both(&mut s, &sqlite3, &path, &[made, counters]), [tables, counted], "{name}");
+        } else {
+            assert_eq!(read_back_both(&mut s, &sqlite3, &path, &[made]), [tables], "{name}");
+            let text = std::fs::read_to_string(&path).unwrap();
+            assert!(!text.contains("sqlite_sequence"), "{name}:\n{text}");
+        }
+    }
+
+    // The whole database, whose only AUTOINCREMENT table was dropped: `sqlite_sequence` is still
+    // there, empty, and no table of the file makes it.
+    let file = sqlite_file(
+        &sqlite3,
+        "counters_gone",
+        "CREATE TABLE gone(id INTEGER PRIMARY KEY AUTOINCREMENT, a TEXT); INSERT INTO gone(a) VALUES ('g'); DROP TABLE gone; \
+         CREATE TABLE plain(k INTEGER PRIMARY KEY, v TEXT); INSERT INTO plain VALUES (1, 'v');",
+    );
+    let mut s = sqlite_session(&file);
+    let _ = std::fs::remove_file(&file);
+    let path = out_dir(&s).join("counters_gone.sql");
+    s.run_blocking("database.export", json!({ "path": path }), T).unwrap_or_else(|e| panic!("{e} [{}] {}", e.code(), e.data()));
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(!text.contains("sqlite_sequence"), "{text}");
+    assert_eq!(read_back_both(&mut s, &sqlite3, &path, &["SELECT type || ' ' || name FROM sqlite_schema; SELECT * FROM plain"]), ["table plain\n1|v\n"]);
+}
+
 /// A file or a folder at the destination is answered in the same words by the table, query and
 /// database exports: one question for a file there, one error for a folder.
 #[test]
