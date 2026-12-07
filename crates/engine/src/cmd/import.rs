@@ -631,16 +631,19 @@ async fn import_job(
 
 /// An import that wrote nothing, as `table.import` answers it.
 fn import_failed(ask: &ImportAsk, f: dbee_transfer::import::ImportFailed) -> EngineError {
-    import_failed_of(&ask.table.display(), &ask.path, f)
+    import_failed_of(&ask.table.display(), &ask.path, f, "")
 }
 
-/// An import into `table` from `path` that wrote nothing.
-fn import_failed_of(table: &str, path: &std::path::Path, f: dbee_transfer::import::ImportFailed) -> EngineError {
+/// An import into `table` from `path` that wrote nothing; `also`, when not empty, is said before
+/// the closing "Nothing was imported.".
+fn import_failed_of(table: &str, path: &std::path::Path, f: dbee_transfer::import::ImportFailed, also: &str) -> EngineError {
     use dbee_transfer::import::ImportFailed as F;
     match f {
         F::Read(e) => file_refused(path, &e),
-        F::Value(p) => TransferError::BadValue { row: p.row, line: p.line, column: p.column.clone(), value: String::new() }
-            .into_error(format!("Row {}: {}: {}. Nothing was imported.", p.row, p.column, p.message)),
+        F::Value(p) | F::KeyMissing(p) => {
+            TransferError::BadValue { row: p.row, line: p.line, column: p.column.clone(), value: String::new() }
+                .into_error(format!("Row {}: {}: {}.{also} Nothing was imported.", p.row, p.column, p.message))
+        }
         F::SameKey { row, line, key } => {
             let named: serde_json::Map<String, Json> = key.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
             let words: Vec<String> = key.iter().map(|(k, v)| format!("{k} {}", v.as_deref().unwrap_or("NULL"))).collect();
@@ -660,10 +663,10 @@ fn import_failed_of(table: &str, path: &std::path::Path, f: dbee_transfer::impor
                 m.insert("rows".into(), json!([rows.0, rows.1]));
                 m.insert("column".into(), json!(column));
             }
-            EngineError::Db { code: base.code(), message: format!("{at}{base} Nothing was imported."), data }
+            EngineError::Db { code: base.code(), message: format!("{at}{base}{also} Nothing was imported."), data }
         }
         F::Db(e) => db_failed(&e),
-        F::NotDropped { first, .. } => import_failed_of(table, path, *first),
+        F::NotDropped { first, .. } => import_failed_of(table, path, *first, also),
         F::Cancelled => crate::transfers::cancelled(),
     }
 }
@@ -1073,12 +1076,8 @@ async fn new_table_job(
             .is_some_and(|c| c.index.and_then(|i| suggestion.get(i)).is_some_and(|s| s.eq_ignore_ascii_case(&c.r#type)))
     };
     let (counts, _) = outcome.map_err(|f| {
-        let column = failed_column(&f).filter(|c| partial && was_suggested(c));
-        let e = new_table_failed(&table, &ask.path, f);
-        match column {
-            Some(c) => from_first_part(e, &c),
-            None => e,
-        }
+        let also = failed_column(&f).filter(|c| partial && was_suggested(c)).map(|c| from_first_part(&c)).unwrap_or_default();
+        new_table_failed(&table, &ask.path, f, &also)
     })?;
     // The catalog with the new table, read on this connection (a failed read leaves it to a refresh).
     if let Ok(Ok(read)) = tokio::time::timeout(CATALOG_READ, conn.load_catalog()).await
@@ -1101,7 +1100,7 @@ async fn new_table_job(
 /// The longest the job of an import into a new table reads the catalog after it.
 const CATALOG_READ: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// The column a failed import names, when it names one.
+/// The column whose type a failed import puts in doubt: one with a value its type does not take.
 fn failed_column(f: &dbee_transfer::import::ImportFailed) -> Option<String> {
     use dbee_transfer::import::ImportFailed as F;
     match f {
@@ -1112,21 +1111,18 @@ fn failed_column(f: &dbee_transfer::import::ImportFailed) -> Option<String> {
     }
 }
 
-/// `e`, a failure at a value of `column` of a new table whose types were suggested from the part
-/// of the file the scan read, which was not all of it: the message says so.
-fn from_first_part(mut e: EngineError, column: &str) -> EngineError {
-    if let EngineError::Db { message, .. } = &mut e {
-        message.push_str(&format!(
-            " dbee read only the first part of the file to suggest the type of column {column}: give it a type every value of the file fits (text takes any) and import again."
-        ));
-    }
-    e
+/// What a failure at a value of `column` of a new table says when its types were suggested from
+/// the part of the file the scan read, which was not all of it.
+fn from_first_part(column: &str) -> String {
+    format!(
+        " dbee read only the first part of the file to suggest the type of column {column}: give it a type every value of the file fits (text takes any) and import again."
+    )
 }
 
 /// An import into a new table that failed, as `schema.importNewTable` answers it: the table is
 /// not there (rolled back, or dropped again), unless it could not be dropped, which the message
-/// says.
-fn new_table_failed(table: &TableRef, path: &std::path::Path, f: dbee_transfer::import::ImportFailed) -> EngineError {
+/// says; `also`, when not empty, is said before the closing "Nothing was imported.".
+fn new_table_failed(table: &TableRef, path: &std::path::Path, f: dbee_transfer::import::ImportFailed, also: &str) -> EngineError {
     use dbee_transfer::import::ImportFailed as F;
     match f {
         F::SameKey { row, line, key } => {
@@ -1136,11 +1132,11 @@ fn new_table_failed(table: &TableRef, path: &std::path::Path, f: dbee_transfer::
                 .into_error(format!("Row {row}: an earlier row has {} too, and a key's values must all differ. No table was made.", words.join(", ")))
         }
         F::NotDropped { first, error } => {
-            let base = new_table_failed(table, path, *first);
+            let base = new_table_failed(table, path, *first, also);
             let message = format!("{base} The new table {} could not be dropped again ({error}): drop it by hand.", table.display());
             EngineError::Db { code: base.code(), message, data: base.data() }
         }
-        other => import_failed_of(&table.display(), path, other),
+        other => import_failed_of(&table.display(), path, other, also),
     }
 }
 
