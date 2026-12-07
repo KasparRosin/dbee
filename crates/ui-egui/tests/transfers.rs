@@ -2116,10 +2116,7 @@ fn a_database_import_runs_and_says_what_it_replaced() {
     ui.frame();
     assert!(dialog(&mut ui).is_null(), "REPLACE started it");
     ui.until("the notice", |ui| ui.tag("notice").is_some());
-    assert_eq!(
-        ui.value("notice"),
-        json!("Imported shop.sql into dbee: 12 tables, 3 views, 4 functions and 2 triggers replaced, 2 foreign keys and the grants kept.")
-    );
+    assert_eq!(ui.value("notice"), json!("Replaced dbee from shop.sql."), "the fake answers no `objects` or `existed`: nothing is counted");
 }
 
 #[test]
@@ -3162,7 +3159,8 @@ fn a_whole_clean_dump_replaces_the_open_database_through_its_own_confirmation() 
     let ended = |ui: &mut Ui| ui.tag("notice").is_some_and(|n| n["value"].as_str().is_some_and(|s| !s.starts_with("Importing")));
     ui.until("the replace's notice", ended);
     let said = ui.value("notice");
-    assert!(said.as_str().is_some_and(|s| s.starts_with("Imported whole.sql into")), "{said}");
+    let head = format!("Replaced {name} from whole.sql: ");
+    assert!(said.as_str().is_some_and(|s| s.starts_with(&head) && s.contains("dropped and made again")), "{said}");
     drop(ui);
     assert_eq!(sql_on(db, server, &name, "SELECT string_agg(id || ' ' || label, ',' ORDER BY id) FROM public.parts").trim(), "1 bolt,2 nut");
 }
@@ -3201,7 +3199,8 @@ fn a_whole_replace_names_the_triggers_rules_and_policies_on_its_tables() {
     let ended = |ui: &mut Ui| ui.tag("notice").is_some_and(|n| n["value"].as_str().is_some_and(|s| !s.starts_with("Importing")));
     ui.until("the replace's notice", ended);
     let said = ui.value("notice");
-    assert!(said.as_str().is_some_and(|s| s.starts_with("Imported whole.sql into")), "{said}");
+    let head = format!("Replaced {name} from whole.sql: ");
+    assert!(said.as_str().is_some_and(|s| s.starts_with(&head) && s.contains("dropped and made again")), "{said}");
 }
 
 /// Unarmed, at 640 × 420: once the engine has answered for the schema picked, the sentence and
@@ -3841,6 +3840,10 @@ fn a_sqlite_replace_lists_what_it_makes_again_and_new_and_replaces() {
     ui.click("dialog-ok");
     let ended = |ui: &mut Ui| ui.tag("notice").is_some_and(|n| n["value"].as_str().is_some_and(|s| !s.starts_with("Importing")));
     ui.until("the replace's notice", ended);
+    let said = ui.value("notice");
+    let counted =
+        |s: &str| s.starts_with("Replaced ") && s.contains(" from shell.sql: ") && s.contains("dropped and made again") && s.contains("made new");
+    assert!(said.as_str().is_some_and(counted), "what was made again and made new: {said}");
     let c = rusqlite::Connection::open(&file).unwrap();
     let read = |sql: &str| c.query_row(sql, [], |r| r.get::<_, String>(0)).unwrap();
     assert_eq!(

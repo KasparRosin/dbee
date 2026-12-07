@@ -994,18 +994,24 @@ mod tests {
         );
     }
 
-    /// A finished import says what it imported: a replace its exact counts and what it kept, a new
-    /// database or file its name; warnings as an export's.
+    /// A finished import says what it imported: a whole replace, from the engine's `objects`,
+    /// `existed` and `picked`, how many it dropped and made again and made new and which tables it
+    /// took; a new database or file its name; warnings as an export's.
     #[test]
     fn a_finished_database_import_says_what_it_did() {
-        let replaced = json!({ "into": "replace", "database": "shop", "replaced": { "tables": 12, "views": 3, "routines": 4, "triggers": 0, "events": 0,
-                               "carriedForeignKeys": 2, "grantsKept": true }, "warnings": [{ "code": "settingDropped", "message": "SET x was left out." }] });
+        let replaced = json!({ "into": "replace", "database": "shop", "replaced": { "objects": ["public.a", "public.b", "public.c"],
+                               "existed": ["public.a", "public.b"], "picked": [{ "schema": "public", "table": "a" }, { "schema": "public", "table": "b" }] },
+                               "warnings": [{ "code": "settingDropped", "message": "SET x was left out." }] });
         let n = imported(true, Ok(replaced)).unwrap();
         assert_eq!(
             n.text.to_string(),
-            "Imported shop.sql into shop: 12 tables, 3 views and 4 functions replaced, 2 foreign keys and the grants kept."
+            "Replaced shop from shop.sql: 2 objects dropped and made again, 1 made new. Only the tables public.a and public.b were taken from the file."
         );
         assert_eq!(n.warnings.len(), 1, "its warning listed");
+        let sqlite = json!({ "into": "replace", "database": null, "replaced": { "objects": ["main.a", "main.n"], "existed": ["main.a"] } });
+        assert_eq!(imported(true, Ok(sqlite)).unwrap().text.to_string(), "Replaced shop from shop.sql: 1 object dropped and made again, 1 made new.");
+        let none = json!({ "into": "replace", "database": "shop", "replaced": { "objects": [], "existed": [], "picked": null } });
+        assert_eq!(imported(true, Ok(none)).unwrap().text.to_string(), "Replaced shop from shop.sql.");
         let new = imported(false, Ok(json!({ "into": "new", "database": "shop_new", "replaced": null }))).unwrap();
         assert_eq!(new.text.to_string(), "Imported into the new database shop_new.");
         let file = imported(false, Ok(json!({ "into": "new", "file": "/tmp/shop-import.sqlite", "replaced": null }))).unwrap();
