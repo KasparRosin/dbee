@@ -3500,7 +3500,6 @@ fn a_file_changed_since_inspected_is_not_replaced_under_its_token() {
 /// file: rows, a whole plain dump, an archive, tables picked from an archive. The refusal says to
 /// inspect the file first, and the database is as it was.
 #[test]
-#[ignore = "the refusal is held back until every caller sends `confirmed`"]
 fn a_replace_without_an_inspection_s_token_is_refused() {
     require_testdb!();
     let rows = "-- dbee rows export (PostgreSQL)\nINSERT INTO \"mine\" (\"x\") VALUES\n  (CAST('8' AS integer));\n-- dbee rows export complete\n";
