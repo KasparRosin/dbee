@@ -1,6 +1,6 @@
 # Decisions
 
-> **Last reviewed:** 2026-11-23 · **Last updated:** 2026-12-06 · **Change:** minor (replaces: one transaction without undo, only what the file makes, a confirmation token that covers the dump file; a SQLite replace; the repeated hour warned about)
+> **Last reviewed:** 2026-11-23 · **Last updated:** 2026-12-06 · **Change:** minor (replaces: one transaction without undo, only what the file makes, a confirmation token; a SQLite replace; the repeated hour warned about)
 
 Significant decisions, newest last. Add an entry for every significant dependency, platform or process choice.
 
@@ -432,8 +432,3 @@ Significant decisions, newest last. Add an entry for every significant dependenc
 
 - **Decision:** a query result exported as SQL from MySQL or MariaDB writes each `TIMESTAMP` as the text the server printed in the tab's time zone. In a zone with daylight saving, the two instants of the hour the clocks repeat print alike, and the file loads both as one of them. dbee does not try to tell them apart; it warns (`localTimeTwice`) when a value falls in that hour (asked of the tab's session), or, for a result run again for the file, whenever the zone changes its offset in any year from 1970 to 2037, and says to run the query in a session in time zone `'+00:00'` and export again. A table's export is written in `'+00:00'` and has no such hour.
 - **Why:** a result holds the printed text only, and the instant it came from is not in it, so a file written from it cannot be made exact afterwards. Guessing one of the two would change data without saying so. The warning names the column, how many values and the first, so the user can decide, and the remedy gives a result that keeps every instant.
-
-## 2026-12-06: A replace's token covers the dump file, which is compared again before the first change
-
-- **Decision:** `replaces.token` also covers the dump file as it was read (its length, modification time and a hash of its bytes). `database.import` with `confirmed` reads the file again before its first change and refuses with `changedSinceInspected` when it differs, even if its length and time are the same. A file changed while the replace is already running it is not covered. On SQLite the file is stamped again after it ran as well.
-- **Why:** the confirmation says what the replace will do, and the replace is what the file says: a dump changed between the inspection and the run (another table, another statement) would do something nobody confirmed. The hash catches a rewrite that keeps the length and the modification time.
