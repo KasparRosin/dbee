@@ -1440,7 +1440,9 @@ fn page_by_parts(ui: &egui::Ui, parts: &[egui::Rect], gap: f32) {
         return;
     }
     let view = ui.clip_rect();
-    let fits = |p: &&egui::Rect| p.height() >= 1.0 && p.height() + gap <= view.height();
+    // egui rounds a part's edges to fractions of a point: one exactly as tall as the view less
+    // the gap can come out a little taller, and is still whole in view to within a pixel.
+    let fits = |p: &&egui::Rect| p.height() >= 1.0 && p.height() + gap <= view.height() + PIXEL;
     // A part that ends within a pixel of the edge is whole in view: paging to it again would
     // leave the view where it is, and Page Down would never get past it.
     let down = parts.iter().filter(fits).find(|p| p.top() > view.top() && p.bottom() > view.bottom() + PIXEL);
