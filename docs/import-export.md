@@ -1,6 +1,6 @@
 # Importing and exporting
 
-> **Last reviewed:** 2026-12-06 · **Last updated:** 2026-12-06 · **Change:** major (new document; second pass: encodings, MySQL and MariaDB dump import, replacing rows or a whole dump in PostgreSQL)
+> **Last reviewed:** 2026-12-06 · **Last updated:** 2026-12-06 · **Change:** major (new document; second pass: encodings, MySQL and MariaDB dump import, replacing rows or a whole dump in PostgreSQL, replacing from a SQLite dump, picking tables from an archive)
 
 dbee exports a table, the rows a table tab shows, several tables or a query result to CSV, JSON, JSON Lines or SQL. It exports a whole database as a dump file, and imports a dump into a new database. On PostgreSQL it can also replace rows or objects of the open database from a file, and on SQLite the objects of the open database from a dump. It imports a CSV, JSON or JSON Lines file into a table, or as a new table. Every step below is also a command: [`control-protocol.md`](control-protocol.md) has the shapes, [`agents.md`](agents.md) an example.
 
@@ -139,7 +139,7 @@ The grid shows the first rows as the database will store them. Fix what the note
 
 dbee tells UTF-8 and UTF-16 by itself: from the byte order mark, or, in UTF-16 without one, from the pattern of zero bytes in the first 4,096 bytes. It never guesses Windows-1252 or Windows-1257, because nearly every byte sequence is valid in both.
 
-1. If the page says "`<file>` isn't UTF-8 (line N): choose its encoding.", open ENCODING and choose the file's: UTF-8, UTF-16, UTF-16, little-endian, UTF-16, big-endian, Windows-1252, Western or Windows-1257, Baltic.
+1. If the page says the file isn't UTF-8, open ENCODING and choose the file's encoding.
 2. Look at the first rows in the grid: they are read in the encoding you chose. If an accent is wrong, choose another.
 
 A file that ends in the middle of a character, or inside a quoted CSV value, is called cut: the message says "it was cut" and names the line where that character or value starts, instead of asking for another encoding. Export the file again or copy it whole.
@@ -256,15 +256,15 @@ REPLACE in **File ▸ Import Database…** replaces what a file holds in the ope
 1. Commit or roll back any open transaction on the connection, and apply or discard the changes staged in table tabs. dbee refuses to start otherwise and says which.
 2. Choose **File ▸ Import Database…** and pick the file with CHOOSE.
 3. Under INTO choose REPLACE. On PostgreSQL, for a file of rows, also choose SCHEMA: the schema the rows go into.
-4. Read the confirmation. REPLACE can be pressed only after every part of it has been whole in view, and it goes off again when the file, INTO or SCHEMA change. In a small window, Page Down and Page Up step through the parts.
+4. Read the confirmation. REPLACE can be pressed only after every part of it has been whole in view, and it goes off again when the file, INTO or SCHEMA change. In a small window, Page Down and Page Up step through the parts. In a very small window a long part (a long list of triggers or policies) may not fit whole, and then the window has to be made larger before REPLACE can be pressed.
 5. Press REPLACE.
 
 What the confirmation lists:
 
-- for a file of rows: ROWS DELETED · N, every table whose rows go (a partitioned table's partitions included), then your triggers on them (they run for every row deleted and added) and your policies (they do not apply: row security is off for the import);
-- for a whole dump, on PostgreSQL and SQLite: what is dropped and made again with its rows, what is made new, and the triggers, rules and policies the database has on the replaced tables (after the replace only what the file makes is there). On PostgreSQL it also lists the objects that lose their owner and grants, since each is made again as you. A line names at most six objects, then "and N more".
+- for a file of rows: ROWS DELETED · N, every table whose rows go (a partitioned table's partitions included; the list shows six at a time, so scroll it to see the rest), then your triggers on them (they run for every row deleted and added) and your policies (they do not apply: row security is off for the import);
+- for a whole dump, on PostgreSQL and SQLite: what is dropped and made again with its rows, what is made new, and the triggers, rules and policies the database has on the replaced tables (after the replace only what the file makes is there). On PostgreSQL it also lists the objects that lose their owner and grants, since each is made again as you. The lines of what is dropped, made new or loses its owner name at most six objects, then "and N more"; the triggers, rules and policies lines name up to 100.
 
-When the database changed since the dialog read the file, REPLACE is refused with nothing changed, the dialog says what is new or gone, and it reads the file again: look at the new confirmation, then press REPLACE again. REPLACE is also off, with its reason on the screen, when dbee refuses what it would replace (a rule on a replaced table; objects outside the file that depend on what it replaces, named) or cannot read what it would replace (a data-only archive, a gzipped archive: "dbee could not read what this file would replace…").
+When the database changed since the dialog read the file, REPLACE is refused with nothing changed, the dialog comes back and reads the file again (on PostgreSQL it also names what is new or gone, when dbee still holds the earlier reading): look at the new confirmation, then press REPLACE again. REPLACE is also off, with its reason on the screen, when dbee refuses what it would replace (a rule on a replaced table; objects outside the file that depend on what it replaces, named) or cannot read what it would replace (a data-only archive, a gzipped archive: "dbee could not read what this file would replace…").
 
 On PostgreSQL "Keep owners and grants" is not offered for a replace: what the file makes is made again as you, without its owners and grants. A replace takes the whole archive: under REPLACE the TABLES list is fixed, every table ticked, and says so.
 
@@ -299,7 +299,7 @@ When it is done, the notice says how many tables' rows were replaced in which sc
 
 ### A whole dump (PostgreSQL)
 
-Replaces the objects a dump makes, with their rows. The dump is an archive (the default **Archive** format of Export Database…, read through `pg_restore`; see [Installing the database tools](#installing-the-database-tools)) or plain SQL made with `pg_dump --clean --if-exists`. Everything the file does not make stays: other tables, other schemas, and the schemas themselves (a replace never drops a schema: the file's `DROP SCHEMA` is left out, and its `CREATE SCHEMA` gets `IF NOT EXISTS`). **Owners and grants of the replaced objects are lost**: each is made again as your login, without them.
+Replaces the objects a dump makes, with their rows. The dump is an archive (the default **Archive** format of Export Database…, read through `pg_restore`; see [Installing the database tools](#installing-the-database-tools)) or plain SQL made with `pg_dump --clean` (with or without `--if-exists`). Everything the file does not make stays: other tables, other schemas, and the schemas themselves (a replace never drops a schema: the file's `DROP SCHEMA` is left out, and its `CREATE SCHEMA` gets `IF NOT EXISTS`). **Owners and grants of the replaced objects are lost**: each is made again as your login, without them.
 
 A UNIQUE, CHECK, EXCLUDE or FOREIGN KEY constraint that the database has on a replaced table and the file does not make again goes away with the table, and the confirmation does not list it beforehand: compare the table's constraints with the file's before you press REPLACE.
 
@@ -318,7 +318,7 @@ Refused when dbee reaches the statement, as `dumpRefused`, and rolled back, so n
 
 When another session holds a lock: dbee locks the tables the file replaces (`ACCESS EXCLUSIVE`) before the first `DROP`. While another session holds one, the footer says `waiting for another session to release <schema.table>`. It waits until that session's transaction ends (or the session does); CANCEL ends it with nothing changed. dbee tries each lock for 100 ms before it says so.
 
-"The database changed since it was inspected" means: what dbee reads again inside its transaction, after the locks, no longer matches what the dialog showed (a table, trigger, rule, policy, what exists, what refuses, who owns what). The replace is refused and nothing changes.
+"The database changed since the file was inspected" means: what dbee reads again inside its transaction, after the locks, no longer matches what the dialog showed (a table, trigger, rule, policy, what exists, what refuses, who owns what). The replace is refused and nothing changes.
 
 A replace that fails on a statement the server refuses ends with the server's error and nothing changed. The file may make at most 100,000 objects. Afterwards dbee reloads the open table tabs of the connection, as after a replace of rows, but not the tree: choose **View ▸ Refresh Schema** to see a changed structure.
 
