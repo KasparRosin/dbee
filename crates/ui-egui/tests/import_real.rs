@@ -490,14 +490,13 @@ fn exists(t: &TestTarget, made: &Made<'_>) -> bool {
 #[test]
 fn a_key_value_missing_far_into_the_file_names_its_row_and_leaves_no_table() {
     let db = dbee_testkit::require_testdb!();
-    // The file as the preview reads it, every key there; then, before IMPORT, the last row's
-    // key gone, as when the file is changed between the two.
-    let mut whole = String::from("code,name\n");
+    // Every key there in the part the preview's scan reads; the last row's key missing, past it.
+    // (A file changed between the preview and IMPORT is refused as changed, not imported.)
+    let mut text = String::from("code,name\n");
     for n in 1..18_000 {
-        whole.push_str(&format!("c{n},item {n}\n"));
+        text.push_str(&format!("c{n},item {n}\n"));
     }
-    let text = format!("{whole}c18000,the last\n");
-    let changed = format!("{whole},the last\n");
+    text.push_str(",the last\n");
     for t in families(db) {
         let at = t.name();
         let made = scratch_name(&t, "imp_new");
@@ -522,7 +521,6 @@ fn a_key_value_missing_far_into_the_file_names_its_row_and_leaves_no_table() {
         });
         ui.frame();
         assert!(ui.tag("newtable-col-problem-0").is_none(), "{at}: every key there in the file read");
-        std::fs::write(&path, &changed).unwrap();
         ui.click("import-run");
         ui.until("the band", |ui| ui.tag("import-band").is_some_and(|t| t["value"]["heading"] == json!("Nothing was imported")));
         assert_eq!(ui.value("import-band")["message"], json!("Row 18000: code: has no value, and the table's key needs one in every row."), "{at}");
