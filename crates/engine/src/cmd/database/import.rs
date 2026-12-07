@@ -29,7 +29,7 @@ use dbee_sql::dumpfilter::trailer::Maker;
 use dbee_sql::splitter::SplitError;
 use serde_json::json;
 
-use super::inspect::{mismatch, read_failed};
+use super::inspect::{dump_incomplete, not_for, read_failed, read_file};
 use super::{DatabaseError, MadeBy, tools};
 use crate::jobs::Stop;
 use crate::transfers::Failed;
@@ -54,11 +54,6 @@ pub(super) struct Restore {
     pub ask: tools::Ask,
     /// The folder the run's own folder is made in.
     pub run_base: PathBuf,
-}
-
-/// A database name as PostgreSQL reads a quoted identifier.
-fn quoted(name: &str) -> String {
-    format!("\"{}\"", name.replace('"', "\"\""))
 }
 
 /// Checks a new database's name: what PostgreSQL takes as a name.
@@ -127,8 +122,10 @@ async fn run(plan: NewDatabase, control: SideConnect, target: SideConnect, stop:
         refused_before(&plan.path, check, stop).await.map_err(|e| exec_failed(e, &plan.path, MadeBy { tool: "pg_dump".into(), version: None }))?;
     }
     let control = control.open(Purpose::Browse, stop).await.map_err(|e| db_failed(&e.into_db_error()))?;
+    // The name holds no NUL (`check_name`), the one thing the quoting refuses.
+    let quoted = super::replace::ident(&plan.name)?;
     // From `template0`, as a restore wants: `template1` may hold objects and settings of its own.
-    let made = format!("CREATE DATABASE {} TEMPLATE template0", quoted(&plan.name));
+    let made = format!("CREATE DATABASE {quoted} TEMPLATE template0");
     control.run_untyped(&made, QUERY_LIMITS).await.map_err(|e| db_failed(&e))?;
     let ran = into_new(&plan, &facts, maker, restore, picked.as_ref(), target, stop, progress).await;
     match ran {
@@ -138,7 +135,7 @@ async fn run(plan: NewDatabase, control: SideConnect, target: SideConnect, stop:
             progress.set_step(Some(Step::Cleaning));
             // The import's own connection is ended by now; a session still on the database
             // (none of dbee's) is ended by the drop.
-            let drop = format!("DROP DATABASE IF EXISTS {} WITH (FORCE)", quoted(&plan.name));
+            let drop = format!("DROP DATABASE IF EXISTS {quoted} WITH (FORCE)");
             if let Err(d) = control.run_untyped(&drop, QUERY_LIMITS).await {
                 log::warn!("the new database of a failed import could not be dropped: {}", d.code());
                 left_behind(&mut e, &plan.name);
@@ -191,22 +188,10 @@ fn check_file(facts: &Inspected) -> Result<Maker, EngineError> {
         // `pg_restore` writes it as pg_dump writes a plain file, with its trailer: the run
         // checks that at the end of what it read.
         Kind::PgArchive => return Ok(Maker::PgDump),
-        Kind::Sql => {
-            let (why, what) = super::inspect::unknown_maker(DbKind::Postgres);
-            return Err(DatabaseError::DumpRefused { why, object: None, statement: None, line: None, what_to_do: what }
-                .into_error("No known tool made this file; nothing was imported."));
-        }
-        other => {
-            let (why, _) = mismatch(other, DbKind::Postgres);
-            let file_kind = super::inspect::dump_kind(other);
-            return Err(DatabaseError::DumpMismatch { file_kind, connection_kind: "postgres".into() }.into_error(why.message));
-        }
+        other => return Err(not_for(other, DbKind::Postgres)),
     }
     if facts.complete != Some(true) {
-        let made_by = facts.tool.as_ref().map(|(tool, version)| MadeBy { tool: tool.clone(), version: version.clone() }).unwrap_or_default();
-        return Err(
-            DatabaseError::DumpIncomplete { made_by }.into_error("The file ends early: it has no end mark, so it was cut; nothing was imported.")
-        );
+        return Err(dump_incomplete(facts));
     }
     Ok(Maker::PgDump)
 }
@@ -241,17 +226,7 @@ pub(super) async fn restore_tool(r: &Restore, facts: &Inspected, stop: &Stop) ->
     };
     let run = run.map_err(|e| super::bad(format!("dbee's run folder could not be made: {e}")))?;
     let Some(tool) = looked.tool else {
-        let state = looked.state;
-        return Err(match state.refusal.clone() {
-            Some(refusal) => {
-                let message = refusal.why.message.clone();
-                DatabaseError::ToolRefused(refusal).into_error(message)
-            }
-            None => {
-                let message = tools::missing_message(&state.needs, "import this file");
-                DatabaseError::ToolMissing(Box::new(state)).into_error(message)
-            }
-        });
+        return Err(tools::no_tool(looked.state, "import this file"));
     };
     Ok((run, tool))
 }
@@ -351,12 +326,7 @@ pub(super) async fn pick(path: &std::path::Path, kind: Kind, tables: &[dbee_core
     if tables.is_empty() || tables.len() > dbee_dump::pick::PICKED_MAX {
         return Err(super::bad(format!("`tables` must name 1 to {} tables", dbee_dump::pick::PICKED_MAX)));
     }
-    let file = path.to_owned();
-    let toc = match tokio::task::spawn_blocking(move || inspect::toc(&file)).await {
-        Ok(r) => r,
-        Err(e) => Err(e.to_string()),
-    };
-    let Some(toc) = toc.map_err(|os| read_failed(path.to_owned(), os))? else {
+    let Some(toc) = read_file(path, inspect::toc).await? else {
         let why = Words::new("listingUnread", "dbee cannot read this archive's table of contents, so tables cannot be picked from it.");
         let what = Words::new("importWhole", "Import the whole archive, or export the tables again with Export Database….");
         return Err(DatabaseError::DumpRefused { why, object: None, statement: None, line: None, what_to_do: what }

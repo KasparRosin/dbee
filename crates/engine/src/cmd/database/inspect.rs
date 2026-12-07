@@ -12,7 +12,6 @@ use dbee_config::DbKind;
 use dbee_driver::{Connection, Purpose, QUERY_LIMITS};
 use dbee_dump::inspect::{self, Inspected, Kind};
 use dbee_dump::tools::{ArchiveFormat, Need, Version, search};
-use dbee_sql::Dialect;
 
 use super::{DumpKind, DumpSource, FileFacts, MadeBy, ObjectCounts, OnTable, REPLACES_LISTED, Replaces, Versions, tools};
 use crate::jobs::Stop;
@@ -94,6 +93,35 @@ fn rows_fit(engine: &str, to: DbKind) -> bool {
 /// Whether the file is SQL rows dbee wrote, and from which engine.
 fn dbee_rows_of(read: &Inspected) -> Option<&'static str> {
     (read.kind == Kind::Sql && read.tool.as_ref().is_some_and(|(t, _)| t == "dbee")).then_some(read.engine).flatten()
+}
+
+/// The tool that made the file, as the inspection read it (empty when none is known).
+pub(super) fn made_by(facts: &Inspected) -> MadeBy {
+    facts.tool.as_ref().map(|(tool, version)| MadeBy { tool: tool.clone(), version: version.clone() }).unwrap_or_default()
+}
+
+/// `dumpIncomplete`: the file has no end mark.
+pub(super) fn dump_incomplete(facts: &Inspected) -> EngineError {
+    super::DatabaseError::DumpIncomplete { made_by: made_by(facts) }
+        .into_error("The file ends early: it has no end mark, so it was cut; nothing was imported.")
+}
+
+/// Why a file of `kind`, which is not a dump of `to`'s engine, cannot be imported into `to`: SQL
+/// no known tool made (`unknownMaker`) or a dump of another engine (`dumpMismatch`).
+pub(super) fn not_for(kind: Kind, to: DbKind) -> EngineError {
+    if kind == Kind::Sql {
+        let (why, what) = unknown_maker(to);
+        return super::DatabaseError::DumpRefused { why, object: None, statement: None, line: None, what_to_do: what }
+            .into_error("No known tool made this file; nothing was imported.");
+    }
+    let (why, _) = mismatch(kind, to);
+    let connection_kind = match to {
+        DbKind::Postgres => "postgres",
+        DbKind::MySql => "mysql",
+        DbKind::MariaDb => "mariadb",
+        DbKind::Sqlite => "sqlite",
+    };
+    super::DatabaseError::DumpMismatch { file_kind: dump_kind(kind), connection_kind: connection_kind.into() }.into_error(why.message)
 }
 
 /// Why an import into `to` refuses a file of SQL no known tool made, and what to do, in the
@@ -184,10 +212,7 @@ pub(super) fn inspect_file(s: &mut Session, params: &crate::Json) -> Result<Outc
     }
     let to = id.and_then(|id| s.state.connection(Which::Id(id))).map(|c| For {
         kind: c.config.kind,
-        server: match c.config.kind {
-            DbKind::Postgres => super::export::pg_version(c.info.version_num),
-            _ => Version::parse(&c.info.version).unwrap_or(Version { major: 0, minor: 0, patch: 0 }),
-        },
+        server: super::export::server_version(c),
         product: product(c.config.kind),
     });
     // The names the server has, for NEW DATABASE's proposal: read on a connection of its own.
@@ -249,6 +274,20 @@ pub(super) fn inspect_file(s: &mut Session, params: &crate::Json) -> Result<Outc
         apply
     });
     Ok(Outcome::Started(job))
+}
+
+/// What `read` reads of the file at `path`, on a blocking thread; [`read_failed`] when it (or
+/// the thread) fails.
+pub(super) async fn read_file<T: Send + 'static>(
+    path: &std::path::Path,
+    read: impl FnOnce(&std::path::Path) -> Result<T, String> + Send + 'static,
+) -> Result<T, EngineError> {
+    let file = path.to_owned();
+    let r = match tokio::task::spawn_blocking(move || read(file.as_path())).await {
+        Ok(r) => r,
+        Err(e) => Err(e.to_string()),
+    };
+    r.map_err(|os| read_failed(path.to_owned(), os))
 }
 
 /// `file`: the dump file could not be read, as the system said.
@@ -432,12 +471,7 @@ pub(super) async fn whole_replaces_of(conn: &dyn Connection, file: &dbee_dump::p
 /// The user's triggers (not a key's own), rules and row-security policies on the relations of
 /// `set`, each list with its whole count, in a [`Replaces`] otherwise empty.
 async fn users_code(conn: &dyn Connection, set: &[super::replace::Rel]) -> Option<Replaces> {
-    let d = Dialect::Postgres;
-    let mut oids = Vec::with_capacity(set.len());
-    for r in set {
-        oids.push(format!("{}::pg_catalog.oid", d.literal(&r.oid).ok()?));
-    }
-    let oids = oids.join(", ");
+    let oids = super::replace::oid_list(set).ok()?;
     let on = |from: &str, name: &str, rel: &str, extra: &str| {
         format!(
             "SELECT n.nspname::text || '.' || c.relname::text, x.{name}::text, count(*) OVER ()::text FROM {from} x \

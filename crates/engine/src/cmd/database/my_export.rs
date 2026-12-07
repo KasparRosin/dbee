@@ -15,17 +15,17 @@ use std::sync::atomic::Ordering;
 use dbee_config::ALLOW_PUBLIC_KEY;
 use dbee_driver::transfer::Progress;
 use dbee_driver::{Connection, DbError, Limits, PartFile};
-use dbee_dump::command::{CommandError, ToolCommand, mysql};
+use dbee_dump::command::{ToolCommand, mysql};
 use dbee_dump::export::{
     MY_GRANT_LINES_MAX, MY_MASKING_POLICIES, MyExport, MyObjects, my_dump_args, my_dump_complete, my_progress_table, my_rights, plugin_dir,
 };
-use dbee_dump::secrets::{RunDir, SecretError};
+use dbee_dump::secrets::RunDir;
 use dbee_dump::tls::bridge::{Bridge, BridgeError, Upstream};
 use dbee_dump::tls::{TlsInput, ToolTls, Via, tls_plan};
 use dbee_dump::tools::{Found, ToolFamily};
 use serde_json::json;
 
-use super::export::{Plan, password_unfit, run_tool, tool_failed, wrote_no_export};
+use super::export::{Plan, command_failed, run_tool, tool_failed, wrote_no_export};
 use super::{DatabaseError, tools};
 use crate::Json;
 use crate::cmd::connection::db_error;
@@ -184,14 +184,6 @@ fn left_out_warning(objects: MyObjects, right: &str, database: &str) -> Warning 
         code,
         object: Some(database.to_owned()),
         message: format!("The file holds none of {database}'s {what}: the account lacks the {right} right to read them."),
-    }
-}
-
-/// A command that could not be built: the password (which goes into the option file) or a name.
-fn command_failed(e: CommandError) -> Failed {
-    match e {
-        CommandError::Secret(SecretError::Unfit | SecretError::TooLong) => password_unfit().into(),
-        e => crate::cmd::bad(e.to_string()).into(),
     }
 }
 

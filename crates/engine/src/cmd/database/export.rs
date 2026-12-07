@@ -18,8 +18,8 @@ use std::time::Duration;
 use dbee_config::ConnectionConfig;
 use dbee_driver::transfer::{Progress, Step};
 use dbee_driver::{Connection, DbError, Limits, PartFile, Purpose, TlsState};
-use dbee_dump::command::ToolCommand;
 use dbee_dump::command::pg::{PgTarget, connect, forward_accepts};
+use dbee_dump::command::{CommandError, ToolCommand};
 use dbee_dump::export::{
     Format, MyExport, PG_CHILDREN_MAX, PG_TABLE_AND_CHILDREN, PgExport, What, application_name, pg_cancel_sql, pg_children_sql, pg_dump_args,
     pg_progress_table,
@@ -75,6 +75,15 @@ pub(super) fn pg_version(num: u32) -> Version {
         Version { major: num / 10_000, minor: num % 10_000, patch: 0 }
     } else {
         Version { major: num / 10_000, minor: num / 100 % 100, patch: num % 100 }
+    }
+}
+
+/// The server's version of `c`: Postgres's from [`pg_version`], the others' read from the numbers
+/// the driver gives (MySQL's and MariaDB's alone, `8.0.46`, `13.0.2`), `0.0.0` when they do not read.
+pub(super) fn server_version(c: &crate::state::Connected) -> Version {
+    match c.config.kind {
+        dbee_config::DbKind::Postgres => pg_version(c.info.version_num),
+        _ => Version::parse(&c.info.version).unwrap_or(Version { major: 0, minor: 0, patch: 0 }),
     }
 }
 
@@ -138,18 +147,7 @@ async fn export(
     };
     let run = run.map_err(|e| Failed::from(file_failed(&plan.path, e.to_string())))?;
     let Some(tool) = looked.tool else {
-        let state = looked.state;
-        return Err(match state.refusal.clone() {
-            Some(r) => {
-                let message = r.why.message.clone();
-                DatabaseError::ToolRefused(r).into_error(message)
-            }
-            None => {
-                let message = tools::missing_message(&state.needs, "export this database");
-                DatabaseError::ToolMissing(Box::new(state)).into_error(message)
-            }
-        }
-        .into());
+        return Err(tools::no_tool(looked.state, "export this database").into());
     };
     let mut export = match &plan.export {
         Export::Pg(e) => e.clone(),
@@ -216,10 +214,7 @@ async fn export(
     let mut cmd = ToolCommand::new(tool.program(), &run);
     let built = pg_dump_args(&mut cmd, &export).and_then(|()| connect(&mut cmd, &run, &target, &plan.password, &libpq));
     if let Err(e) = built {
-        return Err(match e {
-            dbee_dump::command::CommandError::Secret(SecretError::Unfit | SecretError::TooLong) => password_unfit().into(),
-            e => crate::cmd::bad(e.to_string()).into(),
-        });
+        return Err(command_failed(e));
     }
     let shown = cmd.shown();
     let (path, force, allowed) = (plan.path.clone(), plan.force, plan.allowed_dirs.clone());
@@ -506,6 +501,15 @@ pub(super) fn tool_failed(ended: &Ended, command: String) -> Failed {
     Failed(Box::new((DatabaseError::ToolFailed(data).into_error(message), Some((command, ended.lines.join("\n"), ended.dropped)))))
 }
 
+/// A command that could not be built: the password (which goes into the tool's password or
+/// option file) or a name.
+pub(super) fn command_failed(e: CommandError) -> Failed {
+    match e {
+        CommandError::Secret(SecretError::Unfit | SecretError::TooLong) => password_unfit().into(),
+        e => crate::cmd::bad(e.to_string()).into(),
+    }
+}
+
 /// `toolRefused` `passwordUnfit`: the password cannot go into the tool's password file.
 pub(super) fn password_unfit() -> EngineError {
     let why = Words::new(
@@ -523,14 +527,15 @@ pub(super) fn password_unfit() -> EngineError {
 /// `{what, tables}` as a MySQL or MariaDB export's choices: the tables of the database exported
 /// (their schema is that database).
 pub(super) fn my_export(what: Option<&str>, tables: Option<Vec<dbee_core::TableRef>>) -> MyExport {
-    MyExport {
-        what: match what {
-            Some("structure") => What::Structure,
-            Some("data") => What::Data,
-            _ => What::Both,
-        },
-        tables: tables.unwrap_or_default().into_iter().map(|t| t.name).collect(),
-        leave_out: Vec::new(),
+    MyExport { what: what_of(what), tables: tables.unwrap_or_default().into_iter().map(|t| t.name).collect(), leave_out: Vec::new() }
+}
+
+/// `what` as what an export dumps: `structure`, `data`, or else both.
+fn what_of(what: Option<&str>) -> What {
+    match what {
+        Some("structure") => What::Structure,
+        Some("data") => What::Data,
+        _ => What::Both,
     }
 }
 
@@ -538,11 +543,7 @@ pub(super) fn my_export(what: Option<&str>, tables: Option<Vec<dbee_core::TableR
 pub(super) fn pg_export(what: Option<&str>, format: Option<&str>, tables: Option<Vec<dbee_core::TableRef>>, keep_owners: bool) -> PgExport {
     PgExport {
         format: if format == Some("sql") { Format::Sql } else { Format::Archive },
-        what: match what {
-            Some("structure") => What::Structure,
-            Some("data") => What::Data,
-            _ => What::Both,
-        },
+        what: what_of(what),
         tables: tables.unwrap_or_default().into_iter().map(|t| (t.schema, t.name)).collect(),
         keep_owners,
         and_children: false,

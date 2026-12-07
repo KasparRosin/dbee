@@ -41,8 +41,8 @@ use dbee_sql::dumpfilter::postgres::{Rows, Target as PgTarget};
 use serde_json::json;
 
 use super::import::exec_failed;
-use super::inspect::read_failed;
-use super::{DatabaseError, Dependent, ForeignKeyFails, MadeBy};
+use super::inspect::{dump_incomplete, made_by, read_file};
+use super::{DatabaseError, Dependent, ForeignKeyFails};
 use crate::jobs::Stop;
 use crate::transfers::side::SideConnect;
 use crate::transfers::{Failed, Started, TransferFrom, TransferKind, Words, cancelled, db_failed};
@@ -143,7 +143,7 @@ async fn run(plan: Replace, side: SideConnect, stop: &Stop, progress: &Progress)
         return whole::run(&plan, &facts, side, stop, progress).await;
     }
     let maker = check_file(&facts)?;
-    let made_by = facts.tool.as_ref().map(|(tool, version)| MadeBy { tool: tool.clone(), version: version.clone() }).unwrap_or_default();
+    let made_by = made_by(&facts);
     let conn = side.open(Purpose::Transfer, stop).await.map_err(|e| db_failed(&e.into_db_error()))?;
     let schema = match plan.schema.clone() {
         Some(schema) => schema,
@@ -152,12 +152,8 @@ async fn run(plan: Replace, side: SideConnect, stop: &Stop, progress: &Progress)
             .ok_or_else(|| crate::cmd::bad("the connection has no current schema: name the schema the rows go into"))?,
     };
     catalog_path(conn.as_ref()).await?;
-    let (path, compressed) = (plan.path.clone(), facts.compressed);
-    let named = match tokio::task::spawn_blocking(move || rows_tables(&path, compressed)).await {
-        Ok(r) => r,
-        Err(e) => Err(e.to_string()),
-    };
-    let named = named.map_err(|os| read_failed(plan.path.clone(), os))?;
+    let compressed = facts.compressed;
+    let named = read_file(&plan.path, move |p| rows_tables(p, compressed)).await?;
     if named.large_objects {
         return Err(large_objects().into());
     }
@@ -173,14 +169,12 @@ async fn run(plan: Replace, side: SideConnect, stop: &Stop, progress: &Progress)
             return Err(e);
         }
     };
-    let d = Dialect::Postgres;
-    let quoted = |name: &str| d.ident(name).map_err(|e| Failed::from(crate::cmd::bad(e.to_string())));
-    let mut before = vec![format!("SET LOCAL search_path = pg_catalog, {}, pg_temp", quoted(&schema)?), "SET LOCAL row_security = off".to_owned()];
+    let mut before = vec![format!("SET LOCAL search_path = pg_catalog, {}, pg_temp", ident(&schema)?), "SET LOCAL row_security = off".to_owned()];
     // The keys among the relations are set aside while their rows go and come, so that tables
     // referencing each other in a circle can be emptied and filled in any order; each is added
     // again before COMMIT, which checks every row against it.
     for k in &p.keys {
-        before.push(format!("ALTER TABLE {} DROP CONSTRAINT {}", k.on, quoted(&k.name)?));
+        before.push(format!("ALTER TABLE {} DROP CONSTRAINT {}", k.on, ident(&k.name)?));
     }
     // A partitioned table is emptied with its partitions; a plain table without its inheritance
     // children, which the file does not name.
@@ -195,7 +189,7 @@ async fn run(plan: Replace, side: SideConnect, stop: &Stop, progress: &Progress)
     }
     let mut after = Vec::with_capacity(p.keys.len());
     for k in &p.keys {
-        after.push(format!("ALTER TABLE {} ADD CONSTRAINT {} {}", k.on, quoted(&k.name)?, k.definition));
+        after.push(format!("ALTER TABLE {} ADD CONSTRAINT {} {}", k.on, ident(&k.name)?, k.definition));
     }
     let settings = column(conn.as_ref(), "SELECT name FROM pg_catalog.pg_settings").await?;
     let tables = p.tables.clone();
@@ -306,10 +300,7 @@ fn check_file(facts: &Inspected) -> Result<dbee_sql::dumpfilter::trailer::Maker,
     }
     match facts.maker().filter(|_| facts.complete == Some(true)) {
         Some(maker) => Ok(maker),
-        None => {
-            let made_by = facts.tool.as_ref().map(|(tool, version)| MadeBy { tool: tool.clone(), version: version.clone() }).unwrap_or_default();
-            Err(DatabaseError::DumpIncomplete { made_by }.into_error("The file ends early: it has no end mark, so it was cut; nothing was imported."))
-        }
+        None => Err(dump_incomplete(facts)),
     }
 }
 
@@ -339,14 +330,7 @@ async fn checked_tables(conn: &dyn Connection, schema: &str, named: Vec<Named>) 
                 format!("The file fills a table named {table}: a name beginning pg_ is the server's own, so a file of rows never fills one"),
             ));
         }
-        let d = Dialect::Postgres;
-        let lit = |v: &str| d.literal(v).map_err(|e| Failed::from(crate::cmd::bad(e.to_string())));
-        let sql = format!(
-            "SELECT c.relkind::text FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = {} AND c.relname = {}",
-            lit(schema)?,
-            lit(&table)?
-        );
-        match first(conn, &sql).await?.as_deref() {
+        match first(conn, &relkind(schema, &table)?).await?.as_deref() {
             Some("r" | "p") => tables.push(table),
             Some(_) => return Err(refused(&table, format!("{schema}.{table} is not a table, so the file's rows cannot replace its rows"))),
             None => return Err(refused(&table, format!("{schema} has no table {table}: the file's rows have nowhere to go"))),
@@ -361,6 +345,15 @@ async fn checked_tables(conn: &dyn Connection, schema: &str, named: Vec<Named>) 
 /// the catalog prints name every object with its schema.
 pub(in crate::cmd::database) async fn catalog_path(conn: &dyn Connection) -> Result<(), Failed> {
     first(conn, "SELECT pg_catalog.set_config('search_path', 'pg_catalog, pg_temp', false)").await.map(|_| ())
+}
+
+/// The query of the `relkind` of the relation `schema.name`: no row when there is none.
+fn relkind(schema: &str, name: &str) -> Result<String, Failed> {
+    Ok(format!(
+        "SELECT c.relkind::text FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = {} AND c.relname = {}",
+        lit(schema)?,
+        lit(name)?
+    ))
 }
 
 async fn first(conn: &dyn Connection, sql: &str) -> Result<Option<String>, Failed> {
@@ -382,7 +375,7 @@ fn lit(v: &str) -> Result<String, Failed> {
     Dialect::Postgres.literal(v).map_err(|e| Failed::from(crate::cmd::bad(e.to_string())))
 }
 
-fn ident(v: &str) -> Result<String, Failed> {
+pub(super) fn ident(v: &str) -> Result<String, Failed> {
     Dialect::Postgres.ident(v).map_err(|e| Failed::from(crate::cmd::bad(e.to_string())))
 }
 
@@ -413,7 +406,7 @@ fn rel_of(row: Vec<String>) -> Option<Rel> {
 }
 
 /// `oids` as a list of oid literals for `IN (…)`; `0` for none, which no relation has.
-fn oid_list(rels: &[Rel]) -> Result<String, Failed> {
+pub(super) fn oid_list(rels: &[Rel]) -> Result<String, Failed> {
     if rels.is_empty() {
         return Ok("0".into());
     }
@@ -528,11 +521,7 @@ async fn plan_rows(conn: &dyn Connection, schema: &str, file: dbee_dump::plan::R
     let keys = keys_among(conn, &set).await?;
     let mut sequences = Vec::with_capacity(file.sequences.len());
     for (in_schema, name) in file.sequences {
-        let sql = format!(
-            "SELECT c.relkind::text FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = {} AND c.relname = {}",
-            lit(&in_schema)?,
-            lit(&name)?
-        );
+        let sql = relkind(&in_schema, &name)?;
         if in_schema != schema || first(conn, &sql).await?.as_deref() != Some("S") {
             let dependent =
                 Dependent { kind: "sequence".into(), schema: Some(in_schema.clone()), name: name.clone(), depends_on: String::new(), change: None };

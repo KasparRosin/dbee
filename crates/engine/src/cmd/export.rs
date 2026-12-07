@@ -271,11 +271,7 @@ fn suggested_name(table: &TableRef, kind: Option<DbKind>, ext: &str) -> String {
     };
     let end = format!("-{}.{}", stamp(), file_name_part(ext));
     // Cut to the longest name a file system takes, as the several tables' names are.
-    let mut keep = NAME_BYTES.saturating_sub(end.len()).min(stem.len());
-    while !stem.is_char_boundary(keep) {
-        keep -= 1;
-    }
-    format!("{}{end}", &stem[..keep])
+    format!("{}{end}", crate::view::cut(&stem, NAME_BYTES.saturating_sub(end.len())))
 }
 
 /// `2026-12-05-1430`: now, in UTC (dbee reads no time zone yet).
@@ -810,13 +806,7 @@ fn aside_path(path: &Path, n: u64) -> PathBuf {
 
 /// `name` cut to at most `room` bytes.
 fn cut_name(name: &std::ffi::OsStr, room: usize) -> std::ffi::OsString {
-    let text = |t: &str| {
-        let mut at = room.min(t.len());
-        while !t.is_char_boundary(at) {
-            at = at.saturating_sub(1);
-        }
-        std::ffi::OsString::from(t.get(..at).unwrap_or_default())
-    };
+    let text = |t: &str| std::ffi::OsString::from(crate::view::cut(t, room));
     if let Some(t) = name.to_str() {
         return text(t);
     }
@@ -930,11 +920,7 @@ fn file_in(folder: &Path, schema: &str, table: &str, ext: &str, tagged: bool) ->
     let ext = file_name_part(ext);
     let name = if tagged || stem.len() + 1 + ext.len() > NAME_BYTES {
         let tag = format!("~{:016x}", fnv1a(&[schema.as_bytes(), &[0], table.as_bytes()]));
-        let mut keep = NAME_BYTES.saturating_sub(tag.len() + 1 + ext.len()).min(stem.len());
-        while !stem.is_char_boundary(keep) {
-            keep -= 1;
-        }
-        format!("{}{tag}.{ext}", &stem[..keep])
+        format!("{}{tag}.{ext}", crate::view::cut(&stem, NAME_BYTES.saturating_sub(tag.len() + 1 + ext.len())))
     } else {
         format!("{stem}.{ext}")
     };
@@ -965,7 +951,7 @@ pub(crate) fn not_a_device(part: String) -> String {
 }
 
 /// FNV-1a, 64 bits, over `parts` one after another: a hash that is the same in every build.
-fn fnv1a(parts: &[&[u8]]) -> u64 {
+pub(crate) fn fnv1a(parts: &[&[u8]]) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for b in parts.iter().flat_map(|p| p.iter()) {
         h ^= u64::from(*b);
@@ -1189,7 +1175,7 @@ impl RerunPlan {
     fn of(c: &crate::Connected, current: crate::state::CurrentDatabase, statement: &str, result: &dbee_core::ResultSet, session: u64) -> RerunPlan {
         let d = c.dialect;
         let kind = c.config.kind;
-        let shown = thousands(result.rows.len() as u64);
+        let shown = super::selection::thousands(result.rows.len() as u64);
         let words = |code: &str, message: String| Words::new(code, message);
         let settings = match kind {
             DbKind::Postgres => Settings::Postgres,
@@ -1257,19 +1243,6 @@ impl RerunPlan {
         }
         RerunPlan { why, differs, settings, variables, database }
     }
-}
-
-/// `n` with a comma between each group of three digits.
-fn thousands(n: u64) -> String {
-    let digits = n.to_string();
-    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
-    for (i, c) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(c);
-    }
-    out
 }
 
 /// A result held in memory, as an export writes it.

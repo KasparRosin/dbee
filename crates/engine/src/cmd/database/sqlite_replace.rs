@@ -63,7 +63,7 @@ use serde::Serialize;
 use serde_json::json;
 
 use super::import::exec_failed;
-use super::inspect::read_failed;
+use super::inspect::read_file;
 use super::{DatabaseError, Dependent, ForeignKeyFails, OnTable, REPLACES_LISTED};
 use crate::jobs::Stop;
 use crate::transfers::{Started, TransferFrom, TransferKind, Warning, WarningCode, Words, cancelled, db_failed};
@@ -130,19 +130,10 @@ async fn run(
     stop: &Stop,
     progress: &Progress,
 ) -> Result<Json, EngineError> {
-    let file = plan.path.clone();
-    let read = match tokio::task::spawn_blocking(move || inspect::inspect(&file)).await {
-        Ok(r) => r,
-        Err(e) => Err(e.to_string()),
-    };
-    let facts = read.map_err(|os| read_failed(plan.path.clone(), os))?;
+    let facts = read_file(&plan.path, inspect::inspect).await?;
     let (maker, made_by) = super::sqlite_import::check_file(&facts)?;
-    let (path, compressed) = (plan.path.clone(), facts.compressed);
-    let brings = match tokio::task::spawn_blocking(move || sqlite_file(&path, compressed)).await {
-        Ok(r) => r,
-        Err(e) => Err(e.to_string()),
-    };
-    let brings = brings.map_err(|os| read_failed(plan.path.clone(), os))?;
+    let compressed = facts.compressed;
+    let brings = read_file(&plan.path, move |p| sqlite_file(p, compressed)).await?;
     let tables: HashSet<String> = brings.made.iter().filter(|m| m.kind == "table").map(|m| m.name.clone()).collect();
     if let Some(t) = brings.fills.iter().find(|t| !tables.contains(*t) && !OWN_TABLES.contains(&t.as_str())) {
         return Err(outside(t, "fills"));
@@ -264,8 +255,6 @@ async fn inside(
     let counters =
         if has_table(conn, "sqlite_sequence").await? { rows(conn, "SELECT name, quote(seq) FROM main.sqlite_sequence").await? } else { Vec::new() };
     // Step 2: triggers, views and indexes first, then the tables.
-    let d = Dialect::Sqlite;
-    let ident = |n: &str| d.ident(n).map_err(|e| crate::cmd::bad(e.to_string()));
     for kind in ["trigger", "view", "index", "table"] {
         for o in existed.iter().filter(|o| o.kind == kind) {
             let sql = format!("DROP {} main.{}", kind.to_ascii_uppercase(), ident(&o.shown)?);
@@ -308,7 +297,6 @@ async fn inside(
     }
     // Step 4: the counters of tables the file does not make, as they were.
     if has_table(conn, "sqlite_sequence").await? {
-        let lit = |v: &str| d.literal(v).map_err(|e| crate::cmd::bad(e.to_string()));
         let mut keep = Vec::new();
         for t in tables {
             keep.push(lit(t)?);
@@ -326,10 +314,10 @@ async fn inside(
     }
     // Step 5.
     let mut warnings = Vec::new();
-    let fk_after = fk_rows(conn, Some(fk_before.rows.len())).await?;
+    let fk_after = fk_rows(conn, Some(fk_before.len())).await?;
     let mut in_file_damage = 0u64;
     let mut first_in_file = None;
-    for row in fk_after.rows.iter().filter(|r| !fk_before.has(r)) {
+    for row in fk_after.iter().filter(|r| !fk_before.contains(r)) {
         let (table, parent) = (row.table.to_ascii_lowercase(), row.parent.to_ascii_lowercase());
         if tables.contains(&table) && tables.contains(&parent) {
             in_file_damage = in_file_damage.saturating_add(1);
@@ -360,7 +348,7 @@ async fn inside(
             ),
         });
     }
-    let old: Vec<&FkRow> = fk_after.rows.iter().filter(|r| fk_before.has(r)).collect();
+    let old: Vec<&FkRow> = fk_after.iter().filter(|r| fk_before.contains(r)).collect();
     if let Some(row) = old.first() {
         warnings.push(Warning {
             code: WarningCode::ForeignKeyDamagedBefore,
@@ -398,8 +386,7 @@ async fn inside(
         if !triggers_before.iter().any(|(t, w, e)| t == table && w == write && e.is_none()) {
             continue;
         }
-        let lit = Dialect::Sqlite.literal(table).map_err(|e| crate::cmd::bad(e.to_string()))?;
-        let sql = format!("SELECT name FROM main.sqlite_schema WHERE type = 'trigger' AND tbl_name = {lit} ORDER BY name");
+        let sql = format!("SELECT name FROM main.sqlite_schema WHERE type = 'trigger' AND tbl_name = {} ORDER BY name", lit(table)?);
         let names: Vec<String> = rows(conn, &sql).await?.into_iter().filter_map(|r| r.into_iter().next()).collect();
         let message = format!("The triggers of {table} ({}) no longer compile after the replace ({error}); nothing was imported.", names.join(", "));
         return Err(DatabaseError::TriggerBroken { table: format!("main.{table}"), triggers: names, error: error.clone() }.into_error(message));
@@ -553,17 +540,12 @@ async fn said(conn: &dyn Connection, objects: &[Object], made: &[Made], settings
     let version = rows(conn, "PRAGMA main.schema_version").await?.first().and_then(|r| r.first().cloned()).unwrap_or_default();
     let mut counts = Vec::with_capacity(rows_of.len());
     for o in &rows_of {
-        let sql = format!("SELECT count(*) FROM main.{}", Dialect::Sqlite.ident(&o.shown).map_err(|e| crate::cmd::bad(e.to_string()))?);
+        let sql = format!("SELECT count(*) FROM main.{}", ident(&o.shown)?);
         counts.push(rows(conn, &sql).await?.first().and_then(|r| r.first().cloned()).unwrap_or_default());
     }
     let text = serde_json::to_string(&out).unwrap_or_default();
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     let rest = format!("\n{}:{}:{}\n{version}\n{}", stamp.bytes, stamp.hash, stamp.modified, counts.join(","));
-    for b in text.bytes().chain(rest.bytes()) {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x0100_0000_01b3);
-    }
-    out.token = format!("{h:016x}");
+    out.token = format!("{:016x}", crate::cmd::export::fnv1a(&[text.as_bytes(), rest.as_bytes()]));
     Ok(out)
 }
 
@@ -640,17 +622,6 @@ struct FkRow {
     fkid: String,
 }
 
-/// The foreign key check's rows, at most [`BASELINE_ROWS`].
-struct FkRows {
-    rows: Vec<FkRow>,
-}
-
-impl FkRows {
-    fn has(&self, r: &FkRow) -> bool {
-        self.rows.contains(r)
-    }
-}
-
 /// How many rows of the database reference nothing through their foreign keys, when they are
 /// more than the replace compares ([`BASELINE_ROWS`]).
 async fn past_compared(conn: &dyn Connection) -> Result<Option<u64>, EngineError> {
@@ -667,7 +638,7 @@ fn past_compared_why(n: u64) -> String {
 
 /// The foreign key check's rows; past [`BASELINE_ROWS`] the replace is refused. `before` is
 /// `None` before the file runs, and after it the number of rows there were before.
-async fn fk_rows(conn: &dyn Connection, before: Option<usize>) -> Result<FkRows, EngineError> {
+async fn fk_rows(conn: &dyn Connection, before: Option<usize>) -> Result<Vec<FkRow>, EngineError> {
     let limits = Limits { max_rows: BASELINE_ROWS.saturating_add(1), ..QUERY_LIMITS };
     let r = conn.run_untyped("PRAGMA main.foreign_key_check", limits).await.map_err(|e| db_failed(&e))?;
     // Past the rows it compares, dbee cannot tell an old dangling row from a new one: it refuses.
@@ -701,8 +672,7 @@ async fn fk_rows(conn: &dyn Connection, before: Option<usize>) -> Result<FkRows,
             }
         })
         .collect();
-    let rows = keyed(conn, rows).await?;
-    Ok(FkRows { rows })
+    keyed(conn, rows).await
 }
 
 /// The rows of `rows` that SQLite gives without a rowid (those of a `WITHOUT ROWID` table), each
@@ -711,9 +681,6 @@ async fn fk_rows(conn: &dyn Connection, before: Option<usize>) -> Result<FkRows,
 /// the foreign key's own columns; when they are not as many as SQLite counted, the replace
 /// cannot tell them apart and fails.
 async fn keyed(conn: &dyn Connection, checked: Vec<FkRow>) -> Result<Vec<FkRow>, EngineError> {
-    let d = Dialect::Sqlite;
-    let lit = |v: &str| d.literal(v).map_err(|e| crate::cmd::bad(e.to_string()));
-    let ident = |v: &str| d.ident(v).map_err(|e| crate::cmd::bad(e.to_string()));
     let (mut out, unnamed): (Vec<FkRow>, Vec<FkRow>) = checked.into_iter().partition(|r| r.rowid.is_some());
     let mut groups: Vec<(&str, &str, &str)> = unnamed.iter().map(|r| (r.table.as_str(), r.parent.as_str(), r.fkid.as_str())).collect();
     groups.sort_unstable();
@@ -781,7 +748,7 @@ async fn view_states(conn: &dyn Connection) -> Result<Vec<(String, Option<String
     let names = rows(conn, "SELECT name FROM main.sqlite_schema WHERE type = 'view'").await?;
     let mut out = Vec::new();
     for name in names.into_iter().filter_map(|r| r.into_iter().next()).take(VIEWS_MAX) {
-        let sql = format!("SELECT * FROM main.{} LIMIT 0", Dialect::Sqlite.ident(&name).map_err(|e| crate::cmd::bad(e.to_string()))?);
+        let sql = format!("SELECT * FROM main.{} LIMIT 0", ident(&name)?);
         let error = conn.run_untyped(&sql, QUERY_LIMITS).await.err().map(|e| e.to_string());
         out.push((name, error));
     }
@@ -796,13 +763,10 @@ async fn view_states(conn: &dyn Connection) -> Result<Vec<(String, Option<String
 /// here, where it would otherwise fail only at the next write of the table.
 async fn trigger_states(conn: &dyn Connection, tables: &HashSet<String>) -> Result<Vec<(String, &'static str, Option<String>)>, EngineError> {
     let on = rows(conn, "SELECT DISTINCT tbl_name FROM main.sqlite_schema WHERE type = 'trigger' ORDER BY 1").await?;
-    let d = Dialect::Sqlite;
-    let ident = |n: &str| d.ident(n).map_err(|e| crate::cmd::bad(e.to_string()));
     let mut out = Vec::new();
     for table in on.into_iter().filter_map(|r| r.into_iter().next()).filter(|t| !tables.contains(&t.to_ascii_lowercase())).take(VIEWS_MAX) {
         let t = ident(&table)?;
-        let lit = d.literal(&table).map_err(|e| crate::cmd::bad(e.to_string()))?;
-        let columns = rows(conn, &format!("SELECT name FROM pragma_table_info({lit}, 'main')")).await?;
+        let columns = rows(conn, &format!("SELECT name FROM pragma_table_info({}, 'main')", lit(&table)?)).await?;
         let mut set = Vec::new();
         let mut named = Vec::new();
         for c in columns.iter().filter_map(|r| r.first()) {
@@ -829,11 +793,18 @@ async fn trigger_states(conn: &dyn Connection, tables: &HashSet<String>) -> Resu
 }
 
 async fn has_table(conn: &dyn Connection, name: &str) -> Result<bool, EngineError> {
-    let sql = format!(
-        "SELECT count(*) FROM main.sqlite_schema WHERE type = 'table' AND name = {}",
-        Dialect::Sqlite.literal(name).map_err(|e| crate::cmd::bad(e.to_string()))?
-    );
+    let sql = format!("SELECT count(*) FROM main.sqlite_schema WHERE type = 'table' AND name = {}", lit(name)?);
     Ok(rows(conn, &sql).await?.first().and_then(|r| r.first()).is_some_and(|n| n != "0"))
+}
+
+/// `name` as a SQLite identifier.
+fn ident(name: &str) -> Result<String, EngineError> {
+    Dialect::Sqlite.ident(name).map_err(|e| crate::cmd::bad(e.to_string()))
+}
+
+/// `value` as a SQLite string literal.
+fn lit(value: &str) -> Result<String, EngineError> {
+    Dialect::Sqlite.literal(value).map_err(|e| crate::cmd::bad(e.to_string()))
 }
 
 async fn rows(conn: &dyn Connection, sql: &str) -> Result<Vec<Vec<String>>, EngineError> {

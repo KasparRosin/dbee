@@ -788,15 +788,10 @@ fn export(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
     crate::allowed::check(s.allowed_targets.as_deref(), &c.config)?;
     // What `database.findTools` found, until LOOK AGAIN runs it again: a refusal or a missing
     // tool is answered at once (the export's job searches only without it).
-    if let Some((_, cached)) = s.state.tools.iter().find(|(c, _)| *c == id) {
-        if let Some(r) = &cached.refusal {
-            let message = r.why.message.clone();
-            return Err(DatabaseError::ToolRefused(r.clone()).into_error(message));
-        }
-        if cached.chosen.is_none() {
-            let message = tools::missing_message(&cached.needs, "export this database");
-            return Err(DatabaseError::ToolMissing(Box::new(cached.clone())).into_error(message));
-        }
+    if let Some((_, cached)) = s.state.tools.iter().find(|(c, _)| *c == id)
+        && (cached.refusal.is_some() || cached.chosen.is_none())
+    {
+        return Err(tools::no_tool(cached.clone(), "export this database"));
     }
     // The destination, at once: a file there is asked about, a folder refused.
     if !force && std::fs::symlink_metadata(&path).is_ok() {
@@ -831,10 +826,7 @@ fn export(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
         (None, _) => None,
     };
     let database = database.unwrap_or_else(|| c.config.database.clone());
-    let server = match kind {
-        DbKind::Postgres => export::pg_version(c.info.version_num),
-        _ => dbee_dump::tools::Version::parse(&c.info.version).unwrap_or(dbee_dump::tools::Version { major: 0, minor: 0, patch: 0 }),
-    };
+    let server = export::server_version(c);
     let export = match kind {
         DbKind::Postgres => export::Export::Pg(export::pg_export(what, format, tables, keep_owners)),
         DbKind::MySql | DbKind::MariaDb => export::Export::My(export::my_export(what, tables)),
