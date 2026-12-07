@@ -22,6 +22,8 @@
 //! `dialog-choose`, `dialog-file-facts` (value: the line, or `reading`), `dialog-older-target`, `dialog-trust`,
 //! `dialog-into` (value `new`, `replace` or null) and `dialog-into-new`, `dialog-into-replace`,
 //! `dialog-name`, `dialog-target-file`, `dialog-replace-sentence`, `dialog-replace-kept`,
+//! `dialog-replace-gone-<kind>` (a whole replace: what goes with its tables, the engine's words;
+//! the kinds as [`GONE`] tags them, `dialog-replace-gone-other`, `dialog-replace-gone-more`),
 //! `dialog-tables-*`, `dialog-tables-unread` (an archive whose table list dbee can't read),
 //! `dialog-replace-unavailable` (MySQL and MariaDB: REPLACE is not offered yet),
 //! `dialog-keep-owners`, the tool's ids as Export Database… has them,
@@ -861,10 +863,55 @@ fn whole_lines(facts: &Json) -> Vec<(&'static str, Words, bool)> {
     for (tag, words, listed, whole) in &on_now {
         lines.push((*tag, named_on(words, listed, *whole), false));
     }
+    lines.extend(gone_lines(r).into_iter().map(|(tag, words)| (tag, words, false)));
     if let Some(refused) = refused_line(facts) {
         lines.push(("dialog-replace-refused", refused, true));
     }
     lines.extend(blocked);
+    lines
+}
+
+/// The kinds of what a whole replace's `DROP` takes along (`replaces.gone`), in the order the
+/// confirmation says them, each with its line's tag; a kind not among them goes on the last line.
+const GONE: [(&str, &str); 9] = [
+    ("constraint", "dialog-replace-gone-constraints"),
+    ("trigger", "dialog-replace-gone-triggers"),
+    ("rule", "dialog-replace-gone-rules"),
+    ("policy", "dialog-replace-gone-policies"),
+    ("comment", "dialog-replace-gone-comments"),
+    ("column comment", "dialog-replace-gone-column-comments"),
+    ("row security", "dialog-replace-gone-row-security"),
+    ("forced row security", "dialog-replace-gone-forced-row-security"),
+    ("replica identity", "dialog-replace-gone-replica-identity"),
+];
+
+/// What goes with the tables a whole replace drops and the file does not make again, from
+/// `replaces.gone`: a line for each kind, each entry in the engine's words (`message`), and
+/// `…, and N more.` when `goneCount` is more than it listed.
+fn gone_lines(r: &Json) -> Vec<(&'static str, Words)> {
+    let listed = r["gone"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let said = |e: &Json| e["message"].as_str().map(str::trim).filter(|m| !m.is_empty()).map(str::to_owned);
+    let of_kind = |kind: Option<&str>| -> Vec<String> {
+        listed
+            .iter()
+            .filter(|e| match kind {
+                Some(k) => e["kind"] == k,
+                None => !GONE.iter().any(|(k, _)| e["kind"] == *k),
+            })
+            .filter_map(&said)
+            .collect()
+    };
+    let mut lines: Vec<(&'static str, Words)> = GONE
+        .iter()
+        .map(|(kind, tag)| (*tag, of_kind(Some(*kind))))
+        .chain([("dialog-replace-gone-other", of_kind(None))])
+        .filter(|(_, said)| !said.is_empty())
+        .map(|(tag, said)| (tag, Words::from(said.join(" "))))
+        .collect();
+    let more = r["goneCount"].as_u64().unwrap_or(0).saturating_sub(listed.len() as u64);
+    if more > 0 {
+        lines.push(("dialog-replace-gone-more", Words::from(format!("…, and {} more.", thousands(more)))));
+    }
     lines
 }
 
