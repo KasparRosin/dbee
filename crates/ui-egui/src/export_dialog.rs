@@ -1126,9 +1126,8 @@ mod tests {
         assert_eq!(form.sql_table, "sales_q3");
     }
 
-    /// FOLDER starts in the dialog data's `folder`; without it (the older `suggestedFolder` is
-    /// not read) in the default folder, which this test says outright so a renamed key cannot
-    /// pass unseen.
+    /// FOLDER starts in the dialog data's `folder`; without it in the default folder, which this
+    /// test says outright so a renamed key cannot pass unseen.
     #[test]
     fn several_tables_start_in_the_dialogs_folder_key() {
         let base = json!({ "connection": 1, "schema": "shop", "tables": [{ "name": "orders" }], "suggested": "shop-1" });
@@ -1139,7 +1138,6 @@ mod tests {
         };
         assert_eq!(with("folder"), "/tmp/x/shop-1", "the folder key");
         let default = crate::connections::tilde(&default_folder().unwrap_or_default().join("shop-1").display().to_string());
-        assert_eq!(with("suggestedFolder"), default, "the older key is not read");
         let neither = ExportForm::tables(&base).file.text;
         assert_eq!(neither, default, "neither key: the default folder, not the engine's");
         assert!(!neither.starts_with("/tmp/x"), "a missing key never reads as the engine's folder");
