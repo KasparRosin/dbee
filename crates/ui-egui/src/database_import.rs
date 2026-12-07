@@ -23,7 +23,7 @@
 //! `dialog-into` (value `new`, `replace` or null) and `dialog-into-new`, `dialog-into-replace`,
 //! `dialog-name`, `dialog-target-file`, `dialog-replace-sentence`, `dialog-replace-kept`,
 //! `dialog-replace-gone-<kind>` (a whole replace: what goes with its tables, the engine's words;
-//! the kinds as [`GONE`] tags them, `dialog-replace-gone-other`, `dialog-replace-gone-more`),
+//! the kinds as `GONE` tags them, `dialog-replace-gone-other`, `dialog-replace-gone-more`),
 //! `dialog-tables-*`, `dialog-tables-unread` (an archive whose table list dbee can't read),
 //! `dialog-replace-unavailable` (MySQL and MariaDB: REPLACE is not offered yet),
 //! `dialog-keep-owners`, the tool's ids as Export Database… has them,
