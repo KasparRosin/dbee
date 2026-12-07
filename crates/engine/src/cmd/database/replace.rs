@@ -4,8 +4,9 @@
 //!
 //! The transaction first takes the locks of what the file replaces ([`hold`]): another session
 //! that writes to those tables or uses those sequences makes the import wait, saying so, and its
-//! rows never stay beside the file's. With `confirmed`, the import then reads again what
-//! `inspectFile` showed and refuses when it is not the same.
+//! rows never stay beside the file's. The import then reads again what `inspectFile` showed
+//! (`confirmed`, required: a replace without it is refused before anything is read) and refuses
+//! when it is not the same.
 //!
 //! Before anything changes, the file is read once for the tables its `INSERT` and `COPY`
 //! statements name. They go into one schema, the import's `schema` (else the connection's
@@ -33,7 +34,7 @@ use std::sync::atomic::Ordering;
 use dbee_driver::transfer::Progress;
 use dbee_driver::{ApplyGate, Connection, Purpose, QUERY_LIMITS};
 use dbee_dump::exec::{self, Exec, ExecError, RowsFilter};
-use dbee_dump::inspect::{self, Inspected};
+use dbee_dump::inspect::Inspected;
 use dbee_dump::plan::{Named, ROWS_TABLES_MAX, rows_tables};
 use dbee_sql::Dialect;
 use dbee_sql::dumpfilter::postgres::{Rows, Target as PgTarget};
@@ -50,7 +51,7 @@ use crate::{ConnectionId, EngineError, Json, Outcome, Session, Which};
 mod hold;
 pub(super) mod whole;
 
-pub(super) use hold::{keep, sealed};
+pub(super) use hold::{keep, sealed, stamped};
 
 /// What the command decided, for the job.
 pub(super) struct Replace {
@@ -58,8 +59,8 @@ pub(super) struct Replace {
     pub path: PathBuf,
     /// The schema the rows go into; `None`: the connection's `current_schema()`.
     pub schema: Option<String>,
-    /// The token of the inspection the user confirmed (`replaces.token`); `None`: no check.
-    pub confirmed: Option<String>,
+    /// The token of the inspection the user confirmed (`replaces.token`).
+    pub confirmed: String,
     /// Where `pg_restore` is looked for, for an archive; `None` when the connection is gone.
     pub restore: Option<super::import::Restore>,
     /// The tables picked from an archive; `None`: all of it.
@@ -93,34 +94,38 @@ pub(super) fn start(s: &mut Session, plan: Replace) -> Result<Outcome, EngineErr
     }
     let connection = plan.connection;
     let work = move |_: crate::JobId| async move { run(plan, side, &stop, &progress).await };
-    // Once the replace has committed, the open table tabs of the connection show the rows it
-    // has now (a tab with staged edits keeps them and its rows).
+    // Once the replace has committed, the catalog is read again (a whole replace may change a
+    // table's columns); then the open table tabs of the connection show the rows it has now (a
+    // tab with staged edits keeps them and its rows).
     let then = move |s: &mut Session| {
-        let tabs: Vec<crate::TabId> = s
-            .state
-            .tabs
-            .iter()
-            .filter_map(|t| match t {
-                crate::Tab::Table(t) if t.connection == connection => Some(t.id),
-                _ => None,
-            })
-            .collect();
-        for tab in tabs {
-            if let Err(e) = crate::cmd::table::reload_tab(s, tab) {
-                log::info!("a table tab was not reloaded after a replace: {}", e.code());
-            }
+        if let Err(e) = crate::cmd::connection::refresh_then(s, connection, move |s| reload_tabs(s, connection)) {
+            log::info!("the catalog was not read again after a replace: {}", e.code());
+            reload_tabs(s, connection);
         }
     };
     Ok(Outcome::Started(crate::transfers::start(s, "database.import", t, work, then)))
 }
 
+/// Loads again the open table tabs of `connection` (a tab with staged edits keeps them).
+fn reload_tabs(s: &mut Session, connection: crate::ConnectionId) {
+    let tabs: Vec<crate::TabId> = s
+        .state
+        .tabs
+        .iter()
+        .filter_map(|t| match t {
+            crate::Tab::Table(t) if t.connection == connection => Some(t.id),
+            _ => None,
+        })
+        .collect();
+    for tab in tabs {
+        if let Err(e) = crate::cmd::table::reload_tab(s, tab) {
+            log::info!("a table tab was not reloaded after a replace: {}", e.code());
+        }
+    }
+}
+
 async fn run(plan: Replace, side: SideConnect, stop: &Stop, progress: &Progress) -> Result<Json, Failed> {
-    let file = plan.path.clone();
-    let read = match tokio::task::spawn_blocking(move || inspect::inspect(&file)).await {
-        Ok(r) => r,
-        Err(e) => Err(e.to_string()),
-    };
-    let facts = read.map_err(|os| read_failed(plan.path.clone(), os))?;
+    let facts = super::import::inspected(&plan.path, stop).await?;
     if plan.tables.is_some() && (facts.kind != dbee_dump::inspect::Kind::PgArchive || facts.data_only) {
         return Err(crate::cmd::bad("tables are picked only from a PostgreSQL archive that makes them: import the whole file").into());
     }
@@ -146,6 +151,7 @@ async fn run(plan: Replace, side: SideConnect, stop: &Stop, progress: &Progress)
             .await?
             .ok_or_else(|| crate::cmd::bad("the connection has no current schema: name the schema the rows go into"))?,
     };
+    catalog_path(conn.as_ref()).await?;
     let (path, compressed) = (plan.path.clone(), facts.compressed);
     let named = match tokio::task::spawn_blocking(move || rows_tables(&path, compressed)).await {
         Ok(r) => r,
@@ -156,10 +162,11 @@ async fn run(plan: Replace, side: SideConnect, stop: &Stop, progress: &Progress)
         return Err(large_objects().into());
     }
     let first = plan_rows(conn.as_ref(), &schema, named.clone()).await?;
+    let stamp = hold::stamp_until_stopped(&plan.path, stop).await?;
     if stop.is_set() {
         return Err(cancelled().into());
     }
-    let p = match locked(conn.as_ref(), &plan, &schema, named, &first, facts.compressed, stop, progress).await {
+    let p = match locked(conn.as_ref(), &plan, &schema, named, &first, facts.compressed, stamp.as_ref(), stop, progress).await {
         Ok(p) => p,
         Err(e) => {
             conn.close().await;
@@ -200,7 +207,8 @@ async fn run(plan: Replace, side: SideConnect, stop: &Stop, progress: &Progress)
         rows: Some(Rows { schema: &schema, tables: &tables, sequences: &p.sequences }),
     });
     let gate = ApplyGate::default();
-    let x = Exec { conn: conn.as_ref(), file: &plan.path, maker, filter: &mut filter, progress, gate: &gate };
+    let mut checked = hold::Unchanged { inner: &mut filter, before: stamp.as_ref(), path: &plan.path };
+    let x = Exec { conn: conn.as_ref(), file: &plan.path, maker, filter: &mut checked, progress, gate: &gate };
     let mut running = std::pin::pin!(exec::run_begun(x, &before, &after));
     let ran = tokio::select! {
         biased;
@@ -216,7 +224,9 @@ async fn run(plan: Replace, side: SideConnect, stop: &Stop, progress: &Progress)
         Ok(done) => done,
         Err(e) => {
             conn.close().await;
-            if stop.is_set() {
+            // A cancel that came once COMMIT was on its way did not stop it: the failure is the
+            // COMMIT's own.
+            if stop.is_set() && !gate.committing() {
                 return Err(cancelled().into());
             }
             if let Some(failed) = key_failed(&e, &p.keys, &after).map(Failed::from).or_else(|| rows_kept(&e, &p.set)) {
@@ -247,7 +257,8 @@ async fn run(plan: Replace, side: SideConnect, stop: &Stop, progress: &Progress)
 /// `ACCESS EXCLUSIVE` when foreign keys among them are set aside for the run; and each sequence
 /// the file sets, rewritten by `RESTART` so that its value is kept in the transaction (the
 /// file's own `setval` then runs on the rewritten one, both undone by a rollback). Then the plan
-/// is read again, as the replace will run it, and compared with what the user confirmed.
+/// is read again, as the replace will run it, and compared with what the user confirmed: the
+/// file's `stamp` was read before the locks, and under them only its length and time are read.
 #[allow(clippy::too_many_arguments)]
 async fn locked(
     conn: &dyn Connection,
@@ -256,6 +267,7 @@ async fn locked(
     named: dbee_dump::plan::RowsFile,
     first: &RowsPlan,
     compressed: bool,
+    stamp: Option<&hold::Stamped>,
     stop: &Stop,
     progress: &Progress,
 ) -> Result<RowsPlan, Failed> {
@@ -270,10 +282,8 @@ async fn locked(
     }
     hold::take(conn, &steps, stop, progress).await?;
     let p = plan_rows(conn, schema, named).await?;
-    if let Some(token) = &plan.confirmed {
-        let now = super::inspect::replaces(conn, &plan.path, compressed, Some(schema.to_owned())).await;
-        hold::confirm(token, now)?;
-    }
+    let now = super::inspect::replaces(conn, &plan.path, compressed, Some(schema.to_owned())).await.map(|r| hold::stamped_as(r, stamp, &plan.path));
+    hold::confirm(&plan.confirmed, now)?;
     Ok(p)
 }
 
@@ -343,6 +353,14 @@ async fn checked_tables(conn: &dyn Connection, schema: &str, named: Vec<Named>) 
         }
     }
     Ok(tables)
+}
+
+/// Sets `conn`'s search path to `pg_catalog, pg_temp` for the session, before dbee's own reads of
+/// the catalog: an operator or function another role made in a schema of the default path (in
+/// `public`, by default, up to PostgreSQL 14) is then never chosen for them, and the definitions
+/// the catalog prints name every object with its schema.
+pub(in crate::cmd::database) async fn catalog_path(conn: &dyn Connection) -> Result<(), Failed> {
+    first(conn, "SELECT pg_catalog.set_config('search_path', 'pg_catalog, pg_temp', false)").await.map(|_| ())
 }
 
 async fn first(conn: &dyn Connection, sql: &str) -> Result<Option<String>, Failed> {
@@ -455,6 +473,14 @@ pub(super) fn refused(objects: Vec<Dependent>, code: &str, why: String) -> Faile
     Failed::from(DatabaseError::ReplaceRefused { objects, what_to_do: what }.into_error(format!("{why}; nothing was imported.")))
 }
 
+/// The refusal of a replace called without `confirmed`: it runs only what an inspection of the
+/// file showed.
+pub(super) fn not_inspected() -> EngineError {
+    let why = "A replace runs only what an inspection of the file showed, and this one was not given it: inspect the file first, then import it with what the inspection answered; nothing was imported.";
+    DatabaseError::ReplaceRefused { objects: Vec::new(), what_to_do: Words::new("inspectFirst", what_to_do("inspectFirst")) }
+        .into_error(why.to_owned())
+}
+
 /// What the user can do about a refused replace of `code`.
 fn what_to_do(code: &str) -> &'static str {
     match code {
@@ -465,6 +491,15 @@ fn what_to_do(code: &str) -> &'static str {
         "fillReferencingTables" => "Export the referencing tables' rows too and import them together, or empty those tables first.",
         "rowsKept" => "Disable the trigger that keeps the rows, import again, then enable it.",
         "exportDependents" => "Export those objects together with the rest, or drop them first; then inspect the file again.",
+        "importIntoNew" => "Import the file into a new database instead.",
+        "detachFirst" => {
+            "Detach that table from its parent first (DETACH PARTITION or NO INHERIT), or import the file into a new database; then inspect the file again."
+        }
+        "renameIndex" => "Rename or drop that index in the database, or import the file into a new database; then inspect the file again.",
+        "inspectFirst" => {
+            "Inspect the file with database.inspectFile (the same path, schema and tables), then import it again with its replaces.token as confirmed."
+        }
+        "exportInParts" => "Export the rows again in parts that each set fewer sequences (pg_dump -t picks them), and import each part.",
         "useCleanFile" => {
             "Export the database again as an archive with Export Database…, or with pg_dump --clean, or import the file into a new database."
         }
@@ -478,6 +513,10 @@ async fn plan_rows(conn: &dyn Connection, schema: &str, file: dbee_dump::plan::R
     if dbee_sql::dumpfilter::postgres::is_system_schema(schema) {
         let why = format!("{schema} is one of the server's own schemas: a file of rows never replaces rows there");
         return Err(refused(Vec::new(), "otherSchema", why));
+    }
+    if file.sequences.len() > ROWS_TABLES_MAX {
+        let why = format!("The file sets more than {ROWS_TABLES_MAX} sequences, more than dbee checks before a replace");
+        return Err(refused(Vec::new(), "exportInParts", why));
     }
     let tables = checked_tables(conn, schema, file.tables).await?;
     let filled = relations(conn, schema, &tables).await?;
@@ -588,7 +627,7 @@ async fn keys_among(conn: &dyn Connection, set: &[Rel]) -> Result<Vec<Key>, Fail
          FROM pg_catalog.pg_constraint con \
          JOIN pg_catalog.pg_class cl ON cl.oid = con.conrelid JOIN pg_catalog.pg_namespace cn ON cn.oid = cl.relnamespace \
          JOIN pg_catalog.pg_class pl ON pl.oid = con.confrelid JOIN pg_catalog.pg_namespace pn ON pn.oid = pl.relnamespace \
-         WHERE con.contype = 'f' AND con.conparentid = 0 AND con.conrelid IN ({list}) AND con.confrelid IN ({list}) ORDER BY 2, 3, 1"
+         WHERE con.contype = 'f' AND con.conparentid = 0::pg_catalog.oid AND con.conrelid IN ({list}) AND con.confrelid IN ({list}) ORDER BY 2, 3, 1"
     );
     let mut keys = Vec::new();
     for row in rows(conn, &sql).await? {

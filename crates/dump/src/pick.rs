@@ -69,7 +69,16 @@ pub struct Picked {
     /// The tables restored, `(schema, name)`, in the archive's order: those picked and the
     /// partitions they bring.
     pub tables: Vec<(String, String)>,
+    /// What belongs to a restored table and is left out because it also needs a table or view
+    /// that is not restored (a policy, a rule, a trigger, a foreign key …), in the archive's
+    /// order, at most [`LEFT_OUT_LISTED`]; `why` names what it needs.
+    pub left_out: Vec<Unplaced>,
+    /// How many such entries there are, listed or not.
+    pub left_out_count: usize,
 }
+
+/// The most entries [`Picked::left_out`] lists.
+pub const LEFT_OUT_LISTED: usize = 100;
 
 /// The `--use-list` for the tables `picked` (`(schema, name)`) of the archive whose table of
 /// contents is `toc`, or what cannot be placed.
@@ -163,6 +172,7 @@ pub fn use_list(toc: &[TocEntry], picked: &[(String, String)]) -> Result<Picked,
         return Err(unplaced);
     }
     // What belongs to what is restored, as long as everything it needs is placed.
+    let unplaceable = reaching_unpicked(toc, &set);
     for _ in 0..PASSES {
         let before = set.len();
         for e in toc.iter().filter(|e| BELONGS.contains(&e.desc.as_str())) {
@@ -175,6 +185,9 @@ pub fn use_list(toc: &[TocEntry], picked: &[(String, String)]) -> Result<Picked,
             if !e.deps.iter().any(through) {
                 continue;
             }
+            if unplaceable.contains(&e.id) {
+                continue;
+            }
             if let Ok(more) = needs(e, &set, &by_id) {
                 set.insert(e.id);
                 set.extend(more);
@@ -182,6 +195,25 @@ pub fn use_list(toc: &[TocEntry], picked: &[(String, String)]) -> Result<Picked,
         }
         if set.len() == before {
             break;
+        }
+    }
+    // What belongs to a restored table itself and was not let in: it needs something unpicked.
+    // An entry on a table is tagged `<table> <name>`: it is that table's own.
+    let restored_names: HashSet<(&str, &str)> =
+        tables.iter().filter_map(|id| by_id.get(id)).filter(|t| t.desc == "TABLE").map(|t| (t.namespace.as_str(), t.tag.as_str())).collect();
+    let own =
+        |e: &TocEntry| e.tag.match_indices(' ').any(|(at, _)| e.tag.get(..at).is_some_and(|t| restored_names.contains(&(e.namespace.as_str(), t))));
+    let mut left_out = Vec::new();
+    let mut left_out_count = 0usize;
+    for e in toc.iter().filter(|e| BELONGS.contains(&e.desc.as_str()) && !set.contains(&e.id) && e.deps.iter().any(|d| tables.contains(d)) && own(e))
+    {
+        left_out_count += 1;
+        if left_out.len() < LEFT_OUT_LISTED {
+            let why = match needs(e, &set, &by_id) {
+                Err(r) => format!("it needs the {} {}.{}, which is not picked", r.desc.to_lowercase(), r.namespace, r.tag),
+                Ok(_) => "it needs a table or view that is not picked".to_owned(),
+            };
+            left_out.push(Unplaced { desc: e.desc.clone(), schema: e.namespace.clone(), name: e.tag.clone(), why });
         }
     }
     let mut list = String::new();
@@ -194,7 +226,35 @@ pub fn use_list(toc: &[TocEntry], picked: &[(String, String)]) -> Result<Picked,
             restored.push((e.namespace.clone(), e.tag.clone()));
         }
     }
-    Ok(Picked { list, tables: restored })
+    Ok(Picked { list, tables: restored, left_out, left_out_count })
+}
+
+/// The entries not in `set` that depend, at any depth through entries not in `set`, on a table or
+/// view not in `set`: what [`needs`] refuses, found for all entries in one walk back from those
+/// relations over the dependencies, so that a long chain is walked once, not once for each entry
+/// that reaches it.
+fn reaching_unpicked(toc: &[TocEntry], set: &HashSet<i64>) -> HashSet<i64> {
+    let mut dependents: HashMap<i64, Vec<i64>> = HashMap::new();
+    for e in toc {
+        for d in &e.deps {
+            dependents.entry(*d).or_default().push(e.id);
+        }
+    }
+    let mut out = HashSet::new();
+    let mut stack = Vec::new();
+    for e in toc.iter().filter(|e| RELATIONS.contains(&e.desc.as_str()) && !set.contains(&e.id)) {
+        if out.insert(e.id) {
+            stack.push(e.id);
+        }
+    }
+    while let Some(b) = stack.pop() {
+        for x in dependents.get(&b).into_iter().flatten() {
+            if !set.contains(x) && out.insert(*x) {
+                stack.push(*x);
+            }
+        }
+    }
+    out
 }
 
 /// Every entry `e` depends on, at any depth, that is not in `set` yet: `Err` with the first table
@@ -269,6 +329,36 @@ mod tests {
         assert_eq!(p.tables, [("sc".to_owned(), "p".to_owned())]);
     }
 
+    /// What belongs to a picked table and also needs an unpicked one (a foreign key, a policy,
+    /// a rule) is left out and named with what it needs; a view on the table is not its own and
+    /// is not named, nor is what belongs to an unpicked table.
+    #[test]
+    fn a_pick_names_what_it_leaves_out_of_a_picked_table() {
+        let mut toc = shop();
+        toc.push(e(20, "POLICY", "sc", "c pol", &[7, 8]));
+        toc.push(e(21, "RULE", "sc", "c audit", &[7, 8]));
+        toc.push(e(22, "COMMENT", "sc", "POLICY pol ON c", &[20]));
+        let p = pick(&toc, &[("sc", "c")]).unwrap();
+        let named: Vec<(&str, &str, &str)> = p.left_out.iter().map(|u| (u.desc.as_str(), u.name.as_str(), u.why.as_str())).collect();
+        assert_eq!(
+            named,
+            [
+                ("FK CONSTRAINT", "c c_p_fkey", "it needs the table sc.p, which is not picked"),
+                ("POLICY", "c pol", "it needs the table sc.other, which is not picked"),
+                ("RULE", "c audit", "it needs the table sc.other, which is not picked"),
+            ]
+        );
+        assert_eq!(p.left_out_count, 3);
+        let p = pick(&toc, &[("sc", "c"), ("sc", "p"), ("sc", "other")]).unwrap();
+        assert_eq!((p.left_out.len(), p.left_out_count), (0, 0), "{:?}", p.left_out);
+        let p = pick(&toc, &[("sc", "p")]).unwrap();
+        assert_eq!(p.left_out_count, 0, "{:?}", p.left_out);
+        // A policy of the unpicked sc.c that reads the picked sc.p is sc.c's, not sc.p's.
+        toc.push(e(23, "POLICY", "sc", "c reads_p", &[7, 4]));
+        let p = pick(&toc, &[("sc", "p")]).unwrap();
+        assert_eq!(p.left_out_count, 0, "{:?}", p.left_out);
+    }
+
     /// A foreign key comes only when both of its tables do.
     #[test]
     fn a_foreign_key_only_with_both_ends() {
@@ -308,6 +398,28 @@ mod tests {
         let e = pick(&shop(), &[("sc", "v"), ("sc", "nope"), ("sc", "p")]).unwrap_err();
         let named: Vec<_> = e.iter().map(|u| u.name.as_str()).collect();
         assert_eq!(named, ["v", "nope"]);
+    }
+
+    /// Many entries belonging to a picked table that each reach, through a long chain of
+    /// functions, a view that is not picked: each is left out, and the pick answers in time,
+    /// the chain walked once rather than once for each entry.
+    #[test]
+    fn a_long_chain_to_an_unpicked_view_is_walked_once() {
+        const N: i64 = 10_000;
+        let mut toc = vec![e(1, "SCHEMA", "", "s", &[]), e(2, "TABLE", "s", "t", &[1]), e(3, "VIEW", "s", "v", &[1])];
+        let chain = 10;
+        for i in 0..N {
+            let next = if i + 1 < N { chain + i + 1 } else { 3 };
+            toc.push(e(chain + i, "FUNCTION", "s", &format!("f{i}"), &[next]));
+        }
+        let comments = chain + N;
+        for i in 0..N {
+            toc.push(e(comments + i, "COMMENT", "s", &format!("c{i}"), &[2, chain]));
+        }
+        let started = std::time::Instant::now();
+        let p = pick(&toc, &[("s", "t")]).unwrap();
+        assert!(started.elapsed() < std::time::Duration::from_secs(3), "{:?}", started.elapsed());
+        assert_eq!(ids(&p.list), [1, 2], "the schema and the table, none of the comments or functions");
     }
 
     proptest::proptest! {

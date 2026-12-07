@@ -179,6 +179,9 @@ pub struct Made {
     pub name: String,
     /// A routine's argument types, as [`routine_args`] reads them; `None` for every other class.
     pub args: Option<String>,
+    /// For an index (of `CREATE INDEX` or of a key `ALTER TABLE … ADD CONSTRAINT` makes): the
+    /// name of the relation it is on, which is in the index's schema; `None` for everything else.
+    pub on: Option<String>,
 }
 
 impl Made {
@@ -198,7 +201,9 @@ impl Made {
 /// schema only when the file makes it or makes objects in it. `CASCADE` is refused (a foreign
 /// key's `ON DELETE CASCADE` aside): it would take along objects the file does not make. A
 /// schema is never dropped, since it may hold objects the file does not make: its `DROP SCHEMA`
-/// is left out, and its `CREATE SCHEMA` made `IF NOT EXISTS` when the schema is there.
+/// is left out, and its `CREATE SCHEMA` made `IF NOT EXISTS` when the schema is there. Nor is an
+/// extension the file makes: its `DROP EXTENSION` is left out, so that the database's keeps its
+/// version and members (pg_dump makes it `IF NOT EXISTS`).
 pub fn replace_statement(st: &Statement, t: &Target<'_>, made: &[Made]) -> Verdict {
     let Ok(text) = std::str::from_utf8(&st.text) else {
         return refuse("the statement is not UTF-8");
@@ -240,6 +245,9 @@ pub fn replace_statement(st: &Statement, t: &Target<'_>, made: &[Made]) -> Verdi
         if let Some(why) = not_made(&subject, made) {
             return Verdict::Refuse { why };
         }
+    }
+    if s.words_are(0, &["DROP", "EXTENSION"]) {
+        return Verdict::Drop { why: EXTENSION_KEPT };
     }
     // What the file drops may be gone from the database already: the file makes it again.
     if verdict == Verdict::Pass
@@ -340,14 +348,41 @@ fn routine_args(s: &Toks<'_>, kind: usize, name: usize) -> Option<String> {
         if toks.is_empty() || (out && !procedure) {
             continue;
         }
-        let words: Vec<String> = toks
-            .iter()
-            .map(|&j| match s.kind(j) {
-                Some(TokenKind::QuotedIdent) => s.text(j).unwrap_or("").to_owned(),
-                _ => s.text(j).unwrap_or("").to_ascii_lowercase(),
-            })
-            .collect();
-        args.push(words.join(" ").replace(" . ", ".").replace(" ( ", "(").replace(" )", ")").replace(" [", "["));
+        // Written as the catalog writes an argument's type: words apart, `.` against what is
+        // next to it, without a type modifier (the server ignores it: `numeric(10, 2)` is
+        // `numeric`) and with one `[]` for an array of any dimensions (`integer[]`).
+        let mut arg = String::new();
+        let (mut parens, mut brackets, mut joined) = (0u32, 0u32, true);
+        for &j in &toks {
+            let text = s.text(j).unwrap_or("");
+            match text {
+                "(" => parens += 1,
+                ")" => parens = parens.saturating_sub(1),
+                "[" => {
+                    if brackets == 0 && parens == 0 && !arg.ends_with("[]") {
+                        arg.push_str("[]");
+                    }
+                    brackets += 1;
+                }
+                "]" => brackets = brackets.saturating_sub(1),
+                _ if parens > 0 || brackets > 0 => {}
+                "." => {
+                    arg.push('.');
+                    joined = true;
+                }
+                _ => {
+                    if !joined {
+                        arg.push(' ');
+                    }
+                    match s.kind(j) {
+                        Some(TokenKind::QuotedIdent) => arg.push_str(text),
+                        _ => arg.push_str(&text.to_ascii_lowercase()),
+                    }
+                    joined = false;
+                }
+            }
+        }
+        args.push(arg);
     }
     Some(args.join(", "))
 }
@@ -377,9 +412,11 @@ pub fn makes(st: &Statement) -> Option<Made> {
     let text = std::str::from_utf8(&st.text).ok()?;
     let s = Toks::new(text);
     if s.is(0, "ALTER") && s.is(1, "TABLE") {
-        let at = (2..s.t.len()).find(|&k| s.words_are(k, &["SEQUENCE", "NAME"]) && (2..k).any(|j| s.words_are(j, &["AS", "IDENTITY"])))?;
-        let schema = s.name(at + 2).filter(|_| s.text(at + 3) == Some("."))?;
-        return Some(Made { class: "relation".into(), schema, name: s.name(at + 4)?, args: None });
+        if let Some(at) = (2..s.t.len()).find(|&k| s.words_are(k, &["SEQUENCE", "NAME"]) && (2..k).any(|j| s.words_are(j, &["AS", "IDENTITY"]))) {
+            let schema = s.name(at + 2).filter(|_| s.text(at + 3) == Some("."))?;
+            return Some(Made { class: "relation".into(), schema, name: s.name(at + 4)?, args: None, on: None });
+        }
+        return key_index(&s);
     }
     if !s.is(0, "CREATE") {
         return None;
@@ -401,19 +438,308 @@ pub fn makes(st: &Statement) -> Option<Made> {
         return None;
     }
     if s.is(i, "SCHEMA") {
-        return Some(Made { class: "schema".into(), schema: String::new(), name: s.name(name)?, args: None });
+        return Some(Made { class: "schema".into(), schema: String::new(), name: s.name(name)?, args: None, on: None });
     }
     if SCHEMALESS.iter().any(|k| s.words_are(i, k)) {
-        return Some(Made { class: class_of(&s, i), schema: String::new(), name: schemaless_key(&s, i, name)?, args: None });
+        return Some(Made { class: class_of(&s, i), schema: String::new(), name: schemaless_key(&s, i, name)?, args: None, on: None });
     }
     let (schema, object) = made(st)?;
     let class = class_of(&s, i);
     let args = if class == "routine" { routine_args(&s, i, name) } else { None };
-    Some(Made { class, schema, name: object, args })
+    let on = if s.is(i, "INDEX") { index_on(&s, name) } else { None };
+    Some(Made { class, schema, name: object, args, on })
+}
+
+/// The relation a `CREATE INDEX` whose name is at `name` is on (`ON [ONLY] <schema>.<relation>`),
+/// without its schema.
+fn index_on(s: &Toks<'_>, name: usize) -> Option<String> {
+    let on = (name..s.t.len()).find(|&k| s.depth(k) == 0 && s.is(k, "ON"))?;
+    let table = if s.is(on + 1, "ONLY") { on + 2 } else { on + 1 };
+    s.name(table + 2).filter(|_| s.text(table + 1) == Some("."))
+}
+
+/// The kinds of object whose exact drop [`drop_of`] writes.
+const DROPPABLE: &[&[&str]] = &[
+    &["TABLE"],
+    &["FOREIGN", "TABLE"],
+    &["VIEW"],
+    &["MATERIALIZED", "VIEW"],
+    &["SEQUENCE"],
+    &["INDEX"],
+    &["TYPE"],
+    &["DOMAIN"],
+    &["COLLATION"],
+    &["CONVERSION"],
+    &["STATISTICS"],
+    &["TEXT", "SEARCH", "CONFIGURATION"],
+    &["TEXT", "SEARCH", "DICTIONARY"],
+    &["TEXT", "SEARCH", "PARSER"],
+    &["TEXT", "SEARCH", "TEMPLATE"],
+    &["FUNCTION"],
+    &["PROCEDURE"],
+    &["AGGREGATE"],
+    &["SCHEMA"],
+    &["EXTENSION"],
+];
+
+/// `name` quoted as an identifier.
+fn quoted(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+/// The statement that drops what statement `st` of a whole dump made without `--clean` makes, as
+/// `pg_dump --clean --if-exists` writes it: `DROP <kind> IF EXISTS` of a `CREATE`'s object (a
+/// routine with its argument types, a trigger, rule or policy on its table), `ALTER TABLE IF
+/// EXISTS … DROP CONSTRAINT IF EXISTS` of a constraint `ALTER TABLE … ADD CONSTRAINT` adds, and
+/// `… ALTER COLUMN … DROP DEFAULT` of a default `ALTER TABLE … ALTER COLUMN … SET DEFAULT` sets.
+/// `Ok(None)` for a statement that makes nothing of its own to drop (rows, comments, grants, an
+/// owner, a sequence's owning column, an identity, an attached partition …). `Err` with the
+/// kind's words, in lower case, for a `CREATE` of an object whose exact drop this does not write
+/// (an operator, a cast, a language, an event trigger …) and for one it cannot read.
+pub fn drop_of(st: &Statement) -> Result<Option<String>, String> {
+    let text = std::str::from_utf8(&st.text).map_err(|_| "statement that is not UTF-8".to_owned())?;
+    let s = Toks::new(text);
+    if s.words_are(0, &["ALTER", "TABLE"]) {
+        return Ok(alter_table_undone(&s));
+    }
+    if !s.is(0, "CREATE") {
+        return Ok(None);
+    }
+    let mut i = 1;
+    loop {
+        match s.word(i).as_deref() {
+            Some("OR") if s.is(i + 1, "REPLACE") => i += 2,
+            Some("UNIQUE" | "UNLOGGED" | "DEFAULT" | "TRUSTED" | "PROCEDURAL" | "CONSTRAINT") => i += 1,
+            _ => break,
+        }
+    }
+    let words = |from: usize, to: usize| (from..to).filter_map(|k| s.word(k)).collect::<Vec<_>>().join(" ");
+    if let Some(on) = match s.word(i).as_deref() {
+        Some("TRIGGER") => Some("TRIGGER"),
+        Some("RULE") => Some("RULE"),
+        Some("POLICY") => Some("POLICY"),
+        _ => None,
+    } {
+        let p = on_table(st).ok_or_else(|| on.to_ascii_lowercase())?;
+        return Ok(Some(format!("DROP {on} IF EXISTS {} ON {}.{};", quoted(&p.name), quoted(&p.schema), quoted(&p.table))));
+    }
+    let Some(kind) = DROPPABLE.iter().find(|k| s.words_are(i, k)) else {
+        let others: [&[&str]; 3] = [&["EVENT", "TRIGGER"], &["FOREIGN", "DATA", "WRAPPER"], &["USER", "MAPPING"]];
+        let after = object_kind(&s, i).or_else(|| others.iter().find(|k| s.words_are(i, k)).map(|k| i + k.len())).unwrap_or(i + 1);
+        return Err(words(i, after).to_ascii_lowercase());
+    };
+    let kind_words = kind.join(" ");
+    let cannot = || kind_words.to_ascii_lowercase();
+    // An ordered-set aggregate's `ORDER BY` arguments are not written back here.
+    if kind_words == "AGGREGATE" && (i..s.t.len()).any(|k| s.depth(k) > 0 && s.words_are(k, &["ORDER", "BY"])) {
+        return Err("ordered-set aggregate".to_owned());
+    }
+    let m = makes(st).ok_or_else(cannot)?;
+    let name = if m.in_schema() { format!("{}.{}", quoted(&m.schema), quoted(&m.name)) } else { quoted(&m.name) };
+    if m.class == "routine" {
+        let args = m.args.as_deref().ok_or_else(cannot)?;
+        // A type read from a table (`%TYPE`, `%ROWTYPE`) is resolved when the drop runs, before
+        // the file makes that table: the drop could take an overload the file does not make. A
+        // table's row type written by its name is the same type object before and after, by name.
+        // Outside double quotes: a quoted name may hold a percent sign.
+        let unquoted: String = args.split('"').step_by(2).collect();
+        if unquoted.contains('%') {
+            let shown = if m.in_schema() { format!("{}.{}", m.schema, m.name) } else { m.name.clone() };
+            return Err(format!("{} {shown}, whose argument types are read from a table (%TYPE or %ROWTYPE)", kind_words.to_ascii_lowercase()));
+        }
+        return Ok(Some(format!("DROP {kind_words} IF EXISTS {name}({args});")));
+    }
+    Ok(Some(format!("DROP {kind_words} IF EXISTS {name};")))
+}
+
+/// What undoes an `ALTER TABLE` of a whole dump made without `--clean`: the `DROP CONSTRAINT` of
+/// a constraint it adds, the `DROP DEFAULT` of a column default it sets, keeping its `ONLY`.
+fn alter_table_undone(s: &Toks<'_>) -> Option<String> {
+    let mut i = 2;
+    if s.words_are(i, &["IF", "EXISTS"]) {
+        i += 2;
+    }
+    let only = s.is(i, "ONLY");
+    if only {
+        i += 1;
+    }
+    if name_parts(s, i) != 2 {
+        return None;
+    }
+    let table = format!("{}.{}", quoted(&s.name(i)?), quoted(&s.name(i + 2)?));
+    let only = if only { "ONLY " } else { "" };
+    let at = i + 3;
+    if s.words_are(at, &["ADD", "CONSTRAINT"]) {
+        let name = s.name(at + 2)?;
+        return Some(format!("ALTER TABLE IF EXISTS {only}{table} DROP CONSTRAINT IF EXISTS {};", quoted(&name)));
+    }
+    if s.words_are(at, &["ALTER", "COLUMN"]) && s.words_are(at + 3, &["SET", "DEFAULT"]) {
+        let column = s.name(at + 2)?;
+        return Some(format!("ALTER TABLE IF EXISTS {only}{table} ALTER COLUMN {} DROP DEFAULT;", quoted(&column)));
+    }
+    None
+}
+
+/// A part of a table that a statement of a whole dump makes and the table's `CREATE` does not.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct TablePart {
+    /// `trigger`, `rule`, `policy`, `constraint`, `comment` (the table's), `column comment`,
+    /// `row security`, `forced row security` or `replica identity`.
+    pub kind: &'static str,
+    pub schema: String,
+    pub table: String,
+    /// A trigger's, rule's or policy's name, a column comment's column; empty for the others.
+    pub name: String,
+}
+
+/// What statement `st` of a whole dump makes on a table, as [`TablePart`]: `CREATE TRIGGER`,
+/// `CREATE RULE`, `CREATE POLICY`, `COMMENT ON TABLE` and `COMMENT ON COLUMN` (not `IS NULL`),
+/// `ALTER TABLE … ENABLE` / `FORCE ROW LEVEL SECURITY` and `… REPLICA IDENTITY`; `None` for any
+/// other statement and for a name without its schema.
+pub fn on_table(st: &Statement) -> Option<TablePart> {
+    let text = std::str::from_utf8(&st.text).ok()?;
+    let s = Toks::new(text);
+    let table_at = |i: usize| -> Option<(String, String)> {
+        let schema = s.name(i).filter(|_| s.text(i + 1) == Some("."))?;
+        Some((schema, s.name(i + 2)?))
+    };
+    let part = |kind: &'static str, (schema, table): (String, String), name: String| Some(TablePart { kind, schema, table, name });
+    if s.is(0, "CREATE") {
+        let mut i = 1;
+        if s.words_are(i, &["OR", "REPLACE"]) {
+            i += 2;
+        }
+        if s.is(i, "CONSTRAINT") {
+            i += 1;
+        }
+        let (kind, on) = match s.word(i).as_deref() {
+            Some("TRIGGER") => ("trigger", "ON"),
+            Some("RULE") => ("rule", "TO"),
+            Some("POLICY") => ("policy", "ON"),
+            _ => return None,
+        };
+        let name = s.name(i + 1)?;
+        let at = (i + 2..s.t.len()).find(|&k| s.depth(k) == 0 && s.is(k, on))?;
+        let at = if s.is(at + 1, "ONLY") { at + 2 } else { at + 1 };
+        return part(kind, table_at(at)?, name);
+    }
+    if s.words_are(0, &["COMMENT", "ON"]) {
+        let is = (2..s.t.len()).rev().find(|&k| s.depth(k) == 0 && s.is(k, "IS"))?;
+        if s.is(is + 1, "NULL") {
+            return None;
+        }
+        if s.is(2, "TABLE") && is == 6 {
+            return part("comment", table_at(3)?, String::new());
+        }
+        if s.is(2, "COLUMN") && is == 8 && s.text(6) == Some(".") {
+            return part("column comment", table_at(3)?, s.name(7)?);
+        }
+        return None;
+    }
+    if s.words_are(0, &["ALTER", "TABLE"]) {
+        let mut i = 2;
+        if s.words_are(i, &["IF", "EXISTS"]) {
+            i += 2;
+        }
+        if s.is(i, "ONLY") {
+            i += 1;
+        }
+        let table = table_at(i)?;
+        let what = i + 3;
+        let kind = if s.words_are(what, &["ENABLE", "ROW", "LEVEL", "SECURITY"]) {
+            "row security"
+        } else if s.words_are(what, &["FORCE", "ROW", "LEVEL", "SECURITY"]) {
+            "forced row security"
+        } else if s.words_are(what, &["REPLICA", "IDENTITY"]) {
+            "replica identity"
+        } else {
+            return None;
+        };
+        return part(kind, table, String::new());
+    }
+    None
+}
+
+/// The constraints statement `st` of a whole dump makes on a table, each named, as [`TablePart`]s
+/// of kind `constraint`: those `CREATE TABLE <schema>.<table> (…)` declares with `CONSTRAINT
+/// <name>` in its list, and the one `ALTER TABLE [IF EXISTS] [ONLY] <schema>.<table> ADD
+/// CONSTRAINT <name>` adds; none for any other statement and for a table named without its schema.
+pub fn constraints_made(st: &Statement) -> Vec<TablePart> {
+    let Ok(text) = std::str::from_utf8(&st.text) else { return Vec::new() };
+    let s = Toks::new(text);
+    let table_at = |i: usize| -> Option<(String, String)> {
+        if name_parts(&s, i) != 2 {
+            return None;
+        }
+        Some((s.name(i)?, s.name(i + 2)?))
+    };
+    let part = |(schema, table): (String, String), name: String| TablePart { kind: "constraint", schema, table, name };
+    if s.words_are(0, &["ALTER", "TABLE"]) {
+        let mut i = 2;
+        if s.words_are(i, &["IF", "EXISTS"]) {
+            i += 2;
+        }
+        if s.is(i, "ONLY") {
+            i += 1;
+        }
+        let made = table_at(i).zip(s.name(i + 5).filter(|_| s.words_are(i + 3, &["ADD", "CONSTRAINT"])));
+        return made.map(|(table, name)| vec![part(table, name)]).unwrap_or_default();
+    }
+    if !s.is(0, "CREATE") {
+        return Vec::new();
+    }
+    let mut i = 1;
+    if s.is(i, "UNLOGGED") {
+        i += 1;
+    }
+    if !s.is(i, "TABLE") {
+        return Vec::new();
+    }
+    i += 1;
+    if s.words_are(i, &["IF", "NOT", "EXISTS"]) {
+        i += 3;
+    }
+    let Some(table) = table_at(i) else { return Vec::new() };
+    let Some(open) = (i + 3..s.t.len()).find(|&k| s.depth(k) == 0 && s.text(k) == Some("(")) else { return Vec::new() };
+    let Some(close) = s.close_of(open) else { return Vec::new() };
+    let inner = s.depth(open) + 1;
+    (open + 1..close)
+        .filter(|&k| s.depth(k) == inner && s.is(k, "CONSTRAINT"))
+        .filter_map(|k| s.name(k + 1))
+        .map(|name| part(table.clone(), name))
+        .collect()
+}
+
+/// The index a key makes with its table's `ALTER TABLE [IF EXISTS] [ONLY] <schema>.<table> ADD
+/// CONSTRAINT <name> PRIMARY KEY | UNIQUE | EXCLUDE …` (as pg_dump writes a key): named as the
+/// constraint, in the table's schema. `None` for any other statement.
+fn key_index(s: &Toks<'_>) -> Option<Made> {
+    let mut i = 2;
+    if s.words_are(i, &["IF", "EXISTS"]) {
+        i += 2;
+    }
+    if s.is(i, "ONLY") {
+        i += 1;
+    }
+    if name_parts(s, i) != 2 {
+        return None;
+    }
+    let schema = s.name(i)?;
+    let at = i + 3;
+    if !s.words_are(at, &["ADD", "CONSTRAINT"]) {
+        return None;
+    }
+    let name = s.name(at + 2)?;
+    let indexed = s.words_are(at + 3, &["PRIMARY", "KEY"]) || s.is(at + 3, "UNIQUE") || s.is(at + 3, "EXCLUDE");
+    indexed.then_some(Made { class: "relation".into(), schema, name, args: None, on: s.name(i + 2) })
 }
 
 /// Why a replace of the open database drops an object only if it exists.
 pub const DROP_IF_EXISTS: &str = "an object the file drops may be gone from the database already";
+
+/// Why a replace of the open database leaves out a file's `DROP EXTENSION` of an extension it
+/// makes.
+pub const EXTENSION_KEPT: &str = "a replace keeps an extension the database has, with its version and members";
 
 /// Why a replace of the open database leaves out a file's `DROP SCHEMA`.
 pub const SCHEMA_KEPT: &str = "a replace keeps every schema, which may hold objects the file does not make";
@@ -643,6 +969,54 @@ pub fn rows_table(st: &Statement) -> Option<(Option<String>, String)> {
         _ => None,
     }
 }
+
+/// A part of a table that a `--clean` dump drops on its own: a constraint (`ALTER TABLE [IF
+/// EXISTS] [ONLY] <schema>.<table> DROP CONSTRAINT [IF EXISTS] <name>`, `table` set) or an index
+/// (`DROP INDEX [IF EXISTS] <schema>.<name>`, `table` empty); names folded as the server folds
+/// them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Part {
+    pub schema: String,
+    pub table: String,
+    pub name: String,
+}
+
+/// The part a statement drops on its own, as [`Part`] describes the two forms; `None` for any
+/// other statement, and for a name of other than two parts.
+pub fn dropped_part(st: &Statement) -> Option<Part> {
+    let text = std::str::from_utf8(&st.text).ok()?;
+    let s = Toks::new(text);
+    let end = |i: usize| i == s.t.len() || (s.text(i) == Some(";") && i + 1 == s.t.len());
+    let if_exists = |i: usize| if s.words_are(i, &["IF", "EXISTS"]) { i + 2 } else { i };
+    let two = |i: usize| -> Option<(String, String, usize)> {
+        if name_parts(&s, i) != 2 {
+            return None;
+        }
+        Some((s.name(i)?, s.name(i + 2)?, i + 3))
+    };
+    if s.words_are(0, &["DROP", "INDEX"]) {
+        let (schema, name, after) = two(if_exists(2))?;
+        return end(after).then_some(Part { schema, table: String::new(), name });
+    }
+    if !s.words_are(0, &["ALTER", "TABLE"]) {
+        return None;
+    }
+    let mut i = if_exists(2);
+    if s.is(i, "ONLY") {
+        i += 1;
+    }
+    let (schema, table, i) = two(i)?;
+    if !s.words_are(i, &["DROP", "CONSTRAINT"]) {
+        return None;
+    }
+    let i = if_exists(i + 2);
+    let name = s.name(i)?;
+    end(i + 1).then_some(Part { schema, table, name })
+}
+
+/// Why a replace of the open database leaves out a file's DROP of a partition's copy of its
+/// parent's constraint or index: the server refuses it alone, and the DROP of its table takes it.
+pub const INHERITED_LEFT_OUT: &str = "a partition's copy of its parent's constraint or index goes with its table";
 
 /// Whether the statement writes a large object as pg_dump does (`SELECT pg_catalog.lo_create(…)`,
 /// `lo_open`, `lowrite`, `lo_close`, `lo_from_bytea`, `lo_unlink`).
@@ -1134,7 +1508,7 @@ const SCHEMALESS: &[&[&str]] = &[&["EXTENSION"], &["LANGUAGE"], &["CAST"], &["AC
 fn target_refused(s: &Toks<'_>, kind: usize, name: usize, creating: bool) -> Option<Verdict> {
     if SCHEMALESS.iter().any(|k| s.words_are(kind, k)) {
         if let Some(key) = schemaless_key(s, kind, name) {
-            s.subjects.borrow_mut().push(Made { class: class_of(s, kind), schema: String::new(), name: key, args: None });
+            s.subjects.borrow_mut().push(Made { class: class_of(s, kind), schema: String::new(), name: key, args: None, on: None });
         }
         return None;
     }
@@ -1142,7 +1516,7 @@ fn target_refused(s: &Toks<'_>, kind: usize, name: usize, creating: bool) -> Opt
         return match s.name(name) {
             Some(n) if system_schema(&n) => Some(Verdict::Refuse { why: format!("the schema {n}, which is the server's own") }),
             Some(n) => {
-                s.subjects.borrow_mut().push(Made { class: "schema".into(), schema: String::new(), name: n, args: None });
+                s.subjects.borrow_mut().push(Made { class: "schema".into(), schema: String::new(), name: n, args: None, on: None });
                 None
             }
             None => Some(not_listed(s)),
@@ -1168,7 +1542,7 @@ fn target_refused(s: &Toks<'_>, kind: usize, name: usize, creating: bool) -> Opt
         let class = class_of(s, kind);
         let args = if class == "routine" { routine_args(s, kind, name) } else { None };
         if !class.is_empty() {
-            s.subjects.borrow_mut().push(Made { class, schema, name: object, args });
+            s.subjects.borrow_mut().push(Made { class, schema, name: object, args, on: None });
         }
     }
     no

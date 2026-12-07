@@ -29,7 +29,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
-use dbee_driver::transfer::{BytesIn, PIPELINE, Progress};
+use dbee_driver::transfer::{BytesIn, PIPELINE, Progress, Step};
 use dbee_driver::{ApplyGate, Connection, DbError, Meaning, QUERY_LIMITS, ServerError};
 use dbee_sql::Dialect;
 use dbee_sql::dumpfilter::Verdict;
@@ -78,6 +78,11 @@ pub trait Filter: Send {
     fn session(&mut self, _sql_mode: &str, _charsets: &[&str]) -> Result<(), String> {
         Ok(())
     }
+    /// Whether the file is still the one the caller checked, asked once everything of it has
+    /// run and before `COMMIT`: `false` rolls back ([`ExecError::Changed`]).
+    fn file_unchanged(&mut self) -> bool {
+        true
+    }
 }
 
 /// The PostgreSQL allowlist over the target's facts.
@@ -94,15 +99,32 @@ impl Filter for PostgresFilter<'_> {
 
 /// The PostgreSQL allowlist for a whole dump replacing the open database: as [`PostgresFilter`],
 /// with every statement held to the objects the file makes
-/// ([`dbee_sql::dumpfilter::postgres::replace_statement`]).
+/// ([`dbee_sql::dumpfilter::postgres::replace_statement`]); the file's DROP of a part in
+/// `inherited` is left out and kept in `left_out`.
 pub struct ReplaceFilter<'a> {
     pub target: dbee_sql::dumpfilter::postgres::Target<'a>,
     /// What the file makes, with each object's class: all the run may touch.
     pub made: &'a [dbee_sql::dumpfilter::postgres::Made],
+    /// The parts of the file's tables that the server refuses to drop alone and that the DROP of
+    /// their table takes along (a partition's copy of its parent's key, an index attached to its
+    /// parent's): the file's own DROP of each is left out.
+    pub inherited: &'a [dbee_sql::dumpfilter::postgres::Part],
+    /// Those of `inherited` whose DROP the file holds and the run left out, each once, in file
+    /// order.
+    pub left_out: Vec<dbee_sql::dumpfilter::postgres::Part>,
 }
 
 impl Filter for ReplaceFilter<'_> {
     fn statement(&mut self, st: &Statement) -> Verdict {
+        use dbee_sql::dumpfilter::postgres::{INHERITED_LEFT_OUT, dropped_part};
+        if let Some(part) = dropped_part(st)
+            && self.inherited.contains(&part)
+        {
+            if !self.left_out.contains(&part) {
+                self.left_out.push(part);
+            }
+            return Verdict::Drop { why: INHERITED_LEFT_OUT };
+        }
         dbee_sql::dumpfilter::postgres::replace_statement(st, &self.target, self.made)
     }
     fn line(&mut self, l: &Line) -> Verdict {
@@ -113,6 +135,10 @@ impl Filter for ReplaceFilter<'_> {
 /// The most sequence values one file of rows may set.
 pub const SEQUENCES_MAX: usize = 100_000;
 
+/// The most bytes of statement text a file of rows's sequence values may hold until its rows
+/// are in (a value set as a dump writes it is a line of under a hundred bytes).
+pub const HELD_BYTES_MAX: usize = 16 << 20;
+
 /// The PostgreSQL allowlist in its rows mode, for a replace of rows: as [`PostgresFilter`], with
 /// each sequence value the file sets held back to run once every row is in, just before
 /// `COMMIT` ([`Filter::before_commit`]): PostgreSQL keeps a sequence's value when the
@@ -121,11 +147,13 @@ pub const SEQUENCES_MAX: usize = 100_000;
 pub struct RowsFilter<'a> {
     target: dbee_sql::dumpfilter::postgres::Target<'a>,
     held: Vec<(u64, Vec<u8>)>,
+    /// The bytes of `held`'s statements.
+    held_bytes: usize,
 }
 
 impl<'a> RowsFilter<'a> {
     pub fn new(target: dbee_sql::dumpfilter::postgres::Target<'a>) -> RowsFilter<'a> {
-        RowsFilter { target, held: Vec::new() }
+        RowsFilter { target, held: Vec::new(), held_bytes: 0 }
     }
 }
 
@@ -136,6 +164,16 @@ impl Filter for RowsFilter<'_> {
                 if self.held.len() >= SEQUENCES_MAX {
                     return Verdict::Refuse { why: format!("more than {SEQUENCES_MAX} sequence values in one file") };
                 }
+                let bytes = self.held_bytes.saturating_add(st.text.len());
+                if bytes > HELD_BYTES_MAX {
+                    return Verdict::Refuse {
+                        why: format!(
+                            "the file's sequence values take more than {} MiB of statements to hold until its rows are in, far more than a dump writes",
+                            HELD_BYTES_MAX >> 20
+                        ),
+                    };
+                }
+                self.held_bytes = bytes;
                 self.held.push((st.line, st.text.clone()));
                 Verdict::Drop { why }
             }
@@ -146,6 +184,7 @@ impl Filter for RowsFilter<'_> {
         dbee_sql::dumpfilter::postgres::line(l)
     }
     fn before_commit(&mut self) -> Vec<(u64, Vec<u8>)> {
+        self.held_bytes = 0;
         std::mem::take(&mut self.held)
     }
 }
@@ -197,6 +236,8 @@ pub struct Done {
 pub enum ExecError {
     /// The file lacks its maker's trailer, or its gzip data ends early: nothing ran.
     Incomplete,
+    /// The file changed on disk while it was read ([`Filter::file_unchanged`]): rolled back.
+    Changed,
     /// The file could not be read.
     Read(String),
     /// The splitter stopped (a statement cut at the file's end, one too long, not UTF-8).
@@ -230,6 +271,7 @@ impl std::fmt::Display for ExecError {
             ExecError::Db { line: Some(line), error } => write!(f, "line {line}: {error}"),
             ExecError::Db { line: None, error } => write!(f, "{error}"),
             ExecError::Cancelled => f.write_str("cancelled; nothing was committed"),
+            ExecError::Changed => write!(f, "the file changed on disk while it was imported"),
             ExecError::CommitUnknown(e) => write!(f, "the connection failed during COMMIT, so the outcome is unknown: {e}"),
         }
     }
@@ -435,12 +477,18 @@ async fn run_reading(
         Ok(()) => r.held_back(dialect, after).await,
         failed => failed,
     };
+    let ran = match ran {
+        Ok(()) if !r.filter.file_unchanged() => Err(ExecError::Changed),
+        other => other,
+    };
     match (ran, transaction) {
         (Ok(()), Some(_)) => {
             if !x.gate.commit() {
                 rollback(x.conn).await;
                 return Err(ExecError::Cancelled);
             }
+            // From here a cancel no longer stops the run: the transfer says so.
+            x.progress.set_step(Some(Step::Committing));
             match x.conn.import_statement(b"COMMIT").await {
                 Ok(_) => Ok(r.done),
                 Err(DbError::Server(error)) => {
@@ -531,6 +579,76 @@ impl<R: Read> Read for Counted<R> {
         let n = self.inner.read(buf)?;
         self.n.fetch_add(n as u64, Ordering::Relaxed);
         Ok(n)
+    }
+}
+
+/// The first statement or client line of the file at `path` (gzipped or not) that `filter`
+/// refuses, as the run would refuse it ([`ExecError::Refused`]), found before anything of the file
+/// runs; nothing is sent anywhere. A file that cannot be split is left to the run, which says
+/// where. [`ExecError::Cancelled`] once `quit` is set.
+pub fn first_refused(path: &Path, dialect: Dialect, filter: &mut dyn Filter, quit: &AtomicBool) -> Result<(), ExecError> {
+    let mut f = File::open(path).map_err(|e| ExecError::Read(e.to_string()))?;
+    let mut head = [0u8; 2];
+    let n = read_full(&mut f, &mut head).map_err(|e| ExecError::Read(e.to_string()))?;
+    let gzip = is_gzip(head.get(..n).unwrap_or(&[]));
+    f.seek(SeekFrom::Start(0)).map_err(|e| ExecError::Read(e.to_string()))?;
+    let mut r: Box<dyn Read> = if gzip { Box::new(flate2::read::MultiGzDecoder::new(BufReader::new(f))) } else { Box::new(BufReader::new(f)) };
+    let mut split = Splitter::new(dialect);
+    let mut buf = vec![0u8; CHUNK];
+    let mut eof = false;
+    loop {
+        loop {
+            let piece = match split.next_piece() {
+                Ok(Some(p)) => p,
+                Ok(None) => break,
+                Err(_) => return Ok(()),
+            };
+            match piece {
+                Piece::Statement(st) => match filter.statement(&st) {
+                    Verdict::Refuse { why } => return Err(ExecError::Refused { why, line: st.line, statement: statement_head(&st.text) }),
+                    Verdict::Drop { .. } if st.copy_from_stdin => {
+                        return Err(ExecError::Refused {
+                            why: "a COPY whose data would not be read".into(),
+                            line: st.line,
+                            statement: statement_head(&st.text),
+                        });
+                    }
+                    _ => {}
+                },
+                Piece::Line(l) => match filter.line(&l) {
+                    Verdict::Drop { .. } => {}
+                    Verdict::Refuse { why } => return Err(ExecError::Refused { why, line: l.line, statement: statement_head(&l.text) }),
+                    Verdict::Pass | Verdict::Rewrite { .. } => {
+                        return Err(ExecError::Refused {
+                            why: "a client command line is never sent to the server".into(),
+                            line: l.line,
+                            statement: statement_head(&l.text),
+                        });
+                    }
+                },
+                Piece::CopyData { .. } | Piece::CopyEnd { .. } => {}
+            }
+        }
+        if eof {
+            return Ok(());
+        }
+        if quit.load(Ordering::Relaxed) {
+            return Err(ExecError::Cancelled);
+        }
+        match r.read(&mut buf) {
+            Ok(0) => {
+                eof = true;
+                split.finish();
+            }
+            Ok(k) => {
+                if split.push(buf.get(..k).unwrap_or(&[])).is_err() {
+                    return Ok(());
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            // A gzip stream that ends early or is damaged: the run says so.
+            Err(_) => return Ok(()),
+        }
     }
 }
 
@@ -875,6 +993,32 @@ mod tests {
 
     fn server(code: &str, message: &str) -> ServerError {
         ServerError { code: code.into(), code_label: None, message: message.into(), detail: None, hint: None, position: None, meaning: None }
+    }
+
+    /// The sequence values a file of rows sets are held until its rows are in, at most
+    /// 16 MiB of statement text in all: past it the file is refused, whatever the
+    /// statements' count.
+    #[test]
+    fn held_sequence_values_are_capped_by_their_bytes() {
+        let (tables, sequences) = (Vec::new(), vec!["seq".to_owned()]);
+        let rows = dbee_sql::dumpfilter::postgres::Rows { schema: "s", tables: &tables, sequences: &sequences };
+        let target =
+            dbee_sql::dumpfilter::postgres::Target { keep_owners: false, file_has_drops: false, schemas: &[], settings: None, rows: Some(rows) };
+        let mut f = RowsFilter::new(target);
+        let wide = format!("SELECT pg_catalog.setval('s.seq', 1, true{});", " ".repeat(1 << 20));
+        let mut refused = false;
+        for st in crate::plan::statements_of(&wide.repeat(20)).unwrap() {
+            match f.statement(&st) {
+                Verdict::Drop { .. } => {}
+                Verdict::Refuse { .. } => {
+                    refused = true;
+                    break;
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        assert!(refused, "20 MiB of held sequence values pass");
+        assert!(f.held.iter().map(|(_, t)| t.len()).sum::<usize>() <= 16 << 20);
     }
 
     #[test]

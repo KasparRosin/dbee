@@ -1014,7 +1014,7 @@ fn a_replace_matches_kind_and_signature_and_refuses_cascade() {
         "ALTER TABLE sc.idt ALTER COLUMN id ADD GENERATED ALWAYS AS IDENTITY (\n    SEQUENCE NAME sc.idt_id_seq\n    START WITH 1\n);",
         "CREATE EXTENSION IF NOT EXISTS hstore WITH SCHEMA sc;",
     ]);
-    assert!(made.contains(&Made { class: "relation".into(), schema: "sc".into(), name: "idt_id_seq".into(), args: None }), "{made:?}");
+    assert!(made.contains(&Made { class: "relation".into(), schema: "sc".into(), name: "idt_id_seq".into(), args: None, on: None }), "{made:?}");
     let schemas = vec!["sc".to_owned(), "keep".to_owned()];
     let t = Target { keep_owners: false, file_has_drops: true, schemas: &schemas, settings: None, rows: None };
     let v = |sql: &str| replace_statement(&st(sql), &t, &made);
@@ -1024,7 +1024,6 @@ fn a_replace_matches_kind_and_signature_and_refuses_cascade() {
         "COMMENT ON FUNCTION sc.f(x integer, y text) IS 'x';",
         "DROP FUNCTION sc.g(a integer);",
         "SELECT pg_catalog.setval('sc.idt_id_seq', 3, true);",
-        "DROP EXTENSION IF EXISTS hstore;",
         "COMMENT ON EXTENSION hstore IS 'x';",
         "COMMENT ON SCHEMA sc IS 'x';",
         "DROP COLLATION sc.coll;",
@@ -1084,4 +1083,224 @@ fn a_statement_of_more_tokens_than_dbee_checks_keeps_none() {
     let over = Toks::at_most("SELECT 1, 2", 5);
     assert!(over.over && over.t.is_empty() && over.depths.is_empty());
     assert!(matches!(too_many_tokens(), Verdict::Refuse { why } if why.starts_with("the statement has more than 17825792 words")));
+}
+
+/// A replace keeps the extension the database has, as it keeps a schema: the file's drop of an
+/// extension it makes is left out (its `CREATE EXTENSION IF NOT EXISTS` then leaves it as it is);
+/// the drop of one it does not make is refused.
+#[test]
+fn a_replace_leaves_out_the_drop_of_an_extension() {
+    let made = made_by(&["CREATE EXTENSION IF NOT EXISTS hstore WITH SCHEMA sc;", "CREATE TABLE sc.p (id integer);"]);
+    let schemas = vec!["sc".to_owned()];
+    let t = Target { keep_owners: false, file_has_drops: true, schemas: &schemas, settings: None, rows: None };
+    for kept in ["DROP EXTENSION IF EXISTS hstore;", "DROP EXTENSION hstore;"] {
+        let v = replace_statement(&st(kept), &t, &made);
+        assert!(matches!(v, Verdict::Drop { .. }), "{kept}: {v:?}");
+    }
+    assert!(matches!(replace_statement(&st("DROP EXTENSION IF EXISTS citext;"), &t, &made), Verdict::Refuse { .. }));
+    assert!(matches!(replace_statement(&st("DROP EXTENSION IF EXISTS hstore, citext;"), &t, &made), Verdict::Refuse { .. }));
+}
+
+/// A routine's array arguments are read as the catalog writes them (`integer[]`), a VARIADIC one
+/// too, and a type without its modifier, which the server ignores in a signature, so that the routine's own DROP passes and a refusal names its types as the server does.
+#[test]
+fn a_routine_s_array_arguments_read_as_the_catalog_writes_them() {
+    let made = made_by(&[
+        "CREATE FUNCTION sc.arr(integer[], timestamp with time zone, character varying) RETURNS integer LANGUAGE sql AS 'SELECT 1';",
+        "CREATE FUNCTION sc.vf(a integer, b integer DEFAULT 3, VARIADIC c integer[] DEFAULT '{}'::integer[]) RETURNS integer LANGUAGE sql AS 'SELECT a';",
+        "CREATE FUNCTION sc.n(x numeric(10,2), y timestamp(3) with time zone, z integer[][]) RETURNS integer LANGUAGE sql AS 'SELECT 1';",
+    ]);
+    let args: Vec<Option<&str>> = made.iter().map(|m| m.args.as_deref()).collect();
+    assert_eq!(
+        args,
+        [
+            Some("integer[], timestamp with time zone, character varying"),
+            Some("integer, integer, integer[]"),
+            Some("numeric, timestamp with time zone, integer[]"),
+        ],
+        "{made:?}"
+    );
+    let schemas = vec!["sc".to_owned()];
+    let t = Target { keep_owners: false, file_has_drops: true, schemas: &schemas, settings: None, rows: None };
+    let v = |sql: &str| replace_statement(&st(sql), &t, &made);
+    for pass in [
+        "DROP FUNCTION IF EXISTS sc.arr(integer[], timestamp with time zone, character varying);",
+        "DROP FUNCTION sc.vf(a integer, b integer, VARIADIC c integer[]);",
+    ] {
+        assert!(!matches!(v(pass), Verdict::Refuse { .. }), "{pass}: {:?}", v(pass));
+    }
+    match v("DROP FUNCTION sc.arr(text[]);") {
+        Verdict::Refuse { why } => assert!(why.starts_with("the routine sc.arr(text[]),"), "{why}"),
+        other => panic!("not refused: {other:?}"),
+    }
+}
+
+/// The drop dbee writes for what a statement of a dump without `--clean` makes is exact: the
+/// object's kind, its quoted schema and name, a routine's argument types, a trigger, rule or
+/// policy on its table, a constraint the file adds and a default it sets, each `IF EXISTS`;
+/// nothing for what makes nothing to drop; the kind's words for an object whose drop is not
+/// written.
+#[test]
+fn the_drop_of_what_a_dump_without_clean_makes() {
+    let d = |sql: &str| drop_of(&st(sql));
+    let some = |sql: &str| Ok(Some(sql.to_owned()));
+    assert_eq!(d("CREATE TABLE sc.\"T\" (id integer);"), some("DROP TABLE IF EXISTS \"sc\".\"T\";"));
+    assert_eq!(d("CREATE UNLOGGED TABLE Sc.t (id integer);"), some("DROP TABLE IF EXISTS \"sc\".\"t\";"));
+    assert_eq!(d("CREATE MATERIALIZED VIEW sc.mv AS SELECT 1 WITH NO DATA;"), some("DROP MATERIALIZED VIEW IF EXISTS \"sc\".\"mv\";"));
+    assert_eq!(d("CREATE OR REPLACE VIEW sc.v AS SELECT 1;"), some("DROP VIEW IF EXISTS \"sc\".\"v\";"));
+    assert_eq!(d("CREATE UNIQUE INDEX i ON sc.t USING btree (id);"), some("DROP INDEX IF EXISTS \"sc\".\"i\";"));
+    assert_eq!(d("CREATE SEQUENCE sc.s START WITH 1;"), some("DROP SEQUENCE IF EXISTS \"sc\".\"s\";"));
+    assert_eq!(d("CREATE TYPE sc.mood AS ENUM ('a');"), some("DROP TYPE IF EXISTS \"sc\".\"mood\";"));
+    assert_eq!(d("CREATE DOMAIN sc.pos AS integer;"), some("DROP DOMAIN IF EXISTS \"sc\".\"pos\";"));
+    assert_eq!(d("CREATE STATISTICS sc.st ON id, name FROM sc.t;"), some("DROP STATISTICS IF EXISTS \"sc\".\"st\";"));
+    assert_eq!(d("CREATE SCHEMA sc;"), some("DROP SCHEMA IF EXISTS \"sc\";"));
+    assert_eq!(d("CREATE EXTENSION IF NOT EXISTS hstore WITH SCHEMA sc;"), some("DROP EXTENSION IF EXISTS \"hstore\";"));
+    assert_eq!(
+        d("CREATE FUNCTION sc.f(x integer[], VARIADIC y text[] DEFAULT '{}') RETURNS integer LANGUAGE sql AS 'SELECT 1';"),
+        some("DROP FUNCTION IF EXISTS \"sc\".\"f\"(integer[], text[]);")
+    );
+    assert_eq!(d("CREATE PROCEDURE sc.p(IN a integer) LANGUAGE sql AS 'SELECT 1';"), some("DROP PROCEDURE IF EXISTS \"sc\".\"p\"(integer);"));
+    assert_eq!(d("CREATE AGGREGATE sc.ag(integer) (SFUNC = int4pl, STYPE = integer);"), some("DROP AGGREGATE IF EXISTS \"sc\".\"ag\"(integer);"));
+    assert_eq!(
+        d("CREATE TRIGGER tg BEFORE INSERT ON sc.t FOR EACH ROW EXECUTE FUNCTION sc.f();"),
+        some("DROP TRIGGER IF EXISTS \"tg\" ON \"sc\".\"t\";")
+    );
+    assert_eq!(d("CREATE POLICY own ON sc.t USING (true);"), some("DROP POLICY IF EXISTS \"own\" ON \"sc\".\"t\";"));
+    assert_eq!(d("CREATE RULE r AS ON UPDATE TO sc.t DO ALSO NOTIFY x;"), some("DROP RULE IF EXISTS \"r\" ON \"sc\".\"t\";"));
+    assert_eq!(
+        d("ALTER TABLE ONLY sc.t ADD CONSTRAINT t_pkey PRIMARY KEY (id);"),
+        some("ALTER TABLE IF EXISTS ONLY \"sc\".\"t\" DROP CONSTRAINT IF EXISTS \"t_pkey\";")
+    );
+    assert_eq!(
+        d("ALTER TABLE sc.t ADD CONSTRAINT c CHECK (id > 0) NOT VALID;"),
+        some("ALTER TABLE IF EXISTS \"sc\".\"t\" DROP CONSTRAINT IF EXISTS \"c\";")
+    );
+    assert_eq!(
+        d("ALTER TABLE ONLY sc.t ALTER COLUMN id SET DEFAULT nextval('sc.s'::regclass);"),
+        some("ALTER TABLE IF EXISTS ONLY \"sc\".\"t\" ALTER COLUMN \"id\" DROP DEFAULT;")
+    );
+    for none in [
+        "ALTER SEQUENCE sc.s OWNED BY sc.t.id;",
+        "ALTER TABLE sc.t ALTER COLUMN id ADD GENERATED ALWAYS AS IDENTITY (SEQUENCE NAME sc.t_id_seq START WITH 1);",
+        "ALTER TABLE ONLY sc.p ATTACH PARTITION sc.p1 FOR VALUES IN (1);",
+        "ALTER INDEX sc.p_pkey ATTACH PARTITION sc.p1_pkey;",
+        "ALTER TABLE sc.t OWNER TO x;",
+        "COMMENT ON TABLE sc.t IS 'x';",
+        "SELECT pg_catalog.setval('sc.s', 1, true);",
+        "GRANT SELECT ON TABLE sc.t TO PUBLIC;",
+    ] {
+        assert_eq!(d(none), Ok(None), "{none}");
+    }
+    // A quoted type name with a percent sign is a type of that name, not a type read from a table.
+    let quoted = d("CREATE FUNCTION sc.f(x a.\"p%c\") RETURNS integer LANGUAGE sql AS 'SELECT 1';");
+    assert!(quoted.as_ref().is_ok_and(|q| q.as_deref().is_some_and(|q| q.starts_with("DROP FUNCTION IF EXISTS") && q.contains("p%c"))), "{quoted:?}");
+    for (sql, kind) in [
+        ("CREATE OPERATOR sc.=== (LEFTARG = integer, RIGHTARG = integer, FUNCTION = int4eq);", "operator"),
+        ("CREATE CAST (text AS sc.d) WITH FUNCTION sc.cf(text);", "cast"),
+        ("CREATE EVENT TRIGGER e ON ddl_command_start EXECUTE FUNCTION sc.f();", "event trigger"),
+        ("CREATE OPERATOR FAMILY sc.fam USING btree;", "operator family"),
+        ("CREATE FOREIGN TABLE sc.ft (x integer) SERVER s;", "foreign table"),
+        ("CREATE AGGREGATE sc.pct(double precision ORDER BY double precision) (SFUNC = f, STYPE = internal);", "ordered-set aggregate"),
+        (
+            "CREATE AGGREGATE sc.osa(ORDER BY integer) (SFUNC = array_append, STYPE = integer[], FINALFUNC = sc.osf, FINALFUNC_EXTRA);",
+            "ordered-set aggregate",
+        ),
+    ] {
+        assert_eq!(d(sql), Err(kind.to_owned()), "{sql}");
+    }
+}
+
+/// The part of a table a `--clean` dump drops on its own is read as pg_dump writes it, with and
+/// without `--if-exists`, quoted names folded as the server folds them; any other form is not
+/// one.
+#[test]
+fn a_part_a_clean_dump_drops_on_its_own() {
+    let p = |schema: &str, table: &str, name: &str| Some(Part { schema: schema.into(), table: table.into(), name: name.into() });
+    assert_eq!(dropped_part(&st("ALTER TABLE ONLY sc.pt1 DROP CONSTRAINT pt1_pkey;")), p("sc", "pt1", "pt1_pkey"));
+    assert_eq!(dropped_part(&st("ALTER TABLE IF EXISTS ONLY \"S c\".\"P\" DROP CONSTRAINT IF EXISTS \"K\";")), p("S c", "P", "K"));
+    assert_eq!(dropped_part(&st("ALTER TABLE sc.pt1 DROP CONSTRAINT pt1_pkey;")), p("sc", "pt1", "pt1_pkey"));
+    assert_eq!(dropped_part(&st("DROP INDEX sc.pt1_k_v_idx;")), p("sc", "", "pt1_k_v_idx"));
+    assert_eq!(dropped_part(&st("DROP INDEX IF EXISTS Sc.I;")), p("sc", "", "i"));
+    for none in [
+        "DROP INDEX i;",
+        "DROP INDEX sc.i, sc.j;",
+        "DROP INDEX sc.i CASCADE;",
+        "DROP INDEX CONCURRENTLY sc.i;",
+        "ALTER TABLE ONLY sc.p DROP CONSTRAINT k CASCADE;",
+        "ALTER TABLE ONLY sc.p DROP CONSTRAINT k, DROP CONSTRAINT j;",
+        "ALTER TABLE ONLY p DROP CONSTRAINT k;",
+        "ALTER TABLE ONLY a.sc.p DROP CONSTRAINT k;",
+        "ALTER TABLE ONLY sc.p ADD CONSTRAINT k PRIMARY KEY (id);",
+        "ALTER TABLE ONLY sc.p DROP COLUMN k;",
+        "DROP TABLE sc.p;",
+    ] {
+        assert_eq!(dropped_part(&st(none)), None, "{none}");
+    }
+}
+
+/// A key pg_dump adds to a table makes an index of the constraint's name in the table's schema
+/// (`ALTER INDEX <parent key> ATTACH PARTITION <partition key>` names it); a foreign key or a
+/// check makes none.
+#[test]
+fn a_key_makes_an_index_of_its_name() {
+    let index = |schema: &str, name: &str, on: &str| {
+        Some(Made { class: "relation".into(), schema: schema.into(), name: name.into(), args: None, on: Some(on.into()) })
+    };
+    assert_eq!(makes(&st("ALTER TABLE ONLY sc.pt ADD CONSTRAINT pt_pkey PRIMARY KEY (k);")), index("sc", "pt_pkey", "pt"));
+    assert_eq!(makes(&st("ALTER TABLE ONLY sc2.pt3 ADD CONSTRAINT \"Pt3 Key\" UNIQUE (k, v);")), index("sc2", "Pt3 Key", "pt3"));
+    assert_eq!(makes(&st("ALTER TABLE sc.r ADD CONSTRAINT r_ex EXCLUDE USING gist (p WITH &&);")), index("sc", "r_ex", "r"));
+    assert_eq!(makes(&st("CREATE UNIQUE INDEX pidx ON sc.\"P q\" USING btree (name);")), index("sc", "pidx", "P q"));
+    assert_eq!(makes(&st("CREATE INDEX pp_k ON ONLY sc.pp USING btree (k);")), index("sc", "pp_k", "pp"));
+    for none in [
+        "ALTER TABLE ONLY sc.c ADD CONSTRAINT c_p FOREIGN KEY (p) REFERENCES sc.p(id);",
+        "ALTER TABLE sc.c ADD CONSTRAINT c_chk CHECK (p > 0) NOT VALID;",
+        "ALTER TABLE ONLY sc.p ALTER COLUMN id SET DEFAULT 1;",
+        "ALTER TABLE ONLY p ADD CONSTRAINT p_pkey PRIMARY KEY (id);",
+    ] {
+        assert_eq!(makes(&st(none)), None, "{none}");
+    }
+}
+
+/// The parts of a table a dump makes after the table: each with its table and name; a comment set
+/// to NULL, a name without its schema and any other statement make none.
+#[test]
+fn what_a_dump_makes_on_a_table() {
+    let part = |sql: &str| on_table(&st(sql)).map(|p| (p.kind, p.schema, p.table, p.name));
+    let of = |kind: &'static str, table: &str, name: &str| Some((kind, "sc".to_owned(), table.to_owned(), name.to_owned()));
+    assert_eq!(part("CREATE TRIGGER kt BEFORE UPDATE ON sc.p FOR EACH ROW EXECUTE FUNCTION keep.tf();"), of("trigger", "p", "kt"));
+    assert_eq!(part("CREATE CONSTRAINT TRIGGER \"Ct\" AFTER INSERT ON sc.\"P q\" FOR EACH ROW EXECUTE FUNCTION sc.f();"), of("trigger", "P q", "Ct"));
+    assert_eq!(part("CREATE RULE kr AS ON UPDATE TO sc.c DO ALSO NOTIFY m4;"), of("rule", "c", "kr"));
+    assert_eq!(part("CREATE POLICY kp ON sc.p USING ((id > 0));"), of("policy", "p", "kp"));
+    assert_eq!(part("COMMENT ON TABLE sc.p IS 'it''s p';"), of("comment", "p", ""));
+    assert_eq!(part("COMMENT ON COLUMN sc.p.name IS 'the name';"), of("column comment", "p", "name"));
+    assert_eq!(part("ALTER TABLE sc.p ENABLE ROW LEVEL SECURITY;"), of("row security", "p", ""));
+    assert_eq!(part("ALTER TABLE ONLY sc.p FORCE ROW LEVEL SECURITY;"), of("forced row security", "p", ""));
+    assert_eq!(part("ALTER TABLE ONLY sc.c REPLICA IDENTITY FULL;"), of("replica identity", "c", ""));
+    for none in [
+        "COMMENT ON TABLE sc.p IS NULL;",
+        "COMMENT ON VIEW sc.v IS 'x';",
+        "CREATE TRIGGER kt BEFORE UPDATE ON p FOR EACH ROW EXECUTE FUNCTION f();",
+        "ALTER TABLE ONLY sc.p ADD CONSTRAINT p_pkey PRIMARY KEY (id);",
+        "CREATE TABLE sc.p (id integer);",
+    ] {
+        assert_eq!(part(none), None, "{none}");
+    }
+}
+
+/// A routine whose argument's type is read from a table (`%TYPE`, `%ROWTYPE`) has no drop dbee
+/// writes: the server would resolve that type when the drop runs, before the file makes the table.
+#[test]
+fn no_drop_is_written_for_an_argument_typed_from_a_table() {
+    for sql in [
+        "CREATE OR REPLACE FUNCTION a.g(x a.t.c%TYPE) RETURNS integer LANGUAGE sql AS 'SELECT 3';",
+        "CREATE FUNCTION a.g(x a.t%ROWTYPE, y integer) RETURNS integer LANGUAGE sql AS 'SELECT 3';",
+        "CREATE PROCEDURE a.p(IN x a.t.c % type) LANGUAGE sql AS 'SELECT 3';",
+    ] {
+        let d = drop_of(&st(sql));
+        assert!(d.as_ref().is_err_and(|kind| kind.contains("a.g") || kind.contains("a.p")), "{sql}: {d:?}");
+    }
+    assert_eq!(
+        drop_of(&st("CREATE FUNCTION a.g(x integer) RETURNS integer LANGUAGE sql AS 'SELECT 3';")).ok().flatten().as_deref(),
+        Some("DROP FUNCTION IF EXISTS \"a\".\"g\"(integer);")
+    );
 }

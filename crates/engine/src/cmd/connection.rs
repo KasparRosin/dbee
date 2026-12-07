@@ -1751,7 +1751,14 @@ fn cancel(s: &mut Session, _: &Json) -> Result<Outcome, EngineError> {
 /// the connection, is cancelled and the connection is discarded: the session is marked lost, and
 /// the error (code `timeout`) names the reconnect in `data.action`.
 fn refresh(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
-    let (id, turned) = s.browse_in_turn(Which::Id(needed_connection(s, params)?))?;
+    let id = needed_connection(s, params)?;
+    refresh_then(s, id, |_| {}).map(Outcome::Started)
+}
+
+/// [`refresh`] of connection `id`: once the catalog read is in place, `then` runs on the session
+/// (not when the read fails or the connection changed meanwhile).
+pub(crate) fn refresh_then(s: &mut Session, id: ConnectionId, then: impl FnOnce(&mut Session) + Send + 'static) -> Result<crate::JobId, EngineError> {
+    let (id, turned) = s.browse_in_turn(Which::Id(id))?;
     let job = s.spawn_job(REFRESH, async move {
         let result = load_catalog_in_turn(&turned, CATALOG_TIMEOUT).await;
         let conn: Arc<dyn Connection> = turned;
@@ -1774,11 +1781,12 @@ fn refresh(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
             if let Some(c) = s.state.connection_mut(Which::Id(id)) {
                 c.catalog = Arc::new(catalog);
             }
+            then(s);
             Ok(json!({ "tables": tables, "connection": id }))
         });
         apply
     });
-    Ok(Outcome::Started(job))
+    Ok(job)
 }
 
 /// `{connection?, force?, accept?, end?}` → `{closed, connection}` (`closed` being the saved
