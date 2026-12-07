@@ -2132,6 +2132,48 @@ fn plain_sql_has_no_tool_line_and_replace_turns_the_button_danger() {
     assert!(dialog(&mut ui).is_null(), "REPLACE with the keyboard on it runs");
 }
 
+/// Import Database… ▸ REPLACE with a whole plain dump on PostgreSQL, at 1280 × 800 and 640 × 420:
+/// what goes with the replaced tables and the file does not make again (the fake's comment and
+/// policy) is said in the engine's words, a line for each kind, and REPLACE comes on, by Page
+/// Down, only once each line has been in the body's view.
+#[test]
+fn a_whole_replace_says_what_goes_with_its_tables_and_the_file_does_not_make_again() {
+    let db = dbee_testkit::require_testdb!();
+    let comment = json!("The comment on public.orders goes with the table, and the file does not make it again.");
+    let policy = json!("The policy orders_by_owner on public.orders goes with the table, and the file does not make it again.");
+    for size in [egui::vec2(1280.0, 800.0), egui::vec2(640.0, 420.0)] {
+        let mut ui = Ui::connected_in(db, size);
+        ui.execute("test.fakeTransfer", json!({}));
+        import_dialog(&mut ui, "shop.sql");
+        ui.click("dialog-into-replace");
+        ui.until("REPLACE's sentence", |ui| ui.tag("dialog-replace-sentence").is_some());
+        ui.frame();
+        assert_eq!(ui.value("dialog-replace-gone-comments"), comment, "{size:?}");
+        assert_eq!(ui.value("dialog-replace-gone-policies"), policy, "{size:?}");
+        let mut shown = [false, false];
+        let mut on = false;
+        for _ in 0..30 {
+            let i = ui.inspect();
+            let view = body_view(&mut ui);
+            let at = |id: &str| -> Option<egui::Rect> {
+                let r = tag_in(&i, id).filter(|t| t.get("visible") != Some(&json!(false)))?.get("rect").cloned()?;
+                let n = |k: usize| r[k].as_f64().unwrap_or_default() as f32;
+                Some(egui::Rect::from_min_size(egui::pos2(n(0), n(1)), egui::vec2(n(2), n(3))))
+            };
+            for (s, id) in shown.iter_mut().zip(["dialog-replace-gone-comments", "dialog-replace-gone-policies"]) {
+                *s |= at(id).is_some_and(|r| view.expand(1.0).contains_rect(r));
+            }
+            on = tag_in(&i, "dialog-ok").is_some_and(|t| t.get("enabled") != Some(&json!(false)));
+            if on {
+                break;
+            }
+            press(&mut ui, "PageDown");
+        }
+        assert!(on, "{size:?}: REPLACE on once Page Down has brought everything into view");
+        assert_eq!(shown, [true, true], "{size:?}: REPLACE on before what goes was in view");
+    }
+}
+
 #[test]
 fn an_incomplete_or_mismatched_file_says_why_under_file() {
     let db = dbee_testkit::require_testdb!();

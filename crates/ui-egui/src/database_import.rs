@@ -1625,6 +1625,48 @@ mod tests {
         assert_eq!(owners_hover(false, false, true), OWNERS_NONE);
     }
 
+    /// A whole dump's `replaces.gone`: every entry the engine listed, of every kind, is said in
+    /// the engine's words, a line for each kind in a fixed order, and what it did not list is
+    /// counted on a line after them.
+    #[test]
+    fn a_whole_replace_says_everything_that_goes_with_its_tables_in_the_engines_words() {
+        let words = |what: &str| format!("{what} goes with the table, and the file does not make it again.");
+        let gone = |kind: &str, what: &str| json!({ "kind": kind, "table": "sc.p", "name": null, "makeAgain": null, "message": words(what) });
+        let mut f = plain();
+        let listed = [
+            gone("row security", "Row-level security on sc.p"),
+            gone("constraint", "The constraint p_n_check on sc.p"),
+            gone("comment", "The comment on sc.p"),
+            gone("constraint", "The constraint p_q_key on sc.p"),
+            gone("column comment", "The comment on the column sc.p.n"),
+        ];
+        f["replaces"] = json!({ "schema": "", "objects": ["sc.p"], "existed": ["sc.p"], "refused": [], "token": "0123456789abcdef" });
+        f["replaces"]["gone"] = json!(listed);
+        f["replaces"]["goneCount"] = json!(5);
+        let said = |f: &Json| -> Vec<(&str, String)> {
+            whole_lines(f).into_iter().filter(|(t, ..)| t.starts_with("dialog-replace-gone")).map(|(t, w, _)| (t, w.to_string())).collect()
+        };
+        let both = format!("{} {}", words("The constraint p_n_check on sc.p"), words("The constraint p_q_key on sc.p"));
+        assert_eq!(
+            said(&f),
+            [
+                ("dialog-replace-gone-constraints", both),
+                ("dialog-replace-gone-comments", words("The comment on sc.p")),
+                ("dialog-replace-gone-column-comments", words("The comment on the column sc.p.n")),
+                ("dialog-replace-gone-row-security", words("Row-level security on sc.p")),
+            ]
+        );
+        assert!(whole_lines(&f).iter().all(|(.., danger)| !danger), "nothing of it stops REPLACE");
+        // 100 listed of 101: the one not listed is counted.
+        let many: Vec<Json> = (0..100).map(|i| gone("constraint", &format!("The constraint c{i} on sc.p"))).collect();
+        f["replaces"]["gone"] = json!(many);
+        f["replaces"]["goneCount"] = json!(101);
+        let lines = said(&f);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[0].1.starts_with(&words("The constraint c0 on sc.p")) && lines[0].1.ends_with(&words("The constraint c99 on sc.p")));
+        assert_eq!(lines[1], ("dialog-replace-gone-more", "…, and 1 more.".to_owned()));
+    }
+
     /// A whole dump's `replaces`: what is made again, what is new, what loses its owner and
     /// grants, each from the engine's lists; a refusal stops REPLACE in its words; the token of
     /// the answer goes with the replace as `confirmed`; it is not a replace of rows.
