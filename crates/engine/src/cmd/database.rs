@@ -25,9 +25,13 @@ mod tools;
 #[cfg(feature = "fakes")]
 pub(crate) use tools::{install, misfit_words};
 
+use std::path::PathBuf;
+use std::sync::Arc;
+
 use dbee_config::DbKind;
 use dbee_config::settings::{Folder, ToolFamily, load_folder};
 use dbee_core::TableRef;
+use dbee_driver::transfer::Progress;
 use serde::Serialize;
 use serde_json::json;
 
@@ -37,7 +41,8 @@ use super::{
 };
 pub use dbee_dump::run::Cause;
 
-use crate::transfers::{ServerError, Words, part_failed};
+use crate::jobs::Stop;
+use crate::transfers::{ServerError, Started, TransferFrom, TransferKind, Words, part_failed};
 use crate::{ConnectionId, EngineError, Json, Outcome, Session, Which};
 
 pub(crate) const SPECS: &[CommandSpec] = &[
@@ -891,6 +896,22 @@ fn needs_tool17(s: &Session, id: ConnectionId, tool: Option<&ToolState>) -> Opti
     let from_server =
         || s.state.connection(Which::Id(id)).is_some_and(|c| c.config.kind == DbKind::Postgres && export::pg_version(c.info.version_num).major >= 17);
     from_tool.or_else(|| from_server().then_some(true))
+}
+
+/// A database import's transfer for [`crate::transfers::start`] from the dump at `path` (`size`
+/// bytes, when known) into `database`, with the stop and the progress its job is handed.
+fn import_started(connection: ConnectionId, database: Option<String>, path: PathBuf, size: Option<u64>) -> (Started, Arc<Stop>, Arc<Progress>) {
+    let progress = Arc::new(Progress::new(None, size, None));
+    let stop = Arc::new(Stop::default());
+    let t = Started {
+        kind: TransferKind::DatabaseImport,
+        connection,
+        from: TransferFrom::Database(database),
+        file: Some(path),
+        stop: Arc::clone(&stop),
+        progress: Arc::clone(&progress),
+    };
+    (t, stop, progress)
 }
 
 fn import(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {

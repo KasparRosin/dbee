@@ -66,7 +66,7 @@ use super::import::exec_failed;
 use super::inspect::read_file;
 use super::{DatabaseError, Dependent, ForeignKeyFails, OnTable, REPLACES_LISTED};
 use crate::jobs::Stop;
-use crate::transfers::{Started, TransferFrom, TransferKind, Warning, WarningCode, Words, cancelled, db_failed};
+use crate::transfers::{Warning, WarningCode, Words, cancelled, db_failed};
 use crate::{ConnectionId, EngineError, Json, Outcome, Session, Which};
 
 /// What the command decided, for the job.
@@ -98,17 +98,8 @@ pub(super) fn start(s: &mut Session, plan: Replace) -> Result<Outcome, EngineErr
     let driver = crate::cmd::connection::driver_for(&s.drivers, DbKind::Sqlite)?;
     let allowed = s.allowed_dirs.clone();
     let size = std::fs::metadata(&plan.path).map(|m| m.len()).ok();
-    let progress = Arc::new(Progress::new(None, size, None));
-    let stop = Arc::new(Stop::default());
     let connection = plan.connection;
-    let t = Started {
-        kind: TransferKind::DatabaseImport,
-        connection,
-        from: TransferFrom::Database(Some(shown.clone())),
-        file: Some(plan.path.clone()),
-        stop: Arc::clone(&stop),
-        progress: Arc::clone(&progress),
-    };
+    let (t, stop, progress) = super::import_started(connection, Some(shown.clone()), plan.path.clone(), size);
     // Cleared when the job ends, however it ends.
     let job = s.jobs.next_id();
     if let Some(c) = s.state.connection_mut(Which::Id(connection)) {

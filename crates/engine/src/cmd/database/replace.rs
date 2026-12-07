@@ -28,7 +28,6 @@
 //! connection) leaves those sequences at the file's values and every row as it was.
 
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use dbee_driver::transfer::Progress;
@@ -45,7 +44,7 @@ use super::inspect::{dump_incomplete, made_by, read_file};
 use super::{DatabaseError, Dependent, ForeignKeyFails};
 use crate::jobs::Stop;
 use crate::transfers::side::SideConnect;
-use crate::transfers::{Failed, Started, TransferFrom, TransferKind, Words, cancelled, db_failed};
+use crate::transfers::{Failed, Words, cancelled, db_failed};
 use crate::{ConnectionId, EngineError, Json, Outcome, Session, Which};
 
 mod hold;
@@ -77,16 +76,7 @@ pub(super) fn start(s: &mut Session, plan: Replace) -> Result<Outcome, EngineErr
     let side = SideConnect::of(s, plan.connection)?;
     let database = s.state.connection(Which::Id(plan.connection)).map(|c| c.config.database.clone()).unwrap_or_default();
     let size = std::fs::metadata(&plan.path).ok().map(|m| m.len());
-    let progress = Arc::new(Progress::new(None, size, None));
-    let stop = Arc::new(Stop::default());
-    let t = Started {
-        kind: TransferKind::DatabaseImport,
-        connection: plan.connection,
-        from: TransferFrom::Database(Some(database.clone())),
-        file: Some(plan.path.clone()),
-        stop: Arc::clone(&stop),
-        progress: Arc::clone(&progress),
-    };
+    let (t, stop, progress) = super::import_started(plan.connection, Some(database.clone()), plan.path.clone(), size);
     // Cleared when the job ends, however it ends (`Session::job_ended`).
     let job = s.jobs.next_id();
     if let Some(c) = s.state.connection_mut(Which::Id(plan.connection)) {
