@@ -63,7 +63,7 @@ use serde::Serialize;
 use serde_json::json;
 
 use super::import::exec_failed;
-use super::inspect::read_failed;
+use super::inspect::read_file;
 use super::{DatabaseError, Dependent, ForeignKeyFails, OnTable, REPLACES_LISTED};
 use crate::jobs::Stop;
 use crate::transfers::{Started, TransferFrom, TransferKind, Warning, WarningCode, Words, cancelled, db_failed};
@@ -130,19 +130,10 @@ async fn run(
     stop: &Stop,
     progress: &Progress,
 ) -> Result<Json, EngineError> {
-    let file = plan.path.clone();
-    let read = match tokio::task::spawn_blocking(move || inspect::inspect(&file)).await {
-        Ok(r) => r,
-        Err(e) => Err(e.to_string()),
-    };
-    let facts = read.map_err(|os| read_failed(plan.path.clone(), os))?;
+    let facts = read_file(&plan.path, inspect::inspect).await?;
     let (maker, made_by) = super::sqlite_import::check_file(&facts)?;
-    let (path, compressed) = (plan.path.clone(), facts.compressed);
-    let brings = match tokio::task::spawn_blocking(move || sqlite_file(&path, compressed)).await {
-        Ok(r) => r,
-        Err(e) => Err(e.to_string()),
-    };
-    let brings = brings.map_err(|os| read_failed(plan.path.clone(), os))?;
+    let compressed = facts.compressed;
+    let brings = read_file(&plan.path, move |p| sqlite_file(p, compressed)).await?;
     let tables: HashSet<String> = brings.made.iter().filter(|m| m.kind == "table").map(|m| m.name.clone()).collect();
     if let Some(t) = brings.fills.iter().find(|t| !tables.contains(*t) && !OWN_TABLES.contains(&t.as_str())) {
         return Err(outside(t, "fills"));

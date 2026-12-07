@@ -18,7 +18,7 @@ use dbee_sql::dumpfilter::trailer::Maker;
 use serde_json::json;
 
 use super::import::exec_failed;
-use super::inspect::{mismatch, read_failed};
+use super::inspect::{mismatch, read_file};
 use super::{DatabaseError, MadeBy};
 use crate::jobs::Stop;
 use crate::transfers::{Started, TransferError, TransferFrom, TransferKind, Warning, WarningCode, cancelled, db_failed};
@@ -58,12 +58,7 @@ pub(super) fn start(s: &mut Session, plan: NewFile) -> Result<Outcome, EngineErr
 }
 
 async fn run(plan: NewFile, driver: Arc<dyn Driver>, allowed: Option<Vec<PathBuf>>, stop: &Stop, progress: &Progress) -> Result<Json, EngineError> {
-    let file = plan.path.clone();
-    let read = match tokio::task::spawn_blocking(move || inspect::inspect(&file)).await {
-        Ok(r) => r,
-        Err(e) => Err(e.to_string()),
-    };
-    let facts = read.map_err(|os| read_failed(plan.path.clone(), os))?;
+    let facts = read_file(&plan.path, inspect::inspect).await?;
     let (maker, made_by) = check_file(&facts)?;
     // What SQLite keeps beside a database file: one already there is someone else's, which the
     // cleanup would remove and SQLite might read as the new file's journal.

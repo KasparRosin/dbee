@@ -41,7 +41,7 @@ use dbee_sql::dumpfilter::postgres::{Rows, Target as PgTarget};
 use serde_json::json;
 
 use super::import::exec_failed;
-use super::inspect::read_failed;
+use super::inspect::read_file;
 use super::{DatabaseError, Dependent, ForeignKeyFails, MadeBy};
 use crate::jobs::Stop;
 use crate::transfers::side::SideConnect;
@@ -152,12 +152,8 @@ async fn run(plan: Replace, side: SideConnect, stop: &Stop, progress: &Progress)
             .ok_or_else(|| crate::cmd::bad("the connection has no current schema: name the schema the rows go into"))?,
     };
     catalog_path(conn.as_ref()).await?;
-    let (path, compressed) = (plan.path.clone(), facts.compressed);
-    let named = match tokio::task::spawn_blocking(move || rows_tables(&path, compressed)).await {
-        Ok(r) => r,
-        Err(e) => Err(e.to_string()),
-    };
-    let named = named.map_err(|os| read_failed(plan.path.clone(), os))?;
+    let compressed = facts.compressed;
+    let named = read_file(&plan.path, move |p| rows_tables(p, compressed)).await?;
     if named.large_objects {
         return Err(large_objects().into());
     }

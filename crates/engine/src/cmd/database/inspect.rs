@@ -247,6 +247,20 @@ pub(super) fn inspect_file(s: &mut Session, params: &crate::Json) -> Result<Outc
     Ok(Outcome::Started(job))
 }
 
+/// What `read` reads of the file at `path`, on a blocking thread; [`read_failed`] when it (or
+/// the thread) fails.
+pub(super) async fn read_file<T: Send + 'static>(
+    path: &std::path::Path,
+    read: impl FnOnce(&std::path::Path) -> Result<T, String> + Send + 'static,
+) -> Result<T, EngineError> {
+    let file = path.to_owned();
+    let r = match tokio::task::spawn_blocking(move || read(&file)).await {
+        Ok(r) => r,
+        Err(e) => Err(e.to_string()),
+    };
+    r.map_err(|os| read_failed(path.to_owned(), os))
+}
+
 /// `file`: the dump file could not be read, as the system said.
 pub(super) fn read_failed(path: PathBuf, os: String) -> EngineError {
     let message = format!("dbee can't read {}: {os}.", path.display());

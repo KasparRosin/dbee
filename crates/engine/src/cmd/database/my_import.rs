@@ -28,7 +28,7 @@ use dbee_sql::dumpfilter::trailer::Maker;
 use serde_json::json;
 
 use super::import::{exec_failed, rows_only};
-use super::inspect::{mismatch, read_failed};
+use super::inspect::{mismatch, read_file};
 use super::{DatabaseError, MadeBy};
 use crate::jobs::Stop;
 use crate::transfers::side::SideConnect;
@@ -104,12 +104,7 @@ pub(super) fn start(s: &mut Session, plan: NewDatabase) -> Result<Outcome, Engin
 /// control connection, opened only when the first was lost before the drop.
 async fn run(plan: NewDatabase, sides: [SideConnect; 3], stop: &Stop, progress: &Progress) -> Result<Json, Failed> {
     let [control, target, reconnect] = sides;
-    let file = plan.path.clone();
-    let read = match tokio::task::spawn_blocking(move || inspect::inspect(&file)).await {
-        Ok(r) => r,
-        Err(e) => Err(e.to_string()),
-    };
-    let facts = read.map_err(|os| read_failed(plan.path.clone(), os))?;
+    let facts = read_file(&plan.path, inspect::inspect).await?;
     check_file(&facts, plan.kind)?;
     let browse = control.open(Purpose::Browse, stop).await.map_err(|e| db_failed(&e.into_db_error()))?;
     let others = databases(browse.as_ref()).await?;

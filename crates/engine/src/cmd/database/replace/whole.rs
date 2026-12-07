@@ -58,7 +58,7 @@ use serde_json::json;
 use super::{Replace, column, lit, refused, rows};
 use crate::Json;
 use crate::cmd::database::import::{self, exec_failed, piped_failed, restore_failed, restore_start};
-use crate::cmd::database::inspect::read_failed;
+use crate::cmd::database::inspect::{read_failed, read_file};
 use crate::cmd::database::{Dependent, Gone, LeftOut, Lost, MadeBy, REPLACES_LISTED, gone_words};
 use crate::jobs::Stop;
 use crate::transfers::side::SideConnect;
@@ -103,12 +103,8 @@ pub(super) async fn run(plan: &Replace, facts: &Inspected, side: SideConnect, st
     };
     let file = match &source {
         Source::File(_) => {
-            let (path, compressed) = (plan.path.clone(), facts.compressed);
-            let read = match tokio::task::spawn_blocking(move || whole_objects(&path, compressed)).await {
-                Ok(r) => r,
-                Err(e) => Err(e.to_string()),
-            };
-            read.map_err(|os| read_failed(plan.path.clone(), os))?
+            let compressed = facts.compressed;
+            read_file(&plan.path, move |p| whole_objects(p, compressed)).await?
         }
         Source::Archive(run, found, picked) => archive_objects(plan, run, found, picked.as_ref(), stop).await?,
     };

@@ -29,7 +29,7 @@ use dbee_sql::dumpfilter::trailer::Maker;
 use dbee_sql::splitter::SplitError;
 use serde_json::json;
 
-use super::inspect::{mismatch, read_failed};
+use super::inspect::{mismatch, read_failed, read_file};
 use super::{DatabaseError, MadeBy, tools};
 use crate::jobs::Stop;
 use crate::transfers::Failed;
@@ -348,12 +348,7 @@ pub(super) async fn pick(path: &std::path::Path, kind: Kind, tables: &[dbee_core
     if tables.is_empty() || tables.len() > dbee_dump::pick::PICKED_MAX {
         return Err(super::bad(format!("`tables` must name 1 to {} tables", dbee_dump::pick::PICKED_MAX)));
     }
-    let file = path.to_owned();
-    let toc = match tokio::task::spawn_blocking(move || inspect::toc(&file)).await {
-        Ok(r) => r,
-        Err(e) => Err(e.to_string()),
-    };
-    let Some(toc) = toc.map_err(|os| read_failed(path.to_owned(), os))? else {
+    let Some(toc) = read_file(path, inspect::toc).await? else {
         let why = Words::new("listingUnread", "dbee cannot read this archive's table of contents, so tables cannot be picked from it.");
         let what = Words::new("importWhole", "Import the whole archive, or export the tables again with Export Database….");
         return Err(DatabaseError::DumpRefused { why, object: None, statement: None, line: None, what_to_do: what }
