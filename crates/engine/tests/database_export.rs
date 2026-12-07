@@ -827,7 +827,10 @@ fn sqlite_export_writes_counters_only_where_the_file_makes_their_table() {
     s.run_blocking("database.export", json!({ "path": path }), T).unwrap_or_else(|e| panic!("{e} [{}] {}", e.code(), e.data()));
     let text = std::fs::read_to_string(&path).unwrap();
     assert!(!text.contains("sqlite_sequence"), "{text}");
-    assert_eq!(read_back_both(&mut s, &sqlite3, &path, &["SELECT type || ' ' || name FROM sqlite_schema; SELECT * FROM plain"]), ["table plain\n1|v\n"]);
+    assert_eq!(
+        read_back_both(&mut s, &sqlite3, &path, &["SELECT type || ' ' || name FROM sqlite_schema; SELECT * FROM plain"]),
+        ["table plain\n1|v\n"]
+    );
 }
 
 /// A picked table's indexes and triggers are written whatever case their `ON` names it in, the
