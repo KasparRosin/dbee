@@ -307,7 +307,7 @@ fn import_ended(params: &Json, result: &Result<Json, EngineError>, database: &st
                 (_, _, Some(made)) => Words::from("Imported into the new database ").name(made).plain("."),
                 _ => Words::from("Imported ").name(file.as_str()).plain("."),
             };
-            Some(warned(Notice::new(Kind::Success, text), done))
+            Some(warned(Notice::new(Kind::Success, left_out(text, &done["pickLeftOut"])), done))
         }
         Err(e) if e.code() == "cancelled" => None,
         Err(e) => {
@@ -344,6 +344,33 @@ fn statement_details(code: &str, data: &Json, file: &str, text: &str) -> Option<
     };
     Some(json!({ "title": "The import failed", "text": text, "line": data["line"], "file": file, "statement": statement,
                  "serverError": server_error, "whatToDo": what_to_do }))
+}
+
+/// `text`, then what tables picked from an archive left out (`pickLeftOut`: `{count, listed:
+/// [{kind, schema, name, why}]}`): ` 2 left out: foreign key public.a_b_fkey (it needs …), and 1
+/// more.`; `text` alone when it left out nothing.
+fn left_out(text: Words, left: &Json) -> Words {
+    let count = left["count"].as_u64().unwrap_or(0);
+    let listed = left["listed"].as_array().map(Vec::as_slice).unwrap_or_default();
+    if count == 0 && listed.is_empty() {
+        return text;
+    }
+    let count = count.max(listed.len() as u64);
+    if listed.is_empty() {
+        return text.plain(format!(" {} left out.", thousands(count)));
+    }
+    let mut w = text.plain(format!(" {} left out: ", thousands(count)));
+    for (i, l) in listed.iter().enumerate() {
+        let name = format!("{}.{}", l["schema"].as_str().unwrap_or_default(), l["name"].as_str().unwrap_or_default());
+        w = w.plain(format!("{}{} ", if i > 0 { ", " } else { "" }, l["kind"].as_str().unwrap_or("object"))).name(name);
+        if let Some(why) = l["why"].as_str().map(str::trim).filter(|w| !w.is_empty()) {
+            w = w.plain(format!(" ({why})"));
+        }
+    }
+    match count - listed.len() as u64 {
+        0 => w.plain("."),
+        more => w.plain(format!(", and {} more.", thousands(more))),
+    }
 }
 
 /// `: 12 objects dropped and made again, 2 made new.` from a whole replace's `replaced`: `objects`,
