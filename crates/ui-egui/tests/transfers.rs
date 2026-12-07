@@ -3827,7 +3827,16 @@ fn a_sqlite_replace_lists_what_it_makes_again_and_new_and_replaces() {
     import_file(&mut ui, &dump);
     assert_eq!(ui.value("dialog-file-facts"), json!("Plain SQL for SQLite."));
     ui.click("dialog-into-replace");
-    replace_comes_on(&mut ui);
+    // REPLACE waits for the lists: in no frame is it on without them.
+    ui.until("REPLACE on", |ui| {
+        let on = enabled(ui, "dialog-ok");
+        let lists = ui.tag("dialog-replace-again").is_some() && ui.tag("dialog-replace-new").is_some();
+        assert!(!on || lists, "REPLACE on without the lists");
+        if !on {
+            ui.key("PageDown");
+        }
+        on
+    });
     let again = ui.value("dialog-replace-again");
     assert!(again.as_str().is_some_and(|s| s.contains("main.customers") && !s.contains("notes")), "{again}");
     let new = ui.value("dialog-replace-new");
@@ -3933,7 +3942,14 @@ fn a_sqlite_replace_of_a_database_changed_since_it_was_shown_comes_back_to_the_d
         "nothing replaced"
     );
     assert_eq!(read("select cast(count(*) as text) from sqlite_master where name = 'notes'"), "0", "nothing made");
-    ui.until("REPLACE on again for the new answer", |ui| enabled(ui, "dialog-ok"));
+    assert!(!enabled(&mut ui, "dialog-ok"), "REPLACE off with the refusal: the answer on the screen is old");
+    replace_comes_on(&mut ui);
+    // On for the new answer: its token is the database's now, so the press replaces.
+    ui.click("dialog-ok");
+    let ended = |ui: &mut Ui| ui.tag("notice").is_some_and(|n| n["value"].as_str().is_some_and(|s| !s.starts_with("Importing")));
+    ui.until("the replace's notice", ended);
+    assert!(ui.tag("dialog-refusal").is_none(), "not refused again");
+    assert_eq!(read("select email from customers where id = 7"), "again7@example.com", "the file's rows");
 }
 
 /// Unarmed, SQLite: a trigger of the database on a table the file makes again, which the file
@@ -3956,10 +3972,18 @@ fn a_sqlite_replace_the_engine_refuses_names_why_and_stays_off() {
     ui.until("the refusal", |ui| ui.tag("dialog-replace-refused").is_some());
     let refused = ui.value("dialog-replace-refused");
     assert!(refused.as_str().is_some_and(|s| s.contains("customers_log")), "{refused}");
-    for _ in 0..10 {
+    stays_off(&mut ui, "REPLACE off while the engine refuses it");
+}
+
+/// REPLACE stays off while the body is paged through to its end and back, and for 2 s more on
+/// egui's clock: every part of the confirmation has then been in view.
+fn stays_off(ui: &mut Ui, at: &str) {
+    for key in ["PageDown"; 12].into_iter().chain(["PageUp"; 12]) {
+        ui.key(key);
         ui.frame();
-        assert!(!enabled(&mut ui, "dialog-ok"), "REPLACE off while the engine refuses it");
+        assert!(!enabled(ui, "dialog-ok"), "{at} ({key})");
     }
+    ui.frames_while(|_| true, 2.0, |ui, _| assert!(!enabled(ui, "dialog-ok"), "{at}"));
 }
 
 /// Unarmed, MySQL and MariaDB: REPLACE is not offered yet. Chosen, it says so in one plain
@@ -3982,10 +4006,8 @@ fn replace_is_off_on_mysql_and_mariadb_with_one_sentence() {
         .unwrap();
         import_file(&mut ui, &path);
         ui.click("dialog-into-replace");
-        for _ in 0..10 {
-            ui.frame();
-            assert!(!enabled(&mut ui, "dialog-ok"), "{name}: REPLACE off");
-        }
+        ui.until("the sentence", |ui| ui.tag("dialog-replace-unavailable").is_some());
+        stays_off(&mut ui, &format!("{name}: REPLACE off"));
         assert_eq!(
             ui.value("dialog-replace-unavailable"),
             json!(format!("Replacing a database is not available on {product} yet. Import into a new database instead.")),
