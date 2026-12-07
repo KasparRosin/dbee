@@ -1314,6 +1314,9 @@ fn preview(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
         ImportInto::NewTable { schema } => {
             let dialect = s.state.dialect(Which::Id(import.connection));
             let ask = NewAsk::of(params, dialect, schema, &path, file)?;
+            // The preview scans as far as its import does.
+            #[cfg(feature = "fakes")]
+            let ask = NewAsk { scan_bytes: s.scan_bytes.unwrap_or(ask.scan_bytes), ..ask };
             return new_table_preview(s, tab, import.connection, ask, keep);
         }
     };
