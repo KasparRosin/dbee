@@ -3463,7 +3463,7 @@ fn swap_in_place(path: &Path, from: &str, to: &str) {
 
 /// A file changed on disk after `inspectFile` (the same objects and the same length, other rows,
 /// its modification time given back) is not replaced under the inspection's token: the replace
-/// refuses `changedSinceInspected`, saying the file changed, and changes nothing; a whole dump and
+/// refuses `changedSinceInspected`, saying the file was touched or rewritten, and changes nothing; a whole dump and
 /// a file of rows alike.
 #[test]
 fn a_file_changed_since_inspected_is_not_replaced_under_its_token() {
@@ -3479,7 +3479,7 @@ fn a_file_changed_since_inspected_is_not_replaced_under_its_token() {
         let before = whole_of(server, &src);
         let e = import_err(&mut s, json!({ "path": path, "into": "replace", "confirmed": token }));
         assert_eq!(e.data()["whatToDo"]["code"], "changedSinceInspected", "{}: {e} {}", server.name, e.data());
-        assert!(e.to_string().contains("file changed"), "{}: {e}", server.name);
+        assert!(e.to_string().contains("touched or rewritten"), "{}: {e}", server.name);
         assert_eq!(whole_of(server, &src), before, "{}", server.name);
 
         let (mut s, src, _gone) = source_database(server, &["CREATE TABLE t (k int)".to_owned(), "INSERT INTO t VALUES (1)".to_owned()]);
@@ -3491,7 +3491,7 @@ fn a_file_changed_since_inspected_is_not_replaced_under_its_token() {
         swap_in_place(&path, "'2'", "'3'");
         let e = import_err(&mut s, json!({ "path": path, "into": "replace", "schema": "public", "confirmed": token }));
         assert_eq!(e.data()["whatToDo"]["code"], "changedSinceInspected", "{}: {e} {}", server.name, e.data());
-        assert!(e.to_string().contains("file changed"), "{}: {e}", server.name);
+        assert!(e.to_string().contains("touched or rewritten"), "{}: {e}", server.name);
         assert_eq!(rows_of(server, &src, "t"), "(1)", "{}", server.name);
     }
 }
@@ -4347,7 +4347,20 @@ fn a_write_while_any_replace_reads_the_file_is_not_committed() {
     let archive = file(&s, "each.dump");
     pg_dump_sc(server, &src, &archive, &["-Fc"]);
     let rows = file(&s, "rows.sql");
-    copy_file(&rows, "sc.big", 1_000_000);
+    // Two COPYs: the first's rows are counted when it ends, while the second is still read.
+    {
+        use std::io::Write;
+        let mut f = std::io::BufWriter::new(std::fs::File::create(&rows).unwrap());
+        write!(f, "{PG_HEAD}").unwrap();
+        for part in 0..2u64 {
+            writeln!(f, "COPY sc.big (a, b) FROM stdin;").unwrap();
+            for i in 0..1_000_000u64 {
+                writeln!(f, "{}\tnew {i}", part * 1_000_000 + i).unwrap();
+            }
+            writeln!(f, "\\.").unwrap();
+        }
+        write!(f, "{PG_END}").unwrap();
+    }
     psql_on(server, &src, "UPDATE sc.p SET name = 'db'; UPDATE sc.big SET b = 'db' WHERE a = 1");
     let before = whole_of(server, &src);
     let big = || psql_on(server, &src, "SELECT count(*) || ':' || max(b) FROM sc.big");
@@ -4424,7 +4437,7 @@ fn a_partition_under_a_parent_outside_the_file_is_refused_as_detach_first() {
     }
 }
 
-/// A file only touched after `inspectFile` (its mode changed, its bytes the same) is not replaced
+/// A file only touched after `inspectFile` (its modification time moved, its bytes the same) is not replaced
 /// under the inspection's token, and the refusal says it was touched or rewritten.
 #[test]
 fn a_file_touched_since_inspected_says_touched_or_rewritten() {
@@ -4436,9 +4449,9 @@ fn a_file_touched_since_inspected_says_touched_or_rewritten() {
     let said = s.run_blocking("database.inspectFile", json!({ "path": path }), T).unwrap();
     let token = said["replaces"]["token"].as_str().unwrap_or_else(|| panic!("no token: {said}")).to_owned();
     {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode ^ 0o004)).unwrap();
+        let f = std::fs::File::options().write(true).open(&path).unwrap();
+        let modified = f.metadata().unwrap().modified().unwrap();
+        f.set_modified(modified + std::time::Duration::from_secs(2)).unwrap();
     }
     let before = whole_of(server, &src);
     let e = import_err(&mut s, json!({ "path": path, "into": "replace", "confirmed": token }));
