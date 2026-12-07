@@ -1840,4 +1840,46 @@ mod tests {
         out.textures_delta.clear();
         assert_eq!(said, [("shown", true), ("sizing pass", false), ("invisible", false), ("below the window", false)]);
     }
+
+    /// Frames of a body whose view is `view` high, over parts `heights` high under a block
+    /// `above` high, each part a field's gap below the one before, Page Down pressed in every
+    /// other frame: which parts have been whole in view.
+    fn paged(view: f32, above: f32, heights: &[f32], presses: usize) -> Vec<bool> {
+        let ctx = egui::Context::default();
+        let mut ever = vec![false; heights.len()];
+        for f in 0..2 * presses + 2 {
+            let mut input =
+                egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(640.0, 2000.0))), ..Default::default() };
+            if f % 2 == 1 {
+                let key = egui::Key::PageDown;
+                input.events.push(egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE });
+            }
+            let mut out = ctx.run_ui(input, |ui| {
+                egui::ScrollArea::vertical().max_height(view).auto_shrink(false).show(ui, |ui| {
+                    ui.allocate_exact_size(egui::vec2(100.0, above), egui::Sense::hover());
+                    let mut parts = Vec::new();
+                    for h in heights {
+                        ui.add_space(FIELD_GAP);
+                        parts.push(ui.allocate_exact_size(egui::vec2(100.0, *h), egui::Sense::hover()).0);
+                    }
+                    ui.allocate_exact_size(egui::vec2(100.0, 300.0), egui::Sense::hover());
+                    page_by_parts(ui, &parts);
+                    for (e, p) in ever.iter_mut().zip(&parts) {
+                        *e |= seen(ui, *p);
+                    }
+                });
+            });
+            out.textures_delta.clear();
+        }
+        ever
+    }
+
+    /// Page Down brings each part whole into view, also one exactly as tall as the view less a
+    /// field's gap, and on fractional heights, where egui rounds the scroll to whole pixels.
+    #[test]
+    fn page_down_shows_a_part_exactly_as_tall_as_the_view_less_a_gap() {
+        assert_eq!(paged(200.0, 150.0, &[40.0, 200.0 - FIELD_GAP, 40.0], 6), [true, true, true]);
+        assert_eq!(paged(199.6, 150.3, &[40.3, 199.6 - FIELD_GAP, 40.7], 6), [true, true, true]);
+        assert_eq!(paged(335.4, 93.4, &[20.6, 335.4 - FIELD_GAP, 17.3], 6), [true, true, true]);
+    }
 }

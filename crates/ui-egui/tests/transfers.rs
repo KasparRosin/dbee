@@ -3442,6 +3442,74 @@ fn a_rows_replace_scrolled_away_at_once_stays_where_the_user_put_it() {
     assert!(on, "REPLACE on once every part has been whole in view");
 }
 
+/// Unarmed on pg14, at 640 × 420: with the keyboard in FILE, Page Down pages through a rows
+/// replace's confirmation a part at a time, as it does from the body: FILE keeps the keyboard and
+/// its path, the file is not read again, and REPLACE comes on by Page Down alone.
+#[test]
+fn page_down_in_file_pages_the_confirmation_and_leaves_file_as_it_was() {
+    let db = dbee_testkit::require_testdb!();
+    let server = pg14_server(db);
+    let (name, _drop) = wide_database(db, server);
+    let mut ui = connected_to_target(db, &dbee_testkit::target(server), Some(&name), egui::vec2(640.0, 420.0));
+    let path = ui.home.home.join("rows.sql");
+    std::fs::write(&path, ROWS_FILE).unwrap();
+    import_file(&mut ui, &path);
+    ui.click("dialog-into-replace");
+    ui.until("the relations of public", |ui| ui.tag("dialog-rows-of").is_some_and(|t| t["value"] == wide_rows_of()));
+    for _ in 0..12 {
+        ui.frame();
+    }
+    // Back up to FILE at the top of the body, and the keyboard into it.
+    for _ in 0..20 {
+        wheel(&mut ui, 120.0);
+    }
+    ui.focus("dialog-file");
+    let (file, facts) = (ui.value("dialog-file"), ui.value("dialog-file-facts"));
+    let mut pages = 0;
+    while !enabled(&mut ui, "dialog-ok") && pages < 12 {
+        assert_eq!(press(&mut ui, "PageDown"), "dialog-file", "page {pages}: FILE keeps the keyboard");
+        assert_eq!(ui.value("dialog-file"), file, "page {pages}: FILE's path as it was");
+        pages += 1;
+    }
+    assert!(enabled(&mut ui, "dialog-ok"), "REPLACE on by Page Down alone from FILE ({pages} pages)");
+    assert_eq!(ui.value("dialog-file-facts"), facts, "the file not read again");
+}
+
+/// Unarmed on pg14, at 1400 × 900 and 640 × 420: once a rows replace's answer is on the screen
+/// and nobody acts, the view settles within the frames it may take to put the sentence in view
+/// and then stays still, and the line under the buttons changes at most once (it never flickers).
+#[test]
+fn a_rows_replace_left_alone_settles_without_jitter() {
+    let db = dbee_testkit::require_testdb!();
+    let server = pg14_server(db);
+    let (name, _drop) = wide_database(db, server);
+    for size in SIZES {
+        let mut ui = connected_to_target(db, &dbee_testkit::target(server), Some(&name), size);
+        let path = ui.home.home.join("rows.sql");
+        std::fs::write(&path, ROWS_FILE).unwrap();
+        import_file(&mut ui, &path);
+        ui.click("dialog-into-replace");
+        let (mut tops, mut notes, mut after) = (Vec::new(), Vec::new(), None);
+        for f in 0..400 {
+            ui.frame();
+            if after.is_none() && ui.tag("dialog-rows-of").is_some_and(|t| t["value"] == wide_rows_of()) {
+                after = Some(f);
+            }
+            if let Some(at) = after {
+                tops.push(top_of(&mut ui, "dialog-replace-sentence"));
+                notes.push(ui.tag("dialog-note").is_some());
+                if f >= at + 40 {
+                    break;
+                }
+            }
+        }
+        assert!(after.is_some(), "{size:?}: the answer for public");
+        assert!(tops[14..].iter().all(|t| *t == tops[14]), "{size:?}: the view still after it settled: {tops:?}");
+        let changes = notes.windows(2).filter(|w| w[0] != w[1]).count();
+        assert!(changes <= 1, "{size:?}: the line under the buttons flickers: {notes:?}");
+    }
+}
+
 /// The command line of `pg_dump` for `server`: the server's own major on pg14, else the newest
 /// installed, as the import reads it.
 fn pg_dump(db: &dbee_testkit::TestDb, server: &dbee_testkit::Server, name: &str, path: &std::path::Path, extra: &[&str]) {
