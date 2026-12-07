@@ -184,9 +184,9 @@ Good to know:
 - Every row needs a value in the key column. A row without one stops the import and is named.
 - Two names the database treats as one, or a key whose values repeat, are marked on the column, and IMPORT stays off until you fix it. A table name that is in the schema already is refused.
 - A table name is at most 63 bytes on PostgreSQL and 64 characters on MySQL and MariaDB.
-- A failed or cancelled import leaves no table. On MySQL and MariaDB dbee creates the table first and drops it again; if dbee is killed in between, the table stays, and so it does when the server refuses the drop: the error then names the table (`leftTable`), and you drop it yourself.
+- A failed or cancelled import leaves no table. On MySQL and MariaDB dbee creates the table first and drops it again; if dbee is killed in between, the table stays, and so it does when dbee cannot drop it: the message then names the table and says to drop it by hand.
 - A file that changed after its preview is refused as for a table: the page reads it again.
-- On MySQL and MariaDB, for a file larger than dbee reads to suggest the types, a text column you tick as KEY keeps the type TEXT, which the server refuses as a key (error 1170). Pick `VARCHAR(255)` in its TYPE list.
+- On MySQL and MariaDB a text column you tick as KEY keeps the type dbee suggested for it. That is TEXT when the file is larger than dbee reads to suggest the types, or when the row would otherwise be too wide, and the server refuses TEXT as a key (error 1170). It is `VARCHAR(n)` of the longest value otherwise, and over 768 characters the server refuses the key as too long (error 1071). Pick `VARCHAR(255)` in its TYPE list.
 
 ## Importing a dump into a new database
 
@@ -352,7 +352,7 @@ The replace fails, with nothing changed, if it would:
 
 More than 10,000 rows that point at nothing in the database make dbee refuse the replace before it starts, because it compares them before and after: correct them (`PRAGMA foreign_key_check` lists them) or import into a new file.
 
-**A limit:** the `sqlite3` shell's `.dump` of a database with a virtual table (FTS5, R-Tree) cannot be imported, into a new file or as a replace. The shell writes that table into `sqlite_schema` under `PRAGMA writable_schema`, which dbee does not run, so the import is refused and nothing changes. Removing that statement does not help, since the file then still writes into `sqlite_schema`, and a replace refused for this is refused the same way as a new file. What works is to export the database with dbee's own **File ▸ Export Database…**: its file holds the virtual table, and imports and replaces.
+**A limit:** the `sqlite3` shell's `.dump` of a database with a virtual table (FTS5, R-Tree) cannot be imported, into a new file or as a replace. The shell writes that table into `sqlite_schema` under `PRAGMA writable_schema`, which dbee does not run. Into a new file the import stops at that `PRAGMA` and nothing is made; removing the statement, as the message says, does not help, since the file then still writes into `sqlite_schema`. A replace is refused before it starts, because the file fills `sqlite_schema`, a table it does not make; nothing changes, and its advice to import into a new file does not help either. What works is to export the database with dbee's own **File ▸ Export Database…**: its file holds the virtual table, and imports and replaces.
 
 A dump that makes every table of the database also sets the database's `user_version` and `application_id`; a dump of some tables keeps the database's values. The result says which, and a `settingDropped` warning names a value that was not applied. When it is done, dbee reads the catalog again.
 
