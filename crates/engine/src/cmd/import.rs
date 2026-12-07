@@ -861,6 +861,30 @@ async fn read_for_new_table(ask: &NewAsk, keep: usize) -> Result<NewRead, Engine
     Ok(NewRead { read, scan, detected, used })
 }
 
+/// The key and the column types dbee suggests for the file's columns, one per file column: the
+/// file's first `id` whose values can be a key is the key (`None`: dbee adds its own).
+fn suggested(d: Dialect, nr: &NewRead) -> (Option<usize>, Vec<String>) {
+    let file = &nr.read.columns;
+    let id_key = ddl::name_key(d, "id");
+    let key = file.iter().enumerate().position(|(i, name)| {
+        ddl::name_key(d, name) == id_key
+            && nr.scan.keys.get(i).copied().flatten() == Some(KeyCheck::Unique)
+            && nr.scan.guesses.get(i).is_some_and(|g| ddl::key_fits(d, g))
+    });
+    let guesses: Vec<(dbee_core::formats::infer::ColumnGuess, bool)> = (0..file.len())
+        .map(|i| {
+            let g = nr.scan.guesses.get(i).copied().unwrap_or(dbee_core::formats::infer::ColumnGuess {
+                kind: dbee_core::formats::infer::Kind::Text,
+                max_chars: 0,
+                values: 0,
+                nulls: 0,
+            });
+            (g, key == Some(i))
+        })
+        .collect();
+    (key, ddl::suggest(d, &guesses, nr.read.complete))
+}
+
 /// The new table the page shows: the suggestion from the file, or the page's columns, with each
 /// included column's problem.
 fn plan_new_table(ask: &NewAsk, nr: &NewRead) -> Result<NewTable, EngineError> {
@@ -877,24 +901,7 @@ fn plan_new_table(ask: &NewAsk, nr: &NewRead) -> Result<NewTable, EngineError> {
             (placed, add_id)
         }
         None => {
-            // The file's first `id` whose values can be a key is the key; else dbee adds its own.
-            let key = file.iter().enumerate().position(|(i, name)| {
-                ddl::name_key(d, name) == id_key
-                    && nr.scan.keys.get(i).copied().flatten() == Some(KeyCheck::Unique)
-                    && nr.scan.guesses.get(i).is_some_and(|g| ddl::key_fits(d, g))
-            });
-            let guesses: Vec<(dbee_core::formats::infer::ColumnGuess, bool)> = (0..file.len())
-                .map(|i| {
-                    let g = nr.scan.guesses.get(i).copied().unwrap_or(dbee_core::formats::infer::ColumnGuess {
-                        kind: dbee_core::formats::infer::Kind::Text,
-                        max_chars: 0,
-                        values: 0,
-                        nulls: 0,
-                    });
-                    (g, key == Some(i))
-                })
-                .collect();
-            let types = ddl::suggest(d, &guesses, nr.read.complete);
+            let (key, types) = suggested(d, nr);
             let mut names: Vec<String> = Vec::new();
             for (i, header) in file.iter().enumerate() {
                 let base = header.trim();
@@ -1055,9 +1062,17 @@ async fn new_table_job(
             } => Err(ImportFailed::Cancelled),
         }
     };
+    // A failed column whose type is the one dbee suggested from a scan that did not read the
+    // whole file.
     let partial = !nr.read.complete;
+    let (_, suggestion) = suggested(d, &nr);
+    let was_suggested = |name: &str| {
+        nt.columns.iter().find(|c| c.include && c.name == name).is_some_and(|c| {
+            c.index.and_then(|i| suggestion.get(i)).is_some_and(|s| s.eq_ignore_ascii_case(&c.r#type))
+        })
+    };
     let (counts, _) = outcome.map_err(|f| {
-        let column = failed_column(&f).filter(|_| partial);
+        let column = failed_column(&f).filter(|c| partial && was_suggested(c));
         let e = new_table_failed(&table, &ask.path, f);
         match column {
             Some(c) => from_first_part(e, &c),
