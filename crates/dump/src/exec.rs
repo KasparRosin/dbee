@@ -767,7 +767,11 @@ impl Runner<'_> {
             return Err(ExecError::Charset { line, charset });
         }
         let has = |flag: &str| mode.split(',').any(|m| m.trim() == flag);
-        self.split.set_reading(Reading { backslash_escapes: !has("NO_BACKSLASH_ESCAPES"), ansi_quotes: has("ANSI_QUOTES") }    /// A SQLite statement that writes SQLite's own tables, as a dump's `DELETE FROM
+        self.split.set_reading(Reading { backslash_escapes: !has("NO_BACKSLASH_ESCAPES"), ansi_quotes: has("ANSI_QUOTES") });
+        Ok(())
+    }
+
+    /// A SQLite statement that writes SQLite's own tables, as a dump's `DELETE FROM
     /// sqlite_sequence`, `INSERT INTO sqlite_stat1 …` and `ANALYZE sqlite_schema` do: its rows are
     /// none of the file's tables', so they are not counted. Read from the statement's first words
     /// (the splitter's names are dotted names only).
@@ -784,9 +788,6 @@ impl Runner<'_> {
             _ => return false,
         };
         name.trim_start_matches(['"', '`', '[']).get(..7).is_some_and(|h| h.eq_ignore_ascii_case("sqlite_"))
-    }
-
-case("sqlite_")))
     }
 
     fn rows(&mut self, n: u64) {
