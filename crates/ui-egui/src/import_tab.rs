@@ -75,6 +75,15 @@ const GUTTER_W: f32 = 48.0;
 const LABEL_GAP: f32 = 8.0;
 const PAIR_GAP: f32 = 16.0;
 const DELIMITER_W: f32 = 140.0;
+
+/// Where the page keeps, for the frame it drew in, how tall its bottom bar is.
+const FOOT_ID: &str = "dbee-import-foot";
+
+/// How tall the bottom bar (CANCEL and IMPORT) of the import page drawn in this frame is: the
+/// notices stand on it, so that they never cover its buttons. 0 before the page has drawn one.
+pub(crate) fn foot_h(ctx: &egui::Context) -> f32 {
+    ctx.data(|d| d.get_temp::<f32>(egui::Id::new(FOOT_ID))).unwrap_or(0.0)
+}
 const DECIMAL_W: f32 = 150.0;
 const DATES_W: f32 = 200.0;
 
@@ -529,6 +538,7 @@ pub(crate) fn show(app: &mut DbeeApp, ui: &mut egui::Ui, id: TabId) -> bool {
             (Some(_), Some(_)) => BAR_H,
             _ => 0.0,
         };
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new(FOOT_ID), bottom_h));
         let split = (body.bottom() - bottom_h).max(body.top());
         let page_h = split - body.top();
         let names = page.names.clone();

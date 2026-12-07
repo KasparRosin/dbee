@@ -1034,7 +1034,12 @@ impl DbeeApp {
         let name = c.map(|c| c.config.display_name()).unwrap_or_default();
         let server = c.map(|c| dbee_engine::state::server_text(&c.info)).unwrap_or_default();
         let file = c.and_then(|c| c.config.file.clone());
-        crate::database_import::ImportForm::new(data, kind, (&name, &server), &self.database_name(data), file.as_deref(), self.allowed_dirs())
+        // On MySQL and MariaDB a connection may have no database open: the dialog then names none.
+        let none_open = c
+            .is_some_and(|c| matches!(c.config.kind, dbee_config::DbKind::MySql | dbee_config::DbKind::MariaDb) && c.config.database.is_empty())
+            && data["database"].as_str().is_none_or(str::is_empty);
+        let database = if none_open { String::new() } else { self.database_name(data) };
+        crate::database_import::ImportForm::new(data, kind, (&name, &server), &database, file.as_deref(), self.allowed_dirs())
     }
 
     /// The database a transfer's `params` act on, by name: the param, else the connection's
@@ -1465,10 +1470,12 @@ impl DbeeApp {
             }
         }
         // Above the bars at the window's bottom: the status bar, and a table tab's paging bar (its
-        // Apply and Reset); on the connection screen the version bar, and the form's bar (its TEST
-        // and CONNECT) while the form shows.
+        // Apply and Reset) or the import page's bottom bar (its CANCEL and IMPORT); on the
+        // connection screen the version bar, and the form's bar (its TEST and CONNECT) while the
+        // form shows.
         let lift = match (self.session.state().screen, self.session.state().active_tab()) {
             (Screen::Workspace, Some(dbee_engine::Tab::Table(_))) => workspace::STATUS_H + crate::paging::BAR_H,
+            (Screen::Workspace, Some(dbee_engine::Tab::Import(_))) => workspace::STATUS_H + crate::import_tab::foot_h(&ctx),
             (Screen::Workspace, _) => workspace::STATUS_H,
             (Screen::Connections, _) if self.view.conn.step == connections::Step::Form => theme::size::SLIM_BAR_H + theme::size::BAR_H,
             (Screen::Connections, _) => theme::size::SLIM_BAR_H,

@@ -455,9 +455,9 @@ pub(crate) fn ask(app: &mut DbeeApp, e: &EngineError, rerun: Rerun) -> bool {
     true
 }
 
-/// The one question of a disconnect or a quit ([`crate::close_prompt`]): every loss the close
-/// would cost, and for a quit what else still runs. Its answer sends the question's `confirm`,
-/// which covers exactly the losses it showed.
+/// The one question of a disconnect, a quit or a tab's close ([`crate::close_prompt`]): every
+/// loss the close would cost, and for a quit what else still runs. Its answer sends the
+/// question's `confirm`, which covers exactly the losses it showed.
 fn close_loses(
     app: &DbeeApp,
     (connection, losses): (ConnectionId, &[dbee_engine::cmd::connection::Loss]),
@@ -472,7 +472,12 @@ fn close_loses(
     });
     let name = app.session.state().connection(Which::Id(connection)).map(|c| c.config.display_name());
     let lost = name.and_then(|n| message.strip_prefix(format!("Disconnect from {n}? ").as_str())).unwrap_or(message);
-    let mut asked = crate::close_prompt::asked(losses, lost, quit);
+    let closing = match (quit, rerun.command) {
+        (true, _) => crate::close_prompt::Closing::Quit,
+        (false, TAB_CLOSE) => crate::close_prompt::Closing::Tab,
+        (false, _) => crate::close_prompt::Closing::Disconnect,
+    };
+    let mut asked = crate::close_prompt::asked(losses, lost, closing);
     if quit {
         let mut stops = Stops::on(app.session.state(), connection);
         // A query running in the open transaction is named by the transaction's sentence.
@@ -1525,7 +1530,7 @@ mod tests {
             Loss::QueryText { tabs: 2 },
         ];
         let close = |confirm: &str, losses: &[Loss]| Dialog::CloseLoses {
-            prompt: prompt(losses, false).unwrap(),
+            prompt: prompt(losses, crate::close_prompt::Closing::Disconnect).unwrap(),
             confirm: confirm.to_owned(),
             job: None,
             held: None,
@@ -1557,7 +1562,7 @@ mod tests {
         let losses = [Loss::OpenTransaction { state: "open", about: "connection", name: "Shop".into(), running: None, why: String::new() }];
         let held = Instant::now() + Duration::from_secs(60);
         let dialog = Dialog::CloseLoses {
-            prompt: prompt(&losses, false).unwrap(),
+            prompt: prompt(&losses, crate::close_prompt::Closing::Disconnect).unwrap(),
             confirm: "5c0e3d2a9b41f7e8".to_owned(),
             job: None,
             held: Some(held),
