@@ -937,7 +937,7 @@ fn import(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
     }
     if kind == Some(DbKind::Postgres) && into == "replace" {
         let schema = p::opt_str(params, "schema")?.map(str::to_owned);
-        let confirmed = confirmed.ok_or_else(replace::not_inspected)?;
+        let confirmed = confirmed.filter(|t| !t.is_empty()).ok_or_else(replace::not_inspected)?;
         let restore = tools::export_ask(s, id, false).map(|ask| import::Restore {
             ask,
             run_base: s.allowed_dirs.as_ref().and_then(|d| d.first().cloned()).unwrap_or_else(std::env::temp_dir),
