@@ -31,6 +31,23 @@ const KEPT_TEXT: usize = 4096;
 const STRING_MAX: u64 = 1 << 30;
 /// The PostgreSQL limit on a database name, in bytes.
 pub const PG_NAME_BYTES: usize = 63;
+/// The most table-of-contents entries [`toc`] keeps; an archive of more is not listed.
+pub const TOC_ENTRIES_KEPT: u64 = 200_000;
+
+/// One entry of an archive's table of contents, as `pg_restore --use-list` names it by `id`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TocEntry {
+    /// The dump id: what a line of a `--use-list` begins with.
+    pub id: i64,
+    /// What the entry makes or holds: `TABLE`, `TABLE DATA`, `INDEX`, `FK CONSTRAINT`, …
+    pub desc: String,
+    /// Its schema; empty for an object of none.
+    pub namespace: String,
+    /// Its name (a constraint's or a column default's as pg_dump tags it).
+    pub tag: String,
+    /// The dump ids of the entries it depends on.
+    pub deps: Vec<i64>,
+}
 
 /// What a dump file holds.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -101,6 +118,22 @@ impl Inspected {
         let v = self.server_version.as_deref()?;
         v.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()
     }
+}
+
+/// The table of contents of the custom-format archive at `path`, every entry in the archive's
+/// order; `None` when it cannot be read whole (another format, an older or damaged archive, more
+/// than [`TOC_ENTRIES_KEPT`] entries). An error is the file's own.
+pub fn toc(path: &Path) -> Result<Option<Vec<TocEntry>>, String> {
+    let f = File::open(path).map_err(|e| e.to_string())?;
+    Ok(toc_in(&mut BufReader::new(f)))
+}
+
+/// [`toc`] of the archive `r` reads.
+fn toc_in(r: &mut impl Read) -> Option<Vec<TocEntry>> {
+    let mut facts = Inspected::default();
+    let mut a = Archive { r, int_size: 4, off_size: 8, version: (0, 0), entries: Some(Vec::new()) };
+    let read = a.read(&mut facts);
+    read.and(a.entries)
 }
 
 /// Reads the file at `path`. An error is the file's own (it cannot be opened or read).
@@ -368,7 +401,7 @@ fn mysql_made(tail: &[u8]) -> Option<String> {
 /// a damaged or newer archive still says what it is.
 fn archive(r: &mut impl Read) -> Inspected {
     let mut facts = Inspected { kind: Kind::PgArchive, engine: Some("PostgreSQL"), ..Inspected::default() };
-    let mut a = Archive { r, int_size: 4, off_size: 8, version: (0, 0) };
+    let mut a = Archive { r, int_size: 4, off_size: 8, version: (0, 0), entries: None };
     let _ = a.read(&mut facts);
     facts
 }
@@ -378,6 +411,8 @@ struct Archive<'r, R> {
     int_size: u8,
     off_size: u8,
     version: (u8, u8),
+    /// The entries read, when they are kept ([`toc`]).
+    entries: Option<Vec<TocEntry>>,
 }
 
 /// `pg_backup` formats: 1 is custom, the one whose table of contents follows its header.
@@ -472,12 +507,17 @@ impl<R: Read> Archive<'_, R> {
     }
 
     fn toc(&mut self, facts: &mut Inspected) -> Option<()> {
-        let entries = u64::try_from(self.int()?).ok()?.min(TOC_MAX);
+        let total = u64::try_from(self.int()?).ok()?;
+        if self.entries.is_some() && total > TOC_ENTRIES_KEPT {
+            self.entries = None;
+            return None;
+        }
+        let entries = total.min(TOC_MAX);
         let mut counts = Counts::default();
         let mut tables = Vec::new();
         let (mut owners, mut data, mut defines) = (false, false, false);
         for _ in 0..entries {
-            self.int()?; // dump id
+            let id = self.int()?;
             self.int()?; // had dumper
             self.string()?; // table oid
             self.string()?; // oid
@@ -497,10 +537,14 @@ impl<R: Read> Archive<'_, R> {
             self.string()?; // with oids
             // Dependencies, up to a string that is none.
             let mut deps = 0u32;
-            while self.string()?.is_some() {
+            let mut ids = Vec::new();
+            while let Some(dep) = self.string()? {
                 deps = deps.saturating_add(1);
                 if deps > 1_000_000 {
                     return None;
+                }
+                if self.entries.is_some() {
+                    ids.push(dep.trim().parse::<i64>().ok()?);
                 }
             }
             // Where the entry's data lies: a flag byte and the offset.
@@ -508,6 +552,9 @@ impl<R: Read> Archive<'_, R> {
                 self.byte()?;
             }
             owners |= !owner.is_empty();
+            if let Some(kept) = self.entries.as_mut() {
+                kept.push(TocEntry { id, desc: desc.clone(), namespace: namespace.clone(), tag: tag.clone(), deps: ids });
+            }
             match desc.as_str() {
                 "TABLE" => {
                     counts.tables = counts.tables.saturating_add(1);
@@ -751,6 +798,14 @@ mod tests {
 
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(300))]
+        /// Any bytes after an archive's magic: the table of contents is read or not, nothing panics.
+        #[test]
+        fn a_hostile_table_of_contents_never_panics(rest in proptest::collection::vec(any::<u8>(), 0..2000)) {
+            let mut bytes = b"PGDMP".to_vec();
+            bytes.extend(rest);
+            let _ = toc_in(&mut bytes.as_slice());
+        }
+
         /// Any bytes at a file's start and end: the read ends, nothing panics.
         #[test]
         fn hostile_head_and_tail_never_panic(head in proptest::collection::vec(any::<u8>(), 0..600), tail in proptest::collection::vec(any::<u8>(), 0..300), archive in any::<bool>(), gz in any::<bool>()) {

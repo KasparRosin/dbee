@@ -964,9 +964,9 @@ fn import_database(app: &mut DbeeApp, ctx: &egui::Context) {
             app.notice_again(Kind::Success, "Copied");
         }
         Asked::Export(params) => match app.start_or_refused("database.import", params.clone()) {
-            // A replace of rows keeps its form while it runs: a refusal its job ends with before
-            // anything changed opens the dialog again with it ([`import_refused`]).
-            Ok(Some(job)) if params["into"] == "replace" && params.get("schema").is_some() => {
+            // A replace keeps its form while it runs: a refusal its job ends with before anything
+            // changed opens the dialog again with it ([`import_refused`]).
+            Ok(Some(job)) if params["into"] == "replace" => {
                 if let Some(Dialog::ImportDatabase(form)) = app.view.dialog.take() {
                     app.view.sent_import.push((job, form));
                 }
@@ -1019,12 +1019,47 @@ pub(crate) fn import_refused(app: &mut DbeeApp, job: Option<JobId>, result: &Res
     }
     let why = crate::app::notice_text(e);
     // A refusal's `whatToDo` may repeat its why: said once.
-    let what = data["whatToDo"]["message"].as_str().map(str::trim).filter(|w| !w.is_empty() && !why.starts_with(*w)).map(str::to_owned);
+    let what = if data["whatToDo"]["code"] == "changedSinceInspected" {
+        Some(changed_since(&data))
+    } else {
+        data["whatToDo"]["message"].as_str().map(str::trim).filter(|w| !w.is_empty() && !why.starts_with(*w)).map(str::to_owned)
+    };
     form.refusal = Some((why, what));
     form.refusal_new = true;
     form.ask_again();
     app.view.dialog = Some(Dialog::ImportDatabase(form));
     true
+}
+
+/// What changed since the file was read, from a `changedSinceInspected` refusal's `objects`
+/// (`change` new or gone), and that the dialog reads the file again.
+fn changed_since(data: &Json) -> String {
+    let named = |change: &str| -> Vec<String> {
+        data["objects"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|o| o["change"] == change)
+            .map(|o| {
+                let name = match o["schema"].as_str().filter(|s| !s.is_empty()) {
+                    Some(schema) => format!("{schema}.{}", o["name"].as_str().unwrap_or_default()),
+                    None => o["name"].as_str().unwrap_or_default().to_owned(),
+                };
+                format!("{} {name}", o["kind"].as_str().unwrap_or("object"))
+            })
+            .collect()
+    };
+    let mut parts = Vec::new();
+    let new = named("new");
+    if !new.is_empty() {
+        parts.push(format!("New since it was read: {}.", new.join(", ")));
+    }
+    let gone = named("gone");
+    if !gone.is_empty() {
+        parts.push(format!("Gone since: {}.", gone.join(", ")));
+    }
+    parts.push("The file is read again: REPLACE waits until you have seen what it now replaces.".to_owned());
+    parts.join(" ")
 }
 
 /// Export database's job `job` ended with `result`: a `toolMissing` or `toolRefused` it ended

@@ -715,6 +715,20 @@ fn open_tab(s: &mut Session, label: &'static str, which: Which, table: TableRef,
     start(s, label, id, plan)
 }
 
+/// Loads the page table tab `tab` shows again, active or not, from the catalog its connection
+/// has: its rows were replaced elsewhere (a database import). A tab with staged edits, or showing
+/// STRUCTURE, is left as it is: its edits stay, against the rows it shows.
+pub(crate) fn reload_tab(s: &mut Session, tab: TabId) -> Result<(), EngineError> {
+    let Some(Tab::Table(t)) = s.state.tab(tab) else { return Ok(()) };
+    if t.has_staged_edits() || t.showing == Showing::Structure {
+        return Ok(());
+    }
+    let (table, view) = (t.table.clone(), t.view());
+    let catalog = catalog(s, Which::Tab(tab))?;
+    let plan = prepare(s, Which::Tab(tab), lookup(&catalog, &table)?, view, false)?;
+    start(s, REFRESH, tab, plan).map(|_| ())
+}
+
 /// Loads `view` (with `last`) in the active tab.
 fn reload(s: &mut Session, label: &'static str, view: PageView, last: bool) -> Result<Outcome, EngineError> {
     let (tab, table) = {

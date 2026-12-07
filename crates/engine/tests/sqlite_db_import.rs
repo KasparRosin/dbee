@@ -239,3 +239,39 @@ fn a_server_error_after_rows_leaves_the_file_unchanged() {
     assert!(matches!(&e, ExecError::Server { line: 4, .. }), "{e:?}");
     assert_eq!(content(&sqlite3, &src), original);
 }
+
+/// SQLite checks foreign keys only when asked, so a database can hold rows that reference
+/// nothing. Its dump, dbee's or the shell's, turns the check off (`PRAGMA foreign_keys=OFF`) and
+/// imports into a new file as it is, as the `sqlite3` shell imports it; the result says how many
+/// rows reference nothing.
+#[test]
+fn a_database_with_rows_that_reference_nothing_imports_into_a_new_file() {
+    let sqlite3 = dbee_testkit::require_tool!(dbee_testkit::on_path("sqlite3"), "sqlite3");
+    let mut s = session();
+    let dir = s.home.home.join("dbs");
+    std::fs::create_dir_all(&dir).unwrap();
+    let src = dir.join("damaged.sqlite");
+    shell(
+        &sqlite3,
+        &src,
+        "CREATE TABLE p(id INTEGER PRIMARY KEY); INSERT INTO p VALUES (1);\
+         CREATE TABLE c(id INTEGER PRIMARY KEY, pid INTEGER REFERENCES p(id)); INSERT INTO c VALUES (1, 1), (2, 7), (3, 8);",
+    );
+    let id =
+        save(&mut s, ConnectionConfig { name: "damaged".into(), kind: DbKind::Sqlite, file: Some(src.clone()), ..ConnectionConfig::default() }, None);
+    open(&mut s, json!({ "id": id }));
+    let ours = dir.join("dbee.sql");
+    s.run_blocking("database.export", json!({ "path": ours }), T).unwrap_or_else(|e| panic!("export: {e} {}", e.data()));
+    let theirs = dir.join("shell.sql");
+    shell_dump(&sqlite3, &src, &theirs);
+    let original = content(&sqlite3, &src).0;
+    for (dump, name) in [(&ours, "from_dbee.sqlite"), (&theirs, "from_shell.sqlite")] {
+        let made = dir.join(name);
+        let r = import(&mut s, dump, &made).unwrap_or_else(|e| panic!("{}: {e} [{}] {}", dump.display(), e.code(), e.data()));
+        assert_eq!(content(&sqlite3, &made).0, original, "{}: the new file holds what the source holds", dump.display());
+        let said: Vec<&serde_json::Value> = r["warnings"].as_array().unwrap().iter().filter(|w| w["code"] == "foreignKeyDamagedInFile").collect();
+        assert_eq!(said.len(), 1, "{}: {r}", dump.display());
+        assert_eq!(said[0]["object"], "main.c", "{r}");
+        assert!(said[0]["message"].as_str().unwrap().starts_with("2 row(s) "), "{r}");
+    }
+}

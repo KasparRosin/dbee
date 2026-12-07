@@ -31,8 +31,8 @@ use serde_json::{Map, json};
 
 use super::{Failed, Progress, ServerError, Started, Step, TransferError, TransferFrom, TransferKind, Warning, WarningCode, Words};
 use crate::cmd::database::{
-    Cause, DatabaseError, Dependent, DumpKind, DumpSource, FileFacts, ForeignKeyFails, FormatFit, Leftover, MadeBy, ObjectCounts, Refusal, Replaced,
-    ToolChosen, ToolFailed, ToolFound, ToolNeed, ToolState, Versions,
+    Cause, DatabaseError, Dependent, DumpKind, DumpSource, FileFacts, ForeignKeyFails, FormatFit, Leftover, Lost, MadeBy, ObjectCounts, OnTable,
+    Refusal, Replaced, Replaces, ToolChosen, ToolFailed, ToolFound, ToolNeed, ToolState, Versions,
 };
 use crate::cmd::import::{
     CellProblem, DateOrder, Decimal, EncodingFound, FileColumn, FileFormat, Formats, ImportDraft, ImportInto, Mapping, NewColumn, NewTable, Scan,
@@ -119,7 +119,7 @@ const KNOWN: &[Cause] = &[
 
 const PREVIEWS: &[&str] = &["table", "newTable", "notUtf8", "cut", "problems", "needsValue"];
 const TOOLS: &[&str] = &["found", "missing", "unknownSystem", "noVersion", "sandboxed", "refused", "picked", "notTrusted", "notAnswered"];
-const FACTS: &[&str] = &["plain", "archive", "dataOnly", "compressed", "incomplete", "mismatch", "olderTarget"];
+const FACTS: &[&str] = &["plain", "archive", "dataOnly", "compressed", "incomplete", "mismatch", "olderTarget", "replaceRefused"];
 
 /// A session's fakes, once `test.fakeTransfer` armed them.
 #[derive(Clone, Debug, Default)]
@@ -754,6 +754,62 @@ fn file_facts(case: &str, kind: DbKind, database: &str, restore: Option<ToolStat
     }
 }
 
+/// What a replace with the fake file would do, as the real `replaces` says it: of rows for a file
+/// of rows; else of the objects a whole dump makes (`replaceRefused`: an outside view refuses it;
+/// an archive with `tables` picked: those tables only, named in `picked`). The token is fixed:
+/// the fakes take any `confirmed`.
+fn fake_replaces(case: &str, data_only: bool, params: &Json) -> Replaces {
+    let token = "0f0f0f0f0f0f0f0f".to_owned();
+    let public = |n: &str| format!("public.{n}");
+    if data_only {
+        return Replaces {
+            schema: "public".into(),
+            tables: vec!["orders".into(), "customers".into()],
+            rows_of: vec![public("customers"), public("orders")],
+            triggers: vec![OnTable { table: public("orders"), name: "orders_stamp".into() }],
+            trigger_count: 1,
+            token,
+            ..Replaces::default()
+        };
+    }
+    let picked: Option<Vec<TableRef>> = params.get("tables").and_then(Json::as_array).filter(|_| case == "archive").map(|t| {
+        t.iter()
+            .filter_map(|x| Some(TableRef { schema: x.get("schema")?.as_str()?.to_owned(), name: x.get("table")?.as_str()?.to_owned() }))
+            .collect()
+    });
+    let tables: Vec<String> = match &picked {
+        Some(p) => p.iter().map(|t| format!("{}.{}", t.schema, t.name)).collect(),
+        None => ["customers", "invoices", "orders", "products"].map(public).to_vec(),
+    };
+    let mut objects = tables.clone();
+    if picked.is_none() {
+        objects.extend([public("orders_id_seq"), public("orders_pkey"), public("order_totals")]);
+    }
+    let refused = if case == "replaceRefused" {
+        vec![Dependent {
+            kind: "view".into(),
+            schema: Some("reports".into()),
+            name: "order_summary".into(),
+            depends_on: public("orders"),
+            change: None,
+        }]
+    } else {
+        Vec::new()
+    };
+    Replaces {
+        rows_of: tables.iter().filter(|t| !t.ends_with("invoices")).cloned().collect(),
+        triggers: vec![OnTable { table: public("orders"), name: "orders_stamp".into() }],
+        trigger_count: 1,
+        existed: Some(objects.iter().filter(|o| !o.ends_with("invoices")).cloned().collect()),
+        objects: Some(objects),
+        refused: Some(refused),
+        lost: Some(vec![Lost { kind: "table".into(), object: public("orders"), owner: "app_owner".into(), grants: vec!["reporting SELECT".into()] }]),
+        picked,
+        token,
+        ..Replaces::default()
+    }
+}
+
 /// The facts case for `path`: the armed one, else by its name.
 fn facts_case(st: &Settings, path: &Path) -> String {
     if let Some(case) = &st.facts {
@@ -1175,6 +1231,12 @@ fn warning(code: WarningCode) -> Warning {
         WarningCode::SessionSettingsUnknown => {
             return Warning { code, object: None, message: "Some of the tab's settings could not be read; the query ran again without them.".into() };
         }
+        WarningCode::LocalTimeTwice => (
+            "created_at",
+            "2 value(s) of created_at (the first: 2026-10-25 03:30:00) are a local time the tab's time zone has twice, in the hour its clocks \
+             are turned back: the file cannot tell the two instants apart, and loads each as one of them. To keep every instant, run the \
+             query on a session in time zone '+00:00' and export again.",
+        ),
         WarningCode::DefaultsRepointed => {
             ("numbered", "1 column default read a sequence of the file's own database (shop); it reads the new database's sequence of that name.")
         }
@@ -1712,7 +1774,11 @@ fn inspect_file(s: &mut Session, params: &Json, st: Settings) -> Result<Outcome,
     let path = cmd::needed_path(s, params, "path")?;
     let ctx = Ctx::of(s, "database.inspectFile", params)?;
     let restore = active_family(s).filter(|(f, _)| *f == ToolFamily::Postgres).map(|(f, version)| tool_state(&st.tools, f, &version, RESTORE));
-    let facts = file_facts(&facts_case(&st, &path), ctx.kind, &ctx.database, restore);
+    let case = facts_case(&st, &path);
+    let mut facts = file_facts(&case, ctx.kind, &ctx.database, restore);
+    if ctx.kind == DbKind::Postgres && facts.fits && facts.complete != Some(false) {
+        facts.replaces = Some(fake_replaces(&case, facts.data_only, params));
+    }
     let result = serde_json::to_value(&facts).map_err(|e| EngineError::Internal { id: "database.inspectFile".into(), msg: e.to_string() });
     Ok(quick(s, "database.inspectFile", result, None))
 }
