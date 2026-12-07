@@ -4087,7 +4087,8 @@ fn a_sqlite_replace_the_engine_refuses_names_why_and_stays_off() {
 
 /// Unarmed, SQLite: a refusal in the confirmation is read again when asked, and a line under it
 /// says how. With the trigger dropped meanwhile, Enter in FILE reads the file again and the
-/// refusal goes; with the trigger made again, INTO chosen again brings the refusal back.
+/// refusal goes. With the trigger made again, the dialog opened afresh refuses again; with the
+/// trigger dropped again, INTO chosen again reads the file again and the refusal goes.
 #[test]
 fn a_refusal_in_the_confirmation_is_read_again_on_enter_in_file_and_on_into() {
     let _db = dbee_testkit::require_testdb!();
@@ -4109,10 +4110,16 @@ fn a_refusal_in_the_confirmation_is_read_again_on_enter_in_file_and_on_into() {
     ui.key("Enter");
     ui.until("the refusal gone after Enter in FILE", |ui| ui.tag("dialog-replace-again").is_some() && ui.tag("dialog-replace-refused").is_none());
     c.execute_batch(trigger).unwrap();
+    ui.key("Escape");
+    ui.until("the dialog closed", |ui| dialog(ui).is_null());
+    import_file(&mut ui, &dump);
+    ui.click("dialog-into-replace");
+    ui.until("the refusal in the dialog opened afresh", |ui| ui.tag("dialog-replace-refused").is_some());
+    c.execute_batch("DROP TRIGGER customers_log;").unwrap();
     ui.click("dialog-into-new");
     ui.frame();
     ui.click("dialog-into-replace");
-    ui.until("the refusal back after INTO chosen again", |ui| ui.tag("dialog-replace-refused").is_some());
+    ui.until("the refusal gone after INTO chosen again", |ui| ui.tag("dialog-replace-again").is_some() && ui.tag("dialog-replace-refused").is_none());
 }
 
 /// REPLACE stays off while the body is paged through to its end and back, and for 2 s more on
