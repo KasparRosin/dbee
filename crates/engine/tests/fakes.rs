@@ -1202,6 +1202,7 @@ fn fake_new_table_left_on_the_server() {
 
 /// `fail: {code: "fileChanged"}` refuses `table.import` and `schema.importNewTable` at once, as
 /// the real commands refuse a file that is no longer the one previewed, with the file's path.
+#[cfg(feature = "fakes")]
 #[test]
 fn fake_file_changed_since_the_preview() {
     let mut s = sqlite(json!({}));
