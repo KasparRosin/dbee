@@ -24,7 +24,8 @@
 //! file that is not UTF-8 waits for a choice) and, while its list is open, `import-encoding-<param>`,
 //! `import-delimiter` (and, while its list is open, `import-delimiter-<n>` for the n-th of Comma,
 //! Semicolon, Tab, Bar), `import-decimal`, `import-dates` (values: the param), `import-note` (value:
-//! the line), `import-match-by-name`, `import-band` (value `{heading, message}`), `import-grid`
+//! the line), `import-why` (value: why IMPORT waits for the same-key answer, beside the note),
+//! `import-match-by-name`, `import-band` (value `{heading, message}`), `import-grid`
 //! (value `{rows, columns, dimmed}`), `import-from-<n>` for the table's n-th column (value `{table,
 //! from, index, generated, needsValue}`) and, while its list is open, `import-from-<n>-file-<file
 //! index>` and `import-from-<n>-default`, `import-cell-<row>-<column>` (value `{text, failed}`),
