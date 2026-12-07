@@ -720,3 +720,29 @@ fn a_definer_the_account_may_not_set_is_explained() {
         assert_eq!(databases(server), before, "{}: the new database is gone", server.name);
     }
 }
+
+/// A picture and an empty file: `database.inspectFile` says before IMPORT what the import says,
+/// that no known tool made the file, and that it does not fit; the import refuses it and makes
+/// nothing.
+#[test]
+fn a_file_no_tool_made_does_not_fit_at_inspection() {
+    require_testdb!();
+    for server in servers() {
+        let mut s = on(server);
+        let picture = file(&s, "picture.png");
+        std::fs::write(&picture, b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01\x08\x06\0\0\0\x1f\x15\xc4\x89").unwrap();
+        let empty = file(&s, "empty.sql");
+        std::fs::write(&empty, b"").unwrap();
+        let (n, _made) = names(server, 1);
+        for path in [&picture, &empty] {
+            let facts = s.run_blocking("database.inspectFile", json!({ "path": path }), T).unwrap_or_else(|e| panic!("{}: {e}", server.name));
+            assert_eq!(facts["fits"], json!(false), "{} {}: {facts}", server.name, path.display());
+            assert_eq!(facts["why"]["code"], json!("unknownMaker"), "{} {}: {facts}", server.name, path.display());
+            assert_eq!(facts["whatToDo"]["code"], json!("useDumpTool"), "{}: {facts}", server.name);
+            let before = databases(server);
+            let e = import(&mut s, path, &n[0]).unwrap_err();
+            assert_eq!(e.data()["why"]["code"], json!("unknownMaker"), "{}: {e} {}", server.name, e.data());
+            assert_eq!(databases(server), before, "{}: nothing was made", server.name);
+        }
+    }
+}
