@@ -620,6 +620,11 @@ fn other_table_shapes_are_replaced_whole() {
         std::fs::write(&dump, shell(&sqlite3, &src, ".dump")).unwrap();
         let kept = shell(&sqlite3, &db, "SELECT * FROM kept");
         let before = schema_and_rows(&sqlite3, &db);
+        // Every one is the shell's dump (with a virtual table the shell writes a warning comment
+        // first), fits a SQLite connection and answers what a replace would do.
+        let facts = inspect(&mut s, &dump);
+        assert_eq!((&facts["madeBy"]["tool"], &facts["fits"]), (&json!("sqlite3"), &json!(true)), "{what}: {facts}");
+        assert!(facts["replaces"]["token"].as_str().is_some_and(|t| !t.is_empty()), "{what}: {facts}");
         match replace(&mut s, &dump) {
             Err(e) if what == "fts5" => {
                 assert_eq!(e.code(), "dumpRefused", "{what}: {e} {}", e.data());

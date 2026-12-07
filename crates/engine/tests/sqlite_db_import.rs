@@ -175,6 +175,30 @@ fn hostile_files_change_nothing_and_leave_no_file() {
     }
 }
 
+/// The shell's `.dump` of a database with a virtual table (FTS5, R-Tree) writes the table into
+/// `sqlite_schema` under `PRAGMA writable_schema`, which an import does not run: the import into
+/// a new file refuses it as the shell's file (by that statement, not as a file of no known tool)
+/// and leaves no file.
+#[test]
+fn the_shells_dump_of_a_virtual_table_is_refused_as_the_shells() {
+    let sqlite3 = dbee_testkit::require_tool!(dbee_testkit::on_path("sqlite3"), "sqlite3");
+    let (mut s, src) = with_source(&sqlite3);
+    let dir = src.parent().unwrap().to_path_buf();
+    for (what, make) in [
+        ("fts5", "CREATE VIRTUAL TABLE ft USING fts5(body); INSERT INTO ft VALUES ('hello');"),
+        ("rtree", "CREATE VIRTUAL TABLE r USING rtree(id, x0, x1); INSERT INTO r VALUES (1, 0, 1);"),
+    ] {
+        let db = dir.join(format!("{what}.sqlite"));
+        shell(&sqlite3, &db, make);
+        let path = dir.join(format!("{what}.sql"));
+        shell_dump(&sqlite3, &db, &path);
+        let made = dir.join(format!("{what}_made.sqlite"));
+        let e = import(&mut s, &path, &made).expect_err(what);
+        assert_eq!((e.code(), &e.data()["why"]["code"]), ("dumpRefused", &json!("notAllowed")), "{what}: {e} {}", e.data());
+        assert!(!made.exists(), "{what}: the new file is removed");
+    }
+}
+
 async fn connect(file: &Path) -> Arc<dyn Connection> {
     let config = ConnectionConfig { name: "t".into(), kind: DbKind::Sqlite, file: Some(file.to_path_buf()), ..ConnectionConfig::default() };
     let target = Target { config: &config, password: None, tunnel: None, purpose: Purpose::Transfer, create_file: false, allowed_dirs: None };

@@ -812,6 +812,32 @@ mod tests {
         assert_eq!(read(b"").kind, Kind::Sql);
     }
 
+    /// The sqlite3 shell's `.dump` of a database with a virtual table (an FTS5 table here), as
+    /// sqlite3 3.46 writes it: a warning comment before the shell's usual first line.
+    #[test]
+    fn sqlite_shell_dump_of_a_virtual_table_is_the_shells() {
+        let warning = "/* WARNING: Script requires that SQLITE_DBCONFIG_DEFENSIVE be disabled */\n";
+        let rest = "PRAGMA foreign_keys=OFF;\nBEGIN TRANSACTION;\nPRAGMA writable_schema=ON;\n\
+            INSERT INTO sqlite_schema(type,name,tbl_name,rootpage,sql)VALUES('table','ft','ft',0,'CREATE VIRTUAL TABLE ft USING fts5(body)');\n\
+            CREATE TABLE IF NOT EXISTS 'ft_data'(id INTEGER PRIMARY KEY, block BLOB);\nINSERT INTO ft_data VALUES(1,X'0101');\n\
+            CREATE TABLE IF NOT EXISTS 'ft_config'(k PRIMARY KEY, v) WITHOUT ROWID;\nINSERT INTO ft_config VALUES('version',4);\n\
+            PRAGMA writable_schema=OFF;\nCOMMIT;\n";
+        let f = read(format!("{warning}{rest}").as_bytes());
+        assert_eq!((f.kind, f.tool.clone(), f.complete), (Kind::SqliteSql, Some(("sqlite3".into(), None)), Some(true)));
+        assert_eq!(f.maker(), Some(Maker::Sqlite3Shell));
+        // Only that comment, once, and only before the shell's own first line: a file of no known
+        // tool stays one.
+        for other in [
+            format!("{warning}CREATE TABLE t(a);\nINSERT INTO t VALUES(1);\nCOMMIT;\n"),
+            format!("/* made by hand */\n{rest}"),
+            format!("{warning}{warning}{rest}"),
+            format!("{warning}-- dbee rows export (SQLite)\nINSERT INTO t VALUES (1);\n"),
+        ] {
+            let f = read(other.as_bytes());
+            assert_eq!((f.kind, f.tool.clone()), (Kind::Sql, None), "{other}");
+        }
+    }
+
     #[test]
     fn mysql_made_reads_an_hour_padded_with_a_space() {
         assert_eq!(mysql_made(b"\n-- Dump completed on 2026-12-06  0:05:03\n").as_deref(), Some("2026-12-06 00:05:03"));
