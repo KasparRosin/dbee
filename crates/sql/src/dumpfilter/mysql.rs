@@ -687,7 +687,9 @@ fn names_refused(s: &Toks<'_>, t: &Target<'_>, repoints: &[usize]) -> Option<Ver
             continue;
         }
         if first.eq_ignore_ascii_case("information_schema") {
-            if read_only_use(s) {
+            // It may be named where a statement only defines something (a view, a routine, a
+            // trigger, an event): the server lets nothing write to it.
+            if s.is(0, "CREATE") {
                 continue;
             }
             return Some(Verdict::Refuse { why: format!("{}: information_schema is only read, by a view or a routine", parts.join(".")) });
@@ -697,12 +699,6 @@ fn names_refused(s: &Toks<'_>, t: &Target<'_>, repoints: &[usize]) -> Option<Ver
         }
     }
     None
-}
-
-/// `information_schema` may be named where a statement only defines something (a view, a
-/// routine, a trigger, an event): the server lets nothing write to it.
-fn read_only_use(s: &Toks<'_>) -> bool {
-    s.is(0, "CREATE")
 }
 
 /// The index after the object named at `i` where a statement names one at its top level: a bare
