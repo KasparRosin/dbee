@@ -2247,6 +2247,30 @@ fn a_database_import_shows_its_share_and_target_then_stops() {
     assert!(ui.tag("notice").is_none(), "a cancel says nothing");
 }
 
+/// Tables picked from an archive into a new database (the fake engine): the done notice names
+/// what the engine left out because it needs a table that is not picked.
+#[test]
+fn a_pick_into_a_new_database_says_what_it_left_out() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = on_orders(db);
+    ui.execute("test.fakeTransfer", json!({ "ms": 300 }));
+    import_dialog(&mut ui, "shop.dump");
+    ui.click("dialog-into-new");
+    ui.frame();
+    let first = drawn_tables(&mut ui).into_iter().next().expect("the archive's tables listed");
+    ui.click(&format!("dialog-tables-row-{first}"));
+    ui.frame();
+    ui.until("IMPORT on", |ui| enabled(ui, "dialog-ok"));
+    ui.click("dialog-ok");
+    ui.until("the notice", |ui| ui.tag("notice").is_some());
+    assert_eq!(
+        ui.value("notice"),
+        json!(
+            "Imported into the new database dbee_2026_12_01. 1 left out: policy public.orders by_customer (it needs the table public.customers, which is not picked)."
+        )
+    );
+}
+
 #[test]
 fn a_new_postgres_database_offers_open() {
     let db = dbee_testkit::require_testdb!();
