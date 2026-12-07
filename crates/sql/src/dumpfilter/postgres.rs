@@ -241,6 +241,9 @@ pub fn replace_statement(st: &Statement, t: &Target<'_>, made: &[Made]) -> Verdi
     if let Some((schema, name)) = seen.into_iter().find(|n| outside(&n.0, &n.1)) {
         return Verdict::Refuse { why: format!("{schema}.{name}, which the file does not make: a replace changes only what the file makes") };
     }
+    if rights_on_a_kept_schema(&s, t.schemas, made) {
+        return Verdict::Drop { why: SCHEMA_RIGHTS_KEPT };
+    }
     for subject in subjects {
         if let Some(why) = not_made(&subject, made) {
             return Verdict::Refuse { why };
@@ -743,6 +746,27 @@ pub const EXTENSION_KEPT: &str = "a replace keeps an extension the database has,
 
 /// Why a replace of the open database leaves out a file's `DROP SCHEMA`.
 pub const SCHEMA_KEPT: &str = "a replace keeps every schema, which may hold objects the file does not make";
+
+/// Why a replace of the open database leaves out a file's `GRANT` or `REVOKE` on a schema it
+/// keeps.
+pub const SCHEMA_RIGHTS_KEPT: &str = "a replace keeps every schema the database has with the rights on it";
+
+/// A `GRANT` or `REVOKE` on a schema a replace keeps: one the database has (`schemas`), or one
+/// the file does not make, which the file's objects in it need the database to have.
+fn rights_on_a_kept_schema(s: &Toks<'_>, schemas: &[String], made: &[Made]) -> bool {
+    if !(s.is(0, "GRANT") || s.is(0, "REVOKE")) {
+        return false;
+    }
+    let ends = |k: usize| s.depth(k) == 0 && (s.is(k, "TO") || s.is(k, "FROM"));
+    let Some(on) = (0..s.t.len()).find(|&k| ends(k) || (s.depth(k) == 0 && s.is(k, "ON"))) else {
+        return false;
+    };
+    if !(s.is(on, "ON") && s.is(on + 1, "SCHEMA")) {
+        return false;
+    }
+    let kept = |n: &String| schemas.contains(n) || !made.iter().any(|m| m.class == "schema" && m.name == *n);
+    (on + 2..s.t.len()).take_while(|&k| !ends(k)).filter_map(|k| s.name(k)).any(|n| kept(&n))
+}
 
 /// The object a `CREATE` statement makes in a schema, as `(schema, name)` folded as the server
 /// folds names; an index in its table's schema. `None` for any other statement, and for a
@@ -1460,10 +1484,15 @@ fn grant(s: &Toks<'_>, t: &Target<'_>) -> Verdict {
         return not_listed(s);
     }
     // Without Keep owners nothing of it runs but a REVOKE from PUBLIC alone: it names no role,
-    // and only narrows what everyone may do with an object the file makes.
+    // and only narrows what everyone may do with an object the file makes. Not on a schema:
+    // pg_dump writes PUBLIC's rights on one that gives PUBLIC rights by default (`public`) as a
+    // REVOKE from PUBLIC and a GRANT to PUBLIC together, and the GRANT is left out, so the REVOKE
+    // is too.
     let last = s.t.len().saturating_sub(1);
     let end = if s.is(last, "CASCADE") || s.is(last, "RESTRICT") { last } else { s.t.len() };
-    let from_public = s.is(0, "REVOKE") && to.is_some_and(|k| s.is(k, "FROM") && s.is(k + 1, "PUBLIC") && k + 2 == end);
+    let from_public = s.is(0, "REVOKE")
+        && !s.is(on + 1, "SCHEMA")
+        && to.is_some_and(|k| s.is(k, "FROM") && s.is(k + 1, "PUBLIC") && k + 2 == end);
     if !t.keep_owners && !from_public {
         return owners(t);
     }
