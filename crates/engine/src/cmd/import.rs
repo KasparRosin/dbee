@@ -640,10 +640,8 @@ fn import_failed_of(table: &str, path: &std::path::Path, f: dbee_transfer::impor
     use dbee_transfer::import::ImportFailed as F;
     match f {
         F::Read(e) => file_refused(path, &e),
-        F::Value(p) | F::KeyMissing(p) => {
-            TransferError::BadValue { row: p.row, line: p.line, column: p.column.clone(), value: String::new() }
-                .into_error(format!("Row {}: {}: {}.{also} Nothing was imported.", p.row, p.column, p.message))
-        }
+        F::Value(p) | F::KeyMissing(p) => TransferError::BadValue { row: p.row, line: p.line, column: p.column.clone(), value: String::new() }
+            .into_error(format!("Row {}: {}: {}.{also} Nothing was imported.", p.row, p.column, p.message)),
         F::SameKey { row, line, key } => {
             let named: serde_json::Map<String, Json> = key.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
             let words: Vec<String> = key.iter().map(|(k, v)| format!("{k} {}", v.as_deref().unwrap_or("NULL"))).collect();
