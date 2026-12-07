@@ -123,6 +123,10 @@ pub(super) async fn run(plan: &Replace, facts: &Inspected, side: SideConnect, st
     if file.made.len() > WHOLE_OBJECTS_MAX {
         return Err(crate::cmd::bad(format!("the file makes more than {WHOLE_OBJECTS_MAX} objects")).into());
     }
+    let conn = side.open(Purpose::Transfer, stop).await.map_err(|e| db_failed(&e.into_db_error()))?;
+    super::catalog_path(conn.as_ref()).await?;
+    no_outside_dependents(conn.as_ref(), &file.made).await?;
+    // The file's statements are checked once what the database would refuse by name is named.
     if matches!(source, Source::File(_)) {
         let made = file.made.clone();
         let check = move |path: &std::path::Path, quit: &std::sync::atomic::AtomicBool| {
@@ -133,9 +137,6 @@ pub(super) async fn run(plan: &Replace, facts: &Inspected, side: SideConnect, st
         let made_by = facts.tool.as_ref().map(|(tool, version)| MadeBy { tool: tool.clone(), version: version.clone() }).unwrap_or_default();
         import::refused_before(&plan.path, check, stop).await.map_err(|e| exec_failed(e, &plan.path, made_by))?;
     }
-    let conn = side.open(Purpose::Transfer, stop).await.map_err(|e| db_failed(&e.into_db_error()))?;
-    super::catalog_path(conn.as_ref()).await?;
-    no_outside_dependents(conn.as_ref(), &file.made).await?;
     if stop.is_set() {
         return Err(cancelled().into());
     }

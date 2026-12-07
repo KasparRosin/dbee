@@ -338,7 +338,7 @@ pub(super) fn confirm(token: &str, now: Option<Replaces>) -> Result<(), Failed> 
         _ => Vec::new(),
     };
     let why = if matches!((&was, &now), (Some(was), Some(now)) if was.file != now.file) {
-        "The file changed on disk since it was inspected, so the replace would not run what was confirmed: inspect the file again and confirm what it shows"
+        "The file was touched or rewritten since it was inspected, so the replace would not run what was confirmed: inspect the file again and confirm what it shows"
     } else {
         "The database changed since the file was inspected, so the replace would not do what was confirmed: inspect the file again and confirm what it shows"
     };
