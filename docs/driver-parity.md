@@ -43,13 +43,15 @@ What one engine does and another does not, beyond the notes above; each limit ha
 ## Work
 
 - **Done (M2 "Three databases", 2026-11-05):** one driver interface (`crates/driver`), Postgres moved behind it, and MySQL/MariaDB and SQLite on it with the whole M1 workflow, in the real window on each (`apps/dbee/tests/m2_day.rs`).
-- **Next:** none planned; M4 brings import and export to all four.
+- **Import and export (built in the M4 pull request, #23, open; not on `main`):** all four engines import and export CSV, JSON, JSON Lines and SQL rows. A whole database: PostgreSQL (`pg_dump`, `pg_restore`) exports and imports into a new database or replaces the open one; SQLite (dbee writes and reads its own dump) the same; MySQL and MariaDB (`mysqldump`, `mariadb-dump`) export and import into a new database only, with no replace of a live one ([gaps.md](gaps.md) 92). Tests: `crates/engine/tests/export.rs`, `import.rs`, `database_export.rs`, `database_import.rs`, `database_import_mysql.rs`, `sqlite_db_*.rs`; the grades are in [file-format-parity.md](file-format-parity.md). The engine rows above are not regraded.
+- **Next:** none planned.
 - **Estimates:** not estimated yet. M1's agent hours were not logged, so there is nothing to calibrate a per-engine figure on ([target-app-parity.md](target-app-parity.md), "Effort and calibration").
 
 ## Revision history
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-07 | minor | Work: what import and export do on each engine, built in the M4 pull request (#23, open). The engine grades and the 4 of 20 count are unchanged. |
 | 2026-11-23 | trivial | Checked against the tree: the test servers' versions and every test named exist. Wording: MariaDB's JSON opens in the value panel. |
 | 2026-11-08 | minor | Query tabs: on MySQL and MariaDB read-only takes the server's own report of each statement (38). |
 | 2026-11-08 | minor | Query tabs: read-only refuses what could turn it off and reads the mode back on every engine (27). |
