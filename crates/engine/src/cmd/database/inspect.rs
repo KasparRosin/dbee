@@ -113,9 +113,9 @@ fn facts_of(read: &Inspected, to: Option<&For>, tool: Option<super::ToolState>, 
     let rows = dbee_rows_of(read);
     // MySQL, MariaDB and SQLite import only a dump a known tool made: a file of other SQL (or
     // none at all) is refused there, in these words.
-    let refused = to.filter(|t| read.kind == Kind::Sql && t.kind != DbKind::Postgres).map(|t| {
-        if read.data_only { super::import::rows_only_words(read) } else { unknown_maker(t.kind) }
-    });
+    let refused = to
+        .filter(|t| read.kind == Kind::Sql && t.kind != DbKind::Postgres)
+        .map(|t| if read.data_only { super::import::rows_only_words(read) } else { unknown_maker(t.kind) });
     let fit = refused.is_none() && to.is_none_or(|t| fits(read.kind, t.kind) && rows.is_none_or(|e| rows_fit(e, t.kind)));
     let (why, what_to_do) = match (to, rows, refused) {
         (_, _, Some((why, what))) => (Some(why), Some(what)),

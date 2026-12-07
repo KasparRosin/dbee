@@ -933,9 +933,7 @@ fn failure_of(fail: &Fail, ctx: &Ctx) -> (EngineError, Option<(String, String)>)
             TransferError::BadFile { path, row: Some(7), line: Some(8), message: "row 7 has 4 fields; the header has 5".into(), cut: None },
             "The file cannot be read: row 7 has 4 fields; the header has 5.".into(),
         ),
-        "fileChanged" => {
-            transfer(TransferError::FileChanged { path }, "The file changed since it was previewed. Look at it again.".into())
-        }
+        "fileChanged" => transfer(TransferError::FileChanged { path }, "The file changed since it was previewed. Look at it again.".into()),
         "file" => transfer(
             TransferError::File { path, os: "Permission denied (os error 13)".into() },
             "The file cannot be opened: permission denied.".into(),

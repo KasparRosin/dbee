@@ -1644,8 +1644,9 @@ fn stamp_of(m: &std::fs::Metadata) -> String {
 /// `fileChanged` when it is not.
 fn still_previewed(params: &Json, path: &std::path::Path) -> Result<(), EngineError> {
     match p::opt_str(params, "stamp")? {
-        Some(stamp) if file_stamp(path).as_deref() != Some(stamp) => Err(TransferError::FileChanged { path: path.to_owned() }
-            .into_error("The file changed since it was previewed. Look at it again.")),
+        Some(stamp) if file_stamp(path).as_deref() != Some(stamp) => {
+            Err(TransferError::FileChanged { path: path.to_owned() }.into_error("The file changed since it was previewed. Look at it again."))
+        }
         _ => Ok(()),
     }
 }

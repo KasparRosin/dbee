@@ -725,7 +725,11 @@ fn sqlite_export_of_a_picked_virtual_table_and_of_a_missing_one() {
             "docs\n",
             "{picked}"
         );
-        assert_eq!(sqlite_shell(&sqlite3, &back, "SELECT group_concat(body) FROM docs WHERE docs MATCH 'hello OR world'"), "hello,world\n", "{picked}");
+        assert_eq!(
+            sqlite_shell(&sqlite3, &back, "SELECT group_concat(body) FROM docs WHERE docs MATCH 'hello OR world'"),
+            "hello,world\n",
+            "{picked}"
+        );
     }
     let path = out_dir(&s).join("missing.sql");
     let tables = json!([{ "schema": "main", "table": "docs" }, { "schema": "main", "table": "nowhere" }]);

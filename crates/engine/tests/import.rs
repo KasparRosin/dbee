@@ -1685,9 +1685,8 @@ fn a_file_changed_since_its_preview_is_refused() {
     let _new_guard = dropped_at_end(&t, &schema, &new);
     let (mut s, tab, draft) = new_table_preview(&t, &schema, &path, json!({}));
     replace(b"code,price\nC3,3\n");
-    let e = s
-        .run_blocking("schema.importNewTable", json!({ "tab": tab, "path": path, "table": new, "stamp": draft["stamp"] }), common::T)
-        .unwrap_err();
+    let e =
+        s.run_blocking("schema.importNewTable", json!({ "tab": tab, "path": path, "table": new, "stamp": draft["stamp"] }), common::T).unwrap_err();
     assert_eq!(e.code(), "fileChanged", "{}: {e} {}", t.name(), e.data());
     assert!(!exists(&t, &schema, &new), "{}: no table made", t.name());
 }
