@@ -617,7 +617,13 @@ async fn settings_of(conn: &dyn Connection, file: &[(String, String)], whole: bo
 /// `database.inspectFile`'s `replaces` for the SQLite dump at `path` and the SQLite database
 /// `db`, read in one read transaction of a connection of its own; `None` when the file or the
 /// database cannot be read (the replace itself then says why).
-pub(super) async fn inspect(driver: Arc<dyn Driver>, db: PathBuf, allowed: Option<Vec<PathBuf>>, path: PathBuf, facts: &inspect::Inspected) -> Option<Said> {
+pub(super) async fn inspect(
+    driver: Arc<dyn Driver>,
+    db: PathBuf,
+    allowed: Option<Vec<PathBuf>>,
+    path: PathBuf,
+    facts: &inspect::Inspected,
+) -> Option<Said> {
     // A file the replace refuses whatever the database holds, checked as the replace checks it
     // before it reads the database: said at once in the replace's own words, with a token that
     // lets the replace say them.
