@@ -213,23 +213,6 @@ fn pg_export_takes_the_newest_minor_of_its_major() {
 }
 
 #[test]
-fn needs_tool17_from_17_on() {
-    let root = scratch("tool17");
-    pg_set(&root.join("usr/lib/postgresql/14/bin"), "14.25", None);
-    pg_set(&root.join("usr/lib/postgresql/17/bin"), "17.6", None);
-    pg_set(&root.join("usr/lib/postgresql/18/bin"), "18.7", None);
-    let found = search(&env(&root), ToolFamily::Postgres).found;
-    let export = |major: u32| Need::Export { family: ToolFamily::Postgres, server: v(major, 0) };
-    assert!(!choose(&found, &export(14)).needs_tool17);
-    // 16 gets 17 (the lowest above): its file needs a 17 or newer tool to read.
-    assert!(choose(&found, &export(16)).needs_tool17);
-    assert!(choose(&found, &export(17)).needs_tool17);
-    assert!(choose(&found, &export(18)).needs_tool17);
-    // Nothing chosen, nothing said.
-    assert!(!choose(&found, &export(19)).needs_tool17);
-}
-
-#[test]
 fn pg_sets_need_pg_dump_and_pg_restore_not_psql() {
     let root = scratch("pgset");
     // pg_dump and psql, no pg_restore: no set.
@@ -279,8 +262,6 @@ fn pg_import_needs_a_pg_restore_that_reads_the_archive_format() {
     let mut future = found[0].clone();
     future.reported = parse_version_line("pg_restore (PostgreSQL) 19.1");
     assert_eq!(choose(&[future], &import(17)).chosen, Some(0));
-    // An import never needs a 17 tool said again: that is the export's line.
-    assert!(!choose(&found, &import(16)).needs_tool17);
 }
 
 // ---- the search order --------------------------------------------------------------------------
@@ -595,7 +576,6 @@ fn plain_sql_needs_the_restrict_fix() {
         (sql(16).tool(), sql(16).at_least(), sql(18).at_least(), sql(12).at_least()),
         ("pg_dump", "16.10".into(), "18".into(), "13.22".into())
     );
-    assert!(!choose(&found, &sql(14)).needs_tool17);
     // The archive of the same 16 server takes 16.9.
     assert_eq!(choose(&found, &Need::Export { family: ToolFamily::Postgres, server: v(16, 0) }).chosen, Some(at("16.9")));
     // The fixed minors fit.

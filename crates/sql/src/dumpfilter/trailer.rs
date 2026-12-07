@@ -36,7 +36,7 @@ pub fn complete(maker: Maker, tail: &[u8]) -> bool {
         Maker::MysqlDump => lines.next().is_some_and(|l| l == "-- Dump completed" || l.starts_with("-- Dump completed on ")),
         Maker::DbeeSqlite => lines.next() == Some("-- dbee SQLite dump complete"),
         Maker::Sqlite3Shell => lines.next() == Some("COMMIT;"),
-        Maker::DbeeRows => lines.next() == Some("-- dbee rows export complete"),
+        Maker::DbeeRows => lines.next() == crate::export::FILE_END.strip_suffix('\n'),
     }
 }
 

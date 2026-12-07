@@ -45,12 +45,6 @@ impl Forward {
         self.gate.admit_only(pid);
     }
 
-    /// Serves any local process: for a program dbee did not start itself
-    /// (`dbee_ssh::Gate::admit_any_process`).
-    pub fn admit_any_process(&self) {
-        self.gate.admit_any_process();
-    }
-
     /// Why the first connection that could not be carried was closed (the SSH server refused or
     /// could not reach the target, or the tunnel had closed); `None` while every one was carried.
     /// The program sees only a closed connection; this is what to tell the user.

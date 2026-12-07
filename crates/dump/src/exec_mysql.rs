@@ -43,16 +43,13 @@ impl Filter for MysqlFilter {
         self.allowlist.statement(st, &t)
     }
     fn line(&mut self, l: &Line) -> Verdict {
-        self.allowlist.line(l)
+        dbee_sql::dumpfilter::mysql::line(l)
     }
     /// The server's word on how the session reads text, after each `SET` and each statement whose
     /// answer says backslashes are plain: whatever the file did to get there, a session that
     /// reads quotes, backslashes or bytes otherwise than the allowlist does stops the load.
     fn session(&mut self, sql_mode: &str, charsets: &[&str]) -> Result<(), String> {
-        match dbee_sql::dumpfilter::mysql::session_refused(sql_mode, charsets) {
-            Some(why) => Err(why),
-            None => Ok(()),
-        }
+        dbee_sql::dumpfilter::mysql::session_refused(sql_mode, charsets).map_or(Ok(()), Err)
     }
 }
 

@@ -938,7 +938,7 @@ pub fn rows_sequence(st: &Statement) -> Option<(String, String)> {
 /// Whether `name` is one of the server's own schemas (`pg_catalog`, `information_schema`,
 /// `pg_toast`, any `pg_…`), which no file may write into.
 pub fn is_system_schema(name: &str) -> bool {
-    system_schema(name)
+    name.starts_with("pg_") || name == "information_schema"
 }
 
 /// The first part of a dotted name in a string, folded as the server folds it, and what follows
@@ -1541,7 +1541,7 @@ fn target_refused(s: &Toks<'_>, kind: usize, name: usize, creating: bool) -> Opt
     }
     if s.is(kind, "SCHEMA") {
         return match s.name(name) {
-            Some(n) if system_schema(&n) => Some(Verdict::Refuse { why: format!("the schema {n}, which is the server's own") }),
+            Some(n) if is_system_schema(&n) => Some(Verdict::Refuse { why: format!("the schema {n}, which is the server's own") }),
             Some(n) => {
                 s.subjects.borrow_mut().push(Made { class: "schema".into(), schema: String::new(), name: n, args: None, on: None });
                 None
@@ -1596,7 +1596,7 @@ fn qualified_parts(s: &Toks<'_>, i: usize, least: usize, most: usize) -> Option<
     if parts < least {
         return Some(refuse("a column named without its table's schema; a dump names it schema.table.column"));
     }
-    if system_schema(&schema) {
+    if is_system_schema(&schema) {
         return Some(Verdict::Refuse { why: format!("an object in {schema}, a schema of the server's own") });
     }
     // An operator's name is a symbol, kept as written.
@@ -1646,11 +1646,6 @@ fn list_after(s: &Toks<'_>, i: usize) -> bool {
         .filter(|&k| s.depth(k) == d)
         .take_while(|&k| !(s.is(k, "TO") || s.is(k, "FROM") || s.is(k, "CASCADE") || s.is(k, "RESTRICT")))
         .any(|k| s.text(k) == Some(","))
-}
-
-/// `pg_catalog`, `information_schema`, `pg_toast` and every other schema whose name starts `pg_`.
-fn system_schema(name: &str) -> bool {
-    name.starts_with("pg_") || name == "information_schema"
 }
 
 /// The language at `i` is written as pg_dump writes one: a word, or a plain `'…'` string.
