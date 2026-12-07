@@ -81,11 +81,6 @@ pub(crate) fn file_menu(state: &State, commands: &mut [CommandInfo]) {
     }
 }
 
-/// The command that cancels a transfer of this kind.
-pub(crate) fn cancel_command(export: bool) -> &'static str {
-    if export { "export.cancel" } else { "import.cancel" }
-}
-
 /// A database export's database and the tool it runs, as its hover names them:
 /// `shop`, `pg_dump 18.7`.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -127,7 +122,7 @@ pub(crate) fn activity(t: &Transfer, whole: Option<&Whole>, elapsed: Duration) -
         sentence: hover(t, whole, object.as_deref(), Some(p.rows.load(Ordering::Relaxed)), p.total(), share),
         step_hover: String::new(),
     };
-    let cancel = (step != Some(Step::Undoing)).then(|| cancel_command(export));
+    let cancel = (step != Some(Step::Undoing)).then_some(if export { "export.cancel" } else { "import.cancel" });
     (if export { Activity::Exporting(shown) } else { Activity::Importing(shown) }, cancel)
 }
 
