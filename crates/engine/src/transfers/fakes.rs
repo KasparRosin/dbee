@@ -1775,6 +1775,21 @@ fn database_import(s: &mut Session, params: &Json, st: Settings) -> Result<Outco
             grants_kept: true,
         };
         let mut replaced = if replace { serde_json::to_value(replaced).unwrap_or_default() } else { Json::Null };
+        // The real engine's names beside the counts: what the file makes, what of it the database
+        // had, and the tables picked (`null` when none are).
+        if let Some(r) = replaced.as_object_mut() {
+            let schema = match ctx.kind {
+                DbKind::Sqlite => "main".to_owned(),
+                DbKind::Postgres => "public".to_owned(),
+                _ => ctx.database.clone(),
+            };
+            let named = |names: &[&str]| names.iter().map(|n| format!("{schema}.{n}")).collect::<Vec<_>>();
+            r.insert("objects".into(), json!(named(&["customers", "order_totals", "orders", "orders_2026"])));
+            r.insert("existed".into(), json!(named(&["customers", "orders", "orders_2026"])));
+            if ctx.kind == DbKind::Postgres {
+                r.insert("picked".into(), params.get("tables").filter(|t| t.is_array()).cloned().unwrap_or(Json::Null));
+            }
+        }
         // A whole PostgreSQL replace names the partition's key copy it did not drop on its own.
         if ctx.kind == DbKind::Postgres
             && let Some(r) = replaced.as_object_mut()

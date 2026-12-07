@@ -694,7 +694,11 @@ fn fake_dialogs_facts_results_and_leftovers() {
     let file = s.home.home.join("shop.sql");
     let done = s.run_blocking("database.import", json!({ "path": file, "into": "replace" }), T).unwrap();
     assert_eq!(keys(&done), ["file", "into", "job", "ms", "replaced", "tool", "warnings"]);
-    assert_eq!(keys(&done["replaced"]), ["carriedForeignKeys", "events", "grantsKept", "routines", "tables", "triggers", "views"]);
+    assert_eq!(
+        keys(&done["replaced"]),
+        ["carriedForeignKeys", "events", "existed", "grantsKept", "objects", "routines", "tables", "triggers", "views"]
+    );
+    assert!(done["replaced"]["objects"][0].as_str().is_some_and(|o| o.ends_with(".customers")), "{done}");
     arm(&mut s, json!({ "ms": 50, "warnings": ["contentlessFullText"] }));
     let path = s.home.home.join("whole.sql");
     let done = s.run_blocking("database.export", json!({ "path": path }), T).unwrap();
