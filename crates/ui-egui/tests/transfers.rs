@@ -2307,14 +2307,22 @@ fn a_rows_replace_refused_for_outside_keys_is_paged_to_in_the_small_window() {
             "{size:?}"
         );
         assert!(ui.tag("dialog-replace-reread").is_some(), "{size:?}: how to read the file again");
+        // The keys' line above is the first read's: choosing REPLACE while it refuses reads the
+        // file again, and until that answer (the fake's takes 150 ms) REPLACE is off for the read.
         if size.y > 420.0 {
-            for _ in 0..6 {
+            let start = std::time::Instant::now();
+            while start.elapsed() < std::time::Duration::from_secs(1) {
                 ui.frame();
                 assert_eq!(ui.tag("dialog-note"), None, "{size:?}: the keys' line in view, nothing under the buttons");
                 assert!(!enabled(&mut ui, "dialog-ok"), "{size:?}: REPLACE off for the keys");
+                std::thread::sleep(std::time::Duration::from_millis(20));
             }
             continue;
         }
+        ui.until("the answer of the read REPLACE started, under the buttons", |ui| {
+            wheel(ui, 40.0);
+            ui.tag("dialog-note").is_some()
+        });
         let keys = reason_pointed_to(&mut ui, "dialog-replace-keys", "Other tables' foreign keys keep Replace off: scroll down.");
         assert!(keys.height() > 20.0, "the keys' line wraps inside the body: {keys:?}");
     }
