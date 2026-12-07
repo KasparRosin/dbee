@@ -3480,8 +3480,10 @@ fn whole_in_view(ui: &mut Ui, id: &str) -> egui::Rect {
         };
         let view = at("dialog-body").unwrap_or(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(10_000.0, 10_000.0)));
         let visible = tag_in(&i, id).is_some_and(|t| t.get("visible") != Some(&json!(false)));
-        // A part in view is listed cut to the view: whole only when it ends short of both edges.
-        if visible && r.height() > 0.0 && r.top() > view.top() + 0.5 && r.bottom() < view.bottom() - 0.5 {
+        // A part in view is listed cut to the view, ending on its edge: whole only when it ends
+        // short of both edges, by any amount (the last line of the body may end 0.4 short of
+        // it, all the body can scroll).
+        if visible && r.height() > 0.0 && r.top() > view.top() + 0.01 && r.bottom() < view.bottom() - 0.01 {
             return r;
         }
         let down = r.center().y > view.center().y;
