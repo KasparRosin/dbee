@@ -1,7 +1,7 @@
 //! `database.import` into a new MySQL or MariaDB database: files made by the real `mysqldump` and
 //! `mariadb-dump` of a database the test makes (tables, a view, a trigger, routines, an event),
 //! loaded through dbee's own connection; hostile files refused with nothing left behind. The only
-//! databases made are `m4_my_<unique>` (each test's source and new databases, and the live target
+//! databases made are `m4_my_<run>_<unique>` (each test's source and new databases, and the live target
 //! a hostile file aims at), each dropped at its test's end, also after a failed assertion.
 #![cfg(unix)]
 
@@ -39,6 +39,19 @@ fn databases(server: &Server) -> Vec<String> {
     dbee_testkit::mysql(server, "SHOW DATABASES").unwrap().lines().map(str::to_owned).collect()
 }
 
+/// This run's tag, `m4_my_<unique>`: every database name the file makes holds it.
+fn run() -> &'static str {
+    static RUN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    RUN.get_or_init(|| dbee_testkit::unique(PREFIX))
+}
+
+/// The databases on `server` whose names hold this run's tag, in order: what the file's tests
+/// compare before and after, so that another run's databases coming or going on the shared server
+/// are not theirs to see.
+fn ours(server: &Server) -> Vec<String> {
+    databases(server).into_iter().filter(|d| d.contains(run())).collect()
+}
+
 /// The tests that make databases run one at a time, so that a test comparing a server's database
 /// list before and after sees only its own.
 static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -55,7 +68,7 @@ struct Made {
 /// other binaries may hold databases of the same prefix at the same time.
 fn names(server: &'static Server, n: usize) -> (Vec<String>, Made) {
     let one = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let names: Vec<String> = (0..n).map(|_| dbee_testkit::unique(PREFIX)).collect();
+    let names: Vec<String> = (0..n).map(|_| dbee_testkit::unique(run())).collect();
     let guard = DropAtEnd::new(server, names.iter().map(|n| format!("DATABASE IF EXISTS `{n}`")));
     (names, Made { _drop: guard, _one: one })
 }
@@ -158,7 +171,7 @@ fn new_database_on_each_mysql_family_server() {
         let (tool, tls) = own_tool(server);
         let path = file(&s, "whole.sql");
         dump(&tool, tls, server, source, &["--routines", "--events", "--triggers"], &path);
-        let before = databases(server);
+        let before = ours(server);
         let done = imported(&mut s, &path, new);
         assert_eq!(done["into"], "new", "{}: {done}", server.name);
         assert_eq!(done["database"], json!(new));
@@ -183,7 +196,7 @@ fn new_database_on_each_mysql_family_server() {
         } else {
             assert_eq!(done["warnings"], json!([]), "{}", server.name);
         }
-        let mut after = databases(server);
+        let mut after = ours(server);
         after.retain(|d| d != new);
         assert_eq!(after, before, "{}: nothing but the new database was made", server.name);
         assert_eq!(s.inspect()["transfers"], json!([]));
@@ -290,11 +303,11 @@ fn the_n1_file_drops_nothing_in_the_live_target() {
         let path = file(&s, "n1.sql");
         std::fs::write(&path, mysqldump_file(&format!("CREATE TABLE t (a INT);\nUSE `{live}`;\nDROP TABLE keep;\nINSERT INTO t VALUES (1);\n")))
             .unwrap();
-        let before = databases(server);
+        let before = ours(server);
         let e = import(&mut s, &path, new).unwrap_err();
         assert_eq!(e.code(), "dumpRefused", "{}: {e} {}", server.name, e.data());
         assert_eq!(dbee_testkit::mysql(server, &format!("SELECT a FROM `{live}`.keep")).unwrap(), "7\n", "{}", server.name);
-        assert_eq!(databases(server), before, "{}: the new database is gone", server.name);
+        assert_eq!(ours(server), before, "{}: the new database is gone", server.name);
     }
 }
 
@@ -321,10 +334,10 @@ fn other_database_qualifier_refused_nothing_created() {
         {
             let path = file(&s, &format!("other{k}.sql"));
             std::fs::write(&path, mysqldump_file(body)).unwrap();
-            let before = databases(server);
+            let before = ours(server);
             let e = import(&mut s, &path, new).unwrap_err();
             assert_eq!(e.code(), "dumpRefused", "{} file {k}: {e} {}", server.name, e.data());
-            assert_eq!(databases(server), before, "{} file {k}: nothing made", server.name);
+            assert_eq!(ours(server), before, "{} file {k}: nothing made", server.name);
             assert_eq!(dbee_testkit::mysql(server, &format!("SELECT a FROM `{live}`.keep")).unwrap(), "7\n", "{} file {k}", server.name);
         }
     }
@@ -376,7 +389,7 @@ fn mariadb13_dump_into_mariadb1011() {
     require_testdb!();
     let (from, into) = (server("mariadbnew"), server("mariadb1011"));
     let (n, _made) = names(from, 1);
-    let m = [dbee_testkit::unique(PREFIX)];
+    let m = [dbee_testkit::unique(run())];
     let _drop2 = DropAtEnd::new(into, [format!("DATABASE IF EXISTS `{}`", m[0])]);
     make_source(from, &n[0]);
     let mut s = on(into);
@@ -400,19 +413,19 @@ fn mysql80_dump_into_mysql57_fails_unchanged_naming_versions() {
     require_testdb!();
     let (from, into) = (server("mysql80"), server("mysql57"));
     let (n, _made) = names(from, 1);
-    let m = dbee_testkit::unique(PREFIX);
+    let m = dbee_testkit::unique(run());
     let _drop2 = DropAtEnd::new(into, [format!("DATABASE IF EXISTS `{m}`")]);
     make_source(from, &n[0]);
     let mut s = on(into);
     let path = file(&s, "mysql80.sql");
     dump(&require_tool_path("mysqldump", "mysqldump 26.10"), "--ssl-mode=DISABLED", from, &n[0], &[], &path);
-    let before = databases(into);
+    let before = ours(into);
     let e = import(&mut s, &path, &m).unwrap_err();
     assert_eq!(e.code(), "server", "{e} {}", e.data());
     let message = e.to_string();
     assert!(message.contains(&from.version) && message.contains(&into.version), "{message}");
     assert!(e.data()["message"].as_str().is_some_and(|m| m.contains("utf8mb4_0900_ai_ci")), "the server's words unchanged: {}", e.data());
-    assert_eq!(databases(into), before);
+    assert_eq!(ours(into), before);
 }
 
 /// Routine, trigger and event bodies as people write them, with unquoted names that are also
@@ -549,13 +562,13 @@ fn a_file_cannot_make_the_server_read_it_otherwise_than_the_check() {
         for (k, body) in files.iter().enumerate() {
             let path = file(&s, &format!("reading{k}.sql"));
             std::fs::write(&path, mysqldump_file(body)).unwrap();
-            let before = databases(server);
+            let before = ours(server);
             let r = import(&mut s, &path, new);
             std::thread::sleep(Duration::from_millis(1_500));
             assert_eq!(dbee_testkit::mysql(server, &format!("SELECT a FROM `{live}`.keep")).unwrap(), "7\n", "{} file {k}: {r:?}", server.name);
             let e = r.map(|done| panic!("{} file {k}: imported {done}", server.name)).unwrap_err();
             assert!(matches!(e.code(), "dumpRefused" | "server"), "{} file {k}: {e} {}", server.name, e.data());
-            assert_eq!(databases(server), before, "{} file {k}: no database is left", server.name);
+            assert_eq!(ours(server), before, "{} file {k}: no database is left", server.name);
         }
     }
 }
@@ -611,10 +624,10 @@ fn a_new_database_name_of_up_to_64_characters_is_taken() {
             assert_eq!(dbee_testkit::mysql(server, &format!("SELECT a FROM `{name}`.t")).unwrap(), "1\n", "{}: {name}", server.name);
         }
         let over = padded(&n[0], 'x', 65);
-        let before = databases(server);
+        let before = ours(server);
         let e = import(&mut s, &path, &over).unwrap_err();
         assert!(e.to_string().contains("`name` is 65 characters"), "{}: {e}", server.name);
-        assert_eq!(databases(server), before, "{}", server.name);
+        assert_eq!(ours(server), before, "{}", server.name);
     }
 }
 
@@ -655,10 +668,10 @@ fn a_statement_of_too_many_tokens_is_refused_at_inspection_and_import() {
         let want = format!("line {}: the statement has more than 17825792 words, numbers, names and signs", head.matches('\n').count() + 1);
         let e = s.run_blocking("database.inspectFile", json!({ "path": path }), T).map(|f| panic!("{}: {f}", server.name)).unwrap_err();
         assert!(e.to_string().contains(&want), "{}: {e}", server.name);
-        let before = databases(server);
+        let before = ours(server);
         let e = import(&mut s, &path, &n[0]).unwrap_err();
         assert!(e.to_string().contains(&want), "{}: {e}", server.name);
-        assert_eq!(databases(server), before, "{}: nothing was made", server.name);
+        assert_eq!(ours(server), before, "{}: nothing was made", server.name);
     }
 }
 
@@ -713,11 +726,11 @@ fn a_definer_the_account_may_not_set_is_explained() {
         let path = file(&s, "definer.sql");
         let body = "CREATE TABLE t (a INT);\nDELIMITER ;;\n/*!50003 CREATE*/ /*!50017 DEFINER=`root`@`localhost`*/ /*!50003 TRIGGER tr BEFORE INSERT ON t FOR EACH ROW SET NEW.a = NEW.a + 1 */;;\nDELIMITER ;\n";
         std::fs::write(&path, mysqldump_file(body)).unwrap();
-        let before = databases(server);
+        let before = ours(server);
         let e = import(&mut s, &path, new).unwrap_err();
         assert_eq!(e.data()["known"], "definerNotAllowed", "{}: {e} {}", server.name, e.data());
         assert!(e.to_string().contains("DEFINER="), "{}: {e}", server.name);
-        assert_eq!(databases(server), before, "{}: the new database is gone", server.name);
+        assert_eq!(ours(server), before, "{}: the new database is gone", server.name);
     }
 }
 
@@ -739,10 +752,10 @@ fn a_file_no_tool_made_does_not_fit_at_inspection() {
             assert_eq!(facts["fits"], json!(false), "{} {}: {facts}", server.name, path.display());
             assert_eq!(facts["why"]["code"], json!("unknownMaker"), "{} {}: {facts}", server.name, path.display());
             assert_eq!(facts["whatToDo"]["code"], json!("useDumpTool"), "{}: {facts}", server.name);
-            let before = databases(server);
+            let before = ours(server);
             let e = import(&mut s, path, &n[0]).unwrap_err();
             assert_eq!(e.data()["why"]["code"], json!("unknownMaker"), "{}: {e} {}", server.name, e.data());
-            assert_eq!(databases(server), before, "{}: nothing was made", server.name);
+            assert_eq!(ours(server), before, "{}: nothing was made", server.name);
         }
     }
 }
