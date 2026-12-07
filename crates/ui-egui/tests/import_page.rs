@@ -1046,8 +1046,8 @@ fn notices_on_screen(ui: &mut Ui) -> (Vec<(&'static str, egui::Rect)>, usize) {
     (shown, toasts + waiting)
 }
 
-/// Five imports that fail (armed), each while another tab is in front, leave five notices that
-/// stay: three shown and "2 more waiting". Back on the import page, at 1280 × 800 and at
+/// Five imports that fail (armed), each for a reason of its own and while another tab is in
+/// front, leave five notices that stay: three shown and "2 more waiting". Back on the import page, at 1280 × 800 and at
 /// 640 × 420, neither IMPORT nor CANCEL is under a notice, and a click on IMPORT starts the import.
 #[test]
 fn notices_that_stay_never_cover_the_import_pages_buttons() {
@@ -1073,7 +1073,10 @@ fn notices_that_stay_never_cover_the_import_pages_buttons() {
         ui.execute("test.fakeTransfer", json!({ "preview": "table", "ms": 600, "fail": { "code": "server", "afterMs": 400 } }));
         ui.click("import-same-key-skip");
         ui.frame();
-        for n in 1..=5 {
+        // Each a failure of its own: the same outcome posted again takes the place of the one
+        // before.
+        for (n, code) in (1..=5).zip(["server", "connectionLost", "badValue", "sameKey", "badFile"]) {
+            ui.execute("test.fakeTransfer", json!({ "preview": "table", "ms": 600, "fail": { "code": code, "afterMs": 400 } }));
             ui.execute("tab.activate", json!({ "tab": page }));
             ui.until("the page's IMPORT on", |ui| enabled(ui, "import-run"));
             // By the keyboard: what a click lands on is what the end of this test looks at.
