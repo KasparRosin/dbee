@@ -935,9 +935,6 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut DatabaseForm, tool: &Tool, pi
         .buttons([Button::primary("Export", "dialog-ok"), Button::outline("Cancel", "dialog-cancel")])
         .enter_presses_main()
         .show(ctx);
-    if let Some(r) = &shown.text {
-        tags.tag_value_as("dialog-text", r, text.to_string(), true);
-    }
     let why_off = if form.chooses_database() && form.database.is_empty() {
         Some(CHOOSE_DATABASE.to_owned())
     } else if !form.whole && !form.ticked.contains(&true) {
@@ -945,13 +942,7 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut DatabaseForm, tool: &Tool, pi
     } else {
         says.off.clone().or_else(|| unfit.clone())
     };
-    for (button, r) in &shown.buttons {
-        let r = match (&why_off, button.tag) {
-            (Some(why), "dialog-ok") => r.clone().hint_disabled(why.as_str()),
-            _ => r.clone(),
-        };
-        tags.tag_value_as(button.tag, &r, button.label, button.enabled);
-    }
+    crate::dialogs::tagged_off(tags, &shown, &text, why_off.as_deref());
     let live = shown.buttons.first().is_some_and(|(b, _)| b.enabled);
     let enter = entered || shown.entered;
     if choose {

@@ -520,14 +520,8 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut ExportForm, pickers: &mut pic
         .buttons([Button::primary("Export", "dialog-ok"), Button::outline("Cancel", "dialog-cancel")])
         .enter_presses_main()
         .show(ctx);
-    if let Some(r) = &shown.text {
-        tags.tag_value_as("dialog-text", r, text.to_string(), true);
-    }
     let none_ticked = matches!(&form.target, Target::Tables { ticked, .. } if !ticked.contains(&true));
-    for (button, r) in &shown.buttons {
-        let r = if none_ticked && button.tag == "dialog-ok" { r.clone().hint_disabled(TICK_ONE) } else { r.clone() };
-        tags.tag_value_as(button.tag, &r, button.label, button.enabled);
-    }
+    crate::dialogs::tagged_off(tags, &shown, &text, none_ticked.then_some(TICK_ONE));
     let live = shown.buttons.first().is_some_and(|(b, _)| b.enabled);
     let enter = entered || shown.entered;
     if choose {

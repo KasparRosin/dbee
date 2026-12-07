@@ -61,6 +61,7 @@ use crate::automation::Tags;
 use crate::components::checkbox::Checkbox;
 use crate::components::dialog::{self, Button};
 use crate::components::input::{Field, Input};
+use crate::components::tooltip::Hint;
 use crate::components::toast::Kind;
 use crate::theme::{self, Text, Words};
 use crate::{DbeeApp, connections::tilde};
@@ -1315,12 +1316,21 @@ fn draw(ctx: &egui::Context, dialog: &mut Dialog, tags: &mut Tags) -> Act {
 }
 
 /// Tags what `shown` drew, its text (`text`, as plain words) and its buttons; the button pressed.
-fn tagged(tags: &mut Tags, shown: &dialog::Shown, text: impl std::fmt::Display) -> Option<usize> {
+pub(crate) fn tagged(tags: &mut Tags, shown: &dialog::Shown, text: impl std::fmt::Display) -> Option<usize> {
+    tagged_off(tags, shown, text, None)
+}
+
+/// [`tagged`], the OK button's hover saying `off` when it is off for that reason.
+pub(crate) fn tagged_off(tags: &mut Tags, shown: &dialog::Shown, text: impl std::fmt::Display, off: Option<&str>) -> Option<usize> {
     if let Some(r) = &shown.text {
         tags.tag_value_as("dialog-text", r, text.to_string(), true);
     }
     for (button, r) in &shown.buttons {
-        tags.tag_value_as(button.tag, r, button.label, button.enabled);
+        let r = match off {
+            Some(why) if button.tag == "dialog-ok" => r.clone().hint_disabled(why),
+            _ => r.clone(),
+        };
+        tags.tag_value_as(button.tag, &r, button.label, button.enabled);
     }
     shown.pressed
 }
