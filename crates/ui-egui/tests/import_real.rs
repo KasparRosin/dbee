@@ -434,6 +434,57 @@ fn a_key_whose_values_repeat_is_said_on_its_column() {
     assert_eq!(there.trim(), "0", "nothing made");
 }
 
+/// The `n`-th of DELIMITER's choices (Comma, Semicolon, Tab, Bar) picked, and frames until the
+/// page's read of it has ended, whatever its answer.
+fn choose_delimiter(ui: &mut Ui, n: usize) {
+    ui.click("import-delimiter");
+    ui.frame();
+    ui.click(&format!("import-delimiter-{n}"));
+    for _ in 0..3 {
+        ui.frame();
+    }
+    ui.until("the read ended", |ui| ui.document()["import"]["previewing"].is_null());
+    ui.frame();
+}
+
+/// Unarmed on pg14: a new table from a file of semicolons, read again as commas, then as
+/// semicolons: each read shows the columns that delimiter makes, and nothing is refused.
+#[test]
+fn a_new_tables_delimiter_changed_reads_the_file_again() {
+    let db = dbee_testkit::require_testdb!();
+    let t = families(db).remove(0);
+    let made = scratch_name(&t, "imp_new");
+    let mut ui = new_table_page(db, &t, &made, "a;b;c\n1;2;3\n");
+    assert_eq!(ui.value("newtable-columns")["columns"], json!(3), "read as semicolons");
+    for (n, delimiter, columns) in [(0, ",", 1), (1, ";", 3)] {
+        choose_delimiter(&mut ui, n);
+        let band = ui.tag("import-band").map(|b| b["value"].clone());
+        assert_eq!(band, None, "`{delimiter}`: nothing refused");
+        assert_eq!(ui.value("import-delimiter"), json!(delimiter), "read as `{delimiter}`");
+        assert_eq!(ui.value("newtable-columns")["columns"], json!(columns), "`{delimiter}`: {columns} columns");
+    }
+}
+
+/// Unarmed on pg14: a new table's file rewritten on disk with other column names and read again
+/// (Enter in FILE): each NAME is the engine's for the new header, not the old one's.
+#[test]
+fn a_file_read_again_with_other_names_takes_the_new_names() {
+    let db = dbee_testkit::require_testdb!();
+    let t = families(db).remove(0);
+    let made = scratch_name(&t, "imp_new");
+    let mut ui = new_table_page(db, &t, &made, "a,b\n1,2\n");
+    assert_eq!((ui.value("newtable-col-name-0"), ui.value("newtable-col-name-1")), (json!("a"), json!("b")));
+    let path = ui.home.home.join(format!("{}.csv", made.name));
+    std::fs::write(&path, "x,y\n1,2\n").unwrap();
+    ui.focus("import-file");
+    ui.key("Enter");
+    ui.until("the new header read", |ui| {
+        ui.document()["import"]["draft"]["newTable"]["columns"][0]["from"] == json!("x") && ui.document()["import"]["previewing"].is_null()
+    });
+    ui.frame();
+    assert_eq!((ui.value("newtable-col-name-0"), ui.value("newtable-col-name-1")), (json!("x"), json!("y")), "the new file's names");
+}
+
 /// Whether `made` is a table on `t`.
 fn exists(t: &TestTarget, made: &Made<'_>) -> bool {
     let (schema, name) = (made.schema, &made.name);

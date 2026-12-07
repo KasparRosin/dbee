@@ -487,13 +487,36 @@ fn a_done_import_closes_the_page_and_says_what_it_did() {
     ui.frame();
     ui.click("import-run");
     ui.until("the notice", |ui| ui.tag("notice").is_some());
-    assert_eq!(ui.value("notice"), json!("Imported 1,204 rows into orders: 1,084 added, 120 skipped."));
+    assert_eq!(ui.value("notice"), json!("Imported 1,084 rows into orders: 1,084 added, 120 skipped, already there."));
     ui.frame();
     assert!(import_tabs(&mut ui).is_empty(), "the page closed");
     let d = ui.document();
     let active = d["tabs"].as_array().and_then(|t| t.iter().find(|t| t["id"] == d["active"]).cloned());
     let title = active.map(|t| t["title"].clone()).unwrap_or_default();
     assert!(title.as_str().is_some_and(|t| t.ends_with("orders")), "the table's tab came forward: {title}");
+}
+
+/// An import that ends with the engine's warnings (armed), into a table and into a new table: the
+/// notice lists each warning and stays until closed, well past a notice's few seconds.
+#[test]
+fn a_done_imports_warnings_are_shown_and_stay() {
+    let db = dbee_testkit::require_testdb!();
+    for preview in ["table", "newTable"] {
+        let mut ui = if preview == "table" { page_with(db, json!("table")) } else { new_table_page(db) };
+        ui.execute(
+            "test.fakeTransfer",
+            json!({ "preview": preview, "ms": 300, "stepMs": 100, "rows": 3, "total": 3, "warnings": ["sequenceNotAdvanced"] }),
+        );
+        if preview == "table" {
+            ui.click("import-same-key-skip");
+            ui.frame();
+        }
+        ui.click("import-run");
+        ui.until("the notice", |ui| ui.tag("notice").is_some_and(|n| n["value"].as_str().is_some_and(|v| !v.starts_with("Importing"))));
+        assert_eq!(ui.value("notice-warnings"), json!(["sequenceNotAdvanced"]), "{preview}: the engine's warning is on the notice");
+        ui.frames_while(|_| true, 10.0, |_, _| {});
+        assert!(ui.tag("notice").is_some(), "{preview}: a notice with a warning stays until closed");
+    }
 }
 
 /// An import that fails (armed): the page stays with the band `Nothing was imported` and the
@@ -511,6 +534,32 @@ fn a_failed_import_says_nothing_was_imported_on_the_page() {
     assert_eq!(import_tabs(&mut ui).len(), 1, "the page stays");
     assert!(enabled(&mut ui, "import-run"), "IMPORT is back");
     assert!(ui.tag("notice").is_none(), "no toast while the page is the active tab");
+}
+
+/// An import that fails (armed) while another tab is in front: its notice says the engine's
+/// words, as the page's band does, not words of its own.
+#[test]
+fn a_failed_import_behind_another_tab_says_the_engines_words() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = page_with(db, json!("table"));
+    let page = import_tabs(&mut ui)[0]["id"].clone();
+    let d = ui.document();
+    let other = d["tabs"].as_array().and_then(|t| t.iter().find(|t| t["id"] != page).map(|t| t["id"].clone())).unwrap_or_default();
+    ui.execute("test.fakeTransfer", json!({ "preview": "table", "ms": 600, "fail": { "code": "server", "afterMs": 400 } }));
+    ui.click("import-same-key-skip");
+    ui.frame();
+    ui.click("import-run");
+    ui.frame();
+    ui.execute("tab.activate", json!({ "tab": other }));
+    ui.until("the notice", |ui| ui.tag("notice").is_some_and(|n| n["value"].as_str().is_some_and(|v| v.contains("failed"))));
+    let said = ui.value("notice");
+    ui.execute("tab.activate", json!({ "tab": page }));
+    ui.until("the band", |ui| ui.tag("import-band").is_some());
+    let band = ui.value("import-band")["message"].as_str().unwrap_or_default().to_owned();
+    assert!(
+        !band.is_empty() && said.as_str().is_some_and(|s| s.contains(band.trim_end_matches('.'))),
+        "the notice {said} says the engine's words: {band}"
+    );
 }
 
 /// After a failed import, a choice that reads the preview again ends the run's band: what the

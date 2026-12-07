@@ -22,7 +22,8 @@
 //! Automation ids: `import-file`, `import-choose`, `import-facts` (value: the facts),
 //! `import-encoding` (shown when the file is not read as UTF-8; value: the param, or null while a
 //! file that is not UTF-8 waits for a choice) and, while its list is open, `import-encoding-<param>`,
-//! `import-delimiter`, `import-decimal`, `import-dates` (values: the param), `import-note` (value:
+//! `import-delimiter` (and, while its list is open, `import-delimiter-<n>` for the n-th of Comma,
+//! Semicolon, Tab, Bar), `import-decimal`, `import-dates` (values: the param), `import-note` (value:
 //! the line), `import-match-by-name`, `import-band` (value `{heading, message}`), `import-grid`
 //! (value `{rows, columns, dimmed}`), `import-from-<n>` for the table's n-th column (value `{table,
 //! from, index, generated, needsValue}`) and, while its list is open, `import-from-<n>-file-<file
@@ -845,8 +846,10 @@ fn read_as_pair(ui: &mut egui::Ui, id: TabId, pair: ReadAs, draft: &ImportDraft,
             let words = DELIMITERS.iter().find(|d| d.0 == now).map_or_else(|| format!("Other  {now}"), |d| d.1.to_owned());
             let mut chosen = None;
             let r = Dropdown::new(("import-delimiter", id.0), &words).width(DELIMITER_W).show(ui, |ui| {
-                for (c, w) in DELIMITERS {
-                    if ui.add(Item::new(w).choice(Some(c == now))).clicked() {
+                for (i, (c, w)) in DELIMITERS.into_iter().enumerate() {
+                    let item = ui.add(Item::new(w).choice(Some(c == now)));
+                    tags.tag(&format!("import-delimiter-{i}"), &item);
+                    if item.clicked() {
                         chosen = Some(c);
                         ui.close();
                     }
@@ -1646,8 +1649,11 @@ mod tests {
         let done = json!({ "rows": 1204, "inserted": 1180, "updated": 24, "skipped": 0 });
         assert_eq!(imported(&done, "prices", true).to_string(), "Imported 1,204 rows into prices: 1,180 added, 24 updated.");
         assert_eq!(imported(&done, "prices", false), Words::from("Imported 1,204 rows into ").name("prices").plain("."));
+        // `rows` counts the rows skipped too: only what was written is said imported.
         let one = json!({ "rows": 1, "inserted": 0, "updated": 0, "skipped": 1 });
-        assert_eq!(imported(&one, "prices", true).to_string(), "Imported 1 row into prices: 0 added, 1 skipped.");
+        assert_eq!(imported(&one, "prices", true).to_string(), "Imported 0 rows into prices: 1 skipped, already there.");
+        let mixed = json!({ "rows": 5, "inserted": 2, "updated": 1, "skipped": 2 });
+        assert_eq!(imported(&mixed, "prices", true).to_string(), "Imported 3 rows into prices: 2 added, 1 updated, 2 skipped, already there.");
     }
 
     /// A failure's words drop their own `Nothing was imported.`, which the band's heading says.
