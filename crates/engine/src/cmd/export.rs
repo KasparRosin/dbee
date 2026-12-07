@@ -965,7 +965,7 @@ pub(crate) fn not_a_device(part: String) -> String {
 }
 
 /// FNV-1a, 64 bits, over `parts` one after another: a hash that is the same in every build.
-fn fnv1a(parts: &[&[u8]]) -> u64 {
+pub(crate) fn fnv1a(parts: &[&[u8]]) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for b in parts.iter().flat_map(|p| p.iter()) {
         h ^= u64::from(*b);

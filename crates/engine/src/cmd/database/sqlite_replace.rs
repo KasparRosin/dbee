@@ -557,13 +557,8 @@ async fn said(conn: &dyn Connection, objects: &[Object], made: &[Made], settings
         counts.push(rows(conn, &sql).await?.first().and_then(|r| r.first().cloned()).unwrap_or_default());
     }
     let text = serde_json::to_string(&out).unwrap_or_default();
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     let rest = format!("\n{}:{}:{}\n{version}\n{}", stamp.bytes, stamp.hash, stamp.modified, counts.join(","));
-    for b in text.bytes().chain(rest.bytes()) {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x0100_0000_01b3);
-    }
-    out.token = format!("{h:016x}");
+    out.token = format!("{:016x}", crate::cmd::export::fnv1a(&[text.as_bytes(), rest.as_bytes()]));
     Ok(out)
 }
 

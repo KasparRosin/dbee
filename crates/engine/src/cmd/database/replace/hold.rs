@@ -98,12 +98,7 @@ static KEPT: std::sync::Mutex<Vec<Replaces>> = std::sync::Mutex::new(Vec::new())
 pub(in crate::cmd::database) fn sealed(mut r: Replaces) -> Replaces {
     r.token = String::new();
     let text = serde_json::to_string(&r).unwrap_or_default();
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in text.bytes() {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x0100_0000_01b3);
-    }
-    r.token = format!("{h:016x}");
+    r.token = format!("{:016x}", crate::cmd::export::fnv1a(&[text.as_bytes()]));
     r
 }
 
