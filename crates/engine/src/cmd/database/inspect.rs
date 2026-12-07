@@ -219,8 +219,8 @@ pub(super) fn inspect_file(s: &mut Session, params: &crate::Json) -> Result<Outc
         let (said, r) = match read {
             Ok(read) => {
                 let said = match sqlite {
-                    Some((driver, db, allowed)) if read.kind == Kind::SqliteSql => {
-                        super::sqlite_replace::inspect(driver, db, allowed, path.clone(), &read).await
+                    Some((driver, db, allowed)) if read.kind == Kind::SqliteSql && !read.data_only => {
+                        super::sqlite_replace::inspect(driver, db, allowed, path.clone(), read.compressed).await
                     }
                     _ => None,
                 };

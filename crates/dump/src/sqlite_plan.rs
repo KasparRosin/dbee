@@ -7,7 +7,6 @@ use std::io::{BufReader, ErrorKind, Read};
 use std::path::Path;
 
 use dbee_sql::Dialect;
-use dbee_sql::dumpfilter::Verdict;
 use dbee_sql::dumpfilter::sqlite::{Touch, touch};
 use dbee_sql::splitter::{Piece, Splitter};
 
@@ -35,17 +34,6 @@ pub struct SqliteFile {
     pub settings: Vec<(String, String)>,
     /// The file as it was read.
     pub stamp: Stamp,
-    /// The first statement the SQLite allowlist refuses, which ends any import of the file.
-    pub refused: Option<Refused>,
-}
-
-/// A statement of the file the SQLite allowlist refuses: the line it starts on, its first words
-/// and why.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Refused {
-    pub line: u64,
-    pub statement: String,
-    pub why: String,
 }
 
 /// The file as it was read: its length, its modification time and a hash of its bytes (FNV-1a,
@@ -137,11 +125,6 @@ fn read(mut r: impl Read) -> Result<SqliteFile, String> {
 fn take(split: &mut Splitter, out: &mut SqliteFile) -> Result<(), String> {
     while let Some(piece) = split.next_piece().map_err(|e| e.to_string())? {
         let Piece::Statement(st) = piece else { continue };
-        if out.refused.is_none()
-            && let Verdict::Refuse { why } = dbee_sql::dumpfilter::sqlite::statement(&st)
-        {
-            out.refused = Some(Refused { line: st.line, statement: crate::exec::statement_head(&st.text), why });
-        }
         match touch(&st) {
             Touch::Creates { kind, name, on } => {
                 if out.made.len() >= OBJECTS_MAX {

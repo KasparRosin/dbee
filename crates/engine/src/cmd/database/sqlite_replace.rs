@@ -144,12 +144,11 @@ async fn run(
     };
     let brings = brings.map_err(|os| read_failed(plan.path.clone(), os))?;
     let tables: HashSet<String> = brings.made.iter().filter(|m| m.kind == "table").map(|m| m.name.clone()).collect();
-    if let Some((table, what)) = outside_of(&brings) {
-        return Err(outside(&table, &what));
+    if let Some(t) = brings.fills.iter().find(|t| !tables.contains(*t) && !OWN_TABLES.contains(&t.as_str())) {
+        return Err(outside(t, "fills"));
     }
-    // Refused here, as the run would refuse it, before the database is read or changed.
-    if let Some(r) = brings.refused {
-        return Err(exec_failed(exec::ExecError::Refused { why: r.why, line: r.line, statement: r.statement }, &plan.path, made_by));
+    if let Some(m) = brings.made.iter().find(|m| m.on.as_ref().is_some_and(|on| !tables.contains(on) && !views_of(&brings.made).contains(on))) {
+        return Err(outside(m.on.as_deref().unwrap_or_default(), &format!("makes the {} {} on", m.kind, m.name)));
     }
     if stop.is_set() {
         return Err(cancelled());
@@ -202,18 +201,6 @@ const OWN_TABLES: [&str; 2] = ["sqlite_sequence", "sqlite_stat1"];
 
 fn views_of(made: &[Made]) -> HashSet<String> {
     made.iter().filter(|m| m.kind == "view").map(|m| m.name.clone()).collect()
-}
-
-/// A table the file reaches but does not make, and how it reaches it: one it fills (SQLite's own
-/// tables aside), or one an index or a trigger of it is on.
-fn outside_of(brings: &sqlite_plan::SqliteFile) -> Option<(String, String)> {
-    let tables: HashSet<&str> = brings.made.iter().filter(|m| m.kind == "table").map(|m| m.name.as_str()).collect();
-    if let Some(t) = brings.fills.iter().find(|t| !tables.contains(t.as_str()) && !OWN_TABLES.contains(&t.as_str())) {
-        return Some((t.clone(), "fills".to_owned()));
-    }
-    let views = views_of(&brings.made);
-    let m = brings.made.iter().find(|m| m.on.as_ref().is_some_and(|on| !tables.contains(on.as_str()) && !views.contains(on)))?;
-    Some((m.on.clone().unwrap_or_default(), format!("makes the {} {} on", m.kind, m.name)))
 }
 
 /// The refusal of a file that reaches `table`, which it does not make.
@@ -520,11 +507,8 @@ pub(super) struct Said {
     /// The settings of the whole database the file sets, each with the database's value now
     /// and whether the replace applies it.
     settings: Vec<Setting>,
-    /// Why the replace would be refused, when it would: more rows of the database reference
-    /// nothing than the replace compares (`fixForeignKeys`); or the replace refuses the file
-    /// whatever the database holds, said as the replace's error code and message (`dumpRefused`:
-    /// it reaches a table it does not make, or a statement is not allowed; `dumpIncomplete`;
-    /// `file`): the database is then not read and the lists are empty.
+    /// Why the replace would be refused whatever the file holds, when it would: more rows of the
+    /// database reference nothing than the replace compares (`fixForeignKeys`).
     blocked: Option<Words>,
     /// A hash of everything above, of the file as it was read (its length, modification time
     /// and bytes), of the database's schema version and of the row count of each table in
@@ -617,36 +601,8 @@ async fn settings_of(conn: &dyn Connection, file: &[(String, String)], whole: bo
 /// `database.inspectFile`'s `replaces` for the SQLite dump at `path` and the SQLite database
 /// `db`, read in one read transaction of a connection of its own; `None` when the file or the
 /// database cannot be read (the replace itself then says why).
-pub(super) async fn inspect(
-    driver: Arc<dyn Driver>,
-    db: PathBuf,
-    allowed: Option<Vec<PathBuf>>,
-    path: PathBuf,
-    facts: &inspect::Inspected,
-) -> Option<Said> {
-    // A file the replace refuses whatever the database holds, checked as the replace checks it
-    // before it reads the database: said at once in the replace's own words, with a token that
-    // lets the replace say them.
-    let made_by = match super::sqlite_import::check_file(facts) {
-        Ok((_, made_by)) => made_by,
-        Err(e) => return Some(refused_said(&e, Stamp::default())),
-    };
-    let (file, compressed) = (path.clone(), facts.compressed);
-    let brings = match tokio::task::spawn_blocking(move || sqlite_file(&file, compressed)).await {
-        Ok(Ok(brings)) => brings,
-        Ok(Err(os)) => return Some(refused_said(&read_failed(path, os), Stamp::default())),
-        Err(e) => return Some(refused_said(&read_failed(path, e.to_string()), Stamp::default())),
-    };
-    let refusal = match (outside_of(&brings), &brings.refused) {
-        (Some((table, what)), _) => Some(outside(&table, &what)),
-        (None, Some(r)) => {
-            Some(exec_failed(exec::ExecError::Refused { why: r.why.clone(), line: r.line, statement: r.statement.clone() }, &path, made_by))
-        }
-        (None, None) => None,
-    };
-    if let Some(e) = refusal {
-        return Some(refused_said(&e, brings.stamp));
-    }
+pub(super) async fn inspect(driver: Arc<dyn Driver>, db: PathBuf, allowed: Option<Vec<PathBuf>>, path: PathBuf, compressed: bool) -> Option<Said> {
+    let brings = tokio::task::spawn_blocking(move || sqlite_file(&path, compressed)).await.ok()?.ok()?;
     let conn = connect(driver.as_ref(), &db, allowed.as_deref()).await.ok()?;
     let read = async {
         conn.import_statement(b"BEGIN").await.map_err(|e| db_failed(&e))?;
@@ -657,19 +613,6 @@ pub(super) async fn inspect(
     let _ = conn.import_statement(b"ROLLBACK").await;
     conn.close().await;
     read.ok()
-}
-
-/// [`Said`] of a file the replace refuses with `e` whatever the database holds: `blocked` is
-/// `e`'s code and message, and the token a hash of them and of the file as it was read.
-fn refused_said(e: &EngineError, stamp: Stamp) -> Said {
-    let why = Words::new(e.code(), e.to_string());
-    let rest = format!("{}\n{}\n{}:{}:{}", why.code, why.message, stamp.bytes, stamp.hash, stamp.modified);
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in rest.bytes() {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x0100_0000_01b3);
-    }
-    Said { blocked: Some(why), token: format!("{h:016x}"), ..Said::default() }
 }
 
 /// `replaceRefused` `inspectFirst`: a replace called without `confirmed` (or with an empty one); it
