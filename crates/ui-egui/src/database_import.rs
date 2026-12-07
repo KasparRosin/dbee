@@ -1541,11 +1541,13 @@ fn page_by_parts(ui: &egui::Ui, parts: &[egui::Rect], gap: f32) {
         return;
     }
     let view = ui.clip_rect();
-    let fits = |p: &&egui::Rect| p.height() >= 1.0 && p.height() <= view.height();
+    // egui rounds each edge of a part to a 32nd of a point, so a part laid out exactly as tall
+    // as the view can measure up to that much taller: it still fits.
+    let fits = |p: &&egui::Rect| p.height() >= 1.0 && p.height() <= view.height() + egui::emath::GUI_ROUNDING;
     // egui scrolls to whole pixels: a part nearly as tall as the view, paged to with the whole
     // gap beyond it, could end past the other edge by more than a pixel. Half the room on each
     // side leaves it at most half a pixel past either edge.
-    let beyond = |p: &egui::Rect| gap.min((view.height() - p.height()) / 2.0);
+    let beyond = |p: &egui::Rect| gap.min((view.height() - p.height()) / 2.0).max(0.0);
     // A part that ends within a pixel of the edge is whole in view: paging to it again would
     // leave the view where it is, and Page Down would never get past it.
     let down = parts.iter().filter(fits).find(|p| p.top() > view.top() && p.bottom() > view.bottom() + PIXEL);
