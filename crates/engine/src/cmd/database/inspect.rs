@@ -345,7 +345,8 @@ async fn finish(
 }
 
 /// What a replace with the file of rows at `path` would empty in `schema` (else the
-/// connection's current schema), and the triggers, rules and policies on those tables; `None`
+/// connection's current schema), the triggers, rules and policies on those tables, and in
+/// `refused` the foreign keys of other tables that refuse the replace; `None`
 /// when the file or the catalog cannot be read (the replace itself then says why).
 pub(super) async fn replaces(conn: &dyn Connection, path: &std::path::Path, compressed: bool, schema: Option<String>) -> Option<Replaces> {
     let file = path.to_owned();
@@ -363,7 +364,9 @@ pub(super) async fn replaces(conn: &dyn Connection, path: &std::path::Path, comp
         return Some(Replaces { schema, tables, rows_of, ..Replaces::default() });
     }
     let code = users_code(conn, &set).await?;
-    Some(Replaces { schema, tables, rows_of, ..code })
+    // The keys the replace refuses for, every one by name, as the replace itself reads them.
+    let keys = super::replace::outside_keys(conn, &set).await.ok()?;
+    Some(Replaces { schema, tables, rows_of, refused: (!keys.is_empty()).then_some(keys), ..code })
 }
 
 /// What a replace with the whole dump at `path` would drop and make again, which of it the

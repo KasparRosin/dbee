@@ -488,7 +488,9 @@ fn what_to_do(code: &str) -> &'static str {
         "checkTable" => "Choose the schema that has the file's tables as SCHEMA, or import the file into a new database.",
         "dropRule" => "Drop the rule first, or import the file into a new database.",
         "checkSequence" => "Choose the schema that has the sequence as SCHEMA, or remove the file's setval line for it.",
-        "fillReferencingTables" => "Export the referencing tables' rows too and import them together, or empty those tables first.",
+        "fillReferencingTables" => {
+            "Export the referencing tables' rows into the same file and import them together, or drop those foreign keys first."
+        }
         "rowsKept" => "Disable the trigger that keeps the rows, import again, then enable it.",
         "exportDependents" => "Export those objects together with the rest, or drop them first; then inspect the file again.",
         "importIntoNew" => "Import the file into a new database instead.",
@@ -571,8 +573,29 @@ async fn no_rules(conn: &dyn Connection, set: &[Rel]) -> Result<(), Failed> {
 /// Refuses when a foreign key from a table outside `set`, in any schema, references a relation
 /// of it, an ancestor of one (a key on a partitioned table reaches its partitions' rows) or a
 /// partition of one: the DELETE would fail on it or, with `ON DELETE CASCADE` or `SET NULL`,
-/// change that table's rows too.
+/// change that table's rows too. The refusal names every such key (at most 100).
 async fn no_outside_keys(conn: &dyn Connection, set: &[Rel]) -> Result<(), Failed> {
+    let objects = outside_keys(conn, set).await?;
+    if objects.is_empty() {
+        return Ok(());
+    }
+    let named: Vec<String> =
+        objects.iter().take(5).map(|o| format!("{}.{} (on {})", o.schema.as_deref().unwrap_or_default(), o.name, o.depends_on)).collect();
+    let more = match objects.len().saturating_sub(named.len()) {
+        0 => String::new(),
+        n => format!(" and {n} more"),
+    };
+    let (keys, they) = if objects.len() == 1 { ("The foreign key", "references a table") } else { ("The foreign keys", "reference tables") };
+    let why = format!(
+        "{keys} {}{more} {they} whose rows the file replaces: a file of rows replaces only tables no other table references",
+        named.join(", ")
+    );
+    Err(refused(objects, "fillReferencingTables", why))
+}
+
+/// The foreign keys that [`no_outside_keys`] refuses, each as `{kind: "foreignKey", schema,
+/// name: "<table>.<key>", dependsOn: "<schema>.<table>"}`, at most 100.
+pub(super) async fn outside_keys(conn: &dyn Connection, set: &[Rel]) -> Result<Vec<Dependent>, Failed> {
     let list = oid_list(set)?;
     let sql = format!(
         "SELECT con.conname::text, cn.nspname::text, cl.relname::text, pn.nspname::text || '.' || pl.relname::text \
@@ -595,14 +618,7 @@ async fn no_outside_keys(conn: &dyn Connection, set: &[Rel]) -> Result<(), Faile
         })
         .collect();
     objects.dedup();
-    let Some(one) = objects.first() else { return Ok(()) };
-    let why = format!(
-        "The foreign key {}.{} references {}, whose rows the file replaces: a file of rows replaces only tables no other table references",
-        one.schema.as_deref().unwrap_or_default(),
-        one.name,
-        one.depends_on
-    );
-    Err(refused(objects, "fillReferencingTables", why))
+    Ok(objects)
 }
 
 /// A foreign key between two relations whose rows go (or of one onto itself).

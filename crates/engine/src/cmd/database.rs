@@ -595,7 +595,8 @@ pub struct Lost {
     pub kind: String,
     /// `schema.name`.
     pub object: String,
-    /// Its owner now.
+    /// Its owner now, when that is not the importing account (the replace makes it again owned
+    /// by that account); empty when the importing account owns it already.
     pub owner: String,
     /// Its grants beyond its owner's, each `<role> <privilege>` (`PUBLIC SELECT`); a grant on one
     /// of a table's columns as `<role> <privilege> (<column>)`.
