@@ -520,6 +520,18 @@ fn a_key_value_missing_far_into_the_file_names_its_row_and_leaves_no_table() {
             ui.document()["import"]["draft"]["newTable"]["columns"][0]["key"] == json!(true) && ui.document()["import"]["previewing"].is_null()
         });
         ui.frame();
+        // A file not read whole: `code` was suggested TEXT before it was the key, and MySQL and
+        // MariaDB take a key only on a sized type, so it is given one from the list.
+        if matches!(t.kind(), Kind::MySql | Kind::MariaDb) {
+            ui.click("newtable-col-type-0");
+            ui.frame();
+            ui.click("newtable-col-type-0-VARCHAR(255)");
+            ui.until("the key's sized type", |ui| {
+                ui.document()["import"]["draft"]["newTable"]["columns"][0]["type"] == json!("VARCHAR(255)")
+                    && ui.document()["import"]["previewing"].is_null()
+            });
+            ui.frame();
+        }
         assert!(ui.tag("newtable-col-problem-0").is_none(), "{at}: every key there in the file read");
         ui.click("import-run");
         ui.until("the band", |ui| ui.tag("import-band").is_some_and(|t| t["value"]["heading"] == json!("Nothing was imported")));
