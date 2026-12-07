@@ -633,6 +633,108 @@ fn database_export_keeps_its_warnings() {
     assert_eq!(codes(&s.inspect()["lastTransfer"]), ["contentlessFullText"]);
 }
 
+/// The `sqlite3` shell's output of `command` on `db`.
+fn sqlite_shell(sqlite3: &Path, db: &Path, command: &str) -> String {
+    let out = std::process::Command::new(sqlite3).arg(db).arg(command).output().unwrap();
+    assert!(out.status.success(), "{command}: {}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// `file` read by the `sqlite3` shell into the new database `db`.
+fn sqlite_load(sqlite3: &Path, db: &Path, file: &Path) {
+    let status = std::process::Command::new(sqlite3).arg(db).stdin(std::fs::File::open(file).unwrap()).status().unwrap();
+    assert!(status.success(), "{} did not load", file.display());
+}
+
+/// p, q and other, each with an AUTOINCREMENT counter; an index and a trigger on q and on other,
+/// a view on p, statistics, and both settings of the whole database.
+const PICKED_FROM: &str = "CREATE TABLE p(id INTEGER PRIMARY KEY AUTOINCREMENT, a TEXT);
+    CREATE TABLE q(id INTEGER PRIMARY KEY AUTOINCREMENT, b TEXT);
+    CREATE TABLE other(id INTEGER PRIMARY KEY AUTOINCREMENT, c TEXT);
+    CREATE INDEX q_b ON q(b);
+    CREATE INDEX other_c ON other(c);
+    CREATE TRIGGER q_up AFTER UPDATE OF b ON q BEGIN UPDATE q SET b = upper(new.b) WHERE id = new.id; END;
+    CREATE TRIGGER other_up AFTER UPDATE OF c ON other BEGIN UPDATE other SET c = upper(new.c) WHERE id = new.id; END;
+    CREATE VIEW p_view AS SELECT * FROM p;
+    INSERT INTO p(a) VALUES ('p1'), ('p2');
+    INSERT INTO q(b) VALUES ('q1');
+    INSERT INTO other(c) VALUES ('o1'), ('o2'), ('o3');
+    ANALYZE;
+    PRAGMA user_version = 7;
+    PRAGMA application_id = 9;";
+
+/// A SQLite export of picked tables holds them, their rows, indexes, triggers, AUTOINCREMENT
+/// counters and statistics, and nothing else: no other table, no view, and neither setting of the
+/// whole database, which a file of some tables does not carry. Read into a new database by the
+/// `sqlite3` shell, it makes exactly that; the answer counts the tables written.
+#[test]
+fn sqlite_export_of_picked_tables_holds_only_them() {
+    let sqlite3 = require_tool!(dbee_testkit::on_path("sqlite3"), "sqlite3");
+    let file = sqlite_file(&sqlite3, "picked", PICKED_FROM);
+    let mut s = sqlite_session(&file);
+    let _ = std::fs::remove_file(&file);
+    let path = out_dir(&s).join("picked.sql");
+    let tables = json!([{ "schema": "main", "table": "p" }, { "schema": "main", "table": "q" }]);
+    let done =
+        s.run_blocking("database.export", json!({ "path": path, "tables": tables }), T).unwrap_or_else(|e| panic!("{e} [{}] {}", e.code(), e.data()));
+    let text = std::fs::read_to_string(&path).unwrap();
+    for absent in ["other", "p_view", "user_version", "application_id"] {
+        assert!(!text.contains(absent), "{absent} in the file:\n{text}");
+    }
+    assert!(text.ends_with(&format!("COMMIT;\n{}\n", dbee_transfer::sqlite_db::TRAILER)), "{text}");
+    assert_eq!(done["tables"], json!(2), "{done}");
+    let back = out_dir(&s).join("picked.sqlite");
+    sqlite_load(&sqlite3, &back, &path);
+    assert_eq!(
+        sqlite_shell(&sqlite3, &back, "SELECT type || ' ' || name FROM sqlite_schema ORDER BY 1"),
+        "index q_b\ntable p\ntable q\ntable sqlite_sequence\ntable sqlite_stat1\ntrigger q_up\n"
+    );
+    assert_eq!(sqlite_shell(&sqlite3, &back, "SELECT group_concat(a) FROM p; SELECT group_concat(b) FROM q"), "p1,p2\nq1\n");
+    assert_eq!(sqlite_shell(&sqlite3, &back, "SELECT name || '=' || seq FROM sqlite_sequence ORDER BY name"), "p=2\nq=1\n");
+    // ANALYZE gives a table without an index a row too: the picked tables' rows, not other's.
+    assert_eq!(sqlite_shell(&sqlite3, &back, "SELECT count(*) FROM sqlite_stat1 WHERE tbl = 'other'"), "0\n");
+    assert_eq!(sqlite_shell(&sqlite3, &back, "SELECT count(*) FROM sqlite_stat1 WHERE tbl = 'q' AND idx = 'q_b'"), "1\n");
+    assert_eq!(sqlite_shell(&sqlite3, &back, "PRAGMA user_version; PRAGMA application_id"), "0\n0\n");
+}
+
+/// A picked virtual table is written with its rows, and its shadow tables come with it (its
+/// `CREATE VIRTUAL TABLE` makes them); a picked shadow table writes the virtual table it belongs
+/// to. A picked table the database does not have is `badParams` by its name, and no file is made.
+#[test]
+fn sqlite_export_of_a_picked_virtual_table_and_of_a_missing_one() {
+    let sqlite3 = require_tool!(dbee_testkit::on_path("sqlite3"), "sqlite3");
+    let file = sqlite_file(
+        &sqlite3,
+        "picked_vt",
+        "CREATE VIRTUAL TABLE docs USING fts5(body); INSERT INTO docs VALUES ('hello'), ('world'); \
+         CREATE TABLE t(a); INSERT INTO t VALUES (1);",
+    );
+    let mut s = sqlite_session(&file);
+    let _ = std::fs::remove_file(&file);
+    for (n, picked) in ["docs", "docs_content"].into_iter().enumerate() {
+        let path = out_dir(&s).join(format!("vt{n}.sql"));
+        let tables = json!([{ "schema": "main", "table": picked }]);
+        let done = s
+            .run_blocking("database.export", json!({ "path": path, "tables": tables }), T)
+            .unwrap_or_else(|e| panic!("{picked}: {e} [{}] {}", e.code(), e.data()));
+        assert_eq!(done["tables"], json!(1), "{picked}: {done}");
+        let back = out_dir(&s).join(format!("vt{n}.sqlite"));
+        sqlite_load(&sqlite3, &back, &path);
+        assert_eq!(
+            sqlite_shell(&sqlite3, &back, "SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'docs\\_%' ESCAPE '\\'"),
+            "docs\n",
+            "{picked}"
+        );
+        assert_eq!(sqlite_shell(&sqlite3, &back, "SELECT group_concat(body) FROM docs WHERE docs MATCH 'hello OR world'"), "hello,world\n", "{picked}");
+    }
+    let path = out_dir(&s).join("missing.sql");
+    let tables = json!([{ "schema": "main", "table": "docs" }, { "schema": "main", "table": "nowhere" }]);
+    let e = s.run_blocking("database.export", json!({ "path": path, "tables": tables }), T).unwrap_err();
+    assert_eq!(e.code(), "badParams", "{e} {}", e.data());
+    assert!(e.to_string().contains("nowhere"), "{e}");
+    assert!(!path.exists(), "no file");
+}
+
 /// A file or a folder at the destination is answered in the same words by the table, query and
 /// database exports: one question for a file there, one error for a folder.
 #[test]

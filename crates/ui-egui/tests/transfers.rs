@@ -1206,6 +1206,35 @@ fn a_sqlite_database_exports_for_real_from_the_dialog() {
     );
 }
 
+/// Unarmed, SCOPE TABLES on a SQLite database with only `customers` ticked: the file makes
+/// `customers` with every row, and neither `orders`, its index nor the view, and ends as a
+/// complete dump does.
+#[test]
+fn a_sqlite_export_of_ticked_tables_writes_only_them_for_real() {
+    let _db = dbee_testkit::require_testdb!();
+    let mut ui = Ui::fresh(egui::vec2(1400.0, 900.0));
+    let file = small_sqlite(&ui.home.home.join("files"));
+    ui.execute("connection.openFile", json!({ "path": file }));
+    ui.until("the workspace", |ui| ui.inspect()["screen"] == "workspace");
+    menu(&mut ui, "File", "database.export");
+    ui.until("the database export's dialog", |ui| ui.tag("dialog-file").is_some());
+    ui.click("dialog-scope-tables");
+    ui.frame();
+    let customers = drawn_tables(&mut ui).into_iter().find(|t| t.ends_with("customers")).expect("customers listed");
+    ui.click(&format!("dialog-tables-row-{customers}"));
+    ui.frame();
+    assert!(ui.value("dialog-tables-count").as_str().is_some_and(|c| c.starts_with("1 of ")), "one ticked");
+    let path = ui.home.home.join("ticked.sql");
+    type_file(&mut ui, &path);
+    ui.until("EXPORT on", |ui| enabled(ui, "dialog-ok"));
+    ui.click("dialog-ok");
+    ui.until("the notice", |ui| ui.tag("notice").is_some());
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains("CREATE TABLE customers") && text.contains("'Customer 300'"), "customers and its rows");
+    assert!(!text.contains("orders"), "nothing of orders, its index or the view:\n{}", &text[..text.len().min(600)]);
+    assert!(text.ends_with("COMMIT;\n-- dbee SQLite dump complete\n"), "{:?}", &text[text.len().saturating_sub(80)..]);
+}
+
 /// A small SQLite database of the test's own, `dir/small.sqlite`: `customers` (300 rows, `Customer
 /// 1` to `Customer 300`, one name past ASCII), `orders` (600 rows) with a foreign key to it and an
 /// index, and the view `big_orders`. A whole-database test exports and imports it in a few
