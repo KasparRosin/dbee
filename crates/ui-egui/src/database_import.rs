@@ -1193,10 +1193,14 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut ImportForm, pickers: &mut pic
     }
 }
 
-/// Whether `rect` lies whole in the part of `ui` the user sees: a sizing pass, which draws
-/// nothing, never counts, nor does a part of no height.
+/// How far a part may pass the view's edge and still be whole in view: egui scrolls to whole
+/// pixels, so a part paged to the edge can end a fraction past it.
+const PIXEL: f32 = 1.0;
+
+/// Whether `rect` lies whole in the part of `ui` the user sees, to within [`PIXEL`]: a sizing
+/// pass, which draws nothing, never counts, nor does a part of no height.
 fn seen(ui: &egui::Ui, rect: egui::Rect) -> bool {
-    rect.height() >= 1.0 && !ui.is_sizing_pass() && ui.is_visible() && ui.clip_rect().intersect(ui.ctx().content_rect()).contains_rect(rect)
+    rect.height() >= 1.0 && !ui.is_sizing_pass() && ui.is_visible() && ui.clip_rect().intersect(ui.ctx().content_rect()).expand(PIXEL).contains_rect(rect)
 }
 
 /// Scrolls the dialog's body so that `whole` is in view with a gap below it, and as much above it
@@ -1364,8 +1368,10 @@ fn page_by_parts(ui: &egui::Ui, parts: &[egui::Rect]) {
     }
     let view = ui.clip_rect();
     let fits = |p: &&egui::Rect| p.height() >= 1.0 && p.height() + FIELD_GAP <= view.height();
-    let down = parts.iter().filter(fits).find(|p| p.top() > view.top() && p.bottom() > view.bottom());
-    let up = parts.iter().filter(fits).rev().find(|p| p.bottom() < view.bottom() && p.top() < view.top());
+    // A part that ends within a pixel of the edge is whole in view: paging to it again would
+    // leave the view where it is, and Page Down would never get past it.
+    let down = parts.iter().filter(fits).find(|p| p.top() > view.top() && p.bottom() > view.bottom() + PIXEL);
+    let up = parts.iter().filter(fits).rev().find(|p| p.bottom() < view.bottom() && p.top() < view.top() - PIXEL);
     if let Some(p) = down
         && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::PageDown))
     {
