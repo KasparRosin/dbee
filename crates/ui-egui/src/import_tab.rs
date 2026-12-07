@@ -1237,20 +1237,17 @@ pub(crate) fn ended(app: &mut DbeeApp, params: &Json, result: &Result<Json, Engi
     };
     let new = matches!(tab.into, ImportInto::NewTable { .. });
     match result {
-        Ok(done) if new => {
-            app.view.imports.remove(&id);
-            let _ = app.start("tab.close", json!({ "tab": id.0 }), Origin::Menu);
-            let _ = app.start("table.open", json!({ "schema": table.schema, "table": table.name, "connection": tab.connection.0 }), Origin::Menu);
-            let rows = count(done["rows"].as_u64().unwrap_or(0), "row", "rows");
-            let made = Words::from("Created ").name(format!("{}.{}", table.schema, table.name)).plain(format!(" with {rows}."));
-            app.post_afresh(crate::transfers::warned(Notice::new(Kind::Success, made), done));
-        }
         Ok(done) => {
             app.view.imports.remove(&id);
             let _ = app.start("tab.close", json!({ "tab": id.0 }), Origin::Menu);
             let _ = app.start("table.open", json!({ "schema": table.schema, "table": table.name, "connection": tab.connection.0 }), Origin::Menu);
-            let said = Notice::new(Kind::Success, imported(done, &table.name, params.get("sameKey").is_some()));
-            app.post_afresh(crate::transfers::warned(said, done));
+            let said = if new {
+                let rows = count(done["rows"].as_u64().unwrap_or(0), "row", "rows");
+                Words::from("Created ").name(format!("{}.{}", table.schema, table.name)).plain(format!(" with {rows}."))
+            } else {
+                imported(done, &table.name, params.get("sameKey").is_some())
+            };
+            app.post_afresh(crate::transfers::warned(Notice::new(Kind::Success, said), done));
         }
         Err(e) if e.code() == "cancelled" => {}
         Err(e) => {
