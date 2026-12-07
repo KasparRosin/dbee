@@ -3496,7 +3496,7 @@ fn a_file_changed_since_inspected_is_not_replaced_under_its_token() {
     }
 }
 
-/// A replace without `confirmed` is refused before anything is read or locked, for every kind of
+/// A replace without `confirmed`, or with it empty, is refused before anything is read or locked, for every kind of
 /// file: rows, a whole plain dump, an archive, tables picked from an archive. The refusal says to
 /// inspect the file first, and the database is as it was.
 #[test]
@@ -3521,7 +3521,13 @@ fn a_replace_without_an_inspection_s_token_is_refused() {
             ("plain", json!({ "path": plain, "into": "replace" })),
             ("archive", json!({ "path": archive, "into": "replace" })),
             ("picked", json!({ "path": archive, "into": "replace", "tables": [{ "schema": "keep", "table": "k" }] })),
-        ] {
+        ]
+        .into_iter()
+        .flat_map(|(what, params)| {
+            let mut empty = params.clone();
+            empty["confirmed"] = json!("");
+            [(what.to_owned(), params), (format!("{what} confirmed \"\""), empty)]
+        }) {
             let e = s.run_blocking("database.import", params, T).expect_err("replaced without a token");
             assert_eq!(
                 (e.code(), e.data()["whatToDo"]["code"].as_str()),
