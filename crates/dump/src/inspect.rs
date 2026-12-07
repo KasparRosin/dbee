@@ -330,18 +330,29 @@ fn dbee_rows(line: &str) -> Option<&'static str> {
     }
 }
 
+/// The line the sqlite3 shell's `.dump` writes before its usual first one when the database has
+/// a virtual table: the dump then writes the table into `sqlite_schema` under
+/// `PRAGMA writable_schema`.
+const SQLITE_SHELL_WARNING: &str = "/* WARNING: Script requires that SQLITE_DBCONFIG_DEFENSIVE be disabled */";
+
 /// The maker's header, from a plain file's first bytes.
 fn header(head: &[u8]) -> Inspected {
     let text = String::from_utf8_lossy(head);
     let mut facts = Inspected::default();
     let mut first = true;
     let mut sqlite_pragma = false;
+    let mut shell_warning = false;
     for line in text.lines().take(200) {
         let line = line.trim_end_matches('\r');
         if first && !line.trim().is_empty() {
+            // The shell's warning, once, comes before the line that names the maker.
+            if line == SQLITE_SHELL_WARNING && !shell_warning {
+                shell_warning = true;
+                continue;
+            }
             first = false;
             sqlite_pragma = line == "PRAGMA foreign_keys=OFF;";
-            if let Some(engine) = dbee_rows(line) {
+            if let Some(engine) = dbee_rows(line).filter(|_| !shell_warning) {
                 facts.engine = Some(engine);
                 facts.tool = Some(("dbee".into(), None));
                 return facts;
