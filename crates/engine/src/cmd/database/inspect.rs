@@ -275,6 +275,18 @@ async fn finish(
         Some(conn) => conn.list_databases().await.unwrap_or_default(),
         None => Vec::new(),
     };
+    // The schema a file of rows goes into by default is read before the path is set for the
+    // catalog reads, which would make it `pg_catalog`.
+    let mut schema = schema;
+    let conn = match conn {
+        Some(conn) if to.as_ref().is_some_and(|t| t.kind == DbKind::Postgres) => {
+            if schema.is_none() {
+                schema = first_column(conn.as_ref(), "SELECT pg_catalog.current_schema()").await.and_then(|c| c.into_iter().next());
+            }
+            super::replace::catalog_path(conn.as_ref()).await.ok().map(|()| conn)
+        }
+        other => other,
+    };
     let rows_into_postgres =
         read.data_only && matches!(read.kind, Kind::PgSql | Kind::Sql) && to.as_ref().is_some_and(|t| t.kind == DbKind::Postgres);
     let into_postgres = to.as_ref().is_some_and(|t| t.kind == DbKind::Postgres);
@@ -317,8 +329,12 @@ async fn finish(
         (Some(conn), _) if whole_into_postgres => whole_replaces(conn.as_ref(), path, read.compressed).await,
         (Some(conn), Some(found)) if archive_into_postgres => archive_replaces(conn.as_ref(), path, &found, &run_base, picked).await,
         _ => None,
-    }
-    .map(super::replace::sealed);
+    };
+    // The token covers the file as read now: a replace confirmed with it reads the file again.
+    let replaces = match replaces {
+        Some(r) => Some(super::replace::sealed(super::replace::stamped(r, path).await)),
+        None => None,
+    };
     if let Some(r) = &replaces {
         super::replace::keep(r);
     }
@@ -394,6 +410,7 @@ pub(super) async fn whole_replaces_of(conn: &dyn Connection, file: &dbee_dump::p
     let refused = super::replace::whole::outside_dependents(conn, made).await.ok()?;
     let lost = super::replace::whole::lost(conn, made).await.ok()?;
     let set = super::replace::whole::tables_of(conn, made).await.ok()?;
+    let gone = super::replace::whole::gone(conn, &set, &file.parts).await.ok()?;
     let rows_of: Vec<String> = set.iter().map(super::replace::Rel::shown).collect();
     let code = if set.is_empty() { Replaces::default() } else { users_code(conn, &set).await? };
     Some(Replaces {
@@ -402,6 +419,9 @@ pub(super) async fn whole_replaces_of(conn: &dyn Connection, file: &dbee_dump::p
         existed: Some(existed),
         refused: Some(refused),
         lost: Some(lost),
+        gone: Some(gone.listed),
+        gone_count: Some(gone.count),
+        gone_hash: Some(gone.hash),
         ..code
     })
 }

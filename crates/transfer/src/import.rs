@@ -841,6 +841,8 @@ pub enum ImportFailed {
     Read(ReadError),
     /// A value the converter refuses.
     Value(Problem),
+    /// A row with no value in a new table's key column.
+    KeyMissing(Problem),
     /// `SameKey::Stop` met a key the table holds: its record, line and key values.
     SameKey { row: u64, line: u64, key: Vec<(String, Option<String>)> },
     /// The server refused a row: the record and line, the first column whose value fails alone
@@ -913,7 +915,7 @@ fn batches(plan: &ImportPlan) -> tokio::sync::mpsc::Receiver<Result<Batch, Impor
                         && let Some((c, _)) = plan.key.iter().find(|k| out.get(**k).is_none_or(Option::is_none)).and_then(|k| plan.columns.get(*k))
                     {
                         let message = "has no value, and the table's key needs one in every row".to_owned();
-                        send(Err(ImportFailed::Value(Problem { row, line: Some(line), column: c.name.clone(), message })));
+                        send(Err(ImportFailed::KeyMissing(Problem { row, line: Some(line), column: c.name.clone(), message })));
                         return;
                     }
                     batch.rows.push((row, line, out));

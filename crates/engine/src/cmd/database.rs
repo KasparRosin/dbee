@@ -68,7 +68,7 @@ pub(crate) const SPECS: &[CommandSpec] = &[
         label: "Inspect Dump File",
         menu: &[],
         shortcut: None,
-        params: "{path, connection?, schema?}",
+        params: "{path, connection?, schema?, tables?: [{schema, table}]}",
         enabled: always,
         run: inspect_file,
         journal: false,
@@ -518,17 +518,78 @@ pub struct Replaces {
     /// as the importing account, without those grants.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lost: Option<Vec<Lost>>,
+    /// A whole dump: what the database has on the tables it replaces that goes with them and
+    /// that the file does not make again (at most [`REPLACES_LISTED`]), each with the statement
+    /// that makes it again; `goneCount` is the whole number.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gone: Option<Vec<Gone>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gone_count: Option<u64>,
+    /// A hash of all that `goneCount` counts, each with its statement, listed or not (FNV-1a, 64
+    /// bits, as hex): the token then covers what goes past the list too.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gone_hash: Option<String>,
     /// Tables picked from an archive: those the replace restores (the picked ones and their
     /// partitions); `objects` is then what they bring, and nothing else of the archive is touched.
     #[serde(skip_serializing_if = "Option::is_none", serialize_with = "table_items")]
     pub picked: Option<Vec<TableRef>>,
+    /// The file as inspected (its length, modification time and a hash of its bytes), so that
+    /// the token covers what the file says as well as what the database has.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file: Option<FileStamp>,
     /// A hash of everything above: `database.import`'s `confirmed`, so that the import refuses
-    /// when the database no longer gives the same.
+    /// when the database or the file no longer gives the same.
     pub token: String,
 }
 
-/// An object a whole replace makes again without its owner or grants.
+/// A file as `inspectFile` read it, in [`Replaces`]: a replace confirmed with its token
+/// refuses when the file is not the same.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileStamp {
+    pub length: u64,
+    /// Milliseconds since 1970; `None` when the system does not say.
+    pub modified: Option<u64>,
+    /// FNV-1a, 64 bits, of the file's bytes, as hex.
+    pub hash: String,
+}
+
+/// Something a whole replace takes along with a table it drops that the file does not make
+/// again: after the replace the database no longer has it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Gone {
+    /// `trigger`, `rule`, `policy`, `comment` (the table's), `column comment`, `row security`,
+    /// `forced row security` or `replica identity`.
+    pub kind: String,
+    /// The table it is on, `schema.name`.
+    pub table: String,
+    /// A trigger's, rule's or policy's name, a column comment's column; `None` for the others.
+    pub name: Option<String>,
+    /// The statement that makes it again on the table the file makes, as the catalog writes it;
+    /// `None` when the catalog cannot write one.
+    pub make_again: Option<String>,
+    /// What goes, in words.
+    pub message: String,
+}
+
+/// What goes with `schema.table` (`kind`, `name`), in words.
+pub(crate) fn gone_words(kind: &str, schema: &str, table: &str, name: &str) -> String {
+    let what = match kind {
+        "comment" => format!("The comment on {schema}.{table}"),
+        "column comment" => format!("The comment on the column {schema}.{table}.{name}"),
+        "row security" => format!("Row-level security on {schema}.{table}"),
+        "forced row security" => format!("Row-level security forced on {schema}.{table} for its owner"),
+        "replica identity" => format!("The replica identity of {schema}.{table}"),
+        other => format!("The {other} {name} on {schema}.{table}"),
+    };
+    format!("{what} goes with the table, and the file does not make it again.")
+}
+
+/// An object a whole replace makes again without its owner or grants, or with a right the
+/// server gives by default that it had revoked.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Lost {
     /// The server's word for its kind (`table`, `function`, …).
     pub kind: String,
@@ -536,8 +597,15 @@ pub struct Lost {
     pub object: String,
     /// Its owner now.
     pub owner: String,
-    /// Its grants beyond its owner's, each `<role> <privilege>` (`PUBLIC SELECT`).
+    /// Its grants beyond its owner's, each `<role> <privilege>` (`PUBLIC SELECT`); a grant on one
+    /// of a table's columns as `<role> <privilege> (<column>)`.
     pub grants: Vec<String>,
+    /// The rights the server gives PUBLIC on a new object of its kind (EXECUTE on a routine,
+    /// USAGE on a type) that were revoked from it: the replace gives them back, each
+    /// `PUBLIC <privilege>`.
+    pub gives_back: Vec<String>,
+    /// What the replace does to its owner and rights, in words.
+    pub message: String,
 }
 
 /// A trigger, rule or policy and the table it is on (`schema.name`).
@@ -576,6 +644,20 @@ pub struct Replaced {
     pub carried_foreign_keys: u64,
     /// The target's grants and owners were applied again.
     pub grants_kept: bool,
+}
+
+/// A statement of the file a whole PostgreSQL replace did not run (`replaced.leftOut`): the DROP
+/// of a partition's copy of its parent's constraint, or of an index attached to its parent's
+/// index, which the server refuses alone and the DROP of its table takes along.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LeftOut {
+    /// `constraint` or `index`.
+    pub kind: String,
+    /// `schema.table.constraint`, or `schema.index`.
+    pub object: String,
+    /// The parent table it comes from, `schema.name`.
+    pub taken_with: String,
 }
 
 /// `tables` as the commands take them: `[{schema, table}]`.
@@ -837,12 +919,17 @@ fn import(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
     let tables = tables_param(params, "tables")?;
     let keep_owners = p::bool_or(params, "keepOwners", false)?;
     let confirmed = p::opt_str(params, "confirmed")?.map(str::to_owned);
+    let kind = s.state.connection(Which::Id(id)).map(|c| c.config.kind);
+    if tables.is_some() && kind != Some(DbKind::Postgres) {
+        return Err(bad(
+            "tables are picked only from a PostgreSQL archive (pg_dump's custom format) imported into a PostgreSQL connection: import the whole file without picking tables",
+        ));
+    }
     // Armed, the fake runs from here on: after every real refusal.
     #[cfg(feature = "fakes")]
     if s.fakes.is_some() {
         return Err(comes_later());
     }
-    let kind = s.state.connection(Which::Id(id)).map(|c| c.config.kind);
     if kind == Some(DbKind::Postgres) && into == "new" {
         let name = name.ok_or_else(|| bad("`name` is required for a new database"))?;
         import::check_name(&name)?;
@@ -856,6 +943,7 @@ fn import(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
     }
     if kind == Some(DbKind::Postgres) && into == "replace" {
         let schema = p::opt_str(params, "schema")?.map(str::to_owned);
+        let confirmed = confirmed.filter(|t| !t.is_empty()).ok_or_else(replace::not_inspected)?;
         let restore = tools::export_ask(s, id, false).map(|ask| import::Restore {
             ask,
             run_base: s.allowed_dirs.as_ref().and_then(|d| d.first().cloned()).unwrap_or_else(std::env::temp_dir),
@@ -1538,5 +1626,20 @@ mod tests {
         assert!(w.message.contains("shop") && w.message.contains("Undo it"), "{}", w.message);
         // Another connection's leftover is not this one's.
         assert_eq!(super::replace_refused(&s, crate::ConnectionId(8)), None);
+    }
+
+    /// The params `database.import` and `database.inspectFile` document name every key the
+    /// commands read.
+    #[test]
+    fn import_and_inspect_document_every_param_they_read() {
+        let params = |id: &str| super::SPECS.iter().find(|c| c.id == id).map(|c| c.params).unwrap_or_default();
+        let import = params("database.import");
+        for key in ["connection?", "path", "into:", "name?", "file?", "schema?", "tables?", "keepOwners?", "confirmed?", "dialog?"] {
+            assert!(import.contains(key), "database.import: {key} in {import}");
+        }
+        let inspect = params("database.inspectFile");
+        for key in ["path", "connection?", "schema?", "tables?"] {
+            assert!(inspect.contains(key), "database.inspectFile: {key} in {inspect}");
+        }
     }
 }

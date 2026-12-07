@@ -1539,10 +1539,51 @@ fn a_late_value_the_suggested_type_does_not_take_names_the_column() {
             Err(e) => {
                 let m = e.to_string();
                 assert!(m.contains("only the first part of the file") && m.contains("price"), "{}: {m}", t.name());
+                assert!(m.ends_with(" Nothing was imported."), "{}: the closing sentence last: {m}", t.name());
             }
             // SQLite stores the text in an INTEGER column as it is.
             Ok(done) => assert_eq!(kind_of(&t), DbKind::Sqlite, "{}: {done}", t.name()),
         }
+    }
+}
+
+/// A new table from a file whose scan stops before its end: a key value missing past the scan, in
+/// a column whose type is dbee's suggestion, fails the import at its row; the type has no part in
+/// it, so the message says nothing of a suggestion, and it ends with "Nothing was imported.".
+#[cfg(feature = "fakes")]
+#[test]
+fn a_late_missing_key_value_says_nothing_of_the_suggested_type() {
+    let _db = dbee_testkit::require_testdb!();
+    let mut text = String::from("n,name\n");
+    for i in 1..18_000u32 {
+        text.push_str(&format!("{i},item {i}\n"));
+    }
+    text.push_str(",the last\n");
+    let (_dir, path) = file("late_key.csv", text.as_bytes());
+    for t in common::engine_targets() {
+        let (key_type, text_type) = match kind_of(&t) {
+            DbKind::Postgres => ("bigint", "text"),
+            DbKind::Sqlite => ("INTEGER", "TEXT"),
+            _ => ("BIGINT", "TEXT"),
+        };
+        let schema = t.schema("scratch").to_owned();
+        let new = dbee_testkit::unique("late_key");
+        let _guard = dropped_at_end(&t, &schema, &new);
+        let mut s = connected_to(&t);
+        s.set_scan_bytes(100_000);
+        let columns = json!([
+            { "from": "n", "index": 0, "name": "n", "type": key_type, "key": true },
+            { "from": "name", "index": 1, "name": "name", "type": text_type },
+        ]);
+        let r = s.run_blocking(
+            "schema.importNewTable",
+            json!({ "schema": schema, "path": path, "table": new, "newColumns": columns, "addId": false }),
+            common::T,
+        );
+        let m = r.err().map(|e| e.to_string()).unwrap_or_else(|| panic!("{}: the import fails at the row without a key", t.name()));
+        assert!(m.starts_with("Row 18000: n: has no value, and the table's key needs one in every row."), "{}: {m}", t.name());
+        assert!(!m.contains("first part of the file"), "{}: {m}", t.name());
+        assert!(m.ends_with(" Nothing was imported."), "{}: {m}", t.name());
     }
 }
 
