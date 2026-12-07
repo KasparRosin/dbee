@@ -344,27 +344,16 @@ pub fn classify_server(e: &ServerError) -> Option<Classified> {
 
 /// Runs the file. See the module's text for the route and the guard.
 pub async fn run(x: Exec<'_>) -> Result<Done, ExecError> {
-    run_with(x, &[]).await
+    around(x, &[], &[], false).await
 }
 
-/// [`run`], with dbee's own statements `before` run inside the guard's transaction before the
-/// file's first (PostgreSQL and SQLite: an error in them rolls back as the file's would).
-pub async fn run_with(x: Exec<'_>, before: &[String]) -> Result<Done, ExecError> {
-    run_around(x, before, &[]).await
-}
-
-/// [`run_with`], with dbee's own statements `after` run once the file's last statement has run
-/// and its deferred keys are checked (`SET CONSTRAINTS ALL IMMEDIATE`), before what the filter
-/// held back ([`Filter::before_commit`]) and `COMMIT`: an error in them rolls back as the file's
-/// would.
-pub async fn run_around(x: Exec<'_>, before: &[String], after: &[String]) -> Result<Done, ExecError> {
-    around(x, before, after, false).await
-}
-
-/// [`run_around`] on a PostgreSQL connection whose transaction the caller has begun (`BEGIN`, and
+/// [`run`] on a PostgreSQL connection whose transaction the caller has begun (`BEGIN`, and
 /// whatever it ran in it, such as the locks it took): the run sends no `BEGIN` and no session
-/// setting of its own, and ends that transaction, committing or rolling back, as [`run_around`]
-/// ends its own.
+/// setting of its own, and ends that transaction, committing or rolling back, as [`run`] ends its
+/// own. dbee's own statements `before` run before the file's first, and `after` once the file's
+/// last statement has run and its deferred keys are checked (`SET CONSTRAINTS ALL IMMEDIATE`),
+/// before what the filter held back ([`Filter::before_commit`]) and `COMMIT`: an error in them
+/// rolls back as the file's would.
 pub async fn run_begun(x: Exec<'_>, before: &[String], after: &[String]) -> Result<Done, ExecError> {
     around(x, before, after, true).await
 }
