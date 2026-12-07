@@ -143,7 +143,7 @@ async fn run(plan: Replace, side: SideConnect, stop: &Stop, progress: &Progress)
         return whole::run(&plan, &facts, side, stop, progress).await;
     }
     let maker = check_file(&facts)?;
-    let made_by = made_by(facts);
+    let made_by = made_by(&facts);
     let conn = side.open(Purpose::Transfer, stop).await.map_err(|e| db_failed(&e.into_db_error()))?;
     let schema = match plan.schema.clone() {
         Some(schema) => schema,
