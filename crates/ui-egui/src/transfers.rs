@@ -486,19 +486,26 @@ const NONE_MADE: &str = " No database was made.";
 /// `message`: a tool failure whose cause the engine knows (`known`, about `object`) in its own
 /// words, else the tool's first line; a tool gone since the dialog, or refused, as the dialog
 /// says it; a statement of the file the import refused or the server rejected, by its line; any
-/// other error its message. A new database the failed import could not drop again
-/// (`leftDatabase`) is named at the end, once, in place of the engine's own sentence about it.
+/// other error its message. A new database the failed import left on the server
+/// (`leftDatabase`) is named at the end, once, in the engine's own sentence about it, which says
+/// what to do with it.
 fn database_failure(code: &str, data: &Json, message: &str, database: &str, side: Side<'_>) -> Words {
     let text = |key: &str| data[key].as_str().map(str::trim).filter(|s| !s.is_empty());
-    let left = text("leftDatabase").filter(|_| matches!(side, Side::Import { replace: false, .. }));
-    let tail = match left {
-        Some(name) => Words::from(" The new database ").name(name).plain(" could not be dropped afterwards: drop it yourself."),
-        None => Words::from(side.tail()),
-    };
-    // The engine ends its message with a sentence of its own about the database left.
-    let message = match left.and_then(|name| message.find(&format!("The new database {name} could not be dropped"))) {
-        Some(at) => message[..at].trim_end(),
-        None => message,
+    let left = data["leftDatabase"].as_str().filter(|name| !name.trim().is_empty() && matches!(side, Side::Import { replace: false, .. }));
+    // The engine ends its message with a sentence of its own about the database left
+    // (`The new database <name> …`): it ends the line, the rest of the message is the why.
+    let (message, tail) = match left {
+        Some(name) => {
+            let start = format!("The new database {name} ");
+            match message.rfind(&start) {
+                Some(at) => {
+                    let rest = message[at + start.len()..].trim_end();
+                    (message[..at].trim_end(), Words::from(" The new database ").name(name).plain(format!(" {rest}")))
+                }
+                None => (message, Words::default()),
+            }
+        }
+        None => (message, Words::from(side.tail())),
     };
     let file = match side {
         Side::Import { file, .. } => file,
