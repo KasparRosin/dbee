@@ -57,7 +57,7 @@ use serde_json::json;
 
 use super::{Replace, column, lit, refused, rows};
 use crate::Json;
-use crate::cmd::database::import::{self, exec_failed, restore_failed, restore_start};
+use crate::cmd::database::import::{self, exec_failed, piped_failed, restore_failed, restore_start};
 use crate::cmd::database::inspect::read_failed;
 use crate::cmd::database::{Dependent, Gone, LeftOut, Lost, MadeBy, REPLACES_LISTED, gone_words};
 use crate::jobs::Stop;
@@ -222,11 +222,9 @@ pub(super) async fn run(plan: &Replace, facts: &Inspected, side: SideConnect, st
             if stop.is_set() && !gate.committing() {
                 return Err(cancelled().into());
             }
-            if let Some(failed) = tool.as_ref().and_then(|(_, ended, shown)| restore_failed(ended, shown)) {
-                return Err(failed);
-            }
             let made_by = facts.tool.as_ref().map(|(tool, version)| MadeBy { tool: tool.clone(), version: version.clone() }).unwrap_or_default();
-            return Err(exec_failed(e, &plan.path, made_by).into());
+            let (ended, shown) = tool.as_ref().map_or((None, ""), |(_, ended, shown)| (Some(&**ended), shown.as_str()));
+            return Err(piped_failed(e, ended, shown, |e| exec_failed(e, &plan.path, made_by).into()));
         }
     };
     conn.close().await;
@@ -900,7 +898,10 @@ pub(in crate::cmd::database) async fn lost(conn: &dyn Connection, made: &[Made])
             let (kind, object, owner, grants, back, other) = (c.next()?, c.next()?, c.next()?, c.next()?, c.next()?, c.next()?);
             let list = |v: &str| v.split(", ").filter(|g| !g.is_empty()).map(str::to_owned).collect::<Vec<_>>();
             let (grants, gives_back) = (list(&grants), list(&back));
-            let message = lost_words(&kind, &object, &owner, other == "true", &grants, &gives_back);
+            let other = other == "true";
+            let message = lost_words(&kind, &object, &owner, other, &grants, &gives_back);
+            // The importing account's own object keeps its owner: only an owner it loses is named.
+            let owner = if other { owner } else { String::new() };
             Some(Lost { kind, object, owner, grants, gives_back, message })
         })
         .collect())

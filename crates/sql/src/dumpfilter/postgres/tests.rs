@@ -1053,14 +1053,11 @@ fn a_replace_matches_kind_and_signature_and_refuses_cascade() {
 
 /// A REVOKE from PUBLIC names no role and only narrows what everyone may do with an object the
 /// file makes (a SECURITY DEFINER function closed to PUBLIC stays closed): it runs with owners
-/// kept or not. A REVOKE that names a role, and every GRANT, follow Keep owners.
+/// kept or not. A REVOKE that names a role, every GRANT, and a REVOKE from PUBLIC on a schema
+/// follow Keep owners.
 #[test]
 fn a_revoke_from_public_runs_without_keep_owners() {
-    for sql in [
-        "REVOKE ALL ON SCHEMA public FROM PUBLIC;",
-        "REVOKE ALL ON FUNCTION public.f(integer, text) FROM PUBLIC;",
-        "REVOKE USAGE ON TYPE public.mood FROM PUBLIC CASCADE;",
-    ] {
+    for sql in ["REVOKE ALL ON FUNCTION public.f(integer, text) FROM PUBLIC;", "REVOKE USAGE ON TYPE public.mood FROM PUBLIC CASCADE;"] {
         assert_eq!(verdict(sql, &keep()), Verdict::Pass, "{sql}");
         assert_eq!(verdict(sql, &no_owners()), Verdict::Pass, "{sql}");
     }
@@ -1068,11 +1065,73 @@ fn a_revoke_from_public_runs_without_keep_owners() {
         "REVOKE ALL ON FUNCTION public.f(integer) FROM app;",
         "REVOKE ALL ON FUNCTION public.f(integer) FROM PUBLIC, app;",
         "GRANT ALL ON FUNCTION public.f(integer) TO PUBLIC;",
+        "REVOKE ALL ON SCHEMA public FROM PUBLIC;",
     ] {
+        assert_eq!(verdict(sql, &keep()), Verdict::Pass, "{sql}");
         assert_eq!(verdict(sql, &no_owners()), Verdict::Drop { why: OWNERS_OFF }, "{sql}");
     }
     // Its object is checked as any statement's: another schema's is refused.
     assert!(matches!(verdict("REVOKE ALL ON FUNCTION pg_catalog.f() FROM PUBLIC;", &no_owners()), Verdict::Refuse { .. }));
+}
+
+/// pg_dump writes what PUBLIC may do with a schema that gives PUBLIC rights by default
+/// (`public`) as a pair, a REVOKE from PUBLIC of the default and a GRANT to PUBLIC of what the
+/// schema has: with Keep owners both halves run, without it both are left out, so the target's
+/// own rights stay. A REVOKE from PUBLIC alone on a routine runs either way, also in a replace
+/// of a routine the file makes again.
+#[test]
+fn rights_of_public_on_a_schema_run_as_a_pair_or_not_at_all() {
+    let pairs = [
+        ["REVOKE USAGE ON SCHEMA public FROM PUBLIC;", "GRANT ALL ON SCHEMA public TO PUBLIC;"],
+        ["REVOKE ALL ON SCHEMA public FROM PUBLIC;", "GRANT USAGE ON SCHEMA public TO PUBLIC;"],
+    ];
+    for sql in pairs.iter().flatten() {
+        assert_eq!(verdict(sql, &keep()), Verdict::Pass, "{sql}");
+        assert_eq!(verdict(sql, &no_owners()), Verdict::Drop { why: OWNERS_OFF }, "{sql}");
+    }
+    let closed = "REVOKE ALL ON FUNCTION sc.f(integer) FROM PUBLIC;";
+    for t in [keep(), no_owners()] {
+        assert_eq!(verdict(closed, &t), Verdict::Pass, "Keep owners {}", t.keep_owners);
+    }
+    let made = made_by(&["CREATE FUNCTION sc.f(integer) RETURNS integer LANGUAGE sql AS 'SELECT 1';"]);
+    let schemas = vec!["sc".to_owned()];
+    let t = Target { keep_owners: false, file_has_drops: true, schemas: &schemas, settings: None, rows: None };
+    assert_eq!(replace_statement(&st(closed), &t, &made), Verdict::Pass);
+}
+
+/// A replace keeps every schema the database has, and so the rights on it: the file's GRANT and
+/// REVOKE on such a schema are left out, both halves of PUBLIC's pair and a role's alike, with
+/// owners kept or not; also on a schema in which the file makes nothing, and, before the
+/// database's schemas are read, on one the file does not make. A schema the file makes, which
+/// the database lacks, gets the file's rights as any object the file makes.
+#[test]
+fn rights_on_a_schema_a_replace_keeps_are_left_out() {
+    let made = made_by(&["CREATE TABLE public.t (a integer);", "CREATE SCHEMA sc;", "CREATE TABLE sc.p (a integer);"]);
+    let schemas = vec!["public".to_owned(), "sc".to_owned(), "keep".to_owned()];
+    for keep_owners in [false, true] {
+        let t = Target { keep_owners, file_has_drops: true, schemas: &schemas, settings: None, rows: None };
+        for sql in [
+            "REVOKE USAGE ON SCHEMA public FROM PUBLIC;",
+            "GRANT ALL ON SCHEMA public TO PUBLIC;",
+            "REVOKE ALL ON SCHEMA sc FROM PUBLIC;",
+            "GRANT USAGE ON SCHEMA sc TO app;",
+            "GRANT USAGE ON SCHEMA keep TO PUBLIC;",
+        ] {
+            let v = replace_statement(&st(sql), &t, &made);
+            assert!(matches!(v, Verdict::Drop { .. }), "{sql}: Keep owners {keep_owners}: {v:?}");
+        }
+        let owners = if keep_owners { Verdict::Pass } else { Verdict::Drop { why: OWNERS_OFF } };
+        assert_eq!(replace_statement(&st("GRANT SELECT ON TABLE public.t TO app;"), &t, &made), owners);
+        if keep_owners {
+            assert!(matches!(replace_statement(&st("GRANT USAGE ON SCHEMA pg_catalog TO PUBLIC;"), &t, &made), Verdict::Refuse { .. }));
+        }
+        let lacking = vec!["public".to_owned()];
+        let new = Target { schemas: &lacking, ..t };
+        assert_eq!(replace_statement(&st("GRANT USAGE ON SCHEMA sc TO app;"), &new, &made), owners);
+    }
+    let unread = Target { keep_owners: false, file_has_drops: true, schemas: &[], settings: None, rows: None };
+    let v = replace_statement(&st("REVOKE USAGE ON SCHEMA public FROM PUBLIC;"), &unread, &made);
+    assert!(matches!(v, Verdict::Drop { .. }), "{v:?}");
 }
 
 /// A statement of more tokens than the cap keeps none of them, and is refused.
