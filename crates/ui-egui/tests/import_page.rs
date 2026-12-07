@@ -512,10 +512,18 @@ fn a_done_imports_warnings_are_shown_and_stay() {
             ui.frame();
         }
         ui.click("import-run");
-        ui.until("the notice", |ui| ui.tag("notice").is_some_and(|n| n["value"].as_str().is_some_and(|v| !v.starts_with("Importing"))));
-        assert_eq!(ui.value("notice-warnings"), json!(["sequenceNotAdvanced"]), "{preview}: the engine's warning is on the notice");
+        // The notice of the import, among the notices on the screen.
+        let slot = |ui: &mut Ui| {
+            let done = |v: &str| v.starts_with("Imported") || v.starts_with("Created");
+            ["", "-2", "-3"].into_iter().find(|s| ui.tag(&format!("notice{s}")).is_some_and(|n| n["value"].as_str().is_some_and(done)))
+        };
+        ui.until("the import's notice", |ui| slot(ui).is_some());
+        let s = slot(&mut ui).unwrap_or_default();
+        let all: Vec<Json> = ["", "-2", "-3"].iter().filter_map(|s| ui.tag(&format!("notice{s}")).map(|n| n["value"].clone())).collect();
+        let warned = ui.tag(&format!("notice-warnings{s}")).map(|t| t["value"].clone());
+        assert_eq!(warned, Some(json!(["sequenceNotAdvanced"])), "{preview}: the engine's warning is on the notice: {all:?}");
         ui.frames_while(|_| true, 10.0, |_, _| {});
-        assert!(ui.tag("notice").is_some(), "{preview}: a notice with a warning stays until closed");
+        assert!(slot(&mut ui).is_some(), "{preview}: a notice with a warning stays until closed");
     }
 }
 

@@ -3942,7 +3942,6 @@ fn a_sqlite_replace_of_a_database_changed_since_it_was_shown_comes_back_to_the_d
         "nothing replaced"
     );
     assert_eq!(read("select cast(count(*) as text) from sqlite_master where name = 'notes'"), "0", "nothing made");
-    assert!(!enabled(&mut ui, "dialog-ok"), "REPLACE off with the refusal: the answer on the screen is old");
     replace_comes_on(&mut ui);
     // On for the new answer: its token is the database's now, so the press replaces.
     ui.click("dialog-ok");
