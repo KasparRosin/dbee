@@ -782,9 +782,9 @@ impl Runner<'_> {
         let head = String::from_utf8_lossy(text.get(..64).unwrap_or(text));
         let words: Vec<&str> = head.split_whitespace().take(3).collect();
         let is = |w: &str, k: &str| w.eq_ignore_ascii_case(k);
-        let name = match words.as_slice() {
-            &[verb, to, name, ..] if (is(verb, "INSERT") && is(to, "INTO")) || (is(verb, "DELETE") && is(to, "FROM")) => name,
-            &[verb, name, ..] if is(verb, "ANALYZE") => name,
+        let name = match *words.as_slice() {
+            [verb, to, name, ..] if (is(verb, "INSERT") && is(to, "INTO")) || (is(verb, "DELETE") && is(to, "FROM")) => name,
+            [verb, name, ..] if is(verb, "ANALYZE") => name,
             _ => return false,
         };
         name.trim_start_matches(['"', '`', '[']).get(..7).is_some_and(|h| h.eq_ignore_ascii_case("sqlite_"))
