@@ -426,7 +426,7 @@ Significant decisions, newest last. Add an entry for every significant dependenc
 
 ## 2026-12-06: A replace's confirmation carries a token that the import compares again inside its transaction
 
-- **Decision:** `database.inspectFile` returns `replaces.token`, a hash of everything the inspection says (what is replaced, what exists, what refuses, what is lost). `database.import` with `confirmed: <token>` takes its locks, reads the same inspection again inside the transaction, and refuses with `changedSinceInspected` unless the token is the same, naming what is new or gone while dbee still holds that inspection. A call without `confirmed` is not compared.
+- **Decision:** `database.inspectFile` returns `replaces.token`, a hash of everything the inspection says (what is replaced, what exists, what refuses, what is lost). `database.import` with `confirmed: <token>` takes its locks, reads the same inspection again inside the transaction, and refuses with `changedSinceInspected` unless the token is the same, naming what is new or gone while dbee still holds that inspection. A call without `confirmed` is refused as `inspectFirst`.
 - **Why:** a person or an agent confirms a list, and time passes before the replace runs: another session can add a dependent view or change an owner in between. A bare yes would not say what was confirmed, so the engine could not tell. The token is compared inside the transaction, after the locks are taken, which exist so that another session's writes can neither run beside the replace nor commit after it: a comparison made before them could be out of date by the time the replace ran.
 
 ## 2026-12-06: A SQLite replace is one transaction on the database file, and an index or trigger goes with its table

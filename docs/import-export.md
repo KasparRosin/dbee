@@ -115,7 +115,8 @@ Which format to choose on PostgreSQL:
 Good to know:
 
 - A MySQL or MariaDB export is plain SQL. It holds no `CREATE DATABASE` or `USE`, so it loads into any database. A whole database includes routines, events and triggers. If the account may not read some of them, the file leaves them out and a warning names the missing right; a right that reaches the account only through a role is not seen, so such an account gets the warnings too. InnoDB tables are read in one snapshot; tables of other storage engines are not.
-- A SQLite export needs no tool and ends with the line `-- dbee SQLite dump complete`. It keeps the schema, the rows, rowids, AUTOINCREMENT counters, `sqlite_stat1`, `user_version`, `application_id` and virtual tables. It does not keep `sqlite_stat4`, the stored values of generated columns (SQLite computes them on load), the database's text encoding (the file is UTF-8) or the rows of a contentless FTS5 table (a warning names it). The `sqlite3` shell reads the file.
+- A SQLite export needs no tool and ends with the line `-- dbee SQLite dump complete`. It keeps the schema, the rows, rowids, AUTOINCREMENT counters, `sqlite_stat1` and virtual tables, and, for a whole database, `user_version` and `application_id`. It does not keep `sqlite_stat4`, the stored values of generated columns (SQLite computes them on load), the database's text encoding (the file is UTF-8) or the rows of a contentless FTS5 table (a warning names it). The `sqlite3` shell reads the file.
+- A SQLite export of picked tables holds those tables with their rows, indexes, triggers, AUTOINCREMENT counters and statistics, and no other table, no view, and neither `user_version` nor `application_id`. A picked virtual table brings its shadow tables; a picked shadow table writes its virtual table.
 - The password never goes on the tool's command line or into its environment. dbee gives it in a file only you can read, which it removes after the run. The tool does not read your `~/.pgpass`, `~/.my.cnf` or `PG*` variables.
 - `mysqldump` and `mariadb-dump` always connect to a port dbee opens on `127.0.0.1` for that one connection (dbee's TLS bridge), and `pg_dump` does when it goes through SSH. On Linux dbee checks that the connection comes from the tool it started; elsewhere it cannot, and another local process could take it first.
 - A MySQL 5.7 server that offers only TLS ciphers dbee does not support cannot be reached over TLS. With the connection's SSL mode `prefer`, dbee connects without TLS, and the export runs without it too. With `require`, `verify-ca` or `verify-full`, dbee cannot connect at all: it says the server offers only TLS ciphers dbee does not support. Set the mode to `prefer` or `disable`.
@@ -148,6 +149,7 @@ A character the chosen encoding does not define stops the read: the page names i
 
 Good to know:
 
+- If the file changed after its preview (it was replaced or saved again), nothing is imported: the page reads the file again, and you look at the new preview and press IMPORT again.
 - The import is all or nothing. A failed import says `Nothing was imported` and names the row and the column; a cancelled one leaves the table as it was. CANCEL does not work while the import commits.
 - A NUL character in a value is refused on PostgreSQL and SQLite and named by row and column. MySQL stores it.
 - A file that holds the same key twice: UPDATE keeps the last row, SKIP the first, STOP stops at the second and names it.
@@ -182,7 +184,9 @@ Good to know:
 - Every row needs a value in the key column. A row without one stops the import and is named.
 - Two names the database treats as one, or a key whose values repeat, are marked on the column, and IMPORT stays off until you fix it. A table name that is in the schema already is refused.
 - A table name is at most 63 bytes on PostgreSQL and 64 characters on MySQL and MariaDB.
-- A failed or cancelled import leaves no table. On MySQL and MariaDB dbee creates the table first and drops it again; if dbee is killed in between, the table stays.
+- A failed or cancelled import leaves no table. On MySQL and MariaDB dbee creates the table first and drops it again; if dbee is killed in between, the table stays, and so it does when dbee cannot drop it: the message then names the table and says to drop it by hand.
+- A file that changed after its preview is refused as for a table: the page reads it again.
+- On MySQL and MariaDB a text column you tick as KEY keeps the type dbee suggested for it. That is TEXT when the file is larger than dbee reads to suggest the types, or when the row would otherwise be too wide, and the server refuses TEXT as a key (error 1170). It is `VARCHAR(n)` of the longest value otherwise, and over 768 characters the server refuses the key as too long (error 1071). Pick `VARCHAR(255)` in its TYPE list.
 
 ## Importing a dump into a new database
 
@@ -206,7 +210,7 @@ What is refused, before anything changes:
 
 - a file without the last line its tool writes (it was cut), or one that changes or is cut while it is read;
 - a file from another engine;
-- plain SQL whose maker dbee cannot tell, because it cannot check that it is complete;
+- plain SQL whose maker dbee cannot tell, because it cannot check that it is complete. On MySQL, MariaDB and SQLite so is any file no known tool made (other SQL, a picture, an empty file): the dialog says "No known tool made this file, so dbee cannot tell whether it is complete." and, under it, to export the database again with `mysqldump`, `mariadb-dump` or dbee (on SQLite: dbee or the `sqlite3` shell's `.dump`), and IMPORT stays off;
 - a file of rows only (a table exported as SQL, or `pg_dump --data-only`): it makes no tables, so it cannot go into a new database (to load it into tables that exist, see [Replacing rows from a file](#a-file-of-rows-postgresql));
 - a file made with `--create` or by `pg_dumpall`: export the database on its own;
 - any statement not on the list of what the tool writes: `DO`, `CALL`, changing roles or the database itself, `COPY` to or from a server file or program, `ALTER SYSTEM`, other `SET`s, transaction control other than a bare `BEGIN` and `COMMIT`, psql commands other than `\restrict`, functions written in C or `internal`, and on SQLite `ATTACH`, `VACUUM`, other `PRAGMA`s and shell dot-commands;
@@ -347,6 +351,8 @@ The replace fails, with nothing changed, if it would:
 - break a trigger of a table or view the file does not make, by reading a column or table the replace no longer has (`triggerBroken`).
 
 More than 10,000 rows that point at nothing in the database make dbee refuse the replace before it starts, because it compares them before and after: correct them (`PRAGMA foreign_key_check` lists them) or import into a new file.
+
+**A limit:** the `sqlite3` shell's `.dump` of a database with a virtual table (FTS5, R-Tree) cannot be imported, into a new file or as a replace. The shell writes that table into `sqlite_schema` under `PRAGMA writable_schema`, which dbee does not run. Into a new file the import stops at that `PRAGMA` and nothing is made; removing the statement, as the message says, does not help, since the file then still writes into `sqlite_schema`. A replace is refused before it starts, because the file fills `sqlite_schema`, a table it does not make; nothing changes, and its advice to import into a new file does not help either. What works is to export the database with dbee's own **File ▸ Export Database…**: its file holds the virtual table, and imports and replaces.
 
 A dump that makes every table of the database also sets the database's `user_version` and `application_id`; a dump of some tables keeps the database's values. The result says which, and a `settingDropped` warning names a value that was not applied. When it is done, dbee reads the catalog again.
 
