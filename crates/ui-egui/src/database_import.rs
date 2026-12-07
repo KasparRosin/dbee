@@ -26,7 +26,8 @@
 //! `dialog-replace-unavailable` (MySQL and MariaDB: REPLACE is not offered yet),
 //! `dialog-keep-owners`, the tool's ids as Export Database… has them,
 //! `dialog-ok` (value `{label, style}`), `dialog-cancel`; `dialog-body` while the body scrolls (the
-//! scrolling body, a stop of Tab), and in a short window `dialog-note` (the line under the buttons, while REPLACE
+//! scrolling body, a stop of Tab), and in a short window, one whose body scrolls or one with a ROWS
+//! DELETED list longer than its frame, `dialog-note` (the line under the buttons, while REPLACE
 //! waits for parts not yet in view).
 
 use std::path::{Path, PathBuf};
@@ -931,6 +932,8 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut ImportForm, pickers: &mut pic
     // room is kept in every state of the dialog, so the view does not change as it comes and goes.
     // It follows the frame before (REPLACE's own state is this frame's).
     let unseen = replace && form.off().is_none() && says.off.is_none() && !form.replace_read();
+    // A ROWS DELETED list longer than its frame is scrolled through in a tall window too.
+    let list_scrolls = replace && form.replaces().is_some_and(|r| r.rows_of.len() > ROWS_OF_ROWS);
     let mut shown_dialog = dialog::Dialog::new(id, "Import database").text(text.clone()).body(|ui, buttons| {
         ui.spacing_mut().item_spacing.y = 0.0;
         // A tool state that stops the import comes first, so a short window shows it too.
@@ -1178,9 +1181,10 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut ImportForm, pickers: &mut pic
     });
     shown_dialog = shown_dialog.buttons([main, Button::outline("Cancel", "dialog-cancel")]);
     // Also in a tall window whose body scrolls (as it did in the frame before): a refusal above
-    // the buttons can push what REPLACE waits for below the fold there too.
+    // the buttons can push what REPLACE waits for below the fold there too. And in one whose
+    // ROWS DELETED list is longer than its frame: its rows below the frame keep REPLACE off.
     let scrolls = ctx.data(|d| d.get_temp::<bool>(id.with("scrolls"))).unwrap_or(false);
-    if short || scrolls {
+    if short || scrolls || list_scrolls {
         shown_dialog = shown_dialog.note(unseen.then(|| Words::from(READ_FIRST)));
     }
     if !replace {
