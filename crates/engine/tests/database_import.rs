@@ -38,9 +38,14 @@ fn file(s: &TestSession, name: &str) -> PathBuf {
 }
 
 /// `database.export` of the connection's database into `path`, with `params` added.
-fn export(s: &mut TestSession, path: &Path, mut params: Json) {
+fn export(s: &mut TestSession, path: &Path, params: Json) {
+    export_within(s, path, params, T);
+}
+
+/// [`export`], waiting up to `wait` for it.
+fn export_within(s: &mut TestSession, path: &Path, mut params: Json, wait: std::time::Duration) {
     params["path"] = json!(path);
-    s.run_blocking("database.export", params, T).unwrap_or_else(|e| panic!("export: {e} [{}] {}", e.code(), e.data()));
+    s.run_blocking("database.export", params, wait).unwrap_or_else(|e| panic!("export: {e} [{}] {}", e.code(), e.data()));
 }
 
 /// A gzip copy of `path` beside it, `.gz` appended.
@@ -1149,17 +1154,19 @@ fn a_long_sql_standard_body_imports_after_many_comment_lines() {
     let server = pg14();
     let setup = [format!("CREATE FUNCTION public.a2() RETURNS int LANGUAGE sql BEGIN ATOMIC {} SELECT 7; END", "SELECT 1;\n".repeat(250_000))];
     let (mut s, _source, _gone) = source_database(server, &setup);
+    // A slow machine takes minutes over this file's export, inspection and import alike.
+    let long = std::time::Duration::from_secs(300);
     let dumped = file(&s, "atomic_long.sql");
-    export(&mut s, &dumped, json!({ "format": "sql" }));
+    export_within(&mut s, &dumped, json!({ "format": "sql" }), long);
     let text = std::fs::read_to_string(&dumped).unwrap();
     let path = file(&s, "atomic_long_commented.sql");
     // After pg_dump's own head, which says which tool made the file.
     let commented = text.replacen("CREATE FUNCTION", &format!("{}CREATE FUNCTION", "-- a licence line\n".repeat(500_000)), 1);
     assert!(commented.len() > text.len());
     std::fs::write(&path, commented).unwrap();
-    s.run_blocking("database.inspectFile", json!({ "path": path }), T).unwrap_or_else(|e| panic!("{e} [{}] {}", e.code(), e.data()));
+    s.run_blocking("database.inspectFile", json!({ "path": path }), long).unwrap_or_else(|e| panic!("{e} [{}] {}", e.code(), e.data()));
     let (name, _drop, _one) = new_database(server);
-    s.run_blocking("database.import", json!({ "path": path, "into": "new", "name": name }), std::time::Duration::from_secs(300))
+    s.run_blocking("database.import", json!({ "path": path, "into": "new", "name": name }), long)
         .unwrap_or_else(|e| panic!("{e} [{}] {}", e.code(), e.data()));
     assert_eq!(psql_on(server, &name, "SELECT public.a2()"), "7");
 }
