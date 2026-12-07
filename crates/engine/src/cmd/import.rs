@@ -557,7 +557,7 @@ async fn import_job(
     stop: Arc<crate::jobs::Stop>,
     progress: Arc<dbee_driver::transfer::Progress>,
 ) -> Result<Json, EngineError> {
-    use dbee_transfer::import::{ImportFailed, ImportPlan, SameKey as Same, import_rows};
+    use dbee_transfer::import::{ImportPlan, SameKey as Same};
     let (path, kind, delimiter) = (ask.path.clone(), ask.file.kind, ask.file.delimiter);
     let (encoding, scan_bytes) = (ask.file.encoding, ask.scan_bytes);
     let read = crate::transfers::blocking(move || read_file_seeing(&path, kind, delimiter, PREVIEW_ROWS, encoding, scan_bytes, None)).await?;
@@ -599,23 +599,7 @@ async fn import_job(
         same_key,
     };
     let conn = open.await.map_err(|e| db_failed(&e.into_db_error()))?;
-    let gate = dbee_driver::ApplyGate::default();
-    let canceller = conn.canceller();
-    // A stop marks the gate cancelled and cancels the statement that runs (one waiting for a lock
-    // included); the import then rolls back. Once the gate let the COMMIT start, nothing is sent.
-    let outcome = {
-        let mut run = std::pin::pin!(import_rows(&conn, &plan, &gate, &progress));
-        tokio::select! {
-            r = &mut run => r,
-            () = async {
-                stop.stopped().await;
-                if gate.cancel() {
-                    let _ = canceller.cancel().await;
-                }
-                std::future::pending::<()>().await
-            } => Err(ImportFailed::Cancelled),
-        }
-    };
+    let outcome = rows_until_ended(&conn, &plan, &stop, &progress).await;
     drop(conn);
     let (counts, warnings) = outcome.map_err(|f| import_failed(&ask, f))?;
     let warnings: Vec<Json> = warnings
@@ -629,6 +613,30 @@ async fn import_job(
         "rows": counts.inserted.saturating_add(counts.updated).saturating_add(counts.skipped),
         "warnings": warnings,
     }))
+}
+
+/// [`dbee_transfer::import::import_rows`] on `conn` to its end. A stop marks the gate cancelled
+/// and cancels the statement that runs (one waiting for a lock included); the import then rolls
+/// back. Once the gate let the COMMIT start, nothing is sent.
+async fn rows_until_ended(
+    conn: &Arc<dyn dbee_driver::Connection>,
+    plan: &dbee_transfer::import::ImportPlan,
+    stop: &crate::jobs::Stop,
+    progress: &dbee_driver::transfer::Progress,
+) -> Result<(dbee_transfer::import::Counts, Vec<String>), dbee_transfer::import::ImportFailed> {
+    let gate = dbee_driver::ApplyGate::default();
+    let canceller = conn.canceller();
+    let mut run = std::pin::pin!(dbee_transfer::import::import_rows(conn, plan, &gate, progress));
+    tokio::select! {
+        r = &mut run => r,
+        () = async {
+            stop.stopped().await;
+            if gate.cancel() {
+                let _ = canceller.cancel().await;
+            }
+            std::future::pending::<()>().await
+        } => Err(dbee_transfer::import::ImportFailed::Cancelled),
+    }
 }
 
 /// An import that wrote nothing, as `table.import` answers it.
@@ -1013,7 +1021,7 @@ async fn new_table_job(
     progress: Arc<dbee_driver::transfer::Progress>,
     catalog: Arc<std::sync::Mutex<Option<dbee_core::Catalog>>>,
 ) -> Result<Json, EngineError> {
-    use dbee_transfer::import::{ImportFailed, ImportPlan, SameKey as Same, import_rows};
+    use dbee_transfer::import::{ImportPlan, SameKey as Same};
     let d = ask.dialect;
     let nr = read_for_new_table(&ask, PREVIEW_ROWS).await?;
     if let Some(e) = &nr.read.error {
@@ -1049,21 +1057,7 @@ async fn new_table_job(
         same_key: Same::Stop,
     };
     let conn = open.await.map_err(|e| db_failed(&e.into_db_error()))?;
-    let gate = dbee_driver::ApplyGate::default();
-    let canceller = conn.canceller();
-    let outcome = {
-        let mut run = std::pin::pin!(import_rows(&conn, &plan, &gate, &progress));
-        tokio::select! {
-            r = &mut run => r,
-            () = async {
-                stop.stopped().await;
-                if gate.cancel() {
-                    let _ = canceller.cancel().await;
-                }
-                std::future::pending::<()>().await
-            } => Err(ImportFailed::Cancelled),
-        }
-    };
+    let outcome = rows_until_ended(&conn, &plan, &stop, &progress).await;
     // A failed column whose type is the one dbee suggested from a scan that did not read the
     // whole file.
     let partial = !nr.read.complete;
