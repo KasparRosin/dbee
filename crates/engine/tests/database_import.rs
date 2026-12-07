@@ -4715,3 +4715,138 @@ fn a_file_touched_since_inspected_says_touched_or_rewritten() {
     assert!(e.to_string().contains("touched or rewritten since it was inspected"), "{e}");
     assert_eq!(whole_of(server, &src), before);
 }
+
+// ---- what PUBLIC may do with the schema `public`, which an import into it keeps -----------------
+
+/// A table in the schema `public` and a function there closed to PUBLIC.
+const PUBLIC_SETUP: [&str; 4] = [
+    "CREATE TABLE public.t (a int)",
+    "INSERT INTO public.t VALUES (1)",
+    "CREATE FUNCTION public.f(int) RETURNS int LANGUAGE sql AS 'SELECT 1'",
+    "REVOKE ALL ON FUNCTION public.f(int) FROM PUBLIC",
+];
+
+/// `pg_dump` of the newest major on this machine (that of [`pgnew`]): the whole of `db` on
+/// `server`, with `extra`.
+fn pg_dump_newest(server: &Server, db: &str, path: &Path, extra: &[&str]) {
+    let major = pgnew().major();
+    let set = found_major(&search(&ToolEnv::of_this_machine(Vec::new(), Vec::new()), ToolFamily::Postgres), ToolFamily::Postgres, major)
+        .unwrap_or_else(|| panic!("no pg_dump {major} on this machine"));
+    let out = Command::new(set.path_of("pg_dump"))
+        .env_clear()
+        .env("PGPASSWORD", pw())
+        .args(["--no-password", "-h", "127.0.0.1", "-p", &server.port.to_string(), "-U", "postgres", "-f"])
+        .arg(path)
+        .args(extra)
+        .arg(db)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+}
+
+/// A role of no rights of its own, dropped at the end, after the databases bound later.
+fn reader(server: &'static Server) -> (String, DropAtEnd<'static>) {
+    let role = dbee_testkit::unique("m4_reader");
+    let guard = DropAtEnd::new(server, [format!("ROLE IF EXISTS \"{role}\"")]);
+    dbee_testkit::psql(server, &format!("CREATE ROLE \"{role}\"")).unwrap();
+    (role, guard)
+}
+
+/// The ACL of the schema `public` of `db`, and whether `role` may use it and create in it.
+fn schema_rights_of(server: &Server, db: &str, role: &str) -> String {
+    psql_on(
+        server,
+        db,
+        &format!(
+            "SELECT concat_ws(' ', (SELECT nspacl::text FROM pg_catalog.pg_namespace WHERE nspname = 'public'), \
+             has_schema_privilege('{role}', 'public', 'USAGE')::text, has_schema_privilege('{role}', 'public', 'CREATE')::text)"
+        ),
+    )
+}
+
+/// `role` may not execute `public.f(int)` in `db`.
+fn closed_to(server: &Server, db: &str, role: &str) -> bool {
+    psql_on(server, db, &format!("SELECT has_function_privilege('{role}', 'public.f(int)', 'EXECUTE')::text")) == "false"
+}
+
+/// [`schema_rights_of`] in a database made empty from `template0` on `server`: the default a new
+/// database has.
+fn template0_rights(server: &'static Server, role: &str) -> String {
+    let name = dbee_testkit::unique("m4_src");
+    let _gone = DropAtEnd::new(server, [format!("DATABASE IF EXISTS \"{name}\" WITH (FORCE)")]);
+    dbee_testkit::psql(server, &format!("CREATE DATABASE \"{name}\" TEMPLATE template0")).unwrap_or_else(|e| panic!("{}: {e}", server.name));
+    schema_rights_of(server, &name, role)
+}
+
+/// Replaces `src`, the database of `s`, with the file at `path`: the schema `public`'s ACL and
+/// what `role` may do with it are as before, the function closed to PUBLIC stays closed.
+fn replace_keeps_public_rights(s: &mut TestSession, server: &Server, src: &str, role: &str, path: &Path) {
+    let before = schema_rights_of(server, src, role);
+    import(s, json!({ "path": path, "into": "replace" })).unwrap_or_else(|e| panic!("{}: {e} [{}] {}", path.display(), e.code(), e.data()));
+    assert_eq!(schema_rights_of(server, src, role), before, "{}", path.display());
+    assert!(closed_to(server, src, role), "{}", path.display());
+    assert_eq!(psql_on(server, src, "SELECT count(*) FROM public.t"), "1", "{}", path.display());
+}
+
+/// Imports the file at `path` into a new database without Keep owners and into one with it: the
+/// schema `public`'s rights are `default` (the new database's own) without and `source` with;
+/// the function closed to PUBLIC is closed in both.
+fn into_new_databases(s: &mut TestSession, server: &'static Server, path: &Path, role: &str, default: &str, source: &str) {
+    for (keep, want) in [(false, default), (true, source)] {
+        let (new, _one, _drop) = new_database(server);
+        import(s, json!({ "path": path, "into": "new", "name": new, "keepOwners": keep }))
+            .unwrap_or_else(|e| panic!("{}: {e} [{}] {}", path.display(), e.code(), e.data()));
+        assert_eq!(schema_rights_of(server, &new, role), want, "{}: Keep owners {keep}", path.display());
+        assert!(closed_to(server, &new, role), "{}: Keep owners {keep}", path.display());
+    }
+}
+
+/// A database made on PostgreSQL 14, whose schema `public` everyone may use and create in, dumped
+/// by the newest pg_dump, which writes PUBLIC's rights on `public` as a pair (a REVOKE from
+/// PUBLIC and a GRANT to PUBLIC): a replace of that same database, from the archive, the plain
+/// file and the plain file with `--clean`, leaves the schema's rights as they were; into a new
+/// database the pair is left out whole without Keep owners and runs whole with it.
+#[test]
+fn rights_of_public_on_public_from_the_newest_pg_dump_on_pg14() {
+    require_testdb!();
+    let server = pg14();
+    let (role, _role) = reader(server);
+    let (mut s, src, _gone) = source_database(server, &PUBLIC_SETUP.map(String::from));
+    let source = schema_rights_of(server, &src, &role);
+    assert!(source.contains(",=UC/") && source.ends_with(" true true"), "{source}");
+    let default = template0_rights(server, &role);
+    for (name, extra) in [("public.dump", &["-Fc"][..]), ("public.sql", &[][..]), ("public-clean.sql", &["--clean"][..])] {
+        let path = file(&s, name);
+        pg_dump_newest(server, &src, &path, extra);
+        if extra != ["-Fc"] {
+            let text = std::fs::read_to_string(&path).unwrap();
+            assert!(text.contains("ON SCHEMA public FROM PUBLIC;") && text.contains("ON SCHEMA public TO PUBLIC;"), "{name}: no pair in {text}");
+        }
+        if extra != ["--clean"] {
+            into_new_databases(&mut s, server, &path, &role, &default, &source);
+        }
+        replace_keeps_public_rights(&mut s, server, &src, &role, &path);
+    }
+}
+
+/// dbee's own Export Database… (an archive, by the server's own pg_dump) of a database whose
+/// PUBLIC rights on the schema `public` differ from the server's default (on 14 CREATE revoked,
+/// a common hardening; on the newest CREATE granted): into a new database the schema keeps the
+/// new database's default without Keep owners and gets the source's with it; replaced into that
+/// same database, the schema's ACL and what a role may do with it are as before.
+#[test]
+fn rights_of_public_on_public_through_dbee_s_own_export() {
+    require_testdb!();
+    for (server, change) in [(pg14(), "REVOKE CREATE ON SCHEMA public FROM PUBLIC"), (pgnew(), "GRANT CREATE ON SCHEMA public TO PUBLIC")] {
+        let (role, _role) = reader(server);
+        let setup: Vec<String> = PUBLIC_SETUP.iter().chain([&change]).map(|sql| sql.to_string()).collect();
+        let (mut s, src, _gone) = source_database(server, &setup);
+        let source = schema_rights_of(server, &src, &role);
+        let default = template0_rights(server, &role);
+        assert_ne!(source, default, "{}", server.name);
+        let path = file(&s, &format!("own-public-{}.dump", server.name));
+        export(&mut s, &path, json!({ "format": "archive" }));
+        into_new_databases(&mut s, server, &path, &role, &default, &source);
+        replace_keeps_public_rights(&mut s, server, &src, &role, &path);
+    }
+}
