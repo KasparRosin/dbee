@@ -615,6 +615,14 @@ pub(super) async fn inspect(driver: Arc<dyn Driver>, db: PathBuf, allowed: Optio
     read.ok()
 }
 
+/// `replaceRefused` `inspectFirst`: a replace called without `confirmed` (or with an empty one); it
+/// runs only what an inspection of the file showed.
+pub(super) fn not_inspected() -> EngineError {
+    let why = "A replace runs only what an inspection of the file showed, and this one was not given it: inspect the file first, then import it with what the inspection answered; nothing was imported.";
+    let what = "Inspect the file with database.inspectFile (the same path), then import it again with its replaces.token as confirmed.";
+    DatabaseError::ReplaceRefused { objects: Vec::new(), what_to_do: Words::new("inspectFirst", what) }.into_error(why.to_owned())
+}
+
 /// `replaceRefused` `changedSinceInspected`: the database or the file is not what the confirmed
 /// inspection read.
 fn changed() -> EngineError {

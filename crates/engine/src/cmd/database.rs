@@ -861,7 +861,8 @@ fn import(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
             let message = why.message.clone();
             return Err(DatabaseError::ReplaceRefused { objects: Vec::new(), what_to_do: why }.into_error(message));
         }
-        return sqlite_replace::start(s, sqlite_replace::Replace { connection: id, path, confirmed });
+        let confirmed = confirmed.filter(|t| !t.is_empty()).ok_or_else(sqlite_replace::not_inspected)?;
+        return sqlite_replace::start(s, sqlite_replace::Replace { connection: id, path, confirmed: Some(confirmed) });
     }
     if kind == Some(DbKind::Sqlite) && into == "new" {
         let file = file.ok_or_else(|| bad("`file` is required for a new SQLite database file (an absolute path)"))?;
