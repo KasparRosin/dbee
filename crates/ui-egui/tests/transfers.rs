@@ -3487,7 +3487,9 @@ fn whole_in_view(ui: &mut Ui, id: &str) -> egui::Rect {
         let down = r.center().y > view.center().y;
         wheel(ui, if down { -12.0 } else { 12.0 });
     }
-    panic!("{id} never whole in the body's view")
+    let i = ui.inspect();
+    let said = |id: &str| tag_in(&i, id).map(|t| (t.get("rect").cloned(), t.get("visible").cloned()));
+    panic!("{id} never whole in the body's view: {:?} in the body {:?}; ROWS DELETED {:?}", said(id), said("dialog-body"), said("dialog-rows-of"))
 }
 
 /// The top of `id` as drawn: where it is when out of view, the part in view else.
