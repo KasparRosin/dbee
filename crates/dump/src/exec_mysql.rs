@@ -43,7 +43,7 @@ impl Filter for MysqlFilter {
         self.allowlist.statement(st, &t)
     }
     fn line(&mut self, l: &Line) -> Verdict {
-        self.allowlist.line(l)
+        dbee_sql::dumpfilter::mysql::line(l)
     }
     /// The server's word on how the session reads text, after each `SET` and each statement whose
     /// answer says backslashes are plain: whatever the file did to get there, a session that

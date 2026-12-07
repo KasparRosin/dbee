@@ -568,7 +568,7 @@ fn default_files_pass() {
                 for p in pieces(&made.stdout) {
                     let v = match &p {
                         Piece::Statement(s) => f.statement(s, &t),
-                        Piece::Line(l) => f.line(l),
+                        Piece::Line(l) => line(l),
                         other => panic!("{other:?}"),
                     };
                     if let Verdict::Refuse { why } = &v {

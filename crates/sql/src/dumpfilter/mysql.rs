@@ -316,12 +316,6 @@ impl Filter {
         Filter::default()
     }
 
-    /// What a client command line gets: mariadb-dump's sandbox line is dropped, anything else
-    /// (`\!`, `\.`, `\C`) is refused.
-    pub fn line(&mut self, l: &Line) -> Verdict {
-        line(l)
-    }
-
     /// What a statement gets.
     pub fn statement(&mut self, st: &Statement, t: &Target<'_>) -> Verdict {
         let s = Toks::new(&st.text);
@@ -545,7 +539,8 @@ impl Filter {
     }
 }
 
-/// What a client command line gets.
+/// What a client command line gets: mariadb-dump's sandbox line is dropped, anything else
+/// (`\!`, `\.`, `\C`) is refused.
 pub fn line(l: &Line) -> Verdict {
     let text = String::from_utf8_lossy(&l.text);
     if text.trim_end().starts_with("/*M!999999\\- enable the sandbox mode */") {
