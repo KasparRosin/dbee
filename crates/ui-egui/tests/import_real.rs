@@ -508,6 +508,40 @@ fn a_new_tables_encoding_chosen_reads_its_header_again() {
     }
 }
 
+/// Unarmed on pg14: a new table's file (`id,name`) rewritten on disk after its preview with
+/// another header and length (`id,title,price`), then IMPORT: the engine refuses the changed
+/// file, the page reads it again and shows its three columns under their names, with nothing
+/// said for developers, and IMPORT on; pressed again, the table is made from the new file.
+#[test]
+fn a_new_tables_file_changed_since_its_preview_is_read_and_matched_again() {
+    let db = dbee_testkit::require_testdb!();
+    let t = dbee_testkit::target(db.server("pg14").unwrap());
+    let made = scratch_name(&t, "imp_changed");
+    let mut ui = new_table_page(db, &t, &made, "id,name\n1,a\n");
+    assert_eq!(ui.value("newtable-columns")["columns"], json!(2), "the first file's two columns");
+    let path = ui.home.home.join(format!("{}.csv", made.name));
+    std::fs::write(&path, "id,title,price\n1,Lamp,9.5\n2,Desk,120\n").unwrap();
+    assert!(enabled(&mut ui, "import-run"), "IMPORT on for the file as previewed");
+    ui.click("import-run");
+    ui.until("the changed file read again", |ui| {
+        ui.document()["import"]["previewing"].is_null() && ui.tag("newtable-columns").is_some_and(|c| c["value"]["columns"] == json!(3))
+    });
+    ui.frame();
+    let names: Vec<Json> = (0..3).map(|n| ui.value(&format!("newtable-col-name-{n}"))).collect();
+    assert_eq!(names, [json!("id"), json!("title"), json!("price")], "the new header's names");
+    assert!(ui.tag("notice").is_none(), "no notice: {:?}", ui.tag("notice"));
+    let band = ui.tag("import-band").map(|b| b["value"].to_string()).unwrap_or_default();
+    assert!(!band.contains("newColumns") && !band.contains("addId"), "nothing said for developers: {band}");
+    assert!(enabled(&mut ui, "import-run"), "IMPORT on for the file read again");
+    ui.click("import-run");
+    ui.until("the page closed", |ui| import_tabs(ui).is_empty());
+    ui.until("the notice", |ui| ui.tag("notice").is_some());
+    assert_eq!(ui.value("notice"), json!(format!("Created {} with 2 rows.", made.qualified())));
+    drop(ui);
+    let titles = t.sql(&format!("SELECT title FROM {} ORDER BY id", made.qualified())).unwrap();
+    assert_eq!(titles, "Lamp\nDesk\n", "the new file's rows");
+}
+
 /// Unarmed on pg14: a new table's file rewritten on disk with other column names and read again
 /// (Enter in FILE): each NAME is the engine's for the new header, not the old one's.
 #[test]
