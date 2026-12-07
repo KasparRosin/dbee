@@ -299,7 +299,7 @@ fn closing_the_page_while_it_imports_asks_once() {
 const PRODUCTS: &str = "id,Product Name,price,added\n1,Coffee,3.50,2026-03-01\n2,Tea,2.80,2026-03-15\n";
 
 /// The new-table page in `t`'s scratch place with `text` read from `<made.name>.csv`.
-fn new_table_page(db: &dbee_testkit::TestDb, t: &TestTarget, made: &Made<'_>, text: &str) -> Ui {
+fn new_table_page(db: &dbee_testkit::TestDb, t: &TestTarget, made: &Made<'_>, text: impl AsRef<[u8]>) -> Ui {
     let mut ui = window_on(db, t);
     ui.execute("schema.importNewTable", json!({ "schema": made.schema, "dialog": true }));
     ui.frame();
@@ -465,6 +465,46 @@ fn a_new_tables_delimiter_changed_reads_the_file_again() {
         assert_eq!(band, None, "`{delimiter}`: nothing refused");
         assert_eq!(ui.value("import-delimiter"), json!(delimiter), "read as `{delimiter}`");
         assert_eq!(ui.value("newtable-columns")["columns"], json!(columns), "`{delimiter}`: {columns} columns");
+    }
+}
+
+/// Unarmed on pg14 and mysql80: a new table from a Windows-1257 file whose header has a letter
+/// outside ASCII (`id,šokk`): read as UTF-8 its header is not read and IMPORT is off; Windows-1257
+/// chosen, COLUMNS shows the file's two columns under their names, nothing is said wrong, IMPORT is
+/// on, and the table made holds `žž` under `šokk`.
+#[test]
+fn a_new_tables_encoding_chosen_reads_its_header_again() {
+    let db = dbee_testkit::require_testdb!();
+    let all = families(db);
+    for t in all.iter().take(2) {
+        let at = t.name();
+        let made = scratch_name(t, "imp_new");
+        // `š` is F0 and `ž` FE in Windows-1257; neither byte is UTF-8.
+        let mut ui = new_table_page(db, t, &made, b"id,\xF0okk\n1,\xFE\xFE\n");
+        assert!(!enabled(&mut ui, "import-run"), "{at}: IMPORT off while the header is read as UTF-8");
+        choose_encoding(&mut ui, "windows-1257", "windows1257");
+        let columns = ui.value("newtable-columns")["columns"].clone();
+        if columns != json!(2) {
+            let draft = ui.document()["import"]["draft"].clone();
+            let seen = json!({ "newTable": draft["newTable"], "columns": draft["columns"], "used": draft["used"], "rows": draft["rows"] });
+            // The same file read by the engine alone, told only the encoding.
+            let tab = import_tabs(&mut ui).first().map(|tab| tab["id"].clone()).unwrap_or_default();
+            let path = ui.home.home.join(format!("{}.csv", made.name));
+            ui.execute("import.preview", json!({ "tab": tab, "path": path, "encoding": "windows-1257" }));
+            ui.until("the engine's read", |ui| ui.document()["import"]["previewing"].is_null());
+            let alone = ui.document()["import"]["draft"]["newTable"]["columns"].clone();
+            panic!("{at}: {columns} columns after Windows-1257 was chosen; the page's draft {seen}; read with only the encoding: {alone}");
+        }
+        assert_eq!((ui.value("newtable-col-name-0"), ui.value("newtable-col-name-1")), (json!("id"), json!("šokk")), "{at}");
+        assert!(ui.tag("import-band").is_none() && ui.tag("import-note").is_none(), "{at}: nothing said wrong");
+        assert!(enabled(&mut ui, "import-run"), "{at}: IMPORT on");
+        ui.click("import-run");
+        ui.until("the page closed", |ui| import_tabs(ui).is_empty());
+        ui.until("the notice", |ui| ui.tag("notice").is_some());
+        assert_eq!(ui.value("notice"), json!(format!("Created {} with 1 row.", made.qualified())), "{at}");
+        drop(ui);
+        let rows = t.sql(&format!("SELECT * FROM {}", made.qualified())).unwrap();
+        assert_eq!(rows, "1|žž\n", "{at}: the new table holds the file's letters");
     }
 }
 
