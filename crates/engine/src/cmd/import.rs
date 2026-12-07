@@ -1326,31 +1326,7 @@ fn preview(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
     };
     let stop = Arc::new(crate::jobs::Stop::default());
     let open = crate::transfers::side::open_side_connection(s, import.connection, dbee_driver::Purpose::Transfer, Arc::clone(&stop))?;
-    let stopped = Arc::clone(&stop);
-    let job = s.spawn_stoppable_job("import.preview", stop, async move {
-        // A stop drops the preview where it is: its side connection goes with it, and the server
-        // ends the transaction that held the temporary table.
-        let r = tokio::select! {
-            r = preview_job(open, plan) => r,
-            () = stopped.stopped() => Err(crate::transfers::cancelled()),
-        };
-        let apply: crate::Apply = Box::new(move |s: &mut Session| {
-            let draft = r?;
-            let answer = serde_json::to_value(&draft).map_err(|e| EngineError::Internal { id: "import.preview".into(), msg: e.to_string() })?;
-            if let Some(Tab::Import(i)) = s.state.tab_mut(tab)
-                && i.seq == draft.seq
-            {
-                i.draft = Some(Arc::new(draft));
-            }
-            Ok(answer)
-        });
-        apply
-    });
-    if let Some(Tab::Import(i)) = s.state.tab_mut(tab) {
-        i.previewing = Some(job);
-        i.seq = seq;
-    }
-    Ok(Outcome::Started(job))
+    Ok(spawn_preview(s, tab, seq, stop, preview_job(open, plan)))
 }
 
 /// The preview's job: the file read on a blocking thread, matched, converted, and its first rows
@@ -1377,43 +1353,17 @@ async fn preview_job(
     }
     let matching = match_columns(&read.columns, &plan.columns, &plan.given, plan.fold).map_err(|b| mapping_refused(&b))?;
     let encoding = encoding_found(&read);
-    let mut problems = Vec::new();
-    if let Some(e) = &read.error
-        && !stops_utf8(&e.kind)
-    {
-        problems.push(CellProblem {
-            row: e.row.unwrap_or(read.records.saturating_add(1)),
-            line: Some(e.line),
-            byte: Some(e.byte),
-            column: String::new(),
-            message: e.what(),
-            cut: Cut::of(&e.kind),
-        });
-    }
     // The columns that take a value from the file, with where it comes from.
     let fed: Vec<(&ColumnInfo, usize)> = plan.columns.iter().zip(&matching.applied).filter_map(|(c, (_, from))| from.map(|f| (c, f))).collect();
     let (values, converted_problems) = converted(&read.rows, &fed, core_read_as(&used), plan.file.kind != FileKind::Csv);
-    problems.extend(converted_problems.into_iter().map(|p| CellProblem {
-        row: p.row,
-        line: p.line,
-        byte: None,
-        column: p.column,
-        message: p.message,
-        cut: None,
-    }));
+    let mut problems = first_problems(&read, converted_problems);
     let mut stored_rows: Vec<Vec<Option<String>>> = vec![Vec::new(); values.len()];
     if !fed.is_empty() && !values.is_empty() {
         let conn = open.await.map_err(|e| db_failed(&e.into_db_error()))?;
         let fed_columns: Vec<&ColumnInfo> = fed.iter().map(|(c, _)| *c).collect();
         let stored = preview_on(&conn, &plan.table, &fed_columns, &values).await.map_err(|e| db_failed(&e))?;
         drop(conn);
-        for (i, column, message) in stored.refused {
-            if let Some((row, line, _)) = read.rows.get(i)
-                && problems.len() < dbee_transfer::import::MAX_PROBLEMS
-            {
-                problems.push(CellProblem { row: *row, line: Some(*line), byte: None, column: column.unwrap_or_default(), message, cut: None });
-            }
-        }
+        add_refused(&mut problems, stored.refused, &read);
         stored_rows = stored.rows;
     }
     problems.sort_by_key(|p| p.row);
@@ -1426,7 +1376,6 @@ async fn preview_job(
             matching.applied.iter().map(|(_, from)| if from.is_some() { it.next().flatten() } else { None }).collect()
         })
         .collect();
-    let first = read.rows.first().map(|(_, _, v)| v.clone()).unwrap_or_default();
     Ok(ImportDraft {
         stamp,
         seq: plan.seq,
@@ -1439,12 +1388,7 @@ async fn preview_job(
         },
         detected,
         used,
-        file_columns: read
-            .columns
-            .iter()
-            .enumerate()
-            .map(|(index, name)| FileColumn { index, name: name.clone(), example: first.get(index).and_then(|v| v.text()).map(str::to_owned) })
-            .collect(),
+        file_columns: file_columns(&read),
         table_columns: plan
             .columns
             .iter()
@@ -1477,29 +1421,7 @@ fn new_table_preview(s: &mut Session, tab: TabId, connection: ConnectionId, ask:
     let seq = PREVIEW_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed).saturating_add(1);
     let stop = Arc::new(crate::jobs::Stop::default());
     let open = crate::transfers::side::open_side_connection(s, connection, dbee_driver::Purpose::Transfer, Arc::clone(&stop))?;
-    let stopped = Arc::clone(&stop);
-    let job = s.spawn_stoppable_job("import.preview", stop, async move {
-        let r = tokio::select! {
-            r = new_preview_job(open, ask, seq, keep) => r,
-            () = stopped.stopped() => Err(crate::transfers::cancelled()),
-        };
-        let apply: crate::Apply = Box::new(move |s: &mut Session| {
-            let draft = r?;
-            let answer = serde_json::to_value(&draft).map_err(|e| EngineError::Internal { id: "import.preview".into(), msg: e.to_string() })?;
-            if let Some(Tab::Import(i)) = s.state.tab_mut(tab)
-                && i.seq == draft.seq
-            {
-                i.draft = Some(Arc::new(draft));
-            }
-            Ok(answer)
-        });
-        apply
-    });
-    if let Some(Tab::Import(i)) = s.state.tab_mut(tab) {
-        i.previewing = Some(job);
-        i.seq = seq;
-    }
-    Ok(Outcome::Started(job))
+    Ok(spawn_preview(s, tab, seq, stop, new_preview_job(open, ask, seq, keep)))
 }
 
 /// The preview of a new table: the file read and scanned, the table planned, and the first rows
@@ -1518,30 +1440,10 @@ async fn new_preview_job(
     let nt = plan_new_table(&ask, &nr)?;
     let bytes = std::fs::metadata(&ask.path).map(|m| m.len()).unwrap_or(0);
     let encoding = encoding_found(&nr.read);
-    let mut problems = Vec::new();
-    if let Some(e) = &nr.read.error
-        && !stops_utf8(&e.kind)
-    {
-        problems.push(CellProblem {
-            row: e.row.unwrap_or(nr.read.records.saturating_add(1)),
-            line: Some(e.line),
-            byte: Some(e.byte),
-            column: String::new(),
-            message: e.what(),
-            cut: Cut::of(&e.kind),
-        });
-    }
     let (ddl_columns, fed) = new_columns_of(d, &nt, &nr.read.columns);
     let fed_refs: Vec<(&ColumnInfo, usize)> = fed.iter().map(|(c, i)| (c, *i)).collect();
     let (values, converted_problems) = converted(&nr.read.rows, &fed_refs, core_read_as(&nr.used), ask.file.kind != FileKind::Csv);
-    problems.extend(converted_problems.into_iter().map(|p| CellProblem {
-        row: p.row,
-        line: p.line,
-        byte: None,
-        column: p.column,
-        message: p.message,
-        cut: None,
-    }));
+    let mut problems = first_problems(&nr.read, converted_problems);
     let can_make =
         nt.columns.iter().filter(|c| c.include).all(|c| !c.name.trim().is_empty() && c.problem.as_ref().is_none_or(|p| p.code != "nameTwice"));
     let mut stored_rows = values.clone();
@@ -1550,13 +1452,7 @@ async fn new_preview_job(
         let columns: Vec<&ColumnInfo> = fed.iter().map(|(c, _)| c).collect();
         let stored = preview_new_on(&conn, &ask.schema, &ddl_columns, &columns, &values).await.map_err(|e| db_failed(&e))?;
         drop(conn);
-        for (i, column, message) in stored.refused {
-            if let Some((row, line, _)) = nr.read.rows.get(i)
-                && problems.len() < dbee_transfer::import::MAX_PROBLEMS
-            {
-                problems.push(CellProblem { row: *row, line: Some(*line), byte: None, column: column.unwrap_or_default(), message, cut: None });
-            }
-        }
+        add_refused(&mut problems, stored.refused, &nr.read);
         stored_rows = stored.rows;
     }
     problems.sort_by_key(|p| p.row);
@@ -1576,7 +1472,6 @@ async fn new_preview_job(
             row
         })
         .collect();
-    let first = nr.read.rows.first().map(|(_, _, v)| v.clone()).unwrap_or_default();
     Ok(ImportDraft {
         stamp,
         seq,
@@ -1589,13 +1484,7 @@ async fn new_preview_job(
         },
         detected: nr.detected.clone(),
         used: nr.used.clone(),
-        file_columns: nr
-            .read
-            .columns
-            .iter()
-            .enumerate()
-            .map(|(index, name)| FileColumn { index, name: name.clone(), example: first.get(index).and_then(|v| v.text()).map(str::to_owned) })
-            .collect(),
+        file_columns: file_columns(&nr.read),
         encoding,
         encodings: encodings(),
         scan: Scan { records: Some(nr.read.records), complete: nr.read.complete && nr.read.error.is_none(), problems },
@@ -1603,6 +1492,91 @@ async fn new_preview_job(
         rows,
         ..ImportDraft::default()
     })
+}
+
+/// `import.preview`'s job on a side connection of its own, held by the tab; its draft is stored on
+/// the tab when it is still the tab's newest preview (`seq`).
+fn spawn_preview(
+    s: &mut Session,
+    tab: TabId,
+    seq: u64,
+    stop: Arc<crate::jobs::Stop>,
+    work: impl std::future::Future<Output = Result<ImportDraft, EngineError>> + Send + 'static,
+) -> Outcome {
+    let stopped = Arc::clone(&stop);
+    let job = s.spawn_stoppable_job("import.preview", stop, async move {
+        // A stop drops the preview where it is: its side connection goes with it, and the server
+        // ends the transaction that held the temporary table.
+        let r = tokio::select! {
+            r = work => r,
+            () = stopped.stopped() => Err(crate::transfers::cancelled()),
+        };
+        let apply: crate::Apply = Box::new(move |s: &mut Session| {
+            let draft = r?;
+            let answer = serde_json::to_value(&draft).map_err(|e| EngineError::Internal { id: "import.preview".into(), msg: e.to_string() })?;
+            if let Some(Tab::Import(i)) = s.state.tab_mut(tab)
+                && i.seq == draft.seq
+            {
+                i.draft = Some(Arc::new(draft));
+            }
+            Ok(answer)
+        });
+        apply
+    });
+    if let Some(Tab::Import(i)) = s.state.tab_mut(tab) {
+        i.previewing = Some(job);
+        i.seq = seq;
+    }
+    Outcome::Started(job)
+}
+
+/// A preview's problems before its rows are stored: the read's error (unless it is one the
+/// draft's `encoding` tells of, [`stops_utf8`]), then the values that could not be converted.
+fn first_problems(read: &FileRead, unconverted: Vec<dbee_transfer::import::Problem>) -> Vec<CellProblem> {
+    let mut problems = Vec::new();
+    if let Some(e) = &read.error
+        && !stops_utf8(&e.kind)
+    {
+        problems.push(CellProblem {
+            row: e.row.unwrap_or(read.records.saturating_add(1)),
+            line: Some(e.line),
+            byte: Some(e.byte),
+            column: String::new(),
+            message: e.what(),
+            cut: Cut::of(&e.kind),
+        });
+    }
+    problems.extend(unconverted.into_iter().map(|p| CellProblem {
+        row: p.row,
+        line: p.line,
+        byte: None,
+        column: p.column,
+        message: p.message,
+        cut: None,
+    }));
+    problems
+}
+
+/// The rows of `read` the server refused in a preview's temporary table, added to `problems` while
+/// they hold fewer than [`dbee_transfer::import::MAX_PROBLEMS`].
+fn add_refused(problems: &mut Vec<CellProblem>, refused: Vec<(usize, Option<String>, String)>, read: &FileRead) {
+    for (i, column, message) in refused {
+        if let Some((row, line, _)) = read.rows.get(i)
+            && problems.len() < dbee_transfer::import::MAX_PROBLEMS
+        {
+            problems.push(CellProblem { row: *row, line: Some(*line), byte: None, column: column.unwrap_or_default(), message, cut: None });
+        }
+    }
+}
+
+/// The file's columns as a draft gives them, each with its value in the first row read.
+fn file_columns(read: &FileRead) -> Vec<FileColumn> {
+    let first = read.rows.first().map(|(_, _, v)| v.clone()).unwrap_or_default();
+    read.columns
+        .iter()
+        .enumerate()
+        .map(|(index, name)| FileColumn { index, name: name.clone(), example: first.get(index).and_then(|v| v.text()).map(str::to_owned) })
+        .collect()
 }
 
 /// The file at `path` as the system describes it: its device and inode, its length, and when its
