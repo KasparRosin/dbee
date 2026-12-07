@@ -216,14 +216,9 @@ fn outside_of(brings: &sqlite_plan::SqliteFile) -> Option<(String, String)> {
     Some((m.on.clone().unwrap_or_default(), format!("makes the {} {} on", m.kind, m.name)))
 }
 
-/// Why a file that reaches `table`, which it does not make, is refused.
-fn outside_why(table: &str, what: &str) -> Words {
-    Words::new("outsideTheFile", format!("The file {what} {table}, which it does not make: a replace changes only what the file makes."))
-}
-
 /// The refusal of a file that reaches `table`, which it does not make.
 fn outside(table: &str, what: &str) -> EngineError {
-    let why = outside_why(table, what);
+    let why = Words::new("outsideTheFile", format!("The file {what} {table}, which it does not make: a replace changes only what the file makes."));
     let what_to_do = Words::new("exportTogether", "Export the database again with that table, or import into a new file.");
     let message = format!("{} Nothing was imported.", why.message);
     DatabaseError::DumpRefused { why, object: Some(table.to_owned()), statement: None, line: None, what_to_do }.into_error(message)
@@ -526,9 +521,10 @@ pub(super) struct Said {
     /// and whether the replace applies it.
     settings: Vec<Setting>,
     /// Why the replace would be refused, when it would: more rows of the database reference
-    /// nothing than the replace compares (`fixForeignKeys`); the file reaches a table it does not
-    /// make (`outsideTheFile`); a statement of the file is not allowed (`notAllowed`). For the
-    /// last two nothing else is read and the lists are empty.
+    /// nothing than the replace compares (`fixForeignKeys`); or the replace refuses the file
+    /// whatever the database holds, said as the replace's error code and message (`dumpRefused`:
+    /// it reaches a table it does not make, or a statement is not allowed; `dumpIncomplete`;
+    /// `file`): the database is then not read and the lists are empty.
     blocked: Option<Words>,
     /// A hash of everything above, of the file as it was read (its length, modification time
     /// and bytes), of the database's schema version and of the row count of each table in
@@ -621,17 +617,29 @@ async fn settings_of(conn: &dyn Connection, file: &[(String, String)], whole: bo
 /// `database.inspectFile`'s `replaces` for the SQLite dump at `path` and the SQLite database
 /// `db`, read in one read transaction of a connection of its own; `None` when the file or the
 /// database cannot be read (the replace itself then says why).
-pub(super) async fn inspect(driver: Arc<dyn Driver>, db: PathBuf, allowed: Option<Vec<PathBuf>>, path: PathBuf, compressed: bool) -> Option<Said> {
-    let brings = tokio::task::spawn_blocking(move || sqlite_file(&path, compressed)).await.ok()?.ok()?;
-    // A file the replace refuses whatever the database holds: said at once, with a token that
-    // lets the replace refuse it in the same words.
+pub(super) async fn inspect(driver: Arc<dyn Driver>, db: PathBuf, allowed: Option<Vec<PathBuf>>, path: PathBuf, facts: &inspect::Inspected) -> Option<Said> {
+    // A file the replace refuses whatever the database holds, checked as the replace checks it
+    // before it reads the database: said at once in the replace's own words, with a token that
+    // lets the replace say them.
+    let made_by = match super::sqlite_import::check_file(facts) {
+        Ok((_, made_by)) => made_by,
+        Err(e) => return Some(refused_said(&e, Stamp::default())),
+    };
+    let (file, compressed) = (path.clone(), facts.compressed);
+    let brings = match tokio::task::spawn_blocking(move || sqlite_file(&file, compressed)).await {
+        Ok(Ok(brings)) => brings,
+        Ok(Err(os)) => return Some(refused_said(&read_failed(path, os), Stamp::default())),
+        Err(e) => return Some(refused_said(&read_failed(path, e.to_string()), Stamp::default())),
+    };
     let refusal = match (outside_of(&brings), &brings.refused) {
-        (Some((table, what)), _) => Some(outside_why(&table, &what)),
-        (None, Some(r)) => Some(Words::new("notAllowed", format!("Line {}: {}.", r.line, r.why))),
+        (Some((table, what)), _) => Some(outside(&table, &what)),
+        (None, Some(r)) => {
+            Some(exec_failed(exec::ExecError::Refused { why: r.why.clone(), line: r.line, statement: r.statement.clone() }, &path, made_by))
+        }
         (None, None) => None,
     };
-    if let Some(why) = refusal {
-        return Some(refused_said(why, brings.stamp));
+    if let Some(e) = refusal {
+        return Some(refused_said(&e, brings.stamp));
     }
     let conn = connect(driver.as_ref(), &db, allowed.as_deref()).await.ok()?;
     let read = async {
@@ -645,10 +653,11 @@ pub(super) async fn inspect(driver: Arc<dyn Driver>, db: PathBuf, allowed: Optio
     read.ok()
 }
 
-/// [`Said`] of a file the replace refuses whatever the database holds: `blocked` says why, and
-/// the token is a hash of those words and of the file as it was read.
-fn refused_said(why: Words, stamp: Stamp) -> Said {
-    let rest = format!("{}\n{}:{}:{}", why.message, stamp.bytes, stamp.hash, stamp.modified);
+/// [`Said`] of a file the replace refuses with `e` whatever the database holds: `blocked` is
+/// `e`'s code and message, and the token a hash of them and of the file as it was read.
+fn refused_said(e: &EngineError, stamp: Stamp) -> Said {
+    let why = Words::new(e.code(), e.to_string());
+    let rest = format!("{}\n{}\n{}:{}:{}", why.code, why.message, stamp.bytes, stamp.hash, stamp.modified);
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for b in rest.bytes() {
         h ^= u64::from(b);

@@ -622,10 +622,11 @@ fn other_table_shapes_are_replaced_whole() {
         let before = schema_and_rows(&sqlite3, &db);
         // The inspection says at once why the file cannot replace, in the words the replace
         // then refuses it with, and still answers the token that lets the replace say it.
-        let said = inspect(&mut s, &dump)["replaces"].clone();
+        let facts = inspect(&mut s, &dump);
+        let said = facts["replaces"].clone();
         let blocked = said["blocked"]["message"].as_str().unwrap_or_default().to_owned();
         if what == "fts5" {
-            assert!(!blocked.is_empty(), "{what}: the inspection does not say why: {said}");
+            assert!(!blocked.is_empty(), "{what}: the inspection does not say why: {facts}");
             assert!(said["token"].as_str().is_some_and(|t| !t.is_empty()), "{what}: {said}");
         } else {
             assert!(said["blocked"].is_null(), "{what}: {said}");
