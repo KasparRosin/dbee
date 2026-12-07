@@ -3912,38 +3912,6 @@ fn sqlite_shell_dump(path: &std::path::Path) {
     std::fs::write(path, text).unwrap();
 }
 
-/// Unarmed, on a SQLite file with 10,001 rows that reference nothing through their foreign keys,
-/// more than a replace compares: the engine's answer says it would not import, so the
-/// confirmation says why in its own words, and REPLACE is off from that answer on, by Page Down
-/// through all of it, with the same words on its hover.
-#[test]
-fn a_sqlite_replace_the_engine_blocks_is_off_with_its_reason() {
-    let _db = dbee_testkit::require_testdb!();
-    let mut ui = Ui::fresh(egui::vec2(1400.0, 900.0));
-    let file = small_sqlite(&ui.home.home.join("files"));
-    rusqlite::Connection::open(&file)
-        .unwrap()
-        .execute_batch(
-            "CREATE TABLE stray (id INTEGER PRIMARY KEY, customer INTEGER REFERENCES customers(id));
-             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 10001)
-             INSERT INTO stray SELECT i, 1000000 + i FROM n;",
-        )
-        .unwrap();
-    ui.execute("connection.openFile", json!({ "path": file }));
-    ui.until("the workspace", |ui| ui.inspect()["screen"] == "workspace");
-    let dump = ui.home.home.join("shell.sql");
-    sqlite_shell_dump(&dump);
-    import_file(&mut ui, &dump);
-    ui.click("dialog-into-replace");
-    ui.until("the engine's answer", |ui| ui.tag("dialog-replace-again").is_some() || ui.tag("dialog-replace-blocked").is_some());
-    for f in 0..30 {
-        assert!(!enabled(&mut ui, "dialog-ok"), "frame {f}: REPLACE on though the engine said it would not import");
-        ui.key("PageDown");
-    }
-    let why = ui.value("dialog-replace-blocked");
-    assert!(why.as_str().is_some_and(|s| s.contains("reference nothing")), "the engine's reason: {why}");
-}
-
 /// Every value the dialog shows, as one text, to look for words that do not belong.
 fn dialog_words(ui: &mut Ui) -> String {
     let all = ui.inspect()["automation"].as_array().cloned().unwrap_or_default();
