@@ -193,17 +193,7 @@ async fn run(plan: Replace, side: SideConnect, stop: &Stop, progress: &Progress)
     let gate = ApplyGate::default();
     let mut checked = hold::Unchanged { inner: &mut filter, before: stamp.as_ref(), path: &plan.path };
     let x = Exec { conn: conn.as_ref(), file: &plan.path, maker, filter: &mut checked, progress, gate: &gate };
-    let mut running = std::pin::pin!(exec::run_begun(x, &before, &after));
-    let ran = tokio::select! {
-        biased;
-        ran = &mut running => ran,
-        () = stop.stopped() => {
-            if gate.cancel() && conn.canceller().cancel().await.is_err() {
-                log::info!("a cancel request was not delivered");
-            }
-            running.await
-        }
-    };
+    let ran = super::ran_until_ended(exec::run_begun(x, &before, &after), stop, &gate, conn.as_ref()).await;
     let done = match ran {
         Ok(done) => done,
         Err(e) => {

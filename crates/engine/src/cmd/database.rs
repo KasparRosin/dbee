@@ -32,6 +32,7 @@ use dbee_config::DbKind;
 use dbee_config::settings::{Folder, ToolFamily, load_folder};
 use dbee_core::TableRef;
 use dbee_driver::transfer::Progress;
+use dbee_driver::{ApplyGate, Connection};
 use serde::Serialize;
 use serde_json::json;
 
@@ -896,6 +897,23 @@ fn needs_tool17(s: &Session, id: ConnectionId, tool: Option<&ToolState>) -> Opti
     let from_server =
         || s.state.connection(Which::Id(id)).is_some_and(|c| c.config.kind == DbKind::Postgres && export::pg_version(c.info.version_num).major >= 17);
     from_tool.or_else(|| from_server().then_some(true))
+}
+
+/// `running`, the executor's run, to its end. A stop marks the gate cancelled and, while the run's
+/// statements before `COMMIT` run, asks the server to cancel the one in flight; `running` then ends
+/// as that leaves it.
+async fn ran_until_ended<T>(running: impl Future<Output = T>, stop: &Stop, gate: &ApplyGate, conn: &dyn Connection) -> T {
+    let mut running = std::pin::pin!(running);
+    tokio::select! {
+        biased;
+        ran = &mut running => ran,
+        () = stop.stopped() => {
+            if gate.cancel() && conn.canceller().cancel().await.is_err() {
+                log::info!("a cancel request was not delivered");
+            }
+            running.await
+        }
+    }
 }
 
 /// A database import's transfer for [`crate::transfers::start`] from the dump at `path` (`size`
