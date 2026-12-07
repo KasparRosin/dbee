@@ -432,8 +432,10 @@ struct Stream<'a> {
     sql: &'a str,
     more: bool,
     lexer: Lexer<'a>,
-    /// `toks[0]` is token number `base`.
+    /// `toks[start]` is token number `base`; the tokens before `start` are forgotten, and moved out
+    /// once they are more than half of `toks`, so each kept token is moved at most once on average.
     toks: Vec<Token>,
+    start: usize,
     base: usize,
     /// [`ScanFrom::tokens`] and [`ScanFrom::body_tokens`].
     tokens: usize,
@@ -448,22 +450,27 @@ struct Stream<'a> {
 }
 
 impl Stream<'_> {
+    /// The kept tokens: `kept()[0]` is token number `base`.
+    fn kept(&self) -> &[Token] {
+        self.toks.get(self.start..).unwrap_or_default()
+    }
+
     /// Token number `k`, lexed if need be; `None` past the end of the text, and past a cap (which
     /// [`Stream::over`] then holds).
     fn get(&mut self, k: usize) -> Option<&Token> {
-        while self.base.saturating_add(self.toks.len()) <= k {
-            if self.base.saturating_add(self.toks.len()).saturating_sub(self.first) >= self.tokens {
+        while self.base.saturating_add(self.kept().len()) <= k {
+            if self.base.saturating_add(self.kept().len()).saturating_sub(self.first) >= self.tokens {
                 self.over = Some(self.tokens);
                 return None;
             }
-            if self.toks.len() >= self.body_tokens {
+            if self.kept().len() >= self.body_tokens {
                 self.over = Some(self.body_tokens);
                 return None;
             }
             let t = self.lexer.next()?;
             self.toks.push(t);
         }
-        self.toks.get(k.checked_sub(self.base)?)
+        self.kept().get(k.checked_sub(self.base)?)
     }
 
     /// Token `k` cannot change with more text: [`reach`] ends before the text does, or no text follows.
@@ -477,7 +484,7 @@ impl Stream<'_> {
         }
         let _ = self.get(k.saturating_add(1));
         let local = k.saturating_sub(self.base);
-        reach(self.d, &self.toks, local, self.sql) < self.sql.len()
+        reach(self.d, self.kept(), local, self.sql) < self.sql.len()
     }
 
     /// The first token after `k` the server reads as code, lexed if need be; `Err` when it is not
@@ -518,11 +525,15 @@ impl Stream<'_> {
 
     /// Forgets the tokens before `k`.
     fn forget(&mut self, k: usize) {
-        let n = k.saturating_sub(self.base).min(self.toks.len());
-        #[cfg(test)]
-        tests::MOVED.with(|m| m.set(m.get().saturating_add(self.toks.len().saturating_sub(n))));
-        self.toks.drain(..n);
+        let n = k.saturating_sub(self.base).min(self.kept().len());
+        self.start = self.start.saturating_add(n);
         self.base = self.base.saturating_add(n);
+        if self.start > self.toks.len() / 2 {
+            #[cfg(test)]
+            tests::MOVED.with(|m| m.set(m.get().saturating_add(self.toks.len().saturating_sub(self.start))));
+            self.toks.drain(..self.start);
+            self.start = 0;
+        }
     }
 }
 
@@ -559,6 +570,7 @@ pub(crate) fn scan_one(d: Dialect, sql: &str, from: usize, how: &ScanFrom<'_>, s
         more: how.more,
         lexer: Lexer::new(d, sql, how.reading, from),
         toks: Vec::new(),
+        start: 0,
         base: 0,
         tokens: how.tokens,
         body_tokens: how.body_tokens,
@@ -676,7 +688,7 @@ fn scan_stream(s: &mut Stream<'_>, from: usize, how: &ScanFrom<'_>, seen: &mut d
                 return Scan::More { lead: 0 };
             }
             s.forget(k);
-            body = lex.bodies.body(sql, &s.toks, 0);
+            body = lex.bodies.body(sql, s.kept(), 0);
             plain = matches!(body, Body::Plain);
         }
         if counts_brackets {
@@ -697,7 +709,7 @@ fn scan_stream(s: &mut Stream<'_>, from: usize, how: &ScanFrom<'_>, seen: &mut d
             if matches!(body, Body::Compound(_)) && s.next_code(k).is_err() {
                 return Scan::More { lead: 0 };
             }
-            body.step(sql, &s.toks, k.saturating_sub(s.base));
+            body.step(sql, s.kept(), k.saturating_sub(s.base));
         }
         seen(&t);
         grow(&mut cur, from, t.range.end);
