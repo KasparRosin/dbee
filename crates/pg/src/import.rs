@@ -22,7 +22,9 @@ fn writable(conn: &PgConnection) -> Result<(), DbError> {
     if conn.read_only { Err(DbError::Other("a read-only connection takes no import".into())) } else { Ok(()) }
 }
 
-/// One statement as one extended-protocol exchange; its rows read and dropped.
+/// One statement as one extended-protocol exchange; its rows read and dropped. A query's rows
+/// (`SELECT pg_catalog.setval(…)` answers one) are not rows the import changed: its
+/// `rows_affected` is `Some(0)`.
 async fn one(conn: &PgConnection, sql: &str) -> Result<StatementDone, DbError> {
     let none: [(&(dyn ToSql + Sync), Type); 0] = [];
     let rows = conn.client().query_typed_raw(sql, none).await.map_err(|e| conn.error(&e))?;
@@ -30,7 +32,26 @@ async fn one(conn: &PgConnection, sql: &str) -> Result<StatementDone, DbError> {
     while let Some(row) = rows.next().await {
         row.map_err(|e| conn.error(&e))?;
     }
-    Ok(StatementDone { rows_affected: rows.rows_affected(), no_backslash_escapes: None })
+    let changed = if is_query(sql) { Some(0) } else { rows.rows_affected() };
+    Ok(StatementDone { rows_affected: changed, no_backslash_escapes: None })
+}
+
+/// The statement only reads: its first word, after blanks, comments and opening parentheses, is
+/// `SELECT`, `VALUES`, `TABLE` or `SHOW`, whose command tag counts the rows it answers.
+fn is_query(sql: &str) -> bool {
+    let mut rest = sql;
+    loop {
+        rest = rest.trim_start_matches(|c: char| c.is_whitespace() || c == '(');
+        if let Some(after) = rest.strip_prefix("--") {
+            rest = after.split_once('\n').map_or("", |(_, next)| next);
+        } else if let Some(after) = rest.strip_prefix("/*") {
+            rest = after.split_once("*/").map_or("", |(_, next)| next);
+        } else {
+            break;
+        }
+    }
+    let word: String = rest.chars().take_while(char::is_ascii_alphabetic).collect();
+    ["SELECT", "VALUES", "TABLE", "SHOW"].iter().any(|w| word.eq_ignore_ascii_case(w))
 }
 
 /// `Connection::import_statement`.
@@ -105,4 +126,33 @@ pub async fn copy_in(conn: &PgConnection, sql: &str, mut data: BytesIn) -> Resul
         sink.send(Cursor::new(chunk)).await.map_err(|e| conn.error(&e))?;
     }
     sink.as_mut().finish().await.map_err(|e| conn.error(&e))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_query;
+
+    /// A dump's `SELECT pg_catalog.setval(…)` and `set_config(…)` are queries, whose answered row is
+    /// not a row stored; its INSERT, COPY and DML are not.
+    #[test]
+    fn a_dumps_selects_are_queries_and_its_inserts_are_not() {
+        for sql in [
+            "SELECT pg_catalog.setval('public.a_id_seq', 2, true);",
+            "SELECT pg_catalog.set_config('search_path', '', false);",
+            "  -- set\n/* c */ (select 1)",
+            "values (1)",
+        ] {
+            assert!(is_query(sql), "{sql}");
+        }
+        for sql in [
+            "INSERT INTO public.a VALUES (1);",
+            "-- SELECT\nINSERT INTO a VALUES (1)",
+            "UPDATE a SET x = 1",
+            "CREATE TABLE selected (x int)",
+            "SELECTX",
+            "",
+        ] {
+            assert!(!is_query(sql), "{sql}");
+        }
+    }
 }

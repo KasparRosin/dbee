@@ -77,6 +77,9 @@ pub struct Picked {
     pub left_out_count: usize,
 }
 
+/// The views a pick leaves out, named when they read a picked table.
+const VIEWS: [&str; 2] = ["VIEW", "MATERIALIZED VIEW"];
+
 /// The most entries [`Picked::left_out`] lists.
 pub const LEFT_OUT_LISTED: usize = 100;
 
@@ -205,11 +208,16 @@ pub fn use_list(toc: &[TocEntry], picked: &[(String, String)]) -> Result<Picked,
         |e: &TocEntry| e.tag.match_indices(' ').any(|(at, _)| e.tag.get(..at).is_some_and(|t| restored_names.contains(&(e.namespace.as_str(), t))));
     let mut left_out = Vec::new();
     let mut left_out_count = 0usize;
-    for e in toc.iter().filter(|e| BELONGS.contains(&e.desc.as_str()) && !set.contains(&e.id) && e.deps.iter().any(|d| tables.contains(d)) && own(e))
+    // A view on a restored table is not restored with it: only tables are picked.
+    let view = |e: &TocEntry| VIEWS.contains(&e.desc.as_str());
+    for e in toc
+        .iter()
+        .filter(|e| !set.contains(&e.id) && e.deps.iter().any(|d| tables.contains(d)) && ((BELONGS.contains(&e.desc.as_str()) && own(e)) || view(e)))
     {
         left_out_count += 1;
         if left_out.len() < LEFT_OUT_LISTED {
             let why = match needs(e, &set, &by_id) {
+                _ if view(e) => "it is a view, and only the picked tables are imported".to_owned(),
                 Err(r) => format!("it needs the {} {}.{}, which is not picked", r.desc.to_lowercase(), r.namespace, r.tag),
                 Ok(_) => "it needs a table or view that is not picked".to_owned(),
             };
@@ -330,8 +338,8 @@ mod tests {
     }
 
     /// What belongs to a picked table and also needs an unpicked one (a foreign key, a policy,
-    /// a rule) is left out and named with what it needs; a view on the table is not its own and
-    /// is not named, nor is what belongs to an unpicked table.
+    /// a rule) is left out and named with what it needs; a view on a picked table is left out and
+    /// named as a view; what belongs to an unpicked table is not named.
     #[test]
     fn a_pick_names_what_it_leaves_out_of_a_picked_table() {
         let mut toc = shop();
@@ -349,14 +357,20 @@ mod tests {
             ]
         );
         assert_eq!(p.left_out_count, 3);
+        let view = [("VIEW", "v", "it is a view, and only the picked tables are imported")];
         let p = pick(&toc, &[("sc", "c"), ("sc", "p"), ("sc", "other")]).unwrap();
-        assert_eq!((p.left_out.len(), p.left_out_count), (0, 0), "{:?}", p.left_out);
+        let named: Vec<(&str, &str, &str)> = p.left_out.iter().map(|u| (u.desc.as_str(), u.name.as_str(), u.why.as_str())).collect();
+        assert_eq!((named.as_slice(), p.left_out_count), (&view[..], 1));
         let p = pick(&toc, &[("sc", "p")]).unwrap();
-        assert_eq!(p.left_out_count, 0, "{:?}", p.left_out);
+        assert_eq!(p.left_out_count, 1, "{:?}", p.left_out);
         // A policy of the unpicked sc.c that reads the picked sc.p is sc.c's, not sc.p's.
         toc.push(e(23, "POLICY", "sc", "c reads_p", &[7, 4]));
         let p = pick(&toc, &[("sc", "p")]).unwrap();
-        assert_eq!(p.left_out_count, 0, "{:?}", p.left_out);
+        let named: Vec<(&str, &str, &str)> = p.left_out.iter().map(|u| (u.desc.as_str(), u.name.as_str(), u.why.as_str())).collect();
+        assert_eq!((named.as_slice(), p.left_out_count), (&view[..], 1));
+        // A view on an unpicked table only is not named.
+        let p = pick(&toc, &[("sc", "c")]).unwrap();
+        assert!(p.left_out.iter().all(|u| u.desc != "VIEW"), "{:?}", p.left_out);
     }
 
     /// A foreign key comes only when both of its tables do.

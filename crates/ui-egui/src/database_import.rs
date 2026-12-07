@@ -413,6 +413,11 @@ impl ImportForm {
             return Some(self.unread_replace());
         }
         if into == "replace"
+            && let Some(keys) = self.replaces().and_then(|r| keys_line(&r))
+        {
+            return Some(keys.to_string());
+        }
+        if into == "replace"
             && let Some(refused) = self.facts.as_ref().and_then(refused_line)
         {
             return Some(refused.to_string());
@@ -653,6 +658,9 @@ pub(crate) struct Replaces {
     rules: Vec<(String, String)>,
     policies: Vec<(String, String)>,
     policy_count: u64,
+    /// The foreign keys of other tables that refuse the replace (`refused`): the key as
+    /// `schema.table.key` and the table it references.
+    keys: Vec<(String, String)>,
 }
 
 impl Replaces {
@@ -669,6 +677,13 @@ impl Replaces {
                 .unwrap_or_default()
         };
         let (triggers, rules, policies) = (on("triggers"), on("rules"), on("policies"));
+        let keys = r["refused"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|k| k["kind"] == "foreignKey")
+            .filter_map(|k| Some((format!("{}.{}", k["schema"].as_str()?, k["name"].as_str()?), k["dependsOn"].as_str()?.to_owned())))
+            .collect();
         let count = |k: &str, listed: usize| r[k].as_u64().unwrap_or(0).max(listed as u64);
         Some(Replaces {
             schema: r["schema"].as_str().unwrap_or_default().to_owned(),
@@ -678,6 +693,7 @@ impl Replaces {
             triggers,
             rules,
             policies,
+            keys,
         })
     }
 }
@@ -710,8 +726,10 @@ fn some_names(names: &[String]) -> String {
 }
 
 /// The engine's refusals of a whole replace (`replaces.refused`): what outside the file depends on
-/// what it replaces. `None` when there are none.
+/// what it replaces. `None` when there are none, and for a replace of rows (no `objects`), whose
+/// refusals [`keys_line`] and [`rule_line`] say.
 fn refused_line(facts: &Json) -> Option<Words> {
+    facts["replaces"].get("objects")?;
     let refused = facts["replaces"]["refused"].as_array().filter(|r| !r.is_empty())?;
     let named: Vec<String> = refused
         .iter()
@@ -855,6 +873,25 @@ pub(crate) fn rule_line(r: &Replaces) -> Option<Words> {
 
 /// What to do about a rule.
 const RULE_WHAT_TO_DO: &str = "Drop the rule, or import into a new database.";
+
+/// The foreign keys of other tables that refuse a replace of rows, in the words the import's
+/// refusal uses. `None` when there are none.
+pub(crate) fn keys_line(r: &Replaces) -> Option<Words> {
+    let ((key, table), rest) = r.keys.split_first()?;
+    if rest.is_empty() {
+        return Some(Words::from(format!(
+            "The foreign key {key} references {table}, whose rows the file replaces: a file of rows replaces only tables no other table references."
+        )));
+    }
+    let named: Vec<String> = r.keys.iter().map(|(key, table)| format!("{key} (on {table})")).collect();
+    Some(Words::from(format!(
+        "The foreign keys {} reference tables whose rows the file replaces: a file of rows replaces only tables no other table references.",
+        some_names(&named)
+    )))
+}
+
+/// What to do about such keys.
+const KEYS_WHAT_TO_DO: &str = "Export the referencing tables' rows into the same file and import them together, or drop those foreign keys first.";
 
 /// `a`, `a and b`, `a, b and c`.
 pub(crate) fn and_list(parts: &[String]) -> String {
@@ -1296,10 +1333,18 @@ fn rows_replace(ui: &mut egui::Ui, form: &mut ImportForm, r: &Replaces, chosen_n
                 tags.tag_value("dialog-replace-policies", &w, off.to_string());
                 parts.push(w.rect);
             }
-            ui.add_space(FIELD_GAP);
-            let k = ui.add(egui::Label::new(Text::Small.rich(KEPT).color(t.text_muted)).wrap());
-            tags.tag_value("dialog-replace-kept", &k, KEPT);
-            parts.push(k.rect);
+            if let Some(keys) = keys_line(r) {
+                ui.add_space(FIELD_GAP);
+                let w = ui.add(egui::Label::new(keys.small_job(t.danger)).wrap());
+                tags.tag_value("dialog-replace-keys", &w, keys.to_string());
+                let what = ui.add(egui::Label::new(Text::Small.rich(KEYS_WHAT_TO_DO).color(t.text_muted)).wrap());
+                parts.extend([w.rect, what.rect]);
+            } else {
+                ui.add_space(FIELD_GAP);
+                let k = ui.add(egui::Label::new(Text::Small.rich(KEPT).color(t.text_muted)).wrap());
+                tags.tag_value("dialog-replace-kept", &k, KEPT);
+                parts.push(k.rect);
+            }
             (said.rect, parts)
         })
         .inner;
@@ -1839,5 +1884,28 @@ mod tests {
         // No painter takes the font atlas here.
         out.textures_delta.clear();
         assert_eq!(said, [("shown", true), ("sizing pass", false), ("invisible", false), ("below the window", false)]);
+    }
+
+    /// A replace of rows that other tables' foreign keys refuse says so in the import's words,
+    /// each key with the table it references; the whole replace's refusal line says nothing of it.
+    #[test]
+    fn a_rows_replace_refused_for_outside_keys_names_each_key() {
+        let key =
+            |table: &str, on: &str| json!({ "kind": "foreignKey", "schema": "sc3", "name": format!("{table}.{table}_id_fkey"), "dependsOn": on });
+        let mut facts =
+            json!({ "replaces": { "schema": "sc3", "rowsOf": ["sc3.notes"], "refused": [key("refs", "sc3.notes")], "token": "0123456789abcdef" } });
+        let r = Replaces::of(&facts).unwrap();
+        assert_eq!(
+            keys_line(&r).unwrap().to_string(),
+            "The foreign key sc3.refs.refs_id_fkey references sc3.notes, whose rows the file replaces: a file of rows replaces only tables no other table references."
+        );
+        assert!(refused_line(&facts).is_none());
+        facts["replaces"]["refused"] = json!([key("refs", "sc3.notes"), key("more", "sc3.orders")]);
+        assert_eq!(
+            keys_line(&Replaces::of(&facts).unwrap()).unwrap().to_string(),
+            "The foreign keys sc3.refs.refs_id_fkey (on sc3.notes) and sc3.more.more_id_fkey (on sc3.orders) reference tables whose rows the file replaces: a file of rows replaces only tables no other table references."
+        );
+        facts["replaces"]["refused"] = json!([]);
+        assert!(keys_line(&Replaces::of(&facts).unwrap()).is_none());
     }
 }

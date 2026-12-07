@@ -2971,8 +2971,8 @@ fn a_rows_replace_lists_what_it_deletes_then_replaces_only_that() {
 
 /// Unarmed on pg14 and the newest PostgreSQL: SCHEMA changed asks the engine again; a rule on a
 /// table whose rows go turns REPLACE off with the rule's sentence; a key from a table outside the
-/// file is refused at REPLACE in the engine's words, the dialog open again with them, and no
-/// table changed.
+/// file turns it off with the key's sentence in the import's words and what to do, and no table
+/// changed.
 #[test]
 fn a_rule_or_an_outside_key_stops_a_rows_replace_in_the_dialog() {
     let db = dbee_testkit::require_testdb!();
@@ -3000,18 +3000,18 @@ fn a_rule_or_an_outside_key_stops_a_rows_replace_in_the_dialog() {
         choose_schema(&mut ui, "sc3");
         ui.until("the relations of sc3", |ui| ui.tag("dialog-rows-of").is_some_and(|t| t["value"] == json!(["sc3.notes", "sc3.orders"])));
         assert!(ui.tag("dialog-replace-rule").is_none(), "{}: no rule in sc3", server.name);
-        replace_comes_on(&mut ui);
-        ui.click("dialog-ok");
-        ui.until("the refusal in the dialog", |ui| ui.tag("dialog-refusal").is_some());
-        assert_eq!(dialog(&mut ui), json!("importDatabase"), "{}", server.name);
-        let refusal = ui.value("dialog-refusal");
-        assert!(
-            refusal
-                .as_str()
-                .is_some_and(|r| r.starts_with("The foreign key sc3.refs.refs_id_fkey references sc3.notes") && r.ends_with("nothing was imported.")),
-            "{}: the engine's words: {refusal}",
+        ui.until("the outside key", |ui| ui.tag("dialog-replace-keys").is_some());
+        assert_eq!(
+            ui.value("dialog-replace-keys"),
+            json!(
+                "The foreign key sc3.refs.refs_id_fkey references sc3.notes, whose rows the file replaces: a file of rows replaces only tables no other table references."
+            ),
+            "{}",
             server.name
         );
+        assert!(ui.tag("dialog-replace-kept").is_none(), "{}: no word of keys kept beside it", server.name);
+        ui.frame();
+        assert!(!enabled(&mut ui, "dialog-ok"), "{}: REPLACE off for an outside key", server.name);
         assert_eq!(ui.value("dialog-schema"), json!("sc3"), "{}: as it was", server.name);
         drop(ui);
         assert_eq!(every_table(db, server, &name), before, "{}: no table changed", server.name);
@@ -3067,10 +3067,11 @@ fn a_schema_picked_back_waits_for_its_own_new_answer() {
     }
 }
 
-/// Unarmed on pg14: a replace refused before anything changed brings the dialog back with the
-/// refusal, and the database may have changed since the list was read: the dialog reads the file
-/// again, REPLACE is off from the frame the dialog is back until that new answer's list has been
-/// brought into view and seen, at 1400 × 900 and at 640 × 420, and the refusal stays.
+/// Unarmed on pg14: a replace refused before anything changed (the file sets a sequence `sc3` does
+/// not have, which only the import checks) brings the dialog back with the refusal, and the
+/// database may have changed since the list was read: the dialog reads the file again, REPLACE is
+/// off from the frame the dialog is back until that new answer's list has been brought into view
+/// and seen, at 1400 × 900 and at 640 × 420, and the refusal stays.
 #[test]
 fn a_refused_replace_reads_again_before_replace_is_on() {
     let db = dbee_testkit::require_testdb!();
@@ -3078,9 +3079,12 @@ fn a_refused_replace_reads_again_before_replace_is_on() {
     for size in SIZES {
         let at = format!("{size:?}");
         let (name, _drop) = rows_database(db, server);
+        // No key onto sc3.notes: the inspection refuses nothing.
+        sql_on(db, server, &name, "DROP TABLE sc3.refs");
         let mut ui = connected_to_target(db, &dbee_testkit::target(server), Some(&name), size);
         let path = ui.home.home.join("rows.sql");
-        std::fs::write(&path, ROWS_FILE).unwrap();
+        let sets = "SELECT pg_catalog.setval('sc3.gone_seq', 1, true);\n-- dbee rows export complete";
+        std::fs::write(&path, ROWS_FILE.replace("-- dbee rows export complete", sets)).unwrap();
         import_file(&mut ui, &path);
         ui.click("dialog-into-replace");
         ui.until("SCHEMA", |ui| ui.tag("dialog-schema").is_some());
@@ -3089,6 +3093,8 @@ fn a_refused_replace_reads_again_before_replace_is_on() {
         replace_comes_on(&mut ui);
         ui.click("dialog-ok");
         ui.until("the refusal in the dialog", |ui| ui.tag("dialog-refusal").is_some());
+        let refusal = ui.value("dialog-refusal");
+        assert!(refusal.as_str().is_some_and(|r| r.contains("sc3.gone_seq")), "{at}: the engine's words: {refusal}");
         assert!(!enabled(&mut ui, "dialog-ok"), "{at}: REPLACE off in the frame the dialog is back");
         // On again only once the list read again has been whole in view, without a scroll by hand.
         replace_on_only_for(&mut ui, size, &json!(["sc3.notes", "sc3.orders"]), &at);
