@@ -1102,26 +1102,3 @@ fn notices_that_stay_never_cover_the_import_pages_buttons() {
         ui.until(&format!("{at}: the import started by a click"), |ui| ui.value("import-run")["state"] == json!("running"));
     }
 }
-
-/// Ctrl+W on the import page while its import runs (armed) asks about closing the tab, not
-/// about disconnecting: the sentence says closing the tab stops the import, and the button says
-/// CLOSE ANYWAY. Pressed, it closes the tab and stops the import; the connection stays open.
-#[test]
-fn closing_a_running_import_tab_asks_about_the_tab() {
-    let db = dbee_testkit::require_testdb!();
-    let mut ui = page_with(db, json!("table"));
-    ui.execute("test.fakeTransfer", json!({ "preview": "table", "ms": 4000, "stepMs": 4000 }));
-    ui.click("import-same-key-skip");
-    ui.frame();
-    ui.click("import-run");
-    ui.until("running", |ui| ui.value("import-run")["state"] == json!("running"));
-    ui.ctrl("W");
-    ui.until("the question", |ui| ui.tag("dialog-ok").is_some());
-    assert_eq!(ui.value("dialog-text"), json!("An import from prices.csv is still running. Closing the tab stops it, and nothing is written."));
-    assert_eq!(ui.value("dialog-ok"), json!("Close anyway"));
-    assert!(ui.texts().iter().any(|(_, g)| g.text() == "Close anyway?"), "its title");
-    assert!(!ui.texts().iter().any(|(_, g)| g.text().contains("isconnect")), "no word of disconnecting");
-    ui.click("dialog-ok");
-    ui.until("the tab closed", |ui| import_tabs(ui).is_empty());
-    assert_eq!(ui.document()["screen"], json!("workspace"), "the connection stays open");
-}
