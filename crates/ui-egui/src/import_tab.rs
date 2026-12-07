@@ -115,6 +115,9 @@ pub(crate) struct Page {
     names: Vec<String>,
     /// The file TABLE and the NAMEs were typed for: another file starts again on the engine's names.
     named_for: Option<std::path::PathBuf>,
+    /// The file's column names the NAMEs were typed for: a read that finds other names in the
+    /// file (rewritten, or read with another delimiter or encoding) starts again on the engine's.
+    names_from: Vec<String>,
     /// The page has been drawn once with the pointer at rest: the keyboard was put on an empty FILE.
     focused: bool,
 }
@@ -474,6 +477,12 @@ pub(crate) fn show(app: &mut DbeeApp, ui: &mut egui::Ui, id: TabId) -> bool {
             page.table = None;
             page.names.clear();
         }
+        if let Some(nt) = tab.draft.as_ref().and_then(|d| d.new_table.as_ref())
+            && !nt.columns.iter().map(|c| &c.from).eq(page.names_from.iter())
+        {
+            page.names_from = nt.columns.iter().map(|c| c.from.clone()).collect();
+            page.names.clear();
+        }
         if let Some(nt) = tab.draft.as_ref().and_then(|d| d.new_table.as_ref()) {
             let table = page.table.get_or_insert_with(|| nt.name.clone());
             if table.trim().is_empty()
@@ -629,6 +638,15 @@ pub(crate) fn show(app: &mut DbeeApp, ui: &mut egui::Ui, id: TabId) -> bool {
                             ui.add_space(LABEL_GAP);
                             if let Some(p) = read_as_pair(ui, id, *pair, draft, tags) {
                                 let mut params = base(draft, said);
+                                // Another delimiter or encoding may split or name the file's
+                                // columns otherwise: they are matched, or suggested, again.
+                                if matches!(pair, ReadAs::Delimiter | ReadAs::Encoding)
+                                    && let Some(o) = params.as_object_mut()
+                                {
+                                    for key in ["columns", "newColumns", "addId"] {
+                                        o.remove(key);
+                                    }
+                                }
                                 params[pair.param()] = json!(p);
                                 asked.push(Asked::Preview(params));
                             }
@@ -1205,19 +1223,22 @@ pub(crate) fn ended(app: &mut DbeeApp, params: &Json, result: &Result<Json, Engi
             let _ = app.start("table.open", json!({ "schema": table.schema, "table": table.name, "connection": tab.connection.0 }), Origin::Menu);
             let rows = count(done["rows"].as_u64().unwrap_or(0), "row", "rows");
             let made = Words::from("Created ").name(format!("{}.{}", table.schema, table.name)).plain(format!(" with {rows}."));
-            app.post_afresh(Notice::new(Kind::Success, made));
+            app.post_afresh(crate::transfers::warned(Notice::new(Kind::Success, made), done));
         }
         Ok(done) => {
             app.view.imports.remove(&id);
             let _ = app.start("tab.close", json!({ "tab": id.0 }), Origin::Menu);
             let _ = app.start("table.open", json!({ "schema": table.schema, "table": table.name, "connection": tab.connection.0 }), Origin::Menu);
-            app.post_afresh(Notice::new(Kind::Success, imported(done, &table.name, params.get("sameKey").is_some())));
+            let said = Notice::new(Kind::Success, imported(done, &table.name, params.get("sameKey").is_some()));
+            app.post_afresh(crate::transfers::warned(said, done));
         }
         Err(e) if e.code() == "cancelled" => {}
         Err(e) => {
-            app.view.imports.entry(id).or_default().failed = Some(said_once(&crate::app::reason(e)));
+            let reason = crate::app::reason(e);
+            app.view.imports.entry(id).or_default().failed = Some(said_once(&reason));
+            // Elsewhere the engine's words say what is left: nothing, or a new table to drop by hand.
             if app.session.state().active != Some(id) {
-                let text = Words::from("The import into ").name(table.name.as_str()).plain(" failed. Nothing was imported.");
+                let text = Words::from("The import into ").name(table.name.as_str()).plain(format!(" failed. {}", reason.trim()));
                 app.post_afresh(Notice::new(Kind::Error, text).stays());
             }
         }
@@ -1238,21 +1259,22 @@ fn said_once(message: &str) -> String {
     }
 }
 
-/// `Imported 1,204 rows into prices: 1,180 added, 24 updated.`; without a key (`keyed` false)
+/// `Imported 1,204 rows into prices: 1,180 added, 24 updated.`, the rows written (the engine's
+/// `rows` counts the skipped too) and each count the engine gives; without a key (`keyed` false)
 /// `Imported 1,204 rows into prices.`
 fn imported(done: &Json, table: &str, keyed: bool) -> Words {
     let n = |k: &str| done[k].as_u64().unwrap_or(0);
-    let head = Words::from(format!("Imported {} into ", count(n("rows"), "row", "rows"))).name(table);
+    let written = if keyed { n("inserted").saturating_add(n("updated")) } else { n("rows") };
+    let head = Words::from(format!("Imported {} into ", count(written, "row", "rows"))).name(table);
     if !keyed {
         return head.plain(".");
     }
-    let mut parts = vec![format!("{} added", thousands(n("inserted")))];
-    for (key, word) in [("updated", "updated"), ("skipped", "skipped")] {
-        if n(key) > 0 {
-            parts.push(format!("{} {word}", thousands(n(key))));
-        }
-    }
-    head.plain(format!(": {}.", parts.join(", ")))
+    let parts: Vec<String> = [("inserted", "added"), ("updated", "updated"), ("skipped", "skipped, already there")]
+        .into_iter()
+        .filter(|(key, _)| n(key) > 0)
+        .map(|(key, word)| format!("{} {word}", thousands(n(key))))
+        .collect();
+    if parts.is_empty() { head.plain(".") } else { head.plain(format!(": {}.", parts.join(", "))) }
 }
 
 /// CANCEL's hover while the import commits.
