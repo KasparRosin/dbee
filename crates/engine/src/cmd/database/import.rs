@@ -422,7 +422,9 @@ pub(super) fn restore_failed(ended: &Mutex<Option<Ended>>, shown: &str) -> Optio
 /// itself (its error, its early end): a refusal, the server's error or the connection's is the
 /// answer even when the tool, ended at once after it, has died since.
 pub(super) fn piped_failed(e: ExecError, ended: Option<&Mutex<Option<Ended>>>, shown: &str, path: &std::path::Path, made_by: MadeBy) -> Failed {
-    if let Some(failed) = ended.and_then(|ended| restore_failed(ended, shown)) {
+    if matches!(e, ExecError::Read(_) | ExecError::Incomplete)
+        && let Some(failed) = ended.and_then(|ended| restore_failed(ended, shown))
+    {
         return failed;
     }
     exec_failed(e, path, made_by).into()
