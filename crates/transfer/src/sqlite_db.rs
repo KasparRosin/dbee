@@ -239,12 +239,15 @@ impl<W: Write + Send + 'static> Dump<W> {
              WHERE s.type = 'table' AND s.sql IS NOT NULL AND l.schema = 'main' AND l.name = s.name ORDER BY s.rowid",
             )
             .await?;
-        // The tables written, by their names in the schema: every one, or the picked ones.
+        // The tables written, by their names in the schema: every one, or the picked ones. A name
+        // that refers to one is matched as SQLite matches names, ASCII letters in either case: a
+        // trigger's `tbl_name` is its `ON` as written, a counter's or a statistic's row is a name
+        // anyone can write.
         let chosen = match picked {
             None => None,
             Some(names) => Some(picked_tables(&tables, names)?),
         };
-        let written = |name: &str| chosen.as_ref().is_none_or(|c| c.contains(name));
+        let written = |name: &str| chosen.as_ref().is_none_or(|c| c.iter().any(|n| n.eq_ignore_ascii_case(name)));
         self.text.push_str("PRAGMA foreign_keys=OFF;\nBEGIN TRANSACTION;\n");
         let mut sequence = false;
         let mut makes_sequence = false;
