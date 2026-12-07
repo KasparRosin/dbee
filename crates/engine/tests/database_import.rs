@@ -2682,7 +2682,8 @@ fn a_replace_refuses_when_the_database_changed_since_inspected() {
 
 /// Before a whole replace, `inspectFile` names what it would lose of the objects it replaces:
 /// their grants beyond the owner's and an owner other than the importing account (a replace
-/// makes each object again as that account, without the grants).
+/// makes each object again as that account, without the grants); an object the importing
+/// account owns names no owner.
 #[test]
 fn inspect_names_the_grants_and_owners_a_dump_replace_loses() {
     require_testdb!();
@@ -2705,6 +2706,7 @@ fn inspect_names_the_grants_and_owners_a_dump_replace_loses() {
         let lost = said["replaces"]["lost"].as_array().cloned().unwrap_or_else(|| panic!("no lost: {said}"));
         let find = |object: &str| lost.iter().find(|l| l["object"] == json!(object)).cloned().unwrap_or_else(|| panic!("{object} not in {said}"));
         assert_eq!(find("sc.p")["grants"], json!(["PUBLIC SELECT"]), "{said}");
+        assert_eq!(find("sc.p")["owner"], json!(""), "the importing account owns sc.p and keeps it: {said}");
         assert_eq!(find("sc.c")["grants"], json!([format!("{role} INSERT")]), "{said}");
         assert_eq!(find("sc.f(integer)")["owner"], json!(role), "{said}");
         assert!(!lost.iter().any(|l| l["object"] == json!("sc.v")), "the view has no grants and the importer owns it: {said}");
@@ -3053,8 +3055,9 @@ fn picked_table_keeps_key_index_constraints_sequence() {
 }
 
 /// A table picked from an archive into a new database without the tables its policy, rule and
-/// foreign key also reach: the answer's `pickLeftOut` names each, with what it needs; picked
-/// with those tables, nothing is left out. A whole import has no `pickLeftOut`.
+/// foreign key also reach: the answer's `pickLeftOut` names each, with what it needs, and the view
+/// on it; picked with those tables, only the view is left out. A whole import has no
+/// `pickLeftOut`.
 #[test]
 fn a_pick_into_a_new_database_names_what_it_leaves_out() {
     require_testdb!();
@@ -3066,6 +3069,7 @@ fn a_pick_into_a_new_database_names_what_it_leaves_out() {
         "ALTER TABLE sc.docs ENABLE ROW LEVEL SECURITY",
         "CREATE POLICY mine ON sc.docs AS RESTRICTIVE USING (tenant IN (SELECT id FROM sc.tenants))",
         "CREATE RULE noted AS ON INSERT TO sc.docs DO ALSO INSERT INTO sc.audit VALUES ('doc')",
+        "CREATE VIEW sc.docs_v AS SELECT id FROM sc.docs",
     ];
     for server in [pg14(), pgnew()] {
         let (mut s, _src, _gone) = source_database(server, &setup.map(String::from));
@@ -3082,17 +3086,18 @@ fn a_pick_into_a_new_database_names_what_it_leaves_out() {
         let left = &done["pickLeftOut"];
         let kinds: Vec<(&str, &str)> =
             left["listed"].as_array().unwrap().iter().map(|l| (l["kind"].as_str().unwrap(), l["why"].as_str().unwrap())).collect();
-        for (kind, needs) in [("policy", "sc.tenants"), ("rule", "sc.audit"), ("foreign key", "sc.tenants")] {
+        for (kind, needs) in [("policy", "sc.tenants"), ("rule", "sc.audit"), ("foreign key", "sc.tenants"), ("view", "only the picked tables")] {
             assert!(kinds.iter().any(|(k, why)| *k == kind && why.contains(needs)), "{} {kind}: {done}", server.name);
         }
-        assert_eq!(left["count"], json!(3), "{}: {done}", server.name);
+        assert_eq!(left["count"], json!(4), "{}: {done}", server.name);
         drop((_one, _drop));
         let (name, _one, _drop) = new_database(server);
         let all = json!([{ "schema": "sc", "table": "docs" }, { "schema": "sc", "table": "tenants" }, { "schema": "sc", "table": "audit" }]);
         let done = s
             .run_blocking("database.import", json!({ "path": archive, "into": "new", "name": name, "tables": all }), T)
             .unwrap_or_else(|e| panic!("{}: {e} [{}] {}", server.name, e.code(), e.data()));
-        assert_eq!(done["pickLeftOut"], json!({ "count": 0, "listed": [] }), "{}: {done}", server.name);
+        assert_eq!(done["pickLeftOut"]["count"], json!(1), "{}: the view: {done}", server.name);
+        assert_eq!(done["pickLeftOut"]["listed"][0]["name"], json!("docs_v"), "{}: {done}", server.name);
         drop((_one, _drop));
         let (name, _one, _drop) = new_database(server);
         let done = s
@@ -3213,6 +3218,75 @@ fn picked_tables_replace_only_themselves_in_the_open_database() {
         let (_e, expect, _gone2) = source_database(server, &expected);
         assert_eq!(whole_of(server, &src), whole_of(server, &expect), "{}", server.name);
     }
+}
+
+/// The rows an import and a replace answer are the rows stored: a dump's `SELECT
+/// pg_catalog.setval(…)` and `set_config(…)` answer a row each, which is no row of a table.
+#[test]
+fn the_rows_counted_are_the_rows_stored_not_a_dumps_selects() {
+    require_testdb!();
+    for server in [pg14(), pgnew()] {
+        let setup = ["CREATE SCHEMA sc", "CREATE TABLE sc.a (id serial PRIMARY KEY, name text)", "INSERT INTO sc.a (name) VALUES ('x'), ('y')"];
+        let (mut s, src, _gone) = source_database(server, &setup.map(String::from));
+        let rows = file(&s, &format!("rows-{}.sql", server.name));
+        pg_dump_sc(server, &src, &rows, &["--data-only"]);
+        let done = import(&mut s, json!({ "path": rows, "into": "replace", "schema": "sc" }))
+            .unwrap_or_else(|e| panic!("{}: {e} [{}] {}", server.name, e.code(), e.data()));
+        assert_eq!(done["rows"], json!(2), "{} rows replace: {done}", server.name);
+        let archive = file(&s, &format!("rows-{}.dump", server.name));
+        pg_dump_sc(server, &src, &archive, &["-Fc"]);
+        let (name, _one, _drop) = new_database(server);
+        let done = import(&mut s, json!({ "path": archive, "into": "new", "name": name }))
+            .unwrap_or_else(|e| panic!("{}: {e} [{}] {}", server.name, e.code(), e.data()));
+        assert_eq!(done["rows"], json!(2), "{} archive into new: {done}", server.name);
+    }
+}
+
+/// The inspection of a file of rows answers what its replace will do with the foreign keys onto
+/// its tables: every key of a table outside the file, in any schema, is named in
+/// `replaces.refused`, and the replace refuses naming each; a key between two tables the same file
+/// fills refuses nothing, and that replace runs.
+#[test]
+fn a_rows_inspection_names_every_key_that_refuses_its_replace() {
+    require_testdb!();
+    let server = pg14();
+    let setup = [
+        "CREATE SCHEMA sc",
+        "CREATE TABLE sc.p (id int PRIMARY KEY)",
+        "CREATE TABLE sc.c (id int, p int REFERENCES sc.p (id))",
+        "CREATE SCHEMA other",
+        "CREATE TABLE other.child (id int REFERENCES sc.p (id))",
+        "CREATE TABLE sc.q (id int PRIMARY KEY)",
+        "CREATE TABLE sc.r (id int, q int REFERENCES sc.q (id))",
+        "INSERT INTO sc.q VALUES (1)",
+        "INSERT INTO sc.r VALUES (1, 1)",
+    ];
+    let (mut s, _src, _gone) = source_database(server, &setup.map(String::from));
+    let rows = |inserts: &str| format!("-- dbee rows export (PostgreSQL)\n{inserts}-- dbee rows export complete\n");
+    let path = file(&s, "keys.sql");
+    std::fs::write(&path, rows("INSERT INTO \"p\" (\"id\") VALUES (1);\n")).unwrap();
+    let said = s.run_blocking("database.inspectFile", json!({ "path": path, "schema": "sc" }), T).unwrap();
+    let mut named: Vec<String> = said["replaces"]["refused"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no refusal: {said}"))
+        .iter()
+        .map(|o| format!("{} {}.{} {}", o["kind"].as_str().unwrap(), o["schema"].as_str().unwrap(), o["name"].as_str().unwrap(), o["dependsOn"].as_str().unwrap()))
+        .collect();
+    named.sort();
+    assert_eq!(named, ["foreignKey other.child.child_id_fkey sc.p", "foreignKey sc.c.c_p_fkey sc.p"], "{said}");
+    let token = said["replaces"]["token"].as_str().unwrap().to_owned();
+    let e = import_err(&mut s, json!({ "path": path, "into": "replace", "schema": "sc", "confirmed": token }));
+    assert_eq!((e.code(), &e.data()["whatToDo"]["code"]), ("replaceRefused", &json!("fillReferencingTables")), "{e} {}", e.data());
+    for key in ["other.child.child_id_fkey", "sc.c.c_p_fkey"] {
+        assert!(e.to_string().contains(key), "{key}: {e}");
+    }
+    let both = file(&s, "both.sql");
+    std::fs::write(&both, rows("INSERT INTO \"q\" (\"id\") VALUES (2);\nINSERT INTO \"r\" (\"id\", \"q\") VALUES (2, 2);\n")).unwrap();
+    let said = s.run_blocking("database.inspectFile", json!({ "path": both, "schema": "sc" }), T).unwrap();
+    assert!(said["replaces"]["refused"].as_array().is_none_or(Vec::is_empty), "{said}");
+    let token = said["replaces"]["token"].as_str().unwrap().to_owned();
+    import(&mut s, json!({ "path": both, "into": "replace", "schema": "sc", "confirmed": token }))
+        .unwrap_or_else(|e| panic!("{e} [{}] {}", e.code(), e.data()));
 }
 
 /// A refused replace says what to do in words of their own, not the refusal's again, and names a
