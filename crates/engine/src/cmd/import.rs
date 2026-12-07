@@ -519,10 +519,7 @@ fn table_import(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> 
     let progress = Arc::new(dbee_driver::transfer::Progress::new(None, None, None));
     let open = crate::transfers::side::open_side_connection(s, connection, dbee_driver::Purpose::Transfer, Arc::clone(&stop))?;
     let work = import_job(open, ask, Arc::clone(&stop), Arc::clone(&progress));
-    let from = match tab {
-        Some(t) => crate::transfers::TransferFrom::Tab(t),
-        None => crate::transfers::TransferFrom::Table(table),
-    };
+    let from = tab.map_or(crate::transfers::TransferFrom::Table(table), crate::transfers::TransferFrom::Tab);
     let then = move |s: &mut Session| {
         // The table has new rows and maybe a moved sequence: the catalog is read again.
         let _ = s.execute("schema.refresh", json!({ "connection": connection }));
@@ -725,10 +722,7 @@ fn new_table_import(s: &mut Session, params: &Json) -> Result<Outcome, EngineErr
     let open = crate::transfers::side::open_side_connection(s, connection, dbee_driver::Purpose::Transfer, Arc::clone(&stop))?;
     let catalog: Arc<std::sync::Mutex<Option<dbee_core::Catalog>>> = Arc::default();
     let work = new_table_job(open, ask, Arc::clone(&stop), Arc::clone(&progress), Arc::clone(&catalog));
-    let from = match tab {
-        Some(t) => crate::transfers::TransferFrom::Tab(t),
-        None => crate::transfers::TransferFrom::Schema(schema),
-    };
+    let from = tab.map_or(crate::transfers::TransferFrom::Schema(schema), crate::transfers::TransferFrom::Tab);
     let then = move |s: &mut Session| {
         // The catalog the job read after the table was made is the connection's when the result
         // arrives, so the table can be opened at once; without one it is read again.
