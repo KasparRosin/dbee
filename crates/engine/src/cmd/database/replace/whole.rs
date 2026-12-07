@@ -898,7 +898,10 @@ pub(in crate::cmd::database) async fn lost(conn: &dyn Connection, made: &[Made])
             let (kind, object, owner, grants, back, other) = (c.next()?, c.next()?, c.next()?, c.next()?, c.next()?, c.next()?);
             let list = |v: &str| v.split(", ").filter(|g| !g.is_empty()).map(str::to_owned).collect::<Vec<_>>();
             let (grants, gives_back) = (list(&grants), list(&back));
-            let message = lost_words(&kind, &object, &owner, other == "true", &grants, &gives_back);
+            let other = other == "true";
+            let message = lost_words(&kind, &object, &owner, other, &grants, &gives_back);
+            // The importing account's own object keeps its owner: only an owner it loses is named.
+            let owner = if other { owner } else { String::new() };
             Some(Lost { kind, object, owner, grants, gives_back, message })
         })
         .collect())
