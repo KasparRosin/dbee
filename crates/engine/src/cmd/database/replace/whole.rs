@@ -354,8 +354,11 @@ async fn locked(
 ) -> Result<(Vec<String>, Vec<(Part, String)>, GoneRead), Failed> {
     let made = &file.made;
     super::hold::begin(conn).await?;
+    // `LOCK TABLE` takes only the tables. Views are left to their own `DROP`, which locks them: a
+    // `LOCK TABLE` on a view checks its owner's rights on its base tables, and an owner that may
+    // only read them would fail the replace.
     let mut steps = Vec::new();
-    for r in relations_of(conn, made).await? {
+    for r in tables_of(conn, made).await? {
         steps.push((format!("LOCK TABLE {} IN ACCESS EXCLUSIVE MODE", r.quoted()?), r.shown()));
     }
     super::hold::take(conn, &steps, stop, progress).await?;
@@ -366,20 +369,6 @@ async fn locked(
     super::hold::confirm(&plan.confirmed, now)?;
     let gone = gone(conn, &tables_of(conn, made).await?, &file.parts).await?;
     Ok((existing(conn, made).await?, inherited(conn, made).await?, gone))
-}
-
-/// The tables of the database that the file's relations replace, in schema and name order: what
-/// `LOCK TABLE` takes. Views are left to their own `DROP`, which locks them: a `LOCK TABLE` on a
-/// view checks its owner's rights on its base tables, and an owner that may only read them would
-/// fail the replace.
-async fn relations_of(conn: &dyn Connection, made: &[Made]) -> Result<Vec<super::Rel>, Failed> {
-    let Some(list) = values(made)? else { return Ok(Vec::new()) };
-    let sql = format!(
-        "WITH f(s, n, k) AS (VALUES {list}) SELECT c.oid::text, n.nspname::text, c.relname::text, c.relkind::text FROM pg_catalog.pg_class c \
-         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace JOIN f ON f.s = n.nspname AND f.n = c.relname AND f.k = 'relation' \
-         WHERE c.relkind IN ('r', 'p') ORDER BY 2, 3"
-    );
-    Ok(rows(conn, &sql).await?.into_iter().filter_map(super::rel_of).collect())
 }
 
 /// The most parts of partitions a replace leaves out of the file ([`inherited`]); past it, the
