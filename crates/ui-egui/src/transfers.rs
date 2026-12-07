@@ -1060,6 +1060,28 @@ mod tests {
         assert_eq!(file.text.to_string(), "Imported into the new file shop-import.sqlite.");
     }
 
+    /// Tables picked from an archive into a new database: the notice names what the engine left
+    /// out (`pickLeftOut`), each entry's kind, name and why, and counts what it did not list.
+    #[test]
+    fn a_pick_into_a_new_database_names_what_it_left_out() {
+        let why = "it needs the table public.customers, which is not picked";
+        let policy = json!({ "kind": "policy", "schema": "public", "name": "orders by_customer", "why": why });
+        let one = json!({ "into": "new", "database": "shop_new", "replaced": null, "pickLeftOut": { "count": 1, "listed": [policy] } });
+        assert_eq!(
+            imported(false, Ok(one)).unwrap().text.to_string(),
+            format!("Imported into the new database shop_new. 1 left out: policy public.orders by_customer ({why}).")
+        );
+        let three = json!({ "into": "new", "database": "shop_new", "replaced": null, "pickLeftOut": { "count": 3, "listed": [
+            { "kind": "foreign key", "schema": "public", "name": "a_b_fkey", "why": "it needs the table public.b, which is not picked" },
+            { "kind": "view", "schema": "public", "name": "a_v", "why": "only the picked tables are imported" }] } });
+        assert_eq!(
+            imported(false, Ok(three)).unwrap().text.to_string(),
+            "Imported into the new database shop_new. 3 left out: foreign key public.a_b_fkey (it needs the table public.b, which is not picked), view public.a_v (only the picked tables are imported), and 1 more."
+        );
+        let none = json!({ "into": "new", "database": "shop_new", "replaced": null, "pickLeftOut": { "count": 0, "listed": [] } });
+        assert_eq!(imported(false, Ok(none)).unwrap().text.to_string(), "Imported into the new database shop_new.");
+    }
+
     /// DETAILS shows only when the tool ran: it carries the toast's line, the command and the
     /// output the session kept for this failure (`lastTransfer`).
     #[test]
