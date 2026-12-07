@@ -2285,42 +2285,101 @@ fn what_import_database_must_say_is_in_view_in_the_small_window() {
     assert!(enabled(&mut ui, "dialog-ok"), "what has been in view for this answer stays counted");
 }
 
-/// Import Database… at 640 × 420, a file of rows whose replace two other tables' foreign keys
-/// refuse: REPLACE stays off with no line under the buttons asking to scroll, Page Down brings
-/// the keys' line whole into the body's view, wrapped inside it, and the line that says how to
-/// read the file again is there.
+/// Import Database… with a file of rows whose replace two other tables' foreign keys refuse:
+/// REPLACE stays off. At 1280 × 800 the keys' line is in view and nothing under the buttons says
+/// it again; at 640 × 420 the line under the buttons points to it while it is out of view, and
+/// Page Down brings it whole into view, wrapped inside the body. The line that says how to read
+/// the file again is there.
 #[test]
 fn a_rows_replace_refused_for_outside_keys_is_paged_to_in_the_small_window() {
     let db = dbee_testkit::require_testdb!();
-    let mut ui = Ui::connected_in(db, egui::vec2(640.0, 420.0));
-    ui.execute("test.fakeTransfer", json!({ "facts": "rowsRefused" }));
-    import_dialog(&mut ui, "rows.sql");
+    for size in [egui::vec2(1280.0, 800.0), egui::vec2(640.0, 420.0)] {
+        let mut ui = Ui::connected_in(db, size);
+        ui.execute("test.fakeTransfer", json!({ "facts": "rowsRefused" }));
+        import_dialog(&mut ui, "rows.sql");
+        ui.click("dialog-into-replace");
+        ui.until("the keys' line", |ui| ui.tag("dialog-replace-keys").is_some());
+        assert_eq!(
+            ui.value("dialog-replace-keys"),
+            json!(
+                "The foreign keys public.invoices.invoices_order_id_fkey (on public.orders) and public.returns.returns_order_id_fkey (on public.orders) reference tables whose rows the file replaces: a file of rows replaces only tables no other table references."
+            ),
+            "{size:?}"
+        );
+        assert!(ui.tag("dialog-replace-reread").is_some(), "{size:?}: how to read the file again");
+        if size.y > 420.0 {
+            for _ in 0..6 {
+                ui.frame();
+                assert_eq!(ui.tag("dialog-note"), None, "{size:?}: the keys' line in view, nothing under the buttons");
+                assert!(!enabled(&mut ui, "dialog-ok"), "{size:?}: REPLACE off for the keys");
+            }
+            continue;
+        }
+        let keys = reason_pointed_to(&mut ui, "dialog-replace-keys", "Other tables' foreign keys keep Replace off: scroll down.");
+        assert!(keys.height() > 20.0, "the keys' line wraps inside the body: {keys:?}");
+    }
+}
+
+/// Unarmed on pg14 at 640 × 420: a rows replace that a rule refuses points to the rule's line
+/// under the buttons while it is out of view, until Page Down brings it whole into view.
+#[test]
+fn a_rule_out_of_view_is_pointed_to_under_the_buttons() {
+    let db = dbee_testkit::require_testdb!();
+    let server = pg14_server(db);
+    let (name, _drop) = rows_database(db, server);
+    let mut ui = connected_to_target(db, &dbee_testkit::target(server), Some(&name), egui::vec2(640.0, 420.0));
+    let path = ui.home.home.join("rows.sql");
+    std::fs::write(&path, ROWS_FILE).unwrap();
+    import_file(&mut ui, &path);
     ui.click("dialog-into-replace");
-    ui.until("the keys' line", |ui| ui.tag("dialog-replace-keys").is_some());
-    assert_eq!(
-        ui.value("dialog-replace-keys"),
-        json!(
-            "The foreign keys public.invoices.invoices_order_id_fkey (on public.orders) and public.returns.returns_order_id_fkey (on public.orders) reference tables whose rows the file replaces: a file of rows replaces only tables no other table references."
-        )
-    );
-    assert!(ui.tag("dialog-replace-reread").is_some(), "how to read the file again");
+    ui.until("SCHEMA", |ui| ui.tag("dialog-schema").is_some());
+    choose_schema(&mut ui, "sc2");
+    ui.until("the rule", |ui| ui.tag("dialog-replace-rule").is_some());
+    reason_pointed_to(&mut ui, "dialog-replace-rule", "A rule keeps Replace off: scroll down.");
+}
+
+/// With the body wheeled to its top, `tag`'s line (what REPLACE is off for) is below the view and
+/// the line under the buttons says `words`; Page Down brings `tag`'s line whole into the body's
+/// view, inside its width, and the line under the buttons goes. REPLACE stays off throughout.
+/// The line's rect.
+fn reason_pointed_to(ui: &mut Ui, tag: &str, words: &str) -> egui::Rect {
+    for _ in 0..15 {
+        wheel(ui, 40.0);
+    }
+    for _ in 0..3 {
+        ui.frame();
+    }
     // Whole: strictly inside the body's view (a line cut by the view is listed cut to its edge).
     let whole = |ui: &mut Ui| {
-        let (k, body) = (rect(ui, "dialog-replace-keys"), rect(ui, "dialog-body"));
-        let inside = k.top() > body.top() + 0.01 && k.bottom() < body.bottom() - 0.01;
-        (inside && k.left() >= body.left() && k.right() <= body.right(), k, body)
+        let i = ui.inspect();
+        let at = |id: &str| {
+            tag_in(&i, id).filter(|t| t.get("visible") != Some(&json!(false))).and_then(|t| t.get("rect").cloned()).map(|r| {
+                let n = |k: usize| r[k].as_f64().unwrap_or_default() as f32;
+                egui::Rect::from_min_size(egui::pos2(n(0), n(1)), egui::vec2(n(2), n(3)))
+            })
+        };
+        match (at(tag), at("dialog-body")) {
+            (Some(r), Some(view)) if r.height() > 0.0 && r.top() > view.top() + 0.01 && r.bottom() < view.bottom() - 0.01 => {
+                Some(r).filter(|r| r.left() >= view.left() && r.right() <= view.right())
+            }
+            _ => None,
+        }
     };
+    assert_eq!(whole(ui), None, "`{tag}` below the view at the body's top");
+    assert_eq!(ui.tag("dialog-note").map(|n| n["value"].clone()), Some(json!(words)), "the line under the buttons points to `{tag}`");
+    assert!(!enabled(ui, "dialog-ok"), "REPLACE off for `{tag}`");
     let mut pages = 0;
-    while !whole(&mut ui).0 && pages < 20 {
-        press(&mut ui, "PageDown");
-        assert!(!enabled(&mut ui, "dialog-ok"), "REPLACE off for the keys");
-        assert_eq!(ui.tag("dialog-note"), None, "nothing under the buttons asks to scroll: the keys keep REPLACE off");
+    while whole(ui).is_none() && pages < 20 {
+        press(ui, "PageDown");
+        assert!(!enabled(ui, "dialog-ok"), "REPLACE off for `{tag}`");
         pages += 1;
     }
-    let (inside, keys, body) = whole(&mut ui);
-    assert!(inside, "the keys' line whole in the body's view after {pages} Page Downs: {keys:?} in {body:?}");
-    assert!(keys.height() > 20.0, "the line wraps inside the dialog: {keys:?}");
-    assert!(!enabled(&mut ui, "dialog-ok"), "REPLACE off for the keys");
+    let line = whole(ui).unwrap_or_else(|| panic!("`{tag}` whole in the body's view after {pages} Page Downs"));
+    ui.frame();
+    ui.frame();
+    assert_eq!(ui.tag("dialog-note"), None, "`{tag}` in view: nothing under the buttons says it again");
+    assert!(!enabled(ui, "dialog-ok"), "REPLACE off for `{tag}`");
+    line
 }
 
 /// The widget that has the keyboard, by its automation id (empty when none has it).
