@@ -3071,8 +3071,10 @@ fn a_schema_picked_back_waits_for_its_own_new_answer() {
                 pressed = true;
                 break;
             }
-            // In the small window every part must have been in view: page down to them.
-            if size.y <= 500.0 && f % 5 == 4 {
+            // Every part, and every row of the new list of 43 (longer than its frame at both
+            // sizes), must have been in view: page down to them, in the tall window once the line
+            // under the buttons says to.
+            if f % 5 == 4 && (size.y <= 500.0 || ui.tag("dialog-note").is_some()) {
                 ui.key("PageDown");
             }
             ui.frame();
