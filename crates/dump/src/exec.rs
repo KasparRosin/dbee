@@ -33,6 +33,7 @@ use dbee_driver::transfer::{BytesIn, PIPELINE, Progress, Step};
 use dbee_driver::{ApplyGate, Connection, DbError, Meaning, QUERY_LIMITS, ServerError};
 use dbee_sql::Dialect;
 use dbee_sql::dumpfilter::Verdict;
+use dbee_sql::dumpfilter::mysql::CHARSETS;
 use dbee_sql::dumpfilter::postgres::{SETTING_UNKNOWN, setting_of};
 use dbee_sql::dumpfilter::trailer::{self, Maker};
 use dbee_sql::lexer::Reading;
@@ -60,8 +61,6 @@ const ROLLBACK_WAIT: Duration = Duration::from_secs(5);
 /// What dbee runs on a MySQL-family session to learn how it reads quotes and bytes.
 const SESSION_STATE: &str =
     "SELECT @@SESSION.sql_mode, @@SESSION.character_set_client, @@SESSION.character_set_connection, @@SESSION.collation_connection";
-/// The client character sets in which a byte 0x5C is always a backslash.
-const CHARSETS: [&str; 4] = ["utf8mb4", "utf8mb3", "utf8", "binary"];
 
 /// What the import makes of each statement and client command line: a dump allowlist
 /// ([`dbee_sql::dumpfilter`]) for the file's engine and the import's options.
