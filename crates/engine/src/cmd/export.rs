@@ -1189,7 +1189,7 @@ impl RerunPlan {
     fn of(c: &crate::Connected, current: crate::state::CurrentDatabase, statement: &str, result: &dbee_core::ResultSet, session: u64) -> RerunPlan {
         let d = c.dialect;
         let kind = c.config.kind;
-        let shown = thousands(result.rows.len() as u64);
+        let shown = super::selection::thousands(result.rows.len() as u64);
         let words = |code: &str, message: String| Words::new(code, message);
         let settings = match kind {
             DbKind::Postgres => Settings::Postgres,
@@ -1257,19 +1257,6 @@ impl RerunPlan {
         }
         RerunPlan { why, differs, settings, variables, database }
     }
-}
-
-/// `n` with a comma between each group of three digits.
-fn thousands(n: u64) -> String {
-    let digits = n.to_string();
-    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
-    for (i, c) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(c);
-    }
-    out
 }
 
 /// A result held in memory, as an export writes it.
