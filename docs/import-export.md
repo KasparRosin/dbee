@@ -1,6 +1,6 @@
 # Importing and exporting
 
-> **Last reviewed:** 2026-12-06 · **Last updated:** 2026-12-06 · **Change:** major (new document; second pass: encodings, MySQL and MariaDB dump import, replacing rows or a whole dump in PostgreSQL, replacing from a SQLite dump, picking tables from an archive)
+> **Last reviewed:** 2026-12-06 · **Last updated:** 2026-12-07 · **Change:** major (new document; second pass: encodings, MySQL and MariaDB dump import, replacing rows or a whole dump in PostgreSQL, replacing from a SQLite dump, picking tables from an archive)
 
 dbee exports a table, the rows a table tab shows, several tables or a query result to CSV, JSON, JSON Lines or SQL. It exports a whole database as a dump file, and imports a dump into a new database. On PostgreSQL it can also replace rows or objects of the open database from a file, and on SQLite the objects of the open database from a dump. It imports a CSV, JSON or JSON Lines file into a table, or as a new table. Every step below is also a command: [`control-protocol.md`](control-protocol.md) has the shapes, [`agents.md`](agents.md) an example.
 
@@ -200,7 +200,7 @@ What is accepted:
 - MySQL and MariaDB: files from `mysqldump` and `mariadb-dump` (which is what dbee's own export runs), plain or gzipped, that end with the line `-- Dump completed`. No tool is needed: dbee runs the statements itself. A file made from one database (`--databases`) loads into the new one under your NAME; its `CREATE DATABASE` and `USE` lines are skipped.
 - A file from a newer PostgreSQL is tried on an older server. Settings the older server does not know are left out, each named once as a warning.
 - Only UTF-8 (PostgreSQL: with `standard_conforming_strings` on).
-- PostgreSQL: without "Keep owners and grants", the owners, grants and session authorization in the file are skipped. A `REVOKE … FROM PUBLIC` still runs, so what the file closes to everyone (a SECURITY DEFINER function, say) stays closed.
+- PostgreSQL: without "Keep owners and grants", the owners, grants and session authorization in the file are skipped. Every GRANT is left out, and so is a statement that names PUBLIC together with a role. A `REVOKE … FROM PUBLIC` that names no other role still runs when it closes a function, procedure, type or domain the file makes, so what the file closes to everyone (a SECURITY DEFINER function, say) stays closed. On a schema it is left out like a grant, so the schema `public` of a new database keeps that database's own default rights. With "Keep owners and grants" ticked, into a new database, the file's owners, grants and revokes run as written.
 
 What is refused, before anything changes:
 
@@ -239,7 +239,7 @@ Only a PostgreSQL archive (the default **Archive** format of Export Database…)
 2. In TABLES, untick the tables you do not want. Every table is ticked at first, and at least one must stay ticked.
 3. Check NAME and press IMPORT.
 
-Each picked table brings its rows, key and other constraints, indexes, triggers (and the functions they call), rules, policies, column defaults, comments, grants, the sequences its columns own, and its partitions at every level, and what they need that is not a table (schemas, types, functions, extensions). A foreign key comes only when the table it references is picked too. Views and other objects are left out. What a picked table would bring but that needs a table that is not picked (a foreign key, a policy, a rule) is left out, not refused: the command's answer names it in `pickLeftOut`; the window does not show it, and a view on a picked table is not named. On SQLite, MySQL and MariaDB `tables` is refused before anything starts. As a command it is `database.import {path, into: "new", name, tables: [{schema, table}]}`.
+Each picked table brings its rows, key and other constraints, indexes, triggers (and the functions they call), rules, policies, column defaults, comments, grants, the sequences its columns own, and its partitions at every level, and what they need that is not a table (schemas, types, functions, extensions). A foreign key comes only when the table it references is picked too. Views and other objects are left out. What a picked table would bring but that needs a table that is not picked (a foreign key, a policy, a rule) is left out, not refused: the command's answer names it in `pickLeftOut`; the window does not show it. A view or materialized view on a picked table is named there too, as left out because only the picked tables are imported. On SQLite, MySQL and MariaDB `tables` is refused before anything starts. As a command it is `database.import {path, into: "new", name, tables: [{schema, table}]}`.
 
 dbee refuses before it makes anything, naming each, a table the archive does not hold, a view (only tables are picked), a partition picked without its partitioned table, and a table that needs another table that is not picked. Pick those too, or import the whole archive. At most 10,000 tables can be picked. `database.inspectFile {path, tables}` says the same before you import.
 
@@ -270,7 +270,7 @@ What the confirmation lists:
 
 When the database changed since the dialog read the file, REPLACE is refused with nothing changed, the dialog comes back and reads the file again (on PostgreSQL it also names what is new or gone, when dbee still holds the earlier reading): look at the new confirmation, then press REPLACE again. REPLACE is also off, with its reason on the screen, when dbee refuses what it would replace (a rule on a replaced table; objects outside the file that depend on what it replaces, named) or cannot read what it would replace (a data-only archive, a gzipped archive: "dbee could not read what this file would replace…").
 
-On PostgreSQL "Keep owners and grants" is not offered for a replace: what the file makes is made again as you, without its owners and grants. A replace takes the whole archive: under REPLACE the TABLES list is fixed, every table ticked, and says so.
+On PostgreSQL "Keep owners and grants" is not offered for a replace: what the file makes is made again as you, without its owners and grants. A `REVOKE … FROM PUBLIC` on what it makes again still runs, so a function the file closes to everyone stays closed; every GRANT is left out. A schema the database has is kept with its rights: the file's GRANT and REVOKE on it are left out, so what other roles may do with `public` is the same after the replace. A replace takes the whole archive: under REPLACE the TABLES list is fixed, every table ticked, and says so.
 
 ### A file of rows (PostgreSQL)
 
@@ -287,7 +287,7 @@ What happens:
 
 What dbee refuses, before anything changes:
 
-- a table that another table's foreign key references, when the other table is not one the file fills: the delete would fail or cascade into it;
+- a table that another table's foreign key references, when the other table is not one the file fills: the delete would fail or cascade into it. The dialog names each such key, says "a file of rows replaces only tables no other table references", and keeps REPLACE off. It tells you to export the referencing tables' rows into the same file and import them together, or to drop those foreign keys first;
 - a rule on a table whose rows go (the dialog says: drop the rule, or import into a new database);
 - a table the file names that is not in SCHEMA, is not a table, or has a name starting `pg_`; a schema of the server's own;
 - a sequence the file sets that SCHEMA does not have;

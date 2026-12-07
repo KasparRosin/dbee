@@ -1,6 +1,6 @@
 # Decisions
 
-> **Last reviewed:** 2026-11-23 · **Last updated:** 2026-12-06 · **Change:** minor (the two transfer crates, SQLite's own dump, dump import by dbee's driver, a JSON file's strings into a JSON column; replaces: one transaction without undo, only what the file makes, a confirmation token; a SQLite replace; the repeated hour warned about)
+> **Last reviewed:** 2026-11-23 · **Last updated:** 2026-12-07 · **Change:** minor (the two transfer crates, SQLite's own dump, dump import by dbee's driver, a JSON file's strings into a JSON column; replaces: one transaction without undo, only what the file makes, a confirmation token; a SQLite replace; the repeated hour warned about)
 
 Significant decisions, newest last. Add an entry for every significant dependency, platform or process choice.
 
@@ -438,3 +438,9 @@ Significant decisions, newest last. Add an entry for every significant dependenc
 
 - **Decision:** a query result exported as SQL from MySQL or MariaDB writes each `TIMESTAMP` as the text the server printed in the tab's time zone. In a zone with daylight saving, the two instants of the hour the clocks repeat print alike, and the file loads both as one of them. dbee does not try to tell them apart; it warns (`localTimeTwice`) when a value falls in that hour (asked of the tab's session), or, for a result run again for the file, whenever the zone changes its offset in any year from 1970 to 2037, and says to run the query in a session in time zone `'+00:00'` and export again. A table's export is written in `'+00:00'` and has no such hour.
 - **Why:** a result holds the printed text only, and the instant it came from is not in it, so a file written from it cannot be made exact afterwards. Guessing one of the two would change data without saying so. The warning names the column, how many values and the first, so the user can decide, and the remedy gives a result that keeps every instant.
+
+## 2026-12-07: With Keep owners off, nothing the file says opens anything to anyone; a replace keeps the rights of what it keeps
+
+- **Decision:** importing into a PostgreSQL database without "Keep owners and grants" leaves out every GRANT in the file and every statement that names PUBLIC together with a role. A `REVOKE … FROM PUBLIC` that names no other role runs when it closes a function, procedure, type or domain the file makes, and is left out on a schema. A replace in the open database leaves out every GRANT and REVOKE on a schema it keeps, and a whole replace always runs without Keep owners.
+- **Why:** a right the file narrows may stay narrowed, since that opens nothing to anyone, but a right it grants would give access the user did not ask for into a database whose roles differ from the file's. `pg_dump` writes PUBLIC's rights on `public` as a REVOKE and a GRANT together, so running only the REVOKE took USAGE from PUBLIC; both are left out, and `public` keeps the database's own default rights. A replace keeps what other roles may do with the schemas the database has.
+- **What is lost:** a function the replace makes again that the file did not close gets the server's default rights; the confirmation lists it as `givesBack`, which also lists a right the file revokes again, where the function stays closed.
