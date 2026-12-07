@@ -9,8 +9,8 @@
 //! BEGIN TRANSACTION;
 //! CREATE TABLE "t"(…);                          each table as sqlite_schema holds it, then its rows:
 //! INSERT INTO "t"("rowid","a","b") VALUES(…);   one row a statement, columns named
-//! DELETE FROM sqlite_sequence;                  AUTOINCREMENT counters, as the shell writes them
-//! INSERT INTO sqlite_sequence VALUES('t',42);
+//! DELETE FROM sqlite_sequence;                  AUTOINCREMENT counters, as the shell writes them,
+//! INSERT INTO sqlite_sequence VALUES('t',42);   when a table written has AUTOINCREMENT
 //! ANALYZE sqlite_schema;                        sqlite_stat1, when the database has one
 //! INSERT INTO sqlite_stat1 VALUES(…);
 //! CREATE INDEX …; CREATE TRIGGER …; CREATE VIEW …;   in the order they were made
@@ -29,7 +29,10 @@
 //!
 //! **Kept:** rowids (named in each `INSERT` where no `INTEGER PRIMARY KEY` holds them; not for
 //! `WITHOUT ROWID` tables), `sqlite_sequence`, `sqlite_stat1`, `user_version` and
-//! `application_id`. **Left out:** generated columns' values (SQLite computes them), the shadow
+//! `application_id`; `sqlite_sequence` only where the file makes it: SQLite creates it with the
+//! first table that has AUTOINCREMENT, so a file without one holds no counter, also when the
+//! database still has that table (its AUTOINCREMENT tables dropped, or not picked). **Left
+//! out:** generated columns' values (SQLite computes them), the shadow
 //! tables of virtual tables (their `CREATE VIRTUAL TABLE` makes them), and SQLite's other
 //! internal tables (`sqlite_stat4`). **Virtual tables:** their `CREATE VIRTUAL TABLE`, then their
 //! rows written through the table, as any table's (never the shell's `PRAGMA writable_schema`
@@ -244,6 +247,7 @@ impl<W: Write + Send + 'static> Dump<W> {
         let written = |name: &str| chosen.as_ref().is_none_or(|c| c.contains(name));
         self.text.push_str("PRAGMA foreign_keys=OFF;\nBEGIN TRANSACTION;\n");
         let mut sequence = false;
+        let mut makes_sequence = false;
         let mut stat1 = false;
         for row in &tables {
             let [name, sql, kind, wr] = row.as_slice() else { return Err(DumpError::Invalid("the schema's rows have four columns".into())) };
@@ -255,11 +259,14 @@ impl<W: Write + Send + 'static> Dump<W> {
                 _ => {
                     let table =
                         Table { name: name.clone(), sql: sql.clone(), virtual_table: kind == "virtual", without_rowid: wr.as_deref() == Some("1") };
+                    makes_sequence |= !table.virtual_table && autoincrement(&table.sql);
                     self.table(&table).await?;
                 }
             }
         }
-        if sequence {
+        // Loaded into a new database, the file has `sqlite_sequence` only when one of its tables
+        // made it; without, `DELETE FROM sqlite_sequence` stops the load.
+        if sequence && makes_sequence {
             self.text.push_str("DELETE FROM sqlite_sequence;\n");
             for row in self.rows("SELECT name, seq FROM sqlite_sequence").await? {
                 let (name, seq) = (row.first().cloned().flatten(), row.get(1).cloned().flatten());
@@ -667,6 +674,15 @@ fn contentless_fts5(sql: &str) -> bool {
     }
     let squeezed: String = sql.chars().filter(|c| !c.is_whitespace()).collect::<String>().to_ascii_lowercase();
     squeezed.contains("content=''") || squeezed.contains("content=\"\"")
+}
+
+/// Whether a `CREATE TABLE` has AUTOINCREMENT, with which SQLite creates `sqlite_sequence`: the
+/// keyword outside strings, quoted names and comments. Not for a virtual table, whose arguments
+/// its module reads.
+fn autoincrement(sql: &str) -> bool {
+    tokenize(Dialect::Sqlite, sql).iter().any(|t| {
+        matches!(t.kind, TokenKind::Keyword | TokenKind::Ident) && sql.get(t.range.clone()).is_some_and(|w| w.eq_ignore_ascii_case("autoincrement"))
+    })
 }
 
 /// The module a `CREATE VIRTUAL TABLE … USING <module>` names, lower case.
