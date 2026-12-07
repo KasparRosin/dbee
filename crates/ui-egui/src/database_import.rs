@@ -2025,10 +2025,12 @@ mod tests {
 
     /// Frames of a body whose view is `view` high, over parts `heights` high under a block
     /// `above` high, each part a field's gap below the one before, Page Down pressed in every
-    /// other frame: which parts have been whole in view.
-    fn paged(view: f32, above: f32, heights: &[f32], presses: usize) -> Vec<bool> {
+    /// other frame: which parts have been whole in view, and how far past the view's edges each
+    /// lay at most when it was.
+    fn paged(view: f32, above: f32, heights: &[f32], presses: usize) -> (Vec<bool>, Vec<f32>) {
         let ctx = egui::Context::default();
         let mut ever = vec![false; heights.len()];
+        let mut past = vec![0.0f32; heights.len()];
         for f in 0..2 * presses + 2 {
             let mut input =
                 egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(640.0, 2000.0))), ..Default::default() };
@@ -2050,23 +2052,59 @@ mod tests {
                     }
                     ui.allocate_exact_size(egui::vec2(100.0, 300.0), egui::Sense::hover());
                     page_by_parts(ui, &parts, FIELD_GAP);
-                    for (e, p) in ever.iter_mut().zip(&parts) {
-                        *e |= seen(ui, *p);
+                    let clip = ui.clip_rect();
+                    for ((e, w), p) in ever.iter_mut().zip(past.iter_mut()).zip(&parts) {
+                        if seen(ui, *p) {
+                            *e = true;
+                            *w = w.max((clip.top() - p.top()).max(p.bottom() - clip.bottom()));
+                        }
                     }
                 });
             });
             out.textures_delta.clear();
         }
-        ever
+        (ever, past)
     }
 
     /// Page Down brings each part whole into view, also one exactly as tall as the view less a
     /// field's gap, and on fractional heights, where egui rounds the scroll to whole pixels.
     #[test]
     fn page_down_shows_a_part_exactly_as_tall_as_the_view_less_a_gap() {
-        assert_eq!(paged(200.0, 150.0, &[40.0, 200.0 - FIELD_GAP, 40.0], 6), [true, true, true]);
-        assert_eq!(paged(199.6, 150.3, &[40.3, 199.6 - FIELD_GAP, 40.7], 6), [true, true, true]);
-        assert_eq!(paged(335.4, 93.4, &[20.6, 335.4 - FIELD_GAP, 17.3], 6), [true, true, true]);
+        assert_eq!(paged(200.0, 150.0, &[40.0, 200.0 - FIELD_GAP, 40.0], 6).0, [true, true, true]);
+        assert_eq!(paged(199.6, 150.3, &[40.3, 199.6 - FIELD_GAP, 40.7], 6).0, [true, true, true]);
+        assert_eq!(paged(335.4, 93.4, &[20.6, 335.4 - FIELD_GAP, 17.3], 6).0, [true, true, true]);
+    }
+
+    /// Page Down brings every part no taller than the view whole into view, also one taller
+    /// than the view less a field's gap, on whole and fractional heights and offsets, and goes
+    /// on to the parts after it; a part counted seen lies at most a pixel past the view's edges.
+    #[test]
+    fn page_down_never_steps_past_a_part_no_taller_than_the_view() {
+        let mut wrong = Vec::new();
+        for view in [200.0f32, 199.6, 335.4, 120.0] {
+            for above in [150.0f32, 93.4, 0.3, 411.7] {
+                for d in [-1.0f32, -0.5, -0.03, 0.0, 0.03, 0.4, 0.9, 1.0, FIELD_GAP / 2.0, FIELD_GAP] {
+                    let mid = view - FIELD_GAP + d;
+                    let (ever, past) = paged(view, above, &[40.3, mid, 40.7, view - FIELD_GAP, 17.3], 12);
+                    if !ever.iter().all(|e| *e) || past.iter().any(|w| *w > PIXEL + 0.001) {
+                        wrong.push(format!("view {view} above {above} part {mid}: seen {ever:?}, past the edges {past:?}"));
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{} cases:\n{}", wrong.len(), wrong.join("\n"));
+    }
+
+    /// A part taller than the view by more than two pixels is never counted seen, however often
+    /// Page Down is pressed.
+    #[test]
+    fn a_part_taller_than_the_view_is_never_seen() {
+        for view in [200.0f32, 199.6, 335.4] {
+            for extra in [2.5f32, 3.0, 10.0, 80.0] {
+                let (ever, past) = paged(view, 150.0, &[40.0, view + extra, 40.0], 16);
+                assert!(!ever[1], "view {view}: a part {extra} taller counted seen, {past:?} past the edges");
+            }
+        }
     }
 
     /// A replace of rows that other tables' foreign keys refuse says so in the import's words,
