@@ -303,7 +303,7 @@ fn import_ended(params: &Json, result: &Result<Json, EngineError>, database: &st
                 }
                 (r, _, _) if r.is_object() => {
                     let into = done["database"].as_str().unwrap_or(database);
-                    Words::from("Imported ").name(file.as_str()).plain(" into ").name(into).plain(replaced_words(r))
+                    Words::from("Replaced ").name(into).plain(" from ").name(file.as_str()).plain(replaced_words(r))
                 }
                 (_, Some(made), _) => {
                     let name = std::path::Path::new(made).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -351,42 +351,33 @@ fn statement_details(code: &str, data: &Json, file: &str, text: &str) -> Option<
                  "serverError": server_error, "whatToDo": what_to_do }))
 }
 
-/// `: 48 tables and 3 views replaced, 2 foreign keys and the grants kept.` from a replace's
-/// `replaced`, naming only what is there; `.` when it names nothing.
+/// `: 12 objects dropped and made again, 2 made new.` from a whole replace's `replaced`: `objects`,
+/// what the file made, and `existed`, those of them that were there before; then the tables the
+/// file was cut to when `picked` names them. `.` when it names nothing.
 fn replaced_words(r: &Json) -> String {
-    let n = |k: &str| r[k].as_u64().unwrap_or(0);
-    let counted = |n: u64, one: &str, many: &str| if n == 1 { format!("1 {one}") } else { format!("{} {many}", thousands(n)) };
-    let replaced: Vec<String> = [
-        ("tables", "table", "tables"),
-        ("views", "view", "views"),
-        ("routines", "function", "functions"),
-        ("triggers", "trigger", "triggers"),
-        ("events", "event", "events"),
-    ]
-    .iter()
-    .filter(|(k, ..)| n(k) > 0)
-    .map(|(k, one, many)| counted(n(k), one, many))
-    .collect();
-    let mut kept = Vec::new();
-    if n("carriedForeignKeys") > 0 {
-        kept.push(counted(n("carriedForeignKeys"), "foreign key", "foreign keys"));
+    let names = |k: &str| -> Vec<String> { r[k].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(str::to_owned)).collect() };
+    let (objects, existed) = (names("objects"), names("existed"));
+    let again = existed.len() as u64;
+    let new = objects.iter().filter(|o| !existed.contains(o)).count() as u64;
+    let counted = |n: u64| if n == 1 { "1 object".to_owned() } else { format!("{} objects", thousands(n)) };
+    let said = match (again, new) {
+        (0, 0) => ".".to_owned(),
+        (a, 0) => format!(": {} dropped and made again.", counted(a)),
+        (0, n) => format!(": {} made new.", counted(n)),
+        (a, n) => format!(": {} dropped and made again, {} made new.", counted(a), thousands(n)),
+    };
+    let picked: Vec<String> =
+        r["picked"].as_array().into_iter().flatten().filter_map(|t| Some(format!("{}.{}", t["schema"].as_str()?, t["table"].as_str()?))).collect();
+    match picked.len() {
+        0 => said,
+        1 => format!("{said} Only the table {} was taken from the file.", picked[0]),
+        _ => format!("{said} Only the tables {} were taken from the file.", crate::database_import::and_list(&picked)),
     }
-    if r["grantsKept"] == true {
-        kept.push("the grants".to_owned());
-    }
-    let mut parts = Vec::new();
-    if !replaced.is_empty() {
-        parts.push(format!("{} replaced", crate::database_import::and_list(&replaced)));
-    }
-    if !kept.is_empty() {
-        parts.push(format!("{} kept", crate::database_import::and_list(&kept)));
-    }
-    if parts.is_empty() { ".".to_owned() } else { format!(": {}.", parts.join(", ")) }
 }
 
 /// `notice` with the warnings of a finished export's result (`warnings`: `{code, object?,
 /// message}`), one line each under its text; a notice with warnings stays until closed.
-fn warned(notice: Notice, done: &Json) -> Notice {
+pub(crate) fn warned(notice: Notice, done: &Json) -> Notice {
     done["warnings"]
         .as_array()
         .into_iter()
