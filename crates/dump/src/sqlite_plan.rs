@@ -137,7 +137,9 @@ fn read(mut r: impl Read) -> Result<SqliteFile, String> {
 fn take(split: &mut Splitter, out: &mut SqliteFile) -> Result<(), String> {
     while let Some(piece) = split.next_piece().map_err(|e| e.to_string())? {
         let Piece::Statement(st) = piece else { continue };
-        if out.refused.is_none() && let Verdict::Refuse { why } = dbee_sql::dumpfilter::sqlite::statement(&st) {
+        if out.refused.is_none()
+            && let Verdict::Refuse { why } = dbee_sql::dumpfilter::sqlite::statement(&st)
+        {
             out.refused = Some(Refused { line: st.line, statement: crate::exec::statement_head(&st.text), why });
         }
         match touch(&st) {
