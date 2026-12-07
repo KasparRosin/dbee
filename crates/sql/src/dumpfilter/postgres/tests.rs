@@ -405,7 +405,7 @@ proptest! {
         let schemas = vec!["public".to_owned()];
         let settings = vec!["statement_timeout".to_owned()];
         let t = Target { keep_owners, file_has_drops: drops, schemas: &schemas, settings: Some(&settings), rows: None };
-        let st = Statement { text: text.clone(), line: 1, offset: 0, keywords: Vec::new(), names: Vec::new(), inner_semicolon: false, copy_from_stdin: true };
+        let st = Statement { text: text.clone(), line: 1, offset: 0, keywords: Vec::new(), inner_semicolon: false, copy_from_stdin: true };
         let _ = statement(&st, &t);
         let _ = setting_of(&st);
         Facts::default().see(&st);
@@ -420,7 +420,7 @@ proptest! {
     ], 0..14)) {
         let schemas = vec!["x".to_owned()];
         let t = Target { keep_owners: true, file_has_drops: false, schemas: &schemas, settings: None, rows: None };
-        let st = Statement { text: words.join(" ").into_bytes(), line: 1, offset: 0, keywords: Vec::new(), names: Vec::new(), inner_semicolon: false, copy_from_stdin: true };
+        let st = Statement { text: words.join(" ").into_bytes(), line: 1, offset: 0, keywords: Vec::new(), inner_semicolon: false, copy_from_stdin: true };
         let _ = statement(&st, &t);
         Facts::default().see(&st);
     }

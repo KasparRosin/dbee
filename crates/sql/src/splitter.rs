@@ -24,7 +24,6 @@
 
 use crate::Dialect;
 use crate::lexer::{BODY_TOKENS, Reading, STATEMENT_TOKENS, Scan, ScanFrom, Token, TokenKind, code, scan_one, tokenize_with};
-use crate::refusal::unquoted;
 
 /// A piece of a dump file, in file order.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -54,29 +53,12 @@ pub struct Statement {
     /// The keywords it starts with (executable comment marks skipped), upper case, at most
     /// [`KEYWORDS`]: `["CREATE", "TABLE"]`, `["SET"]`, `["INSERT", "INTO"]`.
     pub keywords: Vec<String>,
-    /// Every dotted name outside strings and comments, in order (`public.t`, `` `db`.`t` ``,
-    /// `a.b.c`), executable comments' included. At most [`NAMES`].
-    pub names: Vec<Name>,
     /// A `;` outside strings and comments that did not end it: inside a body (`BEGIN … END`),
     /// an executable comment, or before a MySQL `DELIMITER` other than `;`. Where the server
     /// reads it as code outside a body, it refuses the statement (one statement per message).
     pub inner_semicolon: bool,
     /// A Postgres `COPY … FROM STDIN`: [`Piece::CopyData`] follow, then [`Piece::CopyEnd`].
     pub copy_from_stdin: bool,
-}
-
-/// A name as written, in parts.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Name {
-    pub parts: Vec<NamePart>,
-}
-
-/// One part of a [`Name`]: unquoted text, with a quoted part's quotes removed and its doubled
-/// quotes made single. Bytes that are not UTF-8 are U+FFFD.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct NamePart {
-    pub text: String,
-    pub quoted: bool,
 }
 
 /// A client command line ([`Piece::Line`]).
@@ -89,7 +71,8 @@ pub struct Line {
 
 /// The keywords a [`Statement`] keeps.
 pub const KEYWORDS: usize = 8;
-/// The names a [`Statement`] keeps; more is [`SplitError::TooManyNames`].
+/// The dotted names outside strings and comments (`public.t`, `` `db`.`t` ``, `a.b.c`,
+/// executable comments' included) one [`Statement`] may have; more is [`SplitError::TooManyNames`].
 pub const NAMES: usize = 65_536;
 /// The most COPY data one [`Piece::CopyData`] holds, unless a single line is longer.
 const COPY_PIECE: usize = 1 << 20;
@@ -344,8 +327,8 @@ impl Splitter {
             body_tokens: self.body_tokens,
         };
         let mut meta = Meta::new();
-        let (buf, shadow) = (&self.buf, self.shadow.as_str());
-        let scan = scan_one(d, shadow, self.start, &how, &mut |t| meta.see(buf, shadow, t));
+        let shadow = self.shadow.as_str();
+        let scan = scan_one(d, shadow, self.start, &how, &mut |t| meta.see(shadow, t));
         match scan {
             Scan::TooMany { cap } => Err(SplitError::TooManyTokens { line: self.first_line(), cap }),
             Scan::More { lead } => {
@@ -427,7 +410,6 @@ impl Splitter {
                     line,
                     offset: self.at(range.start),
                     keywords: meta.keywords,
-                    names: meta.names,
                     inner_semicolon: meta.semicolon,
                     copy_from_stdin: copy,
                 };
@@ -521,8 +503,10 @@ struct Meta {
     keywords: Vec<String>,
     /// The leading keywords are over.
     words_done: bool,
-    names: Vec<Name>,
-    name: Vec<NamePart>,
+    /// The dotted names seen.
+    names: usize,
+    /// The parts of the name being read.
+    parts: usize,
     dot: bool,
     too_many: bool,
     semicolon: bool,
@@ -536,8 +520,8 @@ impl Meta {
         Meta {
             keywords: Vec::new(),
             words_done: false,
-            names: Vec::new(),
-            name: Vec::new(),
+            names: 0,
+            parts: 0,
             dot: false,
             too_many: false,
             semicolon: false,
@@ -546,7 +530,7 @@ impl Meta {
         }
     }
 
-    fn see(&mut self, buf: &[u8], shadow: &str, t: &Token) {
+    fn see(&mut self, shadow: &str, t: &Token) {
         if !code(t) {
             return;
         }
@@ -566,16 +550,12 @@ impl Meta {
         self.copy_from_stdin |= self.from && stdin;
         self.from = word && text.eq_ignore_ascii_case("from");
         if word || t.kind == TokenKind::QuotedIdent {
-            let raw = buf.get(t.range.clone()).unwrap_or_default();
-            let raw = String::from_utf8_lossy(raw);
-            let text = if word { Some(raw.into_owned()) } else { unquoted(&raw, '\\') };
-            let part = NamePart { text: text.unwrap_or_default(), quoted: !word };
             if !self.dot {
                 self.flush();
             }
-            self.name.push(part);
+            self.parts = self.parts.saturating_add(1);
             self.dot = false;
-        } else if t.kind == TokenKind::Other && text == "." && !self.name.is_empty() && !self.dot {
+        } else if t.kind == TokenKind::Other && text == "." && self.parts > 0 && !self.dot {
             self.dot = true;
         } else {
             self.flush();
@@ -583,13 +563,13 @@ impl Meta {
     }
 
     fn flush(&mut self) {
-        let name = std::mem::take(&mut self.name);
+        let parts = std::mem::take(&mut self.parts);
         self.dot = false;
-        if name.len() >= 2 {
-            if self.names.len() >= NAMES {
+        if parts >= 2 {
+            if self.names >= NAMES {
                 self.too_many = true;
             } else {
-                self.names.push(Name { parts: name });
+                self.names = self.names.saturating_add(1);
             }
         }
     }
@@ -868,10 +848,6 @@ mod tests {
             assert_eq!(pieces.len(), 4, "{pieces:?}");
             let copy = statement(&pieces[0]);
             assert!(copy.copy_from_stdin);
-            assert_eq!(
-                copy.names,
-                [Name { parts: vec![NamePart { text: "public".into(), quoted: false }, NamePart { text: "t".into(), quoted: false }] }]
-            );
             let Piece::CopyData { data, .. } = &pieces[1] else { panic!("{pieces:?}") };
             assert_eq!(String::from_utf8_lossy(data), format!("1\tx;{nl}\\.x{nl}2\t\\.{nl}'{nl}"));
             assert!(matches!(pieces[2], Piece::CopyEnd { line: 6, .. }), "{pieces:?}");
@@ -1094,21 +1070,16 @@ mod tests {
     }
 
     #[test]
-    fn statements_carry_keywords_names_and_line() {
+    fn statements_carry_keywords_and_line() {
         let input = "-- head\n\nCREATE TABLE public.\"T \"\"x\"\"\" (a int);\nSELECT pg_catalog.set_config('search_path', '', false);\n";
         let pieces = split(Dialect::Postgres, input.as_bytes()).unwrap();
         let (create, set) = (statement(&pieces[0]), statement(&pieces[1]));
         assert_eq!((create.line, create.offset), (3, 9));
         assert_eq!(create.keywords, ["CREATE", "TABLE"]);
-        assert_eq!(create.names[0].parts[1], NamePart { text: "T \"x\"".into(), quoted: true });
         assert_eq!(set.keywords, ["SELECT"]);
-        assert_eq!(set.names[0].parts.iter().map(|p| p.text.as_str()).collect::<Vec<_>>(), ["pg_catalog", "set_config"]);
         let my = split(Dialect::MySql, b"INSERT INTO `db`.`t``x` VALUES (1);\nUSE other;\n").unwrap();
         assert_eq!(statement(&my[0]).keywords, ["INSERT", "INTO"]);
-        assert_eq!(statement(&my[0]).names[0].parts[1].text, "t`x");
         assert_eq!(statement(&my[1]).line, 2);
-        let lite = split(Dialect::Sqlite, b"INSERT INTO [a b].c VALUES(1);").unwrap();
-        assert_eq!(statement(&lite[0]).names[0].parts[0], NamePart { text: "a b".into(), quoted: true });
     }
 
     #[test]

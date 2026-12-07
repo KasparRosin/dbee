@@ -113,7 +113,7 @@ fn refuses_attach_vacuum_pragmas_writable_schema_transaction_control() {
 proptest! {
     #[test]
     fn never_panics(text in proptest::collection::vec(any::<u8>(), 0..200)) {
-        let st = Statement { text, line: 1, offset: 0, keywords: Vec::new(), names: Vec::new(), inner_semicolon: false, copy_from_stdin: false };
+        let st = Statement { text, line: 1, offset: 0, keywords: Vec::new(), inner_semicolon: false, copy_from_stdin: false };
         let _ = statement(&st);
     }
 
@@ -124,7 +124,7 @@ proptest! {
         Just("sqlite_sequence"), Just("."), Just("IF"), Just("NOT"), Just("EXISTS"),
     ], 0..20)) {
         let text = words.join(" ").into_bytes();
-        let st = Statement { text, line: 1, offset: 0, keywords: Vec::new(), names: Vec::new(), inner_semicolon: false, copy_from_stdin: false };
+        let st = Statement { text, line: 1, offset: 0, keywords: Vec::new(), inner_semicolon: false, copy_from_stdin: false };
         let _ = statement(&st);
     }
 }

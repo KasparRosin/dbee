@@ -437,7 +437,7 @@ proptest! {
     fn never_panics(text in proptest::collection::vec(any::<u8>(), 0..200)) {
         let others = others();
         let t = Target { database: "m4_new", others: &others, own: None };
-        let st = Statement { text: text.clone(), line: 1, offset: 0, keywords: Vec::new(), names: Vec::new(), inner_semicolon: false, copy_from_stdin: false };
+        let st = Statement { text: text.clone(), line: 1, offset: 0, keywords: Vec::new(), inner_semicolon: false, copy_from_stdin: false };
         let _ = Filter::new().statement(&st, &t);
         let _ = line(&Line { text, line: 1, offset: 0 });
     }
@@ -459,7 +459,7 @@ proptest! {
         let sql = words.join(" ");
         let others = others();
         let t = Target { database: "m4_new", others: &others, own: None };
-        let st = Statement { text: sql.clone().into_bytes(), line: 1, offset: 0, keywords: Vec::new(), names: Vec::new(), inner_semicolon: false, copy_from_stdin: false };
+        let st = Statement { text: sql.clone().into_bytes(), line: 1, offset: 0, keywords: Vec::new(), inner_semicolon: false, copy_from_stdin: false };
         let v = Filter::new().statement(&st, &t);
         prop_assert!(!matches!(v, Verdict::Pass), "{sql}: {v:?}");
     }
