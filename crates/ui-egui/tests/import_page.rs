@@ -487,13 +487,44 @@ fn a_done_import_closes_the_page_and_says_what_it_did() {
     ui.frame();
     ui.click("import-run");
     ui.until("the notice", |ui| ui.tag("notice").is_some());
-    assert_eq!(ui.value("notice"), json!("Imported 1,204 rows into orders: 1,084 added, 120 skipped."));
+    assert_eq!(ui.value("notice"), json!("Imported 1,084 rows into orders: 1,084 added, 120 skipped, already there."));
     ui.frame();
     assert!(import_tabs(&mut ui).is_empty(), "the page closed");
     let d = ui.document();
     let active = d["tabs"].as_array().and_then(|t| t.iter().find(|t| t["id"] == d["active"]).cloned());
     let title = active.map(|t| t["title"].clone()).unwrap_or_default();
     assert!(title.as_str().is_some_and(|t| t.ends_with("orders")), "the table's tab came forward: {title}");
+}
+
+/// An import that ends with the engine's warnings (armed), into a table and into a new table: the
+/// notice lists each warning and stays until closed, well past a notice's few seconds.
+#[test]
+fn a_done_imports_warnings_are_shown_and_stay() {
+    let db = dbee_testkit::require_testdb!();
+    for preview in ["table", "newTable"] {
+        let mut ui = if preview == "table" { page_with(db, json!("table")) } else { new_table_page(db) };
+        ui.execute(
+            "test.fakeTransfer",
+            json!({ "preview": preview, "ms": 300, "stepMs": 100, "rows": 3, "total": 3, "warnings": ["sequenceNotAdvanced"] }),
+        );
+        if preview == "table" {
+            ui.click("import-same-key-skip");
+            ui.frame();
+        }
+        ui.click("import-run");
+        // The notice of the import, among the notices on the screen.
+        let slot = |ui: &mut Ui| {
+            let done = |v: &str| v.starts_with("Imported") || v.starts_with("Created");
+            ["", "-2", "-3"].into_iter().find(|s| ui.tag(&format!("notice{s}")).is_some_and(|n| n["value"].as_str().is_some_and(done)))
+        };
+        ui.until("the import's notice", |ui| slot(ui).is_some());
+        let s = slot(&mut ui).unwrap_or_default();
+        let all: Vec<Json> = ["", "-2", "-3"].iter().filter_map(|s| ui.tag(&format!("notice{s}")).map(|n| n["value"].clone())).collect();
+        let warned = ui.tag(&format!("notice-warnings{s}")).map(|t| t["value"].clone());
+        assert_eq!(warned, Some(json!(["sequenceNotAdvanced"])), "{preview}: the engine's warning is on the notice: {all:?}");
+        ui.frames_while(|_| true, 10.0, |_, _| {});
+        assert!(slot(&mut ui).is_some(), "{preview}: a notice with a warning stays until closed");
+    }
 }
 
 /// An import that fails (armed): the page stays with the band `Nothing was imported` and the
@@ -511,6 +542,32 @@ fn a_failed_import_says_nothing_was_imported_on_the_page() {
     assert_eq!(import_tabs(&mut ui).len(), 1, "the page stays");
     assert!(enabled(&mut ui, "import-run"), "IMPORT is back");
     assert!(ui.tag("notice").is_none(), "no toast while the page is the active tab");
+}
+
+/// An import that fails (armed) while another tab is in front: its notice says the engine's
+/// words, as the page's band does, not words of its own.
+#[test]
+fn a_failed_import_behind_another_tab_says_the_engines_words() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = page_with(db, json!("table"));
+    let page = import_tabs(&mut ui)[0]["id"].clone();
+    let d = ui.document();
+    let other = d["tabs"].as_array().and_then(|t| t.iter().find(|t| t["id"] != page).map(|t| t["id"].clone())).unwrap_or_default();
+    ui.execute("test.fakeTransfer", json!({ "preview": "table", "ms": 600, "fail": { "code": "server", "afterMs": 400 } }));
+    ui.click("import-same-key-skip");
+    ui.frame();
+    ui.click("import-run");
+    ui.frame();
+    ui.execute("tab.activate", json!({ "tab": other }));
+    ui.until("the notice", |ui| ui.tag("notice").is_some_and(|n| n["value"].as_str().is_some_and(|v| v.contains("failed"))));
+    let said = ui.value("notice");
+    ui.execute("tab.activate", json!({ "tab": page }));
+    ui.until("the band", |ui| ui.tag("import-band").is_some());
+    let band = ui.value("import-band")["message"].as_str().unwrap_or_default().to_owned();
+    assert!(
+        !band.is_empty() && said.as_str().is_some_and(|s| s.contains(band.trim_end_matches('.'))),
+        "the notice {said} says the engine's words: {band}"
+    );
 }
 
 /// After a failed import, a choice that reads the preview again ends the run's band: what the
@@ -971,4 +1028,77 @@ fn tab_brings_each_control_of_the_small_page_into_view() {
     }
     let hidden: Vec<&(String, f64)> = seen.iter().filter(|(_, h)| *h < 24.0).collect();
     assert!(hidden.is_empty(), "out of view when focused: {hidden:?} (of {seen:?})");
+}
+
+/// The notices on the screen: the shown ones' tags and rects, and how many wait behind them.
+fn notices_on_screen(ui: &mut Ui) -> (Vec<(&'static str, egui::Rect)>, usize) {
+    let mut shown: Vec<(&'static str, egui::Rect)> = Vec::new();
+    for id in ["notice", "notice-2", "notice-3", "notices-waiting"] {
+        if ui.tag(id).is_some() {
+            shown.push((id, ui.drawn(id)));
+        }
+    }
+    let waiting = ui
+        .tag("notices-waiting")
+        .and_then(|t| t["value"].as_str().and_then(|s| s.split(' ').next()).and_then(|n| n.parse::<usize>().ok()))
+        .unwrap_or(0);
+    let toasts = shown.iter().filter(|(id, _)| *id != "notices-waiting").count();
+    (shown, toasts + waiting)
+}
+
+/// Five imports that fail (armed), each for a reason of its own and while another tab is in
+/// front, leave five notices that stay: three shown and "2 more waiting". Back on the import page, at 1280 × 800 and at
+/// 640 × 420, neither IMPORT nor CANCEL is under a notice, and a click on IMPORT starts the import.
+#[test]
+fn notices_that_stay_never_cover_the_import_pages_buttons() {
+    let db = dbee_testkit::require_testdb!();
+    for size in [egui::vec2(1280.0, 800.0), egui::vec2(640.0, 420.0)] {
+        let at = format!("{size:?}");
+        let mut ui = Ui::connected_in(db, size);
+        ui.open("shop", "orders");
+        ui.until("the page", |ui| ui.table()["loading"].is_null());
+        ui.execute("test.fakeTransfer", json!({ "preview": "table" }));
+        file_menu(&mut ui, "table.import");
+        ui.until("the import page", |ui| ui.tag("import-file").is_some());
+        let path = ui.home.home.join("prices.csv");
+        std::fs::write(&path, "id;product;price;valid_from;note\n1;Coffee;3,50;01.03.2026;house blend\n").unwrap();
+        ui.focus("import-file");
+        ui.ctrl("A");
+        ui.text(&path.display().to_string());
+        ui.key("Enter");
+        ui.until("the draft", |ui| ui.tag("import-grid").is_some() && ui.document()["import"]["previewing"].is_null());
+        let page = import_tabs(&mut ui)[0]["id"].clone();
+        let d = ui.document();
+        let other = d["tabs"].as_array().and_then(|t| t.iter().find(|t| t["id"] != page).map(|t| t["id"].clone())).unwrap_or_default();
+        ui.execute("test.fakeTransfer", json!({ "preview": "table", "ms": 600, "fail": { "code": "server", "afterMs": 400 } }));
+        ui.click("import-same-key-skip");
+        ui.frame();
+        // Each a failure of its own: the same outcome posted again takes the place of the one
+        // before.
+        for (n, code) in (1..=5).zip(["server", "connectionLost", "badValue", "sameKey", "badFile"]) {
+            ui.execute("test.fakeTransfer", json!({ "preview": "table", "ms": 600, "fail": { "code": code, "afterMs": 400 } }));
+            ui.execute("tab.activate", json!({ "tab": page }));
+            ui.until("the page's IMPORT on", |ui| enabled(ui, "import-run"));
+            // By the keyboard: what a click lands on is what the end of this test looks at.
+            ui.focus("import-run");
+            ui.key("Enter");
+            ui.frame();
+            ui.execute("tab.activate", json!({ "tab": other }));
+            ui.until(&format!("{at}: notice {n}"), |ui| notices_on_screen(ui).1 == n);
+        }
+        ui.execute("tab.activate", json!({ "tab": page }));
+        ui.until("the page's IMPORT on", |ui| enabled(ui, "import-run"));
+        ui.frame();
+        let (shown, all) = notices_on_screen(&mut ui);
+        assert_eq!(all, 5, "{at}: the five failures' notices stay: {shown:?}");
+        for button in ["import-run", "import-cancel"] {
+            let b = ui.drawn(button);
+            for (id, r) in &shown {
+                assert!(!r.intersects(b), "{at}: {id} {r:?} over {button} {b:?}");
+            }
+        }
+        ui.execute("test.fakeTransfer", json!({ "preview": "table", "ms": 2000, "stepMs": 2000 }));
+        ui.click("import-run");
+        ui.until(&format!("{at}: the import started by a click"), |ui| ui.value("import-run")["state"] == json!("running"));
+    }
 }

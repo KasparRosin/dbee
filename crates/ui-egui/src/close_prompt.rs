@@ -1,12 +1,13 @@
-//! The one question a disconnect or a quit asks: every loss the close would cost, in one prompt,
-//! and nothing stopped before the answer.
+//! The one question a disconnect, a quit or a tab's close asks: every loss the close would cost,
+//! in one prompt, and nothing stopped before the answer.
 //!
 //! An unconfirmed close answers `needsConfirm` with `what: "closeLoses"` and the engine's
 //! [`Loss`] list; [`prompt`] words it:
 //! - with a transaction among the losses, the transaction is the question: `Commit the
 //!   transaction?` with COMMIT and ROLLBACK, or `Roll back the transaction?` with ROLLBACK only
 //!   when it failed, its state is unknown, or a query still runs in it. Its sentence comes first;
-//! - else `Disconnect anyway?` with DISCONNECT ANYWAY, or `Quit anyway?` with QUIT ANYWAY;
+//! - else `Disconnect anyway?` with DISCONNECT ANYWAY, `Quit anyway?` with QUIT ANYWAY, or for a
+//!   tab `Close anyway?` with CLOSE ANYWAY;
 //! - the body then says, in this order, the running transfer and what stopping it leaves, then
 //!   the query text and staged changes that will be lost.
 //!
@@ -19,6 +20,43 @@ use dbee_engine::cmd::connection::Loss;
 use dbee_engine::transfers::TransferKind;
 
 use crate::theme::Words;
+
+/// What the close that asks closes: the connection, the app, or one tab.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Closing {
+    Disconnect,
+    Quit,
+    Tab,
+}
+
+impl Closing {
+    /// The start of the sentence of what the close stops: `Disconnecting stops it, …`.
+    fn doing(self) -> &'static str {
+        match self {
+            Closing::Disconnect => "Disconnecting",
+            Closing::Quit => "Quitting",
+            Closing::Tab => "Closing the tab",
+        }
+    }
+
+    /// The title and the button of the question when the close loses something.
+    fn anyway(self) -> (&'static str, &'static str) {
+        match self {
+            Closing::Disconnect => ("Disconnect anyway?", "Disconnect anyway"),
+            Closing::Quit => ("Quit anyway?", "Quit anyway"),
+            Closing::Tab => ("Close anyway?", "Close anyway"),
+        }
+    }
+
+    /// The title and the button of the question when nothing is left to lose.
+    fn plainly(self) -> (&'static str, &'static str) {
+        match self {
+            Closing::Disconnect => ("Disconnect?", "Disconnect"),
+            Closing::Quit => ("Quit?", "Quit"),
+            Closing::Tab => ("Close the tab?", "Close"),
+        }
+    }
+}
 
 /// The kind of a running transfer as a [`Loss`] names it; `None` for a kind this window does not
 /// know.
@@ -67,13 +105,13 @@ pub struct Prompt {
     pub buttons: Vec<(&'static str, &'static str, Answer)>,
 }
 
-/// The one question for `losses` when the user disconnects (`quit` false) or quits; `None` when
-/// the close loses nothing.
-pub fn prompt(losses: &[Loss], quit: bool) -> Option<Prompt> {
+/// The one question for `losses` when the user disconnects, quits or closes a tab (`closing`);
+/// `None` when the close loses nothing.
+pub fn prompt(losses: &[Loss], closing: Closing) -> Option<Prompt> {
     if losses.is_empty() {
         return None;
     }
-    let doing = if quit { "Quitting" } else { "Disconnecting" };
+    let doing = closing.doing();
     let mut sentences: Vec<Words> = Vec::new();
     let transaction = losses.iter().find_map(|l| match l {
         Loss::OpenTransaction { state, name, running, .. } => {
@@ -117,8 +155,10 @@ pub fn prompt(losses: &[Loss], quit: bool) -> Option<Prompt> {
             ("Commit the transaction?", vec![("Commit", "dialog-ok", Answer::Commit), ("Rollback", "dialog-rollback", Answer::Rollback)])
         }
         Some(_) => ("Roll back the transaction?", vec![("Rollback", "dialog-ok", Answer::Rollback)]),
-        None if quit => ("Quit anyway?", vec![("Quit anyway", "dialog-ok", Answer::Accept)]),
-        None => ("Disconnect anyway?", vec![("Disconnect anyway", "dialog-ok", Answer::Accept)]),
+        None => {
+            let (title, button) = closing.anyway();
+            (title, vec![(button, "dialog-ok", Answer::Accept)])
+        }
     };
     Some(Prompt { title, text, buttons })
 }
@@ -126,20 +166,21 @@ pub fn prompt(losses: &[Loss], quit: bool) -> Option<Prompt> {
 /// The prompt for a close's `closeLoses` `losses`; `lost` is the engine's sentence for them, its
 /// question left out. The prompt says every item of the list: when a transfer is of a kind this
 /// window cannot word, the engine's sentence stands for the whole list.
-pub fn asked(losses: &[Loss], lost: &str, quit: bool) -> Prompt {
-    // Nothing left to lose is no alarm: a plain `Disconnect?` (or `Quit?`).
+pub fn asked(losses: &[Loss], lost: &str, closing: Closing) -> Prompt {
+    // Nothing left to lose is no alarm: a plain `Disconnect?` (or `Quit?`, `Close the tab?`).
     if losses.is_empty() {
-        let (title, button) = if quit { ("Quit?", "Quit") } else { ("Disconnect?", "Disconnect") };
+        let (title, button) = closing.plainly();
         return Prompt { title, text: Words::from(lost), buttons: vec![(button, "dialog-ok", Answer::Close)] };
     }
     let known = |l: &Loss| !matches!(l, Loss::TransferRunning { kind, .. } if transfer_kind(kind).is_none());
-    let worded = if losses.iter().all(known) { prompt(losses, quit) } else { None };
-    worded.unwrap_or_else(|| anyway(Words::from(lost), quit))
+    let worded = if losses.iter().all(known) { prompt(losses, closing) } else { None };
+    worded.unwrap_or_else(|| anyway(Words::from(lost), closing))
 }
 
-/// `Disconnect anyway?` or `Quit anyway?` with `text`, its one button accepting every loss.
-fn anyway(text: Words, quit: bool) -> Prompt {
-    let (title, button) = if quit { ("Quit anyway?", "Quit anyway") } else { ("Disconnect anyway?", "Disconnect anyway") };
+/// `Disconnect anyway?`, `Quit anyway?` or `Close anyway?` with `text`, its one button accepting
+/// every loss.
+fn anyway(text: Words, closing: Closing) -> Prompt {
+    let (title, button) = closing.anyway();
     Prompt { title, text, buttons: vec![(button, "dialog-ok", Answer::Accept)] }
 }
 
@@ -189,7 +230,8 @@ mod tests {
 
     /// The prompt for `losses` as `(title, text, button labels)`.
     fn said(losses: Vec<Loss>, quit: bool) -> Option<(&'static str, String, Vec<&'static str>)> {
-        prompt(&losses, quit).map(|p| (p.title, p.text.to_string(), p.buttons.iter().map(|b| b.0).collect()))
+        prompt(&losses, if quit { Closing::Quit } else { Closing::Disconnect })
+            .map(|p| (p.title, p.text.to_string(), p.buttons.iter().map(|b| b.0).collect()))
     }
 
     /// A transfer of `kind` running, named by `file`, `schema` or `database`.
@@ -301,7 +343,7 @@ mod tests {
 
     #[test]
     fn names_in_the_prompt_are_names() {
-        let p = prompt(&[export(), open()], false);
+        let p = prompt(&[export(), open()], Closing::Disconnect);
         let text = p.map(|p| p.text);
         assert_eq!(text.as_ref().map(Words::name_letters), Some("orders.csv".len()), "the last name is the file's");
     }
@@ -310,8 +352,10 @@ mod tests {
     /// is not a danger button.
     #[test]
     fn nothing_left_to_lose_asks_plainly() {
-        for (quit, title, button) in [(false, "Disconnect?", "Disconnect"), (true, "Quit?", "Quit")] {
-            let p = asked(&[], "Nothing is lost now.", quit);
+        for (closing, title, button) in
+            [(Closing::Disconnect, "Disconnect?", "Disconnect"), (Closing::Quit, "Quit?", "Quit"), (Closing::Tab, "Close the tab?", "Close")]
+        {
+            let p = asked(&[], "Nothing is lost now.", closing);
             assert_eq!((p.title, p.text.to_string()), (title, "Nothing is lost now.".to_owned()));
             assert_eq!(p.buttons, vec![(button, "dialog-ok", Answer::Close)]);
         }
@@ -322,13 +366,13 @@ mod tests {
     #[test]
     fn a_loss_this_window_cannot_word_is_said_in_the_engines_words() {
         let message = "An export (/home/k/orders.csv) is still running. Stopping it leaves no file. Shop holds a lock.";
-        for (quit, title) in [(false, "Disconnect anyway?"), (true, "Quit anyway?")] {
-            let p = asked(&[export(), transfer("mirror", None, None, None)], message, quit);
+        for (closing, title) in [(Closing::Disconnect, "Disconnect anyway?"), (Closing::Quit, "Quit anyway?"), (Closing::Tab, "Close anyway?")] {
+            let p = asked(&[export(), transfer("mirror", None, None, None)], message, closing);
             assert_eq!(p.title, title);
             assert_eq!(p.text.to_string(), "An export (/home/k/orders.csv) is still running. Stopping it leaves no file. Shop holds a lock.");
             assert_eq!(p.buttons.iter().map(|b| b.2).collect::<Vec<_>>(), [Answer::Accept]);
         }
-        let known = asked(&[export()], message, false);
+        let known = asked(&[export()], message, Closing::Disconnect);
         assert_eq!(
             known.text.to_string(),
             "An export to orders.csv is still running. Disconnecting stops it, and no file is left.",

@@ -26,7 +26,8 @@
 //! `dialog-replace-unavailable` (MySQL and MariaDB: REPLACE is not offered yet),
 //! `dialog-keep-owners`, the tool's ids as Export Database… has them,
 //! `dialog-ok` (value `{label, style}`), `dialog-cancel`; `dialog-body` while the body scrolls (the
-//! scrolling body, a stop of Tab), and in a short window `dialog-note` (the line under the buttons, while REPLACE
+//! scrolling body, a stop of Tab), and in a short window, one whose body scrolls or one with a ROWS
+//! DELETED list longer than its frame, `dialog-note` (the line under the buttons, while REPLACE
 //! waits for parts not yet in view).
 
 use std::path::{Path, PathBuf};
@@ -72,6 +73,7 @@ const TICKS_RESET: &str = "The file lists other tables than before, so every tab
 const ONLY_TABLES: &str = "Only tables: views, functions and other objects are left out.";
 /// In place of TABLES for an archive whose table list dbee can't read.
 const TABLES_UNREAD: &str = "dbee can't pick tables from this archive: it imports the whole file.";
+const REREAD: &str = "Changed the database since? Press Enter in FILE to read the file again.";
 const KEPT: &str = "Foreign keys from other tables and the grants here are kept.";
 const OWNERS_PG: &str =
     "Off: what the file makes belongs to you, and its GRANTs don't run. On: the file's owners and grants, which must exist on this server.";
@@ -313,6 +315,22 @@ impl ImportForm {
         self.again = true;
     }
 
+    /// The engine's answer for the file on the screen refuses REPLACE (something outside the file
+    /// depends on what it replaces, a rule, another table's foreign key, or what it cannot compare).
+    fn refused_in_answer(&self) -> bool {
+        self.facts.as_ref().is_some_and(|f| refused_line(f).is_some() || blocked_line(f).is_some())
+            || self.replaces().is_some_and(|r| rule_line(&r).is_some() || keys_line(&r).is_some())
+    }
+
+    /// Enter in FILE, or INTO chosen again, while the answer on the screen refuses REPLACE: the
+    /// file is read again for what is on the screen, for the database may have changed since.
+    fn look_again(&mut self) {
+        let same_file = self.read.as_deref() == Some(self.file.text.trim());
+        if same_file && self.reading.is_none() && self.into == Some("replace") && self.refused_in_answer() {
+            self.ask_again();
+        }
+    }
+
     /// LOOK AGAIN: FILE is read again, and with it the tool it needs.
     pub(crate) fn read_again(&mut self) {
         self.ticks_reset = false;
@@ -413,6 +431,11 @@ impl ImportForm {
             return Some(self.unread_replace());
         }
         if into == "replace"
+            && let Some(blocked) = self.facts.as_ref().and_then(blocked_line)
+        {
+            return Some(blocked.to_string());
+        }
+        if into == "replace"
             && let Some(keys) = self.replaces().and_then(|r| keys_line(&r))
         {
             return Some(keys.to_string());
@@ -437,6 +460,22 @@ impl ImportForm {
             return Some(TICK_ONE.to_owned());
         }
         None
+    }
+
+    /// The refusal REPLACE is off for when the body says it in a line of its own: that line's tag
+    /// and what keeps REPLACE off, as the line under the buttons says it while the line is out of
+    /// the body's view.
+    fn refusal_note(&self) -> Option<(&'static str, &'static str)> {
+        let off = self.off()?;
+        let facts = self.facts.as_ref()?;
+        let replaces = self.replaces();
+        let lines = [
+            ("dialog-replace-blocked", blocked_line(facts), "Rows that reference nothing keep Replace off"),
+            ("dialog-replace-keys", replaces.as_ref().and_then(keys_line), "Other tables' foreign keys keep Replace off"),
+            ("dialog-replace-refused", refused_line(facts), "Objects outside the file keep Replace off"),
+            ("dialog-replace-rule", replaces.as_ref().and_then(rule_line), "A rule keeps Replace off"),
+        ];
+        lines.into_iter().find(|(_, line, _)| line.as_ref().is_some_and(|l| l.to_string() == off)).map(|(tag, _, what)| (tag, what))
     }
 
     /// The engine said what a replace of the file would change, with the token of that answer:
@@ -744,12 +783,23 @@ fn refused_line(facts: &Json) -> Option<Words> {
     Some(Words::from(format!("dbee won't replace: these are not in the file and depend on what it replaces: {}.", some_names(&named))))
 }
 
+/// Why the engine would not replace from the file at all (`replaces.blocked`, on SQLite: it
+/// cannot compare the rows that reference nothing), in its words, then what to do. `None` when
+/// it would.
+fn blocked_line(facts: &Json) -> Option<Words> {
+    let why = facts["replaces"]["blocked"]["message"].as_str().filter(|m| !m.is_empty())?;
+    Some(Words::from(format!("{why} {BLOCKED_WHAT_TO_DO}")))
+}
+
+const BLOCKED_WHAT_TO_DO: &str = "Correct the rows that reference nothing, or import into a new file.";
+
 /// The lines of a whole replace's confirmation, from the engine's `replaces` (`objects`,
-/// `existed`, `lost`, `triggers`, `rules`, `policies`, `refused`): its tag, its words, whether it stops REPLACE. Empty when the
-/// engine said none of it.
+/// `existed`, `lost`, `triggers`, `rules`, `policies`, `refused`, `blocked`): its tag, its words,
+/// whether it stops REPLACE. Empty when the engine said none of it.
 fn whole_lines(facts: &Json) -> Vec<(&'static str, Words, bool)> {
     let r = &facts["replaces"];
-    let Some(objects) = r["objects"].as_array() else { return Vec::new() };
+    let blocked = blocked_line(facts).map(|b| ("dialog-replace-blocked", b, true));
+    let Some(objects) = r["objects"].as_array() else { return blocked.into_iter().collect() };
     let names =
         |v: &Json| -> Vec<String> { v.as_array().map(|a| a.iter().filter_map(|n| n.as_str().map(str::to_owned)).collect()).unwrap_or_default() };
     let existed = names(&r["existed"]);
@@ -814,6 +864,7 @@ fn whole_lines(facts: &Json) -> Vec<(&'static str, Words, bool)> {
     if let Some(refused) = refused_line(facts) {
         lines.push(("dialog-replace-refused", refused, true));
     }
+    lines.extend(blocked);
     lines
 }
 
@@ -922,6 +973,7 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut ImportForm, pickers: &mut pic
     let text = match form.into {
         Some("new") if form.sqlite() => Words::from("Into a new file").plain(end),
         Some("new") => Words::from("Into a new database on ").name(form.connection_name.as_str()).plain(end),
+        _ if form.database.is_empty() => Words::from("Into a database on ").name(form.connection_name.as_str()).plain(end),
         _ => Words::from("Into ").name(form.database.as_str()).plain(" on ").name(form.connection_name.as_str()).plain(end),
     };
     let replace = form.into == Some("replace");
@@ -933,6 +985,17 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut ImportForm, pickers: &mut pic
     // room is kept in every state of the dialog, so the view does not change as it comes and goes.
     // It follows the frame before (REPLACE's own state is this frame's).
     let unseen = replace && form.off().is_none() && says.off.is_none() && !form.replace_read();
+    // A ROWS DELETED list longer than its frame is scrolled through in a tall window too.
+    let list_scrolls = replace && form.replaces().is_some_and(|r| r.rows_of.len() > ROWS_OF_ROWS);
+    // REPLACE off for a refusal whose line is out of the body's view: the line under the buttons
+    // says what keeps it off and which way the line is; scrolling would not turn REPLACE on, so
+    // it is said in place of the line that says to scroll.
+    let away = form.refusal_note().and_then(|(tag, what)| match ctx.data(|d| d.get_temp::<i8>(egui::Id::new((REASON_PLACE, tag)))) {
+        Some(1) => Some(format!("{what}: scroll down.")),
+        Some(-1) => Some(format!("{what}: scroll up.")),
+        _ => None,
+    });
+    let note = away.or_else(|| unseen.then(|| READ_FIRST.to_owned()));
     let mut shown_dialog = dialog::Dialog::new(id, "Import database").text(text.clone()).body(|ui, buttons| {
         ui.spacing_mut().item_spacing.y = 0.0;
         // A tool state that stops the import comes first, so a short window shows it too.
@@ -963,6 +1026,9 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut ImportForm, pickers: &mut pic
             form.read_again();
         }
         entered |= row.entered;
+        if row.entered && !row.changed {
+            form.look_again();
+        }
         choose = row.choose;
         match (&stops, &form.facts) {
             (Some((_, Some(what))), _) if path_error.is_none() => {
@@ -1015,6 +1081,9 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut ImportForm, pickers: &mut pic
             form.into_chosen = form.into_chosen.wrapping_add(1);
         }
         form.into = into;
+        if chosen_now {
+            form.look_again();
+        }
         let rows = form.replaces();
         match form.into {
             Some("new") if form.sqlite() => {
@@ -1087,6 +1156,13 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut ImportForm, pickers: &mut pic
                     let r = ui.add(egui::Label::new(words.small_job(colour)).wrap());
                     tags.tag_value(tag, &r, words.to_string());
                     parts.push(r.rect);
+                    if *danger {
+                        place_reason(ui, tag, r.rect);
+                    }
+                }
+                if lines.iter().any(|(.., danger)| *danger) {
+                    let r = ui.add(egui::Label::new(Text::Small.rich(REREAD).color(t.text_muted)).wrap());
+                    tags.tag_value("dialog-replace-reread", &r, REREAD);
                 }
                 let all = parts.iter().fold(said.rect, |a, b| a.union(*b));
                 // REPLACE just chosen: what it drops comes into view, also in a short window; when
@@ -1102,8 +1178,8 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut ImportForm, pickers: &mut pic
                 // REPLACE waits until the sentence and each line have been whole in view, each
                 // at its time, for the answer on the screen: in a short window they may not fit
                 // in view together.
-                page_by_parts(ui, &parts);
-                credit(ui, form, &parts);
+                page_by_parts(ui, &parts, FIELD_GAP);
+                credit(ui, form, &parts, &[]);
             }
             None => {}
         }
@@ -1170,10 +1246,11 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut ImportForm, pickers: &mut pic
     });
     shown_dialog = shown_dialog.buttons([main, Button::outline("Cancel", "dialog-cancel")]);
     // Also in a tall window whose body scrolls (as it did in the frame before): a refusal above
-    // the buttons can push what REPLACE waits for below the fold there too.
+    // the buttons can push what REPLACE waits for below the fold there too. And in one whose
+    // ROWS DELETED list is longer than its frame: its rows below the frame keep REPLACE off.
     let scrolls = ctx.data(|d| d.get_temp::<bool>(id.with("scrolls"))).unwrap_or(false);
-    if short || scrolls {
-        shown_dialog = shown_dialog.note(unseen.then(|| Words::from(READ_FIRST)));
+    if short || scrolls || list_scrolls {
+        shown_dialog = shown_dialog.note(note.as_deref().map(Words::from));
     }
     if !replace {
         shown_dialog = shown_dialog.enter_presses_main();
@@ -1186,7 +1263,7 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut ImportForm, pickers: &mut pic
         tags.tag("dialog-body", r);
     }
     if let Some(r) = &shown.note {
-        tags.tag_value_as("dialog-note", r, READ_FIRST, true);
+        tags.tag_value_as("dialog-note", r, note.as_deref().unwrap_or(READ_FIRST), true);
     }
     let why_off = form.off().or_else(|| says.off.clone()).or_else(|| (replace && !form.replace_read()).then(|| READ_FIRST.to_owned()));
     for (button, r) in &shown.buttons {
@@ -1230,10 +1307,37 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut ImportForm, pickers: &mut pic
     }
 }
 
-/// Whether `rect` lies whole in the part of `ui` the user sees: a sizing pass, which draws
-/// nothing, never counts, nor does a part of no height.
+/// How far a part may pass the view's edge and still be whole in view: egui scrolls to whole
+/// pixels, so a part paged to the edge can end a fraction past it.
+const PIXEL: f32 = 1.0;
+
+/// Where the line `tag` of a refusal, drawn at `rect`, lies against the body's view, for the line
+/// under the buttons in the next frame: 0 whole in view, 1 below it, -1 above it. A sizing pass
+/// or a hidden body keeps what the last drawn frame said.
+fn place_reason(ui: &egui::Ui, tag: &'static str, rect: egui::Rect) {
+    if ui.is_sizing_pass() || !ui.is_visible() {
+        return;
+    }
+    let place: i8 = if seen(ui, rect) {
+        0
+    } else if rect.center().y > ui.clip_rect().center().y {
+        1
+    } else {
+        -1
+    };
+    ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new((REASON_PLACE, tag)), place));
+}
+
+/// The key under which [`place_reason`] keeps where a refusal's line lies.
+const REASON_PLACE: &str = "dbee-replace-reason-place";
+
+/// Whether `rect` lies whole in the part of `ui` the user sees, to within [`PIXEL`]: a sizing
+/// pass, which draws nothing, never counts, nor does a part of no height.
 fn seen(ui: &egui::Ui, rect: egui::Rect) -> bool {
-    rect.height() >= 1.0 && !ui.is_sizing_pass() && ui.is_visible() && ui.clip_rect().intersect(ui.ctx().content_rect()).contains_rect(rect)
+    rect.height() >= 1.0
+        && !ui.is_sizing_pass()
+        && ui.is_visible()
+        && ui.clip_rect().intersect(ui.ctx().content_rect()).expand(PIXEL).contains_rect(rect)
 }
 
 /// Scrolls the dialog's body so that `whole` is in view with a gap below it, and as much above it
@@ -1276,8 +1380,13 @@ fn rows_replace(ui: &mut egui::Ui, form: &mut ImportForm, r: &Replaces, chosen_n
         form.refusal = None;
     }
     let unread = form.schema_unread();
+    // REPLACE just chosen, or the engine's answer for another schema in. Not while a read runs:
+    // the list on the screen is not yet the one REPLACE waits for.
+    // Each answer's list comes into view once: a schema picked away and back, whose answer for
+    // the other was dropped, still brings its new list into view.
+    let answered = !unread && form.reading.is_none() && form.rows_shown_for != Some(form.answers);
     ui.add_space(FIELD_GAP);
-    let (said, parts) = ui
+    let (said, parts, rows_seen) = ui
         .scope(|ui| {
             if unread {
                 ui.multiply_opacity(0.5);
@@ -1301,25 +1410,46 @@ fn rows_replace(ui: &mut egui::Ui, form: &mut ImportForm, r: &Replaces, chosen_n
             child.set_clip_rect(inner.intersect(ui.clip_rect()));
             let bar =
                 if more { egui::scroll_area::ScrollBarVisibility::AlwaysVisible } else { egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded };
-            let area = egui::ScrollArea::vertical().id_salt("dbee-import-rows-of").auto_shrink(false).max_height(inner.height());
-            area.scroll_bar_visibility(bar).show(&mut child, |ui| {
-                ui.spacing_mut().item_spacing.y = 0.0;
-                for name in &r.rows_of {
-                    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), CHECK_LIST_ROW_H), egui::Sense::hover());
-                    if ui.is_rect_visible(rect) {
-                        let galley = ui.painter().layout_job(Text::Data.job(name, t.text));
-                        let at = egui::pos2(rect.left() + INSET, rect.center().y - galley.size().y / 2.0);
-                        ui.painter().with_clip_rect(rect.intersect(ui.clip_rect())).galley(at, galley, t.text);
+            let mut area = egui::ScrollArea::vertical().id_salt("dbee-import-rows-of").auto_shrink(false).max_height(inner.height());
+            // Each answer's list starts at its first row: every row is to be seen for it.
+            if chosen_now || answered {
+                area = area.vertical_scroll_offset(0.0);
+            }
+            // Page Down and Page Up step through the list while its frame is whole in view.
+            let frame_seen = seen(ui, outer);
+            let rows_seen = area
+                .scroll_bar_visibility(bar)
+                .show(&mut child, |ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    let mut rows = Vec::with_capacity(r.rows_of.len());
+                    for name in &r.rows_of {
+                        let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), CHECK_LIST_ROW_H), egui::Sense::hover());
+                        if ui.is_rect_visible(rect) {
+                            let galley = ui.painter().layout_job(Text::Data.job(name, t.text));
+                            let at = egui::pos2(rect.left() + INSET, rect.center().y - galley.size().y / 2.0);
+                            ui.painter().with_clip_rect(rect.intersect(ui.clip_rect())).galley(at, galley, t.text);
+                        }
+                        rows.push(rect);
                     }
-                }
-            });
+                    if frame_seen && !unread {
+                        page_by_parts(ui, &rows, 0.0);
+                    }
+                    rows.iter().map(|row| seen(ui, *row)).collect::<Vec<bool>>()
+                })
+                .inner;
             tags.tag_value("dialog-rows-of", &list, json!(r.rows_of));
+            if let (Some(first), Some(last)) = (rows_seen.iter().position(|s| *s), rows_seen.iter().rposition(|s| *s)) {
+                tags.tag_value("dialog-rows-of-view", &list, json!({ "first": first, "last": last }));
+            }
             let mut parts = vec![said.rect, outer];
             if let Some(rule) = rule_line(r) {
                 ui.add_space(FIELD_GAP);
                 let w = ui.add(egui::Label::new(rule.small_job(t.danger)).wrap());
                 tags.tag_value("dialog-replace-rule", &w, rule.to_string());
+                place_reason(ui, "dialog-replace-rule", w.rect);
                 let what = ui.add(egui::Label::new(Text::Small.rich(RULE_WHAT_TO_DO).color(t.text_muted)).wrap());
+                let again = ui.add(egui::Label::new(Text::Small.rich(REREAD).color(t.text_muted)).wrap());
+                tags.tag_value("dialog-replace-reread", &again, REREAD);
                 parts.extend([w.rect, what.rect]);
             } else if let Some(run) = triggers_line(r) {
                 ui.add_space(FIELD_GAP);
@@ -1337,24 +1467,25 @@ fn rows_replace(ui: &mut egui::Ui, form: &mut ImportForm, r: &Replaces, chosen_n
                 ui.add_space(FIELD_GAP);
                 let w = ui.add(egui::Label::new(keys.small_job(t.danger)).wrap());
                 tags.tag_value("dialog-replace-keys", &w, keys.to_string());
+                place_reason(ui, "dialog-replace-keys", w.rect);
                 let what = ui.add(egui::Label::new(Text::Small.rich(KEYS_WHAT_TO_DO).color(t.text_muted)).wrap());
                 parts.extend([w.rect, what.rect]);
+                // A rule's lines above say already how to read the file again.
+                if rule_line(r).is_none() {
+                    let again = ui.add(egui::Label::new(Text::Small.rich(REREAD).color(t.text_muted)).wrap());
+                    tags.tag_value("dialog-replace-reread", &again, REREAD);
+                }
             } else {
                 ui.add_space(FIELD_GAP);
                 let k = ui.add(egui::Label::new(Text::Small.rich(KEPT).color(t.text_muted)).wrap());
                 tags.tag_value("dialog-replace-kept", &k, KEPT);
                 parts.push(k.rect);
             }
-            (said.rect, parts)
+            (said.rect, parts, rows_seen)
         })
         .inner;
-    // REPLACE just chosen, or the engine's answer for another schema in: the sentence, the list
-    // and the lines under it come into view, also in a short window. Not while a read runs: the
-    // list on the screen is not yet the one REPLACE waits for, and the refusal that came back
-    // with the dialog takes the scroll in that frame.
-    // Each answer's list comes into view once: a schema picked away and back, whose answer for
-    // the other was dropped, still brings its new list into view.
-    let answered = !unread && form.reading.is_none() && form.rows_shown_for != Some(form.answers);
+    // The sentence, the list and the lines under it come into view, also in a short window; while
+    // a read runs the refusal that came back with the dialog takes the scroll in that frame.
     if chosen_now || answered {
         // When the sentence, the list and the lines under it do not fit in the view together,
         // the view starts at the sentence: what follows is paged to, each part counted in turn.
@@ -1367,11 +1498,12 @@ fn rows_replace(ui: &mut egui::Ui, form: &mut ImportForm, r: &Replaces, chosen_n
         form.rows_shown_for = Some(form.answers);
     }
     view_from_sentence(ui, form, said);
-    // REPLACE waits until the sentence, the list and each line under it have been whole in view,
-    // each at its time: in a short window they may not fit in view together.
+    // REPLACE waits until the sentence, the list's frame, each of its rows in the list's own view
+    // and each line under it have been whole in view, each at its time: in a short window they
+    // may not fit in view together, and a list longer than its frame is scrolled through.
     if !unread {
-        page_by_parts(ui, &parts);
-        credit(ui, form, &parts);
+        page_by_parts(ui, &parts, FIELD_GAP);
+        credit(ui, form, &parts, &rows_seen);
     }
 }
 
@@ -1399,38 +1531,43 @@ fn view_from_sentence(ui: &egui::Ui, form: &mut ImportForm, said: egui::Rect) {
     }
 }
 
-/// Page Down and Page Up through the confirmation `parts` a part at a time: Page Down puts the
+/// Page Down and Page Up through `parts` of the view of `ui` a part at a time: Page Down puts the
 /// first part cut by the view's bottom edge at its top, Page Up puts the last part cut by its top
-/// edge at its bottom, so every part that fits the view is whole in it on some page. A part
-/// taller than the view, or none cut, leaves the key to the body's own paging.
-fn page_by_parts(ui: &egui::Ui, parts: &[egui::Rect]) {
+/// edge at its bottom, each with `gap` beyond it, so every part that fits the view is whole in it
+/// on some page. A part taller than the view, or none cut, leaves the key to the view around.
+fn page_by_parts(ui: &egui::Ui, parts: &[egui::Rect], gap: f32) {
     if ui.is_sizing_pass() || egui::Popup::is_any_open(ui.ctx()) {
         return;
     }
     let view = ui.clip_rect();
-    let fits = |p: &&egui::Rect| p.height() >= 1.0 && p.height() + FIELD_GAP <= view.height();
-    let down = parts.iter().filter(fits).find(|p| p.top() > view.top() && p.bottom() > view.bottom());
-    let up = parts.iter().filter(fits).rev().find(|p| p.bottom() < view.bottom() && p.top() < view.top());
+    // egui rounds a part's edges to fractions of a point: one exactly as tall as the view less
+    // the gap can come out a little taller, and is still whole in view to within a pixel.
+    let fits = |p: &&egui::Rect| p.height() >= 1.0 && p.height() + gap <= view.height() + PIXEL;
+    // A part that ends within a pixel of the edge is whole in view: paging to it again would
+    // leave the view where it is, and Page Down would never get past it.
+    let down = parts.iter().filter(fits).find(|p| p.top() > view.top() && p.bottom() > view.bottom() + PIXEL);
+    let up = parts.iter().filter(fits).rev().find(|p| p.bottom() < view.bottom() && p.top() < view.top() - PIXEL);
     if let Some(p) = down
         && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::PageDown))
     {
-        let top = egui::Rect::from_x_y_ranges(p.x_range(), (p.top() - FIELD_GAP)..=p.top());
+        let top = egui::Rect::from_x_y_ranges(p.x_range(), (p.top() - gap)..=p.top());
         ui.scroll_to_rect_animation(top, Some(egui::Align::TOP), egui::style::ScrollAnimation::none());
     }
     if let Some(p) = up
         && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::PageUp))
     {
-        let bottom = egui::Rect::from_x_y_ranges(p.x_range(), p.bottom()..=(p.bottom() + FIELD_GAP));
+        let bottom = egui::Rect::from_x_y_ranges(p.x_range(), p.bottom()..=(p.bottom() + gap));
         ui.scroll_to_rect_animation(bottom, Some(egui::Align::BOTTOM), egui::style::ScrollAnimation::none());
     }
 }
 
-/// Credits each of `parts` of the confirmation on the screen that is whole in view now, for the
-/// answer it shows; once every part has been, REPLACE may act on that answer. A new answer, or
-/// another choice on the screen, starts over.
-fn credit(ui: &egui::Ui, form: &mut ImportForm, parts: &[egui::Rect]) {
+/// Credits each of `parts` of the confirmation on the screen that is whole in view now, and each
+/// of `more` (rows of a list in its own view) that is seen now, for the answer it shows; once
+/// every one has been, REPLACE may act on that answer. A new answer, or another choice on the
+/// screen, starts over.
+fn credit(ui: &egui::Ui, form: &mut ImportForm, parts: &[egui::Rect], more: &[bool]) {
     let now = form.shown();
-    let seen_now: Vec<bool> = parts.iter().map(|p| seen(ui, *p)).collect();
+    let seen_now: Vec<bool> = parts.iter().map(|p| seen(ui, *p)).chain(more.iter().copied()).collect();
     let was = form.parts_seen.take();
     form.parts_seen = now.clone().map(|now| match was {
         Some((was, before)) if was == now && before.len() == seen_now.len() => (now, before.iter().zip(&seen_now).map(|(a, b)| *a || *b).collect()),
@@ -1886,6 +2023,52 @@ mod tests {
         assert_eq!(said, [("shown", true), ("sizing pass", false), ("invisible", false), ("below the window", false)]);
     }
 
+    /// Frames of a body whose view is `view` high, over parts `heights` high under a block
+    /// `above` high, each part a field's gap below the one before, Page Down pressed in every
+    /// other frame: which parts have been whole in view.
+    fn paged(view: f32, above: f32, heights: &[f32], presses: usize) -> Vec<bool> {
+        let ctx = egui::Context::default();
+        let mut ever = vec![false; heights.len()];
+        for f in 0..2 * presses + 2 {
+            let mut input =
+                egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(640.0, 2000.0))), ..Default::default() };
+            if f % 2 == 1 {
+                let key = egui::Key::PageDown;
+                input.events.push(egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE });
+            }
+            let mut out = ctx.run_ui(input, |ui| {
+                // As in the dialog's body: egui keeps the item spacing of the ui a scroll area is
+                // shown in off a part it scrolls to the view's edge, and the body sets it to none
+                // there. Set inside the scroll area's closure it would reach only its content.
+                ui.spacing_mut().item_spacing.y = 0.0;
+                egui::ScrollArea::vertical().max_height(view).auto_shrink(false).show(ui, |ui| {
+                    ui.allocate_exact_size(egui::vec2(100.0, above), egui::Sense::hover());
+                    let mut parts = Vec::new();
+                    for h in heights {
+                        ui.add_space(FIELD_GAP);
+                        parts.push(ui.allocate_exact_size(egui::vec2(100.0, *h), egui::Sense::hover()).0);
+                    }
+                    ui.allocate_exact_size(egui::vec2(100.0, 300.0), egui::Sense::hover());
+                    page_by_parts(ui, &parts, FIELD_GAP);
+                    for (e, p) in ever.iter_mut().zip(&parts) {
+                        *e |= seen(ui, *p);
+                    }
+                });
+            });
+            out.textures_delta.clear();
+        }
+        ever
+    }
+
+    /// Page Down brings each part whole into view, also one exactly as tall as the view less a
+    /// field's gap, and on fractional heights, where egui rounds the scroll to whole pixels.
+    #[test]
+    fn page_down_shows_a_part_exactly_as_tall_as_the_view_less_a_gap() {
+        assert_eq!(paged(200.0, 150.0, &[40.0, 200.0 - FIELD_GAP, 40.0], 6), [true, true, true]);
+        assert_eq!(paged(199.6, 150.3, &[40.3, 199.6 - FIELD_GAP, 40.7], 6), [true, true, true]);
+        assert_eq!(paged(335.4, 93.4, &[20.6, 335.4 - FIELD_GAP, 17.3], 6), [true, true, true]);
+    }
+
     /// A replace of rows that other tables' foreign keys refuse says so in the import's words,
     /// each key with the table it references; the whole replace's refusal line says nothing of it.
     #[test]
@@ -1907,5 +2090,27 @@ mod tests {
         );
         facts["replaces"]["refused"] = json!([]);
         assert!(keys_line(&Replaces::of(&facts).unwrap()).is_none());
+    }
+
+    /// REPLACE off for a whole replace's refusal, then for rows that reference nothing (which
+    /// comes first): the line under the buttons is told the line the refusal stands in.
+    #[test]
+    fn a_whole_replace_refused_or_blocked_is_named_by_its_line() {
+        let home = dbee_testkit::temp_home(None, None);
+        let data = json!({ "connection": 1, "database": "shop", "folder": home.home });
+        let mut form = ImportForm::new(&data, Some(DbKind::Postgres), ("Shop local", "PostgreSQL 14.25"), "", None, None);
+        form.file.text = home.home.join("shop.sql").display().to_string();
+        let view = json!({ "kind": "view", "schema": "public", "name": "order_totals", "dependsOn": "public.orders" });
+        let mut facts = json!({ "replaces": { "schema": "public", "objects": ["public.orders"], "refused": [view], "token": "0123456789abcdef" } });
+        form.facts = Some(facts.clone());
+        form.into = Some("replace");
+        assert_eq!(form.off(), refused_line(&facts).map(|l| l.to_string()));
+        assert_eq!(form.refusal_note(), Some(("dialog-replace-refused", "Objects outside the file keep Replace off")));
+        facts["replaces"]["blocked"] = json!({ "message": "dbee can't compare the rows that reference nothing." });
+        form.facts = Some(facts.clone());
+        assert_eq!(form.off(), blocked_line(&facts).map(|l| l.to_string()));
+        assert_eq!(form.refusal_note(), Some(("dialog-replace-blocked", "Rows that reference nothing keep Replace off")));
+        form.into = Some("new");
+        assert_eq!(form.refusal_note(), None, "IMPORT is not off for a refusal of REPLACE");
     }
 }

@@ -303,7 +303,7 @@ fn import_ended(params: &Json, result: &Result<Json, EngineError>, database: &st
                 }
                 (r, _, _) if r.is_object() => {
                     let into = done["database"].as_str().unwrap_or(database);
-                    Words::from("Imported ").name(file.as_str()).plain(" into ").name(into).plain(replaced_words(r))
+                    Words::from("Replaced ").name(into).plain(" from ").name(file.as_str()).plain(replaced_words(r))
                 }
                 (_, Some(made), _) => {
                     let name = std::path::Path::new(made).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -351,42 +351,33 @@ fn statement_details(code: &str, data: &Json, file: &str, text: &str) -> Option<
                  "serverError": server_error, "whatToDo": what_to_do }))
 }
 
-/// `: 48 tables and 3 views replaced, 2 foreign keys and the grants kept.` from a replace's
-/// `replaced`, naming only what is there; `.` when it names nothing.
+/// `: 12 objects dropped and made again, 2 made new.` from a whole replace's `replaced`: `objects`,
+/// what the file made, and `existed`, those of them that were there before; then the tables the
+/// file was cut to when `picked` names them. `.` when it names nothing.
 fn replaced_words(r: &Json) -> String {
-    let n = |k: &str| r[k].as_u64().unwrap_or(0);
-    let counted = |n: u64, one: &str, many: &str| if n == 1 { format!("1 {one}") } else { format!("{} {many}", thousands(n)) };
-    let replaced: Vec<String> = [
-        ("tables", "table", "tables"),
-        ("views", "view", "views"),
-        ("routines", "function", "functions"),
-        ("triggers", "trigger", "triggers"),
-        ("events", "event", "events"),
-    ]
-    .iter()
-    .filter(|(k, ..)| n(k) > 0)
-    .map(|(k, one, many)| counted(n(k), one, many))
-    .collect();
-    let mut kept = Vec::new();
-    if n("carriedForeignKeys") > 0 {
-        kept.push(counted(n("carriedForeignKeys"), "foreign key", "foreign keys"));
+    let names = |k: &str| -> Vec<String> { r[k].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(str::to_owned)).collect() };
+    let (objects, existed) = (names("objects"), names("existed"));
+    let again = existed.len() as u64;
+    let new = objects.iter().filter(|o| !existed.contains(o)).count() as u64;
+    let counted = |n: u64| if n == 1 { "1 object".to_owned() } else { format!("{} objects", thousands(n)) };
+    let said = match (again, new) {
+        (0, 0) => ".".to_owned(),
+        (a, 0) => format!(": {} dropped and made again.", counted(a)),
+        (0, n) => format!(": {} made new.", counted(n)),
+        (a, n) => format!(": {} dropped and made again, {} made new.", counted(a), thousands(n)),
+    };
+    let picked: Vec<String> =
+        r["picked"].as_array().into_iter().flatten().filter_map(|t| Some(format!("{}.{}", t["schema"].as_str()?, t["table"].as_str()?))).collect();
+    match picked.len() {
+        0 => said,
+        1 => format!("{said} Only the table {} was taken from the file.", picked[0]),
+        _ => format!("{said} Only the tables {} were taken from the file.", crate::database_import::and_list(&picked)),
     }
-    if r["grantsKept"] == true {
-        kept.push("the grants".to_owned());
-    }
-    let mut parts = Vec::new();
-    if !replaced.is_empty() {
-        parts.push(format!("{} replaced", crate::database_import::and_list(&replaced)));
-    }
-    if !kept.is_empty() {
-        parts.push(format!("{} kept", crate::database_import::and_list(&kept)));
-    }
-    if parts.is_empty() { ".".to_owned() } else { format!(": {}.", parts.join(", ")) }
 }
 
 /// `notice` with the warnings of a finished export's result (`warnings`: `{code, object?,
 /// message}`), one line each under its text; a notice with warnings stays until closed.
-fn warned(notice: Notice, done: &Json) -> Notice {
+pub(crate) fn warned(notice: Notice, done: &Json) -> Notice {
     done["warnings"]
         .as_array()
         .into_iter()
@@ -495,10 +486,27 @@ const NONE_MADE: &str = " No database was made.";
 /// `message`: a tool failure whose cause the engine knows (`known`, about `object`) in its own
 /// words, else the tool's first line; a tool gone since the dialog, or refused, as the dialog
 /// says it; a statement of the file the import refused or the server rejected, by its line; any
-/// other error its message.
+/// other error its message. A new database the failed import left on the server
+/// (`leftDatabase`) is named at the end, once, in the engine's own sentence about it, which says
+/// what to do with it.
 fn database_failure(code: &str, data: &Json, message: &str, database: &str, side: Side<'_>) -> Words {
     let text = |key: &str| data[key].as_str().map(str::trim).filter(|s| !s.is_empty());
-    let tail = side.tail();
+    let left = data["leftDatabase"].as_str().filter(|name| !name.trim().is_empty() && matches!(side, Side::Import { replace: false, .. }));
+    // The engine ends its message with a sentence of its own about the database left
+    // (`The new database <name> …`): it ends the line, the rest of the message is the why.
+    let (message, tail) = match left {
+        Some(name) => {
+            let start = format!("The new database {name} ");
+            match message.rfind(&start) {
+                Some(at) => {
+                    let rest = message[at + start.len()..].trim_end();
+                    (message[..at].trim_end(), Words::from(" The new database ").name(name).plain(format!(" {rest}")))
+                }
+                None => (message, Words::default()),
+            }
+        }
+        None => (message, Words::from(side.tail())),
+    };
     let file = match side {
         Side::Import { file, .. } => file,
         Side::Export => "",
@@ -514,32 +522,32 @@ fn database_failure(code: &str, data: &Json, message: &str, database: &str, side
             let object = text("object");
             let noun = side.noun();
             match (text("known"), object) {
-                (Some("connectionLost"), _) => Words::default().name(tool).plain(" lost the connection to the server.").plain(tail),
-                (Some("diskFull"), _) => Words::from("The disk is full.").plain(tail),
-                (Some("lockTimeout"), Some(table)) => Words::default().name(table).plain(" is in use by another session.").plain(tail),
-                (Some("lockTimeout"), None) => Words::from("A table is in use by another session.").plain(tail),
+                (Some("connectionLost"), _) => Words::default().name(tool).plain(" lost the connection to the server.").and(&tail),
+                (Some("diskFull"), _) => Words::from("The disk is full.").and(&tail),
+                (Some("lockTimeout"), Some(table)) => Words::default().name(table).plain(" is in use by another session.").and(&tail),
+                (Some("lockTimeout"), None) => Words::from("A table is in use by another session.").and(&tail),
                 (Some("deadlock"), _) => {
-                    Words::from(format!("The {noun} ran into another session's changes (a deadlock).")).plain(tail).plain(" Try again.")
+                    Words::from(format!("The {noun} ran into another session's changes (a deadlock).")).and(&tail).plain(" Try again.")
                 }
                 (Some("authPlugin"), _) => {
-                    Words::default().name(tool).plain(" can't log in to this server with its authentication method.").plain(tail)
+                    Words::default().name(tool).plain(" can't log in to this server with its authentication method.").and(&tail)
                 }
-                (Some("passwordWrong"), Some(user)) => Words::from("The server refused the password of ").name(user).plain(".").plain(tail),
-                (Some("passwordWrong"), None) => Words::from("The server refused the password.").plain(tail),
+                (Some("passwordWrong"), Some(user)) => Words::from("The server refused the password of ").name(user).plain(".").and(&tail),
+                (Some("passwordWrong"), None) => Words::from("The server refused the password.").and(&tail),
                 (Some("databaseMissing"), named) => {
-                    Words::from("The database ").name(named.unwrap_or(database)).plain(" isn't on the server.").plain(tail)
+                    Words::from("The database ").name(named.unwrap_or(database)).plain(" isn't on the server.").and(&tail)
                 }
                 (Some("roleMissing"), Some(role)) => {
-                    Words::from("Role ").name(role).plain(" doesn't exist here: turn off Keep owners and grants.").plain(tail)
+                    Words::from("Role ").name(role).plain(" doesn't exist here: turn off Keep owners and grants.").and(&tail)
                 }
-                (Some("roleMissing"), None) => Words::from("A role the file names doesn't exist here: turn off Keep owners and grants.").plain(tail),
+                (Some("roleMissing"), None) => Words::from("A role the file names doesn't exist here: turn off Keep owners and grants.").and(&tail),
                 (Some("definerMissing"), Some(user)) => {
-                    Words::from("User ").name(user).plain(" doesn't exist here: turn off Keep owners and grants.").plain(tail)
+                    Words::from("User ").name(user).plain(" doesn't exist here: turn off Keep owners and grants.").and(&tail)
                 }
                 (Some("definerMissing"), None) => {
-                    Words::from("A definer the file names doesn't exist here: turn off Keep owners and grants.").plain(tail)
+                    Words::from("A definer the file names doesn't exist here: turn off Keep owners and grants.").and(&tail)
                 }
-                (Some("archiveTooNew"), _) => Words::default().name(tool).plain(" can't read this archive: it is newer.").plain(tail),
+                (Some("archiveTooNew"), _) => Words::default().name(tool).plain(" can't read this archive: it is newer.").and(&tail),
                 (Some("olderTarget"), what) => {
                     let (from, runs) = (data["versions"]["file"].as_str(), data["versions"]["server"].as_str());
                     let lead = match (from, runs) {
@@ -547,15 +555,15 @@ fn database_failure(code: &str, data: &Json, message: &str, database: &str, side
                         _ => Words::from("This file comes from a newer server: "),
                     };
                     match what {
-                        Some(o) => lead.name(o).plain(" is newer than this server understands.").plain(tail),
-                        None => lead.plain("something in it is newer than this server understands.").plain(tail),
+                        Some(o) => lead.name(o).plain(" is newer than this server understands.").and(&tail),
+                        None => lead.plain("something in it is newer than this server understands.").and(&tail),
                     }
                 }
-                _ if code == "server" => at_line().plain(format!(" failed: {}.", message_of(data, message))).plain(tail),
-                _ => failed_with(database, text("firstLine").unwrap_or(message.trim()), side),
+                _ if code == "server" => at_line().plain(format!(" failed: {}.", message_of(data, message))).and(&tail),
+                _ => failed_with(database, text("firstLine").unwrap_or(message.trim()), side, &tail),
             }
         }
-        "server" if matches!(side, Side::Import { .. }) => at_line().plain(format!(" failed: {}.", message_of(data, message))).plain(tail),
+        "server" if matches!(side, Side::Import { .. }) => at_line().plain(format!(" failed: {}.", message_of(data, message))).and(&tail),
         "dumpRefused" => {
             let why = data["why"]["message"].as_str().unwrap_or(message).trim().trim_end_matches('.');
             let what = data["whatToDo"]["message"].as_str().map(|w| format!(" {}", w.trim())).unwrap_or_default();
@@ -563,12 +571,12 @@ fn database_failure(code: &str, data: &Json, message: &str, database: &str, side
             let said = if data["line"].is_u64() { at_line().plain(format!(": {why}.")) } else { Words::from(format!("{why}.")) };
             // A file of rows only is refused before a new database is made: none was dropped.
             let tail = match side {
-                Side::Import { replace: false, .. } if data["why"]["code"] == "rowsOnly" => NONE_MADE,
+                Side::Import { replace: false, .. } if data["why"]["code"] == "rowsOnly" => Words::from(NONE_MADE),
                 _ => tail,
             };
-            said.plain(tail).plain(what)
+            said.and(&tail).plain(what)
         }
-        "dumpIncomplete" => Words::default().name(file).plain(" ends in the middle of a statement: it was cut short.").plain(tail),
+        "dumpIncomplete" => Words::default().name(file).plain(" ends in the middle of a statement: it was cut short.").and(&tail),
         // The SSH server's doing, not the database's: where the connection was to go, and the
         // SSH server's reason when it gave one.
         "forwardRefused" => {
@@ -579,21 +587,21 @@ fn database_failure(code: &str, data: &Json, message: &str, database: &str, side
             };
             let lead = Words::from("The SSH server wouldn't carry the connection to ").name(to);
             match text("message") {
-                Some(why) => lead.plain(format!(": {}.", why.trim_end_matches('.'))).plain(tail),
-                None => lead.plain(".").plain(tail),
+                Some(why) => lead.plain(format!(": {}.", why.trim_end_matches('.'))).and(&tail),
+                None => lead.plain(".").and(&tail),
             }
         }
         "toolMissing" => {
             let tool = data["needs"]["tool"].as_str().filter(|t| !t.is_empty()).unwrap_or("the tool");
             let at_least = data["needs"]["atLeast"].as_str().map(|v| format!(" {v}")).unwrap_or_default();
-            Words::from("dbee can't find ").name(tool).plain(format!("{at_least} any more.")).plain(tail)
+            Words::from("dbee can't find ").name(tool).plain(format!("{at_least} any more.")).and(&tail)
         }
         "toolRefused" => {
             let (why, what) =
                 (data["why"]["message"].as_str().unwrap_or(message).trim(), data["whatToDo"]["message"].as_str().unwrap_or_default().trim());
             crate::app::warning_words(None, if what.is_empty() { why.to_owned() } else { format!("{why} {what}") }.as_str())
         }
-        _ => failed_with(database, &lower_first(message.trim()), side),
+        _ => failed_with(database, &lower_first(message.trim()), side, &tail),
     }
 }
 
@@ -603,8 +611,9 @@ fn message_of<'a>(data: &'a Json, message: &'a str) -> &'a str {
 }
 
 /// `The export of `shop` failed: <why>. No file was written.`, `The import into `shop` failed:
-/// <why>. Nothing was changed.`, `The import failed: <why>. No database was left behind.`
-fn failed_with(database: &str, why: &str, side: Side<'_>) -> Words {
+/// <why>. Nothing was changed.`, `The import failed: <why>. No database was left behind.`, the
+/// line ending with `tail`.
+fn failed_with(database: &str, why: &str, side: Side<'_>, tail: &Words) -> Words {
     let why = why.trim().trim_end_matches('.');
     let lead = match side {
         Side::Export => Words::from("The export of ").name(database).plain(" failed"),
@@ -612,9 +621,9 @@ fn failed_with(database: &str, why: &str, side: Side<'_>) -> Words {
         Side::Import { replace: false, .. } => Words::from("The import failed"),
     };
     if why.is_empty() {
-        return lead.plain(".").plain(side.tail());
+        return lead.plain(".").and(tail);
     }
-    lead.plain(format!(": {why}.")).plain(side.tail())
+    lead.plain(format!(": {why}.")).and(tail)
 }
 
 /// `text` with its first letter lowered when it starts a sentence (`The file …` → `the file …`),
@@ -980,6 +989,44 @@ mod tests {
         assert!(imported(true, Err(EngineError::Db { code: "cancelled", message: "c".into(), data: json!({}) })).is_none(), "a cancel says nothing");
     }
 
+    /// A failed import into a new database the engine left on the server (`leftDatabase`) ends
+    /// with the engine's own sentence about it, which names it once and says what to do, and
+    /// with no sentence of the window's about it; "No database was left behind." only without
+    /// `leftDatabase` (absent, null or blank).
+    #[test]
+    fn a_failed_import_that_left_its_new_database_names_it_once() {
+        let left = json!({ "leftDatabase": "shop_new" });
+        let pg = " The new database shop_new could not be dropped afterwards: drop it yourself.";
+        let mysql = " The new database shop_new could not be dropped after that and is still on the server, with what loaded \
+                     before it: look at it, then drop it.";
+        let kept = " The new database shop_new was kept, as it may hold the whole import: look at it, then use it or drop it.";
+        let tool = json!({ "leftDatabase": "shop_new", "tool": "pg_restore", "known": "connectionLost" });
+        // The error's code and data, the engine's message before its sentence, and what the window says before it.
+        let leads = [
+            ("connectionLost", &left, "The connection was lost.", "The import failed: the connection was lost."),
+            ("server", &left, "Lost connection to server during query.", "shop.sql failed: Lost connection to server during query."),
+            ("toolFailed", &tool, "pg_restore failed.", "pg_restore lost the connection to the server."),
+        ];
+        for sentence in [pg, mysql, kept] {
+            for &(code, data, before, lead) in &leads {
+                let said = import_failed(false, code, &format!("{before}{sentence}"), data.clone());
+                assert_eq!(said, format!("{lead}{sentence}"));
+                assert_eq!(said.matches("shop_new").count(), 1, "{said}");
+                assert!(!said.contains("left behind"), "{said}");
+                assert!(sentence != kept || !said.contains("could not be dropped"), "{said}");
+            }
+        }
+        let failed = EngineError::Db { code: "connectionLost", message: format!("The connection was lost.{kept}"), data: left };
+        let notice = imported(false, Err(failed)).unwrap_or_else(|| panic!("a notice for a failed import"));
+        assert_eq!(notice.text.name_letters(), "shop_new".len(), "the database is marked as a name: {}", notice.text);
+        for none in [json!({}), json!({ "leftDatabase": null }), json!({ "leftDatabase": "" }), json!({ "leftDatabase": "  " })] {
+            assert_eq!(
+                import_failed(false, "connectionLost", "The connection was lost.", none),
+                "The import failed: the connection was lost. No database was left behind."
+            );
+        }
+    }
+
     /// A file of rows only, refused before anything is made, says why as a sentence of its own (no
     /// line to point at, and the file is the subject already), then what to do.
     #[test]
@@ -994,18 +1041,24 @@ mod tests {
         );
     }
 
-    /// A finished import says what it imported: a replace its exact counts and what it kept, a new
-    /// database or file its name; warnings as an export's.
+    /// A finished import says what it imported: a whole replace, from the engine's `objects`,
+    /// `existed` and `picked`, how many it dropped and made again and made new and which tables it
+    /// took; a new database or file its name; warnings as an export's.
     #[test]
     fn a_finished_database_import_says_what_it_did() {
-        let replaced = json!({ "into": "replace", "database": "shop", "replaced": { "tables": 12, "views": 3, "routines": 4, "triggers": 0, "events": 0,
-                               "carriedForeignKeys": 2, "grantsKept": true }, "warnings": [{ "code": "settingDropped", "message": "SET x was left out." }] });
+        let replaced = json!({ "into": "replace", "database": "shop", "replaced": { "objects": ["public.a", "public.b", "public.c"],
+                               "existed": ["public.a", "public.b"], "picked": [{ "schema": "public", "table": "a" }, { "schema": "public", "table": "b" }] },
+                               "warnings": [{ "code": "settingDropped", "message": "SET x was left out." }] });
         let n = imported(true, Ok(replaced)).unwrap();
         assert_eq!(
             n.text.to_string(),
-            "Imported shop.sql into shop: 12 tables, 3 views and 4 functions replaced, 2 foreign keys and the grants kept."
+            "Replaced shop from shop.sql: 2 objects dropped and made again, 1 made new. Only the tables public.a and public.b were taken from the file."
         );
         assert_eq!(n.warnings.len(), 1, "its warning listed");
+        let sqlite = json!({ "into": "replace", "database": null, "replaced": { "objects": ["main.a", "main.n"], "existed": ["main.a"] } });
+        assert_eq!(imported(true, Ok(sqlite)).unwrap().text.to_string(), "Replaced shop from shop.sql: 1 object dropped and made again, 1 made new.");
+        let none = json!({ "into": "replace", "database": "shop", "replaced": { "objects": [], "existed": [], "picked": null } });
+        assert_eq!(imported(true, Ok(none)).unwrap().text.to_string(), "Replaced shop from shop.sql.");
         let new = imported(false, Ok(json!({ "into": "new", "database": "shop_new", "replaced": null }))).unwrap();
         assert_eq!(new.text.to_string(), "Imported into the new database shop_new.");
         let file = imported(false, Ok(json!({ "into": "new", "file": "/tmp/shop-import.sqlite", "replaced": null }))).unwrap();

@@ -259,8 +259,9 @@ fn cancel_while_it_runs_leaves_the_table_as_it_was() {
     assert_eq!(rows_of(&t, &made), before, "the table as it was");
 }
 
-/// The page's tab closed while its import runs: one question that names the import; CLOSE
-/// closes the page, stops the import, asks nothing more, and the table is as it was.
+/// The page's tab closed while its import runs: one question that names the import and says
+/// closing the tab stops it; CLOSE ANYWAY closes the page, stops the import, asks nothing more,
+/// and the table is as it was.
 #[test]
 fn closing_the_page_while_it_imports_asks_once() {
     let db = dbee_testkit::require_testdb!();
@@ -274,6 +275,8 @@ fn closing_the_page_while_it_imports_asks_once() {
     ui.until("the question", |ui| !ui.inspect()["dialog"].is_null());
     let text = ui.value("dialog-text");
     assert!(text.as_str().is_some_and(|t| t.contains("import")), "the import named: {text}");
+    assert!(text.as_str().is_some_and(|t| t.contains("Closing the tab stops it")), "closing the tab is what was asked: {text}");
+    assert_eq!(ui.value("dialog-ok"), json!("Close anyway"), "the button says what it does");
     assert_eq!(import_tabs(&mut ui).len(), 1, "nothing closed before the answer");
     ui.click("dialog-ok");
     ui.until("the page closed", |ui| {
@@ -296,7 +299,7 @@ fn closing_the_page_while_it_imports_asks_once() {
 const PRODUCTS: &str = "id,Product Name,price,added\n1,Coffee,3.50,2026-03-01\n2,Tea,2.80,2026-03-15\n";
 
 /// The new-table page in `t`'s scratch place with `text` read from `<made.name>.csv`.
-fn new_table_page(db: &dbee_testkit::TestDb, t: &TestTarget, made: &Made<'_>, text: &str) -> Ui {
+fn new_table_page(db: &dbee_testkit::TestDb, t: &TestTarget, made: &Made<'_>, text: impl AsRef<[u8]>) -> Ui {
     let mut ui = window_on(db, t);
     ui.execute("schema.importNewTable", json!({ "schema": made.schema, "dialog": true }));
     ui.frame();
@@ -432,6 +435,131 @@ fn a_key_whose_values_repeat_is_said_on_its_column() {
     assert!(!enabled(&mut ui, "import-run"), "IMPORT off");
     let there = t.sql(&format!("SELECT count(*) FROM pg_tables WHERE schemaname = 'scratch' AND tablename = '{}'", made.name)).unwrap();
     assert_eq!(there.trim(), "0", "nothing made");
+}
+
+/// The `n`-th of DELIMITER's choices (Comma, Semicolon, Tab, Bar) picked, and frames until the
+/// page's read of it has ended, whatever its answer.
+fn choose_delimiter(ui: &mut Ui, n: usize) {
+    ui.click("import-delimiter");
+    ui.frame();
+    ui.click(&format!("import-delimiter-{n}"));
+    for _ in 0..3 {
+        ui.frame();
+    }
+    ui.until("the read ended", |ui| ui.document()["import"]["previewing"].is_null());
+    ui.frame();
+}
+
+/// Unarmed on pg14: a new table from a file of semicolons, read again as commas, then as
+/// semicolons: each read shows the columns that delimiter makes, and nothing is refused.
+#[test]
+fn a_new_tables_delimiter_changed_reads_the_file_again() {
+    let db = dbee_testkit::require_testdb!();
+    let t = families(db).remove(0);
+    let made = scratch_name(&t, "imp_new");
+    let mut ui = new_table_page(db, &t, &made, "a;b;c\n1;2;3\n");
+    assert_eq!(ui.value("newtable-columns")["columns"], json!(3), "read as semicolons");
+    for (n, delimiter, columns) in [(0, ",", 1), (1, ";", 3)] {
+        choose_delimiter(&mut ui, n);
+        let band = ui.tag("import-band").map(|b| b["value"].clone());
+        assert_eq!(band, None, "`{delimiter}`: nothing refused");
+        assert_eq!(ui.value("import-delimiter"), json!(delimiter), "read as `{delimiter}`");
+        assert_eq!(ui.value("newtable-columns")["columns"], json!(columns), "`{delimiter}`: {columns} columns");
+    }
+}
+
+/// Unarmed on pg14 and mysql80: a new table from a Windows-1257 file whose header has a letter
+/// outside ASCII (`id,šokk`): read as UTF-8 its header is not read and IMPORT is off; Windows-1257
+/// chosen, COLUMNS shows the file's two columns under their names, nothing is said wrong, IMPORT is
+/// on, and the table made holds `žž` under `šokk`.
+#[test]
+fn a_new_tables_encoding_chosen_reads_its_header_again() {
+    let db = dbee_testkit::require_testdb!();
+    let all = families(db);
+    for t in all.iter().take(2) {
+        let at = t.name();
+        let made = scratch_name(t, "imp_new");
+        // `š` is F0 and `ž` FE in Windows-1257; neither byte is UTF-8.
+        let mut ui = new_table_page(db, t, &made, b"id,\xF0okk\n1,\xFE\xFE\n");
+        assert!(!enabled(&mut ui, "import-run"), "{at}: IMPORT off while the header is read as UTF-8");
+        choose_encoding(&mut ui, "windows-1257", "windows1257");
+        let columns = ui.value("newtable-columns")["columns"].clone();
+        if columns != json!(2) {
+            let draft = ui.document()["import"]["draft"].clone();
+            let seen = json!({ "newTable": draft["newTable"], "columns": draft["columns"], "used": draft["used"], "rows": draft["rows"] });
+            // The same file read by the engine alone, told only the encoding.
+            let tab = import_tabs(&mut ui).first().map(|tab| tab["id"].clone()).unwrap_or_default();
+            let path = ui.home.home.join(format!("{}.csv", made.name));
+            ui.execute("import.preview", json!({ "tab": tab, "path": path, "encoding": "windows-1257" }));
+            ui.until("the engine's read", |ui| ui.document()["import"]["previewing"].is_null());
+            let alone = ui.document()["import"]["draft"]["newTable"]["columns"].clone();
+            panic!("{at}: {columns} columns after Windows-1257 was chosen; the page's draft {seen}; read with only the encoding: {alone}");
+        }
+        assert_eq!((ui.value("newtable-col-name-0"), ui.value("newtable-col-name-1")), (json!("id"), json!("šokk")), "{at}");
+        assert!(ui.tag("import-band").is_none() && ui.tag("import-note").is_none(), "{at}: nothing said wrong");
+        assert!(enabled(&mut ui, "import-run"), "{at}: IMPORT on");
+        ui.click("import-run");
+        ui.until("the page closed", |ui| import_tabs(ui).is_empty());
+        ui.until("the notice", |ui| ui.tag("notice").is_some());
+        assert_eq!(ui.value("notice"), json!(format!("Created {} with 1 row.", made.qualified())), "{at}");
+        drop(ui);
+        let rows = t.sql(&format!("SELECT * FROM {}", made.qualified())).unwrap();
+        assert_eq!(rows, "1|žž\n", "{at}: the new table holds the file's letters");
+    }
+}
+
+/// Unarmed on pg14: a new table's file (`id,name`) rewritten on disk after its preview with
+/// another header and length (`id,title,price`), then IMPORT: the engine refuses the changed
+/// file, the page reads it again and shows its three columns under their names, with nothing
+/// said for developers, and IMPORT on; pressed again, the table is made from the new file.
+#[test]
+fn a_new_tables_file_changed_since_its_preview_is_read_and_matched_again() {
+    let db = dbee_testkit::require_testdb!();
+    let t = dbee_testkit::target(db.server("pg14").unwrap());
+    let made = scratch_name(&t, "imp_changed");
+    let mut ui = new_table_page(db, &t, &made, "id,name\n1,a\n");
+    assert_eq!(ui.value("newtable-columns")["columns"], json!(2), "the first file's two columns");
+    let path = ui.home.home.join(format!("{}.csv", made.name));
+    std::fs::write(&path, "id,title,price\n1,Lamp,9.5\n2,Desk,120\n").unwrap();
+    assert!(enabled(&mut ui, "import-run"), "IMPORT on for the file as previewed");
+    ui.click("import-run");
+    ui.until("the changed file read again", |ui| {
+        ui.document()["import"]["previewing"].is_null() && ui.tag("newtable-columns").is_some_and(|c| c["value"]["columns"] == json!(3))
+    });
+    ui.frame();
+    let names: Vec<Json> = (0..3).map(|n| ui.value(&format!("newtable-col-name-{n}"))).collect();
+    assert_eq!(names, [json!("id"), json!("title"), json!("price")], "the new header's names");
+    assert!(ui.tag("notice").is_none(), "no notice: {:?}", ui.tag("notice"));
+    let band = ui.tag("import-band").map(|b| b["value"].to_string()).unwrap_or_default();
+    assert!(!band.contains("newColumns") && !band.contains("addId"), "nothing said for developers: {band}");
+    assert!(enabled(&mut ui, "import-run"), "IMPORT on for the file read again");
+    ui.click("import-run");
+    ui.until("the page closed", |ui| import_tabs(ui).is_empty());
+    ui.until("the notice", |ui| ui.tag("notice").is_some());
+    assert_eq!(ui.value("notice"), json!(format!("Created {} with 2 rows.", made.qualified())));
+    drop(ui);
+    let titles = t.sql(&format!("SELECT title FROM {} ORDER BY id", made.qualified())).unwrap();
+    assert_eq!(titles, "Lamp\nDesk\n", "the new file's rows");
+}
+
+/// Unarmed on pg14: a new table's file rewritten on disk with other column names and read again
+/// (Enter in FILE): each NAME is the engine's for the new header, not the old one's.
+#[test]
+fn a_file_read_again_with_other_names_takes_the_new_names() {
+    let db = dbee_testkit::require_testdb!();
+    let t = families(db).remove(0);
+    let made = scratch_name(&t, "imp_new");
+    let mut ui = new_table_page(db, &t, &made, "a,b\n1,2\n");
+    assert_eq!((ui.value("newtable-col-name-0"), ui.value("newtable-col-name-1")), (json!("a"), json!("b")));
+    let path = ui.home.home.join(format!("{}.csv", made.name));
+    std::fs::write(&path, "x,y\n1,2\n").unwrap();
+    ui.focus("import-file");
+    ui.key("Enter");
+    ui.until("the new header read", |ui| {
+        ui.document()["import"]["draft"]["newTable"]["columns"][0]["from"] == json!("x") && ui.document()["import"]["previewing"].is_null()
+    });
+    ui.frame();
+    assert_eq!((ui.value("newtable-col-name-0"), ui.value("newtable-col-name-1")), (json!("x"), json!("y")), "the new file's names");
 }
 
 /// The `index` of each column of the draft's new table.
