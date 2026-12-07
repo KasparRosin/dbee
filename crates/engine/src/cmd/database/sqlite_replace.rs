@@ -326,10 +326,10 @@ async fn inside(
     }
     // Step 5.
     let mut warnings = Vec::new();
-    let fk_after = fk_rows(conn, Some(fk_before.rows.len())).await?;
+    let fk_after = fk_rows(conn, Some(fk_before.len())).await?;
     let mut in_file_damage = 0u64;
     let mut first_in_file = None;
-    for row in fk_after.rows.iter().filter(|r| !fk_before.has(r)) {
+    for row in fk_after.iter().filter(|r| !fk_before.contains(r)) {
         let (table, parent) = (row.table.to_ascii_lowercase(), row.parent.to_ascii_lowercase());
         if tables.contains(&table) && tables.contains(&parent) {
             in_file_damage = in_file_damage.saturating_add(1);
@@ -360,7 +360,7 @@ async fn inside(
             ),
         });
     }
-    let old: Vec<&FkRow> = fk_after.rows.iter().filter(|r| fk_before.has(r)).collect();
+    let old: Vec<&FkRow> = fk_after.iter().filter(|r| fk_before.contains(r)).collect();
     if let Some(row) = old.first() {
         warnings.push(Warning {
             code: WarningCode::ForeignKeyDamagedBefore,
@@ -635,17 +635,6 @@ struct FkRow {
     fkid: String,
 }
 
-/// The foreign key check's rows, at most [`BASELINE_ROWS`].
-struct FkRows {
-    rows: Vec<FkRow>,
-}
-
-impl FkRows {
-    fn has(&self, r: &FkRow) -> bool {
-        self.rows.contains(r)
-    }
-}
-
 /// How many rows of the database reference nothing through their foreign keys, when they are
 /// more than the replace compares ([`BASELINE_ROWS`]).
 async fn past_compared(conn: &dyn Connection) -> Result<Option<u64>, EngineError> {
@@ -662,7 +651,7 @@ fn past_compared_why(n: u64) -> String {
 
 /// The foreign key check's rows; past [`BASELINE_ROWS`] the replace is refused. `before` is
 /// `None` before the file runs, and after it the number of rows there were before.
-async fn fk_rows(conn: &dyn Connection, before: Option<usize>) -> Result<FkRows, EngineError> {
+async fn fk_rows(conn: &dyn Connection, before: Option<usize>) -> Result<Vec<FkRow>, EngineError> {
     let limits = Limits { max_rows: BASELINE_ROWS.saturating_add(1), ..QUERY_LIMITS };
     let r = conn.run_untyped("PRAGMA main.foreign_key_check", limits).await.map_err(|e| db_failed(&e))?;
     // Past the rows it compares, dbee cannot tell an old dangling row from a new one: it refuses.
@@ -696,8 +685,7 @@ async fn fk_rows(conn: &dyn Connection, before: Option<usize>) -> Result<FkRows,
             }
         })
         .collect();
-    let rows = keyed(conn, rows).await?;
-    Ok(FkRows { rows })
+    keyed(conn, rows).await
 }
 
 /// The rows of `rows` that SQLite gives without a rowid (those of a `WITHOUT ROWID` table), each
