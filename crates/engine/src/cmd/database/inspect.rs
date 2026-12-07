@@ -283,7 +283,7 @@ pub(super) async fn read_file<T: Send + 'static>(
     read: impl FnOnce(&std::path::Path) -> Result<T, String> + Send + 'static,
 ) -> Result<T, EngineError> {
     let file = path.to_owned();
-    let r = match tokio::task::spawn_blocking(move || read(&file)).await {
+    let r = match tokio::task::spawn_blocking(move || read(file.as_path())).await {
         Ok(r) => r,
         Err(e) => Err(e.to_string()),
     };
