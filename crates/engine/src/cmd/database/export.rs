@@ -78,6 +78,15 @@ pub(super) fn pg_version(num: u32) -> Version {
     }
 }
 
+/// The server's version of `c`: Postgres's from [`pg_version`], the others' read from the numbers
+/// the driver gives (MySQL's and MariaDB's alone, `8.0.46`, `13.0.2`), `0.0.0` when they do not read.
+pub(super) fn server_version(c: &crate::state::Connected) -> Version {
+    match c.config.kind {
+        dbee_config::DbKind::Postgres => pg_version(c.info.version_num),
+        _ => Version::parse(&c.info.version).unwrap_or(Version { major: 0, minor: 0, patch: 0 }),
+    }
+}
+
 /// Whether the browse connection got TLS.
 pub(super) fn has_tls(tls: Option<TlsState>) -> bool {
     tls.is_some_and(|t| t != TlsState::Off)

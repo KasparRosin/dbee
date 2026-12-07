@@ -831,10 +831,7 @@ fn export(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
         (None, _) => None,
     };
     let database = database.unwrap_or_else(|| c.config.database.clone());
-    let server = match kind {
-        DbKind::Postgres => export::pg_version(c.info.version_num),
-        _ => dbee_dump::tools::Version::parse(&c.info.version).unwrap_or(dbee_dump::tools::Version { major: 0, minor: 0, patch: 0 }),
-    };
+    let server = export::server_version(c);
     let export = match kind {
         DbKind::Postgres => export::Export::Pg(export::pg_export(what, format, tables, keep_owners)),
         DbKind::MySql | DbKind::MariaDb => export::Export::My(export::my_export(what, tables)),

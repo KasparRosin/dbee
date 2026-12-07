@@ -183,10 +183,7 @@ pub(super) fn inspect_file(s: &mut Session, params: &crate::Json) -> Result<Outc
     }
     let to = id.and_then(|id| s.state.connection(Which::Id(id))).map(|c| For {
         kind: c.config.kind,
-        server: match c.config.kind {
-            DbKind::Postgres => super::export::pg_version(c.info.version_num),
-            _ => Version::parse(&c.info.version).unwrap_or(Version { major: 0, minor: 0, patch: 0 }),
-        },
+        server: super::export::server_version(c),
         product: product(c.config.kind),
     });
     // The names the server has, for NEW DATABASE's proposal: read on a connection of its own.

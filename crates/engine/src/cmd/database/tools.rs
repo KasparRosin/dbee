@@ -56,11 +56,7 @@ pub(super) fn tool_env(s: &Session, family: ToolFamily) -> ToolEnv {
 pub(super) fn export_ask(s: &Session, id: ConnectionId, plain: bool) -> Option<Ask> {
     let c = s.state.connection(Which::Id(id))?;
     let family = family_of(c.config.kind)?;
-    let server = match family {
-        ToolFamily::Postgres => super::export::pg_version(c.info.version_num),
-        // The driver gives MySQL's and MariaDB's numbers alone (`8.0.46`, `13.0.2`).
-        _ => Version::parse(&c.info.version).unwrap_or(Version { major: 0, minor: 0, patch: 0 }),
-    };
+    let server = super::export::server_version(c);
     Some(Ask {
         family,
         need: match family {
