@@ -671,3 +671,30 @@ fn a_utf_16_file_is_read_as_such_and_imports() {
     drop(ui);
     assert_eq!(rows_of(&t, &made), baltic_rows(&t), "the table holds the file's letters");
 }
+
+/// The file replaced after its preview: IMPORT writes nothing, the band says the file changed,
+/// and the page reads the file again; IMPORT then imports what the file now holds.
+#[test]
+fn a_file_replaced_after_its_preview_is_read_again_not_imported() {
+    let db = dbee_testkit::require_testdb!();
+    let t = families(db).remove(2);
+    let made = prices_table(&t);
+    let before = rows_of(&t, &made);
+    let mut ui = page_into(db, &t, &made, PRICES);
+    ui.click("import-same-key-update");
+    ui.frame();
+    let path = ui.home.home.join(format!("{}.csv", made.name));
+    let next = path.with_extension("next");
+    std::fs::write(&next, format!("{PRICES}20.03.2026;4,10;3;dark;Cocoa\n")).unwrap();
+    std::fs::rename(&next, &path).unwrap();
+    ui.click("import-run");
+    ui.until("the band", |ui| ui.tag("import-band").is_some_and(|t| t["value"]["heading"] == json!("Nothing was imported")));
+    assert_eq!(ui.value("import-band")["message"], json!("The file changed since it was previewed. Look at it again."));
+    assert_eq!(rows_of(&t, &made), before, "the table as it was");
+    ui.until("the file read again", |ui| ui.value("import-facts") == json!("3 rows  5 columns"));
+    ui.click("import-same-key-update");
+    ui.frame();
+    ui.click("import-run");
+    ui.until("the page closed", |ui| import_tabs(ui).is_empty());
+    assert!(rows_of(&t, &made).contains("Cocoa"), "the file as it is now");
+}

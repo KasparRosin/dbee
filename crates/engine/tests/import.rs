@@ -1649,3 +1649,45 @@ fn a_json_column_takes_a_json_files_strings_as_strings() {
         assert_eq!(types, "object\nnumber", "{what}: a CSV file's text is the column's JSON as written");
     }
 }
+
+/// A file replaced after its preview is not imported as it now is: `table.import` and
+/// `schema.importNewTable` given the preview's `stamp` refuse it with `fileChanged` and write
+/// nothing; previewed again, its new stamp imports it.
+#[test]
+fn a_file_changed_since_its_preview_is_refused() {
+    let _db = dbee_testkit::require_testdb!();
+    let t = common::engine_targets().into_iter().next().expect("a target");
+    let (schema, table, _guard) = notes(&t);
+    let (_dir, path) = file("n.csv", b"code,price\nA1,1\n");
+    // Replaced whole, as an editor saves: same length, another file.
+    let replace = |text: &[u8]| {
+        let next = path.with_extension("next");
+        std::fs::write(&next, text).unwrap();
+        std::fs::rename(&next, &path).unwrap();
+    };
+    let mut s = connected_to(&t);
+    let tab = tab_of(&run(&mut s, "table.import", json!({ "schema": schema, "table": table, "dialog": true })));
+    let draft = run(&mut s, "import.preview", json!({ "tab": tab, "path": path }));
+    assert!(draft["stamp"].as_str().is_some_and(|s| !s.is_empty()), "{draft}");
+    replace(b"code,price\nB2,2\n");
+    let e = s.run_blocking("table.import", json!({ "tab": tab, "path": path, "stamp": draft["stamp"] }), common::T).unwrap_err();
+    assert_eq!(e.code(), "fileChanged", "{}: {e} {}", t.name(), e.data());
+    assert_eq!(e.to_string(), "The file changed since it was previewed. Look at it again.");
+    assert_eq!(e.data()["path"], json!(path), "{}", e.data());
+    assert_eq!(q(&t, &format!("SELECT count(*) FROM {schema}.{table}")), "0", "{}: nothing written", t.name());
+    let again = run(&mut s, "import.preview", json!({ "tab": tab, "path": path }));
+    assert_ne!(again["stamp"], draft["stamp"]);
+    s.run_blocking("table.import", json!({ "tab": tab, "path": path, "stamp": again["stamp"] }), common::T)
+        .unwrap_or_else(|e| panic!("{}: {e} {}", t.name(), e.data()));
+    assert_eq!(q(&t, &format!("SELECT code FROM {schema}.{table}")), "B2", "{}", t.name());
+
+    let new = dbee_testkit::unique("impnew");
+    let _new_guard = dropped_at_end(&t, &schema, &new);
+    let (mut s, tab, draft) = new_table_preview(&t, &schema, &path, json!({}));
+    replace(b"code,price\nC3,3\n");
+    let e = s
+        .run_blocking("schema.importNewTable", json!({ "tab": tab, "path": path, "table": new, "stamp": draft["stamp"] }), common::T)
+        .unwrap_err();
+    assert_eq!(e.code(), "fileChanged", "{}: {e} {}", t.name(), e.data());
+    assert!(!exists(&t, &schema, &new), "{}: no table made", t.name());
+}

@@ -1194,3 +1194,23 @@ fn fake_new_table_left_on_the_server() {
     let e = s.wait(job, T).unwrap_err();
     assert!(e.data().get("leftTable").is_none(), "{e}");
 }
+
+/// `fail: {code: "fileChanged"}` refuses `table.import` and `schema.importNewTable` at once, as
+/// the real commands refuse a file that is no longer the one previewed, with the file's path.
+#[test]
+fn fake_file_changed_since_the_preview() {
+    let mut s = sqlite(json!({}));
+    let (schema, table) = a_table(&s);
+    let file = s.home.home.join("in.csv");
+    std::fs::write(&file, "a\n1\n").unwrap();
+    arm(&mut s, json!({ "fail": { "code": "fileChanged" } }));
+    for (id, params) in [
+        ("table.import", json!({ "schema": schema, "table": table, "path": file, "stamp": "previewed" })),
+        ("schema.importNewTable", json!({ "schema": schema, "table": "fresh", "path": file, "stamp": "previewed" })),
+    ] {
+        let e = s.execute(id, params).unwrap_err();
+        assert_eq!(e.code(), "fileChanged", "{id}: {e}");
+        assert_eq!(e.to_string(), "The file changed since it was previewed. Look at it again.");
+        assert_eq!(e.data()["path"], json!(file), "{id}");
+    }
+}
