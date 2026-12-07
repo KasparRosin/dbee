@@ -77,6 +77,9 @@ pub struct Picked {
     pub left_out_count: usize,
 }
 
+/// The views a pick leaves out, named when they read a picked table.
+const VIEWS: [&str; 2] = ["VIEW", "MATERIALIZED VIEW"];
+
 /// The most entries [`Picked::left_out`] lists.
 pub const LEFT_OUT_LISTED: usize = 100;
 
@@ -205,11 +208,15 @@ pub fn use_list(toc: &[TocEntry], picked: &[(String, String)]) -> Result<Picked,
         |e: &TocEntry| e.tag.match_indices(' ').any(|(at, _)| e.tag.get(..at).is_some_and(|t| restored_names.contains(&(e.namespace.as_str(), t))));
     let mut left_out = Vec::new();
     let mut left_out_count = 0usize;
-    for e in toc.iter().filter(|e| BELONGS.contains(&e.desc.as_str()) && !set.contains(&e.id) && e.deps.iter().any(|d| tables.contains(d)) && own(e))
-    {
+    // A view on a restored table is not restored with it: only tables are picked.
+    let view = |e: &TocEntry| VIEWS.contains(&e.desc.as_str());
+    for e in toc.iter().filter(|e| {
+        !set.contains(&e.id) && e.deps.iter().any(|d| tables.contains(d)) && ((BELONGS.contains(&e.desc.as_str()) && own(e)) || view(e))
+    }) {
         left_out_count += 1;
         if left_out.len() < LEFT_OUT_LISTED {
             let why = match needs(e, &set, &by_id) {
+                _ if view(e) => "it is a view, and only the picked tables are imported".to_owned(),
                 Err(r) => format!("it needs the {} {}.{}, which is not picked", r.desc.to_lowercase(), r.namespace, r.tag),
                 Ok(_) => "it needs a table or view that is not picked".to_owned(),
             };
