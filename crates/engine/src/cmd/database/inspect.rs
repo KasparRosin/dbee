@@ -96,16 +96,34 @@ fn dbee_rows_of(read: &Inspected) -> Option<&'static str> {
     (read.kind == Kind::Sql && read.tool.as_ref().is_some_and(|(t, _)| t == "dbee")).then_some(read.engine).flatten()
 }
 
+/// Why an import into `to` refuses a file of SQL no known tool made, and what to do, in the
+/// words the import answers with.
+pub(super) fn unknown_maker(to: DbKind) -> (Words, Words) {
+    let why = Words::new("unknownMaker", "No known tool made this file, so dbee cannot tell whether it is complete.");
+    let tools = match to {
+        DbKind::Postgres => "pg_dump or dbee, as plain SQL or an archive",
+        DbKind::MySql | DbKind::MariaDb => "mysqldump, mariadb-dump or dbee",
+        DbKind::Sqlite => "dbee or the sqlite3 shell's .dump",
+    };
+    (why, Words::new("useDumpTool", format!("Export the database again with {tools}.")))
+}
+
 /// The facts as the command answers them.
 fn facts_of(read: &Inspected, to: Option<&For>, tool: Option<super::ToolState>, suggested: Option<String>) -> FileFacts {
     let rows = dbee_rows_of(read);
-    let fit = to.is_none_or(|t| fits(read.kind, t.kind) && rows.is_none_or(|e| rows_fit(e, t.kind)));
-    let (why, what_to_do) = match (to, rows) {
-        (Some(t), Some(engine)) if !fit => (
+    // MySQL, MariaDB and SQLite import only a dump a known tool made: a file of other SQL (or
+    // none at all) is refused there, in these words.
+    let refused = to
+        .filter(|t| read.kind == Kind::Sql && t.kind != DbKind::Postgres)
+        .map(|t| if read.data_only { super::import::rows_only_words(read) } else { unknown_maker(t.kind) });
+    let fit = refused.is_none() && to.is_none_or(|t| fits(read.kind, t.kind) && rows.is_none_or(|e| rows_fit(e, t.kind)));
+    let (why, what_to_do) = match (to, rows, refused) {
+        (_, _, Some((why, what))) => (Some(why), Some(what)),
+        (Some(t), Some(engine), None) if !fit => (
             Some(Words::new("otherEngine", format!("This file holds rows dbee exported from {engine}; this connection is {}.", product(t.kind)))),
             Some(Words::new("useOtherConnection", format!("Import it into a {engine} connection."))),
         ),
-        (Some(t), None) if !fit => {
+        (Some(t), None, None) if !fit => {
             let (why, what) = mismatch(read.kind, t.kind);
             (Some(why), Some(what))
         }

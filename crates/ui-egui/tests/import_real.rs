@@ -584,14 +584,13 @@ fn exists(t: &TestTarget, made: &Made<'_>) -> bool {
 #[test]
 fn a_key_value_missing_far_into_the_file_names_its_row_and_leaves_no_table() {
     let db = dbee_testkit::require_testdb!();
-    // The file as the preview reads it, every key there; then, before IMPORT, the last row's
-    // key gone, as when the file is changed between the two.
-    let mut whole = String::from("code,name\n");
+    // Every key there in the part the preview's scan reads; the last row's key missing, past it.
+    // (A file changed between the preview and IMPORT is refused as changed, not imported.)
+    let mut text = String::from("code,name\n");
     for n in 1..18_000 {
-        whole.push_str(&format!("c{n},item {n}\n"));
+        text.push_str(&format!("c{n},item {n}\n"));
     }
-    let text = format!("{whole}c18000,the last\n");
-    let changed = format!("{whole},the last\n");
+    text.push_str(",the last\n");
     for t in families(db) {
         let at = t.name();
         let made = scratch_name(&t, "imp_new");
@@ -615,8 +614,19 @@ fn a_key_value_missing_far_into_the_file_names_its_row_and_leaves_no_table() {
             ui.document()["import"]["draft"]["newTable"]["columns"][0]["key"] == json!(true) && ui.document()["import"]["previewing"].is_null()
         });
         ui.frame();
+        // A file not read whole: `code` was suggested TEXT before it was the key, and MySQL and
+        // MariaDB take a key only on a sized type, so it is given one from the list.
+        if matches!(t.kind(), Kind::MySql | Kind::MariaDb) {
+            ui.click("newtable-col-type-0");
+            ui.frame();
+            ui.click("newtable-col-type-0-VARCHAR(255)");
+            ui.until("the key's sized type", |ui| {
+                ui.document()["import"]["draft"]["newTable"]["columns"][0]["type"] == json!("VARCHAR(255)")
+                    && ui.document()["import"]["previewing"].is_null()
+            });
+            ui.frame();
+        }
         assert!(ui.tag("newtable-col-problem-0").is_none(), "{at}: every key there in the file read");
-        std::fs::write(&path, &changed).unwrap();
         ui.click("import-run");
         ui.until("the band", |ui| ui.tag("import-band").is_some_and(|t| t["value"]["heading"] == json!("Nothing was imported")));
         assert_eq!(ui.value("import-band")["message"], json!("Row 18000: code: has no value, and the table's key needs one in every row."), "{at}");
@@ -803,4 +813,31 @@ fn a_utf_16_file_is_read_as_such_and_imports() {
     import_it(&mut ui, "pg14");
     drop(ui);
     assert_eq!(rows_of(&t, &made), baltic_rows(&t), "the table holds the file's letters");
+}
+
+/// The file replaced after its preview: IMPORT writes nothing, the band says the file changed,
+/// and the page reads the file again; IMPORT then imports what the file now holds.
+#[test]
+fn a_file_replaced_after_its_preview_is_read_again_not_imported() {
+    let db = dbee_testkit::require_testdb!();
+    let t = families(db).remove(2);
+    let made = prices_table(&t);
+    let before = rows_of(&t, &made);
+    let mut ui = page_into(db, &t, &made, PRICES);
+    ui.click("import-same-key-update");
+    ui.frame();
+    let path = ui.home.home.join(format!("{}.csv", made.name));
+    let next = path.with_extension("next");
+    std::fs::write(&next, format!("{PRICES}20.03.2026;4,10;3;dark;Cocoa\n")).unwrap();
+    std::fs::rename(&next, &path).unwrap();
+    ui.click("import-run");
+    ui.until("the band", |ui| ui.tag("import-band").is_some_and(|t| t["value"]["heading"] == json!("Nothing was imported")));
+    assert_eq!(ui.value("import-band")["message"], json!("The file changed since it was previewed. Look at it again."));
+    assert_eq!(rows_of(&t, &made), before, "the table as it was");
+    ui.until("the file read again", |ui| ui.value("import-facts") == json!("3 rows  5 columns"));
+    ui.click("import-same-key-update");
+    ui.frame();
+    ui.click("import-run");
+    ui.until("the page closed", |ui| import_tabs(ui).is_empty());
+    assert!(rows_of(&t, &made).contains("Cocoa"), "the file as it is now");
 }

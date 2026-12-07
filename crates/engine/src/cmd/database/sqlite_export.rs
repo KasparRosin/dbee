@@ -9,11 +9,12 @@ use std::sync::atomic::Ordering;
 
 use dbee_driver::transfer::Progress;
 use dbee_driver::{Connection, DbError, PartFile};
-use dbee_transfer::sqlite_db::{DumpError, DumpWarning, export};
+use dbee_transfer::sqlite_db::{DumpError, DumpWarning, export_picked};
 use serde_json::json;
 
-use super::export::Plan;
+use super::export::{Export, Plan};
 use crate::Json;
+use crate::cmd::bad;
 use crate::cmd::connection::db_error;
 use crate::jobs::Stop;
 use crate::transfers::side::SideError;
@@ -33,7 +34,11 @@ pub(super) async fn run(
     let (path, force, allowed) = (plan.path.clone(), plan.force, plan.allowed_dirs.clone());
     let part = blocking(move || PartFile::create(&path, force, allowed.as_deref())).await?.map_err(|e| part_failed(&plan.path, e))?;
     let asked = Arc::clone(stop);
-    let (part, result) = export(&conn, part, Arc::clone(progress), Arc::new(move || asked.is_set())).await;
+    let picked = match &plan.export {
+        Export::Sqlite(picked) => picked.as_deref(),
+        _ => None,
+    };
+    let (part, result) = export_picked(&conn, part, picked, Arc::clone(progress), Arc::new(move || asked.is_set())).await;
     if stop.is_set() {
         // Dropping the part file removes it.
         return Err(cancelled().into());
@@ -44,9 +49,13 @@ pub(super) async fn run(
         Err(DumpError::Db(e)) => return Err(db_error(&e).into()),
         Err(DumpError::Io(e)) => return Err(file_failed(&plan.path, e.to_string()).into()),
         Err(DumpError::Invalid(m)) => return Err(db_error(&DbError::Other(m)).into()),
+        Err(DumpError::NoTable(name)) => {
+            return Err(bad(format!("{name} is not a table of this database: it may have been dropped or renamed; open the export again")).into());
+        }
     };
     let part = part.ok_or_else(|| Failed::from(db_error(&DbError::Other("the dump's file was lost while it was written".into()))))?;
-    let tables = plan.items.unwrap_or(dumped.tables);
+    // Picked tables: the ones written (a name picked twice, or a shadow table, writes one table).
+    let tables = if picked.is_some() { dumped.tables } else { plan.items.unwrap_or(dumped.tables) };
     progress.items_done.store(tables, Ordering::Relaxed);
     let dest = blocking(move || part.finish()).await?.map_err(|e| part_failed(&plan.path, e))?;
     let warnings: Vec<Warning> = dumped.warnings.iter().map(warning).collect();

@@ -320,7 +320,7 @@ pub struct Session {
     /// The fakes, once `test.fakeTransfer` armed them (the `fakes` feature, [`transfers::fakes`]).
     #[cfg(feature = "fakes")]
     pub(crate) fakes: Option<transfers::fakes::Fakes>,
-    /// How far an import into a new table scans the file to check its key, in place of
+    /// How far an import into a new table (and its preview) scans the file to check its key, in place of
     /// [`dbee_transfer::import::SCAN_BYTES`], so a test reaches a row past the scan with a small
     /// file ([`Session::set_scan_bytes`]).
     #[cfg(feature = "fakes")]
@@ -457,7 +457,7 @@ impl Session {
         }
     }
 
-    /// Makes an import into a new table scan only the first `bytes` of its file to check the key
+    /// Makes an import into a new table, and its preview, scan only the first `bytes` of its file to check the key
     /// (rounded up to what one read gives), so a test file of a few kilobytes has rows past the
     /// scan. Only with the `fakes` feature.
     #[cfg(feature = "fakes")]

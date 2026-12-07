@@ -330,18 +330,29 @@ fn dbee_rows(line: &str) -> Option<&'static str> {
     }
 }
 
+/// The line the sqlite3 shell's `.dump` writes before its usual first one when the database has
+/// a virtual table: the dump then writes the table into `sqlite_schema` under
+/// `PRAGMA writable_schema`.
+const SQLITE_SHELL_WARNING: &str = "/* WARNING: Script requires that SQLITE_DBCONFIG_DEFENSIVE be disabled */";
+
 /// The maker's header, from a plain file's first bytes.
 fn header(head: &[u8]) -> Inspected {
     let text = String::from_utf8_lossy(head);
     let mut facts = Inspected::default();
     let mut first = true;
     let mut sqlite_pragma = false;
+    let mut shell_warning = false;
     for line in text.lines().take(200) {
         let line = line.trim_end_matches('\r');
         if first && !line.trim().is_empty() {
+            // The shell's warning, once, comes before the line that names the maker.
+            if line == SQLITE_SHELL_WARNING && !shell_warning {
+                shell_warning = true;
+                continue;
+            }
             first = false;
             sqlite_pragma = line == "PRAGMA foreign_keys=OFF;";
-            if let Some(engine) = dbee_rows(line) {
+            if let Some(engine) = dbee_rows(line).filter(|_| !shell_warning) {
                 facts.engine = Some(engine);
                 facts.tool = Some(("dbee".into(), None));
                 return facts;
@@ -810,6 +821,32 @@ mod tests {
         let f = read(b"CREATE TABLE t (a int);\n");
         assert_eq!((f.kind, f.engine, f.complete), (Kind::Sql, None, None));
         assert_eq!(read(b"").kind, Kind::Sql);
+    }
+
+    /// The sqlite3 shell's `.dump` of a database with a virtual table (an FTS5 table here), as
+    /// sqlite3 3.46 writes it: a warning comment before the shell's usual first line.
+    #[test]
+    fn sqlite_shell_dump_of_a_virtual_table_is_the_shells() {
+        let warning = "/* WARNING: Script requires that SQLITE_DBCONFIG_DEFENSIVE be disabled */\n";
+        let rest = "PRAGMA foreign_keys=OFF;\nBEGIN TRANSACTION;\nPRAGMA writable_schema=ON;\n\
+            INSERT INTO sqlite_schema(type,name,tbl_name,rootpage,sql)VALUES('table','ft','ft',0,'CREATE VIRTUAL TABLE ft USING fts5(body)');\n\
+            CREATE TABLE IF NOT EXISTS 'ft_data'(id INTEGER PRIMARY KEY, block BLOB);\nINSERT INTO ft_data VALUES(1,X'0101');\n\
+            CREATE TABLE IF NOT EXISTS 'ft_config'(k PRIMARY KEY, v) WITHOUT ROWID;\nINSERT INTO ft_config VALUES('version',4);\n\
+            PRAGMA writable_schema=OFF;\nCOMMIT;\n";
+        let f = read(format!("{warning}{rest}").as_bytes());
+        assert_eq!((f.kind, f.tool.clone(), f.complete), (Kind::SqliteSql, Some(("sqlite3".into(), None)), Some(true)));
+        assert_eq!(f.maker(), Some(Maker::Sqlite3Shell));
+        // Only that comment, once, and only before the shell's own first line: a file of no known
+        // tool stays one.
+        for other in [
+            format!("{warning}CREATE TABLE t(a);\nINSERT INTO t VALUES(1);\nCOMMIT;\n"),
+            format!("/* made by hand */\n{rest}"),
+            format!("{warning}{warning}{rest}"),
+            format!("{warning}-- dbee rows export (SQLite)\nINSERT INTO t VALUES (1);\n"),
+        ] {
+            let f = read(other.as_bytes());
+            assert_eq!((f.kind, f.tool.clone()), (Kind::Sql, None), "{other}");
+        }
     }
 
     #[test]

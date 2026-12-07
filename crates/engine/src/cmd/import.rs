@@ -52,7 +52,7 @@ pub(crate) const SPECS: &[CommandSpec] = &[
         label: "Import into Table…",
         menu: &["File"],
         shortcut: None,
-        params: "{tab? | schema + table, connection?, path, format?: \"csv\" | \"json\" | \"jsonl\", encoding?, delimiter?, decimal?: \"point\" | \"comma\", dates?: \"ymd\" | \"dmy\" | \"mdy\", columns?: [{table, from: name | index | null}], sameKey?: \"stop\" | \"update\" | \"skip\", dialog?}",
+        params: "{tab? | schema + table, connection?, path, format?: \"csv\" | \"json\" | \"jsonl\", encoding?, delimiter?, decimal?: \"point\" | \"comma\", dates?: \"ymd\" | \"dmy\" | \"mdy\", columns?: [{table, from: name | index | null}], sameKey?: \"stop\" | \"update\" | \"skip\", stamp?, dialog?}",
         enabled: import_enabled,
         run: table_import,
         journal: false,
@@ -63,7 +63,7 @@ pub(crate) const SPECS: &[CommandSpec] = &[
         label: "Import as New Table…",
         menu: &["File"],
         shortcut: None,
-        params: "{tab? | schema, connection?, path, table?, format?, encoding?, delimiter?, decimal?, dates?, newColumns?: [{from, name, type, key?, include?}], addId?, dialog?}",
+        params: "{tab? | schema, connection?, path, table?, format?, encoding?, delimiter?, decimal?, dates?, newColumns?: [{from, name, type, key?, include?}], addId?, stamp?, dialog?}",
         enabled: import_enabled,
         run: new_table_import,
         journal: false,
@@ -154,6 +154,9 @@ pub struct ImportDraft {
     pub rows: Vec<Vec<Option<String>>>,
     /// The `encoding` param's values, to choose from.
     pub encodings: Vec<String>,
+    /// The file as this preview found it, taken before it was read: given back as `stamp`,
+    /// `table.import` and `schema.importNewTable` refuse a file that is no longer it.
+    pub stamp: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -495,6 +498,8 @@ fn table_import(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> 
     if s.fakes.is_some() {
         return Err(comes_later());
     }
+    // After the fakes' answer: a fake preview's stamp names no file.
+    still_previewed(params, &path)?;
     let dialect = s.state.dialect(Which::Id(connection));
     let ask = ImportAsk {
         path: path.clone(),
@@ -710,6 +715,8 @@ fn new_table_import(s: &mut Session, params: &Json) -> Result<Outcome, EngineErr
     if s.fakes.is_some() {
         return Err(comes_later());
     }
+    // After the fakes' answer: a fake preview's stamp names no file.
+    still_previewed(params, &path)?;
     #[cfg(feature = "fakes")]
     let ask = NewAsk { scan_bytes: s.scan_bytes.unwrap_or(ask.scan_bytes), ..ask };
     let ask = NewAsk { name: Some(name), ..ask };
@@ -1119,7 +1126,8 @@ fn from_first_part(column: &str) -> String {
 
 /// An import into a new table that failed, as `schema.importNewTable` answers it: the table is
 /// not there (rolled back, or dropped again), unless it could not be dropped, which the message
-/// says; `also`, when not empty, is said before the closing "Nothing was imported.".
+/// says and `data.leftTable` (`{schema, name}`) names; `also`, when not empty, is said before the
+/// closing "Nothing was imported.".
 fn new_table_failed(table: &TableRef, path: &std::path::Path, f: dbee_transfer::import::ImportFailed, also: &str) -> EngineError {
     use dbee_transfer::import::ImportFailed as F;
     match f {
@@ -1132,7 +1140,14 @@ fn new_table_failed(table: &TableRef, path: &std::path::Path, f: dbee_transfer::
         F::NotDropped { first, error } => {
             let base = new_table_failed(table, path, *first, also);
             let message = format!("{base} The new table {} could not be dropped again ({error}): drop it by hand.", table.display());
-            EngineError::Db { code: base.code(), message, data: base.data() }
+            let mut data = base.data();
+            if !data.is_object() {
+                data = json!({});
+            }
+            if let Some(o) = data.as_object_mut() {
+                o.insert("leftTable".into(), json!({ "schema": table.schema, "name": table.name }));
+            }
+            EngineError::Db { code: base.code(), message, data }
         }
         other => import_failed_of(&table.display(), path, other, also),
     }
@@ -1299,6 +1314,9 @@ fn preview(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
         ImportInto::NewTable { schema } => {
             let dialect = s.state.dialect(Which::Id(import.connection));
             let ask = NewAsk::of(params, dialect, schema, &path, file)?;
+            // The preview scans as far as its import does.
+            #[cfg(feature = "fakes")]
+            let ask = NewAsk { scan_bytes: s.scan_bytes.unwrap_or(ask.scan_bytes), ..ask };
             return new_table_preview(s, tab, import.connection, ask, keep);
         }
     };
@@ -1353,6 +1371,7 @@ async fn preview_job(
     open: impl std::future::Future<Output = Result<Arc<dyn dbee_driver::Connection>, crate::transfers::side::SideError>> + Send,
     plan: PreviewPlan,
 ) -> Result<ImportDraft, EngineError> {
+    let stamp = file_stamp(&plan.path);
     let (path, kind, delimiter, keep, encoding) = (plan.path.clone(), plan.file.kind, plan.file.delimiter, plan.keep, plan.file.encoding);
     let read = crate::transfers::blocking(move || read_file(&path, kind, delimiter, keep, encoding)).await?;
     let read = read.map_err(|e| file_refused(&plan.path, &e))?;
@@ -1421,6 +1440,7 @@ async fn preview_job(
         .collect();
     let first = read.rows.first().map(|(_, _, v)| v.clone()).unwrap_or_default();
     Ok(ImportDraft {
+        stamp,
         seq: plan.seq,
         path: plan.path.clone(),
         bytes,
@@ -1505,6 +1525,7 @@ async fn new_preview_job(
     keep: usize,
 ) -> Result<ImportDraft, EngineError> {
     let d = ask.dialect;
+    let stamp = file_stamp(&ask.path);
     let nr = read_for_new_table(&ask, keep).await?;
     let nt = plan_new_table(&ask, &nr)?;
     let bytes = std::fs::metadata(&ask.path).map(|m| m.len()).unwrap_or(0);
@@ -1569,6 +1590,7 @@ async fn new_preview_job(
         .collect();
     let first = nr.read.rows.first().map(|(_, _, v)| v.clone()).unwrap_or_default();
     Ok(ImportDraft {
+        stamp,
         seq,
         path: ask.path.clone(),
         bytes,
@@ -1593,6 +1615,38 @@ async fn new_preview_job(
         rows,
         ..ImportDraft::default()
     })
+}
+
+/// The file at `path` as the system describes it: its device and inode, its length, and when its
+/// content and its entry last changed; `None` when it cannot be read. Another file put in its
+/// place, or a write to it, gives another stamp. Read from the file's metadata only, never its
+/// bytes (unlike `dbee_dump::sqlite_plan::stamp`, which hashes a whole dump): a rewrite in place
+/// to the same length within one tick of the file system's clock keeps the stamp.
+fn file_stamp(path: &std::path::Path) -> Option<String> {
+    std::fs::metadata(path).ok().map(|m| stamp_of(&m))
+}
+
+#[cfg(unix)]
+fn stamp_of(m: &std::fs::Metadata) -> String {
+    use std::os::unix::fs::MetadataExt;
+    format!("{}:{}:{}:{}.{}:{}.{}", m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec())
+}
+
+#[cfg(not(unix))]
+fn stamp_of(m: &std::fs::Metadata) -> String {
+    let at = |t: std::io::Result<std::time::SystemTime>| t.ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_nanos());
+    format!("{}:{:?}:{:?}", m.len(), at(m.modified()), at(m.created()))
+}
+
+/// With `stamp` (a preview's), the file at `path` must still be the one previewed:
+/// `fileChanged` when it is not.
+fn still_previewed(params: &Json, path: &std::path::Path) -> Result<(), EngineError> {
+    match p::opt_str(params, "stamp")? {
+        Some(stamp) if file_stamp(path).as_deref() != Some(stamp) => {
+            Err(TransferError::FileChanged { path: path.to_owned() }.into_error("The file changed since it was previewed. Look at it again."))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// A file the preview cannot read at all: `file` when it cannot be opened, else `badFile`.
@@ -1627,4 +1681,25 @@ fn cancel(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
         Some(job) => json!({ "job": job, "sent": s.jobs.stop(job).unwrap_or(false) }),
         None => json!({ "job": null, "sent": false }),
     }))
+}
+
+#[cfg(test)]
+mod new_table_tests {
+    use super::*;
+    use dbee_transfer::import::{ImportFailed, Problem};
+
+    /// A failed import whose new table could not be dropped again names that table in its data.
+    #[test]
+    fn a_new_table_not_dropped_again_is_named_in_the_data() {
+        let table = TableRef { schema: "app".into(), name: "prices".into() };
+        let path = std::path::Path::new("/tmp/prices.csv");
+        let first = ImportFailed::Value(Problem { row: 3, line: Some(4), column: "price".into(), message: "\"x\" is not a number".into() });
+        for first in [first, ImportFailed::Cancelled] {
+            let f = ImportFailed::NotDropped { first: Box::new(first), error: dbee_driver::DbError::Other("lost".into()) };
+            let e = new_table_failed(&table, path, f, "");
+            assert_eq!(e.data()["leftTable"], json!({ "schema": "app", "name": "prices" }), "{e}");
+        }
+        let e = new_table_failed(&table, path, ImportFailed::Cancelled, "");
+        assert!(e.data().get("leftTable").is_none(), "{e}");
+    }
 }

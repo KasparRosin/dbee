@@ -164,6 +164,13 @@ fn left_behind(e: &mut Failed, name: &str) {
 /// The refusal of a file that holds rows only (INSERT or COPY, no table) for an import into a new
 /// database or file: the new one has none of the tables the rows go into.
 pub(super) fn rows_only(facts: &Inspected) -> EngineError {
+    let (why, what) = rows_only_words(facts);
+    DatabaseError::DumpRefused { why, object: None, statement: None, line: None, what_to_do: what }
+        .into_error("This file holds rows only, and a new database has no tables for them; nothing was imported.")
+}
+
+/// [`rows_only`]'s why and what to do.
+pub(super) fn rows_only_words(facts: &Inspected) -> (Words, Words) {
     let made = if facts.tool.as_ref().is_some_and(|(t, _)| t == "dbee") { "rows dbee exported" } else { "rows only" };
     let why =
         Words::new("rowsOnly", format!("This file holds {made}: it makes no tables, so it loads only into a database that already has its tables."));
@@ -171,8 +178,7 @@ pub(super) fn rows_only(facts: &Inspected) -> EngineError {
         "importIntoItsTables",
         "Import it into the database that has these tables, or export the whole database with Export Database… to make a new one.",
     );
-    DatabaseError::DumpRefused { why, object: None, statement: None, line: None, what_to_do: what }
-        .into_error("This file holds rows only, and a new database has no tables for them; nothing was imported.")
+    (why, what)
 }
 
 /// The trailer a file must end with, or why it cannot be imported into PostgreSQL.
@@ -186,8 +192,7 @@ fn check_file(facts: &Inspected) -> Result<Maker, EngineError> {
         // checks that at the end of what it read.
         Kind::PgArchive => return Ok(Maker::PgDump),
         Kind::Sql => {
-            let why = Words::new("unknownMaker", "No known tool made this file, so dbee cannot tell whether it is complete.");
-            let what = Words::new("useDumpTool", "Export the database again with pg_dump or dbee, as plain SQL or an archive.");
+            let (why, what) = super::inspect::unknown_maker(DbKind::Postgres);
             return Err(DatabaseError::DumpRefused { why, object: None, statement: None, line: None, what_to_do: what }
                 .into_error("No known tool made this file; nothing was imported."));
         }
