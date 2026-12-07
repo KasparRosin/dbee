@@ -656,12 +656,8 @@ pub(crate) fn show(app: &mut DbeeApp, ui: &mut egui::Ui, id: TabId) -> bool {
                                 let mut params = base(draft, said);
                                 // Another delimiter or encoding may split or name the file's
                                 // columns otherwise: they are matched, or suggested, again.
-                                if matches!(pair, ReadAs::Delimiter | ReadAs::Encoding)
-                                    && let Some(o) = params.as_object_mut()
-                                {
-                                    for key in ["columns", "newColumns", "addId"] {
-                                        o.remove(key);
-                                    }
+                                if matches!(pair, ReadAs::Delimiter | ReadAs::Encoding) {
+                                    match_again(&mut params);
                                 }
                                 params[pair.param()] = json!(p);
                                 asked.push(Asked::Preview(params));
@@ -1260,10 +1256,12 @@ pub(crate) fn ended(app: &mut DbeeApp, params: &Json, result: &Result<Json, Engi
         Err(e) => {
             let reason = crate::app::reason(e);
             app.view.imports.entry(id).or_default().failed = Some(said_once(&reason));
-            // The file is no longer the one previewed: the page reads it again, the band staying
-            // to say why its rows changed.
+            // The file is no longer the one previewed: the page reads it again, its columns
+            // matched, or suggested, again as for another delimiter, the band staying to say why
+            // what the page shows changed.
             if e.code() == "fileChanged" {
                 let mut again = params.clone();
+                match_again(&mut again);
                 if let Some(p) = again.as_object_mut() {
                     p.remove("stamp");
                     p.remove("sameKey");
@@ -1278,6 +1276,17 @@ pub(crate) fn ended(app: &mut DbeeApp, params: &Json, result: &Result<Json, Engi
         }
     }
     true
+}
+
+/// `params` for a preview that matches the file's columns to the table, or suggests a new
+/// table's, afresh: without the matching, the new table's columns and its added id that the page
+/// had for the file as it read before.
+fn match_again(params: &mut Json) {
+    if let Some(p) = params.as_object_mut() {
+        for key in ["columns", "newColumns", "addId"] {
+            p.remove(key);
+        }
+    }
 }
 
 /// The engine's words for a failed import under the band `Nothing was imported`, without their
