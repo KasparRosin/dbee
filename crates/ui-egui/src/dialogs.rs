@@ -790,15 +790,7 @@ fn export(app: &mut DbeeApp, ctx: &egui::Context) {
         Asked::Cancel => app.view.dialog = None,
         Asked::Export(command, params) => match app.start_or_refused(command, params) {
             Ok(_) => app.view.dialog = None,
-            Err(e) => {
-                let kept = match app.view.dialog.as_mut() {
-                    Some(Dialog::Export(form)) => form.refused(&e),
-                    _ => false,
-                };
-                if !kept {
-                    closed_refused(app, &e);
-                }
-            }
+            Err(e) => refused(app, &e),
         },
     }
 }
@@ -888,25 +880,26 @@ fn export_database(app: &mut DbeeApp, ctx: &egui::Context) {
                 }
                 app.view.dialog = None;
             }
-            Err(e) => {
-                let kept = match app.view.dialog.as_mut() {
-                    Some(Dialog::ExportDatabase(form)) => form.refused(&e),
-                    _ => false,
-                };
-                if !kept {
-                    closed_refused(app, &e);
-                }
-            }
+            Err(e) => refused(app, &e),
         },
     }
 }
 
-/// A transfer's dialog was refused at once with `e`, for a reason that is not its own (another
-/// export runs, the connection went): the dialog closes and the notice saying why stays until
-/// closed, as a failure does, since the words the user was reading went with the dialog.
-fn closed_refused(app: &mut DbeeApp, e: &EngineError) {
-    app.view.dialog = None;
-    app.post(Notice::new(Kind::Error, crate::app::notice_text(e)).stays());
+/// A transfer's dialog was refused at once with `e`: the open dialog's form shows it and the
+/// dialog stays when the reason is its own (its `refused`). For any other (another export runs,
+/// the connection went) the dialog closes and the notice saying why stays until closed, as a
+/// failure does, since the words the user was reading went with the dialog.
+fn refused(app: &mut DbeeApp, e: &EngineError) {
+    let kept = match app.view.dialog.as_mut() {
+        Some(Dialog::Export(form)) => form.refused(e),
+        Some(Dialog::ExportDatabase(form)) => form.refused(e),
+        Some(Dialog::ImportDatabase(form)) => form.refused(e),
+        _ => false,
+    };
+    if !kept {
+        app.view.dialog = None;
+        app.post(Notice::new(Kind::Error, crate::app::notice_text(e)).stays());
+    }
 }
 
 /// Import Database… ([`crate::database_import`]): FILE is read by `database.inspectFile` each
@@ -978,15 +971,7 @@ fn import_database(app: &mut DbeeApp, ctx: &egui::Context) {
                 }
             }
             Ok(_) => app.view.dialog = None,
-            Err(e) => {
-                let kept = match app.view.dialog.as_mut() {
-                    Some(Dialog::ImportDatabase(form)) => form.refused(&e),
-                    _ => false,
-                };
-                if !kept {
-                    closed_refused(app, &e);
-                }
-            }
+            Err(e) => refused(app, &e),
         },
     }
 }
