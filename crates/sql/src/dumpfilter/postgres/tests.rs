@@ -1158,7 +1158,10 @@ fn the_drop_of_what_a_dump_without_clean_makes() {
         ("CREATE OPERATOR FAMILY sc.fam USING btree;", "operator family"),
         ("CREATE FOREIGN TABLE sc.ft (x integer) SERVER s;", "foreign table"),
         ("CREATE AGGREGATE sc.pct(double precision ORDER BY double precision) (SFUNC = f, STYPE = internal);", "ordered-set aggregate"),
-        ("CREATE AGGREGATE sc.osa(ORDER BY integer) (SFUNC = array_append, STYPE = integer[], FINALFUNC = sc.osf, FINALFUNC_EXTRA);", "ordered-set aggregate"),
+        (
+            "CREATE AGGREGATE sc.osa(ORDER BY integer) (SFUNC = array_append, STYPE = integer[], FINALFUNC = sc.osf, FINALFUNC_EXTRA);",
+            "ordered-set aggregate",
+        ),
     ] {
         assert_eq!(d(sql), Err(kind.to_owned()), "{sql}");
     }

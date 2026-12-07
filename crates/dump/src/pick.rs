@@ -201,10 +201,12 @@ pub fn use_list(toc: &[TocEntry], picked: &[(String, String)]) -> Result<Picked,
     // An entry on a table is tagged `<table> <name>`: it is that table's own.
     let restored_names: HashSet<(&str, &str)> =
         tables.iter().filter_map(|id| by_id.get(id)).filter(|t| t.desc == "TABLE").map(|t| (t.namespace.as_str(), t.tag.as_str())).collect();
-    let own = |e: &TocEntry| e.tag.match_indices(' ').any(|(at, _)| e.tag.get(..at).is_some_and(|t| restored_names.contains(&(e.namespace.as_str(), t))));
+    let own =
+        |e: &TocEntry| e.tag.match_indices(' ').any(|(at, _)| e.tag.get(..at).is_some_and(|t| restored_names.contains(&(e.namespace.as_str(), t))));
     let mut left_out = Vec::new();
     let mut left_out_count = 0usize;
-    for e in toc.iter().filter(|e| BELONGS.contains(&e.desc.as_str()) && !set.contains(&e.id) && e.deps.iter().any(|d| tables.contains(d)) && own(e)) {
+    for e in toc.iter().filter(|e| BELONGS.contains(&e.desc.as_str()) && !set.contains(&e.id) && e.deps.iter().any(|d| tables.contains(d)) && own(e))
+    {
         left_out_count += 1;
         if left_out.len() < LEFT_OUT_LISTED {
             let why = match needs(e, &set, &by_id) {
