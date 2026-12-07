@@ -1125,7 +1125,7 @@ fn from_first_part(mut e: EngineError, column: &str) -> EngineError {
 
 /// An import into a new table that failed, as `schema.importNewTable` answers it: the table is
 /// not there (rolled back, or dropped again), unless it could not be dropped, which the message
-/// says.
+/// says and `data.leftTable` (`{schema, name}`) names.
 fn new_table_failed(table: &TableRef, path: &std::path::Path, f: dbee_transfer::import::ImportFailed) -> EngineError {
     use dbee_transfer::import::ImportFailed as F;
     match f {
@@ -1138,7 +1138,14 @@ fn new_table_failed(table: &TableRef, path: &std::path::Path, f: dbee_transfer::
         F::NotDropped { first, error } => {
             let base = new_table_failed(table, path, *first);
             let message = format!("{base} The new table {} could not be dropped again ({error}): drop it by hand.", table.display());
-            EngineError::Db { code: base.code(), message, data: base.data() }
+            let mut data = base.data();
+            if !data.is_object() {
+                data = json!({});
+            }
+            if let Some(o) = data.as_object_mut() {
+                o.insert("leftTable".into(), json!({ "schema": table.schema, "name": table.name }));
+            }
+            EngineError::Db { code: base.code(), message, data }
         }
         other => import_failed_of(&table.display(), path, other),
     }

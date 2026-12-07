@@ -47,7 +47,7 @@ pub(crate) const SPECS: &[CommandSpec] = &[CommandSpec {
     label: "Fake Transfers (test)",
     menu: &[],
     shortcut: None,
-    params: "{ms? = 3000, rows? = 48210, total?: n | null, items?, object?, step?: \"committing\" | \"swapping\" | \"undoing\" | \"cleaning\" | [step] | null, stepMs? = 800, stopStep?: \"undoing\" | \"cleaning\" | null, stopMs? = 1000, previewMs? = 150, fail?: {code, afterMs?, known?, object?, count?, serverCode?, why?}, warnings?: [\"sequenceNotAdvanced\" | \"contentlessFullText\" | \"settingDropped\" | \"routineGrantsNotKept\" | \"foreignKeyDamagedBefore\" | \"viewBrokenBefore\"], preview?: \"table\" | \"newTable\" | \"notUtf8\" | \"cut\" | \"problems\" | \"needsValue\" | ImportDraft, tools?: \"found\" | \"missing\" | \"sandboxed\" | \"refused\" | \"picked\", facts?: \"plain\" | \"archive\" | \"dataOnly\" | \"compressed\" | \"incomplete\" | \"mismatch\" | \"olderTarget\", dialogs?: {<dialog name>: {<data key>: value}}, leftover?: target}",
+    params: "{ms? = 3000, rows? = 48210, total?: n | null, items?, object?, step?: \"committing\" | \"swapping\" | \"undoing\" | \"cleaning\" | [step] | null, stepMs? = 800, stopStep?: \"undoing\" | \"cleaning\" | null, stopMs? = 1000, previewMs? = 150, fail?: {code, afterMs?, known?, object?, count?, serverCode?, why?, leftTable?}, warnings?: [\"sequenceNotAdvanced\" | \"contentlessFullText\" | \"settingDropped\" | \"routineGrantsNotKept\" | \"foreignKeyDamagedBefore\" | \"viewBrokenBefore\"], preview?: \"table\" | \"newTable\" | \"notUtf8\" | \"cut\" | \"problems\" | \"needsValue\" | ImportDraft, tools?: \"found\" | \"missing\" | \"sandboxed\" | \"refused\" | \"picked\", facts?: \"plain\" | \"archive\" | \"dataOnly\" | \"compressed\" | \"incomplete\" | \"mismatch\" | \"olderTarget\", dialogs?: {<dialog name>: {<data key>: value}}, leftover?: target}",
     enabled: cmd::always,
     run: arm,
     journal: false,
@@ -198,6 +198,8 @@ struct Fail {
     count: usize,
     server_code: Option<String>,
     why: Option<String>,
+    /// `schema.importNewTable`: the new table could not be dropped again (`data.leftTable`).
+    left_table: bool,
 }
 
 // ---- arming ---------------------------------------------------------------------------------------
@@ -273,6 +275,7 @@ fn fail_of(v: &Json) -> Result<Fail, EngineError> {
         count,
         server_code: p::opt_str(v, "serverCode")?.map(str::to_owned),
         why: p::opt_str(v, "why")?.map(str::to_owned),
+        left_table: p::bool_or(v, "leftTable", false)?,
     })
 }
 
@@ -489,6 +492,7 @@ struct Ctx {
     kind: DbKind,
     version: String,
     database: String,
+    schema: String,
     table: String,
 }
 
@@ -510,6 +514,7 @@ impl Ctx {
                 .map(str::to_owned)
                 .or_else(|| c.map(|c| c.config.database.clone()).filter(|d| !d.is_empty()))
                 .unwrap_or_else(|| "app_db".into()),
+            schema: p::opt_str(params, "schema")?.unwrap_or("public").to_owned(),
             table: p::opt_str(params, "table")?.unwrap_or("prices").to_owned(),
         })
     }
@@ -828,8 +833,28 @@ fn facts_case(st: &Settings, path: &Path) -> String {
 
 // ---- failures -----------------------------------------------------------------------------------
 
-/// The error `fail` makes, and what `lastTransfer` adds for it (a tool's command and output).
+/// The error `fail` makes, and what `lastTransfer` adds for it (a tool's command and output). With
+/// `leftTable` on `schema.importNewTable`, the new table is named as left on the server.
 fn failure(fail: &Fail, ctx: &Ctx) -> (EngineError, Option<(String, String)>) {
+    let (mut e, extra) = failure_of(fail, ctx);
+    if fail.left_table
+        && ctx.id == "schema.importNewTable"
+        && let EngineError::Db { message, data, .. } = &mut e
+    {
+        let before = message.trim_end_matches('.').to_owned();
+        *message = format!("{before}. The new table {}.{} could not be dropped again (connection lost): drop it by hand.", ctx.schema, ctx.table);
+        if !data.is_object() {
+            *data = json!({});
+        }
+        if let Some(o) = data.as_object_mut() {
+            o.insert("leftTable".into(), json!({ "schema": ctx.schema, "name": ctx.table }));
+        }
+    }
+    (e, extra)
+}
+
+/// The error `fail` makes, before [`failure`]'s `leftTable`.
+fn failure_of(fail: &Fail, ctx: &Ctx) -> (EngineError, Option<(String, String)>) {
     let family = family_of(ctx.kind).unwrap_or(ToolFamily::Postgres);
     let tools = |case: &str| tool_state(case, family, if ctx.version.is_empty() { "18.1" } else { &ctx.version }, dump_tool(family));
     // A command without a file names none (an empty path).
