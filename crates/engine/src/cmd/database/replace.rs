@@ -173,14 +173,12 @@ async fn run(plan: Replace, side: SideConnect, stop: &Stop, progress: &Progress)
             return Err(e);
         }
     };
-    let d = Dialect::Postgres;
-    let quoted = |name: &str| d.ident(name).map_err(|e| Failed::from(crate::cmd::bad(e.to_string())));
-    let mut before = vec![format!("SET LOCAL search_path = pg_catalog, {}, pg_temp", quoted(&schema)?), "SET LOCAL row_security = off".to_owned()];
+    let mut before = vec![format!("SET LOCAL search_path = pg_catalog, {}, pg_temp", ident(&schema)?), "SET LOCAL row_security = off".to_owned()];
     // The keys among the relations are set aside while their rows go and come, so that tables
     // referencing each other in a circle can be emptied and filled in any order; each is added
     // again before COMMIT, which checks every row against it.
     for k in &p.keys {
-        before.push(format!("ALTER TABLE {} DROP CONSTRAINT {}", k.on, quoted(&k.name)?));
+        before.push(format!("ALTER TABLE {} DROP CONSTRAINT {}", k.on, ident(&k.name)?));
     }
     // A partitioned table is emptied with its partitions; a plain table without its inheritance
     // children, which the file does not name.
@@ -195,7 +193,7 @@ async fn run(plan: Replace, side: SideConnect, stop: &Stop, progress: &Progress)
     }
     let mut after = Vec::with_capacity(p.keys.len());
     for k in &p.keys {
-        after.push(format!("ALTER TABLE {} ADD CONSTRAINT {} {}", k.on, quoted(&k.name)?, k.definition));
+        after.push(format!("ALTER TABLE {} ADD CONSTRAINT {} {}", k.on, ident(&k.name)?, k.definition));
     }
     let settings = column(conn.as_ref(), "SELECT name FROM pg_catalog.pg_settings").await?;
     let tables = p.tables.clone();
@@ -339,14 +337,7 @@ async fn checked_tables(conn: &dyn Connection, schema: &str, named: Vec<Named>) 
                 format!("The file fills a table named {table}: a name beginning pg_ is the server's own, so a file of rows never fills one"),
             ));
         }
-        let d = Dialect::Postgres;
-        let lit = |v: &str| d.literal(v).map_err(|e| Failed::from(crate::cmd::bad(e.to_string())));
-        let sql = format!(
-            "SELECT c.relkind::text FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = {} AND c.relname = {}",
-            lit(schema)?,
-            lit(&table)?
-        );
-        match first(conn, &sql).await?.as_deref() {
+        match first(conn, &relkind(schema, &table)?).await?.as_deref() {
             Some("r" | "p") => tables.push(table),
             Some(_) => return Err(refused(&table, format!("{schema}.{table} is not a table, so the file's rows cannot replace its rows"))),
             None => return Err(refused(&table, format!("{schema} has no table {table}: the file's rows have nowhere to go"))),
@@ -361,6 +352,15 @@ async fn checked_tables(conn: &dyn Connection, schema: &str, named: Vec<Named>) 
 /// the catalog prints name every object with its schema.
 pub(in crate::cmd::database) async fn catalog_path(conn: &dyn Connection) -> Result<(), Failed> {
     first(conn, "SELECT pg_catalog.set_config('search_path', 'pg_catalog, pg_temp', false)").await.map(|_| ())
+}
+
+/// The query of the `relkind` of the relation `schema.name`: no row when there is none.
+fn relkind(schema: &str, name: &str) -> Result<String, Failed> {
+    Ok(format!(
+        "SELECT c.relkind::text FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = {} AND c.relname = {}",
+        lit(schema)?,
+        lit(name)?
+    ))
 }
 
 async fn first(conn: &dyn Connection, sql: &str) -> Result<Option<String>, Failed> {
@@ -528,11 +528,7 @@ async fn plan_rows(conn: &dyn Connection, schema: &str, file: dbee_dump::plan::R
     let keys = keys_among(conn, &set).await?;
     let mut sequences = Vec::with_capacity(file.sequences.len());
     for (in_schema, name) in file.sequences {
-        let sql = format!(
-            "SELECT c.relkind::text FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = {} AND c.relname = {}",
-            lit(&in_schema)?,
-            lit(&name)?
-        );
+        let sql = relkind(&in_schema, &name)?;
         if in_schema != schema || first(conn, &sql).await?.as_deref() != Some("S") {
             let dependent =
                 Dependent { kind: "sequence".into(), schema: Some(in_schema.clone()), name: name.clone(), depends_on: String::new(), change: None };
