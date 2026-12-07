@@ -35,6 +35,11 @@
 //! rows written through the table, as any table's (never the shell's `PRAGMA writable_schema`
 //! insert, which the import refuses). A contentless FTS5 table (`content=''`) cannot give its rows
 //! back: its `CREATE` only, and the warning `contentlessFullText` names it.
+//!
+//! **Picked tables** ([`export_picked`]): only those tables, their rows, their indexes and
+//! triggers, and their `sqlite_sequence` and `sqlite_stat1` rows. No other table, no view, and
+//! neither `user_version` nor `application_id`, which belong to the whole database. A picked
+//! shadow table stands for the virtual table it belongs to.
 
 use std::collections::HashSet;
 use std::io::Write;
@@ -95,6 +100,8 @@ pub enum DumpError {
     Stopped,
     /// What the database gave is not what the export asked for.
     Invalid(String),
+    /// A picked table the database does not have: its name.
+    NoTable(String),
 }
 
 impl std::fmt::Display for DumpError {
@@ -104,6 +111,7 @@ impl std::fmt::Display for DumpError {
             DumpError::Io(e) => e.fmt(f),
             DumpError::Stopped => f.write_str("the export was stopped"),
             DumpError::Invalid(m) => f.write_str(m),
+            DumpError::NoTable(name) => write!(f, "the database has no table {name}"),
         }
     }
 }
@@ -135,6 +143,19 @@ pub async fn export<W: Write + Send + 'static>(
     progress: Arc<Progress>,
     stopped: Stopped,
 ) -> (Option<W>, Result<Dumped, DumpError>) {
+    export_picked(conn, out, None, progress, stopped).await
+}
+
+/// [`export`] of the tables `picked` names (SQLite's own names, matched as SQLite matches them,
+/// ASCII letters in either case), or of the whole database when it is `None`; a name the database
+/// has no table of is [`DumpError::NoTable`], before anything is written.
+pub async fn export_picked<W: Write + Send + 'static>(
+    conn: &Arc<dyn Connection>,
+    out: W,
+    picked: Option<&[String]>,
+    progress: Arc<Progress>,
+    stopped: Stopped,
+) -> (Option<W>, Result<Dumped, DumpError>) {
     let mut d = Dump {
         conn: Arc::clone(conn),
         out: Some(out),
@@ -147,7 +168,7 @@ pub async fn export<W: Write + Send + 'static>(
     };
     let result = match conn.run("BEGIN", CATALOG_LIMITS).await {
         Ok(_) => {
-            let r = d.all().await;
+            let r = d.all(picked).await;
             // A read transaction: nothing to keep.
             let ended = conn.run("ROLLBACK", CATALOG_LIMITS).await;
             r.and_then(|()| ended.map(drop).map_err(DumpError::Db))
@@ -190,7 +211,7 @@ struct Table {
 }
 
 impl<W: Write + Send + 'static> Dump<W> {
-    async fn all(&mut self) -> Result<(), DumpError> {
+    async fn all(&mut self, picked: Option<&[String]>) -> Result<(), DumpError> {
         let encoding = self.rows("SELECT encoding FROM pragma_encoding").await?;
         self.encoding = match encoding.first().and_then(|r| r.first()).cloned().flatten().as_deref() {
             Some("UTF-16le") => Encoding::Utf16Le,
@@ -215,6 +236,12 @@ impl<W: Write + Send + 'static> Dump<W> {
              WHERE s.type = 'table' AND s.sql IS NOT NULL AND l.schema = 'main' AND l.name = s.name ORDER BY s.rowid",
             )
             .await?;
+        // The tables written, by their names in the schema: every one, or the picked ones.
+        let chosen = match picked {
+            None => None,
+            Some(names) => Some(picked_tables(&tables, names)?),
+        };
+        let written = |name: &str| chosen.as_ref().is_none_or(|c| c.contains(name));
         self.text.push_str("PRAGMA foreign_keys=OFF;\nBEGIN TRANSACTION;\n");
         let mut sequence = false;
         let mut stat1 = false;
@@ -224,7 +251,7 @@ impl<W: Write + Send + 'static> Dump<W> {
             match name.as_str() {
                 "sqlite_sequence" => sequence = true,
                 "sqlite_stat1" => stat1 = true,
-                _ if kind == "shadow" || name.starts_with("sqlite_") => {}
+                _ if kind == "shadow" || name.starts_with("sqlite_") || !written(name.as_str()) => {}
                 _ => {
                     let table =
                         Table { name: name.clone(), sql: sql.clone(), virtual_table: kind == "virtual", without_rowid: wr.as_deref() == Some("1") };
@@ -236,6 +263,9 @@ impl<W: Write + Send + 'static> Dump<W> {
             self.text.push_str("DELETE FROM sqlite_sequence;\n");
             for row in self.rows("SELECT name, seq FROM sqlite_sequence").await? {
                 let (name, seq) = (row.first().cloned().flatten(), row.get(1).cloned().flatten());
+                if chosen.is_some() && !name.as_deref().is_some_and(written) {
+                    continue;
+                }
                 let name = name.map_or_else(|| "NULL".to_owned(), |n| text_literal(n.as_bytes()));
                 let seq = seq.as_deref().map_or(Ok("NULL".to_owned()), integer)?;
                 self.text.push_str(&format!("INSERT INTO sqlite_sequence VALUES({name},{seq});\n"));
@@ -244,6 +274,9 @@ impl<W: Write + Send + 'static> Dump<W> {
         if stat1 {
             self.text.push_str("ANALYZE sqlite_schema;\n");
             for row in self.rows("SELECT tbl, idx, stat FROM sqlite_stat1").await? {
+                if chosen.is_some() && !row.first().cloned().flatten().as_deref().is_some_and(written) {
+                    continue;
+                }
                 let values: Vec<String> =
                     row.iter().map(|c| c.as_deref().map_or_else(|| "NULL".to_owned(), |v| text_literal(v.as_bytes()))).collect();
                 self.text.push_str(&format!("INSERT INTO sqlite_stat1 VALUES({});\n", values.join(",")));
@@ -251,17 +284,20 @@ impl<W: Write + Send + 'static> Dump<W> {
         }
         let others = self
             .rows(
-                "SELECT name, sql FROM sqlite_schema WHERE sql IS NOT NULL AND type IN ('index', 'trigger', 'view') \
+                "SELECT name, sql, type, tbl_name FROM sqlite_schema WHERE sql IS NOT NULL AND type IN ('index', 'trigger', 'view') \
                  AND tbl_name NOT LIKE 'sqlite\\_%' ESCAPE '\\' ORDER BY rowid",
             )
             .await?;
         for row in others {
-            if let [Some(name), Some(sql)] = row.as_slice() {
-                self.statement(name, sql)?;
+            if let [Some(name), Some(sql), Some(kind), Some(table)] = row.as_slice() {
+                // Of picked tables: their indexes and triggers, no view.
+                if chosen.is_none() || (kind != "view" && written(table.as_str())) {
+                    self.statement(name, sql)?;
+                }
             }
         }
         let pragmas = self.rows("SELECT (SELECT user_version FROM pragma_user_version), (SELECT application_id FROM pragma_application_id)").await?;
-        if let Some(row) = pragmas.first() {
+        if let Some(row) = pragmas.first().filter(|_| chosen.is_none()) {
             for (name, value) in ["user_version", "application_id"].iter().zip(row) {
                 let value = value.as_deref().map_or(Ok("0".to_owned()), integer)?;
                 if value != "0" {
@@ -392,6 +428,26 @@ impl<W: Write + Send + 'static> Dump<W> {
         }
         Ok(set.rows)
     }
+}
+
+/// The schema's names of the tables `names` picks, from `tables` (rows of name, SQL, kind, …): a
+/// name as SQLite matches it, ASCII letters in either case; a shadow table as the virtual table
+/// whose name is its own up to its last `_`, as SQLite tells a shadow table's owner.
+fn picked_tables(tables: &[Vec<Cell>], names: &[String]) -> Result<HashSet<String>, DumpError> {
+    let kinds: Vec<(&str, &str)> =
+        tables.iter().filter_map(|r| Some((r.first()?.as_deref()?, r.get(2)?.as_deref()?))).filter(|(n, _)| !n.starts_with("sqlite_")).collect();
+    let find = |name: &str| kinds.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).copied();
+    let mut out = HashSet::new();
+    for name in names {
+        let (found, kind) = find(name).ok_or_else(|| DumpError::NoTable(name.clone()))?;
+        let owner = (kind == "shadow").then(|| found.rsplit_once('_').and_then(|(owner, _)| find(owner))).flatten();
+        match owner {
+            Some((owner, "virtual")) => out.insert(owner.to_owned()),
+            _ if kind == "shadow" => return Err(DumpError::NoTable(name.clone())),
+            _ => out.insert(found.to_owned()),
+        };
+    }
+    Ok(out)
 }
 
 /// A schema object's SQL as the file holds it, ended by `;`: a line comment at its end gets a

@@ -688,6 +688,12 @@ fn export(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
             return Err(bad(format!("{}.{} is not a table of {exported}, the database exported", t.schema, t.name)));
         }
     }
+    // SQLite: the picked tables are the main database's, the one file the connection opened.
+    if kind == DbKind::Sqlite
+        && let Some(t) = tables.iter().flatten().find(|t| t.schema != "main")
+    {
+        return Err(bad(format!("{}.{} is not a table of this file's database, main", t.schema, t.name)));
+    }
     // Postgres: the picked tables are the connection's database's, whose catalog lists them.
     if kind == DbKind::Postgres && tables.is_some() && database.as_deref().is_some_and(|d| d != c.config.database) {
         return Err(bad(format!("tables can be picked only in {}, the connection's database", c.config.database)));
@@ -749,7 +755,7 @@ fn export(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
     let export = match kind {
         DbKind::Postgres => export::Export::Pg(export::pg_export(what, format, tables, keep_owners)),
         DbKind::MySql | DbKind::MariaDb => export::Export::My(export::my_export(what, tables)),
-        DbKind::Sqlite => export::Export::Sqlite,
+        DbKind::Sqlite => export::Export::Sqlite(tables.map(|t| t.into_iter().map(|t| t.name).collect())),
     };
     let plan = export::Plan {
         connection: id,
