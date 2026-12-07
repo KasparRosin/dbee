@@ -19,7 +19,8 @@ use dbee_driver::{ApplyGate, Connection, DbError, Purpose, QUERY_LIMITS};
 use dbee_dump::command::ToolCommand;
 use dbee_dump::exec::{self, Exec, ExecError, PostgresFilter};
 use dbee_dump::inspect::{self, Inspected, Kind};
-use dbee_dump::run::{self as tool_run, Cause, Ended, Running};
+use dbee_dump::pick::Picked;
+use dbee_dump::run::{self as tool_run, Canceller, Cause, Ended, Running};
 use dbee_dump::secrets::RunDir;
 use dbee_dump::tls::Via;
 use dbee_dump::tools::{ArchiveFormat, Found, Need, search};
@@ -44,6 +45,8 @@ pub(super) struct NewDatabase {
     pub keep_owners: bool,
     /// Where `pg_restore` is looked for, for an archive; `None` when the connection is gone.
     pub restore: Option<Restore>,
+    /// The tables picked from an archive; `None`: all of it.
+    pub tables: Option<Vec<dbee_core::TableRef>>,
 }
 
 /// The search for the `pg_restore` an archive needs, taken on the command's turn.
@@ -108,6 +111,10 @@ async fn run(plan: NewDatabase, control: SideConnect, target: SideConnect, stop:
     };
     let facts = read.map_err(|os| read_failed(plan.path.clone(), os))?;
     let maker = check_file(&facts)?;
+    let picked = match &plan.tables {
+        Some(tables) => Some(pick(&plan.path, facts.kind, tables).await?),
+        None => None,
+    };
     let restore = match (facts.kind, &plan.restore) {
         (Kind::PgArchive, Some(r)) => Some(restore_tool(r, &facts, stop).await?),
         (Kind::PgArchive, None) => return Err(super::bad("no open connection to search pg_restore for").into()),
@@ -117,19 +124,33 @@ async fn run(plan: NewDatabase, control: SideConnect, target: SideConnect, stop:
     // From `template0`, as a restore wants: `template1` may hold objects and settings of its own.
     let made = format!("CREATE DATABASE {} TEMPLATE template0", quoted(&plan.name));
     control.run_untyped(&made, QUERY_LIMITS).await.map_err(|e| db_failed(&e))?;
-    let ran = into_new(&plan, &facts, maker, restore, target, stop, progress).await;
+    let ran = into_new(&plan, &facts, maker, restore, picked.as_ref(), target, stop, progress).await;
     match ran {
         Ok(done) => Ok(done),
         Err(e) if !drops_new(&e) => Err(e),
-        Err(e) => {
+        Err(mut e) => {
             progress.set_step(Some(Step::Cleaning));
             // The import's own connection is ended by now; a session still on the database
             // (none of dbee's) is ended by the drop.
             let drop = format!("DROP DATABASE IF EXISTS {} WITH (FORCE)", quoted(&plan.name));
             if let Err(d) = control.run_untyped(&drop, QUERY_LIMITS).await {
                 log::warn!("the new database of a failed import could not be dropped: {}", d.code());
+                left_behind(&mut e, &plan.name);
             }
             Err(e)
+        }
+    }
+}
+
+/// Names in `e` the new database `name` that a failed import could not drop: `leftDatabase` in
+/// its data, and a sentence saying so after its message.
+fn left_behind(e: &mut Failed, name: &str) {
+    if let EngineError::Db { message, data, .. } = &mut e.0.0 {
+        message.push_str(&format!(" The new database {name} could not be dropped afterwards: drop it yourself."));
+        if let Some(m) = data.as_object_mut() {
+            m.insert("leftDatabase".into(), json!(name));
+        } else {
+            *data = json!({ "leftDatabase": name });
         }
     }
 }
@@ -179,15 +200,21 @@ fn check_file(facts: &Inspected) -> Result<Maker, EngineError> {
     Ok(Maker::PgDump)
 }
 
-/// The `pg_restore` that reads `facts`' archive format, in a run folder of its own. It never
-/// connects, so no TLS rule applies to it.
-async fn restore_tool(r: &Restore, facts: &Inspected, stop: &Stop) -> Result<(RunDir, Found), EngineError> {
-    let mut ask = r.ask.clone();
-    ask.need = Need::PgImport { archive: facts.archive_format.unwrap_or(ArchiveFormat { major: 1, minor: 16 }) };
+/// `ask` as the search for the `pg_restore` that reads an archive of `format`: it never connects,
+/// so no TLS rule applies to it.
+pub(super) fn restore_ask(ask: &tools::Ask, format: Option<ArchiveFormat>) -> tools::Ask {
+    let mut ask = ask.clone();
+    ask.need = Need::PgImport { archive: format.unwrap_or(ArchiveFormat { major: 1, minor: 16 }) };
     ask.mode = SslMode::Disable;
     ask.ca = None;
     ask.browse_tls = false;
     ask.via = Via::Direct;
+    ask
+}
+
+/// The `pg_restore` that reads `facts`' archive format, in a run folder of its own.
+pub(super) async fn restore_tool(r: &Restore, facts: &Inspected, stop: &Stop) -> Result<(RunDir, Found), EngineError> {
+    let ask = restore_ask(&r.ask, facts.archive_format);
     let base = r.run_base.clone();
     let looking = tokio::task::spawn_blocking(move || {
         let run = RunDir::create(&base);
@@ -221,7 +248,7 @@ async fn restore_tool(r: &Restore, facts: &Inspected, stop: &Stop) -> Result<(Ru
 /// `pg_restore`'s output: its end is reported only once the tool has ended, and as an error when
 /// it failed, so the executor never commits the output of a failed run. The tool's end is kept
 /// for the error the import answers.
-struct RestoreOut {
+pub(super) struct RestoreOut {
     out: std::process::ChildStdout,
     running: Option<Running>,
     ended: Arc<Mutex<Option<Ended>>>,
@@ -245,11 +272,102 @@ impl Read for RestoreOut {
     }
 }
 
+/// A `pg_restore` writing an archive as SQL on its output.
+pub(super) struct Restoring {
+    pub out: RestoreOut,
+    pub canceller: Canceller,
+    /// The tool's end, once its output has been read to it.
+    pub ended: Arc<Mutex<Option<Ended>>>,
+    /// The command as the error of a failed run shows it.
+    pub shown: String,
+}
+
+/// The `--use-list` for `tables` of the archive at `path`, or why they cannot be picked from it:
+/// the file is not an archive, its table of contents cannot be read, or a table cannot be placed
+/// (each named).
+pub(super) async fn pick(path: &std::path::Path, kind: Kind, tables: &[dbee_core::TableRef]) -> Result<Picked, EngineError> {
+    if kind != Kind::PgArchive {
+        return Err(super::bad("tables are picked only from a PostgreSQL archive: import the whole file, or export an archive"));
+    }
+    if tables.is_empty() || tables.len() > dbee_dump::pick::PICKED_MAX {
+        return Err(super::bad(format!("`tables` must name 1 to {} tables", dbee_dump::pick::PICKED_MAX)));
+    }
+    let file = path.to_owned();
+    let toc = match tokio::task::spawn_blocking(move || inspect::toc(&file)).await {
+        Ok(r) => r,
+        Err(e) => Err(e.to_string()),
+    };
+    let Some(toc) = toc.map_err(|os| read_failed(path.to_owned(), os))? else {
+        let why = Words::new("listingUnread", "dbee cannot read this archive's table of contents, so tables cannot be picked from it.");
+        let what = Words::new("importWhole", "Import the whole archive, or export the tables again with Export Database….");
+        return Err(DatabaseError::DumpRefused { why, object: None, statement: None, line: None, what_to_do: what }
+            .into_error("dbee cannot read this archive's table of contents, so tables cannot be picked from it; nothing was imported."));
+    };
+    let wanted: Vec<(String, String)> = tables.iter().map(|t| (t.schema.clone(), t.name.clone())).collect();
+    dbee_dump::pick::use_list(&toc, &wanted).map_err(|unplaced| {
+        let first = unplaced.first().map(|u| format!("{}.{}", u.schema, u.name));
+        let whys: Vec<&str> = unplaced.iter().take(10).map(|u| u.why.as_str()).collect();
+        let more = unplaced.len().saturating_sub(10);
+        let tail = if more > 0 { format!(" (and {more} more)") } else { String::new() };
+        let said = format!("{}{tail}", whys.join("; "));
+        let why = Words::new("cannotPlace", format!("{said}."));
+        let what = Words::new("pickWhatTheyNeed", "Pick the tables they need too, or import the whole archive.");
+        DatabaseError::DumpRefused { why, object: first, statement: None, line: None, what_to_do: what }
+            .into_error(format!("{said}; nothing was imported."))
+    })
+}
+
+/// Starts `found`'s `pg_restore` in `run` on the archive at `path` with `args` before `-f -`,
+/// and `--use-list` of `picked` (written into `run`) when tables are picked. The archive is named
+/// by its absolute path, which no option starts like.
+pub(super) fn restore_start(
+    run: &RunDir,
+    found: &Found,
+    path: &std::path::Path,
+    args: &[&str],
+    picked: Option<&Picked>,
+) -> Result<Restoring, EngineError> {
+    if !path.is_absolute() {
+        return Err(super::bad("the archive must be named by an absolute path"));
+    }
+    // The file the search checked, not the name it was found by: a link re-pointed since cannot
+    // change what runs.
+    let program = found.restore_program().ok_or_else(|| super::bad("the PostgreSQL set has no pg_restore"))?;
+    let mut cmd = ToolCommand::new(program, run);
+    for a in args {
+        cmd.flag(a);
+    }
+    if let Some(p) = picked {
+        let name = format!("picked-{}.list", RESTORE_LISTS.fetch_add(1, Ordering::Relaxed));
+        let list = run.write_list(&name, &p.list).map_err(|e| super::bad(format!("the list of picked tables could not be written: {e}")))?;
+        cmd.option("--use-list", list).map_err(|e| super::bad(e.to_string()))?;
+    }
+    cmd.option("--file", "-").map_err(|e| super::bad(e.to_string()))?;
+    cmd.args.push(path.as_os_str().to_owned());
+    let shown = cmd.shown();
+    let mut running = tool_run::start(cmd, tool_run::Limits::default(), None).map_err(|e| super::bad(e.to_string()))?;
+    let out = running.take_stdout().ok_or_else(|| super::bad("pg_restore's output could not be read"))?;
+    let canceller = running.canceller();
+    let ended = Arc::new(Mutex::new(None));
+    Ok(Restoring { out: RestoreOut { out, running: Some(running), ended: Arc::clone(&ended) }, canceller, ended, shown })
+}
+
+/// Numbers the `--use-list` files of one process, so that a run folder never holds two of a name.
+static RESTORE_LISTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `toolFailed` when the `pg_restore` whose end `ended` keeps failed.
+pub(super) fn restore_failed(ended: &Mutex<Option<Ended>>, shown: &str) -> Option<Failed> {
+    let ended = ended.lock().unwrap_or_else(PoisonError::into_inner).take().filter(|e| !e.success())?;
+    Some(super::export::tool_failed(&ended, shown.to_owned()))
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn into_new(
     plan: &NewDatabase,
     facts: &Inspected,
     maker: Maker,
     restore: Option<(RunDir, Found)>,
+    picked: Option<&Picked>,
     target: SideConnect,
     stop: &Stop,
     progress: &Progress,
@@ -258,21 +376,8 @@ async fn into_new(
     // absolute path, which no option starts like.
     let mut tool = None;
     if let Some((run, found)) = &restore {
-        if !plan.path.is_absolute() {
-            return Err(super::bad("the archive must be named by an absolute path").into());
-        }
-        // The file the search checked, not the name it was found by: a link re-pointed since
-        // cannot change what runs.
-        let program = found.restore_program().ok_or_else(|| super::bad("the PostgreSQL set has no pg_restore"))?;
-        let mut cmd = ToolCommand::new(program, run);
-        cmd.option("--file", "-").map_err(|e| super::bad(e.to_string()))?;
-        cmd.args.push(plan.path.clone().into_os_string());
-        let shown = cmd.shown();
-        let mut running = tool_run::start(cmd, tool_run::Limits::default(), None).map_err(|e| super::bad(e.to_string()))?;
-        let out = running.take_stdout().ok_or_else(|| super::bad("pg_restore's output could not be read"))?;
-        let canceller = running.canceller();
-        let ended = Arc::new(Mutex::new(None));
-        tool = Some((RestoreOut { out, running: Some(running), ended: Arc::clone(&ended) }, canceller, ended, shown));
+        let r = restore_start(run, found, &plan.path, &[], picked)?;
+        tool = Some((r.out, r.canceller, r.ended, r.shown));
     }
     let conn = target.open(Purpose::Transfer, stop).await.map_err(|e| db_failed(&e.into_db_error()))?;
     let schemas = column(conn.as_ref(), "SELECT nspname FROM pg_catalog.pg_namespace").await?;
@@ -323,10 +428,8 @@ async fn into_new(
             if stop.is_set() && !matches!(e, ExecError::CommitUnknown(_)) {
                 return Err(cancelled().into());
             }
-            let failed_tool =
-                ended.filter(|_| !stop.is_set()).and_then(|e| e.lock().unwrap_or_else(PoisonError::into_inner).take()).filter(|e| !e.success());
-            if let Some(t) = failed_tool {
-                return Err(super::export::tool_failed(&t, shown));
+            if let Some(failed) = ended.and_then(|e| restore_failed(&e, &shown)) {
+                return Err(failed);
             }
             return Err(run_failed(e, &plan.path, &plan.name));
         }
@@ -352,7 +455,13 @@ async fn into_new(
         "warnings": warnings,
         "tool": restore.as_ref().map(|(_, f)| super::ToolChosen { tool: "pg_restore".into(), path: f.path_of("pg_restore").display().to_string(), ..tools::chosen_of(f) }),
         "replaced": Json::Null,
+        "picked": picked.map(picked_json),
     }))
+}
+
+/// The tables a pick restores, as the answer names them.
+pub(super) fn picked_json(p: &Picked) -> Json {
+    Json::Array(p.tables.iter().map(|(schema, table)| json!({ "schema": schema, "table": table })).collect())
 }
 
 async fn column(conn: &dyn Connection, sql: &str) -> Result<Vec<String>, EngineError> {

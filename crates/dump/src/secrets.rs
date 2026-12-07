@@ -190,6 +190,11 @@ impl RunDir {
         self.path.join(format!("unused-{name}"))
     }
 
+    /// The `--use-list` file `pg_restore` reads for a pick of tables: a new file `name`, 0600.
+    pub fn write_list(&self, name: &str, text: &str) -> Result<PathBuf, SecretError> {
+        self.write(name, text.as_bytes())
+    }
+
     /// A new file `name` (never one already there), 0600, holding `bytes`.
     fn write(&self, name: &str, bytes: &[u8]) -> Result<PathBuf, SecretError> {
         let path = self.path.join(name);

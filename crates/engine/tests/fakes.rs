@@ -1135,3 +1135,42 @@ fn an_armed_preview_reads_for_preview_ms() {
     assert!(began.elapsed() >= std::time::Duration::from_millis(1500), "{:?}", began.elapsed());
     assert_eq!(s.inspect()["import"]["previewing"], Json::Null);
 }
+
+/// The fake `inspectFile` on a PostgreSQL connection says what a replace would do in the real
+/// `replaces` shape: a whole dump's objects, what of them exists, what refuses it, what it loses
+/// and its token; a file of rows' tables; an archive with `tables` picked names them in `picked`
+/// and lists only them; the armed case `replaceRefused` refuses with an outside view. On SQLite,
+/// and for a file that does not fit, none.
+#[cfg(feature = "fakes")]
+#[test]
+fn fake_inspect_file_says_what_a_replace_would_do() {
+    let mut s = sqlite(json!({}));
+    let path = |name: &str| std::env::temp_dir().join(name);
+    assert_eq!(run(&mut s, "database.inspectFile", json!({ "path": path("shop.sql") })).get("replaces"), None);
+
+    dbee_testkit::require_testdb!();
+    let mut s = connected_to(&common::pg14_target());
+    arm(&mut s, json!({}));
+    let whole = run(&mut s, "database.inspectFile", json!({ "path": path("shop.sql") }));
+    let r = &whole["replaces"];
+    for key in ["objects", "existed", "refused", "lost", "rowsOf", "triggers", "triggerCount", "token"] {
+        assert!(r.get(key).is_some(), "{key}: {whole}");
+    }
+    assert_eq!((&r["refused"], &r["lost"][0]["owner"], r.get("picked")), (&json!([]), &json!("app_owner"), None), "{whole}");
+    assert_eq!(r["token"].as_str().map(str::len), Some(16), "{whole}");
+
+    let picked = run(&mut s, "database.inspectFile", json!({ "path": path("shop.dump"), "tables": [{ "schema": "public", "table": "orders" }] }));
+    assert_eq!(picked["replaces"]["picked"], json!([{ "schema": "public", "table": "orders" }]), "{picked}");
+    assert_eq!(picked["replaces"]["objects"], json!(["public.orders"]), "{picked}");
+
+    arm(&mut s, json!({ "facts": "replaceRefused" }));
+    let refused = run(&mut s, "database.inspectFile", json!({ "path": path("shop.sql") }));
+    assert_eq!(refused["replaces"]["refused"][0]["name"], "order_summary", "{refused}");
+
+    arm(&mut s, json!({ "facts": "dataOnly" }));
+    let rows = run(&mut s, "database.inspectFile", json!({ "path": path("shop.sql") }));
+    assert_eq!((&rows["replaces"]["schema"], rows["replaces"].get("objects")), (&json!("public"), None), "{rows}");
+
+    arm(&mut s, json!({ "facts": "mismatch" }));
+    assert_eq!(run(&mut s, "database.inspectFile", json!({ "path": path("shop.sql") })).get("replaces"), None);
+}
