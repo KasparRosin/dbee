@@ -582,3 +582,38 @@ fn an_existing_database_name_is_left_as_it_was() {
         assert_eq!(dbee_testkit::mysql(server, &format!("SHOW TABLES FROM `{there}`")).unwrap(), "keep\n", "{}", server.name);
     }
 }
+
+/// `name` padded with `pad` to `chars` characters.
+fn padded(name: &str, pad: char, chars: usize) -> String {
+    let mut out = name.to_owned();
+    while out.chars().count() < chars {
+        out.push(pad);
+    }
+    out
+}
+
+/// MySQL and MariaDB take a database name of up to 64 characters, counted as characters: 63, 64,
+/// and 64 with two-byte letters among them (94 bytes) make the database; 65 is refused before
+/// anything runs.
+#[test]
+fn a_new_database_name_of_up_to_64_characters_is_taken() {
+    require_testdb!();
+    for server in servers() {
+        let mut s = on(server);
+        let (n, _made) = names(server, 3);
+        let wide = padded(&padded(&n[2], 'ä', n[2].chars().count() + 30), 'x', 64);
+        let taken = [padded(&n[0], 'x', 63), padded(&n[1], 'x', 64), wide];
+        let _drop = DropAtEnd::new(server, taken.iter().map(|n| format!("DATABASE IF EXISTS `{n}`")));
+        let path = file(&s, "named.sql");
+        std::fs::write(&path, mysqldump_file("CREATE TABLE t (a INT);\nINSERT INTO t VALUES (1);\n")).unwrap();
+        for name in &taken {
+            imported(&mut s, &path, name);
+            assert_eq!(dbee_testkit::mysql(server, &format!("SELECT a FROM `{name}`.t")).unwrap(), "1\n", "{}: {name}", server.name);
+        }
+        let over = padded(&n[0], 'x', 65);
+        let before = databases(server);
+        let e = import(&mut s, &path, &over).unwrap_err();
+        assert!(e.to_string().contains("`name` is 65 characters"), "{}: {e}", server.name);
+        assert_eq!(databases(server), before, "{}", server.name);
+    }
+}

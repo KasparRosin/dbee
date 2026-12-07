@@ -221,10 +221,11 @@ pub(crate) fn said(draft: &ImportDraft) -> Said {
         EncodingFound::NotUtf8 { line, .. } => Some(format!("`{file}` isn't UTF-8 (line {line}): choose its encoding.")),
         _ => None,
     };
-    let note = if !draft.needs_value.is_empty() {
-        Some((format!("{} {needs} from the file.", names(&draft.needs_value)), true))
-    } else if let Some(line) = &not_utf8 {
+    // A file whose header could not be read has no columns to choose from: its encoding first.
+    let note = if let Some(line) = &not_utf8 {
         Some((line.clone(), true))
+    } else if !draft.needs_value.is_empty() {
+        Some((format!("{} {needs} from the file.", names(&draft.needs_value)), true))
     } else if !matched && !draft.table_columns.is_empty() {
         Some(("No column matched by name: choose them above.".to_owned(), true))
     } else if !unused.is_empty() {
@@ -1571,6 +1572,20 @@ mod tests {
         j["encoding"] = json!({ "notUtf8": { "line": 3, "byte": 17 } });
         let s = said(&draft(j));
         assert_eq!(s.note, Some(("`prices.csv` isn't UTF-8 (line 3): choose its encoding.".to_owned(), true)));
+        assert_eq!(s.off.as_deref(), Some("Choose the file's encoding."));
+    }
+
+    /// Not UTF-8 in the header line: no file column was read, so a column that needs a value
+    /// cannot take one yet; the note asks for the encoding, not for a column.
+    #[test]
+    fn a_header_not_in_utf8_asks_for_the_encoding_before_any_column() {
+        let mut j = canned();
+        j["encoding"] = json!({ "notUtf8": { "line": 1, "byte": 8 } });
+        j["fileColumns"] = json!([]);
+        j["applied"] = json!([]);
+        j["needsValue"] = json!(["product"]);
+        let s = said(&draft(j));
+        assert_eq!(s.note, Some(("`prices.csv` isn't UTF-8 (line 1): choose its encoding.".to_owned(), true)));
         assert_eq!(s.off.as_deref(), Some("Choose the file's encoding."));
     }
 
