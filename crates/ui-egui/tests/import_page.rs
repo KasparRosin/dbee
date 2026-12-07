@@ -1029,3 +1029,96 @@ fn tab_brings_each_control_of_the_small_page_into_view() {
     let hidden: Vec<&(String, f64)> = seen.iter().filter(|(_, h)| *h < 24.0).collect();
     assert!(hidden.is_empty(), "out of view when focused: {hidden:?} (of {seen:?})");
 }
+
+/// The notices on the screen: the shown ones' tags and rects, and how many wait behind them.
+fn notices_on_screen(ui: &mut Ui) -> (Vec<(&'static str, egui::Rect)>, usize) {
+    let mut shown: Vec<(&'static str, egui::Rect)> = Vec::new();
+    for id in ["notice", "notice-2", "notice-3", "notices-waiting"] {
+        if ui.tag(id).is_some() {
+            shown.push((id, ui.drawn(id)));
+        }
+    }
+    let waiting = ui
+        .tag("notices-waiting")
+        .and_then(|t| t["value"].as_str().and_then(|s| s.split(' ').next()).and_then(|n| n.parse::<usize>().ok()))
+        .unwrap_or(0);
+    let toasts = shown.iter().filter(|(id, _)| *id != "notices-waiting").count();
+    (shown, toasts + waiting)
+}
+
+/// Five imports that fail (armed), each while another tab is in front, leave five notices that
+/// stay: three shown and "2 more waiting". Back on the import page, at 1280 × 800 and at
+/// 640 × 420, neither IMPORT nor CANCEL is under a notice, and a click on IMPORT starts the import.
+#[test]
+fn notices_that_stay_never_cover_the_import_pages_buttons() {
+    let db = dbee_testkit::require_testdb!();
+    for size in [egui::vec2(1280.0, 800.0), egui::vec2(640.0, 420.0)] {
+        let at = format!("{size:?}");
+        let mut ui = Ui::connected_in(db, size);
+        ui.open("shop", "orders");
+        ui.until("the page", |ui| ui.table()["loading"].is_null());
+        ui.execute("test.fakeTransfer", json!({ "preview": "table" }));
+        file_menu(&mut ui, "table.import");
+        ui.until("the import page", |ui| ui.tag("import-file").is_some());
+        let path = ui.home.home.join("prices.csv");
+        std::fs::write(&path, "id;product;price;valid_from;note\n1;Coffee;3,50;01.03.2026;house blend\n").unwrap();
+        ui.focus("import-file");
+        ui.ctrl("A");
+        ui.text(&path.display().to_string());
+        ui.key("Enter");
+        ui.until("the draft", |ui| ui.tag("import-grid").is_some() && ui.document()["import"]["previewing"].is_null());
+        let page = import_tabs(&mut ui)[0]["id"].clone();
+        let d = ui.document();
+        let other = d["tabs"].as_array().and_then(|t| t.iter().find(|t| t["id"] != page).map(|t| t["id"].clone())).unwrap_or_default();
+        ui.execute("test.fakeTransfer", json!({ "preview": "table", "ms": 600, "fail": { "code": "server", "afterMs": 400 } }));
+        ui.click("import-same-key-skip");
+        ui.frame();
+        for n in 1..=5 {
+            ui.execute("tab.activate", json!({ "tab": page }));
+            ui.until("the page's IMPORT on", |ui| enabled(ui, "import-run"));
+            // By the keyboard: what a click lands on is what the end of this test looks at.
+            ui.focus("import-run");
+            ui.key("Enter");
+            ui.frame();
+            ui.execute("tab.activate", json!({ "tab": other }));
+            ui.until(&format!("{at}: notice {n}"), |ui| notices_on_screen(ui).1 == n);
+        }
+        ui.execute("tab.activate", json!({ "tab": page }));
+        ui.until("the page's IMPORT on", |ui| enabled(ui, "import-run"));
+        ui.frame();
+        let (shown, all) = notices_on_screen(&mut ui);
+        assert_eq!(all, 5, "{at}: the five failures' notices stay: {shown:?}");
+        for button in ["import-run", "import-cancel"] {
+            let b = ui.drawn(button);
+            for (id, r) in &shown {
+                assert!(!r.intersects(b), "{at}: {id} {r:?} over {button} {b:?}");
+            }
+        }
+        ui.execute("test.fakeTransfer", json!({ "preview": "table", "ms": 2000, "stepMs": 2000 }));
+        ui.click("import-run");
+        ui.until(&format!("{at}: the import started by a click"), |ui| ui.value("import-run")["state"] == json!("running"));
+    }
+}
+
+/// Ctrl+W on the import page while its import runs (armed) asks about closing the tab, not
+/// about disconnecting: the sentence says closing the tab stops the import, and the button says
+/// CLOSE ANYWAY. Pressed, it closes the tab and stops the import; the connection stays open.
+#[test]
+fn closing_a_running_import_tab_asks_about_the_tab() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = page_with(db, json!("table"));
+    ui.execute("test.fakeTransfer", json!({ "preview": "table", "ms": 4000, "stepMs": 4000 }));
+    ui.click("import-same-key-skip");
+    ui.frame();
+    ui.click("import-run");
+    ui.until("running", |ui| ui.value("import-run")["state"] == json!("running"));
+    ui.ctrl("W");
+    ui.until("the question", |ui| ui.tag("dialog-ok").is_some());
+    assert_eq!(ui.value("dialog-text"), json!("An import from prices.csv is still running. Closing the tab stops it, and nothing is written."));
+    assert_eq!(ui.value("dialog-ok"), json!("Close anyway"));
+    assert!(ui.texts().iter().any(|(_, g)| g.text() == "Close anyway?"), "its title");
+    assert!(!ui.texts().iter().any(|(_, g)| g.text().contains("isconnect")), "no word of disconnecting");
+    ui.click("dialog-ok");
+    ui.until("the tab closed", |ui| import_tabs(ui).is_empty());
+    assert_eq!(ui.document()["screen"], json!("workspace"), "the connection stays open");
+}

@@ -259,8 +259,9 @@ fn cancel_while_it_runs_leaves_the_table_as_it_was() {
     assert_eq!(rows_of(&t, &made), before, "the table as it was");
 }
 
-/// The page's tab closed while its import runs: one question that names the import; CLOSE
-/// closes the page, stops the import, asks nothing more, and the table is as it was.
+/// The page's tab closed while its import runs: one question that names the import and says
+/// closing the tab stops it; CLOSE ANYWAY closes the page, stops the import, asks nothing more,
+/// and the table is as it was.
 #[test]
 fn closing_the_page_while_it_imports_asks_once() {
     let db = dbee_testkit::require_testdb!();
@@ -274,6 +275,8 @@ fn closing_the_page_while_it_imports_asks_once() {
     ui.until("the question", |ui| !ui.inspect()["dialog"].is_null());
     let text = ui.value("dialog-text");
     assert!(text.as_str().is_some_and(|t| t.contains("import")), "the import named: {text}");
+    assert!(text.as_str().is_some_and(|t| t.contains("Closing the tab stops it")), "closing the tab is what was asked: {text}");
+    assert_eq!(ui.value("dialog-ok"), json!("Close anyway"), "the button says what it does");
     assert_eq!(import_tabs(&mut ui).len(), 1, "nothing closed before the answer");
     ui.click("dialog-ok");
     ui.until("the page closed", |ui| {
