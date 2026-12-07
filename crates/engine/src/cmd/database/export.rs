@@ -539,13 +539,18 @@ pub(super) fn password_unfit() -> EngineError {
 /// (their schema is that database).
 pub(super) fn my_export(what: Option<&str>, tables: Option<Vec<dbee_core::TableRef>>) -> MyExport {
     MyExport {
-        what: match what {
-            Some("structure") => What::Structure,
-            Some("data") => What::Data,
-            _ => What::Both,
-        },
+        what: what_of(what),
         tables: tables.unwrap_or_default().into_iter().map(|t| t.name).collect(),
         leave_out: Vec::new(),
+    }
+}
+
+/// `what` as what an export dumps: `structure`, `data`, or else both.
+fn what_of(what: Option<&str>) -> What {
+    match what {
+        Some("structure") => What::Structure,
+        Some("data") => What::Data,
+        _ => What::Both,
     }
 }
 
@@ -553,11 +558,7 @@ pub(super) fn my_export(what: Option<&str>, tables: Option<Vec<dbee_core::TableR
 pub(super) fn pg_export(what: Option<&str>, format: Option<&str>, tables: Option<Vec<dbee_core::TableRef>>, keep_owners: bool) -> PgExport {
     PgExport {
         format: if format == Some("sql") { Format::Sql } else { Format::Archive },
-        what: match what {
-            Some("structure") => What::Structure,
-            Some("data") => What::Data,
-            _ => What::Both,
-        },
+        what: what_of(what),
         tables: tables.unwrap_or_default().into_iter().map(|t| (t.schema, t.name)).collect(),
         keep_owners,
         and_children: false,
