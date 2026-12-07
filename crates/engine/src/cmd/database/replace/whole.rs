@@ -57,7 +57,7 @@ use serde_json::json;
 
 use super::{Replace, column, lit, refused, rows};
 use crate::Json;
-use crate::cmd::database::import::{self, exec_failed, restore_failed, restore_start};
+use crate::cmd::database::import::{self, exec_failed, piped_failed, restore_failed, restore_start};
 use crate::cmd::database::inspect::read_failed;
 use crate::cmd::database::{Dependent, Gone, LeftOut, Lost, MadeBy, REPLACES_LISTED, gone_words};
 use crate::jobs::Stop;
@@ -222,11 +222,9 @@ pub(super) async fn run(plan: &Replace, facts: &Inspected, side: SideConnect, st
             if stop.is_set() && !gate.committing() {
                 return Err(cancelled().into());
             }
-            if let Some(failed) = tool.as_ref().and_then(|(_, ended, shown)| restore_failed(ended, shown)) {
-                return Err(failed);
-            }
             let made_by = facts.tool.as_ref().map(|(tool, version)| MadeBy { tool: tool.clone(), version: version.clone() }).unwrap_or_default();
-            return Err(exec_failed(e, &plan.path, made_by).into());
+            let (ended, shown) = tool.as_ref().map_or((None, ""), |(_, ended, shown)| (Some(&**ended), shown.as_str()));
+            return Err(piped_failed(e, ended, shown, &plan.path, made_by));
         }
     };
     conn.close().await;

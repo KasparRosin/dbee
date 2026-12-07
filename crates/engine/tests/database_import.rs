@@ -2876,6 +2876,12 @@ fn whatever_befalls_either_pg_restore_run_the_database_stays_as_it_was() {
             "dumpRefused",
             0,
         ),
+        (
+            "second names more, then sleeps",
+            "if [ $n = 1 ]; then cat \"$d/first.sql\"; exit 0; fi\necho $$ > \"$d/pid\"\nsed 's/^CREATE TABLE sc.c /DROP TABLE IF EXISTS keep.k;\\nCREATE TABLE sc.c /' \"$d/first.sql\"\nexec sleep 60\n".to_owned(),
+            "dumpRefused",
+            0,
+        ),
         ("first fails", format!("{half}\necho 'pg_restore: error: bad block' >&2\nexit 1\n"), "toolFailed", 0),
         ("first killed", format!("{half}\nkill -9 $$\n"), "toolFailed", 0),
         ("first cancelled", format!("{half}\nexec sleep 60\n"), "cancelled", 1),
@@ -2906,6 +2912,7 @@ fn whatever_befalls_either_pg_restore_run_the_database_stays_as_it_was() {
         for (what, script, code, cancel_at) in &cases {
             let tools = counting_restore(server, &archive, script);
             let mut s = stub_session(server, &src, tools.clone(), &home);
+            let began = std::time::Instant::now();
             let job = started(&mut s, json!({ "path": archive, "into": "replace", "confirmed": token }));
             if *cancel_at > 0 {
                 runs_reach(&tools, *cancel_at);
@@ -2919,6 +2926,17 @@ fn whatever_befalls_either_pg_restore_run_the_database_stays_as_it_was() {
                 let e = s.wait(job, T).unwrap_err();
                 assert_eq!(e.code(), *code, "{} {what}: {e} {}", server.name, e.data());
             }
+            // A stand-in that keeps its output open after the statement dbee refuses: the refusal
+            // answers at once, and the tool does not outlive it.
+            if let Ok(pid) = std::fs::read_to_string(tools.join("pid")) {
+                assert!(began.elapsed() < std::time::Duration::from_secs(10), "{} {what}: the refusal waited for the tool", server.name);
+                let proc = PathBuf::from(format!("/proc/{}", pid.trim()));
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                while proc.exists() {
+                    assert!(std::time::Instant::now() < deadline, "{} {what}: the tool still runs", server.name);
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+            }
             assert_eq!(whole_of(server, &src), before, "{} {what}", server.name);
             assert_eq!(replacing(&s), None, "{} {what}", server.name);
             assert_eq!(s.inspect()["transfers"], json!([]), "{} {what}", server.name);
@@ -2929,6 +2947,36 @@ fn whatever_befalls_either_pg_restore_run_the_database_stays_as_it_was() {
             .unwrap_or_else(|e| panic!("{}: {e} [{}] {}", server.name, e.code(), e.data()));
         assert_eq!(std::fs::read_to_string(tools.join("count")).unwrap().trim(), "2", "{}", server.name);
         assert_eq!(whole_of(server, &src), dumped, "{}", server.name);
+    }
+}
+
+/// The server's error on a statement of an archive answers the import, though `pg_restore`, still
+/// writing the rows after it when dbee stops the run and ends it, has died by then: the user reads
+/// what the server said, not that the tool failed.
+#[test]
+fn the_servers_error_answers_though_pg_restore_was_ended_after_it() {
+    require_testdb!();
+    for server in [pg14(), pgnew()] {
+        let ghost = dbee_testkit::unique("m4_ghost");
+        let _role = DropAtEnd::new(server, [format!("ROLE IF EXISTS \"{ghost}\"")]);
+        dbee_testkit::psql(server, &format!("CREATE ROLE \"{ghost}\"")).unwrap_or_else(|e| panic!("{}: {e}", server.name));
+        let setup = [
+            "CREATE SCHEMA sc".to_owned(),
+            "CREATE TABLE sc.big (a int, t text)".to_owned(),
+            format!("ALTER TABLE sc.big OWNER TO \"{ghost}\""),
+            "INSERT INTO sc.big SELECT g, repeat('x', 100) FROM generate_series(1, 300000) g".to_owned(),
+        ];
+        let (mut s, src, _gone) = source_database(server, &setup);
+        let path = file(&s, &format!("ghost-{}.dump", server.name));
+        pg_dump_sc(server, &src, &path, &["-Fc"]);
+        psql_on(server, &src, "ALTER TABLE sc.big OWNER TO postgres");
+        dbee_testkit::psql(server, &format!("DROP ROLE \"{ghost}\"")).unwrap_or_else(|e| panic!("{}: {e}", server.name));
+        let (name, _one, _drop) = new_database(server);
+        let e = import_err(&mut s, json!({ "path": path, "into": "new", "name": name, "keepOwners": true }));
+        assert_eq!(e.code(), "server", "{}: {e} {}", server.name, e.data());
+        assert_eq!(e.data()["serverCode"], "42704", "{}: {}", server.name, e.data());
+        assert!(e.to_string().contains(&ghost), "{}: {e}", server.name);
+        assert_eq!(s.inspect()["transfers"], json!([]), "{}", server.name);
     }
 }
 

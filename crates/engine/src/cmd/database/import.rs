@@ -417,6 +417,17 @@ pub(super) fn restore_failed(ended: &Mutex<Option<Ended>>, shown: &str) -> Optio
     Some(super::export::tool_failed(&ended, shown.to_owned()))
 }
 
+/// The failure of a run whose SQL `pg_restore` wrote (`ended`, the tool's end; `None` for a file
+/// read directly). The tool's failure answers only when the run stopped on the tool's output
+/// itself (its error, its early end): a refusal, the server's error or the connection's is the
+/// answer even when the tool, ended at once after it, has died since.
+pub(super) fn piped_failed(e: ExecError, ended: Option<&Mutex<Option<Ended>>>, shown: &str, path: &std::path::Path, made_by: MadeBy) -> Failed {
+    if let Some(failed) = ended.and_then(|ended| restore_failed(ended, shown)) {
+        return failed;
+    }
+    exec_failed(e, path, made_by).into()
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn into_new(
     plan: &NewDatabase,
@@ -486,10 +497,7 @@ async fn into_new(
             if stop.is_set() && !gate.committing() {
                 return Err(cancelled().into());
             }
-            if let Some(failed) = ended.and_then(|e| restore_failed(&e, &shown)) {
-                return Err(failed);
-            }
-            return Err(exec_failed(e, &plan.path, MadeBy { tool: "pg_dump".into(), version: None }).into());
+            return Err(piped_failed(e, ended.as_deref(), &shown, &plan.path, MadeBy { tool: "pg_dump".into(), version: None }));
         }
     };
     if restore.is_none() {
@@ -596,5 +604,44 @@ pub(super) fn exec_failed(e: ExecError, path: &std::path::Path, made_by: MadeBy)
         ExecError::CommitUnknown(error) => {
             db_failed(&DbError::Other(format!("the connection failed during COMMIT, so whether the import committed is unknown: {error}")))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    use dbee_dump::exec::ExecError;
+    use dbee_dump::run::{Ended, Exit};
+
+    use super::super::MadeBy;
+
+    /// A `pg_restore` that a signal ended.
+    fn killed() -> Mutex<Option<Ended>> {
+        Mutex::new(Some(Ended {
+            tool: "pg_restore".into(),
+            exit: Exit::Signal(9),
+            lines: Vec::new(),
+            dropped: 0,
+            cancelled: true,
+            elapsed: Duration::from_millis(5),
+        }))
+    }
+
+    fn code(e: ExecError, ended: Option<&Mutex<Option<Ended>>>) -> &'static str {
+        super::piped_failed(e, ended, "pg_restore -f - a.dump", std::path::Path::new("/a.dump"), MadeBy::default()).0.0.code()
+    }
+
+    /// dbee's refusal of a statement answers though the tool, ended after it, has died by then;
+    /// the tool's death answers when the run stopped on reading its output.
+    #[test]
+    fn dbees_verdict_wins_over_the_death_of_the_tool_it_ended() {
+        let refused = || ExecError::Refused { why: "names an object the first run did not".into(), line: 7, statement: "DROP TABLE keep.k".into() };
+        assert_eq!(code(refused(), Some(&killed())), "dumpRefused");
+        assert_eq!(code(refused(), None), "dumpRefused");
+        assert_eq!(code(ExecError::Read("pg_restore failed".into()), Some(&killed())), "toolFailed");
+        assert_eq!(code(ExecError::Incomplete, Some(&killed())), "toolFailed");
+        assert_eq!(code(ExecError::Read("pg_restore failed".into()), Some(&Mutex::new(None))), "file");
     }
 }
