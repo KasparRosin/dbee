@@ -68,8 +68,34 @@ fn with_target(sqlite3: &Path, target: &str) -> (TestSession, PathBuf, PathBuf) 
     (s, db, dump)
 }
 
+/// A replace of the open database by `path`, confirmed with the token of an inspection made
+/// just before it.
 fn replace(s: &mut TestSession, path: &Path) -> Result<Json, EngineError> {
-    s.run_blocking("database.import", json!({ "path": path, "into": "replace" }), T)
+    let token = token_of(s, path);
+    s.run_blocking("database.import", json!({ "path": path, "into": "replace", "confirmed": token }), T)
+}
+
+/// The token `database.inspectFile` answers for `path` now (`null` when it answers none).
+fn token_of(s: &mut TestSession, path: &Path) -> Json {
+    s.run_blocking("database.inspectFile", json!({ "path": path }), T).map_or(Json::Null, |f| f["replaces"]["token"].clone())
+}
+
+/// A replace without the token of an inspection, or with an empty one, is refused as
+/// `inspectFirst` before anything runs: the database is as it was.
+#[test]
+fn a_replace_without_an_inspection_s_token_is_refused() {
+    let sqlite3 = dbee_testkit::require_tool!(dbee_testkit::on_path("sqlite3"), "sqlite3");
+    let (mut s, db, dump) = with_target(&sqlite3, TARGET);
+    let before = content(&sqlite3, &db);
+    for params in [json!({ "path": dump, "into": "replace" }), json!({ "path": dump, "into": "replace", "confirmed": "" })] {
+        let e = match s.execute("database.import", params.clone()) {
+            Err(e) => e,
+            Ok(dbee_engine::Outcome::Started(job)) => s.wait(job, T).expect_err("a replace without a token ran"),
+            Ok(other) => panic!("{params}: {other:?}"),
+        };
+        assert_eq!((e.code(), &e.data()["whatToDo"]["code"]), ("replaceRefused", &json!("inspectFirst")), "{params}: {e} {}", e.data());
+        assert_eq!(content(&sqlite3, &db), before, "{params}");
+    }
 }
 
 fn names(v: &Json) -> Vec<String> {
@@ -342,7 +368,8 @@ fn a_cancelled_replace_leaves_the_database_as_it_was() {
     let (mut s, db, dump) = with_target(&sqlite3, TARGET);
     let before = content(&sqlite3, &db);
     let long = long_dump(&dump, 400_000);
-    let job = match s.execute("database.import", json!({ "path": long, "into": "replace" })) {
+    let token = token_of(&mut s, &long);
+    let job = match s.execute("database.import", json!({ "path": long, "into": "replace", "confirmed": token })) {
         Ok(dbee_engine::Outcome::Started(job)) => job,
         other => panic!("not started: {other:?}"),
     };
@@ -366,7 +393,8 @@ fn child_of_the_kill_test() {
     let id =
         save(&mut s, ConnectionConfig { name: "target".into(), kind: DbKind::Sqlite, file: Some(db.into()), ..ConnectionConfig::default() }, None);
     open(&mut s, json!({ "id": id }));
-    let _ = s.run_blocking("database.import", json!({ "path": dump, "into": "replace" }), std::time::Duration::from_secs(300));
+    let token = token_of(&mut s, &dump);
+    let _ = s.run_blocking("database.import", json!({ "path": dump, "into": "replace", "confirmed": token }), std::time::Duration::from_secs(300));
 }
 
 /// dbee killed while the replace writes: the next open of the file finds the database as it was
