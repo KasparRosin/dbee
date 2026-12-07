@@ -1200,7 +1200,10 @@ const PIXEL: f32 = 1.0;
 /// Whether `rect` lies whole in the part of `ui` the user sees, to within [`PIXEL`]: a sizing
 /// pass, which draws nothing, never counts, nor does a part of no height.
 fn seen(ui: &egui::Ui, rect: egui::Rect) -> bool {
-    rect.height() >= 1.0 && !ui.is_sizing_pass() && ui.is_visible() && ui.clip_rect().intersect(ui.ctx().content_rect()).expand(PIXEL).contains_rect(rect)
+    rect.height() >= 1.0
+        && !ui.is_sizing_pass()
+        && ui.is_visible()
+        && ui.clip_rect().intersect(ui.ctx().content_rect()).expand(PIXEL).contains_rect(rect)
 }
 
 /// Scrolls the dialog's body so that `whole` is in view with a gap below it, and as much above it
