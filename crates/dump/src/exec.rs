@@ -730,9 +730,12 @@ impl Runner<'_> {
             self.batch.push(text, st.line, head);
             return Ok(());
         }
+        let own = self.sqlite_own(&text);
         let conn = self.conn;
         let done = conn.import_statement(&text).await.map_err(|e| self.db_error(Some(st.line), head.clone(), e))?;
-        self.rows(done.rows_affected.unwrap_or(0));
+        if !own {
+            self.rows(done.rows_affected.unwrap_or(0));
+        }
         if self.dialect == Dialect::MySql {
             if let Some(no_escapes) = done.no_backslash_escapes {
                 if no_escapes && let Err(why) = self.filter.session("NO_BACKSLASH_ESCAPES", &[]) {
@@ -764,8 +767,26 @@ impl Runner<'_> {
             return Err(ExecError::Charset { line, charset });
         }
         let has = |flag: &str| mode.split(',').any(|m| m.trim() == flag);
-        self.split.set_reading(Reading { backslash_escapes: !has("NO_BACKSLASH_ESCAPES"), ansi_quotes: has("ANSI_QUOTES") });
-        Ok(())
+        self.split.set_reading(Reading { backslash_escapes: !has("NO_BACKSLASH_ESCAPES"), ansi_quotes: has("ANSI_QUOTES") }    /// A SQLite statement that writes SQLite's own tables, as a dump's `DELETE FROM
+    /// sqlite_sequence`, `INSERT INTO sqlite_stat1 …` and `ANALYZE sqlite_schema` do: its rows are
+    /// none of the file's tables', so they are not counted. Read from the statement's first words
+    /// (the splitter's names are dotted names only).
+    fn sqlite_own(&self, text: &[u8]) -> bool {
+        if self.dialect != Dialect::Sqlite {
+            return false;
+        }
+        let head = String::from_utf8_lossy(text.get(..64).unwrap_or(text));
+        let words: Vec<&str> = head.split_whitespace().take(3).collect();
+        let is = |w: &str, k: &str| w.eq_ignore_ascii_case(k);
+        let name = match words.as_slice() {
+            &[verb, to, name, ..] if (is(verb, "INSERT") && is(to, "INTO")) || (is(verb, "DELETE") && is(to, "FROM")) => name,
+            &[verb, name, ..] if is(verb, "ANALYZE") => name,
+            _ => return false,
+        };
+        name.trim_start_matches(['"', '`', '[']).get(..7).is_some_and(|h| h.eq_ignore_ascii_case("sqlite_"))
+    }
+
+case("sqlite_")))
     }
 
     fn rows(&mut self, n: u64) {
