@@ -17,6 +17,8 @@ pub enum Kind {
     Date,
     /// Dates, some with a time.
     Timestamp,
+    /// Dates with a time, some with a zone (`Z` or an offset after the time).
+    TimestampZone,
     /// JSON objects and arrays.
     Json,
     /// Anything else, and a column with no value but NULL.
@@ -43,6 +45,8 @@ pub struct Infer {
     boolean: bool,
     date: bool,
     timestamp: bool,
+    /// A timestamp seen has a zone after its time.
+    zoned: bool,
     json: bool,
     max_chars: usize,
     values: u64,
@@ -51,7 +55,19 @@ pub struct Infer {
 
 impl Infer {
     pub fn new(read_as: ReadAs) -> Infer {
-        Infer { read_as, integer: true, decimal: true, boolean: true, date: true, timestamp: true, json: true, max_chars: 0, values: 0, nulls: 0 }
+        Infer {
+            read_as,
+            integer: true,
+            decimal: true,
+            boolean: true,
+            date: true,
+            timestamp: true,
+            zoned: false,
+            json: true,
+            max_chars: 0,
+            values: 0,
+            nulls: 0,
+        }
     }
 
     pub fn add(&mut self, value: &RawValue) {
@@ -74,6 +90,7 @@ impl Infer {
         let is_json = matches!(value, RawValue::Json(_));
         let n = match value {
             RawValue::Number(n) => Some(n.clone()),
+            RawValue::Text(t) if written_as_text(t) => None,
             RawValue::Text(t) => number(t, self.read_as.decimal).ok(),
             _ => None,
         };
@@ -85,6 +102,7 @@ impl Infer {
             _ => None,
         };
         self.timestamp &= iso.is_some();
+        self.zoned |= iso.as_deref().is_some_and(has_zone);
         self.date &= iso.as_deref().is_some_and(|d| d.trim().len() == 10);
         self.json &= is_json;
     }
@@ -100,6 +118,8 @@ impl Infer {
             Kind::Bool
         } else if self.date {
             Kind::Date
+        } else if self.timestamp && self.zoned {
+            Kind::TimestampZone
         } else if self.timestamp {
             Kind::Timestamp
         } else if self.json {
@@ -108,6 +128,48 @@ impl Infer {
             Kind::Text
         };
         ColumnGuess { kind, max_chars: self.max_chars, values: self.values, nulls: self.nulls }
+    }
+}
+
+/// A number a number column would not keep as written: a `0` before another digit (`007`, a
+/// postal code, an account number) or a `+` (`+3725551234`, a phone number). Its column is text.
+fn written_as_text(text: &str) -> bool {
+    let t = text.trim();
+    let unsigned = t.strip_prefix('-').unwrap_or(t);
+    t.starts_with('+') || (unsigned.starts_with('0') && unsigned.as_bytes().get(1).is_some_and(u8::is_ascii_digit))
+}
+
+/// An ISO date and time ([`is_iso_date`]) whose time (`HH:MM`, seconds and a fraction optional)
+/// ends in a zone and nothing else: `Z`, or an offset (`+05:30`, `-0500`, `+05`), one space before
+/// it allowed.
+fn has_zone(text: &str) -> bool {
+    let b = text.trim().as_bytes().get(11..).unwrap_or_default();
+    let digits = |b: &[u8], n: usize| b.len() >= n && b.iter().take(n).all(u8::is_ascii_digit);
+    if !(digits(b, 2) && b.get(2) == Some(&b':') && digits(b.get(3..).unwrap_or_default(), 2)) {
+        return false;
+    }
+    let mut at = 5;
+    if b.get(at) == Some(&b':') && digits(b.get(at + 1..).unwrap_or_default(), 2) {
+        at += 3;
+        if b.get(at) == Some(&b'.') {
+            at += 1;
+            while b.get(at).is_some_and(u8::is_ascii_digit) {
+                at += 1;
+            }
+        }
+    }
+    let mut zone = b.get(at..).unwrap_or_default();
+    if let Some(rest) = zone.strip_prefix(b" ") {
+        zone = rest;
+    }
+    match zone {
+        [b'Z' | b'z'] => true,
+        [b'+' | b'-', h1, h2, rest @ ..] if h1.is_ascii_digit() && h2.is_ascii_digit() => match rest {
+            [] => true,
+            [b':', m1, m2] | [m1, m2] => m1.is_ascii_digit() && m2.is_ascii_digit(),
+            _ => false,
+        },
+        _ => false,
     }
 }
 
@@ -154,6 +216,18 @@ mod tests {
         assert_eq!(guess(&[RawValue::Bool(true), RawValue::Null], point), Kind::Bool);
         assert_eq!(guess(&texts(&["01.03.2026", "28.02.2026"]), comma), Kind::Date);
         assert_eq!(guess(&texts(&["01.03.2026", "28.02.2026 13:45"]), comma), Kind::Timestamp);
+        // A time with `Z` or an offset after it: the instant is kept only with its zone.
+        let iso = ReadAs { decimal: Decimal::Point, dates: DateOrder::Ymd };
+        assert_eq!(guess(&texts(&["2026-03-01T10:00:00Z", "2026-03-01T10:00:00-05:00"]), iso), Kind::TimestampZone);
+        assert_eq!(guess(&texts(&["2026-03-01 10:00:00", "2026-03-01T10:00:00+0530"]), iso), Kind::TimestampZone);
+        assert_eq!(guess(&texts(&["2026-03-01 10:00:00", "2026-03-02"]), iso), Kind::Timestamp);
+        // A `+` or `-` that is not an offset right after the time is no zone.
+        for v in ["2024-01-02 10:00 - note", "2024-01-02 - 2024-01-05", "2024-01-02T10:00:00 -", "2024-01-02 10:00-x", "2024-01-02 Z"] {
+            assert_ne!(guess(&texts(&[v]), iso), Kind::TimestampZone, "{v}");
+        }
+        for v in ["2026-03-01 10:00:00 +05:00", "2026-03-01T10:00:00.5-05", "2026-03-01T10:00z", "2026-03-01 10:00:00.123456+0530"] {
+            assert_eq!(guess(&texts(&[v]), iso), Kind::TimestampZone, "{v}");
+        }
         assert_eq!(guess(&texts(&["31.02.2026"]), comma), Kind::Text, "no such day");
         assert_eq!(guess(&texts(&["2026-03-01"]), point), Kind::Date);
         assert_eq!(guess(&[RawValue::Json("{\"a\": 1}".into()), RawValue::Json("[]".into())], point), Kind::Json);
@@ -165,6 +239,18 @@ mod tests {
             i.add(&v);
         }
         assert_eq!(i.guess(), ColumnGuess { kind: Kind::Text, max_chars: 5, values: 2, nulls: 1 });
+    }
+
+    /// A number written with a leading zero or a plus sign (a postal code, an account number, a
+    /// phone number) is text: a number column would drop the zeros and the sign.
+    #[test]
+    fn leading_zeros_and_a_plus_keep_a_column_text() {
+        let point = ReadAs::default();
+        assert_eq!(guess(&texts(&["007", "123"]), point), Kind::Text);
+        assert_eq!(guess(&texts(&["+3725551234"]), point), Kind::Text);
+        assert_eq!(guess(&texts(&["-01.5"]), point), Kind::Text);
+        assert_eq!(guess(&texts(&["0", "0.5", "-0.25", "10"]), point), Kind::Decimal);
+        assert_eq!(guess(&texts(&["0", "10", "-3"]), point), Kind::Integer);
     }
 
     proptest! {

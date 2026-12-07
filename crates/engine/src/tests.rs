@@ -1764,6 +1764,7 @@ fn known_causes_serialize_as_before() {
         (Cause::DiskFull, "diskFull"),
         (Cause::RoleMissing, "roleMissing"),
         (Cause::DefinerMissing, "definerMissing"),
+        (Cause::DefinerNotAllowed, "definerNotAllowed"),
         (Cause::LockTimeout, "lockTimeout"),
         (Cause::ArchiveTooNew, "archiveTooNew"),
         (Cause::AuthPlugin, "authPlugin"),

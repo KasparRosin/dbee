@@ -293,6 +293,7 @@ pub fn classify_server(e: &ServerError) -> Option<Classified> {
         "40P01" | "1213" => found(Cause::Deadlock, None),
         "1205" => found(Cause::LockTimeout, None),
         "1449" => found(Cause::DefinerMissing, between(m, "definer (", ')')),
+        "1227" => found(Cause::DefinerNotAllowed, None),
         "1193" => found(Cause::OlderTarget, between(m, "variable '", '\'')),
         _ => None,
     }
@@ -889,6 +890,11 @@ mod tests {
             ("1213", "Deadlock found when trying to get lock; try restarting transaction", Some((Cause::Deadlock, None))),
             ("1205", "Lock wait timeout exceeded; try restarting transaction", Some((Cause::LockTimeout, None))),
             ("1449", "The user specified as a definer ('app'@'%') does not exist", Some((Cause::DefinerMissing, Some("'app'@'%'")))),
+            (
+                "1227",
+                "Access denied; you need (at least one of) the SUPER or SET_USER_ID privilege(s) for this operation",
+                Some((Cause::DefinerNotAllowed, None)),
+            ),
             ("1193", "Unknown system variable 'transaction_isolation'", Some((Cause::OlderTarget, Some("transaction_isolation")))),
             ("42601", "syntax error at or near \"role \"x\" does not exist\"", None),
         ];

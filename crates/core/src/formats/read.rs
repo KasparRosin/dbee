@@ -85,14 +85,21 @@ pub enum ReadErrorKind {
     TooDeep { max: usize },
     /// A CSV record whose field count is not the header's.
     Ragged { expected: usize, found: usize },
-    /// A quoted CSV field still open at the end of the file.
+    /// A quoted CSV field still open at the end of the file, opened on the file's last line: the
+    /// file was cut.
     OpenQuote,
+    /// A quoted CSV field still open at the end of the file, with whole lines after its quote: a
+    /// quote that is never closed, not a cut file.
+    UnclosedQuote,
     /// Text after a CSV field's closing quote, before the delimiter.
     AfterQuote,
     /// A JSON object that has the same key twice.
     DuplicateKey(String),
     /// A JSON record that is not an object.
     NotAnObject,
+    /// A JSON record with a key that the records read to find the file's columns do not have:
+    /// no column takes its value.
+    UnknownKey(String),
     /// Text that is not JSON where JSON was due (what was expected).
     Syntax(&'static str),
 }
@@ -136,9 +143,15 @@ impl fmt::Display for ReadError {
             K::TooDeep { max } => write!(f, "a value is nested more than {max} levels deep")?,
             K::Ragged { expected, found } => write!(f, "the row has {found} fields, where the header has {expected}")?,
             K::OpenQuote => f.write_str("the file ends in the middle of a quoted value that starts here: it was cut")?,
+            K::UnclosedQuote => f.write_str("a quoted value that starts here is not closed before the end of the file")?,
             K::AfterQuote => f.write_str("a quoted field has text after its closing quote")?,
             K::DuplicateKey(k) => write!(f, "the object has the key {k:?} twice")?,
             K::NotAnObject => f.write_str("the row is not a JSON object")?,
+            K::UnknownKey(k) => write!(
+                f,
+                "the object has the key {k:?}, which the part of the file read to find its columns does not have, so its values would be lost: \
+                 give that key a value or null in the file's first object, and preview the file again"
+            )?,
             K::Syntax(want) => write!(f, "{want} was expected")?,
         }
         match self.row {
@@ -173,6 +186,8 @@ pub(crate) struct Input<R> {
     utf8: (u8, u8, u8),
     /// Where the character being taken started (its line and byte).
     started: (u64, u64),
+    /// A character of more than one byte was taken: the text is UTF-8 beyond ASCII.
+    wide: bool,
     /// The file started with a UTF-8 byte order mark.
     bom: bool,
 }
@@ -190,6 +205,7 @@ impl<R: Read> Input<R> {
             byte: 1,
             utf8: (0, 0, 0),
             started: (1, 1),
+            wide: false,
             bom: false,
         };
         // The marks are 2 or 3 bytes: fill until 3 are there or the file ends.
@@ -270,10 +286,15 @@ impl<R: Read> Input<R> {
 
     /// Takes the next byte; `None` at the end of the file. A byte that breaks UTF-8 is
     /// [`ReadErrorKind::NotUtf8`] at its place; a character the file's end cuts is
-    /// [`ReadErrorKind::Cut`] where it starts.
+    /// [`ReadErrorKind::Cut`] where it starts, when the file held a character of more than one
+    /// byte before it (else its first byte may as well be a letter of another encoding, such as
+    /// Windows-1252's é: [`ReadErrorKind::NotUtf8`]).
     pub(crate) fn next(&mut self, row: Option<u64>) -> Result<Option<u8>, ReadError> {
         let Some(b) = self.peek()? else {
             if self.utf8.0 > 0 {
+                if !self.wide {
+                    return Err(self.not_utf8(row));
+                }
                 let (line, byte) = self.started;
                 return Err(ReadError { row, line, byte, kind: ReadErrorKind::Cut("UTF-8") });
             }
@@ -313,6 +334,7 @@ impl<R: Read> Input<R> {
                 return Err(());
             }
             self.utf8 = (left - 1, 0x80, 0xBF);
+            self.wide |= left == 1;
             return Ok(());
         }
         self.utf8 = match b {
@@ -393,10 +415,15 @@ mod tests {
             for bad in [&b"\xC0\xAF"[..], b"\xED\xA0\x80", b"\xF4\x90\x80\x80", b"\xE2\x82x", b"\x80", b"\xF8"] {
                 assert_eq!(all(bad, step).unwrap_err().kind, ReadErrorKind::NotUtf8, "{bad:?}");
             }
-            // A character the file's end cuts, where it starts: the file was cut.
-            for cut in [&b"ab\nc\xC3"[..], b"ab\nc\xE2\x82", b"ab\nc\xF0\x9F\x90"] {
+            // A character the file's end cuts, where it starts, in a file that holds UTF-8 letters
+            // before it: the file was cut. Without one before it, the last byte may as well be a
+            // letter of another encoding: a byte that is not UTF-8.
+            for cut in [&b"\xC3\xA9b\nc\xC3"[..], b"\xC3\xA9b\nc\xE2\x82", b"\xC3\xA9b\nc\xF0\x9F\x90"] {
                 let e = all(cut, step).unwrap_err();
                 assert_eq!((e.line, e.byte, e.kind), (2, 2, ReadErrorKind::Cut("UTF-8")), "{cut:?} step {step}");
+                let ascii = [&b"ab"[..], cut.get(2..).unwrap()].concat();
+                let e = all(&ascii, step).unwrap_err();
+                assert_eq!((e.line, e.byte, e.kind), (2, 2, ReadErrorKind::NotUtf8), "{ascii:?} step {step}");
                 // The same bytes and one more character: not cut, a wrong byte.
                 let more = [cut, b"x"].concat();
                 assert_eq!(all(&more, step).unwrap_err().kind, ReadErrorKind::NotUtf8, "{more:?} step {step}");

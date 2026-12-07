@@ -924,3 +924,18 @@ fn past_the_compared_rows_the_refusal_counts_before_and_after_and_inspect_says_i
     assert_eq!(r["blocked"]["code"], "fixForeignKeys", "{r}");
     assert!(r["blocked"]["message"].as_str().unwrap().starts_with("10001 rows of this database reference nothing"), "{r}");
 }
+
+/// An FTS5 table's shadow tables (`f_data`, `f_idx`, …) are made by its `CREATE VIRTUAL TABLE`,
+/// not by a statement of the file: a file that makes every table of the database, an FTS5 table
+/// among them, sets the database's `user_version`.
+#[test]
+fn a_file_that_makes_an_fts5_table_and_every_other_sets_the_user_version() {
+    let sqlite3 = dbee_testkit::require_tool!(dbee_testkit::on_path("sqlite3"), "sqlite3");
+    let (mut s, db, _) = with_target(&sqlite3, "CREATE VIRTUAL TABLE f USING fts5(body); INSERT INTO f VALUES('hello'); PRAGMA user_version=3;");
+    let file = db.parent().unwrap().join("fts_uv.sql");
+    std::fs::write(&file, "PRAGMA foreign_keys=OFF;\nBEGIN TRANSACTION;\nCREATE VIRTUAL TABLE f USING fts5(body);\nINSERT INTO f VALUES('bye');\nPRAGMA user_version=5;\nCOMMIT;\n").unwrap();
+    let done = replace(&mut s, &file).unwrap_or_else(|e| panic!("{e} [{}] {}", e.code(), e.data()));
+    assert_eq!(shell(&sqlite3, &db, "PRAGMA user_version"), "5\n", "{done}");
+    assert!(!done["warnings"].to_string().contains("settingDropped"), "{done}");
+    assert_eq!(shell(&sqlite3, &db, "SELECT body FROM f"), "bye\n");
+}

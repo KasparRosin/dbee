@@ -422,9 +422,11 @@ async fn inside(
     }))
 }
 
-/// Every object of the database but SQLite's own, as `sqlite_schema` lists them.
+/// Every object of the database but SQLite's own and a virtual table's shadow tables (which its
+/// `CREATE VIRTUAL TABLE` makes and its drop takes along), as `sqlite_schema` lists them.
 async fn objects(conn: &dyn Connection) -> Result<Vec<Object>, EngineError> {
-    let sql = "SELECT type, name, tbl_name FROM main.sqlite_schema WHERE name NOT LIKE 'sqlite\\_%' ESCAPE '\\'";
+    let sql = "SELECT type, name, tbl_name FROM main.sqlite_schema WHERE name NOT LIKE 'sqlite\\_%' ESCAPE '\\' \
+               AND name NOT IN (SELECT name FROM pragma_table_list WHERE schema = 'main' AND type = 'shadow')";
     Ok(rows_up_to(conn, sql, OBJECTS_READ)
         .await?
         .into_iter()

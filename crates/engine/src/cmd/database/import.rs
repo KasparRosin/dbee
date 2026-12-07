@@ -20,7 +20,7 @@ use dbee_dump::command::ToolCommand;
 use dbee_dump::exec::{self, Exec, ExecError, PostgresFilter};
 use dbee_dump::inspect::{self, Inspected, Kind};
 use dbee_dump::pick::Picked;
-use dbee_dump::run::{self as tool_run, Canceller, Ended, Running};
+use dbee_dump::run::{self as tool_run, Canceller, Cause, Ended, Running};
 use dbee_dump::secrets::RunDir;
 use dbee_dump::tls::Via;
 use dbee_dump::tools::{ArchiveFormat, Found, Need, search};
@@ -121,11 +121,13 @@ async fn run(plan: NewDatabase, control: SideConnect, target: SideConnect, stop:
         _ => None,
     };
     let control = control.open(Purpose::Browse, stop).await.map_err(|e| db_failed(&e.into_db_error()))?;
-    let made = format!("CREATE DATABASE {}", quoted(&plan.name));
+    // From `template0`, as a restore wants: `template1` may hold objects and settings of its own.
+    let made = format!("CREATE DATABASE {} TEMPLATE template0", quoted(&plan.name));
     control.run_untyped(&made, QUERY_LIMITS).await.map_err(|e| db_failed(&e))?;
     let ran = into_new(&plan, &facts, maker, restore, picked.as_ref(), target, stop, progress).await;
     match ran {
         Ok(done) => Ok(done),
+        Err(e) if !drops_new(&e) => Err(e),
         Err(mut e) => {
             progress.set_step(Some(Step::Cleaning));
             // The import's own connection is ended by now; a session still on the database
@@ -422,14 +424,14 @@ async fn into_new(
                 c.cancel();
             }
             // A cancel kills the tool, which then ends the output early or fails: that is the
-            // cancel, not the file or the tool failing.
-            if stop.is_set() {
+            // cancel, not the file or the tool failing. A COMMIT already sent is not cancelled.
+            if stop.is_set() && !matches!(e, ExecError::CommitUnknown(_)) {
                 return Err(cancelled().into());
             }
             if let Some(failed) = ended.and_then(|e| restore_failed(&e, &shown)) {
                 return Err(failed);
             }
-            return Err(exec_failed(e, &plan.path, MadeBy { tool: "pg_dump".into(), version: None }).into());
+            return Err(run_failed(e, &plan.path, &plan.name));
         }
     };
     if restore.is_none() {
@@ -481,11 +483,18 @@ pub(super) fn exec_failed(e: ExecError, path: &std::path::Path, made_by: MadeBy)
                 | SplitError::Nul { line }
                 | SplitError::CopyLine { line }
                 | SplitError::Delimiter { line }
-                | SplitError::TooManyNames { line } => Some(*line),
+                | SplitError::TooManyNames { line }
+                | SplitError::TooManyTokens { line, .. } => Some(*line),
                 SplitError::Finished => None,
             };
             let why = Words::new("cannotSplit", format!("{e}."));
-            let what = Words::new("checkFile", "Check that the file is the whole dump, as its tool wrote it.");
+            let what = match e {
+                SplitError::TooManyTokens { .. } => Words::new(
+                    "shorterStatements",
+                    "Write the dump again with shorter statements (mysqldump: a smaller --net-buffer-length; pg_dump: a smaller --rows-per-insert) and import it again.",
+                ),
+                _ => Words::new("checkFile", "Check that the file is the whole dump, as its tool wrote it."),
+            };
             DatabaseError::DumpRefused { why, object: None, statement: None, line, what_to_do: what }
                 .into_error(format!("{message}; nothing was imported."))
         }
@@ -507,7 +516,13 @@ pub(super) fn exec_failed(e: ExecError, path: &std::path::Path, made_by: MadeBy)
                 object: known.and_then(|k| k.object),
                 ..ServerError::default()
             };
-            DatabaseError::Server(r).into_error(format!("{message}; nothing was imported."))
+            let what = match r.known {
+                Some(Cause::DefinerNotAllowed) => {
+                    " The file names another account than yours as a DEFINER=, which only an account allowed to set it (SET_USER_ID or SUPER) may do: import the file as such an account, or remove its DEFINER= clauses."
+                }
+                _ => "",
+            };
+            DatabaseError::Server(r).into_error(format!("{message}; nothing was imported.{what}"))
         }
         ExecError::Charset { .. } => {
             let why = Words::new("notAllowed", format!("{message}."));
@@ -519,5 +534,49 @@ pub(super) fn exec_failed(e: ExecError, path: &std::path::Path, made_by: MadeBy)
         ExecError::CommitUnknown(error) => {
             db_failed(&DbError::Other(format!("the connection failed during COMMIT, so whether the import committed is unknown: {error}")))
         }
+    }
+}
+
+/// The failure `e` of the run into the new database `name`, as the import answers it. When the
+/// answer to its COMMIT was lost, the import may have committed whole: the database is kept and
+/// named in `data.leftDatabase`, and the message says so.
+fn run_failed(e: ExecError, path: &std::path::Path, name: &str) -> Failed {
+    let unknown = matches!(e, ExecError::CommitUnknown(_));
+    let mut failed: Failed = exec_failed(e, path, MadeBy { tool: "pg_dump".into(), version: None }).into();
+    if unknown && let EngineError::Db { message, data, .. } = &mut failed.0.0 {
+        let before = message.trim_end_matches('.').to_owned();
+        *message = format!("{before}. The new database {name} was kept, as it may hold the whole import: look at it, then use it or drop it.");
+        if !data.is_object() {
+            *data = json!({});
+        }
+        if let Some(o) = data.as_object_mut() {
+            o.insert("leftDatabase".into(), json!(name));
+        }
+    }
+    failed
+}
+
+/// Whether the new database of the failed import is dropped: not when the failure names it as
+/// left on the server.
+fn drops_new(failed: &Failed) -> bool {
+    failed.0.0.data().get("leftDatabase").is_none()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A COMMIT whose answer was lost may have committed the whole import: the new database is
+    /// kept and named, not dropped. Any other failure drops it.
+    #[test]
+    fn an_unanswered_commit_keeps_the_new_database_and_names_it() {
+        let path = std::path::Path::new("/dumps/d.sql");
+        let f = run_failed(ExecError::CommitUnknown(DbError::Other("connection reset".into())), path, "m4_new");
+        assert!(!drops_new(&f));
+        let e = &f.0.0;
+        assert!(e.to_string().contains("The new database m4_new was kept"), "{e}");
+        assert!(!e.to_string().contains("nothing was imported"), "{e}");
+        assert_eq!(e.data()["leftDatabase"], "m4_new");
+        assert!(drops_new(&run_failed(ExecError::Cancelled, path, "m4_new")));
     }
 }

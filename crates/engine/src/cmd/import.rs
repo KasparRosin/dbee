@@ -37,7 +37,7 @@ use dbee_sql::Dialect;
 use dbee_sql::ddl;
 use dbee_transfer::import::{
     BadMapping, FileKind, FileRead, KeyCheck, KeysToCheck, NewScan, Source, converted, match_columns, preview_new_on, preview_on, read_file,
-    scan_for_new_table,
+    read_file_seeing, scan_for_new_table,
 };
 
 #[cfg(feature = "fakes")]
@@ -202,8 +202,12 @@ pub struct NewTable {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct NewColumn {
-    /// The file column it comes from.
+    /// The name of the file column it comes from.
     pub from: String,
+    /// The place of that file column in the file (0-based, as `fileColumns[].index`): it tells
+    /// apart two file columns of one name. Without it, `from` must name one file column only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub index: Option<usize>,
     pub name: String,
     pub r#type: String,
     pub key: bool,
@@ -502,7 +506,10 @@ fn table_import(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> 
         fold: dialect.column_key("A") == dialect.column_key("a"),
         nul_ok: dialect.literal("\0").is_ok(),
         same_key,
+        scan_bytes: dbee_transfer::import::SCAN_BYTES,
     };
+    #[cfg(feature = "fakes")]
+    let ask = ImportAsk { scan_bytes: s.scan_bytes.unwrap_or(ask.scan_bytes), ..ask };
     let stop = Arc::new(crate::jobs::Stop::default());
     let progress = Arc::new(dbee_driver::transfer::Progress::new(None, None, None));
     let open = crate::transfers::side::open_side_connection(s, connection, dbee_driver::Purpose::Transfer, Arc::clone(&stop))?;
@@ -535,6 +542,8 @@ struct ImportAsk {
     /// The engine stores a NUL in text.
     nul_ok: bool,
     same_key: Option<dbee_transfer::import::SameKey>,
+    /// How far the import's own scan of the file reads ([`dbee_transfer::import::SCAN_BYTES`]).
+    scan_bytes: u64,
 }
 
 /// The import's job: the file's columns read and matched as the preview matches them (the
@@ -548,8 +557,8 @@ async fn import_job(
 ) -> Result<Json, EngineError> {
     use dbee_transfer::import::{ImportFailed, ImportPlan, SameKey as Same, import_rows};
     let (path, kind, delimiter) = (ask.path.clone(), ask.file.kind, ask.file.delimiter);
-    let encoding = ask.file.encoding;
-    let read = crate::transfers::blocking(move || read_file(&path, kind, delimiter, PREVIEW_ROWS, encoding)).await?;
+    let (encoding, scan_bytes) = (ask.file.encoding, ask.scan_bytes);
+    let read = crate::transfers::blocking(move || read_file_seeing(&path, kind, delimiter, PREVIEW_ROWS, encoding, scan_bytes, None)).await?;
     let read = read.map_err(|e| file_refused(&ask.path, &e))?;
     if let Some(e) = &read.error {
         return Err(file_refused(&ask.path, e));
@@ -766,6 +775,7 @@ impl NewAsk {
                         }
                         Ok(NewColumn {
                             from: p::str(c, "from")?.to_owned(),
+                            index: p::opt_usize(c, "index")?,
                             name: p::str(c, "name")?.to_owned(),
                             r#type,
                             key: p::bool_or(c, "key", false)?,
@@ -851,6 +861,30 @@ async fn read_for_new_table(ask: &NewAsk, keep: usize) -> Result<NewRead, Engine
     Ok(NewRead { read, scan, detected, used })
 }
 
+/// The key and the column types dbee suggests for the file's columns, one per file column: the
+/// file's first `id` whose values can be a key is the key (`None`: dbee adds its own).
+fn suggested(d: Dialect, nr: &NewRead) -> (Option<usize>, Vec<String>) {
+    let file = &nr.read.columns;
+    let id_key = ddl::name_key(d, "id");
+    let key = file.iter().enumerate().position(|(i, name)| {
+        ddl::name_key(d, name) == id_key
+            && nr.scan.keys.get(i).copied().flatten() == Some(KeyCheck::Unique)
+            && nr.scan.guesses.get(i).is_some_and(|g| ddl::key_fits(d, g))
+    });
+    let guesses: Vec<(dbee_core::formats::infer::ColumnGuess, bool)> = (0..file.len())
+        .map(|i| {
+            let g = nr.scan.guesses.get(i).copied().unwrap_or(dbee_core::formats::infer::ColumnGuess {
+                kind: dbee_core::formats::infer::Kind::Text,
+                max_chars: 0,
+                values: 0,
+                nulls: 0,
+            });
+            (g, key == Some(i))
+        })
+        .collect();
+    (key, ddl::suggest(d, &guesses, nr.read.complete))
+}
+
 /// The new table the page shows: the suggestion from the file, or the page's columns, with each
 /// included column's problem.
 fn plan_new_table(ask: &NewAsk, nr: &NewRead) -> Result<NewTable, EngineError> {
@@ -859,33 +893,15 @@ fn plan_new_table(ask: &NewAsk, nr: &NewRead) -> Result<NewTable, EngineError> {
     let id_key = ddl::name_key(d, "id");
     let (mut columns, add_id) = match &ask.columns {
         Some(given) => {
-            for c in given {
-                if !file.contains(&c.from) {
-                    return Err(bad(format!("`newColumns[].from`: the file has no column {:?}", c.from)));
-                }
+            let mut placed = given.clone();
+            for c in &mut placed {
+                c.index = Some(file_column_of(c, file)?);
             }
             let add_id = ask.add_id.unwrap_or_else(|| !given.iter().any(|c| c.key && c.include));
-            (given.clone(), add_id)
+            (placed, add_id)
         }
         None => {
-            // The file's first `id` whose values can be a key is the key; else dbee adds its own.
-            let key = file.iter().enumerate().position(|(i, name)| {
-                ddl::name_key(d, name) == id_key
-                    && nr.scan.keys.get(i).copied().flatten() == Some(KeyCheck::Unique)
-                    && nr.scan.guesses.get(i).is_some_and(|g| ddl::key_fits(d, g))
-            });
-            let guesses: Vec<(dbee_core::formats::infer::ColumnGuess, bool)> = (0..file.len())
-                .map(|i| {
-                    let g = nr.scan.guesses.get(i).copied().unwrap_or(dbee_core::formats::infer::ColumnGuess {
-                        kind: dbee_core::formats::infer::Kind::Text,
-                        max_chars: 0,
-                        values: 0,
-                        nulls: 0,
-                    });
-                    (g, key == Some(i))
-                })
-                .collect();
-            let types = ddl::suggest(d, &guesses);
+            let (key, types) = suggested(d, nr);
             let mut names: Vec<String> = Vec::new();
             for (i, header) in file.iter().enumerate() {
                 let base = header.trim();
@@ -898,7 +914,15 @@ fn plan_new_table(ask: &NewAsk, nr: &NewRead) -> Result<NewTable, EngineError> {
                 .zip(names)
                 .zip(types)
                 .enumerate()
-                .map(|(i, ((from, name), r#type))| NewColumn { from: from.clone(), name, r#type, key: key == Some(i), include: true, problem: None })
+                .map(|(i, ((from, name), r#type))| NewColumn {
+                    from: from.clone(),
+                    index: Some(i),
+                    name,
+                    r#type,
+                    key: key == Some(i),
+                    include: true,
+                    problem: None,
+                })
                 .collect();
             (columns, key.is_none())
         }
@@ -918,8 +942,7 @@ fn plan_new_table(ask: &NewAsk, nr: &NewRead) -> Result<NewTable, EngineError> {
             };
             Some(ColumnProblem { code: "nameTwice".into(), message: format!("Another column is named {}{how}.", c.name) })
         } else if c.key && !add_id {
-            let at = file.iter().position(|f| *f == c.from);
-            match at.and_then(|i| nr.scan.keys.get(i).copied().flatten()) {
+            match c.index.and_then(|i| nr.scan.keys.get(i).copied().flatten()) {
                 Some(KeyCheck::Twice { row }) => Some(ColumnProblem {
                     code: "keyNotUnique".into(),
                     message: format!("Row {row} repeats a value of {}: a key's values must all differ.", c.from),
@@ -944,12 +967,33 @@ fn plan_new_table(ask: &NewAsk, nr: &NewRead) -> Result<NewTable, EngineError> {
     })
 }
 
-/// The included columns of `nt` as the engine's statements take them, each with its file column.
+/// The place in `file` of the file column `c` comes from: its `index` (whose column must be named
+/// `from`, unless `from` is empty), else the one file column named `from`.
+fn file_column_of(c: &NewColumn, file: &[String]) -> Result<usize, EngineError> {
+    match c.index {
+        Some(i) => match file.get(i) {
+            Some(name) if c.from.is_empty() || *name == c.from => Ok(i),
+            Some(name) => Err(bad(format!("`newColumns[].index` {i} is the file column {name:?}, not {:?}", c.from))),
+            None => Err(bad(format!("`newColumns[].index`: the file has no column {i}"))),
+        },
+        None => {
+            let mut hits = file.iter().enumerate().filter(|(_, f)| **f == c.from).map(|(i, _)| i);
+            let first = hits.next().ok_or_else(|| bad(format!("`newColumns[].from`: the file has no column {:?}", c.from)))?;
+            if hits.next().is_some() {
+                return Err(bad(format!("`newColumns[].from`: the file has more than one column {:?}: give `index` to say which", c.from)));
+            }
+            Ok(first)
+        }
+    }
+}
+
+/// The included columns of `nt` as the engine's statements take them, each with its file column
+/// (every column of `nt` has its `index`: [`plan_new_table`] gives it).
 fn new_columns_of(d: Dialect, nt: &NewTable, file: &[String]) -> (Vec<ddl::NewColumn>, Vec<(ColumnInfo, usize)>) {
     let mut ddl_columns = Vec::new();
     let mut fed = Vec::new();
     for c in nt.columns.iter().filter(|c| c.include) {
-        let Some(at) = file.iter().position(|f| *f == c.from) else { continue };
+        let Some(at) = c.index.filter(|i| *i < file.len()) else { continue };
         let column = ddl::NewColumn { name: c.name.clone(), type_sql: c.r#type.clone(), key: c.key && !nt.add_id };
         fed.push((ddl::column_info(d, &column), at));
         ddl_columns.push(column);
@@ -1018,7 +1062,24 @@ async fn new_table_job(
             } => Err(ImportFailed::Cancelled),
         }
     };
-    let (counts, _) = outcome.map_err(|f| new_table_failed(&table, &ask.path, f))?;
+    // A failed column whose type is the one dbee suggested from a scan that did not read the
+    // whole file.
+    let partial = !nr.read.complete;
+    let (_, suggestion) = suggested(d, &nr);
+    let was_suggested = |name: &str| {
+        nt.columns
+            .iter()
+            .find(|c| c.include && c.name == name)
+            .is_some_and(|c| c.index.and_then(|i| suggestion.get(i)).is_some_and(|s| s.eq_ignore_ascii_case(&c.r#type)))
+    };
+    let (counts, _) = outcome.map_err(|f| {
+        let column = failed_column(&f).filter(|c| partial && was_suggested(c));
+        let e = new_table_failed(&table, &ask.path, f);
+        match column {
+            Some(c) => from_first_part(e, &c),
+            None => e,
+        }
+    })?;
     // The catalog with the new table, read on this connection (a failed read leaves it to a refresh).
     if let Ok(Ok(read)) = tokio::time::timeout(CATALOG_READ, conn.load_catalog()).await
         && let Ok(mut slot) = catalog.lock()
@@ -1039,6 +1100,28 @@ async fn new_table_job(
 
 /// The longest the job of an import into a new table reads the catalog after it.
 const CATALOG_READ: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// The column a failed import names, when it names one.
+fn failed_column(f: &dbee_transfer::import::ImportFailed) -> Option<String> {
+    use dbee_transfer::import::ImportFailed as F;
+    match f {
+        F::Value(p) => Some(p.column.clone()),
+        F::Server { column, .. } => column.clone(),
+        F::NotDropped { first, .. } => failed_column(first),
+        _ => None,
+    }
+}
+
+/// `e`, a failure at a value of `column` of a new table whose types were suggested from the part
+/// of the file the scan read, which was not all of it: the message says so.
+fn from_first_part(mut e: EngineError, column: &str) -> EngineError {
+    if let EngineError::Db { message, .. } = &mut e {
+        message.push_str(&format!(
+            " dbee read only the first part of the file to suggest the type of column {column}: give it a type every value of the file fits (text takes any) and import again."
+        ));
+    }
+    e
+}
 
 /// An import into a new table that failed, as `schema.importNewTable` answers it: the table is
 /// not there (rolled back, or dropped again), unless it could not be dropped, which the message
@@ -1308,7 +1391,7 @@ async fn preview_job(
     }
     // The columns that take a value from the file, with where it comes from.
     let fed: Vec<(&ColumnInfo, usize)> = plan.columns.iter().zip(&matching.applied).filter_map(|(c, (_, from))| from.map(|f| (c, f))).collect();
-    let (values, converted_problems) = converted(&read.rows, &fed, core_read_as(&used));
+    let (values, converted_problems) = converted(&read.rows, &fed, core_read_as(&used), plan.file.kind != FileKind::Csv);
     problems.extend(converted_problems.into_iter().map(|p| CellProblem {
         row: p.row,
         line: p.line,
@@ -1447,7 +1530,7 @@ async fn new_preview_job(
     }
     let (ddl_columns, fed) = new_columns_of(d, &nt, &nr.read.columns);
     let fed_refs: Vec<(&ColumnInfo, usize)> = fed.iter().map(|(c, i)| (c, *i)).collect();
-    let (values, converted_problems) = converted(&nr.read.rows, &fed_refs, core_read_as(&nr.used));
+    let (values, converted_problems) = converted(&nr.read.rows, &fed_refs, core_read_as(&nr.used), ask.file.kind != FileKind::Csv);
     problems.extend(converted_problems.into_iter().map(|p| CellProblem {
         row: p.row,
         line: p.line,

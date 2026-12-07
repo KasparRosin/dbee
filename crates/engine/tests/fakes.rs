@@ -260,7 +260,7 @@ fn fake_import_preview_gives_the_canned_draft() {
     assert_eq!(d["seq"].as_u64().unwrap(), first + 1, "each preview its own seq");
     let new = &d["newTable"];
     assert_eq!(keys(new), ["addId", "columns", "idName", "name", "typeChoices"]);
-    assert_eq!(new["columns"][0], json!({ "from": "id", "name": "id", "type": "integer", "key": true, "include": true }));
+    assert_eq!(new["columns"][0], json!({ "from": "id", "index": 0, "name": "id", "type": "integer", "key": true, "include": true }));
     assert_eq!(new["addId"], true, "as the page sent it");
     assert!(new["typeChoices"].as_array().unwrap().len() > 3);
     assert_eq!(d["tableColumns"], json!([]));

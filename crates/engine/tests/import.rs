@@ -1301,8 +1301,13 @@ fn a_cut_file_is_told_apart_from_a_wrong_encoding() {
     let mut s = connected_to(&t);
     let tab = tab_of(&run(&mut s, "table.import", json!({ "schema": schema, "table": table, "dialog": true })));
     let target = (schema.as_str(), table.as_str(), tab);
-    // UTF-8 cut inside ü: `B2,2,` is five bytes, the character starts at byte 6.
-    let (_d1, cut8) = file("cut8.csv", b"code,price,note\nA1,1,x\nB2,2,\xC3");
+    // A whole Windows-1252 file whose last byte is é: the encoding is asked for, not "cut".
+    let (_d0, latin) = file("latin.csv", b"code,price,note\nA1,1,x\nB2,2,Jos\xE9");
+    let draft = run(&mut s, "import.preview", json!({ "tab": tab, "path": latin }));
+    assert_eq!(draft["encoding"], json!({ "notUtf8": { "line": 3, "byte": 9 } }), "{draft}");
+    bad_file(&mut s, &t, target, &latin, "utf-8", 3, Json::Null);
+    // UTF-8 cut inside ü after a whole ä: `B2,2,` is five bytes, the character starts at byte 6.
+    let (_d1, cut8) = file("cut8.csv", b"code,price,note\nA1,1,\xC3\xA4\nB2,2,\xC3");
     let draft = run(&mut s, "import.preview", json!({ "tab": tab, "path": cut8 }));
     assert_eq!(draft["encoding"], json!({ "notUtf8": { "line": 3, "byte": 6, "cut": "character" } }), "{draft}");
     bad_file(&mut s, &t, target, &cut8, "utf-8", 3, json!("character"));
@@ -1321,8 +1326,8 @@ fn a_cut_file_is_told_apart_from_a_wrong_encoding() {
         "{draft}"
     );
     bad_file(&mut s, &t, target, &cut16, "utf-16", 3, json!("character"));
-    // A quoted value the file's end leaves open: where it starts, line 3, not the file's last.
-    let (_d4, open) = file("open.csv", b"code,price,note\nA1,1,x\nB2,2,\"open\nmore\n");
+    // A quoted value the file's end leaves open on its last line: where it starts, line 3.
+    let (_d4, open) = file("open.csv", b"code,price,note\nA1,1,x\nB2,2,\"open\n");
     let draft = run(&mut s, "import.preview", json!({ "tab": tab, "path": open }));
     assert_eq!(
         draft["scan"]["problems"][0],
@@ -1330,4 +1335,317 @@ fn a_cut_file_is_told_apart_from_a_wrong_encoding() {
         "{draft}"
     );
     bad_file(&mut s, &t, target, &open, "utf-8", 3, json!("quotedField"));
+    // Left open with whole lines after it: a stray quote, not a cut file.
+    let (_d5, stray) = file("stray.csv", b"code,price,note\nA1,1,x\nB2,2,\"27 inch\nC3,3,y\n");
+    let draft = run(&mut s, "import.preview", json!({ "tab": tab, "path": stray }));
+    assert_eq!(
+        draft["scan"]["problems"][0],
+        json!({ "row": 2, "line": 3, "byte": 6, "message": "a quoted value that starts here is not closed before the end of the file" }),
+        "{draft}"
+    );
+    bad_file(&mut s, &t, target, &stray, "utf-8", 3, Json::Null);
+}
+
+// ---- keys compared exactly; columns told apart by position; keys the scan did not see ---------
+
+/// A number key compared with a key of the file: exactly, also where two keys are the same
+/// double (2^53 and 2^53 + 1; 1400000000000000001 and …002; two DECIMAL(30,0) values one
+/// apart). The table's rows of the neighbouring keys stay as they were, the file's new keys are
+/// inserted, and only the key the table holds is met, with each `sameKey`.
+#[test]
+fn a_number_key_is_compared_exactly() {
+    let _db = dbee_testkit::require_testdb!();
+    let big = [("9007199254740992", "9007199254740993"), ("1400000000000000001", "1400000000000000002")];
+    let wide =
+        [("123456789012345678901234567890", "123456789012345678901234567891"), ("123456789012345678901234567800", "123456789012345678901234567801")];
+    for t in common::engine_targets() {
+        let (bigint, decimal) = match kind_of(&t) {
+            DbKind::Postgres => ("bigint", Some("numeric(30,0)")),
+            DbKind::MySql | DbKind::MariaDb => ("BIGINT", Some("DECIMAL(30,0)")),
+            // SQLite keeps no exact decimal of 30 digits.
+            DbKind::Sqlite => ("INTEGER", None),
+        };
+        for (key_type, keys) in [(Some(bigint), big), (decimal, wide)] {
+            let Some(key_type) = key_type else { continue };
+            for same in ["stop", "skip", "update"] {
+                let name = dbee_testkit::unique("exact_key");
+                let schema = t.schema("scratch").to_owned();
+                let _guard = common::scratch_table(&t, &name, &format!("CREATE TABLE {{t}} (id {key_type} PRIMARY KEY, v varchar(10))"));
+                let table = format!("{schema}.{name}");
+                let [(held, near), (held2, near2)] = keys;
+                q(&t, &format!("INSERT INTO {table} (id, v) VALUES ({held}, 'old'), ({held2}, 'old')"));
+                let csv = format!("id,v\n{near},new\n{near2},new\n{held2},upd\n");
+                let (_dir, path) = file("exact.csv", csv.as_bytes());
+                let mut s = connected_to(&t);
+                let r = s.run_blocking("table.import", json!({ "schema": schema, "table": name, "path": path, "sameKey": same }), common::T);
+                let what = format!("{} {key_type} {same}", t.name());
+                let v = |k: &str| q(&t, &format!("SELECT v FROM {table} WHERE id = {k}"));
+                if same == "stop" {
+                    let e = r.expect_err(&what);
+                    assert_eq!((e.code(), e.data()["row"].clone()), ("sameKey", json!(3)), "{what}: {e} {}", e.data());
+                    assert_eq!(q(&t, &format!("SELECT count(*) FROM {table}")), "2", "{what}");
+                    continue;
+                }
+                let done = r.unwrap_or_else(|e| panic!("{what}: {e} {}", e.data()));
+                let counts = (done["inserted"].clone(), done["skipped"].clone(), done["updated"].clone());
+                let want = if same == "skip" { (json!(2), json!(1), json!(0)) } else { (json!(2), json!(0), json!(1)) };
+                assert_eq!(counts, want, "{what}: {done}");
+                assert_eq!(q(&t, &format!("SELECT count(*) FROM {table}")), "4", "{what}");
+                assert_eq!((v(held), v(near), v(near2)), ("old".to_owned(), "new".to_owned(), "new".to_owned()), "{what}");
+                assert_eq!(v(held2), if same == "skip" { "old" } else { "upd" }, "{what}");
+            }
+        }
+    }
+}
+
+/// A header that names two columns alike (`v,v`) or leaves two names empty: the new table's
+/// suggestion tells the columns apart by their place in the file, the preview shows each its own
+/// value, and the import fills each from its own. A `from` that two file columns answer to,
+/// without `index`, is refused.
+#[test]
+fn a_header_that_repeats_a_name_feeds_each_column_its_own_values() {
+    let _db = dbee_testkit::require_testdb!();
+    for t in common::engine_targets() {
+        for header in ["id,v,v", "id,,"] {
+            let what = format!("{} {header:?}", t.name());
+            let schema = t.schema("scratch").to_owned();
+            let table = dbee_testkit::unique("twice");
+            let _guard = dropped_at_end(&t, &schema, &table);
+            let (_dir, path) = file("twice.csv", format!("{header}\n1,a,b\n2,c,d\n").as_bytes());
+            let (mut s, tab, draft) = new_table_preview(&t, &schema, &path, json!({}));
+            assert_eq!(draft["rows"][0], json!(["1", "a", "b"]), "{what}: {draft}");
+            let nt = &draft["newTable"];
+            let columns = nt["columns"].clone();
+            let names: Vec<String> = columns.as_array().unwrap().iter().map(|c| c["name"].as_str().unwrap().to_owned()).collect();
+            let at: Vec<Json> = columns.as_array().unwrap().iter().map(|c| c["index"].clone()).collect();
+            assert_eq!(at, [json!(0), json!(1), json!(2)], "{what}: {nt}");
+            // The same name twice without a place: which column is meant is not known.
+            let mut unplaced = columns.clone();
+            for c in unplaced.as_array_mut().unwrap() {
+                c.as_object_mut().unwrap().remove("index");
+            }
+            let e = s
+                .run_blocking(
+                    "schema.importNewTable",
+                    json!({ "tab": tab, "path": path, "table": table, "newColumns": unplaced, "addId": nt["addId"] }),
+                    common::T,
+                )
+                .map(|done| panic!("{what}: imported {done}"))
+                .unwrap_err();
+            assert_eq!(e.code(), "badParams", "{what}: {e}");
+            assert!(!exists(&t, &schema, &table), "{what}: nothing was made");
+            let done = s
+                .run_blocking(
+                    "schema.importNewTable",
+                    json!({ "tab": tab, "path": path, "table": table, "newColumns": columns, "addId": nt["addId"] }),
+                    common::T,
+                )
+                .unwrap_or_else(|e| panic!("{what}: {e} {}", e.data()));
+            assert_eq!(done["inserted"], json!(2), "{what}: {done}");
+            let cols: Vec<String> = names.iter().map(|n| quoted(&t, n)).collect();
+            let read = q(&t, &format!("SELECT {} FROM {}.{} ORDER BY 1", cols.join(", "), quoted(&t, &schema), quoted(&t, &table)));
+            assert_eq!(read, "1|a|b\n2|c|d", "{what}");
+        }
+    }
+}
+
+/// A JSON Lines record with a key that no record of the scanned part has (the scan is made to
+/// stop after about 128 KiB): the import is refused naming that record and the key, and nothing
+/// is written, into a table and as a new table. Needs the `fakes` feature for the scan's limit.
+#[cfg(feature = "fakes")]
+#[test]
+fn a_json_key_first_seen_past_the_scan_refuses_the_import() {
+    let _db = dbee_testkit::require_testdb!();
+    let mut text = String::new();
+    for i in 1..=20_000u32 {
+        if i == 18_000 {
+            text.push_str(&format!("{{\"code\":\"C{i}\",\"price\":1,\"note\":\"late\"}}\n"));
+        } else {
+            text.push_str(&format!("{{\"code\":\"C{i}\",\"price\":1}}\n"));
+        }
+    }
+    let (_dir, path) = file("late.jsonl", text.as_bytes());
+    for t in common::engine_targets() {
+        let (schema, table, _guard) = notes(&t);
+        let mut s = connected_to(&t);
+        s.set_scan_bytes(100_000);
+        let e = s
+            .run_blocking("table.import", json!({ "schema": schema, "table": table, "path": path }), common::T)
+            .map(|done| panic!("{}: imported {done}", t.name()))
+            .unwrap_err();
+        assert_eq!((e.code(), &e.data()["row"]), ("badFile", &json!(18_000)), "{}: {e} {}", t.name(), e.data());
+        assert!(e.to_string().contains("\"note\""), "{}: {e}", t.name());
+        assert_eq!(q(&t, &format!("SELECT count(*) FROM {schema}.{table}")), "0", "{}", t.name());
+        let new = dbee_testkit::unique("late_json");
+        let _new_guard = dropped_at_end(&t, &schema, &new);
+        let e = s
+            .run_blocking("schema.importNewTable", json!({ "schema": schema, "path": path, "table": new }), common::T)
+            .map(|done| panic!("{}: imported {done}", t.name()))
+            .unwrap_err();
+        assert_eq!((e.code(), &e.data()["row"]), ("badFile", &json!(18_000)), "{}: {e} {}", t.name(), e.data());
+        assert!(!exists(&t, &schema, &new), "{}: nothing is left", t.name());
+    }
+}
+
+/// A new table from a file whose scan stops before its end: on MySQL and MariaDB a text column is
+/// then not sized from the scanned values, so a value past the scan longer than every scanned
+/// one is stored whole, as on every engine.
+#[cfg(feature = "fakes")]
+#[test]
+fn a_new_tables_text_column_takes_a_longer_value_past_the_scan() {
+    let _db = dbee_testkit::require_testdb!();
+    let mut text = String::new();
+    for i in 1..=20_000u32 {
+        text.push_str(&format!("{{\"code\":\"C{i}\",\"price\":1}}\n"));
+    }
+    text.push_str("{\"code\":\"a code longer than any before it\",\"price\":2}\n");
+    let (_dir, path) = file("long.jsonl", text.as_bytes());
+    for t in common::engine_targets() {
+        let schema = t.schema("scratch").to_owned();
+        let new = dbee_testkit::unique("long_late");
+        let _guard = dropped_at_end(&t, &schema, &new);
+        let mut s = connected_to(&t);
+        s.set_scan_bytes(100_000);
+        let done = s
+            .run_blocking("schema.importNewTable", json!({ "schema": schema, "path": path, "table": new }), common::T)
+            .unwrap_or_else(|e| panic!("{}: {e} {}", t.name(), e.data()));
+        assert_eq!(q(&t, &format!("SELECT count(*) FROM {schema}.{new}")), "20001", "{}: {done}", t.name());
+        assert_eq!(q(&t, &format!("SELECT code FROM {schema}.{new} WHERE price = 2")), "a code longer than any before it", "{}", t.name());
+        assert_eq!(q(&t, &format!("SELECT code FROM {schema}.{new} WHERE code = 'C10000'")), "C10000", "{}", t.name());
+    }
+}
+
+/// A new table from a file whose scan stops before its end: a value past the scan that its
+/// column's suggested type does not take fails the import at its row, and the message says the
+/// type was suggested from the first part of the file and names the column.
+#[cfg(feature = "fakes")]
+#[test]
+fn a_late_value_the_suggested_type_does_not_take_names_the_column() {
+    let _db = dbee_testkit::require_testdb!();
+    let mut text = String::new();
+    for i in 1..=20_000u32 {
+        text.push_str(&format!("{{\"code\":\"C{i}\",\"price\":1}}\n"));
+    }
+    text.push_str("{\"code\":\"late\",\"price\":\"n/a\"}\n");
+    let (_dir, path) = file("late_type.jsonl", text.as_bytes());
+    for t in common::engine_targets() {
+        let schema = t.schema("scratch").to_owned();
+        let new = dbee_testkit::unique("late_type");
+        let _guard = dropped_at_end(&t, &schema, &new);
+        let mut s = connected_to(&t);
+        s.set_scan_bytes(100_000);
+        let r = s.run_blocking("schema.importNewTable", json!({ "schema": schema, "path": path, "table": new }), common::T);
+        match r {
+            Err(e) => {
+                let m = e.to_string();
+                assert!(m.contains("only the first part of the file") && m.contains("price"), "{}: {m}", t.name());
+            }
+            // SQLite stores the text in an INTEGER column as it is.
+            Ok(done) => assert_eq!(kind_of(&t), DbKind::Sqlite, "{}: {done}", t.name()),
+        }
+    }
+}
+
+/// A new PostgreSQL table from a file of times with `Z` and with an offset keeps each instant:
+/// two times five hours apart stay five hours apart.
+#[test]
+fn a_new_postgres_tables_times_with_a_zone_keep_their_instant() {
+    let _db = dbee_testkit::require_testdb!();
+    let (_dir, path) = file("zoned.jsonl", b"{\"n\":1,\"at\":\"2026-03-01T10:00:00Z\"}\n{\"n\":2,\"at\":\"2026-03-01T10:00:00-05:00\"}\n");
+    for t in common::engine_targets().into_iter().filter(|t| kind_of(t) == DbKind::Postgres) {
+        let schema = t.schema("scratch").to_owned();
+        let new = dbee_testkit::unique("zoned");
+        let _guard = dropped_at_end(&t, &schema, &new);
+        let mut s = connected_to(&t);
+        s.run_blocking("schema.importNewTable", json!({ "schema": schema, "path": path, "table": new }), common::T)
+            .unwrap_or_else(|e| panic!("{}: {e}", t.name()));
+        let epoch = |n: u32| format!("(SELECT extract(epoch FROM at) FROM {schema}.{new} WHERE n = {n})");
+        let gap = q(&t, &format!("SELECT ({} - {})::bigint", epoch(2), epoch(1)));
+        assert_eq!(gap, "18000", "{}", t.name());
+    }
+}
+
+/// The same late value in a column whose type the page chose (not the suggestion): the failure
+/// does not say the type was suggested from the first part of the file.
+#[cfg(feature = "fakes")]
+#[test]
+fn a_late_value_the_chosen_type_does_not_take_says_nothing_of_a_suggestion() {
+    let _db = dbee_testkit::require_testdb!();
+    let mut text = String::new();
+    for i in 1..=20_000u32 {
+        text.push_str(&format!("{{\"code\":\"C{i}\",\"price\":1}}\n"));
+    }
+    text.push_str("{\"code\":\"late\",\"price\":\"n/a\"}\n");
+    let (_dir, path) = file("late_chosen.jsonl", text.as_bytes());
+    for t in common::engine_targets() {
+        let (text_type, number) = match kind_of(&t) {
+            DbKind::Postgres => ("text", "numeric"),
+            DbKind::Sqlite => ("TEXT", "NUMERIC"),
+            _ => ("TEXT", "DECIMAL(65,30)"),
+        };
+        let schema = t.schema("scratch").to_owned();
+        let new = dbee_testkit::unique("late_chosen");
+        let _guard = dropped_at_end(&t, &schema, &new);
+        let mut s = connected_to(&t);
+        s.set_scan_bytes(100_000);
+        let columns = json!([
+            { "from": "code", "index": 0, "name": "code", "type": text_type },
+            { "from": "price", "index": 1, "name": "price", "type": number },
+        ]);
+        let r = s.run_blocking(
+            "schema.importNewTable",
+            json!({ "schema": schema, "path": path, "table": new, "newColumns": columns, "addId": true }),
+            common::T,
+        );
+        match r {
+            Err(e) => {
+                let m = e.to_string();
+                assert!(!m.contains("first part of the file"), "{}: {m}", t.name());
+            }
+            Ok(done) => assert_eq!(kind_of(&t), DbKind::Sqlite, "{}: {done}", t.name()),
+        }
+    }
+}
+
+/// A JSON column fed from a JSON Lines file, as dbee's own export writes one: a JSON string is
+/// stored as that string (`"123"` stays a string, a string that spells an object stays a
+/// string), an object and a number as themselves, and JSON `null` as SQL NULL; a CSV file's text
+/// is the column's JSON as written. On pg14 (`jsonb`) and the MySQL servers (`JSON`).
+#[test]
+fn a_json_column_takes_a_json_files_strings_as_strings() {
+    let _db = dbee_testkit::require_testdb!();
+    let jsonl = concat!(
+        "{\"id\":1,\"doc\":\"123\"}\n",
+        "{\"id\":2,\"doc\":\"x\"}\n",
+        "{\"id\":3,\"doc\":{\"a\":1}}\n",
+        "{\"id\":4,\"doc\":null}\n",
+        "{\"id\":5,\"doc\":\"{\\\"a\\\":1}\"}\n",
+        "{\"id\":6,\"doc\":5}\n",
+        "{\"id\":7,\"doc\":\"true\"}\n",
+    );
+    let (_d1, from_json) = file("docs.jsonl", jsonl.as_bytes());
+    let (_d2, from_csv) = file("docs.csv", b"id,doc\n1,\"{\"\"a\"\":1}\"\n2,123\n");
+    for t in common::engine_targets() {
+        let (doc_type, type_of) = match kind_of(&t) {
+            // `none` for SQL NULL: the MySQL client's helper reads the text `NULL` as SQL NULL.
+            DbKind::Postgres => ("jsonb", "COALESCE(jsonb_typeof(doc), 'none')"),
+            DbKind::MySql => ("JSON", "COALESCE(LOWER(JSON_TYPE(doc)), 'none')"),
+            DbKind::MariaDb | DbKind::Sqlite => continue,
+        };
+        let what = t.name().to_owned();
+        let name = dbee_testkit::unique("docs");
+        let schema = t.schema("scratch").to_owned();
+        let _guard = common::scratch_table(&t, &name, &format!("CREATE TABLE {{t}} (id integer PRIMARY KEY, doc {doc_type})"));
+        let table = format!("{schema}.{name}");
+        let mut s = connected_to(&t);
+        run(&mut s, "table.import", json!({ "schema": schema, "table": name, "path": from_json, "sameKey": "stop" }));
+        let types = q(&t, &format!("SELECT {type_of} FROM {table} ORDER BY id")).replace("integer", "number");
+        assert_eq!(types, "string\nstring\nobject\nnone\nstring\nnumber\nstring", "{what}");
+        let text = |id: u32| q(&t, &format!("SELECT CAST(doc AS {}) FROM {table} WHERE id = {id}", if doc_type == "JSON" { "CHAR" } else { "text" }));
+        assert_eq!((text(1), text(2), text(7)), ("\"123\"".to_owned(), "\"x\"".to_owned(), "\"true\"".to_owned()), "{what}");
+        q(&t, &format!("DELETE FROM {table}"));
+        run(&mut s, "table.import", json!({ "schema": schema, "table": name, "path": from_csv, "sameKey": "stop" }));
+        let types = q(&t, &format!("SELECT {type_of} FROM {table} ORDER BY id")).replace("integer", "number");
+        assert_eq!(types, "object\nnumber", "{what}: a CSV file's text is the column's JSON as written");
+    }
 }

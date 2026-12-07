@@ -1,6 +1,6 @@
 # Decisions
 
-> **Last reviewed:** 2026-11-23 · **Last updated:** 2026-12-06 · **Change:** minor (the two transfer crates, SQLite's own dump, dump import by dbee's driver)
+> **Last reviewed:** 2026-11-23 · **Last updated:** 2026-12-06 · **Change:** minor (the two transfer crates, SQLite's own dump, dump import by dbee's driver, a JSON file's strings into a JSON column)
 
 Significant decisions, newest last. Add an entry for every significant dependency, platform or process choice.
 
@@ -407,3 +407,9 @@ Significant decisions, newest last. Add an entry for every significant dependenc
 - **Decision:** a dump is not fed to `psql` or `mysql`. dbee reads the file, splits it into statements (`dbee_sql::splitter`), checks each against an allowlist of what the dump tool writes (`dbee_sql::dumpfilter`) and sends each as one protocol message that the server refuses to read as two. PostgreSQL and SQLite run the whole file in one transaction that dbee commits only after it has seen the file's last line, which the tool writes at the end; anything not on the list, and a file without that line, is refused and nothing is committed. The file goes into a database or file dbee made first and removes if the import fails.
 - **Why:** no client tool is needed, `psql`'s and the shell's own commands (`\!`, `.shell`, `source`) never run, and a text the splitter and the server read differently fails instead of running unchecked.
 - **What is not prevented:** a dump may define functions, views, triggers, defaults, checks, expression indexes, materialized views, extensions and casts, and their code runs with the importing account's rights when later statements of the file use them (an insert into a table with a trigger, `REFRESH MATERIALIZED VIEW`, building an index). Imported by a superuser, such a file can read files on the server and create roles. dbee asks the user to import only a dump they would trust as a program, and to use an account that owns only the target database for a file that is not their own.
+
+## 2026-12-06: A JSON file's string goes into a JSON column as a string; JSON `null` is SQL NULL
+
+- **Decision:** importing a JSON or JSON Lines file, a value that is a JSON string goes into a JSON column (PostgreSQL `json`/`jsonb`, MySQL `JSON`) as that JSON string: `"123"` stays the string "123", a string that spells an object stays a string. Objects, arrays, numbers and `true`/`false` go in as themselves. JSON `null`, and a key a record lacks, go in as SQL NULL. A CSV file's text is the column's JSON as written (`{"a":1}` is an object, `123` a number).
+- **Why:** dbee's export writes a JSON column's value as the JSON value itself, so the string "123" is written `"123"` and must come back as that string, not as the number 123. The export writes SQL NULL and a JSON `null` alike, as `null`, so a file cannot tell them apart; SQL NULL is the usual one and the one every other column takes for `null`.
+- **What is lost:** a JSON column holding the JSON value `null` comes back from dbee's own export as SQL NULL.
