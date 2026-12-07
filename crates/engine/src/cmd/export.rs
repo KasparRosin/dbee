@@ -1110,7 +1110,18 @@ fn query_export(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> 
     // A connection of its own, reading as the tab's does: `Purpose::Query`.
     let open = crate::transfers::side::open_side_connection(s, id, Purpose::Query, Arc::clone(&stop))?;
     let shown = u64::try_from(result.rows.len()).unwrap_or(u64::MAX);
-    let job = Rerun { statement, dialect, query, settings: plan.settings, variables: plan.variables, database: plan.database, read_only, shown };
+    let timestamps = timestamp_columns(&result.columns).into_iter().map(|(_, name)| name.to_owned()).collect();
+    let job = Rerun {
+        statement,
+        dialect,
+        query,
+        settings: plan.settings,
+        variables: plan.variables,
+        database: plan.database,
+        read_only,
+        shown,
+        timestamps,
+    };
     let work = async move { export_rerun(open, job, part, written, stop, progress).await.map_err(from_rerun) };
     Ok(Outcome::Started(crate::transfers::start(s, "query.export", started, |_| work, then)))
 }
@@ -1295,6 +1306,113 @@ fn zone_unknown() -> Warning {
     Warning { code: WarningCode::ZoneNotNamed, object: None, message }
 }
 
+/// How far apart the two instants of a local time a zone has twice can be: the clocks go back
+/// half an hour, an hour or two.
+const TWICE_SHIFTS: [u32; 3] = [1800, 3600, 7200];
+/// The values of a held result's column asked about in one statement.
+const TWICE_BATCH: usize = 200;
+/// The distinct values of one column of a held result asked about at most; a column with more
+/// gets the warning that it may hold such a time, unchecked.
+const TWICE_CHECKED: usize = 10_000;
+/// The years asked about for a re-run, whose values are not held: those a TIMESTAMP holds.
+const TWICE_YEARS: std::ops::RangeInclusive<u32> = 1970..=2037;
+
+/// The indexes and names of the columns of `columns` typed `TIMESTAMP`: the type MySQL and
+/// MariaDB print in the session's time zone and read back in the loader's.
+fn timestamp_columns(columns: &[dbee_core::Column]) -> Vec<(usize, &str)> {
+    columns.iter().enumerate().filter(|(_, c)| c.base_type.eq_ignore_ascii_case("timestamp")).map(|(i, c)| (i, c.name.as_str())).collect()
+}
+
+/// What a user does about a local time the zone has twice.
+const TWICE_WHAT_TO_DO: &str = "To keep every instant, run the query on a session in time zone '+00:00' and export again.";
+
+/// The `localTimeTwice` warning of `column` when it may hold such a time but dbee did not check
+/// each value.
+fn twice_may(column: &str) -> Warning {
+    let message = format!(
+        "The tab's time zone turns its clocks back, so a value of {column} in the hour it has twice cannot be told apart \
+         from the other instant of that local time: the file holds the local time, which loads as one of the two. {TWICE_WHAT_TO_DO}"
+    );
+    Warning { code: WarningCode::LocalTimeTwice, object: Some(column.to_owned()), message }
+}
+
+/// MySQL and MariaDB print a `TIMESTAMP` in the session's time zone, so in the hour a zone that
+/// turns its clocks back has twice, two instants print as the same local time and a file of that
+/// text loads both as one of them. The `localTimeTwice` warning of each `TIMESTAMP` column of a
+/// held `result` that holds such a time, asked of the session that printed it, `conn`. A
+/// question the server does not answer costs the precision, not the export: the column gets the
+/// warning that it may hold one.
+async fn twice_held(conn: &Arc<dyn dbee_driver::Connection>, result: &dbee_core::ResultSet, stop: &Arc<Stop>) -> Result<Vec<Warning>, EngineError> {
+    let mut warnings = Vec::new();
+    for (i, column) in timestamp_columns(&result.columns) {
+        let mut values: Vec<&str> = result.rows.iter().filter_map(|r| r.get(i).and_then(|c| c.as_deref())).collect();
+        values.sort_unstable();
+        values.dedup();
+        if values.len() > TWICE_CHECKED {
+            warnings.push(twice_may(column));
+            continue;
+        }
+        let mut twice: Vec<String> = Vec::new();
+        let mut unanswered = false;
+        for batch in values.chunks(TWICE_BATCH) {
+            let Ok(sql) = twice_question(batch) else {
+                unanswered = true;
+                break;
+            };
+            match stoppable(conn.canceller(), conn.run_untyped(&sql, SETTINGS_LIMITS), stop).await {
+                Ok(r) => twice.extend(r.rows.into_iter().filter_map(|row| row.into_iter().next().flatten())),
+                Err(DbError::Cancelled) => return Err(cancelled()),
+                Err(_) => {
+                    unanswered = true;
+                    break;
+                }
+            }
+        }
+        if unanswered {
+            warnings.push(twice_may(column));
+        } else if let Some(first) = twice.iter().min() {
+            let message = format!(
+                "{} value(s) of {column} (the first: {first}) are a local time the tab's time zone has twice, in the hour its clocks \
+                 are turned back: the file cannot tell the two instants apart, and loads each as one of them. {TWICE_WHAT_TO_DO}",
+                twice.len()
+            );
+            warnings.push(Warning { code: WarningCode::LocalTimeTwice, object: Some(column.to_owned()), message });
+        }
+    }
+    Ok(warnings)
+}
+
+/// The statement that selects those of `values` (local times as the session printed them) the
+/// session's time zone has twice: a local time that also names the instant half an hour, an hour
+/// or two hours away from the one the server reads it as.
+fn twice_question(values: &[&str]) -> Result<String, dbee_sql::SqlError> {
+    let rows = values.iter().map(|v| dbee_sql::Dialect::MySql.literal(v).map(|l| format!("SELECT {l} AS v"))).collect::<Result<Vec<_>, _>>()?;
+    let other = TWICE_SHIFTS
+        .iter()
+        .map(|d| format!("FROM_UNIXTIME(UNIX_TIMESTAMP(x.v) - {d}), FROM_UNIXTIME(UNIX_TIMESTAMP(x.v) + {d})"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Ok(format!("SELECT x.v FROM ({}) x WHERE CAST(x.v AS DATETIME(6)) IN ({other})", rows.join(" UNION ALL ")))
+}
+
+/// A re-run's values are not held, so its `localTimeTwice` warning names each `TIMESTAMP`
+/// column, `columns`, when the session's time zone, read on `conn`, changes its offset in any
+/// year a `TIMESTAMP` holds (its time of day at noon UTC differs between January and July).
+async fn twice_rerun(conn: &Arc<dyn dbee_driver::Connection>, columns: &[String], stop: &Arc<Stop>) -> Result<Vec<Warning>, EngineError> {
+    if columns.is_empty() {
+        return Ok(Vec::new());
+    }
+    let years = TWICE_YEARS.map(|y| format!("SELECT {y} AS y")).collect::<Vec<_>>().join(" UNION ALL ");
+    let at = |month: &str| format!("TIME(CONVERT_TZ(CONCAT(x.y, '-{month}-15 12:00:00'), '+00:00', @@session.time_zone))");
+    let sql = format!("SELECT COUNT(*) FROM ({years}) x WHERE {} <> {}", at("01"), at("07"));
+    let changes = match stoppable(conn.canceller(), conn.run_untyped(&sql, SETTINGS_LIMITS), stop).await {
+        Ok(r) => r.rows.into_iter().next().and_then(|row| row.into_iter().next().flatten()).is_none_or(|n| n != "0"),
+        Err(DbError::Cancelled) => return Err(cancelled()),
+        Err(_) => true,
+    };
+    Ok(if changes { columns.iter().map(|c| twice_may(c)).collect() } else { Vec::new() })
+}
+
 /// The rows a result holds written to `part`, in the order the grid shows them, without the
 /// server. On SQLite a SQL file writes each value as the literal of its own type, as the run
 /// kept it; on MySQL it starts with the zone its values were printed in ([`rerun_head`]).
@@ -1316,6 +1434,10 @@ async fn export_held(
                 Some(Ok(conn)) => match rerun_head(&conn, dialect, &stop).await {
                     Ok((head, warning)) => {
                         warnings.extend(warning);
+                        // A zone named in the file: values it has twice cannot be told apart.
+                        if dialect == dbee_sql::Dialect::MySql && !head.is_empty() {
+                            warnings.extend(twice_held(&conn, &result, &stop).await?);
+                        }
                         head
                     }
                     Err(_) if stop.is_set() => return Err(cancelled()),
@@ -1386,6 +1508,9 @@ struct Rerun {
     read_only: bool,
     /// The rows the result holds, which can be exported when the re-run is refused.
     shown: u64,
+    /// The result's `TIMESTAMP` columns, by name: what a SQL file in a zone that turns its
+    /// clocks back may not tell apart.
+    timestamps: Vec<String>,
 }
 
 /// Limits for reading a session's settings: a few hundred rows of short text.
@@ -1682,6 +1807,9 @@ async fn export_rerun(
         Format::Sql { dialect, .. } => {
             let (head, warning) = rerun_head(&conn, *dialect, &stop).await?;
             warnings.extend(warning);
+            if *dialect == dbee_sql::Dialect::MySql && !head.is_empty() {
+                warnings.extend(twice_rerun(&conn, &job.timestamps, &stop).await?);
+            }
             ReadIn::AsTheTab { head }
         }
         _ => ReadIn::Plainly,

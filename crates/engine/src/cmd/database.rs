@@ -871,7 +871,6 @@ fn import(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
         && into == "new"
     {
         let name = name.ok_or_else(|| bad("`name` is required for a new database"))?;
-        import::check_name(&name)?;
         my_import::check_name(&name)?;
         return my_import::start(s, my_import::NewDatabase { connection: id, path, name, kind });
     }

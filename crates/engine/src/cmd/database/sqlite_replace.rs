@@ -164,7 +164,7 @@ async fn run(
         conn.close().await;
         return Err(db_failed(&e));
     }
-    let ran = inside(&conn, &plan, &brings.made, brings.stamp, &tables, maker, made_by, stop, progress).await;
+    let ran = inside(&conn, &plan, &brings.made, &brings.settings, brings.stamp, &tables, maker, made_by, stop, progress).await;
     let ran = match ran {
         Ok(_) if stop.is_set() => Err(cancelled()),
         other => other,
@@ -227,6 +227,7 @@ async fn inside(
     shared: &Arc<dyn Connection>,
     plan: &Replace,
     made: &[Made],
+    settings: &[(String, String)],
     stamp: Stamp,
     tables: &HashSet<String>,
     maker: dbee_sql::dumpfilter::trailer::Maker,
@@ -237,7 +238,7 @@ async fn inside(
     let conn = shared.as_ref();
     let objects = objects(conn).await?;
     if let Some(token) = &plan.confirmed {
-        let now = said(conn, &objects, made, stamp).await?;
+        let now = said(conn, &objects, made, settings, stamp).await?;
         if &now.token != token {
             return Err(changed());
         }
@@ -255,9 +256,11 @@ async fn inside(
         return Err(DatabaseError::ReplaceRefused { objects: refused, what_to_do: what }.into_error(format!("{why}; nothing was imported.")));
     }
     // Step 1: what the database holds before.
-    let fk_before = fk_rows(conn).await?;
+    let fk_before = fk_rows(conn, None).await?;
     let views_before = view_states(conn).await?;
     let triggers_before = trigger_states(conn, tables).await?;
+    let whole = whole(&objects, made);
+    let set = settings_of(conn, settings, whole).await?;
     let counters =
         if has_table(conn, "sqlite_sequence").await? { rows(conn, "SELECT name, quote(seq) FROM main.sqlite_sequence").await? } else { Vec::new() };
     // Step 2: triggers, views and indexes first, then the tables.
@@ -274,7 +277,7 @@ async fn inside(
     }
     // Step 3.
     let held = Held(Arc::clone(shared));
-    let mut filter = ReplaceFilter { tables, views: views_of(made), triggers: Vec::new() };
+    let mut filter = ReplaceFilter { tables, views: views_of(made), triggers: Vec::new(), whole };
     let gate = ApplyGate::default();
     let mut running = std::pin::pin!(exec::run(Exec { conn: &held, file: &plan.path, maker, filter: &mut filter, progress, gate: &gate }));
     let ran = tokio::select! {
@@ -323,7 +326,7 @@ async fn inside(
     }
     // Step 5.
     let mut warnings = Vec::new();
-    let fk_after = fk_rows(conn).await?;
+    let fk_after = fk_rows(conn, Some(fk_before.rows.len())).await?;
     let mut in_file_damage = 0u64;
     let mut first_in_file = None;
     for row in fk_after.rows.iter().filter(|r| !fk_before.has(r)) {
@@ -363,6 +366,16 @@ async fn inside(
             code: WarningCode::ForeignKeyDamagedBefore,
             object: Some(format!("main.{}", row.table)),
             message: format!("{} row(s) referenced nothing before the replace and still do (first: {} → {}).", old.len(), row.table, row.parent),
+        });
+    }
+    for s in set.iter().filter(|s| !s.applied) {
+        warnings.push(Warning {
+            code: WarningCode::SettingDropped,
+            object: None,
+            message: format!(
+                "The file's PRAGMA {} = {} was not applied: the file does not make every table of the database, so it stays {}.",
+                s.name, s.file, s.was
+            ),
         });
     }
     let views_after = view_states(conn).await?;
@@ -405,6 +418,7 @@ async fn inside(
         "warnings": warnings,
         "tool": Json::Null,
         "replaced": { "objects": objects_made, "existed": was },
+        "settings": set,
     }))
 }
 
@@ -488,6 +502,12 @@ pub(super) struct Said {
     /// refused naming them.
     refused: Vec<Dependent>,
     lost: Vec<Json>,
+    /// The settings of the whole database the file sets, each with the database's value now
+    /// and whether the replace applies it.
+    settings: Vec<Setting>,
+    /// Why the replace would be refused whatever the file holds, when it would: more rows of the
+    /// database reference nothing than the replace compares (`fixForeignKeys`).
+    blocked: Option<Words>,
     /// A hash of everything above, of the file as it was read (its length, modification time
     /// and bytes), of the database's schema version and of the row count of each table in
     /// `rowsOf`: `database.import`'s `confirmed`.
@@ -495,7 +515,7 @@ pub(super) struct Said {
 }
 
 /// [`Said`] of the database's `objects` and the file's `made`, read on `conn`.
-async fn said(conn: &dyn Connection, objects: &[Object], made: &[Made], stamp: Stamp) -> Result<Said, EngineError> {
+async fn said(conn: &dyn Connection, objects: &[Object], made: &[Made], settings: &[(String, String)], stamp: Stamp) -> Result<Said, EngineError> {
     let (existed, mut refused) = plan_of(objects, made);
     refused.truncate(REPLACES_LISTED);
     let main = |n: &str| format!("main.{n}");
@@ -514,13 +534,16 @@ async fn said(conn: &dyn Connection, objects: &[Object], made: &[Made], stamp: S
     objects_made.sort();
     let mut was: Vec<String> = existed.iter().map(|o| main(&o.shown)).collect();
     was.sort();
+    let set = settings_of(conn, settings, whole(objects, made)).await?;
     let mut out = Said {
+        settings: set,
         rows_of: rows_of.iter().map(|o| main(&o.shown)).collect(),
         triggers,
         trigger_count,
         objects: objects_made,
         existed: was,
         refused,
+        blocked: past_compared(conn).await?.map(|n| Words::new("fixForeignKeys", format!("{}; nothing would be imported.", past_compared_why(n)))),
         ..Said::default()
     };
     // What the token holds besides: the schema version (any change of the schema) and the rows
@@ -542,6 +565,37 @@ async fn said(conn: &dyn Connection, objects: &[Object], made: &[Made], stamp: S
     Ok(out)
 }
 
+/// A setting of the whole database a SQLite dump sets (`PRAGMA user_version` or
+/// `application_id`): the database's value, the file's, and whether the replace applies it.
+#[derive(Clone, Debug, Default, Serialize)]
+pub(super) struct Setting {
+    name: String,
+    was: String,
+    file: String,
+    applied: bool,
+}
+
+/// Whether the file makes every table of the database: only then are the settings of the whole
+/// database the file's to set.
+fn whole(objects: &[Object], made: &[Made]) -> bool {
+    objects.iter().filter(|o| o.kind == "table").all(|o| made.iter().any(|m| m.kind == "table" && m.name == o.name))
+}
+
+/// The file's settings, the last value of each, against the database's values now.
+async fn settings_of(conn: &dyn Connection, file: &[(String, String)], whole: bool) -> Result<Vec<Setting>, EngineError> {
+    let mut out: Vec<Setting> = Vec::new();
+    for (name, value) in file {
+        if let Some(s) = out.iter_mut().find(|s| s.name == *name) {
+            s.file.clone_from(value);
+            continue;
+        }
+        // `name` is one the allowlist passes: user_version or application_id.
+        let was = rows(conn, &format!("PRAGMA main.{name}")).await?.first().and_then(|r| r.first().cloned()).unwrap_or_default();
+        out.push(Setting { name: name.clone(), was, file: value.clone(), applied: whole });
+    }
+    Ok(out)
+}
+
 /// `database.inspectFile`'s `replaces` for the SQLite dump at `path` and the SQLite database
 /// `db`, read in one read transaction of a connection of its own; `None` when the file or the
 /// database cannot be read (the replace itself then says why).
@@ -551,7 +605,7 @@ pub(super) async fn inspect(driver: Arc<dyn Driver>, db: PathBuf, allowed: Optio
     let read = async {
         conn.import_statement(b"BEGIN").await.map_err(|e| db_failed(&e))?;
         let objects = objects(conn.as_ref()).await?;
-        said(conn.as_ref(), &objects, &brings.made, brings.stamp).await
+        said(conn.as_ref(), &objects, &brings.made, &brings.settings, brings.stamp).await
     }
     .await;
     let _ = conn.import_statement(b"ROLLBACK").await;
@@ -587,16 +641,40 @@ impl FkRows {
     }
 }
 
-async fn fk_rows(conn: &dyn Connection) -> Result<FkRows, EngineError> {
+/// How many rows of the database reference nothing through their foreign keys, when they are
+/// more than the replace compares ([`BASELINE_ROWS`]).
+async fn past_compared(conn: &dyn Connection) -> Result<Option<u64>, EngineError> {
+    let n = rows(conn, "SELECT count(*) FROM pragma_foreign_key_check").await?.first().and_then(|r| r.first()).and_then(|n| n.parse::<u64>().ok());
+    Ok(n.filter(|n| *n > u64::try_from(BASELINE_ROWS).unwrap_or(u64::MAX)))
+}
+
+/// Why a database whose `n` rows reference nothing cannot be replaced into.
+fn past_compared_why(n: u64) -> String {
+    format!(
+        "{n} rows of this database reference nothing through their foreign keys, and dbee compares at most {BASELINE_ROWS} before and after a replace, so it cannot tell whether the file leaves more"
+    )
+}
+
+/// The foreign key check's rows; past [`BASELINE_ROWS`] the replace is refused. `before` is
+/// `None` before the file runs, and after it the number of rows there were before.
+async fn fk_rows(conn: &dyn Connection, before: Option<usize>) -> Result<FkRows, EngineError> {
     let limits = Limits { max_rows: BASELINE_ROWS.saturating_add(1), ..QUERY_LIMITS };
     let r = conn.run_untyped("PRAGMA main.foreign_key_check", limits).await.map_err(|e| db_failed(&e))?;
     // Past the rows it compares, dbee cannot tell an old dangling row from a new one: it refuses.
     if !r.complete || r.rows.len() > BASELINE_ROWS {
-        let why = format!(
-            "{} rows of this database reference nothing through their foreign keys, and dbee compares at most {BASELINE_ROWS} before and after a replace, so it cannot tell whether the file leaves more",
-            r.rows_seen
-        );
-        let what = Words::new("fixForeignKeys", "Delete or correct the rows PRAGMA foreign_key_check lists, or import into a new file.");
+        let n = past_compared(conn).await?.unwrap_or(r.rows_seen);
+        let (why, what) = match before {
+            None => (
+                past_compared_why(n),
+                Words::new("fixForeignKeys", "Delete or correct the rows PRAGMA foreign_key_check lists, or import into a new file."),
+            ),
+            Some(before) => (
+                format!(
+                    "After the file's statements, {n} rows reference nothing through their foreign keys ({before} before), more than the {BASELINE_ROWS} dbee compares, so it cannot tell which of them the file added"
+                ),
+                Words::new("fixForeignKeys", "Correct the file's rows that reference nothing, or import into a new file."),
+            ),
+        };
         return Err(DatabaseError::ReplaceRefused { objects: Vec::new(), what_to_do: what }.into_error(format!("{why}; nothing was imported.")));
     }
     let rows = r
@@ -768,6 +846,8 @@ struct ReplaceFilter<'a> {
     views: HashSet<String>,
     /// The file's triggers made so far: the table each is on, its name, its line.
     triggers: Vec<(String, String, u64)>,
+    /// The file makes every table of the database: its settings of the whole database apply.
+    whole: bool,
 }
 
 impl Filter for ReplaceFilter<'_> {
@@ -789,6 +869,9 @@ impl Filter for ReplaceFilter<'_> {
                         "rows for {t} after the file's trigger {name} on it (line {line}), which would run as they go in: a replace runs no trigger of the file on its own rows"
                     ),
                 }
+            }
+            Touch::Sets { .. } if !self.whole => {
+                Verdict::Drop { why: "a setting of the whole database, which a file of only some of its tables does not set" }
             }
             Touch::Creates { kind: "trigger", name, on: Some(on) } if self.tables.contains(&on) || self.views.contains(&on) => {
                 self.triggers.push((on, name, st.line));

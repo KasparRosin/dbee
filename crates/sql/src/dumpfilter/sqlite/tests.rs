@@ -183,7 +183,9 @@ fn touch_names_what_a_statement_makes_or_fills() {
     assert_eq!(touched("INSERT INTO \"Parent\" VALUES (1);"), Touch::Fills("parent".into()));
     assert_eq!(touched("INSERT INTO sqlite_sequence VALUES ('t', 3);"), Touch::Fills("sqlite_sequence".into()));
     assert_eq!(touched("DELETE FROM sqlite_sequence;"), Touch::ClearsCounters);
-    assert_eq!(touched("PRAGMA user_version = 7;"), Touch::Nothing);
+    assert_eq!(touched("PRAGMA user_version = 7;"), Touch::Sets { name: "user_version".into(), value: "7".into() });
+    assert_eq!(touched("PRAGMA Application_ID=-12;"), Touch::Sets { name: "application_id".into(), value: "-12".into() });
+    assert_eq!(touched("PRAGMA foreign_keys=OFF;"), Touch::Nothing);
     assert_eq!(touched("COMMIT;"), Touch::Nothing);
 }
 
