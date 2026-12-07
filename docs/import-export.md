@@ -177,7 +177,7 @@ Good to know:
 - A column named `id` whose values are all present and all different becomes the key. Otherwise dbee adds a key column `id` (`dbee_id` when the file has its own `id`): identity on PostgreSQL, AUTO_INCREMENT on MySQL and MariaDB, INTEGER PRIMARY KEY on SQLite. To have no key, untick that column.
 - A column of numbers with leading zeros or a plus sign (a postal code, an account number) stays text.
 - A header that repeats a name gives each column its own values; in the command, `newColumns[].index` says which is which.
-- dbee reads only the first part of a big file (up to 64 MiB or 5 seconds) to suggest the types. A value further on that its type does not take fails the import, and the message says the type came from the first part of the file: give the column a type every value fits (text takes any) and import again. A JSON key that first appears after that part also fails the import, naming the record and the key: give the key a value or `null` in the file's first object. A missing value in the key column fails it without that sentence.
+- dbee reads only the first part of a big file (up to 64 MiB or 5 seconds) to suggest the types. A value further on that its type does not take fails the import, and the message says the type came from the first part of the file: give the column a type every value fits (text takes any) and import again. A JSON key that first appears after that part also fails the import, naming the record and the key: give the key a value or `null` in the file's first object. A missing value in the key column fails it without that sentence. A time with an offset first met past that part, or imported into an existing `timestamp` column, is stored without its offset, and no warning says so.
 - A JSON string goes into a JSON column as a JSON string (`"123"` stays text); a JSON `null` is SQL NULL.
 - Every row needs a value in the key column. A row without one stops the import and is named.
 - Two names the database treats as one, or a key whose values repeat, are marked on the column, and IMPORT stays off until you fix it. A table name that is in the schema already is refused.
@@ -200,7 +200,7 @@ What is accepted:
 - MySQL and MariaDB: files from `mysqldump` and `mariadb-dump` (which is what dbee's own export runs), plain or gzipped, that end with the line `-- Dump completed`. No tool is needed: dbee runs the statements itself. A file made from one database (`--databases`) loads into the new one under your NAME; its `CREATE DATABASE` and `USE` lines are skipped.
 - A file from a newer PostgreSQL is tried on an older server. Settings the older server does not know are left out, each named once as a warning.
 - Only UTF-8 (PostgreSQL: with `standard_conforming_strings` on).
-- PostgreSQL: without "Keep owners and grants", the owners, grants and session authorization in the file are skipped.
+- PostgreSQL: without "Keep owners and grants", the owners, grants and session authorization in the file are skipped. A `REVOKE … FROM PUBLIC` still runs, so what the file closes to everyone (a SECURITY DEFINER function, say) stays closed.
 
 What is refused, before anything changes:
 
@@ -220,7 +220,7 @@ Good to know:
 - MySQL and MariaDB commit each statement as it runs, so the new database is the safeguard: dbee makes it first, loads the file through a second connection, and drops it after a failure or a cancel (a cancel ends the load connection first, so no statement of the file runs after it). If dbee is killed, or cannot reach the server, the new database stays with part of the file in it, under the name you gave: drop it yourself. dbee does not look for it later.
 - A new MySQL or MariaDB database's NAME can be up to 64 characters, letters with accents included.
 - A MySQL or MariaDB file whose column defaults read a sequence of its own database gets the new database's sequence of that name, and a warning says how many.
-- A routine, trigger or event that the file defines keeps its `DEFINER`, and a body may not change `sql_mode` or the character sets.
+- A routine, trigger or event that the file defines keeps its `DEFINER`, and a body may not change `sql_mode` or the character sets. A `DEFINER` naming another account than yours needs an account allowed to set it (SET_USER_ID or SUPER); otherwise the import stops at it and nothing is kept: import as such an account, or remove the `DEFINER=` clauses.
 - When the file comes from another server version, a statement the server refuses stops the import and the notice names both versions.
 - A SQLite dump whose rows reference nothing through their foreign keys imports into a new file as the file has them, and the notice warns (`foreignKeyDamagedInFile`) with how many rows and the first table pair.
 - On failure, DETAILS shows the line number, the statement and the server's full error. COPY ALL copies all three.
@@ -309,7 +309,7 @@ A UNIQUE, CHECK, EXCLUDE or FOREIGN KEY constraint that the database has on a re
 
 A plain SQL file without `DROP` statements (`pg_dump`'s default output, and dbee's own plain SQL export) replaces too: dbee writes the drop of exactly what the file makes and runs each through the same checks as the file's own statements. It refuses, with the reason on the screen, when it cannot write the exact drop of one of the file's objects (an operator, for one), or when that drop is refused. Then export the database again as an archive (the default), or with `pg_dump --clean`, or import the file into a new database.
 
-A partitioned table with a primary key replaces: the file's drop of each partition's copy of its parent's key is left out, since the drop of the parent takes it along, and the result lists it in `replaced.leftOut`. A table the file makes that is, in the database, a partition of a table the file does not make is refused by name (detach it first), and so is an index of the file's name on another table (rename or drop it).
+A partitioned table with a primary key replaces: the file's drop of each partition's copy of its parent's key is left out, since the drop of the parent takes it along, and the result lists it in `replaced.leftOut`. A table the file makes that is, in the database, a partition or an inheriting child of a table the file does not make is refused by name (detach it first), and so is an index of the file's name on another table (rename or drop it).
 
 An archive is read by running `pg_restore` twice, once to read what it makes and once inside the replace's transaction, held to those objects. A gzipped archive must be unzipped first, and an archive of rows only (`--data-only`) does not replace tables.
 
@@ -326,7 +326,7 @@ When another session holds a lock: dbee locks the tables the file replaces (`ACC
 
 "The database changed since the file was inspected" means: what dbee reads again inside its transaction, after the locks, no longer matches what the dialog showed (a table, trigger, rule, policy, what exists, what refuses, who owns what). The replace is refused and nothing changes. The same holds when the file itself was touched or rewritten after the dialog read it, which dbee checks by its content and by which file it is (device, inode, size, modification and change times), once it holds the locks and again after the file's last statement, before it commits. Read the new confirmation and press REPLACE again.
 
-A replace that fails on a statement the server refuses ends with the server's error and nothing changed. The file may make at most 100,000 objects. Afterwards dbee reloads the open table tabs of the connection, as after a replace of rows, but not the tree: choose **View ▸ Refresh Schema** to see a changed structure.
+A replace that fails on a statement the server refuses ends with the server's error and nothing changed. The file may make at most 100,000 objects. Afterwards dbee reads the database's structure again and reloads the open table tabs of the connection; a tab with staged edits, or showing STRUCTURE, is left as it is.
 
 ### A dump (SQLite)
 
