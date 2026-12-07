@@ -854,9 +854,12 @@ fn sqlite_export_of_a_picked_table_holds_its_triggers_named_in_any_case() {
     );
     let mut s = sqlite_session(&file);
     let _ = std::fs::remove_file(&file);
+    // Which `sqlite_stat*` tables exist is the SQLite build's: `ANALYZE` makes `sqlite_stat4` too
+    // where SQLite was built with it, and the shell's build and dbee's differ there. The file
+    // fills `sqlite_stat1`: its rows are compared, every other object exactly.
     let queries = [
-        "SELECT type || ' ' || name FROM sqlite_schema ORDER BY 1",
-        "SELECT tbl || '/' || ifnull(idx, '-') FROM sqlite_stat1 ORDER BY 1",
+        "SELECT type || ' ' || name FROM sqlite_schema WHERE name NOT LIKE 'sqlite\\_stat%' ESCAPE '\\' ORDER BY 1",
+        "SELECT tbl || '/' || ifnull(idx, '-') || '/' || stat FROM sqlite_stat1 ORDER BY 1",
         "INSERT INTO Items(a) VALUES ('z'); UPDATE Items SET a = 'Q' WHERE a = 'x'; SELECT a || '/' || up FROM Items ORDER BY id",
     ];
     for picked in ["Items", "items", "ITEMS"] {
@@ -868,8 +871,8 @@ fn sqlite_export_of_a_picked_table_holds_its_triggers_named_in_any_case() {
         assert_eq!(
             read_back_both(&mut s, &sqlite3, &path, &queries),
             [
-                "index items_a\ntable Items\ntable sqlite_sequence\ntable sqlite_stat1\ntrigger items_lo\ntrigger items_up\n",
-                "Items/items_a\n",
+                "index items_a\ntable Items\ntable sqlite_sequence\ntrigger items_lo\ntrigger items_up\n",
+                "Items/items_a/1 1\n",
                 "Q/q\nz/Z\n"
             ],
             "{picked}"
