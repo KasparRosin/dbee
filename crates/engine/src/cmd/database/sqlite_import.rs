@@ -21,7 +21,7 @@ use super::import::exec_failed;
 use super::inspect::{mismatch, read_failed};
 use super::{DatabaseError, MadeBy};
 use crate::jobs::Stop;
-use crate::transfers::{Started, TransferError, TransferFrom, TransferKind, Warning, WarningCode, Words, cancelled, db_failed};
+use crate::transfers::{Started, TransferError, TransferFrom, TransferKind, Warning, WarningCode, cancelled, db_failed};
 use crate::{ConnectionId, EngineError, Json, Outcome, Session, Which};
 
 /// What the command decided, for the job.
@@ -117,8 +117,7 @@ pub(super) fn check_file(facts: &Inspected) -> Result<(Maker, MadeBy), EngineErr
     match facts.kind {
         Kind::SqliteSql => {}
         Kind::Sql => {
-            let why = Words::new("unknownMaker", "No known tool made this file, so dbee cannot tell whether it is complete.");
-            let what = Words::new("useDumpTool", "Export the database again with dbee or the sqlite3 shell's .dump.");
+            let (why, what) = super::inspect::unknown_maker(DbKind::Sqlite);
             return Err(DatabaseError::DumpRefused { why, object: None, statement: None, line: None, what_to_do: what }
                 .into_error("No known tool made this file; nothing was imported."));
         }

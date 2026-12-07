@@ -197,8 +197,7 @@ fn check_file(facts: &Inspected, kind: DbKind) -> Result<(), EngineError> {
     match facts.kind {
         Kind::MysqlSql | Kind::MariadbSql => {}
         Kind::Sql => {
-            let why = Words::new("unknownMaker", "No known tool made this file, so dbee cannot tell whether it is complete.");
-            let what = Words::new("useDumpTool", "Export the database again with mysqldump, mariadb-dump or dbee.");
+            let (why, what) = super::inspect::unknown_maker(kind);
             return Err(DatabaseError::DumpRefused { why, object: None, statement: None, line: None, what_to_do: what }
                 .into_error("No known tool made this file; nothing was imported."));
         }
