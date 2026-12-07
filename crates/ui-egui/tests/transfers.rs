@@ -2135,7 +2135,11 @@ fn a_database_import_runs_and_says_what_it_replaced() {
     ui.frame();
     assert!(dialog(&mut ui).is_null(), "REPLACE started it");
     ui.until("the notice", |ui| ui.tag("notice").is_some());
-    assert_eq!(ui.value("notice"), json!("Replaced dbee from shop.sql."), "the fake answers no `objects` or `existed`: nothing is counted");
+    assert_eq!(
+        ui.value("notice"),
+        json!("Replaced dbee from shop.sql: 3 objects dropped and made again, 1 made new."),
+        "the fake names 4 objects the file makes, 3 of which the database had"
+    );
 }
 
 #[test]
