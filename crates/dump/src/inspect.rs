@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use dbee_sql::Dialect;
 use dbee_sql::dumpfilter::postgres::Facts;
 use dbee_sql::dumpfilter::trailer::{self, Maker};
+use dbee_sql::export::file_mark;
 use dbee_sql::splitter::{Piece, SplitError, Splitter, Statement};
 
 use crate::exec::is_gzip;
@@ -317,17 +318,13 @@ impl Scan {
     }
 }
 
-/// The first line dbee's INSERT writer gives a SQL file of rows, `-- dbee rows export (<engine>)`:
-/// the engine it came from. Only that exact line, and only as a file's first line, names dbee.
-pub const DBEE_ROWS: &str = "-- dbee rows export (";
-
+/// The engine named by the first line dbee's INSERT writer gives a SQL file of rows
+/// ([`file_mark`]). Only that exact line, and only as a file's first line, names dbee.
 fn dbee_rows(line: &str) -> Option<&'static str> {
-    match line.strip_prefix(DBEE_ROWS)?.strip_suffix(')')? {
-        "PostgreSQL" => Some("PostgreSQL"),
-        "MySQL" => Some("MySQL"),
-        "SQLite" => Some("SQLite"),
-        _ => None,
-    }
+    [("PostgreSQL", Dialect::Postgres), ("MySQL", Dialect::MySql), ("SQLite", Dialect::Sqlite)]
+        .into_iter()
+        .find(|(_, d)| file_mark(*d).strip_suffix('\n') == Some(line))
+        .map(|(engine, _)| engine)
 }
 
 /// The line the sqlite3 shell's `.dump` writes before its usual first one when the database has
