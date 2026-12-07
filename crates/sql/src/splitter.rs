@@ -229,12 +229,6 @@ impl Splitter {
         }
     }
 
-    /// The same with a lower cap (tests).
-    pub fn with_cap(mut self, cap: usize) -> Splitter {
-        self.cap = cap;
-        self
-    }
-
     /// The same with lower caps of tokens, for a statement and for those kept at once (tests).
     pub fn with_tokens(mut self, statement: usize, body: usize) -> Splitter {
         self.tokens = statement;
@@ -253,11 +247,6 @@ impl Splitter {
 
     pub fn reading(&self) -> Reading {
         self.reading
-    }
-
-    /// The bytes handed out so far, as pieces or as the space and comments between them.
-    pub fn consumed(&self) -> u64 {
-        self.offset.saturating_add(self.start as u64)
     }
 
     /// The next bytes of the file.
@@ -920,7 +909,7 @@ mod tests {
         assert_eq!(s.next_piece(), Err(err));
         // A line command and a COPY line too.
         let small = |d: Dialect, input: &[u8]| {
-            let mut s = Splitter::new(d).with_cap(64);
+            let mut s = Splitter { cap: 64, ..Splitter::new(d) };
             s.push(input).and_then(|()| s.next_piece().and_then(|_| s.next_piece()))
         };
         assert!(matches!(small(Dialect::Postgres, &[b"\\restrict ".as_slice(), &[b'k'; 100]].concat()), Err(SplitError::TooLong { .. })));
@@ -930,7 +919,7 @@ mod tests {
     /// A push far over the cap is refused before the buffer grows for it.
     #[test]
     fn a_push_far_over_the_cap_is_refused_before_it_allocates() {
-        let mut s = Splitter::new(Dialect::Postgres).with_cap(64);
+        let mut s = Splitter { cap: 64, ..Splitter::new(Dialect::Postgres) };
         s.push(b"SELECT 1").unwrap();
         let (len, capacity) = (s.buf.len(), s.buf.capacity());
         assert!(matches!(s.push(&[b'x'; 100_000]), Err(SplitError::TooLong { .. })));
@@ -990,7 +979,7 @@ mod tests {
             let (got, _) = after_fill(d, b"SELECT 1;\n", b"-- c\n\n", 500_000 * 6, b"CREATE TABLE t (a int);\n");
             assert_eq!(got.map(|p| p.len()), Ok(2), "{d:?}");
             // Nor against the cap of bytes: 3 MiB of comments before a statement under a 1 MiB cap.
-            let mut s = Splitter::new(d).with_cap(1 << 20);
+            let mut s = Splitter { cap: 1 << 20, ..Splitter::new(d) };
             let mut n = 0;
             let chunk = b"/* c */ -- c\n".repeat(5000);
             for _ in 0..(3 << 20) / chunk.len() {
