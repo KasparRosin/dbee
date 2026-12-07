@@ -12,7 +12,6 @@ use dbee_config::DbKind;
 use dbee_driver::{Connection, Purpose, QUERY_LIMITS};
 use dbee_dump::inspect::{self, Inspected, Kind};
 use dbee_dump::tools::{ArchiveFormat, Need, Version, search};
-use dbee_sql::Dialect;
 
 use super::{DumpKind, DumpSource, FileFacts, MadeBy, ObjectCounts, OnTable, REPLACES_LISTED, Replaces, Versions, tools};
 use crate::jobs::Stop;
@@ -432,12 +431,7 @@ pub(super) async fn whole_replaces_of(conn: &dyn Connection, file: &dbee_dump::p
 /// The user's triggers (not a key's own), rules and row-security policies on the relations of
 /// `set`, each list with its whole count, in a [`Replaces`] otherwise empty.
 async fn users_code(conn: &dyn Connection, set: &[super::replace::Rel]) -> Option<Replaces> {
-    let d = Dialect::Postgres;
-    let mut oids = Vec::with_capacity(set.len());
-    for r in set {
-        oids.push(format!("{}::pg_catalog.oid", d.literal(&r.oid).ok()?));
-    }
-    let oids = oids.join(", ");
+    let oids = super::replace::oid_list(set).ok()?;
     let on = |from: &str, name: &str, rel: &str, extra: &str| {
         format!(
             "SELECT n.nspname::text || '.' || c.relname::text, x.{name}::text, count(*) OVER ()::text FROM {from} x \

@@ -413,7 +413,7 @@ fn rel_of(row: Vec<String>) -> Option<Rel> {
 }
 
 /// `oids` as a list of oid literals for `IN (…)`; `0` for none, which no relation has.
-fn oid_list(rels: &[Rel]) -> Result<String, Failed> {
+pub(super) fn oid_list(rels: &[Rel]) -> Result<String, Failed> {
     if rels.is_empty() {
         return Ok("0".into());
     }
