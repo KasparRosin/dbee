@@ -967,3 +967,45 @@ fn a_file_that_makes_an_fts5_table_and_every_other_sets_the_user_version() {
     assert!(!done["warnings"].to_string().contains("settingDropped"), "{done}");
     assert_eq!(shell(&sqlite3, &db, "SELECT body FROM f"), "bye\n");
 }
+
+/// The rows an import counts are the rows its file puts into tables: not the AUTOINCREMENT
+/// counters (`sqlite_sequence`) or the statistics (`sqlite_stat1`) a dump also writes, which are
+/// SQLite's own. Seven rows are seven, from the shell's `.dump` and from dbee's export, into a new
+/// file and as a replace alike.
+#[test]
+fn the_rows_counted_are_the_rows_of_the_file_s_tables() {
+    let sqlite3 = dbee_testkit::require_tool!(dbee_testkit::on_path("sqlite3"), "sqlite3");
+    let (mut s, _, _) = with_target(&sqlite3, TARGET);
+    let dir = s.home.home.join("dbs");
+    let src = dir.join("counted.sqlite");
+    shell(
+        &sqlite3,
+        &src,
+        "CREATE TABLE counted(id INTEGER PRIMARY KEY AUTOINCREMENT, a TEXT); CREATE INDEX counted_a ON counted(a);\
+         INSERT INTO counted(a) VALUES ('1'), ('2'), ('3'), ('4'), ('5'), ('6'), ('7'); ANALYZE;",
+    );
+    let theirs = dir.join("counted-shell.sql");
+    std::fs::write(&theirs, shell(&sqlite3, &src, ".dump")).unwrap();
+    let ours = dir.join("counted-dbee.sql");
+    {
+        let mut from = session();
+        let id = save(
+            &mut from,
+            ConnectionConfig { name: "c".into(), kind: DbKind::Sqlite, file: Some(src.clone()), ..ConnectionConfig::default() },
+            None,
+        );
+        open(&mut from, json!({ "id": id }));
+        from.run_blocking("database.export", json!({ "path": ours }), T).unwrap_or_else(|e| panic!("export: {e} {}", e.data()));
+    }
+    for (n, dump) in [&theirs, &ours].into_iter().enumerate() {
+        let text = std::fs::read_to_string(dump).unwrap();
+        assert!(text.contains("INSERT INTO sqlite_sequence") && text.contains("INSERT INTO sqlite_stat1"), "{}: {text}", dump.display());
+        let made = dir.join(format!("counted-new{n}.sqlite"));
+        let new = s
+            .run_blocking("database.import", json!({ "path": dump, "into": "new", "file": made }), T)
+            .unwrap_or_else(|e| panic!("{}: {e} [{}] {}", dump.display(), e.code(), e.data()));
+        assert_eq!(new["rows"], json!(7), "{}: {new}", dump.display());
+        let replaced = replace(&mut s, dump).unwrap_or_else(|e| panic!("{}: {e} [{}] {}", dump.display(), e.code(), e.data()));
+        assert_eq!(replaced["rows"], json!(7), "{}: {replaced}", dump.display());
+    }
+}
