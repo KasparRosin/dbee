@@ -519,6 +519,8 @@ impl Stream<'_> {
     /// Forgets the tokens before `k`.
     fn forget(&mut self, k: usize) {
         let n = k.saturating_sub(self.base).min(self.toks.len());
+        #[cfg(test)]
+        tests::MOVED.with(|m| m.set(m.get().saturating_add(self.toks.len().saturating_sub(n))));
         self.toks.drain(..n);
         self.base = self.base.saturating_add(n);
     }
@@ -783,6 +785,51 @@ pub fn reach(d: Dialect, tokens: &[Token], k: usize, text: &str) -> usize {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    thread_local! {
+        /// The kept tokens [`Stream::forget`] has moved to the buffer's front, on this thread.
+        pub(super) static MOVED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// The statements the splitter cuts `text` into, and the kept tokens moved while it did.
+    fn split_counting(d: Dialect, text: &str) -> (Vec<String>, usize) {
+        MOVED.with(|m| m.set(0));
+        let mut sp = crate::splitter::Splitter::new(d);
+        let mut got = Vec::new();
+        assert!(sp.push(text.as_bytes()).is_ok());
+        sp.finish();
+        while let Ok(Some(p)) = sp.next_piece() {
+            if let crate::splitter::Piece::Statement(st) = p {
+                got.push(String::from_utf8_lossy(&st.text).into_owned());
+            }
+        }
+        (got, MOVED.with(std::cell::Cell::get))
+    }
+
+    /// Lookahead windows of `n` comment tokens: forgetting them one at a time moves each kept token
+    /// at most a bounded number of times, so the work grows with the file, not with its square.
+    #[test]
+    fn forgetting_a_long_lookahead_window_is_linear() {
+        let shapes: [(Dialect, &str, &str, usize); 5] = [
+            (Dialect::MySql, "CREATE PROCEDURE p() BEGIN IF 1 THEN SELECT 1; END ", " IF; END;\nSELECT 9;\n", 2),
+            (Dialect::MySql, "CREATE PROCEDURE p() BEGIN SELECT 1;", " SELECT 2; END;\nSELECT 9;\n", 2),
+            (Dialect::MySql, "CREATE ", " TABLE t (a int);\nSELECT 9;\n", 2),
+            (Dialect::MySql, "SELECT 1 ", " ;\nSELECT 9;\n", 2),
+            (Dialect::Postgres, "CREATE ", " FUNCTION f() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT 1; END;\nSELECT 9;\n", 2),
+        ];
+        for (d, head, tail, statements) in shapes {
+            let mut moved = Vec::new();
+            for n in [2_000usize, 8_000] {
+                let text = format!("{head}{}{tail}", "/**/".repeat(n));
+                let (got, m) = split_counting(d, &text);
+                assert_eq!(got.len(), statements, "{head}…{tail}: {got:?}");
+                let tokens = tokenize(d, &text).len();
+                assert!(m <= tokens, "{head}…{tail} n={n}: {m} kept tokens moved for {tokens} tokens");
+                moved.push(m);
+            }
+            assert!(moved[1] <= moved[0] * 9 / 2 + 64, "{head}…{tail}: moved {moved:?} at n and 4n");
+        }
+    }
 
     fn kinds(sql: &str) -> Vec<(TokenKind, &str)> {
         kinds_in(Dialect::Postgres, sql)
