@@ -599,7 +599,7 @@ pub(crate) fn tables_unread(facts: &Json) -> bool {
 }
 
 /// `1 table`, `48 tables`.
-fn count(n: u64, one: &str, many: &str) -> String {
+pub(crate) fn count(n: u64, one: &str, many: &str) -> String {
     if n == 1 { format!("1 {one}") } else { format!("{} {many}", thousands(n)) }
 }
 

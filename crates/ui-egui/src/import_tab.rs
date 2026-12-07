@@ -56,6 +56,7 @@ use crate::components::segmented::Segmented;
 use crate::components::toast::Kind;
 use crate::components::tooltip::Hint;
 use crate::connections::tilde;
+use crate::database_import::{and_list, count};
 use crate::picker::{self, Answer, Ask, Wanted};
 use crate::theme::size::{BAR_H, BUTTON_GAP, FILTER_BAR_PAD_X, GRID_CELL_PAD_X, GRID_HEADER_GAP, GRID_HEADER_H, ROW_H};
 use crate::theme::{self, Text, Words};
@@ -179,21 +180,12 @@ pub(crate) struct Said {
 
 /// `a`, `` `a` and `b` ``, `` `a`, `b` and `c` ``.
 fn names(list: &[String]) -> String {
-    let quoted: Vec<String> = list.iter().map(|n| format!("`{n}`")).collect();
-    match quoted.split_last() {
-        None => String::new(),
-        Some((last, [])) => last.clone(),
-        Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
-    }
+    and_list(&list.iter().map(|n| format!("`{n}`")).collect::<Vec<_>>())
 }
 
 /// A line of the page as drawn: each name in backticks in the data face, the backticks dropped.
 pub(crate) fn line_words(line: &str) -> Words {
     crate::app::warning_words(None, line)
-}
-
-fn count(n: u64, one: &str, many: &str) -> String {
-    if n == 1 { format!("1 {one}") } else { format!("{} {many}", thousands(n)) }
 }
 
 /// What the page says of `draft`, every word from its fields.
