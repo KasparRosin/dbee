@@ -22,9 +22,6 @@ const READS: &[(u32, ArchiveFormat)] =
 /// The newest Postgres major whose formats dbee knows.
 const NEWEST_KNOWN_PG: u32 = 18;
 
-/// From this major on `pg_dump` writes format 1.16, which `pg_restore` 16 and older cannot read.
-const TOOL17: u32 = 17;
-
 /// Whether `pg_restore` of `major` reads `archive`.
 fn reads(major: u32, archive: ArchiveFormat) -> bool {
     if major > NEWEST_KNOWN_PG {
@@ -161,17 +158,14 @@ impl Misfit {
     }
 }
 
-/// The rules applied to a search's tools: per tool its misfit (`None`: it fits), the index of
-/// the one a run uses, and whether the file will need a tool of 17 or newer to read.
+/// The rules applied to a search's tools: per tool its misfit (`None`: it fits), and the index of
+/// the one a run uses.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Verdict {
     /// One per found tool, in the same order.
     pub misfits: Vec<Option<Misfit>>,
     /// The tool a run uses, an index into the found tools; `None` when none fits.
     pub chosen: Option<usize>,
-    /// A Postgres export whose chosen `pg_dump` is 17 or newer: its archive is format 1.16, which
-    /// `pg_restore` 16 and older cannot read (`needsTool17`).
-    pub needs_tool17: bool,
 }
 
 /// Applies the rules to `found` (in search order):
@@ -200,8 +194,7 @@ pub fn choose(found: &[Found], need: &Need) -> Verdict {
         Need::Export { .. } | Need::PgImport { .. } => fitting().min_by_key(|(_, _, v)| Reverse(*v)),
     };
     let chosen = picked.or(best);
-    let needs_tool17 = matches!(need, Need::Export { family: ToolFamily::Postgres, .. }) && chosen.is_some_and(|(_, _, v)| v.major >= TOOL17);
-    Verdict { misfits, chosen: chosen.map(|(i, _, _)| i), needs_tool17 }
+    Verdict { misfits, chosen: chosen.map(|(i, _, _)| i) }
 }
 
 fn misfit(found: &Found, need: &Need) -> Option<Misfit> {
