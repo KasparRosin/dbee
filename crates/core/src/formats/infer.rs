@@ -182,6 +182,13 @@ mod tests {
         assert_eq!(guess(&texts(&["2026-03-01T10:00:00Z", "2026-03-01T10:00:00-05:00"]), iso), Kind::TimestampZone);
         assert_eq!(guess(&texts(&["2026-03-01 10:00:00", "2026-03-01T10:00:00+0530"]), iso), Kind::TimestampZone);
         assert_eq!(guess(&texts(&["2026-03-01 10:00:00", "2026-03-02"]), iso), Kind::Timestamp);
+        // A `+` or `-` that is not an offset right after the time is no zone.
+        for v in ["2024-01-02 10:00 - note", "2024-01-02 - 2024-01-05", "2024-01-02T10:00:00 -", "2024-01-02 10:00-x", "2024-01-02 Z"] {
+            assert_ne!(guess(&texts(&[v]), iso), Kind::TimestampZone, "{v}");
+        }
+        for v in ["2026-03-01 10:00:00 +05:00", "2026-03-01T10:00:00.5-05", "2026-03-01T10:00z", "2026-03-01 10:00:00.123456+0530"] {
+            assert_eq!(guess(&texts(&[v]), iso), Kind::TimestampZone, "{v}");
+        }
         assert_eq!(guess(&texts(&["31.02.2026"]), comma), Kind::Text, "no such day");
         assert_eq!(guess(&texts(&["2026-03-01"]), point), Kind::Date);
         assert_eq!(guess(&[RawValue::Json("{\"a\": 1}".into()), RawValue::Json("[]".into())], point), Kind::Json);
