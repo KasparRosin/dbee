@@ -271,11 +271,7 @@ fn suggested_name(table: &TableRef, kind: Option<DbKind>, ext: &str) -> String {
     };
     let end = format!("-{}.{}", stamp(), file_name_part(ext));
     // Cut to the longest name a file system takes, as the several tables' names are.
-    let mut keep = NAME_BYTES.saturating_sub(end.len()).min(stem.len());
-    while !stem.is_char_boundary(keep) {
-        keep -= 1;
-    }
-    format!("{}{end}", &stem[..keep])
+    format!("{}{end}", crate::view::cut(&stem, NAME_BYTES.saturating_sub(end.len())))
 }
 
 /// `2026-12-05-1430`: now, in UTC (dbee reads no time zone yet).
@@ -810,13 +806,7 @@ fn aside_path(path: &Path, n: u64) -> PathBuf {
 
 /// `name` cut to at most `room` bytes.
 fn cut_name(name: &std::ffi::OsStr, room: usize) -> std::ffi::OsString {
-    let text = |t: &str| {
-        let mut at = room.min(t.len());
-        while !t.is_char_boundary(at) {
-            at = at.saturating_sub(1);
-        }
-        std::ffi::OsString::from(t.get(..at).unwrap_or_default())
-    };
+    let text = |t: &str| std::ffi::OsString::from(crate::view::cut(t, room));
     if let Some(t) = name.to_str() {
         return text(t);
     }
@@ -930,11 +920,7 @@ fn file_in(folder: &Path, schema: &str, table: &str, ext: &str, tagged: bool) ->
     let ext = file_name_part(ext);
     let name = if tagged || stem.len() + 1 + ext.len() > NAME_BYTES {
         let tag = format!("~{:016x}", fnv1a(&[schema.as_bytes(), &[0], table.as_bytes()]));
-        let mut keep = NAME_BYTES.saturating_sub(tag.len() + 1 + ext.len()).min(stem.len());
-        while !stem.is_char_boundary(keep) {
-            keep -= 1;
-        }
-        format!("{}{tag}.{ext}", &stem[..keep])
+        format!("{}{tag}.{ext}", crate::view::cut(&stem, NAME_BYTES.saturating_sub(tag.len() + 1 + ext.len())))
     } else {
         format!("{stem}.{ext}")
     };
