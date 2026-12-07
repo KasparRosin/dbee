@@ -486,10 +486,20 @@ const NONE_MADE: &str = " No database was made.";
 /// `message`: a tool failure whose cause the engine knows (`known`, about `object`) in its own
 /// words, else the tool's first line; a tool gone since the dialog, or refused, as the dialog
 /// says it; a statement of the file the import refused or the server rejected, by its line; any
-/// other error its message.
+/// other error its message. A new database the failed import could not drop again
+/// (`leftDatabase`) is named at the end, once, in place of the engine's own sentence about it.
 fn database_failure(code: &str, data: &Json, message: &str, database: &str, side: Side<'_>) -> Words {
     let text = |key: &str| data[key].as_str().map(str::trim).filter(|s| !s.is_empty());
-    let tail = side.tail();
+    let left = text("leftDatabase").filter(|_| matches!(side, Side::Import { replace: false, .. }));
+    let tail = match left {
+        Some(name) => Words::from(" The new database ").name(name).plain(" could not be dropped afterwards: drop it yourself."),
+        None => Words::from(side.tail()),
+    };
+    // The engine ends its message with a sentence of its own about the database left.
+    let message = match left.and_then(|name| message.find(&format!("The new database {name} could not be dropped"))) {
+        Some(at) => message[..at].trim_end(),
+        None => message,
+    };
     let file = match side {
         Side::Import { file, .. } => file,
         Side::Export => "",
@@ -505,32 +515,32 @@ fn database_failure(code: &str, data: &Json, message: &str, database: &str, side
             let object = text("object");
             let noun = side.noun();
             match (text("known"), object) {
-                (Some("connectionLost"), _) => Words::default().name(tool).plain(" lost the connection to the server.").plain(tail),
-                (Some("diskFull"), _) => Words::from("The disk is full.").plain(tail),
-                (Some("lockTimeout"), Some(table)) => Words::default().name(table).plain(" is in use by another session.").plain(tail),
-                (Some("lockTimeout"), None) => Words::from("A table is in use by another session.").plain(tail),
+                (Some("connectionLost"), _) => Words::default().name(tool).plain(" lost the connection to the server.").and(&tail),
+                (Some("diskFull"), _) => Words::from("The disk is full.").and(&tail),
+                (Some("lockTimeout"), Some(table)) => Words::default().name(table).plain(" is in use by another session.").and(&tail),
+                (Some("lockTimeout"), None) => Words::from("A table is in use by another session.").and(&tail),
                 (Some("deadlock"), _) => {
-                    Words::from(format!("The {noun} ran into another session's changes (a deadlock).")).plain(tail).plain(" Try again.")
+                    Words::from(format!("The {noun} ran into another session's changes (a deadlock).")).and(&tail).plain(" Try again.")
                 }
                 (Some("authPlugin"), _) => {
-                    Words::default().name(tool).plain(" can't log in to this server with its authentication method.").plain(tail)
+                    Words::default().name(tool).plain(" can't log in to this server with its authentication method.").and(&tail)
                 }
-                (Some("passwordWrong"), Some(user)) => Words::from("The server refused the password of ").name(user).plain(".").plain(tail),
-                (Some("passwordWrong"), None) => Words::from("The server refused the password.").plain(tail),
+                (Some("passwordWrong"), Some(user)) => Words::from("The server refused the password of ").name(user).plain(".").and(&tail),
+                (Some("passwordWrong"), None) => Words::from("The server refused the password.").and(&tail),
                 (Some("databaseMissing"), named) => {
-                    Words::from("The database ").name(named.unwrap_or(database)).plain(" isn't on the server.").plain(tail)
+                    Words::from("The database ").name(named.unwrap_or(database)).plain(" isn't on the server.").and(&tail)
                 }
                 (Some("roleMissing"), Some(role)) => {
-                    Words::from("Role ").name(role).plain(" doesn't exist here: turn off Keep owners and grants.").plain(tail)
+                    Words::from("Role ").name(role).plain(" doesn't exist here: turn off Keep owners and grants.").and(&tail)
                 }
-                (Some("roleMissing"), None) => Words::from("A role the file names doesn't exist here: turn off Keep owners and grants.").plain(tail),
+                (Some("roleMissing"), None) => Words::from("A role the file names doesn't exist here: turn off Keep owners and grants.").and(&tail),
                 (Some("definerMissing"), Some(user)) => {
-                    Words::from("User ").name(user).plain(" doesn't exist here: turn off Keep owners and grants.").plain(tail)
+                    Words::from("User ").name(user).plain(" doesn't exist here: turn off Keep owners and grants.").and(&tail)
                 }
                 (Some("definerMissing"), None) => {
-                    Words::from("A definer the file names doesn't exist here: turn off Keep owners and grants.").plain(tail)
+                    Words::from("A definer the file names doesn't exist here: turn off Keep owners and grants.").and(&tail)
                 }
-                (Some("archiveTooNew"), _) => Words::default().name(tool).plain(" can't read this archive: it is newer.").plain(tail),
+                (Some("archiveTooNew"), _) => Words::default().name(tool).plain(" can't read this archive: it is newer.").and(&tail),
                 (Some("olderTarget"), what) => {
                     let (from, runs) = (data["versions"]["file"].as_str(), data["versions"]["server"].as_str());
                     let lead = match (from, runs) {
@@ -538,15 +548,15 @@ fn database_failure(code: &str, data: &Json, message: &str, database: &str, side
                         _ => Words::from("This file comes from a newer server: "),
                     };
                     match what {
-                        Some(o) => lead.name(o).plain(" is newer than this server understands.").plain(tail),
-                        None => lead.plain("something in it is newer than this server understands.").plain(tail),
+                        Some(o) => lead.name(o).plain(" is newer than this server understands.").and(&tail),
+                        None => lead.plain("something in it is newer than this server understands.").and(&tail),
                     }
                 }
-                _ if code == "server" => at_line().plain(format!(" failed: {}.", message_of(data, message))).plain(tail),
-                _ => failed_with(database, text("firstLine").unwrap_or(message.trim()), side),
+                _ if code == "server" => at_line().plain(format!(" failed: {}.", message_of(data, message))).and(&tail),
+                _ => failed_with(database, text("firstLine").unwrap_or(message.trim()), side, &tail),
             }
         }
-        "server" if matches!(side, Side::Import { .. }) => at_line().plain(format!(" failed: {}.", message_of(data, message))).plain(tail),
+        "server" if matches!(side, Side::Import { .. }) => at_line().plain(format!(" failed: {}.", message_of(data, message))).and(&tail),
         "dumpRefused" => {
             let why = data["why"]["message"].as_str().unwrap_or(message).trim().trim_end_matches('.');
             let what = data["whatToDo"]["message"].as_str().map(|w| format!(" {}", w.trim())).unwrap_or_default();
@@ -554,12 +564,12 @@ fn database_failure(code: &str, data: &Json, message: &str, database: &str, side
             let said = if data["line"].is_u64() { at_line().plain(format!(": {why}.")) } else { Words::from(format!("{why}.")) };
             // A file of rows only is refused before a new database is made: none was dropped.
             let tail = match side {
-                Side::Import { replace: false, .. } if data["why"]["code"] == "rowsOnly" => NONE_MADE,
+                Side::Import { replace: false, .. } if data["why"]["code"] == "rowsOnly" => Words::from(NONE_MADE),
                 _ => tail,
             };
-            said.plain(tail).plain(what)
+            said.and(&tail).plain(what)
         }
-        "dumpIncomplete" => Words::default().name(file).plain(" ends in the middle of a statement: it was cut short.").plain(tail),
+        "dumpIncomplete" => Words::default().name(file).plain(" ends in the middle of a statement: it was cut short.").and(&tail),
         // The SSH server's doing, not the database's: where the connection was to go, and the
         // SSH server's reason when it gave one.
         "forwardRefused" => {
@@ -570,21 +580,21 @@ fn database_failure(code: &str, data: &Json, message: &str, database: &str, side
             };
             let lead = Words::from("The SSH server wouldn't carry the connection to ").name(to);
             match text("message") {
-                Some(why) => lead.plain(format!(": {}.", why.trim_end_matches('.'))).plain(tail),
-                None => lead.plain(".").plain(tail),
+                Some(why) => lead.plain(format!(": {}.", why.trim_end_matches('.'))).and(&tail),
+                None => lead.plain(".").and(&tail),
             }
         }
         "toolMissing" => {
             let tool = data["needs"]["tool"].as_str().filter(|t| !t.is_empty()).unwrap_or("the tool");
             let at_least = data["needs"]["atLeast"].as_str().map(|v| format!(" {v}")).unwrap_or_default();
-            Words::from("dbee can't find ").name(tool).plain(format!("{at_least} any more.")).plain(tail)
+            Words::from("dbee can't find ").name(tool).plain(format!("{at_least} any more.")).and(&tail)
         }
         "toolRefused" => {
             let (why, what) =
                 (data["why"]["message"].as_str().unwrap_or(message).trim(), data["whatToDo"]["message"].as_str().unwrap_or_default().trim());
             crate::app::warning_words(None, if what.is_empty() { why.to_owned() } else { format!("{why} {what}") }.as_str())
         }
-        _ => failed_with(database, &lower_first(message.trim()), side),
+        _ => failed_with(database, &lower_first(message.trim()), side, &tail),
     }
 }
 
@@ -594,8 +604,9 @@ fn message_of<'a>(data: &'a Json, message: &'a str) -> &'a str {
 }
 
 /// `The export of `shop` failed: <why>. No file was written.`, `The import into `shop` failed:
-/// <why>. Nothing was changed.`, `The import failed: <why>. No database was left behind.`
-fn failed_with(database: &str, why: &str, side: Side<'_>) -> Words {
+/// <why>. Nothing was changed.`, `The import failed: <why>. No database was left behind.`, the
+/// line ending with `tail`.
+fn failed_with(database: &str, why: &str, side: Side<'_>, tail: &Words) -> Words {
     let why = why.trim().trim_end_matches('.');
     let lead = match side {
         Side::Export => Words::from("The export of ").name(database).plain(" failed"),
@@ -603,9 +614,9 @@ fn failed_with(database: &str, why: &str, side: Side<'_>) -> Words {
         Side::Import { replace: false, .. } => Words::from("The import failed"),
     };
     if why.is_empty() {
-        return lead.plain(".").plain(side.tail());
+        return lead.plain(".").and(tail);
     }
-    lead.plain(format!(": {why}.")).plain(side.tail())
+    lead.plain(format!(": {why}.")).and(tail)
 }
 
 /// `text` with its first letter lowered when it starts a sentence (`The file …` → `the file …`),
