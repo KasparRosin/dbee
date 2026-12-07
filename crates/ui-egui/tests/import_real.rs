@@ -434,6 +434,45 @@ fn a_key_whose_values_repeat_is_said_on_its_column() {
     assert_eq!(there.trim(), "0", "nothing made");
 }
 
+/// The `index` of each column of the draft's new table.
+fn indexes(ui: &mut Ui) -> Vec<Json> {
+    let columns = ui.document()["import"]["draft"]["newTable"]["columns"].clone();
+    columns.as_array().into_iter().flatten().map(|c| c["index"].clone()).collect()
+}
+
+/// A header that names `a` twice: the preview shows the third column's own values, also after a
+/// TYPE changed in COLUMNS, each column of the draft keeps its `index`, and the table made holds
+/// each column's own values.
+#[test]
+fn a_header_with_a_name_twice_makes_a_new_table_of_each_columns_own_values() {
+    let db = dbee_testkit::require_testdb!();
+    let t = families(db).remove(0);
+    let made = scratch_name(&t, "imp_new");
+    let mut ui = new_table_page(db, &t, &made, "a,b,a\nx1,1,y1\nx2,2,y2\nx3,3,y3\n");
+    assert_eq!(indexes(&mut ui), [json!(0), json!(1), json!(2)], "the engine's places");
+    assert_eq!(ui.value("import-cell-0-0")["text"], json!("x1"));
+    assert_eq!(ui.value("import-cell-0-2")["text"], json!("y1"), "the third column's own value");
+    let [_, _, _, text_type] = types(&t);
+    ui.click("newtable-col-type-1");
+    ui.frame();
+    ui.click(&format!("newtable-col-type-1-{text_type}"));
+    ui.until("the new type read", |ui| {
+        ui.document()["import"]["draft"]["newTable"]["columns"][1]["type"] == json!(text_type) && ui.document()["import"]["previewing"].is_null()
+    });
+    ui.frame();
+    assert_eq!(indexes(&mut ui), [json!(0), json!(1), json!(2)], "the places kept after the change");
+    assert_eq!(ui.value("import-cell-0-2")["text"], json!("y1"), "the third column's own value after the change");
+    assert_eq!(ui.value("import-cell-2-2")["text"], json!("y3"));
+    let columns = ui.document()["import"]["draft"]["newTable"]["columns"].clone();
+    let name = |n: usize| columns[n]["name"].as_str().map(str::to_owned).unwrap_or_default();
+    let (first, third) = (name(0), name(2));
+    assert!(enabled(&mut ui, "import-run"), "IMPORT on");
+    ui.click("import-run");
+    ui.until("the page closed", |ui| import_tabs(ui).is_empty());
+    let rows = t.sql(&format!("SELECT \"{first}\", b, \"{third}\" FROM {} ORDER BY b", made.qualified())).unwrap();
+    assert_eq!(rows, "x1|1|y1\nx2|2|y2\nx3|3|y3\n", "each column's own values");
+}
+
 /// Whether `made` is a table on `t`.
 fn exists(t: &TestTarget, made: &Made<'_>) -> bool {
     let (schema, name) = (made.schema, &made.name);
