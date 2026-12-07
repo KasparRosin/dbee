@@ -1157,7 +1157,7 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut ImportForm, pickers: &mut pic
                     tags.tag_value(tag, &r, words.to_string());
                     parts.push(r.rect);
                     if *danger {
-                        place_reason(ui, *tag, r.rect);
+                        place_reason(ui, tag, r.rect);
                     }
                 }
                 if lines.iter().any(|(.., danger)| *danger) {
