@@ -4385,3 +4385,59 @@ fn a_write_while_any_replace_reads_the_file_is_not_committed() {
         assert_eq!(big(), big_before, "{what}");
     }
 }
+
+/// A file's partition that the database has since moved under a parent the file does not make
+/// (the file attaches it to its own parent): a whole replace names it `detachFirst`, as
+/// `inspectFile` does, rather than refusing the file's `ATTACH PARTITION` statement.
+#[test]
+fn a_partition_under_a_parent_outside_the_file_is_refused_as_detach_first() {
+    require_testdb!();
+    let server = pgnew();
+    let mut setup = WHOLE_SETUP.map(String::from).to_vec();
+    setup.push("CREATE TABLE sc.pt (k int, v text) PARTITION BY RANGE (k)".to_owned());
+    setup.push("CREATE TABLE sc.pt1 PARTITION OF sc.pt FOR VALUES FROM (0) TO (10)".to_owned());
+    setup.push("INSERT INTO sc.pt VALUES (1, 'x')".to_owned());
+    let (mut s, src, _gone) = source_database(server, &setup);
+    for clean in [false, true] {
+        let path = file(&s, &format!("moved-{clean}.sql"));
+        pg_dump_sc(server, &src, &path, if clean { &["--clean"] } else { &[] });
+    }
+    for sql in [
+        "ALTER TABLE sc.pt DETACH PARTITION sc.pt1",
+        "CREATE TABLE keep.mid (k int, v text) PARTITION BY RANGE (k)",
+        "ALTER TABLE keep.mid ATTACH PARTITION sc.pt1 FOR VALUES FROM (0) TO (5)",
+        "ALTER TABLE sc.pt ATTACH PARTITION keep.mid FOR VALUES FROM (0) TO (10)",
+    ] {
+        psql_on(server, &src, sql);
+    }
+    let before = whole_of(server, &src);
+    for clean in [false, true] {
+        let path = file(&s, &format!("moved-{clean}.sql"));
+        let e = import_err(&mut s, json!({ "path": path, "into": "replace" }));
+        assert_eq!((e.code(), &e.data()["whatToDo"]["code"]), ("replaceRefused", &json!("detachFirst")), "clean {clean}: {e} {}", e.data());
+        assert_eq!(whole_of(server, &src), before, "clean {clean}");
+    }
+}
+
+/// A file only touched after `inspectFile` (its mode changed, its bytes the same) is not replaced
+/// under the inspection's token, and the refusal says it was touched or rewritten.
+#[test]
+fn a_file_touched_since_inspected_says_touched_or_rewritten() {
+    require_testdb!();
+    let server = pgnew();
+    let (mut s, src, _gone) = source_database(server, &WHOLE_SETUP.map(String::from));
+    let path = file(&s, "touched.sql");
+    pg_dump_sc(server, &src, &path, &["--clean"]);
+    let said = s.run_blocking("database.inspectFile", json!({ "path": path }), T).unwrap();
+    let token = said["replaces"]["token"].as_str().unwrap_or_else(|| panic!("no token: {said}")).to_owned();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode ^ 0o004)).unwrap();
+    }
+    let before = whole_of(server, &src);
+    let e = import_err(&mut s, json!({ "path": path, "into": "replace", "confirmed": token }));
+    assert_eq!(e.data()["whatToDo"]["code"], "changedSinceInspected", "{e} {}", e.data());
+    assert!(e.to_string().contains("touched or rewritten since it was inspected"), "{e}");
+    assert_eq!(whole_of(server, &src), before);
+}

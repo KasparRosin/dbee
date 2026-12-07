@@ -226,6 +226,26 @@ mod tests {
     /// then `CREATE OR REPLACE VIEW`) is made its dummy again at its second place, as `pg_dump
     /// --clean` does, so that what it reads can be dropped before it; the first object whose drop
     /// is not written is named.
+    /// A view made twice whose first `CREATE VIEW` has comments, options or a comment before its
+    /// `;`: its dummy again is one statement that makes the same view with the same options.
+    #[test]
+    fn a_view_made_twice_with_comments_and_options_is_made_its_dummy_again() {
+        let text = "CREATE /* a; */ VIEW sc.v WITH (security_barrier = true) AS SELECT 1 AS a -- b;\n;\n\
+                    CREATE OR REPLACE VIEW sc.v AS SELECT 2 AS a;\n\
+                    CREATE VIEW sc.w AS SELECT 1 AS a -- one\n, 2 AS b WITH LOCAL CHECK OPTION;\n\
+                    CREATE OR REPLACE VIEW sc.w AS SELECT 3 AS a, 4 AS b;\n";
+        let read = whole_objects_in(text.as_bytes()).unwrap();
+        let again: Vec<&String> = read.drops.iter().filter(|d| d.starts_with("CREATE OR REPLACE")).collect();
+        assert_eq!(again.len(), 2, "{:?}", read.drops);
+        for d in again {
+            let st = statements_of(d).unwrap();
+            assert_eq!(st.len(), 1, "{d}");
+            assert_eq!(st[0].keywords.get(..4), Some(&["CREATE", "OR", "REPLACE", "VIEW"].map(String::from)[..]), "{d}");
+            assert!(st[0].text.ends_with(b"1 AS a") || st[0].text.ends_with(b"CHECK OPTION"), "{d}");
+        }
+        assert!(read.drops.iter().any(|d| d.contains("WITH (security_barrier = true)")), "{:?}", read.drops);
+    }
+
     #[test]
     fn the_drops_of_a_whole_dump_once_each_in_file_order() {
         let text = "CREATE SCHEMA sc;\nCREATE TABLE sc.t (id integer);\nCREATE VIEW sc.v AS SELECT 1 AS a;\n\
