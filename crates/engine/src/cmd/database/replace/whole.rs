@@ -224,7 +224,7 @@ pub(super) async fn run(plan: &Replace, facts: &Inspected, side: SideConnect, st
             }
             let made_by = facts.tool.as_ref().map(|(tool, version)| MadeBy { tool: tool.clone(), version: version.clone() }).unwrap_or_default();
             let (ended, shown) = tool.as_ref().map_or((None, ""), |(_, ended, shown)| (Some(&**ended), shown.as_str()));
-            return Err(piped_failed(e, ended, shown, &plan.path, made_by));
+            return Err(piped_failed(e, ended, shown, |e| exec_failed(e, &plan.path, made_by).into()));
         }
     };
     conn.close().await;
