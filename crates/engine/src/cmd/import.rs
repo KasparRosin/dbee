@@ -1634,3 +1634,24 @@ fn cancel(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
         None => json!({ "job": null, "sent": false }),
     }))
 }
+
+#[cfg(test)]
+mod new_table_tests {
+    use super::*;
+    use dbee_transfer::import::{ImportFailed, Problem};
+
+    /// A failed import whose new table could not be dropped again names that table in its data.
+    #[test]
+    fn a_new_table_not_dropped_again_is_named_in_the_data() {
+        let table = TableRef { schema: "app".into(), name: "prices".into() };
+        let path = std::path::Path::new("/tmp/prices.csv");
+        let first = ImportFailed::Value(Problem { row: 3, line: Some(4), column: "price".into(), message: "\"x\" is not a number".into() });
+        for first in [first, ImportFailed::Cancelled] {
+            let f = ImportFailed::NotDropped { first: Box::new(first), error: dbee_driver::DbError::Other("lost".into()) };
+            let e = new_table_failed(&table, path, f);
+            assert_eq!(e.data()["leftTable"], json!({ "schema": "app", "name": "prices" }), "{e}");
+        }
+        let e = new_table_failed(&table, path, ImportFailed::Cancelled);
+        assert!(e.data().get("leftTable").is_none(), "{e}");
+    }
+}

@@ -1174,3 +1174,23 @@ fn fake_inspect_file_says_what_a_replace_would_do() {
     arm(&mut s, json!({ "facts": "mismatch" }));
     assert_eq!(run(&mut s, "database.inspectFile", json!({ "path": path("shop.sql") })).get("replaces"), None);
 }
+
+/// An armed failure of `schema.importNewTable` with `leftTable`: the error names the new table
+/// left on the server in `data.leftTable`; without it, no `leftTable`.
+#[cfg(feature = "fakes")]
+#[test]
+fn fake_new_table_left_on_the_server() {
+    let mut s = sqlite(json!({}));
+    let (schema, _) = a_table(&s);
+    let file = s.home.home.join("in.csv");
+    std::fs::write(&file, "a\n1\n").unwrap();
+    let params = json!({ "schema": schema, "table": "fresh", "path": file });
+    arm(&mut s, json!({ "ms": 50, "fail": { "code": "connectionLost", "leftTable": true } }));
+    let job = started(s.execute("schema.importNewTable", params.clone()));
+    let e = s.wait(job, T).unwrap_err();
+    assert_eq!(e.data()["leftTable"], json!({ "schema": schema, "name": "fresh" }), "{e}");
+    arm(&mut s, json!({ "ms": 50, "fail": { "code": "connectionLost" } }));
+    let job = started(s.execute("schema.importNewTable", params));
+    let e = s.wait(job, T).unwrap_err();
+    assert!(e.data().get("leftTable").is_none(), "{e}");
+}
