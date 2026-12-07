@@ -3537,6 +3537,89 @@ fn a_rows_replace_list_longer_than_its_frame_is_read_only_to_its_last_row() {
     }
 }
 
+/// Unarmed on pg14 at 1280 × 800: ROWS DELETED wheeled to its end beside SCHEMA's list, open over
+/// the body, counts no row as seen, as rows pass under the open list: REPLACE stays off, also
+/// once the list is closed, and the line under the buttons says to scroll; the rows wheeled
+/// through again with nothing open turn it on.
+#[test]
+fn rows_wheeled_past_while_a_list_is_open_over_the_body_are_not_seen() {
+    let db = dbee_testkit::require_testdb!();
+    let server = pg14_server(db);
+    let (name, _drop) = wide_database(db, server);
+    let all = wide_rows_of();
+    let n = all.as_array().map_or(0, Vec::len) as u64;
+    let mut ui = connected_to_target(db, &dbee_testkit::target(server), Some(&name), egui::vec2(1280.0, 800.0));
+    let path = ui.home.home.join("rows.sql");
+    std::fs::write(&path, ROWS_FILE).unwrap();
+    import_file(&mut ui, &path);
+    ui.click("dialog-into-replace");
+    ui.until("the relations of public", |ui| ui.tag("dialog-rows-of").is_some_and(|t| t["value"] == all));
+    for id in ["dialog-replace-sentence", "dialog-rows-of", "dialog-replace-kept"] {
+        whole_in_view(&mut ui, id);
+    }
+    ui.click("dialog-schema");
+    ui.frame();
+    let mut open = egui::Rect::NOTHING;
+    let mut shown = None;
+    for i in 0..50 {
+        let id = format!("dialog-schema-{i}");
+        if let Some(t) = ui.tag(&id) {
+            if t["value"] == json!("public") {
+                shown = Some(id.clone());
+            }
+            open = open.union(rect(&mut ui, &id));
+        }
+    }
+    let shown = shown.unwrap_or_else(|| panic!("`public` in SCHEMA's open list"));
+    // A point of ROWS DELETED beside the open list, its frame's margin left out.
+    let list = rect(&mut ui, "dialog-rows-of");
+    let over = open.expand(12.0);
+    let corners = [list.right_bottom() + egui::vec2(-12.0, -4.0), list.left_bottom() + egui::vec2(12.0, -4.0), list.right_top() + egui::vec2(-12.0, 4.0)];
+    let beside = corners.into_iter().find(|p| !over.contains(*p)).unwrap_or_else(|| panic!("ROWS DELETED {list:?} all under the open list {over:?}"));
+    let turn = |ui: &mut Ui, dy: f32| {
+        ui.hover(beside);
+        ui.frame_with(vec![egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, dy),
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+    };
+    let row = dbee_ui_egui::theme::size::CHECK_LIST_ROW_H;
+    let mut furthest = 0;
+    for _ in 0..200 {
+        turn(&mut ui, -row);
+        // Read from one drawn frame: egui spreads a wheel turn over the frames after it.
+        let i = ui.inspect();
+        if let Some(last) = tag_in(&i, "dialog-rows-of-view").and_then(|t| t["value"]["last"].as_u64()) {
+            furthest = furthest.max(last);
+        }
+        if furthest + 1 == n {
+            break;
+        }
+    }
+    assert_eq!(furthest + 1, n, "ROWS DELETED wheeled to its last row beside SCHEMA's open list");
+    assert!(ui.tag(&shown).is_some(), "SCHEMA's list still open");
+    assert!(!enabled(&mut ui, "dialog-ok"), "REPLACE on for rows that passed while a list was open over the body");
+    ui.click(&shown);
+    for _ in 0..3 {
+        ui.frame();
+    }
+    assert!(ui.tag(&shown).is_none(), "SCHEMA's list closed");
+    assert!(!enabled(&mut ui, "dialog-ok"), "REPLACE on, the list closed, for rows that passed only under it");
+    assert_eq!(ui.tag("dialog-note").map(|n| n["value"].clone()), Some(json!("Scroll through what is replaced first.")), "the line says why");
+    let mut on = false;
+    for _ in 0..200 {
+        turn(&mut ui, row);
+        let i = ui.inspect();
+        on = tag_in(&i, "dialog-ok").is_some_and(|t| t.get("enabled") != Some(&json!(false)));
+        if on {
+            break;
+        }
+    }
+    assert!(on, "REPLACE still off with ROWS DELETED wheeled through with nothing open");
+}
+
 /// Unarmed on pg14: a list of what goes that is longer than its frame (42 relations) shows half
 /// of the row after its last whole one, at 1400 × 900 (6 rows) and at 640 × 420 (3 rows); Page
 /// Down alone steps into the list and through it, and REPLACE turns on only once its last row has
