@@ -1016,9 +1016,7 @@ impl DbeeApp {
     /// Export Database…'s form for `database.export`'s dialog data: the connection's engine,
     /// name and database (SQLite: the file's stem).
     fn database_form(&self, data: &Json) -> crate::database_dialogs::DatabaseForm {
-        let state = self.session.state();
-        let id = data["connection"].as_u64().map(dbee_engine::ConnectionId);
-        let c = id.and_then(|id| state.connection(Which::Id(id))).or_else(|| state.connection(Which::Active));
+        let c = self.connection_of(data);
         let kind = c.map(|c| c.config.kind);
         let name = c.map(|c| c.config.display_name()).unwrap_or_default();
         let server = c.map(|c| dbee_engine::state::server_text(&c.info)).unwrap_or_default();
@@ -1027,9 +1025,7 @@ impl DbeeApp {
 
     /// Import Database…'s form for `database.import`'s dialog data.
     fn import_form(&self, data: &Json) -> crate::database_import::ImportForm {
-        let state = self.session.state();
-        let id = data["connection"].as_u64().map(dbee_engine::ConnectionId);
-        let c = id.and_then(|id| state.connection(Which::Id(id))).or_else(|| state.connection(Which::Active));
+        let c = self.connection_of(data);
         let kind = c.map(|c| c.config.kind);
         let name = c.map(|c| c.config.display_name()).unwrap_or_default();
         let server = c.map(|c| dbee_engine::state::server_text(&c.info)).unwrap_or_default();
@@ -1042,15 +1038,19 @@ impl DbeeApp {
         crate::database_import::ImportForm::new(data, kind, (&name, &server), &database, file.as_deref(), self.allowed_dirs())
     }
 
+    /// The open connection `params` name by `connection`, else the active one.
+    fn connection_of(&self, params: &Json) -> Option<&dbee_engine::state::Connected> {
+        let (state, id) = (self.session.state(), params["connection"].as_u64().map(dbee_engine::ConnectionId));
+        id.and_then(|id| state.connection(Which::Id(id))).or_else(|| state.connection(Which::Active))
+    }
+
     /// The database a transfer's `params` act on, by name: the param, else the connection's
     /// (SQLite: its file's stem).
     pub(crate) fn database_name(&self, params: &Json) -> String {
         if let Some(d) = params["database"].as_str().filter(|d| !d.is_empty()) {
             return d.to_owned();
         }
-        let state = self.session.state();
-        let id = params["connection"].as_u64().map(dbee_engine::ConnectionId);
-        let Some(c) = id.and_then(|id| state.connection(Which::Id(id))).or_else(|| state.connection(Which::Active)) else { return String::new() };
+        let Some(c) = self.connection_of(params) else { return String::new() };
         match (&c.config.file, c.config.database.is_empty()) {
             (Some(file), _) if c.config.kind.uses_file() => file.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(),
             (_, false) => c.config.database.clone(),
