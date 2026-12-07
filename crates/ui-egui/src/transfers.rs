@@ -982,30 +982,42 @@ mod tests {
         assert!(imported(true, Err(EngineError::Db { code: "cancelled", message: "c".into(), data: json!({}) })).is_none(), "a cancel says nothing");
     }
 
-    /// A failed import into a new database that the engine could not drop again (`leftDatabase`)
-    /// names that database once, with what to do, in place of "No database was left behind.";
-    /// the engine's own sentence about it at the end of its message is not said a second time.
+    /// A failed import into a new database the engine left on the server (`leftDatabase`) ends
+    /// with the engine's own sentence about it, which names it once and says what to do, and
+    /// with no sentence of the window's about it; "No database was left behind." only without
+    /// `leftDatabase` (absent, null or blank).
     #[test]
     fn a_failed_import_that_left_its_new_database_names_it_once() {
         let left = json!({ "leftDatabase": "shop_new" });
-        let says = " The new database shop_new could not be dropped afterwards: drop it yourself.";
-        assert_eq!(
-            import_failed(false, "connectionLost", &format!("The connection was lost.{says}"), left.clone()),
-            format!("The import failed: the connection was lost.{says}")
-        );
-        let mysql = "Lost connection to server during query. The new database shop_new could not be dropped after that and is \
-                     still on the server, with what loaded before it: look at it, then drop it.";
-        assert_eq!(import_failed(false, "server", mysql, left), format!("shop.sql failed: Lost connection to server during query.{says}"));
+        let pg = " The new database shop_new could not be dropped afterwards: drop it yourself.";
+        let mysql = " The new database shop_new could not be dropped after that and is still on the server, with what loaded \
+                     before it: look at it, then drop it.";
+        let kept = " The new database shop_new was kept, as it may hold the whole import: look at it, then use it or drop it.";
         let tool = json!({ "leftDatabase": "shop_new", "tool": "pg_restore", "known": "connectionLost" });
-        assert_eq!(
-            import_failed(false, "toolFailed", &format!("pg_restore failed.{says}"), tool),
-            format!("pg_restore lost the connection to the server.{says}")
-        );
-        let empty = json!({ "leftDatabase": "" });
-        assert_eq!(
-            import_failed(false, "connectionLost", "The connection was lost.", empty),
-            "The import failed: the connection was lost. No database was left behind."
-        );
+        // The error's code and data, the engine's message before its sentence, and what the window says before it.
+        let leads = [
+            ("connectionLost", &left, "The connection was lost.", "The import failed: the connection was lost."),
+            ("server", &left, "Lost connection to server during query.", "shop.sql failed: Lost connection to server during query."),
+            ("toolFailed", &tool, "pg_restore failed.", "pg_restore lost the connection to the server."),
+        ];
+        for sentence in [pg, mysql, kept] {
+            for &(code, data, before, lead) in &leads {
+                let said = import_failed(false, code, &format!("{before}{sentence}"), data.clone());
+                assert_eq!(said, format!("{lead}{sentence}"));
+                assert_eq!(said.matches("shop_new").count(), 1, "{said}");
+                assert!(!said.contains("left behind"), "{said}");
+                assert!(sentence != kept || !said.contains("could not be dropped"), "{said}");
+            }
+        }
+        let failed = EngineError::Db { code: "connectionLost", message: format!("The connection was lost.{kept}"), data: left };
+        let notice = imported(false, Err(failed)).unwrap_or_else(|| panic!("a notice for a failed import"));
+        assert_eq!(notice.text.name_letters(), "shop_new".len(), "the database is marked as a name: {}", notice.text);
+        for none in [json!({}), json!({ "leftDatabase": null }), json!({ "leftDatabase": "" }), json!({ "leftDatabase": "  " })] {
+            assert_eq!(
+                import_failed(false, "connectionLost", "The connection was lost.", none),
+                "The import failed: the connection was lost. No database was left behind."
+            );
+        }
     }
 
     /// A file of rows only, refused before anything is made, says why as a sentence of its own (no
