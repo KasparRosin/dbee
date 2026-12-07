@@ -1,6 +1,6 @@
 # Driver parity
 
-> **Last reviewed:** 2026-11-23 · **Last updated:** 2026-11-23 · **Change:** trivial (MariaDB's JSON columns open as JSON in the value panel; every test named here checked to exist) · **Target:** Beekeeper Studio 5.5.7
+> **Last reviewed:** 2026-11-23 · **Last updated:** 2026-12-07 · **Change:** minor (Work: import and export on each engine, built in the M4 pull request, #23, open) · **Target:** Beekeeper Studio 5.5.7
 
 The engine list is the one observed in Beekeeper Studio's connection type list: 20 engines, 10 free and 10 paid ("*" after the name). The evidence is in observation notes kept outside the repository (they hold Beekeeper Studio screenshots, which are not ours to publish). "done" means it works end to end against the Docker test servers (measured); the limits are in [gaps.md](gaps.md).
 

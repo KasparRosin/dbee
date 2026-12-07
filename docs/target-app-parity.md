@@ -1,6 +1,6 @@
 # Target app parity
 
-> **Last reviewed:** 2026-11-23 · **Last updated:** 2026-12-07 · **Change:** minor (import and export built in the M4 pull request, #23, open: the File formats dimension graded, the other numbers kept; "Performance": the one place for the sort's numbers is earlier) · **Target:** Beekeeper Studio 5.5.7
+> **Last reviewed:** 2026-11-23 · **Last updated:** 2026-12-07 · **Change:** minor (import and export built in the M4 pull request, #23, open: the File formats dimension graded, the other numbers kept) · **Target:** Beekeeper Studio 5.5.7
 
 ## Summary
 
