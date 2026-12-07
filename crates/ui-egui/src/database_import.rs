@@ -1569,10 +1569,12 @@ fn page_by_parts(ui: &egui::Ui, parts: &[egui::Rect], gap: f32) {
 /// Credits each of `parts` of the confirmation on the screen that is whole in view now, and each
 /// of `more` (rows of a list in its own view) that is seen now, for the answer it shows; once
 /// every one has been, REPLACE may act on that answer. A new answer, or another choice on the
-/// screen, starts over.
+/// screen, starts over. While a list or menu is open over the dialog, which may hide any of them,
+/// none is credited.
 fn credit(ui: &egui::Ui, form: &mut ImportForm, parts: &[egui::Rect], more: &[bool]) {
     let now = form.shown();
-    let seen_now: Vec<bool> = parts.iter().map(|p| seen(ui, *p)).chain(more.iter().copied()).collect();
+    let covered = egui::Popup::is_any_open(ui.ctx());
+    let seen_now: Vec<bool> = parts.iter().map(|p| seen(ui, *p)).chain(more.iter().copied()).map(|s| s && !covered).collect();
     let was = form.parts_seen.take();
     form.parts_seen = now.clone().map(|now| match was {
         Some((was, before)) if was == now && before.len() == seen_now.len() => (now, before.iter().zip(&seen_now).map(|(a, b)| *a || *b).collect()),
