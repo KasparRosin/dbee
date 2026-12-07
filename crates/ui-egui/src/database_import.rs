@@ -1890,8 +1890,10 @@ mod tests {
     /// each key with the table it references; the whole replace's refusal line says nothing of it.
     #[test]
     fn a_rows_replace_refused_for_outside_keys_names_each_key() {
-        let key = |table: &str, on: &str| json!({ "kind": "foreignKey", "schema": "sc3", "name": format!("{table}.{table}_id_fkey"), "dependsOn": on });
-        let mut facts = json!({ "replaces": { "schema": "sc3", "rowsOf": ["sc3.notes"], "refused": [key("refs", "sc3.notes")], "token": "0123456789abcdef" } });
+        let key =
+            |table: &str, on: &str| json!({ "kind": "foreignKey", "schema": "sc3", "name": format!("{table}.{table}_id_fkey"), "dependsOn": on });
+        let mut facts =
+            json!({ "replaces": { "schema": "sc3", "rowsOf": ["sc3.notes"], "refused": [key("refs", "sc3.notes")], "token": "0123456789abcdef" } });
         let r = Replaces::of(&facts).unwrap();
         assert_eq!(
             keys_line(&r).unwrap().to_string(),

@@ -4618,9 +4618,8 @@ fn a_write_while_any_replace_reads_the_file_is_not_committed() {
     }
     psql_on(server, &src, "UPDATE sc.p SET name = 'db'; UPDATE sc.big SET b = 'db' WHERE a = 1; UPDATE sc.big2 SET b = 'zz' WHERE a = 1");
     let before = whole_of(server, &src);
-    let big = || {
-        psql_on(server, &src, "SELECT (SELECT count(*) || ':' || max(b) FROM sc.big) || ' ' || (SELECT count(*) || ':' || max(b) FROM sc.big2)")
-    };
+    let big =
+        || psql_on(server, &src, "SELECT (SELECT count(*) || ':' || max(b) FROM sc.big) || ' ' || (SELECT count(*) || ':' || max(b) FROM sc.big2)");
     let big_before = big();
     let picked = json!([{ "schema": "sc", "table": "big" }, { "schema": "sc", "table": "big2" }]);
     let cases = [
