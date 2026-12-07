@@ -28,7 +28,7 @@ use dbee_sql::dumpfilter::trailer::Maker;
 use serde_json::json;
 
 use super::import::{exec_failed, rows_only};
-use super::inspect::{mismatch, read_file};
+use super::inspect::{dump_incomplete, not_for, read_file};
 use super::{DatabaseError, MadeBy};
 use crate::jobs::Stop;
 use crate::transfers::side::SideConnect;
@@ -191,27 +191,12 @@ fn check_file(facts: &Inspected, kind: DbKind) -> Result<(), EngineError> {
     }
     match facts.kind {
         Kind::MysqlSql | Kind::MariadbSql => {}
-        Kind::Sql => {
-            let (why, what) = super::inspect::unknown_maker(kind);
-            return Err(DatabaseError::DumpRefused { why, object: None, statement: None, line: None, what_to_do: what }
-                .into_error("No known tool made this file; nothing was imported."));
-        }
-        other => {
-            let (why, _) = mismatch(other, kind);
-            let file_kind = super::inspect::dump_kind(other);
-            let connection_kind = if kind == DbKind::MariaDb { "mariadb" } else { "mysql" };
-            return Err(DatabaseError::DumpMismatch { file_kind, connection_kind: connection_kind.into() }.into_error(why.message));
-        }
+        other => return Err(not_for(other, kind)),
     }
     if facts.complete != Some(true) {
-        return Err(DatabaseError::DumpIncomplete { made_by: made_by(facts) }
-            .into_error("The file ends early: it has no end mark, so it was cut; nothing was imported."));
+        return Err(dump_incomplete(facts));
     }
     Ok(())
-}
-
-fn made_by(facts: &Inspected) -> MadeBy {
-    facts.tool.as_ref().map(|(tool, version)| MadeBy { tool: tool.clone(), version: version.clone() }).unwrap_or_default()
 }
 
 #[allow(clippy::too_many_arguments)]

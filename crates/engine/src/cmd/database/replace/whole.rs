@@ -58,8 +58,8 @@ use serde_json::json;
 use super::{Replace, column, lit, refused, rows};
 use crate::Json;
 use crate::cmd::database::import::{self, exec_failed, piped_failed, restore_failed, restore_start};
-use crate::cmd::database::inspect::{read_failed, read_file};
-use crate::cmd::database::{Dependent, Gone, LeftOut, Lost, MadeBy, REPLACES_LISTED, gone_words};
+use crate::cmd::database::inspect::{dump_incomplete, made_by, read_failed, read_file};
+use crate::cmd::database::{Dependent, Gone, LeftOut, Lost, REPLACES_LISTED, gone_words};
 use crate::jobs::Stop;
 use crate::transfers::side::SideConnect;
 use crate::transfers::{Failed, cancelled, db_failed};
@@ -130,7 +130,7 @@ pub(super) async fn run(plan: &Replace, facts: &Inspected, side: SideConnect, st
             let mut filter = Ahead(ReplaceFilter { target, made: &made, inherited: &[], left_out: Vec::new() });
             exec::first_refused(path, dbee_sql::Dialect::Postgres, &mut filter, quit)
         };
-        let made_by = facts.tool.as_ref().map(|(tool, version)| MadeBy { tool: tool.clone(), version: version.clone() }).unwrap_or_default();
+        let made_by = made_by(facts);
         import::refused_before(&plan.path, check, stop).await.map_err(|e| exec_failed(e, &plan.path, made_by))?;
     }
     if stop.is_set() {
@@ -218,7 +218,7 @@ pub(super) async fn run(plan: &Replace, facts: &Inspected, side: SideConnect, st
             if stop.is_set() && !gate.committing() {
                 return Err(cancelled().into());
             }
-            let made_by = facts.tool.as_ref().map(|(tool, version)| MadeBy { tool: tool.clone(), version: version.clone() }).unwrap_or_default();
+            let made_by = made_by(facts);
             let (ended, shown) = tool.as_ref().map_or((None, ""), |(_, ended, shown)| (Some(&**ended), shown.as_str()));
             return Err(piped_failed(e, ended, shown, |e| exec_failed(e, &plan.path, made_by).into()));
         }
@@ -540,12 +540,7 @@ fn whole_maker(facts: &Inspected) -> Result<Maker, Failed> {
     }
     match facts.maker().filter(|_| facts.complete == Some(true)) {
         Some(maker) => Ok(maker),
-        None => {
-            let made_by = facts.tool.as_ref().map(|(tool, version)| MadeBy { tool: tool.clone(), version: version.clone() }).unwrap_or_default();
-            Err(crate::cmd::database::DatabaseError::DumpIncomplete { made_by }
-                .into_error("The file ends early: it has no end mark, so it was cut; nothing was imported.")
-                .into())
-        }
+        None => Err(dump_incomplete(facts).into()),
     }
 }
 

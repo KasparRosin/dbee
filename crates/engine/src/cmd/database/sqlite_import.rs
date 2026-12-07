@@ -17,9 +17,9 @@ use dbee_dump::inspect::{self, Inspected, Kind};
 use dbee_sql::dumpfilter::trailer::Maker;
 use serde_json::json;
 
+use super::MadeBy;
 use super::import::exec_failed;
-use super::inspect::{mismatch, read_file};
-use super::{DatabaseError, MadeBy};
+use super::inspect::{dump_incomplete, made_by, not_for, read_file};
 use crate::jobs::Stop;
 use crate::transfers::{Started, TransferError, TransferFrom, TransferKind, Warning, WarningCode, cancelled, db_failed};
 use crate::{ConnectionId, EngineError, Json, Outcome, Session, Which};
@@ -105,27 +105,16 @@ fn remove(file: &Path) {
 /// The trailer the file must end with and the tool that made it, or why it cannot be imported
 /// into SQLite.
 pub(super) fn check_file(facts: &Inspected) -> Result<(Maker, MadeBy), EngineError> {
-    let made_by = facts.tool.as_ref().map(|(tool, version)| MadeBy { tool: tool.clone(), version: version.clone() }).unwrap_or_default();
+    let made_by = made_by(facts);
     if facts.data_only && matches!(facts.kind, Kind::SqliteSql | Kind::Sql) {
         return Err(super::import::rows_only(facts));
     }
     match facts.kind {
         Kind::SqliteSql => {}
-        Kind::Sql => {
-            let (why, what) = super::inspect::unknown_maker(DbKind::Sqlite);
-            return Err(DatabaseError::DumpRefused { why, object: None, statement: None, line: None, what_to_do: what }
-                .into_error("No known tool made this file; nothing was imported."));
-        }
-        other => {
-            let (why, _) = mismatch(other, DbKind::Sqlite);
-            let file_kind = super::inspect::dump_kind(other);
-            return Err(DatabaseError::DumpMismatch { file_kind, connection_kind: "sqlite".into() }.into_error(why.message));
-        }
+        other => return Err(not_for(other, DbKind::Sqlite)),
     }
     let Some(maker) = facts.maker().filter(|_| facts.complete == Some(true)) else {
-        return Err(
-            DatabaseError::DumpIncomplete { made_by }.into_error("The file ends early: it has no end mark, so it was cut; nothing was imported.")
-        );
+        return Err(dump_incomplete(facts));
     };
     Ok((maker, made_by))
 }

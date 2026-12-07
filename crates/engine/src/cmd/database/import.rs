@@ -29,7 +29,7 @@ use dbee_sql::dumpfilter::trailer::Maker;
 use dbee_sql::splitter::SplitError;
 use serde_json::json;
 
-use super::inspect::{mismatch, read_failed, read_file};
+use super::inspect::{dump_incomplete, not_for, read_failed, read_file};
 use super::{DatabaseError, MadeBy, tools};
 use crate::jobs::Stop;
 use crate::transfers::Failed;
@@ -188,22 +188,10 @@ fn check_file(facts: &Inspected) -> Result<Maker, EngineError> {
         // `pg_restore` writes it as pg_dump writes a plain file, with its trailer: the run
         // checks that at the end of what it read.
         Kind::PgArchive => return Ok(Maker::PgDump),
-        Kind::Sql => {
-            let (why, what) = super::inspect::unknown_maker(DbKind::Postgres);
-            return Err(DatabaseError::DumpRefused { why, object: None, statement: None, line: None, what_to_do: what }
-                .into_error("No known tool made this file; nothing was imported."));
-        }
-        other => {
-            let (why, _) = mismatch(other, DbKind::Postgres);
-            let file_kind = super::inspect::dump_kind(other);
-            return Err(DatabaseError::DumpMismatch { file_kind, connection_kind: "postgres".into() }.into_error(why.message));
-        }
+        other => return Err(not_for(other, DbKind::Postgres)),
     }
     if facts.complete != Some(true) {
-        let made_by = facts.tool.as_ref().map(|(tool, version)| MadeBy { tool: tool.clone(), version: version.clone() }).unwrap_or_default();
-        return Err(
-            DatabaseError::DumpIncomplete { made_by }.into_error("The file ends early: it has no end mark, so it was cut; nothing was imported.")
-        );
+        return Err(dump_incomplete(facts));
     }
     Ok(Maker::PgDump)
 }

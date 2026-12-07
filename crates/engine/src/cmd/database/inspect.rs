@@ -95,6 +95,35 @@ fn dbee_rows_of(read: &Inspected) -> Option<&'static str> {
     (read.kind == Kind::Sql && read.tool.as_ref().is_some_and(|(t, _)| t == "dbee")).then_some(read.engine).flatten()
 }
 
+/// The tool that made the file, as the inspection read it (empty when none is known).
+pub(super) fn made_by(facts: &Inspected) -> MadeBy {
+    facts.tool.as_ref().map(|(tool, version)| MadeBy { tool: tool.clone(), version: version.clone() }).unwrap_or_default()
+}
+
+/// `dumpIncomplete`: the file has no end mark.
+pub(super) fn dump_incomplete(facts: &Inspected) -> EngineError {
+    super::DatabaseError::DumpIncomplete { made_by: made_by(facts) }
+        .into_error("The file ends early: it has no end mark, so it was cut; nothing was imported.")
+}
+
+/// Why a file of `kind`, which is not a dump of `to`'s engine, cannot be imported into `to`: SQL
+/// no known tool made (`unknownMaker`) or a dump of another engine (`dumpMismatch`).
+pub(super) fn not_for(kind: Kind, to: DbKind) -> EngineError {
+    if kind == Kind::Sql {
+        let (why, what) = unknown_maker(to);
+        return super::DatabaseError::DumpRefused { why, object: None, statement: None, line: None, what_to_do: what }
+            .into_error("No known tool made this file; nothing was imported.");
+    }
+    let (why, _) = mismatch(kind, to);
+    let connection_kind = match to {
+        DbKind::Postgres => "postgres",
+        DbKind::MySql => "mysql",
+        DbKind::MariaDb => "mariadb",
+        DbKind::Sqlite => "sqlite",
+    };
+    super::DatabaseError::DumpMismatch { file_kind: dump_kind(kind), connection_kind: connection_kind.into() }.into_error(why.message)
+}
+
 /// Why an import into `to` refuses a file of SQL no known tool made, and what to do, in the
 /// words the import answers with.
 pub(super) fn unknown_maker(to: DbKind) -> (Words, Words) {

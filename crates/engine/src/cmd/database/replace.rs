@@ -41,8 +41,8 @@ use dbee_sql::dumpfilter::postgres::{Rows, Target as PgTarget};
 use serde_json::json;
 
 use super::import::exec_failed;
-use super::inspect::read_file;
-use super::{DatabaseError, Dependent, ForeignKeyFails, MadeBy};
+use super::inspect::{dump_incomplete, made_by, read_file};
+use super::{DatabaseError, Dependent, ForeignKeyFails};
 use crate::jobs::Stop;
 use crate::transfers::side::SideConnect;
 use crate::transfers::{Failed, Started, TransferFrom, TransferKind, Words, cancelled, db_failed};
@@ -143,7 +143,7 @@ async fn run(plan: Replace, side: SideConnect, stop: &Stop, progress: &Progress)
         return whole::run(&plan, &facts, side, stop, progress).await;
     }
     let maker = check_file(&facts)?;
-    let made_by = facts.tool.as_ref().map(|(tool, version)| MadeBy { tool: tool.clone(), version: version.clone() }).unwrap_or_default();
+    let made_by = made_by(facts);
     let conn = side.open(Purpose::Transfer, stop).await.map_err(|e| db_failed(&e.into_db_error()))?;
     let schema = match plan.schema.clone() {
         Some(schema) => schema,
@@ -300,10 +300,7 @@ fn check_file(facts: &Inspected) -> Result<dbee_sql::dumpfilter::trailer::Maker,
     }
     match facts.maker().filter(|_| facts.complete == Some(true)) {
         Some(maker) => Ok(maker),
-        None => {
-            let made_by = facts.tool.as_ref().map(|(tool, version)| MadeBy { tool: tool.clone(), version: version.clone() }).unwrap_or_default();
-            Err(DatabaseError::DumpIncomplete { made_by }.into_error("The file ends early: it has no end mark, so it was cut; nothing was imported."))
-        }
+        None => Err(dump_incomplete(facts)),
     }
 }
 
