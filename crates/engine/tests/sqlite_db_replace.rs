@@ -620,9 +620,20 @@ fn other_table_shapes_are_replaced_whole() {
         std::fs::write(&dump, shell(&sqlite3, &src, ".dump")).unwrap();
         let kept = shell(&sqlite3, &db, "SELECT * FROM kept");
         let before = schema_and_rows(&sqlite3, &db);
+        // The inspection says at once why the file cannot replace, in the words the replace
+        // then refuses it with, and still answers the token that lets the replace say it.
+        let said = inspect(&mut s, &dump)["replaces"].clone();
+        let blocked = said["blocked"]["message"].as_str().unwrap_or_default().to_owned();
+        if what == "fts5" {
+            assert!(!blocked.is_empty(), "{what}: the inspection does not say why: {said}");
+            assert!(said["token"].as_str().is_some_and(|t| !t.is_empty()), "{what}: {said}");
+        } else {
+            assert!(said["blocked"].is_null(), "{what}: {said}");
+        }
         match replace(&mut s, &dump) {
             Err(e) if what == "fts5" => {
                 assert_eq!(e.code(), "dumpRefused", "{what}: {e} {}", e.data());
+                assert!(e.to_string().starts_with(blocked.trim_end_matches('.')), "{what}: {e} / {blocked}");
                 assert_eq!(schema_and_rows(&sqlite3, &db), before, "{what}");
             }
             Ok(done) if what == "fts5" => panic!("{what}: the shell's writable_schema dump replaced: {done}"),
