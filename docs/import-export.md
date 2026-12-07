@@ -116,7 +116,7 @@ Good to know:
 
 - A MySQL or MariaDB export is plain SQL. It holds no `CREATE DATABASE` or `USE`, so it loads into any database. A whole database includes routines, events and triggers. If the account may not read some of them, the file leaves them out and a warning names the missing right; a right that reaches the account only through a role is not seen, so such an account gets the warnings too. InnoDB tables are read in one snapshot; tables of other storage engines are not.
 - A SQLite export needs no tool and ends with the line `-- dbee SQLite dump complete`. It keeps the schema, the rows, rowids, AUTOINCREMENT counters, `sqlite_stat1` and virtual tables, and, for a whole database, `user_version` and `application_id`. It does not keep `sqlite_stat4`, the stored values of generated columns (SQLite computes them on load), the database's text encoding (the file is UTF-8) or the rows of a contentless FTS5 table (a warning names it). The `sqlite3` shell reads the file.
-- A SQLite export of picked tables holds those tables with their rows, indexes, triggers, AUTOINCREMENT counters and statistics, and no other table, no view, and neither `user_version` nor `application_id`. A picked virtual table brings its shadow tables; a picked shadow table writes its virtual table.
+- A SQLite export of picked tables holds those tables with their rows, all their indexes and triggers, and their statistics, and the AUTOINCREMENT counters of the picked tables that have AUTOINCREMENT (each as it was), and no other table, no view, and neither `user_version` nor `application_id`. A picked virtual table brings its shadow tables; a picked shadow table writes its virtual table.
 - The password never goes on the tool's command line or into its environment. dbee gives it in a file only you can read, which it removes after the run. The tool does not read your `~/.pgpass`, `~/.my.cnf` or `PG*` variables.
 - `mysqldump` and `mariadb-dump` always connect to a port dbee opens on `127.0.0.1` for that one connection (dbee's TLS bridge), and `pg_dump` does when it goes through SSH. On Linux dbee checks that the connection comes from the tool it started; elsewhere it cannot, and another local process could take it first.
 - A MySQL 5.7 server that offers only TLS ciphers dbee does not support cannot be reached over TLS. With the connection's SSL mode `prefer`, dbee connects without TLS, and the export runs without it too. With `require`, `verify-ca` or `verify-full`, dbee cannot connect at all: it says the server offers only TLS ciphers dbee does not support. Set the mode to `prefer` or `disable`.
@@ -149,7 +149,7 @@ A character the chosen encoding does not define stops the read: the page names i
 
 Good to know:
 
-- If the file changed after its preview (it was replaced or saved again), nothing is imported: the page reads the file again, and you look at the new preview and press IMPORT again.
+- If the file changed after its preview (it was replaced or saved again), nothing is imported: the band says "The file changed since it was previewed. Look at it again.", and the page reads the file again and matches its columns afresh. Press IMPORT again to import the file as it is now.
 - The import is all or nothing. A failed import says `Nothing was imported` and names the row and the column; a cancelled one leaves the table as it was. CANCEL does not work while the import commits.
 - A NUL character in a value is refused on PostgreSQL and SQLite and named by row and column. MySQL stores it.
 - A file that holds the same key twice: UPDATE keeps the last row, SKIP the first, STOP stops at the second and names it.
@@ -185,7 +185,8 @@ Good to know:
 - Two names the database treats as one, or a key whose values repeat, are marked on the column, and IMPORT stays off until you fix it. A table name that is in the schema already is refused.
 - A table name is at most 63 bytes on PostgreSQL and 64 characters on MySQL and MariaDB.
 - A failed or cancelled import leaves no table. On MySQL and MariaDB dbee creates the table first and drops it again; if dbee is killed in between, the table stays, and so it does when dbee cannot drop it: the message then names the table and says to drop it by hand.
-- A file that changed after its preview is refused as for a table: the page reads it again.
+- Changing DELIMITER or ENCODING reads the file again and suggests the columns afresh from the header as it now reads, so NAMEs and TYPEs you set before are dropped: set them after. A header with letters outside ASCII in Windows-1252 or Windows-1257 first shows ENCODING as "Choose", with no columns and IMPORT off, until you choose it.
+- A file that changed after its preview is refused as for a table, and the columns are suggested afresh as after a new DELIMITER: NAMEs you typed before are dropped. Press IMPORT again to import the file as it is now.
 - On MySQL and MariaDB a text column you tick as KEY keeps the type dbee suggested for it. That is TEXT when the file is larger than dbee reads to suggest the types, or when the row would otherwise be too wide, and the server refuses TEXT as a key (error 1170). It is `VARCHAR(n)` of the longest value otherwise, and over 768 characters the server refuses the key as too long (error 1071). Pick `VARCHAR(255)` in its TYPE list.
 
 ## Importing a dump into a new database
@@ -220,8 +221,8 @@ What is refused, before anything changes:
 
 Good to know:
 
-- PostgreSQL and SQLite imports run in one transaction. After a failure or a cancel dbee drops the new database or removes the new file. If dbee is killed during the import, the new PostgreSQL database stays: drop it yourself. If dbee cannot reach the server to drop it, the error names it (`leftDatabase`) and says to drop it yourself. If the server's answer to the final commit is lost, the import may have committed whole: dbee keeps the new database, names it, and you look at it, then use it or drop it. A new PostgreSQL database is made from `template0`, so it takes nothing along from `template1`.
-- MySQL and MariaDB commit each statement as it runs, so the new database is the safeguard: dbee makes it first, loads the file through a second connection, and drops it after a failure or a cancel (a cancel ends the load connection first, so no statement of the file runs after it). If dbee is killed, or cannot reach the server, the new database stays with part of the file in it, under the name you gave: drop it yourself. dbee does not look for it later.
+- PostgreSQL and SQLite imports run in one transaction. After a failure or a cancel dbee drops the new database or removes the new file. If dbee is killed during the import, the new PostgreSQL database stays: drop it yourself. If dbee cannot reach the server to drop it, the notice names it once and says to drop it yourself; it says "No database was left behind." only when none was. If the server's answer to the final commit is lost, the import may have committed whole: dbee keeps the new database, names it, and you look at it, then use it or drop it. A new PostgreSQL database is made from `template0`, so it takes nothing along from `template1`.
+- MySQL and MariaDB commit each statement as it runs, so the new database is the safeguard: dbee makes it first, loads the file through a second connection, and drops it after a failure or a cancel (a cancel ends the load connection first, so no statement of the file runs after it). If dbee is killed, or cannot reach the server, the new database stays with part of the file in it, under the name you gave: drop it yourself (the notice names it as it does on PostgreSQL). dbee does not look for it later.
 - A new MySQL or MariaDB database's NAME can be up to 64 characters, letters with accents included.
 - A MySQL or MariaDB file whose column defaults read a sequence of its own database gets the new database's sequence of that name, and a warning says how many.
 - A routine, trigger or event that the file defines keeps its `DEFINER`, and a body may not change `sql_mode` or the character sets. A `DEFINER` naming another account than yours needs an account allowed to set it (SET_USER_ID or SUPER); otherwise the import stops at it and nothing is kept: import as such an account, or remove the `DEFINER=` clauses.
@@ -259,6 +260,8 @@ REPLACE in **File ▸ Import Database…** replaces what a file holds in the ope
 
 **There is no undo.** A replace is one transaction: a failure or a cancel changes nothing, but once it commits the old rows and objects are gone, and dbee keeps no copy. Export what you want to keep first.
 
+In a small window the confirmation may be taller than the dialog's view. REPLACE then comes on only after every part of it (the sentence, ROWS DELETED down to its last row, and the lines under the list) has been whole in view, and the line under the buttons says "Scroll through what is replaced first." until then. Page Down and Page Up step through the parts. When REPLACE is off for a refusal whose line is out of view, that line says which one and which way: "Other tables' foreign keys keep Replace off: scroll down.", "A rule keeps Replace off: scroll down.", "Objects outside the file keep Replace off: scroll down." or "Rows that reference nothing keep Replace off: scroll down." ("scroll up." when the line is above).
+
 **On MySQL and MariaDB a live database cannot be replaced yet.** The dialog says "Replacing a database is not available on MySQL yet. Import into a new database instead." (MariaDB likewise), and REPLACE stays off. Import the dump into a new database.
 
 1. Commit or roll back any open transaction on the connection, and apply or discard the changes staged in table tabs. dbee refuses to start otherwise and says which.
@@ -291,7 +294,7 @@ What happens:
 
 What dbee refuses, before anything changes:
 
-- a table that another table's foreign key references, when the other table is not one the file fills: the delete would fail or cascade into it. The dialog names the keys (six, then "and N more") and what to do, and keeps REPLACE off;
+- a table that another table's foreign key references, when the other table is not one the file fills: the delete would fail or cascade into it. The dialog names the keys (six, then "and N more") and what to do (export the referencing tables' rows into the same file and import them together, or drop those foreign keys first), and keeps REPLACE off. If you changed the database since, press Enter in FILE to read the file again;
 - a rule on a table whose rows go (the dialog says: drop the rule, or import into a new database);
 - a table the file names that is not in SCHEMA, is not a table, or has a name starting `pg_`; a schema of the server's own;
 - a sequence the file sets that SCHEMA does not have;
