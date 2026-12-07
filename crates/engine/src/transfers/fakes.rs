@@ -108,6 +108,7 @@ const KNOWN: &[Cause] = &[
     Cause::DiskFull,
     Cause::RoleMissing,
     Cause::DefinerMissing,
+    Cause::DefinerNotAllowed,
     Cause::LockTimeout,
     Cause::ArchiveTooNew,
     Cause::AuthPlugin,
@@ -1535,6 +1536,7 @@ fn remap(draft: &mut ImportDraft, params: &Json) -> Result<(), EngineError> {
                 .map(|c| {
                     Ok(NewColumn {
                         from: p::str(c, "from")?.into(),
+                        index: p::opt_usize(c, "index")?,
                         name: p::str(c, "name")?.into(),
                         r#type: p::str(c, "type")?.into(),
                         key: p::bool_or(c, "key", false)?,
@@ -1668,7 +1670,16 @@ fn canned_draft(name: &str, s: &Session) -> ImportDraft {
                 columns: file
                     .iter()
                     .zip(types)
-                    .map(|(f, t)| NewColumn { from: (*f).into(), name: (*f).into(), r#type: t.into(), key: *f == "id", include: true, problem: None })
+                    .enumerate()
+                    .map(|(i, (f, t))| NewColumn {
+                        from: (*f).into(),
+                        index: Some(i),
+                        name: (*f).into(),
+                        r#type: t.into(),
+                        key: *f == "id",
+                        include: true,
+                        problem: None,
+                    })
                     .collect(),
                 add_id: false,
                 id_name: "id".into(),

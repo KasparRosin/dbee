@@ -1140,6 +1140,30 @@ fn sql_standard_bodies_import_and_run() {
     }
 }
 
+/// A function whose SQL-standard body holds 250,000 statements (about 2.5 MiB as pg_dump writes
+/// it), after half a million comment lines before its statement: `database.inspectFile` reads the file and the import
+/// makes the function, which runs.
+#[test]
+fn a_long_sql_standard_body_imports_after_many_comment_lines() {
+    require_testdb!();
+    let server = pg14();
+    let setup = [format!("CREATE FUNCTION public.a2() RETURNS int LANGUAGE sql BEGIN ATOMIC {} SELECT 7; END", "SELECT 1;\n".repeat(250_000))];
+    let (mut s, _source, _gone) = source_database(server, &setup);
+    let dumped = file(&s, "atomic_long.sql");
+    export(&mut s, &dumped, json!({ "format": "sql" }));
+    let text = std::fs::read_to_string(&dumped).unwrap();
+    let path = file(&s, "atomic_long_commented.sql");
+    // After pg_dump's own head, which says which tool made the file.
+    let commented = text.replacen("CREATE FUNCTION", &format!("{}CREATE FUNCTION", "-- a licence line\n".repeat(500_000)), 1);
+    assert!(commented.len() > text.len());
+    std::fs::write(&path, commented).unwrap();
+    s.run_blocking("database.inspectFile", json!({ "path": path }), T).unwrap_or_else(|e| panic!("{e} [{}] {}", e.code(), e.data()));
+    let (name, _drop, _one) = new_database(server);
+    s.run_blocking("database.import", json!({ "path": path, "into": "new", "name": name }), std::time::Duration::from_secs(300))
+        .unwrap_or_else(|e| panic!("{e} [{}] {}", e.code(), e.data()));
+    assert_eq!(psql_on(server, &name, "SELECT public.a2()"), "7");
+}
+
 // ---- replacing the rows of tables from a file of rows -------------------------------------------
 
 /// Every row of `table` on `db`, as text, in one line: what a replace is compared by.
@@ -3535,6 +3559,97 @@ fn a_partitioned_table_with_a_key_replaces_from_a_real_clean_dump() {
             }
             assert!(left.iter().all(|l| l["kind"] == "constraint" || l["kind"] == "index"), "{done}");
             assert!(!left.iter().any(|l| l["object"] == "sc.pt.pt_pkey"), "the parent's own key is dropped as the file says: {done}");
+        }
+    }
+}
+
+/// A new database is made from `template0`, as the PostgreSQL manual says for a restore, not from
+/// `template1`, whose objects and settings it would take along. Shown by a session held on
+/// `template1`, which a CREATE DATABASE from it refuses ("being accessed by other users").
+#[test]
+fn a_new_database_is_made_from_template0() {
+    require_testdb!();
+    for server in [pg14(), pgnew()] {
+        let mut s = on(server);
+        let (name, _drop, _one) = new_database(server);
+        let path = file(&s, "t0.sql");
+        std::fs::write(&path, format!("{PG_HEAD}CREATE TABLE public.t (a int);\nINSERT INTO public.t VALUES (1);\n{PG_END}")).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let held = rt.block_on(async {
+            let mut c = server_config(server);
+            c.database = "template1".into();
+            let password = pw();
+            let target = dbee_driver::Target {
+                config: &c,
+                password: Some(&password),
+                tunnel: None,
+                purpose: dbee_driver::Purpose::Browse,
+                create_file: false,
+                allowed_dirs: None,
+            };
+            dbee_drivers::all().for_kind(dbee_config::DbKind::Postgres).unwrap().connect(target).await.unwrap()
+        });
+        let done = s.run_blocking("database.import", json!({ "path": path, "into": "new", "name": name }), T);
+        drop(held);
+        let done = done.unwrap_or_else(|e| panic!("{}: {e} [{}] {}", server.name, e.code(), e.data()));
+        assert_eq!(done["database"], json!(name), "{}", server.name);
+        assert_eq!(psql_on(server, &name, "SELECT count(*) FROM public.t"), "1", "{}", server.name);
+    }
+}
+
+/// A gzipped file of `head`, then `fill` repeated to `mib` MiB, then `tail`: one gzip member each,
+/// the filling's member written `mib` times, so that a file of a few hundred KiB unpacks to more
+/// than `mib` MiB.
+fn gz_filled(dir: &Path, head: &str, fill: &str, mib: usize, tail: &str) -> PathBuf {
+    std::fs::create_dir_all(dir).unwrap();
+    let gz = |name: &str, text: &[u8]| {
+        let p = dir.join(name);
+        std::fs::write(&p, text).unwrap();
+        let out = std::process::Command::new("gzip").arg("-kf").arg(&p).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        std::fs::read(format!("{}.gz", p.display())).unwrap()
+    };
+    let one = gz("fill", fill.repeat((1 << 20) / fill.len()).as_bytes());
+    let mut all = gz("head", head.as_bytes());
+    for _ in 0..mib {
+        all.extend_from_slice(&one);
+    }
+    all.extend(gz("tail", tail.as_bytes()));
+    let path = dir.join("filled.sql.gz");
+    std::fs::write(&path, all).unwrap();
+    path
+}
+
+/// A gzipped file of under a MiB that unpacks to one INSERT of 250 MiB of `,(1)`, four tokens in
+/// four bytes: `database.inspectFile` and `database.import` refuse it by its line, in seconds,
+/// having read no more of it than the cap of tokens takes, and nothing is made. The same file with
+/// a SQLite dump's head is refused alike.
+#[test]
+fn a_statement_of_too_many_tokens_is_refused_at_inspection_and_import() {
+    require_testdb!();
+    for server in [pg14(), pgnew()] {
+        let mut s = on(server);
+        let (name, _drop, _one) = new_database(server);
+        let dir = file(&s, "dense");
+        for (k, head) in [
+            format!("{PG_HEAD}CREATE TABLE public.t (a int);\nINSERT INTO public.t VALUES (1)"),
+            "PRAGMA foreign_keys=OFF;\nBEGIN TRANSACTION;\nCREATE TABLE t(a);\nINSERT INTO t VALUES(1)".to_owned(),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let path = gz_filled(&dir.join(k.to_string()), head, ",(1)", 250, &format!(";\n{PG_END}"));
+            assert!(std::fs::metadata(&path).unwrap().len() < 1 << 20);
+            let want = format!("line {}: the statement has more than 17825792 words, numbers, names and signs", head.matches('\n').count() + 1);
+            let started = std::time::Instant::now();
+            let e = s.run_blocking("database.inspectFile", json!({ "path": path }), T).map(|f| panic!("{}: {f}", server.name)).unwrap_err();
+            assert!(e.to_string().contains(&want), "{} file {k}: {e}", server.name);
+            assert!(started.elapsed() < std::time::Duration::from_secs(60), "{}: {:?}", server.name, started.elapsed());
+            if k == 0 {
+                let e = import_err(&mut s, json!({ "path": path, "into": "new", "name": name }));
+                assert!(e.to_string().contains(&want), "{}: {e}", server.name);
+                assert_eq!(ours(server), Vec::<String>::new(), "{}: nothing was made", server.name);
+            }
         }
     }
 }

@@ -150,7 +150,6 @@ fn owner_grant_session_authorization_follow_keep_owners() {
         "ALTER TYPE public.mood OWNER TO postgres;",
         "GRANT SELECT ON TABLE public.t TO app;",
         "GRANT ALL ON SCHEMA public TO PUBLIC;",
-        "REVOKE ALL ON SCHEMA public FROM PUBLIC;",
         "GRANT SELECT(a) ON TABLE public.t TO app;",
         "GRANT SELECT ON LARGE OBJECT 16400 TO app;",
         "SET SESSION AUTHORIZATION 'app';",
@@ -656,6 +655,16 @@ fn sql_standard_bodies_pass_as_definitions() {
     refused("CREATE FUNCTION pg_catalog.f() RETURNS integer LANGUAGE sql BEGIN ATOMIC SELECT 1; END;");
 }
 
+/// An SQL-standard body as long as pg_dump 14 writes one of 250,000 statements (about 2.5 MiB)
+/// is one statement and passes whole.
+#[test]
+fn a_long_sql_standard_body_passes_whole() {
+    let sql =
+        format!("CREATE FUNCTION public.f() RETURNS integer\n    LANGUAGE sql\n    BEGIN ATOMIC\n{} SELECT 7;\nEND;", " SELECT 1;\n".repeat(250_000));
+    assert_eq!(pieces(&sql).len(), 1);
+    passes(&sql);
+}
+
 /// A name of three parts (`<database>.<schema>.<object>`, which the server takes for the current
 /// database) is refused: a dump never writes one.
 #[test]
@@ -1040,6 +1049,40 @@ fn a_replace_matches_kind_and_signature_and_refuses_cascade() {
     ] {
         assert!(matches!(v(refused), Verdict::Refuse { .. }), "{refused}: {:?}", v(refused));
     }
+}
+
+/// A REVOKE from PUBLIC names no role and only narrows what everyone may do with an object the
+/// file makes (a SECURITY DEFINER function closed to PUBLIC stays closed): it runs with owners
+/// kept or not. A REVOKE that names a role, and every GRANT, follow Keep owners.
+#[test]
+fn a_revoke_from_public_runs_without_keep_owners() {
+    for sql in [
+        "REVOKE ALL ON SCHEMA public FROM PUBLIC;",
+        "REVOKE ALL ON FUNCTION public.f(integer, text) FROM PUBLIC;",
+        "REVOKE USAGE ON TYPE public.mood FROM PUBLIC CASCADE;",
+    ] {
+        assert_eq!(verdict(sql, &keep()), Verdict::Pass, "{sql}");
+        assert_eq!(verdict(sql, &no_owners()), Verdict::Pass, "{sql}");
+    }
+    for sql in [
+        "REVOKE ALL ON FUNCTION public.f(integer) FROM app;",
+        "REVOKE ALL ON FUNCTION public.f(integer) FROM PUBLIC, app;",
+        "GRANT ALL ON FUNCTION public.f(integer) TO PUBLIC;",
+    ] {
+        assert_eq!(verdict(sql, &no_owners()), Verdict::Drop { why: OWNERS_OFF }, "{sql}");
+    }
+    // Its object is checked as any statement's: another schema's is refused.
+    assert!(matches!(verdict("REVOKE ALL ON FUNCTION pg_catalog.f() FROM PUBLIC;", &no_owners()), Verdict::Refuse { .. }));
+}
+
+/// A statement of more tokens than the cap keeps none of them, and is refused.
+#[test]
+fn a_statement_of_more_tokens_than_dbee_checks_keeps_none() {
+    // SELECT, space, 1, comma, space, 2.
+    assert_eq!(Toks::at_most("SELECT 1, 2", 6).t.len(), 4);
+    let over = Toks::at_most("SELECT 1, 2", 5);
+    assert!(over.over && over.t.is_empty() && over.depths.is_empty());
+    assert!(matches!(too_many_tokens(), Verdict::Refuse { why } if why.starts_with("the statement has more than 17825792 words")));
 }
 
 /// A replace keeps the extension the database has, as it keeps a schema: the file's drop of an

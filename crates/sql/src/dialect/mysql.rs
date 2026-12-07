@@ -117,7 +117,8 @@ pub(crate) struct Compound {
     pub(super) depth: usize,
     /// A token here starts a statement of the body, where `IF`, `LOOP`, `REPEAT` and `WHILE` open blocks.
     fresh: bool,
-    /// The token `END` took along (`END IF`).
+    /// Where the token `END` took along (`END IF`) starts: the tokens before the one read are
+    /// not kept, so it is named by its place in the text.
     taken: Option<usize>,
     /// A `CREATE PROCEDURE`: the token after its parameter list starts a statement.
     procedure: bool,
@@ -128,7 +129,7 @@ pub(crate) struct Compound {
 impl Compound {
     pub(super) fn step(&mut self, sql: &str, toks: &[Token], k: usize) {
         let Some(t) = toks.get(k).filter(|t| code(t)) else { return };
-        if let Some(w) = word(sql, t).filter(|_| self.taken != Some(k)) {
+        if let Some(w) = word(sql, t).filter(|_| self.taken != Some(t.range.start)) {
             let is = |x: &str| w.eq_ignore_ascii_case(x);
             let next = toks.get(k + 1..).unwrap_or_default().iter().position(code).map(|p| k + 1 + p);
             if is("begin") || is("case") {
@@ -138,7 +139,7 @@ impl Compound {
                 if let Some(n) =
                     next.filter(|&n| toks.get(n).is_some_and(|t| ["if", "case", "loop", "repeat", "while"].iter().any(|x| is_word(sql, t, x))))
                 {
-                    self.taken = Some(n);
+                    self.taken = toks.get(n).map(|t| t.range.start);
                 }
             } else if self.fresh {
                 let call = sql.as_bytes().get(t.range.end) == Some(&b'(');

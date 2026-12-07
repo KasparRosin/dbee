@@ -26,7 +26,7 @@
 //! | everything else | refuse |
 
 use crate::Dialect;
-use crate::lexer::{Token, TokenKind, tokenize};
+use crate::lexer::{STATEMENT_TOKENS, Token, TokenKind, significant, tokens_at_most};
 use crate::refusal::unquoted;
 use crate::splitter::{Line, Statement};
 
@@ -159,6 +159,9 @@ fn checked_statement(st: &Statement, t: &Target<'_>) -> Checked {
         return (refuse("the statement is not UTF-8"), Vec::new(), Vec::new());
     };
     let s = Toks::new(text);
+    if s.over {
+        return (too_many_tokens(), Vec::new(), Vec::new());
+    }
     let verdict = verdict_of(st, &s, t);
     (verdict, s.seen.into_inner(), s.subjects.into_inner())
 }
@@ -206,6 +209,9 @@ pub fn replace_statement(st: &Statement, t: &Target<'_>, made: &[Made]) -> Verdi
         return refuse("the statement is not UTF-8");
     };
     let s = Toks::new(text);
+    if s.over {
+        return too_many_tokens();
+    }
     if s.words_are(0, &["DROP", "SCHEMA"]) {
         return Verdict::Drop { why: SCHEMA_KEPT };
     }
@@ -1068,6 +1074,13 @@ fn refuse(why: &str) -> Verdict {
     Verdict::Refuse { why: why.to_owned() }
 }
 
+/// The refusal of a statement of more tokens than [`STATEMENT_TOKENS`].
+fn too_many_tokens() -> Verdict {
+    Verdict::Refuse {
+        why: format!("the statement has more than {STATEMENT_TOKENS} words, numbers, names and signs, more than dbee checks in one statement"),
+    }
+}
+
 fn not_listed(s: &Toks<'_>) -> Verdict {
     let words: Vec<String> = (0..3).map_while(|i| s.word(i)).collect();
     Verdict::Refuse { why: format!("{} is not something a PostgreSQL dump may contain", words.join(" ")) }
@@ -1446,15 +1459,19 @@ fn grant(s: &Toks<'_>, t: &Target<'_>) -> Verdict {
     if matches!(s.word(on + 1).as_deref(), Some("DATABASE" | "TABLESPACE" | "FOREIGN" | "PARAMETER" | "ALL")) {
         return not_listed(s);
     }
-    // Without Keep owners nothing of it runs.
-    if !t.keep_owners {
+    // Without Keep owners nothing of it runs but a REVOKE from PUBLIC alone: it names no role,
+    // and only narrows what everyone may do with an object the file makes.
+    let last = s.t.len().saturating_sub(1);
+    let end = if s.is(last, "CASCADE") || s.is(last, "RESTRICT") { last } else { s.t.len() };
+    let from_public = s.is(0, "REVOKE") && to.is_some_and(|k| s.is(k, "FROM") && s.is(k + 1, "PUBLIC") && k + 2 == end);
+    if !t.keep_owners && !from_public {
         return owners(t);
     }
     // pg_dump names the kind of every object it grants on.
     let Some(name) = object_kind(s, on + 1) else {
         return refuse("a GRANT or REVOKE that does not name the kind of its object");
     };
-    each_refused(s, on + 1, name, false).unwrap_or_else(|| owners(t))
+    each_refused(s, on + 1, name, false).unwrap_or_else(|| if from_public { Verdict::Pass } else { owners(t) })
 }
 
 /// `COMMENT ON` and `SECURITY LABEL … ON` the object at `at`: one of [`KINDS`], a column
@@ -1797,6 +1814,8 @@ struct Toks<'a> {
     t: Vec<Token>,
     /// The parenthesis depth before each token.
     depths: Vec<u32>,
+    /// The statement has more tokens than [`STATEMENT_TOKENS`]: none is kept.
+    over: bool,
     /// Every name [`qualified_parts`] accepted, as `(schema, object)`.
     seen: std::cell::RefCell<Vec<(String, String)>>,
     /// The object each statement acts on, as [`target_refused`] accepted it, with its class.
@@ -1805,8 +1824,15 @@ struct Toks<'a> {
 
 impl<'a> Toks<'a> {
     fn new(src: &'a str) -> Toks<'a> {
-        let t: Vec<Token> =
-            tokenize(Dialect::Postgres, src).into_iter().filter(|t| !matches!(t.kind, TokenKind::Whitespace | TokenKind::Comment)).collect();
+        Toks::at_most(src, STATEMENT_TOKENS)
+    }
+
+    /// The statement's significant tokens when it has at most `max` tokens; none, and `over`, when
+    /// it has more.
+    fn at_most(src: &'a str, max: usize) -> Toks<'a> {
+        let got = tokens_at_most(Dialect::Postgres, src, max, significant);
+        let over = got.is_none();
+        let t = got.unwrap_or_default();
         let mut depth = 0u32;
         let mut depths = Vec::with_capacity(t.len());
         for tok in &t {
@@ -1819,7 +1845,7 @@ impl<'a> Toks<'a> {
                 depth = depth.saturating_add(1);
             }
         }
-        Toks { src, t, depths, seen: std::cell::RefCell::new(Vec::new()), subjects: std::cell::RefCell::new(Vec::new()) }
+        Toks { src, t, depths, over, seen: std::cell::RefCell::new(Vec::new()), subjects: std::cell::RefCell::new(Vec::new()) }
     }
 
     fn text(&self, i: usize) -> Option<&'a str> {

@@ -25,6 +25,9 @@ pub enum SqlError {
     /// A type or operator name the server sent that is not in the shape its catalog gives, so
     /// dbee does not write it into a statement.
     UnsafeName(String),
+    /// A key value of an exact number column (an integer or a decimal) that is not a number in
+    /// digits, so it cannot be compared with the column's values exactly.
+    InexactKey,
 }
 
 impl fmt::Display for SqlError {
@@ -39,6 +42,9 @@ impl fmt::Display for SqlError {
             SqlError::BadBinary => f.write_str("the binary value is not valid hex"),
             SqlError::NoComparison { type_name, op } => write!(f, "{type_name} values can't be compared with {op}; choose another comparison"),
             SqlError::UnsafeName(name) => write!(f, "the server named a type or operator {name:?}, which dbee does not write into a statement"),
+            SqlError::InexactKey => {
+                f.write_str("the key value is not a number written in digits, so it cannot be compared with the table's keys exactly")
+            }
         }
     }
 }

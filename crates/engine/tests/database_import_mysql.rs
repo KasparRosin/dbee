@@ -617,3 +617,106 @@ fn a_new_database_name_of_up_to_64_characters_is_taken() {
         assert_eq!(databases(server), before, "{}", server.name);
     }
 }
+
+/// A gzipped file of `head`, then `fill` repeated to `mib` MiB, then `tail`: one gzip member each,
+/// the filling's member written `mib` times, so that a file of a few hundred KiB unpacks to more
+/// than `mib` MiB.
+fn gz_filled(dir: &Path, head: &str, fill: &str, mib: usize, tail: &str) -> PathBuf {
+    std::fs::create_dir_all(dir).unwrap();
+    let gz = |name: &str, text: &[u8]| {
+        let p = dir.join(name);
+        std::fs::write(&p, text).unwrap();
+        let out = std::process::Command::new("gzip").arg("-kf").arg(&p).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        std::fs::read(format!("{}.gz", p.display())).unwrap()
+    };
+    let one = gz("fill", fill.repeat((1 << 20) / fill.len()).as_bytes());
+    let mut all = gz("head", head.as_bytes());
+    for _ in 0..mib {
+        all.extend_from_slice(&one);
+    }
+    all.extend(gz("tail", tail.as_bytes()));
+    let path = dir.join("filled.sql.gz");
+    std::fs::write(&path, all).unwrap();
+    path
+}
+
+/// A gzipped file of under a MiB that unpacks to one extended INSERT of 250 MiB of `,(1)`:
+/// `database.inspectFile` and `database.import` refuse it by its line, and no database is made.
+#[test]
+fn a_statement_of_too_many_tokens_is_refused_at_inspection_and_import() {
+    require_testdb!();
+    for server in servers() {
+        let mut s = on(server);
+        let (n, _made) = names(server, 1);
+        let head = mysqldump_file("CREATE TABLE t (a INT);\nINSERT INTO t VALUES (1)");
+        let head = head.split_once("\n-- Dump completed").map(|(h, _)| h).unwrap();
+        let path = gz_filled(&file(&s, "dense"), head, ",(1)", 250, ";\n-- Dump completed on 2026-12-06 06:00:00\n");
+        let want = format!("line {}: the statement has more than 17825792 words, numbers, names and signs", head.matches('\n').count() + 1);
+        let e = s.run_blocking("database.inspectFile", json!({ "path": path }), T).map(|f| panic!("{}: {f}", server.name)).unwrap_err();
+        assert!(e.to_string().contains(&want), "{}: {e}", server.name);
+        let before = databases(server);
+        let e = import(&mut s, &path, &n[0]).unwrap_err();
+        assert!(e.to_string().contains(&want), "{}: {e}", server.name);
+        assert_eq!(databases(server), before, "{}: nothing was made", server.name);
+    }
+}
+
+/// A failed import whose new database cannot be dropped after the failure (the account may make
+/// it but not drop it) names that database in the answer (`leftDatabase`) and does not say that
+/// nothing was imported: the database stays, with what loaded before the failure.
+#[test]
+fn a_new_database_that_cannot_be_dropped_is_named() {
+    require_testdb!();
+    for server in servers() {
+        let (n, _made) = names(server, 1);
+        let new = &n[0];
+        let user = dbee_testkit::unique("m4_my_nodrop");
+        let _user = DropAtEnd::new(server, [format!("USER IF EXISTS '{user}'@'%'")]);
+        dbee_testkit::mysql(
+            server,
+            &format!(
+                "CREATE USER '{user}'@'%' IDENTIFIED BY '{}'; GRANT ALL ON `{new}`.* TO '{user}'@'%'; REVOKE DROP ON `{new}`.* FROM '{user}'@'%'",
+                pw()
+            ),
+        )
+        .unwrap();
+        let mut s = session();
+        let config = dbee_config::ConnectionConfig { user: user.clone(), database: String::new(), ..config_for(&dbee_testkit::target(server)) };
+        let id = save(&mut s, config, Some(pw()));
+        open(&mut s, json!({ "id": id }));
+        let path = file(&s, "nodrop.sql");
+        std::fs::write(&path, mysqldump_file("CREATE TABLE t (a INT);\nINSERT INTO t VALUES (1);\nSHUTDOWN;\n")).unwrap();
+        let e = import(&mut s, &path, new).unwrap_err();
+        assert_eq!(e.data()["leftDatabase"], json!(new), "{}: {e} {}", server.name, e.data());
+        assert!(e.to_string().contains(new.as_str()) && !e.to_string().contains("nothing was imported"), "{}: {e}", server.name);
+        assert!(databases(server).contains(new), "{}: the database stays", server.name);
+    }
+}
+
+/// An account that may not set another account as a definer imports a dump whose trigger names
+/// one (`DEFINER=`, as mysqldump always writes): the server's error 1227 is known
+/// (`definerNotAllowed`) and the answer says what to do, and the new database is gone.
+#[test]
+fn a_definer_the_account_may_not_set_is_explained() {
+    require_testdb!();
+    for server in servers() {
+        let (n, _made) = names(server, 1);
+        let new = &n[0];
+        let user = dbee_testkit::unique("m4_my_definer");
+        let _user = DropAtEnd::new(server, [format!("USER IF EXISTS '{user}'@'%'")]);
+        dbee_testkit::mysql(server, &format!("CREATE USER '{user}'@'%' IDENTIFIED BY '{}'; GRANT ALL ON `{new}`.* TO '{user}'@'%'", pw())).unwrap();
+        let mut s = session();
+        let config = dbee_config::ConnectionConfig { user: user.clone(), database: String::new(), ..config_for(&dbee_testkit::target(server)) };
+        let id = save(&mut s, config, Some(pw()));
+        open(&mut s, json!({ "id": id }));
+        let path = file(&s, "definer.sql");
+        let body = "CREATE TABLE t (a INT);\nDELIMITER ;;\n/*!50003 CREATE*/ /*!50017 DEFINER=`root`@`localhost`*/ /*!50003 TRIGGER tr BEFORE INSERT ON t FOR EACH ROW SET NEW.a = NEW.a + 1 */;;\nDELIMITER ;\n";
+        std::fs::write(&path, mysqldump_file(body)).unwrap();
+        let before = databases(server);
+        let e = import(&mut s, &path, new).unwrap_err();
+        assert_eq!(e.data()["known"], "definerNotAllowed", "{}: {e} {}", server.name, e.data());
+        assert!(e.to_string().contains("DEFINER="), "{}: {e}", server.name);
+        assert_eq!(databases(server), before, "{}: the new database is gone", server.name);
+    }
+}

@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use dbee_core::ColumnInfo;
 use dbee_core::TableRef;
-use dbee_core::formats::convert::{ReadAs, convert};
+use dbee_core::formats::convert::{ReadAs, convert_from};
 use dbee_core::formats::csv::CsvReader;
 use dbee_core::formats::encoding::{DETECT_BYTES, Decoded, Detected, Encoding, detect};
 use dbee_core::formats::json::JsonReader;
@@ -542,16 +542,22 @@ pub struct Problem {
 }
 
 /// The values of `rows` (record, line, values in file order) for the `applied` columns that have
-/// a source, each converted for its column ([`convert`]): the rows and the values that could not
+/// a source, each converted for its column ([`convert_from`]; `json_file` for a JSON or JSON
+/// Lines file): the rows and the values that could not
 /// be converted.
-pub fn converted(rows: &[(u64, u64, Vec<RawValue>)], columns: &[(&ColumnInfo, usize)], read_as: ReadAs) -> (Vec<Vec<Option<String>>>, Vec<Problem>) {
+pub fn converted(
+    rows: &[(u64, u64, Vec<RawValue>)],
+    columns: &[(&ColumnInfo, usize)],
+    read_as: ReadAs,
+    json_file: bool,
+) -> (Vec<Vec<Option<String>>>, Vec<Problem>) {
     let mut problems = Vec::new();
     let out = rows
         .iter()
         .map(|(row, line, values)| {
             columns
                 .iter()
-                .map(|(c, from)| match convert(values.get(*from).unwrap_or(&RawValue::Null), c.class, read_as) {
+                .map(|(c, from)| match convert_from(values.get(*from).unwrap_or(&RawValue::Null), c.class, read_as, json_file) {
                     Ok(v) => v,
                     Err(e) => {
                         if problems.len() < MAX_PROBLEMS {
@@ -835,6 +841,8 @@ pub enum ImportFailed {
     Read(ReadError),
     /// A value the converter refuses.
     Value(Problem),
+    /// A row with no value in a new table's key column.
+    KeyMissing(Problem),
     /// `SameKey::Stop` met a key the table holds: its record, line and key values.
     SameKey { row: u64, line: u64, key: Vec<(String, Option<String>)> },
     /// The server refused a row: the record and line, the first column whose value fails alone
@@ -885,7 +893,7 @@ fn batches(plan: &ImportPlan) -> tokio::sync::mpsc::Receiver<Result<Batch, Impor
                 Ok(Some((row, line, values))) => {
                     let mut out = Vec::with_capacity(plan.columns.len());
                     for (c, from) in &plan.columns {
-                        match convert(values.get(*from).unwrap_or(&RawValue::Null), c.class, plan.read_as) {
+                        match convert_from(values.get(*from).unwrap_or(&RawValue::Null), c.class, plan.read_as, plan.kind != FileKind::Csv) {
                             Ok(Some(v)) if plan.refuse_nul && v.contains('\0') => {
                                 let message = "holds a NUL character, which an import into this database cannot write".to_string();
                                 send(Err(ImportFailed::Value(Problem { row, line: Some(line), column: c.name.clone(), message })));
@@ -907,7 +915,7 @@ fn batches(plan: &ImportPlan) -> tokio::sync::mpsc::Receiver<Result<Batch, Impor
                         && let Some((c, _)) = plan.key.iter().find(|k| out.get(**k).is_none_or(Option::is_none)).and_then(|k| plan.columns.get(*k))
                     {
                         let message = "has no value, and the table's key needs one in every row".to_owned();
-                        send(Err(ImportFailed::Value(Problem { row, line: Some(line), column: c.name.clone(), message })));
+                        send(Err(ImportFailed::KeyMissing(Problem { row, line: Some(line), column: c.name.clone(), message })));
                         return;
                     }
                     batch.rows.push((row, line, out));
@@ -949,18 +957,24 @@ fn records(path: &Path, kind: FileKind, delimiter: Option<u8>, encoding: Encodin
         }
         FileKind::Json | FileKind::Jsonl => {
             let columns = columns.to_vec();
-            let align = move |rec: dbee_core::formats::json::JsonRecord| {
+            // A key outside `columns` (first met past the part of the file the columns were read
+            // from) fails the import: its values are not dropped without a word.
+            let align = move |rec: dbee_core::formats::json::JsonRecord| -> Result<(u64, u64, Vec<RawValue>), ReadError> {
                 let mut fields = rec.fields;
                 let values =
                     columns.iter().map(|c| fields.iter().position(|(k, _)| k == c).map_or(RawValue::Null, |at| fields.swap_remove(at).1)).collect();
-                (rec.row, rec.line, values)
+                if let Some((key, _)) = fields.into_iter().next() {
+                    let key = key.chars().take(200).collect();
+                    return Err(ReadError { row: Some(rec.row), line: rec.line, byte: 1, kind: ReadErrorKind::UnknownKey(key) });
+                }
+                Ok((rec.row, rec.line, values))
             };
             if kind == FileKind::Json {
                 let mut r = JsonReader::new(source, ReadLimits::FILE)?;
-                Box::new(move || Ok(r.next_record()?.map(&align)))
+                Box::new(move || r.next_record()?.map(&align).transpose())
             } else {
                 let mut r = JsonLinesReader::new(source, ReadLimits::FILE)?;
-                Box::new(move || Ok(r.next_record()?.map(&align)))
+                Box::new(move || r.next_record()?.map(&align).transpose())
             }
         }
     };

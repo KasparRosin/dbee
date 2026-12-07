@@ -89,6 +89,18 @@ pub fn convert(value: &RawValue, class: TypeClass, read_as: ReadAs) -> Result<Op
     }
 }
 
+/// [`convert`] for a value of a file, `json_file` when it is a JSON or JSON Lines file: there a
+/// JSON string going into a JSON column is that string as JSON (`"123"`, quoted and escaped), not
+/// the JSON its characters spell, so the column gets back the value dbee's export wrote (a JSON
+/// column's string is written as a JSON string). JSON `null` is SQL NULL, as in every column. A
+/// CSV file's text is the column's JSON as written.
+pub fn convert_from(value: &RawValue, class: TypeClass, read_as: ReadAs, json_file: bool) -> Result<Option<String>, ConvertError> {
+    match value {
+        RawValue::Text(t) if json_file && class == TypeClass::Json => Ok(Some(super::json::string(t))),
+        _ => convert(value, class, read_as),
+    }
+}
+
 /// The words a number column takes as they are (the float values Postgres and SQLite know).
 const NUMBER_WORDS: &[&str] = &["NaN", "Infinity", "-Infinity", "inf", "-inf"];
 

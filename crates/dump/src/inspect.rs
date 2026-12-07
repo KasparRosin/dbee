@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use dbee_sql::Dialect;
 use dbee_sql::dumpfilter::postgres::Facts;
 use dbee_sql::dumpfilter::trailer::{self, Maker};
-use dbee_sql::splitter::{Piece, Splitter, Statement};
+use dbee_sql::splitter::{Piece, SplitError, Splitter, Statement};
 
 use crate::exec::is_gzip;
 use crate::tools::ArchiveFormat;
@@ -204,7 +204,8 @@ fn read_plain_or_archive(mut r: impl Read, quit: &AtomicBool) -> Result<Inspecte
         Kind::Sql if facts.engine == Some("SQLite") => Dialect::Sqlite,
         Kind::PgSql | Kind::PgArchive | Kind::Sql => Dialect::Postgres,
     };
-    let mut scan = Scan { split: Splitter::new(dialect), failed: false, pg: Facts::default(), drops: false, creates: false, data: false };
+    let mut scan =
+        Scan { split: Splitter::new(dialect), failed: false, refused: None, pg: Facts::default(), drops: false, creates: false, data: false };
     let mut tail: Vec<u8> = Vec::new();
     let take = |bytes: &[u8], scan: &mut Scan, tail: &mut Vec<u8>| {
         scan.push(bytes);
@@ -220,6 +221,9 @@ fn read_plain_or_archive(mut r: impl Read, quit: &AtomicBool) -> Result<Inspecte
             if quit.load(Ordering::Relaxed) {
                 return Err("stopped".into());
             }
+            if scan.refused.is_some() {
+                break;
+            }
             match r.read(&mut buf) {
                 Ok(0) => break,
                 Ok(k) => take(buf.get(..k).unwrap_or(&[]), &mut scan, &mut tail),
@@ -232,6 +236,9 @@ fn read_plain_or_archive(mut r: impl Read, quit: &AtomicBool) -> Result<Inspecte
         }
     }
     scan.end();
+    if let Some(e) = scan.refused {
+        return Err(format!("{e}"));
+    }
     if facts.kind == Kind::PgSql || facts.kind == Kind::Sql {
         facts.has_drops = scan.pg.has_drops;
         facts.has_owners = scan.pg.has_owners;
@@ -254,6 +261,9 @@ fn read_plain_or_archive(mut r: impl Read, quit: &AtomicBool) -> Result<Inspecte
 struct Scan {
     split: Splitter,
     failed: bool,
+    /// A statement of more tokens than dbee checks: the file cannot be imported, and is read no
+    /// further.
+    refused: Option<SplitError>,
     pg: Facts,
     drops: bool,
     creates: bool,
@@ -285,8 +295,11 @@ impl Scan {
                 Ok(Some(Piece::Statement(st))) => self.see(&st),
                 Ok(Some(_)) => {}
                 Ok(None) => return,
-                Err(_) => {
+                Err(e) => {
                     self.failed = true;
+                    if matches!(e, SplitError::TooManyTokens { .. }) {
+                        self.refused = Some(e);
+                    }
                     return;
                 }
             }
