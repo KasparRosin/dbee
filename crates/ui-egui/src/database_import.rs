@@ -462,6 +462,22 @@ impl ImportForm {
         None
     }
 
+    /// The refusal REPLACE is off for when the body says it in a line of its own: that line's tag
+    /// and what keeps REPLACE off, as the line under the buttons says it while the line is out of
+    /// the body's view.
+    fn refusal_note(&self) -> Option<(&'static str, &'static str)> {
+        let off = self.off()?;
+        let facts = self.facts.as_ref()?;
+        let replaces = self.replaces();
+        let lines = [
+            ("dialog-replace-blocked", blocked_line(facts), "Rows that reference nothing keep Replace off"),
+            ("dialog-replace-keys", replaces.as_ref().and_then(keys_line), "Other tables' foreign keys keep Replace off"),
+            ("dialog-replace-refused", refused_line(facts), "Objects outside the file keep Replace off"),
+            ("dialog-replace-rule", replaces.as_ref().and_then(rule_line), "A rule keeps Replace off"),
+        ];
+        lines.into_iter().find(|(_, line, _)| line.as_ref().is_some_and(|l| l.to_string() == off)).map(|(tag, _, what)| (tag, what))
+    }
+
     /// The engine said what a replace of the file would change, with the token of that answer:
     /// without both, REPLACE stays off.
     fn replaces_read(&self) -> bool {
@@ -971,6 +987,15 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut ImportForm, pickers: &mut pic
     let unseen = replace && form.off().is_none() && says.off.is_none() && !form.replace_read();
     // A ROWS DELETED list longer than its frame is scrolled through in a tall window too.
     let list_scrolls = replace && form.replaces().is_some_and(|r| r.rows_of.len() > ROWS_OF_ROWS);
+    // REPLACE off for a refusal whose line is out of the body's view: the line under the buttons
+    // says what keeps it off and which way the line is; scrolling would not turn REPLACE on, so
+    // it is said in place of the line that says to scroll.
+    let away = form.refusal_note().and_then(|(tag, what)| match ctx.data(|d| d.get_temp::<i8>(egui::Id::new((REASON_PLACE, tag)))) {
+        Some(1) => Some(format!("{what}: scroll down.")),
+        Some(-1) => Some(format!("{what}: scroll up.")),
+        _ => None,
+    });
+    let note = away.or_else(|| unseen.then(|| READ_FIRST.to_owned()));
     let mut shown_dialog = dialog::Dialog::new(id, "Import database").text(text.clone()).body(|ui, buttons| {
         ui.spacing_mut().item_spacing.y = 0.0;
         // A tool state that stops the import comes first, so a short window shows it too.
@@ -1131,6 +1156,9 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut ImportForm, pickers: &mut pic
                     let r = ui.add(egui::Label::new(words.small_job(colour)).wrap());
                     tags.tag_value(tag, &r, words.to_string());
                     parts.push(r.rect);
+                    if *danger {
+                        place_reason(ui, *tag, r.rect);
+                    }
                 }
                 if lines.iter().any(|(.., danger)| *danger) {
                     let r = ui.add(egui::Label::new(Text::Small.rich(REREAD).color(t.text_muted)).wrap());
@@ -1222,7 +1250,7 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut ImportForm, pickers: &mut pic
     // ROWS DELETED list is longer than its frame: its rows below the frame keep REPLACE off.
     let scrolls = ctx.data(|d| d.get_temp::<bool>(id.with("scrolls"))).unwrap_or(false);
     if short || scrolls || list_scrolls {
-        shown_dialog = shown_dialog.note(unseen.then(|| Words::from(READ_FIRST)));
+        shown_dialog = shown_dialog.note(note.as_deref().map(Words::from));
     }
     if !replace {
         shown_dialog = shown_dialog.enter_presses_main();
@@ -1235,7 +1263,7 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut ImportForm, pickers: &mut pic
         tags.tag("dialog-body", r);
     }
     if let Some(r) = &shown.note {
-        tags.tag_value_as("dialog-note", r, READ_FIRST, true);
+        tags.tag_value_as("dialog-note", r, note.as_deref().unwrap_or(READ_FIRST), true);
     }
     let why_off = form.off().or_else(|| says.off.clone()).or_else(|| (replace && !form.replace_read()).then(|| READ_FIRST.to_owned()));
     for (button, r) in &shown.buttons {
@@ -1282,6 +1310,26 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut ImportForm, pickers: &mut pic
 /// How far a part may pass the view's edge and still be whole in view: egui scrolls to whole
 /// pixels, so a part paged to the edge can end a fraction past it.
 const PIXEL: f32 = 1.0;
+
+/// Where the line `tag` of a refusal, drawn at `rect`, lies against the body's view, for the line
+/// under the buttons in the next frame: 0 whole in view, 1 below it, -1 above it. A sizing pass
+/// or a hidden body keeps what the last drawn frame said.
+fn place_reason(ui: &egui::Ui, tag: &'static str, rect: egui::Rect) {
+    if ui.is_sizing_pass() || !ui.is_visible() {
+        return;
+    }
+    let place: i8 = if seen(ui, rect) {
+        0
+    } else if rect.center().y > ui.clip_rect().center().y {
+        1
+    } else {
+        -1
+    };
+    ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new((REASON_PLACE, tag)), place));
+}
+
+/// The key under which [`place_reason`] keeps where a refusal's line lies.
+const REASON_PLACE: &str = "dbee-replace-reason-place";
 
 /// Whether `rect` lies whole in the part of `ui` the user sees, to within [`PIXEL`]: a sizing
 /// pass, which draws nothing, never counts, nor does a part of no height.
@@ -1398,6 +1446,7 @@ fn rows_replace(ui: &mut egui::Ui, form: &mut ImportForm, r: &Replaces, chosen_n
                 ui.add_space(FIELD_GAP);
                 let w = ui.add(egui::Label::new(rule.small_job(t.danger)).wrap());
                 tags.tag_value("dialog-replace-rule", &w, rule.to_string());
+                place_reason(ui, "dialog-replace-rule", w.rect);
                 let what = ui.add(egui::Label::new(Text::Small.rich(RULE_WHAT_TO_DO).color(t.text_muted)).wrap());
                 let again = ui.add(egui::Label::new(Text::Small.rich(REREAD).color(t.text_muted)).wrap());
                 tags.tag_value("dialog-replace-reread", &again, REREAD);
@@ -1418,6 +1467,7 @@ fn rows_replace(ui: &mut egui::Ui, form: &mut ImportForm, r: &Replaces, chosen_n
                 ui.add_space(FIELD_GAP);
                 let w = ui.add(egui::Label::new(keys.small_job(t.danger)).wrap());
                 tags.tag_value("dialog-replace-keys", &w, keys.to_string());
+                place_reason(ui, "dialog-replace-keys", w.rect);
                 let what = ui.add(egui::Label::new(Text::Small.rich(KEYS_WHAT_TO_DO).color(t.text_muted)).wrap());
                 parts.extend([w.rect, what.rect]);
                 // A rule's lines above say already how to read the file again.
