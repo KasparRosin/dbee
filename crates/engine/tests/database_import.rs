@@ -4323,3 +4323,65 @@ fn a_file_written_while_the_replace_reads_it_is_not_committed() {
     assert_eq!((e.code(), &e.data()["whatToDo"]["code"]), ("replaceRefused", &json!("changedSinceInspected")), "{e} {}", e.data());
     assert_eq!(rows_of(server, &src, "sc.p"), before);
 }
+
+/// A write to the file while a replace reads it (the same bytes written again in place, its
+/// modification time given back) rolls back as `changedSinceInspected`, for a replace of rows
+/// and a whole replace, from a plain file, a gzipped one, an archive and an archive's picked
+/// tables: nothing changes.
+#[test]
+fn a_write_while_any_replace_reads_the_file_is_not_committed() {
+    require_testdb!();
+    let server = pgnew();
+    let mut setup = WHOLE_SETUP.map(String::from).to_vec();
+    setup.push("CREATE TABLE sc.big (a bigint, b text)".to_owned());
+    setup.push("INSERT INTO sc.big SELECT g, 'row ' || g FROM generate_series(1, 1000000) g".to_owned());
+    let (mut s, src, _gone) = source_database(server, &setup);
+    let plain = file(&s, "each.sql");
+    pg_dump_sc(server, &src, &plain, &["--clean"]);
+    let gz = gzipped(&plain);
+    let archive = file(&s, "each.dump");
+    pg_dump_sc(server, &src, &archive, &["-Fc"]);
+    let rows = file(&s, "rows.sql");
+    copy_file(&rows, "sc.big", 1_000_000);
+    psql_on(server, &src, "UPDATE sc.p SET name = 'db'; UPDATE sc.big SET b = 'db' WHERE a = 1");
+    let before = whole_of(server, &src);
+    let big = || psql_on(server, &src, "SELECT count(*) || ':' || max(b) FROM sc.big");
+    let big_before = big();
+    let picked = json!([{ "schema": "sc", "table": "big" }]);
+    let cases = [
+        ("rows", json!({ "path": rows, "into": "replace", "schema": "sc" })),
+        ("plain", json!({ "path": plain, "into": "replace" })),
+        ("gzip", json!({ "path": gz, "into": "replace" })),
+        ("archive", json!({ "path": archive, "into": "replace" })),
+        ("picked archive", json!({ "path": archive, "into": "replace", "tables": picked })),
+    ];
+    for (what, params) in cases {
+        let path = PathBuf::from(params["path"].as_str().unwrap());
+        let job = match execute_import(&mut s, params) {
+            Ok(dbee_engine::Outcome::Started(job)) => job,
+            other => panic!("{what}: not started: {other:?}"),
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while s.inspect()["transfers"][0]["rows"].as_u64().unwrap_or(0) == 0 {
+            assert!(std::time::Instant::now() < deadline, "{what}: no row loaded");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+        {
+            use std::io::{Read, Seek, Write};
+            let mut f = std::fs::File::options().read(true).write(true).open(&path).unwrap();
+            let mut first = [0u8; 1];
+            f.read_exact(&mut first).unwrap();
+            f.seek(std::io::SeekFrom::Start(0)).unwrap();
+            f.write_all(&first).unwrap();
+            f.set_modified(modified).unwrap();
+        }
+        let e = match s.wait(job, T) {
+            Ok(done) => panic!("{what}: committed: {done}"),
+            Err(e) => e,
+        };
+        assert_eq!((e.code(), &e.data()["whatToDo"]["code"]), ("replaceRefused", &json!("changedSinceInspected")), "{what}: {e} {}", e.data());
+        assert_eq!(whole_of(server, &src), before, "{what}");
+        assert_eq!(big(), big_before, "{what}");
+    }
+}
