@@ -18,7 +18,7 @@ use std::time::Duration;
 use dbee_config::ConnectionConfig;
 use dbee_driver::transfer::{Progress, Step};
 use dbee_driver::{Connection, DbError, Limits, PartFile, Purpose, TlsState};
-use dbee_dump::command::ToolCommand;
+use dbee_dump::command::{CommandError, ToolCommand};
 use dbee_dump::command::pg::{PgTarget, connect, forward_accepts};
 use dbee_dump::export::{
     Format, MyExport, PG_CHILDREN_MAX, PG_TABLE_AND_CHILDREN, PgExport, What, application_name, pg_cancel_sql, pg_children_sql, pg_dump_args,
@@ -216,10 +216,7 @@ async fn export(
     let mut cmd = ToolCommand::new(tool.program(), &run);
     let built = pg_dump_args(&mut cmd, &export).and_then(|()| connect(&mut cmd, &run, &target, &plan.password, &libpq));
     if let Err(e) = built {
-        return Err(match e {
-            dbee_dump::command::CommandError::Secret(SecretError::Unfit | SecretError::TooLong) => password_unfit().into(),
-            e => crate::cmd::bad(e.to_string()).into(),
-        });
+        return Err(command_failed(e));
     }
     let shown = cmd.shown();
     let (path, force, allowed) = (plan.path.clone(), plan.force, plan.allowed_dirs.clone());
@@ -504,6 +501,15 @@ pub(super) fn tool_failed(ended: &Ended, command: String) -> Failed {
         versions: None,
     };
     Failed(Box::new((DatabaseError::ToolFailed(data).into_error(message), Some((command, ended.lines.join("\n"), ended.dropped)))))
+}
+
+/// A command that could not be built: the password (which goes into the tool's password or
+/// option file) or a name.
+pub(super) fn command_failed(e: CommandError) -> Failed {
+    match e {
+        CommandError::Secret(SecretError::Unfit | SecretError::TooLong) => password_unfit().into(),
+        e => crate::cmd::bad(e.to_string()).into(),
+    }
 }
 
 /// `toolRefused` `passwordUnfit`: the password cannot go into the tool's password file.
