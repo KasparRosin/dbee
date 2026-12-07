@@ -1,24 +1,34 @@
 # File format parity
 
-> **Last reviewed:** 2026-11-23 · **Last updated:** 2026-11-08 · **Change:** minor (import and export are M4) · **Target:** Beekeeper Studio 5.5.7
+> **Last reviewed:** 2026-12-07 · **Last updated:** 2026-12-07 · **Change:** major (every row graded: import and export are built in the M4 pull request, #23, open and not merged) · **Target:** Beekeeper Studio 5.5.7
+
+Graded by behaviour on the four engines dbee has (PostgreSQL, MySQL, MariaDB, SQLite), against the test servers on Linux x86_64; nothing was run on macOS or Windows. **done**: does what its row says on every engine it applies to. **partial**: works, with a limit named in the notes. **not started**. All of it is built in the M4 pull request (#23, open); none of it is on `main` yet. How to use it: [import-export.md](import-export.md). The limits are in [gaps.md](gaps.md) entries 90 to 95.
+
+The Beekeeper Studio column is checked against the running app when a row is observed; no dated observation of file formats is written down yet, so it stays "not observed yet".
 
 | Format | Beekeeper Studio | dbee import | dbee export | Fidelity / notes | Tests |
 |---|---|---|---|---|---|
-| CSV | not observed yet | not started | not started | | |
-| JSON | not observed yet | not started | not started | | |
-| JSON Lines | not observed yet | not started | not started | | |
-| SQL | not observed yet | not started | not started | | |
+| CSV | not observed yet | partial | done | Export: UTF-8 without a byte order mark; comma, semicolon or tab; header optional; NULL is an empty field and the empty string is `""`; a cell that starts with `=`, `+`, `-` or `@` is written as it is and a spreadsheet reads it as a formula. Import (a header row is required): UTF-8, UTF-16 or Windows-1252 or -1257, the last two only when the user chooses them; delimiter, decimal mark and date order guessed and changeable; into a table or as a new table; all or nothing; a value or row over 256 MiB, a NUL on PostgreSQL and SQLite, and a row with the wrong number of fields are refused. A time with an offset goes into a `timestamp` column without it and without a warning ([gaps.md](gaps.md) 94). | export: `crates/engine/tests/export.rs`, `query_export.rs`; import: `crates/engine/tests/import.rs`, `crates/ui-egui/tests/import_page.rs`, `import_real.rs`; the window: `apps/dbee/tests/m4_day.rs` steps 1 to 4, 11 and 12 |
+| JSON | not observed yet | partial | done | One array of objects. A number column is a JSON number digit for digit, a boolean `true` or `false`, a JSON column nested as JSON, anything else a string; NULL is `null`. Import: an array of objects, nested at most 128 levels; a key first seen past the part read for the preview refuses the import; a JSON `null` into a JSON column becomes SQL NULL, so dbee's own export of the JSON value `null` comes back as NULL ([gaps.md](gaps.md) 94). | `crates/engine/tests/export.rs` (`json_and_jsonl_nest_json_columns_on_each_engine`), `import.rs` |
+| JSON Lines | not observed yet | partial | done | One object per line; the same value rules as JSON. | `crates/engine/tests/export.rs`, `import.rs` |
+| SQL, the rows of a table or a query result | not observed yet | partial | done | `INSERT` statements only, no `CREATE TABLE`, at most 100 rows and about 1 MiB each, ending in a line that says it is complete. Round trip checked on each engine, and on SQLite each value keeps its storage class. Import: only on PostgreSQL, replacing the rows of the tables the file names in one schema; MySQL and MariaDB cannot load it back ([gaps.md](gaps.md) 90). A query result exported from MySQL or MariaDB with `TIMESTAMP` columns in a zone with daylight saving can repeat an hour: dbee warns and says what to do ([gaps.md](gaps.md) 94). | `crates/engine/tests/export.rs` (`sql_export_round_trips_on_each_engine`, `sqlite_sql_export_keeps_each_values_storage_class`), `query_export.rs`, `database_import.rs` |
+| PostgreSQL archive (`pg_dump -Fc`) | not observed yet | partial | done | Export needs `pg_dump`; import needs `pg_restore`. Import into a new database, with tables picked, or replacing what the archive makes in the open database. A replace takes the whole archive and refuses what hangs on the replaced objects from outside the file ([gaps.md](gaps.md) 91, 92, 93). | `crates/engine/tests/database_export.rs`, `database_import.rs`, `crates/dump/tests/`; `m4_day` steps 5 and 9 |
+| PostgreSQL plain SQL dump | not observed yet | partial | done | Export: owners and grants left out unless asked. Import: plain or gzipped, into a new database, or replacing the objects it makes (with or without `DROP` statements). Every statement is checked against a list of what `pg_dump` writes; a file from `pg_dumpall`, one made with `--create`, one with large objects or with a right taken from PUBLIC on a language is refused for a replace ([gaps.md](gaps.md) 93). | `crates/engine/tests/database_import.rs`, `database_export.rs`, `dump_exec.rs` |
+| MySQL dump (`mysqldump`) | not observed yet | partial | partial | Export runs `mysqldump` (at least 8.0.37 in the 8.0 series, or 8.4); routines, events and triggers the account may not read are left out with a warning for each. Import: plain or gzipped, into a new database only; no replace of a live database ([gaps.md](gaps.md) 90). A rows-only dump passes the dialog and fails at IMPORT ([gaps.md](gaps.md) 92). | `crates/engine/tests/database_export.rs`, `database_import_mysql.rs`; `m4_day` step 7 |
+| MariaDB dump (`mariadb-dump`) | not observed yet | partial | partial | As for MySQL, with `mariadb-dump` of a fixed minimum version per series. A sequence a column default reads is rebuilt in the new database with a warning; a `mysqldump` of a MariaDB database that has a sequence fails at IMPORT with error 1146. | `crates/engine/tests/database_import_mysql.rs` (the 1146 case), `database_export.rs`; `m4_day` steps 8 and 13 |
+| SQLite dump | not observed yet | partial | done | Export is written by dbee, needs no tool, and the `sqlite3` shell reads it; it keeps the schema, rows, rowids, AUTOINCREMENT counters, `sqlite_stat1`, virtual tables and, for a whole database, `user_version` and `application_id`; it drops `sqlite_stat4`, the text encoding (UTF-8) and the rows of a contentless FTS5 table (a warning names it). Import: dbee's own file or the shell's `.dump`, plain or gzipped, into a new file or replacing what the file makes; the shell's dump of a database with a virtual table is refused ([gaps.md](gaps.md) 93). | `crates/engine/tests/sqlite_db_export.rs`, `sqlite_db_import.rs`, `sqlite_db_replace.rs`; `m4_day` step 10 |
 
-The rows are the formats M4 plans. The Beekeeper Studio column is checked against the running app when M4 starts.
+By count: 9 rows, 18 cells (import and export of each): 7 done and 11 partial, none not started. At half weight for partial that is 12.5 of 18, 69 % (measured count of the grades above; the grades are a judgement). The dimension is put at **~40 % (estimated)**, lower than the count, because nothing here has been used on real databases, only Linux was run, and the import side is partial everywhere.
 
 ## Work
 
-M4 "Import and export" builds export and import of these formats ([roadmap.md](roadmap.md), [gaps.md](gaps.md) entry 1). Not estimated yet.
+Built in the M4 pull request (#23, open). What is left is in [gaps.md](gaps.md) entries 90 to 95. Not estimated as a whole.
 
 ## Revision history
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-07 | major | Every row graded: CSV, JSON, JSON Lines, SQL rows, the PostgreSQL archive and plain dump, the MySQL, MariaDB and SQLite dumps, with their tests. 7 of 18 cells done and 11 partial; the dimension put at ~40 % (estimated). Built in the M4 pull request (#23, open). The Beekeeper Studio column is unchanged. |
 | 2026-11-08 | minor | Import and export is now M4; M3 is the Redesign. |
 | 2026-10-28 | minor | Import and export is now M3 (M2 is three databases). |
 | 2026-10-27 | minor | Work: M2; the Beekeeper Studio column says not observed yet instead of the scaffold's placeholder. |
