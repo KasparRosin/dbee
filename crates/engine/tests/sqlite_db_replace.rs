@@ -393,7 +393,7 @@ fn child_of_the_kill_test() {
     let id =
         save(&mut s, ConnectionConfig { name: "target".into(), kind: DbKind::Sqlite, file: Some(db.into()), ..ConnectionConfig::default() }, None);
     open(&mut s, json!({ "id": id }));
-    let token = token_of(&mut s, &dump);
+    let token = token_of(&mut s, Path::new(dump));
     let _ = s.run_blocking("database.import", json!({ "path": dump, "into": "replace", "confirmed": token }), std::time::Duration::from_secs(300));
 }
 
