@@ -306,7 +306,8 @@ pub(crate) fn said(draft: &ImportDraft) -> Said {
 /// names and types, each with the value of the file column it comes from; no FROM row, no note
 /// line, no same-key choice.
 fn said_new(draft: &ImportDraft, nt: &NewTable, said: Said) -> Said {
-    let index = |from: &str| draft.file_columns.iter().find(|f| f.name == from).map(|f| f.index);
+    // The draft's place of the file column; by its name only when the draft gives none.
+    let index = |c: &NewColumn| c.index.or_else(|| draft.file_columns.iter().find(|f| f.name == c.from).map(|f| f.index));
     let from: Vec<From> = nt
         .columns
         .iter()
@@ -315,12 +316,12 @@ fn said_new(draft: &ImportDraft, nt: &NewTable, said: Said) -> Said {
             table: c.name.clone(),
             type_label: c.r#type.clone(),
             key: c.key,
-            index: index(&c.from),
+            index: index(c),
             words: c.from.clone(),
             generated: false,
             needs_value: false,
             no_default: false,
-            cell: index(&c.from).unwrap_or(usize::MAX),
+            cell: index(c).unwrap_or(usize::MAX),
         })
         .collect();
     let problem = draft.scan.problems.first();
@@ -363,7 +364,12 @@ fn new_columns(nt: &NewTable, names: &[String], change: Option<(usize, &dyn Fn(&
             {
                 f(&mut c);
             }
-            json!({ "from": c.from, "name": c.name, "type": c.r#type, "key": c.key, "include": c.include })
+            let mut one = json!({ "from": c.from, "name": c.name, "type": c.r#type, "key": c.key, "include": c.include });
+            // The draft's place of the file column: it tells apart two file columns of one name.
+            if let Some(i) = c.index {
+                one["index"] = json!(i);
+            }
+            one
         })
         .collect();
     Json::Array(list)

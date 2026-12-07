@@ -123,29 +123,51 @@ async fn run(plan: NewDatabase, sides: [SideConnect; 3], stop: &Stop, progress: 
         Ok(done) => Ok(done),
         Err(e) => {
             progress.set_step(Some(Step::Cleaning));
-            drop_new(&plan.name, browse, reconnect, load_id).await;
-            Err(e)
+            if drop_new(&plan.name, browse, reconnect, load_id).await { Err(e) } else { Err(left_behind(e, &plan.name)) }
         }
     }
+}
+
+/// `failed`, saying that the new database `name` is still on the server (`leftDatabase`): its drop
+/// after the failure did not go through, and it holds what loaded before the failure.
+fn left_behind(mut failed: Failed, name: &str) -> Failed {
+    if let EngineError::Db { message, data, .. } = &mut failed.0.0 {
+        let before = message.strip_suffix("; nothing was imported.").unwrap_or(message.trim_end_matches('.')).to_owned();
+        *message = format!(
+            "{before}. The new database {name} could not be dropped after that and is still on the server, with what loaded before it: look at it, then drop it."
+        );
+        if !data.is_object() {
+            *data = json!({});
+        }
+        if let Some(o) = data.as_object_mut() {
+            o.insert("leftDatabase".into(), json!(name));
+        }
+    }
+    failed
 }
 
 /// Drops the new database of a failed load, first ending the load connection (`load_id`) if it
 /// is still there. When the control connection fails at it (the server ended it meanwhile, which
 /// the client learns only when it next speaks), the two run again on a connection opened for it.
-async fn drop_new(name: &str, browse: Arc<dyn Connection>, reconnect: SideConnect, load_id: Option<u64>) {
+/// Whether the database is gone.
+async fn drop_new(name: &str, browse: Arc<dyn Connection>, reconnect: SideConnect, load_id: Option<u64>) -> bool {
     if !browse.is_closed() && end_and_drop(browse.as_ref(), name, load_id).await.is_ok() {
-        return;
+        return true;
     }
     // The job's stop is set on a cancel; the drop must still connect.
     let conn = match reconnect.open(Purpose::Browse, &Stop::default()).await {
         Ok(c) => c,
         Err(e) => {
             log::warn!("the new database of a failed import could not be dropped: no connection ({})", e.into_db_error());
-            return;
+            return false;
         }
     };
-    if let Err(d) = end_and_drop(conn.as_ref(), name, load_id).await {
-        log::warn!("the new database of a failed import could not be dropped: {}", d.code());
+    match end_and_drop(conn.as_ref(), name, load_id).await {
+        Ok(()) => true,
+        Err(d) => {
+            log::warn!("the new database of a failed import could not be dropped: {}", d.code());
+            false
+        }
     }
 }
 

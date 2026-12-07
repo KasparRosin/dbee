@@ -125,6 +125,9 @@ pub enum Cause {
     DiskFull,
     RoleMissing,
     DefinerMissing,
+    /// MySQL and MariaDB refused a statement that needs SUPER or SET_USER_ID (error 1227): in a
+    /// dump, a `DEFINER=` naming another account than the importing one.
+    DefinerNotAllowed,
     LockTimeout,
     ArchiveTooNew,
     AuthPlugin,

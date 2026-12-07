@@ -7,10 +7,13 @@
 //! progress names what the import waits for (`waiting for another session to release sc.t`) and
 //! the import waits without a limit, until that session ends or the user cancels.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use dbee_driver::transfer::Progress;
 use dbee_driver::{Connection, DbError};
 
-use crate::cmd::database::{Dependent, OnTable, REPLACES_LISTED, Replaces};
+use crate::cmd::database::{Dependent, FileStamp, OnTable, REPLACES_LISTED, Replaces};
 use crate::jobs::Stop;
 use crate::transfers::{Failed, cancelled, db_failed};
 
@@ -157,8 +160,164 @@ fn differs(was: &Replaces, now: &Replaces) -> Vec<Dependent> {
         v.iter().flatten().map(|l| (split(&l.object).0, split(&l.object).1, format!("{} {}", l.owner, l.grants.join(", ")))).collect::<Vec<_>>()
     };
     lists("owner or grants", lost(&was.lost), lost(&now.lost));
+    let gone = |v: &Option<Vec<super::super::Gone>>| {
+        v.iter()
+            .flatten()
+            .map(|g| (split(&g.table).0, format!("{} {}", g.kind, g.name.as_deref().unwrap_or("")).trim_end().to_owned(), g.table.clone()))
+            .collect::<Vec<_>>()
+    };
+    lists("gone with its table", gone(&was.gone), gone(&now.gone));
     out.truncate(REPLACES_LISTED);
     out
+}
+
+/// The file at `path` as it is now: its length, modification time and a hash of its bytes
+/// (FNV-1a, 64 bits, as hex), read in pieces; `None` when it cannot be read.
+pub(in crate::cmd::database) async fn stamp(path: &std::path::Path) -> Option<FileStamp> {
+    let path = path.to_owned();
+    let read = tokio::task::spawn_blocking(move || hashed(&path, &AtomicBool::new(false)));
+    read.await.ok().flatten().map(|s| s.stamp)
+}
+
+/// A file's stamp ([`stamp`]) with what the system said of the file as its bytes began to be
+/// read ([`Seen`]).
+#[derive(Clone, Debug)]
+pub(in crate::cmd::database) struct Stamped {
+    pub stamp: FileStamp,
+    seen: Seen,
+}
+
+/// What every write to a file moves and a user cannot put back, read from its handle: on Unix
+/// its device, inode, length, and its modification and change times to the nanosecond (a write
+/// sets the change time to the clock, and no call sets it back); elsewhere its length and
+/// modification time to the nanosecond.
+type Seen = [i128; 7];
+
+fn seen_of(meta: &std::fs::Metadata) -> Seen {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        [
+            i128::from(meta.dev()),
+            i128::from(meta.ino()),
+            i128::from(meta.size()),
+            i128::from(meta.mtime()),
+            i128::from(meta.mtime_nsec()),
+            i128::from(meta.ctime()),
+            i128::from(meta.ctime_nsec()),
+        ]
+    }
+    #[cfg(not(unix))]
+    {
+        let modified = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(-1, |d| i128::try_from(d.as_nanos()).unwrap_or(-1));
+        [0, 0, i128::from(meta.len()), modified, 0, 0, 0]
+    }
+}
+
+/// [`stamp`], read before the replace takes its first lock: a cancel ends it at once, and the
+/// reading stops at its next piece. Under the locks, [`stamped_as`] compares what the system
+/// says of the file then with what it said as the reading began ([`Seen`]).
+pub(super) async fn stamp_until_stopped(path: &std::path::Path, stop: &Stop) -> Result<Option<Stamped>, Failed> {
+    let quit = Arc::new(AtomicBool::new(false));
+    let (path, reader_quit) = (path.to_owned(), Arc::clone(&quit));
+    let read = tokio::task::spawn_blocking(move || hashed(&path, &reader_quit));
+    tokio::select! {
+        read = read => Ok(read.ok().flatten()),
+        () = stop.stopped() => {
+            quit.store(true, Ordering::Relaxed);
+            Err(cancelled().into())
+        }
+    }
+}
+
+/// The length and modification time of the file at `path`, `None` when it cannot be read.
+fn length_and_time(f: &std::fs::File) -> Option<(u64, Option<u64>)> {
+    let meta = f.metadata().ok()?;
+    let modified =
+        meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+    Some((meta.len(), modified))
+}
+
+/// The stamp of the file at `path`, with what the system said of the file before its first byte
+/// was read; `None` when it cannot be read or `quit` is set meanwhile.
+fn hashed(path: &std::path::Path, quit: &AtomicBool) -> Option<Stamped> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(path).ok()?;
+    let seen = seen_of(&f.metadata().ok()?);
+    let (_, modified) = length_and_time(&f)?;
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut length: u64 = 0;
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        if quit.load(Ordering::Relaxed) {
+            return None;
+        }
+        let n = f.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        for b in buf.get(..n)? {
+            h ^= u64::from(*b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        length = length.saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
+    }
+    Some(Stamped { stamp: FileStamp { length, modified, hash: format!("{h:016x}") }, seen })
+}
+
+/// `r` with the stamp of the file at `path` ([`stamp`]).
+pub(in crate::cmd::database) async fn stamped(r: Replaces, path: &std::path::Path) -> Replaces {
+    Replaces { file: stamp(path).await, ..r }
+}
+
+/// `r` with `before`, the stamp read before the locks ([`stamp_until_stopped`]), when the system
+/// says of the file at `path` what it said as that reading began ([`Seen`]: no write since);
+/// else with its length and modification time as they are now and no hash, which no token
+/// gives.
+pub(super) fn stamped_as(r: Replaces, before: Option<&Stamped>, path: &std::path::Path) -> Replaces {
+    let now = std::fs::File::open(path).ok().and_then(|f| {
+        let seen = seen_of(&f.metadata().ok()?);
+        Some((length_and_time(&f)?, seen))
+    });
+    let file = match (before, now) {
+        (Some(b), Some((_, seen))) if b.seen == seen => Some(b.stamp.clone()),
+        (_, Some(((length, modified), _))) => Some(FileStamp { length, modified, hash: String::new() }),
+        (_, None) => None,
+    };
+    Replaces { file, ..r }
+}
+
+/// `inner` with one more question before `COMMIT`: whether the system still says of the file at
+/// `path` what it said as its stamp's hash began ([`Seen`]). A write while the run read it (or
+/// while `pg_restore` read it) moves its change time: the run rolls back.
+pub(super) struct Unchanged<'a> {
+    pub inner: &'a mut dyn dbee_dump::exec::Filter,
+    pub before: Option<&'a Stamped>,
+    pub path: &'a std::path::Path,
+}
+
+impl dbee_dump::exec::Filter for Unchanged<'_> {
+    fn statement(&mut self, st: &dbee_sql::splitter::Statement) -> dbee_sql::dumpfilter::Verdict {
+        self.inner.statement(st)
+    }
+    fn line(&mut self, l: &dbee_sql::splitter::Line) -> dbee_sql::dumpfilter::Verdict {
+        self.inner.line(l)
+    }
+    fn before_commit(&mut self) -> Vec<(u64, Vec<u8>)> {
+        self.inner.before_commit()
+    }
+    fn session(&mut self, sql_mode: &str, charsets: &[&str]) -> Result<(), String> {
+        self.inner.session(sql_mode, charsets)
+    }
+    fn file_unchanged(&mut self) -> bool {
+        let Some(before) = self.before else { return false };
+        let now = std::fs::File::open(self.path).ok().and_then(|f| f.metadata().ok()).map(|m| seen_of(&m));
+        self.inner.file_unchanged() && now == Some(before.seen)
+    }
 }
 
 /// Refuses unless `now` (what the replace reads in its transaction, `None` when it could not be
@@ -169,10 +328,59 @@ pub(super) fn confirm(token: &str, now: Option<Replaces>) -> Result<(), Failed> 
     if now.as_ref().is_some_and(|n| n.token == token) {
         return Ok(());
     }
-    let objects = match (kept(token), &now) {
-        (Some(was), Some(now)) => differs(&was, now),
+    let was = kept(token);
+    let objects = match (&was, &now) {
+        (Some(was), Some(now)) => differs(was, now),
         _ => Vec::new(),
     };
-    let why = "The database changed since the file was inspected, so the replace would not do what was confirmed: inspect the file again and confirm what it shows".to_owned();
+    let why = if matches!((&was, &now), (Some(was), Some(now)) if was.file != now.file) {
+        "The file was touched or rewritten since it was inspected, so the replace would not run what was confirmed: inspect the file again and confirm what it shows"
+    } else {
+        "The database changed since the file was inspected, so the replace would not do what was confirmed: inspect the file again and confirm what it shows"
+    };
+    let why = why.to_owned();
     Err(super::refused(objects, "changedSinceInspected", why))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The stamp a replace reads before its locks ends at a cancel, long before a large file is
+    /// read whole; under the locks only the length and time are compared, and a file whose length
+    /// changed gives no hash.
+    #[tokio::test]
+    async fn a_cancel_ends_the_stamp_of_a_large_file_at_once() {
+        let dir = std::env::temp_dir().join(format!("dbee-stamp-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("large.sql");
+        std::fs::File::create(&path).unwrap().set_len(1 << 30).unwrap();
+        let stop = Arc::new(Stop::default());
+        let stopper = Arc::clone(&stop);
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            stopper.stop();
+        });
+        let started = std::time::Instant::now();
+        let ended = stamp_until_stopped(&path, &stop).await;
+        assert!(ended.is_err(), "not cancelled: {:?}", ended.ok());
+        assert!(started.elapsed() < std::time::Duration::from_secs(1), "{:?}", started.elapsed());
+
+        let small = dir.join("small.sql");
+        std::fs::write(&small, "x").unwrap();
+        let before = stamp_until_stopped(&small, &Stop::default()).await.ok().flatten().unwrap();
+        let same = stamped_as(Replaces::default(), Some(&before), &small).file.unwrap();
+        assert_eq!(same, before.stamp);
+        // The same length, its modification time given back: the write is seen all the same.
+        let modified = std::fs::metadata(&small).unwrap().modified().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(&small, "z").unwrap();
+        std::fs::File::options().write(true).open(&small).unwrap().set_modified(modified).unwrap();
+        let rewritten = stamped_as(Replaces::default(), Some(&before), &small).file.unwrap();
+        assert_eq!((rewritten.length, rewritten.hash.as_str()), (1, ""));
+        std::fs::write(&small, "xy").unwrap();
+        let changed = stamped_as(Replaces::default(), Some(&before), &small).file.unwrap();
+        assert_eq!((changed.length, changed.hash.as_str()), (2, ""));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

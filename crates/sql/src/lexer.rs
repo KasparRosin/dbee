@@ -41,6 +41,35 @@ impl Reading {
     }
 }
 
+/// The most tokens one statement of a dump file may have, whitespace and comments counted, for
+/// the statement to be checked. A token is at least one byte, so every statement of up to 16 MiB
+/// fits (`mysqldump` writes an extended INSERT of at most 16 MiB). Checking a statement keeps at
+/// most this many tokens of 24 bytes each and their 4-byte depths: under 500 MiB.
+pub const STATEMENT_TOKENS: usize = 17 << 20;
+
+/// The most tokens the splitter keeps at once while it reads a statement: those it reads ahead of
+/// the one it is at (a statement's first 16 words, the next word in a MySQL routine's body) with
+/// the whitespace and comments among them, 24 MiB of tokens. A body is read token by token, as
+/// any statement is, and capped by [`STATEMENT_TOKENS`].
+pub const BODY_TOKENS: usize = 1 << 20;
+
+/// The tokens of `sql` that `keep` keeps, in a vector of exactly their number, when `sql` has at
+/// most `max` tokens (whitespace and comments counted); `None` when it has more. The tokens are
+/// counted before any is kept, so a statement of more tokens costs no memory for them.
+pub(crate) fn tokens_at_most(d: Dialect, sql: &str, max: usize, keep: impl Fn(&Token) -> bool) -> Option<Vec<Token>> {
+    let (mut all, mut kept) = (0usize, 0usize);
+    for t in Lexer::new(d, sql, Reading::of(d), 0) {
+        all += 1;
+        if all > max {
+            return None;
+        }
+        kept += usize::from(keep(&t));
+    }
+    let mut out = Vec::with_capacity(kept);
+    out.extend(Lexer::new(d, sql, Reading::of(d), 0).filter(|t| keep(t)));
+    Some(out)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Token {
     pub kind: TokenKind,
@@ -366,8 +395,12 @@ pub(crate) enum Scan {
     Line { range: Range<usize>, end: usize, delimiter: Option<Option<Range<usize>>> },
     /// Only whitespace and comments to the end of the text.
     Empty,
-    /// More text may change what comes next: wait for it.
-    More,
+    /// More text may change what comes next: wait for it. The text before `lead` is only
+    /// whitespace and comments before the statement, which more text does not change.
+    More { lead: usize },
+    /// The statement has more tokens than [`ScanFrom::tokens`], or its body more than
+    /// [`ScanFrom::body_tokens`]: the cap it passed.
+    TooMany { cap: usize },
 }
 
 impl Scan {
@@ -387,6 +420,10 @@ pub(crate) struct ScanFrom<'a> {
     /// mysql (also right inside an executable comment, as mariadb-dump's sandbox line), `.` for
     /// the sqlite3 shell.
     pub client_lines: bool,
+    /// The most tokens a statement may have, from its first significant token.
+    pub tokens: usize,
+    /// The most tokens kept at once: those read ahead of the one the scan is at.
+    pub body_tokens: usize,
 }
 
 /// The tokens [`scan_one`] has read, from the lexer, as far as it needed.
@@ -395,19 +432,45 @@ struct Stream<'a> {
     sql: &'a str,
     more: bool,
     lexer: Lexer<'a>,
-    /// `toks[0]` is token number `base`.
+    /// `toks[start]` is token number `base`; the tokens before `start` are forgotten, and moved out
+    /// once they are more than half of `toks`, so each kept token is moved at most once on average.
     toks: Vec<Token>,
+    start: usize,
     base: usize,
+    /// [`ScanFrom::tokens`] and [`ScanFrom::body_tokens`].
+    tokens: usize,
+    body_tokens: usize,
+    /// The number of the token the statement's count starts at: the whitespace and comments
+    /// before its first significant token count against no cap.
+    first: usize,
+    /// The end of the whitespace and comments before the statement, read so far.
+    lead: usize,
+    /// The cap a token past which was asked for: the scan ends there.
+    over: Option<usize>,
 }
 
 impl Stream<'_> {
-    /// Token number `k`, lexed if need be.
+    /// The kept tokens: `kept()[0]` is token number `base`.
+    fn kept(&self) -> &[Token] {
+        self.toks.get(self.start..).unwrap_or_default()
+    }
+
+    /// Token number `k`, lexed if need be; `None` past the end of the text, and past a cap (which
+    /// [`Stream::over`] then holds).
     fn get(&mut self, k: usize) -> Option<&Token> {
-        while self.base.saturating_add(self.toks.len()) <= k {
+        while self.base.saturating_add(self.kept().len()) <= k {
+            if self.base.saturating_add(self.kept().len()).saturating_sub(self.first) >= self.tokens {
+                self.over = Some(self.tokens);
+                return None;
+            }
+            if self.kept().len() >= self.body_tokens {
+                self.over = Some(self.body_tokens);
+                return None;
+            }
             let t = self.lexer.next()?;
             self.toks.push(t);
         }
-        self.toks.get(k.checked_sub(self.base)?)
+        self.kept().get(k.checked_sub(self.base)?)
     }
 
     /// Token `k` cannot change with more text: [`reach`] ends before the text does, or no text follows.
@@ -421,7 +484,7 @@ impl Stream<'_> {
         }
         let _ = self.get(k.saturating_add(1));
         let local = k.saturating_sub(self.base);
-        reach(self.d, &self.toks, local, self.sql) < self.sql.len()
+        reach(self.d, self.kept(), local, self.sql) < self.sql.len()
     }
 
     /// The first token after `k` the server reads as code, lexed if need be; `Err` when it is not
@@ -462,9 +525,15 @@ impl Stream<'_> {
 
     /// Forgets the tokens before `k`.
     fn forget(&mut self, k: usize) {
-        let n = k.saturating_sub(self.base).min(self.toks.len());
-        self.toks.drain(..n);
+        let n = k.saturating_sub(self.base).min(self.kept().len());
+        self.start = self.start.saturating_add(n);
         self.base = self.base.saturating_add(n);
+        if self.start > self.toks.len() / 2 {
+            #[cfg(test)]
+            tests::MOVED.with(|m| m.set(m.get().saturating_add(self.toks.len().saturating_sub(self.start))));
+            self.toks.drain(..self.start);
+            self.start = 0;
+        }
     }
 }
 
@@ -490,12 +559,37 @@ fn client_line(d: Dialect, sql: &str, t: &Token) -> bool {
 /// The first statement of `sql` at or after `from`, which is outside any token (the text's start
 /// or a statement's end). `seen` gets each significant token of the statement, in order (in a
 /// statement ended by a `DELIMITER` inside a token, the part before it). One linear pass over the
-/// statement; the tokens it keeps are bounded by its header, except in a body (MySQL routines,
-/// SQLite triggers), whose block counting reads its tokens by number.
+/// statement; it keeps only the tokens it reads ahead (a header's, the next word in a MySQL
+/// routine's body), and none of the whitespace and comments before the statement. Past
+/// `how.tokens` tokens from the statement's first significant one, or `how.body_tokens` kept at
+/// once, it ends with [`Scan::TooMany`].
 pub(crate) fn scan_one(d: Dialect, sql: &str, from: usize, how: &ScanFrom<'_>, seen: &mut dyn FnMut(&Token)) -> Scan {
+    let mut s = Stream {
+        d,
+        sql,
+        more: how.more,
+        lexer: Lexer::new(d, sql, how.reading, from),
+        toks: Vec::new(),
+        start: 0,
+        base: 0,
+        tokens: how.tokens,
+        body_tokens: how.body_tokens,
+        first: 0,
+        lead: from,
+        over: None,
+    };
+    let scan = scan_stream(&mut s, from, how, seen);
+    match (s.over, scan) {
+        (Some(cap), _) => Scan::TooMany { cap },
+        (None, Scan::More { .. }) => Scan::More { lead: s.lead },
+        (None, scan) => scan,
+    }
+}
+
+fn scan_stream(s: &mut Stream<'_>, from: usize, how: &ScanFrom<'_>, seen: &mut dyn FnMut(&Token)) -> Scan {
+    let (d, sql) = (s.d, s.sql);
     let lex = &d.rules().lex;
     let b = sql.as_bytes();
-    let mut s = Stream { d, sql, more: how.more, lexer: Lexer::new(d, sql, how.reading, from), toks: Vec::new(), base: 0 };
     let mut cur: Option<Range<usize>> = None;
     let grow = |cur: &mut Option<Range<usize>>, from: usize, to: usize| match cur {
         Some(r) => r.end = to,
@@ -514,17 +608,19 @@ pub(crate) fn scan_one(d: Dialect, sql: &str, from: usize, how: &ScanFrom<'_>, s
     loop {
         let Some(t) = s.get(k).cloned() else {
             if how.more {
-                return Scan::More;
+                return Scan::More { lead: 0 };
             }
             return cur.map_or(Scan::Empty, |range| Scan::Statement { range, end: sql.len(), terminated: false });
         };
         if !s.decided(k) {
-            return Scan::More;
+            return Scan::More { lead: 0 };
         }
         if !significant(&t) {
-            if plain && cur.is_some() {
-                s.forget(k.saturating_add(1));
+            if cur.is_none() {
+                s.first = k.saturating_add(1);
+                s.lead = t.range.end;
             }
+            s.forget(k.saturating_add(1));
             k += 1;
             continue;
         }
@@ -536,7 +632,7 @@ pub(crate) fn scan_one(d: Dialect, sql: &str, from: usize, how: &ScanFrom<'_>, s
         if cur.is_none() {
             let delimiter = lex.separator == Separator::DelimiterCommand && is_word(sql, &t, "delimiter");
             if delimiter || (how.client_lines && client_line(d, sql, &t)) {
-                let Some(end) = line_end(sql, t.range.end, how.more) else { return Scan::More };
+                let Some(end) = line_end(sql, t.range.end, how.more) else { return Scan::More { lead: 0 } };
                 let line = sql.get(t.range.end..end).unwrap_or_default();
                 // A `DELIMITER` naming nothing keeps the one in force: a line of its own.
                 let new = match line.split_ascii_whitespace().next() {
@@ -562,7 +658,7 @@ pub(crate) fn scan_one(d: Dialect, sql: &str, from: usize, how: &ScanFrom<'_>, s
             while p < t.range.end {
                 // A delimiter cut by the end of the text may still be completed.
                 if how.more && b.len().saturating_sub(p) < delim.len() {
-                    return Scan::More;
+                    return Scan::More { lead: 0 };
                 }
                 if b.get(p..).is_some_and(|rest| rest.starts_with(delim.as_bytes())) {
                     if p > piece {
@@ -589,10 +685,10 @@ pub(crate) fn scan_one(d: Dialect, sql: &str, from: usize, how: &ScanFrom<'_>, s
         }
         if cur.is_none() {
             if lex.bodies != Bodies::None && s.header(k).is_err() {
-                return Scan::More;
+                return Scan::More { lead: 0 };
             }
             s.forget(k);
-            body = lex.bodies.body(sql, &s.toks, 0);
+            body = lex.bodies.body(sql, s.kept(), 0);
             plain = matches!(body, Body::Plain);
         }
         if counts_brackets {
@@ -611,15 +707,13 @@ pub(crate) fn scan_one(d: Dialect, sql: &str, from: usize, how: &ScanFrom<'_>, s
         }
         if !plain {
             if matches!(body, Body::Compound(_)) && s.next_code(k).is_err() {
-                return Scan::More;
+                return Scan::More { lead: 0 };
             }
-            body.step(sql, &s.toks, k.saturating_sub(s.base));
+            body.step(sql, s.kept(), k.saturating_sub(s.base));
         }
         seen(&t);
         grow(&mut cur, from, t.range.end);
-        if plain {
-            s.forget(k.saturating_add(1));
-        }
+        s.forget(k.saturating_add(1));
         k += 1;
     }
 }
@@ -637,7 +731,7 @@ fn scan_statements(d: Dialect, sql: &str, reading: Reading) -> Vec<Stmt> {
     let mut delimiter: Option<&str> = None;
     let mut at = 0;
     loop {
-        let how = ScanFrom { reading, delimiter, more: false, client_lines: false };
+        let how = ScanFrom { reading, delimiter, more: false, client_lines: false, tokens: usize::MAX, body_tokens: usize::MAX };
         match scan_one(d, sql, at, &how, &mut |_| {}) {
             Scan::Statement { range, end, terminated } => {
                 out.push(Stmt { range, span_end: if terminated { ws_end(b, end) } else { end } });
@@ -649,7 +743,7 @@ fn scan_statements(d: Dialect, sql: &str, reading: Reading) -> Vec<Stmt> {
                 }
                 at = end;
             }
-            Scan::Empty | Scan::More => return out,
+            Scan::Empty | Scan::More { .. } | Scan::TooMany { .. } => return out,
         }
     }
 }
@@ -703,6 +797,51 @@ pub fn reach(d: Dialect, tokens: &[Token], k: usize, text: &str) -> usize {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    thread_local! {
+        /// The kept tokens [`Stream::forget`] has moved to the buffer's front, on this thread.
+        pub(super) static MOVED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// The statements the splitter cuts `text` into, and the kept tokens moved while it did.
+    fn split_counting(d: Dialect, text: &str) -> (Vec<String>, usize) {
+        MOVED.with(|m| m.set(0));
+        let mut sp = crate::splitter::Splitter::new(d);
+        let mut got = Vec::new();
+        assert!(sp.push(text.as_bytes()).is_ok());
+        sp.finish();
+        while let Ok(Some(p)) = sp.next_piece() {
+            if let crate::splitter::Piece::Statement(st) = p {
+                got.push(String::from_utf8_lossy(&st.text).into_owned());
+            }
+        }
+        (got, MOVED.with(std::cell::Cell::get))
+    }
+
+    /// Lookahead windows of `n` comment tokens: forgetting them one at a time moves each kept token
+    /// at most a bounded number of times, so the work grows with the file, not with its square.
+    #[test]
+    fn forgetting_a_long_lookahead_window_is_linear() {
+        let shapes: [(Dialect, &str, &str, usize); 5] = [
+            (Dialect::MySql, "CREATE PROCEDURE p() BEGIN IF 1 THEN SELECT 1; END ", " IF; END;\nSELECT 9;\n", 2),
+            (Dialect::MySql, "CREATE PROCEDURE p() BEGIN SELECT 1;", " SELECT 2; END;\nSELECT 9;\n", 2),
+            (Dialect::MySql, "CREATE ", " TABLE t (a int);\nSELECT 9;\n", 2),
+            (Dialect::MySql, "SELECT 1 ", " ;\nSELECT 9;\n", 2),
+            (Dialect::Postgres, "CREATE ", " FUNCTION f() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT 1; END;\nSELECT 9;\n", 2),
+        ];
+        for (d, head, tail, statements) in shapes {
+            let mut moved = Vec::new();
+            for n in [2_000usize, 8_000] {
+                let text = format!("{head}{}{tail}", "/**/".repeat(n));
+                let (got, m) = split_counting(d, &text);
+                assert_eq!(got.len(), statements, "{head}…{tail}: {got:?}");
+                let tokens = tokenize(d, &text).len();
+                assert!(m <= tokens, "{head}…{tail} n={n}: {m} kept tokens moved for {tokens} tokens");
+                moved.push(m);
+            }
+            assert!(moved[1] <= moved[0] * 9 / 2 + 64, "{head}…{tail}: moved {moved:?} at n and 4n");
+        }
+    }
 
     fn kinds(sql: &str) -> Vec<(TokenKind, &str)> {
         kinds_in(Dialect::Postgres, sql)

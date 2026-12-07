@@ -13,7 +13,7 @@
 //! | everything else (`ATTACH`, `DETACH`, `VACUUM`, other `PRAGMA`s, `writable_schema` among them, other transaction control) | refuse |
 
 use crate::Dialect;
-use crate::lexer::{Token, TokenKind, tokenize};
+use crate::lexer::{STATEMENT_TOKENS, Token, TokenKind, significant, tokens_at_most};
 use crate::refusal::unquoted;
 use crate::splitter::{Line, Statement};
 
@@ -40,6 +40,11 @@ pub fn statement(st: &Statement) -> Verdict {
         return refuse("the statement is not UTF-8");
     };
     let s = Toks::new(text);
+    if s.over {
+        return Verdict::Refuse {
+            why: format!("the statement has more than {STATEMENT_TOKENS} words, numbers, names and signs, more than dbee checks in one statement"),
+        };
+    }
     if s.t.is_empty() {
         return Verdict::Drop { why: "an empty statement" };
     }
@@ -271,7 +276,16 @@ fn pragma(s: &Toks<'_>) -> Verdict {
     let integer = equals && n == number_at + 1 && s.kind(number_at) == Some(TokenKind::Number);
     match name.as_str() {
         "foreign_keys" if s.text(2) == Some("=") && n == 4 && s.is(3, "OFF") => Verdict::Drop { why: FRAMING },
-        "user_version" | "application_id" if integer && s.text(number_at).is_some_and(|t| t.bytes().all(|b| b.is_ascii_digit())) => Verdict::Pass,
+        "user_version" | "application_id" if integer && s.text(number_at).is_some_and(|t| t.bytes().all(|b| b.is_ascii_digit())) => {
+            // SQLite stores a signed 32-bit integer, and 0 for a value outside it.
+            let negative = number_at == 4 || s.text(2) == Some("=-");
+            let value = s.text(number_at).and_then(|t| t.parse::<i64>().ok()).map(|v| if negative { -v } else { v });
+            if value.is_some_and(|v| i32::try_from(v).is_ok()) {
+                Verdict::Pass
+            } else {
+                Verdict::Refuse { why: format!("PRAGMA {name} is set to a number SQLite cannot store (it takes -2147483648 to 2147483647)") }
+            }
+        }
         _ => Verdict::Refuse { why: format!("PRAGMA {name} is not something a SQLite dump may contain") },
     }
 }
@@ -281,12 +295,21 @@ struct Toks<'a> {
     src: &'a str,
     t: Vec<Token>,
     depths: Vec<u32>,
+    /// The statement has more tokens than [`STATEMENT_TOKENS`]: none is kept.
+    over: bool,
 }
 
 impl<'a> Toks<'a> {
     fn new(src: &'a str) -> Toks<'a> {
-        let t: Vec<Token> =
-            tokenize(Dialect::Sqlite, src).into_iter().filter(|t| !matches!(t.kind, TokenKind::Whitespace | TokenKind::Comment)).collect();
+        Toks::at_most(src, STATEMENT_TOKENS)
+    }
+
+    /// The statement's significant tokens when it has at most `max` tokens; none, and `over`, when
+    /// it has more.
+    fn at_most(src: &'a str, max: usize) -> Toks<'a> {
+        let got = tokens_at_most(Dialect::Sqlite, src, max, significant);
+        let over = got.is_none();
+        let t = got.unwrap_or_default();
         let mut depth = 0u32;
         let mut depths = Vec::with_capacity(t.len());
         for tok in &t {
@@ -299,7 +322,7 @@ impl<'a> Toks<'a> {
             }
             depths.push(depth);
         }
-        Toks { src, t, depths }
+        Toks { src, t, depths, over }
     }
 
     fn text(&self, i: usize) -> Option<&'a str> {

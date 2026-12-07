@@ -52,11 +52,13 @@
 //! `SONAME`, `SQL_LOG_BIN`, `PERSIST_ONLY`, a tablespace, a data or index directory, a
 //! `CONNECTION`; users, roles, servers, databases and the instance after `CREATE`, `DROP`,
 //! `ALTER` or `RENAME`; `PREPARE`/`EXECUTE`/`DEALLOCATE` outside a procedure's body. A procedure
-//! may build a statement from a string, which nothing here can read: it runs only when called,
-//! after the import, with its definer's or caller's rights.
+//! may build a statement from a string, which nothing here can read, and run it whenever it is
+//! called: by a trigger the import's own rows fire, or by an event the file makes, which the
+//! server runs on its schedule (with `event_scheduler` on, the default from MySQL 8.0), during
+//! the import too and before it commits, with the event's definer's rights.
 
 use crate::Dialect;
-use crate::lexer::{Token, TokenKind, tokenize};
+use crate::lexer::{Lexer, Reading, STATEMENT_TOKENS, Token, TokenKind, tokenize};
 use crate::refusal::unquoted;
 use crate::splitter::{Line, Statement};
 
@@ -323,6 +325,13 @@ impl Filter {
     /// What a statement gets.
     pub fn statement(&mut self, st: &Statement, t: &Target<'_>) -> Verdict {
         let s = Toks::new(&st.text);
+        if s.over {
+            return Verdict::Refuse {
+                why: format!(
+                    "the statement has more than {STATEMENT_TOKENS} words, numbers, names and signs, more than dbee checks in one statement"
+                ),
+            };
+        }
         if s.t.is_empty() {
             return Verdict::Drop { why: "an empty statement" };
         }
@@ -1136,13 +1145,35 @@ struct Toks<'a> {
     src: String,
     t: Vec<Token>,
     depths: Vec<u32>,
+    /// The statement has more tokens than [`STATEMENT_TOKENS`], each operator character counted
+    /// as one: none is kept.
+    over: bool,
 }
 
 impl<'a> Toks<'a> {
     fn new(raw: &'a [u8]) -> Toks<'a> {
+        Toks::at_most(raw, STATEMENT_TOKENS)
+    }
+
+    /// The statement's tokens when it has at most `max`, whitespace and comments counted and each
+    /// operator character as one; none, and `over`, when it has more. They are counted before
+    /// any is kept.
+    fn at_most(raw: &'a [u8], max: usize) -> Toks<'a> {
         let src: String = raw.iter().map(|&b| if b < 0x80 { char::from(b) } else { 'q' }).collect();
-        let mut t = Vec::new();
-        for tok in tokenize(Dialect::MySql, &src) {
+        let lexer = || Lexer::new(Dialect::MySql, &src, Reading::of(Dialect::MySql), 0);
+        let (mut all, mut kept) = (0usize, 0usize);
+        for tok in lexer() {
+            let n = if tok.kind == TokenKind::Operator { tok.range.len() } else { 1 };
+            all = all.saturating_add(n);
+            if all > max {
+                return Toks { raw, src: String::new(), t: Vec::new(), depths: Vec::new(), over: true };
+            }
+            if !matches!(tok.kind, TokenKind::Whitespace | TokenKind::Comment | TokenKind::ExecutableMark) {
+                kept += n;
+            }
+        }
+        let mut t = Vec::with_capacity(kept);
+        for tok in lexer() {
             match tok.kind {
                 TokenKind::Whitespace | TokenKind::Comment | TokenKind::ExecutableMark => {}
                 TokenKind::Operator => {
@@ -1165,7 +1196,7 @@ impl<'a> Toks<'a> {
                 depth = depth.saturating_add(1);
             }
         }
-        Toks { raw, src, t, depths }
+        Toks { raw, src, t, depths, over: false }
     }
 
     fn text(&self, i: usize) -> Option<&str> {

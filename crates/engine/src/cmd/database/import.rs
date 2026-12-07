@@ -9,7 +9,7 @@
 
 use std::io::Read;
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use dbee_config::DbKind;
@@ -20,7 +20,7 @@ use dbee_dump::command::ToolCommand;
 use dbee_dump::exec::{self, Exec, ExecError, PostgresFilter};
 use dbee_dump::inspect::{self, Inspected, Kind};
 use dbee_dump::pick::Picked;
-use dbee_dump::run::{self as tool_run, Canceller, Ended, Running};
+use dbee_dump::run::{self as tool_run, Canceller, Cause, Ended, Running};
 use dbee_dump::secrets::RunDir;
 use dbee_dump::tls::Via;
 use dbee_dump::tools::{ArchiveFormat, Found, Need, search};
@@ -104,15 +104,10 @@ fn is_archive(path: &std::path::Path) -> bool {
 }
 
 async fn run(plan: NewDatabase, control: SideConnect, target: SideConnect, stop: &Stop, progress: &Progress) -> Result<Json, Failed> {
-    let file = plan.path.clone();
-    let read = match tokio::task::spawn_blocking(move || inspect::inspect(&file)).await {
-        Ok(r) => r,
-        Err(e) => Err(e.to_string()),
-    };
-    let facts = read.map_err(|os| read_failed(plan.path.clone(), os))?;
+    let facts = inspected(&plan.path, stop).await?;
     let maker = check_file(&facts)?;
     let picked = match &plan.tables {
-        Some(tables) => Some(pick(&plan.path, facts.kind, tables).await?),
+        Some(tables) => Some(or_stopped(pick(&plan.path, facts.kind, tables), stop).await?),
         None => None,
     };
     let restore = match (facts.kind, &plan.restore) {
@@ -120,12 +115,25 @@ async fn run(plan: NewDatabase, control: SideConnect, target: SideConnect, stop:
         (Kind::PgArchive, None) => return Err(super::bad("no open connection to search pg_restore for").into()),
         _ => None,
     };
+    if restore.is_none() {
+        // The verdicts that refuse do not depend on the target's schemas or settings: none is
+        // read, and nothing is made before the file has been checked.
+        let keep_owners = plan.keep_owners;
+        let has_drops = facts.has_drops;
+        let check = move |path: &std::path::Path, quit: &AtomicBool| {
+            let target = PgTarget { keep_owners, file_has_drops: has_drops, schemas: &[], settings: None, rows: None };
+            exec::first_refused(path, dbee_sql::Dialect::Postgres, &mut PostgresFilter(target), quit)
+        };
+        refused_before(&plan.path, check, stop).await.map_err(|e| exec_failed(e, &plan.path, MadeBy { tool: "pg_dump".into(), version: None }))?;
+    }
     let control = control.open(Purpose::Browse, stop).await.map_err(|e| db_failed(&e.into_db_error()))?;
-    let made = format!("CREATE DATABASE {}", quoted(&plan.name));
+    // From `template0`, as a restore wants: `template1` may hold objects and settings of its own.
+    let made = format!("CREATE DATABASE {} TEMPLATE template0", quoted(&plan.name));
     control.run_untyped(&made, QUERY_LIMITS).await.map_err(|e| db_failed(&e))?;
     let ran = into_new(&plan, &facts, maker, restore, picked.as_ref(), target, stop, progress).await;
     match ran {
         Ok(done) => Ok(done),
+        Err(e) if !drops_new(&e) => Err(e),
         Err(mut e) => {
             progress.set_step(Some(Step::Cleaning));
             // The import's own connection is ended by now; a session still on the database
@@ -280,6 +288,54 @@ pub(super) struct Restoring {
     pub shown: String,
 }
 
+/// The file at `path` as [`inspect::inspect`] reads it, on a blocking thread: a cancel ends the
+/// wait at once and the reading at its next piece.
+pub(super) async fn inspected(path: &std::path::Path, stop: &Stop) -> Result<Inspected, Failed> {
+    let quit = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (file, reader_quit) = (path.to_owned(), Arc::clone(&quit));
+    let read = tokio::task::spawn_blocking(move || inspect::inspect_until(&file, &reader_quit));
+    let read = tokio::select! {
+        read = read => match read {
+            Ok(r) => r,
+            Err(e) => Err(e.to_string()),
+        },
+        () = stop.stopped() => {
+            quit.store(true, Ordering::Relaxed);
+            return Err(cancelled().into());
+        }
+    };
+    read.map_err(|os| Failed::from(read_failed(path.to_owned(), os)))
+}
+
+/// `work`'s outcome, or `cancelled` as soon as `stop` is set (what `work` runs on a blocking
+/// thread then ends on its own).
+pub(super) async fn or_stopped<T>(work: impl std::future::Future<Output = Result<T, EngineError>>, stop: &Stop) -> Result<T, Failed> {
+    tokio::select! {
+        r = work => r.map_err(Failed::from),
+        () = stop.stopped() => Err(cancelled().into()),
+    }
+}
+
+/// `check` of the plain file at `path` ([`exec::first_refused`]) on a blocking thread, before
+/// anything of the file runs: the first statement the allowlist refuses, so that a refusal near
+/// the file's end comes before its rows load. A cancel ends it at once.
+pub(super) async fn refused_before<F>(path: &std::path::Path, check: F, stop: &Stop) -> Result<(), ExecError>
+where
+    F: FnOnce(&std::path::Path, &AtomicBool) -> Result<(), ExecError> + Send + 'static,
+{
+    let quit = Arc::new(AtomicBool::new(false));
+    let (file, reader_quit) = (path.to_owned(), Arc::clone(&quit));
+    let checked = tokio::task::spawn_blocking(move || check(&file, &reader_quit));
+    tokio::select! {
+        // A check that ended without its answer leaves the file to the run.
+        r = checked => r.unwrap_or(Ok(())),
+        () = stop.stopped() => {
+            quit.store(true, Ordering::Relaxed);
+            Err(ExecError::Cancelled)
+        }
+    }
+}
+
 /// The `--use-list` for `tables` of the archive at `path`, or why they cannot be picked from it:
 /// the file is not an archive, its table of contents cannot be read, or a table cannot be placed
 /// (each named).
@@ -302,7 +358,11 @@ pub(super) async fn pick(path: &std::path::Path, kind: Kind, tables: &[dbee_core
             .into_error("dbee cannot read this archive's table of contents, so tables cannot be picked from it; nothing was imported."));
     };
     let wanted: Vec<(String, String)> = tables.iter().map(|t| (t.schema.clone(), t.name.clone())).collect();
-    dbee_dump::pick::use_list(&toc, &wanted).map_err(|unplaced| {
+    // Off the async workers: a table of contents may hold hundreds of thousands of entries.
+    let picked = tokio::task::spawn_blocking(move || dbee_dump::pick::use_list(&toc, &wanted))
+        .await
+        .map_err(|e| EngineError::Internal { id: "database.import".into(), msg: e.to_string() })?;
+    picked.map_err(|unplaced| {
         let first = unplaced.first().map(|u| format!("{}.{}", u.schema, u.name));
         let whys: Vec<&str> = unplaced.iter().take(10).map(|u| u.why.as_str()).collect();
         let more = unplaced.len().saturating_sub(10);
@@ -422,14 +482,16 @@ async fn into_new(
                 c.cancel();
             }
             // A cancel kills the tool, which then ends the output early or fails: that is the
-            // cancel, not the file or the tool failing.
-            if stop.is_set() {
+            // cancel, not the file or the tool failing. A cancel that came once COMMIT was on its
+            // way did not stop it: the failure is the COMMIT's own. A COMMIT whose answer was lost
+            // is not a cancel either.
+            if stop.is_set() && !gate.committing() && !matches!(e, ExecError::CommitUnknown(_)) {
                 return Err(cancelled().into());
             }
             if let Some(failed) = ended.and_then(|e| restore_failed(&e, &shown)) {
                 return Err(failed);
             }
-            return Err(exec_failed(e, &plan.path, MadeBy { tool: "pg_dump".into(), version: None }).into());
+            return Err(run_failed(e, &plan.path, &plan.name));
         }
     };
     if restore.is_none() {
@@ -454,7 +516,20 @@ async fn into_new(
         "tool": restore.as_ref().map(|(_, f)| super::ToolChosen { tool: "pg_restore".into(), path: f.path_of("pg_restore").display().to_string(), ..tools::chosen_of(f) }),
         "replaced": Json::Null,
         "picked": picked.map(picked_json),
+        "pickLeftOut": picked.map(left_out_json),
     }))
+}
+
+/// What a pick leaves out of a new database because it also needs a table or view that is not
+/// picked: `{count, listed: [{kind, schema, name, why}]}`, `name` as the archive names it (one
+/// on a table as `<table> <name>`).
+pub(super) fn left_out_json(p: &Picked) -> Json {
+    let kind = |desc: &str| match desc {
+        "FK CONSTRAINT" => "foreign key".to_owned(),
+        other => other.to_lowercase(),
+    };
+    let listed: Vec<Json> = p.left_out.iter().map(|u| json!({ "kind": kind(&u.desc), "schema": u.schema, "name": u.name, "why": u.why })).collect();
+    json!({ "count": p.left_out_count, "listed": listed })
 }
 
 /// The tables a pick restores, as the answer names them.
@@ -481,11 +556,18 @@ pub(super) fn exec_failed(e: ExecError, path: &std::path::Path, made_by: MadeBy)
                 | SplitError::Nul { line }
                 | SplitError::CopyLine { line }
                 | SplitError::Delimiter { line }
-                | SplitError::TooManyNames { line } => Some(*line),
+                | SplitError::TooManyNames { line }
+                | SplitError::TooManyTokens { line, .. } => Some(*line),
                 SplitError::Finished => None,
             };
             let why = Words::new("cannotSplit", format!("{e}."));
-            let what = Words::new("checkFile", "Check that the file is the whole dump, as its tool wrote it.");
+            let what = match e {
+                SplitError::TooManyTokens { .. } => Words::new(
+                    "shorterStatements",
+                    "Write the dump again with shorter statements (mysqldump: a smaller --net-buffer-length; pg_dump: a smaller --rows-per-insert) and import it again.",
+                ),
+                _ => Words::new("checkFile", "Check that the file is the whole dump, as its tool wrote it."),
+            };
             DatabaseError::DumpRefused { why, object: None, statement: None, line, what_to_do: what }
                 .into_error(format!("{message}; nothing was imported."))
         }
@@ -507,7 +589,13 @@ pub(super) fn exec_failed(e: ExecError, path: &std::path::Path, made_by: MadeBy)
                 object: known.and_then(|k| k.object),
                 ..ServerError::default()
             };
-            DatabaseError::Server(r).into_error(format!("{message}; nothing was imported."))
+            let what = match r.known {
+                Some(Cause::DefinerNotAllowed) => {
+                    " The file names another account than yours as a DEFINER=, which only an account allowed to set it (SET_USER_ID or SUPER) may do: import the file as such an account, or remove its DEFINER= clauses."
+                }
+                _ => "",
+            };
+            DatabaseError::Server(r).into_error(format!("{message}; nothing was imported.{what}"))
         }
         ExecError::Charset { .. } => {
             let why = Words::new("notAllowed", format!("{message}."));
@@ -516,8 +604,56 @@ pub(super) fn exec_failed(e: ExecError, path: &std::path::Path, made_by: MadeBy)
         }
         ExecError::Db { error, .. } => db_failed(&error),
         ExecError::Cancelled => cancelled(),
+        ExecError::Changed => {
+            let why = "The file changed on disk while it was imported, so the replace would not commit what was confirmed: inspect the file again and confirm what it shows";
+            (*super::replace::refused(Vec::new(), "changedSinceInspected", why.to_owned()).0).0
+        }
         ExecError::CommitUnknown(error) => {
             db_failed(&DbError::Other(format!("the connection failed during COMMIT, so whether the import committed is unknown: {error}")))
         }
+    }
+}
+
+/// The failure `e` of the run into the new database `name`, as the import answers it. When the
+/// answer to its COMMIT was lost, the import may have committed whole: the database is kept and
+/// named in `data.leftDatabase`, and the message says so.
+fn run_failed(e: ExecError, path: &std::path::Path, name: &str) -> Failed {
+    let unknown = matches!(e, ExecError::CommitUnknown(_));
+    let mut failed: Failed = exec_failed(e, path, MadeBy { tool: "pg_dump".into(), version: None }).into();
+    if unknown && let EngineError::Db { message, data, .. } = &mut failed.0.0 {
+        let before = message.trim_end_matches('.').to_owned();
+        *message = format!("{before}. The new database {name} was kept, as it may hold the whole import: look at it, then use it or drop it.");
+        if !data.is_object() {
+            *data = json!({});
+        }
+        if let Some(o) = data.as_object_mut() {
+            o.insert("leftDatabase".into(), json!(name));
+        }
+    }
+    failed
+}
+
+/// Whether the new database of the failed import is dropped: not when the failure names it as
+/// left on the server.
+fn drops_new(failed: &Failed) -> bool {
+    failed.0.0.data().get("leftDatabase").is_none()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A COMMIT whose answer was lost may have committed the whole import: the new database is
+    /// kept and named, not dropped. Any other failure drops it.
+    #[test]
+    fn an_unanswered_commit_keeps_the_new_database_and_names_it() {
+        let path = std::path::Path::new("/dumps/d.sql");
+        let f = run_failed(ExecError::CommitUnknown(DbError::Other("connection reset".into())), path, "m4_new");
+        assert!(!drops_new(&f));
+        let e = &f.0.0;
+        assert!(e.to_string().contains("The new database m4_new was kept"), "{e}");
+        assert!(!e.to_string().contains("nothing was imported"), "{e}");
+        assert_eq!(e.data()["leftDatabase"], "m4_new");
+        assert!(drops_new(&run_failed(ExecError::Cancelled, path, "m4_new")));
     }
 }

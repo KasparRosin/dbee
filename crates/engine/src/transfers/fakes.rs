@@ -31,8 +31,8 @@ use serde_json::{Map, json};
 
 use super::{Failed, Progress, ServerError, Started, Step, TransferError, TransferFrom, TransferKind, Warning, WarningCode, Words};
 use crate::cmd::database::{
-    Cause, DatabaseError, Dependent, DumpKind, DumpSource, FileFacts, ForeignKeyFails, FormatFit, Leftover, Lost, MadeBy, ObjectCounts, OnTable,
-    Refusal, Replaced, Replaces, ToolChosen, ToolFailed, ToolFound, ToolNeed, ToolState, Versions,
+    Cause, DatabaseError, Dependent, DumpKind, DumpSource, FileFacts, ForeignKeyFails, FormatFit, Gone, LeftOut, Leftover, Lost, MadeBy,
+    ObjectCounts, OnTable, Refusal, Replaced, Replaces, ToolChosen, ToolFailed, ToolFound, ToolNeed, ToolState, Versions, gone_words,
 };
 use crate::cmd::import::{
     CellProblem, DateOrder, Decimal, EncodingFound, FileColumn, FileFormat, Formats, ImportDraft, ImportInto, Mapping, NewColumn, NewTable, Scan,
@@ -108,6 +108,7 @@ const KNOWN: &[Cause] = &[
     Cause::DiskFull,
     Cause::RoleMissing,
     Cause::DefinerMissing,
+    Cause::DefinerNotAllowed,
     Cause::LockTimeout,
     Cause::ArchiveTooNew,
     Cause::AuthPlugin,
@@ -803,7 +804,41 @@ fn fake_replaces(case: &str, data_only: bool, params: &Json) -> Replaces {
         existed: Some(objects.iter().filter(|o| !o.ends_with("invoices")).cloned().collect()),
         objects: Some(objects),
         refused: Some(refused),
-        lost: Some(vec![Lost { kind: "table".into(), object: public("orders"), owner: "app_owner".into(), grants: vec!["reporting SELECT".into()] }]),
+        lost: Some(vec![
+            Lost {
+                kind: "table".into(),
+                object: public("orders"),
+                owner: "app_owner".into(),
+                grants: vec!["reporting SELECT".into(), "reporting UPDATE (status)".into()],
+                gives_back: Vec::new(),
+                message: "The replace makes public.orders again: it is made again owned by the importing account, not app_owner; its grants (reporting SELECT, reporting UPDATE (status)) are not made again.".into(),
+            },
+            Lost {
+                kind: "function".into(),
+                object: format!("{}(integer)", public("order_total")),
+                owner: "app_owner".into(),
+                grants: Vec::new(),
+                gives_back: vec!["PUBLIC EXECUTE".into()],
+                message: "The replace makes public.order_total(integer) again: it is made again owned by the importing account, not app_owner; the replace gives PUBLIC EXECUTE back: that right was revoked, and the function is made again with the server's default rights.".into(),
+            },
+        ]),
+        gone: Some(vec![
+            Gone {
+                kind: "comment".into(),
+                table: public("orders"),
+                name: None,
+                make_again: Some("COMMENT ON TABLE public.orders IS 'Orders as placed';".into()),
+                message: gone_words("comment", "public", "orders", ""),
+            },
+            Gone {
+                kind: "policy".into(),
+                table: public("orders"),
+                name: Some("orders_by_owner".into()),
+                make_again: Some("CREATE POLICY orders_by_owner ON public.orders AS PERMISSIVE FOR ALL TO PUBLIC USING ((owner = CURRENT_USER));".into()),
+                message: gone_words("policy", "public", "orders", "orders_by_owner"),
+            },
+        ]),
+        gone_count: Some(2),
         picked,
         token,
         ..Replaces::default()
@@ -1492,6 +1527,7 @@ fn remap(draft: &mut ImportDraft, params: &Json) -> Result<(), EngineError> {
                 .map(|c| {
                     Ok(NewColumn {
                         from: p::str(c, "from")?.into(),
+                        index: p::opt_usize(c, "index")?,
                         name: p::str(c, "name")?.into(),
                         r#type: p::str(c, "type")?.into(),
                         key: p::bool_or(c, "key", false)?,
@@ -1625,7 +1661,16 @@ fn canned_draft(name: &str, s: &Session) -> ImportDraft {
                 columns: file
                     .iter()
                     .zip(types)
-                    .map(|(f, t)| NewColumn { from: (*f).into(), name: (*f).into(), r#type: t.into(), key: *f == "id", include: true, problem: None })
+                    .enumerate()
+                    .map(|(i, (f, t))| NewColumn {
+                        from: (*f).into(),
+                        index: Some(i),
+                        name: (*f).into(),
+                        r#type: t.into(),
+                        key: *f == "id",
+                        include: true,
+                        problem: None,
+                    })
                     .collect(),
                 add_id: false,
                 id_name: "id".into(),
@@ -1746,7 +1791,42 @@ fn database_import(s: &mut Session, params: &Json, st: Settings) -> Result<Outco
             carried_foreign_keys: 2,
             grants_kept: true,
         };
-        m.insert("replaced".into(), if replace { serde_json::to_value(replaced).unwrap_or_default() } else { Json::Null });
+        let mut replaced = if replace { serde_json::to_value(replaced).unwrap_or_default() } else { Json::Null };
+        // The real engine's names beside the counts: what the file makes, what of it the database
+        // had, and the tables picked (`null` when none are).
+        if let Some(r) = replaced.as_object_mut() {
+            let schema = match ctx.kind {
+                DbKind::Sqlite => "main".to_owned(),
+                DbKind::Postgres => "public".to_owned(),
+                _ => ctx.database.clone(),
+            };
+            let named = |names: &[&str]| names.iter().map(|n| format!("{schema}.{n}")).collect::<Vec<_>>();
+            r.insert("objects".into(), json!(named(&["customers", "order_totals", "orders", "orders_2026"])));
+            r.insert("existed".into(), json!(named(&["customers", "orders", "orders_2026"])));
+            if ctx.kind == DbKind::Postgres {
+                r.insert("picked".into(), params.get("tables").filter(|t| t.is_array()).cloned().unwrap_or(Json::Null));
+            }
+        }
+        // A whole PostgreSQL replace names the partition's key copy it did not drop on its own.
+        if ctx.kind == DbKind::Postgres
+            && let Some(r) = replaced.as_object_mut()
+        {
+            let left =
+                LeftOut { kind: "constraint".into(), object: "public.orders_2026.orders_2026_pkey".into(), taken_with: "public.orders".into() };
+            r.insert("leftOut".into(), json!([left]));
+            let gone = fake_replaces("plain", false, &Json::Null).gone.unwrap_or_default();
+            r.insert("goneCount".into(), json!(gone.len()));
+            r.insert("gone".into(), json!(gone));
+        }
+        m.insert("replaced".into(), replaced);
+        // A pick into a new database names what it leaves out of a picked table.
+        if !replace && ctx.kind == DbKind::Postgres && params.get("tables").is_some_and(Json::is_array) {
+            let left_out = json!({ "count": 1, "listed": [{
+                "kind": "policy", "schema": "public", "name": "orders by_customer",
+                "why": "it needs the table public.customers, which is not picked",
+            }] });
+            m.insert("pickLeftOut".into(), left_out);
+        }
     }
     let statements = ["CREATE TABLE public.orders", "COPY public.orders", "CREATE INDEX orders_placed_idx", "ALTER TABLE public.invoices"];
     let plan = Plan {

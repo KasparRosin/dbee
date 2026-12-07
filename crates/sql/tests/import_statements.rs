@@ -84,7 +84,7 @@ fn preselect_keys_per_dialect() {
     );
     assert_eq!(
         got(Dialect::MySql),
-        "SELECT dbee_v.`dbee_n` FROM (SELECT 0 AS `dbee_n`, '1' AS `id` UNION ALL SELECT 1, '5') AS dbee_v JOIN `shop`.`prices` AS dbee_t ON dbee_t.`id` = dbee_v.`id` ORDER BY dbee_v.`dbee_n` FOR UPDATE"
+        "SELECT dbee_v.`dbee_n` FROM (SELECT 0 AS `dbee_n`, 1 AS `id` UNION ALL SELECT 1, 5) AS dbee_v JOIN `shop`.`prices` AS dbee_t ON dbee_t.`id` = dbee_v.`id` ORDER BY dbee_v.`dbee_n` FOR UPDATE"
     );
     assert_eq!(
         got(Dialect::Sqlite),
@@ -114,8 +114,32 @@ fn update_join_union_mysql() {
     let rows = vec![row(&[Some("1"), Some("a")]), row(&[Some("2"), None])];
     assert_eq!(
         update_rows(Dialect::MySql, &t(), &[&i], &[&n], &rows).unwrap().unwrap(),
-        "UPDATE `shop`.`prices` AS dbee_t JOIN (SELECT '1' AS `id`, 'a' AS `note` UNION ALL SELECT '2', NULL) AS dbee_v ON dbee_t.`id` = dbee_v.`id` SET dbee_t.`note` = dbee_v.`note`"
+        "UPDATE `shop`.`prices` AS dbee_t JOIN (SELECT 1 AS `id`, 'a' AS `note` UNION ALL SELECT 2, NULL) AS dbee_v ON dbee_t.`id` = dbee_v.`id` SET dbee_t.`note` = dbee_v.`note`"
     );
+}
+
+/// On MySQL and MariaDB a number column compared with a string compares both as doubles, which
+/// calls 1400000000000000001 and 1400000000000000002 equal: a number key goes into the batch's
+/// rows as an exact number (an exponent written out), on an exact type a value that is not a
+/// number is refused, and a float column's key stays a literal (it is compared as a double anyway).
+#[test]
+fn mysql_number_keys_are_exact_numbers() {
+    let big = col("id", "bigint", TypeClass::Number);
+    let wide = col("id", "decimal(30,0)", TypeClass::Number);
+    let float = col("id", "double", TypeClass::Number);
+    let keys = |v: &[&str]| v.iter().map(|k| row(&[Some(k)])).collect::<Vec<_>>();
+    let got = |c: &ColumnInfo, v: &[&str]| preselect_keys(Dialect::MySql, &t(), &[c], &keys(v));
+    let sql = got(&big, &["1400000000000000002", "+7", "-12", "1.5e3", "25e-1", "007"]).unwrap();
+    assert!(sql.contains("SELECT 0 AS `dbee_n`, 1400000000000000002 AS `id` UNION ALL SELECT 1, 7 UNION ALL SELECT 2, -12 UNION ALL SELECT 3, 1500 UNION ALL SELECT 4, 2.5 UNION ALL SELECT 5, 7)"), "{sql}");
+    let sql = got(&wide, &["123456789012345678901234567891"]).unwrap();
+    assert!(sql.contains("123456789012345678901234567891 AS `id`"), "{sql}");
+    for bad in ["NaN", "inf", "1e999", "x"] {
+        assert!(matches!(got(&big, &[bad]), Err(ImportSqlError::Cell { row: 0, .. })), "{bad}: {:?}", got(&big, &[bad]));
+    }
+    let sql = got(&float, &["1e300"]).unwrap();
+    assert!(sql.contains("'1e300' AS `id`"), "{sql}");
+    let update = update_rows(Dialect::MySql, &t(), &[&big], &[&note()], &[row(&[Some("1400000000000000002"), Some("a")])]).unwrap().unwrap();
+    assert!(update.contains("SELECT 1400000000000000002 AS `id`, 'a' AS `note`"), "{update}");
 }
 
 #[test]
@@ -226,6 +250,16 @@ fn guess(kind: Kind, max_chars: usize) -> ColumnGuess {
     ColumnGuess { kind, max_chars, values: 1, nulls: 0 }
 }
 
+/// Times with a zone: PostgreSQL keeps the instant in `timestamptz` (`timestamp` drops the zone);
+/// MySQL's DATETIME and SQLite's DATETIME take them as before.
+#[test]
+fn times_with_a_zone_are_suggested_a_type_that_keeps_it() {
+    let cols = [(guess(Kind::TimestampZone, 25), false)];
+    assert_eq!(suggest(Dialect::Postgres, &cols, true), ["timestamptz"]);
+    assert_eq!(suggest(Dialect::MySql, &cols, true), ["DATETIME(6)"]);
+    assert_eq!(suggest(Dialect::Sqlite, &cols, true), ["DATETIME"]);
+}
+
 #[test]
 fn suggested_types_per_engine() {
     let cols = [
@@ -236,13 +270,13 @@ fn suggested_types_per_engine() {
         (guess(Kind::Json, 9), false),
         (guess(Kind::Text, 12), false),
     ];
-    assert_eq!(suggest(Dialect::Postgres, &cols), ["bigint", "numeric", "boolean", "timestamp", "jsonb", "text"]);
-    assert_eq!(suggest(Dialect::MySql, &cols), ["BIGINT", "DECIMAL(65,30)", "TINYINT(1)", "DATETIME(6)", "JSON", "VARCHAR(12)"]);
-    assert_eq!(suggest(Dialect::Sqlite, &cols), ["INTEGER", "NUMERIC", "BOOLEAN", "DATETIME", "TEXT", "TEXT"]);
+    assert_eq!(suggest(Dialect::Postgres, &cols, true), ["bigint", "numeric", "boolean", "timestamp", "jsonb", "text"]);
+    assert_eq!(suggest(Dialect::MySql, &cols, true), ["BIGINT", "DECIMAL(65,30)", "TINYINT(1)", "DATETIME(6)", "JSON", "VARCHAR(12)"]);
+    assert_eq!(suggest(Dialect::Sqlite, &cols, true), ["INTEGER", "NUMERIC", "BOOLEAN", "DATETIME", "TEXT", "TEXT"]);
     for (d, types) in [
-        (Dialect::Postgres, suggest(Dialect::Postgres, &cols)),
-        (Dialect::MySql, suggest(Dialect::MySql, &cols)),
-        (Dialect::Sqlite, suggest(Dialect::Sqlite, &cols)),
+        (Dialect::Postgres, suggest(Dialect::Postgres, &cols, true)),
+        (Dialect::MySql, suggest(Dialect::MySql, &cols, true)),
+        (Dialect::Sqlite, suggest(Dialect::Sqlite, &cols, true)),
     ] {
         assert!(types.iter().all(|t| is_choice(d, t)), "{d:?} {types:?}");
     }
@@ -258,10 +292,10 @@ fn mysql_row_budget_turns_widest_varchar_to_text() {
         (guess(Kind::Text, 10_000), false),
         (guess(Kind::Text, 1500), false),
     ];
-    assert_eq!(suggest(Dialect::MySql, &cols), ["VARCHAR(1500)", "VARCHAR(4000)", "VARCHAR(1500)", "TEXT", "VARCHAR(1500)"]);
+    assert_eq!(suggest(Dialect::MySql, &cols, true), ["VARCHAR(1500)", "VARCHAR(4000)", "VARCHAR(1500)", "TEXT", "VARCHAR(1500)"]);
     // Many columns: as many as needed, widest first, a key never.
     let many: Vec<(ColumnGuess, bool)> = (0..40).map(|i| (guess(Kind::Text, 500 + i), i == 39)).collect();
-    let types = suggest(Dialect::MySql, &many);
+    let types = suggest(Dialect::MySql, &many, true);
     assert_eq!(types[39], "VARCHAR(539)");
     let total: usize =
         types.iter().map(|t| t.strip_prefix("VARCHAR(").and_then(|n| n.strip_suffix(')')).map_or(12, |n| n.parse::<usize>().unwrap() * 4 + 2)).sum();
@@ -273,8 +307,11 @@ fn mysql_row_budget_turns_widest_varchar_to_text() {
 #[test]
 fn mysql_key_varchar_capped_at_768() {
     assert_eq!(MYSQL_KEY_CHARS, 768);
-    assert_eq!(suggest(Dialect::MySql, &[(guess(Kind::Text, 300), true)]), ["VARCHAR(300)"]);
-    assert_eq!(suggest(Dialect::MySql, &[(guess(Kind::Text, 2000), true)]), ["VARCHAR(768)"]);
+    assert_eq!(suggest(Dialect::MySql, &[(guess(Kind::Text, 300), true)], true), ["VARCHAR(300)"]);
+    assert_eq!(suggest(Dialect::MySql, &[(guess(Kind::Text, 2000), true)], true), ["VARCHAR(768)"]);
+    // Values of only the part of the file a scan read: no text column is sized from them.
+    assert_eq!(suggest(Dialect::MySql, &[(guess(Kind::Text, 5), true), (guess(Kind::Text, 5), false)], false), ["VARCHAR(768)", "TEXT"]);
+    assert_eq!(suggest(Dialect::Postgres, &[(guess(Kind::Text, 5), false)], false), ["text"]);
     assert!(key_fits(Dialect::MySql, &guess(Kind::Text, 768)));
     assert!(!key_fits(Dialect::MySql, &guess(Kind::Text, 769)), "longer key values suggest the added id");
     assert!(key_fits(Dialect::Postgres, &guess(Kind::Text, 5000)) && key_fits(Dialect::MySql, &guess(Kind::Integer, 5000)));

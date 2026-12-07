@@ -928,3 +928,23 @@ fn a_body_setting_a_reading_setting_by_its_scope_refused() {
     }
     passes("CREATE TRIGGER tr BEFORE UPDATE ON t FOR EACH ROW SET NEW.sql_mode = OLD.sql_mode");
 }
+
+/// The tokens of a statement are counted before any is kept, each operator character as one (the
+/// splitter reads a run of them as one token): past the cap none is kept, and the statement is
+/// refused in words.
+#[test]
+fn a_statement_of_more_tokens_than_dbee_checks_is_refused() {
+    // SELECT, space, 1, then `+`, `-`, `+`, `-` one token each, and 1.
+    assert!(!Toks::at_most(b"SELECT 1+-+-1", 8).over);
+    let over = Toks::at_most(b"SELECT 1+-+-1", 7);
+    assert!(over.over && over.t.is_empty());
+    let text = [b"INSERT INTO t VALUES (1".as_slice(), &b"+-".repeat(9 << 20), b"1)"].concat();
+    let st = match pieces(&[text.as_slice(), b";"].concat()).into_iter().next() {
+        Some(Piece::Statement(st)) => st,
+        other => panic!("{other:?}"),
+    };
+    match Filter::new().statement(&st, &Target { database: "m4_new", others: &[], own: None }) {
+        Verdict::Refuse { why } => assert!(why.starts_with("the statement has more than 17825792 words"), "{why}"),
+        other => panic!("{other:?}"),
+    }
+}
