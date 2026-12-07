@@ -200,7 +200,7 @@ What is accepted:
 - MySQL and MariaDB: files from `mysqldump` and `mariadb-dump` (which is what dbee's own export runs), plain or gzipped, that end with the line `-- Dump completed`. No tool is needed: dbee runs the statements itself. A file made from one database (`--databases`) loads into the new one under your NAME; its `CREATE DATABASE` and `USE` lines are skipped.
 - A file from a newer PostgreSQL is tried on an older server. Settings the older server does not know are left out, each named once as a warning.
 - Only UTF-8 (PostgreSQL: with `standard_conforming_strings` on).
-- PostgreSQL: without "Keep owners and grants", the owners, grants and session authorization in the file are skipped. Every GRANT is left out, and so is a statement that names PUBLIC together with a role. A `REVOKE … FROM PUBLIC` that names no other role still runs when it closes a function, procedure, type or domain the file makes, so what the file closes to everyone (a SECURITY DEFINER function, say) stays closed. On a schema it is left out like a grant, so the schema `public` of a new database keeps that database's own default rights. With "Keep owners and grants" ticked, into a new database, the file's owners, grants and revokes run as written.
+- PostgreSQL: without "Keep owners and grants", the owners, grants and session authorization in the file are skipped. Every GRANT on an object is left out (a grant of a role, or one on a database, tablespace, parameter, foreign data wrapper or server, or `ALL … IN SCHEMA`, refuses the file, ticked or not), and so is a statement that names PUBLIC together with a role. A `REVOKE … FROM PUBLIC` that names no other role still runs on anything but a schema (a function, procedure, type, domain or language; a table or sequence too; in a new database also on an object the file does not make, such as the language `plpgsql` of the new database), so what the file closes to everyone (a SECURITY DEFINER function, say) stays closed. On a schema it is left out like a grant, so the schema `public` of a new database keeps that database's own default rights. With "Keep owners and grants" ticked, into a new database, the file's owners, grants and revokes run as written; a role the server lacks fails the import, and the message names it.
 
 What is refused, before anything changes:
 
@@ -270,7 +270,7 @@ What the confirmation lists:
 
 When the database changed since the dialog read the file, REPLACE is refused with nothing changed, the dialog comes back and reads the file again (on PostgreSQL it also names what is new or gone, when dbee still holds the earlier reading): look at the new confirmation, then press REPLACE again. REPLACE is also off, with its reason on the screen, when dbee refuses what it would replace (a rule on a replaced table; objects outside the file that depend on what it replaces, named) or cannot read what it would replace (a data-only archive, a gzipped archive: "dbee could not read what this file would replace…").
 
-On PostgreSQL "Keep owners and grants" is not offered for a replace: what the file makes is made again as you, without its owners and grants. A `REVOKE … FROM PUBLIC` on what it makes again still runs, so a function the file closes to everyone stays closed; every GRANT is left out. A schema the database has is kept with its rights: the file's GRANT and REVOKE on it are left out, so what other roles may do with `public` is the same after the replace. A replace takes the whole archive: under REPLACE the TABLES list is fixed, every table ticked, and says so.
+On PostgreSQL "Keep owners and grants" is not offered for a replace: what the file makes is made again as you, without its owners and grants. A `REVOKE … FROM PUBLIC` on what it makes again still runs, so a function the file closes to everyone stays closed; every GRANT on an object is left out. A schema the database has is kept with its rights: the file's GRANT and REVOKE on it are left out, so what other roles may do with `public` is the same after the replace. A replace takes the whole archive: under REPLACE the TABLES list is fixed, every table ticked, and says so.
 
 ### A file of rows (PostgreSQL)
 
@@ -287,7 +287,7 @@ What happens:
 
 What dbee refuses, before anything changes:
 
-- a table that another table's foreign key references, when the other table is not one the file fills: the delete would fail or cascade into it. The dialog names each such key, says "a file of rows replaces only tables no other table references", and keeps REPLACE off. It tells you to export the referencing tables' rows into the same file and import them together, or to drop those foreign keys first;
+- a table that another table's foreign key references, when the other table is not one the file fills: the delete would fail or cascade into it. The dialog names the keys (six, then "and N more") and what to do, and keeps REPLACE off;
 - a rule on a table whose rows go (the dialog says: drop the rule, or import into a new database);
 - a table the file names that is not in SCHEMA, is not a table, or has a name starting `pg_`; a schema of the server's own;
 - a sequence the file sets that SCHEMA does not have;
