@@ -49,10 +49,7 @@ impl Filter for MysqlFilter {
     /// answer says backslashes are plain: whatever the file did to get there, a session that
     /// reads quotes, backslashes or bytes otherwise than the allowlist does stops the load.
     fn session(&mut self, sql_mode: &str, charsets: &[&str]) -> Result<(), String> {
-        match dbee_sql::dumpfilter::mysql::session_refused(sql_mode, charsets) {
-            Some(why) => Err(why),
-            None => Ok(()),
-        }
+        dbee_sql::dumpfilter::mysql::session_refused(sql_mode, charsets).map_or(Ok(()), Err)
     }
 }
 
