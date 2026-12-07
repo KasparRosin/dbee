@@ -47,7 +47,7 @@ pub(crate) const SPECS: &[CommandSpec] = &[CommandSpec {
     label: "Fake Transfers (test)",
     menu: &[],
     shortcut: None,
-    params: "{ms? = 3000, rows? = 48210, total?: n | null, items?, object?, step?: \"committing\" | \"swapping\" | \"undoing\" | \"cleaning\" | [step] | null, stepMs? = 800, stopStep?: \"undoing\" | \"cleaning\" | null, stopMs? = 1000, previewMs? = 150, fail?: {code, afterMs?, known?, object?, count?, serverCode?, why?}, warnings?: [\"sequenceNotAdvanced\" | \"contentlessFullText\" | \"settingDropped\" | \"routineGrantsNotKept\" | \"foreignKeyDamagedBefore\" | \"viewBrokenBefore\"], preview?: \"table\" | \"newTable\" | \"notUtf8\" | \"cut\" | \"problems\" | \"needsValue\" | ImportDraft, tools?: \"found\" | \"missing\" | \"sandboxed\" | \"refused\" | \"picked\", facts?: \"plain\" | \"archive\" | \"dataOnly\" | \"compressed\" | \"incomplete\" | \"mismatch\" | \"olderTarget\", dialogs?: {<dialog name>: {<data key>: value}}, leftover?: target}",
+    params: "{ms? = 3000, rows? = 48210, total?: n | null, items?, object?, step?: \"committing\" | \"swapping\" | \"undoing\" | \"cleaning\" | [step] | null, stepMs? = 800, stopStep?: \"undoing\" | \"cleaning\" | null, stopMs? = 1000, previewMs? = 150, fail?: {code, afterMs?, known?, object?, count?, serverCode?, why?}, warnings?: [\"sequenceNotAdvanced\" | \"contentlessFullText\" | \"settingDropped\" | \"routineGrantsNotKept\" | \"foreignKeyDamagedBefore\" | \"viewBrokenBefore\"], preview?: \"table\" | \"newTable\" | \"notUtf8\" | \"cut\" | \"problems\" | \"needsValue\" | ImportDraft, tools?: \"found\" | \"missing\" | \"sandboxed\" | \"refused\" | \"picked\", facts?: \"plain\" | \"archive\" | \"dataOnly\" | \"compressed\" | \"incomplete\" | \"mismatch\" | \"olderTarget\" | \"replaceRefused\" | \"rowsRefused\", dialogs?: {<dialog name>: {<data key>: value}}, leftover?: target}",
     enabled: cmd::always,
     run: arm,
     journal: false,
@@ -119,7 +119,7 @@ const KNOWN: &[Cause] = &[
 
 const PREVIEWS: &[&str] = &["table", "newTable", "notUtf8", "cut", "problems", "needsValue"];
 const TOOLS: &[&str] = &["found", "missing", "unknownSystem", "noVersion", "sandboxed", "refused", "picked", "notTrusted", "notAnswered"];
-const FACTS: &[&str] = &["plain", "archive", "dataOnly", "compressed", "incomplete", "mismatch", "olderTarget", "replaceRefused"];
+const FACTS: &[&str] = &["plain", "archive", "dataOnly", "compressed", "incomplete", "mismatch", "olderTarget", "replaceRefused", "rowsRefused"];
 
 /// A session's fakes, once `test.fakeTransfer` armed them.
 #[derive(Clone, Debug, Default)]
@@ -735,7 +735,7 @@ fn file_facts(case: &str, kind: DbKind, database: &str, restore: Option<ToolStat
     match case {
         "archive" => archive(),
         "olderTarget" => FileFacts { older_target: Some(Versions { file: "PostgreSQL 18".into(), server: "PostgreSQL 14".into() }), ..archive() },
-        "dataOnly" => FileFacts { data_only: true, has_drops: false, has_owners: false, ..plain },
+        "dataOnly" | "rowsRefused" => FileFacts { data_only: true, has_drops: false, has_owners: false, ..plain },
         "compressed" => FileFacts { compressed: true, ..plain },
         "incomplete" => FileFacts { complete: Some(false), ..plain },
         "mismatch" => {
@@ -755,7 +755,7 @@ fn file_facts(case: &str, kind: DbKind, database: &str, restore: Option<ToolStat
 }
 
 /// What a replace with the fake file would do, as the real `replaces` says it: of rows for a file
-/// of rows; else of the objects a whole dump makes (`replaceRefused`: an outside view refuses it;
+/// of rows (`rowsRefused`: two foreign keys of other tables refuse it); else of the objects a whole dump makes (`replaceRefused`: an outside view refuses it;
 /// an archive with `tables` picked: those tables only, named in `picked`). The token is fixed:
 /// the fakes take any `confirmed`.
 fn fake_replaces(case: &str, data_only: bool, params: &Json) -> Replaces {
@@ -768,6 +768,15 @@ fn fake_replaces(case: &str, data_only: bool, params: &Json) -> Replaces {
             rows_of: vec![public("customers"), public("orders")],
             triggers: vec![OnTable { table: public("orders"), name: "orders_stamp".into() }],
             trigger_count: 1,
+            refused: (case == "rowsRefused").then(|| {
+                Vec::from(["invoices", "returns"].map(|t| Dependent {
+                    kind: "foreignKey".into(),
+                    schema: Some("public".into()),
+                    name: format!("{t}.{t}_order_id_fkey"),
+                    depends_on: public("orders"),
+                    change: None,
+                }))
+            }),
             token,
             ..Replaces::default()
         };
