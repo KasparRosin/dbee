@@ -689,7 +689,15 @@ pub(crate) fn show(app: &mut DbeeApp, ui: &mut egui::Ui, id: TabId) -> bool {
         if let (Some(draft), Some(said)) = (draft, said.as_ref()) {
             let foot = Rect::from_min_max(pos2(body.left(), split), body.max);
             let mut bottom = ui.new_child(UiBuilder::new().max_rect(foot).layout(Layout::left_to_right(Align::Center)));
-            bottom_bar(&mut bottom, page, said, (busy, &run), tags, &mut asked, || base(draft, said));
+            // The import names the file as previewed: the engine refuses one changed since.
+            let run_params = || {
+                let mut p = base(draft, said);
+                if let Some(stamp) = &draft.stamp {
+                    p["stamp"] = json!(stamp);
+                }
+                p
+            };
+            bottom_bar(&mut bottom, page, said, (busy, &run), tags, &mut asked, run_params);
         }
     }
     for a in asked {
@@ -1213,6 +1221,16 @@ pub(crate) fn ended(app: &mut DbeeApp, params: &Json, result: &Result<Json, Engi
         Err(e) if e.code() == "cancelled" => {}
         Err(e) => {
             app.view.imports.entry(id).or_default().failed = Some(said_once(&crate::app::reason(e)));
+            // The file is no longer the one previewed: the page reads it again, the band staying
+            // to say why its rows changed.
+            if e.code() == "fileChanged" {
+                let mut again = params.clone();
+                if let Some(p) = again.as_object_mut() {
+                    p.remove("stamp");
+                    p.remove("sameKey");
+                }
+                let _ = app.start("import.preview", again, Origin::Menu);
+            }
             if app.session.state().active != Some(id) {
                 let text = Words::from("The import into ").name(table.name.as_str()).plain(" failed. Nothing was imported.");
                 app.post_afresh(Notice::new(Kind::Error, text).stays());

@@ -1147,8 +1147,13 @@ impl DbeeApp {
         {
             return;
         }
-        // An import the import page ran ends on its page.
-        if matches!(command, "table.import" | "schema.importNewTable") && job.is_some() && crate::import_tab::ended(self, &params, &result) {
+        // An import the import page ran ends on its page, as does one refused at once because its
+        // file is no longer the one previewed.
+        let file_changed = matches!(&result, Err(e) if e.code() == "fileChanged");
+        if matches!(command, "table.import" | "schema.importNewTable")
+            && (job.is_some() || file_changed)
+            && crate::import_tab::ended(self, &params, &result)
+        {
             return;
         }
         // UNDO's end; a failed one leaves the replace listed, so its UNDO notice comes again.

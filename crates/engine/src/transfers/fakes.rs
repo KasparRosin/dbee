@@ -80,7 +80,7 @@ const FAKED: &[&str] = &[
     "database.undoInterrupted",
 ];
 
-/// The codes `fail` takes. The first five answer at once when no `afterMs` is given, as the real
+/// The codes `fail` takes. The first six answer at once when no `afterMs` is given, as the real
 /// commands refuse them before any job; the rest end the job.
 const FAIL_CODES: &[&str] = &[
     "toolMissing",
@@ -88,6 +88,7 @@ const FAIL_CODES: &[&str] = &[
     "badMapping",
     "noColumns",
     "replaceRunning",
+    "fileChanged",
     "server",
     "connectionLost",
     "sameKey",
@@ -101,7 +102,7 @@ const FAIL_CODES: &[&str] = &[
     "replaceRefused",
     "foreignKeyFails",
 ];
-const AT_ONCE: usize = 5;
+const AT_ONCE: usize = 6;
 
 const KNOWN: &[Cause] = &[
     Cause::ConnectionLost,
@@ -932,6 +933,9 @@ fn failure_of(fail: &Fail, ctx: &Ctx) -> (EngineError, Option<(String, String)>)
             TransferError::BadFile { path, row: Some(7), line: Some(8), message: "row 7 has 4 fields; the header has 5".into(), cut: None },
             "The file cannot be read: row 7 has 4 fields; the header has 5.".into(),
         ),
+        "fileChanged" => {
+            transfer(TransferError::FileChanged { path }, "The file changed since it was previewed. Look at it again.".into())
+        }
         "file" => transfer(
             TransferError::File { path, os: "Permission denied (os error 13)".into() },
             "The file cannot be opened: permission denied.".into(),
@@ -1635,6 +1639,7 @@ fn canned_draft(name: &str, s: &Session) -> ImportDraft {
         same_key: None,
         rows,
         encodings: crate::cmd::import::ENCODINGS.iter().map(|e| (*e).to_owned()).collect(),
+        stamp: Some("previewed".into()),
         ..ImportDraft::default()
     };
     match name {

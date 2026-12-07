@@ -328,6 +328,9 @@ pub enum TransferError {
     /// and the result at that place is now another run's (its number, `run`; null when the place
     /// holds none): nothing was written.
     StaleResult { run: Option<u64> },
+    /// `fileChanged`: the file at `path` is no longer the one previewed (its `stamp`): another
+    /// file is there, or it was written since. Nothing was read or written.
+    FileChanged { path: PathBuf },
 }
 
 impl TransferError {
@@ -346,6 +349,7 @@ impl TransferError {
             TransferError::RerunWrites { .. } => "rerunWrites",
             TransferError::RerunTemporaryTable { .. } => "rerunTemporaryTable",
             TransferError::StaleResult { .. } => "staleResult",
+            TransferError::FileChanged { .. } => "fileChanged",
         }
     }
 
