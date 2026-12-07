@@ -18,8 +18,8 @@ use std::time::Duration;
 use dbee_config::ConnectionConfig;
 use dbee_driver::transfer::{Progress, Step};
 use dbee_driver::{Connection, DbError, Limits, PartFile, Purpose, TlsState};
-use dbee_dump::command::{CommandError, ToolCommand};
 use dbee_dump::command::pg::{PgTarget, connect, forward_accepts};
+use dbee_dump::command::{CommandError, ToolCommand};
 use dbee_dump::export::{
     Format, MyExport, PG_CHILDREN_MAX, PG_TABLE_AND_CHILDREN, PgExport, What, application_name, pg_cancel_sql, pg_children_sql, pg_dump_args,
     pg_progress_table,
@@ -527,11 +527,7 @@ pub(super) fn password_unfit() -> EngineError {
 /// `{what, tables}` as a MySQL or MariaDB export's choices: the tables of the database exported
 /// (their schema is that database).
 pub(super) fn my_export(what: Option<&str>, tables: Option<Vec<dbee_core::TableRef>>) -> MyExport {
-    MyExport {
-        what: what_of(what),
-        tables: tables.unwrap_or_default().into_iter().map(|t| t.name).collect(),
-        leave_out: Vec::new(),
-    }
+    MyExport { what: what_of(what), tables: tables.unwrap_or_default().into_iter().map(|t| t.name).collect(), leave_out: Vec::new() }
 }
 
 /// `what` as what an export dumps: `structure`, `data`, or else both.
