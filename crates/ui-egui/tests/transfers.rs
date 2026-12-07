@@ -3375,10 +3375,13 @@ fn a_rows_replace_list_longer_than_its_frame_is_read_only_to_its_last_row() {
         let mut on = false;
         for _ in 0..200 {
             wheel_list(&mut ui);
-            if let Some((_, last)) = rows_in_view(&mut ui) {
+            // Both read from one drawn frame: egui spreads a wheel turn over the frames after
+            // it, so the list may move on between two reads.
+            let i = ui.inspect();
+            if let Some(last) = tag_in(&i, "dialog-rows-of-view").and_then(|t| t["value"]["last"].as_u64()) {
                 furthest = furthest.max(last);
             }
-            on = enabled(&mut ui, "dialog-ok");
+            on = tag_in(&i, "dialog-ok").is_some_and(|t| t.get("enabled") != Some(&json!(false)));
             if on {
                 break;
             }
