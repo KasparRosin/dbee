@@ -301,6 +301,8 @@ When it is done, the notice says how many tables' rows were replaced in which sc
 
 Replaces the objects a dump makes, with their rows. The dump is an archive (the default **Archive** format of Export Database…, read through `pg_restore`; see [Installing the database tools](#installing-the-database-tools)) or plain SQL made with `pg_dump --clean --if-exists`. Everything the file does not make stays: other tables, other schemas, and the schemas themselves (a replace never drops a schema: the file's `DROP SCHEMA` is left out, and its `CREATE SCHEMA` gets `IF NOT EXISTS`). **Owners and grants of the replaced objects are lost**: each is made again as your login, without them.
 
+A UNIQUE, CHECK, EXCLUDE or FOREIGN KEY constraint that the database has on a replaced table and the file does not make again goes away with the table, and the confirmation does not list it beforehand: compare the table's constraints with the file's before you press REPLACE.
+
 A plain SQL file without `DROP` statements (`pg_dump`'s default output, and dbee's own plain SQL export) does not replace the open database. Export it again as an archive (the default), or with `pg_dump --clean`, or import the file into a new database.
 
 An archive is read by running `pg_restore` twice, once to read what it makes and once inside the replace's transaction, held to those objects. A gzipped archive must be unzipped first, and an archive of rows only (`--data-only`) does not replace tables.
