@@ -1865,6 +1865,9 @@ mod tests {
             }
             let mut out = ctx.run_ui(input, |ui| {
                 egui::ScrollArea::vertical().max_height(view).auto_shrink(false).show(ui, |ui| {
+                    // As in the dialog's body: egui keeps an item spacing of its own off a part
+                    // it scrolls to the view's edge, which the body sets to none.
+                    ui.spacing_mut().item_spacing.y = 0.0;
                     ui.allocate_exact_size(egui::vec2(100.0, above), egui::Sense::hover());
                     let mut parts = Vec::new();
                     for h in heights {
