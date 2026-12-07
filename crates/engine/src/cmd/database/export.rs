@@ -65,7 +65,8 @@ pub(super) struct Plan {
 pub(super) enum Export {
     Pg(PgExport),
     My(MyExport),
-    Sqlite,
+    /// The picked tables' names, or `None` for every table.
+    Sqlite(Option<Vec<String>>),
 }
 
 /// The server's version from Postgres's `server_version_num` (`180001` is 18.1, `90624` 9.6.24).
@@ -92,7 +93,7 @@ pub(super) fn start(s: &mut Session, plan: Plan) -> Result<Outcome, EngineError>
         // The connection that reads what the account may read, unless only rows are dumped.
         Export::My(ref e) if e.what != What::Data => Some(open_side_connection(s, plan.connection, Purpose::Browse, Arc::new(Stop::default()))?),
         // The connection the dump reads through.
-        Export::Sqlite => Some(open_side_connection(s, plan.connection, Purpose::Transfer, Arc::clone(&stop))?),
+        Export::Sqlite(_) => Some(open_side_connection(s, plan.connection, Purpose::Transfer, Arc::clone(&stop))?),
         Export::My(_) => None,
     };
     let progress = Arc::new(Progress::new(None, None, plan.items));
@@ -115,7 +116,7 @@ async fn export(
     progress: &Arc<Progress>,
     control: Option<impl Future<Output = Result<Arc<dyn Connection>, SideError>> + Send + 'static>,
 ) -> Result<Json, Failed> {
-    if let Export::Sqlite = plan.export {
+    if let Export::Sqlite(_) = plan.export {
         let control = control.ok_or_else(|| Failed::from(internal("no connection to read the database through")))?;
         return super::sqlite_export::run(plan, stop, progress, control).await;
     }
@@ -156,7 +157,7 @@ async fn export(
             let e = e.clone();
             return super::my_export::run(plan, e, tool, run, stop, progress, control).await;
         }
-        Export::Sqlite => return Err(internal("SQLite needs no tool").into()),
+        Export::Sqlite(_) => return Err(internal("SQLite needs no tool").into()),
     };
     let control = control.ok_or_else(|| Failed::from(internal("no control connection for the cancel")))?;
     let tool_version = tool.reported.as_ref().map(|r| r.version).unwrap_or(plan.server);

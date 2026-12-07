@@ -68,8 +68,34 @@ fn with_target(sqlite3: &Path, target: &str) -> (TestSession, PathBuf, PathBuf) 
     (s, db, dump)
 }
 
+/// A replace of the open database by `path`, confirmed with the token of an inspection made
+/// just before it.
 fn replace(s: &mut TestSession, path: &Path) -> Result<Json, EngineError> {
-    s.run_blocking("database.import", json!({ "path": path, "into": "replace" }), T)
+    let token = token_of(s, path);
+    s.run_blocking("database.import", json!({ "path": path, "into": "replace", "confirmed": token }), T)
+}
+
+/// The token `database.inspectFile` answers for `path` now (`null` when it answers none).
+fn token_of(s: &mut TestSession, path: &Path) -> Json {
+    s.run_blocking("database.inspectFile", json!({ "path": path }), T).map_or(Json::Null, |f| f["replaces"]["token"].clone())
+}
+
+/// A replace without the token of an inspection, or with an empty one, is refused as
+/// `inspectFirst` before anything runs: the database is as it was.
+#[test]
+fn a_replace_without_an_inspection_s_token_is_refused() {
+    let sqlite3 = dbee_testkit::require_tool!(dbee_testkit::on_path("sqlite3"), "sqlite3");
+    let (mut s, db, dump) = with_target(&sqlite3, TARGET);
+    let before = content(&sqlite3, &db);
+    for params in [json!({ "path": dump, "into": "replace" }), json!({ "path": dump, "into": "replace", "confirmed": "" })] {
+        let e = match s.execute("database.import", params.clone()) {
+            Err(e) => e,
+            Ok(dbee_engine::Outcome::Started(job)) => s.wait(job, T).expect_err("a replace without a token ran"),
+            Ok(other) => panic!("{params}: {other:?}"),
+        };
+        assert_eq!((e.code(), &e.data()["whatToDo"]["code"]), ("replaceRefused", &json!("inspectFirst")), "{params}: {e} {}", e.data());
+        assert_eq!(content(&sqlite3, &db), before, "{params}");
+    }
 }
 
 fn names(v: &Json) -> Vec<String> {
@@ -342,7 +368,8 @@ fn a_cancelled_replace_leaves_the_database_as_it_was() {
     let (mut s, db, dump) = with_target(&sqlite3, TARGET);
     let before = content(&sqlite3, &db);
     let long = long_dump(&dump, 400_000);
-    let job = match s.execute("database.import", json!({ "path": long, "into": "replace" })) {
+    let token = token_of(&mut s, &long);
+    let job = match s.execute("database.import", json!({ "path": long, "into": "replace", "confirmed": token })) {
         Ok(dbee_engine::Outcome::Started(job)) => job,
         other => panic!("not started: {other:?}"),
     };
@@ -366,7 +393,8 @@ fn child_of_the_kill_test() {
     let id =
         save(&mut s, ConnectionConfig { name: "target".into(), kind: DbKind::Sqlite, file: Some(db.into()), ..ConnectionConfig::default() }, None);
     open(&mut s, json!({ "id": id }));
-    let _ = s.run_blocking("database.import", json!({ "path": dump, "into": "replace" }), std::time::Duration::from_secs(300));
+    let token = token_of(&mut s, Path::new(dump));
+    let _ = s.run_blocking("database.import", json!({ "path": dump, "into": "replace", "confirmed": token }), std::time::Duration::from_secs(300));
 }
 
 /// dbee killed while the replace writes: the next open of the file finds the database as it was
@@ -592,6 +620,11 @@ fn other_table_shapes_are_replaced_whole() {
         std::fs::write(&dump, shell(&sqlite3, &src, ".dump")).unwrap();
         let kept = shell(&sqlite3, &db, "SELECT * FROM kept");
         let before = schema_and_rows(&sqlite3, &db);
+        // Every one is the shell's dump (with a virtual table the shell writes a warning comment
+        // first), fits a SQLite connection and answers what a replace would do.
+        let facts = inspect(&mut s, &dump);
+        assert_eq!((&facts["madeBy"]["tool"], &facts["fits"]), (&json!("sqlite3"), &json!(true)), "{what}: {facts}");
+        assert!(facts["replaces"]["token"].as_str().is_some_and(|t| !t.is_empty()), "{what}: {facts}");
         match replace(&mut s, &dump) {
             Err(e) if what == "fts5" => {
                 assert_eq!(e.code(), "dumpRefused", "{what}: {e} {}", e.data());
@@ -938,4 +971,46 @@ fn a_file_that_makes_an_fts5_table_and_every_other_sets_the_user_version() {
     assert_eq!(shell(&sqlite3, &db, "PRAGMA user_version"), "5\n", "{done}");
     assert!(!done["warnings"].to_string().contains("settingDropped"), "{done}");
     assert_eq!(shell(&sqlite3, &db, "SELECT body FROM f"), "bye\n");
+}
+
+/// The rows an import counts are the rows its file puts into tables: not the AUTOINCREMENT
+/// counters (`sqlite_sequence`) or the statistics (`sqlite_stat1`) a dump also writes, which are
+/// SQLite's own. Seven rows are seven, from the shell's `.dump` and from dbee's export, into a new
+/// file and as a replace alike.
+#[test]
+fn the_rows_counted_are_the_rows_of_the_file_s_tables() {
+    let sqlite3 = dbee_testkit::require_tool!(dbee_testkit::on_path("sqlite3"), "sqlite3");
+    let (mut s, _, _) = with_target(&sqlite3, TARGET);
+    let dir = s.home.home.join("dbs");
+    let src = dir.join("counted.sqlite");
+    shell(
+        &sqlite3,
+        &src,
+        "CREATE TABLE counted(id INTEGER PRIMARY KEY AUTOINCREMENT, a TEXT); CREATE INDEX counted_a ON counted(a);\
+         INSERT INTO counted(a) VALUES ('1'), ('2'), ('3'), ('4'), ('5'), ('6'), ('7'); ANALYZE;",
+    );
+    let theirs = dir.join("counted-shell.sql");
+    std::fs::write(&theirs, shell(&sqlite3, &src, ".dump")).unwrap();
+    let ours = dir.join("counted-dbee.sql");
+    {
+        let mut from = session();
+        let id = save(
+            &mut from,
+            ConnectionConfig { name: "c".into(), kind: DbKind::Sqlite, file: Some(src.clone()), ..ConnectionConfig::default() },
+            None,
+        );
+        open(&mut from, json!({ "id": id }));
+        from.run_blocking("database.export", json!({ "path": ours }), T).unwrap_or_else(|e| panic!("export: {e} {}", e.data()));
+    }
+    for (n, dump) in [&theirs, &ours].into_iter().enumerate() {
+        let text = std::fs::read_to_string(dump).unwrap();
+        assert!(text.contains("INSERT INTO sqlite_sequence") && text.contains("INSERT INTO sqlite_stat1"), "{}: {text}", dump.display());
+        let made = dir.join(format!("counted-new{n}.sqlite"));
+        let new = s
+            .run_blocking("database.import", json!({ "path": dump, "into": "new", "file": made }), T)
+            .unwrap_or_else(|e| panic!("{}: {e} [{}] {}", dump.display(), e.code(), e.data()));
+        assert_eq!(new["rows"], json!(7), "{}: {new}", dump.display());
+        let replaced = replace(&mut s, dump).unwrap_or_else(|e| panic!("{}: {e} [{}] {}", dump.display(), e.code(), e.data()));
+        assert_eq!(replaced["rows"], json!(7), "{}: {replaced}", dump.display());
+    }
 }
