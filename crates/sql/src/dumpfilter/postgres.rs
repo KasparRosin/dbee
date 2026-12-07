@@ -1490,9 +1490,7 @@ fn grant(s: &Toks<'_>, t: &Target<'_>) -> Verdict {
     // is too.
     let last = s.t.len().saturating_sub(1);
     let end = if s.is(last, "CASCADE") || s.is(last, "RESTRICT") { last } else { s.t.len() };
-    let from_public = s.is(0, "REVOKE")
-        && !s.is(on + 1, "SCHEMA")
-        && to.is_some_and(|k| s.is(k, "FROM") && s.is(k + 1, "PUBLIC") && k + 2 == end);
+    let from_public = s.is(0, "REVOKE") && !s.is(on + 1, "SCHEMA") && to.is_some_and(|k| s.is(k, "FROM") && s.is(k + 1, "PUBLIC") && k + 2 == end);
     if !t.keep_owners && !from_public {
         return owners(t);
     }
