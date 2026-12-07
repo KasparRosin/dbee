@@ -128,6 +128,10 @@ pub(crate) struct Page {
     /// The file's column names the NAMEs were typed for: a read that finds other names in the
     /// file (rewritten, or read with another delimiter or encoding) starts again on the engine's.
     names_from: Vec<String>,
+    /// An import refused because its file changed since its preview, while the file is read
+    /// again: the draft it was sent for (its `seq`), that draft's file column names and the
+    /// `columns` matching it was sent with.
+    rematch: Option<(u64, Vec<String>, Json)>,
     /// The page has been drawn once with the pointer at rest: the keyboard was put on an empty FILE.
     focused: bool,
 }
@@ -431,6 +435,9 @@ fn shows_encoding(found: &EncodingFound) -> bool {
 /// What the page asked for this frame.
 enum Asked {
     Preview(Json),
+    /// A preview that asks again for the matching an import refused for a changed file was
+    /// sent with: the band that says why stays.
+    Rematch(Json),
     Run(Json),
     Cancel,
     Close,
@@ -507,6 +514,22 @@ pub(crate) fn show(app: &mut DbeeApp, ui: &mut egui::Ui, id: TabId) -> bool {
                 && s.off.is_none()
             {
                 s.off = Some("A column name can't be empty.".to_owned());
+            }
+        }
+        // The file read again after an import found it changed: when it names its columns as
+        // before, in the same order, the matching that import was sent with is asked for again;
+        // else the band says that its columns were matched afresh.
+        if let Some(d) = tab.draft.as_deref()
+            && let Some((_, header, columns)) = page.rematch.take_if(|(seq, ..)| d.seq != *seq)
+        {
+            if d.file_columns.iter().map(|c| &c.name).eq(header.iter()) {
+                let mut p = read_as(d);
+                p["tab"] = json!(id.0);
+                p["path"] = json!(d.path);
+                p["columns"] = columns;
+                asked.push(Asked::Rematch(p));
+            } else {
+                page.failed = Some(MATCHED_AGAIN.to_owned());
             }
         }
         // FILE names a file the draft is not of (typed, or its read refused): IMPORT would send
@@ -731,7 +754,11 @@ pub(crate) fn show(app: &mut DbeeApp, ui: &mut egui::Ui, id: TabId) -> bool {
                 if let Some(page) = app.view.imports.get_mut(&id) {
                     page.failed = None;
                     page.file_error = None;
+                    page.rematch = None;
                 }
+                let _ = app.start("import.preview", params, Origin::Menu);
+            }
+            Asked::Rematch(params) => {
                 let _ = app.start("import.preview", params, Origin::Menu);
             }
             Asked::Run(params) => {
@@ -1244,7 +1271,16 @@ pub(crate) fn ended(app: &mut DbeeApp, params: &Json, result: &Result<Json, Engi
         Err(e) if e.code() == "cancelled" => {}
         Err(e) => {
             let reason = crate::app::reason(e);
-            app.view.imports.entry(id).or_default().failed = Some(said_once(&reason));
+            let page = app.view.imports.entry(id).or_default();
+            page.failed = Some(said_once(&reason));
+            // Into a table: the matching made for the file as previewed is kept when the file
+            // read again names its columns as before.
+            if e.code() == "fileChanged"
+                && !new
+                && let Some(d) = tab.draft.as_deref()
+            {
+                page.rematch = Some((d.seq, d.file_columns.iter().map(|c| c.name.clone()).collect(), params["columns"].clone()));
+            }
             // The file is no longer the one previewed: the page reads it again, its columns
             // matched, or suggested, again as for another delimiter, the band staying to say why
             // what the page shows changed.
@@ -1266,6 +1302,10 @@ pub(crate) fn ended(app: &mut DbeeApp, params: &Json, result: &Result<Json, Engi
     }
     true
 }
+
+/// The band's words when a file read again because it changed since its preview names other
+/// columns than before: the matching the page shows is not the one the user made.
+const MATCHED_AGAIN: &str = "The file changed since it was previewed: its columns were matched again. Check them, then import.";
 
 /// `params` for a preview that matches the file's columns to the table, or suggests a new
 /// table's, afresh: without the matching, the new table's columns and its added id that the page
