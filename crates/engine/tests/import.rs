@@ -1565,6 +1565,48 @@ fn a_new_postgres_tables_times_with_a_zone_keep_their_instant() {
     }
 }
 
+/// The same late value in a column whose type the page chose (not the suggestion): the failure
+/// does not say the type was suggested from the first part of the file.
+#[cfg(feature = "fakes")]
+#[test]
+fn a_late_value_the_chosen_type_does_not_take_says_nothing_of_a_suggestion() {
+    let _db = dbee_testkit::require_testdb!();
+    let mut text = String::new();
+    for i in 1..=20_000u32 {
+        text.push_str(&format!("{{\"code\":\"C{i}\",\"price\":1}}\n"));
+    }
+    text.push_str("{\"code\":\"late\",\"price\":\"n/a\"}\n");
+    let (_dir, path) = file("late_chosen.jsonl", text.as_bytes());
+    for t in common::engine_targets() {
+        let (text_type, number) = match kind_of(&t) {
+            DbKind::Postgres => ("text", "numeric"),
+            DbKind::Sqlite => ("TEXT", "NUMERIC"),
+            _ => ("TEXT", "DECIMAL(65,30)"),
+        };
+        let schema = t.schema("scratch").to_owned();
+        let new = dbee_testkit::unique("late_chosen");
+        let _guard = dropped_at_end(&t, &schema, &new);
+        let mut s = connected_to(&t);
+        s.set_scan_bytes(100_000);
+        let columns = json!([
+            { "from": "code", "index": 0, "name": "code", "type": text_type },
+            { "from": "price", "index": 1, "name": "price", "type": number },
+        ]);
+        let r = s.run_blocking(
+            "schema.importNewTable",
+            json!({ "schema": schema, "path": path, "table": new, "newColumns": columns, "addId": true }),
+            common::T,
+        );
+        match r {
+            Err(e) => {
+                let m = e.to_string();
+                assert!(!m.contains("first part of the file"), "{}: {m}", t.name());
+            }
+            Ok(done) => assert_eq!(kind_of(&t), DbKind::Sqlite, "{}: {done}", t.name()),
+        }
+    }
+}
+
 /// A JSON column fed from a JSON Lines file, as dbee's own export writes one: a JSON string is
 /// stored as that string (`"123"` stays a string, a string that spells an object stays a
 /// string), an object and a number as themselves, and JSON `null` as SQL NULL; a CSV file's text
