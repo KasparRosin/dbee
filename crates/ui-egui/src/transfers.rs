@@ -971,6 +971,32 @@ mod tests {
         assert!(imported(true, Err(EngineError::Db { code: "cancelled", message: "c".into(), data: json!({}) })).is_none(), "a cancel says nothing");
     }
 
+    /// A failed import into a new database that the engine could not drop again (`leftDatabase`)
+    /// names that database once, with what to do, in place of "No database was left behind.";
+    /// the engine's own sentence about it at the end of its message is not said a second time.
+    #[test]
+    fn a_failed_import_that_left_its_new_database_names_it_once() {
+        let left = json!({ "leftDatabase": "shop_new" });
+        let says = " The new database shop_new could not be dropped afterwards: drop it yourself.";
+        assert_eq!(
+            import_failed(false, "connectionLost", &format!("The connection was lost.{says}"), left.clone()),
+            format!("The import failed: the connection was lost.{says}")
+        );
+        let mysql = "Lost connection to server during query. The new database shop_new could not be dropped after that and is \
+                     still on the server, with what loaded before it: look at it, then drop it.";
+        assert_eq!(import_failed(false, "server", mysql, left), format!("shop.sql failed: Lost connection to server during query.{says}"));
+        let tool = json!({ "leftDatabase": "shop_new", "tool": "pg_restore", "known": "connectionLost" });
+        assert_eq!(
+            import_failed(false, "toolFailed", &format!("pg_restore failed.{says}"), tool),
+            format!("pg_restore lost the connection to the server.{says}")
+        );
+        let empty = json!({ "leftDatabase": "" });
+        assert_eq!(
+            import_failed(false, "connectionLost", "The connection was lost.", empty),
+            "The import failed: the connection was lost. No database was left behind."
+        );
+    }
+
     /// A file of rows only, refused before anything is made, says why as a sentence of its own (no
     /// line to point at, and the file is the subject already), then what to do.
     #[test]
