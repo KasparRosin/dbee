@@ -2067,7 +2067,9 @@ fn plain_sql_has_no_tool_line_and_replace_turns_the_button_danger() {
     assert_eq!(ui.value("dialog-replace-new"), json!("Made new: public.invoices."));
     assert_eq!(
         ui.value("dialog-replace-lost"),
-        json!("Made again as you, so these lose their owner and grants here: public.orders (owner app_owner; grants reporting SELECT, reporting UPDATE (status)) and public.order_total(integer) (owner app_owner).")
+        json!(
+            "Made again as you, so these lose their owner and grants here: public.orders (owner app_owner; grants reporting SELECT, reporting UPDATE (status)) and public.order_total(integer) (owner app_owner)."
+        )
     );
     assert_eq!(ui.value("dialog-replace-on-now"), json!("On these tables now. After the replace only what the file makes is there:"));
     assert_eq!(ui.value("dialog-replace-triggers"), json!("Triggers: orders_stamp on public.orders."));
