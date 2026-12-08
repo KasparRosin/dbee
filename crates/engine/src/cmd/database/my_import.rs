@@ -452,6 +452,10 @@ mod tests {
         assert!(check_name("a/b").is_err());
         assert!(check_name("a.b").is_err());
         assert_eq!(quoted("a`b"), "`a``b`");
+        // Each refusal names the param it is about, PostgreSQL's too.
+        for refused in [check_name("a.b"), super::super::import::check_name(&"x".repeat(64))] {
+            assert_eq!(refused.map_err(|e| e.data()["param"].clone()), Err(json!("name")));
+        }
     }
 
     #[test]

@@ -1040,6 +1040,27 @@ fn import_database_on_a_connection_without_a_database_names_none() {
     assert!(said.starts_with(&format!("Into a new database on {},", t.name())), "{said}");
 }
 
+/// A NAME the engine refuses (MySQL takes no `.` in a database name) is said under NAME, not
+/// FILE, and goes once NAME is typed in again.
+#[test]
+fn a_name_the_engine_refuses_is_said_under_name() {
+    let db = dbee_testkit::require_testdb!();
+    let t = dbee_testkit::target(db.server("mysql80").unwrap());
+    let mut ui = connected_to_target(db, &t, None, egui::vec2(1400.0, 900.0));
+    let path = ui.home.home.join("parts.sql");
+    std::fs::write(&path, "CREATE TABLE `parts` (`id` int NOT NULL);\n").unwrap();
+    import_file(&mut ui, &path);
+    type_name(&mut ui, "shop.v2");
+    ui.until("IMPORT on", |ui| enabled(ui, "dialog-ok"));
+    ui.click("dialog-ok");
+    ui.frame();
+    let refused = "`name` holds `/`, `\\` or `.`, which MySQL and MariaDB do not take in a database name.";
+    assert_eq!(ui.value("dialog-name-error"), json!(refused));
+    assert!(ui.tag("dialog-file-error").is_none(), "not under FILE");
+    type_name(&mut ui, "shop_v2");
+    assert!(ui.tag("dialog-name-error").is_none(), "gone once NAME is typed in");
+}
+
 /// The real `mysqldump` on mysql80 through Export Database… of a small database of the
 /// test's own: the file holds the database's tables and every row (the first and the last
 /// customer), and no `CREATE DATABASE` or `USE` that would send an import elsewhere; it ends with
