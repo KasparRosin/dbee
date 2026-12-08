@@ -949,14 +949,15 @@ impl DbeeApp {
     /// `params` of a command the user started, with what the tree has selected where the command
     /// takes it, while the catalog holds it, unless `params` name one: a new query tab (from a
     /// shortcut, the menu or `+` alike) opens on the selected schema, or the selected table's (the
-    /// engine uses it where the dialect has `USE`); Import as New Table… imports into it; and on
+    /// engine uses it where the dialect has `USE`); Import as New Table… imports into it and Export
+    /// Tables… exports from it; and on
     /// MySQL and MariaDB, where schemas are databases, Export Database… and Import Database… act
     /// on it (else the engine takes the connection's).
     fn with_selection(&self, command: &str, mut params: Json) -> Json {
         let Some(c) = self.session.state().connection(Which::Active) else { return params };
         let databases = matches!(c.config.kind, dbee_config::DbKind::MySql | dbee_config::DbKind::MariaDb);
         let key = match command {
-            NEW_QUERY | "schema.importNewTable" => "schema",
+            NEW_QUERY | "schema.importNewTable" | "schema.exportTables" => "schema",
             "database.export" | "database.import" if databases => "database",
             _ => return params,
         };
@@ -966,6 +967,12 @@ impl DbeeApp {
             p.entry(key).or_insert_with(|| Json::from(schema));
         }
         params
+    }
+
+    /// Whether the tree has a schema selected, or a table of one, in the active connection's
+    /// catalog ([`DbeeApp::with_selection`] gives it to the commands that take one).
+    pub(crate) fn schema_selected(&self) -> bool {
+        self.session.state().connection(Which::Active).is_some_and(|c| self.view.work.tree.selected_schema(&c.catalog).is_some())
     }
 
     /// Runs command `id` because the user asked (a shortcut, a menu): a `needs…` error opens a

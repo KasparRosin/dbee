@@ -45,7 +45,10 @@
 //! keyboard. Anywhere else Ctrl+C is the shortcuts' (the grid's copy), and Ctrl+Shift+C always is.
 //! A click on a table, schema or system group row gives it the keyboard, and it shows the focus
 //! box Tab gives it (unlike a pointer's focus elsewhere) while it keeps the keyboard.
-//! No key opens a row's menu yet.
+//! Shift+F10 on a table or user schema row that has the keyboard opens its menu under the row,
+//! its first item that is on taking the keyboard; Tab and the arrows move in it, Enter or Space
+//! chooses, Escape closes it. (The keyboard's menu key reaches no egui window: egui has no key
+//! for it.)
 //!
 //! **Speed.** A catalog can hold thousands of tables, and the tree must stay within a frame. The
 //! rows are built once per catalog, filter and open/closed state ([`Tree`] caches them, keyed by
@@ -184,6 +187,8 @@ pub struct Tree {
     pub transfer: Option<RowTransfer>,
     /// The row whose menu showed in the last frame.
     menu_row: Option<MenuRow>,
+    /// The row whose menu Shift+F10 opened, until its first item that is on has the keyboard.
+    menu_keys: Option<MenuRow>,
     /// The table row that had the keyboard when the tree was last drawn, and its widget id.
     focused: Option<(egui::Id, TableRef)>,
     /// The row a click last gave the keyboard: it shows the focus box while it keeps it.
@@ -555,7 +560,7 @@ pub fn show(
     let selected = tree.selected.clone();
     let pending = tags.scroll_pending().map(str::to_owned);
     let fresh = !tree.drawn;
-    let mut menu = Menu { state: tree.menu.clone(), transfer: tree.transfer.clone(), last: tree.menu_row.take(), now: None, acts: Vec::new() };
+    let mut menu = Menu { state: tree.menu.clone(), transfer: tree.transfer.clone(), last: tree.menu_row.take(), now: None, acts: Vec::new(), keys: tree.menu_keys.take() };
     tree.focused = None;
     let mut focused = None;
     let mut clicked = tree.clicked;
@@ -630,6 +635,7 @@ pub fn show(
     });
     tree.drawn = true;
     tree.menu_row = menu.now;
+    tree.menu_keys = menu.keys;
     tree.focused = focused;
     tree.clicked = clicked;
     acts.extend(menu.acts);
@@ -670,13 +676,16 @@ fn level(row: Row) -> usize {
 }
 
 /// A row's menu across a frame's rows: what its items can do, the transfer started from a row,
-/// the row whose menu showed in the last frame and in this one, and what was chosen.
+/// the row whose menu showed in the last frame and in this one, what was chosen, and the row
+/// whose menu Shift+F10 opened until its first item that is on has the keyboard (a menu's first
+/// frame is a sizing pass, where none is on).
 struct Menu {
     state: MenuState,
     transfer: Option<RowTransfer>,
     last: Option<MenuRow>,
     now: Option<MenuRow>,
     acts: Vec<TreeAct>,
+    keys: Option<MenuRow>,
 }
 
 /// One menu item: its id, label, keys, why it is off (`None`: on) and what it does. Today's items
@@ -690,8 +699,9 @@ struct MenuItem<'a> {
     act: TreeAct,
 }
 
-/// Draws `item` and tags it; its act when clicked.
-fn menu_item(ui: &mut egui::Ui, item: MenuItem<'_>, tags: &mut Tags) -> Option<TreeAct> {
+/// Draws `item` and tags it, giving it the keyboard when `first` asks and it is on (`first` is
+/// then done); its act when clicked.
+fn menu_item(ui: &mut egui::Ui, item: MenuItem<'_>, tags: &mut Tags, first: &mut bool) -> Option<TreeAct> {
     let MenuItem { id, label, keys, why, plain, act } = item;
     let mut drawn = Item::new(label);
     if let Some(keys) = keys {
@@ -702,6 +712,10 @@ fn menu_item(ui: &mut egui::Ui, item: MenuItem<'_>, tags: &mut Tags) -> Option<T
     if let Some(why) = why {
         r = r.hint_disabled(if plain { why.to_owned() } else { format!("{label}: not now, {why}") });
         value["why"] = json!(why);
+    }
+    if *first && r.enabled() {
+        r.request_focus();
+        *first = false;
     }
     // A menu's first frame reads every widget as disabled: tag what the code knows.
     tags.tag_value_as(id, &r, value, why.is_none());
@@ -723,6 +737,24 @@ fn m4_item<'a>(id: &'static str, label: &'static str, why: Option<&'a str>, act:
 }
 
 impl Menu {
+    /// Shift+F10 on row `row` (its response `r`) while it has the keyboard opens its menu under
+    /// it, for the keys.
+    fn open_by_keys(&mut self, r: &Response, row: &MenuRow) {
+        let keys = r.ctx.memory(|m| m.has_focus(r.id));
+        if keys && r.ctx.input_mut(|i| i.consume_key(Modifiers::SHIFT, egui::Key::F10)) {
+            r.ctx.memory_mut(|m| m.open_popup_at(egui::Popup::default_response_id(r), Some(r.rect.left_bottom())));
+            self.keys = Some(row.clone());
+        }
+    }
+
+    /// After `row`'s menu: Shift+F10's ask is done once an item took the keyboard (`first` no
+    /// longer asks) or the menu closed.
+    fn keys_done(&mut self, row: &MenuRow, first: bool, shown: bool) {
+        if self.keys.as_ref() == Some(row) && (!first || !shown) {
+            self.keys = None;
+        }
+    }
+
     /// The Cancel export / Cancel import item when the transfer runs from `row`.
     fn cancel_on(&self, row: &MenuRow) -> Option<MenuItem<'static>> {
         let t = self.transfer.as_ref().filter(|t| t.row == *row)?;
@@ -735,6 +767,8 @@ impl Menu {
     fn show(&mut self, r: &Response, info: &TableInfo, system: bool, tags: &mut Tags) {
         let table = &info.table;
         let row = MenuRow::Table(table.clone());
+        self.open_by_keys(r, &row);
+        let mut first = self.keys.as_ref() == Some(&row);
         let cancel = self.cancel_on(&row);
         let state = &self.state;
         let view = match info.kind {
@@ -745,7 +779,7 @@ impl Menu {
         let mut chosen = None;
         let shown = egui::Popup::context_menu(r).style(menu::style(&r.ctx)).show(|ui| {
             let mut add = |ui: &mut egui::Ui, item: MenuItem<'_>| {
-                if let Some(act) = menu_item(ui, item, tags) {
+                if let Some(act) = menu_item(ui, item, tags, &mut first) {
                     chosen = Some(act);
                 }
             };
@@ -770,6 +804,7 @@ impl Menu {
                 }
             }
         });
+        self.keys_done(&row, first, shown.is_some());
         if shown.is_some() && chosen.is_none() {
             self.now = Some(row);
         }
@@ -781,13 +816,15 @@ impl Menu {
     /// Export database…, Import database….
     fn show_schema(&mut self, r: &Response, schema: &str, tables: usize, tags: &mut Tags) {
         let row = MenuRow::Schema(schema.to_owned());
+        self.open_by_keys(r, &row);
+        let mut first = self.keys.as_ref() == Some(&row);
         let cancel = self.cancel_on(&row);
         let state = &self.state;
         let empty = (tables == 0).then(|| format!("{schema} has no tables."));
         let mut chosen = None;
         let shown = egui::Popup::context_menu(r).style(menu::style(&r.ctx)).show(|ui| {
             let mut add = |ui: &mut egui::Ui, item: MenuItem<'_>| {
-                if let Some(act) = menu_item(ui, item, tags) {
+                if let Some(act) = menu_item(ui, item, tags, &mut first) {
                     chosen = Some(act);
                 }
             };
@@ -831,6 +868,7 @@ impl Menu {
                 ),
             }
         });
+        self.keys_done(&row, first, shown.is_some());
         if shown.is_some() && chosen.is_none() {
             self.now = Some(row);
         }

@@ -58,7 +58,7 @@ pub(crate) const SPECS: &[CommandSpec] = &[
     CommandSpec {
         id: "schema.exportTables",
         label: "Export Tables…",
-        menu: &[],
+        menu: &["File"],
         shortcut: None,
         params: "{schema, tables: [name], connection?, folder, format?, header?, delimiter?, force?, dialog?}",
         enabled: export_enabled,
