@@ -846,6 +846,22 @@ mod tests {
         let data = json!({ "connection": 1, "folder": home.home });
         let form = ImportForm::new(&data, Some(DbKind::Postgres), ("Shop local", "PostgreSQL 14.25"), "", None, None);
         assert_eq!(form.off_unsaid(), Some(CHOOSE_FILE));
+        // FILE names no file: nothing reads it, and why is said under the fields and on IMPORT; a
+        // file put there later is read without FILE being edited.
+        let mut form = ImportForm::new(&data, Some(DbKind::Postgres), ("Shop local", "PostgreSQL 14.25"), "", None, None);
+        let (path, no_file) = (home.home.join("shop.dump"), "There is no file at FILE.");
+        for (typed, why) in [
+            ("shop.dump".to_owned(), crate::export_dialog::NOT_WHOLE),
+            (home.home.join("gone/shop.dump").display().to_string(), crate::export_dialog::NO_FOLDER),
+            (path.display().to_string(), no_file),
+            (home.home.display().to_string(), no_file),
+        ] {
+            form.file.text = typed.clone();
+            assert_eq!((form.next_read(), form.off_unsaid(), form.off().as_deref()), (None, Some(why), Some(why)), "{typed}");
+        }
+        form.file.text = path.display().to_string();
+        std::fs::write(&path, b"PGDMP").unwrap();
+        assert_eq!(form.next_read(), Some(path), "a file put there later is read");
         let mut unnamed = archive();
         unnamed["suggestedName"] = json!("");
         let (mut form, _home) = read(DbKind::Postgres, unnamed);
