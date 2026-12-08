@@ -1,21 +1,19 @@
-//! `database.import` on SQLite into a new database file, from files the `sqlite3` shell's `.dump`
-//! and dbee's own export made of a database the test builds; and the import's guard on a file
-//! that already holds data: dbee's `BEGIN IMMEDIATE`, rolled back on any refusal or error. Every
-//! file lives in the test session's own home.
+//! `database.import` on SQLite into a new database file, by SQLite itself: a SQLite database file
+//! is copied whole; the `sqlite3` shell's `.dump`, or any SQL, is run by SQLite statement by
+//! statement, and what it made is checked before the file takes its name. A file that fails,
+//! that is refused or that is cancelled leaves no file. Every file lives in the test session's
+//! own home.
 #![cfg(unix)]
 
 mod common;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use common::{T, TestSession, open, save, session};
 use dbee_config::{ConnectionConfig, DbKind};
-use dbee_driver::transfer::Progress;
-use dbee_driver::{ApplyGate, Connection, Purpose, Target};
-use dbee_dump::exec::{self, Exec, ExecError, SqliteFilter};
-use dbee_sql::dumpfilter::trailer::Maker;
+use dbee_engine::{JobId, Outcome};
 use serde_json::json;
 
 /// What the source database holds: keys both ways, AUTOINCREMENT, an index, a view, a trigger,
@@ -41,6 +39,12 @@ fn content(sqlite3: &Path, db: &Path) -> (String, String) {
     (String::from_utf8(shell(sqlite3, db, ".dump")).unwrap(), String::from_utf8(shell(sqlite3, db, "PRAGMA user_version")).unwrap())
 }
 
+/// The shell's hash of the database's content and schema, which tells a negative zero from a
+/// positive one.
+fn sha3(sqlite3: &Path, db: &Path) -> String {
+    String::from_utf8(shell(sqlite3, db, ".sha3sum --schema")).unwrap()
+}
+
 /// A session connected to a new source database in its home, and that file.
 fn with_source(sqlite3: &Path) -> (TestSession, PathBuf) {
     let mut s = session();
@@ -63,34 +67,55 @@ fn shell_dump(sqlite3: &Path, db: &Path, path: &Path) {
     std::fs::write(path, shell(sqlite3, db, ".dump")).unwrap();
 }
 
+/// The shell's dump of the source with `inserted` put in before its last `COMMIT;`.
+fn with_inside(dump: &[u8], inserted: &str) -> Vec<u8> {
+    let text = String::from_utf8(dump.to_vec()).unwrap();
+    let at = text.rfind("COMMIT;").unwrap();
+    format!("{}{inserted}\n{}", &text[..at], &text[at..]).into_bytes()
+}
+
+/// What an import left in `dir` that is not one of `kept`: a new file, a part file, a journal.
+fn left(dir: &Path, kept: &[&str]) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| !kept.contains(&n.as_str()) && !n.ends_with(".sql"))
+        .collect();
+    names.sort();
+    names
+}
+
 #[test]
-fn dumps_of_the_shell_and_of_dbee_import_into_a_new_file_and_read_back_equal() {
+fn the_shells_dump_imports_into_a_new_file_and_reads_back_equal() {
     let sqlite3 = dbee_testkit::require_tool!(dbee_testkit::on_path("sqlite3"), "sqlite3");
     let (mut s, src) = with_source(&sqlite3);
     let dir = src.parent().unwrap().to_path_buf();
     let original = content(&sqlite3, &src);
-
-    let theirs = dir.join("shell.sql");
-    shell_dump(&sqlite3, &src, &theirs);
-    let ours = dir.join("dbee.sql");
-    s.run_blocking("database.export", json!({ "path": ours }), T).unwrap_or_else(|e| panic!("export: {e} {}", e.data()));
-    let gz = Command::new("gzip").arg("-kf").arg(&ours).output().unwrap();
-    assert!(gz.status.success());
-    let ours_gz = dir.join("dbee.sql.gz");
-
-    for (dump, name) in [(&theirs, "from_shell.sqlite"), (&ours, "from_dbee.sqlite"), (&ours_gz, "from_dbee_gz.sqlite")] {
-        let made = dir.join(name);
-        let r = import(&mut s, dump, &made).unwrap_or_else(|e| panic!("{}: {e} [{}] {}", dump.display(), e.code(), e.data()));
-        assert_eq!(r["file"], json!(made), "{r}");
-        assert!(r["statements"].as_u64().unwrap() > 5, "{r}");
-        let (dumped, version) = content(&sqlite3, &made);
-        assert_eq!(dumped, original.0, "{}: the new file holds what the source holds", dump.display());
-        // The shell's `.dump` does not carry the user version; dbee's export does.
-        if dump != &theirs {
-            assert_eq!(version, original.1, "{}", dump.display());
-        }
-    }
+    let dump = dir.join("shell.sql");
+    shell_dump(&sqlite3, &src, &dump);
+    let made = dir.join("from_shell.sqlite");
+    let r = import(&mut s, &dump, &made).unwrap_or_else(|e| panic!("{e} [{}] {}", e.code(), e.data()));
+    assert_eq!((&r["file"], &r["database"], &r["tool"], &r["warnings"]), (&json!(made), &json!(null), &json!(null), &json!([])), "{r}");
+    assert!(r.get("statements").is_none() && r.get("rows").is_none(), "no counts of dbee's own: {r}");
+    // The shell's `.dump` does not carry the user version.
+    assert_eq!(content(&sqlite3, &made).0, original.0, "the new file holds what the source holds");
     assert_eq!(content(&sqlite3, &src), original, "the source is unchanged");
+    assert_eq!(left(&dir, &["source.sqlite", "from_shell.sqlite"]), Vec::<String>::new());
+}
+
+/// A SQLite database file imports as an exact copy: content, schema, settings.
+#[test]
+fn a_sqlite_file_imports_as_an_exact_copy() {
+    let sqlite3 = dbee_testkit::require_tool!(dbee_testkit::on_path("sqlite3"), "sqlite3");
+    let (mut s, src) = with_source(&sqlite3);
+    let dir = src.parent().unwrap().to_path_buf();
+    let made = dir.join("copy.sqlite");
+    let r = import(&mut s, &src, &made).unwrap_or_else(|e| panic!("{e} [{}] {}", e.code(), e.data()));
+    assert_eq!(r["file"], json!(made), "{r}");
+    assert_eq!(sha3(&sqlite3, &made), sha3(&sqlite3, &src));
+    assert_eq!(content(&sqlite3, &made), content(&sqlite3, &src), "the user version too");
+    assert_eq!(left(&dir, &["source.sqlite", "copy.sqlite"]), Vec::<String>::new());
 }
 
 #[test]
@@ -101,9 +126,12 @@ fn a_new_file_name_already_taken_is_refused_and_kept() {
     shell_dump(&sqlite3, &src, &dump);
     let taken = src.with_file_name("taken.sqlite");
     std::fs::write(&taken, b"mine").unwrap();
-    let e = import(&mut s, &dump, &taken).unwrap_err();
-    assert_eq!(e.code(), "file", "{e} {}", e.data());
-    assert_eq!(std::fs::read(&taken).unwrap(), b"mine");
+    for from in [&dump, &src] {
+        let e = import(&mut s, from, &taken).unwrap_err();
+        assert_eq!(e.code(), "file", "{e} {}", e.data());
+        assert_eq!(std::fs::read(&taken).unwrap(), b"mine");
+    }
+    assert_eq!(left(src.parent().unwrap(), &["source.sqlite", "taken.sqlite"]), Vec::<String>::new());
 }
 
 /// A `-journal`, `-wal` or `-shm` file already beside the new name is someone else's: the import
@@ -120,7 +148,7 @@ fn a_journal_beside_the_new_name_is_refused_and_kept() {
         let new = src.with_file_name(format!("new{suffix}.sqlite"));
         let beside = PathBuf::from(format!("{}{suffix}", new.display()));
         std::fs::write(&beside, b"theirs").unwrap();
-        for path in [&dump, &hostile] {
+        for path in [&dump, &hostile, &src] {
             let e = import(&mut s, path, &new).unwrap_err();
             assert_eq!(e.code(), "file", "{suffix}: {e} {}", e.data());
             assert_eq!(std::fs::read(&beside).unwrap(), b"theirs", "{suffix}");
@@ -129,13 +157,9 @@ fn a_journal_beside_the_new_name_is_refused_and_kept() {
     }
 }
 
-/// The shell's dump of the source with `hostile` put in before its last `COMMIT;`.
-fn with_inside(dump: &[u8], hostile: &str) -> Vec<u8> {
-    let text = String::from_utf8(dump.to_vec()).unwrap();
-    let at = text.rfind("COMMIT;").unwrap();
-    format!("{}{hostile}\n{}", &text[..at], &text[at..]).into_bytes()
-}
-
+/// A `.sql` file runs inside the new file only: what would reach beyond it is refused by SQLite's
+/// authorizer, a shell command is no SQL, and nothing is left: no new file, no attached file
+/// changed or made, no command run.
 #[test]
 fn hostile_files_change_nothing_and_leave_no_file() {
     let sqlite3 = dbee_testkit::require_tool!(dbee_testkit::on_path("sqlite3"), "sqlite3");
@@ -146,127 +170,157 @@ fn hostile_files_change_nothing_and_leave_no_file() {
     shell(&sqlite3, &victim, "CREATE TABLE kept(a); INSERT INTO kept VALUES (1);");
     let victim_bytes = std::fs::read(&victim).unwrap();
     let touched = dir.join("touched");
+    let written = dir.join("written.sqlite");
     let dump = shell(&sqlite3, &src, ".dump");
     let v = victim.display();
-    let hostile = [
-        ("dot-command", format!(".shell touch {}", touched.display())),
+    let refused = [
         ("attach", format!("ATTACH DATABASE '{v}' AS v;\nDELETE FROM v.kept;")),
-        (
-            "writable_schema",
-            "PRAGMA writable_schema = ON;\nUPDATE sqlite_schema SET sql = 'CREATE TABLE parent(x)' WHERE name = 'parent';".to_owned(),
-        ),
-        ("create as", "CREATE TABLE stolen AS SELECT * FROM parent;".to_owned()),
-        // Read with `\'` as an escaped quote this is one INSERT; SQLite reads an INSERT, then a DELETE.
-        ("hidden behind a quote", "INSERT INTO parent VALUES (9, 'x\\'); DELETE FROM parent; --');".to_owned()),
-        ("own commit", "COMMIT;\nINSERT INTO parent VALUES (10, 'late');\nATTACH DATABASE ':memory:' AS m;".to_owned()),
+        // Outside the file's own transaction, where SQLite runs a VACUUM.
+        ("vacuum into", format!("COMMIT;\nVACUUM INTO '{}';\nBEGIN;", written.display())),
+        ("detach", "DETACH DATABASE temp;".to_owned()),
+        ("extension", "SELECT load_extension('nosuch');".to_owned()),
+        ("temp folder", format!("PRAGMA temp_store_directory = '{}';", dir.display())),
+        ("attach after its own commit", "COMMIT;\nINSERT INTO parent VALUES (10, 'late');\nATTACH DATABASE ':memory:' AS m;".to_owned()),
     ];
-    for (what, text) in hostile {
+    for (what, text) in refused.iter().map(|(w, t)| (*w, t.clone())).chain([("dot-command", format!(".shell touch {}", touched.display()))]) {
         let path = dir.join(format!("{}.sql", what.replace(' ', "_")));
         std::fs::write(&path, with_inside(&dump, &text)).unwrap();
         let made = dir.join(format!("{}.sqlite", what.replace(' ', "_")));
         let e = import(&mut s, &path, &made).expect_err(what);
-        assert!(matches!(e.code(), "dumpRefused" | "server"), "{what}: {e} [{}] {}", e.code(), e.data());
+        assert_eq!(e.code(), "server", "{what}: {e} {}", e.data());
+        if what != "dot-command" {
+            assert!(e.data()["hint"].as_str().is_some_and(|h| h.contains("inside the new file only")), "{what}: {}", e.data());
+        }
         assert!(!made.exists(), "{what}: the new file is removed");
-        assert!(!PathBuf::from(format!("{}-journal", made.display())).exists(), "{what}");
-        assert!(!touched.exists(), "{what}: a shell command ran");
+        assert!(!touched.exists() && !written.exists(), "{what}: nothing was made elsewhere");
         assert_eq!(std::fs::read(&victim).unwrap(), victim_bytes, "{what}: the attached file changed");
         assert_eq!(content(&sqlite3, &src), original, "{what}: the source changed");
+        assert_eq!(left(&dir, &["source.sqlite", "victim.sqlite"]), Vec::<String>::new(), "{what}");
     }
 }
 
 /// The shell's `.dump` of a database with a virtual table (FTS5, R-Tree) writes the table into
-/// `sqlite_schema` under `PRAGMA writable_schema`, which an import does not run: the import into
-/// a new file refuses it as the shell's file (by that statement, not as a file of no known tool)
-/// and leaves no file.
+/// `sqlite_schema` under `PRAGMA writable_schema`: SQLite runs it, and the table works in the new
+/// file.
 #[test]
-fn the_shells_dump_of_a_virtual_table_is_refused_as_the_shells() {
+fn the_shells_dump_of_a_virtual_table_loads() {
     let sqlite3 = dbee_testkit::require_tool!(dbee_testkit::on_path("sqlite3"), "sqlite3");
     let (mut s, src) = with_source(&sqlite3);
     let dir = src.parent().unwrap().to_path_buf();
-    for (what, make) in [
-        ("fts5", "CREATE VIRTUAL TABLE ft USING fts5(body); INSERT INTO ft VALUES ('hello');"),
-        ("rtree", "CREATE VIRTUAL TABLE r USING rtree(id, x0, x1); INSERT INTO r VALUES (1, 0, 1);"),
+    for (what, make, read) in [
+        ("fts5", "CREATE VIRTUAL TABLE ft USING fts5(body); INSERT INTO ft VALUES ('hello'), ('world');", "SELECT rowid FROM ft WHERE ft MATCH 'hello'"),
+        ("rtree", "CREATE VIRTUAL TABLE r USING rtree(id, x0, x1); INSERT INTO r VALUES (1, 0, 1), (2, 5, 6);", "SELECT id FROM r WHERE x0 > 4"),
     ] {
         let db = dir.join(format!("{what}.sqlite"));
         shell(&sqlite3, &db, make);
         let path = dir.join(format!("{what}.sql"));
         shell_dump(&sqlite3, &db, &path);
         let made = dir.join(format!("{what}_made.sqlite"));
-        let e = import(&mut s, &path, &made).expect_err(what);
-        assert_eq!((e.code(), &e.data()["why"]["code"]), ("dumpRefused", &json!("notAllowed")), "{what}: {e} {}", e.data());
-        assert!(!made.exists(), "{what}: the new file is removed");
+        let r = import(&mut s, &path, &made).unwrap_or_else(|e| panic!("{what}: {e} [{}] {}", e.code(), e.data()));
+        assert_eq!(r["warnings"], json!([]), "{what}: {r}");
+        assert_eq!(String::from_utf8(shell(&sqlite3, &made, read)).unwrap(), String::from_utf8(shell(&sqlite3, &db, read)).unwrap(), "{what}");
+        assert_eq!(String::from_utf8(shell(&sqlite3, &made, "PRAGMA integrity_check")).unwrap().trim(), "ok", "{what}");
     }
 }
 
-async fn connect(file: &Path) -> Arc<dyn Connection> {
-    let config = ConnectionConfig { name: "t".into(), kind: DbKind::Sqlite, file: Some(file.to_path_buf()), ..ConnectionConfig::default() };
-    let target = Target { config: &config, password: None, tunnel: None, purpose: Purpose::Transfer, create_file: false, allowed_dirs: None };
-    dbee_drivers::all().for_kind(DbKind::Sqlite).unwrap().connect(target).await.unwrap()
-}
-
-/// Runs `file` on `db` through the executor with the SQLite allowlist, as the shell's dump.
-fn run_on(db: &Path, file: &Path) -> Result<exec::Done, ExecError> {
-    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
-    rt.block_on(async {
-        let conn = connect(db).await;
-        let progress = Progress::new(None, None, None);
-        let gate = ApplyGate::default();
-        let mut filter = SqliteFilter;
-        let r =
-            exec::run(Exec { conn: conn.as_ref(), file, maker: Maker::Sqlite3Shell, filter: &mut filter, progress: &progress, gate: &gate }).await;
-        conn.close().await;
-        r
-    })
-}
-
+/// A statement SQLite refuses half-way, also after rows the file committed itself, ends the
+/// import in SQLite's words, saying which statement; no file is left.
 #[test]
-fn rows_before_a_file_s_own_commit_are_rolled_back_with_the_rest() {
+fn a_failure_half_way_leaves_no_file() {
     let sqlite3 = dbee_testkit::require_tool!(dbee_testkit::on_path("sqlite3"), "sqlite3");
-    // The session owns the home the files are in: kept to the end.
-    let (_s, src) = with_source(&sqlite3);
-    let original = content(&sqlite3, &src);
-    let dir = src.parent().unwrap();
-    // Rows only, for tables the file already has: the file's own COMMIT comes between rows, and
-    // a statement the allowlist refuses comes last.
-    let file = dir.join("rows.sql");
-    std::fs::write(
-        &file,
-        "PRAGMA foreign_keys=OFF;\nBEGIN TRANSACTION;\nINSERT INTO parent VALUES(20,'before');\nCOMMIT;\nINSERT INTO parent VALUES(21,'after');\nATTACH DATABASE ':memory:' AS m;\nCOMMIT;\n",
-    )
-    .unwrap();
-    let e = run_on(&src, &file).unwrap_err();
-    assert!(matches!(e, ExecError::Refused { .. }), "{e:?}");
-    assert_eq!(content(&sqlite3, &src), original, "the file holds no row of the failed import");
-
-    // The same rows without the refused statement commit, once, at the end.
-    std::fs::write(&file, "PRAGMA foreign_keys=OFF;\nBEGIN TRANSACTION;\nINSERT INTO parent VALUES(20,'before');\nCOMMIT;\nINSERT INTO parent VALUES(21,'after');\nCOMMIT;\n").unwrap();
-    let done = run_on(&src, &file).unwrap();
-    assert_eq!(done.rows, 2, "{done:?}");
-    let names = String::from_utf8(shell(&sqlite3, &src, "SELECT group_concat(name) FROM parent WHERE id >= 20")).unwrap();
-    assert_eq!(names.trim(), "before,after");
+    let (mut s, src) = with_source(&sqlite3);
+    let dir = src.parent().unwrap().to_path_buf();
+    let dump = shell(&sqlite3, &src, ".dump");
+    for (what, inserted) in [
+        ("taken key", "INSERT INTO parent VALUES(30,'new');\nINSERT INTO parent VALUES(1,'taken');"),
+        ("after its own commit", "COMMIT;\nINSERT INTO parent VALUES(31,'late');\nINSERT INTO parent VALUES(1,'taken');"),
+    ] {
+        let path = dir.join(format!("{}.sql", what.replace(' ', "_")));
+        std::fs::write(&path, with_inside(&dump, inserted)).unwrap();
+        let made = dir.join("half.sqlite");
+        let e = import(&mut s, &path, &made).expect_err(what);
+        assert_eq!(e.code(), "server", "{what}: {e} {}", e.data());
+        assert_eq!(e.data()["detail"], json!("The statement that starts: INSERT INTO parent VALUES(1,'taken');"), "{what}: {}", e.data());
+        assert!(!made.exists(), "{what}");
+        assert_eq!(left(&dir, &["source.sqlite"]), Vec::<String>::new(), "{what}");
+    }
+    // A statement SQLite cannot read says its line.
+    let path = dir.join("typo.sql");
+    std::fs::write(&path, "CREATE TABLE a(x);\nINSERT INTO a VALUES (1);\nINSER INTO a VALUES (2);\n").unwrap();
+    let e = import(&mut s, &path, &dir.join("typo.sqlite")).unwrap_err();
+    assert_eq!((e.code(), &e.data()["detail"]), ("server", &json!("Line 3 of the file.")), "{e} {}", e.data());
+    assert_eq!(left(&dir, &["source.sqlite"]), Vec::<String>::new());
 }
 
+/// A file whose own transaction does not end (its `COMMIT` cut off) imports nothing.
 #[test]
-fn a_server_error_after_rows_leaves_the_file_unchanged() {
+fn a_cut_file_imports_nothing() {
     let sqlite3 = dbee_testkit::require_tool!(dbee_testkit::on_path("sqlite3"), "sqlite3");
-    // The session owns the home the files are in: kept to the end.
-    let (_s, src) = with_source(&sqlite3);
-    let original = content(&sqlite3, &src);
-    let file = src.with_file_name("dup.sql");
-    std::fs::write(
-        &file,
-        "PRAGMA foreign_keys=OFF;\nBEGIN TRANSACTION;\nINSERT INTO parent VALUES(30,'new');\nINSERT INTO parent VALUES(1,'taken');\nCOMMIT;\n",
-    )
-    .unwrap();
-    let e = run_on(&src, &file).unwrap_err();
-    assert!(matches!(&e, ExecError::Server { line: 4, .. }), "{e:?}");
-    assert_eq!(content(&sqlite3, &src), original);
+    let (mut s, src) = with_source(&sqlite3);
+    let dir = src.parent().unwrap().to_path_buf();
+    let dump = String::from_utf8(shell(&sqlite3, &src, ".dump")).unwrap();
+    let path = dir.join("cut.sql");
+    std::fs::write(&path, &dump[..dump.rfind("COMMIT;").unwrap()]).unwrap();
+    let made = dir.join("cut.sqlite");
+    let e = import(&mut s, &path, &made).unwrap_err();
+    assert_eq!(e.code(), "dumpIncomplete", "{e} {}", e.data());
+    assert_eq!(left(&dir, &["source.sqlite"]), Vec::<String>::new());
+}
+
+/// A file may write the new file's schema table, but what it makes must pass SQLite's check: a
+/// schema entry with no table behind it, or two tables on one page, is refused, and no file is
+/// left.
+#[test]
+fn a_broken_schema_entry_is_refused_by_the_check() {
+    let sqlite3 = dbee_testkit::require_tool!(dbee_testkit::on_path("sqlite3"), "sqlite3");
+    let (mut s, src) = with_source(&sqlite3);
+    let dir = src.parent().unwrap().to_path_buf();
+    let dump = shell(&sqlite3, &src, ".dump");
+    for (what, entry) in [
+        ("no table", "INSERT INTO sqlite_schema VALUES('table','ghost','ghost',999,'CREATE TABLE ghost(a)');"),
+        ("one page twice", "INSERT INTO sqlite_schema SELECT 'table','twin','twin',rootpage,'CREATE TABLE twin(id, name)' FROM sqlite_schema WHERE name = 'parent';"),
+    ] {
+        let path = dir.join(format!("{}.sql", what.replace(' ', "_")));
+        std::fs::write(&path, with_inside(&dump, &format!("PRAGMA writable_schema=ON;\n{entry}\nPRAGMA writable_schema=OFF;"))).unwrap();
+        let made = dir.join("broken.sqlite");
+        let e = import(&mut s, &path, &made).expect_err(what);
+        assert_eq!(e.code(), "badFile", "{what}: {e} {}", e.data());
+        assert!(e.to_string().contains("SQLite's check"), "{what}: {e}");
+        assert_eq!(left(&dir, &["source.sqlite"]), Vec::<String>::new(), "{what}");
+    }
+}
+
+/// A `.sql` file over 1 GiB, one with a NUL byte and one that is not UTF-8 are refused before
+/// anything runs.
+#[test]
+fn a_file_sqlite_cannot_take_as_text_is_refused() {
+    let sqlite3 = dbee_testkit::require_tool!(dbee_testkit::on_path("sqlite3"), "sqlite3");
+    let (mut s, src) = with_source(&sqlite3);
+    let dir = src.parent().unwrap().to_path_buf();
+    let large = dir.join("large.sql");
+    let f = std::fs::File::create(&large).unwrap();
+    f.set_len((1 << 30) + 1).unwrap();
+    drop(f);
+    for (name, bytes, says) in [
+        ("large.sql", None, "larger than 1 GiB"),
+        ("nul.sql", Some(&b"CREATE TABLE a(x);\0CREATE TABLE b(x);"[..]), "NUL"),
+        ("latin1.sql", Some(&b"CREATE TABLE a(x);\nINSERT INTO a VALUES ('caf\xe9');\n"[..]), "UTF-8"),
+    ] {
+        let path = dir.join(name);
+        if let Some(bytes) = bytes {
+            std::fs::write(&path, bytes).unwrap();
+        }
+        let e = import(&mut s, &path, &dir.join("refused.sqlite")).expect_err(name);
+        assert_eq!(e.code(), "badFile", "{name}: {e} {}", e.data());
+        assert!(e.to_string().contains(says), "{name}: {e}");
+        assert_eq!(left(&dir, &["source.sqlite"]), Vec::<String>::new(), "{name}");
+    }
 }
 
 /// SQLite checks foreign keys only when asked, so a database can hold rows that reference
-/// nothing. Its dump, dbee's or the shell's, turns the check off (`PRAGMA foreign_keys=OFF`) and
-/// imports into a new file as it is, as the `sqlite3` shell imports it; the result says how many
-/// rows reference nothing.
+/// nothing. The shell's dump turns the check off (`PRAGMA foreign_keys=OFF`) and imports into a
+/// new file as it is, as the `sqlite3` shell imports it, and so does a copy of the file; the
+/// result says how many rows reference nothing.
 #[test]
 fn a_database_with_rows_that_reference_nothing_imports_into_a_new_file() {
     let sqlite3 = dbee_testkit::require_tool!(dbee_testkit::on_path("sqlite3"), "sqlite3");
@@ -283,18 +337,51 @@ fn a_database_with_rows_that_reference_nothing_imports_into_a_new_file() {
     let id =
         save(&mut s, ConnectionConfig { name: "damaged".into(), kind: DbKind::Sqlite, file: Some(src.clone()), ..ConnectionConfig::default() }, None);
     open(&mut s, json!({ "id": id }));
-    let ours = dir.join("dbee.sql");
-    s.run_blocking("database.export", json!({ "path": ours }), T).unwrap_or_else(|e| panic!("export: {e} {}", e.data()));
     let theirs = dir.join("shell.sql");
     shell_dump(&sqlite3, &src, &theirs);
     let original = content(&sqlite3, &src).0;
-    for (dump, name) in [(&ours, "from_dbee.sqlite"), (&theirs, "from_shell.sqlite")] {
-        let made = dir.join(name);
-        let r = import(&mut s, dump, &made).unwrap_or_else(|e| panic!("{}: {e} [{}] {}", dump.display(), e.code(), e.data()));
-        assert_eq!(content(&sqlite3, &made).0, original, "{}: the new file holds what the source holds", dump.display());
-        let said: Vec<&serde_json::Value> = r["warnings"].as_array().unwrap().iter().filter(|w| w["code"] == "foreignKeyDamagedInFile").collect();
-        assert_eq!(said.len(), 1, "{}: {r}", dump.display());
-        assert_eq!(said[0]["object"], "main.c", "{r}");
-        assert!(said[0]["message"].as_str().unwrap().starts_with("2 row(s) "), "{r}");
+    let made = dir.join("from_shell.sqlite");
+    let r = import(&mut s, &theirs, &made).unwrap_or_else(|e| panic!("{e} [{}] {}", e.code(), e.data()));
+    assert_eq!(content(&sqlite3, &made).0, original, "the new file holds what the source holds");
+    let said: Vec<&serde_json::Value> = r["warnings"].as_array().unwrap().iter().filter(|w| w["code"] == "foreignKeyDamagedInFile").collect();
+    assert_eq!(said.len(), 1, "{r}");
+    assert_eq!(said[0]["object"], "main.c", "{r}");
+    assert!(said[0]["message"].as_str().unwrap().starts_with("2 row(s) "), "{r}");
+}
+
+fn started(o: Result<Outcome, dbee_engine::EngineError>) -> JobId {
+    match o {
+        Ok(Outcome::Started(job)) => job,
+        other => panic!("not started: {other:?}"),
     }
+}
+
+/// A cancel while SQLite runs the file's statements stops it and leaves no file.
+#[test]
+fn a_cancelled_import_leaves_no_file() {
+    let sqlite3 = dbee_testkit::require_tool!(dbee_testkit::on_path("sqlite3"), "sqlite3");
+    let (mut s, src) = with_source(&sqlite3);
+    let dir = src.parent().unwrap().to_path_buf();
+    // Each statement commits on its own, so the run takes long enough to be cancelled.
+    let mut text = String::from("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);\n");
+    for i in 0..200_000 {
+        text.push_str(&format!("INSERT INTO t VALUES({i}, 'row {i} of a file that takes a while to import');\n"));
+    }
+    let path = dir.join("long.sql");
+    std::fs::write(&path, text).unwrap();
+    let made = dir.join("long.sqlite");
+    let job = started(s.execute("database.import", json!({ "path": path, "file": made })));
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let t = s.inspect()["transfers"][0].clone();
+        if t["bytes"].as_u64().is_some_and(|b| b > 0) {
+            break;
+        }
+        assert!(Instant::now() < deadline && !t.is_null(), "the import never got to the statements: {t}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    s.run_blocking("import.cancel", json!({ "job": job.0 }), T).unwrap();
+    let e = s.wait(job, T).unwrap_err();
+    assert_eq!(e.code(), "cancelled", "{e} {}", e.data());
+    assert_eq!(left(&dir, &["source.sqlite"]), Vec::<String>::new(), "no file, no part file");
 }

@@ -1,37 +1,43 @@
-//! `database.import` on SQLite into a new database file: the dump's statements run through
-//! dbee's own connection to the file ([`dbee_dump::exec`]), inside one `BEGIN IMMEDIATE`,
-//! checked by the SQLite dump allowlist. The file is made empty first, under a name nothing
-//! has, and removed again when the import fails or is cancelled, so a failed import leaves no
-//! file behind.
+//! `database.import` on SQLite into a new database file, by SQLite itself through its driver: a
+//! SQLite database file is copied with `VACUUM INTO` ([`Driver::copy_file`]); the text of a `.sql`
+//! file is run statement by statement, and what it made checked ([`Driver::run_file`]). The new
+//! file is written as a [`PartFile`] beside its name and moved there only when the import
+//! succeeded, so a failed or cancelled import leaves no file behind.
 
-use std::fs::OpenOptions;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use dbee_config::{ConnectionConfig, DbKind};
+use dbee_config::DbKind;
 use dbee_driver::transfer::{Progress, Step};
-use dbee_driver::{ApplyGate, Connection, Driver, Limits, Purpose, Target};
-use dbee_dump::exec::{self, Exec, SqliteFilter};
-use dbee_dump::inspect::{self, Inspected, Kind};
-use dbee_sql::dumpfilter::trailer::Maker;
+use dbee_driver::{Dangling, Driver, PartError, PartFile, Stopped};
+use dbee_dump::inspect;
 use serde_json::json;
 
-use super::MadeBy;
-use super::import::exec_failed;
-use super::inspect::{dump_incomplete, made_by, not_for, read_file};
+use super::DatabaseError;
+use super::inspect::{fits, made_by, not_for, read_failed};
 use crate::jobs::Stop;
-use crate::transfers::{TransferError, Warning, WarningCode, cancelled, db_failed};
+use crate::transfers::{TransferError, Warning, WarningCode, blocking, cancelled, db_failed, part_failed};
 use crate::{ConnectionId, EngineError, Json, Outcome, Session, Which};
 
 /// What the command decided, for the job.
 pub(super) struct NewFile {
     pub connection: ConnectionId,
-    /// The dump.
+    /// The file imported: a SQLite database, or a `.sql` file.
     pub path: PathBuf,
     /// The database file the import makes.
     pub file: PathBuf,
 }
+
+/// The largest `.sql` file imported here: SQLite reads the text of one from memory.
+const MAX_SQL: u64 = 1 << 30;
+
+/// How every SQLite database file starts.
+const SQLITE_HEADER: [u8; 16] = *b"SQLite format 3\0";
+
+/// How every gzip file starts.
+const GZIP: [u8; 2] = [0x1f, 0x8b];
 
 /// Starts the import job; the command answers `Started` at once.
 pub(super) fn start(s: &mut Session, plan: NewFile) -> Result<Outcome, EngineError> {
@@ -48,27 +54,136 @@ pub(super) fn start(s: &mut Session, plan: NewFile) -> Result<Outcome, EngineErr
     Ok(Outcome::Started(job))
 }
 
-async fn run(plan: NewFile, driver: Arc<dyn Driver>, allowed: Option<Vec<PathBuf>>, stop: &Stop, progress: &Progress) -> Result<Json, EngineError> {
-    let facts = read_file(&plan.path, inspect::inspect).await?;
-    let (maker, made_by) = check_file(&facts)?;
-    // What SQLite keeps beside a database file: one already there is someone else's, which the
-    // cleanup would remove and SQLite might read as the new file's journal.
+async fn run(plan: NewFile, driver: Arc<dyn Driver>, allowed: Option<Vec<PathBuf>>, stop: &Arc<Stop>, progress: &Arc<Progress>) -> Result<Json, EngineError> {
+    // What SQLite keeps beside a database file: one already there is someone else's, which SQLite
+    // might read as the new file's journal once the file has its name.
     if let Some(beside) = SIDE_FILES.iter().map(|suffix| side_file(&plan.file, suffix)).find(|f| std::fs::symlink_metadata(f).is_ok()) {
         let message = format!("dbee can't make {}: {} is already beside it.", plan.file.display(), beside.display());
         return Err(TransferError::File { path: beside, os: "the file exists".into() }.into_error(message));
     }
-    // Made here, empty, so a file that appeared since the command was given is never written to,
-    // nor removed by the cleanup.
-    if let Err(e) = OpenOptions::new().write(true).create_new(true).open(&plan.file) {
-        let message = format!("dbee can't make {}: {e}.", plan.file.display());
-        return Err(TransferError::File { path: plan.file.clone(), os: e.to_string() }.into_error(message));
+    let (file, dirs) = (plan.file.clone(), allowed.clone());
+    let part = blocking(move || PartFile::create(&file, false, dirs.as_deref())).await?.map_err(|e| not_made(&plan.file, e))?;
+    let dangling = match into_part(&plan, part.part_path(), driver.as_ref(), allowed.as_deref(), stop, progress).await {
+        Ok(dangling) => dangling,
+        Err(e) => {
+            progress.set_step(Some(Step::Cleaning));
+            let beside: Vec<PathBuf> = SIDE_FILES.iter().map(|suffix| side_file(part.part_path(), suffix)).collect();
+            // Dropped, the part file is removed; what SQLite kept beside it is the import's too.
+            drop(part);
+            for name in beside {
+                if let Err(e) = std::fs::remove_file(&name)
+                    && e.kind() != std::io::ErrorKind::NotFound
+                {
+                    log::warn!("a file beside a failed SQLite import's new file could not be removed: {}", e.kind());
+                }
+            }
+            return Err(e);
+        }
+    };
+    let file = blocking(move || part.finish()).await?.map_err(|e| not_made(&plan.file, e))?;
+    progress.bytes.store(std::fs::metadata(&plan.path).map(|m| m.len()).unwrap_or(0), Ordering::Relaxed);
+    let warnings: Vec<Warning> = dangling.iter().map(dangling_warning).collect();
+    Ok(json!({ "database": Json::Null, "file": file, "path": plan.path, "warnings": warnings, "tool": Json::Null }))
+}
+
+/// Makes the new database in `part` from the file of `plan`: a copy of a SQLite database file, or
+/// what the text of a `.sql` file makes, checked; the rows that reference nothing, if any.
+async fn into_part(
+    plan: &NewFile,
+    part: &Path,
+    driver: &dyn Driver,
+    allowed: Option<&[PathBuf]>,
+    stop: &Arc<Stop>,
+    progress: &Arc<Progress>,
+) -> Result<Option<Dangling>, EngineError> {
+    let asked = Arc::clone(stop);
+    let stopped: Stopped = Arc::new(move || asked.is_set());
+    let path = plan.path.clone();
+    if blocking(move || is_database(&path)).await?.map_err(|e| read_failed(plan.path.clone(), e.to_string()))? {
+        let copied = driver.copy_file(&plan.path, part, allowed, stopped).await;
+        return if stop.is_set() { Err(cancelled()) } else { copied.map(|()| None).map_err(|e| db_failed(&e)) };
     }
-    let ran = into_file(&plan, maker, made_by, driver, allowed, stop, progress).await;
-    if ran.is_err() {
-        progress.set_step(Some(Step::Cleaning));
-        remove(&plan.file);
+    let path = plan.path.clone();
+    let (text, facts) = blocking(move || {
+        let text = read_sql(&path)?;
+        let facts = inspect::inspect_reader(text.as_bytes()).map_err(|os| read_failed(path, os))?;
+        Ok::<_, EngineError>((text, facts))
+    })
+    .await??;
+    if !fits(facts.kind, DbKind::Sqlite) {
+        return Err(not_for(facts.kind, DbKind::Sqlite));
     }
-    ran
+    let ran = driver.run_file(part, text, allowed, Arc::clone(progress), stopped).await;
+    if stop.is_set() {
+        return Err(cancelled());
+    }
+    let ran = ran.map_err(|e| db_failed(&e))?;
+    if ran.unfinished {
+        return Err(DatabaseError::DumpIncomplete { made_by: made_by(&facts) }
+            .into_error("The file ends inside a transaction it began (its COMMIT is missing), so it was cut short; nothing was imported."));
+    }
+    if let Some(why) = ran.damaged {
+        return Err(bad_file(&plan.path, format!("the database it made does not pass SQLite's check ({why}), so nothing was imported")));
+    }
+    Ok(ran.dangling)
+}
+
+/// Whether the file at `path` is a SQLite database: it starts as one does.
+fn is_database(path: &Path) -> std::io::Result<bool> {
+    let mut head = [0u8; SQLITE_HEADER.len()];
+    match std::fs::File::open(path)?.read_exact(&mut head) {
+        Ok(()) => Ok(head == SQLITE_HEADER),
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// The text of the `.sql` file at `path`, read whole into memory that is asked for without
+/// aborting when there is too little, with room for one byte more; or why it cannot be imported
+/// here: larger than [`MAX_SQL`], compressed, a NUL in it, or not UTF-8.
+fn read_sql(path: &Path) -> Result<String, EngineError> {
+    let failed = |e: std::io::Error| read_failed(path.to_owned(), e.to_string());
+    let too_large = || bad_file(path, "it is larger than 1 GiB, too large to import here; run it with the sqlite3 shell");
+    let limit = usize::try_from(MAX_SQL).unwrap_or(usize::MAX);
+    let file = std::fs::File::open(path).map_err(failed)?;
+    let size = usize::try_from(file.metadata().map_err(failed)?.len()).unwrap_or(usize::MAX);
+    if size > limit {
+        return Err(too_large());
+    }
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(size.saturating_add(1)).map_err(|_| bad_file(path, "there is not enough memory to read it"))?;
+    // A file that grew since is read no further than the limit allows.
+    file.take(MAX_SQL.saturating_add(1)).read_to_end(&mut bytes).map_err(failed)?;
+    if bytes.len() > limit {
+        return Err(too_large());
+    }
+    if bytes.starts_with(&GZIP) {
+        return Err(bad_file(path, "it is compressed (gzip): unpack it first, then import the .sql file"));
+    }
+    if let Some(at) = bytes.iter().position(|b| *b == 0) {
+        return Err(bad_file(path, format!("it holds a NUL byte (byte {at}), which SQL text does not")));
+    }
+    String::from_utf8(bytes)
+        .map_err(|e| bad_file(path, format!("it is not UTF-8 text (byte {} is not), and SQLite reads a .sql file as UTF-8", e.utf8_error().valid_up_to())))
+}
+
+/// `badFile`: the file at `path` cannot be imported here, because `why`.
+fn bad_file(path: &Path, why: impl Into<String>) -> EngineError {
+    let why = why.into();
+    let message = format!("dbee can't import {}: {why}.", path.display());
+    TransferError::BadFile { path: path.to_owned(), row: None, line: None, message: why, cut: None }.into_error(message)
+}
+
+/// The error of making the new file `file`: one there already is a `file` error, as a taken name
+/// is never replaced; the rest as an export's part file says them.
+fn not_made(file: &Path, e: PartError) -> EngineError {
+    match e {
+        PartError::Exists(at) => {
+            let message = format!("dbee can't make {}: a file is there already.", at.display());
+            TransferError::File { path: at, os: "the file exists".into() }.into_error(message)
+        }
+        other => part_failed(file, other),
+    }
 }
 
 /// The files SQLite keeps beside a database file, by the suffix of their names.
@@ -81,105 +196,16 @@ fn side_file(file: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(name)
 }
 
-/// Removes the new database file and what SQLite kept beside it (none was there before the
-/// import started).
-fn remove(file: &Path) {
-    for name in std::iter::once(file.to_path_buf()).chain(SIDE_FILES.iter().map(|suffix| side_file(file, suffix))) {
-        match std::fs::remove_file(&name) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => log::warn!("the new file of a failed SQLite import could not be removed: {}", e.kind()),
-        }
-    }
-}
-
-/// The trailer the file must end with and the tool that made it, or why it cannot be imported
-/// into SQLite.
-pub(super) fn check_file(facts: &Inspected) -> Result<(Maker, MadeBy), EngineError> {
-    let made_by = made_by(facts);
-    if facts.data_only && matches!(facts.kind, Kind::SqliteSql | Kind::Sql) {
-        return Err(super::import::rows_only(facts));
-    }
-    match facts.kind {
-        Kind::SqliteSql => {}
-        other => return Err(not_for(other, DbKind::Sqlite)),
-    }
-    let Some(maker) = facts.maker().filter(|_| facts.complete == Some(true)) else {
-        return Err(dump_incomplete(facts));
-    };
-    Ok((maker, made_by))
-}
-
-async fn into_file(
-    plan: &NewFile,
-    maker: Maker,
-    made_by: MadeBy,
-    driver: Arc<dyn Driver>,
-    allowed: Option<Vec<PathBuf>>,
-    stop: &Stop,
-    progress: &Progress,
-) -> Result<Json, EngineError> {
-    let config = ConnectionConfig { name: "import".into(), kind: DbKind::Sqlite, file: Some(plan.file.clone()), ..ConnectionConfig::default() };
-    let target =
-        Target { config: &config, password: None, tunnel: None, purpose: Purpose::Transfer, create_file: false, allowed_dirs: allowed.as_deref() };
-    if stop.is_set() {
-        return Err(cancelled());
-    }
-    let conn = driver.connect(target).await.map_err(|e| db_failed(&e))?;
-    // A dump turns the foreign-key check off (`PRAGMA foreign_keys=OFF`, which the allowlist
-    // takes as framing): its rows go in as the database had them, those that reference nothing
-    // among them, as the `sqlite3` shell loads them. Outside a transaction, before the run's.
-    if let Err(e) = conn.import_statement(b"PRAGMA foreign_keys = OFF").await {
-        conn.close().await;
-        return Err(db_failed(&e));
-    }
-    let mut filter = SqliteFilter;
-    let gate = ApplyGate::default();
-    let running = exec::run(Exec { conn: conn.as_ref(), file: &plan.path, maker, filter: &mut filter, progress, gate: &gate });
-    let ran = super::ran_until_ended(running, stop, &gate, conn.as_ref()).await;
-    let done = match ran {
-        Ok(done) => done,
-        Err(e) => {
-            conn.close().await;
-            return Err(exec_failed(e, &plan.path, made_by));
-        }
-    };
-    progress.bytes.store(std::fs::metadata(&plan.path).map(|m| m.len()).unwrap_or(0), Ordering::Relaxed);
-    let warnings: Vec<Warning> = dangling(conn.as_ref()).await.into_iter().collect();
-    Ok(json!({
-        "database": Json::Null,
-        "file": plan.file,
-        "path": plan.path,
-        "statements": done.statements,
-        "rows": done.rows,
-        "warnings": warnings,
-        "tool": Json::Null,
-    }))
-}
-
-/// The `foreignKeyDamagedInFile` warning of the new file when rows of it reference nothing
-/// through their foreign keys: how many, and the first one's table and parent. `None` when every
-/// row references something, or when the check could not be read (the import is done either way).
-async fn dangling(conn: &dyn Connection) -> Option<Warning> {
-    let limits = Limits { max_rows: 1, max_bytes: 64 * 1024 };
-    let sql = "SELECT count(*), (SELECT \"table\" FROM pragma_foreign_key_check LIMIT 1), \
-               (SELECT parent FROM pragma_foreign_key_check LIMIT 1) FROM pragma_foreign_key_check";
-    let r = match conn.run_untyped(sql, limits).await {
-        Ok(r) => r,
-        Err(e) => {
-            log::warn!("the new file's foreign keys could not be checked: {e}");
-            return None;
-        }
-    };
-    let mut row = r.rows.into_iter().next()?.into_iter();
-    let count = row.next().flatten().filter(|n| n != "0")?;
-    let (table, parent) = (row.next().flatten().unwrap_or_default(), row.next().flatten().unwrap_or_default());
-    Some(Warning {
+/// The `foreignKeyDamagedInFile` warning of rows of the new file that reference nothing through
+/// their foreign keys: how many, and the first one's table and parent.
+fn dangling_warning(d: &Dangling) -> Warning {
+    Warning {
         code: WarningCode::ForeignKeyDamagedInFile,
-        object: Some(format!("main.{table}")),
+        object: Some(format!("main.{}", d.table)),
         message: format!(
-            "{count} row(s) of the file's tables reference nothing through their foreign keys (first: {table} \u{2192} {parent}); \
-             they were imported as the file has them."
+            "{} row(s) of the file's tables reference nothing through their foreign keys (first: {} \u{2192} {}); they were imported as \
+             the file has them.",
+            d.rows, d.table, d.parent
         ),
-    })
+    }
 }

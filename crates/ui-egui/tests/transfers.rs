@@ -1172,9 +1172,9 @@ fn the_database_choice_exports_the_picked_database_for_real() {
     assert!(text.contains("'customer1@example.com'") && text.contains("'customer300@example.com'"), "every row");
 }
 
-/// Unarmed, dbee's own SQLite dump through Export Database… of a small database of the test's
-/// own: the file builds its tables, index and view with every row in the sqlite3 shell's form, and
-/// ends with its COMMIT and the line of a complete dump.
+/// Unarmed, Export Database… of a small SQLite database of the test's own: no tool, nothing to
+/// choose but FILE, which ends in `.sqlite`, and a line that says the file is a copy; the file is
+/// a database that holds the same tables, rows and view.
 #[test]
 fn a_sqlite_database_exports_for_real_from_the_dialog() {
     let _db = dbee_testkit::require_testdb!();
@@ -1185,52 +1185,24 @@ fn a_sqlite_database_exports_for_real_from_the_dialog() {
     menu(&mut ui, "File", "database.export");
     ui.until("the database export's dialog", |ui| ui.tag("dialog-file").is_some());
     assert!(ui.tag("dialog-tool").is_none(), "no tool on SQLite");
-    let path = ui.home.home.join("seed-real.sql");
+    for id in ["dialog-what", "dialog-scope", "dialog-format", "dialog-tables-count"] {
+        assert!(ui.tag(id).is_none(), "{id}: nothing to choose on SQLite");
+    }
+    assert_eq!(ui.value("dialog-sqlite-copy"), json!("The file is a copy of the whole database, made by SQLite."));
+    let named = ui.value("dialog-file");
+    assert!(named.as_str().is_some_and(|f| f.ends_with(".sqlite")), "{named}");
+    let path = ui.home.home.join("copy.sqlite");
     type_file(&mut ui, &path);
     ui.click("dialog-ok");
     ui.until("the notice", |ui| ui.tag("notice").is_some());
     let said = ui.value("notice");
-    assert!(said.as_str().is_some_and(|s| s.starts_with("Exported ") && s.ends_with(" to seed-real.sql.")), "{said}");
-    let text = std::fs::read_to_string(&path).unwrap();
-    assert!(
-        text.contains("CREATE TABLE customers") && text.contains("CREATE INDEX orders_customer") && text.contains("CREATE VIEW big_orders"),
-        "the tables, the index, the view"
-    );
-    assert!(text.contains("'Customer 1'") && text.contains("'Customer 300'") && text.contains("zoë@example.com"), "every row");
-    assert!(
-        text.ends_with("COMMIT;\n-- dbee SQLite dump complete\n"),
-        "the file ends as a complete dump does: {:?}",
-        &text[text.len().saturating_sub(80)..]
-    );
-}
-
-/// Unarmed, SCOPE TABLES on a SQLite database with only `customers` ticked: the file makes
-/// `customers` with every row, and neither `orders`, its index nor the view, and ends as a
-/// complete dump does.
-#[test]
-fn a_sqlite_export_of_ticked_tables_writes_only_them_for_real() {
-    let _db = dbee_testkit::require_testdb!();
-    let mut ui = Ui::fresh(egui::vec2(1400.0, 900.0));
-    let file = small_sqlite(&ui.home.home.join("files"));
-    ui.execute("connection.openFile", json!({ "path": file }));
-    ui.until("the workspace", |ui| ui.inspect()["screen"] == "workspace");
-    menu(&mut ui, "File", "database.export");
-    ui.until("the database export's dialog", |ui| ui.tag("dialog-file").is_some());
-    ui.click("dialog-scope-tables");
-    ui.frame();
-    let customers = drawn_tables(&mut ui).into_iter().find(|t| t.ends_with("customers")).expect("customers listed");
-    ui.click(&format!("dialog-tables-row-{customers}"));
-    ui.frame();
-    assert!(ui.value("dialog-tables-count").as_str().is_some_and(|c| c.starts_with("1 of ")), "one ticked");
-    let path = ui.home.home.join("ticked.sql");
-    type_file(&mut ui, &path);
-    ui.until("EXPORT on", |ui| enabled(ui, "dialog-ok"));
-    ui.click("dialog-ok");
-    ui.until("the notice", |ui| ui.tag("notice").is_some());
-    let text = std::fs::read_to_string(&path).unwrap();
-    assert!(text.contains("CREATE TABLE customers") && text.contains("'Customer 300'"), "customers and its rows");
-    assert!(!text.contains("orders"), "nothing of orders, its index or the view:\n{}", &text[..text.len().min(600)]);
-    assert!(text.ends_with("COMMIT;\n-- dbee SQLite dump complete\n"), "{:?}", &text[text.len().saturating_sub(80)..]);
+    assert!(said.as_str().is_some_and(|s| s.starts_with("Exported ") && s.ends_with(" to copy.sqlite.")), "{said}");
+    let copy = rusqlite::Connection::open(&path).unwrap();
+    let count = |sql: &str| copy.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+    assert_eq!((count("SELECT count(*) FROM customers"), count("SELECT count(*) FROM orders")), (300, 600), "every row");
+    assert_eq!(count("SELECT count(*) FROM big_orders"), count("SELECT count(*) FROM orders WHERE total > 500"), "the view");
+    let email: String = copy.query_row("SELECT email FROM customers WHERE id = 7", [], |r| r.get(0)).unwrap();
+    assert_eq!(email, "zoë@example.com");
 }
 
 /// A small SQLite database of the test's own, `dir/small.sqlite`: `customers` (300 rows, `Customer
@@ -2428,12 +2400,13 @@ fn a_file_of_rows_only_is_refused_as_a_new_database_in_its_words() {
     assert!(no_database(db, &name), "no database made");
 }
 
-/// Unarmed, SQLite: a small database of the test's own exported by Export Database…, then
-/// imported by Import Database… into a new file; OPEN opens that file
-/// (`connection.openDatabase`), and it holds the same rows, its view reading them as before.
+/// Unarmed, SQLite: the `sqlite3` shell's dump of a small database of the test's own, imported by
+/// Import Database… into a new file; OPEN opens that file (`connection.openDatabase`), and it
+/// holds the same rows, its view reading them as before.
 #[test]
 fn a_sqlite_dump_imports_into_a_new_file_and_opens_it() {
     let _db = dbee_testkit::require_testdb!();
+    let sqlite3 = dbee_testkit::require_tool!(dbee_testkit::on_path("sqlite3"), "sqlite3");
     let mut ui = Ui::fresh(egui::vec2(1400.0, 900.0));
     let file = small_sqlite(&ui.home.home.join("files"));
     ui.execute("connection.openFile", json!({ "path": file }));
@@ -2442,13 +2415,10 @@ fn a_sqlite_dump_imports_into_a_new_file_and_opens_it() {
     query_on(&mut ui, sql);
     let seed = cells(&mut ui, 1, 5);
     assert_eq!(seed[0][0], "300", "the small database's rows: {seed:?}");
-    menu(&mut ui, "File", "database.export");
-    ui.until("the database export's dialog", |ui| ui.tag("dialog-file").is_some());
     let dump = ui.home.home.join("seed.sql");
-    type_file(&mut ui, &dump);
-    ui.click("dialog-ok");
-    let exported = |ui: &mut Ui| ui.tag("notice").is_some_and(|n| n["value"].as_str().is_some_and(|s| s.starts_with("Exported")));
-    ui.until("the export's notice", exported);
+    let out = std::process::Command::new(&sqlite3).arg(&file).arg(".dump").output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    std::fs::write(&dump, out.stdout).unwrap();
     import_file(&mut ui, &dump);
     assert_eq!(ui.value("dialog-file-facts"), json!("Plain SQL for SQLite."));
     ui.until("NEW FILE", |ui| ui.tag("dialog-target-file").is_some());

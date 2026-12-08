@@ -1,15 +1,19 @@
 //! SQLite behind the driver interface: [`SqliteDriver`], and the traits on [`SqliteConnection`]
 //! and [`Canceller`], each method forwarding to the connection's own.
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use dbee_config::DbKind;
 use dbee_core::{Catalog, ResultSet, TableRef, TableStructure};
-use dbee_driver::transfer::{RowsOut, StatementDone, StreamEnd};
-use dbee_driver::{ApplyError, ApplyGate, BoxFuture, Cancel, Connection, DbFuture, Driver, Limits, ServerInfo, Target, TransactionState};
+use dbee_driver::transfer::{Progress, RowsOut, StatementDone, StreamEnd};
+use dbee_driver::{
+    ApplyError, ApplyGate, BoxFuture, Cancel, Connection, DbFuture, Driver, FileRan, Limits, ServerInfo, Stopped, Target, TransactionState,
+};
 use dbee_sql::Dialect;
 
 use crate::connect::{self, Canceller, SqliteConnection};
+use crate::whole;
 
 /// The SQLite driver: a database file on this machine.
 #[derive(Debug, Clone, Copy, Default)]
@@ -25,6 +29,23 @@ impl Driver for SqliteDriver {
             let conn: Arc<dyn Connection> = Arc::new(connect::connect(target).await?);
             Ok(conn)
         })
+    }
+
+    fn copy_file<'a>(&'a self, from: &'a Path, to: &'a Path, allowed_dirs: Option<&'a [PathBuf]>, stopped: Stopped) -> DbFuture<'a, ()> {
+        let (from, to, allowed) = (from.to_owned(), to.to_owned(), allowed_dirs.map(<[PathBuf]>::to_vec));
+        Box::pin(whole::on_blocking_thread(move || whole::copy(&from, &to, allowed.as_deref(), stopped)))
+    }
+
+    fn run_file<'a>(
+        &'a self,
+        file: &'a Path,
+        sql: String,
+        allowed_dirs: Option<&'a [PathBuf]>,
+        progress: Arc<Progress>,
+        stopped: Stopped,
+    ) -> DbFuture<'a, FileRan> {
+        let (file, allowed) = (file.to_owned(), allowed_dirs.map(<[PathBuf]>::to_vec));
+        Box::pin(whole::on_blocking_thread(move || whole::run(&file, sql, allowed.as_deref(), &progress, &stopped)))
     }
 }
 

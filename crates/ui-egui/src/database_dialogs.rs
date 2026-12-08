@@ -10,7 +10,8 @@
 //! pg_dump 18.7 (/usr/lib/postgresql/18/bin).`, under it the state's `tlsNote` in grey when it has
 //! one (MySQL and MariaDB through SSH under verify-full: what the tool checks), and `The file will
 //! need PostgreSQL tools 17 or newer to read it.` when the dialog data says `needsTool17`. SQLite
-//! has no tool and no FORMAT.
+//! has no tool, and neither WHAT, SCOPE nor FORMAT: a line says the file is a copy of the whole
+//! database, which SQLite makes (`VACUUM INTO`), and FILE ends in `.sqlite`.
 //!
 //! Without a fitting tool the tool block stands in the tool line's place: what
 //! is needed and for which server, what was found and why each does not fit, how to install the
@@ -38,8 +39,8 @@
 //! `dialog-install` (value: the line), `dialog-install-note` (value: the repository and conflict
 //! lines), `dialog-copy-install`, `dialog-look-again`, `dialog-choose-tool`, `dialog-tool-change` and
 //! `dialog-tool-search-again` (a picked tool), `dialog-tool-pick-refused` (value: why `database.setTool`
-//! refused the pick), `dialog-sandboxed` (value: the line),
-//! `dialog-ok`, `dialog-cancel`.
+//! refused the pick), `dialog-sandboxed` (value: the line), `dialog-sqlite-copy` (SQLite: value
+//! the line), `dialog-ok`, `dialog-cancel`.
 
 use std::path::{Path, PathBuf};
 
@@ -76,6 +77,8 @@ const SQL_HOVER: &str = "Plain SQL (.sql): readable, imported whole.";
 const KEEP_OWNERS_HOVER: &str = "Off: the file makes no owners and no GRANTs, so it imports anywhere. On: for a backup going back to this server.";
 /// The line under the list when every table is ticked.
 const ONLY_TABLES: &str = "Only tables: views, functions and other objects are left out.";
+/// What a SQLite database's export writes, in the place of WHAT and SCOPE.
+const SQLITE_COPY: &str = "The file is a copy of the whole database, made by SQLite.";
 /// The line under the tool line when the tool is 17 or newer.
 /// Why EXPORT is off while a MySQL or MariaDB connection without a default database has none chosen.
 const CHOOSE_DATABASE: &str = "Choose the database to export.";
@@ -97,7 +100,7 @@ const FOUND_LINES: usize = 3;
 /// The tool, as the dialog knows it this frame.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Tool {
-    /// SQLite: dbee writes the file itself.
+    /// SQLite: SQLite copies the file itself.
     None,
     /// `database.findTools` runs (or has not run yet).
     Asking,
@@ -259,6 +262,11 @@ impl DatabaseForm {
         self.kind == Some(DbKind::Postgres)
     }
 
+    /// SQLite: the file is a copy of the whole database, with nothing to choose.
+    fn sqlite(&self) -> bool {
+        self.kind == Some(DbKind::Sqlite)
+    }
+
     /// The connection's id the commands name.
     pub(crate) fn connection(&self) -> &Json {
         &self.connection
@@ -292,7 +300,11 @@ impl DatabaseForm {
         if self.file.typed {
             return;
         }
-        let ext = if self.postgres() && self.archive { "dump" } else { "sql" };
+        let ext = match self.kind {
+            Some(DbKind::Sqlite) => "sqlite",
+            Some(DbKind::Postgres) if self.archive => "dump",
+            _ => "sql",
+        };
         self.file.text = tilde(&self.folder.join(format!("{}.{ext}", self.suggested)).display().to_string());
         self.file.forget();
     }
@@ -303,7 +315,10 @@ impl DatabaseForm {
             return Err(CHOOSE_DATABASE);
         }
         let path = self.file.whole()?;
-        let mut params = json!({ "connection": self.connection, "path": path, "what": self.what, "force": self.file.there() });
+        let mut params = json!({ "connection": self.connection, "path": path, "force": self.file.there() });
+        if !self.sqlite() {
+            params["what"] = json!(self.what);
+        }
         if matches!(self.kind, Some(DbKind::MySql | DbKind::MariaDb)) {
             params["database"] = json!(self.database);
         }
@@ -353,8 +368,11 @@ impl DatabaseForm {
     fn ask(&self) -> Ask {
         let path = self.file.path();
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let (words, ext): (&str, &'static [&'static str]) =
-            if self.postgres() && self.archive { ("PostgreSQL archive", &["dump"]) } else { ("SQL", &["sql"]) };
+        let (words, ext): (&str, &'static [&'static str]) = match self.kind {
+            Some(DbKind::Sqlite) => ("SQLite", &["sqlite", "db"]),
+            Some(DbKind::Postgres) if self.archive => ("PostgreSQL archive", &["dump"]),
+            _ => ("SQL", &["sql"]),
+        };
         Ask {
             title: "Export database to",
             wanted: Wanted::Save { name },
@@ -842,56 +860,62 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut DatabaseForm, tool: &Tool, pi
                 ui.add_space(DIALOG_BODY_GAP);
             }
             let before = (form.what, form.whole, form.archive, form.picked().len());
-            label(ui, "What", |_| {});
-            let mut what = form.what;
-            let seg = Segmented::caps(&mut what, &WHAT).show(ui);
-            tags.tag_value("dialog-what", &seg.row, form.what);
-            // The keyboard starts on the chosen WHAT.
-            if crate::export_dialog::first_focus(ui, &mut form.focused)
-                && let Some(r) = WHAT.iter().position(|(w, _)| *w == form.what).and_then(|i| seg.segments.get(i))
-            {
-                r.request_focus();
-            }
-            for ((w, _), r) in WHAT.iter().zip(&seg.segments) {
-                let r = match *w {
-                    "structure" => r.clone().hint(STRUCTURE_HOVER),
-                    "data" => r.clone().hint(DATA_HOVER),
-                    _ => r.clone(),
-                };
-                tags.tag(&format!("dialog-what-{w}"), &r);
-            }
-            form.what = what;
-            ui.add_space(DIALOG_BODY_GAP);
-            ui.horizontal_top(|ui| {
-                ui.spacing_mut().item_spacing.x = PAIR_GAP;
-                ui.vertical(|ui| {
-                    ui.set_max_width(SCOPE_W);
-                    ui.spacing_mut().item_spacing.y = 0.0;
-                    label(ui, "Scope", |_| {});
-                    let mut scope = if form.whole { "whole" } else { "tables" };
-                    let seg = Segmented::caps(&mut scope, &SCOPE).show(ui);
-                    tags.tag_value("dialog-scope", &seg.row, if form.whole { "whole" } else { "tables" });
-                    for ((s, _), r) in SCOPE.iter().zip(&seg.segments) {
-                        tags.tag(&format!("dialog-scope-{s}"), r);
-                    }
-                    form.whole = scope == "whole";
-                });
-                if form.postgres() {
-                    ui.vertical(|ui| {
-                        ui.set_max_width(FORMAT_W);
-                        ui.spacing_mut().item_spacing.y = 0.0;
-                        label(ui, "Format", |_| {});
-                        let mut format = if form.archive { "archive" } else { "sql" };
-                        let seg = Segmented::caps(&mut format, &FORMAT).show(ui);
-                        tags.tag_value("dialog-format", &seg.row, if form.archive { "archive" } else { "sql" });
-                        for ((f, _), r) in FORMAT.iter().zip(&seg.segments) {
-                            let r = r.clone().hint(if *f == "archive" { ARCHIVE_HOVER } else { SQL_HOVER });
-                            tags.tag(&format!("dialog-format-{f}"), &r);
-                        }
-                        form.archive = format == "archive";
-                    });
+            if form.sqlite() {
+                let r = ui.add(egui::Label::new(Text::Small.rich(SQLITE_COPY).color(t.text_muted)).wrap());
+                tags.tag_value("dialog-sqlite-copy", &r, SQLITE_COPY);
+                ui.add_space(DIALOG_BODY_GAP);
+            } else {
+                label(ui, "What", |_| {});
+                let mut what = form.what;
+                let seg = Segmented::caps(&mut what, &WHAT).show(ui);
+                tags.tag_value("dialog-what", &seg.row, form.what);
+                // The keyboard starts on the chosen WHAT.
+                if crate::export_dialog::first_focus(ui, &mut form.focused)
+                    && let Some(r) = WHAT.iter().position(|(w, _)| *w == form.what).and_then(|i| seg.segments.get(i))
+                {
+                    r.request_focus();
                 }
-            });
+                for ((w, _), r) in WHAT.iter().zip(&seg.segments) {
+                    let r = match *w {
+                        "structure" => r.clone().hint(STRUCTURE_HOVER),
+                        "data" => r.clone().hint(DATA_HOVER),
+                        _ => r.clone(),
+                    };
+                    tags.tag(&format!("dialog-what-{w}"), &r);
+                }
+                form.what = what;
+                ui.add_space(DIALOG_BODY_GAP);
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = PAIR_GAP;
+                    ui.vertical(|ui| {
+                        ui.set_max_width(SCOPE_W);
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        label(ui, "Scope", |_| {});
+                        let mut scope = if form.whole { "whole" } else { "tables" };
+                        let seg = Segmented::caps(&mut scope, &SCOPE).show(ui);
+                        tags.tag_value("dialog-scope", &seg.row, if form.whole { "whole" } else { "tables" });
+                        for ((s, _), r) in SCOPE.iter().zip(&seg.segments) {
+                            tags.tag(&format!("dialog-scope-{s}"), r);
+                        }
+                        form.whole = scope == "whole";
+                    });
+                    if form.postgres() {
+                        ui.vertical(|ui| {
+                            ui.set_max_width(FORMAT_W);
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            label(ui, "Format", |_| {});
+                            let mut format = if form.archive { "archive" } else { "sql" };
+                            let seg = Segmented::caps(&mut format, &FORMAT).show(ui);
+                            tags.tag_value("dialog-format", &seg.row, if form.archive { "archive" } else { "sql" });
+                            for ((f, _), r) in FORMAT.iter().zip(&seg.segments) {
+                                let r = r.clone().hint(if *f == "archive" { ARCHIVE_HOVER } else { SQL_HOVER });
+                                tags.tag(&format!("dialog-format-{f}"), &r);
+                            }
+                            form.archive = format == "archive";
+                        });
+                    }
+                });
+            }
             if let Some(why) = &unfit {
                 ui.add_space(FIELD_GAP);
                 let r = ui.add(egui::Label::new(Text::Small.rich(why.as_str()).color(t.danger)).wrap());
@@ -1037,7 +1061,7 @@ mod tests {
             "shop",
             None,
         );
-        assert_eq!(name(&sqlite), "shop-2026-12-05-1432.sql", "SQLite: SQL");
+        assert_eq!(name(&sqlite), "shop-2026-12-05-1432.sqlite", "SQLite: a database file");
         let unnamed = DatabaseForm::new(&data(), Some(DbKind::Postgres), ("Shop live", ""), "", None);
         assert_eq!(name(&unnamed), "shop.dump", "no suggested name: the database's");
     }
@@ -1062,6 +1086,18 @@ mod tests {
         assert!(p.get("database").is_none(), "PostgreSQL: the connection's database");
         form.file.text = home.home.join("nowhere").join("x.sql").display().to_string();
         assert_eq!(form.params(), Err(crate::export_dialog::NO_FOLDER));
+    }
+
+    /// SQLite exports a copy of the whole file: the params choose nothing but the file.
+    #[test]
+    fn a_sqlite_export_names_only_the_file() {
+        let home = dbee_testkit::temp_home(None, None);
+        let d = json!({ "connection": 1, "database": null, "folder": "/tmp/x", "tables": [{ "schema": "main", "table": "t" }] });
+        let mut form = DatabaseForm::new(&d, Some(DbKind::Sqlite), ("shop.sqlite", ""), "shop", None);
+        form.file.text = home.home.join("shop.sqlite").display().to_string();
+        let p = form.params().unwrap();
+        assert_eq!(p, json!({ "connection": 1, "path": home.home.join("shop.sqlite"), "force": false }));
+        assert_eq!(form.ask().filters, vec![("SQLite".to_owned(), &["sqlite", "db"][..])]);
     }
 
     /// MySQL or MariaDB without a default database: the data names none and lists the server's

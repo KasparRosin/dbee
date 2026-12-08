@@ -3,7 +3,7 @@
 
 use std::future::Future;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -21,7 +21,7 @@ pub struct SchemaEntry {
     pub sql: String,
 }
 
-use crate::transfer::{BytesIn, RowsOut, StatementDone, StreamEnd};
+use crate::transfer::{BytesIn, Progress, RowsOut, StatementDone, StreamEnd};
 use crate::{ApplyError, ApplyGate, DbError};
 
 /// What every driver call returns: a future that fails with a [`DbError`].
@@ -232,6 +232,64 @@ pub trait Driver: Send + Sync + 'static {
     fn list_connection<'a>(&'a self, _target: Target<'a>) -> DbFuture<'a, Option<Arc<dyn Connection>>> {
         Box::pin(async { Ok(None) })
     }
+
+    /// SQLite only; other drivers refuse. Copies the database in the file `from` into `to`, a
+    /// file that is empty or not there yet, with SQLite's own `VACUUM INTO`, through a connection
+    /// of its own that opens `from` read-only as [`Driver::connect`] opens a file and may attach
+    /// no file but `to`. The copy holds what was committed in `from` when it started, with the
+    /// rowids, `sqlite_sequence`, `sqlite_stat1` and the header's settings; SQLite carries no WAL
+    /// mode over and does not sync the copy. `allowed_dirs` as in [`Target`]. `stopped` is asked
+    /// while it runs: once it answers `true` the copy ends in [`DbError::Cancelled`], and what it
+    /// wrote into `to` is the caller's to remove.
+    fn copy_file<'a>(&'a self, _from: &'a Path, _to: &'a Path, _allowed_dirs: Option<&'a [PathBuf]>, _stopped: Stopped) -> DbFuture<'a, ()> {
+        Box::pin(async { Err(DbError::Other("only SQLite copies a database file".into())) })
+    }
+
+    /// SQLite only; other drivers refuse. Makes the database in `file`, a new empty file, from
+    /// `sql`, the text of a `.sql` file (no NUL in it), run by SQLite itself statement by
+    /// statement on a connection of its own, which may attach and detach no file, load no
+    /// extension and move none of SQLite's own files; anything else the text does, it does to
+    /// `file`, its schema table included. Each statement's length is added to `progress.bytes`
+    /// as it is run. Then the file is closed, opened again as [`Driver::connect`] opens a file
+    /// and checked by SQLite (`PRAGMA integrity_check`, `PRAGMA foreign_key_check`): what the
+    /// checks found is in the answer. The first statement SQLite refuses ends it in its error;
+    /// `stopped` is asked as it runs and ends it in [`DbError::Cancelled`]. A file it failed on
+    /// is the caller's to remove.
+    fn run_file<'a>(
+        &'a self,
+        _file: &'a Path,
+        _sql: String,
+        _allowed_dirs: Option<&'a [PathBuf]>,
+        _progress: Arc<Progress>,
+        _stopped: Stopped,
+    ) -> DbFuture<'a, FileRan> {
+        Box::pin(async { Err(DbError::Other("only SQLite runs a .sql file itself".into())) })
+    }
+}
+
+/// Asked while a long driver call runs: `true` stops it.
+pub type Stopped = Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// What [`Driver::run_file`] made of a `.sql` file.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FileRan {
+    /// The text ended inside a transaction it began (its `COMMIT` missing, as in a file cut
+    /// short): closing the file rolled that transaction back, and nothing was checked.
+    pub unfinished: bool,
+    /// Why the database the text made does not pass SQLite's check: it does not open again as a
+    /// database, or `PRAGMA integrity_check`'s first line. `None` when it passes.
+    pub damaged: Option<String>,
+    /// Rows whose foreign keys reference nothing, if any.
+    pub dangling: Option<Dangling>,
+}
+
+/// Rows whose foreign keys reference nothing (`PRAGMA foreign_key_check`): how many, and the
+/// first one's table and the table it references.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Dangling {
+    pub rows: u64,
+    pub table: String,
+    pub parent: String,
 }
 
 /// An open connection. Operations on it never interleave; dropping the last handle closes it.

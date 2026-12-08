@@ -10,9 +10,7 @@ use std::time::Duration;
 use dbee_driver::{CONNECT_TIMEOUT, DbError, ServerInfo, Target};
 use rusqlite::config::DbConfig;
 use rusqlite::ffi::ErrorCode;
-use rusqlite::functions::FunctionFlags;
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
-use rusqlite::types::ValueRef;
 use rusqlite::{InterruptHandle, OpenFlags};
 use tokio::runtime::Handle;
 
@@ -20,7 +18,7 @@ use crate::errors::Refused;
 use crate::query::NamesChecked;
 
 /// The pragmas that set a folder SQLite makes its own files in.
-const FOLDER_PRAGMAS: [&str; 2] = ["temp_store_directory", "data_store_directory"];
+pub(crate) const FOLDER_PRAGMAS: [&str; 2] = ["temp_store_directory", "data_store_directory"];
 
 /// How long a statement waits for a file another connection has locked.
 pub const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -76,37 +74,12 @@ pub async fn connect(t: Target<'_>) -> Result<SqliteConnection, DbError> {
     Ok(SqliteConnection { shared: Some(Arc::new(shared)), running, info, turn: tokio::sync::Mutex::new(()), runtime })
 }
 
-/// Open the file at `given` (checked against `allowed` first, when there are allowed folders) and
-/// set its session up, on the calling (blocking) thread; the connection, its interrupt handle,
-/// whether it is read-only, and where its authorizer says why it refused a statement.
+/// Open the file at `given` ([`open_file`]) and set its session up, on the calling (blocking)
+/// thread; the connection, its interrupt handle, whether it is read-only, and where its
+/// authorizer says why it refused a statement.
 fn open(given: &Path, read_only: bool, create: bool, allowed: Option<&[PathBuf]>) -> Result<Opened, DbError> {
-    let shown = given.display();
-    let path = match allowed {
-        Some(dirs) => dbee_driver::allowed_file(dirs, given)?,
-        None => given.to_path_buf(),
-    };
-    let path = path.as_path();
-    if !dbee_driver::plain_file(given) || !dbee_driver::plain_file(path) {
-        return Err(DbError::Connect(format!("{shown} is not a file")));
-    }
-    let conn = rusqlite::Connection::open_with_flags(path, open_flags(read_only, create, allowed.is_some())).map_err(|e| {
-        let why = e.sqlite_error().map_or_else(|| e.to_string(), |error| rusqlite::ffi::code_to_str(error.extended_code).to_owned());
-        match e.sqlite_error_code() {
-            Some(ErrorCode::CannotOpen) if matches!(path.try_exists(), Ok(false)) => DbError::Connect(format!("no file at {shown}")),
-            _ => DbError::Connect(format!("could not open {shown}: {why}")),
-        }
-    })?;
-    let setup = |e: rusqlite::Error| match e.sqlite_error_code() {
-        Some(ErrorCode::NotADatabase) => DbError::Connect(format!("{shown} is not a SQLite database")),
-        Some(ErrorCode::DatabaseCorrupt) => DbError::Connect(format!("{shown} is damaged: {e}")),
-        _ => DbError::Connect(format!("{shown}: {e}")),
-    };
-    harden(&conn).map_err(setup)?;
-    real_text(&conn).map_err(setup)?;
-    conn.execute_batch("PRAGMA foreign_keys = ON").map_err(setup)?;
-    conn.busy_timeout(BUSY_TIMEOUT).map_err(setup)?;
-    conn.query_row("SELECT count(*) FROM main.sqlite_schema", [], |_| Ok(())).map_err(setup)?;
-    let read_only = read_only || conn.is_readonly(rusqlite::MAIN_DB).map_err(setup)?;
+    let (conn, read_only) = open_file(given, read_only, create, allowed)?;
+    let setup = |e: rusqlite::Error| setup_failed(given, e);
     if read_only {
         conn.execute_batch("PRAGMA query_only = ON").map_err(setup)?;
     }
@@ -131,6 +104,48 @@ fn open(given: &Path, read_only: bool, create: bool, allowed: Option<&[PathBuf]>
 /// last [`Refused`] reason its authorizer gave.
 type Opened = (rusqlite::Connection, InterruptHandle, bool, Arc<AtomicU8>);
 
+/// Open the file at `given` (checked against `allowed` first, when there are allowed folders), as
+/// every connection of dbee's to a file starts, on the calling (blocking) thread: hardened
+/// ([`harden`]), foreign keys on, [`BUSY_TIMEOUT`], and its schema read, which turns a file that is
+/// not a database or whose schema is damaged into [`DbError::Connect`]. The connection and whether
+/// it is read-only.
+pub(crate) fn open_file(given: &Path, read_only: bool, create: bool, allowed: Option<&[PathBuf]>) -> Result<(rusqlite::Connection, bool), DbError> {
+    let shown = given.display();
+    let path = match allowed {
+        Some(dirs) => dbee_driver::allowed_file(dirs, given)?,
+        None => given.to_path_buf(),
+    };
+    let path = path.as_path();
+    if !dbee_driver::plain_file(given) || !dbee_driver::plain_file(path) {
+        return Err(DbError::Connect(format!("{shown} is not a file")));
+    }
+    let conn = rusqlite::Connection::open_with_flags(path, open_flags(read_only, create, allowed.is_some())).map_err(|e| {
+        let why = e.sqlite_error().map_or_else(|| e.to_string(), |error| rusqlite::ffi::code_to_str(error.extended_code).to_owned());
+        match e.sqlite_error_code() {
+            Some(ErrorCode::CannotOpen) if matches!(path.try_exists(), Ok(false)) => DbError::Connect(format!("no file at {shown}")),
+            _ => DbError::Connect(format!("could not open {shown}: {why}")),
+        }
+    })?;
+    let setup = |e: rusqlite::Error| setup_failed(given, e);
+    harden(&conn).map_err(setup)?;
+    conn.execute_batch("PRAGMA foreign_keys = ON").map_err(setup)?;
+    conn.busy_timeout(BUSY_TIMEOUT).map_err(setup)?;
+    conn.query_row("SELECT count(*) FROM main.sqlite_schema", [], |_| Ok(())).map_err(setup)?;
+    let read_only = read_only || conn.is_readonly(rusqlite::MAIN_DB).map_err(setup)?;
+    Ok((conn, read_only))
+}
+
+/// The error of setting up the file at `given` once it opened: not a database, damaged, or
+/// SQLite's words.
+pub(crate) fn setup_failed(given: &Path, e: rusqlite::Error) -> DbError {
+    let shown = given.display();
+    match e.sqlite_error_code() {
+        Some(ErrorCode::NotADatabase) => DbError::Connect(format!("{shown} is not a SQLite database")),
+        Some(ErrorCode::DatabaseCorrupt) => DbError::Connect(format!("{shown} is damaged: {e}")),
+        _ => DbError::Connect(format!("{shown}: {e}")),
+    }
+}
+
 /// The flags a file opens with: read-only, read-write, or read-write making a missing one. In an
 /// isolated run the path its check resolved, which holds no link, opens with
 /// `SQLITE_OPEN_NOFOLLOW`, so a link swapped into it after the check is refused, not followed out
@@ -145,23 +160,6 @@ fn open_flags(read_only: bool, create: bool, isolated: bool) -> OpenFlags {
     mode | links | OpenFlags::SQLITE_OPEN_NO_MUTEX
 }
 
-/// The SQL function [`REAL_TEXT`]`(x)`: a REAL as the shortest text that reads back as the same
-/// double, `-0.0` and subnormals included, ±Inf as `1e999` and `-1e999`; any other value is NULL.
-/// SQLite's own `printf('%!.17g', x)` is exact but for the sign of zero, which no core SQL
-/// function shows. Deterministic and without effects.
-fn real_text(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
-    let flags = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC | FunctionFlags::SQLITE_INNOCUOUS;
-    conn.create_scalar_function(REAL_TEXT, 1, flags, |ctx| {
-        Ok(match ctx.get_raw(0) {
-            ValueRef::Real(x) => Some(real_literal(x)),
-            _ => None,
-        })
-    })
-}
-
-/// The name of the function [`real_text`] registers on every connection.
-pub const REAL_TEXT: &str = "dbee_real_text";
-
 /// `x` as SQL that reads back as the same double.
 pub(crate) fn real_literal(x: f64) -> String {
     if x.is_infinite() {
@@ -172,11 +170,10 @@ pub(crate) fn real_literal(x: f64) -> String {
 
 /// SQLite's own settings for a file from a source dbee does not know, which any file a file
 /// manager hands it can be: SQL may not write the file's structure by hand (`DEFENSIVE`), and each
-/// page's cells are checked as it is read. `trusted_schema` stays on, SQLite's default: the one
-/// SQL function dbee registers ([`real_text`]) has no effects and no virtual-table module is
-/// registered, so turning it off would keep nothing from a file's views and triggers but FTS's
-/// and the pragma functions, which they need. Turn it off the day dbee registers a function or a
-/// module that has effects.
+/// page's cells are checked as it is read. `trusted_schema` stays on, SQLite's default: dbee
+/// registers no SQL function and no virtual-table module, so turning it off would keep nothing
+/// from a file's views and triggers but FTS's and the pragma functions, which they need. Turn it
+/// off the day dbee registers a function or a module that has effects.
 fn harden(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
     conn.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)?;
     conn.execute_batch("PRAGMA cell_size_check = ON")

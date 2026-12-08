@@ -6,10 +6,7 @@
 //!
 //! [`import`]: a CSV, JSON or JSON Lines file read for an import, matched with a table, and
 //! previewed on the server in a temporary table.
-//!
-//! [`sqlite_db`]: a SQLite database as SQL in the shape of the `sqlite3` shell's `.dump`, with no tool.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 pub mod export;
 pub mod import;
-pub mod sqlite_db;
