@@ -324,7 +324,7 @@ impl Cell<'_> {
         if !words.is_empty() {
             let x = if self.align == Align::Right && !words.contains(BREAK) {
                 // Measured first, to end at the right.
-                right - one_line(ui, words, Text::Data, colour, right - rect.left() - pad).size().x
+                right - data_line(ui, words, colour, right - rect.left() - pad).size().x
             } else {
                 rect.left() + pad
             };
@@ -455,7 +455,7 @@ fn paint_text(ui: &Ui, p: &Painter, text: &str, (x, y, right): (f32, f32, f32), 
         if part.is_empty() {
             continue;
         }
-        let g = one_line(ui, part, Text::Data, colour, right - at);
+        let g = data_line(ui, part, colour, right - at);
         let cut = g.elided;
         at += place(p, g, at, y, colour);
         if cut {
@@ -467,7 +467,15 @@ fn paint_text(ui: &Ui, p: &Painter, text: &str, (x, y, right): (f32, f32, f32), 
 
 /// `text` in `style` as written, on one line cut with `…` at `width`.
 pub(super) fn one_line(ui: &Ui, text: &str, style: Text, colour: Color32, width: f32) -> Arc<Galley> {
-    let mut job = style.job_as_written(text, colour);
+    cut_at(ui, style.job_as_written(text, colour), width)
+}
+
+/// A cell's data in `data`, every character as it is, on one line cut with `…` at `width`.
+fn data_line(ui: &Ui, text: &str, colour: Color32, width: f32) -> Arc<Galley> {
+    cut_at(ui, Text::Data.job_data(text, colour), width)
+}
+
+fn cut_at(ui: &Ui, mut job: egui::text::LayoutJob, width: f32) -> Arc<Galley> {
     job.wrap = egui::text::TextWrapping::truncate_at_width(width.max(1.0));
     ui.painter().layout_job(job)
 }

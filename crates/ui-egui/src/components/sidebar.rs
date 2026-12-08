@@ -108,7 +108,7 @@ fn field(ui: &mut Ui, text: &mut String, placeholder: &str, id: Option<Id>) -> R
     let t = tokens(ui.ctx());
     let colour = t.text;
     let mut layouter = move |ui: &Ui, text: &dyn TextBuffer, _wrap: f32| -> Arc<Galley> {
-        ui.fonts_mut(|f| f.layout_job(Text::Body.job_as_written(text.as_str(), colour)))
+        ui.fonts_mut(|f| f.layout_job(Text::Body.job_data(text.as_str(), colour)))
     };
     let mut edit = TextEdit::singleline(text)
         .font(Text::Body.font())

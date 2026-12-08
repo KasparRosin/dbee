@@ -884,7 +884,7 @@ fn value_panels(ui: &mut Ui) {
 /// The Error band section's bands: 840 wide, 12 apart.
 const BAND_W: f32 = 840.0;
 const BANDS_APART: f32 = 12.0;
-const NO_BAND: Band<'static> = Band { heading: "", position: None, message: "", detail: None, hint: None, note: None, actions: &[] };
+const NO_BAND: Band<'static> = Band { heading: "", position: None, message: "", detail: None, hint: None, note: None, actions: &[], one_line: false };
 /// ROLLBACK, under a failed transaction's band.
 const ROLLBACK_ACTION: [Action<'static>; 1] = [Action { label: "Rollback", enabled: true, hover: crate::query_tab::ROLLBACK_HOVER }];
 const BAND_TOTL: &str = "column o.totl does not exist";

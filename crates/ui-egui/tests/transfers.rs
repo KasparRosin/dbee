@@ -499,6 +499,33 @@ fn several_tables_open_with_every_table_ticked() {
     assert_ne!(ui.tag("dialog-ok").and_then(|t| t.get("enabled").cloned()), Some(json!(false)), "EXPORT on");
 }
 
+/// EXPORT off says why under the fields, on the screen and not only on its hover: FILE empty,
+/// then SQL's TABLE NAME empty; each answered, the words go.
+#[test]
+fn export_off_says_why_under_the_fields() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = on_orders(db);
+    export_dialog(&mut ui);
+    ui.click("dialog-format-sql");
+    ui.frame();
+    ui.focus("dialog-file");
+    ui.ctrl("A");
+    ui.key("Backspace");
+    ui.frame();
+    assert_eq!(ui.tag("dialog-ok").and_then(|t| t.get("enabled").cloned()), Some(json!(false)), "EXPORT off");
+    assert_eq!(ui.value("dialog-off"), json!("Name the file to export to."));
+    ui.text("/tmp/orders.sql");
+    ui.focus("dialog-sql-table");
+    ui.ctrl("A");
+    ui.key("Backspace");
+    ui.frame();
+    assert_eq!(ui.value("dialog-off"), json!("Name the table for the INSERTs."));
+    ui.text("orders");
+    ui.frame();
+    assert!(ui.tag("dialog-off").is_none(), "the words go once both are named");
+    assert_ne!(ui.tag("dialog-ok").and_then(|t| t.get("enabled").cloned()), Some(json!(false)), "EXPORT on");
+}
+
 #[test]
 fn nothing_ticked_turns_export_off() {
     let db = dbee_testkit::require_testdb!();
@@ -509,6 +536,7 @@ fn nothing_ticked_turns_export_off() {
     ui.frame();
     assert_eq!(ui.value("dialog-tables-all"), json!("none"));
     assert_eq!(ui.tag("dialog-ok").and_then(|t| t.get("enabled").cloned()), Some(json!(false)), "EXPORT off");
+    assert_eq!(ui.value("dialog-off"), json!("Tick at least one table."), "its reason on the screen");
     let ok = ui.drawn("dialog-ok").center();
     ui.rest(ok);
     assert!(ui.texts().iter().any(|(_, g)| g.text() == "Tick at least one table."), "its reason on hover");
@@ -608,7 +636,8 @@ fn closing_while_several_tables_export_says_no_files_are_left() {
     menu(&mut ui, "File", "connection.close");
     assert_eq!(dialog(&mut ui), json!("confirm"));
     let text = ui.value("dialog-text");
-    assert!(text.as_str().is_some_and(|t| t.ends_with(" Disconnecting stops it, and no files are left.")), "files, for several tables: {text}");
+    let stays = " Disconnecting stops it: the files already written stay, and the one being written is removed.";
+    assert!(text.as_str().is_some_and(|t| t.ends_with(stays)), "files, for several tables: {text}");
     ui.click("dialog-cancel");
 }
 
@@ -2183,8 +2212,7 @@ fn the_import_dialogs_text_names_a_new_database_and_name_is_in_view() {
     let text = ui.value("dialog-text");
     assert!(text.as_str().is_some_and(|t| t.starts_with("Into a new database on pg14, ")), "{text}");
     let (name, ok) = (ui.drawn("dialog-name"), ui.drawn("dialog-ok"));
-    // Half a pixel of room: the two edges are sums of the same sizes in a different order.
-    assert!(name.height() >= 27.0 && name.bottom() <= ok.top() - 19.5, "NAME whole, above the buttons' gap: {name:?}, {ok:?}");
+    assert!(name.height() >= 27.0 && name.bottom() <= ok.top() - 20.0, "NAME whole, above the buttons' gap: {name:?}, {ok:?}");
 }
 
 /// `id`'s whole line shows above the dialog's buttons and their gap (tags are clipped to what

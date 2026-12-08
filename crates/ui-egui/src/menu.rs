@@ -3,10 +3,11 @@
 //! names, each listing its commands in registry order, a deeper path as a submenu. Edit lists its
 //! commands in groups, a line between each: Undo, Redo | Copy, Select All |
 //! Apply, Reset. So does File: New Query Tab, Close Tab | Connect, Disconnect | Export Table…,
-//! Import into Table…, Import as New Table… | Export Database…, Import Database… | Quick
-//! Search; a group with none of its commands registered leaves no line. The export and import entries say
-//! why they are off in plain sentences, and Export Table… and Import into Table… are off without
-//! a table tab ([`crate::transfers::file_menu`]).
+//! Export Tables…, Import into Table…, Import as New Table… | Export Database…, Import
+//! Database… | Quick Search; a group with none of its commands registered leaves no line. The
+//! export and import entries say why they are off in plain sentences, Export Table… and Import
+//! into Table… are off without a table tab, and Export Tables… without a schema or a table
+//! selected in the tree ([`crate::transfers::file_menu`]).
 //!
 //! An entry shows its label and its shortcut's keys, and is enabled as the command is now;
 //! hovering a disabled entry shows why. A menu with a chosen entry (View > Theme) marks it in a
@@ -86,7 +87,7 @@ pub(crate) fn bar(app: &mut DbeeApp, ui: &mut egui::Ui) {
 /// (the connection screen's File > Connect runs its form's Connect).
 pub(crate) fn bar_taking(app: &mut DbeeApp, ui: &mut egui::Ui, taken: &[(&str, Option<&str>)]) -> Option<&'static str> {
     let mut commands = app.commands();
-    crate::transfers::file_menu(app.session.state(), &mut commands);
+    crate::transfers::file_menu(app.session.state(), app.schema_selected(), &mut commands);
     for c in &mut commands {
         if let Some((_, why)) = taken.iter().find(|(id, _)| *id == c.id) {
             c.enabled = why.is_none();
@@ -154,7 +155,7 @@ const GROUPS: &[(&str, &[&[&str]])] = &[
         &[
             &["tab.newQuery", "tab.close"],
             &["connection.open", "connection.close"],
-            &["table.export", "table.import", "schema.importNewTable"],
+            &["table.export", "schema.exportTables", "table.import", "schema.importNewTable"],
             &["database.export", "database.import"],
             &["ui.quickSearch"],
         ],
@@ -297,6 +298,7 @@ mod tests {
                 "connection.close",
                 "|",
                 "table.export",
+                "schema.exportTables",
                 "table.import",
                 "schema.importNewTable",
                 "|",

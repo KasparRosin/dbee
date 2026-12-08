@@ -200,11 +200,14 @@ fn transfer_sentence(kind: TransferKind, file: Option<&str>, schema: Option<&str
         (TransferKind::DatabaseImport, _, _, Some(d)) => named("Importing into ", d, " is still running."),
         (TransferKind::DatabaseImport, ..) => Words::from("An import is still running."),
     };
-    let leaves = match (kind, file, schema) {
-        (TransferKind::Export, None, Some(_)) => "no files are left",
-        (TransferKind::Export | TransferKind::DatabaseExport, ..) => "no file is left",
-        (TransferKind::Import, ..) => "nothing is written",
-        (TransferKind::DatabaseImport, ..) => "nothing is changed",
+    // Several tables are written a file each, each whole: those done stay.
+    if let (TransferKind::Export, None, Some(_)) = (kind, file, schema) {
+        return running.plain(format!(" {doing} stops it: the files already written stay, and the one being written is removed."));
+    }
+    let leaves = match kind {
+        TransferKind::Export | TransferKind::DatabaseExport => "no file is left",
+        TransferKind::Import => "nothing is written",
+        TransferKind::DatabaseImport => "nothing is changed",
     };
     running.plain(format!(" {doing} stops it, and {leaves}."))
 }
@@ -317,11 +320,9 @@ mod tests {
     fn a_quit_says_quitting_and_every_transfer_kind_says_what_stopping_leaves() {
         let one = |item: Loss| said(vec![item], true).map(|s| (s.0, s.1));
         assert_eq!(one(export()), Some(("Quit anyway?", "An export to orders.csv is still running. Quitting stops it, and no file is left.".into())));
-        assert_eq!(
-            one(transfer("export", None, Some("public"), None)).map(|s| s.1),
-            Some("An export of public's tables is still running. Quitting stops it, and no files are left.".into()),
-            "several tables: files"
-        );
+        let several = "An export of public's tables is still running. Quitting stops it: the files already written stay, and the one being \
+                       written is removed.";
+        assert_eq!(one(transfer("export", None, Some("public"), None)).map(|s| s.1), Some(several.into()), "several tables: the files written stay");
         assert_eq!(
             one(transfer("databaseExport", Some("/tmp/shop.dump"), None, Some("shop"))).map(|s| s.1),
             Some("Exporting shop is still running. Quitting stops it, and no file is left.".into())

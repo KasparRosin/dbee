@@ -403,6 +403,9 @@ pub const ERROR_BAND_HEAD_GAP: f32 = 12.0;
 pub const ERROR_BAND_ACTIONS_GAP: f32 = 12.0;
 pub const ERROR_BAND_ACTION_GAP: f32 = 8.0;
 pub const ERROR_BAND_HEADING_MIN: f32 = 120.0;
+/// The most rows the band's message, detail or hint takes; the rest is cut with `…` and the whole
+/// shows on hover.
+pub const ERROR_BAND_ROWS: usize = 6;
 /// The strip (a result or a note, as the connection form shows one above its bar): its edge down
 /// the left this wide; its words this far under its top line and over its bottom; at most this
 /// many lines of them in view, the rest scrolling.

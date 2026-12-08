@@ -80,15 +80,15 @@ fn preselect_keys_per_dialect() {
     let got = |d| preselect_keys(d, &t(), &[&i], &keys).unwrap();
     assert_eq!(
         got(Dialect::Postgres),
-        r#"SELECT dbee_v."dbee_n" FROM (VALUES (0, CAST('1' AS integer)), (1, CAST('5' AS integer))) AS dbee_v ("dbee_n", "id") JOIN "shop"."prices" AS dbee_t ON dbee_t."id" = dbee_v."id" ORDER BY dbee_v."dbee_n" FOR UPDATE OF dbee_t"#
+        r#"SELECT dbee_v."dbee_n", dbee_t."id" FROM (VALUES (0, CAST('1' AS integer)), (1, CAST('5' AS integer))) AS dbee_v ("dbee_n", "id") JOIN "shop"."prices" AS dbee_t ON dbee_t."id" = dbee_v."id" ORDER BY dbee_v."dbee_n" FOR UPDATE OF dbee_t"#
     );
     assert_eq!(
         got(Dialect::MySql),
-        "SELECT dbee_v.`dbee_n` FROM (SELECT 0 AS `dbee_n`, 1 AS `id` UNION ALL SELECT 1, 5) AS dbee_v JOIN `shop`.`prices` AS dbee_t ON dbee_t.`id` = dbee_v.`id` ORDER BY dbee_v.`dbee_n` FOR UPDATE"
+        "SELECT dbee_v.`dbee_n`, dbee_t.`id` FROM (SELECT 0 AS `dbee_n`, 1 AS `id` UNION ALL SELECT 1, 5) AS dbee_v JOIN `shop`.`prices` AS dbee_t ON dbee_t.`id` = dbee_v.`id` ORDER BY dbee_v.`dbee_n` FOR UPDATE"
     );
     assert_eq!(
         got(Dialect::Sqlite),
-        r#"SELECT dbee_v."dbee_n" FROM (SELECT column1 AS "dbee_n", column2 AS "id" FROM (VALUES (0, 1), (1, 5))) AS dbee_v JOIN "shop"."prices" AS dbee_t ON dbee_t."id" = dbee_v."id" ORDER BY dbee_v."dbee_n""#
+        r#"SELECT dbee_v."dbee_n", dbee_t."id" FROM (SELECT column1 AS "dbee_n", column2 AS "id" FROM (VALUES (0, 1), (1, 5))) AS dbee_v JOIN "shop"."prices" AS dbee_t ON dbee_t."id" = dbee_v."id" ORDER BY dbee_v."dbee_n""#
     );
 }
 

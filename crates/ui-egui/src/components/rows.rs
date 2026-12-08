@@ -715,6 +715,39 @@ mod tests {
     }
 
     #[test]
+    fn tab_walks_every_row_and_brings_the_one_it_reaches_into_view() {
+        // A schema of 40 tables in a tree 300 tall, most of them below the view. Tab from the
+        // first table row lands on each row in turn (a row, then its chevron), each drawn whole in
+        // view when it lands; Shift+Tab walks back up to the first the same way.
+        let tables = (0..40).map(|i| table("s", &format!("t_{i:02}"), RelKind::Table, vec![column("id", "int8")])).collect();
+        let catalog = Catalog { schemas: vec![schema("s", false, tables)], default_schema: Some("s".into()) };
+        let mut h = tree_harness(vec2(280.0, 300.0), catalog);
+        h.run();
+        let rows: Vec<String> = (0..40).map(|i| format!("tree-table-s.t_{i:02}")).collect();
+        let widget = |row: &str| egui::Id::new(("dbee-tree", row));
+        let tab = |h: &mut egui_kittest::Harness<'static, Shown>, modifiers: Modifiers| {
+            h.input_mut().events.push(Event::Key { key: Keys::Tab, physical_key: None, pressed: true, repeat: false, modifiers });
+            h.run();
+            h.run();
+        };
+        let whole = |h: &egui_kittest::Harness<'static, Shown>, row: &str| h.state().tags.rect(row).is_some_and(|r| r.height() > 25.5);
+        h.ctx.memory_mut(|m| m.request_focus(widget(&rows[0])));
+        h.run();
+        for row in &rows[1..] {
+            tab(&mut h, Modifiers::NONE);
+            tab(&mut h, Modifiers::NONE);
+            assert_eq!(h.ctx.memory(|m| m.focused()), Some(widget(row)), "Tab reaches `{row}`");
+            assert!(whole(&h, row), "`{row}` drawn whole in view: {:?}", h.state().tags.rect(row));
+        }
+        for row in rows[..39].iter().rev() {
+            tab(&mut h, Modifiers::SHIFT);
+            tab(&mut h, Modifiers::SHIFT);
+            assert_eq!(h.ctx.memory(|m| m.focused()), Some(widget(row)), "Shift+Tab reaches `{row}`");
+            assert!(whole(&h, row), "`{row}` drawn whole in view: {:?}", h.state().tags.rect(row));
+        }
+    }
+
+    #[test]
     fn the_tables_count_says_table_for_one() {
         // The count's word follows the total: `1 TABLE`, also filtered (`1 OF 1
         // TABLE`); `2 TABLES`, `1 OF 2 TABLES`.

@@ -915,7 +915,7 @@ fn query_with_result(s: &mut Session) -> TabId {
 
 const M4_COMMANDS: &[(&str, &str, &[&str])] = &[
     ("table.export", "Export Table…", &["File"]),
-    ("schema.exportTables", "Export Tables…", &[]),
+    ("schema.exportTables", "Export Tables…", &["File"]),
     ("query.export", "Export Result…", &["Query"]),
     ("table.import", "Import into Table…", &["File"]),
     ("schema.importNewTable", "Import as New Table…", &["File"]),

@@ -27,7 +27,7 @@ use super::input::label;
 use super::{Look, focus, painter, standing_handles};
 use crate::automation::Tags;
 use crate::theme::size::{CHECK_LIST_ROW_H, CHECK_LIST_ROWS, CHECKBOX_BOX, CHECKBOX_GAP, INSET, RADIUS_CONTROL};
-use crate::theme::{Text, tokens};
+use crate::theme::{Text, one_line, tokens};
 
 /// One name in the list: a table, with its schema where the engine has schemas.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -255,9 +255,9 @@ fn row(ui: &Ui, list: Id, row: usize, rect: Rect, tick: Tick, schema: Option<&st
         job = Text::Body.job_as_written(name, colour);
     } else {
         if let Some(schema) = schema {
-            job.append(&format!("{schema}."), 0.0, Text::Data.format(if look.disabled { t.text_faint } else { t.text_muted }));
+            job.append(&format!("{}.", one_line(schema)), 0.0, Text::Data.format(if look.disabled { t.text_faint } else { t.text_muted }));
         }
-        job.append(name, 0.0, Text::Data.format(colour));
+        job.append(&one_line(name), 0.0, Text::Data.format(colour));
     }
     job.wrap = egui::text::TextWrapping::truncate_at_width((rect.right() - boxed.right() - CHECKBOX_GAP - INSET).max(1.0));
     let galley = p.layout_job(job);

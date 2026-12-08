@@ -36,6 +36,9 @@ use crate::tree::thousands;
 /// Why Export Table… and Import into Table… are off without a table tab.
 pub(crate) const OPEN_TABLE_FIRST: &str = "Open a table first.";
 
+/// Why File ▸ Export Tables… is off without a schema selected in the tree.
+pub(crate) const SELECT_A_SCHEMA_FIRST: &str = "Select a schema or a table in the tree first.";
+
 /// The commands of the export and import entries (menus and right-click), whose reasons [`words`] says.
 pub const ENTRIES: &[&str] =
     &["table.export", "table.import", "schema.exportTables", "schema.importNewTable", "query.export", "database.export", "database.import"];
@@ -63,9 +66,10 @@ pub fn words(reason: &str) -> String {
 
 /// The menus' export and import entries as the window shows them: each reason in plain words; Export Table… and
 /// Import into Table… off with [`OPEN_TABLE_FIRST`] while no table tab is active, and Export
-/// Result… with [`WAIT_FOR_THE_QUERY`] while the active query tab runs, as the result bar's EXPORT
-/// (an engine reason, such as no connection, comes first).
-pub(crate) fn file_menu(state: &State, commands: &mut [CommandInfo]) {
+/// Result… with [`WAIT_FOR_THE_QUERY`] while the active query tab runs, as the result bar's EXPORT,
+/// and Export Tables… with [`SELECT_A_SCHEMA_FIRST`] while the tree has no schema selected (an
+/// engine reason, such as no connection, comes first).
+pub(crate) fn file_menu(state: &State, schema_selected: bool, commands: &mut [CommandInfo]) {
     let table_tab = matches!(state.active_tab(), Some(Tab::Table(_)));
     let query_runs = matches!(state.active_tab(), Some(Tab::Query(q)) if q.running.is_some());
     for c in commands.iter_mut().filter(|c| ENTRIES.contains(&c.id)) {
@@ -75,6 +79,9 @@ pub(crate) fn file_menu(state: &State, commands: &mut [CommandInfo]) {
         } else if c.enabled && query_runs && c.id == "query.export" {
             c.enabled = false;
             c.disabled_reason = Some(WAIT_FOR_THE_QUERY.into());
+        } else if c.enabled && !schema_selected && c.id == "schema.exportTables" {
+            c.enabled = false;
+            c.disabled_reason = Some(SELECT_A_SCHEMA_FIRST.into());
         } else if let Some(why) = c.disabled_reason.take() {
             c.disabled_reason = Some(words(&why));
         }
@@ -338,13 +345,18 @@ fn left_out(text: Words, left: &Json) -> Words {
 }
 
 /// `notice` with the warnings of a finished export's result (`warnings`: `{code, object?,
-/// message}`), one line each under its text; a notice with warnings stays until closed.
+/// message}`), one line each under its text; a notice with warnings stays until closed. Past
+/// the lines a toast shows, its DETAILS opens the output dialog with every warning, one a line.
 pub(crate) fn warned(notice: Notice, done: &Json) -> Notice {
-    done["warnings"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .fold(notice, |n, w| n.warning(w["code"].as_str().unwrap_or_default(), w["object"].as_str(), w["message"].as_str().unwrap_or_default()))
+    let warnings = done["warnings"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let message = |w: &Json| w["message"].as_str().unwrap_or_default().to_owned();
+    let text = notice.text.to_string();
+    let notice = warnings.iter().fold(notice, |n, w| n.warning(w["code"].as_str().unwrap_or_default(), w["object"].as_str(), &message(w)));
+    if warnings.len() <= crate::theme::size::TOAST_WARNINGS {
+        return notice;
+    }
+    let every = warnings.iter().map(message).collect::<Vec<_>>().join("\n");
+    notice.details(crate::output_dialog::SHOW_OUTPUT, json!({ "title": "Warnings", "text": text, "output": every }))
 }
 
 /// A cut result's re-run that was refused or failed (`e`): one sentence of what happened, one of
@@ -710,6 +722,19 @@ mod tests {
 
     /// A failed database export says why: the known causes in their own words, a tool's first
     /// line or the engine's message otherwise; it stays until closed.
+    #[test]
+    fn past_three_warnings_details_shows_every_one() {
+        let warnings: Vec<Json> = (1..=5).map(|i| json!({ "code": format!("code{i}"), "message": format!("Warning {i}.") })).collect();
+        let notice = warned(Notice::new(Kind::Success, "Exported 3 tables"), &json!({ "warnings": warnings }));
+        let details = notice.details.unwrap_or_else(|| panic!("five warnings get DETAILS"));
+        assert_eq!(details.command, crate::output_dialog::SHOW_OUTPUT);
+        assert!(crate::output_dialog::Output::from(&details.params).is_ok(), "the output dialog takes it: {}", details.params);
+        assert_eq!(details.params["output"], json!("Warning 1.\nWarning 2.\nWarning 3.\nWarning 4.\nWarning 5."), "every warning, one a line");
+        assert_eq!(details.params["text"], json!("Exported 3 tables"), "under the notice's words");
+        let three = warned(Notice::new(Kind::Success, "Exported 3 tables"), &json!({ "warnings": &warnings[..3] }));
+        assert!(three.details.is_none(), "three all show on the notice");
+    }
+
     #[test]
     fn a_running_export_cell_does_not_cancel_while_it_commits() {
         let committing = ExportCell {
@@ -1107,10 +1132,11 @@ mod tests {
             info("table.export", None),
             info("table.import", Some(READ_ONLY)),
             info("schema.importNewTable", None),
+            info("schema.exportTables", None),
             info("database.export", Some(EXPORT_RUNNING)),
             info("tab.close", Some("no tab is open")),
         ];
-        file_menu(session.state(), &mut commands);
+        file_menu(session.state(), false, &mut commands);
         let got: Vec<(&str, bool, Option<&str>)> = commands.iter().map(|c| (c.id, c.enabled, c.disabled_reason.as_deref())).collect();
         assert_eq!(
             got,
@@ -1118,6 +1144,7 @@ mod tests {
                 ("table.export", false, Some(OPEN_TABLE_FIRST)),
                 ("table.import", false, Some("This connection is read-only.")),
                 ("schema.importNewTable", true, None),
+                ("schema.exportTables", false, Some(SELECT_A_SCHEMA_FIRST)),
                 ("database.export", false, Some("An export is already running.")),
                 ("tab.close", false, Some("no tab is open")),
             ]

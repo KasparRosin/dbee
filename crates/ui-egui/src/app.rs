@@ -288,6 +288,11 @@ pub(crate) struct View {
     pub quick_refocus: Option<(egui::Id, (Screen, Option<String>))>,
     /// The dialog on screen ([`crate::dialogs`]).
     pub dialog: Option<Dialog>,
+    /// Whether nothing but the notices would take Escape as the last frame ended: no dialog, no
+    /// open list or menu, no field being typed in.
+    pub escape_free: bool,
+    /// The notice one of whose controls had the keyboard as the last frame ended.
+    pub keys_on_notice: Option<Words>,
     /// Notices, oldest first; the newest [`MAX_TOASTS`] show ([`DbeeApp::post`]).
     pub notices: VecDeque<Notice>,
     /// How many notices that stay until closed went unread past [`MAX_KEPT`], since the last time
@@ -332,6 +337,8 @@ impl View {
             quick: QuickSearch::default(),
             quick_refocus: None,
             dialog: None,
+            escape_free: false,
+            keys_on_notice: None,
             tool_search_failed: None,
             sent_database: None,
             ran: 0,
@@ -510,7 +517,6 @@ impl Notice {
     }
 
     /// What DETAILS after `and N more` warnings runs: `command` with `params`.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the import screens will post these"))]
     pub(crate) fn details(mut self, command: &'static str, params: Json) -> Notice {
         self.details = Some(NoticeAction { label: "Details".into(), command, params });
         self
@@ -918,14 +924,15 @@ impl DbeeApp {
     /// `params` of a command the user started, with what the tree has selected where the command
     /// takes it, while the catalog holds it, unless `params` name one: a new query tab (from a
     /// shortcut, the menu or `+` alike) opens on the selected schema, or the selected table's (the
-    /// engine uses it where the dialect has `USE`); Import as New Table… imports into it; and on
+    /// engine uses it where the dialect has `USE`); Import as New Table… imports into it and Export
+    /// Tables… exports from it; and on
     /// MySQL and MariaDB, where schemas are databases, Export Database… and Import Database… act
     /// on it (else the engine takes the connection's).
     fn with_selection(&self, command: &str, mut params: Json) -> Json {
         let Some(c) = self.session.state().connection(Which::Active) else { return params };
         let databases = matches!(c.config.kind, dbee_config::DbKind::MySql | dbee_config::DbKind::MariaDb);
         let key = match command {
-            NEW_QUERY | "schema.importNewTable" => "schema",
+            NEW_QUERY | "schema.importNewTable" | "schema.exportTables" => "schema",
             "database.export" | "database.import" if databases => "database",
             _ => return params,
         };
@@ -935,6 +942,12 @@ impl DbeeApp {
             p.entry(key).or_insert_with(|| Json::from(schema));
         }
         params
+    }
+
+    /// Whether the tree has a schema selected, or a table of one, in the active connection's
+    /// catalog ([`DbeeApp::with_selection`] gives it to the commands that take one).
+    pub(crate) fn schema_selected(&self) -> bool {
+        self.session.state().connection(Which::Active).is_some_and(|c| self.view.work.tree.selected_schema(&c.catalog).is_some())
     }
 
     /// Runs command `id` because the user asked (a shortcut, a menu): a `needs…` error opens a
@@ -1404,16 +1417,22 @@ impl DbeeApp {
         quick_search::show(self, ui.ctx());
         dialogs::show(self, ui.ctx());
         self.notices(ui);
+        let ctx = ui.ctx();
+        self.view.escape_free = self.view.dialog.is_none() && !egui::Popup::is_any_open(ctx) && !ctx.text_edit_focused();
     }
 
     /// The newest [`MAX_TOASTS`] notices as toasts, bottom right (above the workspace's status bar
     /// and a table tab's paging bar), the oldest lowest, each for its own time from when it first
-    /// showed ([`Notice::secs`]; the clock stands still while the pointer is on it) or until its
-    /// close is clicked. A click on its action closes it and runs the action's command once.
+    /// showed ([`Notice::secs`]; the clock stands still while the pointer or the keyboard is on
+    /// it) or until its close is clicked. A click on its action closes it and runs the action's
+    /// command once. Escape closes the notice the keyboard was on; with the keyboard on none and
+    /// nothing else to take Escape ([`View::escape_free`]), the newest shown notice that stays.
     /// Tagged `notice`, `notice-2` and `notice-3` with their texts, their closes `notice-close`,
     /// `notice-close-2` and `notice-close-3`, their actions `notice-action`, `notice-action-2` and
     /// `notice-action-3` with their labels.
     fn notices(&mut self, ui: &mut egui::Ui) {
+        // egui lets go of the keyboard as Escape comes in: what had it is what the last frame saw.
+        let (escape_free, keys_were_on) = (self.view.escape_free, self.view.keys_on_notice.take());
         let ctx = ui.ctx().clone();
         let now = ctx.input(|i| i.time);
         // Only the notices shown have a clock; each goes when its own runs out. One under the
@@ -1482,7 +1501,14 @@ impl DbeeApp {
             if let (Some(Some(details)), Some(d)) = (shown.details.get(i), &notice.details) {
                 self.tags.tag_value(details_tag, details, d.label.clone());
             }
-            notice.held = match (r.contains_pointer(), notice.until) {
+            let keys = [Some(close), shown.actions.get(i).and_then(Option::as_ref), shown.details.get(i).and_then(Option::as_ref)]
+                .into_iter()
+                .flatten()
+                .any(egui::Response::has_focus);
+            if keys {
+                self.view.keys_on_notice = Some(notice.text.clone());
+            }
+            notice.held = match (r.contains_pointer() || keys, notice.until) {
                 (true, Some(until)) => Some(notice.held.unwrap_or(until - now)),
                 _ => None,
             };
@@ -1491,7 +1517,16 @@ impl DbeeApp {
             let top = shown.toasts.iter().map(|r| r.rect.top()).fold(f32::INFINITY, f32::min);
             self.waiting_line(&ctx, waiting, top);
         }
-        match shown.act {
+        let act = shown.act.or_else(|| {
+            if !ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                return None;
+            }
+            let shown_notices = || self.view.notices.iter().skip(waiting);
+            let keys = keys_were_on.as_ref().and_then(|text| shown_notices().rposition(|n| &n.text == text));
+            let newest = || escape_free.then(|| shown_notices().rposition(|n| n.secs().is_none())).flatten();
+            keys.or_else(newest).map(|i| (i, Act::Close))
+        });
+        match act {
             Some((i, Act::Close)) => {
                 self.view.notices.remove(waiting + i);
                 ctx.request_repaint();
@@ -1735,10 +1770,24 @@ mod tests {
     /// A window over a session with no database (notices need none), its first frame drawn, and
     /// the sender of its control requests.
     fn window() -> (Harness<'static, DbeeApp>, mpsc::Sender<ControlRequest>, dbee_testkit::TempHome) {
+        window_in(egui::vec2(1000.0, 700.0))
+    }
+
+    fn window_in(size: egui::Vec2) -> (Harness<'static, DbeeApp>, mpsc::Sender<ControlRequest>, dbee_testkit::TempHome) {
+        window_of(size, SessionOptions::default())
+    }
+
+    /// [`window_in`] whose session has every driver dbee ships.
+    fn window_with_drivers(size: egui::Vec2) -> (Harness<'static, DbeeApp>, mpsc::Sender<ControlRequest>, dbee_testkit::TempHome) {
+        window_of(size, SessionOptions { drivers: dbee_drivers::all(), ..SessionOptions::default() })
+    }
+
+    /// A window of `size` on a session of `options`, its settings in a home of its own.
+    fn window_of(size: egui::Vec2, options: SessionOptions) -> (Harness<'static, DbeeApp>, mpsc::Sender<ControlRequest>, dbee_testkit::TempHome) {
         let home = temp_home(None, None);
-        let session = Session::new(SessionOptions { config_dir: Some(home.home.join("config")), ..SessionOptions::default() }).unwrap();
+        let session = Session::new(SessionOptions { config_dir: Some(home.home.join("config")), ..options }).unwrap();
         let (tx, rx) = mpsc::channel();
-        let mut h = Harness::builder().with_size(egui::vec2(1000.0, 700.0)).build_ui_state(
+        let mut h = Harness::builder().with_size(size).build_ui_state(
             |ui, app: &mut DbeeApp| {
                 if crate::theme::applied(ui.ctx()) {
                     app.ui(ui);
@@ -1992,6 +2041,156 @@ mod tests {
         frame(&mut h);
         assert_eq!(h.state().view.value_wrap, !wrap, "its command ran, once");
         assert_eq!(toasts_shown(&h), ["Copied 2 rows", "Imported 1,204 rows into prices"], "DETAILS leaves it up");
+    }
+
+    /// `key` pressed and let go, and a frame.
+    fn press(h: &mut Harness<'_, DbeeApp>, key: egui::Key) {
+        h.key_press(key);
+        frame(h);
+    }
+
+    /// Whether the widget tagged `id` has the keyboard.
+    fn has_keys(h: &Harness<'_, DbeeApp>, id: &str) -> bool {
+        let tags = h.state().tags.to_json_focused(h.ctx.memory(|m| m.focused()));
+        tags.as_array().is_some_and(|all| all.iter().any(|t| t["id"] == id && t["focused"] == json!(true)))
+    }
+
+    /// Tab until `id` has the keyboard, at most 80 times.
+    fn tab_to(h: &mut Harness<'_, DbeeApp>, id: &str) {
+        for _ in 0..80 {
+            if has_keys(h, id) {
+                return;
+            }
+            press(h, egui::Key::Tab);
+        }
+        panic!("Tab reaches `{id}`");
+    }
+
+    /// The focus line drawn inside the widget tagged `id`: a 1 px stroke in `colour`.
+    fn focus_line_in(h: &Harness<'_, DbeeApp>, id: &str, colour: egui::Color32) -> bool {
+        let Some(at) = h.state().tags.rect(id) else { return false };
+        let line = |r: &egui::epaint::RectShape| r.stroke.color == colour && r.stroke.width == crate::theme::size::FOCUS_LINE_W;
+        crate::components::flat(&h.output().shapes).iter().any(|s| matches!(s, egui::Shape::Rect(r) if line(r) && at.contains_rect(r.rect)))
+    }
+
+    #[test]
+    fn a_notices_action_details_and_close_work_by_the_keys_alone() {
+        for size in [egui::vec2(1280.0, 800.0), egui::vec2(640.0, 420.0)] {
+            let (mut h, _tx, _home) = window_in(size);
+            let on_ink = crate::theme::tokens(&h.ctx).on_ink;
+            // A success with five warnings stays until closed: its action, then DETAILS, then its close.
+            h.state_mut().post(with_warnings(5).action("Open folder", "ui.toggleValueWrap", json!({})));
+            until_shown(&mut h);
+            tab_to(&mut h, "notice-action");
+            assert!(focus_line_in(&h, "notice-action", on_ink), "{size:?}: the action shows the keyboard on it");
+            press(&mut h, egui::Key::Tab);
+            assert!(has_keys(&h, "notice-details"), "{size:?}: Tab goes on to DETAILS");
+            assert!(focus_line_in(&h, "notice-details", on_ink), "{size:?}: DETAILS shows the keyboard on it");
+            let wrap = h.state().view.value_wrap;
+            press(&mut h, egui::Key::Enter);
+            frame(&mut h);
+            assert_eq!(h.state().view.value_wrap, !wrap, "{size:?}: Enter on DETAILS ran its command");
+            assert_eq!(toasts_shown(&h), ["Imported 1,204 rows into prices"], "{size:?}: DETAILS leaves it up");
+            tab_to(&mut h, "notice-close");
+            assert!(focus_line_in(&h, "notice-close", on_ink), "{size:?}: the close shows the keyboard on it");
+            press(&mut h, egui::Key::Space);
+            frame(&mut h);
+            assert!(h.state().view.notices.is_empty(), "{size:?}: Space on the close closed it");
+            // A timed notice keeps its time while the keyboard is on it; Enter runs its action.
+            h.state_mut().post(with_action("Exported 3 rows"));
+            until_shown(&mut h);
+            tab_to(&mut h, "notice-action");
+            let now = h.ctx.input(|i| i.time);
+            h.input_mut().time = Some(now + 60.0);
+            for _ in 0..3 {
+                frame(&mut h);
+            }
+            assert_eq!(toasts_shown(&h), ["Exported 3 rows"], "{size:?}: held while the keyboard is on it");
+            let wrap = h.state().view.value_wrap;
+            press(&mut h, egui::Key::Enter);
+            frame(&mut h);
+            assert_eq!(h.state().view.value_wrap, !wrap, "{size:?}: Enter on the action ran its command");
+            assert!(h.state().view.notices.is_empty(), "{size:?}: and closed it");
+            // Escape closes the newest notice that stays, with nothing else taking the key.
+            h.state_mut().post(Notice::new(Kind::Error, "The export failed.").stays());
+            h.state_mut().post(Notice::new(Kind::Error, "The second export failed.").stays());
+            h.state_mut().notice(Kind::Success, "Copied 2 rows");
+            until_shown(&mut h);
+            press(&mut h, egui::Key::Escape);
+            frame(&mut h);
+            assert_eq!(toasts_shown(&h), ["The export failed.", "Copied 2 rows"], "{size:?}: Escape closed the newest that stays");
+        }
+    }
+
+    /// Frames until `done` holds, at most 5 s.
+    fn frames_until(h: &mut Harness<'_, DbeeApp>, what: &str, done: impl Fn(&Harness<'_, DbeeApp>) -> bool) {
+        let start = Instant::now();
+        while !done(h) {
+            assert!(start.elapsed() < Duration::from_secs(5), "gave up waiting for {what}");
+            frame(h);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Escape in a cell editor, a filter field, an open menu or a dialog does only that one's own
+    /// thing, the notice that stays still up after each; with nothing else to take it, the next
+    /// Escape closes the notice. On a copy of the SQLite seed, at both sizes.
+    #[test]
+    fn escape_in_an_editor_a_field_a_menu_or_a_dialog_leaves_the_notice_up() {
+        let seed = dbee_testkit::targets_of(&[dbee_testkit::Kind::Sqlite]).pop().unwrap();
+        let file = seed.file().map(Path::to_path_buf);
+        let config = dbee_config::ConnectionConfig { name: "seed".into(), kind: dbee_config::DbKind::Sqlite, file, ..Default::default() };
+        for size in [egui::vec2(1280.0, 800.0), egui::vec2(640.0, 420.0)] {
+            let (mut h, tx, _home) = window_with_drivers(size);
+            let Ok(Outcome::Done(saved)) = h.state_mut().run("connection.save", json!({ "config": config })) else { panic!("saved") };
+            h.state_mut().run(OPEN, json!({ "id": saved["id"] })).unwrap();
+            frames_until(&mut h, "the workspace", |h| h.state().session.state().screen == Screen::Workspace);
+            h.state_mut().run("table.open", json!({ "schema": "main", "table": "orders" })).unwrap();
+            frames_until(&mut h, "the rows", |h| h.state().tags.rect("grid-cell-0-1").is_some());
+            h.state_mut().post(Notice::new(Kind::Error, "The export failed.").stays());
+            until_shown(&mut h);
+            let up = |h: &Harness<'_, DbeeApp>, after: &str| assert_eq!(toasts_shown(h), ["The export failed."], "{size:?}: up after {after}");
+            // A cell editor: Escape closes it, the value as it was.
+            let (req, _reply) = ControlRequest::new("ui.click", json!({ "id": "grid-cell-0-1", "count": 2 }));
+            tx.send(req).unwrap();
+            frames_until(&mut h, "the cell editor", |h| h.state().tags.rect("cell-editor").is_some());
+            frame(&mut h);
+            press(&mut h, egui::Key::Escape);
+            frame(&mut h);
+            assert!(h.state().tags.rect("cell-editor").is_none(), "{size:?}: Escape closed the cell editor");
+            up(&h, "the cell editor's Escape");
+            // A filter field being typed in.
+            click(&mut h, &tx, "tree-filter");
+            h.event(egui::Event::Text("ord".into()));
+            frame(&mut h);
+            assert!(h.ctx.text_edit_focused(), "{size:?}: the filter is typed in");
+            press(&mut h, egui::Key::Escape);
+            frame(&mut h);
+            up(&h, "the filter's Escape");
+            // An open menu: Escape closes it.
+            click(&mut h, &tx, "menu-File");
+            frame(&mut h);
+            assert!(h.state().tags.rect("menu-table.export").is_some(), "{size:?}: File is open");
+            press(&mut h, egui::Key::Escape);
+            frame(&mut h);
+            assert!(h.state().tags.rect("menu-table.export").is_none(), "{size:?}: Escape closed File");
+            up(&h, "the menu's Escape");
+            // A dialog: Escape closes it.
+            click(&mut h, &tx, "menu-File");
+            frame(&mut h);
+            click(&mut h, &tx, "menu-table.export");
+            frames_until(&mut h, "the export dialog", |h| h.state().view.dialog.is_some());
+            frame(&mut h);
+            press(&mut h, egui::Key::Escape);
+            frame(&mut h);
+            assert!(h.state().view.dialog.is_none(), "{size:?}: Escape closed the dialog");
+            up(&h, "the dialog's Escape");
+            // Nothing else takes it: the notice goes.
+            frame(&mut h);
+            press(&mut h, egui::Key::Escape);
+            frame(&mut h);
+            assert!(toasts_shown(&h).is_empty(), "{size:?}: Escape with nothing else to take it closed the notice");
+        }
     }
 
     /// The text each toast's tag says, the oldest first (`notice`, `notice-2`, `notice-3`).

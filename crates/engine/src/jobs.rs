@@ -84,8 +84,8 @@ impl Sent {
 
 /// How long a stopped statement's first cancel request has to stop it before the request is sent
 /// again, and then how often it is sent while the statement has not ended.
-const CANCEL_AGAIN_AFTER: Duration = Duration::from_secs(1);
-const CANCEL_AGAIN_EVERY: Duration = Duration::from_secs(2);
+pub(crate) const CANCEL_AGAIN_AFTER: Duration = Duration::from_secs(1);
+pub(crate) const CANCEL_AGAIN_EVERY: Duration = Duration::from_secs(2);
 
 /// Runs `statement`, a statement on the connection `cancel` stops, to its end. Once `stop` is set
 /// the cancel request goes out, and again after [`CANCEL_AGAIN_AFTER`], then every

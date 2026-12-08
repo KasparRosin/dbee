@@ -882,17 +882,29 @@ fn a_sql_file_loads_back_the_same_values_in_another_zone_and_date_style() {
         let done = run(s, "query.export", json!({ "path": path, "format": "sql", "sqlTable": back }));
         assert_eq!(done["rows"], 10_001, "{name}: {done}");
         let text = std::fs::read_to_string(&path).unwrap();
-        // The file up to its first INSERT's end: what a client takes on its command line.
-        let first_insert = text.find("INSERT").and_then(|at| text[at..].find(";\n").map(|end| at + end + 2)).unwrap();
-        let head = &text[..first_insert];
-        if let Err(e) = t.sql(&format!("{load}\n{head}")) {
+        if let Err(e) = load_every_insert(t, load, &text) {
             panic!("{name}: the file does not load: {e}; it starts {:?}", text.lines().take(3).collect::<Vec<_>>());
         }
         let loaded = q(t, &format!("SELECT count(*) FROM scratch.{back}"));
-        assert_ne!(loaded, "0", "{name}");
+        assert_eq!(loaded, "10001", "{name}: every row of the file");
         let same = q(t, &format!("SELECT count(*) FROM scratch.{src} a JOIN scratch.{back} b ON b.id = a.id AND b.v = a.v"));
         assert_eq!(same, loaded, "{name}: it starts {:?}", text.lines().take(3).collect::<Vec<_>>());
     });
+}
+
+/// Runs SQL export `text` on `t` after `before` as a client runs the whole file: each `INSERT`
+/// with everything the file says before its first one. A command line takes no file this long
+/// (an argument holds at most 128 KiB), so each `INSERT` goes in a session of its own.
+fn load_every_insert(t: &TestTarget, before: &str, text: &str) -> Result<(), String> {
+    let first = text.find("INSERT").ok_or("the file has no INSERT")?;
+    let head = &text[..first];
+    let mut at = first;
+    while let Some(start) = text[at..].find("INSERT").map(|i| at + i) {
+        let end = text[start..].find(";\n").map(|e| start + e + 2).ok_or("an INSERT does not end")?;
+        t.sql(&format!("{before}\n{head}{}", &text[start..end]))?;
+        at = end;
+    }
+    Ok(())
 }
 
 /// MySQL and MariaDB: a cut result exported as SQL runs again in the tab's own time zone, as the
@@ -930,13 +942,12 @@ fn a_sql_rerun_runs_in_the_tabs_time_zone() {
         assert!(text.starts_with("-- dbee rows export (MySQL)\nSET time_zone = '+05:45';\n"), "{name}: {:?}", text.lines().next());
         assert!(text.contains("'2025-01-01 05:45:00'") && !text.contains("'2025-01-01 00:00:00'"), "{name}: computed in the tab's zone");
         assert!(text.ends_with(";\n-- dbee rows export complete\n"), "{name}: the file says it is whole");
-        // The file up to its first INSERT's end, loaded on a session in UTC.
-        let first_insert = text.find("INSERT").and_then(|at| text[at..].find(";\n").map(|end| at + end + 2)).unwrap();
-        if let Err(e) = t.sql(&format!("SET time_zone = '+00:00'; USE scratch;\n{}", &text[..first_insert])) {
+        // Loaded on a session in UTC.
+        if let Err(e) = load_every_insert(t, "SET time_zone = '+00:00'; USE scratch;", &text) {
             panic!("{name}: the file does not load: {e}");
         }
         let loaded = q(t, &format!("SELECT count(*) FROM scratch.{back}"));
-        assert_ne!(loaded, "0", "{name}");
+        assert_eq!(loaded, "10001", "{name}: every row of the file");
         let same = q(t, &format!("SELECT count(*) FROM scratch.{back} WHERE UNIX_TIMESTAMP(ts) = 1735689600 + id AND at = '2025-01-01 05:45:00'"));
         assert_eq!(same, loaded, "{name}: the same instants and the same computed value");
         query(s, "SET time_zone = 'SYSTEM'");

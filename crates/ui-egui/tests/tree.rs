@@ -645,3 +645,120 @@ fn a_running_export_reads_cancel_export_in_its_rows_menu() {
 fn menu_on_any(ui: &mut Ui, row: &str) {
     right_click_on(ui, row);
 }
+
+/// A pg14 window of `size` with `shop` open in the tree.
+fn shop_open_in(db: &dbee_testkit::TestDb, size: egui::Vec2) -> Ui {
+    let mut ui = Ui::connected_with(db, Setup { size, ..Setup::default() });
+    if ui.tag("tree-table-shop.orders").is_none() {
+        ui.click("tree-schema-shop");
+        ui.frame();
+    }
+    ui
+}
+
+/// Tab until `id` has the keyboard, at most 40 times.
+fn tab_to(ui: &mut Ui, id: &str) {
+    for _ in 0..40 {
+        if ui.focused(id) {
+            return;
+        }
+        ui.key("Tab");
+        ui.frame();
+    }
+    panic!("Tab reaches `{id}`");
+}
+
+/// Shift+F10 on the row that has the keyboard, and a few frames for its menu.
+fn shift_f10(ui: &mut Ui) -> Vec<String> {
+    ui.key_with("F10", json!({ "shift": true }));
+    for _ in 0..3 {
+        ui.frame();
+    }
+    menu_items(ui)
+}
+
+/// The keys reach `id`: Tab from the tree's filter, row after row (the tree brings each row Tab
+/// lands on into view), at most 300 times.
+fn keys_to(ui: &mut Ui, id: &str) {
+    ui.focus("tree-filter");
+    for _ in 0..300 {
+        if ui.focused(id) {
+            return;
+        }
+        ui.key("Tab");
+        ui.frame();
+        ui.frame();
+    }
+    panic!("Tab from the filter reaches `{id}`");
+}
+
+/// One Tab (`shift`: Shift+Tab) in an open menu reaches `id`.
+fn step_to(ui: &mut Ui, id: &str, shift: bool) {
+    ui.key_with("Tab", json!({ "shift": shift }));
+    ui.frame();
+    ui.frame();
+    assert!(ui.focused(id), "{} reaches `{id}`", if shift { "Shift+Tab" } else { "Tab" });
+}
+
+/// The keys alone, from the tree's filter: Tab reaches a table row and Shift+F10 opens its menu,
+/// its first item on the keyboard; Tab reaches each of its entries in turn, Shift+Tab goes back,
+/// Enter chooses Export…. The same on a schema row, whose Export tables… Enter chooses.
+#[test]
+fn shift_f10_opens_the_focused_rows_menu_for_the_keys() {
+    let db = dbee_testkit::require_testdb!();
+    for size in [egui::vec2(1280.0, 800.0), egui::vec2(640.0, 420.0)] {
+        let mut ui = shop_open_in(db, size);
+        keys_to(&mut ui, "tree-table-shop.orders");
+        assert_eq!(shift_f10(&mut ui), MENU_IDS, "{size:?}: the table row's menu");
+        assert!(ui.focused("tree-menu-open"), "{size:?}: its first item has the keyboard");
+        for id in &MENU_IDS[1..] {
+            step_to(&mut ui, id, false);
+        }
+        step_to(&mut ui, "tree-menu-export", true);
+        ui.key("Enter");
+        ui.until("the export dialog", |ui| ui.inspect()["dialog"] == "export");
+        ui.key("Escape");
+        ui.frame();
+        keys_to(&mut ui, "tree-schema-shop");
+        assert_eq!(shift_f10(&mut ui), ["tree-menu-export-tables", "tree-menu-import-new-table"], "{size:?}: the schema row's menu");
+        assert!(ui.focused("tree-menu-export-tables"), "{size:?}: its first item has the keyboard");
+        step_to(&mut ui, "tree-menu-import-new-table", false);
+        step_to(&mut ui, "tree-menu-export-tables", true);
+        ui.key("Enter");
+        ui.until("the several tables' dialog", |ui| ui.inspect()["dialog"] == "exportTables");
+        ui.key("Escape");
+        ui.frame();
+    }
+}
+
+/// File ▸ Export Tables… is off with its reason while the tree has no schema selected, and with
+/// one, reached and chosen by the keys alone, opens the several tables' dialog for it.
+#[test]
+fn file_export_tables_acts_on_the_schema_selected_in_the_tree() {
+    let db = dbee_testkit::require_testdb!();
+    for size in [egui::vec2(1280.0, 800.0), egui::vec2(640.0, 420.0)] {
+        let mut ui = Ui::connected_in(db, size);
+        ui.focus("menu-File");
+        ui.key("Enter");
+        ui.frame();
+        ui.frame();
+        let entry = ui.tag("menu-schema.exportTables").unwrap_or_else(|| panic!("{size:?}: File lists Export Tables…"));
+        assert_eq!(entry["value"]["label"], json!("Export Tables…"), "{size:?}");
+        assert_eq!(entry.get("enabled"), Some(&json!(false)), "{size:?}: off with no schema selected");
+        assert_eq!(entry["value"]["why"], json!("Select a schema or a table in the tree first."), "{size:?}");
+        ui.key("Escape");
+        ui.frame();
+        ui.focus("tree-schema-shop");
+        ui.key("Space");
+        ui.frame();
+        ui.focus("menu-File");
+        ui.key("Enter");
+        ui.frame();
+        ui.frame();
+        tab_to(&mut ui, "menu-schema.exportTables");
+        ui.key("Enter");
+        ui.until("the several tables' dialog", |ui| ui.inspect()["dialog"] == "exportTables");
+        ui.key("Escape");
+        ui.frame();
+    }
+}
