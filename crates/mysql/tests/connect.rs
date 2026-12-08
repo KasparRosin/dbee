@@ -275,6 +275,36 @@ async fn tls_verify_full_needs_trusted_ca() {
     }
 }
 
+/// The connection keeps the SHA-256 of the certificate the server showed: one value per server,
+/// whichever mode accepted the certificate, directly and through the tunnel; none without TLS.
+/// (That it is the certificate's own SHA-256 is shown by MariaDB's dump tool, which checks it:
+/// the engine's export tests.)
+#[tokio::test]
+async fn tls_keeps_the_certificate_s_sha256() {
+    let db = require_testdb!();
+    let home = temp_home(None, Some(&db.sshd.known_hosts_line));
+    let t = tunnel(db, &home).await;
+    let mut seen = Vec::new();
+    for s in mysql_servers(db) {
+        assert_eq!(open(&config(s, SslMode::Disable), db).await.tls_fingerprint(), None, "{}", s.name);
+        if !rustls_can_reach(s) {
+            continue;
+        }
+        let first = open(&config(s, SslMode::Prefer), db).await.tls_fingerprint();
+        assert!(first.is_some_and(|f| f != [0; 32]), "{}: {first:?}", s.name);
+        for mode in [SslMode::Require, SslMode::VerifyCa, SslMode::VerifyFull] {
+            let direct = ConnectionConfig { ca_file: Some(db.ca_file.clone()), ..config(s, mode) };
+            assert_eq!(open(&direct, db).await.tls_fingerprint(), first, "{} {mode:?}", s.name);
+            let through = ConnectionConfig { ca_file: Some(db.ca_file.clone()), ..tunnelled(s, db, mode) };
+            let conn: Arc<dyn Connection> = Arc::new(open_tunnelled(&through, db, &t).await);
+            assert_eq!(conn.tls_fingerprint(), first, "{} {mode:?} through the tunnel", s.name);
+        }
+        seen.push(first);
+    }
+    assert!(seen.len() >= 4, "{seen:?}");
+    t.close().await;
+}
+
 #[tokio::test]
 async fn through_ssh_tunnel() {
     let db = require_testdb!();

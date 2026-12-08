@@ -224,6 +224,8 @@ fn child_env_has_no_pg_or_mysql_vars() {
         browse_tls: false,
         via: Via::Direct,
         allow_public_key: false,
+        fingerprint: None,
+        ssl_fp: false,
     })
     .unwrap();
     let ToolTls::Libpq(tls) = plan else { panic!("{plan:?}") };
@@ -508,9 +510,11 @@ fn names_after_double_dash_are_not_options_for_real_tools() {
     let closed = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
     for (tool, family) in [(&mysqldump, ToolFamily::Mysql), (&mariadb_dump, ToolFamily::Mariadb)] {
         let run = RunDir::create(&base).unwrap();
-        let tls = dbee_dump::tls::BridgeTls { upstream: None, tool: dbee_dump::tls::ToolSide::Plain { public_key: false } };
+        let plain = if family == ToolFamily::Mariadb { "--skip-ssl" } else { "--ssl-mode=DISABLED" };
+        let tls = dbee_dump::tls::MyTls { args: vec![plain.into()], note: None };
+        let target = mysql::MyTarget { host: "127.0.0.1", port: closed, forward: None, user: "root" };
         let mut cmd = ToolCommand::new(tool, &run);
-        mysql::connect(&mut cmd, &run, family, "root", "pw", closed, &tls).unwrap();
+        mysql::connect(&mut cmd, &run, &target, "pw", &tls).unwrap();
         cmd.names(&["--help", "--xml"]).unwrap();
         let mut running = start(cmd, Limits::default(), None).unwrap();
         let mut out = String::new();

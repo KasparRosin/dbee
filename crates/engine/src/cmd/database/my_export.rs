@@ -1,37 +1,35 @@
 //! `database.export` on MySQL and MariaDB: the family's own `mysqldump` or `mariadb-dump`,
-//! connected to dbee's TLS bridge on `127.0.0.1` ([`dbee_dump::tls::bridge`]), which carries its
-//! one connection to the server directly or through the connection's SSH tunnel, with dbee's own
-//! TLS check. The tool writes plain SQL to its standard output, which the job copies into a
-//! [`PartFile`] (on Windows it writes the part file itself, `--result-file`: its standard output
-//! would turn line ends into CR LF).
+//! connected to the server directly or through a loopback forward of the connection's SSH tunnel,
+//! with TLS by its own options ([`dbee_dump::tls::tls_plan`]). The tool writes plain SQL to its
+//! standard output, which the job copies into a [`PartFile`] (on Windows it writes the part file
+//! itself, `--result-file`: its standard output would turn line ends into CR LF).
 //!
-//! A cancel ends the tool; the bridge then closes, and with it the tool's server session. A
-//! finished dump is one whose tool ended 0 and whose file ends with the tool's trailer: text on
-//! the tool's error output alone is no failure (it goes to the output DETAILS shows).
+//! A cancel ends the tool, and with it its server session. A finished dump is one whose tool
+//! ended 0 and whose file ends with the tool's trailer: text on the tool's error output alone is
+//! no failure (it goes to the output DETAILS shows).
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use dbee_config::ALLOW_PUBLIC_KEY;
 use dbee_driver::transfer::Progress;
-use dbee_driver::{Connection, DbError, Limits, PartFile};
+use dbee_driver::{Connection, Limits, PartFile};
+use dbee_dump::command::mysql::{FORWARD_ACCEPTS, MyTarget};
 use dbee_dump::command::{ToolCommand, mysql};
 use dbee_dump::export::{
     MY_GRANT_LINES_MAX, MY_MASKING_POLICIES, MyExport, MyObjects, my_dump_args, my_dump_complete, my_progress_table, my_rights, plugin_dir,
 };
 use dbee_dump::secrets::RunDir;
-use dbee_dump::tls::bridge::{Bridge, BridgeError, Upstream};
-use dbee_dump::tls::{TlsInput, ToolTls, Via, tls_plan};
+use dbee_dump::tls::{ToolTls, tls_plan};
 use dbee_dump::tools::{Found, ToolFamily};
 use serde_json::json;
 
-use super::export::{Plan, command_failed, run_tool, tool_failed, wrote_no_export};
-use super::{DatabaseError, tools};
+use super::export::{Plan, command_failed, forward_refused, run_tool, tool_failed, wrote_no_export};
+use super::tools;
 use crate::Json;
-use crate::cmd::connection::db_error;
 use crate::jobs::Stop;
 use crate::transfers::side::SideError;
-use crate::transfers::{Failed, Warning, WarningCode, blocking, cancelled, file_failed, part_failed};
+use crate::transfers::{Failed, Warning, WarningCode, Words, blocking, cancelled, file_failed, part_failed};
 
 /// Runs the export of `plan` with `tool`, the run's secrets in `run`.
 pub(super) async fn run(
@@ -43,21 +41,14 @@ pub(super) async fn run(
     progress: &Progress,
     rights: Option<impl Future<Output = Result<Arc<dyn Connection>, SideError>> + Send>,
 ) -> Result<Json, Failed> {
-    let family = plan.ask.as_ref().map(|a| a.family).ok_or_else(|| Failed::from(crate::cmd::bad("no tool search for this connection")))?;
+    let ask = plan.ask.as_ref().ok_or_else(|| Failed::from(crate::cmd::bad("no tool search for this connection")))?;
+    let family = ask.family;
     let version = tool.reported.as_ref().map(|r| r.version).unwrap_or(plan.server);
-    let input = TlsInput {
-        family,
-        tool: version,
-        mode: plan.config.ssl_mode,
-        ca: plan.config.ca_file.clone(),
-        browse_tls: plan.browse_tls,
-        via: if plan.tunnel.is_some() { Via::Ssh } else { Via::Direct },
-        allow_public_key: plan.config.option_on(ALLOW_PUBLIC_KEY.id),
-    };
+    let input = tools::tls_input(ask, &tool, version, plan.config.option_on(ALLOW_PUBLIC_KEY.id));
     let tls = match tls_plan(&input) {
-        Ok(ToolTls::Bridge(tls)) => tls,
+        Ok(ToolTls::My(tls)) => tls,
         Ok(ToolTls::Libpq(_)) => return Err(crate::cmd::bad("a MySQL-family tool was planned with libpq's TLS").into()),
-        Err(refusal) => return Err(DatabaseError::ToolRefused(tools::tls_words(refusal)).into_error(refusal.why()).into()),
+        Err(refusal) => return Err(tools::tls_refused(refusal, ask.need.tool()).into()),
     };
     // What the account may not read is left out, each kind with a warning.
     let mut warnings = Vec::new();
@@ -77,16 +68,20 @@ pub(super) async fn run(
     if stop.is_set() {
         return Err(cancelled().into());
     }
-    let (host, port) = (plan.config.host.clone(), plan.config.port);
-    let upstream = match &plan.tunnel {
-        Some(tunnel) => Upstream::Ssh { tunnel: Arc::clone(tunnel), host: host.clone(), port },
-        None => Upstream::Direct { host: host.clone(), port },
+    let (host, port) = (plan.config.host.as_str(), plan.config.port);
+    // Through SSH: a loopback forward to the configured host as the SSH server resolves it, for
+    // the tool's one connection only.
+    let forward = match &plan.tunnel {
+        Some(tunnel) => {
+            Some(tunnel.forward(host, port, FORWARD_ACCEPTS).await.map_err(|e| Failed::from(forward_refused(host, port, &e.to_string())))?)
+        }
+        None => None,
     };
-    let bridge = Bridge::start(upstream, &tls, &run).await.map_err(|e| bridge_failed(&plan, &e))?;
+    let target = MyTarget { host, port, forward: forward.as_ref().map(|f| f.addr.port()), user: &plan.config.user };
     let program = tool.program();
     let plugins = plugin_dir(program);
     let mut cmd = ToolCommand::new(program, &run);
-    if let Err(e) = mysql::connect(&mut cmd, &run, family, &plan.config.user, &plan.password, bridge.port(), &tls) {
+    if let Err(e) = mysql::connect(&mut cmd, &run, &target, &plan.password, &tls) {
         return Err(command_failed(e));
     }
     let (path, force, allowed) = (plan.path.clone(), plan.force, plan.allowed_dirs.clone());
@@ -98,11 +93,17 @@ pub(super) async fn run(
     }
     let shown = cmd.shown();
     let no_cancel: Option<(std::future::Ready<Result<Arc<dyn Connection>, SideError>>, &str, &str)> = None;
-    let r = run_tool(cmd, part, stop, progress, no_cancel, my_progress_table, |pid| bridge.admit_only(pid)).await;
-    // Why the bridge closed the tool's connection, if it did: the tool says only that it lost it.
-    let closed = bridge.error();
-    // The tool has ended: the bridge, its connection and the password file go now.
-    drop(bridge);
+    let r = run_tool(cmd, part, stop, progress, no_cancel, my_progress_table, |pid| {
+        if let Some(forward) = &forward {
+            forward.admit_only(pid);
+        }
+    })
+    .await;
+    // Why the SSH server did not carry the tool's connection, if it did not: the tool says only
+    // that it could not connect.
+    let refused = forward.as_ref().and_then(dbee_ssh::Forward::error);
+    // The tool has ended: the forward and the password file go now.
+    drop(forward);
     drop(run);
     let (ended, part, copied, tables) = r?;
     log::info!("{} ended: {:?} after {} ms", ended.tool, ended.exit, ended.elapsed.as_millis());
@@ -112,8 +113,8 @@ pub(super) async fn run(
     let copied = match copied {
         Err(os) => return Err(file_failed(&plan.path, os).into()),
         Ok(_) if !ended.success() => {
-            return Err(match closed {
-                Some(e) => bridge_failed(&plan, &e),
+            return Err(match refused {
+                Some(e) => Failed::from(forward_refused(&plan.config.host, plan.config.port, &e.to_string())),
                 None => tool_failed(&ended, shown),
             });
         }
@@ -132,7 +133,8 @@ pub(super) async fn run(
     let tables = plan.items.unwrap_or(tables);
     progress.items_done.store(tables, Ordering::Relaxed);
     let dest = blocking(move || part.finish()).await?.map_err(|e| part_failed(&plan.path, e))?;
-    Ok(json!({ "path": dest, "tables": tables, "bytes": copied.bytes, "tool": tools::chosen_of(&tool), "warnings": warnings }))
+    let note = tls.note.map(|n| Words::new(n.code(), n.sentence(ask.need.tool())));
+    Ok(json!({ "path": dest, "tables": tables, "bytes": copied.bytes, "tool": tools::chosen_of(&tool), "warnings": warnings, "tlsNote": note }))
 }
 
 /// What `SHOW GRANTS` on `conn` says the account may not read of the plan's database; nothing
@@ -184,17 +186,5 @@ fn left_out_warning(objects: MyObjects, right: &str, database: &str) -> Warning 
         code,
         object: Some(database.to_owned()),
         message: format!("The file holds none of {database}'s {what}: the account lacks the {right} right to read them."),
-    }
-}
-
-/// The bridge's reason as the export's error: the SSH server's refusal as `forwardRefused`, the
-/// rest as dbee's own connection would report it (TLS in the driver's words).
-fn bridge_failed(plan: &Plan, e: &BridgeError) -> Failed {
-    match e {
-        BridgeError::Ssh(ssh) => super::export::forward_refused(&plan.config.host, plan.config.port, &ssh.to_string()).into(),
-        e => Failed::from(db_error(&match e.to_db_error() {
-            DbError::Other(m) => DbError::Other(format!("The export could not connect to {}:{}: {m}", plan.config.host, plan.config.port)),
-            other => other,
-        })),
     }
 }

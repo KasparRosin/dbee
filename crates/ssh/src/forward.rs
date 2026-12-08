@@ -8,8 +8,8 @@
 //! program's connections and closes its listener as it takes the last one; dropping it closes the
 //! listener and every connection it carries.
 //!
-//! Accepting ([`serve`]) knows nothing of what a connection carries: [`relay`] is one way to handle
-//! a connection, copying bytes both ways; `dbee-dump`'s TLS bridge is another, on the same loop.
+//! Accepting ([`serve`]) knows nothing of what a connection carries: [`relay`] handles each,
+//! copying bytes both ways.
 
 use std::collections::VecDeque;
 use std::future::Future;
@@ -101,9 +101,8 @@ impl Tunnel {
 /// served when one accept is left. The listener is closed as the last one is taken, before it is
 /// handled, and connections still waiting for the gate then are closed. A failed accept counts
 /// too, so a broken listener cannot spin. Ends when every handler has ended; cancelling it cancels
-/// them. Public for the other handlers of a loopback listener (`dbee-dump`'s TLS bridge), so the
-/// limit, the gate and the lifetime are kept in one place.
-pub async fn serve<F, H>(listener: TcpListener, max_accepts: usize, gate: Arc<Gate>, handle: H)
+/// them.
+async fn serve<F, H>(listener: TcpListener, max_accepts: usize, gate: Arc<Gate>, handle: H)
 where
     H: Fn(TcpStream) -> F,
     F: Future<Output = ()> + Send + 'static,

@@ -7,16 +7,13 @@ rust-version.workspace = true
 repository.workspace = true
 homepage.workspace = true
 publish = false
-description = "dbee whole-database export and import with each engine's own tools (L4): finding the tools and picking the version, starting them, and the TLS bridge for MySQL's and MariaDB's"
+description = "dbee whole-database export and import with each engine's own tools (L4): finding the tools and picking the version, their TLS options, and starting them"
 
 [lints]
 workspace = true
 
 [dependencies]
 dbee-config = { workspace = true }
-# The TLS bridge (tls/bridge.rs): the forward's accept loop and SSH channels, and dbee's own
-# client-side TLS settings for the bridge's upstream.
-dbee-ssh = { workspace = true }
 dbee-driver = { workspace = true }
 # The dump file's statements, split and checked against its tool's allowlist before they run.
 dbee-sql = { workspace = true }
@@ -25,14 +22,8 @@ flate2 = "1.1"
 # The key of the `\restrict` psql runs a plain dump behind: from the system's random source.
 getrandom = { workspace = true }
 tokio = { workspace = true }
-tokio-rustls = { workspace = true }
-rustls = { workspace = true }
-log = { workspace = true }
 # `Cause` goes on the wire as `toolFailed.known` and `server.known`.
 serde = { workspace = true }
-# The TLS bridge's one-run CA and its certificate for 127.0.0.1, made in memory. No default
-# features: ring as the signer (no aws-lc-sys) and PEM for the CA file the tool reads.
-rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
 
 # SIGTERM to a tool on cancel, so it can end its server session: std has no call for it and the crate has no `unsafe`.
 [target.'cfg(unix)'.dependencies]

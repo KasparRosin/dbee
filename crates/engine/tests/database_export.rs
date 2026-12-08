@@ -1,5 +1,5 @@
 //! `database.export` on MySQL, MariaDB and SQLite, through the real command: the family's own
-//! dump tool through dbee's TLS bridge (directly and through the test sshd), and SQLite's own
+//! dump tool with its own TLS options (directly and through the test sshd), and SQLite's own
 //! dump. The exports read the seeded database `shop` and change nothing; a test that needs the
 //! tool to wait holds a table lock in a client session of its own. One export of this file runs
 //! at a time.
@@ -59,8 +59,13 @@ fn direct(server: &Server, mode: SslMode, ca: Option<&Path>) -> TestSession {
 
 /// Through the test sshd, the host the server's service name.
 fn through_sshd(db: &TestDb, server: &Server) -> TestSession {
+    through_sshd_in(db, server, SslMode::Prefer, None)
+}
+
+/// [`through_sshd`] in `mode` with `ca`.
+fn through_sshd_in(db: &TestDb, server: &Server, mode: SslMode, ca: Option<&Path>) -> TestSession {
     let mut s = session_in(temp_home(Some(&db.keys.plain), Some(&db.sshd.known_hosts_line)));
-    let c = config(server, SslMode::Prefer, None);
+    let c = config(server, mode, ca);
     let c =
         ConnectionConfig { host: server.name.clone(), port: server.service_port, ssh: Some(common::ssh_config(SshAuth::Key { path: None })), ..c };
     let id = save(&mut s, c, Some(pw()));
@@ -261,13 +266,21 @@ fn database_export_on_each_mysql_family_server() {
         assert!(tables >= 2, "{}", server.name);
         // MySQL 5.7's image offers only Diffie-Hellman ciphers, which rustls lacks: dbee's own
         // connection refuses it in a TLS mode, so the export is reached only without TLS.
+        let ca = Some(db.ca_file.as_path());
         let modes: &[(SslMode, Option<&Path>)] = if five {
             &[(SslMode::Disable, None), (SslMode::Prefer, None)]
         } else {
-            &[(SslMode::Disable, None), (SslMode::Prefer, None), (SslMode::Require, None), (SslMode::VerifyFull, Some(db.ca_file.as_path()))]
+            &[
+                (SslMode::Disable, None),
+                (SslMode::Prefer, None),
+                (SslMode::Require, None),
+                (SslMode::Require, ca),
+                (SslMode::VerifyCa, ca),
+                (SslMode::VerifyFull, ca),
+            ]
         };
         for (mode, ca) in modes.iter().copied() {
-            let name = format!("{} {mode:?}", server.name);
+            let name = format!("{} {mode:?}{}", server.name, if ca.is_some() { " with the CA file" } else { "" });
             let mut s = direct(server, mode, ca);
             let r = export(&mut s, json!({}));
             let (done, text) = r.unwrap_or_else(|e| panic!("{name}: {e} [{}] {}", e.code(), e.data()));
@@ -282,7 +295,7 @@ fn database_export_on_each_mysql_family_server() {
         }
     }
     eprintln!("{}", ran.join("\n"));
-    assert!(ran.len() >= 18, "{ran:?}");
+    assert!(ran.len() >= 26, "{ran:?}");
 }
 
 /// A cell larger than `mysqldump`'s own packet limit (24 MiB) exports whole: dbee gives the tool
@@ -333,6 +346,159 @@ fn through_the_sshd_on_each_mysql_family_server() {
         assert_eq!(done["tables"], json!(shop_tables(server)), "{}", server.name);
         eprintln!("{} through the sshd: {} {}", server.name, done["tool"]["tool"], done["tool"]["version"]);
     }
+}
+
+/// What the dialog and the result say of a MySQL-family tool through SSH under `verify-full`.
+fn ssh_sentence(server: &Server) -> &'static str {
+    if server.kind == Kind::MariaDb {
+        "Through SSH, mariadb-dump accepts only the certificate dbee checked when it connected."
+    } else {
+        "Through SSH, mysqldump checks the certificate against the CA but cannot check the server's name."
+    }
+}
+
+/// Every MySQL-family server dbee reaches with TLS, through the test sshd in each mode that has
+/// it: the export runs (MariaDB's tool given the certificate dbee's connection accepted, MySQL's
+/// the CA), and under `verify-full` the tool state and the result say what the tool checks.
+#[test]
+fn through_the_sshd_in_each_tls_mode() {
+    let db = require_testdb!();
+    require_tools();
+    let _one = serial();
+    let ca = Some(db.ca_file.as_path());
+    let mut ran = Vec::new();
+    // MySQL 5.7's image offers only ciphers rustls lacks: dbee's own connection has no TLS there.
+    for server in db.servers_of(&[Kind::MySql, Kind::MariaDb]).filter(|s| !(s.kind == Kind::MySql && s.major() == 5)) {
+        for (mode, ca) in [(SslMode::Require, None), (SslMode::Require, ca), (SslMode::VerifyCa, ca), (SslMode::VerifyFull, ca)] {
+            let name = format!("{} {mode:?}{} through the sshd", server.name, if ca.is_some() { " with the CA file" } else { "" });
+            let mut s = through_sshd_in(db, server, mode, ca);
+            let state = s.run_blocking("database.findTools", json!({}), T).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(state["refusal"], Json::Null, "{name}: {state}");
+            let (done, text) = export(&mut s, json!({})).unwrap_or_else(|e| panic!("{name}: {e} [{}] {}", e.code(), e.data()));
+            assert_whole(&name, &text);
+            let note = if mode == SslMode::VerifyFull {
+                let code = if server.kind == Kind::MariaDb { "certificatePinned" } else { "nameUnchecked" };
+                json!({ "code": code, "message": ssh_sentence(server) })
+            } else {
+                Json::Null
+            };
+            assert_eq!(state["tlsNote"], note, "{name}: {state}");
+            assert_eq!(done["tlsNote"], note, "{name}: {done}");
+            ran.push(name);
+        }
+    }
+    eprintln!("{}", ran.join("\n"));
+    assert!(ran.len() >= 16, "{ran:?}");
+}
+
+/// MariaDB's tool through the test sshd under `verify-ca`, its command built at the dump level:
+/// given the SHA-256 that dbee's own connection through the tunnel kept, it dumps; given any
+/// other, it refuses in its own words. (The export through the sshd gives it the kept one:
+/// `through_the_sshd_in_each_tls_mode`.)
+#[test]
+fn mariadb_dump_through_the_sshd_takes_only_the_certificate_dbee_accepted() {
+    use dbee_dump::command::{ToolCommand, mysql};
+    use dbee_dump::tls::{TlsInput, ToolTls, Via, tls_plan};
+    use std::io::Read;
+    use std::sync::Arc;
+    let db = require_testdb!();
+    require_tools();
+    let _one = serial();
+    let tool = tool_of(ToolFamily::Mariadb, 13).unwrap();
+    let version = tool.reported.as_ref().unwrap().version;
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let home = temp_home(Some(&db.keys.plain), Some(&db.sshd.known_hosts_line));
+    let env = dbee_ssh::SshEnv { ssh_dir: Some(home.ssh_dir()), agent: dbee_ssh::AgentSource::None };
+    let ssh = common::ssh_config(SshAuth::Key { path: None });
+    let tunnel = Arc::new(rt.block_on(dbee_ssh::Tunnel::open(&ssh, &env, &dbee_ssh::SshSecrets::default(), None)).unwrap());
+    let drivers = dbee_drivers::all();
+    let base = dbee_testkit::repo_root().join("target").join("testkit").join("database");
+    std::fs::create_dir_all(&base).unwrap();
+    let mut ran = 0;
+    for server in db.servers_of(&[Kind::MariaDb]) {
+        let c = ConnectionConfig {
+            host: server.name.clone(),
+            port: server.service_port,
+            ssh: Some(ssh.clone()),
+            ..config(server, SslMode::VerifyCa, Some(db.ca_file.as_path()))
+        };
+        let target = dbee_driver::Target {
+            config: &c,
+            password: Some(&db.password),
+            tunnel: Some(Arc::clone(&tunnel)),
+            purpose: dbee_driver::Purpose::Browse,
+            create_file: false,
+            allowed_dirs: None,
+        };
+        let conn = rt.block_on(drivers.for_kind(DbKind::MariaDb).unwrap().connect(target)).unwrap();
+        let kept = conn.tls_fingerprint().unwrap_or_else(|| panic!("{}: no fingerprint kept", server.name));
+        let mut other = kept;
+        other[0] ^= 1;
+        for (fingerprint, takes) in [(kept, true), (other, false)] {
+            let name = format!("{} {}", server.name, if takes { "the kept certificate" } else { "another certificate" });
+            let input = TlsInput {
+                family: ToolFamily::Mariadb,
+                tool: version,
+                mode: SslMode::VerifyCa,
+                ca: Some(db.ca_file.clone()),
+                browse_tls: true,
+                via: Via::Ssh,
+                allow_public_key: false,
+                fingerprint: Some(fingerprint),
+                ssl_fp: true,
+            };
+            let Ok(ToolTls::My(tls)) = tls_plan(&input) else { panic!("{name}: {input:?}") };
+            let forward = rt.block_on(tunnel.forward(&server.name, server.service_port, mysql::FORWARD_ACCEPTS)).unwrap();
+            let run = dbee_dump::secrets::RunDir::create(&base).unwrap();
+            let mut cmd = ToolCommand::new(tool.program(), &run);
+            let to = mysql::MyTarget { host: &server.name, port: server.service_port, forward: Some(forward.addr.port()), user: "root" };
+            mysql::connect(&mut cmd, &run, &to, &db.password, &tls).unwrap();
+            cmd.flag("--no-data").names(&["shop"]).unwrap();
+            let mut running = dbee_dump::run::start(cmd, dbee_dump::run::Limits::default(), None).unwrap();
+            forward.admit_only(running.pid());
+            let mut out = String::new();
+            running.take_stdout().unwrap().read_to_string(&mut out).unwrap();
+            let ended = running.wait().unwrap();
+            assert_eq!(ended.success(), takes, "{name}: {:?}", ended.lines);
+            if takes {
+                assert!(out.contains("CREATE TABLE `customers`"), "{name}: {out}");
+            } else {
+                assert!(ended.lines.iter().any(|l| l.contains("Fingerprint validation")), "{name}: {:?}", ended.lines);
+            }
+        }
+        ran += 1;
+    }
+    rt.block_on(tunnel.close());
+    assert!(ran >= 2, "{ran}");
+}
+
+/// A CA file changed between dbee's login and the export: the tool reads it itself and fails in
+/// its own words (MySQL's tool under `verify-ca`, MariaDB's under `verify-full`, each given the
+/// CA file). The system's bundle does not hold the test CA.
+#[test]
+fn a_ca_file_changed_after_the_login_fails_in_the_tool_s_words() {
+    let db = require_testdb!();
+    require_tools();
+    let _one = serial();
+    let bundle = std::fs::read("/etc/ssl/certs/ca-certificates.crt").expect("the system's CA bundle");
+    let mut ran = 0;
+    for server in db.servers_of(&[Kind::MySql, Kind::MariaDb]).filter(|s| !(s.kind == Kind::MySql && s.major() == 5)) {
+        let mode = if server.kind == Kind::MariaDb { SslMode::VerifyFull } else { SslMode::VerifyCa };
+        let dir = dbee_testkit::repo_root().join("target").join("testkit").join("database");
+        std::fs::create_dir_all(&dir).unwrap();
+        let ca = dir.join(dbee_testkit::unique("ca") + ".crt");
+        std::fs::copy(&db.ca_file, &ca).unwrap();
+        let mut s = direct(server, mode, Some(&ca));
+        std::fs::write(&ca, &bundle).unwrap();
+        let e = export(&mut s, json!({})).err().unwrap_or_else(|| panic!("{}: the export ran", server.name));
+        assert_eq!(e.code(), "toolFailed", "{}: {e} {}", server.name, e.data());
+        let first = e.data()["firstLine"].as_str().unwrap_or_default().to_owned();
+        assert!(first.contains("2026"), "{}: {first}", server.name);
+        assert_eq!(files(&out_dir(&s)), Vec::<String>::new(), "{}: no file left", server.name);
+        std::fs::remove_file(&ca).unwrap();
+        ran += 1;
+    }
+    assert!(ran >= 4, "{ran}");
 }
 
 /// MySQL 5.7's root logs in with `mysql_native_password`, a plugin of MySQL's newer client tools,
@@ -911,4 +1077,72 @@ fn a_part_error_reads_the_same_from_every_export() {
     }
     assert_eq!(std::fs::read_to_string(&there).unwrap(), "keep me\n");
     assert!(folder.is_dir());
+}
+
+/// A stub `mariadb-dump` 13.0.2 in a folder of its own: `--version` answers its version line,
+/// `--help` prints `help`, and asked for anything else it writes a dump with the tool's last line.
+/// Every run's arguments go into `ran.log` there.
+fn stub_mariadb_dump(help: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = dbee_testkit::repo_root().join("target").join("engine-stubs").join(dbee_testkit::unique("sslfp"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let body = format!(
+        "#!/bin/sh\necho \"$0 $*\" >> '{}'\n\
+         if [ \"$1\" = --version ]; then echo 'mariadb-dump from 13.0.2-MariaDB, client 10.20 for debian-linux-gnu (x86_64)'; exit 0; fi\n\
+         for a in \"$@\"; do case \"$a\" in --help) printf '%s\\n' '{help}'; exit 0;; esac; done\n\
+         printf '%s\\n' '-- MariaDB dump 10.19  Distrib 13.0.2-MariaDB' 'CREATE TABLE t (a INT);' '-- Dump completed on 2026-12-08 10:00:00'\n",
+        dir.join("ran.log").display()
+    );
+    let part = dir.join("mariadb-dump.part");
+    std::fs::write(&part, body).unwrap();
+    std::fs::set_permissions(&part, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::rename(&part, dir.join("mariadb-dump")).unwrap();
+    dir
+}
+
+/// MariaDB's dump tool is told the certificate dbee accepted (`--ssl-fp`) where the connection
+/// checks one (verify-ca with the CA file), and is asked first, once, by its own help whether it
+/// takes it: a tool whose help lacks it is refused before it runs (`toolTooOldForTls`, naming it
+/// and no version); one whose help lists it runs with the fingerprint.
+#[test]
+fn a_mariadb_dump_is_asked_for_ssl_fp_by_its_help() {
+    let db = require_testdb!();
+    let _one = serial();
+    let server = db.server("mariadbnew").unwrap();
+    for takes in [false, true] {
+        let help = if takes {
+            "  --ssl-fp=name       Server certificate fingerprint (implies --ssl)."
+        } else {
+            "  --ssl-verify-server-cert\n                      Verify server certificate."
+        };
+        let tools = stub_mariadb_dump(help);
+        let home = temp_home(None, None);
+        let (dir, keys) = (home.home.clone(), db.ca_file.parent().unwrap().to_path_buf());
+        let mut s = common::session_in_adjusted(home, |o| {
+            o.allowed_targets = Some(vec![("127.0.0.1".into(), server.port)]);
+            o.allowed_dirs = Some(vec![dir, keys]);
+        });
+        s.set_tool_dirs(vec![tools.clone()]);
+        let id = save(&mut s, config(server, SslMode::VerifyCa, Some(db.ca_file.as_path())), Some(pw()));
+        open(&mut s, json!({ "id": id }));
+        let path = s.home.home.join("d.sql");
+        let r = s.run_blocking("database.export", json!({ "path": path }), T);
+        let log = std::fs::read_to_string(tools.join("ran.log")).unwrap_or_default();
+        let helps = log.lines().filter(|l| l.ends_with(" --no-defaults --help")).count();
+        let runs: Vec<&str> = log.lines().filter(|l| l.contains("--defaults-file=")).collect();
+        assert_eq!(helps, 1, "takes {takes}: asked once: {log}");
+        match r {
+            Err(e) if !takes => {
+                assert_eq!((e.code(), e.data()["why"]["code"].as_str()), ("toolRefused", Some("toolTooOldForTls")), "{e} {}", e.data());
+                assert_eq!(e.to_string(), "This mariadb-dump cannot be told which certificate to accept: it has no --ssl-fp.");
+                assert!(runs.is_empty() && !path.exists(), "{log}");
+            }
+            Ok(done) if takes => {
+                assert_eq!(done["tool"]["tool"], "mariadb-dump", "{done}");
+                assert!(runs.len() == 1 && runs[0].contains(" --ssl-fp="), "{log}");
+                assert!(path.exists());
+            }
+            other => panic!("takes {takes}: {other:?}"),
+        }
+    }
 }

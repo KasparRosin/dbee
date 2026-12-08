@@ -1137,9 +1137,6 @@ fn warning(code: WarningCode) -> Warning {
              are turned back: the file cannot tell the two instants apart, and loads each as one of them. To keep every instant, run the \
              query on a session in time zone '+00:00' and export again.",
         ),
-        WarningCode::DefaultsRepointed => {
-            ("numbered", "1 column default read a sequence of the file's own database (shop); it reads the new database's sequence of that name.")
-        }
         WarningCode::ZoneNotNamed => {
             return Warning {
                 code,

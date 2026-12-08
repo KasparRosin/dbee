@@ -1,7 +1,7 @@
 //! `database.export`: on Postgres the server's own `pg_dump`, through the
 //! connection's SSH tunnel by a loopback forward, writing to its standard output, which the job
-//! copies into a [`PartFile`]; on MySQL and MariaDB the family's dump tool through dbee's TLS
-//! bridge ([`super::my_export`]); on SQLite dbee's own dump ([`super::sqlite_export`]).
+//! copies into a [`PartFile`]; on MySQL and MariaDB the family's dump tool, the same way
+//! ([`super::my_export`]); on SQLite dbee's own dump ([`super::sqlite_export`]).
 //!
 //! The command checks what it can at once (the target of an isolated run, the destination); the
 //! job finds the tool, decides its TLS, writes the password file, opens the forward, starts the
@@ -130,6 +130,7 @@ async fn export(
         return super::sqlite_export::run(plan, stop, progress, control).await;
     }
     let ask = plan.ask.clone().ok_or_else(|| Failed::from(internal("no tool search for this connection")))?;
+    let tool_name = ask.need.tool();
     // An isolated run reads and writes only inside its own folders: the first allowed one (its
     // home) holds the run folder; any other run uses the system's temp folder.
     let run_base = plan.allowed_dirs.as_ref().and_then(|d| d.first().cloned()).unwrap_or_else(std::env::temp_dir);
@@ -182,11 +183,13 @@ async fn export(
         browse_tls: plan.browse_tls,
         via,
         allow_public_key: false,
+        fingerprint: None,
+        ssl_fp: false,
     };
     let libpq = match tls_plan(&input) {
         Ok(ToolTls::Libpq(libpq)) => libpq,
-        Ok(ToolTls::Bridge(_)) => return Err(crate::cmd::comes_later().into()),
-        Err(refusal) => return Err(DatabaseError::ToolRefused(tools::tls_words(refusal)).into_error(refusal.why()).into()),
+        Ok(ToolTls::My(_)) => return Err(crate::cmd::bad("a Postgres tool was planned with a MySQL tool's TLS").into()),
+        Err(refusal) => return Err(tools::tls_refused(refusal, tool_name).into()),
     };
     if stop.is_set() {
         return Err(cancelled().into());
@@ -301,7 +304,7 @@ pub(super) struct Copied {
 /// the tables its progress lines named.
 type ToolRun = (Ended, PartFile, Result<Copied, String>, u64);
 
-/// Starts the tool, tells `admit` its process id (the one process the forward or bridge then
+/// Starts the tool, tells `admit` its process id (the one process the SSH forward then
 /// serves), copies its output into `part` (or, for a tool that writes the part file itself, reads
 /// its size and end), counts the tables `progress_table` finds in its lines, and waits for it. On
 /// a stop, ends its backend from `cancel`'s control connection (Postgres: the connection, the

@@ -23,24 +23,16 @@ const PID_WAIT: Duration = Duration::from_secs(5);
 
 /// The process a listener serves, given once it has started ([`Gate::admit_only`]).
 #[derive(Debug, Default)]
-pub struct Gate {
-    /// The program's id; `None` once [`Gate::admit_any_process`] was called.
-    pid: OnceLock<Option<u32>>,
+pub(crate) struct Gate {
+    /// The program's id.
+    pid: OnceLock<u32>,
 }
 
 impl Gate {
     /// Only connections held by process `pid` are served from now on. A second call changes
     /// nothing: the first program is the one the listener is for.
-    pub fn admit_only(&self, pid: u32) {
-        if self.pid.set(Some(pid)).is_err() {
-            log::debug!("ssh: a loopback listener's program was given twice; the first one stays");
-        }
-    }
-
-    /// Every local process is served, as on systems without the check: for a program dbee did not
-    /// start itself and so has no id of (a tool run in a container by a test).
-    pub fn admit_any_process(&self) {
-        if self.pid.set(None).is_err() {
+    pub(crate) fn admit_only(&self, pid: u32) {
+        if self.pid.set(pid).is_err() {
             log::debug!("ssh: a loopback listener's program was given twice; the first one stays");
         }
     }
@@ -53,17 +45,16 @@ impl Gate {
         let waited = tokio::time::timeout(PID_WAIT, async {
             loop {
                 if let Some(pid) = self.pid.get() {
-                    return pid.as_ref();
+                    return *pid;
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await;
-        let Ok(pid) = waited.map(|pid| pid.copied()) else {
+        let Ok(pid) = waited else {
             log::warn!("ssh: a connection came to a loopback listener before its program was known; it was closed");
             return false;
         };
-        let Some(pid) = pid else { return true };
         let (Ok(listening), Ok(peer)) = (client.local_addr(), client.peer_addr()) else { return false };
         // `/proc` is read with blocking calls: off the accept loop's thread.
         let held = tokio::task::spawn_blocking(move || held_by(pid, peer, listening)).await.unwrap_or(false);

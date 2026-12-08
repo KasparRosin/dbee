@@ -7,8 +7,10 @@
 //! with TABLES the check list, none ticked at first; FILE with CHOOSE, the engine's name for the
 //! file (`shop-2026-12-05-1432.dump`, `.sql` for SQL) until a name is typed; then the tool line, read from the
 //! connection's `ToolState` (`database.findTools` runs each time the dialog opens): `Runs
-//! pg_dump 18.7 (/usr/lib/postgresql/18/bin).`, and `The file will need PostgreSQL tools 17 or
-//! newer to read it.` when the dialog data says `needsTool17`. SQLite has no tool and no FORMAT.
+//! pg_dump 18.7 (/usr/lib/postgresql/18/bin).`, under it the state's `tlsNote` in grey when it has
+//! one (MySQL and MariaDB through SSH under verify-full: what the tool checks), and `The file will
+//! need PostgreSQL tools 17 or newer to read it.` when the dialog data says `needsTool17`. SQLite
+//! has no tool and no FORMAT.
 //!
 //! Without a fitting tool the tool block stands in the tool line's place: what
 //! is needed and for which server, what was found and why each does not fit, how to install the
@@ -30,7 +32,8 @@
 //! chosen format can't be written with the tool, and what it needs), `dialog-keep-owners`,
 //! `dialog-tables-*` (the check list), `dialog-file`, `dialog-file-error`, `dialog-file-note`,
 //! `dialog-choose`, `dialog-tool` (value `{state, tool, version, path}`, state `asking`,
-//! `found`, `picked`, `missing`, `sandboxed`, `refused`), `dialog-needs-tool17`, `dialog-refused`
+//! `found`, `picked`, `missing`, `sandboxed`, `refused`), `dialog-tls-note` (value: the sentence),
+//! `dialog-needs-tool17`, `dialog-refused`
 //! (value `{code, why, whatToDo}`), the block's `dialog-tool-found` (value: the `Found:` lines),
 //! `dialog-install` (value: the line), `dialog-install-note` (value: the repository and conflict
 //! lines), `dialog-copy-install`, `dialog-look-again`, `dialog-choose-tool`, `dialog-tool-change` and
@@ -591,6 +594,8 @@ pub(crate) fn tool_says(tool: &Tool, name: &str, server: &str) -> ToolSays {
                         state,
                         value: json!({ "state": state, "tool": tool, "version": version, "path": path }),
                         line: Some((Words::from("Runs ").name(tool).plain(format!(" {version} (")).name(folder_of(path)).plain(")."), false)),
+                        // What the tool checks otherwise than dbee's own connection.
+                        second: t["tlsNote"]["message"].as_str().map(str::to_owned),
                         ..blank(state)
                     }
                 }
@@ -661,7 +666,10 @@ pub(crate) fn tool_part(ui: &mut egui::Ui, says: &ToolSays, needs: Option<&str>,
         _ => {}
     }
     if let Some(second) = &says.second {
-        ui.add(egui::Label::new(Text::Small.rich(second.as_str()).color(t.text_muted)).wrap());
+        let r = ui.add(egui::Label::new(Text::Small.rich(second.as_str()).color(t.text_muted)).wrap());
+        if matches!(says.state, "found" | "picked") {
+            tags.tag_value("dialog-tls-note", &r, second.as_str());
+        }
     }
     if says.state == "picked" {
         ui.add_space(FIELD_GAP);
@@ -1134,6 +1142,29 @@ mod tests {
         assert_eq!(line.as_deref(), Some("dbee couldn't look for pg_dump: the PATH could not be read."), "one full stop of its own");
         let twice = tool_says(&Tool::Failed("it timed out.".into()), "pg_dump", "PostgreSQL 18.7").line.map(|(w, _)| w.to_string());
         assert_eq!(twice.as_deref(), Some("dbee couldn't look for pg_dump: it timed out."), "never two");
+    }
+
+    /// A chosen tool with the state's `tlsNote` (MySQL and MariaDB through SSH under verify-full):
+    /// the sentence stands in grey under the tool line; without one there is no second line.
+    #[test]
+    fn a_chosen_tool_s_tls_note_stands_under_its_line() {
+        let chosen = dbee_engine::cmd::database::ToolChosen {
+            tool: "mysqldump".into(),
+            version: "26.10.0".into(),
+            path: "/usr/bin/mysqldump".into(),
+            picked: false,
+        };
+        let sentence = "Through SSH, mysqldump checks the certificate against the CA but cannot check the server's name.";
+        let state = ToolState {
+            family: "mysql".into(),
+            chosen: Some(chosen),
+            tls_note: Some(EngineWords::new("nameUnchecked", sentence)),
+            ..ToolState::default()
+        };
+        let says = tool_says(&Tool::Known(serde_json::to_value(&state).unwrap()), "mysqldump", "MySQL 26.10.0");
+        assert_eq!((says.state, says.second.as_deref(), says.off), ("found", Some(sentence), None));
+        let plain = ToolState { tls_note: None, ..state };
+        assert_eq!(tool_says(&Tool::Known(serde_json::to_value(&plain).unwrap()), "mysqldump", "MySQL 26.10.0").second, None);
     }
 
     /// Case A on Postgres: what is needed and for which server, what was found and why it does not

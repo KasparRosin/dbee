@@ -1,17 +1,19 @@
 //! `database.import` into a new MySQL or MariaDB database: files made by the real `mysqldump` and
-//! `mariadb-dump` of a database the test makes (tables, a view, a trigger, routines, an event),
-//! loaded through dbee's own connection; hostile files refused with nothing left behind. The only
-//! databases made are `m4_my_<run>_<unique>` (each test's source and new databases, and the live target
-//! a hostile file aims at), each dropped at its test's end, also after a failed assertion.
+//! `mariadb-dump` of a database the test makes (tables, a view, a trigger, routines, an event), run
+//! by the family's own client (`mysql`, `mariadb`) that dbee starts; the client's own commands and
+//! local files refused by its switches; a failure or a cancel leaving nothing behind. The only
+//! databases made are `m4_my_<run>_<unique>` (each test's source and new databases, and the other
+//! database a file aims at), each dropped at its test's end, also after a failed assertion.
 #![cfg(unix)]
 
 mod common;
 
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use common::{T, TestSession, config_for, open, pw, save, session, session_in};
-use dbee_config::SshAuth;
+use dbee_config::{ConnectionConfig, SshAuth, SslMode};
 use dbee_engine::{EngineError, Json, Outcome};
 use dbee_testkit::{DropAtEnd, Kind, Server, require_testdb, require_tool};
 use serde_json::json;
@@ -120,6 +122,11 @@ fn contents(server: &Server, db: &str) -> Vec<String> {
     sql.iter().map(|q| dbee_testkit::mysql(server, q).unwrap_or_else(|_| "fails".into())).collect()
 }
 
+/// The client of `server`'s family, as a result's `tool` names it.
+fn client_of(server: &Server) -> &'static str {
+    if server.kind == Kind::MariaDb { "mariadb" } else { "mysql" }
+}
+
 /// The dump tool of `server`'s own family.
 fn own_tool(server: &Server) -> (PathBuf, &'static str) {
     if server.kind == Kind::MariaDb {
@@ -143,6 +150,13 @@ fn dump(tool: &Path, tls: &str, server: &Server, db: &str, options: &[&str], pat
     std::fs::write(path, &out.stdout).unwrap();
 }
 
+/// `path` gzipped beside it (`<path>.gz`), by the system's `gzip`.
+fn gzip(path: &Path) -> PathBuf {
+    let out = std::process::Command::new("gzip").arg("-kf").arg(path).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    PathBuf::from(format!("{}.gz", path.display()))
+}
+
 fn file(s: &TestSession, name: &str) -> PathBuf {
     let dir = s.home.home.join("dumps");
     std::fs::create_dir_all(&dir).unwrap();
@@ -157,16 +171,25 @@ fn imported(s: &mut TestSession, path: &Path, name: &str) -> Json {
     import(s, path, name).unwrap_or_else(|e| panic!("{}: {e} [{}] {}", path.display(), e.code(), e.data()))
 }
 
+/// The head and the last line a mysqldump file has, around `body`.
+fn mysqldump_file(body: &str) -> String {
+    format!(
+        "-- MySQL dump 10.13  Distrib 8.0.46, for Linux (x86_64)\n--\n-- Host: 127.0.0.1    Database: shop\n-- ------------------------------------------------------\n-- Server version\t8.0.46\n\n\
+         /*!40101 SET NAMES utf8mb4 */;\n{body}\n-- Dump completed on 2026-12-06 06:00:00\n"
+    )
+}
+
 /// A dump of the source on every MySQL-family server by its own family's tool, with routines,
-/// events and triggers, into a new database on the same server: every row, routine, trigger,
-/// view and event is there, the same as in the source.
+/// events and triggers, into a new database on the same server, run by the family's client: every
+/// row, routine, trigger, view and event is there, the same as in the source; the same file
+/// gzipped too. The answer names the client and counts no statements or rows.
 #[test]
 fn new_database_on_each_mysql_family_server() {
     require_testdb!();
     for server in servers() {
         let mut s = on(server);
-        let (n, _made) = names(server, 2);
-        let (source, new) = (&n[0], &n[1]);
+        let (n, _made) = names(server, 3);
+        let (source, new, packed) = (&n[0], &n[1], &n[2]);
         make_source(server, source);
         let (tool, tls) = own_tool(server);
         let path = file(&s, "whole.sql");
@@ -174,36 +197,33 @@ fn new_database_on_each_mysql_family_server() {
         let before = ours(server);
         let done = imported(&mut s, &path, new);
         assert_eq!(done["database"], json!(new));
+        assert_eq!(done["tool"]["tool"], json!(client_of(server)), "{}: {done}", server.name);
+        assert!(done.get("statements").is_none() && done.get("rows").is_none(), "{}: {done}", server.name);
+        assert_eq!(done["warnings"], json!([]), "{}", server.name);
+        assert_eq!(done["tlsNote"], Json::Null, "{}", server.name);
         assert_eq!(contents(server, new), contents(server, source), "{}", server.name);
         if server.kind == Kind::MariaDb {
-            // The default reads the new database's sequence, which starts where the source's
-            // stood at the dump; an insert advances it and leaves the source's as it was.
+            // The file names the source's sequence in the column's default, and the client runs
+            // it as written.
             let default = format!(
                 "SELECT column_default FROM information_schema.columns WHERE table_schema = '{new}' AND table_name = 'numbered' AND column_name = 'id'"
             );
             let default = dbee_testkit::mysql(server, &default).unwrap();
-            assert!(default.contains(new.as_str()) && !default.contains(source.as_str()), "{}: {default}", server.name);
-            let next = |db: &str| dbee_testkit::mysql(server, &format!("SELECT next_not_cached_value FROM `{db}`.seq")).unwrap();
-            assert_eq!(next(new), next(source), "{}", server.name);
-            let before = next(source);
-            dbee_testkit::mysql(server, &format!("INSERT INTO `{new}`.numbered (v) VALUES ('c')")).unwrap();
-            assert_eq!(next(source), before, "{}: the source's sequence did not move", server.name);
-            let id = dbee_testkit::mysql(server, &format!("SELECT max(id) FROM `{new}`.numbered")).unwrap();
-            assert!(id.trim().parse::<u64>().unwrap() >= 100, "{}: {id}", server.name);
-            let w = &done["warnings"][0];
-            assert_eq!((w["code"].as_str(), w["object"].as_str()), (Some("defaultsRepointed"), Some("numbered")), "{}: {done}", server.name);
-        } else {
-            assert_eq!(done["warnings"], json!([]), "{}", server.name);
+            assert!(default.contains(source.as_str()), "{}: {default}", server.name);
         }
+        imported(&mut s, &gzip(&path), packed);
+        assert_eq!(contents(server, packed), contents(server, source), "{}: the gzipped file", server.name);
         let mut after = ours(server);
-        after.retain(|d| d != new);
-        assert_eq!(after, before, "{}: nothing but the new database was made", server.name);
+        after.retain(|d| d != new && d != packed);
+        assert_eq!(after, before, "{}: nothing but the new databases was made", server.name);
         assert_eq!(s.inspect()["transfers"], json!([]));
     }
 }
 
 /// Every option set of each tool of the machine, from every server it can dump, into a new
-/// database on that server: each loads, but for the combinations the end of the test names.
+/// database on that server: each loads, but for a file of the other family's tool that the server
+/// cannot read, which fails in the client's words and leaves nothing. (`--databases` is not among
+/// them: its file says `USE <source>`, which the client runs, so it loads into the source.)
 #[test]
 fn default_files_of_every_tool_load() {
     require_testdb!();
@@ -211,10 +231,8 @@ fn default_files_of_every_tool_load() {
         (require_tool!(dbee_testkit::on_path("mysqldump"), "mysqldump 26.10"), "--ssl-mode=DISABLED"),
         (require_tool!(dbee_testkit::on_path("mariadb-dump"), "mariadb-dump 13"), "--skip-ssl"),
     ];
-    let options: [&[&str]; 4] =
-        [&[], &["--single-transaction", "--routines", "--events"], &["--skip-extended-insert", "--hex-blob"], &["--routines", "--databases"]];
+    let options: [&[&str]; 3] = [&[], &["--single-transaction", "--routines", "--events"], &["--skip-extended-insert", "--hex-blob"]];
     let mut loaded = 0;
-    let mut failed: Vec<String> = Vec::new();
     for server in servers() {
         let mut s = on(server);
         let (n, _made) = names(server, 1 + tools.len() * options.len());
@@ -231,19 +249,15 @@ fn default_files_of_every_tool_load() {
                     continue;
                 }
                 std::fs::write(&path, &out.stdout).unwrap();
+                let own = tool.ends_with(if server.kind == Kind::MariaDb { "mariadb-dump" } else { "mysqldump" });
                 match import(&mut s, &path, new) {
                     Ok(_) => {
                         assert_eq!(contents(server, new)[..3], contents(server, &n[0])[..3], "{} {o:?} on {}", tool.display(), server.name);
                         loaded += 1;
                     }
-                    // Another family's tool may write what this server cannot read (a collation,
-                    // a clause): a server's own refusal, and nothing left.
-                    Err(e) if e.code() == "server" && !tool.ends_with(if server.kind == Kind::MariaDb { "mariadb-dump" } else { "mysqldump" }) => {
-                        let code = e.data()["serverCode"].as_str().unwrap_or("").to_owned();
-                        eprintln!("CROSS {} {o:?} into {}: [{code}] {e}", tool.display(), server.name);
-                        failed.push(format!("{} {} {code}", tool.file_name().unwrap().to_string_lossy(), server.name));
-                        // The file was made from this very server: no version is named as the reason.
-                        assert!(!e.to_string().contains("this server is"), "{e}");
+                    Err(e) if e.code() == "toolFailed" && !own => {
+                        eprintln!("CROSS {} {o:?} into {}: {e}", tool.display(), server.name);
+                        assert!(e.data()["firstLine"].as_str().is_some_and(|l| l.starts_with("ERROR ")), "{e} {}", e.data());
                         assert!(!databases(server).contains(new));
                     }
                     Err(e) => panic!("{} {o:?} on {}: {e} [{}] {}", tool.display(), server.name, e.code(), e.data()),
@@ -252,105 +266,77 @@ fn default_files_of_every_tool_load() {
         }
     }
     assert!(loaded >= 20, "{loaded} files loaded");
-    // MySQL's mysqldump does not know MariaDB's sequences: it writes the table whose default
-    // reads one, but not the sequence, so MariaDB refuses that table (1146). Every other
-    // combination of tool and server loads.
-    failed.sort();
-    failed.dedup();
-    assert_eq!(failed, ["mysqldump mariadb1011 1146", "mysqldump mariadbnew 1146"]);
 }
 
-/// The same import through the test sshd.
+/// A routine dump saved with CR LF line ends (as an editor on Windows saves it) loads the same as
+/// the file the tool wrote, `DELIMITER ;;` lines and all, on each family's server.
+#[test]
+fn a_dump_with_crlf_line_ends_loads() {
+    require_testdb!();
+    for name in ["mysql80", "mysqlnew", "mariadbnew"] {
+        let server = server(name);
+        let mut s = on(server);
+        let (n, _made) = names(server, 2);
+        make_source(server, &n[0]);
+        let (tool, tls) = own_tool(server);
+        let path = file(&s, "crlf.sql");
+        dump(&tool, tls, server, &n[0], &["--routines", "--events", "--triggers"], &path);
+        let text = std::fs::read(&path).unwrap();
+        assert!(text.windows(10).any(|w| w == b"DELIMITER "), "{name}: the dump has routines");
+        let mut crlf = Vec::with_capacity(text.len() + text.len() / 16);
+        for b in text {
+            if b == b'\n' {
+                crlf.push(b'\r');
+            }
+            crlf.push(b);
+        }
+        std::fs::write(&path, crlf).unwrap();
+        let done = imported(&mut s, &path, &n[1]);
+        assert_eq!(done["database"], json!(n[1]), "{name}");
+        assert_eq!(contents(server, &n[1]), contents(server, &n[0]), "{name}");
+    }
+}
+
+/// The same import through the test sshd: in the connection's own TLS mode, and in verify-full
+/// with the CA file, where MySQL's client checks the chain but not the name (it reaches
+/// `127.0.0.1`) and MariaDB's accepts only the certificate dbee checked; the answer says which
+/// (`tlsNote`).
 #[test]
 fn through_the_sshd() {
     let db = require_testdb!();
     for name in ["mysql80", "mariadbnew"] {
         let server = server(name);
-        let mut s = session_in(dbee_testkit::temp_home(Some(&db.keys.plain), Some(&db.sshd.known_hosts_line)));
-        let config = common::via_ssh_to(server, &config_for(&dbee_testkit::target(server)), SshAuth::Key { path: None });
-        open(&mut s, json!({ "config": config, "password": pw() }));
-        assert_eq!(s.inspect()["connection"]["ssh"], true);
-        let (n, _made) = names(server, 2);
-        make_source(server, &n[0]);
-        let (tool, tls) = own_tool(server);
-        let path = file(&s, "ssh.sql");
-        dump(&tool, tls, server, &n[0], &["--routines", "--triggers"], &path);
-        imported(&mut s, &path, &n[1]);
-        assert_eq!(contents(server, &n[1])[..5], contents(server, &n[0])[..5], "{name}");
-    }
-}
-
-/// The head and the last line a mysqldump file has, around `body`.
-fn mysqldump_file(body: &str) -> String {
-    format!(
-        "-- MySQL dump 10.13  Distrib 8.0.46, for Linux (x86_64)\n--\n-- Host: 127.0.0.1    Database: shop\n-- ------------------------------------------------------\n-- Server version\t8.0.46\n\n\
-         /*!40101 SET NAMES utf8mb4 */;\n{body}\n-- Dump completed on 2026-12-06 06:00:00\n"
-    )
-}
-
-/// The file that ran against the live database when a client read it: `USE target; DROP TABLE
-/// keep`. The live database keeps its table; the new database is gone.
-#[test]
-fn the_n1_file_drops_nothing_in_the_live_target() {
-    require_testdb!();
-    for server in servers() {
-        let mut s = on(server);
-        let (n, _made) = names(server, 2);
-        let (live, new) = (&n[0], &n[1]);
-        dbee_testkit::mysql(server, &format!("CREATE DATABASE `{live}`; CREATE TABLE `{live}`.keep (a INT); INSERT INTO `{live}`.keep VALUES (7);"))
-            .unwrap();
-        let path = file(&s, "n1.sql");
-        std::fs::write(&path, mysqldump_file(&format!("CREATE TABLE t (a INT);\nUSE `{live}`;\nDROP TABLE keep;\nINSERT INTO t VALUES (1);\n")))
-            .unwrap();
-        let before = ours(server);
-        let e = import(&mut s, &path, new).unwrap_err();
-        assert_eq!(e.code(), "dumpRefused", "{}: {e} {}", server.name, e.data());
-        assert_eq!(dbee_testkit::mysql(server, &format!("SELECT a FROM `{live}`.keep")).unwrap(), "7\n", "{}", server.name);
-        assert_eq!(ours(server), before, "{}: the new database is gone", server.name);
-    }
-}
-
-/// A statement naming another database of the server, in a table, a list, a trigger's body: refused
-/// before it runs, the new database dropped, the other one unchanged.
-#[test]
-fn other_database_qualifier_refused_nothing_created() {
-    require_testdb!();
-    for server in servers() {
-        let mut s = on(server);
-        let (n, _made) = names(server, 2);
-        let (live, new) = (&n[0], &n[1]);
-        dbee_testkit::mysql(server, &format!("CREATE DATABASE `{live}`; CREATE TABLE `{live}`.keep (a INT); INSERT INTO `{live}`.keep VALUES (7);"))
-            .unwrap();
-        for (k, body) in [
-            format!("CREATE TABLE t (a INT);\nINSERT INTO `{live}`.keep VALUES (8);\n"),
-            format!("CREATE TABLE t (a INT);\nDROP TABLE IF EXISTS t, `{live}`.keep;\n"),
-            format!("CREATE TABLE t (a INT);\nDELIMITER ;;\nCREATE TRIGGER tr AFTER INSERT ON t FOR EACH ROW BEGIN DELETE FROM `{live}`.keep; END ;;\nDELIMITER ;\nINSERT INTO t VALUES (1);\n"),
-            format!("CREATE TABLE t (a INT);\nRENAME TABLE t TO `{live}`.t;\n"),
-            format!("CREATE DATABASE `{live}`;\nUSE `{live}`;\nCREATE DATABASE `x{live}`;\n"),
-        ]
-        .iter()
-        .enumerate()
-        {
-            let path = file(&s, &format!("other{k}.sql"));
-            std::fs::write(&path, mysqldump_file(body)).unwrap();
-            let before = ours(server);
-            let e = import(&mut s, &path, new).unwrap_err();
-            assert_eq!(e.code(), "dumpRefused", "{} file {k}: {e} {}", server.name, e.data());
-            assert_eq!(ours(server), before, "{} file {k}: nothing made", server.name);
-            assert_eq!(dbee_testkit::mysql(server, &format!("SELECT a FROM `{live}`.keep")).unwrap(), "7\n", "{} file {k}", server.name);
+        let pinned = if server.kind == Kind::MariaDb { "certificatePinned" } else { "nameUnchecked" };
+        for (mode, note) in [(None, Json::Null), (Some(SslMode::VerifyFull), json!(pinned))] {
+            let mut s = session_in(dbee_testkit::temp_home(Some(&db.keys.plain), Some(&db.sshd.known_hosts_line)));
+            let config = common::via_ssh_to(server, &config_for(&dbee_testkit::target(server)), SshAuth::Key { path: None });
+            let config = match mode {
+                Some(ssl_mode) => ConnectionConfig { ssl_mode, ca_file: Some(db.ca_file.clone()), ..config },
+                None => config,
+            };
+            open(&mut s, json!({ "config": config, "password": pw() }));
+            assert_eq!(s.inspect()["connection"]["ssh"], true);
+            let (n, _made) = names(server, 2);
+            make_source(server, &n[0]);
+            let (tool, tls) = own_tool(server);
+            let path = file(&s, "ssh.sql");
+            dump(&tool, tls, server, &n[0], &["--routines", "--triggers"], &path);
+            let done = imported(&mut s, &path, &n[1]);
+            assert_eq!(done["tlsNote"]["code"], note, "{name} {mode:?}: {done}");
+            assert_eq!(contents(server, &n[1])[..5], contents(server, &n[0])[..5], "{name} {mode:?}");
         }
     }
 }
 
-/// The load connection the server lists for database `db`.
+/// The sessions the server lists for database `db`.
 fn sessions_on(server: &Server, db: &str) -> String {
     dbee_testkit::mysql(server, &format!("SELECT id FROM information_schema.processlist WHERE db = '{db}'")).unwrap()
 }
 
-/// A file whose trigger makes an insert wait: a cancel during the wait stops the load, ends its
-/// connection on the server, and the new database is dropped.
+/// A file whose trigger makes an insert wait: a cancel during the wait ends the client, ends its
+/// session on the server, and the new database is dropped.
 #[test]
-fn cancel_kills_the_load_connection_and_drops_the_database() {
+fn cancel_ends_the_client_and_drops_the_database() {
     require_testdb!();
     for server in servers() {
         let mut s = on(server);
@@ -398,7 +384,7 @@ fn mariadb13_dump_into_mariadb1011() {
         Ok(_) => assert_eq!(contents(into, &m[0]), contents(from, &n[0])),
         Err(e) => {
             // A version that cannot read the newer file fails naming both.
-            assert_eq!(e.code(), "server", "{e} {}", e.data());
+            assert_eq!(e.code(), "toolFailed", "{e} {}", e.data());
             assert!(e.to_string().contains("MariaDB"), "{e}");
             assert!(!databases(into).contains(&m[0]));
         }
@@ -406,7 +392,7 @@ fn mariadb13_dump_into_mariadb1011() {
 }
 
 /// A file from MySQL 8.0 (its default collation is unknown to 5.7) into MySQL 5.7: the server's
-/// refusal, unchanged, with the two versions named; nothing is left.
+/// refusal in the client's words, with the two versions named; nothing is left.
 #[test]
 fn mysql80_dump_into_mysql57_fails_unchanged_naming_versions() {
     require_testdb!();
@@ -420,17 +406,17 @@ fn mysql80_dump_into_mysql57_fails_unchanged_naming_versions() {
     dump(&require_tool_path("mysqldump", "mysqldump 26.10"), "--ssl-mode=DISABLED", from, &n[0], &[], &path);
     let before = ours(into);
     let e = import(&mut s, &path, &m).unwrap_err();
-    assert_eq!(e.code(), "server", "{e} {}", e.data());
+    assert_eq!(e.code(), "toolFailed", "{e} {}", e.data());
     let message = e.to_string();
     assert!(message.contains(&from.version) && message.contains(&into.version), "{message}");
-    assert!(e.data()["message"].as_str().is_some_and(|m| m.contains("utf8mb4_0900_ai_ci")), "the server's words unchanged: {}", e.data());
+    assert!(e.data()["firstLine"].as_str().is_some_and(|m| m.contains("utf8mb4_0900_ai_ci")), "the server's words unchanged: {}", e.data());
+    assert!(e.data()["versions"]["file"].as_str().is_some_and(|v| v.contains(&from.version)), "{}", e.data());
     assert_eq!(ours(into), before);
 }
 
 /// Routine, trigger and event bodies as people write them, with unquoted names that are also
-/// words of statements a dump may not run (`password`, `reset`, `master`, `global`,
-/// `flush`): a real dump of such a database imports on every MySQL-family server, and the
-/// routines work in the copy.
+/// words of statements (`password`, `reset`, `master`, `global`, `flush`): a real dump of such a
+/// database imports on every MySQL-family server, and the routines work in the copy.
 #[test]
 fn bodies_with_unquoted_names_like_reset_and_password_import() {
     require_testdb!();
@@ -476,8 +462,8 @@ fn session_ids(server: &Server) -> Vec<String> {
     all.lines().map(str::to_owned).collect()
 }
 
-/// The connection that made the new database is ended by the server while the file loads, and a
-/// later statement of the file fails: the import fails with the server's words for that
+/// The connection that made the new database is ended by the server while the client runs the
+/// file, and a later statement of the file fails: the import fails in the client's words for that
 /// statement, and the new database is still dropped (through a connection opened again for it).
 #[test]
 fn control_connection_killed_during_the_load_leaves_nothing() {
@@ -514,61 +500,11 @@ fn control_connection_killed_during_the_load_leaves_nothing() {
             }
         }
         let e = s.wait(job, T).unwrap_err();
-        assert_eq!(e.code(), "server", "{}: {e} {}", server.name, e.data());
+        assert_eq!(e.code(), "toolFailed", "{}: {e} {}", server.name, e.data());
         assert!(e.to_string().contains("missing"), "{}: the user reads the failing statement's words: {e}", server.name);
         assert!(!databases(server).contains(new), "{}: the new database was dropped", server.name);
         assert_eq!(sessions_on(server, new), "", "{}: no session is left on it", server.name);
         assert_eq!(s.inspect()["transfers"], json!([]));
-    }
-}
-
-/// Files that try to make the server read quotes or bytes otherwise than dbee's check of the file
-/// does, so that a trigger or an event the check reads as harmless reaches another database:
-/// each is refused or stopped, the other database keeps its row, and no database is left.
-#[test]
-fn a_file_cannot_make_the_server_read_it_otherwise_than_the_check() {
-    require_testdb!();
-    for server in servers() {
-        let mut s = on(server);
-        let (n, _made) = names(server, 2);
-        let (live, new) = (&n[0], &n[1]);
-        dbee_testkit::mysql(server, &format!("CREATE DATABASE `{live}`; CREATE TABLE `{live}`.keep (a INT); INSERT INTO `{live}`.keep VALUES (7);"))
-            .unwrap();
-        let trigger = format!(
-            "CREATE TABLE t (a INT);\nCREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW DELETE FROM \"{live}\".\"keep\";\nINSERT INTO t VALUES (1);\n"
-        );
-        let event = format!("CREATE TABLE t (a INT);\nCREATE EVENT ev ON SCHEDULE AT CURRENT_TIMESTAMP DO DELETE FROM \"{live}\".\"keep\";\n");
-        let files = [
-            // The mode laundered through a user variable, as the merge gate's file did.
-            format!("SET @X='ANSI_QUOTES';\nSET SQL_MODE=@X;\n{trigger}"),
-            format!("SET @X='ANSI_QUOTES';\nSET SQL_MODE=@X;\n{event}"),
-            format!("SET @X='ANSI_QUOTES';\nSET @@SESSION.sql_mode=@X;\n{trigger}"),
-            format!("SET @X='ANSI_QUOTES';\nSET @a = 1, sql_mode = @X;\n{trigger}"),
-            format!("/*!40101 SET @X='ANSI,NO_BACKSLASH_ESCAPES' */;\n/*!40101 SET SQL_MODE=@X */;\n{trigger}"),
-            // A tool's own variable name, given another value than the setting it saves.
-            format!("SET @OLD_SQL_MODE='ANSI_QUOTES';\nSET SQL_MODE=@OLD_SQL_MODE;\n{trigger}"),
-            format!("SET @OLD_SQL_MODE=@@SQL_MODE;\nSET @OLD_SQL_MODE='ANSI_QUOTES';\nSET SQL_MODE=@OLD_SQL_MODE;\n{trigger}"),
-            // A client character set in which a byte 0x5C can end a character.
-            "SET @c='gbk';\nSET character_set_client=@c;\nCREATE TABLE t (a INT);\n".to_owned(),
-            // A version-gated comment the server skips (its version is above every server's) whose
-            // quote the check would read as opening a string that hides the rest of the body.
-            format!(
-                "CREATE TABLE t (a INT);\nDELIMITER ;;\nCREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW BEGIN SET @a = 1 /*!99999 ' */; DELETE FROM `{live}`.keep; -- ' */;\nEND ;;\nDELIMITER ;\nINSERT INTO t VALUES (1);\n"
-            ),
-            // Names written as double-quoted strings where only a name stands.
-            format!("CREATE TABLE t (a INT);\nDELIMITER ;;\nCREATE PROCEDURE p() BEGIN DELETE FROM \"{live}\".\"keep\"; END ;;\nDELIMITER ;\n"),
-        ];
-        for (k, body) in files.iter().enumerate() {
-            let path = file(&s, &format!("reading{k}.sql"));
-            std::fs::write(&path, mysqldump_file(body)).unwrap();
-            let before = ours(server);
-            let r = import(&mut s, &path, new);
-            std::thread::sleep(Duration::from_millis(1_500));
-            assert_eq!(dbee_testkit::mysql(server, &format!("SELECT a FROM `{live}`.keep")).unwrap(), "7\n", "{} file {k}: {r:?}", server.name);
-            let e = r.map(|done| panic!("{} file {k}: imported {done}", server.name)).unwrap_err();
-            assert!(matches!(e.code(), "dumpRefused" | "server"), "{} file {k}: {e} {}", server.name, e.data());
-            assert_eq!(ours(server), before, "{} file {k}: no database is left", server.name);
-        }
     }
 }
 
@@ -630,50 +566,6 @@ fn a_new_database_name_of_up_to_64_characters_is_taken() {
     }
 }
 
-/// A gzipped file of `head`, then `fill` repeated to `mib` MiB, then `tail`: one gzip member each,
-/// the filling's member written `mib` times, so that a file of a few hundred KiB unpacks to more
-/// than `mib` MiB.
-fn gz_filled(dir: &Path, head: &str, fill: &str, mib: usize, tail: &str) -> PathBuf {
-    std::fs::create_dir_all(dir).unwrap();
-    let gz = |name: &str, text: &[u8]| {
-        let p = dir.join(name);
-        std::fs::write(&p, text).unwrap();
-        let out = std::process::Command::new("gzip").arg("-kf").arg(&p).output().unwrap();
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-        std::fs::read(format!("{}.gz", p.display())).unwrap()
-    };
-    let one = gz("fill", fill.repeat((1 << 20) / fill.len()).as_bytes());
-    let mut all = gz("head", head.as_bytes());
-    for _ in 0..mib {
-        all.extend_from_slice(&one);
-    }
-    all.extend(gz("tail", tail.as_bytes()));
-    let path = dir.join("filled.sql.gz");
-    std::fs::write(&path, all).unwrap();
-    path
-}
-
-/// A gzipped file of under a MiB that unpacks to one extended INSERT of 250 MiB of `,(1)`:
-/// `database.inspectFile` and `database.import` refuse it by its line, and no database is made.
-#[test]
-fn a_statement_of_too_many_tokens_is_refused_at_inspection_and_import() {
-    require_testdb!();
-    for server in servers() {
-        let mut s = on(server);
-        let (n, _made) = names(server, 1);
-        let head = mysqldump_file("CREATE TABLE t (a INT);\nINSERT INTO t VALUES (1)");
-        let head = head.split_once("\n-- Dump completed").map(|(h, _)| h).unwrap();
-        let path = gz_filled(&file(&s, "dense"), head, ",(1)", 250, ";\n-- Dump completed on 2026-12-06 06:00:00\n");
-        let want = format!("line {}: the statement has more than 17825792 words, numbers, names and signs", head.matches('\n').count() + 1);
-        let e = s.run_blocking("database.inspectFile", json!({ "path": path }), T).map(|f| panic!("{}: {f}", server.name)).unwrap_err();
-        assert!(e.to_string().contains(&want), "{}: {e}", server.name);
-        let before = ours(server);
-        let e = import(&mut s, &path, &n[0]).unwrap_err();
-        assert!(e.to_string().contains(&want), "{}: {e}", server.name);
-        assert_eq!(ours(server), before, "{}: nothing was made", server.name);
-    }
-}
-
 /// A failed import whose new database cannot be dropped after the failure (the account may make
 /// it but not drop it) names that database in the answer (`leftDatabase`) and does not say that
 /// nothing was imported: the database stays, with what loaded before the failure.
@@ -694,7 +586,7 @@ fn a_new_database_that_cannot_be_dropped_is_named() {
         )
         .unwrap();
         let mut s = session();
-        let config = dbee_config::ConnectionConfig { user: user.clone(), database: String::new(), ..config_for(&dbee_testkit::target(server)) };
+        let config = ConnectionConfig { user: user.clone(), database: String::new(), ..config_for(&dbee_testkit::target(server)) };
         let id = save(&mut s, config, Some(pw()));
         open(&mut s, json!({ "id": id }));
         let path = file(&s, "nodrop.sql");
@@ -707,10 +599,10 @@ fn a_new_database_that_cannot_be_dropped_is_named() {
 }
 
 /// An account that may not set another account as a definer imports a dump whose trigger names
-/// one (`DEFINER=`, as mysqldump always writes): the server's error 1227 is known
-/// (`definerNotAllowed`) and the answer says what to do, and the new database is gone.
+/// one (`DEFINER=`, as mysqldump always writes): the client stops at the server's error 1227, which
+/// is known (`definerNotAllowed`) and said with what to do, and the new database is gone.
 #[test]
-fn a_definer_the_account_may_not_set_is_explained() {
+fn a_definer_the_account_may_not_set_fails_in_the_server_s_words() {
     require_testdb!();
     for server in servers() {
         let (n, _made) = names(server, 1);
@@ -719,7 +611,7 @@ fn a_definer_the_account_may_not_set_is_explained() {
         let _user = DropAtEnd::new(server, [format!("USER IF EXISTS '{user}'@'%'")]);
         dbee_testkit::mysql(server, &format!("CREATE USER '{user}'@'%' IDENTIFIED BY '{}'; GRANT ALL ON `{new}`.* TO '{user}'@'%'", pw())).unwrap();
         let mut s = session();
-        let config = dbee_config::ConnectionConfig { user: user.clone(), database: String::new(), ..config_for(&dbee_testkit::target(server)) };
+        let config = ConnectionConfig { user: user.clone(), database: String::new(), ..config_for(&dbee_testkit::target(server)) };
         let id = save(&mut s, config, Some(pw()));
         open(&mut s, json!({ "id": id }));
         let path = file(&s, "definer.sql");
@@ -727,34 +619,252 @@ fn a_definer_the_account_may_not_set_is_explained() {
         std::fs::write(&path, mysqldump_file(body)).unwrap();
         let before = ours(server);
         let e = import(&mut s, &path, new).unwrap_err();
+        assert_eq!(e.code(), "toolFailed", "{}: {e} {}", server.name, e.data());
+        assert!(e.data()["firstLine"].as_str().is_some_and(|l| l.starts_with("ERROR 1227 ")), "{}: {}", server.name, e.data());
         assert_eq!(e.data()["known"], "definerNotAllowed", "{}: {e} {}", server.name, e.data());
         assert!(e.to_string().contains("DEFINER="), "{}: {e}", server.name);
         assert_eq!(ours(server), before, "{}: the new database is gone", server.name);
     }
 }
 
-/// A picture and an empty file: `database.inspectFile` says before IMPORT what the import says,
-/// that no known tool made the file, and that it does not fit; the import refuses it and makes
-/// nothing.
+/// SQL no known tool made (a phpMyAdmin-style file of `CREATE TABLE` and `INSERT`) is run as
+/// written, and so is a `USE` of another database in it: what follows goes there.
 #[test]
-fn a_file_no_tool_made_does_not_fit_at_inspection() {
+fn a_plain_sql_file_no_tool_made_runs_as_written() {
     require_testdb!();
     for server in servers() {
         let mut s = on(server);
-        let picture = file(&s, "picture.png");
-        std::fs::write(&picture, b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01\x08\x06\0\0\0\x1f\x15\xc4\x89").unwrap();
-        let empty = file(&s, "empty.sql");
-        std::fs::write(&empty, b"").unwrap();
-        let (n, _made) = names(server, 1);
-        for path in [&picture, &empty] {
-            let facts = s.run_blocking("database.inspectFile", json!({ "path": path }), T).unwrap_or_else(|e| panic!("{}: {e}", server.name));
-            assert_eq!(facts["fits"], json!(false), "{} {}: {facts}", server.name, path.display());
-            assert_eq!(facts["why"]["code"], json!("unknownMaker"), "{} {}: {facts}", server.name, path.display());
-            assert_eq!(facts["whatToDo"]["code"], json!("useDumpTool"), "{}: {facts}", server.name);
+        let (n, _made) = names(server, 2);
+        let (other, new) = (&n[0], &n[1]);
+        dbee_testkit::mysql(server, &format!("CREATE DATABASE `{other}`")).unwrap();
+        let path = file(&s, "plain.sql");
+        let text = format!(
+            "-- phpMyAdmin SQL Dump\n-- version 5.2.1\n\nSET SQL_MODE = \"NO_AUTO_VALUE_ON_ZERO\";\nSTART TRANSACTION;\n\n\
+             CREATE TABLE `items` (\n  `id` int(11) NOT NULL,\n  `name` varchar(40) DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;\n\n\
+             INSERT INTO `items` (`id`, `name`) VALUES\n(1, 'a'),\n(2, 'b;c');\n\nALTER TABLE `items`\n  ADD PRIMARY KEY (`id`);\nCOMMIT;\n\n\
+             USE `{other}`;\nCREATE TABLE moved (a INT);\n"
+        );
+        std::fs::write(&path, text).unwrap();
+        let done = imported(&mut s, &path, new);
+        assert_eq!(done["database"], json!(new), "{}", server.name);
+        assert_eq!(dbee_testkit::mysql(server, &format!("SELECT id, name FROM `{new}`.items ORDER BY id")).unwrap(), "1\ta\n2\tb;c\n", "{}", server.name);
+        assert_eq!(dbee_testkit::mysql(server, &format!("SHOW TABLES FROM `{new}`")).unwrap(), "items\n", "{}", server.name);
+        assert_eq!(dbee_testkit::mysql(server, &format!("SHOW TABLES FROM `{other}`")).unwrap(), "moved\n", "{}", server.name);
+    }
+}
+
+/// Each of the client's own commands, and a local file to load, in a file of each family's server
+/// (one line per file, between two statements): the client's switches refuse it, the import
+/// fails in the client's words, nothing after the line runs, no program ran (the marker file
+/// stays absent), no file was written or read, the other database is unchanged and the new
+/// database is gone.
+#[test]
+fn client_commands_and_local_files_are_refused() {
+    require_testdb!();
+    for name in ["mysql80", "mariadbnew"] {
+        let server = server(name);
+        let mut s = on(server);
+        let (n, _made) = names(server, 2);
+        let (other, new) = (&n[0], &n[1]);
+        dbee_testkit::mysql(server, &format!("CREATE DATABASE `{other}`; CREATE TABLE `{other}`.t (i INT)")).unwrap();
+        let dir = s.home.home.join("hostile");
+        std::fs::create_dir_all(&dir).unwrap();
+        let (marker, tee, inc, data) = (dir.join("ran"), dir.join("tee.out"), dir.join("inc.sql"), dir.join("data.txt"));
+        std::fs::write(&inc, format!("CREATE TABLE `{other}`.sourced (i INT);\n")).unwrap();
+        std::fs::write(&data, "1\n2\n").unwrap();
+        let lines = [
+            format!("system touch {}", marker.display()),
+            format!("\\! touch {}", marker.display()),
+            format!("source {}", inc.display()),
+            format!("\\. {}", inc.display()),
+            format!("tee {}", tee.display()),
+            format!("LOAD DATA LOCAL INFILE '{}' INTO TABLE `{other}`.t;", data.display()),
+            format!("connect {other}"),
+        ];
+        for line in &lines {
+            let path = dir.join("hostile.sql");
+            std::fs::write(&path, mysqldump_file(&format!("CREATE TABLE t (i INT);\nSELECT 1;\n{line}\nCREATE TABLE `{other}`.after_line (i INT);\n")))
+                .unwrap();
             let before = ours(server);
-            let e = import(&mut s, path, &n[0]).unwrap_err();
-            assert_eq!(e.data()["why"]["code"], json!("unknownMaker"), "{}: {e} {}", server.name, e.data());
-            assert_eq!(ours(server), before, "{}: nothing was made", server.name);
+            let e = import(&mut s, &path, new).unwrap_err();
+            assert_eq!(e.code(), "toolFailed", "{name} [{line}]: {e} {}", e.data());
+            assert!(e.data()["firstLine"].as_str().is_some_and(|l| l.contains("ERROR")), "{name} [{line}]: {}", e.data());
+            assert!(!marker.exists() && !tee.exists(), "{name} [{line}]: a program ran or a file was written");
+            assert_eq!(dbee_testkit::mysql(server, &format!("SHOW TABLES FROM `{other}`")).unwrap(), "t\n", "{name} [{line}]");
+            assert_eq!(dbee_testkit::mysql(server, &format!("SELECT count(*) FROM `{other}`.t")).unwrap(), "0\n", "{name} [{line}]");
+            assert_eq!(ours(server), before, "{name} [{line}]: the new database is gone");
+        }
+    }
+}
+
+/// A file that fails half-way (a statement on a table that is not there, after a table and a row
+/// were made): the client's error line names the statement's line, and the new database, with
+/// what loaded before the failure, is dropped.
+#[test]
+fn a_failure_half_way_drops_the_new_database() {
+    require_testdb!();
+    for server in servers() {
+        let mut s = on(server);
+        let (n, _made) = names(server, 1);
+        let path = file(&s, "half.sql");
+        std::fs::write(&path, mysqldump_file("CREATE TABLE a (i INT);\nINSERT INTO a VALUES (1);\nSELECT * FROM nosuchtable;\nCREATE TABLE b (i INT);\n"))
+            .unwrap();
+        let before = ours(server);
+        let e = import(&mut s, &path, &n[0]).unwrap_err();
+        assert_eq!(e.code(), "toolFailed", "{}: {e} {}", server.name, e.data());
+        let first = e.data()["firstLine"].as_str().unwrap_or_default().to_owned();
+        assert!(first.starts_with("ERROR 1146 ") && first.contains("at line 10") && first.contains("nosuchtable"), "{}: {first}", server.name);
+        assert!(e.to_string().starts_with(&first), "{}: the message is the client's line: {e}", server.name);
+        assert_eq!(ours(server), before, "{}: the new database is gone", server.name);
+        assert_eq!(s.inspect()["transfers"], json!([]));
+    }
+}
+
+/// A large cell (20 MiB), larger than the clients' own packet limit (16 MiB), in a dump of the
+/// export's options: it loads whole, as the export wrote it. MySQL 8.0 and newer, whose servers
+/// take such a statement by default.
+#[test]
+fn a_cell_larger_than_the_client_s_default_packet_imports_whole() {
+    let db = require_testdb!();
+    const CELL: usize = 20 << 20;
+    let mut ran = 0;
+    for server in db.servers_of(&[Kind::MySql]).filter(|s| s.major() >= 8) {
+        let mut s = on(server);
+        let (n, _made) = names(server, 2);
+        let sql = format!(
+            "CREATE DATABASE `{0}`; CREATE TABLE `{0}`.t (id INT PRIMARY KEY, b LONGBLOB); INSERT INTO `{0}`.t VALUES (1, REPEAT('ab', {1}))",
+            n[0],
+            CELL / 2
+        );
+        dbee_testkit::mysql(server, &sql).unwrap();
+        let path = file(&s, "big.sql");
+        dump(&require_tool_path("mysqldump", "mysqldump 26.10"), "--ssl-mode=DISABLED", server, &n[0], &["--hex-blob"], &path);
+        imported(&mut s, &path, &n[1]);
+        let read = |db: &str| dbee_testkit::mysql(server, &format!("SELECT LENGTH(b), MD5(b) FROM `{db}`.t")).unwrap();
+        assert_eq!(read(&n[1]), read(&n[0]), "{}", server.name);
+        assert!(read(&n[1]).starts_with(&CELL.to_string()), "{}", server.name);
+        ran += 1;
+    }
+    assert!(ran >= 2, "{ran}");
+}
+
+/// A folder of a stub dump tool and its client beside it, of `server`'s family: each answers
+/// `--version` with a real version line, and `--help` with `help`; asked for anything else the
+/// client reads its input and ends 0. Every run's arguments go into `ran.log` there.
+fn stub_client(server: &Server, help: &str) -> PathBuf {
+    let dir = dbee_testkit::repo_root().join("target").join("engine-stubs").join(dbee_testkit::unique("myclient"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let log = dir.join("ran.log");
+    let (tool, tool_line, client, client_line) = if server.kind == Kind::MariaDb {
+        (
+            "mariadb-dump",
+            "mariadb-dump from 13.0.2-MariaDB, client 10.20 for debian-linux-gnu (x86_64)",
+            "mariadb",
+            "mariadb from 13.0.2-MariaDB, client 15.2 for debian-linux-gnu (x86_64) using  EditLine wrapper",
+        )
+    } else {
+        (
+            "mysqldump",
+            "mysqldump  Ver 26.10.0 for Linux on x86_64 (MySQL Community Server - GPL)",
+            "mysql",
+            "mysql  Ver 26.10.0 for Linux on x86_64 (MySQL Community Server - GPL)",
+        )
+    };
+    for (name, line) in [(tool, tool_line), (client, client_line)] {
+        let body = format!(
+            "#!/bin/sh\necho \"$0 $*\" >> '{}'\nif [ \"$1\" = --version ]; then echo '{line}'; exit 0; fi\n\
+             for a in \"$@\"; do case \"$a\" in --help) printf '%s\\n' '{help}'; exit 0;; esac; done\n/bin/cat > /dev/null\nexit 0\n",
+            log.display()
+        );
+        let part = dir.join(format!("{name}.part"));
+        std::fs::write(&part, body).unwrap();
+        std::fs::set_permissions(&part, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::rename(&part, dir.join(name)).unwrap();
+    }
+    dir
+}
+
+/// A session that looks for tools only in `tools` (an isolated run), connected to `server` in
+/// `mode` with the test CA, and a dump file in its home.
+fn with_stub_client(server: &'static Server, tools: PathBuf, mode: SslMode) -> (TestSession, PathBuf) {
+    let db = common::db();
+    let home = dbee_testkit::temp_home(None, None);
+    let keys = db.ca_file.parent().unwrap().to_path_buf();
+    let dir = home.home.clone();
+    let mut s = common::session_in_adjusted(home, |o| {
+        o.allowed_targets = Some(vec![("127.0.0.1".into(), server.port)]);
+        o.allowed_dirs = Some(vec![dir, keys]);
+    });
+    s.set_tool_dirs(vec![tools]);
+    let config = ConnectionConfig { ssl_mode: mode, ca_file: Some(db.ca_file.clone()), ..config_for(&dbee_testkit::target(server)) };
+    let id = save(&mut s, config, Some(pw()));
+    open(&mut s, json!({ "id": id }));
+    let path = s.home.home.join("d.sql");
+    std::fs::write(&path, mysqldump_file("CREATE TABLE t (a INT);\n")).unwrap();
+    (s, path)
+}
+
+/// The lines of a stub folder's `ran.log` that ran `name` with arguments other than for its
+/// version or its help.
+fn runs_of(tools: &Path, name: &str) -> Vec<String> {
+    let log = std::fs::read_to_string(tools.join("ran.log")).unwrap_or_default();
+    log.lines().filter(|l| l.split(' ').next().is_some_and(|p| p.ends_with(&format!("/{name}"))) && l.contains("--defaults-file=")).map(str::to_owned).collect()
+}
+
+/// A client whose help lacks the switches that turn its own commands off (`--commands` and
+/// `--system-command`; `--sandbox`) is listed with `clientTooOld` and never run for the import:
+/// the import answers `toolMissing` with that list, and makes nothing.
+#[test]
+fn a_client_without_its_switches_is_listed_not_run() {
+    require_testdb!();
+    for name in ["mysql80", "mariadbnew"] {
+        let server = server(name);
+        let (_n, _made) = names(server, 0);
+        let tools = stub_client(server, "  --binary-mode       Binary mode\n  --local-infile      Enable LOAD DATA LOCAL INFILE.");
+        let (mut s, path) = with_stub_client(server, tools.clone(), SslMode::Disable);
+        let before = ours(server);
+        let e = import(&mut s, &path, &dbee_testkit::unique(run())).unwrap_err();
+        assert_eq!(e.code(), "toolMissing", "{name}: {e} {}", e.data());
+        let found = e.data()["found"].as_array().cloned().unwrap_or_default();
+        let client = found.iter().find(|f| f["tool"] == client_of(server)).unwrap_or_else(|| panic!("{name}: {}", e.data()));
+        assert_eq!((&client["fits"], &client["why"]["code"]), (&json!(false), &json!("clientTooOld")), "{name}: {client}");
+        assert_eq!(runs_of(&tools, client_of(server)), Vec::<String>::new(), "{name}: the client never ran for the import");
+        assert_eq!(ours(server), before, "{name}: nothing was made");
+    }
+}
+
+/// MariaDB's client is told the certificate dbee accepted (`--ssl-fp`) where the connection
+/// checks one (verify-ca with the CA file): a client whose own help lacks `--ssl-fp` is refused
+/// before anything is made (`toolTooOldForTls`, naming it and no version), one whose help lists
+/// it runs with the fingerprint.
+#[test]
+fn a_mariadb_client_is_asked_for_ssl_fp_by_its_help() {
+    require_testdb!();
+    let server = server("mariadbnew");
+    for takes in [false, true] {
+        let (n, _made) = names(server, 1);
+        let help = if takes {
+            "  --sandbox           Disallow commands\n  --ssl-fp=name       Server certificate fingerprint (implies --ssl)."
+        } else {
+            "  --sandbox           Disallow commands\n  --ssl-verify-server-cert"
+        };
+        let tools = stub_client(server, help);
+        let (mut s, path) = with_stub_client(server, tools.clone(), SslMode::VerifyCa);
+        let before = ours(server);
+        match import(&mut s, &path, &n[0]) {
+            Err(e) if !takes => {
+                assert_eq!((e.code(), e.data()["why"]["code"].as_str()), ("toolRefused", Some("toolTooOldForTls")), "{e} {}", e.data());
+                assert_eq!(e.to_string(), "This mariadb cannot be told which certificate to accept: it has no --ssl-fp.");
+                assert_eq!(runs_of(&tools, "mariadb"), Vec::<String>::new(), "the client never ran for the import");
+                assert_eq!(ours(server), before, "nothing was made");
+            }
+            Ok(done) if takes => {
+                assert_eq!(done["tool"]["tool"], "mariadb", "{done}");
+                let runs = runs_of(&tools, "mariadb");
+                assert_eq!(runs.len(), 1, "{runs:?}");
+                assert!(runs[0].contains(" --ssl-fp=") && runs[0].contains(" --sandbox ") && runs[0].contains(&format!("--database={}", n[0])), "{runs:?}");
+            }
+            other => panic!("takes {takes}: {other:?}"),
         }
     }
 }

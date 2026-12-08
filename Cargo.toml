@@ -64,7 +64,8 @@ rustls-platform-verifier = "0.7"
 futures-util = "0.3"
 # The update check. Versions compared as semver; already in the tree through rustc_version's users.
 semver = "1"
-# The release manifest's ed25519 signature; already in the tree through rustls and russh.
+# The release manifest's ed25519 signature, and the SHA-256 of a MySQL server's certificate; already in
+# the tree through rustls and russh.
 ring = "0.17"
 # One HTTPS GET of the release manifest. No default features: rustls without a provider of its own
 # (dbee hands it ring) and the OS certificate verifier, so no webpki-roots, aws-lc or native-tls.

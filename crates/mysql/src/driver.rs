@@ -41,6 +41,10 @@ impl Connection for MySqlConnection {
         MySqlConnection::info(self)
     }
 
+    fn tls_fingerprint(&self) -> Option<[u8; 32]> {
+        MySqlConnection::tls_fingerprint(self)
+    }
+
     fn dialect(&self) -> Dialect {
         Dialect::MySql
     }

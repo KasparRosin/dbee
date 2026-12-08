@@ -21,6 +21,8 @@ dbee-driver = { workspace = true }
 tokio = { workspace = true }
 tokio-rustls = { workspace = true }
 rustls = { workspace = true }
+# The SHA-256 of the server's certificate, which MariaDB's tools are given to accept (`--ssl-fp`).
+ring = { workspace = true }
 mysql_common = { workspace = true }
 log = { workspace = true }
 

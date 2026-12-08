@@ -134,6 +134,10 @@ pub struct ToolState {
     /// Per file format the export can write, whether the chosen tool makes it: `[{format:
     /// "archive" | "sql", fits, needs}]`. Empty for an import's state.
     pub formats: Vec<FormatFit>,
+    /// What the chosen MySQL-family tool checks otherwise than dbee's own connection, which the
+    /// dialog says beside it: through SSH under `verify-full` (`nameUnchecked`,
+    /// `certificatePinned`). `null` otherwise.
+    pub tls_note: Option<Words>,
 }
 
 /// Whether the chosen tool makes one file format, and the tool that format needs.
@@ -524,9 +528,8 @@ fn export(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
         return Err(bad(format!("tables can be picked only in {}, the connection's database", c.config.database)));
     }
     let ask = tools::export_ask(s, id, kind == DbKind::Postgres && format == Some("sql"));
-    // An isolated run: the tool's target is checked like `connection.open`'s, before any tool or
-    // bridge starts (through SSH the SSH server counts; the bridge resolves the host itself; a
-    // file is no target).
+    // An isolated run: the tool's target is checked like `connection.open`'s, before any tool
+    // starts (through SSH the SSH server counts; a file is no target).
     crate::allowed::check(s.allowed_targets.as_deref(), &c.config)?;
     // What `database.findTools` found, until LOOK AGAIN runs it again: a refusal or a missing
     // tool is answered at once (the export's job searches only without it).
@@ -1074,7 +1077,7 @@ mod tests {
         let state = find_tools(&mut s);
         let mut keys: Vec<&String> = state.as_object().unwrap().keys().collect();
         keys.sort();
-        assert_eq!(keys, ["chosen", "family", "formats", "found", "install", "needs", "refusal", "sandboxed"]);
+        assert_eq!(keys, ["chosen", "family", "formats", "found", "install", "needs", "refusal", "sandboxed", "tlsNote"]);
         assert_eq!((&state["family"], &state["needs"]), (&json!("postgres"), &json!({ "tool": "pg_dump", "atLeast": "14" })));
         assert_eq!((&state["chosen"], &state["refusal"], &state["sandboxed"]), (&Json::Null, &Json::Null, &json!(false)));
         assert_eq!(
@@ -1232,8 +1235,8 @@ mod tests {
     }
 
     /// Through SSH, a target the SSH server refuses: the export says the forward's reason as
-    /// `forwardRefused`, not the tool's "connection closed": on Postgres (the loopback forward) and
-    /// on MySQL (the TLS bridge's channel).
+    /// `forwardRefused`, not the tool's "connection closed": on Postgres and on MySQL (each tool's
+    /// loopback forward).
     #[test]
     fn a_forward_the_ssh_server_refuses_says_why() {
         let db = dbee_testkit::require_testdb!();
@@ -1283,10 +1286,10 @@ mod tests {
         }
     }
 
-    /// The TLS bridge resolves and connects to the host itself: an isolated run checks its
-    /// allowed targets before the bridge or any tool starts.
+    /// The tool connects to the host itself: an isolated run checks its allowed targets before any
+    /// tool starts, not even for its version.
     #[test]
-    fn isolated_run_refuses_a_target_before_the_bridge() {
+    fn isolated_run_refuses_a_target_before_any_tool_starts() {
         let db = dbee_testkit::require_testdb!();
         let server = db.server("mysql80").unwrap();
         let dir = dbee_testkit::repo_root().join("target").join("testkit").join("database").join(dbee_testkit::unique("mystubs"));
