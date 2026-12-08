@@ -1,6 +1,6 @@
 # Decisions
 
-> **Last reviewed:** 2026-11-23 · **Last updated:** 2026-12-08 · **Change:** minor (a dump is imported by the database's own client into a new database, replacing is cut, the close question keeps its shape; the entries on dbee's own dump import and on replacing are marked superseded)
+> **Last reviewed:** 2026-11-23 · **Last updated:** 2026-12-08 · **Change:** minor (what a MySQL account may export is asked of the server, which tools run by owner, the repeated hour is not warned about; a dump is imported by the database's own client into a new database, replacing is cut, the close question keeps its shape; the entries on dbee's own dump import and on replacing are marked superseded)
 
 Significant decisions, newest last. Add an entry for every significant dependency, platform or process choice.
 
@@ -447,6 +447,8 @@ Significant decisions, newest last. Add an entry for every significant dependenc
 
 ## 2026-12-06: The repeated daylight-saving hour is warned about, not repaired
 
+- **Superseded** on 2026-12-08 by "The repeated daylight-saving hour is written as the session shows it" below. The text that follows is what was decided then.
+
 - **Decision:** a query result exported as SQL from MySQL or MariaDB writes each `TIMESTAMP` as the text the server printed in the tab's time zone. In a zone with daylight saving, the two instants of the hour the clocks repeat print alike, and the file loads both as one of them. dbee does not try to tell them apart; it warns (`localTimeTwice`) when a value falls in that hour (asked of the tab's session), or, for a result run again for the file, whenever the zone changes its offset in any year from 1970 to 2037, and says to run the query in a session in time zone `'+00:00'` and export again. A table's export is written in `'+00:00'` and has no such hour.
 - **Why:** a result holds the printed text only, and the instant it came from is not in it, so a file written from it cannot be made exact afterwards. Guessing one of the two would change data without saying so. The warning names the column, how many values and the first, so the user can decide, and the remedy gives a result that keeps every instant.
 
@@ -475,3 +477,21 @@ Significant decisions, newest last. Add an entry for every significant dependenc
 - **Decision:** disconnecting, quitting and closing a tab ask the question they asked before this work: a transaction first (COMMIT, ROLLBACK or CANCEL), otherwise query text or staged changes. One sentence is added: a running export or import is named first, with what stopping it leaves. The list of every loss and its DISCONNECT ANYWAY button are not kept.
 - **Why:** the larger list changed a question people already know and was not needed to stop a transfer safely: nothing is stopped before the answer, then dbee waits up to 10 seconds for the transfer.
 - **What it costs:** if a transfer ends while the question is on screen, the question still says it runs until it is answered; nothing is lost.
+
+## 2026-12-08: What a MySQL or MariaDB account may export is asked of the server, with the dump tool's own statements
+
+- **Decision:** dbee does not read an account's `SHOW GRANTS`. Before a whole-database export it asks the server for the database's events and routines with the statements the dump tool itself sends, and leaves out, with a warning (`eventsLeftOut`, `routinesLeftOut`), only the kind that would stop the tool: events the server refuses to list, and routines the server refuses to list or whose code the account may not read. Triggers and routines the server hides from the account are left out by the dump tool without a word.
+- **Why:** a reader of grant syntax was wrong for roles, partial revokes, an exact row beside a pattern row and table-level rights, measured on five servers; the tools' own behaviour is what ships.
+- **What it costs:** the file can lack triggers and routines without a warning ([`gaps.md`](gaps.md) 94).
+
+## 2026-12-08: A tool dbee finds by itself must not belong to another account
+
+- **Decision:** a database tool dbee finds in one of the system's usual folders runs only when root or the user owns it and every folder above it, and nobody else can write them. A tool in the folder the user chose, on `PATH` or in `DBEE_TOOLS_PATH` runs whoever owns it; the write checks apply to it as before.
+- **Why:** a tool found unasked must not belong to another account. A tool on `PATH` or in a chosen folder is the user's own choice, and MySQL's tarball install keeps the build's owner, so an owner rule there would refuse a tool the user picked.
+- **What it costs:** a tool of a shared Homebrew, for one, is listed and not run until the user chooses its folder with CHOOSE TOOL….
+
+## 2026-12-08: The repeated daylight-saving hour is written as the session shows it
+
+- **Decision:** a query result exported as SQL from MySQL or MariaDB writes each `TIMESTAMP` as the text the server printed in the tab's time zone, with no warning and no question, also when the zone repeats an hour as its clocks go back. The warning of 2026-12-06 is gone.
+- **Why:** the warning and its question were code, tests and words for a case that arises only in the hour a zone repeats, and a user who needs every instant can run the query in a session in time zone `'+00:00'` and export again.
+- **What it costs:** in a zone with daylight saving, the two instants of the repeated hour print alike and the file loads both as one of them, with nothing said ([`gaps.md`](gaps.md) 90).

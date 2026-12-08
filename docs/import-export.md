@@ -74,7 +74,7 @@ A result that fits in the grid is written from the rows on screen. A result cut 
 
 SQLite has none of these choices: the file is a copy of the whole database, made by SQLite's `VACUUM INTO`. It holds what is committed when the copy starts, with rowids, AUTOINCREMENT counters, `user_version`, `application_id`, views, triggers, indexes and virtual tables, and is not in WAL mode. For SQL text of a SQLite database use the `sqlite3` shell's `.dump`.
 
-A MySQL or MariaDB export is plain SQL without `CREATE DATABASE` or `USE`. If the account may not read routines, events or triggers, the file leaves them out and a warning names the right. The password never goes on the tool's command line. Cancel ends the tool and leaves no file.
+A MySQL or MariaDB export is plain SQL without `CREATE DATABASE` or `USE`. The file holds what the connection's account may read: the dump tool leaves out triggers and routines the server hides from it, and does not say so. Events the server refuses to list, and routines whose code the account may not read, are left out with a warning. The password never goes on the tool's command line. Cancel ends the tool and leaves no file.
 
 ## Importing a file into a table
 
@@ -89,12 +89,12 @@ Reads a CSV file with a header row, a JSON array of objects, or JSON Lines.
 
 The grid shows the first rows as the database will store them. Fix what the note line or the red band names.
 
-- Names match as the engine compares them: ASCII case is ignored on MySQL, MariaDB and SQLite, not on PostgreSQL. A header that repeats a name matches neither column: choose under FROM.
+- Names match as the engine compares them: ASCII case is ignored on MySQL, MariaDB and SQLite, not on PostgreSQL. A header that repeats a name matches neither column: the note line says so, IMPORT is off, and you choose the column under FROM.
 - The import is all or nothing. A failed one says `Nothing was imported` and names the row and column. When the connection is lost after the COMMIT was sent, the page says the rows may or may not be stored: look at the table before importing again. CANCEL does not work while the import commits.
 - A key twice in the file: UPDATE keeps the last row, SKIP the first, STOP stops and names both rows.
 - `1.234,50` is read as `1234.50` with a decimal comma, `01.02.2026` as `2026-02-01` with day first. A date the chosen order does not read, or that does not exist, is refused with its row, line and column.
 - A CSV row with a different number of fields is refused. In a file of one column an empty line is a NULL row, also the last: remove a trailing empty line from a hand-made file. In a file of several columns an empty line is skipped.
-- A NUL in a value is refused on PostgreSQL and SQLite. A view cannot be imported into. On PostgreSQL a sequence the import cannot move is named in a warning.
+- A NUL in a value is refused on PostgreSQL and SQLite. A view, a materialized view or a foreign table cannot be imported into: IMPORT is off with the reason. On PostgreSQL a sequence the import cannot move is named in a warning.
 - Limits: a value or row at most 256 MiB, at most 10,000 columns, JSON nested at most 128 levels.
 - When it ends, the page closes and the table's tab loads its rows again.
 
@@ -123,7 +123,7 @@ dbee suggests each type from the values:
 | SQLite | INTEGER, NUMERIC, REAL, BOOLEAN, DATE, DATETIME, JSON_TEXT (JSON kept as text), TEXT |
 
 - A column `id` whose values are all present and different becomes the key. Otherwise dbee adds a key column (`id`, or `dbee_id`); untick it for no key.
-- A number column is the engine's exact type when it keeps every value as written, else a double, else text. A column of numbers with leading zeros or a plus sign stays text.
+- A number column is the engine's exact type when it keeps every value as written, else a double, else text (on MySQL and MariaDB also when it holds `NaN` or `Infinity`). A column of numbers with leading zeros or a plus sign stays text.
 - dbee reads the first 64 MiB or 5 seconds of a big file to suggest types. A later value its type does not take fails the import, and the message says so: give the column a type every value fits (text takes any).
 - A JSON or JSON Lines column that holds an object or an array is a JSON column.
 - A failed or cancelled import leaves no table. On MySQL and MariaDB dbee creates the table first and drops it again; when it cannot, the message names the table.
@@ -143,12 +143,12 @@ A dump always goes into a new database, or on SQLite a new file. The open databa
 What runs, per database:
 
 - **PostgreSQL:** `psql --single-transaction`, stopping at the first error. dbee writes psql's input: `\restrict <key>` first, so psql runs none of the file's own `\` commands (each stops the import at its line), then the file. A plain file (`.sql`, `.sql.gz`) is read as it is. An archive is turned into a script by `pg_restore`, which connects nowhere, and `psql` runs the script. A server older than 17 does not know the line `SET transaction_timeout = 0;` that `pg_dump` and `pg_restore` 17 and newer write at the top: dbee leaves out that one line.
-- **MySQL and MariaDB:** `mysql` or `mariadb` runs the file as SQL in the new database, with `--binary-mode`, local files refused, and the client's own commands (`system`, `source`, `tee`, `connect`) off. A `USE` of another database and `DEFINER=` clauses run as written.
+- **MySQL and MariaDB:** `mysql` or `mariadb` runs the file as SQL in the new database, with `--binary-mode`, local files refused, and the client's own commands (`system`, `source`, `tee`, `connect`) off. `DEFINER=` clauses run as written. A file that makes or switches to a database of its own is refused before anything runs (see below).
 - **SQLite:** a SQLite database file (known by its first 16 bytes) is copied whole into the new file. Any other file is SQL that SQLite runs statement by statement into the new file, as the `sqlite3` shell reads it, and stops at the first statement SQLite refuses. The file cannot attach files, write a copy elsewhere (`VACUUM INTO`), load extensions or move SQLite's own folders. The new file takes its name only after SQLite's `integrity_check` passes.
 
 SQL that no known tool made runs as written. A file does not fit when it is another engine's dump, an archive or a SQLite database file on another engine, a file of rows only (a table exported as SQL: run it in a query tab), or empty. A MySQL or MariaDB dump without its last line, or a SQLite file whose transaction does not end, is refused as cut.
 
-A failed import or CANCEL drops the new database or removes the new file. If the drop fails, or dbee is killed, the new PostgreSQL, MySQL or MariaDB database stays: the notice names it, drop it yourself. A new PostgreSQL database is made from `template0`. There are no row or statement counts. On failure DETAILS shows the tool's command (no password) and output.
+A failed import or CANCEL drops the new database or removes the new file, even when the file ran its own `COMMIT`. If the drop fails, the notice names the database, which stays on the server with whatever had loaded into it: look at it, then drop it. If dbee itself is killed during an import, the new PostgreSQL, MySQL or MariaDB database stays, possibly partly filled. A new PostgreSQL database is made from `template0`. There are no row or statement counts. On failure DETAILS shows the tool's command (no password) and output.
 
 ### Picking tables from a PostgreSQL archive
 
@@ -162,7 +162,7 @@ Each picked table brings its rows, constraints, indexes, triggers, defaults, com
 
 ## Through SSH
 
-The tools connect through dbee's tunnel; there is nothing to set up. On MySQL and MariaDB with TLS mode verify-full through SSH, the dialog says the tool cannot check the server's name (`mysql`, `mysqldump`) or accepts only the certificate dbee checked (`mariadb`, `mariadb-dump`). MySQL's tools check a certificate only against a CA file: verify-full without one is refused.
+The tools connect through dbee's tunnel; there is nothing to set up. The tunnel's end for the tool is a port on loopback: on Linux only the process dbee started may use it; on macOS and Windows any local program can connect while the tool runs, but it still needs the database's password. On MySQL and MariaDB with TLS mode verify-full through SSH, the dialog says the tool cannot check the server's name (`mysql`, `mysqldump`) or accepts only the certificate dbee checked (`mariadb`, `mariadb-dump`). MySQL's tools check a certificate only against a CA file: verify-full without one is refused.
 
 ## While it runs
 
@@ -179,13 +179,14 @@ PostgreSQL:
 - A plain file's owners and grants run as written, so the roles must exist. Archive with "Keep owners and grants" off: no `REVOKE` either.
 
 MySQL and MariaDB:
+- A file made with `--databases` or `--all-databases`, or with a `CREATE DATABASE` or `USE` line, is refused: dump one database without `--databases`. Only the file's first 64 KiB are looked at, line by line: a `USE` further down, after another statement on its line, or inside `/*! … */` runs as written.
 - A `DEFINER=` of another account needs the server's privilege for it; else the import fails in the server's words.
 - MariaDB: a dump of a table whose default reads a sequence does not import (error 1100).
 - MariaDB client tools without `--ssl-fp`: through SSH with a TLS mode that pins the certificate, the export or import is refused with "install newer client tools".
 
 SQLite:
 - Export is a copy of the whole file: no tables to pick, no format.
-- A `.sql` import refuses gzip and files over 1 GiB. It reads the text into memory: a file that is one huge statement can need about four times its size.
+- A `.sql` import refuses a gzipped file (unpack it first) and files over 1 GiB (use the `sqlite3` shell). It reads the text into memory: a file that is one huge statement can need about four times its size.
 - CANCEL while another program holds the file locked takes effect when SQLite's 5-second wait ends.
 
 All:
