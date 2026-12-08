@@ -102,7 +102,7 @@ pub(crate) const SPECS: &[CommandSpec] = &[
         label: "Open Database",
         menu: &[],
         shortcut: None,
-        params: "{connection?, database, force?}",
+        params: "{connection?, database, force?, end?: \"commit\" or \"rollback\"}",
         enabled: connected,
         run: open_database,
         journal: false,
@@ -815,12 +815,14 @@ fn set_tool(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
     Ok(Outcome::Started(job))
 }
 
-/// `{connection?, database, force?}`: the named open connection's (else the active one's) config
-/// with only `database` changed (on SQLite: `file`, `database` being the other file's absolute
-/// path), opened unsaved under a new id with the credentials the closing connection holds in
-/// memory, then the secret store's for the saved connection (whose rule does not compare the
-/// database). Unless `force`, it asks `connection.close`'s question first
-/// ([`close_question`](super::connection::close_question)).
+/// `{connection?, database, force?, end?}`: the named open connection's (else the active one's)
+/// config with only `database` changed (on SQLite: `file`, `database` being the other file's
+/// absolute path), opened unsaved under a new id with the credentials the closing connection holds
+/// in memory, then the secret store's for the saved connection (whose rule does not compare the
+/// database). Unless `force` or `end`, it asks `connection.close`'s question first
+/// ([`close_question`](super::connection::close_question)); with `end` the transaction is ended
+/// first, as a close ends it, and a COMMIT that fails opens nothing
+/// ([`reopen_unsaved`](super::connection::reopen_unsaved)).
 fn open_database(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
     let id = needed_connection(s, params)?;
     let database = p::str(params, "database")?;
@@ -828,6 +830,7 @@ fn open_database(s: &mut Session, params: &Json) -> Result<Outcome, EngineError>
         return Err(bad("`database` must name a database"));
     }
     let force = p::bool_or(params, "force", false)?;
+    let end = super::query::End::param(params)?;
     // A SQLite connection is one file: OPEN names another file, as an import into a new file made
     // it, by its absolute path.
     let file = if s.state.connection(Which::Id(id)).is_some_and(|c| c.config.kind == DbKind::Sqlite) {
@@ -841,7 +844,7 @@ fn open_database(s: &mut Session, params: &Json) -> Result<Outcome, EngineError>
     };
     // A file is said by its name.
     let name = file.as_deref().and_then(std::path::Path::file_name).map_or_else(|| database.to_owned(), |f| f.to_string_lossy().into_owned());
-    if !force {
+    if !force && end.is_none() {
         super::connection::close_question(s, id, &format!("Open {name}?"), &format!("Opening {name}"))?;
     }
     let c = s.state.connection(Which::Id(id)).ok_or_else(|| bad("no open connection"))?;
@@ -850,7 +853,7 @@ fn open_database(s: &mut Session, params: &Json) -> Result<Outcome, EngineError>
         None => dbee_config::ConnectionConfig { database: database.to_owned(), ..c.config.clone() },
     };
     let credentials = c.credentials.clone();
-    let first = super::query::end_first(s, id, None)?;
+    let first = super::query::end_first(s, id, end)?;
     let stopping = super::connection::transfers_of(s, id);
     super::connection::reopen_unsaved(s, id, config, credentials, first, stopping)
 }
