@@ -873,7 +873,10 @@ mod tests {
             assert_eq!(s.fields.len(), 4, "{theme:?}: four fields");
             let (first, last) = (s.fields[0], *s.fields.last().unwrap_or(&Rect::NOTHING));
             let buttons_top = s.buttons.first().map_or(f32::NAN, |(_, r)| r.top());
-            assert!(close(buttons_top, last.bottom() + 20.0), "{theme:?}: the buttons 20 under the last field in its first frame: {last:?}, {buttons_top}");
+            assert!(
+                close(buttons_top, last.bottom() + 20.0),
+                "{theme:?}: the buttons 20 under the last field in its first frame: {last:?}, {buttons_top}"
+            );
             let lines = flat(&h.output().shapes)
                 .into_iter()
                 .filter(|sh| matches!(sh, Shape::LineSegment { stroke, .. } if stroke.color == t.raised_line))
