@@ -173,6 +173,53 @@ fn open_database_asks_once_for_every_loss() {
     assert_eq!(only(&s)["transaction"], Json::Null);
 }
 
+/// A session on pg14 whose query session holds `INSERT INTO scratch.<child> VALUES (<pid>)` in an
+/// open transaction, `child` referencing `scratch.<parent>` with a deferred key, and its query tab
+/// emptied, so the transaction is the one thing OPEN asks about.
+fn in_a_transaction(t: &dbee_testkit::TestTarget, parent: &str, child: &str, pid: i32) -> TestSession {
+    common::q(t, &format!("INSERT INTO scratch.{parent} VALUES (1)"));
+    let mut s = session();
+    open(&mut s, json!({ "config": pg14_config(), "password": pw() }));
+    s.execute("tab.newQuery", json!({ "text": format!("BEGIN; INSERT INTO scratch.{child} VALUES ({pid})") })).unwrap();
+    s.run_blocking("query.run", json!({}), T).unwrap();
+    s.execute("query.setText", json!({ "text": "" })).unwrap();
+    assert!(only(&s)["transaction"].is_object(), "{}", only(&s));
+    s
+}
+
+/// OPEN answered COMMIT (`end: "commit"`): the transaction is committed, then the other database
+/// opens, and the result says how it ended, as a close's does.
+#[test]
+fn open_database_with_end_commits_then_opens() {
+    require_testdb!();
+    let t = common::pg14_target();
+    let (parent, child) = (dbee_testkit::unique("open_p"), dbee_testkit::unique("open_c"));
+    let _p = common::scratch_table(&t, &parent, "CREATE TABLE {t} (id int PRIMARY KEY)");
+    let _c = common::scratch_table(&t, &child, &format!("CREATE TABLE {{t}} (pid int REFERENCES scratch.{parent} DEFERRABLE INITIALLY DEFERRED)"));
+    let mut s = in_a_transaction(&t, &parent, &child, 1);
+    let r = s
+        .run_blocking("connection.openDatabase", json!({ "database": "postgres", "end": "commit" }), T)
+        .unwrap_or_else(|e| panic!("`end` answers the question: {e} [{}] {}", e.code(), e.data()));
+    assert_eq!((r["connection"]["database"].clone(), r["ended"].clone()), (json!("postgres"), json!("commit")), "{r}");
+    assert_eq!(common::q(&t, &format!("SELECT count(*) FROM scratch.{child}")), "1", "committed, not rolled back");
+}
+
+/// OPEN answered COMMIT whose COMMIT fails (a deferred foreign key): nothing opens, the connection
+/// stays on its database, and the error is the server's.
+#[test]
+fn open_database_whose_commit_fails_opens_nothing() {
+    require_testdb!();
+    let t = common::pg14_target();
+    let (parent, child) = (dbee_testkit::unique("open_p"), dbee_testkit::unique("open_c"));
+    let _p = common::scratch_table(&t, &parent, "CREATE TABLE {t} (id int PRIMARY KEY)");
+    let _c = common::scratch_table(&t, &child, &format!("CREATE TABLE {{t}} (pid int REFERENCES scratch.{parent} DEFERRABLE INITIALLY DEFERRED)"));
+    let mut s = in_a_transaction(&t, &parent, &child, 999);
+    let e = s.run_blocking("connection.openDatabase", json!({ "database": "postgres", "end": "commit" }), T).unwrap_err();
+    assert_eq!(e.data()["serverCode"], "23503", "the COMMIT's own failure: {e} [{}] {}", e.code(), e.data());
+    assert_eq!(only(&s)["database"], "dbee", "nothing opened");
+    assert_eq!(common::q(&t, &format!("SELECT count(*) FROM scratch.{child}")), "0");
+}
+
 /// The question's `confirm` answers it only while the losses pending are the ones it listed: a
 /// transaction begun between the question and the answer asks again, and the question then says
 /// that opening rolls it back.
