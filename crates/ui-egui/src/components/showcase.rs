@@ -244,11 +244,11 @@ pub fn scene(ui: &mut Ui, name: &str) {
             toast::show(ui.ctx(), &toasts, SLIM_BAR_H);
         }
         "notice-warnings" => {
-            let (two, five) = warnings();
-            let imported = Words::from("Imported into the new database ").name("shop_2026_12_04").plain(".");
+            let (two, four) = warnings();
+            let database = Words::from("Exported ").name("shop").plain(" to ").name("shop-2026-12-05-1432.sql").plain(".");
             let toasts = [
                 Toast::success(exported()).action("Open folder").warnings(&two, Some("Details")),
-                Toast::success(imported).warnings(&five, Some("Details")),
+                Toast::success(database).action("Open folder").warnings(&four, Some("Details")),
             ];
             toast::show(ui.ctx(), &toasts, SLIM_BAR_H);
         }
@@ -291,20 +291,23 @@ pub fn scene(ui: &mut Ui, name: &str) {
     }
 }
 
-/// A result's warnings: two (an export's), and five (an import's, past the three shown).
+/// A result's warnings: two (a query result's export), and four (a MySQL database's export,
+/// past the three shown).
 fn warnings() -> (Vec<Words>, Vec<Words>) {
     let two = vec![
-        Words::default().name("docs_fts").plain(" keeps no rows, so only its definition is in the file."),
-        Words::default().name("orders_id_seq").plain(" wasn't moved past the new ids."),
+        Words::from("The result has the column id more than once: one of them is written as ").name("id_2").plain("."),
+        Words::from("Some of the tab's settings could not be read; the query ran again without them."),
     ];
-    let five = vec![
-        Words::default().name("transaction_timeout").plain(" was left out: PostgreSQL 14 doesn't know it."),
-        Words::from("The foreign key ").name("invoices_order_id_fkey").plain(" already had dangling rows; re-added NOT VALID."),
-        Words::from("The view ").name("reports.daily").plain(" already failed before the import."),
-        Words::from("The view ").name("reports.weekly").plain(" already failed before the import."),
-        Words::from("Routine grants were not kept."),
+    let left_out = |what: &str, right: &str| {
+        Words::from("The file holds none of ").name("shop").plain(format!("'s {what}: the account lacks the {right} right to read them."))
+    };
+    let four = vec![
+        left_out("events", "EVENT"),
+        left_out("procedures and functions", "SHOW_ROUTINE"),
+        left_out("triggers", "TRIGGER"),
+        left_out("masking policies", "SELECT on mysql.column_masking_policy"),
     ];
-    (two, five)
+    (two, four)
 }
 
 /// An export of several tables: its format, a header checkbox, the tables and the folder; at
