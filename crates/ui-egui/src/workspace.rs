@@ -106,6 +106,9 @@ pub(crate) struct Workspace {
     /// The query tab whose editor was given the keyboard when it became the active one; `None`
     /// while no query tab is active.
     pub focused_query: Option<TabId>,
+    /// The active tab as the workspace last drew it, and the one active before it: an import
+    /// page goes back to the tab it was opened from ([`crate::import_tab`]).
+    pub active: (Option<TabId>, Option<TabId>),
     /// The connection this state belongs to; another one starts afresh.
     connection: Option<String>,
 }
@@ -306,6 +309,10 @@ pub(crate) fn screen(app: &mut DbeeApp, ui: &mut egui::Ui) {
     app.view.work.grids.retain(|id, _| tabs.iter().any(|t| t.id() == *id));
     app.view.work.structures.retain(|id, _| tabs.iter().any(|t| t.id() == *id));
     app.view.work.queries.retain(|id, _| tabs.iter().any(|t| t.id() == *id));
+    let active = app.session.state().active;
+    if app.view.work.active.0 != active {
+        app.view.work.active = (active, app.view.work.active.0);
+    }
     egui::Panel::top("dbee-menubar").exact_size(SLIM_BAR_H).show_separator_line(false).frame(Frame::NONE).show(ui, |ui| menu::bar(app, ui));
     let mut acts = Vec::new();
     // The status bar's room now and its contents last, so Tab reaches it after the tab's controls.

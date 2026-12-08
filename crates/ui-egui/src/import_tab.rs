@@ -40,7 +40,7 @@
 
 use dbee_engine::cmd::import::{DateOrder, Decimal, EncodingFound, FileFormat, ImportDraft, ImportInto, NewColumn, NewTable};
 use dbee_engine::transfers::TransferFrom;
-use dbee_engine::{EngineError, Json, Tab, TabId};
+use dbee_engine::{ConnectionId, EngineError, Json, Tab, TabId};
 use egui::{Align, Layout, Rect, ScrollArea, Sense, UiBuilder, pos2, vec2};
 use serde_json::json;
 
@@ -138,6 +138,8 @@ pub(crate) struct Page {
     rematch: Option<(u64, Vec<String>, Json)>,
     /// The page has been drawn once with the pointer at rest: the keyboard was put on an empty FILE.
     focused: bool,
+    /// The tab active before the page opened: a finished import goes back to it ([`back_to`]).
+    from: Option<TabId>,
 }
 
 /// One table column as the FROM row shows it.
@@ -454,7 +456,8 @@ pub(crate) fn show(app: &mut DbeeApp, ui: &mut egui::Ui, id: TabId) -> bool {
     let ctx = ui.ctx().clone();
     {
         let DbeeApp { view, tags, session, .. } = app;
-        let page = view.imports.entry(id).or_default();
+        let from = view.work.active.1;
+        let page = view.imports.entry(id).or_insert_with(|| Page { from, ..Page::default() });
         if page.file.is_empty()
             && let Some(d) = &tab.draft
         {
@@ -1259,8 +1262,9 @@ pub(crate) fn preview_refused(app: &mut DbeeApp, params: &Json, e: &EngineError)
     true
 }
 
-/// The end of an import the page ran (`table.import` with `tab`): done closes the page, opens its
-/// table and says what was imported; a failure stays on the page as its band, with a notice when
+/// The end of an import the page ran (`table.import` with `tab`): done closes the page, brings the
+/// table's tab back to the front when the page was there ([`back_to`]) and says what was imported;
+/// a failure stays on the page as its band, with a notice when
 /// the page is not the active tab; a cancel says nothing. `false` for an import no page ran.
 pub(crate) fn ended(app: &mut DbeeApp, params: &Json, result: &Result<Json, EngineError>) -> bool {
     let Some(id) = params.get("tab").and_then(Json::as_u64).map(TabId) else { return false };
@@ -1276,9 +1280,12 @@ pub(crate) fn ended(app: &mut DbeeApp, params: &Json, result: &Result<Json, Engi
     let new = matches!(tab.into, ImportInto::NewTable { .. });
     match result {
         Ok(done) => {
-            app.view.imports.remove(&id);
+            let from = app.view.imports.remove(&id).and_then(|p| p.from);
+            let front = app.session.state().active == Some(id);
             let _ = app.start("tab.close", json!({ "tab": id.0 }), Origin::Menu);
-            let _ = app.start("table.open", json!({ "schema": table.schema, "table": table.name, "connection": tab.connection.0 }), Origin::Menu);
+            if front {
+                back_to(app, from, tab.connection, &table);
+            }
             let said = if new {
                 let rows = count(done["rows"].as_u64().unwrap_or(0), "row", "rows");
                 Words::from("Created ").name(format!("{}.{}", table.schema, table.name)).plain(format!(" with {rows}."))
@@ -1320,6 +1327,31 @@ pub(crate) fn ended(app: &mut DbeeApp, params: &Json, result: &Result<Json, Engi
         }
     }
     true
+}
+
+/// After a finished import whose page was in front: the tab `from` (the one active before the page
+/// opened) when it is still an open tab of `table` on `connection`, else the first open tab of
+/// `table`, comes to the front (the engine has loaded those again); with none, `table` opens in a
+/// tab of its own. Never a second tab of the table.
+fn back_to(app: &mut DbeeApp, from: Option<TabId>, connection: ConnectionId, table: &dbee_core::TableRef) {
+    let tabs: Vec<TabId> = app
+        .session
+        .state()
+        .tabs
+        .iter()
+        .filter_map(|t| match t {
+            Tab::Table(t) if t.connection == connection && t.table == *table => Some(t.id),
+            _ => None,
+        })
+        .collect();
+    match from.filter(|f| tabs.contains(f)).or_else(|| tabs.first().copied()) {
+        Some(tab) => {
+            let _ = app.start("tab.activate", json!({ "tab": tab.0 }), Origin::Menu);
+        }
+        None => {
+            let _ = app.start("table.open", json!({ "schema": table.schema, "table": table.name, "connection": connection.0 }), Origin::Menu);
+        }
+    }
 }
 
 /// The band's words when a file read again because it changed since its preview names other
