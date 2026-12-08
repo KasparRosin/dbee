@@ -13,7 +13,7 @@ Why alpha: all six alpha gate rows work end to end, measured in the real window 
 | Overall parity with Beekeeper Studio | ~30 % | estimated (weighted dimensions, [target-app-parity](docs/target-app-parity.md)) |
 | Alpha gate rows that pass | 6 of 6, on all four engines | measured (`m1_day`, `m2_day`, `m4_day` and the test suites, [roadmap](docs/roadmap.md)) |
 | Commands registered | 84: 73 engine, 11 UI-only | measured (the command tables counted again on 2026-12-08) |
-| Tests | 1,848 `#[test]` attributes in 126,484 lines of Rust; the test harness lists 2,132 tests, the ignored ones included | measured (`cargo xtask stats --exact`, 2026-11-23) |
+| Tests | 2,858 `#[test]` attributes in 191,888 lines of Rust in 337 files; the test harness lists 3,194 tests, the ignored ones included | measured (`cargo xtask stats --exact`, 2026-12-08) |
 
 ## By dimension
 
@@ -81,7 +81,7 @@ Breadth grades Beekeeper's observed feature list row by row: done 1, partial 0.5
 
 | Date | Change | Summary |
 |---|---|---|
-| 2026-12-08 | minor | Commands counted again from the command tables: 84 (73 engine, 11 UI-only); the tests were not counted again, so their row keeps its 2026-11-23 count. Parity numbers unchanged. |
+| 2026-12-08 | minor | Commands counted again from the command tables: 84 (73 engine, 11 UI-only). Tests measured again with `cargo xtask stats --exact`: 2,858 `#[test]` attributes in 191,888 lines of Rust in 337 files, 3,194 tests listed by the harness. Parity numbers unchanged. |
 | 2026-12-08 | major | The stage is alpha, next beta, set by the maintainer: dbee is released (0.3.4 in the workspace) and the alpha gate's six rows work end to end. The stage no longer waits for a day of real use. The overall parity and every dimension are unchanged. |
 | 2026-12-07 | minor | Progress log and upcoming list: M4 built. File formats dimension ~40 % (estimated; the count of grades in file-format-parity is 10 of 18, 56 %) from 0 %; Import/export breadth not regraded; overall parity ~30 % kept (31.6 % with the dimension); alpha gate 6 of 6. The commands and tests counts were not counted again, so they do not include M4. |
 | 2026-11-26 | minor | Progress log: the update button's click opens the release's page; releases signed from 0.3.1 on. Parity numbers unchanged. |
