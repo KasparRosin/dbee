@@ -1338,3 +1338,52 @@ fn a_cr_inside_a_value_survives_the_mysql_client() {
     assert!(loaded.status.success(), "{}", String::from_utf8_lossy(&loaded.stderr));
     assert_eq!(q(&t, &format!("SELECT HEX(v), d, f FROM {schema}.{table}")), before, "the file loads back to the same value");
 }
+
+/// PostgreSQL inheritance: a table tab of a parent shows its children's rows too, and its export
+/// (of the tab, or of the table by name) writes what the tab shows. Exported beside other tables,
+/// a parent's file leaves a child's rows to the child's own file, so no row is written twice: a
+/// child not exported stays in its parent's file. A partitioned table keeps every row.
+#[test]
+fn an_inheritance_childs_rows_are_written_once() {
+    dbee_testkit::require_testdb!();
+    for t in [common::pg14_target(), dbee_testkit::target(common::pgnew())] {
+        let name = t.name();
+        let schema = t.schema("scratch");
+        let (parent, kid, grand, whole) = (unique("inh_parent"), unique("inh_kid"), unique("inh_grand"), unique("inh_whole"));
+        let _drop = Scratch(&t, vec![format!("TABLE IF EXISTS {schema}.{parent} CASCADE"), format!("TABLE IF EXISTS {schema}.{whole} CASCADE")]);
+        q(&t, &format!("CREATE TABLE {schema}.{parent} (id INT PRIMARY KEY)"));
+        q(&t, &format!("CREATE TABLE {schema}.{kid} () INHERITS ({schema}.{parent})"));
+        q(&t, &format!("CREATE TABLE {schema}.{grand} () INHERITS ({schema}.{kid})"));
+        q(&t, &format!("CREATE TABLE {schema}.{whole} (id INT) PARTITION BY RANGE (id)"));
+        q(&t, &format!("CREATE TABLE {schema}.{whole}_low PARTITION OF {schema}.{whole} FOR VALUES FROM (0) TO (10)"));
+        q(&t, &format!("CREATE TABLE {schema}.{whole}_high PARTITION OF {schema}.{whole} FOR VALUES FROM (10) TO (100)"));
+        q(&t, &format!("INSERT INTO {schema}.{parent} VALUES (1)"));
+        q(&t, &format!("INSERT INTO {schema}.{kid} VALUES (2)"));
+        q(&t, &format!("INSERT INTO {schema}.{grand} VALUES (3)"));
+        q(&t, &format!("INSERT INTO {schema}.{whole} VALUES (4), (11)"));
+        let mut s = connected(&t);
+        let folder = Folder::new();
+        // The tab, and the table by name: what the tab shows.
+        let first = common::open_table(&mut s, schema, &parent);
+        let (shown, rows) = tab_pages_as_csv(&mut s, first);
+        assert_eq!((shown.as_str(), rows), ("id\n1\n2\n3\n", 3), "{name}: the tab shows the children's rows");
+        let tab_file = folder.0.join("tab.csv");
+        run(&mut s, "table.export", json!({ "path": tab_file }));
+        assert_eq!(std::fs::read_to_string(&tab_file).unwrap(), shown, "{name}: the tab's export");
+        let named = folder.0.join("named.csv");
+        run(&mut s, "table.export", json!({ "schema": schema, "table": parent, "path": named }));
+        assert_eq!(std::fs::read_to_string(&named).unwrap(), shown, "{name}: the table by name");
+        // Several tables: each row in one file.
+        let file = |dir: &Path, table: &str| std::fs::read_to_string(dir.join(format!("{schema}.{table}.csv"))).unwrap();
+        let several = |s: &mut Session, dir: &str, tables: Json| {
+            let dir = folder.0.join(dir);
+            run(s, "schema.exportTables", json!({ "schema": schema, "tables": tables, "folder": dir, "format": "csv" }));
+            dir
+        };
+        let dir = several(&mut s, "pk", json!([parent, kid]));
+        assert_eq!((file(&dir, &parent), file(&dir, &kid)), ("id\n1\n".to_owned(), "id\n2\n3\n".to_owned()), "{name}: parent and child");
+        let dir = several(&mut s, "pgw", json!([parent, grand, whole]));
+        let got = (file(&dir, &parent), file(&dir, &grand), file(&dir, &whole));
+        assert_eq!(got, ("id\n1\n2\n".to_owned(), "id\n3\n".to_owned(), "id\n4\n11\n".to_owned()), "{name}: parent and grandchild, and a partitioned table");
+    }
+}
