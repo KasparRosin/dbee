@@ -499,6 +499,33 @@ fn several_tables_open_with_every_table_ticked() {
     assert_ne!(ui.tag("dialog-ok").and_then(|t| t.get("enabled").cloned()), Some(json!(false)), "EXPORT on");
 }
 
+/// EXPORT off says why under the fields, on the screen and not only on its hover: FILE empty,
+/// then SQL's TABLE NAME empty; each answered, the words go.
+#[test]
+fn export_off_says_why_under_the_fields() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = on_orders(db);
+    export_dialog(&mut ui);
+    ui.click("dialog-format-sql");
+    ui.frame();
+    ui.focus("dialog-file");
+    ui.ctrl("A");
+    ui.key("Backspace");
+    ui.frame();
+    assert_eq!(ui.tag("dialog-ok").and_then(|t| t.get("enabled").cloned()), Some(json!(false)), "EXPORT off");
+    assert_eq!(ui.value("dialog-off"), json!("Name the file to export to."));
+    ui.text("/tmp/orders.sql");
+    ui.focus("dialog-sql-table");
+    ui.ctrl("A");
+    ui.key("Backspace");
+    ui.frame();
+    assert_eq!(ui.value("dialog-off"), json!("Name the table for the INSERTs."));
+    ui.text("orders");
+    ui.frame();
+    assert!(ui.tag("dialog-off").is_none(), "the words go once both are named");
+    assert_ne!(ui.tag("dialog-ok").and_then(|t| t.get("enabled").cloned()), Some(json!(false)), "EXPORT on");
+}
+
 #[test]
 fn nothing_ticked_turns_export_off() {
     let db = dbee_testkit::require_testdb!();
@@ -509,6 +536,7 @@ fn nothing_ticked_turns_export_off() {
     ui.frame();
     assert_eq!(ui.value("dialog-tables-all"), json!("none"));
     assert_eq!(ui.tag("dialog-ok").and_then(|t| t.get("enabled").cloned()), Some(json!(false)), "EXPORT off");
+    assert_eq!(ui.value("dialog-off"), json!("Tick at least one table."), "its reason on the screen");
     let ok = ui.drawn("dialog-ok").center();
     ui.rest(ok);
     assert!(ui.texts().iter().any(|(_, g)| g.text() == "Tick at least one table."), "its reason on hover");
