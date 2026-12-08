@@ -936,8 +936,10 @@ fn a_windows_1257_file_imports_once_its_encoding_is_chosen() {
 
 /// Files that end inside a character (UTF-8, UTF-16 with its mark) or inside a quoted field, on
 /// SQLite: the page says the file was cut and on which line, in the engine's words (the note line
-/// for UTF-8, whose cut the draft's `encoding` tells; the band for the others), not to choose its
-/// encoding, and IMPORT stays off; the table is as it was.
+/// for UTF-8, whose cut the draft's `encoding` tells; the band for the others), and IMPORT stays
+/// off; the table is as it was. A UTF-8 cut may as well be a file in another encoding whose one
+/// byte past ASCII is its last: its note says that too, and that file's encoding chosen, the note
+/// goes and IMPORT comes on.
 #[test]
 fn a_file_cut_inside_a_character_or_a_quoted_field_is_said_and_keeps_import_off() {
     let db = dbee_testkit::require_testdb!();
@@ -945,7 +947,11 @@ fn a_file_cut_inside_a_character_or_a_quoted_field_is_said_and_keeps_import_off(
     let text = "id,product,price,valid_from,note\n1,Kõrvits,3.50,2026-03-01,äöü\n";
     let utf16: Vec<u8> = [0xFF, 0xFE].into_iter().chain(text.encode_utf16().flat_map(u16::to_le_bytes)).collect();
     let cases: [(&str, Vec<u8>, &str); 3] = [
-        ("UTF-8", text.as_bytes()[..text.len() - 2].to_vec(), "ends in the middle of a UTF-8 character (line 2): it was cut."),
+        (
+            "UTF-8",
+            text.as_bytes()[..text.len() - 2].to_vec(),
+            "ends in the middle of a UTF-8 character (line 2): it was cut, or it isn't UTF-8: choose its encoding.",
+        ),
         ("UTF-16", utf16[..utf16.len() - 1].to_vec(), "Line 2 of the file: the file ends in the middle of a UTF-16 character: it was cut"),
         (
             "a quoted field",
@@ -963,6 +969,16 @@ fn a_file_cut_inside_a_character_or_a_quoted_field_is_said_and_keeps_import_off(
         drop(ui);
         assert_eq!(rows_of(&t, &made), before, "{at}: the table as it was");
     }
+    let made = prices_table(&t);
+    let mut ui = page_into(db, &t, &made, b"id,product\n1,Jos\xE9");
+    let note = format!("`{}.csv` ends in the middle of a UTF-8 character (line 2): it was cut, or it isn't UTF-8: choose its encoding.", made.name);
+    assert_eq!(ui.value("import-note"), json!(note), "Windows-1252");
+    choose_encoding(&mut ui, "windows-1252", "windows1252");
+    assert!(ui.tag("import-note").is_none(), "Windows-1252: no note: {:?}", ui.tag("import-note"));
+    assert_eq!(ui.value("import-cell-0-1")["text"], json!("José"));
+    ui.click("import-same-key-update");
+    ui.frame();
+    assert!(enabled(&mut ui, "import-run"), "Windows-1252: IMPORT on");
 }
 
 /// A UTF-16 file without a byte order mark on PostgreSQL: dbee reads it as UTF-16 by itself,
