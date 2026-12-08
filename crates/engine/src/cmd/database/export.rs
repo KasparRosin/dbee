@@ -194,8 +194,8 @@ async fn export(
     if stop.is_set() {
         return Err(cancelled().into());
     }
-    // Through SSH: a loopback forward to the configured host as the SSH server resolves it, for
-    // the tool's connections only.
+    // Through SSH: a port on loopback forwarded to the configured host as the SSH server resolves
+    // it. On Linux it admits the tool's process only; elsewhere any local connection.
     let forward = match &plan.tunnel {
         Some(tunnel) => Some(
             tunnel
@@ -304,8 +304,8 @@ pub(super) struct Copied {
 /// the tables its progress lines named.
 type ToolRun = (Ended, PartFile, Result<Copied, String>, u64);
 
-/// Starts the tool, tells `admit` its process id (the one process the SSH forward then
-/// serves), copies its output into `part` (or, for a tool that writes the part file itself, reads
+/// Starts the tool, tells `admit` its process id (on Linux the one process the SSH forward then
+/// admits), copies its output into `part` (or, for a tool that writes the part file itself, reads
 /// its size and end), counts the tables `progress_table` finds in its lines, and waits for it. On
 /// a stop, ends its backend from `cancel`'s control connection (Postgres: the connection, the
 /// tool's `application_name` and its database), then the tool.

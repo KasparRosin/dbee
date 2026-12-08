@@ -1,7 +1,7 @@
 //! `database.import` into a new PostgreSQL database by PostgreSQL's own clients: `psql` runs
 //! the dump, with input dbee writes behind a `\restrict` of its own ([`dbee_dump::restrict`]):
-//! psql runs none of the dump's backslash commands, stops at its first error and runs the whole
-//! dump in one transaction. A plain file is that input; an archive is turned into it by
+//! psql runs none of the dump's backslash commands, stops at its first error and runs the dump
+//! with `--single-transaction`, which a file's own `COMMIT` ends. A plain file is that input; an archive is turned into it by
 //! `pg_restore --file=-`, which connects nowhere, with only the picked tables' entries when
 //! tables are picked (`--use-list`). psql connects as the export's `pg_dump` does: the
 //! connection's TLS, the password in a file of the run's private folder, and through SSH a port
