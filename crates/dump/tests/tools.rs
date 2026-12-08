@@ -677,6 +677,43 @@ fn a_tool_below_a_folder_writable_by_others_without_the_sticky_bit_is_not_run() 
     assert_not_trusted(&found, ran, &above);
 }
 
+/// A tool another account owns is listed and not run when dbee found it by itself in one of the
+/// system's usual folders, and its reason says who owns it and what runs it; the same file reached
+/// through `PATH` or picked runs. No file of another account can be made without root: the test
+/// takes the `mysqldump` of MySQL's tarball in `/usr/local/mysql/bin`, which keeps its build's
+/// owner when root unpacks it (the development image and CI install it so).
+#[test]
+fn a_tool_another_account_owns_runs_only_from_path_or_the_pick() {
+    use std::os::unix::fs::MetadataExt;
+    let bin = Path::new("/usr/local/mysql/bin");
+    let tool = bin.join("mysqldump");
+    let empty = scratch("owner");
+    let me = std::fs::metadata(&empty).unwrap().uid();
+    let Some(owner) = std::fs::metadata(&tool).ok().map(|m| m.uid()).filter(|o| *o != 0 && *o != me) else {
+        let why = format!("{}: {} is missing, or root's or this user's", module_path!(), tool.display());
+        assert!(!dbee_testkit::oracles_required(), "DBEE_REQUIRE_ORACLES=1 and {why}");
+        dbee_testkit::skipped(&why);
+        return;
+    };
+    let in_bin = |e: &ToolEnv| search(e, ToolFamily::Mysql).found.into_iter().find(|f| f.folder.as_path() == bin && f.tool == "mysqldump");
+    let unasked = in_bin(&ToolEnv::new(Os::Linux, PathBuf::from("/"))).unwrap();
+    assert_eq!(unasked.reported, None, "{unasked:?}");
+    assert_eq!(
+        unasked.not_trusted.as_deref().unwrap_or_default(),
+        format!("{} belongs to user id {owner}, not to you or root: to run this tool, choose its folder yourself", tool.display())
+    );
+    assert!(unasked.client().is_some_and(|c| c.not_trusted.is_some() && c.reported.is_none()), "{unasked:?}");
+    let mut on_path = env(&empty);
+    on_path.path = vec![bin.to_path_buf()];
+    let mut picked = env(&empty);
+    picked.picks = vec![(ToolFamily::Mysql, tool.clone())];
+    for e in [on_path, picked] {
+        let found = in_bin(&e).unwrap();
+        assert!(found.not_trusted.is_none() && found.reported.is_some(), "{found:?}");
+        assert!(found.client().is_some_and(|c| c.not_trusted.is_none() && c.reported.is_some()), "{found:?}");
+    }
+}
+
 /// On Windows dbee cannot tell who may change a folder, so it searches only the tool the user
 /// picked and the installers' folders under `%ProgramFiles%`: a tool on `PATH` or in
 /// `DBEE_TOOLS_PATH` is neither listed nor run, not even for its version.
