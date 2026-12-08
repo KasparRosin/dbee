@@ -319,6 +319,21 @@ mod tests {
         assert_eq!(d("01.02-2026", DateOrder::Dmy), Ok(Some("01.02-2026".into())));
     }
 
+    /// Three numbers where a date would be that the chosen order does not read are refused, not
+    /// sent for the server to read in its own order; a date with its year first is read so in
+    /// every order.
+    #[test]
+    fn a_date_the_order_does_not_read_is_refused() {
+        for (v, order) in [("05/06/26", DateOrder::Dmy), ("01.02.2026", DateOrder::Ymd), ("13/01/2026 10:00", DateOrder::Ymd), ("1.2.3", DateOrder::Mdy)] {
+            let e = date_time(v, order).unwrap_err();
+            assert!(e.0.contains("is not a date in the order chosen under DATES"), "{v}: {e}");
+        }
+        assert_eq!(date_time("2026/02/01", DateOrder::Dmy), Ok("2026-02-01".into()));
+        assert_eq!(date_time("2026.02.01 10:00", DateOrder::Mdy), Ok("2026-02-01 10:00".into()));
+        assert_eq!(date_time("13:45", DateOrder::Dmy), Ok("13:45".into()), "a time");
+        assert_eq!(date_time("2026-02", DateOrder::Dmy), Ok("2026-02".into()), "two numbers");
+    }
+
     #[test]
     fn convert_31_02_2026_refused() {
         let d = |v: &str, dates| date_time(v, dates);

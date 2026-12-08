@@ -781,6 +781,18 @@ mod tests {
         }
     }
 
+    /// A date the chosen order does not read is refused with its record and line.
+    #[test]
+    fn a_date_the_order_does_not_read_names_its_line() {
+        let mut made = col("made", false, Generated::No);
+        made.class = TypeClass::DateTime;
+        let rows = vec![(1, 2, vec![RawValue::Text("01.02.2026".into())]), (2, 4, vec![RawValue::Text("05/06/26".into())])];
+        let read_as = ReadAs { decimal: dbee_core::formats::convert::Decimal::Point, dates: dbee_core::formats::convert::DateOrder::Dmy };
+        let (values, problems) = converted(&rows, &[(&made, 0)], read_as, false);
+        assert_eq!(values.first(), Some(&vec![Some("2026-02-01".to_owned())]));
+        assert_eq!(problems.iter().map(|p| (p.row, p.line, p.column.as_str())).collect::<Vec<_>>(), [(2, Some(4), "made")], "{problems:?}");
+    }
+
     fn names(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| (*s).to_owned()).collect()
     }
