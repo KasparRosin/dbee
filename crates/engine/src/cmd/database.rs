@@ -247,7 +247,6 @@ pub enum DatabaseError {
 }
 
 impl DatabaseError {
-    /// The error's `code`.
     pub fn code(&self) -> &'static str {
         match self {
             DatabaseError::ToolMissing(_) => "toolMissing",
@@ -483,7 +482,6 @@ fn export(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
     let path = needed_path(s, params, "path")?;
     let c = s.state.connection(Which::Id(id)).ok_or_else(|| super::disabled(super::NOT_CONNECTED))?;
     let kind = c.config.kind;
-    // SQLite copies the whole database file: there is nothing to choose.
     if kind == DbKind::Sqlite && (what.is_some() || format.is_some() || tables.is_some()) {
         return Err(bad("a SQLite database exports whole, as a copy of its file: `what`, `tables` and `format` do not apply to it"));
     }
@@ -751,7 +749,6 @@ fn set_tool(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
     if let Some(pick) = &pick {
         ask.env = tools::only_the_pick(&ask.env, family, pick);
     } else {
-        // Forgotten: the search order without a pick.
         ask.env.picks.clear();
     }
     let job = s.spawn_job("database.setTool", async move {
@@ -806,7 +803,6 @@ fn open_database(s: &mut Session, params: &Json) -> Result<Outcome, EngineError>
     } else {
         None
     };
-    // A file is said by its name.
     let name = file.as_deref().and_then(std::path::Path::file_name).map_or_else(|| database.to_owned(), |f| f.to_string_lossy().into_owned());
     if !force && end.is_none() {
         super::connection::close_question(s, id, &format!("Open {name}?"), &format!("Opening {name}"))?;

@@ -122,7 +122,6 @@ pub(super) fn not_for(kind: Kind, to: DbKind) -> EngineError {
     super::DatabaseError::DumpMismatch { file_kind: dump_kind(kind), connection_kind: connection_kind.into() }.into_error(why.message)
 }
 
-/// The facts as the command answers them.
 fn facts_of(read: &Inspected, size: u64, to: Option<&For>, tool: Option<super::ToolState>, suggested: Option<String>) -> FileFacts {
     // dbee's rows make no table: they go into no new database (`rowsOnly`), and the words name
     // the engine they came from when it is not this connection's.

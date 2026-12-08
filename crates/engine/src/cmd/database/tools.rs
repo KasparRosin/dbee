@@ -285,7 +285,6 @@ fn misfit_words(m: &Misfit) -> Words {
     Words::new(misfit_code(m), m.why())
 }
 
-/// The word code of a misfit.
 fn misfit_code(m: &Misfit) -> &'static str {
     match m {
         Misfit::WrongFamily { .. } => "otherFamily",

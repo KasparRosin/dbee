@@ -84,7 +84,6 @@ pub(super) async fn run(
     }
     let (path, force, allowed) = (plan.path.clone(), plan.force, plan.allowed_dirs.clone());
     let part = blocking(move || PartFile::create(&path, force, allowed.as_deref())).await?.map_err(|e| part_failed(&plan.path, e))?;
-    // On Windows the tool writes the part file itself.
     let result_file = cfg!(windows).then(|| part.part_path().to_path_buf());
     if let Err(e) = my_dump_args(&mut cmd, family, version, &e, &plan.database, plugins.as_deref(), result_file.as_deref()) {
         return Err(command_failed(e));

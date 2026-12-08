@@ -42,7 +42,6 @@ use crate::{ConnectionId, EngineError, Json, Outcome, Session};
 /// How long a cancel waits for its control connection and its two statements.
 const CANCEL_LIMIT: Duration = Duration::from_secs(10);
 
-/// What the command decided, for the job.
 pub(super) struct Plan {
     pub connection: ConnectionId,
     pub config: ConnectionConfig,
@@ -399,7 +398,6 @@ fn written_file(path: &std::path::Path) -> Result<Copied, String> {
     Ok(Copied { bytes, head, tail })
 }
 
-/// An internal error of the export's job.
 pub(super) fn internal(msg: impl Into<String>) -> EngineError {
     EngineError::Internal { id: "database.export".into(), msg: msg.into() }
 }
