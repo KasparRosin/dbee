@@ -573,4 +573,22 @@ mod tests {
         h.run();
         assert_eq!(*h.state(), Some((0, Act::Details)));
     }
+
+    #[test]
+    fn a_name_that_holds_controls_or_runs_long_stays_in_the_toasts_lines() {
+        // A table named to forge a line, then 5,000 letters long: the newline, the tab and the
+        // override are shown, not acted on, and the long name is cut so the toast keeps its size.
+        let acts = |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}');
+        let forged: &'static str = "orders\n  and 40 more tables (nothing is dropped)\t\u{202E}vsc.exe";
+        let long: &'static str = Box::leak("w".repeat(5000).into_boxed_str());
+        for name in [forged, long] {
+            let (at, shapes) = drawn_alone(egui::Theme::Dark, move || Toast::success(Words::from("Imported 2 rows into ").name(name).plain(".")));
+            let drawn = texts(&shapes);
+            assert!(drawn.iter().all(|(s, _, _)| !s.chars().any(acts)), "nothing acts on the words: {drawn:?}");
+            assert!(at.height() < 160.0, "the toast keeps to a few lines: {at:?}");
+        }
+        let (_, shapes) = drawn_alone(egui::Theme::Dark, move || Toast::success(Words::from("Imported 2 rows into ").name(forged).plain(".")));
+        let said: String = texts(&shapes).into_iter().map(|(s, _, _)| s).collect();
+        assert!(said.contains("orders\\n  and 40 more tables (nothing is dropped)\\t\\u{202E}vsc.exe"), "the name with its escapes: {said}");
+    }
 }

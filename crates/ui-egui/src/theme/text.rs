@@ -317,4 +317,51 @@ mod tests {
         assert_eq!(job.sections[0].format.extra_letter_spacing, 0.6);
         assert_eq!(job.sections[0].format.line_height, Some(14.0));
     }
+
+    /// Acts on the text around it: a control character (C0, C1), a line or paragraph separator, a
+    /// bidirectional embedding, override or isolate.
+    fn acts(c: char) -> bool {
+        c.is_control() || matches!(c, '\u{2028}' | '\u{2029}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+    }
+
+    #[test]
+    fn what_acts_on_the_text_around_it_is_drawn_as_its_escape() {
+        let hostile = "a\nb\r\tc\u{1b}d\u{85}e\u{2028}f\u{2029}g\u{202A}\u{202E}h\u{2066}\u{2069}i";
+        let shown = "a\\nb\\r\\tc\\u{1B}d\\u{85}e\\u{2028}f\\u{2029}g\\u{202A}\\u{202E}h\\u{2066}\\u{2069}i";
+        let c = Color32::PLACEHOLDER;
+        let words = Words::from("Imported into ").name(hostile).plain(" and ").plain(hostile);
+        let jobs = [
+            ("job_as_written", Text::Body.job_as_written(hostile, c).text),
+            ("job", Text::Body.job(hostile, c).text),
+            ("caps job", Text::Label.job(hostile, c).text),
+            ("rich_as_written", Text::Body.rich_as_written(hostile).text().to_owned()),
+            ("rich", Text::Body.rich(hostile).text().to_owned()),
+            ("words", words.job(c).text),
+            ("small words", words.small_job(c).text),
+            ("caps words", words.caps_job(c).text),
+            ("words read out", words.to_string()),
+        ];
+        for (what, text) in jobs {
+            assert!(!text.chars().any(acts), "{what}: nothing acts: {text:?}");
+        }
+        assert_eq!(Text::Body.job_as_written(hostile, c).text, shown);
+        assert_eq!(words.to_string(), format!("Imported into {shown} and {shown}"));
+        // Letters, marks and backslashes stay as written.
+        let path = "C:\\Users\\Zoë\\naïve ✓ \u{5D0}\u{5D1}.csv";
+        assert_eq!(Text::Body.job_as_written(path, c).text, path);
+        assert_eq!(Words::from("").name(path).to_string(), path);
+    }
+
+    #[test]
+    fn a_name_too_long_for_a_sentence_keeps_its_two_ends() {
+        let long = format!("{}{}", "a".repeat(2500), "z".repeat(2500));
+        let words = Words::from("Imported 2 rows into ").name(long.as_str()).plain(".");
+        let said = words.to_string();
+        let name = said.trim_start_matches("Imported 2 rows into ").trim_end_matches('.');
+        assert!(name.chars().count() <= 120, "cut to at most 120 letters: {} letters", name.chars().count());
+        assert!(name.starts_with("aaaa") && name.ends_with("zzzz") && name.contains('…'), "its start and end around `…`: {name}");
+        assert_eq!(words.name_letters(), name.chars().count());
+        let short = "orders_2026_with_a_name_of_sixty_three_letters_which_is_postgres";
+        assert_eq!(Words::from("").name(short).to_string(), short, "a name a database allows stays whole");
+    }
 }

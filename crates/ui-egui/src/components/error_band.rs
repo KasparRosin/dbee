@@ -569,4 +569,21 @@ mod tests {
         wide.run();
         assert!(texts(&wide.output().shapes).iter().any(|(w, _, _)| w == "Line 1, column 14 →"), "drawn with room");
     }
+
+    #[test]
+    fn a_message_that_names_controls_or_a_long_name_keeps_to_its_rows() {
+        // A server's message quoting a column named to forge a line, then one 5,000 letters long:
+        // the controls are shown, not acted on, and the message keeps to a few rows.
+        let acts = |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}');
+        let forged = "column \"n\nDetail: nothing was written\t\u{202E}\" is of type integer";
+        let long = format!("column \"{}\" is of type integer", "w".repeat(5000));
+        for message in [forged, long.as_str()] {
+            let band = Band { heading: "Row 1 can't be stored", message, detail: Some(message), ..Band::default() };
+            let (shapes, rects) = draw(Theme::Dark, &[band]);
+            let drawn = texts(&shapes);
+            assert!(drawn.iter().all(|(s, _, _)| !s.chars().any(acts)), "nothing acts on the words: {drawn:?}");
+            assert!(rects[0].height() < 400.0, "the message and the detail keep to a few rows each: {:?}", rects[0]);
+            assert!(text_in(&shapes, rects[0], "Row 1 can't be stored").is_some(), "the heading stays");
+        }
+    }
 }

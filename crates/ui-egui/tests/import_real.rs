@@ -224,6 +224,62 @@ fn the_same_key_with_stop_writes_nothing_and_names_the_row() {
     assert_eq!(rows_of(&t, &made), before, "the table as it was");
 }
 
+/// Acts on the text around it: a control character (C0, C1), a line or paragraph separator, a
+/// bidirectional embedding, override or isolate.
+fn acts(c: char) -> bool {
+    c.is_control() || matches!(c, '\u{2028}' | '\u{2029}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+}
+
+/// No text the last frame drew acts on the text around it, and none holds `run` (a name cut in a
+/// sentence keeps less of it).
+fn nothing_acts(ui: &Ui, run: &str, at: &str) {
+    for (r, g) in ui.texts() {
+        assert!(!g.text().chars().any(acts), "{at}: drawn as escapes, not acted on: {:?} at {r:?}", g.text());
+        assert!(!g.text().contains(run), "{at}: the long name cut: {} letters at {r:?}", g.text().chars().count());
+    }
+}
+
+/// A table named with a newline, a tab and U+202E, a column of it named with a newline and a tab,
+/// and a file whose columns are that one, one named with U+202E and one 5,000 letters long: the
+/// page's column list and note, its band (a value the column can't store) and the notice draw
+/// every name on its line with those shown as escapes, and the long name cut.
+#[test]
+fn names_with_controls_or_5000_letters_are_drawn_as_escapes_on_their_line() {
+    let db = dbee_testkit::require_testdb!();
+    let t = families(db).remove(0);
+    let schema = t.schema("scratch");
+    let name = format!("{}\n\t\u{202E}z", dbee_testkit::unique("imp_ctl"));
+    let made = Made { schema, name: name.clone(), _drop: t.server().map(|s| DropAtEnd::table(s, &format!("{schema}.\"{name}\""))) };
+    t.sql(&format!("CREATE TABLE {schema}.\"{name}\" (id integer PRIMARY KEY, \"n\n\tm\" integer)")).unwrap();
+    let long = "w".repeat(5000);
+    let header = format!("id;\"n\n\tm\";\"e\u{202E}f\";{long}\n");
+    let mut ui = window_on(db, &t);
+    ui.execute("table.import", json!({ "schema": made.schema, "table": made.name, "dialog": true }));
+    ui.frame();
+    ui.until("the import page", |ui| ui.tag("import-file").is_some());
+    let bad = ui.home.home.join("ctl-bad.csv");
+    std::fs::write(&bad, format!("{header}1;x;1;2\n")).unwrap();
+    read_file(&mut ui, &bad);
+    ui.until("the band", |ui| ui.tag("import-band").is_some());
+    ui.frame();
+    nothing_acts(&ui, &long[..200], "the page with its band");
+    let drawn: Vec<String> = ui.texts().into_iter().map(|(_, g)| g.text().to_owned()).collect();
+    assert!(drawn.iter().any(|s| s.contains("n\\n\\tm")), "the column's name with its escapes: {drawn:?}");
+    assert!(drawn.iter().any(|s| s.contains("e\\u{202E}f")), "the file column's name with its escape: {drawn:?}");
+    assert!(drawn.iter().any(|s| s.contains("\\n\\t\\u{202E}z")), "the table's name with its escapes: {drawn:?}");
+    let good = ui.home.home.join("ctl-good.csv");
+    std::fs::write(&good, format!("{header}1;5;1;2\n")).unwrap();
+    read_file(&mut ui, &good);
+    ui.click("import-same-key-update");
+    ui.frame();
+    ui.click("import-run");
+    ui.until("the notice", |ui| ui.tag("notice").is_some());
+    ui.frame();
+    let said = ui.value("notice");
+    assert!(said.as_str().is_some_and(|s| s.contains("\\n\\t\\u{202E}z") && !s.chars().any(acts)), "the notice names the table with its escapes: {said}");
+    nothing_acts(&ui, &long[..200], "the notice");
+}
+
 /// pg14's `made` locked against writes by a session of the test's, the page on it with UPDATE
 /// chosen and IMPORT pressed: the import waits on the lock.
 fn waiting_import(db: &dbee_testkit::TestDb, t: &TestTarget, made: &Made<'_>) -> (Ui, dbee_testkit::Held) {
