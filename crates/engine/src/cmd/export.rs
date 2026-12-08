@@ -335,15 +335,16 @@ async fn stream_into(
     progress: Arc<Progress>,
     read_in: ReadIn,
 ) -> Result<(PartFile, Written), EngineError> {
+    if matches!(read_in, ReadIn::Plainly) {
+        print_plainly(conn, matches!(format, Format::Sql { .. }), stop).await?;
+    }
     // SQLite's values each keep a type of their own, whatever their column declares: in SQL each
     // is written as the literal of its own type, which the driver gives.
     let format = match format {
         Format::Sql { dialect, table, columns, .. } => {
             let head = match read_in {
-                ReadIn::Plainly => {
-                    print_plainly(conn, dialect, stop).await?;
-                    if dialect == dbee_sql::Dialect::MySql { dbee_sql::export::MYSQL_FILE_HEAD.to_owned() } else { String::new() }
-                }
+                ReadIn::Plainly if dialect == dbee_sql::Dialect::MySql => dbee_sql::export::MYSQL_FILE_HEAD.to_owned(),
+                ReadIn::Plainly => String::new(),
                 ReadIn::AsTheTab { head } => head,
             };
             Format::Sql { dialect, table, columns, literals: dialect == dbee_sql::Dialect::Sqlite, head }
@@ -358,28 +359,49 @@ async fn stream_into(
     .await
 }
 
-/// How the session that reads an export's rows prints them for a SQL file.
+/// How the session that reads an export's rows prints them.
 enum ReadIn {
-    /// dbee's own read of a table: printed plainly ([`print_plainly`]), and the file says so.
+    /// dbee's own read of a table: printed plainly ([`print_plainly`]), and a SQL file says so.
     Plainly,
     /// A re-run of the tab's statement: in exactly the session the tab had, nothing set that could
-    /// change what the statement selects or computes; the file starts with `head`
-    /// ([`rerun_head`]).
+    /// change what the statement selects or computes; a SQL file starts with `head`
+    /// ([`rerun_head`]), any other format ignores it.
     AsTheTab { head: String },
 }
 
+/// Which session a short read of an export runs on.
+#[derive(Clone, Copy)]
+enum ReadOn {
+    /// The export's own connection: a stop cancels the read.
+    Own,
+    /// The tab's query connection, where the user's next statement may run: a cancel request
+    /// would stop whatever runs there then, so none is sent; a stop counts before the read.
+    Tab,
+}
+
+/// `sql` run on `conn`, a session `on` says whose.
+async fn short_read(conn: &Arc<dyn dbee_driver::Connection>, sql: &str, on: ReadOn, stop: &Stop) -> Result<dbee_core::ResultSet, DbError> {
+    match on {
+        ReadOn::Own => stoppable(conn.canceller(), conn.run_untyped(sql, SETTINGS_LIMITS), stop).await,
+        ReadOn::Tab if stop.is_set() => Err(DbError::Cancelled),
+        ReadOn::Tab => conn.run_untyped(sql, SETTINGS_LIMITS).await,
+    }
+}
+
 /// What a re-run's SQL file starts with so that a loader reads its values as the tab's session
-/// printed them, read from the re-run's session after the tab's settings were copied: MySQL's
-/// time zone (none, and a [`WarningCode::ZoneNotNamed`] warning, when it is the server's
-/// `SYSTEM` zone, which a loader elsewhere cannot know); Postgres's `DateStyle` and
-/// `IntervalStyle`. Its float digits stay the tab's: the file holds what the tab printed.
+/// printed them, read from the re-run's session after the tab's settings were copied (or from the
+/// tab's own, for the rows it holds): MySQL's time zone (none, and a
+/// [`WarningCode::ZoneNotNamed`] warning, when it is the server's `SYSTEM` zone, which a loader
+/// elsewhere cannot know); Postgres's `DateStyle` and `IntervalStyle`. Its float digits stay the
+/// tab's: the file holds what the tab printed.
 async fn rerun_head(
     conn: &Arc<dyn dbee_driver::Connection>,
     dialect: dbee_sql::Dialect,
+    on: ReadOn,
     stop: &Arc<Stop>,
 ) -> Result<(String, Option<Warning>), EngineError> {
     let read = |sql: &'static str| async move {
-        let r = stoppable(conn.canceller(), conn.run_untyped(sql, SETTINGS_LIMITS), stop).await.map_err(|e| db_failed(&e))?;
+        let r = short_read(conn, sql, on, stop).await.map_err(|e| db_failed(&e))?;
         Ok::<Vec<Option<String>>, EngineError>(r.rows.into_iter().next().unwrap_or_default())
     };
     let words = |e: dbee_sql::SqlError| EngineError::Internal { id: "query.export".into(), msg: e.to_string() };
@@ -402,12 +424,15 @@ async fn rerun_head(
     }
 }
 
-/// Sets how `conn`'s session prints values for a SQL file read by dbee itself (never a re-run):
+/// Sets how `conn`'s session prints values for a file of rows dbee reads itself (never a re-run):
 /// Postgres in ISO style (`DateStyle`, which every loader's `DateStyle` reads back, and
-/// `IntervalStyle`) with every float digit kept (`extra_float_digits`); MySQL and MariaDB in UTC,
-/// which the file's first line gives its loader ([`dbee_sql::export::MYSQL_FILE_HEAD`]), so a
-/// `TIMESTAMP` loads back as the same instant on a server in any zone.
-async fn print_plainly(conn: &Arc<dyn dbee_driver::Connection>, dialect: dbee_sql::Dialect, stop: &Arc<Stop>) -> Result<(), EngineError> {
+/// `IntervalStyle`) with every float digit kept (`extra_float_digits`), in every format; MySQL
+/// and MariaDB in UTC for a SQL file (`sql_file`), whose first line gives its loader the zone
+/// ([`dbee_sql::export::MYSQL_FILE_HEAD`]), so a `TIMESTAMP` loads back as the same instant on a
+/// server in any zone. A CSV or JSON file has no place to name a zone: there a MySQL `TIMESTAMP`
+/// is in the server's zone, as a new session prints it.
+async fn print_plainly(conn: &Arc<dyn dbee_driver::Connection>, sql_file: bool, stop: &Arc<Stop>) -> Result<(), EngineError> {
+    let dialect = conn.dialect();
     let steps: &[(&str, &str)] = match dialect {
         dbee_sql::Dialect::Postgres => &[("DateStyle", "ISO"), ("IntervalStyle", "postgres"), ("extra_float_digits", "1")],
         _ => &[],
@@ -415,7 +440,7 @@ async fn print_plainly(conn: &Arc<dyn dbee_driver::Connection>, dialect: dbee_sq
     for (name, value) in steps {
         stoppable(conn.canceller(), conn.set_setting(name, value), stop).await.map_err(|e| db_failed(&e))?;
     }
-    if dialect == dbee_sql::Dialect::MySql {
+    if sql_file && dialect == dbee_sql::Dialect::MySql {
         stoppable(conn.canceller(), conn.run_untyped("SET SESSION time_zone = '+00:00'", SETTINGS_LIMITS), stop).await.map_err(|e| db_failed(&e))?;
     }
     Ok(())
@@ -584,10 +609,10 @@ struct SeveralTables {
     tables: Vec<OneTable>,
 }
 
-/// Several tables into one folder on one side connection, one after another. Each file is
-/// written beside its destination and renamed onto it when whole ([`PartFile`]): a file is whole
-/// or not written, and a file there is replaced only by that rename, never read, copied or
-/// linked. When a table fails or the export is stopped, the files written before it stay, and the
+/// Several tables into one folder on one side connection, one after another, all read in one
+/// transaction ([`one_snapshot`]). Each file is written beside its destination and renamed onto
+/// it when whole ([`PartFile`]): a file is whole or not written, and a file there is replaced only
+/// by that rename, never read, copied or linked. When a table fails or the export is stopped, the files written before it stay, and the
 /// error says which were written and which were not ([`with_written`]); the folder the export
 /// made goes when none was ([`MadeFolder`]). `first` is the first table's part file, made before
 /// the job.
@@ -604,6 +629,7 @@ async fn export_several(
     let (mut rows, mut bytes) = (0u64, 0u64);
     let ended = async {
         let conn = open.await.map_err(|e| db_failed(&e.into_db_error()))?;
+        one_snapshot(&conn, &stop).await?;
         let mut first = Some(first);
         for t in &tables {
             if stop.is_set() {
@@ -651,6 +677,26 @@ async fn export_several(
             Err(with_written(e, files, tables.get(done..).unwrap_or_default()))
         }
     }
+}
+
+/// Opens the transaction every table of a several-table export is read in, so that the files show
+/// the database at one moment: Postgres's at REPEATABLE READ, read-only; MySQL's and MariaDB's
+/// with a consistent snapshot, read-only, at REPEATABLE READ whatever the session's default (the
+/// snapshot needs it); SQLite's `BEGIN`, whose first read takes the file's read lock and keeps
+/// it, so in a file not in WAL mode another connection's write waits until the export ends. The
+/// transaction ends with the side connection.
+async fn one_snapshot(conn: &Arc<dyn dbee_driver::Connection>, stop: &Arc<Stop>) -> Result<(), EngineError> {
+    let steps: &[&str] = match conn.dialect() {
+        dbee_sql::Dialect::Postgres => &["BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY"],
+        dbee_sql::Dialect::MySql => {
+            &["SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ", "START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY"]
+        }
+        dbee_sql::Dialect::Sqlite => &["BEGIN"],
+    };
+    for sql in steps {
+        stoppable(conn.canceller(), conn.run_untyped(sql, SETTINGS_LIMITS), stop).await.map_err(|e| db_failed(&e))?;
+    }
+    Ok(())
 }
 
 /// The files [`with_written`] names one by one; past them, how many more.
@@ -1091,7 +1137,9 @@ impl RerunPlan {
                 differs.push(words("temporaryTable", format!("the temporary table `{name}`")).about(name));
             }
         }
-        if settings == Settings::FixedList {
+        // SQLite: nothing a statement set on the session is copied (a PRAGMA such as
+        // `case_sensitive_like` cannot be read back).
+        if settings == Settings::FixedList || (settings == Settings::None && session > c.session_opened) {
             differs.push(words("sessionSettingsUnknown", "some of this tab's settings (dbee couldn't read them all)".into()));
         }
         RerunPlan { why, differs, settings, variables, database }
@@ -1165,9 +1213,10 @@ fn twice_may(column: &str) -> Warning {
 /// MySQL and MariaDB print a `TIMESTAMP` in the session's time zone, so in the hour a zone that
 /// turns its clocks back has twice, two instants print as the same local time and a file of that
 /// text loads both as one of them. The `localTimeTwice` warning of each `TIMESTAMP` column of a
-/// held `result` that holds such a time, asked of the session that printed it, `conn`. A
-/// question the server does not answer costs the precision, not the export: the column gets the
-/// warning that it may hold one.
+/// held `result` that holds such a time, asked of the session that printed it, `conn`, the tab's
+/// ([`ReadOn::Tab`]: a stop ends the questions between two of them). A question the server does
+/// not answer costs the precision, not the export: the column gets the warning that it may hold
+/// one.
 async fn twice_held(conn: &Arc<dyn dbee_driver::Connection>, result: &dbee_core::ResultSet, stop: &Arc<Stop>) -> Result<Vec<Warning>, EngineError> {
     let mut warnings = Vec::new();
     for (i, column) in timestamp_columns(&result.columns) {
@@ -1185,7 +1234,7 @@ async fn twice_held(conn: &Arc<dyn dbee_driver::Connection>, result: &dbee_core:
                 unanswered = true;
                 break;
             };
-            match stoppable(conn.canceller(), conn.run_untyped(&sql, SETTINGS_LIMITS), stop).await {
+            match short_read(conn, &sql, ReadOn::Tab, stop).await {
                 Ok(r) => twice.extend(r.rows.into_iter().filter_map(|row| row.into_iter().next().flatten())),
                 Err(DbError::Cancelled) => return Err(cancelled()),
                 Err(_) => {
@@ -1257,7 +1306,7 @@ async fn export_held(
             let head = match zone {
                 // A session that fails to answer (gone, killed) costs the file its zone, not
                 // the export.
-                Some(Ok(conn)) => match rerun_head(&conn, dialect, &stop).await {
+                Some(Ok(conn)) => match rerun_head(&conn, dialect, ReadOn::Tab, &stop).await {
                     Ok((head, warning)) => {
                         warnings.extend(warning);
                         // A zone named in the file: values it has twice cannot be told apart.
@@ -1631,6 +1680,16 @@ async fn export_rerun(
             Ok(()) => {}
             Err(e) if name.starts_with('@') => return Err(db_failed(&e)),
             Err(DbError::Cancelled) => return Err(cancelled()),
+            // Without the tab's search_path the statement's names may be other schemas' tables.
+            Err(e) if name.eq_ignore_ascii_case("search_path") => {
+                let message = format!(
+                    "The query could not run again: dbee could not copy this tab's search_path ({}), and without it the statement \
+                     may read other tables. The {} rows shown can still be exported.",
+                    e.to_string().trim_end_matches('.'),
+                    job.shown
+                );
+                return Err(db_failed(&DbError::Other(message)));
+            }
             Err(e) => warnings.push(Warning {
                 code: WarningCode::SettingNotCopied,
                 message: format!("The setting {name} was not copied: {e}"),
@@ -1650,20 +1709,22 @@ async fn export_rerun(
     if stop.is_set() {
         return Err(cancelled());
     }
-    // The re-run reads in the tab's session as copied: its SQL file says how to read the values.
-    let read_in = match &format {
+    // The re-run reads in the tab's session as copied, in every format: its SQL file says how to
+    // read the values.
+    let head = match &format {
         Format::Sql { dialect, .. } => {
-            let (head, warning) = rerun_head(&conn, *dialect, &stop).await?;
+            let (head, warning) = rerun_head(&conn, *dialect, ReadOn::Own, &stop).await?;
             warnings.extend(warning);
             if *dialect == dbee_sql::Dialect::MySql && !head.is_empty() {
                 warnings.extend(twice_rerun(&conn, &job.timestamps, &stop).await?);
             }
-            ReadIn::AsTheTab { head }
+            head
         }
-        _ => ReadIn::Plainly,
+        _ => String::new(),
     };
-    let (part, written) =
-        stream_into(&conn, &job.statement, part, format, &stop, progress, read_in).await.map_err(|e| refused_write(e, job.shown))?;
+    let (part, written) = stream_into(&conn, &job.statement, part, format, &stop, progress, ReadIn::AsTheTab { head })
+        .await
+        .map_err(|e| refused_write(e, job.shown))?;
     drop(conn);
     let path = finish(part).await?;
     warnings.extend(renamed(&written));
@@ -1875,6 +1936,7 @@ mod tests {
                 query_database: crate::state::CurrentDatabase::default(),
                 query_run: None,
                 session_moves: 0,
+                session_opened: 0,
                 transaction: None,
                 tunnel: None,
                 credentials: Default::default(),
@@ -2110,5 +2172,155 @@ mod tests {
         let open = std::future::pending();
         drop(export_several(open, job, first, Arc::new(Stop::default()), Arc::new(Progress::new(None, None, Some(1)))));
         assert!(!folder.exists());
+    }
+
+    /// A connection that answers from a script: a statement's rows by how its text starts (none
+    /// when no line of the script matches), after `delay`; a stream of one row; the setting named
+    /// `refused` refused. The cancel requests sent to it are counted.
+    struct Scripted {
+        quick: crate::turns::tests::Quick,
+        dialect: dbee_sql::Dialect,
+        delay: Duration,
+        answers: Vec<(&'static str, Vec<Vec<Option<String>>>)>,
+        refused: &'static str,
+    }
+
+    impl Scripted {
+        fn new(dialect: dbee_sql::Dialect) -> Scripted {
+            Scripted { quick: Default::default(), dialect, delay: Duration::ZERO, answers: Vec::new(), refused: "" }
+        }
+    }
+
+    impl dbee_driver::Connection for Scripted {
+        fn info(&self) -> &dbee_driver::ServerInfo {
+            self.quick.info()
+        }
+        fn dialect(&self) -> dbee_sql::Dialect {
+            self.dialect
+        }
+        fn is_closed(&self) -> bool {
+            false
+        }
+        fn canceller(&self) -> Arc<dyn dbee_driver::Cancel> {
+            self.quick.canceller()
+        }
+        fn run<'a>(&'a self, sql: &'a str, _: dbee_driver::Limits) -> dbee_driver::DbFuture<'a, dbee_core::ResultSet> {
+            Box::pin(async move {
+                tokio::time::sleep(self.delay).await;
+                let rows = self.answers.iter().find(|(start, _)| sql.starts_with(start)).map(|(_, rows)| rows.clone()).unwrap_or_default();
+                Ok(dbee_core::ResultSet { rows, complete: true, ..Default::default() })
+            })
+        }
+        fn run_untyped<'a>(&'a self, sql: &'a str, limits: dbee_driver::Limits) -> dbee_driver::DbFuture<'a, dbee_core::ResultSet> {
+            self.run(sql, limits)
+        }
+        fn scalar_u64<'a>(&'a self, sql: &'a str) -> dbee_driver::DbFuture<'a, u64> {
+            self.quick.scalar_u64(sql)
+        }
+        fn load_catalog(&self) -> dbee_driver::DbFuture<'_, Catalog> {
+            self.quick.load_catalog()
+        }
+        fn apply<'a>(
+            &'a self,
+            statements: &'a [String],
+            gate: &'a dbee_driver::ApplyGate,
+        ) -> dbee_driver::BoxFuture<'a, Result<u64, dbee_driver::ApplyError>> {
+            self.quick.apply(statements, gate)
+        }
+        fn stream<'a>(&'a self, _: &'a str, out: RowsOut) -> dbee_driver::DbFuture<'a, StreamEnd> {
+            Box::pin(async move {
+                out.send(RowsMsg::Columns(vec![dbee_core::Column::untyped("n")])).await?;
+                out.send(RowsMsg::Batch(vec![vec![Some("1".into())]])).await?;
+                Ok(StreamEnd { rows: 1 })
+            })
+        }
+        fn set_setting<'a>(&'a self, name: &'a str, _: &'a str) -> dbee_driver::DbFuture<'a, ()> {
+            Box::pin(async move { if name == self.refused { Err(DbError::Other("permission denied".into())) } else { Ok(()) } })
+        }
+        fn transaction(&self) -> dbee_driver::BoxFuture<'_, dbee_driver::TransactionState> {
+            self.quick.transaction()
+        }
+        fn close(&self) -> dbee_driver::BoxFuture<'_, ()> {
+            self.quick.close()
+        }
+    }
+
+    /// A part file `name` in a folder of its own, and the folder.
+    fn part_in_own_folder(name: &str) -> (PathBuf, PartFile) {
+        let folder = std::env::temp_dir().join(dbee_testkit::unique("export_part"));
+        std::fs::create_dir(&folder).unwrap();
+        let part = PartFile::create(&folder.join(name), false, None).unwrap();
+        (folder, part)
+    }
+
+    /// A held MySQL result's SQL file reads the zone and the result's local times on the tab's own
+    /// session, where the user's next statement may run: a stop sends that session no cancel
+    /// request, and ends the export between reads.
+    #[test]
+    fn a_stopped_held_export_sends_the_tabs_session_no_cancel() {
+        let zone = vec![vec![Some("+02:00".to_owned())]];
+        let tab = Arc::new(Scripted {
+            delay: Duration::from_millis(200),
+            answers: vec![("SELECT @@session.time_zone", zone)],
+            ..Scripted::new(dbee_sql::Dialect::MySql)
+        });
+        let at = dbee_core::Column { base_type: "timestamp".into(), ..dbee_core::Column::untyped("at") };
+        let result =
+            dbee_core::ResultSet { columns: vec![at], rows: vec![vec![Some("2025-10-26 02:30:00".into())]], complete: true, ..Default::default() };
+        let conn: Arc<dyn dbee_driver::Connection> = Arc::clone(&tab) as Arc<dyn dbee_driver::Connection>;
+        let held = Held { result: Arc::new(result), order: None, literals: None, zone: Some(Ok(conn)) };
+        let (folder, part) = part_in_own_folder("t.sql");
+        let format = Format::Sql { dialect: dbee_sql::Dialect::MySql, table: "t".into(), columns: Vec::new(), literals: false, head: String::new() };
+        let stop = Arc::new(Stop::default());
+        let progress = Arc::new(Progress::new(None, None, None));
+        let ended = runtime().block_on(async {
+            let stopping = async {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                stop.stop();
+            };
+            tokio::join!(export_held(held, "all", part, format, Arc::clone(&stop), progress), stopping).0
+        });
+        let left: Vec<_> = std::fs::read_dir(&folder).unwrap().flatten().map(|e| e.file_name()).collect();
+        let _ = std::fs::remove_dir_all(&folder);
+        match ended {
+            Err(e) => assert_eq!(e.code(), "cancelled", "{e}"),
+            Ok(done) => panic!("not stopped: {done}"),
+        }
+        assert_eq!(tab.quick.cancels(), 0, "a cancel request on the tab's session stops whatever runs there");
+        assert!(left.is_empty(), "{left:?}");
+    }
+
+    /// A re-run whose copy of the tab's `search_path` fails does not run: it would read the tables
+    /// of other schemas. Nothing is written.
+    #[test]
+    fn a_rerun_whose_search_path_is_not_copied_fails() {
+        let pg = dbee_sql::Dialect::Postgres;
+        let reads_as = ("SELECT current_user", vec![vec![Some("dbee".to_owned()), Some("dbee".to_owned())]]);
+        let path = vec![vec![Some("search_path".to_owned()), Some("other, public".to_owned())]];
+        let tab = Scripted { answers: vec![("SELECT name, setting FROM pg_settings", path), reads_as.clone()], ..Scripted::new(pg) };
+        let side = Scripted { answers: vec![reads_as], refused: "search_path", ..Scripted::new(pg) };
+        let job = Rerun {
+            statement: "SELECT 1".into(),
+            dialect: pg,
+            query: Arc::new(tab),
+            settings: Settings::Postgres,
+            variables: Vec::new(),
+            database: None,
+            read_only: false,
+            shown: 3,
+            timestamps: Vec::new(),
+        };
+        let open = async move { Ok::<_, crate::transfers::side::SideError>(Arc::new(side) as Arc<dyn dbee_driver::Connection>) };
+        let (folder, part) = part_in_own_folder("t.csv");
+        let stop = Arc::new(Stop::default());
+        let progress = Arc::new(Progress::new(None, None, None));
+        let ended = runtime().block_on(export_rerun(open, job, part, Format::Csv(CsvOptions::default()), stop, progress));
+        let left: Vec<_> = std::fs::read_dir(&folder).unwrap().flatten().map(|e| e.file_name()).collect();
+        let _ = std::fs::remove_dir_all(&folder);
+        match ended {
+            Err(e) => assert!(e.to_string().contains("search_path") && e.to_string().contains("3 rows shown"), "{e}"),
+            Ok(done) => panic!("ran without the tab's search_path: {done}"),
+        }
+        assert!(left.is_empty(), "{left:?}");
     }
 }

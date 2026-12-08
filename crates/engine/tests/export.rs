@@ -573,6 +573,36 @@ fn json_and_jsonl_nest_json_columns_on_each_engine() {
     }
 }
 
+/// A Postgres table's CSV and JSON are printed plainly whatever the login's own settings say:
+/// times in ISO with their offset, every float digit. This login prints times as `SQL, DMY` in
+/// Asia/Kolkata (`… IST`, which Postgres reads back as Israel's time) and rounds floats
+/// (`extra_float_digits = 0`).
+#[test]
+fn postgres_csv_and_json_are_printed_plainly() {
+    dbee_testkit::require_testdb!();
+    const PASSWORD: &str = "plain-printing";
+    let t = dbee_testkit::target(common::pgnew());
+    let (role, table) = (unique("plain_role"), unique("plain_t"));
+    let _role = Scratch(&t, vec![format!("OWNED BY \"{role}\""), format!("ROLE IF EXISTS \"{role}\"")]);
+    let _t = scratch_table(&t, &table, "CREATE TABLE {t} (id int PRIMARY KEY, at timestamptz, x float8)");
+    q(&t, &format!("INSERT INTO scratch.{table} VALUES (1, '2025-01-02 03:04:05+00', 0.1::float8 + 0.2::float8)"));
+    q(&t, &format!("CREATE ROLE \"{role}\" LOGIN PASSWORD '{PASSWORD}'"));
+    for setting in ["DateStyle = 'SQL, DMY'", "TimeZone = 'Asia/Kolkata'", "extra_float_digits = 0"] {
+        q(&t, &format!("ALTER ROLE \"{role}\" SET {setting}"));
+    }
+    q(&t, &format!("GRANT USAGE ON SCHEMA scratch TO \"{role}\"; GRANT SELECT ON scratch.{table} TO \"{role}\""));
+    let mut s = common::session();
+    let id = save(&mut s, dbee_config::ConnectionConfig { user: role.clone(), ..config_for(&t) }, Some(PASSWORD.into()));
+    open(&mut s, json!({ "id": id }));
+    let folder = Folder::new();
+    for format in ["csv", "json"] {
+        let path = folder.0.join(format!("t.{format}"));
+        run(&mut s, "table.export", json!({ "schema": "scratch", "table": table, "path": path, "format": format }));
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("2025-01-02 08:34:05+05:30") && text.contains("0.30000000000000004"), "{format}: {text}");
+    }
+}
+
 /// SQL INSERTs, the test that matters: run against a scratch table of the same definition on the
 /// same engine, they give back the same rows. One server of each engine.
 #[test]
@@ -592,10 +622,10 @@ fn sql_export_round_trips_on_each_engine() {
         assert_eq!(done["rows"], json!(3), "{name}");
         let text = std::fs::read_to_string(&path).unwrap();
         // The file names itself and its engine; MySQL's then sets the zone its TIMESTAMP values
-        // were read in.
+        // were read in, Postgres's its encoding.
         let first = match common::kind_of(&t) {
             dbee_config::DbKind::MySql | dbee_config::DbKind::MariaDb => "-- dbee rows export (MySQL)\nSET time_zone = '+00:00';\nINSERT INTO ",
-            dbee_config::DbKind::Postgres => "-- dbee rows export (PostgreSQL)\nINSERT INTO ",
+            dbee_config::DbKind::Postgres => "-- dbee rows export (PostgreSQL)\nSET client_encoding = 'UTF8';\nINSERT INTO ",
             _ => "-- dbee rows export (SQLite)\nINSERT INTO ",
         };
         assert!(text.starts_with(first), "{name}: {text}");
@@ -1053,6 +1083,67 @@ fn export_tables_progress_and_cancel() {
     assert_eq!(std::fs::read_to_string(&first).unwrap(), "id\n1\n2\n");
     drop(hold);
     until_statement_gone(&t, &view);
+}
+
+/// Exports a parent table, a view that waits, and a child table of `t` together, and writes a
+/// parent row and its child while the view waits: the rows are in neither file, so the child's
+/// file names no parent the parent's file lacks. On a server the view waits for a lock the test
+/// holds until its rows are written. On SQLite it counts for about a second, and the test's write
+/// starts meanwhile and waits for the file's lock.
+fn one_snapshot_on(t: &TestTarget) {
+    let name = t.name();
+    let schema = t.schema("scratch");
+    let (parent, wait, child, key) = (unique("export_p"), unique("export_w"), unique("export_c"), unique("export_lock"));
+    let _p = scratch_table(t, &parent, "CREATE TABLE {t} (id INT PRIMARY KEY)");
+    let _c = scratch_table(t, &child, "CREATE TABLE {t} (id INT PRIMARY KEY, parent_id INT)");
+    q(t, &format!("INSERT INTO {schema}.{parent} VALUES (1), (2)"));
+    q(t, &format!("INSERT INTO {schema}.{child} VALUES (1, 1), (2, 2)"));
+    let waits = if t.is_file() { t.slow_condition_sql(1) } else { t.waits_for_lock_sql(&key) };
+    // MySQL 5.7 makes no view over a derived table, which the wait's condition reads, without a
+    // default database.
+    let in_schema = match common::kind_of(t) {
+        dbee_config::DbKind::MySql | dbee_config::DbKind::MariaDb => format!("USE {schema}; "),
+        _ => String::new(),
+    };
+    let _w = Scratch(t, vec![format!("VIEW IF EXISTS {schema}.{wait}")]);
+    q(t, &format!("{in_schema}CREATE VIEW {schema}.{wait} AS SELECT id FROM {schema}.{parent} WHERE {waits}"));
+    let mut s = connected(t);
+    let folder = Folder::new();
+    let hold = (!t.is_file()).then(|| t.hold_lock(&key).unwrap());
+    let job = started(s.execute("schema.exportTables", json!({ "schema": schema, "tables": [parent, wait, child], "folder": folder.0 })));
+    transfer_until(&mut s, "the parent's file written", |p| p["itemsDone"] == 1);
+    let write = format!("BEGIN; INSERT INTO {schema}.{parent} VALUES (3); INSERT INTO {schema}.{child} VALUES (3, 3); COMMIT");
+    // SQLite: the write's COMMIT waits for the export's read lock, as long as the export runs.
+    q(t, &if t.is_file() { format!("PRAGMA busy_timeout = 60000; {write}") } else { write });
+    drop(hold);
+    s.wait(job, T).unwrap_or_else(|e| panic!("{name}: {e}"));
+    let read = |table: &str| std::fs::read_to_string(folder.0.join(format!("{schema}.{table}.csv"))).unwrap();
+    let (parents, children) = (read(&parent), read(&child));
+    let ids: Vec<&str> = parents.lines().skip(1).collect();
+    let named: Vec<&str> = children.lines().skip(1).filter_map(|l| l.split(',').nth(1)).collect();
+    assert!(named.iter().all(|p| ids.contains(p)), "{name}: the child's file names a parent the parent's file lacks: {named:?}, {ids:?}");
+    assert_eq!((parents.as_str(), children.as_str()), ("id\n1\n2\n", "id,parent_id\n1,1\n2,2\n"), "{name}");
+}
+
+/// Several tables are read in one snapshot on every server. On MySQL and MariaDB the export's
+/// connection has autocommit off at REPEATABLE READ, so its first read opens a transaction whose
+/// view every later read shares, with or without `START TRANSACTION WITH CONSISTENT SNAPSHOT`:
+/// there the test fails when the tables are read in transactions of their own or at READ
+/// COMMITTED.
+#[test]
+fn several_tables_are_read_in_one_snapshot() {
+    dbee_testkit::require_testdb!();
+    for t in common::engine_targets().iter().filter(|t| !t.is_file()) {
+        one_snapshot_on(t);
+    }
+}
+
+/// Several tables of a SQLite file are read in one snapshot.
+#[test]
+fn several_sqlite_tables_are_read_in_one_snapshot() {
+    for t in common::engine_targets().iter().filter(|t| t.is_file()) {
+        one_snapshot_on(t);
+    }
 }
 
 /// Several tables on `mysql80` into a folder the export makes, held on its first table until

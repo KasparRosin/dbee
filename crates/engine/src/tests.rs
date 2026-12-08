@@ -890,6 +890,7 @@ fn m4_session(read_only: bool) -> Session {
         query_database: CurrentDatabase::default(),
         query_run: None,
         session_moves: 0,
+        session_opened: 0,
         transaction: None,
         tunnel: None,
         credentials: Default::default(),

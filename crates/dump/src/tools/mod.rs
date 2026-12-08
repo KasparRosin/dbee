@@ -22,8 +22,8 @@ pub fn product(family: ToolFamily) -> &'static str {
         ToolFamily::Mariadb => "MariaDB",
     }
 }
-pub use env::{Os, OsRelease, ToolEnv};
-pub use hints::{Hint, Repository, install_hint};
+pub use env::{Os, ToolEnv};
+pub use hints::install_hint;
 pub use rules::{ArchiveFormat, Misfit, Need, Verdict, choose};
 pub use search::{Client, Found, MAX_CANDIDATES, PROBE_LIMIT, Search, found_major, search};
 pub use version::{Reported, Version, parse_version_line};

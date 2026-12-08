@@ -109,7 +109,7 @@ pub(super) fn start(s: &mut Session, plan: NewDatabase) -> Result<Outcome, Engin
     let (config, tunnel) = (c.config.clone(), c.tunnel.clone());
     let ask = tools::export_ask(s, plan.connection, false).ok_or_else(|| crate::cmd::disabled(crate::cmd::NOT_CONNECTED))?;
     let ask = tools::Ask { need: ask.need.plain_import(), ..ask };
-    let run_base = s.allowed_dirs.as_ref().and_then(|d| d.first().cloned()).unwrap_or_else(std::env::temp_dir);
+    let run_base = s.allowed_dirs.as_ref().and_then(|d| d.first().cloned()).unwrap_or_else(dbee_dump::secrets::run_base);
     let client = Client { config, password, tunnel, ask, run_base };
     let control = SideConnect::of(s, plan.connection)?;
     let reconnect = SideConnect::of(s, plan.connection)?;

@@ -97,7 +97,7 @@ pub(super) fn start(
     let (config, tunnel, browse_tls, server) =
         (c.config.clone(), c.tunnel.clone(), super::export::has_tls(c.info.tls), super::export::server_version(c));
     let ask = tools::export_ask(s, connection, false).ok_or_else(|| crate::cmd::disabled(crate::cmd::NOT_CONNECTED))?;
-    let run_base = s.allowed_dirs.as_ref().and_then(|d| d.first().cloned()).unwrap_or_else(std::env::temp_dir);
+    let run_base = s.allowed_dirs.as_ref().and_then(|d| d.first().cloned()).unwrap_or_else(dbee_dump::secrets::run_base);
     let control = SideConnect::of(s, connection)?;
     // psql's progress is the file's bytes read; pg_restore's, its entries.
     let size = std::fs::metadata(&path).ok().filter(|_| !is_archive(&path)).map(|m| m.len());

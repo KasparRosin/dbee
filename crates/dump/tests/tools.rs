@@ -7,9 +7,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use dbee_dump::tools::{
-    ArchiveFormat, Found, MAX_CANDIDATES, Misfit, Need, Os, PROBE_LIMIT, ToolEnv, ToolFamily, Version, choose, parse_version_line, search,
-};
+use dbee_dump::tools::{ArchiveFormat, Found, Misfit, Need, Os, PROBE_LIMIT, ToolEnv, ToolFamily, Version, choose, parse_version_line, search};
 
 // ---- helpers -----------------------------------------------------------------------------------
 
@@ -386,7 +384,6 @@ fn relative_folders_are_never_searched() {
 
 #[test]
 fn at_most_32_candidates_and_a_5s_limit() {
-    assert_eq!(MAX_CANDIDATES, 32);
     assert_eq!(PROBE_LIMIT, Duration::from_secs(5));
 
     // 40 candidates on PATH: 32 are started, the rest never.

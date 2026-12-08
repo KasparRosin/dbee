@@ -417,7 +417,6 @@ mod tests {
         let c = command(Path::new("/repo"), 7979, Path::new("/repo/target/debug/dbee"), &[], &[], &all);
         let joined = std::env::join_paths(&want).unwrap();
         assert_eq!(env_of(&c, TOOLS_VAR), Some(Some(joined.as_os_str())), "the child gets them as DBEE_TOOLS_PATH");
-        assert_eq!(TOOLS_VAR, "DBEE_TOOLS_PATH");
         // A folder counts only when its tool is there: MariaDB's /usr/bin by `mariadb-dump`.
         let only_pg18 = tool_dirs(None, |p| p == Path::new("/usr/lib/postgresql/18/bin/pg_dump"));
         assert_eq!(only_pg18, vec![PathBuf::from("/usr/lib/postgresql/18/bin")]);

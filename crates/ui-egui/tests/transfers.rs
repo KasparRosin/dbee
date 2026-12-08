@@ -1831,8 +1831,8 @@ fn the_result_bars_export_runs_cancels_and_says_why_it_is_off() {
 // ---- The tool block, the sandbox line, the refusal line, LOOK AGAIN ----------------------------
 
 /// No fitting `pg_dump`: the block says what is needed for which server, what was found and why it
-/// does not fit, and how to install the right one; COPY copies the line; LOOK AGAIN searches again
-/// and finds the tool installed meanwhile.
+/// does not fit, and what to install; LOOK AGAIN searches again and finds the tool installed
+/// meanwhile.
 #[test]
 fn a_missing_tool_shows_the_block_and_look_again_finds_it() {
     let db = dbee_testkit::require_testdb!();
@@ -1853,20 +1853,13 @@ fn a_missing_tool_shows_the_block_and_look_again_finds_it() {
         found.as_str().is_some_and(|f| f.starts_with(&format!("Found: {found_tool} ")) && f.contains(&format!("older than {at_least}"))),
         "{found}"
     );
-    assert_eq!(ui.value("dialog-install"), state["install"]["line"], "the install line as the engine gives it");
-    if let Some(repo) = state["install"]["repository"]["name"].as_str().filter(|_| state["install"]["repository"]["needed"] == true) {
-        let note = ui.value("dialog-install-note");
-        assert!(note.as_str().is_some_and(|n| n.ends_with(&format!("From the {repo}:"))), "{note}");
-    }
+    assert_eq!(ui.value("dialog-install"), state["install"]["line"], "the install sentence as the engine gives it");
     assert!(!enabled(&mut ui, "dialog-ok"), "EXPORT off without a tool");
     let ok = ui.drawn("dialog-ok").center();
     ui.rest(ok);
     let why = format!("dbee needs {tool} {at_least} or newer.");
     assert!(ui.texts().iter().any(|(_, g)| g.text() == why), "its reason on hover: {why}");
     ui.hover_away();
-    ui.click("dialog-copy-install");
-    ui.frame();
-    assert_eq!(ui.value("notice"), json!("Copied"));
     // A tool installed meanwhile: LOOK AGAIN finds it.
     ui.execute("test.fakeTransfer", json!({ "tools": "found" }));
     ui.click("dialog-look-again");

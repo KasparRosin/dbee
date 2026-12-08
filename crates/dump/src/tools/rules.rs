@@ -103,6 +103,14 @@ pub enum Need {
 }
 
 impl Need {
+    /// The family of the server the tool is for.
+    pub fn family(&self) -> ToolFamily {
+        match self {
+            Need::Export { family, .. } | Need::Import { family, .. } => *family,
+            Need::PgPlainExport { .. } | Need::PgImport { .. } => ToolFamily::Postgres,
+        }
+    }
+
     /// The tool the run starts: `pg_dump`, `mysqldump`, `mariadb-dump` or `pg_restore`.
     pub fn tool(&self) -> &'static str {
         match self {

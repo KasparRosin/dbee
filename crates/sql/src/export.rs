@@ -77,6 +77,11 @@ pub fn file_mark(dialect: Dialect) -> &'static str {
 /// rows with the file's can refuse it rather than load fewer rows.
 pub const FILE_END: &str = "-- dbee rows export complete\n";
 
+/// The line a Postgres file of `INSERT`s says right after its mark ([`InsertWriter::start`]): its
+/// text is UTF-8, which a loader whose client encoding is another (SJIS, GBK, BIG5) would read as
+/// other characters, a quote among them.
+const POSTGRES_ENCODING: &str = "SET client_encoding = 'UTF8';\n";
+
 /// The line of a MySQL file of `INSERT`s read in UTC that sets its loader's zone to the same
 /// ([`InsertWriter::start`]).
 pub const MYSQL_FILE_HEAD: &str = "SET time_zone = '+00:00';\n";
@@ -135,11 +140,14 @@ impl InsertWriter {
     }
 
     /// What the file says before its first row: [`file_mark`]'s line, which names the file as a
-    /// file of rows dbee wrote for this dialect's engine, then `head`, what a loader needs to read
-    /// the values as they were printed ([`MYSQL_FILE_HEAD`], [`mysql_zone_head`],
-    /// [`postgres_style_head`]; empty for nothing).
+    /// file of rows dbee wrote for this dialect's engine, on Postgres [`POSTGRES_ENCODING`], then
+    /// `head`, what a loader needs to read the values as they were printed ([`MYSQL_FILE_HEAD`],
+    /// [`mysql_zone_head`], [`postgres_style_head`]; empty for nothing).
     pub fn start<S: Sink>(&self, out: &mut S, head: &str) -> Result<(), S::Error> {
         out.push_str(file_mark(self.dialect))?;
+        if self.dialect == Dialect::Postgres {
+            out.push_str(POSTGRES_ENCODING)?;
+        }
         out.push_str(head)
     }
 
@@ -237,7 +245,14 @@ mod tests {
             let Ok(()) = w(d).start(&mut out, head);
             out
         };
-        assert_eq!(start(Dialect::Postgres, ""), "-- dbee rows export (PostgreSQL)\n");
+        // Postgres's says its encoding before anything else, as `pg_dump` does: psql with a client
+        // encoding such as SJIS would otherwise read a value's bytes as other characters.
+        assert_eq!(start(Dialect::Postgres, ""), "-- dbee rows export (PostgreSQL)\nSET client_encoding = 'UTF8';\n");
+        let styled = postgres_style_head("ISO, MDY", "postgres").unwrap();
+        assert_eq!(
+            start(Dialect::Postgres, &styled),
+            "-- dbee rows export (PostgreSQL)\nSET client_encoding = 'UTF8';\nSET DateStyle = 'ISO, MDY';\nSET IntervalStyle = 'postgres';\n"
+        );
         assert_eq!(start(Dialect::MySql, MYSQL_FILE_HEAD), "-- dbee rows export (MySQL)\nSET time_zone = '+00:00';\n");
         assert_eq!(start(Dialect::Sqlite, ""), "-- dbee rows export (SQLite)\n");
         // Its last line, after the last statement, and in a file of no rows too.

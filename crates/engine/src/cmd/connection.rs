@@ -1490,6 +1490,7 @@ fn apply_open(
         query_database: CurrentDatabase::default(),
         query_run: None,
         session_moves: 0,
+        session_opened: 0,
         transaction: None,
         tunnel,
         credentials,

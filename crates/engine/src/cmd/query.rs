@@ -649,6 +649,7 @@ fn apply_run(s: &mut Session, tab: TabId, id: ConnectionId, generation: &Weak<In
             c.query = Some(Arc::clone(used));
             c.transaction = None;
             c.session_moves = c.session_moves.saturating_add(1);
+            c.session_opened = c.session_moves;
         }
         Some((used, false)) if !c.query.as_ref().is_some_and(|q| Arc::ptr_eq(q, used)) => return Ok(ignored()),
         _ => {}

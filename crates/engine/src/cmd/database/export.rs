@@ -133,7 +133,7 @@ async fn export(
     let tool_name = ask.need.tool();
     // An isolated run reads and writes only inside its own folders: the first allowed one (its
     // home) holds the run folder; any other run uses the system's temp folder.
-    let run_base = plan.allowed_dirs.as_ref().and_then(|d| d.first().cloned()).unwrap_or_else(std::env::temp_dir);
+    let run_base = plan.allowed_dirs.as_ref().and_then(|d| d.first().cloned()).unwrap_or_else(dbee_dump::secrets::run_base);
     let looking = blocking(move || {
         let run = RunDir::create(&run_base);
         if let Ok(run) = &run {

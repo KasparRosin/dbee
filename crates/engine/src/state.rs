@@ -99,6 +99,9 @@ pub struct Connected {
     /// a commit or rollback, a new query connection. A result keeps its value
     /// ([`StatementOutcome::session`]); a re-run is offered only while it has not moved.
     pub(crate) session_moves: u64,
+    /// [`Connected::session_moves`] right after the query connection opened: a result whose
+    /// session is past it was made after a statement that may have changed the session.
+    pub(crate) session_opened: u64,
     /// The SSH tunnel both connections run through, when the config has one.
     pub(crate) tunnel: Option<Arc<Tunnel>>,
     /// What the connect used, kept in memory for reconnects (and the query connection).

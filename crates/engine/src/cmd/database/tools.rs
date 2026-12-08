@@ -10,9 +10,9 @@ use dbee_config::settings::load_tool_pick;
 use dbee_config::{DbKind, SslMode};
 use dbee_driver::Connection;
 use dbee_dump::tls::{TlsInput, TlsRefusal, ToolTls, Via, pins, tls_plan};
-use dbee_dump::tools::{Found, Hint, Misfit, Need, Search, ToolEnv, ToolFamily, Verdict, Version, choose, install_hint};
+use dbee_dump::tools::{Found, Misfit, Need, Search, ToolEnv, ToolFamily, Verdict, Version, choose, install_hint};
 
-use super::{FormatFit, InstallHint, Refusal, Repository, ToolChosen, ToolFound, ToolNeed, ToolState};
+use super::{FormatFit, InstallHint, Refusal, ToolChosen, ToolFound, ToolNeed, ToolState};
 use crate::transfers::Words;
 use crate::{ConnectionId, Session, Which};
 
@@ -109,10 +109,7 @@ pub(crate) fn look(search: &Search, ask: &Ask) -> Looked {
     let tool = chosen.and_then(|i| search.found.get(i)).cloned();
     let install = match &tool {
         Some(_) => None,
-        None => {
-            let needed = Version::parse(&ask.need.at_least()).unwrap_or(Version { major: 0, minor: 0, patch: 0 });
-            Some(install(install_hint(ask.env.os, ask.env.os_release.as_ref(), ask.family, needed, other_installed(search, ask))))
-        }
+        None => Some(InstallHint { line: install_hint(&ask.need) }),
     };
     let refusal = refusal.map(|r| tls_words(r, ask.need.tool()));
     let mut state = ToolState { chosen: tool.as_ref().and_then(|t| chosen_for(t, &ask.need)), found, install, refusal, ..base };
@@ -220,18 +217,6 @@ fn tls_note(ask: &Ask, found: &Found) -> Option<Words> {
     }
 }
 
-/// The other MySQL-family client, installed by the package manager (in `/usr/bin`): a package
-/// of this family would replace it.
-fn other_installed(search: &Search, ask: &Ask) -> bool {
-    let other = match ask.family {
-        ToolFamily::Postgres => return false,
-        ToolFamily::Mysql => ToolFamily::Mariadb,
-        ToolFamily::Mariadb => ToolFamily::Mysql,
-    };
-    let packaged = [ask.env.root.join("usr/bin"), PathBuf::from("/usr/bin")];
-    search.found.iter().any(|f| packaged.contains(&f.folder) && f.reported.as_ref().is_some_and(|r| r.family == other))
-}
-
 /// `toolMissing`'s first line; `to` is what the tool is needed for ("export this database").
 pub(super) fn missing_message(needs: &ToolNeed, to: &str) -> String {
     format!("No {} {} or newer was found; it is needed to {to}.", needs.tool, needs.at_least)
@@ -310,18 +295,6 @@ fn misfit_code(m: &Misfit) -> &'static str {
         Misfit::OlderThan(_) | Misfit::CannotReadArchive(_) => "tooOld",
         Misfit::ClientTooOld { .. } => "clientTooOld",
         Misfit::NoClient(_) => "noClient",
-    }
-}
-
-/// The table's hint as the engine answers it.
-pub(crate) fn install(hint: Hint) -> InstallHint {
-    InstallHint {
-        os: hint.os,
-        os_version: hint.os_version,
-        line: hint.line,
-        repository: hint.repository.map(|r| Repository { name: r.name, needed: r.needed }),
-        distro_gives: hint.distro_gives,
-        conflicts: hint.conflicts,
     }
 }
 

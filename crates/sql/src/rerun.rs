@@ -13,9 +13,11 @@
 //! - **Never either:** a call of a function whose effect a read-only transaction does not stop:
 //!   on Postgres `dblink…`, `pg_advisory_…` and `pg_try_advisory_…` (but their `_xact_` forms,
 //!   released with the transaction), `pg_notify`, `pg_terminate_backend`, `pg_cancel_backend`, `lo_…`,
-//!   `pg_stat_reset…`, and the administration functions on configuration, logs, the write-ahead log,
-//!   replication and backups (`pg_reload_conf`, `pg_switch_wal`, …), a quoted name too; on MySQL and
-//!   MariaDB `GET_LOCK`, `RELEASE_LOCK`, `RELEASE_ALL_LOCKS`.
+//!   `pg_stat_reset…`, `pg_stat_statements_reset`, and the administration functions on
+//!   configuration, logs, the write-ahead log, replication and backups (`pg_reload_conf`,
+//!   `pg_switch_wal`, …), a quoted name too; on MySQL and MariaDB `GET_LOCK`, `RELEASE_LOCK`,
+//!   `RELEASE_ALL_LOCKS`, and MariaDB's sequences, which no transaction takes back: `NEXTVAL`,
+//!   `SETVAL`, `NEXT VALUE FOR`.
 //!
 //! What words cannot tell, a function that writes (`SELECT nextval('s')`, a user's function), the
 //! read-only transaction the re-run runs in refuses: the server is the second line of defence. It
@@ -65,7 +67,7 @@ const WRITES: &[&str] = &["INSERT", "UPDATE", "DELETE", "MERGE"];
 
 /// Postgres functions whose effect a read-only transaction does not stop (besides the families
 /// [`acts_outside`] matches by prefix): messages to other sessions, ending them, the server's files,
-/// configuration, logs, write-ahead log, replication and backups.
+/// configuration, logs, write-ahead log, replication, backups and `pg_stat_statements`' counts.
 const PG_OUTSIDE: &[&str] = &[
     "pg_notify",
     "pg_terminate_backend",
@@ -88,6 +90,7 @@ const PG_OUTSIDE: &[&str] = &[
     "pg_backup_stop",
     "pg_start_backup",
     "pg_stop_backup",
+    "pg_stat_statements_reset",
 ];
 
 /// Whether `name`, a function called, has an effect a read-only transaction does not stop.
@@ -105,7 +108,7 @@ fn acts_outside(d: Dialect, name: &str) -> bool {
                 || (n.starts_with("pg_create_") && n.ends_with("_replication_slot"))
                 || PG_OUTSIDE.contains(&n.as_str())
         }
-        Dialect::MySql => ["get_lock", "release_lock", "release_all_locks"].contains(&n.as_str()),
+        Dialect::MySql => ["get_lock", "release_lock", "release_all_locks", "nextval", "setval"].contains(&n.as_str()),
         _ => false,
     }
 }
@@ -227,6 +230,14 @@ fn verdict_read(d: Dialect, text: &str, reading: Reading) -> Verdict {
         if w.eq_ignore_ascii_case("INTO") || (first_is_with && is(w, WRITES)) {
             return Verdict::ChangesData;
         }
+        // MariaDB's `NEXT VALUE FOR s`, which moves a sequence.
+        if mysql
+            && w.eq_ignore_ascii_case("NEXT")
+            && word(i + 1).is_some_and(|v| v.eq_ignore_ascii_case("VALUE"))
+            && word(i + 2).is_some_and(|f| f.eq_ignore_ascii_case("FOR"))
+        {
+            return Verdict::ChangesData;
+        }
         // EXPLAIN ANALYZE runs the statement it explains.
         if mysql && i == 0 && is(w, &["EXPLAIN", "DESCRIBE", "DESC"]) && word(1).is_some_and(|n| n.eq_ignore_ascii_case("ANALYZE")) {
             return Verdict::ChangesData;
@@ -311,10 +322,12 @@ pub fn begin_read_only(d: Dialect) -> &'static str {
     }
 }
 
-/// The unqualified table names `text` reads: a name right after `FROM`, `JOIN` or a `FROM`
-/// list's comma, not called as a function and not one of the statement's own `WITH` names. A
-/// heuristic for the tab's temporary tables, which a fresh session lacks: the caller keeps those
-/// its catalog does not know.
+/// The unqualified table names `text` reads: a name right after `FROM`, `JOIN`, a `FROM` list's
+/// comma or MySQL's `STRAIGHT_JOIN` in one, and `TABLE` (first, or after a set operation, `(` or
+/// `)`), not called as a function and not one of the statement's own `WITH` names. Each level of
+/// parentheses has its `FROM` list: a subquery's `WHERE` ends its own. A heuristic for the tab's
+/// temporary tables, which a fresh session lacks: the caller keeps those its catalog does not
+/// know.
 pub fn tables_named(d: Dialect, text: &str) -> Vec<String> {
     let tokens: Vec<Token> = tokenize(d, text).into_iter().filter(code).collect();
     let word = |i: usize| tokens.get(i).and_then(|t| text.get(t.range.clone()));
@@ -329,7 +342,8 @@ pub fn tables_named(d: Dialect, text: &str) -> Vec<String> {
     };
     let mut ctes: Vec<String> = Vec::new();
     let mut out: Vec<String> = Vec::new();
-    let mut in_from = false;
+    // Whether a `FROM` list is open, per level of parentheses (the statement's is the first).
+    let mut in_from: Vec<bool> = vec![false];
     for i in 0..tokens.len() {
         let w = word(i).unwrap_or_default();
         // `WITH name AS (` and `, name AS (`: the statement's own names.
@@ -339,14 +353,27 @@ pub fn tables_named(d: Dialect, text: &str) -> Vec<String> {
         {
             ctes.push(n);
         }
-        let starts = w.eq_ignore_ascii_case("FROM") || w.eq_ignore_ascii_case("JOIN") || (in_from && w == ",");
+        if w == "(" {
+            in_from.push(false);
+            continue;
+        }
+        if w == ")" {
+            if in_from.len() > 1 {
+                in_from.pop();
+            }
+            continue;
+        }
+        let Some(open) = in_from.last_mut() else { continue };
+        let table = w.eq_ignore_ascii_case("TABLE")
+            && i.checked_sub(1).and_then(word).is_none_or(|p| matches!(p, "(" | ")") || is(p, &["UNION", "ALL", "DISTINCT", "EXCEPT", "INTERSECT"]));
+        let starts = is(w, &["FROM", "JOIN"]) || table || (*open && (w == "," || w.eq_ignore_ascii_case("STRAIGHT_JOIN")));
         if is(w, &["WHERE", "GROUP", "ORDER", "HAVING", "LIMIT", "SELECT", "UNION", "WINDOW", "EXCEPT", "INTERSECT"]) {
-            in_from = false;
+            *open = false;
         }
         if !starts {
             continue;
         }
-        in_from = true;
+        *open = true;
         let mut at = i + 1;
         while word(at).is_some_and(|n| n.eq_ignore_ascii_case("ONLY") || n.eq_ignore_ascii_case("LATERAL")) {
             at += 1;
@@ -504,6 +531,14 @@ mod tests {
             assert_eq!(verdict(Dialect::MySql, sql), ChangesData, "{sql}");
             assert_eq!(verdict(Dialect::Postgres, sql), Reads, "{sql}");
         }
+        // pg_stat_statements' reset; MariaDB's sequences, which no transaction takes back.
+        assert_eq!(verdict(Dialect::Postgres, "SELECT pg_stat_statements_reset()"), ChangesData);
+        for sql in ["SELECT NEXTVAL(s)", "SELECT setval(s, 10)", "SELECT NEXT VALUE FOR s", "SELECT 1, next value for s"] {
+            assert_eq!(verdict(Dialect::MySql, sql), ChangesData, "{sql}");
+        }
+        for sql in ["SELECT LASTVAL(s)", "SELECT PREVIOUS VALUE FOR s", "SELECT next, value FROM t"] {
+            assert_eq!(verdict(Dialect::MySql, sql), Reads, "{sql}");
+        }
     }
 
     #[test]
@@ -534,6 +569,16 @@ mod tests {
                    WHERE x IN (SELECT 1 FROM generate_series(1, 2) g, \"Quoted\")";
         assert_eq!(tables_named(d, sql), ["tmp_totals", "other", "Quoted"]);
         assert!(tables_named(d, "SELECT 1").is_empty());
+        // A subquery's WHERE ends its own FROM list, not the one around it.
+        assert_eq!(tables_named(d, "SELECT * FROM (SELECT * FROM o WHERE x > 1) a, tmp"), ["o", "tmp"]);
+        assert_eq!(tables_named(d, "SELECT * FROM t WHERE a IN (SELECT b FROM u WHERE c) AND d"), ["t", "u"]);
+        assert_eq!(tables_named(d, "TABLE tmp"), ["tmp"]);
+        assert_eq!(tables_named(d, "SELECT 1 UNION ALL TABLE tmp"), ["tmp"]);
+        assert_eq!(tables_named(d, "WITH w AS (SELECT 1) TABLE tmp"), ["tmp"]);
+        let my = Dialect::MySql;
+        assert_eq!(tables_named(my, "SELECT * FROM a STRAIGHT_JOIN tmp ON a.id = tmp.id"), ["a", "tmp"]);
+        assert_eq!(tables_named(my, "SELECT STRAIGHT_JOIN id FROM a"), ["a"]);
+        assert!(tables_named(my, "SHOW TABLE STATUS").is_empty());
         assert_eq!(begin_read_only(Dialect::MySql), "START TRANSACTION READ ONLY");
     }
 
