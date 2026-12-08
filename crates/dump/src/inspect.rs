@@ -205,6 +205,8 @@ fn read_plain_or_archive(mut r: impl Read, quit: &AtomicBool) -> Result<Inspecte
         return Ok(Inspected { kind: Kind::SqliteDatabase, engine: Some("SQLite"), ..Inspected::default() });
     }
     let mut facts = header(&head);
+    let blank = |bytes: &[u8]| bytes.iter().all(u8::is_ascii_whitespace);
+    let mut empty = blank(&head);
     let mut tail: Vec<u8> = Vec::new();
     let take = |bytes: &[u8], tail: &mut Vec<u8>| {
         tail.extend_from_slice(bytes);
@@ -221,7 +223,11 @@ fn read_plain_or_archive(mut r: impl Read, quit: &AtomicBool) -> Result<Inspecte
             }
             match r.read(&mut buf) {
                 Ok(0) => break,
-                Ok(k) => take(buf.get(..k).unwrap_or(&[]), &mut tail),
+                Ok(k) => {
+                    let bytes = buf.get(..k).unwrap_or(&[]);
+                    empty = empty && blank(bytes);
+                    take(bytes, &mut tail);
+                }
                 Err(e) if e.kind() == ErrorKind::Interrupted => {}
                 Err(_) => {
                     cut = true;
@@ -237,6 +243,7 @@ fn read_plain_or_archive(mut r: impl Read, quit: &AtomicBool) -> Result<Inspecte
         facts.made = mysql_made(&tail);
     }
     facts.complete = facts.maker().map(|m| !cut && trailer::complete(m, &tail));
+    facts.empty = empty;
     Ok(facts)
 }
 

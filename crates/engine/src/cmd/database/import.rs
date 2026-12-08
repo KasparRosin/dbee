@@ -453,8 +453,11 @@ async fn client(ask: &tools::Ask, run_base: &std::path::Path, stop: &Stop) -> Re
 }
 
 /// Whether the file goes into a new PostgreSQL database: an archive, or plain SQL (pg_dump's
-/// whole, or any other); not dbee's rows, not another engine's dump.
+/// whole, or any other); not an empty file, not dbee's rows, not another engine's dump.
 fn check_file(facts: &Inspected) -> Result<(), EngineError> {
+    if facts.empty {
+        return Err(empty_file());
+    }
     if facts.data_only {
         return Err(rows_only(facts));
     }
@@ -482,6 +485,18 @@ fn left_behind(e: &mut Failed, name: &str) {
             *data = json!({ "leftDatabase": name });
         }
     }
+}
+
+/// The refusal of a file of nothing or white space only: it holds no dump.
+pub(super) fn empty_file() -> EngineError {
+    let (why, what) = empty_words();
+    DatabaseError::DumpRefused { why, object: None, statement: None, line: None, what_to_do: what }
+        .into_error("The file is empty: it holds no dump; nothing was imported.")
+}
+
+/// [`empty_file`]'s why and what to do.
+pub(super) fn empty_words() -> (Words, Words) {
+    (Words::new("emptyFile", "The file is empty."), Words::new("chooseOtherFile", "Choose the file that holds the dump."))
 }
 
 /// The refusal of a file that holds rows only (INSERT or COPY, no table) for an import into a new

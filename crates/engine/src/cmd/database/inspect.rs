@@ -127,8 +127,12 @@ fn facts_of(read: &Inspected, to: Option<&For>, tool: Option<super::ToolState>, 
     // dbee's rows make no table: they go into no new database (`rowsOnly`), and the words name
     // the engine they came from when it is not this connection's.
     let rows = dbee_rows_of(read);
-    let fit = to.is_none_or(|t| fits(read.kind, t.kind) && rows.is_none());
+    let fit = !read.empty && to.is_none_or(|t| fits(read.kind, t.kind) && rows.is_none());
     let (why, what_to_do) = match (to, rows) {
+        _ if read.empty => {
+            let (why, what) = super::import::empty_words();
+            (Some(why), Some(what))
+        }
         (Some(t), Some(engine)) if !rows_fit(engine, t.kind) => (
             Some(Words::new("otherEngine", format!("This file holds rows dbee exported from {engine}; this connection is {}.", product(t.kind)))),
             Some(Words::new("useOtherConnection", format!("Run it in a query tab of a {engine} connection."))),
@@ -182,7 +186,7 @@ pub(super) fn import_ask(mut ask: tools::Ask, read: &Inspected) -> Option<tools:
     let postgres = ask.family == ToolFamily::Postgres;
     ask.need = match read.kind {
         Kind::PgArchive if postgres => Need::PgImport { archive: read.archive_format.unwrap_or(ArchiveFormat { major: 1, minor: 16 }) },
-        _ if read.data_only => return None,
+        _ if read.data_only || read.empty => return None,
         Kind::PgSql | Kind::Sql if postgres => ask.need.plain_import(),
         Kind::MysqlSql | Kind::MariadbSql | Kind::Sql if !postgres => ask.need.plain_import(),
         _ => return None,
