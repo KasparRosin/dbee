@@ -1250,6 +1250,7 @@ dependencies = [
  "log",
  "mysql_common",
  "proptest",
+ "ring",
  "rustls",
  "tokio",
  "tokio-rustls",

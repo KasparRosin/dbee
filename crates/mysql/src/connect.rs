@@ -104,6 +104,9 @@ pub(crate) struct Session {
     pub(crate) extended_metadata: bool,
     /// The TLS settings the session runs with; `None` when it is plain.
     tls: Option<Arc<ClientConfig>>,
+    /// The SHA-256 of the certificate the server showed and the TLS check accepted; `None` when
+    /// the session is plain.
+    fingerprint: Option<[u8; 32]>,
     /// The password went out encrypted with the server's RSA key.
     used_server_key: bool,
     /// The server reports, in its OK packets, the database each statement makes current. Off for
@@ -173,9 +176,11 @@ impl Session {
         };
         let caps = auth::capabilities(&greeting, config.is_some(), who.database.is_some(), session_track)?;
         let mariadb = auth::mariadb_capabilities(&greeting, wanted);
+        let mut fingerprint = None;
         if let Some(config) = &config {
             packets.write(&auth::ssl_request(caps, mariadb)).await?;
-            packets = start_tls(packets, Arc::clone(config), &route.host).await?;
+            let (tls, peer) = start_tls(packets, Arc::clone(config), &route.host).await?;
+            (packets, fingerprint) = (tls, Some(peer));
         }
         let used_server_key = auth::login(&mut packets, &greeting, who, caps, mariadb, config.is_some(), key).await?;
         packets.set_max(MAX_PAYLOAD);
@@ -188,6 +193,7 @@ impl Session {
             flavor,
             extended_metadata,
             tls: config,
+            fingerprint,
             used_server_key,
             tracks_schema: false,
             long_writes: false,
@@ -312,12 +318,25 @@ async fn open_stream(route: &Route) -> Result<(Stream, Option<SocketAddr>), DbEr
 }
 
 /// Run the TLS handshake on the session's stream; the server name checked is the configured
-/// host, also through a tunnel.
-async fn start_tls(packets: Packets, config: Arc<ClientConfig>, host: &str) -> Result<Packets, DbError> {
+/// host, also through a tunnel. Gives the SHA-256 of the certificate the server showed first (its
+/// own, the chain's end), which the check accepted.
+async fn start_tls(packets: Packets, config: Arc<ClientConfig>, host: &str) -> Result<(Packets, [u8; 32]), DbError> {
     let (stream, seq) = packets.into_stream()?;
     let name = ServerName::try_from(host.to_owned()).map_err(|_| DbError::Tls(format!("{host} is not a host name TLS can check")))?;
     let stream = tokio_rustls::TlsConnector::from(config).connect(name, stream).await.map_err(|e| tls_error(&e))?;
-    Ok(Packets::resume(Box::new(stream), seq, LOGIN_MAX_PAYLOAD))
+    let peer = stream.get_ref().1.peer_certificates().and_then(<[_]>::first).ok_or_else(|| DbError::Tls("the server showed no certificate".into()))?;
+    let fingerprint = sha256(peer.as_ref());
+    Ok((Packets::resume(Box::new(stream), seq, LOGIN_MAX_PAYLOAD), fingerprint))
+}
+
+/// The SHA-256 of `bytes`.
+fn sha256(bytes: &[u8]) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    let digest = ring::digest::digest(&ring::digest::SHA256, bytes);
+    for (o, d) in out.iter_mut().zip(digest.as_ref()) {
+        *o = *d;
+    }
+    out
 }
 
 fn tls_error(e: &std::io::Error) -> DbError {
@@ -410,6 +429,7 @@ pub async fn connect(t: Target<'_>) -> Result<MySqlConnection, DbError> {
     let database = who.database.map(str::to_owned);
     Ok(MySqlConnection {
         flavor: session.flavor,
+        fingerprint: session.fingerprint,
         session: Mutex::new(session),
         info,
         database,
@@ -565,6 +585,9 @@ pub struct MySqlConnection {
     session: Mutex<Session>,
     info: ServerInfo,
     flavor: Flavor,
+    /// The SHA-256 of the certificate the server showed when the connection opened, which the TLS
+    /// check accepted; `None` without TLS.
+    fingerprint: Option<[u8; 32]>,
     /// The database the settings name, if any: the catalog lists only it.
     pub(crate) database: Option<String>,
     /// Set when the session broke, or an operation on it was abandoned half-way.
@@ -589,6 +612,12 @@ impl MySqlConnection {
     /// What the server said about itself.
     pub fn info(&self) -> &ServerInfo {
         &self.info
+    }
+
+    /// The SHA-256 of the certificate the server showed when the connection opened, which the TLS
+    /// check of the connection's mode accepted; `None` without TLS.
+    pub fn tls_fingerprint(&self) -> Option<[u8; 32]> {
+        self.fingerprint
     }
 
     /// Which member of the MySQL family the connection reached.

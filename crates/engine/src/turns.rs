@@ -55,6 +55,10 @@ impl Connection for InTurn {
         self.conn.info()
     }
 
+    fn tls_fingerprint(&self) -> Option<[u8; 32]> {
+        self.conn.tls_fingerprint()
+    }
+
     fn dialect(&self) -> Dialect {
         self.conn.dialect()
     }

@@ -237,6 +237,12 @@ pub trait Driver: Send + Sync + 'static {
 /// An open connection. Operations on it never interleave; dropping the last handle closes it.
 pub trait Connection: Send + Sync + 'static {
     fn info(&self) -> &ServerInfo;
+    /// The SHA-256 of the certificate the server showed in the TLS handshake and the connection's
+    /// check accepted; `None` without TLS, and for a driver that keeps none (MySQL's and
+    /// MariaDB's keep it).
+    fn tls_fingerprint(&self) -> Option<[u8; 32]> {
+        None
+    }
     /// The SQL rules of the server this connection reached.
     fn dialect(&self) -> Dialect;
     /// The connection has ended; every further operation fails with [`DbError::ConnectionLost`].
