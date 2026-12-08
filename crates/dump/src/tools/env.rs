@@ -91,17 +91,7 @@ impl ToolEnv {
         let root = PathBuf::from("/");
         let path = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
         let program_files = if os == Os::Windows { std::env::var_os("ProgramFiles").map(PathBuf::from) } else { None };
-        ToolEnv {
-            os,
-            root,
-            program_files,
-            path,
-            tools_path,
-            picks,
-            flatpak: in_flatpak(),
-            confined: None,
-            probe_limit: super::PROBE_LIMIT,
-        }
+        ToolEnv { os, root, program_files, path, tools_path, picks, flatpak: in_flatpak(), confined: None, probe_limit: super::PROBE_LIMIT }
     }
 }
 

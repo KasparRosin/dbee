@@ -3,9 +3,7 @@
 
 use dbee_core::formats::infer::{ColumnGuess, Kind};
 use dbee_core::{ColumnInfo, Generated, TableRef, TypeClass};
-use dbee_sql::ddl::{
-    NewColumn, column_info, create_table, is_choice, key_fits, name_key, preview_create_new, suggest, type_choices,
-};
+use dbee_sql::ddl::{NewColumn, column_info, create_table, is_choice, key_fits, name_key, preview_create_new, suggest, type_choices};
 use dbee_sql::insert::{
     ImportSqlError, PREVIEW_SEQ, insert_rows, preselect_keys, preview_create, preview_drop, preview_insert, preview_select, seq_name,
     sequence_catch_up, update_rows,

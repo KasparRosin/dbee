@@ -24,10 +24,7 @@ mod tests {
     fn the_hint_names_the_family_the_version_and_the_tool() {
         let server = |major, minor| Version { major, minor, patch: 0 };
         let pg = Need::Export { family: ToolFamily::Postgres, server: server(17, 2) };
-        assert_eq!(
-            install_hint(&pg),
-            "Install the PostgreSQL client tools 17 or newer, or choose the folder pg_dump is in with CHOOSE TOOL…"
-        );
+        assert_eq!(install_hint(&pg), "Install the PostgreSQL client tools 17 or newer, or choose the folder pg_dump is in with CHOOSE TOOL…");
         let mysql = Need::Export { family: ToolFamily::Mysql, server: server(8, 4) };
         assert!(install_hint(&mysql).starts_with("Install the MySQL client tools 8.4"), "{}", install_hint(&mysql));
         assert!(install_hint(&mysql).contains("the folder mysqldump is in"));

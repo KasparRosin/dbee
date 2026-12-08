@@ -7,9 +7,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use dbee_dump::tools::{
-    ArchiveFormat, Found, Misfit, Need, Os, PROBE_LIMIT, ToolEnv, ToolFamily, Version, choose, parse_version_line, search,
-};
+use dbee_dump::tools::{ArchiveFormat, Found, Misfit, Need, Os, PROBE_LIMIT, ToolEnv, ToolFamily, Version, choose, parse_version_line, search};
 
 // ---- helpers -----------------------------------------------------------------------------------
 
