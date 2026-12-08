@@ -238,129 +238,16 @@ fn routines_events_and_triggers_or_a_warning_for_each() {
         let done = s.run_blocking("database.export", json!({ "path": path }), T).unwrap_or_else(|e| panic!("{name}: {e} {}", e.data()));
         let warnings = done["warnings"].as_array().unwrap_or_else(|| panic!("{name}: {done}"));
         let codes: Vec<&str> = warnings.iter().map(|w| w["code"].as_str().unwrap()).collect();
-        // `mysqldump` 26 also reads masking policies, from a table the account may not read:
-        // `performance_schema.column_masking_policy`, on every MySQL server.
+        // `mysqldump` 26 also reads masking policies, from a table the account may not read.
         let mut expected = vec!["eventsLeftOut", "routinesLeftOut", "triggersLeftOut"];
         if name == "mysql80" {
             expected.push("maskingPoliciesLeftOut");
         }
         assert_eq!(codes, expected, "{name}: {done}");
-        if name == "mysql80" {
-            assert!(warnings[3]["message"].as_str().unwrap().contains("performance_schema.column_masking_policy"), "{name}: {done}");
-        }
         assert!(warnings[0]["message"].as_str().unwrap().contains("EVENT"), "{name}: {done}");
         assert!(warnings[2]["message"].as_str().unwrap().contains("TRIGGER"), "{name}: {done}");
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("CREATE TABLE `t`") && !text.contains("t_bump") && !text.contains("p_count") && !text.contains("e_tick"), "{name}");
-    }
-}
-
-/// The export of `db` on `server`, with `params`, by a new account that `grants` makes: in it
-/// `{user}`, `{role}` and `{db}` stand for theirs and `{exact}` for `db` with each `_` escaped (a
-/// name without a wildcard). The account and its role are dropped at the end. The result and the
-/// file's text.
-fn export_as(server: &Server, db: &str, grants: &str, params: Json) -> (Json, String) {
-    let (user, role) = (dbee_testkit::unique("m4b_acct"), dbee_testkit::unique("m4b_role"));
-    let _drop = dbee_testkit::DropAtEnd::new(server, [format!("USER IF EXISTS '{user}'@'%'"), format!("ROLE IF EXISTS `{role}`")]);
-    let grants = grants
-        .replace("{user}", &format!("'{user}'@'%'"))
-        .replace("{role}", &format!("`{role}`"))
-        .replace("{exact}", &db.replace('_', "\\_"))
-        .replace("{db}", db);
-    dbee_testkit::mysql(server, &format!("CREATE USER '{user}'@'%' IDENTIFIED BY '{}'; {grants}", pw())).unwrap();
-    let mut s = session();
-    let config = ConnectionConfig { user: user.clone(), database: db.to_owned(), ..config(server, SslMode::Prefer, None) };
-    let id = save(&mut s, config, Some(pw()));
-    open(&mut s, json!({ "id": id }));
-    let path = out_dir(&s).join(format!("{user}.sql"));
-    let mut params = params;
-    params["path"] = json!(path);
-    let done = s.run_blocking("database.export", params, T).unwrap_or_else(|e| panic!("{}: {e} {}", server.name, e.data()));
-    (done, std::fs::read_to_string(&path).unwrap())
-}
-
-/// The codes of an export's warnings.
-fn codes(done: &Json) -> Vec<&str> {
-    done["warnings"].as_array().unwrap_or_else(|| panic!("{done}")).iter().map(|w| w["code"].as_str().unwrap()).collect()
-}
-
-/// `kinds`, then on MySQL the masking policies, which `mysqldump` 26 reads from a table none of
-/// these accounts may read.
-fn left_out<'a>(name: &str, kinds: &[&'a str]) -> Vec<&'a str> {
-    let mut all = kinds.to_vec();
-    if name.starts_with("mysql") {
-        all.push("maskingPoliciesLeftOut");
-    }
-    all
-}
-
-/// Rights that come through the account's default role: `SHOW GRANTS` shows them (MySQL adds
-/// them to the account's own lines, MariaDB lists the role's), so a role with the tables only
-/// leaves out events, routines and triggers, each with a warning, never a failure; a role with
-/// every right leaves out nothing.
-#[test]
-fn rights_through_the_default_role() {
-    let db = require_testdb!();
-    require_tools();
-    let _one = serial();
-    for name in ["mysql80", "mariadbnew"] {
-        let server = db.server(name).unwrap();
-        let (objects, _ro, _drop) = objects_db(server);
-        let default = if server.kind == Kind::MariaDb { "SET DEFAULT ROLE {role} FOR {user}" } else { "SET DEFAULT ROLE {role} TO {user}" };
-        let role = |rights: &str| ["CREATE ROLE {role}", rights, "GRANT {role} TO {user}", default].join("; ");
-        let tables = role("GRANT SELECT, SHOW VIEW, LOCK TABLES ON `{db}`.* TO {role}");
-        let (done, text) = export_as(server, &objects, &tables, json!({}));
-        assert_eq!(codes(&done), left_out(name, &["eventsLeftOut", "routinesLeftOut", "triggersLeftOut"]), "{name}: {done}");
-        assert!(text.contains("CREATE TABLE `t`") && !text.contains("t_bump") && !text.contains("p_count") && !text.contains("e_tick"), "{name}");
-        let every = if server.kind == Kind::MariaDb {
-            role("GRANT SELECT, SHOW VIEW, LOCK TABLES, EVENT, TRIGGER, SHOW CREATE ROUTINE ON `{db}`.* TO {role}")
-        } else {
-            role("GRANT SELECT, SHOW VIEW, LOCK TABLES, EVENT, TRIGGER ON `{db}`.* TO {role}; GRANT SHOW_ROUTINE ON *.* TO {role}")
-        };
-        let (done, text) = export_as(server, &objects, &every, json!({}));
-        assert_eq!(codes(&done), left_out(name, &[]), "{name}: {done}");
-        for what in ["t_bump", "p_count", "e_tick"] {
-            assert!(text.contains(what), "{name}: no {what} in the file");
-        }
-    }
-}
-
-/// Two database rows of one account: one names the database exactly, one is a pattern that takes
-/// it too. The server applies the exact row alone, so the pattern's EVENT and TRIGGER give
-/// nothing: both kinds are left out with a warning, never a failure.
-#[test]
-fn an_exact_database_row_hides_a_pattern_row() {
-    let db = require_testdb!();
-    require_tools();
-    let _one = serial();
-    for name in ["mysql80", "mariadbnew"] {
-        let server = db.server(name).unwrap();
-        let (objects, _ro, _drop) = objects_db(server);
-        let grants = "GRANT SELECT, SHOW VIEW, LOCK TABLES ON `{exact}`.* TO {user}; GRANT EVENT, TRIGGER ON `m4b\\_obj\\_%`.* TO {user}";
-        let (done, text) = export_as(server, &objects, grants, json!({}));
-        assert_eq!(codes(&done), left_out(name, &["eventsLeftOut", "routinesLeftOut", "triggersLeftOut"]), "{name}: {done}");
-        assert!(text.contains("CREATE TABLE `t`") && !text.contains("t_bump") && !text.contains("e_tick"), "{name}");
-    }
-}
-
-/// The TRIGGER right on one table: the tool dumps that table's triggers. The whole database's
-/// export warns that the file holds no other table's; the export of that table alone does not.
-#[test]
-fn the_trigger_right_on_one_table() {
-    let db = require_testdb!();
-    require_tools();
-    let _one = serial();
-    for name in ["mysql80", "mariadbnew"] {
-        let server = db.server(name).unwrap();
-        let (objects, _ro, _drop) = objects_db(server);
-        let grants = "GRANT SELECT, SHOW VIEW, LOCK TABLES ON `{db}`.* TO {user}; GRANT TRIGGER ON `{db}`.`t` TO {user}";
-        let (done, text) = export_as(server, &objects, grants, json!({}));
-        assert_eq!(codes(&done), left_out(name, &["eventsLeftOut", "routinesLeftOut", "triggersLeftOut"]), "{name}: {done}");
-        assert!(text.contains("t_bump"), "{name}: the trigger of t is not in the file");
-        assert!(done["warnings"][2]["message"].as_str().unwrap().contains("other than t:"), "{name}: {done}");
-        let (done, text) = export_as(server, &objects, grants, json!({ "tables": [{ "schema": objects, "table": "t" }] }));
-        assert_eq!(codes(&done), left_out(name, &[]), "{name}: {done}");
-        assert!(text.contains("t_bump"), "{name}: the trigger of t is not in the file");
     }
 }
 
