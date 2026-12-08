@@ -356,7 +356,9 @@ fn a_missing_file_is_a_file_error() {
 
 /// A file of no bytes, or of white space only (also gzipped), holds no dump: it fits no
 /// connection and none without one (`emptyFile`, "The file is empty."), names no tool, and its
-/// import into a new PostgreSQL database is refused before anything is made.
+/// import into a new PostgreSQL database is refused before anything is made. A SQLite
+/// connection refuses a gzipped file before what it holds (`compressed`): there the gzipped one
+/// is `compressed`, not `emptyFile`.
 #[test]
 fn an_empty_file_fits_nothing_and_makes_no_database() {
     require_testdb!();
@@ -366,13 +368,16 @@ fn an_empty_file_fits_nothing_and_makes_no_database() {
     std::fs::write(&empty, "").unwrap();
     let blank = file(&pg, "blank.sql");
     std::fs::write(&blank, " \n\t\r\n\n").unwrap();
-    let paths = [empty.clone(), blank.clone(), gzipped(&blank)];
-    let mut sessions = [connected_to(&target(Kind::MySql)), connected_to(&target(Kind::Sqlite)), session()];
+    let gz = gzipped(&blank);
+    let paths = [empty.clone(), blank.clone(), gz.clone()];
+    let (mut my, mut lite, mut none) = (connected_to(&target(Kind::MySql)), connected_to(&target(Kind::Sqlite)), session());
+    let compressed = "The file is compressed (gzip), and SQLite's import does not unpack it.";
     for path in &paths {
-        for s in std::iter::once(&mut pg).chain(sessions.iter_mut()) {
+        for (s, sqlite) in [(&mut pg, false), (&mut my, false), (&mut lite, true), (&mut none, false)] {
             let f = facts(s, path);
-            assert_eq!((&f["fits"], &f["why"]["code"], &f["tool"]), (&json!(false), &json!("emptyFile"), &Json::Null), "{}: {f}", path.display());
-            assert_eq!(f["why"]["message"], "The file is empty.", "{f}");
+            let (code, message) = if sqlite && *path == gz { ("compressed", compressed) } else { ("emptyFile", "The file is empty.") };
+            assert_eq!((&f["fits"], &f["why"]["code"], &f["tool"]), (&json!(false), &json!(code), &Json::Null), "{}: {f}", path.display());
+            assert_eq!(f["why"]["message"], message, "{f}");
         }
         let (name, _one, _drop) = new_database(server);
         let e = import_err(&mut pg, json!({ "path": path, "name": name }));
