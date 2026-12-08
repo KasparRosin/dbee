@@ -249,8 +249,13 @@ mod tests {
         copy(&from, &to, None, never()).unwrap();
         other.execute_batch("ROLLBACK").unwrap();
         let back = rusqlite::Connection::open(&to).unwrap();
-        let rows: Vec<(i64, String)> =
-            back.prepare("SELECT rowid, a FROM r ORDER BY rowid").unwrap().query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect();
+        let rows: Vec<(i64, String)> = back
+            .prepare("SELECT rowid, a FROM r ORDER BY rowid")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
         assert_eq!(rows, [(1, "a".to_owned()), (3, "c".to_owned())]);
         let zero: f64 = back.query_row("SELECT y FROM r WHERE a = 'a'", [], |r| r.get(0)).unwrap();
         assert!(zero == 0.0 && zero.is_sign_negative(), "{zero:?}");

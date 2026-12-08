@@ -587,7 +587,10 @@ fn sqlite_cancel_mid_copy_leaves_no_file() {
     let job = started(s.execute("database.export", json!({ "path": there, "force": true })));
     // SQLite writes the copy into a part file beside the destination: cancelled once it has begun.
     let writing = |out: &Path| {
-        std::fs::read_dir(out).unwrap().flatten().any(|e| e.file_name().to_string_lossy().ends_with(".dbee-part") && e.metadata().is_ok_and(|m| m.len() > 0))
+        std::fs::read_dir(out)
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().ends_with(".dbee-part") && e.metadata().is_ok_and(|m| m.len() > 0))
     };
     let deadline = Instant::now() + Duration::from_secs(20);
     while !writing(&out) {

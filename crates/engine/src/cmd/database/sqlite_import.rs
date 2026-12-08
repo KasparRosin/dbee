@@ -54,7 +54,13 @@ pub(super) fn start(s: &mut Session, plan: NewFile) -> Result<Outcome, EngineErr
     Ok(Outcome::Started(job))
 }
 
-async fn run(plan: NewFile, driver: Arc<dyn Driver>, allowed: Option<Vec<PathBuf>>, stop: &Arc<Stop>, progress: &Arc<Progress>) -> Result<Json, EngineError> {
+async fn run(
+    plan: NewFile,
+    driver: Arc<dyn Driver>,
+    allowed: Option<Vec<PathBuf>>,
+    stop: &Arc<Stop>,
+    progress: &Arc<Progress>,
+) -> Result<Json, EngineError> {
     // What SQLite keeps beside a database file: one already there is someone else's, which SQLite
     // might read as the new file's journal once the file has its name.
     if let Some(beside) = SIDE_FILES.iter().map(|suffix| side_file(&plan.file, suffix)).find(|f| std::fs::symlink_metadata(f).is_ok()) {
@@ -163,8 +169,9 @@ fn read_sql(path: &Path) -> Result<String, EngineError> {
     if let Some(at) = bytes.iter().position(|b| *b == 0) {
         return Err(bad_file(path, format!("it holds a NUL byte (byte {at}), which SQL text does not")));
     }
-    String::from_utf8(bytes)
-        .map_err(|e| bad_file(path, format!("it is not UTF-8 text (byte {} is not), and SQLite reads a .sql file as UTF-8", e.utf8_error().valid_up_to())))
+    String::from_utf8(bytes).map_err(|e| {
+        bad_file(path, format!("it is not UTF-8 text (byte {} is not), and SQLite reads a .sql file as UTF-8", e.utf8_error().valid_up_to()))
+    })
 }
 
 /// `badFile`: the file at `path` cannot be imported here, because `why`.

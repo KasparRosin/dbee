@@ -208,7 +208,11 @@ fn the_shells_dump_of_a_virtual_table_loads() {
     let (mut s, src) = with_source(&sqlite3);
     let dir = src.parent().unwrap().to_path_buf();
     for (what, make, read) in [
-        ("fts5", "CREATE VIRTUAL TABLE ft USING fts5(body); INSERT INTO ft VALUES ('hello'), ('world');", "SELECT rowid FROM ft WHERE ft MATCH 'hello'"),
+        (
+            "fts5",
+            "CREATE VIRTUAL TABLE ft USING fts5(body); INSERT INTO ft VALUES ('hello'), ('world');",
+            "SELECT rowid FROM ft WHERE ft MATCH 'hello'",
+        ),
         ("rtree", "CREATE VIRTUAL TABLE r USING rtree(id, x0, x1); INSERT INTO r VALUES (1, 0, 1), (2, 5, 6);", "SELECT id FROM r WHERE x0 > 4"),
     ] {
         let db = dir.join(format!("{what}.sqlite"));
@@ -278,7 +282,10 @@ fn a_broken_schema_entry_is_refused_by_the_check() {
     let dump = shell(&sqlite3, &src, ".dump");
     for (what, entry) in [
         ("no table", "INSERT INTO sqlite_schema VALUES('table','ghost','ghost',999,'CREATE TABLE ghost(a)');"),
-        ("one page twice", "INSERT INTO sqlite_schema SELECT 'table','twin','twin',rootpage,'CREATE TABLE twin(id, name)' FROM sqlite_schema WHERE name = 'parent';"),
+        (
+            "one page twice",
+            "INSERT INTO sqlite_schema SELECT 'table','twin','twin',rootpage,'CREATE TABLE twin(id, name)' FROM sqlite_schema WHERE name = 'parent';",
+        ),
     ] {
         let path = dir.join(format!("{}.sql", what.replace(' ', "_")));
         std::fs::write(&path, with_inside(&dump, &format!("PRAGMA writable_schema=ON;\n{entry}\nPRAGMA writable_schema=OFF;"))).unwrap();
