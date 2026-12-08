@@ -4,7 +4,7 @@
 use dbee_core::formats::infer::{ColumnGuess, Kind};
 use dbee_core::{ColumnInfo, Generated, TableRef, TypeClass};
 use dbee_sql::ddl::{
-    MYSQL_KEY_CHARS, NewColumn, column_info, create_table, is_choice, key_fits, name_key, preview_create_new, suggest, type_choices,
+    NewColumn, column_info, create_table, is_choice, key_fits, name_key, preview_create_new, suggest, type_choices,
 };
 use dbee_sql::insert::{
     ImportSqlError, PREVIEW_SEQ, insert_rows, preselect_keys, preview_create, preview_drop, preview_insert, preview_select, seq_name,
@@ -306,7 +306,6 @@ fn mysql_row_budget_turns_widest_varchar_to_text() {
 
 #[test]
 fn mysql_key_varchar_capped_at_768() {
-    assert_eq!(MYSQL_KEY_CHARS, 768);
     assert_eq!(suggest(Dialect::MySql, &[(guess(Kind::Text, 300), true)], true), ["VARCHAR(300)"]);
     assert_eq!(suggest(Dialect::MySql, &[(guess(Kind::Text, 2000), true)], true), ["VARCHAR(768)"]);
     // Values of only the part of the file a scan read: no text column is sized from them.
