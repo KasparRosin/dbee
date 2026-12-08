@@ -1770,7 +1770,8 @@ mod new_table_tests {
     use super::*;
     use dbee_transfer::import::{ImportFailed, Problem};
 
-    /// A failed import whose new table could not be dropped again names that table in its data.
+    /// A failed import whose new table could not be dropped again names that table in its data,
+    /// and its message never says that nothing was written.
     #[test]
     fn a_new_table_not_dropped_again_is_named_in_the_data() {
         let table = TableRef { schema: "app".into(), name: "prices".into() };
@@ -1780,6 +1781,7 @@ mod new_table_tests {
             let f = ImportFailed::NotDropped { first: Box::new(first), error: dbee_driver::DbError::Other("lost".into()) };
             let e = new_table_failed(&table, path, f, "");
             assert_eq!(e.data()["leftTable"], json!({ "schema": "app", "name": "prices" }), "{e}");
+            assert!(!e.to_string().contains("nothing was written"), "{e}");
         }
         let e = new_table_failed(&table, path, ImportFailed::Cancelled, "");
         assert!(e.data().get("leftTable").is_none(), "{e}");
