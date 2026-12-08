@@ -391,6 +391,87 @@ fn through_the_sshd_in_each_tls_mode() {
     assert!(ran.len() >= 16, "{ran:?}");
 }
 
+/// MariaDB's tool through the test sshd under `verify-ca`, its command built at the dump level:
+/// given the SHA-256 that dbee's own connection through the tunnel kept, it dumps; given any
+/// other, it refuses in its own words. (The export through the sshd gives it the kept one:
+/// `through_the_sshd_in_each_tls_mode`.)
+#[test]
+fn mariadb_dump_through_the_sshd_takes_only_the_certificate_dbee_accepted() {
+    use dbee_driver::Connection as _;
+    use dbee_dump::command::{ToolCommand, mysql};
+    use dbee_dump::tls::{TlsInput, ToolTls, Via, tls_plan};
+    use std::io::Read;
+    use std::sync::Arc;
+    let db = require_testdb!();
+    require_tools();
+    let _one = serial();
+    let tool = tool_of(ToolFamily::Mariadb, 13).unwrap();
+    let version = tool.reported.as_ref().unwrap().version;
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let home = temp_home(Some(&db.keys.plain), Some(&db.sshd.known_hosts_line));
+    let env = dbee_ssh::SshEnv { ssh_dir: Some(home.ssh_dir()), agent: dbee_ssh::AgentSource::None };
+    let ssh = common::ssh_config(SshAuth::Key { path: None });
+    let tunnel = Arc::new(rt.block_on(dbee_ssh::Tunnel::open(&ssh, &env, &dbee_ssh::SshSecrets::default(), None)).unwrap());
+    let drivers = dbee_drivers::all();
+    let base = dbee_testkit::repo_root().join("target").join("testkit").join("database");
+    std::fs::create_dir_all(&base).unwrap();
+    let mut ran = 0;
+    for server in db.servers_of(&[Kind::MariaDb]) {
+        let c = ConnectionConfig {
+            host: server.name.clone(),
+            port: server.service_port,
+            ssh: Some(ssh.clone()),
+            ..config(server, SslMode::VerifyCa, Some(db.ca_file.as_path()))
+        };
+        let target = dbee_driver::Target {
+            config: &c,
+            password: Some(&db.password),
+            tunnel: Some(Arc::clone(&tunnel)),
+            purpose: dbee_driver::Purpose::Browse,
+            create_file: false,
+            allowed_dirs: None,
+        };
+        let conn = rt.block_on(drivers.for_kind(DbKind::MariaDb).unwrap().connect(target)).unwrap();
+        let kept = conn.tls_fingerprint().unwrap_or_else(|| panic!("{}: no fingerprint kept", server.name));
+        let mut other = kept;
+        other[0] ^= 1;
+        for (fingerprint, takes) in [(kept, true), (other, false)] {
+            let name = format!("{} {}", server.name, if takes { "the kept certificate" } else { "another certificate" });
+            let input = TlsInput {
+                family: ToolFamily::Mariadb,
+                tool: version,
+                mode: SslMode::VerifyCa,
+                ca: Some(db.ca_file.clone()),
+                browse_tls: true,
+                via: Via::Ssh,
+                allow_public_key: false,
+                fingerprint: Some(fingerprint),
+            };
+            let Ok(ToolTls::My(tls)) = tls_plan(&input) else { panic!("{name}: {input:?}") };
+            let forward = rt.block_on(tunnel.forward(&server.name, server.service_port, mysql::FORWARD_ACCEPTS)).unwrap();
+            let run = dbee_dump::secrets::RunDir::create(&base).unwrap();
+            let mut cmd = ToolCommand::new(tool.program(), &run);
+            let to = mysql::MyTarget { host: &server.name, port: server.service_port, forward: Some(forward.addr.port()), user: "root" };
+            mysql::connect(&mut cmd, &run, &to, &db.password, &tls).unwrap();
+            cmd.flag("--no-data").names(&["shop"]).unwrap();
+            let mut running = dbee_dump::run::start(cmd, dbee_dump::run::Limits::default(), None).unwrap();
+            forward.admit_only(running.pid());
+            let mut out = String::new();
+            running.take_stdout().unwrap().read_to_string(&mut out).unwrap();
+            let ended = running.wait().unwrap();
+            assert_eq!(ended.success(), takes, "{name}: {:?}", ended.lines);
+            if takes {
+                assert!(out.contains("CREATE TABLE `customers`"), "{name}: {out}");
+            } else {
+                assert!(ended.lines.iter().any(|l| l.contains("Fingerprint validation")), "{name}: {:?}", ended.lines);
+            }
+        }
+        ran += 1;
+    }
+    rt.block_on(tunnel.close());
+    assert!(ran >= 2, "{ran}");
+}
+
 /// A CA file changed between dbee's login and the export: the tool reads it itself and fails in
 /// its own words (MySQL's tool under `verify-ca`, MariaDB's under `verify-full`, each given the
 /// CA file). The system's bundle does not hold the test CA.
