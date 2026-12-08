@@ -216,7 +216,8 @@ fn new_database_on_each_mysql_family_server() {
 /// Every option set of each tool of the machine, from every server it can dump, into a new
 /// database on that server: each loads, but for a file of the other family's tool that the server
 /// cannot read, which fails in the client's words and leaves nothing. (`--databases` is not among
-/// them: its file says `USE <source>`, which the client runs, so it loads into the source.)
+/// them: its file names its own database and is refused, as
+/// `a_dump_made_with_databases_is_refused_and_the_live_database_keeps_its_row` shows.)
 #[test]
 fn default_files_of_every_tool_load() {
     require_testdb!();
