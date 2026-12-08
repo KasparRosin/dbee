@@ -1757,32 +1757,40 @@ fn a_missing_tool_shows_the_block_and_look_again_finds_it() {
 }
 
 /// A `toolMissing` that comes late, as the job's error after the dialog closed (the tool the
-/// dialog found is gone when the export's job looks for it), reopens the dialog as it was, with
-/// the block, and no bare failure notice.
+/// dialog found is gone when the export's job looks for it), opens nothing unasked: its notice
+/// stays until closed, and REOPEN brings the dialog back as it was, with the block.
 #[cfg(unix)]
 #[test]
-fn a_tool_missing_that_comes_late_reopens_the_dialog_with_the_block() {
+fn a_tool_missing_that_comes_late_says_so_and_reopen_brings_the_dialog_back() {
     let db = dbee_testkit::require_testdb!();
     let home = dbee_testkit::temp_home(None, None);
     let tools = stub_tools(&home.home, "tools", Some("18.7"));
     let mut ui = isolated(db, home, vec![tools.clone()], egui::vec2(1400.0, 900.0));
     database_dialog(&mut ui);
     assert_eq!(ui.value("dialog-tool")["state"], json!("found"), "the stand-in pg_dump");
-    ui.click("dialog-format-sql");
+    // An archive, which the stand-in makes; only the structure.
+    ui.click("dialog-what-structure");
     ui.frame();
-    let path = ui.home.home.join("late.sql");
+    let path = ui.home.home.join("late.dump");
     type_file(&mut ui, &path);
+    assert!(enabled(&mut ui, "dialog-ok"), "EXPORT on: {:?}", ui.tag("dialog-ok"));
     std::fs::remove_dir_all(&tools).unwrap();
     ui.click("dialog-ok");
     ui.frame();
     assert!(dialog(&mut ui).is_null(), "EXPORT started it");
+    ui.until("the notice", |ui| ui.tag("notice").is_some());
+    ui.frame();
+    assert!(dialog(&mut ui).is_null(), "no dialog opens unasked");
+    let said = ui.value("notice");
+    assert!(said.as_str().is_some_and(|s| s.starts_with("dbee can't find pg_dump ") && s.ends_with(" No file was written.")), "{said}");
+    assert_eq!(ui.value("notice-action"), json!("Reopen"));
+    ui.click("notice-action");
     ui.until("the dialog back", |ui| ui.inspect()["dialog"] == json!("exportDatabase"));
     ui.frame();
     assert_eq!(ui.value("dialog-tool")["state"], json!("missing"));
     assert!(ui.tag("dialog-look-again").is_some(), "the block");
     assert_eq!(ui.value("dialog-file"), json!(path.display().to_string()), "FILE as it was");
-    assert_eq!(ui.value("dialog-format"), json!("sql"), "FORMAT as it was");
-    assert!(ui.tag("notice").is_none(), "no bare failure notice");
+    assert_eq!(ui.value("dialog-what"), json!("structure"), "WHAT as it was");
     assert!(!path.exists());
 }
 
