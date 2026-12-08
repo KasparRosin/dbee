@@ -31,7 +31,7 @@
 //! hover, and a click on it runs nothing. The right-click changes neither the selection nor what
 //! is open; the row keeps the `hover` ground while its menu is open, and the menu closes when its
 //! row is no longer drawn. The export and import items follow a separator: Export… and Import… (off on
-//! a view: "`orders_v` is a view."). A user schema's row has its own menu: Export tables… (off
+//! a view or a foreign table, with the engine's reason: "orders_v is a view."). A user schema's row has its own menu: Export tables… (off
 //! with no tables) and Import as new table…, and where schemas are databases (MySQL, MariaDB) a
 //! separator and Export database…, Import database…. Each runs its command menu-style
 //! (`dialog: true`). The export and import items say why they are off in a plain sentence alone on hover. The row
@@ -780,18 +780,15 @@ impl Menu {
     }
 
     /// The menu of `info`'s row, attached to its response `r`, when it is open. A system table's
-    /// has none of the export and import items; a view's Import… is off.
+    /// has none of the export and import items; Import… is off on what takes no rows, as the
+    /// engine says.
     fn show(&mut self, r: &Response, info: &TableInfo, system: bool, tags: &mut Tags) {
         let table = &info.table;
         let row = MenuRow::Table(table.clone());
         let (keyed, mut first) = self.by_keys(r, &row);
         let cancel = self.cancel_on(&row);
         let state = &self.state;
-        let view = match info.kind {
-            RelKind::View => Some(format!("{} is a view.", table.name)),
-            RelKind::MaterializedView => Some(format!("{} is a materialized view.", table.name)),
-            _ => None,
-        };
+        let no_rows = crate::transfers::no_rows(info);
         let mut chosen = None;
         let popup = egui::Popup::context_menu(r).style(menu::style(&r.ctx));
         let popup = if keyed { popup.anchor(r.rect) } else { popup };
@@ -817,7 +814,7 @@ impl Menu {
             match &cancel {
                 Some(c) if export == Some(false) => add(ui, m4_item(c.id, c.label, None, c.act.clone())),
                 _ => {
-                    let why = view.as_deref().or(state.import.as_deref());
+                    let why = no_rows.as_deref().or(state.import.as_deref());
                     add(ui, m4_item("tree-menu-import", "Import…", why, TreeAct::Import(table.clone())));
                 }
             }

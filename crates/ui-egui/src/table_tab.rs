@@ -719,6 +719,7 @@ pub(crate) fn show(app: &mut DbeeApp, ui: &mut egui::Ui, id: TabId) -> bool {
         };
         let export = export_cell(session, tab);
         let import_off = session.enabled("table.import").err().map(|why| crate::transfers::words(&why));
+        let import_off = import_off.or_else(|| crate::transfers::no_rows_into(session.state()));
         let drawn = table_bar.show_io(&mut top, export.cell, Some(import_off.is_none()));
         let words = (count.words(shown), count_text(tab.total, estimate));
         let why = (refresh_blocked, edit_blocked.as_deref(), count_blocked);

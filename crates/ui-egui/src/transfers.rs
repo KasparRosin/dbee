@@ -23,7 +23,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use dbee_engine::transfers::{EXPORT_RUNNING, IMPORT_RUNNING, Step, Transfer};
-use dbee_engine::{CommandInfo, EngineError, Json, State, Tab};
+use dbee_engine::{CommandInfo, EngineError, Json, State, Tab, Which};
 use serde_json::json;
 
 use crate::app::{Notice, sentence};
@@ -65,10 +65,11 @@ pub fn words(reason: &str) -> String {
 }
 
 /// The menus' export and import entries as the window shows them: each reason in plain words; Export Table… and
-/// Import into Table… off with [`OPEN_TABLE_FIRST`] while no table tab is active, and Export
-/// Result… with [`WAIT_FOR_THE_QUERY`] while the active query tab runs, as the result bar's EXPORT,
-/// and Export Tables… with [`SELECT_A_SCHEMA_FIRST`] while the tree has no schema selected (an
-/// engine reason, such as no connection, comes first).
+/// Import into Table… off with [`OPEN_TABLE_FIRST`] while no table tab is active, Import into
+/// Table… with [`no_rows_into`] on a view's or a foreign table's tab, Export Result… with
+/// [`WAIT_FOR_THE_QUERY`] while the active query tab runs, as the result bar's EXPORT, and Export
+/// Tables… with [`SELECT_A_SCHEMA_FIRST`] while the tree has no schema selected (an engine reason,
+/// such as no connection, comes first).
 pub(crate) fn file_menu(state: &State, schema_selected: bool, commands: &mut [CommandInfo]) {
     let table_tab = matches!(state.active_tab(), Some(Tab::Table(_)));
     let query_runs = matches!(state.active_tab(), Some(Tab::Query(q)) if q.running.is_some());
@@ -76,6 +77,9 @@ pub(crate) fn file_menu(state: &State, schema_selected: bool, commands: &mut [Co
         if c.enabled && !table_tab && ON_TABLE_TAB.contains(&c.id) {
             c.enabled = false;
             c.disabled_reason = Some(OPEN_TABLE_FIRST.into());
+        } else if let Some(why) = no_rows_into(state).filter(|_| c.enabled && c.id == "table.import") {
+            c.enabled = false;
+            c.disabled_reason = Some(why);
         } else if c.enabled && query_runs && c.id == "query.export" {
             c.enabled = false;
             c.disabled_reason = Some(WAIT_FOR_THE_QUERY.into());
@@ -86,6 +90,18 @@ pub(crate) fn file_menu(state: &State, schema_selected: bool, commands: &mut [Co
             c.disabled_reason = Some(words(&why));
         }
     }
+}
+
+/// Why rows cannot be imported into `info`, as the engine says it, ended as a sentence with the
+/// name as written: `order_totals is a view.`. `None` for a table.
+pub(crate) fn no_rows(info: &dbee_core::TableInfo) -> Option<String> {
+    dbee_engine::cmd::import::import_refused(info).map(|why| format!("{why}."))
+}
+
+/// [`no_rows`] of the active tab's relation; `None` on a table's tab and on any other.
+pub(crate) fn no_rows_into(state: &State) -> Option<String> {
+    let Some(Tab::Table(t)) = state.active_tab() else { return None };
+    no_rows(state.connection(Which::Id(t.connection))?.catalog.table(&t.table)?)
 }
 
 /// A database export's database and the tool it runs, as its hover names them:
