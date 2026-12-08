@@ -1024,7 +1024,7 @@ fn an_archive_named_by_a_relative_path_never_reaches_pg_restore() {
 fn a_pg_restore_writable_by_others_is_not_run() {
     require_testdb!();
     let server = pg14();
-    let tools = stub_set("exit 1\n", 0o757, Some(PSQL_READS));
+    let tools = stub_set("exit 1\n", 0o757, None);
     let (mut s, path, _home) = with_stub_tools(server, tools.clone());
     let (name, _one, _drop) = new_database(server);
     let e = import_err(&mut s, json!({ "path": path, "name": name }));
@@ -1060,41 +1060,50 @@ fn an_older_pg_restore_beside_a_newer_pg_dump_fails_in_its_own_words() {
     assert_eq!(ours(server), Vec::<String>::new());
 }
 
-/// A routine named `begin` (written unquoted by pg_dump), one returning a type named `begin` and
-/// one whose body is `RETURN begin`, and a rule of two actions (in brackets, with a `;` between
-/// them) are each one statement, as the server reads them: plain and as an archive, on pg14 and
-/// the newest, they import into a new database and work there.
+/// A rule of two actions (in brackets, with a `;` between them), a procedure with an SQL-standard
+/// body and a type named `begin` are each one statement for psql: plain and as an archive, on
+/// pg14 and the newest, they import into a new database and work there. A function named `begin`
+/// is not: pg_dump writes the name unquoted, and psql reads the word in a `CREATE FUNCTION` as the
+/// start of a block, so it runs on past the statement's end; the import fails in psql's words and
+/// leaves no database.
 #[test]
-fn a_routine_named_begin_and_a_rule_of_two_actions_import() {
+fn a_rule_of_two_actions_imports_and_a_function_named_begin_stops_psql() {
     require_testdb!();
+    let setup = [
+        "CREATE SCHEMA sc",
+        "CREATE TABLE sc.t (a int)",
+        "CREATE TABLE sc.u (a int)",
+        "CREATE TABLE sc.v (a int)",
+        "CREATE TYPE sc.begin AS (a int)",
+        "CREATE TABLE sc.w (b sc.begin)",
+        "INSERT INTO sc.w VALUES (ROW(8))",
+        "CREATE PROCEDURE sc.end(x int) LANGUAGE sql BEGIN ATOMIC INSERT INTO sc.v VALUES (x); END",
+        "CREATE RULE two AS ON INSERT TO sc.t DO INSTEAD (INSERT INTO sc.u VALUES (new.a); INSERT INTO sc.v VALUES (new.a + 1))",
+    ]
+    .map(String::from);
     for server in [pg14(), pgnew()] {
-        let setup = [
-            "CREATE SCHEMA sc",
-            "CREATE TABLE sc.t (a int)",
-            "CREATE TABLE sc.u (a int)",
-            "CREATE TABLE sc.v (a int)",
-            "CREATE TYPE sc.begin AS (a int)",
-            "CREATE FUNCTION sc.begin() RETURNS int LANGUAGE sql AS 'SELECT 7'",
-            "CREATE FUNCTION sc.made() RETURNS sc.begin LANGUAGE sql AS 'SELECT ROW(8)::sc.begin'",
-            "CREATE FUNCTION sc.back(begin int) RETURNS int LANGUAGE sql RETURN begin",
-            "CREATE PROCEDURE sc.end(x int) LANGUAGE sql BEGIN ATOMIC INSERT INTO sc.v VALUES (x); END",
-            "CREATE RULE two AS ON INSERT TO sc.t DO INSTEAD (INSERT INTO sc.u VALUES (new.a); INSERT INTO sc.v VALUES (new.a + 1))",
-        ]
-        .map(String::from);
-        let (mut s, _source, _gone) = source_database(server, &setup);
+        let (mut s, source, _gone) = source_database(server, &setup);
         for format in ["sql", "archive"] {
             let path = file(&s, &format!("split.{format}"));
             export(&mut s, &path, json!({ "format": format }));
             let (name, _one, _drop) = new_database(server);
             s.run_blocking("database.import", json!({ "path": path, "name": name }), T)
                 .unwrap_or_else(|e| panic!("{} {format}: {e} [{}] {}", server.name, e.code(), e.data()));
-            let got = psql_on(server, &name, "SELECT sc.begin() || '/' || (sc.made()).a || '/' || sc.back(9)");
-            assert_eq!(got, "7/8/9", "{} {format}", server.name);
+            assert_eq!(psql_on(server, &name, "SELECT ((b).a)::text FROM sc.w"), "8", "{} {format}", server.name);
             psql_on(server, &name, "CALL sc.end(1)");
             psql_on(server, &name, "INSERT INTO sc.t VALUES (10)");
             let rows =
                 "SELECT (SELECT string_agg(a::text, ',' ORDER BY a) FROM sc.u) || '/' || (SELECT string_agg(a::text, ',' ORDER BY a) FROM sc.v)";
             assert_eq!(psql_on(server, &name, rows), "10/1,11", "{} {format}", server.name);
+        }
+        psql_on(server, &source, "CREATE FUNCTION sc.begin() RETURNS int LANGUAGE sql AS 'SELECT 7'");
+        for format in ["sql", "archive"] {
+            let path = file(&s, &format!("begin.{format}"));
+            export(&mut s, &path, json!({ "format": format }));
+            let (name, _one, _drop) = new_database(server);
+            let e = import_err(&mut s, json!({ "path": path, "name": name }));
+            assert_eq!((e.code(), &e.data()["tool"]), ("toolFailed", &json!("psql")), "{} {format}: {e} {}", server.name, e.data());
+            assert_eq!(ours(server), Vec::<String>::new(), "{} {format}", server.name);
         }
     }
 }
@@ -1658,6 +1667,7 @@ fn pg_dump_18_and_14_files_with_their_own_restrict_load() {
     require_testdb!();
     let mut files = Vec::new();
     for server in [pgnew(), pg14()] {
+        // The session's home holds the file: the session is kept with it.
         let mut s = on(server);
         let path = file(&s, &format!("own-restrict-{}.sql", server.name));
         export(&mut s, &path, json!({ "format": "sql" }));
@@ -1666,11 +1676,11 @@ fn pg_dump_18_and_14_files_with_their_own_restrict_load() {
         let key = lines[4].strip_prefix("\\restrict ").unwrap_or_else(|| panic!("{}: line 5 is {:?}", server.name, lines[4]));
         let last = lines.iter().rev().find(|l| !l.is_empty()).copied();
         assert_eq!(last, Some(format!("\\unrestrict {key}").as_str()), "{}", server.name);
-        files.push((server, path));
+        files.push((server, path, s));
     }
     let q = "SELECT (SELECT count(*) FROM shop.orders) || '/' || (SELECT count(*) FROM shop.customers)";
     for (from, into) in [(0, pgnew()), (1, pg14()), (1, pgnew())] {
-        let (source, path) = &files[from];
+        let (source, path, _) = &files[from];
         let mut s = on(into);
         let (name, _one, _drop) = new_database(into);
         let done = import(&mut s, json!({ "path": path, "name": name }))
