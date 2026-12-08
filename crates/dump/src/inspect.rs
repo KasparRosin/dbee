@@ -778,7 +778,10 @@ mod tests {
     #[test]
     fn the_first_head_line_that_names_a_database_of_the_file_s_own() {
         let mark = "-- Current Database: `shop`";
-        let no_create = MARIA_DATABASES.replace("CREATE DATABASE /*!32312 IF NOT EXISTS*/ `shop` /*!40100 DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_uca1400_ai_ci */;\n", "");
+        let no_create = MARIA_DATABASES.replace(
+            "CREATE DATABASE /*!32312 IF NOT EXISTS*/ `shop` /*!40100 DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_uca1400_ai_ci */;\n",
+            "",
+        );
         let compact = "\nCREATE DATABASE /*!32312 IF NOT EXISTS*/ `shop` /*!40100 DEFAULT CHARACTER SET utf8mb4 */;\n\nUSE `shop`;\n";
         let late = [b"SELECT 1;\n".repeat(3000), b"Use x;\n".to_vec()].concat();
         let cases: Vec<(Vec<u8>, u64, NamedBy, &str)> = vec![
@@ -794,7 +797,12 @@ mod tests {
         ];
         for (bytes, line, by, text) in cases {
             let named = read(&bytes).names_database;
-            assert_eq!(named, Some(NamedDatabase { line, text: text.to_owned(), by }), "{:?}", String::from_utf8_lossy(bytes.get(..60).unwrap_or(&bytes)));
+            assert_eq!(
+                named,
+                Some(NamedDatabase { line, text: text.to_owned(), by }),
+                "{:?}",
+                String::from_utf8_lossy(bytes.get(..60).unwrap_or(&bytes))
+            );
         }
         let long = format!("USE `{}`;\n", "x".repeat(300));
         let named = read(long.as_bytes()).names_database.unwrap();

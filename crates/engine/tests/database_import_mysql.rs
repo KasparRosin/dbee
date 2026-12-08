@@ -733,7 +733,8 @@ fn a_plain_sql_file_no_tool_made_runs_as_written() {
 }
 
 /// What to do with a file that names a database of its own, as the refusal says it.
-const ONE_DATABASE: &str = "Make the dump of one database, without --databases or --all-databases, or remove the file's CREATE DATABASE and USE lines.";
+const ONE_DATABASE: &str =
+    "Make the dump of one database, without --databases or --all-databases, or remove the file's CREATE DATABASE and USE lines.";
 
 /// `import`'s answer in words, for an assertion's message.
 fn said(answer: &Result<Json, EngineError>) -> String {
@@ -756,7 +757,11 @@ fn refused_for_naming(s: &mut TestSession, server: &Server, path: &Path, answer:
     assert!(e.data()["statement"].as_str().unwrap_or_default().starts_with(line), "{what}: {}", e.data());
     assert_eq!(e.data()["whatToDo"], json!({ "code": "dumpOneDatabase", "message": ONE_DATABASE }), "{what}");
     let f = s.run_blocking("database.inspectFile", json!({ "path": path }), T).unwrap_or_else(|e| panic!("{what}: inspectFile: {e}"));
-    assert_eq!((&f["fits"], &f["why"], &f["whatToDo"], &f["tool"]), (&json!(false), &e.data()["why"], &e.data()["whatToDo"], &Json::Null), "{what}: {f}");
+    assert_eq!(
+        (&f["fits"], &f["why"], &f["whatToDo"], &f["tool"]),
+        (&json!(false), &e.data()["why"], &e.data()["whatToDo"], &Json::Null),
+        "{what}: {f}"
+    );
 }
 
 /// A dump by each server's own family's tool with `options` (`--databases` among them) of a
@@ -770,8 +775,11 @@ fn a_dump_of_its_own_database_is_refused(options: &[&str], line: impl Fn(&str) -
         let mut s = on(server);
         let (n, _made) = names(server, 2);
         let (live, new) = (&n[0], &n[1]);
-        dbee_testkit::mysql(server, &format!("CREATE DATABASE `{live}`; CREATE TABLE `{live}`.t (v VARCHAR(20)); INSERT INTO `{live}`.t VALUES ('backup')"))
-            .unwrap();
+        dbee_testkit::mysql(
+            server,
+            &format!("CREATE DATABASE `{live}`; CREATE TABLE `{live}`.t (v VARCHAR(20)); INSERT INTO `{live}`.t VALUES ('backup')"),
+        )
+        .unwrap();
         let path = file(&s, "named.sql");
         let (tool, tls) = own_tool(server);
         dump(&tool, tls, server, live, options, &path);
@@ -834,7 +842,14 @@ fn an_empty_file_is_refused_and_makes_no_database() {
         for path in [empty.clone(), blank.clone(), gzip(&blank)] {
             let (n, _made) = names(server, 1);
             let e = import(&mut s, &path, &n[0]).unwrap_err();
-            assert_eq!((e.code(), &e.data()["why"]["code"]), ("dumpRefused", &json!("emptyFile")), "{} {}: {e} {}", server.name, path.display(), e.data());
+            assert_eq!(
+                (e.code(), &e.data()["why"]["code"]),
+                ("dumpRefused", &json!("emptyFile")),
+                "{} {}: {e} {}",
+                server.name,
+                path.display(),
+                e.data()
+            );
             assert_eq!(ours(server), Vec::<String>::new(), "{} {}", server.name, path.display());
         }
     }
