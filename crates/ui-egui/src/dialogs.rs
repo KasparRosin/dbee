@@ -640,7 +640,7 @@ fn export(app: &mut DbeeApp, ctx: &egui::Context) {
 /// started when the dialog opens, and again on LOOK AGAIN), then EXPORT starts the export; an
 /// error it answers at once about the file or the tool keeps the dialog. The form is kept while
 /// its export runs: a `toolMissing` or `toolRefused` the job ends with keeps it for the failure
-/// notice's REOPEN ([`kept`]).
+/// notice's REOPEN ([`reopen_after`]).
 fn export_database(app: &mut DbeeApp, ctx: &egui::Context) {
     use crate::database_dialogs::{Act as Asked, Tool, tool_of};
     let Some(Dialog::ExportDatabase(form)) = app.view.dialog.as_ref() else { return };
@@ -820,7 +820,7 @@ pub(crate) fn tool_set(app: &mut DbeeApp, job: Option<JobId>, result: &Result<Js
 /// with the tool block or the refusal in the tool line's place, for the failure notice's REOPEN:
 /// nothing opens unasked. The connection REOPEN acts on and its params; the form kept for the
 /// job is dropped otherwise.
-pub(crate) fn kept(app: &mut DbeeApp, job: Option<JobId>, result: &Result<Json, EngineError>) -> Option<(ConnectionId, Json)> {
+pub(crate) fn reopen_after(app: &mut DbeeApp, job: Option<JobId>, result: &Result<Json, EngineError>) -> Option<(ConnectionId, Json)> {
     let (sent, _) = app.view.sent_database.as_ref()?;
     if job != Some(*sent) {
         return None;

@@ -314,7 +314,7 @@ pub(crate) struct View {
     /// Why Export Database…'s search for the tool could not run, while its dialog shows.
     pub tool_search_failed: Option<String>,
     /// Export Database…'s form while the export it started runs: a `toolMissing` or
-    /// `toolRefused` its job ends with keeps it for its notice's REOPEN ([`crate::dialogs::kept`]).
+    /// `toolRefused` its job ends with keeps it for its notice's REOPEN ([`crate::dialogs::reopen_after`]).
     pub sent_database: Option<(JobId, Box<crate::database_dialogs::DatabaseForm>)>,
     /// That form, with what the job said, until Export Database… opens again (on the form's
     /// connection it shows this form) or another export starts.
@@ -1120,7 +1120,7 @@ impl DbeeApp {
             return;
         }
         // A database export that found no tool, or was refused one, keeps its form for REOPEN.
-        let reopen = if command == "database.export" { dialogs::kept(self, job, &result) } else { None };
+        let reopen = if command == "database.export" { dialogs::reopen_after(self, job, &result) } else { None };
         // The pick its dialog's CHANGE or SEARCH AGAIN kept or forgot: the dialog searches again.
         if command == "database.setTool" && dialogs::tool_set(self, job, &result) {
             return;
