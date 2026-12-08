@@ -54,6 +54,7 @@ use crate::tree::thousands;
 const CHOOSE_FILE: &str = "Choose a file to import.";
 const NO_NAME: &str = "A name can't be empty.";
 const NO_TARGET: &str = "Choose where the new file goes.";
+const NO_FILE: &str = "There is no file at FILE.";
 /// In place of TABLES for an archive whose table list dbee can't read.
 const TABLES_UNREAD: &str = "dbee can't pick tables from this archive: it imports the whole file.";
 const OWNERS_PG: &str =
@@ -155,11 +156,19 @@ impl ImportForm {
     /// and no read runs. A path the dialog may not look at is left to the engine to read.
     pub(crate) fn next_read(&mut self) -> Option<PathBuf> {
         let text = self.file.text.trim();
-        if text.is_empty() || self.reading.is_some() || self.setting.is_some() || self.read.as_deref() == Some(text) {
+        if text.is_empty() || self.reading.is_some() || self.setting.is_some() || self.read.as_deref() == Some(text) || self.no_file().is_some() {
             return None;
         }
-        let path = self.file.whole().ok()?;
-        (self.file.there() || !self.file.may_look(&path)).then_some(path)
+        self.file.whole().ok()
+    }
+
+    /// Why FILE names no file the dialog can read: not a whole path, no such folder, or no file
+    /// there (asked of the file system each time, so a file put there later is read).
+    fn no_file(&self) -> Option<&'static str> {
+        match self.file.whole() {
+            Err(why) => Some(why),
+            Ok(path) => (self.file.may_look(&path) && !path.is_file()).then_some(NO_FILE),
+        }
     }
 
     /// The read of FILE started (`job`, or answered at once when `None`): what an earlier file
@@ -277,7 +286,7 @@ impl ImportForm {
         if let Some(why) = &self.unread {
             return Some(why.clone());
         }
-        let Some(facts) = &self.facts else { return Some(format!("Reading {}.", self.file_name())) };
+        let Some(facts) = &self.facts else { return Some(self.no_file().map_or_else(|| format!("Reading {}.", self.file_name()), str::to_owned)) };
         if let Some((why, _)) = file_error(facts) {
             return Some(why.to_string());
         }
@@ -294,11 +303,15 @@ impl ImportForm {
     }
 
     /// Why IMPORT is off when no other line says it, for the line under the fields: FILE empty,
-    /// NAME or NEW FILE empty before anything was typed there, no table ticked. A file being read,
-    /// unread or unfit says so under FILE, a NAME emptied by typing under NAME.
+    /// NAME or NEW FILE empty before anything was typed there, no table ticked, FILE naming no
+    /// file. A file being read, unread or unfit says so under FILE, a NAME emptied by typing under
+    /// NAME.
     fn off_unsaid(&self) -> Option<&'static str> {
         if self.file.text.trim().is_empty() {
             return Some(CHOOSE_FILE);
+        }
+        if self.facts.is_none() && self.unread.is_none() {
+            return self.no_file();
         }
         let facts = self.facts.as_ref().filter(|_| self.unread.is_none())?;
         if file_error(facts).is_some() {
