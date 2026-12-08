@@ -196,7 +196,7 @@ async fn run(plan: NewDatabase, control: SideConnect, job: u64, stop: &Stop, pro
         (cmd, chosen)
     };
     let shown = cmd.shown();
-    let feed = if archive { None } else { Some((plan.path.clone(), restrict::new_key().map_err(internal)?)) };
+    let feed = if archive { None } else { Some((plan.path.clone(), restrict::new_key().map_err(internal)?, plan.server.major)) };
 
     let control = control.open(Purpose::Browse, stop).await.map_err(|e| db_failed(&e.into_db_error()))?;
     // The name holds no NUL (`check_name`), the one thing the quoting refuses.
@@ -265,7 +265,7 @@ async fn run(plan: NewDatabase, control: SideConnect, job: u64, stop: &Stop, pro
 /// Gives how it ended and, for psql, what the writing of its input came to.
 async fn run_client(
     cmd: ToolCommand,
-    feed: Option<(PathBuf, String)>,
+    feed: Option<(PathBuf, String, u32)>,
     stop: &Stop,
     progress: &Arc<Progress>,
     admit: impl FnOnce(u32),
@@ -284,7 +284,7 @@ async fn run_client(
     let canceller = running.canceller();
     let quit = Arc::new(AtomicBool::new(false));
     let read = Arc::new(AtomicU64::new(0));
-    let writing = feed.map(|(path, key)| {
+    let writing = feed.map(|(path, key, server_major)| {
         let stdin = running.take_stdin();
         let (quit, read, canceller) = (Arc::clone(&quit), Arc::clone(&read), canceller.clone());
         tokio::task::spawn_blocking(move || {
@@ -292,7 +292,7 @@ async fn run_client(
                 canceller.cancel();
                 return (Err(InputError::Write(std::io::Error::other("psql's input could not be opened"))), None);
             };
-            match restrict::write_input(&path, &key, &mut stdin, &read, &quit) {
+            match restrict::write_input(&path, &key, server_major, &mut stdin, &read, &quit) {
                 // The end of its input: psql runs what is left and commits.
                 Ok(()) => (Ok(()), None),
                 // At the end of its input psql would commit what it read: it is ended first, and

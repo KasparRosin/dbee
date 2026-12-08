@@ -69,16 +69,17 @@ pub fn new_key() -> Result<String, String> {
     Ok(key)
 }
 
-/// Writes psql's input for the plain dump at `path` to `out` (see the module): `read` counts the
-/// file's bytes as read from the disk (before gunzip), for the progress; `quit` ends the writing
-/// at the next piece.
-pub fn write_input(path: &Path, key: &str, out: &mut impl Write, read: &AtomicU64, quit: &AtomicBool) -> Result<(), InputError> {
+/// Writes psql's input for the plain dump at `path` to `out` (see the module), for a server of
+/// major `server_major`: `read` counts the file's bytes as read from the disk (before gunzip), for
+/// the progress; `quit` ends the writing at the next piece.
+pub fn write_input(path: &Path, key: &str, server_major: u32, out: &mut impl Write, read: &AtomicU64, quit: &AtomicBool) -> Result<(), InputError> {
     let file = File::open(path).map_err(|e| InputError::Read(e.to_string()))?;
-    write_input_from(Counted { inner: file, read }, key, out, quit)
+    write_input_from(Counted { inner: file, read }, key, server_major, out, quit)
 }
 
-/// [`write_input`] from the file's bytes in `r`.
-pub fn write_input_from(mut r: impl Read, key: &str, out: &mut impl Write, quit: &AtomicBool) -> Result<(), InputError> {
+/// [`write_input`] from the dump's bytes in `r`: a file, or the script `pg_restore` writes of an
+/// archive.
+pub fn write_input_from(mut r: impl Read, key: &str, _server_major: u32, out: &mut impl Write, quit: &AtomicBool) -> Result<(), InputError> {
     let mut magic = [0u8; 2];
     let n = read_full(&mut r, &mut magic).map_err(|e| InputError::Read(e.to_string()))?;
     let magic = magic.get(..n).unwrap_or(&[]);
@@ -304,11 +305,109 @@ mod tests {
         lines.iter().map(|l| format!("{l}{nl}")).collect()
     }
 
-    /// What dbee writes for `file`, read in one piece.
+    /// What dbee writes for `file`, read in one piece, for a PostgreSQL 14 server.
     fn input(file: &[u8]) -> Vec<u8> {
+        input_for(file, 14)
+    }
+
+    /// What dbee writes for `file`, read in one piece, for a server of major `server_major`.
+    fn input_for(file: &[u8], server_major: u32) -> Vec<u8> {
         let mut out = Vec::new();
-        write_input_from(file, KEY, &mut out, &AtomicBool::new(false)).unwrap();
+        write_input_from(file, KEY, server_major, &mut out, &AtomicBool::new(false)).unwrap();
         out
+    }
+
+    /// pg_dump 18's head as it writes it of any server (`SET transaction_timeout = 0;` among the
+    /// settings), and after it the same line in a function's body, in COPY rows and as a
+    /// statement of its own.
+    fn dump18(nl: &str) -> String {
+        let lines = [
+            "--",
+            "-- PostgreSQL database dump",
+            "--",
+            "",
+            "\\restrict ABC",
+            "",
+            "-- Dumped from database version 14.20",
+            "-- Dumped by pg_dump version 18.7",
+            "",
+            "SET statement_timeout = 0;",
+            "SET lock_timeout = 0;",
+            "SET idle_in_transaction_session_timeout = 0;",
+            "SET transaction_timeout = 0;",
+            "SET client_encoding = 'UTF8';",
+            "SET standard_conforming_strings = on;",
+            "SELECT pg_catalog.set_config('search_path', '', false);",
+            "SET check_function_bodies = false;",
+            "SET row_security = off;",
+            "",
+            "CREATE FUNCTION public.f() RETURNS void",
+            "    LANGUAGE sql",
+            "    AS $$",
+            "SET transaction_timeout = 0;",
+            "$$;",
+            "",
+            "COPY public.n (v) FROM stdin;",
+            "SET transaction_timeout = 0;",
+            "\\.",
+            "",
+            "SET transaction_timeout = 0;",
+            "",
+            "\\unrestrict ABC",
+            "",
+        ];
+        lines.iter().map(|l| format!("{l}{nl}")).collect()
+    }
+
+    /// For a server older than 17 the line `SET transaction_timeout = 0;` among the head's
+    /// settings is left out (such a server refuses the setting); for 17 and newer it is written.
+    /// The same line later (in a function's body, in COPY rows, as a statement) stays.
+    #[test]
+    fn the_head_s_transaction_timeout_is_left_out_below_17() {
+        for nl in ["\n", "\r\n"] {
+            let file = dump18(nl);
+            let (restrict, unrestrict, timeout) = (format!("\\restrict ABC{nl}"), format!("\\unrestrict ABC{nl}"), format!("SET transaction_timeout = 0;{nl}"));
+            let kept = expected(&file, &[&restrict, &unrestrict]);
+            let left_out = expected(&file, &[&restrict, &timeout, &unrestrict]);
+            for major in [14, 16] {
+                assert_eq!(String::from_utf8(input_for(file.as_bytes(), major)).unwrap(), String::from_utf8(left_out.clone()).unwrap(), "{major} {nl:?}");
+            }
+            for major in [17, 18] {
+                assert_eq!(input_for(file.as_bytes(), major), kept, "{major} {nl:?}");
+            }
+        }
+    }
+
+    /// Only that line, only in the head: before the first line that is neither empty, a `--`
+    /// comment, a `\restrict` line nor a setting (`SET …`, `SELECT pg_catalog.set_config(…`).
+    /// Another spelling, or the line after the head, stays.
+    #[test]
+    fn only_the_head_s_own_timeout_line_is_left_out() {
+        let timeout = "SET transaction_timeout = 0;\n";
+        for (file, left) in [
+            // The line ends the head in which the file's own `\restrict` is left out.
+            ("SET transaction_timeout = 0;\n\\restrict ABC\nSELECT 1;\n", &[timeout][..]),
+            ("--\n\n\\restrict ABC\nSET a = 1;\nSELECT pg_catalog.set_config('x', '', false);\nSET transaction_timeout = 0;\nCREATE TABLE t ();\n", &["\\restrict ABC\n", timeout]),
+            ("-- a\nSET transaction_timeout = 0;", &["SET transaction_timeout = 0;"]),
+        ] {
+            assert_eq!(input(file.as_bytes()), expected(file, left), "{file:?}");
+            assert_eq!(input_for(file.as_bytes(), 17), expected(file, left.get(..left.len() - 1).unwrap()), "{file:?}");
+        }
+        for file in [
+            "CREATE TABLE t ();\nSET transaction_timeout = 0;\n",
+            "SET a = 1;\nSELECT 1;\nSET transaction_timeout = 0;\n",
+            "  \nSET transaction_timeout = 0;\n",
+            "\\unrestrict ABC\nSET transaction_timeout = 0;\n",
+            "SET transaction_timeout = 0; \n",
+            "SET transaction_timeout TO 0;\n",
+            "set transaction_timeout = 0;\n",
+            "SET  transaction_timeout = 0;\n",
+            " SET transaction_timeout = 0;\n",
+            "SET transaction_timeout = 0;-- x\n",
+            "SET transaction_timeout = 0;SET a = 1;\n",
+        ] {
+            assert_eq!(input(file.as_bytes()), expected(file, &[]), "{file:?}");
+        }
     }
 
     /// `file` without the lines `left_out` (whole lines, with their line ends), after dbee's
@@ -402,13 +501,13 @@ mod tests {
         let path = crate::secrets::test_base().join(format!("restrict-{}.sql.gz", std::process::id()));
         std::fs::write(&path, &gz).unwrap();
         let (mut out, read) = (Vec::new(), AtomicU64::new(0));
-        write_input(&path, KEY, &mut out, &read, &AtomicBool::new(false)).unwrap();
+        write_input(&path, KEY, 14, &mut out, &read, &AtomicBool::new(false)).unwrap();
         std::fs::remove_file(&path).unwrap();
         assert_eq!(out, expected(&file, &["\\restrict ABC\n", "\\unrestrict ABC\n"]));
         assert_eq!(read.load(Ordering::Relaxed), gz.len() as u64);
         // A gzip stream cut short is the file's error, not its end.
         let cut = gz.get(..gz.len() - 12).unwrap();
-        let e = write_input_from(cut, KEY, &mut Vec::new(), &AtomicBool::new(false)).unwrap_err();
+        let e = write_input_from(cut, KEY, 14, &mut Vec::new(), &AtomicBool::new(false)).unwrap_err();
         assert!(matches!(e, InputError::Read(_)), "{e:?}");
     }
 
@@ -426,11 +525,11 @@ mod tests {
                 Ok(n)
             }
         }
-        for file in [dump("ABC", "\n"), dump("ABC", "\r\n"), "\\restrict ABC\nSELECT 1;\n\\unrestrict ABC".to_owned()] {
+        for file in [dump("ABC", "\n"), dump("ABC", "\r\n"), dump18("\n"), dump18("\r\n"), "\\restrict ABC\nSELECT 1;\n\\unrestrict ABC".to_owned()] {
             let whole = input(file.as_bytes());
             for n in [1, 2, 3, 7, 64] {
                 let mut out = Vec::new();
-                write_input_from(Trickle(file.as_bytes(), n), KEY, &mut out, &AtomicBool::new(false)).unwrap();
+                write_input_from(Trickle(file.as_bytes(), n), KEY, 14, &mut out, &AtomicBool::new(false)).unwrap();
                 assert_eq!(out, whole, "{n}: {file:?}");
             }
         }
@@ -450,7 +549,7 @@ mod tests {
     #[test]
     fn a_stop_and_a_closed_input_end_the_writing() {
         let file = dump("ABC", "\n");
-        let e = write_input_from(file.as_bytes(), KEY, &mut Vec::new(), &AtomicBool::new(true)).unwrap_err();
+        let e = write_input_from(file.as_bytes(), KEY, 14, &mut Vec::new(), &AtomicBool::new(true)).unwrap_err();
         assert!(matches!(e, InputError::Stopped), "{e:?}");
         struct Closed;
         impl Write for Closed {
@@ -461,9 +560,9 @@ mod tests {
                 Ok(())
             }
         }
-        let e = write_input_from(file.as_bytes(), KEY, &mut Closed, &AtomicBool::new(false)).unwrap_err();
+        let e = write_input_from(file.as_bytes(), KEY, 14, &mut Closed, &AtomicBool::new(false)).unwrap_err();
         assert!(matches!(e, InputError::Write(_)), "{e:?}");
-        let e = write_input(Path::new("/nonexistent/dbee/dump.sql"), KEY, &mut Vec::new(), &AtomicU64::new(0), &AtomicBool::new(false)).unwrap_err();
+        let e = write_input(Path::new("/nonexistent/dbee/dump.sql"), KEY, 14, &mut Vec::new(), &AtomicU64::new(0), &AtomicBool::new(false)).unwrap_err();
         assert!(matches!(e, InputError::Read(_)), "{e:?}");
     }
 
