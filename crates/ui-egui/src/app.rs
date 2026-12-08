@@ -2340,6 +2340,21 @@ mod tests {
         }
     }
 
+    /// A read of FILE that fails once its dialog is gone (cancelled, or another dialog open)
+    /// says nothing: nobody asked for it any more.
+    #[test]
+    fn a_file_read_for_a_dialog_that_has_gone_says_nothing() {
+        let (mut h, _tx, _home) = window();
+        let app = h.state_mut();
+        let failed = EngineError::Db { code: "file", message: "dbee can't read ~/gone.sql: no such file.".into(), data: json!({}) };
+        for dialog in [None, Some(Dialog::Requested { name: "export" })] {
+            app.view.dialog = dialog;
+            let read = json!({ "connection": 1, "path": "/tmp/gone.sql" });
+            app.outcome("database.inspectFile", read, Origin::Menu, Some(JobId(12)), Err(failed.clone()));
+            assert!(app.view.notices.is_empty(), "{:?}", app.view.notices.back().map(|n| n.text.to_string()));
+        }
+    }
+
     /// The form a late failure kept comes back for its own database only: Export database… asked
     /// for another database of the same connection opens that database's form.
     #[test]
