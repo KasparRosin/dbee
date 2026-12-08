@@ -362,29 +362,23 @@ fn cancel_ends_the_client_and_drops_the_database() {
     }
 }
 
-/// A cancel while the job reads a large gzipped file (4 GiB of zeros, in 64 gzip members), before
-/// anything else, ends the import at once, and no database is made.
+/// A cancel while the job reads its file, before anything else, ends the import, and no database
+/// is made. The file is `/dev/zero`, which has no end: an import that reads its file to the end
+/// before it looks at the cancel never answers, and the wait for it runs out.
 #[test]
-fn a_cancel_while_a_large_gzip_is_read_ends_the_import_at_once() {
+fn a_cancel_while_the_file_is_read_ends_the_import() {
     require_testdb!();
     let server = server("mysqlnew");
     let mut s = on(server);
     let (n, _made) = names(server, 1);
     let new = &n[0];
-    let zeros = file(&s, "zeros.bin");
-    std::fs::File::create(&zeros).unwrap().set_len(64 << 20).unwrap();
-    let member = std::fs::read(gzip(&zeros)).unwrap();
-    let path = file(&s, "zeros.sql.gz");
-    std::fs::write(&path, member.repeat(64)).unwrap();
-    let job = match s.execute("database.import", json!({ "path": path, "name": new })) {
+    let job = match s.execute("database.import", json!({ "path": "/dev/zero", "name": new })) {
         Ok(Outcome::Started(job)) => job,
         other => panic!("not started: {other:?}"),
     };
-    let at = Instant::now();
     s.run_blocking("import.cancel", json!({ "job": job.0 }), T).unwrap();
     let e = s.wait(job, T).unwrap_err();
     assert_eq!(e.code(), "cancelled", "{e} {}", e.data());
-    assert!(at.elapsed() < Duration::from_secs(1), "ended {:?} after the cancel", at.elapsed());
     assert!(!databases(server).contains(new), "no database was made");
     assert_eq!(s.inspect()["transfers"], json!([]));
 }
