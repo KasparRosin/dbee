@@ -9,7 +9,7 @@
 //! writes as its last. Nothing else of the file is read or changed.
 
 use std::fs::File;
-use std::io::{ErrorKind, Read, Write};
+use std::io::{BufWriter, ErrorKind, Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -84,8 +84,20 @@ pub fn write_input_from(mut r: impl Read, key: &str, out: &mut impl Write, quit:
     let magic = magic.get(..n).unwrap_or(&[]);
     let start = std::io::Cursor::new(magic.to_vec()).chain(r);
     let mut source: Box<dyn Read + '_> = if is_gzip(magic) { Box::new(flate2::read::MultiGzDecoder::new(start)) } else { Box::new(start) };
+    // psql's input is a pipe: written in pieces, not a line at a time.
+    let mut out = BufWriter::with_capacity(CHUNK, out);
     out.write_all(format!("\\restrict {key}\n").as_bytes()).map_err(InputError::Write)?;
-    let mut lines = Lines { out, line: Vec::new(), passing: false, head: true, key: None, held: Vec::new(), held_line: 0 };
+    let lines = Lines { out: &mut out, line: Vec::new(), passing: false, head: true, key: None, held: Vec::new(), held_line: 0 };
+    let written = copy_lines(&mut source, lines, quit);
+    if written.is_err() {
+        // What the buffer holds is not written: the input ends here, unfinished.
+        drop(out.into_parts());
+    }
+    written
+}
+
+/// The bytes of `source` through `lines` to their end, or until `quit` is set.
+fn copy_lines<W: Write>(source: &mut impl Read, mut lines: Lines<'_, W>, quit: &AtomicBool) -> Result<(), InputError> {
     let mut buf = vec![0u8; CHUNK];
     loop {
         if quit.load(Ordering::Relaxed) {
@@ -166,6 +178,14 @@ impl<W: Write> Lines<'_, W> {
             let end = bytes.iter().position(|b| *b == b'\n').map(|i| i.saturating_add(1));
             let (part, rest) = bytes.split_at(end.unwrap_or(bytes.len()));
             bytes = rest;
+            // A line that starts with neither `\`, a line end, nor (in the head) `-` is none of
+            // the two lines: it goes out as it comes.
+            let other = |b: &u8| !matches!(b, b'\\' | b'\r' | b'\n') && (!self.head || *b != b'-');
+            if !self.passing && self.line.is_empty() && part.first().is_some_and(other) {
+                self.head = false;
+                self.release()?;
+                self.passing = true;
+            }
             if self.passing {
                 self.out.write_all(part)?;
                 self.passing = end.is_none();
@@ -198,14 +218,11 @@ impl<W: Write> Lines<'_, W> {
                 Line::Unrestrict(_) | Line::Other => self.head = false,
             }
         }
-        if !self.held.is_empty() {
-            if matches!(kind, Line::Empty) && self.held.len().saturating_add(line.len()) <= HELD_MAX {
-                self.held.extend_from_slice(line);
-                return Ok(());
-            }
-            let held = std::mem::take(&mut self.held);
-            self.out.write_all(&held)?;
+        if !self.held.is_empty() && matches!(kind, Line::Empty) && self.held.len().saturating_add(line.len()) <= HELD_MAX {
+            self.held.extend_from_slice(line);
+            return Ok(());
         }
+        self.release()?;
         match kind {
             Line::Unrestrict(key) if self.key.as_deref() == Some(key) => {
                 self.held = line.to_vec();
@@ -214,6 +231,15 @@ impl<W: Write> Lines<'_, W> {
             }
             _ => self.out.write_all(line),
         }
+    }
+
+    /// Writes what is held: a line followed it.
+    fn release(&mut self) -> std::io::Result<()> {
+        if self.held.is_empty() {
+            return Ok(());
+        }
+        let held = std::mem::take(&mut self.held);
+        self.out.write_all(&held)
     }
 
     /// The file's end: its last line, which may lack its line end, and what is held.
