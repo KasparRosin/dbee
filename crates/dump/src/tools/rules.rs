@@ -92,7 +92,9 @@ pub enum Need {
     /// archive needs no such minor: it holds no psql script, and `pg_restore` reads it. A plain
     /// file is imported only by a `psql` whose help lists `\restrict` ([`Need::Import`]).
     PgPlainExport { server: Version },
-    /// Importing a Postgres custom-format archive: only `pg_restore`, which never connects.
+    /// Importing a Postgres custom-format archive: `pg_restore`, which never connects, writes it as
+    /// a script that the `psql` beside it ([`Found::client`]) runs, a `psql` as [`Need::Import`]
+    /// takes one.
     PgImport { archive: ArchiveFormat },
     /// Importing a plain dump into a `family` server at `server`: the family's client found beside
     /// a dump tool ([`Found::client`]), of the server's family, whose help lists the switch that
@@ -309,6 +311,10 @@ fn misfit(found: &Found, need: &Need) -> Option<Misfit> {
             _ => None,
         },
         Need::PgImport { archive } if !reads(r.version.major, *archive) => Some(Misfit::CannotReadArchive(*archive)),
+        Need::PgImport { .. } => match found.client() {
+            Some(client) => client.misfit(ToolFamily::Postgres),
+            None => Some(Misfit::NoClient("psql".into())),
+        },
         _ => None,
     }
 }

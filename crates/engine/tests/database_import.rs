@@ -172,9 +172,10 @@ fn inspect_each_kind() {
     assert_eq!((f["kind"].clone(), f["complete"].clone(), f["madeBy"].clone(), f["fits"].clone()), (json!("sql"), Json::Null, Json::Null, json!(true)), "{f}");
 }
 
-/// The inspection names the client an import of the file into this connection runs, as
-/// `database.findTools` names a tool: `pg_restore` for an archive, `psql` for a plain dump and for
-/// SQL no known tool made; none for dbee's rows or another engine's dump, which do not fit.
+/// The inspection names the clients an import of the file into this connection runs, as
+/// `database.findTools` names a tool: `pg_restore and psql` for an archive (the set is looked for
+/// by its `pg_restore`), `psql` for a plain dump and for SQL no known tool made; none for dbee's
+/// rows or another engine's dump, which do not fit.
 #[test]
 fn the_client_an_import_runs_is_named() {
     require_testdb!();
@@ -185,11 +186,11 @@ fn the_client_an_import_runs_is_named() {
     export(&mut s, &plain, json!({ "format": "sql" }));
     let hand = file(&s, "hand.sql");
     std::fs::write(&hand, "CREATE TABLE t (a int);\n").unwrap();
-    for (path, tool) in [(&archive, "pg_restore"), (&plain, "psql"), (&hand, "psql")] {
+    for (path, tool, chosen) in [(&archive, "pg_restore", "pg_restore and psql"), (&plain, "psql", "psql"), (&hand, "psql", "psql")] {
         let f = facts(&mut s, path);
         assert_eq!(
             (&f["fits"], &f["tool"]["family"], &f["tool"]["needs"]["tool"], &f["tool"]["chosen"]["tool"]),
-            (&json!(true), &json!("postgres"), &json!(tool), &json!(tool)),
+            (&json!(true), &json!("postgres"), &json!(tool), &json!(chosen)),
             "{}: {f}",
             path.display()
         );
@@ -448,27 +449,87 @@ fn restore_into_a_new_database_pgnew() {
     assert_eq!(s.inspect()["lastTransfer"]["database"], json!(name));
 }
 
-/// A plain dump of the newest server into a new database on PostgreSQL 14: psql runs it as
-/// written and stops at the first setting 14 does not know (`transaction_timeout`, which pg_dump
-/// 17 and newer write), named by the file's own line; nothing is left. The inspection says first
-/// that the file comes from a newer server.
+/// A plain dump of the newest server into a new database on PostgreSQL 14: the inspection says
+/// first that the file comes from a newer server; dbee leaves out the line `SET
+/// transaction_timeout = 0;` of its head, which 14 refuses, and the file loads.
 #[test]
 fn dump_from_18_into_a_new_database_on_pg14() {
     require_testdb!();
-    let mut new = on(pgnew());
+    let setup = ["CREATE TABLE t (a int, b text)".to_owned(), "INSERT INTO t SELECT g, 'r' || g FROM generate_series(1, 50) g".to_owned()];
+    let (mut new, _src, _gone) = source_database(pgnew(), &setup);
     let path = file(&new, "from-new.sql");
     export(&mut new, &path, json!({ "format": "sql" }));
+    assert!(std::fs::read_to_string(&path).unwrap().lines().any(|l| l == "SET transaction_timeout = 0;"));
     let server = pg14();
     let mut s = on(server);
     assert!(facts(&mut s, &path).get("olderTarget").is_some());
     let (name, _one, _drop) = new_database(server);
-    let e = import_err(&mut s, json!({ "path": path, "name": name }));
-    assert_eq!(e.code(), "toolFailed", "{e} {}", e.data());
-    let text = std::fs::read_to_string(&path).unwrap();
-    let line = text.lines().position(|l| l.starts_with("SET transaction_timeout")).unwrap() + 1;
-    let want = format!("psql:<stdin>:{line}: ERROR:  unrecognized configuration parameter \"transaction_timeout\"");
-    assert_eq!(e.data()["firstLine"], json!(want), "{}", e.data());
-    assert_eq!(ours(server), Vec::<String>::new());
+    import(&mut s, json!({ "path": path, "name": name })).unwrap_or_else(|e| panic!("{e} [{}] {}", e.code(), e.data()));
+    assert_eq!(psql_on(server, &name, "SELECT count(*) || '/' || sum(a) FROM public.t"), "50/1275");
+}
+
+/// What the newest pg_dump writes of a PostgreSQL 14 database, plain and as an archive, loads
+/// whole into a new database on 14 by the newest psql (and pg_restore): tables with a generated
+/// column, a partitioned table, a materialized view, a sequence at its value, a large object.
+#[test]
+fn the_newest_pg_dump_s_files_of_a_pg14_database_load_on_pg14() {
+    require_testdb!();
+    let server = pg14();
+    let setup = [
+        "CREATE TABLE t (a int PRIMARY KEY, b bytea, j jsonb, g int GENERATED ALWAYS AS (a * 2) STORED)",
+        "INSERT INTO t (a, b, j) SELECT x, '\\x00ff', jsonb_build_object('x', x) FROM generate_series(1, 50) x",
+        "CREATE TABLE p (k int, v text) PARTITION BY RANGE (k)",
+        "CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (0) TO (100)",
+        "INSERT INTO p VALUES (1, 'one')",
+        "CREATE MATERIALIZED VIEW m AS SELECT a, g FROM t",
+        "CREATE SEQUENCE s",
+        "SELECT setval('s', 42)",
+        "SELECT lo_from_bytea(0, 'large')",
+    ]
+    .map(String::from);
+    let (s0, src, _gone) = source_database(server, &setup);
+    drop(s0);
+    let mut s = on(server);
+    let whole = whole_of(server, &src);
+    let large = "SELECT count(*) FROM pg_largeobject_metadata";
+    for (name, args) in [("newest.sql", &[][..]), ("newest.dump", &["-Fc"][..])] {
+        let path = file(&s, name);
+        pg_dump_newest(server, &src, &path, args);
+        let (new, _one, _drop) = new_database(server);
+        import(&mut s, json!({ "path": path, "name": new })).unwrap_or_else(|e| panic!("{name}: {e} [{}] {}", e.code(), e.data()));
+        assert_eq!(whole_of(server, &new), whole, "{name}");
+        assert_eq!(psql_on(server, &new, "SELECT count(*) || '/' || sum(g) FROM m"), "50/2550", "{name}");
+        assert_eq!(psql_on(server, &new, large), "1", "{name}");
+    }
+}
+
+/// An archive whose script fails half-way (with "Keep owners and grants", a table's owner is a
+/// role the server no longer has): psql stops at that statement, pg_restore is ended, and the new
+/// database, with the tables made before it, is dropped. The answer is `toolFailed` with psql's
+/// own line.
+#[test]
+fn a_failing_statement_half_way_through_an_archive_leaves_no_database() {
+    require_testdb!();
+    for server in [pg14(), pgnew()] {
+        let (role, _role) = reader(server);
+        let setup = [
+            "CREATE TABLE first (a int)".to_owned(),
+            "INSERT INTO first VALUES (1)".to_owned(),
+            "CREATE TABLE owned (a int)".to_owned(),
+            format!("ALTER TABLE owned OWNER TO \"{role}\""),
+        ];
+        let (mut s, src, _gone) = source_database(server, &setup);
+        let path = file(&s, &format!("gone-owner-{}.dump", server.name));
+        export(&mut s, &path, json!({ "format": "archive", "keepOwners": true }));
+        psql_on(server, &src, "ALTER TABLE owned OWNER TO CURRENT_USER");
+        dbee_testkit::psql(server, &format!("DROP ROLE \"{role}\"")).unwrap();
+        let (name, _one, _drop) = new_database(server);
+        let e = import_err(&mut s, json!({ "path": path, "name": name, "keepOwners": true }));
+        assert_eq!((e.code(), &e.data()["tool"]), ("toolFailed", &json!("psql")), "{}: {e} {}", server.name, e.data());
+        let first = e.data()["firstLine"].as_str().unwrap_or_default().to_owned();
+        assert!(first.contains(&format!("role \"{role}\" does not exist")), "{}: {first}", server.name);
+        assert_eq!(ours(server), Vec::<String>::new(), "{}", server.name);
+    }
 }
 
 /// A file cut short changes nothing: refused before anything runs, and no database is made.
@@ -543,8 +604,9 @@ fn a_gzipped_plain_dump_imports_into_a_new_database() {
     assert_eq!(psql_on(server, &name, q), psql_on(server, "dbee", q));
 }
 
-/// Through the test sshd: the new database is made, and psql (a plain file) and pg_restore (an
-/// archive) fill it through a loopback forward of the connection's tunnel.
+/// Through the test sshd: the new database is made, and psql fills it through a loopback forward
+/// of the connection's tunnel, from a plain file and from the script pg_restore writes of an
+/// archive.
 #[test]
 fn restore_into_a_new_database_through_the_sshd() {
     let db = require_testdb!();
@@ -558,7 +620,7 @@ fn restore_into_a_new_database_through_the_sshd() {
     };
     let id = save(&mut s, c, Some(pw()));
     open(&mut s, json!({ "id": id }));
-    for (format, tool) in [("sql", "psql"), ("archive", "pg_restore")] {
+    for (format, tool) in [("sql", "psql"), ("archive", "pg_restore and psql")] {
         let path = file(&s, &format!("tunnel.{format}"));
         export(&mut s, &path, json!({ "format": format }));
         let (name, _one, _drop) = new_database(server);
@@ -738,8 +800,10 @@ fn a_dbee_rows_file_is_named_as_dbee_s_and_fits_no_new_database() {
 
 // ---- an archive, restored by pg_restore ----------------------------------------------------------
 
-/// A whole archive of the seeded database into a new one: `pg_restore` restores it into the new
-/// database itself; every table and every row, and the result names the `pg_restore` that ran.
+/// A whole archive of the seeded database into a new one, by the newest tools: psql runs the
+/// script `pg_restore` writes of it; every table and every row, and the result names both. On
+/// PostgreSQL 14 the archive is `pg_dump` 14's (the export's choice), whose script `pg_restore`
+/// 17 and newer writes with `SET transaction_timeout = 0;`.
 #[test]
 fn an_archive_imports_into_a_new_database() {
     require_testdb!();
@@ -747,12 +811,14 @@ fn an_archive_imports_into_a_new_database() {
         let mut s = on(server);
         let path = file(&s, "whole.dump");
         export(&mut s, &path, json!({ "format": "archive" }));
+        let made_by = facts(&mut s, &path)["madeBy"]["version"].as_str().unwrap_or_default().to_owned();
+        assert!(made_by.starts_with(&format!("{}.", server.major())), "{}: {made_by}", server.name);
         let (name, _one, _drop) = new_database(server);
         let done = s
             .run_blocking("database.import", json!({ "path": path, "name": name }), T)
             .unwrap_or_else(|e| panic!("{}: {e} [{}] {}", server.name, e.code(), e.data()));
-        assert_eq!(done["tool"]["tool"], "pg_restore", "{done}");
-        assert!(done["tool"]["path"].as_str().unwrap().ends_with("pg_restore"), "{done}");
+        assert_eq!(done["tool"]["tool"], "pg_restore and psql", "{done}");
+        assert!(done["tool"]["path"].as_str().unwrap().ends_with("/pg_restore"), "{done}");
         assert_eq!((done.get("statements"), done.get("rows")), (None, None), "{done}");
         let tables = "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'shop' AND c.relkind IN ('r', 'p', 'v', 'm')";
         assert_eq!(psql_on(server, &name, tables), psql_on(server, "dbee", tables), "{}", server.name);
@@ -785,23 +851,28 @@ fn a_database_named_like_a_conninfo_is_a_name() {
     }
 }
 
-/// A folder of stub `pg_dump` and `pg_restore` 18.1, and with `psql_help` a stub `psql` 18.1 whose
-/// `--help…` prints it: each answers `--version` (and psql its help), and otherwise runs
-/// `script`; `pg_restore`'s mode is `restore_mode`. Each run's name and first argument go into
-/// `ran.log` there.
-fn stub_set(script: &str, restore_mode: u32, psql_help: Option<&str>) -> PathBuf {
+/// A stub psql's help, which lists `\restrict`, and its run: it copies its input into
+/// `input.log` beside it, and at the input's end writes `eof.log` there.
+const PSQL_READS: (&str, &str) =
+    ("  \\restrict RESTRICT_KEY  enter restricted mode with provided key", "d=\"$(dirname \"$0\")\"\ncat > \"$d/input.log\"\necho eof > \"$d/eof.log\"\n");
+
+/// A folder of stub `pg_dump` and `pg_restore` 18.1, and with `psql` a stub `psql` 18.1 whose
+/// `--help…` prints `psql.0`: each answers `--version` (and psql its help); otherwise psql runs
+/// `psql.1`, the others `script`; `pg_restore`'s mode is `restore_mode`. Each run's name and
+/// first argument go into `ran.log` there.
+fn stub_set(script: &str, restore_mode: u32, psql: Option<(&str, &str)>) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let dir = dbee_testkit::repo_root().join("target").join("engine-stubs").join(dbee_testkit::unique("restore"));
     std::fs::create_dir_all(&dir).unwrap();
     let log = dir.join("ran.log");
-    let tools: &[&str] = if psql_help.is_some() { &["pg_dump", "pg_restore", "psql"] } else { &["pg_dump", "pg_restore"] };
+    let tools: &[&str] = if psql.is_some() { &["pg_dump", "pg_restore", "psql"] } else { &["pg_dump", "pg_restore"] };
     for tool in tools {
-        let help = match psql_help {
-            Some(help) if *tool == "psql" => format!("case \"$1\" in --help*) printf '%s\\n' '{help}'; exit 0;; esac\n"),
-            _ => String::new(),
+        let run = match psql {
+            Some((help, run)) if *tool == "psql" => format!("case \"$1\" in --help*) printf '%s\\n' '{help}'; exit 0;; esac\n{run}"),
+            _ => script.to_owned(),
         };
         let body = format!(
-            "#!/bin/sh\necho \"$0 $1\" >> '{}'\nif [ \"$1\" = --version ]; then echo '{tool} (PostgreSQL) 18.1'; exit 0; fi\n{help}{script}",
+            "#!/bin/sh\necho \"$0 $1\" >> '{}'\nif [ \"$1\" = --version ]; then echo '{tool} (PostgreSQL) 18.1'; exit 0; fi\n{run}",
             log.display()
         );
         let part = dir.join(format!("{tool}.part"));
@@ -832,39 +903,48 @@ fn with_stub_tools(server: &'static Server, tools: PathBuf) -> (TestSession, Pat
     (s, path, home)
 }
 
-/// A `pg_restore` that fails: the import answers `toolFailed` with the tool's first error line,
-/// and the new database is gone. It was told to restore into the new database itself, in one
-/// transaction its first error ends, without owners and grants, the archive named last by its
-/// absolute path; its environment is built from nothing but the password file's name.
+/// A `pg_restore` that dies half-way, after a part of its script: psql, which got that part, is
+/// ended before its input closes (it never sees the input's end, at which it would commit), the
+/// import answers `toolFailed` with pg_restore's first error line, and the new database is gone.
+/// pg_restore was told to write the archive's script on its output, without owners and grants,
+/// the archive named last by its absolute path; it connects nowhere: no password file, and an
+/// environment built from nothing.
 #[test]
 fn a_failing_pg_restore_commits_nothing() {
     require_testdb!();
     let server = pg14();
-    let script = "d=\"$(dirname \"$0\")\"\nenv > \"$d/env.log\"\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done > \"$d/args.log\"\necho 'pg_restore: error: could not execute query: ERROR:  relation \"made\" already exists' >&2\nexit 1\n";
-    let tools = stub_set(script, 0o755, None);
+    let script = "d=\"$(dirname \"$0\")\"\nenv > \"$d/env.log\"\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done > \"$d/args.log\"\necho 'CREATE TABLE public.half (a int);'\necho 'pg_restore: error: could not read from input file: end of file' >&2\nexit 1\n";
+    let tools = stub_set(script, 0o755, Some(PSQL_READS));
     let (mut s, path, _home) = with_stub_tools(server, tools.clone());
     let (name, _one, _drop) = new_database(server);
     let e = import_err(&mut s, json!({ "path": path, "name": name }));
     assert_eq!(e.code(), "toolFailed", "{e} {}", e.data());
     assert_eq!((&e.data()["tool"], &e.data()["exit"]), (&json!("pg_restore"), &json!(1)), "{}", e.data());
-    assert!(e.data()["firstLine"].as_str().unwrap().contains("already exists"), "{}", e.data());
+    assert!(e.data()["firstLine"].as_str().unwrap().contains("end of file"), "{}", e.data());
     assert_eq!(ours(server), Vec::<String>::new(), "the new database was dropped");
+    // psql got dbee's `\restrict` and the part, and was ended before its input's end.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let input = loop {
+        let input = std::fs::read_to_string(tools.join("input.log")).unwrap_or_default();
+        if input.contains("CREATE TABLE public.half") || std::time::Instant::now() > deadline {
+            break input;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    assert!(input.starts_with("\\restrict ") && input.ends_with("CREATE TABLE public.half (a int);\n"), "{input}");
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert!(!tools.join("eof.log").exists(), "psql saw its input's end");
     let args = std::fs::read_to_string(tools.join("args.log")).unwrap();
     let args: Vec<&str> = args.lines().collect();
-    assert_eq!(args.first(), Some(&"--no-password"), "{args:?}");
-    assert!(args.get(1).is_some_and(|a| a.starts_with("--dbname=") && a.contains(&format!("dbname='{name}'"))), "{args:?}");
-    let rest: Vec<String> = args.iter().skip(2).map(|a| (*a).to_owned()).collect();
-    let want = ["--single-transaction", "--exit-on-error", "--verbose", "--no-owner", "--no-acl"].map(String::from);
-    assert_eq!(rest[..5], want, "{args:?}");
-    assert_eq!(rest.get(5..), Some(&[path.display().to_string()][..]), "{args:?}");
-    // pg_restore runs with an environment built from nothing: no PG… variable but the password
-    // file's, no HOME, no PATH (the shell running the stub adds its own PWD, and perhaps SHLVL
-    // and `_`).
+    let path = path.display().to_string();
+    assert_eq!(args, ["--verbose", "--no-owner", "--no-acl", "--file=-", path.as_str()], "{args:?}");
+    // pg_restore runs with an environment built from nothing: no PG… variable, no HOME, no PATH
+    // (the shell running the stub adds its own PWD, and perhaps SHLVL and `_`).
     let env = std::fs::read_to_string(tools.join("env.log")).unwrap();
     let mut names: Vec<&str> =
         env.lines().filter_map(|l| l.split_once('=').map(|(n, _)| n)).filter(|n| !matches!(*n, "PWD" | "OLDPWD" | "SHLVL" | "_")).collect();
     names.sort_unstable();
-    assert_eq!(names, ["LANG", "LC_ALL", "PGPASSFILE"], "{env}");
+    assert_eq!(names, ["LANG", "LC_ALL"], "{env}");
 }
 
 /// A cancel while `pg_restore` still runs: the tool is stopped, the new database dropped, and the
@@ -873,7 +953,7 @@ fn a_failing_pg_restore_commits_nothing() {
 fn a_cancel_during_pg_restore_answers_cancelled() {
     require_testdb!();
     let server = pg14();
-    let (mut s, path, _home) = with_stub_tools(server, stub_set("exec sleep 60\n", 0o755, None));
+    let (mut s, path, _home) = with_stub_tools(server, stub_set("exec sleep 60\n", 0o755, Some(PSQL_READS)));
     let (name, _one, _drop) = new_database(server);
     let job = match s.execute("database.import", json!({ "path": path, "name": name })) {
         Ok(dbee_engine::Outcome::Started(job)) => job,
@@ -901,7 +981,7 @@ fn a_cancel_during_pg_restore_answers_cancelled() {
 fn an_archive_named_by_a_relative_path_never_reaches_pg_restore() {
     require_testdb!();
     let server = pg14();
-    let tools = stub_set("echo ran >> \"$(dirname \"$0\")/restore.log\"\nexit 1\n", 0o755, None);
+    let tools = stub_set("echo ran >> \"$(dirname \"$0\")/restore.log\"\nexit 1\n", 0o755, Some(PSQL_READS));
     let mut s = on(server);
     let real = file(&s, "real.dump");
     export(&mut s, &real, json!({ "format": "archive" }));
@@ -934,7 +1014,7 @@ fn an_archive_named_by_a_relative_path_never_reaches_pg_restore() {
 fn a_pg_restore_writable_by_others_is_not_run() {
     require_testdb!();
     let server = pg14();
-    let tools = stub_set("exit 1\n", 0o757, None);
+    let tools = stub_set("exit 1\n", 0o757, Some(PSQL_READS));
     let (mut s, path, _home) = with_stub_tools(server, tools.clone());
     let (name, _one, _drop) = new_database(server);
     let e = import_err(&mut s, json!({ "path": path, "name": name }));
@@ -957,7 +1037,7 @@ fn an_older_pg_restore_beside_a_newer_pg_dump_fails_in_its_own_words() {
     let server = pgnew();
     let set = found_major(&search(&ToolEnv::of_this_machine(Vec::new(), Vec::new()), ToolFamily::Postgres), ToolFamily::Postgres, 14);
     let set = require_tool!(set, "pg_restore 14");
-    let tools = stub_set("exit 1\n", 0o755, None);
+    let tools = stub_set("exit 1\n", 0o755, Some(PSQL_READS));
     std::fs::remove_file(tools.join("pg_restore")).unwrap();
     // A copy: an isolated run takes only tools that lie in its own folders.
     std::fs::copy(set.restore_program().unwrap(), tools.join("pg_restore")).unwrap();
@@ -1345,7 +1425,7 @@ fn a_new_database_a_failed_import_could_not_drop_is_named() {
     let archive = home.home.join("left.dump");
     pg_dump_args(server, &src, &archive, &["-Fc"]);
     let script = "d=\"$(dirname \"$0\")\"\ni=0\nwhile [ ! -e \"$d/go\" ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i+1)); done\necho 'pg_restore: error: bad block' >&2\nexit 1\n";
-    let tools = stub_set(script, 0o755, None);
+    let tools = stub_set(script, 0o755, Some(PSQL_READS));
     let mut s = stub_session(server, &src, tools.clone(), &home);
     let (name, _one, _drop) = new_database(server);
     let job = started(&mut s, json!({ "path": archive, "name": name }));
@@ -1473,9 +1553,9 @@ fn into_new_databases(s: &mut TestSession, server: &'static Server, path: &Path,
 
 /// A database made on PostgreSQL 14, whose schema `public` everyone may use and create in, dumped
 /// by the newest pg_dump, which writes PUBLIC's rights on `public` as a pair (a REVOKE from PUBLIC
-/// and a GRANT to PUBLIC). The archive goes in as [`into_new_databases`] says; the plain file's
-/// pair and its REVOKE on the function run as written, so the new database has the source's
-/// rights.
+/// and a GRANT to PUBLIC), and `SET transaction_timeout = 0;` in its head, which dbee leaves out
+/// for 14. The archive goes in as [`into_new_databases`] says; the plain file's pair and its
+/// REVOKE on the function run as written, so the new database has the source's rights.
 #[test]
 fn rights_of_public_on_public_from_the_newest_pg_dump_on_pg14() {
     require_testdb!();
@@ -1492,6 +1572,7 @@ fn rights_of_public_on_public_from_the_newest_pg_dump_on_pg14() {
     pg_dump_newest(server, &src, &plain, &[]);
     let text = std::fs::read_to_string(&plain).unwrap();
     assert!(text.contains("ON SCHEMA public FROM PUBLIC;") && text.contains("ON SCHEMA public TO PUBLIC;"), "no pair in {text}");
+    assert!(text.lines().any(|l| l == "SET transaction_timeout = 0;"), "{text}");
     let (new, _one, _drop) = new_database(server);
     import(&mut s, json!({ "path": plain, "name": new })).unwrap_or_else(|e| panic!("{e} [{}] {}", e.code(), e.data()));
     assert_eq!(schema_rights_of(server, &new, &role), source);
@@ -1619,24 +1700,35 @@ fn restrict_lines_inside_copy_data_load_as_data() {
 }
 
 /// A psql whose help does not list `\restrict` (older than PostgreSQL's August 2025 releases) is
-/// listed with `clientTooOld` and never run on a file: the import answers that no usable psql
-/// was found, says why, and makes no database.
+/// listed with `clientTooOld` and never run: on a plain file, and on an archive, whose script it
+/// would run; a set without a psql beside its pg_restore is listed with `noClient` for an
+/// archive. Each import answers that no usable tool was found, says why, runs no tool on the
+/// file and makes no database.
 #[test]
 fn a_psql_without_restrict_is_listed_not_run() {
     require_testdb!();
     let server = pg14();
-    let tools = stub_set("echo ran >> \"$(dirname \"$0\")/file.log\"\nexit 0\n", 0o755, Some("  \\q                     quit psql"));
+    let ran = "echo ran >> \"$(dirname \"$0\")/file.log\"\nexit 0\n";
+    let too_old = stub_set(ran, 0o755, Some(("  \\q                     quit psql", ran)));
     let home = dbee_testkit::temp_home(None, None);
     let path = home.home.join("plain.sql");
     std::fs::write(&path, format!("{PG_HEAD}CREATE TABLE public.t (a int);\n{PG_END}")).unwrap();
-    let mut s = stub_session(server, "dbee", tools.clone(), &home);
+    let archive = home.home.join("whole.dump");
+    pg_dump_args(server, "dbee", &archive, &["-Fc"]);
+    let mut s = stub_session(server, "dbee", too_old.clone(), &home);
     let (name, _one, _drop) = new_database(server);
     let e = import_err(&mut s, json!({ "path": path, "name": name }));
     assert_eq!(e.code(), "toolMissing", "{e} {}", e.data());
     assert!(e.to_string().starts_with("No psql "), "{e}");
     let data = e.data().to_string();
     assert!(data.contains("clientTooOld") && data.contains("this psql cannot turn off its own commands"), "{data}");
-    assert!(!tools.join("file.log").exists(), "a tool ran on the file");
+    for (tools, code) in [(too_old, "clientTooOld"), (stub_set(ran, 0o755, None), "noClient")] {
+        let mut s = stub_session(server, "dbee", tools.clone(), &home);
+        let e = import_err(&mut s, json!({ "path": archive, "name": name }));
+        assert_eq!(e.code(), "toolMissing", "{code}: {e} {}", e.data());
+        assert!(e.data().to_string().contains(code), "{code}: {}", e.data());
+        assert!(!tools.join("file.log").exists(), "{code}: a tool ran on the file");
+    }
     assert_eq!(ours(server), Vec::<String>::new());
 }
 

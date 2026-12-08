@@ -173,7 +173,8 @@ fn facts_of(read: &Inspected, to: Option<&For>, tool: Option<super::ToolState>, 
 }
 
 /// `ask` (a connection's export search) as the search for the client an import of `read` runs:
-/// `pg_restore` for a PostgreSQL archive (the set that reads its format), `psql` for a plain
+/// `pg_restore` and the `psql` beside it for a PostgreSQL archive (the set that reads its format
+/// and has a `psql` that may run its script), `psql` for a plain
 /// PostgreSQL dump, the connection's family's client for a MySQL or MariaDB dump, and the
 /// connection's client for SQL no known tool made; `None` for dbee's rows and for a file of
 /// another engine, which no client of this connection imports.
@@ -189,12 +190,16 @@ pub(super) fn import_ask(mut ask: tools::Ask, read: &Inspected) -> Option<tools:
     Some(ask)
 }
 
+/// The tools an archive's import runs, as its tool state and its answer name them.
+pub(super) const RESTORE_AND_PSQL: &str = "pg_restore and psql";
+
 /// `state` as an archive's import names its tools: a PostgreSQL set is found by its `pg_dump`,
-/// and the import runs the set's `pg_restore`.
+/// and the import runs the set's `pg_restore` and the `psql` beside it (the chosen tool, named
+/// [`RESTORE_AND_PSQL`], with `pg_restore`'s path).
 pub(super) fn restore_named(state: &mut super::ToolState) {
     let restore = |path: &str| path.strip_suffix("pg_dump").map_or_else(|| path.to_owned(), |dir| format!("{dir}pg_restore"));
     if let Some(c) = state.chosen.as_mut() {
-        c.tool = "pg_restore".into();
+        c.tool = RESTORE_AND_PSQL.into();
         c.path = restore(&c.path);
     }
     for f in &mut state.found {

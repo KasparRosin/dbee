@@ -1,17 +1,19 @@
-//! `database.import` into a new PostgreSQL database by PostgreSQL's own clients. A plain file is
-//! run by `psql`, whose input dbee writes behind a `\restrict` of its own
-//! ([`dbee_dump::restrict`]): psql runs none of the file's backslash commands, stops at its first
-//! error and runs the whole file in one transaction. An archive is restored by `pg_restore`
-//! straight into the new database, in one transaction, stopping at its first error, with only
-//! the picked tables' entries when tables are picked (`--use-list`). Both connect as the export's
-//! `pg_dump` does: the connection's TLS, the password in a file of the run's private folder, and
-//! through SSH a loopback forward that serves the client's process only.
+//! `database.import` into a new PostgreSQL database by PostgreSQL's own clients: `psql` runs
+//! the dump, with input dbee writes behind a `\restrict` of its own ([`dbee_dump::restrict`]):
+//! psql runs none of the dump's backslash commands, stops at its first error and runs the whole
+//! dump in one transaction. A plain file is that input; an archive is turned into it by
+//! `pg_restore --file=-`, which connects nowhere, with only the picked tables' entries when
+//! tables are picked (`--use-list`). psql connects as the export's `pg_dump` does: the
+//! connection's TLS, the password in a file of the run's private folder, and through SSH a
+//! loopback forward that serves psql's process only.
 //!
 //! The new database is made first (from `template0`), from a connection of dbee's own to the
 //! server, and dropped again, with any session still in it, when the import fails or is
 //! cancelled: a failed import leaves nothing behind.
 
+use std::io::Read;
 use std::path::PathBuf;
+use std::process::ChildStdin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
@@ -25,7 +27,7 @@ use dbee_dump::exec::ExecError;
 use dbee_dump::inspect::{self, Inspected, Kind};
 use dbee_dump::pick::Picked;
 use dbee_dump::restrict::{self, InputError};
-use dbee_dump::run::{self as tool_run, Cause, Ended};
+use dbee_dump::run::{self as tool_run, Canceller, Cause, Ended, RunError};
 use dbee_dump::secrets::RunDir;
 use dbee_dump::tls::{TlsInput, ToolTls, Via, tls_plan};
 use dbee_dump::tools::{Found, Need, ToolFamily, Version, search};
@@ -164,7 +166,12 @@ async fn run(plan: NewDatabase, control: SideConnect, job: u64, stop: &Stop, pro
         database: &plan.name,
         application_name: &name,
     };
-    let (cmd, chosen) = if archive {
+    // psql runs the plain file, or the script pg_restore writes of the archive (which connects
+    // nowhere).
+    let program = tool.client().map(|c| c.program().to_path_buf()).ok_or_else(|| internal("the PostgreSQL set has no psql"))?;
+    let mut psql = ToolCommand::new(program, &run);
+    psql_args(&mut psql).and_then(|()| connect(&mut psql, &run, &target, &plan.password, &libpq)).map_err(super::export::command_failed)?;
+    let (source, chosen) = if archive {
         if !plan.path.is_absolute() {
             return Err(crate::cmd::bad("the archive must be named by an absolute path").into());
         }
@@ -179,24 +186,24 @@ async fn run(plan: NewDatabase, control: SideConnect, job: u64, stop: &Stop, pro
             None => None,
         };
         let mut cmd = ToolCommand::new(program, &run);
-        connect(&mut cmd, &run, &target, &plan.password, &libpq)
-            .and_then(|()| restore_args(&mut cmd, &plan.path, plan.keep_owners, list.as_deref()))
-            .map_err(super::export::command_failed)?;
-        let chosen = ToolChosen { tool: "pg_restore".into(), path: tool.path_of("pg_restore").display().to_string(), ..tools::chosen_of(&tool) };
+        restore_args(&mut cmd, &plan.path, plan.keep_owners, list.as_deref()).map_err(super::export::command_failed)?;
+        let chosen =
+            ToolChosen { tool: super::inspect::RESTORE_AND_PSQL.into(), path: tool.path_of("pg_restore").display().to_string(), ..tools::chosen_of(&tool) };
         progress.set_items_total(Some(match &picked {
             Some(p) => p.list.lines().filter(|l| !l.trim().is_empty() && !l.starts_with(';')).count() as u64,
             None => facts.counts.map_or(0, |c| c.entries),
         }));
-        (cmd, chosen)
+        (Source::Restore(cmd), chosen)
     } else {
-        let program = tool.client().map(|c| c.program().to_path_buf()).ok_or_else(|| internal("the PostgreSQL set has no psql"))?;
-        let mut cmd = ToolCommand::new(program, &run);
-        psql_args(&mut cmd).and_then(|()| connect(&mut cmd, &run, &target, &plan.password, &libpq)).map_err(super::export::command_failed)?;
         let chosen = tools::chosen_for(&tool, &ask.need).ok_or_else(|| internal("the PostgreSQL set has no psql"))?;
-        (cmd, chosen)
+        (Source::File(plan.path.clone()), chosen)
     };
-    let shown = cmd.shown();
-    let feed = if archive { None } else { Some((plan.path.clone(), restrict::new_key().map_err(internal)?, plan.server.major)) };
+    let shown = psql.shown();
+    let restore_shown = match &source {
+        Source::Restore(cmd) => cmd.shown(),
+        Source::File(_) => String::new(),
+    };
+    let key = restrict::new_key().map_err(internal)?;
 
     let control = control.open(Purpose::Browse, stop).await.map_err(|e| db_failed(&e.into_db_error()))?;
     // The name holds no NUL (`check_name`), the one thing the quoting refuses.
@@ -204,7 +211,7 @@ async fn run(plan: NewDatabase, control: SideConnect, job: u64, stop: &Stop, pro
     // From `template0`, as a restore wants: `template1` may hold objects and settings of its own.
     // A name already taken fails here, before anything of the file runs.
     control.run_untyped(&format!("CREATE DATABASE {quoted} TEMPLATE template0"), QUERY_LIMITS).await.map_err(|e| db_failed(&e))?;
-    let ran = run_client(cmd, feed, stop, progress, |pid| {
+    let ran = run_client(psql, source, &key, plan.server.major, stop, progress, |pid| {
         if let Some(forward) = &forward {
             forward.admit_only(pid);
         }
@@ -213,24 +220,34 @@ async fn run(plan: NewDatabase, control: SideConnect, job: u64, stop: &Stop, pro
     // Why the SSH server did not carry the connection, if it did not: the client says only that
     // its connection closed.
     let refused = forward.as_ref().and_then(dbee_ssh::Forward::error);
-    // The client has ended: the forward and the password file go now, whatever the outcome.
+    // The clients have ended: the forward and the password file go now, whatever the outcome.
     drop(forward);
     drop(run);
-    let outcome = ran.and_then(|(ended, fed)| {
-        log::info!("{} ended: {:?} after {} ms", ended.tool, ended.exit, ended.elapsed.as_millis());
+    let outcome = ran.and_then(|Ran { psql, restore, fed }| {
+        log::info!("{} ended: {:?} after {} ms", psql.tool, psql.exit, psql.elapsed.as_millis());
         if stop.is_set() {
             return Err(cancelled().into());
         }
-        if let Some(Err(InputError::Read(os))) = &fed {
-            return Err(read_failed(plan.path.clone(), os.clone()).into());
+        // pg_restore failed by itself, not ended by dbee after psql failed: its own words.
+        if let Some(restore) = &restore {
+            let restore = restore.as_ref().map_err(|e| Failed::from(crate::cmd::bad(e.to_string())))?;
+            if !restore.success() && !restore.cancelled {
+                return Err(super::export::tool_failed(restore, restore_shown.clone()));
+            }
         }
-        if !ended.success() {
-            return Err(match refused {
-                Some(e) => Failed::from(super::export::forward_refused(&plan.config.host, plan.config.port, &e.to_string())),
-                None => super::export::tool_failed(&ended, shown.clone()),
+        if let Err(InputError::Read(os)) = &fed {
+            return Err(match restore {
+                None => read_failed(plan.path.clone(), os.clone()).into(),
+                Some(_) => internal(format!("pg_restore's output could not be read: {os}")).into(),
             });
         }
-        if let Some(Err(e)) = &fed {
+        if !psql.success() {
+            return Err(match refused {
+                Some(e) => Failed::from(super::export::forward_refused(&plan.config.host, plan.config.port, &e.to_string())),
+                None => super::export::tool_failed(&psql, shown.clone()),
+            });
+        }
+        if let Err(e) = &fed {
             return Err(internal(format!("psql ended before it read the whole file: {e}")).into());
         }
         Ok(())
@@ -259,52 +276,80 @@ async fn run(plan: NewDatabase, control: SideConnect, job: u64, stop: &Stop, pro
     }))
 }
 
-/// Starts the client `cmd`, tells `admit` its process id (the one process the forward then
-/// serves), writes its input from `feed` (the plain file and the key, for psql) on a thread of
-/// its own, counts a `pg_restore`'s entries from its lines, and waits for it. A stop ends it.
-/// Gives how it ended and, for psql, what the writing of its input came to.
+/// What psql reads, through dbee's writer ([`restrict`]).
+enum Source {
+    /// The plain file.
+    File(PathBuf),
+    /// The script `pg_restore`, started from this command, writes of the archive.
+    Restore(ToolCommand),
+}
+
+/// How the clients ended.
+struct Ran {
+    psql: Ended,
+    /// `pg_restore`'s end, for an archive.
+    restore: Option<Result<Ended, RunError>>,
+    /// What the writing of psql's input came to.
+    fed: Result<(), InputError>,
+}
+
+/// The writing of psql's input, on a thread of its own.
+struct Fed {
+    result: Result<(), InputError>,
+    /// psql's input, kept open when psql was ended before it: it closes after psql's end.
+    stdin: Option<ChildStdin>,
+    restore: Option<Result<Ended, RunError>>,
+}
+
+/// Starts `psql` and tells `admit` its process id (the one process the forward then serves); for
+/// an archive starts `pg_restore` too. A thread writes psql's input from `source` behind `key`
+/// for a server of `server_major` ([`restrict`]). At the end of its input psql commits, so when
+/// the input cannot be had whole (the file cannot be read, `pg_restore` fails) psql is ended
+/// before its input closes; when psql fails, `pg_restore` is ended; a stop ends both. Progress:
+/// the file's bytes read, or `pg_restore`'s entries.
 async fn run_client(
-    cmd: ToolCommand,
-    feed: Option<(PathBuf, String, u32)>,
+    psql: ToolCommand,
+    source: Source,
+    key: &str,
+    server_major: u32,
     stop: &Stop,
     progress: &Arc<Progress>,
     admit: impl FnOnce(u32),
-) -> Result<(Ended, Option<Result<(), InputError>>), Failed> {
-    let counted = Arc::clone(progress);
-    let on_line: tool_run::OnLine = Box::new(move |line: &str| {
-        if let Some(entry) = restore_progress(line) {
-            let done = counted.items_done.load(Ordering::Relaxed).saturating_add(1);
-            counted.items_done.store(counted.items_total().map_or(done, |total| done.min(total)), Ordering::Relaxed);
-            counted.set_object(Some(entry));
+) -> Result<Ran, Failed> {
+    let start = |cmd: ToolCommand, on_line: Option<tool_run::OnLine>| {
+        tool_run::start(cmd, tool_run::Limits::default(), on_line).map_err(|e| Failed::from(crate::cmd::bad(e.to_string())))
+    };
+    let mut psql = start(psql, None)?;
+    admit(psql.pid());
+    let feed = match source {
+        Source::File(path) => Feed::File(path),
+        Source::Restore(cmd) => {
+            let counted = Arc::clone(progress);
+            let on_line: tool_run::OnLine = Box::new(move |line: &str| {
+                if let Some(entry) = restore_progress(line) {
+                    let done = counted.items_done.load(Ordering::Relaxed).saturating_add(1);
+                    counted.items_done.store(counted.items_total().map_or(done, |total| done.min(total)), Ordering::Relaxed);
+                    counted.set_object(Some(entry));
+                }
+            });
+            // A pg_restore that does not start drops psql here, which kills it before its
+            // input, still its own, closes.
+            Feed::Restore(start(cmd, Some(on_line))?)
         }
-    });
-    let on_line = if feed.is_none() { Some(on_line) } else { None };
-    let mut running = tool_run::start(cmd, tool_run::Limits::default(), on_line).map_err(|e| Failed::from(crate::cmd::bad(e.to_string())))?;
-    admit(running.pid());
-    let canceller = running.canceller();
+    };
+    let restore_stop = match &feed {
+        Feed::Restore(r) => Some(r.canceller()),
+        Feed::File(_) => None,
+    };
+    let psql_stop = psql.canceller();
+    let stdin = psql.take_stdin();
     let quit = Arc::new(AtomicBool::new(false));
     let read = Arc::new(AtomicU64::new(0));
-    let writing = feed.map(|(path, key, server_major)| {
-        let stdin = running.take_stdin();
-        let (quit, read, canceller) = (Arc::clone(&quit), Arc::clone(&read), canceller.clone());
-        tokio::task::spawn_blocking(move || {
-            let Some(mut stdin) = stdin else {
-                canceller.cancel();
-                return (Err(InputError::Write(std::io::Error::other("psql's input could not be opened"))), None);
-            };
-            match restrict::write_input(&path, &key, server_major, &mut stdin, &read, &quit) {
-                // The end of its input: psql runs what is left and commits.
-                Ok(()) => (Ok(()), None),
-                // At the end of its input psql would commit what it read: it is ended first, and
-                // its input stays open until then.
-                Err(e) => {
-                    canceller.cancel();
-                    (Err(e), Some(stdin))
-                }
-            }
-        })
-    });
-    let mut wait = std::pin::pin!(tokio::task::spawn_blocking(move || running.wait()));
+    let writing = {
+        let (key, quit, read, psql_stop) = (key.to_owned(), Arc::clone(&quit), Arc::clone(&read), psql_stop.clone());
+        tokio::task::spawn_blocking(move || write_feed(feed, stdin, &key, server_major, &read, &quit, &psql_stop))
+    };
+    let mut wait = std::pin::pin!(tokio::task::spawn_blocking(move || psql.wait()));
     let mut stopping = false;
     let ended = loop {
         tokio::select! {
@@ -313,24 +358,69 @@ async fn run_client(
                 stopping = true;
                 progress.set_step(Some(Step::Cleaning));
                 quit.store(true, Ordering::Relaxed);
-                canceller.cancel();
+                psql_stop.cancel();
+                if let Some(r) = &restore_stop {
+                    r.cancel();
+                }
             }
             () = tokio::time::sleep(Duration::from_millis(100)) => {
                 progress.bytes.store(read.load(Ordering::Relaxed), Ordering::Relaxed);
             }
         }
     };
-    let fed = match writing {
-        Some(w) => {
-            let (fed, stdin) = w.await.map_err(|e| Failed::from(internal(e.to_string())))?;
-            drop(stdin);
-            Some(fed)
+    let ended = ended.map_err(|e| Failed::from(internal(e.to_string()))).and_then(|e| e.map_err(|e| Failed::from(crate::cmd::bad(e.to_string()))));
+    // psql failed (or its end could not be had): a pg_restore still writing for it is ended.
+    if !ended.as_ref().is_ok_and(Ended::success) {
+        if let Some(r) = &restore_stop {
+            r.cancel();
         }
-        None => None,
-    };
+    }
+    let fed = writing.await.map_err(|e| Failed::from(internal(e.to_string())))?;
+    drop(fed.stdin);
     progress.bytes.store(read.load(Ordering::Relaxed), Ordering::Relaxed);
-    let ended = ended.map_err(|e| Failed::from(internal(e.to_string())))?.map_err(|e| Failed::from(crate::cmd::bad(e.to_string())))?;
-    Ok((ended, fed))
+    Ok(Ran { psql: ended?, restore: fed.restore, fed: fed.result })
+}
+
+/// Where psql's input comes from, on the writing thread.
+enum Feed {
+    File(PathBuf),
+    /// The started `pg_restore`, whose output is the input.
+    Restore(tool_run::Running),
+}
+
+/// Writes psql's input from `feed` on `stdin` (blocking); see [`run_client`]. `psql` ends psql.
+fn write_feed(feed: Feed, stdin: Option<ChildStdin>, key: &str, server_major: u32, read: &AtomicU64, quit: &AtomicBool, psql: &Canceller) -> Fed {
+    let Some(mut stdin) = stdin else {
+        psql.cancel();
+        // Dropping `feed` kills a pg_restore.
+        return Fed { result: Err(InputError::Write(std::io::Error::other("psql's input could not be opened"))), stdin: None, restore: None };
+    };
+    let (result, restore) = match feed {
+        Feed::File(path) => (restrict::write_input(&path, key, server_major, &mut stdin, read, quit), None),
+        Feed::Restore(mut restore) => {
+            let mut script = restore.take_stdout();
+            let result = match script.as_mut() {
+                Some(script) => restrict::write_input_from(script, key, server_major, &mut stdin, quit),
+                None => Err(InputError::Read("its output could not be opened".into())),
+            };
+            if result.is_err() {
+                // Ended before its output closes: its end is dbee's doing, never a broken pipe.
+                restore.canceller().cancel();
+            }
+            drop(script);
+            // The end of its output: how pg_restore ended decides whether psql may commit.
+            (result, Some(restore.wait()))
+        }
+    };
+    if result.is_ok() && restore.as_ref().is_none_or(|r| r.as_ref().is_ok_and(Ended::success)) {
+        // The end of its input: psql runs what is left and commits.
+        drop(stdin);
+        return Fed { result, stdin: None, restore };
+    }
+    // At the end of its input psql would commit what it read: it is ended first, and its input
+    // stays open until then.
+    psql.cancel();
+    Fed { result, stdin: Some(stdin), restore }
 }
 
 /// The client `ask` searches for, in a run folder of its own.

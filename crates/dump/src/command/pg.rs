@@ -54,14 +54,12 @@ pub fn psql_args(cmd: &mut ToolCommand) -> Result<(), CommandError> {
     Ok(())
 }
 
-/// `pg_restore`'s arguments for restoring the archive at `archive` straight into the database
-/// [`connect`] names (call it first: the archive comes last): one transaction, stop at the first
-/// error, a line per entry on its error output (the progress, [`restore_progress`]); without
-/// owners and grants (`--no-owner --no-acl`) unless `keep_owners`; only the entries of the list
-/// file `list` when given. Nothing is read from or written to its standard input and output.
+/// `pg_restore`'s arguments for writing the archive at `archive` as a script on its standard
+/// output, which psql runs ([`psql_args`]): no connection; a line per entry on its error output
+/// (the progress, [`restore_progress`]); without owners and grants (`--no-owner --no-acl`) unless
+/// `keep_owners`; only the entries of the list file `list` when given. Nothing is read from its
+/// standard input.
 pub fn restore_args(cmd: &mut ToolCommand, archive: &Path, keep_owners: bool, list: Option<&Path>) -> Result<(), CommandError> {
-    cmd.flag("--single-transaction");
-    cmd.flag("--exit-on-error");
     cmd.flag("--verbose");
     if !keep_owners {
         cmd.flag("--no-owner");
@@ -70,12 +68,13 @@ pub fn restore_args(cmd: &mut ToolCommand, archive: &Path, keep_owners: bool, li
     if let Some(list) = list {
         cmd.option("--use-list", list)?;
     }
+    cmd.option("--file", "-")?;
     if super::has_nul(archive.as_os_str()) {
         return Err(CommandError::Nul);
     }
     cmd.args.push(archive.as_os_str().to_owned());
     cmd.stdin = false;
-    cmd.stdout = false;
+    cmd.stdout = true;
     Ok(())
 }
 
@@ -296,30 +295,27 @@ mod tests {
         assert!(cmd.stdin && !cmd.stdout);
     }
 
-    /// pg_restore restores into the database it connects to, in one transaction, stopping at
-    /// the first error; owners and grants are left out unless kept; the archive comes last.
+    /// pg_restore writes the archive as a script on its output and connects nowhere; owners and
+    /// grants are left out unless kept; the archive comes last.
     #[test]
-    fn pg_restore_restores_into_the_database_it_connects_to() {
+    fn pg_restore_writes_the_archive_s_script_on_its_output() {
         let run = RunDir::create(&crate::secrets::test_base()).unwrap();
         let archive = std::path::Path::new("/dumps/--shop.dump");
         let list = std::path::Path::new("/run/picked-0.list");
         for (keep_owners, list) in [(false, None), (true, Some(list))] {
             let mut cmd = ToolCommand::new("/usr/lib/postgresql/18/bin/pg_restore", &run);
-            connect(&mut cmd, &run, &target(None), "pw", &tls("require", Root::Unused, true)).unwrap();
             restore_args(&mut cmd, archive, keep_owners, list).unwrap();
-            let a = args(&cmd);
-            assert_eq!(a.get(..2).map(|a| (a[0].as_str(), a[1].starts_with("--dbname="))), Some(("--no-password", true)), "{a:?}");
-            let mut want = vec!["--single-transaction", "--exit-on-error", "--verbose"];
+            let mut want = vec!["--verbose"];
             if !keep_owners {
                 want.extend(["--no-owner", "--no-acl"]);
             }
             if list.is_some() {
                 want.push("--use-list=/run/picked-0.list");
             }
-            want.push("/dumps/--shop.dump");
-            assert_eq!(a[2..].to_vec(), want.iter().map(|w| (*w).to_owned()).collect::<Vec<_>>(), "{keep_owners}");
-            assert!(!cmd.stdin && !cmd.stdout);
-            assert!(!a.iter().any(|a| a == "--file" || a.starts_with("--file=") || a == "-f"), "{a:?}");
+            want.extend(["--file=-", "/dumps/--shop.dump"]);
+            assert_eq!(args(&cmd), want.iter().map(|w| (*w).to_owned()).collect::<Vec<_>>(), "{keep_owners}");
+            assert!(!cmd.stdin && cmd.stdout);
+            assert!(!cmd.env.iter().any(|(k, _)| k.to_string_lossy().starts_with("PG")), "{:?}", cmd.env);
         }
         let mut cmd = ToolCommand::new("/usr/lib/postgresql/18/bin/pg_restore", &run);
         assert!(matches!(restore_args(&mut cmd, std::path::Path::new("/a\0b.dump"), false, None), Err(CommandError::Nul)));
