@@ -531,13 +531,13 @@ mod tests {
 
     #[test]
     fn over_an_option_nothing_is_chosen_until_a_click() {
-        // INTO before a choice: a Segmented over `Option<_>` starting at `None`
+        // The same-key choice before a choice: a Segmented over `Option<_>` starting at `None`
         // draws no segment chosen (no `ink` ground); a click chooses that one.
-        const INTO: [(Option<u8>, &str); 2] = [(Some(0), "New database"), (Some(1), "Replace")];
+        const SAME_KEY: [(Option<u8>, &str); 3] = [(Some(0), "Stop"), (Some(1), "Update"), (Some(2), "Skip")];
         for (theme, t) in both() {
             let mut h = harness(theme, (None::<u8>, Rect::NOTHING), |ui, (chosen, at)| {
                 ui.add_space(ROOM);
-                *at = Segmented::caps(chosen, &INTO).show(ui).row.rect;
+                *at = Segmented::caps(chosen, &SAME_KEY).show(ui).row.rect;
             });
             h.run();
             let at = h.state().1;
@@ -546,10 +546,10 @@ mod tests {
                 "{theme:?}: none chosen: {:?}",
                 fills_in(&h.output().shapes, at)
             );
-            h.get_by_label("Replace").click();
+            h.get_by_label("Update").click();
             h.run();
             h.run();
-            assert_eq!(h.state().0, Some(1), "{theme:?}: the click chose Replace");
+            assert_eq!(h.state().0, Some(1), "{theme:?}: the click chose Update");
             assert!(fills_in(&h.output().shapes, at).iter().any(|(_, c)| *c == t.ink), "{theme:?}: drawn chosen");
         }
     }

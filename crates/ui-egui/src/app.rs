@@ -293,8 +293,6 @@ pub(crate) struct View {
     /// How many notices that stay until closed went unread past [`MAX_KEPT`], since the last time
     /// none waited.
     pub notices_dropped: usize,
-    /// The journals of the interrupted replaces already told in a notice ([`DbeeApp::leftovers`]).
-    pub leftovers_told: Vec<String>,
     /// The window's file picker and the answer it gave this frame ([`crate::picker`]).
     pub pick: crate::picker::Pickers,
     /// The connection screen's form, lists and jobs.
@@ -313,9 +311,6 @@ pub(crate) struct View {
     /// Export Database…'s form while the export it started runs: a `toolMissing` or
     /// `toolRefused` its job ends with reopens it ([`crate::dialogs::reopened`]).
     pub sent_database: Option<(JobId, Box<crate::database_dialogs::DatabaseForm>)>,
-    /// Import Database…'s form for each replace of rows it started that still runs (one per
-    /// connection): a refusal before anything changed reopens it ([`crate::dialogs::import_refused`]).
-    pub sent_import: Vec<(JobId, Box<crate::database_import::ImportForm>)>,
     /// Commands run and jobs ended so far: what the window shows from the engine may have
     /// changed since a count it saw.
     pub ran: u64,
@@ -339,14 +334,12 @@ impl View {
             dialog: None,
             tool_search_failed: None,
             sent_database: None,
-            sent_import: Vec::new(),
             ran: 0,
             losses_asked: None,
             exported_from: Vec::new(),
             imports: std::collections::HashMap::new(),
             notices: VecDeque::new(),
             notices_dropped: 0,
-            leftovers_told: Vec::new(),
             pick: crate::picker::Pickers::default(),
             conn: ConnScreen::new(has_store),
             quiet: crate::quiet::Quiet::default(),
@@ -394,7 +387,7 @@ pub(crate) fn open_after(
     result: &Result<Json, EngineError>,
     kind: impl Fn(ConnectionId) -> Option<dbee_config::DbKind>,
 ) -> Option<(ConnectionId, Json)> {
-    if command != "database.import" || params["into"] != "new" {
+    if command != "database.import" {
         return None;
     }
     let connection = ConnectionId(params.get("connection")?.as_u64()?);
@@ -410,14 +403,14 @@ pub(crate) fn open_after(
 
 /// The `schema.refresh` params after a database import into a new MySQL or MariaDB database:
 /// there a new database is one more in the tree of the connection the import ran on, which the
-/// tree shows once it has read the server again. `None` for another engine, a replace, a failure.
+/// tree shows once it has read the server again. `None` for another engine or a failure.
 pub(crate) fn refresh_after(
     command: &str,
     params: &Json,
     result: &Result<Json, EngineError>,
     kind: impl Fn(ConnectionId) -> Option<dbee_config::DbKind>,
 ) -> Option<Json> {
-    if command != "database.import" || params["into"] != "new" {
+    if command != "database.import" {
         return None;
     }
     let connection = ConnectionId(params.get("connection")?.as_u64()?);
@@ -536,7 +529,7 @@ impl Notice {
         self
     }
 
-    /// Stays until its close (or its action) is clicked: a failure that needs reading, an UNDO.
+    /// Stays until its close (or its action) is clicked: a failure that needs reading.
     pub(crate) fn stays(mut self) -> Notice {
         self.stays = true;
         self
@@ -866,24 +859,6 @@ impl DbeeApp {
         }
     }
 
-    /// Tells each interrupted replace the session lists (`State::leftovers`) once, in a notice
-    /// that stays until closed and offers UNDO. One no longer listed (undone, or its connection
-    /// closed) is forgotten, so it is told again when it is listed again, at the next connect.
-    fn leftovers(&mut self) {
-        let listed: Vec<(ConnectionId, String, String)> =
-            self.session.state().leftovers.iter().map(|l| (l.connection, l.journal.clone(), l.target.clone())).collect();
-        self.view.leftovers_told.retain(|told| listed.iter().any(|(_, journal, _)| journal == told));
-        for (connection, journal, target) in listed {
-            if self.view.leftovers_told.contains(&journal) {
-                continue;
-            }
-            self.view.leftovers_told.push(journal.clone());
-            let text = Words::from("An import into ").name(target).plain(" was interrupted while it swapped tables.");
-            let undo = json!({ "connection": connection, "journal": journal });
-            self.post(Notice::new(Kind::Error, text).stays().action("Undo", "database.undoInterrupted", undo));
-        }
-    }
-
     /// Shows `notice`, a finished job's outcome: the same outcome waiting or showing (the same
     /// text with the same action and DETAILS) goes, and this one shows as the newest, its time
     /// from now. The same words for another folder or with other DETAILS are another outcome.
@@ -1141,10 +1116,6 @@ impl DbeeApp {
         if command == "database.export" && dialogs::reopened(self, job, &result) {
             return;
         }
-        // A replace of rows refused before anything changed says so in its dialog.
-        if command == "database.import" && dialogs::import_refused(self, job, &result) {
-            return;
-        }
         // A read of another file the import page refused says why under its FILE.
         if command == "import.preview"
             && let Err(e) = &result
@@ -1159,18 +1130,6 @@ impl DbeeApp {
             && (job.is_some() || file_changed)
             && crate::import_tab::ended(self, &params, &result)
         {
-            return;
-        }
-        // UNDO's end; a failed one leaves the replace listed, so its UNDO notice comes again.
-        if command == "database.undoInterrupted" && job.is_some() {
-            let journal = params["journal"].as_str().unwrap_or_default().to_owned();
-            let target = self.session.state().leftovers.iter().find(|l| l.journal == journal).map(|l| l.target.clone()).unwrap_or_default();
-            if result.is_err() {
-                self.view.leftovers_told.retain(|j| *j != journal);
-            }
-            if let Some(notice) = crate::transfers::undo_ended(&result, &target) {
-                self.post_afresh(notice);
-            }
             return;
         }
         // A transfer's job that ended says how in its own notice.
@@ -1335,7 +1294,6 @@ impl DbeeApp {
             self.control = Some(rx);
         }
         self.close_requested(&ctx);
-        self.leftovers();
         let dropped = ctx.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_path_buf()));
         let busy = self.view.dialog.is_some() || CONNECTING.iter().any(|c| self.session.running(c));
         if let Some(path) = self.file.take() {
@@ -2102,7 +2060,7 @@ mod tests {
             _ => None,
         };
         let made: Result<Json, EngineError> = Ok(json!({ "database": "shop_2" }));
-        let new = |c: Json| json!({ "connection": c, "path": "/tmp/shop.dump", "into": "new" });
+        let new = |c: Json| json!({ "connection": c, "path": "/tmp/shop.dump" });
         assert_eq!(
             open_after("database.import", &new(json!(2)), &made, kind),
             Some((ConnectionId(2), json!({ "connection": 2, "database": "shop_2" }))),
@@ -2117,12 +2075,10 @@ mod tests {
         );
         assert_eq!(open_after("database.import", &new(Json::Null), &made, kind), None, "no connection named: no OPEN");
         assert_eq!(open_after("database.import", &new(json!(9)), &made, kind), None, "a connection no longer open: no OPEN");
-        let replace = json!({ "connection": 2, "path": "/tmp/shop.dump", "into": "replace" });
-        assert_eq!(open_after("database.import", &replace, &made, kind), None, "a replace: no OPEN");
     }
 
     /// A new MySQL or MariaDB database is read into the tree of the connection the import ran
-    /// on; a PostgreSQL or SQLite one is not (OPEN goes there), nor a replace or a failure.
+    /// on; a PostgreSQL or SQLite one is not (OPEN goes there), nor a failure.
     #[test]
     fn a_new_mysql_database_refreshes_the_imports_own_tree() {
         use dbee_config::DbKind;
@@ -2132,16 +2088,14 @@ mod tests {
             5 => Some(DbKind::MariaDb),
             _ => None,
         };
-        let made: Result<Json, EngineError> = Ok(json!({ "into": "new", "database": "shop_2" }));
-        let new = |c: Json| json!({ "connection": c, "path": "/tmp/shop.sql", "into": "new", "name": "shop_2" });
+        let made: Result<Json, EngineError> = Ok(json!({ "database": "shop_2" }));
+        let new = |c: Json| json!({ "connection": c, "path": "/tmp/shop.sql", "name": "shop_2" });
         assert_eq!(refresh_after("database.import", &new(json!(3)), &made, kind), Some(json!({ "connection": 3 })), "MySQL");
         assert_eq!(refresh_after("database.import", &new(json!(5)), &made, kind), Some(json!({ "connection": 5 })), "MariaDB");
         assert_eq!(refresh_after("database.import", &new(json!(2)), &made, kind), None, "PostgreSQL: OPEN instead");
         assert_eq!(refresh_after("database.import", &new(json!(9)), &made, kind), None, "a connection no longer open");
         let failed: Result<Json, EngineError> = Err(EngineError::Busy("x".into()));
         assert_eq!(refresh_after("database.import", &new(json!(3)), &failed, kind), None, "a failure");
-        let replace = json!({ "connection": 3, "path": "/tmp/shop.sql", "into": "replace" });
-        assert_eq!(refresh_after("database.import", &replace, &made, kind), None, "a replace");
     }
 
     /// An older notice goes only for the same outcome: the same words with the same action and
