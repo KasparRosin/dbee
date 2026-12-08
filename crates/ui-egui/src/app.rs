@@ -1816,8 +1816,18 @@ mod tests {
     }
 
     fn window_in(size: egui::Vec2) -> (Harness<'static, DbeeApp>, mpsc::Sender<ControlRequest>, dbee_testkit::TempHome) {
+        window_of(size, SessionOptions::default())
+    }
+
+    /// [`window_in`] whose session has every driver dbee ships.
+    fn window_with_drivers(size: egui::Vec2) -> (Harness<'static, DbeeApp>, mpsc::Sender<ControlRequest>, dbee_testkit::TempHome) {
+        window_of(size, SessionOptions { drivers: dbee_drivers::all(), ..SessionOptions::default() })
+    }
+
+    /// A window of `size` on a session of `options`, its settings in a home of its own.
+    fn window_of(size: egui::Vec2, options: SessionOptions) -> (Harness<'static, DbeeApp>, mpsc::Sender<ControlRequest>, dbee_testkit::TempHome) {
         let home = temp_home(None, None);
-        let session = Session::new(SessionOptions { config_dir: Some(home.home.join("config")), ..SessionOptions::default() }).unwrap();
+        let session = Session::new(SessionOptions { config_dir: Some(home.home.join("config")), ..options }).unwrap();
         let (tx, rx) = mpsc::channel();
         let mut h = Harness::builder().with_size(size).build_ui_state(
             |ui, app: &mut DbeeApp| {
@@ -2173,7 +2183,7 @@ mod tests {
         let file = seed.file().map(Path::to_path_buf);
         let config = dbee_config::ConnectionConfig { name: "seed".into(), kind: dbee_config::DbKind::Sqlite, file, ..Default::default() };
         for size in [egui::vec2(1280.0, 800.0), egui::vec2(640.0, 420.0)] {
-            let (mut h, tx, _home) = window_in(size);
+            let (mut h, tx, _home) = window_with_drivers(size);
             let Ok(Outcome::Done(saved)) = h.state_mut().run("connection.save", json!({ "config": config })) else { panic!("saved") };
             h.state_mut().run(OPEN, json!({ "id": saved["id"] })).unwrap();
             frames_until(&mut h, "the workspace", |h| h.state().session.state().screen == Screen::Workspace);
