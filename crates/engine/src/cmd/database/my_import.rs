@@ -28,7 +28,7 @@ use dbee_driver::transfer::{Progress, Step};
 use dbee_driver::{Connection, DbError, Limits, Purpose, QUERY_LIMITS};
 use dbee_dump::command::ToolCommand;
 use dbee_dump::command::mysql::{self, FORWARD_ACCEPTS, FeedError, MyTarget};
-use dbee_dump::inspect::{self, Inspected, Kind};
+use dbee_dump::inspect::{Inspected, Kind};
 use dbee_dump::run::{self, Cause, Ended};
 use dbee_dump::secrets::RunDir;
 use dbee_dump::tls::{MyTls, ToolTls, tls_plan};
@@ -38,7 +38,7 @@ use serde_json::json;
 
 use super::export::{command_failed, forward_refused, password_unfit};
 use super::import::rows_only;
-use super::inspect::{dump_incomplete, not_for, read_failed, read_file};
+use super::inspect::{dump_incomplete, not_for, read_failed};
 use super::{DatabaseError, ToolFailed, Versions, tools};
 use crate::jobs::Stop;
 use crate::transfers::side::SideConnect;
@@ -127,7 +127,7 @@ pub(super) fn start(s: &mut Session, plan: NewDatabase) -> Result<Outcome, Engin
 /// the drop.
 async fn run(plan: NewDatabase, client: Client, sides: [SideConnect; 2], stop: &Stop, progress: &Arc<Progress>) -> Result<Json, Failed> {
     let [control, reconnect] = sides;
-    let facts = read_file(&plan.path, inspect::inspect).await?;
+    let facts = super::import::inspected(&plan.path, stop).await?;
     check_file(&facts, plan.kind)?;
     let (run, found) = find_client(&client, stop).await?;
     let tls = client_tls(&client, &found)?;
