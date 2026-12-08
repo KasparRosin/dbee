@@ -218,10 +218,6 @@ pub enum WarningCode {
     /// A query re-run exported as SQL on MySQL or MariaDB: the tab's time zone is the server's
     /// `SYSTEM` zone, which the file cannot name, so it sets no zone for its loader.
     ZoneNotNamed,
-    /// A MySQL-family import into a new database: column defaults that read a sequence of the
-    /// file's own database were made to read the new database's sequence of that name; `object`
-    /// is the first table, the message gives the count.
-    DefaultsRepointed,
     /// A query's SQL file on MySQL or MariaDB: a `TIMESTAMP` column (the object) holds, or may
     /// hold, a local time the tab's time zone has twice (the hour its clocks are turned back),
     /// which the file cannot tell apart from the other instant of that time.
@@ -229,7 +225,7 @@ pub enum WarningCode {
 }
 
 impl WarningCode {
-    pub const ALL: [WarningCode; 15] = [
+    pub const ALL: [WarningCode; 14] = [
         WarningCode::SequenceNotAdvanced,
         WarningCode::ContentlessFullText,
         WarningCode::SettingDropped,
@@ -243,7 +239,6 @@ impl WarningCode {
         WarningCode::TriggersLeftOut,
         WarningCode::MaskingPoliciesLeftOut,
         WarningCode::ZoneNotNamed,
-        WarningCode::DefaultsRepointed,
         WarningCode::LocalTimeTwice,
     ];
 
@@ -263,7 +258,6 @@ impl WarningCode {
             WarningCode::TriggersLeftOut => "triggersLeftOut",
             WarningCode::MaskingPoliciesLeftOut => "maskingPoliciesLeftOut",
             WarningCode::ZoneNotNamed => "zoneNotNamed",
-            WarningCode::DefaultsRepointed => "defaultsRepointed",
             WarningCode::LocalTimeTwice => "localTimeTwice",
         }
     }

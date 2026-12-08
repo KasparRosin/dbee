@@ -1586,7 +1586,6 @@ fn words_warnings_and_step_shapes() {
             "triggersLeftOut",
             "maskingPoliciesLeftOut",
             "zoneNotNamed",
-            "defaultsRepointed",
             "localTimeTwice"
         ]
         .map(|c| json!(c))

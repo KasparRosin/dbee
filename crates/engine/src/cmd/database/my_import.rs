@@ -1,13 +1,16 @@
-//! `database.import` into a new MySQL or MariaDB database: the file's statements run through
-//! dbee's own connection to the database it made ([`dbee_dump::exec`]), checked by the MySQL
-//! dump allowlist ([`dbee_dump::exec_mysql`]). No client tool runs.
+//! `database.import` into a new MySQL or MariaDB database: the family's own client (`mysql` beside
+//! `mysqldump`, `mariadb` beside `mariadb-dump`, found as `database.findTools` finds tools) runs
+//! the file. dbee makes the database from a connection of its own (the control connection), starts
+//! the client on it with every switch it has that turns off its own commands and its reading of
+//! local files ([`mysql::client_args`]), and writes the file to the client's standard input as it
+//! is, unpacked when it is gzip ([`mysql::feed`]). dbee does not read the file's statements: they
+//! run as SQL with the rights of the connection's user, a `USE` and a `DEFINER=` as written.
 //!
-//! MySQL commits each statement as it runs, so the new database itself is the guard: made first
-//! from a connection of dbee's own (the control connection), loaded through a second one opened
-//! on it (the load connection), and dropped again when the load fails, is refused or is
-//! cancelled. A cancel stops the running statement and then ends the load connection by its id
-//! (`KILL`) before the drop, so no statement of the file runs after it. When the control
-//! connection itself was lost meanwhile, the drop goes through a new one.
+//! MySQL commits each statement as it runs, so the new database itself is the guard: it is dropped
+//! again when the client fails or the import is cancelled. A cancel ends the client, then every
+//! session of the connection's user that the server lists in the new database (`KILL`), so no
+//! statement of the file runs after it, then drops the database. When the control connection
+//! itself was lost meanwhile, the drop goes through a new one.
 //!
 //! When dbee itself ends between the `CREATE DATABASE` and the drop (a crash, a killed process,
 //! the machine off), the new database stays, part loaded, under the name the user gave. It is
@@ -16,31 +19,34 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 
-use dbee_config::DbKind;
+use dbee_config::{ALLOW_PUBLIC_KEY, ConnectionConfig, DbKind};
 use dbee_driver::transfer::{Progress, Step};
-use dbee_driver::{ApplyGate, Connection, Purpose, QUERY_LIMITS};
-use dbee_dump::exec::{self, Exec, ExecError};
-use dbee_dump::exec_mysql::MysqlFilter;
+use dbee_driver::{Connection, DbError, Limits, Purpose, QUERY_LIMITS};
+use dbee_dump::command::ToolCommand;
+use dbee_dump::command::mysql::{self, FORWARD_ACCEPTS, FeedError, MyTarget};
 use dbee_dump::inspect::{self, Inspected, Kind};
-use dbee_sql::dumpfilter::trailer::Maker;
+use dbee_dump::run::{self, Cause, Ended};
+use dbee_dump::secrets::RunDir;
+use dbee_dump::tls::{MyTls, ToolTls, tls_plan};
+use dbee_dump::tools::{Found, Version, search};
+use dbee_ssh::Tunnel;
 use serde_json::json;
 
-use super::import::{exec_failed, rows_only};
-use super::inspect::{dump_incomplete, not_for, read_file};
-use super::{DatabaseError, MadeBy};
+use super::export::{command_failed, forward_refused, password_unfit};
+use super::import::rows_only;
+use super::inspect::{dump_incomplete, not_for, read_failed, read_file};
+use super::{DatabaseError, ToolFailed, Versions, tools};
 use crate::jobs::Stop;
 use crate::transfers::side::SideConnect;
-use crate::transfers::{Failed, Warning, WarningCode, Words, db_failed};
-use crate::{ConnectionId, EngineError, Json, Outcome, Session};
+use crate::transfers::{Failed, Words, blocking, cancelled, db_failed, file_failed};
+use crate::{ConnectionId, EngineError, Json, Outcome, Session, Which};
 
 /// The longest database name MySQL and MariaDB take, in characters.
 const NAME_CHARS: usize = 64;
 
-/// The `sql_mode` flags the load turns off at its start: each changes how quotes read, and the
-/// allowlist reads quotes as a session without them does.
-const QUOTE_FLAGS: [&str; 2] = ["ANSI_QUOTES", "NO_BACKSLASH_ESCAPES"];
+/// The most sessions `SHOW PROCESSLIST` is read for when the new database's are ended.
+const SESSIONS_READ: Limits = Limits { max_rows: 10_000, max_bytes: 4 * 1024 * 1024 };
 
 /// What the command decided, for the job.
 pub(super) struct NewDatabase {
@@ -49,6 +55,17 @@ pub(super) struct NewDatabase {
     pub name: String,
     /// MySQL or MariaDB: which family the connection is.
     pub kind: DbKind,
+}
+
+/// What the client is started with, taken from the connection on the command's turn.
+struct Client {
+    config: ConnectionConfig,
+    password: String,
+    tunnel: Option<Arc<Tunnel>>,
+    /// The search for the client: the export's, for an import ([`dbee_dump::tools::Need::Import`]).
+    ask: tools::Ask,
+    /// Where the run's folder (the option file with the password) is made.
+    run_base: PathBuf,
 }
 
 /// A database name as MySQL reads a backquoted identifier.
@@ -78,39 +95,86 @@ pub(super) fn check_name(name: &str) -> Result<(), EngineError> {
     Ok(())
 }
 
-/// Starts the import job; the command answers `Started` at once.
+/// Starts the import job; the command answers `Started` at once. What can be refused without the
+/// file or a tool is refused here: an isolated run's target (the client connects itself, as the
+/// export's tool does), a password the client's option file cannot hold.
 pub(super) fn start(s: &mut Session, plan: NewDatabase) -> Result<Outcome, EngineError> {
-    s.browse(crate::Which::Id(plan.connection))?;
+    s.browse(Which::Id(plan.connection))?;
+    let c = s.state.connection(Which::Id(plan.connection)).ok_or_else(|| crate::cmd::disabled(crate::cmd::NOT_CONNECTED))?;
+    crate::allowed::check(s.allowed_targets.as_deref(), &c.config)?;
+    let password = c.credentials.password.clone().unwrap_or_default();
+    if dbee_dump::secrets::my_cnf_text(&password).is_err() {
+        return Err(password_unfit());
+    }
+    let (config, tunnel) = (c.config.clone(), c.tunnel.clone());
+    let ask = tools::export_ask(s, plan.connection, false).ok_or_else(|| crate::cmd::disabled(crate::cmd::NOT_CONNECTED))?;
+    let ask = tools::Ask { need: ask.need.plain_import(), ..ask };
+    let run_base = s.allowed_dirs.as_ref().and_then(|d| d.first().cloned()).unwrap_or_else(std::env::temp_dir);
+    let client = Client { config, password, tunnel, ask, run_base };
     let control = SideConnect::of(s, plan.connection)?;
-    let target = SideConnect::of(s, plan.connection)?.with_database(&plan.name);
     let reconnect = SideConnect::of(s, plan.connection)?;
     let size = std::fs::metadata(&plan.path).ok().map(|m| m.len());
     let (t, stop, progress) = super::import_started(plan.connection, Some(plan.name.clone()), plan.path.clone(), size);
-    let work = move |_: crate::JobId| async move { run(plan, [control, target, reconnect], &stop, &progress).await };
+    let work = move |_: crate::JobId| async move { run(plan, client, [control, reconnect], &stop, &progress).await };
     let job = crate::transfers::start(s, "database.import", t, work, |_| {});
     Ok(Outcome::Started(job))
 }
 
-/// `sides`: the control connection, the load connection (on the new database) and a second
-/// control connection, opened only when the first was lost before the drop.
-async fn run(plan: NewDatabase, sides: [SideConnect; 3], stop: &Stop, progress: &Progress) -> Result<Json, Failed> {
-    let [control, target, reconnect] = sides;
+/// `sides`: the control connection, and a second one, opened only when the first was lost before
+/// the drop.
+async fn run(plan: NewDatabase, client: Client, sides: [SideConnect; 2], stop: &Stop, progress: &Arc<Progress>) -> Result<Json, Failed> {
+    let [control, reconnect] = sides;
     let facts = read_file(&plan.path, inspect::inspect).await?;
     check_file(&facts, plan.kind)?;
+    let (run, found) = find_client(&client, stop).await?;
+    let tls = client_tls(&client, &found)?;
     let browse = control.open(Purpose::Browse, stop).await.map_err(|e| db_failed(&e.into_db_error()))?;
-    let others = databases(browse.as_ref()).await?;
     let made = format!("CREATE DATABASE {}", quoted(&plan.name));
     // Answered with an error when the database exists: then it is not this import's, and nothing
     // drops it.
     browse.run_untyped(&made, QUERY_LIMITS).await.map_err(|e| db_failed(&e))?;
-    let mut load_id = None;
-    let ran = into_new(&plan, &facts, others, target, browse.as_ref(), &mut load_id, stop, progress).await;
+    let ran = load(&plan, &client, &facts, run, &found, &tls, browse.as_ref(), stop, progress).await;
     match ran {
         Ok(done) => Ok(done),
         Err(e) => {
             progress.set_step(Some(Step::Cleaning));
-            if drop_new(&plan.name, browse, reconnect, load_id).await { Err(e) } else { Err(left_behind(e, &plan.name)) }
+            if drop_new(&plan.name, &client.config.user, browse, reconnect).await { Err(e) } else { Err(left_behind(e, &plan.name)) }
         }
+    }
+}
+
+/// The client to run, found as `database.findTools` finds tools (each candidate's client beside
+/// it, the one with the switches), and the run's folder; the tool state's refusal or
+/// `toolMissing` when no client may run.
+async fn find_client(client: &Client, stop: &Stop) -> Result<(RunDir, Found), Failed> {
+    let (ask, base) = (client.ask.clone(), client.run_base.clone());
+    let looking = blocking(move || {
+        let run = RunDir::create(&base);
+        if let Ok(run) = &run {
+            run.sweep_others();
+        }
+        (run, tools::look(&search(&ask.env, ask.family), &ask))
+    });
+    // A search may take minutes (every candidate is run): a cancel does not wait for it.
+    let (run, looked) = tokio::select! {
+        r = looking => r?,
+        () = stop.stopped() => return Err(cancelled().into()),
+    };
+    let run = run.map_err(|e| Failed::from(file_failed(&client.run_base, e.to_string())))?;
+    let Some(found) = looked.tool else {
+        return Err(tools::no_tool(looked.state, "import this file").into());
+    };
+    Ok((run, found))
+}
+
+/// The client's TLS arguments, or why it may not run with the connection's TLS settings.
+fn client_tls(client: &Client, found: &Found) -> Result<MyTls, Failed> {
+    let version = client.ask.need.version_of(found).unwrap_or(Version { major: 0, minor: 0, patch: 0 });
+    let input = tools::tls_input(&client.ask, found, version, client.config.option_on(ALLOW_PUBLIC_KEY.id));
+    match tls_plan(&input) {
+        Ok(ToolTls::My(tls)) => Ok(tls),
+        Ok(ToolTls::Libpq(_)) => Err(super::bad("a MySQL-family client was planned with libpq's TLS").into()),
+        Err(refusal) => Err(tools::tls_refused(refusal, client.ask.need.tool()).into()),
     }
 }
 
@@ -132,12 +196,12 @@ fn left_behind(mut failed: Failed, name: &str) -> Failed {
     failed
 }
 
-/// Drops the new database of a failed load, first ending the load connection (`load_id`) if it
-/// is still there. When the control connection fails at it (the server ended it meanwhile, which
-/// the client learns only when it next speaks), the two run again on a connection opened for it.
-/// Whether the database is gone.
-async fn drop_new(name: &str, browse: Arc<dyn Connection>, reconnect: SideConnect, load_id: Option<u64>) -> bool {
-    if !browse.is_closed() && end_and_drop(browse.as_ref(), name, load_id).await.is_ok() {
+/// Drops the new database of a failed load, first ending the sessions of `user` still in it. When
+/// the control connection fails at it (the server ended it meanwhile, which the client learns only
+/// when it next speaks), the two run again on a connection opened for it. Whether the database is
+/// gone.
+async fn drop_new(name: &str, user: &str, browse: Arc<dyn Connection>, reconnect: SideConnect) -> bool {
+    if !browse.is_closed() && end_and_drop(browse.as_ref(), name, user).await.is_ok() {
         return true;
     }
     // The job's stop is set on a cancel; the drop must still connect.
@@ -148,7 +212,7 @@ async fn drop_new(name: &str, browse: Arc<dyn Connection>, reconnect: SideConnec
             return false;
         }
     };
-    match end_and_drop(conn.as_ref(), name, load_id).await {
+    match end_and_drop(conn.as_ref(), name, user).await {
         Ok(()) => true,
         Err(d) => {
             log::warn!("the new database of a failed import could not be dropped: {}", d.code());
@@ -157,166 +221,170 @@ async fn drop_new(name: &str, browse: Arc<dyn Connection>, reconnect: SideConnec
     }
 }
 
-/// `KILL <load_id>` (an unknown thread is one that has ended already: nothing to end), then
-/// `DROP DATABASE IF EXISTS`.
-async fn end_and_drop(conn: &dyn Connection, name: &str, load_id: Option<u64>) -> Result<(), dbee_driver::DbError> {
-    if let Some(id) = load_id
-        && let Err(e) = conn.run_untyped(&format!("KILL {id}"), QUERY_LIMITS).await
-        && conn.is_closed()
-    {
-        return Err(e);
+/// `KILL` for every session of `user` the server lists in database `name` (`SHOW PROCESSLIST`:
+/// the client's, which may still run a statement after the client ended; an unknown thread is one
+/// that has ended already), then `DROP DATABASE IF EXISTS`.
+async fn end_and_drop(conn: &dyn Connection, name: &str, user: &str) -> Result<(), DbError> {
+    let listed = conn.run_untyped("SHOW PROCESSLIST", SESSIONS_READ).await?;
+    // Its columns: Id, User, Host, db, Command, …
+    let ids = listed.rows.iter().filter_map(|row| {
+        let cell = |i: usize| row.get(i).and_then(Option::as_deref);
+        (cell(1) == Some(user) && cell(3) == Some(name)).then(|| cell(0)?.parse::<u64>().ok()).flatten()
+    });
+    for id in ids {
+        if let Err(e) = conn.run_untyped(&format!("KILL {id}"), QUERY_LIMITS).await
+            && conn.is_closed()
+        {
+            return Err(e);
+        }
     }
     conn.run_untyped(&format!("DROP DATABASE IF EXISTS {}", quoted(name)), QUERY_LIMITS).await.map(|_| ())
 }
 
-/// Every database of the server the login can see.
-async fn databases(conn: &dyn Connection) -> Result<Vec<String>, EngineError> {
-    let r = conn.run_untyped("SELECT schema_name FROM information_schema.schemata", QUERY_LIMITS).await.map_err(|e| db_failed(&e))?;
-    Ok(r.rows.into_iter().filter_map(|row| row.into_iter().next().flatten()).collect())
-}
-
-/// Whether the file is a whole MySQL-family dump with tables, or why it cannot be imported.
+/// Whether the file can be imported into a new `kind` database, or why not: a MySQL-family dump
+/// that ends as its tool ends one, or SQL no known tool made; not rows alone, not another
+/// engine's dump.
 fn check_file(facts: &Inspected, kind: DbKind) -> Result<(), EngineError> {
     if facts.data_only && matches!(facts.kind, Kind::MysqlSql | Kind::MariadbSql | Kind::Sql) {
         return Err(rows_only(facts));
     }
     match facts.kind {
-        Kind::MysqlSql | Kind::MariadbSql => {}
-        other => return Err(not_for(other, kind)),
+        Kind::MysqlSql | Kind::MariadbSql if facts.complete != Some(true) => Err(dump_incomplete(facts)),
+        Kind::MysqlSql | Kind::MariadbSql | Kind::Sql => Ok(()),
+        other => Err(not_for(other, kind)),
     }
-    if facts.complete != Some(true) {
-        return Err(dump_incomplete(facts));
-    }
-    Ok(())
 }
 
+/// Runs the client into the new database: starts it (through SSH on a loopback forward that
+/// serves only it), writes the file to it from a thread, and waits for it; on a stop ends it.
 #[allow(clippy::too_many_arguments)]
-async fn into_new(
+async fn load(
     plan: &NewDatabase,
+    client: &Client,
     facts: &Inspected,
-    others: Vec<String>,
-    target: SideConnect,
+    run: RunDir,
+    found: &Found,
+    tls: &MyTls,
     browse: &dyn Connection,
-    load_id: &mut Option<u64>,
     stop: &Stop,
-    progress: &Progress,
+    progress: &Arc<Progress>,
 ) -> Result<Json, Failed> {
-    let conn = target.open(Purpose::Query, stop).await.map_err(|e| db_failed(&e.into_db_error()))?;
-    let id = conn.scalar_u64("SELECT CONNECTION_ID()").await.map_err(|e| db_failed(&e))?;
-    *load_id = Some(id);
-    plain_quotes(conn.as_ref()).await?;
-    reads_as_the_allowlist(conn.as_ref()).await?;
-    let mut filter = MysqlFilter::new(&plan.name, others, facts.database.clone());
-    let gate = ApplyGate::default();
-    let x = Exec { conn: conn.as_ref(), file: &plan.path, maker: Maker::MysqlDump, filter: &mut filter, progress, gate: &gate };
-    let mut running = Box::pin(exec::run(x));
-    let ran = tokio::select! {
+    if stop.is_set() {
+        return Err(cancelled().into());
+    }
+    // The switches are the client's own family's (a chosen client is of the connection's).
+    let Some((program, Some(family))) = found.client().map(|c| (c.program().to_path_buf(), c.reported.as_ref().map(|r| r.family))) else {
+        return Err(super::bad("the client found has no version").into());
+    };
+    let (host, port) = (client.config.host.as_str(), client.config.port);
+    // Through SSH: a loopback forward to the configured host as the SSH server resolves it, for
+    // the client's one connection only.
+    let forward = match &client.tunnel {
+        Some(tunnel) => {
+            Some(tunnel.forward(host, port, FORWARD_ACCEPTS).await.map_err(|e| Failed::from(forward_refused(host, port, &e.to_string())))?)
+        }
+        None => None,
+    };
+    let target = MyTarget { host, port, forward: forward.as_ref().map(|f| f.addr.port()), user: &client.config.user };
+    let mut cmd = ToolCommand::new(program, &run);
+    let built = mysql::connect(&mut cmd, &run, &target, &client.password, tls).and_then(|()| mysql::client_args(&mut cmd, family, &plan.name));
+    if let Err(e) = built {
+        return Err(command_failed(e));
+    }
+    let shown = cmd.shown();
+    let mut running = run::start(cmd, run::Limits::default(), None).map_err(|e| Failed::from(super::bad(e.to_string())))?;
+    if let Some(forward) = &forward {
+        forward.admit_only(running.pid());
+    }
+    let canceller = running.canceller();
+    let input = running.take_stdin();
+    let (path, gzip, counted, on_bad_file) = (plan.path.clone(), facts.compressed, Arc::clone(progress), running.canceller());
+    let feeding = tokio::task::spawn_blocking(move || {
+        let mut input = input.ok_or_else(|| FeedError::Write(std::io::Error::other("the client's input could not be written")))?;
+        let fed = mysql::feed(&path, gzip, &mut input, &counted.bytes);
+        // The client must not take what it got for the whole file: it is ended before its input is.
+        if matches!(fed, Err(FeedError::Read(_))) {
+            on_bad_file.cancel();
+        }
+        drop(input);
+        fed
+    });
+    let mut waiting = std::pin::pin!(tokio::task::spawn_blocking(move || running.wait()));
+    let ended = tokio::select! {
         biased;
-        ran = &mut running => ran,
+        ended = &mut waiting => ended,
         () = stop.stopped() => {
-            gate.cancel();
-            if conn.canceller().cancel().await.is_err() {
-                log::info!("a cancel request was not delivered");
-            }
-            // Ends the load connection on the server, so that nothing of the file runs after the
-            // cancel, whatever the statement in flight does.
-            let _ = browse.run_untyped(&format!("KILL {id}"), QUERY_LIMITS).await;
-            let _ = (&mut running).await;
-            Err(ExecError::Cancelled)
+            progress.set_step(Some(Step::Cleaning));
+            canceller.cancel();
+            (&mut waiting).await
         }
     };
-    drop(running);
-    let done = match ran {
-        Ok(done) => done,
-        Err(e) => {
-            conn.close().await;
-            return Err(failed(e, plan, facts, browse).into());
-        }
-    };
-    conn.close().await;
-    progress.bytes.store(std::fs::metadata(&plan.path).map(|m| m.len()).unwrap_or(0), Ordering::Relaxed);
+    let fed = feeding.await;
+    // Why the SSH server did not carry the client's connection, if it did not: the client says
+    // only that it could not connect.
+    let refused = forward.as_ref().and_then(dbee_ssh::Forward::error);
+    // The client has ended: the forward and the password file go now.
+    drop(forward);
+    drop(run);
+    let ended = ended.map_err(|e| Failed::from(super::bad(e.to_string())))?.map_err(|e| Failed::from(super::bad(e.to_string())))?;
+    log::info!("{} ended: {:?} after {} ms", ended.tool, ended.exit, ended.elapsed.as_millis());
+    if let Ok(Err(FeedError::Read(e))) = &fed {
+        return Err(read_failed(plan.path.clone(), e.to_string()).into());
+    }
+    if ended.cancelled || stop.is_set() {
+        return Err(cancelled().into());
+    }
+    if !ended.success() {
+        return Err(match refused {
+            Some(e) => Failed::from(forward_refused(host, port, &e.to_string())),
+            None => client_failed(&ended, shown, versions(facts, browse)),
+        });
+    }
+    let note = tls.note.map(|n| Words::new(n.code(), n.sentence(client.ask.need.tool())));
     Ok(json!({
         "database": plan.name,
         "path": plan.path,
-        "statements": done.statements,
-        "rows": done.rows,
-        "warnings": repointed_warning(filter.repointed(), &plan.name, facts.database.as_deref()),
-        "tool": Json::Null,
+        "tool": tools::chosen_for(found, &client.ask.need),
+        "warnings": [],
+        "tlsNote": note,
     }))
 }
 
-/// The warning that `n` column defaults now read the new database's sequences, when any do.
-fn repointed_warning((n, table): (u64, Option<&str>), new: &str, own: Option<&str>) -> Vec<Warning> {
-    if n == 0 {
-        return Vec::new();
+/// What a failed import says when the server refused a `DEFINER=` the account may not set.
+const DEFINER_WHAT: &str = " The file names another account than yours as a DEFINER=, which only an account allowed to set it (SET_USER_ID or SUPER) may do: import the file as such an account, or remove its DEFINER= clauses.";
+
+/// `toolFailed` for a client that ended with an error: its error line (`ERROR 1146 (42S02) at line
+/// 55: …`) as the message, the cause the matcher knows, and when the file was made on another
+/// server than this one, both (`versions`); its command line and output for `lastTransfer`.
+fn client_failed(ended: &Ended, shown: String, versions: Option<Versions>) -> Failed {
+    let first_line = ended.first_line();
+    let classified = ended.known();
+    let definer = classified.is_none() && definer_refused(&first_line);
+    let known = if definer { Some(Cause::DefinerNotAllowed) } else { classified.as_ref().map(|c| c.cause) };
+    let mut message = if first_line.is_empty() { format!("{} failed", ended.tool) } else { first_line.clone() };
+    if definer {
+        message.push_str(DEFINER_WHAT);
     }
-    let own = own.unwrap_or("the file's own database");
-    let what = if n == 1 { "1 column default".to_owned() } else { format!("{n} column defaults") };
-    let message = format!("{what} read a sequence of {own}; in {new} they read its sequence of the same name.");
-    vec![Warning { code: WarningCode::DefaultsRepointed, object: table.map(str::to_owned), message }]
+    if let Some(v) = &versions {
+        message.push_str(&format!(" The file was made from {}; this server is {}.", v.file, v.server));
+    }
+    let data = ToolFailed { tool: ended.tool.clone(), exit: ended.exit.code(), first_line, known, object: classified.and_then(|c| c.object), versions };
+    Failed(Box::new((DatabaseError::ToolFailed(data).into_error(message), Some((shown, ended.lines.join("\n"), ended.dropped)))))
 }
 
-/// Turns off the `sql_mode` flags of [`QUOTE_FLAGS`] in the load's session, when the server's
-/// default has them: the file's own `sql_mode` lines may not turn them on again.
-async fn plain_quotes(conn: &dyn Connection) -> Result<(), EngineError> {
-    let r = conn.run_untyped("SELECT @@SESSION.sql_mode", QUERY_LIMITS).await.map_err(|e| db_failed(&e))?;
-    let mode = r.rows.first().and_then(|row| row.first()).cloned().flatten().unwrap_or_default();
-    let flags: Vec<&str> = mode.split(',').map(str::trim).filter(|f| !f.is_empty()).collect();
-    if !flags.iter().any(|f| QUOTE_FLAGS.iter().any(|q| f.eq_ignore_ascii_case(q))) {
-        return Ok(());
-    }
-    // The server's own flag names: letters and `_` only, so they stand in a string as they are.
-    let kept: Vec<&str> = flags
-        .into_iter()
-        .filter(|f| !QUOTE_FLAGS.iter().any(|q| f.eq_ignore_ascii_case(q)) && f.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
-        .collect();
-    let set = format!("SET SESSION sql_mode = '{}'", kept.join(","));
-    conn.run_untyped(&set, QUERY_LIMITS).await.map_err(|e| db_failed(&e))?;
-    Ok(())
-}
-
-/// The load session as the server reads text before the file's first statement: a mode or a
-/// character set the allowlist does not read as the server does is refused before anything runs.
-async fn reads_as_the_allowlist(conn: &dyn Connection) -> Result<(), EngineError> {
-    let sql = "SELECT @@SESSION.sql_mode, @@SESSION.character_set_client, @@SESSION.character_set_connection, @@SESSION.collation_connection";
-    let r = conn.run_untyped(sql, QUERY_LIMITS).await.map_err(|e| db_failed(&e))?;
-    let row = r.rows.into_iter().next().unwrap_or_default();
-    let cell = |i: usize| row.get(i).cloned().flatten().unwrap_or_default();
-    let (mode, client, connection, collation) = (cell(0), cell(1), cell(2), cell(3));
-    match dbee_sql::dumpfilter::mysql::session_refused(&mode, &[&client, &connection, &collation]) {
-        Some(why) => {
-            let words = Words::new("notAllowed", format!("{why}."));
-            let what =
-                Words::new("serverSettings", "Set the account's or the server's sql_mode and character set to the defaults, and import again.");
-            Err(DatabaseError::DumpRefused { why: words, object: None, statement: None, line: None, what_to_do: what }
-                .into_error(format!("The new database's session would read the file otherwise than dbee checks it: {why}; nothing was imported.")))
-        }
-        None => Ok(()),
-    }
-}
-
-/// The executor's error as the command answers it; a server's refusal of a statement names the
-/// server the file was made from and this one, when they differ, as the likely reason.
-fn failed(e: ExecError, plan: &NewDatabase, facts: &Inspected, browse: &dyn Connection) -> EngineError {
-    let tool = match facts.kind {
-        Kind::MariadbSql => "mariadb-dump",
-        _ => "mysqldump",
-    };
-    let made = MadeBy { tool: tool.into(), version: facts.tool.as_ref().and_then(|(_, v)| v.clone()) };
-    let versions = versions(facts, browse);
-    let mut err = exec_failed(e, &plan.path, made);
-    if let (EngineError::Db { code: "server", message, .. }, Some((file, server))) = (&mut err, versions) {
-        *message = format!("{message} The file was made from {file}; this server is {server}.");
-    }
-    err
+/// Whether `line` is the servers' refusal of a statement that needs the right to name another
+/// account as its definer: error 1227 naming `SET_USER_ID` (MySQL 8), `SET USER` (MariaDB) or
+/// `SUPER` (MySQL 5.7, older MariaDB).
+fn definer_refused(line: &str) -> bool {
+    line.starts_with("ERROR 1227 ") && ["SET_USER_ID", "SET USER", "SUPER"].iter().any(|r| line.contains(r))
 }
 
 /// The file's server and this one, `("MySQL 8.0.46", "MySQL 5.7.44")`, when they differ.
-fn versions(facts: &Inspected, browse: &dyn Connection) -> Option<(String, String)> {
+fn versions(facts: &Inspected, browse: &dyn Connection) -> Option<Versions> {
     let info = browse.info();
     let file = format!("{} {}", facts.engine?, plain_version(facts.server_version.as_deref()?));
     let server = format!("{} {}", info.product, plain_version(&info.version));
-    (file != server).then_some((file, server))
+    (file != server).then_some(Versions { file, server })
 }
 
 /// A server's version number without what MySQL's tools and MariaDB put around it:
@@ -349,5 +417,20 @@ mod tests {
         assert_eq!(plain_version("5.5.5-10.11.19-MariaDB-ubu2204"), "10.11.19");
         assert_eq!(plain_version("13.0.2-MariaDB-ubu2604"), "13.0.2");
         assert_eq!(plain_version("8.0.46"), "8.0.46");
+    }
+
+    /// The servers' refusal of a definer, in each family's words, and not a 1227 for another
+    /// right.
+    #[test]
+    fn a_definer_refusal_is_known_by_its_words() {
+        for line in [
+            "ERROR 1227 (42000) at line 12: Access denied; you need (at least one of) the SUPER or SET_USER_ID privilege(s) for this operation",
+            "ERROR 1227 (42000) at line 12: Access denied; you need (at least one of) the SUPER, SET USER privilege(s) for this operation",
+            "ERROR 1227 (42000) at line 12: Access denied; you need (at least one of) the SUPER privilege(s) for this operation",
+        ] {
+            assert!(definer_refused(line), "{line}");
+        }
+        assert!(!definer_refused("ERROR 1227 (42000) at line 9: Access denied; you need (at least one of) the SHUTDOWN privilege(s) for this operation"));
+        assert!(!definer_refused("ERROR 1146 (42S02) at line 3: Table 'x.SUPER' doesn't exist"));
     }
 }
