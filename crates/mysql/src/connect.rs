@@ -317,7 +317,6 @@ async fn start_tls(packets: Packets, config: Arc<ClientConfig>, host: &str) -> R
     Ok((Packets::resume(Box::new(stream), seq, LOGIN_MAX_PAYLOAD), fingerprint))
 }
 
-/// The SHA-256 of `bytes`.
 fn sha256(bytes: &[u8]) -> [u8; 32] {
     let mut out = [0u8; 32];
     let digest = ring::digest::digest(&ring::digest::SHA256, bytes);
