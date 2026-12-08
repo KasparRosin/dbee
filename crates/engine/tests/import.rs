@@ -646,6 +646,10 @@ fn one_key_twice_in_the_file_is_the_same_in_one_batch_or_two() {
                     "stop" => {
                         let e = r.expect_err("stop");
                         assert_eq!((e.code(), e.data()["row"].clone()), ("sameKey", second_row.clone()), "{name} {apart}: {e} {}", e.data());
+                        // The file holds the key twice: the refusal says so, with both rows and lines.
+                        assert_eq!(e.data()["first"], json!({ "row": 1, "line": 2 }), "{name} {apart}: {e} {}", e.data());
+                        let both = format!("Rows 1 and {second_row} of the file (lines 2 and {})", apart + 3);
+                        assert!(e.to_string().starts_with(&both), "{name} {apart}: {e}");
                         assert_eq!(count, "0", "{name} {apart}");
                     }
                     _ => {
