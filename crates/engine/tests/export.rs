@@ -1379,6 +1379,10 @@ fn an_inheritance_childs_rows_are_written_once() {
         assert_eq!((file(&dir, &parent), file(&dir, &kid)), ("id\n1\n".to_owned(), "id\n2\n3\n".to_owned()), "{name}: parent and child");
         let dir = several(&mut s, "pgw", json!([parent, grand, whole]));
         let got = (file(&dir, &parent), file(&dir, &grand), file(&dir, &whole));
-        assert_eq!(got, ("id\n1\n2\n".to_owned(), "id\n3\n".to_owned(), "id\n4\n11\n".to_owned()), "{name}: parent and grandchild, and a partitioned table");
+        assert_eq!(
+            got,
+            ("id\n1\n2\n".to_owned(), "id\n3\n".to_owned(), "id\n4\n11\n".to_owned()),
+            "{name}: parent and grandchild, and a partitioned table"
+        );
     }
 }

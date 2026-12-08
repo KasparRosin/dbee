@@ -624,7 +624,10 @@ async fn export_several(
             // meanwhile): never replaced.
             let dest = part.destination().to_owned();
             if !there.contains(&t.path) && std::fs::symlink_metadata(&dest).is_ok() {
-                let why = format!("another table of this export has the same file name here (`{}`): this folder does not tell their names apart", t.table.name);
+                let why = format!(
+                    "another table of this export has the same file name here (`{}`): this folder does not tell their names apart",
+                    t.table.name
+                );
                 return Err(file_failed(&dest, why));
             }
             finish(part).await?;
@@ -663,7 +666,8 @@ fn with_written(e: EngineError, written: Vec<Json>, not_written: &[OneTable]) ->
     }
     let named = |paths: Vec<&Path>| {
         let more = paths.len().saturating_sub(FILES_NAMED);
-        let mut said: Vec<String> = paths.iter().take(FILES_NAMED).map(|p| p.file_name().unwrap_or(p.as_os_str()).to_string_lossy().into_owned()).collect();
+        let mut said: Vec<String> =
+            paths.iter().take(FILES_NAMED).map(|p| p.file_name().unwrap_or(p.as_os_str()).to_string_lossy().into_owned()).collect();
         if more > 0 {
             said.push(format!("and {more} more"));
         }

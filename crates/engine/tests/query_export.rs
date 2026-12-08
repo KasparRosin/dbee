@@ -535,10 +535,9 @@ fn a_tab_reading_as_another_role_is_not_run_again() {
     let _role = Scratch(&t, vec![format!("ROLE IF EXISTS \"{role}\"")]);
     q(&t, &format!("CREATE ROLE \"{role}\""));
     let mut s: TestSession = connected_to(&t);
-    for (set, reset) in [
-        (format!("SET SESSION AUTHORIZATION \"{role}\""), "RESET SESSION AUTHORIZATION"),
-        (format!("SET ROLE \"{role}\""), "RESET ROLE"),
-    ] {
+    for (set, reset) in
+        [(format!("SET SESSION AUTHORIZATION \"{role}\""), "RESET SESSION AUTHORIZATION"), (format!("SET ROLE \"{role}\""), "RESET ROLE")]
+    {
         query(&mut s, &set);
         let r = again(&mut s, "SELECT n, current_user AS who FROM generate_series(1, 10001) AS n");
         assert_eq!(r["results"][0]["complete"], false, "{set}: {r}");
