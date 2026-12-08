@@ -1266,7 +1266,11 @@ fn close_question_is_one_function() {
         assert_eq!((f.code(), ours(f.data().to_string())), (c.code(), c.data().to_string()), "{f:?} / {c:?}");
         let (f, c) = (f.to_string(), c.to_string());
         assert!(f.starts_with("Open shop_new? ") && c.starts_with("Disconnect from "), "{f} / {c}");
-        assert_eq!(f.split_once("? ").map(|(_, rest)| ours(rest.to_owned())), c.split_once("? ").map(|(_, rest)| rest.to_owned()), "the same words after the question");
+        assert_eq!(
+            f.split_once("? ").map(|(_, rest)| ours(rest.to_owned())),
+            c.split_once("? ").map(|(_, rest)| rest.to_owned()),
+            "the same words after the question"
+        );
     };
     let mut s = m4_session(false);
     assert!(asked(&s).is_none());
@@ -1744,7 +1748,12 @@ fn close_asks_the_questions_of_before_plus_the_transfer() {
     let cases: [(&[&str], &str, Option<&str>, String); 5] = [
         (&["transferRunning"], "needsConfirm", Some("transferRunning"), export.to_owned()),
         (&["queryText", "transferRunning"], "needsConfirm", Some("transferRunning"), format!("{export} {text}")),
-        (&["queryText", "stagedEdits"], "needsConfirm", Some("queryText"), "The text of 1 query tab and the staged changes of 1 table tab will be lost.".to_owned()),
+        (
+            &["queryText", "stagedEdits"],
+            "needsConfirm",
+            Some("queryText"),
+            "The text of 1 query tab and the staged changes of 1 table tab will be lost.".to_owned(),
+        ),
         (&["stagedEdits"], "needsConfirm", Some("stagedEdits"), "The staged changes of 1 table tab will be lost.".to_owned()),
         (&["openTransaction", "queryText", "transferRunning"], "needsTransactionEnd", None, format!("{export} {text}")),
     ];

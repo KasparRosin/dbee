@@ -1939,7 +1939,9 @@ pub(crate) fn transfer_sentence(t: &crate::transfers::Transfer, doing: &str) -> 
     let running = match (t.kind, file, schema, database) {
         (TransferKind::Export, Some(f), ..) => format!("An export to {f}"),
         (TransferKind::Export, None, Some(s), _) => {
-            return format!("An export of {s}'s tables is still running. {doing} stops it: the files already written stay, and the one being written is removed.");
+            return format!(
+                "An export of {s}'s tables is still running. {doing} stops it: the files already written stay, and the one being written is removed."
+            );
         }
         (TransferKind::DatabaseExport, _, _, Some(d)) => format!("Exporting {d}"),
         (TransferKind::DatabaseExport, Some(f), ..) => format!("An export to {f}"),

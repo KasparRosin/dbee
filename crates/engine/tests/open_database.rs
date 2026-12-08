@@ -154,11 +154,18 @@ fn open_database_asks_about_a_transaction_first() {
     assert!(only(&s)["transaction"].is_object(), "{}", only(&s));
     let e = s.run_blocking("connection.openDatabase", json!({ "database": "postgres" }), T).unwrap_err();
     assert_eq!(e.code(), "needsTransactionEnd", "{e}");
-    assert_eq!((e.data()["state"].clone(), e.data()["lost"].clone()), (json!("open"), json!("The text of 1 query tab will be lost.")), "{}", e.data());
+    assert_eq!(
+        (e.data()["state"].clone(), e.data()["lost"].clone()),
+        (json!("open"), json!("The text of 1 query tab will be lost.")),
+        "{}",
+        e.data()
+    );
     assert!(e.to_string().starts_with("Open postgres?"), "{e}");
     assert_eq!(only(&s)["database"], "dbee");
     assert!(only(&s)["transaction"].is_object(), "{}", only(&s));
-    let r = s.run_blocking("connection.openDatabase", json!({ "database": "postgres", "force": true }), T).unwrap_or_else(|e| panic!("{e} [{}]", e.code()));
+    let r = s
+        .run_blocking("connection.openDatabase", json!({ "database": "postgres", "force": true }), T)
+        .unwrap_or_else(|e| panic!("{e} [{}]", e.code()));
     assert_eq!(r["connection"]["database"], "postgres", "{r}");
     assert_eq!(only(&s)["transaction"], Json::Null);
 }
