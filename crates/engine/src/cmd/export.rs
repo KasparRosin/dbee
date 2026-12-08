@@ -1992,7 +1992,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&folder);
     }
 
-    /// Closing one connection stops its own transfer and leaves another connection's running.
+    /// Closing one connection stops its own transfer and leaves another connection's running. Each
+    /// transfer runs until it is told to stop and then answers `cancelled`, as a real one does: the
+    /// close waits for its own connection's transfer only.
     #[test]
     fn closing_one_connection_leaves_another_connections_transfer_running() {
         let (mut s, a, b) = two_connections();
@@ -2006,7 +2008,12 @@ mod tests {
                 stop: Arc::clone(&stop),
                 progress: Arc::default(),
             };
-            crate::transfers::start(s, "schema.exportTables", started, |_| std::future::pending::<Result<Json, EngineError>>(), |_| {});
+            let told = Arc::clone(&stop);
+            let runs_until_stopped = async move {
+                told.stopped().await;
+                Err::<Json, EngineError>(cancelled())
+            };
+            crate::transfers::start(s, "schema.exportTables", started, |_| runs_until_stopped, |_| {});
             stop
         };
         let (stop_a, stop_b) = (start(&mut s, a), start(&mut s, b));

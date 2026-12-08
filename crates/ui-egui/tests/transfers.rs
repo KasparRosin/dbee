@@ -624,24 +624,6 @@ fn files_already_in_the_folder_are_replaced_after_one_note() {
 }
 
 #[test]
-fn closing_while_several_tables_export_says_no_files_are_left() {
-    let db = dbee_testkit::require_testdb!();
-    let mut ui = on_orders(db);
-    ui.execute("test.fakeTransfer", json!({ "ms": 60000, "stopMs": 300 }));
-    tables_dialog(&mut ui);
-    let folder = ui.home.home.join("several");
-    type_folder(&mut ui, &folder);
-    ui.click("dialog-ok");
-    ui.until("the export running", |ui| !transfers(ui).is_empty());
-    menu(&mut ui, "File", "connection.close");
-    assert_eq!(dialog(&mut ui), json!("confirm"));
-    let text = ui.value("dialog-text");
-    let stays = " Disconnecting stops it: the files already written stay, and the one being written is removed.";
-    assert!(text.as_str().is_some_and(|t| t.ends_with(stays)), "files, for several tables: {text}");
-    ui.click("dialog-cancel");
-}
-
-#[test]
 fn the_schema_row_spins_and_cancels_its_export() {
     let db = dbee_testkit::require_testdb!();
     let mut ui = on_orders(db);
@@ -760,14 +742,37 @@ fn a_filtered_sorted_tab_exports_its_rows_in_its_order() {
 
 // ---- Closing and quitting while a transfer runs ------------------------------------------------
 
-/// `shop.orders` exporting into `orders.csv` for a minute; a cancel takes `stop_ms`.
-fn exporting(db: &dbee_testkit::TestDb, stop_ms: u64) -> (Ui, std::path::PathBuf) {
-    let mut ui = on_orders(db);
-    ui.execute("test.fakeTransfer", json!({ "ms": 60000, "stopMs": stop_ms }));
-    start_export(&mut ui);
+/// A scratch table of pg14 with two rows, for an export that runs until it is stopped: made
+/// before the window connects, so its catalog has it.
+fn held_table(db: &dbee_testkit::TestDb) -> common::Scratch {
+    common::Scratch::new(db, "held", |n| format!("CREATE TABLE scratch.{n} (id int); INSERT INTO scratch.{n} VALUES (1), (2)"))
+}
+
+/// Another session's lock on `table`, until dropped: an export of it waits for the lock, so it
+/// runs until it is stopped. Dropped before the table's guard.
+fn lock(db: &dbee_testkit::TestDb, table: &common::Scratch) -> dbee_testkit::Held {
+    dbee_testkit::hold(pg14_server(db), &format!("LOCK TABLE scratch.{} IN ACCESS EXCLUSIVE MODE", table.0)).unwrap()
+}
+
+/// Starts the real `table.export` of `table` into `held.csv` in the home, and frames until it
+/// runs: the file.
+fn start_held_export(ui: &mut Ui, table: &common::Scratch) -> std::path::PathBuf {
+    let path = ui.home.home.join("held.csv");
+    let params = json!({ "schema": "scratch", "table": table.0, "path": path });
+    let r = ui.call("engine.execute", json!({ "command": "table.export", "params": params, "wait": false }));
+    assert!(r["result"]["job"].is_u64(), "a job: {r}");
     ui.until("the export running", |ui| !transfers(ui).is_empty());
-    let path = ui.home.home.join("orders.csv");
-    (ui, path)
+    path
+}
+
+/// A pg14 window with a real export running until it is stopped: the window, the file, and the
+/// guards (the lock's last, so it is let go first).
+fn exporting(db: &dbee_testkit::TestDb) -> (Ui, std::path::PathBuf, common::Scratch, dbee_testkit::Held) {
+    let table = held_table(db);
+    let mut ui = on_orders(db);
+    let held = lock(db, &table);
+    let path = start_held_export(&mut ui, &table);
+    (ui, path, table, held)
 }
 
 /// The desktop asks the window to close (its close button), and a frame.
@@ -781,253 +786,58 @@ fn closed(ui: &Ui) -> bool {
     ui.sent.contains(&egui::ViewportCommand::Close)
 }
 
+/// A disconnect while an export runs asks first, as for query text: the export's sentence, and
+/// nothing stopped. CANCEL keeps the export and the connection; CLOSE ANYWAY stops the export,
+/// which leaves no file, then the connection closes.
 #[test]
-fn closing_the_connection_asks_and_stop_export_stops_it() {
+fn disconnecting_asks_about_the_export_and_stops_it_only_after_the_answer() {
     let db = dbee_testkit::require_testdb!();
-    let (mut ui, path) = exporting(db, 300);
+    let (mut ui, path, _table, _held) = exporting(db);
+    let name = ui.value("status-connection").as_str().unwrap_or_default().to_owned();
     menu(&mut ui, "File", "connection.close");
     assert_eq!(dialog(&mut ui), json!("confirm"));
-    assert_eq!(ui.value("dialog-text"), json!("An export to orders.csv is still running. Disconnecting stops it, and no file is left."));
-    assert_eq!(ui.value("dialog-ok"), json!("Disconnect anyway"));
-    assert!(ui.texts().iter().any(|(_, g)| g.text() == "Disconnect anyway?"), "its title");
-    assert!(!transfers(&mut ui).is_empty(), "nothing stopped before the answer");
+    let said = format!("Disconnect from {name}? An export to held.csv is still running. Disconnecting stops it, and no file is left.");
+    assert_eq!(ui.value("dialog-text"), json!(said));
+    assert_eq!(ui.value("dialog-ok"), json!("Close anyway"));
+    ui.click("dialog-cancel");
+    for _ in 0..3 {
+        ui.frame();
+    }
+    assert!(dialog(&mut ui).is_null());
+    assert_eq!(ui.document()["screen"], "workspace", "still connected");
+    assert_eq!(transfers(&mut ui).len(), 1, "the export goes on");
+    menu(&mut ui, "File", "connection.close");
+    assert_eq!(ui.value("dialog-text"), json!(said), "asked again");
     ui.click("dialog-ok");
     ui.until("the connection closed", |ui| ui.document()["screen"] == "connections");
     assert!(transfers(&mut ui).is_empty(), "the export stopped");
     assert!(!path.exists(), "and left no file");
 }
 
-/// A loss that comes after the question was asked joins the question before it is answered: the
-/// text typed meanwhile is named beside the export, and CANCEL then keeps both.
+/// A quit with only an export running asks (it would close without asking otherwise); QUIT
+/// ANYWAY stops the export, and the window closes once it has stopped.
 #[test]
-fn a_loss_that_comes_under_the_question_joins_it() {
+fn quitting_with_only_an_export_asks_then_closes_once_it_has_stopped() {
     let db = dbee_testkit::require_testdb!();
-    let (mut ui, _) = exporting(db, 300);
-    menu(&mut ui, "File", "connection.close");
-    assert_eq!(ui.value("dialog-text"), json!("An export to orders.csv is still running. Disconnecting stops it, and no file is left."));
-    ui.execute("tab.newQuery", json!({ "text": "select 1 -- not saved" }));
-    ui.frame();
-    assert_eq!(
-        ui.value("dialog-text"),
-        json!("An export to orders.csv is still running. Disconnecting stops it, and no file is left. The text of 1 query tab will be lost.")
-    );
-    ui.click("dialog-cancel");
-    ui.frame();
-    assert!(!transfers(&mut ui).is_empty(), "the export still runs");
-    assert_eq!(ui.document()["screen"], "workspace");
-    ui.execute("export.cancel", json!({}));
-}
-
-/// The tester's stale question: an export that ends while the question is up leaves it, and the
-/// question says so; once nothing is lost it says that, and its button closes.
-#[test]
-fn an_export_that_ends_under_the_question_leaves_it() {
-    let db = dbee_testkit::require_testdb!();
-    let (mut ui, _) = exporting(db, 300);
-    ui.execute("tab.newQuery", json!({ "text": "select 1 -- not saved" }));
-    ui.frame();
-    menu(&mut ui, "File", "connection.close");
-    assert_eq!(
-        ui.value("dialog-text"),
-        json!("An export to orders.csv is still running. Disconnecting stops it, and no file is left. The text of 1 query tab will be lost.")
-    );
-    ui.execute("export.cancel", json!({}));
-    ui.until("the export ended", |ui| transfers(ui).is_empty());
-    ui.frame();
-    assert_eq!(ui.value("dialog-text"), json!("The text of 1 query tab will be lost."), "the export left the question");
-    ui.execute("query.setText", json!({ "text": "" }));
-    ui.frame();
-    assert_eq!(ui.value("dialog-text"), json!("Nothing is lost now."));
-    assert_eq!(ui.value("dialog-ok"), json!("Disconnect"), "nothing left to lose: DISCONNECT, not DISCONNECT ANYWAY");
-    ui.click_when_on("dialog-ok");
-    ui.until("the connection closed", |ui| ui.document()["screen"] == "connections");
-}
-
-/// A close question asked again in place takes no answer at once: a press that comes in the frame
-/// it changed, or just after, was meant for the question as it was. Its answers show off, then
-/// come on, and only then does a press answer it.
-#[test]
-fn a_close_question_that_changed_takes_no_press_at_once() {
-    let db = dbee_testkit::require_testdb!();
-    let mut ui = on_orders(db);
-    ui.execute("tab.newQuery", json!({ "text": "select 1 -- not saved" }));
-    ui.frame();
-    menu(&mut ui, "File", "connection.close");
-    assert_eq!(ui.value("dialog-text"), json!("The text of 1 query tab will be lost."));
-    ui.execute("query.setText", json!({ "text": "" }));
-    ui.click("dialog-ok");
-    for _ in 0..3 {
-        ui.frame();
-    }
-    assert_eq!(ui.document()["screen"], "workspace", "the press met the changed question and did nothing");
-    assert_eq!(ui.value("dialog-text"), json!("Nothing is lost now."));
-    assert_eq!(ui.tag("dialog-ok").and_then(|t| t.get("enabled").cloned()), Some(json!(false)), "DISCONNECT off while held");
-    ui.click_when_on("dialog-ok");
-    ui.until("the connection closed", |ui| ui.document()["screen"] == "connections");
-}
-
-/// The question counts what is lost now, not kinds of loss: a second tab of text typed while it is
-/// up is counted before the answer.
-#[test]
-fn a_loss_of_the_same_kind_under_the_question_is_counted() {
-    let db = dbee_testkit::require_testdb!();
-    let mut ui = on_orders(db);
-    ui.execute("tab.newQuery", json!({ "text": "select 1 -- one" }));
-    ui.frame();
-    menu(&mut ui, "File", "connection.close");
-    assert_eq!(ui.value("dialog-text"), json!("The text of 1 query tab will be lost."));
-    ui.execute("tab.newQuery", json!({ "text": "select 2 -- two" }));
-    ui.frame();
-    assert_eq!(ui.value("dialog-text"), json!("The text of 2 query tabs will be lost."));
-    ui.click_when_on("dialog-ok");
-    ui.until("the connection closed", |ui| ui.document()["screen"] == "connections");
-}
-
-/// An export and unsaved query text: one question names both; CANCEL leaves the export running
-/// and the connection open.
-#[test]
-fn a_disconnect_with_an_export_and_text_cancelled_keeps_the_export() {
-    let db = dbee_testkit::require_testdb!();
-    let (mut ui, _) = exporting(db, 300);
-    ui.execute("tab.newQuery", json!({ "text": "select 1 -- not saved" }));
-    ui.frame();
-    menu(&mut ui, "File", "connection.close");
-    assert_eq!(
-        ui.value("dialog-text"),
-        json!("An export to orders.csv is still running. Disconnecting stops it, and no file is left. The text of 1 query tab will be lost.")
-    );
-    assert!(ui.texts().iter().any(|(_, g)| g.text() == "Disconnect anyway?"), "its title");
-    ui.click("dialog-cancel");
-    for _ in 0..3 {
-        ui.frame();
-    }
-    assert!(!transfers(&mut ui).is_empty(), "the export still runs");
-    assert_eq!(ui.document()["screen"], "workspace");
-    ui.execute("export.cancel", json!({}));
-}
-
-/// A quit while a query result exports, with the query's text unsaved: one question, and after
-/// QUIT ANYWAY the window closes by itself once the export has stopped.
-#[test]
-fn a_quit_during_a_query_export_with_unsaved_text_asks_once_and_closes() {
-    let db = dbee_testkit::require_testdb!();
-    let mut ui = ran(db, "select id from shop.orders order by id limit 3");
-    ui.execute("test.fakeTransfer", json!({ "ms": 60000, "stopMs": 300 }));
-    query_dialog(&mut ui);
-    let path = ui.home.home.join("result.csv");
-    type_file(&mut ui, &path);
-    ui.key("Enter");
-    ui.until("the export running", |ui| !transfers(ui).is_empty());
-    close_request(&mut ui);
-    let text = ui.value("dialog-text");
-    assert!(
-        text.as_str()
-            .is_some_and(|t| t.starts_with("An export to result.csv is still running. Quitting stops it")
-                && t.contains("The text of 1 query tab will be lost.")),
-        "one question names both: {text}"
-    );
-    ui.click("dialog-ok");
-    ui.until("the window to close", |ui| {
-        let d = ui.inspect()["dialog"].clone();
-        assert!(d.is_null() || d == "confirm", "no second question: {d}");
-        closed(ui)
-    });
-    assert!(!path.exists());
-}
-
-/// An export and an open transaction: one question, the transaction's, that names the export too;
-/// nothing is stopped before it is answered; ROLLBACK stops the export, then closes.
-#[test]
-fn after_stop_an_open_transaction_is_still_asked_about() {
-    let db = dbee_testkit::require_testdb!();
-    let (mut ui, path) = exporting(db, 300);
-    ui.execute("tab.newQuery", json!({ "text": "begin" }));
-    ui.execute("query.run", json!({}));
-    ui.until("the transaction open", |ui| ui.document()["query"]["running"].is_null());
-    ui.execute("query.setText", json!({ "text": "" }));
-    menu(&mut ui, "File", "connection.close");
-    assert_eq!(dialog(&mut ui), json!("transactionEnd"), "the transaction is the question");
-    let text = ui.value("dialog-text");
-    assert!(
-        text.as_str().is_some_and(|t| t.contains(" has a transaction that isn't committed yet. An export to orders.csv is still running.")),
-        "one question names both: {text}"
-    );
-    assert!(!transfers(&mut ui).is_empty(), "nothing stopped before the answer");
-    ui.click("dialog-rollback");
-    ui.until("the connection closed", |ui| ui.document()["screen"] == "connections");
-    assert!(transfers(&mut ui).is_empty() && !path.exists(), "the export stopped and left no file");
-}
-
-/// An export that is still stopping after the wait: the disconnect the user answered does not
-/// happen (it is never forced), and a notice says so.
-#[test]
-fn a_disconnect_whose_export_outlives_the_wait_stays_connected_and_says_so() {
-    let db = dbee_testkit::require_testdb!();
-    let (mut ui, _) = exporting(db, 30_000);
-    ui.execute("tab.newQuery", json!({ "text": "select 1 -- not saved" }));
-    ui.frame();
-    let name = ui.value("status-connection");
-    let name = name.as_str().unwrap_or_default().to_owned();
-    menu(&mut ui, "File", "connection.close");
-    assert_eq!(ui.value("dialog-ok"), json!("Disconnect anyway"));
-    ui.click("dialog-ok");
-    // While the window waits for the export to stop: no question, still connected, and the
-    // footer says STOPPING where CANCEL was.
-    ui.until("STOPPING", |ui| ui.tag("status-stopping").is_some());
-    assert!(ui.inspect()["dialog"].is_null(), "nothing asked while it waits");
-    assert_eq!(ui.document()["screen"], "workspace", "still connected while it waits");
-    assert!(ui.tag("status-cancel").is_none(), "STOPPING stands in CANCEL's place");
-    ui.until("the notice", |ui| ui.tag("notice").is_some());
-    let said = ui.value("notice");
-    let want = format!("An export to orders.csv is still stopping, so dbee stayed connected to {name}: disconnect again once it has stopped.");
-    assert!(!name.is_empty() && said == json!(want), "the engine's words, the connection named: {said}");
-    assert_eq!(ui.document()["screen"], "workspace", "still connected");
-    assert!(ui.inspect()["dialog"].is_null(), "nothing asked meanwhile");
-}
-
-#[test]
-fn cancel_keeps_the_export_and_the_connection() {
-    let db = dbee_testkit::require_testdb!();
-    let (mut ui, _) = exporting(db, 300);
-    menu(&mut ui, "File", "connection.close");
-    assert_eq!(dialog(&mut ui), json!("confirm"));
-    ui.click("dialog-cancel");
-    for _ in 0..5 {
-        ui.frame();
-    }
-    assert!(dialog(&mut ui).is_null());
-    assert_eq!(ui.document()["screen"], "workspace", "still connected");
-    assert_eq!(transfers(&mut ui).len(), 1, "the export goes on");
-    ui.execute("export.cancel", json!({}));
-}
-
-/// A quit with only an export running asks (it closed without asking before), and after QUIT
-/// ANYWAY the prompt stays with its buttons off while the export stops, then the window closes.
-#[test]
-fn quitting_with_only_an_export_asks_then_waits_for_it() {
-    let db = dbee_testkit::require_testdb!();
-    let (mut ui, path) = exporting(db, 1500);
+    let (mut ui, path, _table, _held) = exporting(db);
     close_request(&mut ui);
     assert!(ui.sent.contains(&egui::ViewportCommand::CancelClose), "the window stays to ask");
     assert_eq!(dialog(&mut ui), json!("confirm"));
-    assert_eq!(ui.value("dialog-text"), json!("An export to orders.csv is still running. Quitting stops it, and no file is left."));
+    assert_eq!(ui.value("dialog-text"), json!("An export to held.csv is still running. Quitting stops it, and no file is left."));
     assert_eq!(ui.value("dialog-ok"), json!("Quit anyway"));
+    assert!(!transfers(&mut ui).is_empty(), "nothing stopped before the answer");
     ui.click("dialog-ok");
-    ui.frame();
-    assert_eq!(ui.value("dialog-waiting"), json!("Stopping the export to orders.csv…"));
-    assert_eq!(ui.tag("dialog-ok").and_then(|t| t.get("enabled").cloned()), Some(json!(false)), "its buttons off");
-    assert!(!closed(&ui), "not before the export has stopped");
     ui.until("the window to close", |ui| closed(ui));
     assert!(transfers(&mut ui).is_empty(), "the export had ended when the window closed");
-    assert!(!path.exists());
+    assert!(!path.exists(), "no file left");
 }
 
-/// A quit with a query running and an export, and nothing else to lose: the one question names
-/// both, and CANCEL stops neither.
+/// A quit with a query running and an export, and nothing else to lose: the close itself asks,
+/// naming the query and then the export; CANCEL stops neither.
 #[test]
 fn a_quit_with_a_query_running_names_the_export_too() {
     let db = dbee_testkit::require_testdb!();
-    let (mut ui, _) = exporting(db, 300);
+    let (mut ui, _path, _table, _held) = exporting(db);
     ui.execute("tab.newQuery", json!({ "text": "select pg_sleep(30)" }));
     ui.ok("engine.execute", json!({ "command": "query.run", "params": {}, "wait": false }));
     ui.until("the query running", |ui| !ui.document()["query"]["running"].is_null());
@@ -1035,11 +845,8 @@ fn a_quit_with_a_query_running_names_the_export_too() {
     ui.frame();
     close_request(&mut ui);
     let text = ui.value("dialog-text");
-    assert!(
-        text.as_str().is_some_and(|t| t.starts_with("An export to orders.csv is still running. Quitting stops it, and no file is left. ")
-            && t.ends_with(" is still running. Quitting stops it.")),
-        "the query and the export: {text}"
-    );
+    let both = " is still running. Quitting stops it. An export to held.csv is still running. Quitting stops it, and no file is left.";
+    assert!(text.as_str().is_some_and(|t| t.ends_with(both)), "the query, then the export: {text}");
     ui.click("dialog-cancel");
     for _ in 0..3 {
         ui.frame();
@@ -1050,41 +857,25 @@ fn a_quit_with_a_query_running_names_the_export_too() {
     ui.execute("export.cancel", json!({}));
 }
 
-/// A query running inside the open transaction is named once in the quit question: by the
-/// transaction's sentence, not again as a query that quitting stops.
+/// An export and an open transaction: the transaction's question, which names the export after
+/// it; nothing is stopped before it is answered; ROLLBACK stops the export, then closes.
 #[test]
-fn a_query_running_in_the_transaction_is_named_once_when_quitting() {
+fn a_transaction_is_asked_about_first_and_the_export_with_it() {
     let db = dbee_testkit::require_testdb!();
-    let (mut ui, _) = exporting(db, 300);
+    let (mut ui, path, _table, _held) = exporting(db);
     ui.execute("tab.newQuery", json!({ "text": "begin" }));
     ui.execute("query.run", json!({}));
-    ui.execute("query.setText", json!({ "text": "select pg_sleep(30)" }));
-    ui.ok("engine.execute", json!({ "command": "query.run", "params": {}, "wait": false }));
-    ui.until("the query running", |ui| !ui.document()["query"]["running"].is_null());
+    ui.until("the transaction open", |ui| ui.document()["query"]["running"].is_null());
     ui.execute("query.setText", json!({ "text": "" }));
-    ui.frame();
-    close_request(&mut ui);
+    menu(&mut ui, "File", "connection.close");
+    assert_eq!(dialog(&mut ui), json!("transactionEnd"), "the transaction is the question");
     let text = ui.value("dialog-text");
-    let said = text.as_str().unwrap_or_default();
-    assert_eq!(said.matches(" is still running").count(), 2, "the export and the transaction's query, each once: {said}");
-    ui.click("dialog-cancel");
-    ui.frame();
-    ui.execute("query.cancel", json!({}));
-    ui.execute("export.cancel", json!({}));
-}
-
-#[test]
-fn a_quit_closes_after_ten_seconds_if_the_export_never_ends() {
-    let db = dbee_testkit::require_testdb!();
-    let (mut ui, _) = exporting(db, 120_000);
-    close_request(&mut ui);
-    ui.click("dialog-ok");
-    ui.frame();
-    let asked = std::time::Instant::now();
-    assert!(ui.tag("dialog-waiting").is_some());
-    ui.until("the window to close", |ui| closed(ui));
-    let waited = asked.elapsed().as_secs_f64();
-    assert!((9.0..30.0).contains(&waited), "about 10 s: {waited:.1}");
+    let both = " has a transaction that isn't committed yet. An export to held.csv is still running. Disconnecting stops it, and no file is left.";
+    assert!(text.as_str().is_some_and(|t| t.ends_with(both)), "the transaction, then the export: {text}");
+    assert!(!transfers(&mut ui).is_empty(), "nothing stopped before the answer");
+    ui.click("dialog-rollback");
+    ui.until("the connection closed", |ui| ui.document()["screen"] == "connections");
+    assert!(transfers(&mut ui).is_empty() && !path.exists(), "the export stopped and left no file");
 }
 
 // ---- Export a database (Postgres) --------------------------------
@@ -2460,39 +2251,16 @@ fn an_export_of_a_result_the_tab_has_run_past_is_refused_in_words() {
     assert!(transfers(&mut ui).is_empty() && !path.exists(), "nothing written");
 }
 
-/// The window stops nothing itself: when a loss came after the question was answered, the close
-/// asks again, and CANCEL on that second question leaves the export running and the connection
-/// open.
-#[test]
-fn a_cancelled_second_question_leaves_the_export_running() {
-    let db = dbee_testkit::require_testdb!();
-    let (mut ui, _) = exporting(db, 300);
-    menu(&mut ui, "File", "connection.close");
-    assert_eq!(ui.value("dialog-text"), json!("An export to orders.csv is still running. Disconnecting stops it, and no file is left."));
-    ui.execute("tab.newQuery", json!({ "text": "select 1 -- not saved" }));
-    ui.click("dialog-ok");
-    ui.until("the question again", |ui| {
-        ui.tag("dialog-text").is_some_and(|t| t["value"].as_str().is_some_and(|s| s.ends_with("The text of 1 query tab will be lost.")))
-    });
-    ui.click_when_on("dialog-cancel");
-    for _ in 0..5 {
-        ui.frame();
-    }
-    assert_eq!(transfers(&mut ui).len(), 1, "the export goes on");
-    assert_eq!(ui.document()["screen"], "workspace", "still connected");
-    ui.execute("export.cancel", json!({}));
-}
-
 /// A disconnect answered COMMIT whose commit fails: the engine ends the transaction before it
 /// stops anything, so the export goes on, the connection stays, and the failure is said.
 #[test]
 fn a_commit_that_fails_on_disconnect_leaves_the_export_running() {
     let db = dbee_testkit::require_testdb!();
-    let table = common::Scratch::new(db, "deferred", |n| {
+    let deferred = common::Scratch::new(db, "deferred", |n| {
         format!("CREATE TABLE scratch.{n} (id int PRIMARY KEY, parent int REFERENCES scratch.{n} (id) DEFERRABLE INITIALLY DEFERRED)")
     });
-    let (mut ui, _) = exporting(db, 300);
-    ui.execute("tab.newQuery", json!({ "text": format!("begin; insert into scratch.{} values (1, 99)", table.0) }));
+    let (mut ui, _path, _table, _held) = exporting(db);
+    ui.execute("tab.newQuery", json!({ "text": format!("begin; insert into scratch.{} values (1, 99)", deferred.0) }));
     ui.execute("query.run", json!({}));
     ui.until("the transaction open", |ui| ui.document()["query"]["running"].is_null());
     ui.execute("query.setText", json!({ "text": "" }));
@@ -2505,133 +2273,33 @@ fn a_commit_that_fails_on_disconnect_leaves_the_export_running() {
     ui.execute("export.cancel", json!({}));
 }
 
-/// A press with the pointer at `at`: down in one frame, up in the next, wherever it lands.
-fn press_at(ui: &mut Ui, at: egui::Pos2) {
-    ui.hover(at);
-    let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
-    ui.frame_with(vec![button(true)]);
-    ui.frame_with(vec![button(false)]);
-}
-
-/// A close question whose losses change under it because a job ended (the export it named
-/// stopped) is asked again in place and holds its answers: a press on DISCONNECT within the hold
-/// does nothing, and the same press once the hold is over answers it.
+/// OPEN of a new database while a real export of the connection runs: the close's question in
+/// OPEN's words, nothing stopped before the answer; answered, the export stops and leaves no
+/// file, and the new database opens.
 #[test]
-fn a_question_changed_by_an_ended_job_takes_a_press_only_after_its_hold() {
-    let db = dbee_testkit::require_testdb!();
-    let (mut ui, _) = exporting(db, 100);
-    ui.execute("tab.newQuery", json!({ "text": "select 1 -- not saved" }));
-    ui.frame();
-    menu(&mut ui, "File", "connection.close");
-    let before = ui.value("dialog-text");
-    ui.execute("export.cancel", json!({}));
-    ui.until("the question asked again in place", |ui| ui.tag("dialog-text").is_some_and(|t| t["value"] != before));
-    let at = ui.drawn("dialog-ok").center();
-    press_at(&mut ui, at);
-    for _ in 0..3 {
-        ui.frame();
-    }
-    assert_eq!(ui.document()["screen"], "workspace", "a press within the hold does nothing");
-    assert_eq!(dialog(&mut ui), json!("confirm"), "the question still up");
-    std::thread::sleep(std::time::Duration::from_millis(700));
-    ui.frame();
-    ui.frame();
-    let at = ui.drawn("dialog-ok").center();
-    press_at(&mut ui, at);
-    ui.until("the connection closed", |ui| ui.document()["screen"] == "connections");
-}
-
-/// The export of `exporting` with `stop_ms`, and a transaction open on the query session holding
-/// a row inserted into a scratch table of pg14 (dropped at the end): the window, the table's name
-/// and the connection's name.
-fn exporting_in_a_transaction(db: &dbee_testkit::TestDb, stop_ms: u64) -> (Ui, common::Scratch, String) {
-    let table = common::Scratch::new(db, "ended", |n| format!("CREATE TABLE scratch.{n} (id int)"));
-    let (mut ui, _) = exporting(db, stop_ms);
-    ui.execute("tab.newQuery", json!({ "text": format!("begin; insert into scratch.{} values (1)", table.0) }));
-    ui.execute("query.run", json!({}));
-    ui.until("the transaction open", |ui| ui.document()["query"]["running"].is_null());
-    ui.execute("query.setText", json!({ "text": "" }));
-    ui.frame();
-    let name = ui.value("status-connection").as_str().unwrap_or_default().to_owned();
-    assert!(!name.is_empty(), "the connection's name");
-    (ui, table, name)
-}
-
-/// The rows of scratch table `table` on pg14, as the server has them committed.
-fn committed_rows(db: &dbee_testkit::TestDb, table: &common::Scratch) -> String {
-    dbee_testkit::psql(pg14_server(db), &format!("SELECT count(*) FROM scratch.{}", table.0)).unwrap().trim().to_owned()
-}
-
-/// A disconnect answered COMMIT whose export outlives the engine's wait: the engine committed
-/// before it stopped the export, so the one notice says it was committed, then the engine's words
-/// for the connection that stayed.
-#[test]
-fn a_committed_disconnect_whose_export_outlives_the_wait_says_it_committed() {
-    let db = dbee_testkit::require_testdb!();
-    let (mut ui, table, name) = exporting_in_a_transaction(db, 30_000);
-    menu(&mut ui, "File", "connection.close");
-    assert_eq!(dialog(&mut ui), json!("transactionEnd"), "the transaction is the question");
-    ui.click("dialog-ok");
-    ui.until("the notice", |ui| ui.tag("notice").is_some_and(|n| n["value"].as_str().is_some_and(|s| s.contains("still stopping"))));
-    assert_eq!(
-        ui.value("notice"),
-        json!(format!(
-            "Committed on {name}. An export to orders.csv is still stopping, so dbee stayed connected to {name}: disconnect again once it has stopped."
-        ))
-    );
-    assert_eq!(committed_rows(db, &table), "1", "committed");
-    assert_eq!(ui.document()["screen"], "workspace", "still connected");
-    ui.execute("export.cancel", json!({}));
-}
-
-/// A quit answered ROLLBACK whose export outlives the engine's wait: the transaction was rolled
-/// back, and the quit goes on as the user said, so the window closes.
-#[test]
-fn a_quit_answered_rollback_whose_export_outlives_the_wait_still_quits() {
-    let db = dbee_testkit::require_testdb!();
-    let (mut ui, table, _) = exporting_in_a_transaction(db, 120_000);
-    close_request(&mut ui);
-    assert_eq!(dialog(&mut ui), json!("transactionEnd"), "the transaction is the question");
-    ui.click("dialog-rollback");
-    ui.until("the window to close", |ui| closed(ui));
-    assert_eq!(committed_rows(db, &table), "0", "rolled back");
-}
-
-/// OPEN of a new database while an export of the connection runs and outlives the engine's wait:
-/// the one question, then the engine's words that dbee did not open it and stayed connected, and
-/// the window is still on the old database.
-#[test]
-fn an_open_whose_export_outlives_the_wait_stays_on_the_old_database() {
+fn an_open_with_an_export_running_asks_then_stops_it() {
     let db = dbee_testkit::require_testdb!();
     let name = dbee_testkit::unique("m4_win");
     let _drop = dbee_testkit::DropAtEnd::new(pg14_server(db), [format!("DATABASE IF EXISTS \"{name}\" WITH (FORCE)")]);
+    let table = held_table(db);
     let mut ui = on_orders(db);
-    let connection = ui.value("status-connection").as_str().unwrap_or_default().to_owned();
-    let path = ui.home.home.join(format!("{name}.sql"));
-    std::fs::write(&path, format!("{PG_HEAD}CREATE TABLE public.parts (id integer);\n{PG_END}")).unwrap();
-    import_file(&mut ui, &path);
+    let _held = lock(db, &table);
+    let dump = ui.home.home.join(format!("{name}.sql"));
+    std::fs::write(&dump, format!("{PG_HEAD}CREATE TABLE public.parts (id integer);\n{PG_END}")).unwrap();
+    import_file(&mut ui, &dump);
     ui.until("IMPORT on", |ui| enabled(ui, "dialog-ok"));
     ui.click("dialog-ok");
     ui.until("OPEN", |ui| ui.tag("notice-action").is_some_and(|a| a["value"] == "Open"));
-    ui.execute("test.fakeTransfer", json!({ "ms": 60000, "stopMs": 30_000 }));
-    start_export(&mut ui);
-    ui.until("the export running", |ui| !transfers(ui).is_empty());
+    let path = start_held_export(&mut ui, &table);
     ui.click("notice-action");
     ui.until("the question", |ui| !dialog(ui).is_null());
+    assert_eq!(dialog(&mut ui), json!("confirm"));
+    let said = format!("Open {name}? An export to held.csv is still running. Opening {name} stops it, and no file is left.");
+    assert_eq!(ui.value("dialog-text"), json!(said));
+    assert!(!transfers(&mut ui).is_empty(), "nothing stopped before the answer");
     ui.click("dialog-ok");
-    ui.until("the notice", |ui| ui.tag("notice").is_some_and(|n| n["value"].as_str().is_some_and(|s| s.contains("still stopping"))));
-    assert_eq!(
-        ui.value("notice"),
-        json!(format!(
-            "An export to orders.csv is still stopping, so dbee did not open {name} and stayed connected to {connection}: open it again once it has stopped."
-        ))
-    );
-    let tabs = ui.document()["tabs"].clone();
-    let orders =
-        tabs.as_array().is_some_and(|t| t.iter().any(|t| t["kind"] == "table" && t["title"].as_str().is_some_and(|s| s.ends_with("orders"))));
-    assert!(orders, "still on the old database, its table tab open: {tabs}");
-    assert_eq!(ui.value("status-connection"), json!(connection));
-    ui.execute("export.cancel", json!({}));
+    ui.until("the new database open", |ui| ui.tag("tree-table-public.parts").is_some());
+    assert!(transfers(&mut ui).is_empty() && !path.exists(), "the export stopped and left no file");
 }
 
 /// Unarmed, a mysqldump file into a new database through Import Database… on MySQL and on MariaDB

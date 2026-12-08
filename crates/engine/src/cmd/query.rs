@@ -1055,16 +1055,15 @@ fn commit_lost() -> EngineError {
     EngineError::Db { code: DbError::ConnectionLost.code(), message: COMMIT_SESSION_LOST.into(), data: json!({}) }
 }
 
-/// How long an accepted close waits for the transfers it stopped to end.
+/// How long a close (or an OPEN) waits for the transfers it stopped to end.
 pub(crate) const TRANSFER_STOP_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// [`end_then_close`] for a close of connection `id` that also stops its transfers: a job that
 /// ends the transaction first when `end` is given (a COMMIT that fails ends the job there: no
-/// transfer is stopped, nothing else changes), then stops `transfers` (each one's stop and the
-/// [`Sent`] of its result) and waits up to [`TRANSFER_STOP_WAIT`] for their results, which the
-/// session applies before this job's; then `close` runs. Its result is `close`'s, with `ended` and
-/// `note?` as [`end_then_close`]'s when `end` was given; so is the data of its failure
-/// (`transferStillStopping`), as the transaction ended all the same.
+/// transfer is stopped, nothing else changes), then stops `transfers` and waits for them
+/// ([`stop_and_wait`]), whose results the session applies before this job's; then `close` runs.
+/// Its result is `close`'s, with `ended` and `note?` as [`end_then_close`]'s when `end` was given;
+/// so is the data of its failure (`transferStillStopping`), as the transaction ended all the same.
 pub(crate) fn end_stop_then_close(
     s: &mut Session,
     id: ConnectionId,
@@ -1073,6 +1072,52 @@ pub(crate) fn end_stop_then_close(
     transfers: Vec<(Arc<Stop>, Option<Sent>)>,
     close: impl FnOnce(&mut Session) -> Result<Json, EngineError> + Send + 'static,
 ) -> Result<Outcome, EngineError> {
+    let first = end_first(s, id, end)?;
+    let sends = first.sends();
+    let stop = Arc::new(Stop::default());
+    let job_stop = Arc::clone(&stop);
+    let job = s.spawn_stoppable_job(label, Arc::clone(&stop), async move {
+        let ended = first.run(&job_stop).await;
+        if ended.went() {
+            stop_and_wait(&transfers).await;
+        }
+        let apply: Apply = Box::new(move |s: &mut Session| {
+            let Some(said) = ended.apply(s)? else { return Ok(ignored()) };
+            said.on(close(s))
+        });
+        apply
+    });
+    if let Some(c) = sends.and_then(|id| s.state.connection_mut(Which::Id(id))) {
+        c.query_run = Some(QueryRun { job, stop });
+    }
+    Ok(Outcome::Started(job))
+}
+
+/// Stops `transfers` (each one's stop and the [`Sent`] of its result) and waits up to
+/// [`TRANSFER_STOP_WAIT`] for their results.
+pub(crate) async fn stop_and_wait(transfers: &[(Arc<Stop>, Option<Sent>)]) {
+    for (stop, _) in transfers {
+        stop.stop();
+    }
+    let all = async {
+        for sent in transfers.iter().filter_map(|(_, sent)| sent.as_ref()) {
+            sent.wait().await;
+        }
+    };
+    let _ = tokio::time::timeout(TRANSFER_STOP_WAIT, all).await;
+}
+
+/// The transaction a job ends before it closes or opens ([`end_first`]): `end` as asked, or
+/// nothing to end.
+pub(crate) struct EndFirst {
+    end: Option<End>,
+    ending: Ending,
+}
+
+/// The [`EndFirst`] of connection `id` for `end` (none: nothing is ended). Query runs going on the
+/// connection are inside the transaction: a commit is refused ([`ONLY_ROLLBACK`]), and a rollback
+/// stops them first and waits for their results; another commit or rollback going is `Busy`.
+pub(crate) fn end_first(s: &mut Session, id: ConnectionId, end: Option<End>) -> Result<EndFirst, EngineError> {
     let mut after = Vec::new();
     if end.is_some() {
         let runs = runs_going(s, id);
@@ -1093,61 +1138,82 @@ pub(crate) fn end_stop_then_close(
         (Some(_), Some(c)) => ending(c, after),
         _ => Ending::Nothing(NO_TRANSACTION),
     };
-    let sends = match &ending {
-        Ending::Send { at, .. } => Some(at.id),
-        Ending::Nothing(_) | Ending::Lost { .. } => None,
-    };
-    let how = end.unwrap_or(End::Rollback);
-    let stop = Arc::new(Stop::default());
-    let job_stop = Arc::clone(&stop);
-    let job = s.spawn_stoppable_job(label, Arc::clone(&stop), async move {
-        let ran = run_end(ending, how, &job_stop).await;
-        let went = match &ran {
+    Ok(EndFirst { end, ending })
+}
+
+impl EndFirst {
+    /// The connection whose query session it sends on, when it does: its job counts as that
+    /// connection's run.
+    pub(crate) fn sends(&self) -> Option<ConnectionId> {
+        match &self.ending {
+            Ending::Send { at, .. } => Some(at.id),
+            Ending::Nothing(_) | Ending::Lost { .. } => None,
+        }
+    }
+
+    /// The job's part.
+    pub(crate) async fn run(self, stop: &Stop) -> EndedFirst {
+        let ran = run_end(self.ending, self.end.unwrap_or(End::Rollback), stop).await;
+        EndedFirst { end: self.end, ran }
+    }
+}
+
+/// An [`EndFirst`] its job has run.
+pub(crate) struct EndedFirst {
+    end: Option<End>,
+    ran: EndRan,
+}
+
+impl EndedFirst {
+    /// Whether the transaction ended as asked (or there was none to end): what the job does next
+    /// goes ahead only then.
+    pub(crate) fn went(&self) -> bool {
+        match &self.ran {
             EndRan::Nothing(_) => true,
             EndRan::Sent { sent, .. } => sent.is_ok(),
-            EndRan::Lost { .. } => how == End::Rollback,
-        };
-        if went {
-            for (stop, _) in &transfers {
-                stop.stop();
-            }
-            let all = async {
-                for sent in transfers.iter().filter_map(|(_, sent)| sent.as_ref()) {
-                    sent.wait().await;
-                }
-            };
-            let _ = tokio::time::timeout(TRANSFER_STOP_WAIT, all).await;
+            EndRan::Lost { .. } => self.end != Some(End::Commit),
         }
-        let apply: Apply = Box::new(move |s: &mut Session| {
-            let Some(done) = apply_end(s, how, ran)? else { return Ok(ignored()) };
-            // How the transaction ended, said by the close and by its failure alike: it ended
-            // even when the connection stays open.
-            let said = |v: &mut Json| {
-                if let (Some(end), Some(m)) = (end, v.as_object_mut()) {
-                    m.insert("ended".into(), json!(end.name()));
-                    if let Some(note) = done.note {
-                        m.insert("note".into(), json!(note));
-                    }
-                }
-            };
-            match close(s) {
-                Ok(mut result) => {
-                    said(&mut result);
-                    Ok(result)
-                }
-                Err(EngineError::Db { code, message, mut data }) => {
-                    said(&mut data);
-                    Err(EngineError::Db { code, message, data })
-                }
-                Err(e) => Err(e),
-            }
-        });
-        apply
-    });
-    if let Some(c) = sends.and_then(|id| s.state.connection_mut(Which::Id(id))) {
-        c.query_run = Some(QueryRun { job, stop });
     }
-    Ok(Outcome::Started(job))
+
+    /// Applies it to the session ([`apply_end`]): its failure is the end's error; `None` when the
+    /// connection was closed or replaced meanwhile.
+    pub(crate) fn apply(self, s: &mut Session) -> Result<Option<Ended>, EngineError> {
+        let done = apply_end(s, self.end.unwrap_or(End::Rollback), self.ran)?;
+        Ok(done.map(|done| Ended { end: self.end, note: done.note }))
+    }
+}
+
+/// How a transaction a job ended first went, as its result says it.
+pub(crate) struct Ended {
+    end: Option<End>,
+    note: Option<&'static str>,
+}
+
+impl Ended {
+    /// `result` with `ended` (`"commit"` or `"rollback"`) and `note?` as [`end_then_close`]'s, in
+    /// its value or in the data of its `Db` failure: the transaction ended all the same. As it is
+    /// when no `end` was asked.
+    pub(crate) fn on(&self, result: Result<Json, EngineError>) -> Result<Json, EngineError> {
+        let said = |v: &mut Json| {
+            if let (Some(end), Some(m)) = (self.end, v.as_object_mut()) {
+                m.insert("ended".into(), json!(end.name()));
+                if let Some(note) = self.note {
+                    m.insert("note".into(), json!(note));
+                }
+            }
+        };
+        match result {
+            Ok(mut value) => {
+                said(&mut value);
+                Ok(value)
+            }
+            Err(EngineError::Db { code, message, mut data }) => {
+                said(&mut data);
+                Err(EngineError::Db { code, message, data })
+            }
+            Err(e) => Err(e),
+        }
+    }
 }
 
 /// Starts the job that ends the query session's transaction as `ending` says, labelled `label`;

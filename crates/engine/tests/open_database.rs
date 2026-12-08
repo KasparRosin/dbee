@@ -29,10 +29,8 @@ fn open_database_asks_the_close_questions() {
     open(&mut s, json!({ "id": id }));
     s.execute("tab.newQuery", json!({ "text": "select 1" })).unwrap();
     let e = s.run_blocking("connection.openDatabase", json!({ "database": "postgres" }), T).unwrap_err();
-    assert_eq!(e.code(), "needsConfirm", "{e}");
-    assert_eq!(e.data()["what"], "closeLoses", "{}", e.data());
-    assert_eq!(e.data()["losses"], json!([{ "what": "queryText", "tabs": 1 }]), "{}", e.data());
-    assert!(e.to_string().starts_with("Open postgres?"), "{e}");
+    assert_eq!((e.code(), e.data()), ("needsConfirm", json!({ "what": "queryText" })), "{e}");
+    assert_eq!(e.to_string(), "Open postgres? The text of 1 query tab will be lost.");
     // The question closed nothing and opened nothing.
     assert_eq!(only(&s)["database"], "dbee");
     let r = s.run_blocking("connection.openDatabase", json!({ "database": "postgres", "force": true }), T).unwrap();
@@ -143,8 +141,11 @@ fn open_database_acts_only_on_the_connection_it_names() {
     assert_eq!(r["connection"]["database"], "postgres", "{r}");
 }
 
+/// A transaction asks first, as `connection.close` asks: `needsTransactionEnd`, with the text that
+/// is lost besides in `lost`. Asking ends and opens nothing; `force` opens, and the transaction
+/// is rolled back with the connection that closes.
 #[test]
-fn open_database_asks_once_for_every_loss() {
+fn open_database_asks_about_a_transaction_first() {
     require_testdb!();
     let mut s = session();
     open(&mut s, json!({ "config": pg14_config(), "password": pw() }));
@@ -152,48 +153,66 @@ fn open_database_asks_once_for_every_loss() {
     s.run_blocking("query.run", json!({}), T).unwrap();
     assert!(only(&s)["transaction"].is_object(), "{}", only(&s));
     let e = s.run_blocking("connection.openDatabase", json!({ "database": "postgres" }), T).unwrap_err();
-    assert_eq!((e.code(), e.data()["what"].clone()), ("needsConfirm", json!("closeLoses")), "{e}");
-    let mut whats: Vec<String> = e.data()["losses"].as_array().unwrap().iter().map(|l| l["what"].as_str().unwrap().to_owned()).collect();
-    whats.sort();
-    assert_eq!(whats, ["openTransaction", "queryText"], "{}", e.data());
+    assert_eq!(e.code(), "needsTransactionEnd", "{e}");
+    assert_eq!(
+        (e.data()["state"].clone(), e.data()["lost"].clone()),
+        (json!("open"), json!("The text of 1 query tab will be lost.")),
+        "{}",
+        e.data()
+    );
     assert!(e.to_string().starts_with("Open postgres?"), "{e}");
-    // OPEN has no commit: the question says the transaction will be rolled back.
-    assert!(e.to_string().contains("isn't committed yet. Opening postgres rolls it back."), "{e}");
-    // The question ended nothing and opened nothing.
     assert_eq!(only(&s)["database"], "dbee");
     assert!(only(&s)["transaction"].is_object(), "{}", only(&s));
-    // One loss accepted of two: asked again.
-    let e = s.run_blocking("connection.openDatabase", json!({ "database": "postgres", "accept": ["queryText"] }), T).unwrap_err();
-    assert_eq!(e.data()["what"], "closeLoses", "{e}");
-    assert_eq!(only(&s)["database"], "dbee");
     let r = s
-        .run_blocking("connection.openDatabase", json!({ "database": "postgres", "accept": ["openTransaction", "queryText"] }), T)
+        .run_blocking("connection.openDatabase", json!({ "database": "postgres", "force": true }), T)
         .unwrap_or_else(|e| panic!("{e} [{}]", e.code()));
     assert_eq!(r["connection"]["database"], "postgres", "{r}");
     assert_eq!(only(&s)["transaction"], Json::Null);
 }
 
-/// The question's `confirm` answers it only while the losses pending are the ones it listed: a
-/// transaction begun between the question and the answer asks again, and the question then says
-/// that opening rolls it back.
-#[test]
-fn open_database_confirm_holds_only_for_the_losses_it_listed() {
-    require_testdb!();
+/// A session on pg14 whose query session holds `INSERT INTO scratch.<child> VALUES (<pid>)` in an
+/// open transaction, `child` referencing `scratch.<parent>` with a deferred key, and its query tab
+/// emptied, so the transaction is the one thing OPEN asks about.
+fn in_a_transaction(t: &dbee_testkit::TestTarget, parent: &str, child: &str, pid: i32) -> TestSession {
+    common::q(t, &format!("INSERT INTO scratch.{parent} VALUES (1)"));
     let mut s = session();
     open(&mut s, json!({ "config": pg14_config(), "password": pw() }));
-    s.execute("tab.newQuery", json!({ "text": "select 1" })).unwrap();
-    let e = s.run_blocking("connection.openDatabase", json!({ "database": "postgres" }), T).unwrap_err();
-    let token = e.data()["confirm"].as_str().unwrap().to_owned();
-    // A transaction begins before the answer comes.
-    s.execute("tab.newQuery", json!({ "text": "BEGIN" })).unwrap();
+    s.execute("tab.newQuery", json!({ "text": format!("BEGIN; INSERT INTO scratch.{child} VALUES ({pid})") })).unwrap();
     s.run_blocking("query.run", json!({}), T).unwrap();
-    let e = s.run_blocking("connection.openDatabase", json!({ "database": "postgres", "confirm": token }), T).unwrap_err();
-    assert_eq!(e.data()["what"], "closeLoses", "{e}");
-    assert!(e.to_string().contains("Opening postgres rolls it back."), "{e}");
-    assert_eq!(only(&s)["database"], "dbee", "nothing opened");
-    let token = e.data()["confirm"].as_str().unwrap().to_owned();
+    s.execute("query.setText", json!({ "text": "" })).unwrap();
+    assert!(only(&s)["transaction"].is_object(), "{}", only(&s));
+    s
+}
+
+/// OPEN answered COMMIT (`end: "commit"`): the transaction is committed, then the other database
+/// opens, and the result says how it ended, as a close's does.
+#[test]
+fn open_database_with_end_commits_then_opens() {
+    require_testdb!();
+    let t = common::pg14_target();
+    let (parent, child) = (dbee_testkit::unique("open_p"), dbee_testkit::unique("open_c"));
+    let _p = common::scratch_table(&t, &parent, "CREATE TABLE {t} (id int PRIMARY KEY)");
+    let _c = common::scratch_table(&t, &child, &format!("CREATE TABLE {{t}} (pid int REFERENCES scratch.{parent} DEFERRABLE INITIALLY DEFERRED)"));
+    let mut s = in_a_transaction(&t, &parent, &child, 1);
     let r = s
-        .run_blocking("connection.openDatabase", json!({ "database": "postgres", "confirm": token }), T)
-        .unwrap_or_else(|e| panic!("{e} [{}]", e.code()));
-    assert_eq!(r["connection"]["database"], "postgres", "{r}");
+        .run_blocking("connection.openDatabase", json!({ "database": "postgres", "end": "commit" }), T)
+        .unwrap_or_else(|e| panic!("`end` answers the question: {e} [{}] {}", e.code(), e.data()));
+    assert_eq!((r["connection"]["database"].clone(), r["ended"].clone()), (json!("postgres"), json!("commit")), "{r}");
+    assert_eq!(common::q(&t, &format!("SELECT count(*) FROM scratch.{child}")), "1", "committed, not rolled back");
+}
+
+/// OPEN answered COMMIT whose COMMIT fails (a deferred foreign key): nothing opens, the connection
+/// stays on its database, and the error is the server's.
+#[test]
+fn open_database_whose_commit_fails_opens_nothing() {
+    require_testdb!();
+    let t = common::pg14_target();
+    let (parent, child) = (dbee_testkit::unique("open_p"), dbee_testkit::unique("open_c"));
+    let _p = common::scratch_table(&t, &parent, "CREATE TABLE {t} (id int PRIMARY KEY)");
+    let _c = common::scratch_table(&t, &child, &format!("CREATE TABLE {{t}} (pid int REFERENCES scratch.{parent} DEFERRABLE INITIALLY DEFERRED)"));
+    let mut s = in_a_transaction(&t, &parent, &child, 999);
+    let e = s.run_blocking("connection.openDatabase", json!({ "database": "postgres", "end": "commit" }), T).unwrap_err();
+    assert_eq!(e.data()["serverCode"], "23503", "the COMMIT's own failure: {e} [{}] {}", e.code(), e.data());
+    assert_eq!(only(&s)["database"], "dbee", "nothing opened");
+    assert_eq!(common::q(&t, &format!("SELECT count(*) FROM scratch.{child}")), "0");
 }

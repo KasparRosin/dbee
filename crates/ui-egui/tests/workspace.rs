@@ -569,7 +569,7 @@ fn switching_with_unsaved_query_text_asks_first() {
     ui.execute("query.setText", json!({ "text": "select 1" }));
     ui.quick_switch("pgnew", "pgnew");
     assert_eq!(ui.inspect()["dialog"], "confirm", "the query text would be lost");
-    assert_eq!(ui.value("dialog-text"), "The text of 1 query tab will be lost.");
+    assert_eq!(ui.value("dialog-text"), "Disconnect from pg14? The text of 1 query tab will be lost.");
     ui.click("dialog-cancel");
     for _ in 0..3 {
         ui.frame();
@@ -594,7 +594,7 @@ fn switching_with_staged_edits_asks_first_and_cancel_keeps_them() {
     ui.execute("cell.edit", json!({ "row": 0, "column": "name", "value": "Switched" }));
     ui.quick_switch("pgnew", "pgnew");
     assert_eq!(ui.inspect()["dialog"], "confirm", "the staged edits would be lost");
-    assert_eq!(ui.value("dialog-text"), "The staged changes of 1 table tab will be lost.");
+    assert_eq!(ui.value("dialog-text"), "Disconnect from pg14? The staged changes of 1 table tab will be lost.");
     ui.click("dialog-cancel");
     for _ in 0..3 {
         ui.frame();
@@ -1345,7 +1345,7 @@ fn quitting_with_a_running_query_asks() {
     ui.close_request();
     assert!(ui.kept_open(), "the window stays to ask");
     assert_eq!(ui.inspect()["dialog"], "confirm");
-    assert_eq!(ui.value("dialog-text"), "The text of 1 query tab will be lost. Query 1 is still running. Quitting stops it.");
+    assert_eq!(ui.value("dialog-text"), "Query 1 is still running. Quitting stops it. The text of 1 query tab will be lost.");
     assert_eq!(ui.value("dialog-ok"), "Quit anyway");
     ui.click("dialog-ok");
     ui.until_closed();
@@ -1711,7 +1711,7 @@ fn a_file_dropped_while_connected_opens_through_the_disconnect_question() {
     drop_files(&mut ui, &[file]);
     ui.frame();
     assert_eq!(ui.inspect()["dialog"], "confirm", "the query text would be lost");
-    assert_eq!(ui.value("dialog-text"), "The text of 1 query tab will be lost.");
+    assert_eq!(ui.value("dialog-text"), "Disconnect from pg14? The text of 1 query tab will be lost.");
     ui.click("dialog-cancel");
     for _ in 0..3 {
         ui.frame();

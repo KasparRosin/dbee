@@ -1008,7 +1008,7 @@ fn a_fake_refuses_an_out_of_range_ms() {
     }
 }
 
-/// A confirmed disconnect whose transfer has not ended 10 s after it was stopped answers
+/// An answered disconnect whose transfer has not ended 10 s after it was stopped answers
 /// `transferStillStopping`, and the connection stays open and usable.
 #[cfg(feature = "fakes")]
 #[test]
@@ -1018,8 +1018,8 @@ fn a_transfer_still_stopping_keeps_the_connection() {
     let file = s.home.home.join("out.csv");
     let job = started(s.execute("table.export", json!({ "schema": schema, "table": table, "path": file })));
     let e = s.execute("connection.close", json!({})).unwrap_err();
-    assert_eq!(e.data()["what"], "closeLoses", "{e}");
-    let close = started(s.execute("connection.close", json!({ "confirm": e.data()["confirm"] })));
+    assert_eq!(e.data()["what"], "transferRunning", "{e}");
+    let close = started(s.execute("connection.close", json!({ "force": true })));
     let e = s.wait(close, T).unwrap_err();
     assert_eq!(e.code(), "transferStillStopping", "{e}");
     assert_eq!((&e.data()["job"], &e.data()["file"]), (&json!(job), &json!(file)), "{}", e.data());
@@ -1029,7 +1029,7 @@ fn a_transfer_still_stopping_keeps_the_connection() {
     assert_eq!(s.wait(job, T).unwrap_err().code(), "cancelled");
 }
 
-/// An accepted OPEN with a transfer running waits for the transfer as a close does: when it has
+/// An answered OPEN with a transfer running waits for the transfer as a close does: when it has
 /// not ended 10 s after it was stopped, the other database is not opened, the connection stays as
 /// it was, and the answer says why; when it ends in time, the other database opens.
 #[cfg(feature = "fakes")]
@@ -1052,8 +1052,8 @@ fn open_database_waits_for_a_transfer_it_stops() {
     let file = s.home.home.join("out.csv");
     let job = started(s.execute("table.export", json!({ "schema": schema, "table": table, "path": file })));
     let e = s.execute("connection.openDatabase", json!({ "database": other })).unwrap_err();
-    assert_eq!(e.data()["what"], "closeLoses", "{e}");
-    let open = started(s.execute("connection.openDatabase", json!({ "database": other, "accept": ["transferRunning"] })));
+    assert_eq!(e.data()["what"], "transferRunning", "{e}");
+    let open = started(s.execute("connection.openDatabase", json!({ "database": other, "force": true })));
     let e = s.wait(open, T).unwrap_err();
     assert_eq!(e.code(), "transferStillStopping", "{e}");
     assert_eq!((&e.data()["job"], &e.data()["file"]), (&json!(job), &json!(file)), "{}", e.data());
@@ -1068,7 +1068,7 @@ fn open_database_waits_for_a_transfer_it_stops() {
     let other = other_file(&s);
     let file = s.home.home.join("out.csv");
     let job = started(s.execute("table.export", json!({ "schema": schema, "table": table, "path": file })));
-    let open = started(s.execute("connection.openDatabase", json!({ "database": other, "accept": ["transferRunning"] })));
+    let open = started(s.execute("connection.openDatabase", json!({ "database": other, "force": true })));
     let r = s.wait(open, T).unwrap_or_else(|e| panic!("{e} [{}]", e.code()));
     assert_eq!(r["connection"]["saved"], false, "{r}");
     assert_eq!((s.state().connections.len(), open_file(&s)), (1, Some(other)));

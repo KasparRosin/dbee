@@ -16,7 +16,7 @@
 //! 5. File ▸ Export Database… as SQL: `pg_dump` writes the whole database; its `shop.customers`
 //!    holds every customer's id.
 //! 6. The same query exported again while the server holds it back: File ▸ Disconnect asks once,
-//!    DISCONNECT ANYWAY stops the export, closes the connection and leaves no file, nor a part of one.
+//!    CLOSE ANYWAY stops the export, closes the connection and leaves no file, nor a part of one.
 //! 7. On MySQL 8.0 (`mysql80`, database `shop`): File ▸ Export Database… with `mysqldump` writes
 //!    the tables and every customer's address.
 //! 8. On MariaDB (`mariadbnew`, database `shop`): the same with `mariadb-dump`.

@@ -603,14 +603,12 @@ fn closing_the_tab_of_a_running_import_asks_and_stops_it() {
     );
     let e = s.run_blocking("tab.close", json!({ "tab": tab }), common::T).unwrap_err();
     assert_eq!(e.code(), "needsConfirm", "{e}");
-    let data = e.data();
-    assert_eq!(data["what"], "closeLoses", "{data}");
-    assert_eq!(data["losses"], json!([{ "what": "transferRunning", "job": job, "kind": "import", "file": path }]), "{data}");
-    // Nothing is stopped before the answer; a wrong token asks again.
+    assert_eq!(e.data(), json!({ "what": "transferRunning" }));
+    let said = format!("Close Import into {table}? An import from c.csv is still running. Closing the tab stops it, and nothing is written.");
+    assert_eq!(e.to_string(), said);
+    // Nothing is stopped before the answer.
     assert_eq!(s.inspect()["import"]["running"], json!(job));
-    let again = s.run_blocking("tab.close", json!({ "tab": tab, "confirm": "0000000000000000" }), common::T).unwrap_err();
-    assert_eq!(again.code(), "needsConfirm");
-    run(&mut s, "tab.close", json!({ "tab": tab, "confirm": data["confirm"] }));
+    run(&mut s, "tab.close", json!({ "tab": tab, "force": true }));
     assert_eq!(s.inspect()["import"], Json::Null, "the tab is closed");
     let e = s.wait(job, common::T).unwrap_err();
     assert_eq!(e.code(), "cancelled", "{e}");

@@ -1202,15 +1202,16 @@ fn an_unfinished_export_removes_the_empty_folder_it_made_on_close() {
     });
 }
 
-/// A confirmed disconnect while a several-table export runs: the close stops the export, waits
-/// until it has ended `cancelled` with nothing left, and only then closes.
+/// A disconnect while a several-table export runs asks first; answered (`force`), the close stops
+/// the export, waits until it has ended `cancelled` with nothing left, and only then closes.
 #[test]
-fn an_accepted_close_stops_the_export_then_closes() {
+fn an_answered_close_stops_the_export_then_closes() {
     dbee_testkit::require_testdb!();
     let code = unfinished_into_a_new_folder(|s| {
         let e = s.execute("connection.close", json!({})).unwrap_err();
-        assert_eq!(e.data()["what"], "closeLoses", "{e}");
-        let done = match s.execute("connection.close", json!({ "confirm": e.data()["confirm"] })) {
+        assert_eq!(e.data()["what"], "transferRunning", "{e}");
+        assert!(e.to_string().contains("tables is still running. Disconnecting stops it: the files already written stay"), "{e}");
+        let done = match s.execute("connection.close", json!({ "force": true })) {
             Ok(Outcome::Started(close)) => s.wait(close, T).unwrap_or_else(|e| panic!("{e} {}", e.data())),
             other => panic!("the close waits for the export: {other:?}"),
         };
@@ -1220,10 +1221,10 @@ fn an_accepted_close_stops_the_export_then_closes() {
     assert_eq!(code, "cancelled");
 }
 
-/// A confirmed disconnect that commits: when the COMMIT fails (a deferred foreign key), the close
-/// stops there: the export still runs and the connection stays open.
+/// A disconnect answered COMMIT: when the COMMIT fails (a deferred foreign key), the close stops
+/// there: the export still runs and the connection stays open.
 #[test]
-fn an_accepted_close_whose_commit_fails_stops_nothing() {
+fn an_answered_close_whose_commit_fails_stops_nothing() {
     dbee_testkit::require_testdb!();
     let t = common::pg14_target();
     let (parent, child, view, key) = (unique("close_p"), unique("close_c"), unique("close_v"), unique("close_lock"));
@@ -1238,8 +1239,9 @@ fn an_accepted_close_whose_commit_fails_stops_nothing() {
     run(&mut s, "tab.newQuery", json!({ "text": format!("BEGIN; INSERT INTO scratch.{child} VALUES (999)") }));
     run(&mut s, "query.run", json!({}));
     let e = s.execute("connection.close", json!({})).unwrap_err();
-    assert_eq!(e.data()["what"], "closeLoses", "{e}");
-    let r = match s.execute("connection.close", json!({ "confirm": e.data()["confirm"], "end": "commit" })) {
+    assert_eq!(e.code(), "needsTransactionEnd", "the transaction's question first: {e}");
+    assert!(e.data()["lost"].as_str().is_some_and(|l| l.contains("is still running. Disconnecting stops it")), "{}", e.data());
+    let r = match s.execute("connection.close", json!({ "end": "commit" })) {
         Ok(Outcome::Started(close)) => s.wait(close, T),
         other => panic!("{other:?}"),
     };

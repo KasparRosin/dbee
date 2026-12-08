@@ -316,11 +316,6 @@ pub(crate) struct View {
     /// Export Database…'s form while the export it started runs: a `toolMissing` or
     /// `toolRefused` its job ends with reopens it ([`crate::dialogs::reopened`]).
     pub sent_database: Option<(JobId, Box<crate::database_dialogs::DatabaseForm>)>,
-    /// Commands run and jobs ended so far: what the window shows from the engine may have
-    /// changed since a count it saw.
-    pub ran: u64,
-    /// When the close question last asked the engine for its losses, and [`View::ran`] then.
-    pub losses_asked: Option<(u64, Instant)>,
     /// Each running query export's job and the result it was started from, as the tab showed
     /// it then: EXPORT ROWS SHOWN offers those rows only.
     pub exported_from: Vec<(JobId, Option<Shown>)>,
@@ -341,8 +336,6 @@ impl View {
             keys_on_notice: None,
             tool_search_failed: None,
             sent_database: None,
-            ran: 0,
-            losses_asked: None,
             exported_from: Vec::new(),
             imports: std::collections::HashMap::new(),
             notices: VecDeque::new(),
@@ -764,7 +757,6 @@ impl DbeeApp {
 
     /// Runs command `id`: a UI-only command ([`crate::ui_commands`]) or the engine's.
     pub fn run(&mut self, id: &str, params: Json) -> Result<Outcome, EngineError> {
-        self.view.ran = self.view.ran.wrapping_add(1);
         match ui_commands::find(id) {
             Some(c) => ui_commands::run(self, c, params),
             None => self.session.execute(id, params),
@@ -1094,25 +1086,23 @@ impl DbeeApp {
                 if let Err(e) = &result {
                     log::debug!("command {command} from the UI: {}", e.code());
                 }
-                let forced = self.quit_forced(command, &params, origin, &result);
+                self.quit_goes_on(command, origin, &result);
                 dialogs::ended(self, &ending, result);
-                if let Some(forced) = forced {
-                    let _ = self.start(command, forced, origin);
-                }
             }
             None => self.outcome(command, params, origin, job, result),
         }
     }
 
-    /// A quit's close whose transfer outlived the engine's wait: the user said QUIT ANYWAY, so the
-    /// quit goes on with the close forced (its params).
-    fn quit_forced(&self, command: &str, params: &Json, origin: Origin, result: &Result<Json, EngineError>) -> Option<Json> {
+    /// A quit's close whose transfer outlived the engine's wait leaves its connection open: the
+    /// user answered the quit's question, so the quit goes on as if it had closed, and the window
+    /// closes once the others have. Whether it did.
+    fn quit_goes_on(&mut self, command: &str, origin: Origin, result: &Result<Json, EngineError>) -> bool {
         let still = matches!(result, Err(e) if e.code() == dialogs::STILL_STOPPING);
-        (command == connections::CLOSE && origin == Origin::Quit && still).then(|| {
-            let mut forced = params.clone();
-            forced["force"] = json!(true);
-            forced
-        })
+        let goes_on = command == connections::CLOSE && origin == Origin::Quit && still;
+        if let Some(quitting) = self.quitting.as_mut().filter(|_| goes_on) {
+            quitting.asked = None;
+        }
+        goes_on
     }
 
     /// The outcome of a command [`DbeeApp::start`] ran (`job` when it ran as one).
@@ -1178,8 +1168,7 @@ impl DbeeApp {
             }
             return;
         }
-        if let Some(forced) = self.quit_forced(command, &params, origin, &result) {
-            let _ = self.start(command, forced, origin);
+        if self.quit_goes_on(command, origin, &result) {
             return;
         }
         match origin {
@@ -1230,8 +1219,8 @@ impl DbeeApp {
     }
 
     /// Each frame of a quit, once no dialog shows and no close is ending a transaction: the
-    /// connection asked about last still open (CANCEL, an end that failed) stops the quit, and the
-    /// window stays. Else the next connection closes with its questions ([`dialogs::quit_close`]).
+    /// connection asked about last still open (CANCEL, an end that failed, not a transfer still
+    /// stopping: [`DbeeApp::quit_goes_on`]) stops the quit, and the window stays. Else the next connection closes with its questions ([`dialogs::quit_close`]).
     /// With none left the window closes, once the work the closes stopped has ended, or after
     /// [`QUIT_WAIT`].
     fn quit_pending(&mut self, ctx: &egui::Context) {
@@ -1280,9 +1269,6 @@ impl DbeeApp {
         }
         // 1. Job results, and the pages whose opener ended in failure.
         let finished = self.session.pump();
-        if !finished.is_empty() {
-            self.view.ran = self.view.ran.wrapping_add(1);
-        }
         while let Ok((url, why, told)) = self.not_opened.1.try_recv() {
             // A frame that comes long after (the window was minimized) lets it go: the notice
             // would put the address over a clipboard that has moved on.
@@ -1620,8 +1606,9 @@ mod tests {
     use super::*;
     use crate::ControlRequest;
 
-    /// A quit that waits (here on a dialog, as after QUIT ANYWAY) asks for another frame: the
-    /// window draws one only on input or when asked, and the quit goes on only in a frame.
+    /// A quit that waits (here on a dialog; after QUIT ANYWAY on the close that stops a transfer)
+    /// asks for another frame: the window draws one only on input or when asked, and the quit goes
+    /// on only in a frame.
     #[test]
     fn a_waiting_quit_asks_for_the_next_frame() {
         let home = temp_home(None, None);
@@ -1643,6 +1630,23 @@ mod tests {
         assert!(!before, "the probe sees only the quit's request");
         assert!(asked, "a frame asked for");
         assert!(app.quitting.is_some(), "still quitting");
+    }
+
+    /// A quit's close whose transfer is still stopping after the engine's wait goes on as if it
+    /// had closed: the user answered the quit's question. A close that is not a quit's, or one that
+    /// went through, leaves the quit as it is.
+    #[test]
+    fn a_quit_goes_on_past_a_transfer_still_stopping() {
+        let home = temp_home(None, None);
+        let session = Session::new(SessionOptions { config_dir: Some(home.home.join("config")), ..SessionOptions::default() }).unwrap();
+        let mut app = DbeeApp::new(session, None);
+        let still: Result<Json, EngineError> = Err(EngineError::Db { code: dialogs::STILL_STOPPING, message: String::new(), data: json!({}) });
+        app.quitting = Some(Quitting { left: VecDeque::new(), asked: Some(ConnectionId(1)), until: None });
+        assert!(!app.quit_goes_on(connections::CLOSE, Origin::Menu, &still), "not a quit's");
+        assert!(!app.quit_goes_on(connections::CLOSE, Origin::Quit, &Ok(json!({}))), "closed");
+        assert_eq!(app.quitting.as_ref().and_then(|q| q.asked), Some(ConnectionId(1)));
+        assert!(app.quit_goes_on(connections::CLOSE, Origin::Quit, &still));
+        assert_eq!(app.quitting.as_ref().map(|q| q.asked), Some(None), "the quit goes on");
     }
 
     #[test]
