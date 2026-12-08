@@ -1135,7 +1135,9 @@ impl RerunPlan {
                 differs.push(words("temporaryTable", format!("the temporary table `{name}`")).about(name));
             }
         }
-        if settings == Settings::FixedList {
+        // SQLite: nothing a statement set on the session is copied (a PRAGMA such as
+        // `case_sensitive_like` cannot be read back).
+        if settings == Settings::FixedList || (settings == Settings::None && session > c.session_opened) {
             differs.push(words("sessionSettingsUnknown", "some of this tab's settings (dbee couldn't read them all)".into()));
         }
         RerunPlan { why, differs, settings, variables, database }
@@ -1933,6 +1935,7 @@ mod tests {
                 query_database: crate::state::CurrentDatabase::default(),
                 query_run: None,
                 session_moves: 0,
+                session_opened: 0,
                 transaction: None,
                 tunnel: None,
                 credentials: Default::default(),
