@@ -1133,7 +1133,7 @@ async fn import_into(
             let Some(batch) = batch? else { break };
             let rows: Vec<Row> = batch.rows.iter().map(|(_, _, v)| v.clone()).collect();
             let split = if key.is_empty() {
-                Split { existing: Vec::new(), new: (0..rows.len()).collect(), updating: Vec::new(), superseded: 0 }
+                Split { existing: Vec::new(), new: (0..rows.len()).collect(), updating: Vec::new() }
             } else {
                 let keys: Vec<Row> = rows.iter().map(|r| plan.key.iter().map(|i| r.get(*i).cloned().flatten()).collect()).collect();
                 let found = exec(conn, &preselect_keys(d, &plan.table, &key, &keys).map_err(sql_failed)?).await;
@@ -1153,7 +1153,8 @@ async fn import_into(
             }
             let new: Vec<Row> = split.new.iter().filter_map(|i| rows.get(*i).cloned()).collect();
             let mut statements = Vec::new();
-            let (updating, superseded) = (&split.updating, split.superseded);
+            // An UPDATE of one row per key, the file's last: the rows before it are written over.
+            let updating = &split.updating;
             if !new.is_empty() {
                 statements.push(insert_rows(d, &plan.table, &columns, &new).map_err(sql_failed)?);
             }
@@ -1224,10 +1225,8 @@ async fn import_into(
             let e = u64::try_from(existing.len()).unwrap_or(u64::MAX);
             counts.inserted = counts.inserted.saturating_add(n.saturating_sub(e));
             match plan.same_key {
-                SameKey::Update => {
-                    counts.updated = counts.updated.saturating_add(e.saturating_sub(superseded));
-                    counts.skipped = counts.skipped.saturating_add(superseded);
-                }
+                // Each held row counts as written, as it would be a row at a time.
+                SameKey::Update => counts.updated = counts.updated.saturating_add(e),
                 SameKey::Skip | SameKey::Stop => counts.skipped = counts.skipped.saturating_add(e),
             }
             progress.rows.fetch_add(n, Ordering::Relaxed);
@@ -1262,43 +1261,41 @@ async fn import_into(
 
 /// How the rows of one batch go: `existing` (ascending) are the rows whose key the table holds or
 /// an earlier row of the batch has; `new` the others; `updating` the existing rows an UPDATE
-/// writes, and `superseded` how many existing rows it leaves out.
+/// writes: of the rows of one key, the file's last.
 struct Split {
     existing: Vec<usize>,
     new: Vec<usize>,
     updating: Vec<usize>,
-    superseded: u64,
 }
 
 /// The [`Split`] of a batch whose rows have the key values `keys`, as the file writes them.
 /// `found` holds each row (its number in the batch) whose key the table holds, with that key as
-/// the table stores it; `update`: the same key is [`SameKey::Update`].
+/// the table stores it: rows the file writes apart (`01`, `1`) are of one key when they meet one
+/// stored row. A key the batch holds twice and the table does not is one key when the file writes
+/// it the same; a key with a NULL equals no other.
 fn split(keys: &[Row], found: &[(usize, Row)], update: bool) -> Split {
-    let mut existing: Vec<usize> = found.iter().map(|(n, _)| *n).collect();
-    // A key the batch holds twice: its later row meets the earlier one as a row already
-    // there, as it would in a later batch (a key with a NULL equals no other).
+    let mut stored: Vec<Option<&Row>> = vec![None; keys.len()];
+    for (n, k) in found {
+        if let Some(s) = stored.get_mut(*n) {
+            *s = Some(k);
+        }
+    }
+    // Each row's key: as the table stores it (`true`), or as the file writes it.
+    let key_of = |i: usize| stored.get(i).copied().flatten().map(|s| (true, s)).or_else(|| keys.get(i).map(|k| (false, k)));
     let mut seen = std::collections::HashSet::new();
+    let mut last = std::collections::HashMap::new();
+    let (mut existing, mut new) = (Vec::new(), Vec::new());
     for (i, k) in keys.iter().enumerate() {
-        if k.iter().all(Option::is_some) && !seen.insert(k) && !existing.contains(&i) {
+        let again = k.iter().all(Option::is_some) && !seen.insert(k);
+        if stored.get(i).copied().flatten().is_some() || again {
             existing.push(i);
+            last.insert(key_of(i), i);
+        } else {
+            new.push(i);
         }
     }
-    existing.sort_unstable();
-    let new = (0..keys.len()).filter(|i| !existing.contains(i)).collect();
-    // `update`: one row per key, the file's last; an earlier row for that key is skipped.
-    let mut superseded = 0u64;
-    let mut updating = Vec::new();
-    if update {
-        let key_of = |i: usize| -> Row { keys.get(i).cloned().unwrap_or_default() };
-        for (n, i) in existing.iter().enumerate() {
-            if existing.get(n + 1..).is_some_and(|later| later.iter().any(|j| key_of(*j) == key_of(*i))) {
-                superseded = superseded.saturating_add(1);
-            } else {
-                updating.push(*i);
-            }
-        }
-    }
-    Split { existing, new, updating, superseded }
+    let updating = if update { existing.iter().copied().filter(|i| last.get(&key_of(*i)) == Some(i)).collect() } else { Vec::new() };
+    Split { existing, new, updating }
 }
 
 /// The first and last record of a batch.

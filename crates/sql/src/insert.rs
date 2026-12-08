@@ -255,9 +255,10 @@ fn key_join(d: Dialect, key: &[&ColumnInfo]) -> Result<String, ImportSqlError> {
 }
 
 /// The numbers (0-based, as `keys` gives them) of the rows whose key the table holds already,
-/// locked for the rest of the transaction where the engine locks rows (`FOR UPDATE`; SQLite's
-/// `BEGIN IMMEDIATE` holds the whole database). One row per match: `SELECT dbee_v.dbee_n …`.
-/// `keys` holds each row's key values, one per key column.
+/// each with that key as the table stores it, locked for the rest of the transaction where the
+/// engine locks rows (`FOR UPDATE`; SQLite's `BEGIN IMMEDIATE` holds the whole database). One row
+/// per match: `SELECT dbee_v.dbee_n, dbee_t.<key> … ORDER BY dbee_v.dbee_n`. `keys` holds each
+/// row's key values, one per key column.
 pub fn preselect_keys(d: Dialect, table: &TableRef, key: &[&ColumnInfo], keys: &[Row]) -> Result<String, ImportSqlError> {
     if key.is_empty() || keys.is_empty() {
         return Err(ImportSqlError::Empty);
@@ -277,8 +278,9 @@ pub fn preselect_keys(d: Dialect, table: &TableRef, key: &[&ColumnInfo], keys: &
         Dialect::MySql => " FOR UPDATE".to_string(),
         Dialect::Sqlite => String::new(),
     };
+    let stored: String = names.iter().skip(1).map(|n| format!(", {TARGET}.{n}")).collect();
     Ok(format!(
-        "SELECT {ROWS}.{} FROM {} JOIN {} AS {TARGET} ON {} ORDER BY {ROWS}.{}{lock}",
+        "SELECT {ROWS}.{}{stored} FROM {} JOIN {} AS {TARGET} ON {} ORDER BY {ROWS}.{}{lock}",
         names[0],
         derived(d, &names, &tuples),
         d.table(table)?,
