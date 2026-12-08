@@ -738,7 +738,7 @@ pub(crate) fn show(app: &mut DbeeApp, ui: &mut egui::Ui, id: TabId) -> bool {
             // ---- the band: the last run's failure, else what the preview found
             let failed = page.failed.as_ref().map(|(heading, m)| ((*heading).to_owned(), m.clone()));
             if let Some((heading, message)) = failed.as_ref().or(said.band.as_ref()) {
-                let band = Band { heading, message, ..Band::default() };
+                let band = Band { heading, message, one_line: true, ..Band::default() };
                 let shown = band.show(ui, egui::Id::new(("import-band", id.0)));
                 tags.tag_value("import-band", &shown.response, json!({ "heading": heading, "message": message }));
             }

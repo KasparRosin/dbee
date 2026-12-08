@@ -78,8 +78,7 @@ impl Text {
     /// Like [`Text::rich_as_written`], its line breaks kept: for words dbee puts on lines of their
     /// own (a hover).
     pub fn rich_lines(self, s: impl Into<String>) -> RichText {
-        let s: String = s.into();
-        self.rich_of(s.split('\n').map(one_line).collect::<Vec<_>>().join("\n"))
+        self.rich_of(lines(&s.into()))
     }
 
     fn rich_of(self, s: String) -> RichText {
@@ -97,6 +96,12 @@ impl Text {
     /// Like [`Text::job`], the case untouched, on one line ([`one_line`]).
     pub fn job_as_written(self, s: &str, color: Color32) -> LayoutJob {
         LayoutJob::single_section(one_line(s).into_owned(), self.format(color))
+    }
+
+    /// Like [`Text::job_as_written`], its line breaks kept ([`lines`]): for a server's own lines
+    /// (an error's message, detail and hint).
+    pub fn job_lines(self, s: &str, color: Color32) -> LayoutJob {
+        LayoutJob::single_section(lines(s), self.format(color))
     }
 
     /// Every character as it is: for data shown as data (a cell) and for text being edited, where
@@ -138,6 +143,13 @@ pub fn one_line(s: &str) -> Cow<'_, str> {
         }
     }
     Cow::Owned(out)
+}
+
+/// `s` with its line breaks kept: a line feed, or a CR LF, stays a line feed; each line between
+/// them is [`one_line`] (a lone CR, a tab, a separator, a bidirectional character drawn as its
+/// escape).
+pub fn lines(s: &str) -> String {
+    s.split('\n').map(|l| one_line(l.strip_suffix('\r').unwrap_or(l))).collect::<Vec<_>>().join("\n")
 }
 
 /// [`one_line`] of an owned string, not copied when nothing acts in it.

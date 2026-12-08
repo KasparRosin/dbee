@@ -40,7 +40,9 @@ pub struct Action<'a> {
 }
 
 /// One band: its heading (dbee's words), where the error is (line and column, 1-based), the
-/// message, detail and hint as the server wrote them, dbee's note under them, and its actions.
+/// message, detail and hint as the server wrote them, their line breaks kept (`one_line`: a
+/// sentence of dbee's with names in it, every line break shown as its escape too), dbee's note
+/// under them, and its actions.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Band<'a> {
     pub heading: &'a str,
@@ -50,6 +52,7 @@ pub struct Band<'a> {
     pub hint: Option<&'a str>,
     pub note: Option<&'a str>,
     pub actions: &'a [Action<'a>],
+    pub one_line: bool,
 }
 
 /// What a band drew: the band (clicked when it asks to jump to the position), and each action's
@@ -107,8 +110,8 @@ impl Band<'_> {
         }
         // The message, the fields and the note: selectable words, unless a click jumps; at most
         // ERROR_BAND_ROWS rows of each, the whole on hover when cut.
-        let words = |ui: &mut Ui, text: &str, style: Text, ink| {
-            let mut job = style.job_as_written(text, ink);
+        let words = |ui: &mut Ui, text: &str, style: Text, ink, lines: bool| {
+            let mut job = if lines { style.job_lines(text, ink) } else { style.job_as_written(text, ink) };
             job.wrap.max_rows = ERROR_BAND_ROWS;
             let cut = {
                 let mut laid = job.clone();
@@ -121,7 +124,7 @@ impl Band<'_> {
             }
         };
         body.add_space(ERROR_BAND_GAP);
-        words(&mut body, self.message, Text::Body, message_ink);
+        words(&mut body, self.message, Text::Body, message_ink, !self.one_line);
         for (name, text) in [("Detail", self.detail), ("Hint", self.hint)] {
             let Some(text) = text else { continue };
             body.add_space(ERROR_BAND_GAP + ERROR_BAND_FIELD_GAP);
@@ -130,11 +133,11 @@ impl Band<'_> {
             p.galley(at.min, galley, t.text_muted);
             body.interact(at, id.with(name), Sense::hover()).widget_info(|| WidgetInfo::labeled(WidgetType::Label, true, name));
             body.add_space(ERROR_BAND_NAME_GAP);
-            words(&mut body, text, Text::Body, t.text);
+            words(&mut body, text, Text::Body, t.text, !self.one_line);
         }
         if let Some(note) = self.note {
             body.add_space(ERROR_BAND_GAP + ERROR_BAND_FIELD_GAP);
-            words(&mut body, note, Text::Small, t.text_muted);
+            words(&mut body, note, Text::Small, t.text_muted, false);
         }
         // The actions' row: its room now, its buttons once the band's own click is placed under
         // them.
