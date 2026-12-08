@@ -98,21 +98,24 @@ fn source(t: &TestTarget) -> (&'static str, &'static str) {
 
 /// SQL that is true when column `c` holds the same value in `s` (the source) and `d`: of the same
 /// type in a table of the same definition (`same_type`), else as the engine compares the two
-/// types (on PostgreSQL, which compares no two types, their text). NULL equals NULL only.
+/// types (on PostgreSQL, which compares no two types, their text; on MySQL and MariaDB the bytes
+/// of `raw`, which they will not compare with text). NULL equals NULL only.
 fn same(t: &TestTarget, c: &str, same_type: bool) -> String {
     match kind_of(t) {
         DbKind::Postgres if same_type => format!("s.{c} IS NOT DISTINCT FROM d.{c}"),
         DbKind::Postgres => format!("CAST(s.{c} AS text) IS NOT DISTINCT FROM CAST(d.{c} AS text)"),
+        DbKind::MySql | DbKind::MariaDb if c == "raw" => format!("HEX(s.{c}) <=> HEX(d.{c})"),
         DbKind::MySql | DbKind::MariaDb => format!("s.{c} <=> d.{c}"),
         DbKind::Sqlite => format!("s.{c} IS d.{c}"),
     }
 }
 
 /// SQL that shows the value `x` with its quotes, NULL as `NULL` (on MySQL and MariaDB also its
-/// bytes in hex).
+/// bytes in hex, and `raw`'s in hex only: the client will not print them as text).
 fn shown(t: &TestTarget, x: &str) -> String {
     match kind_of(t) {
         DbKind::Postgres => format!("quote_nullable(CAST({x} AS text))"),
+        DbKind::MySql | DbKind::MariaDb if x.ends_with(".raw") => format!("IF({x} IS NULL, 'NULL', CONCAT('0x', HEX({x})))"),
         DbKind::MySql | DbKind::MariaDb => format!("IF({x} IS NULL, 'NULL', CONCAT(QUOTE({x}), ' 0x', HEX({x})))"),
         DbKind::Sqlite => format!("quote({x})"),
     }
