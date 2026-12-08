@@ -29,7 +29,7 @@ use dbee_core::{ColumnInfo, TableRef};
 use dbee_driver::transfer::{BATCH_ROWS, Progress, RowsMsg, RowsOut, StreamEnd};
 use dbee_driver::{DbError, PartFile, Purpose};
 use dbee_sql::filter::Condition;
-use dbee_sql::select::rows_sql;
+use dbee_sql::select::{rows_beside_sql, rows_sql};
 use dbee_transfer::export::{Ended, Format, Written, write_rows};
 use serde_json::json;
 
@@ -520,14 +520,15 @@ fn export_tables(s: &mut Session, params: &Json) -> Result<Outcome, EngineError>
     let delimiter = p::opt_str(params, "delimiter")?.unwrap_or(",");
     let csv = CsvOptions { delimiter: Delimiter::from_text(delimiter).unwrap_or_default(), header };
     let paths = table_files(&folder, &schema, &names, format)?;
+    let tables: Vec<TableRef> = names.iter().map(|name| TableRef { schema: schema.clone(), name: (*name).to_owned() }).collect();
     let mut work = Vec::with_capacity(names.len());
-    for (name, path) in names.iter().zip(paths) {
-        let table = TableRef { schema: schema.clone(), name: (*name).to_owned() };
-        let info = super::table::lookup(&catalog, &table)?;
-        let sql = rows_sql(dialect, info, &Condition::None, None).map_err(|e| bad(e.to_string()))?;
+    for ((i, table), path) in tables.iter().enumerate().zip(paths) {
+        let info = super::table::lookup(&catalog, table)?;
+        let others: Vec<TableRef> = tables.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, t)| t.clone()).collect();
+        let sql = rows_beside_sql(dialect, info, &others).map_err(|e| bad(e.to_string()))?;
         // SQL: each file writes into its own table's name.
-        let written = written_format(format, csv, dialect, name, info.columns.clone())?;
-        work.push(OneTable { table, path, sql, format: written });
+        let written = written_format(format, csv, dialect, &table.name, info.columns.clone())?;
+        work.push(OneTable { table: table.clone(), path, sql, format: written });
     }
     // Files there are replaced only when told: one question for all of them.
     let there: Vec<PathBuf> = work.iter().filter(|w| std::fs::symlink_metadata(&w.path).is_ok()).map(|w| w.path.clone()).collect();
