@@ -2346,6 +2346,14 @@ fn what_import_database_must_say_is_in_view_in_the_small_window() {
     assert!(trail.iter().any(|t| t == "dialog-keep-owners"), "Keep owners and grants before the body: {trail:?}");
     press(&mut ui, "Home");
     above_the_buttons(&mut ui, "dialog-file", 16.0);
+    // IMPORT is reached by Tab, on and in the window.
+    let mut trail = Vec::new();
+    while trail.last().map(String::as_str) != Some("dialog-ok") && trail.len() < 40 {
+        trail.push(press(&mut ui, "Tab"));
+    }
+    let ok = rect(&mut ui, "dialog-ok");
+    assert!(trail.last().is_some_and(|t| t == "dialog-ok") && enabled(&mut ui, "dialog-ok"), "IMPORT reached by Tab: {trail:?}");
+    assert!(ok.top() >= 0.0 && ok.bottom() <= 420.0 && ok.height() >= 27.0, "IMPORT whole in the window: {ok:?}");
 }
 
 /// Import Database… at 640 × 420: the facts of a real archive scroll the body to NAME in the
