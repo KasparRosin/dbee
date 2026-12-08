@@ -1,6 +1,6 @@
 # Target app parity
 
-> **Last reviewed:** 2026-11-23 · **Last updated:** 2026-12-07 · **Change:** minor (the File formats dimension graded from M4's import and export; Performance: the export's timing paragraph removed; the other numbers kept) · **Target:** Beekeeper Studio 5.5.7
+> **Last reviewed:** 2026-11-23 · **Last updated:** 2026-12-08 · **Change:** major (the stage is alpha, next beta, set by the maintainer; the File formats dimension graded from M4's import and export; Performance: the export's timing paragraph removed; the other numbers kept) · **Target:** Beekeeper Studio 5.5.7
 
 ## Summary
 
@@ -124,7 +124,7 @@ The control channel (`dbee --control <port>`) reaches every command and drives t
 
 ## Stage
 
-Pre-alpha. M1, M2 and M4 are built: all six alpha gate rows work end to end, on all four engines ([roadmap.md](roadmap.md)); the sixth, export to a file, is measured by `apps/dbee/tests/m4_day.rs`. M1, M2 and M4 wait for the same last check: a day of real use on the maintainer's own databases.
+Alpha, next beta (set by the maintainer). M1, M2 and M4 are built: all six alpha gate rows work end to end, on all four engines ([roadmap.md](roadmap.md)); the sixth, export to a file, is measured by `apps/dbee/tests/m4_day.rs`.
 
 ## Effort and calibration
 
@@ -155,6 +155,7 @@ Beekeeper Studio's own timings; dbee on macOS, Windows and FreeBSD; a day of rea
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-08 | major | The stage is alpha, next beta, set by the maintainer; the Stage section no longer says the stage waits for a day of real use. The overall parity and every dimension are unchanged. |
 | 2026-12-07 | minor | Import and export are built: File formats dimension ~40 % (estimated; the count of grades is 10 of 18, 56 %) from 0 %; the overall ~30 % not raised (the sum is 31.6 % with it); the Import/export area's breadth not regraded (its catalog rows are in the notes outside the repository); the stage paragraph says all six alpha gate rows work end to end. The export's timing paragraph is removed: it had no date, machine or runs a reader can check. |
 | 2026-11-26 | minor | "Performance": the sort's paragraph keeps the numbers of the build as it is and is their one place ([decisions.md](decisions.md) points here); the timing test makes one case at a time (444 MiB at its peak, measured) and the numbers held. |
 | 2026-11-26 | minor | "Performance": the sort's cost measured again, a text's first 256 characters now folded once and kept: texts that are the same there but for case took 559 ms and 1.81 s with every comparison folding them (at a load average of 0.64 / 1.22 / 1.74), and take 36 ms and 81 ms; the worst case found is 0.31 s, for texts that fill a run's 256 MiB. |
