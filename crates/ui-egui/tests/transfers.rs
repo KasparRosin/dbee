@@ -2037,11 +2037,9 @@ fn on_own_database(db: &dbee_testkit::TestDb, size: egui::Vec2) -> (dbee_testkit
     let own = dbee_testkit::unique("m4_own");
     let drop = dbee_testkit::DropAtEnd::new(server, [format!("DATABASE IF EXISTS \"{own}\" WITH (FORCE)")]);
     dbee_testkit::psql(server, &format!("CREATE DATABASE \"{own}\"")).unwrap();
-    for sql in [
-        "CREATE SCHEMA shop",
-        "CREATE TABLE shop.orders (id int PRIMARY KEY, note text)",
-        "CREATE TABLE shop.parts (id int PRIMARY KEY, name text)",
-    ] {
+    for sql in
+        ["CREATE SCHEMA shop", "CREATE TABLE shop.orders (id int PRIMARY KEY, note text)", "CREATE TABLE shop.parts (id int PRIMARY KEY, name text)"]
+    {
         sql_on(db, server, &own, sql);
     }
     let mut config = pg14(db);
