@@ -1054,7 +1054,7 @@ fn a_name_the_engine_refuses_is_said_under_name() {
     ui.until("IMPORT on", |ui| enabled(ui, "dialog-ok"));
     ui.click("dialog-ok");
     ui.frame();
-    let refused = "`name` holds `/`, `\\` or `.`, which MySQL and MariaDB do not take in a database name.";
+    let refused = "A MySQL or MariaDB database name can't hold `/`, `\\` or `.`.";
     assert_eq!(ui.value("dialog-name-error"), json!(refused));
     assert!(ui.tag("dialog-file-error").is_none(), "not under FILE");
     type_name(&mut ui, "shop_v2");

@@ -611,7 +611,7 @@ fn a_new_database_name_of_up_to_64_characters_is_taken() {
         let over = padded(&n[0], 'x', 65);
         let before = ours(server);
         let e = import(&mut s, &path, &over).unwrap_err();
-        assert!(e.to_string().contains("`name` is 65 characters"), "{}: {e}", server.name);
+        assert!(e.to_string().contains("can't be longer than 64 characters; this one is 65"), "{}: {e}", server.name);
         assert_eq!(ours(server), before, "{}", server.name);
     }
 }
