@@ -469,9 +469,10 @@ fn a_hostile_type_name_cannot_end_the_insert() {
     run(&mut s, "query.export", json!({ "path": path, "format": "sql", "sqlTable": "copy" }));
     let text = std::fs::read_to_string(&path).unwrap();
     let statements = dbee_sql::lexer::statements(dbee_sql::Dialect::Postgres, &text);
-    assert_eq!(statements.len(), 1, "{text}");
-    assert!(statements.iter().all(|r| text[r.clone()].starts_with("INSERT INTO \"copy\"")), "{text}");
-    assert!(text.starts_with("-- dbee rows export (PostgreSQL)\n") && text.ends_with(";\n-- dbee rows export complete\n"), "{text}");
+    assert_eq!(statements.len(), 2, "{text}");
+    assert!(statements.iter().skip(1).all(|r| text[r.clone()].starts_with("INSERT INTO \"copy\"")), "{text}");
+    let head = "-- dbee rows export (PostgreSQL)\nSET client_encoding = 'UTF8';\nINSERT INTO ";
+    assert!(text.starts_with(head) && text.ends_with(";\n-- dbee rows export complete\n"), "{text}");
     assert!(!text.contains("DROP TABLE") || text.contains(&format!("\"{}\"", ty.replace('"', "\"\""))), "{text}");
 }
 

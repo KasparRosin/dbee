@@ -237,7 +237,14 @@ mod tests {
             let Ok(()) = w(d).start(&mut out, head);
             out
         };
-        assert_eq!(start(Dialect::Postgres, ""), "-- dbee rows export (PostgreSQL)\n");
+        // Postgres's says its encoding before anything else, as `pg_dump` does: psql with a client
+        // encoding such as SJIS would otherwise read a value's bytes as other characters.
+        assert_eq!(start(Dialect::Postgres, ""), "-- dbee rows export (PostgreSQL)\nSET client_encoding = 'UTF8';\n");
+        let styled = postgres_style_head("ISO, MDY", "postgres").unwrap();
+        assert_eq!(
+            start(Dialect::Postgres, &styled),
+            "-- dbee rows export (PostgreSQL)\nSET client_encoding = 'UTF8';\nSET DateStyle = 'ISO, MDY';\nSET IntervalStyle = 'postgres';\n"
+        );
         assert_eq!(start(Dialect::MySql, MYSQL_FILE_HEAD), "-- dbee rows export (MySQL)\nSET time_zone = '+00:00';\n");
         assert_eq!(start(Dialect::Sqlite, ""), "-- dbee rows export (SQLite)\n");
         // Its last line, after the last statement, and in a file of no rows too.

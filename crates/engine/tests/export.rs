@@ -592,10 +592,10 @@ fn sql_export_round_trips_on_each_engine() {
         assert_eq!(done["rows"], json!(3), "{name}");
         let text = std::fs::read_to_string(&path).unwrap();
         // The file names itself and its engine; MySQL's then sets the zone its TIMESTAMP values
-        // were read in.
+        // were read in, Postgres's its encoding.
         let first = match common::kind_of(&t) {
             dbee_config::DbKind::MySql | dbee_config::DbKind::MariaDb => "-- dbee rows export (MySQL)\nSET time_zone = '+00:00';\nINSERT INTO ",
-            dbee_config::DbKind::Postgres => "-- dbee rows export (PostgreSQL)\nINSERT INTO ",
+            dbee_config::DbKind::Postgres => "-- dbee rows export (PostgreSQL)\nSET client_encoding = 'UTF8';\nINSERT INTO ",
             _ => "-- dbee rows export (SQLite)\nINSERT INTO ",
         };
         assert!(text.starts_with(first), "{name}: {text}");
