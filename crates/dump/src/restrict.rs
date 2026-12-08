@@ -19,6 +19,13 @@ use crate::inspect::read_full;
 /// The letters and digits of the key dbee restricts psql with.
 pub const KEY_LEN: usize = 32;
 
+/// The longest line that can still be one of the two left out; a longer one is written as it is.
+const LINE_MAX: usize = 1024;
+
+/// How much of a held `\unrestrict` line and the empty lines after it is kept back; past it, all
+/// of it is written (psql then refuses the line: the run fails, nothing is committed).
+const HELD_MAX: usize = 64 << 10;
+
 /// Why the input ended before the file's end.
 #[derive(Debug)]
 pub enum InputError {
@@ -76,8 +83,9 @@ pub fn write_input_from(mut r: impl Read, key: &str, out: &mut impl Write, quit:
     let n = read_full(&mut r, &mut magic).map_err(|e| InputError::Read(e.to_string()))?;
     let magic = magic.get(..n).unwrap_or(&[]);
     let start = std::io::Cursor::new(magic.to_vec()).chain(r);
-    let mut source: Box<dyn Read> = if is_gzip(magic) { Box::new(flate2::read::MultiGzDecoder::new(start)) } else { Box::new(start) };
+    let mut source: Box<dyn Read + '_> = if is_gzip(magic) { Box::new(flate2::read::MultiGzDecoder::new(start)) } else { Box::new(start) };
     out.write_all(format!("\\restrict {key}\n").as_bytes()).map_err(InputError::Write)?;
+    let mut lines = Lines { out, line: Vec::new(), passing: false, head: true, key: None, held: Vec::new(), held_line: 0 };
     let mut buf = vec![0u8; CHUNK];
     loop {
         if quit.load(Ordering::Relaxed) {
@@ -85,12 +93,139 @@ pub fn write_input_from(mut r: impl Read, key: &str, out: &mut impl Write, quit:
         }
         match source.read(&mut buf) {
             Ok(0) => break,
-            Ok(k) => out.write_all(buf.get(..k).unwrap_or(&[])).map_err(InputError::Write)?,
+            Ok(k) => lines.push(buf.get(..k).unwrap_or(&[])).map_err(InputError::Write)?,
             Err(e) if e.kind() == ErrorKind::Interrupted => {}
             Err(e) => return Err(InputError::Read(e.to_string())),
         }
     }
-    out.flush().map_err(InputError::Write)
+    lines.finish().map_err(InputError::Write)
+}
+
+/// What a line of the file is, for the two lines left out.
+enum Line<'a> {
+    /// Nothing before its line end (`\n` or `\r\n`).
+    Empty,
+    /// A `--` comment.
+    Comment,
+    /// `\restrict <key>`, the key letters and digits.
+    Restrict(&'a [u8]),
+    /// `\unrestrict <key>`.
+    Unrestrict(&'a [u8]),
+    Other,
+}
+
+/// What `line` is: a whole line with its line end, or (`whole` false) the first bytes of a line
+/// too long to be either of the two lines left out.
+fn line_of(line: &[u8], whole: bool) -> Line<'_> {
+    if line.starts_with(b"--") {
+        return Line::Comment;
+    }
+    if !whole {
+        return Line::Other;
+    }
+    let text = line.strip_suffix(b"\n").unwrap_or(line);
+    let text = text.strip_suffix(b"\r").unwrap_or(text);
+    if text.is_empty() {
+        Line::Empty
+    } else if let Some(k) = text.strip_prefix(b"\\restrict ").filter(|k| is_key(k)) {
+        Line::Restrict(k)
+    } else if let Some(k) = text.strip_prefix(b"\\unrestrict ").filter(|k| is_key(k)) {
+        Line::Unrestrict(k)
+    } else {
+        Line::Other
+    }
+}
+
+/// Whether `text` is a key as pg_dump writes one: letters and digits.
+fn is_key(text: &[u8]) -> bool {
+    !text.is_empty() && text.iter().all(u8::is_ascii_alphanumeric)
+}
+
+/// The file's bytes on their way to psql, line by line: every byte is written as it came but the
+/// two lines left out.
+struct Lines<'w, W: Write> {
+    out: &'w mut W,
+    /// The current line's bytes so far, while it may still be one of the two.
+    line: Vec<u8>,
+    /// The rest of the current line goes out as it comes.
+    passing: bool,
+    /// Every line so far is empty or a `--` comment: the header's `\restrict` may still come.
+    head: bool,
+    /// The key of the header's `\restrict` line, which was left out.
+    key: Option<Vec<u8>>,
+    /// The last `\unrestrict <key>` line and the empty lines after it: written once another
+    /// line follows; at the file's end the line is left out and the empty lines are written.
+    held: Vec<u8>,
+    /// The length of that line in `held`.
+    held_line: usize,
+}
+
+impl<W: Write> Lines<'_, W> {
+    fn push(&mut self, mut bytes: &[u8]) -> std::io::Result<()> {
+        while !bytes.is_empty() {
+            let end = bytes.iter().position(|b| *b == b'\n').map(|i| i.saturating_add(1));
+            let (part, rest) = bytes.split_at(end.unwrap_or(bytes.len()));
+            bytes = rest;
+            if self.passing {
+                self.out.write_all(part)?;
+                self.passing = end.is_none();
+                continue;
+            }
+            self.line.extend_from_slice(part);
+            if end.is_some() {
+                let line = std::mem::take(&mut self.line);
+                self.end(&line, true)?;
+            } else if self.line.len() > LINE_MAX {
+                let line = std::mem::take(&mut self.line);
+                self.end(&line, false)?;
+                self.passing = true;
+            }
+        }
+        Ok(())
+    }
+
+    /// A line seen (see [`line_of`] for `whole`): written, held or left out.
+    fn end(&mut self, line: &[u8], whole: bool) -> std::io::Result<()> {
+        let kind = line_of(line, whole);
+        if self.head {
+            match kind {
+                Line::Empty | Line::Comment => return self.out.write_all(line),
+                Line::Restrict(key) => {
+                    self.head = false;
+                    self.key = Some(key.to_vec());
+                    return Ok(());
+                }
+                Line::Unrestrict(_) | Line::Other => self.head = false,
+            }
+        }
+        if !self.held.is_empty() {
+            if matches!(kind, Line::Empty) && self.held.len().saturating_add(line.len()) <= HELD_MAX {
+                self.held.extend_from_slice(line);
+                return Ok(());
+            }
+            let held = std::mem::take(&mut self.held);
+            self.out.write_all(&held)?;
+        }
+        match kind {
+            Line::Unrestrict(key) if self.key.as_deref() == Some(key) => {
+                self.held = line.to_vec();
+                self.held_line = line.len();
+                Ok(())
+            }
+            _ => self.out.write_all(line),
+        }
+    }
+
+    /// The file's end: its last line, which may lack its line end, and what is held.
+    fn finish(mut self) -> std::io::Result<()> {
+        if !self.line.is_empty() {
+            let line = std::mem::take(&mut self.line);
+            self.end(&line, true)?;
+        }
+        // The file's last line but for empty ones is its `\unrestrict`: left out.
+        self.out.write_all(self.held.get(self.held_line..).unwrap_or(&[]))?;
+        self.out.flush()
+    }
 }
 
 /// A reader that counts the bytes it gave.
