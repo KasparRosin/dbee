@@ -519,6 +519,7 @@ fn table_import(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> 
     let progress = Arc::new(dbee_driver::transfer::Progress::new(None, None, None));
     let open = crate::transfers::side::open_side_connection(s, connection, dbee_driver::Purpose::Transfer, Arc::clone(&stop))?;
     let work = import_job(open, ask, Arc::clone(&stop), Arc::clone(&progress));
+    let work = async move { work.await.map_err(|e| with_outcome(e, ROLLED_BACK)) };
     let from = tab.map_or(crate::transfers::TransferFrom::Table(table), crate::transfers::TransferFrom::Tab);
     let then = move |s: &mut Session| {
         // The table has new rows and maybe a moved sequence: the catalog is read again.
@@ -644,11 +645,12 @@ fn import_failed(ask: &ImportAsk, f: dbee_transfer::import::ImportFailed) -> Eng
     import_failed_of(&ask.table.display(), &ask.path, f, "")
 }
 
-/// An import into `table` from `path` that wrote nothing; `also`, when not empty, is said before
-/// the closing "Nothing was imported.".
+/// An import into `table` from `path` that failed; `also`, when not empty, is said before the
+/// closing "Nothing was imported.". Its data's `outcome` is `unknown` when the COMMIT's answer
+/// was lost, else `rolledBack`.
 fn import_failed_of(table: &str, path: &std::path::Path, f: dbee_transfer::import::ImportFailed, also: &str) -> EngineError {
     use dbee_transfer::import::ImportFailed as F;
-    match f {
+    let e = match f {
         F::Read(e) => file_refused(path, &e),
         F::Value(p) | F::KeyMissing(p) => TransferError::BadValue { row: p.row, line: p.line, column: p.column.clone(), value: String::new() }
             .into_error(format!("Row {}: {}: {}.{also} Nothing was imported.", p.row, p.column, p.message)),
@@ -676,6 +678,35 @@ fn import_failed_of(table: &str, path: &std::path::Path, f: dbee_transfer::impor
         F::Db(e) => db_failed(&e),
         F::NotDropped { first, .. } => import_failed_of(table, path, *first, also),
         F::Cancelled => crate::transfers::cancelled(),
+        F::CommitUnknown(e) => {
+            let base = db_failed(&e);
+            let message = format!(
+                "The connection failed while the import into {table} was committing ({base}): the rows may or may not be stored. Look at {table} before importing again."
+            );
+            with_outcome(EngineError::Db { code: base.code(), message, data: base.data() }, UNKNOWN)
+        }
+    };
+    with_outcome(e, ROLLED_BACK)
+}
+
+/// `outcome` of a failed import: nothing was stored.
+const ROLLED_BACK: &str = "rolledBack";
+/// `outcome` of a failed import: the COMMIT's answer was lost, so the rows may or may not be stored.
+const UNKNOWN: &str = "unknown";
+
+/// `e` with `outcome` in its data, unless the data says one already.
+fn with_outcome(e: EngineError, outcome: &str) -> EngineError {
+    match e {
+        EngineError::Db { code, message, mut data } => {
+            if !data.is_object() {
+                data = json!({});
+            }
+            if let Some(o) = data.as_object_mut() {
+                o.entry("outcome").or_insert_with(|| json!(outcome));
+            }
+            EngineError::Db { code, message, data }
+        }
+        other => other,
     }
 }
 
@@ -730,6 +761,7 @@ fn new_table_import(s: &mut Session, params: &Json) -> Result<Outcome, EngineErr
     let open = crate::transfers::side::open_side_connection(s, connection, dbee_driver::Purpose::Transfer, Arc::clone(&stop))?;
     let catalog: Arc<std::sync::Mutex<Option<dbee_core::Catalog>>> = Arc::default();
     let work = new_table_job(open, ask, Arc::clone(&stop), Arc::clone(&progress), Arc::clone(&catalog));
+    let work = async move { work.await.map_err(|e| with_outcome(e, ROLLED_BACK)) };
     let from = tab.map_or(crate::transfers::TransferFrom::Schema(schema), crate::transfers::TransferFrom::Tab);
     let then = move |s: &mut Session| {
         // The catalog the job read after the table was made is the connection's when the result
@@ -1114,11 +1146,13 @@ fn from_first_part(column: &str) -> String {
 
 /// An import into a new table that failed, as `schema.importNewTable` answers it: the table is
 /// not there (rolled back, or dropped again), unless it could not be dropped, which the message
-/// says and `data.leftTable` (`{schema, name}`) names; `also`, when not empty, is said before the
-/// closing "Nothing was imported.".
+/// says and `data.leftTable` (`{schema, name}`) names. When the COMMIT's answer was lost, the
+/// table and its rows may be there: `data.leftTable` names it too, with `outcome: "unknown"`.
+/// `also`, when not empty, is said before the closing "Nothing was imported.".
 fn new_table_failed(table: &TableRef, path: &std::path::Path, f: dbee_transfer::import::ImportFailed, also: &str) -> EngineError {
     use dbee_transfer::import::ImportFailed as F;
-    match f {
+    let left = json!({ "schema": table.schema, "name": table.name });
+    let e = match f {
         F::SameKey { row, line, key } => {
             let named: serde_json::Map<String, Json> = key.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
             let words: Vec<String> = key.iter().map(|(k, v)| format!("{k} {}", v.as_deref().unwrap_or("NULL"))).collect();
@@ -1133,12 +1167,28 @@ fn new_table_failed(table: &TableRef, path: &std::path::Path, f: dbee_transfer::
                 data = json!({});
             }
             if let Some(o) = data.as_object_mut() {
-                o.insert("leftTable".into(), json!({ "schema": table.schema, "name": table.name }));
+                o.insert("leftTable".into(), left);
             }
             EngineError::Db { code: base.code(), message, data }
         }
+        F::CommitUnknown(e) => {
+            let base = db_failed(&e);
+            let name = table.display();
+            let message = format!(
+                "The connection failed while the import into the new table {name} was committing ({base}): the table and its rows may or may not be stored. Look for {name} before importing again."
+            );
+            let mut data = base.data();
+            if !data.is_object() {
+                data = json!({});
+            }
+            if let Some(o) = data.as_object_mut() {
+                o.insert("leftTable".into(), left);
+            }
+            with_outcome(EngineError::Db { code: base.code(), message, data }, UNKNOWN)
+        }
         other => import_failed_of(&table.display(), path, other, also),
-    }
+    };
+    with_outcome(e, ROLLED_BACK)
 }
 
 /// Opens or focuses the import tab into `into`: `{tab}`.

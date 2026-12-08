@@ -834,7 +834,8 @@ pub struct Counts {
     pub skipped: u64,
 }
 
-/// Why an import wrote nothing.
+/// Why an import failed. It wrote nothing, except [`ImportFailed::CommitUnknown`], which may
+/// have stored every row.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ImportFailed {
     /// The file could not be read at this point.
@@ -855,6 +856,9 @@ pub enum ImportFailed {
     NotDropped { first: Box<ImportFailed>, error: DbError },
     /// Stopped before COMMIT: rolled back.
     Cancelled,
+    /// The COMMIT was sent and its answer did not come (the connection or the tunnel failed): the
+    /// rows, and a new table, may or may not be stored.
+    CommitUnknown(DbError),
 }
 
 /// One batch of the file: each record's number, line and values for the plan's columns.
@@ -1016,6 +1020,10 @@ pub async fn import_rows(
     exec(conn, create).await.map_err(ImportFailed::Db)?;
     let outcome = import_into(conn, plan, gate, progress).await;
     let Err(first) = outcome else { return outcome };
+    // A COMMIT whose answer was lost may have stored the rows: the table stays.
+    if matches!(first, ImportFailed::CommitUnknown(_)) {
+        return Err(first);
+    }
     let drop = format!("DROP TABLE {}", d.table(&plan.table).map_err(|e| ImportFailed::Db(DbError::Other(e.to_string())))?);
     // A stop's cancel of the statement that ran may reach the DROP instead: it is tried again.
     let mut last = None;
@@ -1203,8 +1211,12 @@ async fn import_into(
         return Err(ImportFailed::Cancelled);
     }
     progress.set_step(Some(Step::Committing));
-    exec(conn, "COMMIT").await.map_err(ImportFailed::Db)?;
-    Ok((counts, warnings))
+    match exec(conn, "COMMIT").await {
+        Ok(_) => Ok((counts, warnings)),
+        // The server answered: a COMMIT it refused rolled the transaction back.
+        Err(e @ DbError::Server(_)) => Err(ImportFailed::Db(e)),
+        Err(e) => Err(ImportFailed::CommitUnknown(e)),
+    }
 }
 
 /// The first and last record of a batch.
