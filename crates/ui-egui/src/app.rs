@@ -1316,7 +1316,6 @@ impl DbeeApp {
         self.tags.begin_frame();
         self.draw(ui);
         crate::picker::tag(&self.view.pick, &mut self.tags);
-        self.view.pick.end_frame();
         editors::after_draw(self, &ctx);
         // 6. Dialogs and notices for the next frame.
         let requests = self.session.take_ui_requests();
