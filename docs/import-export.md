@@ -17,7 +17,7 @@ Only one export or import runs on a connection at a time. An import needs a conn
 
 ## Installing the tools
 
-The first two exports and the imports of files need nothing. A whole-database export or import on PostgreSQL, MySQL or MariaDB runs the database's own client tools. dbee never installs them. SQLite needs none.
+Exporting a table, tables or a query result, and importing a CSV, JSON or JSON Lines file, need nothing. A whole-database export or import on PostgreSQL, MySQL or MariaDB runs the database's own client tools. dbee never installs them. SQLite needs none.
 
 1. Install your system's client package for the database, at the version below.
 2. Open **File ▸ Export Database…** or **File ▸ Import Database…**. The dialog names the tool it runs, or says what is missing.
@@ -25,7 +25,7 @@ The first two exports and the imports of files need nothing. A whole-database ex
 
 | Server | Export runs | Version |
 |---|---|---|
-| PostgreSQL | `pg_dump` | the server's major, else the lowest newer major found; for plain SQL also 13.22, 14.19, 15.14, 16.10, 17.6 or any 18 |
+| PostgreSQL | `pg_dump` | the server's major, else the lowest newer major found; for plain SQL also 13.22, 14.19, 15.14, 16.10, 17.6 or 18 or newer |
 | MySQL | `mysqldump` | at least the server's major.minor, and 8.0.37 or newer in 8.0, or 8.4 or newer |
 | MariaDB | `mariadb-dump` | at least the server's major.minor, and 10.5.25, 10.6.18, 10.11.8, 11.0.6, 11.1.5, 11.2.4, 11.4.2 or any 11.5 or newer |
 
@@ -59,7 +59,7 @@ A result that fits in the grid is written from the rows on screen. A result cut 
 
 ### Good to know
 
-- A failed or cancelled export leaves no file. dbee replaces a file only when the dialog says **Replaces the file there.**
+- A failed or cancelled export leaves no file (an export of several tables keeps the files already written). dbee replaces a file only when the dialog says **Replaces the file there.**
 - CSV is UTF-8 without a byte order mark. NULL is an empty field, the empty string is `""`. A cell that starts with `=`, `+`, `-`, `@`, a tab or a carriage return is read as a formula by a spreadsheet.
 - JSON is one array of objects, JSON Lines one object per line. A column name a result has twice is written as `name_2`, with a warning.
 - A table exported as SQL holds `INSERT` statements only, no `CREATE TABLE`. Its file starts with `-- dbee rows export (<engine>)`. Load it with `psql` or in a query tab of a database that has the table.
@@ -74,7 +74,7 @@ A result that fits in the grid is written from the rows on screen. A result cut 
 
 SQLite has none of these choices: the file is a copy of the whole database, made by SQLite's `VACUUM INTO`. It holds what is committed when the copy starts, with rowids, AUTOINCREMENT counters, `user_version`, `application_id`, views, triggers, indexes and virtual tables, and is not in WAL mode. For SQL text of a SQLite database use the `sqlite3` shell's `.dump`.
 
-A MySQL or MariaDB export is plain SQL without `CREATE DATABASE` or `USE`. The file holds what the connection's account may read: the dump tool leaves out triggers and routines the server hides from it, and does not say so. Events the server refuses to list, and routines whose code the account may not read, are left out with a warning. The password never goes on the tool's command line. Cancel ends the tool and leaves no file.
+A MySQL or MariaDB export is plain SQL without `CREATE DATABASE` or `USE`. The file holds what the connection's account may read: the dump tool leaves out triggers and routines the server hides from it, and does not say so. Events the server refuses to list are left out with a warning, and so are all routines when the account may not read the code of one. The password never goes on the tool's command line. Cancel ends the tool and leaves no file.
 
 ## Importing a file into a table
 
@@ -144,11 +144,11 @@ What runs, per database:
 
 - **PostgreSQL:** `psql --single-transaction`, stopping at the first error. dbee writes psql's input: `\restrict <key>` first, so psql runs none of the file's own `\` commands (each stops the import at its line), then the file. A plain file (`.sql`, `.sql.gz`) is read as it is. An archive is turned into a script by `pg_restore`, which connects nowhere, and `psql` runs the script. A server older than 17 does not know the line `SET transaction_timeout = 0;` that `pg_dump` and `pg_restore` 17 and newer write at the top: dbee leaves out that one line.
 - **MySQL and MariaDB:** `mysql` or `mariadb` runs the file as SQL in the new database, with `--binary-mode`, local files refused, and the client's own commands (`system`, `source`, `tee`, `connect`) off. `DEFINER=` clauses run as written. A file that makes or switches to a database of its own is refused before anything runs (see below).
-- **SQLite:** a SQLite database file (known by its first 16 bytes) is copied whole into the new file. Any other file is SQL that SQLite runs statement by statement into the new file, as the `sqlite3` shell reads it, and stops at the first statement SQLite refuses. The file cannot attach files, write a copy elsewhere (`VACUUM INTO`), load extensions or move SQLite's own folders. The new file takes its name only after SQLite's `integrity_check` passes.
+- **SQLite:** a SQLite database file (known by its first 16 bytes) is copied whole into the new file. Any other file is SQL that SQLite runs statement by statement into the new file, as the `sqlite3` shell reads it, and stops at the first statement SQLite refuses. The file cannot attach files, write a copy elsewhere (`VACUUM INTO`), load extensions or move SQLite's own folders. A new file made from a `.sql` file takes its name only after SQLite's `integrity_check` passes.
 
-SQL that no known tool made runs as written. A file does not fit when it is another engine's dump, an archive or a SQLite database file on another engine, a file of rows only (a table exported as SQL: run it in a query tab), or empty. A MySQL or MariaDB dump without its last line, or a SQLite file whose transaction does not end, is refused as cut.
+SQL that no known tool made runs as written. A file does not fit when it is another engine's dump, an archive or a SQLite database file on another engine, a file of rows only (a table exported as SQL: run it in a query tab), or empty. A PostgreSQL, MySQL or MariaDB dump without its last line, or a SQLite file whose transaction does not end, is refused as cut.
 
-A failed import or CANCEL drops the new database or removes the new file, even when the file ran its own `COMMIT`. If the drop fails, the notice names the database, which stays on the server with whatever had loaded into it: look at it, then drop it. If dbee itself is killed during an import, the new PostgreSQL, MySQL or MariaDB database stays, possibly partly filled. A new PostgreSQL database is made from `template0`. There are no row or statement counts. On failure DETAILS shows the tool's command (no password) and output.
+A failed import or CANCEL drops the new database or removes the new file, even when the file ran its own `COMMIT`. If the drop fails, the notice names the database, which stays on the server with whatever had loaded into it: look at it, then drop it. If dbee itself is killed during an import, the new PostgreSQL, MySQL or MariaDB database stays, possibly partly filled. A new PostgreSQL database is made from `template0`. There are no row or statement counts. A failed export's DETAILS shows the tool's command (no password) and output; a failed import's notice gives the client's error line.
 
 ### Picking tables from a PostgreSQL archive
 
@@ -166,7 +166,7 @@ The tools connect through dbee's tunnel; there is nothing to set up. The tunnel'
 
 ## While it runs
 
-- The footer shows EXPORTING or IMPORTING, how far it is and a timer. CANCEL (footer, table bar, import page) stops it; a cancelled transfer leaves no file, no table and no new database. An import's CANCEL is off while it commits.
+- The footer shows EXPORTING or IMPORTING, how far it is and a timer. CANCEL (footer, table bar, import page) stops it; a cancelled transfer leaves no file (several tables: the files already written stay), no table and no new database. An import's CANCEL is off while it commits.
 - When it ends a notice says how. After an export, OPEN FOLDER shows the file.
 - Disconnecting, quitting or closing a tab asks first when an export or import runs, and says what stopping it leaves. Nothing is stopped before you answer; dbee then waits up to 10 seconds for the transfer. A transfer stops when its connection closes.
 - The question's words can be out of date if the transfer ends while it is on screen. Nothing is lost.
@@ -174,22 +174,20 @@ The tools connect through dbee's tunnel; there is nothing to set up. The tunnel'
 ## Limits
 
 PostgreSQL:
-- A dump is imported into a new database, never over an existing one.
 - Every import runs through `psql`. A dump with a function named `begin` (unquoted) stops `psql`: the import fails and nothing is left.
-- A plain file's owners and grants run as written, so the roles must exist. Archive with "Keep owners and grants" off: no `REVOKE` either.
 
 MySQL and MariaDB:
-- A file made with `--databases` or `--all-databases`, or with a `CREATE DATABASE` or `USE` line, is refused: dump one database without `--databases`. Only the file's first 64 KiB are looked at, line by line: a `USE` further down, after another statement on its line, or inside `/*! … */` runs as written.
+- A file made with `--databases` or `--all-databases`, or with a `CREATE DATABASE` or `USE` line, is refused: dump one database without `--databases`. Only the file's first 64 KiB are looked at, line by line, by a line's first word: a `USE` further down, after a comment or another statement on its line, or in a file whose lines end in CR only runs as written.
 - A `DEFINER=` of another account needs the server's privilege for it; else the import fails in the server's words.
 - MariaDB: a dump of a table whose default reads a sequence does not import (error 1100).
 - MariaDB client tools without `--ssl-fp`: through SSH with a TLS mode that pins the certificate, the export or import is refused with "install newer client tools".
 
 SQLite:
-- Export is a copy of the whole file: no tables to pick, no format.
+- A `.sql` file that is not UTF-8 (UTF-16 as Windows PowerShell 5's `>` writes it, Latin-1) or holds a NUL byte passes the dialog's first look and is refused at IMPORT, in plain words; nothing is made.
 - A `.sql` import refuses a gzipped file (unpack it first) and files over 1 GiB (use the `sqlite3` shell). It reads the text into memory: a file that is one huge statement can need about four times its size.
 - CANCEL while another program holds the file locked takes effect when SQLite's 5-second wait ends.
 
 All:
-- No statement or row counts after a whole-database import.
+- Import from a regular file: dbee reads it twice, so a named pipe hangs, and a file on a network mount that stalls holds the import (CANCEL then ends the client, but the import stays at "cleaning" until the read returns or dbee quits).
 - A new table's types are guessed from text, so a round trip can change some: bytes become text, a PostgreSQL boolean `t` and `f`, a JSON column from CSV text (see [`gaps.md`](gaps.md) entry 90).
 - Windows has not been run for this.
