@@ -25,7 +25,6 @@ pub enum InsertError<E> {
     /// A value has no literal in the dialect (a NUL where the statement cannot hold one, binary
     /// text that is not hex).
     Value { column: String, error: SqlError },
-    /// The sink failed.
     Sink(E),
 }
 
