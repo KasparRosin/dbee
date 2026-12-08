@@ -13,8 +13,47 @@ use serde_json::json;
 /// The columns besides `id`, in table order.
 const COLUMNS: [&str; 11] = ["name", "note", "raw", "doc", "amount", "at", "flag", "big", "dbl", "day", "words"];
 
-/// The differences a round trip leaves, as `<target> <format> <copy|new> <column>: <ids>`.
-const EXPECTED: &[&str] = &[];
+/// The differences a round trip leaves, as `<target> <format> <copy|new> <column>: <ids>`, each a
+/// limit of entry 90 of `docs/gaps.md`, grouped by its sentence there.
+const EXPECTED: &[&str] = &[
+    // "A JSON `null` in a JSON or JSON Lines file goes into a JSON column as SQL NULL. The export
+    // writes SQL NULL and the JSON value `null` alike, so a JSON column holding the JSON value
+    // `null` comes back from dbee's own export as NULL."
+    "pgnew json copy doc: 5",
+    "pgnew json new doc: 5",
+    "pgnew jsonl copy doc: 5",
+    "pgnew jsonl new doc: 5",
+    "mysql80 json copy doc: 5",
+    "mysql80 json new doc: 5",
+    "mysql80 jsonl copy doc: 5",
+    "mysql80 jsonl new doc: 5",
+    "mariadbnew json copy doc: 5",
+    "mariadbnew json new doc: 5",
+    "mariadbnew jsonl copy doc: 5",
+    "mariadbnew jsonl new doc: 5",
+    "sqlite json copy doc: 5",
+    "sqlite json new doc: 5",
+    "sqlite jsonl copy doc: 5",
+    "sqlite jsonl new doc: 5",
+    // "In a new table, a column of bytes is text that holds them as the export wrote them:
+    // `\x00ff` from PostgreSQL, `0x00FF` from MySQL and MariaDB, `X'00FF'` from SQLite." (On
+    // PostgreSQL the comparison, by text, does not see it.)
+    "mysql80 csv new raw: 1,3",
+    "mysql80 json new raw: 1,3",
+    "mysql80 jsonl new raw: 1,3",
+    "mariadbnew csv new raw: 1,3",
+    "mariadbnew json new raw: 1,3",
+    "mariadbnew jsonl new raw: 1,3",
+    "sqlite csv new raw: 1,3",
+    "sqlite json new raw: 1,3",
+    "sqlite jsonl new raw: 1,3",
+    // "In a new table from CSV, a PostgreSQL `boolean` is text: the export writes it `t` / `f`,
+    // and a new table's true/false column takes only `true` and `false`."
+    "pgnew csv new flag: 1,2,4",
+    // "In a new table from CSV, a JSON column is text that holds the JSON as written (from a JSON
+    // or JSON Lines file it is a JSON column)." MySQL compares its JSON with text as a JSON string.
+    "mysql80 csv new doc: 1,3,4,5",
+];
 
 /// The servers and the file of this test: one Postgres, MySQL, MariaDB and SQLite each.
 fn one_per_engine() -> Vec<TestTarget> {
@@ -158,5 +197,14 @@ fn csv_json_and_json_lines_go_both_ways_on_each_engine() {
             }
         }
     }
-    assert_eq!(found, EXPECTED, "the differences:\n{}\n{shown_all}", found.join("\n"));
+    let sorted = |mut v: Vec<String>| {
+        v.sort();
+        v
+    };
+    assert_eq!(
+        sorted(found.clone()),
+        sorted(EXPECTED.iter().map(|e| (*e).to_owned()).collect()),
+        "the differences:\n{}\n{shown_all}",
+        found.join("\n")
+    );
 }
