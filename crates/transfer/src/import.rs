@@ -816,6 +816,21 @@ mod tests {
         assert_eq!(m.needs_value, vec!["Id".to_string()]);
     }
 
+    /// A name the file has twice matches neither of its columns by name: which one the table
+    /// column takes is the caller's choice.
+    #[test]
+    fn a_name_the_file_has_twice_matches_neither_column() {
+        let table = [col("id", false, Generated::No), col("note", false, Generated::No)];
+        let file = names(&["id", "note", "Note"]);
+        let m = match_columns(&file, &table, &[], true).unwrap();
+        assert_eq!((m.by_name, m.unused), (vec![("id".into(), Some(0)), ("note".into(), None)], vec![1, 2]));
+        let m = match_columns(&file, &table, &[("note".to_string(), Source::Index(2))], true).unwrap();
+        assert_eq!((m.applied.get(1).cloned(), m.unused), (Some(("note".into(), Some(2))), vec![1]));
+        // Where case counts, `note` and `Note` are two names.
+        let m = match_columns(&file, &table, &[], false).unwrap();
+        assert_eq!(m.by_name.get(1).cloned(), Some(("note".into(), Some(1))));
+    }
+
     #[test]
     fn each_refusal_names_its_column_and_why() {
         let table = [col("a", false, Generated::No), col("g", false, Generated::Expression)];
