@@ -1542,6 +1542,12 @@ impl DbeeApp {
                 return;
             }
             Some((i, Act::Action)) => {
+                // REOPEN (an action that opens a dialog) does nothing while another dialog is open,
+                // so what is typed there stays; the notice stays too.
+                let opens = self.view.notices.get(waiting + i).and_then(|n| n.action.as_ref()).is_some_and(|a| a.params["dialog"] == true);
+                if opens && self.view.dialog.is_some() {
+                    return;
+                }
                 if let Some(NoticeAction { command, params, .. }) = self.view.notices.remove(waiting + i).and_then(|n| n.action) {
                     self.run_from_ui(command, params);
                 }
