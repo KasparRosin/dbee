@@ -16,7 +16,6 @@ pub const MYSQL_ROW_BUDGET: usize = 65_000;
 /// The longest text key MySQL indexes in utf8mb4: 3,072 bytes of 4 each.
 pub const MYSQL_KEY_CHARS: usize = 768;
 
-/// One column of a new table.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NewColumn {
     pub name: String,
