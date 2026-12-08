@@ -3,8 +3,8 @@
 //!
 //! Top to bottom: the file bar (FILE, CHOOSE, the file's facts at the right: `3 rows  5 columns`);
 //! the read-as row (DELIMITER for CSV, DECIMAL, DATES), each opening on what the preview used; the
-//! note line when there is something to say (a column that needs a value, in danger; else the file
-//! columns no table column takes), with MATCH BY NAME at its right once the matching differs from
+//! note line when there is something to say (a name the file has for more than one column, or a
+//! column that needs a value, in danger; else the file columns no table column takes), with MATCH BY NAME at its right once the matching differs from
 //! the name match; the error band when the preview found a value that can't be stored; then the
 //! grid of the table's columns, a FROM dropdown over each (the file column that feeds it, or
 //! `default`, or `generated`), the rows as they will be stored; last the bottom bar: the same-key
@@ -28,8 +28,8 @@
 //! `import-off` (value: why IMPORT is off when nothing else on the page says it, beside the note),
 //! `import-match-by-name`, `import-band` (value `{heading, message}`), `import-grid`
 //! (value `{rows, columns, dimmed}`), `import-from-<n>` for the table's n-th column (value `{table,
-//! from, index, generated, needsValue}`) and, while its list is open, `import-from-<n>-file-<file
-//! index>` and `import-from-<n>-default`, `import-cell-<row>-<column>` (value `{text, failed}`),
+//! from, index, generated, needsValue, twiceInFile}`) and, while its list is open,
+//! `import-from-<n>-file-<file index>` and `import-from-<n>-default`, `import-cell-<row>-<column>` (value `{text, failed}`),
 //! `import-same-key` (value: the answer or null) and `import-same-key-stop`, `-update`, `-skip`,
 //! `import-key-line` (value: the line in the choice's place), `import-rows`, `import-cancel`,
 //! `import-run` (value `{state}`; off with the reason on hover). A new table's page adds
@@ -155,6 +155,8 @@ pub(crate) struct From {
     pub words: String,
     pub generated: bool,
     pub needs_value: bool,
+    /// The file names it more than once and none of those columns is chosen: it takes neither.
+    pub twice_in_file: bool,
     /// Left as its default and NOT NULL without one: `default` is off in its list.
     pub no_default: bool,
     /// Where its value is in each of the draft's rows.
@@ -230,6 +232,7 @@ pub(crate) fn said(draft: &ImportDraft) -> Said {
                 words,
                 generated: c.generated,
                 needs_value: draft.needs_value.contains(&c.name),
+                twice_in_file: draft.twice_in_file.contains(&c.name),
                 no_default: c.not_null && !c.has_default,
                 cell,
             }
@@ -242,12 +245,19 @@ pub(crate) fn said(draft: &ImportDraft) -> Said {
         1 => "needs a value: choose its column",
         _ => "need a value: choose their columns",
     };
+    let twice = match draft.twice_in_file.as_slice() {
+        [] => None,
+        [one] => Some(format!("The file has more than one column named `{one}`: choose its column under FROM.")),
+        more => Some(format!("The file has more than one column named each of {}: choose their columns under FROM.", names(more))),
+    };
     let not_utf8 = match draft.encoding {
         EncodingFound::NotUtf8 { line, .. } => Some(format!("`{file}` isn't UTF-8 (line {line}): choose its encoding.")),
         _ => None,
     };
     // A file whose header could not be read has no columns to choose from: its encoding first.
     let note = if let Some(line) = &not_utf8 {
+        Some((line.clone(), true))
+    } else if let Some(line) = &twice {
         Some((line.clone(), true))
     } else if !draft.needs_value.is_empty() {
         Some((format!("{} {needs} from the file.", names(&draft.needs_value)), true))
@@ -294,7 +304,7 @@ pub(crate) fn said(draft: &ImportDraft) -> Said {
     };
     let off = if not_utf8.is_some() {
         Some("Choose the file's encoding.".to_owned())
-    } else if let Some((line, true)) = note.as_ref().filter(|_| !draft.needs_value.is_empty()) {
+    } else if let Some((line, true)) = note.as_ref().filter(|_| twice.is_some() || !draft.needs_value.is_empty()) {
         Some(line.clone())
     } else if !matched {
         Some("Choose at least one column from the file.".to_owned())
@@ -341,6 +351,7 @@ fn said_new(draft: &ImportDraft, nt: &NewTable, said: Said) -> Said {
             words: c.from.clone(),
             generated: false,
             needs_value: false,
+            twice_in_file: false,
             no_default: false,
             cell: index(c).unwrap_or(usize::MAX),
         })
@@ -1605,7 +1616,7 @@ fn from_dropdown(
     let tag = format!("import-from-{n}");
     let value = json!({
         "table": f.table, "from": if f.generated || f.index.is_none() { Json::Null } else { json!(f.words) }, "index": f.index,
-        "generated": f.generated, "needsValue": f.needs_value,
+        "generated": f.generated, "needsValue": f.needs_value, "twiceInFile": f.twice_in_file,
     });
     if f.generated {
         let r = ui.add_enabled_ui(false, |ui| Dropdown::new(("import-from", id.0, f.table.as_str()), "generated").muted(true).show(ui, |_| ())).inner;
@@ -1617,7 +1628,7 @@ fn from_dropdown(
     let used_by = |i: usize| said.from.iter().filter(|o| o.table != f.table && o.index == Some(i)).map(|o| o.table.clone()).collect::<Vec<_>>();
     let shown = ui
         .add_enabled_ui(!busy, |ui| {
-            Dropdown::new(("import-from", id.0, f.table.as_str()), &f.words).muted(f.index.is_none()).error(f.needs_value).list_height(320.0).show(
+            Dropdown::new(("import-from", id.0, f.table.as_str()), &f.words).muted(f.index.is_none()).error(f.needs_value || f.twice_in_file).list_height(320.0).show(
                 ui,
                 |ui| {
                     for fc in &draft.file_columns {
