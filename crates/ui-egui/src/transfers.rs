@@ -330,7 +330,8 @@ pub(crate) fn ended(command: &str, params: &Json, result: &Result<Json, EngineEr
 }
 
 /// The notice for the end of a database import run with `params` into `database`: what was
-/// imported; a failure in [`database_failure`]'s words, until closed; a cancel nothing.
+/// imported; a failure in [`database_failure`]'s words, until closed; a cancel nothing, unless
+/// its new database could not be dropped.
 fn import_ended(params: &Json, result: &Result<Json, EngineError>, database: &str) -> Option<Notice> {
     let path = params["path"].as_str().unwrap_or_default();
     let file = std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -346,7 +347,7 @@ fn import_ended(params: &Json, result: &Result<Json, EngineError>, database: &st
             };
             Some(warned(Notice::new(Kind::Success, left_out(text, &done["pickLeftOut"])), done))
         }
-        Err(e) if e.code() == "cancelled" => None,
+        Err(e) if e.code() == "cancelled" && e.data()["leftDatabase"].is_null() => None,
         Err(e) => {
             let side = Side::Import { file: &file };
             let into = params["name"].as_str().unwrap_or(database);
@@ -587,6 +588,7 @@ fn database_failure(code: &str, data: &Json, message: &str, database: &str, side
             Words::from(format!("{why}.")).and(&tail).plain(what)
         }
         "dumpIncomplete" => Words::default().name(file).plain(" ends in the middle of a statement: it was cut short.").and(&tail),
+        "cancelled" => Words::from(format!("The {} was cancelled.", side.noun())).and(&tail),
         // The SSH server's doing, not the database's: where the connection was to go, and the
         // SSH server's reason when it gave one.
         "forwardRefused" => {

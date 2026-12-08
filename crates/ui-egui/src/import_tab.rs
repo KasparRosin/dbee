@@ -1369,7 +1369,8 @@ pub(crate) fn preview_refused(app: &mut DbeeApp, params: &Json, e: &EngineError)
 /// The end of an import the page ran (`table.import` with `tab`): done closes the page, brings the
 /// table's tab back to the front when the page was there ([`back_to`]) and says what was imported;
 /// a failure stays on the page as its band, with a notice when
-/// the page is not the active tab; a cancel says nothing. `false` for an import no page ran.
+/// the page is not the active tab; a cancel says nothing, unless its new table could not be
+/// dropped again. `false` for an import no page ran.
 pub(crate) fn ended(app: &mut DbeeApp, params: &Json, result: &Result<Json, EngineError>) -> bool {
     let Some(id) = params.get("tab").and_then(Json::as_u64).map(TabId) else { return false };
     let Some(Tab::Import(tab)) = app.session.state().tab(id).cloned() else { return false };
@@ -1398,7 +1399,7 @@ pub(crate) fn ended(app: &mut DbeeApp, params: &Json, result: &Result<Json, Engi
             };
             app.post_afresh(crate::transfers::warned(Notice::new(Kind::Success, said), done));
         }
-        Err(e) if e.code() == "cancelled" => {}
+        Err(e) if e.code() == "cancelled" && e.data()["leftTable"].is_null() => {}
         Err(e) => {
             let reason = crate::app::reason(e);
             let page = app.view.imports.entry(id).or_default();
