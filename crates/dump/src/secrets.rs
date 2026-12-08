@@ -372,4 +372,32 @@ mod tests {
         assert!(matches!(my_cnf_text("a\0b"), Err(SecretError::Unfit)));
         assert!(matches!(my_cnf_text(&"x".repeat(PASSWORD_MAX + 1)), Err(SecretError::TooLong)));
     }
+
+    /// A dead run folder holding `pg_restore`'s lists of picked tables (`picked-<n>.list`) goes at
+    /// the next run's sweep, as one without; a file of another name keeps a folder, and no other
+    /// name is written.
+    #[cfg(unix)]
+    #[test]
+    fn a_dead_run_folder_with_picked_lists_is_swept() {
+        let base = test_base().join(dbee_testkit::unique("sweep-lists"));
+        std::fs::create_dir_all(&base).unwrap();
+        let dead = |name: &str, files: &[&str]| {
+            let dir = base.join(name);
+            private_dir(&dir).unwrap();
+            for f in files {
+                std::fs::write(dir.join(f), "x").unwrap();
+            }
+            File::open(&dir).unwrap().set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(3600)).unwrap();
+            dir
+        };
+        let swept = dead("dbee-4000020-0123456789abcdef", &[LOCK, PGPASS, "picked-3.list", "picked-12.list"]);
+        let kept = dead("dbee-4000021-0123456789abcdef", &[LOCK, "picked-x.list"]);
+        let run = RunDir::create(&base).unwrap();
+        assert_eq!(run.sweep_others(), 1);
+        assert!(!swept.exists() && kept.exists());
+        assert!(run.write_list("picked-7.list", "x").is_ok());
+        assert!(run.write_list("notes.txt", "x").is_err());
+        drop(run);
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }
