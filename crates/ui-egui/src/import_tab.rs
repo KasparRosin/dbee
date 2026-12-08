@@ -28,7 +28,7 @@
 //! `import-off` (value: why IMPORT is off when nothing else on the page says it, beside the note),
 //! `import-match-by-name`, `import-band` (value `{heading, message}`), `import-grid`
 //! (value `{rows, columns, dimmed}`), `import-from-<n>` for the table's n-th column (value `{table,
-//! from, index, generated, needsValue, twiceInFile}`) and, while its list is open,
+//! from, index, generated, needsValue, twiceInFile?}`, `twiceInFile: true` only when the file names it twice) and, while its list is open,
 //! `import-from-<n>-file-<file index>` and `import-from-<n>-default`, `import-cell-<row>-<column>` (value `{text, failed}`),
 //! `import-same-key` (value: the answer or null) and `import-same-key-stop`, `-update`, `-skip`,
 //! `import-key-line` (value: the line in the choice's place), `import-rows`, `import-cancel`,
@@ -1614,10 +1614,13 @@ fn from_dropdown(
 ) {
     // By the table column's place, so no name can make two ids alike.
     let tag = format!("import-from-{n}");
-    let value = json!({
+    let mut value = json!({
         "table": f.table, "from": if f.generated || f.index.is_none() { Json::Null } else { json!(f.words) }, "index": f.index,
-        "generated": f.generated, "needsValue": f.needs_value, "twiceInFile": f.twice_in_file,
+        "generated": f.generated, "needsValue": f.needs_value,
     });
+    if f.twice_in_file {
+        value["twiceInFile"] = json!(true);
+    }
     if f.generated {
         let r = ui.add_enabled_ui(false, |ui| Dropdown::new(("import-from", id.0, f.table.as_str()), "generated").muted(true).show(ui, |_| ())).inner;
         let r = r.response.hint_disabled(format!("`{}` is worked out by the database.", f.table));
