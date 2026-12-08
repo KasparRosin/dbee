@@ -127,7 +127,9 @@ fn facts_of(read: &Inspected, to: Option<&For>, tool: Option<super::ToolState>, 
     // dbee's rows make no table: they go into no new database (`rowsOnly`), and the words name
     // the engine they came from when it is not this connection's.
     let rows = dbee_rows_of(read);
-    let fit = !read.empty && to.is_none_or(|t| fits(read.kind, t.kind) && rows.is_none());
+    // SQLite's import takes no gzipped file.
+    let packed = read.compressed && to.is_some_and(|t| t.kind == DbKind::Sqlite);
+    let fit = !read.empty && !packed && to.is_none_or(|t| fits(read.kind, t.kind) && rows.is_none());
     let (why, what_to_do) = match (to, rows) {
         _ if read.empty => {
             let (why, what) = super::import::empty_words();
@@ -141,8 +143,12 @@ fn facts_of(read: &Inspected, to: Option<&For>, tool: Option<super::ToolState>, 
             let (why, what) = super::import::rows_only_words(read);
             (Some(why), Some(what))
         }
-        (Some(t), None) if !fit => {
+        (Some(t), None) if !fits(read.kind, t.kind) => {
             let (why, what) = mismatch(read.kind, t.kind);
+            (Some(why), Some(what))
+        }
+        _ if packed => {
+            let (why, what) = super::sqlite_import::compressed_words();
             (Some(why), Some(what))
         }
         _ => (None, None),

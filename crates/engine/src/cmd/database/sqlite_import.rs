@@ -19,7 +19,7 @@ use super::DatabaseError;
 use super::import::rows_only;
 use super::inspect::{fits, made_by, not_for, read_failed};
 use crate::jobs::Stop;
-use crate::transfers::{TransferError, Warning, WarningCode, blocking, cancelled, db_failed, part_failed};
+use crate::transfers::{TransferError, Warning, WarningCode, Words, blocking, cancelled, db_failed, part_failed};
 use crate::{ConnectionId, EngineError, Json, Outcome, Session, Which};
 
 /// What the command decided, for the job.
@@ -166,7 +166,7 @@ fn read_sql(path: &Path) -> Result<String, EngineError> {
         return Err(too_large());
     }
     if inspect::is_gzip(&bytes) {
-        return Err(bad_file(path, "it is compressed (gzip): unpack it first, then import the .sql file"));
+        return Err(compressed());
     }
     if let Some(at) = bytes.iter().position(|b| *b == 0) {
         return Err(bad_file(path, format!("it holds a NUL byte (byte {at}), which SQL text does not")));
@@ -174,6 +174,23 @@ fn read_sql(path: &Path) -> Result<String, EngineError> {
     String::from_utf8(bytes).map_err(|e| {
         bad_file(path, format!("it is not UTF-8 text (byte {} is not), and SQLite reads a .sql file as UTF-8", e.utf8_error().valid_up_to()))
     })
+}
+
+/// The refusal of a gzipped file: SQLite runs a `.sql` file and copies a database file as they
+/// are, and unpacks neither.
+fn compressed() -> EngineError {
+    let (why, what) = compressed_words();
+    DatabaseError::DumpRefused { why, object: None, statement: None, line: None, what_to_do: what }
+        .into_error("The file is compressed (gzip): unpack it first; nothing was imported.")
+}
+
+/// [`compressed`]'s why and what to do, which the inspection of a gzipped file for a SQLite
+/// connection says too.
+pub(super) fn compressed_words() -> (Words, Words) {
+    (
+        Words::new("compressed", "The file is compressed (gzip), and SQLite's import does not unpack it."),
+        Words::new("unpackFirst", "Unpack it first, then import the unpacked file."),
+    )
 }
 
 /// `badFile`: the file at `path` cannot be imported here, because `why`.
