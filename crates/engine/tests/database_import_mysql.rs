@@ -748,7 +748,14 @@ fn an_empty_file_is_refused_and_makes_no_database() {
         for path in [empty.clone(), blank.clone(), gzip(&blank)] {
             let (n, _made) = names(server, 1);
             let e = import(&mut s, &path, &n[0]).unwrap_err();
-            assert_eq!((e.code(), &e.data()["why"]["code"]), ("dumpRefused", &json!("emptyFile")), "{} {}: {e} {}", server.name, path.display(), e.data());
+            assert_eq!(
+                (e.code(), &e.data()["why"]["code"]),
+                ("dumpRefused", &json!("emptyFile")),
+                "{} {}: {e} {}",
+                server.name,
+                path.display(),
+                e.data()
+            );
             assert_eq!(ours(server), Vec::<String>::new(), "{} {}", server.name, path.display());
         }
     }
