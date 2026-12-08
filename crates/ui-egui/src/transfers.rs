@@ -22,7 +22,7 @@ use dbee_engine::cmd::{LOST, NOT_CONNECTED, READ_ONLY};
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use dbee_engine::transfers::{EXPORT_RUNNING, IMPORT_RUNNING, Transfer};
+use dbee_engine::transfers::{EXPORT_RUNNING, IMPORT_RUNNING, Step, Transfer};
 use dbee_engine::{CommandInfo, EngineError, Json, State, Tab};
 use serde_json::json;
 
@@ -109,62 +109,112 @@ pub(crate) fn whole(state: &State, t: &Transfer) -> Option<Whole> {
     Some(Whole { database, tool: chosen.map(|c| format!("{} {}", c.tool, c.version)) })
 }
 
+/// A running transfer as one frame reads it ([`Snapshot::of`]): the plain values the footer and a
+/// bar's EXPORT cell show, so each of their states can be built without a running job.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Snapshot {
+    pub job: dbee_engine::JobId,
+    /// An export of either kind (`export.cancel` stops it), else an import.
+    pub export: bool,
+    /// The name of the file written or read; empty when there is none.
+    pub file: String,
+    /// The database a database import goes into, when it names one.
+    pub into: Option<String>,
+    pub rows: u64,
+    /// The rows in all, when known.
+    pub total: Option<u64>,
+    pub items_done: u64,
+    /// The items (tables) in all, when counted.
+    pub items_total: Option<u64>,
+    /// How far it is, 0 to 1, when a total is known.
+    pub share: Option<f64>,
+    pub object: Option<String>,
+    pub step: Option<Step>,
+    /// A cancel was asked for and it has not ended yet.
+    pub stopping: bool,
+}
+
+impl Snapshot {
+    /// `t` as it is now.
+    pub(crate) fn of(t: &Transfer) -> Snapshot {
+        let p = &t.progress;
+        let (object, step) = p.words();
+        let export = t.kind.is_export();
+        let into = match &t.from {
+            dbee_engine::transfers::TransferFrom::Database(Some(d)) if !export && !d.is_empty() => Some(d.clone()),
+            _ => None,
+        };
+        Snapshot {
+            job: t.job,
+            export,
+            file: t.file.as_ref().and_then(|f| f.file_name()).map(|f| f.to_string_lossy().into_owned()).unwrap_or_default(),
+            into,
+            rows: p.rows.load(Ordering::Relaxed),
+            total: p.total(),
+            items_done: p.items_done.load(Ordering::Relaxed),
+            items_total: p.items_total(),
+            share: p.share(),
+            object,
+            step,
+            stopping: t.stopping(),
+        }
+    }
+
+    /// It can still be cancelled: not while it commits.
+    fn cancellable(&self) -> bool {
+        self.step != Some(Step::Committing)
+    }
+}
+
 /// The footer's activity for `t`, which has run `elapsed` (shown only from 300 ms on, by the
 /// caller), and the command its CANCEL runs. `whole` names a database export's database and
 /// tool in the hover.
-pub(crate) fn activity(t: &Transfer, whole: Option<&Whole>, elapsed: Duration) -> (Activity, Option<&'static str>) {
-    let p = &t.progress;
-    let share = match (p.items_done.load(Ordering::Relaxed), p.items_total()) {
+pub(crate) fn activity(t: &Snapshot, whole: Option<&Whole>, elapsed: Duration) -> (Activity, Option<&'static str>) {
+    let share = match (t.items_done, t.items_total) {
         (done, Some(total)) => Some(Share::Items { done, total }),
-        _ => p.share().map(|part| Share::Part(part as f32)),
+        _ => t.share.map(|part| Share::Part(part as f32)),
     };
-    let (object, step) = p.words();
-    let export = t.kind.is_export();
     let shown = status::Transfer {
         elapsed: Some(elapsed),
         share,
-        object: object.clone(),
-        step,
-        stopping: t.stopping(),
-        sentence: hover(t, whole, object.as_deref(), Some(p.rows.load(Ordering::Relaxed)), p.total(), share),
+        object: t.object.clone(),
+        step: t.step,
+        stopping: t.stopping,
+        sentence: hover(t, whole, share),
     };
-    let cancel = Some(if export { "export.cancel" } else { "import.cancel" });
-    (if export { Activity::Exporting(shown) } else { Activity::Importing(shown) }, cancel)
+    let cancel = Some(if t.export { "export.cancel" } else { "import.cancel" });
+    (if t.export { Activity::Exporting(shown) } else { Activity::Importing(shown) }, cancel)
 }
 
 /// The sentence the footer's word reads on hover: `Exporting 12,400 of 48,210 rows to
 /// orders.csv.`, `Exporting to orders.csv: 12,400 rows so far.`, `Exporting shop to shop.dump
 /// with pg_dump 18.7: public.orders, 12 of 48.`, `Importing prices.csv: 41%.`
-fn hover(t: &Transfer, whole: Option<&Whole>, object: Option<&str>, rows: Option<u64>, total: Option<u64>, share: Option<Share>) -> String {
-    let export = t.kind.is_export();
-    let file = t.file.as_ref().and_then(|f| f.file_name()).map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
+fn hover(t: &Snapshot, whole: Option<&Whole>, share: Option<Share>) -> String {
+    let export = t.export;
     let verb = match whole {
         Some(w) if !w.database.is_empty() => format!("Exporting {}", w.database),
         _ if export => "Exporting".to_owned(),
         _ => "Importing".to_owned(),
     };
     // A database import names the database it goes into.
-    let into = match (&t.from, export) {
-        (dbee_engine::transfers::TransferFrom::Database(Some(d)), false) if !d.is_empty() => format!(" into {d}"),
-        _ => String::new(),
-    };
+    let into = t.into.as_deref().map(|d| format!(" into {d}")).unwrap_or_default();
     let with = whole.and_then(|w| w.tool.as_deref()).map(|tool| format!(" with {tool}")).unwrap_or_default();
+    let file = &t.file;
     let to = match (export, file.is_empty()) {
         (_, true) => with,
         (true, false) => format!(" to {file}{with}"),
         (false, false) => format!(" {file}{into}"),
     };
-    match (share, object) {
+    match (share, t.object.as_deref()) {
         (Some(Share::Items { done, total }), Some(o)) => format!("{verb}{to}: {o}, {done} of {total}."),
         (Some(Share::Items { done, total }), None) => format!("{verb}{to}: {done} of {total}."),
         _ if !export => match share {
             Some(s) => format!("{verb}{to}: {}.", s.words()),
             None => format!("{verb}{to}."),
         },
-        _ => match (rows, total) {
-            (Some(rows), Some(total)) => format!("{verb} {} of {} rows{to}.", thousands(rows), thousands(total)),
-            (Some(rows), None) => format!("{verb}{to}: {} rows so far.", thousands(rows)),
-            _ => format!("{verb}{to}."),
+        _ => match t.total {
+            Some(total) => format!("{verb} {} of {} rows{to}.", thousands(t.rows), thousands(total)),
+            None => format!("{verb}{to}: {} rows so far.", thousands(t.rows)),
         },
     }
 }
@@ -631,8 +681,8 @@ impl ExportCell {
     }
 
     /// Running export `t`, which the cell's `command` started; off while it stops.
-    pub(crate) fn running(t: &Transfer, command: &'static str) -> ExportCell {
-        if t.stopping() {
+    pub(crate) fn running(t: &Snapshot, command: &'static str) -> ExportCell {
+        if t.stopping {
             return ExportCell::off(STOPPING.into());
         }
         let (shown, cancel) = activity(t, None, Duration::ZERO);
@@ -1150,5 +1200,87 @@ mod tests {
                 ("tab.close", false, Some("no tab is open")),
             ]
         );
+    }
+
+    /// A table export of 48,210 rows with 12,400 written, as a frame reads it.
+    fn snapshot() -> Snapshot {
+        Snapshot {
+            job: dbee_engine::JobId(4),
+            export: true,
+            file: "orders.csv".into(),
+            into: None,
+            rows: 12_400,
+            total: Some(48_210),
+            items_done: 0,
+            items_total: None,
+            share: Some(12_400.0 / 48_210.0),
+            object: None,
+            step: None,
+            stopping: false,
+        }
+    }
+
+    /// What the footer shows of `t`: the transfer, whether it is an export, and what CANCEL runs.
+    fn shown(t: &Snapshot, whole: Option<&Whole>) -> (status::Transfer, bool, Option<&'static str>) {
+        match activity(t, whole, Duration::from_millis(400)) {
+            (Activity::Exporting(s), cancel) => (s, true, cancel),
+            (Activity::Importing(s), cancel) => (s, false, cancel),
+            (other, _) => panic!("an export or an import: {other:?}"),
+        }
+    }
+
+    /// Each state of the footer's transfer from its plain values: a share of rows, rows without a
+    /// total, items with the object worked on and a database export's tool, committing,
+    /// stopping, and an import into a database.
+    #[test]
+    fn the_footer_shows_each_state_of_a_transfer() {
+        let (s, export, cancel) = shown(&snapshot(), None);
+        assert!(export);
+        assert_eq!(cancel, Some("export.cancel"));
+        assert_eq!(s.share, Some(Share::Part((12_400.0_f64 / 48_210.0) as f32)));
+        assert_eq!(s.sentence, "Exporting 12,400 of 48,210 rows to orders.csv.");
+        assert_eq!(s.elapsed, Some(Duration::from_millis(400)), "its timer");
+        assert!(!s.stopping && s.step.is_none() && s.object.is_none());
+        let unknown = Snapshot { total: None, share: None, ..snapshot() };
+        let (s, ..) = shown(&unknown, None);
+        assert_eq!((s.share, s.sentence.as_str()), (None, "Exporting to orders.csv: 12,400 rows so far."), "no total: the rows so far");
+        let tables = Snapshot { file: "shop.dump".into(), items_done: 12, items_total: Some(48), object: Some("public.orders".into()), ..unknown };
+        let whole = Whole { database: "shop".into(), tool: Some("pg_dump 18.7".into()) };
+        let (s, ..) = shown(&tables, Some(&whole));
+        assert_eq!(s.share, Some(Share::Items { done: 12, total: 48 }), "items counted come before any share");
+        assert_eq!(s.object.as_deref(), Some("public.orders"));
+        assert_eq!(s.sentence, "Exporting shop to shop.dump with pg_dump 18.7: public.orders, 12 of 48.");
+        let (s, _, cancel) = shown(&Snapshot { step: Some(Step::Committing), ..snapshot() }, None);
+        assert_eq!(
+            (s.step, cancel),
+            (Some(Step::Committing), Some("export.cancel")),
+            "the step, which the footer words and whose CANCEL it turns off"
+        );
+        let (s, ..) = shown(&Snapshot { stopping: true, ..snapshot() }, None);
+        assert!(s.stopping, "STOPPING in CANCEL's place");
+        let import =
+            Snapshot { export: false, file: "shop.sql".into(), into: Some("shop_copy".into()), rows: 0, total: None, share: Some(0.5), ..snapshot() };
+        let (s, export, cancel) = shown(&import, None);
+        assert!(!export);
+        assert_eq!(cancel, Some("import.cancel"));
+        assert_eq!(s.share, Some(Share::Part(0.5)));
+        assert_eq!(s.sentence, "Importing shop.sql into shop_copy: 50%.");
+    }
+
+    /// A bar's EXPORT cell from its transfer: running with its share and the footer's sentence,
+    /// a click cancels it; off while it stops; no cancel while it commits; items give the share.
+    #[test]
+    fn the_export_cell_follows_its_transfer() {
+        let running = ExportCell::running(&snapshot(), "table.export");
+        assert!(matches!(running.cell, Cell::Running(Some(_))), "{:?}", running.cell);
+        assert_eq!(running.hover.as_deref(), Some("Exporting 12,400 of 48,210 rows to orders.csv."));
+        assert_eq!(running.click(json!({})), Some(("export.cancel", json!({ "job": dbee_engine::JobId(4) }))));
+        let stopping = ExportCell::running(&Snapshot { stopping: true, ..snapshot() }, "table.export");
+        assert_eq!((stopping.cell, stopping.why.as_deref()), (Cell::Off, Some(STOPPING)), "off while it stops");
+        assert_eq!(stopping.click(json!({})), None, "a click does nothing while it stops");
+        let committing = ExportCell::running(&Snapshot { step: Some(Step::Committing), ..snapshot() }, "table.export");
+        assert_eq!(committing.click(json!({})), None, "no cancel while it commits");
+        let tables = ExportCell::running(&Snapshot { items_done: 12, items_total: Some(48), ..snapshot() }, "query.export");
+        assert_eq!(tables.cell, Cell::Running(Some(0.25)));
     }
 }

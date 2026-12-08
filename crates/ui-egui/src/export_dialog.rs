@@ -1003,6 +1003,13 @@ mod tests {
             "a code this window doesn't know: the engine's whole sentence as given"
         );
         assert_eq!(say(2, false, false, None, none), "The query won't run again: only the 2 rows shown are saved.");
+        for (code, said) in [
+            ("changesData", "This statement may change data, so it won't run again: only the 3 rows shown are saved."),
+            ("databaseUnknown", "dbee can't tell which database this ran in, so it won't run again: only the 3 rows shown are saved."),
+            ("settingsUnreadable", "dbee can't read this tab's settings now, so the query won't run again: only the 3 rows shown are saved."),
+        ] {
+            assert_eq!(say(3, false, false, None, why(code, "The engine's own whole sentence.")), said, "{code} in the window's words");
+        }
         assert_eq!(
             say(10_000, false, false, None, why("sessionChanged", "x")),
             "A statement run since this result was made may have changed what it reads, so it won't run again: only the 10,000 rows shown are saved."

@@ -241,7 +241,7 @@ fn export_cell(session: &dbee_engine::Session, tab: &dbee_engine::TableTab) -> E
             TransferFrom::Schema(_) | TransferFrom::Database(_) => false,
         };
         return if ours && t.kind.is_export() {
-            ExportCell::running(t, "table.export")
+            ExportCell::running(&crate::transfers::Snapshot::of(t), "table.export")
         } else {
             ExportCell::off(crate::transfers::words(t.kind.running_reason()))
         };

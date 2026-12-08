@@ -1119,6 +1119,10 @@ impl DbeeApp {
         if command == "database.export" && dialogs::reopened(self, job, &result) {
             return;
         }
+        // The pick its dialog's CHANGE or SEARCH AGAIN kept or forgot: the dialog searches again.
+        if command == "database.setTool" && dialogs::tool_set(self, job, &result) {
+            return;
+        }
         // A read of another file the import page refused says why under its FILE.
         if command == "import.preview"
             && let Err(e) = &result

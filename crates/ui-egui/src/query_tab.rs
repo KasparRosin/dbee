@@ -1222,7 +1222,11 @@ fn export_cell(session: &dbee_engine::Session, q: &dbee_engine::QueryTab) -> cra
     use dbee_engine::transfers::TransferFrom;
     if let Some(t) = crate::transfers::running(session.state()) {
         let ours = t.kind.is_export() && matches!(t.from, TransferFrom::Tab(from) if from == q.id);
-        return if ours { ExportCell::running(t, "query.export") } else { ExportCell::off(crate::transfers::words(t.kind.running_reason())) };
+        return if ours {
+            ExportCell::running(&crate::transfers::Snapshot::of(t), "query.export")
+        } else {
+            ExportCell::off(crate::transfers::words(t.kind.running_reason()))
+        };
     }
     if q.running.is_some() {
         return ExportCell::off(crate::transfers::WAIT_FOR_THE_QUERY.into());

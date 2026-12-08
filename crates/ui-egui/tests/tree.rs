@@ -615,28 +615,43 @@ fn a_system_tables_menu_has_no_m4_items() {
     assert_eq!(items, ["tree-menu-open", "tree-menu-new-query", "tree-menu-copy-name"], "no Export…, no Import…");
 }
 
+/// While a held export of a table runs, its row's menu reads Cancel export in Export…'s place
+/// and its Import… is off with the reason; another table's Export… is off too; Cancel export
+/// stops it.
 #[test]
 fn a_running_export_reads_cancel_export_in_its_rows_menu() {
     let db = dbee_testkit::require_testdb!();
-    let mut ui = shop_open(db, Setup::default());
-    ui.execute("test.fakeTransfer", json!({ "ms": 60000 }));
-    let path = ui.home.home.join("orders.csv");
-    let r = ui
-        .call("engine.execute", json!({ "command": "table.export", "params": { "schema": "shop", "table": "orders", "path": path }, "wait": false }));
+    let server = pg14_server(db);
+    let name = dbee_testkit::unique("t_tree");
+    let (one, other) = (format!("{name}_a"), format!("{name}_b"));
+    let _drop = dbee_testkit::DropAtEnd::new(server, [format!("TABLE IF EXISTS scratch.{one}"), format!("TABLE IF EXISTS scratch.{other}")]);
+    dbee_testkit::psql(server, &format!("CREATE TABLE scratch.{one} (id int); CREATE TABLE scratch.{other} (id int)")).unwrap();
+    let mut ui = Ui::connected_with(db, Setup { size: egui::vec2(1100.0, 720.0), ..Setup::default() });
+    // The filter shows the two tables' rows, their schema open, in view.
+    ui.focus("tree-filter");
+    ui.text(&name);
+    ui.frame();
+    let (row, other_row) = (format!("tree-table-scratch.{one}"), format!("tree-table-scratch.{other}"));
+    ui.until("the two rows", |ui| ui.tag(&row).is_some() && ui.tag(&other_row).is_some());
+    // Held by a lock on its table, the export runs until it is cancelled.
+    let _held = dbee_testkit::hold(server, &format!("LOCK TABLE scratch.{one} IN ACCESS EXCLUSIVE MODE")).unwrap();
+    let path = ui.home.home.join("held.csv");
+    let params = json!({ "schema": "scratch", "table": one, "path": path });
+    let r = ui.call("engine.execute", json!({ "command": "table.export", "params": params, "wait": false }));
     assert!(r["result"]["job"].is_u64(), "{r}");
     ui.frame();
-    let items = right_click_on(&mut ui, "tree-table-shop.orders");
+    let items = right_click_on(&mut ui, &row);
     assert!(items.contains(&"tree-menu-cancel-transfer".to_owned()) && !items.contains(&"tree-menu-export".to_owned()), "{items:?}");
     assert_eq!(item(&mut ui, "tree-menu-cancel-transfer"), (json!({ "label": "Cancel export", "shortcut": null }), true));
     assert_eq!(item(&mut ui, "tree-menu-import"), (json!({ "label": "Import…", "shortcut": null, "why": "An export is already running." }), false));
     ui.key("Escape");
     ui.frame();
     // Another table's row: Export… is off while the export runs.
-    menu_on_any(&mut ui, "tree-table-shop.customers");
+    menu_on_any(&mut ui, &other_row);
     assert_eq!(item(&mut ui, "tree-menu-export"), (json!({ "label": "Export…", "shortcut": null, "why": "An export is already running." }), false));
     ui.key("Escape");
     ui.frame();
-    right_click_on(&mut ui, "tree-table-shop.orders");
+    right_click_on(&mut ui, &row);
     ui.click("tree-menu-cancel-transfer");
     ui.until("the export stopped", |ui| ui.document()["transfers"].as_array().is_some_and(|t| t.is_empty() || t[0]["stopping"] == true));
 }

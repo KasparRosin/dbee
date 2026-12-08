@@ -251,7 +251,9 @@ fn activity(session: &Session, quiet: &mut Quiet, ctx: &egui::Context) -> Option
     // activity before it shows.
     let transfer = crate::transfers::running(session.state()).and_then(|t| {
         let whole = crate::transfers::whole(session.state(), t);
-        quiet.past(ctx, Watch::Command(TRANSFER, t.job)).map(|elapsed| crate::transfers::activity(t, whole.as_ref(), elapsed))
+        quiet
+            .past(ctx, Watch::Command(TRANSFER, t.job))
+            .map(|elapsed| crate::transfers::activity(&crate::transfers::Snapshot::of(t), whole.as_ref(), elapsed))
     });
     let job = || {
         let tab = session.state().active_tab().map(Tab::id);

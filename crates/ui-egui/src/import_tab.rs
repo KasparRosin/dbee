@@ -931,14 +931,8 @@ fn read_as_pair(ui: &mut egui::Ui, id: TabId, pair: ReadAs, draft: &ImportDraft,
             };
             let mut chosen = None;
             let r = Dropdown::new(("import-encoding", id.0), &shown).width(ENCODING_W).muted(unread).error(unread).show(ui, |ui| {
-                // The encodings the engine reads, as its draft lists them; a draft without the
-                // list (a canned one of the test fakes) offers every encoding the engine names.
-                let listed: Vec<&str> = if draft.encodings.is_empty() {
-                    dbee_engine::cmd::import::ENCODINGS.to_vec()
-                } else {
-                    draft.encodings.iter().map(String::as_str).collect()
-                };
-                for e in listed {
+                // The encodings the engine reads, as its draft lists them.
+                for e in draft.encodings.iter().map(String::as_str) {
                     let item = ui.add(Item::new(&word(e)).choice(Some(now == Some(e))));
                     tags.tag(&format!("import-encoding-{e}"), &item);
                     if item.clicked() {
@@ -1671,7 +1665,8 @@ fn from_dropdown(
 mod tests {
     use super::*;
 
-    /// The fakes' canned draft (`test.fakeTransfer {preview: "table"}`), as `document.inspect` shows it.
+    /// A draft of `prices.csv` into table `prices` (four columns matched by name, `currency` by
+    /// its default, `note` not imported), as `document.inspect` shows it.
     fn canned() -> Json {
         let col = |name: &str, ty: &str, key: bool, not_null: bool, has_default: bool| json!({ "name": name, "typeLabel": ty, "notNull": not_null, "hasDefault": has_default, "generated": false, "key": key });
         let by_name = json!([{ "table": "id", "from": 0 }, { "table": "product", "from": 1 }, { "table": "price", "from": 2 },
@@ -1890,5 +1885,16 @@ mod tests {
         j["scan"]["complete"] = json!(false);
         let s = said(&draft(j));
         assert_eq!((s.facts.as_str(), s.rows.as_str()), ("5 columns", "First 3 rows"));
+    }
+
+    /// A problem without a column is the row's as read, also for a row the preview shows: the
+    /// band names the row and the file's line, and no cell is marked.
+    #[test]
+    fn a_problem_without_a_column_is_read_not_stored() {
+        let mut j = canned();
+        j["scan"]["problems"] = json!([{ "row": 1, "line": 2, "message": "the row has 3 fields, where the header has 2" }]);
+        let s = said(&draft(j));
+        assert_eq!(s.band, Some(("Row 1 can't be read".to_owned(), "Line 2 of the file: the row has 3 fields, where the header has 2".to_owned())));
+        assert_eq!(s.failed, None);
     }
 }
