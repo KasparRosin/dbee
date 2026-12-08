@@ -132,7 +132,9 @@ enum Line<'a> {
     Comment,
     /// A setting: `SET …` or `SELECT pg_catalog.set_config(…`; `timeout` when it is the line
     /// [`TIMEOUT`].
-    Setting { timeout: bool },
+    Setting {
+        timeout: bool,
+    },
     /// `\restrict <key>`, the key letters and digits.
     Restrict(&'a [u8]),
     /// `\unrestrict <key>`.
@@ -397,11 +399,16 @@ mod tests {
     fn the_head_s_transaction_timeout_is_left_out_below_17() {
         for nl in ["\n", "\r\n"] {
             let file = dump18(nl);
-            let (restrict, unrestrict, timeout) = (format!("\\restrict ABC{nl}"), format!("\\unrestrict ABC{nl}"), format!("SET transaction_timeout = 0;{nl}"));
+            let (restrict, unrestrict, timeout) =
+                (format!("\\restrict ABC{nl}"), format!("\\unrestrict ABC{nl}"), format!("SET transaction_timeout = 0;{nl}"));
             let kept = expected(&file, &[&restrict, &unrestrict]);
             let left_out = expected(&file, &[&restrict, &timeout, &unrestrict]);
             for major in [14, 16] {
-                assert_eq!(String::from_utf8(input_for(file.as_bytes(), major)).unwrap(), String::from_utf8(left_out.clone()).unwrap(), "{major} {nl:?}");
+                assert_eq!(
+                    String::from_utf8(input_for(file.as_bytes(), major)).unwrap(),
+                    String::from_utf8(left_out.clone()).unwrap(),
+                    "{major} {nl:?}"
+                );
             }
             for major in [17, 18] {
                 assert_eq!(input_for(file.as_bytes(), major), kept, "{major} {nl:?}");
@@ -418,7 +425,10 @@ mod tests {
         for (file, left) in [
             // The line ends the head in which the file's own `\restrict` is left out.
             ("SET transaction_timeout = 0;\n\\restrict ABC\nSELECT 1;\n", &[timeout][..]),
-            ("--\n\n\\restrict ABC\nSET a = 1;\nSELECT pg_catalog.set_config('x', '', false);\nSET transaction_timeout = 0;\nCREATE TABLE t ();\n", &["\\restrict ABC\n", timeout]),
+            (
+                "--\n\n\\restrict ABC\nSET a = 1;\nSELECT pg_catalog.set_config('x', '', false);\nSET transaction_timeout = 0;\nCREATE TABLE t ();\n",
+                &["\\restrict ABC\n", timeout],
+            ),
             ("-- a\nSET transaction_timeout = 0;", &["SET transaction_timeout = 0;"]),
         ] {
             assert_eq!(input(file.as_bytes()), expected(file, left), "{file:?}");
@@ -496,7 +506,11 @@ mod tests {
     /// The `\unrestrict` that is not the last line but for empty ones stays.
     #[test]
     fn a_trailer_followed_by_text_is_kept() {
-        for file in ["--\n\\restrict ABC\n\\unrestrict ABC\n\nSELECT 1;\n", "--\n\\restrict ABC\n\\unrestrict ABC\n \n", "\\restrict ABC\n\\unrestrict ABC\n-- end\n"] {
+        for file in [
+            "--\n\\restrict ABC\n\\unrestrict ABC\n\nSELECT 1;\n",
+            "--\n\\restrict ABC\n\\unrestrict ABC\n \n",
+            "\\restrict ABC\n\\unrestrict ABC\n-- end\n",
+        ] {
             assert_eq!(input(file.as_bytes()), expected(file, &["\\restrict ABC\n"]), "{file:?}");
         }
     }
@@ -593,7 +607,8 @@ mod tests {
         }
         let e = write_input_from(file.as_bytes(), KEY, 14, &mut Closed, &AtomicBool::new(false)).unwrap_err();
         assert!(matches!(e, InputError::Write(_)), "{e:?}");
-        let e = write_input(Path::new("/nonexistent/dbee/dump.sql"), KEY, 14, &mut Vec::new(), &AtomicU64::new(0), &AtomicBool::new(false)).unwrap_err();
+        let e =
+            write_input(Path::new("/nonexistent/dbee/dump.sql"), KEY, 14, &mut Vec::new(), &AtomicU64::new(0), &AtomicBool::new(false)).unwrap_err();
         assert!(matches!(e, InputError::Read(_)), "{e:?}");
     }
 

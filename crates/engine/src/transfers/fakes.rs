@@ -708,7 +708,10 @@ fn file_facts(case: &str, kind: DbKind, database: &str, restore: Option<ToolStat
         "olderTarget" => FileFacts { older_target: Some(Versions { file: "PostgreSQL 18".into(), server: "PostgreSQL 14".into() }), ..archive() },
         "dataOnly" => FileFacts {
             fits: false,
-            why: Some(Words::new("rowsOnly", "This file holds rows dbee exported: it makes no tables, so it loads only into a database that already has its tables.")),
+            why: Some(Words::new(
+                "rowsOnly",
+                "This file holds rows dbee exported: it makes no tables, so it loads only into a database that already has its tables.",
+            )),
             what_to_do: Some(Words::new(
                 "importIntoItsTables",
                 "Import it into the database that has these tables, or export the whole database with Export Database… to make a new one.",

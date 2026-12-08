@@ -83,10 +83,8 @@ pub fn restore_args(cmd: &mut ToolCommand, archive: &Path, keep_owners: bool, li
 /// `public.t`, `executing SEQUENCE SET s` → `SEQUENCE SET s`; `None` for every other line.
 pub fn restore_progress(line: &str) -> Option<String> {
     let text = line.split_once(": ").map_or(line, |(_, rest)| rest);
-    let entry = text
-        .strip_prefix("processing data for table ")
-        .or_else(|| text.strip_prefix("creating "))
-        .or_else(|| text.strip_prefix("executing "))?;
+    let entry =
+        text.strip_prefix("processing data for table ").or_else(|| text.strip_prefix("creating ")).or_else(|| text.strip_prefix("executing "))?;
     Some(entry.replace('"', ""))
 }
 

@@ -169,7 +169,11 @@ fn inspect_each_kind() {
     let unknown = file(&s, "hand.sql");
     std::fs::write(&unknown, "CREATE TABLE t (a int);\nINSERT INTO t VALUES (1);\n").unwrap();
     let f = both(&mut s, &unknown);
-    assert_eq!((f["kind"].clone(), f["complete"].clone(), f["madeBy"].clone(), f["fits"].clone()), (json!("sql"), Json::Null, Json::Null, json!(true)), "{f}");
+    assert_eq!(
+        (f["kind"].clone(), f["complete"].clone(), f["madeBy"].clone(), f["fits"].clone()),
+        (json!("sql"), Json::Null, Json::Null, json!(true)),
+        "{f}"
+    );
 }
 
 /// The inspection names the clients an import of the file into this connection runs, as
@@ -200,7 +204,11 @@ fn the_client_an_import_runs_is_named() {
     let rows = file(&s, "rows.sql");
     std::fs::write(&rows, "-- dbee rows export (PostgreSQL)\nINSERT INTO \"t\" (\"a\") VALUES\n  (CAST('1' AS integer));\n").unwrap();
     let my = file(&s, "my.sql");
-    std::fs::write(&my, "-- MySQL dump 10.13  Distrib 8.0.40, for Linux (x86_64)\nCREATE TABLE t (a int);\n-- Dump completed on 2026-12-05 20:00:00\n").unwrap();
+    std::fs::write(
+        &my,
+        "-- MySQL dump 10.13  Distrib 8.0.40, for Linux (x86_64)\nCREATE TABLE t (a int);\n-- Dump completed on 2026-12-05 20:00:00\n",
+    )
+    .unwrap();
     for path in [&rows, &my] {
         let f = facts(&mut s, path);
         assert_eq!((&f["fits"], &f["tool"]), (&json!(false), &Json::Null), "{}: {f}", path.display());
@@ -853,8 +861,10 @@ fn a_database_named_like_a_conninfo_is_a_name() {
 
 /// A stub psql's help, which lists `\restrict`, and its run: it copies its input into
 /// `input.log` beside it, and at the input's end writes `eof.log` there.
-const PSQL_READS: (&str, &str) =
-    ("  \\restrict RESTRICT_KEY  enter restricted mode with provided key", "d=\"$(dirname \"$0\")\"\ncat > \"$d/input.log\"\necho eof > \"$d/eof.log\"\n");
+const PSQL_READS: (&str, &str) = (
+    "  \\restrict RESTRICT_KEY  enter restricted mode with provided key",
+    "d=\"$(dirname \"$0\")\"\ncat > \"$d/input.log\"\necho eof > \"$d/eof.log\"\n",
+);
 
 /// A folder of stub `pg_dump` and `pg_restore` 18.1, and with `psql` a stub `psql` 18.1 whose
 /// `--help…` prints `psql.0`: each answers `--version` (and psql its help); otherwise psql runs

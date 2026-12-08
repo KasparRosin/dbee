@@ -97,7 +97,8 @@ pub(super) fn start(
     if dbee_dump::secrets::pgpass_line(&password).is_err() {
         return Err(super::export::password_unfit());
     }
-    let (config, tunnel, browse_tls, server) = (c.config.clone(), c.tunnel.clone(), super::export::has_tls(c.info.tls), super::export::server_version(c));
+    let (config, tunnel, browse_tls, server) =
+        (c.config.clone(), c.tunnel.clone(), super::export::has_tls(c.info.tls), super::export::server_version(c));
     let ask = tools::export_ask(s, connection, false).ok_or_else(|| crate::cmd::disabled(crate::cmd::NOT_CONNECTED))?;
     let run_base = s.allowed_dirs.as_ref().and_then(|d| d.first().cloned()).unwrap_or_else(std::env::temp_dir);
     let control = SideConnect::of(s, connection)?;
@@ -187,8 +188,11 @@ async fn run(plan: NewDatabase, control: SideConnect, job: u64, stop: &Stop, pro
         };
         let mut cmd = ToolCommand::new(program, &run);
         restore_args(&mut cmd, &plan.path, plan.keep_owners, list.as_deref()).map_err(super::export::command_failed)?;
-        let chosen =
-            ToolChosen { tool: super::inspect::RESTORE_AND_PSQL.into(), path: tool.path_of("pg_restore").display().to_string(), ..tools::chosen_of(&tool) };
+        let chosen = ToolChosen {
+            tool: super::inspect::RESTORE_AND_PSQL.into(),
+            path: tool.path_of("pg_restore").display().to_string(),
+            ..tools::chosen_of(&tool)
+        };
         progress.set_items_total(Some(match &picked {
             Some(p) => p.list.lines().filter(|l| !l.trim().is_empty() && !l.starts_with(';')).count() as u64,
             None => facts.counts.map_or(0, |c| c.entries),
