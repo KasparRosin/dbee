@@ -178,6 +178,57 @@ fn a_file_imports_into_a_sqlite_table_through_the_page() {
     the_file_imports_into_the_table(&families(db).remove(2));
 }
 
+/// The ids of the open tabs of `made`'s table.
+fn table_tabs(ui: &mut Ui, made: &Made<'_>) -> Vec<u64> {
+    let d = ui.document();
+    let of_made = |t: &&Json| t["kind"] == "table" && t["title"].as_str().is_some_and(|s| s.ends_with(made.name.as_str()));
+    d["tabs"].as_array().map(|t| t.iter().filter(of_made).filter_map(|t| t["id"].as_u64()).collect()).unwrap_or_default()
+}
+
+/// A finished import goes back to the table's tab it was started from, which shows the rows the
+/// import wrote: still one tab of the table. One that ends while another tab is in front closes
+/// its page and leaves that tab in front, opening none.
+#[test]
+fn a_finished_import_goes_back_to_the_tab_it_was_started_from() {
+    let db = dbee_testkit::require_testdb!();
+    let t = families(db).remove(0);
+    let made = prices_table(&t);
+    let mut ui = window_on(db, &t);
+    ui.open(made.schema, &made.name);
+    ui.until("the table's row", |ui| ui.table()["rows"] == 1);
+    let tab = ui.document()["active"].clone();
+    let start = |ui: &mut Ui| {
+        ui.execute("table.import", json!({ "schema": made.schema, "table": made.name, "dialog": true }));
+        ui.frame();
+        ui.until("the import page", |ui| ui.tag("import-file").is_some());
+        let path = ui.home.home.join(format!("{}.csv", made.name));
+        std::fs::write(&path, PRICES).unwrap();
+        read_file(ui, &path);
+        ui.click("import-same-key-update");
+        ui.frame();
+        ui.click("import-run");
+    };
+    start(&mut ui);
+    ui.until("back on the table's tab, its rows the import's", |ui| ui.document()["active"] == tab && ui.table()["rows"] == 2);
+    assert!(import_tabs(&mut ui).is_empty(), "the page closed");
+    assert_eq!(table_tabs(&mut ui, &made).len(), 1, "one tab of the table");
+    // Ended while a query tab is in front.
+    let held = dbee_testkit::hold(t.server().unwrap(), &format!("LOCK TABLE {} IN SHARE MODE", made.qualified())).unwrap();
+    start(&mut ui);
+    ui.until("running", |ui| ui.value("import-run")["state"] == json!("running"));
+    ui.ctrl("T");
+    ui.frame();
+    let query = ui.document()["active"].clone();
+    assert_ne!(query, tab, "a query tab in front");
+    drop(held);
+    ui.until("the page closed", |ui| import_tabs(ui).is_empty());
+    for _ in 0..3 {
+        ui.frame();
+    }
+    assert_eq!(ui.document()["active"], query, "the query tab stays in front");
+    assert_eq!(table_tabs(&mut ui, &made).len(), 1, "no second tab of the table");
+}
+
 /// A value the table can't store, in the third row: the band names the row and the column, the
 /// cell is marked, IMPORT is off.
 #[test]
