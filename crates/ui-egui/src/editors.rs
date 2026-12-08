@@ -846,7 +846,7 @@ fn text_box(ui: &mut egui::Ui, ed: &mut CellEditor, size: egui::Vec2) {
                 c => c,
             })
             .collect();
-        let mut job = Text::Data.job_as_written(&shown, ink);
+        let mut job = Text::Data.job_data(&shown, ink);
         job.wrap.max_width = f32::INFINITY;
         job.break_on_newline = false;
         job.keep_trailing_whitespace = true;

@@ -639,6 +639,40 @@ fn one_key_twice_in_the_file_is_the_same_in_one_batch_or_two() {
     }
 }
 
+/// A key the table holds, twice in one batch of the file, also written in two ways the server
+/// calls equal (`01` and `1`): the rows go as they would one at a time in the file's order. STOP
+/// stops at the first, SKIP keeps the table's row, UPDATE leaves the file's later row; each row
+/// is counted as what it did.
+#[test]
+fn a_held_key_twice_in_one_batch_goes_as_one_row_at_a_time() {
+    let _db = dbee_testkit::require_testdb!();
+    for t in common::engine_targets() {
+        for (first, second) in [("01", "1"), ("1", "01"), ("1", "1")] {
+            let name = format!("{} {first}/{second}", t.name());
+            let (_dir, path) = file("twice.csv", format!("id,code,note\n{first},A1,first\n{second},A1,second\n").as_bytes());
+            for same in ["stop", "skip", "update"] {
+                let (schema, table, _guard) = notes(&t);
+                q(&t, &format!("INSERT INTO {schema}.{table} (id, code, note) VALUES (1, 'A1', 'old')"));
+                let mut s = connected_to(&t);
+                let r = s.run_blocking("table.import", json!({ "schema": schema, "table": table, "path": path, "sameKey": same }), common::T);
+                let note = q(&t, &format!("SELECT note FROM {schema}.{table} WHERE id = 1"));
+                if same == "stop" {
+                    let e = r.expect_err("stop");
+                    assert_eq!((e.code(), e.data()["row"].clone()), ("sameKey", json!(1)), "{name}: {e}");
+                    assert_eq!(note, "old", "{name}");
+                    continue;
+                }
+                let done = r.unwrap_or_else(|e| panic!("{name} {same}: {e} {}", e.data()));
+                let counts = (done["inserted"].clone(), done["skipped"].clone(), done["updated"].clone());
+                let (want, kept) = if same == "skip" { ((0, 2, 0), "old") } else { ((0, 0, 2), "second") };
+                assert_eq!(counts, (json!(want.0), json!(want.1), json!(want.2)), "{name} {same}: {done}");
+                assert_eq!(note, kept, "{name} {same}");
+                assert_eq!(q(&t, &format!("SELECT count(*) FROM {schema}.{table}")), "1", "{name} {same}");
+            }
+        }
+    }
+}
+
 /// A file of more than one batch whose late row fails leaves the table as it was: the batches
 /// before it are not committed.
 #[test]
@@ -656,6 +690,48 @@ fn a_late_row_failing_after_the_first_batch_writes_nothing() {
         let e = s.run_blocking("table.import", json!({ "schema": schema, "table": table, "path": path }), common::T).unwrap_err();
         assert_eq!(e.data()["row"], json!(2_501), "{}: {e} {}", t.name(), e.data());
         assert_eq!(q(&t, &format!("SELECT count(*) FROM {schema}.{table}")), "0", "{}", t.name());
+    }
+}
+
+/// After `table.import` into a table, its open table tabs show the rows the table has now, the
+/// active one and the others; a tab of it with staged edits keeps them and the rows it showed, and
+/// so does one showing STRUCTURE; a tab of another table is not loaded again.
+#[test]
+fn the_open_tabs_of_the_imported_table_show_its_rows_after_the_import() {
+    let _db = dbee_testkit::require_testdb!();
+    let (_dir, path) = file("more.csv", b"code,note\nB2,new\n");
+    for t in common::engine_targets().into_iter().filter(|t| ["pgnew", "mysql80", "sqlite"].contains(&t.name().as_str())) {
+        let name = t.name();
+        let (schema, table, _guard) = notes(&t);
+        let (_, other, _other) = notes(&t);
+        for n in [&table, &other] {
+            q(&t, &format!("INSERT INTO {schema}.{n} (code, note) VALUES ('A1', 'old')"));
+        }
+        let mut s = connected_to(&t);
+        let tab = |done: &Json| done["tab"].as_u64().unwrap();
+        let other_tab = tab(&common::open_table(&mut s, &schema, &other));
+        q(&t, &format!("INSERT INTO {schema}.{other} (code, note) VALUES ('A2', 'later')"));
+        let structure = tab(&common::open_table(&mut s, &schema, &table));
+        run(&mut s, "table.view", json!({ "view": "structure" }));
+        let staged = tab(&common::open_table(&mut s, &schema, &table));
+        common::set_cell(&mut s, 0, "note", "staged");
+        let behind = tab(&common::open_table(&mut s, &schema, &table));
+        let active = tab(&common::open_table(&mut s, &schema, &table));
+        let done = run(&mut s, "table.import", json!({ "schema": schema, "table": table, "path": path }));
+        assert_eq!(done["inserted"], json!(1), "{name}: {done}");
+        assert!(s.wait_idle(common::T), "{name}: the loads after the import did not end");
+        let shown = |s: &mut TestSession, tab: u64| {
+            run(s, "tab.activate", json!({ "tab": tab }));
+            common::summary(s)
+        };
+        assert_eq!(shown(&mut s, active)["rows"], json!(2), "{name}: the active tab is loaded again");
+        assert_eq!(shown(&mut s, behind)["rows"], json!(2), "{name}: a tab behind it too");
+        let kept = shown(&mut s, staged);
+        assert_eq!((kept["rows"].clone(), kept["edits"]["cells"].as_array().map(Vec::len)), (json!(1), Some(1)), "{name}: {kept}");
+        assert_eq!(shown(&mut s, structure)["view"], json!("structure"), "{name}");
+        run(&mut s, "table.view", json!({ "view": "data" }));
+        assert_eq!(common::summary(&s)["rows"], json!(1), "{name}: the tab showing STRUCTURE keeps its rows");
+        assert_eq!(shown(&mut s, other_tab)["rows"], json!(1), "{name}: another table's tab is not loaded again");
     }
 }
 
@@ -947,7 +1023,15 @@ fn long_key_values_suggest_the_added_id_and_a_wide_csv_new_table_is_created() {
             .run_blocking("schema.importNewTable", json!({ "schema": schema, "path": wide, "table": table }), common::T)
             .unwrap_or_else(|e| panic!("{}: {e} {}", t.name(), e.data()));
         assert_eq!(done["inserted"], json!(3), "{}", t.name());
-        assert_eq!(q(&t, &format!("SELECT length(c29) FROM {schema}.{table} ORDER BY id LIMIT 1")), "2030", "{}", t.name());
+        // Every one of the 90 cells is the file's, in the file's row order.
+        let stored = q(&t, &format!("SELECT {} FROM {schema}.{table} ORDER BY id", names.join(", ")));
+        let file_rows: Vec<String> = csv.lines().skip(1).map(|l| l.replace(',', "|")).collect();
+        let stored_rows: Vec<&str> = stored.lines().collect();
+        assert_eq!(stored_rows.len(), 3, "{}", t.name());
+        for (r, (got, want)) in stored_rows.iter().zip(&file_rows).enumerate() {
+            let cells: Vec<usize> = got.split('|').zip(want.split('|')).enumerate().filter(|(_, (g, w))| g != w).map(|(c, _)| c).collect();
+            assert!(cells.is_empty() && got.split('|').count() == 30, "{}: row {r}: columns {cells:?} differ from the file's", t.name());
+        }
     }
 }
 
@@ -1639,11 +1723,23 @@ fn a_late_value_the_chosen_type_does_not_take_says_nothing_of_a_suggestion() {
             common::T,
         );
         match r {
+            // The value is refused at its row and column; nothing is written, the new table
+            // included.
             Err(e) => {
-                let m = e.to_string();
+                let (m, data) = (e.to_string(), e.data());
                 assert!(!m.contains("first part of the file"), "{}: {m}", t.name());
+                assert_eq!((data["row"].clone(), data["column"].clone()), (json!(20_001), json!("price")), "{}: {m} {data}", t.name());
+                assert_eq!(data["outcome"], "rolledBack", "{}: {data}", t.name());
+                assert!(m.ends_with(" Nothing was imported."), "{}: {m}", t.name());
+                assert!(!exists(&t, &schema, &new), "{}: the new table is left", t.name());
             }
-            Ok(done) => assert_eq!(kind_of(&t), DbKind::Sqlite, "{}: {done}", t.name()),
+            // SQLite keeps a value its NUMERIC column cannot read as a number as the text it is.
+            Ok(done) => {
+                assert_eq!(kind_of(&t), DbKind::Sqlite, "{}: {done}", t.name());
+                assert_eq!(done["inserted"], json!(20_001), "{done}");
+                let late = q(&t, &format!("SELECT typeof(price) || ' ' || price FROM {schema}.{new} WHERE code = 'late'"));
+                assert_eq!(late, "text n/a", "{}", t.name());
+            }
         }
     }
 }
@@ -1692,8 +1788,9 @@ fn a_json_column_takes_a_json_files_strings_as_strings() {
 }
 
 /// A file replaced after its preview is not imported as it now is: `table.import` and
-/// `schema.importNewTable` given the preview's `stamp` refuse it with `fileChanged` and write
-/// nothing; previewed again, its new stamp imports it.
+/// `schema.importNewTable` given the preview's `stamp` refuse it with `fileChanged` (`outcome:
+/// "rolledBack"`, as every failure of theirs that stored nothing) and write nothing; previewed
+/// again, its new stamp imports it.
 #[test]
 fn a_file_changed_since_its_preview_is_refused() {
     let _db = dbee_testkit::require_testdb!();
@@ -1713,6 +1810,7 @@ fn a_file_changed_since_its_preview_is_refused() {
     replace(b"code,price\nB2,2\n");
     let e = s.run_blocking("table.import", json!({ "tab": tab, "path": path, "stamp": draft["stamp"] }), common::T).unwrap_err();
     assert_eq!(e.code(), "fileChanged", "{}: {e} {}", t.name(), e.data());
+    assert_eq!(e.data()["outcome"], "rolledBack", "{}: nothing was stored: {}", t.name(), e.data());
     assert_eq!(e.to_string(), "The file changed since it was previewed. Look at it again.");
     assert_eq!(e.data()["path"], json!(path), "{}", e.data());
     assert_eq!(q(&t, &format!("SELECT count(*) FROM {schema}.{table}")), "0", "{}: nothing written", t.name());
@@ -1729,5 +1827,6 @@ fn a_file_changed_since_its_preview_is_refused() {
     let e =
         s.run_blocking("schema.importNewTable", json!({ "tab": tab, "path": path, "table": new, "stamp": draft["stamp"] }), common::T).unwrap_err();
     assert_eq!(e.code(), "fileChanged", "{}: {e} {}", t.name(), e.data());
+    assert_eq!(e.data()["outcome"], "rolledBack", "{}: nothing was stored: {}", t.name(), e.data());
     assert!(!exists(&t, &schema, &new), "{}: no table made", t.name());
 }

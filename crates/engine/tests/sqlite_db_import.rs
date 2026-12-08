@@ -55,7 +55,7 @@ fn with_source(sqlite3: &Path) -> (TestSession, PathBuf) {
 }
 
 fn import(s: &mut TestSession, path: &Path, file: &Path) -> Result<serde_json::Value, dbee_engine::EngineError> {
-    s.run_blocking("database.import", json!({ "path": path, "into": "new", "file": file }), T)
+    s.run_blocking("database.import", json!({ "path": path, "file": file }), T)
 }
 
 /// The shell's `.dump` of `db` into `path`.
@@ -81,7 +81,6 @@ fn dumps_of_the_shell_and_of_dbee_import_into_a_new_file_and_read_back_equal() {
     for (dump, name) in [(&theirs, "from_shell.sqlite"), (&ours, "from_dbee.sqlite"), (&ours_gz, "from_dbee_gz.sqlite")] {
         let made = dir.join(name);
         let r = import(&mut s, dump, &made).unwrap_or_else(|e| panic!("{}: {e} [{}] {}", dump.display(), e.code(), e.data()));
-        assert_eq!(r["into"], "new", "{r}");
         assert_eq!(r["file"], json!(made), "{r}");
         assert!(r["statements"].as_u64().unwrap() > 5, "{r}");
         let (dumped, version) = content(&sqlite3, &made);

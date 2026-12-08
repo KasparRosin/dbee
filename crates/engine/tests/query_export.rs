@@ -242,8 +242,8 @@ fn rerun_copies_session_settings_pg_and_mysql() {
     });
 }
 
-/// Postgres: settings set with `set_config` and list settings such as `search_path`, and the
-/// role, are seen by the re-run.
+/// Postgres: settings set with `set_config` and list settings such as `search_path` are seen by
+/// the re-run.
 #[test]
 fn pg_rerun_copies_set_config_settings() {
     dbee_testkit::require_testdb!();
@@ -521,6 +521,37 @@ fn a_failed_export_leaves_the_tabs_transaction_open() {
     again(&mut s, "SET client_encoding = 'UTF8'");
     again(&mut s, "COMMIT");
     assert_eq!(q(&t, &format!("SELECT count(*) FROM scratch.{table}")), "1", "the tab's transaction was still open");
+}
+
+/// A tab whose session reads as another role than its login (`SET SESSION AUTHORIZATION`,
+/// `SET ROLE`) does not run a cut result again: a connection of its own would read as the login,
+/// past what the role may see. The export fails as a re-run's, names the role and leaves no
+/// file; the rows shown can still be written.
+#[test]
+fn a_tab_reading_as_another_role_is_not_run_again() {
+    dbee_testkit::require_testdb!();
+    let t = common::pg14_target();
+    let role = unique("rerun_role");
+    let _role = Scratch(&t, vec![format!("ROLE IF EXISTS \"{role}\"")]);
+    q(&t, &format!("CREATE ROLE \"{role}\""));
+    let mut s: TestSession = connected_to(&t);
+    for (set, reset) in
+        [(format!("SET SESSION AUTHORIZATION \"{role}\""), "RESET SESSION AUTHORIZATION"), (format!("SET ROLE \"{role}\""), "RESET ROLE")]
+    {
+        query(&mut s, &set);
+        let r = again(&mut s, "SELECT n, current_user AS who FROM generate_series(1, 10001) AS n");
+        assert_eq!(r["results"][0]["complete"], false, "{set}: {r}");
+        let folder = Folder::new();
+        let path = folder.0.join("n.csv");
+        let e = s.run_blocking("query.export", json!({ "path": path }), T).unwrap_err();
+        assert_eq!(e.data()["rerun"], true, "{set}: {e} [{}] {}", e.code(), e.data());
+        assert!(e.to_string().contains(&role), "{set}: {e}");
+        assert!(folder.names().is_empty(), "{set}: {:?}", folder.names());
+        run(&mut s, "query.export", json!({ "path": path, "rows": "shown" }));
+        let shown = records(&path);
+        assert!(!shown.is_empty() && shown.iter().all(|r| r.ends_with(&format!(",{role}"))), "{set}: {:?}", shown.first());
+        again(&mut s, reset);
+    }
 }
 
 /// The re-run copies no setting of how text is read or sent, nor one that would end its
@@ -832,17 +863,29 @@ fn a_sql_file_loads_back_the_same_values_in_another_zone_and_date_style() {
         let done = run(s, "query.export", json!({ "path": path, "format": "sql", "sqlTable": back }));
         assert_eq!(done["rows"], 10_001, "{name}: {done}");
         let text = std::fs::read_to_string(&path).unwrap();
-        // The file up to its first INSERT's end: what a client takes on its command line.
-        let first_insert = text.find("INSERT").and_then(|at| text[at..].find(";\n").map(|end| at + end + 2)).unwrap();
-        let head = &text[..first_insert];
-        if let Err(e) = t.sql(&format!("{load}\n{head}")) {
+        if let Err(e) = load_every_insert(t, load, &text) {
             panic!("{name}: the file does not load: {e}; it starts {:?}", text.lines().take(3).collect::<Vec<_>>());
         }
         let loaded = q(t, &format!("SELECT count(*) FROM scratch.{back}"));
-        assert_ne!(loaded, "0", "{name}");
+        assert_eq!(loaded, "10001", "{name}: every row of the file");
         let same = q(t, &format!("SELECT count(*) FROM scratch.{src} a JOIN scratch.{back} b ON b.id = a.id AND b.v = a.v"));
         assert_eq!(same, loaded, "{name}: it starts {:?}", text.lines().take(3).collect::<Vec<_>>());
     });
+}
+
+/// Runs SQL export `text` on `t` after `before` as a client runs the whole file: each `INSERT`
+/// with everything the file says before its first one. A command line takes no file this long
+/// (an argument holds at most 128 KiB), so each `INSERT` goes in a session of its own.
+fn load_every_insert(t: &TestTarget, before: &str, text: &str) -> Result<(), String> {
+    let first = text.find("INSERT").ok_or("the file has no INSERT")?;
+    let head = &text[..first];
+    let mut at = first;
+    while let Some(start) = text[at..].find("INSERT").map(|i| at + i) {
+        let end = text[start..].find(";\n").map(|e| start + e + 2).ok_or("an INSERT does not end")?;
+        t.sql(&format!("{before}\n{head}{}", &text[start..end]))?;
+        at = end;
+    }
+    Ok(())
 }
 
 /// MySQL and MariaDB: a cut result exported as SQL runs again in the tab's own time zone, as the
@@ -880,13 +923,12 @@ fn a_sql_rerun_runs_in_the_tabs_time_zone() {
         assert!(text.starts_with("-- dbee rows export (MySQL)\nSET time_zone = '+05:45';\n"), "{name}: {:?}", text.lines().next());
         assert!(text.contains("'2025-01-01 05:45:00'") && !text.contains("'2025-01-01 00:00:00'"), "{name}: computed in the tab's zone");
         assert!(text.ends_with(";\n-- dbee rows export complete\n"), "{name}: the file says it is whole");
-        // The file up to its first INSERT's end, loaded on a session in UTC.
-        let first_insert = text.find("INSERT").and_then(|at| text[at..].find(";\n").map(|end| at + end + 2)).unwrap();
-        if let Err(e) = t.sql(&format!("SET time_zone = '+00:00'; USE scratch;\n{}", &text[..first_insert])) {
+        // Loaded on a session in UTC.
+        if let Err(e) = load_every_insert(t, "SET time_zone = '+00:00'; USE scratch;", &text) {
             panic!("{name}: the file does not load: {e}");
         }
         let loaded = q(t, &format!("SELECT count(*) FROM scratch.{back}"));
-        assert_ne!(loaded, "0", "{name}");
+        assert_eq!(loaded, "10001", "{name}: every row of the file");
         let same = q(t, &format!("SELECT count(*) FROM scratch.{back} WHERE UNIX_TIMESTAMP(ts) = 1735689600 + id AND at = '2025-01-01 05:45:00'"));
         assert_eq!(same, loaded, "{name}: the same instants and the same computed value");
         query(s, "SET time_zone = 'SYSTEM'");

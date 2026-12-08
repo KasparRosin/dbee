@@ -25,6 +25,7 @@
 //! `import-delimiter` (and, while its list is open, `import-delimiter-<n>` for the n-th of Comma,
 //! Semicolon, Tab, Bar), `import-decimal`, `import-dates` (values: the param), `import-note` (value:
 //! the line), `import-why` (value: why IMPORT waits for the same-key answer, beside the note),
+//! `import-off` (value: why IMPORT is off when nothing else on the page says it, beside the note),
 //! `import-match-by-name`, `import-band` (value `{heading, message}`), `import-grid`
 //! (value `{rows, columns, dimmed}`), `import-from-<n>` for the table's n-th column (value `{table,
 //! from, index, generated, needsValue}`) and, while its list is open, `import-from-<n>-file-<file
@@ -40,7 +41,7 @@
 
 use dbee_engine::cmd::import::{DateOrder, Decimal, EncodingFound, FileFormat, ImportDraft, ImportInto, NewColumn, NewTable};
 use dbee_engine::transfers::TransferFrom;
-use dbee_engine::{EngineError, Json, Tab, TabId};
+use dbee_engine::{ConnectionId, EngineError, Json, Tab, TabId};
 use egui::{Align, Layout, Rect, ScrollArea, Sense, UiBuilder, pos2, vec2};
 use serde_json::json;
 
@@ -57,7 +58,7 @@ use crate::components::segmented::Segmented;
 use crate::components::toast::Kind;
 use crate::components::tooltip::Hint;
 use crate::connections::tilde;
-use crate::database_import::{and_list, count};
+use crate::database_import::count;
 use crate::picker::{self, Answer, Ask, Wanted};
 use crate::theme::size::{BAR_H, BUTTON_GAP, FILTER_BAR_PAD_X, GRID_CELL_PAD_X, GRID_HEADER_GAP, GRID_HEADER_H, ROW_H};
 use crate::theme::{self, Text, Words};
@@ -120,8 +121,9 @@ pub(crate) struct Page {
     same_key: Option<&'static str>,
     ticket: Option<u64>,
     file_error: Option<String>,
-    /// The last run's failure, the engine's words: the band `Nothing was imported` says it.
-    failed: Option<String>,
+    /// The last run's failure: the band's heading by the engine's `outcome` ([`failure`]) and
+    /// the engine's words.
+    failed: Option<(&'static str, String)>,
     /// A new table's TABLE name as typed (none until the draft gives one) and each column's
     /// NAME as typed, by its place in the draft's columns.
     table: Option<String>,
@@ -137,6 +139,8 @@ pub(crate) struct Page {
     rematch: Option<(u64, Vec<String>, Json)>,
     /// The page has been drawn once with the pointer at rest: the keyboard was put on an empty FILE.
     focused: bool,
+    /// The tab active before the page opened: a finished import goes back to it ([`back_to`]).
+    from: Option<TabId>,
 }
 
 /// One table column as the FROM row shows it.
@@ -188,6 +192,15 @@ pub(crate) struct Said {
 /// `a`, `` `a` and `b` ``, `` `a`, `b` and `c` ``.
 fn names(list: &[String]) -> String {
     and_list(&list.iter().map(|n| format!("`{n}`")).collect::<Vec<_>>())
+}
+
+/// `a`, `a and b`, `a, b and c`.
+fn and_list(parts: &[String]) -> String {
+    match parts {
+        [] => String::new(),
+        [one] => one.clone(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
 }
 
 /// A line of the page as drawn: each name in backticks in the data face, the backticks dropped.
@@ -453,7 +466,8 @@ pub(crate) fn show(app: &mut DbeeApp, ui: &mut egui::Ui, id: TabId) -> bool {
     let ctx = ui.ctx().clone();
     {
         let DbeeApp { view, tags, session, .. } = app;
-        let page = view.imports.entry(id).or_default();
+        let from = view.work.active.1;
+        let page = view.imports.entry(id).or_insert_with(|| Page { from, ..Page::default() });
         if page.file.is_empty()
             && let Some(d) = &tab.draft
         {
@@ -532,7 +546,8 @@ pub(crate) fn show(app: &mut DbeeApp, ui: &mut egui::Ui, id: TabId) -> bool {
                 p["columns"] = columns;
                 asked.push(Asked::Rematch(p));
             } else {
-                page.failed = Some(MATCHED_AGAIN.to_owned());
+                let heading = page.failed.as_ref().map_or(IMPORT_FAILED, |f| f.0);
+                page.failed = Some((heading, MATCHED_AGAIN.to_owned()));
             }
         }
         // FILE names a file the draft is not of (typed, or its read refused): IMPORT would send
@@ -563,6 +578,15 @@ pub(crate) fn show(app: &mut DbeeApp, ui: &mut egui::Ui, id: TabId) -> bool {
         let table_name = page.table.clone().unwrap_or_default();
         // IMPORT waits for the same-key answer: the note line says so.
         let key_why = matches!((said.as_ref().map(|s| &s.key), page.same_key), (Some(KeyLine::Choose(_)), None)).then_some(KEY_WHY);
+        // IMPORT is off for a reason nothing else on the page shows (not the note line, a band or
+        // FILE's error): the note line says it too.
+        let off_why = said.as_ref().and_then(|s| {
+            let shown = s.note.as_ref().is_some_and(|(line, _)| s.off.as_ref() == Some(line))
+                || s.band.is_some()
+                || page.failed.is_some()
+                || page.file_error.is_some();
+            s.off.clone().filter(|_| !shown)
+        });
         let base = |draft: &ImportDraft, said: &Said| {
             let mut p = read_as(draft);
             p["tab"] = json!(id.0);
@@ -691,7 +715,7 @@ pub(crate) fn show(app: &mut DbeeApp, ui: &mut egui::Ui, id: TabId) -> bool {
                 new_table_part(ui, id, draft, nt, page, busy || running, tags, &mut asked);
             }
             // ---- the note line, MATCH BY NAME at its right
-            if said.note.is_some() || said.match_by_name || key_why.is_some() {
+            if said.note.is_some() || said.match_by_name || key_why.is_some() || off_why.is_some() {
                 bar(ui, BAR_H, |ui| {
                     let by_name_w = if said.match_by_name { TextButton::new("Match by name").width(ui) + PAIR_GAP } else { 0.0 };
                     if let Some((line, danger)) = &said.note {
@@ -717,6 +741,18 @@ pub(crate) fn show(app: &mut DbeeApp, ui: &mut egui::Ui, id: TabId) -> bool {
                             .inner;
                         tags.tag_value("import-why", &r, why);
                     }
+                    if let Some(why) = &off_why {
+                        if said.note.is_some() || key_why.is_some() {
+                            ui.add_space(PAIR_GAP);
+                        }
+                        let r = ui
+                            .scope(|ui| {
+                                ui.set_max_width((ui.available_width() - by_name_w).max(0.0));
+                                ui.add(egui::Label::new(Text::Small.rich(why.as_str()).color(t.text_muted)).wrap())
+                            })
+                            .inner;
+                        tags.tag_value("import-off", &r, why.as_str());
+                    }
                     if said.match_by_name {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             let r = ui.add_enabled(!busy && !running, TextButton::new("Match by name"));
@@ -734,9 +770,9 @@ pub(crate) fn show(app: &mut DbeeApp, ui: &mut egui::Ui, id: TabId) -> bool {
                 });
             }
             // ---- the band: the last run's failure, else what the preview found
-            let failed = page.failed.as_ref().map(|m| ("Nothing was imported".to_owned(), m.clone()));
+            let failed = page.failed.as_ref().map(|(heading, m)| ((*heading).to_owned(), m.clone()));
             if let Some((heading, message)) = failed.as_ref().or(said.band.as_ref()) {
-                let band = Band { heading, message, ..Band::default() };
+                let band = Band { heading, message, one_line: true, ..Band::default() };
                 let shown = band.show(ui, egui::Id::new(("import-band", id.0)));
                 tags.tag_value("import-band", &shown.response, json!({ "heading": heading, "message": message }));
             }
@@ -1257,8 +1293,9 @@ pub(crate) fn preview_refused(app: &mut DbeeApp, params: &Json, e: &EngineError)
     true
 }
 
-/// The end of an import the page ran (`table.import` with `tab`): done closes the page, opens its
-/// table and says what was imported; a failure stays on the page as its band, with a notice when
+/// The end of an import the page ran (`table.import` with `tab`): done closes the page, brings the
+/// table's tab back to the front when the page was there ([`back_to`]) and says what was imported;
+/// a failure stays on the page as its band, with a notice when
 /// the page is not the active tab; a cancel says nothing. `false` for an import no page ran.
 pub(crate) fn ended(app: &mut DbeeApp, params: &Json, result: &Result<Json, EngineError>) -> bool {
     let Some(id) = params.get("tab").and_then(Json::as_u64).map(TabId) else { return false };
@@ -1274,9 +1311,12 @@ pub(crate) fn ended(app: &mut DbeeApp, params: &Json, result: &Result<Json, Engi
     let new = matches!(tab.into, ImportInto::NewTable { .. });
     match result {
         Ok(done) => {
-            app.view.imports.remove(&id);
+            let from = app.view.imports.remove(&id).and_then(|p| p.from);
+            let front = app.session.state().active == Some(id);
             let _ = app.start("tab.close", json!({ "tab": id.0 }), Origin::Menu);
-            let _ = app.start("table.open", json!({ "schema": table.schema, "table": table.name, "connection": tab.connection.0 }), Origin::Menu);
+            if front {
+                back_to(app, from, tab.connection, &table);
+            }
             let said = if new {
                 let rows = count(done["rows"].as_u64().unwrap_or(0), "row", "rows");
                 Words::from("Created ").name(format!("{}.{}", table.schema, table.name)).plain(format!(" with {rows}."))
@@ -1289,7 +1329,7 @@ pub(crate) fn ended(app: &mut DbeeApp, params: &Json, result: &Result<Json, Engi
         Err(e) => {
             let reason = crate::app::reason(e);
             let page = app.view.imports.entry(id).or_default();
-            page.failed = Some(said_once(&reason));
+            page.failed = Some(failure(e));
             // Into a table: the matching made for the file as previewed is kept when the file
             // read again names its columns as before.
             if e.code() == "fileChanged"
@@ -1320,6 +1360,31 @@ pub(crate) fn ended(app: &mut DbeeApp, params: &Json, result: &Result<Json, Engi
     true
 }
 
+/// After a finished import whose page was in front: the tab `from` (the one active before the page
+/// opened) when it is still an open tab of `table` on `connection`, else the first open tab of
+/// `table`, comes to the front (the engine has loaded those again); with none, `table` opens in a
+/// tab of its own. Never a second tab of the table.
+fn back_to(app: &mut DbeeApp, from: Option<TabId>, connection: ConnectionId, table: &dbee_core::TableRef) {
+    let tabs: Vec<TabId> = app
+        .session
+        .state()
+        .tabs
+        .iter()
+        .filter_map(|t| match t {
+            Tab::Table(t) if t.connection == connection && t.table == *table => Some(t.id),
+            _ => None,
+        })
+        .collect();
+    match from.filter(|f| tabs.contains(f)).or_else(|| tabs.first().copied()) {
+        Some(tab) => {
+            let _ = app.start("tab.activate", json!({ "tab": tab.0 }), Origin::Menu);
+        }
+        None => {
+            let _ = app.start("table.open", json!({ "schema": table.schema, "table": table.name, "connection": connection.0 }), Origin::Menu);
+        }
+    }
+}
+
 /// The band's words when a file read again because it changed since its preview names other
 /// columns than before: the matching the page shows is not the one the user made.
 const MATCHED_AGAIN: &str = "The file changed since it was previewed: its columns were matched again. Check them, then import.";
@@ -1335,7 +1400,29 @@ fn match_again(params: &mut Json) {
     }
 }
 
-/// The engine's words for a failed import under the band `Nothing was imported`, without their
+/// The band's heading over a failed import that stored nothing (the engine's `outcome:
+/// "rolledBack"`).
+const NOTHING_IMPORTED: &str = "Nothing was imported";
+/// The band's heading over a failed import whose rows may or may not be stored (`outcome:
+/// "unknown"`): the engine's words under it say so, the heading claims nothing.
+const DID_NOT_FINISH: &str = "The import did not finish";
+/// The band's heading over a failure that gives no `outcome` (a refusal, a bug): it claims
+/// nothing about the rows.
+const IMPORT_FAILED: &str = "The import failed";
+
+/// The band's heading and words for the failed import `e`, by the engine's `outcome`: under
+/// [`NOTHING_IMPORTED`] the engine's words without their own closing `Nothing was imported.`
+/// ([`said_once`]); under [`DID_NOT_FINISH`] and [`IMPORT_FAILED`] the engine's words whole.
+fn failure(e: &EngineError) -> (&'static str, String) {
+    let reason = crate::app::reason(e);
+    match e.data()["outcome"].as_str() {
+        Some("rolledBack") => (NOTHING_IMPORTED, said_once(&reason)),
+        Some("unknown") => (DID_NOT_FINISH, reason.trim().to_owned()),
+        _ => (IMPORT_FAILED, reason.trim().to_owned()),
+    }
+}
+
+/// The engine's words for a failed import under the band [`NOTHING_IMPORTED`], without their
 /// own closing `Nothing was imported.` (or `; nothing was imported.`): the heading says it.
 fn said_once(message: &str) -> String {
     let m = message.trim_end();
@@ -1773,6 +1860,24 @@ mod tests {
         assert_eq!(said_once("Row 2: s.t already has a row with id 2. Nothing was imported."), "Row 2: s.t already has a row with id 2.");
         assert_eq!(said_once("The connection was lost at row 812; nothing was imported."), "The connection was lost at row 812.");
         assert_eq!(said_once("Row 2: an earlier row has id 7 too. No table was made."), "Row 2: an earlier row has id 7 too. No table was made.");
+    }
+
+    /// The band's heading says nothing was imported only when the engine's `outcome` says the
+    /// import rolled back; when it may have stored rows (`unknown`) or gives no outcome, the
+    /// heading claims nothing and the engine's words stand whole.
+    #[test]
+    fn the_band_says_nothing_was_imported_only_for_a_rollback() {
+        let db = |message: &str, data: Json| EngineError::Db { code: "server", message: message.into(), data };
+        let rolled = db("Row 2: s.t already has a row with id 2. Nothing was imported.", json!({ "outcome": "rolledBack" }));
+        assert_eq!(failure(&rolled), ("Nothing was imported", "Row 2: s.t already has a row with id 2.".to_owned()));
+        let lost = "The connection failed while the import into app.notes was committing (connection lost): the rows may or may not be \
+                    stored. Look at app.notes before importing again.";
+        let unknown = db(lost, json!({ "outcome": "unknown", "leftTable": { "schema": "app", "name": "notes" } }));
+        assert_eq!(failure(&unknown), ("The import did not finish", lost.to_owned()));
+        let refused = EngineError::BadParams { id: "table.import".into(), msg: "app.v is a view: rows cannot be imported into it.".into() };
+        assert_eq!(failure(&refused), ("The import failed", "app.v is a view: rows cannot be imported into it.".to_owned()));
+        let bare = db("Row 2: s.t already has a row with id 2. Nothing was imported.", json!({}));
+        assert_eq!(failure(&bare), ("The import failed", "Row 2: s.t already has a row with id 2. Nothing was imported.".to_owned()));
     }
 
     /// The scan stopped before the end: the rows are not counted; past the preview, the bottom

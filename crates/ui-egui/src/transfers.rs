@@ -27,7 +27,7 @@ use dbee_engine::{CommandInfo, EngineError, Json, State, Tab};
 use serde_json::json;
 
 use crate::app::{Notice, sentence};
-use crate::components::status::{self, Activity, Share, Step};
+use crate::components::status::{self, Activity, Share};
 use crate::components::table_bars::Cell;
 use crate::components::toast::Kind;
 use crate::theme::Words;
@@ -35,6 +35,9 @@ use crate::tree::thousands;
 
 /// Why Export Table… and Import into Table… are off without a table tab.
 pub(crate) const OPEN_TABLE_FIRST: &str = "Open a table first.";
+
+/// Why File ▸ Export Tables… is off without a schema selected in the tree.
+pub(crate) const SELECT_A_SCHEMA_FIRST: &str = "Select a schema or a table in the tree first.";
 
 /// The commands of the export and import entries (menus and right-click), whose reasons [`words`] says.
 pub const ENTRIES: &[&str] =
@@ -63,9 +66,10 @@ pub fn words(reason: &str) -> String {
 
 /// The menus' export and import entries as the window shows them: each reason in plain words; Export Table… and
 /// Import into Table… off with [`OPEN_TABLE_FIRST`] while no table tab is active, and Export
-/// Result… with [`WAIT_FOR_THE_QUERY`] while the active query tab runs, as the result bar's EXPORT
-/// (an engine reason, such as no connection, comes first).
-pub(crate) fn file_menu(state: &State, commands: &mut [CommandInfo]) {
+/// Result… with [`WAIT_FOR_THE_QUERY`] while the active query tab runs, as the result bar's EXPORT,
+/// and Export Tables… with [`SELECT_A_SCHEMA_FIRST`] while the tree has no schema selected (an
+/// engine reason, such as no connection, comes first).
+pub(crate) fn file_menu(state: &State, schema_selected: bool, commands: &mut [CommandInfo]) {
     let table_tab = matches!(state.active_tab(), Some(Tab::Table(_)));
     let query_runs = matches!(state.active_tab(), Some(Tab::Query(q)) if q.running.is_some());
     for c in commands.iter_mut().filter(|c| ENTRIES.contains(&c.id)) {
@@ -75,6 +79,9 @@ pub(crate) fn file_menu(state: &State, commands: &mut [CommandInfo]) {
         } else if c.enabled && query_runs && c.id == "query.export" {
             c.enabled = false;
             c.disabled_reason = Some(WAIT_FOR_THE_QUERY.into());
+        } else if c.enabled && !schema_selected && c.id == "schema.exportTables" {
+            c.enabled = false;
+            c.disabled_reason = Some(SELECT_A_SCHEMA_FIRST.into());
         } else if let Some(why) = c.disabled_reason.take() {
             c.disabled_reason = Some(words(&why));
         }
@@ -103,8 +110,8 @@ pub(crate) fn whole(state: &State, t: &Transfer) -> Option<Whole> {
 }
 
 /// The footer's activity for `t`, which has run `elapsed` (shown only from 300 ms on, by the
-/// caller), and the command its CANCEL runs: none while it undoes. `whole` names
-/// a database export's database and tool in the hover.
+/// caller), and the command its CANCEL runs. `whole` names a database export's database and
+/// tool in the hover.
 pub(crate) fn activity(t: &Transfer, whole: Option<&Whole>, elapsed: Duration) -> (Activity, Option<&'static str>) {
     let p = &t.progress;
     let share = match (p.items_done.load(Ordering::Relaxed), p.items_total()) {
@@ -120,9 +127,8 @@ pub(crate) fn activity(t: &Transfer, whole: Option<&Whole>, elapsed: Duration) -
         step,
         stopping: t.stopping(),
         sentence: hover(t, whole, object.as_deref(), Some(p.rows.load(Ordering::Relaxed)), p.total(), share),
-        step_hover: String::new(),
     };
-    let cancel = (step != Some(Step::Undoing)).then_some(if export { "export.cancel" } else { "import.cancel" });
+    let cancel = Some(if export { "export.cancel" } else { "import.cancel" });
     (if export { Activity::Exporting(shown) } else { Activity::Importing(shown) }, cancel)
 }
 
@@ -257,64 +263,29 @@ pub(crate) fn ended(command: &str, params: &Json, result: &Result<Json, EngineEr
     })
 }
 
-/// The notice for the end of UNDO (`database.undoInterrupted`) of an interrupted replace of
-/// `target`: the database back as it was, or why putting it back failed, until closed; a cancel
-/// nothing.
-pub(crate) fn undo_ended(result: &Result<Json, EngineError>, target: &str) -> Option<Notice> {
-    match result {
-        Ok(done) => {
-            let target = done["target"].as_str().unwrap_or(target);
-            Some(Notice::new(Kind::Success, Words::default().name(target).plain(" is back as it was before the import.")))
-        }
-        Err(e) if e.code() == "cancelled" => None,
-        Err(e) => {
-            let why = lower_first(&sentence(&crate::app::reason(e)));
-            Some(Notice::new(Kind::Error, Words::from("Putting ").name(target).plain(format!(" back as it was failed: {why}"))).stays())
-        }
-    }
-}
-
 /// The notice for the end of a database import run with `params` into `database`: what was
-/// imported, and on a replace the exact counts it replaced and what it kept; a failure in
-/// [`database_failure`]'s words, until closed; a cancel nothing.
+/// imported; a failure in [`database_failure`]'s words, until closed; a cancel nothing.
 fn import_ended(params: &Json, result: &Result<Json, EngineError>, database: &str) -> Option<Notice> {
     let path = params["path"].as_str().unwrap_or_default();
     let file = std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let replace = params["into"] == "replace";
     match result {
         Ok(done) => {
-            let text = match (&done["replaced"], done["file"].as_str(), done["database"].as_str()) {
-                // The rows of tables: every relation whose rows went, and the rows the file added.
-                (r, _, _) if r["rowsOf"].is_array() => {
-                    let n = r["rowsOf"].as_array().map_or(0, Vec::len) as u64;
-                    let tables = if n == 1 { "1 table".to_owned() } else { format!("{} tables", thousands(n)) };
-                    let rows = done["rows"].as_u64().unwrap_or(0);
-                    let rows = if rows == 1 { "1 row".to_owned() } else { format!("{} rows", thousands(rows)) };
-                    Words::from(format!("Replaced the rows of {tables} in "))
-                        .name(done["schema"].as_str().unwrap_or_default())
-                        .plain(" from ")
-                        .name(file.as_str())
-                        .plain(format!(": {rows}."))
-                }
-                (r, _, _) if r.is_object() => {
-                    let into = done["database"].as_str().unwrap_or(database);
-                    Words::from("Replaced ").name(into).plain(" from ").name(file.as_str()).plain(replaced_words(r))
-                }
-                (_, Some(made), _) => {
+            let text = match (done["file"].as_str(), done["database"].as_str()) {
+                (Some(made), _) => {
                     let name = std::path::Path::new(made).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                     Words::from("Imported into the new file ").name(name).plain(".")
                 }
-                (_, _, Some(made)) => Words::from("Imported into the new database ").name(made).plain("."),
+                (_, Some(made)) => Words::from("Imported into the new database ").name(made).plain("."),
                 _ => Words::from("Imported ").name(file.as_str()).plain("."),
             };
             Some(warned(Notice::new(Kind::Success, left_out(text, &done["pickLeftOut"])), done))
         }
         Err(e) if e.code() == "cancelled" => None,
         Err(e) => {
-            let side = Side::Import { file: &file, replace };
-            let into = if replace { database.to_owned() } else { params["name"].as_str().unwrap_or(database).to_owned() };
+            let side = Side::Import { file: &file };
+            let into = params["name"].as_str().unwrap_or(database);
             let data = e.data();
-            let text = database_failure(e.code(), &data, &e.to_string(), &into, side);
+            let text = database_failure(e.code(), &data, &e.to_string(), into, side);
             let notice = Notice::new(Kind::Error, text.clone()).stays();
             Some(match statement_details(e.code(), &data, &file, &text.to_string()) {
                 Some(params) => notice.action("Details", crate::output_dialog::SHOW_OUTPUT, params),
@@ -373,38 +344,19 @@ fn left_out(text: Words, left: &Json) -> Words {
     }
 }
 
-/// `: 12 objects dropped and made again, 2 made new.` from a whole replace's `replaced`: `objects`,
-/// what the file made, and `existed`, those of them that were there before; then the tables the
-/// file was cut to when `picked` names them. `.` when it names nothing.
-fn replaced_words(r: &Json) -> String {
-    let names = |k: &str| -> Vec<String> { r[k].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(str::to_owned)).collect() };
-    let (objects, existed) = (names("objects"), names("existed"));
-    let again = existed.len() as u64;
-    let new = objects.iter().filter(|o| !existed.contains(o)).count() as u64;
-    let counted = |n: u64| if n == 1 { "1 object".to_owned() } else { format!("{} objects", thousands(n)) };
-    let said = match (again, new) {
-        (0, 0) => ".".to_owned(),
-        (a, 0) => format!(": {} dropped and made again.", counted(a)),
-        (0, n) => format!(": {} made new.", counted(n)),
-        (a, n) => format!(": {} dropped and made again, {} made new.", counted(a), thousands(n)),
-    };
-    let picked: Vec<String> =
-        r["picked"].as_array().into_iter().flatten().filter_map(|t| Some(format!("{}.{}", t["schema"].as_str()?, t["table"].as_str()?))).collect();
-    match picked.len() {
-        0 => said,
-        1 => format!("{said} Only the table {} was taken from the file.", picked[0]),
-        _ => format!("{said} Only the tables {} were taken from the file.", crate::database_import::and_list(&picked)),
-    }
-}
-
 /// `notice` with the warnings of a finished export's result (`warnings`: `{code, object?,
-/// message}`), one line each under its text; a notice with warnings stays until closed.
+/// message}`), one line each under its text; a notice with warnings stays until closed. Past
+/// the lines a toast shows, its DETAILS opens the output dialog with every warning, one a line.
 pub(crate) fn warned(notice: Notice, done: &Json) -> Notice {
-    done["warnings"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .fold(notice, |n, w| n.warning(w["code"].as_str().unwrap_or_default(), w["object"].as_str(), w["message"].as_str().unwrap_or_default()))
+    let warnings = done["warnings"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let message = |w: &Json| w["message"].as_str().unwrap_or_default().to_owned();
+    let text = notice.text.to_string();
+    let notice = warnings.iter().fold(notice, |n, w| n.warning(w["code"].as_str().unwrap_or_default(), w["object"].as_str(), &message(w)));
+    if warnings.len() <= crate::theme::size::TOAST_WARNINGS {
+        return notice;
+    }
+    let every = warnings.iter().map(message).collect::<Vec<_>>().join("\n");
+    notice.details(crate::output_dialog::SHOW_OUTPUT, json!({ "title": "Warnings", "text": text, "output": every }))
 }
 
 /// A cut result's re-run that was refused or failed (`e`): one sentence of what happened, one of
@@ -472,11 +424,11 @@ fn database_failed(e: &EngineError, database: &str, last: Option<&Json>) -> Noti
 }
 
 /// What a failed database transfer did, for its words: an export of a database, or an import
-/// of the file named `file` into an existing database (`replace`) or a new one.
+/// of the file named `file` into a new database.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Side<'a> {
     Export,
-    Import { file: &'a str, replace: bool },
+    Import { file: &'a str },
 }
 
 impl Side<'_> {
@@ -484,8 +436,7 @@ impl Side<'_> {
     fn tail(self) -> &'static str {
         match self {
             Side::Export => NONE_WRITTEN,
-            Side::Import { replace: true, .. } => NOTHING_CHANGED,
-            Side::Import { replace: false, .. } => NONE_LEFT,
+            Side::Import { .. } => NONE_LEFT,
         }
     }
 
@@ -497,8 +448,6 @@ impl Side<'_> {
     }
 }
 
-/// What a failed replace's line ends with: a replace changes all or nothing.
-const NOTHING_CHANGED: &str = " Nothing was changed.";
 /// What a failed import into a new database ends with: the new database is dropped again.
 const NONE_LEFT: &str = " No database was left behind.";
 /// What an import into a new database refused before it made one ends with.
@@ -513,7 +462,7 @@ const NONE_MADE: &str = " No database was made.";
 /// what to do with it.
 fn database_failure(code: &str, data: &Json, message: &str, database: &str, side: Side<'_>) -> Words {
     let text = |key: &str| data[key].as_str().map(str::trim).filter(|s| !s.is_empty());
-    let left = data["leftDatabase"].as_str().filter(|name| !name.trim().is_empty() && matches!(side, Side::Import { replace: false, .. }));
+    let left = data["leftDatabase"].as_str().filter(|name| !name.trim().is_empty() && matches!(side, Side::Import { .. }));
     // The engine ends its message with a sentence of its own about the database left
     // (`The new database <name> …`): it ends the line, the rest of the message is the why.
     let (message, tail) = match left {
@@ -530,7 +479,7 @@ fn database_failure(code: &str, data: &Json, message: &str, database: &str, side
         None => (message, Words::from(side.tail())),
     };
     let file = match side {
-        Side::Import { file, .. } => file,
+        Side::Import { file } => file,
         Side::Export => "",
     };
     // `Line 4,120 of shop.sql` (`shop.sql` without a line).
@@ -593,7 +542,7 @@ fn database_failure(code: &str, data: &Json, message: &str, database: &str, side
             let said = if data["line"].is_u64() { at_line().plain(format!(": {why}.")) } else { Words::from(format!("{why}.")) };
             // A file of rows only is refused before a new database is made: none was dropped.
             let tail = match side {
-                Side::Import { replace: false, .. } if data["why"]["code"] == "rowsOnly" => Words::from(NONE_MADE),
+                Side::Import { .. } if data["why"]["code"] == "rowsOnly" => Words::from(NONE_MADE),
                 _ => tail,
             };
             said.and(&tail).plain(what)
@@ -632,15 +581,13 @@ fn message_of<'a>(data: &'a Json, message: &'a str) -> &'a str {
     data["message"].as_str().unwrap_or(message).trim().trim_end_matches('.')
 }
 
-/// `The export of `shop` failed: <why>. No file was written.`, `The import into `shop` failed:
-/// <why>. Nothing was changed.`, `The import failed: <why>. No database was left behind.`, the
-/// line ending with `tail`.
+/// `The export of `shop` failed: <why>. No file was written.`, `The import failed: <why>. No
+/// database was left behind.`, the line ending with `tail`.
 fn failed_with(database: &str, why: &str, side: Side<'_>, tail: &Words) -> Words {
     let why = why.trim().trim_end_matches('.');
     let lead = match side {
         Side::Export => Words::from("The export of ").name(database).plain(" failed"),
-        Side::Import { replace: true, .. } => Words::from("The import into ").name(database).plain(" failed"),
-        Side::Import { replace: false, .. } => Words::from("The import failed"),
+        Side::Import { .. } => Words::from("The import failed"),
     };
     if why.is_empty() {
         return lead.plain(".").and(tail);
@@ -667,7 +614,7 @@ pub(crate) struct ExportCell {
     hover: Option<String>,
     job: Option<dbee_engine::JobId>,
     command: &'static str,
-    /// A click on the running cell cancels its export: not while it commits or undoes.
+    /// A click on the running cell cancels its export: not while it commits.
     cancellable: bool,
 }
 
@@ -709,7 +656,7 @@ impl ExportCell {
         }
     }
 
-    /// What a click runs: CANCEL while running (nothing while it commits or undoes), else the
+    /// What a click runs: CANCEL while running (nothing while it commits), else the
     /// command with `params` (its dialog).
     pub(crate) fn click(&self, params: Json) -> Option<(&'static str, Json)> {
         match (self.cell, self.job) {
@@ -776,6 +723,19 @@ mod tests {
     /// A failed database export says why: the known causes in their own words, a tool's first
     /// line or the engine's message otherwise; it stays until closed.
     #[test]
+    fn past_three_warnings_details_shows_every_one() {
+        let warnings: Vec<Json> = (1..=5).map(|i| json!({ "code": format!("code{i}"), "message": format!("Warning {i}.") })).collect();
+        let notice = warned(Notice::new(Kind::Success, "Exported 3 tables"), &json!({ "warnings": warnings }));
+        let details = notice.details.unwrap_or_else(|| panic!("five warnings get DETAILS"));
+        assert_eq!(details.command, crate::output_dialog::SHOW_OUTPUT);
+        assert!(crate::output_dialog::Output::from(&details.params).is_ok(), "the output dialog takes it: {}", details.params);
+        assert_eq!(details.params["output"], json!("Warning 1.\nWarning 2.\nWarning 3.\nWarning 4.\nWarning 5."), "every warning, one a line");
+        assert_eq!(details.params["text"], json!("Exported 3 tables"), "under the notice's words");
+        let three = warned(Notice::new(Kind::Success, "Exported 3 tables"), &json!({ "warnings": &warnings[..3] }));
+        assert!(three.details.is_none(), "three all show on the notice");
+    }
+
+    #[test]
     fn a_running_export_cell_does_not_cancel_while_it_commits() {
         let committing = ExportCell {
             cell: Cell::Running(Some(0.9)),
@@ -833,20 +793,17 @@ mod tests {
         assert_eq!(bare.text.to_string(), "The SSH server wouldn't carry the connection to db.internal:5432. No file was written.");
     }
 
-    /// What a database import of `shop.sql` into `shop` (or a new database) posts when it ends
-    /// with `result`.
-    fn imported(replace: bool, result: Result<Json, EngineError>) -> Option<Notice> {
-        let params = json!({ "path": "/tmp/shop.sql", "into": if replace { "replace" } else { "new" }, "name": "shop_new" });
+    /// What a database import of `shop.sql` into a new database posts when it ends with `result`.
+    fn imported(result: Result<Json, EngineError>) -> Option<Notice> {
+        let params = json!({ "path": "/tmp/shop.sql", "name": "shop_new" });
         ended("database.import", &params, &result, "shop", None).flatten()
     }
 
-    fn import_failed(replace: bool, code: &'static str, message: &str, data: Json) -> String {
+    fn import_failed(code: &'static str, message: &str, data: Json) -> String {
         let e = EngineError::Db { code, message: message.into(), data };
-        imported(replace, Err(e)).map(|n| n.text.to_string()).unwrap_or_default()
+        imported(Err(e)).map(|n| n.text.to_string()).unwrap_or_default()
     }
 
-    /// A failed import says what was and was not changed: a replace changes nothing, a new
-    /// database is not left behind; never that a file was not written.
     /// A table export the server stopped has DETAILS when the server said more than its first
     /// line (a detail, a hint); none without.
     #[test]
@@ -951,7 +908,7 @@ mod tests {
     fn a_statement_an_import_stopped_at_has_details() {
         let details = |code: &'static str, data: Json| {
             let e = EngineError::Db { code, message: "refused".into(), data };
-            imported(true, Err(e)).and_then(|n| n.action).map(|a| (a.label, a.command, a.params))
+            imported(Err(e)).and_then(|n| n.action).map(|a| (a.label, a.command, a.params))
         };
         let rejected = json!({ "line": 812, "statement": "INSERT INTO prices VALUES (1, 'x')", "serverCode": "23505",
                                "message": "duplicate key value", "detail": "Key (id)=(1) already exists." });
@@ -969,21 +926,18 @@ mod tests {
         assert_eq!(details("dumpIncomplete", json!({ "madeBy": { "tool": "pg_dump", "version": "18.7" } })), None, "nothing more to show");
     }
 
+    /// A failed import says that no database was left behind, never that a file was not written.
     #[test]
     fn a_failed_database_import_says_what_was_not_changed() {
         assert_eq!(
-            import_failed(true, "file", "The file cannot be opened.", json!({})),
-            "The import into shop failed: the file cannot be opened. Nothing was changed."
-        );
-        assert_eq!(
-            import_failed(false, "file", "The file cannot be opened.", json!({})),
+            import_failed("file", "The file cannot be opened.", json!({})),
             "The import failed: the file cannot be opened. No database was left behind."
         );
         let server = json!({ "line": 4120, "statement": "ALTER TABLE public.orders OWNER TO app_owner", "serverCode": "42704",
                              "message": "role \"app_owner\" does not exist", "known": "roleMissing", "object": "app_owner" });
         assert_eq!(
-            import_failed(true, "server", "m", server.clone()),
-            "Role app_owner doesn't exist here: turn off Keep owners and grants. Nothing was changed."
+            import_failed("server", "m", server.clone()),
+            "Role app_owner doesn't exist here: turn off Keep owners and grants. No database was left behind."
         );
         let mut unknown = server;
         if let Some(o) = unknown.as_object_mut() {
@@ -991,24 +945,24 @@ mod tests {
             o.remove("object");
         }
         assert_eq!(
-            import_failed(true, "server", "m", unknown),
-            "Line 4,120 of shop.sql failed: role \"app_owner\" does not exist. Nothing was changed."
+            import_failed("server", "m", unknown),
+            "Line 4,120 of shop.sql failed: role \"app_owner\" does not exist. No database was left behind."
         );
         let refused = json!({ "line": 12, "why": { "code": "connect", "message": "dbee doesn't run \\connect." }, "whatToDo": { "code": "removeIt", "message": "Remove the line." } });
         assert_eq!(
-            import_failed(true, "dumpRefused", "m", refused),
-            "Line 12 of shop.sql: dbee doesn't run \\connect. Nothing was changed. Remove the line."
+            import_failed("dumpRefused", "m", refused),
+            "Line 12 of shop.sql: dbee doesn't run \\connect. No database was left behind. Remove the line."
         );
         assert_eq!(
-            import_failed(true, "dumpIncomplete", "m", json!({})),
-            "shop.sql ends in the middle of a statement: it was cut short. Nothing was changed."
+            import_failed("dumpIncomplete", "m", json!({})),
+            "shop.sql ends in the middle of a statement: it was cut short. No database was left behind."
         );
         let deadlock = json!({ "tool": "pg_restore", "known": "deadlock" });
         assert_eq!(
-            import_failed(true, "toolFailed", "m", deadlock),
-            "The import ran into another session's changes (a deadlock). Nothing was changed. Try again."
+            import_failed("toolFailed", "m", deadlock),
+            "The import ran into another session's changes (a deadlock). No database was left behind. Try again."
         );
-        assert!(imported(true, Err(EngineError::Db { code: "cancelled", message: "c".into(), data: json!({}) })).is_none(), "a cancel says nothing");
+        assert!(imported(Err(EngineError::Db { code: "cancelled", message: "c".into(), data: json!({}) })).is_none(), "a cancel says nothing");
     }
 
     /// A failed import into a new database the engine left on the server (`leftDatabase`) ends
@@ -1031,7 +985,7 @@ mod tests {
         ];
         for sentence in [pg, mysql, kept] {
             for &(code, data, before, lead) in &leads {
-                let said = import_failed(false, code, &format!("{before}{sentence}"), data.clone());
+                let said = import_failed(code, &format!("{before}{sentence}"), data.clone());
                 assert_eq!(said, format!("{lead}{sentence}"));
                 assert_eq!(said.matches("shop_new").count(), 1, "{said}");
                 assert!(!said.contains("left behind"), "{said}");
@@ -1039,11 +993,11 @@ mod tests {
             }
         }
         let failed = EngineError::Db { code: "connectionLost", message: format!("The connection was lost.{kept}"), data: left };
-        let notice = imported(false, Err(failed)).unwrap_or_else(|| panic!("a notice for a failed import"));
+        let notice = imported(Err(failed)).unwrap_or_else(|| panic!("a notice for a failed import"));
         assert_eq!(notice.text.name_letters(), "shop_new".len(), "the database is marked as a name: {}", notice.text);
         for none in [json!({}), json!({ "leftDatabase": null }), json!({ "leftDatabase": "" }), json!({ "leftDatabase": "  " })] {
             assert_eq!(
-                import_failed(false, "connectionLost", "The connection was lost.", none),
+                import_failed("connectionLost", "The connection was lost.", none),
                 "The import failed: the connection was lost. No database was left behind."
             );
         }
@@ -1058,32 +1012,20 @@ mod tests {
             "whatToDo": { "code": "importIntoItsTables", "message": "Import it into the database that has these tables, or export the whole database with Export Database… to make a new one." }
         });
         assert_eq!(
-            import_failed(false, "dumpRefused", "m", refused),
+            import_failed("dumpRefused", "m", refused),
             "This file holds rows only: it makes no tables, so it loads only into a database that already has its tables. No database was made. Import it into the database that has these tables, or export the whole database with Export Database… to make a new one."
         );
     }
 
-    /// A finished import says what it imported: a whole replace, from the engine's `objects`,
-    /// `existed` and `picked`, how many it dropped and made again and made new and which tables it
-    /// took; a new database or file its name; warnings as an export's.
+    /// A finished import says what it imported: a new database or file its name; warnings as an
+    /// export's.
     #[test]
     fn a_finished_database_import_says_what_it_did() {
-        let replaced = json!({ "into": "replace", "database": "shop", "replaced": { "objects": ["public.a", "public.b", "public.c"],
-                               "existed": ["public.a", "public.b"], "picked": [{ "schema": "public", "table": "a" }, { "schema": "public", "table": "b" }] },
-                               "warnings": [{ "code": "settingDropped", "message": "SET x was left out." }] });
-        let n = imported(true, Ok(replaced)).unwrap();
-        assert_eq!(
-            n.text.to_string(),
-            "Replaced shop from shop.sql: 2 objects dropped and made again, 1 made new. Only the tables public.a and public.b were taken from the file."
-        );
-        assert_eq!(n.warnings.len(), 1, "its warning listed");
-        let sqlite = json!({ "into": "replace", "database": null, "replaced": { "objects": ["main.a", "main.n"], "existed": ["main.a"] } });
-        assert_eq!(imported(true, Ok(sqlite)).unwrap().text.to_string(), "Replaced shop from shop.sql: 1 object dropped and made again, 1 made new.");
-        let none = json!({ "into": "replace", "database": "shop", "replaced": { "objects": [], "existed": [], "picked": null } });
-        assert_eq!(imported(true, Ok(none)).unwrap().text.to_string(), "Replaced shop from shop.sql.");
-        let new = imported(false, Ok(json!({ "into": "new", "database": "shop_new", "replaced": null }))).unwrap();
+        let done = json!({ "database": "shop_new", "warnings": [{ "code": "settingDropped", "message": "SET x was left out." }] });
+        let new = imported(Ok(done)).unwrap();
         assert_eq!(new.text.to_string(), "Imported into the new database shop_new.");
-        let file = imported(false, Ok(json!({ "into": "new", "file": "/tmp/shop-import.sqlite", "replaced": null }))).unwrap();
+        assert_eq!(new.warnings.len(), 1, "its warning listed");
+        let file = imported(Ok(json!({ "file": "/tmp/shop-import.sqlite" }))).unwrap();
         assert_eq!(file.text.to_string(), "Imported into the new file shop-import.sqlite.");
     }
 
@@ -1093,20 +1035,20 @@ mod tests {
     fn a_pick_into_a_new_database_names_what_it_left_out() {
         let why = "it needs the table public.customers, which is not picked";
         let policy = json!({ "kind": "policy", "schema": "public", "name": "orders by_customer", "why": why });
-        let one = json!({ "into": "new", "database": "shop_new", "replaced": null, "pickLeftOut": { "count": 1, "listed": [policy] } });
+        let one = json!({ "database": "shop_new", "pickLeftOut": { "count": 1, "listed": [policy] } });
         assert_eq!(
-            imported(false, Ok(one)).unwrap().text.to_string(),
+            imported(Ok(one)).unwrap().text.to_string(),
             format!("Imported into the new database shop_new. 1 left out: policy public.orders by_customer ({why}).")
         );
-        let three = json!({ "into": "new", "database": "shop_new", "replaced": null, "pickLeftOut": { "count": 3, "listed": [
+        let three = json!({ "database": "shop_new", "pickLeftOut": { "count": 3, "listed": [
             { "kind": "foreign key", "schema": "public", "name": "a_b_fkey", "why": "it needs the table public.b, which is not picked" },
             { "kind": "view", "schema": "public", "name": "a_v", "why": "only the picked tables are imported" }] } });
         assert_eq!(
-            imported(false, Ok(three)).unwrap().text.to_string(),
+            imported(Ok(three)).unwrap().text.to_string(),
             "Imported into the new database shop_new. 3 left out: foreign key public.a_b_fkey (it needs the table public.b, which is not picked), view public.a_v (only the picked tables are imported), and 1 more."
         );
-        let none = json!({ "into": "new", "database": "shop_new", "replaced": null, "pickLeftOut": { "count": 0, "listed": [] } });
-        assert_eq!(imported(false, Ok(none)).unwrap().text.to_string(), "Imported into the new database shop_new.");
+        let none = json!({ "database": "shop_new", "pickLeftOut": { "count": 0, "listed": [] } });
+        assert_eq!(imported(Ok(none)).unwrap().text.to_string(), "Imported into the new database shop_new.");
     }
 
     /// DETAILS shows only when the tool ran: it carries the toast's line, the command and the
@@ -1190,10 +1132,11 @@ mod tests {
             info("table.export", None),
             info("table.import", Some(READ_ONLY)),
             info("schema.importNewTable", None),
+            info("schema.exportTables", None),
             info("database.export", Some(EXPORT_RUNNING)),
             info("tab.close", Some("no tab is open")),
         ];
-        file_menu(session.state(), &mut commands);
+        file_menu(session.state(), false, &mut commands);
         let got: Vec<(&str, bool, Option<&str>)> = commands.iter().map(|c| (c.id, c.enabled, c.disabled_reason.as_deref())).collect();
         assert_eq!(
             got,
@@ -1201,6 +1144,7 @@ mod tests {
                 ("table.export", false, Some(OPEN_TABLE_FIRST)),
                 ("table.import", false, Some("This connection is read-only.")),
                 ("schema.importNewTable", true, None),
+                ("schema.exportTables", false, Some(SELECT_A_SCHEMA_FIRST)),
                 ("database.export", false, Some("An export is already running.")),
                 ("tab.close", false, Some("no tab is open")),
             ]

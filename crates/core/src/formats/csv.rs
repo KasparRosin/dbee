@@ -477,6 +477,10 @@ mod tests {
             let (_, records) = read_all(text, b',', ReadLimits::FILE).unwrap();
             assert_eq!(texts(&records), [vec![None], vec![Some("")]], "{text:?}");
         }
+        // Also the last line: the writer ends a one-column file whose last value is NULL so.
+        let (_, records) = read_all(b"name\nAnn\n\n", b',', ReadLimits::FILE).unwrap();
+        assert_eq!(texts(&records), [vec![Some("Ann")], vec![None]]);
+        assert_eq!(csv(comma(), &["name"], &[vec![Some("Ann")], vec![None]]), "name\nAnn\n\n");
         // Several columns: an empty line is no row.
         let (_, records) = read_all(b"a;b\n1;2\n\n3;4\n", b';', ReadLimits::FILE).unwrap();
         assert_eq!(texts(&records), [vec![Some("1"), Some("2")], vec![Some("3"), Some("4")]]);

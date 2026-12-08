@@ -259,28 +259,22 @@ pub struct StreamEnd {
 pub enum Step {
     /// The COMMIT: it cannot be stopped any more.
     Committing,
-    /// A MySQL-family replace's swap.
-    Swapping,
-    /// A MySQL-family undo, also after a cancel.
-    Undoing,
     /// Helpers being dropped.
     Cleaning,
 }
 
 impl Step {
-    /// `committing`, `swapping`, `undoing` or `cleaning`.
+    /// `committing` or `cleaning`.
     pub fn id(self) -> &'static str {
         match self {
             Step::Committing => "committing",
-            Step::Swapping => "swapping",
-            Step::Undoing => "undoing",
             Step::Cleaning => "cleaning",
         }
     }
 
     /// The step named `id`.
     pub fn parse(id: &str) -> Option<Step> {
-        [Step::Committing, Step::Swapping, Step::Undoing, Step::Cleaning].into_iter().find(|s| s.id() == id)
+        [Step::Committing, Step::Cleaning].into_iter().find(|s| s.id() == id)
     }
 }
 

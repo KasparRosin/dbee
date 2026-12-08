@@ -920,7 +920,7 @@ fn read_back_both(s: &mut TestSession, sqlite3: &Path, path: &Path, queries: &[&
     if let Err(e) = sqlite_load_bail(sqlite3, &shell, path) {
         panic!("{stem}: sqlite3 stopped: {e}\n{text}");
     }
-    s.run_blocking("database.import", json!({ "path": path, "into": "new", "file": own }), T)
+    s.run_blocking("database.import", json!({ "path": path, "file": own }), T)
         .unwrap_or_else(|e| panic!("{stem}: dbee's import: {e} [{}]\n{text}", e.code()));
     let answers: Vec<String> = queries.iter().map(|q| sqlite_shell(sqlite3, &shell, q)).collect();
     let own: Vec<String> = queries.iter().map(|q| sqlite_shell(sqlite3, &own, q)).collect();

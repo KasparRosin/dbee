@@ -195,11 +195,6 @@ pub enum WarningCode {
     SettingDropped,
     /// MySQL: a routine's grants were not kept.
     RoutineGrantsNotKept,
-    /// A foreign key already had rows referencing nothing before the replace; it was left so
-    /// (Postgres: added again `NOT VALID`).
-    ForeignKeyDamagedBefore,
-    /// A view already failed before the replace; it was left as it was.
-    ViewBrokenBefore,
     /// Rows of the file's own tables reference nothing among the file's tables: imported as the
     /// file has them (the count in the message, `object` the first table).
     ForeignKeyDamagedInFile,
@@ -234,13 +229,11 @@ pub enum WarningCode {
 }
 
 impl WarningCode {
-    pub const ALL: [WarningCode; 17] = [
+    pub const ALL: [WarningCode; 15] = [
         WarningCode::SequenceNotAdvanced,
         WarningCode::ContentlessFullText,
         WarningCode::SettingDropped,
         WarningCode::RoutineGrantsNotKept,
-        WarningCode::ForeignKeyDamagedBefore,
-        WarningCode::ViewBrokenBefore,
         WarningCode::ForeignKeyDamagedInFile,
         WarningCode::SettingNotCopied,
         WarningCode::SessionSettingsUnknown,
@@ -261,8 +254,6 @@ impl WarningCode {
             WarningCode::ContentlessFullText => "contentlessFullText",
             WarningCode::SettingDropped => "settingDropped",
             WarningCode::RoutineGrantsNotKept => "routineGrantsNotKept",
-            WarningCode::ForeignKeyDamagedBefore => "foreignKeyDamagedBefore",
-            WarningCode::ViewBrokenBefore => "viewBrokenBefore",
             WarningCode::ForeignKeyDamagedInFile => "foreignKeyDamagedInFile",
             WarningCode::SettingNotCopied => "settingNotCopied",
             WarningCode::SessionSettingsUnknown => "sessionSettingsUnknown",

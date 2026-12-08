@@ -1,25 +1,20 @@
 //! A whole database to a file and back, with the engine's own tools (SQLite: dbee's code):
 //! `database.export`, `database.import`, `database.inspectFile`, `database.findTools`,
-//! `database.setTool`, `database.undoInterrupted`. Cancelled through `export.cancel` and
-//! `import.cancel`. Also `connection.openDatabase` (OPEN after an import into a new database),
-//! which asks `connection.close`'s questions through
-//! [`close_questions`](super::connection::close_questions).
+//! `database.setTool`. Cancelled through `export.cancel` and `import.cancel`. Also
+//! `connection.openDatabase` (OPEN after an import into a new database), which asks
+//! `connection.close`'s questions through [`close_questions`](super::connection::close_questions).
 //!
 //! This file registers every command with its `enabled` check and
 //! its params, opens the two dialogs on `dialog: true`, and answers every other run `disabled`
-//! ([`super::COMES_LATER`]). It also holds the hooks the shared files call, so later work stays
-//! here: [`after_connect`] (after every successful connect) and [`replace_blocks`] (in the table
-//! tabs' refusals).
+//! ([`super::COMES_LATER`]).
 
 mod export;
 mod import;
 mod inspect;
 mod my_export;
 mod my_import;
-mod replace;
 mod sqlite_export;
 mod sqlite_import;
-mod sqlite_replace;
 mod tools;
 
 #[cfg(feature = "fakes")]
@@ -63,7 +58,7 @@ pub(crate) const SPECS: &[CommandSpec] = &[
         label: "Import Database…",
         menu: &["File"],
         shortcut: None,
-        params: "{connection?, path, into: \"new\" | \"replace\", name?, file?, database?, schema?, tables?: [{schema, table}], keepOwners?, confirmed?, dialog?}",
+        params: "{connection?, path, name?, file?, database?, tables?: [{schema, table}], keepOwners?, dialog?}",
         enabled: import_enabled,
         run: import,
         journal: false,
@@ -74,7 +69,7 @@ pub(crate) const SPECS: &[CommandSpec] = &[
         label: "Inspect Dump File",
         menu: &[],
         shortcut: None,
-        params: "{path, connection?, schema?, tables?: [{schema, table}]}",
+        params: "{path, connection?, tables?: [{schema, table}]}",
         enabled: always,
         run: inspect_file,
         journal: false,
@@ -99,17 +94,6 @@ pub(crate) const SPECS: &[CommandSpec] = &[
         params: "{family: \"postgres\" | \"mysql\" | \"mariadb\", path: absolute path | null}",
         enabled: always,
         run: set_tool,
-        journal: false,
-        undoable: false,
-    },
-    CommandSpec {
-        id: "database.undoInterrupted",
-        label: "Undo Interrupted Import",
-        menu: &[],
-        shortcut: None,
-        params: "{connection?, journal}",
-        enabled: writable,
-        run: undo_interrupted,
         journal: false,
         undoable: false,
     },
@@ -232,18 +216,6 @@ pub struct Repository {
     pub needed: bool,
 }
 
-/// An interrupted MySQL-family replace found on a connection: its journal is held by
-/// no session and not done. The window offers UNDO, which runs `database.undoInterrupted`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Leftover {
-    pub connection: ConnectionId,
-    /// The journal's id (`dbee_swap_<id>`'s `<id>`).
-    pub journal: String,
-    /// The database the replace was for.
-    pub target: String,
-}
-
 // ---- errors ------------------------------------------------------------------------------------
 
 /// The errors of the database commands with their `data`; [`DatabaseError::into_error`]
@@ -268,8 +240,7 @@ pub enum DatabaseError {
         /// The connection's database type id (`postgres`, `mysql`, …).
         connection_kind: String,
     },
-    /// `dumpRefused`: the executor's allowlist or the replace plan refused something; nothing is
-    /// committed.
+    /// `dumpRefused`: the executor's allowlist refused something; nothing is committed.
     #[serde(rename_all = "camelCase")]
     DumpRefused {
         why: Words,
@@ -288,24 +259,9 @@ pub enum DatabaseError {
     /// `dumpIncomplete`: a known tool's file without its trailer, or a cut final statement.
     #[serde(rename_all = "camelCase")]
     DumpIncomplete { made_by: MadeBy },
-    /// `replaceRefused`: objects outside the file that depend on what it replaces and cannot be
-    /// carried, every one named.
-    #[serde(rename_all = "camelCase")]
-    ReplaceRefused { objects: Vec<Dependent>, what_to_do: Words },
-    /// `foreignKeyFails`: the new data leaves rows of a carried foreign key referencing nothing.
-    ForeignKeyFails(ForeignKeyFails),
-    /// `replaceRunning`: another session's swap holds this target.
-    ReplaceRunning { target: String },
     /// `forwardRefused`: the SSH server did not carry the tool's connection to `host:port` (it
     /// refused the target, or could not reach it); `message` is its reason.
     ForwardRefused { host: String, port: u16, message: String },
-    /// `viewBroken`: a view that read before the replace fails after it (SQLite); nothing is
-    /// committed. `error` is the database's words.
-    ViewBroken { view: String, error: String },
-    /// `triggerBroken`: the triggers of a table the file does not make compiled before the
-    /// replace and fail to after it (SQLite); nothing is committed. `error` is the database's
-    /// words.
-    TriggerBroken { table: String, triggers: Vec<String>, error: String },
 }
 
 impl DatabaseError {
@@ -319,12 +275,7 @@ impl DatabaseError {
             DatabaseError::DumpMismatch { .. } => "dumpMismatch",
             DatabaseError::DumpRefused { .. } => "dumpRefused",
             DatabaseError::DumpIncomplete { .. } => "dumpIncomplete",
-            DatabaseError::ReplaceRefused { .. } => "replaceRefused",
-            DatabaseError::ForeignKeyFails(_) => "foreignKeyFails",
-            DatabaseError::ReplaceRunning { .. } => "replaceRunning",
             DatabaseError::ForwardRefused { .. } => "forwardRefused",
-            DatabaseError::ViewBroken { .. } => "viewBroken",
-            DatabaseError::TriggerBroken { .. } => "triggerBroken",
         }
     }
 
@@ -398,34 +349,6 @@ pub struct MadeBy {
     pub version: Option<String>,
 }
 
-/// An object `replaceRefused` names: `{kind: "view", schema, name, dependsOn: "shop.orders"}`.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Dependent {
-    /// The object's kind (`view`, `rule`, `policy`, …).
-    pub kind: String,
-    pub schema: Option<String>,
-    pub name: String,
-    /// The replaced table it depends on, qualified.
-    pub depends_on: String,
-    /// When a confirmed replace finds the database changed since its inspection: `new`, listed
-    /// now and not then, or `gone`, listed then and not now.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub change: Option<String>,
-}
-
-/// `foreignKeyFails`'s `data`.
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
-pub struct ForeignKeyFails {
-    pub constraint: String,
-    /// The table holding the foreign key, qualified.
-    pub table: String,
-    /// The table it references, qualified.
-    pub references: String,
-    /// One row's key that would reference nothing: column → value.
-    pub sample: Json,
-}
-
 // ---- results ------------------------------------------------------------------------------------
 
 /// What a dump file holds (`database.inspectFile`'s `kind`).
@@ -482,148 +405,6 @@ pub struct FileFacts {
     /// (`shop_2026_12_04`), else the file's name; lower case, other characters `_`; cut to the
     /// engine's limit on a character boundary; `_2`, `_3`, … when the server has that name.
     pub suggested_name: Option<String>,
-    /// A file of rows inspected for an open PostgreSQL database: what a replace with it would
-    /// empty, and what of the user's would run as it does; absent for every other file.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub replaces: Option<Replaces>,
-}
-
-/// The most objects of one kind [`Replaces`] lists; its counts go on.
-pub const REPLACES_LISTED: usize = 100;
-
-/// What a replace with a file of rows would do on an open PostgreSQL database, said before it
-/// runs: the tables whose rows are deleted, and the triggers, rules and row-security policies on
-/// them, which run (or apply) as the rows are deleted and inserted. Each list holds at most
-/// [`REPLACES_LISTED`]; its count is the whole number.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Replaces {
-    /// The schema the rows go into (the `schema` asked for, else the connection's).
-    pub schema: String,
-    /// The tables the file fills, as the server folds their names.
-    pub tables: Vec<String>,
-    /// Every relation whose rows go, `schema.name`: the tables, and a partitioned table's
-    /// partitions at every level (a plain table's inheritance children keep theirs).
-    pub rows_of: Vec<String>,
-    pub triggers: Vec<OnTable>,
-    pub trigger_count: u64,
-    pub rules: Vec<OnTable>,
-    pub rule_count: u64,
-    pub policies: Vec<OnTable>,
-    pub policy_count: u64,
-    /// A whole dump: the objects it makes, `schema.name`, each dropped (when the database has
-    /// it) and made again from the file. For a whole dump `schema` is empty, `tables` empty and
-    /// `rowsOf` the tables of the database that the file replaces.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub objects: Option<Vec<String>>,
-    /// A whole dump: those of `objects` the database has now.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub existed: Option<Vec<String>>,
-    /// A whole dump: objects outside the file that depend on one it replaces (at most
-    /// [`REPLACES_LISTED`]); when there are any, REPLACE is refused naming them.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub refused: Option<Vec<Dependent>>,
-    /// A whole dump: the objects it replaces whose owner is not the importing account or that
-    /// have grants beyond their owner's (at most [`REPLACES_LISTED`]): a replace makes each again
-    /// as the importing account, without those grants.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub lost: Option<Vec<Lost>>,
-    /// A whole dump: what the database has on the tables it replaces that goes with them and
-    /// that the file does not make again (at most [`REPLACES_LISTED`]), each with the statement
-    /// that makes it again; `goneCount` is the whole number.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub gone: Option<Vec<Gone>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub gone_count: Option<u64>,
-    /// A hash of all that `goneCount` counts, each with its statement, listed or not (FNV-1a, 64
-    /// bits, as hex): the token then covers what goes past the list too.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub gone_hash: Option<String>,
-    /// Tables picked from an archive: those the replace restores (the picked ones and their
-    /// partitions); `objects` is then what they bring, and nothing else of the archive is touched.
-    #[serde(skip_serializing_if = "Option::is_none", serialize_with = "table_items")]
-    pub picked: Option<Vec<TableRef>>,
-    /// The file as inspected (its length, modification time and a hash of its bytes), so that
-    /// the token covers what the file says as well as what the database has.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub file: Option<FileStamp>,
-    /// A hash of everything above: `database.import`'s `confirmed`, so that the import refuses
-    /// when the database or the file no longer gives the same.
-    pub token: String,
-}
-
-/// A file as `inspectFile` read it, in [`Replaces`]: a replace confirmed with its token
-/// refuses when the file is not the same.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct FileStamp {
-    pub length: u64,
-    /// Milliseconds since 1970; `None` when the system does not say.
-    pub modified: Option<u64>,
-    /// FNV-1a, 64 bits, of the file's bytes, as hex.
-    pub hash: String,
-}
-
-/// Something a whole replace takes along with a table it drops that the file does not make
-/// again: after the replace the database no longer has it.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Gone {
-    /// `trigger`, `rule`, `policy`, `comment` (the table's), `column comment`, `row security`,
-    /// `forced row security` or `replica identity`.
-    pub kind: String,
-    /// The table it is on, `schema.name`.
-    pub table: String,
-    /// A trigger's, rule's or policy's name, a column comment's column; `None` for the others.
-    pub name: Option<String>,
-    /// The statement that makes it again on the table the file makes, as the catalog writes it;
-    /// `None` when the catalog cannot write one.
-    pub make_again: Option<String>,
-    /// What goes, in words.
-    pub message: String,
-}
-
-/// What goes with `schema.table` (`kind`, `name`), in words.
-pub(crate) fn gone_words(kind: &str, schema: &str, table: &str, name: &str) -> String {
-    let what = match kind {
-        "comment" => format!("The comment on {schema}.{table}"),
-        "column comment" => format!("The comment on the column {schema}.{table}.{name}"),
-        "row security" => format!("Row-level security on {schema}.{table}"),
-        "forced row security" => format!("Row-level security forced on {schema}.{table} for its owner"),
-        "replica identity" => format!("The replica identity of {schema}.{table}"),
-        other => format!("The {other} {name} on {schema}.{table}"),
-    };
-    format!("{what} goes with the table, and the file does not make it again.")
-}
-
-/// An object a whole replace makes again without its owner or grants, or with a right the
-/// server gives by default that it had revoked.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Lost {
-    /// The server's word for its kind (`table`, `function`, …).
-    pub kind: String,
-    /// `schema.name`.
-    pub object: String,
-    /// Its owner now, when that is not the importing account (the replace makes it again owned
-    /// by that account); empty when the importing account owns it already.
-    pub owner: String,
-    /// Its grants beyond its owner's, each `<role> <privilege>` (`PUBLIC SELECT`); a grant on one
-    /// of a table's columns as `<role> <privilege> (<column>)`.
-    pub grants: Vec<String>,
-    /// The rights the server gives PUBLIC on a new object of its kind (EXECUTE on a routine,
-    /// USAGE on a type) that were revoked from it: the replace gives them back, each
-    /// `PUBLIC <privilege>`.
-    pub gives_back: Vec<String>,
-    /// What the replace does to its owner and rights, in words.
-    pub message: String,
-}
-
-/// A trigger, rule or policy and the table it is on (`schema.name`).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
-pub struct OnTable {
-    pub table: String,
-    pub name: String,
 }
 
 /// The server a file was dumped from, as far as its header says.
@@ -635,7 +416,7 @@ pub struct DumpSource {
     pub database: Option<String>,
 }
 
-/// Counts of what a file makes, or what a replace replaced.
+/// Counts of what a file makes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct ObjectCounts {
     pub tables: u64,
@@ -645,58 +426,12 @@ pub struct ObjectCounts {
     pub events: u64,
 }
 
-/// `database.import`'s `replaced`: what the replace replaced, and what it carried.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Replaced {
-    #[serde(flatten)]
-    pub objects: ObjectCounts,
-    /// Foreign keys from tables outside the file, dropped and added again, validated.
-    pub carried_foreign_keys: u64,
-    /// The target's grants and owners were applied again.
-    pub grants_kept: bool,
-}
-
-/// A statement of the file a whole PostgreSQL replace did not run (`replaced.leftOut`): the DROP
-/// of a partition's copy of its parent's constraint, or of an index attached to its parent's
-/// index, which the server refuses alone and the DROP of its table takes along.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LeftOut {
-    /// `constraint` or `index`.
-    pub kind: String,
-    /// `schema.table.constraint`, or `schema.index`.
-    pub object: String,
-    /// The parent table it comes from, `schema.name`.
-    pub taken_with: String,
-}
-
 /// `tables` as the commands take them: `[{schema, table}]`.
 fn table_items<S: serde::Serializer>(tables: &Option<Vec<TableRef>>, s: S) -> Result<S::Ok, S::Error> {
     match tables {
         Some(tables) => s.collect_seq(tables.iter().map(|t| json!({ "schema": t.schema, "table": t.name }))),
         None => s.serialize_none(),
     }
-}
-
-// ---- hooks the shared files call ---------------------------------------------------------------
-
-/// Called once a connect or reconnect of connection `id` has succeeded, after it joined the state:
-/// where leftovers are looked for. Nothing yet but the fakes' leftover.
-pub(crate) fn after_connect(_s: &mut Session, _id: ConnectionId) {
-    #[cfg(feature = "fakes")]
-    crate::transfers::fakes::after_connect(_s, _id);
-}
-
-/// Why table `table` of connection `id` refuses loads, counts, Apply and refresh now: a replace of
-/// its database runs (`Connected::replacing`, while its job is among the running transfers).
-pub(crate) fn replace_blocks(s: &Session, id: ConnectionId, _table: &TableRef) -> Option<String> {
-    let (job, database) = s.state.connection(Which::Id(id))?.replacing.as_ref()?;
-    s.state
-        .transfers
-        .iter()
-        .any(|t| t.job == *job)
-        .then(|| format!("An import is replacing rows of {database}'s tables; this table waits until it ends."))
 }
 
 // ---- enabled ------------------------------------------------------------------------------------
@@ -944,17 +679,14 @@ fn import(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
             "connection": id,
             "database": database,
             "folder": load_folder(s.config_dir.as_deref(), Folder::Import),
-            "replaceRefused": replace_refused(s, id),
         });
         return open_dialog(s, "importDatabase", data);
     }
     let path = needed_path(s, params, "path")?;
-    let into = p::opt_one_of(params, "into", &["new", "replace"])?.ok_or_else(|| bad("`into` is required (\"new\" or \"replace\")"))?;
     let name = p::opt_str(params, "name")?.map(str::to_owned);
     let file = transfer_path(s, params, "file")?;
     let tables = tables_param(params, "tables")?;
     let keep_owners = p::bool_or(params, "keepOwners", false)?;
-    let confirmed = p::opt_str(params, "confirmed")?.map(str::to_owned);
     let kind = s.state.connection(Which::Id(id)).map(|c| c.config.kind);
     if tables.is_some() && kind != Some(DbKind::Postgres) {
         return Err(bad(
@@ -966,7 +698,7 @@ fn import(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
     if s.fakes.is_some() {
         return Err(comes_later());
     }
-    if kind == Some(DbKind::Postgres) && into == "new" {
+    if kind == Some(DbKind::Postgres) {
         let name = name.ok_or_else(|| bad("`name` is required for a new database"))?;
         import::check_name(&name)?;
         // An archive is written as SQL by `pg_restore -f -`: searched for in the job, where the
@@ -977,56 +709,16 @@ fn import(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
         });
         return import::start(s, import::NewDatabase { connection: id, path, name, keep_owners, restore, tables });
     }
-    if kind == Some(DbKind::Postgres) && into == "replace" {
-        let schema = p::opt_str(params, "schema")?.map(str::to_owned);
-        let confirmed = confirmed.filter(|t| !t.is_empty()).ok_or_else(replace::not_inspected)?;
-        let restore = tools::export_ask(s, id, false).map(|ask| import::Restore {
-            ask,
-            run_base: s.allowed_dirs.as_ref().and_then(|d| d.first().cloned()).unwrap_or_else(std::env::temp_dir),
-        });
-        return replace::start(s, replace::Replace { connection: id, path, schema, confirmed, restore, tables });
-    }
-    if kind == Some(DbKind::Sqlite) && into == "replace" {
-        if let Some(why) = replace_refused(s, id) {
-            let message = why.message.clone();
-            return Err(DatabaseError::ReplaceRefused { objects: Vec::new(), what_to_do: why }.into_error(message));
-        }
-        let confirmed = confirmed.filter(|t| !t.is_empty()).ok_or_else(sqlite_replace::not_inspected)?;
-        return sqlite_replace::start(s, sqlite_replace::Replace { connection: id, path, confirmed: Some(confirmed) });
-    }
-    if kind == Some(DbKind::Sqlite) && into == "new" {
+    if kind == Some(DbKind::Sqlite) {
         let file = file.ok_or_else(|| bad("`file` is required for a new SQLite database file (an absolute path)"))?;
         return sqlite_import::start(s, sqlite_import::NewFile { connection: id, path, file });
     }
-    if let Some(kind @ (DbKind::MySql | DbKind::MariaDb)) = kind
-        && into == "new"
-    {
+    if let Some(kind @ (DbKind::MySql | DbKind::MariaDb)) = kind {
         let name = name.ok_or_else(|| bad("`name` is required for a new database"))?;
         my_import::check_name(&name)?;
         return my_import::start(s, my_import::NewDatabase { connection: id, path, name, kind });
     }
     Err(comes_later())
-}
-
-/// Why REPLACE cannot start on connection `id` as things stand, `None` when it can: the import
-/// dialog's `replaceRefused`, so it says so before IMPORT. A replace interrupted earlier must be
-/// undone first; a replace ends the connection's transaction and reloads its tables, so an open
-/// transaction and changes staged in a table tab would be lost.
-fn replace_refused(s: &Session, id: ConnectionId) -> Option<Words> {
-    if let Some(l) = s.state.leftovers.iter().find(|l| l.connection == id) {
-        let message = format!("An earlier replace of {} was interrupted. Undo it before replacing again.", l.target);
-        return Some(Words::new("interruptedReplace", message));
-    }
-    let c = s.state.connection(Which::Id(id))?;
-    if c.transaction().is_some() {
-        return Some(Words::new("openTransaction", "A transaction is open on this connection. Commit or roll it back before replacing."));
-    }
-    let tabs = s.state.tabs.iter().filter(|t| t.connection() == Some(id) && matches!(t, crate::state::Tab::Table(t) if t.has_staged_edits())).count();
-    if tabs > 0 {
-        let which = if tabs == 1 { "A table tab has".to_owned() } else { format!("{tabs} table tabs have") };
-        return Some(Words::new("stagedEdits", format!("{which} changes not applied. Apply or discard them before replacing.")));
-    }
-    None
 }
 
 fn inspect_file(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
@@ -1125,12 +817,6 @@ fn set_tool(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
         apply
     });
     Ok(Outcome::Started(job))
-}
-
-fn undo_interrupted(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
-    needed_connection(s, params)?;
-    p::str(params, "journal")?;
-    Err(comes_later())
 }
 
 /// `{connection?, database, force?, accept?, confirm?}`: the named open connection's (else the active
@@ -1650,31 +1336,17 @@ mod tests {
         assert!(!dir.join("d.sql").exists());
     }
 
-    /// A replace interrupted earlier on the connection is named before any other reason.
-    #[test]
-    fn replace_refused_names_an_interrupted_replace() {
-        let mut s = Session::new(SessionOptions::default()).unwrap();
-        let id = crate::ConnectionId(7);
-        assert_eq!(super::replace_refused(&s, id), None);
-        s.state.leftovers.push(super::Leftover { connection: id, journal: "j1".into(), target: "shop".into() });
-        let w = super::replace_refused(&s, id).unwrap();
-        assert_eq!(w.code, "interruptedReplace");
-        assert!(w.message.contains("shop") && w.message.contains("Undo it"), "{}", w.message);
-        // Another connection's leftover is not this one's.
-        assert_eq!(super::replace_refused(&s, crate::ConnectionId(8)), None);
-    }
-
     /// The params `database.import` and `database.inspectFile` document name every key the
     /// commands read.
     #[test]
     fn import_and_inspect_document_every_param_they_read() {
         let params = |id: &str| super::SPECS.iter().find(|c| c.id == id).map(|c| c.params).unwrap_or_default();
         let import = params("database.import");
-        for key in ["connection?", "path", "into:", "name?", "file?", "schema?", "tables?", "keepOwners?", "confirmed?", "dialog?"] {
+        for key in ["connection?", "path", "name?", "file?", "tables?", "keepOwners?", "dialog?"] {
             assert!(import.contains(key), "database.import: {key} in {import}");
         }
         let inspect = params("database.inspectFile");
-        for key in ["path", "connection?", "schema?", "tables?"] {
+        for key in ["path", "connection?", "tables?"] {
             assert!(inspect.contains(key), "database.inspectFile: {key} in {inspect}");
         }
     }

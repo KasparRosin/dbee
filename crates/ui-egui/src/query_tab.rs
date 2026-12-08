@@ -1087,6 +1087,7 @@ pub(crate) fn band(
         hint: e.hint.as_deref(),
         note: None,
         actions: &actions,
+        one_line: false,
     };
     let shown = band.show(ui, Id::new(("dbee-query-error", tab.0)));
     let r = &shown.response;

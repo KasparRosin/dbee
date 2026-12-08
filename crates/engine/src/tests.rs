@@ -894,7 +894,6 @@ fn m4_session(read_only: bool) -> Session {
         tunnel: None,
         credentials: Default::default(),
         apply_gate: None,
-        replacing: None,
     };
     s.state.connections.push(c);
     s.state.screen = crate::Screen::Workspace;
@@ -915,7 +914,7 @@ fn query_with_result(s: &mut Session) -> TabId {
 
 const M4_COMMANDS: &[(&str, &str, &[&str])] = &[
     ("table.export", "Export Table…", &["File"]),
-    ("schema.exportTables", "Export Tables…", &[]),
+    ("schema.exportTables", "Export Tables…", &["File"]),
     ("query.export", "Export Result…", &["Query"]),
     ("table.import", "Import into Table…", &["File"]),
     ("schema.importNewTable", "Import as New Table…", &["File"]),
@@ -927,7 +926,6 @@ const M4_COMMANDS: &[(&str, &str, &[&str])] = &[
     ("database.inspectFile", "Inspect Dump File", &[]),
     ("database.findTools", "Find Database Tools", &[]),
     ("database.setTool", "Choose Database Tool", &[]),
-    ("database.undoInterrupted", "Undo Interrupted Import", &[]),
 ];
 
 #[test]
@@ -953,7 +951,7 @@ fn m4_commands_are_registered_with_menus() {
 #[test]
 fn m4_commands_refuse_on_read_only() {
     let s = m4_session(true);
-    for id in ["table.import", "schema.importNewTable", "import.preview", "database.import", "database.undoInterrupted"] {
+    for id in ["table.import", "schema.importNewTable", "import.preview", "database.import"] {
         assert_eq!(s.enabled(id), Err(cmd::READ_ONLY.to_owned()), "{id}");
     }
     // Reading is fine on a read-only connection.
@@ -968,7 +966,7 @@ fn m4_commands_refuse_on_read_only() {
     query_with_result(&mut s);
     assert_eq!(s.enabled("query.export"), Ok(()));
     let mut s = m4_session(true);
-    let e = s.execute("database.import", json!({ "path": "/tmp/x.sql", "into": "new" })).unwrap_err();
+    let e = s.execute("database.import", json!({ "path": "/tmp/x.sql" })).unwrap_err();
     assert_eq!(e, EngineError::Disabled { id: "database.import".into(), why: cmd::READ_ONLY.into() });
     // A connection the settings make read-only counts too.
     let mut s = m4_session(false);
@@ -977,22 +975,13 @@ fn m4_commands_refuse_on_read_only() {
 }
 
 #[test]
-fn m4_commands_answer_comes_later() {
+fn m4_commands_name_a_wrong_param() {
     let mut s = m4_session(false);
     let query = query_with_result(&mut s);
     let c = s.state.connections[0].id;
     let import = s.state.open_import(c, crate::cmd::import::ImportInto::Table(TableRef { schema: "shop".into(), name: "orders".into() }));
     s.state.active = Some(query);
-    // `table.export`, `schema.exportTables`, `query.export` (`crates/engine/tests/export.rs`,
-    // `query_export.rs`), `table.import`, `schema.importNewTable` and `import.preview` in any
-    // encoding (`import.rs`), `database.findTools` and `database.setTool` (`cmd::database`'s
-    // tests), `database.inspectFile` and `database.import` on PostgreSQL
-    // (`crates/engine/tests/database_import.rs`) run.
-    let runs = [("database.undoInterrupted", json!({ "journal": "1" }))];
-    for (id, params) in runs {
-        assert_eq!(s.execute(id, params), Err(EngineError::Disabled { id: id.into(), why: cmd::COMES_LATER.into() }), "{id}");
-    }
-    // The params are parsed before that: a wrong one is named.
+    // A wrong param is named.
     for (id, params) in [
         ("table.export", json!({ "schema": "shop", "table": "orders", "path": "/tmp/o.csv", "format": "xlsx" })),
         ("table.export", json!({ "schema": "shop", "path": "/tmp/o.csv" })),
@@ -1207,7 +1196,7 @@ fn close_with_a_transfer_running_needs_confirm() {
 #[test]
 fn inspect_has_the_m4_keys() {
     let i = session().inspect();
-    for key in ["transfers", "tools", "leftovers"] {
+    for key in ["transfers", "tools"] {
         assert_eq!(i[key], json!([]), "{key}");
     }
     assert!(i.as_object().unwrap().contains_key("lastTransfer"));
@@ -1310,14 +1299,13 @@ fn close_questions_are_one_function() {
 }
 
 /// The database commands' `data` as the wire carries it: `ToolState` with its `refusal`, each
-/// error code with its `data`, `database.inspectFile`'s facts, `database.import`'s `replaced`, and
-/// the database export's dialog data. What is checked is what a derive can get wrong: renames,
+/// error code with its `data`, `database.inspectFile`'s facts, and the database export's dialog
+/// data. What is checked is what a derive can get wrong: renames,
 /// camelCase, keys absent or null when unknown, cuts.
 #[test]
 fn database_error_data_shapes() {
     use crate::cmd::database::{
-        Cause, DatabaseError, Dependent, DumpKind, DumpSource, FileFacts, ForeignKeyFails, MadeBy, ObjectCounts, Refusal, Replaced, ToolFailed,
-        ToolState, Versions,
+        Cause, DatabaseError, DumpKind, DumpSource, FileFacts, MadeBy, ObjectCounts, Refusal, ToolFailed, ToolState, Versions,
     };
     use crate::transfers::Words;
     let refusal = Refusal {
@@ -1381,32 +1369,6 @@ fn database_error_data_shapes() {
                     "whatToDo": { "code": "useADump", "message": "Use a file a dump tool made." } }),
         ),
         (DatabaseError::DumpIncomplete { made_by: made_by.clone() }, "dumpIncomplete", json!({ "madeBy": { "tool": "pg_dump", "version": "18.7" } })),
-        (
-            DatabaseError::ReplaceRefused {
-                objects: vec![Dependent {
-                    kind: "view".into(),
-                    schema: Some("reports".into()),
-                    name: "daily".into(),
-                    depends_on: "shop.orders".into(),
-                    change: None,
-                }],
-                what_to_do: Words::new("dropFirst", "Export them with the tables, or drop them first."),
-            },
-            "replaceRefused",
-            json!({ "objects": [{ "kind": "view", "schema": "reports", "name": "daily", "dependsOn": "shop.orders" }],
-                    "whatToDo": { "code": "dropFirst", "message": "Export them with the tables, or drop them first." } }),
-        ),
-        (
-            DatabaseError::ForeignKeyFails(ForeignKeyFails {
-                constraint: "invoices_order_id_fkey".into(),
-                table: "public.invoices".into(),
-                references: "public.orders".into(),
-                sample: json!({ "order_id": "42" }),
-            }),
-            "foreignKeyFails",
-            json!({ "constraint": "invoices_order_id_fkey", "table": "public.invoices", "references": "public.orders", "sample": { "order_id": "42" } }),
-        ),
-        (DatabaseError::ReplaceRunning { target: "app-db-1".into() }, "replaceRunning", json!({ "target": "app-db-1" })),
     ];
     for (error, code, data) in cases {
         assert_eq!(error.code(), code);
@@ -1418,7 +1380,7 @@ fn database_error_data_shapes() {
     let object = DatabaseError::ToolFailed(long).into_error("x").data()["object"].as_str().unwrap().to_owned();
     assert_eq!(object.chars().count(), 256);
 
-    // `database.inspectFile`'s facts and `database.import`'s `replaced`.
+    // `database.inspectFile`'s facts.
     let facts = FileFacts {
         kind: DumpKind::PgArchive,
         compressed: false,
@@ -1438,7 +1400,6 @@ fn database_error_data_shapes() {
         tool: None,
         older_target: Some(versions),
         suggested_name: Some("shop_2026_12_04".into()),
-        replaces: None,
     };
     assert_eq!(
         serde_json::to_value(&facts).unwrap(),
@@ -1469,11 +1430,6 @@ fn database_error_data_shapes() {
     ] {
         assert_eq!(serde_json::to_value(kind).unwrap(), json!(name));
     }
-    let replaced = Replaced { objects: ObjectCounts { tables: 48, views: 3, ..Default::default() }, carried_foreign_keys: 3, grants_kept: true };
-    assert_eq!(
-        serde_json::to_value(replaced).unwrap(),
-        json!({ "tables": 48, "views": 3, "routines": 0, "triggers": 0, "events": 0, "carriedForeignKeys": 3, "grantsKept": true })
-    );
 
     // The new dialog-data fields: `needsTool17` (database export) and `differs` (query export).
     let dialog = |s: &mut Session, id: &str| {
@@ -1611,10 +1567,8 @@ fn words_warnings_and_step_shapes() {
             })
         )
     );
-    let e = DatabaseError::ReplaceRefused { objects: Vec::new(), what_to_do: Words::new("dropThem", "Drop them first.") }.into_error("x");
-    assert_eq!(e.data(), json!({ "objects": [], "whatToDo": words("dropThem", "Drop them first.") }));
 
-    // Warnings: `{code, object?, message}`, with the old-damage codes.
+    // Warnings: `{code, object?, message}`.
     let codes: Vec<Json> = WarningCode::ALL.iter().map(|c| serde_json::to_value(c).unwrap()).collect();
     assert_eq!(
         codes,
@@ -1623,8 +1577,6 @@ fn words_warnings_and_step_shapes() {
             "contentlessFullText",
             "settingDropped",
             "routineGrantsNotKept",
-            "foreignKeyDamagedBefore",
-            "viewBrokenBefore",
             "foreignKeyDamagedInFile",
             "settingNotCopied",
             "sessionSettingsUnknown",
@@ -1642,10 +1594,10 @@ fn words_warnings_and_step_shapes() {
     for c in WarningCode::ALL {
         assert_eq!(WarningCode::parse(c.id()), Some(c));
     }
-    let w = Warning { code: WarningCode::ViewBrokenBefore, object: Some("reporting.daily".into()), message: "It failed before.".into() };
-    assert_eq!(serde_json::to_value(&w).unwrap(), json!({ "code": "viewBrokenBefore", "object": "reporting.daily", "message": "It failed before." }));
+    let w = Warning { code: WarningCode::ColumnRenamed, object: Some("id_2".into()), message: "It was renamed.".into() };
+    assert_eq!(serde_json::to_value(&w).unwrap(), json!({ "code": "columnRenamed", "object": "id_2", "message": "It was renamed." }));
     let w = Warning { object: None, ..w };
-    assert_eq!(serde_json::to_value(&w).unwrap(), json!({ "code": "viewBrokenBefore", "message": "It failed before." }));
+    assert_eq!(serde_json::to_value(&w).unwrap(), json!({ "code": "columnRenamed", "message": "It was renamed." }));
 
     // A running transfer's `step`, and `cancellable` false only while committing.
     let mut s = m4_session(false);
@@ -1655,12 +1607,7 @@ fn words_warnings_and_step_shapes() {
         (t["step"].clone(), t["cancellable"].clone())
     };
     assert_eq!(shown(&s), (Json::Null, json!(true)));
-    for (step, id, cancellable) in [
-        (Step::Committing, "committing", false),
-        (Step::Swapping, "swapping", true),
-        (Step::Undoing, "undoing", true),
-        (Step::Cleaning, "cleaning", true),
-    ] {
+    for (step, id, cancellable) in [(Step::Committing, "committing", false), (Step::Cleaning, "cleaning", true)] {
         s.state.transfers[0].progress.set_step(Some(step));
         assert_eq!(shown(&s), (json!(id), json!(cancellable)), "{id}");
         assert_eq!(Step::parse(id), Some(step));
@@ -2052,9 +1999,9 @@ fn forced_close_is_unchanged() {
     }
 }
 
-/// A reconnect stops its own connection's jobs and leaves another connection's transfer running.
-/// Only one connection opens through the commands; the second is the first's copy, put in the
-/// state.
+/// A reconnect stops its own connection's jobs and leaves every transfer running: its own, which
+/// runs on a connection of its own, and another connection's. Only one connection opens through
+/// the commands; the second is the first's copy, put in the state.
 #[test]
 fn reconnect_stops_only_its_own_jobs() {
     use crate::transfers::{Started, TransferFrom, TransferKind};
@@ -2082,14 +2029,16 @@ fn reconnect_stops_only_its_own_jobs() {
         stop
     };
     let stop_b = start(&mut s, b);
+    let stop_a = start(&mut s, a);
     // A query run of its own on the reconnected connection: stopped.
     let own = Arc::new(crate::jobs::Stop::default());
     let run = s.spawn_stoppable_job("test.pending", Arc::clone(&own), async { std::future::pending::<crate::Apply>().await });
     s.state.connections[0].query_run = Some(QueryRun { job: run, stop: Arc::clone(&own) });
     s.run_blocking("connection.reconnect", json!({ "connection": a.0 }), t).unwrap();
     assert!(!stop_b.is_set(), "the other connection's transfer runs on");
+    assert!(!stop_a.is_set(), "the reconnected connection's own transfer runs on");
     assert!(own.is_set(), "the reconnected connection's run is stopped");
-    assert_eq!(s.state.transfers.iter().map(|t| t.connection).collect::<Vec<_>>(), [b]);
+    assert_eq!(s.state.transfers.iter().map(|t| t.connection).collect::<Vec<_>>(), [b, a]);
 }
 
 /// A transfer whose job panics is no longer listed once the job has ended, and `lastTransfer`
@@ -2118,33 +2067,4 @@ fn a_transfer_whose_job_panics_is_no_longer_listed() {
     assert_eq!(r.as_ref().map_err(EngineError::code).err(), Some("internal"), "{r:?}");
     assert!(s.state.transfers.is_empty(), "no longer listed");
     assert_eq!(s.state.last_transfer.as_ref().map(|l| (l["job"].clone(), l["code"].clone())), Some((json!(job), json!("internal"))));
-}
-
-/// A replace's marker on its connection ends with its job, also when the job panics and its
-/// result is never applied: the connection's tables are not left waiting for a replace that ended.
-#[test]
-fn a_replace_whose_job_panics_leaves_no_marker() {
-    let mut s = m4_session(false);
-    let connection = s.state.connections[0].id;
-    let started = crate::transfers::Started {
-        kind: crate::transfers::TransferKind::DatabaseImport,
-        connection,
-        from: crate::transfers::TransferFrom::Database(Some("shop".into())),
-        file: Some("/tmp/rows.sql".into()),
-        stop: Arc::default(),
-        progress: Arc::default(),
-    };
-    let marked = s.jobs.next_id();
-    s.state.connections[0].replacing = Some((marked, "shop".into()));
-    let work = move |_| async move {
-        if connection.0 < u64::MAX {
-            panic!("the replace panics on purpose");
-        }
-        Ok::<Json, EngineError>(json!({}))
-    };
-    let job = crate::transfers::start(&mut s, "database.import", started, work, |_| {});
-    assert_eq!(job, marked);
-    let r = s.wait(job, Duration::from_secs(30));
-    assert_eq!(r.as_ref().map_err(EngineError::code).err(), Some("internal"), "{r:?}");
-    assert_eq!(s.state.connections[0].replacing, None);
 }

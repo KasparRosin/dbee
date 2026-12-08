@@ -106,10 +106,6 @@ pub struct Connected {
     /// The running `edit.apply` job and its gate: `table.cancel` on its tab cancels it until it
     /// decides to commit (one Apply runs at a time).
     pub(crate) apply_gate: Option<(JobId, Arc<ApplyGate>, Arc<Stop>)>,
-    /// A database import replacing this database runs: its job and the database. Table
-    /// tabs of that database refuse loads, counts, Apply and refresh meanwhile
-    /// (`cmd::database::replace_blocks`).
-    pub replacing: Option<(JobId, String)>,
 }
 
 impl Connected {
@@ -136,7 +132,6 @@ impl std::fmt::Debug for Connected {
             .field("tunnel", &self.tunnel)
             .field("credentials", &self.credentials)
             .field("apply_gate", &self.apply_gate.as_ref().map(|(job, _, _)| job))
-            .field("replacing", &self.replacing)
             .finish()
     }
 }
@@ -897,8 +892,6 @@ pub struct State {
     pub last_transfer: Option<Json>,
     /// The last tool search per open connection (`database.findTools`), dropped with it.
     pub tools: Vec<(ConnectionId, crate::cmd::database::ToolState)>,
-    /// Interrupted MySQL-family replaces found on the open connections.
-    pub leftovers: Vec<crate::cmd::database::Leftover>,
     /// The OPEN job that replaces a connection with another database of it, and that connection:
     /// no transfer of it starts while the job runs.
     pub reopening: Option<(JobId, ConnectionId)>,
@@ -919,7 +912,6 @@ impl State {
             transfers: Vec::new(),
             last_transfer: None,
             tools: Vec::new(),
-            leftovers: Vec::new(),
             reopening: None,
         }
     }

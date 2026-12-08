@@ -100,6 +100,22 @@ pub(crate) const REPLACES: &str = "Replaces the file there.";
 const REPLACES_FILES: &str = "Some of these files are there already: EXPORT replaces them.";
 /// Why EXPORT is off with no table ticked.
 pub(crate) const TICK_ONE: &str = "Tick at least one table.";
+/// Why EXPORT is off with FILE empty.
+const NAME_THE_FILE: &str = "Name the file to export to.";
+/// Why EXPORT is off with SQL's TABLE NAME empty.
+const NAME_THE_TABLE: &str = "Name the table for the INSERTs.";
+
+/// Why EXPORT is off: FILE empty, no table ticked, or SQL's TABLE NAME empty.
+fn off_why(form: &ExportForm) -> Option<&'static str> {
+    if form.file.text.trim().is_empty() {
+        return Some(NAME_THE_FILE);
+    }
+    match &form.target {
+        Target::Tables { ticked, .. } => (!ticked.contains(&true)).then_some(TICK_ONE),
+        _ => (form.format == Format::Sql && form.sql_table.trim().is_empty()).then_some(NAME_THE_TABLE),
+    }
+}
+
 /// SQL's grey line for several tables, in TABLE NAME's place.
 const SQL_EACH: &str = "Each file's INSERTs name its own table.";
 /// What it says when FILE is not a whole path.
@@ -480,6 +496,7 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut ExportForm, pickers: &mut pic
     let there = form.file.there();
     let mut choose = false;
     let mut entered = false;
+    let mut off = None;
     let id = egui::Id::new("dbee-dialog").with(form.name());
     let text = form.scope.clone();
     let shown = dialog::Dialog::new(id, "Export")
@@ -511,17 +528,19 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut ExportForm, pickers: &mut pic
                 let row = file_part(ui, form, short, there, tags);
                 (entered, choose) = (row.entered, row.choose);
             }
-            buttons[0].enabled = !form.file.text.trim().is_empty()
-                && match &form.target {
-                    Target::Tables { ticked, .. } => ticked.contains(&true),
-                    _ => form.format != Format::Sql || !form.sql_table.trim().is_empty(),
-                };
+            // Why EXPORT is off, on the screen under the fields.
+            off = off_why(form);
+            if let Some(why) = off {
+                ui.add_space(DIALOG_BODY_GAP);
+                let r = ui.label(Text::Small.rich(why).color(theme::tokens(ui.ctx()).text_muted));
+                tags.tag_value("dialog-off", &r, why);
+            }
+            buttons[0].enabled = off.is_none();
         })
         .buttons([Button::primary("Export", "dialog-ok"), Button::outline("Cancel", "dialog-cancel")])
         .enter_presses_main()
         .show(ctx);
-    let none_ticked = matches!(&form.target, Target::Tables { ticked, .. } if !ticked.contains(&true));
-    crate::dialogs::tagged_off(tags, &shown, &text, none_ticked.then_some(TICK_ONE));
+    crate::dialogs::tagged_off(tags, &shown, &text, off);
     let live = shown.buttons.first().is_some_and(|(b, _)| b.enabled);
     let enter = entered || shown.entered;
     if choose {
@@ -915,7 +934,7 @@ fn options(ui: &mut Ui, form: &mut ExportForm, short: bool, tags: &mut Tags) {
             let input = Input::data(&mut form.sql_table).id(egui::Id::new("dialog-sql-table")).desired_width(SQL_TABLE_W);
             let field = Field::new("Table name", input).show(ui);
             let empty = form.sql_table.trim().is_empty();
-            let r = if empty { field.input.hint("Name the table for the INSERTs.") } else { field.input };
+            let r = if empty { field.input.hint(NAME_THE_TABLE) } else { field.input };
             tags.tag_value("dialog-sql-table", &r, form.sql_table.as_str());
         }
     }

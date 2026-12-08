@@ -3,7 +3,7 @@
 use crate::dialect::Paging;
 use crate::filter::{Condition, Sort, SortDir, where_sql};
 use crate::{Dialect, SqlError};
-use dbee_core::{ColumnInfo, TableInfo};
+use dbee_core::{ColumnInfo, RelKind, TableInfo, TableRef};
 
 /// Rows per page. The page statement asks for one more to learn whether a next page exists.
 pub const PAGE_SIZE: u64 = 100;
@@ -20,7 +20,8 @@ pub fn page_sql(d: Dialect, table: &TableInfo, cond: &Condition, sort: Option<&S
     let paging = match d.rules().paging {
         Paging::LimitOffset => format!(" LIMIT {} OFFSET {offset}", PAGE_SIZE + 1),
     };
-    Ok(format!("{}{paging}", select_sql(d, table, &table.page_columns(), cond, sort)?))
+    let filter = where_clause(d, table, cond)?;
+    Ok(format!("{}{paging}", select_sql(d, table, &table.page_columns(), &filter, sort)?))
 }
 
 /// Every row a table tab pages through, in the order its pages show them: [`page_sql`] without
@@ -28,12 +29,32 @@ pub fn page_sql(d: Dialect, table: &TableInfo, cond: &Condition, sort: Option<&S
 /// edits, is not part of what the tab shows). An export of the tab (`table.export`) runs this.
 pub fn rows_sql(d: Dialect, table: &TableInfo, cond: &Condition, sort: Option<&Sort>) -> Result<String, SqlError> {
     let visible: Vec<&ColumnInfo> = table.visible_columns().collect();
-    select_sql(d, table, &visible, cond, sort)
+    select_sql(d, table, &visible, &where_clause(d, table, cond)?, sort)
 }
 
-/// `SELECT <columns> FROM <table> [WHERE ..] [ORDER BY <sort>, <row key>]`: the sort column first,
+/// Every row of `table` for an export that writes each of `others` into a file of its own:
+/// [`rows_sql`], except that a PostgreSQL table, whose rows include its inheritance descendants',
+/// leaves to its file the rows of a descendant in `others` and of that descendant's own
+/// descendants, so no row is written twice. A descendant not in `others` stays in its file. A
+/// partitioned table's partitions are never in `others` (the catalog does not list them).
+pub fn rows_beside_sql(d: Dialect, table: &TableInfo, others: &[TableRef]) -> Result<String, SqlError> {
+    let visible: Vec<&ColumnInfo> = table.visible_columns().collect();
+    if d != Dialect::Postgres || table.kind != RelKind::Table || others.is_empty() {
+        return select_sql(d, table, &visible, "", None);
+    }
+    let regclass = |t: &TableRef| -> Result<String, SqlError> { Ok(format!("{}::regclass", d.literal(&d.table(t)?)?)) };
+    let others = others.iter().map(regclass).collect::<Result<Vec<_>, _>>()?.join(", ");
+    let select = select_sql(d, table, &visible, " WHERE tableoid IN (SELECT oid FROM kept)", None)?;
+    Ok(format!(
+        "WITH RECURSIVE kept(oid) AS (SELECT {}::oid UNION SELECT i.inhrelid FROM pg_catalog.pg_inherits i \
+         JOIN kept k ON i.inhparent = k.oid WHERE i.inhrelid NOT IN ({others})) {select}",
+        regclass(&table.table)?
+    ))
+}
+
+/// `SELECT <columns> FROM <table><filter> [ORDER BY <sort>, <row key>]`: the sort column first,
 /// then the row key's columns, so rows that tie on the sort keep one order from page to page.
-fn select_sql(d: Dialect, table: &TableInfo, columns: &[&ColumnInfo], cond: &Condition, sort: Option<&Sort>) -> Result<String, SqlError> {
+fn select_sql(d: Dialect, table: &TableInfo, columns: &[&ColumnInfo], filter: &str, sort: Option<&Sort>) -> Result<String, SqlError> {
     let columns = columns.iter().map(|c| d.ident(&c.name)).collect::<Result<Vec<_>, _>>()?.join(", ");
     let mut order = Vec::new();
     let mut sorted_by = None;
@@ -52,7 +73,7 @@ fn select_sql(d: Dialect, table: &TableInfo, columns: &[&ColumnInfo], cond: &Con
         }
     }
     let order = if order.is_empty() { String::new() } else { format!(" ORDER BY {}", order.join(", ")) };
-    Ok(format!("SELECT {columns} FROM {}{}{order}", d.table(&table.table)?, where_clause(d, table, cond)?))
+    Ok(format!("SELECT {columns} FROM {}{filter}{order}", d.table(&table.table)?))
 }
 
 /// `SELECT count(*) FROM <table> [WHERE ..]`, `count(*)` as the engine's rules write it.

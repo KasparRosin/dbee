@@ -732,6 +732,40 @@ mod tests {
     use super::*;
     use dbee_core::{Generated, TypeClass};
 
+    /// Times the split of batches of 1,000 rows whose keys the table all holds, as a re-import with
+    /// UPDATE has them: `cargo test -p dbee-transfer --lib -- --ignored --nocapture split_time`.
+    #[test]
+    #[ignore = "a timing, run by hand"]
+    fn split_time() {
+        let keys: Vec<Row> = (0..1000).map(|i| vec![Some(format!("key-{i}")), Some(i.to_string())]).collect();
+        let found: Vec<(usize, Row)> = keys.iter().cloned().enumerate().collect();
+        let batches = 20u32;
+        let started = std::time::Instant::now();
+        let mut updating = 0;
+        for _ in 0..batches {
+            updating += split(&keys, &found, true).updating.len();
+        }
+        let each = started.elapsed() / batches;
+        println!("split_time: {each:?} a batch of 1,000 held keys, so about {:?} for 1,000,000 rows ({updating} updating)", each * 1000);
+    }
+
+    /// A reader that stops before the end of the file (its thread died) fails the import: what it
+    /// read is not taken for the whole file.
+    #[test]
+    fn a_reader_that_stops_before_the_end_of_the_file_fails_the_import() {
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        rt.block_on(async {
+            let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+            assert!(tx.send(Ok(ReaderMessage::Batch(Batch { rows: vec![(1, 2, vec![Some("a".into())])] }))).await.is_ok());
+            drop(tx);
+            assert!(matches!(next_batch(&mut rx).await, Ok(Some(_))));
+            assert!(next_batch(&mut rx).await.is_err(), "a reader that stopped was read as the end of the file");
+            let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+            assert!(tx.send(Ok(ReaderMessage::End)).await.is_ok());
+            assert!(matches!(next_batch(&mut rx).await, Ok(None)));
+        });
+    }
+
     fn col(name: &str, not_null: bool, generated: Generated) -> ColumnInfo {
         ColumnInfo {
             name: name.into(),
@@ -834,7 +868,8 @@ pub struct Counts {
     pub skipped: u64,
 }
 
-/// Why an import wrote nothing.
+/// Why an import failed. It wrote nothing, except [`ImportFailed::CommitUnknown`], which may
+/// have stored every row.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ImportFailed {
     /// The file could not be read at this point.
@@ -855,6 +890,9 @@ pub enum ImportFailed {
     NotDropped { first: Box<ImportFailed>, error: DbError },
     /// Stopped before COMMIT: rolled back.
     Cancelled,
+    /// The COMMIT was sent and its answer did not come (the connection or the tunnel failed): the
+    /// rows, and a new table, may or may not be stored.
+    CommitUnknown(DbError),
 }
 
 /// One batch of the file: each record's number, line and values for the plan's columns.
@@ -862,9 +900,16 @@ struct Batch {
     rows: Vec<(u64, u64, Vec<Option<String>>)>,
 }
 
+/// The file reader's message to the import: a batch, or the end of the file.
+enum ReaderMessage {
+    Batch(Batch),
+    End,
+}
+
 /// Reads the file on a thread of its own and sends it a batch at a time, at most [`BATCH_ROWS`]
-/// rows and about [`BATCH_BYTES`] of values; a read or conversion failure is the last message.
-fn batches(plan: &ImportPlan) -> tokio::sync::mpsc::Receiver<Result<Batch, ImportFailed>> {
+/// rows and about [`BATCH_BYTES`] of values; the last message is [`ReaderMessage::End`], or a read or
+/// conversion failure.
+fn batches(plan: &ImportPlan) -> tokio::sync::mpsc::Receiver<Result<ReaderMessage, ImportFailed>> {
     let (tx, rx) = tokio::sync::mpsc::channel(2);
     let plan = plan.clone();
     std::thread::spawn(move || {
@@ -881,8 +926,8 @@ fn batches(plan: &ImportPlan) -> tokio::sync::mpsc::Receiver<Result<Batch, Impor
         loop {
             match records.next() {
                 Ok(None) => {
-                    if !batch.rows.is_empty() {
-                        send(Ok(batch));
+                    if batch.rows.is_empty() || send(Ok(ReaderMessage::Batch(batch))) {
+                        send(Ok(ReaderMessage::End));
                     }
                     return;
                 }
@@ -920,7 +965,7 @@ fn batches(plan: &ImportPlan) -> tokio::sync::mpsc::Receiver<Result<Batch, Impor
                     }
                     batch.rows.push((row, line, out));
                     if batch.rows.len() >= BATCH_ROWS || bytes >= BATCH_BYTES {
-                        if !send(Ok(std::mem::replace(&mut batch, Batch { rows: Vec::new() }))) {
+                        if !send(Ok(ReaderMessage::Batch(std::mem::replace(&mut batch, Batch { rows: Vec::new() })))) {
                             return;
                         }
                         bytes = 0;
@@ -930,6 +975,17 @@ fn batches(plan: &ImportPlan) -> tokio::sync::mpsc::Receiver<Result<Batch, Impor
         }
     });
     rx
+}
+
+/// The reader's next batch of the file; `None` at the end of the file, which the reader says. A
+/// reader that stopped without saying it (its thread died) fails the import.
+async fn next_batch(rx: &mut tokio::sync::mpsc::Receiver<Result<ReaderMessage, ImportFailed>>) -> Result<Option<Batch>, ImportFailed> {
+    match rx.recv().await {
+        Some(Ok(ReaderMessage::Batch(b))) => Ok(Some(b)),
+        Some(Ok(ReaderMessage::End)) => Ok(None),
+        Some(Err(e)) => Err(e),
+        None => Err(ImportFailed::Db(DbError::Other("the file was not read to its end: dbee's reader of it stopped".into()))),
+    }
 }
 
 /// A file's records one at a time, each with its values in the order of `columns` (a CSV file's
@@ -987,6 +1043,14 @@ async fn exec(conn: &Arc<dyn Connection>, sql: &str) -> Result<dbee_core::Result
     conn.run(sql, RUN).await
 }
 
+/// Rolls the import back once it stopped writing: from then on no stop's cancel is sent
+/// ([`ApplyGate::end`]), so none reaches the `ROLLBACK`. True when the import was stopped.
+async fn roll_back(conn: &Arc<dyn Connection>, gate: &ApplyGate) -> bool {
+    let stopped = gate.end();
+    let _ = exec(conn, "ROLLBACK").await;
+    stopped
+}
+
 fn sql_failed(e: ImportSqlError) -> ImportFailed {
     ImportFailed::Db(DbError::Other(e.to_string()))
 }
@@ -1016,8 +1080,14 @@ pub async fn import_rows(
     exec(conn, create).await.map_err(ImportFailed::Db)?;
     let outcome = import_into(conn, plan, gate, progress).await;
     let Err(first) = outcome else { return outcome };
+    // A COMMIT whose answer was lost may have stored the rows: the table stays.
+    if matches!(first, ImportFailed::CommitUnknown(_)) {
+        return Err(first);
+    }
     let drop = format!("DROP TABLE {}", d.table(&plan.table).map_err(|e| ImportFailed::Db(DbError::Other(e.to_string())))?);
-    // A stop's cancel of the statement that ran may reach the DROP instead: it is tried again.
+    // No cancel is sent once the import stopped writing; one sent before may still reach the
+    // DROP: it is tried again.
+    gate.end();
     let mut last = None;
     for _ in 0..3 {
         match exec(conn, &drop).await {
@@ -1059,38 +1129,31 @@ async fn import_into(
     if let Some(create) = plan.create.as_deref().filter(|_| d.transactional_ddl())
         && let Err(e) = exec(conn, create).await
     {
-        let _ = exec(conn, "ROLLBACK").await;
-        return Err(ImportFailed::Db(e));
+        let stopped = roll_back(conn, gate).await;
+        return Err(if stopped { ImportFailed::Cancelled } else { ImportFailed::Db(e) });
     }
     let mut counts = Counts::default();
     let mut rx = batches(plan);
     let outcome: Result<(), ImportFailed> = async {
-        while let Some(batch) = rx.recv().await {
+        loop {
+            let batch = next_batch(&mut rx).await;
             if gate.cancelled() {
                 return Err(ImportFailed::Cancelled);
             }
-            let batch = batch?;
+            let Some(batch) = batch? else { break };
             let rows: Vec<Row> = batch.rows.iter().map(|(_, _, v)| v.clone()).collect();
-            let existing: Vec<usize> = if key.is_empty() {
-                Vec::new()
+            let split = if key.is_empty() {
+                Split { existing: Vec::new(), new: (0..rows.len()).collect(), updating: Vec::new() }
             } else {
                 let keys: Vec<Row> = rows.iter().map(|r| plan.key.iter().map(|i| r.get(*i).cloned().flatten()).collect()).collect();
                 let found = exec(conn, &preselect_keys(d, &plan.table, &key, &keys).map_err(sql_failed)?).await;
                 let found =
                     found.map_err(|e| ImportFailed::Server { row: None, line: None, rows: span(&batch), column: None, error: Box::new(e) })?;
-                let mut existing: Vec<usize> =
-                    found.rows.iter().filter_map(|r| r.first().cloned().flatten()).filter_map(|n| n.parse::<usize>().ok()).collect();
-                // A key the batch holds twice: its later row meets the earlier one as a row already
-                // there, as it would in a later batch (a key with a NULL equals no other).
-                let mut seen = std::collections::HashSet::new();
-                for (i, k) in keys.iter().enumerate() {
-                    if k.iter().all(Option::is_some) && !seen.insert(k) && !existing.contains(&i) {
-                        existing.push(i);
-                    }
-                }
-                existing.sort_unstable();
-                existing
+                let found: Vec<(usize, Row)> =
+                    found.rows.iter().filter_map(|r| Some((r.first()?.as_deref()?.parse::<usize>().ok()?, r.get(1..)?.to_vec()))).collect();
+                split(&keys, &found, plan.same_key == SameKey::Update)
             };
+            let existing = &split.existing;
             if plan.same_key == SameKey::Stop
                 && let Some(first) = existing.first().and_then(|i| batch.rows.get(*i))
             {
@@ -1098,21 +1161,10 @@ async fn import_into(
                 let key = plan.key.iter().filter_map(|i| Some((columns.get(*i)?.name.clone(), values.get(*i).cloned().flatten()))).collect();
                 return Err(ImportFailed::SameKey { row: first.0, line: first.1, key });
             }
-            let new: Vec<Row> = rows.iter().enumerate().filter(|(i, _)| !existing.contains(i)).map(|(_, r)| r.clone()).collect();
+            let new: Vec<Row> = split.new.iter().filter_map(|i| rows.get(*i).cloned()).collect();
             let mut statements = Vec::new();
-            // `update`: one row per key, the file's last; an earlier row for that key is skipped.
-            let mut superseded = 0u64;
-            let mut updating: Vec<usize> = Vec::new();
-            if plan.same_key == SameKey::Update {
-                let key_of = |i: usize| -> Row { plan.key.iter().map(|k| rows.get(i).and_then(|r| r.get(*k)).cloned().flatten()).collect() };
-                for (n, i) in existing.iter().enumerate() {
-                    if existing.get(n + 1..).is_some_and(|later| later.iter().any(|j| key_of(*j) == key_of(*i))) {
-                        superseded = superseded.saturating_add(1);
-                    } else {
-                        updating.push(*i);
-                    }
-                }
-            }
+            // An UPDATE of one row per key, the file's last: the rows before it are written over.
+            let updating = &split.updating;
             if !new.is_empty() {
                 statements.push(insert_rows(d, &plan.table, &columns, &new).map_err(sql_failed)?);
             }
@@ -1137,11 +1189,19 @@ async fn import_into(
             // keys the server calls equal although the file writes them differently (`1`, `01`;
             // on MySQL `a` and `A `) meet as one key wherever the batches end.
             let guarded = !key.is_empty() && !statements.is_empty();
+            // A stop is looked at before each statement: a cancel request that came between two
+            // statements found none to stop.
+            if gate.cancelled() {
+                return Err(ImportFailed::Cancelled);
+            }
             if guarded {
                 exec(conn, "SAVEPOINT dbee_batch").await.map_err(ImportFailed::Db)?;
             }
             let mut refused = None;
             for s in &statements {
+                if gate.cancelled() {
+                    return Err(ImportFailed::Cancelled);
+                }
                 if let Err(e) = exec(conn, s).await {
                     refused = Some(e);
                     break;
@@ -1157,7 +1217,7 @@ async fn import_into(
                 }
                 if !guarded {
                     let _ = exec(conn, "ROLLBACK").await;
-                    return Err(replay(conn, plan, &batch, &existing, e).await);
+                    return Err(replay(conn, plan, &batch, existing, e).await);
                 }
                 exec(conn, "ROLLBACK TO SAVEPOINT dbee_batch").await.map_err(ImportFailed::Db)?;
                 let one = row_by_row(conn, plan, &batch, gate).await?;
@@ -1175,10 +1235,8 @@ async fn import_into(
             let e = u64::try_from(existing.len()).unwrap_or(u64::MAX);
             counts.inserted = counts.inserted.saturating_add(n.saturating_sub(e));
             match plan.same_key {
-                SameKey::Update => {
-                    counts.updated = counts.updated.saturating_add(e.saturating_sub(superseded));
-                    counts.skipped = counts.skipped.saturating_add(superseded);
-                }
+                // Each held row counts as written, as it would be a row at a time.
+                SameKey::Update => counts.updated = counts.updated.saturating_add(e),
                 SameKey::Skip | SameKey::Stop => counts.skipped = counts.skipped.saturating_add(e),
             }
             progress.rows.fetch_add(n, Ordering::Relaxed);
@@ -1187,24 +1245,67 @@ async fn import_into(
     }
     .await;
     if let Err(failed) = outcome {
-        let _ = exec(conn, "ROLLBACK").await;
-        return Err(if gate.cancelled() { ImportFailed::Cancelled } else { failed });
+        let stopped = roll_back(conn, gate).await;
+        return Err(if stopped { ImportFailed::Cancelled } else { failed });
     }
     for c in sequences {
         if let Some(catch_up) = sequence_catch_up(d, &plan.table, c).map_err(sql_failed)?
             && let Err(e) = exec(conn, &catch_up).await
         {
-            let _ = exec(conn, "ROLLBACK").await;
-            return Err(ImportFailed::Db(e));
+            let stopped = roll_back(conn, gate).await;
+            return Err(if stopped { ImportFailed::Cancelled } else { ImportFailed::Db(e) });
         }
     }
     if !gate.commit() {
-        let _ = exec(conn, "ROLLBACK").await;
+        roll_back(conn, gate).await;
         return Err(ImportFailed::Cancelled);
     }
     progress.set_step(Some(Step::Committing));
-    exec(conn, "COMMIT").await.map_err(ImportFailed::Db)?;
-    Ok((counts, warnings))
+    match exec(conn, "COMMIT").await {
+        Ok(_) => Ok((counts, warnings)),
+        // The server answered: a COMMIT it refused rolled the transaction back.
+        Err(e @ DbError::Server(_)) => Err(ImportFailed::Db(e)),
+        Err(e) => Err(ImportFailed::CommitUnknown(e)),
+    }
+}
+
+/// How the rows of one batch go: `existing` (ascending) are the rows whose key the table holds or
+/// an earlier row of the batch has; `new` the others; `updating` the existing rows an UPDATE
+/// writes: of the rows of one key, the file's last.
+struct Split {
+    existing: Vec<usize>,
+    new: Vec<usize>,
+    updating: Vec<usize>,
+}
+
+/// The [`Split`] of a batch whose rows have the key values `keys`, as the file writes them.
+/// `found` holds each row (its number in the batch) whose key the table holds, with that key as
+/// the table stores it: rows the file writes apart (`01`, `1`) are of one key when they meet one
+/// stored row. A key the batch holds twice and the table does not is one key when the file writes
+/// it the same; a key with a NULL equals no other.
+fn split(keys: &[Row], found: &[(usize, Row)], update: bool) -> Split {
+    let mut stored: Vec<Option<&Row>> = vec![None; keys.len()];
+    for (n, k) in found {
+        if let Some(s) = stored.get_mut(*n) {
+            *s = Some(k);
+        }
+    }
+    // Each row's key: as the table stores it (`true`), or as the file writes it.
+    let key_of = |i: usize| stored.get(i).copied().flatten().map(|s| (true, s)).or_else(|| keys.get(i).map(|k| (false, k)));
+    let mut seen = std::collections::HashSet::new();
+    let mut last = std::collections::HashMap::new();
+    let (mut existing, mut new) = (Vec::new(), Vec::new());
+    for (i, k) in keys.iter().enumerate() {
+        let again = k.iter().all(Option::is_some) && !seen.insert(k);
+        if stored.get(i).copied().flatten().is_some() || again {
+            existing.push(i);
+            last.insert(key_of(i), i);
+        } else {
+            new.push(i);
+        }
+    }
+    let updating = if update { existing.iter().copied().filter(|i| last.get(&key_of(*i)) == Some(i)).collect() } else { Vec::new() };
+    Split { existing, new, updating }
 }
 
 /// The first and last record of a batch.

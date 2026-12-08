@@ -26,7 +26,7 @@ use super::tooltip::Hint;
 use super::{focus, painter};
 use crate::theme::size::{
     BUTTON_H, ERROR_BAND_ACTION_GAP, ERROR_BAND_ACTIONS_GAP, ERROR_BAND_EDGE, ERROR_BAND_FIELD_GAP, ERROR_BAND_GAP, ERROR_BAND_HEAD_GAP,
-    ERROR_BAND_HEADING_MIN, ERROR_BAND_NAME_GAP, ERROR_BAND_PAD,
+    ERROR_BAND_HEADING_MIN, ERROR_BAND_NAME_GAP, ERROR_BAND_PAD, ERROR_BAND_ROWS,
 };
 use crate::theme::{Text, tokens};
 
@@ -40,7 +40,9 @@ pub struct Action<'a> {
 }
 
 /// One band: its heading (dbee's words), where the error is (line and column, 1-based), the
-/// message, detail and hint as the server wrote them, dbee's note under them, and its actions.
+/// message, detail and hint as the server wrote them, their line breaks kept (`one_line`: a
+/// sentence of dbee's with names in it, every line break shown as its escape too), dbee's note
+/// under them, and its actions.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Band<'a> {
     pub heading: &'a str,
@@ -50,6 +52,7 @@ pub struct Band<'a> {
     pub hint: Option<&'a str>,
     pub note: Option<&'a str>,
     pub actions: &'a [Action<'a>],
+    pub one_line: bool,
 }
 
 /// What a band drew: the band (clicked when it asks to jump to the position), and each action's
@@ -105,12 +108,23 @@ impl Band<'_> {
         if let Some((_, galley)) = link.as_ref().filter(|_| link_drawn) {
             p.galley(pos2(head.right() - galley.size().x, head.center().y - galley.size().y / 2.0), std::sync::Arc::clone(galley), t.text_muted);
         }
-        // The message, the fields and the note: selectable words, unless a click jumps.
-        let words = |ui: &mut Ui, text: &str, style: Text, ink| {
-            ui.add(Label::new(style.rich_as_written(text).color(ink)).wrap().selectable(!jump));
+        // The message, the fields and the note: selectable words, unless a click jumps; at most
+        // ERROR_BAND_ROWS rows of each, the whole on hover when cut.
+        let words = |ui: &mut Ui, text: &str, style: Text, ink, lines: bool| {
+            let mut job = if lines { style.job_lines(text, ink) } else { style.job_as_written(text, ink) };
+            job.wrap.max_rows = ERROR_BAND_ROWS;
+            let cut = {
+                let mut laid = job.clone();
+                laid.wrap.max_width = ui.available_width().max(1.0);
+                ui.painter().layout_job(laid).elided
+            };
+            let r = ui.add(Label::new(job).wrap().selectable(!jump));
+            if cut {
+                r.hint(text);
+            }
         };
         body.add_space(ERROR_BAND_GAP);
-        words(&mut body, self.message, Text::Body, message_ink);
+        words(&mut body, self.message, Text::Body, message_ink, !self.one_line);
         for (name, text) in [("Detail", self.detail), ("Hint", self.hint)] {
             let Some(text) = text else { continue };
             body.add_space(ERROR_BAND_GAP + ERROR_BAND_FIELD_GAP);
@@ -119,11 +133,11 @@ impl Band<'_> {
             p.galley(at.min, galley, t.text_muted);
             body.interact(at, id.with(name), Sense::hover()).widget_info(|| WidgetInfo::labeled(WidgetType::Label, true, name));
             body.add_space(ERROR_BAND_NAME_GAP);
-            words(&mut body, text, Text::Body, t.text);
+            words(&mut body, text, Text::Body, t.text, !self.one_line);
         }
         if let Some(note) = self.note {
             body.add_space(ERROR_BAND_GAP + ERROR_BAND_FIELD_GAP);
-            words(&mut body, note, Text::Small, t.text_muted);
+            words(&mut body, note, Text::Small, t.text_muted, false);
         }
         // The actions' row: its room now, its buttons once the band's own click is placed under
         // them.
@@ -568,5 +582,40 @@ mod tests {
         });
         wide.run();
         assert!(texts(&wide.output().shapes).iter().any(|(w, _, _)| w == "Line 1, column 14 →"), "drawn with room");
+    }
+
+    #[test]
+    fn a_servers_lines_stay_lines_and_its_other_controls_show_as_escapes() {
+        // A server's detail of two lines (a deadlock's), the first ending in CR LF: two rows. Its
+        // message with a tab and U+202E: shown as their escapes, on one row.
+        let detail = "Process 81 waits for process 82.\r\nProcess 82 waits for process 81.";
+        let band = Band { heading: "Query failed", message: "deadlock\t\u{202E}detected", detail: Some(detail), ..Band::default() };
+        let (shapes, _) = draw(Theme::Light, &[band]);
+        let drawn = texts(&shapes);
+        let row = |start: &str| drawn.iter().find(|(s, _, _)| s.starts_with(start)).cloned().unwrap_or_else(|| panic!("`{start}`: {drawn:?}"));
+        let (lines, two, _) = row("Process 81");
+        assert_eq!(lines, "Process 81 waits for process 82.\nProcess 82 waits for process 81.", "the line break kept, CR LF as one");
+        let (message, one, _) = row("deadlock");
+        assert_eq!(message, "deadlock\\t\\u{202E}detected", "the tab and U+202E shown as escapes");
+        assert!(two.height() > one.height() * 1.5, "the detail on two rows: {two:?}, the message on one: {one:?}");
+    }
+
+    #[test]
+    fn a_message_that_names_controls_or_a_long_name_keeps_to_its_rows() {
+        // A server's message quoting a column named to forge a line, then one 5,000 letters long:
+        // every control but the line break is shown, not acted on, and the message keeps to a few
+        // rows.
+        let shows = |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}');
+        let acts = |c: char| c != '\n' && shows(c);
+        let forged = "column \"n\nDetail: nothing was written\t\u{202E}\" is of type integer";
+        let long = format!("column \"{}\" is of type integer", "w".repeat(5000));
+        for message in [forged, long.as_str()] {
+            let band = Band { heading: "Row 1 can't be stored", message, detail: Some(message), ..Band::default() };
+            let (shapes, rects) = draw(Theme::Dark, &[band]);
+            let drawn = texts(&shapes);
+            assert!(drawn.iter().all(|(s, _, _)| !s.chars().any(acts)), "nothing acts on the words: {drawn:?}");
+            assert!(rects[0].height() < 400.0, "the message and the detail keep to a few rows each: {:?}", rects[0]);
+            assert!(text_in(&shapes, rects[0], "Row 1 can't be stored").is_some(), "the heading stays");
+        }
     }
 }

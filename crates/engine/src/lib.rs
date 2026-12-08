@@ -641,7 +641,7 @@ impl Session {
     /// A JSON summary for agents and tests (`document.inspect`): the screen, the database types
     /// the session can open (`kinds`, their ids), the active tab's connection and every open one,
     /// the tabs and the active one in detail (`query`, `table` or `import`), the update's state, the running jobs, and M4's
-    /// transfers (`transfers`, `lastTransfer`, `tools` per connection, `leftovers`). Never contains a
+    /// transfers (`transfers`, `lastTransfer`, `tools` per connection). Never contains a
     /// secret.
     pub fn inspect(&self) -> Json {
         let st = &self.state;
@@ -679,7 +679,6 @@ impl Session {
             "transfers": st.transfers.iter().map(transfers::Transfer::summary).collect::<Vec<_>>(),
             "lastTransfer": st.last_transfer,
             "tools": st.tools.iter().map(|(c, t)| json!({ "connection": c, "tools": t })).collect::<Vec<_>>(),
-            "leftovers": st.leftovers,
         })
     }
 
@@ -757,9 +756,6 @@ impl Session {
     /// are not known.
     fn job_ended(&mut self, job: JobId) {
         for c in &mut self.state.connections {
-            if c.replacing.as_ref().is_some_and(|(replace, _)| *replace == job) {
-                c.replacing = None;
-            }
             if c.query_run.as_ref().is_some_and(|run| run.job == job) {
                 c.query_run = None;
                 c.query_database.known = false;

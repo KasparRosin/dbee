@@ -13,9 +13,8 @@
 //! [`TransferError`], [`Warning`]), so a screen drawn from a fake draws the real command's shapes.
 //!
 //! A fake transfer is listed in `State::transfers` while it runs: its rows, bytes and items grow
-//! evenly over `ms`, then it takes its last steps (`step`, in order; by default `committing`, or
-//! `swapping` for a MySQL-family replace) for `stepMs` each. While committing a cancel does
-//! nothing; at any other time it shows STOPPING (with `undoing` where the real one undoes) for
+//! evenly over `ms`, then it takes its last steps (`step`, in order; by default `committing`) for
+//! `stepMs` each. While committing a cancel does nothing; at any other time it shows STOPPING for
 //! `stopMs` and ends `cancelled`. An export writes a small file at the end, and
 //! asks `needsConfirm` `overwriteFile(s)` before replacing one, as the real one will.
 
@@ -31,8 +30,8 @@ use serde_json::{Map, json};
 
 use super::{Failed, Progress, ServerError, Started, Step, TransferError, TransferFrom, TransferKind, Warning, WarningCode, Words};
 use crate::cmd::database::{
-    Cause, DatabaseError, Dependent, DumpKind, DumpSource, FileFacts, ForeignKeyFails, FormatFit, Gone, LeftOut, Leftover, Lost, MadeBy,
-    ObjectCounts, OnTable, Refusal, Replaced, Replaces, ToolChosen, ToolFailed, ToolFound, ToolNeed, ToolState, Versions, gone_words,
+    Cause, DatabaseError, DumpKind, DumpSource, FileFacts, FormatFit, MadeBy, ObjectCounts, Refusal, ToolChosen, ToolFailed, ToolFound, ToolNeed,
+    ToolState, Versions,
 };
 use crate::cmd::import::{
     CellProblem, DateOrder, Decimal, EncodingFound, FileColumn, FileFormat, Formats, ImportDraft, ImportInto, Mapping, NewColumn, NewTable, Scan,
@@ -47,7 +46,7 @@ pub(crate) const SPECS: &[CommandSpec] = &[CommandSpec {
     label: "Fake Transfers (test)",
     menu: &[],
     shortcut: None,
-    params: "{ms? = 3000, rows? = 48210, total?: n | null, items?, object?, step?: \"committing\" | \"swapping\" | \"undoing\" | \"cleaning\" | [step] | null, stepMs? = 800, stopStep?: \"undoing\" | \"cleaning\" | null, stopMs? = 1000, previewMs? = 150, fail?: {code, afterMs?, known?, object?, count?, serverCode?, why?, leftTable?}, warnings?: [\"sequenceNotAdvanced\" | \"contentlessFullText\" | \"settingDropped\" | \"routineGrantsNotKept\" | \"foreignKeyDamagedBefore\" | \"viewBrokenBefore\"], preview?: \"table\" | \"newTable\" | \"notUtf8\" | \"cut\" | \"problems\" | \"needsValue\" | ImportDraft, tools?: \"found\" | \"missing\" | \"sandboxed\" | \"refused\" | \"picked\", facts?: \"plain\" | \"archive\" | \"dataOnly\" | \"compressed\" | \"incomplete\" | \"mismatch\" | \"olderTarget\" | \"replaceRefused\" | \"rowsRefused\", dialogs?: {<dialog name>: {<data key>: value}}, leftover?: target}",
+    params: "{ms? = 3000, rows? = 48210, total?: n | null, items?, object?, step?: \"committing\" | \"cleaning\" | [step] | null, stepMs? = 800, stopStep?: \"cleaning\" | null, stopMs? = 1000, previewMs? = 150, fail?: {code, afterMs?, known?, object?, serverCode?, why?, leftTable?}, warnings?: [\"sequenceNotAdvanced\" | \"contentlessFullText\" | \"settingDropped\" | \"routineGrantsNotKept\"], preview?: \"table\" | \"newTable\" | \"notUtf8\" | \"cut\" | \"problems\" | \"needsValue\" | ImportDraft, tools?: \"found\" | \"missing\" | \"sandboxed\" | \"refused\" | \"picked\", facts?: \"plain\" | \"archive\" | \"dataOnly\" | \"compressed\" | \"incomplete\" | \"mismatch\" | \"olderTarget\", dialogs?: {<dialog name>: {<data key>: value}}}",
     enabled: cmd::always,
     run: arm,
     journal: false,
@@ -77,17 +76,15 @@ const FAKED: &[&str] = &[
     "database.inspectFile",
     "database.findTools",
     "database.setTool",
-    "database.undoInterrupted",
 ];
 
-/// The codes `fail` takes. The first six answer at once when no `afterMs` is given, as the real
+/// The codes `fail` takes. The first five answer at once when no `afterMs` is given, as the real
 /// commands refuse them before any job; the rest end the job.
 const FAIL_CODES: &[&str] = &[
     "toolMissing",
     "toolRefused",
     "badMapping",
     "noColumns",
-    "replaceRunning",
     "fileChanged",
     "server",
     "connectionLost",
@@ -99,10 +96,8 @@ const FAIL_CODES: &[&str] = &[
     "dumpMismatch",
     "dumpRefused",
     "dumpIncomplete",
-    "replaceRefused",
-    "foreignKeyFails",
 ];
-const AT_ONCE: usize = 6;
+const AT_ONCE: usize = 5;
 
 const KNOWN: &[Cause] = &[
     Cause::ConnectionLost,
@@ -121,7 +116,7 @@ const KNOWN: &[Cause] = &[
 
 const PREVIEWS: &[&str] = &["table", "newTable", "notUtf8", "cut", "problems", "needsValue"];
 const TOOLS: &[&str] = &["found", "missing", "unknownSystem", "noVersion", "sandboxed", "refused", "picked", "notTrusted", "notAnswered"];
-const FACTS: &[&str] = &["plain", "archive", "dataOnly", "compressed", "incomplete", "mismatch", "olderTarget", "replaceRefused", "rowsRefused"];
+const FACTS: &[&str] = &["plain", "archive", "dataOnly", "compressed", "incomplete", "mismatch", "olderTarget"];
 
 /// A session's fakes, once `test.fakeTransfer` armed them.
 #[derive(Clone, Debug, Default)]
@@ -129,8 +124,6 @@ pub(crate) struct Fakes {
     settings: Settings,
     /// The last preview's `seq`.
     seq: u64,
-    /// Leftover journals made so far.
-    journals: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -155,7 +148,6 @@ struct Settings {
     tools: String,
     facts: Option<String>,
     dialogs: Map<String, Json>,
-    leftover: Option<String>,
 }
 
 impl Default for Settings {
@@ -177,7 +169,6 @@ impl Default for Settings {
             tools: "found".into(),
             facts: None,
             dialogs: Map::new(),
-            leftover: None,
         }
     }
 }
@@ -196,7 +187,6 @@ struct Fail {
     /// `None`: the default; `Some(None)`: none.
     known: Option<Option<Cause>>,
     object: Option<Option<String>>,
-    count: usize,
     server_code: Option<String>,
     why: Option<String>,
     /// `schema.importNewTable`: the new table could not be dropped again (`data.leftTable`).
@@ -227,8 +217,8 @@ fn opt_step(params: &Json, key: &str, choices: &[Step]) -> Result<Option<Option<
 
 /// `step`: a step, a list of them taken in order, or `null` for none; absent is `None`.
 fn opt_steps(params: &Json) -> Result<Option<Vec<Step>>, EngineError> {
-    let refused = || bad("`step` must be committing, swapping, undoing or cleaning, a list of them, or null");
-    let one = |v: &Json| v.as_str().and_then(Step::parse).ok_or_else(refused);
+    let refused = || bad("`step` must be committing or cleaning, a list of them, or null");
+    let one = |v: &Json| v.as_str().and_then(Step::parse).filter(|s| matches!(s, Step::Committing | Step::Cleaning)).ok_or_else(refused);
     match params.get("step") {
         None => Ok(None),
         Some(Json::Null) => Ok(Some(Vec::new())),
@@ -264,16 +254,11 @@ fn fail_of(v: &Json) -> Result<Fail, EngineError> {
         Some(Json::String(s)) => Some(Some(s.clone())),
         Some(_) => return Err(bad("`fail.object` must be text or null")),
     };
-    let count = p::opt_usize(v, "count")?.unwrap_or(1);
-    if !(1..=1000).contains(&count) {
-        return Err(bad("`fail.count` must be 1 to 1000"));
-    }
     Ok(Fail {
         code,
         after_ms: p::opt_usize(v, "afterMs")?.map(|_| ms(v, "afterMs", 0)).transpose()?,
         known: v.get("known").map(known_of).transpose()?,
         object,
-        count,
         server_code: p::opt_str(v, "serverCode")?.map(str::to_owned),
         why: p::opt_str(v, "why")?.map(str::to_owned),
         left_table: p::bool_or(v, "leftTable", false)?,
@@ -327,7 +312,7 @@ fn settings_of(params: &Json) -> Result<Settings, EngineError> {
         object: p::opt_str(params, "object")?.map(str::to_owned),
         step: opt_steps(params)?,
         step_ms: ms(params, "stepMs", d.step_ms)?,
-        stop_step: opt_step(params, "stopStep", &[Step::Undoing, Step::Cleaning])?,
+        stop_step: opt_step(params, "stopStep", &[Step::Cleaning])?,
         stop_ms: ms(params, "stopMs", d.stop_ms)?,
         preview_ms: ms(params, "previewMs", d.preview_ms)?,
         fail: params.get("fail").filter(|f| !f.is_null()).map(fail_of).transpose()?,
@@ -336,39 +321,22 @@ fn settings_of(params: &Json) -> Result<Settings, EngineError> {
         tools: one_of(params, "tools", TOOLS)?.unwrap_or(d.tools),
         facts: one_of(params, "facts", FACTS)?,
         dialogs,
-        leftover: p::opt_str(params, "leftover")?.map(str::to_owned),
     })
 }
 
 /// `test.fakeTransfer`: arms the session's fakes with these settings, replacing the last ones.
-/// `leftover` also lists an interrupted replace of that target on the active connection now (and on
-/// every connect, until undone). Answers the settings in force.
+/// Answers the settings in force.
 fn arm(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
     let settings = settings_of(params)?;
     let mut fakes = s.fakes.take().unwrap_or_default();
     fakes.settings = settings;
     s.fakes = Some(fakes);
-    if let Some(id) = s.state.connection(Which::Active).map(|c| c.id) {
-        after_connect(s, id);
-    }
     let st = s.fakes.as_ref().map(|f| f.settings.clone()).unwrap_or_default();
     let mut answer = params.as_object().cloned().unwrap_or_default();
     for (key, v) in [("ms", st.ms), ("rows", st.rows), ("stepMs", st.step_ms), ("stopMs", st.stop_ms), ("previewMs", st.preview_ms)] {
         answer.insert(key.into(), json!(v));
     }
     Ok(Outcome::Done(Json::Object(answer)))
-}
-
-/// After connection `id` connected: the armed leftover is listed on it.
-pub(crate) fn after_connect(s: &mut Session, id: ConnectionId) {
-    let Some(fakes) = s.fakes.as_mut() else { return };
-    let Some(target) = fakes.settings.leftover.clone() else { return };
-    if s.state.leftovers.iter().any(|l| l.connection == id && l.target == target) {
-        return;
-    }
-    fakes.journals = fakes.journals.saturating_add(1);
-    let journal = format!("fake{:04}", fakes.journals);
-    s.state.leftovers.push(Leftover { connection: id, journal, target });
 }
 
 // ---- the hook in `Session::execute` ---------------------------------------------------------------
@@ -413,7 +381,6 @@ fn run(s: &mut Session, id: &'static str, params: &Json) -> Result<Outcome, Engi
         "database.inspectFile" => inspect_file(s, params, st),
         "database.findTools" => find_tools(s, params, st),
         "database.setTool" => Ok(Outcome::Done(json!({ "family": p::str(params, "family")?, "path": params.get("path") }))),
-        "database.undoInterrupted" => undo(s, params, st),
         _ => Err(cmd::comes_later()),
     }
 }
@@ -742,7 +709,7 @@ fn file_facts(case: &str, kind: DbKind, database: &str, restore: Option<ToolStat
     match case {
         "archive" => archive(),
         "olderTarget" => FileFacts { older_target: Some(Versions { file: "PostgreSQL 18".into(), server: "PostgreSQL 14".into() }), ..archive() },
-        "dataOnly" | "rowsRefused" => FileFacts { data_only: true, has_drops: false, has_owners: false, ..plain },
+        "dataOnly" => FileFacts { data_only: true, has_drops: false, has_owners: false, ..plain },
         "compressed" => FileFacts { compressed: true, ..plain },
         "incomplete" => FileFacts { complete: Some(false), ..plain },
         "mismatch" => {
@@ -758,105 +725,6 @@ fn file_facts(case: &str, kind: DbKind, database: &str, restore: Option<ToolStat
             }
         }
         _ => plain,
-    }
-}
-
-/// What a replace with the fake file would do, as the real `replaces` says it: of rows for a file
-/// of rows (`rowsRefused`: two foreign keys of other tables refuse it); else of the objects a whole dump makes (`replaceRefused`: an outside view refuses it;
-/// an archive with `tables` picked: those tables only, named in `picked`). The token is fixed:
-/// the fakes take any `confirmed`.
-fn fake_replaces(case: &str, data_only: bool, params: &Json) -> Replaces {
-    let token = "0f0f0f0f0f0f0f0f".to_owned();
-    let public = |n: &str| format!("public.{n}");
-    if data_only {
-        return Replaces {
-            schema: "public".into(),
-            tables: vec!["orders".into(), "customers".into()],
-            rows_of: vec![public("customers"), public("orders")],
-            triggers: vec![OnTable { table: public("orders"), name: "orders_stamp".into() }],
-            trigger_count: 1,
-            refused: (case == "rowsRefused").then(|| {
-                Vec::from(["invoices", "returns"].map(|t| Dependent {
-                    kind: "foreignKey".into(),
-                    schema: Some("public".into()),
-                    name: format!("{t}.{t}_order_id_fkey"),
-                    depends_on: public("orders"),
-                    change: None,
-                }))
-            }),
-            token,
-            ..Replaces::default()
-        };
-    }
-    let picked: Option<Vec<TableRef>> = params.get("tables").and_then(Json::as_array).filter(|_| case == "archive").map(|t| {
-        t.iter()
-            .filter_map(|x| Some(TableRef { schema: x.get("schema")?.as_str()?.to_owned(), name: x.get("table")?.as_str()?.to_owned() }))
-            .collect()
-    });
-    let tables: Vec<String> = match &picked {
-        Some(p) => p.iter().map(|t| format!("{}.{}", t.schema, t.name)).collect(),
-        None => ["customers", "invoices", "orders", "products"].map(public).to_vec(),
-    };
-    let mut objects = tables.clone();
-    if picked.is_none() {
-        objects.extend([public("orders_id_seq"), public("orders_pkey"), public("order_totals")]);
-    }
-    let refused = if case == "replaceRefused" {
-        vec![Dependent {
-            kind: "view".into(),
-            schema: Some("reports".into()),
-            name: "order_summary".into(),
-            depends_on: public("orders"),
-            change: None,
-        }]
-    } else {
-        Vec::new()
-    };
-    Replaces {
-        rows_of: tables.iter().filter(|t| !t.ends_with("invoices")).cloned().collect(),
-        triggers: vec![OnTable { table: public("orders"), name: "orders_stamp".into() }],
-        trigger_count: 1,
-        existed: Some(objects.iter().filter(|o| !o.ends_with("invoices")).cloned().collect()),
-        objects: Some(objects),
-        refused: Some(refused),
-        lost: Some(vec![
-            Lost {
-                kind: "table".into(),
-                object: public("orders"),
-                owner: "app_owner".into(),
-                grants: vec!["reporting SELECT".into(), "reporting UPDATE (status)".into()],
-                gives_back: Vec::new(),
-                message: "The replace makes public.orders again: it is made again owned by the importing account, not app_owner; its grants (reporting SELECT, reporting UPDATE (status)) are not made again.".into(),
-            },
-            Lost {
-                kind: "function".into(),
-                object: format!("{}(integer)", public("order_total")),
-                owner: "app_owner".into(),
-                grants: Vec::new(),
-                gives_back: vec!["PUBLIC EXECUTE".into()],
-                message: "The replace makes public.order_total(integer) again: it is made again owned by the importing account, not app_owner; the replace gives PUBLIC EXECUTE back: that right was revoked, and the function is made again with the server's default rights.".into(),
-            },
-        ]),
-        gone: Some(vec![
-            Gone {
-                kind: "comment".into(),
-                table: public("orders"),
-                name: None,
-                make_again: Some("COMMENT ON TABLE public.orders IS 'Orders as placed';".into()),
-                message: gone_words("comment", "public", "orders", ""),
-            },
-            Gone {
-                kind: "policy".into(),
-                table: public("orders"),
-                name: Some("orders_by_owner".into()),
-                make_again: Some("CREATE POLICY orders_by_owner ON public.orders AS PERMISSIVE FOR ALL TO PUBLIC USING ((owner = CURRENT_USER));".into()),
-                message: gone_words("policy", "public", "orders", "orders_by_owner"),
-            },
-        ]),
-        gone_count: Some(2),
-        picked,
-        token,
-        ..Replaces::default()
     }
 }
 
@@ -1050,39 +918,10 @@ fn failure_of(fail: &Fail, ctx: &Ctx) -> (EngineError, Option<(String, String)>)
             },
             "Line 12: the file changes the server's settings; nothing was imported.".into(),
         ),
-        "dumpIncomplete" => database(
+        _ => database(
             DatabaseError::DumpIncomplete { made_by: made_by(ctx.kind) },
             "The file ends early: it has no end mark, so it was cut; nothing was imported.".into(),
         ),
-        "replaceRefused" => {
-            let kinds = ["view", "rule", "policy", "trigger"];
-            let objects = (0..fail.count)
-                .map(|i| Dependent {
-                    kind: kinds.get(i % kinds.len()).copied().unwrap_or("view").into(),
-                    schema: Some("reporting".into()),
-                    name: format!("orders_summary_{}", i + 1),
-                    depends_on: "public.orders".into(),
-                    change: None,
-                })
-                .collect();
-            database(
-                DatabaseError::ReplaceRefused {
-                    objects,
-                    what_to_do: Words::new("dropOrInclude", "Drop them or put them in the file, then replace again."),
-                },
-                format!("{} object(s) outside the file depend on what it replaces; nothing was changed.", fail.count),
-            )
-        }
-        "foreignKeyFails" => database(
-            DatabaseError::ForeignKeyFails(ForeignKeyFails {
-                constraint: "invoices_order_id_fkey".into(),
-                table: "billing.invoices".into(),
-                references: "public.orders".into(),
-                sample: json!({ "order_id": 4182 }),
-            }),
-            "billing.invoices would point at orders the file does not have (invoices_order_id_fkey); nothing was changed.".into(),
-        ),
-        _ => database(DatabaseError::ReplaceRunning { target: ctx.database.clone() }, format!("Another dbee is replacing {} now.", ctx.database)),
     }
 }
 
@@ -1100,8 +939,6 @@ struct Plan {
     /// Bytes an export writes as it goes (its files are written at the end).
     bytes_out: u64,
     objects: Vec<String>,
-    /// The step it is in while it works (`undoing` for an undo).
-    during: Option<Step>,
     /// The steps after the work, in order.
     last: Vec<Step>,
     on_stop: Option<Step>,
@@ -1109,8 +946,6 @@ struct Plan {
     writes: Vec<(PathBuf, String)>,
     /// The result, without `job`, `ms` and `warnings`.
     result: Json,
-    /// What a success also changes.
-    then: Option<Box<dyn FnOnce(&mut Session) + Send>>,
     ctx: Ctx,
 }
 
@@ -1121,10 +956,9 @@ enum Ended {
 }
 
 fn start(s: &mut Session, id: &'static str, st: Settings, plan: Plan) -> Result<Outcome, EngineError> {
-    let Plan { kind, connection, from, file, total, bytes_total, items, bytes_out, objects, during, last, on_stop, writes, result, then, ctx } = plan;
+    let Plan { kind, connection, from, file, total, bytes_total, items, bytes_out, objects, last, on_stop, writes, result, ctx } = plan;
     let stop = Arc::new(Stop::default());
     let progress = Arc::new(Progress::new(total, bytes_total, items));
-    progress.set_step(during);
     let (job_stop, job_progress) = (Arc::clone(&stop), Arc::clone(&progress));
     let fail = st.fail.clone().filter(|f| !FAIL_CODES[..AT_ONCE].contains(&f.code) || f.after_ms.is_some());
     let fail_at = fail.as_ref().map(|f| f.after_ms.unwrap_or(st.ms / 2));
@@ -1217,12 +1051,7 @@ fn start(s: &mut Session, id: &'static str, st: Settings, plan: Plan) -> Result<
             },
         }
     };
-    let then = move |s: &mut Session| {
-        if let Some(then) = then {
-            then(s);
-        }
-    };
-    Ok(Outcome::Started(super::start(s, id, started, work, then)))
+    Ok(Outcome::Started(super::start(s, id, started, work, |_| {})))
 }
 
 /// Writes each file through a [`PartFile`]: the bytes written. The real
@@ -1278,15 +1107,8 @@ fn warning(code: WarningCode) -> Warning {
         WarningCode::ContentlessFullText => ("notes_fts", "notes_fts is a contentless full-text table: its text is not in the file."),
         WarningCode::SettingDropped => ("transaction_timeout", "SET transaction_timeout was left out: this server does not know it."),
         WarningCode::RoutineGrantsNotKept => ("app_db.refresh_totals", "The grants on app_db.refresh_totals were not kept: grant them again."),
-        WarningCode::ForeignKeyDamagedBefore => (
-            "billing.invoices_order_id_fkey",
-            "billing.invoices_order_id_fkey already had rows that reference nothing before the import; it was added again without checking them.",
-        ),
         WarningCode::ForeignKeyDamagedInFile => {
             ("main.child", "2 row(s) of the file's own tables reference nothing in the file (first: child → parent).")
-        }
-        WarningCode::ViewBrokenBefore => {
-            ("reporting.orders_summary", "reporting.orders_summary already failed before the import; it was left as it was.")
         }
         WarningCode::SettingNotCopied => ("lock_timeout", "The setting lock_timeout was not copied: the server refused it."),
         WarningCode::ColumnRenamed => ("id_2", "The result has the column id more than once: one of them is written as id_2."),
@@ -1386,12 +1208,10 @@ fn export_one(s: &mut Session, id: &'static str, params: &Json, st: Settings) ->
         items: None,
         bytes_out: st.rows.saturating_mul(24),
         objects: Vec::new(),
-        during: None,
         last: st.step.clone().unwrap_or_default(),
         on_stop: st.stop_step.unwrap_or(None),
         writes: vec![(path.clone(), text)],
         result: json!({ "path": path, "rows": st.rows, "bytes": null, "scope": scope }),
-        then: None,
         ctx: Ctx::of(s, id, params)?,
     };
     start(s, id, st, plan)
@@ -1418,12 +1238,10 @@ fn export_tables(s: &mut Session, params: &Json, st: Settings) -> Result<Outcome
         items: Some(st.items.unwrap_or(n)),
         bytes_out: st.rows.saturating_mul(24),
         objects: tables.iter().map(|t| format!("{schema}.{t}")).collect(),
-        during: None,
         last: st.step.clone().unwrap_or_default(),
         on_stop: st.stop_step.unwrap_or(None),
         writes: paths.iter().map(|p| (p.clone(), sample(&format))).collect(),
         result: json!({ "folder": folder, "files": files, "rows": st.rows, "bytes": null }),
-        then: None,
         ctx: Ctx::of(s, "schema.exportTables", params)?,
     };
     start(s, "schema.exportTables", st, plan)
@@ -1463,12 +1281,10 @@ fn import_table(s: &mut Session, id: &'static str, params: &Json, st: Settings) 
         items: None,
         bytes_out: 0,
         objects: Vec::new(),
-        during: None,
         last: st.step.clone().unwrap_or_else(|| vec![Step::Committing]),
         on_stop: st.stop_step.unwrap_or(None),
         writes: Vec::new(),
         result,
-        then: None,
         ctx: Ctx::of(s, id, params)?,
     };
     start(s, id, st, plan)
@@ -1790,12 +1606,10 @@ fn database_export(s: &mut Session, params: &Json, st: Settings) -> Result<Outco
         items: Some(items),
         bytes_out: st.rows.saturating_mul(24),
         objects: names,
-        during: None,
         last: st.step.clone().unwrap_or_default(),
         on_stop: st.stop_step.unwrap_or(Some(Step::Cleaning)),
         writes: vec![(path.clone(), text)],
         result: json!({ "path": path, "tables": items, "bytes": null, "tool": tool.and_then(|t| t.chosen) }),
-        then: None,
         ctx,
     };
     start(s, "database.export", st, plan)
@@ -1804,60 +1618,22 @@ fn database_export(s: &mut Session, params: &Json, st: Settings) -> Result<Outco
 fn database_import(s: &mut Session, params: &Json, st: Settings) -> Result<Outcome, EngineError> {
     let connection = cmd::needed_connection(s, params)?;
     let path = cmd::needed_path(s, params, "path")?;
-    let replace = p::opt_str(params, "into")? == Some("replace");
     let ctx = Ctx::of(s, "database.import", params)?;
     let tool = match ctx.kind {
         DbKind::Postgres if facts_case(&st, &path) == "archive" => tool_check(s, &st, Some(RESTORE))?.and_then(|t| t.chosen),
         _ => None,
     };
-    let mysql = matches!(ctx.kind, DbKind::MySql | DbKind::MariaDb);
     let name = p::opt_str(params, "name")?.unwrap_or("app_db_new").to_owned();
-    let mut result = json!({ "into": if replace { "replace" } else { "new" }, "tool": tool });
+    let mut result = json!({ "tool": tool });
     if let Some(m) = result.as_object_mut() {
         if ctx.kind == DbKind::Sqlite {
-            let file = match cmd::transfer_path(s, params, "file")? {
-                Some(f) if !replace => Some(f),
-                _ => s.state.connection(Which::Active).and_then(|c| c.config.file.clone()),
-            };
+            let file = cmd::transfer_path(s, params, "file")?.or_else(|| s.state.connection(Which::Active).and_then(|c| c.config.file.clone()));
             m.insert("file".into(), json!(file));
         } else {
-            m.insert("database".into(), json!(if replace { ctx.database.clone() } else { name.clone() }));
+            m.insert("database".into(), json!(name.clone()));
         }
-        let replaced = Replaced {
-            objects: ObjectCounts { tables: 12, views: 3, routines: 4, triggers: 2, events: u64::from(mysql) },
-            carried_foreign_keys: 2,
-            grants_kept: true,
-        };
-        let mut replaced = if replace { serde_json::to_value(replaced).unwrap_or_default() } else { Json::Null };
-        // The real engine's names beside the counts: what the file makes, what of it the database
-        // had, and the tables picked (`null` when none are).
-        if let Some(r) = replaced.as_object_mut() {
-            let schema = match ctx.kind {
-                DbKind::Sqlite => "main".to_owned(),
-                DbKind::Postgres => "public".to_owned(),
-                _ => ctx.database.clone(),
-            };
-            let named = |names: &[&str]| names.iter().map(|n| format!("{schema}.{n}")).collect::<Vec<_>>();
-            r.insert("objects".into(), json!(named(&["customers", "order_totals", "orders", "orders_2026"])));
-            r.insert("existed".into(), json!(named(&["customers", "orders", "orders_2026"])));
-            if ctx.kind == DbKind::Postgres {
-                r.insert("picked".into(), params.get("tables").filter(|t| t.is_array()).cloned().unwrap_or(Json::Null));
-            }
-        }
-        // A whole PostgreSQL replace names the partition's key copy it did not drop on its own.
-        if ctx.kind == DbKind::Postgres
-            && let Some(r) = replaced.as_object_mut()
-        {
-            let left =
-                LeftOut { kind: "constraint".into(), object: "public.orders_2026.orders_2026_pkey".into(), taken_with: "public.orders".into() };
-            r.insert("leftOut".into(), json!([left]));
-            let gone = fake_replaces("plain", false, &Json::Null).gone.unwrap_or_default();
-            r.insert("goneCount".into(), json!(gone.len()));
-            r.insert("gone".into(), json!(gone));
-        }
-        m.insert("replaced".into(), replaced);
-        // A pick into a new database names what it leaves out of a picked table.
-        if !replace && ctx.kind == DbKind::Postgres && params.get("tables").is_some_and(Json::is_array) {
+        // A pick names what it leaves out of a picked table.
+        if ctx.kind == DbKind::Postgres && params.get("tables").is_some_and(Json::is_array) {
             let left_out = json!({ "count": 1, "listed": [{
                 "kind": "policy", "schema": "public", "name": "orders by_customer",
                 "why": "it needs the table public.customers, which is not picked",
@@ -1869,19 +1645,17 @@ fn database_import(s: &mut Session, params: &Json, st: Settings) -> Result<Outco
     let plan = Plan {
         kind: TransferKind::DatabaseImport,
         connection,
-        from: TransferFrom::Database(Some(if replace { ctx.database.clone() } else { name })),
+        from: TransferFrom::Database(Some(name)),
         file: Some(path.clone()),
         total: None,
         bytes_total: Some(file_size(&path).unwrap_or(48 * 1024 * 1024)),
         items: None,
         bytes_out: 0,
         objects: statements.map(String::from).to_vec(),
-        during: None,
-        last: st.step.clone().unwrap_or_else(|| vec![if mysql && replace { Step::Swapping } else { Step::Committing }]),
-        on_stop: st.stop_step.unwrap_or((mysql && replace).then_some(Step::Undoing)),
+        last: st.step.clone().unwrap_or_else(|| vec![Step::Committing]),
+        on_stop: st.stop_step.flatten(),
         writes: Vec::new(),
         result,
-        then: None,
         ctx,
     };
     start(s, "database.import", st, plan)
@@ -1892,10 +1666,7 @@ fn inspect_file(s: &mut Session, params: &Json, st: Settings) -> Result<Outcome,
     let ctx = Ctx::of(s, "database.inspectFile", params)?;
     let restore = active_family(s).filter(|(f, _)| *f == ToolFamily::Postgres).map(|(f, version)| tool_state(&st.tools, f, &version, RESTORE));
     let case = facts_case(&st, &path);
-    let mut facts = file_facts(&case, ctx.kind, &ctx.database, restore);
-    if ctx.kind == DbKind::Postgres && facts.fits && facts.complete != Some(false) {
-        facts.replaces = Some(fake_replaces(&case, facts.data_only, params));
-    }
+    let facts = file_facts(&case, ctx.kind, &ctx.database, restore);
     let result = serde_json::to_value(&facts).map_err(|e| EngineError::Internal { id: "database.inspectFile".into(), msg: e.to_string() });
     Ok(quick(s, "database.inspectFile", result, None))
 }
@@ -1917,41 +1688,4 @@ fn find_tools(s: &mut Session, params: &Json, st: Settings) -> Result<Outcome, E
         }
     });
     Ok(quick(s, "database.findTools", result, Some(keep)))
-}
-
-fn undo(s: &mut Session, params: &Json, st: Settings) -> Result<Outcome, EngineError> {
-    let connection = cmd::needed_connection(s, params)?;
-    let journal = p::str(params, "journal")?.to_owned();
-    let target = s
-        .state
-        .leftovers
-        .iter()
-        .find(|l| l.connection == connection && l.journal == journal)
-        .map(|l| l.target.clone())
-        .ok_or_else(|| bad(format!("no interrupted replace with journal `{journal}` is listed on this connection")))?;
-    let then: Box<dyn FnOnce(&mut Session) + Send> = Box::new(move |s: &mut Session| {
-        s.state.leftovers.retain(|l| l.journal != journal);
-        if let Some(f) = s.fakes.as_mut() {
-            f.settings.leftover = None;
-        }
-    });
-    let plan = Plan {
-        kind: TransferKind::DatabaseImport,
-        connection,
-        from: TransferFrom::Database(Some(target.clone())),
-        file: None,
-        total: None,
-        bytes_total: None,
-        items: Some(st.items.unwrap_or(6)),
-        bytes_out: 0,
-        objects: ["renaming tables back", "dropping dbee_old_app_db"].map(String::from).to_vec(),
-        during: Some(Step::Undoing),
-        last: st.step.clone().unwrap_or_default(),
-        on_stop: Some(Step::Undoing),
-        writes: Vec::new(),
-        result: json!({ "journal": params["journal"], "target": target, "undone": true }),
-        then: Some(then),
-        ctx: Ctx::of(s, "database.undoInterrupted", params)?,
-    };
-    start(s, "database.undoInterrupted", st, plan)
 }
