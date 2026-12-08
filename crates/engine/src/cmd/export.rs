@@ -14,7 +14,7 @@
 //! takes the file's place only when every row is written. CSV takes `delimiter` and `header`; SQL
 //! takes `sqlTable`, the name the INSERTs write into (the table's own name when not given); JSON
 //! and JSON Lines take nothing. `schema.exportTables` writes several tables into one folder, one
-//! file each ([`table_files`]), all or nothing. `query.export` writes a complete result
+//! file each ([`table_files`]), each whole or not at all. `query.export` writes a complete result
 //! from the rows held, and runs a cut one again in full on a connection of its own, in a read-only
 //! transaction with the tab's session copied, when the statement only reads ([`RerunPlan`]);
 //! otherwise only the rows shown.
@@ -29,7 +29,7 @@ use dbee_core::{ColumnInfo, TableRef};
 use dbee_driver::transfer::{BATCH_ROWS, Progress, RowsMsg, RowsOut, StreamEnd};
 use dbee_driver::{DbError, PartFile, Purpose};
 use dbee_sql::filter::Condition;
-use dbee_sql::select::rows_sql;
+use dbee_sql::select::{rows_beside_sql, rows_sql};
 use dbee_transfer::export::{Ended, Format, Written, write_rows};
 use serde_json::json;
 
@@ -520,14 +520,15 @@ fn export_tables(s: &mut Session, params: &Json) -> Result<Outcome, EngineError>
     let delimiter = p::opt_str(params, "delimiter")?.unwrap_or(",");
     let csv = CsvOptions { delimiter: Delimiter::from_text(delimiter).unwrap_or_default(), header };
     let paths = table_files(&folder, &schema, &names, format)?;
+    let tables: Vec<TableRef> = names.iter().map(|name| TableRef { schema: schema.clone(), name: (*name).to_owned() }).collect();
     let mut work = Vec::with_capacity(names.len());
-    for (name, path) in names.iter().zip(paths) {
-        let table = TableRef { schema: schema.clone(), name: (*name).to_owned() };
-        let info = super::table::lookup(&catalog, &table)?;
-        let sql = rows_sql(dialect, info, &Condition::None, None).map_err(|e| bad(e.to_string()))?;
+    for ((i, table), path) in tables.iter().enumerate().zip(paths) {
+        let info = super::table::lookup(&catalog, table)?;
+        let others: Vec<TableRef> = tables.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, t)| t.clone()).collect();
+        let sql = rows_beside_sql(dialect, info, &others).map_err(|e| bad(e.to_string()))?;
         // SQL: each file writes into its own table's name.
-        let written = written_format(format, csv, dialect, name, info.columns.clone())?;
-        work.push(OneTable { table, path, sql, format: written });
+        let written = written_format(format, csv, dialect, &table.name, info.columns.clone())?;
+        work.push(OneTable { table: table.clone(), path, sql, format: written });
     }
     // Files there are replaced only when told: one question for all of them.
     let there: Vec<PathBuf> = work.iter().filter(|w| std::fs::symlink_metadata(&w.path).is_ok()).map(|w| w.path.clone()).collect();
@@ -583,10 +584,13 @@ struct SeveralTables {
     tables: Vec<OneTable>,
 }
 
-/// Several tables into one folder on one side connection, one after another, all or nothing:
-/// each file is written and closed as a part file, and only when every table is written do they
-/// all move into place. A failure or a cancel leaves no file of the export's, and the folder it
-/// made goes ([`MadeFolder`]). `first` is the first table's part file, made before the job.
+/// Several tables into one folder on one side connection, one after another. Each file is
+/// written beside its destination and renamed onto it when whole ([`PartFile`]): a file is whole
+/// or not written, and a file there is replaced only by that rename, never read, copied or
+/// linked. When a table fails or the export is stopped, the files written before it stay, and the
+/// error says which were written and which were not ([`with_written`]); the folder the export
+/// made goes when none was ([`MadeFolder`]). `first` is the first table's part file, made before
+/// the job.
 async fn export_several(
     open: impl Future<Output = Result<Arc<dyn dbee_driver::Connection>, crate::transfers::side::SideError>> + Send,
     job: SeveralTables,
@@ -595,72 +599,102 @@ async fn export_several(
     progress: Arc<Progress>,
 ) -> Result<Json, EngineError> {
     let SeveralTables { folder, made, force, there, allowed, tables } = job;
-    let parts = write_several(open, &tables, first, force, allowed.as_deref(), &stop, &progress).await?;
-    // A stop that came while the last table was written places nothing.
-    if stop.is_set() {
-        drop(parts);
-        return Err(cancelled());
-    }
-    // Every file this export replaces is kept aside first, so that a failure while the files move
-    // into place puts each back as it was.
-    let mut asides = Asides::default();
-    if force {
-        for t in &tables {
-            if there.contains(&t.path)
-                && let Err(e) = asides.keep(&t.path)
-            {
-                let left = asides.restore();
-                return Err(with_kept_aside(file_failed(&t.path, e.to_string()), left));
-            }
-        }
-    }
-    // Into place, each in turn. A file that is there now and was not at the start is another
-    // table's of this export on a folder that ignores case or Unicode normalisation (or a file
-    // someone made meanwhile): never replaced.
-    let mut placed: Vec<PathBuf> = Vec::with_capacity(parts.len());
-    let mut files = Vec::with_capacity(parts.len());
+    let mut files = Vec::with_capacity(tables.len());
     let mut warnings: Vec<Warning> = Vec::new();
     let (mut rows, mut bytes) = (0u64, 0u64);
-    let mut failed = None;
-    for ((part, w), t) in parts.into_iter().zip(&tables) {
-        let dest = part.destination().to_owned();
-        if !there.contains(&t.path) && std::fs::symlink_metadata(&dest).is_ok() {
-            failed = Some(file_failed(
-                &dest,
-                format!("another table of this export has the same file name here (`{}`): this folder does not tell their names apart", t.table.name),
-            ));
-            break;
-        }
-        match finish(part).await {
-            Ok(path) => placed.push(path),
-            Err(e) => {
-                failed = Some(e);
-                break;
+    let ended = async {
+        let conn = open.await.map_err(|e| db_failed(&e.into_db_error()))?;
+        let mut first = Some(first);
+        for t in &tables {
+            if stop.is_set() {
+                return Err(cancelled());
             }
-        }
-        rows = rows.saturating_add(w.rows);
-        bytes = bytes.saturating_add(w.bytes);
-        files.push(json!({ "table": t.table.name, "path": t.path, "rows": w.rows }));
-        warnings.extend(renamed(&w));
-    }
-    if let Some(e) = failed {
-        for path in placed {
-            if !asides.has(&path) {
-                let _ = std::fs::remove_file(path);
+            progress.set_object(Some(t.table.display()));
+            let part = match first.take() {
+                Some(part) => part,
+                None => PartFile::create(&t.path, force, allowed.as_deref()).map_err(|e| part_failed(&t.path, e))?,
+            };
+            let (part, w) = stream_into(&conn, &t.sql, part, t.format.clone(), &stop, Arc::clone(&progress), ReadIn::Plainly).await?;
+            // A stop that came while the table was written places nothing.
+            if stop.is_set() {
+                return Err(cancelled());
             }
+            // A file there now that was not at the start is another table's of this export on a
+            // folder that ignores case or Unicode normalisation (or a file someone made
+            // meanwhile): never replaced.
+            let dest = part.destination().to_owned();
+            if !there.contains(&t.path) && std::fs::symlink_metadata(&dest).is_ok() {
+                let why = format!(
+                    "another table of this export has the same file name here (`{}`): this folder does not tell their names apart",
+                    t.table.name
+                );
+                return Err(file_failed(&dest, why));
+            }
+            finish(part).await?;
+            rows = rows.saturating_add(w.rows);
+            bytes = bytes.saturating_add(w.bytes);
+            files.push(json!({ "table": t.table.name, "path": t.path, "rows": w.rows }));
+            warnings.extend(renamed(&w));
+            progress.items_done.fetch_add(1, std::sync::atomic::Ordering::Release);
         }
-        let left = asides.restore();
-        return Err(with_kept_aside(e, left));
+        Ok::<(), EngineError>(())
     }
-    asides.drop_all();
-    made.keep();
-    Ok(json!({ "folder": folder, "files": files, "rows": rows, "bytes": bytes, "warnings": warnings }))
+    .await;
+    progress.set_object(None);
+    match ended {
+        Ok(()) => {
+            made.keep();
+            Ok(json!({ "folder": folder, "files": files, "rows": rows, "bytes": bytes, "warnings": warnings }))
+        }
+        Err(e) => {
+            let done = files.len();
+            Err(with_written(e, files, tables.get(done..).unwrap_or_default()))
+        }
+    }
+}
+
+/// The files [`with_written`] names one by one; past them, how many more.
+const FILES_NAMED: usize = 5;
+
+/// `e` of a several-table export that ended early, saying which files were written (`written`,
+/// each `{table, path, rows}`) and which were not (`notWritten`, each `{table, path}`), in its
+/// data and its message. With no file written, `e` as it is.
+fn with_written(e: EngineError, written: Vec<Json>, not_written: &[OneTable]) -> EngineError {
+    let EngineError::Db { code, message, mut data } = e else { return e };
+    if written.is_empty() {
+        return EngineError::Db { code, message, data };
+    }
+    let named = |paths: Vec<&Path>| {
+        let more = paths.len().saturating_sub(FILES_NAMED);
+        let mut said: Vec<String> =
+            paths.iter().take(FILES_NAMED).map(|p| p.file_name().unwrap_or(p.as_os_str()).to_string_lossy().into_owned()).collect();
+        if more > 0 {
+            said.push(format!("and {more} more"));
+        }
+        said.join(", ")
+    };
+    let written_paths: Vec<&Path> = written.iter().filter_map(|f| f["path"].as_str()).map(Path::new).collect();
+    // A stop's own words say nothing was written.
+    let mut message = if code == "cancelled" { "Cancelled.".to_owned() } else { message };
+    message.push_str(&format!(" Written: {}.", named(written_paths)));
+    if !not_written.is_empty() {
+        message.push_str(&format!(" Not written: {}.", named(not_written.iter().map(|t| t.path.as_path()).collect())));
+    }
+    let not_written: Vec<Json> = not_written.iter().map(|t| json!({ "table": t.table.name, "path": t.path })).collect();
+    match data.as_object_mut() {
+        Some(fields) => {
+            fields.insert("written".into(), json!(written));
+            fields.insert("notWritten".into(), json!(not_written));
+        }
+        None => data = json!({ "written": written, "notWritten": not_written }),
+    }
+    EngineError::Db { code, message, data }
 }
 
 /// The folder a several-table export made, removed when the export does not finish, however it
 /// ends: a failure, a cancel, a stop when its connection closes, or its job dropped unfinished when
 /// dbee quits. The export's own part files in it go first (a writer thread may still hold one);
-/// a folder that holds anything else stays.
+/// a folder that holds anything else, a file the export wrote before it stopped too, stays.
 struct MadeFolder(Option<PathBuf>);
 
 impl MadeFolder {
@@ -685,187 +719,6 @@ impl Drop for MadeFolder {
         }
         let _ = std::fs::remove_dir(&folder);
     }
-}
-
-/// The file operations [`Asides`] makes, apart so that the tests can make each fail.
-#[derive(Clone, Copy)]
-struct FileOps {
-    link: fn(&Path, &Path) -> std::io::Result<()>,
-    copy: fn(&Path, &Path) -> std::io::Result<u64>,
-    rename: fn(&Path, &Path) -> std::io::Result<()>,
-}
-
-impl Default for FileOps {
-    fn default() -> FileOps {
-        FileOps { link: |from, to| std::fs::hard_link(from, to), copy: copy_new, rename: |from, to| std::fs::rename(from, to) }
-    }
-}
-
-/// `from` copied to `to`, a name no file has: a file there is never replaced (`AlreadyExists`).
-fn copy_new(from: &Path, to: &Path) -> std::io::Result<u64> {
-    let mut source = std::fs::File::open(from)?;
-    let mut made = std::fs::OpenOptions::new().write(true).create_new(true).open(to)?;
-    std::io::copy(&mut source, &mut made)
-}
-
-/// The files an export replaces, each kept under another name in its folder until the export is
-/// placed: a second link to the same file, or a copy where the file system has no links.
-#[derive(Default)]
-struct Asides {
-    kept: Vec<(PathBuf, PathBuf)>,
-    ops: FileOps,
-}
-
-impl Asides {
-    /// Keeps `path` aside, under the first kept name that is free. Neither the link nor the copy
-    /// replaces a file: one that appears at a name meanwhile stays, and the next name is tried.
-    fn keep(&mut self, path: &std::path::Path) -> std::io::Result<()> {
-        for aside in (0..ASIDE_TRIES).map(|n| aside_path(path, n)) {
-            if std::fs::symlink_metadata(&aside).is_ok() {
-                continue;
-            }
-            let linked = (self.ops.link)(path, &aside);
-            if linked.is_err() {
-                match (self.ops.copy)(path, &aside) {
-                    Ok(_) => {}
-                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                    Err(e) => {
-                        // A copy that stopped part way is not the user's file: it made the name.
-                        let _ = std::fs::remove_file(&aside);
-                        return Err(e);
-                    }
-                }
-            }
-            self.kept.push((path.to_owned(), aside));
-            return Ok(());
-        }
-        Err(std::io::Error::other("every name to keep it aside under is taken"))
-    }
-
-    fn has(&self, path: &std::path::Path) -> bool {
-        self.kept.iter().any(|(p, _)| p == path)
-    }
-
-    /// Each file back at its own name, as it was: each `(path, aside)` that could not be. A file
-    /// not replaced yet is still the one at its name (the kept name is a second link to it): a
-    /// rename between two links of one file does nothing and says it went well, so the kept name
-    /// is removed instead.
-    fn restore(&mut self) -> Vec<(PathBuf, PathBuf)> {
-        let rename = self.ops.rename;
-        self.kept
-            .drain(..)
-            .filter(|(path, aside)| if same_file(path, aside) { std::fs::remove_file(aside).is_err() } else { rename(aside, path).is_err() })
-            .collect()
-    }
-
-    /// The export is placed: the files it replaced go.
-    fn drop_all(&mut self) {
-        for (_, aside) in self.kept.drain(..) {
-            let _ = std::fs::remove_file(aside);
-        }
-    }
-}
-
-/// `e`, saying for each file that could not be put back where it is kept now (`data.keptAside`).
-fn with_kept_aside(e: EngineError, left: Vec<(PathBuf, PathBuf)>) -> EngineError {
-    let EngineError::Db { code, mut message, mut data } = e else { return e };
-    if left.is_empty() {
-        return EngineError::Db { code, message, data };
-    }
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    for (path, aside) in &left {
-        let (path_said, aside_said) = (crate::transfers::as_said(path, home.as_deref()), crate::transfers::as_said(aside, home.as_deref()));
-        message.push_str(&format!(" dbee could not put {path_said} back as it was: that file is now {aside_said}."));
-    }
-    let kept: Vec<Json> = left.iter().map(|(path, aside)| json!({ "path": path, "keptAs": aside })).collect();
-    match data.as_object_mut() {
-        Some(fields) => {
-            fields.insert("keptAside".into(), json!(kept));
-        }
-        None => data = json!({ "keptAside": kept }),
-    }
-    EngineError::Db { code, message, data }
-}
-
-/// The end of the name a file kept aside has.
-const ASIDE_END: &str = ".dbee-old";
-/// The names [`aside_path`] tries for one file.
-const ASIDE_TRIES: u64 = 1000;
-
-/// The name `path` is kept aside under while a forced export replaces it, beside it and not
-/// hidden: `<name>.dbee-old`, else `<name>.<n>.dbee-old` (`n` from 1) when that is taken. Should
-/// dbee end before the export finishes, a person finds the previous version next to the file;
-/// nothing reads it back. The name is cut so the whole fits [`NAME_BYTES`], at a character when
-/// it is UTF-8 text and at a byte otherwise.
-fn aside_path(path: &Path, n: u64) -> PathBuf {
-    let end = if n == 0 { ASIDE_END.to_owned() } else { format!(".{n}{ASIDE_END}") };
-    let mut name = cut_name(path.file_name().unwrap_or_default(), NAME_BYTES.saturating_sub(end.len()));
-    name.push(&end);
-    path.with_file_name(name)
-}
-
-/// `name` cut to at most `room` bytes.
-fn cut_name(name: &std::ffi::OsStr, room: usize) -> std::ffi::OsString {
-    let text = |t: &str| std::ffi::OsString::from(crate::view::cut(t, room));
-    if let Some(t) = name.to_str() {
-        return text(t);
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::ffi::{OsStrExt, OsStringExt};
-        let bytes = name.as_bytes();
-        std::ffi::OsString::from_vec(bytes.get(..room.min(bytes.len())).unwrap_or_default().to_vec())
-    }
-    #[cfg(not(unix))]
-    {
-        text(&name.to_string_lossy())
-    }
-}
-
-/// `a` and `b` are two names of one file (where the system says so: on Unix by device and inode).
-fn same_file(a: &Path, b: &Path) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        match (std::fs::symlink_metadata(a), std::fs::symlink_metadata(b)) {
-            (Ok(x), Ok(y)) => x.dev() == y.dev() && x.ino() == y.ino(),
-            _ => false,
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = (a, b);
-        false
-    }
-}
-
-/// Every table of `tables` written to its part file, closed: the parts and what each holds.
-async fn write_several(
-    open: impl Future<Output = Result<Arc<dyn dbee_driver::Connection>, crate::transfers::side::SideError>> + Send,
-    tables: &[OneTable],
-    first: PartFile,
-    force: bool,
-    allowed: Option<&[PathBuf]>,
-    stop: &Arc<Stop>,
-    progress: &Arc<Progress>,
-) -> Result<Vec<(PartFile, Written)>, EngineError> {
-    let conn = open.await.map_err(|e| db_failed(&e.into_db_error()))?;
-    let mut parts = Vec::with_capacity(tables.len());
-    let mut first = Some(first);
-    for t in tables {
-        if stop.is_set() {
-            return Err(cancelled());
-        }
-        progress.set_object(Some(t.table.display()));
-        let part = match first.take() {
-            Some(part) => part,
-            None => PartFile::create(&t.path, force, allowed).map_err(|e| part_failed(&t.path, e))?,
-        };
-        parts.push(stream_into(&conn, &t.sql, part, t.format.clone(), stop, Arc::clone(progress), ReadIn::Plainly).await?);
-        progress.items_done.fetch_add(1, std::sync::atomic::Ordering::Release);
-    }
-    progress.set_object(None);
-    Ok(parts)
 }
 
 /// The file `schema.exportTables` writes for `table` of `schema` into `folder`:
@@ -1146,7 +999,7 @@ fn statement_object(statement: &str) -> String {
 /// What the tab's session gives a re-run, as read when the export starts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Settings {
-    /// Postgres: the `SET`s of the session (`pg_settings`) and the role.
+    /// Postgres: the `SET`s of the session (`pg_settings`).
     Postgres,
     /// MySQL: the session variables that differ from the global ones, by thread.
     ByThread,
@@ -1564,6 +1417,13 @@ fn mysql_steps(rows: &[Vec<Option<String>>], d: dbee_sql::Dialect) -> Result<Vec
 /// MariaDB's settings a re-run copies when the session's own cannot be listed.
 const FIXED_LIST: &[&str] = &["time_zone", "sql_mode", "div_precision_increment", "group_concat_max_len", "sql_select_limit", "max_join_size"];
 
+/// Who a Postgres session reads as: `current_user` (its role, moved by `SET ROLE`) and
+/// `session_user` (moved by `SET SESSION AUTHORIZATION`).
+async fn pg_reads_as(conn: &dyn dbee_driver::Connection) -> Result<Vec<Option<String>>, DbError> {
+    let rs = conn.run("SELECT current_user, session_user", SETTINGS_LIMITS).await?;
+    Ok(rs.rows.into_iter().next().unwrap_or_default())
+}
+
 /// The first table the statement names that is a temporary table of the tab's session, read on
 /// its query connection: a re-run on a connection of its own would not see it, or would read the
 /// permanent table it hides. Postgres lists the session's temporary schema, SQLite its `temp`
@@ -1639,12 +1499,6 @@ async fn read_session(job: &Rerun) -> Result<(Vec<(SessionStep, String)>, bool),
                     continue;
                 }
                 out.push((SessionStep::Setting { name: name.clone(), value: setting.clone() }, name.clone()));
-            }
-            let rs = read("SELECT current_user, session_user".into()).await?;
-            if let Some([Some(current), Some(session)]) = rs.rows.first().map(Vec::as_slice)
-                && current != session
-            {
-                out.push((SessionStep::Setting { name: "role".into(), value: current.clone() }, "role".into()));
             }
         }
         Settings::ByThread | Settings::FixedList => {
@@ -1727,7 +1581,28 @@ async fn export_rerun(
         return Err(TransferError::RerunTemporaryTable { shown: job.shown, table }.into_error(message));
     }
     let (copy, unknown) = read_session(&job).await.map_err(|e| db_failed(&e))?;
+    let tab_reads_as = match job.settings {
+        Settings::Postgres => Some(pg_reads_as(&*job.query).await.map_err(|e| db_failed(&e))?),
+        _ => None,
+    };
     let conn = open.await.map_err(|e| db_failed(&e.into_db_error()))?;
+    // A tab whose session reads as another role than a new login does (`SET ROLE`, `SET SESSION
+    // AUTHORIZATION`) is not copied: the statement would read what the login may see.
+    if let Some(tab) = tab_reads_as {
+        let own = stoppable(conn.canceller(), pg_reads_as(&*conn), &stop).await.map_err(|e| db_failed(&e))?;
+        if own != tab {
+            let name = |v: &[Option<String>], i: usize| v.get(i).cloned().flatten().unwrap_or_default();
+            let at = if name(&tab, 0) == name(&own, 0) { 1 } else { 0 };
+            let message = format!(
+                "The query could not run again: this tab's session reads as `{}` (SET ROLE or SET SESSION AUTHORIZATION), and a \
+                 connection of its own would read as `{}`, which may see other rows. The {} rows shown can still be exported.",
+                name(&tab, at),
+                name(&own, at),
+                job.shown
+            );
+            return Err(db_failed(&DbError::Other(message)));
+        }
+    }
     let d = job.dialect;
     let send = |sql: String| {
         let conn = Arc::clone(&conn);
@@ -1953,111 +1828,6 @@ mod tests {
     }
 
     use std::time::{Duration, Instant};
-
-    /// The names in `dir`, sorted.
-    fn names(dir: &Path) -> Vec<String> {
-        let mut names: Vec<String> = std::fs::read_dir(dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
-        names.sort();
-        names
-    }
-
-    /// A file system without links whose copy stops part way: the half copy kept aside goes, and
-    /// the export fails before it replaces anything.
-    #[test]
-    fn a_partial_copy_kept_aside_is_removed() {
-        let home = dbee_testkit::temp_home(None, None);
-        let path = home.home.join("a.csv");
-        std::fs::write(&path, "the user's\n").unwrap();
-        let ops = FileOps {
-            link: |_, _| Err(std::io::Error::other("no links here")),
-            copy: |_, to| {
-                std::fs::write(to, "the u")?;
-                Err(std::io::Error::other("the disk is full"))
-            },
-            ..FileOps::default()
-        };
-        let mut asides = Asides { kept: Vec::new(), ops };
-        assert!(asides.keep(&path).is_err());
-        let left: Vec<String> = names(&home.home).into_iter().filter(|n| n.contains("dbee-old")).collect();
-        assert_eq!(left, Vec::<String>::new(), "no half copy left");
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "the user's\n");
-    }
-
-    /// A file that appears at the kept-aside name between the check and the link is never
-    /// replaced, also where the file system has no links and the file is copied: the file is kept
-    /// under the next name.
-    #[test]
-    fn a_file_appearing_at_the_kept_name_is_never_replaced() {
-        let home = dbee_testkit::temp_home(None, None);
-        let path = home.home.join("a.csv");
-        std::fs::write(&path, "the user's\n").unwrap();
-        let ops = FileOps {
-            link: |_, to| {
-                // Once, at the first kept name, after the check found it free.
-                if to.to_string_lossy().ends_with("a.csv.dbee-old") {
-                    std::fs::write(to, "appeared meanwhile\n")?;
-                }
-                Err(std::io::Error::other("no links here"))
-            },
-            ..FileOps::default()
-        };
-        let mut asides = Asides { kept: Vec::new(), ops };
-        asides.keep(&path).unwrap();
-        assert_eq!(std::fs::read_to_string(home.home.join("a.csv.dbee-old")).unwrap(), "appeared meanwhile\n");
-        assert_eq!(std::fs::read_to_string(home.home.join("a.csv.1.dbee-old")).unwrap(), "the user's\n");
-    }
-
-    /// A file is kept aside beside itself, under its own name and `.dbee-old`, numbered when that
-    /// is taken, and cut to fit a file name, also when the name is not UTF-8.
-    #[test]
-    fn aside_names_sit_beside_the_file() {
-        let name = |p: PathBuf| p.file_name().unwrap().to_string_lossy().into_owned();
-        assert_eq!(aside_path(Path::new("/d/a-b.csv"), 0), PathBuf::from("/d/a-b.csv.dbee-old"));
-        assert_eq!(aside_path(Path::new("/d/a-b.csv"), 2), PathBuf::from("/d/a-b.csv.2.dbee-old"));
-        let long = format!("/d/{}", "é".repeat(200));
-        let cut = name(aside_path(Path::new(&long), 12));
-        assert!(cut.len() <= NAME_BYTES && cut.ends_with(".12.dbee-old") && cut.starts_with("éé"), "{cut}");
-        #[cfg(unix)]
-        {
-            use std::os::unix::ffi::{OsStrExt, OsStringExt};
-            let odd = std::ffi::OsString::from_vec(vec![b'a', 0xff, b'.', b'c']);
-            let aside = aside_path(&Path::new("/d").join(&odd), 0);
-            assert_eq!(aside.file_name().unwrap().as_bytes(), b"a\xff.c.dbee-old");
-        }
-        let home = dbee_testkit::temp_home(None, None);
-        let path = home.home.join("a.csv");
-        std::fs::write(&path, "the user's\n").unwrap();
-        std::fs::write(home.home.join("a.csv.dbee-old"), "an older one\n").unwrap();
-        let mut asides = Asides::default();
-        asides.keep(&path).unwrap();
-        assert!(asides.has(&path));
-        assert_eq!(std::fs::read_to_string(home.home.join("a.csv.1.dbee-old")).unwrap(), "the user's\n");
-        assert_eq!(std::fs::read_to_string(home.home.join("a.csv.dbee-old")).unwrap(), "an older one\n");
-        // Not replaced yet: the kept name goes, the file stays.
-        assert_eq!(asides.restore(), Vec::new());
-        let left: Vec<String> = names(&home.home).into_iter().filter(|n| n.starts_with("a.csv")).collect();
-        assert_eq!(left, vec!["a.csv".to_owned(), "a.csv.dbee-old".to_owned()]);
-    }
-
-    /// A file kept aside that cannot be put back: the error names where it is.
-    #[test]
-    fn a_failed_put_back_names_where_the_file_is_kept() {
-        let home = dbee_testkit::temp_home(None, None);
-        let path = home.home.join("a.csv");
-        std::fs::write(&path, "the user's\n").unwrap();
-        let ops = FileOps { rename: |_, _| Err(std::io::Error::other("refused")), ..FileOps::default() };
-        let mut asides = Asides { kept: Vec::new(), ops };
-        asides.keep(&path).unwrap();
-        std::fs::remove_file(&path).unwrap();
-        let left = asides.restore();
-        let aside = home.home.join(names(&home.home).into_iter().find(|n| n.ends_with(".dbee-old")).unwrap());
-        assert_eq!(std::fs::read_to_string(&aside).unwrap(), "the user's\n");
-        let e = with_kept_aside(file_failed(&path, "it failed"), left);
-        let EngineError::Db { message, data, .. } = &e else { panic!("{e:?}") };
-        let aside_name = aside.file_name().unwrap().to_string_lossy().into_owned();
-        assert!(message.contains(&aside_name), "{message}");
-        assert_eq!(data["keptAside"], json!([{ "path": path, "keptAs": aside }]), "{data}");
-    }
 
     use dbee_core::{Catalog, RelKind, SchemaInfo, TableInfo};
 
