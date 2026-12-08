@@ -610,6 +610,12 @@ fn needs_tool17(s: &Session, id: ConnectionId, tool: Option<&ToolState>) -> Opti
     from_tool.or_else(|| from_server().then_some(true))
 }
 
+/// `badParams` about a new database's `name`, which `data.param` names, so a form can say it
+/// under its NAME.
+fn bad_name(msg: impl Into<String>) -> EngineError {
+    EngineError::Db { code: "badParams", message: msg.into(), data: json!({ "param": "name" }) }
+}
+
 /// `failed` as a database import answers it when its new database `name` could not be dropped
 /// afterwards, on every engine and for every error: its code (a cancel's too), what failed without
 /// the words that nothing was written, changed or imported, then that the database is still on

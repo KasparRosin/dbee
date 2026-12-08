@@ -25,7 +25,7 @@
 //!
 //! Automation ids: `dialog-text`, `dialog-file`, `dialog-file-error`, `dialog-file-what-to-do`,
 //! `dialog-choose`, `dialog-file-facts` (value: the line, or `reading`), `dialog-older-target`,
-//! `dialog-trust`, `dialog-name`, `dialog-target-file`, `dialog-tables-*`, `dialog-tables-unread`
+//! `dialog-trust`, `dialog-name`, `dialog-name-error`, `dialog-target-file`, `dialog-tables-*`, `dialog-tables-unread`
 //! (an archive whose table list dbee can't read), `dialog-keep-owners`, `dialog-owners` (a plain
 //! PostgreSQL file's line), the tool's ids as Export Database… has them, `dialog-off` (value: why
 //! IMPORT is off), `dialog-ok`, `dialog-cancel`; `dialog-body` while the body scrolls (the
@@ -83,6 +83,8 @@ pub(crate) struct ImportForm {
     /// The new database's name; `named`: one was typed, so the file's facts no longer name it.
     name: String,
     named: bool,
+    /// Why IMPORT was refused for NAME, until NAME is typed in again.
+    name_error: Option<String>,
     /// On SQLite: the file to make.
     target: FileField,
     /// An archive's tables, and which are ticked.
@@ -133,6 +135,7 @@ impl ImportForm {
             unread: None,
             name: String::new(),
             named: false,
+            name_error: None,
             target: FileField::new(target).within(allowed),
             tables: Vec::new(),
             ticked: Vec::new(),
@@ -351,9 +354,13 @@ impl ImportForm {
         Ok(params)
     }
 
-    /// IMPORT was refused at once with `e`: an error about a path shows under FILE and the
-    /// dialog stays (`true`).
+    /// IMPORT was refused at once with `e`: an error about NAME (the engine's `data.param`)
+    /// shows under NAME, one about a path under FILE, and the dialog stays (`true`).
     pub(crate) fn refused(&mut self, e: &EngineError) -> bool {
+        if e.data()["param"] == "name" {
+            self.name_error = Some(crate::app::notice_text(e));
+            return true;
+        }
         self.file.refused(e)
     }
 
@@ -590,10 +597,15 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut ImportForm, pickers: &mut pic
             } else {
                 label(ui, "Name", |_| {});
                 let empty = form.name.trim().is_empty() && form.named;
-                let input = Input::data(&mut form.name).id(egui::Id::new("dialog-name")).desired_width(NAME_W).error(empty);
-                let field = Field::unlabelled(input).error(empty.then_some(NO_NAME)).show(ui);
+                let error = if empty { Some(NO_NAME) } else { form.name_error.as_deref() };
+                let input = Input::data(&mut form.name).id(egui::Id::new("dialog-name")).desired_width(NAME_W).error(error.is_some());
+                let field = Field::unlabelled(input).error(error).show(ui);
+                if let (Some(e), Some(line)) = (error, &field.error) {
+                    tags.tag_value("dialog-name-error", line, e);
+                }
                 if field.input.changed() {
                     form.named = true;
+                    form.name_error = None;
                 }
                 entered |= field.input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 tags.tag_value("dialog-name", &field.input, form.name.as_str());

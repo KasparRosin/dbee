@@ -66,13 +66,13 @@ pub(super) struct NewDatabase {
 /// Checks a new database's name: what PostgreSQL takes as a name.
 pub(super) fn check_name(name: &str) -> Result<(), EngineError> {
     if name.is_empty() {
-        return Err(super::bad("`name` must name the new database"));
+        return Err(super::bad_name("`name` must name the new database"));
     }
     if name.len() > inspect::PG_NAME_BYTES {
-        return Err(super::bad(format!("`name` is {} bytes; PostgreSQL takes at most {}", name.len(), inspect::PG_NAME_BYTES)));
+        return Err(super::bad_name(format!("`name` is {} bytes; PostgreSQL takes at most {}", name.len(), inspect::PG_NAME_BYTES)));
     }
     if name.contains('\0') {
-        return Err(super::bad("`name` holds a NUL character"));
+        return Err(super::bad_name("`name` holds a NUL character"));
     }
     Ok(())
 }
