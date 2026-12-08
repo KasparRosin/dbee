@@ -203,8 +203,7 @@ pub enum WarningCode {
     EventsLeftOut,
     /// The same for routines.
     RoutinesLeftOut,
-    /// The same for triggers; or, when the account may read the triggers of some tables only
-    /// (named in the message), for every other table's.
+    /// The same for triggers.
     TriggersLeftOut,
     /// The same for MySQL's masking policies.
     MaskingPoliciesLeftOut,
