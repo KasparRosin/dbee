@@ -2315,18 +2315,32 @@ fn search_again_forgets_the_imports_pick_before_the_file_is_read_again() {
 }
 
 /// Import Database's text line names a new database on the connection; at 640 × 420 a real
-/// archive read brings NAME whole into view above the buttons.
+/// archive read brings NAME whole into view above the buttons, and the body's top edge cuts
+/// no line in half: the body shows FILE's label whole, or starts at FILE's field.
 #[test]
 fn the_import_dialogs_text_names_a_new_database_and_name_is_in_view() {
     let db = dbee_testkit::require_testdb!();
     let mut ui = Ui::connected_in(db, egui::vec2(640.0, 420.0));
     let path = exported(&mut ui, "shop.dump");
-    import_file(&mut ui, &path);
+    menu(&mut ui, "File", "database.import");
+    ui.until("the import dialog", |ui| ui.tag("dialog-file").is_some());
+    // FILE's field below the text line while the body is not scrolled.
+    let lead = ui.drawn("dialog-file").top() - ui.drawn("dialog-text").top();
+    type_file(&mut ui, &path);
+    ui.until("the file read", |ui| ui.tag("dialog-file-facts").is_some_and(|t| t["value"] != "reading"));
     ui.frame();
     let text = ui.value("dialog-text");
     assert!(text.as_str().is_some_and(|t| t.starts_with("Into a new database on pg14, ")), "{text}");
     let (name, ok) = (ui.drawn("dialog-name"), ui.drawn("dialog-ok"));
     assert!(name.height() >= 27.0 && name.bottom() <= ok.top() - 20.0, "NAME whole, above the buttons' gap: {name:?}, {ok:?}");
+    // FILE's label and the gap under it span from the body's top to FILE's field unscrolled;
+    // the body is scrolled by what FILE's field moved up.
+    let (body, top, file) = (ui.drawn("dialog-body"), ui.drawn("dialog-text").top(), ui.drawn("dialog-file"));
+    let (label, scrolled) = (lead - (body.top() - top), lead - (file.top() - top));
+    assert!(
+        scrolled.abs() < 0.5 || ((scrolled - label).abs() < 0.5 && file.height() >= 27.0),
+        "the body starts at FILE's label or at FILE's field whole, not {scrolled:.1} px down ({label:.1} px to the field): {body:?}, {file:?}"
+    );
 }
 
 /// `id`'s whole line shows above the dialog's buttons and their gap (tags are clipped to what
