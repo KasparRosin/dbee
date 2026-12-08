@@ -214,7 +214,11 @@ impl<'a> Dialog<'a> {
                 let fixed = (ui.cursor().top() - top) + DIALOG_GAP + BUTTON_H + 2.0 * (f32::from(DIALOG_PAD) + EDGE);
                 let room = (most - fixed).max(BUTTON_H);
                 let t = tokens(ui.ctx());
-                let mut area = ScrollArea::vertical().id_salt(id.with("body")).max_height(room).auto_shrink([false, true]);
+                // A scroll the body asks for (a control brought into view, a key) shows in the
+                // next frame. egui steps an animated one only after it has placed the content,
+                // so the controls would stay put for that frame and move in the one after,
+                // whatever the animation, `ScrollAnimation::none()` too.
+                let mut area = ScrollArea::vertical().id_salt(id.with("body")).max_height(room).auto_shrink([false, true]).animated(false);
                 // egui lays the card out in the size it had in the frame before, which would
                 // give a body that grows only the gap and the buttons' row more a frame: the
                 // body takes its room, or its content when that is shorter, in every frame. In
