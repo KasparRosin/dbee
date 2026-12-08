@@ -509,7 +509,8 @@ const NONE_MADE: &str = " No database was made.";
 
 /// Why a database export or import failed, from the engine's error `code`, `data` and
 /// `message`: a tool failure whose cause the engine knows (`known`, about `object`) in its own
-/// words, else the tool's first line; a tool gone since the dialog, or refused, as the dialog
+/// words, else the engine's message (the tool's first line and what it adds); a tool gone since
+/// the dialog, or refused, as the dialog
 /// says it; a file the import refused as it is, in the engine's sentence; a server error of
 /// SQLite's import after the file's name; any other error its message. A new database the failed import left on the server
 /// (`leftDatabase`) is named at the end, once, in the engine's own sentence about it, which says
@@ -564,7 +565,7 @@ fn database_failure(code: &str, data: &Json, message: &str, database: &str, side
                 (Some("definerMissing"), Some(user)) => Words::from("User ").name(user).plain(here).and(&tail),
                 (Some("definerMissing"), None) => Words::from(format!("A definer the file names{here}")).and(&tail),
                 (Some("archiveTooNew"), _) => Words::default().name(tool).plain(" can't read this archive: it is newer.").and(&tail),
-                _ => failed_with(database, text("firstLine").unwrap_or(message.trim()), side, &tail),
+                _ => failed_with(database, message.trim(), side, &tail),
             }
         }
         "server" if matches!(side, Side::Import { .. }) => {

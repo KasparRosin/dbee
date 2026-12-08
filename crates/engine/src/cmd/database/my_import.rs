@@ -393,6 +393,10 @@ fn client_failed(ended: &Ended, shown: String, versions: Option<Versions>) -> Fa
     let refused = if classified.is_none() { definer_refused(&first_line) } else { None };
     let known = if refused == Some(Refused::Definer) { Some(Cause::DefinerNotAllowed) } else { classified.as_ref().map(|c| c.cause) };
     let mut message = if first_line.is_empty() { format!("{} failed", ended.tool) } else { first_line.clone() };
+    // What follows the line is sentences of their own; the client's line ends without a full stop.
+    if (refused.is_some() || versions.is_some()) && !message.ends_with('.') {
+        message.push('.');
+    }
     if let Some(refused) = refused {
         message.push_str(refused.words());
     }
