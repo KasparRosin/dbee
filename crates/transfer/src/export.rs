@@ -17,7 +17,6 @@ use dbee_driver::transfer::{Progress, RowsIn, RowsMsg};
 use dbee_sql::Dialect;
 use dbee_sql::export::{InsertError, InsertWriter};
 
-/// The format a file is written in.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Format {
     Csv(CsvOptions),
