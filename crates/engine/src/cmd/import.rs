@@ -474,6 +474,13 @@ fn table_import(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> 
         let table = dialog_table(s, params, connection)?;
         return Ok(open_tab(s, connection, ImportInto::Table(table)));
     }
+    // Nothing is stored before the job starts: a refusal of the file, the database or the
+    // connection says so, as the job's own failures do.
+    start_table_import(s, params, connection).map_err(|e| with_outcome(e, ROLLED_BACK))
+}
+
+/// `table.import` past its dialog: the job started, or why it was not.
+fn start_table_import(s: &mut Session, params: &Json, connection: ConnectionId) -> Result<Outcome, EngineError> {
     target(params, true)?;
     let path = needed_path(s, params, "path")?;
     let file = read_params(params, &path)?;
@@ -731,6 +738,12 @@ fn new_table_import(s: &mut Session, params: &Json) -> Result<Outcome, EngineErr
         let schema = dialog_schema(s, params, connection)?;
         return Ok(open_tab(s, connection, ImportInto::NewTable { schema }));
     }
+    // As for `table.import`: nothing is stored, the new table included, before the job starts.
+    start_new_table_import(s, params, connection).map_err(|e| with_outcome(e, ROLLED_BACK))
+}
+
+/// `schema.importNewTable` past its dialog: the job started, or why it was not.
+fn start_new_table_import(s: &mut Session, params: &Json, connection: ConnectionId) -> Result<Outcome, EngineError> {
     target(params, false)?;
     let path = needed_path(s, params, "path")?;
     let file = read_params(params, &path)?;
