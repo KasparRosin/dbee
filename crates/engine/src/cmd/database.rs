@@ -356,6 +356,8 @@ pub enum DumpKind {
     MysqlSql,
     MariadbSql,
     SqliteSql,
+    /// A SQLite database file (its first 16 bytes are `SQLite format 3\0`).
+    SqliteDatabase,
     /// SQL no known tool's header names.
     #[default]
     Sql,
@@ -377,9 +379,6 @@ pub struct FileFacts {
     pub archive_format: Option<String>,
     /// Whether the known tool's trailer is there; `null` when the file has no known trailer.
     pub complete: Option<bool>,
-    pub has_drops: bool,
-    pub has_owners: bool,
-    pub data_only: bool,
     /// An archive's tables, at most 10,000.
     #[serde(skip_serializing_if = "Option::is_none", serialize_with = "table_items")]
     pub tables: Option<Vec<TableRef>>,
@@ -390,8 +389,10 @@ pub struct FileFacts {
     pub fits: bool,
     pub why: Option<Words>,
     pub what_to_do: Option<Words>,
-    /// The tool an import of it needs, as `database.findTools` gives it: only a Postgres archive
-    /// needs one (`pg_restore`); `null` for every other file.
+    /// The client an import of it into this connection runs, as `database.findTools` gives a
+    /// tool: `pg_restore` for a PostgreSQL archive; for a plain dump of the connection's engine
+    /// or SQL no known tool made, `psql`, or `mysql` / `mariadb` (the connection's family);
+    /// `null` for dbee's rows, a file of another engine, a SQLite connection and without one.
     pub tool: Option<ToolState>,
     /// The file comes from a newer server than this one: tried, not refused; the server's own
     /// errors say what it cannot take.
@@ -697,13 +698,8 @@ fn import(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
     if kind == Some(DbKind::Postgres) {
         let name = name.ok_or_else(|| bad("`name` is required for a new database"))?;
         import::check_name(&name)?;
-        // An archive is written as SQL by `pg_restore -f -`: searched for in the job, where the
-        // file's format is known.
-        let restore = tools::export_ask(s, id, false).map(|ask| import::Restore {
-            ask,
-            run_base: s.allowed_dirs.as_ref().and_then(|d| d.first().cloned()).unwrap_or_else(std::env::temp_dir),
-        });
-        return import::start(s, import::NewDatabase { connection: id, path, name, keep_owners, restore, tables });
+        // The client (psql or pg_restore) is searched for in the job, where the file's kind is known.
+        return import::start(s, id, path, name, keep_owners, tables);
     }
     if kind == Some(DbKind::Sqlite) {
         let file = file.ok_or_else(|| bad("`file` is required for a new SQLite database file (an absolute path)"))?;

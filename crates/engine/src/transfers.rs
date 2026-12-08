@@ -191,8 +191,6 @@ pub enum WarningCode {
     SequenceNotAdvanced,
     /// A SQLite export's contentless full-text table.
     ContentlessFullText,
-    /// A `SET` the executor dropped for an older server.
-    SettingDropped,
     /// MySQL: a routine's grants were not kept.
     RoutineGrantsNotKept,
     /// Rows of the file's own tables reference nothing among the file's tables: imported as the
@@ -229,10 +227,9 @@ pub enum WarningCode {
 }
 
 impl WarningCode {
-    pub const ALL: [WarningCode; 15] = [
+    pub const ALL: [WarningCode; 14] = [
         WarningCode::SequenceNotAdvanced,
         WarningCode::ContentlessFullText,
-        WarningCode::SettingDropped,
         WarningCode::RoutineGrantsNotKept,
         WarningCode::ForeignKeyDamagedInFile,
         WarningCode::SettingNotCopied,
@@ -252,7 +249,6 @@ impl WarningCode {
         match self {
             WarningCode::SequenceNotAdvanced => "sequenceNotAdvanced",
             WarningCode::ContentlessFullText => "contentlessFullText",
-            WarningCode::SettingDropped => "settingDropped",
             WarningCode::RoutineGrantsNotKept => "routineGrantsNotKept",
             WarningCode::ForeignKeyDamagedInFile => "foreignKeyDamagedInFile",
             WarningCode::SettingNotCopied => "settingNotCopied",
