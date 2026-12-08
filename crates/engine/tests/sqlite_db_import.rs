@@ -271,6 +271,29 @@ fn a_cut_file_imports_nothing() {
     assert_eq!(left(&dir, &["source.sqlite"]), Vec::<String>::new());
 }
 
+/// SQLite runs a `.sql` file and copies a database file as they are, and unpacks neither: a
+/// gzipped one does not fit a SQLite connection, and the inspection says why and what to do in
+/// the words its import is refused with (`dumpRefused`, `compressed`); no file is left.
+#[test]
+fn a_gzipped_file_does_not_fit_and_is_refused_in_the_inspections_words() {
+    let sqlite3 = dbee_testkit::require_tool!(dbee_testkit::on_path("sqlite3"), "sqlite3");
+    let (mut s, src) = with_source(&sqlite3);
+    let dir = src.parent().unwrap().to_path_buf();
+    let sql = dir.join("dump.sql");
+    shell_dump(&sqlite3, &src, &sql);
+    for plain in [sql, src.clone()] {
+        let out = Command::new("gzip").arg("-kf").arg(&plain).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let path = PathBuf::from(format!("{}.gz", plain.display()));
+        let f = s.run_blocking("database.inspectFile", json!({ "path": path }), T).unwrap();
+        assert_eq!((&f["compressed"], &f["fits"], &f["why"]["code"]), (&json!(true), &json!(false), &json!("compressed")), "{f}");
+        let e = import(&mut s, &path, &dir.join("unpacked.sqlite")).expect_err("a gzipped file");
+        assert_eq!(e.code(), "dumpRefused", "{e} {}", e.data());
+        assert_eq!((&f["why"], &f["whatToDo"]), (&e.data()["why"], &e.data()["whatToDo"]), "{f}");
+        assert_eq!(left(&dir, &["source.sqlite", "dump.sql.gz", "source.sqlite.gz"]), Vec::<String>::new());
+    }
+}
+
 /// A `.sql` file of no bytes, or of white space only, holds no dump: its import is refused
 /// (`dumpRefused`, `emptyFile`) and no file is left.
 #[test]

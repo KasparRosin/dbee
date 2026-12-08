@@ -70,6 +70,23 @@ fn both(s: &mut TestSession, path: &Path) -> Json {
     plain
 }
 
+/// [`both`] on a SQLite connection, whose import takes no gzipped file: the gzip copy does not
+/// fit (`compressed`, `unpackFirst`) and says the rest as the plain file.
+fn both_on_sqlite(s: &mut TestSession, path: &Path) -> Json {
+    let plain = facts(s, path);
+    let mut gz = facts(s, &gzipped(path));
+    assert_eq!(
+        (&gz["compressed"], &gz["fits"], &gz["why"]["code"], &gz["whatToDo"]["code"]),
+        (&json!(true), &json!(false), &json!("compressed"), &json!("unpackFirst")),
+        "{gz}"
+    );
+    for key in ["compressed", "fits", "why", "whatToDo"] {
+        gz[key] = plain[key].clone();
+    }
+    assert_eq!(plain, gz, "a gzipped file reads as the plain one");
+    plain
+}
+
 /// The day a file was made, as NEW DATABASE puts it into a name: `2026_12_05`.
 fn day_of(facts: &Json) -> String {
     facts["made"].as_str().unwrap()[..10].replace('-', "_")
@@ -139,12 +156,13 @@ fn inspect_each_kind() {
     }
 
     // SQLite: dbee's own export, a copy of the database file, and the sqlite3 shell's `.dump`. The
-    // copy is a SQLite database file, known by its first bytes, plain or gzipped; it fits SQLite.
+    // copy is a SQLite database file, known by its first bytes, plain or gzipped; it fits SQLite
+    // plain, and gzipped it does not, as SQLite's import takes no gzipped file.
     let t = target(Kind::Sqlite);
     let mut s = connected_to(&t);
     let own = file(&s, "seed.sqlite");
     export(&mut s, &own, json!({}));
-    let f = both(&mut s, &own);
+    let f = both_on_sqlite(&mut s, &own);
     assert_eq!(
         (&f["kind"], &f["source"]["engine"], &f["complete"], &f["madeBy"], &f["fits"], &f["tool"]),
         (&json!("sqliteDatabase"), &json!("SQLite"), &Json::Null, &Json::Null, &json!(true), &Json::Null),
@@ -155,7 +173,7 @@ fn inspect_each_kind() {
     let out = Command::new(sqlite3).arg("-readonly").arg(t.file().unwrap()).arg(".dump").output().unwrap();
     assert!(out.status.success());
     std::fs::write(&shell, &out.stdout).unwrap();
-    let f = both(&mut s, &shell);
+    let f = both_on_sqlite(&mut s, &shell);
     assert_eq!((f["kind"].clone(), f["madeBy"]["tool"].clone(), f["complete"].clone()), (json!("sqliteSql"), json!("sqlite3"), json!(true)), "{f}");
 
     // A SQLite database file: known by its first bytes; it fits SQLite only.
@@ -173,7 +191,7 @@ fn inspect_each_kind() {
     // SQL no known tool made: it fits, and the engine's own client runs it as written.
     let unknown = file(&s, "hand.sql");
     std::fs::write(&unknown, "CREATE TABLE t (a int);\nINSERT INTO t VALUES (1);\n").unwrap();
-    let f = both(&mut s, &unknown);
+    let f = both_on_sqlite(&mut s, &unknown);
     assert_eq!(
         (f["kind"].clone(), f["complete"].clone(), f["madeBy"].clone(), f["fits"].clone()),
         (json!("sql"), Json::Null, Json::Null, json!(true)),
