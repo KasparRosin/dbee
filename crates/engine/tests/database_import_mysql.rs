@@ -827,6 +827,29 @@ fn a_failure_half_way_drops_the_new_database() {
     }
 }
 
+/// A failing statement whose own text reads like an error (a string with a line `error 1213:
+/// deadlock found`): MariaDB's client prints the statement before its error line, and only the
+/// client's error line says what failed. The import's first line is that `ERROR 1146`, and no
+/// cause is read from the statement's words.
+#[test]
+fn only_the_client_s_error_line_says_what_failed() {
+    require_testdb!();
+    for name in ["mysql80", "mariadbnew"] {
+        let server = server(name);
+        let mut s = on(server);
+        let (n, _made) = names(server, 1);
+        let path = file(&s, "words.sql");
+        std::fs::write(&path, mysqldump_file("SELECT 1 FROM missing WHERE v = 'x\nerror 1213: deadlock found';\n")).unwrap();
+        let before = ours(server);
+        let e = import(&mut s, &path, &n[0]).unwrap_err();
+        assert_eq!(e.code(), "toolFailed", "{name}: {e} {}", e.data());
+        let first = e.data()["firstLine"].as_str().unwrap_or_default().to_owned();
+        assert!(first.starts_with("ERROR 1146 ") && first.contains("at line 8") && first.contains("missing"), "{name}: {first}");
+        assert_eq!(e.data()["known"], Json::Null, "{name}: {}", e.data());
+        assert_eq!(ours(server), before, "{name}: the new database is gone");
+    }
+}
+
 /// A large cell (20 MiB), larger than the clients' own packet limit (16 MiB), in a dump of the
 /// export's options: it loads whole, as the export wrote it. MySQL 8.0 and newer, whose servers
 /// take such a statement by default.
@@ -847,9 +870,9 @@ fn a_cell_larger_than_the_client_s_default_packet_imports_whole() {
         let path = file(&s, "big.sql");
         dump(&require_tool_path("mysqldump", "mysqldump 26.10"), "--ssl-mode=DISABLED", server, &n[0], &["--hex-blob"], &path);
         imported(&mut s, &path, &n[1]);
-        let read = |db: &str| dbee_testkit::mysql(server, &format!("SELECT LENGTH(b), MD5(b) FROM `{db}`.t")).unwrap();
-        assert_eq!(read(&n[1]), read(&n[0]), "{}", server.name);
-        assert!(read(&n[1]).starts_with(&CELL.to_string()), "{}", server.name);
+        // Compared by the server itself: the newest MySQL has no MD5().
+        let same = format!("SELECT LENGTH(c.b), c.b = s.b FROM `{}`.t c JOIN `{}`.t s USING (id)", n[1], n[0]);
+        assert_eq!(dbee_testkit::mysql(server, &same).unwrap(), format!("{CELL}\t1\n"), "{}", server.name);
         ran += 1;
     }
     assert!(ran >= 2, "{ran}");
