@@ -1671,7 +1671,8 @@ fn from_dropdown(
 mod tests {
     use super::*;
 
-    /// The fakes' canned draft (`test.fakeTransfer {preview: "table"}`), as `document.inspect` shows it.
+    /// A draft of `prices.csv` into table `prices` (four columns matched by name, `currency` by
+    /// its default, `note` not imported), as `document.inspect` shows it.
     fn canned() -> Json {
         let col = |name: &str, ty: &str, key: bool, not_null: bool, has_default: bool| json!({ "name": name, "typeLabel": ty, "notNull": not_null, "hasDefault": has_default, "generated": false, "key": key });
         let by_name = json!([{ "table": "id", "from": 0 }, { "table": "product", "from": 1 }, { "table": "price", "from": 2 },
