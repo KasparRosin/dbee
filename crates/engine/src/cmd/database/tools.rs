@@ -34,7 +34,7 @@ pub(crate) struct Ask {
 }
 
 /// The tool family a connection's export needs; `None` for SQLite, which needs none.
-fn family_of(kind: DbKind) -> Option<ToolFamily> {
+pub(super) fn family_of(kind: DbKind) -> Option<ToolFamily> {
     match kind {
         DbKind::Postgres => Some(ToolFamily::Postgres),
         DbKind::MySql => Some(ToolFamily::Mysql),

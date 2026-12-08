@@ -150,6 +150,11 @@ pub(crate) struct DatabaseForm {
     told: Option<Json>,
     /// The server, as the block names it: `PostgreSQL 18.7`.
     server: String,
+    /// The tool the export runs (`pg_dump`, `mysqldump`, `mariadb-dump`) and its family as
+    /// `database.setTool` takes it, as the dialog data names them: for the tool's lines before
+    /// a search has found its state, and for CHOOSE TOOL…'s picker.
+    tool_name: String,
+    family: Option<String>,
     /// The keyboard was put on WHAT, once ([`crate::export_dialog::first_focus`]).
     focused: bool,
     /// CHOOSE TOOL… and CHANGE.
@@ -215,6 +220,8 @@ impl DatabaseForm {
             setting: None,
             told: None,
             server: server.to_owned(),
+            tool_name: data["toolName"].as_str().unwrap_or_default().to_owned(),
+            family: data["family"].as_str().map(str::to_owned),
             focused: false,
             tool_pick: ToolPick::default(),
         };
@@ -275,22 +282,9 @@ impl DatabaseForm {
         &self.connection
     }
 
-    /// The tool the dialog's family needs, by name: `pg_dump`, `mysqldump`, `mariadb-dump`.
-    fn tool_name(&self) -> &'static str {
-        match self.kind {
-            Some(DbKind::MySql) => "mysqldump",
-            Some(DbKind::MariaDb) => "mariadb-dump",
-            _ => "pg_dump",
-        }
-    }
-
-    /// The tool's family, as `database.setTool` names it.
-    pub(crate) fn family(&self) -> &'static str {
-        match self.kind {
-            Some(DbKind::MySql) => "mysql",
-            Some(DbKind::MariaDb) => "mariadb",
-            _ => "postgres",
-        }
+    /// The family `database.setTool` takes for a folder picked for the export's tool.
+    pub(crate) fn family(&self) -> Option<String> {
+        self.family.clone()
     }
 
     /// The tables ticked.
@@ -484,15 +478,6 @@ pub(crate) struct Block {
     install: Option<String>,
 }
 
-/// `PostgreSQL`, `MySQL` or `MariaDB` for a `ToolState.family` or a package's name.
-fn product(name: &str) -> &'static str {
-    match name {
-        n if n.contains("mariadb") => "MariaDB",
-        n if n.contains("mysql") => "MySQL",
-        _ => "PostgreSQL",
-    }
-}
-
 /// A tool's folder by the path rule (`~` for the home).
 fn folder_of(path: &str) -> String {
     Path::new(path).parent().map(|p| tilde(&p.display().to_string())).unwrap_or_default()
@@ -562,12 +547,10 @@ pub(crate) fn tool_says(tool: &Tool, name: &str, server: &str) -> ToolSays {
             let needed = t["needs"]["tool"].as_str().filter(|n| !n.is_empty()).unwrap_or(name);
             let at_least = t["needs"]["atLeast"].as_str().unwrap_or_default();
             let needs = format!("dbee needs {needed} {at_least} or newer.");
-            // The Flatpak build: its own line, whatever else it carries.
+            // The Flatpak build: one line, the engine's sentence of the builds that can (its
+            // refusal's `whatToDo`).
             if t["sandboxed"] == true {
-                let words = format!(
-                    "Exporting and importing a {} database needs the .deb, .rpm or AppImage build of dbee.",
-                    product(t["family"].as_str().unwrap_or(name))
-                );
+                let words = t["refusal"]["whatToDo"]["message"].as_str().unwrap_or_default();
                 return ToolSays { line: Some((Words::from(words), false)), off: Some(needs), ..blank("sandboxed") };
             }
             let r = &t["refusal"];
@@ -782,7 +765,7 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut DatabaseForm, tool: &Tool, pi
     }
     let short = ctx.content_rect().height() < SHORT_WINDOW;
     let there = form.file.there();
-    let says = tool_says(tool, form.tool_name(), &form.server).refused_pick(form.tool_pick.refused.as_deref());
+    let says = tool_says(tool, &form.tool_name, &form.server).refused_pick(form.tool_pick.refused.as_deref());
     let first = says.off.is_some() && says.state != "asking";
     let format = if form.archive { "archive" } else { "sql" };
     let unfit = if says.off.is_none() && form.postgres() { format_unfit(tool, format) } else { None };
@@ -945,7 +928,7 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut DatabaseForm, tool: &Tool, pi
         }
     };
     if matches!(asked, Act::ChooseTool) {
-        form.tool_pick.choose(pickers, form.tool_name(), ctx);
+        form.tool_pick.choose(pickers, &form.tool_name, ctx);
         asked = Act::None;
     }
     match shown.pressed {
@@ -1179,13 +1162,16 @@ mod tests {
         assert_eq!(block.install, None);
     }
 
-    /// The Flatpak build: its one line, whatever refusal comes with it (the engine sends both);
-    /// a refusal: its two messages, EXPORT off with the first; no block for either.
+    /// The Flatpak build: one line, its refusal's `whatToDo` (the engine sends both); a refusal:
+    /// its two messages, EXPORT off with the first; no block for either.
     #[test]
     fn the_sandbox_and_a_refusal_stand_in_the_tool_lines_place() {
         let refusal = Refusal {
             why: EngineWords::new("sandboxed", "This build of dbee runs in a sandbox, where it cannot run pg_dump."),
-            what_to_do: EngineWords::new("useAnotherBuild", "Use another build."),
+            what_to_do: EngineWords::new(
+                "useAnotherBuild",
+                "Exporting and importing a PostgreSQL database needs the .deb, .rpm or AppImage build of dbee.",
+            ),
         };
         let state = ToolState {
             family: "postgres".into(),

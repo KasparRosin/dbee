@@ -458,12 +458,15 @@ fn export(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
         let databases = s.state.connection(Which::Id(id)).and_then(server_databases);
         let tool = s.state.tools.iter().find(|(c, _)| *c == id).map(|(_, t)| t.clone());
         let needs_tool17 = needs_tool17(s, id, tool.as_ref());
+        let family = s.state.connection(Which::Id(id)).and_then(|c| tools::family_of(c.config.kind));
         let data = json!({
             "connection": id,
             "database": database,
             "databases": databases,
             "tables": tables,
             "tool": tool,
+            "family": family.map(ToolFamily::as_str),
+            "toolName": family.map(tools::pick_name),
             "suggested": suggested_name(database.as_deref()),
             "folder": load_folder(s.config_dir.as_deref(), Folder::Export),
             "needsTool17": needs_tool17,
