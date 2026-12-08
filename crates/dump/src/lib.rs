@@ -5,14 +5,12 @@
 //! [`tls`] decides what a tool is told about TLS, [`secrets`] keeps the password in a private
 //! per-run folder, [`command`] builds the tool's arguments and environment, and [`run`] starts it
 //! on pipes, keeps its last output lines and stops it. [`export`] holds a database export's own
-//! arguments, progress lines and cancel. [`exec`] runs a dump file's statements through dbee's own
-//! driver connection. [`pick`] builds the `--use-list` of tables picked from an archive.
+//! arguments, progress lines and cancel. [`inspect`] reads what a dump file is without running it.
+//! [`pick`] builds the `--use-list` of tables picked from an archive.
 //! [`restrict`] writes a plain PostgreSQL dump on `psql`'s input behind a `\restrict` of dbee's.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 pub mod command;
-pub mod exec;
-pub mod exec_mysql;
 pub mod export;
 pub mod inspect;
 pub mod pick;

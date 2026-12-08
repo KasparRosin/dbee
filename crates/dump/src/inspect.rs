@@ -15,9 +15,10 @@ use dbee_sql::Dialect;
 use dbee_sql::dumpfilter::trailer::{self, Maker};
 use dbee_sql::export::file_mark;
 
-use crate::exec::is_gzip;
 use crate::tools::ArchiveFormat;
 
+/// The bytes read from a file at a time.
+pub const CHUNK: usize = 64 << 10;
 /// The first 16 bytes of every SQLite database file.
 pub const SQLITE_HEADER: &[u8; 16] = b"SQLite format 3\0";
 /// The bytes of a plain file's start its header is read from.
@@ -216,7 +217,7 @@ fn read_plain_or_archive(mut r: impl Read, quit: &AtomicBool) -> Result<Inspecte
     };
     take(&head, &mut tail);
     if !cut && n == HEAD {
-        let mut buf = vec![0u8; crate::exec::CHUNK];
+        let mut buf = vec![0u8; CHUNK];
         loop {
             if quit.load(Ordering::Relaxed) {
                 return Err("stopped".into());
@@ -550,6 +551,11 @@ impl<R: Read> Archive<'_, R> {
         facts.counts = Some(counts);
         Some(())
     }
+}
+
+/// Whether a file's first bytes are gzip's.
+pub fn is_gzip(head: &[u8]) -> bool {
+    head.starts_with(&[0x1f, 0x8b])
 }
 
 pub(crate) fn read_full(r: &mut (impl Read + ?Sized), buf: &mut [u8]) -> std::io::Result<usize> {

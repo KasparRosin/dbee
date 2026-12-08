@@ -20,26 +20,24 @@ use std::time::Duration;
 
 use dbee_config::{ConnectionConfig, DbKind};
 use dbee_driver::transfer::{Progress, Step};
-use dbee_driver::{DbError, Purpose, QUERY_LIMITS};
+use dbee_driver::{Purpose, QUERY_LIMITS};
 use dbee_dump::command::ToolCommand;
 use dbee_dump::command::pg::{PgTarget, connect, forward_accepts, psql_args, restore_args, restore_progress};
-use dbee_dump::exec::ExecError;
 use dbee_dump::inspect::{self, Inspected, Kind};
 use dbee_dump::pick::Picked;
 use dbee_dump::restrict::{self, InputError};
-use dbee_dump::run::{self as tool_run, Canceller, Cause, Ended, RunError};
+use dbee_dump::run::{self as tool_run, Canceller, Ended, RunError};
 use dbee_dump::secrets::RunDir;
 use dbee_dump::tls::{TlsInput, ToolTls, Via, tls_plan};
 use dbee_dump::tools::{Found, Need, ToolFamily, Version, search};
-use dbee_sql::splitter::SplitError;
 use dbee_ssh::Tunnel;
 use serde_json::json;
 
 use super::inspect::{dump_incomplete, import_ask, not_for, read_failed, read_file};
-use super::{DatabaseError, MadeBy, ToolChosen, tools};
+use super::{DatabaseError, ToolChosen, tools};
 use crate::jobs::Stop;
 use crate::transfers::side::SideConnect;
-use crate::transfers::{Failed, ServerError, Words, cancelled, db_failed};
+use crate::transfers::{Failed, Words, cancelled, db_failed};
 use crate::{ConnectionId, EngineError, Json, Outcome, Session, Which};
 
 /// What the command decided, for the job.
@@ -596,73 +594,4 @@ pub(super) fn left_out_json(p: &Picked) -> Json {
 /// The tables a pick restores, as the answer names them.
 pub(super) fn picked_json(p: &Picked) -> Json {
     Json::Array(p.tables.iter().map(|(schema, table)| json!({ "schema": schema, "table": table })).collect())
-}
-
-/// An executor's error (of the MySQL-family and SQLite imports) as the command answers it;
-/// `made_by`, the tool that made the file.
-pub(super) fn exec_failed(e: ExecError, path: &std::path::Path, made_by: MadeBy) -> EngineError {
-    let message = e.to_string();
-    match e {
-        ExecError::Incomplete => DatabaseError::DumpIncomplete { made_by }.into_error(format!("{message}; nothing was imported.")),
-        ExecError::Read(os) => read_failed(path.to_owned(), os),
-        ExecError::Split(e) => {
-            let line = match &e {
-                SplitError::TooLong { line, .. }
-                | SplitError::Cut { line, .. }
-                | SplitError::Encoding { line }
-                | SplitError::Nul { line }
-                | SplitError::CopyLine { line }
-                | SplitError::Delimiter { line }
-                | SplitError::TooManyNames { line }
-                | SplitError::TooManyTokens { line, .. } => Some(*line),
-                SplitError::Finished => None,
-            };
-            let why = Words::new("cannotSplit", format!("{e}."));
-            let what = match e {
-                SplitError::TooManyTokens { .. } => Words::new(
-                    "shorterStatements",
-                    "Write the dump again with shorter statements (mysqldump: a smaller --net-buffer-length; pg_dump: a smaller --rows-per-insert) and import it again.",
-                ),
-                _ => Words::new("checkFile", "Check that the file is the whole dump, as its tool wrote it."),
-            };
-            DatabaseError::DumpRefused { why, object: None, statement: None, line, what_to_do: what }
-                .into_error(format!("{message}; nothing was imported."))
-        }
-        ExecError::Refused { why, line, statement } => {
-            let words = Words::new("notAllowed", format!("{why}."));
-            let what = Words::new("removeStatement", "Remove that statement from the file and import it again.");
-            DatabaseError::DumpRefused { why: words, object: None, statement: Some(statement), line: Some(line), what_to_do: what }
-                .into_error(format!("Line {line}: {why}; nothing was imported."))
-        }
-        ExecError::Server { line, statement, error, known } => {
-            let r = ServerError {
-                server_code: error.code.clone(),
-                message: error.message.clone(),
-                detail: error.detail.clone(),
-                hint: error.hint.clone(),
-                line: (line > 0).then_some(line),
-                statement: Some(statement),
-                known: known.as_ref().map(|k| k.cause),
-                object: known.and_then(|k| k.object),
-                ..ServerError::default()
-            };
-            let what = match r.known {
-                Some(Cause::DefinerNotAllowed) => {
-                    " The file names another account than yours as a DEFINER=, which only an account allowed to set it (SET_USER_ID or SUPER) may do: import the file as such an account, or remove its DEFINER= clauses."
-                }
-                _ => "",
-            };
-            DatabaseError::Server(r).into_error(format!("{message}; nothing was imported.{what}"))
-        }
-        ExecError::Charset { .. } => {
-            let why = Words::new("notAllowed", format!("{message}."));
-            let what = Words::new("removeStatement", "Remove that statement from the file and import it again.");
-            DatabaseError::DumpRefused { why, object: None, statement: None, line: None, what_to_do: what }.into_error(message)
-        }
-        ExecError::Db { error, .. } => db_failed(&error),
-        ExecError::Cancelled => cancelled(),
-        ExecError::CommitUnknown(error) => {
-            db_failed(&DbError::Other(format!("the connection failed during COMMIT, so whether the import committed is unknown: {error}")))
-        }
-    }
 }

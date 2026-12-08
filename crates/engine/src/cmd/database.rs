@@ -229,8 +229,8 @@ pub enum DatabaseError {
     ToolRefused(Refusal),
     /// `toolFailed`: a tool ended non-zero.
     ToolFailed(ToolFailed),
-    /// `server`: the server rejected a statement of the file during a database import (dbee's
-    /// executor); nothing is committed. The same `data` as a table import's `server`.
+    /// `server`: the server rejected a statement of the file during a database import; nothing
+    /// is committed. The same `data` as a table import's `server`.
     Server(ServerError),
     /// `dumpMismatch`: a file that cannot work on this connection.
     #[serde(rename_all = "camelCase")]
@@ -239,7 +239,8 @@ pub enum DatabaseError {
         /// The connection's database type id (`postgres`, `mysql`, …).
         connection_kind: String,
     },
-    /// `dumpRefused`: the executor's allowlist refused something; nothing is committed.
+    /// `dumpRefused`: the file cannot be imported as it is (empty, rows only, tables picked from
+    /// an archive that cannot be placed); nothing is made.
     #[serde(rename_all = "camelCase")]
     DumpRefused {
         why: Words,

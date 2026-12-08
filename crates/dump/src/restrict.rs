@@ -16,8 +16,7 @@ use std::io::{BufWriter, ErrorKind, Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use crate::exec::{CHUNK, is_gzip};
-use crate::inspect::read_full;
+use crate::inspect::{CHUNK, is_gzip, read_full};
 
 /// The letters and digits of the key dbee restricts psql with.
 pub const KEY_LEN: usize = 32;
