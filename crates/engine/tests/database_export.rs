@@ -445,6 +445,7 @@ fn mariadb_dump_through_the_sshd_takes_only_the_certificate_dbee_accepted() {
                 via: Via::Ssh,
                 allow_public_key: false,
                 fingerprint: Some(fingerprint),
+                ssl_fp: true,
             };
             let Ok(ToolTls::My(tls)) = tls_plan(&input) else { panic!("{name}: {input:?}") };
             let forward = rt.block_on(tunnel.forward(&server.name, server.service_port, mysql::FORWARD_ACCEPTS)).unwrap();

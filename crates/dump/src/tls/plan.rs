@@ -31,8 +31,8 @@
 //! through SSH, or against the system's certificates, it is given `<fp>`: the SHA-256 of the
 //! certificate dbee's own connection accepted under the saved mode (dbee's driver checks the
 //! configured host's name through SSH too), written `AA:BB:…`, and it accepts no other.
-//! `--ssl-fp` came with the MariaDB 11.4 clients: an older `mariadb-dump` is refused for those
-//! cells. MySQL's tool reads no system store without `--ssl-ca`, so it cannot run `verify-full`
+//! Only a tool whose own help lists `--ssl-fp` takes it ([`TlsInput::ssl_fp`], asked of the tool
+//! only in those cells: [`pins`]); another is refused there. MySQL's tool reads no system store without `--ssl-ca`, so it cannot run `verify-full`
 //! without a CA file.
 //!
 //! Never produced, because they were measured to end up plain against a server without TLS: MySQL
@@ -78,6 +78,9 @@ pub struct TlsInput {
     /// The SHA-256 of the certificate the browse connection accepted (MySQL and MariaDB); `None`
     /// without TLS.
     pub fingerprint: Option<[u8; 32]>,
+    /// The MariaDB tool that runs lists `--ssl-fp` in its help. Read only where it is given the
+    /// fingerprint ([`pins`]), so a caller asks the tool only there.
+    pub ssl_fp: bool,
 }
 
 /// What the tool is told.
@@ -139,11 +142,12 @@ impl TlsNote {
         }
     }
 
-    /// The sentence, as the dialog shows it.
-    pub fn sentence(self) -> &'static str {
+    /// The sentence, as the dialog shows it, naming `tool`, the program that runs (`mysqldump`,
+    /// the import's `mariadb`).
+    pub fn sentence(self, tool: &str) -> String {
         match self {
-            TlsNote::NameUnchecked => "Through SSH, mysqldump checks the certificate against the CA but cannot check the server's name.",
-            TlsNote::CertificatePinned => "Through SSH, mariadb-dump accepts only the certificate dbee checked when it connected.",
+            TlsNote::NameUnchecked => format!("Through SSH, {tool} checks the certificate against the CA but cannot check the server's name."),
+            TlsNote::CertificatePinned => format!("Through SSH, {tool} accepts only the certificate dbee checked when it connected."),
         }
     }
 }
@@ -160,9 +164,8 @@ pub enum TlsRefusal {
     /// MariaDB's tool would be given the certificate the browse connection accepted, and that
     /// connection kept none.
     NoFingerprint,
-    /// MariaDB's tool would be given the certificate the browse connection accepted, and is older
-    /// than 11.4, the first with `--ssl-fp`. Only the cells that need the fingerprint: an older
-    /// tool runs every other.
+    /// MariaDB's tool would be given the certificate the browse connection accepted, and its help
+    /// lists no `--ssl-fp`. Only the cells that need the fingerprint: such a tool runs every other.
     FingerprintNeedsNewerTool,
 }
 
@@ -177,16 +180,17 @@ impl TlsRefusal {
         }
     }
 
-    /// The first line, as the dialog shows it.
-    pub fn why(self) -> &'static str {
+    /// The first line, as the dialog shows it, naming `tool`, the program that would run
+    /// (`pg_dump`, `mariadb-dump`, the import's `mariadb`).
+    pub fn why(self, tool: &str) -> String {
         match self {
-            TlsRefusal::VerifyFullWithoutCa => {
-                "This connection checks the server's certificate against the system's certificates, which pg_dump can do only from version 16 on."
-            }
-            TlsRefusal::VerifyCaWithoutCa => "SSL mode verify-ca needs a CA file to check the server's certificate against.",
-            TlsRefusal::MyVerifyFullWithoutCa => "mysqldump checks the server's certificate only against a CA file, and this connection has none.",
-            TlsRefusal::NoFingerprint => "dbee's connection to this server kept no certificate for mariadb-dump to accept.",
-            TlsRefusal::FingerprintNeedsNewerTool => "Only mariadb-dump 11.4 or newer can be told which certificate to accept.",
+            TlsRefusal::VerifyFullWithoutCa => format!(
+                "This connection checks the server's certificate against the system's certificates, which {tool} can do only from version 16 on."
+            ),
+            TlsRefusal::VerifyCaWithoutCa => "SSL mode verify-ca needs a CA file to check the server's certificate against.".to_owned(),
+            TlsRefusal::MyVerifyFullWithoutCa => format!("{tool} checks the server's certificate only against a CA file, and this connection has none."),
+            TlsRefusal::NoFingerprint => format!("dbee's connection to this server kept no certificate for {tool} to accept."),
+            TlsRefusal::FingerprintNeedsNewerTool => format!("This {tool} cannot be told which certificate to accept: it has no --ssl-fp."),
         }
     }
 
@@ -200,7 +204,7 @@ impl TlsRefusal {
             }
             TlsRefusal::NoFingerprint => "Connect again, then export.",
             TlsRefusal::FingerprintNeedsNewerTool => {
-                "Install the MariaDB 11.4 or newer client tools; or, for a connection without SSH, set SSL mode to verify-full with a CA file; or set SSL mode to require, which checks no certificate."
+                "Install newer MariaDB client tools; or, for a connection without SSH, set SSL mode to verify-full with a CA file; or set SSL mode to require, which checks no certificate."
             }
         }
     }
@@ -217,9 +221,6 @@ impl TlsRefusal {
 
 /// The first libpq with `sslrootcert=system` and `sslcertmode`.
 const LIBPQ_SYSTEM_ROOT: u32 = 16;
-
-/// The first MariaDB clients with `--ssl-fp`.
-const MARIADB_SSL_FP: Version = Version { major: 11, minor: 4, patch: 0 };
 
 /// What the tool is told, or why the run is refused before it starts. Pure: reads nothing. The
 /// table is in the module's doc.
@@ -242,6 +243,13 @@ pub fn tls_plan(input: &TlsInput) -> Result<ToolTls, TlsRefusal> {
         ToolFamily::Mysql => Ok(ToolTls::My(mysql(input, mode, ca)?)),
         ToolFamily::Mariadb => Ok(ToolTls::My(mariadb(input, mode, ca)?)),
     }
+}
+
+/// Whether [`tls_plan`] gives the tool of `input` the certificate's fingerprint (`--ssl-fp`): the
+/// only cells where it reads [`TlsInput::ssl_fp`]. Pure, as `tls_plan` is.
+pub fn pins(input: &TlsInput) -> bool {
+    let asked = TlsInput { ssl_fp: false, fingerprint: None, ..input.clone() };
+    tls_plan(&asked) == Err(TlsRefusal::FingerprintNeedsNewerTool)
 }
 
 fn libpq(input: &TlsInput, mode: SslMode) -> Result<LibpqTls, TlsRefusal> {
@@ -294,7 +302,7 @@ fn mariadb(input: &TlsInput, mode: SslMode, ca: Option<&Path>) -> Result<MyTls, 
     let ssh = input.via == Via::Ssh;
     // Only the certificate the browse connection accepted.
     let pinned = |note: Option<TlsNote>| -> Result<MyTls, TlsRefusal> {
-        if input.tool < MARIADB_SSL_FP {
+        if !input.ssl_fp {
             return Err(TlsRefusal::FingerprintNeedsNewerTool);
         }
         let fingerprint = input.fingerprint.ok_or(TlsRefusal::NoFingerprint)?;
@@ -347,6 +355,7 @@ mod tests {
             via,
             allow_public_key: false,
             fingerprint: browse_tls.then_some(FP),
+            ssl_fp: true,
         }
     }
 
@@ -491,30 +500,39 @@ mod tests {
         assert_eq!(my(Mariadb, VerifyFull, false, true, Ssh), says(&["--ssl", "--ssl-verify-server-cert", SSL_FP], Some(TlsNote::CertificatePinned)));
     }
 
-    /// Where MariaDB's tool would be given the fingerprint: none kept is refused, and so is a tool
-    /// older than 11.4, which has no `--ssl-fp`; the cells without it run on any tool.
+    /// Where MariaDB's tool would be given the fingerprint ([`pins`]): none kept is refused, and so
+    /// is a tool whose help lists no `--ssl-fp`, whatever its version; the cells without it run on
+    /// such a tool, and only there is the tool's help not read.
     #[test]
     fn mariadb_needs_the_fingerprint_and_a_tool_that_takes_it() {
         use SslMode::*;
-        let at = |minor, mode, ca, fingerprint| {
-            let i = TlsInput { tool: Version { major: 11, minor, patch: 0 }, fingerprint, ..input(Mariadb, 11, mode, ca, true, Ssh) };
-            tls_plan(&i).map(|_| ())
-        };
-        for (mode, ca) in [(Require, true), (VerifyCa, true), (VerifyFull, true), (VerifyFull, false)] {
-            assert_eq!(at(4, mode, ca, None), Err(TlsRefusal::NoFingerprint), "{mode:?}");
-            assert_eq!(at(2, mode, ca, Some(FP)), Err(TlsRefusal::FingerprintNeedsNewerTool), "{mode:?}");
-            assert_eq!(at(4, mode, ca, Some(FP)), Ok(()), "{mode:?}");
+        let cell = |ssl_fp, mode, ca, via, fingerprint| TlsInput { ssl_fp, fingerprint, ..input(Mariadb, 13, mode, ca, true, via) };
+        for (mode, ca, via) in [(Require, true, Ssh), (VerifyCa, true, Direct), (VerifyCa, true, Ssh), (VerifyFull, true, Ssh), (VerifyFull, false, Direct)] {
+            assert!(pins(&cell(false, mode, ca, via, Some(FP))), "{mode:?} {via:?}");
+            assert_eq!(tls_plan(&cell(true, mode, ca, via, None)).map(|_| ()), Err(TlsRefusal::NoFingerprint), "{mode:?}");
+            assert_eq!(tls_plan(&cell(false, mode, ca, via, Some(FP))).map(|_| ()), Err(TlsRefusal::FingerprintNeedsNewerTool), "{mode:?}");
+            assert_eq!(tls_plan(&cell(true, mode, ca, via, Some(FP))).map(|_| ()), Ok(()), "{mode:?}");
         }
-        for mode in [Disable, Prefer, Require] {
-            assert_eq!(at(2, mode, false, None), Ok(()), "{mode:?}");
+        for (mode, ca, via) in [(Disable, false, Ssh), (Prefer, true, Ssh), (Require, false, Ssh), (VerifyFull, true, Direct)] {
+            assert!(!pins(&cell(false, mode, ca, via, Some(FP))), "{mode:?} {via:?}");
+            assert!(tls_plan(&cell(false, mode, ca, via, None)).is_ok(), "{mode:?} {via:?}");
         }
-        // An older tool runs what its own options can do: verify-full directly with a CA file
-        // checks chain and name together.
-        let direct = TlsInput { tool: Version { major: 10, minor: 11, patch: 8 }, ..input(Mariadb, 10, VerifyFull, true, true, Direct) };
+        for family in [Mysql, ToolFamily::Postgres] {
+            for mode in ALL_MODES {
+                assert!(!pins(&TlsInput { ssl_fp: false, ..input(family, 13, mode, true, true, Ssh) }), "{family:?} {mode:?}");
+            }
+        }
+        // A tool without `--ssl-fp` runs what its own options can do: verify-full directly with a
+        // CA file checks chain and name together.
+        let direct = cell(false, VerifyFull, true, Direct, Some(FP));
         assert_eq!(my_of(&direct), says(&["--ssl", "--ssl-verify-server-cert", "--ssl-ca=/ca.pem"], None));
-        // The refusal says what to do: a newer client, or a mode an older one can run.
+        // The refusal names the tool and no version, and says what to do: newer tools, or a mode
+        // such a tool can run.
+        let why = TlsRefusal::FingerprintNeedsNewerTool.why("mariadb");
+        assert_eq!(why, "This mariadb cannot be told which certificate to accept: it has no --ssl-fp.");
         let what = TlsRefusal::FingerprintNeedsNewerTool.what_to_do();
-        assert!(what.contains("11.4") && what.contains("verify-full with a CA file") && what.contains("require"), "{what}");
+        assert!(what.starts_with("Install newer MariaDB client tools;") && what.contains("verify-full with a CA file") && what.contains("require"), "{what}");
+        assert!(!format!("{why} {what}").chars().any(|c| c.is_ascii_digit()), "no version is named: {why} {what}");
     }
 
     /// The mappings measured to end up plain against a server without TLS are never produced, and
@@ -563,11 +581,12 @@ mod tests {
             TlsRefusal::NoFingerprint,
             TlsRefusal::FingerprintNeedsNewerTool,
         ] {
-            assert!(!r.code().is_empty() && !r.what_code().is_empty() && r.why().ends_with('.') && r.what_to_do().ends_with('.'));
+            assert!(!r.code().is_empty() && !r.what_code().is_empty() && r.why("mariadb-dump").ends_with('.') && r.what_to_do().ends_with('.'));
         }
         assert_eq!(TlsRefusal::VerifyFullWithoutCa.code(), "verifyFullWithoutCa");
         for n in [TlsNote::NameUnchecked, TlsNote::CertificatePinned] {
-            assert!(!n.code().is_empty() && n.sentence().starts_with("Through SSH, ") && n.sentence().ends_with('.'));
+            let sentence = n.sentence("mariadb");
+            assert!(!n.code().is_empty() && sentence.starts_with("Through SSH, mariadb ") && sentence.ends_with('.'), "{sentence}");
         }
     }
 }

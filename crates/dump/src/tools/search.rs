@@ -8,7 +8,8 @@
 //!   others, or in a folder they could change: [`not_trusted`]) is listed but never run; on
 //!   Windows, where dbee reads no access lists, only the pick and the installers' folders are
 //!   searched ([`sources`]);
-//! - a candidate is run only with `--version` (an import client also once for its help), with no
+//! - a candidate is run only with `--version` (an import client also once for its help, and a
+//!   MariaDB dump tool for its help when a run would give it `--ssl-fp`), with no
 //!   environment but `LC_ALL=C` (and Windows's `SystemRoot`), its own folder as the working
 //!   folder, no stdin and stderr dropped;
 //! - at most [`MAX_CANDIDATES`] tools are run (and the client beside each), each run for at most
@@ -19,7 +20,7 @@ use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::mpsc;
+use std::sync::{OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 use super::{Os, Reported, ToolEnv, ToolFamily, parse_version_line};
@@ -121,6 +122,8 @@ pub struct Found {
     /// The client that runs a plain dump, found beside the tool.
     client: Option<Client>,
     suffix: &'static str,
+    /// Whether its help lists `--ssl-fp`, once asked ([`Found::lists_ssl_fp`]).
+    ssl_fp: OnceLock<bool>,
 }
 
 /// The client that runs a plain dump into a database, found beside a dump tool (`psql` beside
@@ -144,6 +147,8 @@ pub struct Client {
     /// its version line names: psql's `\restrict`, mysql's `--commands` and `--system-command`,
     /// mariadb's `--sandbox`.
     pub has_switch: bool,
+    /// Its help lists `--ssl-fp` (MariaDB's clients that can be told which certificate to accept).
+    pub has_ssl_fp: bool,
     /// Its real file, links resolved, as the search checked it.
     real: PathBuf,
 }
@@ -181,7 +186,20 @@ impl Found {
     pub fn client(&self) -> Option<&Client> {
         self.client.as_ref()
     }
+
+    /// Whether the tool's help (`--no-defaults --help`) lists `--ssl-fp`: asked once, within
+    /// `limit`, as its version was, and kept with this find (its clones too). A tool that was not
+    /// run for its version is not run for this either.
+    pub fn lists_ssl_fp(&self, limit: Duration) -> bool {
+        *self.ssl_fp.get_or_init(|| {
+            self.reported.is_some()
+                && ask(&self.real, &self.folder, limit, &["--no-defaults", "--help"], |out| Some(lists(&help(out)?, &[SSL_FP]))).0 == Some(true)
+        })
+    }
 }
+
+/// The option a MariaDB program is told the certificate's fingerprint with.
+const SSL_FP: &str = "--ssl-fp";
 
 /// A search's result.
 #[derive(Clone, Debug, Default)]
@@ -271,6 +289,7 @@ pub fn search(env: &ToolEnv, family: ToolFamily) -> Search {
                 restore,
                 client,
                 suffix,
+                ssl_fp: OnceLock::new(),
             });
         }
     }
@@ -300,11 +319,20 @@ fn client_beside(env: &ToolEnv, family: ToolFamily, folder: &Path, name: &str) -
         not_trusted = plugins_not_trusted(&real);
     }
     let (reported, no_answer) = if not_trusted.is_some() { (None, false) } else { probe(&real, folder, env.probe_limit) };
-    let has_switch = reported.as_ref().is_some_and(|r| {
-        let (args, options) = switches(r.family);
-        ask(&real, folder, env.probe_limit, args, move |out| Some(lists(out, options))).0 == Some(true)
-    });
-    Some(Client { tool: name.to_owned(), path, reported, no_answer, not_trusted, has_switch, real })
+    // One run of its help: the switches, and MariaDB's `--ssl-fp`.
+    let (has_switch, has_ssl_fp) = reported
+        .as_ref()
+        .and_then(|r| {
+            let (args, options) = switches(r.family);
+            let mariadb = r.family == ToolFamily::Mariadb;
+            ask(&real, folder, env.probe_limit, args, move |out| {
+                let help = help(out)?;
+                Some((lists(&help, options), mariadb && lists(&help, &[SSL_FP])))
+            })
+            .0
+        })
+        .unwrap_or((false, false));
+    Some(Client { tool: name.to_owned(), path, reported, no_answer, not_trusted, has_switch, has_ssl_fp, real })
 }
 
 /// How a client of `family` is asked for its help, and the switches it must list: those an import
@@ -317,15 +345,17 @@ fn switches(family: ToolFamily) -> (&'static [&'static str], &'static [&'static 
     }
 }
 
-/// Whether the help `out` (its first [`HELP_MAX`] bytes) lists each of `options`: as one of a
-/// line's first two words, alone, before a `,`, or followed by `=` or `[` (`--sandbox`,
-/// `-S, --socket=name`, `\restrict RESTRICT_KEY`), never in a description.
-fn lists(out: impl Read, options: &[&str]) -> bool {
+/// The first [`HELP_MAX`] bytes of the help `out`, as text.
+fn help(out: impl Read) -> Option<String> {
     let mut text = Vec::new();
-    if out.take(HELP_MAX).read_to_end(&mut text).is_err() {
-        return false;
-    }
-    let text = String::from_utf8_lossy(&text);
+    out.take(HELP_MAX).read_to_end(&mut text).ok()?;
+    Some(String::from_utf8_lossy(&text).into_owned())
+}
+
+/// Whether the help `text` lists each of `options`: as one of a line's first two words, alone,
+/// before a `,`, or followed by `=` or `[` (`--sandbox`, `-S, --socket=name`,
+/// `\restrict RESTRICT_KEY`), never in a description.
+fn lists(text: &str, options: &[&str]) -> bool {
     let named = |word: &str, option: &str| {
         let word = word.trim_end_matches(',');
         word == option || word.strip_prefix(option).is_some_and(|rest| rest.starts_with(['=', '[']))

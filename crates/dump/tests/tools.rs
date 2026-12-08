@@ -1031,5 +1031,42 @@ fn real_import_clients_in_the_dev_image_pass_the_probe() {
         let found = search(&e, family).found;
         let c = found.iter().filter_map(Found::client).find(|c| c.path == Path::new(path)).unwrap_or_else(|| panic!("{path} not found: {found:?}"));
         assert_eq!(c.misfit(family), None, "{path}: {c:?}");
+        // MariaDB 13's client and dump tool can be told which certificate to accept.
+        if family == ToolFamily::Mariadb {
+            assert!(c.has_ssl_fp, "{path}: {c:?}");
+            let dump = found.iter().find(|f| f.client().is_some_and(|c| c.path == Path::new(path))).unwrap();
+            assert!(dump.lists_ssl_fp(PROBE_LIMIT), "{}", dump.folder.display());
+        }
+    }
+}
+
+/// MariaDB's `--ssl-fp` is read from each program's own help, never from its version: the client's
+/// from the one help run of the search, the dump tool's only when asked, once per find (its clones
+/// keep the answer).
+#[test]
+fn mariadb_s_ssl_fp_is_asked_of_the_tool_itself() {
+    let with = "  --sandbox           Disallow commands that access the file system\n  --ssl-fp=name       Server certificate fingerprint (implies --ssl).";
+    let without = "  --sandbox           Disallow commands that access the file system\n  --ssl-verify-server-cert";
+    let dump_line = "mariadb-dump from 13.0.2-MariaDB, client 10.20 for debian-linux-gnu (x86_64)";
+    for (help, takes) in [(with, true), (without, false)] {
+        let root = scratch("ssl-fp");
+        let log = root.join("ran.log");
+        let bin = root.join("usr/bin");
+        let dump = client(&bin, "mariadb-dump", dump_line, help, Some(&log));
+        client(&bin, "mariadb", MARIADB, help, Some(&log));
+        let found = search(&env(&root), ToolFamily::Mariadb).found;
+        let f = found.iter().find(|f| f.folder == bin).unwrap_or_else(|| panic!("{found:?}"));
+        let c = f.client().unwrap_or_else(|| panic!("no client: {f:?}"));
+        assert_eq!((c.has_switch, c.has_ssl_fp), (true, takes), "{help}");
+        let real = std::fs::canonicalize(&dump).unwrap();
+        let asked = |log: &Path| log_lines(log).into_iter().filter(|l| l.starts_with(&format!("{} ", real.display()))).collect::<Vec<_>>();
+        assert_eq!(asked(&log), vec![format!("{} --version", real.display())], "the search asks the dump tool its version only");
+        assert_eq!(f.lists_ssl_fp(PROBE_LIMIT), takes, "{help}");
+        assert_eq!(f.clone().lists_ssl_fp(PROBE_LIMIT), takes, "{help}");
+        assert_eq!(
+            asked(&log),
+            vec![format!("{} --version", real.display()), format!("{} --no-defaults --help", real.display())],
+            "one help run per find"
+        );
     }
 }

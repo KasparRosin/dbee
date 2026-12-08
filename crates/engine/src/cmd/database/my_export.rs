@@ -20,12 +20,12 @@ use dbee_dump::export::{
     MY_GRANT_LINES_MAX, MY_MASKING_POLICIES, MyExport, MyObjects, my_dump_args, my_dump_complete, my_progress_table, my_rights, plugin_dir,
 };
 use dbee_dump::secrets::RunDir;
-use dbee_dump::tls::{TlsInput, ToolTls, Via, tls_plan};
+use dbee_dump::tls::{ToolTls, tls_plan};
 use dbee_dump::tools::{Found, ToolFamily};
 use serde_json::json;
 
 use super::export::{Plan, command_failed, forward_refused, run_tool, tool_failed, wrote_no_export};
-use super::{DatabaseError, tools};
+use super::tools;
 use crate::Json;
 use crate::jobs::Stop;
 use crate::transfers::side::SideError;
@@ -44,20 +44,11 @@ pub(super) async fn run(
     let ask = plan.ask.as_ref().ok_or_else(|| Failed::from(crate::cmd::bad("no tool search for this connection")))?;
     let family = ask.family;
     let version = tool.reported.as_ref().map(|r| r.version).unwrap_or(plan.server);
-    let input = TlsInput {
-        family,
-        tool: version,
-        mode: plan.config.ssl_mode,
-        ca: plan.config.ca_file.clone(),
-        browse_tls: plan.browse_tls,
-        via: if plan.tunnel.is_some() { Via::Ssh } else { Via::Direct },
-        allow_public_key: plan.config.option_on(ALLOW_PUBLIC_KEY.id),
-        fingerprint: ask.fingerprint,
-    };
+    let input = tools::tls_input(ask, &tool, version, plan.config.option_on(ALLOW_PUBLIC_KEY.id));
     let tls = match tls_plan(&input) {
         Ok(ToolTls::My(tls)) => tls,
         Ok(ToolTls::Libpq(_)) => return Err(crate::cmd::bad("a MySQL-family tool was planned with libpq's TLS").into()),
-        Err(refusal) => return Err(DatabaseError::ToolRefused(tools::tls_words(refusal)).into_error(refusal.why()).into()),
+        Err(refusal) => return Err(tools::tls_refused(refusal, ask.need.tool()).into()),
     };
     // What the account may not read is left out, each kind with a warning.
     let mut warnings = Vec::new();
@@ -142,7 +133,7 @@ pub(super) async fn run(
     let tables = plan.items.unwrap_or(tables);
     progress.items_done.store(tables, Ordering::Relaxed);
     let dest = blocking(move || part.finish()).await?.map_err(|e| part_failed(&plan.path, e))?;
-    let note = tls.note.map(|n| Words::new(n.code(), n.sentence()));
+    let note = tls.note.map(|n| Words::new(n.code(), n.sentence(ask.need.tool())));
     Ok(json!({ "path": dest, "tables": tables, "bytes": copied.bytes, "tool": tools::chosen_of(&tool), "warnings": warnings, "tlsNote": note }))
 }
 

@@ -225,6 +225,7 @@ fn child_env_has_no_pg_or_mysql_vars() {
         via: Via::Direct,
         allow_public_key: false,
         fingerprint: None,
+        ssl_fp: false,
     })
     .unwrap();
     let ToolTls::Libpq(tls) = plan else { panic!("{plan:?}") };

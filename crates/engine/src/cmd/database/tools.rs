@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use dbee_config::settings::load_tool_pick;
 use dbee_config::{DbKind, SslMode};
 use dbee_driver::Connection;
-use dbee_dump::tls::{TlsInput, TlsRefusal, ToolTls, Via, tls_plan};
+use dbee_dump::tls::{TlsInput, TlsRefusal, ToolTls, Via, pins, tls_plan};
 use dbee_dump::tools::{Found, Hint, Misfit, Need, Search, ToolEnv, ToolFamily, Verdict, Version, choose, install_hint};
 
 use super::{FormatFit, InstallHint, Refusal, Repository, ToolChosen, ToolFound, ToolNeed, ToolState};
@@ -114,10 +114,10 @@ pub(crate) fn look(search: &Search, ask: &Ask) -> Looked {
             Some(install(install_hint(ask.env.os, ask.env.os_release.as_ref(), ask.family, needed, other_installed(search, ask))))
         }
     };
-    let mut state =
-        ToolState { chosen: tool.as_ref().and_then(|t| chosen_for(t, &ask.need)), found, install, refusal: refusal.map(tls_words), ..base };
+    let refusal = refusal.map(|r| tls_words(r, ask.need.tool()));
+    let mut state = ToolState { chosen: tool.as_ref().and_then(|t| chosen_for(t, &ask.need)), found, install, refusal, ..base };
     let tool = if state.refusal.is_some() { None } else { tool };
-    state.tls_note = tool.as_ref().and_then(|t| tls_note(ask, t.reported.as_ref()?.version));
+    state.tls_note = tool.as_ref().and_then(|t| tls_note(ask, t));
     state.formats = formats(search, ask);
     Looked { tool, state }
 }
@@ -137,7 +137,7 @@ fn shown(found: &Found, need: &Need) -> Option<(String, String, String)> {
 fn pick(search: &Search, ask: &Ask, verdict: &Verdict) -> (Option<usize>, Option<TlsRefusal>) {
     let version = |i: usize| search.found.get(i).and_then(|f| ask.need.version_of(f));
     let mut chosen = verdict.chosen;
-    let mut refusal = chosen.and_then(version).and_then(|v| tls_of(ask, v).err());
+    let mut refusal = chosen.and_then(|i| search.found.get(i)).and_then(|f| tls_of(ask, f)?.err());
     if refusal == Some(TlsRefusal::VerifyFullWithoutCa) {
         let newer = (0..search.found.len())
             .filter(|i| verdict.misfits.get(*i).is_some_and(Option::is_none))
@@ -179,26 +179,43 @@ fn formats(search: &Search, ask: &Ask) -> Vec<FormatFit> {
         .collect()
 }
 
-/// The TLS decision for a tool of `version`, as the run would take it.
-fn tls_of(ask: &Ask, version: Version) -> Result<ToolTls, TlsRefusal> {
-    let input = TlsInput {
+/// The TLS decision for the program a run for `ask` starts from `found` (its client for
+/// [`Need::Import`]), as the run would take it; `None` when that program gave no version.
+fn tls_of(ask: &Ask, found: &Found) -> Option<Result<ToolTls, TlsRefusal>> {
+    let version = ask.need.version_of(found)?;
+    Some(tls_plan(&tls_input(ask, found, version, false)))
+}
+
+/// What `tls_plan` decides from for the program a run for `ask` starts from `found`, of
+/// `version`. Where that program is to be given the certificate's fingerprint ([`pins`]), it is
+/// asked whether it lists `--ssl-fp`: a client by the help the search read, a dump tool by its
+/// help now (once per find).
+pub(super) fn tls_input(ask: &Ask, found: &Found, version: Version, allow_public_key: bool) -> TlsInput {
+    let mut input = TlsInput {
         family: ask.family,
         tool: version,
         mode: ask.mode,
         ca: ask.ca.clone(),
         browse_tls: ask.browse_tls,
         via: ask.via,
-        allow_public_key: false,
+        allow_public_key,
         fingerprint: ask.fingerprint,
+        ssl_fp: false,
     };
-    tls_plan(&input)
+    if pins(&input) {
+        input.ssl_fp = match ask.need {
+            Need::Import { .. } => found.client().is_some_and(|c| c.has_ssl_fp),
+            _ => found.lists_ssl_fp(ask.env.probe_limit),
+        };
+    }
+    input
 }
 
-/// What a MySQL-family tool of `version` checks otherwise than dbee's own connection, in the
-/// dialog's words.
-fn tls_note(ask: &Ask, version: Version) -> Option<Words> {
-    match tls_of(ask, version) {
-        Ok(ToolTls::My(t)) => t.note.map(|n| Words::new(n.code(), n.sentence())),
+/// What the MySQL-family program a run for `ask` starts from `found` checks otherwise than dbee's
+/// own connection, in the dialog's words.
+fn tls_note(ask: &Ask, found: &Found) -> Option<Words> {
+    match tls_of(ask, found)? {
+        Ok(ToolTls::My(t)) => t.note.map(|n| Words::new(n.code(), n.sentence(ask.need.tool()))),
         _ => None,
     }
 }
@@ -235,9 +252,16 @@ pub(super) fn no_tool(state: ToolState, to: &str) -> crate::EngineError {
     }
 }
 
-/// `toolRefused`'s words for a TLS refusal.
-pub(super) fn tls_words(r: TlsRefusal) -> Refusal {
-    Refusal { why: Words::new(r.code(), r.why()), what_to_do: Words::new(r.what_code(), r.what_to_do()) }
+/// `toolRefused`'s words for a TLS refusal of `tool`, the program that would run.
+pub(super) fn tls_words(r: TlsRefusal, tool: &str) -> Refusal {
+    Refusal { why: Words::new(r.code(), r.why(tool)), what_to_do: Words::new(r.what_code(), r.what_to_do()) }
+}
+
+/// `toolRefused` for a TLS refusal of `tool`, as a run answers it.
+pub(super) fn tls_refused(r: TlsRefusal, tool: &str) -> crate::EngineError {
+    let words = tls_words(r, tool);
+    let message = words.why.message.clone();
+    super::DatabaseError::ToolRefused(words).into_error(message)
 }
 
 /// The Flatpak build's refusal: the sandbox hides the machine's tools, and dbee does not start

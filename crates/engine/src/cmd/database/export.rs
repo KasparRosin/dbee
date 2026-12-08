@@ -183,11 +183,12 @@ async fn export(
         via,
         allow_public_key: false,
         fingerprint: None,
+        ssl_fp: false,
     };
     let libpq = match tls_plan(&input) {
         Ok(ToolTls::Libpq(libpq)) => libpq,
         Ok(ToolTls::My(_)) => return Err(crate::cmd::bad("a Postgres tool was planned with a MySQL tool's TLS").into()),
-        Err(refusal) => return Err(DatabaseError::ToolRefused(tools::tls_words(refusal)).into_error(refusal.why()).into()),
+        Err(refusal) => return Err(tools::tls_refused(refusal, ask.need.tool()).into()),
     };
     if stop.is_set() {
         return Err(cancelled().into());
