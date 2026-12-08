@@ -1822,6 +1822,30 @@ fn a_missing_tool_shows_the_block_and_look_again_finds_it() {
     assert!(enabled(&mut ui, "dialog-ok"), "EXPORT on");
 }
 
+/// A tool in a folder others can write to is not run: its `Found:` line gives the engine's
+/// reason, which names what others can write.
+#[cfg(unix)]
+#[test]
+fn a_tool_that_is_not_trusted_is_found_with_the_engines_reason() {
+    use std::os::unix::fs::PermissionsExt;
+    let db = dbee_testkit::require_testdb!();
+    let home = dbee_testkit::temp_home(None, None);
+    let tools = stub_tools(&home.home, "tools", Some("18.7"));
+    std::fs::set_permissions(&tools, std::fs::Permissions::from_mode(0o777)).unwrap();
+    let mut ui = isolated(db, home, vec![tools], egui::vec2(1400.0, 900.0));
+    database_dialog(&mut ui);
+    assert_eq!(ui.value("dialog-tool")["state"], json!("missing"), "{}", ui.value("dialog-tool"));
+    let d = ui.document();
+    let state = d["tools"].as_array().and_then(|t| t.iter().find(|t| t["tools"]["family"] == "postgres")).map(|t| t["tools"].clone());
+    let state = state.unwrap_or_else(|| panic!("the tool state: {}", d["tools"]));
+    let why = &state["found"][0]["why"];
+    assert_eq!(why["code"], json!("notTrusted"), "{state}");
+    let reason = why["message"].as_str().unwrap_or_default().trim_end_matches('.');
+    assert!(reason.contains("writable by others"), "the engine names what others can write: {reason}");
+    let found = ui.value("dialog-tool-found");
+    assert!(found.as_str().is_some_and(|f| f.contains(&format!(", {reason}."))), "{found} gives the engine's reason: {reason}");
+}
+
 /// A `toolMissing` that comes late, as the job's error after the dialog closed (the tool the
 /// dialog found is gone when the export's job looks for it), opens nothing unasked: its notice
 /// stays until closed, and REOPEN brings the dialog back as it was, with the block.
