@@ -479,14 +479,12 @@ async fn into_new(
         })
         .collect();
     Ok(json!({
-        "into": "new",
         "database": plan.name,
         "path": plan.path,
         "statements": done.statements,
         "rows": done.rows,
         "warnings": warnings,
         "tool": restore.as_ref().map(|(_, f)| super::ToolChosen { tool: "pg_restore".into(), path: f.path_of("pg_restore").display().to_string(), ..tools::chosen_of(f) }),
-        "replaced": Json::Null,
         "picked": picked.map(picked_json),
         "pickLeftOut": picked.map(left_out_json),
     }))

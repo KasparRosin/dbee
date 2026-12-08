@@ -147,7 +147,6 @@ async fn into_file(
     progress.bytes.store(std::fs::metadata(&plan.path).map(|m| m.len()).unwrap_or(0), Ordering::Relaxed);
     let warnings: Vec<Warning> = dangling(conn.as_ref()).await.into_iter().collect();
     Ok(json!({
-        "into": "new",
         "database": Json::Null,
         "file": plan.file,
         "path": plan.path,
@@ -155,7 +154,6 @@ async fn into_file(
         "rows": done.rows,
         "warnings": warnings,
         "tool": Json::Null,
-        "replaced": Json::Null,
     }))
 }
 
