@@ -76,11 +76,11 @@ fn names(server: &'static Server, n: usize) -> (Vec<String>, Made) {
 }
 
 /// A database with what a dump writes: tables (bytes that are not UTF-8 among the values), a
-/// view, a trigger, a procedure, a function, an event; on MariaDB a sequence a default reads.
+/// view, a trigger, a procedure, a function, an event; on MariaDB a sequence and rows it numbered.
 fn make_source(server: &Server, name: &str) {
     let sequence = if server.kind == Kind::MariaDb {
-        "CREATE SEQUENCE seq START WITH 100; CREATE TABLE numbered (id INT NOT NULL DEFAULT nextval(seq) PRIMARY KEY, v TEXT); \
-         INSERT INTO numbered (v) VALUES ('a'), ('b');"
+        "CREATE SEQUENCE seq START WITH 100; CREATE TABLE numbered (id INT NOT NULL PRIMARY KEY, v TEXT); \
+         INSERT INTO numbered VALUES (nextval(seq), 'a'), (nextval(seq), 'b');"
     } else {
         ""
     };
@@ -117,6 +117,7 @@ fn contents(server: &Server, db: &str) -> Vec<String> {
     ];
     if server.kind == Kind::MariaDb {
         sql.push(format!("SELECT * FROM `{db}`.numbered ORDER BY id"));
+        sql.push(format!("SELECT table_name FROM information_schema.tables WHERE table_schema = '{db}' AND table_type = 'SEQUENCE'"));
     }
     // A query of a routine the file did not carry fails: said as such, the same in both.
     sql.iter().map(|q| dbee_testkit::mysql(server, q).unwrap_or_else(|_| "fails".into())).collect()
@@ -202,15 +203,6 @@ fn new_database_on_each_mysql_family_server() {
         assert_eq!(done["warnings"], json!([]), "{}", server.name);
         assert_eq!(done["tlsNote"], Json::Null, "{}", server.name);
         assert_eq!(contents(server, new), contents(server, source), "{}", server.name);
-        if server.kind == Kind::MariaDb {
-            // The file names the source's sequence in the column's default, and the client runs
-            // it as written.
-            let default = format!(
-                "SELECT column_default FROM information_schema.columns WHERE table_schema = '{new}' AND table_name = 'numbered' AND column_name = 'id'"
-            );
-            let default = dbee_testkit::mysql(server, &default).unwrap();
-            assert!(default.contains(source.as_str()), "{}: {default}", server.name);
-        }
         imported(&mut s, &gzip(&path), packed);
         assert_eq!(contents(server, packed), contents(server, source), "{}: the gzipped file", server.name);
         let mut after = ours(server);
@@ -388,6 +380,41 @@ fn mariadb13_dump_into_mariadb1011() {
             assert!(e.to_string().contains("MariaDB"), "{e}");
             assert!(!databases(into).contains(&m[0]));
         }
+    }
+}
+
+/// `mariadb-dump`'s file of a table with rows whose column default reads a sequence: the default
+/// names the source database (`nextval(`<source>`.`seq`)`) and the rows are written between `LOCK
+/// TABLES` of that table alone, so MariaDB's client stops at the first row with the server's error
+/// 1100 (the sequence was not locked). The import fails in the client's words and the new
+/// database is gone.
+#[test]
+fn a_mariadb_dump_of_rows_whose_default_reads_a_sequence_fails_in_the_client_s_words() {
+    require_testdb!();
+    for server in common::db().servers_of(&[Kind::MariaDb]) {
+        let mut s = on(server);
+        let (n, _made) = names(server, 2);
+        let (source, new) = (&n[0], &n[1]);
+        dbee_testkit::mysql(
+            server,
+            &format!(
+                "CREATE DATABASE `{source}`; USE `{source}`; CREATE SEQUENCE seq; \
+                 CREATE TABLE numbered (id INT NOT NULL DEFAULT nextval(seq) PRIMARY KEY, v TEXT); INSERT INTO numbered (v) VALUES ('a');"
+            ),
+        )
+        .unwrap();
+        let (tool, tls) = own_tool(server);
+        let path = file(&s, "sequence.sql");
+        dump(&tool, tls, server, source, &[], &path);
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(written.contains(&format!("nextval(`{source}`.`seq`)")), "{}: the dump names the source's sequence", server.name);
+        let before = ours(server);
+        let e = import(&mut s, &path, new).unwrap_err();
+        assert_eq!(e.code(), "toolFailed", "{}: {e} {}", server.name, e.data());
+        let first = e.data()["firstLine"].as_str().unwrap_or_default().to_owned();
+        assert!(first.starts_with("ERROR 1100 ") && first.contains("Table 'seq' was not locked with LOCK TABLES"), "{}: {first}", server.name);
+        assert!(e.to_string().starts_with(&first), "{}: the message is the client's line: {e}", server.name);
+        assert_eq!(ours(server), before, "{}: the new database is gone", server.name);
     }
 }
 
@@ -598,31 +625,80 @@ fn a_new_database_that_cannot_be_dropped_is_named() {
     }
 }
 
+/// A session of a new account of `server` that may do anything in database `new` and nothing
+/// else, with a guard that drops the account at the end.
+fn limited(server: &'static Server, new: &str) -> (TestSession, DropAtEnd<'static>) {
+    let user = dbee_testkit::unique("m4_my_limited");
+    let guard = DropAtEnd::new(server, [format!("USER IF EXISTS '{user}'@'%'")]);
+    dbee_testkit::mysql(server, &format!("CREATE USER '{user}'@'%' IDENTIFIED BY '{}'; GRANT ALL ON `{new}`.* TO '{user}'@'%'", pw())).unwrap();
+    let mut s = session();
+    let config = ConnectionConfig { user, database: String::new(), ..config_for(&dbee_testkit::target(server)) };
+    let id = save(&mut s, config, Some(pw()));
+    open(&mut s, json!({ "id": id }));
+    (s, guard)
+}
+
 /// An account that may not set another account as a definer imports a dump whose trigger names
-/// one (`DEFINER=`, as mysqldump always writes): the client stops at the server's error 1227, which
-/// is known (`definerNotAllowed`) and said with what to do, and the new database is gone.
+/// one (`DEFINER=`, as mysqldump always writes): the client stops at the server's error 1227. Where
+/// the server names the right to set a definer (`SET_USER_ID`, `SET_ANY_DEFINER`, `SET USER`), the
+/// refusal is known (`definerNotAllowed`) and said with what to do; MySQL 5.7 names `SUPER` alone,
+/// as it does for a setting, and the words name both causes. The new database is gone.
 #[test]
 fn a_definer_the_account_may_not_set_fails_in_the_server_s_words() {
     require_testdb!();
     for server in servers() {
         let (n, _made) = names(server, 1);
         let new = &n[0];
-        let user = dbee_testkit::unique("m4_my_definer");
-        let _user = DropAtEnd::new(server, [format!("USER IF EXISTS '{user}'@'%'")]);
-        dbee_testkit::mysql(server, &format!("CREATE USER '{user}'@'%' IDENTIFIED BY '{}'; GRANT ALL ON `{new}`.* TO '{user}'@'%'", pw())).unwrap();
-        let mut s = session();
-        let config = ConnectionConfig { user: user.clone(), database: String::new(), ..config_for(&dbee_testkit::target(server)) };
-        let id = save(&mut s, config, Some(pw()));
-        open(&mut s, json!({ "id": id }));
+        let (mut s, _user) = limited(server, new);
         let path = file(&s, "definer.sql");
         let body = "CREATE TABLE t (a INT);\nDELIMITER ;;\n/*!50003 CREATE*/ /*!50017 DEFINER=`root`@`localhost`*/ /*!50003 TRIGGER tr BEFORE INSERT ON t FOR EACH ROW SET NEW.a = NEW.a + 1 */;;\nDELIMITER ;\n";
         std::fs::write(&path, mysqldump_file(body)).unwrap();
         let before = ours(server);
         let e = import(&mut s, &path, new).unwrap_err();
         assert_eq!(e.code(), "toolFailed", "{}: {e} {}", server.name, e.data());
-        assert!(e.data()["firstLine"].as_str().is_some_and(|l| l.starts_with("ERROR 1227 ")), "{}: {}", server.name, e.data());
-        assert_eq!(e.data()["known"], "definerNotAllowed", "{}: {e} {}", server.name, e.data());
-        assert!(e.to_string().contains("DEFINER="), "{}: {e}", server.name);
+        let first = e.data()["firstLine"].as_str().unwrap_or_default().to_owned();
+        assert!(first.starts_with("ERROR 1227 "), "{}: {}", server.name, e.data());
+        let message = e.to_string();
+        assert!(message.starts_with(&first) && message.contains("DEFINER="), "{}: {message}", server.name);
+        if server.name == "mysql57" {
+            assert_eq!(e.data()["known"], Json::Null, "{}: {message} {}", server.name, e.data());
+            assert!(message.contains("server setting"), "{}: both causes: {message}", server.name);
+        } else {
+            assert_eq!(e.data()["known"], "definerNotAllowed", "{}: {message} {}", server.name, e.data());
+            assert!(!message.contains("server setting"), "{}: {message}", server.name);
+        }
+        assert_eq!(ours(server), before, "{}: the new database is gone", server.name);
+    }
+}
+
+/// The same account imports a file of a server with GTIDs, which turns the binary log off for its
+/// session as mysqldump writes it (`SET @@SESSION.SQL_LOG_BIN= 0`): the server refuses that with
+/// error 1227 as well, naming the rights of a setting, and it is not called a definer. The message
+/// is the server's line, but on MySQL 5.7, which names `SUPER` alone for both, where the words
+/// name both causes. The new database is gone.
+#[test]
+fn a_setting_the_account_may_not_change_is_not_called_a_definer() {
+    require_testdb!();
+    for server in servers() {
+        let (n, _made) = names(server, 1);
+        let new = &n[0];
+        let (mut s, _user) = limited(server, new);
+        let path = file(&s, "setting.sql");
+        let body = "SET @MYSQLDUMP_TEMP_LOG_BIN = @@SESSION.SQL_LOG_BIN;\nSET @@SESSION.SQL_LOG_BIN= 0;\nCREATE TABLE t (a INT);\n";
+        std::fs::write(&path, mysqldump_file(body)).unwrap();
+        let before = ours(server);
+        let e = import(&mut s, &path, new).unwrap_err();
+        assert_eq!(e.code(), "toolFailed", "{}: {e} {}", server.name, e.data());
+        let first = e.data()["firstLine"].as_str().unwrap_or_default().to_owned();
+        assert!(first.starts_with("ERROR 1227 ") && first.contains("at line 9"), "{}: {}", server.name, e.data());
+        assert_eq!(e.data()["known"], Json::Null, "{}: {e} {}", server.name, e.data());
+        let message = e.to_string();
+        assert!(message.starts_with(&first), "{}: {message}", server.name);
+        if server.name == "mysql57" {
+            assert!(message.contains("DEFINER=") && message.contains("server setting"), "{}: both causes: {message}", server.name);
+        } else {
+            assert!(!message.contains("DEFINER="), "{}: not a definer: {message}", server.name);
+        }
         assert_eq!(ours(server), before, "{}: the new database is gone", server.name);
     }
 }
@@ -647,7 +723,12 @@ fn a_plain_sql_file_no_tool_made_runs_as_written() {
         std::fs::write(&path, text).unwrap();
         let done = imported(&mut s, &path, new);
         assert_eq!(done["database"], json!(new), "{}", server.name);
-        assert_eq!(dbee_testkit::mysql(server, &format!("SELECT id, name FROM `{new}`.items ORDER BY id")).unwrap(), "1\ta\n2\tb;c\n", "{}", server.name);
+        assert_eq!(
+            dbee_testkit::mysql(server, &format!("SELECT id, name FROM `{new}`.items ORDER BY id")).unwrap(),
+            "1\ta\n2\tb;c\n",
+            "{}",
+            server.name
+        );
         assert_eq!(dbee_testkit::mysql(server, &format!("SHOW TABLES FROM `{new}`")).unwrap(), "items\n", "{}", server.name);
         assert_eq!(dbee_testkit::mysql(server, &format!("SHOW TABLES FROM `{other}`")).unwrap(), "moved\n", "{}", server.name);
     }
@@ -703,8 +784,11 @@ fn client_commands_and_local_files_are_refused() {
         ];
         for line in &lines {
             let path = dir.join("hostile.sql");
-            std::fs::write(&path, mysqldump_file(&format!("CREATE TABLE t (i INT);\nSELECT 1;\n{line}\nCREATE TABLE `{other}`.after_line (i INT);\n")))
-                .unwrap();
+            std::fs::write(
+                &path,
+                mysqldump_file(&format!("CREATE TABLE t (i INT);\nSELECT 1;\n{line}\nCREATE TABLE `{other}`.after_line (i INT);\n")),
+            )
+            .unwrap();
             let before = ours(server);
             let e = import(&mut s, &path, new).unwrap_err();
             assert_eq!(e.code(), "toolFailed", "{name} [{line}]: {e} {}", e.data());
@@ -727,8 +811,11 @@ fn a_failure_half_way_drops_the_new_database() {
         let mut s = on(server);
         let (n, _made) = names(server, 1);
         let path = file(&s, "half.sql");
-        std::fs::write(&path, mysqldump_file("CREATE TABLE a (i INT);\nINSERT INTO a VALUES (1);\nSELECT * FROM nosuchtable;\nCREATE TABLE b (i INT);\n"))
-            .unwrap();
+        std::fs::write(
+            &path,
+            mysqldump_file("CREATE TABLE a (i INT);\nINSERT INTO a VALUES (1);\nSELECT * FROM nosuchtable;\nCREATE TABLE b (i INT);\n"),
+        )
+        .unwrap();
         let before = ours(server);
         let e = import(&mut s, &path, &n[0]).unwrap_err();
         assert_eq!(e.code(), "toolFailed", "{}: {e} {}", server.name, e.data());
@@ -828,7 +915,10 @@ fn with_stub_client(server: &'static Server, tools: PathBuf, mode: SslMode) -> (
 /// version or its help.
 fn runs_of(tools: &Path, name: &str) -> Vec<String> {
     let log = std::fs::read_to_string(tools.join("ran.log")).unwrap_or_default();
-    log.lines().filter(|l| l.split(' ').next().is_some_and(|p| p.ends_with(&format!("/{name}"))) && l.contains("--defaults-file=")).map(str::to_owned).collect()
+    log.lines()
+        .filter(|l| l.split(' ').next().is_some_and(|p| p.ends_with(&format!("/{name}"))) && l.contains("--defaults-file="))
+        .map(str::to_owned)
+        .collect()
 }
 
 /// A client whose help lacks the switches that turn its own commands off (`--commands` and
@@ -882,7 +972,10 @@ fn a_mariadb_client_is_asked_for_ssl_fp_by_its_help() {
                 assert_eq!(done["tool"]["tool"], "mariadb", "{done}");
                 let runs = runs_of(&tools, "mariadb");
                 assert_eq!(runs.len(), 1, "{runs:?}");
-                assert!(runs[0].contains(" --ssl-fp=") && runs[0].contains(" --sandbox ") && runs[0].contains(&format!("--database={}", n[0])), "{runs:?}");
+                assert!(
+                    runs[0].contains(" --ssl-fp=") && runs[0].contains(" --sandbox ") && runs[0].contains(&format!("--database={}", n[0])),
+                    "{runs:?}"
+                );
             }
             other => panic!("takes {takes}: {other:?}"),
         }

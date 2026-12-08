@@ -1059,7 +1059,8 @@ fn real_import_clients_in_the_dev_image_pass_the_probe() {
 /// keep the answer).
 #[test]
 fn mariadb_s_ssl_fp_is_asked_of_the_tool_itself() {
-    let with = "  --sandbox           Disallow commands that access the file system\n  --ssl-fp=name       Server certificate fingerprint (implies --ssl).";
+    let with =
+        "  --sandbox           Disallow commands that access the file system\n  --ssl-fp=name       Server certificate fingerprint (implies --ssl).";
     let without = "  --sandbox           Disallow commands that access the file system\n  --ssl-verify-server-cert";
     let dump_line = "mariadb-dump from 13.0.2-MariaDB, client 10.20 for debian-linux-gnu (x86_64)";
     for (help, takes) in [(with, true), (without, false)] {
