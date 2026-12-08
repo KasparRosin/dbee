@@ -1,5 +1,8 @@
-//! libpq's part of a Postgres tool's command line (`pg_dump`): the connection as one conninfo in
-//! `--dbname=`, every TLS and certificate parameter explicit, and the password in `PGPASSFILE`.
+//! libpq's part of a Postgres tool's command line (`pg_dump`, `psql`, `pg_restore`): the
+//! connection as one conninfo in `--dbname=`, every TLS and certificate parameter explicit, and
+//! the password in `PGPASSFILE`; and the import's own arguments of `psql` and `pg_restore`.
+
+use std::path::Path;
 
 use super::{CommandError, ToolCommand};
 use crate::secrets::RunDir;
@@ -16,7 +19,7 @@ pub struct PgTarget<'a> {
     pub forward: Option<u16>,
     pub user: &'a str,
     pub database: &'a str,
-    /// `dbee-export-<job>`, by which a cancel finds the tool's backend.
+    /// `dbee-export-<job>-…` or `dbee-import-<job>`: the tool's sessions as the server lists them.
     pub application_name: &'a str,
 }
 
@@ -35,6 +38,54 @@ pub fn connect(cmd: &mut ToolCommand, run: &RunDir, target: &PgTarget<'_>, passw
     cmd.env("PGPASSFILE", pgpass);
     cmd.hide.push(password.to_owned());
     Ok(())
+}
+
+/// `psql`'s arguments for running a plain dump that dbee writes on its standard input
+/// ([`crate::restrict`]): no `~/.psqlrc`, stop at the first error, the whole file in one
+/// transaction, no command tags. Its output is not read. [`connect`] adds the connection.
+pub fn psql_args(cmd: &mut ToolCommand) -> Result<(), CommandError> {
+    cmd.flag("--no-psqlrc");
+    cmd.option("--set", "ON_ERROR_STOP=1")?;
+    cmd.flag("--single-transaction");
+    cmd.flag("--quiet");
+    cmd.option("--file", "-")?;
+    cmd.stdin = true;
+    cmd.stdout = false;
+    Ok(())
+}
+
+/// `pg_restore`'s arguments for writing the archive at `archive` as a script on its standard
+/// output, which psql runs ([`psql_args`]): no connection; a line per entry on its error output
+/// (the progress, [`restore_progress`]); without owners and grants (`--no-owner --no-acl`) unless
+/// `keep_owners`; only the entries of the list file `list` when given. Nothing is read from its
+/// standard input.
+pub fn restore_args(cmd: &mut ToolCommand, archive: &Path, keep_owners: bool, list: Option<&Path>) -> Result<(), CommandError> {
+    cmd.flag("--verbose");
+    if !keep_owners {
+        cmd.flag("--no-owner");
+        cmd.flag("--no-acl");
+    }
+    if let Some(list) = list {
+        cmd.option("--use-list", list)?;
+    }
+    cmd.option("--file", "-")?;
+    if super::has_nul(archive.as_os_str()) {
+        return Err(CommandError::Nul);
+    }
+    cmd.args.push(archive.as_os_str().to_owned());
+    cmd.stdin = false;
+    cmd.stdout = true;
+    Ok(())
+}
+
+/// The entry a `pg_restore --verbose` line says it restores, as the progress names it:
+/// `creating TABLE "public.t"` → `TABLE public.t`, `processing data for table "public.t"` →
+/// `public.t`, `executing SEQUENCE SET s` → `SEQUENCE SET s`; `None` for every other line.
+pub fn restore_progress(line: &str) -> Option<String> {
+    let text = line.split_once(": ").map_or(line, |(_, rest)| rest);
+    let entry =
+        text.strip_prefix("processing data for table ").or_else(|| text.strip_prefix("creating ")).or_else(|| text.strip_prefix("executing "))?;
+    Some(entry.replace('"', ""))
 }
 
 /// How many connections libpq opens through an SSH forward under `tls`: one, except under
@@ -221,5 +272,64 @@ mod tests {
         let pgpass = cmd.env.iter().find(|(n, _)| n == "PGPASSFILE").map(|(_, v)| std::path::PathBuf::from(v)).unwrap();
         assert_eq!(std::fs::read_to_string(pgpass).unwrap(), "*:*:*:*:s3cr3t\\:pw\n");
         assert_eq!(cmd.hide, ["s3cr3t:pw"]);
+    }
+
+    fn args(cmd: &ToolCommand) -> Vec<String> {
+        cmd.args.iter().map(|a| a.to_string_lossy().into_owned()).collect()
+    }
+
+    /// psql reads the file from dbee on its input, stops at its first error, runs it as one
+    /// transaction and reads no `~/.psqlrc`; its output is not read.
+    #[test]
+    fn psql_runs_its_input_in_one_transaction_and_stops_at_the_first_error() {
+        let run = RunDir::create(&crate::secrets::test_base()).unwrap();
+        let mut cmd = ToolCommand::new("/usr/lib/postgresql/18/bin/psql", &run);
+        psql_args(&mut cmd).unwrap();
+        connect(&mut cmd, &run, &target(None), "pw", &tls("require", Root::Unused, true)).unwrap();
+        let a = args(&cmd);
+        assert_eq!(a.len(), 7, "{a:?}");
+        assert_eq!(a[..6], ["--no-psqlrc", "--set=ON_ERROR_STOP=1", "--single-transaction", "--quiet", "--file=-", "--no-password"]);
+        assert!(a[6].starts_with("--dbname="), "{a:?}");
+        assert!(cmd.stdin && !cmd.stdout);
+    }
+
+    /// pg_restore writes the archive as a script on its output and connects nowhere; owners and
+    /// grants are left out unless kept; the archive comes last.
+    #[test]
+    fn pg_restore_writes_the_archive_s_script_on_its_output() {
+        let run = RunDir::create(&crate::secrets::test_base()).unwrap();
+        let archive = std::path::Path::new("/dumps/--shop.dump");
+        let list = std::path::Path::new("/run/picked-0.list");
+        for (keep_owners, list) in [(false, None), (true, Some(list))] {
+            let mut cmd = ToolCommand::new("/usr/lib/postgresql/18/bin/pg_restore", &run);
+            restore_args(&mut cmd, archive, keep_owners, list).unwrap();
+            let mut want = vec!["--verbose"];
+            if !keep_owners {
+                want.extend(["--no-owner", "--no-acl"]);
+            }
+            if list.is_some() {
+                want.push("--use-list=/run/picked-0.list");
+            }
+            want.extend(["--file=-", "/dumps/--shop.dump"]);
+            assert_eq!(args(&cmd), want.iter().map(|w| (*w).to_owned()).collect::<Vec<_>>(), "{keep_owners}");
+            assert!(!cmd.stdin && cmd.stdout);
+            assert!(!cmd.env.iter().any(|(k, _)| k.to_string_lossy().starts_with("PG")), "{:?}", cmd.env);
+        }
+        let mut cmd = ToolCommand::new("/usr/lib/postgresql/18/bin/pg_restore", &run);
+        assert!(matches!(restore_args(&mut cmd, std::path::Path::new("/a\0b.dump"), false, None), Err(CommandError::Nul)));
+    }
+
+    #[test]
+    fn restore_progress_names_the_entry_of_each_verbose_line() {
+        for (line, entry) in [
+            ("pg_restore: creating TABLE \"public.t\"", Some("TABLE public.t")),
+            ("pg_restore: processing data for table \"public.t\"", Some("public.t")),
+            ("pg_restore: executing SEQUENCE SET s", Some("SEQUENCE SET s")),
+            ("pg_restore: creating CONSTRAINT \"public.t t_pkey\"", Some("CONSTRAINT public.t t_pkey")),
+            ("pg_restore: connecting to database for restore", None),
+            ("pg_restore: error: could not execute query", None),
+        ] {
+            assert_eq!(restore_progress(line).as_deref(), entry, "{line}");
+        }
     }
 }

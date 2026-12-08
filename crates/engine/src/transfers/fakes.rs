@@ -46,7 +46,7 @@ pub(crate) const SPECS: &[CommandSpec] = &[CommandSpec {
     label: "Fake Transfers (test)",
     menu: &[],
     shortcut: None,
-    params: "{ms? = 3000, rows? = 48210, total?: n | null, items?, object?, step?: \"committing\" | \"cleaning\" | [step] | null, stepMs? = 800, stopStep?: \"cleaning\" | null, stopMs? = 1000, previewMs? = 150, fail?: {code, afterMs?, known?, object?, serverCode?, why?, leftTable?}, warnings?: [\"sequenceNotAdvanced\" | \"contentlessFullText\" | \"settingDropped\" | \"routineGrantsNotKept\"], preview?: \"table\" | \"newTable\" | \"notUtf8\" | \"cut\" | \"problems\" | \"needsValue\" | ImportDraft, tools?: \"found\" | \"missing\" | \"sandboxed\" | \"refused\" | \"picked\", facts?: \"plain\" | \"archive\" | \"dataOnly\" | \"compressed\" | \"incomplete\" | \"mismatch\" | \"olderTarget\", dialogs?: {<dialog name>: {<data key>: value}}}",
+    params: "{ms? = 3000, rows? = 48210, total?: n | null, items?, object?, step?: \"committing\" | \"cleaning\" | [step] | null, stepMs? = 800, stopStep?: \"cleaning\" | null, stopMs? = 1000, previewMs? = 150, fail?: {code, afterMs?, known?, object?, serverCode?, why?, leftTable?}, warnings?: [\"sequenceNotAdvanced\" | \"contentlessFullText\" | \"routineGrantsNotKept\"], preview?: \"table\" | \"newTable\" | \"notUtf8\" | \"cut\" | \"problems\" | \"needsValue\" | ImportDraft, tools?: \"found\" | \"missing\" | \"sandboxed\" | \"refused\" | \"picked\", facts?: \"plain\" | \"archive\" | \"dataOnly\" | \"compressed\" | \"incomplete\" | \"mismatch\" | \"olderTarget\", dialogs?: {<dialog name>: {<data key>: value}}}",
     enabled: cmd::always,
     run: arm,
     journal: false,
@@ -676,8 +676,6 @@ fn file_facts(case: &str, kind: DbKind, database: &str, restore: Option<ToolStat
         made_by: Some(made_by(kind)),
         made: Some("2026-12-01 14:30:00".into()),
         complete: Some(true),
-        has_drops: true,
-        has_owners: kind == DbKind::Postgres,
         fits: true,
         suggested_name: Some(dbee_dump::inspect::suggested_name(
             Some(database),
@@ -695,7 +693,6 @@ fn file_facts(case: &str, kind: DbKind, database: &str, restore: Option<ToolStat
             source: Some(DumpSource { engine: "PostgreSQL".into(), version: Some("18.1".into()), database: Some(database.into()) }),
             made_by: Some(made_by(DbKind::Postgres)),
             archive_format: Some("1.16".into()),
-            has_owners: true,
             tables: Some(tables.to_vec()),
             objects: Some(ObjectCounts { tables: 4, views: 2, routines: 3, triggers: 1, events: 0 }),
             fits: kind == DbKind::Postgres,
@@ -709,7 +706,18 @@ fn file_facts(case: &str, kind: DbKind, database: &str, restore: Option<ToolStat
     match case {
         "archive" => archive(),
         "olderTarget" => FileFacts { older_target: Some(Versions { file: "PostgreSQL 18".into(), server: "PostgreSQL 14".into() }), ..archive() },
-        "dataOnly" => FileFacts { data_only: true, has_drops: false, has_owners: false, ..plain },
+        "dataOnly" => FileFacts {
+            fits: false,
+            why: Some(Words::new(
+                "rowsOnly",
+                "This file holds rows dbee exported: it makes no tables, so it loads only into a database that already has its tables.",
+            )),
+            what_to_do: Some(Words::new(
+                "importIntoItsTables",
+                "Import it into the database that has these tables, or export the whole database with Export Database… to make a new one.",
+            )),
+            ..plain
+        },
         "compressed" => FileFacts { compressed: true, ..plain },
         "incomplete" => FileFacts { complete: Some(false), ..plain },
         "mismatch" => {
@@ -1105,7 +1113,6 @@ fn warning(code: WarningCode) -> Warning {
             ("public.prices_id_seq", "The sequence public.prices_id_seq was not moved past the imported ids: this user may not change it.")
         }
         WarningCode::ContentlessFullText => ("notes_fts", "notes_fts is a contentless full-text table: its text is not in the file."),
-        WarningCode::SettingDropped => ("transaction_timeout", "SET transaction_timeout was left out: this server does not know it."),
         WarningCode::RoutineGrantsNotKept => ("app_db.refresh_totals", "The grants on app_db.refresh_totals were not kept: grant them again."),
         WarningCode::ForeignKeyDamagedInFile => {
             ("main.child", "2 row(s) of the file's own tables reference nothing in the file (first: child → parent).")

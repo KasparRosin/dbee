@@ -1,7 +1,7 @@
 //! `database.inspectFile`: what a dump file is, read in a job without running any of it
 //! ([`dbee_dump::inspect`]), and whether it fits the connection: its engine, the server it came
-//! from against this one, the `pg_restore` a PostgreSQL archive needs, and the name NEW DATABASE
-//! proposes against the databases the server already has.
+//! from against this one, the client an import runs (`pg_restore`, `psql`, `mysql`, `mariadb`),
+//! and the name NEW DATABASE proposes against the databases the server already has.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -9,7 +9,7 @@ use std::sync::Arc;
 use dbee_config::DbKind;
 use dbee_driver::Purpose;
 use dbee_dump::inspect::{self, Inspected, Kind};
-use dbee_dump::tools::{ArchiveFormat, Need, Version, search};
+use dbee_dump::tools::{ArchiveFormat, Need, ToolFamily, Version, search};
 
 use super::{DumpKind, DumpSource, FileFacts, MadeBy, ObjectCounts, Versions, tools};
 use crate::jobs::Stop;
@@ -43,17 +43,18 @@ pub(super) fn dump_kind(kind: Kind) -> DumpKind {
         Kind::MysqlSql => DumpKind::MysqlSql,
         Kind::MariadbSql => DumpKind::MariadbSql,
         Kind::SqliteSql => DumpKind::SqliteSql,
+        Kind::SqliteDatabase => DumpKind::SqliteDatabase,
         Kind::Sql => DumpKind::Sql,
     }
 }
 
-/// Whether a file of `kind` can go into a connection of `to`; unknown SQL is tried anywhere (the
-/// allowlist of the connection's engine judges each statement).
+/// Whether a file of `kind` can go into a connection of `to`. SQL no known tool made goes into
+/// any: the engine's own client (or SQLite) runs it as written into a new database.
 pub(super) fn fits(kind: Kind, to: DbKind) -> bool {
     match kind {
         Kind::PgArchive | Kind::PgSql => to == DbKind::Postgres,
         Kind::MysqlSql | Kind::MariadbSql => matches!(to, DbKind::MySql | DbKind::MariaDb),
-        Kind::SqliteSql => to == DbKind::Sqlite,
+        Kind::SqliteSql | Kind::SqliteDatabase => to == DbKind::Sqlite,
         Kind::Sql => true,
     }
 }
@@ -64,14 +65,18 @@ fn engine_of(kind: Kind) -> &'static str {
         Kind::PgArchive | Kind::PgSql => "PostgreSQL",
         Kind::MysqlSql => "MySQL",
         Kind::MariadbSql => "MySQL or MariaDB",
-        Kind::SqliteSql => "SQLite",
+        Kind::SqliteSql | Kind::SqliteDatabase => "SQLite",
         Kind::Sql => "SQL",
     }
 }
 
 /// The words of a file that cannot go into this connection.
 pub(super) fn mismatch(kind: Kind, to: DbKind) -> (Words, Words) {
-    let what = if kind == Kind::PgArchive { "a PostgreSQL archive".to_owned() } else { format!("a {} dump", engine_of(kind)) };
+    let what = match kind {
+        Kind::PgArchive => "a PostgreSQL archive".to_owned(),
+        Kind::SqliteDatabase => "a SQLite database file".to_owned(),
+        _ => format!("a {} dump", engine_of(kind)),
+    };
     (
         Words::new("otherEngine", format!("This file is {what}; this connection is {}.", product(to))),
         Words::new("useOtherConnection", format!("Import it into a {} connection.", engine_of(kind))),
@@ -104,14 +109,9 @@ pub(super) fn dump_incomplete(facts: &Inspected) -> EngineError {
         .into_error("The file ends early: it has no end mark, so it was cut; nothing was imported.")
 }
 
-/// Why a file of `kind`, which is not a dump of `to`'s engine, cannot be imported into `to`: SQL
-/// no known tool made (`unknownMaker`) or a dump of another engine (`dumpMismatch`).
+/// `dumpMismatch`: a file of `kind`, a dump of another engine than `to`'s, cannot be imported
+/// into `to`.
 pub(super) fn not_for(kind: Kind, to: DbKind) -> EngineError {
-    if kind == Kind::Sql {
-        let (why, what) = unknown_maker(to);
-        return super::DatabaseError::DumpRefused { why, object: None, statement: None, line: None, what_to_do: what }
-            .into_error("No known tool made this file; nothing was imported.");
-    }
     let (why, _) = mismatch(kind, to);
     let connection_kind = match to {
         DbKind::Postgres => "postgres",
@@ -122,34 +122,26 @@ pub(super) fn not_for(kind: Kind, to: DbKind) -> EngineError {
     super::DatabaseError::DumpMismatch { file_kind: dump_kind(kind), connection_kind: connection_kind.into() }.into_error(why.message)
 }
 
-/// Why an import into `to` refuses a file of SQL no known tool made, and what to do, in the
-/// words the import answers with.
-pub(super) fn unknown_maker(to: DbKind) -> (Words, Words) {
-    let why = Words::new("unknownMaker", "No known tool made this file, so dbee cannot tell whether it is complete.");
-    let tools = match to {
-        DbKind::Postgres => "pg_dump or dbee, as plain SQL or an archive",
-        DbKind::MySql | DbKind::MariaDb => "mysqldump, mariadb-dump or dbee",
-        DbKind::Sqlite => "dbee or the sqlite3 shell's .dump",
-    };
-    (why, Words::new("useDumpTool", format!("Export the database again with {tools}.")))
-}
-
 /// The facts as the command answers them.
 fn facts_of(read: &Inspected, to: Option<&For>, tool: Option<super::ToolState>, suggested: Option<String>) -> FileFacts {
+    // dbee's rows make no table: they go into no new database (`rowsOnly`), and the words name
+    // the engine they came from when it is not this connection's.
     let rows = dbee_rows_of(read);
-    // MySQL, MariaDB and SQLite import only a dump a known tool made: a file of other SQL (or
-    // none at all) is refused there, in these words.
-    let refused = to
-        .filter(|t| read.kind == Kind::Sql && t.kind != DbKind::Postgres)
-        .map(|t| if read.data_only { super::import::rows_only_words(read) } else { unknown_maker(t.kind) });
-    let fit = refused.is_none() && to.is_none_or(|t| fits(read.kind, t.kind) && rows.is_none_or(|e| rows_fit(e, t.kind)));
-    let (why, what_to_do) = match (to, rows, refused) {
-        (_, _, Some((why, what))) => (Some(why), Some(what)),
-        (Some(t), Some(engine), None) if !fit => (
+    let fit = !read.empty && to.is_none_or(|t| fits(read.kind, t.kind) && rows.is_none());
+    let (why, what_to_do) = match (to, rows) {
+        _ if read.empty => {
+            let (why, what) = super::import::empty_words();
+            (Some(why), Some(what))
+        }
+        (Some(t), Some(engine)) if !rows_fit(engine, t.kind) => (
             Some(Words::new("otherEngine", format!("This file holds rows dbee exported from {engine}; this connection is {}.", product(t.kind)))),
-            Some(Words::new("useOtherConnection", format!("Import it into a {engine} connection."))),
+            Some(Words::new("useOtherConnection", format!("Run it in a query tab of a {engine} connection."))),
         ),
-        (Some(t), None, None) if !fit => {
+        (Some(_), Some(_)) => {
+            let (why, what) = super::import::rows_only_words(read);
+            (Some(why), Some(what))
+        }
+        (Some(t), None) if !fit => {
             let (why, what) = mismatch(read.kind, t.kind);
             (Some(why), Some(what))
         }
@@ -170,9 +162,6 @@ fn facts_of(read: &Inspected, to: Option<&For>, tool: Option<super::ToolState>, 
         made: read.made.clone(),
         archive_format: read.archive_format.map(|f| format!("{}.{}", f.major, f.minor)),
         complete: read.complete,
-        has_drops: read.has_drops,
-        has_owners: read.has_owners,
-        data_only: read.data_only,
         tables: read
             .tables
             .as_ref()
@@ -184,6 +173,42 @@ fn facts_of(read: &Inspected, to: Option<&For>, tool: Option<super::ToolState>, 
         tool,
         older_target,
         suggested_name: suggested,
+    }
+}
+
+/// `ask` (a connection's export search) as the search for the client an import of `read` runs:
+/// `pg_restore` and the `psql` beside it for a PostgreSQL archive (the set that reads its format
+/// and has a `psql` that may run its script), `psql` for a plain
+/// PostgreSQL dump, the connection's family's client for a MySQL or MariaDB dump, and the
+/// connection's client for SQL no known tool made; `None` for dbee's rows and for a file of
+/// another engine, which no client of this connection imports.
+pub(super) fn import_ask(mut ask: tools::Ask, read: &Inspected) -> Option<tools::Ask> {
+    let postgres = ask.family == ToolFamily::Postgres;
+    ask.need = match read.kind {
+        Kind::PgArchive if postgres => Need::PgImport { archive: read.archive_format.unwrap_or(ArchiveFormat { major: 1, minor: 16 }) },
+        _ if read.data_only || read.empty => return None,
+        Kind::PgSql | Kind::Sql if postgres => ask.need.plain_import(),
+        Kind::MysqlSql | Kind::MariadbSql | Kind::Sql if !postgres => ask.need.plain_import(),
+        _ => return None,
+    };
+    Some(ask)
+}
+
+/// The tools an archive's import runs, as its tool state and its answer name them.
+pub(super) const RESTORE_AND_PSQL: &str = "pg_restore and psql";
+
+/// `state` as an archive's import names its tools: a PostgreSQL set is found by its `pg_dump`,
+/// and the import runs the set's `pg_restore` and the `psql` beside it (the chosen tool, named
+/// [`RESTORE_AND_PSQL`], with `pg_restore`'s path).
+pub(super) fn restore_named(state: &mut super::ToolState) {
+    let restore = |path: &str| path.strip_suffix("pg_dump").map_or_else(|| path.to_owned(), |dir| format!("{dir}pg_restore"));
+    if let Some(c) = state.chosen.as_mut() {
+        c.tool = RESTORE_AND_PSQL.into();
+        c.path = restore(&c.path);
+    }
+    for f in &mut state.found {
+        f.tool = "pg_restore".into();
+        f.path = restore(&f.path);
     }
 }
 
@@ -216,10 +241,8 @@ pub(super) fn inspect_file(s: &mut Session, params: &crate::Json) -> Result<Outc
         (Some(id), Some(t)) if t.kind != DbKind::Sqlite => open_side_connection(s, id, Purpose::Browse, Arc::new(Stop::default())).ok(),
         _ => None,
     };
-    let ask = match (id, &to) {
-        (Some(id), Some(t)) if t.kind == DbKind::Postgres => tools::export_ask(s, id, false),
-        _ => None,
-    };
+    // The search for the client an import runs: none for SQLite, which needs no tool.
+    let ask = id.and_then(|id| tools::export_ask(s, id, false));
     let job = s.spawn_job("database.inspectFile", async move {
         let file = path.clone();
         let read = tokio::task::spawn_blocking(move || inspect::inspect(&file)).await;
@@ -282,33 +305,19 @@ async fn finish(
         Some(conn) => conn.list_databases().await.unwrap_or_default(),
         None => Vec::new(),
     };
-    let tool = match ask {
-        Some(mut ask) if read.kind == Kind::PgArchive => {
-            ask.need = Need::PgImport { archive: read.archive_format.unwrap_or(ArchiveFormat { major: 1, minor: 16 }) };
-            let looked = tokio::task::spawn_blocking(move || {
-                let found = search(&ask.env, ask.family);
-                let mut state = tools::look(&found, &ask).state;
-                // `pg_restore -f -` never connects: no TLS rule applies to it.
-                if !state.sandboxed {
-                    state.refusal = None;
-                }
-                state.formats = Vec::new();
-                // A tool set is found by its pg_dump; the import runs the set's pg_restore.
-                let restore = |path: &str| path.strip_suffix("pg_dump").map_or_else(|| path.to_owned(), |dir| format!("{dir}pg_restore"));
-                if let Some(c) = state.chosen.as_mut() {
-                    c.tool = "pg_restore".into();
-                    c.path = restore(&c.path);
-                }
-                for f in &mut state.found {
-                    f.tool = "pg_restore".into();
-                    f.path = restore(&f.path);
-                }
-                state
-            })
-            .await;
-            looked.ok()
-        }
-        _ => None,
+    let tool = match ask.and_then(|ask| import_ask(ask, &read)) {
+        Some(ask) => tokio::task::spawn_blocking(move || {
+            let found = search(&ask.env, ask.family);
+            let mut state = tools::look(&found, &ask).state;
+            state.formats = Vec::new();
+            if matches!(ask.need, Need::PgImport { .. }) {
+                restore_named(&mut state);
+            }
+            state
+        })
+        .await
+        .ok(),
+        None => None,
     };
     let stem = path.file_name().map(|n| n.to_string_lossy().into_owned());
     let max = to.as_ref().map_or(inspect::PG_NAME_BYTES, |t| name_bytes(t.kind));

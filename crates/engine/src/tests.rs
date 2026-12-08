@@ -1389,9 +1389,6 @@ fn database_error_data_shapes() {
         made: Some("2026-12-04 14:32".into()),
         archive_format: Some("1.16".into()),
         complete: None,
-        has_drops: true,
-        has_owners: true,
-        data_only: false,
         tables: Some(vec![TableRef { schema: "shop".into(), name: "orders".into() }]),
         objects: Some(ObjectCounts { tables: 48, views: 3, ..Default::default() }),
         fits: true,
@@ -1407,7 +1404,7 @@ fn database_error_data_shapes() {
             "kind": "pgArchive", "compressed": false,
             "source": { "engine": "PostgreSQL", "version": "18.7", "database": "shop" },
             "madeBy": { "tool": "pg_dump", "version": "18.7" }, "made": "2026-12-04 14:32", "archiveFormat": "1.16",
-            "complete": null, "hasDrops": true, "hasOwners": true, "dataOnly": false,
+            "complete": null,
             "tables": [{ "schema": "shop", "table": "orders" }],
             "objects": { "tables": 48, "views": 3, "routines": 0, "triggers": 0, "events": 0 },
             "fits": true, "why": null, "whatToDo": null, "tool": null,
@@ -1426,6 +1423,7 @@ fn database_error_data_shapes() {
         (DumpKind::MysqlSql, "mysqlSql"),
         (DumpKind::MariadbSql, "mariadbSql"),
         (DumpKind::SqliteSql, "sqliteSql"),
+        (DumpKind::SqliteDatabase, "sqliteDatabase"),
         (DumpKind::Sql, "sql"),
     ] {
         assert_eq!(serde_json::to_value(kind).unwrap(), json!(name));
@@ -1575,7 +1573,6 @@ fn words_warnings_and_step_shapes() {
         [
             "sequenceNotAdvanced",
             "contentlessFullText",
-            "settingDropped",
             "routineGrantsNotKept",
             "foreignKeyDamagedInFile",
             "settingNotCopied",

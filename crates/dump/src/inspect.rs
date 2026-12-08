@@ -1,11 +1,10 @@
 //! What a dump file is, read without running any of it: its kind, the tool and server that made
-//! it, whether it is complete, and what its statements do as a whole.
+//! it, and whether it is complete.
 //!
 //! A plain file is read once to its end (through gzip when its first bytes are gzip's): its first
-//! [`HEAD`] bytes give the maker's header, its last bytes the maker's trailer, and every statement
-//! between goes through the splitter for the facts (drops, owners, data only). A PostgreSQL
-//! custom-format archive is read from its header and its table of contents, which lie at its
-//! start; no tool runs.
+//! [`HEAD`] bytes give the maker's header, its last bytes the maker's trailer; its statements are
+//! not read. A PostgreSQL custom-format archive is read from its header and its table of
+//! contents, which lie at its start; no tool runs.
 
 use std::fs::File;
 use std::io::{BufReader, ErrorKind, Read};
@@ -13,14 +12,14 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use dbee_sql::Dialect;
-use dbee_sql::dumpfilter::postgres::Facts;
 use dbee_sql::dumpfilter::trailer::{self, Maker};
 use dbee_sql::export::file_mark;
-use dbee_sql::splitter::{Piece, SplitError, Splitter, Statement};
 
 use crate::exec::is_gzip;
 use crate::tools::ArchiveFormat;
 
+/// The first 16 bytes of every SQLite database file.
+pub const SQLITE_HEADER: &[u8; 16] = b"SQLite format 3\0";
 /// The bytes of a plain file's start its header is read from.
 pub const HEAD: usize = 64 << 10;
 /// The most tables an archive's facts list; the counts go on past it.
@@ -62,6 +61,8 @@ pub enum Kind {
     MysqlSql,
     MariadbSql,
     SqliteSql,
+    /// A SQLite database file, by its first 16 bytes ([`SQLITE_HEADER`]).
+    SqliteDatabase,
     /// SQL that no known tool's header names.
     #[default]
     Sql,
@@ -74,6 +75,8 @@ pub struct Counts {
     pub views: u64,
     pub routines: u64,
     pub triggers: u64,
+    /// Every entry of its table of contents.
+    pub entries: u64,
 }
 
 /// What [`inspect`] read.
@@ -97,9 +100,10 @@ pub struct Inspected {
     pub archive_format: Option<ArchiveFormat>,
     /// Whether the maker's trailer is there; `None` for a file without a known trailer.
     pub complete: Option<bool>,
-    pub has_drops: bool,
-    pub has_owners: bool,
+    /// The file holds rows only: dbee's export of rows, by its first line.
     pub data_only: bool,
+    /// The file holds nothing, or white space only (gunzipped, for gzip).
+    pub empty: bool,
     /// An archive's tables, `(schema, name)`, at most [`TABLES_KEPT`].
     pub tables: Option<Vec<(String, String)>>,
     pub counts: Option<Counts>,
@@ -114,7 +118,7 @@ impl Inspected {
             Kind::SqliteSql if self.tool.as_ref().is_some_and(|(t, _)| t == "dbee") => Some(Maker::DbeeSqlite),
             Kind::SqliteSql => Some(Maker::Sqlite3Shell),
             Kind::Sql if self.tool.as_ref().is_some_and(|(t, _)| t == "dbee") => Some(Maker::DbeeRows),
-            Kind::PgArchive | Kind::Sql => None,
+            Kind::PgArchive | Kind::SqliteDatabase | Kind::Sql => None,
         }
     }
 
@@ -196,38 +200,34 @@ fn read_plain_or_archive(mut r: impl Read, quit: &AtomicBool) -> Result<Inspecte
     if head.starts_with(b"PGDMP") {
         return Ok(archive(&mut std::io::Cursor::new(head).chain(r)));
     }
+    // A database file is known by its head; the rest of it is not read.
+    if head.starts_with(SQLITE_HEADER) {
+        return Ok(Inspected { kind: Kind::SqliteDatabase, engine: Some("SQLite"), ..Inspected::default() });
+    }
     let mut facts = header(&head);
-    let dialect = match facts.kind {
-        Kind::MysqlSql | Kind::MariadbSql => Dialect::MySql,
-        Kind::SqliteSql => Dialect::Sqlite,
-        // dbee's rows of another engine are split as that engine reads them.
-        Kind::Sql if facts.engine == Some("MySQL") => Dialect::MySql,
-        Kind::Sql if facts.engine == Some("SQLite") => Dialect::Sqlite,
-        Kind::PgSql | Kind::PgArchive | Kind::Sql => Dialect::Postgres,
-    };
-    let mut scan =
-        Scan { split: Splitter::new(dialect), failed: false, refused: None, pg: Facts::default(), drops: false, creates: false, data: false };
+    let blank = |bytes: &[u8]| bytes.iter().all(u8::is_ascii_whitespace);
+    let mut empty = blank(&head);
     let mut tail: Vec<u8> = Vec::new();
-    let take = |bytes: &[u8], scan: &mut Scan, tail: &mut Vec<u8>| {
-        scan.push(bytes);
+    let take = |bytes: &[u8], tail: &mut Vec<u8>| {
         tail.extend_from_slice(bytes);
         if tail.len() > trailer::TAIL.saturating_mul(2) {
             tail.drain(..tail.len().saturating_sub(trailer::TAIL));
         }
     };
-    take(&head, &mut scan, &mut tail);
+    take(&head, &mut tail);
     if !cut && n == HEAD {
         let mut buf = vec![0u8; crate::exec::CHUNK];
         loop {
             if quit.load(Ordering::Relaxed) {
                 return Err("stopped".into());
             }
-            if scan.refused.is_some() {
-                break;
-            }
             match r.read(&mut buf) {
                 Ok(0) => break,
-                Ok(k) => take(buf.get(..k).unwrap_or(&[]), &mut scan, &mut tail),
+                Ok(k) => {
+                    let bytes = buf.get(..k).unwrap_or(&[]);
+                    empty = empty && blank(bytes);
+                    take(bytes, &mut tail);
+                }
                 Err(e) if e.kind() == ErrorKind::Interrupted => {}
                 Err(_) => {
                     cut = true;
@@ -236,18 +236,6 @@ fn read_plain_or_archive(mut r: impl Read, quit: &AtomicBool) -> Result<Inspecte
             }
         }
     }
-    scan.end();
-    if let Some(e) = scan.refused {
-        return Err(format!("{e}"));
-    }
-    if facts.kind == Kind::PgSql || facts.kind == Kind::Sql {
-        facts.has_drops = scan.pg.has_drops;
-        facts.has_owners = scan.pg.has_owners;
-        facts.data_only = scan.pg.data_only();
-    } else {
-        facts.has_drops = scan.drops;
-        facts.data_only = scan.data && !scan.creates;
-    }
     if facts.kind == Kind::SqliteSql && trailer::complete(Maker::DbeeSqlite, &tail) {
         facts.tool = Some(("dbee".into(), None));
     }
@@ -255,67 +243,8 @@ fn read_plain_or_archive(mut r: impl Read, quit: &AtomicBool) -> Result<Inspecte
         facts.made = mysql_made(&tail);
     }
     facts.complete = facts.maker().map(|m| !cut && trailer::complete(m, &tail));
+    facts.empty = empty;
     Ok(facts)
-}
-
-/// The statements' facts, gathered as the file goes by.
-struct Scan {
-    split: Splitter,
-    failed: bool,
-    /// A statement of more tokens than dbee checks: the file cannot be imported, and is read no
-    /// further.
-    refused: Option<SplitError>,
-    pg: Facts,
-    drops: bool,
-    creates: bool,
-    data: bool,
-}
-
-impl Scan {
-    fn push(&mut self, bytes: &[u8]) {
-        if self.failed {
-            return;
-        }
-        if self.split.push(bytes).is_err() {
-            self.failed = true;
-            return;
-        }
-        self.drain();
-    }
-
-    fn end(&mut self) {
-        if !self.failed {
-            self.split.finish();
-            self.drain();
-        }
-    }
-
-    fn drain(&mut self) {
-        loop {
-            match self.split.next_piece() {
-                Ok(Some(Piece::Statement(st))) => self.see(&st),
-                Ok(Some(_)) => {}
-                Ok(None) => return,
-                Err(e) => {
-                    self.failed = true;
-                    if matches!(e, SplitError::TooManyTokens { .. }) {
-                        self.refused = Some(e);
-                    }
-                    return;
-                }
-            }
-        }
-    }
-
-    fn see(&mut self, st: &Statement) {
-        self.pg.see(st);
-        match st.keywords.first().map(String::as_str) {
-            Some("DROP") => self.drops = true,
-            Some("CREATE") => self.creates = true,
-            Some("INSERT" | "REPLACE" | "COPY") => self.data = true,
-            _ => {}
-        }
-    }
 }
 
 /// The engine named by the first line dbee's INSERT writer gives a SQL file of rows
@@ -352,6 +281,7 @@ fn header(head: &[u8]) -> Inspected {
             if let Some(engine) = dbee_rows(line).filter(|_| !shell_warning) {
                 facts.engine = Some(engine);
                 facts.tool = Some(("dbee".into(), None));
+                facts.data_only = true;
                 return facts;
             }
         }
@@ -559,9 +489,8 @@ impl<R: Read> Archive<'_, R> {
             return None;
         }
         let entries = total.min(TOC_MAX);
-        let mut counts = Counts::default();
+        let mut counts = Counts { entries: total, ..Counts::default() };
         let mut tables = Vec::new();
-        let (mut owners, mut data, mut defines) = (false, false, false);
         for _ in 0..entries {
             let id = self.int()?;
             self.int()?; // had dumper
@@ -579,7 +508,7 @@ impl<R: Read> Archive<'_, R> {
             if self.at_least(1, 16) {
                 self.int()?; // relkind
             }
-            let owner = self.string()?.unwrap_or_default();
+            self.string()?; // owner
             self.string()?; // with oids
             // Dependencies, up to a string that is none.
             let mut deps = 0u32;
@@ -601,7 +530,6 @@ impl<R: Read> Archive<'_, R> {
             for _ in 0..=self.off_size {
                 self.byte()?;
             }
-            owners |= !owner.is_empty();
             if let Some(kept) = self.entries.as_mut() {
                 kept.push(TocEntry { id, desc: desc.clone(), namespace: namespace.clone(), tag: tag.clone(), deps: ids });
             }
@@ -615,18 +543,9 @@ impl<R: Read> Archive<'_, R> {
                 "VIEW" | "MATERIALIZED VIEW" => counts.views = counts.views.saturating_add(1),
                 "FUNCTION" | "PROCEDURE" | "AGGREGATE" => counts.routines = counts.routines.saturating_add(1),
                 "TRIGGER" | "EVENT TRIGGER" => counts.triggers = counts.triggers.saturating_add(1),
-                "TABLE DATA" | "SEQUENCE SET" | "BLOBS" | "BLOB DATA" | "LARGE OBJECTS" => data = true,
                 _ => {}
             }
-            if matches!(
-                desc.as_str(),
-                "TABLE" | "VIEW" | "MATERIALIZED VIEW" | "FUNCTION" | "PROCEDURE" | "SCHEMA" | "SEQUENCE" | "TYPE" | "INDEX" | "CONSTRAINT"
-            ) {
-                defines = true;
-            }
         }
-        facts.has_owners = owners;
-        facts.data_only = data && !defines;
         facts.tables = Some(tables);
         facts.counts = Some(counts);
         Some(())
@@ -723,8 +642,22 @@ mod tests {
         e.finish().unwrap()
     }
 
+    /// A file of no bytes or of white space only is empty, gzipped too; a byte of anything else
+    /// anywhere, past the head too, makes it not empty.
     #[test]
-    fn complete_has_drops_owners_data_only() {
+    fn a_file_of_nothing_or_white_space_is_empty() {
+        for bytes in [b"".to_vec(), b" \n\t\r\n\n".to_vec(), gzip(b"\n\n"), gzip(b""), b"\n".repeat(HEAD + 10)] {
+            assert!(read(&bytes).empty, "{bytes:?}");
+        }
+        let mut late = b"\n".repeat(HEAD + 10);
+        late.push(b';');
+        for bytes in [b"-- x\n".to_vec(), b" ;".to_vec(), gzip(b"\nSELECT 1;\n"), late] {
+            assert!(!read(&bytes).empty, "{:?}", bytes.get(..20));
+        }
+    }
+
+    #[test]
+    fn header_and_trailer_of_a_plain_pg_dump() {
         let whole = format!(
             "{PG_HEAD}DROP TABLE public.t;\nCREATE TABLE public.t (a int);\nALTER TABLE public.t OWNER TO app;\nCOPY public.t (a) FROM stdin;\n1\n\\.\n{PG_END}"
         );
@@ -734,18 +667,18 @@ mod tests {
         assert_eq!(f.server_version.as_deref(), Some("18.1"));
         assert_eq!(f.tool, Some(("pg_dump".into(), Some("18.1".into()))));
         assert_eq!(f.complete, Some(true));
-        assert!(f.has_drops && f.has_owners && !f.data_only, "{f:?}");
-        assert!(!f.compressed);
+        assert!(!f.data_only && !f.compressed, "{f:?}");
 
+        // Its statements are not read: pg_dump's rows only are a dump like any other.
         let data = format!("{PG_HEAD}COPY public.t (a) FROM stdin;\n1\n\\.\nSELECT pg_catalog.setval('public.t_a_seq', 3, true);\n{PG_END}");
         let f = read(data.as_bytes());
-        assert!(f.data_only && !f.has_drops && !f.has_owners, "{f:?}");
+        assert!(!f.data_only && f.complete == Some(true), "{f:?}");
 
         let cut = &whole[..whole.find("-- PostgreSQL database dump complete").unwrap()];
         assert_eq!(read(cut.as_bytes()).complete, Some(false));
 
         let z = read(&gzip(whole.as_bytes()));
-        assert!(z.compressed && z.complete == Some(true) && z.has_drops, "{z:?}");
+        assert!(z.compressed && z.complete == Some(true), "{z:?}");
         // A gzip stream cut short: the file is not whole.
         let g = gzip(whole.as_bytes());
         assert_eq!(read(&g[..g.len() - 12]).complete, Some(false));
@@ -760,7 +693,7 @@ mod tests {
         let pg = "INSERT INTO \"orders\" (\"id\", \"note\") VALUES\n  (CAST('1' AS integer), CAST('a' AS text));\n";
         let f = rows("-- dbee rows export (PostgreSQL)\n", pg);
         assert_eq!((f.kind, f.engine, f.tool.clone()), (Kind::Sql, Some("PostgreSQL"), Some(("dbee".into(), None))), "{f:?}");
-        assert!(f.data_only && f.complete == Some(false) && !f.has_drops, "without its last line it is not complete: {f:?}");
+        assert!(f.data_only && f.complete == Some(false), "without its last line it is not complete: {f:?}");
         let f = rows("-- dbee rows export (PostgreSQL)\n", &format!("{pg}-- dbee rows export complete\n"));
         assert_eq!((f.complete, f.maker()), (Some(true), Some(Maker::DbeeRows)), "{f:?}");
         let my = "SET time_zone = '+00:00';\nINSERT INTO `my``t` (`id`, `n`) VALUES\n  (1, 'it''s \\\\ x');\n";
@@ -793,7 +726,7 @@ mod tests {
         assert_eq!(f.tool, Some(("mysqldump".into(), Some("8.0.40".into()))));
         assert_eq!(f.made.as_deref(), Some("2026-12-04 21:00:07"));
         assert_eq!(f.complete, Some(true));
-        assert!(f.has_drops && !f.data_only);
+        assert!(!f.data_only);
 
         let maria = my
             .replace("-- MySQL dump 10.13  Distrib 8.0.40,", "-- MariaDB dump 10.19  Distrib 11.4.4-MariaDB,")
@@ -851,6 +784,19 @@ mod tests {
         assert_eq!(mysql_made(b"\n-- Dump completed on 2026-12-06  0:05:03\n").as_deref(), Some("2026-12-06 00:05:03"));
         assert_eq!(mysql_made(b"\n-- Dump completed on 2026-12-05 21:00:07\n").as_deref(), Some("2026-12-05 21:00:07"));
         assert_eq!(mysql_made(b"\n-- Dump completed on 2026-12-06  x:05:03\n"), None);
+    }
+
+    /// A SQLite database file is known by its first 16 bytes: no maker, no trailer.
+    #[test]
+    fn a_sqlite_database_file_is_known_by_its_head() {
+        let mut db = SQLITE_HEADER.to_vec();
+        db.extend_from_slice(&[0u8; 4080]);
+        let f = read(&db);
+        assert_eq!((f.kind, f.engine, f.complete, f.tool.clone(), f.maker()), (Kind::SqliteDatabase, Some("SQLite"), None, None, None), "{f:?}");
+        let f = read(&gzip(&db));
+        assert_eq!((f.kind, f.compressed), (Kind::SqliteDatabase, true), "{f:?}");
+        let f = read(b"SQLite format 3 is not a database\n");
+        assert_eq!(f.kind, Kind::Sql, "{f:?}");
     }
 
     #[test]

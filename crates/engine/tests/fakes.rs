@@ -654,14 +654,13 @@ fn fake_dialogs_facts_and_results() {
         (&plain["kind"], &plain["compressed"], &plain["complete"], &plain["fits"]),
         (&json!("sqliteSql"), &json!(false), &json!(true), &json!(true))
     );
-    for key in ["kind", "compressed", "source", "madeBy", "made", "complete", "hasDrops", "hasOwners", "dataOnly", "fits", "why", "whatToDo", "tool"]
-    {
+    for key in ["kind", "compressed", "source", "madeBy", "made", "complete", "fits", "why", "whatToDo", "tool"] {
         assert!(plain.get(key).is_some(), "{key}: {plain}");
     }
     assert_eq!(facts(&mut s, "shop.sql.gz")["compressed"], true);
     for (name, check) in [
         ("archive", json!({ "kind": "pgArchive", "archiveFormat": "1.16" })),
-        ("dataOnly", json!({ "dataOnly": true, "hasDrops": false })),
+        ("dataOnly", json!({ "fits": false })),
         ("incomplete", json!({ "complete": false })),
         ("mismatch", json!({ "fits": false })),
         ("olderTarget", json!({ "olderTarget": { "file": "PostgreSQL 18", "server": "PostgreSQL 14" } })),
@@ -729,7 +728,7 @@ fn fake_transfer_walks_every_step() {
 #[cfg(feature = "fakes")]
 #[test]
 fn fake_results_carry_each_warning() {
-    let all = ["sequenceNotAdvanced", "contentlessFullText", "settingDropped", "routineGrantsNotKept"];
+    let all = ["sequenceNotAdvanced", "contentlessFullText", "routineGrantsNotKept"];
     let mut s = sqlite(json!({ "ms": 50, "warnings": all }));
     let (schema, table) = a_table(&s);
     let file = s.home.home.join("shop.sql");

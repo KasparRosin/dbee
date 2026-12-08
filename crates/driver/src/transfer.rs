@@ -333,6 +333,11 @@ impl Progress {
         Progress::known(&self.items_total)
     }
 
+    /// The items' total, once the job knows it.
+    pub fn set_items_total(&self, total: Option<u64>) {
+        self.items_total.store(total.unwrap_or(UNKNOWN), Ordering::Relaxed);
+    }
+
     /// How far it is, 0 to 1: by items when counted, else by bytes, else by rows; `None` when no
     /// total is known.
     pub fn share(&self) -> Option<f64> {
