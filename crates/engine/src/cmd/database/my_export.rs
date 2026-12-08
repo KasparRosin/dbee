@@ -147,9 +147,9 @@ pub(super) async fn run(
 ///   tool too.
 ///
 /// Triggers and routines the account may not see the server leaves out of these lists, and the
-/// tool leaves them out with no word. When `conn` does not open or a statement fails other than
-/// by the server's refusal, the tool is not asked to leave anything out: it tries, and says
-/// itself what it cannot read.
+/// tool leaves them out with no word. When `conn` does not open, nothing is left out; when a
+/// statement fails other than by the server's refusal, its kind is not: the tool tries it, and
+/// says itself what it cannot read.
 async fn stops(conn: impl Future<Output = Result<Arc<dyn Connection>, SideError>>, database: &str) -> Vec<(MyObjects, Warning)> {
     let conn = match conn.await {
         Ok(conn) => conn,
