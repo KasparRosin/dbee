@@ -6,22 +6,29 @@
 //! read: `.dump`, `.backup`, `.sql` and `.gz` on PostgreSQL, `.sql` and `.gz` elsewhere, then all
 //! files). Each file FILE settles on is read by `database.inspectFile`, and its facts say what the
 //! file is in one grey line under FILE (`Archive of shop from PostgreSQL 18.7, made 2026-12-04
-//! 14:32: 48 tables.`, `Plain SQL, gzip-compressed, of shop from PostgreSQL 18.7.`, `… Data
-//! only.`), with a second one when it comes from a newer server. Under them one plain line says
-//! the file's statements run with every right of the account dbee signs in as, so it is trusted
-//! as a program is. A file that does not fit, or is cut short, says why under FILE instead, and
-//! the main button is off.
+//! 14:32: 48 tables.`, `Plain SQL, gzip-compressed, of shop from PostgreSQL 18.7.`, `Plain SQL.
+//! dbee doesn't know what made it: psql runs it as written.`, `SQLite database file: SQLite copies
+//! it whole into the new file.`), with a second one when it comes from a newer server. Under them
+//! one plain line names the program that runs the file and says it runs like a script with the
+//! connection's rights (`psql runs this file like a script, with your connection's rights: import
+//! only a file you trust.`). A file that does not fit, or is cut short, says why under FILE
+//! instead, in the engine's words, and the main button is off.
 //!
-//! NAME names the new database (on SQLite NEW FILE names the file to make). An archive lists its
-//! tables, all ticked; "Keep owners and grants" is off, and greyed for a file that names none.
-//! Only a PostgreSQL archive needs a tool (`pg_restore`): its line, block, sandbox or refusal line
-//! stand under the rest, as Export Database… draws them. Enter in a field presses IMPORT.
+//! NAME names the new database (on SQLite NEW FILE names the file to make); a file read that fits
+//! brings it into view. An archive lists its tables, all ticked, and offers "Keep owners and
+//! grants" (off); a plain PostgreSQL file says its owners and grants are applied as written. The
+//! tool is the one the file's facts name (`tool`, the engine's tool state for every server
+//! engine: `pg_restore and psql` for an archive, `psql`, `mysql` or `mariadb` for plain SQL): its
+//! line, block, sandbox or refusal line stand under the rest, as Export Database… draws them, and
+//! first in the body when they stop the import. Why IMPORT is off stands under the fields when no
+//! other line says it. Enter in a field presses IMPORT.
 //!
 //! Automation ids: `dialog-text`, `dialog-file`, `dialog-file-error`, `dialog-file-what-to-do`,
 //! `dialog-choose`, `dialog-file-facts` (value: the line, or `reading`), `dialog-older-target`,
 //! `dialog-trust`, `dialog-name`, `dialog-target-file`, `dialog-tables-*`, `dialog-tables-unread`
-//! (an archive whose table list dbee can't read), `dialog-keep-owners`, the tool's ids as Export
-//! Database… has them, `dialog-ok`, `dialog-cancel`; `dialog-body` while the body scrolls (the
+//! (an archive whose table list dbee can't read), `dialog-keep-owners`, `dialog-owners` (a plain
+//! PostgreSQL file's line), the tool's ids as Export Database… has them, `dialog-off` (value: why
+//! IMPORT is off), `dialog-ok`, `dialog-cancel`; `dialog-body` while the body scrolls (the
 //! scrolling body, a stop of Tab).
 
 use std::path::{Path, PathBuf};
@@ -46,14 +53,15 @@ use crate::tree::thousands;
 
 const CHOOSE_FILE: &str = "Choose a file to import.";
 const NO_NAME: &str = "A name can't be empty.";
+const NO_TARGET: &str = "Choose where the new file goes.";
 /// The line under the list when a table is left out.
 const ONLY_TABLES: &str = "Only tables: views, functions and other objects are left out.";
 /// In place of TABLES for an archive whose table list dbee can't read.
 const TABLES_UNREAD: &str = "dbee can't pick tables from this archive: it imports the whole file.";
 const OWNERS_PG: &str =
     "Off: what the file makes belongs to you, and its GRANTs don't run. On: the file's owners and grants, which must exist on this server.";
-const OWNERS_NONE: &str = "This file names no owners or grants.";
-const OWNERS_MYSQL: &str = "Off: new views, routines and triggers get you as their definer. On: the file's definers, which must exist here, and your login needs the privilege to create objects for them.";
+/// A plain PostgreSQL file's line in place of Keep owners and grants: psql runs it as written.
+const OWNERS_AS_WRITTEN: &str = "Owners and grants are applied as written: the roles must exist on this server.";
 /// NAME's width.
 const NAME_W: f32 = 240.0;
 
@@ -84,6 +92,8 @@ pub(crate) struct ImportForm {
     keep_owners: bool,
     /// The keyboard has been put on FILE.
     focused: bool,
+    /// A file read that fits: NAME (on SQLite NEW FILE) comes into view in the next frame.
+    to_name: bool,
     /// CHOOSE TOOL… and CHANGE.
     pub(crate) tool_pick: ToolPick,
 }
@@ -125,16 +135,13 @@ impl ImportForm {
             ticked: Vec::new(),
             keep_owners: false,
             focused: false,
+            to_name: false,
             tool_pick: ToolPick::default(),
         }
     }
 
     pub(crate) fn connection(&self) -> &Json {
         &self.connection
-    }
-
-    fn mysql(&self) -> bool {
-        matches!(self.kind, Some(DbKind::MySql | DbKind::MariaDb))
     }
 
     fn sqlite(&self) -> bool {
@@ -193,21 +200,46 @@ impl ImportForm {
                 if !self.named {
                     self.name = facts["suggestedName"].as_str().unwrap_or_default().to_owned();
                 }
-                if facts["hasOwners"] != true {
+                if !archive(facts) {
                     self.keep_owners = false;
                 }
+                self.to_name = file_error(facts).is_none();
                 self.facts = Some(facts.clone());
             }
             Err(e) => self.unread = Some(crate::app::notice_text(e)),
         }
     }
 
-    /// The tool the file needs, as its facts say: only a PostgreSQL archive names one.
+    /// The tool state of the program an import of the file runs, as its facts say (`tool`):
+    /// none on SQLite and for a file that does not fit.
     pub(crate) fn tool(&self) -> Tool {
         match self.facts.as_ref().map(|f| &f["tool"]) {
             Some(t) if t.is_object() => Tool::Known(t.clone()),
             _ => Tool::None,
         }
+    }
+
+    /// The tool the file's tool state needs (`needs.tool`: `pg_restore`, `psql`, `mysql`,
+    /// `mariadb`), for its line and CHOOSE TOOL…'s picker; empty without one.
+    fn needed_tool(&self) -> String {
+        self.facts.as_ref().and_then(|f| f["tool"]["needs"]["tool"].as_str()).unwrap_or_default().to_owned()
+    }
+
+    /// The family `database.setTool` takes for a folder picked for the file's tool, as its tool
+    /// state names it.
+    pub(crate) fn family(&self) -> Option<String> {
+        self.facts.as_ref().and_then(|f| f["tool"]["family"].as_str()).map(str::to_owned)
+    }
+
+    /// The program that runs the file: SQLite itself, else the last one the chosen tool names
+    /// (`pg_restore and psql`: psql runs what pg_restore writes); `None` while no tool is chosen.
+    fn runner(&self) -> Option<Words> {
+        if self.sqlite() {
+            return Some(Words::from("SQLite"));
+        }
+        let chosen = self.facts.as_ref()?["tool"]["chosen"]["tool"].as_str()?;
+        let program = chosen.rsplit(" and ").next().map(str::trim).filter(|t| !t.is_empty())?;
+        Some(Words::from("").name(program))
     }
 
     /// The tables ticked, when fewer than all.
@@ -233,12 +265,32 @@ impl ImportForm {
             return Some(NO_NAME.to_owned());
         }
         if self.sqlite() && self.target.text.trim().is_empty() {
-            return Some(CHOOSE_FILE.to_owned());
+            return Some(NO_TARGET.to_owned());
         }
         if !self.ticked.is_empty() && !self.ticked.contains(&true) {
             return Some(TICK_ONE.to_owned());
         }
         None
+    }
+
+    /// Why IMPORT is off when no other line says it, for the line under the fields: FILE empty,
+    /// NAME or NEW FILE empty before anything was typed there, no table ticked. A file being read,
+    /// unread or unfit says so under FILE, a NAME emptied by typing under NAME.
+    fn off_unsaid(&self) -> Option<&'static str> {
+        if self.file.text.trim().is_empty() {
+            return Some(CHOOSE_FILE);
+        }
+        let facts = self.facts.as_ref().filter(|_| self.unread.is_none())?;
+        if file_error(facts).is_some() {
+            return None;
+        }
+        if !self.sqlite() && self.name.trim().is_empty() {
+            return (!self.named).then_some(NO_NAME);
+        }
+        if self.sqlite() && self.target.text.trim().is_empty() {
+            return Some(NO_TARGET);
+        }
+        (!self.ticked.is_empty() && !self.ticked.contains(&true)).then_some(TICK_ONE)
     }
 
     fn file_name(&self) -> String {
@@ -256,6 +308,8 @@ impl ImportForm {
             params["file"] = json!(self.target.whole().map_err(str::to_owned)?);
         } else {
             params["name"] = json!(self.name.trim());
+        }
+        if self.facts.as_ref().is_some_and(archive) {
             params["keepOwners"] = json!(self.keep_owners);
         }
         if let Some(tables) = self.narrowed() {
@@ -277,8 +331,16 @@ impl ImportForm {
     }
 }
 
-/// The fact line: what the file is, from its facts.
-pub(crate) fn fact_line(facts: &Json) -> Words {
+/// A PostgreSQL archive: the one kind of file whose tables can be picked and whose owners and
+/// grants can be left out.
+fn archive(facts: &Json) -> bool {
+    facts["kind"] == "pgArchive"
+}
+
+/// The fact line: what the file is, from its facts; for SQL no known tool made, that dbee doesn't
+/// know what made it and that `runner` (the program that runs it, when one is chosen) runs it as
+/// written.
+pub(crate) fn fact_line(facts: &Json, runner: Option<&Words>) -> Words {
     let text = |v: &Json| v.as_str().filter(|s| !s.is_empty()).map(str::to_owned);
     let database = text(&facts["source"]["database"]);
     let from = match (text(&facts["source"]["engine"]), text(&facts["source"]["version"])) {
@@ -290,9 +352,17 @@ pub(crate) fn fact_line(facts: &Json) -> Words {
     let mut w = match facts["kind"].as_str().unwrap_or_default() {
         "pgArchive" => Words::from(format!("Archive{gz}")),
         "sqliteSql" => Words::from(format!("Plain SQL{gz} for SQLite")),
+        "sqliteDatabase" => return Words::from("SQLite database file: SQLite copies it whole into the new file."),
+        "sql" => {
+            let w = Words::from(format!("Plain SQL{gz}. dbee doesn't know what made it"));
+            return match runner {
+                Some(r) => w.plain(": ").and(r).plain(" runs it as written."),
+                None => w.plain("."),
+            };
+        }
         _ => Words::from(format!("Plain SQL{gz}")),
     };
-    let known = !matches!(facts["kind"].as_str(), Some("sql" | "sqliteSql"));
+    let known = facts["kind"] != "sqliteSql";
     if known {
         if let Some(db) = database {
             // `Plain SQL, gzip-compressed, of shop`: the aside closes before the name.
@@ -310,11 +380,7 @@ pub(crate) fn fact_line(facts: &Json) -> Words {
             w = w.plain(format!(": {}", count(n, "table", "tables")));
         }
     }
-    w = w.plain(".");
-    if facts["dataOnly"] == true {
-        w = w.plain(" Data only.");
-    }
-    w
+    w.plain(".")
 }
 
 /// An archive whose table list dbee could not read: it imports the whole file.
@@ -344,15 +410,14 @@ fn older_line(facts: &Json, connection: &str) -> Option<Words> {
     )
 }
 
-/// What a file that fits is trusted with: its statements run with every right of the account
-/// that imports it (on SQLite, as written), as a program would.
-fn trust_line(sqlite: bool, connection: &str) -> Words {
-    let runs = if sqlite {
-        Words::from("Its statements run as they are written.")
-    } else {
-        Words::from("Its statements run on ").name(connection).plain(" with every right of the account dbee signs in as.")
-    };
-    runs.plain(" Import only a file you trust, as you would run a program.")
+/// What a file that fits is trusted with: `runner` runs it like a script, on a server with the
+/// connection's rights; `None` for a SQLite database file, which is copied, not run.
+fn trust_line(facts: &Json, runner: &Words, sqlite: bool) -> Option<Words> {
+    if facts["kind"] == "sqliteDatabase" {
+        return None;
+    }
+    let rights = if sqlite { "" } else { ", with your connection's rights" };
+    Some(runner.clone().plain(format!(" runs this file like a script{rights}: import only a file you trust.")))
 }
 
 /// What stops the file under FILE: the first line (danger) and what to do (small), from its facts.
@@ -372,15 +437,6 @@ pub(crate) fn file_error(facts: &Json) -> Option<(Words, Option<String>)> {
     None
 }
 
-/// What Keep owners and grants says on hover: what it does on the file's kind of server.
-fn owners_hover(has_owners: bool, mysql: bool) -> &'static str {
-    match (has_owners, mysql) {
-        (false, _) => OWNERS_NONE,
-        (true, true) => OWNERS_MYSQL,
-        (true, false) => OWNERS_PG,
-    }
-}
-
 /// Draws the dialog for `form` and acts on it.
 pub(crate) fn draw(ctx: &egui::Context, form: &mut ImportForm, pickers: &mut picker::Pickers, tags: &mut Tags) -> Act {
     if form.file.picked(pickers) {
@@ -391,8 +447,9 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut ImportForm, pickers: &mut pic
         form.target.typed = true;
     }
     let short = ctx.content_rect().height() < SHORT_WINDOW;
-    let tool = form.tool();
-    let says = tool_says(&tool, "pg_restore", &form.server).refused_pick(form.tool_pick.refused.as_deref());
+    let (tool, needed) = (form.tool(), form.needed_tool());
+    let says = tool_says(&tool, &needed, &form.server).refused_pick(form.tool_pick.refused.as_deref());
+    let runner = form.runner();
     let mut asked = form.tool_pick.picked(pickers).map_or(Act::None, |path| Act::SetTool(Some(path)));
     let (mut choose, mut choose_target, mut entered) = (false, false, false);
     // Where the file goes: a new database (or file) on the connection.
@@ -444,18 +501,19 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut ImportForm, pickers: &mut pic
                 }
                 (None, Some(facts)) => {
                     ui.add_space(4.0);
-                    let line = fact_line(facts);
+                    let line = fact_line(facts, runner.as_ref());
                     let r = ui.add(egui::Label::new(line.small_job(t.text_muted)).wrap());
                     tags.tag_value("dialog-file-facts", &r, line.to_string());
                     if let Some(older) = older_line(facts, &form.connection_name) {
                         let r = ui.add(egui::Label::new(older.small_job(t.text_muted)).wrap());
                         tags.tag_value("dialog-older-target", &r, older.to_string());
                     }
-                    // Read before the main button: whose rights the file's statements run with.
-                    ui.add_space(FIELD_GAP);
-                    let trust = trust_line(form.sqlite(), &form.connection_name);
-                    let r = ui.add(egui::Label::new(trust.small_job(t.text)).wrap());
-                    tags.tag_value("dialog-trust", &r, trust.to_string());
+                    // Read before the main button: what runs the file, and with whose rights.
+                    if let Some(trust) = runner.as_ref().and_then(|r| trust_line(facts, r, form.sqlite())) {
+                        ui.add_space(FIELD_GAP);
+                        let r = ui.add(egui::Label::new(trust.small_job(t.text)).wrap());
+                        tags.tag_value("dialog-trust", &r, trust.to_string());
+                    }
                 }
                 (None, None) if form.reading.is_some() => {
                     ui.add_space(4.0);
@@ -486,6 +544,11 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut ImportForm, pickers: &mut pic
                 entered |= field.input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 tags.tag_value("dialog-name", &field.input, form.name.as_str());
             }
+            // A file read that fits: NAME (NEW FILE) and a little below it come into view, unless
+            // the tool, first in the body, stops the import.
+            if std::mem::take(&mut form.to_name) && says.off.is_none() {
+                ui.scroll_to_rect(egui::Rect::from_min_size(ui.cursor().min, egui::vec2(1.0, FIELD_GAP)), None);
+            }
             if !form.tables.is_empty() {
                 ui.add_space(DIALOG_BODY_GAP);
                 let items: Vec<ListItem<'_>> = form.tables.iter().map(|(s, n)| ListItem { schema: Some(s.as_str()), name: n }).collect();
@@ -502,16 +565,27 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut ImportForm, pickers: &mut pic
                 let r = ui.add(egui::Label::new(Text::Small.rich(TABLES_UNREAD).color(t.text_muted)).wrap());
                 tags.tag_value("dialog-tables-unread", &r, TABLES_UNREAD);
             }
-            if !form.sqlite() && form.facts.is_some() {
-                ui.add_space(DIALOG_BODY_GAP);
-                let has_owners = form.facts.as_ref().is_some_and(|f| f["hasOwners"] == true);
-                let r = ui.add_enabled(has_owners, Checkbox::new(&mut form.keep_owners, "Keep owners and grants"));
-                let hover = owners_hover(has_owners, form.mysql());
-                let r = if has_owners { r.hint(hover) } else { r.hint_disabled(hover) };
-                tags.tag_value("dialog-keep-owners", &r, form.keep_owners);
+            match form.facts.as_ref().filter(|f| file_error(f).is_none()).map(|f| f["kind"].as_str().unwrap_or_default()) {
+                Some("pgArchive") => {
+                    ui.add_space(DIALOG_BODY_GAP);
+                    let r = ui.add(Checkbox::new(&mut form.keep_owners, "Keep owners and grants")).hint(OWNERS_PG);
+                    tags.tag_value("dialog-keep-owners", &r, form.keep_owners);
+                }
+                Some("pgSql") => {
+                    ui.add_space(DIALOG_BODY_GAP);
+                    let r = ui.add(egui::Label::new(Text::Small.rich(OWNERS_AS_WRITTEN).color(t.text_muted)).wrap());
+                    tags.tag_value("dialog-owners", &r, OWNERS_AS_WRITTEN);
+                }
+                _ => {}
             }
             if !first {
                 tool_part(ui, &says, None, tags, &mut asked);
+            }
+            // Why IMPORT is off, when nothing above says it.
+            if let Some(why) = form.off_unsaid() {
+                ui.add_space(DIALOG_BODY_GAP);
+                let r = ui.add(egui::Label::new(Text::Small.rich(why).color(t.text_muted)).wrap());
+                tags.tag_value("dialog-off", &r, why);
             }
             buttons[0].enabled = form.off().is_none() && says.off.is_none();
         })
@@ -540,7 +614,7 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut ImportForm, pickers: &mut pic
         Err(_) => Act::None,
     };
     if matches!(asked, Act::ChooseTool) {
-        form.tool_pick.choose(pickers, "pg_restore", ctx);
+        form.tool_pick.choose(pickers, &needed, ctx);
         asked = Act::None;
     }
     match pressed {
@@ -557,8 +631,8 @@ mod tests {
 
     fn archive() -> Json {
         json!({ "kind": "pgArchive", "compressed": false, "source": { "engine": "PostgreSQL", "version": "18.7", "database": "shop" },
-                "madeBy": { "tool": "pg_dump", "version": "18.7" }, "made": "2026-12-04 14:32:00", "complete": true, "hasDrops": true,
-                "hasOwners": true, "dataOnly": false, "fits": true, "why": null, "whatToDo": null, "tool": null,
+                "madeBy": { "tool": "pg_dump", "version": "18.7" }, "made": "2026-12-04 14:32:00", "complete": null,
+                "fits": true, "why": null, "whatToDo": null, "tool": tool("pg_restore", "pg_restore and psql"),
                 "objects": { "tables": 48, "views": 3, "routines": 2, "triggers": 0, "events": 0 },
                 "tables": [{ "schema": "public", "table": "orders" }], "suggestedName": "shop_2026_12_04" })
     }
@@ -576,22 +650,72 @@ mod tests {
 
     fn plain() -> Json {
         json!({ "kind": "pgSql", "compressed": false, "source": { "engine": "PostgreSQL", "version": "18.7", "database": "shop" },
-                "madeBy": { "tool": "pg_dump", "version": "18.7" }, "made": null, "complete": true, "hasDrops": true, "hasOwners": true,
-                "dataOnly": false, "fits": true, "why": null, "whatToDo": null, "tool": null })
+                "madeBy": { "tool": "pg_dump", "version": "18.7" }, "made": null, "complete": true,
+                "fits": true, "why": null, "whatToDo": null, "tool": tool("psql", "psql") })
     }
 
+    /// A tool state that needs `needs` and chose `chosen` (`pg_restore and psql` for an archive).
+    fn tool(needs: &str, chosen: &str) -> Json {
+        json!({ "family": "postgres", "needs": { "tool": needs, "atLeast": "14" },
+                "chosen": { "tool": chosen, "version": "18.7", "path": format!("/usr/lib/postgresql/18/bin/{needs}"), "picked": false },
+                "found": [], "install": null, "sandboxed": false, "refusal": null, "formats": [] })
+    }
+
+    /// A form on a connection of `kind` that has read `facts` from a file in a throwaway home.
+    fn read(kind: DbKind, facts: Json) -> (ImportForm, dbee_testkit::TempHome) {
+        let home = dbee_testkit::temp_home(None, None);
+        let data = json!({ "connection": 1, "database": "shop", "folder": home.home });
+        let mut form = ImportForm::new(&data, Some(kind), ("Shop local", "PostgreSQL 14.25"), "", None, None);
+        let path = home.home.join("shop.dump");
+        std::fs::write(&path, b"PGDMP").unwrap();
+        form.file.text = path.display().to_string();
+        form.reading(None);
+        form.inspected(&path.display().to_string(), None, &Ok(facts));
+        (form, home)
+    }
+
+    /// The fact line by kind: SQL no known tool made says that dbee doesn't know what made it and
+    /// which program runs it (none named while no tool is chosen); a SQLite database file is its
+    /// own kind.
     #[test]
     fn the_fact_line_says_what_the_file_is() {
-        assert_eq!(fact_line(&archive()).to_string(), "Archive of shop from PostgreSQL 18.7, made 2026-12-04 14:32: 48 tables.");
-        assert_eq!(fact_line(&plain()).to_string(), "Plain SQL of shop from PostgreSQL 18.7.");
+        assert_eq!(fact_line(&archive(), None).to_string(), "Archive of shop from PostgreSQL 18.7, made 2026-12-04 14:32: 48 tables.");
+        assert_eq!(fact_line(&plain(), None).to_string(), "Plain SQL of shop from PostgreSQL 18.7.");
         let mut gz = plain();
         gz["compressed"] = json!(true);
-        gz["dataOnly"] = json!(true);
-        assert_eq!(fact_line(&gz).to_string(), "Plain SQL, gzip-compressed, of shop from PostgreSQL 18.7. Data only.");
+        assert_eq!(fact_line(&gz, None).to_string(), "Plain SQL, gzip-compressed, of shop from PostgreSQL 18.7.");
         let mysql = json!({ "kind": "mysqlSql", "source": { "engine": "MySQL", "version": "8.0.46", "database": "app-db-1" } });
-        assert_eq!(fact_line(&mysql).to_string(), "Plain SQL of app-db-1 from MySQL 8.0.46.");
-        assert_eq!(fact_line(&json!({ "kind": "sqliteSql" })).to_string(), "Plain SQL for SQLite.");
-        assert_eq!(fact_line(&json!({ "kind": "sql" })).to_string(), "Plain SQL.");
+        assert_eq!(fact_line(&mysql, None).to_string(), "Plain SQL of app-db-1 from MySQL 8.0.46.");
+        assert_eq!(fact_line(&json!({ "kind": "sqliteSql" }), None).to_string(), "Plain SQL for SQLite.");
+        let psql = Words::from("").name("psql");
+        let unknown = json!({ "kind": "sql", "madeBy": null, "source": null });
+        assert_eq!(fact_line(&unknown, Some(&psql)).to_string(), "Plain SQL. dbee doesn't know what made it: psql runs it as written.");
+        assert_eq!(fact_line(&unknown, None).to_string(), "Plain SQL. dbee doesn't know what made it.");
+        let db = json!({ "kind": "sqliteDatabase", "source": { "engine": "SQLite" } });
+        assert_eq!(fact_line(&db, None).to_string(), "SQLite database file: SQLite copies it whole into the new file.");
+    }
+
+    /// The trust line names the program that runs the file, the last one the chosen tool names
+    /// (psql for an archive, which pg_restore turns into a script), with the connection's rights;
+    /// on SQLite SQLite itself; none for a SQLite database file, or while no tool is chosen.
+    #[test]
+    fn the_trust_line_names_the_program_that_runs_the_file() {
+        let trust = |kind, facts: Json| {
+            let (form, _home) = read(kind, facts.clone());
+            form.runner().and_then(|r| trust_line(&facts, &r, form.sqlite())).map(|w| w.to_string())
+        };
+        let said = "psql runs this file like a script, with your connection's rights: import only a file you trust.";
+        assert_eq!(trust(DbKind::Postgres, archive()).as_deref(), Some(said), "an archive");
+        assert_eq!(trust(DbKind::Postgres, plain()).as_deref(), Some(said), "a plain file");
+        let mut mysql = plain();
+        mysql["tool"] = tool("mysql", "mysql");
+        assert!(trust(DbKind::MySql, mysql).is_some_and(|t| t.starts_with("mysql runs this file like a script, with your")));
+        let mut missing = archive();
+        missing["tool"]["chosen"] = Json::Null;
+        assert_eq!(trust(DbKind::Postgres, missing), None, "no tool chosen: no program to name");
+        let sqlite = json!({ "kind": "sqliteSql", "fits": true, "tool": null });
+        assert_eq!(trust(DbKind::Sqlite, sqlite).as_deref(), Some("SQLite runs this file like a script: import only a file you trust."));
+        assert_eq!(trust(DbKind::Sqlite, json!({ "kind": "sqliteDatabase", "fits": true, "tool": null })), None, "a copy runs nothing");
     }
 
     #[test]
@@ -627,8 +751,8 @@ mod tests {
     }
 
     /// IMPORT's params: the file, the new database's name (the file's suggestion until one is
-    /// typed) and Keep owners, never where the file goes; the tables only when fewer than all are
-    /// ticked, and none ticked keeps IMPORT off.
+    /// typed) and Keep owners for an archive, never where the file goes; the tables only when
+    /// fewer than all are ticked, and none ticked keeps IMPORT off.
     #[test]
     fn the_params_follow_the_choices() {
         let home = dbee_testkit::temp_home(None, None);
@@ -649,5 +773,34 @@ mod tests {
         assert!(p.get("tables").is_none(), "every table: no list");
         form.ticked = vec![false];
         assert_eq!(form.params(), Err(TICK_ONE.to_owned()));
+        assert_eq!(form.off_unsaid(), Some(TICK_ONE), "said under the fields");
+        let (form, _home) = read(DbKind::Postgres, plain());
+        let p = form.params().unwrap();
+        assert!(p.get("keepOwners").is_none(), "a plain file's owners and grants run as written: {p}");
+        assert_eq!((form.needed_tool(), form.family()), ("psql".to_owned(), Some("postgres".to_owned())), "CHOOSE TOOL… asks for psql");
+    }
+
+    /// Why IMPORT is off stands under the fields only when no other line says it: FILE empty,
+    /// NAME empty before a name was typed; not while the file is read or does not fit (FILE says
+    /// it), nor for a NAME emptied by typing (NAME says it).
+    #[test]
+    fn why_import_is_off_is_said_once() {
+        let home = dbee_testkit::temp_home(None, None);
+        let data = json!({ "connection": 1, "folder": home.home });
+        let form = ImportForm::new(&data, Some(DbKind::Postgres), ("Shop local", "PostgreSQL 14.25"), "", None, None);
+        assert_eq!(form.off_unsaid(), Some(CHOOSE_FILE));
+        let mut unnamed = archive();
+        unnamed["suggestedName"] = json!("");
+        let (mut form, _home) = read(DbKind::Postgres, unnamed);
+        assert_eq!(form.off_unsaid(), Some(NO_NAME), "no name suggested");
+        form.named = true;
+        assert_eq!((form.off_unsaid(), form.off().as_deref()), (None, Some(NO_NAME)), "NAME's own error says it");
+        let mut unfit = plain();
+        unfit["fits"] = json!(false);
+        unfit["why"] = json!({ "code": "emptyFile", "message": "The file is empty." });
+        let (form, _home) = read(DbKind::Postgres, unfit);
+        assert_eq!((form.off_unsaid(), form.off().as_deref()), (None, Some("The file is empty.")), "FILE says it");
+        let (form, _home) = read(DbKind::Sqlite, json!({ "kind": "sqliteSql", "fits": true, "tool": null }));
+        assert_eq!(form.off_unsaid(), Some(NO_TARGET), "no NEW FILE");
     }
 }
