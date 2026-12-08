@@ -95,7 +95,6 @@ fn statements(file: &Path, sql: &str, allowed: Option<&[PathBuf]>, progress: &Pr
         while rows.next().map_err(|e| failed(e, sql, Some(text.as_str())))?.is_some() {}
         progress.bytes.fetch_add(u64::try_from(text.len()).unwrap_or(u64::MAX), Ordering::Relaxed);
     }
-    drop(batch);
     let open = !conn.is_autocommit();
     conn.close().map_err(|(_, e)| from_sqlite(e))?;
     Ok(open)
