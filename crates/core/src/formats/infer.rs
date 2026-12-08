@@ -241,6 +241,17 @@ mod tests {
         assert_eq!(i.guess(), ColumnGuess { kind: Kind::Text, max_chars: 5, values: 2, nulls: 1 });
     }
 
+    /// A JSON file's column with an object or an array in it is JSON, whatever else it holds: its
+    /// strings, numbers and `true`/`false` are JSON values of the column, not text.
+    #[test]
+    fn a_column_with_an_object_or_an_array_is_json() {
+        let point = ReadAs::default();
+        let doc = [RawValue::Json("{\"a\": 1}".into()), RawValue::Text("text".into()), RawValue::Null, RawValue::Json("[]".into())];
+        assert_eq!(guess(&doc, point), Kind::Json);
+        assert_eq!(guess(&[RawValue::Number("1".into()), RawValue::Json("[1]".into()), RawValue::Bool(true)], point), Kind::Json);
+        assert_eq!(guess(&texts(&["{\"a\": 1}", "[]"]), point), Kind::Text, "a CSV's text is text");
+    }
+
     /// A number written with a leading zero or a plus sign (a postal code, an account number, a
     /// phone number) is text: a number column would drop the zeros and the sign.
     #[test]

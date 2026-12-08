@@ -272,7 +272,10 @@ fn suggested_types_per_engine() {
     ];
     assert_eq!(suggest(Dialect::Postgres, &cols, true), ["bigint", "numeric", "boolean", "timestamp", "jsonb", "text"]);
     assert_eq!(suggest(Dialect::MySql, &cols, true), ["BIGINT", "DECIMAL(65,30)", "TINYINT(1)", "DATETIME(6)", "JSON", "VARCHAR(12)"]);
-    assert_eq!(suggest(Dialect::Sqlite, &cols, true), ["INTEGER", "NUMERIC", "BOOLEAN", "DATETIME", "TEXT", "TEXT"]);
+    // SQLite's JSON: its driver reads a column declared so as JSON, so a JSON file's strings go
+    // into it as JSON strings.
+    assert_eq!(suggest(Dialect::Sqlite, &cols, true), ["INTEGER", "NUMERIC", "BOOLEAN", "DATETIME", "JSON", "TEXT"]);
+    assert_eq!(column_info(Dialect::Sqlite, &nc("doc", "JSON", false)).class, TypeClass::Json);
     for (d, types) in [
         (Dialect::Postgres, suggest(Dialect::Postgres, &cols, true)),
         (Dialect::MySql, suggest(Dialect::MySql, &cols, true)),
