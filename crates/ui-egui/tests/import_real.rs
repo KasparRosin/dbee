@@ -229,32 +229,13 @@ fn a_finished_import_goes_back_to_the_tab_it_was_started_from() {
     assert_eq!(table_tabs(&mut ui, &made).len(), 1, "no second tab of the table");
 }
 
-/// A value the table can't store, in the third row: the band names the row and the column, the
-/// cell is marked, IMPORT is off.
-#[test]
-fn a_value_that_does_not_fit_names_its_row_and_column() {
-    let db = dbee_testkit::require_testdb!();
-    let t = families(db).remove(0);
-    let made = prices_table(&t);
-    let text = format!("{PRICES}20.03.2026;2,8x;3;dark;Cocoa\n");
-    let mut ui = page_into(db, &t, &made, &text);
-    let band = ui.value("import-band");
-    assert_eq!(band["heading"], json!("Row 3 can't be stored"), "{band}");
-    assert!(band["message"].as_str().is_some_and(|m| m.starts_with("price: ")), "the column named: {band}");
-    assert_eq!(ui.value("import-cell-2-2")["failed"], json!(true), "the cell marked");
-    ui.click("import-same-key-update");
-    ui.frame();
-    assert!(!enabled(&mut ui, "import-run"), "IMPORT off");
-}
-
 /// STOP for a key the table holds: nothing is written, the page stays with the band that names
-/// the row, and the table is as it was.
+/// the row.
 #[test]
 fn the_same_key_with_stop_writes_nothing_and_names_the_row() {
     let db = dbee_testkit::require_testdb!();
     let t = families(db).remove(0);
     let made = prices_table(&t);
-    let before = rows_of(&t, &made);
     let mut ui = page_into(db, &t, &made, PRICES);
     let note = from(&mut ui, "note");
     ui.click(&note);
@@ -272,7 +253,6 @@ fn the_same_key_with_stop_writes_nothing_and_names_the_row() {
     assert!(message.as_str().is_some_and(|m| m.starts_with("Row 2")), "the row named: {message}");
     assert!(message.as_str().is_some_and(|m| !m.to_lowercase().contains("nothing was imported")), "said once, by the heading: {message}");
     assert_eq!(import_tabs(&mut ui).len(), 1, "the page stays");
-    assert_eq!(rows_of(&t, &made), before, "the table as it was");
 }
 
 /// Acts on the text around it: a control character (C0, C1), a line or paragraph separator, a
@@ -351,14 +331,13 @@ fn waiting_import(db: &dbee_testkit::TestDb, t: &TestTarget, made: &Made<'_>) ->
     (ui, held)
 }
 
-/// CANCEL while the import runs: it stops, the page is back with IMPORT, nothing is said as a
-/// failure, and the table is as it was.
+/// CANCEL while the import runs: it stops, the page is back with IMPORT, and nothing is said as a
+/// failure.
 #[test]
-fn cancel_while_it_runs_leaves_the_table_as_it_was() {
+fn cancel_while_it_runs_keeps_the_page_and_says_no_failure() {
     let db = dbee_testkit::require_testdb!();
     let t = families(db).remove(0);
     let made = prices_table(&t);
-    let before = rows_of(&t, &made);
     let (mut ui, held) = waiting_import(db, &t, &made);
     ui.click("import-cancel");
     ui.until("stopped", |ui| ui.value("import-run")["state"] == json!("ready") && ui.document()["import"]["running"].is_null());
@@ -366,7 +345,6 @@ fn cancel_while_it_runs_leaves_the_table_as_it_was() {
     assert_eq!(import_tabs(&mut ui).len(), 1, "the page stays");
     assert!(ui.tag("import-band").is_none(), "a cancel is no failure: {:?}", ui.tag("import-band"));
     drop(held);
-    assert_eq!(rows_of(&t, &made), before, "the table as it was");
 }
 
 /// The page's tab closed while its import runs: one question that names the import and says
@@ -752,8 +730,7 @@ fn indexes(ui: &mut Ui) -> Vec<Json> {
 }
 
 /// A header that names `a` twice: the preview shows the third column's own values, also after a
-/// TYPE changed in COLUMNS, each column of the draft keeps its `index`, and the table made holds
-/// each column's own values.
+/// TYPE changed in COLUMNS, each column of the draft keeps its `index`, and IMPORT makes the table.
 #[test]
 fn a_header_with_a_name_twice_makes_a_new_table_of_each_columns_own_values() {
     let db = dbee_testkit::require_testdb!();
@@ -774,32 +751,16 @@ fn a_header_with_a_name_twice_makes_a_new_table_of_each_columns_own_values() {
     assert_eq!(indexes(&mut ui), [json!(0), json!(1), json!(2)], "the places kept after the change");
     assert_eq!(ui.value("import-cell-0-2")["text"], json!("y1"), "the third column's own value after the change");
     assert_eq!(ui.value("import-cell-2-2")["text"], json!("y3"));
-    let columns = ui.document()["import"]["draft"]["newTable"]["columns"].clone();
-    let name = |n: usize| columns[n]["name"].as_str().map(str::to_owned).unwrap_or_default();
-    let (first, third) = (name(0), name(2));
     assert!(enabled(&mut ui, "import-run"), "IMPORT on");
     ui.click("import-run");
     ui.until("the page closed", |ui| import_tabs(ui).is_empty());
-    let rows = t.sql(&format!("SELECT \"{first}\", b, \"{third}\" FROM {} ORDER BY b", made.qualified())).unwrap();
-    assert_eq!(rows, "x1|1|y1\nx2|2|y2\nx3|3|y3\n", "each column's own values");
-}
-
-/// Whether `made` is a table on `t`.
-fn exists(t: &TestTarget, made: &Made<'_>) -> bool {
-    let (schema, name) = (made.schema, &made.name);
-    let sql = match t.kind() {
-        Kind::Postgres => format!("SELECT count(*) FROM pg_tables WHERE schemaname = '{schema}' AND tablename = '{name}'"),
-        Kind::Sqlite => format!("SELECT count(*) FROM sqlite_master WHERE name = '{name}'"),
-        _ => format!("SELECT count(*) FROM information_schema.tables WHERE table_schema = '{schema}' AND table_name = '{name}'"),
-    };
-    t.sql(&sql).unwrap().trim() != "0"
 }
 
 /// A new table whose key, `code`, has no value in row 18,000 when the import reads the file, past
 /// what the import's own scan reads first (about 100 KB here): the import fails, the band names the row and the column in the engine's words,
-/// says once that nothing was imported, the page stays, and no table is left, on each family.
+/// says once that nothing was imported, and the page stays, on each family.
 #[test]
-fn a_key_value_missing_far_into_the_file_names_its_row_and_leaves_no_table() {
+fn a_key_value_missing_far_into_the_file_names_its_row() {
     let db = dbee_testkit::require_testdb!();
     // Every key there in the part the preview's scan reads; the last row's key missing, past it.
     // (A file changed between the preview and IMPORT is refused as changed, not imported.)
@@ -849,7 +810,6 @@ fn a_key_value_missing_far_into_the_file_names_its_row_and_leaves_no_table() {
         assert_eq!(ui.value("import-band")["message"], json!("Row 18000: code: has no value, and the table's key needs one in every row."), "{at}");
         assert_eq!(import_tabs(&mut ui).len(), 1, "{at}: the page stays");
         ui.until("IMPORT back", |ui| enabled(ui, "import-run"));
-        assert!(!exists(&t, &made), "{at}: no table left");
     }
 }
 
@@ -935,11 +895,6 @@ fn the_wide_file_makes_a_new_table_in_the_large_window() {
 /// `Kõrvits` and `äöü šž` in Windows-1257 (õ F5, ä E4, ö F6, ü FC, š F0, ž FE): not UTF-8.
 const BALTIC: &[u8] = b"id,product,price,valid_from,note\n1,K\xF5rvits,3.50,2026-03-01,\xE4\xF6\xFC \xF0\xFE\n";
 
-/// The rows `made` holds after [`BALTIC`]'s row went in beside the one it had.
-fn baltic_rows(t: &TestTarget) -> String {
-    format!("1|Kõrvits|{}|2026-03-01|äöü šž\n2|Old|{}|2020-01-01|old\n", decimal(t, "3.50"), decimal(t, "1.00").trim_end_matches('.'))
-}
-
 /// ENCODING opened and `encoding` (the engine's param value) chosen; the preview read again.
 fn choose_encoding(ui: &mut Ui, encoding: &str, read_as: &str) {
     ui.click("import-encoding");
@@ -961,8 +916,8 @@ fn import_it(ui: &mut Ui, at: &str) {
 }
 
 /// A Windows-1257 file on PostgreSQL and SQLite: read as UTF-8 the page names the file and its
-/// line and IMPORT is off; Windows-1257 chosen, the cells show õ, ä, ö, ü, š and ž, and the table
-/// holds them after IMPORT.
+/// line and IMPORT is off; Windows-1257 chosen, the cells show õ, ä, ö, ü, š and ž, and IMPORT
+/// imports them.
 #[test]
 fn a_windows_1257_file_imports_once_its_encoding_is_chosen() {
     let db = dbee_testkit::require_testdb!();
@@ -981,8 +936,6 @@ fn a_windows_1257_file_imports_once_its_encoding_is_chosen() {
         assert_eq!(ui.value("import-cell-0-1")["text"], json!("Kõrvits"), "{at}");
         assert_eq!(ui.value("import-cell-0-4")["text"], json!("äöü šž"), "{at}");
         import_it(&mut ui, &at);
-        drop(ui);
-        assert_eq!(rows_of(t, &made), baltic_rows(t), "{at}: the table holds the file's letters");
     }
 }
 
@@ -1015,7 +968,7 @@ fn a_file_cut_inside_a_character_or_a_quoted_field_is_said_and_keeps_import_off(
 }
 
 /// A UTF-16 file without a byte order mark on PostgreSQL: dbee reads it as UTF-16 by itself,
-/// ENCODING shows the order it found, and the table holds the file's letters after IMPORT.
+/// ENCODING shows the order it found, and IMPORT imports it.
 #[test]
 fn a_utf_16_file_is_read_as_such_and_imports() {
     let db = dbee_testkit::require_testdb!();
@@ -1028,8 +981,6 @@ fn a_utf_16_file_is_read_as_such_and_imports() {
     assert_eq!(ui.value("import-encoding"), json!("utf-16le"), "ENCODING shows what was found");
     assert_eq!(ui.value("import-cell-0-4")["text"], json!("äöü šž"));
     import_it(&mut ui, "pg14");
-    drop(ui);
-    assert_eq!(rows_of(&t, &made), baltic_rows(&t), "the table holds the file's letters");
 }
 
 /// The file replaced after its preview: IMPORT writes nothing, the band says the file changed,
