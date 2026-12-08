@@ -136,6 +136,8 @@ async fn run(plan: NewDatabase, control: SideConnect, job: u64, stop: &Stop, pro
         browse_tls: plan.browse_tls,
         via,
         allow_public_key: false,
+        fingerprint: None,
+        ssl_fp: false,
     };
     let libpq = match tls_plan(&input) {
         Ok(ToolTls::Libpq(libpq)) => libpq,
