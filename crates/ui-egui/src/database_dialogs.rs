@@ -525,6 +525,14 @@ fn install_part(install: &Json) -> Option<String> {
     install["line"].as_str().map(str::trim).filter(|l| !l.is_empty()).map(str::to_owned)
 }
 
+/// `words` and then `tool` as names: each program of what the engine names together
+/// (`pg_restore and psql`) a name of its own, the `and` between them plain words.
+fn and_tools(words: Words, tool: &str) -> Words {
+    let mut programs = tool.split(" and ");
+    let first = words.name(programs.next().unwrap_or_default());
+    programs.fold(first, |w, program| w.plain(" and ").name(program))
+}
+
 pub(crate) fn tool_says(tool: &Tool, name: &str, server: &str) -> ToolSays {
     let blank = |state| ToolSays {
         state,
@@ -578,14 +586,14 @@ pub(crate) fn tool_says(tool: &Tool, name: &str, server: &str) -> ToolSays {
                     ToolSays {
                         state,
                         value: json!({ "state": state, "tool": tool, "version": version, "path": path }),
-                        line: Some((Words::from("Runs ").name(tool).plain(format!(" {version} (")).name(folder_of(path)).plain(")."), false)),
+                        line: Some((and_tools(Words::from("Runs "), tool).plain(format!(" {version} (")).name(folder_of(path)).plain(")."), false)),
                         // What the tool checks otherwise than dbee's own connection.
                         second: t["tlsNote"]["message"].as_str().map(str::to_owned),
                         ..blank(state)
                     }
                 }
                 None => {
-                    let first = Words::from("dbee needs ").name(needed).plain(format!(" {at_least} or newer"));
+                    let first = and_tools(Words::from("dbee needs "), needed).plain(format!(" {at_least} or newer"));
                     let first = if server.is_empty() { first.plain(".") } else { first.plain(format!(" for {server}.")) };
                     ToolSays {
                         line: Some((first, true)),
