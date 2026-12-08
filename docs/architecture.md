@@ -89,6 +89,7 @@ M1's and M2's crates are all in place. The driver interface exists, and the engi
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-08 | minor | The `crates/ui-egui` row names the import page, the transfer dialogs and the footer's transfer line. |
 | 2026-12-08 | minor | A dump is imported by the database's own client (`psql`, `mysql`, `mariadb`, SQLite itself); the tools' search finds each client; several tables are written as separate files. |
 | 2026-12-06 | minor | A SQLite replace in the data flow's item 10; `dump::sqlite_plan`. |
 | 2026-12-06 | minor | A PostgreSQL replace and a MySQL or MariaDB dump import in the data flow's item 10; `crates/dump`'s `plan` and `exec_mysql`. |
