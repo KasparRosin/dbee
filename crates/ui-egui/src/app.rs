@@ -316,8 +316,8 @@ pub(crate) struct View {
     /// Export Database…'s form while the export it started runs: a `toolMissing` or
     /// `toolRefused` its job ends with keeps it for its notice's REOPEN ([`crate::dialogs::kept`]).
     pub sent_database: Option<(JobId, Box<crate::database_dialogs::DatabaseForm>)>,
-    /// That form, with what the job said, until the dialog opens again on its connection or
-    /// another export starts.
+    /// That form, with what the job said, until Export Database… opens again (on the form's
+    /// connection it shows this form) or another export starts.
     pub told_database: Option<Box<crate::database_dialogs::DatabaseForm>>,
     /// Each running query export's job and the result it was started from, as the tab showed
     /// it then: EXPORT ROWS SHOWN offers those rows only.
