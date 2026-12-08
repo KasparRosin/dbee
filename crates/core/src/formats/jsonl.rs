@@ -38,7 +38,6 @@ impl<R: Read> JsonLinesReader<R> {
         Ok(JsonLinesReader { scanner: Scanner::new(source, limits)?, rows: 0 })
     }
 
-    /// The file started with a UTF-8 byte order mark.
     pub fn bom(&self) -> bool {
         self.scanner.input.bom()
     }

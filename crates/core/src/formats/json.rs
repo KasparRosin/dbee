@@ -201,7 +201,6 @@ impl<R: Read> JsonReader<R> {
         Ok(JsonReader { scanner, rows: 0, done: false })
     }
 
-    /// The file started with a UTF-8 byte order mark.
     pub fn bom(&self) -> bool {
         self.scanner.input.bom()
     }

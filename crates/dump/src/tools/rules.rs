@@ -169,7 +169,6 @@ impl Need {
     }
 }
 
-/// Why a found tool does not fit.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Misfit {
     /// A tool of another family: MariaDB's `mysqldump` for a MySQL server.

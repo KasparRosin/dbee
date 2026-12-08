@@ -15,7 +15,6 @@ use std::path::Path;
 use crate::command::{CommandError, ToolCommand};
 use crate::tools::{ToolFamily, Version};
 
-/// The file's format.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Format {
     /// Postgres's custom format (`pg_restore` reads it).
@@ -24,7 +23,6 @@ pub enum Format {
     Sql,
 }
 
-/// What the file holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum What {
     Both,

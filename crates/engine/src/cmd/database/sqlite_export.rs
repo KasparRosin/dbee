@@ -17,7 +17,6 @@ use crate::cmd::connection::db_error;
 use crate::jobs::Stop;
 use crate::transfers::{Failed, blocking, cancelled, part_failed};
 
-/// Runs the export of `plan` through `driver`, SQLite's.
 pub(super) async fn run(plan: Plan, driver: Arc<dyn Driver>, stop: &Arc<Stop>, progress: &Arc<Progress>) -> Result<Json, Failed> {
     let from = plan.config.file.clone().ok_or_else(|| Failed::from(internal("the connection names no file")))?;
     let (path, force, allowed) = (plan.path.clone(), plan.force, plan.allowed_dirs.clone());
