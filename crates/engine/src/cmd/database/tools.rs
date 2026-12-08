@@ -375,6 +375,7 @@ mod tests {
             browse_tls: false,
             via: Via::Direct,
             env: ToolEnv::new(dbee_dump::tools::Os::Linux, root.clone()),
+            fingerprint: None,
         };
         let looked = look(&dbee_dump::tools::search(&ask.env, ask.family), &ask);
         assert_eq!(looked.state.needs, ToolNeed { tool: "psql".into(), at_least: "16.10".into() });

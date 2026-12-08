@@ -114,8 +114,8 @@ mod tests {
             assert_eq!(cmd.hide, ["pa\"ss"]);
         }
 
-        let mut late = ToolCommand::new("/usr/bin/mariadb-dump", &run);
+        let mut late = ToolCommand::new("/usr/bin/mariadb-dump", &base);
         late.flag("--no-data");
-        assert!(matches!(connect(&mut late, &run, &target(None), "p", &tls), Err(CommandError::NotFirst)));
+        assert!(matches!(connect(&mut late, &base, &target(None), "p", &tls), Err(CommandError::NotFirst)));
     }
 }
