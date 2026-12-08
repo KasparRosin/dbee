@@ -1,7 +1,8 @@
 //! `database.import` into a new MySQL or MariaDB database: files made by the real `mysqldump` and
 //! `mariadb-dump` of a database the test makes (tables, a view, a trigger, routines, an event), run
 //! by the family's own client (`mysql`, `mariadb`) that dbee starts; the client's own commands and
-//! local files refused by its switches; a failure or a cancel leaving nothing behind. The only
+//! local files refused by its switches; a file that names a database of its own refused before
+//! anything runs; a failure or a cancel leaving nothing behind. The only
 //! databases made are `m4_my_<run>_<unique>` (each test's source and new databases, and the other
 //! database a file aims at), each dropped at its test's end, also after a failed assertion.
 #![cfg(unix)]
@@ -215,7 +216,8 @@ fn new_database_on_each_mysql_family_server() {
 /// Every option set of each tool of the machine, from every server it can dump, into a new
 /// database on that server: each loads, but for a file of the other family's tool that the server
 /// cannot read, which fails in the client's words and leaves nothing. (`--databases` is not among
-/// them: its file says `USE <source>`, which the client runs, so it loads into the source.)
+/// them: its file names its own database and is refused, as
+/// `a_dump_made_with_databases_is_refused_and_the_live_database_keeps_its_row` shows.)
 #[test]
 fn default_files_of_every_tool_load() {
     require_testdb!();
@@ -704,22 +706,19 @@ fn a_setting_the_account_may_not_change_is_not_called_a_definer() {
 }
 
 /// SQL no known tool made (a phpMyAdmin-style file of `CREATE TABLE` and `INSERT`) is run as
-/// written, and so is a `USE` of another database in it: what follows goes there.
+/// written. Only the file's first 64 KiB are looked at for a database of its own: a `USE` past
+/// them, and a statement that names another database's table in full, would run as written too.
 #[test]
 fn a_plain_sql_file_no_tool_made_runs_as_written() {
     require_testdb!();
     for server in servers() {
         let mut s = on(server);
-        let (n, _made) = names(server, 2);
-        let (other, new) = (&n[0], &n[1]);
-        dbee_testkit::mysql(server, &format!("CREATE DATABASE `{other}`")).unwrap();
+        let (n, _made) = names(server, 1);
+        let new = &n[0];
         let path = file(&s, "plain.sql");
-        let text = format!(
-            "-- phpMyAdmin SQL Dump\n-- version 5.2.1\n\nSET SQL_MODE = \"NO_AUTO_VALUE_ON_ZERO\";\nSTART TRANSACTION;\n\n\
+        let text = "-- phpMyAdmin SQL Dump\n-- version 5.2.1\n\nSET SQL_MODE = \"NO_AUTO_VALUE_ON_ZERO\";\nSTART TRANSACTION;\n\n\
              CREATE TABLE `items` (\n  `id` int(11) NOT NULL,\n  `name` varchar(40) DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;\n\n\
-             INSERT INTO `items` (`id`, `name`) VALUES\n(1, 'a'),\n(2, 'b;c');\n\nALTER TABLE `items`\n  ADD PRIMARY KEY (`id`);\nCOMMIT;\n\n\
-             USE `{other}`;\nCREATE TABLE moved (a INT);\n"
-        );
+             INSERT INTO `items` (`id`, `name`) VALUES\n(1, 'a'),\n(2, 'b;c');\n\nALTER TABLE `items`\n  ADD PRIMARY KEY (`id`);\nCOMMIT;\n";
         std::fs::write(&path, text).unwrap();
         let done = imported(&mut s, &path, new);
         assert_eq!(done["database"], json!(new), "{}", server.name);
@@ -730,7 +729,102 @@ fn a_plain_sql_file_no_tool_made_runs_as_written() {
             server.name
         );
         assert_eq!(dbee_testkit::mysql(server, &format!("SHOW TABLES FROM `{new}`")).unwrap(), "items\n", "{}", server.name);
-        assert_eq!(dbee_testkit::mysql(server, &format!("SHOW TABLES FROM `{other}`")).unwrap(), "moved\n", "{}", server.name);
+    }
+}
+
+/// What to do with a file that names a database of its own, as the refusal says it.
+const ONE_DATABASE: &str =
+    "Make the dump of one database, without --databases or --all-databases, or remove the file's CREATE DATABASE and USE lines.";
+
+/// `import`'s answer in words, for an assertion's message.
+fn said(answer: &Result<Json, EngineError>) -> String {
+    match answer {
+        Ok(done) => format!("imported: {done}"),
+        Err(e) => format!("[{}] {e} {}", e.code(), e.data()),
+    }
+}
+
+/// Asserts that `answer` is the refusal of a file that names a database of its own, for the line
+/// that starts with `line`, and that `database.inspectFile` on the same connection says the same
+/// of `path`: it does not fit, for the same reason, and no client would run it.
+fn refused_for_naming(s: &mut TestSession, server: &Server, path: &Path, answer: &Result<Json, EngineError>, line: &str) {
+    let what = format!("{} {}", server.name, path.display());
+    let Err(e) = answer else { panic!("{what}: {}", said(answer)) };
+    assert_eq!((e.code(), &e.data()["why"]["code"]), ("dumpRefused", &json!("namesDatabase")), "{what}: {}", said(answer));
+    let why = e.data()["why"]["message"].as_str().unwrap_or_default().to_owned();
+    let number = e.data()["line"].as_u64().unwrap_or_default();
+    assert!(why.starts_with(&format!("Line {number} ")) && why.contains(&format!("({line}")), "{what}: {why}");
+    assert!(e.data()["statement"].as_str().unwrap_or_default().starts_with(line), "{what}: {}", e.data());
+    assert_eq!(e.data()["whatToDo"], json!({ "code": "dumpOneDatabase", "message": ONE_DATABASE }), "{what}");
+    let f = s.run_blocking("database.inspectFile", json!({ "path": path }), T).unwrap_or_else(|e| panic!("{what}: inspectFile: {e}"));
+    assert_eq!(
+        (&f["fits"], &f["why"], &f["whatToDo"], &f["tool"]),
+        (&json!(false), &e.data()["why"], &e.data()["whatToDo"], &Json::Null),
+        "{what}: {f}"
+    );
+}
+
+/// A dump by each server's own family's tool with `options` (`--databases` among them) of a
+/// database whose one row read `backup` then, changed to `live` after: the file creates the
+/// database it names and switches to it. Its import into a new database (the file and its gzip)
+/// is refused before anything runs, for the line that starts with `line` (its words name the
+/// line); the live database keeps its row and no new database is made.
+fn a_dump_of_its_own_database_is_refused(options: &[&str], line: impl Fn(&str) -> String) {
+    require_testdb!();
+    for server in servers() {
+        let mut s = on(server);
+        let (n, _made) = names(server, 2);
+        let (live, new) = (&n[0], &n[1]);
+        dbee_testkit::mysql(
+            server,
+            &format!("CREATE DATABASE `{live}`; CREATE TABLE `{live}`.t (v VARCHAR(20)); INSERT INTO `{live}`.t VALUES ('backup')"),
+        )
+        .unwrap();
+        let path = file(&s, "named.sql");
+        let (tool, tls) = own_tool(server);
+        dump(&tool, tls, server, live, options, &path);
+        dbee_testkit::mysql(server, &format!("UPDATE `{live}`.t SET v = 'live'")).unwrap();
+        for path in [path.clone(), gzip(&path)] {
+            let answer = import(&mut s, &path, new);
+            let row = dbee_testkit::mysql(server, &format!("SELECT v FROM `{live}`.t")).unwrap_or_else(|e| e.to_string());
+            assert_eq!(row, "live\n", "{} {}: the live database changed; the import answered {}", server.name, path.display(), said(&answer));
+            refused_for_naming(&mut s, server, &path, &answer, &line(live));
+            assert_eq!(ours(server), vec![live.clone()], "{} {}: no new database", server.name, path.display());
+        }
+    }
+}
+
+/// A `--databases` dump, refused by the dump tool's own mark of a named database's part.
+#[test]
+fn a_dump_made_with_databases_is_refused_and_the_live_database_keeps_its_row() {
+    a_dump_of_its_own_database_is_refused(&["--databases"], |live| format!("-- Current Database: `{live}`"));
+}
+
+/// A `--databases` dump without comments has no mark: it is refused by its `CREATE DATABASE` line.
+#[test]
+fn a_dump_made_with_databases_and_no_comments_is_refused_by_its_create_database() {
+    a_dump_of_its_own_database_is_refused(&["--skip-comments", "--databases"], |_| "CREATE DATABASE".to_owned());
+}
+
+/// SQL no known tool made that switches to another database in its head (a `use` in small
+/// letters, after blanks) is refused before anything runs, and the other database keeps its
+/// table.
+#[test]
+fn a_use_of_another_database_in_a_file_no_tool_made_is_refused() {
+    require_testdb!();
+    for server in servers() {
+        let mut s = on(server);
+        let (n, _made) = names(server, 2);
+        let (other, new) = (&n[0], &n[1]);
+        dbee_testkit::mysql(server, &format!("CREATE DATABASE `{other}`; CREATE TABLE `{other}`.kept (a INT)")).unwrap();
+        let path = file(&s, "use.sql");
+        std::fs::write(&path, format!("CREATE TABLE items (id INT);\n\n  use `{other}`;\nDROP TABLE kept;\n")).unwrap();
+        let answer = import(&mut s, &path, new);
+        let tables = dbee_testkit::mysql(server, &format!("SHOW TABLES FROM `{other}`")).unwrap_or_else(|e| e.to_string());
+        assert_eq!(tables, "kept\n", "{}: the other database changed; the import answered {}", server.name, said(&answer));
+        refused_for_naming(&mut s, server, &path, &answer, &format!("use `{other}`;"));
+        assert_eq!(answer.as_ref().err().map(|e| e.data()["line"].clone()), Some(json!(3)), "{}: {}", server.name, said(&answer));
+        assert_eq!(ours(server), vec![other.clone()], "{}: no new database", server.name);
     }
 }
 

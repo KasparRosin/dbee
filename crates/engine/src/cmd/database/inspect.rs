@@ -127,9 +127,12 @@ fn facts_of(read: &Inspected, to: Option<&For>, tool: Option<super::ToolState>, 
     // dbee's rows make no table: they go into no new database (`rowsOnly`), and the words name
     // the engine they came from when it is not this connection's.
     let rows = dbee_rows_of(read);
+    // A file whose head names a database of its own goes there, not into a new MySQL or MariaDB
+    // database.
+    let named = to.filter(|t| matches!(t.kind, DbKind::MySql | DbKind::MariaDb) && fits(read.kind, t.kind)).and(read.names_database.as_ref());
     // SQLite's import takes no gzipped file.
     let packed = read.compressed && to.is_some_and(|t| t.kind == DbKind::Sqlite);
-    let fit = !read.empty && !packed && to.is_none_or(|t| fits(read.kind, t.kind) && rows.is_none());
+    let fit = !read.empty && !packed && to.is_none_or(|t| fits(read.kind, t.kind) && rows.is_none()) && named.is_none();
     let (why, what_to_do) = match (to, rows) {
         _ if read.empty => {
             let (why, what) = super::import::empty_words();
@@ -143,6 +146,7 @@ fn facts_of(read: &Inspected, to: Option<&For>, tool: Option<super::ToolState>, 
             let (why, what) = super::import::rows_only_words(read);
             (Some(why), Some(what))
         }
+        (Some(_), None) if named.is_some() => named.map(super::import::names_database_words).unzip(),
         (Some(t), None) if !fits(read.kind, t.kind) => {
             let (why, what) = mismatch(read.kind, t.kind);
             (Some(why), Some(what))
@@ -186,13 +190,14 @@ fn facts_of(read: &Inspected, to: Option<&For>, tool: Option<super::ToolState>, 
 /// `pg_restore` and the `psql` beside it for a PostgreSQL archive (the set that reads its format
 /// and has a `psql` that may run its script), `psql` for a plain
 /// PostgreSQL dump, the connection's family's client for a MySQL or MariaDB dump, and the
-/// connection's client for SQL no known tool made; `None` for dbee's rows and for a file of
-/// another engine, which no client of this connection imports.
+/// connection's client for SQL no known tool made; `None` for dbee's rows, for a file of
+/// another engine, and on MySQL and MariaDB for a file whose head names a database of its own,
+/// which no client of this connection imports.
 pub(super) fn import_ask(mut ask: tools::Ask, read: &Inspected) -> Option<tools::Ask> {
     let postgres = ask.family == ToolFamily::Postgres;
     ask.need = match read.kind {
         Kind::PgArchive if postgres => Need::PgImport { archive: read.archive_format.unwrap_or(ArchiveFormat { major: 1, minor: 16 }) },
-        _ if read.data_only || read.empty => return None,
+        _ if read.data_only || read.empty || (!postgres && read.names_database.is_some()) => return None,
         Kind::PgSql | Kind::Sql if postgres => ask.need.plain_import(),
         Kind::MysqlSql | Kind::MariadbSql | Kind::Sql if !postgres => ask.need.plain_import(),
         _ => return None,

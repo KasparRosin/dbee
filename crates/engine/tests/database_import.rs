@@ -1710,6 +1710,44 @@ fn a_bang_line_in_a_plain_file_runs_nothing() {
     }
 }
 
+/// The rows of table `t` in `server`'s database `db`, joined by commas; `no table t` without it.
+fn rows_of_t(server: &Server, db: &str) -> String {
+    match psql_on(server, db, "SELECT to_regclass('public.t')::text").as_str() {
+        "" => "no table t".to_owned(),
+        _ => psql_on(server, db, "SELECT string_agg(v, ',' ORDER BY v) FROM t"),
+    }
+}
+
+/// A plain `pg_dump --clean --create` file of a live database, imported into a new one: psql runs
+/// the whole file in one transaction (`--single-transaction`), so the file's `DROP DATABASE` of the
+/// live database fails in psql's words before anything else is done there. The live database
+/// keeps its table and its row (changed after the dump), and the new database is gone.
+#[test]
+fn a_pg_dump_clean_create_file_fails_in_psql_s_words_and_the_live_database_keeps_its_row() {
+    require_testdb!();
+    for server in [pg14(), pgnew()] {
+        let setup = ["CREATE TABLE t (v text)", "INSERT INTO t VALUES ('backup')"].map(String::from);
+        let (s0, live, _gone) = source_database(server, &setup);
+        drop(s0);
+        let mut s = on(server);
+        let path = file(&s, "clean-create.sql");
+        pg_dump_args(server, &live, &path, &["--clean", "--create"]);
+        psql_on(server, &live, "UPDATE t SET v = 'live'");
+        let (name, _one, _drop) = new_database(server);
+        let answer = import(&mut s, json!({ "path": path, "name": name }));
+        let said = match &answer {
+            Ok(done) => format!("imported: {done}"),
+            Err(e) => format!("[{}] {e} {}", e.code(), e.data()),
+        };
+        assert_eq!(rows_of_t(server, &live), "live", "{}: the live database changed; the import answered {said}", server.name);
+        let e = answer.unwrap_err();
+        assert_eq!((e.code(), &e.data()["tool"]), ("toolFailed", &json!("psql")), "{}: {said}", server.name);
+        let first = e.data()["firstLine"].as_str().unwrap_or_default().to_owned();
+        assert!(first.ends_with("ERROR:  DROP DATABASE cannot run inside a transaction block"), "{}: {first}", server.name);
+        assert_eq!(ours(server), Vec::<String>::new(), "{}: the new database was dropped", server.name);
+    }
+}
+
 /// Files of pg_dump 18 and 14, each with `\restrict <key>` in its head and `\unrestrict <key>` as
 /// its last line, load whole: each on its own server, and the 14 file on the newest too.
 #[test]
