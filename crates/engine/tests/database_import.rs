@@ -331,6 +331,33 @@ fn a_missing_file_is_a_file_error() {
 
 // ---- database.import into a new PostgreSQL database ---------------------------------------------
 
+/// A file of no bytes, or of white space only (also gzipped), holds no dump: it fits no
+/// connection and none without one (`emptyFile`, "The file is empty."), names no tool, and its
+/// import into a new PostgreSQL database is refused before anything is made.
+#[test]
+fn an_empty_file_fits_nothing_and_makes_no_database() {
+    require_testdb!();
+    let server = pg14();
+    let mut pg = on(server);
+    let empty = file(&pg, "empty.sql");
+    std::fs::write(&empty, "").unwrap();
+    let blank = file(&pg, "blank.sql");
+    std::fs::write(&blank, " \n\t\r\n\n").unwrap();
+    let paths = [empty.clone(), blank.clone(), gzipped(&blank)];
+    let mut sessions = [connected_to(&target(Kind::MySql)), connected_to(&target(Kind::Sqlite)), session()];
+    for path in &paths {
+        for s in std::iter::once(&mut pg).chain(sessions.iter_mut()) {
+            let f = facts(s, path);
+            assert_eq!((&f["fits"], &f["why"]["code"], &f["tool"]), (&json!(false), &json!("emptyFile"), &Json::Null), "{}: {f}", path.display());
+            assert_eq!(f["why"]["message"], "The file is empty.", "{f}");
+        }
+        let (name, _one, _drop) = new_database(server);
+        let e = import_err(&mut pg, json!({ "path": path, "name": name }));
+        assert_eq!((e.code(), &e.data()["why"]["code"]), ("dumpRefused", &json!("emptyFile")), "{}: {e} {}", path.display(), e.data());
+        assert_eq!(ours(server), Vec::<String>::new(), "{}", path.display());
+    }
+}
+
 const PG_HEAD: &str = "--\n-- PostgreSQL database dump\n--\n\n-- Dumped from database version 14.0\n-- Dumped by pg_dump version 14.0\n\n";
 const PG_END: &str = "\n--\n-- PostgreSQL database dump complete\n--\n\n";
 const PREFIX: &str = "m4_imp";

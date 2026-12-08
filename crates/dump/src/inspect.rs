@@ -102,6 +102,8 @@ pub struct Inspected {
     pub complete: Option<bool>,
     /// The file holds rows only: dbee's export of rows, by its first line.
     pub data_only: bool,
+    /// The file holds nothing, or white space only (gunzipped, for gzip).
+    pub empty: bool,
     /// An archive's tables, `(schema, name)`, at most [`TABLES_KEPT`].
     pub tables: Option<Vec<(String, String)>>,
     pub counts: Option<Counts>,
@@ -631,6 +633,20 @@ mod tests {
         let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
         e.write_all(bytes).unwrap();
         e.finish().unwrap()
+    }
+
+    /// A file of no bytes or of white space only is empty, gzipped too; a byte of anything else
+    /// anywhere, past the head too, makes it not empty.
+    #[test]
+    fn a_file_of_nothing_or_white_space_is_empty() {
+        for bytes in [b"".to_vec(), b" \n\t\r\n\n".to_vec(), gzip(b"\n\n"), gzip(b""), b"\n".repeat(HEAD + 10)] {
+            assert!(read(&bytes).empty, "{bytes:?}");
+        }
+        let mut late = b"\n".repeat(HEAD + 10);
+        late.push(b';');
+        for bytes in [b"-- x\n".to_vec(), b" ;".to_vec(), gzip(b"\nSELECT 1;\n"), late] {
+            assert!(!read(&bytes).empty, "{:?}", bytes.get(..20));
+        }
     }
 
     #[test]
