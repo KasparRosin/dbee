@@ -313,21 +313,23 @@ mod tests {
     }
 
     /// What a `.sql` file may not do is refused by the authorizer, with why; nothing is attached.
+    /// SQLite answers a denied action with its code for an authorizer's refusal, and a denied
+    /// function with its plain error code ("not authorized to use function: load_extension").
     #[test]
     fn a_file_may_not_reach_beyond_the_new_file() {
         let dir = Folder::new("refused");
         let elsewhere = dir.0.join("elsewhere.sqlite");
-        for (name, sql) in [
-            ("attach", format!("ATTACH '{}' AS x;", elsewhere.display())),
-            ("vacuum-into", format!("CREATE TABLE t(x); VACUUM INTO '{}';", elsewhere.display())),
-            ("detach", "DETACH temp;".to_owned()),
-            ("extension", "SELECT load_extension('nosuch');".to_owned()),
-            ("folder", format!("PRAGMA temp_store_directory = '{}';", dir.0.display())),
+        for (name, sql, code) in [
+            ("attach", format!("ATTACH '{}' AS x;", elsewhere.display()), ffi::SQLITE_AUTH),
+            ("vacuum-into", format!("CREATE TABLE t(x); VACUUM INTO '{}';", elsewhere.display()), ffi::SQLITE_AUTH),
+            ("detach", "DETACH temp;".to_owned(), ffi::SQLITE_AUTH),
+            ("extension", "SELECT load_extension('nosuch');".to_owned(), ffi::SQLITE_ERROR),
+            ("folder", format!("PRAGMA temp_store_directory = '{}';", dir.0.display()), ffi::SQLITE_AUTH),
         ] {
             let (_, r) = ran(&dir, &format!("{name}.sqlite"), &sql);
             match r {
                 Err(DbError::Server(s)) => {
-                    assert_eq!(s.code.parse::<c_int>().map(|c| c & 0xFF), Ok(ffi::SQLITE_AUTH), "{name}: {s:?}");
+                    assert_eq!(s.code.parse::<c_int>().map(|c| c & 0xFF), Ok(code), "{name}: {s:?}");
                     assert_eq!(s.hint.as_deref(), Some(REFUSED), "{name}");
                 }
                 other => panic!("{name}: {other:?}"),
