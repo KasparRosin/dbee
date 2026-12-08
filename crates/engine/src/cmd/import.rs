@@ -948,6 +948,7 @@ fn suggested(d: Dialect, nr: &NewRead) -> (Option<usize>, Vec<String>) {
                 max_chars: 0,
                 values: 0,
                 nulls: 0,
+                digits: Default::default(),
             });
             (g, key == Some(i))
         })

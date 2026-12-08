@@ -8,7 +8,7 @@
 
 use crate::insert::{ImportSqlError, PREVIEW_TABLE, preview_drop, preview_table};
 use crate::{Dialect, SqlError};
-use dbee_core::formats::infer::{ColumnGuess, Kind};
+use dbee_core::formats::infer::{ColumnGuess, Digits, Kind};
 use dbee_core::{ColumnInfo, Generated, Operators, TableRef, TypeClass};
 
 /// The bytes a MySQL row's suggested columns stay under (the engine's limit is 65,535).
@@ -75,8 +75,11 @@ pub fn added_id(d: Dialect, name: &str) -> Result<String, SqlError> {
 /// file's, not only those of the part a scan read.
 fn suggest_one(d: Dialect, guess: &ColumnGuess, key: bool, whole: bool) -> String {
     let t = match (d, guess.kind) {
+        (_, Kind::Decimal) => match number_type(d, &guess.digits) {
+            Some(t) => t,
+            None => return suggest_one(d, &ColumnGuess { kind: Kind::Text, ..*guess }, key, whole),
+        },
         (Dialect::Postgres, Kind::Integer) => "bigint",
-        (Dialect::Postgres, Kind::Decimal) => "numeric",
         (Dialect::Postgres, Kind::Bool) => "boolean",
         (Dialect::Postgres, Kind::Date) => "date",
         (Dialect::Postgres, Kind::Timestamp) => "timestamp",
@@ -84,7 +87,6 @@ fn suggest_one(d: Dialect, guess: &ColumnGuess, key: bool, whole: bool) -> Strin
         (Dialect::Postgres, Kind::Json) => "jsonb",
         (Dialect::Postgres, Kind::Text) => "text",
         (Dialect::MySql, Kind::Integer) => "BIGINT",
-        (Dialect::MySql, Kind::Decimal) => "DECIMAL(65,30)",
         (Dialect::MySql, Kind::Bool) => "TINYINT(1)",
         (Dialect::MySql, Kind::Date) => "DATE",
         (Dialect::MySql, Kind::Timestamp | Kind::TimestampZone) => "DATETIME(6)",
@@ -97,7 +99,6 @@ fn suggest_one(d: Dialect, guess: &ColumnGuess, key: bool, whole: bool) -> Strin
             return if key { format!("VARCHAR({})", n.min(MYSQL_KEY_CHARS)) } else { format!("VARCHAR({n})") };
         }
         (Dialect::Sqlite, Kind::Integer) => "INTEGER",
-        (Dialect::Sqlite, Kind::Decimal) => "NUMERIC",
         (Dialect::Sqlite, Kind::Bool) => "BOOLEAN",
         (Dialect::Sqlite, Kind::Date) => "DATE",
         (Dialect::Sqlite, Kind::Timestamp | Kind::TimestampZone) => "DATETIME",
@@ -105,6 +106,28 @@ fn suggest_one(d: Dialect, guess: &ColumnGuess, key: bool, whole: bool) -> Strin
         (Dialect::Sqlite, Kind::Text) => "TEXT",
     };
     t.to_string()
+}
+
+/// A number column's type: the engine's exact type when no number is written with an exponent and
+/// the type keeps each as written (PostgreSQL's `numeric` 131,072 digits before the point and
+/// 16,383 after, MySQL's `DECIMAL(65,30)` 35 and 30, SQLite's `NUMERIC` what a double keeps), else
+/// its double when a double keeps each as written; `None` when neither does: then text keeps them.
+fn number_type(d: Dialect, n: &Digits) -> Option<&'static str> {
+    let exact = !n.float
+        && match d {
+            Dialect::Postgres => n.whole <= 131_072 && n.fraction <= 16_383,
+            Dialect::MySql => n.whole <= 35 && n.fraction <= 30,
+            Dialect::Sqlite => !n.past_double,
+        };
+    match (d, exact) {
+        (Dialect::Postgres, true) => Some("numeric"),
+        (Dialect::MySql, true) => Some("DECIMAL(65,30)"),
+        (Dialect::Sqlite, true) => Some("NUMERIC"),
+        _ if n.past_double => None,
+        (Dialect::Postgres, false) => Some("double precision"),
+        (Dialect::MySql, false) => Some("DOUBLE"),
+        (Dialect::Sqlite, false) => Some("REAL"),
+    }
 }
 
 /// The bytes a MySQL column of `type_sql` takes in its row: `4·n + 2` for a `VARCHAR(n)`, the

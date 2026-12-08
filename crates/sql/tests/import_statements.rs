@@ -249,7 +249,7 @@ fn hostile_names_quoted_nul_refused() {
 }
 
 fn guess(kind: Kind, max_chars: usize) -> ColumnGuess {
-    ColumnGuess { kind, max_chars, values: 1, nulls: 0 }
+    ColumnGuess { kind, max_chars, values: 1, nulls: 0, digits: Default::default() }
 }
 
 /// Times with a zone: PostgreSQL keeps the instant in `timestamptz` (`timestamp` drops the zone);
