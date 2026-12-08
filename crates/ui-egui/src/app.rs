@@ -1775,6 +1775,22 @@ mod tests {
         assert_eq!(app.view.notices.len(), 2);
     }
 
+    /// A file picked for a screen that is not drawn while the answer comes (the import page with
+    /// another tab in front) waits for that screen: the frames that do not take it leave it.
+    #[test]
+    fn a_picked_file_waits_for_the_screen_that_asked() {
+        let (mut h, _tx, _home) = window();
+        let (send, picker) = crate::picker::Picker::for_test(crate::picker::Target::Screen(9), "Choose a file to import");
+        h.state_mut().view.pick.open = Some(picker);
+        send.send(Some(std::path::PathBuf::from("/d/prices.csv"))).unwrap();
+        for _ in 0..3 {
+            frame(&mut h);
+        }
+        assert!(h.state().view.pick.open.is_none(), "the answer came");
+        let answer = h.state_mut().view.pick.take(9);
+        assert_eq!(answer, Some(crate::picker::Answer::Picked(std::path::PathBuf::from("/d/prices.csv"))), "still there for ticket 9");
+    }
+
     /// A window over a session with no database (notices need none), its first frame drawn, and
     /// the sender of its control requests.
     fn window() -> (Harness<'static, DbeeApp>, mpsc::Sender<ControlRequest>, dbee_testkit::TempHome) {
