@@ -1607,10 +1607,7 @@ fn words_warnings_and_step_shapes() {
         (t["step"].clone(), t["cancellable"].clone())
     };
     assert_eq!(shown(&s), (Json::Null, json!(true)));
-    for (step, id, cancellable) in [
-        (Step::Committing, "committing", false),
-        (Step::Cleaning, "cleaning", true),
-    ] {
+    for (step, id, cancellable) in [(Step::Committing, "committing", false), (Step::Cleaning, "cleaning", true)] {
         s.state.transfers[0].progress.set_step(Some(step));
         assert_eq!(shown(&s), (json!(id), json!(cancellable)), "{id}");
         assert_eq!(Step::parse(id), Some(step));

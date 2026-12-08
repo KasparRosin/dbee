@@ -30,8 +30,8 @@ use serde_json::{Map, json};
 
 use super::{Failed, Progress, ServerError, Started, Step, TransferError, TransferFrom, TransferKind, Warning, WarningCode, Words};
 use crate::cmd::database::{
-    Cause, DatabaseError, DumpKind, DumpSource, FileFacts, FormatFit, MadeBy, ObjectCounts, Refusal, ToolChosen, ToolFailed, ToolFound,
-    ToolNeed, ToolState, Versions,
+    Cause, DatabaseError, DumpKind, DumpSource, FileFacts, FormatFit, MadeBy, ObjectCounts, Refusal, ToolChosen, ToolFailed, ToolFound, ToolNeed,
+    ToolState, Versions,
 };
 use crate::cmd::import::{
     CellProblem, DateOrder, Decimal, EncodingFound, FileColumn, FileFormat, Formats, ImportDraft, ImportInto, Mapping, NewColumn, NewTable, Scan,

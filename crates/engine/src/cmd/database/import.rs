@@ -344,12 +344,7 @@ pub(super) async fn pick(path: &std::path::Path, kind: Kind, tables: &[dbee_core
 /// Starts `found`'s `pg_restore` in `run` on the archive at `path` (`-f -`), with
 /// `--use-list` of `picked` (written into `run`) when tables are picked. The archive is named
 /// by its absolute path, which no option starts like.
-pub(super) fn restore_start(
-    run: &RunDir,
-    found: &Found,
-    path: &std::path::Path,
-    picked: Option<&Picked>,
-) -> Result<Restoring, EngineError> {
+pub(super) fn restore_start(run: &RunDir, found: &Found, path: &std::path::Path, picked: Option<&Picked>) -> Result<Restoring, EngineError> {
     if !path.is_absolute() {
         return Err(super::bad("the archive must be named by an absolute path"));
     }

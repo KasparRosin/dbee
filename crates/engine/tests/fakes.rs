@@ -734,10 +734,8 @@ fn fake_results_carry_each_warning() {
     let (schema, table) = a_table(&s);
     let file = s.home.home.join("shop.sql");
     let export = s.home.home.join("w.csv");
-    for (id, params) in [
-        ("database.import", json!({ "path": file })),
-        ("table.export", json!({ "schema": schema, "table": table, "path": export })),
-    ] {
+    for (id, params) in [("database.import", json!({ "path": file })), ("table.export", json!({ "schema": schema, "table": table, "path": export }))]
+    {
         let done = s.run_blocking(id, params, T).unwrap();
         let warnings = done["warnings"].as_array().unwrap();
         let codes: Vec<&str> = warnings.iter().map(|w| w["code"].as_str().unwrap()).collect();

@@ -432,9 +432,8 @@ fn dump_from_18_into_a_new_database_on_pg14() {
     let server = pg14();
     let mut s = on(server);
     let (name, _one, _drop) = new_database(server);
-    let done = s
-        .run_blocking("database.import", json!({ "path": path, "name": name }), T)
-        .unwrap_or_else(|e| panic!("{e} [{}] {}", e.code(), e.data()));
+    let done =
+        s.run_blocking("database.import", json!({ "path": path, "name": name }), T).unwrap_or_else(|e| panic!("{e} [{}] {}", e.code(), e.data()));
     let warnings = done["warnings"].as_array().unwrap();
     assert!(warnings.iter().all(|w| w["code"] == "settingDropped"), "{done}");
     assert!(warnings.iter().any(|w| w["object"] == "transaction_timeout"), "{done}");
@@ -507,9 +506,8 @@ fn a_gzipped_plain_dump_imports_into_a_new_database() {
     export(&mut s, &path, json!({ "format": "sql" }));
     let gz = gzipped(&path);
     let (name, _one, _drop) = new_database(server);
-    let done = s
-        .run_blocking("database.import", json!({ "path": gz, "name": name }), T)
-        .unwrap_or_else(|e| panic!("{e} [{}] {}", e.code(), e.data()));
+    let done =
+        s.run_blocking("database.import", json!({ "path": gz, "name": name }), T).unwrap_or_else(|e| panic!("{e} [{}] {}", e.code(), e.data()));
     assert_eq!(done["path"], json!(gz));
     let q = "SELECT (SELECT count(*) FROM shop.orders) || '/' || (SELECT count(*) FROM shop.customers)";
     assert_eq!(psql_on(server, &name, q), psql_on(server, "dbee", q));
@@ -532,9 +530,8 @@ fn restore_into_a_new_database_through_the_sshd() {
     let path = file(&s, "tunnel.sql");
     export(&mut s, &path, json!({ "format": "sql" }));
     let (name, _one, _drop) = new_database(server);
-    let done = s
-        .run_blocking("database.import", json!({ "path": path, "name": name }), T)
-        .unwrap_or_else(|e| panic!("{e} [{}] {}", e.code(), e.data()));
+    let done =
+        s.run_blocking("database.import", json!({ "path": path, "name": name }), T).unwrap_or_else(|e| panic!("{e} [{}] {}", e.code(), e.data()));
     assert_eq!(done["database"], json!(name));
     let q = "SELECT count(*) FROM shop.orders";
     assert_eq!(psql_on(server, &name, q), psql_on(server, "dbee", q));
@@ -1118,8 +1115,7 @@ fn a_long_sql_standard_body_imports_after_many_comment_lines() {
     std::fs::write(&path, commented).unwrap();
     s.run_blocking("database.inspectFile", json!({ "path": path }), long).unwrap_or_else(|e| panic!("{e} [{}] {}", e.code(), e.data()));
     let (name, _drop, _one) = new_database(server);
-    s.run_blocking("database.import", json!({ "path": path, "name": name }), long)
-        .unwrap_or_else(|e| panic!("{e} [{}] {}", e.code(), e.data()));
+    s.run_blocking("database.import", json!({ "path": path, "name": name }), long).unwrap_or_else(|e| panic!("{e} [{}] {}", e.code(), e.data()));
     assert_eq!(psql_on(server, &name, "SELECT public.a2()"), "7");
 }
 
@@ -1341,11 +1337,7 @@ fn a_pick_into_a_new_database_names_what_it_leaves_out() {
         export(&mut s, &archive, json!({ "format": "archive" }));
         let (name, _one, _drop) = new_database(server);
         let done = s
-            .run_blocking(
-                "database.import",
-                json!({ "path": archive, "name": name, "tables": [{ "schema": "sc", "table": "docs" }] }),
-                T,
-            )
+            .run_blocking("database.import", json!({ "path": archive, "name": name, "tables": [{ "schema": "sc", "table": "docs" }] }), T)
             .unwrap_or_else(|e| panic!("{}: {e} [{}] {}", server.name, e.code(), e.data()));
         let left = &done["pickLeftOut"];
         let kinds: Vec<(&str, &str)> =
@@ -1434,8 +1426,8 @@ fn the_rows_counted_are_the_rows_stored_not_a_dumps_selects() {
         let archive = file(&s, &format!("rows-{}.dump", server.name));
         pg_dump_sc(server, &src, &archive, &["-Fc"]);
         let (name, _one, _drop) = new_database(server);
-        let done = import(&mut s, json!({ "path": archive, "name": name }))
-            .unwrap_or_else(|e| panic!("{}: {e} [{}] {}", server.name, e.code(), e.data()));
+        let done =
+            import(&mut s, json!({ "path": archive, "name": name })).unwrap_or_else(|e| panic!("{}: {e} [{}] {}", server.name, e.code(), e.data()));
         assert_eq!(done["rows"], json!(2), "{} archive into new: {done}", server.name);
     }
 }

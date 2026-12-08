@@ -1175,10 +1175,7 @@ mod tests {
         // CANCEL off while committing, on while cleaning up.
         let red = || Connection { name: "Shop live", colour: ConnectionColor::Red, own: true };
         let t = crate::theme::LIGHT;
-        for (step, words, cancel) in [
-            (Step::Committing, "COMMITTING", false),
-            (Step::Cleaning, "CLEANING UP", true),
-        ] {
+        for (step, words, cancel) in [(Step::Committing, "COMMITTING", false), (Step::Cleaning, "CLEANING UP", true)] {
             let activity = Activity::Importing(transfer(Some(Share::Part(0.9)), Some("public.orders"), Some(step), false));
             let (shapes, _) = drawn(Theme::Light, red(), Facts::default(), Some(activity.clone()));
             let (_, c) = word(&shapes, words);

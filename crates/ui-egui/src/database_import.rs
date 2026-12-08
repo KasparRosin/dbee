@@ -650,5 +650,4 @@ mod tests {
         form.ticked = vec![false];
         assert_eq!(form.params(), Err(TICK_ONE.to_owned()));
     }
-
 }
