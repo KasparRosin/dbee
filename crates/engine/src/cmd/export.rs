@@ -688,7 +688,9 @@ async fn export_several(
 async fn one_snapshot(conn: &Arc<dyn dbee_driver::Connection>, stop: &Arc<Stop>) -> Result<(), EngineError> {
     let steps: &[&str] = match conn.dialect() {
         dbee_sql::Dialect::Postgres => &["BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY"],
-        dbee_sql::Dialect::MySql => &["SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ", "START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY"],
+        dbee_sql::Dialect::MySql => {
+            &["SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ", "START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY"]
+        }
         dbee_sql::Dialect::Sqlite => &["BEGIN"],
     };
     for sql in steps {
@@ -2264,7 +2266,8 @@ mod tests {
             ..Scripted::new(dbee_sql::Dialect::MySql)
         });
         let at = dbee_core::Column { base_type: "timestamp".into(), ..dbee_core::Column::untyped("at") };
-        let result = dbee_core::ResultSet { columns: vec![at], rows: vec![vec![Some("2025-10-26 02:30:00".into())]], complete: true, ..Default::default() };
+        let result =
+            dbee_core::ResultSet { columns: vec![at], rows: vec![vec![Some("2025-10-26 02:30:00".into())]], complete: true, ..Default::default() };
         let conn: Arc<dyn dbee_driver::Connection> = Arc::clone(&tab) as Arc<dyn dbee_driver::Connection>;
         let held = Held { result: Arc::new(result), order: None, literals: None, zone: Some(Ok(conn)) };
         let (folder, part) = part_in_own_folder("t.sql");

@@ -231,7 +231,11 @@ fn verdict_read(d: Dialect, text: &str, reading: Reading) -> Verdict {
             return Verdict::ChangesData;
         }
         // MariaDB's `NEXT VALUE FOR s`, which moves a sequence.
-        if mysql && w.eq_ignore_ascii_case("NEXT") && word(i + 1).is_some_and(|v| v.eq_ignore_ascii_case("VALUE")) && word(i + 2).is_some_and(|f| f.eq_ignore_ascii_case("FOR")) {
+        if mysql
+            && w.eq_ignore_ascii_case("NEXT")
+            && word(i + 1).is_some_and(|v| v.eq_ignore_ascii_case("VALUE"))
+            && word(i + 2).is_some_and(|f| f.eq_ignore_ascii_case("FOR"))
+        {
             return Verdict::ChangesData;
         }
         // EXPLAIN ANALYZE runs the statement it explains.
