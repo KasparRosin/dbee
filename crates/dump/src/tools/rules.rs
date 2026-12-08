@@ -254,12 +254,7 @@ pub struct Verdict {
 pub fn choose(found: &[Found], need: &Need) -> Verdict {
     let misfits: Vec<Option<Misfit>> = found.iter().map(|f| misfit(f, need)).collect();
     let fitting = || {
-        found
-            .iter()
-            .zip(&misfits)
-            .enumerate()
-            .filter(|(_, (_, m))| m.is_none())
-            .filter_map(|(i, (f, _))| Some((i, f.picked, need.version_of(f)?)))
+        found.iter().zip(&misfits).enumerate().filter(|(_, (_, m))| m.is_none()).filter_map(|(i, (f, _))| Some((i, f.picked, need.version_of(f)?)))
     };
     let picked = fitting().find(|(_, picked, _)| *picked);
     let best = match need {

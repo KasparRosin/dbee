@@ -110,7 +110,8 @@ pub(crate) fn look(search: &Search, ask: &Ask) -> Looked {
             Some(install(install_hint(ask.env.os, ask.env.os_release.as_ref(), ask.family, needed, other_installed(search, ask))))
         }
     };
-    let mut state = ToolState { chosen: tool.as_ref().and_then(|t| chosen_for(t, &ask.need)), found, install, refusal: refusal.map(tls_words), ..base };
+    let mut state =
+        ToolState { chosen: tool.as_ref().and_then(|t| chosen_for(t, &ask.need)), found, install, refusal: refusal.map(tls_words), ..base };
     let tool = if state.refusal.is_some() { None } else { tool };
     state.formats = formats(search, ask);
     Looked { tool, state }

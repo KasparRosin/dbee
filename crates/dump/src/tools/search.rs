@@ -284,7 +284,9 @@ fn client_name(tool: &str) -> Option<String> {
     if tool == PG_SET[0] {
         return Some("psql".to_owned());
     }
-    tool.strip_prefix("mariadb-dump").map(|rest| format!("mariadb{rest}")).or_else(|| tool.strip_prefix("mysqldump").map(|rest| format!("mysql{rest}")))
+    tool.strip_prefix("mariadb-dump")
+        .map(|rest| format!("mariadb{rest}"))
+        .or_else(|| tool.strip_prefix("mysqldump").map(|rest| format!("mysql{rest}")))
 }
 
 /// The client `name` in `folder` of a `family` search, when it is there: checked as the dump tool
