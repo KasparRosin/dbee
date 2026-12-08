@@ -12,8 +12,8 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use dbee_config::ALLOW_PUBLIC_KEY;
-use dbee_driver::transfer::Progress;
 use dbee_core::ResultSet;
+use dbee_driver::transfer::Progress;
 use dbee_driver::{Connection, DbError, Limits, PartFile};
 use dbee_dump::command::mysql::{FORWARD_ACCEPTS, MyTarget};
 use dbee_dump::command::{ToolCommand, mysql};
