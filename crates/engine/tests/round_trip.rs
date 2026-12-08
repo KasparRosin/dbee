@@ -88,8 +88,7 @@ fn differences(t: &TestTarget, schema: &str, src: &str, table: &str, same_type: 
         found.push(format!("{label} rows: {rows}"));
     }
     let from = format!("FROM {schema}.{src} s LEFT JOIN {schema}.{table} d ON d.id = s.id");
-    let ids: Vec<String> =
-        COLUMNS.iter().map(|c| format!("SELECT '{c}', s.id {from} WHERE NOT ({})", same(t, c, same_type))).collect();
+    let ids: Vec<String> = COLUMNS.iter().map(|c| format!("SELECT '{c}', s.id {from} WHERE NOT ({})", same(t, c, same_type))).collect();
     let ids = q(t, &format!("{} ORDER BY 1, 2", ids.join(" UNION ALL ")));
     let mut shown_all = String::new();
     for c in COLUMNS {
@@ -136,19 +135,28 @@ fn csv_json_and_json_lines_go_both_ways_on_each_engine() {
             let path = dir.home.join(format!("rows.{format}"));
             let done = run(&mut s, "table.export", json!({ "schema": schema, "table": src, "path": path, "format": format }));
             assert_eq!(done["rows"], json!(5), "{name} {format}: {done}");
-            let done = run(&mut s, "table.import", json!({ "schema": schema, "table": copy, "path": path, "sameKey": "stop" }));
-            assert_eq!(done["inserted"], json!(5), "{name} {format}: {done}");
-            let (f, v) = differences(&t, schema, &src, copy, true, &format!("{name} {format} copy"));
-            found.extend(f);
-            shown_all.push_str(&v);
-            let new = unique(&format!("rt_new_{format}"));
-            let _new = Scratch(&t, vec![format!("TABLE IF EXISTS {schema}.{new}")]);
-            let done = run(&mut s, "schema.importNewTable", json!({ "schema": schema, "path": path, "table": new }));
-            assert_eq!(done["inserted"], json!(5), "{name} {format}: {done}");
-            let (f, v) = differences(&t, schema, &src, &new, false, &format!("{name} {format} new"));
-            found.extend(f);
-            shown_all.push_str(&v);
+            // An import the engine refuses is listed with its code and message, its table not compared.
+            let into = [
+                ("copy", copy.clone(), "table.import", json!({ "schema": schema, "table": copy, "path": path, "sameKey": "stop" })),
+                ("new", unique(&format!("rt_new_{format}")), "schema.importNewTable", json!({ "schema": schema, "path": path })),
+            ];
+            for (kind, table, command, mut params) in into {
+                let label = format!("{name} {format} {kind}");
+                let _new = (kind == "new").then(|| Scratch(&t, vec![format!("TABLE IF EXISTS {schema}.{table}")]));
+                if kind == "new" {
+                    params["table"] = json!(table);
+                }
+                match s.run_blocking(command, params, common::T) {
+                    Ok(done) if done["inserted"] == json!(5) => {
+                        let (f, v) = differences(&t, schema, &src, &table, kind == "copy", &label);
+                        found.extend(f);
+                        shown_all.push_str(&v);
+                    }
+                    Ok(done) => found.push(format!("{label}: {done}")),
+                    Err(e) => found.push(format!("{label}: refused: {} {e}", e.code())),
+                }
+            }
         }
     }
-    assert_eq!(found, EXPECTED, "the differences:{shown_all}");
+    assert_eq!(found, EXPECTED, "the differences:\n{}\n{shown_all}", found.join("\n"));
 }
