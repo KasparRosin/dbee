@@ -97,12 +97,9 @@ pub(crate) fn look(search: &Search, ask: &Ask) -> Looked {
         .found
         .iter()
         .zip(&verdict.misfits)
-        .map(|(f, m)| ToolFound {
-            tool: f.tool.clone(),
-            version: f.reported.as_ref().map(|r| r.text.clone()).unwrap_or_default(),
-            path: f.path_of(&f.tool).display().to_string(),
-            fits: m.is_none(),
-            why: m.as_ref().map(misfit_words),
+        .filter_map(|(f, m)| {
+            let (tool, version, path) = shown(f, &ask.need)?;
+            Some(ToolFound { tool, version, path, fits: m.is_none(), why: m.as_ref().map(misfit_words) })
         })
         .collect();
     let tool = chosen.and_then(|i| search.found.get(i)).cloned();
@@ -113,16 +110,26 @@ pub(crate) fn look(search: &Search, ask: &Ask) -> Looked {
             Some(install(install_hint(ask.env.os, ask.env.os_release.as_ref(), ask.family, needed, other_installed(search, ask))))
         }
     };
-    let mut state = ToolState { chosen: tool.as_ref().map(chosen_of), found, install, refusal: refusal.map(tls_words), ..base };
+    let mut state = ToolState { chosen: tool.as_ref().and_then(|t| chosen_for(t, &ask.need)), found, install, refusal: refusal.map(tls_words), ..base };
     let tool = if state.refusal.is_some() { None } else { tool };
     state.formats = formats(search, ask);
     Looked { tool, state }
 }
 
+/// What the dialog names of `found` for `need`: the name, the version and the path of the tool, or
+/// of its client for [`Need::Import`] (`None` when it has none, and then it is not listed).
+fn shown(found: &Found, need: &Need) -> Option<(String, String, String)> {
+    let text = |r: Option<&dbee_dump::tools::Reported>| r.map(|r| r.text.clone()).unwrap_or_default();
+    match need {
+        Need::Import { .. } => found.client().map(|c| (c.tool.clone(), text(c.reported.as_ref()), c.path.display().to_string())),
+        _ => Some((found.tool.clone(), text(found.reported.as_ref()), found.path_of(&found.tool).display().to_string())),
+    }
+}
+
 /// The tool a run for `ask` takes (an index into the search's tools) and the refusal that stands
 /// for it: the version rules' choice (`verdict`), then the TLS rules.
 fn pick(search: &Search, ask: &Ask, verdict: &Verdict) -> (Option<usize>, Option<TlsRefusal>) {
-    let version = |i: usize| search.found.get(i).and_then(|f| f.reported.as_ref()).map(|r| r.version);
+    let version = |i: usize| search.found.get(i).and_then(|f| ask.need.version_of(f));
     let mut chosen = verdict.chosen;
     let mut refusal = chosen.and_then(version).and_then(|v| tls_refusal(ask, v).err());
     if refusal == Some(TlsRefusal::VerifyFullWithoutCa) {
@@ -149,7 +156,7 @@ fn formats(search: &Search, ask: &Ask) -> Vec<FormatFit> {
             vec![("archive", Need::Export { family: ToolFamily::Postgres, server }), ("sql", Need::PgPlainExport { server })]
         }
         Need::Export { .. } => vec![("sql", ask.need)],
-        Need::PgImport { .. } => Vec::new(),
+        Need::PgImport { .. } | Need::Import { .. } => Vec::new(),
     };
     needs
         .into_iter()
@@ -241,6 +248,13 @@ pub(super) fn chosen_of(tool: &Found) -> ToolChosen {
     }
 }
 
+/// The tool chosen for `need`, as `ToolState.chosen` and a run's result give it: [`chosen_of`], or
+/// for [`Need::Import`] the client found beside it (`None` when there is none).
+pub(super) fn chosen_for(tool: &Found, need: &Need) -> Option<ToolChosen> {
+    let (name, version, path) = shown(tool, need)?;
+    Some(ToolChosen { tool: name, version, path, picked: tool.picked })
+}
+
 /// Why a found tool does not fit, as `ToolFound.why` says it.
 pub(crate) fn misfit_words(m: &Misfit) -> Words {
     Words::new(misfit_code(m), m.why())
@@ -254,6 +268,8 @@ fn misfit_code(m: &Misfit) -> &'static str {
         Misfit::NoAnswer => "notAnswered",
         Misfit::NotTrusted(_) => "notTrusted",
         Misfit::OlderThan(_) | Misfit::CannotReadArchive(_) => "tooOld",
+        Misfit::ClientTooOld { .. } => "clientTooOld",
+        Misfit::NoClient(_) => "noClient",
     }
 }
 
@@ -312,4 +328,48 @@ pub(super) fn pick_unfit(state: &ToolState, folder: &std::path::Path, ask: &Ask)
         why: Words::new("pickUnfit", message),
         what_to_do: Words::new("pickAnother", format!("Choose a folder with {tool} {} or newer.", ask.need.at_least())),
     })
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    /// A plain dump's import looks at each set's client: `needs` names `psql`, the set whose
+    /// `psql` lists `\restrict` is chosen and that `psql` is the program to start, and a `psql`
+    /// whose help lacks it is listed with `clientTooOld`, whatever its version says.
+    #[test]
+    fn a_plain_import_lists_and_chooses_the_client() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = dbee_testkit::repo_root().join("target").join("testkit").join("database").join(dbee_testkit::unique("client"));
+        for (major, help) in [("17", "  \\q                     quit psql"), ("18", "  \\restrict RESTRICT_KEY")] {
+            let bin = root.join(format!("usr/lib/postgresql/{major}/bin"));
+            std::fs::create_dir_all(&bin).unwrap();
+            for tool in ["pg_dump", "pg_restore", "psql"] {
+                let text = format!("#!/bin/sh\ncase \"$1\" in --help*) printf '%s\\n' '{help}';; *) echo '{tool} (PostgreSQL) {major}.7';; esac\n");
+                std::fs::write(bin.join(tool), text).unwrap();
+                std::fs::set_permissions(bin.join(tool), std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+        let server = Version { major: 16, minor: 0, patch: 0 };
+        let ask = Ask {
+            family: ToolFamily::Postgres,
+            need: Need::Export { family: ToolFamily::Postgres, server }.plain_import(),
+            mode: SslMode::Disable,
+            ca: None,
+            browse_tls: false,
+            via: Via::Direct,
+            env: ToolEnv::new(dbee_dump::tools::Os::Linux, root.clone()),
+        };
+        let looked = look(&dbee_dump::tools::search(&ask.env, ask.family), &ask);
+        assert_eq!(looked.state.needs, ToolNeed { tool: "psql".into(), at_least: "16.10".into() });
+        let psql = |major: &str| root.join(format!("usr/lib/postgresql/{major}/bin/psql"));
+        let chosen = looked.state.chosen.clone().unwrap_or_else(|| panic!("{:?}", looked.state));
+        assert_eq!((chosen.tool.as_str(), chosen.version.as_str(), chosen.path), ("psql", "18.7", psql("18").display().to_string()));
+        let program = looked.tool.as_ref().and_then(Found::client).map(|c| c.program().to_path_buf());
+        assert_eq!(program, Some(std::fs::canonicalize(psql("18")).unwrap()));
+        let found = &looked.state.found;
+        let old = found.iter().find(|f| f.path == psql("17").display().to_string()).unwrap_or_else(|| panic!("{found:?}"));
+        assert_eq!((old.tool.as_str(), old.fits, old.why.as_ref().map(|w| w.code.as_str())), ("psql", false, Some("clientTooOld")));
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
