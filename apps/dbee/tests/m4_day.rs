@@ -410,8 +410,6 @@ fn m4_day_end_to_end() {
     app.until("the import dialog", |app| app.tag("dialog-file").is_some());
     app.replace("dialog-file", &file.display().to_string());
     app.until("the file read", |app| app.tag("dialog-file-facts").is_some_and(|t| t["value"] != "reading"));
-    app.click("dialog-into-new");
-    app.until("NAME", |app| app.tag("dialog-name").is_some());
     assert_eq!(app.value("dialog-name"), json!(name), "the engine's name: the file's");
     app.until("IMPORT on", |app| app.tag("dialog-ok").is_some_and(|t| t.get("enabled").is_none()));
     app.shot(&root, "9-import-dialog");
@@ -519,8 +517,6 @@ fn m4_day_end_to_end() {
     app.until("the import dialog", |app| app.tag("dialog-file").is_some());
     app.replace("dialog-file", &out("numbered.sql").display().to_string());
     app.until("the file read", |app| app.tag("dialog-file-facts").is_some_and(|t| t["value"] != "reading"));
-    app.click("dialog-into-new");
-    app.until("NAME", |app| app.tag("dialog-name").is_some());
     app.replace("dialog-name", &made);
     app.until("IMPORT on", |app| app.tag("dialog-ok").is_some_and(|t| t.get("enabled").is_none()));
     app.shot(&root, "13-mariadb-import-dialog");
