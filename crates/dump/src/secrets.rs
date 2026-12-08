@@ -1,9 +1,16 @@
 //! The per-run folder and the password files.
 //!
 //! The password never goes on a command line, into a tool's environment or into a log: it goes in a
-//! file only the user can read (0600), in a folder only the user can enter (0700), named
-//! `dbee-<pid>-<16 hex>` in the OS temp folder, removed when the run ends ([`RunDir`]'s `Drop`)
-//! and, after a crash, by the next run's sweep ([`RunDir::sweep_others`]).
+//! file in a run folder named `dbee-<pid>-<16 hex>`, removed when the run ends ([`RunDir`]'s
+//! `Drop`) and, after a crash, by the next run's sweep ([`RunDir::sweep_others`]). Where the folder
+//! is made ([`run_base`]) and who else may read it differ by system:
+//!
+//! - Linux, macOS and FreeBSD: in the OS temp folder. The folder is 0700 and each file 0600,
+//!   whatever the umask, so only the user (and root) can read them.
+//! - Windows: in `%LOCALAPPDATA%\dbee\run` (the temp folder when `LOCALAPPDATA` is not set, as
+//!   for some service accounts). dbee sets no access list: the folder takes the one Windows gives
+//!   the user's profile, which lets in the user, SYSTEM and the administrators. Never run on
+//!   Windows so far: untested.
 //!
 //! - Postgres: `PGPASSFILE=<folder>/pgpass`, one line `*:*:*:*:<password>` with `\` and `:`
 //!   escaped.
@@ -14,10 +21,11 @@
 //!   (it calls such a login passwordless; an option file keeps verification on).
 //!
 //! Each folder holds a `lock` file its process keeps locked while the folder is in use. The sweep
-//! removes a folder only when it is a real folder (not a link) of this user, named exactly by the
-//! pattern, holding only these files (regular files, not links), its lock is free (its process
-//! is gone, whatever its pid was reused for), and it is at least ten seconds old (a younger one's
-//! process may not have locked it yet: it does so right after making it).
+//! removes a folder only when it is a real folder (not a link), named exactly by the pattern,
+//! holding only these files and `pg_restore`'s lists of picked tables (regular files, not links),
+//! its lock is free (its process is gone, whatever its pid was reused for), and it is at least ten
+//! seconds old (a younger one's process may not have locked it yet: it does so right after making
+//! it). On Unix it must also be this user's and closed to others; Windows has no such check.
 
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -32,8 +40,10 @@ const MY_CNF: &str = "my.cnf";
 const EMPTY: &str = "empty";
 /// The TLS bridge's one-run CA certificate (never its key).
 const BRIDGE_CA: &str = "bridge-ca.pem";
-/// Every name a run folder may hold.
+/// Every fixed name a run folder may hold; besides them, lists of picked tables ([`is_list_name`]).
 const OWN_FILES: [&str; 5] = [LOCK, PGPASS, MY_CNF, EMPTY, BRIDGE_CA];
+/// The most files a run folder the sweep removes may hold.
+const FILES_MAX: usize = 16;
 
 /// The folders' name prefix.
 const PREFIX: &str = "dbee-";
@@ -191,7 +201,11 @@ impl RunDir {
     }
 
     /// The `--use-list` file `pg_restore` reads for a pick of tables: a new file `name`, 0600.
+    /// `name` is `picked-<n>.list` ([`is_list_name`]), which the sweep knows; any other is refused.
     pub fn write_list(&self, name: &str, text: &str) -> Result<PathBuf, SecretError> {
+        if !is_list_name(name) {
+            return Err(SecretError::Io(std::io::Error::other(format!("`{name}` is not a name of a list of picked tables"))));
+        }
         self.write(name, text.as_bytes())
     }
 
@@ -232,6 +246,27 @@ impl Drop for RunDir {
     }
 }
 
+/// The folder run folders are made in: the OS temp folder; on Windows `%LOCALAPPDATA%\dbee\run`,
+/// made when missing, since `%TEMP%` may be a folder other users can read (`C:\Temp`) and dbee
+/// sets no access list. Without an absolute `LOCALAPPDATA`, the temp folder. A folder that cannot
+/// be made fails the run's [`RunDir::create`].
+pub fn run_base() -> PathBuf {
+    #[cfg(windows)]
+    if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).filter(|p| p.is_absolute()) {
+        let base = local.join("dbee").join("run");
+        let _ = std::fs::create_dir_all(&base);
+        return base;
+    }
+    std::env::temp_dir()
+}
+
+/// `picked-<n>.list`, `n` up to 20 digits: a list of picked tables ([`RunDir::write_list`]).
+fn is_list_name(name: &str) -> bool {
+    name.strip_prefix("picked-")
+        .and_then(|rest| rest.strip_suffix(".list"))
+        .is_some_and(|n| (1..=20).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// `dbee-<pid>-<16 lowercase hex>`, the pid all digits.
 fn is_run_name(name: &str) -> bool {
     let Some((pid, hex)) = name.strip_prefix(PREFIX).and_then(|r| r.split_once('-')) else { return false };
@@ -249,17 +284,18 @@ fn sweep_one(path: &Path, own: &std::fs::Metadata) -> bool {
     }
     let Ok(entries) = std::fs::read_dir(path) else { return false };
     let mut names = Vec::new();
-    for entry in entries.take(OWN_FILES.len() + 1) {
+    for entry in entries.take(FILES_MAX + 1) {
         let Ok(entry) = entry else { return false };
-        let name = entry.file_name();
-        let Some(name) = name.to_str().and_then(|n| OWN_FILES.iter().find(|o| **o == n)) else { return false };
+        let Some(name) = entry.file_name().to_str().filter(|n| OWN_FILES.contains(n) || is_list_name(n)).map(str::to_owned) else {
+            return false;
+        };
         // `DirEntry::file_type` does not follow links.
         if !entry.file_type().is_ok_and(|t| t.is_file()) {
             return false;
         }
-        names.push(*name);
+        names.push(name);
     }
-    if names.len() > OWN_FILES.len() {
+    if names.len() > FILES_MAX {
         return false;
     }
     // A folder made a moment ago may have its lock file and not yet its lock: its process made the
@@ -269,7 +305,7 @@ fn sweep_one(path: &Path, own: &std::fs::Metadata) -> bool {
         return false;
     }
     // Held while removing, so its process cannot be mid-way; a free lock means it is gone.
-    let _held = if names.contains(&LOCK) {
+    let _held = if names.iter().any(|n| n == LOCK) {
         let Ok(lock) = File::open(path.join(LOCK)) else { return false };
         if lock.try_lock().is_err() {
             return false;
@@ -286,8 +322,8 @@ fn sweep_one(path: &Path, own: &std::fs::Metadata) -> bool {
     std::fs::remove_dir(path).is_ok()
 }
 
-/// The folder belongs to `own`'s user and nobody else may enter it (Unix); elsewhere the temp
-/// folder is the user's own.
+/// The folder belongs to `own`'s user and nobody else may enter it (Unix); on Windows the run
+/// folders' base is the user's own ([`run_base`]), and nothing is checked.
 #[cfg(unix)]
 fn same_owner_private(meta: &std::fs::Metadata, own: &std::fs::Metadata) -> bool {
     use std::os::unix::fs::MetadataExt;
@@ -399,5 +435,12 @@ mod tests {
         assert!(run.write_list("notes.txt", "x").is_err());
         drop(run);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Run folders are made in the OS temp folder on Linux, macOS and FreeBSD.
+    #[cfg(not(windows))]
+    #[test]
+    fn run_folders_are_made_in_the_temp_folder() {
+        assert_eq!(run_base(), std::env::temp_dir());
     }
 }

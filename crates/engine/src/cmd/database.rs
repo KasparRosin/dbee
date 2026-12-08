@@ -701,7 +701,7 @@ fn import(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
         // file's format is known.
         let restore = tools::export_ask(s, id, false).map(|ask| import::Restore {
             ask,
-            run_base: s.allowed_dirs.as_ref().and_then(|d| d.first().cloned()).unwrap_or_else(std::env::temp_dir),
+            run_base: s.allowed_dirs.as_ref().and_then(|d| d.first().cloned()).unwrap_or_else(dbee_dump::secrets::run_base),
         });
         return import::start(s, import::NewDatabase { connection: id, path, name, keep_owners, restore, tables });
     }
