@@ -298,10 +298,13 @@ fn suggested_for(values: &[&str]) -> [String; 3] {
 /// A number column gets the engine's exact type only when no value is written with an exponent
 /// and the type holds every value as written; else the engine's double when a double holds them;
 /// else text. MySQL's `DECIMAL(65,30)` would refuse `1.7976931348623157e308` and round
-/// `1.5e-35` to 0; SQLite's `NUMERIC` keeps what a double keeps.
+/// `1.5e-35` to 0; SQLite's `NUMERIC` keeps what a double keeps. MySQL's and MariaDB's `DOUBLE`
+/// refuses `NaN` and `Infinity`, which PostgreSQL's double takes and SQLite keeps as text.
 #[test]
 fn numbers_the_exact_type_would_not_keep_are_suggested_a_double_or_text() {
     for (values, want) in [
+        (&["1.5", "NaN"][..], ["double precision", "VARCHAR(3)", "REAL"]),
+        (&["Infinity", "-Infinity", "2"], ["double precision", "VARCHAR(9)", "REAL"]),
         (&["12.5", "-0.001"][..], ["numeric", "DECIMAL(65,30)", "NUMERIC"]),
         (&["1.7976931348623157e308", "-2.2250738585072014e-308", "0.1"], ["double precision", "DOUBLE", "REAL"]),
         (&["1.5e-35"], ["double precision", "DOUBLE", "REAL"]),
