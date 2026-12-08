@@ -1110,20 +1110,22 @@ fn stub_edited(path: &Path, from: &str, to: &str) {
 
 /// A client that ends 0 before it read its whole input (here it reads none of it) did not run the
 /// whole file: the import fails in the words PostgreSQL's does (`… ended before it read the whole
-/// file`), and the new database is dropped.
+/// file`), its command line and output are kept (`lastTransfer`), and the new database is dropped.
 #[test]
 fn a_client_that_ends_before_it_read_the_whole_file_fails() {
     require_testdb!();
     let server = server("mariadbnew");
     let (n, _made) = names(server, 1);
     let tools = stub_client(server, "  --sandbox           Disallow commands");
-    stub_edited(&tools.join("mariadb"), "/bin/cat > /dev/null\n", "");
+    stub_edited(&tools.join("mariadb"), "/bin/cat > /dev/null\n", "echo 'mariadb: stopped early' >&2\n");
     let (mut s, path) = with_stub_client(server, tools, SslMode::Disable);
     // More than a pipe holds, so that the writing of the input meets the client's end.
     let rows = "INSERT INTO t VALUES (1);\n".repeat(40_000);
     std::fs::write(&path, mysqldump_file(&format!("CREATE TABLE t (a INT);\n{rows}"))).unwrap();
     let e = import(&mut s, &path, &n[0]).unwrap_err();
     assert!(e.to_string().contains("mariadb ended before it read the whole file"), "{e} [{}] {}", e.code(), e.data());
+    let last = s.inspect()["lastTransfer"].clone();
+    assert!(last["output"].as_str().is_some_and(|o| o.contains("mariadb: stopped early")), "the client's output: {last}");
     assert!(!databases(server).contains(&n[0]), "the new database was dropped");
 }
 
