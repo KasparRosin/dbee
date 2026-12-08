@@ -253,4 +253,33 @@ mod tests {
         let whole = Output::from(&json!({ "output": "a", "dropped": 0 })).unwrap();
         assert_eq!(whole.shown().count(), 1, "nothing left out: no cut line");
     }
+
+    /// The cut line is the log box's cut mark: grey, and not one of the output's lines, which
+    /// `dialog-output` counts as OUTPUT's label does.
+    #[test]
+    fn the_cut_line_is_grey_and_not_an_output_line() {
+        use crate::components::{both, showcase, texts};
+        for (theme, t) in both() {
+            let out = Output::from(&json!({ "command": "pg_dump shop", "output": "a\npg_dump: error: b", "dropped": 12 })).unwrap();
+            let mut ready = false;
+            let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(1000.0, 700.0)).build_ui_state(
+                move |ui, tags: &mut Tags| {
+                    if !ready {
+                        showcase::prepare(ui.ctx(), theme);
+                        ready = true;
+                        ui.ctx().request_repaint();
+                        return;
+                    }
+                    tags.begin_frame();
+                    draw(ui.ctx(), &out, tags);
+                },
+                Tags::default(),
+            );
+            h.run();
+            assert_eq!(h.state().value("dialog-output"), Some(&json!(2)), "{theme:?}: the output's two lines");
+            let drawn = texts(&h.output().shapes);
+            let cut = drawn.iter().find(|(w, _, _)| w == "… 12 lines left out …").map(|(_, _, c)| *c);
+            assert_eq!(cut, Some(t.text_muted), "{theme:?}: grey: {drawn:?}");
+        }
+    }
 }
