@@ -248,8 +248,9 @@ fn check_file(facts: &Inspected, kind: DbKind) -> Result<(), EngineError> {
     }
 }
 
-/// Runs the client into the new database: starts it (through SSH on a loopback forward that
-/// serves only it), writes the file to it from a thread, and waits for it; on a stop ends it.
+/// Runs the client into the new database: starts it (through SSH on a loopback forward that, on
+/// Linux, admits only it), writes the file to it from a thread, and waits for it; on a stop ends
+/// it.
 #[allow(clippy::too_many_arguments)]
 async fn load(
     plan: &NewDatabase,
@@ -270,8 +271,8 @@ async fn load(
         return Err(super::bad("the client found has no version").into());
     };
     let (host, port) = (client.config.host.as_str(), client.config.port);
-    // Through SSH: a loopback forward to the configured host as the SSH server resolves it, for
-    // the client's one connection only.
+    // Through SSH: a port on loopback forwarded to the configured host as the SSH server resolves
+    // it. On Linux it admits the client's process only; elsewhere any local connection.
     let forward = match &client.tunnel {
         Some(tunnel) => {
             Some(tunnel.forward(host, port, FORWARD_ACCEPTS).await.map_err(|e| Failed::from(forward_refused(host, port, &e.to_string())))?)

@@ -4,8 +4,9 @@
 //! dump in one transaction. A plain file is that input; an archive is turned into it by
 //! `pg_restore --file=-`, which connects nowhere, with only the picked tables' entries when
 //! tables are picked (`--use-list`). psql connects as the export's `pg_dump` does: the
-//! connection's TLS, the password in a file of the run's private folder, and through SSH a
-//! loopback forward that serves psql's process only.
+//! connection's TLS, the password in a file of the run's private folder, and through SSH a port
+//! on loopback forwarded to the server: on Linux the forward admits psql's process only, elsewhere
+//! any local program's connection.
 //!
 //! The new database is made first (from `template0`), from a connection of dbee's own to the
 //! server, and dropped again, with any session still in it, when the import fails or is
@@ -150,8 +151,8 @@ async fn run(plan: NewDatabase, sides: [SideConnect; 2], job: u64, stop: &Stop, 
     if stop.is_set() {
         return Err(cancelled().into());
     }
-    // Through SSH: a loopback forward to the configured host as the SSH server resolves it, for
-    // the client's connection only.
+    // Through SSH: a port on loopback forwarded to the configured host as the SSH server resolves
+    // it. On Linux it admits the client's process only; elsewhere any local connection.
     let forward = match &plan.tunnel {
         Some(tunnel) => Some(
             tunnel
@@ -319,7 +320,7 @@ struct Fed {
     restore: Option<Result<Ended, RunError>>,
 }
 
-/// Starts `psql` and tells `admit` its process id (the one process the forward then serves); for
+/// Starts `psql` and tells `admit` its process id (on Linux the one process the forward admits); for
 /// an archive starts `pg_restore` too. A thread writes psql's input from `source` behind `key`
 /// for a server of `server_major` ([`restrict`]). At the end of its input psql commits, so when
 /// the input cannot be had whole (the file cannot be read, `pg_restore` fails) psql is ended
