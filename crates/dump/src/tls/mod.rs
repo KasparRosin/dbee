@@ -4,4 +4,4 @@
 
 mod plan;
 
-pub use plan::{LibpqTls, MyTls, Root, TlsInput, TlsNote, TlsRefusal, ToolTls, Via, tls_plan};
+pub use plan::{LibpqTls, MyTls, Root, TlsInput, TlsNote, TlsRefusal, ToolTls, Via, pins, tls_plan};

@@ -130,6 +130,7 @@ async fn export(
         return super::sqlite_export::run(plan, stop, progress, control).await;
     }
     let ask = plan.ask.clone().ok_or_else(|| Failed::from(internal("no tool search for this connection")))?;
+    let tool_name = ask.need.tool();
     // An isolated run reads and writes only inside its own folders: the first allowed one (its
     // home) holds the run folder; any other run uses the system's temp folder.
     let run_base = plan.allowed_dirs.as_ref().and_then(|d| d.first().cloned()).unwrap_or_else(std::env::temp_dir);
@@ -188,7 +189,7 @@ async fn export(
     let libpq = match tls_plan(&input) {
         Ok(ToolTls::Libpq(libpq)) => libpq,
         Ok(ToolTls::My(_)) => return Err(crate::cmd::bad("a Postgres tool was planned with a MySQL tool's TLS").into()),
-        Err(refusal) => return Err(tools::tls_refused(refusal, ask.need.tool()).into()),
+        Err(refusal) => return Err(tools::tls_refused(refusal, tool_name).into()),
     };
     if stop.is_set() {
         return Err(cancelled().into());
