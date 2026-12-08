@@ -1154,8 +1154,6 @@ name = "dbee-dump"
 version = "0.3.4"
 dependencies = [
  "dbee-config",
- "dbee-core",
- "dbee-driver",
  "dbee-sql",
  "dbee-testkit",
  "flate2",
@@ -1163,7 +1161,6 @@ dependencies = [
  "proptest",
  "rustix 1.1.5",
  "serde",
- "tokio",
 ]
 
 [[package]]
