@@ -995,7 +995,7 @@ fn statement_object(statement: &str) -> String {
 /// What the tab's session gives a re-run, as read when the export starts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Settings {
-    /// Postgres: the `SET`s of the session (`pg_settings`) and the role.
+    /// Postgres: the `SET`s of the session (`pg_settings`).
     Postgres,
     /// MySQL: the session variables that differ from the global ones, by thread.
     ByThread,
@@ -1413,6 +1413,13 @@ fn mysql_steps(rows: &[Vec<Option<String>>], d: dbee_sql::Dialect) -> Result<Vec
 /// MariaDB's settings a re-run copies when the session's own cannot be listed.
 const FIXED_LIST: &[&str] = &["time_zone", "sql_mode", "div_precision_increment", "group_concat_max_len", "sql_select_limit", "max_join_size"];
 
+/// Who a Postgres session reads as: `current_user` (its role, moved by `SET ROLE`) and
+/// `session_user` (moved by `SET SESSION AUTHORIZATION`).
+async fn pg_reads_as(conn: &dyn dbee_driver::Connection) -> Result<Vec<Option<String>>, DbError> {
+    let rs = conn.run("SELECT current_user, session_user", SETTINGS_LIMITS).await?;
+    Ok(rs.rows.into_iter().next().unwrap_or_default())
+}
+
 /// The first table the statement names that is a temporary table of the tab's session, read on
 /// its query connection: a re-run on a connection of its own would not see it, or would read the
 /// permanent table it hides. Postgres lists the session's temporary schema, SQLite its `temp`
@@ -1488,12 +1495,6 @@ async fn read_session(job: &Rerun) -> Result<(Vec<(SessionStep, String)>, bool),
                     continue;
                 }
                 out.push((SessionStep::Setting { name: name.clone(), value: setting.clone() }, name.clone()));
-            }
-            let rs = read("SELECT current_user, session_user".into()).await?;
-            if let Some([Some(current), Some(session)]) = rs.rows.first().map(Vec::as_slice)
-                && current != session
-            {
-                out.push((SessionStep::Setting { name: "role".into(), value: current.clone() }, "role".into()));
             }
         }
         Settings::ByThread | Settings::FixedList => {
@@ -1576,7 +1577,28 @@ async fn export_rerun(
         return Err(TransferError::RerunTemporaryTable { shown: job.shown, table }.into_error(message));
     }
     let (copy, unknown) = read_session(&job).await.map_err(|e| db_failed(&e))?;
+    let tab_reads_as = match job.settings {
+        Settings::Postgres => Some(pg_reads_as(&*job.query).await.map_err(|e| db_failed(&e))?),
+        _ => None,
+    };
     let conn = open.await.map_err(|e| db_failed(&e.into_db_error()))?;
+    // A tab whose session reads as another role than a new login does (`SET ROLE`, `SET SESSION
+    // AUTHORIZATION`) is not copied: the statement would read what the login may see.
+    if let Some(tab) = tab_reads_as {
+        let own = stoppable(conn.canceller(), pg_reads_as(&*conn), &stop).await.map_err(|e| db_failed(&e))?;
+        if own != tab {
+            let name = |v: &[Option<String>], i: usize| v.get(i).cloned().flatten().unwrap_or_default();
+            let at = if name(&tab, 0) == name(&own, 0) { 1 } else { 0 };
+            let message = format!(
+                "The query could not run again: this tab's session reads as `{}` (SET ROLE or SET SESSION AUTHORIZATION), and a \
+                 connection of its own would read as `{}`, which may see other rows. The {} rows shown can still be exported.",
+                name(&tab, at),
+                name(&own, at),
+                job.shown
+            );
+            return Err(db_failed(&DbError::Other(message)));
+        }
+    }
     let d = job.dialect;
     let send = |sql: String| {
         let conn = Arc::clone(&conn);

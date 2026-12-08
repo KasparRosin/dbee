@@ -242,8 +242,8 @@ fn rerun_copies_session_settings_pg_and_mysql() {
     });
 }
 
-/// Postgres: settings set with `set_config` and list settings such as `search_path`, and the
-/// role, are seen by the re-run.
+/// Postgres: settings set with `set_config` and list settings such as `search_path` are seen by
+/// the re-run.
 #[test]
 fn pg_rerun_copies_set_config_settings() {
     dbee_testkit::require_testdb!();
