@@ -76,11 +76,11 @@ fn names(server: &'static Server, n: usize) -> (Vec<String>, Made) {
 }
 
 /// A database with what a dump writes: tables (bytes that are not UTF-8 among the values), a
-/// view, a trigger, a procedure, a function, an event; on MariaDB a sequence a default reads.
+/// view, a trigger, a procedure, a function, an event; on MariaDB a sequence and rows it numbered.
 fn make_source(server: &Server, name: &str) {
     let sequence = if server.kind == Kind::MariaDb {
-        "CREATE SEQUENCE seq START WITH 100; CREATE TABLE numbered (id INT NOT NULL DEFAULT nextval(seq) PRIMARY KEY, v TEXT); \
-         INSERT INTO numbered (v) VALUES ('a'), ('b');"
+        "CREATE SEQUENCE seq START WITH 100; CREATE TABLE numbered (id INT NOT NULL PRIMARY KEY, v TEXT); \
+         INSERT INTO numbered VALUES (nextval(seq), 'a'), (nextval(seq), 'b');"
     } else {
         ""
     };
@@ -117,6 +117,7 @@ fn contents(server: &Server, db: &str) -> Vec<String> {
     ];
     if server.kind == Kind::MariaDb {
         sql.push(format!("SELECT * FROM `{db}`.numbered ORDER BY id"));
+        sql.push(format!("SELECT table_name FROM information_schema.tables WHERE table_schema = '{db}' AND table_type = 'SEQUENCE'"));
     }
     // A query of a routine the file did not carry fails: said as such, the same in both.
     sql.iter().map(|q| dbee_testkit::mysql(server, q).unwrap_or_else(|_| "fails".into())).collect()
@@ -202,15 +203,6 @@ fn new_database_on_each_mysql_family_server() {
         assert_eq!(done["warnings"], json!([]), "{}", server.name);
         assert_eq!(done["tlsNote"], Json::Null, "{}", server.name);
         assert_eq!(contents(server, new), contents(server, source), "{}", server.name);
-        if server.kind == Kind::MariaDb {
-            // The file names the source's sequence in the column's default, and the client runs
-            // it as written.
-            let default = format!(
-                "SELECT column_default FROM information_schema.columns WHERE table_schema = '{new}' AND table_name = 'numbered' AND column_name = 'id'"
-            );
-            let default = dbee_testkit::mysql(server, &default).unwrap();
-            assert!(default.contains(source.as_str()), "{}: {default}", server.name);
-        }
         imported(&mut s, &gzip(&path), packed);
         assert_eq!(contents(server, packed), contents(server, source), "{}: the gzipped file", server.name);
         let mut after = ours(server);
@@ -388,6 +380,41 @@ fn mariadb13_dump_into_mariadb1011() {
             assert!(e.to_string().contains("MariaDB"), "{e}");
             assert!(!databases(into).contains(&m[0]));
         }
+    }
+}
+
+/// `mariadb-dump`'s file of a table with rows whose column default reads a sequence: the default
+/// names the source database (`nextval(`<source>`.`seq`)`) and the rows are written between `LOCK
+/// TABLES` of that table alone, so MariaDB's client stops at the first row with the server's error
+/// 1100 (the sequence was not locked). The import fails in the client's words and the new
+/// database is gone.
+#[test]
+fn a_mariadb_dump_of_rows_whose_default_reads_a_sequence_fails_in_the_client_s_words() {
+    require_testdb!();
+    for server in common::db().servers_of(&[Kind::MariaDb]) {
+        let mut s = on(server);
+        let (n, _made) = names(server, 2);
+        let (source, new) = (&n[0], &n[1]);
+        dbee_testkit::mysql(
+            server,
+            &format!(
+                "CREATE DATABASE `{source}`; USE `{source}`; CREATE SEQUENCE seq; \
+                 CREATE TABLE numbered (id INT NOT NULL DEFAULT nextval(seq) PRIMARY KEY, v TEXT); INSERT INTO numbered (v) VALUES ('a');"
+            ),
+        )
+        .unwrap();
+        let (tool, tls) = own_tool(server);
+        let path = file(&s, "sequence.sql");
+        dump(&tool, tls, server, source, &[], &path);
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(written.contains(&format!("nextval(`{source}`.`seq`)")), "{}: the dump names the source's sequence", server.name);
+        let before = ours(server);
+        let e = import(&mut s, &path, new).unwrap_err();
+        assert_eq!(e.code(), "toolFailed", "{}: {e} {}", server.name, e.data());
+        let first = e.data()["firstLine"].as_str().unwrap_or_default().to_owned();
+        assert!(first.starts_with("ERROR 1100 ") && first.contains("Table 'seq' was not locked with LOCK TABLES"), "{}: {first}", server.name);
+        assert!(e.to_string().starts_with(&first), "{}: the message is the client's line: {e}", server.name);
+        assert_eq!(ours(server), before, "{}: the new database is gone", server.name);
     }
 }
 
