@@ -295,6 +295,44 @@ mod tests {
         assert_eq!(std::fs::read(&to).unwrap(), b"theirs");
     }
 
+    /// SQLite asks while it copies and stops at the first yes, on any disk: told to stop at its
+    /// third ask (the first is before SQLite starts, the next two while it copies the rows), the
+    /// copy ends cancelled having asked exactly three times, and no journal is left beside the
+    /// destination.
+    #[test]
+    fn a_copy_stops_in_the_middle_at_the_first_yes() {
+        let dir = Folder::new("copy-mid");
+        let from = dir.0.join("from.sqlite");
+        rusqlite::Connection::open(&from)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE t(x); WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 20000) INSERT INTO t SELECT i FROM n;",
+            )
+            .unwrap();
+        let to = dir.empty("to.sqlite");
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&asked);
+        let r = copy(&from, &to, None, Arc::new(move || counted.fetch_add(1, Ordering::Relaxed) >= 2));
+        assert_eq!(r, Err(DbError::Cancelled));
+        assert_eq!(asked.load(Ordering::Relaxed), 3, "asked while copying, and stopped at the first yes");
+        let mut left: Vec<String> = std::fs::read_dir(&dir.0).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        left.sort();
+        assert_eq!(left, ["from.sqlite", "to.sqlite"]);
+    }
+
+    /// The authorizer lets `VACUUM INTO` attach the destination by the name it was given, also one
+    /// with a quote, a percent sign, a comma, spaces and a letter outside ASCII.
+    #[test]
+    fn a_copy_writes_a_destination_of_any_name() {
+        let dir = Folder::new("copy-name");
+        let from = dir.0.join("from.sqlite");
+        rusqlite::Connection::open(&from).unwrap().execute_batch("CREATE TABLE t(x); INSERT INTO t VALUES (7);").unwrap();
+        let to = dir.empty("it's a 100% copy, ü.sqlite");
+        copy(&from, &to, None, never()).unwrap();
+        let back = rusqlite::Connection::open(&to).unwrap();
+        assert_eq!(back.query_row("SELECT x FROM t", [], |r| r.get::<_, i64>(0)).unwrap(), 7);
+    }
+
     /// The shell's dump of a virtual table writes its row into the schema table: it loads, and
     /// the file it made passes the check.
     #[test]
