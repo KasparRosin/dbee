@@ -44,7 +44,6 @@ use crate::{ConnectionId, EngineError, Json, Outcome, Session, Which};
 
 /// What the command decided, for the job.
 pub(super) struct NewDatabase {
-    pub connection: ConnectionId,
     pub config: ConnectionConfig,
     pub password: String,
     pub tunnel: Option<Arc<Tunnel>>,
@@ -105,7 +104,7 @@ pub(super) fn start(
     // psql's progress is the file's bytes read; pg_restore's, its entries.
     let size = std::fs::metadata(&path).ok().filter(|_| !is_archive(&path)).map(|m| m.len());
     let (t, stop, progress) = super::import_started(connection, Some(name.clone()), path.clone(), size);
-    let plan = NewDatabase { connection, config, password, tunnel, browse_tls, server, ask, run_base, path, name, keep_owners, tables };
+    let plan = NewDatabase { config, password, tunnel, browse_tls, server, ask, run_base, path, name, keep_owners, tables };
     let work = move |job: crate::JobId| async move { run(plan, control, job.0, &stop, &progress).await };
     let job = crate::transfers::start(s, "database.import", t, work, |_| {});
     Ok(Outcome::Started(job))
@@ -374,10 +373,10 @@ async fn run_client(
     };
     let ended = ended.map_err(|e| Failed::from(internal(e.to_string()))).and_then(|e| e.map_err(|e| Failed::from(crate::cmd::bad(e.to_string()))));
     // psql failed (or its end could not be had): a pg_restore still writing for it is ended.
-    if !ended.as_ref().is_ok_and(Ended::success) {
-        if let Some(r) = &restore_stop {
-            r.cancel();
-        }
+    if !ended.as_ref().is_ok_and(Ended::success)
+        && let Some(r) = &restore_stop
+    {
+        r.cancel();
     }
     let fed = writing.await.map_err(|e| Failed::from(internal(e.to_string())))?;
     drop(fed.stdin);
