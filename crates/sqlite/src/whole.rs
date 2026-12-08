@@ -6,18 +6,18 @@
 use std::ffi::c_int;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use dbee_driver::transfer::Progress;
 use dbee_driver::{Dangling, DbError, FileRan, Stopped};
 use rusqlite::config::DbConfig;
 use rusqlite::fallible_iterator::FallibleIterator;
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
-use rusqlite::{Batch, Connection, ffi};
+use rusqlite::{Batch, Connection};
 use tokio::runtime::Handle;
 
 use crate::connect::{FOLDER_PRAGMAS, open_file};
-use crate::errors::{from_sqlite, is_code};
+use crate::errors::from_sqlite;
 
 /// How many steps of SQLite's virtual machine run between two asks whether the work is stopped.
 const ASK_EVERY: c_int = 1000;
@@ -77,8 +77,19 @@ fn statements(file: &Path, sql: &str, allowed: Option<&[PathBuf]>, progress: &Pr
     // Rows go in as the text has them, also those that reference nothing, as the shell loads a
     // dump (its foreign keys are off); [`check`] counts them.
     conn.execute_batch("PRAGMA foreign_keys = OFF").map_err(from_sqlite)?;
-    conn.authorizer(Some(|ctx: AuthContext<'_>| if refused(&ctx.action) { Authorization::Deny } else { Authorization::Allow }))
-        .map_err(from_sqlite)?;
+    // Whether the authorizer refused something: SQLite answers a function it denies with its plain
+    // error code, so the code alone does not tell.
+    let denied = Arc::new(AtomicBool::new(false));
+    let refusing = Arc::clone(&denied);
+    conn.authorizer(Some(move |ctx: AuthContext<'_>| {
+        if refused(&ctx.action) {
+            refusing.store(true, Ordering::Relaxed);
+            Authorization::Deny
+        } else {
+            Authorization::Allow
+        }
+    }))
+    .map_err(from_sqlite)?;
     asks(&conn, Arc::clone(&stopped))?;
     let mut batch = Batch::new(&conn, sql);
     loop {
@@ -88,11 +99,11 @@ fn statements(file: &Path, sql: &str, allowed: Option<&[PathBuf]>, progress: &Pr
         let mut statement = match batch.next() {
             Ok(Some(statement)) => statement,
             Ok(None) => break,
-            Err(e) => return Err(failed(e, sql, None)),
+            Err(e) => return Err(failed(e, sql, None, denied.load(Ordering::Relaxed))),
         };
         let text = statement.expanded_sql().unwrap_or_default();
         let mut rows = statement.raw_query();
-        while rows.next().map_err(|e| failed(e, sql, Some(text.as_str())))?.is_some() {}
+        while rows.next().map_err(|e| failed(e, sql, Some(text.as_str()), denied.load(Ordering::Relaxed)))?.is_some() {}
         progress.bytes.fetch_add(u64::try_from(text.len()).unwrap_or(u64::MAX), Ordering::Relaxed);
     }
     let open = !conn.is_autocommit();
@@ -155,8 +166,8 @@ fn refused(action: &AuthAction<'_>) -> bool {
 }
 
 /// `e`, met running `sql`, with where: the line of the file SQLite could not read on, or the
-/// start of the `statement` that failed; a refusal of the authorizer with why.
-fn failed(e: rusqlite::Error, sql: &str, statement: Option<&str>) -> DbError {
+/// start of the `statement` that failed; with why when the authorizer `denied` what it asked.
+fn failed(e: rusqlite::Error, sql: &str, statement: Option<&str>, denied: bool) -> DbError {
     let line = match &e {
         rusqlite::Error::SqlInputError { sql: rest, offset, .. } => {
             let at = sql.len().saturating_sub(rest.len()).saturating_add(usize::try_from(*offset).unwrap_or(0));
@@ -165,14 +176,13 @@ fn failed(e: rusqlite::Error, sql: &str, statement: Option<&str>) -> DbError {
         _ => None,
     };
     let mut e = from_sqlite(e);
-    let refusal = is_code(&e, ffi::SQLITE_AUTH);
     if let DbError::Server(s) = &mut e {
         s.detail = match (line, statement) {
             (Some(line), _) => Some(format!("Line {line} of the file.")),
             (None, Some(text)) => Some(format!("The statement that starts: {}", start_of(text))),
             (None, None) => None,
         };
-        if refusal {
+        if denied {
             s.hint = Some(REFUSED.to_owned());
         }
     }
@@ -191,6 +201,8 @@ fn start_of(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use rusqlite::ffi;
+
     use super::*;
 
     /// A folder of the test's own under `target`, removed when dropped.
