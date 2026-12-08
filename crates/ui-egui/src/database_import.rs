@@ -142,8 +142,12 @@ impl ImportForm {
     }
 
     /// Why FILE names no file the dialog can read: not a whole path, no such folder, or no file
-    /// there (asked of the file system each time, so a file put there later is read).
+    /// there (asked of the file system each time, so a file put there later is read). Not asked
+    /// while a read runs.
     fn no_file(&self) -> Option<&'static str> {
+        if self.reading.is_some() {
+            return None;
+        }
         match self.file.whole() {
             Err(why) => Some(why),
             Ok(path) => (self.file.may_look(&path) && !path.is_file()).then_some(NO_FILE),

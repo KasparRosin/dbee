@@ -80,20 +80,20 @@ fn quoted(name: &str) -> String {
 /// characters, not bytes.
 pub(super) fn check_name(name: &str) -> Result<(), EngineError> {
     if name.is_empty() {
-        return Err(super::bad_name("`name` must name the new database"));
+        return Err(super::bad_name("The new database needs a name"));
     }
     if name.contains('\0') {
-        return Err(super::bad_name("`name` holds a NUL character, which MySQL and MariaDB do not take in a database name"));
+        return Err(super::bad_name("A MySQL or MariaDB database name can't hold a NUL character"));
     }
     let chars = name.chars().count();
     if chars > NAME_CHARS {
-        return Err(super::bad_name(format!("`name` is {chars} characters; MySQL and MariaDB take at most {NAME_CHARS}")));
+        return Err(super::bad_name(format!("A MySQL or MariaDB database name can't be longer than {NAME_CHARS} characters; this one is {chars}")));
     }
     if name.ends_with(' ') {
-        return Err(super::bad_name("`name` ends with a space, which MySQL and MariaDB do not take in a database name"));
+        return Err(super::bad_name("A MySQL or MariaDB database name can't end with a space"));
     }
     if name.contains('/') || name.contains('\\') || name.contains('.') {
-        return Err(super::bad_name("`name` holds `/`, `\\` or `.`, which MySQL and MariaDB do not take in a database name"));
+        return Err(super::bad_name("A MySQL or MariaDB database name can't hold `/`, `\\` or `.`"));
     }
     Ok(())
 }

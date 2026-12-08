@@ -263,7 +263,7 @@ pub(crate) fn ended(command: &str, params: &Json, result: &Result<Json, EngineEr
                 done,
             ))
         }
-        Err(e) if command == "database.export" && e.code() != "cancelled" => Some(database_failed(e, database, params["keepOwners"] == true, last)),
+        Err(e) if command == "database.export" && e.code() != "cancelled" => Some(database_failed(e, database, last)),
         Ok(done) if command == "schema.exportTables" => {
             // `Exported 3 tables, 61,904 rows, to shop-2026-12-05-1432`.
             let folder = done["folder"].as_str().unwrap_or_default();
@@ -464,8 +464,8 @@ pub(crate) fn last_for(last: Option<&Json>, job: Option<dbee_engine::JobId>) -> 
 /// DETAILS when a tool ran for it: the session's `lastTransfer` (`last`) for this failure holds
 /// its command line and output, which DETAILS opens ([`crate::output_dialog`]). The notice keeps
 /// them, so a later transfer's outcome does not change what its DETAILS shows.
-fn database_failed(e: &EngineError, database: &str, keep_owners: bool, last: Option<&Json>) -> Notice {
-    let text = database_failure(e.code(), &e.data(), &e.to_string(), database, Side::Export, keep_owners);
+fn database_failed(e: &EngineError, database: &str, last: Option<&Json>) -> Notice {
+    let text = database_failure(e.code(), &e.data(), &e.to_string(), database, Side::Export, false);
     let mut notice = Notice::new(Kind::Error, text.clone()).stays();
     let ran = last.filter(|l| l["code"] == e.code() && (l["command"].is_string() || l["output"].is_string()));
     if let Some(last) = ran {
@@ -515,7 +515,8 @@ const NONE_MADE: &str = " No database was made.";
 /// SQLite's import after the file's name; any other error its message. A new database the failed import left on the server
 /// (`leftDatabase`) is named at the end, once, in the engine's own sentence about it, which says
 /// what to do with it. A missing role or definer says to turn off Keep owners and grants only
-/// when the command sent it on (`keep_owners`): elsewhere there is no such box.
+/// when an import sent it on (`keep_owners`): elsewhere there is no such box, and an export's
+/// changes what the tool writes, not what it reads.
 fn database_failure(code: &str, data: &Json, message: &str, database: &str, side: Side<'_>, keep_owners: bool) -> Words {
     let text = |key: &str| data[key].as_str().map(str::trim).filter(|s| !s.is_empty());
     let left = data["leftDatabase"].as_str().filter(|name| !name.trim().is_empty() && matches!(side, Side::Import { .. }));
@@ -814,6 +815,11 @@ mod tests {
             "The export of shop failed: the folder is not writable. No file was written."
         );
         assert!(failed("toolFailed", "x", tool_failed(None, None), None).stays, "a failure stays until closed");
+        // Keep owners and grants changes what pg_dump writes, not what it reads: never the remedy.
+        let data = tool_failed(Some("roleMissing"), Some("app_owner"));
+        let role = EngineError::Db { code: "toolFailed", message: "pg_dump: error: role \"app_owner\" does not exist".into(), data };
+        let kept = ended("database.export", &json!({ "keepOwners": true }), &Err(role), "shop", None).flatten().map(|n| n.text.to_string());
+        assert_eq!(kept.as_deref(), Some("Role app_owner doesn't exist on this server. No file was written."));
     }
 
     /// The SSH server refused to carry the tool's connection: said as the SSH server's doing, not

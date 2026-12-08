@@ -1545,6 +1545,7 @@ impl DbeeApp {
                 // so what is typed there stays; the notice stays too.
                 let opens = self.view.notices.get(waiting + i).and_then(|n| n.action.as_ref()).is_some_and(|a| a.params["dialog"] == true);
                 if opens && self.view.dialog.is_some() {
+                    self.notice(Kind::Error, sentence(crate::ui_commands::DIALOG_OPEN));
                     return;
                 }
                 if let Some(NoticeAction { command, params, .. }) = self.view.notices.remove(waiting + i).and_then(|n| n.action) {
@@ -2347,7 +2348,8 @@ mod tests {
     }
 
     /// REOPEN clicked while another dialog is open does nothing, as DETAILS is busy then: the
-    /// dialog stays as it is, and the notice stays for once it is closed.
+    /// dialog stays as it is, the notice stays for once it is closed, and why is said as DETAILS
+    /// says it.
     #[test]
     fn reopen_does_nothing_while_another_dialog_is_open() {
         let (mut h, tx, _home) = window();
@@ -2360,7 +2362,8 @@ mod tests {
         click(&mut h, &tx, "notice-action");
         frame(&mut h);
         assert!(matches!(h.state().view.dialog, Some(Dialog::Output(_))), "the open dialog stays");
-        assert_eq!(toasts_shown(&h), [failed], "REOPEN stays for later");
+        let texts: Vec<String> = h.state().view.notices.iter().map(|n| n.text.to_string()).collect();
+        assert_eq!(texts, [failed, "Another dialog is open: close it first."], "REOPEN stays for later, and why it did nothing is said");
     }
 
     /// A read of FILE that fails once its dialog is gone (cancelled, or another dialog open)

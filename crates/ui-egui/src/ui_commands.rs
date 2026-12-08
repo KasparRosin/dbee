@@ -216,11 +216,14 @@ pub(crate) fn run(app: &mut DbeeApp, c: &UiCommand, params: Json) -> Result<Outc
     (c.run)(app, params)
 }
 
+/// Why what would open a dialog waits: another dialog keeps what is typed in it.
+pub(crate) const DIALOG_OPEN: &str = "another dialog is open: close it first";
+
 fn show_output(app: &mut DbeeApp, params: Json) -> Result<Outcome, EngineError> {
     let out = crate::output_dialog::Output::from(&params)?;
     // Another dialog keeps what is typed in it: the output waits until it is closed.
     if app.view.dialog.as_ref().is_some_and(|d| !matches!(d, crate::dialogs::Dialog::Output(_))) {
-        return Err(EngineError::Busy("another dialog is open: close it first".into()));
+        return Err(EngineError::Busy(DIALOG_OPEN.into()));
     }
     app.view.dialog = Some(crate::dialogs::Dialog::Output(Box::new(out)));
     Ok(Outcome::Done(json!({ "shown": true })))

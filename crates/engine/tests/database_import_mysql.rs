@@ -13,9 +13,9 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use common::{T, TestSession, config_for, open, pw, save, session, session_in};
+use common::{T, TestSession, config_for, open, pw, save, session, session_in, started};
 use dbee_config::{ConnectionConfig, SshAuth, SslMode};
-use dbee_engine::{EngineError, Json, Outcome};
+use dbee_engine::{EngineError, Json};
 use dbee_testkit::{DropAtEnd, Kind, Server, require_testdb, require_tool};
 use serde_json::json;
 
@@ -339,10 +339,7 @@ fn cancel_ends_the_client_and_drops_the_database() {
         let path = file(&s, "slow.sql");
         let body = "CREATE TABLE t (a INT);\nDELIMITER ;;\nCREATE TRIGGER slow BEFORE INSERT ON t FOR EACH ROW SET NEW.a = NEW.a + SLEEP(60) ;;\nDELIMITER ;\nINSERT INTO t VALUES (1);\nINSERT INTO t VALUES (2);\n";
         std::fs::write(&path, mysqldump_file(body)).unwrap();
-        let job = match s.execute("database.import", json!({ "path": path, "name": new })) {
-            Ok(Outcome::Started(job)) => job,
-            other => panic!("not started: {other:?}"),
-        };
+        let job = started(s.execute("database.import", json!({ "path": path, "name": new })));
         let deadline = Instant::now() + Duration::from_secs(20);
         let inserting = format!("SELECT count(*) FROM information_schema.processlist WHERE db = '{new}' AND info LIKE 'INSERT%'");
         while dbee_testkit::mysql(server, &inserting).unwrap().trim() != "1" {
@@ -372,10 +369,7 @@ fn a_cancel_while_the_file_is_read_ends_the_import() {
     let mut s = on(server);
     let (n, _made) = names(server, 1);
     let new = &n[0];
-    let job = match s.execute("database.import", json!({ "path": "/dev/zero", "name": new })) {
-        Ok(Outcome::Started(job)) => job,
-        other => panic!("not started: {other:?}"),
-    };
+    let job = started(s.execute("database.import", json!({ "path": "/dev/zero", "name": new })));
     s.run_blocking("import.cancel", json!({ "job": job.0 }), T).unwrap();
     let e = s.wait(job, T).unwrap_err();
     assert_eq!(e.code(), "cancelled", "{e} {}", e.data());
@@ -526,10 +520,7 @@ fn control_connection_killed_during_the_load_leaves_nothing() {
         let body = "CREATE TABLE t (a INT);\nDELIMITER ;;\nCREATE TRIGGER slow BEFORE INSERT ON t FOR EACH ROW SET NEW.a = NEW.a + SLEEP(3) ;;\nDELIMITER ;\nINSERT INTO t VALUES (1);\nINSERT INTO missing VALUES (2);\n";
         std::fs::write(&path, mysqldump_file(body)).unwrap();
         let before = session_ids(server);
-        let job = match s.execute("database.import", json!({ "path": path, "name": new })) {
-            Ok(Outcome::Started(job)) => job,
-            other => panic!("not started: {other:?}"),
-        };
+        let job = started(s.execute("database.import", json!({ "path": path, "name": new })));
         let deadline = Instant::now() + Duration::from_secs(20);
         let inserting = format!("SELECT id FROM information_schema.processlist WHERE db = '{new}' AND info LIKE 'INSERT%'");
         let load = loop {
@@ -611,7 +602,7 @@ fn a_new_database_name_of_up_to_64_characters_is_taken() {
         let over = padded(&n[0], 'x', 65);
         let before = ours(server);
         let e = import(&mut s, &path, &over).unwrap_err();
-        assert!(e.to_string().contains("`name` is 65 characters"), "{}: {e}", server.name);
+        assert!(e.to_string().contains("can't be longer than 64 characters; this one is 65"), "{}: {e}", server.name);
         assert_eq!(ours(server), before, "{}", server.name);
     }
 }
@@ -674,10 +665,7 @@ DO SLEEP(60);
         ),
     )
     .unwrap();
-    let job = match s.execute("database.import", json!({ "path": path, "name": new })) {
-        Ok(Outcome::Started(job)) => job,
-        other => panic!("not started: {other:?}"),
-    };
+    let job = started(s.execute("database.import", json!({ "path": path, "name": new })));
     let deadline = Instant::now() + Duration::from_secs(20);
     let sleeping = format!("SELECT count(*) FROM information_schema.processlist WHERE db = '{new}' AND info LIKE 'DO SLEEP%'");
     while dbee_testkit::mysql(server, &sleeping).unwrap().trim() != "1" {
