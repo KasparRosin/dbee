@@ -1148,7 +1148,8 @@ mod tests {
         assert_eq!(words(IMPORT_RUNNING), "An import is already running.");
         assert_eq!(words(NOT_CONNECTED), "Not connected.");
         assert_eq!(words(NO_RESULT), "Run the query first.");
-        assert_eq!(words("comes later in M4"), "Comes later in M4.");
+        // A reason the engine sends that has no words of the window's: as a sentence.
+        assert_eq!(words(dbee_engine::cmd::NO_QUERY_TAB), "No query tab is active.");
     }
 
     #[test]
