@@ -1,15 +1,12 @@
 //! A whole database to a file and back, with the engine's own tools (SQLite: dbee's code):
 //! `database.export`, `database.import`, `database.inspectFile`, `database.findTools`,
-//! `database.setTool`, `database.undoInterrupted`. Cancelled through `export.cancel` and
-//! `import.cancel`. Also `connection.openDatabase` (OPEN after an import into a new database),
-//! which asks `connection.close`'s questions through
-//! [`close_questions`](super::connection::close_questions).
+//! `database.setTool`. Cancelled through `export.cancel` and `import.cancel`. Also
+//! `connection.openDatabase` (OPEN after an import into a new database), which asks
+//! `connection.close`'s questions through [`close_questions`](super::connection::close_questions).
 //!
 //! This file registers every command with its `enabled` check and
 //! its params, opens the two dialogs on `dialog: true`, and answers every other run `disabled`
-//! ([`super::COMES_LATER`]). It also holds the hooks the shared files call, so later work stays
-//! here: [`after_connect`] (after every successful connect) and [`replace_blocks`] (in the table
-//! tabs' refusals).
+//! ([`super::COMES_LATER`]).
 
 mod export;
 mod import;
@@ -97,17 +94,6 @@ pub(crate) const SPECS: &[CommandSpec] = &[
         params: "{family: \"postgres\" | \"mysql\" | \"mariadb\", path: absolute path | null}",
         enabled: always,
         run: set_tool,
-        journal: false,
-        undoable: false,
-    },
-    CommandSpec {
-        id: "database.undoInterrupted",
-        label: "Undo Interrupted Import",
-        menu: &[],
-        shortcut: None,
-        params: "{connection?, journal}",
-        enabled: writable,
-        run: undo_interrupted,
         journal: false,
         undoable: false,
     },
@@ -224,18 +210,6 @@ pub struct Repository {
     pub name: String,
     /// The distro's own package is too old.
     pub needed: bool,
-}
-
-/// An interrupted MySQL-family replace found on a connection: its journal is held by
-/// no session and not done. The window offers UNDO, which runs `database.undoInterrupted`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Leftover {
-    pub connection: ConnectionId,
-    /// The journal's id (`dbee_swap_<id>`'s `<id>`).
-    pub journal: String,
-    /// The database the replace was for.
-    pub target: String,
 }
 
 // ---- errors ------------------------------------------------------------------------------------
@@ -454,26 +428,6 @@ fn table_items<S: serde::Serializer>(tables: &Option<Vec<TableRef>>, s: S) -> Re
         Some(tables) => s.collect_seq(tables.iter().map(|t| json!({ "schema": t.schema, "table": t.name }))),
         None => s.serialize_none(),
     }
-}
-
-// ---- hooks the shared files call ---------------------------------------------------------------
-
-/// Called once a connect or reconnect of connection `id` has succeeded, after it joined the state:
-/// where leftovers are looked for. Nothing yet but the fakes' leftover.
-pub(crate) fn after_connect(_s: &mut Session, _id: ConnectionId) {
-    #[cfg(feature = "fakes")]
-    crate::transfers::fakes::after_connect(_s, _id);
-}
-
-/// Why table `table` of connection `id` refuses loads, counts, Apply and refresh now: a replace of
-/// its database runs (`Connected::replacing`, while its job is among the running transfers).
-pub(crate) fn replace_blocks(s: &Session, id: ConnectionId, _table: &TableRef) -> Option<String> {
-    let (job, database) = s.state.connection(Which::Id(id))?.replacing.as_ref()?;
-    s.state
-        .transfers
-        .iter()
-        .any(|t| t.job == *job)
-        .then(|| format!("An import is replacing rows of {database}'s tables; this table waits until it ends."))
 }
 
 // ---- enabled ------------------------------------------------------------------------------------
@@ -859,12 +813,6 @@ fn set_tool(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
         apply
     });
     Ok(Outcome::Started(job))
-}
-
-fn undo_interrupted(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
-    needed_connection(s, params)?;
-    p::str(params, "journal")?;
-    Err(comes_later())
 }
 
 /// `{connection?, database, force?, accept?, confirm?}`: the named open connection's (else the active

@@ -2109,7 +2109,6 @@ mod tests {
                 tunnel: None,
                 credentials: Default::default(),
                 apply_gate: None,
-                replacing: None,
             };
             s.state.connections.push(c);
         }

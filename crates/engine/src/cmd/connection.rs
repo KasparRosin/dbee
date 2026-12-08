@@ -1494,7 +1494,6 @@ fn apply_open(
         tunnel,
         credentials,
         apply_gate: None,
-        replacing: None,
     };
     let mut result = opened_json(&c, s.state.store.is_saved(&c.config.id));
     if let Json::Object(map) = &mut result {
@@ -1520,10 +1519,8 @@ fn apply_open(
             q.connection = Some(c.id);
         }
     }
-    let id = c.id;
     s.state.connections.push(c);
     s.state.screen = Screen::Workspace;
-    super::database::after_connect(s, id);
     match recent {
         Recent::Record => record_use(s, &used),
         // The recent list is in the same file: said once, without a second wait.
@@ -1690,7 +1687,6 @@ fn apply_reconnect(
         s.ui_requests.push(UiRequest::Notice(w));
     }
     tell(s, unsaved);
-    super::database::after_connect(s, id);
     Ok(result)
 }
 
@@ -2068,7 +2064,6 @@ fn close_now(s: &mut Session, id: ConnectionId) -> Option<Json> {
     s.state.tabs.retain(|t| t.connection() != Some(id));
     crate::transfers::connection_closed(s, id);
     s.state.tools.retain(|(c, _)| *c != id);
-    s.state.leftovers.retain(|l| l.connection != id);
     if s.state.active.is_none_or(|a| s.state.tab(a).is_none()) {
         s.state.active = s.state.tabs.last().map(Tab::id);
     }

@@ -894,7 +894,6 @@ fn m4_session(read_only: bool) -> Session {
         tunnel: None,
         credentials: Default::default(),
         apply_gate: None,
-        replacing: None,
     };
     s.state.connections.push(c);
     s.state.screen = crate::Screen::Workspace;
@@ -927,7 +926,6 @@ const M4_COMMANDS: &[(&str, &str, &[&str])] = &[
     ("database.inspectFile", "Inspect Dump File", &[]),
     ("database.findTools", "Find Database Tools", &[]),
     ("database.setTool", "Choose Database Tool", &[]),
-    ("database.undoInterrupted", "Undo Interrupted Import", &[]),
 ];
 
 #[test]
@@ -953,7 +951,7 @@ fn m4_commands_are_registered_with_menus() {
 #[test]
 fn m4_commands_refuse_on_read_only() {
     let s = m4_session(true);
-    for id in ["table.import", "schema.importNewTable", "import.preview", "database.import", "database.undoInterrupted"] {
+    for id in ["table.import", "schema.importNewTable", "import.preview", "database.import"] {
         assert_eq!(s.enabled(id), Err(cmd::READ_ONLY.to_owned()), "{id}");
     }
     // Reading is fine on a read-only connection.
@@ -977,22 +975,13 @@ fn m4_commands_refuse_on_read_only() {
 }
 
 #[test]
-fn m4_commands_answer_comes_later() {
+fn m4_commands_name_a_wrong_param() {
     let mut s = m4_session(false);
     let query = query_with_result(&mut s);
     let c = s.state.connections[0].id;
     let import = s.state.open_import(c, crate::cmd::import::ImportInto::Table(TableRef { schema: "shop".into(), name: "orders".into() }));
     s.state.active = Some(query);
-    // `table.export`, `schema.exportTables`, `query.export` (`crates/engine/tests/export.rs`,
-    // `query_export.rs`), `table.import`, `schema.importNewTable` and `import.preview` in any
-    // encoding (`import.rs`), `database.findTools` and `database.setTool` (`cmd::database`'s
-    // tests), `database.inspectFile` and `database.import` on PostgreSQL
-    // (`crates/engine/tests/database_import.rs`) run.
-    let runs = [("database.undoInterrupted", json!({ "journal": "1" }))];
-    for (id, params) in runs {
-        assert_eq!(s.execute(id, params), Err(EngineError::Disabled { id: id.into(), why: cmd::COMES_LATER.into() }), "{id}");
-    }
-    // The params are parsed before that: a wrong one is named.
+    // A wrong param is named.
     for (id, params) in [
         ("table.export", json!({ "schema": "shop", "table": "orders", "path": "/tmp/o.csv", "format": "xlsx" })),
         ("table.export", json!({ "schema": "shop", "path": "/tmp/o.csv" })),
@@ -1207,7 +1196,7 @@ fn close_with_a_transfer_running_needs_confirm() {
 #[test]
 fn inspect_has_the_m4_keys() {
     let i = session().inspect();
-    for key in ["transfers", "tools", "leftovers"] {
+    for key in ["transfers", "tools"] {
         assert_eq!(i[key], json!([]), "{key}");
     }
     assert!(i.as_object().unwrap().contains_key("lastTransfer"));
@@ -1657,8 +1646,6 @@ fn words_warnings_and_step_shapes() {
     assert_eq!(shown(&s), (Json::Null, json!(true)));
     for (step, id, cancellable) in [
         (Step::Committing, "committing", false),
-        (Step::Swapping, "swapping", true),
-        (Step::Undoing, "undoing", true),
         (Step::Cleaning, "cleaning", true),
     ] {
         s.state.transfers[0].progress.set_step(Some(step));
@@ -2118,33 +2105,4 @@ fn a_transfer_whose_job_panics_is_no_longer_listed() {
     assert_eq!(r.as_ref().map_err(EngineError::code).err(), Some("internal"), "{r:?}");
     assert!(s.state.transfers.is_empty(), "no longer listed");
     assert_eq!(s.state.last_transfer.as_ref().map(|l| (l["job"].clone(), l["code"].clone())), Some((json!(job), json!("internal"))));
-}
-
-/// A replace's marker on its connection ends with its job, also when the job panics and its
-/// result is never applied: the connection's tables are not left waiting for a replace that ended.
-#[test]
-fn a_replace_whose_job_panics_leaves_no_marker() {
-    let mut s = m4_session(false);
-    let connection = s.state.connections[0].id;
-    let started = crate::transfers::Started {
-        kind: crate::transfers::TransferKind::DatabaseImport,
-        connection,
-        from: crate::transfers::TransferFrom::Database(Some("shop".into())),
-        file: Some("/tmp/rows.sql".into()),
-        stop: Arc::default(),
-        progress: Arc::default(),
-    };
-    let marked = s.jobs.next_id();
-    s.state.connections[0].replacing = Some((marked, "shop".into()));
-    let work = move |_| async move {
-        if connection.0 < u64::MAX {
-            panic!("the replace panics on purpose");
-        }
-        Ok::<Json, EngineError>(json!({}))
-    };
-    let job = crate::transfers::start(&mut s, "database.import", started, work, |_| {});
-    assert_eq!(job, marked);
-    let r = s.wait(job, Duration::from_secs(30));
-    assert_eq!(r.as_ref().map_err(EngineError::code).err(), Some("internal"), "{r:?}");
-    assert_eq!(s.state.connections[0].replacing, None);
 }
