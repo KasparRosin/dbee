@@ -1978,7 +1978,7 @@ mod tests {
         app.session.run_blocking("connection.open", json!({ "config": config, "createFile": true }), std::time::Duration::from_secs(30)).unwrap();
         let Ok(dbee_engine::Outcome::Done(page)) = app.run("schema.importNewTable", json!({ "dialog": true })) else { panic!("the page") };
         let (id, params) = (TabId(page["tab"].as_u64().unwrap()), json!({ "tab": page["tab"], "table": "prices" }));
-        let said = "Cancelled; nothing was written or changed. The new table main.prices could not be dropped again (locked): drop it by hand.";
+        let said = "Cancelled. The new table main.prices could not be dropped again (locked): drop it by hand.";
         let cancelled = |data: Json| -> Result<Json, EngineError> { Err(EngineError::Db { code: "cancelled", message: said.into(), data }) };
         assert!(ended(&mut app, &params, &cancelled(json!({ "outcome": "rolledBack" }))));
         assert_eq!(app.view.imports.get(&id).and_then(|p| p.failed.clone()), None, "a cancel says nothing");

@@ -1221,7 +1221,9 @@ fn new_table_failed(table: &TableRef, path: &std::path::Path, f: dbee_transfer::
         }
         F::NotDropped { first, error } => {
             let base = new_table_failed(table, path, *first, also);
-            let message = format!("{base} The new table {} could not be dropped again ({error}): drop it by hand.", table.display());
+            // A cancel's "nothing was written or changed" is untrue of the table left behind.
+            let said = base.to_string().replace("; nothing was written or changed.", ".");
+            let message = format!("{said} The new table {} could not be dropped again ({error}): drop it by hand.", table.display());
             let mut data = base.data();
             if !data.is_object() {
                 data = json!({});
