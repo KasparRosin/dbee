@@ -1260,6 +1260,28 @@ fn tables_open_with_none_ticked_and_name_the_file() {
     assert!(enabled(&mut ui, "dialog-ok"));
 }
 
+/// Export Database…'s EXPORT, off, says why under the fields when nothing else on the screen
+/// does: FILE empty, no table ticked; the words go once the reason is gone.
+#[test]
+fn export_database_off_says_why_under_the_fields() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = on_orders(db);
+    database_dialog(&mut ui);
+    assert!(ui.tag("dialog-off").is_none(), "EXPORT on: nothing to say");
+    ui.focus("dialog-file");
+    ui.ctrl("A");
+    ui.key("Backspace");
+    ui.frame();
+    assert!(!enabled(&mut ui, "dialog-ok"), "EXPORT off");
+    assert_eq!(ui.value("dialog-off"), json!("Name the file to export to."));
+    ui.text("/tmp/dbee.dump");
+    ui.frame();
+    assert!(ui.tag("dialog-off").is_none(), "named: the words go");
+    ui.click("dialog-scope-tables");
+    ui.frame();
+    assert_eq!(ui.value("dialog-off"), json!("Tick at least one table."));
+}
+
 /// On pgnew (18) a pg_dump of 17 or newer runs: the line under the tool names the tool each
 /// format's file needs to be read.
 #[test]
