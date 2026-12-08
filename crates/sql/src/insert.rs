@@ -420,18 +420,26 @@ pub fn sequence_catch_up(d: Dialect, table: &TableRef, column: &ColumnInfo) -> R
     )))
 }
 
-/// Postgres: one row, one boolean: whether the session may move the sequence `column` owns and
-/// read where it stands (`true` when it owns none). Without the right to read it, `pg_sequences`
-/// shows its `last_value` as NULL, as for a sequence never used: the catch-up could then move a
-/// sequence that is ahead back to the imported values, so it is left alone and the import warns.
+/// Postgres: one row, two booleans. First, whether the session may move the sequence `column`
+/// owns and read where it stands (`true` when it owns none). Without the right to read it,
+/// `pg_sequences` shows its `last_value` as NULL, as for a sequence never used: the catch-up could
+/// then move a sequence that is ahead back to the imported values, so it is left alone and the
+/// import warns. Second, whether `column` owns no sequence and its default takes values from one
+/// (`nextval` of a sequence made apart from it): the catch-up finds no sequence to move, and the
+/// import warns.
 pub fn sequence_privilege(d: Dialect, table: &TableRef, column: &ColumnInfo) -> Result<Option<String>, ImportSqlError> {
     if d != Dialect::Postgres {
         return Ok(None);
     }
+    let (table, column) = (d.literal(&d.table(table)?)?, d.literal(&column.name)?);
     Ok(Some(format!(
-        "SELECT COALESCE(pg_catalog.has_sequence_privilege(s.seq, 'UPDATE') AND pg_catalog.has_sequence_privilege(s.seq, 'SELECT, USAGE'), true) \
-         FROM (SELECT pg_catalog.pg_get_serial_sequence({}, {}) AS seq) AS s",
-        d.literal(&d.table(table)?)?,
-        d.literal(&column.name)?,
+        "SELECT COALESCE(pg_catalog.has_sequence_privilege(s.seq, 'UPDATE') AND pg_catalog.has_sequence_privilege(s.seq, 'SELECT, USAGE'), true), \
+         s.seq IS NULL AND EXISTS (SELECT 1 FROM pg_catalog.pg_attrdef AS ad \
+         JOIN pg_catalog.pg_attribute AS a ON a.attrelid = ad.adrelid AND a.attnum = ad.adnum \
+         JOIN pg_catalog.pg_depend AS dep ON dep.classid = CAST('pg_catalog.pg_attrdef' AS pg_catalog.regclass) AND dep.objid = ad.oid \
+         AND dep.refclassid = CAST('pg_catalog.pg_class' AS pg_catalog.regclass) \
+         JOIN pg_catalog.pg_class AS q ON q.oid = dep.refobjid AND q.relkind = 'S' \
+         WHERE ad.adrelid = CAST({table} AS pg_catalog.regclass) AND a.attname = {column}) \
+         FROM (SELECT pg_catalog.pg_get_serial_sequence({table}, {column}) AS seq) AS s"
     )))
 }

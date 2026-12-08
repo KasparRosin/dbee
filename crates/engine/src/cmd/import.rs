@@ -628,7 +628,15 @@ async fn import_job(
     let (counts, warnings) = outcome.map_err(|f| import_failed(&ask, f))?;
     let warnings: Vec<Json> = warnings
         .iter()
-        .map(|c| json!({ "code": "sequenceNotAdvanced", "object": c, "message": format!("The sequence of {c} was not moved past the imported values: this user may not change it.") }))
+        .map(|w| {
+            let c = &w.column;
+            let message = if w.not_owned {
+                format!("The import did not move the sequence that {c}'s default takes values from: {c} does not own it. Move it past the imported values (setval) before rows are added without {c}.")
+            } else {
+                format!("The sequence of {c} was not moved past the imported values: this user may not change it.")
+            };
+            json!({ "code": "sequenceNotAdvanced", "object": c, "message": message })
+        })
         .collect();
     Ok(json!({
         "inserted": counts.inserted,
@@ -650,7 +658,7 @@ async fn rows_until_ended(
     plan: &dbee_transfer::import::ImportPlan,
     stop: &crate::jobs::Stop,
     progress: &dbee_driver::transfer::Progress,
-) -> Result<(dbee_transfer::import::Counts, Vec<String>), dbee_transfer::import::ImportFailed> {
+) -> Result<(dbee_transfer::import::Counts, Vec<dbee_transfer::import::SequenceLeft>), dbee_transfer::import::ImportFailed> {
     let gate = dbee_driver::ApplyGate::default();
     let canceller = conn.canceller();
     let mut run = std::pin::pin!(dbee_transfer::import::import_rows(conn, plan, &gate, progress));

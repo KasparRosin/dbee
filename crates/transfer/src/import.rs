@@ -906,6 +906,16 @@ pub struct ImportPlan {
     pub same_key: SameKey,
 }
 
+/// A sequence an import left where it stood, for the warning `sequenceNotAdvanced`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SequenceLeft {
+    /// The fed column the sequence gives values to.
+    pub column: String,
+    /// The column's default takes values from a sequence the column does not own; else the
+    /// session may not move the sequence or read where it stands.
+    pub not_owned: bool,
+}
+
 /// What an import did.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Counts {
@@ -1116,7 +1126,7 @@ pub async fn import_rows(
     plan: &ImportPlan,
     gate: &ApplyGate,
     progress: &Progress,
-) -> Result<(Counts, Vec<String>), ImportFailed> {
+) -> Result<(Counts, Vec<SequenceLeft>), ImportFailed> {
     let d = conn.dialect();
     let Some(create) = plan.create.as_deref().filter(|_| !d.transactional_ddl()) else {
         return import_into(conn, plan, gate, progress).await;
@@ -1151,7 +1161,7 @@ async fn import_into(
     plan: &ImportPlan,
     gate: &ApplyGate,
     progress: &Progress,
-) -> Result<(Counts, Vec<String>), ImportFailed> {
+) -> Result<(Counts, Vec<SequenceLeft>), ImportFailed> {
     let d = conn.dialect();
     let mut warnings = Vec::new();
     let columns: Vec<&ColumnInfo> = plan.columns.iter().map(|(c, _)| c).collect();
@@ -1162,12 +1172,13 @@ async fn import_into(
     // A new table's columns own no sequence: only its added id does, which takes no value.
     for c in columns.iter().filter(|c| c.class == dbee_core::TypeClass::Number && plan.create.is_none()) {
         if let Some(check) = sequence_privilege(d, &plan.table, c).map_err(sql_failed)? {
-            let may = exec(conn, &check).await.map_err(ImportFailed::Db)?;
-            let may = may.rows.first().and_then(|r| r.first()).and_then(Clone::clone).is_none_or(|v| v == "t" || v == "true");
-            if may {
-                sequences.push(*c);
+            let found = exec(conn, &check).await.map_err(ImportFailed::Db)?;
+            let fact = |i: usize| found.rows.first().and_then(|r| r.get(i)).and_then(Clone::clone).map(|v| v == "t" || v == "true");
+            let (may, not_owned) = (fact(0).unwrap_or(true), fact(1).unwrap_or(false));
+            if not_owned || !may {
+                warnings.push(SequenceLeft { column: c.name.clone(), not_owned });
             } else {
-                warnings.push(c.name.clone());
+                sequences.push(*c);
             }
         }
     }
