@@ -4,7 +4,10 @@
 //! the client on it with every switch it has that turns off its own commands and its reading of
 //! local files ([`mysql::client_args`]), and writes the file to the client's standard input as it
 //! is, unpacked when it is gzip ([`mysql::feed`]). dbee does not read the file's statements: they
-//! run as SQL with the rights of the connection's user, a `USE` and a `DEFINER=` as written.
+//! run as SQL with the rights of the connection's user, a `DEFINER=` as written. A file whose head
+//! names a database of its own (a `USE`, a `CREATE DATABASE`, the dump tools'
+//! `-- Current Database:` of a `--databases` dump) is refused before anything is made: the client
+//! would write there, not into the new database. A `USE` past the head runs as written.
 //!
 //! MySQL commits each statement as it runs, so the new database itself is the guard: it is dropped
 //! again when the client fails or the import is cancelled. A cancel ends the client, then every
@@ -244,13 +247,17 @@ async fn end_and_drop(conn: &dyn Connection, name: &str, user: &str) -> Result<(
 
 /// Whether the file can be imported into a new `kind` database, or why not: a MySQL-family dump
 /// that ends as its tool ends one, or SQL no known tool made; not an empty file, not rows alone,
-/// not another engine's dump.
+/// not one whose head names a database of its own, not another engine's dump.
 fn check_file(facts: &Inspected, kind: DbKind) -> Result<(), EngineError> {
     if facts.empty {
         return Err(super::import::empty_file());
     }
-    if facts.data_only && matches!(facts.kind, Kind::MysqlSql | Kind::MariadbSql | Kind::Sql) {
+    let runs_here = matches!(facts.kind, Kind::MysqlSql | Kind::MariadbSql | Kind::Sql);
+    if facts.data_only && runs_here {
         return Err(rows_only(facts));
+    }
+    if let Some(named) = facts.names_database.as_ref().filter(|_| runs_here) {
+        return Err(super::import::names_database(named));
     }
     match facts.kind {
         Kind::MysqlSql | Kind::MariadbSql if facts.complete != Some(true) => Err(dump_incomplete(facts)),

@@ -2,9 +2,10 @@
 //! it, and whether it is complete.
 //!
 //! A plain file is read once to its end (through gzip when its first bytes are gzip's): its first
-//! [`HEAD`] bytes give the maker's header, its last bytes the maker's trailer; its statements are
-//! not read. A PostgreSQL custom-format archive is read from its header and its table of
-//! contents, which lie at its start; no tool runs.
+//! [`HEAD`] bytes give the maker's header and the first line by which the file goes into a
+//! database it names itself ([`NamedDatabase`]), its last bytes the maker's trailer; its
+//! statements are not read. A PostgreSQL custom-format archive is read from its header and its
+//! table of contents, which lie at its start; no tool runs.
 
 use std::fs::File;
 use std::io::{BufReader, ErrorKind, Read};
@@ -104,9 +105,77 @@ pub struct Inspected {
     pub data_only: bool,
     /// The file holds nothing, or white space only (gunzipped, for gzip).
     pub empty: bool,
+    /// The first line of a plain file's head by which the file goes into a database it names
+    /// itself ([`named_database`]).
+    pub names_database: Option<NamedDatabase>,
     /// An archive's tables, `(schema, name)`, at most [`TABLES_KEPT`].
     pub tables: Option<Vec<(String, String)>>,
     pub counts: Option<Counts>,
+}
+
+/// The most characters of a line a [`NamedDatabase`] keeps.
+pub const NAMED_TEXT_MAX: usize = 120;
+
+/// A line of a plain file's head by which the file goes into a database it names itself, not
+/// into the one its client is started in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NamedDatabase {
+    /// The line's number, from 1.
+    pub line: u64,
+    /// The line without the white space around it, its first [`NAMED_TEXT_MAX`] characters (`…`
+    /// after a cut); bytes that are not UTF-8 as U+FFFD.
+    pub text: String,
+    pub by: NamedBy,
+}
+
+/// What on a [`NamedDatabase`]'s line names the database.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NamedBy {
+    /// `-- Current Database:`, which `mysqldump` and `mariadb-dump` write before each database of
+    /// a dump made with `--databases` or `--all-databases`.
+    Mark,
+    /// A line whose first word is `USE`.
+    Use,
+    /// A line whose first two words are `CREATE DATABASE` or `CREATE SCHEMA`.
+    Create,
+}
+
+/// The first line of `head` that starts, after white space, with the dump tools' mark
+/// `-- Current Database:`, or whose first word is `USE`, or whose first two words are
+/// `CREATE DATABASE` or `CREATE SCHEMA` (ASCII letters in either case); a UTF-8 byte order mark
+/// before the first line is passed over. Lines are looked at, not statements: a line inside a
+/// string or a comment that starts so counts; a `USE` after another statement on its line, a
+/// statement whose words are split over lines and one that names another database's table in
+/// full do not.
+fn named_database(head: &[u8]) -> Option<NamedDatabase> {
+    /// `s`'s first word (ASCII letters and digits, `_`, `$`, the bytes of other characters) and
+    /// what follows it.
+    fn split_word(s: &[u8]) -> (&[u8], &[u8]) {
+        let end = s.iter().position(|&b| !(b.is_ascii_alphanumeric() || b == b'_' || b == b'$' || b >= 0x80)).unwrap_or(s.len());
+        s.split_at_checked(end).unwrap_or((s, &[]))
+    }
+    let is = |word: &[u8], of: &str| word.eq_ignore_ascii_case(of.as_bytes());
+    let head = head.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(head);
+    head.split(|&b| b == b'\n').zip(1u64..).find_map(|(line, number)| {
+        let line = line.trim_ascii();
+        let (first, rest) = split_word(line);
+        let (second, _) = split_word(rest.trim_ascii_start());
+        let by = if line.starts_with(b"-- Current Database:") {
+            NamedBy::Mark
+        } else if is(first, "USE") {
+            NamedBy::Use
+        } else if is(first, "CREATE") && (is(second, "DATABASE") || is(second, "SCHEMA")) {
+            NamedBy::Create
+        } else {
+            return None;
+        };
+        let text = String::from_utf8_lossy(line);
+        let text = match text.char_indices().nth(NAMED_TEXT_MAX) {
+            Some((at, _)) => format!("{}…", text.get(..at).unwrap_or_default()),
+            None => text.into_owned(),
+        };
+        Some(NamedDatabase { line: number, text, by })
+    })
 }
 
 impl Inspected {
@@ -240,6 +309,7 @@ fn read_plain_or_archive(mut r: impl Read, quit: &AtomicBool) -> Result<Inspecte
         return Ok(Inspected { kind: Kind::SqliteDatabase, engine: Some("SQLite"), ..Inspected::default() });
     }
     let mut facts = header(&head);
+    facts.names_database = named_database(&head);
     let blank = |bytes: &[u8]| bytes.iter().all(u8::is_ascii_whitespace);
     let mut empty = blank(&head);
     let mut tail: Vec<u8> = Vec::new();
@@ -690,6 +760,64 @@ mod tests {
         late.push(b';');
         for bytes in [b"-- x\n".to_vec(), b" ;".to_vec(), gzip(b"\nSELECT 1;\n"), late] {
             assert!(!read(&bytes).empty, "{:?}", bytes.get(..20));
+        }
+    }
+
+    /// The head of a dump `mariadb-dump` 13.0 made with `--databases shop`, to its first table.
+    const MARIA_DATABASES: &str = "/*M!999999\\- enable the sandbox mode */ \n-- MariaDB dump 10.20-13.0.2-MariaDB, for debian-linux-gnu (x86_64)\n--\n\
+        -- Host: 127.0.0.1    Database: shop\n-- ------------------------------------------------------\n-- Server version\t13.0.2-MariaDB-ubu2604\n\n\
+        /*!40101 SET NAMES utf8mb4 */;\n\n--\n-- Current Database: `shop`\n--\n\n\
+        CREATE DATABASE /*!32312 IF NOT EXISTS*/ `shop` /*!40100 DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_uca1400_ai_ci */;\n\nUSE `shop`;\n\n\
+        --\n-- Table structure for table `t`\n--\n";
+
+    /// The first line of the head that makes the file go into a database it names: the dump
+    /// tools' mark (`--databases`, also with `--no-create-db`, gzipped too), a `CREATE DATABASE`
+    /// or `CREATE SCHEMA` (a dump without comments), a `USE` (any case, after white space, after
+    /// a byte order mark, with a CRLF end, without a space before the name), by its number and
+    /// its text, cut to [`NAMED_TEXT_MAX`] characters.
+    #[test]
+    fn the_first_head_line_that_names_a_database_of_the_file_s_own() {
+        let mark = "-- Current Database: `shop`";
+        let no_create = MARIA_DATABASES.replace("CREATE DATABASE /*!32312 IF NOT EXISTS*/ `shop` /*!40100 DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_uca1400_ai_ci */;\n", "");
+        let compact = "\nCREATE DATABASE /*!32312 IF NOT EXISTS*/ `shop` /*!40100 DEFAULT CHARACTER SET utf8mb4 */;\n\nUSE `shop`;\n";
+        let late = [b"SELECT 1;\n".repeat(3000), b"Use x;\n".to_vec()].concat();
+        let cases: Vec<(Vec<u8>, u64, NamedBy, &str)> = vec![
+            (MARIA_DATABASES.as_bytes().to_vec(), 11, NamedBy::Mark, mark),
+            (gzip(MARIA_DATABASES.as_bytes()), 11, NamedBy::Mark, mark),
+            (no_create.into_bytes(), 11, NamedBy::Mark, mark),
+            (compact.as_bytes().to_vec(), 2, NamedBy::Create, compact.lines().nth(1).unwrap()),
+            (b"SELECT 1;\ncreate\tschema IF NOT EXISTS s;\n".to_vec(), 2, NamedBy::Create, "create\tschema IF NOT EXISTS s;"),
+            (b"CREATE TABLE a (i int);\n\t  use shop;\r\nCREATE TABLE b (i int);\n".to_vec(), 2, NamedBy::Use, "use shop;"),
+            (b"\xEF\xBB\xBFUSE`shop`;\n".to_vec(), 1, NamedBy::Use, "USE`shop`;"),
+            (b"USE `\xff`;".to_vec(), 1, NamedBy::Use, "USE `\u{FFFD}`;"),
+            (late, 3001, NamedBy::Use, "Use x;"),
+        ];
+        for (bytes, line, by, text) in cases {
+            let named = read(&bytes).names_database;
+            assert_eq!(named, Some(NamedDatabase { line, text: text.to_owned(), by }), "{:?}", String::from_utf8_lossy(bytes.get(..60).unwrap_or(&bytes)));
+        }
+        let long = format!("USE `{}`;\n", "x".repeat(300));
+        let named = read(long.as_bytes()).names_database.unwrap();
+        assert_eq!(named.text, format!("USE `{}…", "x".repeat(NAMED_TEXT_MAX - 5)));
+    }
+
+    /// Lines that only mention a database, or a word like `USE` past the start, name none; nor
+    /// does a `USE` past the head, which is not read for it.
+    #[test]
+    fn lines_that_only_mention_a_database_name_none() {
+        let past_head = format!("{}USE shop;\n", "\n".repeat(HEAD));
+        for text in [
+            "-- USE shop\n",
+            "/* USE shop */\n",
+            "INSERT INTO `use` VALUES (1);\n",
+            "CREATE TABLE `database` (i int);\nCREATE TABLE t (v text);\n",
+            "INSERT INTO t VALUES ('USE shop');\n",
+            "INSERT INTO t VALUES\n('USE shop'),\n('CREATE DATABASE x');\n",
+            "  USED int,\nuser_id int,\nCREATE DATABASES;\nCREATEDATABASE x;\n",
+            "-- MySQL dump 10.13  Distrib 8.0.40, for Linux (x86_64)\n--\n-- Host: 127.0.0.1    Database: shop\n",
+            past_head.as_str(),
+        ] {
+            assert_eq!(read(text.as_bytes()).names_database, None, "{:?}", text.get(..60.min(text.len())));
         }
     }
 

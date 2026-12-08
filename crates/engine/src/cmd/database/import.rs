@@ -23,7 +23,7 @@ use dbee_driver::transfer::{Progress, Step};
 use dbee_driver::{Purpose, QUERY_LIMITS};
 use dbee_dump::command::ToolCommand;
 use dbee_dump::command::pg::{FORWARD_ACCEPTS, PgTarget, connect, psql_args, restore_args, restore_progress};
-use dbee_dump::inspect::{self, Inspected, Kind};
+use dbee_dump::inspect::{self, Inspected, Kind, NamedBy, NamedDatabase};
 use dbee_dump::pick::Picked;
 use dbee_dump::restrict::{self, InputError};
 use dbee_dump::run::{self as tool_run, Canceller, Ended, RunError};
@@ -515,6 +515,30 @@ pub(super) fn rows_only_words(facts: &Inspected) -> (Words, Words) {
         Words::new("rowsOnly", format!("This file holds {made}: it makes no tables, so it loads only into a database that already has its tables."));
     let what = Words::new("runInQueryTab", "Run it in a query tab of the database that has these tables.");
     (why, what)
+}
+
+/// The refusal of a file that goes into a database it names itself, by the line of its head that
+/// names it (`statement` and `line`), for an import into a new MySQL or MariaDB database: the
+/// client would write into the named database, not into the new one.
+pub(super) fn names_database(named: &NamedDatabase) -> EngineError {
+    let (why, what) = names_database_words(named);
+    let message = format!("{} Nothing was imported.", why.message);
+    DatabaseError::DumpRefused { why, object: None, statement: Some(named.text.clone()), line: Some(named.line), what_to_do: what }
+        .into_error(message)
+}
+
+/// [`names_database`]'s why and what to do.
+pub(super) fn names_database_words(named: &NamedDatabase) -> (Words, Words) {
+    let (n, text) = (named.line, &named.text);
+    let why = match named.by {
+        NamedBy::Mark => format!(
+            "Line {n} shows a dump made with --databases or --all-databases ({text}): it creates and writes into the databases it names, not into a new one."
+        ),
+        NamedBy::Use => format!("Line {n} switches to a database of its own ({text}): the file would write there, not into a new database."),
+        NamedBy::Create => format!("Line {n} creates a database of its own ({text}): the file would write there, not into a new database."),
+    };
+    let what = "Make the dump of one database, without --databases or --all-databases, or remove the file's CREATE DATABASE and USE lines.";
+    (Words::new("namesDatabase", why), Words::new("dumpOneDatabase", what))
 }
 
 /// The file at `path` as [`inspect::inspect`] reads it, on a blocking thread: a cancel ends the
