@@ -1958,6 +1958,27 @@ mod tests {
         assert_eq!(failure(&bare), ("The import failed", "Row 2: s.t already has a row with id 2. Nothing was imported.".to_owned()));
     }
 
+    /// A cancel whose new table could not be dropped again (`leftTable`) stays on the page as its
+    /// band, in the engine's words; a cancel that left nothing says nothing.
+    #[test]
+    fn a_cancel_that_left_its_new_table_says_so() {
+        let home = dbee_testkit::temp_home(None, None);
+        let options = dbee_engine::SessionOptions { config_dir: Some(home.home.join("config")), drivers: dbee_drivers::all(), ..Default::default() };
+        let mut app = DbeeApp::new(dbee_engine::Session::new(options).unwrap(), None);
+        let file = Some(home.home.join("new.sqlite"));
+        let config = dbee_config::ConnectionConfig { name: "New".into(), kind: dbee_config::DbKind::Sqlite, file, ..Default::default() };
+        app.session.run_blocking("connection.open", json!({ "config": config, "createFile": true }), std::time::Duration::from_secs(30)).unwrap();
+        let Ok(dbee_engine::Outcome::Done(page)) = app.run("schema.importNewTable", json!({ "dialog": true })) else { panic!("the page") };
+        let (id, params) = (TabId(page["tab"].as_u64().unwrap()), json!({ "tab": page["tab"], "table": "prices" }));
+        let said = "Cancelled; nothing was written or changed. The new table main.prices could not be dropped again (locked): drop it by hand.";
+        let cancelled = |data: Json| -> Result<Json, EngineError> { Err(EngineError::Db { code: "cancelled", message: said.into(), data }) };
+        assert!(ended(&mut app, &params, &cancelled(json!({ "outcome": "rolledBack" }))));
+        assert_eq!(app.view.imports.get(&id).and_then(|p| p.failed.clone()), None, "a cancel says nothing");
+        let left = json!({ "outcome": "rolledBack", "leftTable": { "schema": "main", "name": "prices" } });
+        assert!(ended(&mut app, &params, &cancelled(left)));
+        assert_eq!(app.view.imports.get(&id).and_then(|p| p.failed.clone()), Some(("Nothing was imported", said.to_owned())), "the band");
+    }
+
     /// The scan stopped before the end: the rows are not counted; past the preview, the bottom
     /// bar says how many show.
     #[test]

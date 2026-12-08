@@ -1004,6 +1004,7 @@ mod tests {
             ("connectionLost", &left, "The connection was lost.", "The import failed: the connection was lost."),
             ("server", &left, "Lost connection to server during query.", "shop.sql failed: Lost connection to server during query."),
             ("toolFailed", &tool, "pg_restore failed.", "pg_restore lost the connection to the server."),
+            ("cancelled", &left, "Cancelled.", "The import was cancelled."),
         ];
         for sentence in [pg, mysql, kept] {
             for &(code, data, before, lead) in &leads {
