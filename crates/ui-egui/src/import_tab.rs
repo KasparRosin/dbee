@@ -1351,7 +1351,12 @@ const IMPORT_FAILED: &str = "The import failed";
 /// [`NOTHING_IMPORTED`] the engine's words without their own closing `Nothing was imported.`
 /// ([`said_once`]); under [`DID_NOT_FINISH`] and [`IMPORT_FAILED`] the engine's words whole.
 fn failure(e: &EngineError) -> (&'static str, String) {
-    (NOTHING_IMPORTED, said_once(&crate::app::reason(e)))
+    let reason = crate::app::reason(e);
+    match e.data()["outcome"].as_str() {
+        Some("rolledBack") => (NOTHING_IMPORTED, said_once(&reason)),
+        Some("unknown") => (DID_NOT_FINISH, reason.trim().to_owned()),
+        _ => (IMPORT_FAILED, reason.trim().to_owned()),
+    }
 }
 
 /// The engine's words for a failed import under the band [`NOTHING_IMPORTED`], without their
