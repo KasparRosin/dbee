@@ -350,8 +350,31 @@ async fn load(
     }))
 }
 
-/// What a failed import says when the server refused a `DEFINER=` the account may not set.
-const DEFINER_WHAT: &str = " The file names another account than yours as a DEFINER=, which only an account allowed to set it (SET_USER_ID or SUPER) may do: import the file as such an account, or remove its DEFINER= clauses.";
+/// What an error 1227 (a statement that needs rights the account lacks) says of a `DEFINER=`, by
+/// the rights the server names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Refused {
+    /// The right to name another account as a definer: `SET_USER_ID` (MySQL 8.0),
+    /// `SET_ANY_DEFINER` (newer MySQL), `SET USER` (MariaDB).
+    Definer,
+    /// `SUPER` alone, which MySQL 5.7 names for a definer and for a setting alike (MariaDB for
+    /// some settings): either.
+    DefinerOrSetting,
+}
+
+impl Refused {
+    /// What a failed import adds to the server's line.
+    fn words(self) -> &'static str {
+        match self {
+            Refused::Definer => {
+                " The file names another account than yours as a DEFINER=, which only an account with that privilege may do: import the file as such an account, or remove its DEFINER= clauses."
+            }
+            Refused::DefinerOrSetting => {
+                " The file names another account than yours as a DEFINER=, or changes a server setting, which only an account with that privilege may do: import the file as such an account, or remove that clause or statement."
+            }
+        }
+    }
+}
 
 /// `toolFailed` for a client that ended with an error: its error line (`ERROR 1146 (42S02) at line
 /// 55: …`) as the message, the cause the matcher knows, and when the file was made on another
@@ -359,11 +382,11 @@ const DEFINER_WHAT: &str = " The file names another account than yours as a DEFI
 fn client_failed(ended: &Ended, shown: String, versions: Option<Versions>) -> Failed {
     let first_line = ended.first_line();
     let classified = ended.known();
-    let definer = classified.is_none() && definer_refused(&first_line);
-    let known = if definer { Some(Cause::DefinerNotAllowed) } else { classified.as_ref().map(|c| c.cause) };
+    let refused = if classified.is_none() { definer_refused(&first_line) } else { None };
+    let known = if refused == Some(Refused::Definer) { Some(Cause::DefinerNotAllowed) } else { classified.as_ref().map(|c| c.cause) };
     let mut message = if first_line.is_empty() { format!("{} failed", ended.tool) } else { first_line.clone() };
-    if definer {
-        message.push_str(DEFINER_WHAT);
+    if let Some(refused) = refused {
+        message.push_str(refused.words());
     }
     if let Some(v) = &versions {
         message.push_str(&format!(" The file was made from {}; this server is {}.", v.file, v.server));
@@ -372,11 +395,19 @@ fn client_failed(ended: &Ended, shown: String, versions: Option<Versions>) -> Fa
     Failed(Box::new((DatabaseError::ToolFailed(data).into_error(message), Some((shown, ended.lines.join("\n"), ended.dropped)))))
 }
 
-/// Whether `line` is the servers' refusal of a statement that needs the right to name another
-/// account as its definer: error 1227 naming `SET_USER_ID` (MySQL 8), `SET USER` (MariaDB) or
-/// `SUPER` (MySQL 5.7, older MariaDB).
-fn definer_refused(line: &str) -> bool {
-    line.starts_with("ERROR 1227 ") && ["SET_USER_ID", "SET USER", "SUPER"].iter().any(|r| line.contains(r))
+/// What the client's error `line` says of a `DEFINER=`: an error 1227 that names the right to set
+/// another account as a definer, or `SUPER` alone; nothing for any other line, a 1227 naming the
+/// rights of a setting among them.
+fn definer_refused(line: &str) -> Option<Refused> {
+    if !line.starts_with("ERROR 1227 ") {
+        None
+    } else if ["SET_USER_ID", "SET_ANY_DEFINER", "SET USER"].iter().any(|r| line.contains(r)) {
+        Some(Refused::Definer)
+    } else if line.contains(" the SUPER privilege(s) ") {
+        Some(Refused::DefinerOrSetting)
+    } else {
+        None
+    }
 }
 
 /// The file's server and this one, `("MySQL 8.0.46", "MySQL 5.7.44")`, when they differ.
@@ -419,18 +450,29 @@ mod tests {
         assert_eq!(plain_version("8.0.46"), "8.0.46");
     }
 
-    /// The servers' refusal of a definer, in each family's words, and not a 1227 for another
-    /// right.
+    /// Error 1227 in the words of MySQL 5.7, 8.0 and 26.10 and MariaDB 10.11 and 13.0: the rights
+    /// to set a definer are a definer; `SUPER` alone (everything on MySQL 5.7, `general_log` on
+    /// MariaDB) is either; the rights of a setting (`SET GLOBAL`, `SQL_LOG_BIN`) are neither.
     #[test]
-    fn a_definer_refusal_is_known_by_its_words() {
-        for line in [
-            "ERROR 1227 (42000) at line 12: Access denied; you need (at least one of) the SUPER or SET_USER_ID privilege(s) for this operation",
-            "ERROR 1227 (42000) at line 12: Access denied; you need (at least one of) the SUPER, SET USER privilege(s) for this operation",
-            "ERROR 1227 (42000) at line 12: Access denied; you need (at least one of) the SUPER privilege(s) for this operation",
-        ] {
-            assert!(definer_refused(line), "{line}");
+    fn a_definer_refusal_is_known_by_the_rights_it_names() {
+        let line = |rights: &str| {
+            format!("ERROR 1227 (42000) at line 3: Access denied; you need (at least one of) the {rights} privilege(s) for this operation")
+        };
+        for rights in ["SUPER or SET_USER_ID", "SUPER or SET_ANY_DEFINER", "SUPER, SET USER", "SET USER"] {
+            assert_eq!(definer_refused(&line(rights)), Some(Refused::Definer), "{rights}");
         }
-        assert!(!definer_refused("ERROR 1227 (42000) at line 9: Access denied; you need (at least one of) the SHUTDOWN privilege(s) for this operation"));
-        assert!(!definer_refused("ERROR 1146 (42S02) at line 3: Table 'x.SUPER' doesn't exist"));
+        assert_eq!(definer_refused(&line("SUPER")), Some(Refused::DefinerOrSetting));
+        for rights in [
+            "SUPER or SYSTEM_VARIABLES_ADMIN",
+            "SUPER, SYSTEM_VARIABLES_ADMIN or SESSION_VARIABLES_ADMIN",
+            "SUPER, CONNECTION ADMIN",
+            "CONNECTION ADMIN",
+            "SUPER, BINLOG ADMIN",
+            "BINLOG ADMIN",
+            "SHUTDOWN",
+        ] {
+            assert_eq!(definer_refused(&line(rights)), None, "{rights}");
+        }
+        assert_eq!(definer_refused("ERROR 1146 (42S02) at line 3: Table 'x.SET_USER_ID' doesn't exist"), None);
     }
 }
