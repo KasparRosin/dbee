@@ -2111,6 +2111,7 @@ fn a_failed_database_import_says_no_database_was_left_behind() {
     let said = ui.value("notice");
     let said = said.as_str().unwrap_or_default();
     assert!(said.contains("m4_no_such_role") && said.ends_with("No database was left behind."), "{said}");
+    assert!(!said.contains("Keep owners"), "a plain file has no Keep owners and grants: {said}");
     assert!(no_database(db, &name), "no database left");
 }
 
