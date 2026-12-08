@@ -62,7 +62,7 @@ impl ErrorToken<'_> {
     /// token's box.
     pub fn paint(&self, painter: &Painter, at: Pos2) -> Rect {
         let ink = tokens(painter.ctx()).text;
-        let galley = painter.layout_job(Text::Code.job_as_written(self.token, ink));
+        let galley = painter.layout_job(Text::Code.job_data(self.token, ink));
         let token = Rect::from_min_size(at, galley.size());
         painter.galley(at, galley, ink);
         ErrorToken::underline(painter, token);

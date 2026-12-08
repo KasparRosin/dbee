@@ -1,5 +1,8 @@
 //! The ten text styles. Capitals are applied only when drawing, never to the stored text.
 
+use std::borrow::Cow;
+use std::fmt::Write as _;
+
 use egui::{Align, Align2, Color32, FontFamily, FontId, Painter, Pos2, Rect, RichText, TextFormat, text::LayoutJob};
 
 use super::{INTER_MEDIUM, MONO_MEDIUM};
@@ -66,8 +69,20 @@ impl Text {
         self.rich_as_written(self.drawn(s.into()))
     }
 
-    /// The same look, the case untouched: for what came from a database or the user.
+    /// The same look, the case untouched: for what came from a database or the user, on one line
+    /// ([`one_line`]).
     pub fn rich_as_written(self, s: impl Into<String>) -> RichText {
+        self.rich_of(one_line_owned(s.into()))
+    }
+
+    /// Like [`Text::rich_as_written`], its line breaks kept: for words dbee puts on lines of their
+    /// own (a hover).
+    pub fn rich_lines(self, s: impl Into<String>) -> RichText {
+        let s: String = s.into();
+        self.rich_of(s.split('\n').map(one_line).collect::<Vec<_>>().join("\n"))
+    }
+
+    fn rich_of(self, s: String) -> RichText {
         RichText::new(s).font(self.font()).extra_letter_spacing(self.spacing()).line_height(Some(self.line()))
     }
 
@@ -76,11 +91,17 @@ impl Text {
     }
 
     pub fn job(self, s: &str, color: Color32) -> LayoutJob {
-        LayoutJob::single_section(self.drawn(s.to_owned()), self.format(color))
+        LayoutJob::single_section(one_line_owned(self.drawn(s.to_owned())), self.format(color))
     }
 
-    /// Like [`Text::job`], the case untouched.
+    /// Like [`Text::job`], the case untouched, on one line ([`one_line`]).
     pub fn job_as_written(self, s: &str, color: Color32) -> LayoutJob {
+        LayoutJob::single_section(one_line(s).into_owned(), self.format(color))
+    }
+
+    /// Every character as it is: for data shown as data (a cell) and for text being edited, where
+    /// a character drawn must stay one character.
+    pub fn job_data(self, s: &str, color: Color32) -> LayoutJob {
         LayoutJob::single_section(s.to_owned(), self.format(color))
     }
 
@@ -91,6 +112,45 @@ impl Text {
         painter.galley(rect.min, galley, color);
         rect
     }
+}
+
+/// The most letters a name keeps in a sentence ([`Words::name`]).
+pub const NAME_MOST: usize = 100;
+
+/// `s` as one line a reader can trust: each control character (C0, C1), line or paragraph
+/// separator and bidirectional embedding, override or isolate is drawn as its escape (`\n`, `\r`,
+/// `\t`, else `\u{202E}` and the like) instead of acting on the text around it. Backslashes and
+/// every other character stay as written.
+pub fn one_line(s: &str) -> Cow<'_, str> {
+    if !s.chars().any(acts) {
+        return Cow::Borrowed(s);
+    }
+    let mut out = String::with_capacity(s.len().saturating_add(16));
+    for c in s.chars() {
+        match c {
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if acts(c) => {
+                let _ = write!(out, "\\u{{{:X}}}", u32::from(c));
+            }
+            c => out.push(c),
+        }
+    }
+    Cow::Owned(out)
+}
+
+/// [`one_line`] of an owned string, not copied when nothing acts in it.
+fn one_line_owned(s: String) -> String {
+    match one_line(&s) {
+        Cow::Borrowed(_) => s,
+        Cow::Owned(shown) => shown,
+    }
+}
+
+/// Whether `c` acts on the text around it instead of being one of its letters.
+fn acts(c: char) -> bool {
+    c.is_control() || matches!(c, '\u{2028}' | '\u{2029}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
 }
 
 /// A sentence dbee writes for a dialog or a toast, the names in it marked: a connection, a user,
@@ -108,9 +168,18 @@ impl Words {
         self.push(s.into(), false)
     }
 
-    /// A name, in `data` as written.
+    /// A name, in `data` as written ([`one_line`]); past [`NAME_MOST`] letters only its two ends
+    /// around `…`.
     pub fn name(self, s: impl Into<String>) -> Words {
-        self.push(s.into(), true)
+        let s = one_line_owned(s.into());
+        let letters = s.chars().count();
+        if letters <= NAME_MOST {
+            return self.push(s, true);
+        }
+        let head = NAME_MOST / 2;
+        let tail = NAME_MOST.saturating_sub(head).saturating_sub(1);
+        let cut = s.chars().take(head).chain(['…']).chain(s.chars().skip(letters.saturating_sub(tail))).collect();
+        self.push(cut, true)
     }
 
     /// These words, then `more`'s, their names still names.
@@ -136,6 +205,7 @@ impl Words {
     }
 
     fn push(mut self, s: String, name: bool) -> Words {
+        let s = one_line_owned(s);
         match self.parts.last_mut() {
             _ if s.is_empty() => {}
             Some((last, was)) if *was == name => last.push_str(&s),

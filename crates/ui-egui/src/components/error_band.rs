@@ -26,7 +26,7 @@ use super::tooltip::Hint;
 use super::{focus, painter};
 use crate::theme::size::{
     BUTTON_H, ERROR_BAND_ACTION_GAP, ERROR_BAND_ACTIONS_GAP, ERROR_BAND_EDGE, ERROR_BAND_FIELD_GAP, ERROR_BAND_GAP, ERROR_BAND_HEAD_GAP,
-    ERROR_BAND_HEADING_MIN, ERROR_BAND_NAME_GAP, ERROR_BAND_PAD,
+    ERROR_BAND_HEADING_MIN, ERROR_BAND_NAME_GAP, ERROR_BAND_PAD, ERROR_BAND_ROWS,
 };
 use crate::theme::{Text, tokens};
 
@@ -105,9 +105,20 @@ impl Band<'_> {
         if let Some((_, galley)) = link.as_ref().filter(|_| link_drawn) {
             p.galley(pos2(head.right() - galley.size().x, head.center().y - galley.size().y / 2.0), std::sync::Arc::clone(galley), t.text_muted);
         }
-        // The message, the fields and the note: selectable words, unless a click jumps.
+        // The message, the fields and the note: selectable words, unless a click jumps; at most
+        // ERROR_BAND_ROWS rows of each, the whole on hover when cut.
         let words = |ui: &mut Ui, text: &str, style: Text, ink| {
-            ui.add(Label::new(style.rich_as_written(text).color(ink)).wrap().selectable(!jump));
+            let mut job = style.job_as_written(text, ink);
+            job.wrap.max_rows = ERROR_BAND_ROWS;
+            let cut = {
+                let mut laid = job.clone();
+                laid.wrap.max_width = ui.available_width().max(1.0);
+                ui.painter().layout_job(laid).elided
+            };
+            let r = ui.add(Label::new(job).wrap().selectable(!jump));
+            if cut {
+                r.hint(text);
+            }
         };
         body.add_space(ERROR_BAND_GAP);
         words(&mut body, self.message, Text::Body, message_ink);

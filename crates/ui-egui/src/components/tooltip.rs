@@ -53,9 +53,10 @@ fn show(tooltip: Tooltip<'_>, words: impl Into<String>) {
     });
 }
 
-/// The tooltip's words: `small`, as written (they can name a table or a column).
+/// The tooltip's words: `small`, as written (they can name a table or a column), each line on its
+/// own.
 fn label(words: impl Into<String>) -> Label {
-    Label::new(Text::Small.rich_as_written(words)).selectable(false)
+    Label::new(Text::Small.rich_lines(words)).selectable(false)
 }
 
 /// A tooltip saying `words`, drawn where it stands (the showcase), as [`Hint`] draws one.

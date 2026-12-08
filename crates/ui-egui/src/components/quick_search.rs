@@ -51,7 +51,7 @@ impl Field<'_> {
         let ground = p.add(Shape::Noop);
         let colour = t.text;
         let mut layouter = move |ui: &Ui, text: &dyn TextBuffer, _wrap: f32| -> Arc<Galley> {
-            ui.fonts_mut(|f| f.layout_job(Text::Subtitle.job_as_written(text.as_str(), colour)))
+            ui.fonts_mut(|f| f.layout_job(Text::Subtitle.job_data(text.as_str(), colour)))
         };
         let margin = Margin { left: QS_TEXT_X as i8, right: QS_END_PAD as i8, top: 0, bottom: 0 };
         let edit = TextEdit::singleline(self.text)
