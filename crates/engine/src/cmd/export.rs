@@ -584,10 +584,10 @@ struct SeveralTables {
     tables: Vec<OneTable>,
 }
 
-/// Several tables into one folder on one side connection, one after another. Each file is
-/// written beside its destination and renamed onto it when whole ([`PartFile`]): a file is whole
-/// or not written, and a file there is replaced only by that rename, never read, copied or
-/// linked. When a table fails or the export is stopped, the files written before it stay, and the
+/// Several tables into one folder on one side connection, one after another, all read in one
+/// transaction ([`one_snapshot`]). Each file is written beside its destination and renamed onto
+/// it when whole ([`PartFile`]): a file is whole or not written, and a file there is replaced only
+/// by that rename, never read, copied or linked. When a table fails or the export is stopped, the files written before it stay, and the
 /// error says which were written and which were not ([`with_written`]); the folder the export
 /// made goes when none was ([`MadeFolder`]). `first` is the first table's part file, made before
 /// the job.
@@ -604,6 +604,7 @@ async fn export_several(
     let (mut rows, mut bytes) = (0u64, 0u64);
     let ended = async {
         let conn = open.await.map_err(|e| db_failed(&e.into_db_error()))?;
+        one_snapshot(&conn, &stop).await?;
         let mut first = Some(first);
         for t in &tables {
             if stop.is_set() {
@@ -651,6 +652,24 @@ async fn export_several(
             Err(with_written(e, files, tables.get(done..).unwrap_or_default()))
         }
     }
+}
+
+/// Opens the transaction every table of a several-table export is read in, so that the files show
+/// the database at one moment: Postgres's at REPEATABLE READ, read-only; MySQL's and MariaDB's
+/// with a consistent snapshot, read-only, at REPEATABLE READ whatever the session's default (the
+/// snapshot needs it); SQLite's `BEGIN`, whose first read takes the file's read lock and keeps
+/// it, so in a file not in WAL mode another connection's write waits until the export ends. The
+/// transaction ends with the side connection.
+async fn one_snapshot(conn: &Arc<dyn dbee_driver::Connection>, stop: &Arc<Stop>) -> Result<(), EngineError> {
+    let steps: &[&str] = match conn.dialect() {
+        dbee_sql::Dialect::Postgres => &["BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY"],
+        dbee_sql::Dialect::MySql => &["SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ", "START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY"],
+        dbee_sql::Dialect::Sqlite => &["BEGIN"],
+    };
+    for sql in steps {
+        stoppable(conn.canceller(), conn.run_untyped(sql, SETTINGS_LIMITS), stop).await.map_err(|e| db_failed(&e))?;
+    }
+    Ok(())
 }
 
 /// The files [`with_written`] names one by one; past them, how many more.
