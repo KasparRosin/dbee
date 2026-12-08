@@ -166,7 +166,7 @@ The tools connect through dbee's tunnel; there is nothing to set up. The tunnel'
 
 ## While it runs
 
-- The footer shows EXPORTING or IMPORTING, how far it is and a timer. CANCEL (footer, table bar, import page) stops it; a cancelled transfer leaves no file (several tables: the files already written stay), no table and no new database. An import's CANCEL is off while it commits.
+- The footer shows EXPORTING or IMPORTING, how far it is and a timer. CANCEL (footer, table bar, import page) stops it; a cancelled transfer leaves no file (several tables: the files already written stay), no table and no new database. A table import's CANCEL is off while it commits.
 - When it ends a notice says how. After an export, OPEN FOLDER shows the file.
 - Disconnecting, quitting or closing a tab asks first when an export or import runs, and says what stopping it leaves. Nothing is stopped before you answer; dbee then waits up to 10 seconds for the transfer. A transfer stops when its connection closes.
 - The question's words can be out of date if the transfer ends while it is on screen. Nothing is lost.
