@@ -704,10 +704,7 @@ fn a_failure_of_dbee_s_own_whose_database_cannot_be_dropped_names_it() {
     let new = &n[0];
     let (user, _user) = no_drop(server, new);
     let tools = stub_client(server, "  --sandbox           Disallow commands");
-    let (client, part) = (tools.join("mariadb"), tools.join("mariadb.part"));
-    std::fs::write(&part, std::fs::read_to_string(&client).unwrap().replace("; exit 0;;", "; rm -f \"$0\"; exit 0;;")).unwrap();
-    std::fs::set_permissions(&part, std::fs::Permissions::from_mode(0o755)).unwrap();
-    std::fs::rename(&part, &client).unwrap();
+    stub_edited(&tools.join("mariadb"), "; exit 0;;", "; rm -f \"$0\"; exit 0;;");
     let (mut s, path) = with_stub_client_as(server, tools, SslMode::Disable, Some(&user));
     let e = import(&mut s, &path, new).unwrap_err();
     assert_eq!((e.code(), &e.data()["leftDatabase"]), ("badParams", &json!(new)), "{e} {}", e.data());
@@ -1101,6 +1098,33 @@ fn stub_client(server: &Server, help: &str) -> PathBuf {
         std::fs::rename(&part, dir.join(name)).unwrap();
     }
     dir
+}
+
+/// The stub at `path` with `from` in its script replaced by `to`.
+fn stub_edited(path: &Path, from: &str, to: &str) {
+    let part = path.with_extension("part");
+    std::fs::write(&part, std::fs::read_to_string(path).unwrap().replace(from, to)).unwrap();
+    std::fs::set_permissions(&part, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::rename(&part, path).unwrap();
+}
+
+/// A client that ends 0 before it read its whole input (here it reads none of it) did not run the
+/// whole file: the import fails in the words PostgreSQL's does (`… ended before it read the whole
+/// file`), and the new database is dropped.
+#[test]
+fn a_client_that_ends_before_it_read_the_whole_file_fails() {
+    require_testdb!();
+    let server = server("mariadbnew");
+    let (n, _made) = names(server, 1);
+    let tools = stub_client(server, "  --sandbox           Disallow commands");
+    stub_edited(&tools.join("mariadb"), "/bin/cat > /dev/null\n", "");
+    let (mut s, path) = with_stub_client(server, tools, SslMode::Disable);
+    // More than a pipe holds, so that the writing of the input meets the client's end.
+    let rows = "INSERT INTO t VALUES (1);\n".repeat(40_000);
+    std::fs::write(&path, mysqldump_file(&format!("CREATE TABLE t (a INT);\n{rows}"))).unwrap();
+    let e = import(&mut s, &path, &n[0]).unwrap_err();
+    assert!(e.to_string().contains("mariadb ended before it read the whole file"), "{e} [{}] {}", e.code(), e.data());
+    assert!(!databases(server).contains(&n[0]), "the new database was dropped");
 }
 
 /// A session that looks for tools only in `tools` (an isolated run), connected to `server` in
