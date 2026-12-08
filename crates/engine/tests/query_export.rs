@@ -523,6 +523,38 @@ fn a_failed_export_leaves_the_tabs_transaction_open() {
     assert_eq!(q(&t, &format!("SELECT count(*) FROM scratch.{table}")), "1", "the tab's transaction was still open");
 }
 
+/// A tab whose session reads as another role than its login (`SET SESSION AUTHORIZATION`,
+/// `SET ROLE`) does not run a cut result again: a connection of its own would read as the login,
+/// past what the role may see. The export fails as a re-run's, names the role and leaves no
+/// file; the rows shown can still be written.
+#[test]
+fn a_tab_reading_as_another_role_is_not_run_again() {
+    dbee_testkit::require_testdb!();
+    let t = common::pg14_target();
+    let role = unique("rerun_role");
+    let _role = Scratch(&t, vec![format!("ROLE IF EXISTS \"{role}\"")]);
+    q(&t, &format!("CREATE ROLE \"{role}\""));
+    let mut s: TestSession = connected_to(&t);
+    for (set, reset) in [
+        (format!("SET SESSION AUTHORIZATION \"{role}\""), "RESET SESSION AUTHORIZATION"),
+        (format!("SET ROLE \"{role}\""), "RESET ROLE"),
+    ] {
+        query(&mut s, &set);
+        let r = again(&mut s, "SELECT n, current_user AS who FROM generate_series(1, 10001) AS n");
+        assert_eq!(r["results"][0]["complete"], false, "{set}: {r}");
+        let folder = Folder::new();
+        let path = folder.0.join("n.csv");
+        let e = s.run_blocking("query.export", json!({ "path": path }), T).unwrap_err();
+        assert_eq!(e.data()["rerun"], true, "{set}: {e} [{}] {}", e.code(), e.data());
+        assert!(e.to_string().contains(&role), "{set}: {e}");
+        assert!(folder.names().is_empty(), "{set}: {:?}", folder.names());
+        run(&mut s, "query.export", json!({ "path": path, "rows": "shown" }));
+        let shown = records(&path);
+        assert!(!shown.is_empty() && shown.iter().all(|r| r.ends_with(&format!(",{role}"))), "{set}: {:?}", shown.first());
+        again(&mut s, reset);
+    }
+}
+
 /// The re-run copies no setting of how text is read or sent, nor one that would end its
 /// transaction: Postgres `backslash_quote` and `idle_in_transaction_session_timeout`.
 ///
