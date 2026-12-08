@@ -13,7 +13,7 @@ mod common;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use common::{T, TestSession, connected_to, engine_targets, open, pg14, pgnew, pw, save, server_config, session};
+use common::{T, TestSession, connected_to, engine_targets, open, pg14, pgnew, pw, save, server_config, session, started};
 use dbee_dump::tools::{ToolEnv, ToolFamily, found_major, search};
 use dbee_engine::Json;
 use dbee_testkit::{DropAtEnd, Kind, Server, TestTarget, require_testdb, require_tool};
@@ -429,11 +429,6 @@ fn import(s: &mut TestSession, params: Json) -> Result<Json, dbee_engine::Engine
     s.run_blocking("database.import", params, T)
 }
 
-/// `database.import` with `params` started.
-fn execute_import(s: &mut TestSession, params: Json) -> Result<dbee_engine::Outcome, dbee_engine::EngineError> {
-    s.execute("database.import", params)
-}
-
 fn import_err(s: &mut TestSession, params: Json) -> dbee_engine::EngineError {
     match import(s, params) {
         Ok(v) => panic!("imported: {v}"),
@@ -715,10 +710,7 @@ fn cancel_drops_the_new_database() {
         }
         write!(f, "\\.\n{PG_END}").unwrap();
     }
-    let job = match s.execute("database.import", json!({ "path": path, "name": name })) {
-        Ok(dbee_engine::Outcome::Started(job)) => job,
-        other => panic!("not started: {other:?}"),
-    };
+    let job = started(s.execute("database.import", json!({ "path": path, "name": name })));
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
     while !ours(server).contains(&name) {
         assert!(std::time::Instant::now() < deadline, "the new database was never made");
@@ -741,10 +733,7 @@ fn a_cancel_while_the_file_is_read_ends_the_job() {
     let server = pgnew();
     let mut s = on(server);
     let (name, _one, _drop) = new_database(server);
-    let job = match s.execute("database.import", json!({ "path": "/dev/zero", "name": name })) {
-        Ok(dbee_engine::Outcome::Started(job)) => job,
-        other => panic!("not started: {other:?}"),
-    };
+    let job = started(s.execute("database.import", json!({ "path": "/dev/zero", "name": name })));
     s.run_blocking("import.cancel", json!({ "job": job.0 }), T).unwrap();
     let e = s.wait(job, T).unwrap_err();
     assert_eq!(e.code(), "cancelled", "{e} {}", e.data());
@@ -1010,10 +999,7 @@ fn a_cancel_during_pg_restore_answers_cancelled() {
     let server = pg14();
     let (mut s, path, _home) = with_stub_tools(server, stub_set("exec sleep 60\n", 0o755, Some(PSQL_READS)));
     let (name, _one, _drop) = new_database(server);
-    let job = match s.execute("database.import", json!({ "path": path, "name": name })) {
-        Ok(dbee_engine::Outcome::Started(job)) => job,
-        other => panic!("not started: {other:?}"),
-    };
+    let job = started(s.execute("database.import", json!({ "path": path, "name": name })));
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
     while !ours(server).contains(&name) {
         assert!(std::time::Instant::now() < deadline, "the new database was never made");
@@ -1281,14 +1267,6 @@ fn pg_dump_args(server: &Server, db: &str, path: &Path, args: &[&str]) {
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
 }
 
-/// The job a started command answers.
-fn started(s: &mut TestSession, params: Json) -> dbee_engine::JobId {
-    match execute_import(s, params) {
-        Ok(dbee_engine::Outcome::Started(job)) => job,
-        other => panic!("not started: {other:?}"),
-    }
-}
-
 /// A session that looks for tools only in `tools`, connected to `db` on `server`, with `home` as
 /// its one allowed folder.
 fn stub_session(server: &'static Server, db: &str, tools: PathBuf, home: &dbee_testkit::TempHome) -> TestSession {
@@ -1495,7 +1473,7 @@ fn a_new_database_whose_connection_was_ended_is_dropped_or_named() {
         let tools = stub_set(script, 0o755, Some(PSQL_READS));
         let mut s = stub_session(server, &src, tools.clone(), &home);
         let (name, _one, _drop) = new_database(server);
-        let job = started(&mut s, json!({ "path": archive, "name": name }));
+        let job = started(s.execute("database.import", json!({ "path": archive, "name": name })));
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
         while !ours(server).contains(&name) {
             assert!(std::time::Instant::now() < deadline, "the new database was never made");
