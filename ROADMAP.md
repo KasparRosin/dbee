@@ -2,7 +2,7 @@
 
 **Stage: alpha** · next: beta. The alpha gate's six rows work end to end (`apps/dbee/tests/m1_day.rs`, `m2_day.rs`, `m4_day.rs`). dbee is released: the workspace version is 0.3.4, and `.github/workflows/release.yml` builds installers for macOS, Windows, Linux and FreeBSD and drafts the GitHub Release ([releasing.md](docs/releasing.md)).
 
-> **Last reviewed:** 2026-11-23 · **Last updated:** 2026-12-08 · **Change:** major (the stage is alpha, next beta, set by the maintainer; the overall parity and every dimension unchanged) · **Target:** Beekeeper Studio 5.5.7
+> **Last reviewed:** 2026-11-23 · **Last updated:** 2026-12-08 · **Change:** major (the commands counted again; the stage is alpha, next beta, set by the maintainer; the overall parity and every dimension unchanged) · **Target:** Beekeeper Studio 5.5.7
 
 Why alpha: all six alpha gate rows work end to end, measured in the real window (`apps/dbee/tests/m1_day.rs` on Postgres, `apps/dbee/tests/m2_day.rs` on MySQL, MariaDB and SQLite, `apps/dbee/tests/m4_day.rs` for export and import; all `#[ignore]`: `cargo xtask ci` skips them, and the CI workflow runs them on a virtual screen on every pull request). They are connecting (a server also through an SSH tunnel), browsing and filtering tables, running a query, editing a row, copying results and exporting to a file. The sixth is measured by `m4_day`: a table and a query result exported as CSV, a database exported as plain SQL (not an archive), and a dump and CSV files imported. Beta needs its own gates, which are not defined yet: the table of beta gates in [`docs/roadmap.md`](docs/roadmap.md) is empty, so none of its rows pass; they follow from the ranked list in [`docs/gaps.md`](docs/gaps.md). Detail: [`docs/target-app-parity.md`](docs/target-app-parity.md) (the assessment), [`docs/gaps.md`](docs/gaps.md) (the ranked work list), [`docs/roadmap.md`](docs/roadmap.md) (gates and milestones); every doc is listed in [`docs/README.md`](docs/README.md).
 
@@ -12,7 +12,7 @@ Why alpha: all six alpha gate rows work end to end, measured in the real window 
 |---|---|---|
 | Overall parity with Beekeeper Studio | ~30 % | estimated (weighted dimensions, [target-app-parity](docs/target-app-parity.md)) |
 | Alpha gate rows that pass | 6 of 6, on all four engines | measured (`m1_day`, `m2_day`, `m4_day` and the test suites, [roadmap](docs/roadmap.md)) |
-| Commands registered | 68: 59 engine, 9 UI-only | measured (the command tables, 2026-11-23, and `query.sortResult` added on 2026-11-25) |
+| Commands registered | 84: 73 engine, 11 UI-only | measured (the command tables counted again on 2026-12-08) |
 | Tests | 1,848 `#[test]` attributes in 126,484 lines of Rust; the test harness lists 2,132 tests, the ignored ones included | measured (`cargo xtask stats --exact`, 2026-11-23) |
 
 ## By dimension
@@ -81,6 +81,7 @@ Breadth grades Beekeeper's observed feature list row by row: done 1, partial 0.5
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-08 | minor | Commands counted again from the command tables: 84 (73 engine, 11 UI-only); the tests were not counted again, so their row keeps its 2026-11-23 count. Parity numbers unchanged. |
 | 2026-12-08 | major | The stage is alpha, next beta, set by the maintainer: dbee is released (0.3.4 in the workspace) and the alpha gate's six rows work end to end. The stage no longer waits for a day of real use. The overall parity and every dimension are unchanged. |
 | 2026-12-07 | minor | Progress log and upcoming list: M4 built. File formats dimension ~40 % (estimated; the count of grades in file-format-parity is 10 of 18, 56 %) from 0 %; Import/export breadth not regraded; overall parity ~30 % kept (31.6 % with the dimension); alpha gate 6 of 6. The commands and tests counts were not counted again, so they do not include M4. |
 | 2026-11-26 | minor | Progress log: the update button's click opens the release's page; releases signed from 0.3.1 on. Parity numbers unchanged. |
