@@ -463,8 +463,11 @@ impl ToolPick {
 pub(crate) fn tool_ask(tool: &str) -> Ask {
     let title = match tool {
         "pg_restore" => "Choose the folder that has pg_restore",
+        "psql" => "Choose the folder that has psql",
         "mysqldump" => "Choose the folder that has mysqldump",
+        "mysql" => "Choose the folder that has mysql",
         "mariadb-dump" => "Choose the folder that has mariadb-dump",
+        "mariadb" => "Choose the folder that has mariadb",
         _ => "Choose the folder that has pg_dump",
     };
     Ask { title, wanted: Wanted::Folder, dir: None, filters: Vec::new() }

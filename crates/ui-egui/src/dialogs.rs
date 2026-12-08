@@ -784,10 +784,24 @@ fn import_database(app: &mut DbeeApp, ctx: &egui::Context) {
         }
         Asked::ChooseTool => {}
         Asked::SetTool(path) => {
-            let set = app.run("database.setTool", json!({ "family": "postgres", "path": path }));
+            // The family of the tool the file's facts name.
+            let family = match app.view.dialog.as_ref() {
+                Some(Dialog::ImportDatabase(form)) => form.family(),
+                _ => None,
+            };
+            let set = app.start_or_refused("database.setTool", json!({ "family": family, "path": path }));
             if let Some(Dialog::ImportDatabase(form)) = app.view.dialog.as_mut() {
-                form.read_again();
-                form.tool_pick.refused = set.err().map(|e| reason(&e));
+                // Taken or refused, the file is read again once the job ends
+                // ([`import_tool_set`]): a refusal is said over the tool it finds.
+                form.tool_pick.refused = None;
+                match set {
+                    Ok(Some(job)) => form.setting = Some(job),
+                    Ok(None) => form.read_again(),
+                    Err(e) => {
+                        form.read_again();
+                        form.tool_pick.refused = Some(reason(&e));
+                    }
+                }
             }
         }
         Asked::Export(params) => match app.start_or_refused("database.import", params) {
@@ -795,6 +809,14 @@ fn import_database(app: &mut DbeeApp, ctx: &egui::Context) {
             Err(e) => refused(app, &e),
         },
     }
+}
+
+/// `database.setTool`'s job `job`, started by Import Database…'s CHANGE or SEARCH AGAIN, ended
+/// with `result`: the dialog reads its file again, and with it the tool, and says why a pick was
+/// refused. `true` when the open dialog started it.
+pub(crate) fn import_tool_set(app: &mut DbeeApp, job: Option<JobId>, result: &Result<Json, EngineError>) -> bool {
+    let (Some(job), Some(Dialog::ImportDatabase(form))) = (job, app.view.dialog.as_mut()) else { return false };
+    form.tool_set(job, result.as_ref().err().map(reason))
 }
 
 /// `database.inspectFile`, run with `params`, answered `result`: the import dialog takes it when

@@ -1111,8 +1111,12 @@ impl DbeeApp {
         if let Err(e) = &result {
             log::debug!("command {command} from the UI: {}", e.code());
         }
-        // The import dialog reads the file it names.
+        // The import dialog reads the file it names, and again once its CHANGE or SEARCH AGAIN
+        // has kept or forgotten the pick.
         if command == "database.inspectFile" && dialogs::inspected(self, &params, job, &result) {
+            return;
+        }
+        if command == "database.setTool" && dialogs::import_tool_set(self, job, &result) {
             return;
         }
         // A database export that found no tool, or was refused one, says so in its dialog.
