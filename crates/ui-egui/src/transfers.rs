@@ -265,7 +265,7 @@ pub(crate) fn ended(command: &str, params: &Json, result: &Result<Json, EngineEr
                 done,
             ))
         }
-        Err(e) if command == "database.export" && e.code() != "cancelled" => Some(database_failed(e, database, last)),
+        Err(e) if command == "database.export" && e.code() != "cancelled" => Some(database_failed(e, database, params["keepOwners"] == true, last)),
         Ok(done) if command == "schema.exportTables" => {
             // `Exported 3 tables, 61,904 rows, to shop-2026-12-05-1432`.
             let folder = done["folder"].as_str().unwrap_or_default();
@@ -352,7 +352,7 @@ fn import_ended(params: &Json, result: &Result<Json, EngineError>, database: &st
             let side = Side::Import { file: &file };
             let into = params["name"].as_str().unwrap_or(database);
             let data = e.data();
-            let text = database_failure(e.code(), &data, &e.to_string(), into, side);
+            let text = database_failure(e.code(), &data, &e.to_string(), into, side, params["keepOwners"] == true);
             let notice = Notice::new(Kind::Error, text.clone()).stays();
             Some(match statement_details(e.code(), &data, &file, &text.to_string()) {
                 Some(params) => notice.action("Details", crate::output_dialog::SHOW_OUTPUT, params),
@@ -466,8 +466,8 @@ pub(crate) fn last_for(last: Option<&Json>, job: Option<dbee_engine::JobId>) -> 
 /// DETAILS when a tool ran for it: the session's `lastTransfer` (`last`) for this failure holds
 /// its command line and output, which DETAILS opens ([`crate::output_dialog`]). The notice keeps
 /// them, so a later transfer's outcome does not change what its DETAILS shows.
-fn database_failed(e: &EngineError, database: &str, last: Option<&Json>) -> Notice {
-    let text = database_failure(e.code(), &e.data(), &e.to_string(), database, Side::Export);
+fn database_failed(e: &EngineError, database: &str, keep_owners: bool, last: Option<&Json>) -> Notice {
+    let text = database_failure(e.code(), &e.data(), &e.to_string(), database, Side::Export, keep_owners);
     let mut notice = Notice::new(Kind::Error, text.clone()).stays();
     let ran = last.filter(|l| l["code"] == e.code() && (l["command"].is_string() || l["output"].is_string()));
     if let Some(last) = ran {
@@ -513,8 +513,9 @@ const NONE_MADE: &str = " No database was made.";
 /// says it; a file the import refused as it is, in the engine's sentence; a server error of
 /// SQLite's import after the file's name; any other error its message. A new database the failed import left on the server
 /// (`leftDatabase`) is named at the end, once, in the engine's own sentence about it, which says
-/// what to do with it.
-fn database_failure(code: &str, data: &Json, message: &str, database: &str, side: Side<'_>) -> Words {
+/// what to do with it. A missing role or definer says to turn off Keep owners and grants only
+/// when the command sent it on (`keep_owners`): elsewhere there is no such box.
+fn database_failure(code: &str, data: &Json, message: &str, database: &str, side: Side<'_>, keep_owners: bool) -> Words {
     let text = |key: &str| data[key].as_str().map(str::trim).filter(|s| !s.is_empty());
     let left = data["leftDatabase"].as_str().filter(|name| !name.trim().is_empty() && matches!(side, Side::Import { .. }));
     // The engine ends its message with a sentence of its own about the database left
@@ -541,6 +542,7 @@ fn database_failure(code: &str, data: &Json, message: &str, database: &str, side
             let tool = text("tool").unwrap_or("The tool");
             let object = text("object");
             let noun = side.noun();
+            let here = if keep_owners { " doesn't exist here: turn off Keep owners and grants." } else { " doesn't exist on this server." };
             match (text("known"), object) {
                 (Some("connectionLost"), _) => Words::default().name(tool).plain(" lost the connection to the server.").and(&tail),
                 (Some("diskFull"), _) => Words::from("The disk is full.").and(&tail),
@@ -557,16 +559,10 @@ fn database_failure(code: &str, data: &Json, message: &str, database: &str, side
                 (Some("databaseMissing"), named) => {
                     Words::from("The database ").name(named.unwrap_or(database)).plain(" isn't on the server.").and(&tail)
                 }
-                (Some("roleMissing"), Some(role)) => {
-                    Words::from("Role ").name(role).plain(" doesn't exist here: turn off Keep owners and grants.").and(&tail)
-                }
-                (Some("roleMissing"), None) => Words::from("A role the file names doesn't exist here: turn off Keep owners and grants.").and(&tail),
-                (Some("definerMissing"), Some(user)) => {
-                    Words::from("User ").name(user).plain(" doesn't exist here: turn off Keep owners and grants.").and(&tail)
-                }
-                (Some("definerMissing"), None) => {
-                    Words::from("A definer the file names doesn't exist here: turn off Keep owners and grants.").and(&tail)
-                }
+                (Some("roleMissing"), Some(role)) => Words::from("Role ").name(role).plain(here).and(&tail),
+                (Some("roleMissing"), None) => Words::from(format!("A role the file names{here}")).and(&tail),
+                (Some("definerMissing"), Some(user)) => Words::from("User ").name(user).plain(here).and(&tail),
+                (Some("definerMissing"), None) => Words::from(format!("A definer the file names{here}")).and(&tail),
                 (Some("archiveTooNew"), _) => Words::default().name(tool).plain(" can't read this archive: it is newer.").and(&tail),
                 _ => failed_with(database, text("firstLine").unwrap_or(message.trim()), side, &tail),
             }
