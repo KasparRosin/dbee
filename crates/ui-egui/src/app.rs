@@ -1117,7 +1117,8 @@ impl DbeeApp {
         }
         // The import dialog reads the file it names, and again once its CHANGE or SEARCH AGAIN
         // has kept or forgotten the pick.
-        if command == "database.inspectFile" && dialogs::inspected(self, &params, job, &result) {
+        if command == "database.inspectFile" {
+            dialogs::inspected(self, &params, job, &result);
             return;
         }
         if command == "database.setTool" && dialogs::import_tool_set(self, job, &result) {

@@ -822,11 +822,12 @@ pub(crate) fn import_tool_set(app: &mut DbeeApp, job: Option<JobId>, result: &Re
 }
 
 /// `database.inspectFile`, run with `params`, answered `result`: the import dialog takes it when
-/// it still names that file. `true` when the answer was the dialog's.
-pub(crate) fn inspected(app: &mut DbeeApp, params: &Json, job: Option<JobId>, result: &Result<Json, EngineError>) -> bool {
-    let Some(Dialog::ImportDatabase(form)) = app.view.dialog.as_mut() else { return false };
-    form.inspected(params["path"].as_str().unwrap_or_default(), job, result);
-    true
+/// it still names that file. Without the dialog (cancelled, or another one open) it is dropped:
+/// nobody asked for it any more.
+pub(crate) fn inspected(app: &mut DbeeApp, params: &Json, job: Option<JobId>, result: &Result<Json, EngineError>) {
+    if let Some(Dialog::ImportDatabase(form)) = app.view.dialog.as_mut() {
+        form.inspected(params["path"].as_str().unwrap_or_default(), job, result);
+    }
 }
 
 /// `database.setTool`'s job `job`, started by Export Database…'s CHANGE or SEARCH AGAIN, ended
