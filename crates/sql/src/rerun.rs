@@ -311,10 +311,12 @@ pub fn begin_read_only(d: Dialect) -> &'static str {
     }
 }
 
-/// The unqualified table names `text` reads: a name right after `FROM`, `JOIN` or a `FROM`
-/// list's comma, not called as a function and not one of the statement's own `WITH` names. A
-/// heuristic for the tab's temporary tables, which a fresh session lacks: the caller keeps those
-/// its catalog does not know.
+/// The unqualified table names `text` reads: a name right after `FROM`, `JOIN`, a `FROM` list's
+/// comma or MySQL's `STRAIGHT_JOIN` in one, and `TABLE` (first, or after a set operation, `(` or
+/// `)`), not called as a function and not one of the statement's own `WITH` names. Each level of
+/// parentheses has its `FROM` list: a subquery's `WHERE` ends its own. A heuristic for the tab's
+/// temporary tables, which a fresh session lacks: the caller keeps those its catalog does not
+/// know.
 pub fn tables_named(d: Dialect, text: &str) -> Vec<String> {
     let tokens: Vec<Token> = tokenize(d, text).into_iter().filter(code).collect();
     let word = |i: usize| tokens.get(i).and_then(|t| text.get(t.range.clone()));
@@ -329,7 +331,8 @@ pub fn tables_named(d: Dialect, text: &str) -> Vec<String> {
     };
     let mut ctes: Vec<String> = Vec::new();
     let mut out: Vec<String> = Vec::new();
-    let mut in_from = false;
+    // Whether a `FROM` list is open, per level of parentheses (the statement's is the first).
+    let mut in_from: Vec<bool> = vec![false];
     for i in 0..tokens.len() {
         let w = word(i).unwrap_or_default();
         // `WITH name AS (` and `, name AS (`: the statement's own names.
@@ -339,14 +342,27 @@ pub fn tables_named(d: Dialect, text: &str) -> Vec<String> {
         {
             ctes.push(n);
         }
-        let starts = w.eq_ignore_ascii_case("FROM") || w.eq_ignore_ascii_case("JOIN") || (in_from && w == ",");
+        if w == "(" {
+            in_from.push(false);
+            continue;
+        }
+        if w == ")" {
+            if in_from.len() > 1 {
+                in_from.pop();
+            }
+            continue;
+        }
+        let Some(open) = in_from.last_mut() else { continue };
+        let table = w.eq_ignore_ascii_case("TABLE")
+            && i.checked_sub(1).and_then(word).is_none_or(|p| matches!(p, "(" | ")") || is(p, &["UNION", "ALL", "DISTINCT", "EXCEPT", "INTERSECT"]));
+        let starts = is(w, &["FROM", "JOIN"]) || table || (*open && (w == "," || w.eq_ignore_ascii_case("STRAIGHT_JOIN")));
         if is(w, &["WHERE", "GROUP", "ORDER", "HAVING", "LIMIT", "SELECT", "UNION", "WINDOW", "EXCEPT", "INTERSECT"]) {
-            in_from = false;
+            *open = false;
         }
         if !starts {
             continue;
         }
-        in_from = true;
+        *open = true;
         let mut at = i + 1;
         while word(at).is_some_and(|n| n.eq_ignore_ascii_case("ONLY") || n.eq_ignore_ascii_case("LATERAL")) {
             at += 1;
