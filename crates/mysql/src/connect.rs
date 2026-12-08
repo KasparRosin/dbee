@@ -716,6 +716,7 @@ mod tests {
             flavor: Flavor::MySql,
             extended_metadata: false,
             tls: None,
+            fingerprint: None,
             used_server_key: false,
             tracks_schema: true,
             long_writes: false,

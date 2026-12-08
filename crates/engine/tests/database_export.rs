@@ -397,7 +397,6 @@ fn through_the_sshd_in_each_tls_mode() {
 /// `through_the_sshd_in_each_tls_mode`.)
 #[test]
 fn mariadb_dump_through_the_sshd_takes_only_the_certificate_dbee_accepted() {
-    use dbee_driver::Connection as _;
     use dbee_dump::command::{ToolCommand, mysql};
     use dbee_dump::tls::{TlsInput, ToolTls, Via, tls_plan};
     use std::io::Read;
