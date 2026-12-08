@@ -44,7 +44,9 @@
 //! the shortcuts): the open menu's row while a menu is open, else the table row that has the
 //! keyboard. Anywhere else Ctrl+C is the shortcuts' (the grid's copy), and Ctrl+Shift+C always is.
 //! A click on a table, schema or system group row gives it the keyboard, and it shows the focus
-//! box Tab gives it (unlike a pointer's focus elsewhere) while it keeps the keyboard.
+//! box Tab gives it (unlike a pointer's focus elsewhere) while it keeps the keyboard. Tab and
+//! Shift+Tab walk the rows (a table row, then its chevron), and the row they land on comes whole
+//! into view.
 //! Shift+F10 on a table or user schema row that has the keyboard opens its menu under the row,
 //! its first item that is on taking the keyboard; Tab and the arrows move in it, Enter or Space
 //! chooses, Escape closes it. (The keyboard's menu key reaches no egui window: egui has no key
@@ -53,9 +55,9 @@
 //! **Speed.** A catalog can hold thousands of tables, and the tree must stay within a frame. The
 //! rows are built once per catalog, filter and open/closed state ([`Tree`] caches them, keyed by
 //! the catalog's identity, so a refresh rebuilds them), and the lowercased names the filter
-//! compares once per catalog. A frame draws only the rows in view; the table and schema rows out
-//! of view are listed for automation with their place ([`Tags::tag_out_of_view`]), and the tree
-//! scrolls to one when a click waits for it.
+//! compares once per catalog. A frame draws only the rows in view (and one past each edge, for
+//! Tab); the table and schema rows out of view are listed for automation with their place
+//! ([`Tags::tag_out_of_view`]), and the tree scrolls to one when a click waits for it.
 //!
 //! Automation ids: `tree-filter`, `tree-refresh`, `tree-system`, `tree-schema-<schema>`,
 //! `tree-table-<schema>.<table>` (value: its kind), `tree-expand-<schema>.<table>` (its chevron;
@@ -607,7 +609,9 @@ pub fn show(
         let frame = ui.max_rect();
         let height = TREE_ROW_H * rows.list.len() as f32;
         ui.set_min_height(height);
-        let first = (viewport.min.y / TREE_ROW_H).floor().max(0.0) as usize;
+        // One row past each edge of the view is drawn too, out of sight: Tab and Shift+Tab land on
+        // it, and it then comes into view.
+        let first = ((viewport.min.y / TREE_ROW_H).floor().max(0.0) as usize).saturating_sub(1);
         let last = ((viewport.max.y / TREE_ROW_H).ceil().max(0.0) as usize).saturating_add(1);
         for (i, ((row, id), expander)) in rows.list.iter().zip(&rows.ids).zip(&rows.expanders).enumerate() {
             let rect = Rect::from_min_size(pos2(frame.left(), frame.top() + TREE_ROW_H * i as f32), vec2(frame.width(), TREE_ROW_H));
@@ -916,6 +920,10 @@ fn draw_row(
         Row::Table { .. } => Some(ui.interact(TreeRow::expander(rect, level), egui::Id::new(("dbee-tree-expand", id)), Sense::click())),
         _ => None,
     };
+    // The row the keyboard lands on (Tab, Shift+Tab) is brought whole into view.
+    if r.gained_focus() || expand.as_ref().is_some_and(Response::gained_focus) {
+        ui.scroll_to_rect_animation(rect, None, egui::style::ScrollAnimation::none());
+    }
     let is_selected = match (row, selected) {
         (Row::Table { s, t, .. }, Some(Selected::Table(sel))) => {
             catalog.schemas.get(s).and_then(|x| x.tables.get(t)).is_some_and(|x| x.table == *sel)
