@@ -10,7 +10,9 @@
 //! ticked, which unticks them all.
 //!
 //! The keyboard reaches the list as one stop: Tab lands on the row it last left (All at first),
-//! ↑ and ↓ move along the rows, scrolling the one reached into view, and Space ticks it. A row's
+//! ↑ and ↓ move along the rows, Page Up and Page Down a page at a time (the rows in view less
+//! one), Home to All and End to the last name, scrolling the one reached into view; Space ticks
+//! it. A row's
 //! focus is its own edge, 2 px `ink` inside it.
 //!
 //! A list is a view: it ticks `ticked` and says what it drew ([`Shown`]); the screen tags it
@@ -118,12 +120,21 @@ impl<'a> CheckList<'a> {
             ui.memory_mut(|m| {
                 m.set_focus_lock_filter(row_id(self.id, kept.current), EventFilter { vertical_arrows: true, ..EventFilter::default() })
             });
-            let (down, up) =
-                ui.input_mut(|i| (i.consume_key(egui::Modifiers::NONE, Key::ArrowDown), i.consume_key(egui::Modifiers::NONE, Key::ArrowUp)));
-            let to = if down {
+            // A page is the rows in view less one, so the row left stays in view.
+            let page = self.rows.saturating_sub(1).max(1);
+            let pressed = |key| ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, key));
+            let to = if pressed(Key::ArrowDown) {
                 (kept.current + 1).min(n)
-            } else if up {
+            } else if pressed(Key::ArrowUp) {
                 kept.current.saturating_sub(1)
+            } else if pressed(Key::PageDown) {
+                kept.current.saturating_add(page).min(n)
+            } else if pressed(Key::PageUp) {
+                kept.current.saturating_sub(page)
+            } else if pressed(Key::Home) {
+                0
+            } else if pressed(Key::End) {
+                n
             } else {
                 kept.current
             };
