@@ -33,7 +33,8 @@
 //! `dialog-format` (`archive`, `sql`) and `dialog-format-<id>`, `dialog-format-unfit` (value: why the
 //! chosen format can't be written with the tool, and what it needs), `dialog-keep-owners`,
 //! `dialog-tables-*` (the check list), `dialog-file`, `dialog-file-error`, `dialog-file-note`,
-//! `dialog-choose`, `dialog-tool` (value `{state, tool, version, path}`, state `asking`,
+//! `dialog-off` (value: why EXPORT is off when nothing else on the screen says it: FILE empty,
+//! no table ticked), `dialog-choose`, `dialog-tool` (value `{state, tool, version, path}`, state `asking`,
 //! `found`, `picked`, `missing`, `sandboxed`, `refused`), `dialog-tls-note` (value: the sentence),
 //! `dialog-needs-tool17`, `dialog-refused`
 //! (value `{code, why, whatToDo}`), the block's `dialog-tool-found` (value: the `Found:` lines),
@@ -59,7 +60,7 @@ use crate::components::menu::Item;
 use crate::components::segmented::Segmented;
 use crate::components::tooltip::Hint;
 use crate::connections::tilde;
-use crate::export_dialog::{FileField, REPLACES, SHORT_WINDOW, TICK_ONE, default_folder, note_line};
+use crate::export_dialog::{FileField, NAME_THE_FILE, REPLACES, SHORT_WINDOW, TICK_ONE, default_folder, note_line};
 use crate::picker::{self, Ask, Wanted};
 use crate::theme::size::{BUTTON_GAP, CHECK_LIST_ROWS, CHECK_LIST_SHORT_ROWS, DIALOG_BODY_GAP, FIELD_GAP};
 use crate::theme::{self, Text, Words};
@@ -751,6 +752,18 @@ fn database_part(ui: &mut egui::Ui, form: &mut DatabaseForm, tags: &mut Tags) {
     }
 }
 
+/// Why EXPORT is off that nothing else on the screen says: FILE empty, no table ticked. The
+/// text line asks for the database first; the tool's lines and FORMAT's say theirs.
+fn off_here(form: &DatabaseForm) -> Option<&'static str> {
+    if form.chooses_database() && form.database.is_empty() {
+        None
+    } else if form.file.text.trim().is_empty() {
+        Some(NAME_THE_FILE)
+    } else {
+        (!form.whole && !form.ticked.contains(&true)).then_some(TICK_ONE)
+    }
+}
+
 /// Draws the dialog for `form` with the tool as the window knows it, and acts on it.
 pub(crate) fn draw(ctx: &egui::Context, form: &mut DatabaseForm, tool: &Tool, pickers: &mut picker::Pickers, tags: &mut Tags) -> Act {
     if form.file.picked(pickers) {
@@ -883,6 +896,12 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut DatabaseForm, tool: &Tool, pi
             if form.file.error.is_none() {
                 note_line(ui, there.then_some(REPLACES), short, "dialog-file-note", tags);
             }
+            // Why EXPORT is off, under the fields, when nothing else on the screen says it.
+            if let Some(why) = off_here(form) {
+                ui.add_space(FIELD_GAP);
+                let r = ui.add(egui::Label::new(Text::Small.rich(why).color(t.text_muted)).wrap());
+                tags.tag_value("dialog-off", &r, why);
+            }
             if !first {
                 tool_part(ui, &says, needs.as_deref(), tags, &mut asked);
             }
@@ -897,10 +916,8 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut DatabaseForm, tool: &Tool, pi
         .show(ctx);
     let why_off = if form.chooses_database() && form.database.is_empty() {
         Some(CHOOSE_DATABASE.to_owned())
-    } else if !form.whole && !form.ticked.contains(&true) {
-        Some(TICK_ONE.to_owned())
     } else {
-        says.off.clone().or_else(|| unfit.clone())
+        off_here(form).map(str::to_owned).or_else(|| says.off.clone()).or_else(|| unfit.clone())
     };
     crate::dialogs::tagged_off(tags, &shown, &text, why_off.as_deref());
     let live = shown.buttons.first().is_some_and(|(b, _)| b.enabled);
