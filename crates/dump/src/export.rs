@@ -575,9 +575,13 @@ mod tests {
                 (MyObjects::Events, "EVENT"),
                 (MyObjects::Routines, "SHOW_ROUTINE"),
                 (MyObjects::Triggers, "TRIGGER"),
-                (MyObjects::MaskingPolicies, "SELECT on mysql.column_masking_policy")
+                (MyObjects::MaskingPolicies, "SELECT on performance_schema.column_masking_policy")
             ]
         );
+        // `mysqldump` 26 reads its masking policies from performance_schema, whatever the server.
+        let masking = [ro[1], "GRANT SELECT ON `performance_schema`.`column_masking_policy` TO `ro`@`%`"];
+        assert_eq!(missing(&masking, Mysql, v(8, 0, 40), true).len(), 3);
+        assert_eq!(missing(&[ro[1], "GRANT SELECT ON `performance\\_schema`.* TO `ro`@`%`"], Mysql, v(8, 0, 40), true).len(), 3);
         assert_eq!(missing(&ro, Mariadb, v(10, 11, 8), false)[1], (MyObjects::Routines, "SELECT on mysql.proc"));
         assert_eq!(missing(&ro, Mysql, v(5, 7, 44), false)[1], (MyObjects::Routines, "SELECT on mysql.proc"));
         // A pattern takes the database; `\_` is an underscore only; a table grant is not the database's.
@@ -596,18 +600,71 @@ mod tests {
         assert_eq!(missing(&["nothing dbee reads"], Mysql, v(8, 0, 40), false).len(), 3);
     }
 
-    /// An account granted a role, whose rights its own lines do not show, and a reply of more
-    /// lines than are read: what the account may read is not known, so nothing is left out and the
-    /// tool tries.
+    /// MySQL 8's partial revoke (`partial_revokes=ON`): a right granted on `*.*` and revoked on
+    /// one database, by its name as written, is not held on that database.
+    #[test]
+    fn my_rights_partial_revoke() {
+        use crate::tools::{ToolFamily::*, Version};
+        let v = Version { major: 8, minor: 0, patch: 46 };
+        let lines = grants(&["GRANT SELECT, SHOW VIEW, LOCK TABLES, EVENT, TRIGGER ON *.* TO `d`@`%`", "REVOKE EVENT, TRIGGER ON `shop_1`.* FROM `d`@`%`"]);
+        assert_eq!(my_rights(&lines, "shop_1", Mysql, v, false).missing, [(MyObjects::Events, "EVENT"), (MyObjects::Triggers, "TRIGGER")]);
+        assert_eq!(my_rights(&lines, "shopx1", Mysql, v, false).missing, []);
+    }
+
+    /// Of one account's database rows the server applies one: the row naming the database exactly
+    /// (no wildcard) when there is one, so a pattern's rights do not add to it. A role's rows are
+    /// the role's own.
+    #[test]
+    fn my_rights_exact_database_row_hides_patterns() {
+        use crate::tools::{ToolFamily::*, Version};
+        let v = Version { major: 10, minor: 11, patch: 19 };
+        let proc = "GRANT SELECT ON `mysql`.`proc` TO `g`@`%`";
+        let two = grants(&["GRANT SELECT, SHOW VIEW ON `shop\\_1`.* TO `g`@`%`", "GRANT EVENT, TRIGGER ON `shop\\_%`.* TO `g`@`%`", proc]);
+        assert_eq!(my_rights(&two, "shop_1", Mariadb, v, false).missing, [(MyObjects::Events, "EVENT"), (MyObjects::Triggers, "TRIGGER")]);
+        // Another database the pattern takes and no exact row names: the pattern's rights hold.
+        assert_eq!(my_rights(&two, "shop_2", Mariadb, v, false).missing, []);
+        let role = grants(&["GRANT SELECT ON `shop\\_1`.* TO `g`@`%`", "GRANT `r` TO `g`@`%`", "GRANT EVENT, TRIGGER ON `shop\\_%`.* TO `r`", proc]);
+        assert_eq!(my_rights(&role, "shop_1", Mariadb, v, false).missing, []);
+    }
+
+    /// The rights of the account's active roles are in its lines: MySQL 8 adds them to the
+    /// account's own lines, MariaDB lists the role's own. A role line alone gives nothing.
+    #[test]
+    fn my_rights_through_roles() {
+        use crate::tools::{ToolFamily::*, Version};
+        let v = |major, minor, patch| Version { major, minor, patch };
+        let mysql = grants(&[
+            "GRANT USAGE ON *.* TO `c`@`%`",
+            "GRANT SHOW_ROUTINE ON *.* TO `c`@`%`",
+            "GRANT SELECT, LOCK TABLES, SHOW VIEW, EVENT, TRIGGER ON `shop_1`.* TO `c`@`%`",
+            "GRANT `rb`@`%` TO `c`@`%`",
+        ]);
+        assert_eq!(my_rights(&mysql, "shop_1", Mysql, v(8, 0, 46), false).missing, []);
+        let tables_only = grants(&["GRANT USAGE ON *.* TO `f`@`%`", "GRANT SELECT, LOCK TABLES, SHOW VIEW ON `shop_1`.* TO `f`@`%`", "GRANT `ra`@`%` TO `f`@`%`"]);
+        assert_eq!(my_rights(&tables_only, "shop_1", Mysql, v(8, 0, 46), false).missing.len(), 3);
+        let mariadb = grants(&[
+            "GRANT `rb` TO `c`@`%`",
+            "GRANT USAGE ON *.* TO `c`@`%` IDENTIFIED BY PASSWORD '*BB9C7CD8C31AFA10A3B9C98E1579F9FD27CA28FC'",
+            "GRANT USAGE ON *.* TO `rb`",
+            "GRANT SELECT, LOCK TABLES, SHOW VIEW, EVENT, TRIGGER ON `shop_1`.* TO `rb`",
+            "GRANT SELECT ON `mysql`.`proc` TO `rb`",
+            "SET DEFAULT ROLE `rb` FOR `c`@`%`",
+        ]);
+        assert_eq!(my_rights(&mariadb, "shop_1", Mariadb, v(10, 11, 19), false).missing, []);
+        for role in ["GRANT `reader`@`%` TO `ro`@`%`", "GRANT `reader`@`%`,`dumper`@`%` TO `ro`@`%`", "GRANT `reader` TO `ro`@`%`"] {
+            let lines = grants(&["GRANT USAGE ON *.* TO `ro`@`%`", role]);
+            assert_eq!(my_rights(&lines, "shop_1", Mysql, v(8, 0, 46), false).missing.len(), 3, "{role}");
+            assert_eq!(my_rights(&lines, "shop_1", Mariadb, v(13, 0, 2), false).missing.len(), 3, "{role}");
+        }
+    }
+
+    /// A reply of more lines than are read: what the account may read is not known, so nothing is
+    /// left out and the tool tries.
     #[test]
     fn my_rights_not_known_leave_nothing_out() {
         use crate::tools::{ToolFamily::*, Version};
         let v = Version { major: 8, minor: 0, patch: 40 };
         let ro = "GRANT USAGE ON *.* TO `ro`@`%`";
-        for role in ["GRANT `reader`@`%` TO `ro`@`%`", "GRANT `reader`@`%`,`dumper`@`%` TO `ro`@`%`", "GRANT `reader` TO `ro`@`%`"] {
-            assert_eq!(my_rights(&grants(&[ro, role]), "shop_1", Mysql, v, true).missing, [], "{role}");
-            assert_eq!(my_rights(&grants(&[ro, role]), "shop_1", Mariadb, v, false).missing, [], "{role}");
-        }
         assert_eq!(my_rights(&grants(&[ro, "GRANT PROXY ON ``@`` TO `ro`@`%`"]), "shop_1", Mysql, v, false).missing.len(), 3);
         let many: Vec<String> = std::iter::repeat_n(ro.to_owned(), MY_GRANT_LINES_MAX + 1).collect();
         assert_eq!(my_rights(&many, "shop_1", Mysql, v, false).missing, []);
