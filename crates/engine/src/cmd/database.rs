@@ -28,8 +28,8 @@ use serde::Serialize;
 use serde_json::json;
 
 use super::{
-    CommandSpec, always, bad, connected, connection_param, dialog_param, needed_connection, needed_path, needs_db, open_dialog, p,
-    transfer_path, writable,
+    CommandSpec, always, bad, connected, connection_param, dialog_param, needed_connection, needed_path, needs_db, open_dialog, p, transfer_path,
+    writable,
 };
 pub use dbee_dump::run::Cause;
 

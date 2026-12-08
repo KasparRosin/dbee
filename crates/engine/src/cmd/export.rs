@@ -981,16 +981,7 @@ fn query_export(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> 
     // A connection of its own, reading as the tab's does: `Purpose::Query`.
     let open = crate::transfers::side::open_side_connection(s, id, Purpose::Query, Arc::clone(&stop))?;
     let shown = u64::try_from(result.rows.len()).unwrap_or(u64::MAX);
-    let job = Rerun {
-        statement,
-        dialect,
-        query,
-        settings: plan.settings,
-        variables: plan.variables,
-        database: plan.database,
-        read_only,
-        shown,
-    };
+    let job = Rerun { statement, dialect, query, settings: plan.settings, variables: plan.variables, database: plan.database, read_only, shown };
     let work = async move { export_rerun(open, job, part, written, stop, progress).await.map_err(from_rerun) };
     Ok(Outcome::Started(crate::transfers::start(s, "query.export", started, |_| work, then)))
 }
