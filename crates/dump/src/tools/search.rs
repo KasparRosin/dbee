@@ -98,7 +98,6 @@ fn suffix(os: Os) -> &'static str {
     if os == Os::Windows { ".exe" } else { "" }
 }
 
-/// A tool the search found and ran.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Found {
     /// Its name without `.exe`: `pg_dump` for a Postgres set, `mysqldump`, `mariadb-dump`.
@@ -201,7 +200,6 @@ impl Found {
 /// The option a MariaDB program is told the certificate's fingerprint with.
 const SSL_FP: &str = "--ssl-fp";
 
-/// A search's result.
 #[derive(Clone, Debug, Default)]
 pub struct Search {
     /// Every candidate run, in search order.
