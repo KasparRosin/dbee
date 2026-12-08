@@ -2329,13 +2329,34 @@ mod tests {
                 crate::database_dialogs::DatabaseForm::new(&dialog, Some(dbee_config::DbKind::Postgres), ("Shop", "PostgreSQL 18.7"), "shop", None);
             app.view.sent_database = Some((job, Box::new(form)));
             let e = EngineError::Db { code, message: "m".into(), data };
-            app.outcome("database.export", json!({ "connection": 1, "path": "/tmp/shop.dump" }), Origin::Menu, Some(job), Err(e));
+            app.outcome("database.export", json!({ "connection": 1, "database": "shop", "path": "/tmp/shop.dump" }), Origin::Menu, Some(job), Err(e));
             let notice = app.view.notices.back().unwrap_or_else(|| panic!("{code}: a notice"));
             let action = notice.action.as_ref().map(|a| (a.label.as_str(), a.command, a.params.clone()));
-            assert_eq!(action, Some(("Reopen", "database.export", json!({ "dialog": true, "connection": 1 }))), "{code}");
+            let reopen = json!({ "dialog": true, "connection": 1, "database": "shop" });
+            assert_eq!(action, Some(("Reopen", "database.export", reopen)), "{code}: the database the export named");
             assert_eq!(notice.on, Some(ConnectionId(1)), "{code}: on the export's connection");
             assert!(app.view.told_database.is_some(), "{code}: the form is kept for REOPEN");
         }
+    }
+
+    /// The form a late failure kept comes back for its own database only: Export database… asked
+    /// for another database of the same connection opens that database's form.
+    #[test]
+    fn a_kept_export_form_is_shown_for_its_own_database_only() {
+        let (mut h, _tx, home) = window_with_drivers(egui::vec2(1000.0, 700.0));
+        let file = Some(home.home.join("crm.sqlite"));
+        let config = dbee_config::ConnectionConfig { name: "Crm".into(), kind: dbee_config::DbKind::Sqlite, file, ..Default::default() };
+        let app = h.state_mut();
+        app.session.run_blocking("connection.open", json!({ "config": config, "createFile": true }), Duration::from_secs(30)).unwrap();
+        let connection = app.session.state().connections[0].id.0;
+        let kept = json!({ "connection": connection, "database": "shop", "suggested": "kept-shop.dump", "folder": home.home });
+        let form = crate::database_dialogs::DatabaseForm::new(&kept, Some(dbee_config::DbKind::Sqlite), ("Crm", "SQLite"), "shop", None);
+        app.view.told_database = Some(Box::new(form));
+        app.run("database.export", json!({ "dialog": true, "database": "crm" })).unwrap();
+        frame(&mut h);
+        frame(&mut h);
+        let file = h.state().tags.value("dialog-file").cloned().unwrap_or_default();
+        assert!(file.as_str().is_some_and(|f| f.contains("crm-") && !f.contains("kept-shop")), "crm's own form: {file}");
     }
 
     /// A new MySQL or MariaDB database is read into the tree of the connection the import ran
