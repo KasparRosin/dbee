@@ -960,12 +960,14 @@ fn batches(plan: &ImportPlan) -> tokio::sync::mpsc::Receiver<Result<Read, Import
     rx
 }
 
-/// The reader's next batch of the file; `None` at the end of the file.
+/// The reader's next batch of the file; `None` at the end of the file, which the reader says. A
+/// reader that stopped without saying it (its thread died) fails the import.
 async fn next_batch(rx: &mut tokio::sync::mpsc::Receiver<Result<Read, ImportFailed>>) -> Result<Option<Batch>, ImportFailed> {
     match rx.recv().await {
         Some(Ok(Read::Batch(b))) => Ok(Some(b)),
-        Some(Ok(Read::End)) | None => Ok(None),
+        Some(Ok(Read::End)) => Ok(None),
         Some(Err(e)) => Err(e),
+        None => Err(ImportFailed::Db(DbError::Other("the file was not read to its end: dbee's reader of it stopped".into()))),
     }
 }
 
