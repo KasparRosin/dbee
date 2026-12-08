@@ -404,8 +404,8 @@ mod tests {
         Ok((args.iter().map(|a| (*a).to_owned()).collect(), note))
     }
 
-    use ToolFamily::{Mariadb, Mysql};
-    use Via::{Direct, Ssh};
+    use super::Via::{Direct, Ssh};
+    use crate::tools::ToolFamily::{Mariadb, Mysql};
 
     /// Row 1: `disable`, and `prefer` when the browse connection got no TLS: no TLS. A CA file set
     /// changes nothing. MySQL's tool may ask for the server's RSA key where dbee's driver would
