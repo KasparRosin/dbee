@@ -175,13 +175,7 @@ pub(crate) fn draw(ctx: &egui::Context, out: &Output, tags: &mut Tags) -> Act {
         })
         .buttons([Button::outline("Copy all", "dialog-copy-all"), Button::outline("Close", "dialog-cancel")])
         .show(ctx);
-    if let Some(r) = &shown.text {
-        tags.tag_value_as("dialog-text", r, text.to_string(), true);
-    }
-    for (button, r) in &shown.buttons {
-        tags.tag_value_as(button.tag, r, button.label, button.enabled);
-    }
-    match shown.pressed {
+    match crate::dialogs::tagged(tags, &shown, &text) {
         Some(0) => Act::Copy(out.all()),
         Some(_) => Act::Close,
         None => Act::None,

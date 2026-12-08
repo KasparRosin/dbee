@@ -562,6 +562,79 @@ fn a_file_read_again_with_other_names_takes_the_new_names() {
     assert_eq!((ui.value("newtable-col-name-0"), ui.value("newtable-col-name-1")), (json!("x"), json!("y")), "the new file's names");
 }
 
+/// The import page into `made` with `note` matched by hand to the file's `label`, UPDATE
+/// chosen, then the file rewritten as `text` and IMPORT pressed: the engine refuses the changed
+/// file and the page reads it again.
+fn changed_after_a_hand_match(db: &'static dbee_testkit::TestDb, t: &TestTarget, made: &Made<'_>, text: &str) -> Ui {
+    let mut ui = page_into(db, t, made, PRICES);
+    let note = from(&mut ui, "note");
+    ui.click(&note);
+    ui.frame();
+    ui.click(&format!("{note}-file-3"));
+    ui.until("the draft with `label`", |ui| {
+        ui.document()["import"]["draft"]["applied"][4]["from"] == json!(3) && ui.document()["import"]["previewing"].is_null()
+    });
+    ui.frame();
+    ui.click("import-same-key-update");
+    ui.frame();
+    std::fs::write(ui.home.home.join(format!("{}.csv", made.name)), text).unwrap();
+    assert!(enabled(&mut ui, "import-run"), "IMPORT on for the file as previewed");
+    ui.click("import-run");
+    ui
+}
+
+/// Unarmed on pg14: an existing table's file rewritten after its preview with the same header and
+/// another row, then IMPORT: the page reads it again and keeps `note` matched by hand to
+/// `label`, and IMPORT pressed again stores `label`'s values, not NULL.
+#[test]
+fn a_file_changed_with_the_same_header_keeps_the_hand_made_matching() {
+    let db = dbee_testkit::require_testdb!();
+    let t = families(db).remove(0);
+    let made = prices_table(&t);
+    let mut ui = changed_after_a_hand_match(db, &t, &made, &format!("{PRICES}20.03.2026;4,10;3;decaf;Cocoa\n"));
+    ui.until("the changed file read again", |ui| {
+        let d = ui.document();
+        d["import"]["previewing"].is_null() && ui.tag("import-facts").is_some_and(|f| f["value"] == json!("3 rows  5 columns"))
+    });
+    for _ in 0..3 {
+        ui.frame();
+    }
+    ui.until("the matching made by hand again", |ui| {
+        ui.document()["import"]["previewing"].is_null() && ui.document()["import"]["draft"]["applied"][4]["from"] == json!(3)
+    });
+    ui.frame();
+    let note = from(&mut ui, "note");
+    assert_eq!(ui.value(&note)["from"], json!("label"), "`note` still from `label`");
+    ui.click("import-same-key-update");
+    ui.frame();
+    ui.click("import-run");
+    ui.until("the page closed", |ui| import_tabs(ui).is_empty());
+    drop(ui);
+    let notes = t.sql(&format!("SELECT id, note FROM {} ORDER BY id", made.qualified())).unwrap();
+    assert_eq!(notes, "1|house blend\n2|green\n3|decaf\n", "`label`'s values in `note`");
+}
+
+/// Unarmed on pg14: an existing table's file rewritten after its preview with another header,
+/// then IMPORT: the page reads it again, matches its columns afresh, and its band says so.
+#[test]
+fn a_file_changed_with_another_header_says_its_columns_were_matched_again() {
+    let db = dbee_testkit::require_testdb!();
+    let t = families(db).remove(0);
+    let made = prices_table(&t);
+    let mut ui = changed_after_a_hand_match(db, &t, &made, "valid_from;price;id;remark;product\n01.03.2026;3,50;1;house blend;Coffee\n");
+    ui.until("the changed file read again", |ui| {
+        ui.document()["import"]["previewing"].is_null() && ui.document()["import"]["draft"]["fileColumns"][3]["name"] == json!("remark")
+    });
+    for _ in 0..3 {
+        ui.frame();
+    }
+    assert_eq!(
+        ui.value("import-band"),
+        json!({ "heading": "Nothing was imported", "message": "The file changed since it was previewed: its columns were matched again. Check them, then import." }),
+        "the band says the columns were matched again"
+    );
+}
+
 /// The `index` of each column of the draft's new table.
 fn indexes(ui: &mut Ui) -> Vec<Json> {
     let columns = ui.document()["import"]["draft"]["newTable"]["columns"].clone();

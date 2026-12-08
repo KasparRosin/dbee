@@ -22,6 +22,8 @@
 //! `dialog-choose`, `dialog-file-facts` (value: the line, or `reading`), `dialog-older-target`, `dialog-trust`,
 //! `dialog-into` (value `new`, `replace` or null) and `dialog-into-new`, `dialog-into-replace`,
 //! `dialog-name`, `dialog-target-file`, `dialog-replace-sentence`, `dialog-replace-kept`,
+//! `dialog-replace-gone-<kind>` (a whole replace: what goes with its tables, the engine's words;
+//! the kinds as `GONE` tags them, `dialog-replace-gone-other`, `dialog-replace-gone-more`),
 //! `dialog-tables-*`, `dialog-tables-unread` (an archive whose table list dbee can't read),
 //! `dialog-replace-unavailable` (MySQL and MariaDB: REPLACE is not offered yet),
 //! `dialog-keep-owners`, the tool's ids as Export Database… has them,
@@ -599,7 +601,7 @@ pub(crate) fn tables_unread(facts: &Json) -> bool {
 }
 
 /// `1 table`, `48 tables`.
-fn count(n: u64, one: &str, many: &str) -> String {
+pub(crate) fn count(n: u64, one: &str, many: &str) -> String {
     if n == 1 { format!("1 {one}") } else { format!("{} {many}", thousands(n)) }
 }
 
@@ -861,10 +863,55 @@ fn whole_lines(facts: &Json) -> Vec<(&'static str, Words, bool)> {
     for (tag, words, listed, whole) in &on_now {
         lines.push((*tag, named_on(words, listed, *whole), false));
     }
+    lines.extend(gone_lines(r).into_iter().map(|(tag, words)| (tag, words, false)));
     if let Some(refused) = refused_line(facts) {
         lines.push(("dialog-replace-refused", refused, true));
     }
     lines.extend(blocked);
+    lines
+}
+
+/// The kinds of what a whole replace's `DROP` takes along (`replaces.gone`), in the order the
+/// confirmation says them, each with its line's tag; a kind not among them goes on the last line.
+const GONE: [(&str, &str); 9] = [
+    ("constraint", "dialog-replace-gone-constraints"),
+    ("trigger", "dialog-replace-gone-triggers"),
+    ("rule", "dialog-replace-gone-rules"),
+    ("policy", "dialog-replace-gone-policies"),
+    ("comment", "dialog-replace-gone-comments"),
+    ("column comment", "dialog-replace-gone-column-comments"),
+    ("row security", "dialog-replace-gone-row-security"),
+    ("forced row security", "dialog-replace-gone-forced-row-security"),
+    ("replica identity", "dialog-replace-gone-replica-identity"),
+];
+
+/// What goes with the tables a whole replace drops and the file does not make again, from
+/// `replaces.gone`: a line for each kind, each entry in the engine's words (`message`), and
+/// `…, and N more.` when `goneCount` is more than it listed.
+fn gone_lines(r: &Json) -> Vec<(&'static str, Words)> {
+    let listed = r["gone"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let said = |e: &Json| e["message"].as_str().map(str::trim).filter(|m| !m.is_empty()).map(str::to_owned);
+    let of_kind = |kind: Option<&str>| -> Vec<String> {
+        listed
+            .iter()
+            .filter(|e| match kind {
+                Some(k) => e["kind"] == k,
+                None => !GONE.iter().any(|(k, _)| e["kind"] == *k),
+            })
+            .filter_map(&said)
+            .collect()
+    };
+    let mut lines: Vec<(&'static str, Words)> = GONE
+        .iter()
+        .map(|(kind, tag)| (*tag, of_kind(Some(*kind))))
+        .chain([("dialog-replace-gone-other", of_kind(None))])
+        .filter(|(_, said)| !said.is_empty())
+        .map(|(tag, said)| (tag, Words::from(said.join(" "))))
+        .collect();
+    let more = r["goneCount"].as_u64().unwrap_or(0).saturating_sub(listed.len() as u64);
+    if more > 0 {
+        lines.push(("dialog-replace-gone-more", Words::from(format!("…, and {} more.", thousands(more)))));
+    }
     lines
 }
 
@@ -1533,16 +1580,21 @@ fn view_from_sentence(ui: &egui::Ui, form: &mut ImportForm, said: egui::Rect) {
 
 /// Page Down and Page Up through `parts` of the view of `ui` a part at a time: Page Down puts the
 /// first part cut by the view's bottom edge at its top, Page Up puts the last part cut by its top
-/// edge at its bottom, each with `gap` beyond it, so every part that fits the view is whole in it
-/// on some page. A part taller than the view, or none cut, leaves the key to the view around.
+/// edge at its bottom, each with `gap` beyond it, or half the room the part leaves in the view
+/// when that is less, so every part no taller than the view is whole in it on some page. A part
+/// taller than the view, or none cut, leaves the key to the view around.
 fn page_by_parts(ui: &egui::Ui, parts: &[egui::Rect], gap: f32) {
     if ui.is_sizing_pass() || egui::Popup::is_any_open(ui.ctx()) {
         return;
     }
     let view = ui.clip_rect();
-    // egui rounds a part's edges to fractions of a point: one exactly as tall as the view less
-    // the gap can come out a little taller, and is still whole in view to within a pixel.
-    let fits = |p: &&egui::Rect| p.height() >= 1.0 && p.height() + gap <= view.height() + PIXEL;
+    // egui rounds each edge of a part to a 32nd of a point, so a part laid out exactly as tall
+    // as the view can measure up to that much taller: it still fits.
+    let fits = |p: &&egui::Rect| p.height() >= 1.0 && p.height() <= view.height() + egui::emath::GUI_ROUNDING;
+    // egui scrolls to whole pixels: a part nearly as tall as the view, paged to with the whole
+    // gap beyond it, could end past the other edge by more than a pixel. Half the room on each
+    // side leaves it at most half a pixel past either edge.
+    let beyond = |p: &egui::Rect| gap.min((view.height() - p.height()) / 2.0).max(0.0);
     // A part that ends within a pixel of the edge is whole in view: paging to it again would
     // leave the view where it is, and Page Down would never get past it.
     let down = parts.iter().filter(fits).find(|p| p.top() > view.top() && p.bottom() > view.bottom() + PIXEL);
@@ -1550,13 +1602,13 @@ fn page_by_parts(ui: &egui::Ui, parts: &[egui::Rect], gap: f32) {
     if let Some(p) = down
         && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::PageDown))
     {
-        let top = egui::Rect::from_x_y_ranges(p.x_range(), (p.top() - gap)..=p.top());
+        let top = egui::Rect::from_x_y_ranges(p.x_range(), (p.top() - beyond(p))..=p.top());
         ui.scroll_to_rect_animation(top, Some(egui::Align::TOP), egui::style::ScrollAnimation::none());
     }
     if let Some(p) = up
         && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::PageUp))
     {
-        let bottom = egui::Rect::from_x_y_ranges(p.x_range(), p.bottom()..=(p.bottom() + gap));
+        let bottom = egui::Rect::from_x_y_ranges(p.x_range(), p.bottom()..=(p.bottom() + beyond(p)));
         ui.scroll_to_rect_animation(bottom, Some(egui::Align::BOTTOM), egui::style::ScrollAnimation::none());
     }
 }
@@ -1564,10 +1616,12 @@ fn page_by_parts(ui: &egui::Ui, parts: &[egui::Rect], gap: f32) {
 /// Credits each of `parts` of the confirmation on the screen that is whole in view now, and each
 /// of `more` (rows of a list in its own view) that is seen now, for the answer it shows; once
 /// every one has been, REPLACE may act on that answer. A new answer, or another choice on the
-/// screen, starts over.
+/// screen, starts over. While a list or menu is open over the dialog, which may hide any of them,
+/// none is credited.
 fn credit(ui: &egui::Ui, form: &mut ImportForm, parts: &[egui::Rect], more: &[bool]) {
     let now = form.shown();
-    let seen_now: Vec<bool> = parts.iter().map(|p| seen(ui, *p)).chain(more.iter().copied()).collect();
+    let covered = egui::Popup::is_any_open(ui.ctx());
+    let seen_now: Vec<bool> = parts.iter().map(|p| seen(ui, *p)).chain(more.iter().copied()).map(|s| s && !covered).collect();
     let was = form.parts_seen.take();
     form.parts_seen = now.clone().map(|now| match was {
         Some((was, before)) if was == now && before.len() == seen_now.len() => (now, before.iter().zip(&seen_now).map(|(a, b)| *a || *b).collect()),
@@ -1616,6 +1670,48 @@ mod tests {
         assert!(owners_hover(true, true, true).ends_with(OWNERS_REPLACE));
         assert_eq!(owners_hover(true, false, false), OWNERS_PG);
         assert_eq!(owners_hover(false, false, true), OWNERS_NONE);
+    }
+
+    /// A whole dump's `replaces.gone`: every entry the engine listed, of every kind, is said in
+    /// the engine's words, a line for each kind in a fixed order, and what it did not list is
+    /// counted on a line after them.
+    #[test]
+    fn a_whole_replace_says_everything_that_goes_with_its_tables_in_the_engines_words() {
+        let words = |what: &str| format!("{what} goes with the table, and the file does not make it again.");
+        let gone = |kind: &str, what: &str| json!({ "kind": kind, "table": "sc.p", "name": null, "makeAgain": null, "message": words(what) });
+        let mut f = plain();
+        let listed = [
+            gone("row security", "Row-level security on sc.p"),
+            gone("constraint", "The constraint p_n_check on sc.p"),
+            gone("comment", "The comment on sc.p"),
+            gone("constraint", "The constraint p_q_key on sc.p"),
+            gone("column comment", "The comment on the column sc.p.n"),
+        ];
+        f["replaces"] = json!({ "schema": "", "objects": ["sc.p"], "existed": ["sc.p"], "refused": [], "token": "0123456789abcdef" });
+        f["replaces"]["gone"] = json!(listed);
+        f["replaces"]["goneCount"] = json!(5);
+        let said = |f: &Json| -> Vec<(&str, String)> {
+            whole_lines(f).into_iter().filter(|(t, ..)| t.starts_with("dialog-replace-gone")).map(|(t, w, _)| (t, w.to_string())).collect()
+        };
+        let both = format!("{} {}", words("The constraint p_n_check on sc.p"), words("The constraint p_q_key on sc.p"));
+        assert_eq!(
+            said(&f),
+            [
+                ("dialog-replace-gone-constraints", both),
+                ("dialog-replace-gone-comments", words("The comment on sc.p")),
+                ("dialog-replace-gone-column-comments", words("The comment on the column sc.p.n")),
+                ("dialog-replace-gone-row-security", words("Row-level security on sc.p")),
+            ]
+        );
+        assert!(whole_lines(&f).iter().all(|(.., danger)| !danger), "nothing of it stops REPLACE");
+        // 100 listed of 101: the one not listed is counted.
+        let many: Vec<Json> = (0..100).map(|i| gone("constraint", &format!("The constraint c{i} on sc.p"))).collect();
+        f["replaces"]["gone"] = json!(many);
+        f["replaces"]["goneCount"] = json!(101);
+        let lines = said(&f);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[0].1.starts_with(&words("The constraint c0 on sc.p")) && lines[0].1.ends_with(&words("The constraint c99 on sc.p")));
+        assert_eq!(lines[1], ("dialog-replace-gone-more", "…, and 1 more.".to_owned()));
     }
 
     /// A whole dump's `replaces`: what is made again, what is new, what loses its owner and
@@ -2024,16 +2120,21 @@ mod tests {
     }
 
     /// Frames of a body whose view is `view` high, over parts `heights` high under a block
-    /// `above` high, each part a field's gap below the one before, Page Down pressed in every
-    /// other frame: which parts have been whole in view.
-    fn paged(view: f32, above: f32, heights: &[f32], presses: usize) -> Vec<bool> {
+    /// `above` high, each part a field's gap below the one before, at `ppp` pixels per point,
+    /// `key` pressed in every other frame, from the top for Page Down and from the end for Page
+    /// Up: which parts have been whole in view, and how far past the view's edges the part a key
+    /// paged to lay at most in the frame right after the key, before anything asks whether it
+    /// is seen.
+    fn paged(view: f32, above: f32, heights: &[f32], presses: usize, key: egui::Key, ppp: f32) -> (Vec<bool>, f32) {
         let ctx = egui::Context::default();
         let mut ever = vec![false; heights.len()];
+        let mut landed = 0.0f32;
+        let mut pressed_at = None;
         for f in 0..2 * presses + 2 {
             let mut input =
                 egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(640.0, 2000.0))), ..Default::default() };
+            input.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(ppp);
             if f % 2 == 1 {
-                let key = egui::Key::PageDown;
                 input.events.push(egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE });
             }
             let mut out = ctx.run_ui(input, |ui| {
@@ -2041,7 +2142,11 @@ mod tests {
                 // shown in off a part it scrolls to the view's edge, and the body sets it to none
                 // there. Set inside the scroll area's closure it would reach only its content.
                 ui.spacing_mut().item_spacing.y = 0.0;
-                egui::ScrollArea::vertical().max_height(view).auto_shrink(false).show(ui, |ui| {
+                let mut area = egui::ScrollArea::vertical().max_height(view).auto_shrink(false);
+                if f == 0 && key == egui::Key::PageUp {
+                    area = area.vertical_scroll_offset(1.0e5);
+                }
+                area.show(ui, |ui| {
                     ui.allocate_exact_size(egui::vec2(100.0, above), egui::Sense::hover());
                     let mut parts = Vec::new();
                     for h in heights {
@@ -2049,6 +2154,24 @@ mod tests {
                         parts.push(ui.allocate_exact_size(egui::vec2(100.0, *h), egui::Sense::hover()).0);
                     }
                     ui.allocate_exact_size(egui::vec2(100.0, 300.0), egui::Sense::hover());
+                    let clip = ui.clip_rect();
+                    // The part a key paged to is the first whose top is at the view's top for
+                    // Page Down, the last whose bottom is at its bottom for Page Up.
+                    if let Some(top) = pressed_at.take()
+                        && top != parts[0].top()
+                    {
+                        let to = if key == egui::Key::PageDown {
+                            parts.iter().find(|p| p.top() >= clip.top() - PIXEL)
+                        } else {
+                            parts.iter().rev().find(|p| p.bottom() <= clip.bottom() + PIXEL)
+                        };
+                        if let Some(p) = to {
+                            landed = landed.max((clip.top() - p.top()).max(p.bottom() - clip.bottom()));
+                        }
+                    }
+                    if f % 2 == 1 {
+                        pressed_at = Some(parts[0].top());
+                    }
                     page_by_parts(ui, &parts, FIELD_GAP);
                     for (e, p) in ever.iter_mut().zip(&parts) {
                         *e |= seen(ui, *p);
@@ -2057,16 +2180,64 @@ mod tests {
             });
             out.textures_delta.clear();
         }
-        ever
+        (ever, landed)
     }
 
     /// Page Down brings each part whole into view, also one exactly as tall as the view less a
     /// field's gap, and on fractional heights, where egui rounds the scroll to whole pixels.
     #[test]
     fn page_down_shows_a_part_exactly_as_tall_as_the_view_less_a_gap() {
-        assert_eq!(paged(200.0, 150.0, &[40.0, 200.0 - FIELD_GAP, 40.0], 6), [true, true, true]);
-        assert_eq!(paged(199.6, 150.3, &[40.3, 199.6 - FIELD_GAP, 40.7], 6), [true, true, true]);
-        assert_eq!(paged(335.4, 93.4, &[20.6, 335.4 - FIELD_GAP, 17.3], 6), [true, true, true]);
+        let down = |view, above, heights: &[f32]| paged(view, above, heights, 6, egui::Key::PageDown, 1.0).0;
+        assert_eq!(down(200.0, 150.0, &[40.0, 200.0 - FIELD_GAP, 40.0]), [true, true, true]);
+        assert_eq!(down(199.6, 150.3, &[40.3, 199.6 - FIELD_GAP, 40.7]), [true, true, true]);
+        assert_eq!(down(335.4, 93.4, &[20.6, 335.4 - FIELD_GAP, 17.3]), [true, true, true]);
+    }
+
+    /// Every case of [`paging_never_steps_past_a_part_no_taller_than_the_view`] that `key`, at
+    /// `ppp` pixels per point, gets wrong: a part no taller than the view never seen, or a part
+    /// it paged to landing more than half a pixel and egui's rounding of the part's edges past
+    /// the view's edges.
+    fn paging_wrong(key: egui::Key, ppp: f32) -> Vec<String> {
+        let mut wrong = Vec::new();
+        for view in [200.0f32, 199.6, 335.4, 120.0] {
+            for above in [150.0f32, 93.4, 0.3, 411.7] {
+                for d in [-1.0f32, -0.5, -0.03, 0.0, 0.03, 0.4, 0.9, 1.0, FIELD_GAP / 2.0, FIELD_GAP] {
+                    let mid = view - FIELD_GAP + d;
+                    let (ever, landed) = paged(view, above, &[40.3, mid, 40.7, view - FIELD_GAP, 17.3], 12, key, ppp);
+                    if !ever.iter().all(|e| *e) || landed > 0.5 / ppp + 2.0 * egui::emath::GUI_ROUNDING + 0.001 {
+                        wrong.push(format!("{key:?} at {ppp} view {view} above {above} part {mid}: seen {ever:?}, landed {landed} past an edge"));
+                    }
+                }
+            }
+        }
+        wrong
+    }
+
+    /// Page Down and Page Up bring every part no taller than the view whole into view, also one
+    /// exactly as tall as the view and one taller than the view less a field's gap, on whole and
+    /// fractional heights, offsets and pixel sizes, and go on to the parts after it; each lands
+    /// the part it pages to within half a pixel of the view's edges.
+    #[test]
+    fn paging_never_steps_past_a_part_no_taller_than_the_view() {
+        let mut wrong = Vec::new();
+        for key in [egui::Key::PageDown, egui::Key::PageUp] {
+            for ppp in [1.0f32, 1.25] {
+                wrong.extend(paging_wrong(key, ppp));
+            }
+        }
+        assert!(wrong.is_empty(), "{} cases:\n{}", wrong.len(), wrong.join("\n"));
+    }
+
+    /// A part taller than the view by more than two pixels is never counted seen, however often
+    /// Page Down is pressed, and Page Down gets past it to the part after it.
+    #[test]
+    fn page_down_never_counts_a_part_taller_than_the_view_seen_and_gets_past_it() {
+        for view in [200.0f32, 199.6, 335.4] {
+            for extra in [2.5f32, 3.0, 10.0, 80.0] {
+                let (ever, _) = paged(view, 150.0, &[40.0, view + extra, 40.0], 16, egui::Key::PageDown, 1.0);
+                assert_eq!(ever, [true, false, true], "view {view}: a part {extra} taller");
+            }
+        }
     }
 
     /// A replace of rows that other tables' foreign keys refuse says so in the import's words,

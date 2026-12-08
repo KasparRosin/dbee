@@ -121,6 +121,33 @@ fn the_page_shows_the_draft_and_waits_for_the_same_key_answer() {
     assert!(enabled(&mut ui, "import-run"));
 }
 
+/// IMPORT into a table whose key the file feeds is off until STOP, UPDATE or SKIP is chosen, and
+/// the page says so in words on the screen, whole, apart from the note line's other words, at
+/// 1280 × 800 and at 640 × 420; once one is chosen the words go.
+#[test]
+fn import_off_for_the_same_key_answer_says_why_on_the_page() {
+    const KEY_WHY: &str = "To import, choose STOP, UPDATE or SKIP below.";
+    let db = dbee_testkit::require_testdb!();
+    for size in [egui::vec2(1280.0, 800.0), egui::vec2(640.0, 420.0)] {
+        let mut ui = page_in(db, "table", size);
+        assert!(!enabled(&mut ui, "import-run"), "{size:?}: IMPORT off until answered");
+        assert_eq!(ui.value("import-why"), json!(KEY_WHY), "{size:?}");
+        let why = ui.drawn("import-why");
+        assert!(why.left() >= 0.0 && why.right() <= size.x && why.top() >= 0.0 && why.bottom() <= size.y, "{size:?}: in view: {why:?}");
+        if ui.tag("import-note").is_some() {
+            assert!(!why.intersects(ui.drawn("import-note")), "{size:?}: apart from the note");
+        }
+        // On one line where the page is wide enough; in the smallest window the words may wrap once.
+        let most = if size.x >= 1280.0 { 1 } else { 2 };
+        let rows = ui.texts().iter().find(|(_, g)| g.text() == KEY_WHY).map(|(_, g)| g.rows.len());
+        assert!(rows.is_some_and(|n| n <= most), "{size:?}: on at most {most} line(s): {rows:?}");
+        ui.click("import-same-key-skip");
+        ui.frame();
+        assert!(enabled(&mut ui, "import-run"), "{size:?}");
+        assert!(ui.tag("import-why").is_none(), "{size:?}: the words go once answered");
+    }
+}
+
 /// A FROM changed by hand sends the whole matching with indexes: the new draft has it, the page
 /// shows MATCH BY NAME, one file column may feed two table columns, and MATCH BY NAME goes back.
 #[test]
@@ -292,7 +319,13 @@ fn what_stops_the_import_is_in_view_in_the_small_window() {
 
 /// The import page at 640 × 420 on `shop.orders`, a file read through the armed preview `preview`.
 fn small_page(db: &dbee_testkit::TestDb, preview: &str) -> Ui {
-    let mut ui = Ui::connected_in(db, egui::vec2(640.0, 420.0));
+    page_in(db, preview, egui::vec2(640.0, 420.0))
+}
+
+/// The import page in a window of `size` on `shop.orders`, a file read through the armed preview
+/// `preview`.
+fn page_in(db: &dbee_testkit::TestDb, preview: &str, size: egui::Vec2) -> Ui {
+    let mut ui = Ui::connected_in(db, size);
     ui.open("shop", "orders");
     ui.until("the page", |ui| ui.table()["loading"].is_null());
     ui.execute("test.fakeTransfer", json!({ "preview": preview }));

@@ -81,11 +81,6 @@ pub(crate) fn file_menu(state: &State, commands: &mut [CommandInfo]) {
     }
 }
 
-/// The command that cancels a transfer of this kind.
-pub(crate) fn cancel_command(export: bool) -> &'static str {
-    if export { "export.cancel" } else { "import.cancel" }
-}
-
 /// A database export's database and the tool it runs, as its hover names them:
 /// `shop`, `pg_dump 18.7`.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -127,7 +122,7 @@ pub(crate) fn activity(t: &Transfer, whole: Option<&Whole>, elapsed: Duration) -
         sentence: hover(t, whole, object.as_deref(), Some(p.rows.load(Ordering::Relaxed)), p.total(), share),
         step_hover: String::new(),
     };
-    let cancel = (step != Some(Step::Undoing)).then(|| cancel_command(export));
+    let cancel = (step != Some(Step::Undoing)).then_some(if export { "export.cancel" } else { "import.cancel" });
     (if export { Activity::Exporting(shown) } else { Activity::Importing(shown) }, cancel)
 }
 
@@ -312,7 +307,7 @@ fn import_ended(params: &Json, result: &Result<Json, EngineError>, database: &st
                 (_, _, Some(made)) => Words::from("Imported into the new database ").name(made).plain("."),
                 _ => Words::from("Imported ").name(file.as_str()).plain("."),
             };
-            Some(warned(Notice::new(Kind::Success, text), done))
+            Some(warned(Notice::new(Kind::Success, left_out(text, &done["pickLeftOut"])), done))
         }
         Err(e) if e.code() == "cancelled" => None,
         Err(e) => {
@@ -349,6 +344,33 @@ fn statement_details(code: &str, data: &Json, file: &str, text: &str) -> Option<
     };
     Some(json!({ "title": "The import failed", "text": text, "line": data["line"], "file": file, "statement": statement,
                  "serverError": server_error, "whatToDo": what_to_do }))
+}
+
+/// `text`, then what tables picked from an archive left out (`pickLeftOut`: `{count, listed:
+/// [{kind, schema, name, why}]}`): ` 2 left out: foreign key public.a_b_fkey (it needs …), and 1
+/// more.`; `text` alone when it left out nothing.
+fn left_out(text: Words, left: &Json) -> Words {
+    let count = left["count"].as_u64().unwrap_or(0);
+    let listed = left["listed"].as_array().map(Vec::as_slice).unwrap_or_default();
+    if count == 0 && listed.is_empty() {
+        return text;
+    }
+    let count = count.max(listed.len() as u64);
+    if listed.is_empty() {
+        return text.plain(format!(" {} left out.", thousands(count)));
+    }
+    let mut w = text.plain(format!(" {} left out: ", thousands(count)));
+    for (i, l) in listed.iter().enumerate() {
+        let name = format!("{}.{}", l["schema"].as_str().unwrap_or_default(), l["name"].as_str().unwrap_or_default());
+        w = w.plain(format!("{}{} ", if i > 0 { ", " } else { "" }, l["kind"].as_str().unwrap_or("object"))).name(name);
+        if let Some(why) = l["why"].as_str().map(str::trim).filter(|w| !w.is_empty()) {
+            w = w.plain(format!(" ({why})"));
+        }
+    }
+    match count - listed.len() as u64 {
+        0 => w.plain("."),
+        more => w.plain(format!(", and {} more.", thousands(more))),
+    }
 }
 
 /// `: 12 objects dropped and made again, 2 made new.` from a whole replace's `replaced`: `objects`,
@@ -1063,6 +1085,28 @@ mod tests {
         assert_eq!(new.text.to_string(), "Imported into the new database shop_new.");
         let file = imported(false, Ok(json!({ "into": "new", "file": "/tmp/shop-import.sqlite", "replaced": null }))).unwrap();
         assert_eq!(file.text.to_string(), "Imported into the new file shop-import.sqlite.");
+    }
+
+    /// Tables picked from an archive into a new database: the notice names what the engine left
+    /// out (`pickLeftOut`), each entry's kind, name and why, and counts what it did not list.
+    #[test]
+    fn a_pick_into_a_new_database_names_what_it_left_out() {
+        let why = "it needs the table public.customers, which is not picked";
+        let policy = json!({ "kind": "policy", "schema": "public", "name": "orders by_customer", "why": why });
+        let one = json!({ "into": "new", "database": "shop_new", "replaced": null, "pickLeftOut": { "count": 1, "listed": [policy] } });
+        assert_eq!(
+            imported(false, Ok(one)).unwrap().text.to_string(),
+            format!("Imported into the new database shop_new. 1 left out: policy public.orders by_customer ({why}).")
+        );
+        let three = json!({ "into": "new", "database": "shop_new", "replaced": null, "pickLeftOut": { "count": 3, "listed": [
+            { "kind": "foreign key", "schema": "public", "name": "a_b_fkey", "why": "it needs the table public.b, which is not picked" },
+            { "kind": "view", "schema": "public", "name": "a_v", "why": "only the picked tables are imported" }] } });
+        assert_eq!(
+            imported(false, Ok(three)).unwrap().text.to_string(),
+            "Imported into the new database shop_new. 3 left out: foreign key public.a_b_fkey (it needs the table public.b, which is not picked), view public.a_v (only the picked tables are imported), and 1 more."
+        );
+        let none = json!({ "into": "new", "database": "shop_new", "replaced": null, "pickLeftOut": { "count": 0, "listed": [] } });
+        assert_eq!(imported(false, Ok(none)).unwrap().text.to_string(), "Imported into the new database shop_new.");
     }
 
     /// DETAILS shows only when the tool ran: it carries the toast's line, the command and the

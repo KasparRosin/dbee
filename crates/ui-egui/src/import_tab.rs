@@ -24,7 +24,8 @@
 //! file that is not UTF-8 waits for a choice) and, while its list is open, `import-encoding-<param>`,
 //! `import-delimiter` (and, while its list is open, `import-delimiter-<n>` for the n-th of Comma,
 //! Semicolon, Tab, Bar), `import-decimal`, `import-dates` (values: the param), `import-note` (value:
-//! the line), `import-match-by-name`, `import-band` (value `{heading, message}`), `import-grid`
+//! the line), `import-why` (value: why IMPORT waits for the same-key answer, beside the note),
+//! `import-match-by-name`, `import-band` (value `{heading, message}`), `import-grid`
 //! (value `{rows, columns, dimmed}`), `import-from-<n>` for the table's n-th column (value `{table,
 //! from, index, generated, needsValue}`) and, while its list is open, `import-from-<n>-file-<file
 //! index>` and `import-from-<n>-default`, `import-cell-<row>-<column>` (value `{text, failed}`),
@@ -56,6 +57,7 @@ use crate::components::segmented::Segmented;
 use crate::components::toast::Kind;
 use crate::components::tooltip::Hint;
 use crate::connections::tilde;
+use crate::database_import::{and_list, count};
 use crate::picker::{self, Answer, Ask, Wanted};
 use crate::theme::size::{BAR_H, BUTTON_GAP, FILTER_BAR_PAD_X, GRID_CELL_PAD_X, GRID_HEADER_GAP, GRID_HEADER_H, ROW_H};
 use crate::theme::{self, Text, Words};
@@ -105,6 +107,8 @@ const ENCODING_WORDS: [(&str, &str); 6] = [
 ];
 const ENCODING_W: f32 = 200.0;
 const SAME_KEY: [(Option<&str>, &str); 3] = [(Some("stop"), "Stop"), (Some("update"), "Update"), (Some("skip"), "Skip")];
+/// Why IMPORT is off while the same-key choice has no answer, on the page's note line.
+const KEY_WHY: &str = "To import, choose STOP, UPDATE or SKIP below.";
 const SAME_KEY_HOVERS: [&str; 3] =
     ["Nothing is written; dbee names the row.", "The file's row replaces the table's.", "The table's row stays; the file's is left out."];
 
@@ -127,6 +131,10 @@ pub(crate) struct Page {
     /// The file's column names the NAMEs were typed for: a read that finds other names in the
     /// file (rewritten, or read with another delimiter or encoding) starts again on the engine's.
     names_from: Vec<String>,
+    /// An import refused because its file changed since its preview, while the file is read
+    /// again: the draft it was sent for (its `seq`), that draft's file column names and the
+    /// `columns` matching it was sent with.
+    rematch: Option<(u64, Vec<String>, Json)>,
     /// The page has been drawn once with the pointer at rest: the keyboard was put on an empty FILE.
     focused: bool,
 }
@@ -179,21 +187,12 @@ pub(crate) struct Said {
 
 /// `a`, `` `a` and `b` ``, `` `a`, `b` and `c` ``.
 fn names(list: &[String]) -> String {
-    let quoted: Vec<String> = list.iter().map(|n| format!("`{n}`")).collect();
-    match quoted.split_last() {
-        None => String::new(),
-        Some((last, [])) => last.clone(),
-        Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
-    }
+    and_list(&list.iter().map(|n| format!("`{n}`")).collect::<Vec<_>>())
 }
 
 /// A line of the page as drawn: each name in backticks in the data face, the backticks dropped.
 pub(crate) fn line_words(line: &str) -> Words {
     crate::app::warning_words(None, line)
-}
-
-fn count(n: u64, one: &str, many: &str) -> String {
-    if n == 1 { format!("1 {one}") } else { format!("{} {many}", thousands(n)) }
 }
 
 /// What the page says of `draft`, every word from its fields.
@@ -439,6 +438,9 @@ fn shows_encoding(found: &EncodingFound) -> bool {
 /// What the page asked for this frame.
 enum Asked {
     Preview(Json),
+    /// A preview that asks again for the matching an import refused for a changed file was
+    /// sent with: the band that says why stays.
+    Rematch(Json),
     Run(Json),
     Cancel,
     Close,
@@ -517,6 +519,22 @@ pub(crate) fn show(app: &mut DbeeApp, ui: &mut egui::Ui, id: TabId) -> bool {
                 s.off = Some("A column name can't be empty.".to_owned());
             }
         }
+        // The file read again after an import found it changed: when it names its columns as
+        // before, in the same order, the matching that import was sent with is asked for again;
+        // else the band says that its columns were matched afresh.
+        if let Some(d) = tab.draft.as_deref()
+            && let Some((_, header, columns)) = page.rematch.take_if(|(seq, ..)| d.seq != *seq)
+        {
+            if d.file_columns.iter().map(|c| &c.name).eq(header.iter()) {
+                let mut p = read_as(d);
+                p["tab"] = json!(id.0);
+                p["path"] = json!(d.path);
+                p["columns"] = columns;
+                asked.push(Asked::Rematch(p));
+            } else {
+                page.failed = Some(MATCHED_AGAIN.to_owned());
+            }
+        }
         // FILE names a file the draft is not of (typed, or its read refused): IMPORT would send
         // the draft's file, so it waits for FILE's file to be read.
         if let (Some(d), Some(s)) = (tab.draft.as_deref(), said.as_mut())
@@ -543,6 +561,8 @@ pub(crate) fn show(app: &mut DbeeApp, ui: &mut egui::Ui, id: TabId) -> bool {
         let page_h = split - body.top();
         let names = page.names.clone();
         let table_name = page.table.clone().unwrap_or_default();
+        // IMPORT waits for the same-key answer: the note line says so.
+        let key_why = matches!((said.as_ref().map(|s| &s.key), page.same_key), (Some(KeyLine::Choose(_)), None)).then_some(KEY_WHY);
         let base = |draft: &ImportDraft, said: &Said| {
             let mut p = read_as(draft);
             p["tab"] = json!(id.0);
@@ -671,7 +691,7 @@ pub(crate) fn show(app: &mut DbeeApp, ui: &mut egui::Ui, id: TabId) -> bool {
                 new_table_part(ui, id, draft, nt, page, busy || running, tags, &mut asked);
             }
             // ---- the note line, MATCH BY NAME at its right
-            if said.note.is_some() || said.match_by_name {
+            if said.note.is_some() || said.match_by_name || key_why.is_some() {
                 bar(ui, BAR_H, |ui| {
                     let by_name_w = if said.match_by_name { TextButton::new("Match by name").width(ui) + PAIR_GAP } else { 0.0 };
                     if let Some((line, danger)) = &said.note {
@@ -684,6 +704,18 @@ pub(crate) fn show(app: &mut DbeeApp, ui: &mut egui::Ui, id: TabId) -> bool {
                             })
                             .inner;
                         tags.tag_value("import-note", &r, line.as_str());
+                    }
+                    if let Some(why) = key_why {
+                        if said.note.is_some() {
+                            ui.add_space(PAIR_GAP);
+                        }
+                        let r = ui
+                            .scope(|ui| {
+                                ui.set_max_width((ui.available_width() - by_name_w).max(0.0));
+                                ui.add(egui::Label::new(Text::Small.rich(why).color(t.text_muted)).wrap())
+                            })
+                            .inner;
+                        tags.tag_value("import-why", &r, why);
                     }
                     if said.match_by_name {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -739,7 +771,11 @@ pub(crate) fn show(app: &mut DbeeApp, ui: &mut egui::Ui, id: TabId) -> bool {
                 if let Some(page) = app.view.imports.get_mut(&id) {
                     page.failed = None;
                     page.file_error = None;
+                    page.rematch = None;
                 }
+                let _ = app.start("import.preview", params, Origin::Menu);
+            }
+            Asked::Rematch(params) => {
                 let _ = app.start("import.preview", params, Origin::Menu);
             }
             Asked::Run(params) => {
@@ -1237,25 +1273,31 @@ pub(crate) fn ended(app: &mut DbeeApp, params: &Json, result: &Result<Json, Engi
     };
     let new = matches!(tab.into, ImportInto::NewTable { .. });
     match result {
-        Ok(done) if new => {
-            app.view.imports.remove(&id);
-            let _ = app.start("tab.close", json!({ "tab": id.0 }), Origin::Menu);
-            let _ = app.start("table.open", json!({ "schema": table.schema, "table": table.name, "connection": tab.connection.0 }), Origin::Menu);
-            let rows = count(done["rows"].as_u64().unwrap_or(0), "row", "rows");
-            let made = Words::from("Created ").name(format!("{}.{}", table.schema, table.name)).plain(format!(" with {rows}."));
-            app.post_afresh(crate::transfers::warned(Notice::new(Kind::Success, made), done));
-        }
         Ok(done) => {
             app.view.imports.remove(&id);
             let _ = app.start("tab.close", json!({ "tab": id.0 }), Origin::Menu);
             let _ = app.start("table.open", json!({ "schema": table.schema, "table": table.name, "connection": tab.connection.0 }), Origin::Menu);
-            let said = Notice::new(Kind::Success, imported(done, &table.name, params.get("sameKey").is_some()));
-            app.post_afresh(crate::transfers::warned(said, done));
+            let said = if new {
+                let rows = count(done["rows"].as_u64().unwrap_or(0), "row", "rows");
+                Words::from("Created ").name(format!("{}.{}", table.schema, table.name)).plain(format!(" with {rows}."))
+            } else {
+                imported(done, &table.name, params.get("sameKey").is_some())
+            };
+            app.post_afresh(crate::transfers::warned(Notice::new(Kind::Success, said), done));
         }
         Err(e) if e.code() == "cancelled" => {}
         Err(e) => {
             let reason = crate::app::reason(e);
-            app.view.imports.entry(id).or_default().failed = Some(said_once(&reason));
+            let page = app.view.imports.entry(id).or_default();
+            page.failed = Some(said_once(&reason));
+            // Into a table: the matching made for the file as previewed is kept when the file
+            // read again names its columns as before.
+            if e.code() == "fileChanged"
+                && !new
+                && let Some(d) = tab.draft.as_deref()
+            {
+                page.rematch = Some((d.seq, d.file_columns.iter().map(|c| c.name.clone()).collect(), params["columns"].clone()));
+            }
             // The file is no longer the one previewed: the page reads it again, its columns
             // matched, or suggested, again as for another delimiter, the band staying to say why
             // what the page shows changed.
@@ -1277,6 +1319,10 @@ pub(crate) fn ended(app: &mut DbeeApp, params: &Json, result: &Result<Json, Engi
     }
     true
 }
+
+/// The band's words when a file read again because it changed since its preview names other
+/// columns than before: the matching the page shows is not the one the user made.
+const MATCHED_AGAIN: &str = "The file changed since it was previewed: its columns were matched again. Check them, then import.";
 
 /// `params` for a preview that matches the file's columns to the table, or suggests a new
 /// table's, afresh: without the matching, the new table's columns and its added id that the page
