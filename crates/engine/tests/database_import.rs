@@ -1671,8 +1671,9 @@ fn pg_dump_18_and_14_files_with_their_own_restrict_load() {
 }
 
 /// Rows and a function body that hold what reads like psql's commands (`\restrict`,
-/// `\unrestrict`, `\!`) load as they were: pg_dump escapes them in COPY rows, and psql reads a
-/// function's body as SQL. No program runs.
+/// `\unrestrict`, `\!`) load as they were: pg_dump escapes them in COPY rows (in a table of one
+/// column such a row is a whole line that starts `\\restrict` or `\\unrestrict`), and psql reads
+/// a function's body as SQL. No program runs.
 #[test]
 fn restrict_lines_inside_copy_data_load_as_data() {
     require_testdb!();
@@ -1687,6 +1688,8 @@ fn restrict_lines_inside_copy_data_load_as_data() {
                 "INSERT INTO n VALUES (1, NULL), (2, E'\\\\unrestrict x'), (3, E'\\\\restrict abc'), (4, E'\\\\! touch {m}'), (5, E'line\\n\\\\unrestrict abc'), (6, chr(13) || 'estrict abc')"
             ),
             format!("CREATE FUNCTION f() RETURNS text LANGUAGE plpgsql AS $$ BEGIN RETURN ' \\! touch {m}'; END $$"),
+            "CREATE TABLE m (v text)".to_owned(),
+            "INSERT INTO m VALUES (E'\\\\restrict abc'), (E'\\\\unrestrict abc'), (NULL)".to_owned(),
         ];
         let (mut s, src, _gone) = source_database(server, &setup);
         let path = file(&s, "data.sql");
@@ -1695,6 +1698,10 @@ fn restrict_lines_inside_copy_data_load_as_data() {
         import(&mut s, json!({ "path": path, "name": name })).unwrap_or_else(|e| panic!("{}: {e} [{}] {}", server.name, e.code(), e.data()));
         let q = "SELECT string_agg(id || '=' || coalesce(md5(v), 'null'), ',' ORDER BY id) || '/' || md5(f()) FROM n";
         assert_eq!(psql_on(server, &name, q), psql_on(server, &src, q), "{}", server.name);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.lines().any(|l| l == "\\\\restrict abc") && text.lines().any(|l| l == "\\\\unrestrict abc"), "{}: {text}", server.name);
+        let q = "SELECT string_agg(coalesce(v, 'null'), ',' ORDER BY v NULLS LAST) FROM m";
+        assert_eq!(psql_on(server, &name, q), "\\restrict abc,\\unrestrict abc,null", "{}", server.name);
         assert!(!marker.exists(), "{}: a program ran", server.name);
     }
 }
