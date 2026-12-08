@@ -7,7 +7,7 @@
 //! |---|---|---|
 //! | Postgres | disable | `sslmode=disable` |
 //! | | prefer, browse got TLS | `sslmode=require`: libpq's `prefer` falls back to plain silently |
-//! | | prefer, browse got none | `sslmode=prefer` |
+//! | | prefer, browse got none | `sslmode=disable`: libpq's `prefer` would retry a failed TLS login on a second connection |
 //! | | require | `sslmode=require`, `sslrootcert=<ca>` when one is set (libpq then checks the chain) |
 //! | | verify-ca | `sslmode=verify-ca sslrootcert=<ca>` |
 //! | | verify-full | `sslmode=verify-full sslrootcert=<ca>`, without a CA `sslrootcert=system` on libpq 16 or newer, refused on older |
@@ -36,7 +36,7 @@
 //! without a CA file.
 //!
 //! Never produced, because they were measured to end up plain against a server without TLS: MySQL
-//! `PREFERRED`, libpq `prefer` after a browse connection with TLS. MariaDB's
+//! `PREFERRED`, libpq `prefer`. MariaDB's
 //! `--skip-ssl-verify-server-cert` may as well; it is given only where no certificate is checked,
 //! so whoever could strip TLS could as well answer it.
 //!
@@ -262,7 +262,7 @@ fn libpq(input: &TlsInput, mode: SslMode) -> Result<LibpqTls, TlsRefusal> {
         (Disable, _) => ("disable", Root::Unused),
         // `prefer` never checks a certificate, as dbee's own connection does not.
         (Prefer, Require) => ("require", Root::Unused),
-        (Prefer, _) => ("prefer", Root::Unused),
+        (Prefer, _) => ("disable", Root::Unused),
         (Require, _) => ("require", given()),
         (VerifyCa, _) => ("verify-ca", given()),
         (VerifyFull, _) => match (&input.ca, new) {

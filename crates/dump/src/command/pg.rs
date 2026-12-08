@@ -88,14 +88,11 @@ pub fn restore_progress(line: &str) -> Option<String> {
     Some(entry.replace('"', ""))
 }
 
-/// How many connections libpq opens through an SSH forward under `tls`: one, except under
-/// `prefer`, where a login over TLS that fails is tried once more without TLS. Measured with a
-/// counting relay in front of the forward: one connection under `require`, `verify-full` and
-/// `disable`, and for a successful `pg_dump` under `prefer`; two under `prefer` with a wrong
-/// password. Under `prefer` the second one only changes which error the tool reports.
-pub fn forward_accepts(tls: &LibpqTls) -> usize {
-    if tls.sslmode == "prefer" { 2 } else { 1 }
-}
+/// How many connections libpq opens through an SSH forward: one under every mode
+/// [`crate::tls::tls_plan`] gives it. Measured with a counting relay in front of the forward: one
+/// under `require`, `verify-full` and `disable`; `prefer`, which the plan never gives, opened two
+/// for a wrong password.
+pub const FORWARD_ACCEPTS: usize = 1;
 
 /// The conninfo string: `key='value'` pairs, each value quoted with `\` and `'` escaped.
 pub(crate) fn conninfo(run: &RunDir, target: &PgTarget<'_>, tls: &LibpqTls) -> Result<String, CommandError> {
@@ -173,15 +170,6 @@ mod tests {
             let args: Vec<String> = cmd.args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
             assert!(args.contains(&"--no-password".to_owned()), "{args:?}");
             assert!(cmd.env.iter().any(|(k, _)| k == "PGPASSFILE"), "{password:?}");
-        }
-    }
-
-    /// libpq connects once whenever its mode has TLS or none at all; only `prefer` retries
-    /// (without TLS, after a TLS login failed), so only it gets a second accept.
-    #[test]
-    fn forward_accepts_once_on_the_tls_path() {
-        for (mode, accepts) in [("disable", 1), ("prefer", 2), ("require", 1), ("verify-ca", 1), ("verify-full", 1)] {
-            assert_eq!(forward_accepts(&tls(mode, Root::Unused, true)), accepts, "{mode}");
         }
     }
 

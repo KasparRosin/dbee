@@ -22,7 +22,7 @@ use dbee_config::{ConnectionConfig, DbKind};
 use dbee_driver::transfer::{Progress, Step};
 use dbee_driver::{Purpose, QUERY_LIMITS};
 use dbee_dump::command::ToolCommand;
-use dbee_dump::command::pg::{PgTarget, connect, forward_accepts, psql_args, restore_args, restore_progress};
+use dbee_dump::command::pg::{FORWARD_ACCEPTS, PgTarget, connect, psql_args, restore_args, restore_progress};
 use dbee_dump::inspect::{self, Inspected, Kind};
 use dbee_dump::pick::Picked;
 use dbee_dump::restrict::{self, InputError};
@@ -151,7 +151,7 @@ async fn run(plan: NewDatabase, control: SideConnect, job: u64, stop: &Stop, pro
     let forward = match &plan.tunnel {
         Some(tunnel) => Some(
             tunnel
-                .forward(&plan.config.host, plan.config.port, forward_accepts(&libpq))
+                .forward(&plan.config.host, plan.config.port, FORWARD_ACCEPTS)
                 .await
                 .map_err(|e| Failed::from(super::export::forward_refused(&plan.config.host, plan.config.port, &e.to_string())))?,
         ),
