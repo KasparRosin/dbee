@@ -179,6 +179,20 @@ pub fn number(text: &str, decimal: Decimal) -> Result<String, ConvertError> {
 /// A date in a file, found at the start of a value: its year, month and day as written, and the
 /// bytes it takes.
 fn date_at(text: &str, order: DateOrder) -> Option<(u32, u32, u32, usize)> {
+    let ([(a, al), (m, ml), (c, cl)], i) = date_parts(text)?;
+    let (y, mo, d) = match order {
+        DateOrder::Ymd if al == 4 && ml <= 2 && cl <= 2 => (a, m, c),
+        DateOrder::Dmy if al <= 2 && ml <= 2 && cl == 4 => (c, m, a),
+        DateOrder::Mdy if al <= 2 && ml <= 2 && cl == 4 => (c, a, m),
+        _ => return None,
+    };
+    Some((y, mo, d, i))
+}
+
+/// Three numbers of one to four digits at the start of `text`, separated by the same one of `.`,
+/// `/` and `-`, with nothing or a time (after a space or `T`) after them: each number with its
+/// count of digits, and the bytes they take.
+fn date_parts(text: &str) -> Option<([(u32, usize); 3], usize)> {
     let b = text.as_bytes();
     // Up to three numbers separated by one of `.`, `/` and `-`, the same twice.
     let mut parts: Vec<(u32, usize)> = Vec::with_capacity(3);
@@ -208,14 +222,7 @@ fn date_at(text: &str, order: DateOrder) -> Option<(u32, u32, u32, usize)> {
     if b.get(i).is_some_and(|c| !matches!(*c, b' ' | b'T')) {
         return None;
     }
-    let [(a, al), (m, ml), (c, cl)] = parts.as_slice() else { return None };
-    let (y, mo, d) = match order {
-        DateOrder::Ymd if *al == 4 && *ml <= 2 && *cl <= 2 => (*a, *m, *c),
-        DateOrder::Dmy if *al <= 2 && *ml <= 2 && *cl == 4 => (*c, *m, *a),
-        DateOrder::Mdy if *al <= 2 && *ml <= 2 && *cl == 4 => (*c, *a, *m),
-        _ => return None,
-    };
-    Some((y, mo, d, i))
+    Some((parts.try_into().ok()?, i))
 }
 
 /// The days of month `m` of year `y`; 0 for a month that is not one.
@@ -230,11 +237,24 @@ fn days_in(y: u32, m: u32) -> u32 {
 }
 
 /// `text` with a date at its start in `order` written as ISO `YYYY-MM-DD`, what follows it (a
-/// time) kept. A value with no date in that order at its start goes as it is (a time, or text the
-/// server reads by its own rules); a date that does not exist (`31.02.2026`) is refused.
+/// time) kept; a date with its year first (`2026/02/01`) is read so in every order. A value with
+/// no date at its start goes as it is (a time, or text the server reads by its own rules). A date
+/// that does not exist (`31.02.2026`) is refused, and so are three numbers where a date would be
+/// that the order does not read (`05/06/26`, `01.02.2026` year first): the server would read
+/// them in its own order.
 pub fn date_time(text: &str, order: DateOrder) -> Result<String, ConvertError> {
     let t = text.trim();
-    let Some((y, m, d, len)) = date_at(t, order) else { return Ok(text.to_owned()) };
+    let Some((y, m, d, len)) = date_at(t, order).or_else(|| date_at(t, DateOrder::Ymd)) else {
+        if date_parts(t).is_some() {
+            let words = match order {
+                DateOrder::Ymd => "year first, as 2026-02-01",
+                DateOrder::Dmy => "day first, as 01.02.2026",
+                DateOrder::Mdy => "month first, as 02/01/2026",
+            };
+            return Err(ConvertError(format!("{} is not a date in the order chosen under DATES ({words})", quoted(text))));
+        }
+        return Ok(text.to_owned());
+    };
     if m == 0 || d == 0 || d > days_in(y, m) {
         return Err(ConvertError(format!("{} is not a date: no day {d} in month {m} of {y}", quoted(text))));
     }
@@ -313,7 +333,8 @@ mod tests {
         assert_eq!(d("2026-02-01", DateOrder::Ymd), Ok(Some("2026-02-01".into())));
         assert_eq!(d("01.02.2026 13:45:10", DateOrder::Dmy), Ok(Some("2026-02-01 13:45:10".into())));
         assert_eq!(d("29.02.2024", DateOrder::Dmy), Ok(Some("2024-02-29".into())));
-        // Not a date in that order: as it is, for the server to read.
+        // A year first is read so in every order; a time, or numbers not shaped as a date, go as
+        // they are, for the server to read.
         assert_eq!(d("13:45", DateOrder::Dmy), Ok(Some("13:45".into())));
         assert_eq!(d("2026-02-01", DateOrder::Dmy), Ok(Some("2026-02-01".into())));
         assert_eq!(d("01.02-2026", DateOrder::Dmy), Ok(Some("01.02-2026".into())));
