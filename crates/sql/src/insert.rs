@@ -371,16 +371,35 @@ pub fn preview_insert(
     columns: &[&ColumnInfo],
     row: &[Option<String>],
 ) -> Result<String, ImportSqlError> {
-    if row.len() != columns.len() {
-        return Err(ImportSqlError::Width { row: 0 });
+    preview_insert_rows(d, schema, seq, columns, &[(n, row)])
+}
+
+/// Rows into the preview's table in one statement, each with its number in the order column
+/// `seq` and its values for `columns`.
+pub fn preview_insert_rows(
+    d: Dialect,
+    schema: &str,
+    seq: &str,
+    columns: &[&ColumnInfo],
+    rows: &[(u64, &[Option<String>])],
+) -> Result<String, ImportSqlError> {
+    if rows.is_empty() {
+        return Err(ImportSqlError::Empty);
     }
     let mut names = vec![d.ident(seq)?];
     names.extend(self::names(d, columns)?);
-    let mut values = vec![n.to_string()];
-    for (c, v) in columns.iter().zip(row) {
-        values.push(cell(d, c, v.as_deref(), 0)?);
+    let mut tuples = Vec::with_capacity(rows.len());
+    for (at, (n, row)) in rows.iter().enumerate() {
+        if row.len() != columns.len() {
+            return Err(ImportSqlError::Width { row: at });
+        }
+        let mut values = vec![n.to_string()];
+        for (c, v) in columns.iter().zip(row.iter()) {
+            values.push(cell(d, c, v.as_deref(), at)?);
+        }
+        tuples.push(format!("({})", values.join(", ")));
     }
-    Ok(format!("INSERT INTO {} ({}) VALUES ({})", preview_table(d, schema)?, names.join(", "), values.join(", ")))
+    Ok(format!("INSERT INTO {} ({}) VALUES {}", preview_table(d, schema)?, names.join(", "), tuples.join(", ")))
 }
 
 /// The preview's rows as the server stored them, in the file's order (the order column `seq`).

@@ -26,7 +26,7 @@ use dbee_driver::{Connection, DbError, Limits};
 use dbee_sql::Dialect;
 use dbee_sql::ddl::{NewColumn, name_key, preview_create_new};
 use dbee_sql::insert::{
-    BATCH_BYTES, BATCH_ROWS, ImportSqlError, Row, insert_rows, preselect_keys, preview_create, preview_drop, preview_insert, preview_select,
+    BATCH_BYTES, BATCH_ROWS, ImportSqlError, Row, insert_rows, preselect_keys, preview_create, preview_drop, preview_insert, preview_insert_rows, preview_select,
     preview_table, seq_name, sequence_catch_up, sequence_privilege, update_rows,
 };
 
@@ -671,16 +671,29 @@ async fn preview_with(
         let guarded = d == Dialect::Postgres;
         let mut stored = Stored::default();
         let mut refused_at = Vec::new();
+        // Each row's statement; a value no literal holds (a NUL on Postgres) refuses its row here.
+        let mut ready = Vec::new();
         for (i, row) in rows.iter().enumerate() {
-            let seq = u64::try_from(i).unwrap_or(u64::MAX);
-            let insert = match preview_insert(d, schema, seq_column, seq, columns, row) {
-                Ok(s) => s,
+            match preview_insert(d, schema, seq_column, u64::try_from(i).unwrap_or(u64::MAX), columns, row) {
+                Ok(s) => ready.push((i, s)),
                 Err(e) => {
                     stored.refused.push((i, None, e.to_string()));
                     refused_at.push(i);
-                    continue;
                 }
-            };
+            }
+        }
+        // The rows in one statement; only when the server refuses it, a row at a time, to name
+        // each row it refuses. A refused statement stored nothing (on MySQL the table is emptied
+        // first all the same, in case its engine keeps the rows before the refused one).
+        let all: Vec<(u64, &[Option<String>])> =
+            ready.iter().filter_map(|(i, _)| Some((u64::try_from(*i).ok()?, rows.get(*i)?.as_slice()))).collect();
+        let one_go = all.is_empty() || attempt(conn, guarded, preview_insert_rows(d, schema, seq_column, columns, &all).map_err(sql)?, limits).await?.is_ok();
+        if !one_go && d == Dialect::MySql {
+            run(format!("DELETE FROM {}", preview_table(d, schema).map_err(sql)?)).await?;
+        }
+        for (i, insert) in ready.into_iter().filter(|_| !one_go) {
+            let seq = u64::try_from(i).unwrap_or(u64::MAX);
+            let Some(row) = rows.get(i) else { continue };
             if let Err(e) = attempt(conn, guarded, insert, limits).await? {
                 // The cells one at a time, each under a number of its own past the rows': the first
                 // one refused names the column. They are deleted before the rows are read back.
@@ -696,6 +709,7 @@ async fn preview_with(
                 refused_at.push(i);
             }
         }
+        stored.refused.sort_by_key(|r| r.0);
         let temp = preview_table(d, schema).map_err(sql)?;
         let order = d.ident(seq_column).map_err(|e| DbError::Other(e.to_string()))?;
         run(format!("DELETE FROM {temp} WHERE {order} >= {PROBE}")).await?;
