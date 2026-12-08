@@ -561,7 +561,14 @@ pub fn show(
     let selected = tree.selected.clone();
     let pending = tags.scroll_pending().map(str::to_owned);
     let fresh = !tree.drawn;
-    let mut menu = Menu { state: tree.menu.clone(), transfer: tree.transfer.clone(), last: tree.menu_row.take(), now: None, acts: Vec::new(), keys: tree.menu_keys.take() };
+    let mut menu = Menu {
+        state: tree.menu.clone(),
+        transfer: tree.transfer.clone(),
+        last: tree.menu_row.take(),
+        now: None,
+        acts: Vec::new(),
+        keys: tree.menu_keys.take(),
+    };
     tree.focused = None;
     let mut focused = None;
     let mut clicked = tree.clicked;
@@ -783,7 +790,8 @@ impl Menu {
         };
         let mut chosen = None;
         let popup = egui::Popup::context_menu(r).style(menu::style(&r.ctx));
-        let shown = if keyed { popup.anchor(r.rect) } else { popup }.show(|ui| {
+        let popup = if keyed { popup.anchor(r.rect) } else { popup };
+        let shown = popup.show(|ui| {
             let mut add = |ui: &mut egui::Ui, item: MenuItem<'_>| {
                 if let Some(act) = menu_item(ui, item, tags, &mut first) {
                     chosen = Some(act);
@@ -828,7 +836,8 @@ impl Menu {
         let empty = (tables == 0).then(|| format!("{schema} has no tables."));
         let mut chosen = None;
         let popup = egui::Popup::context_menu(r).style(menu::style(&r.ctx));
-        let shown = if keyed { popup.anchor(r.rect) } else { popup }.show(|ui| {
+        let popup = if keyed { popup.anchor(r.rect) } else { popup };
+        let shown = popup.show(|ui| {
             let mut add = |ui: &mut egui::Ui, item: MenuItem<'_>| {
                 if let Some(act) = menu_item(ui, item, tags, &mut first) {
                     chosen = Some(act);

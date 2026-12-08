@@ -2101,9 +2101,8 @@ mod tests {
     /// The focus line drawn inside the widget tagged `id`: a 1 px stroke in `colour`.
     fn focus_line_in(h: &Harness<'_, DbeeApp>, id: &str, colour: egui::Color32) -> bool {
         let Some(at) = h.state().tags.rect(id) else { return false };
-        crate::components::flat(&h.output().shapes).iter().any(|s| {
-            matches!(s, egui::Shape::Rect(r) if r.stroke.color == colour && r.stroke.width == crate::theme::size::FOCUS_LINE_W && at.contains_rect(r.rect))
-        })
+        let line = |r: &egui::epaint::RectShape| r.stroke.color == colour && r.stroke.width == crate::theme::size::FOCUS_LINE_W;
+        crate::components::flat(&h.output().shapes).iter().any(|s| matches!(s, egui::Shape::Rect(r) if line(r) && at.contains_rect(r.rect)))
     }
 
     #[test]

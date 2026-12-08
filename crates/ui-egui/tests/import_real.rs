@@ -276,7 +276,10 @@ fn names_with_controls_or_5000_letters_are_drawn_as_escapes_on_their_line() {
     ui.until("the notice", |ui| ui.tag("notice").is_some());
     ui.frame();
     let said = ui.value("notice");
-    assert!(said.as_str().is_some_and(|s| s.contains("\\n\\t\\u{202E}z") && !s.chars().any(acts)), "the notice names the table with its escapes: {said}");
+    assert!(
+        said.as_str().is_some_and(|s| s.contains("\\n\\t\\u{202E}z") && !s.chars().any(acts)),
+        "the notice names the table with its escapes: {said}"
+    );
     nothing_acts(&ui, &long[..200], "the notice");
 }
 
