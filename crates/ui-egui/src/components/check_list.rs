@@ -524,6 +524,39 @@ mod tests {
         assert!(h.state().ticked.iter().filter(|t| **t).count() == 19);
     }
 
+    /// Page Down and Page Up move a page at a time (the rows in view less one), Home to All and
+    /// End to the last name, which is scrolled into view.
+    #[test]
+    fn page_keys_home_and_end_move_the_keyboard() {
+        let mut h = list(Theme::Light, vec![false; 20], CHECK_LIST_ROWS);
+        let press = |h: &mut egui_kittest::Harness<'static, State>, key: Key| {
+            h.key_press(key);
+            h.run();
+        };
+        let ticked = |h: &egui_kittest::Harness<'static, State>| -> Vec<usize> {
+            h.state().ticked.iter().enumerate().filter(|(_, t)| **t).map(|(i, _)| i).collect()
+        };
+        press(&mut h, Key::Tab);
+        press(&mut h, Key::Tab);
+        let page = CHECK_LIST_ROWS - 1;
+        press(&mut h, Key::PageDown);
+        press(&mut h, Key::Space);
+        assert_eq!(ticked(&h), [page - 1], "Page Down from All: a page down");
+        press(&mut h, Key::End);
+        press(&mut h, Key::Space);
+        h.run_steps(2);
+        assert_eq!(ticked(&h), [page - 1, 19], "End: the last name");
+        let s = h.state();
+        let row = s.drawn.iter().find(|(i, _)| *i == 19).map(|(_, r)| *r).unwrap_or_else(|| panic!("the last row drawn: {:?}", s.drawn));
+        assert!(row.top() >= s.view.top() - 0.5 && row.bottom() <= s.view.bottom() + 0.5, "scrolled into view: {row:?} in {:?}", s.view);
+        press(&mut h, Key::PageUp);
+        press(&mut h, Key::Space);
+        assert_eq!(ticked(&h), [page - 1, 19 - page, 19], "Page Up: a page up");
+        press(&mut h, Key::Home);
+        press(&mut h, Key::Space);
+        assert_eq!(ticked(&h).len(), 20, "Home: All, whose Space ticks every name");
+    }
+
     /// The handles drawn at the names' right edge (within 12 of it), seen (filled and not clear),
     /// and their colours.
     fn handles(h: &egui_kittest::Harness<'static, State>) -> Vec<(Rect, egui::Color32)> {
