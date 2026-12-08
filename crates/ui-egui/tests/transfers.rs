@@ -1442,8 +1442,8 @@ fn the_database_export_dialog_opens_on_postgres() {
     assert_eq!((tool["state"].clone(), tool["tool"].clone()), (json!("found"), json!("pg_dump")), "{tool}");
     assert!(tool["path"].as_str().is_some_and(|p| p.ends_with("/pg_dump")), "{tool}");
     assert!(ui.texts().iter().any(|(_, g)| g.text().starts_with("Runs pg_dump ") && g.text().contains("/usr/lib/postgresql/")), "the tool line");
-    // The newest pg_dump runs (18), whose archive an older pg_restore can't read.
-    assert_eq!(ui.value("dialog-needs-tool17"), json!("The file will need pg_restore 17 or newer to read it."));
+    // The server's own pg_dump (14) runs, whose file any pg_restore reads: nothing is said of it.
+    assert!(ui.tag("dialog-needs-tool17").is_none(), "{tool}");
     assert!(enabled(&mut ui, "dialog-ok"), "EXPORT on");
 }
 
@@ -1493,13 +1493,16 @@ fn tables_open_with_none_ticked_and_name_the_file() {
     assert!(enabled(&mut ui, "dialog-ok"));
 }
 
+/// On pgnew (18) a pg_dump of 17 or newer runs: the line under the tool names the tool each
+/// format's file needs to be read.
 #[test]
 fn a_tool_of_17_or_newer_says_what_the_file_needs() {
     let db = dbee_testkit::require_testdb!();
-    let mut ui = on_orders(db);
+    let config = server_config(db.server("pgnew").unwrap());
+    let mut ui = Ui::connected_with(db, Setup { config: Some(config), ..Setup::default() });
     database_dialog(&mut ui);
-    // The newest pg_dump (18) runs: its state names the tool each format's file needs.
-    ui.until("the tool found", |ui| ui.tag("dialog-tool").is_some_and(|t| t["value"]["state"] == "found"));
+    let tool = ui.value("dialog-tool");
+    assert_eq!((tool["state"].clone(), tool["tool"].clone()), (json!("found"), json!("pg_dump")), "{tool}");
     assert_eq!(ui.value("dialog-needs-tool17"), json!("The file will need pg_restore 17 or newer to read it."));
     ui.click("dialog-format-sql");
     ui.frame();
@@ -1860,8 +1863,9 @@ fn the_rows_shown_offer_goes_when_the_tab_runs_again() {
 fn the_rows_shown_offer_is_bound_when_the_export_starts() {
     let db = dbee_testkit::require_testdb!();
     let table = own_table(db);
-    // The re-run fails past the rows the tab keeps: at row 15,000.
-    let sql = format!("select g, 1 / (g - 15000) as q from generate_series(1, 20000) as g join scratch.{} as t on t.id = 1", table.0);
+    let gone = Scratch::new(db, "t_gone", |n| format!("CREATE TABLE scratch.{n} (id int); INSERT INTO scratch.{n} VALUES (1)"));
+    // The re-run waits for the held table, then looks for the second one, dropped meanwhile.
+    let sql = format!("{} join scratch.{} as u on u.id = 1", cut_sql(&table), gone.0);
     let mut ui = ran(db, &sql);
     let held = hold_own(db, &table);
     query_dialog(&mut ui);
@@ -1875,11 +1879,13 @@ fn the_rows_shown_offer_is_bound_when_the_export_starts() {
         ui.document()["query"]["running"].is_null() && ui.document()["query"]["results"][0]["columns"][0]["name"] == json!("other")
     });
     assert!(!transfers(&mut ui).is_empty(), "the export still runs when the tab shows the other result");
+    dbee_testkit::psql(pg14_server(db), &format!("DROP TABLE scratch.{}", gone.0)).unwrap();
     drop(held);
     ui.until("the failure's notice", |ui| transfers(ui).is_empty() && ui.tag("notice").is_some());
     ui.frame();
     let said = ui.value("notice");
-    assert!(said.as_str().is_some_and(|s| s.contains("division by zero")), "the server's failure: {said}");
+    let failure = format!("relation \"scratch.{}\" does not exist", gone.0);
+    assert!(said.as_str().is_some_and(|s| s.contains(&failure)), "the server's failure: {said}");
     assert!(ui.tag("notice-action").is_none(), "no offer of rows the export was not asked for: {:?}", ui.tag("notice-action"));
     assert!(!path.exists(), "nothing written");
 }
@@ -2048,7 +2054,8 @@ fn the_tool_block_offers_choose_tool_beside_look_again() {
 
 /// A tool the user picked (`database.setTool` with a folder of stand-in tools): the line names
 /// it, with CHANGE and SEARCH AGAIN; SEARCH AGAIN forgets the pick and the dialog finds the
-/// machine's tool.
+/// machine's tool. (`database.setTool` runs as a job: a search started before it ends finds the
+/// pick still kept.)
 #[cfg(unix)]
 #[test]
 fn a_picked_tool_offers_change_and_search_again() {
@@ -2061,7 +2068,10 @@ fn a_picked_tool_offers_change_and_search_again() {
     assert!(ui.tag("dialog-tool-change").is_some() && ui.tag("dialog-tool-search-again").is_some(), "CHANGE and SEARCH AGAIN");
     assert!(enabled(&mut ui, "dialog-ok"), "EXPORT on with a picked tool");
     ui.click("dialog-tool-search-again");
-    ui.until("the search's tool", |ui| ui.tag("dialog-tool").is_some_and(|t| t["value"]["state"] == "found"));
+    let state = |ui: &mut Ui| ui.tag("dialog-tool").map(|t| t["value"]["state"].clone());
+    ui.until("the pick gone from the line", |ui| state(ui) != Some(json!("picked")));
+    ui.until("the search's end", |ui| state(ui) != Some(json!("asking")));
+    assert_eq!(state(&mut ui), Some(json!("found")), "the machine's tool: {}", ui.value("dialog-tool"));
     assert!(ui.tag("dialog-tool-change").is_none(), "nothing picked: no CHANGE");
     assert!(ui.tag("dialog-tool-pick-refused").is_none(), "the pick was forgotten without a refusal");
 }
