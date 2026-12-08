@@ -693,6 +693,48 @@ fn a_late_row_failing_after_the_first_batch_writes_nothing() {
     }
 }
 
+/// After `table.import` into a table, its open table tabs show the rows the table has now, the
+/// active one and the others; a tab of it with staged edits keeps them and the rows it showed, and
+/// so does one showing STRUCTURE; a tab of another table is not loaded again.
+#[test]
+fn the_open_tabs_of_the_imported_table_show_its_rows_after_the_import() {
+    let _db = dbee_testkit::require_testdb!();
+    let (_dir, path) = file("more.csv", b"code,note\nB2,new\n");
+    for t in common::engine_targets().into_iter().filter(|t| ["pgnew", "mysql80", "sqlite"].contains(&t.name().as_str())) {
+        let name = t.name();
+        let (schema, table, _guard) = notes(&t);
+        let (_, other, _other) = notes(&t);
+        for n in [&table, &other] {
+            q(&t, &format!("INSERT INTO {schema}.{n} (code, note) VALUES ('A1', 'old')"));
+        }
+        let mut s = connected_to(&t);
+        let tab = |done: &Json| done["tab"].as_u64().unwrap();
+        let other_tab = tab(&common::open_table(&mut s, &schema, &other));
+        q(&t, &format!("INSERT INTO {schema}.{other} (code, note) VALUES ('A2', 'later')"));
+        let structure = tab(&common::open_table(&mut s, &schema, &table));
+        run(&mut s, "table.view", json!({ "view": "structure" }));
+        let staged = tab(&common::open_table(&mut s, &schema, &table));
+        common::set_cell(&mut s, 0, "note", "staged");
+        let behind = tab(&common::open_table(&mut s, &schema, &table));
+        let active = tab(&common::open_table(&mut s, &schema, &table));
+        let done = run(&mut s, "table.import", json!({ "schema": schema, "table": table, "path": path }));
+        assert_eq!(done["inserted"], json!(1), "{name}: {done}");
+        assert!(s.wait_idle(common::T), "{name}: the loads after the import did not end");
+        let shown = |s: &mut TestSession, tab: u64| {
+            run(s, "tab.activate", json!({ "tab": tab }));
+            common::summary(s)
+        };
+        assert_eq!(shown(&mut s, active)["rows"], json!(2), "{name}: the active tab is loaded again");
+        assert_eq!(shown(&mut s, behind)["rows"], json!(2), "{name}: a tab behind it too");
+        let kept = shown(&mut s, staged);
+        assert_eq!((kept["rows"].clone(), kept["edits"]["cells"].as_array().map(Vec::len)), (json!(1), Some(1)), "{name}: {kept}");
+        assert_eq!(shown(&mut s, structure)["view"], json!("structure"), "{name}");
+        run(&mut s, "table.view", json!({ "view": "data" }));
+        assert_eq!(common::summary(&s)["rows"], json!(1), "{name}: the tab showing STRUCTURE keeps its rows");
+        assert_eq!(shown(&mut s, other_tab)["rows"], json!(1), "{name}: another table's tab is not loaded again");
+    }
+}
+
 // ---- into a new table --------------------------------------------------------------------------
 
 /// `name` quoted for `t`'s engine, as the tests' own SQL writes it.
