@@ -608,7 +608,8 @@ fn closing_while_several_tables_export_says_no_files_are_left() {
     menu(&mut ui, "File", "connection.close");
     assert_eq!(dialog(&mut ui), json!("confirm"));
     let text = ui.value("dialog-text");
-    assert!(text.as_str().is_some_and(|t| t.ends_with(" Disconnecting stops it, and no files are left.")), "files, for several tables: {text}");
+    let stays = " Disconnecting stops it: the files already written stay, and the one being written is removed.";
+    assert!(text.as_str().is_some_and(|t| t.ends_with(stays)), "files, for several tables: {text}");
     ui.click("dialog-cancel");
 }
 

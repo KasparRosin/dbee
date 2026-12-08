@@ -317,11 +317,9 @@ mod tests {
     fn a_quit_says_quitting_and_every_transfer_kind_says_what_stopping_leaves() {
         let one = |item: Loss| said(vec![item], true).map(|s| (s.0, s.1));
         assert_eq!(one(export()), Some(("Quit anyway?", "An export to orders.csv is still running. Quitting stops it, and no file is left.".into())));
-        assert_eq!(
-            one(transfer("export", None, Some("public"), None)).map(|s| s.1),
-            Some("An export of public's tables is still running. Quitting stops it, and no files are left.".into()),
-            "several tables: files"
-        );
+        let several = "An export of public's tables is still running. Quitting stops it: the files already written stay, and the one being \
+                       written is removed.";
+        assert_eq!(one(transfer("export", None, Some("public"), None)).map(|s| s.1), Some(several.into()), "several tables: the files written stay");
         assert_eq!(
             one(transfer("databaseExport", Some("/tmp/shop.dump"), None, Some("shop"))).map(|s| s.1),
             Some("Exporting shop is still running. Quitting stops it, and no file is left.".into())
