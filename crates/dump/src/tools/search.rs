@@ -363,6 +363,11 @@ fn only_this(_path: &Path) -> Option<String> {
     None
 }
 
+#[cfg(all(unix, test))]
+fn not_trusted_as(real: &Path, _me: u32) -> Option<String> {
+    not_trusted(real)
+}
+
 #[cfg(not(unix))]
 fn not_trusted(_real: &Path) -> Option<String> {
     None
@@ -459,6 +464,27 @@ mod tests {
         closer.join().unwrap();
         assert_eq!(reported.map(|r| (r.version.major, r.version.minor)), Some((14, 25)));
         assert!(!late);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A tool, or a folder above it, owned by a user other than root and the one running dbee is
+    /// never trusted: that user could replace it. (A file of another user cannot be made without
+    /// root, so the test asks as if it ran as another user.)
+    #[cfg(unix)]
+    #[test]
+    fn a_tool_owned_by_another_user_is_not_trusted() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = dbee_testkit::repo_root().join("target").join("dump-tools").join(dbee_testkit::unique("owner"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tool = dir.join("pg_dump");
+        std::fs::write(&tool, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let owner = std::fs::metadata(&tool).unwrap().uid();
+        assert_eq!(not_trusted_as(&tool, owner), None);
+        if owner != 0 {
+            let why = not_trusted_as(&tool, owner.wrapping_add(1));
+            assert_eq!(why, Some(format!("{} is owned by another user", tool.display())));
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

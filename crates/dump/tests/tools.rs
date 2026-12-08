@@ -666,6 +666,31 @@ fn a_tool_below_a_folder_writable_by_others_without_the_sticky_bit_is_not_run() 
     assert_not_trusted(&found, ran, &above);
 }
 
+/// On Windows dbee cannot tell who may change a folder, so it searches only the tool the user
+/// picked and the installers' folders under `%ProgramFiles%`: a tool on `PATH` or in
+/// `DBEE_TOOLS_PATH` is neither listed nor run, not even for its version.
+#[test]
+fn windows_searches_only_the_pick_and_the_installers_folders() {
+    let root = scratch("windows");
+    let log = root.join("ran.log");
+    let (path, listed, pick) = (root.join("path"), root.join("listed"), root.join("pick"));
+    let installed = root.join("pf").join("PostgreSQL").join("15").join("bin");
+    for (dir, version) in [(&path, "17.1"), (&listed, "17.2"), (&pick, "16.3"), (&installed, "15.4")] {
+        stub(dir, "pg_dump.exe", &format!("pg_dump (PostgreSQL) {version}"), Some(&log));
+        stub(dir, "pg_restore.exe", &format!("pg_restore (PostgreSQL) {version}"), Some(&log));
+    }
+    let mut e = ToolEnv::new(Os::Windows, root.clone());
+    e.path = vec![path.clone()];
+    e.tools_path = vec![listed.clone()];
+    e.picks = vec![(ToolFamily::Postgres, pick.join("pg_dump.exe"))];
+    e.program_files = Some(root.join("pf"));
+    let found = search(&e, ToolFamily::Postgres).found;
+    let folders: Vec<&Path> = found.iter().map(|f| f.folder.as_path()).collect();
+    assert_eq!(folders, [pick.as_path(), installed.as_path()], "{found:?}");
+    let ran: Vec<PathBuf> = log_lines(&log).iter().map(|l| Path::new(l).parent().unwrap().to_path_buf()).collect();
+    assert_eq!(ran, [pick.canonicalize().unwrap(), installed.canonicalize().unwrap()]);
+}
+
 /// A `/tmp`-like folder above (writable by all, sticky) and a group-writable folder are fine: a
 /// private group cannot be told from a shared one without the group database.
 #[test]
