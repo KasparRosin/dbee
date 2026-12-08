@@ -67,8 +67,8 @@ pub(super) async fn run(
         return Err(cancelled().into());
     }
     let (host, port) = (plan.config.host.as_str(), plan.config.port);
-    // Through SSH: a loopback forward to the configured host as the SSH server resolves it, for
-    // the tool's one connection only.
+    // Through SSH: a port on loopback forwarded to the configured host as the SSH server resolves
+    // it. On Linux it admits the tool's process only; elsewhere any local connection.
     let forward = match &plan.tunnel {
         Some(tunnel) => {
             Some(tunnel.forward(host, port, FORWARD_ACCEPTS).await.map_err(|e| Failed::from(forward_refused(host, port, &e.to_string())))?)

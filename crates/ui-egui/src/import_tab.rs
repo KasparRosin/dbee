@@ -239,11 +239,18 @@ pub(crate) fn said(draft: &ImportDraft) -> Said {
         more => Some(format!("The file has more than one column named each of {}: choose their columns under FROM.", names(more))),
     };
     let not_utf8 = match draft.encoding {
-        EncodingFound::NotUtf8 { line, .. } => Some(format!("`{file}` isn't UTF-8 (line {line}): choose its encoding.")),
+        EncodingFound::NotUtf8 { line, cut: None, .. } => Some(format!("`{file}` isn't UTF-8 (line {line}): choose its encoding.")),
+        _ => None,
+    };
+    // The file's end cuts a UTF-8 character: no encoding reads it whole.
+    let cut = match draft.encoding {
+        EncodingFound::NotUtf8 { line, cut: Some(_), .. } => {
+            Some(format!("`{file}` ends in the middle of a UTF-8 character (line {line}): it was cut."))
+        }
         _ => None,
     };
     // A file whose header could not be read has no columns to choose from: its encoding first.
-    let note = if let Some(line) = &not_utf8 {
+    let note = if let Some(line) = not_utf8.as_ref().or(cut.as_ref()) {
         Some((line.clone(), true))
     } else if let Some(line) = &twice {
         Some((line.clone(), true))
@@ -292,7 +299,7 @@ pub(crate) fn said(draft: &ImportDraft) -> Said {
     };
     let off = if not_utf8.is_some() {
         Some("Choose the file's encoding.".to_owned())
-    } else if let Some((line, true)) = note.as_ref().filter(|_| twice.is_some() || !draft.needs_value.is_empty()) {
+    } else if let Some((line, true)) = note.as_ref().filter(|_| cut.is_some() || twice.is_some() || !draft.needs_value.is_empty()) {
         Some(line.clone())
     } else if !matched {
         Some("Choose at least one column from the file.".to_owned())
@@ -981,7 +988,7 @@ fn read_as_pair(ui: &mut egui::Ui, id: TabId, pair: ReadAs, draft: &ImportDraft,
         ReadAs::Encoding => {
             // Not UTF-8 and nothing chosen yet: no value, the choice waits.
             let now = encoding_param(&draft.encoding);
-            let unread = matches!(draft.encoding, EncodingFound::NotUtf8 { .. });
+            let unread = matches!(draft.encoding, EncodingFound::NotUtf8 { cut: None, .. });
             let word = |e: &str| ENCODING_WORDS.iter().find(|w| w.0 == e).map_or_else(|| e.to_owned(), |w| w.1.to_owned());
             let shown = match (now, unread) {
                 (Some(e), _) => word(e),
@@ -1345,7 +1352,8 @@ pub(crate) fn preview_refused(app: &mut DbeeApp, params: &Json, e: &EngineError)
 /// The end of an import the page ran (`table.import` with `tab`): done closes the page, brings the
 /// table's tab back to the front when the page was there ([`back_to`]) and says what was imported;
 /// a failure stays on the page as its band, with a notice when
-/// the page is not the active tab; a cancel says nothing. `false` for an import no page ran.
+/// the page is not the active tab; a cancel says nothing, unless its new table could not be
+/// dropped again. `false` for an import no page ran.
 pub(crate) fn ended(app: &mut DbeeApp, params: &Json, result: &Result<Json, EngineError>) -> bool {
     let Some(id) = params.get("tab").and_then(Json::as_u64).map(TabId) else { return false };
     let Some(Tab::Import(tab)) = app.session.state().tab(id).cloned() else { return false };
@@ -1374,7 +1382,7 @@ pub(crate) fn ended(app: &mut DbeeApp, params: &Json, result: &Result<Json, Engi
             };
             app.post_afresh(crate::transfers::warned(Notice::new(Kind::Success, said), done));
         }
-        Err(e) if e.code() == "cancelled" => {}
+        Err(e) if e.code() == "cancelled" && e.data()["leftTable"].is_null() => {}
         Err(e) => {
             let reason = crate::app::reason(e);
             let page = app.view.imports.entry(id).or_default();
@@ -1930,6 +1938,27 @@ mod tests {
         assert_eq!(failure(&refused), ("The import failed", "app.v is a view: rows cannot be imported into it.".to_owned()));
         let bare = db("Row 2: s.t already has a row with id 2. Nothing was imported.", json!({}));
         assert_eq!(failure(&bare), ("The import failed", "Row 2: s.t already has a row with id 2. Nothing was imported.".to_owned()));
+    }
+
+    /// A cancel whose new table could not be dropped again (`leftTable`) stays on the page as its
+    /// band, in the engine's words; a cancel that left nothing says nothing.
+    #[test]
+    fn a_cancel_that_left_its_new_table_says_so() {
+        let home = dbee_testkit::temp_home(None, None);
+        let options = dbee_engine::SessionOptions { config_dir: Some(home.home.join("config")), drivers: dbee_drivers::all(), ..Default::default() };
+        let mut app = DbeeApp::new(dbee_engine::Session::new(options).unwrap(), None);
+        let file = Some(home.home.join("new.sqlite"));
+        let config = dbee_config::ConnectionConfig { name: "New".into(), kind: dbee_config::DbKind::Sqlite, file, ..Default::default() };
+        app.session.run_blocking("connection.open", json!({ "config": config, "createFile": true }), std::time::Duration::from_secs(30)).unwrap();
+        let Ok(dbee_engine::Outcome::Done(page)) = app.run("schema.importNewTable", json!({ "dialog": true })) else { panic!("the page") };
+        let (id, params) = (TabId(page["tab"].as_u64().unwrap()), json!({ "tab": page["tab"], "table": "prices" }));
+        let said = "Cancelled. The new table main.prices could not be dropped again (locked): drop it by hand.";
+        let cancelled = |data: Json| -> Result<Json, EngineError> { Err(EngineError::Db { code: "cancelled", message: said.into(), data }) };
+        assert!(ended(&mut app, &params, &cancelled(json!({ "outcome": "rolledBack" }))));
+        assert_eq!(app.view.imports.get(&id).and_then(|p| p.failed.clone()), None, "a cancel says nothing");
+        let left = json!({ "outcome": "rolledBack", "leftTable": { "schema": "main", "name": "prices" } });
+        assert!(ended(&mut app, &params, &cancelled(left)));
+        assert_eq!(app.view.imports.get(&id).and_then(|p| p.failed.clone()), Some(("Nothing was imported", said.to_owned())), "the band");
     }
 
     /// The scan stopped before the end: the rows are not counted; past the preview, the bottom

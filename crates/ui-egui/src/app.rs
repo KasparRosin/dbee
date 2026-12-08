@@ -1116,14 +1116,15 @@ impl DbeeApp {
         }
         // The import dialog reads the file it names, and again once its CHANGE or SEARCH AGAIN
         // has kept or forgotten the pick.
-        if command == "database.inspectFile" && dialogs::inspected(self, &params, job, &result) {
+        if command == "database.inspectFile" {
+            dialogs::inspected(self, &params, job, &result);
             return;
         }
         if command == "database.setTool" && dialogs::import_tool_set(self, job, &result) {
             return;
         }
         // A database export that found no tool, or was refused one, keeps its form for REOPEN.
-        let reopen = if command == "database.export" { dialogs::reopen_after(self, job, &result) } else { None };
+        let reopen = if command == "database.export" { dialogs::reopen_after(self, &params, job, &result) } else { None };
         // The pick its dialog's CHANGE or SEARCH AGAIN kept or forgot: the dialog searches again.
         if command == "database.setTool" && dialogs::tool_set(self, job, &result) {
             return;
@@ -1347,7 +1348,8 @@ impl DbeeApp {
                         continue;
                     }
                     // The form a late `toolMissing` or `toolRefused` kept comes back as it was.
-                    let kept = self.view.told_database.take().filter(|f| f.connection() == &data["connection"]);
+                    let own = |f: &crate::database_dialogs::DatabaseForm| data["database"].as_str().is_none_or(|d| d == f.database());
+                    let kept = self.view.told_database.take().filter(|f| f.connection() == &data["connection"] && own(f));
                     let form = kept.unwrap_or_else(|| Box::new(self.database_form(&data)));
                     self.view.tool_search_failed = None;
                     self.view.dialog = Some(Dialog::ExportDatabase(form));
@@ -1539,6 +1541,12 @@ impl DbeeApp {
                 return;
             }
             Some((i, Act::Action)) => {
+                // REOPEN (an action that opens a dialog) does nothing while another dialog is open,
+                // so what is typed there stays; the notice stays too.
+                let opens = self.view.notices.get(waiting + i).and_then(|n| n.action.as_ref()).is_some_and(|a| a.params["dialog"] == true);
+                if opens && self.view.dialog.is_some() {
+                    return;
+                }
                 if let Some(NoticeAction { command, params, .. }) = self.view.notices.remove(waiting + i).and_then(|n| n.action) {
                     self.run_from_ui(command, params);
                 }
@@ -2328,13 +2336,66 @@ mod tests {
                 crate::database_dialogs::DatabaseForm::new(&dialog, Some(dbee_config::DbKind::Postgres), ("Shop", "PostgreSQL 18.7"), "shop", None);
             app.view.sent_database = Some((job, Box::new(form)));
             let e = EngineError::Db { code, message: "m".into(), data };
-            app.outcome("database.export", json!({ "connection": 1, "path": "/tmp/shop.dump" }), Origin::Menu, Some(job), Err(e));
+            app.outcome("database.export", json!({ "connection": 1, "database": "shop", "path": "/tmp/shop.dump" }), Origin::Menu, Some(job), Err(e));
             let notice = app.view.notices.back().unwrap_or_else(|| panic!("{code}: a notice"));
             let action = notice.action.as_ref().map(|a| (a.label.as_str(), a.command, a.params.clone()));
-            assert_eq!(action, Some(("Reopen", "database.export", json!({ "dialog": true, "connection": 1 }))), "{code}");
+            let reopen = json!({ "dialog": true, "connection": 1, "database": "shop" });
+            assert_eq!(action, Some(("Reopen", "database.export", reopen)), "{code}: the database the export named");
             assert_eq!(notice.on, Some(ConnectionId(1)), "{code}: on the export's connection");
             assert!(app.view.told_database.is_some(), "{code}: the form is kept for REOPEN");
         }
+    }
+
+    /// REOPEN clicked while another dialog is open does nothing, as DETAILS is busy then: the
+    /// dialog stays as it is, and the notice stays for once it is closed.
+    #[test]
+    fn reopen_does_nothing_while_another_dialog_is_open() {
+        let (mut h, tx, _home) = window();
+        h.state_mut().run(crate::output_dialog::SHOW_OUTPUT, json!({ "title": "Output", "output": "a line" })).unwrap();
+        frame(&mut h);
+        let failed = "dbee can't find pg_dump any more. No file was written.";
+        let reopen = json!({ "dialog": true, "connection": 1 });
+        h.state_mut().post(Notice::new(Kind::Error, failed).stays().action("Reopen", "database.export", reopen));
+        until_shown(&mut h);
+        click(&mut h, &tx, "notice-action");
+        frame(&mut h);
+        assert!(matches!(h.state().view.dialog, Some(Dialog::Output(_))), "the open dialog stays");
+        assert_eq!(toasts_shown(&h), [failed], "REOPEN stays for later");
+    }
+
+    /// A read of FILE that fails once its dialog is gone (cancelled, or another dialog open)
+    /// says nothing: nobody asked for it any more.
+    #[test]
+    fn a_file_read_for_a_dialog_that_has_gone_says_nothing() {
+        let (mut h, _tx, _home) = window();
+        let app = h.state_mut();
+        let failed = EngineError::Db { code: "file", message: "dbee can't read ~/gone.sql: no such file.".into(), data: json!({}) };
+        for dialog in [None, Some(Dialog::Requested { name: "export" })] {
+            app.view.dialog = dialog;
+            let read = json!({ "connection": 1, "path": "/tmp/gone.sql" });
+            app.outcome("database.inspectFile", read, Origin::Menu, Some(JobId(12)), Err(failed.clone()));
+            assert!(app.view.notices.is_empty(), "{:?}", app.view.notices.back().map(|n| n.text.to_string()));
+        }
+    }
+
+    /// The form a late failure kept comes back for its own database only: Export database… asked
+    /// for another database of the same connection opens that database's form.
+    #[test]
+    fn a_kept_export_form_is_shown_for_its_own_database_only() {
+        let (mut h, _tx, home) = window_with_drivers(egui::vec2(1000.0, 700.0));
+        let file = Some(home.home.join("crm.sqlite"));
+        let config = dbee_config::ConnectionConfig { name: "Crm".into(), kind: dbee_config::DbKind::Sqlite, file, ..Default::default() };
+        let app = h.state_mut();
+        app.session.run_blocking("connection.open", json!({ "config": config, "createFile": true }), Duration::from_secs(30)).unwrap();
+        let connection = app.session.state().connections[0].id.0;
+        let kept = json!({ "connection": connection, "database": "shop", "suggested": "kept-shop.dump", "folder": home.home });
+        let form = crate::database_dialogs::DatabaseForm::new(&kept, Some(dbee_config::DbKind::Sqlite), ("Crm", "SQLite"), "shop", None);
+        app.view.told_database = Some(Box::new(form));
+        app.run("database.export", json!({ "dialog": true, "database": "crm" })).unwrap();
+        frame(&mut h);
+        frame(&mut h);
+        let file = h.state().tags.value("dialog-file").cloned().unwrap_or_default();
+        assert!(file.as_str().is_some_and(|f| f.contains("crm-") && !f.contains("kept-shop")), "crm's own form: {file}");
     }
 
     /// A new MySQL or MariaDB database is read into the tree of the connection the import ran

@@ -80,20 +80,20 @@ fn quoted(name: &str) -> String {
 /// characters, not bytes.
 pub(super) fn check_name(name: &str) -> Result<(), EngineError> {
     if name.is_empty() {
-        return Err(super::bad("`name` must name the new database"));
+        return Err(super::bad_name("`name` must name the new database"));
     }
     if name.contains('\0') {
-        return Err(super::bad("`name` holds a NUL character, which MySQL and MariaDB do not take in a database name"));
+        return Err(super::bad_name("`name` holds a NUL character, which MySQL and MariaDB do not take in a database name"));
     }
     let chars = name.chars().count();
     if chars > NAME_CHARS {
-        return Err(super::bad(format!("`name` is {chars} characters; MySQL and MariaDB take at most {NAME_CHARS}")));
+        return Err(super::bad_name(format!("`name` is {chars} characters; MySQL and MariaDB take at most {NAME_CHARS}")));
     }
     if name.ends_with(' ') {
-        return Err(super::bad("`name` ends with a space, which MySQL and MariaDB do not take in a database name"));
+        return Err(super::bad_name("`name` ends with a space, which MySQL and MariaDB do not take in a database name"));
     }
     if name.contains('/') || name.contains('\\') || name.contains('.') {
-        return Err(super::bad("`name` holds `/`, `\\` or `.`, which MySQL and MariaDB do not take in a database name"));
+        return Err(super::bad_name("`name` holds `/`, `\\` or `.`, which MySQL and MariaDB do not take in a database name"));
     }
     Ok(())
 }
@@ -341,7 +341,8 @@ async fn load(
         Err(e) => Some(e.to_string()),
     };
     if let Some(e) = unread {
-        return Err(super::import::internal(format!("{} ended before it read the whole file: {e}", ended.tool)).into());
+        let failed = super::import::internal(format!("{} ended before it read the whole file: {e}", ended.tool));
+        return Err(Failed(Box::new((failed, Some((shown, ended.lines.join("\n"), ended.dropped))))));
     }
     let note = tls.note.map(|n| Words::new(n.code(), n.sentence(client.ask.need.tool())));
     Ok(json!({
@@ -393,6 +394,10 @@ fn client_failed(ended: &Ended, shown: String, versions: Option<Versions>) -> Fa
     let refused = if classified.is_none() { definer_refused(&first_line) } else { None };
     let known = if refused == Some(Refused::Definer) { Some(Cause::DefinerNotAllowed) } else { classified.as_ref().map(|c| c.cause) };
     let mut message = if first_line.is_empty() { format!("{} failed", ended.tool) } else { first_line.clone() };
+    // What follows the line is sentences of their own; the client's line ends without a full stop.
+    if (refused.is_some() || versions.is_some()) && !message.ends_with('.') {
+        message.push('.');
+    }
     if let Some(refused) = refused {
         message.push_str(refused.words());
     }
@@ -448,6 +453,10 @@ mod tests {
         assert!(check_name("a/b").is_err());
         assert!(check_name("a.b").is_err());
         assert_eq!(quoted("a`b"), "`a``b`");
+        // Each refusal names the param it is about, PostgreSQL's too.
+        for refused in [check_name("a.b"), super::super::import::check_name(&"x".repeat(64))] {
+            assert_eq!(refused.map_err(|e| e.data()["param"].clone()), Err(json!("name")));
+        }
     }
 
     #[test]
@@ -481,5 +490,24 @@ mod tests {
             assert_eq!(definer_refused(&line(rights)), None, "{rights}");
         }
         assert_eq!(definer_refused("ERROR 1146 (42S02) at line 3: Table 'x.SET_USER_ID' doesn't exist"), None);
+    }
+
+    /// What the message adds to the client's line, which ends without a full stop, are sentences
+    /// of their own.
+    #[test]
+    fn what_a_failure_adds_to_the_clients_line_is_its_own_sentence() {
+        let line = "ERROR 1227 (42000) at line 3: Access denied; you need (at least one of) the SUPER or SET_USER_ID privilege(s) for this operation";
+        let ended = Ended {
+            tool: "mysql".into(),
+            exit: run::Exit::Code(1),
+            lines: vec![line.into()],
+            dropped: 0,
+            cancelled: false,
+            elapsed: std::time::Duration::ZERO,
+        };
+        let versions = Versions { file: "MySQL 8.0.46".into(), server: "MySQL 5.7.44".into() };
+        let said = client_failed(&ended, String::new(), Some(versions)).0.0.to_string();
+        let added = Refused::Definer.words();
+        assert_eq!(said, format!("{line}.{added} The file was made from MySQL 8.0.46; this server is MySQL 5.7.44."));
     }
 }

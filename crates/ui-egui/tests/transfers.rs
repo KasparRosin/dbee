@@ -1040,6 +1040,27 @@ fn import_database_on_a_connection_without_a_database_names_none() {
     assert!(said.starts_with(&format!("Into a new database on {},", t.name())), "{said}");
 }
 
+/// A NAME the engine refuses (MySQL takes no `.` in a database name) is said under NAME, not
+/// FILE, and goes once NAME is typed in again.
+#[test]
+fn a_name_the_engine_refuses_is_said_under_name() {
+    let db = dbee_testkit::require_testdb!();
+    let t = dbee_testkit::target(db.server("mysql80").unwrap());
+    let mut ui = connected_to_target(db, &t, None, egui::vec2(1400.0, 900.0));
+    let path = ui.home.home.join("parts.sql");
+    std::fs::write(&path, "CREATE TABLE `parts` (`id` int NOT NULL);\n").unwrap();
+    import_file(&mut ui, &path);
+    type_name(&mut ui, "shop.v2");
+    ui.until("IMPORT on", |ui| enabled(ui, "dialog-ok"));
+    ui.click("dialog-ok");
+    ui.frame();
+    let refused = "`name` holds `/`, `\\` or `.`, which MySQL and MariaDB do not take in a database name.";
+    assert_eq!(ui.value("dialog-name-error"), json!(refused));
+    assert!(ui.tag("dialog-file-error").is_none(), "not under FILE");
+    type_name(&mut ui, "shop_v2");
+    assert!(ui.tag("dialog-name-error").is_none(), "gone once NAME is typed in");
+}
+
 /// The real `mysqldump` on mysql80 through Export Database… of a small database of the
 /// test's own: the file holds the database's tables and every row (the first and the last
 /// customer), and no `CREATE DATABASE` or `USE` that would send an import elsewhere; it ends with
@@ -2111,6 +2132,7 @@ fn a_failed_database_import_says_no_database_was_left_behind() {
     let said = ui.value("notice");
     let said = said.as_str().unwrap_or_default();
     assert!(said.contains("m4_no_such_role") && said.ends_with("No database was left behind."), "{said}");
+    assert!(!said.contains("Keep owners"), "a plain file has no Keep owners and grants: {said}");
     assert!(no_database(db, &name), "no database left");
 }
 
@@ -2324,6 +2346,14 @@ fn what_import_database_must_say_is_in_view_in_the_small_window() {
     assert!(trail.iter().any(|t| t == "dialog-keep-owners"), "Keep owners and grants before the body: {trail:?}");
     press(&mut ui, "Home");
     above_the_buttons(&mut ui, "dialog-file", 16.0);
+    // IMPORT is reached by Tab, on and in the window.
+    let mut trail = Vec::new();
+    while trail.last().map(String::as_str) != Some("dialog-ok") && trail.len() < 40 {
+        trail.push(press(&mut ui, "Tab"));
+    }
+    let ok = rect(&mut ui, "dialog-ok");
+    assert!(trail.last().is_some_and(|t| t == "dialog-ok") && enabled(&mut ui, "dialog-ok"), "IMPORT reached by Tab: {trail:?}");
+    assert!(ok.top() >= 0.0 && ok.bottom() <= 420.0 && ok.height() >= 27.0, "IMPORT whole in the window: {ok:?}");
 }
 
 /// Import Database… at 640 × 420: the facts of a real archive scroll the body to NAME in the

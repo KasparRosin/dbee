@@ -268,6 +268,11 @@ impl DatabaseForm {
         &self.connection
     }
 
+    /// The database the form exports; empty until one is chosen.
+    pub(crate) fn database(&self) -> &str {
+        &self.database
+    }
+
     /// The family `database.setTool` takes for a folder picked for the export's tool.
     pub(crate) fn family(&self) -> Option<String> {
         self.family.clone()

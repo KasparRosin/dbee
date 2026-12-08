@@ -3,7 +3,7 @@
 //!
 //! Automation ids: `dialog-text`, `dialog-file`, `dialog-file-error`, `dialog-file-what-to-do`,
 //! `dialog-choose`, `dialog-file-facts` (value: the line, or `reading`), `dialog-older-target`,
-//! `dialog-trust`, `dialog-name`, `dialog-target-file`, `dialog-tables-*`, `dialog-tables-unread`
+//! `dialog-trust`, `dialog-name`, `dialog-name-error`, `dialog-target-file`, `dialog-tables-*`, `dialog-tables-unread`
 //! (an archive whose table list dbee can't read), `dialog-keep-owners`, `dialog-owners` (a plain
 //! PostgreSQL file's line), the tool's ids as Export Database… has them, `dialog-off` (value: why
 //! IMPORT is off), `dialog-ok`, `dialog-cancel`; `dialog-body` while the body scrolls (the
@@ -32,6 +32,7 @@ use crate::tree::thousands;
 const CHOOSE_FILE: &str = "Choose a file to import.";
 const NO_NAME: &str = "A name can't be empty.";
 const NO_TARGET: &str = "Choose where the new file goes.";
+const NO_FILE: &str = "There is no file at FILE.";
 /// In place of TABLES for an archive whose table list dbee can't read.
 const TABLES_UNREAD: &str = "dbee can't pick tables from this archive: it imports the whole file.";
 const OWNERS_PG: &str =
@@ -58,6 +59,8 @@ pub(crate) struct ImportForm {
     /// The new database's name; `named`: one was typed, so the file's facts no longer name it.
     name: String,
     named: bool,
+    /// Why IMPORT was refused for NAME, until NAME is typed in again.
+    name_error: Option<String>,
     /// On SQLite: the file to make.
     target: FileField,
     /// An archive's tables, and which are ticked.
@@ -108,6 +111,7 @@ impl ImportForm {
             unread: None,
             name: String::new(),
             named: false,
+            name_error: None,
             target: FileField::new(target).within(allowed),
             tables: Vec::new(),
             ticked: Vec::new(),
@@ -131,11 +135,19 @@ impl ImportForm {
     /// and no read runs. A path the dialog may not look at is left to the engine to read.
     pub(crate) fn next_read(&mut self) -> Option<PathBuf> {
         let text = self.file.text.trim();
-        if text.is_empty() || self.reading.is_some() || self.setting.is_some() || self.read.as_deref() == Some(text) {
+        if text.is_empty() || self.reading.is_some() || self.setting.is_some() || self.read.as_deref() == Some(text) || self.no_file().is_some() {
             return None;
         }
-        let path = self.file.whole().ok()?;
-        (self.file.there() || !self.file.may_look(&path)).then_some(path)
+        self.file.whole().ok()
+    }
+
+    /// Why FILE names no file the dialog can read: not a whole path, no such folder, or no file
+    /// there (asked of the file system each time, so a file put there later is read).
+    fn no_file(&self) -> Option<&'static str> {
+        match self.file.whole() {
+            Err(why) => Some(why),
+            Ok(path) => (self.file.may_look(&path) && !path.is_file()).then_some(NO_FILE),
+        }
     }
 
     /// The read of FILE started (`job`, or answered at once when `None`): what an earlier file
@@ -253,7 +265,7 @@ impl ImportForm {
         if let Some(why) = &self.unread {
             return Some(why.clone());
         }
-        let Some(facts) = &self.facts else { return Some(format!("Reading {}.", self.file_name())) };
+        let Some(facts) = &self.facts else { return Some(self.no_file().map_or_else(|| format!("Reading {}.", self.file_name()), str::to_owned)) };
         if let Some((why, _)) = file_error(facts) {
             return Some(why.to_string());
         }
@@ -270,11 +282,15 @@ impl ImportForm {
     }
 
     /// Why IMPORT is off when no other line says it, for the line under the fields: FILE empty,
-    /// NAME or NEW FILE empty before anything was typed there, no table ticked. A file being read,
-    /// unread or unfit says so under FILE, a NAME emptied by typing under NAME.
+    /// NAME or NEW FILE empty before anything was typed there, no table ticked, FILE naming no
+    /// file. A file being read, unread or unfit says so under FILE, a NAME emptied by typing under
+    /// NAME.
     fn off_unsaid(&self) -> Option<&'static str> {
         if self.file.text.trim().is_empty() {
             return Some(CHOOSE_FILE);
+        }
+        if self.facts.is_none() && self.unread.is_none() {
+            return self.no_file();
         }
         let facts = self.facts.as_ref().filter(|_| self.unread.is_none())?;
         if file_error(facts).is_some() {
@@ -314,9 +330,13 @@ impl ImportForm {
         Ok(params)
     }
 
-    /// IMPORT was refused at once with `e`: an error about a path shows under FILE and the
-    /// dialog stays (`true`).
+    /// IMPORT was refused at once with `e`: an error about NAME (the engine's `data.param`)
+    /// shows under NAME, one about a path under FILE, and the dialog stays (`true`).
     pub(crate) fn refused(&mut self, e: &EngineError) -> bool {
+        if e.data()["param"] == "name" {
+            self.name_error = Some(crate::app::notice_text(e));
+            return true;
+        }
         self.file.refused(e)
     }
 
@@ -553,10 +573,15 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut ImportForm, pickers: &mut pic
             } else {
                 label(ui, "Name", |_| {});
                 let empty = form.name.trim().is_empty() && form.named;
-                let input = Input::data(&mut form.name).id(egui::Id::new("dialog-name")).desired_width(NAME_W).error(empty);
-                let field = Field::unlabelled(input).error(empty.then_some(NO_NAME)).show(ui);
+                let error = if empty { Some(NO_NAME) } else { form.name_error.as_deref() };
+                let input = Input::data(&mut form.name).id(egui::Id::new("dialog-name")).desired_width(NAME_W).error(error.is_some());
+                let field = Field::unlabelled(input).error(error).show(ui);
+                if let (Some(e), Some(line)) = (error, &field.error) {
+                    tags.tag_value("dialog-name-error", line, e);
+                }
                 if field.input.changed() {
                     form.named = true;
+                    form.name_error = None;
                 }
                 entered |= field.input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 tags.tag_value("dialog-name", &field.input, form.name.as_str());
@@ -821,6 +846,22 @@ mod tests {
         let data = json!({ "connection": 1, "folder": home.home });
         let form = ImportForm::new(&data, Some(DbKind::Postgres), ("Shop local", "PostgreSQL 14.25"), "", None, None);
         assert_eq!(form.off_unsaid(), Some(CHOOSE_FILE));
+        // FILE names no file: nothing reads it, and why is said under the fields and on IMPORT; a
+        // file put there later is read without FILE being edited.
+        let mut form = ImportForm::new(&data, Some(DbKind::Postgres), ("Shop local", "PostgreSQL 14.25"), "", None, None);
+        let (path, no_file) = (home.home.join("shop.dump"), "There is no file at FILE.");
+        for (typed, why) in [
+            ("shop.dump".to_owned(), crate::export_dialog::NOT_WHOLE),
+            (home.home.join("gone/shop.dump").display().to_string(), crate::export_dialog::NO_FOLDER),
+            (path.display().to_string(), no_file),
+            (home.home.display().to_string(), no_file),
+        ] {
+            form.file.text = typed.clone();
+            assert_eq!((form.next_read(), form.off_unsaid(), form.off().as_deref()), (None, Some(why), Some(why)), "{typed}");
+        }
+        form.file.text = path.display().to_string();
+        std::fs::write(&path, b"PGDMP").unwrap();
+        assert_eq!(form.next_read(), Some(path), "a file put there later is read");
         let mut unnamed = archive();
         unnamed["suggestedName"] = json!("");
         let (mut form, _home) = read(DbKind::Postgres, unnamed);

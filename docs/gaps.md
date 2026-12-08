@@ -1,6 +1,6 @@
 # Gaps
 
-> **Last reviewed:** 2026-11-08 · **Last updated:** 2026-12-08 · **Change:** minor (entry 93 dropped with the replace; entries 90 to 92, 94 and 95 say what the tools' own import and export leave, among them the checks a MySQL or MariaDB file escapes, the SSH forward's reach, which tools run, and four small limits of imports and exports) · **Target:** Beekeeper Studio 5.5.7
+> **Last reviewed:** 2026-11-08 · **Last updated:** 2026-12-08 · **Change:** minor (entry 93 dropped with the replace; entries 90 to 92, 94 and 95 say what the tools' own import and export leave, among them the checks a MySQL or MariaDB file escapes, the SSH forward's reach, which tools run, and four small limits of imports and exports; entry 95: a cancelled import's database left behind is said; a failed import into a new SQLite file says nothing of a file it could not remove) · **Target:** Beekeeper Studio 5.5.7
 
 Ranked by user impact; pick from the top. Each entry says what is missing or limited, the evidence a reviewer can rerun, who it hurts and an estimate. Hours are agent wall-clock hours, **estimated**. Timings are **measured**, in a dev build (the workspace's dev profile: dbee's crates at opt-level 1, dependencies at 2). They are quoted from [`target-app-parity.md`](target-app-parity.md), "Performance", which holds every measurement with its machine, runs and load averages.
 
@@ -122,7 +122,7 @@ None open. Entry 1, no export or import of files, is dropped: file export and im
 - **Limit:**
   - The Windows, macOS and FreeBSD code paths (tool search, processes, file permissions) are written and were not run. Windows: not run for this change; a run's password files go in a folder under `%LOCALAPPDATA%\dbee\run`, where dbee sets no access list.
   - A CSV, JSON or JSON Lines file written while its import reads it is imported as it is read, with no word: a changed file is looked for once, before the first row, by the file's metadata only, so a rewrite in place to the same length within one tick of the file system's clock passes.
-  - A cancelled import into a new database whose drop then fails shows no notice in the window; the command's answer names the database left behind.
+  - A failed import into a new SQLite file whose part file could not be removed does not name it: the engine reports nothing of it, so the notice says nothing of what is left.
   - When the connection is lost exactly while `CREATE DATABASE` is answered, dbee does not know the database was made and does not drop it: it stays, empty, on the server.
   - A new database that no connection can be opened to drop after a failure or a CANCEL stays on the server; the error names it, with whatever had loaded into it.
   - Importing a file into a table with STOP, for a row whose key is already there: dbee reads the file again to name both rows, and that second reading cannot be cancelled.
@@ -664,6 +664,7 @@ None open. Entry 1, no export or import of files, is dropped: file export and im
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-08 | minor | Entry 95: a cancelled import whose new database could not be dropped is said in the window, so its line goes; a failed import into a new SQLite file whose part file could not be removed is not named, and the notice says nothing of what is left. |
 | 2026-12-08 | minor | Entry 94 lists what the check for a MySQL or MariaDB file that names a database of its own does not see, the SSH forward's reach on macOS and Windows, which tools dbee runs by itself, and the unmeasured MariaDB packages; entry 95 lists a lost `CREATE DATABASE` answer, a new database no connection can drop, the second reading of an import's STOP, a child of two exported parents, and that a killed PostgreSQL import also leaves its database. |
 | 2026-12-08 | minor | Entry 93 dropped: replacing from a dump is cut. Entry 92 says there is no replace on any engine; entry 94 lists the accepted limits of the tools' own import and export (`psql`'s `begin`, owners and grants, DEFINER, MariaDB sequences and `--ssl-fp`, SQLite's file copy and `.sql` limits); entry 95 loses what described cut things. The entries after 1 keep their numbers. |
 | 2026-12-08 | minor | Entries 93 to 95: the replace confirmation lists every kind of what goes with the replaced tables, a pick's notice names what it left out, nothing counts as seen under an open list, Page Down lands on a part as tall as the view. Entry 93 keeps the part taller than a small window's scrolling area (a kind with very many entries is one part), Page Down below 0.5 pixels per point, the default privileges, the right given back and the hover-only reason. |

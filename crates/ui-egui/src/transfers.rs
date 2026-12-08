@@ -263,7 +263,7 @@ pub(crate) fn ended(command: &str, params: &Json, result: &Result<Json, EngineEr
                 done,
             ))
         }
-        Err(e) if command == "database.export" && e.code() != "cancelled" => Some(database_failed(e, database, last)),
+        Err(e) if command == "database.export" && e.code() != "cancelled" => Some(database_failed(e, database, params["keepOwners"] == true, last)),
         Ok(done) if command == "schema.exportTables" => {
             // `Exported 3 tables, 61,904 rows, to shop-2026-12-05-1432`.
             let folder = done["folder"].as_str().unwrap_or_default();
@@ -328,7 +328,8 @@ pub(crate) fn ended(command: &str, params: &Json, result: &Result<Json, EngineEr
 }
 
 /// The notice for the end of a database import run with `params` into `database`: what was
-/// imported; a failure in [`database_failure`]'s words, until closed; a cancel nothing.
+/// imported; a failure in [`database_failure`]'s words, until closed; a cancel nothing, unless
+/// its new database could not be dropped.
 fn import_ended(params: &Json, result: &Result<Json, EngineError>, database: &str) -> Option<Notice> {
     let path = params["path"].as_str().unwrap_or_default();
     let file = std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -344,12 +345,12 @@ fn import_ended(params: &Json, result: &Result<Json, EngineError>, database: &st
             };
             Some(warned(Notice::new(Kind::Success, left_out(text, &done["pickLeftOut"])), done))
         }
-        Err(e) if e.code() == "cancelled" => None,
+        Err(e) if e.code() == "cancelled" && e.data()["leftDatabase"].is_null() => None,
         Err(e) => {
-            let side = Side::Import { file: &file };
+            let side = Side::Import { file: &file, into_file: params["file"].is_string() };
             let into = params["name"].as_str().unwrap_or(database);
             let data = e.data();
-            let text = database_failure(e.code(), &data, &e.to_string(), into, side);
+            let text = database_failure(e.code(), &data, &e.to_string(), into, side, params["keepOwners"] == true);
             let notice = Notice::new(Kind::Error, text.clone()).stays();
             Some(match statement_details(e.code(), &data, &file, &text.to_string()) {
                 Some(params) => notice.action("Details", crate::output_dialog::SHOW_OUTPUT, params),
@@ -463,8 +464,8 @@ pub(crate) fn last_for(last: Option<&Json>, job: Option<dbee_engine::JobId>) -> 
 /// DETAILS when a tool ran for it: the session's `lastTransfer` (`last`) for this failure holds
 /// its command line and output, which DETAILS opens ([`crate::output_dialog`]). The notice keeps
 /// them, so a later transfer's outcome does not change what its DETAILS shows.
-fn database_failed(e: &EngineError, database: &str, last: Option<&Json>) -> Notice {
-    let text = database_failure(e.code(), &e.data(), &e.to_string(), database, Side::Export);
+fn database_failed(e: &EngineError, database: &str, keep_owners: bool, last: Option<&Json>) -> Notice {
+    let text = database_failure(e.code(), &e.data(), &e.to_string(), database, Side::Export, keep_owners);
     let mut notice = Notice::new(Kind::Error, text.clone()).stays();
     let ran = last.filter(|l| l["code"] == e.code() && (l["command"].is_string() || l["output"].is_string()));
     if let Some(last) = ran {
@@ -475,11 +476,11 @@ fn database_failed(e: &EngineError, database: &str, last: Option<&Json>) -> Noti
 }
 
 /// What a failed database transfer did, for its words: an export of a database, or an import
-/// of the file named `file` into a new database.
+/// of the file named `file` into a new database (`into_file`: a new SQLite file).
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Side<'a> {
     Export,
-    Import { file: &'a str },
+    Import { file: &'a str, into_file: bool },
 }
 
 impl Side<'_> {
@@ -487,6 +488,8 @@ impl Side<'_> {
     fn tail(self) -> &'static str {
         match self {
             Side::Export => NONE_WRITTEN,
+            // The engine does not name a new SQLite file it could not remove: nothing is said.
+            Side::Import { into_file: true, .. } => "",
             Side::Import { .. } => NONE_LEFT,
         }
     }
@@ -506,12 +509,14 @@ const NONE_MADE: &str = " No database was made.";
 
 /// Why a database export or import failed, from the engine's error `code`, `data` and
 /// `message`: a tool failure whose cause the engine knows (`known`, about `object`) in its own
-/// words, else the tool's first line; a tool gone since the dialog, or refused, as the dialog
+/// words, else the engine's message (the tool's first line and what it adds); a tool gone since
+/// the dialog, or refused, as the dialog
 /// says it; a file the import refused as it is, in the engine's sentence; a server error of
 /// SQLite's import after the file's name; any other error its message. A new database the failed import left on the server
 /// (`leftDatabase`) is named at the end, once, in the engine's own sentence about it, which says
-/// what to do with it.
-fn database_failure(code: &str, data: &Json, message: &str, database: &str, side: Side<'_>) -> Words {
+/// what to do with it. A missing role or definer says to turn off Keep owners and grants only
+/// when the command sent it on (`keep_owners`): elsewhere there is no such box.
+fn database_failure(code: &str, data: &Json, message: &str, database: &str, side: Side<'_>, keep_owners: bool) -> Words {
     let text = |key: &str| data[key].as_str().map(str::trim).filter(|s| !s.is_empty());
     let left = data["leftDatabase"].as_str().filter(|name| !name.trim().is_empty() && matches!(side, Side::Import { .. }));
     // The engine ends its message with a sentence of its own about the database left
@@ -530,7 +535,7 @@ fn database_failure(code: &str, data: &Json, message: &str, database: &str, side
         None => (message, Words::from(side.tail())),
     };
     let file = match side {
-        Side::Import { file } => file,
+        Side::Import { file, .. } => file,
         Side::Export => "",
     };
     match code {
@@ -538,6 +543,7 @@ fn database_failure(code: &str, data: &Json, message: &str, database: &str, side
             let tool = text("tool").unwrap_or("The tool");
             let object = text("object");
             let noun = side.noun();
+            let here = if keep_owners { " doesn't exist here: turn off Keep owners and grants." } else { " doesn't exist on this server." };
             match (text("known"), object) {
                 (Some("connectionLost"), _) => Words::default().name(tool).plain(" lost the connection to the server.").and(&tail),
                 (Some("diskFull"), _) => Words::from("The disk is full.").and(&tail),
@@ -554,18 +560,12 @@ fn database_failure(code: &str, data: &Json, message: &str, database: &str, side
                 (Some("databaseMissing"), named) => {
                     Words::from("The database ").name(named.unwrap_or(database)).plain(" isn't on the server.").and(&tail)
                 }
-                (Some("roleMissing"), Some(role)) => {
-                    Words::from("Role ").name(role).plain(" doesn't exist here: turn off Keep owners and grants.").and(&tail)
-                }
-                (Some("roleMissing"), None) => Words::from("A role the file names doesn't exist here: turn off Keep owners and grants.").and(&tail),
-                (Some("definerMissing"), Some(user)) => {
-                    Words::from("User ").name(user).plain(" doesn't exist here: turn off Keep owners and grants.").and(&tail)
-                }
-                (Some("definerMissing"), None) => {
-                    Words::from("A definer the file names doesn't exist here: turn off Keep owners and grants.").and(&tail)
-                }
+                (Some("roleMissing"), Some(role)) => Words::from("Role ").name(role).plain(here).and(&tail),
+                (Some("roleMissing"), None) => Words::from(format!("A role the file names{here}")).and(&tail),
+                (Some("definerMissing"), Some(user)) => Words::from("User ").name(user).plain(here).and(&tail),
+                (Some("definerMissing"), None) => Words::from(format!("A definer the file names{here}")).and(&tail),
                 (Some("archiveTooNew"), _) => Words::default().name(tool).plain(" can't read this archive: it is newer.").and(&tail),
-                _ => failed_with(database, text("firstLine").unwrap_or(message.trim()), side, &tail),
+                _ => failed_with(database, message.trim(), side, &tail),
             }
         }
         "server" if matches!(side, Side::Import { .. }) => {
@@ -585,6 +585,7 @@ fn database_failure(code: &str, data: &Json, message: &str, database: &str, side
             Words::from(format!("{why}.")).and(&tail).plain(what)
         }
         "dumpIncomplete" => Words::default().name(file).plain(" ends in the middle of a statement: it was cut short.").and(&tail),
+        "cancelled" => Words::from(format!("The {} was cancelled.", side.noun())).and(&tail),
         // The SSH server's doing, not the database's: where the connection was to go, and the
         // SSH server's reason when it gave one.
         "forwardRefused" => {
@@ -966,13 +967,35 @@ mod tests {
             "The import failed: the file cannot be opened. No database was left behind."
         );
         let role = json!({ "tool": "psql", "firstLine": "psql:<stdin>:12: ERROR:  role \"app_owner\" does not exist", "known": "roleMissing", "object": "app_owner" });
+        assert_eq!(import_failed("toolFailed", "m", role.clone()), "Role app_owner doesn't exist on this server. No database was left behind.");
+        // Keep owners and grants sent on (an archive's): turning it off is what to do.
+        let kept = json!({ "path": "/tmp/shop.dump", "name": "shop_new", "keepOwners": true });
+        let e = EngineError::Db { code: "toolFailed", message: "m".into(), data: role };
         assert_eq!(
-            import_failed("toolFailed", "m", role),
-            "Role app_owner doesn't exist here: turn off Keep owners and grants. No database was left behind."
+            ended("database.import", &kept, &Err(e), "shop", None).flatten().map(|n| n.text.to_string()).as_deref(),
+            Some("Role app_owner doesn't exist here: turn off Keep owners and grants. No database was left behind.")
         );
+        let definer = json!({ "tool": "mysql", "firstLine": "ERROR 1449 (HY000) at line 9: The user specified as a definer ('dev'@'%') does not exist",
+                              "known": "definerMissing", "object": "'dev'@'%'" });
+        assert_eq!(import_failed("toolFailed", "m", definer), "User 'dev'@'%' doesn't exist on this server. No database was left behind.");
+        // MySQL's client: the engine's message says more than the client's line, what to do and
+        // the servers' versions.
+        let line = "ERROR 1227 (42000) at line 3: Access denied; you need (at least one of) the SUPER or SET_USER_ID privilege(s) for this operation";
+        let said = format!(
+            "{line}. The file names another account than yours as a DEFINER=, which only an account with that privilege may do: import the \
+             file as such an account, or remove its DEFINER= clauses. The file was made from MySQL 8.0.46; this server is MySQL 5.7.44."
+        );
+        let refused = json!({ "tool": "mysql", "firstLine": line, "known": "definerNotAllowed" });
+        assert_eq!(import_failed("toolFailed", &said, refused), format!("The import failed: {said} No database was left behind."));
         // SQLite's import runs the file itself: the server's words after the file's name.
         let server = json!({ "serverCode": "1", "message": "no such table: orders" });
-        assert_eq!(import_failed("server", "m", server), "shop.sql failed: no such table: orders. No database was left behind.");
+        assert_eq!(import_failed("server", "m", server.clone()), "shop.sql failed: no such table: orders. No database was left behind.");
+        // Into a new SQLite file, which the engine does not name when it could not remove it:
+        // nothing is said of what is left.
+        let into_file = json!({ "path": "/tmp/shop.sql", "file": "/tmp/shop-import.sqlite" });
+        let e = EngineError::Db { code: "server", message: "m".into(), data: server };
+        let said = ended("database.import", &into_file, &Err(e), "shop", None).flatten().map(|n| n.text.to_string());
+        assert_eq!(said.as_deref(), Some("shop.sql failed: no such table: orders."));
         assert_eq!(
             import_failed("dumpIncomplete", "m", json!({})),
             "shop.sql ends in the middle of a statement: it was cut short. No database was left behind."
@@ -1002,6 +1025,7 @@ mod tests {
             ("connectionLost", &left, "The connection was lost.", "The import failed: the connection was lost."),
             ("server", &left, "Lost connection to server during query.", "shop.sql failed: Lost connection to server during query."),
             ("toolFailed", &tool, "pg_restore failed.", "pg_restore lost the connection to the server."),
+            ("cancelled", &left, "Cancelled.", "The import was cancelled."),
         ];
         for sentence in [pg, mysql, kept] {
             for &(code, data, before, lead) in &leads {

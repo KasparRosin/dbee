@@ -1220,7 +1220,9 @@ fn new_table_failed(table: &TableRef, path: &std::path::Path, f: dbee_transfer::
         }
         F::NotDropped { first, error } => {
             let base = new_table_failed(table, path, *first, also);
-            let message = format!("{base} The new table {} could not be dropped again ({error}): drop it by hand.", table.display());
+            // A cancel's "nothing was written or changed" is untrue of the table left behind.
+            let said = base.to_string().replace("; nothing was written or changed.", ".");
+            let message = format!("{said} The new table {} could not be dropped again ({error}): drop it by hand.", table.display());
             let mut data = base.data();
             if !data.is_object() {
                 data = json!({});
@@ -1768,7 +1770,8 @@ mod new_table_tests {
     use super::*;
     use dbee_transfer::import::{ImportFailed, Problem};
 
-    /// A failed import whose new table could not be dropped again names that table in its data.
+    /// A failed import whose new table could not be dropped again names that table in its data,
+    /// and its message never says that nothing was written.
     #[test]
     fn a_new_table_not_dropped_again_is_named_in_the_data() {
         let table = TableRef { schema: "app".into(), name: "prices".into() };
@@ -1778,6 +1781,7 @@ mod new_table_tests {
             let f = ImportFailed::NotDropped { first: Box::new(first), error: dbee_driver::DbError::Other("lost".into()) };
             let e = new_table_failed(&table, path, f, "");
             assert_eq!(e.data()["leftTable"], json!({ "schema": "app", "name": "prices" }), "{e}");
+            assert!(!e.to_string().contains("nothing was written"), "{e}");
         }
         let e = new_table_failed(&table, path, ImportFailed::Cancelled, "");
         assert!(e.data().get("leftTable").is_none(), "{e}");
