@@ -200,11 +200,14 @@ fn transfer_sentence(kind: TransferKind, file: Option<&str>, schema: Option<&str
         (TransferKind::DatabaseImport, _, _, Some(d)) => named("Importing into ", d, " is still running."),
         (TransferKind::DatabaseImport, ..) => Words::from("An import is still running."),
     };
-    let leaves = match (kind, file, schema) {
-        (TransferKind::Export, None, Some(_)) => "no files are left",
-        (TransferKind::Export | TransferKind::DatabaseExport, ..) => "no file is left",
-        (TransferKind::Import, ..) => "nothing is written",
-        (TransferKind::DatabaseImport, ..) => "nothing is changed",
+    // Several tables are written a file each, each whole: those done stay.
+    if let (TransferKind::Export, None, Some(_)) = (kind, file, schema) {
+        return running.plain(format!(" {doing} stops it: the files already written stay, and the one being written is removed."));
+    }
+    let leaves = match kind {
+        TransferKind::Export | TransferKind::DatabaseExport => "no file is left",
+        TransferKind::Import => "nothing is written",
+        TransferKind::DatabaseImport => "nothing is changed",
     };
     running.plain(format!(" {doing} stops it, and {leaves}."))
 }
