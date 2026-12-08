@@ -361,26 +361,13 @@ fn import_ended(params: &Json, result: &Result<Json, EngineError>, database: &st
     }
 }
 
-/// What DETAILS opens for an import that stopped at a statement of `file` (error `code` with
-/// `data`; `text` the notice's line): the statement, where it is, and the server's whole error
-/// (message, detail, hint) for one it rejected, or what to do for one refused before it ran.
-/// `None` without a statement: nothing more to show than the line.
+/// What DETAILS opens for an import refused at a statement of `file` (error `code` with `data`;
+/// `text` the notice's line): the statement, where it is, and what to do. `None` for any other
+/// error, and without a statement: nothing more to show than the line.
 fn statement_details(code: &str, data: &Json, file: &str, text: &str) -> Option<Json> {
-    let statement = data["statement"].as_str().filter(|s| !s.trim().is_empty())?;
-    let said = |v: &Json| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
-    let (server_error, what_to_do) = match code {
-        "dumpRefused" => (None, said(&data["whatToDo"]["message"])),
-        _ => {
-            let parts: Vec<String> =
-                [said(&data["message"]), said(&data["detail"]).map(|d| format!("DETAIL: {d}")), said(&data["hint"]).map(|h| format!("HINT: {h}"))]
-                    .into_iter()
-                    .flatten()
-                    .collect();
-            ((!parts.is_empty()).then(|| parts.join("\n")), None)
-        }
-    };
-    Some(json!({ "title": "The import failed", "text": text, "line": data["line"], "file": file, "statement": statement,
-                 "serverError": server_error, "whatToDo": what_to_do }))
+    let statement = data["statement"].as_str().filter(|s| !s.trim().is_empty() && code == "dumpRefused")?;
+    let what_to_do = data["whatToDo"]["message"].as_str().map(str::trim).filter(|s| !s.is_empty());
+    Some(json!({ "title": "The import failed", "text": text, "line": data["line"], "file": file, "statement": statement, "whatToDo": what_to_do }))
 }
 
 /// `text`, then what tables picked from an archive left out (`pickLeftOut`: `{count, listed:
@@ -522,8 +509,8 @@ const NONE_MADE: &str = " No database was made.";
 /// Why a database export or import failed, from the engine's error `code`, `data` and
 /// `message`: a tool failure whose cause the engine knows (`known`, about `object`) in its own
 /// words, else the tool's first line; a tool gone since the dialog, or refused, as the dialog
-/// says it; a statement of the file the import refused or the server rejected, by its line; any
-/// other error its message. A new database the failed import left on the server
+/// says it; a file the import refused as it is, in the engine's sentence; a server error of
+/// SQLite's import after the file's name; any other error its message. A new database the failed import left on the server
 /// (`leftDatabase`) is named at the end, once, in the engine's own sentence about it, which says
 /// what to do with it.
 fn database_failure(code: &str, data: &Json, message: &str, database: &str, side: Side<'_>) -> Words {
@@ -548,13 +535,8 @@ fn database_failure(code: &str, data: &Json, message: &str, database: &str, side
         Side::Import { file } => file,
         Side::Export => "",
     };
-    // `Line 4,120 of shop.sql` (`shop.sql` without a line).
-    let at_line = || match data["line"].as_u64() {
-        Some(line) => Words::from(format!("Line {} of ", thousands(line))).name(file),
-        None => Words::default().name(file),
-    };
     match code {
-        "toolFailed" | "server" if text("known").is_some() || code == "toolFailed" => {
+        "toolFailed" => {
             let tool = text("tool").unwrap_or("The tool");
             let object = text("object");
             let noun = side.noun();
@@ -596,24 +578,22 @@ fn database_failure(code: &str, data: &Json, message: &str, database: &str, side
                         None => lead.plain("something in it is newer than this server understands.").and(&tail),
                     }
                 }
-                _ if code == "server" => at_line().plain(format!(" failed: {}.", message_of(data, message))).and(&tail),
                 _ => failed_with(database, text("firstLine").unwrap_or(message.trim()), side, &tail),
             }
         }
-        "server" if matches!(side, Side::Import { .. }) => at_line().plain(format!(" failed: {}.", message_of(data, message))).and(&tail),
+        "server" if matches!(side, Side::Import { .. }) => Words::default().name(file).plain(format!(" failed: {}.", message_of(data, message))).and(&tail),
         "dumpRefused" => {
             let why = data["why"]["message"].as_str().unwrap_or(message).trim().trim_end_matches('.');
             let what = data["whatToDo"]["message"].as_str().map(|w| format!(" {}", w.trim())).unwrap_or_default();
-            // A file of rows only, or one whose head names a database of its own, is refused
-            // before a new database is made: none was dropped. The first has no line, the
-            // second's why names it: either why is the sentence.
+            // The why is the sentence: one about a line names it itself. A file of rows only, or
+            // one whose head names a database of its own, is refused before a new database is
+            // made: none was dropped.
             let before = matches!(data["why"]["code"].as_str(), Some("rowsOnly" | "namesDatabase"));
-            let said = if data["line"].is_u64() && !before { at_line().plain(format!(": {why}.")) } else { Words::from(format!("{why}.")) };
             let tail = match side {
                 Side::Import { .. } if before => Words::from(NONE_MADE),
                 _ => tail,
             };
-            said.and(&tail).plain(what)
+            Words::from(format!("{why}.")).and(&tail).plain(what)
         }
         "dumpIncomplete" => Words::default().name(file).plain(" ends in the middle of a statement: it was cut short.").and(&tail),
         // The SSH server's doing, not the database's: where the connection was to go, and the
@@ -970,26 +950,21 @@ mod tests {
         assert_eq!(said, [("zoneNotNamed".to_owned(), message.to_owned())]);
     }
 
-    /// A statement the server rejected, or one refused before it ran, has DETAILS with the
-    /// statement, its line and the error; a file cut short has nothing more than its line.
+    /// A file refused at a statement (one that names a database of its own) has DETAILS with the
+    /// statement, its line and what to do; a file cut short has nothing more than its line.
     #[test]
     fn a_statement_an_import_stopped_at_has_details() {
         let details = |code: &'static str, data: Json| {
             let e = EngineError::Db { code, message: "refused".into(), data };
             imported(Err(e)).and_then(|n| n.action).map(|a| (a.label, a.command, a.params))
         };
-        let rejected = json!({ "line": 812, "statement": "INSERT INTO prices VALUES (1, 'x')", "serverCode": "23505",
-                               "message": "duplicate key value", "detail": "Key (id)=(1) already exists." });
-        let (label, command, params) = details("server", rejected).unwrap_or_else(|| panic!("DETAILS for a rejected statement"));
+        let refused = json!({ "why": { "code": "namesDatabase", "message": "Line 3 switches to a database of its own (USE `shop`;)." },
+                              "statement": "USE `shop`;", "line": 3,
+                              "whatToDo": { "code": "dumpOneDatabase", "message": "Make the dump of one database." } });
+        let (label, command, params) = details("dumpRefused", refused).unwrap_or_else(|| panic!("DETAILS for a refused statement"));
         assert_eq!((label.as_str(), command), ("Details", crate::output_dialog::SHOW_OUTPUT));
-        assert_eq!((&params["line"], &params["file"]), (&json!(812), &json!("shop.sql")));
-        assert_eq!(params["statement"], json!("INSERT INTO prices VALUES (1, 'x')"));
-        assert_eq!(params["serverError"], json!("duplicate key value\nDETAIL: Key (id)=(1) already exists."));
-        let refused = json!({ "why": { "code": "notADumpStatement", "message": "a statement no dump tool writes" },
-                              "statement": "ALTER SYSTEM SET x = 1", "line": 4120,
-                              "whatToDo": { "code": "useADump", "message": "Use a file a dump tool made." } });
-        let (_, _, params) = details("dumpRefused", refused).unwrap_or_else(|| panic!("DETAILS for a refused statement"));
-        assert_eq!((&params["whatToDo"], &params["serverError"]), (&json!("Use a file a dump tool made."), &Json::Null));
+        assert_eq!((&params["line"], &params["file"]), (&json!(3), &json!("shop.sql")));
+        assert_eq!((&params["statement"], &params["whatToDo"]), (&json!("USE `shop`;"), &json!("Make the dump of one database.")));
         assert!(crate::output_dialog::Output::from(&params).is_ok(), "the dialog opens on it");
         assert_eq!(details("dumpIncomplete", json!({ "madeBy": { "tool": "pg_dump", "version": "18.7" } })), None, "nothing more to show");
     }
@@ -1001,26 +976,14 @@ mod tests {
             import_failed("file", "The file cannot be opened.", json!({})),
             "The import failed: the file cannot be opened. No database was left behind."
         );
-        let server = json!({ "line": 4120, "statement": "ALTER TABLE public.orders OWNER TO app_owner", "serverCode": "42704",
-                             "message": "role \"app_owner\" does not exist", "known": "roleMissing", "object": "app_owner" });
+        let role = json!({ "tool": "psql", "firstLine": "psql:<stdin>:12: ERROR:  role \"app_owner\" does not exist", "known": "roleMissing", "object": "app_owner" });
         assert_eq!(
-            import_failed("server", "m", server.clone()),
+            import_failed("toolFailed", "m", role),
             "Role app_owner doesn't exist here: turn off Keep owners and grants. No database was left behind."
         );
-        let mut unknown = server;
-        if let Some(o) = unknown.as_object_mut() {
-            o.remove("known");
-            o.remove("object");
-        }
-        assert_eq!(
-            import_failed("server", "m", unknown),
-            "Line 4,120 of shop.sql failed: role \"app_owner\" does not exist. No database was left behind."
-        );
-        let refused = json!({ "line": 12, "why": { "code": "connect", "message": "dbee doesn't run \\connect." }, "whatToDo": { "code": "removeIt", "message": "Remove the line." } });
-        assert_eq!(
-            import_failed("dumpRefused", "m", refused),
-            "Line 12 of shop.sql: dbee doesn't run \\connect. No database was left behind. Remove the line."
-        );
+        // SQLite's import runs the file itself: the server's words after the file's name.
+        let server = json!({ "serverCode": "1", "message": "no such table: orders" });
+        assert_eq!(import_failed("server", "m", server), "shop.sql failed: no such table: orders. No database was left behind.");
         assert_eq!(
             import_failed("dumpIncomplete", "m", json!({})),
             "shop.sql ends in the middle of a statement: it was cut short. No database was left behind."

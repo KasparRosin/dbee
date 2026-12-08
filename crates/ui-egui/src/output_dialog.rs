@@ -8,14 +8,14 @@
 //! kept only the tool's last lines (`dropped`); then COPY ALL, which copies the command and the
 //! output, and CLOSE (Escape).
 //!
-//! A statement an import stopped at (one the server rejected, or one outside what a dump file
-//! may hold) shows instead: LINE (`4,120 of shop.sql`), STATEMENT (its first 120 characters as the
-//! engine kept them, in at most two lines), and under it the server's whole error or what to do.
-//! COPY ALL then copies the line, the statement and the error.
+//! A statement an import was refused at (a line that names a database of the file's own) shows
+//! instead: LINE (`4,120 of shop.sql`), STATEMENT (its first 120 characters as the engine kept
+//! them, in at most two lines), and under it what to do. COPY ALL then copies the line, the
+//! statement and what to do.
 //!
 //! Automation ids: `dialog-text`, `dialog-command` (value: the whole command), `dialog-output`
 //! (value: its line count), `dialog-output-count`, `dialog-line` (value: the line number, or null),
-//! `dialog-statement`, `dialog-server-error`, `dialog-what-to-do`, `dialog-copy-all`,
+//! `dialog-statement`, `dialog-what-to-do`, `dialog-copy-all`,
 //! `dialog-cancel` (CLOSE).
 
 use dbee_engine::{EngineError, Json};
@@ -46,8 +46,6 @@ pub(crate) struct Output {
     /// Where the statement is: `4,120 of shop.sql`, or the file alone; and its line number.
     at: Option<(String, Option<u64>)>,
     statement: Option<String>,
-    /// The server's whole error, for a statement it rejected.
-    server_error: Option<String>,
     /// What to do, for a statement refused before it ran.
     what_to_do: Option<String>,
 }
@@ -62,7 +60,7 @@ pub(crate) enum Act {
 
 impl Output {
     /// The dialog for `ui.showOutput`'s `{title?, text?, command?, output?, dropped?}`, or a
-    /// statement's `{line?, file?, statement, serverError?, whatToDo?}`: a command, an output or a
+    /// statement's `{line?, file?, statement, whatToDo?}`: a command, an output or a
     /// statement is needed, else there is nothing to show.
     pub(crate) fn from(params: &Json) -> Result<Output, EngineError> {
         let text = |key: &str| params[key].as_str().map(str::to_owned);
@@ -87,7 +85,6 @@ impl Output {
             cut: params["dropped"].as_u64().filter(|n| *n > 0),
             at,
             statement,
-            server_error: some("serverError"),
             what_to_do: some("whatToDo"),
         })
     }
@@ -111,7 +108,7 @@ impl Output {
                 Some((file, None)) => format!("{file}\n"),
                 None => String::new(),
             };
-            let error = self.server_error.as_ref().or(self.what_to_do.as_ref()).map(|e| format!("\n\n{e}")).unwrap_or_default();
+            let error = self.what_to_do.as_ref().map(|e| format!("\n\n{e}")).unwrap_or_default();
             return format!("{at}{statement}{error}");
         }
         let mut all = self.command.clone().unwrap_or_default();
@@ -183,8 +180,7 @@ pub(crate) fn draw(ctx: &egui::Context, out: &Output, tags: &mut Tags) -> Act {
     }
 }
 
-/// LINE, STATEMENT (two lines at most, cut with `…`, whole on hover), and the server's error or
-/// what to do under it.
+/// LINE, STATEMENT (two lines at most, cut with `…`, whole on hover), and what to do under it.
 fn statement_part(ui: &mut egui::Ui, out: &Output, statement: &str, tags: &mut Tags) {
     let t = tokens(ui.ctx());
     if let Some((at, line)) = &out.at {
@@ -199,13 +195,11 @@ fn statement_part(ui: &mut egui::Ui, out: &Output, statement: &str, tags: &mut T
     job.wrap.break_anywhere = true;
     let r = ui.add(Label::new(job)).hint(statement);
     tags.tag_value("dialog-statement", &r, statement);
-    for (said, heading, id) in [(&out.server_error, "Server error", "dialog-server-error"), (&out.what_to_do, "What to do", "dialog-what-to-do")] {
-        if let Some(said) = said {
-            ui.add_space(DIALOG_BODY_GAP);
-            label(ui, heading, |_| {});
-            let r = ui.add(Label::new(Text::Body.rich(said.as_str()).color(t.text)).wrap());
-            tags.tag_value(id, &r, said.as_str());
-        }
+    if let Some(said) = &out.what_to_do {
+        ui.add_space(DIALOG_BODY_GAP);
+        label(ui, "What to do", |_| {});
+        let r = ui.add(Label::new(Text::Body.rich(said.as_str()).color(t.text)).wrap());
+        tags.tag_value("dialog-what-to-do", &r, said.as_str());
     }
     ui.add_space(DIALOG_BODY_GAP);
 }
@@ -228,15 +222,15 @@ mod tests {
         assert!(Output::from(&json!({ "command": " " })).is_err(), "a blank command is none");
     }
 
-    /// A statement an import stopped at: its line in the file, the statement and the server's
-    /// error, which COPY ALL copies; without a line, the file alone.
+    /// A statement an import was refused at: its line in the file, the statement and what to do,
+    /// which COPY ALL copies; without a line, the file alone.
     #[test]
-    fn a_rejected_statement_shows_where_it_is_and_why() {
+    fn a_refused_statement_shows_where_it_is_and_what_to_do() {
         let out = Output::from(&json!({ "title": "The import failed", "line": 4120, "file": "shop.sql",
-            "statement": "ALTER TABLE public.orders OWNER TO app_owner", "serverError": "role \"app_owner\" does not exist" }))
+            "statement": "USE `other`;", "whatToDo": "Make the dump of one database." }))
         .unwrap();
         assert_eq!(out.at, Some(("4,120 of shop.sql".to_owned(), Some(4120))));
-        assert_eq!(out.all(), "Line 4,120 of shop.sql\nALTER TABLE public.orders OWNER TO app_owner\n\nrole \"app_owner\" does not exist");
+        assert_eq!(out.all(), "Line 4,120 of shop.sql\nUSE `other`;\n\nMake the dump of one database.");
         let refused =
             Output::from(&json!({ "file": "shop.sql", "statement": "ALTER SYSTEM SET x = 1", "whatToDo": "Use a file a dump tool made." })).unwrap();
         assert_eq!(refused.at, Some(("shop.sql".to_owned(), None)));

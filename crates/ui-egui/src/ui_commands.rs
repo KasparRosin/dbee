@@ -27,7 +27,7 @@
 //!   outside its own folders (`config`), only keeps the path it may show, and a test's stand-in
 //!   browser is handed it ([`crate::browser::FOLDER`]).
 //! - `ui.showOutput {title?, text?, command?, output?, dropped?}` or `{title?, text?, statement,
-//!   line?, file?, serverError?, whatToDo?}` (a failure's DETAILS): shows a tool's command line
+//!   line?, file?, whatToDo?}` (a failure's DETAILS): shows a tool's command line
 //!   and output, or the statement an import stopped at, in the tool-output dialog →
 //!   `{shown: true}`; none of a command, an output and a statement is `BadParams`. While another
 //!   dialog is open it is `busy` and that dialog stays.
@@ -156,7 +156,7 @@ pub const UI_COMMANDS: &[UiCommand] = &[
         // A failure's DETAILS.
         menu: &[],
         shortcut: None,
-        params: "{title?, text?, command?, output?, dropped?} | {title?, text?, statement, line?, file?, serverError?, whatToDo?} -> {shown}; the dialog shows the tool's command and output, or the statement",
+        params: "{title?, text?, command?, output?, dropped?} | {title?, text?, statement, line?, file?, whatToDo?} -> {shown}; the dialog shows the tool's command and output, or the statement",
         enabled: |_| Ok(()),
         run: show_output,
     },
