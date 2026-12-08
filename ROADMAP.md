@@ -1,17 +1,17 @@
 # dbee roadmap
 
-**Stage: pre-alpha** · next: alpha, once file export lands (M4). M1 "Daily Postgres workflow" and M2 "Three databases" are built and wait for their last check: a day of real use on the maintainer's own databases.
+**Stage: pre-alpha** · next: alpha. M1 "Daily Postgres workflow", M2 "Three databases" and M4 "Import and export" are built and wait for the same last check: a day of real use on the maintainer's own databases.
 
-> **Last reviewed:** 2026-11-23 · **Last updated:** 2026-11-26 · **Change:** minor (the update button's click opens the release's page, in the progress log; parity numbers unchanged) · **Target:** Beekeeper Studio 5.5.7
+> **Last reviewed:** 2026-11-23 · **Last updated:** 2026-12-07 · **Change:** minor (M4 is built: the sixth alpha gate row works, the file formats dimension, the progress log and the upcoming list; the stage and the overall parity unchanged) · **Target:** Beekeeper Studio 5.5.7
 
-Why pre-alpha: five of the six alpha gate rows work end to end, measured in the real window (`apps/dbee/tests/m1_day.rs` on Postgres, `apps/dbee/tests/m2_day.rs` on MySQL, MariaDB and SQLite; both `#[ignore]`: `cargo xtask ci` skips them, and the CI workflow runs them on a virtual screen on every pull request). They are connecting (a server also through an SSH tunnel), browsing and filtering tables, running a query, editing a row and copying results. The sixth, export to a file, is M4. Detail: [`docs/target-app-parity.md`](docs/target-app-parity.md) (the assessment), [`docs/gaps.md`](docs/gaps.md) (the ranked work list), [`docs/roadmap.md`](docs/roadmap.md) (gates and milestones); every doc is listed in [`docs/README.md`](docs/README.md).
+Why pre-alpha: all six alpha gate rows work end to end, measured in the real window (`apps/dbee/tests/m1_day.rs` on Postgres, `apps/dbee/tests/m2_day.rs` on MySQL, MariaDB and SQLite, `apps/dbee/tests/m4_day.rs` for export and import; all `#[ignore]`: `cargo xtask ci` skips them, and the CI workflow runs them on a virtual screen on every pull request). They are connecting (a server also through an SSH tunnel), browsing and filtering tables, running a query, editing a row, copying results and exporting to a file. The sixth is measured by `m4_day`: a table and a query result exported as CSV, a database exported as plain SQL (not an archive), and a dump and CSV files imported. M1, M2 and M4 are built and wait for the same last check, a day of real use on the maintainer's own databases. Detail: [`docs/target-app-parity.md`](docs/target-app-parity.md) (the assessment), [`docs/gaps.md`](docs/gaps.md) (the ranked work list), [`docs/roadmap.md`](docs/roadmap.md) (gates and milestones); every doc is listed in [`docs/README.md`](docs/README.md).
 
 ## Headline numbers
 
 | Number | Value | Kind |
 |---|---|---|
 | Overall parity with Beekeeper Studio | ~30 % | estimated (weighted dimensions, [target-app-parity](docs/target-app-parity.md)) |
-| Alpha gate rows that pass | 5 of 6, on all four engines | measured (`m1_day`, `m2_day` and the test suites, [roadmap](docs/roadmap.md)) |
+| Alpha gate rows that pass | 6 of 6, on all four engines | measured (`m1_day`, `m2_day`, `m4_day` and the test suites, [roadmap](docs/roadmap.md)) |
 | Commands registered | 68: 59 engine, 9 UI-only | measured (the command tables, 2026-11-23, and `query.sortResult` added on 2026-11-25) |
 | Tests | 1,848 `#[test]` attributes in 126,484 lines of Rust; the test harness lists 2,132 tests, the ignored ones included | measured (`cargo xtask stats --exact`, 2026-11-23) |
 
@@ -24,7 +24,7 @@ Why pre-alpha: five of the six alpha gate rows work end to end, measured in the 
 | UI | ~45 % (estimated) | not estimated yet | [ui-parity](docs/ui-parity.md) |
 | Performance | M1's targets met, again on every engine (measured); ~30 % against Beekeeper (estimated) | — | [target-app-parity](docs/target-app-parity.md) |
 | Stability | 20,000-step command fuzz clean (measured on 2026-11-06 with `DBEE_FUZZ_STEPS=20000`; ci runs 300 steps); ~25 % (estimated) | — | [target-app-parity](docs/target-app-parity.md) |
-| File formats (import/export) | 0 % (measured) | M4 | [file-format-parity](docs/file-format-parity.md) |
+| File formats (import/export) | ~40 % (estimated; set below the 56 % count of grades because nothing was used on real databases and only Linux was run) | not estimated as a whole (gaps 90 to 95) | [file-format-parity](docs/file-format-parity.md) |
 | Localization | 0 % (measured) | not estimated yet | [localization-parity](docs/localization-parity.md) |
 | Platforms | Linux x86_64 built, packaged and run; the rest built by the release pipeline, and only Windows ARM64 of them installed and started | — | [hardware-parity](docs/hardware-parity.md) |
 
@@ -42,7 +42,7 @@ Breadth grades Beekeeper's observed feature list row by row: done 1, partial 0.5
 | Results | 33 % | ~30 % | M4 | [target-app-parity](docs/target-app-parity.md) |
 | Data | 59 % | ~45 % | not estimated yet | [target-app-parity](docs/target-app-parity.md) |
 | Structure | 40 % | ~30 % | not estimated yet | [target-app-parity](docs/target-app-parity.md) |
-| Import/export | 0 % | 0 % | M4 | [file-format-parity](docs/file-format-parity.md) |
+| Import/export | 0 % (not regraded: its catalog rows are in the notes outside the repository) | 0 % | M4 | [file-format-parity](docs/file-format-parity.md) |
 | Tools, App | 5 % | ~4 % | not estimated yet | [target-app-parity](docs/target-app-parity.md) |
 
 ## Languages
@@ -55,12 +55,13 @@ Breadth grades Beekeeper's observed feature list row by row: done 1, partial 0.5
 
 1. The last check of M1 and M2: a day of real use of a Linux release build on the maintainer's own Postgres, MySQL, MariaDB and SQLite databases. Only the maintainer does this step; agents never connect to those databases.
 2. M3 Redesign: a new look and layout for every screen, with dark mode. Its screens are built (2026-11-20), and the fixes from looking at them are in up to 2026-11-23 (the grid's header and row selection, the cell editor, STRUCTURE's columns, the view switch, selected text); its last checks and the day pictures come next.
-3. M4 Import and export, for all four engines: file export and import, the last alpha gate row, and dump and restore with each engine's own tools.
+3. M4 Import and export, for all four engines: file export and import, the last alpha gate row, and dump and restore with each engine's own tools. It is built; what is left of it is [gaps.md](docs/gaps.md) entries 90 to 95, and it waits for a day of real use.
 
 ## Progress log
 
 | Date | Entry |
 |---|---|
+| 2026-12-07 | M4 "Import and export" built: a table, the rows a table tab shows, several tables or a query result to CSV, JSON, JSON Lines or SQL (a result cut at 10,000 rows is run again in full when it only reads); a whole database as a dump (`pg_dump`, `mysqldump`, `mariadb-dump`; SQLite written by dbee); a CSV, JSON or JSON Lines file into a table or as a new table (UTF-8, UTF-16, Windows-1252 or -1257); a dump into a new database, or replacing the open PostgreSQL or SQLite one; progress and CANCEL in the footer. MySQL and MariaDB cannot replace a live database. The M4 day runs in the real window (`apps/dbee/tests/m4_day.rs`); the rest in the tests listed in [file-format-parity](docs/file-format-parity.md). Not run for this entry. The alpha gate's sixth row, export to a file, now works end to end: six of six. Stage unchanged. |
 | 2026-11-26 | A click on `DOWNLOAD <version>` starts the desktop's opener with the release's page (run on Linux with a stand-in opener; a real browser, macOS and Windows were not run). In 0.3.1 and 0.3.2 the click opens nothing, so those two are updated by hand ([decisions.md](docs/decisions.md), 2026-11-26; [gaps.md](docs/gaps.md) entry 59). Releases carry a signed checksum file from 0.3.1 on. |
 | 2026-11-25 | A click on a column header of a query tab's result sorts it (asc, desc, then as the server sent it), as it does in a table tab. The result is sorted in memory, among the rows it holds, by dbee's own rules, not the database's `ORDER BY` ([decisions.md](docs/decisions.md), 2026-11-25; [gaps.md](docs/gaps.md) entries 7 and 89). |
 | 2026-11-23 | The update check: an installed copy asks GitHub for the newest release once a day, and when one is newer the right end of the menu bar reads `DOWNLOAD <version>`, which opens the release's page. Each package now says how it was installed. dbee installs nothing by itself yet, and releases are not signed ([gaps.md](docs/gaps.md) entry 59). |
@@ -80,6 +81,7 @@ Breadth grades Beekeeper's observed feature list row by row: done 1, partial 0.5
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-07 | minor | Progress log and upcoming list: M4 built. File formats dimension ~40 % (estimated; the count of grades in file-format-parity is 10 of 18, 56 %) from 0 %; Import/export breadth not regraded; overall parity ~30 % kept (31.6 % with the dimension); alpha gate 6 of 6. The commands and tests counts were not counted again, so they do not include M4. |
 | 2026-11-26 | minor | Progress log: the update button's click opens the release's page; releases signed from 0.3.1 on. Parity numbers unchanged. |
 | 2026-11-25 | minor | Progress log: a query result sorted by a header click. Commands: 68 (59 engine, 9 UI-only), `query.sortResult` added to the count of 2026-11-23; the tests were not counted again. Parity numbers unchanged. |
 | 2026-11-23 | minor | Progress log: the update check and its button. Headline numbers counted again: 67 commands (58 engine, 9 UI-only), 1,848 `#[test]` attributes in 126,484 lines, 2,132 tests listed by the harness. Parity numbers unchanged. |
