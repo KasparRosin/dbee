@@ -520,10 +520,18 @@ fn table_import(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> 
     let open = crate::transfers::side::open_side_connection(s, connection, dbee_driver::Purpose::Transfer, Arc::clone(&stop))?;
     let work = import_job(open, ask, Arc::clone(&stop), Arc::clone(&progress));
     let work = async move { work.await.map_err(|e| with_outcome(e, ROLLED_BACK)) };
+    let imported = table.clone();
     let from = tab.map_or(crate::transfers::TransferFrom::Table(table), crate::transfers::TransferFrom::Tab);
+    // The table has new rows and maybe a moved sequence: the catalog is read again, then its open
+    // table tabs show the rows it has now (a tab with staged edits, or showing STRUCTURE, stays as
+    // it is).
     let then = move |s: &mut Session| {
-        // The table has new rows and maybe a moved sequence: the catalog is read again.
-        let _ = s.execute("schema.refresh", json!({ "connection": connection }));
+        let again = imported.clone();
+        let reload = move |s: &mut Session| super::table::reload_tabs_of(s, connection, &again);
+        if let Err(e) = super::connection::refresh_then(s, connection, reload) {
+            log::info!("the catalog was not read again after an import: {}", e.code());
+            super::table::reload_tabs_of(s, connection, &imported);
+        }
     };
     let started = crate::transfers::Started { kind: crate::transfers::TransferKind::Import, connection, from, file: Some(path), stop, progress };
     let job = crate::transfers::start(s, "table.import", started, |_| work, then);
