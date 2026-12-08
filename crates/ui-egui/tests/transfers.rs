@@ -2125,8 +2125,11 @@ fn an_incomplete_or_mismatched_file_says_why_under_file() {
     assert!(!enabled(&mut ui, "dialog-ok"), "off for a cut file");
     assert!(ui.tag("dialog-off").is_none(), "said once, under FILE");
     let other = ui.home.home.join("other.sql");
-    std::fs::write(&other, "-- MySQL dump 10.13  Distrib 8.0.46, for Linux (x86_64)\nCREATE TABLE t (a int);\n-- Dump completed on 2026-12-05 20:00:00\n")
-        .unwrap();
+    std::fs::write(
+        &other,
+        "-- MySQL dump 10.13  Distrib 8.0.46, for Linux (x86_64)\nCREATE TABLE t (a int);\n-- Dump completed on 2026-12-05 20:00:00\n",
+    )
+    .unwrap();
     let sqlite = small_sqlite(&ui.home.home.join("files"));
     let empty = ui.home.home.join("empty.sql");
     std::fs::write(&empty, " \n\n").unwrap();
@@ -2360,8 +2363,11 @@ fn what_import_database_must_say_is_in_view_in_the_small_window() {
     let db = dbee_testkit::require_testdb!();
     let mut ui = Ui::connected_in(db, egui::vec2(640.0, 420.0));
     let other = ui.home.home.join("other.sql");
-    std::fs::write(&other, "-- MySQL dump 10.13  Distrib 8.0.46, for Linux (x86_64)\nCREATE TABLE t (a int);\n-- Dump completed on 2026-12-05 20:00:00\n")
-        .unwrap();
+    std::fs::write(
+        &other,
+        "-- MySQL dump 10.13  Distrib 8.0.46, for Linux (x86_64)\nCREATE TABLE t (a int);\n-- Dump completed on 2026-12-05 20:00:00\n",
+    )
+    .unwrap();
     import_file(&mut ui, &other);
     above_the_buttons(&mut ui, "dialog-file-error", 16.0);
     ui.key("Escape");
