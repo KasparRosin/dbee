@@ -381,8 +381,13 @@ impl Refused {
 /// 55: …`) as the message, the cause the matcher knows, and when the file was made on another
 /// server than this one, both (`versions`); its command line and output for `lastTransfer`.
 fn client_failed(ended: &Ended, shown: String, versions: Option<Versions>) -> Failed {
-    let first_line = ended.first_line();
-    let classified = ended.known();
+    // MariaDB's client prints the failing statement before its error line: only the client's
+    // error lines (`ERROR <code> …`) say what failed, never words of the statement.
+    let errors: Vec<String> = ended.lines.iter().filter(|l| l.starts_with("ERROR ")).cloned().collect();
+    let (first_line, classified) = match errors.first() {
+        Some(first) => (first.clone(), run::classify(&errors)),
+        None => (ended.first_line(), ended.known()),
+    };
     let refused = if classified.is_none() { definer_refused(&first_line) } else { None };
     let known = if refused == Some(Refused::Definer) { Some(Cause::DefinerNotAllowed) } else { classified.as_ref().map(|c| c.cause) };
     let mut message = if first_line.is_empty() { format!("{} failed", ended.tool) } else { first_line.clone() };
