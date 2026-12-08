@@ -1,6 +1,6 @@
 # Gaps
 
-> **Last reviewed:** 2026-11-08 · **Last updated:** 2026-12-08 · **Change:** minor (entries 93, 94 and 95: the window now lists what goes with the replaced tables and what a pick leaves out, and Page Down lands on each part; what stays is said as it is) · **Target:** Beekeeper Studio 5.5.7
+> **Last reviewed:** 2026-11-08 · **Last updated:** 2026-12-08 · **Change:** minor (entry 93 dropped with the replace; entries 90 to 92, 94 and 95 say what the tools' own import and export leave) · **Target:** Beekeeper Studio 5.5.7
 
 Ranked by user impact; pick from the top. Each entry says what is missing or limited, the evidence a reviewer can rerun, who it hurts and an estimate. Hours are agent wall-clock hours, **estimated**. Timings are **measured**, in a dev build (the workspace's dev profile: dbee's crates at opt-level 1, dependencies at 2). They are quoted from [`target-app-parity.md`](target-app-parity.md), "Performance", which holds every measurement with its machine, runs and load averages.
 
@@ -8,22 +8,9 @@ Kinds: F feature, U UI, D database engine, FF file format, H hardware, L localiz
 
 ## Alpha blockers
 
-None open. Entry 1, no export or import of files, is dropped: file export and import are built, and what they leave is entries 90 to 95. The entries after 1 keep their numbers.
+None open. Entry 1, no export or import of files, is dropped: file export and import are built, and what they leave is entries 90 to 92, 94 and 95. The entries after 1 keep their numbers.
 
 ## After alpha
-
-### 93. Replacing from a PostgreSQL dump: what the confirmation cannot show (U)
-
-- **Limit:** the replace is refused or confirmed by what dbee read, and the window's confirmation lacks some of it.
-  - (1) The tables a replace makes again get the rights the open database's default privileges give new tables. A table that was closed to PUBLIC before can be open afterwards when those defaults say so; the confirmation does not say it.
-  - (2) For a function the database had closed to PUBLIC, the answer can say the replace gives PUBLIC its right back when the file itself takes it away again, and the window then shows the object with an empty "(grants )".
-  - (3) In a window near 640 by 420, a part of the confirmation taller than the dialog's scrolling area (a table with 30 triggers, 80 policies, or a kind of what goes away with the tables that has very many entries: each kind is one part) can never be whole in view, so REPLACE never comes on; a larger window works. Page Down and Page Up land on each part, except that below 0.5 pixels per point Page Down can stay on a part (the mouse wheel gets past).
-  - (4) While the file is read again after REPLACE is chosen over an answer that refuses, the reason REPLACE is off shows only in the button's hover.
-  - Which side each fails on: in (3) and (4) REPLACE stays off. In (1) REPLACE can be pressed while the window leaves out a table that becomes open to PUBLIC. In (2) REPLACE can be pressed and the window names a right given back that is not given back. Nothing is replaced without the engine's token.
-- **Evidence:** `docs/import-export.md`, "A whole dump (PostgreSQL)". The window's tests that show REPLACE staying off until every part has been in view are in `crates/ui-egui/tests/transfers.rs`. What the confirmation lists that goes away with the tables (constraints, comments, row security and the rest) is shown by `a_whole_replace_says_what_goes_with_its_tables_and_the_file_does_not_make_again`, and nothing counts as seen under an open list by `rows_wheeled_past_while_a_list_is_open_over_the_body_are_not_seen` (both in `crates/ui-egui/tests/transfers.rs`). Cases (1), (2) and (4) have no test that shows them fixed.
-- **Impact:** a person who presses REPLACE has not been told everything the replace removes; they must compare the tables' rights with the file's first. There is no undo.
-- **Estimate:** 6–10 h (estimated): list the rights in the window, and give a long list a frame of its own that counts as seen once scrolled to its end.
-
 
 ### 90. Import and export: values that change or are refused on the way through a file (FF)
 
@@ -35,24 +22,26 @@ None open. Entry 1, no export or import of files, is dropped: file export and im
   - Export: text that is not valid UTF-8 is written with the replacement character, without a warning: from MySQL and MariaDB in every format, from SQLite in CSV, JSON and JSON Lines (its SQL export keeps the bytes).
   - Export: CSV values are written as they are, so a cell that starts with `=`, `+`, `-`, `@`, a tab or a carriage return is a formula in a spreadsheet.
   - Export: a query result exported as SQL from MySQL or MariaDB holds each `TIMESTAMP` in the tab's time zone. In a zone with daylight saving the repeated hour loads as one instant: dbee warns (`localTimeTwice`) but does not repair it.
-- **Evidence:** the repeated hour: `a_held_sql_file_names_a_timestamp_column_with_a_local_time_twice` (`crates/engine/tests/query_export.rs`). A JSON `null` into a JSON column: `a_json_column_takes_a_json_files_strings_as_strings`; a NUL: `a_nul_or_an_over_long_value_writes_nothing` (both `crates/engine/tests/import.rs`). Text that is not UTF-8: `String::from_utf8_lossy` in `CellText::into_string` (`crates/mysql/src/values.rs`, `crates/sqlite/src/values.rs`). The offset and the session's zone have no test: dbee sends the time as the file has it (`date_time`, `crates/core/src/formats/convert.rs`) and the server's cast does the rest.
+  - Export: a MySQL or MariaDB `TIMESTAMP` in CSV, JSON or JSON Lines is written in the server's time zone (the one a new session gets), with no offset. Only the SQL file names its zone (`SET time_zone`).
+  - Round trip into a new table: a column of bytes comes back as text holding the bytes as the export wrote them (`\x00ff`, `0x00FF`, `X'00FF'`); into an existing binary column of the same engine they go back as bytes. A PostgreSQL `boolean` from CSV becomes text holding `t` and `f`. A JSON column from CSV becomes text holding the JSON as written; from JSON or JSON Lines it becomes a JSON column.
+- **Evidence:** the repeated hour: `a_held_sql_file_names_a_timestamp_column_with_a_local_time_twice` (`crates/engine/tests/query_export.rs`). A JSON `null` into a JSON column: `a_json_column_takes_a_json_files_strings_as_strings`; a NUL: `a_nul_or_an_over_long_value_writes_nothing` (both `crates/engine/tests/import.rs`). Text that is not UTF-8: `String::from_utf8_lossy` in `CellText::into_string` (`crates/mysql/src/values.rs`, `crates/sqlite/src/values.rs`). The offset and the session's zone have no test: dbee sends the time as the file has it (`date_time`, `crates/core/src/formats/convert.rs`) and the server's cast does the rest. The round trip of CSV, JSON and JSON Lines on each engine, with these as its expected differences: `csv_json_and_json_lines_go_both_ways_on_each_engine` (`crates/engine/tests/round_trip.rs`).
 - **Impact:** an imported value can differ from the file's (a time's offset, a JSON `null`), and an exported one from the database's (text that is not UTF-8, a repeated hour), with nothing said.
 - **Estimate:** 3–5 h (estimated): a warning for each case, and a test for each.
 
 
-### 92. MySQL and MariaDB: a live database cannot be replaced, and a rows file does not load back (D)
+### 92. No replace into an existing database; a rows file loads in a query tab (D)
 
-- **Missing:** replacing the objects or rows of the open MySQL or MariaDB database from a file. A dump is imported into a new database only; the dialog says "Replacing a database is not available on MySQL yet. Import into a new database instead." and REPLACE stays off.
-- **Limit:** it follows that dbee loads a table exported as SQL back only on PostgreSQL. A file of rows loads only by replacing rows in the open database, which PostgreSQL has and MySQL and MariaDB lack, and SQLite's replace refuses rows for tables the file does not make. A new database refuses such a file too (`rowsOnly`). CSV and JSON go both ways on every engine.
-- **Evidence:** `replace_is_off_on_mysql_and_mariadb_with_one_sentence` and `a_replace_the_engine_could_not_read_stays_off_and_says_why` (`crates/ui-egui/tests/transfers.rs`); `crates/engine/tests/database_import_mysql.rs` covers the import into a new database. Left out of M4 on purpose: MySQL commits each statement as it runs, so a failed replace could not be rolled back as it is on PostgreSQL and SQLite.
-- **Impact:** a MySQL or MariaDB user restores into a new database and points the application at it, or loads a rows file with the `mysql` client.
-- **Estimate:** not estimated: it needs a design for what a failed replace leaves behind.
+- **Missing:** replacing the objects or rows of an open database from a file, on every engine. A dump is imported into a new database (SQLite: a new file); there is no choice of target.
+- **Limit:** a table exported as SQL holds rows only. It does not import as a database on any engine (`rowsOnly`, "Run it in a query tab of the database that has these tables."); load it in a query tab, or with `psql`, `mysql` or `mariadb`. CSV and JSON go both ways on every engine.
+- **Evidence:** `own_rows_export_into_a_new_database_is_refused_as_rows_only` (`crates/engine/tests/database_import.rs`). Cut on purpose (decision of 2026-12-08, [`decisions.md`](decisions.md)): a replace needs statement-level machinery of dbee's own.
+- **Impact:** a user restores into a new database and points the application at it, or loads a rows file in a query tab.
+- **Estimate:** not estimated: it would need each engine's own way to replace a database, and none is given.
 
 
 ### 91. Import: a file can pass the first look and fail at IMPORT (FF)
 
 - **Limit:** the page and the dialog look at the file (for a new table, at the first 64 MiB or 5 seconds of it) and cannot see what the server will refuse.
-  - MySQL and MariaDB: a dump of rows only (`mysqldump --no-create-info`) and a `mysqldump` of a MariaDB database that has a sequence pass the dialog and fail at IMPORT with the server's error 1146.
+  - MySQL and MariaDB: a dump of rows only (`mysqldump --no-create-info`) passes the dialog and fails at IMPORT in the client's words (error 1146, the table does not exist).
   - A text column ticked as KEY in a new table keeps the type dbee suggested before it was the key. Where that is `TEXT` or a `VARCHAR` over 768 characters the server refuses it (error 1170 or 1071; `VARCHAR(255)` in the TYPE list works where the values fit).
   - A larger file read only in part gives a MySQL or MariaDB text column the type `TEXT`, and a key column `VARCHAR(768)`: a value further down longer than 65,535 bytes, or than 768 characters in the key column, fails the import with the server's error.
   - A value further down that the suggested type does not take, or a JSON key that first appears there, fails the import (naming it).
@@ -99,38 +88,41 @@ None open. Entry 1, no export or import of files, is dropped: file export and im
 - **Impact:** at about 100 columns a frame no longer fits 60 Hz (in four of the five runs). At 300 columns scrolling stutters, and at 1,664 the window draws one to four frames a second. `select *` over a wide join is a common case.
 - **Estimate:** 4–8 h (estimated): lay out and draw only the columns in view.
 
-### 94. Dumps: what dbee refuses, and what only some engines or builds do (D)
+### 94. Dumps: what the tools refuse, and what only some engines or builds do (D)
 
 - **Limit:**
-  - Picking tables: in the window, tables can be picked when importing only from a PostgreSQL archive and only for a new database, and a replace takes the whole archive; the command `database.import` also takes tables for a replace from an archive. On SQLite, MySQL, MariaDB and from plain SQL the dump is imported whole.
-  - From a picked archive the command's answer names what a pick leaves out (`pickLeftOut`: a foreign key, a policy or a rule that needs a table not picked, and a view on a picked table); the window's notice at the end lists them, with ", and N more" past the entries it names.
+  - PostgreSQL: every import runs through `psql`. A dump with a function named `begin` (unquoted, as `pg_dump` writes it) stops `psql`: the import fails with its line and leaves no database. A type named `begin`, and a procedure with an SQL-standard body, import.
+  - PostgreSQL: for a server older than 17 dbee leaves out the one head line `SET transaction_timeout = 0;` that `pg_dump` and `pg_restore` 17 and newer write.
+  - PostgreSQL: a plain file's owners and grants (`ALTER … OWNER TO`, `GRANT`, `REVOKE`, `SET SESSION AUTHORIZATION`) run as written, so every role they name must exist, else the import stops and the new database is dropped. "Keep owners and grants" off on an archive is `--no-owner --no-acl`: it also drops every `REVOKE`, so a function the source closed to PUBLIC is open to PUBLIC in the new database.
+  - MySQL and MariaDB: a `DEFINER=` of another account needs the server's privilege to set it; else the import fails in the server's words (error 1227).
+  - MariaDB: `mariadb-dump` writes a column default that reads a sequence with the source database's name and a table's rows between `LOCK TABLES` of that table alone, so MariaDB's client cannot load such a dump of a table with rows (error 1100, or 1146 without the source database). dbee does not rewrite the file.
+  - MariaDB: a client tool whose help lists no `--ssl-fp` cannot be given the certificate's fingerprint; through SSH with a TLS mode that pins the certificate, the export or import is refused with "Install newer MariaDB client tools".
+  - SQLite: Export Database is a copy of the whole file, with no tables to pick and no format. A `.sql` import refuses gzip, a file over 1 GiB, a NUL byte and text that is not UTF-8, and reads the text into memory: a file that is one huge statement can need about four times its size.
+  - SQLite: CANCEL while another program holds the file locked takes effect when SQLite's 5-second wait ends; nothing is left behind.
+  - No statement or row counts after a whole-database import; the result names the tool.
+  - Picking tables: only from a PostgreSQL archive; every other dump is imported whole.
   - A table exported as SQL holds its rows only: structure comes from Export Database with tables picked.
-  - Refused: functions written in C in a PostgreSQL dump; for a replace, large objects and a dump where a right on a language was taken from PUBLIC.
-  - Refused: the `sqlite3` shell's `.dump` of a database that has a virtual table (FTS5, R-Tree), which writes into `sqlite_schema` under `PRAGMA writable_schema`. Dbee's own export of such a database imports. The advice the refusal gives for a replace, to import into a new file, does not help; the way out is to export the database with dbee.
-  - A replace from a gzipped or a data-only archive does not work.
-  - `mysqldump` older than 8.0.37 (or 8.1 to 8.3) and `mariadb-dump` older than its series' fix of MDEV-33727 are listed and never run. A Flatpak build cannot run any database tool, so exporting a PostgreSQL, MySQL or MariaDB database and importing a PostgreSQL archive need the `.deb`, `.rpm` or AppImage build.
-  - A MySQL or MariaDB export leaves out events, routines or triggers the account may not read, with a warning for each, and a right that reaches the account only through a role is not seen, so such an account gets the warnings too. These warnings come on the finished export, not before it.
+  - `mysqldump` older than 8.0.37 (or 8.1 to 8.3), `mariadb-dump` older than its series' fix of MDEV-33727 and a client without the switch that turns off its own commands are listed and never run. A Flatpak build runs no database tool, so exporting and importing a PostgreSQL, MySQL or MariaDB database need the `.deb`, `.rpm` or AppImage build.
+  - A MySQL or MariaDB export leaves out events, routines or triggers the account may not read, with a warning for each; a right that reaches the account only through a role is not seen. The warnings come on the finished export.
   - A MySQL 5.7 server that offers only ciphers dbee does not support exports without TLS only.
-- **Evidence:** `the_shells_dump_of_a_virtual_table_is_refused_as_the_shells` (`crates/engine/tests/sqlite_db_import.rs`), `dbee_export_of_an_fts5_table_replaces_it` (`crates/engine/tests/sqlite_db_replace.rs`), `large_objects_in_a_file_of_rows_are_refused_in_words` and `picked_tables_replace_only_themselves_in_the_open_database` (`crates/engine/tests/database_import.rs`), `flatpak_skips_discovery` (`crates/dump/tests/tools.rs`); the rest by `docs/import-export.md`.
-- **Impact:** most of these are refused in plain words before anything changes. Two are not: the advice given for the `sqlite3` shell's dump of a virtual table does not help (export the database with dbee instead); and a MySQL or MariaDB export names what it left out only when it ends.
-- **Estimate:** not estimated: each case is its own piece of work, and some (C functions, large objects) are left out on purpose.
+- **Evidence:** `a_rule_of_two_actions_imports_and_a_function_named_begin_stops_psql`, `keep_owners_off_restores_an_archive_without_owners` (`crates/engine/tests/database_import.rs`); `the_head_s_transaction_timeout_is_left_out_below_17` (`crates/dump/src/restrict.rs`); `a_definer_the_account_may_not_set_fails_in_the_server_s_words`, `a_mariadb_dump_of_rows_whose_default_reads_a_sequence_fails_in_the_client_s_words`, `a_mariadb_client_is_asked_for_ssl_fp_by_its_help` (`crates/engine/tests/database_import_mysql.rs`); `a_file_sqlite_cannot_take_as_text_is_refused` (`crates/engine/tests/sqlite_db_import.rs`); `a_stopped_copy_is_cancelled_and_a_full_destination_refused` (`crates/sqlite/src/whole.rs`); `flatpak_skips_discovery` (`crates/dump/tests/tools.rs`). The 5-second wait is `BUSY_TIMEOUT` (`crates/sqlite/src/connect.rs`); the four-times memory figure is a reading of SQLite's and the library's copies of a statement, not a measurement.
+- **Impact:** each is refused or fails in plain words, and nothing is left behind except where entry 95 says so.
+- **Estimate:** not estimated: each case is the tool's own behaviour, and a fix would be an engine of our own.
 
 
 ### 95. Import and export: untried platforms, killed imports and small leftovers (S)
 
 - **Limit:**
-  - The Windows, macOS and FreeBSD code paths (tool search, processes, file permissions, install lines) are written and were not run.
-  - Off Linux, the loopback forward and the TLS bridge a database tool connects through cannot tell which local process connects, so another process on the machine could take the connection first.
-  - A CSV, JSON or JSON Lines file written while its import reads it is imported as it is read, with no word: a changed file is looked for once, before the first row, by the file's metadata only, so a rewrite in place to the same length within one tick of the file system's clock passes. A dump that changes while it is read is refused.
+  - The Windows, macOS and FreeBSD code paths (tool search, processes, file permissions) are written and were not run. Windows: not run for this change; a run's password files go in a folder under `%LOCALAPPDATA%\dbee\run`, where dbee sets no access list.
+  - A CSV, JSON or JSON Lines file written while its import reads it is imported as it is read, with no word: a changed file is looked for once, before the first row, by the file's metadata only, so a rewrite in place to the same length within one tick of the file system's clock passes.
   - A cancelled import into a new database whose drop then fails shows no notice in the window; the command's answer names the database left behind.
   - An archive imported into a new PostgreSQL database through an SSH tunnel that drops during the import leaves the new, empty database on the server; the notice names it and says to drop it.
   - If dbee is killed during an import, what it made stays: the new PostgreSQL database, a MySQL or MariaDB database half loaded, a MySQL or MariaDB new table. The user drops each by hand, and dbee does not look for them later.
   - On PostgreSQL a streamed row is read whole by the driver library before dbee's 256 MiB per-row cap applies, so one large row can take its full size in memory.
   - A row over 256 MiB fails every export with no file; a binary value counts twice its bytes as hex, so a BLOB over about 128 MiB cannot be exported.
-  - The window path for picking tables from an archive (untick, import, look at the new database) is tested only against the fake engine (`a_pick_into_a_new_database_says_what_it_left_out`, `crates/ui-egui/tests/transfers.rs`); the engine's command was run on real servers.
-  - Smaller: after FILE changes to an archive with another list of tables, every table is ticked again without a line that says the ticks were reset; the keyboard focus after choosing in the ENCODING list at 640 by 420; the footer shows no percentage for a file import, and none for a raw statement during a dump import; SQLite's Import Database into a new file can suggest a file name that exists (refused when pressed, in the operating system's words); the refusal for an ON INSERT rule says "changes what a delete does" and names no remedy; "The file sets `transaction_timeout`…" is said of an archive that does not set it (`pg_restore` 18 adds the line); "lose their owner" is said when the importing account is the owner; SQLite's Export Database with tables picked counts a full-text table's shadow tables ("0 of 10" over a list of five); a whole PostgreSQL database export answers `tables: 0`.
-- **Evidence:** on Linux the bridge refuses a peer that is not the tool (`bridge_refuses_a_peer_that_is_not_the_tool`, `crates/dump/tests/bridge.rs`). The stamp: `file_stamp` (`crates/engine/src/cmd/import.rs`). The row cap: `STREAM_ROW_BYTES` and `admit` (`crates/driver/src/transfer.rs`); the row read whole: `crates/pg/src/stream.rs`. What a killed import leaves, and the notice of a drop that fails: `docs/import-export.md`, "Importing a dump into a new database". The FreeBSD build: `.github/workflows/freebsd.yml`. The rest has no test of its own.
-- **Impact:** none loses data. The bridge is a risk only off Linux, on a machine where another user runs processes; the rest are untried code paths and wording.
+  - Smaller: the keyboard focus after choosing in the ENCODING list at 640 by 420; the footer shows no percentage for a file import; SQLite's Import Database into a new file can suggest a file name that exists (refused when pressed, in the operating system's words); the close question's words can go stale when a transfer ends under it (nothing is lost); a whole PostgreSQL database export answers `tables: 0`.
+- **Evidence:** the stamp: `file_stamp` (`crates/engine/src/cmd/import.rs`). The row cap: `STREAM_ROW_BYTES` and `admit` (`crates/driver/src/transfer.rs`); the row read whole: `crates/pg/src/stream.rs`. What a killed import leaves, and the notice of a drop that fails: `docs/import-export.md`, "Importing a dump into a new database". The FreeBSD build: `.github/workflows/freebsd.yml`. The rest has no test of its own.
+- **Impact:** none loses data; the rest are untried code paths and wording.
 - **Estimate:** 3–5 h (estimated) for the small ones; the platforms need a run on each.
 
 
@@ -662,6 +654,7 @@ None open. Entry 1, no export or import of files, is dropped: file export and im
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-08 | minor | Entry 93 dropped: replacing from a dump is cut. Entry 92 says there is no replace on any engine; entry 94 lists the accepted limits of the tools' own import and export (`psql`'s `begin`, owners and grants, DEFINER, MariaDB sequences and `--ssl-fp`, SQLite's file copy and `.sql` limits); entry 95 loses what described cut things. The entries after 1 keep their numbers. |
 | 2026-12-08 | minor | Entries 93 to 95: the replace confirmation lists every kind of what goes with the replaced tables, a pick's notice names what it left out, nothing counts as seen under an open list, Page Down lands on a part as tall as the view. Entry 93 keeps the part taller than a small window's scrolling area (a kind with very many entries is one part), Page Down below 0.5 pixels per point, the default privileges, the right given back and the hover-only reason. |
 | 2026-12-07 | major | Entry 1 dropped: export and import of files are built. Entries 90 to 95 added for what is left, ranked by user impact: values that change on import and export, imports that fail at IMPORT, no replace on MySQL and MariaDB, what the replace confirmation cannot show, what dumps refuse, and untried platforms, killed imports and small leftovers. Entries 7 and 8 say a file export exists. Corrected after a check against the code: the type of a late text column (91), which side each case of 93 fails on, tables for a replace from an archive (94), binary and large values, non-UTF-8 text, and the cases that leave a database behind (90, 95). The entries after 1 keep their numbers. |
 | 2026-11-26 | minor | Entry 89 names the collations and `money`, as the list [decisions.md](decisions.md) now points here for did. |

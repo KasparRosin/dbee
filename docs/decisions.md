@@ -1,6 +1,6 @@
 # Decisions
 
-> **Last reviewed:** 2026-11-23 · **Last updated:** 2026-12-07 · **Change:** minor (the two transfer crates, SQLite's own dump, dump import by dbee's driver, a JSON file's strings into a JSON column; replaces: one transaction without undo, only what the file makes, a confirmation token; a SQLite replace; the repeated hour warned about)
+> **Last reviewed:** 2026-11-23 · **Last updated:** 2026-12-08 · **Change:** minor (a dump is imported by the database's own client into a new database, replacing is cut, the close question keeps its shape; the entries on dbee's own dump import and on replacing are marked superseded)
 
 Significant decisions, newest last. Add an entry for every significant dependency, platform or process choice.
 
@@ -384,8 +384,8 @@ Significant decisions, newest last. Add an entry for every significant dependenc
 
 ## 2026-12-05: flate2 reads `.sql.gz` dump files at import
 
-- **Decision:** `dbee-dump` takes `flate2` 1.1 (MIT OR Apache-2.0) with its default features: the Rust backend (`miniz_oxide`), no C library. The import reads a dump file through `MultiGzDecoder` when its first bytes are gzip's, whatever its name, so a file of several gzip members (one `cat a.gz b.gz`) reads whole.
-- **Why:** dump files are commonly kept gzipped (`pg_dump | gzip`, `mysqldump | gzip`), and the import reads every file itself now that no client tool runs at import; std has no gzip. `flate2` was already in `Cargo.lock` (through `png`, `tiff`, `mysql_common` and the SSH crate), so it adds no crate.
+- **Decision:** `dbee-dump` takes `flate2` 1.1 (MIT OR Apache-2.0) with its default features: the Rust backend (`miniz_oxide`), no C library. The import of a PostgreSQL, MySQL or MariaDB dump reads the file through `MultiGzDecoder` when its first bytes are gzip's, whatever its name, so a file of several gzip members (one `cat a.gz b.gz`) reads whole.
+- **Why:** dump files are commonly kept gzipped (`pg_dump | gzip`, `mysqldump | gzip`), and dbee gives the database's own client the unpacked file on its standard input; std has no gzip. `flate2` was already in `Cargo.lock` (through `png`, `tiff`, `mysql_common` and the SSH crate), so it adds no crate.
 
 ## 2026-12-06: A version floor for the MySQL-family dump tools
 
@@ -394,8 +394,8 @@ Significant decisions, newest last. Add an entry for every significant dependenc
 
 ## 2026-12-05: Two crates for transfers: `dump` runs tools, `transfer` is dbee's own code
 
-- **Decision:** whole-database export and import with each engine's own tools, and the running of a dump file, are `crates/dump` (L4): finding the tools, the TLS plan and bridge, the runner, the allowlisted executor. Export and import with dbee's own code, handed an open connection (rows into a CSV, JSON, JSON Lines or SQL file, a file into a table), are `crates/transfer` (L4). Both sit below the engine and are registered in `xtask/src/layers.rs`.
-- **Why:** the two share no code. `transfer` depends on `core`, `driver` and `sql` only and starts no program; `dump` starts programs, opens sockets (the TLS bridge, through `ssh`'s loopback forward) and holds the password files. Keeping them apart means a table export never links the tool runner, and what starts programs is one crate to read.
+- **Decision:** whole-database export and import with each engine's own tools, and the running of a dump file, are `crates/dump` (L4): finding the tools, the TLS plan, the runner and the writer of each client's input. Export and import with dbee's own code, handed an open connection (rows into a CSV, JSON, JSON Lines or SQL file, a file into a table), are `crates/transfer` (L4). Both sit below the engine and are registered in `xtask/src/layers.rs`.
+- **Why:** the two share no code. `transfer` depends on `core`, `driver` and `sql` only and starts no program; `dump` starts programs, opens sockets (the loopback forward of `ssh`) and holds the password files. Keeping them apart means a table export never links the tool runner, and what starts programs is one crate to read.
 
 ## 2026-12-08: A SQLite database is exported and imported by SQLite itself
 
@@ -404,6 +404,8 @@ Significant decisions, newest last. Add an entry for every significant dependenc
 - **What it costs:** the export is a database file, not SQL text, and picks no tables; the copy is not in WAL mode. A `.sql` file is read whole into memory, so one over 1 GiB is refused: the `sqlite3` shell runs it. The import's connection has SQLite's DEFENSIVE flag off: the shell's dump of a virtual table writes the table's row into the schema table, which DEFENSIVE refuses ("table sqlite_master may not be modified", measured with SQLite 3.46.1 and read in the bundled 3.53.2). What such a file writes stays in the new file, which is checked hardened before it is kept.
 
 ## 2026-12-05: A dump file is imported by dbee's own driver, and is trusted like a program
+
+- **Superseded** on 2026-12-08 by "A dump is imported by the database's own client, into a new database" below. The text that follows is what was decided then.
 
 - **Decision:** a dump is not fed to `psql` or `mysql`. dbee reads the file, splits it into statements (`dbee_sql::splitter`), checks each against an allowlist of what the dump tool writes (`dbee_sql::dumpfilter`) and sends each as one protocol message that the server refuses to read as two. PostgreSQL and SQLite run the whole file in one transaction that dbee commits only after it has seen the file's last line, which the tool writes at the end; anything not on the list, and a file without that line, is refused and nothing is committed. The file goes into a database or file dbee made first and removes if the import fails.
 - **Why:** no client tool is needed, `psql`'s and the shell's own commands (`\!`, `.shell`, `source`) never run, and a text the splitter and the server read differently fails instead of running unchecked.
@@ -417,20 +419,28 @@ Significant decisions, newest last. Add an entry for every significant dependenc
 
 ## 2026-12-06: A PostgreSQL replace is one transaction, and it has no undo
 
+- **Superseded** on 2026-12-08 by "Replacing the open database from a file is cut" below. The text that follows is what was decided then.
+
 - **Decision:** `database.import` with `into: "replace"` on PostgreSQL, for a file of rows or a whole `pg_dump --clean` file, runs on a connection of its own in one transaction: the locks, the deletes or drops, and the file. A failure, a refusal, a cancel or a lost connection rolls all of it back. Once it commits there is no way back: dbee keeps no copy of what it replaced, and the user guide says so where the user decides.
 - **Why:** PostgreSQL runs `DELETE`, `DROP` and `CREATE` inside a transaction, so all-or-nothing needs no second copy of the data: the old objects stay until the one `COMMIT`, which dbee sends only after it has seen the file's last line. After it, they are gone. MySQL and MariaDB commit each statement as it runs (the import into a new MySQL database relies on dropping that database for the same reason), so this transaction does not exist there, and a replace on them is not built.
 
 ## 2026-12-06: A replace touches only what the file makes, and refuses by name whatever a `DROP` would take along
+
+- **Superseded** on 2026-12-08 by "Replacing the open database from a file is cut" below. The text that follows is what was decided then.
 
 - **Decision:** a replace reads the file first for the objects its `CREATE` statements make; that list is all it may touch. A statement that names anything else, `CASCADE`, a sequence value set outside the list and large objects are refused, a schema is never dropped (the file's `DROP SCHEMA` is left out, its `CREATE SCHEMA` made `IF NOT EXISTS`), and a `DROP` gets `IF EXISTS`. Before anything changes dbee reads from the catalog (`pg_depend`) what the file's drops would remove, and refuses, naming each object, anything that is not part of what the file makes: an object that depends on a replaced one (a view, a foreign key from another table, a trigger), one the drop would take along without a word (a partition in another schema, a sequence owned by a replaced column, an index or statistics object the file does not make, a publication's hold on a table), a table the file makes that is a partition or an inheriting child of a table it does not make, an index of the file's name on another table, an extension that holds a replaced object, and an object of a kind dbee does not know.
 - **Why:** the file is what the user chose to replace; an object outside it is data or structure they did not choose to lose, and the server would drop it silently under `CASCADE`, or fail the file's `DROP` on it. Reading what depends on the replaced objects, whatever its class, instead of checking a list of known kinds means a kind dbee has no word for is refused too and never dropped unseen. The file's own drops carry no `CASCADE`, so the server refuses the same inside the transaction if the catalog changes after the check.
 
 ## 2026-12-06: A replace's confirmation carries a token that the import compares again inside its transaction
 
+- **Superseded** on 2026-12-08 by "Replacing the open database from a file is cut" below. The text that follows is what was decided then.
+
 - **Decision:** `database.inspectFile` returns `replaces.token`, a hash of everything the inspection says (what is replaced, what exists, what refuses, what is lost). `database.import` with `confirmed: <token>` takes its locks, reads the same inspection again inside the transaction, and refuses with `changedSinceInspected` unless the token is the same, naming what is new or gone while dbee still holds that inspection. A call without `confirmed` is refused as `inspectFirst`.
 - **Why:** a person or an agent confirms a list, and time passes before the replace runs: another session can add a dependent view or change an owner in between. A bare yes would not say what was confirmed, so the engine could not tell. The token is compared inside the transaction, after the locks are taken, which exist so that another session's writes can neither run beside the replace nor commit after it: a comparison made before them could be out of date by the time the replace ran.
 
 ## 2026-12-06: A SQLite replace is one transaction on the database file, and an index or trigger goes with its table
+
+- **Superseded** on 2026-12-08 by "Replacing the open database from a file is cut" below. The text that follows is what was decided then.
 
 - **Decision:** replacing the open SQLite database from a dump runs as one `BEGIN IMMEDIATE` transaction on a connection of dbee's own, with `foreign_keys` off for the run, not as a copy of the database built beside it and renamed over it. Each object the file makes is dropped and made again from the file; an index or trigger is part of its table, so one the database has on a table the file replaces is dropped with it only when the file makes the same name on the same table, and otherwise the replace is refused before anything is dropped, naming each. Afterwards dbee checks what the transaction could have damaged: rows another table now leaves pointing at nothing, a view or a trigger of another table or view that read or compiled before and no longer does. Any of these fails the replace and rolls it back.
 - **Why:** SQLite's own journal makes a transaction all or nothing through a failure, a cancel, a killed dbee or a lost machine, since the next open of the file rolls an unfinished transaction back. A copy renamed over the file would be atomic for the file only, not for its `-journal`, `-wal` and `-shm` files, would cut off every other connection's open handle (they would go on writing a file no longer under that name), and needs room for a second database. An index or trigger the file does not bring back would otherwise vanish with its table without a word, and one of the same name on another table would be replaced under a different meaning: refusing names the object and leaves the choice to the user. The rows pointing at nothing are compared before and after, at most 10,000 of them, because past that dbee could not tell an old dangling row from one the file made.
@@ -442,6 +452,26 @@ Significant decisions, newest last. Add an entry for every significant dependenc
 
 ## 2026-12-07: With Keep owners off, no grant in the file runs and no owner is set; a replace keeps the rights of what it keeps
 
+- **Superseded** on 2026-12-08 by "Replacing the open database from a file is cut" below. The text that follows is what was decided then.
+
 - **Decision:** importing into a PostgreSQL database without "Keep owners and grants" leaves out every GRANT on an object in the file (a grant of a role, or one on a database, tablespace, parameter, foreign data wrapper or server, refuses the file) and every statement that names PUBLIC together with a role. A `REVOKE … FROM PUBLIC` that names no other role runs on anything but a schema (a function, procedure, type, domain or language; a table or sequence too), and is left out on a schema. A replace in the open database leaves out every GRANT and REVOKE on a schema it keeps, and a whole replace always runs without Keep owners.
 - **Why:** a right the file narrows may stay narrowed, since that opens nothing to anyone, but a right it grants would give access the user did not ask for into a database whose roles differ from the file's. `pg_dump` writes PUBLIC's rights on `public` as a REVOKE of the default, followed by a GRANT when PUBLIC keeps any right, so running only the REVOKE took USAGE from PUBLIC; both are left out, and `public` keeps the database's own default rights, also when the file's REVOKE stands alone. A replace keeps what other roles may do with the schemas the database has.
 - **What is lost:** a function or type the replace makes again that the file did not close gets the server's default rights; when the database's object had one of them revoked, `database.inspectFile` lists it in `lost[].givesBack`, which also lists a right the file revokes again, where the object stays closed. The window's confirmation names the object only among those made again as you. The file's own code still runs with the importing account's rights, as the guide's section "Import only a dump you would trust as a program" says: a function the file makes is the importing account's, and a SECURITY DEFINER function then runs as that account and is open to PUBLIC unless the file closes it.
+
+## 2026-12-08: A dump is imported by the database's own client, into a new database
+
+- **Decision:** Import Database… runs each database's own tool and dbee does not read the file's statements. PostgreSQL: `psql --single-transaction`, stopping at the first error; an archive is turned into a script by `pg_restore`, which connects nowhere, and `psql` runs the script. dbee writes psql's input: its own `\restrict <key>` first, so psql runs none of the file's own `\` commands, then the file with its own `\restrict` and `\unrestrict` lines left out, and for a server older than 17 the one head line `SET transaction_timeout = 0;`. MySQL: `mysql` with `--binary-mode --commands=OFF --system-command=OFF --local-infile=0`; MariaDB: `mariadb` with `--sandbox --binary-mode --local-infile=0`. SQLite: SQLite runs a `.sql` file statement by statement under an authorizer, or copies a database file with `VACUUM INTO`. The target is always a new database or file, which a failure or a cancel drops. A client that cannot turn its own commands off is listed and never run. The dialog says the file runs like a script, with the connection's rights: import only a file you trust. Tables can still be picked from a PostgreSQL archive (`pg_restore --use-list`).
+- **Why:** the project's rule is to use the tools the databases give us and not to write an engine of our own: dbee's splitter, its allowlist and its statement executor were a second SQL reader that had to agree with each server's, and the critics found it did not always. Each client already knows its dialect, its quoting and its version differences.
+- **What it costs:** a client tool must be installed (not in the Flatpak build). dbee cannot count statements or rows, so the result has none. A dump is run as written: owners and grants, `DEFINER=` clauses, a function named `begin` that `psql` misreads, and what a MariaDB sequence default needs all fail or pass as the client decides. The dump can do whatever the connection's role may do, which is why the dialog asks for a file you trust.
+
+## 2026-12-08: Replacing the open database from a file is cut
+
+- **Decision:** there is no replace on any engine: not of a whole database, not of rows, not on SQLite. `database.import` always makes a new database (SQLite: a new file); `into`, `schema` and `confirmed` are gone, and so are the inspection's replace half and its token, the lists of what a replace drops, and the unbuilt MySQL replace's undo.
+- **Why:** a replace needed dbee to read a dump's statements, decide what each would drop and run them in a transaction of its own: an engine of our own, against the project's rule to use the databases' tools. The tools import into a database; none replaces one.
+- **What it costs:** a user who wants a database back as it was imports into a new database and points the application at it. A file of rows (a table exported as SQL) loads in a query tab or with the client. Gap 92.
+
+## 2026-12-08: The close question keeps the shape it has on `main`
+
+- **Decision:** disconnecting, quitting and closing a tab ask the question they asked before this work: a transaction first (COMMIT, ROLLBACK or CANCEL), otherwise query text or staged changes. One sentence is added: a running export or import is named first, with what stopping it leaves. The list of every loss and its DISCONNECT ANYWAY button are not kept.
+- **Why:** the larger list changed a question people already know and was not needed to stop a transfer safely: nothing is stopped before the answer, then dbee waits up to 10 seconds for the transfer.
+- **What it costs:** if a transfer ends while the question is on screen, the question still says it runs until it is answered; nothing is lost.
