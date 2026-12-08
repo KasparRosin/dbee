@@ -732,6 +732,23 @@ mod tests {
     use super::*;
     use dbee_core::{Generated, TypeClass};
 
+    /// A reader that stops before the end of the file (its thread died) fails the import: what it
+    /// read is not taken for the whole file.
+    #[test]
+    fn a_reader_that_stops_before_the_end_of_the_file_fails_the_import() {
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        rt.block_on(async {
+            let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+            assert!(tx.send(Ok(Read::Batch(Batch { rows: vec![(1, 2, vec![Some("a".into())])] }))).await.is_ok());
+            drop(tx);
+            assert!(matches!(next_batch(&mut rx).await, Ok(Some(_))));
+            assert!(next_batch(&mut rx).await.is_err(), "a reader that stopped was read as the end of the file");
+            let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+            assert!(tx.send(Ok(Read::End)).await.is_ok());
+            assert!(matches!(next_batch(&mut rx).await, Ok(None)));
+        });
+    }
+
     fn col(name: &str, not_null: bool, generated: Generated) -> ColumnInfo {
         ColumnInfo {
             name: name.into(),
@@ -866,9 +883,16 @@ struct Batch {
     rows: Vec<(u64, u64, Vec<Option<String>>)>,
 }
 
+/// What the file's reader sends: a batch, or the end of the file.
+enum Read {
+    Batch(Batch),
+    End,
+}
+
 /// Reads the file on a thread of its own and sends it a batch at a time, at most [`BATCH_ROWS`]
-/// rows and about [`BATCH_BYTES`] of values; a read or conversion failure is the last message.
-fn batches(plan: &ImportPlan) -> tokio::sync::mpsc::Receiver<Result<Batch, ImportFailed>> {
+/// rows and about [`BATCH_BYTES`] of values; the last message is [`Read::End`], or a read or
+/// conversion failure.
+fn batches(plan: &ImportPlan) -> tokio::sync::mpsc::Receiver<Result<Read, ImportFailed>> {
     let (tx, rx) = tokio::sync::mpsc::channel(2);
     let plan = plan.clone();
     std::thread::spawn(move || {
@@ -885,8 +909,8 @@ fn batches(plan: &ImportPlan) -> tokio::sync::mpsc::Receiver<Result<Batch, Impor
         loop {
             match records.next() {
                 Ok(None) => {
-                    if !batch.rows.is_empty() {
-                        send(Ok(batch));
+                    if batch.rows.is_empty() || send(Ok(Read::Batch(batch))) {
+                        send(Ok(Read::End));
                     }
                     return;
                 }
@@ -924,7 +948,7 @@ fn batches(plan: &ImportPlan) -> tokio::sync::mpsc::Receiver<Result<Batch, Impor
                     }
                     batch.rows.push((row, line, out));
                     if batch.rows.len() >= BATCH_ROWS || bytes >= BATCH_BYTES {
-                        if !send(Ok(std::mem::replace(&mut batch, Batch { rows: Vec::new() }))) {
+                        if !send(Ok(Read::Batch(std::mem::replace(&mut batch, Batch { rows: Vec::new() })))) {
                             return;
                         }
                         bytes = 0;
@@ -934,6 +958,15 @@ fn batches(plan: &ImportPlan) -> tokio::sync::mpsc::Receiver<Result<Batch, Impor
         }
     });
     rx
+}
+
+/// The reader's next batch of the file; `None` at the end of the file.
+async fn next_batch(rx: &mut tokio::sync::mpsc::Receiver<Result<Read, ImportFailed>>) -> Result<Option<Batch>, ImportFailed> {
+    match rx.recv().await {
+        Some(Ok(Read::Batch(b))) => Ok(Some(b)),
+        Some(Ok(Read::End)) | None => Ok(None),
+        Some(Err(e)) => Err(e),
+    }
 }
 
 /// A file's records one at a time, each with its values in the order of `columns` (a CSV file's
@@ -1073,11 +1106,12 @@ async fn import_into(
     let mut counts = Counts::default();
     let mut rx = batches(plan);
     let outcome: Result<(), ImportFailed> = async {
-        while let Some(batch) = rx.recv().await {
+        loop {
+            let batch = next_batch(&mut rx).await;
             if gate.cancelled() {
                 return Err(ImportFailed::Cancelled);
             }
-            let batch = batch?;
+            let Some(batch) = batch? else { break };
             let rows: Vec<Row> = batch.rows.iter().map(|(_, _, v)| v.clone()).collect();
             let existing: Vec<usize> = if key.is_empty() {
                 Vec::new()
