@@ -328,7 +328,7 @@ fn lists(out: impl Read, options: &[&str]) -> bool {
         let word = word.trim_end_matches(',');
         word == option || word.strip_prefix(option).is_some_and(|rest| rest.starts_with(['=', '[']))
     };
-    options.iter().all(|o| text.lines().any(|line| line.split_whitespace().take(2).any(|w| named(w, o))))
+    options.iter().all(|&o| text.lines().any(|line| line.split_whitespace().take(2).any(|w| named(w, o))))
 }
 
 /// Whether the real file `real` lies in one of an isolated run's folders ([`ToolEnv::confined`]).
