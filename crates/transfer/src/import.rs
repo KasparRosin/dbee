@@ -26,8 +26,8 @@ use dbee_driver::{Connection, DbError, Limits};
 use dbee_sql::Dialect;
 use dbee_sql::ddl::{NewColumn, name_key, preview_create_new};
 use dbee_sql::insert::{
-    BATCH_BYTES, BATCH_ROWS, ImportSqlError, Row, insert_rows, preselect_keys, preview_create, preview_drop, preview_insert, preview_insert_rows, preview_select,
-    preview_table, seq_name, sequence_catch_up, sequence_privilege, update_rows,
+    BATCH_BYTES, BATCH_ROWS, ImportSqlError, Row, insert_rows, preselect_keys, preview_create, preview_drop, preview_insert, preview_insert_rows,
+    preview_select, preview_table, seq_name, sequence_catch_up, sequence_privilege, update_rows,
 };
 
 /// The most of a file the preview's scan reads to count its records.
@@ -505,11 +505,8 @@ pub fn match_columns(file: &[String], table: &[ColumnInfo], given: &[(String, So
             _ => (c.name.clone(), None),
         })
         .collect();
-    let twice_in_file = table
-        .iter()
-        .filter(|c| named_as(file, c, fold).len() > 1 && !given.iter().any(|(g, _)| *g == c.name))
-        .map(|c| c.name.clone())
-        .collect();
+    let twice_in_file =
+        table.iter().filter(|c| named_as(file, c, fold).len() > 1 && !given.iter().any(|(g, _)| *g == c.name)).map(|c| c.name.clone()).collect();
     let mut applied = by_name.clone();
     let mut named: Vec<&str> = Vec::new();
     for (column, from) in given {
@@ -687,7 +684,8 @@ async fn preview_with(
         // first all the same, in case its engine keeps the rows before the refused one).
         let all: Vec<(u64, &[Option<String>])> =
             ready.iter().filter_map(|(i, _)| Some((u64::try_from(*i).ok()?, rows.get(*i)?.as_slice()))).collect();
-        let one_go = all.is_empty() || attempt(conn, guarded, preview_insert_rows(d, schema, seq_column, columns, &all).map_err(sql)?, limits).await?.is_ok();
+        let one_go =
+            all.is_empty() || attempt(conn, guarded, preview_insert_rows(d, schema, seq_column, columns, &all).map_err(sql)?, limits).await?.is_ok();
         if !one_go && d == Dialect::MySql {
             run(format!("DELETE FROM {}", preview_table(d, schema).map_err(sql)?)).await?;
         }

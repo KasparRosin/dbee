@@ -345,7 +345,9 @@ mod tests {
     /// every order.
     #[test]
     fn a_date_the_order_does_not_read_is_refused() {
-        for (v, order) in [("05/06/26", DateOrder::Dmy), ("01.02.2026", DateOrder::Ymd), ("13/01/2026 10:00", DateOrder::Ymd), ("1.2.3", DateOrder::Mdy)] {
+        for (v, order) in
+            [("05/06/26", DateOrder::Dmy), ("01.02.2026", DateOrder::Ymd), ("13/01/2026 10:00", DateOrder::Ymd), ("1.2.3", DateOrder::Mdy)]
+        {
             let e = date_time(v, order).unwrap_err();
             assert!(e.0.contains("is not a date in the order chosen under DATES"), "{v}: {e}");
         }
