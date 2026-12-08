@@ -485,7 +485,7 @@ fn check_file(facts: &Inspected) -> Result<(), EngineError> {
 }
 
 /// An internal error of the import's job.
-fn internal(msg: impl Into<String>) -> EngineError {
+pub(super) fn internal(msg: impl Into<String>) -> EngineError {
     EngineError::Internal { id: "database.import".into(), msg: msg.into() }
 }
 

@@ -333,6 +333,15 @@ async fn load(
             None => client_failed(&ended, shown, versions(facts, browse)),
         });
     }
+    // A client that ended well but stopped reading its input did not run the whole file.
+    let unread = match &fed {
+        Ok(Ok(())) => None,
+        Ok(Err(FeedError::Write(e) | FeedError::Read(e))) => Some(e.to_string()),
+        Err(e) => Some(e.to_string()),
+    };
+    if let Some(e) = unread {
+        return Err(super::import::internal(format!("{} ended before it read the whole file: {e}", ended.tool)).into());
+    }
     let note = tls.note.map(|n| Words::new(n.code(), n.sentence(client.ask.need.tool())));
     Ok(json!({
         "database": plan.name,
