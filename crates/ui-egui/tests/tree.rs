@@ -677,24 +677,53 @@ fn shift_f10(ui: &mut Ui) -> Vec<String> {
     menu_items(ui)
 }
 
-/// Shift+F10 opens the menu of the row that has the keyboard, its first item on the keyboard;
-/// Tab and Enter choose from it: Export… on a table row, Export tables… on a schema row.
+/// The keys reach `id`: Tab from the tree's filter, row after row (the tree brings each row Tab
+/// lands on into view), at most 300 times.
+fn keys_to(ui: &mut Ui, id: &str) {
+    ui.focus("tree-filter");
+    for _ in 0..300 {
+        if ui.focused(id) {
+            return;
+        }
+        ui.key("Tab");
+        ui.frame();
+        ui.frame();
+    }
+    panic!("Tab from the filter reaches `{id}`");
+}
+
+/// One Tab (`shift`: Shift+Tab) in an open menu reaches `id`.
+fn step_to(ui: &mut Ui, id: &str, shift: bool) {
+    ui.key_with("Tab", json!({ "shift": shift }));
+    ui.frame();
+    ui.frame();
+    assert!(ui.focused(id), "{} reaches `{id}`", if shift { "Shift+Tab" } else { "Tab" });
+}
+
+/// The keys alone, from the tree's filter: Tab reaches a table row and Shift+F10 opens its menu,
+/// its first item on the keyboard; Tab reaches each of its entries in turn, Shift+Tab goes back,
+/// Enter chooses Export…. The same on a schema row, whose Export tables… Enter chooses.
 #[test]
 fn shift_f10_opens_the_focused_rows_menu_for_the_keys() {
     let db = dbee_testkit::require_testdb!();
     for size in [egui::vec2(1280.0, 800.0), egui::vec2(640.0, 420.0)] {
         let mut ui = shop_open_in(db, size);
-        ui.focus("tree-table-shop.orders");
+        keys_to(&mut ui, "tree-table-shop.orders");
         assert_eq!(shift_f10(&mut ui), MENU_IDS, "{size:?}: the table row's menu");
         assert!(ui.focused("tree-menu-open"), "{size:?}: its first item has the keyboard");
-        tab_to(&mut ui, "tree-menu-export");
+        for id in &MENU_IDS[1..] {
+            step_to(&mut ui, id, false);
+        }
+        step_to(&mut ui, "tree-menu-export", true);
         ui.key("Enter");
         ui.until("the export dialog", |ui| ui.inspect()["dialog"] == "export");
         ui.key("Escape");
         ui.frame();
-        ui.focus("tree-schema-shop");
+        keys_to(&mut ui, "tree-schema-shop");
         assert_eq!(shift_f10(&mut ui), ["tree-menu-export-tables", "tree-menu-import-new-table"], "{size:?}: the schema row's menu");
         assert!(ui.focused("tree-menu-export-tables"), "{size:?}: its first item has the keyboard");
+        step_to(&mut ui, "tree-menu-import-new-table", false);
+        step_to(&mut ui, "tree-menu-export-tables", true);
         ui.key("Enter");
         ui.until("the several tables' dialog", |ui| ui.inspect()["dialog"] == "exportTables");
         ui.key("Escape");
