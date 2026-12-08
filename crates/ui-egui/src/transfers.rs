@@ -567,17 +567,6 @@ fn database_failure(code: &str, data: &Json, message: &str, database: &str, side
                     Words::from("A definer the file names doesn't exist here: turn off Keep owners and grants.").and(&tail)
                 }
                 (Some("archiveTooNew"), _) => Words::default().name(tool).plain(" can't read this archive: it is newer.").and(&tail),
-                (Some("olderTarget"), what) => {
-                    let (from, runs) = (data["versions"]["file"].as_str(), data["versions"]["server"].as_str());
-                    let lead = match (from, runs) {
-                        (Some(f), Some(r)) => Words::from(format!("This file comes from {f} and the server runs {r}: ")),
-                        _ => Words::from("This file comes from a newer server: "),
-                    };
-                    match what {
-                        Some(o) => lead.name(o).plain(" is newer than this server understands.").and(&tail),
-                        None => lead.plain("something in it is newer than this server understands.").and(&tail),
-                    }
-                }
                 _ => failed_with(database, text("firstLine").unwrap_or(message.trim()), side, &tail),
             }
         }
