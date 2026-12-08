@@ -96,6 +96,10 @@ pub(crate) struct ImportForm {
     to_name: bool,
     /// CHOOSE TOOL… and CHANGE.
     pub(crate) tool_pick: ToolPick,
+    /// The `database.setTool` job CHANGE or SEARCH AGAIN started: the file and its tool are read
+    /// again once it ends ([`ImportForm::tool_set`]), as a read started before would find the
+    /// pick as it was.
+    pub(crate) setting: Option<JobId>,
 }
 
 impl ImportForm {
@@ -137,6 +141,7 @@ impl ImportForm {
             focused: false,
             to_name: false,
             tool_pick: ToolPick::default(),
+            setting: None,
         }
     }
 
@@ -152,7 +157,7 @@ impl ImportForm {
     /// and no read runs. A path the dialog may not look at is left to the engine to read.
     pub(crate) fn next_read(&mut self) -> Option<PathBuf> {
         let text = self.file.text.trim();
-        if text.is_empty() || self.reading.is_some() || self.read.as_deref() == Some(text) {
+        if text.is_empty() || self.reading.is_some() || self.setting.is_some() || self.read.as_deref() == Some(text) {
             return None;
         }
         let path = self.file.whole().ok()?;
@@ -166,6 +171,19 @@ impl ImportForm {
         self.unread = None;
         self.read = Some(self.file.text.trim().to_owned());
         self.reading = job;
+    }
+
+    /// The `database.setTool` job `job` ended, having refused the pick for `refused` or not: the
+    /// file is read again, its tool with it, and the refusal shows in the tool's place. `false`
+    /// for a job the form did not start.
+    pub(crate) fn tool_set(&mut self, job: JobId, refused: Option<String>) -> bool {
+        if self.setting != Some(job) {
+            return false;
+        }
+        self.setting = None;
+        self.read_again();
+        self.tool_pick.refused = refused;
+        true
     }
 
     /// LOOK AGAIN: FILE is read again, and with it the tool it needs.
@@ -211,8 +229,12 @@ impl ImportForm {
     }
 
     /// The tool state of the program an import of the file runs, as its facts say (`tool`):
-    /// none on SQLite and for a file that does not fit.
+    /// none on SQLite and for a file that does not fit; looked for while a pick is kept or
+    /// forgotten.
     pub(crate) fn tool(&self) -> Tool {
+        if self.setting.is_some() {
+            return Tool::Asking;
+        }
         match self.facts.as_ref().map(|f| &f["tool"]) {
             Some(t) if t.is_object() => Tool::Known(t.clone()),
             _ => Tool::None,
@@ -778,6 +800,22 @@ mod tests {
         let p = form.params().unwrap();
         assert!(p.get("keepOwners").is_none(), "a plain file's owners and grants run as written: {p}");
         assert_eq!((form.needed_tool(), form.family()), ("psql".to_owned(), Some("postgres".to_owned())), "CHOOSE TOOL… asks for psql");
+    }
+
+    /// CHANGE and SEARCH AGAIN: the file is read again, its tool with it, only once
+    /// `database.setTool`'s job has ended; meanwhile the tool is looked for, and a pick the job
+    /// refused shows in the tool's place.
+    #[test]
+    fn the_file_is_read_again_once_the_pick_is_set() {
+        let (mut form, home) = read(DbKind::Postgres, plain());
+        form.setting = Some(JobId(7));
+        form.read_again();
+        assert_eq!((form.next_read(), form.tool()), (None, Tool::Asking), "no read while the pick is set");
+        assert!(!form.tool_set(JobId(8), None), "a job of another's");
+        let why = "`/opt/x/pg_dump` is 14.25, older than 18.";
+        assert!(form.tool_set(JobId(7), Some(why.to_owned())));
+        assert_eq!(form.next_read(), Some(home.home.join("shop.dump")), "read again");
+        assert_eq!(form.tool_pick.refused.as_deref(), Some(why));
     }
 
     /// Why IMPORT is off stands under the fields only when no other line says it: FILE empty,
