@@ -1458,6 +1458,29 @@ fn database_error_data_shapes() {
     assert_eq!(dialog(&mut s, "query.export")["differs"], json!([]));
 }
 
+/// The export dialog's data names the tool the connection's export runs and its family before
+/// any search has run; SQLite, which runs none, has neither.
+#[test]
+fn the_database_export_dialog_names_its_tool_and_family() {
+    use dbee_config::DbKind;
+    let mut s = m4_session(false);
+    for (kind, family, tool) in [
+        (DbKind::Postgres, json!("postgres"), json!("pg_dump")),
+        (DbKind::MySql, json!("mysql"), json!("mysqldump")),
+        (DbKind::MariaDb, json!("mariadb"), json!("mariadb-dump")),
+        (DbKind::Sqlite, Json::Null, Json::Null),
+    ] {
+        s.state.connections[0].config.kind = kind;
+        s.execute("database.export", json!({ "dialog": true })).unwrap();
+        let data = match s.take_ui_requests().pop() {
+            Some(crate::UiRequest::Dialog { data, .. }) => data,
+            other => panic!("{kind:?}: {other:?}"),
+        };
+        assert!(data["tool"].is_null(), "{kind:?}: no search has run");
+        assert_eq!((&data["family"], &data["toolName"]), (&family, &tool), "{kind:?}");
+    }
+}
+
 /// In an isolated run a tool path (`database.setTool`) lies in the run's folders or in
 /// `DBEE_TOOLS_PATH`'s ([`Session::tool_dirs`]); elsewhere it is a `config` error naming it.
 #[test]

@@ -2310,6 +2310,34 @@ mod tests {
         assert_eq!(open_after("database.import", &new(json!(9)), &made, kind), None, "a connection no longer open: no OPEN");
     }
 
+    /// A database export's job that ends with `toolMissing` or `toolRefused` posts a notice whose
+    /// one action is REOPEN, back to the dialog it was sent from: the failure's notice has no
+    /// other action (DETAILS is a tool's command line and output, and no tool ran), so REOPEN,
+    /// drawn only where no other action is, is never left out.
+    #[test]
+    fn a_late_tool_missing_or_refused_has_reopen() {
+        let (mut h, _tx, _home) = window();
+        let dialog = json!({ "connection": 1, "database": "shop", "tables": [], "tool": null, "family": "postgres", "toolName": "pg_dump",
+                             "suggested": null, "folder": "/tmp", "needsTool17": false });
+        let missing = json!({ "family": "postgres", "needs": { "tool": "pg_dump", "atLeast": "18" }, "chosen": null, "found": [],
+                              "install": null, "sandboxed": false, "refusal": null, "formats": [], "tlsNote": null });
+        let refused = json!({ "why": { "code": "verifyFullWithoutCa", "message": "pg_dump 15.4 can't check the server's certificate without a CA file." },
+                              "whatToDo": { "code": "setCaFile", "message": "Set a CA file in the connection." } });
+        for (job, code, data) in [(JobId(40), "toolMissing", missing), (JobId(41), "toolRefused", refused)] {
+            let app = h.state_mut();
+            let form =
+                crate::database_dialogs::DatabaseForm::new(&dialog, Some(dbee_config::DbKind::Postgres), ("Shop", "PostgreSQL 18.7"), "shop", None);
+            app.view.sent_database = Some((job, Box::new(form)));
+            let e = EngineError::Db { code, message: "m".into(), data };
+            app.outcome("database.export", json!({ "connection": 1, "path": "/tmp/shop.dump" }), Origin::Menu, Some(job), Err(e));
+            let notice = app.view.notices.back().unwrap_or_else(|| panic!("{code}: a notice"));
+            let action = notice.action.as_ref().map(|a| (a.label.as_str(), a.command, a.params.clone()));
+            assert_eq!(action, Some(("Reopen", "database.export", json!({ "dialog": true, "connection": 1 }))), "{code}");
+            assert_eq!(notice.on, Some(ConnectionId(1)), "{code}: on the export's connection");
+            assert!(app.view.told_database.is_some(), "{code}: the form is kept for REOPEN");
+        }
+    }
+
     /// A new MySQL or MariaDB database is read into the tree of the connection the import ran
     /// on; a PostgreSQL or SQLite one is not (OPEN goes there), nor a failure.
     #[test]

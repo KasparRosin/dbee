@@ -117,8 +117,8 @@ pub(crate) struct Compound {
     pub(super) depth: usize,
     /// A token here starts a statement of the body, where `IF`, `LOOP`, `REPEAT` and `WHILE` open blocks.
     fresh: bool,
-    /// Where the token `END` took along (`END IF`) starts: the tokens before the one read are
-    /// not kept, so it is named by its place in the text.
+    /// Where the token `END` took along (`END IF`) starts in the text: the step on that token
+    /// passes it over, so it opens no block.
     taken: Option<usize>,
     /// A `CREATE PROCEDURE`: the token after its parameter list starts a statement.
     procedure: bool,

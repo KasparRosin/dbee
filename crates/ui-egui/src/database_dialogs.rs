@@ -76,8 +76,9 @@ const DATA_HOVER: &str = "Rows only, for tables that already exist where it goes
 const ARCHIVE_HOVER: &str = "PostgreSQL's custom archive (.dump): compressed, and an import can pick tables from it.";
 const SQL_HOVER: &str = "Plain SQL (.sql): readable, imported whole.";
 const KEEP_OWNERS_HOVER: &str = "Off: the file makes no owners and no GRANTs, so it imports anywhere. On: for a backup going back to this server.";
-/// The line under the list when every table is ticked.
-const ONLY_TABLES: &str = "Only tables: views, functions and other objects are left out.";
+/// The line under TABLES when the export's tables are all ticked and the import's only some:
+/// only tables go into the file, or come from it.
+pub(crate) const ONLY_TABLES: &str = "Only tables: views, functions and other objects are left out.";
 /// What a SQLite database's export writes, in the place of WHAT and SCOPE.
 const SQLITE_COPY: &str = "The file is a copy of the whole database, made by SQLite.";
 /// The line under the tool line when the tool is 17 or newer.
@@ -150,6 +151,11 @@ pub(crate) struct DatabaseForm {
     told: Option<Json>,
     /// The server, as the block names it: `PostgreSQL 18.7`.
     server: String,
+    /// The tool the export runs (`pg_dump`, `mysqldump`, `mariadb-dump`) and its family as
+    /// `database.setTool` takes it, as the dialog data names them: for the tool's lines before
+    /// a search has found its state, and for CHOOSE TOOL…'s picker.
+    tool_name: String,
+    family: Option<String>,
     /// The keyboard was put on WHAT, once ([`crate::export_dialog::first_focus`]).
     focused: bool,
     /// CHOOSE TOOL… and CHANGE.
@@ -215,6 +221,8 @@ impl DatabaseForm {
             setting: None,
             told: None,
             server: server.to_owned(),
+            tool_name: data["toolName"].as_str().unwrap_or_default().to_owned(),
+            family: data["family"].as_str().map(str::to_owned),
             focused: false,
             tool_pick: ToolPick::default(),
         };
@@ -275,22 +283,9 @@ impl DatabaseForm {
         &self.connection
     }
 
-    /// The tool the dialog's family needs, by name: `pg_dump`, `mysqldump`, `mariadb-dump`.
-    fn tool_name(&self) -> &'static str {
-        match self.kind {
-            Some(DbKind::MySql) => "mysqldump",
-            Some(DbKind::MariaDb) => "mariadb-dump",
-            _ => "pg_dump",
-        }
-    }
-
-    /// The tool's family, as `database.setTool` names it.
-    pub(crate) fn family(&self) -> &'static str {
-        match self.kind {
-            Some(DbKind::MySql) => "mysql",
-            Some(DbKind::MariaDb) => "mariadb",
-            _ => "postgres",
-        }
+    /// The family `database.setTool` takes for a folder picked for the export's tool.
+    pub(crate) fn family(&self) -> Option<String> {
+        self.family.clone()
     }
 
     /// The tables ticked.
@@ -484,15 +479,6 @@ pub(crate) struct Block {
     install: Option<String>,
 }
 
-/// `PostgreSQL`, `MySQL` or `MariaDB` for a `ToolState.family` or a package's name.
-fn product(name: &str) -> &'static str {
-    match name {
-        n if n.contains("mariadb") => "MariaDB",
-        n if n.contains("mysql") => "MySQL",
-        _ => "PostgreSQL",
-    }
-}
-
 /// A tool's folder by the path rule (`~` for the home).
 fn folder_of(path: &str) -> String {
     Path::new(path).parent().map(|p| tilde(&p.display().to_string())).unwrap_or_default()
@@ -509,11 +495,7 @@ fn found_lines(found: &Json) -> Vec<Words> {
         .iter()
         .map(|f| {
             let text = |k: &str| f[k].as_str().unwrap_or_default();
-            // Not run, so its version is not known: why in plain words, the path beside it.
-            let why = match f["why"]["code"].as_str() {
-                Some("notTrusted") => ", not run: others can write to it or to its folder".to_owned(),
-                _ => f["why"]["message"].as_str().filter(|w| !w.is_empty()).map(|w| format!(", {}", w.trim_end_matches('.'))).unwrap_or_default(),
-            };
+            let why = f["why"]["message"].as_str().filter(|w| !w.is_empty()).map(|w| format!(", {}", w.trim_end_matches('.'))).unwrap_or_default();
             let version = match text("version") {
                 "" => " (".to_owned(),
                 v => format!(" {v} ("),
@@ -562,12 +544,10 @@ pub(crate) fn tool_says(tool: &Tool, name: &str, server: &str) -> ToolSays {
             let needed = t["needs"]["tool"].as_str().filter(|n| !n.is_empty()).unwrap_or(name);
             let at_least = t["needs"]["atLeast"].as_str().unwrap_or_default();
             let needs = format!("dbee needs {needed} {at_least} or newer.");
-            // The Flatpak build: its own line, whatever else it carries.
+            // The Flatpak build: one line, the engine's sentence of the builds that can (its
+            // refusal's `whatToDo`).
             if t["sandboxed"] == true {
-                let words = format!(
-                    "Exporting and importing a {} database needs the .deb, .rpm or AppImage build of dbee.",
-                    product(t["family"].as_str().unwrap_or(name))
-                );
+                let words = t["refusal"]["whatToDo"]["message"].as_str().unwrap_or_default();
                 return ToolSays { line: Some((Words::from(words), false)), off: Some(needs), ..blank("sandboxed") };
             }
             let r = &t["refusal"];
@@ -782,7 +762,7 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut DatabaseForm, tool: &Tool, pi
     }
     let short = ctx.content_rect().height() < SHORT_WINDOW;
     let there = form.file.there();
-    let says = tool_says(tool, form.tool_name(), &form.server).refused_pick(form.tool_pick.refused.as_deref());
+    let says = tool_says(tool, &form.tool_name, &form.server).refused_pick(form.tool_pick.refused.as_deref());
     let first = says.off.is_some() && says.state != "asking";
     let format = if form.archive { "archive" } else { "sql" };
     let unfit = if says.off.is_none() && form.postgres() { format_unfit(tool, format) } else { None };
@@ -945,7 +925,7 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut DatabaseForm, tool: &Tool, pi
         }
     };
     if matches!(asked, Act::ChooseTool) {
-        form.tool_pick.choose(pickers, form.tool_name(), ctx);
+        form.tool_pick.choose(pickers, &form.tool_name, ctx);
         asked = Act::None;
     }
     match shown.pressed {
@@ -1179,13 +1159,16 @@ mod tests {
         assert_eq!(block.install, None);
     }
 
-    /// The Flatpak build: its one line, whatever refusal comes with it (the engine sends both);
-    /// a refusal: its two messages, EXPORT off with the first; no block for either.
+    /// The Flatpak build: one line, its refusal's `whatToDo` (the engine sends both); a refusal:
+    /// its two messages, EXPORT off with the first; no block for either.
     #[test]
     fn the_sandbox_and_a_refusal_stand_in_the_tool_lines_place() {
         let refusal = Refusal {
             why: EngineWords::new("sandboxed", "This build of dbee runs in a sandbox, where it cannot run pg_dump."),
-            what_to_do: EngineWords::new("useAnotherBuild", "Use another build."),
+            what_to_do: EngineWords::new(
+                "useAnotherBuild",
+                "Exporting and importing a PostgreSQL database needs the .deb, .rpm or AppImage build of dbee.",
+            ),
         };
         let state = ToolState {
             family: "postgres".into(),
@@ -1221,7 +1204,8 @@ mod tests {
         assert_eq!(says.off.as_deref(), Some("pg_dump 15.4 can't check the server's certificate without a CA file."));
     }
 
-    /// A tool found but not run because others can change it: its path and why, no empty version.
+    /// A tool found but not run because others can change it: its path and the engine's reason,
+    /// no empty version.
     #[test]
     fn a_tool_others_can_change_is_listed_as_not_run() {
         let found = json!([
@@ -1234,7 +1218,7 @@ mod tests {
         assert_eq!(
             lines,
             [
-                "Found: pg_dump (/opt/pg/bin), not run: others can write to it or to its folder.",
+                "Found: pg_dump (/opt/pg/bin), not run: /opt/pg/bin is writable by others.",
                 "Found: pg_dump 16.4 (/usr/lib/postgresql/16/bin), older than 18."
             ]
         );

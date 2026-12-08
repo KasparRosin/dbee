@@ -244,11 +244,11 @@ pub fn scene(ui: &mut Ui, name: &str) {
             toast::show(ui.ctx(), &toasts, SLIM_BAR_H);
         }
         "notice-warnings" => {
-            let (two, five) = warnings();
-            let imported = Words::from("Imported into the new database ").name("shop_2026_12_04").plain(".");
+            let (two, four) = warnings();
+            let sql = Words::from("Exported 1,204 rows to ").name("report-2026-12-05-1432.sql").plain(".");
             let toasts = [
                 Toast::success(exported()).action("Open folder").warnings(&two, Some("Details")),
-                Toast::success(imported).warnings(&five, Some("Details")),
+                Toast::success(sql).action("Open folder").warnings(&four, Some("Details")),
             ];
             toast::show(ui.ctx(), &toasts, SLIM_BAR_H);
         }
@@ -291,20 +291,23 @@ pub fn scene(ui: &mut Ui, name: &str) {
     }
 }
 
-/// A result's warnings: two (an export's), and five (an import's, past the three shown).
+/// A query result's warnings: two (its export to CSV), and four (its export to SQL from MySQL,
+/// past the three shown).
 fn warnings() -> (Vec<Words>, Vec<Words>) {
-    let two = vec![
-        Words::default().name("docs_fts").plain(" keeps no rows, so only its definition is in the file."),
-        Words::default().name("orders_id_seq").plain(" wasn't moved past the new ids."),
+    let renamed = |column: &str, written: &str| {
+        Words::from(format!("The result has the column {column} more than once: one of them is written as ")).name(written).plain(".")
+    };
+    let two = vec![renamed("id", "id_2"), Words::from("Some of the tab's settings could not be read; the query ran again without them.")];
+    let four = vec![
+        renamed("id", "id_2"),
+        renamed("name", "name_2"),
+        renamed("total", "total_2"),
+        Words::from(
+            "The values are in the server's own time zone (SYSTEM), which the file cannot name: load it on a session in that zone, or \
+             TIMESTAMP values may load as other instants.",
+        ),
     ];
-    let five = vec![
-        Words::default().name("transaction_timeout").plain(" was left out: PostgreSQL 14 doesn't know it."),
-        Words::from("The foreign key ").name("invoices_order_id_fkey").plain(" already had dangling rows; re-added NOT VALID."),
-        Words::from("The view ").name("reports.daily").plain(" already failed before the import."),
-        Words::from("The view ").name("reports.weekly").plain(" already failed before the import."),
-        Words::from("Routine grants were not kept."),
-    ];
-    (two, five)
+    (two, four)
 }
 
 /// An export of several tables: its format, a header checkbox, the tables and the folder; at
