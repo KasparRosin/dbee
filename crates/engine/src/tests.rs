@@ -1034,6 +1034,37 @@ fn import_dialog_refuses_what_takes_no_rows() {
     assert!(matches!(&e, EngineError::BadParams { msg, .. } if msg.contains("shows no table")), "{e:?}");
 }
 
+/// Rows go into a table or a partitioned table, never into a view, a materialized view or a
+/// foreign table: the engine says why for a relation of each kind, and `table.import` refuses
+/// those with the same kind named.
+#[test]
+fn what_takes_no_rows_is_said_by_its_kind() {
+    use dbee_core::RelKind;
+    let mut s = m4_session(false);
+    let mut info = s.state.connections[0].catalog.schemas[0].tables[0].clone();
+    for (kind, name, says) in [
+        (RelKind::Table, "t", None),
+        (RelKind::PartitionedTable, "p", None),
+        (RelKind::View, "v", Some("v is a view")),
+        (RelKind::MaterializedView, "m", Some("m is a materialized view")),
+        (RelKind::ForeignTable, "f", Some("f is a foreign table")),
+    ] {
+        info.table.name = name.into();
+        info.kind = kind;
+        assert_eq!(cmd::import::import_refused(&info).as_deref(), says, "{kind:?}");
+        Arc::make_mut(&mut s.state.connections[0].catalog).schemas[0].tables.push(info.clone());
+        let opened = s.execute("table.import", json!({ "schema": "shop", "table": name, "dialog": true }));
+        match says {
+            None => assert!(opened.is_ok(), "{kind:?}: the page opens: {opened:?}"),
+            Some(says) => {
+                let what = says.trim_start_matches(name);
+                let e = opened.unwrap_err();
+                assert!(matches!(&e, EngineError::BadParams { msg, .. } if msg.contains(what)), "{kind:?}: {e:?}");
+            }
+        }
+    }
+}
+
 /// What the system says about a file that cannot be written is said in plain words, with what to
 /// do where there is one thing to do; never its error number.
 #[cfg(unix)]
