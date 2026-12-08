@@ -524,7 +524,6 @@ impl Notice {
     }
 
     /// What DETAILS after `and N more` warnings runs: `command` with `params`.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the import screens will post these"))]
     pub(crate) fn details(mut self, command: &'static str, params: Json) -> Notice {
         self.details = Some(NoticeAction { label: "Details".into(), command, params });
         self

@@ -398,13 +398,18 @@ fn replaced_words(r: &Json) -> String {
 }
 
 /// `notice` with the warnings of a finished export's result (`warnings`: `{code, object?,
-/// message}`), one line each under its text; a notice with warnings stays until closed.
+/// message}`), one line each under its text; a notice with warnings stays until closed. Past
+/// the lines a toast shows, its DETAILS opens the output dialog with every warning, one a line.
 pub(crate) fn warned(notice: Notice, done: &Json) -> Notice {
-    done["warnings"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .fold(notice, |n, w| n.warning(w["code"].as_str().unwrap_or_default(), w["object"].as_str(), w["message"].as_str().unwrap_or_default()))
+    let warnings = done["warnings"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let message = |w: &Json| w["message"].as_str().unwrap_or_default().to_owned();
+    let text = notice.text.to_string();
+    let notice = warnings.iter().fold(notice, |n, w| n.warning(w["code"].as_str().unwrap_or_default(), w["object"].as_str(), &message(w)));
+    if warnings.len() <= crate::theme::size::TOAST_WARNINGS {
+        return notice;
+    }
+    let every = warnings.iter().map(message).collect::<Vec<_>>().join("\n");
+    notice.details(crate::output_dialog::SHOW_OUTPUT, json!({ "title": "Warnings", "text": text, "output": every }))
 }
 
 /// A cut result's re-run that was refused or failed (`e`): one sentence of what happened, one of
