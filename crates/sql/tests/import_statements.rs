@@ -1,7 +1,9 @@
 //! The statements a file import runs, per dialect: what they say, and that no value or name
 //! reaches them but as one literal or one quoted name.
 
-use dbee_core::formats::infer::{ColumnGuess, Kind};
+use dbee_core::formats::convert::ReadAs;
+use dbee_core::formats::infer::{ColumnGuess, Infer, Kind};
+use dbee_core::formats::read::RawValue;
 use dbee_core::{ColumnInfo, Generated, TableRef, TypeClass};
 use dbee_sql::ddl::{
     MYSQL_KEY_CHARS, NewColumn, column_info, create_table, is_choice, key_fits, name_key, preview_create_new, suggest, type_choices,
@@ -282,6 +284,36 @@ fn suggested_types_per_engine() {
         (Dialect::Sqlite, suggest(Dialect::Sqlite, &cols, true)),
     ] {
         assert!(types.iter().all(|t| is_choice(d, t)), "{d:?} {types:?}");
+    }
+}
+
+/// The types suggested on PostgreSQL, MySQL and SQLite for a CSV column of `values`.
+fn suggested_for(values: &[&str]) -> [String; 3] {
+    let mut infer = Infer::new(ReadAs::default());
+    for v in values {
+        infer.add(&RawValue::Text((*v).to_owned()));
+    }
+    let cols = [(infer.guess(), false)];
+    [Dialect::Postgres, Dialect::MySql, Dialect::Sqlite].map(|d| suggest(d, &cols, true).concat())
+}
+
+/// A number column gets the engine's exact type only when no value is written with an exponent
+/// and the type holds every value as written; else the engine's double when a double holds them;
+/// else text. MySQL's `DECIMAL(65,30)` would refuse `1.7976931348623157e308` and round
+/// `1.5e-35` to 0; SQLite's `NUMERIC` keeps what a double keeps.
+#[test]
+fn numbers_the_exact_type_would_not_keep_are_suggested_a_double_or_text() {
+    for (values, want) in [
+        (&["12.5", "-0.001"][..], ["numeric", "DECIMAL(65,30)", "NUMERIC"]),
+        (&["1.7976931348623157e308", "-2.2250738585072014e-308", "0.1"], ["double precision", "DOUBLE", "REAL"]),
+        (&["1.5e-35"], ["double precision", "DOUBLE", "REAL"]),
+        (&["0.000000000000000000000000000000000015"], ["numeric", "DOUBLE", "NUMERIC"]),
+        (&["99999999999999999999"], ["numeric", "DECIMAL(65,30)", "TEXT"]),
+        (&["123456789012345678901234567890123456"], ["numeric", "VARCHAR(36)", "TEXT"]),
+        (&["1.2345678901234567890e5"], ["text", "VARCHAR(23)", "TEXT"]),
+        (&["1e400"], ["text", "VARCHAR(5)", "TEXT"]),
+    ] {
+        assert_eq!(suggested_for(values), want, "{values:?}");
     }
 }
 
