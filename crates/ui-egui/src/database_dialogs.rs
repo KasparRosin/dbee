@@ -495,11 +495,7 @@ fn found_lines(found: &Json) -> Vec<Words> {
         .iter()
         .map(|f| {
             let text = |k: &str| f[k].as_str().unwrap_or_default();
-            // Not run, so its version is not known: why in plain words, the path beside it.
-            let why = match f["why"]["code"].as_str() {
-                Some("notTrusted") => ", not run: others can write to it or to its folder".to_owned(),
-                _ => f["why"]["message"].as_str().filter(|w| !w.is_empty()).map(|w| format!(", {}", w.trim_end_matches('.'))).unwrap_or_default(),
-            };
+            let why = f["why"]["message"].as_str().filter(|w| !w.is_empty()).map(|w| format!(", {}", w.trim_end_matches('.'))).unwrap_or_default();
             let version = match text("version") {
                 "" => " (".to_owned(),
                 v => format!(" {v} ("),
@@ -1208,7 +1204,8 @@ mod tests {
         assert_eq!(says.off.as_deref(), Some("pg_dump 15.4 can't check the server's certificate without a CA file."));
     }
 
-    /// A tool found but not run because others can change it: its path and why, no empty version.
+    /// A tool found but not run because others can change it: its path and the engine's reason,
+    /// no empty version.
     #[test]
     fn a_tool_others_can_change_is_listed_as_not_run() {
         let found = json!([
@@ -1221,7 +1218,7 @@ mod tests {
         assert_eq!(
             lines,
             [
-                "Found: pg_dump (/opt/pg/bin), not run: others can write to it or to its folder.",
+                "Found: pg_dump (/opt/pg/bin), not run: /opt/pg/bin is writable by others.",
                 "Found: pg_dump 16.4 (/usr/lib/postgresql/16/bin), older than 18."
             ]
         );
