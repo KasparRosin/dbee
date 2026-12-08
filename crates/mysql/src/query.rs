@@ -2,7 +2,7 @@
 //! sends them.
 
 use dbee_core::{Column, ResultSet};
-use dbee_driver::transfer::{RowsOut, StatementDone, StreamEnd};
+use dbee_driver::transfer::{RowsOut, StreamEnd};
 use dbee_driver::{DbError, Limits, QUERY_LIMITS, TransactionState};
 
 use crate::connect::{MySqlConnection, Session};
@@ -128,32 +128,6 @@ impl MySqlConnection {
             }
         };
         if in_transaction { TransactionState::Open } else { TransactionState::Idle }
-    }
-
-    /// Run `sql`, one statement of a dump file, bytes as they are, as one `COM_QUERY` on this
-    /// connection, which never sets `CLIENT_MULTI_STATEMENTS`: the server refuses a text that
-    /// holds a second statement as a syntax error. Its rows are read and dropped; the session's
-    /// `NO_BACKSLASH_ESCAPES` after it is reported. Stopped as [`MySqlConnection::run`] is.
-    pub async fn import_statement(&self, sql: &[u8]) -> Result<StatementDone, DbError> {
-        if self.read_only {
-            return Err(DbError::Other("a read-only connection takes no import".into()));
-        }
-        let mut session = self.lock().await?;
-        let n = self.statements.begin().await;
-        let closes = Closes(Some(self));
-        let result = session.import(sql).await;
-        let killed = self.statements.end(n);
-        closes.disarm();
-        match result {
-            Ok((_, rows)) if killed && rows => Err(DbError::Cancelled),
-            Ok((done, _)) => Ok(done),
-            Err(e) => {
-                if !session_survives(&e) {
-                    self.mark_closed();
-                }
-                Err(e)
-            }
-        }
     }
 
     /// Run one statement on `session`, which the caller locked, as the cancel's statement

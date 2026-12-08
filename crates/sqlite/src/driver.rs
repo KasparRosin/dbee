@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use dbee_config::DbKind;
 use dbee_core::{Catalog, ResultSet, TableRef, TableStructure};
-use dbee_driver::transfer::{Progress, RowsOut, StatementDone, StreamEnd};
+use dbee_driver::transfer::{Progress, RowsOut, StreamEnd};
 use dbee_driver::{
     ApplyError, ApplyGate, BoxFuture, Cancel, Connection, DbFuture, Driver, FileRan, Limits, ServerInfo, Stopped, Target, TransactionState,
 };
@@ -117,10 +117,6 @@ impl Connection for SqliteConnection {
 
     fn transaction(&self) -> BoxFuture<'_, TransactionState> {
         Box::pin(SqliteConnection::transaction(self))
-    }
-
-    fn import_statement<'a>(&'a self, sql: &'a [u8]) -> DbFuture<'a, StatementDone> {
-        Box::pin(SqliteConnection::import_statement(self, sql))
     }
 }
 

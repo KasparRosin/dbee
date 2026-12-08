@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use dbee_config::{ALLOW_PUBLIC_KEY, ConnectionConfig, SslMode};
 use dbee_core::ResultSet;
-use dbee_driver::transfer::{RowsOut, StatementDone};
+use dbee_driver::transfer::RowsOut;
 use dbee_driver::{
     CONNECT_TIMEOUT, DbError, Limits, MAX_MESSAGE, MAX_VERSION, Purpose, QUERY_LIMITS, ServerInfo, Target, connect_first, kept_text, tls, within,
 };
@@ -228,19 +228,6 @@ impl Session {
         let answer = result::stream_result(&mut self.packets, self.caps, self.flavor, self.extended_metadata, out, &mut said).await;
         self.heard(&said, answer.is_ok());
         answer
-    }
-
-    /// Run `sql`, bytes as they are, as one `COM_QUERY`, reading its rows and dropping them: a
-    /// statement of a dump file. What it did, and whether it returned rows.
-    pub(crate) async fn import(&mut self, sql: &[u8]) -> Result<(StatementDone, bool), DbError> {
-        self.send_bytes(sql).await?;
-        let mut said = Said::default();
-        let limits = Limits { max_rows: 0, ..dbee_driver::QUERY_LIMITS };
-        let answer =
-            result::read_result(&mut self.packets, self.caps, self.flavor, self.extended_metadata, self.tracks_schema, limits, &mut said).await;
-        self.heard(&said, answer.is_ok());
-        let r = answer?;
-        Ok((StatementDone { rows_affected: r.rows_affected, no_backslash_escapes: said.no_backslash_escapes }, !r.columns.is_empty()))
     }
 
     /// Send `sql` as a new `COM_QUERY`.
