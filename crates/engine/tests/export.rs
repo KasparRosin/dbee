@@ -1055,6 +1055,57 @@ fn export_tables_progress_and_cancel() {
     until_statement_gone(&t, &view);
 }
 
+/// Exports a parent table, a view that waits, and a child table of `t` together, and writes a
+/// parent row and its child while the view waits: the rows are in neither file, so the child's
+/// file names no parent the parent's file lacks. On a server the view waits for a lock the test
+/// holds until its rows are written. On SQLite it counts for about a second, and the test's write
+/// starts meanwhile and waits for the file's lock.
+fn one_snapshot_on(t: &TestTarget) {
+    let name = t.name();
+    let schema = t.schema("scratch");
+    let (parent, wait, child, key) = (unique("export_p"), unique("export_w"), unique("export_c"), unique("export_lock"));
+    let _p = scratch_table(t, &parent, "CREATE TABLE {t} (id INT PRIMARY KEY)");
+    let _c = scratch_table(t, &child, "CREATE TABLE {t} (id INT PRIMARY KEY, parent_id INT)");
+    q(t, &format!("INSERT INTO {schema}.{parent} VALUES (1), (2)"));
+    q(t, &format!("INSERT INTO {schema}.{child} VALUES (1, 1), (2, 2)"));
+    let waits = if t.is_file() { t.slow_condition_sql(1) } else { t.waits_for_lock_sql(&key) };
+    let _w = Scratch(t, vec![format!("VIEW IF EXISTS {schema}.{wait}")]);
+    q(t, &format!("CREATE VIEW {schema}.{wait} AS SELECT id FROM {schema}.{parent} WHERE {waits}"));
+    let mut s = connected(t);
+    let folder = Folder::new();
+    let hold = (!t.is_file()).then(|| t.hold_lock(&key).unwrap());
+    let job = started(s.execute("schema.exportTables", json!({ "schema": schema, "tables": [parent, wait, child], "folder": folder.0 })));
+    transfer_until(&mut s, "the parent's file written", |p| p["itemsDone"] == 1);
+    let write = format!("BEGIN; INSERT INTO {schema}.{parent} VALUES (3); INSERT INTO {schema}.{child} VALUES (3, 3); COMMIT");
+    // SQLite: the write's COMMIT waits for the export's read lock, as long as the export runs.
+    q(t, &if t.is_file() { format!("PRAGMA busy_timeout = 60000; {write}") } else { write });
+    drop(hold);
+    s.wait(job, T).unwrap_or_else(|e| panic!("{name}: {e}"));
+    let read = |table: &str| std::fs::read_to_string(folder.0.join(format!("{schema}.{table}.csv"))).unwrap();
+    let (parents, children) = (read(&parent), read(&child));
+    let ids: Vec<&str> = parents.lines().skip(1).collect();
+    let named: Vec<&str> = children.lines().skip(1).filter_map(|l| l.split(',').nth(1)).collect();
+    assert!(named.iter().all(|p| ids.contains(p)), "{name}: the child's file names a parent the parent's file lacks: {named:?}, {ids:?}");
+    assert_eq!((parents.as_str(), children.as_str()), ("id\n1\n2\n", "id,parent_id\n1,1\n2,2\n"), "{name}");
+}
+
+/// Several tables are read in one snapshot on every server.
+#[test]
+fn several_tables_are_read_in_one_snapshot() {
+    dbee_testkit::require_testdb!();
+    for t in common::engine_targets().iter().filter(|t| !t.is_file()) {
+        one_snapshot_on(t);
+    }
+}
+
+/// Several tables of a SQLite file are read in one snapshot.
+#[test]
+fn several_sqlite_tables_are_read_in_one_snapshot() {
+    for t in common::engine_targets().iter().filter(|t| t.is_file()) {
+        one_snapshot_on(t);
+    }
+}
+
 /// Several tables on `mysql80` into a folder the export makes, held on its first table until
 /// `end` stops it: the job's error, then nothing is left, the folder neither.
 fn unfinished_into_a_new_folder(end: impl FnOnce(&mut Session)) -> String {
