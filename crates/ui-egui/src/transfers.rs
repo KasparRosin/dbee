@@ -604,11 +604,13 @@ fn database_failure(code: &str, data: &Json, message: &str, database: &str, side
         "dumpRefused" => {
             let why = data["why"]["message"].as_str().unwrap_or(message).trim().trim_end_matches('.');
             let what = data["whatToDo"]["message"].as_str().map(|w| format!(" {}", w.trim())).unwrap_or_default();
-            // A refusal of the whole file (rows only) has no line: its why is the sentence.
-            let said = if data["line"].is_u64() { at_line().plain(format!(": {why}.")) } else { Words::from(format!("{why}.")) };
-            // A file of rows only is refused before a new database is made: none was dropped.
+            // A file of rows only, or one whose head names a database of its own, is refused
+            // before a new database is made: none was dropped. The first has no line, the
+            // second's why names it: either why is the sentence.
+            let before = matches!(data["why"]["code"].as_str(), Some("rowsOnly" | "namesDatabase"));
+            let said = if data["line"].is_u64() && !before { at_line().plain(format!(": {why}.")) } else { Words::from(format!("{why}.")) };
             let tail = match side {
-                Side::Import { .. } if data["why"]["code"] == "rowsOnly" => Words::from(NONE_MADE),
+                Side::Import { .. } if before => Words::from(NONE_MADE),
                 _ => tail,
             };
             said.and(&tail).plain(what)
