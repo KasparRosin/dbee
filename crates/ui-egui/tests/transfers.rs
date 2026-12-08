@@ -2409,6 +2409,47 @@ fn what_import_database_must_say_is_in_view_in_the_small_window() {
     above_the_buttons(&mut ui, "dialog-file", 16.0);
 }
 
+/// Import Database… at 640 × 420: the facts of a real archive scroll the body to NAME in the
+/// frame after the one that shows them, and from then on FILE and NAME stay where they are: a
+/// rect read in one frame still finds its widget in the next. Each `ui.inspect` runs one frame
+/// and answers with the frame before it, so every frame from the facts' on is seen.
+#[test]
+fn import_database_brings_name_into_view_at_once_in_the_small_window() {
+    let db = dbee_testkit::require_testdb!();
+    let (_own, _, mut ui) = on_own_database(db, egui::vec2(640.0, 420.0));
+    let path = exported(&mut ui, "shop.dump");
+    menu(&mut ui, "File", "database.import");
+    ui.until("the import dialog", |ui| ui.tag("dialog-file").is_some());
+    type_file(&mut ui, &path);
+    let start = std::time::Instant::now();
+    let mut frames = Vec::new();
+    while frames.len() < 4 {
+        assert!(start.elapsed() < WAIT, "the facts of {} within {WAIT:?}", path.display());
+        let i = ui.inspect();
+        if !frames.is_empty() || tag_in(&i, "dialog-file-facts").is_some_and(|t| t["value"] != "reading") {
+            frames.push(i);
+        }
+    }
+    let numbers: Vec<u64> = frames.iter().map(|i| i["frame"].as_u64().unwrap()).collect();
+    assert!(numbers.windows(2).all(|w| w[1] == w[0] + 1), "one frame a read: {numbers:?}");
+    let at = |id: &str| -> Vec<[f64; 4]> {
+        frames
+            .iter()
+            .map(|i| {
+                let tag = tag_in(i, id).unwrap_or_else(|| panic!("`{id}` drawn"));
+                [0, 1, 2, 3].map(|k| tag["rect"][k].as_f64().unwrap())
+            })
+            .collect()
+    };
+    let same = |a: &[f64; 4], b: &[f64; 4]| a.iter().zip(b).all(|(x, y)| (x - y).abs() < 0.5);
+    let (file, name) = (at("dialog-file"), at("dialog-name"));
+    assert!(file[1][1] < file[0][1] - 0.5, "the frame after the facts shows the body scrolled to NAME, FILE moved up: {file:?}");
+    for (id, rects) in [("dialog-file", &file), ("dialog-name", &name)] {
+        assert!(rects[1..].windows(2).all(|w| same(&w[0], &w[1])), "`{id}` at rest from the frame after the facts: {rects:?}");
+    }
+    above_the_buttons(&mut ui, "dialog-name", 28.0);
+}
+
 /// The widget that has the keyboard, by its automation id (empty when none has it).
 fn focused_id(ui: &mut Ui) -> String {
     let all = ui.inspect()["automation"].as_array().cloned().unwrap_or_default();
