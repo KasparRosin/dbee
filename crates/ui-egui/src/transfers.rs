@@ -814,6 +814,11 @@ mod tests {
             "The export of shop failed: the folder is not writable. No file was written."
         );
         assert!(failed("toolFailed", "x", tool_failed(None, None), None).stays, "a failure stays until closed");
+        // Keep owners and grants changes what pg_dump writes, not what it reads: never the remedy.
+        let data = tool_failed(Some("roleMissing"), Some("app_owner"));
+        let role = EngineError::Db { code: "toolFailed", message: "pg_dump: error: role \"app_owner\" does not exist".into(), data };
+        let kept = ended("database.export", &json!({ "keepOwners": true }), &Err(role), "shop", None).flatten().map(|n| n.text.to_string());
+        assert_eq!(kept.as_deref(), Some("Role app_owner doesn't exist on this server. No file was written."));
     }
 
     /// The SSH server refused to carry the tool's connection: said as the SSH server's doing, not
