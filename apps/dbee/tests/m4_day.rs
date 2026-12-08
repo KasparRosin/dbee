@@ -22,8 +22,8 @@
 //! 8. On MariaDB (`mariadbnew`, database `shop`): the same with `mariadb-dump`.
 //! 9. Back on `pg14`: File ▸ Import Database… of a plain dump into a new database; OPEN goes there,
 //!    and its table holds the file's rows. The new database is dropped at the end.
-//! 10. A SQLite file (a copy of the seed): File ▸ Export Database… writes dbee's own dump, with every
-//!     customer.
+//! 10. A SQLite file (a copy of the seed): File ▸ Export Database… offers nothing to choose but the
+//!     file and writes a copy of the database file, with every customer.
 //! 11. The tree's Import as new table… on its `main`: a CSV file becomes the table `products`, which
 //!     holds the file's rows.
 //! 12. The tree's Import… on `products`: a second file (its own delimiter, decimal comma, columns in
@@ -425,7 +425,7 @@ fn m4_day_end_to_end() {
     assert_eq!(got, [["1", "bolt"], ["2", "nut é"], ["3", "NULL"]], "the file's rows, there");
     close_notices(&mut app);
 
-    // 10. SQLite: Export Database… writes dbee's own dump of the seed.
+    // 10. SQLite: Export Database… writes a copy of the seed's database file, made by SQLite.
     let seed = dbee_testkit::sqlite_seeded(&home.home.join("files"));
     close_all(&mut app);
     app.execute("connection.openFile", json!({ "path": seed }));
@@ -434,15 +434,14 @@ fn m4_day_end_to_end() {
     let customers: u64 = cells(&mut app, 0, 1)[0].replace(',', "").parse().unwrap();
     menu(&mut app, "File", "database.export");
     app.until("the database export's dialog", |app| app.tag("dialog-file").is_some());
+    assert!(app.tag("dialog-what").is_none() && app.tag("dialog-format").is_none(), "nothing to choose but the file");
     app.shot(&root, "10-sqlite-dialog");
-    export_to(&mut app, "dialog-file", &out("seed.sql"));
+    export_to(&mut app, "dialog-file", &out("seed.sqlite"));
     let said = notice(&mut app, DUMP_WAIT);
-    assert!(said.starts_with("Exported ") && said.ends_with(" to seed.sql."), "{said}");
-    let dump = std::fs::read_to_string(out("seed.sql")).unwrap();
-    assert!(dump.contains("CREATE TABLE customers"), "the table");
-    let missing: Vec<u64> = (1..=customers).filter(|n| !dump.contains(&format!("'Customer {n}'"))).collect();
-    assert!(missing.is_empty(), "every customer: {} missing, {:?}…", missing.len(), missing.first());
-    assert!(dump.ends_with("COMMIT;\n-- dbee SQLite dump complete\n"), "a complete dump");
+    assert!(said.starts_with("Exported ") && said.ends_with(" to seed.sqlite."), "{said}");
+    let sqlite3 = dbee_testkit::on_path("sqlite3").expect("the sqlite3 shell");
+    let counted = std::process::Command::new(sqlite3).arg(out("seed.sqlite")).arg("SELECT count(*) FROM customers").output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&counted.stdout).trim(), customers.to_string(), "every customer, in a database file");
     app.shot(&root, "10-sqlite-done");
     close_notices(&mut app);
 

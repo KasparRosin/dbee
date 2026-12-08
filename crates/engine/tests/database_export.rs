@@ -734,37 +734,50 @@ fn sqlite_export_replaces_a_file_whole() {
     assert_eq!(files(&out), ["there.sqlite"]);
 }
 
-/// A cancel while SQLite copies leaves no file, and the file the export would replace stays as
-/// it was.
+/// A session whose query tab holds the SQLite file `file` locked: `BEGIN EXCLUSIVE` in a file in
+/// SQLite's rollback journal mode, so that no other connection reads it until the session lets it go.
+fn holding(file: &Path) -> TestSession {
+    let mut s = session();
+    let c = ConnectionConfig { name: "holder".into(), kind: DbKind::Sqlite, file: Some(file.to_path_buf()), ..ConnectionConfig::default() };
+    let id = save(&mut s, c, None);
+    open(&mut s, json!({ "id": id }));
+    s.run_blocking("tab.newQuery", json!({ "text": "BEGIN EXCLUSIVE;" }), T).unwrap();
+    s.run_blocking("query.run", json!({}), T).unwrap_or_else(|e| panic!("{e} [{}] {}", e.code(), e.data()));
+    s
+}
+
+/// An export stopped while another session holds the file locked, so that its copy cannot have
+/// ended before the stop on any disk, by CANCEL or by closing the connection: once the file is let
+/// go, no copy is made, no part file is left and the file it would replace stays as it was. A
+/// cancelled export answers `cancelled`; the result of a connection closed meanwhile is dropped.
 #[test]
-fn sqlite_cancel_mid_copy_leaves_no_file() {
+fn a_stopped_sqlite_export_leaves_no_file() {
     let sqlite3 = require_tool!(dbee_testkit::on_path("sqlite3"), "sqlite3");
-    let big = sqlite_file(
-        &sqlite3,
-        "big",
-        "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); \
-         WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1000000) INSERT INTO t SELECT i, hex(randomblob(64)) FROM n;",
-    );
-    let mut s = sqlite_session(&big);
-    let _ = std::fs::remove_file(&big);
-    let out = out_dir(&s);
-    let there = out.join("big.sqlite");
-    std::fs::write(&there, "keep me\n").unwrap();
-    let job = started(s.execute("database.export", json!({ "path": there, "force": true })));
-    // SQLite writes the copy into a part file beside the destination: cancelled once it has begun.
-    let writing = |out: &Path| {
-        std::fs::read_dir(out).unwrap().flatten().any(|e| e.file_name().to_string_lossy().ends_with(".dbee-part") && e.metadata().is_ok_and(|m| m.len() > 0))
-    };
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while !writing(&out) {
-        assert!(Instant::now() < deadline && !s.inspect()["transfers"][0].is_null(), "the copy ended, or never began, before it was seen writing");
-        std::thread::sleep(Duration::from_millis(2));
+    let file = sqlite_file(&sqlite3, "held", "CREATE TABLE t(a); INSERT INTO t VALUES (1), (2);");
+    for how in ["export.cancel", "connection.close"] {
+        let mut s = sqlite_session(&file);
+        let mut holder = holding(&s.home.home.join("db.sqlite"));
+        let out = out_dir(&s);
+        let there = out.join("held.sqlite");
+        std::fs::write(&there, "keep me\n").unwrap();
+        let job = started(s.execute("database.export", json!({ "path": there, "force": true })));
+        if how == "export.cancel" {
+            s.run_blocking("export.cancel", json!({ "job": job.0 }), T).unwrap();
+        } else {
+            s.run_blocking("connection.close", json!({ "force": true }), T).unwrap();
+        }
+        holder.run_blocking("connection.close", json!({ "force": true }), T).unwrap();
+        let r = s.wait(job, T);
+        if how == "export.cancel" {
+            let e = r.unwrap_err();
+            assert_eq!(e.code(), "cancelled", "{e} {}", e.data());
+        } else {
+            assert_eq!(r.unwrap(), json!({ "ignored": true }), "{how}");
+        }
+        assert_eq!(files(&out), ["held.sqlite"], "{how}: no part file");
+        assert_eq!(std::fs::read_to_string(&there).unwrap(), "keep me\n", "{how}");
     }
-    s.run_blocking("export.cancel", json!({ "job": job.0 }), T).unwrap();
-    let e = s.wait(job, T).unwrap_err();
-    assert_eq!(e.code(), "cancelled", "{e} {}", e.data());
-    assert_eq!(files(&out), ["big.sqlite"], "no part file");
-    assert_eq!(std::fs::read_to_string(&there).unwrap(), "keep me\n");
+    let _ = std::fs::remove_file(&file);
 }
 
 /// A `mysqldump` that ends 0 but wrote nothing, or a dump without the tool's trailer (cut short),

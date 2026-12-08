@@ -1,5 +1,5 @@
 //! `database.inspectFile` on files made by the real tools (`pg_dump`, `mysqldump`,
-//! `mariadb-dump`, the `sqlite3` shell, dbee's own SQLite export), plain and gzipped: what each
+//! `mariadb-dump`, the `sqlite3` shell, dbee's copy of a SQLite file), plain and gzipped: what each
 //! file is, who made it, whether it is complete, whether it fits the connection and which client
 //! an import runs; and `database.import` into a new PostgreSQL database by `psql` and
 //! `pg_restore`. The files come from exports of the seeded
@@ -138,13 +138,14 @@ fn inspect_each_kind() {
         assert!(f["tool"]["found"].as_array().unwrap().iter().any(|t| t["tool"] == client), "{f}");
     }
 
-    // SQLite: dbee's own export and the sqlite3 shell's `.dump`.
+    // SQLite: dbee's own export, a copy of the database file, and the sqlite3 shell's `.dump`. The
+    // copy is no text a known tool made.
     let t = target(Kind::Sqlite);
     let mut s = connected_to(&t);
-    let own = file(&s, "seed.sql");
+    let own = file(&s, "seed.sqlite");
     export(&mut s, &own, json!({}));
     let f = both(&mut s, &own);
-    assert_eq!((f["kind"].clone(), f["madeBy"]["tool"].clone(), f["complete"].clone()), (json!("sqliteSql"), json!("dbee"), json!(true)), "{f}");
+    assert_eq!((f["kind"].clone(), f["madeBy"].clone(), f["complete"].clone()), (json!("sql"), Json::Null, Json::Null), "{f}");
     let sqlite3 = require_tool!(dbee_testkit::on_path("sqlite3"), "sqlite3");
     let shell = file(&s, "shell.sql");
     let out = Command::new(sqlite3).arg("-readonly").arg(t.file().unwrap()).arg(".dump").output().unwrap();

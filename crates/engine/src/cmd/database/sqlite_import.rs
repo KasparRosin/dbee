@@ -16,6 +16,7 @@ use dbee_dump::inspect;
 use serde_json::json;
 
 use super::DatabaseError;
+use super::import::rows_only;
 use super::inspect::{fits, made_by, not_for, read_failed};
 use crate::jobs::Stop;
 use crate::transfers::{TransferError, Warning, WarningCode, blocking, cancelled, db_failed, part_failed};
@@ -48,7 +49,13 @@ pub(super) fn start(s: &mut Session, plan: NewFile) -> Result<Outcome, EngineErr
     Ok(Outcome::Started(job))
 }
 
-async fn run(plan: NewFile, driver: Arc<dyn Driver>, allowed: Option<Vec<PathBuf>>, stop: &Arc<Stop>, progress: &Arc<Progress>) -> Result<Json, EngineError> {
+async fn run(
+    plan: NewFile,
+    driver: Arc<dyn Driver>,
+    allowed: Option<Vec<PathBuf>>,
+    stop: &Arc<Stop>,
+    progress: &Arc<Progress>,
+) -> Result<Json, EngineError> {
     // What SQLite keeps beside a database file: one already there is someone else's, which SQLite
     // might read as the new file's journal once the file has its name.
     if let Some(beside) = SIDE_FILES.iter().map(|suffix| side_file(&plan.file, suffix)).find(|f| std::fs::symlink_metadata(f).is_ok()) {
@@ -107,6 +114,10 @@ async fn into_part(
     if facts.empty {
         return Err(super::import::empty_file());
     }
+    // Rows for tables the new file does not have: refused before SQLite runs any of it.
+    if facts.data_only && matches!(facts.kind, inspect::Kind::SqliteSql | inspect::Kind::Sql) {
+        return Err(rows_only(&facts));
+    }
     if !fits(facts.kind, DbKind::Sqlite) {
         return Err(not_for(facts.kind, DbKind::Sqlite));
     }
@@ -160,8 +171,9 @@ fn read_sql(path: &Path) -> Result<String, EngineError> {
     if let Some(at) = bytes.iter().position(|b| *b == 0) {
         return Err(bad_file(path, format!("it holds a NUL byte (byte {at}), which SQL text does not")));
     }
-    String::from_utf8(bytes)
-        .map_err(|e| bad_file(path, format!("it is not UTF-8 text (byte {} is not), and SQLite reads a .sql file as UTF-8", e.utf8_error().valid_up_to())))
+    String::from_utf8(bytes).map_err(|e| {
+        bad_file(path, format!("it is not UTF-8 text (byte {} is not), and SQLite reads a .sql file as UTF-8", e.utf8_error().valid_up_to()))
+    })
 }
 
 /// `badFile`: the file at `path` cannot be imported here, because `why`.
