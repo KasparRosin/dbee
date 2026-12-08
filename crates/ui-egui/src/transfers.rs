@@ -1250,7 +1250,11 @@ mod tests {
         assert_eq!(s.object.as_deref(), Some("public.orders"));
         assert_eq!(s.sentence, "Exporting shop to shop.dump with pg_dump 18.7: public.orders, 12 of 48.");
         let (s, _, cancel) = shown(&Snapshot { step: Some(Step::Committing), ..snapshot() }, None);
-        assert_eq!((s.step, cancel), (Some(Step::Committing), Some("export.cancel")), "the step, which the footer words and whose CANCEL it turns off");
+        assert_eq!(
+            (s.step, cancel),
+            (Some(Step::Committing), Some("export.cancel")),
+            "the step, which the footer words and whose CANCEL it turns off"
+        );
         let (s, ..) = shown(&Snapshot { stopping: true, ..snapshot() }, None);
         assert!(s.stopping, "STOPPING in CANCEL's place");
         let import =
