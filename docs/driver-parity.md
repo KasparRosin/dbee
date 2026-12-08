@@ -1,6 +1,6 @@
 # Driver parity
 
-> **Last reviewed:** 2026-11-23 · **Last updated:** 2026-12-07 · **Change:** minor (Work: import and export on each engine) · **Target:** Beekeeper Studio 5.5.7
+> **Last reviewed:** 2026-11-23 · **Last updated:** 2026-12-08 · **Change:** minor (Work: import and export on each engine, by each engine's own tools) · **Target:** Beekeeper Studio 5.5.7
 
 The engine list is the one observed in Beekeeper Studio's connection type list: 20 engines, 10 free and 10 paid ("*" after the name). The evidence is in observation notes kept outside the repository (they hold Beekeeper Studio screenshots, which are not ours to publish). "done" means it works end to end against the Docker test servers (measured); the limits are in [gaps.md](gaps.md).
 
@@ -43,7 +43,7 @@ What one engine does and another does not, beyond the notes above; each limit ha
 ## Work
 
 - **Done (M2 "Three databases", 2026-11-05):** one driver interface (`crates/driver`), Postgres moved behind it, and MySQL/MariaDB and SQLite on it with the whole M1 workflow, in the real window on each (`apps/dbee/tests/m2_day.rs`).
-- **Import and export:** all four engines export CSV, JSON, JSON Lines and SQL rows, and import CSV, JSON and JSON Lines; a file of SQL rows loads only on PostgreSQL, replacing the rows of its tables. A whole database: PostgreSQL (`pg_dump`, `pg_restore`) exports and imports into a new database or replaces the open one; SQLite (dbee writes its own dump, and reads it or the `sqlite3` shell's `.dump`) the same; MySQL and MariaDB (`mysqldump`, `mariadb-dump`) export and import into a new database only, with no replace of a live one ([gaps.md](gaps.md) 92). Tests: `crates/engine/tests/export.rs`, `import.rs`, `database.rs`, `database_export.rs`, `database_import.rs`, `database_import_mysql.rs`, `sqlite_db_*.rs`; the grades are in [file-format-parity.md](file-format-parity.md). The engine rows above are not regraded.
+- **Import and export:** all four engines export CSV, JSON, JSON Lines and SQL rows, and import CSV, JSON and JSON Lines; a file of SQL rows loads in a query tab, not as a database ([gaps.md](gaps.md) 92). A whole database goes through each engine's own tools: PostgreSQL (`pg_dump`; `psql`, with `pg_restore` for an archive), MySQL (`mysqldump`; `mysql`) and MariaDB (`mariadb-dump`; `mariadb`) export, and import into a new database, never over an existing one; SQLite exports a copy of the file (`VACUUM INTO`) and imports a database file or a `.sql` file that SQLite itself runs, into a new file. Tests: `crates/engine/tests/export.rs`, `import.rs`, `database.rs`, `database_export.rs`, `database_import.rs`, `database_import_mysql.rs`, `sqlite_db_*.rs`; the grades are in [file-format-parity.md](file-format-parity.md). The engine rows above are not regraded.
 - **Next:** none planned.
 - **Estimates:** not estimated yet. M1's agent hours were not logged, so there is nothing to calibrate a per-engine figure on ([target-app-parity.md](target-app-parity.md), "Effort and calibration").
 
@@ -51,6 +51,7 @@ What one engine does and another does not, beyond the notes above; each limit ha
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-08 | minor | Work: a dump is imported by each engine's own client into a new database; SQLite exports a file copy; no replace. The engine grades are unchanged. |
 | 2026-12-07 | minor | Work: what import and export do on each engine. The engine grades and the 4 of 20 count are unchanged. |
 | 2026-11-23 | trivial | Checked against the tree: the test servers' versions and every test named exist. Wording: MariaDB's JSON opens in the value panel. |
 | 2026-11-08 | minor | Query tabs: on MySQL and MariaDB read-only takes the server's own report of each statement (38). |
