@@ -74,6 +74,10 @@ pub struct Setup {
     /// What opens the pages the app opens; `None` keeps each address in [`Ui::opened`]. No window
     /// here starts the desktop's opener.
     pub browser: Option<Browser>,
+    /// `Some(folders)`: the session searches only these folders (and the user's pick) for the
+    /// database tools, as an isolated run does, and touches files only in the window's home.
+    /// `None`: the whole machine's search order.
+    pub tools: Option<Vec<PathBuf>>,
 }
 
 impl Default for Setup {
@@ -89,6 +93,7 @@ impl Default for Setup {
             app: None,
             updates: None,
             browser: None,
+            tools: None,
         }
     }
 }
@@ -127,17 +132,20 @@ impl Ui {
         };
         let home = setup.home.unwrap_or_else(|| temp_home(None, None));
         let secrets = setup.secrets.then(|| Arc::new(MemoryStore::default()));
-        let session = Session::new(SessionOptions {
+        let mut session = Session::new(SessionOptions {
             config_dir: Some(home.home.join("config")),
             secrets: secrets.clone().map(|s| s as Arc<dyn SecretStore>),
             ssh: SshEnv { ssh_dir: Some(home.ssh_dir()), agent: AgentSource::None },
             notify: None,
             allowed_targets: None,
-            allowed_dirs: None,
+            allowed_dirs: setup.tools.is_some().then(|| vec![home.home.clone()]),
             drivers: setup.drivers.unwrap_or_else(dbee_drivers::all),
             updates: setup.updates,
         })
         .unwrap();
+        if let Some(folders) = setup.tools {
+            session.set_tool_dirs(folders);
+        }
         let (tx, rx) = mpsc::channel();
         let app = match setup.app {
             Some(make) => make(session, rx),
@@ -976,4 +984,21 @@ pub fn scroll_to_grid(ui: &mut Ui, least: f32, mut each: impl FnMut(&Ui)) -> egu
         each(ui);
     }
     ui.drawn("import-grid")
+}
+
+/// A folder `name` in `home` holding stand-in PostgreSQL tools (`pg_dump`, `pg_restore`, `psql`)
+/// that answer `--version` as `version` and fail at anything else; an empty folder for `None`.
+#[cfg(unix)]
+pub fn stub_tools(home: &Path, name: &str, version: Option<&str>) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = home.join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    for tool in version.map_or(&[][..], |_| &["pg_dump", "pg_restore", "psql"][..]) {
+        let path = dir.join(tool);
+        let version = version.unwrap_or_default();
+        let text = format!("#!/bin/sh\nif [ \"$1\" = --version ]; then echo '{tool} (PostgreSQL) {version}'; exit 0; fi\nexit 1\n");
+        std::fs::write(&path, text).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    dir
 }
