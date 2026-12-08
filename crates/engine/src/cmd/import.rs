@@ -618,7 +618,9 @@ async fn import_job(
 
 /// [`dbee_transfer::import::import_rows`] on `conn` to its end. A stop marks the gate cancelled
 /// and cancels the statement that runs (one waiting for a lock included); the import then rolls
-/// back. Once the gate let the COMMIT start, nothing is sent.
+/// back. A cancel request that reaches the server while no statement runs is lost, so it is sent
+/// again after [`crate::jobs::CANCEL_AGAIN_AFTER`], then every [`crate::jobs::CANCEL_AGAIN_EVERY`],
+/// until the import ends. Once the gate let the COMMIT start, nothing is sent.
 async fn rows_until_ended(
     conn: &Arc<dyn dbee_driver::Connection>,
     plan: &dbee_transfer::import::ImportPlan,
@@ -633,7 +635,12 @@ async fn rows_until_ended(
         () = async {
             stop.stopped().await;
             if gate.cancel() {
-                let _ = canceller.cancel().await;
+                let mut wait = crate::jobs::CANCEL_AGAIN_AFTER;
+                loop {
+                    let _ = canceller.cancel().await;
+                    tokio::time::sleep(wait).await;
+                    wait = crate::jobs::CANCEL_AGAIN_EVERY;
+                }
             }
             std::future::pending::<()>().await
         } => Err(dbee_transfer::import::ImportFailed::Cancelled),

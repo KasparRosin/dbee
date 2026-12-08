@@ -1145,11 +1145,19 @@ async fn import_into(
             // keys the server calls equal although the file writes them differently (`1`, `01`;
             // on MySQL `a` and `A `) meet as one key wherever the batches end.
             let guarded = !key.is_empty() && !statements.is_empty();
+            // A stop is looked at before each statement: a cancel request that came between two
+            // statements found none to stop.
+            if gate.cancelled() {
+                return Err(ImportFailed::Cancelled);
+            }
             if guarded {
                 exec(conn, "SAVEPOINT dbee_batch").await.map_err(ImportFailed::Db)?;
             }
             let mut refused = None;
             for s in &statements {
+                if gate.cancelled() {
+                    return Err(ImportFailed::Cancelled);
+                }
                 if let Err(e) = exec(conn, s).await {
                     refused = Some(e);
                     break;
