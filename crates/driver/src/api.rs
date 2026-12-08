@@ -332,7 +332,7 @@ pub trait Connection: Send + Sync + 'static {
     /// holds the driver, and through it the server, back. Runs in the session's transaction when
     /// one is open; stopped through [`Connection::canceller`]. A reader that goes away ends it in
     /// [`DbError::Cancelled`]; each driver says what that leaves of the connection. Drivers that do
-    /// not stream yet refuse.
+    /// not stream refuse.
     fn stream<'a>(&'a self, _sql: &'a str, _out: RowsOut) -> DbFuture<'a, StreamEnd> {
         Box::pin(async { Err(DbError::Other("this connection cannot stream rows yet".into())) })
     }
