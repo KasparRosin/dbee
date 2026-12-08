@@ -384,6 +384,8 @@ mod tests {
         Tall,
         /// A wide dialog.
         Wide,
+        /// One field, and three more under it once [`Seen::more`] is set.
+        Growing,
     }
 
     const FIVE: [Content; 5] = [Content::Confirm, Content::Field, Content::FieldAndCheckbox, Content::FieldWithError, Content::ThreeButtons];
@@ -406,10 +408,12 @@ mod tests {
         /// The tall body's fields: what they hold, and where they are drawn.
         many: Vec<String>,
         fields: Vec<Rect>,
+        /// The growing body has its three more fields.
+        more: bool,
     }
 
     fn dialog(ctx: &Context, content: Content, s: &mut Seen) -> Shown {
-        let Seen { typed, save, field, checkbox, line, many, fields, .. } = s;
+        let Seen { typed, save, field, checkbox, line, many, fields, more, .. } = s;
         let id = Id::new("dialog-test");
         let two = |main: Button| [main, Button::outline("Cancel", "dialog-cancel")];
         let d = match content {
@@ -459,6 +463,16 @@ mod tests {
                 })
                 .buttons(two(Button::primary("Export", "dialog-ok"))),
             Content::Wide => Dialog::new(id, "pg_dump failed").text(LONG).wide().buttons(two(Button::primary("Copy all", "dialog-ok"))),
+            Content::Growing => Dialog::new(id, "Import database")
+                .text(URL)
+                .body(|ui, _| {
+                    many.resize(if *more { 4 } else { 1 }, String::new());
+                    fields.clear();
+                    for (label, typed) in ["File", "Name", "Owners", "Tool"].into_iter().zip(many.iter_mut()) {
+                        fields.push(Field::new(label, Input::data(typed)).show(ui).input.rect);
+                    }
+                })
+                .buttons(two(Button::primary("Import", "dialog-ok"))),
             Content::ThreeButtons => Dialog::new(id, "Commit the transaction?").text(COMMIT).buttons([
                 Button::primary("Commit", "commit"),
                 Button::outline("Rollback", "rollback"),
@@ -553,7 +567,7 @@ mod tests {
                     Content::Field | Content::FieldAndCheckbox => "Database password",
                     Content::FieldWithError | Content::LongError => "Fill from URL",
                     Content::ThreeButtons => "Commit the transaction?",
-                    Content::Tall | Content::Wide => "",
+                    Content::Tall | Content::Wide | Content::Growing => "",
                 };
                 let (_, title_at, colour) = drawn.iter().find(|(w, _, _)| w == title).cloned().unwrap_or_else(|| panic!("{at}: the title"));
                 assert_eq!(colour, t.text, "{at}: the title in text");
@@ -569,7 +583,7 @@ mod tests {
                     Content::Field | Content::FieldAndCheckbox => PASSWORD,
                     Content::FieldWithError | Content::LongError => URL,
                     Content::ThreeButtons => COMMIT,
-                    Content::Tall | Content::Wide => "",
+                    Content::Tall | Content::Wide | Content::Growing => "",
                 };
                 assert_eq!(font_of(&h, words), Some(Text::Body.font()), "{at}: the text in body");
                 assert_eq!(drawn.iter().find(|(w, _, _)| w == words).map(|(_, _, c)| *c), Some(t.text), "{at}: the text in text");
@@ -632,7 +646,7 @@ mod tests {
                     Content::Field => 186.0,
                     Content::FieldAndCheckbox => 216.0,
                     Content::FieldWithError => 206.0,
-                    Content::Long | Content::LongError | Content::Tall | Content::Wide => 0.0,
+                    Content::Long | Content::LongError | Content::Tall | Content::Wide | Content::Growing => 0.0,
                 };
                 assert_eq!(outer.height(), height, "{at}: its height");
             }
@@ -831,6 +845,36 @@ mod tests {
                     .filter(|sh| matches!(sh, Shape::LineSegment { stroke, .. } if stroke.color == t.raised_line))
                     .count();
                 assert_eq!(lines, 0, "{theme:?} {content:?}: no scroll lines when it fits");
+            }
+        }
+    }
+
+    #[test]
+    fn a_body_that_grows_shows_whole_in_the_frame_it_grows() {
+        // egui lays an area out in the size it had in the frame before. Fields that come after
+        // the dialog opened still show whole in the frame they come in, the buttons 20 under
+        // them and no line marking a scrolling body, and nothing moves in the frames after: a
+        // body that fits never scrolls, not even for a frame.
+        const BIG: Vec2 = vec2(1280.0, 800.0);
+        for (theme, t) in both() {
+            let mut h = open_in(BIG, theme, Content::Growing, "");
+            assert_eq!(h.state().fields.len(), 1, "{theme:?}: one field at first");
+            h.state_mut().more = true;
+            h.step();
+            let s = h.state();
+            assert_eq!(s.fields.len(), 4, "{theme:?}: four fields");
+            let (first, last) = (s.fields[0], *s.fields.last().unwrap_or(&Rect::NOTHING));
+            let buttons_top = s.buttons.first().map_or(f32::NAN, |(_, r)| r.top());
+            assert!(close(buttons_top, last.bottom() + 20.0), "{theme:?}: the buttons 20 under the last field in its first frame: {last:?}, {buttons_top}");
+            let lines = flat(&h.output().shapes)
+                .into_iter()
+                .filter(|sh| matches!(sh, Shape::LineSegment { stroke, .. } if stroke.color == t.raised_line))
+                .count();
+            assert_eq!(lines, 0, "{theme:?}: no scroll lines when it fits");
+            for _ in 0..3 {
+                h.step();
+                let now = h.state().fields.first().copied();
+                assert_eq!(now, Some(first), "{theme:?}: the first field stays where it was");
             }
         }
     }
