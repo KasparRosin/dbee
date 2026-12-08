@@ -625,31 +625,80 @@ fn a_new_database_that_cannot_be_dropped_is_named() {
     }
 }
 
+/// A session of a new account of `server` that may do anything in database `new` and nothing
+/// else, with a guard that drops the account at the end.
+fn limited(server: &'static Server, new: &str) -> (TestSession, DropAtEnd<'static>) {
+    let user = dbee_testkit::unique("m4_my_limited");
+    let guard = DropAtEnd::new(server, [format!("USER IF EXISTS '{user}'@'%'")]);
+    dbee_testkit::mysql(server, &format!("CREATE USER '{user}'@'%' IDENTIFIED BY '{}'; GRANT ALL ON `{new}`.* TO '{user}'@'%'", pw())).unwrap();
+    let mut s = session();
+    let config = ConnectionConfig { user, database: String::new(), ..config_for(&dbee_testkit::target(server)) };
+    let id = save(&mut s, config, Some(pw()));
+    open(&mut s, json!({ "id": id }));
+    (s, guard)
+}
+
 /// An account that may not set another account as a definer imports a dump whose trigger names
-/// one (`DEFINER=`, as mysqldump always writes): the client stops at the server's error 1227, which
-/// is known (`definerNotAllowed`) and said with what to do, and the new database is gone.
+/// one (`DEFINER=`, as mysqldump always writes): the client stops at the server's error 1227. Where
+/// the server names the right to set a definer (`SET_USER_ID`, `SET_ANY_DEFINER`, `SET USER`), the
+/// refusal is known (`definerNotAllowed`) and said with what to do; MySQL 5.7 names `SUPER` alone,
+/// as it does for a setting, and the words name both causes. The new database is gone.
 #[test]
 fn a_definer_the_account_may_not_set_fails_in_the_server_s_words() {
     require_testdb!();
     for server in servers() {
         let (n, _made) = names(server, 1);
         let new = &n[0];
-        let user = dbee_testkit::unique("m4_my_definer");
-        let _user = DropAtEnd::new(server, [format!("USER IF EXISTS '{user}'@'%'")]);
-        dbee_testkit::mysql(server, &format!("CREATE USER '{user}'@'%' IDENTIFIED BY '{}'; GRANT ALL ON `{new}`.* TO '{user}'@'%'", pw())).unwrap();
-        let mut s = session();
-        let config = ConnectionConfig { user: user.clone(), database: String::new(), ..config_for(&dbee_testkit::target(server)) };
-        let id = save(&mut s, config, Some(pw()));
-        open(&mut s, json!({ "id": id }));
+        let (mut s, _user) = limited(server, new);
         let path = file(&s, "definer.sql");
         let body = "CREATE TABLE t (a INT);\nDELIMITER ;;\n/*!50003 CREATE*/ /*!50017 DEFINER=`root`@`localhost`*/ /*!50003 TRIGGER tr BEFORE INSERT ON t FOR EACH ROW SET NEW.a = NEW.a + 1 */;;\nDELIMITER ;\n";
         std::fs::write(&path, mysqldump_file(body)).unwrap();
         let before = ours(server);
         let e = import(&mut s, &path, new).unwrap_err();
         assert_eq!(e.code(), "toolFailed", "{}: {e} {}", server.name, e.data());
-        assert!(e.data()["firstLine"].as_str().is_some_and(|l| l.starts_with("ERROR 1227 ")), "{}: {}", server.name, e.data());
-        assert_eq!(e.data()["known"], "definerNotAllowed", "{}: {e} {}", server.name, e.data());
-        assert!(e.to_string().contains("DEFINER="), "{}: {e}", server.name);
+        let first = e.data()["firstLine"].as_str().unwrap_or_default().to_owned();
+        assert!(first.starts_with("ERROR 1227 "), "{}: {}", server.name, e.data());
+        let message = e.to_string();
+        assert!(message.starts_with(&first) && message.contains("DEFINER="), "{}: {message}", server.name);
+        if server.name == "mysql57" {
+            assert_eq!(e.data()["known"], Json::Null, "{}: {message} {}", server.name, e.data());
+            assert!(message.contains("server setting"), "{}: both causes: {message}", server.name);
+        } else {
+            assert_eq!(e.data()["known"], "definerNotAllowed", "{}: {message} {}", server.name, e.data());
+            assert!(!message.contains("server setting"), "{}: {message}", server.name);
+        }
+        assert_eq!(ours(server), before, "{}: the new database is gone", server.name);
+    }
+}
+
+/// The same account imports a file of a server with GTIDs, which turns the binary log off for its
+/// session as mysqldump writes it (`SET @@SESSION.SQL_LOG_BIN= 0`): the server refuses that with
+/// error 1227 as well, naming the rights of a setting, and it is not called a definer. The message
+/// is the server's line, but on MySQL 5.7, which names `SUPER` alone for both, where the words
+/// name both causes. The new database is gone.
+#[test]
+fn a_setting_the_account_may_not_change_is_not_called_a_definer() {
+    require_testdb!();
+    for server in servers() {
+        let (n, _made) = names(server, 1);
+        let new = &n[0];
+        let (mut s, _user) = limited(server, new);
+        let path = file(&s, "setting.sql");
+        let body = "SET @MYSQLDUMP_TEMP_LOG_BIN = @@SESSION.SQL_LOG_BIN;\nSET @@SESSION.SQL_LOG_BIN= 0;\nCREATE TABLE t (a INT);\n";
+        std::fs::write(&path, mysqldump_file(body)).unwrap();
+        let before = ours(server);
+        let e = import(&mut s, &path, new).unwrap_err();
+        assert_eq!(e.code(), "toolFailed", "{}: {e} {}", server.name, e.data());
+        let first = e.data()["firstLine"].as_str().unwrap_or_default().to_owned();
+        assert!(first.starts_with("ERROR 1227 ") && first.contains("at line 9"), "{}: {}", server.name, e.data());
+        assert_eq!(e.data()["known"], Json::Null, "{}: {e} {}", server.name, e.data());
+        let message = e.to_string();
+        assert!(message.starts_with(&first), "{}: {message}", server.name);
+        if server.name == "mysql57" {
+            assert!(message.contains("DEFINER=") && message.contains("server setting"), "{}: both causes: {message}", server.name);
+        } else {
+            assert!(!message.contains("DEFINER="), "{}: not a definer: {message}", server.name);
+        }
         assert_eq!(ours(server), before, "{}: the new database is gone", server.name);
     }
 }
