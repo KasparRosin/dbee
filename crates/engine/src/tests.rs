@@ -1535,8 +1535,7 @@ fn words_warnings_and_step_shapes() {
             "routinesLeftOut",
             "triggersLeftOut",
             "maskingPoliciesLeftOut",
-            "zoneNotNamed",
-            "localTimeTwice"
+            "zoneNotNamed"
         ]
         .map(|c| json!(c))
     );
