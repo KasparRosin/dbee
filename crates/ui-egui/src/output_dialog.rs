@@ -41,8 +41,8 @@ pub(crate) struct Output {
     text: String,
     command: Option<String>,
     lines: Vec<String>,
-    /// `… 12 lines left out …`: the tool's first lines the engine did not keep.
-    cut: Option<String>,
+    /// How many of the tool's first lines the engine did not keep, when it left some out.
+    cut: Option<u64>,
     /// Where the statement is: `4,120 of shop.sql`, or the file alone; and its line number.
     at: Option<(String, Option<u64>)>,
     statement: Option<String>,
@@ -84,7 +84,7 @@ impl Output {
             text: text("text").unwrap_or_default(),
             command,
             lines: output.map(|o| o.lines().map(str::to_owned).collect()).unwrap_or_default(),
-            cut: params["dropped"].as_u64().filter(|n| *n > 0).map(|n| format!("… {} left out …", count(usize::try_from(n).unwrap_or(usize::MAX)))),
+            cut: params["dropped"].as_u64().filter(|n| *n > 0),
             at,
             statement,
             server_error: some("serverError"),
@@ -92,14 +92,14 @@ impl Output {
         })
     }
 
-    /// The lines the box shows: the cut line first, when the output was cut, then the output.
-    fn shown(&self) -> impl Iterator<Item = &String> {
-        self.cut.iter().chain(&self.lines)
+    /// The lines the box shows: the cut mark first, when the output was cut, then the output.
+    fn shown(&self) -> Vec<Line<'_>> {
+        self.cut.map(Line::Cut).into_iter().chain(self.lines.iter().map(|l| Line::Text(l))).collect()
     }
 
     /// The first shown line that says `error`, where the box opens.
     fn first_error(&self) -> Option<usize> {
-        self.shown().position(|l| l.to_lowercase().contains("error"))
+        self.shown().iter().position(|l| matches!(l, Line::Text(t) if t.to_lowercase().contains("error")))
     }
 
     /// What COPY ALL copies: the line, the statement and its error; or the command, then the
@@ -119,7 +119,8 @@ impl Output {
             if !all.is_empty() {
                 all.push_str("\n\n");
             }
-            all.push_str(&self.shown().map(String::as_str).collect::<Vec<_>>().join("\n"));
+            let lines: Vec<String> = self.cut.map(|n| Line::Cut(n).words()).into_iter().chain(self.lines.iter().cloned()).collect();
+            all.push_str(&lines.join("\n"));
         }
         all
     }
@@ -133,7 +134,7 @@ fn count(n: usize) -> String {
 /// Draws the dialog for `out`.
 pub(crate) fn draw(ctx: &egui::Context, out: &Output, tags: &mut Tags) -> Act {
     let short = ctx.content_rect().height() < SHORT_WINDOW;
-    let lines: Vec<Line<'_>> = out.shown().map(|l| Line::Text(l)).collect();
+    let lines = out.shown();
     let text = Words::from(out.text.as_str());
     let id = egui::Id::new("dbee-dialog").with("output");
     let shown = dialog::Dialog::new(id, &out.title)
@@ -247,11 +248,11 @@ mod tests {
     #[test]
     fn a_cut_output_says_how_many_lines_were_left_out() {
         let out = Output::from(&json!({ "command": "pg_dump shop", "output": "a\npg_dump: error: b", "dropped": 12 })).unwrap();
-        assert_eq!(out.shown().next().map(String::as_str), Some("… 12 lines left out …"));
+        assert_eq!(out.shown().first(), Some(&Line::Cut(12)));
         assert_eq!(out.first_error(), Some(2), "the cut line first");
         assert_eq!(out.all(), "pg_dump shop\n\n… 12 lines left out …\na\npg_dump: error: b");
         let whole = Output::from(&json!({ "output": "a", "dropped": 0 })).unwrap();
-        assert_eq!(whole.shown().count(), 1, "nothing left out: no cut line");
+        assert_eq!(whole.shown().len(), 1, "nothing left out: no cut line");
     }
 
     /// The cut line is the log box's cut mark: grey, and not one of the output's lines, which

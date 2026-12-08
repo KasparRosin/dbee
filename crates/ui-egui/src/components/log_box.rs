@@ -31,10 +31,11 @@ pub enum Line<'a> {
 
 impl Line<'_> {
     /// Its words as drawn: the line cut at [`MOST_LETTERS`], or the cut mark's sentence.
-    fn words(&self) -> String {
+    pub(crate) fn words(&self) -> String {
         match self {
             Line::Text(s) if s.chars().count() > MOST_LETTERS => s.chars().take(MOST_LETTERS).chain(['…']).collect(),
             Line::Text(s) => (*s).to_owned(),
+            Line::Cut(1) => "… 1 line left out …".to_owned(),
             Line::Cut(n) => format!("… {} lines left out …", crate::tree::thousands(*n)),
         }
     }
