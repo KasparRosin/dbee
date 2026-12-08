@@ -12,8 +12,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use dbee_sql::Dialect;
-use dbee_sql::dumpfilter::trailer::{self, Maker};
-use dbee_sql::export::file_mark;
+use dbee_sql::export::{FILE_END, file_mark};
 
 use crate::tools::ArchiveFormat;
 
@@ -111,12 +110,11 @@ pub struct Inspected {
 }
 
 impl Inspected {
-    /// The trailer that marks this file complete, for the executor.
-    pub fn maker(&self) -> Option<Maker> {
+    /// Whose last line marks this file complete.
+    fn maker(&self) -> Option<Maker> {
         match self.kind {
             Kind::PgSql => Some(Maker::PgDump),
             Kind::MysqlSql | Kind::MariadbSql => Some(Maker::MysqlDump),
-            Kind::SqliteSql if self.tool.as_ref().is_some_and(|(t, _)| t == "dbee") => Some(Maker::DbeeSqlite),
             Kind::SqliteSql => Some(Maker::Sqlite3Shell),
             Kind::Sql if self.tool.as_ref().is_some_and(|(t, _)| t == "dbee") => Some(Maker::DbeeRows),
             Kind::PgArchive | Kind::SqliteDatabase | Kind::Sql => None,
@@ -127,6 +125,42 @@ impl Inspected {
     pub fn server_major(&self) -> Option<u32> {
         let v = self.server_version.as_deref()?;
         v.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()
+    }
+}
+
+/// The tool that made a dump file, by its last line: each tool ends a finished dump with its own
+/// last line, and a file cut short (a full disk, a killed tool, a partial copy) lacks it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Maker {
+    /// `pg_dump` plain SQL, and `pg_restore -f -`: `-- PostgreSQL database dump complete`, then
+    /// comment lines and, from 17.6 on, `\unrestrict <key>`.
+    PgDump,
+    /// `mysqldump` and `mariadb-dump`: `-- Dump completed` (with the date unless
+    /// `--skip-dump-date`).
+    MysqlDump,
+    /// The sqlite3 shell's `.dump`: `COMMIT;`.
+    Sqlite3Shell,
+    /// dbee's own SQL file of rows (`-- dbee rows export (<engine>)` first):
+    /// `-- dbee rows export complete`.
+    DbeeRows,
+}
+
+/// How many of a file's last bytes [`complete`] needs.
+const TAIL: usize = 4096;
+
+/// Whether `tail`, a file's last bytes (at most [`TAIL`] are read), ends as a complete dump of
+/// `maker` does: its last line that is not blank, a comment marker (`--`) or a psql
+/// `\unrestrict` line is the tool's own.
+fn complete(maker: Maker, tail: &[u8]) -> bool {
+    let from = tail.len().saturating_sub(TAIL);
+    let tail = tail.get(from..).unwrap_or(&[]);
+    let text = String::from_utf8_lossy(tail);
+    let mut lines = text.lines().map(|l| l.trim_end_matches('\r').trim_end()).rev().filter(|l| !l.is_empty());
+    match maker {
+        Maker::PgDump => lines.find(|l| *l != "--" && !l.starts_with("\\unrestrict ")).is_some_and(|l| l == "-- PostgreSQL database dump complete"),
+        Maker::MysqlDump => lines.next().is_some_and(|l| l == "-- Dump completed" || l.starts_with("-- Dump completed on ")),
+        Maker::Sqlite3Shell => lines.next() == Some("COMMIT;"),
+        Maker::DbeeRows => lines.next() == FILE_END.strip_suffix('\n'),
     }
 }
 
@@ -211,8 +245,8 @@ fn read_plain_or_archive(mut r: impl Read, quit: &AtomicBool) -> Result<Inspecte
     let mut tail: Vec<u8> = Vec::new();
     let take = |bytes: &[u8], tail: &mut Vec<u8>| {
         tail.extend_from_slice(bytes);
-        if tail.len() > trailer::TAIL.saturating_mul(2) {
-            tail.drain(..tail.len().saturating_sub(trailer::TAIL));
+        if tail.len() > TAIL.saturating_mul(2) {
+            tail.drain(..tail.len().saturating_sub(TAIL));
         }
     };
     take(&head, &mut tail);
@@ -237,13 +271,10 @@ fn read_plain_or_archive(mut r: impl Read, quit: &AtomicBool) -> Result<Inspecte
             }
         }
     }
-    if facts.kind == Kind::SqliteSql && trailer::complete(Maker::DbeeSqlite, &tail) {
-        facts.tool = Some(("dbee".into(), None));
-    }
     if matches!(facts.kind, Kind::MysqlSql | Kind::MariadbSql) {
         facts.made = mysql_made(&tail);
     }
-    facts.complete = facts.maker().map(|m| !cut && trailer::complete(m, &tail));
+    facts.complete = facts.maker().map(|m| !cut && complete(m, &tail));
     facts.empty = empty;
     Ok(facts)
 }
@@ -749,9 +780,6 @@ mod tests {
         assert_eq!((f.kind, f.tool.clone()), (Kind::SqliteSql, Some(("sqlite3".into(), None))));
         assert_eq!(f.complete, Some(true));
         assert_eq!(f.maker(), Some(Maker::Sqlite3Shell));
-        let own = format!("{shell}-- dbee SQLite dump complete\n");
-        let f = read(own.as_bytes());
-        assert_eq!((f.kind, f.tool.clone(), f.complete), (Kind::SqliteSql, Some(("dbee".into(), None)), Some(true)));
         assert_eq!(read(&shell.as_bytes()[..shell.len() - 8]).complete, Some(false));
 
         let f = read(b"CREATE TABLE t (a int);\n");
@@ -882,6 +910,38 @@ mod tests {
         assert_eq!(kept[2].desc, "INDEX");
         assert_eq!(toc_limited(&mut bytes.as_slice(), 3), None);
         assert_eq!(toc_in(&mut bytes.as_slice()).map(|t| t.len()), Some(4));
+    }
+
+    #[test]
+    fn a_cut_file_is_incomplete_for_every_maker() {
+        // Each file, and where its last line starts.
+        let whole: [(Maker, &[u8], &str); 4] = [
+            (
+                Maker::DbeeRows,
+                b"-- dbee rows export (PostgreSQL)\nINSERT INTO \"t\" (\"a\") VALUES\n  (1);\n-- dbee rows export complete\n",
+                "-- dbee rows export complete",
+            ),
+            (Maker::PgDump, b"COPY t FROM stdin;\n1\n\\.\n\n\n--\n-- PostgreSQL database dump complete\n--\n\n\\unrestrict abc\n\n", "-- PostgreSQL"),
+            (Maker::MysqlDump, b"UNLOCK TABLES;\n/*!40101 SET SQL_MODE=@OLD_SQL_MODE */;\n\n-- Dump completed on 2026-12-05 20:00:00\n", "-- Dump"),
+            (Maker::Sqlite3Shell, b"INSERT INTO t VALUES(1);\r\nCOMMIT;\r\n", "COMMIT"),
+        ];
+        for (maker, file, last) in whole {
+            assert!(complete(maker, file), "{maker:?}");
+            let text = String::from_utf8_lossy(file);
+            let at = text.rfind(last).unwrap();
+            for end in 0..at + last.len() {
+                assert!(!complete(maker, &file[..end]), "{maker:?} cut at {end}");
+            }
+        }
+    }
+
+    #[test]
+    fn another_makers_last_line_is_not_complete() {
+        assert!(!complete(Maker::PgDump, b"-- Dump completed on 2026-12-05\n"));
+        assert!(!complete(Maker::MysqlDump, b"--\n-- PostgreSQL database dump complete\n--\n"));
+        assert!(!complete(Maker::Sqlite3Shell, b"-- dbee rows export complete\n"));
+        // The last line followed by more SQL is a file that went on.
+        assert!(!complete(Maker::PgDump, b"-- PostgreSQL database dump complete\nDROP TABLE t;\n"));
     }
 
     proptest! {
