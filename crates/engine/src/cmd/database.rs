@@ -16,10 +16,8 @@ mod import;
 mod inspect;
 mod my_export;
 mod my_import;
-mod replace;
 mod sqlite_export;
 mod sqlite_import;
-mod sqlite_replace;
 mod tools;
 
 #[cfg(feature = "fakes")]
@@ -478,10 +476,6 @@ pub struct FileFacts {
     /// (`shop_2026_12_04`), else the file's name; lower case, other characters `_`; cut to the
     /// engine's limit on a character boundary; `_2`, `_3`, … when the server has that name.
     pub suggested_name: Option<String>,
-    /// A file of rows inspected for an open PostgreSQL database: what a replace with it would
-    /// empty, and what of the user's would run as it does; absent for every other file.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub replaces: Option<Replaces>,
 }
 
 /// The most objects of one kind [`Replaces`] lists; its counts go on.
@@ -950,7 +944,6 @@ fn import(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
     let file = transfer_path(s, params, "file")?;
     let tables = tables_param(params, "tables")?;
     let keep_owners = p::bool_or(params, "keepOwners", false)?;
-    let confirmed = p::opt_str(params, "confirmed")?.map(str::to_owned);
     let kind = s.state.connection(Which::Id(id)).map(|c| c.config.kind);
     if tables.is_some() && kind != Some(DbKind::Postgres) {
         return Err(bad(
@@ -972,23 +965,6 @@ fn import(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
             run_base: s.allowed_dirs.as_ref().and_then(|d| d.first().cloned()).unwrap_or_else(std::env::temp_dir),
         });
         return import::start(s, import::NewDatabase { connection: id, path, name, keep_owners, restore, tables });
-    }
-    if kind == Some(DbKind::Postgres) && into == "replace" {
-        let schema = p::opt_str(params, "schema")?.map(str::to_owned);
-        let confirmed = confirmed.filter(|t| !t.is_empty()).ok_or_else(replace::not_inspected)?;
-        let restore = tools::export_ask(s, id, false).map(|ask| import::Restore {
-            ask,
-            run_base: s.allowed_dirs.as_ref().and_then(|d| d.first().cloned()).unwrap_or_else(std::env::temp_dir),
-        });
-        return replace::start(s, replace::Replace { connection: id, path, schema, confirmed, restore, tables });
-    }
-    if kind == Some(DbKind::Sqlite) && into == "replace" {
-        if let Some(why) = replace_refused(s, id) {
-            let message = why.message.clone();
-            return Err(DatabaseError::ReplaceRefused { objects: Vec::new(), what_to_do: why }.into_error(message));
-        }
-        let confirmed = confirmed.filter(|t| !t.is_empty()).ok_or_else(sqlite_replace::not_inspected)?;
-        return sqlite_replace::start(s, sqlite_replace::Replace { connection: id, path, confirmed: Some(confirmed) });
     }
     if kind == Some(DbKind::Sqlite) && into == "new" {
         let file = file.ok_or_else(|| bad("`file` is required for a new SQLite database file (an absolute path)"))?;

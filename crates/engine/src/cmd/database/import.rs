@@ -114,7 +114,7 @@ async fn run(plan: NewDatabase, control: SideConnect, target: SideConnect, stop:
     }
     let control = control.open(Purpose::Browse, stop).await.map_err(|e| db_failed(&e.into_db_error()))?;
     // The name holds no NUL (`check_name`), the one thing the quoting refuses.
-    let quoted = super::replace::ident(&plan.name)?;
+    let quoted = dbee_sql::Dialect::Postgres.ident(&plan.name).map_err(|e| Failed::from(super::bad(e.to_string())))?;
     // From `template0`, as a restore wants: `template1` may hold objects and settings of its own.
     let made = format!("CREATE DATABASE {quoted} TEMPLATE template0");
     control.run_untyped(&made, QUERY_LIMITS).await.map_err(|e| db_failed(&e))?;
@@ -189,7 +189,7 @@ fn check_file(facts: &Inspected) -> Result<Maker, EngineError> {
 
 /// `ask` as the search for the `pg_restore` that reads an archive of `format`: it never connects,
 /// so no TLS rule applies to it.
-pub(super) fn restore_ask(ask: &tools::Ask, format: Option<ArchiveFormat>) -> tools::Ask {
+fn restore_ask(ask: &tools::Ask, format: Option<ArchiveFormat>) -> tools::Ask {
     let mut ask = ask.clone();
     ask.need = Need::PgImport { archive: format.unwrap_or(ArchiveFormat { major: 1, minor: 16 }) };
     ask.mode = SslMode::Disable;
@@ -341,14 +341,13 @@ pub(super) async fn pick(path: &std::path::Path, kind: Kind, tables: &[dbee_core
     })
 }
 
-/// Starts `found`'s `pg_restore` in `run` on the archive at `path` with `args` before `-f -`,
-/// and `--use-list` of `picked` (written into `run`) when tables are picked. The archive is named
+/// Starts `found`'s `pg_restore` in `run` on the archive at `path` (`-f -`), with
+/// `--use-list` of `picked` (written into `run`) when tables are picked. The archive is named
 /// by its absolute path, which no option starts like.
 pub(super) fn restore_start(
     run: &RunDir,
     found: &Found,
     path: &std::path::Path,
-    args: &[&str],
     picked: Option<&Picked>,
 ) -> Result<Restoring, EngineError> {
     if !path.is_absolute() {
@@ -358,9 +357,6 @@ pub(super) fn restore_start(
     // change what runs.
     let program = found.restore_program().ok_or_else(|| super::bad("the PostgreSQL set has no pg_restore"))?;
     let mut cmd = ToolCommand::new(program, run);
-    for a in args {
-        cmd.flag(a);
-    }
     if let Some(p) = picked {
         let name = format!("picked-{}.list", RESTORE_LISTS.fetch_add(1, Ordering::Relaxed));
         let list = run.write_list(&name, &p.list).map_err(|e| super::bad(format!("the list of picked tables could not be written: {e}")))?;
@@ -413,7 +409,7 @@ async fn into_new(
     // absolute path, which no option starts like.
     let mut tool = None;
     if let Some((run, found)) = &restore {
-        let r = restore_start(run, found, &plan.path, &[], picked)?;
+        let r = restore_start(run, found, &plan.path, picked)?;
         tool = Some((r.out, r.canceller, r.ended, r.shown));
     }
     let conn = target.open(Purpose::Transfer, stop).await.map_err(|e| db_failed(&e.into_db_error()))?;
@@ -580,10 +576,6 @@ pub(super) fn exec_failed(e: ExecError, path: &std::path::Path, made_by: MadeBy)
         }
         ExecError::Db { error, .. } => db_failed(&error),
         ExecError::Cancelled => cancelled(),
-        ExecError::Changed => {
-            let why = "The file changed on disk while it was imported, so the replace would not commit what was confirmed: inspect the file again and confirm what it shows";
-            (*super::replace::refused(Vec::new(), "changedSinceInspected", why.to_owned()).0).0
-        }
         ExecError::CommitUnknown(error) => {
             db_failed(&DbError::Other(format!("the connection failed during COMMIT, so whether the import committed is unknown: {error}")))
         }
