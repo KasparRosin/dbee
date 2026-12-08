@@ -807,6 +807,29 @@ fn a_failure_half_way_drops_the_new_database() {
     }
 }
 
+/// A failing statement whose own text reads like an error (a string with a line `error 1213:
+/// deadlock found`): MariaDB's client prints the statement before its error line, and only the
+/// client's error line says what failed. The import's first line is that `ERROR 1146`, and no
+/// cause is read from the statement's words.
+#[test]
+fn only_the_client_s_error_line_says_what_failed() {
+    require_testdb!();
+    for name in ["mysql80", "mariadbnew"] {
+        let server = server(name);
+        let mut s = on(server);
+        let (n, _made) = names(server, 1);
+        let path = file(&s, "words.sql");
+        std::fs::write(&path, mysqldump_file("SELECT 1 FROM missing WHERE v = 'x\nerror 1213: deadlock found';\n")).unwrap();
+        let before = ours(server);
+        let e = import(&mut s, &path, &n[0]).unwrap_err();
+        assert_eq!(e.code(), "toolFailed", "{name}: {e} {}", e.data());
+        let first = e.data()["firstLine"].as_str().unwrap_or_default().to_owned();
+        assert!(first.starts_with("ERROR 1146 ") && first.contains("at line 8") && first.contains("missing"), "{name}: {first}");
+        assert_eq!(e.data()["known"], Json::Null, "{name}: {}", e.data());
+        assert_eq!(ours(server), before, "{name}: the new database is gone");
+    }
+}
+
 /// A large cell (20 MiB), larger than the clients' own packet limit (16 MiB), in a dump of the
 /// export's options: it loads whole, as the export wrote it. MySQL 8.0 and newer, whose servers
 /// take such a statement by default.
