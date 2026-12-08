@@ -2154,6 +2154,77 @@ mod tests {
         }
     }
 
+    /// Frames until `done` holds, at most 5 s.
+    fn frames_until(h: &mut Harness<'_, DbeeApp>, what: &str, done: impl Fn(&Harness<'_, DbeeApp>) -> bool) {
+        let start = Instant::now();
+        while !done(h) {
+            assert!(start.elapsed() < Duration::from_secs(5), "gave up waiting for {what}");
+            frame(h);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Escape in a cell editor, a filter field, an open menu or a dialog does only that one's own
+    /// thing, the notice that stays still up after each; with nothing else to take it, the next
+    /// Escape closes the notice. On a copy of the SQLite seed, at both sizes.
+    #[test]
+    fn escape_in_an_editor_a_field_a_menu_or_a_dialog_leaves_the_notice_up() {
+        let seed = dbee_testkit::targets_of(&[dbee_testkit::Kind::Sqlite]).pop().unwrap();
+        let file = seed.file().map(Path::to_path_buf);
+        let config = dbee_config::ConnectionConfig { name: "seed".into(), kind: dbee_config::DbKind::Sqlite, file, ..Default::default() };
+        for size in [egui::vec2(1280.0, 800.0), egui::vec2(640.0, 420.0)] {
+            let (mut h, tx, _home) = window_in(size);
+            let Ok(Outcome::Done(saved)) = h.state_mut().run("connection.save", json!({ "config": config })) else { panic!("saved") };
+            h.state_mut().run(OPEN, json!({ "id": saved["id"] })).unwrap();
+            frames_until(&mut h, "the workspace", |h| h.state().session.state().screen == Screen::Workspace);
+            h.state_mut().run("table.open", json!({ "schema": "main", "table": "orders" })).unwrap();
+            frames_until(&mut h, "the rows", |h| h.state().tags.rect("grid-cell-0-1").is_some());
+            h.state_mut().post(Notice::new(Kind::Error, "The export failed.").stays());
+            until_shown(&mut h);
+            let up = |h: &Harness<'_, DbeeApp>, after: &str| assert_eq!(toasts_shown(h), ["The export failed."], "{size:?}: up after {after}");
+            // A cell editor: Escape closes it, the value as it was.
+            let (req, _reply) = ControlRequest::new("ui.click", json!({ "id": "grid-cell-0-1", "count": 2 }));
+            tx.send(req).unwrap();
+            frames_until(&mut h, "the cell editor", |h| h.state().tags.rect("cell-editor").is_some());
+            frame(&mut h);
+            press(&mut h, egui::Key::Escape);
+            frame(&mut h);
+            assert!(h.state().tags.rect("cell-editor").is_none(), "{size:?}: Escape closed the cell editor");
+            up(&h, "the cell editor's Escape");
+            // A filter field being typed in.
+            click(&mut h, &tx, "tree-filter");
+            h.event(egui::Event::Text("ord".into()));
+            frame(&mut h);
+            assert!(h.ctx.text_edit_focused(), "{size:?}: the filter is typed in");
+            press(&mut h, egui::Key::Escape);
+            frame(&mut h);
+            up(&h, "the filter's Escape");
+            // An open menu: Escape closes it.
+            click(&mut h, &tx, "menu-File");
+            frame(&mut h);
+            assert!(h.state().tags.rect("menu-table.export").is_some(), "{size:?}: File is open");
+            press(&mut h, egui::Key::Escape);
+            frame(&mut h);
+            assert!(h.state().tags.rect("menu-table.export").is_none(), "{size:?}: Escape closed File");
+            up(&h, "the menu's Escape");
+            // A dialog: Escape closes it.
+            click(&mut h, &tx, "menu-File");
+            frame(&mut h);
+            click(&mut h, &tx, "menu-table.export");
+            frames_until(&mut h, "the export dialog", |h| h.state().view.dialog.is_some());
+            frame(&mut h);
+            press(&mut h, egui::Key::Escape);
+            frame(&mut h);
+            assert!(h.state().view.dialog.is_none(), "{size:?}: Escape closed the dialog");
+            up(&h, "the dialog's Escape");
+            // Nothing else takes it: the notice goes.
+            frame(&mut h);
+            press(&mut h, egui::Key::Escape);
+            frame(&mut h);
+            assert!(toasts_shown(&h).is_empty(), "{size:?}: Escape with nothing else to take it closed the notice");
+        }
+    }
+
     /// The text each toast's tag says, the oldest first (`notice`, `notice-2`, `notice-3`).
     fn toasts_shown(h: &Harness<'_, DbeeApp>) -> Vec<String> {
         ["notice", "notice-2", "notice-3", "notice-4"]
