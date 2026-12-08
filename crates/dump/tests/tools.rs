@@ -872,3 +872,164 @@ fn the_run_starts_the_pg_restore_the_search_checked() {
     std::os::unix::fs::symlink(other.join("pg_restore"), bin.join("pg_restore")).unwrap();
     assert_eq!(found[0].restore_program(), Some(std::fs::canonicalize(real.join("pg_restore")).unwrap().as_path()));
 }
+
+// ---- the import clients ------------------------------------------------------------------------
+
+const PSQL: &str = "psql (PostgreSQL) 18.7";
+const PSQL_HELP: &str = "General\n  \\copyright             show PostgreSQL usage and distribution terms\n  \\restrict RESTRICT_KEY\n                         enter restricted mode with provided key\n  \\unrestrict RESTRICT_KEY\n                         exit restricted mode if key matches";
+const PSQL_HELP_OLD: &str = "General\n  \\copyright             show PostgreSQL usage and distribution terms\n  \\q                     quit psql";
+const MYSQL: &str = "mysql  Ver 26.10.0 for Linux on x86_64 (MySQL Community Server - GPL)";
+const MYSQL_HELP: &str = "  --binary-mode       Binary mode allows certain character sequences to be\n  --commands          Enable or disable processing of local mysql commands.\n  --system-command    Enable or disable (by default) system command.\n  -S, --socket=name   The socket file to use for connection.";
+/// `--commands` without `--system-command`: both are needed.
+const MYSQL_HELP_OLD: &str = "  --binary-mode       Binary mode allows certain character sequences to be\n  --commands          Enable or disable processing of local mysql commands.\n  -S, --socket=name   The socket file to use for connection.";
+const MARIADB: &str = "mariadb from 13.0.2-MariaDB, client 15.2 for debian-linux-gnu (x86_64) using  EditLine wrapper";
+const MARIADB_HELP: &str = "  --binary-mode       Binary mode allows certain character sequences to be\n  --sandbox           Disallow commands that access the file system (except \\P";
+/// `--sandbox` named only in another option's description: not listed.
+const MARIADB_HELP_OLD: &str = "  --binary-mode       Binary mode allows certain character sequences to be\n  --local-infile      Enable LOAD DATA LOCAL INFILE (no --sandbox here).";
+
+/// A client stub at `dir/name`: asked for its help (`--help=commands`, or `--help` after
+/// `--no-defaults`) it prints `help`, else `line`; each run appends its path and arguments to
+/// `log` when given.
+fn client(dir: &Path, name: &str, line: &str, help: &str, log: Option<&Path>) -> PathBuf {
+    std::fs::create_dir_all(dir).unwrap();
+    let path = dir.join(name);
+    let mut text = String::from("#!/bin/sh\n");
+    if let Some(log) = log {
+        text.push_str(&format!("echo \"$0 $*\" >> '{}'\n", log.display()));
+    }
+    text.push_str(&format!("for a in \"$@\"; do case \"$a\" in --help*) printf '%s\\n' '{help}'; exit 0;; esac; done\necho '{line}'\n"));
+    std::fs::write(&path, text).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+/// One client of [`three_clients`]: its family, its folder, its name, the arguments it is asked
+/// for its help with, and the version it says.
+type Stubbed = (ToolFamily, PathBuf, &'static str, &'static str, &'static str);
+
+/// Under `root`, each family's dump tool with its client beside it, the clients' helps from
+/// `helps` (psql's, mysql's, mariadb's).
+fn three_clients(root: &Path, helps: [&str; 3], log: Option<&Path>) -> [Stubbed; 3] {
+    let pg = root.join("usr/lib/postgresql/18/bin");
+    pg_set(&pg, "18.7", None);
+    client(&pg, "psql", PSQL, helps[0], log);
+    let my = root.join("usr/local/mysql/bin");
+    stub(&my, "mysqldump", "mysqldump  Ver 26.10.0 for Linux on x86_64 (MySQL Community Server - GPL)", None);
+    client(&my, "mysql", MYSQL, helps[1], log);
+    let ma = root.join("usr/bin");
+    stub(&ma, "mariadb-dump", "mariadb-dump from 13.0.2-MariaDB, client 10.20 for debian-linux-gnu (x86_64)", None);
+    client(&ma, "mariadb", MARIADB, helps[2], log);
+    [
+        (ToolFamily::Postgres, pg, "psql", "--help=commands", "18.7"),
+        (ToolFamily::Mysql, my, "mysql", "--no-defaults --help", "26.10.0"),
+        (ToolFamily::Mariadb, ma, "mariadb", "--no-defaults --help", "13.0.2"),
+    ]
+}
+
+/// Each family's import client is found beside its dump tool (`psql` in a Postgres set's folder,
+/// `mysql` beside `mysqldump`, `mariadb` beside `mariadb-dump`), checked and asked once for its
+/// version and once for its help, and chosen for a plain dump's import when its help lists the
+/// switch that turns its own commands off.
+#[test]
+fn each_import_client_is_found_beside_its_dump_tool() {
+    let root = scratch("clients");
+    let log = root.join("ran.log");
+    for (family, folder, name, help, version) in three_clients(&root, [PSQL_HELP, MYSQL_HELP, MARIADB_HELP], Some(&log)) {
+        let _ = std::fs::remove_file(&log);
+        let found = search(&env(&root), family).found;
+        let need = Need::Import { family, server: v(8, 0) };
+        assert_eq!(need.tool(), name);
+        let verdict = choose(&found, &need);
+        let i = verdict.chosen.unwrap_or_else(|| panic!("{name}: {found:?} {verdict:?}"));
+        let c = found[i].client().unwrap_or_else(|| panic!("{name}: no client: {:?}", found[i]));
+        let real = std::fs::canonicalize(folder.join(name)).unwrap();
+        assert_eq!((c.tool.as_str(), &c.path, c.program()), (name, &folder.join(name), real.as_path()));
+        assert_eq!(c.reported.as_ref().map(|r| (r.family, r.text.as_str())), Some((family, version)));
+        assert_eq!(c.misfit(family), None);
+        // A search of the MySQL family also asks the MariaDB tools beside it, and the other way round.
+        let runs: Vec<String> = log_lines(&log).into_iter().filter(|l| l.starts_with(&format!("{} ", real.display()))).collect();
+        assert_eq!(runs, vec![format!("{} --version", real.display()), format!("{} {help}", real.display())], "{name}");
+    }
+}
+
+/// A client whose help does not list its switch (`\restrict`; `--commands` and
+/// `--system-command`; `--sandbox`) is listed with `clientTooOld` and the release to install,
+/// and never chosen for an import; the export still takes its dump tool.
+#[test]
+fn an_import_client_whose_help_lacks_its_switch_is_listed_and_never_chosen() {
+    let root = scratch("clients-old");
+    let words = [
+        "this psql cannot turn off its own commands; install the PostgreSQL client 17.6 or newer (or 13.22, 14.19, 15.14, 16.10)",
+        "this mysql cannot turn off its own commands; install a newer MySQL client",
+        "this mariadb cannot turn off its own commands; install the MariaDB client 11.4.2 or newer (or 10.5.25, 10.6.18, 10.11.8, 11.0.6, 11.1.5, 11.2.4)",
+    ];
+    let clients = three_clients(&root, [PSQL_HELP_OLD, MYSQL_HELP_OLD, MARIADB_HELP_OLD], None);
+    for ((family, folder, name, _, _), words) in clients.into_iter().zip(words) {
+        let found = search(&env(&root), family).found;
+        let need = Need::Import { family, server: v(8, 0) };
+        let verdict = choose(&found, &need);
+        assert_eq!(verdict.chosen, None, "{name}: {found:?}");
+        let i = found.iter().position(|f| f.folder == folder).unwrap_or_else(|| panic!("{name}: {found:?}"));
+        let misfit = verdict.misfits[i].clone();
+        assert_eq!(misfit, Some(Misfit::ClientTooOld { tool: name.to_owned(), family }), "{name}");
+        assert_eq!(misfit.map(|m| m.why()).as_deref(), Some(words));
+        let export = match family {
+            ToolFamily::Postgres => Need::Export { family, server: v(18, 0) },
+            _ => Need::Export { family, server: v(13, 0) },
+        };
+        assert_eq!(choose(&found, &export).chosen, Some(i), "{name}: the export needs no client");
+    }
+}
+
+/// A client others could have replaced is listed, never run (not even for its version), and not
+/// chosen: the same check as its dump tool's.
+#[test]
+fn an_import_client_writable_by_others_is_not_run() {
+    let root = scratch("clients-trust");
+    let log = root.join("ran.log");
+    let bin = root.join("usr/lib/postgresql/18/bin");
+    pg_set(&bin, "18.7", None);
+    let psql = client(&bin, "psql", PSQL, PSQL_HELP, Some(&log));
+    chmod(&psql, 0o757);
+    let found = search(&env(&root), ToolFamily::Postgres).found;
+    assert_eq!(found.len(), 1, "{found:?}");
+    let c = found[0].client().unwrap_or_else(|| panic!("no client: {found:?}"));
+    assert!(log_lines(&log).is_empty(), "a client others could have replaced was run");
+    assert_eq!(c.reported, None);
+    let verdict = choose(&found, &Need::Import { family: ToolFamily::Postgres, server: v(18, 0) });
+    assert_eq!(verdict.chosen, None);
+    let Some(Misfit::NotTrusted(what)) = &verdict.misfits[0] else { panic!("{:?}", verdict.misfits) };
+    assert!(what.contains(&psql.display().to_string()) && what.contains("writable by others"), "{what}");
+}
+
+/// A set with no client beside its dump tool is not chosen for an import.
+#[test]
+fn a_set_without_its_client_is_never_chosen_for_an_import() {
+    let root = scratch("clients-none");
+    pg_set(&root.join("usr/lib/postgresql/18/bin"), "18.7", None);
+    let found = search(&env(&root), ToolFamily::Postgres).found;
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].client().is_none());
+    assert_eq!(choose(&found, &Need::Import { family: ToolFamily::Postgres, server: v(18, 0) }).chosen, None);
+}
+
+/// The import clients of the development image and CI, found beside their dump tools, list the
+/// switches that turn their own commands off.
+#[test]
+fn real_import_clients_in_the_dev_image_pass_the_probe() {
+    let clients = [
+        (ToolFamily::Postgres, "/usr/lib/postgresql/14/bin/psql", "psql 14"),
+        (ToolFamily::Postgres, "/usr/lib/postgresql/18/bin/psql", "psql 18"),
+        (ToolFamily::Mysql, "/usr/local/mysql/bin/mysql", "mysql 26.10"),
+        (ToolFamily::Mariadb, "/usr/bin/mariadb", "mariadb 13.0"),
+    ];
+    for (_, path, what) in clients {
+        dbee_testkit::require_tool!(Some(path).filter(|p| Path::new(p).is_file()), format!("{what} ({path})"));
+    }
+    let e = ToolEnv::of_this_machine(Vec::new(), Vec::new());
+    for (family, path, _) in clients {
+        let found = search(&e, family).found;
+        let c = found.iter().filter_map(Found::client).find(|c| c.path == Path::new(path)).unwrap_or_else(|| panic!("{path} not found: {found:?}"));
+        assert_eq!(c.misfit(family), None, "{path}: {c:?}");
+    }
+}
