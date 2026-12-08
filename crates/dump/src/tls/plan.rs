@@ -383,8 +383,9 @@ mod tests {
                         let pg = |mode| tls_plan(&input(ToolFamily::Postgres, major, mode, has_ca, browse, via));
                         assert_eq!(pg(Disable), libpq("disable", Root::Unused, new, via));
                         // prefer never checks (dbee's driver: `checks(Prefer, _) == false`), but
-                        // after a browse connection with TLS it never lets libpq fall back.
-                        assert_eq!(pg(Prefer), libpq(if browse { "require" } else { "prefer" }, Root::Unused, new, via));
+                        // after a browse connection with TLS it never lets libpq fall back; after
+                        // one without, libpq does not try TLS either, so it connects once.
+                        assert_eq!(pg(Prefer), libpq(if browse { "require" } else { "disable" }, Root::Unused, new, via));
                         assert_eq!(pg(Require), libpq("require", root.clone(), new, via));
                         assert_eq!(pg(VerifyCa), if has_ca { libpq("verify-ca", ca(), new, via) } else { Err(TlsRefusal::VerifyCaWithoutCa) });
                         let full = match (has_ca, new) {
