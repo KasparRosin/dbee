@@ -1258,6 +1258,17 @@ mod tests {
         assert_eq!(tool_says(&t, "pg_dump", "").refused_pick(None).pick_refused, None);
     }
 
+    /// An archive's import runs two tools, which the engine names together (`pg_restore and
+    /// psql`): each is a name, the `and` between them plain words.
+    #[test]
+    fn two_tools_are_two_names_and_the_and_is_plain() {
+        let chosen = json!({ "tool": "pg_restore and psql", "version": "18.7", "path": "/usr/lib/postgresql/18/bin/pg_restore", "picked": false });
+        let t = Tool::Known(json!({ "needs": { "tool": "pg_restore and psql", "atLeast": "18" }, "chosen": chosen, "found": [] }));
+        let line = tool_says(&t, "pg_restore", "").line.map(|(w, _)| w);
+        let runs = Words::from("Runs ").name("pg_restore").plain(" and ").name("psql").plain(" 18.7 (").name("/usr/lib/postgresql/18/bin").plain(").");
+        assert_eq!(line, Some(runs));
+    }
+
     #[test]
     fn one_table_is_said_in_the_singular() {
         assert_eq!(tables_said(1), ", 1 table.");
