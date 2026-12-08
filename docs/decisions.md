@@ -395,7 +395,7 @@ Significant decisions, newest last. Add an entry for every significant dependenc
 ## 2026-12-05: Two crates for transfers: `dump` runs tools, `transfer` is dbee's own code
 
 - **Decision:** whole-database export and import with each engine's own tools, and the running of a dump file, are `crates/dump` (L4): finding the tools, the TLS plan, the runner and the writer of each client's input. Export and import with dbee's own code, handed an open connection (rows into a CSV, JSON, JSON Lines or SQL file, a file into a table), are `crates/transfer` (L4). Both sit below the engine and are registered in `xtask/src/layers.rs`.
-- **Why:** the two share no code. `transfer` depends on `core`, `driver` and `sql` only and starts no program; `dump` starts programs, opens sockets (the loopback forward of `ssh`) and holds the password files. Keeping them apart means a table export never links the tool runner, and what starts programs is one crate to read.
+- **Why:** the two share no code. `transfer` depends on dbee's `core`, `driver` and `sql` and on `tokio`, and starts no program; `dump` starts programs, opens sockets (the loopback forward of `ssh`) and holds the password files. Keeping them apart means a table export never links the tool runner, and what starts programs is one crate to read.
 
 ## 2026-12-08: A SQLite database is exported and imported by SQLite itself
 
@@ -486,7 +486,7 @@ Significant decisions, newest last. Add an entry for every significant dependenc
 
 ## 2026-12-08: A tool dbee finds by itself must not belong to another account
 
-- **Decision:** a database tool dbee finds in one of the system's usual folders runs only when root or the user owns it and every folder above it, and nobody else can write them. A tool in the folder the user chose, on `PATH` or in `DBEE_TOOLS_PATH` runs whoever owns it; the write checks apply to it as before.
+- **Decision:** a database tool dbee finds in one of the system's usual folders runs only when root or the user owns it and every folder above it, and no other user can write them (a group-writable file or folder is accepted, and so is a sticky folder above the tool's own folder). A tool in the folder the user chose, on `PATH` or in `DBEE_TOOLS_PATH` runs whoever owns it; the write checks apply to it as before.
 - **Why:** a tool found unasked must not belong to another account. A tool on `PATH` or in a chosen folder is the user's own choice, and MySQL's tarball install keeps the build's owner, so an owner rule there would refuse a tool the user picked.
 - **What it costs:** a tool of a shared Homebrew, for one, is listed and not run until the user chooses its folder with CHOOSE TOOL….
 
