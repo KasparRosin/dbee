@@ -981,7 +981,15 @@ fn long_key_values_suggest_the_added_id_and_a_wide_csv_new_table_is_created() {
             .run_blocking("schema.importNewTable", json!({ "schema": schema, "path": wide, "table": table }), common::T)
             .unwrap_or_else(|e| panic!("{}: {e} {}", t.name(), e.data()));
         assert_eq!(done["inserted"], json!(3), "{}", t.name());
-        assert_eq!(q(&t, &format!("SELECT length(c29) FROM {schema}.{table} ORDER BY id LIMIT 1")), "2030", "{}", t.name());
+        // Every one of the 90 cells is the file's, in the file's row order.
+        let stored = q(&t, &format!("SELECT {} FROM {schema}.{table} ORDER BY id", names.join(", ")));
+        let file_rows: Vec<String> = csv.lines().skip(1).map(|l| l.replace(',', "|")).collect();
+        let stored_rows: Vec<&str> = stored.lines().collect();
+        assert_eq!(stored_rows.len(), 3, "{}", t.name());
+        for (r, (got, want)) in stored_rows.iter().zip(&file_rows).enumerate() {
+            let cells: Vec<usize> = got.split('|').zip(want.split('|')).enumerate().filter(|(_, (g, w))| g != w).map(|(c, _)| c).collect();
+            assert!(cells.is_empty() && got.split('|').count() == 30, "{}: row {r}: columns {cells:?} differ from the file's", t.name());
+        }
     }
 }
 
@@ -1673,11 +1681,23 @@ fn a_late_value_the_chosen_type_does_not_take_says_nothing_of_a_suggestion() {
             common::T,
         );
         match r {
+            // The value is refused at its row and column; nothing is written, the new table
+            // included.
             Err(e) => {
-                let m = e.to_string();
+                let (m, data) = (e.to_string(), e.data());
                 assert!(!m.contains("first part of the file"), "{}: {m}", t.name());
+                assert_eq!((data["row"].clone(), data["column"].clone()), (json!(20_001), json!("price")), "{}: {m} {data}", t.name());
+                assert_eq!(data["outcome"], "rolledBack", "{}: {data}", t.name());
+                assert!(m.ends_with(" Nothing was imported."), "{}: {m}", t.name());
+                assert!(!exists(&t, &schema, &new), "{}: the new table is left", t.name());
             }
-            Ok(done) => assert_eq!(kind_of(&t), DbKind::Sqlite, "{}: {done}", t.name()),
+            // SQLite keeps a value its NUMERIC column cannot read as a number as the text it is.
+            Ok(done) => {
+                assert_eq!(kind_of(&t), DbKind::Sqlite, "{}: {done}", t.name());
+                assert_eq!(done["inserted"], json!(20_001), "{done}");
+                let late = q(&t, &format!("SELECT typeof(price) || ' ' || price FROM {schema}.{new} WHERE code = 'late'"));
+                assert_eq!(late, "text n/a", "{}", t.name());
+            }
         }
     }
 }
