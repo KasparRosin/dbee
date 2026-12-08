@@ -59,8 +59,13 @@ fn direct(server: &Server, mode: SslMode, ca: Option<&Path>) -> TestSession {
 
 /// Through the test sshd, the host the server's service name.
 fn through_sshd(db: &TestDb, server: &Server) -> TestSession {
+    through_sshd_in(db, server, SslMode::Prefer, None)
+}
+
+/// [`through_sshd`] in `mode` with `ca`.
+fn through_sshd_in(db: &TestDb, server: &Server, mode: SslMode, ca: Option<&Path>) -> TestSession {
     let mut s = session_in(temp_home(Some(&db.keys.plain), Some(&db.sshd.known_hosts_line)));
-    let c = config(server, SslMode::Prefer, None);
+    let c = config(server, mode, ca);
     let c =
         ConnectionConfig { host: server.name.clone(), port: server.service_port, ssh: Some(common::ssh_config(SshAuth::Key { path: None })), ..c };
     let id = save(&mut s, c, Some(pw()));
@@ -261,13 +266,21 @@ fn database_export_on_each_mysql_family_server() {
         assert!(tables >= 2, "{}", server.name);
         // MySQL 5.7's image offers only Diffie-Hellman ciphers, which rustls lacks: dbee's own
         // connection refuses it in a TLS mode, so the export is reached only without TLS.
+        let ca = Some(db.ca_file.as_path());
         let modes: &[(SslMode, Option<&Path>)] = if five {
             &[(SslMode::Disable, None), (SslMode::Prefer, None)]
         } else {
-            &[(SslMode::Disable, None), (SslMode::Prefer, None), (SslMode::Require, None), (SslMode::VerifyFull, Some(db.ca_file.as_path()))]
+            &[
+                (SslMode::Disable, None),
+                (SslMode::Prefer, None),
+                (SslMode::Require, None),
+                (SslMode::Require, ca),
+                (SslMode::VerifyCa, ca),
+                (SslMode::VerifyFull, ca),
+            ]
         };
         for (mode, ca) in modes.iter().copied() {
-            let name = format!("{} {mode:?}", server.name);
+            let name = format!("{} {mode:?}{}", server.name, if ca.is_some() { " with the CA file" } else { "" });
             let mut s = direct(server, mode, ca);
             let r = export(&mut s, json!({}));
             let (done, text) = r.unwrap_or_else(|e| panic!("{name}: {e} [{}] {}", e.code(), e.data()));
@@ -282,7 +295,7 @@ fn database_export_on_each_mysql_family_server() {
         }
     }
     eprintln!("{}", ran.join("\n"));
-    assert!(ran.len() >= 18, "{ran:?}");
+    assert!(ran.len() >= 26, "{ran:?}");
 }
 
 /// A cell larger than `mysqldump`'s own packet limit (24 MiB) exports whole: dbee gives the tool
@@ -333,6 +346,78 @@ fn through_the_sshd_on_each_mysql_family_server() {
         assert_eq!(done["tables"], json!(shop_tables(server)), "{}", server.name);
         eprintln!("{} through the sshd: {} {}", server.name, done["tool"]["tool"], done["tool"]["version"]);
     }
+}
+
+/// What the dialog and the result say of a MySQL-family tool through SSH under `verify-full`.
+fn ssh_sentence(server: &Server) -> &'static str {
+    if server.kind == Kind::MariaDb {
+        "Through SSH, mariadb-dump accepts only the certificate dbee checked when it connected."
+    } else {
+        "Through SSH, mysqldump checks the certificate against the CA but cannot check the server's name."
+    }
+}
+
+/// Every MySQL-family server dbee reaches with TLS, through the test sshd in each mode that has
+/// it: the export runs (MariaDB's tool given the certificate dbee's connection accepted, MySQL's
+/// the CA), and under `verify-full` the tool state and the result say what the tool checks.
+#[test]
+fn through_the_sshd_in_each_tls_mode() {
+    let db = require_testdb!();
+    require_tools();
+    let _one = serial();
+    let ca = Some(db.ca_file.as_path());
+    let mut ran = Vec::new();
+    // MySQL 5.7's image offers only ciphers rustls lacks: dbee's own connection has no TLS there.
+    for server in db.servers_of(&[Kind::MySql, Kind::MariaDb]).filter(|s| !(s.kind == Kind::MySql && s.major() == 5)) {
+        for (mode, ca) in [(SslMode::Require, None), (SslMode::Require, ca), (SslMode::VerifyCa, ca), (SslMode::VerifyFull, ca)] {
+            let name = format!("{} {mode:?}{} through the sshd", server.name, if ca.is_some() { " with the CA file" } else { "" });
+            let mut s = through_sshd_in(db, server, mode, ca);
+            let state = s.run_blocking("database.findTools", json!({}), T).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(state["refusal"], Json::Null, "{name}: {state}");
+            let (done, text) = export(&mut s, json!({})).unwrap_or_else(|e| panic!("{name}: {e} [{}] {}", e.code(), e.data()));
+            assert_whole(&name, &text);
+            let note = if mode == SslMode::VerifyFull {
+                let code = if server.kind == Kind::MariaDb { "certificatePinned" } else { "nameUnchecked" };
+                json!({ "code": code, "message": ssh_sentence(server) })
+            } else {
+                Json::Null
+            };
+            assert_eq!(state["tlsNote"], note, "{name}: {state}");
+            assert_eq!(done["tlsNote"], note, "{name}: {done}");
+            ran.push(name);
+        }
+    }
+    eprintln!("{}", ran.join("\n"));
+    assert!(ran.len() >= 16, "{ran:?}");
+}
+
+/// A CA file changed between dbee's login and the export: the tool reads it itself and fails in
+/// its own words (MySQL's tool under `verify-ca`, MariaDB's under `verify-full`, each given the
+/// CA file). The system's bundle does not hold the test CA.
+#[test]
+fn a_ca_file_changed_after_the_login_fails_in_the_tool_s_words() {
+    let db = require_testdb!();
+    require_tools();
+    let _one = serial();
+    let bundle = std::fs::read("/etc/ssl/certs/ca-certificates.crt").expect("the system's CA bundle");
+    let mut ran = 0;
+    for server in db.servers_of(&[Kind::MySql, Kind::MariaDb]).filter(|s| !(s.kind == Kind::MySql && s.major() == 5)) {
+        let mode = if server.kind == Kind::MariaDb { SslMode::VerifyFull } else { SslMode::VerifyCa };
+        let dir = dbee_testkit::repo_root().join("target").join("testkit").join("database");
+        std::fs::create_dir_all(&dir).unwrap();
+        let ca = dir.join(dbee_testkit::unique("ca") + ".crt");
+        std::fs::copy(&db.ca_file, &ca).unwrap();
+        let mut s = direct(server, mode, Some(&ca));
+        std::fs::write(&ca, &bundle).unwrap();
+        let e = export(&mut s, json!({})).err().unwrap_or_else(|| panic!("{}: the export ran", server.name));
+        assert_eq!(e.code(), "toolFailed", "{}: {e} {}", server.name, e.data());
+        let first = e.data()["firstLine"].as_str().unwrap_or_default().to_owned();
+        assert!(first.contains("2026"), "{}: {first}", server.name);
+        assert_eq!(files(&out_dir(&s)), Vec::<String>::new(), "{}: no file left", server.name);
+        std::fs::remove_file(&ca).unwrap();
+        ran += 1;
+    }
+    assert!(ran >= 4, "{ran}");
 }
 
 /// MySQL 5.7's root logs in with `mysql_native_password`, a plugin of MySQL's newer client tools,
