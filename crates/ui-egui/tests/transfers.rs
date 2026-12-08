@@ -2501,9 +2501,10 @@ fn no_database(db: &dbee_testkit::TestDb, name: &str) -> bool {
 }
 
 /// Unarmed, a plain pg_dump file into a new PostgreSQL database through Import Database…: the
-/// file read and its facts said, the trust line, NAME the engine's `suggestedName` (a plain file
-/// names no database, so the file's name), IMPORT, the notice, OPEN (`connection.openDatabase`),
-/// and there the table holds the file's rows, a NULL and a letter past ASCII among them.
+/// file read and its facts said, the trust line naming psql, the line on its owners and grants,
+/// NAME the engine's `suggestedName` (a plain file names no database, so the file's name),
+/// IMPORT, the notice, OPEN (`connection.openDatabase`), and there the table holds the file's
+/// rows, a NULL and a letter past ASCII among them.
 #[test]
 fn a_dump_imports_into_a_new_postgres_database_and_opens_there() {
     let db = dbee_testkit::require_testdb!();
@@ -2515,12 +2516,8 @@ fn a_dump_imports_into_a_new_postgres_database_and_opens_there() {
     std::fs::write(&path, format!("{PG_HEAD}CREATE TABLE public.parts (id integer, label text);\n{copy}{PG_END}")).unwrap();
     import_file(&mut ui, &path);
     assert_eq!(ui.value("dialog-file-facts"), json!("Plain SQL from PostgreSQL 14.0."));
-    assert_eq!(
-        ui.value("dialog-trust"),
-        json!(
-            "Its statements run on pg14 with every right of the account dbee signs in as. Import only a file you trust, as you would run a program."
-        )
-    );
+    assert_eq!(ui.value("dialog-trust"), json!(RUNS_PSQL));
+    assert_eq!(ui.value("dialog-owners"), json!("Owners and grants are applied as written: the roles must exist on this server."));
     ui.until("NAME", |ui| ui.tag("dialog-name").is_some());
     assert_eq!(ui.value("dialog-name"), json!(name), "NAME: the engine's suggested name, the file's");
     ui.until("IMPORT on", |ui| enabled(ui, "dialog-ok"));
@@ -2535,9 +2532,9 @@ fn a_dump_imports_into_a_new_postgres_database_and_opens_there() {
     assert_eq!(cells(&mut ui, 3, 2), [["1", "bolt"], ["2", "nut é"], ["3", "NULL"]], "the file's rows, there");
 }
 
-/// Unarmed, a file of rows only (no CREATE: as `pg_dump --data-only` writes) offered as a new
-/// database: the facts say `Data only.`, and IMPORT is refused in the engine's words, a sentence
-/// of its own, with no database made.
+/// Unarmed, dbee's own SQL export of a table (its rows, no CREATE) offered as a new database:
+/// it does not fit, and FILE says why and where it loads in the engine's words; IMPORT is off and
+/// no database is made.
 #[test]
 fn a_file_of_rows_only_is_refused_as_a_new_database_in_its_words() {
     let db = dbee_testkit::require_testdb!();
@@ -2545,20 +2542,16 @@ fn a_file_of_rows_only_is_refused_as_a_new_database_in_its_words() {
     let _drop = dbee_testkit::DropAtEnd::new(pg14_server(db), [format!("DATABASE IF EXISTS \"{name}\" WITH (FORCE)")]);
     let mut ui = on_orders(db);
     let path = ui.home.home.join(format!("{name}.sql"));
-    std::fs::write(&path, format!("{PG_HEAD}COPY public.parts (id, label) FROM stdin;\n1\tbolt\n\\.\n{PG_END}")).unwrap();
+    ui.execute("table.export", json!({ "schema": "shop", "table": "orders", "format": "sql", "path": path }));
     import_file(&mut ui, &path);
-    let facts = ui.value("dialog-file-facts");
-    assert!(facts.as_str().is_some_and(|f| f.ends_with(" Data only.")), "{facts}");
-    ui.until("IMPORT on", |ui| enabled(ui, "dialog-ok"));
-    ui.click("dialog-ok");
-    let refused = |ui: &mut Ui| ui.tag("notice").is_some_and(|n| n["value"].as_str().is_some_and(|s| s.contains("rows only")));
-    ui.until("the refusal", refused);
     assert_eq!(
-        ui.value("notice"),
-        json!(
-            "This file holds rows only: it makes no tables, so it loads only into a database that already has its tables. No database was made. Import it into the database that has these tables, or export the whole database with Export Database… to make a new one."
-        )
+        ui.values(["dialog-file-error", "dialog-file-what-to-do"]),
+        [
+            json!("This file holds rows dbee exported: it makes no tables, so it loads only into a database that already has its tables."),
+            json!("Run it in a query tab of the database that has these tables.")
+        ]
     );
+    assert!(!enabled(&mut ui, "dialog-ok"), "IMPORT off");
     assert!(no_database(db, &name), "no database made");
 }
 
