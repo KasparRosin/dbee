@@ -23,7 +23,8 @@ getrandom = { workspace = true }
 # `Cause` goes on the wire as `toolFailed.known`.
 serde = { workspace = true }
 
-# SIGTERM to a tool on cancel, so it can end its server session: std has no call for it and the crate has no `unsafe`.
+# SIGTERM to a tool on cancel, so it can end its server session, and the user id a tool's owner is checked against: std
+# has no call for them and the crate has no `unsafe`.
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1.1.5", default-features = false, features = ["process", "std"] }
 

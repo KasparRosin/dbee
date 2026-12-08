@@ -5,9 +5,9 @@
 //! - only absolute folders are searched (a relative `PATH` entry such as `.` follows whatever
 //!   folder dbee runs in), and a relative pick is ignored;
 //! - on Linux, macOS and FreeBSD a candidate another user could have replaced (writable by
-//!   others, or in a folder they could change: [`not_trusted`]) is listed but never run; on
-//!   Windows, where dbee reads no access lists, only the pick and the installers' folders are
-//!   searched ([`sources`]);
+//!   others, or in a folder they could change; in the system's folders dbee looks in by itself,
+//!   also another account's: [`not_trusted`]) is listed but never run; on Windows, where dbee
+//!   reads no access lists, only the pick and the installers' folders are searched ([`sources`]);
 //! - a candidate is run only with `--version` (an import client also once for its help, and a
 //!   MariaDB dump tool for its help when a run would give it `--ssl-fp`), with no
 //!   environment but `LC_ALL=C` (and Windows's `SystemRoot`), its own folder as the working
@@ -222,6 +222,9 @@ struct Source {
     /// One name (a pick names its tool), else the family's [`names`].
     only: Option<String>,
     picked: bool,
+    /// One of the system's folders ([`places`]), looked in without the user naming it: the owners
+    /// of a tool there are checked ([`not_trusted`]).
+    unasked: bool,
 }
 
 /// Lists `family`'s tools in the search order ([`sources`]: the pick, `DBEE_TOOLS_PATH`, `PATH`,
@@ -272,12 +275,13 @@ pub fn search(env: &ToolEnv, family: ToolFamily) -> Search {
                 continue;
             }
             // A program another user could have replaced is never run, not even for its version.
-            let mut not_trusted = reals.iter().find_map(|r| not_trusted(r));
+            let me = owner_checked(source.unasked);
+            let mut not_trusted = reals.iter().find_map(|r| not_trusted(r, me));
             if family != ToolFamily::Postgres && not_trusted.is_none() {
-                not_trusted = plugins_not_trusted(&real);
+                not_trusted = plugins_not_trusted(&real, me);
             }
             let (reported, no_answer) = if not_trusted.is_some() { (None, false) } else { probe(&real, &source.folder, env.probe_limit) };
-            let client = client_name(&name).and_then(|c| client_beside(env, family, &source.folder, &c));
+            let client = client_name(&name).and_then(|c| client_beside(env, family, &source, &c));
             found.push(Found {
                 tool: name,
                 folder: source.folder.clone(),
@@ -308,15 +312,17 @@ fn client_name(tool: &str) -> Option<String> {
         .or_else(|| tool.strip_prefix("mysqldump").map(|rest| format!("mysql{rest}")))
 }
 
-/// The client `name` in `folder` of a `family` search, when it is there: checked as the dump tool
-/// is (in an isolated run's folders, not writable by others, nor its MySQL-family plugins), then
+/// The client `name` in `source`'s folder of a `family` search, when it is there: checked as the
+/// dump tool is (in an isolated run's folders, [`not_trusted`], nor its MySQL-family plugins), then
 /// asked for its version and, when it gave one, for its help ([`switches`]).
-fn client_beside(env: &ToolEnv, family: ToolFamily, folder: &Path, name: &str) -> Option<Client> {
+fn client_beside(env: &ToolEnv, family: ToolFamily, source: &Source, name: &str) -> Option<Client> {
+    let folder = source.folder.as_path();
     let path = folder.join(format!("{name}{}", suffix(env.os)));
     let real = runnable(&path).filter(|r| confined_in(env, r))?;
-    let mut not_trusted = not_trusted(&real);
+    let me = owner_checked(source.unasked);
+    let mut not_trusted = not_trusted(&real, me);
     if family != ToolFamily::Postgres && not_trusted.is_none() {
-        not_trusted = plugins_not_trusted(&real);
+        not_trusted = plugins_not_trusted(&real, me);
     }
     let (reported, no_answer) = if not_trusted.is_some() { (None, false) } else { probe(&real, folder, env.probe_limit) };
     // One run of its help: the switches, and MariaDB's `--ssl-fp`.
@@ -387,7 +393,7 @@ fn sources(env: &ToolEnv, family: ToolFamily) -> Vec<Source> {
             _ => pick.file_name().and_then(|n| n.to_str()).map(|n| n.strip_suffix(suffix).unwrap_or(n).to_owned()),
         };
         if only.is_some() {
-            out.push(Source { folder: folder.to_path_buf(), only, picked: true });
+            out.push(Source { folder: folder.to_path_buf(), only, picked: true, unasked: false });
         }
     }
     let listed: &[PathBuf] = if env.os == Os::Windows { &[] } else { &env.tools_path };
@@ -400,7 +406,8 @@ fn sources(env: &ToolEnv, family: ToolFamily) -> Vec<Source> {
         };
         base.filter(|b| b.is_absolute()).map(|b| expand(b, pattern)).unwrap_or_default()
     });
-    out.extend(listed.chain(os_folders).map(|folder| Source { folder, only: None, picked: false }));
+    out.extend(listed.map(|folder| Source { folder, only: None, picked: false, unasked: false }));
+    out.extend(os_folders.map(|folder| Source { folder, only: None, picked: false, unasked: true }));
     out
 }
 
@@ -446,76 +453,105 @@ fn runnable(file: &Path) -> Option<PathBuf> {
 /// or `None`: on Unix, when the file is writable by others, or the folder holding it is (with
 /// the sticky bit or without: a sticky folder still lets others put a file under a name not yet
 /// taken), or a folder above it is writable by others without the sticky bit (anyone could then
-/// rename the folders below). A folder whose metadata cannot be read counts as writable.
+/// rename the folders below); and, when `me` is given ([`owner_checked`]), when the file or a
+/// folder above it belongs to an account other than root and `me`. A file or folder whose
+/// metadata cannot be read counts as writable.
 ///
-/// Owners are not checked: a tool is as trusted as the account that installed it (root, the user,
-/// or the account a shared Homebrew or an unpacked tarball belongs to). Group-writable files and
-/// folders are not checked either: a private group (each user's own, as Ubuntu gives home folders
-/// 0775) cannot be told from a shared one without the group database, and a shared Homebrew is
-/// group-writable by design. A member of such a group can still replace the program.
+/// The owners of a tool the user picked, put on `PATH` or named in `DBEE_TOOLS_PATH` are not
+/// checked: the user runs it by name already. Group-writable files and folders are not checked: a private group (each user's
+/// own, as Ubuntu gives home folders 0775) cannot be told from a shared one without the group
+/// database, and a shared Homebrew is group-writable by design. A member of such a group can still
+/// replace the program.
 ///
 /// On Windows nothing is checked here: [`sources`] searches only folders whose writers it need not
 /// judge.
 #[cfg(unix)]
-fn not_trusted(real: &Path) -> Option<String> {
-    use std::os::unix::fs::PermissionsExt;
-    const OTHERS_WRITE: u32 = 0o002;
+fn not_trusted(real: &Path, me: Option<u32>) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
     const STICKY: u32 = 0o1000;
-    let mode = |p: &Path| std::fs::metadata(p).map(|m| m.permissions().mode());
-    match mode(real) {
-        Ok(m) if m & OTHERS_WRITE == 0 => {}
-        Ok(_) => return Some(format!("{} is writable by others", real.display())),
-        Err(e) => return Some(format!("{} could not be checked: {e}", real.display())),
+    if let Some(why) = only_this(real, me) {
+        return Some(why);
     }
     for (depth, folder) in real.ancestors().skip(1).enumerate() {
-        match mode(folder) {
-            Ok(m) if m & OTHERS_WRITE == 0 => {}
-            Ok(m) if depth > 0 && m & STICKY != 0 => {}
-            Ok(_) => return Some(format!("{} is writable by others", folder.display())),
+        let meta = match std::fs::metadata(folder) {
+            Ok(meta) => meta,
             Err(e) => return Some(format!("{} could not be checked: {e}", folder.display())),
+        };
+        if let Some(why) = owned_by_another(folder, &meta, me) {
+            return Some(why);
+        }
+        if meta.mode() & OTHERS_WRITE != 0 && !(depth > 0 && meta.mode() & STICKY != 0) {
+            return Some(format!("{} is writable by others", folder.display()));
         }
     }
     None
+}
+
+/// The user a tool's owners are checked against: the one running dbee, for a tool found in one of
+/// the system's folders (`unasked`), which the user never named; else `None`, not checked.
+#[cfg(unix)]
+fn owner_checked(unasked: bool) -> Option<u32> {
+    unasked.then(|| rustix::process::geteuid().as_raw())
+}
+
+/// The mode bit that lets every user write.
+#[cfg(unix)]
+const OTHERS_WRITE: u32 = 0o002;
+
+/// Why `path`, whose metadata is `meta`, is another account's: an owner other than root and `me`.
+#[cfg(unix)]
+fn owned_by_another(path: &Path, meta: &std::fs::Metadata, me: Option<u32>) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    let (owner, me) = (meta.uid(), me?);
+    (owner != 0 && owner != me).then(|| {
+        format!("{} belongs to user id {owner}, not to you or root: to run this tool, choose its folder yourself", path.display())
+    })
 }
 
 /// Why another user could have changed the client plugins a MySQL-family tool at `real` loads
 /// from `<its folder>/../lib/plugin` (the folder `--plugin-dir` names, and the tool's own default):
 /// the folder or what is above it, as [`not_trusted`] checks a tool's, or one of its first
 /// [`MAX_PLUGINS`] files. No such folder: `None`.
-fn plugins_not_trusted(real: &Path) -> Option<String> {
+fn plugins_not_trusted(real: &Path, me: Option<u32>) -> Option<String> {
     let dir = real.parent()?.parent()?.join("lib").join("plugin");
     let dir = std::fs::canonicalize(&dir).ok().filter(|d| d.is_dir())?;
-    if let Some(why) = not_trusted(&dir) {
+    if let Some(why) = not_trusted(&dir, me) {
         return Some(why);
     }
     let entries = match std::fs::read_dir(&dir) {
         Ok(entries) => entries,
         Err(e) => return Some(format!("{} could not be checked: {e}", dir.display())),
     };
-    entries.take(MAX_PLUGINS).flatten().find_map(|entry| only_this(&entry.path()))
+    entries.take(MAX_PLUGINS).flatten().find_map(|entry| only_this(&entry.path(), me))
 }
 
 /// The most files of a plugin folder [`plugins_not_trusted`] checks.
 const MAX_PLUGINS: usize = 4096;
 
-/// Why others could change the file at `path` itself (its mode), or `None`.
+/// Why others could change the file at `path` itself (its mode, and its owner when `me` is
+/// given), or `None`.
 #[cfg(unix)]
-fn only_this(path: &Path) -> Option<String> {
-    use std::os::unix::fs::PermissionsExt;
+fn only_this(path: &Path, me: Option<u32>) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
     match std::fs::metadata(path) {
-        Ok(m) if m.permissions().mode() & 0o002 == 0 => None,
-        Ok(_) => Some(format!("{} is writable by others", path.display())),
+        Ok(meta) => owned_by_another(path, &meta, me)
+            .or_else(|| (meta.mode() & OTHERS_WRITE != 0).then(|| format!("{} is writable by others", path.display()))),
         Err(e) => Some(format!("{} could not be checked: {e}", path.display())),
     }
 }
 
 #[cfg(not(unix))]
-fn only_this(_path: &Path) -> Option<String> {
+fn only_this(_path: &Path, _me: Option<u32>) -> Option<String> {
     None
 }
 
 #[cfg(not(unix))]
-fn not_trusted(_real: &Path) -> Option<String> {
+fn not_trusted(_real: &Path, _me: Option<u32>) -> Option<String> {
+    None
+}
+
+#[cfg(not(unix))]
+fn owner_checked(_unasked: bool) -> Option<u32> {
     None
 }
 
