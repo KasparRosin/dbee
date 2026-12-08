@@ -88,8 +88,7 @@ fn differences(t: &TestTarget, schema: &str, src: &str, table: &str, same_type: 
         found.push(format!("{label} rows: {rows}"));
     }
     let from = format!("FROM {schema}.{src} s LEFT JOIN {schema}.{table} d ON d.id = s.id");
-    let ids: Vec<String> =
-        COLUMNS.iter().map(|c| format!("SELECT '{c}', s.id {from} WHERE NOT ({})", same(t, c, same_type))).collect();
+    let ids: Vec<String> = COLUMNS.iter().map(|c| format!("SELECT '{c}', s.id {from} WHERE NOT ({})", same(t, c, same_type))).collect();
     let ids = q(t, &format!("{} ORDER BY 1, 2", ids.join(" UNION ALL ")));
     let mut shown_all = String::new();
     for c in COLUMNS {

@@ -2032,9 +2032,10 @@ mod job_tests {
     #[test]
     fn a_stop_sends_no_cancel_to_the_rollback_or_the_drop() {
         let (_dir, path) = csv();
-        for (name, dialect, create) in
-            [("postgres", Dialect::Postgres, None), ("mysql new table", Dialect::MySql, Some("CREATE TABLE `app`.`notes` (`code` text, `note` text)"))]
-        {
+        for (name, dialect, create) in [
+            ("postgres", Dialect::Postgres, None),
+            ("mysql new table", Dialect::MySql, Some("CREATE TABLE `app`.`notes` (`code` text, `note` text)")),
+        ] {
             let stop = Arc::new(Stop::default());
             let conn = Script::new(dialect, &stop, |sql| {
                 if sql.starts_with("INSERT") {
