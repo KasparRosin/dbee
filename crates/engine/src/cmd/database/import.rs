@@ -4,12 +4,14 @@
 //! dump in one transaction. A plain file is that input; an archive is turned into it by
 //! `pg_restore --file=-`, which connects nowhere, with only the picked tables' entries when
 //! tables are picked (`--use-list`). psql connects as the export's `pg_dump` does: the
-//! connection's TLS, the password in a file of the run's private folder, and through SSH a
-//! loopback forward that serves psql's process only.
+//! connection's TLS, the password in a file of the run's private folder, and through SSH a port
+//! on loopback forwarded to the server: on Linux the forward admits psql's process only, elsewhere
+//! any local program's connection.
 //!
 //! The new database is made first (from `template0`), from a connection of dbee's own to the
 //! server, and dropped again, with any session still in it, when the import fails or is
-//! cancelled: a failed import leaves nothing behind.
+//! cancelled (from another connection when the server ended that one meanwhile): a failed import
+//! leaves nothing behind.
 
 use std::io::Read;
 use std::path::PathBuf;
@@ -98,12 +100,12 @@ pub(super) fn start(
         (c.config.clone(), c.tunnel.clone(), super::export::has_tls(c.info.tls), super::export::server_version(c));
     let ask = tools::export_ask(s, connection, false).ok_or_else(|| crate::cmd::disabled(crate::cmd::NOT_CONNECTED))?;
     let run_base = s.allowed_dirs.as_ref().and_then(|d| d.first().cloned()).unwrap_or_else(dbee_dump::secrets::run_base);
-    let control = SideConnect::of(s, connection)?;
+    let sides = [SideConnect::of(s, connection)?, SideConnect::of(s, connection)?];
     // psql's progress is the file's bytes read; pg_restore's, its entries.
     let size = std::fs::metadata(&path).ok().filter(|_| !is_archive(&path)).map(|m| m.len());
     let (t, stop, progress) = super::import_started(connection, Some(name.clone()), path.clone(), size);
     let plan = NewDatabase { config, password, tunnel, browse_tls, server, ask, run_base, path, name, keep_owners, tables };
-    let work = move |job: crate::JobId| async move { run(plan, control, job.0, &stop, &progress).await };
+    let work = move |job: crate::JobId| async move { run(plan, sides, job.0, &stop, &progress).await };
     let job = crate::transfers::start(s, "database.import", t, work, |_| {});
     Ok(Outcome::Started(job))
 }
@@ -114,7 +116,10 @@ fn is_archive(path: &std::path::Path) -> bool {
     std::fs::File::open(path).and_then(|mut f| f.read_exact(&mut head)).is_ok() && &head == b"PGDMP"
 }
 
-async fn run(plan: NewDatabase, control: SideConnect, job: u64, stop: &Stop, progress: &Arc<Progress>) -> Result<Json, Failed> {
+/// `sides`: the control connection, and a second one, opened only when the first was lost before
+/// the drop.
+async fn run(plan: NewDatabase, sides: [SideConnect; 2], job: u64, stop: &Stop, progress: &Arc<Progress>) -> Result<Json, Failed> {
+    let [control, reconnect] = sides;
     let facts = inspected(&plan.path, stop).await?;
     check_file(&facts)?;
     let picked = match &plan.tables {
@@ -146,8 +151,8 @@ async fn run(plan: NewDatabase, control: SideConnect, job: u64, stop: &Stop, pro
     if stop.is_set() {
         return Err(cancelled().into());
     }
-    // Through SSH: a loopback forward to the configured host as the SSH server resolves it, for
-    // the client's connection only.
+    // Through SSH: a port on loopback forwarded to the configured host as the SSH server resolves
+    // it. On Linux it admits the client's process only; elsewhere any local connection.
     let forward = match &plan.tunnel {
         Some(tunnel) => Some(
             tunnel
@@ -256,14 +261,24 @@ async fn run(plan: NewDatabase, control: SideConnect, job: u64, stop: &Stop, pro
         }
         Ok(())
     });
-    if let Err(mut e) = outcome {
+    if let Err(e) = outcome {
         progress.set_step(Some(Step::Cleaning));
         // A session still on the new database (the client's, killed by a cancel) is ended by
         // the drop.
         let drop = format!("DROP DATABASE IF EXISTS {quoted} WITH (FORCE)");
-        if let Err(d) = control.run_untyped(&drop, QUERY_LIMITS).await {
-            log::warn!("the new database of a failed import could not be dropped: {}", d.code());
-            left_behind(&mut e, &plan.name);
+        if !control.is_closed() && control.run_untyped(&drop, QUERY_LIMITS).await.is_ok() {
+            return Err(e);
+        }
+        // The control connection was ended meanwhile (the server, or a timeout on the way, which
+        // the client learns only when it next speaks): the drop runs on one opened for it. The
+        // job's stop is set on a cancel; the drop must still connect.
+        let dropped = match reconnect.open(Purpose::Browse, &Stop::default()).await {
+            Ok(conn) => conn.run_untyped(&drop, QUERY_LIMITS).await.map(|_| ()).map_err(|d| d.code()),
+            Err(no) => Err(no.into_db_error().code()),
+        };
+        if let Err(code) = dropped {
+            log::warn!("the new database of a failed import could not be dropped: {code}");
+            return Err(super::left_behind(e, &plan.name));
         }
         return Err(e);
     }
@@ -305,7 +320,7 @@ struct Fed {
     restore: Option<Result<Ended, RunError>>,
 }
 
-/// Starts `psql` and tells `admit` its process id (the one process the forward then serves); for
+/// Starts `psql` and tells `admit` its process id (on Linux the one process the forward admits); for
 /// an archive starts `pg_restore` too. A thread writes psql's input from `source` behind `key`
 /// for a server of `server_major` ([`restrict`]). At the end of its input psql commits, so when
 /// the input cannot be had whole (the file cannot be read, `pg_restore` fails) psql is ended
@@ -471,21 +486,8 @@ fn check_file(facts: &Inspected) -> Result<(), EngineError> {
 }
 
 /// An internal error of the import's job.
-fn internal(msg: impl Into<String>) -> EngineError {
+pub(super) fn internal(msg: impl Into<String>) -> EngineError {
     EngineError::Internal { id: "database.import".into(), msg: msg.into() }
-}
-
-/// Names in `e` the new database `name` that a failed import could not drop: `leftDatabase` in
-/// its data, and a sentence saying so after its message.
-fn left_behind(e: &mut Failed, name: &str) {
-    if let EngineError::Db { message, data, .. } = &mut e.0.0 {
-        message.push_str(&format!(" The new database {name} could not be dropped afterwards: drop it yourself."));
-        if let Some(m) = data.as_object_mut() {
-            m.insert("leftDatabase".into(), json!(name));
-        } else {
-            *data = json!({ "leftDatabase": name });
-        }
-    }
 }
 
 /// The refusal of a file of nothing or white space only: it holds no dump.

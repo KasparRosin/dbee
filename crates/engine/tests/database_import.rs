@@ -356,7 +356,9 @@ fn a_missing_file_is_a_file_error() {
 
 /// A file of no bytes, or of white space only (also gzipped), holds no dump: it fits no
 /// connection and none without one (`emptyFile`, "The file is empty."), names no tool, and its
-/// import into a new PostgreSQL database is refused before anything is made.
+/// import into a new PostgreSQL database is refused before anything is made. A SQLite
+/// connection refuses a gzipped file before what it holds (`compressed`): there the gzipped one
+/// is `compressed`, not `emptyFile`.
 #[test]
 fn an_empty_file_fits_nothing_and_makes_no_database() {
     require_testdb!();
@@ -366,13 +368,16 @@ fn an_empty_file_fits_nothing_and_makes_no_database() {
     std::fs::write(&empty, "").unwrap();
     let blank = file(&pg, "blank.sql");
     std::fs::write(&blank, " \n\t\r\n\n").unwrap();
-    let paths = [empty.clone(), blank.clone(), gzipped(&blank)];
-    let mut sessions = [connected_to(&target(Kind::MySql)), connected_to(&target(Kind::Sqlite)), session()];
+    let gz = gzipped(&blank);
+    let paths = [empty.clone(), blank.clone(), gz.clone()];
+    let (mut my, mut lite, mut none) = (connected_to(&target(Kind::MySql)), connected_to(&target(Kind::Sqlite)), session());
+    let compressed = "The file is compressed (gzip), and SQLite's import does not unpack it.";
     for path in &paths {
-        for s in std::iter::once(&mut pg).chain(sessions.iter_mut()) {
+        for (s, sqlite) in [(&mut pg, false), (&mut my, false), (&mut lite, true), (&mut none, false)] {
             let f = facts(s, path);
-            assert_eq!((&f["fits"], &f["why"]["code"], &f["tool"]), (&json!(false), &json!("emptyFile"), &Json::Null), "{}: {f}", path.display());
-            assert_eq!(f["why"]["message"], "The file is empty.", "{f}");
+            let (code, message) = if sqlite && *path == gz { ("compressed", compressed) } else { ("emptyFile", "The file is empty.") };
+            assert_eq!((&f["fits"], &f["why"]["code"], &f["tool"]), (&json!(false), &json!(code), &Json::Null), "{}: {f}", path.display());
+            assert_eq!(f["why"]["message"], message, "{f}");
         }
         let (name, _one, _drop) = new_database(server);
         let e = import_err(&mut pg, json!({ "path": path, "name": name }));
@@ -727,33 +732,23 @@ fn cancel_drops_the_new_database() {
     assert_eq!(s.inspect()["transfers"], json!([]));
 }
 
-/// A cancel while the job reads a large gzip file, before anything else (4 GiB of zeros, in 64
-/// gzip members), ends the job at once.
+/// A cancel while the job reads its file, before anything else, ends the job, and no database is
+/// made. The file is `/dev/zero`, which has no end: an import that reads its file to the end
+/// before it looks at the cancel never answers, and the wait for it runs out.
 #[test]
-fn a_cancel_ends_the_reading_of_a_large_gzip_in_the_job() {
+fn a_cancel_while_the_file_is_read_ends_the_job() {
     require_testdb!();
     let server = pgnew();
-    let (mut s, _src, _gone) = source_database(server, &["CREATE TABLE t (k int)".to_owned()]);
-    let zeros = file(&s, "zeros.bin");
-    std::fs::File::create(&zeros).unwrap().set_len(64 << 20).unwrap();
-    let member = std::fs::read(gzipped(&zeros)).unwrap();
-    let path = file(&s, "zeros.sql.gz");
-    let mut gz = Vec::with_capacity(member.len() * 64);
-    for _ in 0..64 {
-        gz.extend_from_slice(&member);
-    }
-    std::fs::write(&path, gz).unwrap();
+    let mut s = on(server);
     let (name, _one, _drop) = new_database(server);
-    let job = match s.execute("database.import", json!({ "path": path, "name": name })) {
+    let job = match s.execute("database.import", json!({ "path": "/dev/zero", "name": name })) {
         Ok(dbee_engine::Outcome::Started(job)) => job,
         other => panic!("not started: {other:?}"),
     };
-    std::thread::sleep(std::time::Duration::from_millis(200));
-    let at = std::time::Instant::now();
     s.run_blocking("import.cancel", json!({ "job": job.0 }), T).unwrap();
     let e = s.wait(job, T).unwrap_err();
     assert_eq!(e.code(), "cancelled", "{e} {}", e.data());
-    assert!(at.elapsed() < std::time::Duration::from_secs(1), "ended {:?} after the cancel", at.elapsed());
+    assert_eq!(ours(server), Vec::<String>::new(), "no database was made");
     assert_eq!(s.inspect()["transfers"], json!([]));
 }
 
@@ -1482,32 +1477,44 @@ fn unparsable_toc_refuses_picking() {
     }
 }
 
-/// A new database that a failed import could not drop afterwards is named in the answer:
-/// `leftDatabase` in its data and a sentence in its message. The session dbee would drop it from
-/// is ended by the server while `pg_restore` still runs; then `pg_restore` fails.
+/// The connection dbee made the new database from is ended by the server while `pg_restore` still
+/// runs (as a timeout on an SSH or NAT path ends an idle one), then `pg_restore` fails: the new
+/// database is dropped through a connection opened again for it. When none can be opened either
+/// (the database the connection names takes no connections), the new database stays and the
+/// answer names it: `leftDatabase` in its data and a sentence in its message.
 #[test]
-fn a_new_database_a_failed_import_could_not_drop_is_named() {
+fn a_new_database_whose_connection_was_ended_is_dropped_or_named() {
     require_testdb!();
     let server = pg14();
-    let (_s0, src, _gone) = source_database(server, &["CREATE TABLE t (a int)".to_owned()]);
-    let home = dbee_testkit::temp_home(None, None);
-    let archive = home.home.join("left.dump");
-    pg_dump_args(server, &src, &archive, &["-Fc"]);
-    let script = "d=\"$(dirname \"$0\")\"\ni=0\nwhile [ ! -e \"$d/go\" ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i+1)); done\necho 'pg_restore: error: bad block' >&2\nexit 1\n";
-    let tools = stub_set(script, 0o755, Some(PSQL_READS));
-    let mut s = stub_session(server, &src, tools.clone(), &home);
-    let (name, _one, _drop) = new_database(server);
-    let job = started(&mut s, json!({ "path": archive, "name": name }));
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-    while !ours(server).contains(&name) {
-        assert!(std::time::Instant::now() < deadline, "the new database was never made");
-        std::thread::sleep(std::time::Duration::from_millis(20));
+    for refused in [false, true] {
+        let (_s0, src, _gone) = source_database(server, &["CREATE TABLE t (a int)".to_owned()]);
+        let home = dbee_testkit::temp_home(None, None);
+        let archive = home.home.join("left.dump");
+        pg_dump_args(server, &src, &archive, &["-Fc"]);
+        let script = "d=\"$(dirname \"$0\")\"\ni=0\nwhile [ ! -e \"$d/go\" ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i+1)); done\necho 'pg_restore: error: bad block' >&2\nexit 1\n";
+        let tools = stub_set(script, 0o755, Some(PSQL_READS));
+        let mut s = stub_session(server, &src, tools.clone(), &home);
+        let (name, _one, _drop) = new_database(server);
+        let job = started(&mut s, json!({ "path": archive, "name": name }));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !ours(server).contains(&name) {
+            assert!(std::time::Instant::now() < deadline, "the new database was never made");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        if refused {
+            psql_on(server, "postgres", &format!("ALTER DATABASE \"{src}\" ALLOW_CONNECTIONS false"));
+        }
+        psql_on(server, "postgres", &format!("SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity WHERE datname = '{src}'"));
+        std::fs::write(tools.join("go"), "").unwrap();
+        let e = s.wait(job, T).unwrap_err();
+        if refused {
+            assert_eq!(e.data()["leftDatabase"], json!(name), "{e} {}", e.data());
+            assert!(e.to_string().contains(&format!("The new database {name} could not be dropped")), "{e}");
+        } else {
+            assert_eq!(e.data()["leftDatabase"], Json::Null, "{e} {}", e.data());
+            assert_eq!(ours(server), Vec::<String>::new(), "the new database was dropped");
+        }
     }
-    psql_on(server, "postgres", &format!("SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity WHERE datname = '{src}'"));
-    std::fs::write(tools.join("go"), "").unwrap();
-    let e = s.wait(job, T).unwrap_err();
-    assert_eq!(e.data()["leftDatabase"], json!(name), "{e} {}", e.data());
-    assert!(e.to_string().contains(&format!("The new database {name} could not be dropped")), "{e}");
 }
 
 /// A new database is made from `template0`, as the PostgreSQL manual says for a restore, not from

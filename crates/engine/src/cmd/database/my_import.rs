@@ -28,7 +28,7 @@ use dbee_driver::transfer::{Progress, Step};
 use dbee_driver::{Connection, DbError, Limits, Purpose, QUERY_LIMITS};
 use dbee_dump::command::ToolCommand;
 use dbee_dump::command::mysql::{self, FORWARD_ACCEPTS, FeedError, MyTarget};
-use dbee_dump::inspect::{self, Inspected, Kind};
+use dbee_dump::inspect::{Inspected, Kind};
 use dbee_dump::run::{self, Cause, Ended};
 use dbee_dump::secrets::RunDir;
 use dbee_dump::tls::{MyTls, ToolTls, tls_plan};
@@ -38,7 +38,7 @@ use serde_json::json;
 
 use super::export::{command_failed, forward_refused, password_unfit};
 use super::import::rows_only;
-use super::inspect::{dump_incomplete, not_for, read_failed, read_file};
+use super::inspect::{dump_incomplete, not_for, read_failed};
 use super::{DatabaseError, ToolFailed, Versions, tools};
 use crate::jobs::Stop;
 use crate::transfers::side::SideConnect;
@@ -127,7 +127,7 @@ pub(super) fn start(s: &mut Session, plan: NewDatabase) -> Result<Outcome, Engin
 /// the drop.
 async fn run(plan: NewDatabase, client: Client, sides: [SideConnect; 2], stop: &Stop, progress: &Arc<Progress>) -> Result<Json, Failed> {
     let [control, reconnect] = sides;
-    let facts = read_file(&plan.path, inspect::inspect).await?;
+    let facts = super::import::inspected(&plan.path, stop).await?;
     check_file(&facts, plan.kind)?;
     let (run, found) = find_client(&client, stop).await?;
     let tls = client_tls(&client, &found)?;
@@ -141,7 +141,7 @@ async fn run(plan: NewDatabase, client: Client, sides: [SideConnect; 2], stop: &
         Ok(done) => Ok(done),
         Err(e) => {
             progress.set_step(Some(Step::Cleaning));
-            if drop_new(&plan.name, &client.config.user, browse, reconnect).await { Err(e) } else { Err(left_behind(e, &plan.name)) }
+            if drop_new(&plan.name, &client.config.user, browse, reconnect).await { Err(e) } else { Err(super::left_behind(e, &plan.name)) }
         }
     }
 }
@@ -179,24 +179,6 @@ fn client_tls(client: &Client, found: &Found) -> Result<MyTls, Failed> {
         Ok(ToolTls::Libpq(_)) => Err(super::bad("a MySQL-family client was planned with libpq's TLS").into()),
         Err(refusal) => Err(tools::tls_refused(refusal, client.ask.need.tool()).into()),
     }
-}
-
-/// `failed`, saying that the new database `name` is still on the server (`leftDatabase`): its drop
-/// after the failure did not go through, and it holds what loaded before the failure.
-fn left_behind(mut failed: Failed, name: &str) -> Failed {
-    if let EngineError::Db { message, data, .. } = &mut failed.0.0 {
-        let before = message.strip_suffix("; nothing was imported.").unwrap_or(message.trim_end_matches('.')).to_owned();
-        *message = format!(
-            "{before}. The new database {name} could not be dropped after that and is still on the server, with what loaded before it: look at it, then drop it."
-        );
-        if !data.is_object() {
-            *data = json!({});
-        }
-        if let Some(o) = data.as_object_mut() {
-            o.insert("leftDatabase".into(), json!(name));
-        }
-    }
-    failed
 }
 
 /// Drops the new database of a failed load, first ending the sessions of `user` still in it. When
@@ -266,8 +248,9 @@ fn check_file(facts: &Inspected, kind: DbKind) -> Result<(), EngineError> {
     }
 }
 
-/// Runs the client into the new database: starts it (through SSH on a loopback forward that
-/// serves only it), writes the file to it from a thread, and waits for it; on a stop ends it.
+/// Runs the client into the new database: starts it (through SSH on a loopback forward that, on
+/// Linux, admits only it), writes the file to it from a thread, and waits for it; on a stop ends
+/// it.
 #[allow(clippy::too_many_arguments)]
 async fn load(
     plan: &NewDatabase,
@@ -288,8 +271,8 @@ async fn load(
         return Err(super::bad("the client found has no version").into());
     };
     let (host, port) = (client.config.host.as_str(), client.config.port);
-    // Through SSH: a loopback forward to the configured host as the SSH server resolves it, for
-    // the client's one connection only.
+    // Through SSH: a port on loopback forwarded to the configured host as the SSH server resolves
+    // it. On Linux it admits the client's process only; elsewhere any local connection.
     let forward = match &client.tunnel {
         Some(tunnel) => {
             Some(tunnel.forward(host, port, FORWARD_ACCEPTS).await.map_err(|e| Failed::from(forward_refused(host, port, &e.to_string())))?)
@@ -350,6 +333,15 @@ async fn load(
             Some(e) => Failed::from(forward_refused(host, port, &e.to_string())),
             None => client_failed(&ended, shown, versions(facts, browse)),
         });
+    }
+    // A client that ended well but stopped reading its input did not run the whole file.
+    let unread = match &fed {
+        Ok(Ok(())) => None,
+        Ok(Err(FeedError::Write(e) | FeedError::Read(e))) => Some(e.to_string()),
+        Err(e) => Some(e.to_string()),
+    };
+    if let Some(e) = unread {
+        return Err(super::import::internal(format!("{} ended before it read the whole file: {e}", ended.tool)).into());
     }
     let note = tls.note.map(|n| Words::new(n.code(), n.sentence(client.ask.need.tool())));
     Ok(json!({

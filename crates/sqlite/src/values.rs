@@ -44,7 +44,8 @@ pub(crate) fn base_type(declared: &str) -> &str {
 /// By the type's affinity: INTEGER, NUMERIC and REAL are numbers, TEXT is long text, BLOB is
 /// bytes. A type of NUMERIC or INTEGER affinity named `BOOL` or `BOOLEAN` is true/false, `JSON`
 /// is JSON, and `DATE`, `DATETIME` or `TIMESTAMP` a date and time; one of TEXT affinity named
-/// `CHAR`, `VARCHAR`, `NCHAR`, `NVARCHAR` or `CHARACTER` is one line of text. No type at all
+/// `CHAR`, `VARCHAR`, `NCHAR`, `NVARCHAR` or `CHARACTER` is one line of text, and `JSON_TEXT` (the
+/// type dbee gives a new table's JSON column) JSON. No type at all
 /// holds anything, shown as it comes.
 pub(crate) fn class_of(declared: &str) -> TypeClass {
     if declared.trim().is_empty() {
@@ -61,6 +62,7 @@ pub(crate) fn class_of(declared: &str) -> TypeClass {
         Affinity::Real => TypeClass::Number,
         Affinity::Text => match name.as_str() {
             "CHAR" | "VARCHAR" | "NCHAR" | "NVARCHAR" | "CHARACTER" => TypeClass::Text,
+            "JSON_TEXT" => TypeClass::Json,
             _ => TypeClass::LongText,
         },
         Affinity::Blob => TypeClass::Binary,
@@ -220,7 +222,10 @@ mod tests {
             ("NVARCHAR(100)", Text),
             ("CHARACTER(20)", Text),
             ("character varying(10)", Text),
-            // A name is a class only where the affinity is NUMERIC or INTEGER.
+            // A name is a class only where the affinity is NUMERIC or INTEGER, but for the JSON
+            // type of TEXT affinity a new table's JSON column is given.
+            ("JSON_TEXT", Json),
+            ("json_text", Json),
             ("JSON TEXT", LongText),
             ("DATE TEXT", LongText),
             ("BLOB", Binary),

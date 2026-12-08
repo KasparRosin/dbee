@@ -272,10 +272,10 @@ fn suggested_types_per_engine() {
     ];
     assert_eq!(suggest(Dialect::Postgres, &cols, true), ["bigint", "numeric", "boolean", "timestamp", "jsonb", "text"]);
     assert_eq!(suggest(Dialect::MySql, &cols, true), ["BIGINT", "DECIMAL(65,30)", "TINYINT(1)", "DATETIME(6)", "JSON", "VARCHAR(12)"]);
-    // SQLite's JSON: its driver reads a column declared so as JSON, so a JSON file's strings go
-    // into it as JSON strings.
-    assert_eq!(suggest(Dialect::Sqlite, &cols, true), ["INTEGER", "NUMERIC", "BOOLEAN", "DATETIME", "JSON", "TEXT"]);
-    assert_eq!(column_info(Dialect::Sqlite, &nc("doc", "JSON", false)).class, TypeClass::Json);
+    // SQLite's JSON_TEXT: TEXT affinity, and its driver reads a column declared so as JSON, so a
+    // JSON file's strings go into it as JSON strings.
+    assert_eq!(suggest(Dialect::Sqlite, &cols, true), ["INTEGER", "NUMERIC", "BOOLEAN", "DATETIME", "JSON_TEXT", "TEXT"]);
+    assert_eq!(column_info(Dialect::Sqlite, &nc("doc", "JSON_TEXT", false)).class, TypeClass::Json);
     for (d, types) in [
         (Dialect::Postgres, suggest(Dialect::Postgres, &cols, true)),
         (Dialect::MySql, suggest(Dialect::MySql, &cols, true)),
@@ -298,10 +298,13 @@ fn suggested_for(values: &[&str]) -> [String; 3] {
 /// A number column gets the engine's exact type only when no value is written with an exponent
 /// and the type holds every value as written; else the engine's double when a double holds them;
 /// else text. MySQL's `DECIMAL(65,30)` would refuse `1.7976931348623157e308` and round
-/// `1.5e-35` to 0; SQLite's `NUMERIC` keeps what a double keeps.
+/// `1.5e-35` to 0; SQLite's `NUMERIC` keeps what a double keeps. MySQL's and MariaDB's `DOUBLE`
+/// refuses `NaN` and `Infinity`, which PostgreSQL's double takes and SQLite keeps as text.
 #[test]
 fn numbers_the_exact_type_would_not_keep_are_suggested_a_double_or_text() {
     for (values, want) in [
+        (&["1.5", "NaN"][..], ["double precision", "VARCHAR(3)", "REAL"]),
+        (&["Infinity", "-Infinity", "2"], ["double precision", "VARCHAR(9)", "REAL"]),
         (&["12.5", "-0.001"][..], ["numeric", "DECIMAL(65,30)", "NUMERIC"]),
         (&["1.7976931348623157e308", "-2.2250738585072014e-308", "0.1"], ["double precision", "DOUBLE", "REAL"]),
         (&["1.5e-35"], ["double precision", "DOUBLE", "REAL"]),

@@ -182,8 +182,8 @@ pub enum Misfit {
     OlderThan(String),
     /// A `pg_restore` too old for the archive's format.
     CannotReadArchive(ArchiveFormat),
-    /// Another user could have replaced it: what is writable by others, as [`Found::not_trusted`]
-    /// says it. It was not run, not even for its version.
+    /// Another user could have replaced it: what is writable by others or another account's, as
+    /// [`Found::not_trusted`] says it. It was not run, not even for its version.
     NotTrusted(String),
     /// An import's client (`tool`, as it is named) whose help does not list the switch that turns
     /// its own commands off: a `family` client too old for it, or one built without it.

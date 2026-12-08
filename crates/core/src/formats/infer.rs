@@ -48,6 +48,8 @@ pub struct Digits {
     pub fraction: usize,
     /// A number is written with an exponent (`1e308`), or is a word (`NaN`, `Infinity`).
     pub float: bool,
+    /// A number is a word (`NaN`, `Infinity`).
+    pub word: bool,
     /// A number a double does not keep as written: more digits than a double keeps, or past its
     /// range.
     pub past_double: bool,
@@ -58,7 +60,7 @@ impl Digits {
     fn add(&mut self, n: &str) {
         let unsigned = n.strip_prefix(['-', '+']).unwrap_or(n);
         if !unsigned.starts_with(|c: char| c.is_ascii_digit() || c == '.') {
-            self.float = true;
+            (self.float, self.word) = (true, true);
             return;
         }
         match unsigned.split_once(['e', 'E']) {

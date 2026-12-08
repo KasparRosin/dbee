@@ -84,7 +84,7 @@ pub enum FeedError {
     /// The file could not be read or unpacked: the client must not take what it got for the
     /// whole file.
     Read(std::io::Error),
-    /// The client stopped reading its input: it has ended, and its exit says why.
+    /// The client stopped reading its input: it has ended.
     Write(std::io::Error),
 }
 

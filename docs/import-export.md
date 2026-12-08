@@ -31,7 +31,7 @@ The first two exports and the imports of files need nothing. A whole-database ex
 
 An import runs the client found in the same folder as the dump tool: `psql` and `pg_restore` (PostgreSQL), `mysql`, `mariadb`. A client runs only when its own help lists the switch that turns off its own commands: `\restrict` for `psql`, `--commands` and `--system-command` for `mysql`, `--sandbox` for `mariadb`. A PostgreSQL archive needs a `pg_restore` that reads its format (the dialog names the first release that does) and the `psql` beside it. A file from `pg_dump` 17 or newer needs `pg_restore` 17 or newer.
 
-dbee looks in the folder you chose, then `PATH`, then the system's usual folders. It tries at most 32 programs and runs each for at most 5 seconds. A tool is listed and not run when it is too old, did not answer, or is not trusted: it, or a folder above it, is writable by other users. On Windows only your pick and the installers' folders under `%ProgramFiles%` are searched. The Flatpak build runs no tools: use the `.deb`, `.rpm` or AppImage build for whole-database export and import on PostgreSQL, MySQL and MariaDB.
+dbee looks in the folder you chose, then `PATH`, then the system's usual folders. It tries at most 32 programs and runs each for at most 5 seconds. A tool is listed and not run when it is too old, did not answer, or is not trusted: it, or a folder above it, is writable by every user (a group-writable one is accepted, and so is a folder with the sticky bit, such as `/tmp`, above the tool's own folder); or dbee found it by itself in one of the system's usual folders and it, or a folder above it, belongs to an account other than yours and root's (choose its folder yourself to run it). A tool in the folder you chose or on your `PATH` runs whoever owns it. For `mysqldump`, `mariadb-dump`, `mysql` and `mariadb` the same holds for the client plugins in `lib/plugin` beside the tool's folder. On Windows only your pick and the installers' folders under `%ProgramFiles%` are searched. The Flatpak build runs no tools: use the `.deb`, `.rpm` or AppImage build for whole-database export and import on PostgreSQL, MySQL and MariaDB.
 
 ## Exporting
 
@@ -120,7 +120,7 @@ dbee suggests each type from the values:
 |---|---|
 | PostgreSQL | bigint, numeric, double precision, boolean, date, timestamp (`timestamptz` with `Z` or an offset), jsonb, text |
 | MySQL and MariaDB | BIGINT, DECIMAL(65,30), DOUBLE, TINYINT(1), DATE, DATETIME(6), JSON, VARCHAR, TEXT |
-| SQLite | INTEGER, NUMERIC, REAL, BOOLEAN, DATE, DATETIME, JSON, TEXT |
+| SQLite | INTEGER, NUMERIC, REAL, BOOLEAN, DATE, DATETIME, JSON_TEXT (JSON kept as text), TEXT |
 
 - A column `id` whose values are all present and different becomes the key. Otherwise dbee adds a key column (`id`, or `dbee_id`); untick it for no key.
 - A number column is the engine's exact type when it keeps every value as written, else a double, else text. A column of numbers with leading zeros or a plus sign stays text.

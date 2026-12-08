@@ -33,7 +33,9 @@ pub fn type_choices(d: Dialect) -> &'static [&'static str] {
         Dialect::MySql => {
             &["BIGINT", "INT", "DECIMAL(65,30)", "DOUBLE", "TINYINT(1)", "DATE", "DATETIME(6)", "JSON", "VARCHAR(255)", "TEXT", "LONGTEXT"]
         }
-        Dialect::Sqlite => &["INTEGER", "NUMERIC", "REAL", "BOOLEAN", "DATE", "DATETIME", "JSON", "TEXT", "BLOB"],
+        // JSON_TEXT: SQLite stores JSON as text, and a type named so has TEXT affinity, which keeps
+        // a JSON number as written (`JSON` has NUMERIC affinity, which rounds a long one).
+        Dialect::Sqlite => &["INTEGER", "NUMERIC", "REAL", "BOOLEAN", "DATE", "DATETIME", "JSON_TEXT", "TEXT", "BLOB"],
     }
 }
 
@@ -102,7 +104,7 @@ fn suggest_one(d: Dialect, guess: &ColumnGuess, key: bool, whole: bool) -> Strin
         (Dialect::Sqlite, Kind::Bool) => "BOOLEAN",
         (Dialect::Sqlite, Kind::Date) => "DATE",
         (Dialect::Sqlite, Kind::Timestamp | Kind::TimestampZone) => "DATETIME",
-        (Dialect::Sqlite, Kind::Json) => "JSON",
+        (Dialect::Sqlite, Kind::Json) => "JSON_TEXT",
         (Dialect::Sqlite, Kind::Text) => "TEXT",
     };
     t.to_string()
@@ -111,7 +113,8 @@ fn suggest_one(d: Dialect, guess: &ColumnGuess, key: bool, whole: bool) -> Strin
 /// A number column's type: the engine's exact type when no number is written with an exponent and
 /// the type keeps each as written (PostgreSQL's `numeric` 131,072 digits before the point and
 /// 16,383 after, MySQL's `DECIMAL(65,30)` 35 and 30, SQLite's `NUMERIC` what a double keeps), else
-/// its double when a double keeps each as written; `None` when neither does: then text keeps them.
+/// its double when a double keeps each as written; `None` when neither does, or on MySQL for a
+/// number word (`NaN`, `Infinity`), which its `DOUBLE` refuses: then text keeps them.
 fn number_type(d: Dialect, n: &Digits) -> Option<&'static str> {
     let exact = !n.float
         && match d {
@@ -124,6 +127,7 @@ fn number_type(d: Dialect, n: &Digits) -> Option<&'static str> {
         (Dialect::MySql, true) => Some("DECIMAL(65,30)"),
         (Dialect::Sqlite, true) => Some("NUMERIC"),
         _ if n.past_double => None,
+        (Dialect::MySql, false) if n.word => None,
         (Dialect::Postgres, false) => Some("double precision"),
         (Dialect::MySql, false) => Some("DOUBLE"),
         (Dialect::Sqlite, false) => Some("REAL"),
@@ -244,7 +248,7 @@ pub fn column_info(d: Dialect, column: &NewColumn) -> ColumnInfo {
         (Dialect::Sqlite, "INTEGER" | "NUMERIC" | "REAL") => ("", TypeClass::Number),
         (Dialect::Sqlite, "BOOLEAN") => ("", TypeClass::Bool),
         (Dialect::Sqlite, "DATE" | "DATETIME") => ("", TypeClass::DateTime),
-        (Dialect::Sqlite, "JSON") => ("", TypeClass::Json),
+        (Dialect::Sqlite, "JSON_TEXT") => ("", TypeClass::Json),
         (Dialect::Sqlite, "TEXT") => ("", TypeClass::LongText),
         (Dialect::Sqlite, "BLOB") => ("", TypeClass::Binary),
         _ => ("", TypeClass::Other),
