@@ -573,6 +573,36 @@ fn json_and_jsonl_nest_json_columns_on_each_engine() {
     }
 }
 
+/// A Postgres table's CSV and JSON are printed plainly whatever the login's own settings say:
+/// times in ISO with their offset, every float digit. This login prints times as `SQL, DMY` in
+/// Asia/Kolkata (`… IST`, which Postgres reads back as Israel's time) and rounds floats
+/// (`extra_float_digits = 0`).
+#[test]
+fn postgres_csv_and_json_are_printed_plainly() {
+    dbee_testkit::require_testdb!();
+    const PASSWORD: &str = "plain-printing";
+    let t = dbee_testkit::target(common::pgnew());
+    let (role, table) = (unique("plain_role"), unique("plain_t"));
+    let _role = Scratch(&t, vec![format!("OWNED BY \"{role}\""), format!("ROLE IF EXISTS \"{role}\"")]);
+    let _t = scratch_table(&t, &table, "CREATE TABLE {t} (id int PRIMARY KEY, at timestamptz, x float8)");
+    q(&t, &format!("INSERT INTO scratch.{table} VALUES (1, '2025-01-02 03:04:05+00', 0.1::float8 + 0.2::float8)"));
+    q(&t, &format!("CREATE ROLE \"{role}\" LOGIN PASSWORD '{PASSWORD}'"));
+    for setting in ["DateStyle = 'SQL, DMY'", "TimeZone = 'Asia/Kolkata'", "extra_float_digits = 0"] {
+        q(&t, &format!("ALTER ROLE \"{role}\" SET {setting}"));
+    }
+    q(&t, &format!("GRANT USAGE ON SCHEMA scratch TO \"{role}\"; GRANT SELECT ON scratch.{table} TO \"{role}\""));
+    let mut s = common::session();
+    let id = save(&mut s, dbee_config::ConnectionConfig { user: role.clone(), ..config_for(&t) }, Some(PASSWORD.into()));
+    open(&mut s, json!({ "id": id }));
+    let folder = Folder::new();
+    for format in ["csv", "json"] {
+        let path = folder.0.join(format!("t.{format}"));
+        run(&mut s, "table.export", json!({ "schema": "scratch", "table": table, "path": path, "format": format }));
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("2025-01-02 08:34:05+05:30") && text.contains("0.30000000000000004"), "{format}: {text}");
+    }
+}
+
 /// SQL INSERTs, the test that matters: run against a scratch table of the same definition on the
 /// same engine, they give back the same rows. One server of each engine.
 #[test]
