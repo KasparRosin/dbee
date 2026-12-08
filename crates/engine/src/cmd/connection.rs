@@ -1655,7 +1655,8 @@ fn apply_reconnect(
     let (opened, catalog) = unless_cancelled(s, stop, result)?;
     // The server may be another one now (another major, other TLS): its tools are looked for again.
     s.state.tools.retain(|(c, _)| *c != id);
-    let jobs = jobs_of(s, id);
+    // A transfer runs on a connection of its own, with its own hold on the tunnel: it runs on.
+    let jobs = jobs_of(s, id, false);
     let Some(c) = s.state.connection_mut(Which::Id(id)) else { return Ok(ignored()) };
     let Opened { conn, tunnel } = opened;
     let unsaved = unsaved_host_key(tunnel.as_ref());
@@ -1695,24 +1696,27 @@ fn apply_reconnect(
 }
 
 /// The jobs that run for connection `id`: its query run, its tabs' loads, counts, applies, runs
-/// and previews, and its transfers. Read before its tabs and transfers are let go.
-fn jobs_of(s: &Session, id: ConnectionId) -> Vec<crate::JobId> {
+/// and previews, and with `transfers` its transfers (an import tab's run is one). Read before its
+/// tabs and transfers are let go.
+fn jobs_of(s: &Session, id: ConnectionId, transfers: bool) -> Vec<crate::JobId> {
     let mut jobs: Vec<crate::JobId> = s.state.connection(Which::Id(id)).and_then(|c| c.query_run.as_ref()).map(|r| r.job).into_iter().collect();
     for tab in s.state.tabs.iter().filter(|t| t.connection() == Some(id)) {
         match tab {
             Tab::Table(t) => jobs.extend([t.structure.loading, t.loading, t.counting, t.applying].into_iter().flatten()),
             Tab::Query(q) => jobs.extend(q.running),
-            Tab::Import(i) => jobs.extend([i.previewing, i.running].into_iter().flatten()),
+            Tab::Import(i) => jobs.extend([i.previewing, i.running.filter(|_| transfers)].into_iter().flatten()),
         }
     }
-    jobs.extend(s.state.transfers.iter().filter(|t| t.connection == id).map(|t| t.job));
+    if transfers {
+        jobs.extend(s.state.transfers.iter().filter(|t| t.connection == id).map(|t| t.job));
+    }
     jobs
 }
 
 /// Stops what still runs on connections that are let go, `browse` and the query connection: the
-/// jobs of that connection that stop themselves (a query run, page loads and counts, its
-/// transfers) through their `Stop`, never another connection's, and for the others (an Apply, a
-/// catalog load) a cancel request on `browse`.
+/// jobs of that connection that stop themselves (a query run, page loads and counts, on a close
+/// its transfers) through their `Stop`, never another connection's, and for the others (an Apply,
+/// a catalog load) a cancel request on `browse`.
 fn stop_statements(s: &Session, jobs: &[crate::JobId], browse: Arc<dyn Connection>) {
     for job in jobs {
         s.jobs.stop(*job);
@@ -2056,7 +2060,7 @@ fn lost_sentence(text: usize, edits: usize) -> Option<String> {
 /// Closes connection `id` when it is still open (see [`close`]): `{closed, connection}`.
 fn close_now(s: &mut Session, id: ConnectionId) -> Option<Json> {
     let at = s.state.connections.iter().position(|c| c.id == id)?;
-    let jobs = jobs_of(s, id);
+    let jobs = jobs_of(s, id, true);
     let c = s.state.connections.remove(at);
     if s.state.connections.is_empty() {
         s.state.screen = Screen::Connections;
