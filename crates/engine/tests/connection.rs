@@ -805,7 +805,7 @@ fn close_with_query_text_needs_confirm() {
         s.execute("tab.newQuery", json!({ "text": "select 1" })).unwrap();
         let e = s.execute("connection.close", json!({})).unwrap_err();
         assert_eq!(e.code(), "needsConfirm", "{e}");
-        assert_eq!(e.data()["losses"], json!([{ "what": "queryText", "tabs": 1 }]), "{}", e.data());
+        assert_eq!(e.data()["what"], "queryText");
         assert_eq!(s.inspect()["screen"], "workspace");
         s.run_blocking("connection.close", json!({ "force": true }), T).unwrap();
         let i = s.inspect();

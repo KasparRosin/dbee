@@ -236,21 +236,6 @@ fn asks(s: &mut Session, id: &str, params: Json) -> Json {
     }
 }
 
-/// The `needsConfirm` `closeLoses` that `connection.close` answers: its `openTransaction` item,
-/// the other losses' `what`s, and its sentence.
-fn close_asks(s: &mut Session) -> (Json, Vec<String>, String) {
-    match s.execute("connection.close", json!({})) {
-        Err(e) if e.code() == "needsConfirm" && e.data()["what"] == "closeLoses" => {
-            let losses = e.data()["losses"].as_array().cloned().unwrap_or_default();
-            let tx = losses.iter().find(|l| l["what"] == "openTransaction").cloned().unwrap_or(Json::Null);
-            let others =
-                losses.iter().filter(|l| l["what"] != "openTransaction").map(|l| l["what"].as_str().unwrap_or_default().to_owned()).collect();
-            (tx, others, e.to_string())
-        }
-        other => panic!("expected closeLoses, got {other:?}"),
-    }
-}
-
 /// Runs a close with `end`, which must start a job, and returns the job's result.
 fn ends(s: &mut Session, id: &str, params: Json) -> Json {
     match s.execute(id, params) {
@@ -388,16 +373,14 @@ fn connection_close_asks_with_any_state() {
         let a = tab(&mut s, "BEGIN");
         run(&mut s, "query.run", json!({}));
         run(&mut s, "query.setText", json!({ "text": "" }));
-        let open = json!({ "what": "openTransaction", "state": "open", "about": "connection", "name": t.name(), "running": null });
-        assert_eq!(close_asks(&mut s).0, open, "{}", t.name());
+        let open = json!({ "state": "open", "about": "connection", "name": t.name(), "lost": null, "running": null });
+        assert_eq!(asks(&mut s, "connection.close", json!({})), open, "{}", t.name());
         // Text in another tab and a staged change: listed as `connection.close` words them.
         tab(&mut s, "select 1");
         open_table(&mut s, t.schema("scratch"), &name);
         set_cell(&mut s, 0, "v", "5");
         let lost = "The text of 1 query tab and the staged changes of 1 table tab will be lost.";
-        let (_, others, said) = close_asks(&mut s);
-        assert_eq!(others, ["queryText", "stagedEdits"], "{}", t.name());
-        assert!(said.ends_with(lost), "{}: {said}", t.name());
+        assert_eq!(asks(&mut s, "connection.close", json!({}))["lost"], lost, "{}", t.name());
         // Without a transaction it is the sentence of the question about text and edits.
         run(&mut s, "query.rollback", json!({ "tab": a }));
         let e = s.execute("connection.close", json!({})).unwrap_err();
@@ -416,7 +399,7 @@ fn connection_close_asks_with_any_state() {
         tab(&mut s, "BEGIN; SELECT 1/0");
         s.run_blocking("query.run", json!({}), T).unwrap_err();
         run(&mut s, "query.setText", json!({ "text": "" }));
-        assert_eq!(close_asks(&mut s).0["state"], "failed", "{}", t.name());
+        assert_eq!(asks(&mut s, "connection.close", json!({}))["state"], "failed", "{}", t.name());
         let on_tab = asks(&mut s, "tab.close", json!({}));
         assert_eq!((&on_tab["state"], &on_tab["about"]), (&json!("failed"), &json!("tab")), "{}", t.name());
         let (id, connection) = (s.inspect()["connection"]["id"].clone(), s.inspect()["connection"]["connection"].clone());

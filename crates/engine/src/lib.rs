@@ -91,10 +91,6 @@ pub enum Need {
     /// the close loses besides, as the `needsConfirm` it comes before words it after its question
     /// ("Its query text will be lost."). `running` is the connection's query runs still going.
     EndTransaction { state: TransactionState, about: EndAbout, name: String, lost: Option<String>, running: Option<Running> },
-    /// Closing connection `connection` loses each of `losses` (a running transfer, a transaction,
-    /// unsaved text or edits): run again with `accept` naming every one of them (and `end` when a
-    /// transaction is among them), or with `force`. Its code is `needsConfirm`.
-    CloseLoses { connection: ConnectionId, losses: Vec<cmd::connection::Loss> },
 }
 
 /// What a [`Need::EndTransaction`] asks about.
@@ -107,7 +103,7 @@ pub enum EndAbout {
 }
 
 /// The query runs still going on a connection: the first one's tab title, and how many.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Running {
     pub title: String,
     pub count: usize,
@@ -157,7 +153,7 @@ impl EngineError {
                 Need::Passphrase { .. } => "needsPassphrase",
                 Need::Password => "needsPassword",
                 Need::SshPassword => "needsSshPassword",
-                Need::Confirm { .. } | Need::CloseLoses { .. } => "needsConfirm",
+                Need::Confirm { .. } => "needsConfirm",
                 Need::EndTransaction { .. } => "needsTransactionEnd",
             },
             EngineError::Db { code, .. } => code,
@@ -189,12 +185,6 @@ impl EngineError {
                     "name": name,
                     "lost": lost,
                     "running": running.as_ref().map(|r| json!({ "title": r.title, "count": r.count })),
-                }),
-                Need::CloseLoses { connection, losses } => json!({
-                    "what": "closeLoses",
-                    "connection": connection,
-                    "losses": losses,
-                    "confirm": cmd::connection::losses_token(*connection, losses),
                 }),
                 Need::Password | Need::SshPassword => json!({}),
             },

@@ -4,7 +4,7 @@ use std::collections::HashSet;
 
 use serde_json::json;
 
-use super::connection::{Loss, losses_token};
+use super::connection::{TRANSFER_RUNNING, transfer_sentence};
 use super::query::{self, End};
 use super::{CommandSpec, active_query, always, bad, connection_param, has_tabs, p};
 use crate::{ConnectionId, EndAbout, EngineError, Json, Need, Outcome, QueryTab, Session, Tab, TabId, TransactionState, Which};
@@ -26,7 +26,7 @@ pub(crate) const SPECS: &[CommandSpec] = &[
         label: "Close Tab",
         menu: &["File"],
         shortcut: Some("Ctrl+W"),
-        params: "{tab?, force?, confirm?: \"<the question's confirm>\", end?: \"commit\" or \"rollback\"}",
+        params: "{tab?, force?, end?: \"commit\" or \"rollback\"}",
         enabled: has_tabs,
         run: close,
         journal: true,
@@ -140,9 +140,8 @@ fn set_text(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
 ///   carries its sentence in `lost`;
 /// - a query tab with text, or a table tab with staged edits: `Needs::Confirm`, `what` being
 ///   `queryText` or `stagedEdits`;
-/// - an import tab whose import runs: `Needs::CloseLoses` with that import as its one loss, as
-///   `connection.close` lists it; confirmed by the question's `confirm` (or `force`), and only
-///   while that import still runs. Nothing is stopped before the answer; the close stops the
+/// - an import tab whose import runs: `Needs::Confirm`, `what` being `transferRunning`, its
+///   sentence saying what stopping the import leaves ([`transfer_sentence`]). The close stops the
 ///   import, which rolls back and ends `cancelled`.
 ///
 /// With `end` (`"commit"` or `"rollback"`) it is a job that ends the query session's transaction
@@ -165,18 +164,10 @@ fn close(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
     if !force {
         let question = format!("Close {}?", tab.title());
         if let Tab::Import(i) = tab
-            && let Some(job) = i.running
+            && let Some(t) = i.running.and_then(|job| s.state.transfers.iter().find(|t| t.job == job))
         {
-            let connection = i.connection;
-            let losses: Vec<Loss> = super::connection::close_losses(s, connection)
-                .into_iter()
-                .filter(|l| matches!(l, Loss::TransferRunning { job: j, .. } if *j == job))
-                .collect();
-            let confirmed = p::opt_str(params, "confirm")?.is_some_and(|t| t == losses_token(connection, &losses));
-            if !losses.is_empty() && !confirmed {
-                let message = format!("{question} Its import is still running. Stopping it changes nothing: no row is imported.");
-                return Err(EngineError::Needs { need: Need::CloseLoses { connection, losses }, message });
-            }
+            let lost = transfer_sentence(t, "Closing the tab");
+            return Err(EngineError::Needs { need: Need::Confirm { what: TRANSFER_RUNNING.into() }, message: format!("{question} {lost}") });
         }
         let lost = lost(tab);
         if let Tab::Query(q) = tab

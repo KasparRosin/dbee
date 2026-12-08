@@ -6,7 +6,6 @@
 pub mod app;
 pub mod automation;
 pub mod browser;
-pub mod close_prompt;
 pub mod components;
 pub mod conn_form;
 pub mod connections;

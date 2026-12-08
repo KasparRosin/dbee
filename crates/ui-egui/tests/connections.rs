@@ -1445,7 +1445,7 @@ fn confirm_dialog_closes_anyway() {
     ui.ok("ui.key", json!({ "key": "Q", "cmd": true, "shift": true }));
     let i = ui.inspect();
     assert_eq!(i["dialog"], "confirm", "{i}");
-    assert_eq!(tag_in(&i, "dialog-ok").unwrap()["value"], "Disconnect anyway");
+    assert_eq!(tag_in(&i, "dialog-ok").unwrap()["value"], "Close anyway");
     ui.click("dialog-cancel");
     assert_eq!(ui.document()["screen"], "workspace");
     ui.ok("ui.key", json!({ "key": "Q", "cmd": true, "shift": true }));
