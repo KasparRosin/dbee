@@ -1043,6 +1043,14 @@ async fn exec(conn: &Arc<dyn Connection>, sql: &str) -> Result<dbee_core::Result
     conn.run(sql, RUN).await
 }
 
+/// Rolls the import back once it stopped writing: from then on no stop's cancel is sent
+/// ([`ApplyGate::end`]), so none reaches the `ROLLBACK`. True when the import was stopped.
+async fn roll_back(conn: &Arc<dyn Connection>, gate: &ApplyGate) -> bool {
+    let stopped = gate.end();
+    let _ = exec(conn, "ROLLBACK").await;
+    stopped
+}
+
 fn sql_failed(e: ImportSqlError) -> ImportFailed {
     ImportFailed::Db(DbError::Other(e.to_string()))
 }
@@ -1077,7 +1085,9 @@ pub async fn import_rows(
         return Err(first);
     }
     let drop = format!("DROP TABLE {}", d.table(&plan.table).map_err(|e| ImportFailed::Db(DbError::Other(e.to_string())))?);
-    // A stop's cancel of the statement that ran may reach the DROP instead: it is tried again.
+    // No cancel is sent once the import stopped writing; one sent before may still reach the
+    // DROP: it is tried again.
+    gate.end();
     let mut last = None;
     for _ in 0..3 {
         match exec(conn, &drop).await {
@@ -1119,8 +1129,8 @@ async fn import_into(
     if let Some(create) = plan.create.as_deref().filter(|_| d.transactional_ddl())
         && let Err(e) = exec(conn, create).await
     {
-        let _ = exec(conn, "ROLLBACK").await;
-        return Err(ImportFailed::Db(e));
+        let stopped = roll_back(conn, gate).await;
+        return Err(if stopped { ImportFailed::Cancelled } else { ImportFailed::Db(e) });
     }
     let mut counts = Counts::default();
     let mut rx = batches(plan);
@@ -1235,19 +1245,19 @@ async fn import_into(
     }
     .await;
     if let Err(failed) = outcome {
-        let _ = exec(conn, "ROLLBACK").await;
-        return Err(if gate.cancelled() { ImportFailed::Cancelled } else { failed });
+        let stopped = roll_back(conn, gate).await;
+        return Err(if stopped { ImportFailed::Cancelled } else { failed });
     }
     for c in sequences {
         if let Some(catch_up) = sequence_catch_up(d, &plan.table, c).map_err(sql_failed)?
             && let Err(e) = exec(conn, &catch_up).await
         {
-            let _ = exec(conn, "ROLLBACK").await;
-            return Err(ImportFailed::Db(e));
+            let stopped = roll_back(conn, gate).await;
+            return Err(if stopped { ImportFailed::Cancelled } else { ImportFailed::Db(e) });
         }
     }
     if !gate.commit() {
-        let _ = exec(conn, "ROLLBACK").await;
+        roll_back(conn, gate).await;
         return Err(ImportFailed::Cancelled);
     }
     progress.set_step(Some(Step::Committing));
