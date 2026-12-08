@@ -1124,7 +1124,7 @@ impl DbeeApp {
             return;
         }
         // A database export that found no tool, or was refused one, keeps its form for REOPEN.
-        let reopen = if command == "database.export" { dialogs::reopen_after(self, job, &result) } else { None };
+        let reopen = if command == "database.export" { dialogs::reopen_after(self, &params, job, &result) } else { None };
         // The pick its dialog's CHANGE or SEARCH AGAIN kept or forgot: the dialog searches again.
         if command == "database.setTool" && dialogs::tool_set(self, job, &result) {
             return;
@@ -1348,7 +1348,8 @@ impl DbeeApp {
                         continue;
                     }
                     // The form a late `toolMissing` or `toolRefused` kept comes back as it was.
-                    let kept = self.view.told_database.take().filter(|f| f.connection() == &data["connection"]);
+                    let own = |f: &crate::database_dialogs::DatabaseForm| data["database"].as_str().is_none_or(|d| d == f.database());
+                    let kept = self.view.told_database.take().filter(|f| f.connection() == &data["connection"] && own(f));
                     let form = kept.unwrap_or_else(|| Box::new(self.database_form(&data)));
                     self.view.tool_search_failed = None;
                     self.view.dialog = Some(Dialog::ExportDatabase(form));

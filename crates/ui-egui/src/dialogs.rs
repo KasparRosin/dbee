@@ -840,9 +840,9 @@ pub(crate) fn tool_set(app: &mut DbeeApp, job: Option<JobId>, result: &Result<Js
 /// Export database's job `job` ended with `result`: a `toolMissing` or `toolRefused` it ended
 /// with (the export looks for its tool inside the job, so these can come late) keeps its form,
 /// with the tool block or the refusal in the tool line's place, for the failure notice's REOPEN:
-/// nothing opens unasked. The connection REOPEN acts on and its params; the form kept for the
-/// job is dropped otherwise.
-pub(crate) fn reopen_after(app: &mut DbeeApp, job: Option<JobId>, result: &Result<Json, EngineError>) -> Option<(ConnectionId, Json)> {
+/// nothing opens unasked. The connection REOPEN acts on and its params, which name the database
+/// the export's `params` named (MySQL, MariaDB); the form kept for the job is dropped otherwise.
+pub(crate) fn reopen_after(app: &mut DbeeApp, params: &Json, job: Option<JobId>, result: &Result<Json, EngineError>) -> Option<(ConnectionId, Json)> {
     let (sent, _) = app.view.sent_database.as_ref()?;
     if job != Some(*sent) {
         return None;
@@ -854,7 +854,7 @@ pub(crate) fn reopen_after(app: &mut DbeeApp, job: Option<JobId>, result: &Resul
         return None;
     }
     app.view.told_database = Some(form);
-    Some((connection, json!({ "dialog": true, "connection": connection.0 })))
+    Some((connection, json!({ "dialog": true, "connection": connection.0, "database": params["database"] })))
 }
 
 /// The URL schemes of `kinds`: `postgres://, postgresql:// or mysql://`.
