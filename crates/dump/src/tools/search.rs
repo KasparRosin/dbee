@@ -503,9 +503,8 @@ const OTHERS_WRITE: u32 = 0o002;
 fn owned_by_another(path: &Path, meta: &std::fs::Metadata, me: Option<u32>) -> Option<String> {
     use std::os::unix::fs::MetadataExt;
     let (owner, me) = (meta.uid(), me?);
-    (owner != 0 && owner != me).then(|| {
-        format!("{} belongs to user id {owner}, not to you or root: to run this tool, choose its folder yourself", path.display())
-    })
+    (owner != 0 && owner != me)
+        .then(|| format!("{} belongs to user id {owner}, not to you or root: to run this tool, choose its folder yourself", path.display()))
 }
 
 /// Why another user could have changed the client plugins a MySQL-family tool at `real` loads

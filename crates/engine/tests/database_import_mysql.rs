@@ -670,10 +670,16 @@ fn a_cancelled_import_whose_database_cannot_be_dropped_names_it() {
     let id = save(&mut s, config, Some(pw()));
     open(&mut s, json!({ "id": id }));
     let path = file(&s, "slow.sql");
-    std::fs::write(&path, mysqldump_file("CREATE TABLE t (a INT);
+    std::fs::write(
+        &path,
+        mysqldump_file(
+            "CREATE TABLE t (a INT);
 INSERT INTO t VALUES (1);
 DO SLEEP(60);
-")).unwrap();
+",
+        ),
+    )
+    .unwrap();
     let job = match s.execute("database.import", json!({ "path": path, "name": new })) {
         Ok(Outcome::Started(job)) => job,
         other => panic!("not started: {other:?}"),

@@ -131,9 +131,8 @@ fn facts_of(read: &Inspected, size: u64, to: Option<&For>, tool: Option<super::T
     // database.
     let named = to.filter(|t| matches!(t.kind, DbKind::MySql | DbKind::MariaDb) && fits(read.kind, t.kind)).and(read.names_database.as_ref());
     // What SQLite's import refuses of a file whatever it holds, said before anything else.
-    let refused = to
-        .filter(|t| t.kind == DbKind::Sqlite)
-        .and_then(|_| super::sqlite_import::refused(read.compressed, read.kind == Kind::SqliteDatabase, size));
+    let refused =
+        to.filter(|t| t.kind == DbKind::Sqlite).and_then(|_| super::sqlite_import::refused(read.compressed, read.kind == Kind::SqliteDatabase, size));
     let fit = !read.empty && refused.is_none() && to.is_none_or(|t| fits(read.kind, t.kind) && rows.is_none()) && named.is_none();
     let (why, what_to_do) = match (to, rows) {
         _ if refused.is_some() => refused.unzip(),
