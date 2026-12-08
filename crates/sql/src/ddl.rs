@@ -113,7 +113,8 @@ fn suggest_one(d: Dialect, guess: &ColumnGuess, key: bool, whole: bool) -> Strin
 /// A number column's type: the engine's exact type when no number is written with an exponent and
 /// the type keeps each as written (PostgreSQL's `numeric` 131,072 digits before the point and
 /// 16,383 after, MySQL's `DECIMAL(65,30)` 35 and 30, SQLite's `NUMERIC` what a double keeps), else
-/// its double when a double keeps each as written; `None` when neither does: then text keeps them.
+/// its double when a double keeps each as written; `None` when neither does, or on MySQL for a
+/// number word (`NaN`, `Infinity`), which its `DOUBLE` refuses: then text keeps them.
 fn number_type(d: Dialect, n: &Digits) -> Option<&'static str> {
     let exact = !n.float
         && match d {
@@ -126,6 +127,7 @@ fn number_type(d: Dialect, n: &Digits) -> Option<&'static str> {
         (Dialect::MySql, true) => Some("DECIMAL(65,30)"),
         (Dialect::Sqlite, true) => Some("NUMERIC"),
         _ if n.past_double => None,
+        (Dialect::MySql, false) if n.word => None,
         (Dialect::Postgres, false) => Some("double precision"),
         (Dialect::MySql, false) => Some("DOUBLE"),
         (Dialect::Sqlite, false) => Some("REAL"),
