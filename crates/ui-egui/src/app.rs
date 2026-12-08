@@ -1777,10 +1777,14 @@ mod tests {
     /// A window over a session with no database (notices need none), its first frame drawn, and
     /// the sender of its control requests.
     fn window() -> (Harness<'static, DbeeApp>, mpsc::Sender<ControlRequest>, dbee_testkit::TempHome) {
+        window_in(egui::vec2(1000.0, 700.0))
+    }
+
+    fn window_in(size: egui::Vec2) -> (Harness<'static, DbeeApp>, mpsc::Sender<ControlRequest>, dbee_testkit::TempHome) {
         let home = temp_home(None, None);
         let session = Session::new(SessionOptions { config_dir: Some(home.home.join("config")), ..SessionOptions::default() }).unwrap();
         let (tx, rx) = mpsc::channel();
-        let mut h = Harness::builder().with_size(egui::vec2(1000.0, 700.0)).build_ui_state(
+        let mut h = Harness::builder().with_size(size).build_ui_state(
             |ui, app: &mut DbeeApp| {
                 if crate::theme::applied(ui.ctx()) {
                     app.ui(ui);
@@ -2034,6 +2038,86 @@ mod tests {
         frame(&mut h);
         assert_eq!(h.state().view.value_wrap, !wrap, "its command ran, once");
         assert_eq!(toasts_shown(&h), ["Copied 2 rows", "Imported 1,204 rows into prices"], "DETAILS leaves it up");
+    }
+
+    /// `key` pressed and let go, and a frame.
+    fn press(h: &mut Harness<'_, DbeeApp>, key: egui::Key) {
+        h.key_press(key);
+        frame(h);
+    }
+
+    /// Whether the widget tagged `id` has the keyboard.
+    fn has_keys(h: &Harness<'_, DbeeApp>, id: &str) -> bool {
+        let tags = h.state().tags.to_json_focused(h.ctx.memory(|m| m.focused()));
+        tags.as_array().is_some_and(|all| all.iter().any(|t| t["id"] == id && t["focused"] == json!(true)))
+    }
+
+    /// Tab until `id` has the keyboard, at most 80 times.
+    fn tab_to(h: &mut Harness<'_, DbeeApp>, id: &str) {
+        for _ in 0..80 {
+            if has_keys(h, id) {
+                return;
+            }
+            press(h, egui::Key::Tab);
+        }
+        panic!("Tab reaches `{id}`");
+    }
+
+    /// The focus line drawn inside the widget tagged `id`: a 1 px stroke in `colour`.
+    fn focus_line_in(h: &Harness<'_, DbeeApp>, id: &str, colour: egui::Color32) -> bool {
+        let Some(at) = h.state().tags.rect(id) else { return false };
+        crate::components::flat(&h.output().shapes).iter().any(|s| {
+            matches!(s, egui::Shape::Rect(r) if r.stroke.color == colour && r.stroke.width == crate::theme::size::FOCUS_LINE_W && at.contains_rect(r.rect))
+        })
+    }
+
+    #[test]
+    fn a_notices_action_details_and_close_work_by_the_keys_alone() {
+        for size in [egui::vec2(1280.0, 800.0), egui::vec2(640.0, 420.0)] {
+            let (mut h, _tx, _home) = window_in(size);
+            let on_ink = crate::theme::tokens(&h.ctx).on_ink;
+            // A success with five warnings stays until closed: its action, then DETAILS, then its close.
+            h.state_mut().post(with_warnings(5).action("Open folder", "ui.toggleValueWrap", json!({})));
+            until_shown(&mut h);
+            tab_to(&mut h, "notice-action");
+            assert!(focus_line_in(&h, "notice-action", on_ink), "{size:?}: the action shows the keyboard on it");
+            press(&mut h, egui::Key::Tab);
+            assert!(has_keys(&h, "notice-details"), "{size:?}: Tab goes on to DETAILS");
+            assert!(focus_line_in(&h, "notice-details", on_ink), "{size:?}: DETAILS shows the keyboard on it");
+            let wrap = h.state().view.value_wrap;
+            press(&mut h, egui::Key::Enter);
+            frame(&mut h);
+            assert_eq!(h.state().view.value_wrap, !wrap, "{size:?}: Enter on DETAILS ran its command");
+            assert_eq!(toasts_shown(&h), ["Imported 1,204 rows into prices"], "{size:?}: DETAILS leaves it up");
+            tab_to(&mut h, "notice-close");
+            assert!(focus_line_in(&h, "notice-close", on_ink), "{size:?}: the close shows the keyboard on it");
+            press(&mut h, egui::Key::Space);
+            frame(&mut h);
+            assert!(h.state().view.notices.is_empty(), "{size:?}: Space on the close closed it");
+            // A timed notice keeps its time while the keyboard is on it; Enter runs its action.
+            h.state_mut().post(with_action("Exported 3 rows"));
+            until_shown(&mut h);
+            tab_to(&mut h, "notice-action");
+            let now = h.ctx.input(|i| i.time);
+            h.input_mut().time = Some(now + 60.0);
+            for _ in 0..3 {
+                frame(&mut h);
+            }
+            assert_eq!(toasts_shown(&h), ["Exported 3 rows"], "{size:?}: held while the keyboard is on it");
+            let wrap = h.state().view.value_wrap;
+            press(&mut h, egui::Key::Enter);
+            frame(&mut h);
+            assert_eq!(h.state().view.value_wrap, !wrap, "{size:?}: Enter on the action ran its command");
+            assert!(h.state().view.notices.is_empty(), "{size:?}: and closed it");
+            // Escape closes the newest notice that stays, with nothing else taking the key.
+            h.state_mut().post(Notice::new(Kind::Error, "The export failed.").stays());
+            h.state_mut().post(Notice::new(Kind::Error, "The second export failed.").stays());
+            h.state_mut().notice(Kind::Success, "Copied 2 rows");
+            until_shown(&mut h);
+            press(&mut h, egui::Key::Escape);
+            frame(&mut h);
+            assert_eq!(toasts_shown(&h), ["The export failed.", "Copied 2 rows"], "{size:?}: Escape closed the newest that stays");
+        }
     }
 
     /// The text each toast's tag says, the oldest first (`notice`, `notice-2`, `notice-3`).
