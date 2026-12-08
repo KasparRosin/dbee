@@ -756,129 +756,6 @@ async fn attempt(conn: &Arc<dyn Connection>, guarded: bool, insert: String, limi
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use dbee_core::{Generated, TypeClass};
-
-    /// Times the split of batches of 1,000 rows whose keys the table all holds, as a re-import with
-    /// UPDATE has them: `cargo test -p dbee-transfer --lib -- --ignored --nocapture split_time`.
-    #[test]
-    #[ignore = "a timing, run by hand"]
-    fn split_time() {
-        let keys: Vec<Row> = (0..1000).map(|i| vec![Some(format!("key-{i}")), Some(i.to_string())]).collect();
-        let found: Vec<(usize, Row)> = keys.iter().cloned().enumerate().collect();
-        let batches = 20u32;
-        let started = std::time::Instant::now();
-        let mut updating = 0;
-        for _ in 0..batches {
-            updating += split(&keys, &found, true).updating.len();
-        }
-        let each = started.elapsed() / batches;
-        println!("split_time: {each:?} a batch of 1,000 held keys, so about {:?} for 1,000,000 rows ({updating} updating)", each * 1000);
-    }
-
-    /// A reader that stops before the end of the file (its thread died) fails the import: what it
-    /// read is not taken for the whole file.
-    #[test]
-    fn a_reader_that_stops_before_the_end_of_the_file_fails_the_import() {
-        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
-        rt.block_on(async {
-            let (tx, mut rx) = tokio::sync::mpsc::channel(2);
-            assert!(tx.send(Ok(ReaderMessage::Batch(Batch { rows: vec![(1, 2, vec![Some("a".into())])] }))).await.is_ok());
-            drop(tx);
-            assert!(matches!(next_batch(&mut rx).await, Ok(Some(_))));
-            assert!(next_batch(&mut rx).await.is_err(), "a reader that stopped was read as the end of the file");
-            let (tx, mut rx) = tokio::sync::mpsc::channel(2);
-            assert!(tx.send(Ok(ReaderMessage::End)).await.is_ok());
-            assert!(matches!(next_batch(&mut rx).await, Ok(None)));
-        });
-    }
-
-    fn col(name: &str, not_null: bool, generated: Generated) -> ColumnInfo {
-        ColumnInfo {
-            name: name.into(),
-            type_sql: "text".into(),
-            base_type: "text".into(),
-            class: TypeClass::Text,
-            not_null,
-            has_default: false,
-            generated,
-            hidden: false,
-            type_label: String::new(),
-            operators: dbee_core::Operators::Unnamed,
-        }
-    }
-
-    /// A date the chosen order does not read is refused with its record and line.
-    #[test]
-    fn a_date_the_order_does_not_read_names_its_line() {
-        let mut made = col("made", false, Generated::No);
-        made.class = TypeClass::DateTime;
-        let rows = vec![(1, 2, vec![RawValue::Text("01.02.2026".into())]), (2, 4, vec![RawValue::Text("05/06/26".into())])];
-        let read_as = ReadAs { decimal: dbee_core::formats::convert::Decimal::Point, dates: dbee_core::formats::convert::DateOrder::Dmy };
-        let (values, problems) = converted(&rows, &[(&made, 0)], read_as, false);
-        assert_eq!(values.first(), Some(&vec![Some("2026-02-01".to_owned())]));
-        assert_eq!(problems.iter().map(|p| (p.row, p.line, p.column.as_str())).collect::<Vec<_>>(), [(2, Some(4), "made")], "{problems:?}");
-    }
-
-    fn names(v: &[&str]) -> Vec<String> {
-        v.iter().map(|s| (*s).to_owned()).collect()
-    }
-
-    #[test]
-    fn matching_by_name_then_by_hand() {
-        let table = [col("Id", true, Generated::No), col("note", false, Generated::No), col("total", false, Generated::Expression)];
-        let file = names(&["id", "note", "total", "extra"]);
-        let m = match_columns(&file, &table, &[], true).unwrap();
-        assert_eq!(m.by_name, vec![("Id".into(), Some(0)), ("note".into(), Some(1)), ("total".into(), None)]);
-        assert_eq!((m.unused, m.needs_value), (vec![2, 3], Vec::<String>::new()));
-        // Case counts where the engine's names keep it.
-        let m = match_columns(&file, &table, &[], false).unwrap();
-        assert_eq!(m.needs_value, vec!["Id".to_string()]);
-        // One file column feeds two table columns; a column may take its default.
-        let given = [("note".to_string(), Source::Name("extra".into())), ("Id".to_string(), Source::Index(3))];
-        let m = match_columns(&file, &table, &given, true).unwrap();
-        assert_eq!(m.applied, vec![("Id".into(), Some(3)), ("note".into(), Some(3)), ("total".into(), None)]);
-        assert_eq!(m.unused, vec![0, 1, 2]);
-        let m = match_columns(&file, &table, &[("Id".to_string(), Source::Default)], true).unwrap();
-        assert_eq!(m.needs_value, vec!["Id".to_string()]);
-    }
-
-    /// A name the file has twice matches neither of its columns by name: which one the table
-    /// column takes is the caller's choice.
-    #[test]
-    fn a_name_the_file_has_twice_matches_neither_column() {
-        let table = [col("id", false, Generated::No), col("note", false, Generated::No)];
-        let file = names(&["id", "note", "Note"]);
-        let m = match_columns(&file, &table, &[], true).unwrap();
-        assert_eq!((m.by_name, m.unused), (vec![("id".into(), Some(0)), ("note".into(), None)], vec![1, 2]));
-        let m = match_columns(&file, &table, &[("note".to_string(), Source::Index(2))], true).unwrap();
-        assert_eq!((m.applied.get(1).cloned(), m.unused), (Some(("note".into(), Some(2))), vec![1]));
-        // Where case counts, `note` and `Note` are two names.
-        let m = match_columns(&file, &table, &[], false).unwrap();
-        assert_eq!(m.by_name.get(1).cloned(), Some(("note".into(), Some(1))));
-        assert!(m.twice_in_file.is_empty());
-        assert_eq!(match_columns(&file, &table, &[], true).unwrap().twice_in_file, ["note"]);
-    }
-
-    #[test]
-    fn each_refusal_names_its_column_and_why() {
-        let table = [col("a", false, Generated::No), col("g", false, Generated::Expression)];
-        let file = names(&["a", "b", "b"]);
-        for (given, column, why) in [
-            (vec![("x".to_string(), Source::Default)], "x", "noSuchColumn"),
-            (vec![("a".to_string(), Source::Default), ("a".to_string(), Source::Index(0))], "a", "twice"),
-            (vec![("a".to_string(), Source::Name("c".into()))], "a", "noSuchFileColumn"),
-            (vec![("a".to_string(), Source::Index(3))], "a", "noSuchFileColumn"),
-            (vec![("a".to_string(), Source::Name("b".into()))], "a", "ambiguousFileColumn"),
-            (vec![("g".to_string(), Source::Index(0))], "g", "generated"),
-        ] {
-            assert_eq!(match_columns(&file, &table, &given, false), Err(BadMapping { column: column.into(), why }), "{why}");
-        }
-    }
-}
-
 // ---- the import --------------------------------------------------------------------------------
 
 /// What a row whose key the table holds already does.
@@ -1608,4 +1485,127 @@ async fn probe(conn: &Arc<dyn Connection>, plan: &ImportPlan, columns: &[&Column
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dbee_core::{Generated, TypeClass};
+
+    /// Times the split of batches of 1,000 rows whose keys the table all holds, as a re-import with
+    /// UPDATE has them: `cargo test -p dbee-transfer --lib -- --ignored --nocapture split_time`.
+    #[test]
+    #[ignore = "a timing, run by hand"]
+    fn split_time() {
+        let keys: Vec<Row> = (0..1000).map(|i| vec![Some(format!("key-{i}")), Some(i.to_string())]).collect();
+        let found: Vec<(usize, Row)> = keys.iter().cloned().enumerate().collect();
+        let batches = 20u32;
+        let started = std::time::Instant::now();
+        let mut updating = 0;
+        for _ in 0..batches {
+            updating += split(&keys, &found, true).updating.len();
+        }
+        let each = started.elapsed() / batches;
+        println!("split_time: {each:?} a batch of 1,000 held keys, so about {:?} for 1,000,000 rows ({updating} updating)", each * 1000);
+    }
+
+    /// A reader that stops before the end of the file (its thread died) fails the import: what it
+    /// read is not taken for the whole file.
+    #[test]
+    fn a_reader_that_stops_before_the_end_of_the_file_fails_the_import() {
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        rt.block_on(async {
+            let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+            assert!(tx.send(Ok(ReaderMessage::Batch(Batch { rows: vec![(1, 2, vec![Some("a".into())])] }))).await.is_ok());
+            drop(tx);
+            assert!(matches!(next_batch(&mut rx).await, Ok(Some(_))));
+            assert!(next_batch(&mut rx).await.is_err(), "a reader that stopped was read as the end of the file");
+            let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+            assert!(tx.send(Ok(ReaderMessage::End)).await.is_ok());
+            assert!(matches!(next_batch(&mut rx).await, Ok(None)));
+        });
+    }
+
+    fn col(name: &str, not_null: bool, generated: Generated) -> ColumnInfo {
+        ColumnInfo {
+            name: name.into(),
+            type_sql: "text".into(),
+            base_type: "text".into(),
+            class: TypeClass::Text,
+            not_null,
+            has_default: false,
+            generated,
+            hidden: false,
+            type_label: String::new(),
+            operators: dbee_core::Operators::Unnamed,
+        }
+    }
+
+    /// A date the chosen order does not read is refused with its record and line.
+    #[test]
+    fn a_date_the_order_does_not_read_names_its_line() {
+        let mut made = col("made", false, Generated::No);
+        made.class = TypeClass::DateTime;
+        let rows = vec![(1, 2, vec![RawValue::Text("01.02.2026".into())]), (2, 4, vec![RawValue::Text("05/06/26".into())])];
+        let read_as = ReadAs { decimal: dbee_core::formats::convert::Decimal::Point, dates: dbee_core::formats::convert::DateOrder::Dmy };
+        let (values, problems) = converted(&rows, &[(&made, 0)], read_as, false);
+        assert_eq!(values.first(), Some(&vec![Some("2026-02-01".to_owned())]));
+        assert_eq!(problems.iter().map(|p| (p.row, p.line, p.column.as_str())).collect::<Vec<_>>(), [(2, Some(4), "made")], "{problems:?}");
+    }
+
+    fn names(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn matching_by_name_then_by_hand() {
+        let table = [col("Id", true, Generated::No), col("note", false, Generated::No), col("total", false, Generated::Expression)];
+        let file = names(&["id", "note", "total", "extra"]);
+        let m = match_columns(&file, &table, &[], true).unwrap();
+        assert_eq!(m.by_name, vec![("Id".into(), Some(0)), ("note".into(), Some(1)), ("total".into(), None)]);
+        assert_eq!((m.unused, m.needs_value), (vec![2, 3], Vec::<String>::new()));
+        // Case counts where the engine's names keep it.
+        let m = match_columns(&file, &table, &[], false).unwrap();
+        assert_eq!(m.needs_value, vec!["Id".to_string()]);
+        // One file column feeds two table columns; a column may take its default.
+        let given = [("note".to_string(), Source::Name("extra".into())), ("Id".to_string(), Source::Index(3))];
+        let m = match_columns(&file, &table, &given, true).unwrap();
+        assert_eq!(m.applied, vec![("Id".into(), Some(3)), ("note".into(), Some(3)), ("total".into(), None)]);
+        assert_eq!(m.unused, vec![0, 1, 2]);
+        let m = match_columns(&file, &table, &[("Id".to_string(), Source::Default)], true).unwrap();
+        assert_eq!(m.needs_value, vec!["Id".to_string()]);
+    }
+
+    /// A name the file has twice matches neither of its columns by name: which one the table
+    /// column takes is the caller's choice.
+    #[test]
+    fn a_name_the_file_has_twice_matches_neither_column() {
+        let table = [col("id", false, Generated::No), col("note", false, Generated::No)];
+        let file = names(&["id", "note", "Note"]);
+        let m = match_columns(&file, &table, &[], true).unwrap();
+        assert_eq!((m.by_name, m.unused), (vec![("id".into(), Some(0)), ("note".into(), None)], vec![1, 2]));
+        let m = match_columns(&file, &table, &[("note".to_string(), Source::Index(2))], true).unwrap();
+        assert_eq!((m.applied.get(1).cloned(), m.unused), (Some(("note".into(), Some(2))), vec![1]));
+        // Where case counts, `note` and `Note` are two names.
+        let m = match_columns(&file, &table, &[], false).unwrap();
+        assert_eq!(m.by_name.get(1).cloned(), Some(("note".into(), Some(1))));
+        assert!(m.twice_in_file.is_empty());
+        assert_eq!(match_columns(&file, &table, &[], true).unwrap().twice_in_file, ["note"]);
+    }
+
+    #[test]
+    fn each_refusal_names_its_column_and_why() {
+        let table = [col("a", false, Generated::No), col("g", false, Generated::Expression)];
+        let file = names(&["a", "b", "b"]);
+        for (given, column, why) in [
+            (vec![("x".to_string(), Source::Default)], "x", "noSuchColumn"),
+            (vec![("a".to_string(), Source::Default), ("a".to_string(), Source::Index(0))], "a", "twice"),
+            (vec![("a".to_string(), Source::Name("c".into()))], "a", "noSuchFileColumn"),
+            (vec![("a".to_string(), Source::Index(3))], "a", "noSuchFileColumn"),
+            (vec![("a".to_string(), Source::Name("b".into()))], "a", "ambiguousFileColumn"),
+            (vec![("g".to_string(), Source::Index(0))], "g", "generated"),
+        ] {
+            assert_eq!(match_columns(&file, &table, &given, false), Err(BadMapping { column: column.into(), why }), "{why}");
+        }
+    }
 }
