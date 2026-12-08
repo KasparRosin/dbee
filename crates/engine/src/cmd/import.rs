@@ -1929,7 +1929,11 @@ mod job_tests {
         let e = job(&conn, &path, &stop).unwrap_err();
         assert_eq!(e.data()["outcome"], "rolledBack", "{e} {}", e.data());
         let conn =
-            Script::new(Dialect::Postgres, &stop, |sql| if sql.starts_with("INSERT") { Answer::Fails(DbError::ConnectionLost) } else { Answer::Done });
+            Script::new(
+                Dialect::Postgres,
+                &stop,
+                |sql| if sql.starts_with("INSERT") { Answer::Fails(DbError::ConnectionLost) } else { Answer::Done },
+            );
         let e = job(&conn, &path, &stop).unwrap_err();
         assert_eq!(e.data()["outcome"], "rolledBack", "{e} {}", e.data());
     }
