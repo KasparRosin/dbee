@@ -369,6 +369,24 @@ fn differs_items_are_code_and_message() {
     });
 }
 
+/// SQLite: a new connection lacks what a statement set on the tab's session (a PRAGMA such as
+/// `case_sensitive_like`, which cannot be read back), and dbee copies none of it. A result made
+/// after such a statement says some settings are unknown; one on a session that only read says
+/// nothing.
+#[test]
+fn a_moved_sqlite_session_says_its_settings_are_unknown() {
+    common::for_sqlite(|t, s| {
+        query(s, &big(t, "id", 10_001));
+        assert_eq!(dialog(s, 0)["differs"], json!([]));
+        again(s, "PRAGMA case_sensitive_like = ON");
+        again(s, &big(t, "id", 10_001));
+        let d = dialog(s, 0);
+        assert_eq!(d["rerun"], json!(true), "{d}");
+        let codes: Vec<&str> = d["differs"].as_array().unwrap().iter().map(|i| i["code"].as_str().unwrap()).collect();
+        assert_eq!(codes, ["sessionSettingsUnknown"], "{d}");
+    });
+}
+
 /// While the tab's query connection runs another tab's statement, the settings cannot be read:
 /// the result is not run again, and only the rows shown can be written.
 #[test]

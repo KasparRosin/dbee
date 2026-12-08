@@ -504,6 +504,14 @@ mod tests {
             assert_eq!(verdict(Dialect::MySql, sql), ChangesData, "{sql}");
             assert_eq!(verdict(Dialect::Postgres, sql), Reads, "{sql}");
         }
+        // pg_stat_statements' reset; MariaDB's sequences, which no transaction takes back.
+        assert_eq!(verdict(Dialect::Postgres, "SELECT pg_stat_statements_reset()"), ChangesData);
+        for sql in ["SELECT NEXTVAL(s)", "SELECT setval(s, 10)", "SELECT NEXT VALUE FOR s", "SELECT 1, next value for s"] {
+            assert_eq!(verdict(Dialect::MySql, sql), ChangesData, "{sql}");
+        }
+        for sql in ["SELECT LASTVAL(s)", "SELECT PREVIOUS VALUE FOR s", "SELECT next, value FROM t"] {
+            assert_eq!(verdict(Dialect::MySql, sql), Reads, "{sql}");
+        }
     }
 
     #[test]
@@ -534,6 +542,16 @@ mod tests {
                    WHERE x IN (SELECT 1 FROM generate_series(1, 2) g, \"Quoted\")";
         assert_eq!(tables_named(d, sql), ["tmp_totals", "other", "Quoted"]);
         assert!(tables_named(d, "SELECT 1").is_empty());
+        // A subquery's WHERE ends its own FROM list, not the one around it.
+        assert_eq!(tables_named(d, "SELECT * FROM (SELECT * FROM o WHERE x > 1) a, tmp"), ["o", "tmp"]);
+        assert_eq!(tables_named(d, "SELECT * FROM t WHERE a IN (SELECT b FROM u WHERE c) AND d"), ["t", "u"]);
+        assert_eq!(tables_named(d, "TABLE tmp"), ["tmp"]);
+        assert_eq!(tables_named(d, "SELECT 1 UNION ALL TABLE tmp"), ["tmp"]);
+        assert_eq!(tables_named(d, "WITH w AS (SELECT 1) TABLE tmp"), ["tmp"]);
+        let my = Dialect::MySql;
+        assert_eq!(tables_named(my, "SELECT * FROM a STRAIGHT_JOIN tmp ON a.id = tmp.id"), ["a", "tmp"]);
+        assert_eq!(tables_named(my, "SELECT STRAIGHT_JOIN id FROM a"), ["a"]);
+        assert!(tables_named(my, "SHOW TABLE STATUS").is_empty());
         assert_eq!(begin_read_only(Dialect::MySql), "START TRANSACTION READ ONLY");
     }
 

@@ -1855,6 +1855,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use dbee_core::{Catalog, RelKind, SchemaInfo, TableInfo};
+    use dbee_driver::Connection as _;
 
     use super::*;
     use crate::transfers::{Transfer, TransferKind};
@@ -2135,5 +2136,154 @@ mod tests {
         let open = std::future::pending();
         drop(export_several(open, job, first, Arc::new(Stop::default()), Arc::new(Progress::new(None, None, Some(1)))));
         assert!(!folder.exists());
+    }
+
+    /// A connection that answers from a script: a statement's rows by how its text starts (none
+    /// when no line of the script matches), after `delay`; a stream of one row; the setting named
+    /// `refused` refused. The cancel requests sent to it are counted.
+    struct Scripted {
+        quick: crate::turns::tests::Quick,
+        dialect: dbee_sql::Dialect,
+        delay: Duration,
+        answers: Vec<(&'static str, Vec<Vec<Option<String>>>)>,
+        refused: &'static str,
+    }
+
+    impl Scripted {
+        fn new(dialect: dbee_sql::Dialect) -> Scripted {
+            Scripted { quick: Default::default(), dialect, delay: Duration::ZERO, answers: Vec::new(), refused: "" }
+        }
+    }
+
+    impl dbee_driver::Connection for Scripted {
+        fn info(&self) -> &dbee_driver::ServerInfo {
+            self.quick.info()
+        }
+        fn dialect(&self) -> dbee_sql::Dialect {
+            self.dialect
+        }
+        fn is_closed(&self) -> bool {
+            false
+        }
+        fn canceller(&self) -> Arc<dyn dbee_driver::Cancel> {
+            self.quick.canceller()
+        }
+        fn run<'a>(&'a self, sql: &'a str, _: dbee_driver::Limits) -> dbee_driver::DbFuture<'a, dbee_core::ResultSet> {
+            Box::pin(async move {
+                tokio::time::sleep(self.delay).await;
+                let rows = self.answers.iter().find(|(start, _)| sql.starts_with(start)).map(|(_, rows)| rows.clone()).unwrap_or_default();
+                Ok(dbee_core::ResultSet { rows, complete: true, ..Default::default() })
+            })
+        }
+        fn run_untyped<'a>(&'a self, sql: &'a str, limits: dbee_driver::Limits) -> dbee_driver::DbFuture<'a, dbee_core::ResultSet> {
+            self.run(sql, limits)
+        }
+        fn scalar_u64<'a>(&'a self, sql: &'a str) -> dbee_driver::DbFuture<'a, u64> {
+            self.quick.scalar_u64(sql)
+        }
+        fn load_catalog(&self) -> dbee_driver::DbFuture<'_, Catalog> {
+            self.quick.load_catalog()
+        }
+        fn apply<'a>(
+            &'a self,
+            statements: &'a [String],
+            gate: &'a dbee_driver::ApplyGate,
+        ) -> dbee_driver::BoxFuture<'a, Result<u64, dbee_driver::ApplyError>> {
+            self.quick.apply(statements, gate)
+        }
+        fn stream<'a>(&'a self, _: &'a str, out: RowsOut) -> dbee_driver::DbFuture<'a, StreamEnd> {
+            Box::pin(async move {
+                out.send(RowsMsg::Columns(vec![dbee_core::Column::untyped("n")])).await?;
+                out.send(RowsMsg::Batch(vec![vec![Some("1".into())]])).await?;
+                Ok(StreamEnd { rows: 1 })
+            })
+        }
+        fn set_setting<'a>(&'a self, name: &'a str, _: &'a str) -> dbee_driver::DbFuture<'a, ()> {
+            Box::pin(async move { if name == self.refused { Err(DbError::Other("permission denied".into())) } else { Ok(()) } })
+        }
+        fn transaction(&self) -> dbee_driver::BoxFuture<'_, dbee_driver::TransactionState> {
+            self.quick.transaction()
+        }
+        fn close(&self) -> dbee_driver::BoxFuture<'_, ()> {
+            self.quick.close()
+        }
+    }
+
+    /// A part file `name` in a folder of its own, and the folder.
+    fn part_in_own_folder(name: &str) -> (PathBuf, PartFile) {
+        let folder = std::env::temp_dir().join(dbee_testkit::unique("export_part"));
+        std::fs::create_dir(&folder).unwrap();
+        let part = PartFile::create(&folder.join(name), false, None).unwrap();
+        (folder, part)
+    }
+
+    /// A held MySQL result's SQL file reads the zone and the result's local times on the tab's own
+    /// session, where the user's next statement may run: a stop sends that session no cancel
+    /// request, and ends the export between reads.
+    #[test]
+    fn a_stopped_held_export_sends_the_tabs_session_no_cancel() {
+        let zone = vec![vec![Some("+02:00".to_owned())]];
+        let tab = Arc::new(Scripted {
+            delay: Duration::from_millis(200),
+            answers: vec![("SELECT @@session.time_zone", zone)],
+            ..Scripted::new(dbee_sql::Dialect::MySql)
+        });
+        let at = dbee_core::Column { base_type: "timestamp".into(), ..dbee_core::Column::untyped("at") };
+        let result = dbee_core::ResultSet { columns: vec![at], rows: vec![vec![Some("2025-10-26 02:30:00".into())]], complete: true, ..Default::default() };
+        let conn: Arc<dyn dbee_driver::Connection> = Arc::clone(&tab) as Arc<dyn dbee_driver::Connection>;
+        let held = Held { result: Arc::new(result), order: None, literals: None, zone: Some(Ok(conn)) };
+        let (folder, part) = part_in_own_folder("t.sql");
+        let format = Format::Sql { dialect: dbee_sql::Dialect::MySql, table: "t".into(), columns: Vec::new(), literals: false, head: String::new() };
+        let stop = Arc::new(Stop::default());
+        let progress = Arc::new(Progress::new(None, None, None));
+        let ended = runtime().block_on(async {
+            let stopping = async {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                stop.stop();
+            };
+            tokio::join!(export_held(held, "all", part, format, Arc::clone(&stop), progress), stopping).0
+        });
+        let left: Vec<_> = std::fs::read_dir(&folder).unwrap().flatten().map(|e| e.file_name()).collect();
+        let _ = std::fs::remove_dir_all(&folder);
+        match ended {
+            Err(e) => assert_eq!(e.code(), "cancelled", "{e}"),
+            Ok(done) => panic!("not stopped: {done}"),
+        }
+        assert_eq!(tab.quick.cancels(), 0, "a cancel request on the tab's session stops whatever runs there");
+        assert!(left.is_empty(), "{left:?}");
+    }
+
+    /// A re-run whose copy of the tab's `search_path` fails does not run: it would read the tables
+    /// of other schemas. Nothing is written.
+    #[test]
+    fn a_rerun_whose_search_path_is_not_copied_fails() {
+        let pg = dbee_sql::Dialect::Postgres;
+        let reads_as = ("SELECT current_user", vec![vec![Some("dbee".to_owned()), Some("dbee".to_owned())]]);
+        let path = vec![vec![Some("search_path".to_owned()), Some("other, public".to_owned())]];
+        let tab = Scripted { answers: vec![("SELECT name, setting FROM pg_settings", path), reads_as.clone()], ..Scripted::new(pg) };
+        let side = Scripted { answers: vec![reads_as], refused: "search_path", ..Scripted::new(pg) };
+        let job = Rerun {
+            statement: "SELECT 1".into(),
+            dialect: pg,
+            query: Arc::new(tab),
+            settings: Settings::Postgres,
+            variables: Vec::new(),
+            database: None,
+            read_only: false,
+            shown: 3,
+            timestamps: Vec::new(),
+        };
+        let open = async move { Ok::<_, crate::transfers::side::SideError>(Arc::new(side) as Arc<dyn dbee_driver::Connection>) };
+        let (folder, part) = part_in_own_folder("t.csv");
+        let stop = Arc::new(Stop::default());
+        let progress = Arc::new(Progress::new(None, None, None));
+        let ended = runtime().block_on(export_rerun(open, job, part, Format::Csv(CsvOptions::default()), stop, progress));
+        let left: Vec<_> = std::fs::read_dir(&folder).unwrap().flatten().map(|e| e.file_name()).collect();
+        let _ = std::fs::remove_dir_all(&folder);
+        match ended {
+            Err(e) => assert!(e.to_string().contains("search_path") && e.to_string().contains("3 rows shown"), "{e}"),
+            Ok(done) => panic!("ran without the tab's search_path: {done}"),
+        }
+        assert!(left.is_empty(), "{left:?}");
     }
 }
