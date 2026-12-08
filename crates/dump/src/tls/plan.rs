@@ -161,7 +161,8 @@ pub enum TlsRefusal {
     /// connection kept none.
     NoFingerprint,
     /// MariaDB's tool would be given the certificate the browse connection accepted, and is older
-    /// than 11.4, the first with `--ssl-fp`.
+    /// than 11.4, the first with `--ssl-fp`. Only the cells that need the fingerprint: an older
+    /// tool runs every other.
     FingerprintNeedsNewerTool,
 }
 
@@ -198,7 +199,9 @@ impl TlsRefusal {
                 "Set a CA file in the connection's settings; for a certificate from a public CA, the system's bundle, such as /etc/ssl/certs/ca-certificates.crt."
             }
             TlsRefusal::NoFingerprint => "Connect again, then export.",
-            TlsRefusal::FingerprintNeedsNewerTool => "Install the MariaDB 11.4 or newer client tools.",
+            TlsRefusal::FingerprintNeedsNewerTool => {
+                "Install the MariaDB 11.4 or newer client tools; or, for a connection without SSH, set SSL mode to verify-full with a CA file; or set SSL mode to require, which checks no certificate."
+            }
         }
     }
 
@@ -507,8 +510,13 @@ mod tests {
         for mode in [Disable, Prefer, Require] {
             assert_eq!(at(2, mode, false, None), Ok(()), "{mode:?}");
         }
+        // An older tool runs what its own options can do: verify-full directly with a CA file
+        // checks chain and name together.
         let direct = TlsInput { tool: Version { major: 10, minor: 11, patch: 8 }, ..input(Mariadb, 10, VerifyFull, true, true, Direct) };
-        assert!(tls_plan(&direct).is_ok());
+        assert_eq!(my_of(&direct), says(&["--ssl", "--ssl-verify-server-cert", "--ssl-ca=/ca.pem"], None));
+        // The refusal says what to do: a newer client, or a mode an older one can run.
+        let what = TlsRefusal::FingerprintNeedsNewerTool.what_to_do();
+        assert!(what.contains("11.4") && what.contains("verify-full with a CA file") && what.contains("require"), "{what}");
     }
 
     /// The mappings measured to end up plain against a server without TLS are never produced, and
