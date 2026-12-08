@@ -833,32 +833,20 @@ fn import_dialog_of(s: &mut TestSession) -> Json {
     }
 }
 
+/// An import makes a new database, so neither an open transaction nor a staged edit stands in its
+/// way: the dialog's data names the connection, its database and the folder, and nothing else.
 #[test]
-fn import_dialog_says_why_replace_cannot_start() {
-    require_testdb!();
-    let mut s = common::connected();
-    assert_eq!(import_dialog_of(&mut s)["replaceRefused"], Json::Null);
-    common::run(&mut s, "tab.newQuery", json!({ "text": "BEGIN" }));
-    common::run(&mut s, "query.run", json!({}));
-    let data = import_dialog_of(&mut s);
-    assert_eq!(data["replaceRefused"]["code"], "openTransaction", "{data}");
-    assert!(data["replaceRefused"]["message"].as_str().is_some_and(|m| m.contains("Commit or roll it back")), "{data}");
-    common::run(&mut s, "query.setText", json!({ "text": "ROLLBACK" }));
-    common::run(&mut s, "query.run", json!({}));
-    assert_eq!(import_dialog_of(&mut s)["replaceRefused"], Json::Null);
-}
-
-/// A change staged in a table tab and not applied: REPLACE would lose it. Nothing is applied.
-#[test]
-fn import_dialog_names_staged_edits() {
+fn import_dialog_opens_whatever_the_open_database_holds() {
     require_testdb!();
     let mut s = common::connected();
     common::open_table(&mut s, "shop", "customers");
-    assert_eq!(import_dialog_of(&mut s)["replaceRefused"], Json::Null);
     common::set_cell(&mut s, 0, "note", "staged by a test, never applied");
+    common::run(&mut s, "tab.newQuery", json!({ "text": "BEGIN" }));
+    common::run(&mut s, "query.run", json!({}));
     let data = import_dialog_of(&mut s);
-    assert_eq!(data["replaceRefused"]["code"], "stagedEdits", "{data}");
-    assert!(data["replaceRefused"]["message"].as_str().is_some_and(|m| m.starts_with("A table tab has changes not applied")), "{data}");
-    common::run(&mut s, "edit.reset", json!({}));
-    assert_eq!(import_dialog_of(&mut s)["replaceRefused"], Json::Null);
+    let mut keys: Vec<&str> = data.as_object().map(|o| o.keys().map(String::as_str).collect()).unwrap_or_default();
+    keys.sort_unstable();
+    assert_eq!(keys, ["connection", "database", "folder"], "{data}");
+    common::run(&mut s, "query.setText", json!({ "text": "ROLLBACK" }));
+    common::run(&mut s, "query.run", json!({}));
 }

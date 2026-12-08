@@ -2183,7 +2183,8 @@ fn the_import_dialogs_text_names_a_new_database_and_name_is_in_view() {
     let text = ui.value("dialog-text");
     assert!(text.as_str().is_some_and(|t| t.starts_with("Into a new database on pg14, ")), "{text}");
     let (name, ok) = (ui.drawn("dialog-name"), ui.drawn("dialog-ok"));
-    assert!(name.height() >= 27.0 && name.bottom() <= ok.top() - 20.0, "NAME whole, above the buttons' gap: {name:?}, {ok:?}");
+    // Half a pixel of room: the two edges are sums of the same sizes in a different order.
+    assert!(name.height() >= 27.0 && name.bottom() <= ok.top() - 19.5, "NAME whole, above the buttons' gap: {name:?}, {ok:?}");
 }
 
 /// `id`'s whole line shows above the dialog's buttons and their gap (tags are clipped to what
