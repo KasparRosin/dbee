@@ -1676,6 +1676,16 @@ async fn export_rerun(
             Ok(()) => {}
             Err(e) if name.starts_with('@') => return Err(db_failed(&e)),
             Err(DbError::Cancelled) => return Err(cancelled()),
+            // Without the tab's search_path the statement's names may be other schemas' tables.
+            Err(e) if name.eq_ignore_ascii_case("search_path") => {
+                let message = format!(
+                    "The query could not run again: dbee could not copy this tab's search_path ({}), and without it the statement \
+                     may read other tables. The {} rows shown can still be exported.",
+                    e.to_string().trim_end_matches('.'),
+                    job.shown
+                );
+                return Err(db_failed(&DbError::Other(message)));
+            }
             Err(e) => warnings.push(Warning {
                 code: WarningCode::SettingNotCopied,
                 message: format!("The setting {name} was not copied: {e}"),
