@@ -1,5 +1,7 @@
-//! The import page: the tab File ▸ Import into Table… and the tree's
-//! Import… open, read through the armed `import.preview` and its canned draft.
+//! The import page: the tab File ▸ Import into Table… and the tree's Import… open, read from
+//! files the tests write into the window's home, into tables of their own in pg14's `scratch`
+//! (each dropped at the end, also when an assertion fails). A run is held where a test looks at
+//! it by a lock a session of the test's own takes on the table, or by a gate on its COMMIT.
 
 mod common;
 
@@ -7,6 +9,11 @@ use common::Ui;
 use serde_json::json;
 
 type Json = serde_json::Value;
+
+/// The size most tests draw the window at.
+const SIZE: egui::Vec2 = egui::vec2(1400.0, 900.0);
+/// The smallest window the page is laid out for.
+const SMALL: egui::Vec2 = egui::vec2(640.0, 420.0);
 
 /// pg14 with `shop.orders` open in a table tab.
 fn on_orders(db: &dbee_testkit::TestDb) -> Ui {
@@ -42,23 +49,117 @@ fn enabled(ui: &mut Ui, id: &str) -> bool {
     ui.tag(id).is_some_and(|t| t.get("enabled") != Some(&json!(false)))
 }
 
-/// The import page on `shop.orders` with a file read through the armed preview `preview`.
-fn page_with(db: &dbee_testkit::TestDb, preview: Json) -> Ui {
-    let mut ui = on_orders(db);
-    ui.execute("test.fakeTransfer", json!({ "preview": preview }));
-    file_menu(&mut ui, "table.import");
-    ui.until("the import page", |ui| ui.tag("import-file").is_some());
-    let path = ui.home.home.join("prices.csv");
-    std::fs::write(&path, "id;product;price;valid_from;note\n1;Coffee;3,50;01.03.2026;house blend\n").unwrap();
+// ---- Tables, files and held runs ----------------------------------------------------------------
+
+/// `currency` with a default: a file without it can be imported.
+const DEFAULTED: &str = "char(3) NOT NULL DEFAULT 'EUR'";
+/// `currency` NOT NULL without a default: a file without it can't be imported.
+const NEEDS_VALUE: &str = "char(3) NOT NULL";
+
+/// `scratch.<unique>` on pg14 for a price list: `id` the key, `product` text, `price` a
+/// two-place decimal, `valid_from` a date, `currency` of the type `currency` says; holding the one
+/// row `2, Old, 1.00, 2020-01-01, EUR`.
+fn prices_table(db: &dbee_testkit::TestDb, currency: &str) -> common::Scratch {
+    common::Scratch::new(db, "imp_page", |t| {
+        format!(
+            "CREATE TABLE scratch.{t} (id integer PRIMARY KEY, product text, price numeric(10,2), valid_from date, currency {currency});
+             INSERT INTO scratch.{t} VALUES (2, 'Old', 1.00, '2020-01-01', 'EUR')"
+        )
+    })
+}
+
+/// The file of the day: `;` between fields, a decimal comma, day-first dates, and `note`, which no
+/// column of the price list takes; its row of `id` 2 is one the price list holds already.
+const PRICES: &str = "id;product;price;valid_from;note\n1;Coffee;3,50;01.03.2026;house blend\n2;Tea;2,80;15.03.2026;green\n3;Cocoa;3,10;02.04.2026;dark\n";
+
+/// [`PRICES`] with a price in row 2 that is not a number.
+const PROBLEMS: &str = "id;product;price;valid_from;note\n1;Coffee;3,50;01.03.2026;house blend\n2;Tea;2,8x;15.03.2026;green\n3;Cocoa;3,10;02.04.2026;dark\n";
+
+/// FILE set to `path` and Enter: frames until the draft of that file has been read.
+fn read_file(ui: &mut Ui, path: &std::path::Path) {
     ui.focus("import-file");
     ui.ctrl("A");
     ui.text(&path.display().to_string());
     ui.key("Enter");
     ui.frame();
-    ui.until("the draft", |ui| ui.tag("import-grid").is_some() && ui.document()["import"]["previewing"].is_null());
+    ui.until("the draft", |ui| ui.document()["import"]["draft"]["path"] == json!(path) && ui.document()["import"]["previewing"].is_null());
     ui.frame();
+}
+
+/// `text` written to `prices.csv` in the window's home, named in FILE and read.
+fn read_text(ui: &mut Ui, text: impl AsRef<[u8]>) {
+    let path = ui.home.home.join("prices.csv");
+    std::fs::write(&path, text).unwrap();
+    read_file(ui, &path);
+}
+
+/// FILE set to `other.csv` of the window's home, an empty file, which the engine refuses to
+/// read, and Enter: frames until the read has ended with the reason under FILE.
+fn read_refused(ui: &mut Ui) {
+    let other = ui.home.home.join("other.csv");
+    std::fs::write(&other, "").unwrap();
+    ui.focus("import-file");
+    ui.ctrl("A");
+    ui.text(&other.display().to_string());
+    ui.key("Enter");
+    ui.frame();
+    ui.until("the refused read", |ui| ui.document()["import"]["previewing"].is_null() && ui.tag("import-file-error").is_some());
+    ui.frame();
+    ui.frame();
+}
+
+/// A window of `size` on pg14 with the import page into `scratch.<table>` open, no file read
+/// yet: opened by File ▸ Import into Table… from the table's own tab (`from_tab`), else by
+/// `table.import` with no tab of the table open.
+fn import_page(db: &dbee_testkit::TestDb, table: &str, size: egui::Vec2, from_tab: bool) -> Ui {
+    let mut ui = Ui::connected_in(db, size);
+    if from_tab {
+        ui.open("scratch", table);
+        ui.until("the table", |ui| ui.table()["loading"].is_null());
+        file_menu(&mut ui, "table.import");
+    } else {
+        ui.execute("table.import", json!({ "schema": "scratch", "table": table, "dialog": true }));
+        ui.frame();
+    }
+    ui.until("the import page", |ui| ui.tag("import-file").is_some());
     ui
 }
+
+/// The import page into `scratch.<table>` in a window of `size`, `text` read from `prices.csv`.
+fn page_on(db: &dbee_testkit::TestDb, table: &str, text: impl AsRef<[u8]>, size: egui::Vec2) -> Ui {
+    let mut ui = import_page(db, table, size, false);
+    read_text(&mut ui, text);
+    ui
+}
+
+/// The import page into `scratch.<table>`, [`PRICES`] read.
+fn page(db: &dbee_testkit::TestDb, table: &str) -> Ui {
+    page_on(db, table, PRICES, SIZE)
+}
+
+/// A session of the test's own holding `lock` on `scratch.<table>` until dropped: `EXCLUSIVE` makes
+/// an import wait (its look for the rows whose key the table holds is a `SELECT … FOR UPDATE`, which
+/// `SHARE` lets through), `ACCESS EXCLUSIVE` a preview's read of the table's columns too.
+fn locked(db: &dbee_testkit::TestDb, table: &str, lock: &str) -> dbee_testkit::Held {
+    dbee_testkit::hold(common::pg14_server(db), &format!("LOCK TABLE scratch.{table} IN {lock} MODE")).unwrap()
+}
+
+/// IMPORT clicked with `scratch.<table>` locked: the import runs, waiting on the lock until the
+/// returned session is dropped.
+fn running_on_lock(db: &dbee_testkit::TestDb, ui: &mut Ui, table: &str) -> dbee_testkit::Held {
+    let held = locked(db, table, "EXCLUSIVE");
+    ui.click("import-run");
+    ui.until("running", |ui| ui.value("import-run")["state"] == json!("running"));
+    held
+}
+
+/// The id of an open tab that is not `page`.
+fn other_tab(ui: &mut Ui, page: &Json) -> Json {
+    let d = ui.document();
+    d["tabs"].as_array().and_then(|t| t.iter().find(|t| t["id"] != *page).map(|t| t["id"].clone())).unwrap_or_default()
+}
+
+// ---- Import into a table ------------------------------------------------------------------------
 
 /// File ▸ Import into Table… (real, unarmed) opens the import tab for the active table, titled
 /// for it; asked again from its table, it focuses the same tab; the tree's Import… opens the one
@@ -97,11 +198,13 @@ fn import_into_table_opens_the_tab_and_focuses_it_again() {
 
 /// The page opens on the name match: each table column's FROM names its file column, a column
 /// the file lacks reads `default`; the file's facts, the file column no table column takes, the
-/// rows as stored; the same-key choice has no answer, and IMPORT waits for one.
+/// rows as stored; no ENCODING for a UTF-8 file; the same-key choice has no answer, and IMPORT
+/// waits for one.
 #[test]
 fn the_page_shows_the_draft_and_waits_for_the_same_key_answer() {
     let db = dbee_testkit::require_testdb!();
-    let mut ui = page_with(db, json!("table"));
+    let made = prices_table(db, DEFAULTED);
+    let mut ui = page(db, &made.0);
     assert_eq!(ui.value("import-facts"), json!("3 rows  5 columns"));
     let (product, currency) = (from(&mut ui, "product"), from(&mut ui, "currency"));
     assert_eq!(ui.value(&product), json!({ "table": "product", "from": "product", "index": 1, "generated": false, "needsValue": false }));
@@ -109,6 +212,7 @@ fn the_page_shows_the_draft_and_waits_for_the_same_key_answer() {
     assert_eq!(ui.value("import-note"), json!("Not imported: `note`."));
     assert!(ui.tag("import-match-by-name").is_none(), "matched by name: no MATCH BY NAME");
     assert_eq!(ui.value("import-cell-0-2")["text"], json!("3.50"), "the value as stored");
+    assert!(ui.tag("import-encoding").is_none(), "a UTF-8 file shows no ENCODING");
     assert_eq!(ui.value("import-same-key"), json!(null), "nothing preselected");
     assert!(!enabled(&mut ui, "import-run"), "IMPORT off until answered");
     let run = ui.drawn("import-run").center();
@@ -128,8 +232,9 @@ fn the_page_shows_the_draft_and_waits_for_the_same_key_answer() {
 fn import_off_for_the_same_key_answer_says_why_on_the_page() {
     const KEY_WHY: &str = "To import, choose STOP, UPDATE or SKIP below.";
     let db = dbee_testkit::require_testdb!();
-    for size in [egui::vec2(1280.0, 800.0), egui::vec2(640.0, 420.0)] {
-        let mut ui = page_in(db, "table", size);
+    let made = prices_table(db, DEFAULTED);
+    for size in [egui::vec2(1280.0, 800.0), SMALL] {
+        let mut ui = page_on(db, &made.0, PRICES, size);
         assert!(!enabled(&mut ui, "import-run"), "{size:?}: IMPORT off until answered");
         assert_eq!(ui.value("import-why"), json!(KEY_WHY), "{size:?}");
         let why = ui.drawn("import-why");
@@ -155,8 +260,9 @@ fn import_off_for_the_same_key_answer_says_why_on_the_page() {
 fn import_off_for_a_file_not_read_says_why_on_the_page() {
     const WHY: &str = "Press Enter to read the file named in FILE.";
     let db = dbee_testkit::require_testdb!();
-    for size in [egui::vec2(1280.0, 800.0), egui::vec2(640.0, 420.0)] {
-        let mut ui = page_in(db, "table", size);
+    let made = prices_table(db, DEFAULTED);
+    for size in [egui::vec2(1280.0, 800.0), SMALL] {
+        let mut ui = page_on(db, &made.0, PRICES, size);
         ui.click("import-same-key-skip");
         ui.frame();
         let read = ui.value("import-file");
@@ -180,16 +286,17 @@ fn import_off_for_a_file_not_read_says_why_on_the_page() {
 #[test]
 fn a_column_matched_by_hand_reruns_the_preview_and_match_by_name_resets_it() {
     let db = dbee_testkit::require_testdb!();
-    let mut ui = page_with(db, json!("table"));
+    let made = prices_table(db, DEFAULTED);
+    let mut ui = page(db, &made.0);
     let currency = from(&mut ui, "currency");
     ui.click(&currency);
     ui.frame();
-    ui.click(&format!("{currency}-file-2"));
-    ui.until("the new draft", |ui| ui.document()["import"]["draft"]["applied"][4]["from"] == json!(2));
+    ui.click(&format!("{currency}-file-0"));
+    ui.until("the new draft", |ui| ui.document()["import"]["draft"]["applied"][4]["from"] == json!(0));
     ui.frame();
     let applied = ui.document()["import"]["draft"]["applied"].clone();
-    assert_eq!(applied[2], json!({ "table": "price", "from": 2 }), "price keeps its column: {applied}");
-    assert_eq!(ui.value(&currency)["index"], json!(2));
+    assert_eq!(applied[0], json!({ "table": "id", "from": 0 }), "id keeps its column: {applied}");
+    assert_eq!(ui.value(&currency)["index"], json!(0));
     assert!(ui.tag("import-match-by-name").is_some(), "differs from the name match");
     ui.click("import-match-by-name");
     ui.until("the name match back", |ui| ui.document()["import"]["draft"]["applied"][4]["from"].is_null());
@@ -202,16 +309,17 @@ fn a_column_matched_by_hand_reruns_the_preview_and_match_by_name_resets_it() {
 #[test]
 fn the_old_rows_dim_while_the_preview_is_read_again() {
     let db = dbee_testkit::require_testdb!();
-    let mut ui = page_with(db, json!("table"));
+    let made = prices_table(db, DEFAULTED);
+    let mut ui = page(db, &made.0);
     let facts = ui.value("import-facts");
     let rows = ui.value("import-grid")["rows"].clone();
     assert_eq!(ui.value("import-grid")["dimmed"], json!(false), "a read draft is not dimmed");
-    // The preview is read for 1.5 s and then refused, so the last draft is kept.
-    ui.execute("test.fakeTransfer", json!({ "preview": "table", "fail": { "code": "badFile", "afterMs": 1500 } }));
+    // The preview reads the table's columns, which waits while the table is locked.
+    let mut held = Some(locked(db, &made.0, "ACCESS EXCLUSIVE"));
     let currency = from(&mut ui, "currency");
     ui.click(&currency);
     ui.frame();
-    ui.click(&format!("{currency}-file-2"));
+    ui.click(&format!("{currency}-file-0"));
     // Each frame drawn while the preview runs shows the old rows dimmed and READING.
     let mut seen = Vec::new();
     let start = std::time::Instant::now();
@@ -222,43 +330,32 @@ fn the_old_rows_dim_while_the_preview_is_read_again() {
         let [grid, fact] = ui.values(["import-grid", "import-facts"]);
         seen.push((grid["dimmed"].clone(), fact.clone()));
         if grid["dimmed"] == json!(false) {
-            break;
+            if held.is_none() {
+                break;
+            }
+            continue;
         }
         assert_eq!(grid["rows"], rows, "the old rows stay");
+        // Some frames of the held read seen: the lock goes and the read ends.
+        if seen.iter().filter(|(d, _)| *d == json!(true)).count() >= 5 {
+            held = None;
+        }
     }
+    assert!(held.is_none(), "the preview was seen reading: {seen:?}");
     assert!(seen.iter().any(|(d, f)| *d == json!(true) && *f == json!("Reading…")), "dimmed and READING while it reads: {seen:?}");
     assert!(seen.iter().all(|(d, f)| (*d == json!(true)) == (*f == json!("Reading…"))), "together: {seen:?}");
+    ui.until("the new draft", |ui| ui.document()["import"]["draft"]["applied"][4]["from"] == json!(0));
+    ui.frame();
     assert_eq!(ui.value("import-facts"), facts, "the facts back with the draft");
 }
 
-/// FILE names another file whose preview was refused: the old draft is of the first file, so
-/// IMPORT is off until FILE's file has been read.
-#[test]
-fn import_is_off_while_file_names_a_file_the_draft_is_not_of() {
-    let db = dbee_testkit::require_testdb!();
-    let mut ui = page_with(db, json!("table"));
-    ui.click("import-same-key-skip");
-    ui.frame();
-    assert!(enabled(&mut ui, "import-run"), "the read file may be imported");
-    ui.execute("test.fakeTransfer", json!({ "preview": "table", "fail": { "code": "badFile" } }));
-    let other = ui.home.home.join("other.csv");
-    std::fs::write(&other, "id;product\n1;Tea\n").unwrap();
-    ui.focus("import-file");
-    ui.ctrl("A");
-    ui.text(&other.display().to_string());
-    ui.key("Enter");
-    ui.frame();
-    ui.until("the refused read", |ui| ui.document()["import"]["previewing"].is_null());
-    ui.frame();
-    assert!(!enabled(&mut ui, "import-run"), "not the first file's rows under the second file's name");
-}
-
 /// A NOT NULL column without a default and without a source: its FROM has the error edge, the
-/// note line says it in danger, and IMPORT is off with the same words, all in view at 640 × 420.
+/// note line says it in danger, and IMPORT is off with the same words.
 #[test]
 fn a_column_that_needs_a_value_stops_the_import_in_view() {
     let db = dbee_testkit::require_testdb!();
-    let mut ui = page_with(db, json!("needsValue"));
+    let made = prices_table(db, NEEDS_VALUE);
+    let mut ui = page(db, &made.0);
     let words = "`currency` needs a value: choose its column from the file.";
     assert_eq!(ui.value("import-note"), json!(words));
     let currency = from(&mut ui, "currency");
@@ -276,7 +373,8 @@ fn a_column_that_needs_a_value_stops_the_import_in_view() {
 #[test]
 fn a_value_that_cant_be_stored_shows_the_band_and_the_cell() {
     let db = dbee_testkit::require_testdb!();
-    let mut ui = page_with(db, json!("problems"));
+    let made = prices_table(db, DEFAULTED);
+    let mut ui = page_on(db, &made.0, PROBLEMS, SIZE);
     assert_eq!(ui.value("import-band"), json!({ "heading": "Row 2 can't be stored", "message": "price: \"2,8x\" is not a number" }));
     assert_eq!(ui.value("import-cell-1-2")["failed"], json!(true));
     ui.click("import-same-key-stop");
@@ -284,39 +382,19 @@ fn a_value_that_cant_be_stored_shows_the_band_and_the_cell() {
     assert!(!enabled(&mut ui, "import-run"));
 }
 
-/// A draft of `names` columns, matched by name, one row read, and `problems` from its scan.
-fn draft_of(names: &[&str], problems: Json) -> Json {
-    let cols: Vec<Json> = names
-        .iter()
-        .map(|n| json!({ "name": n, "typeLabel": "text", "notNull": false, "hasDefault": false, "generated": false, "key": false }))
-        .collect();
-    let files: Vec<Json> = names.iter().enumerate().map(|(i, n)| json!({ "index": i, "name": n, "example": "x" })).collect();
-    let applied: Vec<Json> = names.iter().enumerate().map(|(i, n)| json!({ "table": n, "from": i })).collect();
-    let row: Vec<Json> = names.iter().map(|n| json!(format!("{n} 1"))).collect();
-    let used = json!({ "delimiter": ",", "decimal": "point", "dates": "ymd", "datesAmbiguous": false, "bom": false });
-    json!({
-        "seq": 1, "path": "/tmp/names.csv", "bytes": 10, "format": "csv", "detected": used, "used": used,
-        "fileColumns": files, "tableColumns": cols, "byName": applied, "applied": applied, "unused": [], "needsValue": [],
-        "scan": { "records": 9, "complete": true, "problems": problems }, "key": null, "sameKey": "stop", "rows": [row]
-    })
-}
-
-/// A problem the scan found without a column (a row with too many fields) is the row's as read:
-/// the band names the row and the file's line, and no cell is marked.
+/// A row the file can't be read past (one field too many) is the row's as read: the band names
+/// the row and the file's line, and no cell is marked.
 #[test]
 fn a_problem_without_a_column_says_its_row_and_line() {
+    const RAGGED: &str = "id;product;price;valid_from;note\n1;Coffee;3,50;01.03.2026;house blend\n2;Tea;2,80;15.03.2026;green;extra\n3;Cocoa;3,10;02.04.2026;dark\n";
     let db = dbee_testkit::require_testdb!();
-    let problem = json!([{ "row": 7, "line": 9, "message": "it has 4 fields; the header has 2." }]);
-    let mut ui = page_with(db, draft_of(&["id", "name"], problem));
+    let made = prices_table(db, DEFAULTED);
+    let mut ui = page_on(db, &made.0, RAGGED, SIZE);
     assert_eq!(
         ui.value("import-band"),
-        json!({ "heading": "Row 7 can't be read", "message": "Line 9 of the file: it has 4 fields; the header has 2." })
+        json!({ "heading": "Row 2 can't be read", "message": "Line 3 of the file: the row has 6 fields, where the header has 5" })
     );
-    drop(ui);
-    let problem = json!([{ "row": 1, "line": 2, "column": "", "message": "it has 3 fields; the header has 2." }]);
-    let mut ui2 = page_with(db, draft_of(&["id", "name"], problem));
-    assert_eq!(ui2.value("import-band")["heading"], json!("Row 1 can't be read"), "a row in view without a column is read, not stored");
-    assert!(ui2.inspect()["automation"].as_array().unwrap().iter().all(|w| w["value"]["failed"] != json!(true)), "no cell marked");
+    assert!(ui.inspect()["automation"].as_array().unwrap().iter().all(|w| w["value"]["failed"] != json!(true)), "no cell marked");
 }
 
 /// At 640 × 420 what stops the import (the note line, the band, IMPORT) is drawn inside the
@@ -324,49 +402,12 @@ fn a_problem_without_a_column_says_its_row_and_line() {
 #[test]
 fn what_stops_the_import_is_in_view_in_the_small_window() {
     let db = dbee_testkit::require_testdb!();
-    let mut ui = Ui::connected_in(db, egui::vec2(640.0, 420.0));
-    ui.open("shop", "orders");
-    ui.until("the page", |ui| ui.table()["loading"].is_null());
-    ui.execute("test.fakeTransfer", json!({ "preview": "problems" }));
-    file_menu(&mut ui, "table.import");
-    ui.until("the import page", |ui| ui.tag("import-file").is_some());
-    let path = ui.home.home.join("prices.csv");
-    std::fs::write(&path, "id\n1\n").unwrap();
-    ui.focus("import-file");
-    ui.ctrl("A");
-    ui.text(&path.display().to_string());
-    ui.key("Enter");
-    ui.until("the draft", |ui| ui.tag("import-band").is_some());
-    ui.frame();
+    let made = prices_table(db, DEFAULTED);
+    let ui = page_on(db, &made.0, PROBLEMS, SMALL);
     for id in ["import-note", "import-band", "import-run"] {
         let r = ui.drawn(id);
         assert!(r.top() >= 0.0 && r.bottom() <= 420.0, "{id} in view: {r:?}");
     }
-}
-
-/// The import page at 640 × 420 on `shop.orders`, a file read through the armed preview `preview`.
-fn small_page(db: &dbee_testkit::TestDb, preview: &str) -> Ui {
-    page_in(db, preview, egui::vec2(640.0, 420.0))
-}
-
-/// The import page in a window of `size` on `shop.orders`, a file read through the armed preview
-/// `preview`.
-fn page_in(db: &dbee_testkit::TestDb, preview: &str, size: egui::Vec2) -> Ui {
-    let mut ui = Ui::connected_in(db, size);
-    ui.open("shop", "orders");
-    ui.until("the page", |ui| ui.table()["loading"].is_null());
-    ui.execute("test.fakeTransfer", json!({ "preview": preview }));
-    file_menu(&mut ui, "table.import");
-    ui.until("the import page", |ui| ui.tag("import-file").is_some());
-    let path = ui.home.home.join("prices.csv");
-    std::fs::write(&path, "id\n1\n").unwrap();
-    ui.focus("import-file");
-    ui.ctrl("A");
-    ui.text(&path.display().to_string());
-    ui.key("Enter");
-    ui.until("the draft", |ui| ui.tag("import-grid").is_some() && ui.document()["import"]["previewing"].is_null());
-    ui.frame();
-    ui
 }
 
 /// At 640 × 420 the grid is given its FROM row, its header and three rows, never only its header:
@@ -374,8 +415,9 @@ fn page_in(db: &dbee_testkit::TestDb, preview: &str, size: egui::Vec2) -> Ui {
 #[test]
 fn the_small_window_gives_the_grid_three_rows_and_keeps_import_in_view() {
     let db = dbee_testkit::require_testdb!();
-    let mut ui = small_page(db, "table");
-    let window = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(640.0, 420.0));
+    let made = prices_table(db, DEFAULTED);
+    let mut ui = page_on(db, &made.0, PRICES, SMALL);
+    let window = egui::Rect::from_min_size(egui::Pos2::ZERO, SMALL);
     let grid = common::scroll_to_grid(&mut ui, 36.0 + 30.0 + 3.0 * 26.0, |ui| {
         assert!(window.contains_rect(ui.drawn("import-run")) && ui.drawn("import-run").height() >= 24.0, "IMPORT in view");
     });
@@ -389,7 +431,8 @@ fn the_small_window_gives_the_grid_three_rows_and_keeps_import_in_view() {
 #[test]
 fn the_small_window_keeps_the_read_as_row_and_the_bottom_bar_apart() {
     let db = dbee_testkit::require_testdb!();
-    let ui = small_page(db, "table");
+    let made = prices_table(db, DEFAULTED);
+    let ui = page_on(db, &made.0, PRICES, SMALL);
     let read_as = ["import-delimiter", "import-decimal", "import-dates"];
     let bottom = ["import-same-key", "import-rows", "import-cancel", "import-run"];
     for id in read_as.iter().chain(&bottom) {
@@ -429,25 +472,34 @@ fn the_table_bars_import_opens_the_page() {
     assert_eq!(ui.document()["active"], tabs[0]["id"], "the page is the active tab");
 }
 
-/// A running import (armed): IMPORT says its share and takes no click, CANCEL stops it; while it
-/// commits, CANCEL is off with the reason; the read-as choices and the same-key choice are off.
+/// A running import (held by a lock on its table): IMPORT says its share and takes no click,
+/// CANCEL stops it, the read-as choices are off; while it commits (its COMMIT held at a gate),
+/// CANCEL is off with the reason; once committed the page closes.
 #[test]
 fn a_running_import_shows_its_share_then_commits() {
     let db = dbee_testkit::require_testdb!();
-    let mut ui = page_with(db, json!("table"));
-    ui.execute("test.fakeTransfer", json!({ "preview": "table", "ms": 2000, "stepMs": 2000 }));
-    ui.click("import-same-key-skip");
+    let t = dbee_testkit::target(common::pg14_server(db));
+    assert!(t.can_hold_commit(), "pg14 holds a COMMIT at a gate");
+    let made = prices_table(db, DEFAULTED);
+    // UPDATE for the row of `id` 2 the table holds: the COMMIT waits at the gate.
+    let mut gate = t.commit_gate(&made.0).unwrap();
+    let mut ui = page(db, &made.0);
+    ui.click("import-same-key-update");
     ui.frame();
-    ui.click("import-run");
-    ui.until("running", |ui| ui.value("import-run")["state"] == json!("running"));
+    let held = running_on_lock(db, &mut ui, &made.0);
     assert!(!enabled(&mut ui, "import-run"), "IMPORT takes no click while it runs");
     assert!(enabled(&mut ui, "import-cancel"), "CANCEL stops it");
     assert!(!enabled(&mut ui, "import-decimal"), "the read-as choices are off");
+    drop(held);
+    gate.until_committing().unwrap();
     ui.until("committing", |ui| ui.value("import-run")["state"] == json!("committing"));
     assert!(!enabled(&mut ui, "import-cancel"), "a commit can't be stopped");
     let cancel = ui.drawn("import-cancel").center();
     ui.rest(cancel);
     assert!(ui.texts().iter().any(|(_, g)| g.text() == "Nearly done: the import is being committed."), "why, on hover");
+    ui.hover_away();
+    drop(gate);
+    ui.until("the import done", |ui| import_tabs(ui).is_empty());
 }
 
 /// The page's grid is a preview: a click on a cell selects nothing and opens no editor; a table
@@ -456,19 +508,11 @@ fn a_running_import_shows_its_share_then_commits() {
 fn the_preview_grid_takes_no_edit_and_a_wide_table_scrolls() {
     let db = dbee_testkit::require_testdb!();
     let n = 20;
-    let cols: Vec<Json> = (0..n)
-        .map(|i| json!({ "name": format!("c{i}"), "typeLabel": "text", "notNull": false, "hasDefault": false, "generated": false, "key": false }))
-        .collect();
-    let files: Vec<Json> = (0..n).map(|i| json!({ "index": i, "name": format!("c{i}"), "example": "x" })).collect();
-    let applied: Vec<Json> = (0..n).map(|i| json!({ "table": format!("c{i}"), "from": i })).collect();
-    let row: Vec<Json> = (0..n).map(|i| json!(format!("value {i}"))).collect();
-    let used = json!({ "delimiter": ",", "decimal": "point", "dates": "ymd", "datesAmbiguous": false, "bom": false });
-    let draft = json!({
-        "seq": 1, "path": "/tmp/wide.csv", "bytes": 10, "format": "csv", "detected": used, "used": used,
-        "fileColumns": files, "tableColumns": cols, "byName": applied, "applied": applied, "unused": [], "needsValue": [],
-        "scan": { "records": 1, "complete": true, "problems": [] }, "key": null, "sameKey": "stop", "rows": [row]
-    });
-    let mut ui = page_with(db, draft);
+    let columns: Vec<String> = (0..n).map(|i| format!("c{i} text")).collect();
+    let made = common::Scratch::new(db, "imp_wide", |t| format!("CREATE TABLE scratch.{t} ({})", columns.join(", ")));
+    let header: Vec<String> = (0..n).map(|i| format!("c{i}")).collect();
+    let row: Vec<String> = (0..n).map(|i| format!("value {i}")).collect();
+    let mut ui = page_on(db, &made.0, format!("{}\n{}\n", header.join(","), row.join(",")), SIZE);
     let last = from(&mut ui, &format!("c{}", n - 1));
     assert_eq!(ui.tag(&last).map(|t| t["visible"].clone()), Some(json!(false)), "the last column is out of view");
     // A click on a cell: nothing is selected, no editor opens.
@@ -498,19 +542,8 @@ fn the_preview_grid_takes_no_edit_and_a_wide_table_scrolls() {
 fn from_ids_never_collide_whatever_the_column_names() {
     let db = dbee_testkit::require_testdb!();
     let names = ["a", "a-default", "a-0"];
-    let cols: Vec<Json> = names
-        .iter()
-        .map(|n| json!({ "name": n, "typeLabel": "text", "notNull": false, "hasDefault": false, "generated": false, "key": false }))
-        .collect();
-    let files: Vec<Json> = names.iter().enumerate().map(|(i, n)| json!({ "index": i, "name": n, "example": "x" })).collect();
-    let applied: Vec<Json> = names.iter().enumerate().map(|(i, n)| json!({ "table": n, "from": i })).collect();
-    let used = json!({ "delimiter": ",", "decimal": "point", "dates": "ymd", "datesAmbiguous": false, "bom": false });
-    let draft = json!({
-        "seq": 1, "path": "/tmp/names.csv", "bytes": 10, "format": "csv", "detected": used, "used": used,
-        "fileColumns": files, "tableColumns": cols, "byName": applied, "applied": applied, "unused": [], "needsValue": [],
-        "scan": { "records": 1, "complete": true, "problems": [] }, "key": null, "sameKey": "stop", "rows": [["1", "2", "3"]]
-    });
-    let mut ui = page_with(db, draft);
+    let made = common::Scratch::new(db, "imp_ids", |t| format!("CREATE TABLE scratch.{t} (\"a\" text, \"a-default\" text, \"a-0\" text)"));
+    let mut ui = page_on(db, &made.0, "a,a-default,a-0\n1,2,3\n", SIZE);
     let ids: Vec<String> = names.iter().map(|n| from(&mut ui, n)).collect();
     // With `a`'s list open its rows' ids stand beside the other dropdowns' (`…-default`, `…-0`).
     ui.click(&ids[0]);
@@ -536,65 +569,98 @@ fn all_ids(ui: &mut Ui) -> Vec<String> {
     ui.inspect()["automation"].as_array().cloned().unwrap_or_default().iter().filter_map(|w| w["id"].as_str().map(str::to_owned)).collect()
 }
 
-/// An import that ends (armed): the page closes, the table's tab comes forward, and the notice
-/// says what was imported and what the same-key answer did.
+/// An import that ends: the page closes, the table's tab it was opened from comes forward, and
+/// the notice says what was imported and what the same-key answer did.
 #[test]
 fn a_done_import_closes_the_page_and_says_what_it_did() {
     let db = dbee_testkit::require_testdb!();
-    let mut ui = page_with(db, json!("table"));
-    ui.execute("test.fakeTransfer", json!({ "preview": "table", "ms": 300, "stepMs": 100, "rows": 1204, "total": 1204 }));
+    let made = prices_table(db, DEFAULTED);
+    let mut ui = import_page(db, &made.0, SIZE, true);
+    read_text(&mut ui, PRICES);
     ui.click("import-same-key-skip");
     ui.frame();
     ui.click("import-run");
     ui.until("the notice", |ui| ui.tag("notice").is_some());
-    assert_eq!(ui.value("notice"), json!("Imported 1,084 rows into orders: 1,084 added, 120 skipped, already there."));
+    assert_eq!(ui.value("notice"), json!(format!("Imported 2 rows into {}: 2 added, 1 skipped, already there.", made.0)));
     ui.frame();
     assert!(import_tabs(&mut ui).is_empty(), "the page closed");
     let d = ui.document();
     let active = d["tabs"].as_array().and_then(|t| t.iter().find(|t| t["id"] == d["active"]).cloned());
     let title = active.map(|t| t["title"].clone()).unwrap_or_default();
-    assert!(title.as_str().is_some_and(|t| t.ends_with("orders")), "the table's tab came forward: {title}");
+    assert!(title.as_str().is_some_and(|t| t.ends_with(made.0.as_str())), "the table's tab came forward: {title}");
 }
 
-/// An import that ends with the engine's warnings (armed), into a table and into a new table: the
-/// notice lists each warning and stays until closed, well past a notice's few seconds.
-#[test]
-fn a_done_imports_warnings_are_shown_and_stay() {
-    let db = dbee_testkit::require_testdb!();
-    for preview in ["table", "newTable"] {
-        let mut ui = if preview == "table" { page_with(db, json!("table")) } else { new_table_page(db) };
-        ui.execute(
-            "test.fakeTransfer",
-            json!({ "preview": preview, "ms": 300, "stepMs": 100, "rows": 3, "total": 3, "warnings": ["sequenceNotAdvanced"] }),
-        );
-        if preview == "table" {
-            ui.click("import-same-key-skip");
-            ui.frame();
+/// A login role of a test's own on a server and a table it was granted: when the test ends, also
+/// when an assertion fails, the role's sessions are ended, then the table, what the role was
+/// granted and the role are dropped.
+struct Login<'a> {
+    server: &'a dbee_testkit::Server,
+    login: String,
+    table: String,
+}
+
+impl Drop for Login<'_> {
+    fn drop(&mut self) {
+        let (login, table) = (&self.login, &self.table);
+        let end = format!("SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity WHERE usename = '{login}'");
+        for sql in [end, format!("DROP TABLE IF EXISTS scratch.{table}"), format!("DROP OWNED BY {login}"), format!("DROP ROLE IF EXISTS {login}")] {
+            let _ = dbee_testkit::psql(self.server, &sql);
         }
-        ui.click("import-run");
-        // The notice of the import, among the notices on the screen.
-        let slot = |ui: &mut Ui| {
-            let done = |v: &str| v.starts_with("Imported") || v.starts_with("Created");
-            ["", "-2", "-3"].into_iter().find(|s| ui.tag(&format!("notice{s}")).is_some_and(|n| n["value"].as_str().is_some_and(done)))
-        };
-        ui.until("the import's notice", |ui| slot(ui).is_some());
-        let s = slot(&mut ui).unwrap_or_default();
-        let all: Vec<Json> = ["", "-2", "-3"].iter().filter_map(|s| ui.tag(&format!("notice{s}")).map(|n| n["value"].clone())).collect();
-        let warned = ui.tag(&format!("notice-warnings{s}")).map(|t| t["value"].clone());
-        assert_eq!(warned, Some(json!(["sequenceNotAdvanced"])), "{preview}: the engine's warning is on the notice: {all:?}");
-        ui.frames_while(|_| true, 10.0, |_, _| {});
-        assert!(slot(&mut ui).is_some(), "{preview}: a notice with a warning stays until closed");
     }
 }
 
-/// An import that fails (armed): the page stays with the band and the engine's words, its
-/// controls back, and no toast: the band is where the user acted.
+/// An import that ends with the engine's warning (a login that may not move the sequence of the
+/// table's `id`): the notice lists the warning and stays until closed, well past a notice's few
+/// seconds.
+#[test]
+fn a_done_imports_warnings_are_shown_and_stay() {
+    let db = dbee_testkit::require_testdb!();
+    let server = common::pg14_server(db);
+    let (table, login) = (dbee_testkit::unique("imp_seq"), dbee_testkit::unique("imp_login"));
+    let _gone = Login { server, login: login.clone(), table: table.clone() };
+    dbee_testkit::psql(
+        server,
+        &format!(
+            "CREATE TABLE scratch.{table} (id serial PRIMARY KEY, product text, price numeric(10,2), valid_from date);
+             CREATE ROLE {login} LOGIN PASSWORD '{}';
+             GRANT USAGE ON SCHEMA scratch TO {login};
+             GRANT SELECT, INSERT, UPDATE ON scratch.{table} TO {login}",
+            db.password
+        ),
+    )
+    .unwrap();
+    let mut config = common::pg14(db);
+    config.user = login;
+    let mut ui = Ui::connected_with(db, common::Setup { config: Some(config), ..common::Setup::default() });
+    ui.execute("table.import", json!({ "schema": "scratch", "table": table, "dialog": true }));
+    ui.frame();
+    ui.until("the import page", |ui| ui.tag("import-file").is_some());
+    read_text(&mut ui, PRICES);
+    ui.click("import-same-key-skip");
+    ui.frame();
+    ui.click("import-run");
+    // The notice of the import, among the notices on the screen.
+    let slot = |ui: &mut Ui| {
+        let done = |v: &str| v.starts_with("Imported");
+        ["", "-2", "-3"].into_iter().find(|s| ui.tag(&format!("notice{s}")).is_some_and(|n| n["value"].as_str().is_some_and(done)))
+    };
+    ui.until("the import's notice", |ui| slot(ui).is_some());
+    let s = slot(&mut ui).unwrap_or_default();
+    let all: Vec<Json> = ["", "-2", "-3"].iter().filter_map(|s| ui.tag(&format!("notice{s}")).map(|n| n["value"].clone())).collect();
+    let warned = ui.tag(&format!("notice-warnings{s}")).map(|t| t["value"].clone());
+    assert_eq!(warned, Some(json!(["sequenceNotAdvanced"])), "the engine's warning is on the notice: {all:?}");
+    ui.frames_while(|_| true, 10.0, |_, _| {});
+    assert!(slot(&mut ui).is_some(), "a notice with a warning stays until closed");
+}
+
+/// An import that fails (STOP for a key the table holds): the page stays with the band and the
+/// engine's words, its controls back, and no toast: the band is where the user acted.
 #[test]
 fn a_failed_import_stays_on_the_page_with_its_band() {
     let db = dbee_testkit::require_testdb!();
-    let mut ui = page_with(db, json!("table"));
-    ui.execute("test.fakeTransfer", json!({ "preview": "table", "ms": 400, "fail": { "code": "server", "afterMs": 100 } }));
-    ui.click("import-same-key-skip");
+    let made = prices_table(db, DEFAULTED);
+    let mut ui = page(db, &made.0);
+    ui.click("import-same-key-stop");
     ui.frame();
     ui.click("import-run");
     ui.until("the band", |ui| ui.tag("import-band").is_some());
@@ -604,21 +670,22 @@ fn a_failed_import_stays_on_the_page_with_its_band() {
     assert!(ui.tag("notice").is_none(), "no toast while the page is the active tab");
 }
 
-/// An import that fails (armed) while another tab is in front: its notice says the engine's
-/// words, as the page's band does, not words of its own.
+/// An import that fails (STOP for a key the table holds) while another tab is in front: its
+/// notice says the engine's words, as the page's band does, not words of its own.
 #[test]
 fn a_failed_import_behind_another_tab_says_the_engines_words() {
     let db = dbee_testkit::require_testdb!();
-    let mut ui = page_with(db, json!("table"));
+    let made = prices_table(db, DEFAULTED);
+    let mut ui = import_page(db, &made.0, SIZE, true);
+    read_text(&mut ui, PRICES);
     let page = import_tabs(&mut ui)[0]["id"].clone();
-    let d = ui.document();
-    let other = d["tabs"].as_array().and_then(|t| t.iter().find(|t| t["id"] != page).map(|t| t["id"].clone())).unwrap_or_default();
-    ui.execute("test.fakeTransfer", json!({ "preview": "table", "ms": 600, "fail": { "code": "server", "afterMs": 400 } }));
-    ui.click("import-same-key-skip");
+    let other = other_tab(&mut ui, &page);
+    ui.click("import-same-key-stop");
     ui.frame();
-    ui.click("import-run");
-    ui.frame();
+    let held = running_on_lock(db, &mut ui, &made.0);
     ui.execute("tab.activate", json!({ "tab": other }));
+    ui.frame();
+    drop(held);
     ui.until("the notice", |ui| ui.tag("notice").is_some_and(|n| n["value"].as_str().is_some_and(|v| v.contains("failed"))));
     let said = ui.value("notice");
     ui.execute("tab.activate", json!({ "tab": page }));
@@ -635,43 +702,37 @@ fn a_failed_import_behind_another_tab_says_the_engines_words() {
 #[test]
 fn a_new_preview_ends_the_failed_runs_band() {
     let db = dbee_testkit::require_testdb!();
-    let mut ui = page_with(db, json!("table"));
-    ui.execute("test.fakeTransfer", json!({ "preview": "table", "ms": 400, "fail": { "code": "server", "afterMs": 100 } }));
-    ui.click("import-same-key-skip");
+    let made = prices_table(db, DEFAULTED);
+    let mut ui = page(db, &made.0);
+    ui.click("import-same-key-stop");
     ui.frame();
     ui.click("import-run");
     ui.until("the band", |ui| ui.tag("import-band").is_some());
-    ui.execute("test.fakeTransfer", json!({ "preview": "table" }));
     let currency = from(&mut ui, "currency");
     ui.click(&currency);
     ui.frame();
-    ui.click(&format!("{currency}-file-2"));
-    ui.until("the new draft", |ui| ui.document()["import"]["draft"]["applied"][4]["from"] == json!(2));
+    ui.click(&format!("{currency}-file-0"));
+    ui.until("the new draft", |ui| ui.document()["import"]["draft"]["applied"][4]["from"] == json!(0));
     ui.frame();
     assert!(ui.tag("import-band").is_none(), "the old run's band went with the new preview: {:?}", ui.tag("import-band"));
 }
 
 /// The read of another file refused: why is said under FILE, where the file was named, not in a
-/// notice, and IMPORT is off with the same words.
+/// notice, and IMPORT, on for the file read, is off with the same words: the draft is of the
+/// first file, not of the one FILE names.
 #[test]
 fn a_refused_read_of_another_file_says_why_under_file() {
     let db = dbee_testkit::require_testdb!();
-    let mut ui = page_with(db, json!("table"));
-    ui.execute("test.fakeTransfer", json!({ "preview": "table", "fail": { "code": "badFile" } }));
-    let other = ui.home.home.join("other.csv");
-    std::fs::write(&other, "id;product\n1;Tea\n").unwrap();
-    ui.focus("import-file");
-    ui.ctrl("A");
-    ui.text(&other.display().to_string());
-    ui.key("Enter");
+    let made = prices_table(db, DEFAULTED);
+    let mut ui = page(db, &made.0);
+    ui.click("import-same-key-skip");
     ui.frame();
-    ui.until("the refused read", |ui| ui.document()["import"]["previewing"].is_null());
-    ui.frame();
-    ui.frame();
+    assert!(enabled(&mut ui, "import-run"), "the read file may be imported");
+    read_refused(&mut ui);
     let said = ui.tag("import-file-error").map(|t| t["value"].clone());
     assert!(said.as_ref().and_then(Json::as_str).is_some_and(|s| !s.is_empty()), "the reason under FILE: {said:?}");
     assert!(ui.tag("notice").is_none(), "not a notice: {:?}", ui.tag("notice"));
-    assert!(!enabled(&mut ui, "import-run"));
+    assert!(!enabled(&mut ui, "import-run"), "not the first file's rows under the second file's name");
     // The rows and facts still shown are the first file's: dimmed, and no facts beside FILE.
     assert_eq!(ui.value("import-grid")["dimmed"], json!(true), "the old rows dimmed");
     assert!(ui.tag("import-facts").is_none(), "no facts of another file beside FILE: {:?}", ui.tag("import-facts"));
@@ -687,18 +748,9 @@ fn a_refused_read_of_another_file_says_why_under_file() {
 #[test]
 fn the_small_window_keeps_the_grid_off_the_same_key_line() {
     let db = dbee_testkit::require_testdb!();
-    let mut ui = small_page(db, "table");
-    ui.execute("test.fakeTransfer", json!({ "preview": "table", "fail": { "code": "badFile" } }));
-    let other = ui.home.home.join("other.csv");
-    std::fs::write(&other, "id;product\n1;Tea\n").unwrap();
-    ui.focus("import-file");
-    ui.ctrl("A");
-    ui.text(&other.display().to_string());
-    ui.key("Enter");
-    ui.frame();
-    ui.until("the refused read", |ui| ui.document()["import"]["previewing"].is_null());
-    ui.frame();
-    ui.frame();
+    let made = prices_table(db, DEFAULTED);
+    let mut ui = page_on(db, &made.0, PRICES, SMALL);
+    read_refused(&mut ui);
     assert!(ui.tag("import-file-error").is_some(), "the refused read's line under FILE");
     let key = ui.drawn("import-same-key");
     // A header cell reads `<name>  <type>`; only the visible part of a text counts.
@@ -720,32 +772,33 @@ fn the_small_window_keeps_the_grid_off_the_same_key_line() {
 
 // ---- Import as a new table --------------------------------------------------------------
 
-/// The new-table page on `shop` with a file read through the armed new-table draft.
-fn new_table_page(db: &dbee_testkit::TestDb) -> Ui {
-    let mut ui = on_orders(db);
-    ui.execute("test.fakeTransfer", json!({ "preview": "newTable" }));
-    ui.execute("schema.importNewTable", json!({ "schema": "shop", "dialog": true }));
+/// A window of `size` on pg14 with the new-table page on `scratch`, `text` written to
+/// `<unique>.csv` in the home and read: TABLE is the engine's name for it, the file's name. The
+/// table an import there makes is dropped at the end, after the window.
+fn new_table_page_in(db: &dbee_testkit::TestDb, text: impl AsRef<[u8]>, size: egui::Vec2) -> (common::Scratch, Ui) {
+    let made = common::Scratch(dbee_testkit::unique("imp_new"));
+    let mut ui = Ui::connected_in(db, size);
+    ui.execute("schema.importNewTable", json!({ "schema": "scratch", "dialog": true }));
     ui.frame();
     ui.until("the new-table page", |ui| ui.tag("import-file").is_some());
-    let path = ui.home.home.join("prices.csv");
-    std::fs::write(&path, "id;product;price;valid_from;note\n1;Coffee;3,50;01.03.2026;house blend\n").unwrap();
-    ui.focus("import-file");
-    ui.ctrl("A");
-    ui.text(&path.display().to_string());
-    ui.key("Enter");
-    ui.frame();
-    ui.until("the draft", |ui| ui.tag("newtable-columns").is_some() && ui.document()["import"]["previewing"].is_null());
-    ui.frame();
-    ui
+    let path = ui.home.home.join(format!("{}.csv", made.0));
+    std::fs::write(&path, text).unwrap();
+    read_file(&mut ui, &path);
+    (made, ui)
 }
 
-/// The page opens on the engine's suggestion: TABLE `prices`, a COLUMNS row per file column with
-/// its name and type, `id` the key; no FROM row and no same-key choice; IMPORT is on.
+/// The new-table page with [`PRICES`] read.
+fn new_table_page(db: &dbee_testkit::TestDb) -> (common::Scratch, Ui) {
+    new_table_page_in(db, PRICES, SIZE)
+}
+
+/// The page opens on the engine's suggestion: TABLE the file's name, a COLUMNS row per file
+/// column with its name and type, `id` the key; no FROM row and no same-key choice; IMPORT is on.
 #[test]
 fn a_new_table_opens_on_the_engines_names_and_types() {
     let db = dbee_testkit::require_testdb!();
-    let mut ui = new_table_page(db);
-    assert_eq!(ui.value("newtable-name"), json!("prices"));
+    let (made, mut ui) = new_table_page(db);
+    assert_eq!(ui.value("newtable-name"), json!(made.0));
     assert_eq!(ui.value("newtable-columns"), json!({ "columns": 5, "addId": false }));
     assert_eq!(ui.value("newtable-key-0"), json!(true), "`id` is the key");
     assert_eq!(ui.value("newtable-col-name-1"), json!("product"));
@@ -763,10 +816,11 @@ fn a_new_table_opens_on_the_engines_names_and_types() {
 fn include_and_from_are_named_for_their_columns() {
     use egui_kittest::kittest::Queryable;
     let db = dbee_testkit::require_testdb!();
-    let ui = new_table_page(db);
+    let (_made, ui) = new_table_page(db);
     assert!(ui.harness.query_by_label("Include product").is_some(), "INCLUDE named");
     drop(ui);
-    let ui = page_with(db, json!("table"));
+    let table = prices_table(db, DEFAULTED);
+    let ui = page(db, &table.0);
     assert!(ui.harness.query_by_label("product from product").is_some(), "FROM named for its table column");
 }
 
@@ -775,7 +829,7 @@ fn include_and_from_are_named_for_their_columns() {
 #[test]
 fn key_moves_and_include_leaves_a_column_out() {
     let db = dbee_testkit::require_testdb!();
-    let mut ui = new_table_page(db);
+    let (_made, mut ui) = new_table_page(db);
     ui.click("newtable-key-1");
     ui.until("the key moved", |ui| ui.document()["import"]["draft"]["newTable"]["columns"][1]["key"] == json!(true));
     ui.frame();
@@ -793,7 +847,7 @@ fn key_moves_and_include_leaves_a_column_out() {
 #[test]
 fn turning_the_key_off_brings_the_added_key_back() {
     let db = dbee_testkit::require_testdb!();
-    let mut ui = new_table_page(db);
+    let (_made, mut ui) = new_table_page(db);
     assert_eq!(ui.value("newtable-key-0"), json!(true), "`id` is the key");
     ui.click("newtable-key-0");
     ui.until("the added key back", |ui| ui.document()["import"]["draft"]["newTable"]["addId"] == json!(true));
@@ -808,7 +862,7 @@ fn turning_the_key_off_brings_the_added_key_back() {
 #[test]
 fn a_changed_type_reaches_the_preview() {
     let db = dbee_testkit::require_testdb!();
-    let mut ui = new_table_page(db);
+    let (_made, mut ui) = new_table_page(db);
     let before = ui.document()["import"]["draft"]["newTable"].clone();
     assert_eq!(before["columns"][2]["type"], json!("numeric"));
     ui.click("newtable-col-type-2");
@@ -823,27 +877,17 @@ fn a_changed_type_reaches_the_preview() {
     assert_eq!(ui.value("newtable-col-type-2"), json!("text"));
 }
 
-/// A draft with dbee's added key column: its row comes first with KEY on and `id  added`;
-/// unticking it reads the preview again without it.
+/// A file without an `id` gets dbee's added key column: its row comes first with KEY on and
+/// `id  added`; unticking it reads the preview again without it.
 #[test]
 fn the_added_id_row_comes_first_and_can_be_left_out() {
+    const NO_ID: &str = "product;price;valid_from;note\nCoffee;3,50;01.03.2026;house blend\nTea;2,80;15.03.2026;green\nCocoa;3,10;02.04.2026;dark\n";
     let db = dbee_testkit::require_testdb!();
-    let mut ui = new_table_page(db);
-    let mut draft = ui.document()["import"]["draft"].clone();
-    draft["newTable"]["addId"] = json!(true);
-    for c in draft["newTable"]["columns"].as_array_mut().into_iter().flatten() {
-        c["key"] = json!(false);
-    }
-    ui.execute("test.fakeTransfer", json!({ "preview": draft }));
-    ui.focus("import-file");
-    ui.key("Enter");
-    ui.until("the draft with the added id", |ui| ui.document()["import"]["draft"]["newTable"]["addId"] == json!(true));
-    ui.frame();
-    assert_eq!(ui.value("newtable-columns"), json!({ "columns": 5, "addId": true }));
+    let (_made, mut ui) = new_table_page_in(db, NO_ID, SIZE);
+    assert_eq!(ui.value("newtable-columns"), json!({ "columns": 4, "addId": true }));
     assert_eq!(ui.value("newtable-key-id"), json!(true), "the added column is the key");
     assert!(ui.drawn("newtable-key-id").top() < ui.drawn("newtable-key-0").top(), "it comes first");
     assert!(ui.texts().iter().any(|(_, g)| g.text() == "id  added"), "named as added");
-    ui.execute("test.fakeTransfer", json!({ "preview": "newTable" }));
     ui.click("newtable-include-id");
     ui.until("read without it", |ui| ui.document()["import"]["draft"]["newTable"]["addId"] == json!(false));
     ui.frame();
@@ -854,7 +898,7 @@ fn the_added_id_row_comes_first_and_can_be_left_out() {
 #[test]
 fn an_empty_table_name_stops_the_import() {
     let db = dbee_testkit::require_testdb!();
-    let mut ui = new_table_page(db);
+    let (_made, mut ui) = new_table_page(db);
     ui.focus("newtable-name");
     ui.ctrl("A");
     ui.key("Backspace");
@@ -869,7 +913,7 @@ fn an_empty_table_name_stops_the_import() {
 #[test]
 fn an_empty_column_name_stops_the_import() {
     let db = dbee_testkit::require_testdb!();
-    let mut ui = new_table_page(db);
+    let (_made, mut ui) = new_table_page(db);
     ui.focus("newtable-col-name-1");
     ui.ctrl("A");
     ui.key("Backspace");
@@ -884,37 +928,31 @@ fn an_empty_column_name_stops_the_import() {
 #[test]
 fn a_second_file_takes_the_engines_names_not_the_first_files() {
     let db = dbee_testkit::require_testdb!();
-    let mut ui = new_table_page(db);
+    let (_made, mut ui) = new_table_page(db);
     ui.focus("newtable-name");
     ui.ctrl("A");
     ui.text("my_prices");
     ui.frame();
     assert_eq!(ui.value("newtable-name"), json!("my_prices"));
-    let other = ui.home.home.join("other.csv");
+    let second = dbee_testkit::unique("imp_other");
+    let other = ui.home.home.join(format!("{second}.csv"));
     std::fs::write(&other, "id;product;price;valid_from;note\n2;Tea;2,10;02.03.2026;green\n").unwrap();
-    ui.focus("import-file");
-    ui.ctrl("A");
-    ui.text(&other.display().to_string());
-    ui.key("Enter");
-    ui.until("the second file read", |ui| {
-        ui.document()["import"]["draft"]["path"].as_str().is_some_and(|p| p.ends_with("other.csv")) && ui.document()["import"]["previewing"].is_null()
-    });
-    ui.frame();
-    assert_eq!(ui.value("newtable-name"), json!("prices"), "the engine's name for the new file");
+    read_file(&mut ui, &other);
+    assert_eq!(ui.value("newtable-name"), json!(second), "the engine's name for the new file");
 }
 
-/// A done import into a new table (armed) closes the page and says what it made.
+/// A done import into a new table closes the page and says what it made.
 #[test]
 fn a_new_table_import_says_what_it_created() {
     let db = dbee_testkit::require_testdb!();
-    let mut ui = new_table_page(db);
-    ui.execute("test.fakeTransfer", json!({ "preview": "newTable", "ms": 300, "stepMs": 100, "rows": 1204, "total": 1204 }));
+    let (made, mut ui) = new_table_page(db);
     ui.click("import-run");
     ui.until("the page closed", |ui| import_tabs(ui).is_empty());
     for _ in 0..4 {
         ui.frame();
     }
-    assert!(ui.texts().iter().any(|(_, g)| g.text() == "Created shop.prices with 1,204 rows."), "the notice");
+    let said = format!("Created scratch.{} with 3 rows.", made.0);
+    assert!(ui.texts().iter().any(|(_, g)| g.text() == said), "the notice: {said}");
 }
 
 /// The stroke colours of the rings drawn inside `within` (the key icon's bow).
@@ -934,7 +972,7 @@ fn rings_in(ui: &Ui, within: egui::Rect) -> Vec<egui::Color32> {
 #[test]
 fn the_key_on_is_drawn_in_the_key_colour_and_read_as_comes_first() {
     let db = dbee_testkit::require_testdb!();
-    let ui = new_table_page(db);
+    let (_made, ui) = new_table_page(db);
     let t = dbee_ui_egui::theme::tokens(&ui.harness.ctx);
     assert_eq!(rings_in(&ui, ui.drawn("newtable-key-0")), [t.key], "`id`, the key");
     assert_eq!(rings_in(&ui, ui.drawn("newtable-key-1")), [t.text_faint], "`product`, not the key");
@@ -972,14 +1010,12 @@ fn tab_to(ui: &mut Ui, id: &str, most: usize) -> Vec<String> {
 #[test]
 fn the_import_page_is_driven_by_keys_alone() {
     let db = dbee_testkit::require_testdb!();
-    let mut ui = on_orders(db);
-    ui.execute("test.fakeTransfer", json!({ "preview": "table", "ms": 300 }));
-    file_menu(&mut ui, "table.import");
-    ui.until("the import page", |ui| ui.tag("import-file").is_some());
+    let made = prices_table(db, DEFAULTED);
+    let mut ui = import_page(db, &made.0, SIZE, true);
     ui.frame();
     assert_eq!(focused_id(&mut ui), "import-file", "the keyboard starts on FILE");
     let path = ui.home.home.join("prices.csv");
-    std::fs::write(&path, "id;product;price;valid_from;note\n1;Coffee;3,50;01.03.2026;house blend\n").unwrap();
+    std::fs::write(&path, PRICES).unwrap();
     ui.text(&path.display().to_string());
     ui.key("Enter");
     ui.frame();
@@ -991,9 +1027,12 @@ fn the_import_page_is_driven_by_keys_alone() {
     press(&mut ui, "Space");
     assert_eq!(ui.value("import-same-key"), json!("stop"), "Space chose STOP");
     tab_to(&mut ui, "import-run", 40);
+    // The import waits on the lock, so it is seen running.
+    let held = locked(db, &made.0, "EXCLUSIVE");
     ui.key("Enter");
     ui.frame();
     ui.until("the import started", |ui| ui.tag("import-run").is_none_or(|t| t["value"]["state"] != "ready"));
+    drop(held);
 }
 
 /// The new-table page opens with the keyboard on FILE, and IMPORT is reached by Tab past every
@@ -1001,15 +1040,14 @@ fn the_import_page_is_driven_by_keys_alone() {
 #[test]
 fn the_new_table_page_reaches_import_by_tab() {
     let db = dbee_testkit::require_testdb!();
-    let mut ui = on_orders(db);
-    ui.execute("test.fakeTransfer", json!({ "preview": "newTable", "ms": 300 }));
-    ui.execute("schema.importNewTable", json!({ "schema": "shop", "dialog": true }));
+    let mut ui = Ui::connected(db);
+    ui.execute("schema.importNewTable", json!({ "schema": "scratch", "dialog": true }));
     ui.frame();
     ui.until("the new-table page", |ui| ui.tag("import-file").is_some());
     ui.frame();
     assert_eq!(focused_id(&mut ui), "import-file", "the keyboard starts on FILE");
     drop(ui);
-    let mut ui = small_new_table_page(db);
+    let (_made, mut ui) = new_table_page_in(db, PRICES, SMALL);
     ui.focus("import-file");
     let trail = tab_to(&mut ui, "import-run", 80);
     assert!(trail.contains(&"newtable-name".to_owned()), "TABLE's name on the way: {trail:?}");
@@ -1018,38 +1056,20 @@ fn the_new_table_page_reaches_import_by_tab() {
     ui.key("Enter");
     ui.frame();
     ui.until("the import started", |ui| ui.tag("import-run").is_none_or(|t| t["value"]["state"] != "ready"));
-}
-
-/// The new-table page at 640 × 420 with a file read through the armed new-table draft.
-fn small_new_table_page(db: &dbee_testkit::TestDb) -> Ui {
-    let mut ui = Ui::connected_in(db, egui::vec2(640.0, 420.0));
-    ui.open("shop", "orders");
-    ui.until("the page", |ui| ui.table()["loading"].is_null());
-    ui.execute("test.fakeTransfer", json!({ "preview": "newTable", "ms": 300 }));
-    ui.execute("schema.importNewTable", json!({ "schema": "shop", "dialog": true }));
-    ui.frame();
-    ui.until("the new-table page", |ui| ui.tag("import-file").is_some());
-    let path = ui.home.home.join("prices.csv");
-    std::fs::write(&path, "id;product;price;valid_from;note\n1;Coffee;3,50;01.03.2026;house blend\n").unwrap();
-    ui.focus("import-file");
-    ui.ctrl("A");
-    ui.text(&path.display().to_string());
-    ui.key("Enter");
-    ui.frame();
-    ui.until("the draft", |ui| ui.tag("newtable-columns").is_some() && ui.document()["import"]["previewing"].is_null());
-    ui.frame();
-    ui
+    ui.until("the import done", |ui| import_tabs(ui).is_empty());
 }
 
 // ---- ENCODING ---------------------------------------------------------------------------------
 
-/// A file that is not UTF-8 (armed): ENCODING stands first in the read-as row with nothing
-/// chosen, the note says which line and asks for the encoding, IMPORT is off with the same ask;
-/// its list is the engine's encodings, and a choice reads the file again.
+/// A file that is not UTF-8 (`ü` in Windows-1252 on line 3): ENCODING stands first in the
+/// read-as row with nothing chosen, the note says which line and asks for the encoding, IMPORT is
+/// off with the same ask; its list is the engine's encodings, and a choice reads the file again.
 #[test]
 fn a_file_not_in_utf8_asks_for_its_encoding_and_reads_again_with_it() {
+    const NOT_UTF8: &[u8] = b"id;product;price;valid_from;note\n1;Coffee;3,50;01.03.2026;house blend\n2;Tea;2,80;15.03.2026;gr\xFCn\n3;Cocoa;3,10;02.04.2026;dark\n";
     let db = dbee_testkit::require_testdb!();
-    let mut ui = page_with(db, json!("notUtf8"));
+    let made = prices_table(db, DEFAULTED);
+    let mut ui = page_on(db, &made.0, NOT_UTF8, SIZE);
     assert_eq!(ui.value("import-encoding"), json!(null), "nothing chosen");
     assert_eq!(ui.value("import-note"), json!("`prices.csv` isn't UTF-8 (line 3): choose its encoding."));
     assert!(!enabled(&mut ui, "import-run"), "IMPORT waits for the encoding");
@@ -1064,20 +1084,13 @@ fn a_file_not_in_utf8_asks_for_its_encoding_and_reads_again_with_it() {
     ui.until("the file read again", |ui| ui.document()["import"]["seq"] != seq && ui.document()["import"]["previewing"].is_null());
 }
 
-/// A file read as UTF-8 shows no ENCODING.
-#[test]
-fn a_utf8_file_shows_no_encoding() {
-    let db = dbee_testkit::require_testdb!();
-    let mut ui = page_with(db, json!("table"));
-    assert!(ui.tag("import-encoding").is_none());
-}
-
 /// At 640 × 420 every control Tab reaches on the import page, the part that scrolls included
 /// (the read-as row, the FROM dropdowns), is brought into view when it gets the keyboard.
 #[test]
 fn tab_brings_each_control_of_the_small_page_into_view() {
     let db = dbee_testkit::require_testdb!();
-    let mut ui = small_page(db, "table");
+    let made = prices_table(db, DEFAULTED);
+    let mut ui = page_on(db, &made.0, PRICES, SMALL);
     ui.focus("import-file");
     // Tags are clipped to what shows, so a control out of view is shorter than its 24.
     let mut seen: Vec<(String, f64)> = Vec::new();
@@ -1106,44 +1119,39 @@ fn notices_on_screen(ui: &mut Ui) -> (Vec<(&'static str, egui::Rect)>, usize) {
     (shown, toasts + waiting)
 }
 
-/// Five imports that fail (armed), each for a reason of its own and while another tab is in
-/// front, leave five notices that stay: three shown and "2 more waiting". Back on the import page, at 1280 × 800 and at
-/// 640 × 420, neither IMPORT nor CANCEL is under a notice, and a click on IMPORT starts the import.
+/// Five imports that fail (STOP, each for another row whose key the table holds) while another
+/// tab is in front leave five notices that stay: three shown and "2 more waiting". Back on the
+/// import page, at 1280 × 800 and at 640 × 420, neither IMPORT nor CANCEL is under a notice, and a
+/// click on IMPORT starts the import.
 #[test]
 fn notices_that_stay_never_cover_the_import_pages_buttons() {
+    const FIVE: &str = "id;product\n1;Coffee\n2;Tea\n3;Cocoa\n4;Milk\n5;Juice\n";
     let db = dbee_testkit::require_testdb!();
-    for size in [egui::vec2(1280.0, 800.0), egui::vec2(640.0, 420.0)] {
+    let made = prices_table(db, DEFAULTED);
+    for size in [egui::vec2(1280.0, 800.0), SMALL] {
         let at = format!("{size:?}");
-        let mut ui = Ui::connected_in(db, size);
-        ui.open("shop", "orders");
-        ui.until("the page", |ui| ui.table()["loading"].is_null());
-        ui.execute("test.fakeTransfer", json!({ "preview": "table" }));
-        file_menu(&mut ui, "table.import");
-        ui.until("the import page", |ui| ui.tag("import-file").is_some());
-        let path = ui.home.home.join("prices.csv");
-        std::fs::write(&path, "id;product;price;valid_from;note\n1;Coffee;3,50;01.03.2026;house blend\n").unwrap();
-        ui.focus("import-file");
-        ui.ctrl("A");
-        ui.text(&path.display().to_string());
-        ui.key("Enter");
-        ui.until("the draft", |ui| ui.tag("import-grid").is_some() && ui.document()["import"]["previewing"].is_null());
+        let mut ui = import_page(db, &made.0, size, true);
+        read_text(&mut ui, FIVE);
         let page = import_tabs(&mut ui)[0]["id"].clone();
-        let d = ui.document();
-        let other = d["tabs"].as_array().and_then(|t| t.iter().find(|t| t["id"] != page).map(|t| t["id"].clone())).unwrap_or_default();
-        ui.execute("test.fakeTransfer", json!({ "preview": "table", "ms": 600, "fail": { "code": "server", "afterMs": 400 } }));
-        ui.click("import-same-key-skip");
+        let other = other_tab(&mut ui, &page);
+        ui.click("import-same-key-stop");
         ui.frame();
         // Each a failure of its own: the same outcome posted again takes the place of the one
-        // before.
-        for (n, code) in (1..=5).zip(["server", "connectionLost", "badValue", "sameKey", "badFile"]) {
-            ui.execute("test.fakeTransfer", json!({ "preview": "table", "ms": 600, "fail": { "code": code, "afterMs": 400 } }));
+        // before. The table holds only the row of `id` n, so STOP fails on the file's row n.
+        for n in 1..=5 {
+            let rows = format!("DELETE FROM scratch.{0}; INSERT INTO scratch.{0} (id, product) VALUES ({n}, 'Old')", made.0);
+            dbee_testkit::psql(common::pg14_server(db), &rows).unwrap();
             ui.execute("tab.activate", json!({ "tab": page }));
             ui.until("the page's IMPORT on", |ui| enabled(ui, "import-run"));
+            let held = locked(db, &made.0, "EXCLUSIVE");
             // By the keyboard: what a click lands on is what the end of this test looks at.
             ui.focus("import-run");
             ui.key("Enter");
             ui.frame();
+            ui.until("running", |ui| ui.value("import-run")["state"] == json!("running"));
             ui.execute("tab.activate", json!({ "tab": other }));
+            ui.frame();
+            drop(held);
             ui.until(&format!("{at}: notice {n}"), |ui| notices_on_screen(ui).1 == n);
         }
         ui.execute("tab.activate", json!({ "tab": page }));
@@ -1157,8 +1165,7 @@ fn notices_that_stay_never_cover_the_import_pages_buttons() {
                 assert!(!r.intersects(b), "{at}: {id} {r:?} over {button} {b:?}");
             }
         }
-        ui.execute("test.fakeTransfer", json!({ "preview": "table", "ms": 2000, "stepMs": 2000 }));
-        ui.click("import-run");
-        ui.until(&format!("{at}: the import started by a click"), |ui| ui.value("import-run")["state"] == json!("running"));
+        let held = running_on_lock(db, &mut ui, &made.0);
+        drop(held);
     }
 }

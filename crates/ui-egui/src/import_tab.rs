@@ -1892,4 +1892,15 @@ mod tests {
         let s = said(&draft(j));
         assert_eq!((s.facts.as_str(), s.rows.as_str()), ("5 columns", "First 3 rows"));
     }
+
+    /// A problem without a column is the row's as read, also for a row the preview shows: the
+    /// band names the row and the file's line, and no cell is marked.
+    #[test]
+    fn a_problem_without_a_column_is_read_not_stored() {
+        let mut j = canned();
+        j["scan"]["problems"] = json!([{ "row": 1, "line": 2, "message": "the row has 3 fields, where the header has 2" }]);
+        let s = said(&draft(j));
+        assert_eq!(s.band, Some(("Row 1 can't be read".to_owned(), "Line 2 of the file: the row has 3 fields, where the header has 2".to_owned())));
+        assert_eq!(s.failed, None);
+    }
 }
