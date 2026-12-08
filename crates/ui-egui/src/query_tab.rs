@@ -22,8 +22,9 @@
 //!   `Failed 12 ms` with no result before the failure, else what the shown result holds with how
 //!   long its statement took: `13 rows 24 ms`, the cap notice `First 10,000 of 25,000 rows 80 ms`
 //!   ([`rows_text`], its hover the caps), `2 rows affected 5 ms` ([`affected_text`]), or the time
-//!   alone when the database gave no count; EXPORT, off until a later version, while the shown
-//!   result has rows or a run goes; and at its right end the value panel's toggle
+//!   alone when the database gave no count; EXPORT (Export Result…, `query.export`, off with
+//!   its reason while the run goes), while the shown result has rows or a run goes; and at its
+//!   right end the value panel's toggle
 //!   (`ui.toggleValuePanel`);
 //! - the last run's error band, when it failed ([`band`], [`crate::components::error_band`]), a
 //!   hairline under it: none after dbee's own cancel, which the bar says; with ROLLBACK while the

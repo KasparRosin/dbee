@@ -139,6 +139,22 @@ fn a_programmatic_call_never_opens_a_dialog() {
     assert!(dialog(&mut ui).is_null(), "nor does its end");
 }
 
+/// `ui.showOutput` while another dialog shows answers `busy` and leaves that dialog as it is:
+/// the export dialog being filled in is not thrown away.
+#[test]
+fn show_output_leaves_another_open_dialog_alone() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = on_orders(db);
+    export_dialog(&mut ui);
+    let path = ui.home.home.join("kept.csv");
+    type_file(&mut ui, &path);
+    let r = ui.call("engine.execute", json!({ "command": "ui.showOutput", "params": { "title": "Output", "output": "a line" } }));
+    assert_eq!((&r["ok"], &r["code"]), (&json!(false), &json!("busy")), "{r}");
+    ui.frame();
+    assert_eq!(dialog(&mut ui), json!("export"));
+    assert_eq!(ui.value("dialog-file"), json!(path.display().to_string()), "FILE as typed");
+}
+
 /// A real export of the tab's rows, held by a lock on its table: nothing in its first 300 ms,
 /// then EXPORTING with the share of the tab's counted rows, the hover sentence, its timer and
 /// CANCEL, the table bar's EXPORT running with it; once the lock goes it ends, the footer is
@@ -1286,6 +1302,28 @@ fn tables_open_with_none_ticked_and_name_the_file() {
     assert!(enabled(&mut ui, "dialog-ok"));
 }
 
+/// Export Database…'s EXPORT, off, says why under the fields when nothing else on the screen
+/// does: FILE empty, no table ticked; the words go once the reason is gone.
+#[test]
+fn export_database_off_says_why_under_the_fields() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = on_orders(db);
+    database_dialog(&mut ui);
+    assert!(ui.tag("dialog-off").is_none(), "EXPORT on: nothing to say");
+    ui.focus("dialog-file");
+    ui.ctrl("A");
+    ui.key("Backspace");
+    ui.frame();
+    assert!(!enabled(&mut ui, "dialog-ok"), "EXPORT off");
+    assert_eq!(ui.value("dialog-off"), json!("Name the file to export to."));
+    ui.text("/tmp/dbee.dump");
+    ui.frame();
+    assert!(ui.tag("dialog-off").is_none(), "named: the words go");
+    ui.click("dialog-scope-tables");
+    ui.frame();
+    assert_eq!(ui.value("dialog-off"), json!("Tick at least one table."));
+}
+
 /// On pgnew (18) a pg_dump of 17 or newer runs: the line under the tool names the tool each
 /// format's file needs to be read.
 #[test]
@@ -1782,6 +1820,44 @@ fn a_missing_tool_shows_the_block_and_look_again_finds_it() {
     ui.until("the tool found again", |ui| ui.tag("dialog-tool").is_some_and(|t| t["value"]["state"] == "found"));
     assert!(ui.tag("dialog-tool-found").is_none() && ui.tag("dialog-look-again").is_none(), "no block once found");
     assert!(enabled(&mut ui, "dialog-ok"), "EXPORT on");
+}
+
+/// A `toolMissing` that comes late, as the job's error after the dialog closed (the tool the
+/// dialog found is gone when the export's job looks for it), opens nothing unasked: its notice
+/// stays until closed, and REOPEN brings the dialog back as it was, with the block.
+#[cfg(unix)]
+#[test]
+fn a_tool_missing_that_comes_late_says_so_and_reopen_brings_the_dialog_back() {
+    let db = dbee_testkit::require_testdb!();
+    let home = dbee_testkit::temp_home(None, None);
+    let tools = stub_tools(&home.home, "tools", Some("18.7"));
+    let mut ui = isolated(db, home, vec![tools.clone()], egui::vec2(1400.0, 900.0));
+    database_dialog(&mut ui);
+    assert_eq!(ui.value("dialog-tool")["state"], json!("found"), "the stand-in pg_dump");
+    // An archive, which the stand-in makes; only the structure.
+    ui.click("dialog-what-structure");
+    ui.frame();
+    let path = ui.home.home.join("late.dump");
+    type_file(&mut ui, &path);
+    assert!(enabled(&mut ui, "dialog-ok"), "EXPORT on: {:?}", ui.tag("dialog-ok"));
+    std::fs::remove_dir_all(&tools).unwrap();
+    ui.click("dialog-ok");
+    ui.frame();
+    assert!(dialog(&mut ui).is_null(), "EXPORT started it");
+    ui.until("the notice", |ui| ui.tag("notice").is_some());
+    ui.frame();
+    assert!(dialog(&mut ui).is_null(), "no dialog opens unasked");
+    let said = ui.value("notice");
+    assert!(said.as_str().is_some_and(|s| s.starts_with("dbee can't find pg_dump ") && s.ends_with(" No file was written.")), "{said}");
+    assert_eq!(ui.value("notice-action"), json!("Reopen"));
+    ui.click("notice-action");
+    ui.until("the dialog back", |ui| ui.inspect()["dialog"] == json!("exportDatabase"));
+    ui.frame();
+    assert_eq!(ui.value("dialog-tool")["state"], json!("missing"));
+    assert!(ui.tag("dialog-look-again").is_some(), "the block");
+    assert_eq!(ui.value("dialog-file"), json!(path.display().to_string()), "FILE as it was");
+    assert_eq!(ui.value("dialog-what"), json!("structure"), "WHAT as it was");
+    assert!(!path.exists());
 }
 
 /// At 640 × 420 what stops the export is in view when the dialog opens: it comes first in the

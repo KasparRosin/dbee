@@ -10,12 +10,14 @@
 //! ticked, which unticks them all.
 //!
 //! The keyboard reaches the list as one stop: Tab lands on the row it last left (All at first),
-//! ↑ and ↓ move along the rows, scrolling the one reached into view, and Space ticks it. A row's
+//! ↑ and ↓ move along the rows, Page Up and Page Down a page at a time (the rows in view less
+//! one), Home to All and End to the last name, scrolling the one reached into view; Space ticks
+//! it. A row's
 //! focus is its own edge, 2 px `ink` inside it.
 //!
 //! A list is a view: it ticks `ticked` and says what it drew ([`Shown`]); the screen tags it
-//! ([`tag`]): `<prefix>-all` (value `all`, `none` or `mixed`), `<prefix>-<name>` for each row
-//! drawn (value: ticked), and `<prefix>-count` (value `3 of 48`).
+//! ([`tag`]): `<prefix>-all` (value `all`, `none` or `mixed`), `<prefix>-row-<key>` for each row
+//! drawn ([`Item::key`]; value: ticked), and `<prefix>-count` (value `3 of 48`).
 
 use egui::{
     Align, Color32, CornerRadius, EventFilter, Id, Key, Layout, Rect, Response, ScrollArea, Sense, Stroke, StrokeKind, Ui, UiBuilder, Vec2,
@@ -118,12 +120,21 @@ impl<'a> CheckList<'a> {
             ui.memory_mut(|m| {
                 m.set_focus_lock_filter(row_id(self.id, kept.current), EventFilter { vertical_arrows: true, ..EventFilter::default() })
             });
-            let (down, up) =
-                ui.input_mut(|i| (i.consume_key(egui::Modifiers::NONE, Key::ArrowDown), i.consume_key(egui::Modifiers::NONE, Key::ArrowUp)));
-            let to = if down {
+            // A page is the rows in view less one, so the row left stays in view.
+            let page = self.rows.saturating_sub(1).max(1);
+            let pressed = |key| ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, key));
+            let to = if pressed(Key::ArrowDown) {
                 (kept.current + 1).min(n)
-            } else if up {
+            } else if pressed(Key::ArrowUp) {
                 kept.current.saturating_sub(1)
+            } else if pressed(Key::PageDown) {
+                kept.current.saturating_add(page).min(n)
+            } else if pressed(Key::PageUp) {
+                kept.current.saturating_sub(page)
+            } else if pressed(Key::Home) {
+                0
+            } else if pressed(Key::End) {
+                n
             } else {
                 kept.current
             };
@@ -522,6 +533,39 @@ mod tests {
         h.run_steps(2);
         assert!(!h.state().ticked[11], "Space on the twelfth unticks it");
         assert!(h.state().ticked.iter().filter(|t| **t).count() == 19);
+    }
+
+    /// Page Down and Page Up move a page at a time (the rows in view less one), Home to All and
+    /// End to the last name, which is scrolled into view.
+    #[test]
+    fn page_keys_home_and_end_move_the_keyboard() {
+        let mut h = list(Theme::Light, vec![false; 20], CHECK_LIST_ROWS);
+        let press = |h: &mut egui_kittest::Harness<'static, State>, key: Key| {
+            h.key_press(key);
+            h.run();
+        };
+        let ticked = |h: &egui_kittest::Harness<'static, State>| -> Vec<usize> {
+            h.state().ticked.iter().enumerate().filter(|(_, t)| **t).map(|(i, _)| i).collect()
+        };
+        press(&mut h, Key::Tab);
+        press(&mut h, Key::Tab);
+        let page = CHECK_LIST_ROWS - 1;
+        press(&mut h, Key::PageDown);
+        press(&mut h, Key::Space);
+        assert_eq!(ticked(&h), [page - 1], "Page Down from All: a page down");
+        press(&mut h, Key::End);
+        press(&mut h, Key::Space);
+        h.run_steps(2);
+        assert_eq!(ticked(&h), [page - 1, 19], "End: the last name");
+        let s = h.state();
+        let row = s.drawn.iter().find(|(i, _)| *i == 19).map(|(_, r)| *r).unwrap_or_else(|| panic!("the last row drawn: {:?}", s.drawn));
+        assert!(row.top() >= s.view.top() - 0.5 && row.bottom() <= s.view.bottom() + 0.5, "scrolled into view: {row:?} in {:?}", s.view);
+        press(&mut h, Key::PageUp);
+        press(&mut h, Key::Space);
+        assert_eq!(ticked(&h), [page - 1, 19 - page, 19], "Page Up: a page up");
+        press(&mut h, Key::Home);
+        press(&mut h, Key::Space);
+        assert_eq!(ticked(&h).len(), 20, "Home: All, whose Space ticks every name");
     }
 
     /// The handles drawn at the names' right edge (within 12 of it), seen (filled and not clear),

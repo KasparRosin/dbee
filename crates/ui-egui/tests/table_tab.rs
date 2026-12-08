@@ -1884,6 +1884,14 @@ fn the_table_bar_on_a_view() {
     assert_eq!(ui.value("page-count"), "Count rows");
     assert!(!enabled(&mut ui, "row-add"), "+ ROW off on a view");
     assert!(hover_says(&mut ui, "row-add", "Cannot add a row now: views are read-only"), "+ ROW says why");
+    // A view takes no rows: IMPORT and File ▸ Import into Table… are off, and IMPORT says why.
+    assert!(!enabled(&mut ui, "table-import"), "IMPORT off on a view");
+    assert!(hover_says(&mut ui, "table-import", "order_totals is a view."), "IMPORT says why");
+    ui.click("menu-File");
+    ui.frame();
+    assert!(!enabled(&mut ui, "menu-table.import"), "Import into Table… off: {:?}", ui.tag("menu-table.import"));
+    ui.key("Escape");
+    ui.frame();
 }
 
 /// An empty table: its one page tells the count, `0 rows`, and there is nothing to count.

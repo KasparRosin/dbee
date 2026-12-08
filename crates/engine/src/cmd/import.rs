@@ -24,7 +24,7 @@ use std::sync::Arc;
 use dbee_core::TableRef;
 use serde::{Deserialize, Serialize};
 
-use dbee_core::RelKind;
+use dbee_core::{RelKind, TableInfo};
 use serde_json::json;
 
 use dbee_core::ColumnInfo;
@@ -1283,11 +1283,26 @@ fn dialog_table(s: &Session, params: &Json, connection: ConnectionId) -> Result<
     };
     let catalog = super::table::catalog(s, Which::Id(connection))?;
     let info = super::table::lookup(&catalog, &table)?;
-    match info.kind {
-        RelKind::Table | RelKind::PartitionedTable => Ok(table),
-        RelKind::View | RelKind::MaterializedView => Err(bad(format!("`{}` is a view: rows cannot be imported into it", table.display()))),
-        RelKind::ForeignTable => Err(bad(format!("`{}` is a foreign table: rows cannot be imported into it", table.display()))),
+    match takes_no_rows(info.kind) {
+        None => Ok(table),
+        Some(what) => Err(bad(format!("`{}` is {what}: rows cannot be imported into it", table.display()))),
     }
+}
+
+/// What a relation of `kind` is when rows cannot be imported into it; `None` for a table.
+fn takes_no_rows(kind: RelKind) -> Option<&'static str> {
+    match kind {
+        RelKind::Table | RelKind::PartitionedTable => None,
+        RelKind::View => Some("a view"),
+        RelKind::MaterializedView => Some("a materialized view"),
+        RelKind::ForeignTable => Some("a foreign table"),
+    }
+}
+
+/// Why rows cannot be imported into `info` (`orders_v is a view`), `None` when they can.
+/// `table.import` refuses such a relation; a window asks before it offers the import on one.
+pub fn import_refused(info: &TableInfo) -> Option<String> {
+    takes_no_rows(info.kind).map(|what| format!("{} is {what}", info.table.name))
 }
 
 /// The schema `schema.importNewTable {dialog: true}` opens the page for: `schema`, the named

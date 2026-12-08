@@ -639,7 +639,8 @@ fn export(app: &mut DbeeApp, ctx: &egui::Context) {
 /// Export Database… ([`crate::database_dialogs`]): the tool as the session knows it (its search
 /// started when the dialog opens, and again on LOOK AGAIN), then EXPORT starts the export; an
 /// error it answers at once about the file or the tool keeps the dialog. The form is kept while
-/// its export runs: a `toolMissing` or `toolRefused` the job ends with reopens it ([`reopened`]).
+/// its export runs: a `toolMissing` or `toolRefused` the job ends with keeps it for the failure
+/// notice's REOPEN ([`reopen_after`]).
 fn export_database(app: &mut DbeeApp, ctx: &egui::Context) {
     use crate::database_dialogs::{Act as Asked, Tool, tool_of};
     let Some(Dialog::ExportDatabase(form)) = app.view.dialog.as_ref() else { return };
@@ -716,6 +717,7 @@ fn export_database(app: &mut DbeeApp, ctx: &egui::Context) {
         }
         Asked::Export(params) => match app.start_or_refused("database.export", params) {
             Ok(job) => {
+                app.view.told_database = None;
                 if let (Some(job), Some(Dialog::ExportDatabase(form))) = (job, app.view.dialog.take()) {
                     app.view.sent_database = Some((job, form));
                 }
@@ -836,22 +838,23 @@ pub(crate) fn tool_set(app: &mut DbeeApp, job: Option<JobId>, result: &Result<Js
 }
 
 /// Export database's job `job` ended with `result`: a `toolMissing` or `toolRefused` it ended
-/// with reopens its dialog, as it was, with the tool block or the refusal in the tool line's
-/// place (the export may look for its tool inside the job, so these can come late), when
-/// no other dialog shows. `true` when it did; the form kept for the job is dropped either way.
-pub(crate) fn reopened(app: &mut DbeeApp, job: Option<JobId>, result: &Result<Json, EngineError>) -> bool {
-    let Some((sent, _)) = &app.view.sent_database else { return false };
+/// with (the export looks for its tool inside the job, so these can come late) keeps its form,
+/// with the tool block or the refusal in the tool line's place, for the failure notice's REOPEN:
+/// nothing opens unasked. The connection REOPEN acts on and its params; the form kept for the
+/// job is dropped otherwise.
+pub(crate) fn reopen_after(app: &mut DbeeApp, job: Option<JobId>, result: &Result<Json, EngineError>) -> Option<(ConnectionId, Json)> {
+    let (sent, _) = app.view.sent_database.as_ref()?;
     if job != Some(*sent) {
-        return false;
+        return None;
     }
-    let Some((_, mut form)) = app.view.sent_database.take() else { return false };
-    match result {
-        Err(EngineError::Db { code, data, .. }) if app.view.dialog.is_none() && form.told(code, data) => {
-            app.view.dialog = Some(Dialog::ExportDatabase(form));
-            true
-        }
-        _ => false,
+    let (_, mut form) = app.view.sent_database.take()?;
+    let Err(EngineError::Db { code, data, .. }) = result else { return None };
+    let connection = ConnectionId(form.connection().as_u64()?);
+    if !form.told(code, data) {
+        return None;
     }
+    app.view.told_database = Some(form);
+    Some((connection, json!({ "dialog": true, "connection": connection.0 })))
 }
 
 /// The URL schemes of `kinds`: `postgres://, postgresql:// or mysql://`.

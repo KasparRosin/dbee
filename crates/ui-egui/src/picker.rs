@@ -4,8 +4,9 @@
 //! A picker's answer goes to its target ([`Target`]): a field of the connection form (CHOOSE for
 //! the SSH key and for the CA file, CHOOSE and NEW FILE for a database file), or a screen that
 //! asked with [`open`] (a file to save or to open, a folder, a tool's binary) and holds the
-//! ticket it got. A screen takes its answer with [`Pickers::take`] in the frame it arrives;
-//! one nobody takes (its dialog closed meanwhile) is dropped at the frame's end. A database
+//! ticket it got. A screen takes its answer with [`Pickers::take`] when it is next drawn (the
+//! import page may be behind another tab when it comes); one nobody takes (its dialog closed
+//! meanwhile) is held until the next picker's answer takes its place. A database
 //! file's pickers list the type's extensions first, then all files; NEW FILE is a save dialog,
 //! and the file it names is made by the next test or connect.
 //!
@@ -75,7 +76,8 @@ pub(crate) enum Target {
     Screen(u64),
 }
 
-/// The window's picker, the answer that came this frame for a screen, and the next ticket.
+/// The window's picker, the last answer for a screen that its screen has not taken, and the
+/// next ticket.
 #[derive(Debug, Default)]
 pub(crate) struct Pickers {
     pub open: Option<Picker>,
@@ -84,7 +86,7 @@ pub(crate) struct Pickers {
 }
 
 impl Pickers {
-    /// The answer for `ticket`, when it came this frame.
+    /// The answer for `ticket`, when it came and was not taken yet.
     pub(crate) fn take(&mut self, ticket: u64) -> Option<Answer> {
         match self.arrived.take() {
             Some((t, answer)) if t == ticket => Some(answer),
@@ -93,11 +95,6 @@ impl Pickers {
                 None
             }
         }
-    }
-
-    /// The frame is drawn: an answer no screen took is for one that closed, and goes.
-    pub(crate) fn end_frame(&mut self) {
-        self.arrived = None;
     }
 }
 
@@ -192,7 +189,7 @@ fn note(text: impl Into<String>) -> Option<Message> {
 }
 
 /// Takes the window's picker's answer, if it has one, to its target (step 5 of the frame, before
-/// drawing): into the form, or held this frame for the screen that has its ticket. While it
+/// drawing): into the form, or held for the screen that has its ticket. While it
 /// waits, the window polls it a few times a second.
 pub(crate) fn poll(pickers: &mut Pickers, conn: &mut ConnScreen, ctx: &egui::Context) {
     let Some(p) = &pickers.open else { return };
@@ -330,18 +327,20 @@ mod tests {
     }
 
     #[test]
-    fn a_late_answer_for_a_closed_target_is_dropped() {
-        // Its dialog closed while the picker was open: no screen takes the answer in the frame
-        // it arrives, and it goes at the frame's end.
+    fn an_answer_nobody_takes_gives_way_to_the_next() {
+        // Its dialog closed while the picker was open: nobody takes the answer, and the next
+        // picker's answer takes its place.
         let ctx = egui::Context::default();
         let mut conn = ConnScreen::new(false);
         let mut pickers = Pickers::default();
-        let (tx, p) = Picker::for_test(Target::Screen(3), "Export table");
-        pickers.open = Some(p);
-        tx.send(Some(PathBuf::from("/d/orders.csv"))).unwrap();
-        poll(&mut pickers, &mut conn, &ctx);
-        pickers.end_frame();
-        assert_eq!(pickers.take(3), None, "dropped");
+        for (ticket, path) in [(3, "/d/orders.csv"), (4, "/d/prices.csv")] {
+            let (tx, p) = Picker::for_test(Target::Screen(ticket), "Export table");
+            pickers.open = Some(p);
+            tx.send(Some(PathBuf::from(path))).unwrap();
+            poll(&mut pickers, &mut conn, &ctx);
+        }
+        assert_eq!(pickers.take(3), None, "gone");
+        assert_eq!(pickers.take(4), Some(Answer::Picked(PathBuf::from("/d/prices.csv"))));
     }
 
     #[test]

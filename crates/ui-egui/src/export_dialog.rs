@@ -101,7 +101,7 @@ const REPLACES_FILES: &str = "Some of these files are there already: EXPORT repl
 /// Why EXPORT is off with no table ticked.
 pub(crate) const TICK_ONE: &str = "Tick at least one table.";
 /// Why EXPORT is off with FILE empty.
-const NAME_THE_FILE: &str = "Name the file to export to.";
+pub(crate) const NAME_THE_FILE: &str = "Name the file to export to.";
 /// Why EXPORT is off with SQL's TABLE NAME empty.
 const NAME_THE_TABLE: &str = "Name the table for the INSERTs.";
 

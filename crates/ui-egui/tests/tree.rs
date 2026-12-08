@@ -558,6 +558,30 @@ fn a_views_menu_greys_import_with_its_reason() {
     }
 }
 
+/// A foreign table takes no rows either: its menu greys Import… with the engine's reason.
+#[test]
+fn a_foreign_tables_menu_greys_import_with_its_reason() {
+    let db = dbee_testkit::require_testdb!();
+    let server = pg14_server(db);
+    // A wrapper without a handler: the foreign table is in the catalog; nothing reads it.
+    let fdw = dbee_testkit::unique("dbee_fdw");
+    let _drop = dbee_testkit::DropAtEnd::new(server, [format!("FOREIGN DATA WRAPPER IF EXISTS {fdw} CASCADE")]);
+    let make = format!(
+        "CREATE FOREIGN DATA WRAPPER {fdw}; CREATE SERVER {fdw}_s FOREIGN DATA WRAPPER {fdw}; \
+         CREATE FOREIGN TABLE scratch.{fdw}_t (id int) SERVER {fdw}_s;"
+    );
+    dbee_testkit::psql(server, &make).unwrap();
+    let mut ui = shop_open(db, Setup::default());
+    ui.focus("tree-filter");
+    ui.text(&fdw);
+    ui.frame();
+    let row = format!("tree-table-scratch.{fdw}_t");
+    ui.until("the foreign table's row", |ui| ui.tag(&row).is_some());
+    menu_on(&mut ui, &row);
+    let why = format!("{fdw}_t is a foreign table.");
+    assert_eq!(item(&mut ui, "tree-menu-import"), (json!({ "label": "Import…", "shortcut": null, "why": why }), false));
+}
+
 #[test]
 fn a_schema_row_has_its_own_menu() {
     let db = dbee_testkit::require_testdb!();

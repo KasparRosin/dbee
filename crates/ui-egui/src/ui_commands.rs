@@ -26,9 +26,11 @@
 //!   an error the notice says (`dbee couldn't open the folder: …`). An isolated run refuses a path
 //!   outside its own folders (`config`), only keeps the path it may show, and a test's stand-in
 //!   browser is handed it ([`crate::browser::FOLDER`]).
-//! - `ui.showOutput {title?, text?, command?, output?}` (a failure's DETAILS): shows a tool's
-//!   command line and output in the tool-output dialog → `{shown: true}`; neither a command nor an
-//!   output is `BadParams`.
+//! - `ui.showOutput {title?, text?, command?, output?, dropped?}` or `{title?, text?, statement,
+//!   line?, file?, whatToDo?}` (a failure's DETAILS): shows a tool's command line
+//!   and output, or the statement an import stopped at, in the tool-output dialog →
+//!   `{shown: true}`; none of a command, an output and a statement is `BadParams`. While another
+//!   dialog is open it is `busy` and that dialog stays.
 //! - `clipboard.copyName {schema, table}` (the tree's Copy name): puts the relation's name as
 //!   written, without its schema and unquoted, on the clipboard and shows "Copied <name>" →
 //!   `{text, bytes}`. It reads the active connection's catalog, so a lost connection still copies;
@@ -154,7 +156,7 @@ pub const UI_COMMANDS: &[UiCommand] = &[
         // A failure's DETAILS.
         menu: &[],
         shortcut: None,
-        params: "{title?, text?, command?, output?} -> {shown}; the dialog shows the tool's command and output",
+        params: "{title?, text?, command?, output?, dropped?} | {title?, text?, statement, line?, file?, whatToDo?} -> {shown}; the dialog shows the tool's command and output, or the statement",
         enabled: |_| Ok(()),
         run: show_output,
     },
@@ -216,6 +218,10 @@ pub(crate) fn run(app: &mut DbeeApp, c: &UiCommand, params: Json) -> Result<Outc
 
 fn show_output(app: &mut DbeeApp, params: Json) -> Result<Outcome, EngineError> {
     let out = crate::output_dialog::Output::from(&params)?;
+    // Another dialog keeps what is typed in it: the output waits until it is closed.
+    if app.view.dialog.as_ref().is_some_and(|d| !matches!(d, crate::dialogs::Dialog::Output(_))) {
+        return Err(EngineError::Busy("another dialog is open: close it first".into()));
+    }
     app.view.dialog = Some(crate::dialogs::Dialog::Output(Box::new(out)));
     Ok(Outcome::Done(json!({ "shown": true })))
 }

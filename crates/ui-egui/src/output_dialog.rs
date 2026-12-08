@@ -8,14 +8,14 @@
 //! kept only the tool's last lines (`dropped`); then COPY ALL, which copies the command and the
 //! output, and CLOSE (Escape).
 //!
-//! A statement an import stopped at (one the server rejected, or one outside what a dump file
-//! may hold) shows instead: LINE (`4,120 of shop.sql`), STATEMENT (its first 120 characters as the
-//! engine kept them, in at most two lines), and under it the server's whole error or what to do.
-//! COPY ALL then copies the line, the statement and the error.
+//! A statement an import was refused at (a line that names a database of the file's own) shows
+//! instead: LINE (`4,120 of shop.sql`), STATEMENT (its first 120 characters as the engine kept
+//! them, in at most two lines), and under it what to do. COPY ALL then copies the line, the
+//! statement and what to do.
 //!
 //! Automation ids: `dialog-text`, `dialog-command` (value: the whole command), `dialog-output`
 //! (value: its line count), `dialog-output-count`, `dialog-line` (value: the line number, or null),
-//! `dialog-statement`, `dialog-server-error`, `dialog-what-to-do`, `dialog-copy-all`,
+//! `dialog-statement`, `dialog-what-to-do`, `dialog-copy-all`,
 //! `dialog-cancel` (CLOSE).
 
 use dbee_engine::{EngineError, Json};
@@ -41,13 +41,11 @@ pub(crate) struct Output {
     text: String,
     command: Option<String>,
     lines: Vec<String>,
-    /// `… 12 lines left out …`: the tool's first lines the engine did not keep.
-    cut: Option<String>,
+    /// How many of the tool's first lines the engine did not keep, when it left some out.
+    cut: Option<u64>,
     /// Where the statement is: `4,120 of shop.sql`, or the file alone; and its line number.
     at: Option<(String, Option<u64>)>,
     statement: Option<String>,
-    /// The server's whole error, for a statement it rejected.
-    server_error: Option<String>,
     /// What to do, for a statement refused before it ran.
     what_to_do: Option<String>,
 }
@@ -62,7 +60,7 @@ pub(crate) enum Act {
 
 impl Output {
     /// The dialog for `ui.showOutput`'s `{title?, text?, command?, output?, dropped?}`, or a
-    /// statement's `{line?, file?, statement, serverError?, whatToDo?}`: a command, an output or a
+    /// statement's `{line?, file?, statement, whatToDo?}`: a command, an output or a
     /// statement is needed, else there is nothing to show.
     pub(crate) fn from(params: &Json) -> Result<Output, EngineError> {
         let text = |key: &str| params[key].as_str().map(str::to_owned);
@@ -84,22 +82,21 @@ impl Output {
             text: text("text").unwrap_or_default(),
             command,
             lines: output.map(|o| o.lines().map(str::to_owned).collect()).unwrap_or_default(),
-            cut: params["dropped"].as_u64().filter(|n| *n > 0).map(|n| format!("… {} left out …", count(usize::try_from(n).unwrap_or(usize::MAX)))),
+            cut: params["dropped"].as_u64().filter(|n| *n > 0),
             at,
             statement,
-            server_error: some("serverError"),
             what_to_do: some("whatToDo"),
         })
     }
 
-    /// The lines the box shows: the cut line first, when the output was cut, then the output.
-    fn shown(&self) -> impl Iterator<Item = &String> {
-        self.cut.iter().chain(&self.lines)
+    /// The lines the box shows: the cut mark first, when the output was cut, then the output.
+    fn shown(&self) -> Vec<Line<'_>> {
+        self.cut.map(Line::Cut).into_iter().chain(self.lines.iter().map(|l| Line::Text(l))).collect()
     }
 
     /// The first shown line that says `error`, where the box opens.
     fn first_error(&self) -> Option<usize> {
-        self.shown().position(|l| l.to_lowercase().contains("error"))
+        self.shown().iter().position(|l| matches!(l, Line::Text(t) if t.to_lowercase().contains("error")))
     }
 
     /// What COPY ALL copies: the line, the statement and its error; or the command, then the
@@ -111,7 +108,7 @@ impl Output {
                 Some((file, None)) => format!("{file}\n"),
                 None => String::new(),
             };
-            let error = self.server_error.as_ref().or(self.what_to_do.as_ref()).map(|e| format!("\n\n{e}")).unwrap_or_default();
+            let error = self.what_to_do.as_ref().map(|e| format!("\n\n{e}")).unwrap_or_default();
             return format!("{at}{statement}{error}");
         }
         let mut all = self.command.clone().unwrap_or_default();
@@ -119,7 +116,8 @@ impl Output {
             if !all.is_empty() {
                 all.push_str("\n\n");
             }
-            all.push_str(&self.shown().map(String::as_str).collect::<Vec<_>>().join("\n"));
+            let lines: Vec<String> = self.cut.map(|n| Line::Cut(n).words()).into_iter().chain(self.lines.iter().cloned()).collect();
+            all.push_str(&lines.join("\n"));
         }
         all
     }
@@ -133,7 +131,7 @@ fn count(n: usize) -> String {
 /// Draws the dialog for `out`.
 pub(crate) fn draw(ctx: &egui::Context, out: &Output, tags: &mut Tags) -> Act {
     let short = ctx.content_rect().height() < SHORT_WINDOW;
-    let lines: Vec<Line<'_>> = out.shown().map(|l| Line::Text(l)).collect();
+    let lines = out.shown();
     let text = Words::from(out.text.as_str());
     let id = egui::Id::new("dbee-dialog").with("output");
     let shown = dialog::Dialog::new(id, &out.title)
@@ -182,8 +180,7 @@ pub(crate) fn draw(ctx: &egui::Context, out: &Output, tags: &mut Tags) -> Act {
     }
 }
 
-/// LINE, STATEMENT (two lines at most, cut with `…`, whole on hover), and the server's error or
-/// what to do under it.
+/// LINE, STATEMENT (two lines at most, cut with `…`, whole on hover), and what to do under it.
 fn statement_part(ui: &mut egui::Ui, out: &Output, statement: &str, tags: &mut Tags) {
     let t = tokens(ui.ctx());
     if let Some((at, line)) = &out.at {
@@ -198,13 +195,11 @@ fn statement_part(ui: &mut egui::Ui, out: &Output, statement: &str, tags: &mut T
     job.wrap.break_anywhere = true;
     let r = ui.add(Label::new(job)).hint(statement);
     tags.tag_value("dialog-statement", &r, statement);
-    for (said, heading, id) in [(&out.server_error, "Server error", "dialog-server-error"), (&out.what_to_do, "What to do", "dialog-what-to-do")] {
-        if let Some(said) = said {
-            ui.add_space(DIALOG_BODY_GAP);
-            label(ui, heading, |_| {});
-            let r = ui.add(Label::new(Text::Body.rich(said.as_str()).color(t.text)).wrap());
-            tags.tag_value(id, &r, said.as_str());
-        }
+    if let Some(said) = &out.what_to_do {
+        ui.add_space(DIALOG_BODY_GAP);
+        label(ui, "What to do", |_| {});
+        let r = ui.add(Label::new(Text::Body.rich(said.as_str()).color(t.text)).wrap());
+        tags.tag_value("dialog-what-to-do", &r, said.as_str());
     }
     ui.add_space(DIALOG_BODY_GAP);
 }
@@ -227,15 +222,15 @@ mod tests {
         assert!(Output::from(&json!({ "command": " " })).is_err(), "a blank command is none");
     }
 
-    /// A statement an import stopped at: its line in the file, the statement and the server's
-    /// error, which COPY ALL copies; without a line, the file alone.
+    /// A statement an import was refused at: its line in the file, the statement and what to do,
+    /// which COPY ALL copies; without a line, the file alone.
     #[test]
-    fn a_rejected_statement_shows_where_it_is_and_why() {
+    fn a_refused_statement_shows_where_it_is_and_what_to_do() {
         let out = Output::from(&json!({ "title": "The import failed", "line": 4120, "file": "shop.sql",
-            "statement": "ALTER TABLE public.orders OWNER TO app_owner", "serverError": "role \"app_owner\" does not exist" }))
+            "statement": "USE `other`;", "whatToDo": "Make the dump of one database." }))
         .unwrap();
         assert_eq!(out.at, Some(("4,120 of shop.sql".to_owned(), Some(4120))));
-        assert_eq!(out.all(), "Line 4,120 of shop.sql\nALTER TABLE public.orders OWNER TO app_owner\n\nrole \"app_owner\" does not exist");
+        assert_eq!(out.all(), "Line 4,120 of shop.sql\nUSE `other`;\n\nMake the dump of one database.");
         let refused =
             Output::from(&json!({ "file": "shop.sql", "statement": "ALTER SYSTEM SET x = 1", "whatToDo": "Use a file a dump tool made." })).unwrap();
         assert_eq!(refused.at, Some(("shop.sql".to_owned(), None)));
@@ -247,10 +242,39 @@ mod tests {
     #[test]
     fn a_cut_output_says_how_many_lines_were_left_out() {
         let out = Output::from(&json!({ "command": "pg_dump shop", "output": "a\npg_dump: error: b", "dropped": 12 })).unwrap();
-        assert_eq!(out.shown().next().map(String::as_str), Some("… 12 lines left out …"));
+        assert_eq!(out.shown().first(), Some(&Line::Cut(12)));
         assert_eq!(out.first_error(), Some(2), "the cut line first");
         assert_eq!(out.all(), "pg_dump shop\n\n… 12 lines left out …\na\npg_dump: error: b");
         let whole = Output::from(&json!({ "output": "a", "dropped": 0 })).unwrap();
-        assert_eq!(whole.shown().count(), 1, "nothing left out: no cut line");
+        assert_eq!(whole.shown().len(), 1, "nothing left out: no cut line");
+    }
+
+    /// The cut line is the log box's cut mark: grey, and not one of the output's lines, which
+    /// `dialog-output` counts as OUTPUT's label does.
+    #[test]
+    fn the_cut_line_is_grey_and_not_an_output_line() {
+        use crate::components::{both, showcase, texts};
+        for (theme, t) in both() {
+            let out = Output::from(&json!({ "command": "pg_dump shop", "output": "a\npg_dump: error: b", "dropped": 12 })).unwrap();
+            let mut ready = false;
+            let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(1000.0, 700.0)).build_ui_state(
+                move |ui, tags: &mut Tags| {
+                    if !ready {
+                        showcase::prepare(ui.ctx(), theme);
+                        ready = true;
+                        ui.ctx().request_repaint();
+                        return;
+                    }
+                    tags.begin_frame();
+                    draw(ui.ctx(), &out, tags);
+                },
+                Tags::default(),
+            );
+            h.run();
+            assert_eq!(h.state().value("dialog-output"), Some(&json!(2)), "{theme:?}: the output's two lines");
+            let drawn = texts(&h.output().shapes);
+            let cut = drawn.iter().find(|(w, _, _)| w == "… 12 lines left out …").map(|(_, _, c)| *c);
+            assert_eq!(cut, Some(t.text_muted), "{theme:?}: grey: {drawn:?}");
+        }
     }
 }

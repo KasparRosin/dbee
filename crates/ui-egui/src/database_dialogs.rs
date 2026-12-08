@@ -21,9 +21,10 @@
 //! a refusal known before the run its two lines. CHOOSE TOOL… beside LOOK AGAIN asks for the folder
 //! the tool is in and sends it to `database.setTool`; a picked tool's line has CHANGE (the same
 //! picker) and SEARCH AGAIN (the pick forgotten); a refused pick is said first. EXPORT is off with the reason on
-//! hover. A run that answers `toolMissing` or `toolRefused`, at once or later as the job's error,
-//! shows the same block in this dialog, reopened with the choices made: the export may look for
-//! its tool only once it runs, so these can come after the dialog has closed.
+//! hover. A run that answers `toolMissing` or `toolRefused` at once shows the same block in this
+//! dialog. The export looks for its tool again once it runs, so these can also come after the
+//! dialog has closed: then the failure notice's REOPEN opens the dialog again with the choices
+//! made and the block; nothing opens unasked.
 //!
 //! The outcome is the export's notice ([`crate::transfers::ended`]).
 //!
@@ -32,7 +33,8 @@
 //! `dialog-format` (`archive`, `sql`) and `dialog-format-<id>`, `dialog-format-unfit` (value: why the
 //! chosen format can't be written with the tool, and what it needs), `dialog-keep-owners`,
 //! `dialog-tables-*` (the check list), `dialog-file`, `dialog-file-error`, `dialog-file-note`,
-//! `dialog-choose`, `dialog-tool` (value `{state, tool, version, path}`, state `asking`,
+//! `dialog-off` (value: why EXPORT is off when nothing else on the screen says it: FILE empty,
+//! no table ticked), `dialog-choose`, `dialog-tool` (value `{state, tool, version, path}`, state `asking`,
 //! `found`, `picked`, `missing`, `sandboxed`, `refused`), `dialog-tls-note` (value: the sentence),
 //! `dialog-needs-tool17`, `dialog-refused`
 //! (value `{code, why, whatToDo}`), the block's `dialog-tool-found` (value: the `Found:` lines),
@@ -58,7 +60,7 @@ use crate::components::menu::Item;
 use crate::components::segmented::Segmented;
 use crate::components::tooltip::Hint;
 use crate::connections::tilde;
-use crate::export_dialog::{FileField, REPLACES, SHORT_WINDOW, TICK_ONE, default_folder, note_line};
+use crate::export_dialog::{FileField, NAME_THE_FILE, REPLACES, SHORT_WINDOW, TICK_ONE, default_folder, note_line};
 use crate::picker::{self, Ask, Wanted};
 use crate::theme::size::{BUTTON_GAP, CHECK_LIST_ROWS, CHECK_LIST_SHORT_ROWS, DIALOG_BODY_GAP, FIELD_GAP};
 use crate::theme::{self, Text, Words};
@@ -526,6 +528,14 @@ fn install_part(install: &Json) -> Option<String> {
     install["line"].as_str().map(str::trim).filter(|l| !l.is_empty()).map(str::to_owned)
 }
 
+/// `words` and then `tool` as names: each program of what the engine names together
+/// (`pg_restore and psql`) a name of its own, the `and` between them plain words.
+fn and_tools(words: Words, tool: &str) -> Words {
+    let mut programs = tool.split(" and ");
+    let first = words.name(programs.next().unwrap_or_default());
+    programs.fold(first, |w, program| w.plain(" and ").name(program))
+}
+
 pub(crate) fn tool_says(tool: &Tool, name: &str, server: &str) -> ToolSays {
     let blank = |state| ToolSays {
         state,
@@ -579,14 +589,14 @@ pub(crate) fn tool_says(tool: &Tool, name: &str, server: &str) -> ToolSays {
                     ToolSays {
                         state,
                         value: json!({ "state": state, "tool": tool, "version": version, "path": path }),
-                        line: Some((Words::from("Runs ").name(tool).plain(format!(" {version} (")).name(folder_of(path)).plain(")."), false)),
+                        line: Some((and_tools(Words::from("Runs "), tool).plain(format!(" {version} (")).name(folder_of(path)).plain(")."), false)),
                         // What the tool checks otherwise than dbee's own connection.
                         second: t["tlsNote"]["message"].as_str().map(str::to_owned),
                         ..blank(state)
                     }
                 }
                 None => {
-                    let first = Words::from("dbee needs ").name(needed).plain(format!(" {at_least} or newer"));
+                    let first = and_tools(Words::from("dbee needs "), needed).plain(format!(" {at_least} or newer"));
                     let first = if server.is_empty() { first.plain(".") } else { first.plain(format!(" for {server}.")) };
                     ToolSays {
                         line: Some((first, true)),
@@ -753,6 +763,18 @@ fn database_part(ui: &mut egui::Ui, form: &mut DatabaseForm, tags: &mut Tags) {
     }
 }
 
+/// Why EXPORT is off that nothing else on the screen says: FILE empty, no table ticked. The
+/// text line asks for the database first; the tool's lines and FORMAT's say theirs.
+fn off_here(form: &DatabaseForm) -> Option<&'static str> {
+    if form.chooses_database() && form.database.is_empty() {
+        None
+    } else if form.file.text.trim().is_empty() {
+        Some(NAME_THE_FILE)
+    } else {
+        (!form.whole && !form.ticked.contains(&true)).then_some(TICK_ONE)
+    }
+}
+
 /// Draws the dialog for `form` with the tool as the window knows it, and acts on it.
 pub(crate) fn draw(ctx: &egui::Context, form: &mut DatabaseForm, tool: &Tool, pickers: &mut picker::Pickers, tags: &mut Tags) -> Act {
     if form.file.picked(pickers) {
@@ -885,6 +907,12 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut DatabaseForm, tool: &Tool, pi
             if form.file.error.is_none() {
                 note_line(ui, there.then_some(REPLACES), short, "dialog-file-note", tags);
             }
+            // Why EXPORT is off, under the fields, when nothing else on the screen says it.
+            if let Some(why) = off_here(form) {
+                ui.add_space(FIELD_GAP);
+                let r = ui.add(egui::Label::new(Text::Small.rich(why).color(t.text_muted)).wrap());
+                tags.tag_value("dialog-off", &r, why);
+            }
             if !first {
                 tool_part(ui, &says, needs.as_deref(), tags, &mut asked);
             }
@@ -899,10 +927,8 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut DatabaseForm, tool: &Tool, pi
         .show(ctx);
     let why_off = if form.chooses_database() && form.database.is_empty() {
         Some(CHOOSE_DATABASE.to_owned())
-    } else if !form.whole && !form.ticked.contains(&true) {
-        Some(TICK_ONE.to_owned())
     } else {
-        says.off.clone().or_else(|| unfit.clone())
+        off_here(form).map(str::to_owned).or_else(|| says.off.clone()).or_else(|| unfit.clone())
     };
     crate::dialogs::tagged_off(tags, &shown, &text, why_off.as_deref());
     let live = shown.buttons.first().is_some_and(|(b, _)| b.enabled);
@@ -1241,6 +1267,18 @@ mod tests {
         let says = tool_says(&t, "pg_dump", "").refused_pick(Some("`/opt/x/pg_dump` is 14.25, older than 18."));
         assert_eq!(says.pick_refused.as_deref(), Some("`/opt/x/pg_dump` is 14.25, older than 18."));
         assert_eq!(tool_says(&t, "pg_dump", "").refused_pick(None).pick_refused, None);
+    }
+
+    /// An archive's import runs two tools, which the engine names together (`pg_restore and
+    /// psql`): each is a name, the `and` between them plain words.
+    #[test]
+    fn two_tools_are_two_names_and_the_and_is_plain() {
+        let chosen = json!({ "tool": "pg_restore and psql", "version": "18.7", "path": "/usr/lib/postgresql/18/bin/pg_restore", "picked": false });
+        let t = Tool::Known(json!({ "needs": { "tool": "pg_restore and psql", "atLeast": "18" }, "chosen": chosen, "found": [] }));
+        let line = tool_says(&t, "pg_restore", "").line.map(|(w, _)| w);
+        let runs =
+            Words::from("Runs ").name("pg_restore").plain(" and ").name("psql").plain(" 18.7 (").name("/usr/lib/postgresql/18/bin").plain(").");
+        assert_eq!(line, Some(runs));
     }
 
     #[test]

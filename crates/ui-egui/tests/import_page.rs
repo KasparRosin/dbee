@@ -370,6 +370,36 @@ fn a_column_that_needs_a_value_stops_the_import_in_view() {
     assert!(ui.texts().iter().any(|(_, g)| g.text() == words), "IMPORT's hover");
 }
 
+/// A file whose header names a column twice: the table's column of that name takes neither until
+/// one is chosen under FROM. Its FROM has the error edge, the note line says it in danger, and
+/// IMPORT is off with the same words; once a column is chosen, the words go.
+#[test]
+fn a_column_the_file_names_twice_is_chosen_under_from() {
+    let db = dbee_testkit::require_testdb!();
+    let made = prices_table(db, DEFAULTED);
+    let text = "id;product;price;valid_from;product\n1;Coffee;3,50;01.03.2026;Tea\n3;Cocoa;3,10;02.04.2026;Milk\n";
+    let mut ui = page_on(db, &made.0, text, SIZE);
+    let words = "The file has more than one column named `product`: choose its column under FROM.";
+    assert_eq!(ui.value("import-note"), json!(words));
+    let product = from(&mut ui, "product");
+    assert_eq!(ui.value(&product)["twiceInFile"], json!(true));
+    ui.click("import-same-key-stop");
+    ui.frame();
+    assert!(!enabled(&mut ui, "import-run"));
+    let run = ui.drawn("import-run").center();
+    ui.rest(run);
+    assert!(ui.texts().iter().any(|(_, g)| g.text() == words), "IMPORT's hover");
+    ui.hover_away();
+    // The second `product` chosen: the engine reads the file again with it.
+    ui.click(&product);
+    ui.frame();
+    ui.click(&format!("{product}-file-4"));
+    ui.until("the draft with the choice", |ui| ui.document()["import"]["draft"]["twiceInFile"] == json!([]));
+    ui.frame();
+    assert_ne!(ui.tag("import-note").map(|t| t["value"].clone()), Some(json!(words)), "the words go");
+    assert!(enabled(&mut ui, "import-run"), "IMPORT on");
+}
+
 /// A value the preview can't store: the band names the row and the column with the engine's
 /// words, the cell is marked, IMPORT is off.
 #[test]

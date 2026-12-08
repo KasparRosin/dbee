@@ -466,7 +466,6 @@ fn export(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
             "tool": tool,
             "suggested": suggested_name(database.as_deref()),
             "folder": load_folder(s.config_dir.as_deref(), Folder::Export),
-            "nonTransactional": [],
             "needsTool17": needs_tool17,
         });
         return open_dialog(s, "exportDatabase", data);
