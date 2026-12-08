@@ -130,7 +130,6 @@ impl<'a> Dialog<'a> {
         self
     }
 
-    /// Its card's width in a window `window` wide.
     fn width(&self, window: f32) -> f32 {
         if self.wide { DIALOG_WIDE_W.min(window - 2.0 * DIALOG_MARGIN).max(DIALOG_W.min(window)) } else { DIALOG_W }
     }

@@ -1,19 +1,8 @@
 //! The import page: a tab that previews one file's import into a table, lets the user say which
 //! file column feeds each table column, and runs it, or makes a new table from the file.
 //!
-//! Top to bottom: the file bar (FILE, CHOOSE, the file's facts at the right: `3 rows  5 columns`);
-//! the read-as row (DELIMITER for CSV, DECIMAL, DATES), each opening on what the preview used; the
-//! note line when there is something to say (a name the file has for more than one column, or a
-//! column that needs a value, in danger; else the file columns no table column takes), with MATCH BY NAME at its right once the matching differs from
-//! the name match; the error band when the preview found a value that can't be stored; then the
-//! grid of the table's columns, a FROM dropdown over each (the file column that feeds it, or
-//! `default`, or `generated`), the rows as they will be stored; last the bottom bar: the same-key
-//! choice (STOP, UPDATE, SKIP, none chosen at first) or what stands in its place, the rows shown
-//! of the file's, CANCEL and IMPORT. What stops the import is said on the page and on IMPORT's
+//! What stops the import is said on the page and on IMPORT's
 //! hover; at 640 × 420 the note line and the band come before the grid, so they show unscrolled.
-//! The bottom bar is pinned to the page's foot; what is above it scrolls as one page when the
-//! window is too short for it and for the grid's header and three rows, which the grid never
-//! gives up.
 //!
 //! Everything the page says of the file is the engine's draft (`ImportDraft`): the window works out
 //! nothing the engine does. Each choice reruns `import.preview` with the whole matching as
@@ -66,7 +55,6 @@ use crate::tree::thousands;
 
 /// A column on this page is at least this wide: room for its FROM dropdown.
 const COLUMN_MIN_W: f32 = 96.0;
-/// The FROM row's height, its dropdowns centred in it.
 const FROM_ROW_H: f32 = 36.0;
 /// FILE is never narrower than this; the file's facts beside it give way first.
 const FILE_LEAST_W: f32 = 160.0;
@@ -484,13 +472,11 @@ pub(crate) fn show(app: &mut DbeeApp, ui: &mut egui::Ui, id: TabId) -> bool {
         {
             page.file = tilde(&d.path.display().to_string());
         }
-        // CHOOSE's answer.
         let picked = choose_answer(page, &mut view.pick);
         let busy = tab.previewing.is_some();
         // FILE's file could not be read: what the page still shows is another file's, so its
         // rows are dimmed and its facts are not said beside FILE.
         let stale = page.file_error.is_some() && tab.draft.as_ref().is_some_and(|d| crate::export_dialog::untilde(page.file.trim()) != d.path);
-        // The page's import: the transfer started from this tab.
         let transfer = session.state().transfers.iter().find(|t| !t.kind.is_export() && matches!(t.from, TransferFrom::Tab(f) if f == id));
         let running = tab.running.is_some() || transfer.is_some();
         // The job is the tab's before its transfer is listed and after it ends: IMPORT stays off
@@ -550,7 +536,6 @@ pub(crate) fn show(app: &mut DbeeApp, ui: &mut egui::Ui, id: TabId) -> bool {
         ScrollArea::vertical().id_salt(("import-page-scroll", id.0)).auto_shrink([false, false]).show(&mut top, |ui| {
             ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
             let start = ui.cursor().top();
-            // ---- the file bar
             file_part(ui, id, page, &mut view.pick, said.as_ref(), (stale, busy, running, picked), tags, &mut asked);
             let (Some(draft), Some(said)) = (tab.draft.as_deref(), said.as_ref()) else {
                 // Nothing read yet.
@@ -561,13 +546,10 @@ pub(crate) fn show(app: &mut DbeeApp, ui: &mut egui::Ui, id: TabId) -> bool {
                 });
                 return;
             };
-            // ---- the read-as row: its pairs go on as many lines as the page's width needs
             read_as_row(ui, id, draft, said, &base, (busy, running), tags, &mut asked);
-            // ---- a new table: its name row and its COLUMNS, under the read-as row
             if let Some(nt) = &draft.new_table {
                 new_table_part(ui, id, draft, nt, page, busy || running, tags, &mut asked);
             }
-            // ---- the note line, MATCH BY NAME at its right
             note_line(ui, id, draft, said, (key_why, off_why.as_deref()), (busy, running), tags, &mut asked);
             // ---- the band: the last run's failure, else what the preview found
             let failed = page.failed.as_ref().map(|(heading, m)| ((*heading).to_owned(), m.clone()));
@@ -584,7 +566,6 @@ pub(crate) fn show(app: &mut DbeeApp, ui: &mut egui::Ui, id: TabId) -> bool {
             let mut grid = ui.new_child(UiBuilder::new().max_rect(rect).layout(Layout::top_down(Align::Min)));
             grid_part(&mut grid, id, draft, said, busy || running || stale, tags, &mut asked);
         });
-        // ---- the bottom bar
         if let (Some(draft), Some(said)) = (draft, said.as_ref()) {
             let foot = Rect::from_min_max(pos2(body.left(), split), body.max);
             let mut bottom = ui.new_child(UiBuilder::new().max_rect(foot).layout(Layout::left_to_right(Align::Center)));
@@ -755,7 +736,6 @@ fn file_part(
             tags.tag_value("import-file-error", &r, e.as_str());
         });
     }
-    // A file named (typed and Enter, or picked) is read.
     let path = crate::export_dialog::untilde(page.file.trim());
     if (enter || picked) && !page.file.trim().is_empty() {
         asked.push(Asked::Preview(json!({ "tab": id.0, "path": path })));
@@ -1010,7 +990,6 @@ fn read_as_pair(ui: &mut egui::Ui, id: TabId, pair: ReadAs, draft: &ImportDraft,
             };
             let mut chosen = None;
             let r = Dropdown::new(("import-encoding", id.0), &shown).width(ENCODING_W).muted(unread).error(unread).show(ui, |ui| {
-                // The encodings the engine reads, as its draft lists them.
                 for e in draft.encodings.iter().map(String::as_str) {
                     let item = ui.add(Item::new(&word(e)).choice(Some(now == Some(e))));
                     tags.tag(&format!("import-encoding-{e}"), &item);
@@ -1117,7 +1096,6 @@ fn new_table_part(
         p["addId"] = json!(add_id);
         Asked::Preview(p)
     };
-    // The name row.
     bar(ui, BAR_H, |ui| {
         ui.add_enabled_ui(!off, |ui| {
             ui.label(Text::Label.rich("Table").color(t.text_muted));
@@ -1133,7 +1111,6 @@ fn new_table_part(
             }
         });
     });
-    // COLUMNS: its header, then a row per column.
     let (name_w, type_w) = columns_widths(ui.available_width() - 2.0 * FILTER_BAR_PAD_X);
     let (head, _) = ui.allocate_exact_size(vec2(ui.available_width(), GRID_HEADER_H), Sense::hover());
     ui.painter().rect_filled(head, 0.0, t.fill);
@@ -1175,7 +1152,6 @@ fn new_table_part(
     let names = page.names.clone();
     ScrollArea::vertical().id_salt(("newtable-columns-scroll", id.0)).max_height(COLUMNS_ROW_H * 6.0).auto_shrink([false, true]).show(ui, |ui| {
         ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
-        // dbee's added key column.
         if nt.add_id {
             row(ui, &mut |ui| {
                 let k = ui.add_sized(vec2(COLUMNS_KEY_W, COLUMNS_ROW_H), IconButton::plain(Icon::Key).on(true).ink(t.key));
@@ -1608,7 +1584,6 @@ fn grid_part(ui: &mut egui::Ui, id: TabId, draft: &ImportDraft, said: &Said, bus
                     x += w;
                 }
             }
-            // The header: name and type, the key's mark.
             let (head, _) = ui.allocate_exact_size(vec2(total, GRID_HEADER_H), Sense::hover());
             ui.painter().rect_filled(head, 0.0, t.fill);
             ui.painter().hline(head.x_range(), head.bottom() - 0.5, egui::Stroke::new(1.0, t.line));
@@ -1627,7 +1602,6 @@ fn grid_part(ui: &mut egui::Ui, id: TabId, draft: &ImportDraft, said: &Said, bus
                 p.galley(pos2(left, head.center().y - g.size().y / 2.0), g, t.text);
                 x += w;
             }
-            // The rows as they will be stored.
             let faded = if busy { 0.5 } else { 1.0 };
             for (r, values) in draft.rows.iter().enumerate() {
                 let (line, _) = ui.allocate_exact_size(vec2(total, ROW_H), Sense::hover());

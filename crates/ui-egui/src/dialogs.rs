@@ -786,7 +786,6 @@ fn import_database(app: &mut DbeeApp, ctx: &egui::Context) {
         }
         Asked::ChooseTool => {}
         Asked::SetTool(path) => {
-            // The family of the tool the file's facts name.
             let family = match app.view.dialog.as_ref() {
                 Some(Dialog::ImportDatabase(form)) => form.family(),
                 _ => None,

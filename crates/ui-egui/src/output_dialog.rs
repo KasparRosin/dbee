@@ -128,7 +128,6 @@ fn count(n: usize) -> String {
     if n == 1 { "1 line".to_owned() } else { format!("{} lines", thousands(n as u64)) }
 }
 
-/// Draws the dialog for `out`.
 pub(crate) fn draw(ctx: &egui::Context, out: &Output, tags: &mut Tags) -> Act {
     let short = ctx.content_rect().height() < SHORT_WINDOW;
     let lines = out.shown();

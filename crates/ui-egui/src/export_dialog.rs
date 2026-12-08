@@ -5,13 +5,6 @@
 //! to write them (with the list of what the fresh session lacks, `differs`), or only the rows
 //! shown are saved and why (`rows: "shown"` is then sent).
 //!
-//! Title `Export`; a text line saying what is exported (never a control); FORMAT (CSV, JSON, JSON
-//! LINES, SQL), the format's options in a row that keeps its height so the buttons never move
-//! (CSV: DELIMITER and Header row; JSON and JSON Lines: one grey line; SQL: TABLE NAME); FILE,
-//! prefilled with the engine's suggested name in the last export folder (`~` for the home), with
-//! CHOOSE beside it; then CANCEL and EXPORT. Changing FORMAT changes the extension unless one of
-//! another format was typed.
-//!
 //! EXPORT writes straight to FILE. Before it runs: an empty FILE keeps it off; a
 //! folder that is not there is said under FILE, and the dialog stays. A file already there reads
 //! `Replaces the file there.` under FILE, and EXPORT then replaces it (`force`) without asking
@@ -49,7 +42,6 @@ use crate::theme::size::{BUTTON_GAP, CHECK_LIST_ROWS, CHECK_LIST_SHORT_ROWS, CHE
 use crate::theme::{self, Text, Words};
 use crate::tree::thousands;
 
-/// The formats, as FORMAT offers them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Format {
     Csv,
@@ -76,7 +68,6 @@ impl Format {
     }
 }
 
-/// FORMAT's segments.
 const FORMATS: [(Format, &str); 4] = [(Format::Csv, "CSV"), (Format::Json, "JSON"), (Format::Jsonl, "JSON Lines"), (Format::Sql, "SQL")];
 
 /// DELIMITER's choices: the character, its words, its row's id.
@@ -203,7 +194,6 @@ impl ExportForm {
         }
     }
 
-    /// TABLE NAME `sql_table` and FILE `file`.
     fn with(mut self, sql_table: String, file: PathBuf) -> ExportForm {
         self.sql_table = sql_table;
         self.file = FileField::new(tilde(&file.display().to_string()));
@@ -528,7 +518,6 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut ExportForm, pickers: &mut pic
                 let row = file_part(ui, form, short, there, tags);
                 (entered, choose) = (row.entered, row.choose);
             }
-            // Why EXPORT is off, on the screen under the fields.
             off = off_why(form);
             if let Some(why) = off {
                 ui.add_space(DIALOG_BODY_GAP);
@@ -803,7 +792,6 @@ pub(crate) struct FileRow {
     pub changed: bool,
     /// Enter in the field.
     pub entered: bool,
-    /// CHOOSE was clicked.
     pub choose: bool,
 }
 

@@ -1,18 +1,6 @@
 //! Export Database…: `database.export`'s `exportDatabase` dialog, from the File menu
 //! (and on MySQL and MariaDB a schema row's menu).
 //!
-//! Title `Export database`; a text line naming the connection and the database with its table
-//! count; WHAT (STRUCTURE AND DATA, STRUCTURE, DATA); SCOPE (WHOLE DATABASE, TABLES) with, on
-//! PostgreSQL, FORMAT (ARCHIVE, SQL) beside it; on PostgreSQL with SQL, "Keep owners and grants";
-//! with TABLES the check list, none ticked at first; FILE with CHOOSE, the engine's name for the
-//! file (`shop-2026-12-05-1432.dump`, `.sql` for SQL) until a name is typed; then the tool line, read from the
-//! connection's `ToolState` (`database.findTools` runs each time the dialog opens): `Runs
-//! pg_dump 18.7 (/usr/lib/postgresql/18/bin).`, under it the state's `tlsNote` in grey when it has
-//! one (MySQL and MariaDB through SSH under verify-full: what the tool checks), and `The file will
-//! need PostgreSQL tools 17 or newer to read it.` when the dialog data says `needsTool17`. SQLite
-//! has no tool, and neither WHAT, SCOPE nor FORMAT: a line says the file is a copy of the whole
-//! database, which SQLite makes (`VACUUM INTO`), and FILE ends in `.sqlite`.
-//!
 //! Without a fitting tool the tool block stands in the tool line's place: what
 //! is needed and for which server, what was found and why each does not fit, how to install the
 //! right one (the distribution's package with COPY; the vendor's when the distribution's is too
@@ -81,10 +69,8 @@ const KEEP_OWNERS_HOVER: &str = "Off: the file makes no owners and no GRANTs, so
 pub(crate) const ONLY_TABLES: &str = "Only tables: views, functions and other objects are left out.";
 /// What a SQLite database's export writes, in the place of WHAT and SCOPE.
 const SQLITE_COPY: &str = "The file is a copy of the whole database, made by SQLite.";
-/// The line under the tool line when the tool is 17 or newer.
 /// Why EXPORT is off while a MySQL or MariaDB connection without a default database has none chosen.
 const CHOOSE_DATABASE: &str = "Choose the database to export.";
-/// DATABASE's width.
 const DATABASE_W: f32 = 320.0;
 const NEEDS_17: &str = "The file will need PostgreSQL tools 17 or newer to read it.";
 /// SCOPE and FORMAT side by side, 16 apart; SCOPE's column as wide as its segments, so the
@@ -113,7 +99,6 @@ pub(crate) enum Tool {
     Failed(String),
 }
 
-/// The export database dialog's state.
 #[derive(Debug)]
 pub(crate) struct DatabaseForm {
     connection: Json,
@@ -288,7 +273,6 @@ impl DatabaseForm {
         self.family.clone()
     }
 
-    /// The tables ticked.
     fn picked(&self) -> Vec<&(String, String)> {
         self.tables.iter().zip(&self.ticked).filter(|(_, t)| **t).map(|(n, _)| n).collect()
     }
@@ -887,7 +871,6 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut DatabaseForm, tool: &Tool, pi
             if form.file.error.is_none() {
                 note_line(ui, there.then_some(REPLACES), short, "dialog-file-note", tags);
             }
-            // Why EXPORT is off, under the fields, when nothing else on the screen says it.
             if let Some(why) = off_here(form) {
                 ui.add_space(FIELD_GAP);
                 let r = ui.add(egui::Label::new(Text::Small.rich(why).color(t.text_muted)).wrap());

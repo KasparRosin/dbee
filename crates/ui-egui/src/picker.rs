@@ -110,7 +110,6 @@ pub(crate) struct Picker {
     started: Instant,
 }
 
-/// A picker's answer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Answer {
     Picked(PathBuf),
@@ -157,7 +156,6 @@ impl Picker {
         (tx, Picker { target, title, stopped: false, rx, started: Instant::now() })
     }
 
-    /// Its answer, once it has one.
     fn answer(&self) -> Option<Answer> {
         match self.rx.try_recv() {
             Err(TryRecvError::Empty) => None,

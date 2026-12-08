@@ -353,7 +353,6 @@ fn wide_dialog() -> Dialog<'static> {
 /// The names the check lists show: a schema's tables, one with capitals.
 const CHECK_NAMES: [&str; 12] =
     ["customers", "dealers", "events", "Invoices", "line_items", "orders", "payments", "prices", "products", "refunds", "shipments", "users"];
-/// A check list's width in the showcase.
 const CHECK_LIST_W: f32 = 280.0;
 
 /// Check lists none ticked, mixed and all ticked, then one in its 3-row form.
@@ -428,7 +427,6 @@ fn small_states(ui: &mut Ui) {
     ui.add(Label::new(Text::Small.rich_as_written("price needs a value: choose a column or a default.").color(t.danger)));
 }
 
-/// A log box's width in the showcase.
 const LOG_BOX_W: f32 = 400.0;
 
 /// Log boxes: a short output, a long one opened at its first error line, a cut one; 6 lines tall
