@@ -2028,6 +2028,28 @@ fn exported(ui: &mut Ui, name: &str) -> std::path::PathBuf {
     path
 }
 
+/// A window of `size` on a new database of its own on pg14, with two tables in schema `shop`,
+/// dropped at the end (the guard comes first, so the window closes before it). A whole-database
+/// dump of it reads only what the test made; one of pg14's shared `dbee` fails when another test
+/// drops a table of its own there meanwhile. The `String` is the database's name.
+fn on_own_database(db: &dbee_testkit::TestDb, size: egui::Vec2) -> (dbee_testkit::DropAtEnd<'_>, String, Ui) {
+    let server = pg14_server(db);
+    let own = dbee_testkit::unique("m4_own");
+    let drop = dbee_testkit::DropAtEnd::new(server, [format!("DATABASE IF EXISTS \"{own}\" WITH (FORCE)")]);
+    dbee_testkit::psql(server, &format!("CREATE DATABASE \"{own}\"")).unwrap();
+    for sql in [
+        "CREATE SCHEMA shop",
+        "CREATE TABLE shop.orders (id int PRIMARY KEY, note text)",
+        "CREATE TABLE shop.parts (id int PRIMARY KEY, name text)",
+    ] {
+        sql_on(db, server, &own, sql);
+    }
+    let mut config = pg14(db);
+    config.database = own.clone();
+    let ui = Ui::connected_with(db, Setup { config: Some(config), size, ..Setup::default() });
+    (drop, own, ui)
+}
+
 /// NAME set to `name`, as typed.
 fn type_name(ui: &mut Ui, name: &str) {
     ui.focus("dialog-name");
@@ -2045,7 +2067,7 @@ const RUNS_PSQL: &str = "psql runs this file like a script, with your connection
 #[test]
 fn a_read_dump_says_whose_rights_it_runs_with_before_import() {
     let db = dbee_testkit::require_testdb!();
-    let mut ui = Ui::connected_in(db, egui::vec2(640.0, 420.0));
+    let (_own, _, mut ui) = on_own_database(db, egui::vec2(640.0, 420.0));
     let path = exported(&mut ui, "shop.dump");
     import_file(&mut ui, &path);
     assert_eq!(ui.value("dialog-trust"), json!(RUNS_PSQL));
@@ -2054,14 +2076,14 @@ fn a_read_dump_says_whose_rights_it_runs_with_before_import() {
     assert!(trust.top() >= 0.0 && trust.bottom() <= 420.0, "in view: {trust:?}");
 }
 
-/// A real archive of pg14's `dbee`: its fact line; its tool, the engine's (pg_restore and the psql
-/// beside it, found); its tables, all ticked; NAME the engine's suggestion, the file's database
-/// and day; Keep owners and grants offered, off; IMPORT on and nothing said under the fields. The
-/// keyboard starts on FILE.
+/// A real archive of a database of its own: its fact line; its tool, the engine's (pg_restore and
+/// the psql beside it, found); its tables, all ticked; NAME the engine's suggestion, the file's
+/// database and day; Keep owners and grants offered, off; IMPORT on and nothing said under the
+/// fields. The keyboard starts on FILE.
 #[test]
 fn import_database_reads_the_file_and_says_what_it_is() {
     let db = dbee_testkit::require_testdb!();
-    let mut ui = on_orders(db);
+    let (_own, own, mut ui) = on_own_database(db, egui::vec2(1400.0, 900.0));
     menu(&mut ui, "File", "database.import");
     ui.until("the import dialog", |ui| ui.tag("dialog-file").is_some());
     assert!(ui.focused("dialog-file"), "the keyboard starts on FILE");
@@ -2071,12 +2093,12 @@ fn import_database_reads_the_file_and_says_what_it_is() {
     let path = exported(&mut ui, "shop.dump");
     import_file(&mut ui, &path);
     let facts = ui.value("dialog-file-facts");
-    assert!(facts.as_str().is_some_and(|f| f.starts_with("Archive of dbee from PostgreSQL 14.") && f.ends_with(" tables.")), "{facts}");
+    assert!(facts.as_str().is_some_and(|f| f.starts_with(&format!("Archive of {own} from PostgreSQL 14.")) && f.ends_with(" tables.")), "{facts}");
     let tool = ui.value("dialog-tool");
     assert_eq!((tool["state"].clone(), tool["tool"].clone()), (json!("found"), json!("pg_restore and psql")), "an archive's two programs: {tool}");
     assert_eq!(ui.value("dialog-tables-all"), json!("all"), "an archive's tables, all ticked");
     let name = ui.value("dialog-name");
-    assert!(name.as_str().is_some_and(|n| n.starts_with("dbee_20")), "the file's database and day: {name}");
+    assert!(name.as_str().is_some_and(|n| n.starts_with(&format!("{own}_20"))), "the file's database and day: {name}");
     assert_eq!(ui.value("dialog-keep-owners"), json!(false));
     assert!(ui.tag("dialog-owners").is_none(), "an archive's owners are a choice");
     assert_eq!(ui.value("dialog-ok"), json!("Import"));
@@ -2084,21 +2106,21 @@ fn import_database_reads_the_file_and_says_what_it_is() {
     assert!(ui.tag("dialog-off").is_none(), "nothing stops it");
 }
 
-/// Real plain SQL of pg14's `dbee`, gzipped: read through the gzip; psql is its tool; no tables
-/// are listed and Keep owners and grants is not offered: one line says the file's owners and
-/// grants are applied as written.
+/// Real plain SQL of a database of its own, gzipped: read through the gzip (a plain dump does not
+/// name its database); psql is its tool; no tables are listed and Keep owners and grants is not
+/// offered: one line says the file's owners and grants are applied as written.
 #[test]
 fn plain_sql_runs_in_psql_and_its_owners_are_applied_as_written() {
     let db = dbee_testkit::require_testdb!();
     let gzip = dbee_testkit::require_tool!(dbee_testkit::on_path("gzip"), "gzip");
-    let mut ui = on_orders(db);
+    let (_own, _, mut ui) = on_own_database(db, egui::vec2(1400.0, 900.0));
     let path = exported(&mut ui, "shop.sql");
     let out = std::process::Command::new(gzip).arg("-f").arg(&path).output().unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let gzipped = ui.home.home.join("shop.sql.gz");
     import_file(&mut ui, &gzipped);
     let facts = ui.value("dialog-file-facts");
-    assert!(facts.as_str().is_some_and(|f| f.starts_with("Plain SQL, gzip-compressed, of dbee from PostgreSQL 14.")), "a .gz is read: {facts}");
+    assert!(facts.as_str().is_some_and(|f| f.starts_with("Plain SQL, gzip-compressed from PostgreSQL 14.")), "a .gz is read: {facts}");
     let tool = ui.value("dialog-tool");
     assert_eq!((tool["state"].clone(), tool["tool"].clone()), (json!("found"), json!("psql")), "{tool}");
     assert_eq!(ui.value("dialog-trust"), json!(RUNS_PSQL));
@@ -2115,7 +2137,7 @@ fn plain_sql_runs_in_psql_and_its_owners_are_applied_as_written() {
 #[test]
 fn an_incomplete_or_mismatched_file_says_why_under_file() {
     let db = dbee_testkit::require_testdb!();
-    let mut ui = on_orders(db);
+    let (_own, _, mut ui) = on_own_database(db, egui::vec2(1400.0, 900.0));
     let whole = std::fs::read_to_string(exported(&mut ui, "whole.sql")).unwrap();
     let cut = ui.home.home.join("cut.sql");
     std::fs::write(&cut, &whole[..whole.find("CREATE TABLE").unwrap_or(whole.len() / 2)]).unwrap();
@@ -2253,7 +2275,7 @@ fn a_new_postgres_database_offers_open() {
     let db = dbee_testkit::require_testdb!();
     let name = dbee_testkit::unique("m4_win");
     let _drop = dbee_testkit::DropAtEnd::new(pg14_server(db), [format!("DATABASE IF EXISTS \"{name}\" WITH (FORCE)")]);
-    let mut ui = on_orders(db);
+    let (_own, _, mut ui) = on_own_database(db, egui::vec2(1400.0, 900.0));
     let path = exported(&mut ui, "shop.dump");
     import_file(&mut ui, &path);
     type_name(&mut ui, &name);
@@ -2276,7 +2298,7 @@ fn a_new_postgres_database_offers_open() {
 #[test]
 fn a_missing_restore_tool_comes_first_in_the_small_window() {
     let db = dbee_testkit::require_testdb!();
-    let mut ui = Ui::connected_in(db, egui::vec2(640.0, 420.0));
+    let (_own, _, mut ui) = on_own_database(db, egui::vec2(640.0, 420.0));
     let path = exported(&mut ui, "newer.dump");
     let mut bytes = std::fs::read(&path).unwrap();
     // `PGDMP`, then the format's major and minor.
@@ -2299,7 +2321,7 @@ fn a_missing_restore_tool_comes_first_in_the_small_window() {
 #[test]
 fn search_again_forgets_the_imports_pick_before_the_file_is_read_again() {
     let db = dbee_testkit::require_testdb!();
-    let mut ui = on_orders(db);
+    let (_own, _, mut ui) = on_own_database(db, egui::vec2(1400.0, 900.0));
     let path = exported(&mut ui, "shop.sql");
     import_file(&mut ui, &path);
     let found = ui.value("dialog-tool");
@@ -2323,7 +2345,7 @@ fn search_again_forgets_the_imports_pick_before_the_file_is_read_again() {
 #[test]
 fn the_import_dialogs_text_names_a_new_database_and_name_is_in_view() {
     let db = dbee_testkit::require_testdb!();
-    let mut ui = Ui::connected_in(db, egui::vec2(640.0, 420.0));
+    let (_own, _, mut ui) = on_own_database(db, egui::vec2(640.0, 420.0));
     let path = exported(&mut ui, "shop.dump");
     menu(&mut ui, "File", "database.import");
     ui.until("the import dialog", |ui| ui.tag("dialog-file").is_some());
@@ -2361,7 +2383,7 @@ fn above_the_buttons(ui: &mut Ui, id: &str, line: f32) {
 #[test]
 fn what_import_database_must_say_is_in_view_in_the_small_window() {
     let db = dbee_testkit::require_testdb!();
-    let mut ui = Ui::connected_in(db, egui::vec2(640.0, 420.0));
+    let (_own, _, mut ui) = on_own_database(db, egui::vec2(640.0, 420.0));
     let other = ui.home.home.join("other.sql");
     std::fs::write(
         &other,
@@ -2412,7 +2434,7 @@ fn import_database_is_driven_by_keys_alone() {
     let db = dbee_testkit::require_testdb!();
     let name = dbee_testkit::unique("m4_win");
     let _drop = dbee_testkit::DropAtEnd::new(pg14_server(db), [format!("DATABASE IF EXISTS \"{name}\" WITH (FORCE)")]);
-    let mut ui = Ui::connected_in(db, egui::vec2(1280.0, 800.0));
+    let (_own, _, mut ui) = on_own_database(db, egui::vec2(1280.0, 800.0));
     let path = exported(&mut ui, "shop.dump");
     menu(&mut ui, "File", "database.import");
     ui.until("the import dialog", |ui| ui.tag("dialog-file").is_some());
