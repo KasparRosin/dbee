@@ -82,9 +82,11 @@ mod tests {
     /// TLS arguments as planned, then `--` and the names.
     #[test]
     fn mysql_args_have_user_target_tls_login_file_and_double_dash() {
-        let run = RunDir::create(&crate::secrets::test_base()).unwrap();
+        let base = RunDir::create(&crate::secrets::test_base()).unwrap();
         let tls = MyTls { args: vec!["--ssl-mode=VERIFY_CA".into(), "--ssl-ca=/etc/db/ca.pem".into()], note: None };
         for (forward, host, port) in [(None, "db.example.org", "3307"), (Some(40002), "127.0.0.1", "40002")] {
+            // A run folder each: the option file is made once per run and never written over.
+            let run = RunDir::create(base.path().parent().unwrap()).unwrap();
             let mut cmd = ToolCommand::new("/usr/bin/mysqldump", &run);
             connect(&mut cmd, &run, &target(forward), "pa\"ss", &tls).unwrap();
             cmd.names(&["--xml", "orders"]).unwrap();

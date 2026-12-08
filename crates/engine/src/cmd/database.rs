@@ -1396,7 +1396,7 @@ mod tests {
         let state = find_tools(&mut s);
         let mut keys: Vec<&String> = state.as_object().unwrap().keys().collect();
         keys.sort();
-        assert_eq!(keys, ["chosen", "family", "formats", "found", "install", "needs", "refusal", "sandboxed"]);
+        assert_eq!(keys, ["chosen", "family", "formats", "found", "install", "needs", "refusal", "sandboxed", "tlsNote"]);
         assert_eq!((&state["family"], &state["needs"]), (&json!("postgres"), &json!({ "tool": "pg_dump", "atLeast": "14" })));
         assert_eq!((&state["chosen"], &state["refusal"], &state["sandboxed"]), (&Json::Null, &Json::Null, &json!(false)));
         assert_eq!(
