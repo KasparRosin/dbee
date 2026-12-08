@@ -203,12 +203,6 @@ fn table_export(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> 
     let delimiter = p::opt_str(params, "delimiter")?.unwrap_or(",");
     let options = CsvOptions { delimiter: Delimiter::from_text(delimiter).unwrap_or_default(), header };
     let written = written_format(format, options, dialect, p::opt_str(params, "sqlTable")?.unwrap_or(&table.name), columns)?;
-    // An armed session's fakes stand in for the export, after the real refusals: the window's
-    // tests drive a timed fake export (`test.fakeTransfer`).
-    #[cfg(feature = "fakes")]
-    if s.fakes.is_some() {
-        return Err(super::comes_later());
-    }
     let part = part_file(s, &path, p::bool_or(params, "force", false)?)?;
     let stop = Arc::new(Stop::default());
     let progress = Arc::new(Progress::new(total, None, None));
@@ -559,10 +553,6 @@ fn export_tables(s: &mut Session, params: &Json) -> Result<Outcome, EngineError>
     let there: Vec<PathBuf> = work.iter().filter(|w| std::fs::symlink_metadata(&w.path).is_ok()).map(|w| w.path.clone()).collect();
     if !there.is_empty() && !force {
         return Err(overwrite_files_question(there.len(), &folder));
-    }
-    #[cfg(feature = "fakes")]
-    if s.fakes.is_some() {
-        return Err(super::comes_later());
     }
     // The folder, made when it is not there (the dialog suggests a new one); removed again when
     // the export does not end well.
@@ -963,10 +953,6 @@ fn query_export(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> 
     let read_only = c.config.read_only || c.info.read_only;
     if !held && query.is_none() {
         return Err(disabled(SETTINGS_UNREADABLE));
-    }
-    #[cfg(feature = "fakes")]
-    if s.fakes.is_some() {
-        return Err(super::comes_later());
     }
     let part = part_file(s, &path, p::bool_or(params, "force", false)?)?;
     let stop = Arc::new(Stop::default());

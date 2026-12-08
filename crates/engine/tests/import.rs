@@ -1165,9 +1165,7 @@ fn a_new_table_name_longer_than_the_engine_keeps_is_refused() {
 
 /// A scan that read no whole record (its first record is larger than the part the scan reads):
 /// it knows nothing of the key, so it calls no row keyless; the key is judged row by row during
-/// the import, and a file whose every row has its key imports. Needs the `fakes` feature for the
-/// scan's limit.
-#[cfg(feature = "fakes")]
+/// the import, and a file whose every row has its key imports.
 #[test]
 fn a_scan_that_read_no_record_says_nothing_of_the_key() {
     let _db = dbee_testkit::require_testdb!();
@@ -1200,9 +1198,7 @@ fn a_scan_that_read_no_record_says_nothing_of_the_key() {
 
 /// A new table's key value missing in a row past the part the scan reads (the scan is made to stop
 /// after about 128 KiB, two of the reader's reads): dbee refuses that row before it is sent, naming it, and nothing is left;
-/// as a whole number key and as a text key, on every engine. Needs the `fakes` feature for the
-/// scan's limit (`cargo test -p dbee-engine --features fakes --test import`).
-#[cfg(feature = "fakes")]
+/// as a whole number key and as a text key, on every engine.
 #[test]
 fn a_key_value_missing_past_the_scan_is_refused_naming_its_row() {
     let _db = dbee_testkit::require_testdb!();
@@ -1560,8 +1556,7 @@ fn a_header_that_repeats_a_name_feeds_each_column_its_own_values() {
 
 /// A JSON Lines record with a key that no record of the scanned part has (the scan is made to
 /// stop after about 128 KiB): the import is refused naming that record and the key, and nothing
-/// is written, into a table and as a new table. Needs the `fakes` feature for the scan's limit.
-#[cfg(feature = "fakes")]
+/// is written, into a table and as a new table.
 #[test]
 fn a_json_key_first_seen_past_the_scan_refuses_the_import() {
     let _db = dbee_testkit::require_testdb!();
@@ -1599,7 +1594,6 @@ fn a_json_key_first_seen_past_the_scan_refuses_the_import() {
 /// A new table from a file whose scan stops before its end: on MySQL and MariaDB a text column is
 /// then not sized from the scanned values, so a value past the scan longer than every scanned
 /// one is stored whole, as on every engine.
-#[cfg(feature = "fakes")]
 #[test]
 fn a_new_tables_text_column_takes_a_longer_value_past_the_scan() {
     let _db = dbee_testkit::require_testdb!();
@@ -1627,7 +1621,6 @@ fn a_new_tables_text_column_takes_a_longer_value_past_the_scan() {
 /// A new table from a file whose scan stops before its end: a value past the scan that its
 /// column's suggested type does not take fails the import at its row, and the message says the
 /// type was suggested from the first part of the file and names the column.
-#[cfg(feature = "fakes")]
 #[test]
 fn a_late_value_the_suggested_type_does_not_take_names_the_column() {
     let _db = dbee_testkit::require_testdb!();
@@ -1659,7 +1652,6 @@ fn a_late_value_the_suggested_type_does_not_take_names_the_column() {
 /// A new table from a file whose scan stops before its end: a key value missing past the scan, in
 /// a column whose type is dbee's suggestion, fails the import at its row; the type has no part in
 /// it, so the message says nothing of a suggestion, and it ends with "Nothing was imported.".
-#[cfg(feature = "fakes")]
 #[test]
 fn a_late_missing_key_value_says_nothing_of_the_suggested_type() {
     let _db = dbee_testkit::require_testdb!();
@@ -1717,7 +1709,6 @@ fn a_new_postgres_tables_times_with_a_zone_keep_their_instant() {
 
 /// The same late value in a column whose type the page chose (not the suggestion): the failure
 /// does not say the type was suggested from the first part of the file.
-#[cfg(feature = "fakes")]
 #[test]
 fn a_late_value_the_chosen_type_does_not_take_says_nothing_of_a_suggestion() {
     let _db = dbee_testkit::require_testdb!();

@@ -281,7 +281,7 @@ pub(super) fn chosen_for(tool: &Found, need: &Need) -> Option<ToolChosen> {
 }
 
 /// Why a found tool does not fit, as `ToolFound.why` says it.
-pub(crate) fn misfit_words(m: &Misfit) -> Words {
+fn misfit_words(m: &Misfit) -> Words {
     Words::new(misfit_code(m), m.why())
 }
 

@@ -307,13 +307,9 @@ pub struct Session {
     pub(crate) config_dir: Option<PathBuf>,
     /// Folders searched for the database tools before `PATH` ([`Session::set_tool_dirs`]).
     pub(crate) tool_dirs: Vec<PathBuf>,
-    /// The fakes, once `test.fakeTransfer` armed them (the `fakes` feature, [`transfers::fakes`]).
-    #[cfg(feature = "fakes")]
-    pub(crate) fakes: Option<transfers::fakes::Fakes>,
-    /// How far an import into a new table (and its preview) scans the file to check its key, in place of
-    /// [`dbee_transfer::import::SCAN_BYTES`], so a test reaches a row past the scan with a small
-    /// file ([`Session::set_scan_bytes`]).
-    #[cfg(feature = "fakes")]
+    /// How far an import (and the preview of one into a new table) scans the file to check its
+    /// key, in place of [`dbee_transfer::import::SCAN_BYTES`], so a test reaches a row past the
+    /// scan with a small file ([`Session::set_scan_bytes`]).
     pub(crate) scan_bytes: Option<u64>,
     journal: Vec<(String, Json)>,
     value_cache: view::Cache,
@@ -358,9 +354,6 @@ impl Session {
             update_check_enabled,
             config_dir: o.config_dir,
             tool_dirs: Vec::new(),
-            #[cfg(feature = "fakes")]
-            fakes: None,
-            #[cfg(feature = "fakes")]
             scan_bytes: None,
             journal: Vec::new(),
             value_cache: view::Cache::default(),
@@ -400,10 +393,6 @@ impl Session {
             _ => return Err(EngineError::BadParams { id: id.to_string(), msg: "params must be a JSON object".into() }),
         };
         let mut result = self.guarded(id, |s| (spec.run)(s, &params));
-        #[cfg(feature = "fakes")]
-        {
-            result = transfers::fakes::instead(self, spec.id, &params, result);
-        }
         if let Err(EngineError::BadParams { id: named, .. } | EngineError::Disabled { id: named, .. }) = &mut result
             && named.is_empty()
         {
@@ -447,10 +436,9 @@ impl Session {
         }
     }
 
-    /// Makes an import into a new table, and its preview, scan only the first `bytes` of its file to check the key
-    /// (rounded up to what one read gives), so a test file of a few kilobytes has rows past the
-    /// scan. Only with the `fakes` feature.
-    #[cfg(feature = "fakes")]
+    /// Makes an import, and the preview of one into a new table, scan only the first `bytes` of its
+    /// file to check the key (rounded up to what one read gives), so a test file of a few kilobytes
+    /// has rows past the scan.
     pub fn set_scan_bytes(&mut self, bytes: u64) {
         self.scan_bytes = Some(bytes);
     }

@@ -21,8 +21,6 @@ pub use dbee_driver::transfer::{Progress, Step};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-#[cfg(feature = "fakes")]
-pub(crate) mod fakes;
 pub(crate) mod side;
 
 use dbee_driver::DbError;

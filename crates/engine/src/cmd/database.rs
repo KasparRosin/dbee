@@ -17,9 +17,6 @@ mod sqlite_export;
 mod sqlite_import;
 mod tools;
 
-#[cfg(feature = "fakes")]
-pub(crate) use tools::misfit_words;
-
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -540,11 +537,6 @@ fn export(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
     if unfit {
         return Err(export::password_unfit());
     }
-    // Armed, the fake runs from here on: after every real refusal (fakes-howto "What the fakes are").
-    #[cfg(feature = "fakes")]
-    if s.fakes.is_some() {
-        return Err(comes_later());
-    }
     if kind != DbKind::Sqlite && ask.is_none() {
         return Err(super::disabled(super::NOT_CONNECTED));
     }
@@ -662,11 +654,6 @@ fn import(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
             "tables are picked only from a PostgreSQL archive (pg_dump's custom format) imported into a PostgreSQL connection: import the whole file without picking tables",
         ));
     }
-    // Armed, the fake runs from here on: after every real refusal.
-    #[cfg(feature = "fakes")]
-    if s.fakes.is_some() {
-        return Err(comes_later());
-    }
     if kind == Some(DbKind::Postgres) {
         let name = name.ok_or_else(|| bad("`name` is required for a new database"))?;
         import::check_name(&name)?;
@@ -695,10 +682,6 @@ fn inspect_file(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> 
 /// AGAIN). SQLite needs no tool: `null`, at once.
 fn find_tools(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
     let id = needed_connection(s, params)?;
-    #[cfg(feature = "fakes")]
-    if s.fakes.is_some() {
-        return Err(comes_later());
-    }
     let Some(ask) = tools::export_ask(s, id, false) else { return Ok(Outcome::Done(Json::Null)) };
     let job = s.spawn_job("database.findTools", async move {
         let looked = tokio::task::spawn_blocking(move || tools::look(&dbee_dump::tools::search(&ask.env, ask.family), &ask)).await;
@@ -740,10 +723,6 @@ fn set_tool(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
         // An isolated run: the run's folders or `DBEE_TOOLS_PATH`'s.
         let folders: Vec<_> = allowed.iter().chain(&s.tool_dirs).cloned().collect();
         crate::allowed_file(&folders, path).map_err(|e| EngineError::Db { code: "config", message: e.to_string(), data: json!({ "path": path }) })?;
-    }
-    #[cfg(feature = "fakes")]
-    if s.fakes.is_some() {
-        return Err(comes_later());
     }
     let id = needed_connection(s, params)?;
     let mut ask = tools::export_ask(s, id, false).ok_or_else(|| bad("this connection needs no tool"))?;

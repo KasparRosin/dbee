@@ -238,10 +238,6 @@ pub(super) fn inspect_file(s: &mut Session, params: &crate::Json) -> Result<Outc
     let id = super::connection_param(s, params)?;
     let path = super::needed_path(s, params, "path")?;
     let tables = super::tables_param(params, "tables")?;
-    #[cfg(feature = "fakes")]
-    if s.fakes.is_some() {
-        return Err(super::comes_later());
-    }
     let to = id.and_then(|id| s.state.connection(Which::Id(id))).map(|c| For {
         kind: c.config.kind,
         server: super::export::server_version(c),

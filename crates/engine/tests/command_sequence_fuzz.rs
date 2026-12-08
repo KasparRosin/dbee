@@ -232,45 +232,6 @@ const PARAM_HINTS: &[(&str, &[(&str, Hint)])] = &[
 ];
 
 /// Transfer commands: paths absolute or not, none that exists; formats and encodings, odd ones too.
-/// `test.fakeTransfer`'s shapes, with the `fakes` feature; short waits, so a run ends.
-#[cfg(feature = "fakes")]
-const FAKE_HINTS: &[(&str, &[(&str, Hint)])] = &[(
-    "test.fakeTransfer",
-    &[
-        ("ms", Hint::Custom(|r, _| json!(r.below(200)))),
-        ("rows", Hint::Count),
-        ("step", Hint::Custom(fake_steps)),
-        ("warnings", Hint::Custom(|r, _| json!([r.pick(&["sequenceNotAdvanced", "columnRenamed", "nope"])]))),
-        ("fail", Hint::Custom(fake_fail)),
-        ("tools", Hint::OneOf(&["found", "missing", "sandboxed", "refused", "picked", "x"])),
-        ("facts", Hint::OneOf(&["plain", "archive", "mismatch", "x"])),
-        ("preview", Hint::OneOf(&["table", "newTable", "notUtf8", "x"])),
-    ],
-)];
-#[cfg(not(feature = "fakes"))]
-const FAKE_HINTS: &[(&str, &[(&str, Hint)])] = &[];
-
-#[cfg(feature = "fakes")]
-fn fake_fail(r: &mut Rng, _: &Session) -> Json {
-    json!({
-        "code": r.pick(&["server", "toolFailed", "dumpRefused", "nope"]),
-        "afterMs": r.below(50),
-        "known": r.pick(&["roleMissing", "deadlock", "lockTimeout", "nope"]),
-    })
-}
-
-/// `step`: one, a list taken in order, or an odd one.
-#[cfg(feature = "fakes")]
-fn fake_steps(r: &mut Rng, _: &Session) -> Json {
-    const STEPS: &[&str] = &["committing", "cleaning", "nope"];
-    if r.below(2) == 0 { json!(r.pick(STEPS)) } else { Json::Array((0..r.below(5)).map(|_| json!(r.pick(STEPS))).collect()) }
-}
-
-/// Every command's param shapes.
-fn all_hints() -> impl Iterator<Item = &'static (&'static str, &'static [(&'static str, Hint)])> {
-    PARAM_HINTS.iter().chain(FAKE_HINTS)
-}
-
 const TRANSFER_PATH: Hint = Hint::OneOf(&["/nonexistent/dbee-fuzz/out.csv", "/nonexistent/dbee-fuzz/", "relative.csv", "~/x.csv", ""]);
 const EXPORT_FORMAT: Hint = Hint::OneOf(&["csv", "json", "jsonl", "sql", "xlsx"]);
 const IMPORT_FORMAT: Hint = Hint::OneOf(&["csv", "json", "jsonl", "sql"]);
@@ -577,7 +538,7 @@ fn params(r: &mut Rng, id: &str, s: &Session) -> Json {
         return r.pick(&[Json::Null, json!([]), json!("params"), json!(7), json!(true)]).clone();
     }
     let mut map = serde_json::Map::new();
-    let hints = all_hints().find(|(c, _)| *c == id).map_or(&[][..], |(_, h)| *h);
+    let hints = PARAM_HINTS.iter().find(|(c, _)| *c == id).map_or(&[][..], |(_, h)| *h);
     for (key, hint) in hints {
         if r.chance(15) {
             continue;
@@ -712,9 +673,9 @@ fn random_command_sequences_keep_the_invariants() {
 fn every_command_has_param_hints() {
     let s = session();
     for c in s.commands() {
-        assert!(all_hints().any(|(id, _)| *id == c.id), "add `{}` to PARAM_HINTS", c.id);
+        assert!(PARAM_HINTS.iter().any(|(id, _)| *id == c.id), "add `{}` to PARAM_HINTS", c.id);
     }
-    for (id, _) in all_hints() {
+    for (id, _) in PARAM_HINTS {
         assert!(s.commands().iter().any(|c| c.id == *id), "PARAM_HINTS names `{id}`, which is not a command");
     }
 }

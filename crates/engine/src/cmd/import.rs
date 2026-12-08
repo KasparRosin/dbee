@@ -40,8 +40,6 @@ use dbee_transfer::import::{
     read_file_seeing, scan_for_new_table,
 };
 
-#[cfg(feature = "fakes")]
-use super::comes_later;
 use super::{CommandSpec, bad, connected, dialog_param, needed_connection, needed_path, p, writable};
 use crate::transfers::{TransferError, db_failed};
 use crate::{ConnectionId, EngineError, JobId, Json, Outcome, Session, Tab, TabId, Which};
@@ -116,8 +114,8 @@ pub struct ImportTab {
     pub seq: u64,
 }
 
-/// What a preview found. `Deserialize` reads a draft a
-/// test gives (the `fakes` feature's canned previews), every field left out being its default.
+/// What a preview found. `Deserialize` reads a draft a test gives (the window's unit tests), every
+/// field left out being its default.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 pub struct ImportDraft {
@@ -505,11 +503,6 @@ fn start_table_import(s: &mut Session, params: &Json, connection: ConnectionId) 
     if let Some(why) = crate::transfers::busy_reason(s, connection) {
         return Err(super::disabled(why));
     }
-    #[cfg(feature = "fakes")]
-    if s.fakes.is_some() {
-        return Err(comes_later());
-    }
-    // After the fakes' answer: a fake preview's stamp names no file.
     still_previewed(params, &path)?;
     let dialect = s.state.dialect(Which::Id(connection));
     let ask = ImportAsk {
@@ -522,10 +515,8 @@ fn start_table_import(s: &mut Session, params: &Json, connection: ConnectionId) 
         fold: dialect.column_key("A") == dialect.column_key("a"),
         nul_ok: dialect.literal("\0").is_ok(),
         same_key,
-        scan_bytes: dbee_transfer::import::SCAN_BYTES,
+        scan_bytes: s.scan_bytes.unwrap_or(dbee_transfer::import::SCAN_BYTES),
     };
-    #[cfg(feature = "fakes")]
-    let ask = ImportAsk { scan_bytes: s.scan_bytes.unwrap_or(ask.scan_bytes), ..ask };
     let stop = Arc::new(crate::jobs::Stop::default());
     let progress = Arc::new(dbee_driver::transfer::Progress::new(None, None, None));
     let open = crate::transfers::side::open_side_connection(s, connection, dbee_driver::Purpose::Transfer, Arc::clone(&stop))?;
@@ -813,15 +804,8 @@ fn start_new_table_import(s: &mut Session, params: &Json, connection: Connection
     if let Some(why) = crate::transfers::busy_reason(s, connection) {
         return Err(super::disabled(why));
     }
-    #[cfg(feature = "fakes")]
-    if s.fakes.is_some() {
-        return Err(comes_later());
-    }
-    // After the fakes' answer: a fake preview's stamp names no file.
     still_previewed(params, &path)?;
-    #[cfg(feature = "fakes")]
-    let ask = NewAsk { scan_bytes: s.scan_bytes.unwrap_or(ask.scan_bytes), ..ask };
-    let ask = NewAsk { name: Some(name), ..ask };
+    let ask = NewAsk { name: Some(name), scan_bytes: s.scan_bytes.unwrap_or(ask.scan_bytes), ..ask };
     let stop = Arc::new(crate::jobs::Stop::default());
     let progress = Arc::new(dbee_driver::transfer::Progress::new(None, None, None));
     let open = crate::transfers::side::open_side_connection(s, connection, dbee_driver::Purpose::Transfer, Arc::clone(&stop))?;
@@ -1418,18 +1402,12 @@ fn preview(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
         return Err(bad(format!("`rows` must be 1 to {PREVIEW_MAX_ROWS}")));
     }
     let import = import_tab(s, tab)?.clone();
-    // Armed, the fakes' canned draft answers instead.
-    #[cfg(feature = "fakes")]
-    if s.fakes.is_some() {
-        return Err(comes_later());
-    }
     let table = match &import.into {
         ImportInto::Table(t) => t,
         ImportInto::NewTable { schema } => {
             let dialect = s.state.dialect(Which::Id(import.connection));
             let ask = NewAsk::of(params, dialect, schema, &path, file)?;
             // The preview scans as far as its import does.
-            #[cfg(feature = "fakes")]
             let ask = NewAsk { scan_bytes: s.scan_bytes.unwrap_or(ask.scan_bytes), ..ask };
             return new_table_preview(s, tab, import.connection, ask, keep);
         }

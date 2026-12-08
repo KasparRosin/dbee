@@ -9,11 +9,6 @@ homepage.workspace = true
 publish = false
 description = "dbee engine (L5): the session, the command registry, background jobs, the panic guard and the journal"
 
-[features]
-# Every M4 command runs a timed fake job once `test.fakeTransfer` arms the session: for
-# building and testing the screens before the real commands exist. Never on in a release build.
-fakes = []
-
 [lints]
 workspace = true
 
