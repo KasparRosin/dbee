@@ -28,7 +28,7 @@
 //!   browser is handed it ([`crate::browser::FOLDER`]).
 //! - `ui.showOutput {title?, text?, command?, output?}` (a failure's DETAILS): shows a tool's
 //!   command line and output in the tool-output dialog → `{shown: true}`; neither a command nor an
-//!   output is `BadParams`.
+//!   output is `BadParams`. While another dialog is open it is `busy` and that dialog stays.
 //! - `clipboard.copyName {schema, table}` (the tree's Copy name): puts the relation's name as
 //!   written, without its schema and unquoted, on the clipboard and shows "Copied <name>" →
 //!   `{text, bytes}`. It reads the active connection's catalog, so a lost connection still copies;
@@ -216,6 +216,10 @@ pub(crate) fn run(app: &mut DbeeApp, c: &UiCommand, params: Json) -> Result<Outc
 
 fn show_output(app: &mut DbeeApp, params: Json) -> Result<Outcome, EngineError> {
     let out = crate::output_dialog::Output::from(&params)?;
+    // Another dialog keeps what is typed in it: the output waits until it is closed.
+    if app.view.dialog.as_ref().is_some_and(|d| !matches!(d, crate::dialogs::Dialog::Output(_))) {
+        return Err(EngineError::Busy("another dialog is open: close it first".into()));
+    }
     app.view.dialog = Some(crate::dialogs::Dialog::Output(Box::new(out)));
     Ok(Outcome::Done(json!({ "shown": true })))
 }
