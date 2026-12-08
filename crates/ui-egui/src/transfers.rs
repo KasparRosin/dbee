@@ -1083,6 +1083,24 @@ mod tests {
         );
     }
 
+    /// A file whose head names a database of its own, refused before anything is made: its why
+    /// names the line itself, so the notice says the line once, then that no database was made,
+    /// then what to do.
+    #[test]
+    fn a_file_naming_a_database_of_its_own_says_its_line_once() {
+        let why = "Line 3 switches to a database of its own (USE `shop`;): the file would write there, not into a new database.";
+        let what = "Make the dump of one database, without --databases or --all-databases, or remove the file's CREATE DATABASE and USE lines.";
+        let refused = json!({
+            "why": { "code": "namesDatabase", "message": why },
+            "statement": "USE `shop`;",
+            "line": 3,
+            "whatToDo": { "code": "dumpOneDatabase", "message": what }
+        });
+        let said = import_failed("dumpRefused", &format!("{why} Nothing was imported."), refused);
+        assert_eq!(said, format!("{why} No database was made. {what}"));
+        assert_eq!(said.matches("Line 3").count(), 1, "{said}");
+    }
+
     /// A finished import says what it imported: a new database or file its name; warnings as an
     /// export's.
     #[test]
