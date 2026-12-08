@@ -631,18 +631,9 @@ fn a_new_database_that_cannot_be_dropped_is_named() {
     for server in servers() {
         let (n, _made) = names(server, 1);
         let new = &n[0];
-        let user = dbee_testkit::unique("m4_my_nodrop");
-        let _user = DropAtEnd::new(server, [format!("USER IF EXISTS '{user}'@'%'")]);
-        dbee_testkit::mysql(
-            server,
-            &format!(
-                "CREATE USER '{user}'@'%' IDENTIFIED BY '{}'; GRANT ALL ON `{new}`.* TO '{user}'@'%'; REVOKE DROP ON `{new}`.* FROM '{user}'@'%'",
-                pw()
-            ),
-        )
-        .unwrap();
+        let (user, _user) = no_drop(server, new);
         let mut s = session();
-        let config = ConnectionConfig { user: user.clone(), database: String::new(), ..config_for(&dbee_testkit::target(server)) };
+        let config = ConnectionConfig { user, database: String::new(), ..config_for(&dbee_testkit::target(server)) };
         let id = save(&mut s, config, Some(pw()));
         open(&mut s, json!({ "id": id }));
         let path = file(&s, "nodrop.sql");
@@ -652,6 +643,76 @@ fn a_new_database_that_cannot_be_dropped_is_named() {
         assert!(e.to_string().contains(new.as_str()) && !e.to_string().contains("nothing was imported"), "{}: {e}", server.name);
         assert!(databases(server).contains(new), "{}: the database stays", server.name);
     }
+}
+
+/// A new account of `server` that may make database `new` and do anything in it but drop it: its
+/// name, and a guard that drops the account at the end.
+fn no_drop(server: &'static Server, new: &str) -> (String, DropAtEnd<'static>) {
+    let user = dbee_testkit::unique("m4_my_nodrop");
+    let guard = DropAtEnd::new(server, [format!("USER IF EXISTS '{user}'@'%'")]);
+    let grants = format!("GRANT ALL ON `{new}`.* TO '{user}'@'%'; REVOKE DROP ON `{new}`.* FROM '{user}'@'%'");
+    dbee_testkit::mysql(server, &format!("CREATE USER '{user}'@'%' IDENTIFIED BY '{}'; {grants}", pw())).unwrap();
+    (user, guard)
+}
+
+/// A cancelled import whose new database cannot be dropped afterwards (the account may make it but
+/// not drop it) answers `cancelled`, names the database (`leftDatabase`) and does not say that
+/// nothing was written or changed: the database stays.
+#[test]
+fn a_cancelled_import_whose_database_cannot_be_dropped_names_it() {
+    require_testdb!();
+    let server = server("mysqlnew");
+    let (n, _made) = names(server, 1);
+    let new = &n[0];
+    let (user, _user) = no_drop(server, new);
+    let mut s = session();
+    let config = ConnectionConfig { user, database: String::new(), ..config_for(&dbee_testkit::target(server)) };
+    let id = save(&mut s, config, Some(pw()));
+    open(&mut s, json!({ "id": id }));
+    let path = file(&s, "slow.sql");
+    std::fs::write(&path, mysqldump_file("CREATE TABLE t (a INT);
+INSERT INTO t VALUES (1);
+DO SLEEP(60);
+")).unwrap();
+    let job = match s.execute("database.import", json!({ "path": path, "name": new })) {
+        Ok(Outcome::Started(job)) => job,
+        other => panic!("not started: {other:?}"),
+    };
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let sleeping = format!("SELECT count(*) FROM information_schema.processlist WHERE db = '{new}' AND info LIKE 'DO SLEEP%'");
+    while dbee_testkit::mysql(server, &sleeping).unwrap().trim() != "1" {
+        assert!(s.inspect()["transfers"] != json!([]), "the load ended: {}", s.inspect()["lastTransfer"]);
+        assert!(Instant::now() < deadline, "the load never reached the sleep");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    s.run_blocking("import.cancel", json!({ "job": job.0 }), T).unwrap();
+    let e = s.wait(job, T).unwrap_err();
+    assert_eq!((e.code(), &e.data()["leftDatabase"]), ("cancelled", &json!(new)), "{e} {}", e.data());
+    assert!(e.to_string().contains(&format!("The new database {new} ")) && !e.to_string().contains("nothing was"), "{e}");
+    assert!(databases(server).contains(new), "the database stays");
+}
+
+/// An import that fails after its new database was made with an error of dbee's own, not the
+/// server's or the client's (the client cannot be started: it removed itself when the search asked
+/// for its help), and whose database cannot be dropped afterwards names that database
+/// (`leftDatabase`) in the same words.
+#[test]
+fn a_failure_of_dbee_s_own_whose_database_cannot_be_dropped_names_it() {
+    require_testdb!();
+    let server = server("mariadbnew");
+    let (n, _made) = names(server, 1);
+    let new = &n[0];
+    let (user, _user) = no_drop(server, new);
+    let tools = stub_client(server, "  --sandbox           Disallow commands");
+    let (client, part) = (tools.join("mariadb"), tools.join("mariadb.part"));
+    std::fs::write(&part, std::fs::read_to_string(&client).unwrap().replace("; exit 0;;", "; rm -f \"$0\"; exit 0;;")).unwrap();
+    std::fs::set_permissions(&part, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::rename(&part, &client).unwrap();
+    let (mut s, path) = with_stub_client_as(server, tools, SslMode::Disable, Some(&user));
+    let e = import(&mut s, &path, new).unwrap_err();
+    assert_eq!((e.code(), &e.data()["leftDatabase"]), ("badParams", &json!(new)), "{e} {}", e.data());
+    assert!(e.to_string().contains(&format!("The new database {new} ")), "{e}");
+    assert!(databases(server).contains(new), "the database stays");
 }
 
 /// A session of a new account of `server` that may do anything in database `new` and nothing
@@ -1045,6 +1106,11 @@ fn stub_client(server: &Server, help: &str) -> PathBuf {
 /// A session that looks for tools only in `tools` (an isolated run), connected to `server` in
 /// `mode` with the test CA, and a dump file in its home.
 fn with_stub_client(server: &'static Server, tools: PathBuf, mode: SslMode) -> (TestSession, PathBuf) {
+    with_stub_client_as(server, tools, mode, None)
+}
+
+/// [`with_stub_client`], connected as `user` when given.
+fn with_stub_client_as(server: &'static Server, tools: PathBuf, mode: SslMode, user: Option<&str>) -> (TestSession, PathBuf) {
     let db = common::db();
     let home = dbee_testkit::temp_home(None, None);
     let keys = db.ca_file.parent().unwrap().to_path_buf();
@@ -1054,7 +1120,10 @@ fn with_stub_client(server: &'static Server, tools: PathBuf, mode: SslMode) -> (
         o.allowed_dirs = Some(vec![dir, keys]);
     });
     s.set_tool_dirs(vec![tools]);
-    let config = ConnectionConfig { ssl_mode: mode, ca_file: Some(db.ca_file.clone()), ..config_for(&dbee_testkit::target(server)) };
+    let mut config = ConnectionConfig { ssl_mode: mode, ca_file: Some(db.ca_file.clone()), ..config_for(&dbee_testkit::target(server)) };
+    if let Some(user) = user {
+        (config.user, config.database) = (user.to_owned(), String::new());
+    }
     let id = save(&mut s, config, Some(pw()));
     open(&mut s, json!({ "id": id }));
     let path = s.home.home.join("d.sql");
