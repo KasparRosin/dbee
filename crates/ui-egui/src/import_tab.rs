@@ -931,14 +931,8 @@ fn read_as_pair(ui: &mut egui::Ui, id: TabId, pair: ReadAs, draft: &ImportDraft,
             };
             let mut chosen = None;
             let r = Dropdown::new(("import-encoding", id.0), &shown).width(ENCODING_W).muted(unread).error(unread).show(ui, |ui| {
-                // The encodings the engine reads, as its draft lists them; a draft without the
-                // list (a canned one of the test fakes) offers every encoding the engine names.
-                let listed: Vec<&str> = if draft.encodings.is_empty() {
-                    dbee_engine::cmd::import::ENCODINGS.to_vec()
-                } else {
-                    draft.encodings.iter().map(String::as_str).collect()
-                };
-                for e in listed {
+                // The encodings the engine reads, as its draft lists them.
+                for e in draft.encodings.iter().map(String::as_str) {
                     let item = ui.add(Item::new(&word(e)).choice(Some(now == Some(e))));
                     tags.tag(&format!("import-encoding-{e}"), &item);
                     if item.clicked() {
