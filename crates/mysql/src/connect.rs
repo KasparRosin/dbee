@@ -324,7 +324,8 @@ async fn start_tls(packets: Packets, config: Arc<ClientConfig>, host: &str) -> R
     let (stream, seq) = packets.into_stream()?;
     let name = ServerName::try_from(host.to_owned()).map_err(|_| DbError::Tls(format!("{host} is not a host name TLS can check")))?;
     let stream = tokio_rustls::TlsConnector::from(config).connect(name, stream).await.map_err(|e| tls_error(&e))?;
-    let peer = stream.get_ref().1.peer_certificates().and_then(<[_]>::first).ok_or_else(|| DbError::Tls("the server showed no certificate".into()))?;
+    let peer =
+        stream.get_ref().1.peer_certificates().and_then(<[_]>::first).ok_or_else(|| DbError::Tls("the server showed no certificate".into()))?;
     let fingerprint = sha256(peer.as_ref());
     Ok((Packets::resume(Box::new(stream), seq, LOGIN_MAX_PAYLOAD), fingerprint))
 }
