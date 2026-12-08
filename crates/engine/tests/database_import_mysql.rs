@@ -705,7 +705,7 @@ fn a_failure_of_dbee_s_own_whose_database_cannot_be_dropped_names_it() {
     let (user, _user) = no_drop(server, new);
     let tools = stub_client(server, "  --sandbox           Disallow commands");
     stub_edited(&tools.join("mariadb"), "; exit 0;;", "; rm -f \"$0\"; exit 0;;");
-    let (mut s, path) = with_stub_client_as(server, tools, SslMode::Disable, Some(&user));
+    let (mut s, path) = with_stub_client_as(server, tools, SslMode::Disable, Some(user.as_str()));
     let e = import(&mut s, &path, new).unwrap_err();
     assert_eq!((e.code(), &e.data()["leftDatabase"]), ("badParams", &json!(new)), "{e} {}", e.data());
     assert!(e.to_string().contains(&format!("The new database {new} ")), "{e}");
