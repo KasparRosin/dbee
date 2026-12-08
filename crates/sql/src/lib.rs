@@ -8,7 +8,6 @@
 
 pub mod ddl;
 pub mod dialect;
-pub mod dumpfilter;
 pub mod edit;
 pub mod error;
 pub mod export;
@@ -18,7 +17,6 @@ pub mod lexer;
 pub mod refusal;
 pub mod rerun;
 pub mod select;
-pub mod splitter;
 
 pub use dialect::Dialect;
 pub use error::SqlError;

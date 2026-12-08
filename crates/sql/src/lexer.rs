@@ -53,23 +53,6 @@ pub const STATEMENT_TOKENS: usize = 17 << 20;
 /// any statement is, and capped by [`STATEMENT_TOKENS`].
 pub const BODY_TOKENS: usize = 1 << 20;
 
-/// The tokens of `sql` that `keep` keeps, in a vector of exactly their number, when `sql` has at
-/// most `max` tokens (whitespace and comments counted); `None` when it has more. The tokens are
-/// counted before any is kept, so a statement of more tokens costs no memory for them.
-pub(crate) fn tokens_at_most(d: Dialect, sql: &str, max: usize, keep: impl Fn(&Token) -> bool) -> Option<Vec<Token>> {
-    let (mut all, mut kept) = (0usize, 0usize);
-    for t in Lexer::new(d, sql, Reading::of(d), 0) {
-        all += 1;
-        if all > max {
-            return None;
-        }
-        kept += usize::from(keep(&t));
-    }
-    let mut out = Vec::with_capacity(kept);
-    out.extend(Lexer::new(d, sql, Reading::of(d), 0).filter(|t| keep(t)));
-    Some(out)
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Token {
     pub kind: TokenKind,
@@ -803,18 +786,10 @@ mod tests {
         pub(super) static MOVED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
-    /// The statements the splitter cuts `text` into, and the kept tokens moved while it did.
+    /// The statements [`statements`] cuts `text` into, and the kept tokens moved while it did.
     fn split_counting(d: Dialect, text: &str) -> (Vec<String>, usize) {
         MOVED.with(|m| m.set(0));
-        let mut sp = crate::splitter::Splitter::new(d);
-        let mut got = Vec::new();
-        assert!(sp.push(text.as_bytes()).is_ok());
-        sp.finish();
-        while let Ok(Some(p)) = sp.next_piece() {
-            if let crate::splitter::Piece::Statement(st) = p {
-                got.push(String::from_utf8_lossy(&st.text).into_owned());
-            }
-        }
+        let got = statements(d, text).into_iter().map(|r| text[r].to_owned()).collect();
         (got, MOVED.with(std::cell::Cell::get))
     }
 
