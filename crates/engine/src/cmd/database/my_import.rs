@@ -482,4 +482,23 @@ mod tests {
         }
         assert_eq!(definer_refused("ERROR 1146 (42S02) at line 3: Table 'x.SET_USER_ID' doesn't exist"), None);
     }
+
+    /// What the message adds to the client's line, which ends without a full stop, are sentences
+    /// of their own.
+    #[test]
+    fn what_a_failure_adds_to_the_clients_line_is_its_own_sentence() {
+        let line = "ERROR 1227 (42000) at line 3: Access denied; you need (at least one of) the SUPER or SET_USER_ID privilege(s) for this operation";
+        let ended = Ended {
+            tool: "mysql".into(),
+            exit: run::Exit::Code(1),
+            lines: vec![line.into()],
+            dropped: 0,
+            cancelled: false,
+            elapsed: std::time::Duration::ZERO,
+        };
+        let versions = Versions { file: "MySQL 8.0.46".into(), server: "MySQL 5.7.44".into() };
+        let said = client_failed(&ended, String::new(), Some(versions)).0.0.to_string();
+        let added = Refused::Definer.words();
+        assert_eq!(said, format!("{line}.{added} The file was made from MySQL 8.0.46; this server is MySQL 5.7.44."));
+    }
 }

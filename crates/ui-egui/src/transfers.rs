@@ -977,6 +977,15 @@ mod tests {
         let definer = json!({ "tool": "mysql", "firstLine": "ERROR 1449 (HY000) at line 9: The user specified as a definer ('dev'@'%') does not exist",
                               "known": "definerMissing", "object": "'dev'@'%'" });
         assert_eq!(import_failed("toolFailed", "m", definer), "User 'dev'@'%' doesn't exist on this server. No database was left behind.");
+        // MySQL's client: the engine's message says more than the client's line, what to do and
+        // the servers' versions.
+        let line = "ERROR 1227 (42000) at line 3: Access denied; you need (at least one of) the SUPER or SET_USER_ID privilege(s) for this operation";
+        let said = format!(
+            "{line}. The file names another account than yours as a DEFINER=, which only an account with that privilege may do: import the \
+             file as such an account, or remove its DEFINER= clauses. The file was made from MySQL 8.0.46; this server is MySQL 5.7.44."
+        );
+        let refused = json!({ "tool": "mysql", "firstLine": line, "known": "definerNotAllowed" });
+        assert_eq!(import_failed("toolFailed", &said, refused), format!("The import failed: {said} No database was left behind."));
         // SQLite's import runs the file itself: the server's words after the file's name.
         let server = json!({ "serverCode": "1", "message": "no such table: orders" });
         assert_eq!(import_failed("server", "m", server), "shop.sql failed: no such table: orders. No database was left behind.");
