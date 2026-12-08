@@ -827,9 +827,9 @@ fn a_cell_larger_than_the_client_s_default_packet_imports_whole() {
         let path = file(&s, "big.sql");
         dump(&require_tool_path("mysqldump", "mysqldump 26.10"), "--ssl-mode=DISABLED", server, &n[0], &["--hex-blob"], &path);
         imported(&mut s, &path, &n[1]);
-        let read = |db: &str| dbee_testkit::mysql(server, &format!("SELECT LENGTH(b), MD5(b) FROM `{db}`.t")).unwrap();
-        assert_eq!(read(&n[1]), read(&n[0]), "{}", server.name);
-        assert!(read(&n[1]).starts_with(&CELL.to_string()), "{}", server.name);
+        // Compared by the server itself: the newest MySQL has no MD5().
+        let same = format!("SELECT LENGTH(c.b), c.b = s.b FROM `{}`.t c JOIN `{}`.t s USING (id)", n[1], n[0]);
+        assert_eq!(dbee_testkit::mysql(server, &same).unwrap(), format!("{CELL}\t1\n"), "{}", server.name);
         ran += 1;
     }
     assert!(ran >= 2, "{ran}");
