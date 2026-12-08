@@ -20,15 +20,11 @@ use super::icon::Icon;
 use super::results::{CountShown, RowCount, Time};
 use super::segmented::Segmented;
 use super::status::{Piece, piece};
-use super::tooltip::Hint;
 use crate::theme::size::{
     BAR_CELL_H, BAR_H, BAR_LINE, CHANGES_GAP, FILTER_BAR_PAD_X, FILTER_BAR_PAD_Y, FILTER_GAP, FILTER_ROW_H, ICON_BUTTON, PAGING_GAP, PAGING_NOTE_GAP,
     PAGING_NOTE_MIN, PAGING_PAD_RIGHT, STAGED_MARK, STAGED_MARK_GAP, TABLE_BAR_GAP, TABLE_BAR_PAD_X, TABLE_CANCEL_PAD_X, TABLE_LOADING_GAP,
 };
 use crate::theme::{Text, tokens};
-
-/// Why IMPORT is off, on its hover.
-pub const IMPORT_LATER: &str = "Import rows: not now, import comes in a later version of dbee.";
 
 /// What the table bar's EXPORT does now: off (the caller says why on hover), ready,
 /// or running the tab's export with its share done when known (the spinner and CANCEL, the
@@ -244,20 +240,15 @@ impl TableBar {
     }
 
     /// Draws it as wide as `ui`, 36 tall, in the first form that fits ([`TableBar::fit`]); short
-    /// of all room the left group is cut where the right one begins. Nothing is drawn past the bar. EXPORT
-    /// is off ([`TableBar::show_with`]).
+    /// of all room the left group is cut where the right one begins. Nothing is drawn past the bar.
+    /// IMPORT and EXPORT are off ([`TableBar::show_io`]).
     pub fn show(self, ui: &mut Ui) -> TableShown {
-        self.show_with(ui, Cell::Off)
+        self.show_io(ui, Cell::Off, false)
     }
 
-    /// [`TableBar::show`], with EXPORT as `export` says; IMPORT off as a later version's.
-    pub fn show_with(self, ui: &mut Ui, export_cell: Cell) -> TableShown {
-        self.show_io(ui, export_cell, None)
-    }
-
-    /// [`TableBar::show_with`], with IMPORT on or off as `import` says (`None`: off as a later
-    /// version's, its hover saying so); the caller says why it is off.
-    pub fn show_io(self, ui: &mut Ui, export_cell: Cell, import_on: Option<bool>) -> TableShown {
+    /// [`TableBar::show`], with EXPORT as `export_cell` says and IMPORT on or off as `import_on`
+    /// says; the caller says why each is off.
+    pub fn show_io(self, ui: &mut Ui, export_cell: Cell, import_on: bool) -> TableShown {
         let t = tokens(ui.ctx());
         let (bar, cell) = bar_ground(ui, Line::Bottom);
         let clip = ui.clip_rect().intersect(cell);
@@ -326,10 +317,7 @@ impl TableBar {
             let mut right = ui.new_child(UiBuilder::new().id_salt(bar.id.with("right")).max_rect(lane).layout(Layout::left_to_right(Align::Center)));
             right.spacing_mut().item_spacing.x = 0.0;
             right.set_clip_rect(clip);
-            let import = Some(match import_on {
-                Some(on) => right.add_enabled(on, import),
-                None => right.add_enabled(false, import).hint_disabled(IMPORT_LATER),
-            });
+            let import = Some(right.add_enabled(import_on, import));
             let export = Some(match export_cell {
                 Cell::Off => right.add_enabled(false, export),
                 Cell::Ready => right.add(export),
@@ -851,10 +839,6 @@ mod tests {
             h.run();
         }
         assert_eq!(*h.state(), [TableAsked::Refresh, TableAsked::AddRow, TableAsked::Count, TableAsked::Value], "IMPORT and EXPORT ask nothing");
-        h.get_by_label("Import").hover();
-        h.run();
-        h.run();
-        assert!(texts(&h.output().shapes).iter().any(|(w, _, _)| w == IMPORT_LATER), "IMPORT's hover says why");
     }
 
     /// The table bar with no Value cell.

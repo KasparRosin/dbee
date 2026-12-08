@@ -14,8 +14,8 @@
 //! focus is its own edge, 2 px `ink` inside it.
 //!
 //! A list is a view: it ticks `ticked` and says what it drew ([`Shown`]); the screen tags it
-//! ([`tag`]): `<prefix>-all` (value `all`, `none` or `mixed`), `<prefix>-<name>` for each row
-//! drawn (value: ticked), and `<prefix>-count` (value `3 of 48`).
+//! ([`tag`]): `<prefix>-all` (value `all`, `none` or `mixed`), `<prefix>-row-<key>` for each row
+//! drawn ([`Item::key`]; value: ticked), and `<prefix>-count` (value `3 of 48`).
 
 use egui::{
     Align, Color32, CornerRadius, EventFilter, Id, Key, Layout, Rect, Response, ScrollArea, Sense, Stroke, StrokeKind, Ui, UiBuilder, Vec2,

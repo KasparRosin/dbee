@@ -550,9 +550,10 @@ fn side(app: &mut DbeeApp, ui: &mut egui::Ui) {
     }
 }
 
-/// The tree row the active connection's transfer was started from, while it runs: a table's, a
-/// schema's, or on MySQL and MariaDB a database's (its schema row). One started from a tab or the
-/// File menu has none.
+/// The tree row of what the active connection's transfer runs from, while it runs: a table's, a
+/// schema's, or on MySQL and MariaDB a database's (its schema row), wherever it was started: the
+/// File menu's Export Database… on MySQL spins the database's row too. One from a tab has none,
+/// nor a PostgreSQL or SQLite database's.
 fn row_transfer(state: &State) -> Option<RowTransfer> {
     let c = state.connection(Which::Active)?;
     let t = state.transfers.iter().find(|t| t.connection == c.id)?;
