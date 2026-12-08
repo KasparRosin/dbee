@@ -3640,7 +3640,8 @@ fn rows_wheeled_past_while_a_list_is_open_over_the_body_are_not_seen() {
     // A point of ROWS DELETED beside the open list, its frame's margin left out.
     let list = rect(&mut ui, "dialog-rows-of");
     let over = open.expand(12.0);
-    let corners = [list.right_bottom() + egui::vec2(-12.0, -4.0), list.left_bottom() + egui::vec2(12.0, -4.0), list.right_top() + egui::vec2(-12.0, 4.0)];
+    let corners =
+        [list.right_bottom() + egui::vec2(-12.0, -4.0), list.left_bottom() + egui::vec2(12.0, -4.0), list.right_top() + egui::vec2(-12.0, 4.0)];
     let beside = corners.into_iter().find(|p| !over.contains(*p)).unwrap_or_else(|| panic!("ROWS DELETED {list:?} all under the open list {over:?}"));
     let turn = |ui: &mut Ui, dy: f32| {
         ui.hover(beside);
