@@ -139,12 +139,10 @@ impl RowsIn {
         self.rx.try_recv().map(|(msg, _)| msg)
     }
 
-    /// The messages waiting.
     pub fn len(&self) -> usize {
         self.rx.len()
     }
 
-    /// Whether no message waits.
     pub fn is_empty(&self) -> bool {
         self.rx.is_empty()
     }
@@ -342,7 +340,6 @@ impl Progress {
         of(&self.items_done, self.items_total()).or_else(|| of(&self.bytes, self.bytes_total())).or_else(|| of(&self.rows, self.total()))
     }
 
-    /// The object worked on and the step.
     pub fn words(&self) -> (Option<String>, Option<Step>) {
         self.words.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }

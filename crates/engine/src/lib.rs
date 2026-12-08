@@ -618,7 +618,7 @@ impl Session {
 
     /// A JSON summary for agents and tests (`document.inspect`): the screen, the database types
     /// the session can open (`kinds`, their ids), the active tab's connection and every open one,
-    /// the tabs and the active one in detail (`query`, `table` or `import`), the update's state, the running jobs, and M4's
+    /// the tabs and the active one in detail (`query`, `table` or `import`), the update's state, the running jobs, and
     /// transfers (`transfers`, `lastTransfer`, `tools` per connection). Never contains a
     /// secret.
     pub fn inspect(&self) -> Json {

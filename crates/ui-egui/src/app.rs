@@ -1007,7 +1007,6 @@ impl DbeeApp {
         crate::database_dialogs::DatabaseForm::new(data, kind, (&name, &server), &self.database_name(data), self.allowed_dirs())
     }
 
-    /// Import Database…'s form for `database.import`'s dialog data.
     fn import_form(&self, data: &Json) -> crate::database_import::ImportForm {
         let c = self.connection_of(data);
         let kind = c.map(|c| c.config.kind);

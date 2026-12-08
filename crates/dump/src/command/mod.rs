@@ -134,7 +134,6 @@ impl ToolCommand {
         Ok(self)
     }
 
-    /// Sets one variable of the tool's environment.
     pub fn env(&mut self, name: &str, value: impl AsRef<OsStr>) -> &mut Self {
         self.env.retain(|(n, _)| n != name);
         self.env.push((OsString::from(name), value.as_ref().to_owned()));
@@ -153,7 +152,6 @@ impl ToolCommand {
     }
 }
 
-/// `true` when `value` has a NUL.
 fn has_nul(value: &OsStr) -> bool {
     value.as_encoded_bytes().contains(&0)
 }

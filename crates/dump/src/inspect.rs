@@ -654,7 +654,6 @@ impl<R: Read> Archive<'_, R> {
     }
 }
 
-/// Whether a file's first bytes are gzip's.
 pub fn is_gzip(head: &[u8]) -> bool {
     head.starts_with(&[0x1f, 0x8b])
 }

@@ -43,7 +43,6 @@ const OWN_FILES: [&str; 4] = [LOCK, PGPASS, MY_CNF, EMPTY];
 /// The most files a run folder the sweep removes may hold.
 const FILES_MAX: usize = 16;
 
-/// The folders' name prefix.
 const PREFIX: &str = "dbee-";
 /// The most bytes of a password written to a file: MySQL reads an option file's line into 4 KiB.
 pub const PASSWORD_MAX: usize = 1024;

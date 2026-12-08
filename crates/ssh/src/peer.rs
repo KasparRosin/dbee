@@ -24,7 +24,6 @@ const PID_WAIT: Duration = Duration::from_secs(5);
 /// The process a listener serves, given once it has started ([`Gate::admit_only`]).
 #[derive(Debug, Default)]
 pub(crate) struct Gate {
-    /// The program's id.
     pid: OnceLock<u32>,
 }
 

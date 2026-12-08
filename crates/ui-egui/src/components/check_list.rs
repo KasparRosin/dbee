@@ -1,4 +1,4 @@
-//! The check list (`check list`, N1): a label with a count at its right (`TABLES … 3 OF 48`), and
+//! The check list (`check list`): a label with a count at its right (`TABLES … 3 OF 48`), and
 //! under it a bordered list of names to tick, led by an All row.
 //!
 //! The list sits on `card` in a 1 px `line_strong` edge with corners of 2. Its rows are 26 tall:
@@ -166,7 +166,6 @@ impl<'a> CheckList<'a> {
         let mut changed = false;
         let mut clicked_row = None;
 
-        // All, pinned at the top.
         let all_tick = match all_state(ticked) {
             "all" => Tick::On,
             "none" => Tick::Off,
@@ -182,7 +181,6 @@ impl<'a> CheckList<'a> {
         }
         ui.painter().hline(inner.x_range(), all_rect.bottom() + 0.5, Stroke::new(1.0, t.line));
 
-        // The names, scrolling under it.
         let names = Rect::from_min_max(pos2(inner.left(), outer.top() + CHECK_LIST_ROW_H), inner.max);
         let mut rows = Vec::new();
         // Only the rows in view are drawn and take part, and the keyboard's row, so it can take the

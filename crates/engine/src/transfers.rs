@@ -93,7 +93,6 @@ impl TransferFrom {
     }
 }
 
-/// A transfer that runs.
 #[derive(Clone, Debug)]
 pub struct Transfer {
     pub job: JobId,
@@ -273,7 +272,6 @@ pub enum TransferError {
 }
 
 impl TransferError {
-    /// The error's `code`.
     pub fn code(&self) -> &'static str {
         match self {
             TransferError::Server(_) => "server",
@@ -305,7 +303,6 @@ impl TransferError {
 pub struct ServerError {
     /// The server's error code (Postgres SQLSTATE `42704`, MySQL's number `1146`).
     pub server_code: String,
-    /// The server's message.
     pub message: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
@@ -384,7 +381,6 @@ impl From<EngineError> for Failed {
 }
 
 impl Failed {
-    /// Its `lastTransfer`.
     fn last_transfer(&self, job: Option<JobId>) -> Json {
         let (error, tool) = &*self.0;
         let mut last = json!({ "job": job, "code": error.code(), "message": error.to_string(), "data": error.data() });

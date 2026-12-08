@@ -151,7 +151,6 @@ pub(crate) struct Snapshot {
 }
 
 impl Snapshot {
-    /// `t` as it is now.
     pub(crate) fn of(t: &Transfer) -> Snapshot {
         let p = &t.progress;
         let (object, step) = p.words();
@@ -212,7 +211,6 @@ fn hover(t: &Snapshot, whole: Option<&Whole>, share: Option<Share>) -> String {
         _ if export => "Exporting".to_owned(),
         _ => "Importing".to_owned(),
     };
-    // A database import names the database it goes into.
     let into = t.into.as_deref().map(|d| format!(" into {d}")).unwrap_or_default();
     let with = whole.and_then(|w| w.tool.as_deref()).map(|tool| format!(" with {tool}")).unwrap_or_default();
     let file = &t.file;

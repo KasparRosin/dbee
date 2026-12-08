@@ -1,28 +1,6 @@
 //! Import Database…: `database.import`'s `importDatabase` dialog, from the File menu and the
 //! tree's database row. An import always makes a new database (on SQLite a new file).
 //!
-//! Title `Import database`; a text line naming where the new database goes (`Into a new database
-//! on Shop local, PostgreSQL 18.7.`; on SQLite `Into a new file`); FILE with CHOOSE (a file to
-//! read: `.dump`, `.backup`, `.sql` and `.gz` on PostgreSQL, `.sql` and `.gz` elsewhere, then all
-//! files). Each file FILE settles on is read by `database.inspectFile`, and its facts say what the
-//! file is in one grey line under FILE (`Archive of shop from PostgreSQL 18.7, made 2026-12-04
-//! 14:32: 48 tables.`, `Plain SQL, gzip-compressed, of shop from PostgreSQL 18.7.`, `Plain SQL.
-//! dbee doesn't know what made it: psql runs it as written.`, `SQLite database file: SQLite copies
-//! it whole into the new file.`), with a second one when it comes from a newer server. Under them
-//! one plain line names the program that runs the file and says it runs like a script with the
-//! connection's rights (`psql runs this file like a script, with your connection's rights: import
-//! only a file you trust.`). A file that does not fit, or is cut short, says why under FILE
-//! instead, in the engine's words, and the main button is off.
-//!
-//! NAME names the new database (on SQLite NEW FILE names the file to make); a file read that fits
-//! brings it into view. An archive lists its tables, all ticked, and offers "Keep owners and
-//! grants" (off); a plain PostgreSQL file says its owners and grants are applied as written. The
-//! tool is the one the file's facts name (`tool`, the engine's tool state for every server
-//! engine: `pg_restore and psql` for an archive, `psql`, `mysql` or `mariadb` for plain SQL): its
-//! line, block, sandbox or refusal line stand under the rest, as Export Database… draws them, and
-//! first in the body when they stop the import. Why IMPORT is off stands under the fields when no
-//! other line says it. Enter in a field presses IMPORT.
-//!
 //! Automation ids: `dialog-text`, `dialog-file`, `dialog-file-error`, `dialog-file-what-to-do`,
 //! `dialog-choose`, `dialog-file-facts` (value: the line, or `reading`), `dialog-older-target`,
 //! `dialog-trust`, `dialog-name`, `dialog-target-file`, `dialog-tables-*`, `dialog-tables-unread`
@@ -60,10 +38,8 @@ const OWNERS_PG: &str =
     "Off: what the file makes belongs to you, and its GRANTs don't run. On: the file's owners and grants, which must exist on this server.";
 /// A plain PostgreSQL file's line in place of Keep owners and grants: psql runs it as written.
 const OWNERS_AS_WRITTEN: &str = "Owners and grants are applied as written: the roles must exist on this server.";
-/// NAME's width.
 const NAME_W: f32 = 240.0;
 
-/// The import database dialog's state.
 #[derive(Debug)]
 pub(crate) struct ImportForm {
     connection: Json,
@@ -622,7 +598,6 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut ImportForm, pickers: &mut pic
             if !first {
                 tool_part(ui, &says, None, tags, &mut asked);
             }
-            // Why IMPORT is off, when nothing above says it.
             if let Some(why) = form.off_unsaid() {
                 ui.add_space(DIALOG_BODY_GAP);
                 let r = ui.add(egui::Label::new(Text::Small.rich(why).color(t.text_muted)).wrap());

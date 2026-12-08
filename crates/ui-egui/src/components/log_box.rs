@@ -1,4 +1,4 @@
-//! The log box (`log box`, N3): a tool's output to read, in a box.
+//! The log box (`log box`): a tool's output to read, in a box.
 //!
 //! Its lines in `data` as written, never wrapped, on `card` in a 1 px `line_strong` edge with
 //! corners of 2, the text 8 in from the edge across and 4 down. It shows [`LOG_BOX_ROWS`] lines,
@@ -16,7 +16,6 @@ use crate::automation::Tags;
 use crate::theme::size::{LOG_BOX_PAD_X, LOG_BOX_PAD_Y, LOG_BOX_ROWS, LOG_BOX_SHORT_ROWS, RADIUS_CONTROL};
 use crate::theme::{Text, tokens};
 
-/// The box's edge.
 const EDGE: f32 = 1.0;
 /// A line is drawn up to this many letters, then `…`: an output's lines are the tool's, of any
 /// length.
@@ -41,7 +40,6 @@ impl Line<'_> {
     }
 }
 
-/// A log box over `lines`.
 pub struct LogBox<'a> {
     id: Id,
     lines: &'a [Line<'a>],

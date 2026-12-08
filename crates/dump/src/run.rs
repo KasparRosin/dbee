@@ -86,7 +86,6 @@ impl Exit {
     }
 }
 
-/// A tool that ended.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Ended {
     /// The tool's file name (`pg_dump`).
@@ -524,7 +523,6 @@ impl Running {
         self.stdout.take()
     }
 
-    /// The tool's process id.
     pub fn pid(&self) -> u32 {
         self.pid
     }

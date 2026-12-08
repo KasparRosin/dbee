@@ -66,7 +66,6 @@ impl HeldLiterals {
         }
     }
 
-    /// The rows held.
     pub fn rows(&self) -> usize {
         self.classes.len().checked_div(self.width).unwrap_or(0)
     }

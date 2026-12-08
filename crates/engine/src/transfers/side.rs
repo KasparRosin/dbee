@@ -45,7 +45,6 @@ pub(crate) enum SideError {
     Stopped,
     /// It got less TLS than the browse connection; it was closed unused.
     TlsLost,
-    /// The connect failed.
     Failed(DbError),
 }
 

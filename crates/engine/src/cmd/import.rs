@@ -343,7 +343,6 @@ pub struct CellProblem {
 
 // ---- params -------------------------------------------------------------------------------------
 
-/// Most rows a preview converts.
 pub const PREVIEW_MAX_ROWS: usize = 100;
 /// The rows a preview converts when `rows` is not given.
 pub const PREVIEW_ROWS: usize = 20;
@@ -1702,7 +1701,7 @@ fn file_columns(read: &FileRead) -> Vec<FileColumn> {
 /// The file at `path` as the system describes it: its device and inode, its length, and when its
 /// content and its entry last changed; `None` when it cannot be read. Another file put in its
 /// place, or a write to it, gives another stamp. Read from the file's metadata only, never its
-/// bytes (unlike `dbee_dump::sqlite_plan::stamp`, which hashes a whole dump): a rewrite in place
+/// bytes: a rewrite in place
 /// to the same length within one tick of the file system's clock keeps the stamp.
 fn file_stamp(path: &std::path::Path) -> Option<String> {
     std::fs::metadata(path).ok().map(|m| stamp_of(&m))
@@ -1742,7 +1741,6 @@ fn file_refused(path: &std::path::Path, e: &ReadError) -> EngineError {
     }
 }
 
-/// The import tab `id`.
 pub(crate) fn import_tab(s: &Session, id: TabId) -> Result<&ImportTab, EngineError> {
     match s.state.tab(id) {
         Some(Tab::Import(i)) => Ok(i),
