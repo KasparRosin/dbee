@@ -694,7 +694,7 @@ mod tests {
     fn plain() -> Json {
         json!({ "kind": "pgSql", "compressed": false, "source": { "engine": "PostgreSQL", "version": "18.7", "database": "shop" },
                 "madeBy": { "tool": "pg_dump", "version": "18.7" }, "made": null, "complete": true,
-                "fits": true, "why": null, "whatToDo": null, "tool": tool("psql", "psql") })
+                "fits": true, "why": null, "whatToDo": null, "tool": tool("psql", "psql"), "suggestedName": "shop" })
     }
 
     /// A tool state that needs `needs` and chose `chosen` (`pg_restore and psql` for an archive).
