@@ -9,7 +9,8 @@
 //!
 //! The new database is made first (from `template0`), from a connection of dbee's own to the
 //! server, and dropped again, with any session still in it, when the import fails or is
-//! cancelled: a failed import leaves nothing behind.
+//! cancelled (from another connection when the server ended that one meanwhile): a failed import
+//! leaves nothing behind.
 
 use std::io::Read;
 use std::path::PathBuf;
@@ -98,12 +99,12 @@ pub(super) fn start(
         (c.config.clone(), c.tunnel.clone(), super::export::has_tls(c.info.tls), super::export::server_version(c));
     let ask = tools::export_ask(s, connection, false).ok_or_else(|| crate::cmd::disabled(crate::cmd::NOT_CONNECTED))?;
     let run_base = s.allowed_dirs.as_ref().and_then(|d| d.first().cloned()).unwrap_or_else(dbee_dump::secrets::run_base);
-    let control = SideConnect::of(s, connection)?;
+    let sides = [SideConnect::of(s, connection)?, SideConnect::of(s, connection)?];
     // psql's progress is the file's bytes read; pg_restore's, its entries.
     let size = std::fs::metadata(&path).ok().filter(|_| !is_archive(&path)).map(|m| m.len());
     let (t, stop, progress) = super::import_started(connection, Some(name.clone()), path.clone(), size);
     let plan = NewDatabase { config, password, tunnel, browse_tls, server, ask, run_base, path, name, keep_owners, tables };
-    let work = move |job: crate::JobId| async move { run(plan, control, job.0, &stop, &progress).await };
+    let work = move |job: crate::JobId| async move { run(plan, sides, job.0, &stop, &progress).await };
     let job = crate::transfers::start(s, "database.import", t, work, |_| {});
     Ok(Outcome::Started(job))
 }
@@ -114,7 +115,10 @@ fn is_archive(path: &std::path::Path) -> bool {
     std::fs::File::open(path).and_then(|mut f| f.read_exact(&mut head)).is_ok() && &head == b"PGDMP"
 }
 
-async fn run(plan: NewDatabase, control: SideConnect, job: u64, stop: &Stop, progress: &Arc<Progress>) -> Result<Json, Failed> {
+/// `sides`: the control connection, and a second one, opened only when the first was lost before
+/// the drop.
+async fn run(plan: NewDatabase, sides: [SideConnect; 2], job: u64, stop: &Stop, progress: &Arc<Progress>) -> Result<Json, Failed> {
+    let [control, reconnect] = sides;
     let facts = inspected(&plan.path, stop).await?;
     check_file(&facts)?;
     let picked = match &plan.tables {
@@ -261,8 +265,18 @@ async fn run(plan: NewDatabase, control: SideConnect, job: u64, stop: &Stop, pro
         // A session still on the new database (the client's, killed by a cancel) is ended by
         // the drop.
         let drop = format!("DROP DATABASE IF EXISTS {quoted} WITH (FORCE)");
-        if let Err(d) = control.run_untyped(&drop, QUERY_LIMITS).await {
-            log::warn!("the new database of a failed import could not be dropped: {}", d.code());
+        if !control.is_closed() && control.run_untyped(&drop, QUERY_LIMITS).await.is_ok() {
+            return Err(e);
+        }
+        // The control connection was ended meanwhile (the server, or a timeout on the way, which
+        // the client learns only when it next speaks): the drop runs on one opened for it. The
+        // job's stop is set on a cancel; the drop must still connect.
+        let dropped = match reconnect.open(Purpose::Browse, &Stop::default()).await {
+            Ok(conn) => conn.run_untyped(&drop, QUERY_LIMITS).await.map(|_| ()).map_err(|d| d.code()),
+            Err(no) => Err(no.into_db_error().code()),
+        };
+        if let Err(code) = dropped {
+            log::warn!("the new database of a failed import could not be dropped: {code}");
             return Err(super::left_behind(e, &plan.name));
         }
         return Err(e);
