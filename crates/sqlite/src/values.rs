@@ -220,7 +220,10 @@ mod tests {
             ("NVARCHAR(100)", Text),
             ("CHARACTER(20)", Text),
             ("character varying(10)", Text),
-            // A name is a class only where the affinity is NUMERIC or INTEGER.
+            // A name is a class only where the affinity is NUMERIC or INTEGER, but for the JSON
+            // type of TEXT affinity a new table's JSON column is given.
+            ("JSON_TEXT", Json),
+            ("json_text", Json),
             ("JSON TEXT", LongText),
             ("DATE TEXT", LongText),
             ("BLOB", Binary),

@@ -1803,6 +1803,30 @@ fn a_json_column_takes_a_json_files_strings_as_strings() {
     }
 }
 
+/// A new SQLite table's JSON column keeps the JSON as written: a 25-digit number and a number with
+/// 20 decimals come back digit for digit, as text, and a JSON string keeps its quotes.
+#[test]
+fn a_new_sqlite_table_keeps_a_json_columns_numbers_as_written() {
+    let t = common::engine_targets().into_iter().find(TestTarget::is_file).unwrap();
+    let jsonl = concat!(
+        "{\"id\":1,\"payload\":{\"a\":1}}\n",
+        "{\"id\":2,\"payload\":1234567890123456789012345}\n",
+        "{\"id\":3,\"payload\":0.12345678901234567891}\n",
+        "{\"id\":4,\"payload\":\"x\"}\n",
+    );
+    let (_dir, path) = file("payloads.jsonl", jsonl.as_bytes());
+    let schema = t.schema("scratch").to_owned();
+    let table = dbee_testkit::unique("payloads");
+    let _guard = dropped_at_end(&t, &schema, &table);
+    let mut s = connected_to(&t);
+    let done = s.run_blocking("schema.importNewTable", json!({ "schema": schema, "path": path, "table": table }), common::T);
+    done.unwrap_or_else(|e| panic!("{e} {}", e.data()));
+    assert_eq!(
+        q(&t, &format!("SELECT typeof(payload) || ' ' || payload FROM {schema}.{table} WHERE id > 1 ORDER BY id")),
+        "text 1234567890123456789012345\ntext 0.12345678901234567891\ntext \"x\""
+    );
+}
+
 /// A file replaced after its preview is not imported as it now is: `table.import` and
 /// `schema.importNewTable` given the preview's `stamp` refuse it with `fileChanged` (`outcome:
 /// "rolledBack"`, as every failure of theirs that stored nothing) and write nothing; previewed
