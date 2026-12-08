@@ -4,8 +4,10 @@
 //! Safety, as this starts programs found on disk:
 //! - only absolute folders are searched (a relative `PATH` entry such as `.` follows whatever
 //!   folder dbee runs in), and a relative pick is ignored;
-//! - a candidate another user could have replaced (writable by others, or in a folder they could
-//!   change: [`not_trusted`]) is listed but never run;
+//! - on Linux, macOS and FreeBSD a candidate another user could have replaced (owned by them,
+//!   writable by others, or in a folder they could change: [`not_trusted`]) is listed but never
+//!   run; on Windows, where dbee reads no access lists, only the pick and the installers' folders
+//!   are searched ([`sources`]);
 //! - a candidate is run only with `--version`, with no environment but `LC_ALL=C` (and Windows's
 //!   `SystemRoot`), its own folder as the working folder, no stdin and stderr dropped;
 //! - at most [`MAX_CANDIDATES`] are run, each for at most [`PROBE_LIMIT`], and only the first
@@ -158,8 +160,9 @@ struct Source {
     picked: bool,
 }
 
-/// Lists `family`'s tools in the search order (the pick, `DBEE_TOOLS_PATH`, `PATH`, the OS
-/// folders), running each candidate once for its version. Debian's `pg_wrapper` is passed over
+/// Lists `family`'s tools in the search order ([`sources`]: the pick, `DBEE_TOOLS_PATH`, `PATH`,
+/// the OS folders; on Windows the pick and the OS folders), running each candidate once for its
+/// version. Debian's `pg_wrapper` is passed over
 /// unrun: it answers with the newest installed version, not its own. A file reached twice (by two
 /// folders, or by links) is run once.
 pub fn search(env: &ToolEnv, family: ToolFamily) -> Search {
@@ -230,7 +233,14 @@ fn confined_in(env: &ToolEnv, real: &Path) -> bool {
     env.confined.as_ref().is_none_or(|dirs| dirs.iter().any(|d| real.starts_with(d)))
 }
 
-/// The folders in search order, absolute ones only.
+/// The folders in search order, absolute ones only: the pick, `DBEE_TOOLS_PATH`, `PATH`, the OS
+/// folders.
+///
+/// On Windows only the pick and the installers' own folders under `%ProgramFiles%` are searched.
+/// dbee reads no access lists there, so it cannot tell who may change a folder on `PATH` or in
+/// `DBEE_TOOLS_PATH` (a folder made under `C:\` lets every signed-in user change it); the
+/// installers' folders take the rights of `%ProgramFiles%`, where only administrators write, and
+/// the pick is the user's own choice. Nothing is checked about any of them ([`not_trusted`]).
 fn sources(env: &ToolEnv, family: ToolFamily) -> Vec<Source> {
     let suffix = suffix(env.os);
     let mut out = Vec::new();
@@ -245,7 +255,9 @@ fn sources(env: &ToolEnv, family: ToolFamily) -> Vec<Source> {
             out.push(Source { folder: folder.to_path_buf(), only, picked: true });
         }
     }
-    let listed = env.tools_path.iter().chain(&env.path).filter(|f| f.is_absolute()).cloned();
+    let listed: &[PathBuf] = if env.os == Os::Windows { &[] } else { &env.tools_path };
+    let path: &[PathBuf] = if env.os == Os::Windows { &[] } else { &env.path };
+    let listed = listed.iter().chain(path).filter(|f| f.is_absolute()).cloned();
     let os_folders = places(env.os, family).iter().flat_map(|(base, pattern)| {
         let base = match base {
             Base::Root => Some(env.root.as_path()),
@@ -296,35 +308,56 @@ fn runnable(file: &Path) -> Option<PathBuf> {
 }
 
 /// Why another user could have replaced the program at `real` (its path with links resolved),
-/// or `None`: on Unix, when the file is writable by others, or the folder holding it is (with
+/// or `None`: on Unix, when the file or a folder above it is owned by a user other than root and
+/// the one running dbee, when the file is writable by others, or the folder holding it is (with
 /// the sticky bit or without: a sticky folder still lets others put a file under a name not yet
 /// taken), or a folder above it is writable by others without the sticky bit (anyone could then
-/// rename the folders below). A folder whose metadata cannot be read counts as writable.
+/// rename the folders below). A file or folder whose metadata cannot be read counts as changeable.
 ///
-/// Group-writable files and folders, and their owners, are not checked: a private group (each
-/// user's own, as Ubuntu gives home folders 0775) cannot be told from a shared one without the
-/// group database, and a shared Homebrew is group-writable by design. A member of such a group
-/// can still replace the program; so can anyone on a system without Unix modes.
+/// Group-writable files and folders are not checked: a private group (each user's own, as Ubuntu
+/// gives home folders 0775) cannot be told from a shared one without the group database, and a
+/// shared Homebrew is group-writable by design. A member of such a group can still replace the
+/// program.
+///
+/// On Windows nothing is checked here: [`sources`] searches only folders whose writers it need not
+/// judge.
 #[cfg(unix)]
 fn not_trusted(real: &Path) -> Option<String> {
-    use std::os::unix::fs::PermissionsExt;
-    const OTHERS_WRITE: u32 = 0o002;
+    not_trusted_as(real, rustix::process::geteuid().as_raw())
+}
+
+/// [`not_trusted`] for the user `me`.
+#[cfg(unix)]
+fn not_trusted_as(real: &Path, me: u32) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
     const STICKY: u32 = 0o1000;
-    let mode = |p: &Path| std::fs::metadata(p).map(|m| m.permissions().mode());
-    match mode(real) {
-        Ok(m) if m & OTHERS_WRITE == 0 => {}
-        Ok(_) => return Some(format!("{} is writable by others", real.display())),
-        Err(e) => return Some(format!("{} could not be checked: {e}", real.display())),
+    if let Some(why) = only_this_as(real, me) {
+        return Some(why);
     }
     for (depth, folder) in real.ancestors().skip(1).enumerate() {
-        match mode(folder) {
-            Ok(m) if m & OTHERS_WRITE == 0 => {}
-            Ok(m) if depth > 0 && m & STICKY != 0 => {}
-            Ok(_) => return Some(format!("{} is writable by others", folder.display())),
+        let meta = match std::fs::metadata(folder) {
+            Ok(meta) => meta,
             Err(e) => return Some(format!("{} could not be checked: {e}", folder.display())),
+        };
+        if let Some(why) = owned_by_another(folder, &meta, me) {
+            return Some(why);
+        }
+        if meta.mode() & OTHERS_WRITE != 0 && !(depth > 0 && meta.mode() & STICKY != 0) {
+            return Some(format!("{} is writable by others", folder.display()));
         }
     }
     None
+}
+
+/// The mode bit that lets every user write.
+#[cfg(unix)]
+const OTHERS_WRITE: u32 = 0o002;
+
+/// Why `path`, whose metadata is `meta`, is another user's: an owner other than root and `me`.
+#[cfg(unix)]
+fn owned_by_another(path: &Path, meta: &std::fs::Metadata, me: u32) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    (meta.uid() != 0 && meta.uid() != me).then(|| format!("{} is owned by another user", path.display()))
 }
 
 /// Why another user could have changed the client plugins a MySQL-family tool at `real` loads
@@ -347,13 +380,18 @@ fn plugins_not_trusted(real: &Path) -> Option<String> {
 /// The most files of a plugin folder [`plugins_not_trusted`] checks.
 const MAX_PLUGINS: usize = 4096;
 
-/// Why others could change the file at `path` itself (its mode), or `None`.
+/// Why others could change the file at `path` itself (its owner or its mode), or `None`.
 #[cfg(unix)]
 fn only_this(path: &Path) -> Option<String> {
-    use std::os::unix::fs::PermissionsExt;
+    only_this_as(path, rustix::process::geteuid().as_raw())
+}
+
+/// [`only_this`] for the user `me`.
+#[cfg(unix)]
+fn only_this_as(path: &Path, me: u32) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
     match std::fs::metadata(path) {
-        Ok(m) if m.permissions().mode() & 0o002 == 0 => None,
-        Ok(_) => Some(format!("{} is writable by others", path.display())),
+        Ok(meta) => owned_by_another(path, &meta, me).or_else(|| (meta.mode() & OTHERS_WRITE != 0).then(|| format!("{} is writable by others", path.display()))),
         Err(e) => Some(format!("{} could not be checked: {e}", path.display())),
     }
 }
@@ -361,11 +399,6 @@ fn only_this(path: &Path) -> Option<String> {
 #[cfg(not(unix))]
 fn only_this(_path: &Path) -> Option<String> {
     None
-}
-
-#[cfg(all(unix, test))]
-fn not_trusted_as(real: &Path, _me: u32) -> Option<String> {
-    not_trusted(real)
 }
 
 #[cfg(not(unix))]
