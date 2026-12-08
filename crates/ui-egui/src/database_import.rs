@@ -130,9 +130,6 @@ pub(crate) struct ImportForm {
     focused: bool,
     /// CHOOSE TOOL… and CHANGE.
     pub(crate) tool_pick: ToolPick,
-    /// An interrupted replace of this database is listed (`State::leftovers`): REPLACE waits for
-    /// its UNDO.
-    pub(crate) interrupted: bool,
     /// What was on the screen when REPLACE's sentence and the line of what is kept (for a file
     /// of rows, the list of what it deletes) last showed whole in the body's view: REPLACE is on
     /// only while it is still what would be acted on ([`ImportForm::shown`]).
@@ -205,7 +202,6 @@ impl ImportForm {
             keep_owners: false,
             focused: false,
             tool_pick: ToolPick::default(),
-            interrupted: false,
             read_shown: None,
             answers: 0,
             into_chosen: 0,
@@ -224,11 +220,6 @@ impl ImportForm {
 
     pub(crate) fn connection(&self) -> &Json {
         &self.connection
-    }
-
-    /// The database the file goes into.
-    pub(crate) fn database(&self) -> &str {
-        &self.database
     }
 
     fn mysql(&self) -> bool {
@@ -422,9 +413,6 @@ impl ImportForm {
         let Some(into) = self.into else { return Some(CHOOSE_INTO.to_owned()) };
         if let Some(later) = self.replace_unavailable().filter(|_| into == "replace") {
             return Some(later);
-        }
-        if into == "replace" && self.interrupted {
-            return Some(format!("An earlier import into {} was interrupted: undo it first.", self.database));
         }
         if into == "replace" && (self.schema_unread() || (self.reading.is_some() && self.replaces().is_some())) {
             return Some(format!("Reading what the file replaces in {}…", self.schema.as_deref().unwrap_or_default()));
@@ -1899,29 +1887,6 @@ mod tests {
             form.name = "app_copy".into();
             assert!(form.params().is_ok(), "{product}: a new database is offered");
         }
-    }
-
-    /// While an interrupted replace of this database waits for UNDO, REPLACE is off with the
-    /// reason; NEW DATABASE is not.
-    #[test]
-    fn replace_waits_for_the_undo_of_an_interrupted_one() {
-        let home = dbee_testkit::temp_home(None, None);
-        let data = json!({ "connection": 1, "database": "app-db-1", "folder": home.home });
-        let mut form = ImportForm::new(&data, Some(DbKind::Postgres), ("App", "PostgreSQL 17.2"), "", None, None);
-        let path = home.home.join("app.sql");
-        std::fs::write(&path, b"-- PostgreSQL database dump").unwrap();
-        form.file.text = path.display().to_string();
-        let mut read = plain();
-        read["replaces"] =
-            json!({ "schema": "", "rowsOf": [], "objects": [], "existed": [], "refused": [], "lost": [], "token": "0123456789abcdef" });
-        form.inspected(&path.display().to_string(), None, None, &Ok(read));
-        form.into = Some("replace");
-        assert!(form.params().is_ok(), "nothing listed: REPLACE may run");
-        form.interrupted = true;
-        assert_eq!(form.params(), Err("An earlier import into app-db-1 was interrupted: undo it first.".to_owned()));
-        form.into = Some("new");
-        form.name = "app_copy".into();
-        assert!(form.params().is_ok(), "a new database is not held up");
     }
 
     /// A file of rows for the open PostgreSQL database, as `database.inspectFile` reads it for

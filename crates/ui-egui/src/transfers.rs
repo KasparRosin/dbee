@@ -27,7 +27,7 @@ use dbee_engine::{CommandInfo, EngineError, Json, State, Tab};
 use serde_json::json;
 
 use crate::app::{Notice, sentence};
-use crate::components::status::{self, Activity, Share, Step};
+use crate::components::status::{self, Activity, Share};
 use crate::components::table_bars::Cell;
 use crate::components::toast::Kind;
 use crate::theme::Words;
@@ -103,8 +103,8 @@ pub(crate) fn whole(state: &State, t: &Transfer) -> Option<Whole> {
 }
 
 /// The footer's activity for `t`, which has run `elapsed` (shown only from 300 ms on, by the
-/// caller), and the command its CANCEL runs: none while it undoes. `whole` names
-/// a database export's database and tool in the hover.
+/// caller), and the command its CANCEL runs. `whole` names a database export's database and
+/// tool in the hover.
 pub(crate) fn activity(t: &Transfer, whole: Option<&Whole>, elapsed: Duration) -> (Activity, Option<&'static str>) {
     let p = &t.progress;
     let share = match (p.items_done.load(Ordering::Relaxed), p.items_total()) {
@@ -120,9 +120,8 @@ pub(crate) fn activity(t: &Transfer, whole: Option<&Whole>, elapsed: Duration) -
         step,
         stopping: t.stopping(),
         sentence: hover(t, whole, object.as_deref(), Some(p.rows.load(Ordering::Relaxed)), p.total(), share),
-        step_hover: String::new(),
     };
-    let cancel = (step != Some(Step::Undoing)).then_some(if export { "export.cancel" } else { "import.cancel" });
+    let cancel = Some(if export { "export.cancel" } else { "import.cancel" });
     (if export { Activity::Exporting(shown) } else { Activity::Importing(shown) }, cancel)
 }
 
@@ -255,23 +254,6 @@ pub(crate) fn ended(command: &str, params: &Json, result: &Result<Json, EngineEr
             Some(notice.action("Details", crate::output_dialog::SHOW_OUTPUT, params))
         }
     })
-}
-
-/// The notice for the end of UNDO (`database.undoInterrupted`) of an interrupted replace of
-/// `target`: the database back as it was, or why putting it back failed, until closed; a cancel
-/// nothing.
-pub(crate) fn undo_ended(result: &Result<Json, EngineError>, target: &str) -> Option<Notice> {
-    match result {
-        Ok(done) => {
-            let target = done["target"].as_str().unwrap_or(target);
-            Some(Notice::new(Kind::Success, Words::default().name(target).plain(" is back as it was before the import.")))
-        }
-        Err(e) if e.code() == "cancelled" => None,
-        Err(e) => {
-            let why = lower_first(&sentence(&crate::app::reason(e)));
-            Some(Notice::new(Kind::Error, Words::from("Putting ").name(target).plain(format!(" back as it was failed: {why}"))).stays())
-        }
-    }
 }
 
 /// The notice for the end of a database import run with `params` into `database`: what was
@@ -667,7 +649,7 @@ pub(crate) struct ExportCell {
     hover: Option<String>,
     job: Option<dbee_engine::JobId>,
     command: &'static str,
-    /// A click on the running cell cancels its export: not while it commits or undoes.
+    /// A click on the running cell cancels its export: not while it commits.
     cancellable: bool,
 }
 
@@ -709,7 +691,7 @@ impl ExportCell {
         }
     }
 
-    /// What a click runs: CANCEL while running (nothing while it commits or undoes), else the
+    /// What a click runs: CANCEL while running (nothing while it commits), else the
     /// command with `params` (its dialog).
     pub(crate) fn click(&self, params: Json) -> Option<(&'static str, Json)> {
         match (self.cell, self.job) {

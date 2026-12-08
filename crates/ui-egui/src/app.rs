@@ -293,8 +293,6 @@ pub(crate) struct View {
     /// How many notices that stay until closed went unread past [`MAX_KEPT`], since the last time
     /// none waited.
     pub notices_dropped: usize,
-    /// The journals of the interrupted replaces already told in a notice ([`DbeeApp::leftovers`]).
-    pub leftovers_told: Vec<String>,
     /// The window's file picker and the answer it gave this frame ([`crate::picker`]).
     pub pick: crate::picker::Pickers,
     /// The connection screen's form, lists and jobs.
@@ -346,7 +344,6 @@ impl View {
             imports: std::collections::HashMap::new(),
             notices: VecDeque::new(),
             notices_dropped: 0,
-            leftovers_told: Vec::new(),
             pick: crate::picker::Pickers::default(),
             conn: ConnScreen::new(has_store),
             quiet: crate::quiet::Quiet::default(),
@@ -536,7 +533,7 @@ impl Notice {
         self
     }
 
-    /// Stays until its close (or its action) is clicked: a failure that needs reading, an UNDO.
+    /// Stays until its close (or its action) is clicked: a failure that needs reading.
     pub(crate) fn stays(mut self) -> Notice {
         self.stays = true;
         self
@@ -866,24 +863,6 @@ impl DbeeApp {
         }
     }
 
-    /// Tells each interrupted replace the session lists (`State::leftovers`) once, in a notice
-    /// that stays until closed and offers UNDO. One no longer listed (undone, or its connection
-    /// closed) is forgotten, so it is told again when it is listed again, at the next connect.
-    fn leftovers(&mut self) {
-        let listed: Vec<(ConnectionId, String, String)> =
-            self.session.state().leftovers.iter().map(|l| (l.connection, l.journal.clone(), l.target.clone())).collect();
-        self.view.leftovers_told.retain(|told| listed.iter().any(|(_, journal, _)| journal == told));
-        for (connection, journal, target) in listed {
-            if self.view.leftovers_told.contains(&journal) {
-                continue;
-            }
-            self.view.leftovers_told.push(journal.clone());
-            let text = Words::from("An import into ").name(target).plain(" was interrupted while it swapped tables.");
-            let undo = json!({ "connection": connection, "journal": journal });
-            self.post(Notice::new(Kind::Error, text).stays().action("Undo", "database.undoInterrupted", undo));
-        }
-    }
-
     /// Shows `notice`, a finished job's outcome: the same outcome waiting or showing (the same
     /// text with the same action and DETAILS) goes, and this one shows as the newest, its time
     /// from now. The same words for another folder or with other DETAILS are another outcome.
@@ -1161,18 +1140,6 @@ impl DbeeApp {
         {
             return;
         }
-        // UNDO's end; a failed one leaves the replace listed, so its UNDO notice comes again.
-        if command == "database.undoInterrupted" && job.is_some() {
-            let journal = params["journal"].as_str().unwrap_or_default().to_owned();
-            let target = self.session.state().leftovers.iter().find(|l| l.journal == journal).map(|l| l.target.clone()).unwrap_or_default();
-            if result.is_err() {
-                self.view.leftovers_told.retain(|j| *j != journal);
-            }
-            if let Some(notice) = crate::transfers::undo_ended(&result, &target) {
-                self.post_afresh(notice);
-            }
-            return;
-        }
         // A transfer's job that ended says how in its own notice.
         if job.is_some()
             && let Some(notice) = crate::transfers::ended(
@@ -1335,7 +1302,6 @@ impl DbeeApp {
             self.control = Some(rx);
         }
         self.close_requested(&ctx);
-        self.leftovers();
         let dropped = ctx.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_path_buf()));
         let busy = self.view.dialog.is_some() || CONNECTING.iter().any(|c| self.session.running(c));
         if let Some(path) = self.file.take() {

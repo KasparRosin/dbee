@@ -934,7 +934,6 @@ fn import_database(app: &mut DbeeApp, ctx: &egui::Context) {
         let Some(Dialog::ImportDatabase(form)) = view.dialog.as_mut() else { return };
         let connection = form.connection().as_u64();
         let state = session.state();
-        form.interrupted = state.leftovers.iter().any(|l| Some(l.connection.0) == connection && l.target == form.database());
         let open = connection.map(dbee_engine::ConnectionId).map_or(Which::Active, Which::Id);
         form.schemas =
             state.connection(open).map(|c| c.catalog.schemas.iter().filter(|s| !s.system).map(|s| s.name.clone()).collect()).unwrap_or_default();

@@ -463,9 +463,9 @@ fn log_boxes(ui: &mut Ui, short: bool) {
     }
 }
 
-/// A transfer in each of its looks: items counted with the object, a share, committing, a swap,
-/// stopping during a swap.
-fn transfers() -> [Activity; 6] {
+/// A transfer in each of its looks: items counted with the object, a share, committing,
+/// cleaning up.
+fn transfers() -> [Activity; 4] {
     let s = Duration::from_millis;
     let t = |share, object: Option<&str>, step, stopping, elapsed| Transfer {
         elapsed: Some(s(elapsed)),
@@ -474,14 +474,11 @@ fn transfers() -> [Activity; 6] {
         step,
         stopping,
         sentence: String::new(),
-        step_hover: String::new(),
     };
     [
         Activity::Exporting(t(Some(Share::Items { done: 12, total: 48 }), Some("public.orders"), None, false, 72_400)),
         Activity::Exporting(t(Some(Share::Part(0.41)), Some("select o.id, c.name from shop.orders o"), None, false, 42_000)),
         Activity::Importing(t(Some(Share::Part(1.0)), None, Some(Step::Committing), false, 130_300)),
-        Activity::Importing(t(Some(Share::Items { done: 48, total: 48 }), None, Some(Step::Swapping), false, 131_000)),
-        Activity::Importing(t(None, None, Some(Step::Undoing), true, 131_400)),
         Activity::Importing(t(Some(Share::Part(1.0)), None, Some(Step::Cleaning), false, 132_100)),
     ]
 }
@@ -1362,7 +1359,7 @@ fn bars(ui: &mut Ui) {
 fn transfer_bars(ui: &mut Ui) {
     section(
         ui,
-        "status/transfer: share, object, timer, CANCEL; 41% and a statement; committing (CANCEL off); swapping tables; STOPPING while undoing; cleaning up; then at 640 wide",
+        "status/transfer: share, object, timer, CANCEL; 41% and a statement; committing (CANCEL off); cleaning up; then at 640 wide",
         SPACE_8,
         |ui| {
             let facts = Facts { address: Some(&PG14), server: Some("PostgreSQL 14.24"), ..Facts::default() };
