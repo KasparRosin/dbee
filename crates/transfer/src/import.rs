@@ -732,6 +732,23 @@ mod tests {
     use super::*;
     use dbee_core::{Generated, TypeClass};
 
+    /// Times the split of batches of 1,000 rows whose keys the table all holds, as a re-import with
+    /// UPDATE has them: `cargo test -p dbee-transfer --lib -- --ignored --nocapture split_time`.
+    #[test]
+    #[ignore = "a timing, run by hand"]
+    fn split_time() {
+        let keys: Vec<Row> = (0..1000).map(|i| vec![Some(format!("key-{i}")), Some(i.to_string())]).collect();
+        let found: Vec<(usize, Row)> = keys.iter().cloned().enumerate().collect();
+        let batches = 20u32;
+        let started = std::time::Instant::now();
+        let mut updating = 0;
+        for _ in 0..batches {
+            updating += split(&keys, &found, true).updating.len();
+        }
+        let each = started.elapsed() / batches;
+        println!("split_time: {each:?} a batch of 1,000 held keys, so about {:?} for 1,000,000 rows ({updating} updating)", each * 1000);
+    }
+
     /// A reader that stops before the end of the file (its thread died) fails the import: what it
     /// read is not taken for the whole file.
     #[test]
@@ -1115,26 +1132,18 @@ async fn import_into(
             }
             let Some(batch) = batch? else { break };
             let rows: Vec<Row> = batch.rows.iter().map(|(_, _, v)| v.clone()).collect();
-            let existing: Vec<usize> = if key.is_empty() {
-                Vec::new()
+            let split = if key.is_empty() {
+                Split { existing: Vec::new(), new: (0..rows.len()).collect(), updating: Vec::new(), superseded: 0 }
             } else {
                 let keys: Vec<Row> = rows.iter().map(|r| plan.key.iter().map(|i| r.get(*i).cloned().flatten()).collect()).collect();
                 let found = exec(conn, &preselect_keys(d, &plan.table, &key, &keys).map_err(sql_failed)?).await;
                 let found =
                     found.map_err(|e| ImportFailed::Server { row: None, line: None, rows: span(&batch), column: None, error: Box::new(e) })?;
-                let mut existing: Vec<usize> =
-                    found.rows.iter().filter_map(|r| r.first().cloned().flatten()).filter_map(|n| n.parse::<usize>().ok()).collect();
-                // A key the batch holds twice: its later row meets the earlier one as a row already
-                // there, as it would in a later batch (a key with a NULL equals no other).
-                let mut seen = std::collections::HashSet::new();
-                for (i, k) in keys.iter().enumerate() {
-                    if k.iter().all(Option::is_some) && !seen.insert(k) && !existing.contains(&i) {
-                        existing.push(i);
-                    }
-                }
-                existing.sort_unstable();
-                existing
+                let found: Vec<(usize, Row)> =
+                    found.rows.iter().filter_map(|r| Some((r.first()?.as_deref()?.parse::<usize>().ok()?, r.get(1..)?.to_vec()))).collect();
+                split(&keys, &found, plan.same_key == SameKey::Update)
             };
+            let existing = &split.existing;
             if plan.same_key == SameKey::Stop
                 && let Some(first) = existing.first().and_then(|i| batch.rows.get(*i))
             {
@@ -1142,21 +1151,9 @@ async fn import_into(
                 let key = plan.key.iter().filter_map(|i| Some((columns.get(*i)?.name.clone(), values.get(*i).cloned().flatten()))).collect();
                 return Err(ImportFailed::SameKey { row: first.0, line: first.1, key });
             }
-            let new: Vec<Row> = rows.iter().enumerate().filter(|(i, _)| !existing.contains(i)).map(|(_, r)| r.clone()).collect();
+            let new: Vec<Row> = split.new.iter().filter_map(|i| rows.get(*i).cloned()).collect();
             let mut statements = Vec::new();
-            // `update`: one row per key, the file's last; an earlier row for that key is skipped.
-            let mut superseded = 0u64;
-            let mut updating: Vec<usize> = Vec::new();
-            if plan.same_key == SameKey::Update {
-                let key_of = |i: usize| -> Row { plan.key.iter().map(|k| rows.get(i).and_then(|r| r.get(*k)).cloned().flatten()).collect() };
-                for (n, i) in existing.iter().enumerate() {
-                    if existing.get(n + 1..).is_some_and(|later| later.iter().any(|j| key_of(*j) == key_of(*i))) {
-                        superseded = superseded.saturating_add(1);
-                    } else {
-                        updating.push(*i);
-                    }
-                }
-            }
+            let (updating, superseded) = (&split.updating, split.superseded);
             if !new.is_empty() {
                 statements.push(insert_rows(d, &plan.table, &columns, &new).map_err(sql_failed)?);
             }
@@ -1209,7 +1206,7 @@ async fn import_into(
                 }
                 if !guarded {
                     let _ = exec(conn, "ROLLBACK").await;
-                    return Err(replay(conn, plan, &batch, &existing, e).await);
+                    return Err(replay(conn, plan, &batch, existing, e).await);
                 }
                 exec(conn, "ROLLBACK TO SAVEPOINT dbee_batch").await.map_err(ImportFailed::Db)?;
                 let one = row_by_row(conn, plan, &batch, gate).await?;
@@ -1261,6 +1258,47 @@ async fn import_into(
         Err(e @ DbError::Server(_)) => Err(ImportFailed::Db(e)),
         Err(e) => Err(ImportFailed::CommitUnknown(e)),
     }
+}
+
+/// How the rows of one batch go: `existing` (ascending) are the rows whose key the table holds or
+/// an earlier row of the batch has; `new` the others; `updating` the existing rows an UPDATE
+/// writes, and `superseded` how many existing rows it leaves out.
+struct Split {
+    existing: Vec<usize>,
+    new: Vec<usize>,
+    updating: Vec<usize>,
+    superseded: u64,
+}
+
+/// The [`Split`] of a batch whose rows have the key values `keys`, as the file writes them.
+/// `found` holds each row (its number in the batch) whose key the table holds, with that key as
+/// the table stores it; `update`: the same key is [`SameKey::Update`].
+fn split(keys: &[Row], found: &[(usize, Row)], update: bool) -> Split {
+    let mut existing: Vec<usize> = found.iter().map(|(n, _)| *n).collect();
+    // A key the batch holds twice: its later row meets the earlier one as a row already
+    // there, as it would in a later batch (a key with a NULL equals no other).
+    let mut seen = std::collections::HashSet::new();
+    for (i, k) in keys.iter().enumerate() {
+        if k.iter().all(Option::is_some) && !seen.insert(k) && !existing.contains(&i) {
+            existing.push(i);
+        }
+    }
+    existing.sort_unstable();
+    let new = (0..keys.len()).filter(|i| !existing.contains(i)).collect();
+    // `update`: one row per key, the file's last; an earlier row for that key is skipped.
+    let mut superseded = 0u64;
+    let mut updating = Vec::new();
+    if update {
+        let key_of = |i: usize| -> Row { keys.get(i).cloned().unwrap_or_default() };
+        for (n, i) in existing.iter().enumerate() {
+            if existing.get(n + 1..).is_some_and(|later| later.iter().any(|j| key_of(*j) == key_of(*i))) {
+                superseded = superseded.saturating_add(1);
+            } else {
+                updating.push(*i);
+            }
+        }
+    }
+    Split { existing, new, updating, superseded }
 }
 
 /// The first and last record of a batch.
