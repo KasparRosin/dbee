@@ -120,7 +120,7 @@ dbee suggests each type from the values:
 |---|---|
 | PostgreSQL | bigint, numeric, double precision, boolean, date, timestamp (`timestamptz` with `Z` or an offset), jsonb, text |
 | MySQL and MariaDB | BIGINT, DECIMAL(65,30), DOUBLE, TINYINT(1), DATE, DATETIME(6), JSON, VARCHAR, TEXT |
-| SQLite | INTEGER, NUMERIC, REAL, BOOLEAN, DATE, DATETIME, JSON, TEXT |
+| SQLite | INTEGER, NUMERIC, REAL, BOOLEAN, DATE, DATETIME, JSON_TEXT (JSON kept as text), TEXT |
 
 - A column `id` whose values are all present and different becomes the key. Otherwise dbee adds a key column (`id`, or `dbee_id`); untick it for no key.
 - A number column is the engine's exact type when it keeps every value as written, else a double, else text. A column of numbers with leading zeros or a plus sign stays text.
