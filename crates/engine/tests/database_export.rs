@@ -1,5 +1,5 @@
 //! `database.export` on MySQL, MariaDB and SQLite, through the real command: the family's own
-//! dump tool through dbee's TLS bridge (directly and through the test sshd), and SQLite's own
+//! dump tool with its own TLS options (directly and through the test sshd), and SQLite's own
 //! dump. The exports read the seeded database `shop` and change nothing; a test that needs the
 //! tool to wait holds a table lock in a client session of its own. One export of this file runs
 //! at a time.

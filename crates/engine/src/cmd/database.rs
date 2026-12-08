@@ -150,6 +150,10 @@ pub struct ToolState {
     /// Per file format the export can write, whether the chosen tool makes it: `[{format:
     /// "archive" | "sql", fits, needs}]`. Empty for an import's state.
     pub formats: Vec<FormatFit>,
+    /// What the chosen MySQL-family tool checks otherwise than dbee's own connection, which the
+    /// dialog says beside it: through SSH under `verify-full` (`nameUnchecked`,
+    /// `certificatePinned`). `null` otherwise.
+    pub tls_note: Option<Words>,
 }
 
 /// Whether the chosen tool makes one file format, and the tool that format needs.

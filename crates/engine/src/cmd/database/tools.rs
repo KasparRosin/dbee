@@ -8,7 +8,8 @@ use std::path::PathBuf;
 
 use dbee_config::settings::load_tool_pick;
 use dbee_config::{DbKind, SslMode};
-use dbee_dump::tls::{TlsInput, TlsRefusal, Via, tls_plan};
+use dbee_driver::Connection;
+use dbee_dump::tls::{TlsInput, TlsRefusal, ToolTls, Via, tls_plan};
 use dbee_dump::tools::{Found, Hint, Misfit, Need, Search, ToolEnv, ToolFamily, Verdict, Version, choose, install_hint};
 
 use super::{FormatFit, InstallHint, Refusal, Repository, ToolChosen, ToolFound, ToolNeed, ToolState};
@@ -28,6 +29,8 @@ pub(crate) struct Ask {
     pub browse_tls: bool,
     pub via: Via,
     pub env: ToolEnv,
+    /// The SHA-256 of the certificate the browse connection accepted (MySQL and MariaDB).
+    pub fingerprint: Option<[u8; 32]>,
 }
 
 /// The tool family a connection's export needs; `None` for SQLite, which needs none.
@@ -68,6 +71,7 @@ pub(super) fn export_ask(s: &Session, id: ConnectionId, plain: bool) -> Option<A
         browse_tls: super::export::has_tls(c.info.tls),
         via: if c.tunnel.is_some() { Via::Ssh } else { Via::Direct },
         env: tool_env(s, family),
+        fingerprint: c.browse.tls_fingerprint(),
     })
 }
 
@@ -115,6 +119,7 @@ pub(crate) fn look(search: &Search, ask: &Ask) -> Looked {
     };
     let mut state = ToolState { chosen: tool.as_ref().map(chosen_of), found, install, refusal: refusal.map(tls_words), ..base };
     let tool = if state.refusal.is_some() { None } else { tool };
+    state.tls_note = tool.as_ref().and_then(|t| tls_note(ask, t.reported.as_ref()?.version));
     state.formats = formats(search, ask);
     Looked { tool, state }
 }
@@ -124,7 +129,7 @@ pub(crate) fn look(search: &Search, ask: &Ask) -> Looked {
 fn pick(search: &Search, ask: &Ask, verdict: &Verdict) -> (Option<usize>, Option<TlsRefusal>) {
     let version = |i: usize| search.found.get(i).and_then(|f| f.reported.as_ref()).map(|r| r.version);
     let mut chosen = verdict.chosen;
-    let mut refusal = chosen.and_then(version).and_then(|v| tls_refusal(ask, v).err());
+    let mut refusal = chosen.and_then(version).and_then(|v| tls_of(ask, v).err());
     if refusal == Some(TlsRefusal::VerifyFullWithoutCa) {
         let newer = (0..search.found.len())
             .filter(|i| verdict.misfits.get(*i).is_some_and(Option::is_none))
@@ -167,7 +172,7 @@ fn formats(search: &Search, ask: &Ask) -> Vec<FormatFit> {
 }
 
 /// The TLS decision for a tool of `version`, as the run would take it.
-fn tls_refusal(ask: &Ask, version: Version) -> Result<(), TlsRefusal> {
+fn tls_of(ask: &Ask, version: Version) -> Result<ToolTls, TlsRefusal> {
     let input = TlsInput {
         family: ask.family,
         tool: version,
@@ -176,8 +181,18 @@ fn tls_refusal(ask: &Ask, version: Version) -> Result<(), TlsRefusal> {
         browse_tls: ask.browse_tls,
         via: ask.via,
         allow_public_key: false,
+        fingerprint: ask.fingerprint,
     };
-    tls_plan(&input).map(|_| ())
+    tls_plan(&input)
+}
+
+/// What a MySQL-family tool of `version` checks otherwise than dbee's own connection, in the
+/// dialog's words.
+fn tls_note(ask: &Ask, version: Version) -> Option<Words> {
+    match tls_of(ask, version) {
+        Ok(ToolTls::My(t)) => t.note.map(|n| Words::new(n.code(), n.sentence())),
+        _ => None,
+    }
 }
 
 /// The other MySQL-family client, installed by the package manager (in `/usr/bin`): a package
@@ -214,7 +229,7 @@ pub(super) fn no_tool(state: ToolState, to: &str) -> crate::EngineError {
 
 /// `toolRefused`'s words for a TLS refusal.
 pub(super) fn tls_words(r: TlsRefusal) -> Refusal {
-    Refusal { why: Words::new(r.code(), r.why()), what_to_do: Words::new("setCaFile", r.what_to_do()) }
+    Refusal { why: Words::new(r.code(), r.why()), what_to_do: Words::new(r.what_code(), r.what_to_do()) }
 }
 
 /// The Flatpak build's refusal: the sandbox hides the machine's tools, and dbee does not start
