@@ -1029,7 +1029,7 @@ mod tests {
             "shop",
             None,
         );
-        assert_eq!(name(&sqlite), "shop-2026-12-05-1432.sql", "SQLite: SQL");
+        assert_eq!(name(&sqlite), "shop-2026-12-05-1432.sqlite", "SQLite: a database file");
         let unnamed = DatabaseForm::new(&data(), Some(DbKind::Postgres), ("Shop live", ""), "", None);
         assert_eq!(name(&unnamed), "shop.dump", "no suggested name: the database's");
     }
@@ -1054,6 +1054,18 @@ mod tests {
         assert!(p.get("database").is_none(), "PostgreSQL: the connection's database");
         form.file.text = home.home.join("nowhere").join("x.sql").display().to_string();
         assert_eq!(form.params(), Err(crate::export_dialog::NO_FOLDER));
+    }
+
+    /// SQLite exports a copy of the whole file: the params choose nothing but the file.
+    #[test]
+    fn a_sqlite_export_names_only_the_file() {
+        let home = dbee_testkit::temp_home(None, None);
+        let d = json!({ "connection": 1, "database": null, "folder": "/tmp/x", "tables": [{ "schema": "main", "table": "t" }] });
+        let mut form = DatabaseForm::new(&d, Some(DbKind::Sqlite), ("shop.sqlite", ""), "shop", None);
+        form.file.text = home.home.join("shop.sqlite").display().to_string();
+        let p = form.params().unwrap();
+        assert_eq!(p, json!({ "connection": 1, "path": home.home.join("shop.sqlite"), "force": false }));
+        assert_eq!(form.ask().filters, vec![("SQLite".to_owned(), &["sqlite", "db"][..])]);
     }
 
     /// MySQL or MariaDB without a default database: the data names none and lists the server's

@@ -1,8 +1,8 @@
 //! `database.export` on MySQL, MariaDB and SQLite, through the real command: the family's own
 //! dump tool through dbee's TLS bridge (directly and through the test sshd), and SQLite's own
-//! dump. The exports read the seeded database `shop` and change nothing; a test that needs the
-//! tool to wait holds a table lock in a client session of its own. One export of this file runs
-//! at a time.
+//! copy of the file (`VACUUM INTO`). The exports read the seeded database `shop` and change
+//! nothing; a test that needs the tool to wait holds a table lock in a client session of its own.
+//! One export of this file runs at a time.
 #![cfg(unix)]
 
 mod common;
@@ -457,7 +457,7 @@ fn mysql_family_refuses_the_archive_format() {
 
 // ---- SQLite --------------------------------------------------------------------------------------
 
-/// A session on a copy of `file`, made in its home.
+/// A session on a copy of `file`, made in its home as `db.sqlite`.
 fn sqlite_session(file: &Path) -> TestSession {
     let mut s = session();
     let copy = s.home.home.join("db.sqlite");
@@ -468,15 +468,15 @@ fn sqlite_session(file: &Path) -> TestSession {
     s
 }
 
-/// The `sqlite3` shell's content hash of a database.
+/// The `sqlite3` shell's hash of a database's content and schema: each value by its type and its
+/// bytes, so a negative zero is not a positive one.
 fn sha3(sqlite3: &Path, file: &Path) -> String {
-    let out = std::process::Command::new(sqlite3).arg(file).arg(".sha3sum").output().unwrap();
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    sqlite_shell(sqlite3, file, ".sha3sum --schema")
 }
 
-/// The seed exported through the command reads back in `sqlite3` to the same content, and the
-/// dialog's, the progress's and the result's table counts agree.
+/// The seed exported through the command is a copy of its database file: the same content and
+/// schema; the dialog's, the progress's and the result's table counts agree. `what`, `tables`
+/// and `format` do not apply to SQLite: refused, and nothing is written.
 #[test]
 fn sqlite_database_export_command() {
     let sqlite3 = require_tool!(dbee_testkit::on_path("sqlite3"), "sqlite3");
@@ -486,63 +486,119 @@ fn sqlite_database_export_command() {
     let mut s = sqlite_session(&seed);
     let dialog = dialog_of(&mut s);
     assert_eq!(dialog["tool"], Json::Null);
-    let path = out_dir(&s).join("seed.sql");
+    let path = out_dir(&s).join("seed.sqlite");
+    for (key, value) in [("what", json!("data")), ("tables", json!([{ "schema": "main", "table": "customers" }])), ("format", json!("sql"))] {
+        let e = s.execute("database.export", json!({ "path": path, key: value })).unwrap_err();
+        assert_eq!(e.code(), "badParams", "{key}: {e}");
+    }
+    assert!(!path.exists(), "nothing written");
     let done = s.run_blocking("database.export", json!({ "path": path }), T).unwrap_or_else(|e| panic!("{e} [{}] {}", e.code(), e.data()));
     assert_eq!(done["tables"], json!(dialog["tables"].as_array().unwrap().len()), "{done}");
-    assert_eq!((&done["tool"], &done["bytes"]), (&Json::Null, &json!(std::fs::metadata(&path).unwrap().len())));
-    let back = out_dir(&s).join("back.sqlite");
-    let status = std::process::Command::new(&sqlite3).arg(&back).stdin(std::fs::File::open(&path).unwrap()).status().unwrap();
-    assert!(status.success());
-    let copy = s.home.home.join("db.sqlite");
-    assert_eq!(sha3(&sqlite3, &back), sha3(&sqlite3, &copy));
+    assert_eq!((&done["tool"], &done["bytes"], &done["warnings"]), (&Json::Null, &json!(std::fs::metadata(&path).unwrap().len()), &json!([])));
+    assert!(std::fs::read(&path).unwrap().starts_with(b"SQLite format 3\0"), "a database file");
+    assert_eq!(sha3(&sqlite3, &path), sha3(&sqlite3, &s.home.home.join("db.sqlite")));
 }
 
 /// An isolated run, whose list holds only servers, exports a SQLite file in its own folders: a
-/// file is no target (as `connection.open` has it).
+/// file is no target (as `connection.open` has it), and the copy may write the destination there.
 #[test]
 fn sqlite_database_export_in_an_isolated_run() {
-    require_tool!(dbee_testkit::on_path("sqlite3"), "sqlite3");
-    let dir = dbee_testkit::repo_root().join("target").join("sqlite-db");
-    std::fs::create_dir_all(&dir).unwrap();
-    let seed = dbee_testkit::sqlite_seeded(&dir);
+    let sqlite3 = require_tool!(dbee_testkit::on_path("sqlite3"), "sqlite3");
+    let file = sqlite_file(&sqlite3, "isolated", "CREATE TABLE t(a); INSERT INTO t VALUES (1), (2);");
     let mut s = common::session_adjusted(|o| o.allowed_targets = Some(vec![("127.0.0.1".into(), 1)]));
     let copy = s.home.home.join("db.sqlite");
-    std::fs::copy(&seed, &copy).unwrap();
-    let c = ConnectionConfig { name: "file".into(), kind: DbKind::Sqlite, file: Some(copy), ..ConnectionConfig::default() };
+    std::fs::copy(&file, &copy).unwrap();
+    let _ = std::fs::remove_file(&file);
+    let c = ConnectionConfig { name: "file".into(), kind: DbKind::Sqlite, file: Some(copy.clone()), ..ConnectionConfig::default() };
     let id = save(&mut s, c, None);
     open(&mut s, json!({ "id": id }));
-    let path = out_dir(&s).join("isolated.sql");
+    let path = out_dir(&s).join("isolated.sqlite");
     let done = s.run_blocking("database.export", json!({ "path": path }), T).unwrap_or_else(|e| panic!("{e} [{}] {}", e.code(), e.data()));
     assert_eq!(done["path"], json!(path), "{done}");
-    assert!(std::fs::metadata(&path).unwrap().len() > 0);
+    assert_eq!(sha3(&sqlite3, &path), sha3(&sqlite3, &copy));
 }
 
-/// A cancel in the middle of the rows leaves no file.
+/// The copy is exact: rowids with a gap, a negative zero, the AUTOINCREMENT counter, the
+/// statistics, `user_version` and `application_id`, a virtual table. Of a database in WAL mode
+/// with a write a query tab has not committed, it holds what is committed, and it is not in WAL
+/// mode itself.
 #[test]
-fn sqlite_cancel_mid_stream_leaves_no_file() {
+fn sqlite_export_is_an_exact_copy_of_what_is_committed() {
     let sqlite3 = require_tool!(dbee_testkit::on_path("sqlite3"), "sqlite3");
-    let dir = dbee_testkit::repo_root().join("target").join("sqlite-db");
-    std::fs::create_dir_all(&dir).unwrap();
-    let big = dir.join(dbee_testkit::unique("big") + ".sqlite");
-    let sql = "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 400000) INSERT INTO t SELECT i, hex(randomblob(64)) FROM n;";
-    assert!(std::process::Command::new(&sqlite3).arg(&big).arg(sql).status().unwrap().success());
+    let file = sqlite_file(
+        &sqlite3,
+        "exact",
+        "PRAGMA journal_mode = WAL; PRAGMA user_version = 7; PRAGMA application_id = 42;
+         CREATE TABLE r(a TEXT, y); INSERT INTO r VALUES ('a', -0.0), ('b', 1), ('c', 2); DELETE FROM r WHERE a = 'b';
+         CREATE TABLE s(id INTEGER PRIMARY KEY AUTOINCREMENT, v); INSERT INTO s(v) VALUES (1), (2), (3); DELETE FROM s WHERE id = 3;
+         CREATE VIRTUAL TABLE ft USING fts5(body); INSERT INTO ft VALUES ('hello world'); ANALYZE;",
+    );
+    let mut s = sqlite_session(&file);
+    let _ = std::fs::remove_file(&file);
+    let db = s.home.home.join("db.sqlite");
+    let committed = sha3(&sqlite3, &db);
+    s.run_blocking("tab.newQuery", json!({ "text": "BEGIN; INSERT INTO s(v) VALUES (9);" }), T).unwrap();
+    s.run_blocking("query.run", json!({}), T).unwrap();
+    let path = out_dir(&s).join("exact.sqlite");
+    s.run_blocking("database.export", json!({ "path": path }), T).unwrap_or_else(|e| panic!("{e} [{}] {}", e.code(), e.data()));
+    assert_eq!(sha3(&sqlite3, &path), committed, "the copy holds what is committed, each value as it is stored");
+    let one = |sql: &str| sqlite_shell(&sqlite3, &path, sql).trim().to_owned();
+    assert_eq!(one("SELECT group_concat(rowid) FROM r"), "1,3");
+    assert_eq!(one("SELECT group_concat(id) FROM s"), "1,2", "not the row the tab has not committed");
+    assert_eq!(one("SELECT seq FROM sqlite_sequence WHERE name = 's'"), "3");
+    assert_eq!(one("SELECT count(*) > 0 FROM sqlite_stat1"), "1");
+    assert_eq!((one("PRAGMA user_version"), one("PRAGMA application_id")), ("7".to_owned(), "42".to_owned()));
+    assert_eq!(one("SELECT count(*) FROM ft WHERE ft MATCH 'hello'"), "1");
+    assert_eq!(one("PRAGMA journal_mode"), "delete");
+}
+
+/// A file at the destination is replaced whole by the copy (`force`).
+#[test]
+fn sqlite_export_replaces_a_file_whole() {
+    let sqlite3 = require_tool!(dbee_testkit::on_path("sqlite3"), "sqlite3");
+    let file = sqlite_file(&sqlite3, "replace", "CREATE TABLE t(a); INSERT INTO t VALUES (1);");
+    let mut s = sqlite_session(&file);
+    let _ = std::fs::remove_file(&file);
+    let out = out_dir(&s);
+    let path = out.join("there.sqlite");
+    std::fs::write(&path, vec![b'x'; 1 << 20]).unwrap();
+    s.run_blocking("database.export", json!({ "path": path, "force": true }), T).unwrap_or_else(|e| panic!("{e} [{}] {}", e.code(), e.data()));
+    assert_eq!(sha3(&sqlite3, &path), sha3(&sqlite3, &s.home.home.join("db.sqlite")));
+    assert!(std::fs::metadata(&path).unwrap().len() < 1 << 20, "nothing of the old file is left");
+    assert_eq!(files(&out), ["there.sqlite"]);
+}
+
+/// A cancel while SQLite copies leaves no file, and the file the export would replace stays as
+/// it was.
+#[test]
+fn sqlite_cancel_mid_copy_leaves_no_file() {
+    let sqlite3 = require_tool!(dbee_testkit::on_path("sqlite3"), "sqlite3");
+    let big = sqlite_file(
+        &sqlite3,
+        "big",
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); \
+         WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1000000) INSERT INTO t SELECT i, hex(randomblob(64)) FROM n;",
+    );
     let mut s = sqlite_session(&big);
     let _ = std::fs::remove_file(&big);
     let out = out_dir(&s);
-    let job = started(s.execute("database.export", json!({ "path": out.join("big.sql") })));
+    let there = out.join("big.sqlite");
+    std::fs::write(&there, "keep me\n").unwrap();
+    let job = started(s.execute("database.export", json!({ "path": there, "force": true })));
+    // SQLite writes the copy into a part file beside the destination: cancelled once it has begun.
+    let writing = |out: &Path| {
+        std::fs::read_dir(out).unwrap().flatten().any(|e| e.file_name().to_string_lossy().ends_with(".dbee-part") && e.metadata().is_ok_and(|m| m.len() > 0))
+    };
     let deadline = Instant::now() + Duration::from_secs(20);
-    loop {
-        let t = s.inspect()["transfers"][0].clone();
-        if t["rows"].as_u64().is_some_and(|r| r > 0) || t["bytes"].as_u64().is_some_and(|b| b > 0) {
-            break;
-        }
-        assert!(Instant::now() < deadline && !t.is_null(), "the export never got to the rows: {t}");
-        std::thread::sleep(Duration::from_millis(5));
+    while !writing(&out) {
+        assert!(Instant::now() < deadline && !s.inspect()["transfers"][0].is_null(), "the copy ended, or never began, before it was seen writing");
+        std::thread::sleep(Duration::from_millis(2));
     }
     s.run_blocking("export.cancel", json!({ "job": job.0 }), T).unwrap();
     let e = s.wait(job, T).unwrap_err();
     assert_eq!(e.code(), "cancelled", "{e} {}", e.data());
-    assert_eq!(files(&out), Vec::<String>::new(), "no file, no part file");
+    assert_eq!(files(&out), ["big.sqlite"], "no part file");
+    assert_eq!(std::fs::read_to_string(&there).unwrap(), "keep me\n");
 }
 
 /// A `mysqldump` that ends 0 but wrote nothing, or a dump without the tool's trailer (cut short),
@@ -611,269 +667,11 @@ fn sqlite_file(sqlite3: &Path, name: &str, sql: &str) -> PathBuf {
     file
 }
 
-/// A database export's warnings reach its result and `lastTransfer`.
-#[test]
-fn database_export_keeps_its_warnings() {
-    let sqlite3 = require_tool!(dbee_testkit::on_path("sqlite3"), "sqlite3");
-    let file =
-        sqlite_file(&sqlite3, "warns", "CREATE VIRTUAL TABLE bare USING fts5(body, content=''); INSERT INTO bare(rowid, body) VALUES (1, 'gone');");
-    let mut s = sqlite_session(&file);
-    let _ = std::fs::remove_file(&file);
-    let path = out_dir(&s).join("warns.sql");
-    let done = s.run_blocking("database.export", json!({ "path": path }), T).unwrap_or_else(|e| panic!("{e} [{}] {}", e.code(), e.data()));
-    let codes = |v: &Json| -> Vec<String> {
-        v["warnings"]
-            .as_array()
-            .unwrap_or_else(|| panic!("no warnings: {v}"))
-            .iter()
-            .map(|w| w["code"].as_str().unwrap_or_default().to_owned())
-            .collect()
-    };
-    assert_eq!(codes(&done), ["contentlessFullText"], "{done}");
-    assert_eq!(codes(&s.inspect()["lastTransfer"]), ["contentlessFullText"]);
-}
-
 /// The `sqlite3` shell's output of `command` on `db`.
 fn sqlite_shell(sqlite3: &Path, db: &Path, command: &str) -> String {
     let out = std::process::Command::new(sqlite3).arg(db).arg(command).output().unwrap();
     assert!(out.status.success(), "{command}: {}", String::from_utf8_lossy(&out.stderr));
     String::from_utf8_lossy(&out.stdout).into_owned()
-}
-
-/// `file` read by the `sqlite3` shell into the new database `db`.
-fn sqlite_load(sqlite3: &Path, db: &Path, file: &Path) {
-    let status = std::process::Command::new(sqlite3).arg(db).stdin(std::fs::File::open(file).unwrap()).status().unwrap();
-    assert!(status.success(), "{} did not load", file.display());
-}
-
-/// p, q and other, each with an AUTOINCREMENT counter; an index and a trigger on q and on other,
-/// a view on p, statistics, and both settings of the whole database.
-const PICKED_FROM: &str = "CREATE TABLE p(id INTEGER PRIMARY KEY AUTOINCREMENT, a TEXT);
-    CREATE TABLE q(id INTEGER PRIMARY KEY AUTOINCREMENT, b TEXT);
-    CREATE TABLE other(id INTEGER PRIMARY KEY AUTOINCREMENT, c TEXT);
-    CREATE INDEX q_b ON q(b);
-    CREATE INDEX other_c ON other(c);
-    CREATE TRIGGER q_up AFTER UPDATE OF b ON q BEGIN UPDATE q SET b = upper(new.b) WHERE id = new.id; END;
-    CREATE TRIGGER other_up AFTER UPDATE OF c ON other BEGIN UPDATE other SET c = upper(new.c) WHERE id = new.id; END;
-    CREATE VIEW p_view AS SELECT * FROM p;
-    INSERT INTO p(a) VALUES ('p1'), ('p2');
-    INSERT INTO q(b) VALUES ('q1');
-    INSERT INTO other(c) VALUES ('o1'), ('o2'), ('o3');
-    ANALYZE;
-    PRAGMA user_version = 7;
-    PRAGMA application_id = 9;";
-
-/// A SQLite export of picked tables holds them, their rows, indexes, triggers, AUTOINCREMENT
-/// counters and statistics, and nothing else: no other table, no view, and neither setting of the
-/// whole database, which a file of some tables does not carry. Read into a new database by the
-/// `sqlite3` shell, it makes exactly that; the answer counts the tables written.
-#[test]
-fn sqlite_export_of_picked_tables_holds_only_them() {
-    let sqlite3 = require_tool!(dbee_testkit::on_path("sqlite3"), "sqlite3");
-    let file = sqlite_file(&sqlite3, "picked", PICKED_FROM);
-    let mut s = sqlite_session(&file);
-    let _ = std::fs::remove_file(&file);
-    let path = out_dir(&s).join("picked.sql");
-    let tables = json!([{ "schema": "main", "table": "p" }, { "schema": "main", "table": "q" }]);
-    let done =
-        s.run_blocking("database.export", json!({ "path": path, "tables": tables }), T).unwrap_or_else(|e| panic!("{e} [{}] {}", e.code(), e.data()));
-    let text = std::fs::read_to_string(&path).unwrap();
-    for absent in ["other", "p_view", "user_version", "application_id"] {
-        assert!(!text.contains(absent), "{absent} in the file:\n{text}");
-    }
-    assert!(text.ends_with(&format!("COMMIT;\n{}\n", dbee_transfer::sqlite_db::TRAILER)), "{text}");
-    assert_eq!(done["tables"], json!(2), "{done}");
-    let back = out_dir(&s).join("picked.sqlite");
-    sqlite_load(&sqlite3, &back, &path);
-    assert_eq!(
-        sqlite_shell(&sqlite3, &back, "SELECT type || ' ' || name FROM sqlite_schema ORDER BY 1"),
-        "index q_b\ntable p\ntable q\ntable sqlite_sequence\ntable sqlite_stat1\ntrigger q_up\n"
-    );
-    assert_eq!(sqlite_shell(&sqlite3, &back, "SELECT group_concat(a) FROM p; SELECT group_concat(b) FROM q"), "p1,p2\nq1\n");
-    assert_eq!(sqlite_shell(&sqlite3, &back, "SELECT name || '=' || seq FROM sqlite_sequence ORDER BY name"), "p=2\nq=1\n");
-    // ANALYZE gives a table without an index a row too: the picked tables' rows, not other's.
-    assert_eq!(sqlite_shell(&sqlite3, &back, "SELECT count(*) FROM sqlite_stat1 WHERE tbl = 'other'"), "0\n");
-    assert_eq!(sqlite_shell(&sqlite3, &back, "SELECT count(*) FROM sqlite_stat1 WHERE tbl = 'q' AND idx = 'q_b'"), "1\n");
-    assert_eq!(sqlite_shell(&sqlite3, &back, "PRAGMA user_version; PRAGMA application_id"), "0\n0\n");
-}
-
-/// A picked virtual table is written with its rows, and its shadow tables come with it (its
-/// `CREATE VIRTUAL TABLE` makes them); a picked shadow table writes the virtual table it belongs
-/// to. A picked table the database does not have is `badParams` by its name, and no file is made.
-#[test]
-fn sqlite_export_of_a_picked_virtual_table_and_of_a_missing_one() {
-    let sqlite3 = require_tool!(dbee_testkit::on_path("sqlite3"), "sqlite3");
-    let file = sqlite_file(
-        &sqlite3,
-        "picked_vt",
-        "CREATE VIRTUAL TABLE docs USING fts5(body); INSERT INTO docs VALUES ('hello'), ('world'); \
-         CREATE TABLE t(a); INSERT INTO t VALUES (1);",
-    );
-    let mut s = sqlite_session(&file);
-    let _ = std::fs::remove_file(&file);
-    for (n, picked) in ["docs", "docs_content"].into_iter().enumerate() {
-        let path = out_dir(&s).join(format!("vt{n}.sql"));
-        let tables = json!([{ "schema": "main", "table": picked }]);
-        let done = s
-            .run_blocking("database.export", json!({ "path": path, "tables": tables }), T)
-            .unwrap_or_else(|e| panic!("{picked}: {e} [{}] {}", e.code(), e.data()));
-        assert_eq!(done["tables"], json!(1), "{picked}: {done}");
-        let back = out_dir(&s).join(format!("vt{n}.sqlite"));
-        sqlite_load(&sqlite3, &back, &path);
-        assert_eq!(
-            sqlite_shell(&sqlite3, &back, "SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'docs\\_%' ESCAPE '\\'"),
-            "docs\n",
-            "{picked}"
-        );
-        assert_eq!(
-            sqlite_shell(&sqlite3, &back, "SELECT group_concat(body) FROM docs WHERE docs MATCH 'hello OR world'"),
-            "hello,world\n",
-            "{picked}"
-        );
-    }
-    let path = out_dir(&s).join("missing.sql");
-    let tables = json!([{ "schema": "main", "table": "docs" }, { "schema": "main", "table": "nowhere" }]);
-    let e = s.run_blocking("database.export", json!({ "path": path, "tables": tables }), T).unwrap_err();
-    assert_eq!(e.code(), "badParams", "{e} {}", e.data());
-    assert!(e.to_string().contains("nowhere"), "{e}");
-    assert!(!path.exists(), "no file");
-}
-
-/// `file` read by the `sqlite3` shell into the new database `db`, stopping at the first error:
-/// the shell's words when a statement failed.
-fn sqlite_load_bail(sqlite3: &Path, db: &Path, file: &Path) -> Result<(), String> {
-    let out = std::process::Command::new(sqlite3).arg("-bail").arg(db).stdin(std::fs::File::open(file).unwrap()).output().unwrap();
-    if out.status.success() { Ok(()) } else { Err(String::from_utf8_lossy(&out.stderr).trim().to_owned()) }
-}
-
-/// The exported `path` read whole by `sqlite3 -bail` and by dbee's own import, each into a new
-/// database: each of `queries`' answers, the same in both.
-fn read_back_both(s: &mut TestSession, sqlite3: &Path, path: &Path, queries: &[&str]) -> Vec<String> {
-    let stem = path.file_stem().unwrap().to_string_lossy().into_owned();
-    let (shell, own) = (out_dir(s).join(format!("{stem}.shell.sqlite")), out_dir(s).join(format!("{stem}.own.sqlite")));
-    let text = std::fs::read_to_string(path).unwrap();
-    if let Err(e) = sqlite_load_bail(sqlite3, &shell, path) {
-        panic!("{stem}: sqlite3 stopped: {e}\n{text}");
-    }
-    s.run_blocking("database.import", json!({ "path": path, "file": own }), T)
-        .unwrap_or_else(|e| panic!("{stem}: dbee's import: {e} [{}]\n{text}", e.code()));
-    let answers: Vec<String> = queries.iter().map(|q| sqlite_shell(sqlite3, &shell, q)).collect();
-    let own: Vec<String> = queries.iter().map(|q| sqlite_shell(sqlite3, &own, q)).collect();
-    assert_eq!(own, answers, "{stem}: sqlite3 and dbee read it differently\n{text}");
-    answers
-}
-
-/// Items counts past its largest rowid, never is AUTOINCREMENT without a row ever, plain, wr
-/// (`WITHOUT ROWID`) and docs (FTS5, with a column named like the keyword) have no counter.
-const COUNTERS_FROM: &str = "CREATE TABLE Items(id INTEGER PRIMARY KEY AUTOINCREMENT, a TEXT, up TEXT);
-    CREATE TABLE never(id INTEGER PRIMARY KEY AUTOINCREMENT, n TEXT);
-    CREATE TABLE plain(k INTEGER PRIMARY KEY, v TEXT);
-    CREATE TABLE wr(k TEXT PRIMARY KEY, v INT) WITHOUT ROWID;
-    CREATE VIRTUAL TABLE docs USING fts5(autoincrement);
-    INSERT INTO Items(a) VALUES ('x'), ('y');
-    UPDATE sqlite_sequence SET seq = 40 WHERE name = 'Items';
-    INSERT INTO plain VALUES (1, 'v');
-    INSERT INTO wr VALUES ('k', 1);
-    INSERT INTO docs VALUES ('hello');";
-
-/// A SQLite export writes the AUTOINCREMENT counters where the file makes `sqlite_sequence`: when
-/// a table it writes has AUTOINCREMENT. A file of other tables only (ordinary, `WITHOUT ROWID`,
-/// virtual, or none at all), and the whole database once its only AUTOINCREMENT table was
-/// dropped, hold no counter line, and `sqlite3 -bail` and dbee's import each read them whole. A
-/// written counter comes back exactly, also above its table's largest rowid; a table that never
-/// had a row has none.
-#[test]
-fn sqlite_export_writes_counters_only_where_the_file_makes_their_table() {
-    let sqlite3 = require_tool!(dbee_testkit::on_path("sqlite3"), "sqlite3");
-    let file = sqlite_file(&sqlite3, "counters", COUNTERS_FROM);
-    let mut s = sqlite_session(&file);
-    let _ = std::fs::remove_file(&file);
-    let made = "SELECT type || ' ' || name FROM sqlite_schema WHERE name NOT LIKE 'docs\\_%' ESCAPE '\\' ORDER BY 1";
-    let counters = "SELECT name || '=' || seq FROM sqlite_sequence ORDER BY name";
-    let cases: Vec<(&str, Json, &str, &str)> = vec![
-        ("plain", json!(["plain"]), "table plain\n", ""),
-        ("wr", json!(["wr"]), "table wr\n", ""),
-        ("docs", json!(["docs"]), "table docs\n", ""),
-        ("none", json!([]), "", ""),
-        ("never", json!(["never"]), "table never\ntable sqlite_sequence\n", ""),
-        ("items", json!(["items"]), "table Items\ntable sqlite_sequence\n", "Items=40\n"),
-        ("two", json!(["plain", "Items"]), "table Items\ntable plain\ntable sqlite_sequence\n", "Items=40\n"),
-    ];
-    for (name, picked, tables, counted) in cases {
-        let path = out_dir(&s).join(format!("counters_{name}.sql"));
-        let picked: Vec<Json> = picked.as_array().unwrap().iter().map(|t| json!({ "schema": "main", "table": t })).collect();
-        s.run_blocking("database.export", json!({ "path": path, "tables": picked }), T)
-            .unwrap_or_else(|e| panic!("{name}: {e} [{}] {}", e.code(), e.data()));
-        if tables.contains("sqlite_sequence") {
-            assert_eq!(read_back_both(&mut s, &sqlite3, &path, &[made, counters]), [tables, counted], "{name}");
-        } else {
-            assert_eq!(read_back_both(&mut s, &sqlite3, &path, &[made]), [tables], "{name}");
-            let text = std::fs::read_to_string(&path).unwrap();
-            assert!(!text.contains("sqlite_sequence"), "{name}:\n{text}");
-        }
-    }
-
-    // The whole database, whose only AUTOINCREMENT table was dropped: `sqlite_sequence` is still
-    // there, empty, and no table of the file makes it.
-    let file = sqlite_file(
-        &sqlite3,
-        "counters_gone",
-        "CREATE TABLE gone(id INTEGER PRIMARY KEY AUTOINCREMENT, a TEXT); INSERT INTO gone(a) VALUES ('g'); DROP TABLE gone; \
-         CREATE TABLE plain(k INTEGER PRIMARY KEY, v TEXT); INSERT INTO plain VALUES (1, 'v');",
-    );
-    let mut s = sqlite_session(&file);
-    let _ = std::fs::remove_file(&file);
-    let path = out_dir(&s).join("counters_gone.sql");
-    s.run_blocking("database.export", json!({ "path": path }), T).unwrap_or_else(|e| panic!("{e} [{}] {}", e.code(), e.data()));
-    let text = std::fs::read_to_string(&path).unwrap();
-    assert!(!text.contains("sqlite_sequence"), "{text}");
-    assert_eq!(
-        read_back_both(&mut s, &sqlite3, &path, &["SELECT type || ' ' || name FROM sqlite_schema; SELECT * FROM plain"]),
-        ["table plain\n1|v\n"]
-    );
-}
-
-/// A picked table's indexes and triggers are written whatever case their `ON` names it in, the
-/// table picked in any case: SQLite keeps a trigger's table as its `ON` wrote it and matches
-/// names ignoring ASCII case. The triggers come back working; another table's do not come.
-#[test]
-fn sqlite_export_of_a_picked_table_holds_its_triggers_named_in_any_case() {
-    let sqlite3 = require_tool!(dbee_testkit::on_path("sqlite3"), "sqlite3");
-    let file = sqlite_file(
-        &sqlite3,
-        "trigger_case",
-        "CREATE TABLE Items(id INTEGER PRIMARY KEY AUTOINCREMENT, a TEXT, up TEXT);
-         CREATE TABLE plain(k INTEGER PRIMARY KEY, v TEXT);
-         CREATE INDEX items_a ON ITEMS(a);
-         CREATE TRIGGER items_up AFTER INSERT ON ITEMS BEGIN UPDATE Items SET up = upper(new.a) WHERE id = new.id; END;
-         CREATE TRIGGER items_lo AFTER UPDATE OF a ON items BEGIN UPDATE Items SET up = lower(new.a) WHERE id = new.id; END;
-         CREATE TRIGGER plain_up AFTER INSERT ON PLAIN BEGIN UPDATE plain SET v = upper(new.v) WHERE k = new.k; END;
-         INSERT INTO Items(a) VALUES ('x');
-         INSERT INTO plain VALUES (1, 'v');
-         ANALYZE;",
-    );
-    let mut s = sqlite_session(&file);
-    let _ = std::fs::remove_file(&file);
-    // Which `sqlite_stat*` tables exist is the SQLite build's: `ANALYZE` makes `sqlite_stat4` too
-    // where SQLite was built with it, and the shell's build and dbee's differ there. The file
-    // fills `sqlite_stat1`: its rows are compared, every other object exactly.
-    let queries = [
-        "SELECT type || ' ' || name FROM sqlite_schema WHERE name NOT LIKE 'sqlite\\_stat%' ESCAPE '\\' ORDER BY 1",
-        "SELECT tbl || '/' || ifnull(idx, '-') || '/' || stat FROM sqlite_stat1 ORDER BY 1",
-        "INSERT INTO Items(a) VALUES ('z'); UPDATE Items SET a = 'Q' WHERE a = 'x'; SELECT a || '/' || up FROM Items ORDER BY id",
-    ];
-    for picked in ["Items", "items", "ITEMS"] {
-        let path = out_dir(&s).join(format!("trigger_case_{picked}.sql"));
-        let done = s
-            .run_blocking("database.export", json!({ "path": path, "tables": [{ "schema": "main", "table": picked }] }), T)
-            .unwrap_or_else(|e| panic!("{picked}: {e} [{}] {}", e.code(), e.data()));
-        assert_eq!(done["tables"], json!(1), "{picked}: {done}");
-        assert_eq!(
-            read_back_both(&mut s, &sqlite3, &path, &queries),
-            ["index items_a\ntable Items\ntable sqlite_sequence\ntrigger items_lo\ntrigger items_up\n", "Items/items_a/1 1\n", "Q/q\nz/Z\n"],
-            "{picked}"
-        );
-    }
 }
 
 /// A file or a folder at the destination is answered in the same words by the table, query and
