@@ -369,18 +369,39 @@ enum ReadIn {
     AsTheTab { head: String },
 }
 
+/// Which session a short read of an export runs on.
+#[derive(Clone, Copy)]
+enum ReadOn {
+    /// The export's own connection: a stop cancels the read.
+    Own,
+    /// The tab's query connection, where the user's next statement may run: a cancel request
+    /// would stop whatever runs there then, so none is sent; a stop counts before the read.
+    Tab,
+}
+
+/// `sql` run on `conn`, a session `on` says whose.
+async fn short_read(conn: &Arc<dyn dbee_driver::Connection>, sql: &str, on: ReadOn, stop: &Stop) -> Result<dbee_core::ResultSet, DbError> {
+    match on {
+        ReadOn::Own => stoppable(conn.canceller(), conn.run_untyped(sql, SETTINGS_LIMITS), stop).await,
+        ReadOn::Tab if stop.is_set() => Err(DbError::Cancelled),
+        ReadOn::Tab => conn.run_untyped(sql, SETTINGS_LIMITS).await,
+    }
+}
+
 /// What a re-run's SQL file starts with so that a loader reads its values as the tab's session
-/// printed them, read from the re-run's session after the tab's settings were copied: MySQL's
-/// time zone (none, and a [`WarningCode::ZoneNotNamed`] warning, when it is the server's
-/// `SYSTEM` zone, which a loader elsewhere cannot know); Postgres's `DateStyle` and
-/// `IntervalStyle`. Its float digits stay the tab's: the file holds what the tab printed.
+/// printed them, read from the re-run's session after the tab's settings were copied (or from the
+/// tab's own, for the rows it holds): MySQL's time zone (none, and a
+/// [`WarningCode::ZoneNotNamed`] warning, when it is the server's `SYSTEM` zone, which a loader
+/// elsewhere cannot know); Postgres's `DateStyle` and `IntervalStyle`. Its float digits stay the
+/// tab's: the file holds what the tab printed.
 async fn rerun_head(
     conn: &Arc<dyn dbee_driver::Connection>,
     dialect: dbee_sql::Dialect,
+    on: ReadOn,
     stop: &Arc<Stop>,
 ) -> Result<(String, Option<Warning>), EngineError> {
     let read = |sql: &'static str| async move {
-        let r = stoppable(conn.canceller(), conn.run_untyped(sql, SETTINGS_LIMITS), stop).await.map_err(|e| db_failed(&e))?;
+        let r = short_read(conn, sql, on, stop).await.map_err(|e| db_failed(&e))?;
         Ok::<Vec<Option<String>>, EngineError>(r.rows.into_iter().next().unwrap_or_default())
     };
     let words = |e: dbee_sql::SqlError| EngineError::Internal { id: "query.export".into(), msg: e.to_string() };
@@ -1188,9 +1209,10 @@ fn twice_may(column: &str) -> Warning {
 /// MySQL and MariaDB print a `TIMESTAMP` in the session's time zone, so in the hour a zone that
 /// turns its clocks back has twice, two instants print as the same local time and a file of that
 /// text loads both as one of them. The `localTimeTwice` warning of each `TIMESTAMP` column of a
-/// held `result` that holds such a time, asked of the session that printed it, `conn`. A
-/// question the server does not answer costs the precision, not the export: the column gets the
-/// warning that it may hold one.
+/// held `result` that holds such a time, asked of the session that printed it, `conn`, the tab's
+/// ([`ReadOn::Tab`]: a stop ends the questions between two of them). A question the server does
+/// not answer costs the precision, not the export: the column gets the warning that it may hold
+/// one.
 async fn twice_held(conn: &Arc<dyn dbee_driver::Connection>, result: &dbee_core::ResultSet, stop: &Arc<Stop>) -> Result<Vec<Warning>, EngineError> {
     let mut warnings = Vec::new();
     for (i, column) in timestamp_columns(&result.columns) {
@@ -1208,7 +1230,7 @@ async fn twice_held(conn: &Arc<dyn dbee_driver::Connection>, result: &dbee_core:
                 unanswered = true;
                 break;
             };
-            match stoppable(conn.canceller(), conn.run_untyped(&sql, SETTINGS_LIMITS), stop).await {
+            match short_read(conn, &sql, ReadOn::Tab, stop).await {
                 Ok(r) => twice.extend(r.rows.into_iter().filter_map(|row| row.into_iter().next().flatten())),
                 Err(DbError::Cancelled) => return Err(cancelled()),
                 Err(_) => {
@@ -1280,7 +1302,7 @@ async fn export_held(
             let head = match zone {
                 // A session that fails to answer (gone, killed) costs the file its zone, not
                 // the export.
-                Some(Ok(conn)) => match rerun_head(&conn, dialect, &stop).await {
+                Some(Ok(conn)) => match rerun_head(&conn, dialect, ReadOn::Tab, &stop).await {
                     Ok((head, warning)) => {
                         warnings.extend(warning);
                         // A zone named in the file: values it has twice cannot be told apart.
@@ -1677,7 +1699,7 @@ async fn export_rerun(
     // read the values.
     let head = match &format {
         Format::Sql { dialect, .. } => {
-            let (head, warning) = rerun_head(&conn, *dialect, &stop).await?;
+            let (head, warning) = rerun_head(&conn, *dialect, ReadOn::Own, &stop).await?;
             warnings.extend(warning);
             if *dialect == dbee_sql::Dialect::MySql && !head.is_empty() {
                 warnings.extend(twice_rerun(&conn, &job.timestamps, &stop).await?);
