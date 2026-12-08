@@ -11,9 +11,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use common::{T, TestSession, open, save, session};
+use common::{T, TestSession, open, save, session, started};
 use dbee_config::{ConnectionConfig, DbKind};
-use dbee_engine::{JobId, Outcome};
 use serde_json::json;
 
 /// What the source database holds: keys both ways, AUTOINCREMENT, an index, a view, a trigger,
@@ -393,13 +392,6 @@ fn a_database_with_rows_that_reference_nothing_imports_into_a_new_file() {
     assert_eq!(said.len(), 1, "{r}");
     assert_eq!(said[0]["object"], "main.c", "{r}");
     assert!(said[0]["message"].as_str().unwrap().starts_with("2 row(s) "), "{r}");
-}
-
-fn started(o: Result<Outcome, dbee_engine::EngineError>) -> JobId {
-    match o {
-        Ok(Outcome::Started(job)) => job,
-        other => panic!("not started: {other:?}"),
-    }
 }
 
 /// A cancel while SQLite runs the file's statements stops it and leaves no file.

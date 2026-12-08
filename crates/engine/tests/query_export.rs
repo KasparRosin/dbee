@@ -8,8 +8,8 @@ mod common;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use common::{Scratch, T, TestSession, connected_to, q, run, scratch_table};
-use dbee_engine::{EngineError, JobId, Json, Outcome, Session, UiRequest};
+use common::{Scratch, T, TestSession, connected_to, q, run, scratch_table, started};
+use dbee_engine::{Json, Session, UiRequest};
 use dbee_testkit::{TestTarget, unique};
 use serde_json::json;
 
@@ -74,13 +74,6 @@ fn records(path: &Path) -> Vec<String> {
 /// `SELECT … FROM shop.big_rows WHERE id <= n` in `t`'s dialect: `n` rows, cut at 10,000 in a tab.
 fn big(t: &TestTarget, columns: &str, n: u64) -> String {
     format!("SELECT {columns} FROM {}.big_rows WHERE id <= {n} ORDER BY id", t.schema("shop"))
-}
-
-fn started(r: Result<Outcome, EngineError>) -> JobId {
-    match r {
-        Ok(Outcome::Started(job)) => job,
-        other => panic!("no job started: {other:?}"),
-    }
 }
 
 /// On every engine: a cut result runs again and every row is written; `rows: "shown"` writes the
@@ -1078,89 +1071,4 @@ fn an_export_named_for_an_earlier_run_is_refused() {
     let done = run(&mut s, "query.export", json!({ "path": folder.0.join("new.csv"), "result": 0, "run": new }));
     assert_eq!(done["rows"], 1, "{done}");
     assert_eq!(records(&folder.0.join("new.csv")), ["2"]);
-}
-
-/// The servers whose time-zone tables name `Europe/Tallinn`.
-const NAMED_ZONES: [&str; 3] = ["mysql80", "mariadb1011", "mariadbnew"];
-
-/// The `localTimeTwice` warnings of an export's result.
-fn twice(done: &Json) -> Vec<Json> {
-    done["warnings"].as_array().unwrap().iter().filter(|w| w["code"] == "localTimeTwice").cloned().collect()
-}
-
-/// MySQL and MariaDB print a TIMESTAMP in the session's time zone. In Europe/Tallinn the clocks go
-/// back at 01:00 UTC on 2026-10-25, so 00:30 and 01:30 UTC both print as 03:30: a SQL file of a
-/// held result cannot tell them apart. The result says so, naming the TIMESTAMP column; values
-/// outside that hour, a DATETIME, and a zone without daylight saving say nothing.
-#[test]
-fn a_held_sql_file_names_a_timestamp_column_with_a_local_time_twice() {
-    dbee_testkit::require_testdb!();
-    common::for_each_engine(|t, s| {
-        if !NAMED_ZONES.contains(&t.name().as_str()) {
-            return;
-        }
-        let name = t.name();
-        let src = unique("qexport_twice");
-        let _src = scratch_table(t, &src, "CREATE TABLE {t} (id INT PRIMARY KEY, ts TIMESTAMP NULL, dt DATETIME NULL)");
-        q(
-            t,
-            &format!(
-                "SET time_zone = '+00:00'; INSERT INTO scratch.{src} VALUES (1, '2026-06-01 12:00:00', '2026-10-25 03:30:00'), \
-                 (2, '2026-10-25 00:30:00', NULL), (3, '2026-10-25 01:30:00', NULL); SELECT 1"
-            ),
-        );
-        query(s, "SET time_zone = 'Europe/Tallinn'");
-        let r = again(s, &format!("SELECT id, ts, dt FROM scratch.{src} ORDER BY id"));
-        assert_eq!((&r["results"][0]["rows"], &r["results"][0]["complete"]), (&json!(3), &json!(true)), "{name}: {r}");
-        let folder = Folder::new();
-        let done = run(s, "query.export", json!({ "path": folder.0.join("twice.sql"), "format": "sql", "sqlTable": "x" }));
-        let said = twice(&done);
-        assert_eq!(said.len(), 1, "{name}: only ts: {done}");
-        assert_eq!(said[0]["object"], "ts", "{name}: {done}");
-        let message = said[0]["message"].as_str().unwrap();
-        assert!(message.contains("1 value(s) of ts (the first: 2026-10-25 03:30:00)"), "{name}: {message}");
-        assert!(message.contains("'+00:00'"), "{name}: what to do: {message}");
-        // Only the summer's value: no local time twice.
-        again(s, &format!("SELECT id, ts, dt FROM scratch.{src} WHERE id = 1"));
-        let done = run(s, "query.export", json!({ "path": folder.0.join("summer.sql"), "format": "sql", "sqlTable": "x" }));
-        assert_eq!(twice(&done), Vec::<Json>::new(), "{name}: {done}");
-        // UTC, a fixed offset, a named zone without daylight saving: every local time once.
-        for (i, zone) in ["+00:00", "+02:00", "Asia/Tokyo"].into_iter().enumerate() {
-            query(s, &format!("SET time_zone = '{zone}'"));
-            again(s, &format!("SELECT id, ts, dt FROM scratch.{src} ORDER BY id"));
-            let done = run(s, "query.export", json!({ "path": folder.0.join(format!("fixed{i}.sql")), "format": "sql", "sqlTable": "x" }));
-            assert_eq!(twice(&done), Vec::<Json>::new(), "{name} {zone}: {done}");
-        }
-    });
-}
-
-/// A re-run's values are not held: in a zone that turns its clocks back, its SQL file says that a
-/// TIMESTAMP column may hold a local time twice; in a zone without daylight saving it says nothing.
-#[test]
-fn a_sql_rerun_in_a_zone_that_turns_its_clocks_back_names_its_timestamp_columns() {
-    dbee_testkit::require_testdb!();
-    common::for_each_engine(|t, s| {
-        if !NAMED_ZONES.contains(&t.name().as_str()) {
-            return;
-        }
-        let name = t.name();
-        let src = unique("qexport_twice_rerun");
-        let _src = scratch_table(t, &src, "CREATE TABLE {t} (id INT PRIMARY KEY, ts TIMESTAMP NULL)");
-        q(t, &format!("SET time_zone = '+00:00'; INSERT INTO scratch.{src} VALUES (1, '2026-10-25 00:30:00'); SELECT 1"));
-        let select =
-            format!("SELECT b.id, s.ts FROM {}.big_rows b JOIN scratch.{src} s ON s.id = 1 WHERE b.id <= 10001 ORDER BY b.id", t.schema("shop"));
-        let folder = Folder::new();
-        for (i, (zone, said)) in [("Europe/Tallinn", 1), ("+00:00", 0), ("+02:00", 0), ("Asia/Tokyo", 0)].into_iter().enumerate() {
-            query(s, &format!("SET time_zone = '{zone}'"));
-            let r = again(s, &select);
-            assert_eq!(r["results"][0]["complete"], false, "{name}: {r}");
-            let done = run(s, "query.export", json!({ "path": folder.0.join(format!("rerun{i}.sql")), "format": "sql", "sqlTable": "x" }));
-            assert_eq!(done["scope"], "all", "{name} {zone}: {done}");
-            let w = twice(&done);
-            assert_eq!(w.len(), said, "{name} {zone}: {done}");
-            if said == 1 {
-                assert_eq!(w[0]["object"], "ts", "{name}: {done}");
-            }
-        }
-    });
 }

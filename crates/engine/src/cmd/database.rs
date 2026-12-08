@@ -5,8 +5,8 @@
 //! `connection.close`'s question through [`close_question`](super::connection::close_question).
 //!
 //! This file registers every command with its `enabled` check and
-//! its params, opens the two dialogs on `dialog: true`, and answers every other run `disabled`
-//! ([`super::COMES_LATER`]).
+//! its params, opens the two dialogs on `dialog: true`, and starts each export and import in the
+//! module of the connection's engine.
 
 mod export;
 mod import;
@@ -28,8 +28,8 @@ use serde::Serialize;
 use serde_json::json;
 
 use super::{
-    CommandSpec, always, bad, comes_later, connected, connection_param, dialog_param, needed_connection, needed_path, needs_db, open_dialog, p,
-    transfer_path, writable,
+    CommandSpec, always, bad, connected, connection_param, dialog_param, needed_connection, needed_path, needs_db, open_dialog, p, transfer_path,
+    writable,
 };
 pub use dbee_dump::run::Cause;
 
@@ -646,22 +646,24 @@ fn import(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
             "tables are picked only from a PostgreSQL archive (pg_dump's custom format) imported into a PostgreSQL connection: import the whole file without picking tables",
         ));
     }
-    if kind == Some(DbKind::Postgres) {
-        let name = name.ok_or_else(|| bad("`name` is required for a new database"))?;
-        import::check_name(&name)?;
-        // The client (psql or pg_restore) is searched for in the job, where the file's kind is known.
-        return import::start(s, id, path, name, keep_owners, tables);
+    match kind {
+        Some(DbKind::Postgres) => {
+            let name = name.ok_or_else(|| bad("`name` is required for a new database"))?;
+            import::check_name(&name)?;
+            // The client (psql or pg_restore) is searched for in the job, where the file's kind is known.
+            import::start(s, id, path, name, keep_owners, tables)
+        }
+        Some(DbKind::Sqlite) => {
+            let file = file.ok_or_else(|| bad("`file` is required for a new SQLite database file (an absolute path)"))?;
+            sqlite_import::start(s, sqlite_import::NewFile { connection: id, path, file })
+        }
+        Some(kind @ (DbKind::MySql | DbKind::MariaDb)) => {
+            let name = name.ok_or_else(|| bad("`name` is required for a new database"))?;
+            my_import::check_name(&name)?;
+            my_import::start(s, my_import::NewDatabase { connection: id, path, name, kind })
+        }
+        None => Err(super::disabled(super::NOT_CONNECTED)),
     }
-    if kind == Some(DbKind::Sqlite) {
-        let file = file.ok_or_else(|| bad("`file` is required for a new SQLite database file (an absolute path)"))?;
-        return sqlite_import::start(s, sqlite_import::NewFile { connection: id, path, file });
-    }
-    if let Some(kind @ (DbKind::MySql | DbKind::MariaDb)) = kind {
-        let name = name.ok_or_else(|| bad("`name` is required for a new database"))?;
-        my_import::check_name(&name)?;
-        return my_import::start(s, my_import::NewDatabase { connection: id, path, name, kind });
-    }
-    Err(comes_later())
 }
 
 fn inspect_file(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {

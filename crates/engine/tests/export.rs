@@ -11,9 +11,9 @@ mod common;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use common::{Scratch, T, TestSession, config_for, open, q, run, save, scratch_table, session_in, until_sql, via_ssh_to};
+use common::{Scratch, T, TestSession, config_for, open, q, run, save, scratch_table, session_in, started, until_sql, via_ssh_to};
 use dbee_config::SshAuth;
-use dbee_engine::{EngineError, JobId, Json, Outcome, Session};
+use dbee_engine::{EngineError, Json, Outcome, Session};
 use dbee_testkit::{TestTarget, unique};
 use serde_json::json;
 
@@ -43,13 +43,6 @@ impl Folder {
 impl Drop for Folder {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-fn started(r: Result<Outcome, EngineError>) -> JobId {
-    match r {
-        Ok(Outcome::Started(job)) => job,
-        other => panic!("no job started: {other:?}"),
     }
 }
 

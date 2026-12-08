@@ -30,7 +30,7 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError, RwLock, RwLockReadGuard, RwLoc
 use std::time::Duration;
 
 use dbee_config::{ConnectionConfig, DbKind, MemoryStore, SecretKind, SecretStore, SshAuth, SshConfig, SslMode, StoredSecret};
-use dbee_engine::{EngineError, JobId, Json, Session, SessionOptions};
+use dbee_engine::{EngineError, JobId, Json, Outcome, Session, SessionOptions};
 use dbee_ssh::{AgentSource, SshEnv};
 use dbee_testkit::{Kind, Server, TempHome, TestDb, TestTarget, temp_home};
 use serde_json::json;
@@ -234,6 +234,14 @@ pub fn run_err(s: &mut Session, id: &str, params: Json) -> EngineError {
     match s.run_blocking(id, params, T) {
         Ok(v) => panic!("{id} succeeded: {v}"),
         Err(e) => e,
+    }
+}
+
+/// The job a command that starts one answers.
+pub fn started(o: Result<Outcome, EngineError>) -> JobId {
+    match o {
+        Ok(Outcome::Started(job)) => job,
+        other => panic!("not started: {other:?}"),
     }
 }
 

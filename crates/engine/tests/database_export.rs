@@ -11,10 +11,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use common::{T, TestSession, open, pw, save, session, session_in};
+use common::{T, TestSession, open, pw, save, session, session_in, started};
 use dbee_config::{ConnectionConfig, DbKind, SshAuth, SslMode};
 use dbee_dump::tools::{ToolEnv, ToolFamily, found_major, search};
-use dbee_engine::{JobId, Json, Outcome};
+use dbee_engine::Json;
 use dbee_testkit::{Kind, Server, TestDb, require_testdb, require_tool, temp_home};
 use serde_json::json;
 
@@ -71,13 +71,6 @@ fn through_sshd_in(db: &TestDb, server: &Server, mode: SslMode, ca: Option<&Path
     let id = save(&mut s, c, Some(pw()));
     open(&mut s, json!({ "id": id }));
     s
-}
-
-fn started(o: Result<Outcome, dbee_engine::EngineError>) -> JobId {
-    match o {
-        Ok(Outcome::Started(job)) => job,
-        other => panic!("not started: {other:?}"),
-    }
 }
 
 fn out_dir(s: &TestSession) -> PathBuf {

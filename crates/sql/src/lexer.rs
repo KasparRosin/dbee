@@ -374,31 +374,21 @@ struct ScanFrom<'a> {
     delimiter: Option<&'a str>,
 }
 
-/// The tokens [`scan_one`] has read, from the lexer, as far as it needed.
+/// The tokens [`scan_one`] has read, from the lexer, as far as it needed: `toks[k]` is token
+/// number `k`.
 struct Stream<'a> {
-    d: Dialect,
-    sql: &'a str,
     lexer: Lexer<'a>,
-    /// `toks[start]` is token number `base`; the tokens before `start` are forgotten, and moved out
-    /// once they are more than half of `toks`, so each kept token is moved at most once on average.
     toks: Vec<Token>,
-    start: usize,
-    base: usize,
 }
 
 impl Stream<'_> {
-    /// The kept tokens: `kept()[0]` is token number `base`.
-    fn kept(&self) -> &[Token] {
-        self.toks.get(self.start..).unwrap_or_default()
-    }
-
     /// Token number `k`, lexed if need be; `None` past the end of the text.
     fn get(&mut self, k: usize) -> Option<&Token> {
-        while self.base.saturating_add(self.kept().len()) <= k {
+        while self.toks.len() <= k {
             let t = self.lexer.next()?;
             self.toks.push(t);
         }
-        self.kept().get(k.checked_sub(self.base)?)
+        self.toks.get(k)
     }
 
     /// Lexes the tokens after `k` up to the first the server reads as code, or the end.
@@ -422,19 +412,6 @@ impl Stream<'_> {
             j = j.saturating_add(1);
         }
     }
-
-    /// Forgets the tokens before `k`.
-    fn forget(&mut self, k: usize) {
-        let n = k.saturating_sub(self.base).min(self.kept().len());
-        self.start = self.start.saturating_add(n);
-        self.base = self.base.saturating_add(n);
-        if self.start > self.toks.len() / 2 {
-            #[cfg(test)]
-            tests::MOVED.with(|m| m.set(m.get().saturating_add(self.toks.len().saturating_sub(self.start))));
-            self.toks.drain(..self.start);
-            self.start = 0;
-        }
-    }
 }
 
 /// The end of the line from `from`: the first line feed or carriage return, else the end of the
@@ -444,16 +421,10 @@ fn line_end(sql: &str, from: usize) -> usize {
 }
 
 /// The first statement of `sql` at or after `from`, which is outside any token (the text's start
-/// or a statement's end). One linear pass over the statement; it keeps only the tokens it
-/// reads ahead (a header's, the next word in a MySQL routine's body), and none of the whitespace
-/// and comments before the statement.
+/// or a statement's end). One linear pass over the statement, lexed from `from` as far as it
+/// reads.
 fn scan_one(d: Dialect, sql: &str, from: usize, how: &ScanFrom<'_>) -> Scan {
-    let mut s = Stream { d, sql, lexer: Lexer::new(d, sql, how.reading, from), toks: Vec::new(), start: 0, base: 0 };
-    scan_stream(&mut s, from, how)
-}
-
-fn scan_stream(s: &mut Stream<'_>, from: usize, how: &ScanFrom<'_>) -> Scan {
-    let (d, sql) = (s.d, s.sql);
+    let mut s = Stream { lexer: Lexer::new(d, sql, how.reading, from), toks: Vec::new() };
     let lex = &d.rules().lex;
     let b = sql.as_bytes();
     let mut cur: Option<Range<usize>> = None;
@@ -476,7 +447,6 @@ fn scan_stream(s: &mut Stream<'_>, from: usize, how: &ScanFrom<'_>) -> Scan {
             return cur.map_or(Scan::Empty, |range| Scan::Statement { range, end: sql.len(), terminated: false });
         };
         if !significant(&t) {
-            s.forget(k.saturating_add(1));
             k += 1;
             continue;
         }
@@ -502,7 +472,6 @@ fn scan_stream(s: &mut Stream<'_>, from: usize, how: &ScanFrom<'_>) -> Scan {
         if let Some(delim) = how.delimiter {
             if opaque {
                 grow(&mut cur, from, t.range.end);
-                s.forget(k.saturating_add(1));
                 k += 1;
                 continue;
             }
@@ -525,7 +494,6 @@ fn scan_stream(s: &mut Stream<'_>, from: usize, how: &ScanFrom<'_>) -> Scan {
                 grow(&mut cur, piece, t.range.end);
             }
             pos = piece.max(t.range.end);
-            s.forget(k.saturating_add(1));
             k += 1;
             continue;
         }
@@ -533,8 +501,7 @@ fn scan_stream(s: &mut Stream<'_>, from: usize, how: &ScanFrom<'_>) -> Scan {
             if lex.bodies != Bodies::None {
                 s.header(k);
             }
-            s.forget(k);
-            body = lex.bodies.body(sql, s.kept(), 0);
+            body = lex.bodies.body(sql, &s.toks, k);
             plain = matches!(body, Body::Plain);
         }
         if counts_brackets {
@@ -555,10 +522,9 @@ fn scan_stream(s: &mut Stream<'_>, from: usize, how: &ScanFrom<'_>) -> Scan {
             if matches!(body, Body::Compound(_)) {
                 s.lex_to_next_code(k);
             }
-            body.step(sql, s.kept(), k.saturating_sub(s.base));
+            body.step(sql, &s.toks, k);
         }
         grow(&mut cur, from, t.range.end);
-        s.forget(k.saturating_add(1));
         k += 1;
     }
 }
@@ -642,43 +608,6 @@ pub fn reach(d: Dialect, tokens: &[Token], k: usize, text: &str) -> usize {
 mod tests {
     use super::*;
     use proptest::prelude::*;
-
-    thread_local! {
-        /// The kept tokens [`Stream::forget`] has moved to the buffer's front, on this thread.
-        pub(super) static MOVED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    }
-
-    /// The statements [`statements`] cuts `text` into, and the kept tokens moved while it did.
-    fn split_counting(d: Dialect, text: &str) -> (Vec<String>, usize) {
-        MOVED.with(|m| m.set(0));
-        let got = statements(d, text).into_iter().map(|r| text[r].to_owned()).collect();
-        (got, MOVED.with(std::cell::Cell::get))
-    }
-
-    /// Lookahead windows of `n` comment tokens: forgetting them one at a time moves each kept token
-    /// at most a bounded number of times, so the work grows with the file, not with its square.
-    #[test]
-    fn forgetting_a_long_lookahead_window_is_linear() {
-        let shapes: [(Dialect, &str, &str, usize); 5] = [
-            (Dialect::MySql, "CREATE PROCEDURE p() BEGIN IF 1 THEN SELECT 1; END ", " IF; END;\nSELECT 9;\n", 2),
-            (Dialect::MySql, "CREATE PROCEDURE p() BEGIN SELECT 1;", " SELECT 2; END;\nSELECT 9;\n", 2),
-            (Dialect::MySql, "CREATE ", " TABLE t (a int);\nSELECT 9;\n", 2),
-            (Dialect::MySql, "SELECT 1 ", " ;\nSELECT 9;\n", 2),
-            (Dialect::Postgres, "CREATE ", " FUNCTION f() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT 1; END;\nSELECT 9;\n", 2),
-        ];
-        for (d, head, tail, statements) in shapes {
-            let mut moved = Vec::new();
-            for n in [2_000usize, 8_000] {
-                let text = format!("{head}{}{tail}", "/**/".repeat(n));
-                let (got, m) = split_counting(d, &text);
-                assert_eq!(got.len(), statements, "{head}…{tail}: {got:?}");
-                let tokens = tokenize(d, &text).len();
-                assert!(m <= tokens, "{head}…{tail} n={n}: {m} kept tokens moved for {tokens} tokens");
-                moved.push(m);
-            }
-            assert!(moved[1] <= moved[0] * 9 / 2 + 64, "{head}…{tail}: moved {moved:?} at n and 4n");
-        }
-    }
 
     fn kinds(sql: &str) -> Vec<(TokenKind, &str)> {
         kinds_in(Dialect::Postgres, sql)

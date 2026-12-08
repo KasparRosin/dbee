@@ -210,14 +210,10 @@ pub enum WarningCode {
     /// A query re-run exported as SQL on MySQL or MariaDB: the tab's time zone is the server's
     /// `SYSTEM` zone, which the file cannot name, so it sets no zone for its loader.
     ZoneNotNamed,
-    /// A query's SQL file on MySQL or MariaDB: a `TIMESTAMP` column (the object) holds, or may
-    /// hold, a local time the tab's time zone has twice (the hour its clocks are turned back),
-    /// which the file cannot tell apart from the other instant of that time.
-    LocalTimeTwice,
 }
 
 impl WarningCode {
-    pub const ALL: [WarningCode; 11] = [
+    pub const ALL: [WarningCode; 10] = [
         WarningCode::SequenceNotAdvanced,
         WarningCode::ForeignKeyDamagedInFile,
         WarningCode::SettingNotCopied,
@@ -228,7 +224,6 @@ impl WarningCode {
         WarningCode::TriggersLeftOut,
         WarningCode::MaskingPoliciesLeftOut,
         WarningCode::ZoneNotNamed,
-        WarningCode::LocalTimeTwice,
     ];
 }
 
