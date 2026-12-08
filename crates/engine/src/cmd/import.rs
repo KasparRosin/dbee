@@ -2136,7 +2136,7 @@ mod job_tests {
         let conn = Script::new(Dialect::Postgres, &stop, |_| Answer::Done);
         let dyn_conn: Arc<dyn Connection> = conn.clone();
         let stored = block_on(dbee_transfer::import::preview_on(&dyn_conn, &table(), &[&code, &note], &rows)).unwrap();
-        assert_eq!((inserts(&conn), stored.refused.len()), (1, 0), "{:?}", conn.ran());
+        assert_eq!((inserts(conn.as_ref()), stored.refused.len()), (1, 0), "{:?}", conn.ran());
         // The server refuses `C3`: the rows again one at a time, then `C3`'s cells alone.
         let conn = Script::new(Dialect::Postgres, &stop, |s| {
             if s.starts_with("INSERT") && s.contains("'C3'") { Answer::Fails(server_error()) } else { Answer::Done }
@@ -2144,6 +2144,6 @@ mod job_tests {
         let dyn_conn: Arc<dyn Connection> = conn.clone();
         let stored = block_on(dbee_transfer::import::preview_on(&dyn_conn, &table(), &[&code, &note], &rows)).unwrap();
         assert_eq!(stored.refused.iter().map(|(i, c, _)| (*i, c.clone())).collect::<Vec<_>>(), [(3, Some("code".to_owned()))]);
-        assert_eq!(inserts(&conn), 1 + 20 + 1, "{:?}", conn.ran());
+        assert_eq!(inserts(conn.as_ref()), 1 + 20 + 1, "{:?}", conn.ran());
     }
 }
