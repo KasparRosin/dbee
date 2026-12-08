@@ -1050,6 +1050,48 @@ fn a_mysql_database_exports_for_real_from_the_dialog() {
     assert!(last.starts_with("-- Dump completed"), "the file ends as a complete dump does: {last}");
 }
 
+/// mysql80 through the test sshd under verify-full with the servers' CA file: the MySQL tool
+/// reaches the server through the tunnel, so it checks the certificate's chain and not its name.
+/// Export Database… and Import Database… each say so in the engine's words, in a line of its own
+/// under the tool line.
+#[test]
+fn through_ssh_under_verify_full_the_tool_line_says_what_the_tool_cannot_check() {
+    let db = dbee_testkit::require_testdb!();
+    let server = db.server("mysql80").unwrap();
+    let config = dbee_config::ConnectionConfig {
+        host: server.name.clone(),
+        port: server.service_port,
+        database: "shop".into(),
+        ssl_mode: dbee_config::SslMode::VerifyFull,
+        ca_file: Some(db.ca_file.clone()),
+        ssh: Some(dbee_config::SshConfig {
+            host: "127.0.0.1".into(),
+            port: db.sshd.port,
+            user: db.sshd.user.clone(),
+            auth: dbee_config::SshAuth::Key { path: None },
+            ..dbee_config::SshConfig::default()
+        }),
+        ..config_of(&dbee_testkit::target(server))
+    };
+    let home = dbee_testkit::temp_home(Some(&db.keys.plain), Some(&db.sshd.known_hosts_line));
+    let mut ui = Ui::connected_with(db, Setup { home: Some(home), config: Some(config), ..Setup::default() });
+    let under_the_tool_line = |ui: &mut Ui, sentence: &str| {
+        assert_eq!(ui.value("dialog-tool")["state"], json!("found"), "{}", ui.value("dialog-tool"));
+        assert_eq!(ui.value("dialog-tls-note"), json!(sentence));
+        let (line, note) = (ui.drawn("dialog-tool"), ui.drawn("dialog-tls-note"));
+        assert!(note.top() >= line.bottom(), "under the tool line: {line:?}, {note:?}");
+        assert!(ui.texts().iter().any(|(_, g)| g.text() == sentence), "drawn: {sentence}");
+    };
+    database_dialog(&mut ui);
+    under_the_tool_line(&mut ui, "Through SSH, mysqldump checks the certificate against the CA but cannot check the server's name.");
+    ui.key("Escape");
+    ui.frame();
+    let path = ui.home.home.join("parts.sql");
+    std::fs::write(&path, "CREATE TABLE `parts` (`id` int NOT NULL);\n").unwrap();
+    import_file(&mut ui, &path);
+    under_the_tool_line(&mut ui, "Through SSH, mysql checks the certificate against the CA but cannot check the server's name.");
+}
+
 /// On mysql80 saved without a database: Export Database… shows DATABASE with nothing
 /// chosen and EXPORT off; picking a small database of the test's own asks the engine for its
 /// tables (the count the server has) and FILE's name; EXPORT then writes its tables and rows with
