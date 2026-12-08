@@ -33,7 +33,7 @@ pub fn type_choices(d: Dialect) -> &'static [&'static str] {
         Dialect::MySql => {
             &["BIGINT", "INT", "DECIMAL(65,30)", "DOUBLE", "TINYINT(1)", "DATE", "DATETIME(6)", "JSON", "VARCHAR(255)", "TEXT", "LONGTEXT"]
         }
-        Dialect::Sqlite => &["INTEGER", "NUMERIC", "REAL", "BOOLEAN", "DATE", "DATETIME", "TEXT", "BLOB"],
+        Dialect::Sqlite => &["INTEGER", "NUMERIC", "REAL", "BOOLEAN", "DATE", "DATETIME", "JSON", "TEXT", "BLOB"],
     }
 }
 
@@ -101,7 +101,8 @@ fn suggest_one(d: Dialect, guess: &ColumnGuess, key: bool, whole: bool) -> Strin
         (Dialect::Sqlite, Kind::Bool) => "BOOLEAN",
         (Dialect::Sqlite, Kind::Date) => "DATE",
         (Dialect::Sqlite, Kind::Timestamp | Kind::TimestampZone) => "DATETIME",
-        (Dialect::Sqlite, Kind::Json | Kind::Text) => "TEXT",
+        (Dialect::Sqlite, Kind::Json) => "JSON",
+        (Dialect::Sqlite, Kind::Text) => "TEXT",
     };
     t.to_string()
 }
@@ -220,6 +221,7 @@ pub fn column_info(d: Dialect, column: &NewColumn) -> ColumnInfo {
         (Dialect::Sqlite, "INTEGER" | "NUMERIC" | "REAL") => ("", TypeClass::Number),
         (Dialect::Sqlite, "BOOLEAN") => ("", TypeClass::Bool),
         (Dialect::Sqlite, "DATE" | "DATETIME") => ("", TypeClass::DateTime),
+        (Dialect::Sqlite, "JSON") => ("", TypeClass::Json),
         (Dialect::Sqlite, "TEXT") => ("", TypeClass::LongText),
         (Dialect::Sqlite, "BLOB") => ("", TypeClass::Binary),
         _ => ("", TypeClass::Other),

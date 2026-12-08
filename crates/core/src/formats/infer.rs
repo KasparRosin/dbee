@@ -19,7 +19,8 @@ pub enum Kind {
     Timestamp,
     /// Dates with a time, some with a zone (`Z` or an offset after the time).
     TimestampZone,
-    /// JSON objects and arrays.
+    /// A JSON file's values, an object or an array among them (the rest JSON's strings, numbers
+    /// and `true`/`false`).
     Json,
     /// Anything else, and a column with no value but NULL.
     Text,
@@ -47,6 +48,7 @@ pub struct Infer {
     timestamp: bool,
     /// A timestamp seen has a zone after its time.
     zoned: bool,
+    /// An object or an array seen (only a JSON file has them).
     json: bool,
     max_chars: usize,
     values: u64,
@@ -63,7 +65,7 @@ impl Infer {
             date: true,
             timestamp: true,
             zoned: false,
-            json: true,
+            json: false,
             max_chars: 0,
             values: 0,
             nulls: 0,
@@ -104,7 +106,7 @@ impl Infer {
         self.timestamp &= iso.is_some();
         self.zoned |= iso.as_deref().is_some_and(has_zone);
         self.date &= iso.as_deref().is_some_and(|d| d.trim().len() == 10);
-        self.json &= is_json;
+        self.json |= is_json;
     }
 
     pub fn guess(&self) -> ColumnGuess {
