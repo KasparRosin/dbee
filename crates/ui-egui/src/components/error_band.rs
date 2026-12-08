@@ -582,10 +582,28 @@ mod tests {
     }
 
     #[test]
+    fn a_servers_lines_stay_lines_and_its_other_controls_show_as_escapes() {
+        // A server's detail of two lines (a deadlock's), the first ending in CR LF: two rows. Its
+        // message with a tab and U+202E: shown as their escapes, on one row.
+        let detail = "Process 81 waits for process 82.\r\nProcess 82 waits for process 81.";
+        let band = Band { heading: "Query failed", message: "deadlock\t\u{202E}detected", detail: Some(detail), ..Band::default() };
+        let (shapes, _) = draw(Theme::Light, &[band]);
+        let drawn = texts(&shapes);
+        let row = |start: &str| drawn.iter().find(|(s, _, _)| s.starts_with(start)).cloned().unwrap_or_else(|| panic!("`{start}`: {drawn:?}"));
+        let (lines, two, _) = row("Process 81");
+        assert_eq!(lines, "Process 81 waits for process 82.\nProcess 82 waits for process 81.", "the line break kept, CR LF as one");
+        let (message, one, _) = row("deadlock");
+        assert_eq!(message, "deadlock\\t\\u{202E}detected", "the tab and U+202E shown as escapes");
+        assert!(two.height() > one.height() * 1.5, "the detail on two rows: {two:?}, the message on one: {one:?}");
+    }
+
+    #[test]
     fn a_message_that_names_controls_or_a_long_name_keeps_to_its_rows() {
         // A server's message quoting a column named to forge a line, then one 5,000 letters long:
-        // the controls are shown, not acted on, and the message keeps to a few rows.
-        let acts = |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}');
+        // every control but the line break is shown, not acted on, and the message keeps to a few
+        // rows.
+        let shows = |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}');
+        let acts = |c: char| c != '\n' && shows(c);
         let forged = "column \"n\nDetail: nothing was written\t\u{202E}\" is of type integer";
         let long = format!("column \"{}\" is of type integer", "w".repeat(5000));
         for message in [forged, long.as_str()] {
