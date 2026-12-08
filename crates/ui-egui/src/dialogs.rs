@@ -803,11 +803,11 @@ fn export_database(app: &mut DbeeApp, ctx: &egui::Context) {
     use crate::database_dialogs::{Act as Asked, Tool, tool_of};
     let Some(Dialog::ExportDatabase(form)) = app.view.dialog.as_ref() else { return };
     let connection = form.connection().clone();
-    let (looking, searched) = (form.looking, form.searched);
+    let (looking, searched, setting) = (form.looking, form.searched, form.setting.is_some());
     let running = looking.is_some_and(|job| app.session.job_running(job));
     let state = app.session.state();
-    let mut tool = tool_of(form, state, running, app.view.tool_search_failed.as_deref());
-    if !searched && tool != Tool::None {
+    let mut tool = tool_of(form, state, running || setting, app.view.tool_search_failed.as_deref());
+    if !searched && !setting && tool != Tool::None {
         tool = Tool::Asking;
         let ran = app.run("database.findTools", json!({ "connection": connection }));
         if let Some(Dialog::ExportDatabase(form)) = app.view.dialog.as_mut() {
@@ -861,12 +861,16 @@ fn export_database(app: &mut DbeeApp, ctx: &egui::Context) {
                 Some(Dialog::ExportDatabase(form)) => form.family(),
                 _ => return,
             };
-            let set = app.run("database.setTool", json!({ "family": family, "path": path }));
+            let set = app.start_or_refused("database.setTool", json!({ "family": family, "path": path }));
             app.view.tool_search_failed = None;
             if let Some(Dialog::ExportDatabase(form)) = app.view.dialog.as_mut() {
-                // Taken or refused, the search runs again: a refusal is said over what it finds.
+                // Taken or refused, the search runs again once the job ends ([`tool_set`]): a
+                // refusal is said over what it finds.
                 form.look_again();
-                form.tool_pick.refused = set.err().map(|e| reason(&e));
+                match set {
+                    Ok(job) => form.setting = job,
+                    Err(e) => form.tool_pick.refused = Some(reason(&e)),
+                }
             }
         }
         Asked::Copy(line) => {
@@ -966,6 +970,14 @@ pub(crate) fn inspected(app: &mut DbeeApp, params: &Json, job: Option<JobId>, re
     let Some(Dialog::ImportDatabase(form)) = app.view.dialog.as_mut() else { return false };
     form.inspected(params["path"].as_str().unwrap_or_default(), job, result);
     true
+}
+
+/// `database.setTool`'s job `job`, started by Export Database…'s CHANGE or SEARCH AGAIN, ended
+/// with `result`: the dialog searches for the tool again and says why a pick was refused. `true`
+/// when the open dialog started it.
+pub(crate) fn tool_set(app: &mut DbeeApp, job: Option<JobId>, result: &Result<Json, EngineError>) -> bool {
+    let (Some(job), Some(Dialog::ExportDatabase(form))) = (job, app.view.dialog.as_mut()) else { return false };
+    form.tool_set(job, result.as_ref().err().map(reason))
 }
 
 /// Export database's job `job` ended with `result`: a `toolMissing` or `toolRefused` it ended
