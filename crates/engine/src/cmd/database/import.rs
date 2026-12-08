@@ -256,14 +256,14 @@ async fn run(plan: NewDatabase, control: SideConnect, job: u64, stop: &Stop, pro
         }
         Ok(())
     });
-    if let Err(mut e) = outcome {
+    if let Err(e) = outcome {
         progress.set_step(Some(Step::Cleaning));
         // A session still on the new database (the client's, killed by a cancel) is ended by
         // the drop.
         let drop = format!("DROP DATABASE IF EXISTS {quoted} WITH (FORCE)");
         if let Err(d) = control.run_untyped(&drop, QUERY_LIMITS).await {
             log::warn!("the new database of a failed import could not be dropped: {}", d.code());
-            left_behind(&mut e, &plan.name);
+            return Err(super::left_behind(e, &plan.name));
         }
         return Err(e);
     }
@@ -473,19 +473,6 @@ fn check_file(facts: &Inspected) -> Result<(), EngineError> {
 /// An internal error of the import's job.
 fn internal(msg: impl Into<String>) -> EngineError {
     EngineError::Internal { id: "database.import".into(), msg: msg.into() }
-}
-
-/// Names in `e` the new database `name` that a failed import could not drop: `leftDatabase` in
-/// its data, and a sentence saying so after its message.
-fn left_behind(e: &mut Failed, name: &str) {
-    if let EngineError::Db { message, data, .. } = &mut e.0.0 {
-        message.push_str(&format!(" The new database {name} could not be dropped afterwards: drop it yourself."));
-        if let Some(m) = data.as_object_mut() {
-            m.insert("leftDatabase".into(), json!(name));
-        } else {
-            *data = json!({ "leftDatabase": name });
-        }
-    }
 }
 
 /// The refusal of a file of nothing or white space only: it holds no dump.

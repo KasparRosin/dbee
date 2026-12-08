@@ -141,7 +141,7 @@ async fn run(plan: NewDatabase, client: Client, sides: [SideConnect; 2], stop: &
         Ok(done) => Ok(done),
         Err(e) => {
             progress.set_step(Some(Step::Cleaning));
-            if drop_new(&plan.name, &client.config.user, browse, reconnect).await { Err(e) } else { Err(left_behind(e, &plan.name)) }
+            if drop_new(&plan.name, &client.config.user, browse, reconnect).await { Err(e) } else { Err(super::left_behind(e, &plan.name)) }
         }
     }
 }
@@ -179,24 +179,6 @@ fn client_tls(client: &Client, found: &Found) -> Result<MyTls, Failed> {
         Ok(ToolTls::Libpq(_)) => Err(super::bad("a MySQL-family client was planned with libpq's TLS").into()),
         Err(refusal) => Err(tools::tls_refused(refusal, client.ask.need.tool()).into()),
     }
-}
-
-/// `failed`, saying that the new database `name` is still on the server (`leftDatabase`): its drop
-/// after the failure did not go through, and it holds what loaded before the failure.
-fn left_behind(mut failed: Failed, name: &str) -> Failed {
-    if let EngineError::Db { message, data, .. } = &mut failed.0.0 {
-        let before = message.strip_suffix("; nothing was imported.").unwrap_or(message.trim_end_matches('.')).to_owned();
-        *message = format!(
-            "{before}. The new database {name} could not be dropped after that and is still on the server, with what loaded before it: look at it, then drop it."
-        );
-        if !data.is_object() {
-            *data = json!({});
-        }
-        if let Some(o) = data.as_object_mut() {
-            o.insert("leftDatabase".into(), json!(name));
-        }
-    }
-    failed
 }
 
 /// Drops the new database of a failed load, first ending the sessions of `user` still in it. When

@@ -608,6 +608,27 @@ fn needs_tool17(s: &Session, id: ConnectionId, tool: Option<&ToolState>) -> Opti
     from_tool.or_else(|| from_server().then_some(true))
 }
 
+/// `failed` as a database import answers it when its new database `name` could not be dropped
+/// afterwards, on every engine and for every error: its code (a cancel's too), what failed without
+/// the words that nothing was written, changed or imported, then that the database is still on
+/// the server; `leftDatabase` in its data.
+fn left_behind(failed: crate::transfers::Failed, name: &str) -> crate::transfers::Failed {
+    let (error, tool) = *failed.0;
+    let (code, said, mut data) = (error.code(), error.to_string(), error.data());
+    let said = said.trim_end().trim_end_matches('.');
+    let said = ["; nothing was written or changed", "; nothing was imported"].iter().find_map(|end| said.strip_suffix(end)).unwrap_or(said);
+    let message = format!(
+        "{said}. The new database {name} could not be dropped afterwards and is still on the server, with whatever had loaded into it: look at it, then drop it."
+    );
+    match data.as_object_mut() {
+        Some(o) => {
+            o.insert("leftDatabase".into(), json!(name));
+        }
+        None => data = json!({ "leftDatabase": name }),
+    }
+    crate::transfers::Failed(Box::new((EngineError::Db { code, message, data }, tool)))
+}
+
 /// A database import's transfer for [`crate::transfers::start`] from the dump at `path` (`size`
 /// bytes, when known) into `database`, with the stop and the progress its job is handed.
 fn import_started(connection: ConnectionId, database: Option<String>, path: PathBuf, size: Option<u64>) -> (Started, Arc<Stop>, Arc<Progress>) {
