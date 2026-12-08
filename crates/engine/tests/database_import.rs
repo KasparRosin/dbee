@@ -1482,32 +1482,44 @@ fn unparsable_toc_refuses_picking() {
     }
 }
 
-/// A new database that a failed import could not drop afterwards is named in the answer:
-/// `leftDatabase` in its data and a sentence in its message. The session dbee would drop it from
-/// is ended by the server while `pg_restore` still runs; then `pg_restore` fails.
+/// The connection dbee made the new database from is ended by the server while `pg_restore` still
+/// runs (as a timeout on an SSH or NAT path ends an idle one), then `pg_restore` fails: the new
+/// database is dropped through a connection opened again for it. When none can be opened either
+/// (the database the connection names takes no connections), the new database stays and the
+/// answer names it: `leftDatabase` in its data and a sentence in its message.
 #[test]
-fn a_new_database_a_failed_import_could_not_drop_is_named() {
+fn a_new_database_whose_connection_was_ended_is_dropped_or_named() {
     require_testdb!();
     let server = pg14();
-    let (_s0, src, _gone) = source_database(server, &["CREATE TABLE t (a int)".to_owned()]);
-    let home = dbee_testkit::temp_home(None, None);
-    let archive = home.home.join("left.dump");
-    pg_dump_args(server, &src, &archive, &["-Fc"]);
-    let script = "d=\"$(dirname \"$0\")\"\ni=0\nwhile [ ! -e \"$d/go\" ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i+1)); done\necho 'pg_restore: error: bad block' >&2\nexit 1\n";
-    let tools = stub_set(script, 0o755, Some(PSQL_READS));
-    let mut s = stub_session(server, &src, tools.clone(), &home);
-    let (name, _one, _drop) = new_database(server);
-    let job = started(&mut s, json!({ "path": archive, "name": name }));
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-    while !ours(server).contains(&name) {
-        assert!(std::time::Instant::now() < deadline, "the new database was never made");
-        std::thread::sleep(std::time::Duration::from_millis(20));
+    for refused in [false, true] {
+        let (_s0, src, _gone) = source_database(server, &["CREATE TABLE t (a int)".to_owned()]);
+        let home = dbee_testkit::temp_home(None, None);
+        let archive = home.home.join("left.dump");
+        pg_dump_args(server, &src, &archive, &["-Fc"]);
+        let script = "d=\"$(dirname \"$0\")\"\ni=0\nwhile [ ! -e \"$d/go\" ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i+1)); done\necho 'pg_restore: error: bad block' >&2\nexit 1\n";
+        let tools = stub_set(script, 0o755, Some(PSQL_READS));
+        let mut s = stub_session(server, &src, tools.clone(), &home);
+        let (name, _one, _drop) = new_database(server);
+        let job = started(&mut s, json!({ "path": archive, "name": name }));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !ours(server).contains(&name) {
+            assert!(std::time::Instant::now() < deadline, "the new database was never made");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        if refused {
+            psql_on(server, "postgres", &format!("ALTER DATABASE \"{src}\" ALLOW_CONNECTIONS false"));
+        }
+        psql_on(server, "postgres", &format!("SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity WHERE datname = '{src}'"));
+        std::fs::write(tools.join("go"), "").unwrap();
+        let e = s.wait(job, T).unwrap_err();
+        if refused {
+            assert_eq!(e.data()["leftDatabase"], json!(name), "{e} {}", e.data());
+            assert!(e.to_string().contains(&format!("The new database {name} could not be dropped")), "{e}");
+        } else {
+            assert_eq!(e.data()["leftDatabase"], Json::Null, "{e} {}", e.data());
+            assert_eq!(ours(server), Vec::<String>::new(), "the new database was dropped");
+        }
     }
-    psql_on(server, "postgres", &format!("SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity WHERE datname = '{src}'"));
-    std::fs::write(tools.join("go"), "").unwrap();
-    let e = s.wait(job, T).unwrap_err();
-    assert_eq!(e.data()["leftDatabase"], json!(name), "{e} {}", e.data());
-    assert!(e.to_string().contains(&format!("The new database {name} could not be dropped")), "{e}");
 }
 
 /// A new database is made from `template0`, as the PostgreSQL manual says for a restore, not from
