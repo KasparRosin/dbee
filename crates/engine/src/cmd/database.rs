@@ -34,7 +34,7 @@ use super::{
 pub use dbee_dump::run::Cause;
 
 use crate::jobs::Stop;
-use crate::transfers::{ServerError, Started, TransferFrom, TransferKind, Words, part_failed};
+use crate::transfers::{Started, TransferFrom, TransferKind, Words, part_failed};
 use crate::{ConnectionId, EngineError, Json, Outcome, Session, Which};
 
 pub(crate) const SPECS: &[CommandSpec] = &[
@@ -214,9 +214,6 @@ pub enum DatabaseError {
     ToolRefused(Refusal),
     /// `toolFailed`: a tool ended non-zero.
     ToolFailed(ToolFailed),
-    /// `server`: the server rejected a statement of the file during a database import; nothing
-    /// is committed. The same `data` as a table import's `server`.
-    Server(ServerError),
     /// `dumpMismatch`: a file that cannot work on this connection.
     #[serde(rename_all = "camelCase")]
     DumpMismatch {
@@ -256,7 +253,6 @@ impl DatabaseError {
             DatabaseError::ToolMissing(_) => "toolMissing",
             DatabaseError::ToolRefused(_) => "toolRefused",
             DatabaseError::ToolFailed(_) => "toolFailed",
-            DatabaseError::Server(_) => "server",
             DatabaseError::DumpMismatch { .. } => "dumpMismatch",
             DatabaseError::DumpRefused { .. } => "dumpRefused",
             DatabaseError::DumpIncomplete { .. } => "dumpIncomplete",
@@ -270,10 +266,6 @@ impl DatabaseError {
     pub fn into_error(mut self, message: impl Into<String>) -> EngineError {
         match &mut self {
             DatabaseError::ToolFailed(ToolFailed { object, .. }) => cut(object.as_mut(), OBJECT_MAX),
-            DatabaseError::Server(r) => {
-                cut(r.object.as_mut(), OBJECT_MAX);
-                cut(r.statement.as_mut(), STATEMENT_MAX);
-            }
             DatabaseError::DumpRefused { object, statement, .. } => {
                 cut(object.as_mut(), OBJECT_MAX);
                 cut(statement.as_mut(), STATEMENT_MAX);

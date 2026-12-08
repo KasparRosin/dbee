@@ -269,7 +269,7 @@ fn a_failed_export_leaves_no_file() {
     let id = ids.lines().next().unwrap_or_else(|| panic!("the export's statement is not listed: {ids:?}"));
     t.kill_connection(id).unwrap();
     let e = s.wait(job, T).unwrap_err();
-    assert_eq!((e.code(), e.data()), ("connectionLost", json!({ "row": null })), "{e}");
+    assert_eq!((e.code(), e.data()), ("connectionLost", json!({})), "{e}");
     assert_eq!(folder.names(), Vec::<String>::new(), "no file and no part file");
     assert_eq!(s.inspect()["lastTransfer"]["code"], "connectionLost");
     // Only the export's own connection was lost: the session goes on.

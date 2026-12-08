@@ -1542,9 +1542,6 @@ fn words_warnings_and_step_shapes() {
         ]
         .map(|c| json!(c))
     );
-    for c in WarningCode::ALL {
-        assert_eq!(WarningCode::parse(c.id()), Some(c));
-    }
     let w = Warning { code: WarningCode::ColumnRenamed, object: Some("id_2".into()), message: "It was renamed.".into() };
     assert_eq!(serde_json::to_value(&w).unwrap(), json!({ "code": "columnRenamed", "object": "id_2", "message": "It was renamed." }));
     let w = Warning { object: None, ..w };
@@ -1561,7 +1558,6 @@ fn words_warnings_and_step_shapes() {
     for (step, id, cancellable) in [(Step::Committing, "committing", false), (Step::Cleaning, "cleaning", true)] {
         s.state.transfers[0].progress.set_step(Some(step));
         assert_eq!(shown(&s), (json!(id), json!(cancellable)), "{id}");
-        assert_eq!(Step::parse(id), Some(step));
     }
 
     // `query.export`'s dialog: `why` as words, `differs` a list of them.
@@ -1618,42 +1614,9 @@ fn server_errors_share_one_shape() {
     let d = e.data();
     assert_eq!(keys_of(&d), ["hint", "message", "serverCode"], "{d}");
     assert_eq!((&d["serverCode"], &d["hint"]), (&json!("23505"), &json!("h")));
-
-    // A statement of a dump file the server rejected: the same struct, with where it is in the
-    // file and the cause; `statement` cut at 120 characters and `object` at 256.
-    use crate::cmd::database::{Cause, DatabaseError};
-    use crate::transfers::{ServerError, TransferError};
-    let rejected = ServerError {
-        line: Some(4120),
-        statement: Some(format!("ALTER TABLE public.orders OWNER TO app_owner{}", " ".repeat(200))),
-        server_code: "42704".into(),
-        message: "role \"app_owner\" does not exist".into(),
-        known: Some(Cause::RoleMissing),
-        object: Some("o".repeat(300)),
-        ..ServerError::default()
-    };
-    let e = DatabaseError::Server(rejected.clone()).into_error("Line 4120: the server refused it.");
-    let d = e.data();
-    assert_eq!(e.code(), "server");
-    assert_eq!(keys_of(&d), ["known", "line", "message", "object", "serverCode", "statement"], "{d}");
-    assert_eq!((&d["line"], &d["known"]), (&json!(4120), &json!("roleMissing")));
-    assert_eq!(d["statement"].as_str().unwrap().chars().count(), 120);
-    assert_eq!(d["object"].as_str().unwrap().chars().count(), 256);
-    // A table import's refused row: the same keys where they apply.
-    let row = ServerError {
-        server_code: "23502".into(),
-        message: "m".into(),
-        row: Some(2),
-        line: Some(3),
-        column: Some("c".into()),
-        table_column: Some("t".into()),
-        ..ServerError::default()
-    };
-    let d = TransferError::Server(row).into_error("x").data();
-    assert_eq!(keys_of(&d), ["column", "line", "message", "row", "serverCode", "tableColumn"], "{d}");
 }
 
-/// `known`'s values on the wire, one enum for a tool's failure and a server's rejection.
+/// `known`'s values on the wire, as a tool's failure gives them.
 #[test]
 fn known_causes_serialize_as_before() {
     use crate::cmd::database::Cause;

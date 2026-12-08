@@ -230,28 +230,6 @@ impl WarningCode {
         WarningCode::ZoneNotNamed,
         WarningCode::LocalTimeTwice,
     ];
-
-    /// The code as serialized (`sequenceNotAdvanced`, …).
-    pub fn id(self) -> &'static str {
-        match self {
-            WarningCode::SequenceNotAdvanced => "sequenceNotAdvanced",
-            WarningCode::ForeignKeyDamagedInFile => "foreignKeyDamagedInFile",
-            WarningCode::SettingNotCopied => "settingNotCopied",
-            WarningCode::SessionSettingsUnknown => "sessionSettingsUnknown",
-            WarningCode::ColumnRenamed => "columnRenamed",
-            WarningCode::EventsLeftOut => "eventsLeftOut",
-            WarningCode::RoutinesLeftOut => "routinesLeftOut",
-            WarningCode::TriggersLeftOut => "triggersLeftOut",
-            WarningCode::MaskingPoliciesLeftOut => "maskingPoliciesLeftOut",
-            WarningCode::ZoneNotNamed => "zoneNotNamed",
-            WarningCode::LocalTimeTwice => "localTimeTwice",
-        }
-    }
-
-    /// The code named `id`.
-    pub fn parse(id: &str) -> Option<WarningCode> {
-        WarningCode::ALL.into_iter().find(|c| c.id() == id)
-    }
 }
 
 /// The errors of the export and import commands (`badMapping` among them) with
@@ -263,11 +241,11 @@ pub enum TransferError {
     /// `server`: the server refused a statement or a row.
     Server(ServerError),
     /// `connectionLost`: the connection broke; an import was rolled back by the server.
-    ConnectionLost { row: Option<u64> },
+    ConnectionLost {},
     /// `sameKey`: `sameKey: "stop"` met a key that is there: column → value.
     SameKey { row: u64, line: Option<u64>, key: Json },
     /// `badValue`: a value the chosen number or date format cannot read.
-    BadValue { row: u64, line: Option<u64>, column: String, value: String },
+    BadValue { row: u64, line: Option<u64>, column: String },
     /// `badFile`: not CSV or JSON as expected (a ragged row, bad JSON, not UTF-8); `cut` when the
     /// file ends in the middle of a character or a quoted value.
     BadFile {
@@ -330,8 +308,8 @@ impl TransferError {
     }
 }
 
-/// `server`'s `data`, under every command that answers it: the server's own words, and where in
-/// the work it happened. Each optional field is absent when unknown.
+/// `server`'s `data`, under every command that answers it: the server's own words. Each optional
+/// field is absent when unknown. A table import adds where it happened (`row`, `rows`, `column`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ServerError {
@@ -343,28 +321,6 @@ pub struct ServerError {
     pub detail: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hint: Option<String>,
-    /// The file's line (1-based): the statement's first line, or the row's.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub line: Option<u64>,
-    /// The statement refused, its first words (a database import).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub statement: Option<String>,
-    /// The 1-based data record refused (a table import).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub row: Option<u64>,
-    /// The file's column the refused value came from.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub column: Option<String>,
-    /// The table's column it went to.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub table_column: Option<String>,
-    /// What the failure was, when the server's code says.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub known: Option<dbee_dump::run::Cause>,
-    /// What `known` is about: the role, the table waited for, the unknown setting. Never a cell
-    /// value.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub object: Option<String>,
 }
 
 /// The transfer running on connection `id`, when one does.
@@ -515,10 +471,9 @@ pub(crate) fn db_failed(e: &DbError) -> EngineError {
             message: se.message.clone(),
             detail: se.detail.clone(),
             hint: se.hint.clone(),
-            ..ServerError::default()
         })
         .into_error(message),
-        DbError::ConnectionLost => TransferError::ConnectionLost { row: None }.into_error(message),
+        DbError::ConnectionLost => TransferError::ConnectionLost {}.into_error(message),
         DbError::Cancelled => cancelled(),
         _ => crate::cmd::connection::db_error(e),
     }

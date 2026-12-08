@@ -271,11 +271,6 @@ impl Step {
             Step::Cleaning => "cleaning",
         }
     }
-
-    /// The step named `id`.
-    pub fn parse(id: &str) -> Option<Step> {
-        [Step::Committing, Step::Cleaning].into_iter().find(|s| s.id() == id)
-    }
 }
 
 /// A transfer's progress, written by its job without a call into the session and read by the UI
