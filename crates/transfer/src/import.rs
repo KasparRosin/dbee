@@ -934,8 +934,10 @@ pub enum ImportFailed {
     Value(Problem),
     /// A row with no value in a new table's key column.
     KeyMissing(Problem),
-    /// `SameKey::Stop` met a key the table holds: its record, line and key values.
-    SameKey { row: u64, line: u64, key: Vec<(String, Option<String>)> },
+    /// `SameKey::Stop` met a key the table holds: its record, line and key values, and the record
+    /// and line of the file's earlier row with that key when the file has one (then the table
+    /// holds it from that row).
+    SameKey { row: u64, line: u64, key: Vec<(String, Option<String>)>, first: Option<(u64, u64)> },
     /// The server refused a row: the record and line, the first column whose value fails alone
     /// (`None` when none does), and the server's error. `rows` is the batch's first and last record
     /// when no single row fails alone (a key twice across the batch).
@@ -1216,7 +1218,7 @@ async fn import_into(
             {
                 let values = &first.2;
                 let key = plan.key.iter().filter_map(|i| Some((columns.get(*i)?.name.clone(), values.get(*i).cloned().flatten()))).collect();
-                return Err(ImportFailed::SameKey { row: first.0, line: first.1, key });
+                return Err(ImportFailed::SameKey { row: first.0, line: first.1, key, first: None });
             }
             let new: Vec<Row> = split.new.iter().filter_map(|i| rows.get(*i).cloned()).collect();
             let mut statements = Vec::new();
@@ -1303,7 +1305,7 @@ async fn import_into(
     .await;
     if let Err(failed) = outcome {
         let stopped = roll_back(conn, gate).await;
-        return Err(if stopped { ImportFailed::Cancelled } else { failed });
+        return Err(if stopped { ImportFailed::Cancelled } else { with_first(plan, failed).await });
     }
     for c in sequences {
         if let Some(catch_up) = sequence_catch_up(d, &plan.table, c).map_err(sql_failed)?
@@ -1324,6 +1326,63 @@ async fn import_into(
         Err(e @ DbError::Server(_)) => Err(ImportFailed::Db(e)),
         Err(e) => Err(ImportFailed::CommitUnknown(e)),
     }
+}
+
+/// `failed`, and when it is STOP meeting a key, the record and line of the file's first row with
+/// that key before it: the file is read again from its start, on a thread of its own.
+async fn with_first(plan: &ImportPlan, failed: ImportFailed) -> ImportFailed {
+    let (row, line, key) = match failed {
+        ImportFailed::SameKey { row, line, key, first: None } => (row, line, key),
+        other => return other,
+    };
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let (again, values) = (plan.clone(), key.iter().map(|(_, v)| v.clone()).collect::<Row>());
+    std::thread::spawn(move || {
+        let _ = tx.send(first_with_key(&again, row, &values));
+    });
+    let first = rx.await.ok().flatten();
+    ImportFailed::SameKey { row, line, key, first }
+}
+
+/// The record and line of the first row of `plan`'s file before record `row` whose key, converted
+/// as the import converts it, is `key`; a number compared by its value (`01` is `1`).
+fn first_with_key(plan: &ImportPlan, row: u64, key: &[Option<String>]) -> Option<(u64, u64)> {
+    let columns: Vec<&(ColumnInfo, usize)> = plan.key.iter().filter_map(|i| plan.columns.get(*i)).collect();
+    let want: Vec<String> = columns.iter().zip(key).map(|((c, _), v)| v.as_deref().map(|v| key_form(c, v))).collect::<Option<_>>()?;
+    let mut records = records(&plan.path, plan.kind, plan.delimiter, plan.encoding, &plan.file_columns).ok()?;
+    while let Ok(Some((r, line, values))) = records.next() {
+        if r >= row {
+            return None;
+        }
+        let k: Option<Vec<String>> = columns
+            .iter()
+            .map(|(c, from)| {
+                let v = convert_from(values.get(*from).unwrap_or(&RawValue::Null), c.class, plan.read_as, plan.kind != FileKind::Csv);
+                v.ok().flatten().map(|v| key_form(c, &v))
+            })
+            .collect();
+        if k.as_ref() == Some(&want) {
+            return Some((r, line));
+        }
+    }
+    None
+}
+
+/// A key value as [`first_with_key`] compares it: a number column's without a `+`, zeros before
+/// it or zeros after its point.
+fn key_form(c: &ColumnInfo, v: &str) -> String {
+    if c.class != dbee_core::TypeClass::Number {
+        return v.to_owned();
+    }
+    let t = v.trim();
+    let (sign, t) = match t.strip_prefix('-') {
+        Some(rest) => ("-", rest),
+        None => ("", t.strip_prefix('+').unwrap_or(t)),
+    };
+    let (whole, fraction) = t.split_once('.').unwrap_or((t, ""));
+    let (whole, fraction) = (whole.trim_start_matches('0'), fraction.trim_end_matches('0'));
+    let whole = if whole.is_empty() { "0" } else { whole };
+    if fraction.is_empty() { format!("{sign}{whole}") } else { format!("{sign}{whole}.{fraction}") }
 }
 
 /// How the rows of one batch go: `existing` (ascending) are the rows whose key the table holds or
@@ -1480,7 +1539,7 @@ async fn row_by_row(conn: &Arc<dyn Connection>, plan: &ImportPlan, batch: &Batch
         let statement = match (there, plan.same_key) {
             (true, SameKey::Stop) => {
                 let key = plan.key.iter().filter_map(|i| Some((columns.get(*i)?.name.clone(), values.get(*i).cloned().flatten()))).collect();
-                return Err(ImportFailed::SameKey { row: *row, line: *line, key });
+                return Err(ImportFailed::SameKey { row: *row, line: *line, key, first: None });
             }
             (true, SameKey::Skip) => {
                 counts.skipped = counts.skipped.saturating_add(1);

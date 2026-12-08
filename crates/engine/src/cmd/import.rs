@@ -691,11 +691,20 @@ fn import_failed_of(table: &str, path: &std::path::Path, f: dbee_transfer::impor
         F::Read(e) => file_refused(path, &e),
         F::Value(p) | F::KeyMissing(p) => TransferError::BadValue { row: p.row, line: p.line, column: p.column.clone(), value: String::new() }
             .into_error(format!("Row {}: {}: {}.{also} Nothing was imported.", p.row, p.column, p.message)),
-        F::SameKey { row, line, key } => {
+        F::SameKey { row, line, key, first } => {
             let named: serde_json::Map<String, Json> = key.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
-            let words: Vec<String> = key.iter().map(|(k, v)| format!("{k} {}", v.as_deref().unwrap_or("NULL"))).collect();
-            TransferError::SameKey { row, line: Some(line), key: Json::Object(named) }
-                .into_error(format!("Row {row}: {table} already has a row with {}. Nothing was imported.", words.join(", ")))
+            let words = key.iter().map(|(k, v)| format!("{k} {}", v.as_deref().unwrap_or("NULL"))).collect::<Vec<_>>().join(", ");
+            let e = TransferError::SameKey { row, line: Some(line), key: Json::Object(named) };
+            match first {
+                Some((first_row, first_line)) => with_first_row(
+                    e.into_error(format!(
+                        "Rows {first_row} and {row} of the file (lines {first_line} and {line}) have the same {words}: keep one of them, or choose UPDATE or SKIP. Nothing was imported."
+                    )),
+                    first_row,
+                    first_line,
+                ),
+                None => e.into_error(format!("Row {row}: {table} already has a row with {words}. Nothing was imported.")),
+            }
         }
         F::Server { row, rows, column, error, .. } => {
             let at = match (row, &column) {
@@ -724,6 +733,20 @@ fn import_failed_of(table: &str, path: &std::path::Path, f: dbee_transfer::impor
         }
     };
     with_outcome(e, ROLLED_BACK)
+}
+
+/// `e`, a `sameKey` refusal, with `first: {row, line}` in its data: the file's earlier row of
+/// the key.
+fn with_first_row(e: EngineError, row: u64, line: u64) -> EngineError {
+    match e {
+        EngineError::Db { code, message, mut data } => {
+            if let Some(o) = data.as_object_mut() {
+                o.insert("first".into(), json!({ "row": row, "line": line }));
+            }
+            EngineError::Db { code, message, data }
+        }
+        other => other,
+    }
 }
 
 /// `outcome` of a failed import: nothing was stored.
@@ -1197,11 +1220,20 @@ fn new_table_failed(table: &TableRef, path: &std::path::Path, f: dbee_transfer::
     use dbee_transfer::import::ImportFailed as F;
     let left = json!({ "schema": table.schema, "name": table.name });
     let e = match f {
-        F::SameKey { row, line, key } => {
+        F::SameKey { row, line, key, first } => {
             let named: serde_json::Map<String, Json> = key.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
-            let words: Vec<String> = key.iter().map(|(k, v)| format!("{k} {}", v.as_deref().unwrap_or("NULL"))).collect();
-            TransferError::SameKey { row, line: Some(line), key: Json::Object(named) }
-                .into_error(format!("Row {row}: an earlier row has {} too, and a key's values must all differ. No table was made.", words.join(", ")))
+            let words = key.iter().map(|(k, v)| format!("{k} {}", v.as_deref().unwrap_or("NULL"))).collect::<Vec<_>>().join(", ");
+            let e = TransferError::SameKey { row, line: Some(line), key: Json::Object(named) };
+            match first {
+                Some((first_row, first_line)) => with_first_row(
+                    e.into_error(format!(
+                        "Rows {first_row} and {row} of the file (lines {first_line} and {line}) have the same {words}, and a key's values must all differ. No table was made."
+                    )),
+                    first_row,
+                    first_line,
+                ),
+                None => e.into_error(format!("Row {row}: an earlier row has {words} too, and a key's values must all differ. No table was made.")),
+            }
         }
         F::NotDropped { first, error } => {
             let base = new_table_failed(table, path, *first, also);
