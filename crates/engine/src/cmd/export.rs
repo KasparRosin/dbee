@@ -96,8 +96,6 @@ fn export_enabled(s: &Session) -> Result<(), String> {
     crate::transfers::none_running(s)
 }
 
-/// [`export_enabled`] with a query tab active that shows a result, as the Query
-/// menu and the result bar's EXPORT need it.
 /// Why a query tab's result cannot be exported while its run goes.
 const QUERY_RUNNING: &str = "Wait for the query to finish.";
 
@@ -268,7 +266,7 @@ fn suggested_name(table: &TableRef, kind: Option<DbKind>, ext: &str) -> String {
     format!("{}{end}", crate::view::cut(&stem, NAME_BYTES.saturating_sub(end.len())))
 }
 
-/// `2026-12-05-1430`: now, in UTC (dbee reads no time zone yet).
+/// `2026-12-05-1430`: now, in UTC (dbee reads no time zone).
 pub(crate) fn stamp() -> String {
     let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let days = i64::try_from(secs / 86_400).unwrap_or(0);
@@ -918,7 +916,6 @@ fn query_export(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> 
             "transactionOpen": c.transaction().is_some(),
             "database": ran_in.summary(),
             "suggested": format!("{}-{}.{ext}", file_name_part(&sql_table), stamp()),
-            // The table a SQL file's INSERTs name.
             "sqlTable": sql_table,
             "folder": load_folder(s.config_dir.as_deref(), Folder::Export),
             "options": options_json(s),
