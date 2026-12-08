@@ -260,7 +260,7 @@ fn each_account_exports_what_it_may_read() {
         // The database's name with its `_` taken literally, and a pattern that also takes it.
         let escaped = objects.replace('_', "\\_");
         let (exact, pattern) = (format!("`{escaped}`"), format!("`{}%`", &escaped[..escaped.len() - 1]));
-        // ALL on the database: no right on another account's routine code on MySQL; on MariaDB 11
+        // ALL on the database: no right on another account's routine code on MySQL; on MariaDB 13
         // it holds SHOW CREATE ROUTINE.
         let all = if mysql { Routines::LeftOut } else { Routines::InFile };
         for case in ["db", "every", "everyrole", "dbrole", "tworows", "trigger", "all", "definer"] {

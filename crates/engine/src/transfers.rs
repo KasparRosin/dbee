@@ -198,15 +198,12 @@ pub enum WarningCode {
     /// An export to JSON, JSON Lines or SQL: a column whose name the result has twice was
     /// written under a new name (the object).
     ColumnRenamed,
-    /// A MySQL-family database export: the account may not read the database's events (the
-    /// right is named in the message); the file holds none.
+    /// A MySQL-family database export: the server refused to list the database's events to the
+    /// account (its words in the message), at which the dump tool stops; the file holds none.
     EventsLeftOut,
-    /// The same for routines.
+    /// The same for routines: the account sees a routine (the object) whose code it may not read,
+    /// or the server refused to list or show them; the file holds none.
     RoutinesLeftOut,
-    /// The same for triggers.
-    TriggersLeftOut,
-    /// The same for MySQL's masking policies.
-    MaskingPoliciesLeftOut,
     /// A query re-run exported as SQL on MySQL or MariaDB: the tab's time zone is the server's
     /// `SYSTEM` zone, which the file cannot name, so it sets no zone for its loader.
     ZoneNotNamed,
@@ -217,7 +214,7 @@ pub enum WarningCode {
 }
 
 impl WarningCode {
-    pub const ALL: [WarningCode; 11] = [
+    pub const ALL: [WarningCode; 9] = [
         WarningCode::SequenceNotAdvanced,
         WarningCode::ForeignKeyDamagedInFile,
         WarningCode::SettingNotCopied,
@@ -225,8 +222,6 @@ impl WarningCode {
         WarningCode::ColumnRenamed,
         WarningCode::EventsLeftOut,
         WarningCode::RoutinesLeftOut,
-        WarningCode::TriggersLeftOut,
-        WarningCode::MaskingPoliciesLeftOut,
         WarningCode::ZoneNotNamed,
         WarningCode::LocalTimeTwice,
     ];

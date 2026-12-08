@@ -100,8 +100,11 @@ pub(super) fn start(s: &mut Session, plan: Plan) -> Result<Outcome, EngineError>
         // The control connection a cancel ends the backend from: opened only then, so with a stop
         // of its own.
         Export::Pg(_) => Some(open_side_connection(s, plan.connection, Purpose::Browse, Arc::new(Stop::default()))?),
-        // The connection that reads what the account may read, unless only rows are dumped.
-        Export::My(ref e) if e.what != What::Data => Some(open_side_connection(s, plan.connection, Purpose::Browse, Arc::new(Stop::default()))?),
+        // The connection that asks what the tool would stop at: a whole database's events and
+        // routines, which only its structure holds.
+        Export::My(ref e) if e.what != What::Data && e.tables.is_empty() => {
+            Some(open_side_connection(s, plan.connection, Purpose::Browse, Arc::new(Stop::default()))?)
+        }
         // The copy opens the file itself.
         Export::My(_) | Export::Sqlite(_) => None,
     };
