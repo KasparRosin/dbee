@@ -2341,6 +2341,23 @@ mod tests {
         }
     }
 
+    /// REOPEN clicked while another dialog is open does nothing, as DETAILS is busy then: the
+    /// dialog stays as it is, and the notice stays for once it is closed.
+    #[test]
+    fn reopen_does_nothing_while_another_dialog_is_open() {
+        let (mut h, tx, _home) = window();
+        h.state_mut().run(crate::output_dialog::SHOW_OUTPUT, json!({ "title": "Output", "output": "a line" })).unwrap();
+        frame(&mut h);
+        let failed = "dbee can't find pg_dump any more. No file was written.";
+        let reopen = json!({ "dialog": true, "connection": 1 });
+        h.state_mut().post(Notice::new(Kind::Error, failed).stays().action("Reopen", "database.export", reopen));
+        until_shown(&mut h);
+        click(&mut h, &tx, "notice-action");
+        frame(&mut h);
+        assert!(matches!(h.state().view.dialog, Some(Dialog::Output(_))), "the open dialog stays");
+        assert_eq!(toasts_shown(&h), [failed], "REOPEN stays for later");
+    }
+
     /// A read of FILE that fails once its dialog is gone (cancelled, or another dialog open)
     /// says nothing: nobody asked for it any more.
     #[test]
