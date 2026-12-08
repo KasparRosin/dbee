@@ -142,7 +142,8 @@ async fn run(plan: NewDatabase, control: SideConnect, job: u64, stop: &Stop, pro
     let libpq = match tls_plan(&input) {
         Ok(ToolTls::Libpq(libpq)) => libpq,
         Ok(_) => return Err(internal("a PostgreSQL client was planned with another family's TLS").into()),
-        Err(refusal) => return Err(DatabaseError::ToolRefused(tools::tls_words(refusal)).into_error(refusal.why()).into()),
+        // psql is the program that connects, also for an archive: pg_restore only writes its script.
+        Err(refusal) => return Err(DatabaseError::ToolRefused(tools::tls_words(refusal, "psql")).into_error(refusal.why("psql")).into()),
     };
     if stop.is_set() {
         return Err(cancelled().into());

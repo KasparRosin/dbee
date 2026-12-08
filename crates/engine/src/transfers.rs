@@ -223,7 +223,7 @@ pub enum WarningCode {
 }
 
 impl WarningCode {
-    pub const ALL: [WarningCode; 14] = [
+    pub const ALL: [WarningCode; 13] = [
         WarningCode::SequenceNotAdvanced,
         WarningCode::ContentlessFullText,
         WarningCode::RoutineGrantsNotKept,
