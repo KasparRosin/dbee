@@ -76,8 +76,9 @@ const DATA_HOVER: &str = "Rows only, for tables that already exist where it goes
 const ARCHIVE_HOVER: &str = "PostgreSQL's custom archive (.dump): compressed, and an import can pick tables from it.";
 const SQL_HOVER: &str = "Plain SQL (.sql): readable, imported whole.";
 const KEEP_OWNERS_HOVER: &str = "Off: the file makes no owners and no GRANTs, so it imports anywhere. On: for a backup going back to this server.";
-/// The line under the list when every table is ticked.
-const ONLY_TABLES: &str = "Only tables: views, functions and other objects are left out.";
+/// The line under TABLES when the export's tables are all ticked and the import's only some:
+/// only tables go into the file, or come from it.
+pub(crate) const ONLY_TABLES: &str = "Only tables: views, functions and other objects are left out.";
 /// What a SQLite database's export writes, in the place of WHAT and SCOPE.
 const SQLITE_COPY: &str = "The file is a copy of the whole database, made by SQLite.";
 /// The line under the tool line when the tool is 17 or newer.

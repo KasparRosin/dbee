@@ -44,7 +44,7 @@ use crate::components::dialog::{self, Button};
 use crate::components::input::{Field, Input, label};
 use crate::components::tooltip::Hint;
 use crate::connections::tilde;
-use crate::database_dialogs::{Act, Tool, ToolPick, tool_part, tool_says};
+use crate::database_dialogs::{Act, ONLY_TABLES, Tool, ToolPick, tool_part, tool_says};
 use crate::export_dialog::{FileField, SHORT_WINDOW, TICK_ONE, default_folder};
 use crate::picker::{self, Ask, Wanted};
 use crate::theme::size::{CHECK_LIST_ROWS, CHECK_LIST_SHORT_ROWS, DIALOG_BODY_GAP, FIELD_GAP};
@@ -54,8 +54,6 @@ use crate::tree::thousands;
 const CHOOSE_FILE: &str = "Choose a file to import.";
 const NO_NAME: &str = "A name can't be empty.";
 const NO_TARGET: &str = "Choose where the new file goes.";
-/// The line under the list when a table is left out.
-const ONLY_TABLES: &str = "Only tables: views, functions and other objects are left out.";
 /// In place of TABLES for an archive whose table list dbee can't read.
 const TABLES_UNREAD: &str = "dbee can't pick tables from this archive: it imports the whole file.";
 const OWNERS_PG: &str =
