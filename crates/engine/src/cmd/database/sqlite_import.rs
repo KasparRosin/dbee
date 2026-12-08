@@ -100,7 +100,11 @@ async fn into_part(
     let asked = Arc::clone(stop);
     let stopped: Stopped = Arc::new(move || asked.is_set());
     let path = plan.path.clone();
-    if blocking(move || is_database(&path)).await?.map_err(|e| read_failed(plan.path.clone(), e.to_string()))? {
+    let (database, compressed, size) = blocking(move || head_of(&path)).await?.map_err(|e| read_failed(plan.path.clone(), e.to_string()))?;
+    if let Some(words) = refused(compressed, database, size) {
+        return Err(refusal(words));
+    }
+    if database {
         let copied = driver.copy_file(&plan.path, part, allowed, stopped).await;
         return if stop.is_set() { Err(cancelled()) } else { copied.map(|()| None).map_err(|e| db_failed(&e)) };
     }
@@ -136,37 +140,54 @@ async fn into_part(
     Ok(ran.dangling)
 }
 
-/// Whether the file at `path` is a SQLite database: it starts as one does.
-fn is_database(path: &Path) -> std::io::Result<bool> {
-    let mut head = [0u8; inspect::SQLITE_HEADER.len()];
-    match std::fs::File::open(path)?.read_exact(&mut head) {
-        Ok(()) => Ok(head == *inspect::SQLITE_HEADER),
-        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(false),
-        Err(e) => Err(e),
+/// Whether the file at `path` starts as a SQLite database does, whether it is gzipped, and its
+/// size.
+fn head_of(path: &Path) -> std::io::Result<(bool, bool, u64)> {
+    let file = std::fs::File::open(path)?;
+    let size = file.metadata()?.len();
+    let mut head = Vec::new();
+    file.take(inspect::SQLITE_HEADER.len() as u64).read_to_end(&mut head)?;
+    Ok((head == inspect::SQLITE_HEADER[..], inspect::is_gzip(&head), size))
+}
+
+/// Why SQLite's import refuses a file before it reads what the file holds, as its why and what to
+/// do: gzipped (`compressed`: SQLite runs a `.sql` file and copies a database file as they are,
+/// and unpacks neither), or SQL text over [`MAX_SQL`] (`tooLarge`: it is read whole into memory).
+/// The inspection for a SQLite connection says the same.
+pub(super) fn refused(compressed: bool, database: bool, size: u64) -> Option<(Words, Words)> {
+    if compressed {
+        return Some((
+            Words::new("compressed", "The file is compressed (gzip), and SQLite's import does not unpack it."),
+            Words::new("unpackFirst", "Unpack it first, then import the unpacked file."),
+        ));
     }
+    (!database && size > MAX_SQL).then(|| {
+        (
+            Words::new("tooLarge", "The file is larger than 1 GiB, too large for dbee to import."),
+            Words::new("useSqliteShell", "Run it with the sqlite3 shell."),
+        )
+    })
+}
+
+/// `dumpRefused` with [`refused`]'s words.
+fn refusal((why, what): (Words, Words)) -> EngineError {
+    let message = format!("{} {} Nothing was imported.", why.message, what.message);
+    DatabaseError::DumpRefused { why, object: None, statement: None, line: None, what_to_do: what }.into_error(message)
 }
 
 /// The text of the `.sql` file at `path`, read whole into memory that is asked for without
 /// aborting when there is too little, with room for one byte more; or why it cannot be imported
-/// here: larger than [`MAX_SQL`], compressed, a NUL in it, or not UTF-8.
+/// here: [`refused`] (a file changed since its head was read), a NUL in it, or not UTF-8.
 fn read_sql(path: &Path) -> Result<String, EngineError> {
     let failed = |e: std::io::Error| read_failed(path.to_owned(), e.to_string());
-    let too_large = || bad_file(path, "it is larger than 1 GiB, too large to import here; run it with the sqlite3 shell");
-    let limit = usize::try_from(MAX_SQL).unwrap_or(usize::MAX);
     let file = std::fs::File::open(path).map_err(failed)?;
-    let size = usize::try_from(file.metadata().map_err(failed)?.len()).unwrap_or(usize::MAX);
-    if size > limit {
-        return Err(too_large());
-    }
+    let size = usize::try_from(file.metadata().map_err(failed)?.len().min(MAX_SQL)).unwrap_or(usize::MAX);
     let mut bytes = Vec::new();
     bytes.try_reserve_exact(size.saturating_add(1)).map_err(|_| bad_file(path, "there is not enough memory to read it"))?;
     // A file that grew since is read no further than the limit allows.
     file.take(MAX_SQL.saturating_add(1)).read_to_end(&mut bytes).map_err(failed)?;
-    if bytes.len() > limit {
-        return Err(too_large());
-    }
-    if inspect::is_gzip(&bytes) {
-        return Err(compressed());
+    if let Some(words) = refused(inspect::is_gzip(&bytes), false, u64::try_from(bytes.len()).unwrap_or(u64::MAX)) {
+        return Err(refusal(words));
     }
     if let Some(at) = bytes.iter().position(|b| *b == 0) {
         return Err(bad_file(path, format!("it holds a NUL byte (byte {at}), which SQL text does not")));
@@ -174,23 +195,6 @@ fn read_sql(path: &Path) -> Result<String, EngineError> {
     String::from_utf8(bytes).map_err(|e| {
         bad_file(path, format!("it is not UTF-8 text (byte {} is not), and SQLite reads a .sql file as UTF-8", e.utf8_error().valid_up_to()))
     })
-}
-
-/// The refusal of a gzipped file: SQLite runs a `.sql` file and copies a database file as they
-/// are, and unpacks neither.
-fn compressed() -> EngineError {
-    let (why, what) = compressed_words();
-    DatabaseError::DumpRefused { why, object: None, statement: None, line: None, what_to_do: what }
-        .into_error("The file is compressed (gzip): unpack it first; nothing was imported.")
-}
-
-/// [`compressed`]'s why and what to do, which the inspection of a gzipped file for a SQLite
-/// connection says too.
-pub(super) fn compressed_words() -> (Words, Words) {
-    (
-        Words::new("compressed", "The file is compressed (gzip), and SQLite's import does not unpack it."),
-        Words::new("unpackFirst", "Unpack it first, then import the unpacked file."),
-    )
 }
 
 /// `badFile`: the file at `path` cannot be imported here, because `why`.

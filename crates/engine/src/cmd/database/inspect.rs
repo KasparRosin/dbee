@@ -123,17 +123,20 @@ pub(super) fn not_for(kind: Kind, to: DbKind) -> EngineError {
 }
 
 /// The facts as the command answers them.
-fn facts_of(read: &Inspected, to: Option<&For>, tool: Option<super::ToolState>, suggested: Option<String>) -> FileFacts {
+fn facts_of(read: &Inspected, size: u64, to: Option<&For>, tool: Option<super::ToolState>, suggested: Option<String>) -> FileFacts {
     // dbee's rows make no table: they go into no new database (`rowsOnly`), and the words name
     // the engine they came from when it is not this connection's.
     let rows = dbee_rows_of(read);
     // A file whose head names a database of its own goes there, not into a new MySQL or MariaDB
     // database.
     let named = to.filter(|t| matches!(t.kind, DbKind::MySql | DbKind::MariaDb) && fits(read.kind, t.kind)).and(read.names_database.as_ref());
-    // SQLite's import takes no gzipped file.
-    let packed = read.compressed && to.is_some_and(|t| t.kind == DbKind::Sqlite);
-    let fit = !read.empty && !packed && to.is_none_or(|t| fits(read.kind, t.kind) && rows.is_none()) && named.is_none();
+    // What SQLite's import refuses of a file whatever it holds, said before anything else.
+    let refused = to
+        .filter(|t| t.kind == DbKind::Sqlite)
+        .and_then(|_| super::sqlite_import::refused(read.compressed, read.kind == Kind::SqliteDatabase, size));
+    let fit = !read.empty && refused.is_none() && to.is_none_or(|t| fits(read.kind, t.kind) && rows.is_none()) && named.is_none();
     let (why, what_to_do) = match (to, rows) {
+        _ if refused.is_some() => refused.unzip(),
         _ if read.empty => {
             let (why, what) = super::import::empty_words();
             (Some(why), Some(what))
@@ -149,10 +152,6 @@ fn facts_of(read: &Inspected, to: Option<&For>, tool: Option<super::ToolState>, 
         (Some(_), None) if named.is_some() => named.map(super::import::names_database_words).unzip(),
         (Some(t), None) if !fits(read.kind, t.kind) => {
             let (why, what) = mismatch(read.kind, t.kind);
-            (Some(why), Some(what))
-        }
-        _ if packed => {
-            let (why, what) = super::sqlite_import::compressed_words();
             (Some(why), Some(what))
         }
         _ => (None, None),
@@ -329,5 +328,6 @@ async fn finish(
     let stem = path.file_name().map(|n| n.to_string_lossy().into_owned());
     let max = to.as_ref().map_or(inspect::PG_NAME_BYTES, |t| name_bytes(t.kind));
     let suggested = inspect::suggested_name(read.database.as_deref(), read.made.as_deref(), stem.as_deref(), &taken, max);
-    facts_of(&read, to.as_ref(), tool, Some(suggested))
+    let size = std::fs::metadata(path).map_or(0, |m| m.len());
+    facts_of(&read, size, to.as_ref(), tool, Some(suggested))
 }
