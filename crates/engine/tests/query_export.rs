@@ -8,8 +8,8 @@ mod common;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use common::{Scratch, T, TestSession, connected_to, q, run, scratch_table};
-use dbee_engine::{EngineError, JobId, Json, Outcome, Session, UiRequest};
+use common::{Scratch, T, TestSession, connected_to, q, run, scratch_table, started};
+use dbee_engine::{Json, Session, UiRequest};
 use dbee_testkit::{TestTarget, unique};
 use serde_json::json;
 
@@ -74,13 +74,6 @@ fn records(path: &Path) -> Vec<String> {
 /// `SELECT … FROM shop.big_rows WHERE id <= n` in `t`'s dialect: `n` rows, cut at 10,000 in a tab.
 fn big(t: &TestTarget, columns: &str, n: u64) -> String {
     format!("SELECT {columns} FROM {}.big_rows WHERE id <= {n} ORDER BY id", t.schema("shop"))
-}
-
-fn started(r: Result<Outcome, EngineError>) -> JobId {
-    match r {
-        Ok(Outcome::Started(job)) => job,
-        other => panic!("no job started: {other:?}"),
-    }
 }
 
 /// On every engine: a cut result runs again and every row is written; `rows: "shown"` writes the

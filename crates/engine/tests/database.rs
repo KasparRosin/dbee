@@ -14,10 +14,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use common::{T, TestSession, open, pgnew, pw, save, server_config, session, session_adjusted, session_in, via_ssh_to};
+use common::{T, TestSession, open, pgnew, pw, save, server_config, session, session_adjusted, session_in, started, via_ssh_to};
 use dbee_config::{ConnectionConfig, SshAuth, SslMode};
 use dbee_dump::tools::{Found, ToolEnv, ToolFamily, found_major, search};
-use dbee_engine::{JobId, Json, Outcome};
+use dbee_engine::{JobId, Json};
 use dbee_testkit::{Server, require_testdb, require_tool, temp_home};
 use serde_json::json;
 
@@ -83,13 +83,6 @@ fn direct(server: &Server, adjust: impl FnOnce(&mut ConnectionConfig)) -> TestSe
     let id = save(&mut s, config, Some(pw()));
     open(&mut s, json!({ "id": id }));
     s
-}
-
-fn started(o: Result<Outcome, dbee_engine::EngineError>) -> JobId {
-    match o {
-        Ok(Outcome::Started(job)) => job,
-        other => panic!("not started: {other:?}"),
-    }
 }
 
 /// The names of `shop`'s tables on `server`, sorted: `kinds` are `pg_class.relkind`s (`r` a table
