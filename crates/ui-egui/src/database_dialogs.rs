@@ -32,8 +32,7 @@
 //! `dialog-choose`, `dialog-tool` (value `{state, tool, version, path}`, state `asking`,
 //! `found`, `picked`, `missing`, `sandboxed`, `refused`), `dialog-needs-tool17`, `dialog-refused`
 //! (value `{code, why, whatToDo}`), the block's `dialog-tool-found` (value: the `Found:` lines),
-//! `dialog-install` (value: the line), `dialog-install-note` (value: the repository and conflict
-//! lines), `dialog-copy-install`, `dialog-look-again`, `dialog-choose-tool`, `dialog-tool-change` and
+//! `dialog-install` (value: the sentence), `dialog-look-again`, `dialog-choose-tool`, `dialog-tool-change` and
 //! `dialog-tool-search-again` (a picked tool), `dialog-tool-pick-refused` (value: why `database.setTool`
 //! refused the pick), `dialog-sandboxed` (value: the line),
 //! `dialog-ok`, `dialog-cancel`.
@@ -45,12 +44,12 @@ use dbee_engine::{EngineError, JobId, Json};
 use serde_json::json;
 
 use crate::automation::Tags;
-use crate::components::button::{BoxButton, TextButton};
+use crate::components::button::TextButton;
 use crate::components::check_list::{self, CheckList, Item as ListItem};
 use crate::components::checkbox::Checkbox;
 use crate::components::dialog::{self, Button};
 use crate::components::dropdown::Dropdown;
-use crate::components::input::{Input, label};
+use crate::components::input::label;
 use crate::components::menu::Item;
 use crate::components::segmented::Segmented;
 use crate::components::tooltip::Hint;
@@ -153,8 +152,6 @@ pub(crate) enum Act {
     Export(Json),
     /// LOOK AGAIN: search for the tool again.
     LookAgain,
-    /// COPY: this install line to the clipboard.
-    Copy(String),
     /// CHOOSE TOOL… or CHANGE: open the picker for the tool's folder.
     ChooseTool,
     /// `database.setTool` with this folder (a pick), or none (SEARCH AGAIN: the pick is forgotten).
@@ -440,31 +437,8 @@ pub(crate) fn tool_ask(tool: &str) -> Ask {
 pub(crate) struct Block {
     /// One per entry of `found`, with its reason (`None found.` for none).
     found: Vec<Words>,
-    install: Option<Install>,
-}
-
-/// The block's install part, one of four cases.
-#[derive(Debug, PartialEq)]
-pub(crate) enum Install {
-    /// A, B and C: the label over the line with COPY; for B a line before it naming the
-    /// distribution's package and the vendor's repository; for C a line after it naming the
-    /// package it replaces.
-    Line { label: String, before: Option<Words>, line: String, after: Option<Words> },
-    /// D: a system dbee doesn't know: what to install, said plainly.
-    Sentence(String),
-}
-
-impl Install {
-    /// What `dialog-install-note` reports: the lines around the install line.
-    fn note(&self) -> Option<String> {
-        match self {
-            Install::Line { before, after, .. } => {
-                let lines: Vec<String> = before.iter().chain(after).map(ToString::to_string).collect();
-                (!lines.is_empty()).then(|| lines.join("\n"))
-            }
-            Install::Sentence(_) => None,
-        }
-    }
+    /// What to install: the engine's sentence (`ToolState.install.line`).
+    install: Option<String>,
 }
 
 /// `PostgreSQL`, `MySQL` or `MariaDB` for a `ToolState.family` or a package's name.
@@ -506,35 +480,9 @@ fn found_lines(found: &Json) -> Vec<Words> {
         .collect()
 }
 
-/// The install part of `install` (`ToolState.install`) for a tool of at least `at_least`.
-fn install_part(install: &Json, at_least: &str) -> Option<Install> {
-    let line = install["line"].as_str().map(str::trim).filter(|l| !l.is_empty())?;
-    // The engine's rule: a sentence ends with a full stop, a command never does.
-    if line.ends_with('.') {
-        return Some(Install::Sentence(line.to_owned()));
-    }
-    let os = format!("{} {}", install["os"].as_str().unwrap_or_default(), install["osVersion"].as_str().unwrap_or_default()).trim().to_owned();
-    let repository = install["repository"]["name"].as_str().filter(|_| install["repository"]["needed"] == true);
-    let before = repository.map(|repo| {
-        let from = format!("From the {repo}:");
-        // `mysql-client 8.4`: the distribution's package and what it gives.
-        match install["distroGives"].as_str().and_then(|g| g.trim().rsplit_once(' ')) {
-            Some((package, gives)) => {
-                let whose = if os.is_empty() { "The distribution's ".to_owned() } else { format!("{os}'s ") };
-                Words::from(whose).name(package).plain(format!(" gives {gives}, older than {at_least}. {from}"))
-            }
-            None => Words::from(from),
-        }
-    });
-    let after = install["conflicts"]
-        .as_str()
-        .filter(|c| !c.is_empty())
-        .map(|c| Words::from("It replaces ").name(c).plain(format!(": {}'s tools go with it.", product(c))));
-    let label = match (&before, os.is_empty()) {
-        (None, false) => format!("Install on {os}"),
-        _ => "Install".to_owned(),
-    };
-    Some(Install::Line { label, before, line: line.to_owned(), after })
+/// The sentence of `install` (`ToolState.install`), as the engine words it.
+fn install_part(install: &Json) -> Option<String> {
+    install["line"].as_str().map(str::trim).filter(|l| !l.is_empty()).map(str::to_owned)
 }
 
 pub(crate) fn tool_says(tool: &Tool, name: &str, server: &str) -> ToolSays {
@@ -599,7 +547,7 @@ pub(crate) fn tool_says(tool: &Tool, name: &str, server: &str) -> ToolSays {
                     let first = if server.is_empty() { first.plain(".") } else { first.plain(format!(" for {server}.")) };
                     ToolSays {
                         line: Some((first, true)),
-                        block: Some(Block { found: found_lines(&t["found"]), install: install_part(&t["install"], at_least) }),
+                        block: Some(Block { found: found_lines(&t["found"]), install: install_part(&t["install"]) }),
                         off: Some(needs),
                         ..blank("missing")
                     }
@@ -690,8 +638,8 @@ pub(crate) fn tool_part(ui: &mut egui::Ui, says: &ToolSays, needs: Option<&str>,
     }
 }
 
-/// Draws the tool block's `Found:` lines and install part, after its first line; returns what was
-/// asked of it (LOOK AGAIN, COPY).
+/// Draws the tool block's `Found:` lines and install sentence, after its first line; returns what
+/// was asked of it (LOOK AGAIN, CHOOSE TOOL…).
 fn block(ui: &mut egui::Ui, b: &Block, tags: &mut Tags) -> Act {
     let t = theme::tokens(ui.ctx());
     let mut act = Act::None;
@@ -706,48 +654,10 @@ fn block(ui: &mut egui::Ui, b: &Block, tags: &mut Tags) -> Act {
         .response
         .hint(whole.join("\n"));
     tags.tag_value("dialog-tool-found", &r, whole.join("\n"));
-    match &b.install {
-        Some(Install::Sentence(line)) => {
-            ui.add_space(BLOCK_GAP);
-            let r = ui.add(egui::Label::new(Text::Body.rich(line.as_str()).color(t.text)).wrap());
-            tags.tag_value("dialog-install", &r, line.as_str());
-        }
-        Some(part @ Install::Line { label: words, before, line, after }) => {
-            ui.add_space(BLOCK_GAP);
-            let note = ui
-                .vertical(|ui| {
-                    if let Some(before) = before {
-                        ui.add(egui::Label::new(before.small_job(t.text_muted)).wrap());
-                        ui.add_space(BLOCK_GAP);
-                    }
-                    label(ui, words, |_| {});
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = BUTTON_GAP;
-                        let copy_w = BoxButton::outline("Copy").width(ui);
-                        // Read-only: the field shows the line, and what is typed is not kept.
-                        let mut shown = line.clone();
-                        let input = Input::data(&mut shown)
-                            .id(egui::Id::new("dialog-install"))
-                            .desired_width((ui.available_width() - BUTTON_GAP - copy_w).max(0.0));
-                        let r = ui.add(input).hint(line.as_str());
-                        tags.tag_value("dialog-install", &r, line.as_str());
-                        let copy = ui.add(BoxButton::outline("Copy"));
-                        tags.tag("dialog-copy-install", &copy);
-                        if copy.clicked() {
-                            act = Act::Copy(line.clone());
-                        }
-                    });
-                    if let Some(after) = after {
-                        ui.add_space(FIELD_GAP);
-                        ui.add(egui::Label::new(after.small_job(t.text_muted)).wrap());
-                    }
-                })
-                .response;
-            if let Some(n) = part.note() {
-                tags.tag_value("dialog-install-note", &note, n);
-            }
-        }
-        None => {}
+    if let Some(line) = &b.install {
+        ui.add_space(BLOCK_GAP);
+        let r = ui.add(egui::Label::new(Text::Body.rich(line.as_str()).color(t.text)).wrap());
+        tags.tag_value("dialog-install", &r, line.as_str());
     }
     ui.add_space(BLOCK_GAP);
     ui.horizontal(|ui| {
@@ -1092,7 +1002,7 @@ mod tests {
         assert!(!named.chooses_database(), "a database named: no DATABASE");
     }
 
-    use dbee_engine::cmd::database::{InstallHint, Refusal, Repository, ToolFound, ToolNeed, ToolState};
+    use dbee_engine::cmd::database::{InstallHint, Refusal, ToolFound, ToolNeed, ToolState};
     use dbee_engine::transfers::Words as EngineWords;
 
     /// A `ToolState` with no tool chosen, as the engine serializes it.
@@ -1111,15 +1021,8 @@ mod tests {
         ToolFound { tool: tool.into(), version: version.into(), path: path.into(), fits: false, why: Some(EngineWords::new(code, why)) }
     }
 
-    fn hint(line: &str, repository: Option<&str>, distro_gives: Option<&str>, conflicts: Option<&str>) -> Option<InstallHint> {
-        Some(InstallHint {
-            os: "Ubuntu".into(),
-            os_version: "26.04".into(),
-            line: line.into(),
-            repository: repository.map(|r| Repository { name: r.into(), needed: true }),
-            distro_gives: distro_gives.map(str::to_owned),
-            conflicts: conflicts.map(str::to_owned),
-        })
+    fn hint(line: &str) -> Option<InstallHint> {
+        Some(InstallHint { line: line.into() })
     }
 
     /// A search that failed is tagged `failed`, not `missing`: no tool was found missing, the
@@ -1136,13 +1039,13 @@ mod tests {
         assert_eq!(twice.as_deref(), Some("dbee couldn't look for pg_dump: it timed out."), "never two");
     }
 
-    /// Case A on Postgres: what is needed and for which server, what was found and why it does not
-    /// fit, the distribution's line under `INSTALL ON UBUNTU 26.04`; EXPORT off with the need.
+    /// What is needed and for which server, what was found and why it does not fit, the engine's
+    /// install sentence as it is; EXPORT off with the need.
     #[test]
     fn the_tool_block_says_what_is_needed_found_and_to_install() {
         let pg14 = found("pg_dump", "14.25", "/usr/lib/postgresql/14/bin/pg_dump", "tooOld", "older than 18");
-        let tool =
-            missing("postgres", "pg_dump", "18", vec![pg14], hint("sudo apt install postgresql-client", None, Some("postgresql-client 18"), None));
+        let sentence = "Install the PostgreSQL client tools 18 or newer, or choose the folder pg_dump is in with CHOOSE TOOL…";
+        let tool = missing("postgres", "pg_dump", "18", vec![pg14], hint(sentence));
         let says = tool_says(&tool, "pg_dump", "PostgreSQL 18.7");
         assert_eq!(says.state, "missing");
         assert_eq!(says.line.map(|(w, danger)| (w.to_string(), danger)), Some(("dbee needs pg_dump 18 or newer for PostgreSQL 18.7.".into(), true)));
@@ -1152,75 +1055,15 @@ mod tests {
             block.found,
             [Words::from("Found: ").name("pg_dump").plain(" 14.25 (").name("/usr/lib/postgresql/14/bin").plain("), older than 18.")]
         );
-        assert_eq!(
-            block.install,
-            Some(Install::Line {
-                label: "Install on Ubuntu 26.04".into(),
-                before: None,
-                line: "sudo apt install postgresql-client".into(),
-                after: None
-            })
-        );
+        assert_eq!(block.install.as_deref(), Some(sentence));
         // Nothing found.
         let none = tool_says(&missing("postgres", "pg_dump", "18", vec![], None), "pg_dump", "");
         assert_eq!(none.block.map(|b| b.found), Some(vec![Words::from("None found.")]));
-    }
-
-    /// Ubuntu 26.04 against the newest servers: MySQL 26.10 needs the vendor's package, which
-    /// replaces MariaDB's client; MariaDB 13.0 the other way round; a wrong family reads plainly in `Found:`.
-    #[test]
-    fn the_newest_servers_on_ubuntu_name_the_vendors_package_and_what_it_replaces() {
+        // A tool of the other family reads plainly in `Found:`.
         let mariadb_tool = found("mysqldump", "11.8.3", "/usr/bin/mysqldump", "otherFamily", "MariaDB's tool, not MySQL's");
-        let mysql = missing(
-            "mysql",
-            "mysqldump",
-            "26.10",
-            vec![mariadb_tool],
-            hint("sudo apt install mysql-community-client", Some("MySQL APT Repository"), Some("mysql-client 8.4"), Some("mariadb-client")),
-        );
-        let block = tool_says(&mysql, "mysqldump", "MySQL 26.10.0").block.unwrap();
+        let block = tool_says(&missing("mysql", "mysqldump", "8.4", vec![mariadb_tool], None), "mysqldump", "MySQL 8.4.6").block.unwrap();
         assert_eq!(block.found[0].to_string(), "Found: mysqldump 11.8.3 (/usr/bin), MariaDB's tool, not MySQL's.");
-        let Some(Install::Line { label, before, line, after }) = block.install else { panic!("a line") };
-        assert_eq!((label.as_str(), line.as_str()), ("Install", "sudo apt install mysql-community-client"));
-        assert_eq!(
-            before,
-            Some(Words::from("Ubuntu 26.04's ").name("mysql-client").plain(" gives 8.4, older than 26.10. From the MySQL APT Repository:"))
-        );
-        assert_eq!(after, Some(Words::from("It replaces ").name("mariadb-client").plain(": MariaDB's tools go with it.")));
-        let mariadb = missing(
-            "mariadb",
-            "mariadb-dump",
-            "13.0",
-            vec![],
-            hint("sudo apt install mariadb-client", Some("MariaDB Package Repository"), Some("mariadb-client 11.8"), Some("mysql-client")),
-        );
-        let Some(Install::Line { before, after, .. }) = tool_says(&mariadb, "mariadb-dump", "MariaDB 13.0.1").block.unwrap().install else {
-            panic!("a line")
-        };
-        assert_eq!(before.unwrap().to_string(), "Ubuntu 26.04's mariadb-client gives 11.8, older than 13.0. From the MariaDB Package Repository:");
-        assert_eq!(after.unwrap().to_string(), "It replaces mysql-client: MySQL's tools go with it.");
-        // A MySQL 8.4 server with MariaDB's client installed: A + C.
-        let a_c = missing(
-            "mysql",
-            "mysqldump",
-            "8.4",
-            vec![],
-            hint("sudo apt install mysql-client", None, Some("mysql-client 8.4"), Some("mariadb-client")),
-        );
-        let Some(Install::Line { label, before, after, .. }) = tool_says(&a_c, "mysqldump", "").block.unwrap().install else { panic!("a line") };
-        assert_eq!((label.as_str(), before, after.is_some()), ("Install on Ubuntu 26.04", None, true));
-    }
-
-    /// Case D: a system dbee does not know gives a sentence, drawn as it is, with nothing to copy.
-    #[test]
-    fn an_unknown_system_says_what_to_install_in_a_sentence() {
-        let mut d = hint("Install the PostgreSQL 18 client tools.", None, None, None);
-        if let Some(h) = d.as_mut() {
-            h.os = "arch".into();
-            h.os_version = String::new();
-        }
-        let block = tool_says(&missing("postgres", "pg_dump", "18", vec![], d), "pg_dump", "").block.unwrap();
-        assert_eq!(block.install, Some(Install::Sentence("Install the PostgreSQL 18 client tools.".into())));
+        assert_eq!(block.install, None);
     }
 
     /// The Flatpak build: its one line, whatever refusal comes with it (the engine sends both);

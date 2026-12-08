@@ -18,7 +18,7 @@ mod sqlite_import;
 mod tools;
 
 #[cfg(feature = "fakes")]
-pub(crate) use tools::{install, misfit_words};
+pub(crate) use tools::misfit_words;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -123,7 +123,7 @@ pub struct ToolState {
     pub chosen: Option<ToolChosen>,
     /// Every candidate looked at, fitting or not.
     pub found: Vec<ToolFound>,
-    /// How to install a fitting tool on this machine.
+    /// What to install when no found tool fits.
     pub install: Option<InstallHint>,
     /// The Flatpak build: discovery is skipped, and the dialog says which builds can.
     pub sandboxed: bool,
@@ -191,25 +191,13 @@ pub struct ToolFound {
     pub why: Option<Words>,
 }
 
-/// How to install a missing tool on one system, as the dialog shows it.
+/// What to install when no found tool fits, as the dialog shows it.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InstallHint {
-    pub os: String,
-    pub os_version: String,
-    /// The command to copy.
+    /// One sentence: the family's client tools and the version needed, or the tool's folder
+    /// chosen ([`dbee_dump::tools::install_hint`]).
     pub line: String,
-    pub repository: Option<Repository>,
-    pub distro_gives: Option<String>,
-    pub conflicts: Option<String>,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Repository {
-    pub name: String,
-    /// The distro's own package is too old.
-    pub needed: bool,
 }
 
 // ---- errors ------------------------------------------------------------------------------------
@@ -1085,17 +1073,8 @@ mod tests {
             state["found"],
             json!([{ "tool": "pg_dump", "version": "13.9", "path": dir.join("pg_dump"), "fits": false, "why": { "code": "tooOld", "message": "older than 14" } }])
         );
-        // The hint is this machine's, as the table gives it.
-        let release = std::fs::read_to_string("/etc/os-release").ok().and_then(|t| dbee_dump::tools::OsRelease::parse(&t));
-        let hint = dbee_dump::tools::install_hint(
-            dbee_dump::tools::Os::current(),
-            release.as_ref(),
-            ToolFamily::Postgres,
-            dbee_dump::tools::Version { major: 14, minor: 0, patch: 0 },
-            false,
-        );
-        assert_eq!(state["install"], serde_json::to_value(super::tools::install(hint)).unwrap(), "{state}");
-        assert!(!state["install"]["line"].as_str().unwrap().is_empty());
+        let line = "Install the PostgreSQL client tools 14 or newer, or choose the folder pg_dump is in with CHOOSE TOOL…";
+        assert_eq!(state["install"], json!({ "line": line }), "{state}");
         let e = s.execute("database.export", json!({ "path": dir.join("d.dump") })).unwrap_err();
         assert_eq!((e.code(), e.data()), ("toolMissing", state));
     }

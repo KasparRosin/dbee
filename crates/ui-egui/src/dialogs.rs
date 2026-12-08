@@ -869,10 +869,6 @@ fn export_database(app: &mut DbeeApp, ctx: &egui::Context) {
                 form.tool_pick.refused = set.err().map(|e| reason(&e));
             }
         }
-        Asked::Copy(line) => {
-            app.copy_text(line);
-            app.notice_again(Kind::Success, "Copied");
-        }
         Asked::Export(params) => match app.start_or_refused("database.export", params) {
             Ok(job) => {
                 if let (Some(job), Some(Dialog::ExportDatabase(form))) = (job, app.view.dialog.take()) {
@@ -948,10 +944,6 @@ fn import_database(app: &mut DbeeApp, ctx: &egui::Context) {
                 form.read_again();
                 form.tool_pick.refused = set.err().map(|e| reason(&e));
             }
-        }
-        Asked::Copy(line) => {
-            app.copy_text(line);
-            app.notice_again(Kind::Success, "Copied");
         }
         Asked::Export(params) => match app.start_or_refused("database.import", params) {
             Ok(_) => app.view.dialog = None,

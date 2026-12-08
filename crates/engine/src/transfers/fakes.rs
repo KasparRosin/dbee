@@ -115,7 +115,7 @@ const KNOWN: &[Cause] = &[
 ];
 
 const PREVIEWS: &[&str] = &["table", "newTable", "notUtf8", "cut", "problems", "needsValue"];
-const TOOLS: &[&str] = &["found", "missing", "unknownSystem", "noVersion", "sandboxed", "refused", "picked", "notTrusted", "notAnswered"];
+const TOOLS: &[&str] = &["found", "missing", "noVersion", "sandboxed", "refused", "picked", "notTrusted", "notAnswered"];
 const FACTS: &[&str] = &["plain", "archive", "dataOnly", "compressed", "incomplete", "mismatch", "olderTarget"];
 
 /// A session's fakes, once `test.fakeTransfer` armed them.
@@ -511,10 +511,10 @@ fn dump_tool(family: ToolFamily) -> &'static str {
 const RESTORE: &str = "pg_restore";
 
 /// A [`ToolState`] for `tool` as `database.findTools` would find it on Ubuntu 26.04, for case
-/// `case` of [`TOOLS`], built by the real rules: `install` by `install_hint` (`unknownSystem`: a
-/// system dbee knows no package of), a misfit's words as the real search words them.
+/// `case` of [`TOOLS`], built by the real rules: `install` by `install_hint` for the need whose tool
+/// is `tool`, a misfit's words as the real search words them.
 fn tool_state(case: &str, family: ToolFamily, server: &str, tool: &str) -> ToolState {
-    use dbee_dump::tools::{Misfit, Os, OsRelease, Version, install_hint};
+    use dbee_dump::tools::{ArchiveFormat, Misfit, Need, Version, install_hint};
     let at_least = needed(family, server);
     let other_family = |is: ToolFamily| Some(cmd::database::misfit_words(&Misfit::WrongFamily { is, needed: family }));
     let (fitting, other) = match family {
@@ -553,13 +553,12 @@ fn tool_state(case: &str, family: ToolFamily, server: &str, tool: &str) -> ToolS
         ),
     };
     let chosen = |picked: bool| Some(ToolChosen { tool: fitting.tool.clone(), version: fitting.version.clone(), path: fitting.path.clone(), picked });
-    // The other MySQL-family client, found in `/usr/bin`, is the package manager's.
-    let other_installed = family != ToolFamily::Postgres;
-    let hint = |id: &str, version_id: &str| {
-        let release = OsRelease { id: id.into(), version_id: version_id.into() };
-        let needs = Version::parse(&at_least).unwrap_or(Version { major: 0, minor: 0, patch: 0 });
-        Some(cmd::database::install(install_hint(Os::Linux, Some(&release), family, needs, other_installed)))
+    let need = if tool == RESTORE {
+        Need::PgImport { archive: ArchiveFormat { major: 1, minor: 16 } }
+    } else {
+        Need::Export { family, server: Version::parse(server).unwrap_or(Version { major: 18, minor: 0, patch: 0 }) }
     };
+    let hint = || Some(cmd::database::InstallHint { line: install_hint(&need) });
     let base = ToolState {
         family: family.as_str().into(),
         needs: ToolNeed { tool: tool.into(), at_least: at_least.clone() },
@@ -567,12 +566,11 @@ fn tool_state(case: &str, family: ToolFamily, server: &str, tool: &str) -> ToolS
         ..ToolState::default()
     };
     match case {
-        "missing" => ToolState { found: vec![other], install: hint("ubuntu", "26.04"), ..base },
-        "unknownSystem" => ToolState { found: vec![other], install: hint("solus", "4.7"), ..base },
+        "missing" => ToolState { found: vec![other], install: hint(), ..base },
         "noVersion" => {
             let silent =
                 ToolFound { version: String::new(), fits: false, why: Some(cmd::database::misfit_words(&Misfit::NoVersion)), ..fitting.clone() };
-            ToolState { found: vec![silent, other], install: hint("ubuntu", "26.04"), ..base }
+            ToolState { found: vec![silent, other], install: hint(), ..base }
         }
         "sandboxed" => ToolState {
             sandboxed: true,
@@ -599,13 +597,13 @@ fn tool_state(case: &str, family: ToolFamily, server: &str, tool: &str) -> ToolS
             let folder = fitting.path.rsplit_once('/').map_or("", |(f, _)| f).to_owned();
             let why = cmd::database::misfit_words(&Misfit::NotTrusted(format!("{folder} is writable by others")));
             let untrusted = ToolFound { version: String::new(), fits: false, why: Some(why), ..fitting.clone() };
-            ToolState { found: vec![untrusted, other], install: hint("ubuntu", "26.04"), ..base }
+            ToolState { found: vec![untrusted, other], install: hint(), ..base }
         }
         // The fitting tool did not answer `--version` in time: nothing chosen, nothing kept.
         "notAnswered" => {
             let why = cmd::database::misfit_words(&Misfit::NoAnswer);
             let silent = ToolFound { version: String::new(), fits: false, why: Some(why), ..fitting.clone() };
-            ToolState { found: vec![silent, other], install: hint("ubuntu", "26.04"), ..base }
+            ToolState { found: vec![silent, other], install: hint(), ..base }
         }
         _ => ToolState { chosen: chosen(case == "picked"), found: vec![fitting, other], ..base },
     }

@@ -488,7 +488,7 @@ fn fake_tools_found_missing_sandboxed_refused() {
     arm(&mut s, json!({ "tools": "missing" }));
     let missing = run(&mut s, "database.findTools", json!({}));
     assert_eq!((&missing["chosen"], &missing["refusal"]), (&Json::Null, &Json::Null));
-    assert_eq!(keys(&missing["install"]), ["conflicts", "distroGives", "line", "os", "osVersion", "repository"]);
+    assert_eq!(keys(&missing["install"]), ["line"]);
     let e = s.execute("database.export", json!({ "path": other })).unwrap_err();
     assert_eq!((e.code(), e.data()), ("toolMissing", missing.clone()), "a run without a tool answers at once");
 
@@ -520,24 +520,14 @@ fn fake_tools_found_missing_sandboxed_refused() {
 }
 
 /// Armed, each fake tool state is built by the real rules for Ubuntu 26.04: `install` is
-/// `install_hint`'s for the family and the version needed (null whenever a tool is chosen), each
-/// tool that does not fit says why in the real words, an unknown system gets a sentence, a tool
-/// without a version is `noVersion`; on SQLite `database.findTools` answers null.
+/// `install_hint`'s sentence for the family and the tool (null whenever a tool is chosen), each
+/// tool that does not fit says why in the real words, a tool without a version is `noVersion`; on
+/// SQLite `database.findTools` answers null.
 #[cfg(feature = "fakes")]
 #[test]
 fn fake_tool_states_match_the_real_shapes() {
-    use dbee_dump::tools::{Misfit, Os, OsRelease, ToolFamily, Version, install_hint};
+    use dbee_dump::tools::{Misfit, ToolFamily, product};
     let db = dbee_testkit::require_testdb!();
-    let hint = |os: Os, release: Option<OsRelease>, family: ToolFamily, at_least: &Json, other: bool| {
-        let needed = Version::parse(at_least.as_str().unwrap()).unwrap();
-        let h = install_hint(os, release.as_ref(), family, needed, other);
-        json!({
-            "os": h.os, "osVersion": h.os_version, "line": h.line,
-            "repository": h.repository.map(|r| json!({ "name": r.name, "needed": r.needed })),
-            "distroGives": h.distro_gives, "conflicts": h.conflicts,
-        })
-    };
-    let ubuntu = || Some(OsRelease { id: "ubuntu".into(), version_id: "26.04".into() });
     for (server, family, other_family) in [
         ("pg14", ToolFamily::Postgres, None),
         ("mysql80", ToolFamily::Mysql, Some(ToolFamily::Mariadb)),
@@ -560,12 +550,9 @@ fn fake_tool_states_match_the_real_shapes() {
         assert_eq!(found["found"][1]["why"], misfit, "{server}: {found}");
         arm(&mut s, json!({ "tools": "missing" }));
         let missing = run(&mut s, "database.findTools", json!({}));
-        assert_eq!(missing["install"], hint(Os::Linux, ubuntu(), family, &at_least, other_family.is_some()), "{server}: {missing}");
-        arm(&mut s, json!({ "tools": "unknownSystem" }));
-        let unknown = run(&mut s, "database.findTools", json!({}));
-        let release = Some(OsRelease { id: "solus".into(), version_id: "4.7".into() });
-        assert_eq!(unknown["install"], hint(Os::Linux, release, family, &at_least, other_family.is_some()), "{server}: {unknown}");
-        assert!(unknown["install"]["line"].as_str().unwrap().ends_with('.'), "a sentence: {unknown}");
+        let (line, tool) = (missing["install"]["line"].as_str().unwrap(), missing["needs"]["tool"].as_str().unwrap());
+        assert!(line.starts_with(&format!("Install the {} client tools ", product(family))), "{server}: {missing}");
+        assert!(line.ends_with(&format!(" or newer, or choose the folder {tool} is in with CHOOSE TOOL…")), "{server}: {missing}");
         arm(&mut s, json!({ "tools": "noVersion" }));
         let unversioned = run(&mut s, "database.findTools", json!({}));
         assert_eq!(unversioned["chosen"], Json::Null, "{server}: {unversioned}");
