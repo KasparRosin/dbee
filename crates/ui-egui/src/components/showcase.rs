@@ -245,10 +245,10 @@ pub fn scene(ui: &mut Ui, name: &str) {
         }
         "notice-warnings" => {
             let (two, four) = warnings();
-            let database = Words::from("Exported ").name("shop").plain(" to ").name("shop-2026-12-05-1432.sql").plain(".");
+            let sql = Words::from("Exported 1,204 rows to ").name("report-2026-12-05-1432.sql").plain(".");
             let toasts = [
                 Toast::success(exported()).action("Open folder").warnings(&two, Some("Details")),
-                Toast::success(database).action("Open folder").warnings(&four, Some("Details")),
+                Toast::success(sql).action("Open folder").warnings(&four, Some("Details")),
             ];
             toast::show(ui.ctx(), &toasts, SLIM_BAR_H);
         }
@@ -291,21 +291,21 @@ pub fn scene(ui: &mut Ui, name: &str) {
     }
 }
 
-/// A result's warnings: two (a query result's export), and four (a MySQL database's export,
+/// A query result's warnings: two (its export to CSV), and four (its export to SQL from MySQL,
 /// past the three shown).
 fn warnings() -> (Vec<Words>, Vec<Words>) {
-    let two = vec![
-        Words::from("The result has the column id more than once: one of them is written as ").name("id_2").plain("."),
-        Words::from("Some of the tab's settings could not be read; the query ran again without them."),
-    ];
-    let left_out = |what: &str, right: &str| {
-        Words::from("The file holds none of ").name("shop").plain(format!("'s {what}: the account lacks the {right} right to read them."))
+    let renamed = |column: &str, written: &str| {
+        Words::from(format!("The result has the column {column} more than once: one of them is written as ")).name(written).plain(".")
     };
+    let two = vec![renamed("id", "id_2"), Words::from("Some of the tab's settings could not be read; the query ran again without them.")];
     let four = vec![
-        left_out("events", "EVENT"),
-        left_out("procedures and functions", "SHOW_ROUTINE"),
-        left_out("triggers", "TRIGGER"),
-        left_out("masking policies", "SELECT on mysql.column_masking_policy"),
+        renamed("id", "id_2"),
+        renamed("name", "name_2"),
+        renamed("total", "total_2"),
+        Words::from(
+            "The values are in the server's own time zone (SYSTEM), which the file cannot name: load it on a session in that zone, or \
+             TIMESTAMP values may load as other instants.",
+        ),
     ];
     (two, four)
 }
