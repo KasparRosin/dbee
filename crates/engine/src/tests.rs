@@ -1587,8 +1587,6 @@ fn words_warnings_and_step_shapes() {
             "columnRenamed",
             "eventsLeftOut",
             "routinesLeftOut",
-            "triggersLeftOut",
-            "maskingPoliciesLeftOut",
             "zoneNotNamed"
         ]
         .map(|c| json!(c))

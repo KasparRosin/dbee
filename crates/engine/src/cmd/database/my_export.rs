@@ -12,16 +12,16 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use dbee_config::ALLOW_PUBLIC_KEY;
+use dbee_core::ResultSet;
 use dbee_driver::transfer::Progress;
-use dbee_driver::{Connection, Limits, PartFile};
+use dbee_driver::{Connection, DbError, Limits, PartFile};
 use dbee_dump::command::mysql::{FORWARD_ACCEPTS, MyTarget};
 use dbee_dump::command::{ToolCommand, mysql};
-use dbee_dump::export::{
-    MY_GRANT_LINES_MAX, MY_MASKING_POLICIES, MyExport, MyObjects, my_dump_args, my_dump_complete, my_progress_table, my_rights, plugin_dir,
-};
+use dbee_dump::export::{MyExport, MyObjects, my_dump_args, my_dump_complete, my_progress_table, plugin_dir};
 use dbee_dump::secrets::RunDir;
 use dbee_dump::tls::{ToolTls, tls_plan};
-use dbee_dump::tools::{Found, ToolFamily};
+use dbee_dump::tools::Found;
+use dbee_sql::Dialect;
 use serde_json::json;
 
 use super::export::{Plan, command_failed, forward_refused, run_tool, tool_failed, wrote_no_export};
@@ -31,7 +31,8 @@ use crate::jobs::Stop;
 use crate::transfers::side::SideError;
 use crate::transfers::{Failed, Warning, WarningCode, Words, blocking, cancelled, file_failed, part_failed};
 
-/// Runs the export of `plan` with `tool`, the run's secrets in `run`.
+/// Runs the export of `plan` with `tool`, the run's secrets in `run`; `probe` opens the connection
+/// that asks first what the tool would stop at ([`stops`]).
 pub(super) async fn run(
     plan: Plan,
     mut e: MyExport,
@@ -39,7 +40,7 @@ pub(super) async fn run(
     run: RunDir,
     stop: &Stop,
     progress: &Progress,
-    rights: Option<impl Future<Output = Result<Arc<dyn Connection>, SideError>> + Send>,
+    probe: Option<impl Future<Output = Result<Arc<dyn Connection>, SideError>> + Send>,
 ) -> Result<Json, Failed> {
     let ask = plan.ask.as_ref().ok_or_else(|| Failed::from(crate::cmd::bad("no tool search for this connection")))?;
     let family = ask.family;
@@ -50,19 +51,16 @@ pub(super) async fn run(
         Ok(ToolTls::Libpq(_)) => return Err(crate::cmd::bad("a MySQL-family tool was planned with libpq's TLS").into()),
         Err(refusal) => return Err(tools::tls_refused(refusal, ask.need.tool()).into()),
     };
-    // What the account may not read is left out, each kind with a warning.
+    // What the tool would stop at is left out, each kind with a warning.
     let mut warnings = Vec::new();
-    if let Some(conn) = rights {
-        let masking = family == ToolFamily::Mysql && version.major >= MY_MASKING_POLICIES;
-        let missing = tokio::select! {
-            m = left_out(conn, &plan, family, masking) => m,
+    if let Some(conn) = probe {
+        let found = tokio::select! {
+            found = stops(conn, &plan.database) => found,
             () = stop.stopped() => return Err(cancelled().into()),
         };
-        // Picked tables: only their triggers (and the policies on them) are dumped with them.
-        let picked = !e.tables.is_empty();
-        for (objects, right) in missing.into_iter().filter(|(o, _)| !picked || matches!(o, MyObjects::Triggers | MyObjects::MaskingPolicies)) {
+        for (objects, warning) in found {
             e.leave_out.push(objects);
-            warnings.push(left_out_warning(objects, right, &plan.database));
+            warnings.push(warning);
         }
     }
     if stop.is_set() {
@@ -137,54 +135,85 @@ pub(super) async fn run(
     Ok(json!({ "path": dest, "tables": tables, "bytes": copied.bytes, "tool": tools::chosen_of(&tool), "warnings": warnings, "tlsNote": note }))
 }
 
-/// What `SHOW GRANTS` on `conn` says the account may not read of the plan's database; nothing
-/// when the grants cannot be read or not all of them were (the tool then says what it cannot
-/// read).
-async fn left_out(
-    conn: impl Future<Output = Result<Arc<dyn Connection>, SideError>>,
-    plan: &Plan,
-    family: ToolFamily,
-    masking: bool,
-) -> Vec<(MyObjects, &'static str)> {
-    let read = async {
-        let conn = conn.await.map_err(|e| e.into_db_error())?;
-        conn.run("SHOW GRANTS", Limits { max_rows: MY_GRANT_LINES_MAX, max_bytes: 4 * 1024 * 1024 }).await
+/// What the dump tool would stop at in `database`, each kind with its warning, asked on `conn` with
+/// the tool's own statements:
+/// - events: `SHOW EVENTS FROM <database>`; the server's refusal (the account lacks EVENT on the
+///   database) stops the tool at its own `show events`;
+/// - routines: `SHOW FUNCTION STATUS`, then `SHOW PROCEDURE STATUS`, each followed by `SHOW CREATE`
+///   of every routine listed, up to the first whose code the server answers as NULL: the tool
+///   stops there ("has insufficient privileges to SHOW CREATE …"). MySQL, and MariaDB before its
+///   SHOW CREATE ROUTINE right, show a routine's code only to its definer and to an account with
+///   a right on every routine's code. The server's refusal of one of these statements stops the
+///   tool too.
+///
+/// Triggers and routines the account may not see the server leaves out of these lists, and the
+/// tool leaves them out with no word. When `conn` does not open, nothing is left out; when a
+/// statement fails other than by the server's refusal, its kind is not: the tool tries it, and
+/// says itself what it cannot read.
+async fn stops(conn: impl Future<Output = Result<Arc<dyn Connection>, SideError>>, database: &str) -> Vec<(MyObjects, Warning)> {
+    let conn = match conn.await {
+        Ok(conn) => conn,
+        Err(e) => {
+            log::info!("the account could not be asked what the dump tool would stop at: {}", e.into_db_error().code());
+            return Vec::new();
+        }
     };
-    match tokio::time::timeout(GRANTS_LIMIT, read).await {
-        // A cut reply cannot tell what the account lacks: the tool tries everything.
-        Ok(Ok(rows)) if !rows.complete => {
-            log::info!("the account's grants were more than {MY_GRANT_LINES_MAX} lines");
-            Vec::new()
+    let (Ok(db), Ok(listed)) = (Dialect::MySql.ident(database), Dialect::MySql.literal(database)) else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    if let Err(words) = asked(&*conn, &format!("SHOW EVENTS FROM {db}")).await {
+        let message = format!("The file holds none of {database}'s events: the server refused to list them: {words}.");
+        found.push((MyObjects::Events, Warning { code: WarningCode::EventsLeftOut, object: Some(database.to_owned()), message }));
+    }
+    if let Some((object, why)) = routine_stop(&*conn, database, &db, &listed).await {
+        let message = format!("The file holds none of {database}'s procedures and functions: {why}.");
+        found.push((MyObjects::Routines, Warning { code: WarningCode::RoutinesLeftOut, object: Some(object), message }));
+    }
+    found
+}
+
+/// Where the tool would stop at the routines of `database` (`db` quoted, `listed` as a literal),
+/// as [`stops`] asks: the routine, or the database when the server refuses to list them, and why.
+async fn routine_stop(conn: &dyn Connection, database: &str, db: &str, listed: &str) -> Option<(String, String)> {
+    for kind in ["FUNCTION", "PROCEDURE"] {
+        let routines = match asked(conn, &format!("SHOW {kind} STATUS WHERE Db = {listed}")).await {
+            Ok(routines) => routines?,
+            Err(words) => return Some((database.to_owned(), format!("the server refused to list them: {words}"))),
+        };
+        let what = kind.to_lowercase();
+        // `Db, Name, …`
+        for name in routines.rows.into_iter().filter_map(|row| row.into_iter().nth(1).flatten()) {
+            let Ok(quoted) = Dialect::MySql.ident(&name) else { continue };
+            let why = match asked(conn, &format!("SHOW CREATE {kind} {db}.{quoted}")).await {
+                // `Name, sql_mode, Create Function | Create Procedure, …`
+                Ok(Some(shown)) if shown.rows.first().is_some_and(|row| matches!(row.get(2), Some(None))) => {
+                    format!("the account may not read the code of {what} {name}")
+                }
+                Ok(_) => continue,
+                Err(words) => format!("the server refused to show {what} {name}: {words}"),
+            };
+            return Some((name, why));
         }
-        Ok(Ok(rows)) => {
-            let lines: Vec<String> = rows.rows.into_iter().filter_map(|row| row.into_iter().next().flatten()).collect();
-            my_rights(&lines, &plan.database, family, plan.server, masking).missing
-        }
-        Ok(Err(e)) => {
-            log::info!("the account's grants could not be read: {e}");
-            Vec::new()
-        }
-        Err(_) => {
-            log::info!("the account's grants could not be read within {} s", GRANTS_LIMIT.as_secs());
-            Vec::new()
+    }
+    None
+}
+
+/// `sql`'s answer on `conn`: `Err` with the server's words when it refuses the statement,
+/// `Ok(None)` when it fails otherwise (the connection broke, say), so what the tool would do is
+/// not known.
+async fn asked(conn: &dyn Connection, sql: &str) -> Result<Option<ResultSet>, String> {
+    match conn.run(sql, ASKED).await {
+        Ok(answer) => Ok(Some(answer)),
+        Err(DbError::Server(e)) if e.meaning.is_none() => Err(e.message_with_code()),
+        Err(e) => {
+            log::info!("a dump tool's statement could not be asked: {}", e.code());
+            Ok(None)
         }
     }
 }
 
-/// How long reading the account's grants may take.
-const GRANTS_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
-
-/// The warning for a kind of object left out for want of `right`.
-fn left_out_warning(objects: MyObjects, right: &str, database: &str) -> Warning {
-    let (code, what) = match objects {
-        MyObjects::Events => (WarningCode::EventsLeftOut, "events"),
-        MyObjects::Routines => (WarningCode::RoutinesLeftOut, "procedures and functions"),
-        MyObjects::Triggers => (WarningCode::TriggersLeftOut, "triggers"),
-        MyObjects::MaskingPolicies => (WarningCode::MaskingPoliciesLeftOut, "masking policies"),
-    };
-    Warning {
-        code,
-        object: Some(database.to_owned()),
-        message: format!("The file holds none of {database}'s {what}: the account lacks the {right} right to read them."),
-    }
-}
+/// What one of the tool's statements keeps: the first 10,000 routines of each kind are asked
+/// about (the tool tries those past them), and a row too large to keep holds a routine's code,
+/// never a NULL.
+const ASKED: Limits = Limits { max_rows: 10_000, max_bytes: 16 * 1024 * 1024 };

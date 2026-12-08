@@ -145,26 +145,21 @@ fn a_connection_without_a_database_picks_none() {
 
 // ---- What the account may read ----------------------------------------------------------------
 
-/// A database `m4b_obj_<unique>` on `server` with a table, a trigger on it, a procedure and an
-/// event; and an account `m4b_ro_<unique>` that may read its tables only (no EVENT, no TRIGGER,
-/// nothing that shows routines). Dropped at the end.
-fn objects_db(server: &Server) -> (String, String, dbee_testkit::DropAtEnd<'_>) {
-    let (db, user) = (dbee_testkit::unique("m4b_obj"), dbee_testkit::unique("m4b_ro"));
+/// A database `m4b_obj_<unique>` on `server` with a table `t`, a trigger `t_bump` on it, a
+/// procedure `p_count` and an event `e_tick`, all root's. Dropped at the end, with its copy
+/// `m4b_back_<unique>`.
+fn objects_db(server: &Server) -> (String, dbee_testkit::DropAtEnd<'_>) {
+    let db = dbee_testkit::unique("m4b_obj");
     let back = format!("m4b_back_{}", &db["m4b_obj_".len()..]);
-    let guard = dbee_testkit::DropAtEnd::new(
-        server,
-        [format!("DATABASE IF EXISTS `{db}`"), format!("DATABASE IF EXISTS `{back}`"), format!("USER IF EXISTS '{user}'@'%'")],
-    );
+    let guard = dbee_testkit::DropAtEnd::new(server, [format!("DATABASE IF EXISTS `{db}`"), format!("DATABASE IF EXISTS `{back}`")]);
     let sql = format!(
         "CREATE DATABASE `{db}`; USE `{db}`; CREATE TABLE t (id INT PRIMARY KEY, n INT); INSERT INTO t VALUES (1, 1); \
          CREATE TRIGGER t_bump BEFORE INSERT ON t FOR EACH ROW SET NEW.n = NEW.n + 1; \
          CREATE PROCEDURE p_count() SELECT COUNT(*) FROM t; \
-         CREATE EVENT e_tick ON SCHEDULE EVERY 1 DAY DISABLE DO DELETE FROM t WHERE id < 0; \
-         CREATE USER '{user}'@'%' IDENTIFIED BY '{}'; GRANT SELECT, SHOW VIEW, LOCK TABLES ON `{db}`.* TO '{user}'@'%'",
-        pw()
+         CREATE EVENT e_tick ON SCHEDULE EVERY 1 DAY DISABLE DO DELETE FROM t WHERE id < 0"
     );
     dbee_testkit::mysql(server, &sql).unwrap();
-    (db, user, guard)
+    (db, guard)
 }
 
 /// The triggers, routines and events of `db` on `server`, as `[triggers, routines, events]`.
@@ -197,17 +192,37 @@ fn load_with_client(server: &Server, db: &str, file: &Path) {
     assert!(out.status.success(), "{name} {db} < {}: {}", file.display(), String::from_utf8_lossy(&out.stderr));
 }
 
+/// What an account's export holds of the objects database's routines.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Routines {
+    /// Root's procedure, with its code.
+    InFile,
+    /// None, and no warning: the server hides them from the account, and the tool writes none.
+    Hidden,
+    /// None, and `routinesLeftOut` names root's procedure: the account sees it but may not read
+    /// its code, at which the tool would stop.
+    LeftOut,
+}
+
 /// A whole export holds the database's triggers, routines and events, and loads back with the
-/// family's own client into a new database with all three. An account without the rights to read
-/// them gets a file without them and a warning for each, naming the right: never a failure.
+/// family's own client into a new database with all three. An account that may not read some of
+/// them exports what it may read, never failing for the rest: events it may not list are left out
+/// with `eventsLeftOut` in the server's words; triggers and routines the server hides from it are
+/// not in the file and nothing says so; when it sees a routine whose code it may not read (MySQL;
+/// MariaDB before SHOW CREATE ROUTINE), the routines are left out with `routinesLeftOut` naming
+/// it. Each account is `m4r<pid>_<case>`, its role `m4r<pid>_<case>_r`, dropped at the end. A
+/// partial revoke is not among them: it needs `partial_revokes` switched on server-wide, which
+/// the shared servers keep off.
 #[test]
-fn routines_events_and_triggers_or_a_warning_for_each() {
+fn each_account_exports_what_it_may_read() {
     let db = require_testdb!();
     require_tools();
     let _one = serial();
+    let pid = std::process::id();
+    let mut wrong = Vec::new();
     for name in ["mysql80", "mariadbnew"] {
         let server = db.server(name).unwrap();
-        let (objects, user, _drop) = objects_db(server);
+        let (objects, _drop) = objects_db(server);
         // Root: every kind, loaded back.
         let mut s = direct(server, SslMode::Prefer, None);
         let path = out_dir(&s).join(format!("{name}-all.sql"));
@@ -222,26 +237,94 @@ fn routines_events_and_triggers_or_a_warning_for_each() {
         dbee_testkit::mysql(server, &format!("CREATE DATABASE `{back}`")).unwrap();
         load_with_client(server, &back, &path);
         assert_eq!(objects_in(server, &back), [1, 1, 1], "{name}: loaded back");
-        // The account without the rights.
-        let mut s = session();
-        let config = ConnectionConfig { user: user.clone(), database: objects.clone(), ..config(server, SslMode::Prefer, None) };
-        let id = save(&mut s, config, Some(pw()));
-        open(&mut s, json!({ "id": id }));
-        let path = out_dir(&s).join(format!("{name}-ro.sql"));
-        let done = s.run_blocking("database.export", json!({ "path": path }), T).unwrap_or_else(|e| panic!("{name}: {e} {}", e.data()));
-        let warnings = done["warnings"].as_array().unwrap_or_else(|| panic!("{name}: {done}"));
-        let codes: Vec<&str> = warnings.iter().map(|w| w["code"].as_str().unwrap()).collect();
-        // `mysqldump` 26 also reads masking policies, from a table the account may not read.
-        let mut expected = vec!["eventsLeftOut", "routinesLeftOut", "triggersLeftOut"];
-        if name == "mysql80" {
-            expected.push("maskingPoliciesLeftOut");
+        // The accounts.
+        let mysql = server.kind != Kind::MariaDb;
+        let d = format!("`{objects}`");
+        let read = "SELECT, LOCK TABLES, SHOW VIEW";
+        // What shows root's routine code: MySQL's SHOW_ROUTINE on every database, MariaDB's SHOW
+        // CREATE ROUTINE on the database `on`.
+        let code = |on: &str, to: &str| {
+            if mysql { format!("GRANT SHOW_ROUTINE ON *.* TO {to}") } else { format!("GRANT SHOW CREATE ROUTINE ON {on}.* TO {to}") }
+        };
+        let every = |to: &str| format!("GRANT {read}, EVENT, TRIGGER ON {d}.* TO {to}; {}", code(&d, to));
+        let by_role = |r: &str, u: &str, grants: String| {
+            format!("CREATE ROLE {r}; {grants}; GRANT {r} TO {u}; SET DEFAULT ROLE {r} {} {u}", if mysql { "TO" } else { "FOR" })
+        };
+        // The database's name with its `_` taken literally, and a pattern that also takes it.
+        let escaped = objects.replace('_', "\\_");
+        let (exact, pattern) = (format!("`{escaped}`"), format!("`{}%`", &escaped[..escaped.len() - 1]));
+        // ALL on the database: no right on another account's routine code on MySQL; on MariaDB 13
+        // it holds SHOW CREATE ROUTINE.
+        let all = if mysql { Routines::LeftOut } else { Routines::InFile };
+        for case in ["db", "every", "everyrole", "dbrole", "tworows", "trigger", "all", "definer"] {
+            let (user, role) = (format!("m4r{pid}_{case}"), format!("`m4r{pid}_{case}_r`"));
+            let u = format!("'{user}'@'%'");
+            // What the account is granted, and whether its file holds the event, the routines and
+            // the trigger.
+            let (grants, events, routines, trigger) = match case {
+                "db" => (format!("GRANT {read} ON {d}.* TO {u}"), false, Routines::Hidden, false),
+                "every" => (every(&u), true, Routines::InFile, true),
+                "everyrole" => (by_role(&role, &u, every(&role)), true, Routines::InFile, true),
+                "dbrole" => (by_role(&role, &u, format!("GRANT {read} ON {d}.* TO {role}")), false, Routines::Hidden, false),
+                // The server applies the row naming the database exactly; the pattern's rights on
+                // the database count for nothing.
+                "tworows" => {
+                    let grants = format!("GRANT {read} ON {exact}.* TO {u}; GRANT EVENT, TRIGGER ON {pattern}.* TO {u}; {}", code(&pattern, &u));
+                    (grants, false, if mysql { Routines::InFile } else { Routines::Hidden }, false)
+                }
+                "trigger" => (format!("GRANT {read} ON {d}.* TO {u}; GRANT TRIGGER ON {d}.t TO {u}"), false, Routines::Hidden, true),
+                "all" => (format!("GRANT ALL PRIVILEGES ON {d}.* TO {u}"), true, all, true),
+                // The definer of a procedure of its own: root's still stops the tool on MySQL.
+                _ => {
+                    let grants = format!("GRANT ALL PRIVILEGES ON {d}.* TO {u}; CREATE DEFINER = {u} PROCEDURE {d}.p_own() SELECT 5353");
+                    (grants, true, all, true)
+                }
+            };
+            let _gone = dbee_testkit::DropAtEnd::new(server, [format!("USER IF EXISTS {u}"), format!("ROLE IF EXISTS {role}")]);
+            let setup = format!("DROP USER IF EXISTS {u}; DROP ROLE IF EXISTS {role}; CREATE USER {u} IDENTIFIED BY '{}'; {grants}", pw());
+            if let Err(e) = dbee_testkit::mysql(server, &setup) {
+                wrong.push(format!("{name} {case}: {e}"));
+                continue;
+            }
+            let mut s = session();
+            let c = ConnectionConfig { user, database: objects.clone(), ..config(server, SslMode::Prefer, None) };
+            let id = save(&mut s, c, Some(pw()));
+            open(&mut s, json!({ "id": id }));
+            let path = out_dir(&s).join(format!("{name}-{case}.sql"));
+            let done = match s.run_blocking("database.export", json!({ "path": path }), T) {
+                Ok(done) => done,
+                Err(e) => {
+                    wrong.push(format!("{name} {case}: the export failed: {e} {}", e.data()));
+                    continue;
+                }
+            };
+            let warnings = done["warnings"].as_array().cloned().unwrap_or_default();
+            let codes: Vec<&str> = warnings.iter().filter_map(|w| w["code"].as_str()).collect();
+            let expected: Vec<&str> =
+                [(!events).then_some("eventsLeftOut"), (routines == Routines::LeftOut).then_some("routinesLeftOut")].into_iter().flatten().collect();
+            if codes != expected {
+                wrong.push(format!("{name} {case}: warnings {codes:?}, expected {expected:?}: {done}"));
+            }
+            for w in &warnings {
+                let named = match w["code"].as_str() {
+                    Some("eventsLeftOut") => w["message"].as_str().is_some_and(|m| m.contains("Access denied")),
+                    Some("routinesLeftOut") => w["object"] == json!("p_count"),
+                    _ => true,
+                };
+                if !named {
+                    wrong.push(format!("{name} {case}: {w}"));
+                }
+            }
+            let text = std::fs::read_to_string(&path).unwrap_or_default();
+            let own = case == "definer" && routines == Routines::InFile;
+            for (what, held) in [("e_tick", events), ("p_count", routines == Routines::InFile), ("t_bump", trigger), ("p_own", own)] {
+                if text.contains(what) != held {
+                    wrong.push(format!("{name} {case}: {what} {} the file", if held { "is not in" } else { "is in" }));
+                }
+            }
         }
-        assert_eq!(codes, expected, "{name}: {done}");
-        assert!(warnings[0]["message"].as_str().unwrap().contains("EVENT"), "{name}: {done}");
-        assert!(warnings[2]["message"].as_str().unwrap().contains("TRIGGER"), "{name}: {done}");
-        let text = std::fs::read_to_string(&path).unwrap();
-        assert!(text.contains("CREATE TABLE `t`") && !text.contains("t_bump") && !text.contains("p_count") && !text.contains("e_tick"), "{name}");
     }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 /// Every MySQL-family server, directly, in each TLS mode: the dialog, the progress and the result
