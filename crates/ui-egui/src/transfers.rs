@@ -776,6 +776,19 @@ mod tests {
     /// A failed database export says why: the known causes in their own words, a tool's first
     /// line or the engine's message otherwise; it stays until closed.
     #[test]
+    fn past_three_warnings_details_shows_every_one() {
+        let warnings: Vec<Json> = (1..=5).map(|i| json!({ "code": format!("code{i}"), "message": format!("Warning {i}.") })).collect();
+        let notice = warned(Notice::new(Kind::Success, "Exported 3 tables"), &json!({ "warnings": warnings }));
+        let details = notice.details.unwrap_or_else(|| panic!("five warnings get DETAILS"));
+        assert_eq!(details.command, crate::output_dialog::SHOW_OUTPUT);
+        assert!(crate::output_dialog::Output::from(&details.params).is_ok(), "the output dialog takes it: {}", details.params);
+        assert_eq!(details.params["output"], json!("Warning 1.\nWarning 2.\nWarning 3.\nWarning 4.\nWarning 5."), "every warning, one a line");
+        assert_eq!(details.params["text"], json!("Exported 3 tables"), "under the notice's words");
+        let three = warned(Notice::new(Kind::Success, "Exported 3 tables"), &json!({ "warnings": &warnings[..3] }));
+        assert!(three.details.is_none(), "three all show on the notice");
+    }
+
+    #[test]
     fn a_running_export_cell_does_not_cancel_while_it_commits() {
         let committing = ExportCell {
             cell: Cell::Running(Some(0.9)),
