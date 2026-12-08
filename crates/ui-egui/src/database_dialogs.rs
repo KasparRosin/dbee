@@ -135,6 +135,9 @@ pub(crate) struct DatabaseForm {
     pub(crate) looking: Option<JobId>,
     /// The dialog has started its search for the tool.
     pub(crate) searched: bool,
+    /// The `database.setTool` job CHANGE or SEARCH AGAIN started: the search waits for its end
+    /// ([`DatabaseForm::tool_set`]), as one started before would find the pick as it was.
+    pub(crate) setting: Option<JobId>,
     /// What the export answered about the tool (`toolMissing`, `toolRefused`), shown over the
     /// connection's `ToolState` until LOOK AGAIN searches again.
     told: Option<Json>,
@@ -204,6 +207,7 @@ impl DatabaseForm {
             to_ask: None,
             looking: None,
             searched: false,
+            setting: None,
             told: None,
             server: server.to_owned(),
             focused: false,
@@ -335,6 +339,19 @@ impl DatabaseForm {
         self.tool_pick.refused = None;
         self.searched = false;
         self.looking = None;
+    }
+
+    /// The `database.setTool` job `job` ended, having refused the pick for `refused` or not: the
+    /// tool is searched for again, and the refusal shows in the tool's place. `false` for a job
+    /// the form did not start.
+    pub(crate) fn tool_set(&mut self, job: JobId, refused: Option<String>) -> bool {
+        if self.setting != Some(job) {
+            return false;
+        }
+        self.setting = None;
+        self.look_again();
+        self.tool_pick.refused = refused;
+        true
     }
 
     /// EXPORT was refused at once with `e`: an error about the file shows under FILE, one about
@@ -1373,5 +1390,21 @@ mod tests {
         assert!(!form.told("toolFailed", &json!({})), "not about the tool");
         form.look_again();
         assert!(form.told.is_none() && !form.searched, "LOOK AGAIN searches again");
+    }
+
+    /// CHANGE and SEARCH AGAIN: the search for the tool waits for `database.setTool`'s job, then
+    /// runs again; a pick the job refused shows in the tool's place.
+    #[test]
+    fn the_search_waits_for_the_tools_pick() {
+        let mut form = DatabaseForm::new(&data(), Some(DbKind::Postgres), ("Shop live", "PostgreSQL 18.7"), "", None);
+        form.searched = true;
+        form.setting = Some(JobId(7));
+        assert!(!form.tool_set(JobId(8), None), "a job of another's");
+        assert!(form.searched && form.setting.is_some(), "still waiting");
+        let why = "`/opt/x/pg_dump` is 14.25, older than 18.";
+        assert!(form.tool_set(JobId(7), Some(why.to_owned())));
+        assert!(form.setting.is_none() && !form.searched, "the search runs again");
+        let says = tool_says(&Tool::Asking, "pg_dump", "").refused_pick(form.tool_pick.refused.as_deref());
+        assert_eq!(says.pick_refused.as_deref(), Some(why));
     }
 }
