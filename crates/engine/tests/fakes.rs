@@ -752,12 +752,11 @@ fn fake_transfer_walks_every_step() {
     }
 }
 
-/// Each warning code, the old-damage ones included, as `{code, object, message}` on every
-/// transfer's result.
+/// Each warning code as `{code, object, message}` on every transfer's result.
 #[cfg(feature = "fakes")]
 #[test]
 fn fake_results_carry_each_warning() {
-    let all = ["sequenceNotAdvanced", "contentlessFullText", "settingDropped", "routineGrantsNotKept", "foreignKeyDamagedBefore", "viewBrokenBefore"];
+    let all = ["sequenceNotAdvanced", "contentlessFullText", "settingDropped", "routineGrantsNotKept"];
     let mut s = sqlite(json!({ "ms": 50, "warnings": all }));
     let (schema, table) = a_table(&s);
     let file = s.home.home.join("shop.sql");

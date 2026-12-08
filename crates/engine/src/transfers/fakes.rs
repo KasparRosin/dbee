@@ -47,7 +47,7 @@ pub(crate) const SPECS: &[CommandSpec] = &[CommandSpec {
     label: "Fake Transfers (test)",
     menu: &[],
     shortcut: None,
-    params: "{ms? = 3000, rows? = 48210, total?: n | null, items?, object?, step?: \"committing\" | \"swapping\" | \"undoing\" | \"cleaning\" | [step] | null, stepMs? = 800, stopStep?: \"undoing\" | \"cleaning\" | null, stopMs? = 1000, previewMs? = 150, fail?: {code, afterMs?, known?, object?, count?, serverCode?, why?, leftTable?}, warnings?: [\"sequenceNotAdvanced\" | \"contentlessFullText\" | \"settingDropped\" | \"routineGrantsNotKept\" | \"foreignKeyDamagedBefore\" | \"viewBrokenBefore\"], preview?: \"table\" | \"newTable\" | \"notUtf8\" | \"cut\" | \"problems\" | \"needsValue\" | ImportDraft, tools?: \"found\" | \"missing\" | \"sandboxed\" | \"refused\" | \"picked\", facts?: \"plain\" | \"archive\" | \"dataOnly\" | \"compressed\" | \"incomplete\" | \"mismatch\" | \"olderTarget\" | \"replaceRefused\" | \"rowsRefused\", dialogs?: {<dialog name>: {<data key>: value}}, leftover?: target}",
+    params: "{ms? = 3000, rows? = 48210, total?: n | null, items?, object?, step?: \"committing\" | \"swapping\" | \"undoing\" | \"cleaning\" | [step] | null, stepMs? = 800, stopStep?: \"undoing\" | \"cleaning\" | null, stopMs? = 1000, previewMs? = 150, fail?: {code, afterMs?, known?, object?, count?, serverCode?, why?, leftTable?}, warnings?: [\"sequenceNotAdvanced\" | \"contentlessFullText\" | \"settingDropped\" | \"routineGrantsNotKept\"], preview?: \"table\" | \"newTable\" | \"notUtf8\" | \"cut\" | \"problems\" | \"needsValue\" | ImportDraft, tools?: \"found\" | \"missing\" | \"sandboxed\" | \"refused\" | \"picked\", facts?: \"plain\" | \"archive\" | \"dataOnly\" | \"compressed\" | \"incomplete\" | \"mismatch\" | \"olderTarget\" | \"replaceRefused\" | \"rowsRefused\", dialogs?: {<dialog name>: {<data key>: value}}, leftover?: target}",
     enabled: cmd::always,
     run: arm,
     journal: false,
@@ -1278,15 +1278,8 @@ fn warning(code: WarningCode) -> Warning {
         WarningCode::ContentlessFullText => ("notes_fts", "notes_fts is a contentless full-text table: its text is not in the file."),
         WarningCode::SettingDropped => ("transaction_timeout", "SET transaction_timeout was left out: this server does not know it."),
         WarningCode::RoutineGrantsNotKept => ("app_db.refresh_totals", "The grants on app_db.refresh_totals were not kept: grant them again."),
-        WarningCode::ForeignKeyDamagedBefore => (
-            "billing.invoices_order_id_fkey",
-            "billing.invoices_order_id_fkey already had rows that reference nothing before the import; it was added again without checking them.",
-        ),
         WarningCode::ForeignKeyDamagedInFile => {
             ("main.child", "2 row(s) of the file's own tables reference nothing in the file (first: child → parent).")
-        }
-        WarningCode::ViewBrokenBefore => {
-            ("reporting.orders_summary", "reporting.orders_summary already failed before the import; it was left as it was.")
         }
         WarningCode::SettingNotCopied => ("lock_timeout", "The setting lock_timeout was not copied: the server refused it."),
         WarningCode::ColumnRenamed => ("id_2", "The result has the column id more than once: one of them is written as id_2."),

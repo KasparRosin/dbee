@@ -1612,8 +1612,6 @@ fn words_warnings_and_step_shapes() {
             "contentlessFullText",
             "settingDropped",
             "routineGrantsNotKept",
-            "foreignKeyDamagedBefore",
-            "viewBrokenBefore",
             "foreignKeyDamagedInFile",
             "settingNotCopied",
             "sessionSettingsUnknown",
@@ -1631,10 +1629,10 @@ fn words_warnings_and_step_shapes() {
     for c in WarningCode::ALL {
         assert_eq!(WarningCode::parse(c.id()), Some(c));
     }
-    let w = Warning { code: WarningCode::ViewBrokenBefore, object: Some("reporting.daily".into()), message: "It failed before.".into() };
-    assert_eq!(serde_json::to_value(&w).unwrap(), json!({ "code": "viewBrokenBefore", "object": "reporting.daily", "message": "It failed before." }));
+    let w = Warning { code: WarningCode::ColumnRenamed, object: Some("id_2".into()), message: "It was renamed.".into() };
+    assert_eq!(serde_json::to_value(&w).unwrap(), json!({ "code": "columnRenamed", "object": "id_2", "message": "It was renamed." }));
     let w = Warning { object: None, ..w };
-    assert_eq!(serde_json::to_value(&w).unwrap(), json!({ "code": "viewBrokenBefore", "message": "It failed before." }));
+    assert_eq!(serde_json::to_value(&w).unwrap(), json!({ "code": "columnRenamed", "message": "It was renamed." }));
 
     // A running transfer's `step`, and `cancellable` false only while committing.
     let mut s = m4_session(false);
