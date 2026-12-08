@@ -150,7 +150,8 @@ impl RowsIn {
     }
 
     /// The bytes of [`BYTES_IN_FLIGHT`] the waiting messages hold.
-    pub fn bytes_waiting(&self) -> usize {
+    #[cfg(test)]
+    fn bytes_waiting(&self) -> usize {
         BYTES_IN_FLIGHT.saturating_sub(self.bytes.available_permits())
     }
 }

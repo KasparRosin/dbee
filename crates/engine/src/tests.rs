@@ -1240,15 +1240,13 @@ fn open_database_is_registered_and_needs_a_connection() {
     let spec = cmd::find("connection.openDatabase").unwrap();
     assert!(!spec.journal && !spec.undoable, "neither journaled nor undoable");
     assert_eq!((info.enabled, info.disabled_reason.as_deref()), (false, Some(cmd::NOT_CONNECTED)));
-    // Connected, read-only or not, it is on: its params are read, then the open starts.
+    // Connected, read-only or not, it is on, and its params are read.
     for read_only in [false, true] {
         let mut s = m4_session(read_only);
         assert_eq!(s.enabled("connection.openDatabase"), Ok(()));
         for params in [json!({}), json!({ "database": "" }), json!({ "database": 7 }), json!({ "database": "x", "force": "yes" })] {
             assert!(matches!(s.execute("connection.openDatabase", params.clone()), Err(EngineError::BadParams { .. })), "{params}");
         }
-        let o = s.execute("connection.openDatabase", json!({ "database": "shop_new", "force": true }));
-        assert!(!matches!(&o, Err(EngineError::Disabled { why, .. }) if why == cmd::COMES_LATER), "{o:?}");
     }
 }
 
@@ -1317,9 +1315,9 @@ fn database_error_data_shapes() {
     let failed = ToolFailed {
         tool: "psql".into(),
         exit: Some(3),
-        first_line: "ERROR: unrecognized configuration parameter".into(),
-        known: Some(Cause::OlderTarget),
-        object: Some("transaction_timeout".into()),
+        first_line: "ERROR: role \"shop_owner\" does not exist".into(),
+        known: Some(Cause::RoleMissing),
+        object: Some("shop_owner".into()),
         versions: Some(versions.clone()),
     };
     let made_by = MadeBy { tool: "pg_dump".into(), version: Some("18.7".into()) };
@@ -1329,7 +1327,7 @@ fn database_error_data_shapes() {
         (
             DatabaseError::ToolFailed(failed.clone()),
             "toolFailed",
-            json!({ "tool": "psql", "exit": 3, "firstLine": failed.first_line, "known": "olderTarget", "object": "transaction_timeout",
+            json!({ "tool": "psql", "exit": 3, "firstLine": failed.first_line, "known": "roleMissing", "object": "shop_owner",
                     "versions": { "file": "PostgreSQL 18", "server": "PostgreSQL 14" } }),
         ),
         (
@@ -1630,7 +1628,6 @@ fn known_causes_serialize_as_before() {
         (Cause::ArchiveTooNew, "archiveTooNew"),
         (Cause::AuthPlugin, "authPlugin"),
         (Cause::Deadlock, "deadlock"),
-        (Cause::OlderTarget, "olderTarget"),
         (Cause::PasswordWrong, "passwordWrong"),
         (Cause::DatabaseMissing, "databaseMissing"),
     ] {

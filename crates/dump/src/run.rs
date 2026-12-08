@@ -136,10 +136,6 @@ pub enum Cause {
     PasswordWrong,
     /// The database to dump is not there (`object`: its name).
     DatabaseMissing,
-    /// The target server is older than the file's and refused something only newer servers know
-    /// (`object`: the setting or the feature). Never from [`classify`]: the importer knows it
-    /// from the versions.
-    OlderTarget,
 }
 
 /// A cause and what it is about (`toolFailed.object`: the role, the definer, the table, the

@@ -223,14 +223,6 @@ pub fn writable(s: &Session) -> Result<(), String> {
     }
 }
 
-/// Why an M4 command whose work is not built yet refuses to run (its card brings it).
-pub const COMES_LATER: &str = "comes later in M4";
-
-/// The `Disabled` error of [`COMES_LATER`].
-pub(crate) fn comes_later() -> EngineError {
-    disabled(COMES_LATER)
-}
-
 /// The `dialog` param: menu-style invocation, which opens the command's dialog and
 /// does nothing else.
 pub(crate) fn dialog_param(params: &Json) -> Result<bool, EngineError> {
