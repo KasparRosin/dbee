@@ -217,8 +217,9 @@ impl<W: Write> Lines<'_, W> {
             }
             self.line.extend_from_slice(part);
             if end.is_some() {
+                // A line longer than any of those left out is none of them, however it came.
                 let line = std::mem::take(&mut self.line);
-                self.end(&line, true)?;
+                self.end(&line, line.len() <= LINE_MAX)?;
             } else if self.line.len() > LINE_MAX {
                 let line = std::mem::take(&mut self.line);
                 self.end(&line, false)?;
