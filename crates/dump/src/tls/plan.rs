@@ -92,10 +92,8 @@ pub enum ToolTls {
     My(MyTls),
 }
 
-/// libpq's TLS parameters.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LibpqTls {
-    /// libpq's `sslmode` value.
     pub sslmode: &'static str,
     pub root: Root,
     /// libpq 16 or newer: `sslcertmode=disable` is given too.
