@@ -618,13 +618,13 @@ fn bad_name(msg: impl Into<String>) -> EngineError {
 
 /// `failed` as a database import answers it when its new database `name` could not be dropped
 /// afterwards, on every engine and for every error: its code (a cancel's too), what failed without
-/// the words that nothing was written, changed or imported, then that the database is still on
+/// the words that nothing was written or changed, then that the database is still on
 /// the server; `leftDatabase` in its data.
 fn left_behind(failed: crate::transfers::Failed, name: &str) -> crate::transfers::Failed {
     let (error, tool) = *failed.0;
     let (code, said, mut data) = (error.code(), error.to_string(), error.data());
     let said = said.trim_end().trim_end_matches('.');
-    let said = ["; nothing was written or changed", "; nothing was imported"].iter().find_map(|end| said.strip_suffix(end)).unwrap_or(said);
+    let said = said.strip_suffix("; nothing was written or changed").unwrap_or(said);
     let message = format!(
         "{said}. The new database {name} could not be dropped afterwards and is still on the server, with whatever had loaded into it: look at it, then drop it."
     );
