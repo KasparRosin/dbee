@@ -139,13 +139,17 @@ fn inspect_each_kind() {
     }
 
     // SQLite: dbee's own export, a copy of the database file, and the sqlite3 shell's `.dump`. The
-    // copy is no text a known tool made.
+    // copy is a SQLite database file, known by its first bytes, plain or gzipped; it fits SQLite.
     let t = target(Kind::Sqlite);
     let mut s = connected_to(&t);
     let own = file(&s, "seed.sqlite");
     export(&mut s, &own, json!({}));
     let f = both(&mut s, &own);
-    assert_eq!((f["kind"].clone(), f["madeBy"].clone(), f["complete"].clone()), (json!("sql"), Json::Null, Json::Null), "{f}");
+    assert_eq!(
+        (&f["kind"], &f["source"]["engine"], &f["complete"], &f["madeBy"], &f["fits"], &f["tool"]),
+        (&json!("sqliteDatabase"), &json!("SQLite"), &Json::Null, &Json::Null, &json!(true), &Json::Null),
+        "{f}"
+    );
     let sqlite3 = require_tool!(dbee_testkit::on_path("sqlite3"), "sqlite3");
     let shell = file(&s, "shell.sql");
     let out = Command::new(sqlite3).arg("-readonly").arg(t.file().unwrap()).arg(".dump").output().unwrap();
