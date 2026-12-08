@@ -1628,9 +1628,11 @@ fn from_dropdown(
     let used_by = |i: usize| said.from.iter().filter(|o| o.table != f.table && o.index == Some(i)).map(|o| o.table.clone()).collect::<Vec<_>>();
     let shown = ui
         .add_enabled_ui(!busy, |ui| {
-            Dropdown::new(("import-from", id.0, f.table.as_str()), &f.words).muted(f.index.is_none()).error(f.needs_value || f.twice_in_file).list_height(320.0).show(
-                ui,
-                |ui| {
+            Dropdown::new(("import-from", id.0, f.table.as_str()), &f.words)
+                .muted(f.index.is_none())
+                .error(f.needs_value || f.twice_in_file)
+                .list_height(320.0)
+                .show(ui, |ui| {
                     for fc in &draft.file_columns {
                         let others = used_by(fc.index);
                         let mut words = fc.name.clone();
@@ -1655,8 +1657,7 @@ fn from_dropdown(
                         chosen = Some(None);
                         ui.close();
                     }
-                },
-            )
+                })
         })
         .inner;
     // Named for the table column it feeds, not only the file column it shows.

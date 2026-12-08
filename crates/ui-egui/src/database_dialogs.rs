@@ -1273,7 +1273,8 @@ mod tests {
         let chosen = json!({ "tool": "pg_restore and psql", "version": "18.7", "path": "/usr/lib/postgresql/18/bin/pg_restore", "picked": false });
         let t = Tool::Known(json!({ "needs": { "tool": "pg_restore and psql", "atLeast": "18" }, "chosen": chosen, "found": [] }));
         let line = tool_says(&t, "pg_restore", "").line.map(|(w, _)| w);
-        let runs = Words::from("Runs ").name("pg_restore").plain(" and ").name("psql").plain(" 18.7 (").name("/usr/lib/postgresql/18/bin").plain(").");
+        let runs =
+            Words::from("Runs ").name("pg_restore").plain(" and ").name("psql").plain(" 18.7 (").name("/usr/lib/postgresql/18/bin").plain(").");
         assert_eq!(line, Some(runs));
     }
 

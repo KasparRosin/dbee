@@ -581,7 +581,9 @@ fn database_failure(code: &str, data: &Json, message: &str, database: &str, side
                 _ => failed_with(database, text("firstLine").unwrap_or(message.trim()), side, &tail),
             }
         }
-        "server" if matches!(side, Side::Import { .. }) => Words::default().name(file).plain(format!(" failed: {}.", message_of(data, message))).and(&tail),
+        "server" if matches!(side, Side::Import { .. }) => {
+            Words::default().name(file).plain(format!(" failed: {}.", message_of(data, message))).and(&tail)
+        }
         "dumpRefused" => {
             let why = data["why"]["message"].as_str().unwrap_or(message).trim().trim_end_matches('.');
             let what = data["whatToDo"]["message"].as_str().map(|w| format!(" {}", w.trim())).unwrap_or_default();
