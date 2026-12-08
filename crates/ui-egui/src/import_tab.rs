@@ -39,7 +39,7 @@
 //! first column the engine says can't be made as it is (value `{code, message}`), and
 //! `newtable-key-id`, `newtable-include-id` for dbee's added key.
 
-use dbee_engine::cmd::import::{DateOrder, Decimal, EncodingFound, FileFormat, ImportDraft, ImportInto, NewColumn, NewTable};
+use dbee_engine::cmd::import::{DateOrder, Decimal, EncodingFound, FileFormat, ImportDraft, ImportInto, ImportTab, NewColumn, NewTable};
 use dbee_engine::transfers::TransferFrom;
 use dbee_engine::{ConnectionId, EngineError, Json, Tab, TabId};
 use egui::{Align, Layout, Rect, ScrollArea, Sense, UiBuilder, pos2, vec2};
@@ -485,18 +485,7 @@ pub(crate) fn show(app: &mut DbeeApp, ui: &mut egui::Ui, id: TabId) -> bool {
             page.file = tilde(&d.path.display().to_string());
         }
         // CHOOSE's answer.
-        let mut picked = false;
-        if let Some(answer) = page.ticket.and_then(|t| view.pick.take(t)) {
-            page.ticket = None;
-            match answer {
-                Answer::Picked(path) => {
-                    page.file = tilde(&path.display().to_string());
-                    page.file_error = None;
-                    picked = true;
-                }
-                other => page.file_error = picker::said(&other).map(str::to_owned),
-            }
-        }
+        let picked = choose_answer(page, &mut view.pick);
         let busy = tab.previewing.is_some();
         // FILE's file could not be read: what the page still shows is another file's, so its
         // rows are dimmed and its facts are not said beside FILE.
@@ -511,64 +500,7 @@ pub(crate) fn show(app: &mut DbeeApp, ui: &mut egui::Ui, id: TabId) -> bool {
             _ => Run::of(transfer),
         };
         let mut said = tab.draft.as_deref().map(said);
-        // A new table: TABLE and each NAME start as the draft says, then as typed.
-        if let Some(d) = tab.draft.as_deref()
-            && page.named_for.as_ref() != Some(&d.path)
-        {
-            page.named_for = Some(d.path.clone());
-            page.table = None;
-            page.names.clear();
-        }
-        if let Some(nt) = tab.draft.as_ref().and_then(|d| d.new_table.as_ref())
-            && !nt.columns.iter().map(|c| &c.from).eq(page.names_from.iter())
-        {
-            page.names_from = nt.columns.iter().map(|c| c.from.clone()).collect();
-            page.names.clear();
-        }
-        if let Some(nt) = tab.draft.as_ref().and_then(|d| d.new_table.as_ref()) {
-            let table = page.table.get_or_insert_with(|| nt.name.clone());
-            if table.trim().is_empty()
-                && let Some(s) = said.as_mut()
-                && s.off.is_none()
-            {
-                s.off = Some("A name can't be empty.".to_owned());
-            }
-            if page.names.len() != nt.columns.len() {
-                page.names = nt.columns.iter().map(|c| c.name.clone()).collect();
-            }
-            // An included column whose NAME is empty: the field's error, and IMPORT off.
-            if page.names.iter().zip(&nt.columns).any(|(name, c)| c.include && name.trim().is_empty())
-                && let Some(s) = said.as_mut()
-                && s.off.is_none()
-            {
-                s.off = Some("A column name can't be empty.".to_owned());
-            }
-        }
-        // The file read again after an import found it changed: when it names its columns as
-        // before, in the same order, the matching that import was sent with is asked for again;
-        // else the band says that its columns were matched afresh.
-        if let Some(d) = tab.draft.as_deref()
-            && let Some((_, header, columns)) = page.rematch.take_if(|(seq, ..)| d.seq != *seq)
-        {
-            if d.file_columns.iter().map(|c| &c.name).eq(header.iter()) {
-                let mut p = read_as(d);
-                p["tab"] = json!(id.0);
-                p["path"] = json!(d.path);
-                p["columns"] = columns;
-                asked.push(Asked::Rematch(p));
-            } else {
-                let heading = page.failed.as_ref().map_or(IMPORT_FAILED, |f| f.0);
-                page.failed = Some((heading, MATCHED_AGAIN.to_owned()));
-            }
-        }
-        // FILE names a file the draft is not of (typed, or its read refused): IMPORT would send
-        // the draft's file, so it waits for FILE's file to be read.
-        if let (Some(d), Some(s)) = (tab.draft.as_deref(), said.as_mut())
-            && crate::export_dialog::untilde(page.file.trim()) != d.path
-            && s.off.is_none()
-        {
-            s.off = Some(page.file_error.clone().unwrap_or_else(|| "Press Enter to read the file named in FILE.".to_owned()));
-        }
+        follow_draft(page, &tab, id, &mut said, &mut asked);
         let t = theme::tokens(&ctx);
         let body = ui.available_rect_before_wrap();
         let mut ui = ui.new_child(UiBuilder::new().id_salt(("dbee-import", id.0)).max_rect(body).layout(Layout::top_down(Align::Min)));
@@ -619,68 +551,7 @@ pub(crate) fn show(app: &mut DbeeApp, ui: &mut egui::Ui, id: TabId) -> bool {
             ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
             let start = ui.cursor().top();
             // ---- the file bar
-            let mut choose = false;
-            let mut enter = false;
-            bar(ui, BAR_H, |ui| {
-                if running {
-                    ui.disable();
-                }
-                ui.label(Text::Label.rich("File").color(t.text_muted));
-                ui.add_space(LABEL_GAP);
-                // While the preview is read again the fact says so; the draft's facts come back with it.
-                let facts = said.as_ref().filter(|_| !stale).map(|s| if busy { "Reading…" } else { s.facts.as_str() });
-                let facts_w = |f: &str| ui.painter().layout_job(Text::Label.job(f, t.text_muted)).size().x + PAIR_GAP;
-                let room = ui.available_width() - BoxButton::outline("Choose").width(ui) - BUTTON_GAP;
-                // The facts stand beside FILE while FILE keeps its least width; a narrower page
-                // leaves them out: ROWS and the grid say them.
-                let facts = facts.filter(|f| room - facts_w(f) >= FILE_LEAST_W);
-                let w = (room - facts.map_or(0.0, facts_w)).max(FILE_LEAST_W);
-                let r =
-                    ui.add(Input::data(&mut page.file).error(page.file_error.is_some()).desired_width(w).id(egui::Id::new(("import-file", id.0))));
-                tags.tag_value("import-file", &r, page.file.as_str());
-                // A new page starts on FILE. Not in a frame with a press: egui gives the keyboard
-                // up there for the click elsewhere.
-                if !page.focused && !ui.input(|i| i.pointer.any_pressed() || i.pointer.any_click()) {
-                    page.focused = true;
-                    if page.file.is_empty() {
-                        r.request_focus();
-                    }
-                }
-                enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                ui.add_space(BUTTON_GAP);
-                let c = ui.add(BoxButton::outline("Choose"));
-                tags.tag("import-choose", &c);
-                choose = c.clicked();
-                if let Some(f) = facts {
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let r = ui.label(Text::Label.rich(f).color(t.text_muted));
-                        tags.tag_value("import-facts", &r, f);
-                    });
-                }
-            });
-            if choose {
-                let ask = Ask {
-                    title: "Import from",
-                    wanted: Wanted::Open,
-                    dir: None,
-                    filters: vec![("CSV, JSON, JSON Lines".to_owned(), &["csv", "tsv", "txt", "json", "jsonl", "ndjson"])],
-                };
-                match picker::open(&mut view.pick, ask, &ctx) {
-                    Ok(ticket) => page.ticket = Some(ticket),
-                    Err(words) => page.file_error = Some(words),
-                }
-            }
-            if let Some(e) = &page.file_error {
-                bar(ui, ROW_H, |ui| {
-                    let r = ui.label(Text::Small.rich(e.as_str()).color(t.danger));
-                    tags.tag_value("import-file-error", &r, e.as_str());
-                });
-            }
-            // A file named (typed and Enter, or picked) is read.
-            let path = crate::export_dialog::untilde(page.file.trim());
-            if (enter || picked) && !page.file.trim().is_empty() {
-                asked.push(Asked::Preview(json!({ "tab": id.0, "path": path })));
-            }
+            file_part(ui, id, page, &mut view.pick, said.as_ref(), (stale, busy, running, picked), tags, &mut asked);
             let (Some(draft), Some(said)) = (tab.draft.as_deref(), said.as_ref()) else {
                 // Nothing read yet.
                 bar(ui, BAR_H, |ui| {
@@ -691,95 +562,13 @@ pub(crate) fn show(app: &mut DbeeApp, ui: &mut egui::Ui, id: TabId) -> bool {
                 return;
             };
             // ---- the read-as row: its pairs go on as many lines as the page's width needs
-            let pairs: Vec<ReadAs> = READ_AS
-                .into_iter()
-                .filter(|p| draft.format == FileFormat::Csv || *p != ReadAs::Delimiter)
-                .filter(|p| *p != ReadAs::Encoding || shows_encoding(&draft.encoding))
-                .collect();
-            let widths: Vec<f32> =
-                pairs.iter().map(|p| ui.painter().layout_job(Text::Label.job(p.label(), t.text_muted)).size().x + LABEL_GAP + p.width()).collect();
-            for line in read_as_lines(&widths, ui.available_width() - 2.0 * FILTER_BAR_PAD_X) {
-                bar(ui, BAR_H, |ui| {
-                    ui.add_enabled_ui(!busy && !running, |ui| {
-                        for (n, pair) in line.iter().filter_map(|&i| pairs.get(i)).enumerate() {
-                            if n > 0 {
-                                ui.add_space(PAIR_GAP);
-                            }
-                            ui.label(Text::Label.rich(pair.label()).color(t.text_muted));
-                            ui.add_space(LABEL_GAP);
-                            if let Some(p) = read_as_pair(ui, id, *pair, draft, tags) {
-                                let mut params = base(draft, said);
-                                // Another delimiter or encoding may split or name the file's
-                                // columns otherwise: they are matched, or suggested, again.
-                                if matches!(pair, ReadAs::Delimiter | ReadAs::Encoding) {
-                                    match_again(&mut params);
-                                }
-                                params[pair.param()] = json!(p);
-                                asked.push(Asked::Preview(params));
-                            }
-                        }
-                    });
-                });
-            }
+            read_as_row(ui, id, draft, said, &base, (busy, running), tags, &mut asked);
             // ---- a new table: its name row and its COLUMNS, under the read-as row
             if let Some(nt) = &draft.new_table {
                 new_table_part(ui, id, draft, nt, page, busy || running, tags, &mut asked);
             }
             // ---- the note line, MATCH BY NAME at its right
-            if said.note.is_some() || said.match_by_name || key_why.is_some() || off_why.is_some() {
-                bar(ui, BAR_H, |ui| {
-                    let by_name_w = if said.match_by_name { TextButton::new("Match by name").width(ui) + PAIR_GAP } else { 0.0 };
-                    if let Some((line, danger)) = &said.note {
-                        let colour = if *danger { t.danger } else { t.text_muted };
-                        let words = line_words(line);
-                        let r = ui
-                            .scope(|ui| {
-                                ui.set_max_width((ui.available_width() - by_name_w).max(0.0));
-                                ui.add(egui::Label::new(words.small_job(colour)).wrap())
-                            })
-                            .inner;
-                        tags.tag_value("import-note", &r, line.as_str());
-                    }
-                    if let Some(why) = key_why {
-                        if said.note.is_some() {
-                            ui.add_space(PAIR_GAP);
-                        }
-                        let r = ui
-                            .scope(|ui| {
-                                ui.set_max_width((ui.available_width() - by_name_w).max(0.0));
-                                ui.add(egui::Label::new(Text::Small.rich(why).color(t.text_muted)).wrap())
-                            })
-                            .inner;
-                        tags.tag_value("import-why", &r, why);
-                    }
-                    if let Some(why) = &off_why {
-                        if said.note.is_some() || key_why.is_some() {
-                            ui.add_space(PAIR_GAP);
-                        }
-                        let r = ui
-                            .scope(|ui| {
-                                ui.set_max_width((ui.available_width() - by_name_w).max(0.0));
-                                ui.add(egui::Label::new(Text::Small.rich(why.as_str()).color(t.text_muted)).wrap())
-                            })
-                            .inner;
-                        tags.tag_value("import-off", &r, why.as_str());
-                    }
-                    if said.match_by_name {
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let r = ui.add_enabled(!busy && !running, TextButton::new("Match by name"));
-                            tags.tag("import-match-by-name", &r);
-                            if r.clicked() {
-                                let mut p = read_as(draft);
-                                p["tab"] = json!(id.0);
-                                p["path"] = json!(draft.path);
-                                let list: Vec<Json> = draft.by_name.iter().map(|m| json!({ "table": m.table, "from": m.from })).collect();
-                                p["columns"] = Json::Array(list);
-                                asked.push(Asked::Preview(p));
-                            }
-                        });
-                    }
-                });
-            }
+            note_line(ui, id, draft, said, (key_why, off_why.as_deref()), (busy, running), tags, &mut asked);
             // ---- the band: the last run's failure, else what the preview found
             let failed = page.failed.as_ref().map(|(heading, m)| ((*heading).to_owned(), m.clone()));
             if let Some((heading, message)) = failed.as_ref().or(said.band.as_ref()) {
@@ -810,6 +599,287 @@ pub(crate) fn show(app: &mut DbeeApp, ui: &mut egui::Ui, id: TabId) -> bool {
             bottom_bar(&mut bottom, page, said, (busy, &run), tags, &mut asked, run_params);
         }
     }
+    act(app, id, &tab, asked);
+    false
+}
+
+/// CHOOSE's answer, once it is in: the file picked goes into FILE (`true`), or what the picker
+/// said in its place stands under it.
+fn choose_answer(page: &mut Page, pick: &mut picker::Pickers) -> bool {
+    let mut picked = false;
+    if let Some(answer) = page.ticket.and_then(|t| pick.take(t)) {
+        page.ticket = None;
+        match answer {
+            Answer::Picked(path) => {
+                page.file = tilde(&path.display().to_string());
+                page.file_error = None;
+                picked = true;
+            }
+            other => page.file_error = picker::said(&other).map(str::to_owned),
+        }
+    }
+    picked
+}
+
+/// The page's state as the tab's draft has it: a new table's TABLE and NAMEs, the matching an
+/// import was sent with asked for again for a file read again, and IMPORT off while FILE names
+/// another file than the draft's.
+fn follow_draft(page: &mut Page, tab: &ImportTab, id: TabId, said: &mut Option<Said>, asked: &mut Vec<Asked>) {
+    // A new table: TABLE and each NAME start as the draft says, then as typed.
+    if let Some(d) = tab.draft.as_deref()
+        && page.named_for.as_ref() != Some(&d.path)
+    {
+        page.named_for = Some(d.path.clone());
+        page.table = None;
+        page.names.clear();
+    }
+    if let Some(nt) = tab.draft.as_ref().and_then(|d| d.new_table.as_ref())
+        && !nt.columns.iter().map(|c| &c.from).eq(page.names_from.iter())
+    {
+        page.names_from = nt.columns.iter().map(|c| c.from.clone()).collect();
+        page.names.clear();
+    }
+    if let Some(nt) = tab.draft.as_ref().and_then(|d| d.new_table.as_ref()) {
+        let table = page.table.get_or_insert_with(|| nt.name.clone());
+        if table.trim().is_empty()
+            && let Some(s) = said.as_mut()
+            && s.off.is_none()
+        {
+            s.off = Some("A name can't be empty.".to_owned());
+        }
+        if page.names.len() != nt.columns.len() {
+            page.names = nt.columns.iter().map(|c| c.name.clone()).collect();
+        }
+        // An included column whose NAME is empty: the field's error, and IMPORT off.
+        if page.names.iter().zip(&nt.columns).any(|(name, c)| c.include && name.trim().is_empty())
+            && let Some(s) = said.as_mut()
+            && s.off.is_none()
+        {
+            s.off = Some("A column name can't be empty.".to_owned());
+        }
+    }
+    // The file read again after an import found it changed: when it names its columns as
+    // before, in the same order, the matching that import was sent with is asked for again;
+    // else the band says that its columns were matched afresh.
+    if let Some(d) = tab.draft.as_deref()
+        && let Some((_, header, columns)) = page.rematch.take_if(|(seq, ..)| d.seq != *seq)
+    {
+        if d.file_columns.iter().map(|c| &c.name).eq(header.iter()) {
+            let mut p = read_as(d);
+            p["tab"] = json!(id.0);
+            p["path"] = json!(d.path);
+            p["columns"] = columns;
+            asked.push(Asked::Rematch(p));
+        } else {
+            let heading = page.failed.as_ref().map_or(IMPORT_FAILED, |f| f.0);
+            page.failed = Some((heading, MATCHED_AGAIN.to_owned()));
+        }
+    }
+    // FILE names a file the draft is not of (typed, or its read refused): IMPORT would send
+    // the draft's file, so it waits for FILE's file to be read.
+    if let (Some(d), Some(s)) = (tab.draft.as_deref(), said.as_mut())
+        && crate::export_dialog::untilde(page.file.trim()) != d.path
+        && s.off.is_none()
+    {
+        s.off = Some(page.file_error.clone().unwrap_or_else(|| "Press Enter to read the file named in FILE.".to_owned()));
+    }
+}
+
+/// The file bar: FILE, CHOOSE and the file's facts (`said`'s, unless `stale`; `Reading…` while
+/// `busy`), off while `running`; under it FILE's error. A file named (typed and Enter, or
+/// `picked`) is asked to be read.
+fn file_part(
+    ui: &mut egui::Ui,
+    id: TabId,
+    page: &mut Page,
+    pick: &mut picker::Pickers,
+    said: Option<&Said>,
+    (stale, busy, running, picked): (bool, bool, bool, bool),
+    tags: &mut Tags,
+    asked: &mut Vec<Asked>,
+) {
+    let t = theme::tokens(ui.ctx());
+    let mut choose = false;
+    let mut enter = false;
+    bar(ui, BAR_H, |ui| {
+        if running {
+            ui.disable();
+        }
+        ui.label(Text::Label.rich("File").color(t.text_muted));
+        ui.add_space(LABEL_GAP);
+        // While the preview is read again the fact says so; the draft's facts come back with it.
+        let facts = said.filter(|_| !stale).map(|s| if busy { "Reading…" } else { s.facts.as_str() });
+        let facts_w = |f: &str| ui.painter().layout_job(Text::Label.job(f, t.text_muted)).size().x + PAIR_GAP;
+        let room = ui.available_width() - BoxButton::outline("Choose").width(ui) - BUTTON_GAP;
+        // The facts stand beside FILE while FILE keeps its least width; a narrower page
+        // leaves them out: ROWS and the grid say them.
+        let facts = facts.filter(|f| room - facts_w(f) >= FILE_LEAST_W);
+        let w = (room - facts.map_or(0.0, facts_w)).max(FILE_LEAST_W);
+        let r =
+            ui.add(Input::data(&mut page.file).error(page.file_error.is_some()).desired_width(w).id(egui::Id::new(("import-file", id.0))));
+        tags.tag_value("import-file", &r, page.file.as_str());
+        // A new page starts on FILE. Not in a frame with a press: egui gives the keyboard
+        // up there for the click elsewhere.
+        if !page.focused && !ui.input(|i| i.pointer.any_pressed() || i.pointer.any_click()) {
+            page.focused = true;
+            if page.file.is_empty() {
+                r.request_focus();
+            }
+        }
+        enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        ui.add_space(BUTTON_GAP);
+        let c = ui.add(BoxButton::outline("Choose"));
+        tags.tag("import-choose", &c);
+        choose = c.clicked();
+        if let Some(f) = facts {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let r = ui.label(Text::Label.rich(f).color(t.text_muted));
+                tags.tag_value("import-facts", &r, f);
+            });
+        }
+    });
+    if choose {
+        let ask = Ask {
+            title: "Import from",
+            wanted: Wanted::Open,
+            dir: None,
+            filters: vec![("CSV, JSON, JSON Lines".to_owned(), &["csv", "tsv", "txt", "json", "jsonl", "ndjson"])],
+        };
+        match picker::open(pick, ask, ui.ctx()) {
+            Ok(ticket) => page.ticket = Some(ticket),
+            Err(words) => page.file_error = Some(words),
+        }
+    }
+    if let Some(e) = &page.file_error {
+        bar(ui, ROW_H, |ui| {
+            let r = ui.label(Text::Small.rich(e.as_str()).color(t.danger));
+            tags.tag_value("import-file-error", &r, e.as_str());
+        });
+    }
+    // A file named (typed and Enter, or picked) is read.
+    let path = crate::export_dialog::untilde(page.file.trim());
+    if (enter || picked) && !page.file.trim().is_empty() {
+        asked.push(Asked::Preview(json!({ "tab": id.0, "path": path })));
+    }
+}
+
+/// The read-as row: its pairs go on as many lines as the page's width needs; a change previews
+/// the file again with `base`'s params and the pair's.
+fn read_as_row(
+    ui: &mut egui::Ui,
+    id: TabId,
+    draft: &ImportDraft,
+    said: &Said,
+    base: &impl Fn(&ImportDraft, &Said) -> Json,
+    (busy, running): (bool, bool),
+    tags: &mut Tags,
+    asked: &mut Vec<Asked>,
+) {
+    let t = theme::tokens(ui.ctx());
+    let pairs: Vec<ReadAs> = READ_AS
+        .into_iter()
+        .filter(|p| draft.format == FileFormat::Csv || *p != ReadAs::Delimiter)
+        .filter(|p| *p != ReadAs::Encoding || shows_encoding(&draft.encoding))
+        .collect();
+    let widths: Vec<f32> =
+        pairs.iter().map(|p| ui.painter().layout_job(Text::Label.job(p.label(), t.text_muted)).size().x + LABEL_GAP + p.width()).collect();
+    for line in read_as_lines(&widths, ui.available_width() - 2.0 * FILTER_BAR_PAD_X) {
+        bar(ui, BAR_H, |ui| {
+            ui.add_enabled_ui(!busy && !running, |ui| {
+                for (n, pair) in line.iter().filter_map(|&i| pairs.get(i)).enumerate() {
+                    if n > 0 {
+                        ui.add_space(PAIR_GAP);
+                    }
+                    ui.label(Text::Label.rich(pair.label()).color(t.text_muted));
+                    ui.add_space(LABEL_GAP);
+                    if let Some(p) = read_as_pair(ui, id, *pair, draft, tags) {
+                        let mut params = base(draft, said);
+                        // Another delimiter or encoding may split or name the file's
+                        // columns otherwise: they are matched, or suggested, again.
+                        if matches!(pair, ReadAs::Delimiter | ReadAs::Encoding) {
+                            match_again(&mut params);
+                        }
+                        params[pair.param()] = json!(p);
+                        asked.push(Asked::Preview(params));
+                    }
+                }
+            });
+        });
+    }
+}
+
+/// The note line, MATCH BY NAME at its right: the draft's note, why IMPORT waits for the
+/// same-key answer (`key_why`), and why it is off when nothing else on the page says it
+/// (`off_why`).
+fn note_line(
+    ui: &mut egui::Ui,
+    id: TabId,
+    draft: &ImportDraft,
+    said: &Said,
+    (key_why, off_why): (Option<&str>, Option<&str>),
+    (busy, running): (bool, bool),
+    tags: &mut Tags,
+    asked: &mut Vec<Asked>,
+) {
+    let t = theme::tokens(ui.ctx());
+    if said.note.is_some() || said.match_by_name || key_why.is_some() || off_why.is_some() {
+        bar(ui, BAR_H, |ui| {
+            let by_name_w = if said.match_by_name { TextButton::new("Match by name").width(ui) + PAIR_GAP } else { 0.0 };
+            if let Some((line, danger)) = &said.note {
+                let colour = if *danger { t.danger } else { t.text_muted };
+                let words = line_words(line);
+                let r = ui
+                    .scope(|ui| {
+                        ui.set_max_width((ui.available_width() - by_name_w).max(0.0));
+                        ui.add(egui::Label::new(words.small_job(colour)).wrap())
+                    })
+                    .inner;
+                tags.tag_value("import-note", &r, line.as_str());
+            }
+            if let Some(why) = key_why {
+                if said.note.is_some() {
+                    ui.add_space(PAIR_GAP);
+                }
+                let r = ui
+                    .scope(|ui| {
+                        ui.set_max_width((ui.available_width() - by_name_w).max(0.0));
+                        ui.add(egui::Label::new(Text::Small.rich(why).color(t.text_muted)).wrap())
+                    })
+                    .inner;
+                tags.tag_value("import-why", &r, why);
+            }
+            if let Some(why) = off_why {
+                if said.note.is_some() || key_why.is_some() {
+                    ui.add_space(PAIR_GAP);
+                }
+                let r = ui
+                    .scope(|ui| {
+                        ui.set_max_width((ui.available_width() - by_name_w).max(0.0));
+                        ui.add(egui::Label::new(Text::Small.rich(why).color(t.text_muted)).wrap())
+                    })
+                    .inner;
+                tags.tag_value("import-off", &r, why);
+            }
+            if said.match_by_name {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let r = ui.add_enabled(!busy && !running, TextButton::new("Match by name"));
+                    tags.tag("import-match-by-name", &r);
+                    if r.clicked() {
+                        let mut p = read_as(draft);
+                        p["tab"] = json!(id.0);
+                        p["path"] = json!(draft.path);
+                        let list: Vec<Json> = draft.by_name.iter().map(|m| json!({ "table": m.table, "from": m.from })).collect();
+                        p["columns"] = Json::Array(list);
+                        asked.push(Asked::Preview(p));
+                    }
+                });
+            }
+        });
+    }
+}
+
+/// Runs what the page asked for this frame.
+fn act(app: &mut DbeeApp, id: TabId, tab: &ImportTab, asked: Vec<Asked>) {
     for a in asked {
         match a {
             Asked::Preview(params) => {
@@ -850,7 +920,6 @@ pub(crate) fn show(app: &mut DbeeApp, ui: &mut egui::Ui, id: TabId) -> bool {
             }
         }
     }
-    false
 }
 
 /// A bar `h` tall across the width, its contents left to right, `FILTER_BAR_PAD_X` in from the
