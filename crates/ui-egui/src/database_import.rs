@@ -459,6 +459,20 @@ pub(crate) fn file_error(facts: &Json) -> Option<(Words, Option<String>)> {
     None
 }
 
+/// Scrolls the body until the field just drawn (NAME, NEW FILE) and a little below it show.
+/// The view starts at the first of `tops`, the tops of the lines above the field, that is far
+/// enough down, so the body's top edge cuts none of them in half; the least scroll that shows
+/// the field when none is. The body's line spacing is 0, so the start lands on the top itself.
+fn scroll_to_name(ui: &egui::Ui, tops: &[f32]) {
+    let below = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(1.0, FIELD_GAP));
+    let view = ui.clip_rect();
+    let short = below.bottom() - view.bottom();
+    match tops.iter().find(|top| short > 0.0 && **top - view.top() >= short) {
+        Some(&top) => ui.scroll_to_rect(egui::Rect::from_min_size(egui::pos2(view.left(), top), egui::vec2(1.0, 1.0)), Some(egui::Align::Min)),
+        None => ui.scroll_to_rect(below, None),
+    }
+}
+
 /// Draws the dialog for `form` and acts on it.
 pub(crate) fn draw(ctx: &egui::Context, form: &mut ImportForm, pickers: &mut picker::Pickers, tags: &mut Tags) -> Act {
     if form.file.picked(pickers) {
@@ -494,6 +508,9 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut ImportForm, pickers: &mut pic
                 ui.add_space(DIALOG_BODY_GAP);
             }
             label(ui, "File", |_| {});
+            // The tops of the lines between FILE's label and NAME: where a scroll to NAME may
+            // start the view.
+            let mut tops = vec![ui.cursor().top()];
             // FILE's own error (a path, the picker), else what stops the file.
             let facts_error = form.facts.as_ref().and_then(file_error);
             let stops = form.unread.clone().map(|u| (Words::from(u), None)).or(facts_error);
@@ -526,15 +543,18 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut ImportForm, pickers: &mut pic
                     let line = fact_line(facts, runner.as_ref());
                     let r = ui.add(egui::Label::new(line.small_job(t.text_muted)).wrap());
                     tags.tag_value("dialog-file-facts", &r, line.to_string());
+                    tops.push(r.rect.top());
                     if let Some(older) = older_line(facts, &form.connection_name) {
                         let r = ui.add(egui::Label::new(older.small_job(t.text_muted)).wrap());
                         tags.tag_value("dialog-older-target", &r, older.to_string());
+                        tops.push(r.rect.top());
                     }
                     // Read before the main button: what runs the file, and with whose rights.
                     if let Some(trust) = runner.as_ref().and_then(|r| trust_line(facts, r, form.sqlite())) {
                         ui.add_space(FIELD_GAP);
                         let r = ui.add(egui::Label::new(trust.small_job(t.text)).wrap());
                         tags.tag_value("dialog-trust", &r, trust.to_string());
+                        tops.push(r.rect.top());
                     }
                 }
                 (None, None) if form.reading.is_some() => {
@@ -546,6 +566,7 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut ImportForm, pickers: &mut pic
                 _ => {}
             }
             ui.add_space(DIALOG_BODY_GAP);
+            tops.push(ui.cursor().top());
             if form.sqlite() {
                 label(ui, "New file", |_| {});
                 let row = form.target.row(ui, "dialog-target-file", tags);
@@ -569,7 +590,7 @@ pub(crate) fn draw(ctx: &egui::Context, form: &mut ImportForm, pickers: &mut pic
             // A file read that fits: NAME (NEW FILE) and a little below it come into view, unless
             // the tool, first in the body, stops the import.
             if std::mem::take(&mut form.to_name) && says.off.is_none() {
-                ui.scroll_to_rect(egui::Rect::from_min_size(ui.cursor().min, egui::vec2(1.0, FIELD_GAP)), None);
+                scroll_to_name(ui, &tops);
             }
             if !form.tables.is_empty() {
                 ui.add_space(DIALOG_BODY_GAP);
