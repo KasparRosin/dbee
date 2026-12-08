@@ -493,5 +493,5 @@ Significant decisions, newest last. Add an entry for every significant dependenc
 ## 2026-12-08: The repeated daylight-saving hour is written as the session shows it
 
 - **Decision:** a query result exported as SQL from MySQL or MariaDB writes each `TIMESTAMP` as the text the server printed in the tab's time zone, with no warning and no question, also when the zone repeats an hour as its clocks go back. The warning of 2026-12-06 is gone.
-- **Why:** the warning was code and wording for a rare case, and the repair it pointed at (run the query in a session in time zone `'+00:00'`) is the user's to choose.
+- **Why:** the warning and its question were code, tests and words for a case that arises only in the hour a zone repeats, and a user who needs every instant can run the query in a session in time zone `'+00:00'` and export again.
 - **What it costs:** in a zone with daylight saving, the two instants of the repeated hour print alike and the file loads both as one of them, with nothing said ([`gaps.md`](gaps.md) 90).
