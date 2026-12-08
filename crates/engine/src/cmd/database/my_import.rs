@@ -199,7 +199,8 @@ fn left_behind(mut failed: Failed, name: &str) -> Failed {
 /// Drops the new database of a failed load, first ending the sessions of `user` still in it. When
 /// the control connection fails at it (the server ended it meanwhile, which the client learns only
 /// when it next speaks), the two run again on a connection opened for it. Whether the database is
-/// gone.
+/// gone. Only a database the import made comes here: `CREATE DATABASE` fails on an existing name,
+/// and nothing is dropped then.
 async fn drop_new(name: &str, user: &str, browse: Arc<dyn Connection>, reconnect: SideConnect) -> bool {
     if !browse.is_closed() && end_and_drop(browse.as_ref(), name, user).await.is_ok() {
         return true;
@@ -425,8 +426,6 @@ fn plain_version(v: &str) -> &str {
     v.split('-').next().unwrap_or(v)
 }
 
-/// A database the import made is dropped here, never one that was there before: `CREATE
-/// DATABASE` fails on an existing name, and nothing is dropped then.
 #[cfg(test)]
 mod tests {
     use super::*;
