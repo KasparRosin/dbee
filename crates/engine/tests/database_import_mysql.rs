@@ -723,7 +723,12 @@ fn a_plain_sql_file_no_tool_made_runs_as_written() {
         std::fs::write(&path, text).unwrap();
         let done = imported(&mut s, &path, new);
         assert_eq!(done["database"], json!(new), "{}", server.name);
-        assert_eq!(dbee_testkit::mysql(server, &format!("SELECT id, name FROM `{new}`.items ORDER BY id")).unwrap(), "1\ta\n2\tb;c\n", "{}", server.name);
+        assert_eq!(
+            dbee_testkit::mysql(server, &format!("SELECT id, name FROM `{new}`.items ORDER BY id")).unwrap(),
+            "1\ta\n2\tb;c\n",
+            "{}",
+            server.name
+        );
         assert_eq!(dbee_testkit::mysql(server, &format!("SHOW TABLES FROM `{new}`")).unwrap(), "items\n", "{}", server.name);
         assert_eq!(dbee_testkit::mysql(server, &format!("SHOW TABLES FROM `{other}`")).unwrap(), "moved\n", "{}", server.name);
     }
@@ -759,8 +764,11 @@ fn client_commands_and_local_files_are_refused() {
         ];
         for line in &lines {
             let path = dir.join("hostile.sql");
-            std::fs::write(&path, mysqldump_file(&format!("CREATE TABLE t (i INT);\nSELECT 1;\n{line}\nCREATE TABLE `{other}`.after_line (i INT);\n")))
-                .unwrap();
+            std::fs::write(
+                &path,
+                mysqldump_file(&format!("CREATE TABLE t (i INT);\nSELECT 1;\n{line}\nCREATE TABLE `{other}`.after_line (i INT);\n")),
+            )
+            .unwrap();
             let before = ours(server);
             let e = import(&mut s, &path, new).unwrap_err();
             assert_eq!(e.code(), "toolFailed", "{name} [{line}]: {e} {}", e.data());
@@ -783,8 +791,11 @@ fn a_failure_half_way_drops_the_new_database() {
         let mut s = on(server);
         let (n, _made) = names(server, 1);
         let path = file(&s, "half.sql");
-        std::fs::write(&path, mysqldump_file("CREATE TABLE a (i INT);\nINSERT INTO a VALUES (1);\nSELECT * FROM nosuchtable;\nCREATE TABLE b (i INT);\n"))
-            .unwrap();
+        std::fs::write(
+            &path,
+            mysqldump_file("CREATE TABLE a (i INT);\nINSERT INTO a VALUES (1);\nSELECT * FROM nosuchtable;\nCREATE TABLE b (i INT);\n"),
+        )
+        .unwrap();
         let before = ours(server);
         let e = import(&mut s, &path, &n[0]).unwrap_err();
         assert_eq!(e.code(), "toolFailed", "{}: {e} {}", server.name, e.data());
@@ -884,7 +895,10 @@ fn with_stub_client(server: &'static Server, tools: PathBuf, mode: SslMode) -> (
 /// version or its help.
 fn runs_of(tools: &Path, name: &str) -> Vec<String> {
     let log = std::fs::read_to_string(tools.join("ran.log")).unwrap_or_default();
-    log.lines().filter(|l| l.split(' ').next().is_some_and(|p| p.ends_with(&format!("/{name}"))) && l.contains("--defaults-file=")).map(str::to_owned).collect()
+    log.lines()
+        .filter(|l| l.split(' ').next().is_some_and(|p| p.ends_with(&format!("/{name}"))) && l.contains("--defaults-file="))
+        .map(str::to_owned)
+        .collect()
 }
 
 /// A client whose help lacks the switches that turn its own commands off (`--commands` and
@@ -938,7 +952,10 @@ fn a_mariadb_client_is_asked_for_ssl_fp_by_its_help() {
                 assert_eq!(done["tool"]["tool"], "mariadb", "{done}");
                 let runs = runs_of(&tools, "mariadb");
                 assert_eq!(runs.len(), 1, "{runs:?}");
-                assert!(runs[0].contains(" --ssl-fp=") && runs[0].contains(" --sandbox ") && runs[0].contains(&format!("--database={}", n[0])), "{runs:?}");
+                assert!(
+                    runs[0].contains(" --ssl-fp=") && runs[0].contains(" --sandbox ") && runs[0].contains(&format!("--database={}", n[0])),
+                    "{runs:?}"
+                );
             }
             other => panic!("takes {takes}: {other:?}"),
         }

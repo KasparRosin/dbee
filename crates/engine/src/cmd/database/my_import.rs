@@ -392,7 +392,8 @@ fn client_failed(ended: &Ended, shown: String, versions: Option<Versions>) -> Fa
     if let Some(v) = &versions {
         message.push_str(&format!(" The file was made from {}; this server is {}.", v.file, v.server));
     }
-    let data = ToolFailed { tool: ended.tool.clone(), exit: ended.exit.code(), first_line, known, object: classified.and_then(|c| c.object), versions };
+    let data =
+        ToolFailed { tool: ended.tool.clone(), exit: ended.exit.code(), first_line, known, object: classified.and_then(|c| c.object), versions };
     Failed(Box::new((DatabaseError::ToolFailed(data).into_error(message), Some((shown, ended.lines.join("\n"), ended.dropped)))))
 }
 

@@ -93,8 +93,7 @@ pub enum FeedError {
 pub fn feed(path: &Path, gzip: bool, to: &mut impl Write, read: &AtomicU64) -> Result<(), FeedError> {
     let file = std::fs::File::open(path).map_err(FeedError::Read)?;
     let counted = Counted { inner: file, read };
-    let mut from: Box<dyn Read + '_> =
-        if gzip { Box::new(flate2::read::MultiGzDecoder::new(BufReader::new(counted))) } else { Box::new(counted) };
+    let mut from: Box<dyn Read + '_> = if gzip { Box::new(flate2::read::MultiGzDecoder::new(BufReader::new(counted))) } else { Box::new(counted) };
     let mut chunk = vec![0u8; 64 * 1024];
     loop {
         let n = match from.read(&mut chunk) {
