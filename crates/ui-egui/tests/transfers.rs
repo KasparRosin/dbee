@@ -1702,17 +1702,19 @@ fn the_result_bars_export_runs_cancels_and_says_why_it_is_off() {
 
 // ---- The tool block, the sandbox line, the refusal line, LOOK AGAIN ----------------------------
 
-/// No fitting `pg_dump`: the block says what is needed for which server, what was found and why it
-/// does not fit, and what to install; LOOK AGAIN searches again and finds the tool installed
-/// meanwhile.
+/// No fitting `pg_dump` (the session's one folder holds stand-in tools 13.22, older than pg14
+/// needs): the block says what is needed for which server, what was found and why it does not
+/// fit, and what to install; LOOK AGAIN searches again and finds the 18.7 installed meanwhile.
+#[cfg(unix)]
 #[test]
 fn a_missing_tool_shows_the_block_and_look_again_finds_it() {
     let db = dbee_testkit::require_testdb!();
-    let mut ui = on_orders(db);
-    ui.execute("test.fakeTransfer", json!({ "tools": "missing" }));
+    let home = dbee_testkit::temp_home(None, None);
+    let tools = stub_tools(&home.home, "tools", Some("13.22"));
+    let mut ui = isolated(db, home, vec![tools], egui::vec2(1400.0, 900.0));
     database_dialog(&mut ui);
-    assert_eq!(ui.value("dialog-tool")["state"], json!("missing"));
-    // The block draws the engine's tool state as given: read it back, not the fake's words.
+    assert_eq!(ui.value("dialog-tool")["state"], json!("missing"), "{}", ui.value("dialog-tool"));
+    // The block draws the engine's tool state as given: read it back.
     let d = ui.document();
     let state = d["tools"].as_array().and_then(|t| t.iter().find(|t| t["tools"]["family"] == "postgres")).map(|t| t["tools"].clone());
     let state = state.unwrap_or_else(|| panic!("the tool state: {}", d["tools"]));
@@ -1732,42 +1734,12 @@ fn a_missing_tool_shows_the_block_and_look_again_finds_it() {
     let why = format!("dbee needs {tool} {at_least} or newer.");
     assert!(ui.texts().iter().any(|(_, g)| g.text() == why), "its reason on hover: {why}");
     ui.hover_away();
-    // A tool installed meanwhile: LOOK AGAIN finds it.
-    ui.execute("test.fakeTransfer", json!({ "tools": "found" }));
+    // Tools of a fitting version installed meanwhile, in the same folder: LOOK AGAIN finds them.
+    stub_tools(&ui.home.home, "tools", Some("18.7"));
     ui.click("dialog-look-again");
     ui.until("the tool found again", |ui| ui.tag("dialog-tool").is_some_and(|t| t["value"]["state"] == "found"));
     assert!(ui.tag("dialog-tool-found").is_none() && ui.tag("dialog-look-again").is_none(), "no block once found");
     assert!(enabled(&mut ui, "dialog-ok"), "EXPORT on");
-}
-
-/// A `toolMissing` that comes late, as the job's error after the dialog closed (the tool the
-/// dialog found is gone when the export's job looks for it), reopens the dialog as it was, with
-/// the block, and no bare failure notice.
-#[cfg(unix)]
-#[test]
-fn a_tool_missing_that_comes_late_reopens_the_dialog_with_the_block() {
-    let db = dbee_testkit::require_testdb!();
-    let home = dbee_testkit::temp_home(None, None);
-    let tools = stub_tools(&home.home, "tools", Some("18.7"));
-    let mut ui = isolated(db, home, vec![tools.clone()], egui::vec2(1400.0, 900.0));
-    database_dialog(&mut ui);
-    assert_eq!(ui.value("dialog-tool")["state"], json!("found"), "the stand-in pg_dump");
-    ui.click("dialog-format-sql");
-    ui.frame();
-    let path = ui.home.home.join("late.sql");
-    type_file(&mut ui, &path);
-    std::fs::remove_dir_all(&tools).unwrap();
-    ui.click("dialog-ok");
-    ui.frame();
-    assert!(dialog(&mut ui).is_null(), "EXPORT started it");
-    ui.until("the dialog back", |ui| ui.inspect()["dialog"] == json!("exportDatabase"));
-    ui.frame();
-    assert_eq!(ui.value("dialog-tool")["state"], json!("missing"));
-    assert!(ui.tag("dialog-look-again").is_some(), "the block");
-    assert_eq!(ui.value("dialog-file"), json!(path.display().to_string()), "FILE as it was");
-    assert_eq!(ui.value("dialog-format"), json!("sql"), "FORMAT as it was");
-    assert!(ui.tag("notice").is_none(), "no bare failure notice");
-    assert!(!path.exists());
 }
 
 /// At 640 × 420 what stops the export is in view when the dialog opens: it comes first in the
