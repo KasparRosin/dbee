@@ -715,8 +715,7 @@ fn file_part(
         // leaves them out: ROWS and the grid say them.
         let facts = facts.filter(|f| room - facts_w(f) >= FILE_LEAST_W);
         let w = (room - facts.map_or(0.0, facts_w)).max(FILE_LEAST_W);
-        let r =
-            ui.add(Input::data(&mut page.file).error(page.file_error.is_some()).desired_width(w).id(egui::Id::new(("import-file", id.0))));
+        let r = ui.add(Input::data(&mut page.file).error(page.file_error.is_some()).desired_width(w).id(egui::Id::new(("import-file", id.0))));
         tags.tag_value("import-file", &r, page.file.as_str());
         // A new page starts on FILE. Not in a frame with a press: egui gives the keyboard
         // up there for the click elsewhere.

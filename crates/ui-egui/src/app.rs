@@ -2325,7 +2325,8 @@ mod tests {
                               "whatToDo": { "code": "setCaFile", "message": "Set a CA file in the connection." } });
         for (job, code, data) in [(JobId(40), "toolMissing", missing), (JobId(41), "toolRefused", refused)] {
             let app = h.state_mut();
-            let form = crate::database_dialogs::DatabaseForm::new(&dialog, Some(dbee_config::DbKind::Postgres), ("Shop", "PostgreSQL 18.7"), "shop", None);
+            let form =
+                crate::database_dialogs::DatabaseForm::new(&dialog, Some(dbee_config::DbKind::Postgres), ("Shop", "PostgreSQL 18.7"), "shop", None);
             app.view.sent_database = Some((job, Box::new(form)));
             let e = EngineError::Db { code, message: "m".into(), data };
             app.outcome("database.export", json!({ "connection": 1, "path": "/tmp/shop.dump" }), Origin::Menu, Some(job), Err(e));
