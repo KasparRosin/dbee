@@ -133,7 +133,8 @@ pub struct ImportDraft {
     /// In file order.
     pub file_columns: Vec<FileColumn>,
     pub table_columns: Vec<TableColumn>,
-    /// The name match, ignoring case: what the page opens with.
+    /// The name match, as the engine tells column names apart (ignoring the case of ASCII letters
+    /// on MySQL, MariaDB and SQLite, exactly on PostgreSQL): what the page opens with.
     pub by_name: Vec<Mapping>,
     /// What this preview used.
     pub applied: Vec<Mapping>,
