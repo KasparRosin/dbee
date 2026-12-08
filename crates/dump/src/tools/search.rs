@@ -4,10 +4,10 @@
 //! Safety, as this starts programs found on disk:
 //! - only absolute folders are searched (a relative `PATH` entry such as `.` follows whatever
 //!   folder dbee runs in), and a relative pick is ignored;
-//! - on Linux, macOS and FreeBSD a candidate another user could have replaced (owned by them,
-//!   writable by others, or in a folder they could change: [`not_trusted`]) is listed but never
-//!   run; on Windows, where dbee reads no access lists, only the pick and the installers' folders
-//!   are searched ([`sources`]);
+//! - on Linux, macOS and FreeBSD a candidate another user could have replaced (writable by
+//!   others, or in a folder they could change: [`not_trusted`]) is listed but never run; on
+//!   Windows, where dbee reads no access lists, only the pick and the installers' folders are
+//!   searched ([`sources`]);
 //! - a candidate is run only with `--version`, with no environment but `LC_ALL=C` (and Windows's
 //!   `SystemRoot`), its own folder as the working folder, no stdin and stderr dropped;
 //! - at most [`MAX_CANDIDATES`] are run, each for at most [`PROBE_LIMIT`], and only the first
@@ -308,56 +308,39 @@ fn runnable(file: &Path) -> Option<PathBuf> {
 }
 
 /// Why another user could have replaced the program at `real` (its path with links resolved),
-/// or `None`: on Unix, when the file or a folder above it is owned by a user other than root and
-/// the one running dbee, when the file is writable by others, or the folder holding it is (with
+/// or `None`: on Unix, when the file is writable by others, or the folder holding it is (with
 /// the sticky bit or without: a sticky folder still lets others put a file under a name not yet
 /// taken), or a folder above it is writable by others without the sticky bit (anyone could then
-/// rename the folders below). A file or folder whose metadata cannot be read counts as changeable.
+/// rename the folders below). A folder whose metadata cannot be read counts as writable.
 ///
-/// Group-writable files and folders are not checked: a private group (each user's own, as Ubuntu
-/// gives home folders 0775) cannot be told from a shared one without the group database, and a
-/// shared Homebrew is group-writable by design. A member of such a group can still replace the
-/// program.
+/// Owners are not checked: a tool is as trusted as the account that installed it (root, the user,
+/// or the account a shared Homebrew or an unpacked tarball belongs to). Group-writable files and
+/// folders are not checked either: a private group (each user's own, as Ubuntu gives home folders
+/// 0775) cannot be told from a shared one without the group database, and a shared Homebrew is
+/// group-writable by design. A member of such a group can still replace the program.
 ///
 /// On Windows nothing is checked here: [`sources`] searches only folders whose writers it need not
 /// judge.
 #[cfg(unix)]
 fn not_trusted(real: &Path) -> Option<String> {
-    not_trusted_as(real, rustix::process::geteuid().as_raw())
-}
-
-/// [`not_trusted`] for the user `me`.
-#[cfg(unix)]
-fn not_trusted_as(real: &Path, me: u32) -> Option<String> {
-    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::fs::PermissionsExt;
+    const OTHERS_WRITE: u32 = 0o002;
     const STICKY: u32 = 0o1000;
-    if let Some(why) = only_this_as(real, me) {
-        return Some(why);
+    let mode = |p: &Path| std::fs::metadata(p).map(|m| m.permissions().mode());
+    match mode(real) {
+        Ok(m) if m & OTHERS_WRITE == 0 => {}
+        Ok(_) => return Some(format!("{} is writable by others", real.display())),
+        Err(e) => return Some(format!("{} could not be checked: {e}", real.display())),
     }
     for (depth, folder) in real.ancestors().skip(1).enumerate() {
-        let meta = match std::fs::metadata(folder) {
-            Ok(meta) => meta,
+        match mode(folder) {
+            Ok(m) if m & OTHERS_WRITE == 0 => {}
+            Ok(m) if depth > 0 && m & STICKY != 0 => {}
+            Ok(_) => return Some(format!("{} is writable by others", folder.display())),
             Err(e) => return Some(format!("{} could not be checked: {e}", folder.display())),
-        };
-        if let Some(why) = owned_by_another(folder, &meta, me) {
-            return Some(why);
-        }
-        if meta.mode() & OTHERS_WRITE != 0 && !(depth > 0 && meta.mode() & STICKY != 0) {
-            return Some(format!("{} is writable by others", folder.display()));
         }
     }
     None
-}
-
-/// The mode bit that lets every user write.
-#[cfg(unix)]
-const OTHERS_WRITE: u32 = 0o002;
-
-/// Why `path`, whose metadata is `meta`, is another user's: an owner other than root and `me`.
-#[cfg(unix)]
-fn owned_by_another(path: &Path, meta: &std::fs::Metadata, me: u32) -> Option<String> {
-    use std::os::unix::fs::MetadataExt;
-    (meta.uid() != 0 && meta.uid() != me).then(|| format!("{} is owned by another user", path.display()))
 }
 
 /// Why another user could have changed the client plugins a MySQL-family tool at `real` loads
@@ -380,18 +363,13 @@ fn plugins_not_trusted(real: &Path) -> Option<String> {
 /// The most files of a plugin folder [`plugins_not_trusted`] checks.
 const MAX_PLUGINS: usize = 4096;
 
-/// Why others could change the file at `path` itself (its owner or its mode), or `None`.
+/// Why others could change the file at `path` itself (its mode), or `None`.
 #[cfg(unix)]
 fn only_this(path: &Path) -> Option<String> {
-    only_this_as(path, rustix::process::geteuid().as_raw())
-}
-
-/// [`only_this`] for the user `me`.
-#[cfg(unix)]
-fn only_this_as(path: &Path, me: u32) -> Option<String> {
-    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::fs::PermissionsExt;
     match std::fs::metadata(path) {
-        Ok(meta) => owned_by_another(path, &meta, me).or_else(|| (meta.mode() & OTHERS_WRITE != 0).then(|| format!("{} is writable by others", path.display()))),
+        Ok(m) if m.permissions().mode() & 0o002 == 0 => None,
+        Ok(_) => Some(format!("{} is writable by others", path.display())),
         Err(e) => Some(format!("{} could not be checked: {e}", path.display())),
     }
 }
@@ -497,27 +475,6 @@ mod tests {
         closer.join().unwrap();
         assert_eq!(reported.map(|r| (r.version.major, r.version.minor)), Some((14, 25)));
         assert!(!late);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// A tool, or a folder above it, owned by a user other than root and the one running dbee is
-    /// never trusted: that user could replace it. (A file of another user cannot be made without
-    /// root, so the test asks as if it ran as another user.)
-    #[cfg(unix)]
-    #[test]
-    fn a_tool_owned_by_another_user_is_not_trusted() {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        let dir = dbee_testkit::repo_root().join("target").join("dump-tools").join(dbee_testkit::unique("owner"));
-        std::fs::create_dir_all(&dir).unwrap();
-        let tool = dir.join("pg_dump");
-        std::fs::write(&tool, "#!/bin/sh\n").unwrap();
-        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let owner = std::fs::metadata(&tool).unwrap().uid();
-        assert_eq!(not_trusted_as(&tool, owner), None);
-        if owner != 0 {
-            let why = not_trusted_as(&tool, owner.wrapping_add(1));
-            assert_eq!(why, Some(format!("{} is owned by another user", tool.display())));
-        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
