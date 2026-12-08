@@ -336,31 +336,53 @@ fn a_broken_schema_entry_is_refused_by_the_check() {
     }
 }
 
-/// A `.sql` file over 1 GiB, one with a NUL byte and one that is not UTF-8 are refused before
-/// anything runs.
+/// A `.sql` file with a NUL byte and one that is not UTF-8 are refused before anything runs.
 #[test]
 fn a_file_sqlite_cannot_take_as_text_is_refused() {
     let sqlite3 = dbee_testkit::require_tool!(dbee_testkit::on_path("sqlite3"), "sqlite3");
     let (mut s, src) = with_source(&sqlite3);
     let dir = src.parent().unwrap().to_path_buf();
-    let large = dir.join("large.sql");
-    let f = std::fs::File::create(&large).unwrap();
-    f.set_len((1 << 30) + 1).unwrap();
-    drop(f);
     for (name, bytes, says) in [
-        ("large.sql", None, "larger than 1 GiB"),
-        ("nul.sql", Some(&b"CREATE TABLE a(x);\0CREATE TABLE b(x);"[..]), "NUL"),
-        ("latin1.sql", Some(&b"CREATE TABLE a(x);\nINSERT INTO a VALUES ('caf\xe9');\n"[..]), "UTF-8"),
+        ("nul.sql", &b"CREATE TABLE a(x);\0CREATE TABLE b(x);"[..], "NUL"),
+        ("latin1.sql", &b"CREATE TABLE a(x);\nINSERT INTO a VALUES ('caf\xe9');\n"[..], "UTF-8"),
     ] {
         let path = dir.join(name);
-        if let Some(bytes) = bytes {
-            std::fs::write(&path, bytes).unwrap();
-        }
+        std::fs::write(&path, bytes).unwrap();
         let e = import(&mut s, &path, &dir.join("refused.sqlite")).expect_err(name);
         assert_eq!(e.code(), "badFile", "{name}: {e} {}", e.data());
         assert!(e.to_string().contains(says), "{name}: {e}");
         assert_eq!(left(&dir, &["source.sqlite"]), Vec::<String>::new(), "{name}");
     }
+}
+
+/// What SQLite's import refuses of a file whatever it holds, the inspection for a SQLite
+/// connection refuses too, in the same words (`dumpRefused`): a gzipped file, an empty one and one
+/// of dbee's rows too (`compressed`), and a `.sql` file over 1 GiB (`tooLarge`). No file is left.
+#[test]
+fn the_inspection_refuses_what_the_import_refuses_whatever_the_file_holds() {
+    let sqlite3 = dbee_testkit::require_tool!(dbee_testkit::on_path("sqlite3"), "sqlite3");
+    let (mut s, src) = with_source(&sqlite3);
+    let dir = src.parent().unwrap().to_path_buf();
+    let rows = "-- dbee rows export (SQLite)\nINSERT INTO \"parent\" (\"id\", \"name\") VALUES\n  (3, 'three');\n-- dbee rows export complete\n";
+    let mut files = Vec::new();
+    for (name, text) in [("empty.sql", ""), ("rows.sql", rows)] {
+        let plain = dir.join(name);
+        std::fs::write(&plain, text).unwrap();
+        let out = Command::new("gzip").arg(&plain).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        files.push((PathBuf::from(format!("{}.gz", plain.display())), "compressed"));
+    }
+    let large = dir.join("large.sql");
+    std::fs::File::create(&large).unwrap().set_len((1 << 30) + 1).unwrap();
+    files.push((large, "tooLarge"));
+    for (path, code) in &files {
+        let f = s.run_blocking("database.inspectFile", json!({ "path": path }), T).unwrap();
+        assert_eq!((&f["fits"], &f["why"]["code"]), (&json!(false), &json!(code)), "{}: {f}", path.display());
+        let e = import(&mut s, path, &dir.join("refused.sqlite")).expect_err("refused");
+        assert_eq!(e.code(), "dumpRefused", "{}: {e} {}", path.display(), e.data());
+        assert_eq!((&f["why"], &f["whatToDo"]), (&e.data()["why"], &e.data()["whatToDo"]), "{}", path.display());
+    }
+    assert_eq!(left(&dir, &["source.sqlite", "empty.sql.gz", "rows.sql.gz"]), Vec::<String>::new());
 }
 
 /// SQLite checks foreign keys only when asked, so a database can hold rows that reference
