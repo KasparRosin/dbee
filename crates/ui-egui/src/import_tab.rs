@@ -25,6 +25,7 @@
 //! `import-delimiter` (and, while its list is open, `import-delimiter-<n>` for the n-th of Comma,
 //! Semicolon, Tab, Bar), `import-decimal`, `import-dates` (values: the param), `import-note` (value:
 //! the line), `import-why` (value: why IMPORT waits for the same-key answer, beside the note),
+//! `import-off` (value: why IMPORT is off when nothing else on the page says it, beside the note),
 //! `import-match-by-name`, `import-band` (value `{heading, message}`), `import-grid`
 //! (value `{rows, columns, dimmed}`), `import-from-<n>` for the table's n-th column (value `{table,
 //! from, index, generated, needsValue}`) and, while its list is open, `import-from-<n>-file-<file
@@ -568,6 +569,15 @@ pub(crate) fn show(app: &mut DbeeApp, ui: &mut egui::Ui, id: TabId) -> bool {
         let table_name = page.table.clone().unwrap_or_default();
         // IMPORT waits for the same-key answer: the note line says so.
         let key_why = matches!((said.as_ref().map(|s| &s.key), page.same_key), (Some(KeyLine::Choose(_)), None)).then_some(KEY_WHY);
+        // IMPORT is off for a reason nothing else on the page shows (not the note line, a band or
+        // FILE's error): the note line says it too.
+        let off_why = said.as_ref().and_then(|s| {
+            let shown = s.note.as_ref().is_some_and(|(line, _)| s.off.as_ref() == Some(line))
+                || s.band.is_some()
+                || page.failed.is_some()
+                || page.file_error.is_some();
+            s.off.clone().filter(|_| !shown)
+        });
         let base = |draft: &ImportDraft, said: &Said| {
             let mut p = read_as(draft);
             p["tab"] = json!(id.0);
@@ -696,7 +706,7 @@ pub(crate) fn show(app: &mut DbeeApp, ui: &mut egui::Ui, id: TabId) -> bool {
                 new_table_part(ui, id, draft, nt, page, busy || running, tags, &mut asked);
             }
             // ---- the note line, MATCH BY NAME at its right
-            if said.note.is_some() || said.match_by_name || key_why.is_some() {
+            if said.note.is_some() || said.match_by_name || key_why.is_some() || off_why.is_some() {
                 bar(ui, BAR_H, |ui| {
                     let by_name_w = if said.match_by_name { TextButton::new("Match by name").width(ui) + PAIR_GAP } else { 0.0 };
                     if let Some((line, danger)) = &said.note {
@@ -721,6 +731,18 @@ pub(crate) fn show(app: &mut DbeeApp, ui: &mut egui::Ui, id: TabId) -> bool {
                             })
                             .inner;
                         tags.tag_value("import-why", &r, why);
+                    }
+                    if let Some(why) = &off_why {
+                        if said.note.is_some() || key_why.is_some() {
+                            ui.add_space(PAIR_GAP);
+                        }
+                        let r = ui
+                            .scope(|ui| {
+                                ui.set_max_width((ui.available_width() - by_name_w).max(0.0));
+                                ui.add(egui::Label::new(Text::Small.rich(why.as_str()).color(t.text_muted)).wrap())
+                            })
+                            .inner;
+                        tags.tag_value("import-off", &r, why.as_str());
                     }
                     if said.match_by_name {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
