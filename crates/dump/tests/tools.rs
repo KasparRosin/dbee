@@ -236,10 +236,16 @@ fn pg_sets_need_pg_dump_and_pg_restore_not_psql() {
 #[test]
 fn pg_import_needs_a_pg_restore_that_reads_the_archive_format() {
     let root = scratch("pgimport");
-    pg_set(&root.join("usr/lib/postgresql/14/bin"), "14.25", None);
-    pg_set(&root.join("usr/lib/postgresql/16/bin"), "16.9", None);
+    // A set with the psql beside it that runs the script pg_restore writes.
+    let set = |major: &str, version: &str| {
+        let dir = root.join(format!("usr/lib/postgresql/{major}/bin"));
+        pg_set(&dir, version, None);
+        client(&dir, "psql", &format!("psql (PostgreSQL) {version}"), PSQL_HELP, None);
+    };
+    set("14", "14.25");
+    set("16", "16.9");
     let only_14_and_16 = search(&env(&root), ToolFamily::Postgres).found;
-    pg_set(&root.join("usr/lib/postgresql/18/bin"), "18.7", None);
+    set("18", "18.7");
     let found = search(&env(&root), ToolFamily::Postgres).found;
     let import = |minor: u8| Need::PgImport { archive: ArchiveFormat { major: 1, minor } };
     let folder = |major: &str| Some(root.join(format!("usr/lib/postgresql/{major}/bin")));
@@ -262,6 +268,14 @@ fn pg_import_needs_a_pg_restore_that_reads_the_archive_format() {
     let mut future = found[0].clone();
     future.reported = parse_version_line("pg_restore (PostgreSQL) 19.1");
     assert_eq!(choose(&[future], &import(17)).chosen, Some(0));
+    // A set without a psql, or with one that cannot turn off its own commands, does not fit.
+    let bare = scratch("pgimport-bare");
+    let bin = bare.join("usr/lib/postgresql/18/bin");
+    pg_set(&bin, "18.7", None);
+    assert_eq!(choose(&search(&env(&bare), ToolFamily::Postgres).found, &import(16)).misfits, vec![Some(Misfit::NoClient("psql".into()))]);
+    client(&bin, "psql", PSQL, PSQL_HELP_OLD, None);
+    let too_old = Misfit::ClientTooOld { tool: "psql".into(), family: ToolFamily::Postgres };
+    assert_eq!(choose(&search(&env(&bare), ToolFamily::Postgres).found, &import(16)).misfits, vec![Some(too_old)]);
 }
 
 // ---- the search order --------------------------------------------------------------------------
