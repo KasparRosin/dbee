@@ -267,6 +267,22 @@ fn a_cut_file_imports_nothing() {
     assert_eq!(left(&dir, &["source.sqlite"]), Vec::<String>::new());
 }
 
+/// A `.sql` file of no bytes, or of white space only, holds no dump: its import is refused
+/// (`dumpRefused`, `emptyFile`) and no file is left.
+#[test]
+fn an_empty_file_is_refused_and_leaves_no_file() {
+    let sqlite3 = dbee_testkit::require_tool!(dbee_testkit::on_path("sqlite3"), "sqlite3");
+    let (mut s, src) = with_source(&sqlite3);
+    let dir = src.parent().unwrap().to_path_buf();
+    for (name, text) in [("empty.sql", ""), ("blank.sql", " \n\t\r\n\n")] {
+        let path = dir.join(name);
+        std::fs::write(&path, text).unwrap();
+        let e = import(&mut s, &path, &dir.join("empty.sqlite")).expect_err(name);
+        assert_eq!((e.code(), &e.data()["why"]["code"]), ("dumpRefused", &json!("emptyFile")), "{name}: {e} {}", e.data());
+        assert_eq!(left(&dir, &["source.sqlite"]), Vec::<String>::new(), "{name}");
+    }
+}
+
 /// A file may write the new file's schema table, but what it makes must pass SQLite's check: a
 /// schema entry with no table behind it, or two tables on one page, is refused, and no file is
 /// left.

@@ -653,6 +653,26 @@ fn a_plain_sql_file_no_tool_made_runs_as_written() {
     }
 }
 
+/// A file of no bytes, or of white space only (also gzipped), holds no dump: its import into a
+/// new MySQL or MariaDB database is refused (`dumpRefused`, `emptyFile`) before anything is made.
+#[test]
+fn an_empty_file_is_refused_and_makes_no_database() {
+    require_testdb!();
+    for server in servers() {
+        let mut s = on(server);
+        let empty = file(&s, "empty.sql");
+        std::fs::write(&empty, "").unwrap();
+        let blank = file(&s, "blank.sql");
+        std::fs::write(&blank, " \n\t\r\n\n").unwrap();
+        for path in [empty.clone(), blank.clone(), gzip(&blank)] {
+            let (n, _made) = names(server, 1);
+            let e = import(&mut s, &path, &n[0]).unwrap_err();
+            assert_eq!((e.code(), &e.data()["why"]["code"]), ("dumpRefused", &json!("emptyFile")), "{} {}: {e} {}", server.name, path.display(), e.data());
+            assert_eq!(ours(server), Vec::<String>::new(), "{} {}", server.name, path.display());
+        }
+    }
+}
+
 /// Each of the client's own commands, and a local file to load, in a file of each family's server
 /// (one line per file, between two statements): the client's switches refuse it, the import
 /// fails in the client's words, nothing after the line runs, no program ran (the marker file
