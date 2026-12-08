@@ -989,7 +989,13 @@ mod tests {
         assert_eq!(import_failed("toolFailed", &said, refused), format!("The import failed: {said} No database was left behind."));
         // SQLite's import runs the file itself: the server's words after the file's name.
         let server = json!({ "serverCode": "1", "message": "no such table: orders" });
-        assert_eq!(import_failed("server", "m", server), "shop.sql failed: no such table: orders. No database was left behind.");
+        assert_eq!(import_failed("server", "m", server.clone()), "shop.sql failed: no such table: orders. No database was left behind.");
+        // Into a new SQLite file, which the engine does not name when it could not remove it:
+        // nothing is said of what is left.
+        let into_file = json!({ "path": "/tmp/shop.sql", "file": "/tmp/shop-import.sqlite" });
+        let e = EngineError::Db { code: "server", message: "m".into(), data: server };
+        let said = ended("database.import", &into_file, &Err(e), "shop", None).flatten().map(|n| n.text.to_string());
+        assert_eq!(said.as_deref(), Some("shop.sql failed: no such table: orders."));
         assert_eq!(
             import_failed("dumpIncomplete", "m", json!({})),
             "shop.sql ends in the middle of a statement: it was cut short. No database was left behind."
