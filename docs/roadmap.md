@@ -1,6 +1,6 @@
 # Roadmap: gates and milestones
 
-> **Last reviewed:** 2026-11-23 · **Last updated:** 2026-12-07 · **Change:** minor (M4 is built: the alpha gate's last row works, the milestone row and the current focus) · **Target:** Beekeeper Studio 5.5.7
+> **Last reviewed:** 2026-11-23 · **Last updated:** 2026-12-08 · **Change:** major (the stage is alpha, next beta, set by the maintainer; the alpha gate passes, six of six) · **Target:** Beekeeper Studio 5.5.7
 
 The one-page summary is [`ROADMAP.md`](../ROADMAP.md) at the repository root. This page holds the detail behind it: the current focus, the alpha and beta gates, and the milestones.
 
@@ -11,6 +11,8 @@ M1 "Daily Postgres workflow" is built, and the M1 day runs end to end in the rea
 M2 "Three databases" is built: one driver interface, with Postgres behind it, and MySQL, MariaDB and SQLite on it with the whole M1 workflow. The M2 day runs end to end in the real window on all three (`apps/dbee/tests/m2_day.rs`). Like M1, it waits for a day of real use on the maintainer's own MySQL, MariaDB and SQLite databases. The Redesign (M3) is in progress: its screens are built (2026-11-20), in light and dark, and the fixes from looking at them followed up to 2026-11-23. M4 "Import and export" is built: export of tables, query results and whole databases, and import of files and dumps, for all four engines ([file-format-parity.md](file-format-parity.md); what it leaves: [gaps.md](gaps.md) entries 90 to 95). The M4 day runs in the real window (`apps/dbee/tests/m4_day.rs`, run by the CI workflow with the other day tests). Like M1 and M2, it waits for a day of real use on the maintainer's own databases.
 
 ## Alpha gate
+
+The gate passes: six of six rows work end to end, and the stage is alpha (set by the maintainer, 2026-12-08).
 
 | Core workflow | Works end to end? | Evidence | Hours to pass |
 |---|---|---|---|
@@ -23,7 +25,7 @@ M2 "Three databases" is built: one driver interface, with Postgres behind it, an
 
 ## Beta gates
 
-Not defined yet: they follow M4, from the ranked list in [gaps.md](gaps.md) and [target-app-parity.md](target-app-parity.md).
+Not defined yet, so none of its rows pass: they follow M4, from the ranked list in [gaps.md](gaps.md) and [target-app-parity.md](target-app-parity.md). They are what comes next, now that the stage is alpha.
 
 | Gate | Gap | Hours |
 |---|---|---|
@@ -48,6 +50,7 @@ Percentages and hours come from [target-app-parity.md](target-app-parity.md) and
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-08 | major | The stage is alpha, next beta, set by the maintainer: the alpha gate passes, six of six, and what comes next is the beta gates, not yet defined. |
 | 2026-12-07 | minor | M4 "Import and export" built: the alpha gate's last row works end to end (`m4_day`: plain SQL, not an archive), so six of six rows work; the milestone row and the current focus say so. The stage is not changed. |
 | 2026-11-23 | trivial | Checked against the code (the day tests' steps, the test servers' versions, the milestones): still true. Wording: M1 is built; the query tab's errors are the error band. |
 | 2026-11-23 | minor | M3 is in progress: its screens are built (2026-11-20), with fixes up to 2026-11-23. |
