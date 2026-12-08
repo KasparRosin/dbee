@@ -120,8 +120,9 @@ pub(crate) struct Page {
     same_key: Option<&'static str>,
     ticket: Option<u64>,
     file_error: Option<String>,
-    /// The last run's failure, the engine's words: the band `Nothing was imported` says it.
-    failed: Option<String>,
+    /// The last run's failure: the band's heading by the engine's `outcome` ([`failure`]) and
+    /// the engine's words.
+    failed: Option<(&'static str, String)>,
     /// A new table's TABLE name as typed (none until the draft gives one) and each column's
     /// NAME as typed, by its place in the draft's columns.
     table: Option<String>,
@@ -532,7 +533,8 @@ pub(crate) fn show(app: &mut DbeeApp, ui: &mut egui::Ui, id: TabId) -> bool {
                 p["columns"] = columns;
                 asked.push(Asked::Rematch(p));
             } else {
-                page.failed = Some(MATCHED_AGAIN.to_owned());
+                let heading = page.failed.as_ref().map_or(IMPORT_FAILED, |f| f.0);
+                page.failed = Some((heading, MATCHED_AGAIN.to_owned()));
             }
         }
         // FILE names a file the draft is not of (typed, or its read refused): IMPORT would send
@@ -734,7 +736,7 @@ pub(crate) fn show(app: &mut DbeeApp, ui: &mut egui::Ui, id: TabId) -> bool {
                 });
             }
             // ---- the band: the last run's failure, else what the preview found
-            let failed = page.failed.as_ref().map(|m| ("Nothing was imported".to_owned(), m.clone()));
+            let failed = page.failed.as_ref().map(|(heading, m)| ((*heading).to_owned(), m.clone()));
             if let Some((heading, message)) = failed.as_ref().or(said.band.as_ref()) {
                 let band = Band { heading, message, ..Band::default() };
                 let shown = band.show(ui, egui::Id::new(("import-band", id.0)));
@@ -1289,7 +1291,7 @@ pub(crate) fn ended(app: &mut DbeeApp, params: &Json, result: &Result<Json, Engi
         Err(e) => {
             let reason = crate::app::reason(e);
             let page = app.view.imports.entry(id).or_default();
-            page.failed = Some(said_once(&reason));
+            page.failed = Some(failure(e));
             // Into a table: the matching made for the file as previewed is kept when the file
             // read again names its columns as before.
             if e.code() == "fileChanged"
@@ -1335,7 +1337,24 @@ fn match_again(params: &mut Json) {
     }
 }
 
-/// The engine's words for a failed import under the band `Nothing was imported`, without their
+/// The band's heading over a failed import that stored nothing (the engine's `outcome:
+/// "rolledBack"`).
+const NOTHING_IMPORTED: &str = "Nothing was imported";
+/// The band's heading over a failed import whose rows may or may not be stored (`outcome:
+/// "unknown"`): the engine's words under it say so, the heading claims nothing.
+const DID_NOT_FINISH: &str = "The import did not finish";
+/// The band's heading over a failure that gives no `outcome` (a refusal, a bug): it claims
+/// nothing about the rows.
+const IMPORT_FAILED: &str = "The import failed";
+
+/// The band's heading and words for the failed import `e`, by the engine's `outcome`: under
+/// [`NOTHING_IMPORTED`] the engine's words without their own closing `Nothing was imported.`
+/// ([`said_once`]); under [`DID_NOT_FINISH`] and [`IMPORT_FAILED`] the engine's words whole.
+fn failure(e: &EngineError) -> (&'static str, String) {
+    (NOTHING_IMPORTED, said_once(&crate::app::reason(e)))
+}
+
+/// The engine's words for a failed import under the band [`NOTHING_IMPORTED`], without their
 /// own closing `Nothing was imported.` (or `; nothing was imported.`): the heading says it.
 fn said_once(message: &str) -> String {
     let m = message.trim_end();
@@ -1773,6 +1792,24 @@ mod tests {
         assert_eq!(said_once("Row 2: s.t already has a row with id 2. Nothing was imported."), "Row 2: s.t already has a row with id 2.");
         assert_eq!(said_once("The connection was lost at row 812; nothing was imported."), "The connection was lost at row 812.");
         assert_eq!(said_once("Row 2: an earlier row has id 7 too. No table was made."), "Row 2: an earlier row has id 7 too. No table was made.");
+    }
+
+    /// The band's heading says nothing was imported only when the engine's `outcome` says the
+    /// import rolled back; when it may have stored rows (`unknown`) or gives no outcome, the
+    /// heading claims nothing and the engine's words stand whole.
+    #[test]
+    fn the_band_says_nothing_was_imported_only_for_a_rollback() {
+        let db = |message: &str, data: Json| EngineError::Db { code: "server", message: message.into(), data };
+        let rolled = db("Row 2: s.t already has a row with id 2. Nothing was imported.", json!({ "outcome": "rolledBack" }));
+        assert_eq!(failure(&rolled), ("Nothing was imported", "Row 2: s.t already has a row with id 2.".to_owned()));
+        let lost = "The connection failed while the import into app.notes was committing (connection lost): the rows may or may not be \
+                    stored. Look at app.notes before importing again.";
+        let unknown = db(lost, json!({ "outcome": "unknown", "leftTable": { "schema": "app", "name": "notes" } }));
+        assert_eq!(failure(&unknown), ("The import did not finish", lost.to_owned()));
+        let refused = EngineError::BadParams { id: "table.import".into(), msg: "app.v is a view: rows cannot be imported into it.".into() };
+        assert_eq!(failure(&refused), ("The import failed", "app.v is a view: rows cannot be imported into it.".to_owned()));
+        let bare = db("Row 2: s.t already has a row with id 2. Nothing was imported.", json!({}));
+        assert_eq!(failure(&bare), ("The import failed", "Row 2: s.t already has a row with id 2. Nothing was imported.".to_owned()));
     }
 
     /// The scan stopped before the end: the rows are not counted; past the preview, the bottom
