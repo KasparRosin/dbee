@@ -15,18 +15,23 @@ use crate::DbError;
 /// caller also cancels through the connection's [`Cancel`](crate::Cancel), which stops a
 /// statement that waits, on a lock say). Once the apply has decided to commit, `cancel` refuses
 /// and the apply goes on to its end, so a cancel never meets the `COMMIT` and the outcome stays
-/// known.
+/// known. Likewise, once the apply has stopped writing to roll back ([`ApplyGate::end`]), `cancel`
+/// refuses, so a cancel sent again does not meet the `ROLLBACK` or what follows it.
 #[derive(Debug, Default)]
 pub struct ApplyGate(AtomicU8);
 
 const WRITING: u8 = 0;
 const CANCELLED: u8 = 1;
 const COMMITTING: u8 = 2;
+/// The state's bits.
+const STATE: u8 = 3;
+/// Set beside the state once the apply stopped writing to roll back.
+const ENDED: u8 = 4;
 
 impl ApplyGate {
     /// Marks the apply cancelled. True while its statements before `COMMIT` run (also when it was
     /// cancelled already): the caller then cancels the running statement. False once the apply
-    /// decided to commit: nothing may be sent then.
+    /// decided to commit, or stopped writing to roll back: nothing may be sent then.
     pub fn cancel(&self) -> bool {
         match self.0.compare_exchange(WRITING, CANCELLED, Ordering::SeqCst, Ordering::SeqCst) {
             Ok(_) => true,
@@ -36,18 +41,24 @@ impl ApplyGate {
 
     /// The apply decided to commit: `COMMIT` is on its way, or done.
     pub fn committing(&self) -> bool {
-        self.0.load(Ordering::SeqCst) == COMMITTING
+        self.0.load(Ordering::SeqCst) & STATE == COMMITTING
     }
 
     /// The apply was cancelled: the driver sends no further statement.
     pub fn cancelled(&self) -> bool {
-        self.0.load(Ordering::SeqCst) == CANCELLED
+        self.0.load(Ordering::SeqCst) & STATE == CANCELLED
     }
 
     /// The driver decides to commit, right before it sends `COMMIT`; false when the apply was
-    /// cancelled first, and the driver then rolls back.
+    /// cancelled first, or stopped writing, and the driver then rolls back.
     pub fn commit(&self) -> bool {
         self.0.compare_exchange(WRITING, COMMITTING, Ordering::SeqCst, Ordering::SeqCst).is_ok()
+    }
+
+    /// The apply stopped writing and rolls back (or drops what it made): from now on
+    /// [`ApplyGate::cancel`] and [`ApplyGate::commit`] refuse. True when it was cancelled.
+    pub fn end(&self) -> bool {
+        self.0.fetch_or(ENDED, Ordering::SeqCst) & STATE == CANCELLED
     }
 }
 
@@ -222,6 +233,13 @@ mod tests {
         let gate = ApplyGate::default();
         assert!(gate.commit() && gate.committing());
         assert!(!gate.cancel() && !gate.cancelled(), "too late once the apply decided to commit");
+
+        // Ended: neither a cancel nor a commit gets through; a cancel stays known.
+        let gate = ApplyGate::default();
+        assert!(gate.cancel() && gate.end());
+        assert!(!gate.cancel() && gate.cancelled() && !gate.commit() && !gate.committing());
+        let gate = ApplyGate::default();
+        assert!(!gate.end() && !gate.cancel() && !gate.cancelled() && !gate.commit());
     }
 
     #[test]

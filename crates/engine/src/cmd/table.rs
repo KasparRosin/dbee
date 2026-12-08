@@ -715,8 +715,27 @@ fn open_tab(s: &mut Session, label: &'static str, which: Which, table: TableRef,
     start(s, label, id, plan)
 }
 
+/// Loads again every open table tab of `table` on `connection` ([`reload_tab`]): rows were
+/// written into it elsewhere (an import).
+pub(crate) fn reload_tabs_of(s: &mut Session, connection: ConnectionId, table: &TableRef) {
+    let tabs: Vec<TabId> = s
+        .state
+        .tabs
+        .iter()
+        .filter_map(|t| match t {
+            Tab::Table(t) if t.connection == connection && &t.table == table => Some(t.id),
+            _ => None,
+        })
+        .collect();
+    for tab in tabs {
+        if let Err(e) = reload_tab(s, tab) {
+            log::info!("a table tab was not loaded again after an import: {}", e.code());
+        }
+    }
+}
+
 /// Loads the page table tab `tab` shows again, active or not, from the catalog its connection
-/// has: its rows were replaced elsewhere (a database import). A tab with staged edits, or showing
+/// has: its rows were written elsewhere (an import). A tab with staged edits, or showing
 /// STRUCTURE, is left as it is: its edits stay, against the rows it shows.
 pub(crate) fn reload_tab(s: &mut Session, tab: TabId) -> Result<(), EngineError> {
     let Some(Tab::Table(t)) = s.state.tab(tab) else { return Ok(()) };

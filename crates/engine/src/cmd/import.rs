@@ -133,7 +133,8 @@ pub struct ImportDraft {
     /// In file order.
     pub file_columns: Vec<FileColumn>,
     pub table_columns: Vec<TableColumn>,
-    /// The name match, ignoring case: what the page opens with.
+    /// The name match, as the engine tells column names apart (ignoring the case of ASCII letters
+    /// on MySQL, MariaDB and SQLite, exactly on PostgreSQL): what the page opens with.
     pub by_name: Vec<Mapping>,
     /// What this preview used.
     pub applied: Vec<Mapping>,
@@ -473,6 +474,13 @@ fn table_import(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> 
         let table = dialog_table(s, params, connection)?;
         return Ok(open_tab(s, connection, ImportInto::Table(table)));
     }
+    // Nothing is stored before the job starts: a refusal of the file, the database or the
+    // connection says so, as the job's own failures do.
+    start_table_import(s, params, connection).map_err(|e| with_outcome(e, ROLLED_BACK))
+}
+
+/// `table.import` past its dialog: the job started, or why it was not.
+fn start_table_import(s: &mut Session, params: &Json, connection: ConnectionId) -> Result<Outcome, EngineError> {
     target(params, true)?;
     let path = needed_path(s, params, "path")?;
     let file = read_params(params, &path)?;
@@ -520,10 +528,18 @@ fn table_import(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> 
     let open = crate::transfers::side::open_side_connection(s, connection, dbee_driver::Purpose::Transfer, Arc::clone(&stop))?;
     let work = import_job(open, ask, Arc::clone(&stop), Arc::clone(&progress));
     let work = async move { work.await.map_err(|e| with_outcome(e, ROLLED_BACK)) };
+    let imported = table.clone();
     let from = tab.map_or(crate::transfers::TransferFrom::Table(table), crate::transfers::TransferFrom::Tab);
+    // The table has new rows and maybe a moved sequence: the catalog is read again, then its open
+    // table tabs show the rows it has now (a tab with staged edits, or showing STRUCTURE, stays as
+    // it is).
     let then = move |s: &mut Session| {
-        // The table has new rows and maybe a moved sequence: the catalog is read again.
-        let _ = s.execute("schema.refresh", json!({ "connection": connection }));
+        let again = imported.clone();
+        let reload = move |s: &mut Session| super::table::reload_tabs_of(s, connection, &again);
+        if let Err(e) = super::connection::refresh_then(s, connection, reload) {
+            log::info!("the catalog was not read again after an import: {}", e.code());
+            super::table::reload_tabs_of(s, connection, &imported);
+        }
     };
     let started = crate::transfers::Started { kind: crate::transfers::TransferKind::Import, connection, from, file: Some(path), stop, progress };
     let job = crate::transfers::start(s, "table.import", started, |_| work, then);
@@ -620,7 +636,8 @@ async fn import_job(
 /// and cancels the statement that runs (one waiting for a lock included); the import then rolls
 /// back. A cancel request that reaches the server while no statement runs is lost, so it is sent
 /// again after [`crate::jobs::CANCEL_AGAIN_AFTER`], then every [`crate::jobs::CANCEL_AGAIN_EVERY`],
-/// until the import ends. Once the gate let the COMMIT start, nothing is sent.
+/// until the import stops writing to roll back. Once the gate let the COMMIT start, nothing is
+/// sent.
 async fn rows_until_ended(
     conn: &Arc<dyn dbee_driver::Connection>,
     plan: &dbee_transfer::import::ImportPlan,
@@ -634,13 +651,11 @@ async fn rows_until_ended(
         r = &mut run => r,
         () = async {
             stop.stopped().await;
-            if gate.cancel() {
-                let mut wait = crate::jobs::CANCEL_AGAIN_AFTER;
-                loop {
-                    let _ = canceller.cancel().await;
-                    tokio::time::sleep(wait).await;
-                    wait = crate::jobs::CANCEL_AGAIN_EVERY;
-                }
+            let mut wait = crate::jobs::CANCEL_AGAIN_AFTER;
+            while gate.cancel() {
+                let _ = canceller.cancel().await;
+                tokio::time::sleep(wait).await;
+                wait = crate::jobs::CANCEL_AGAIN_EVERY;
             }
             std::future::pending::<()>().await
         } => Err(dbee_transfer::import::ImportFailed::Cancelled),
@@ -723,6 +738,12 @@ fn new_table_import(s: &mut Session, params: &Json) -> Result<Outcome, EngineErr
         let schema = dialog_schema(s, params, connection)?;
         return Ok(open_tab(s, connection, ImportInto::NewTable { schema }));
     }
+    // As for `table.import`: nothing is stored, the new table included, before the job starts.
+    start_new_table_import(s, params, connection).map_err(|e| with_outcome(e, ROLLED_BACK))
+}
+
+/// `schema.importNewTable` past its dialog: the job started, or why it was not.
+fn start_new_table_import(s: &mut Session, params: &Json, connection: ConnectionId) -> Result<Outcome, EngineError> {
     target(params, false)?;
     let path = needed_path(s, params, "path")?;
     let file = read_params(params, &path)?;
@@ -1749,25 +1770,33 @@ mod job_tests {
         /// The stop is set as the statement starts; the statement ends with an empty result once the
         /// first cancel request came, which therefore stops nothing.
         StopsThenEnds,
+        /// An empty result after this long.
+        Takes(Duration),
     }
 
     /// A connection that runs no SQL: it keeps each statement, answers it as `answer` says, and
-    /// counts the cancel requests sent to it.
+    /// counts the cancel requests sent to it, also those that came while each statement ran.
     struct Script {
         quick: Quick,
         dialect: Dialect,
         ran: Mutex<Vec<String>>,
+        met: Mutex<Vec<(String, usize)>>,
         stop: Arc<Stop>,
         answer: fn(&str) -> Answer,
     }
 
     impl Script {
         fn new(dialect: Dialect, stop: &Arc<Stop>, answer: fn(&str) -> Answer) -> Arc<Script> {
-            Arc::new(Script { quick: Quick::default(), dialect, ran: Mutex::default(), stop: Arc::clone(stop), answer })
+            Arc::new(Script { quick: Quick::default(), dialect, ran: Mutex::default(), met: Mutex::default(), stop: Arc::clone(stop), answer })
         }
 
         fn ran(&self) -> Vec<String> {
             self.ran.lock().map(|r| r.clone()).unwrap_or_default()
+        }
+
+        /// Each statement that ended, with the cancel requests that came while it ran.
+        fn met(&self) -> Vec<(String, usize)> {
+            self.met.lock().map(|m| m.clone()).unwrap_or_default()
         }
 
         async fn until_cancels(&self, n: usize) {
@@ -1795,7 +1824,8 @@ mod job_tests {
                 if let Ok(mut ran) = self.ran.lock() {
                     ran.push(sql.to_owned());
                 }
-                match (self.answer)(sql) {
+                let before = self.quick.cancels();
+                let answer = match (self.answer)(sql) {
                     Answer::Done => Ok(ResultSet::default()),
                     Answer::Fails(e) => Err(e),
                     Answer::StopsAfterCancels(n) => {
@@ -1808,7 +1838,15 @@ mod job_tests {
                         self.until_cancels(1).await;
                         Ok(ResultSet::default())
                     }
+                    Answer::Takes(d) => {
+                        tokio::time::sleep(d).await;
+                        Ok(ResultSet::default())
+                    }
+                };
+                if let Ok(mut met) = self.met.lock() {
+                    met.push((sql.to_owned(), self.quick.cancels().saturating_sub(before)));
                 }
+                answer
             })
         }
         fn run_untyped<'a>(&'a self, sql: &'a str, limits: Limits) -> DbFuture<'a, ResultSet> {
@@ -1987,5 +2025,53 @@ mod job_tests {
         let ran = conn.ran();
         assert!(ran.iter().any(|s| s.starts_with("SELECT")), "{ran:?}");
         assert!(!ran.iter().any(|s| s.starts_with("INSERT") || s.starts_with("UPDATE") || s.starts_with("SAVEPOINT")), "{ran:?}");
+    }
+
+    /// The cancel requests a stop sends again end when the import stops writing: none reaches the
+    /// ROLLBACK that follows, nor, on MySQL, the DROP of the new table, however long they take.
+    #[test]
+    fn a_stop_sends_no_cancel_to_the_rollback_or_the_drop() {
+        let (_dir, path) = csv();
+        for (name, dialect, create) in
+            [("postgres", Dialect::Postgres, None), ("mysql new table", Dialect::MySql, Some("CREATE TABLE `app`.`notes` (`code` text, `note` text)"))]
+        {
+            let stop = Arc::new(Stop::default());
+            let conn = Script::new(dialect, &stop, |sql| {
+                if sql.starts_with("INSERT") {
+                    Answer::StopsAfterCancels(1)
+                } else if sql == "ROLLBACK" || sql.starts_with("DROP") {
+                    Answer::Takes(Duration::from_millis(2_500))
+                } else {
+                    Answer::Done
+                }
+            });
+            let dyn_conn: Arc<dyn Connection> = Arc::clone(&conn) as Arc<dyn Connection>;
+            let progress = dbee_driver::transfer::Progress::new(None, None, None);
+            let plan = plan(&path, false, create);
+            let ended = block_on(async { tokio::time::timeout(Duration::from_secs(15), rows_until_ended(&dyn_conn, &plan, &stop, &progress)).await });
+            assert_eq!(ended.map_err(|_| "still waits"), Ok(Err(ImportFailed::Cancelled)), "{name}");
+            let met = conn.met();
+            let cleanup: Vec<&(String, usize)> = met.iter().filter(|(s, _)| s == "ROLLBACK" || s.starts_with("DROP")).collect();
+            assert_eq!(cleanup.len(), if create.is_some() { 2 } else { 1 }, "{name}: {met:?}");
+            assert!(cleanup.iter().all(|(_, cancels)| *cancels == 0), "{name}: a cancel request reached the clean-up: {met:?}");
+        }
+    }
+
+    /// A stop while the sequences are moved past the imported values ends the import as stopped,
+    /// not as a failure of the database.
+    #[test]
+    fn a_stop_while_the_sequences_move_ends_the_import_as_stopped() {
+        let dir = dbee_testkit::temp_home(None, None);
+        let path = dir.home.join("ids.csv");
+        std::fs::write(&path, "id\n1\n2\n").unwrap();
+        let stop = Arc::new(Stop::default());
+        let conn = Script::new(Dialect::Postgres, &stop, |sql| if sql.contains("setval") { Answer::StopsAfterCancels(1) } else { Answer::Done });
+        let dyn_conn: Arc<dyn Connection> = Arc::clone(&conn) as Arc<dyn Connection>;
+        let progress = dbee_driver::transfer::Progress::new(None, None, None);
+        let id = ColumnInfo { class: dbee_core::TypeClass::Number, type_sql: "integer".into(), base_type: "integer".into(), ..text("id") };
+        let plan = ImportPlan { file_columns: vec!["id".into()], columns: vec![(id, 0)], ..plan(&path, false, None) };
+        let ended = block_on(async { tokio::time::timeout(Duration::from_secs(15), rows_until_ended(&dyn_conn, &plan, &stop, &progress)).await });
+        assert_eq!(ended.map_err(|_| "still waits"), Ok(Err(ImportFailed::Cancelled)), "{:?}", conn.ran());
+        assert!(conn.ran().iter().any(|s| s.contains("setval")), "{:?}", conn.ran());
     }
 }
