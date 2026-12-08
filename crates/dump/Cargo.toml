@@ -22,6 +22,8 @@ dbee-driver = { workspace = true }
 dbee-sql = { workspace = true }
 # `.sql.gz` dump files, read by content; the default Rust backend (miniz_oxide), no C library.
 flate2 = "1.1"
+# The key of the `\restrict` psql runs a plain dump behind: from the system's random source.
+getrandom = { workspace = true }
 tokio = { workspace = true }
 tokio-rustls = { workspace = true }
 rustls = { workspace = true }

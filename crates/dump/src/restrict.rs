@@ -1,0 +1,317 @@
+//! What dbee writes on `psql`'s standard input to run a plain PostgreSQL dump.
+//!
+//! First the line `\restrict <key>`, with a key made for the run: from then on psql refuses every
+//! backslash command of the file (`\!`, `\copy … program`, `\o |…`, `\i`, `\connect`, …), so the
+//! file runs no program and reads or writes no file on this computer; only `\unrestrict <key>`
+//! would lift it, and the file cannot know the key. Then the file's bytes as they are (gunzipped
+//! when they are gzip), with two lines left out: the `\restrict <key>` line pg_dump writes in its
+//! header, which psql would refuse once restricted, and the `\unrestrict <the same key>` line it
+//! writes as its last. Nothing else of the file is read or changed.
+
+use std::fs::File;
+use std::io::{ErrorKind, Read, Write};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+use crate::exec::{CHUNK, is_gzip};
+use crate::inspect::read_full;
+
+/// The letters and digits of the key dbee restricts psql with.
+pub const KEY_LEN: usize = 32;
+
+/// Why the input ended before the file's end.
+#[derive(Debug)]
+pub enum InputError {
+    /// The file could not be read, or its gzip stream is damaged, as the system said.
+    Read(String),
+    /// psql took no more input: it has ended.
+    Write(std::io::Error),
+    /// The run was stopped.
+    Stopped,
+}
+
+impl std::fmt::Display for InputError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            InputError::Read(os) => write!(f, "the file could not be read: {os}"),
+            InputError::Write(e) => write!(f, "psql took no more input: {e}"),
+            InputError::Stopped => f.write_str("stopped"),
+        }
+    }
+}
+
+impl std::error::Error for InputError {}
+
+/// A new key: [`KEY_LEN`] letters and digits from the system's random source.
+pub fn new_key() -> Result<String, String> {
+    const CHARS: &[u8; 62] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    let mut key = String::with_capacity(KEY_LEN);
+    while key.len() < KEY_LEN {
+        let mut bytes = [0u8; 64];
+        getrandom::fill(&mut bytes).map_err(|e| format!("no random numbers: {e}"))?;
+        // 248 is 4 × 62: a byte below it picks each character equally often.
+        for b in bytes.iter().filter(|b| **b < 248) {
+            if key.len() == KEY_LEN {
+                break;
+            }
+            if let Some(c) = CHARS.get(usize::from(*b % 62)) {
+                key.push(char::from(*c));
+            }
+        }
+    }
+    Ok(key)
+}
+
+/// Writes psql's input for the plain dump at `path` to `out` (see the module): `read` counts the
+/// file's bytes as read from the disk (before gunzip), for the progress; `quit` ends the writing
+/// at the next piece.
+pub fn write_input(path: &Path, key: &str, out: &mut impl Write, read: &AtomicU64, quit: &AtomicBool) -> Result<(), InputError> {
+    let file = File::open(path).map_err(|e| InputError::Read(e.to_string()))?;
+    write_input_from(Counted { inner: file, read }, key, out, quit)
+}
+
+/// [`write_input`] from the file's bytes in `r`.
+pub fn write_input_from(mut r: impl Read, key: &str, out: &mut impl Write, quit: &AtomicBool) -> Result<(), InputError> {
+    let mut magic = [0u8; 2];
+    let n = read_full(&mut r, &mut magic).map_err(|e| InputError::Read(e.to_string()))?;
+    let magic = magic.get(..n).unwrap_or(&[]);
+    let start = std::io::Cursor::new(magic.to_vec()).chain(r);
+    let mut source: Box<dyn Read> = if is_gzip(magic) { Box::new(flate2::read::MultiGzDecoder::new(start)) } else { Box::new(start) };
+    out.write_all(format!("\\restrict {key}\n").as_bytes()).map_err(InputError::Write)?;
+    let mut buf = vec![0u8; CHUNK];
+    loop {
+        if quit.load(Ordering::Relaxed) {
+            return Err(InputError::Stopped);
+        }
+        match source.read(&mut buf) {
+            Ok(0) => break,
+            Ok(k) => out.write_all(buf.get(..k).unwrap_or(&[])).map_err(InputError::Write)?,
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(e) => return Err(InputError::Read(e.to_string())),
+        }
+    }
+    out.flush().map_err(InputError::Write)
+}
+
+/// A reader that counts the bytes it gave.
+struct Counted<'a, R> {
+    inner: R,
+    read: &'a AtomicU64,
+}
+
+impl<R: Read> Read for Counted<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.read.fetch_add(n as u64, Ordering::Relaxed);
+        Ok(n)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const KEY: &str = "dbeeKey0123456789abcdefABCDEF012";
+
+    /// The header and the end pg_dump 14.19+ and 18 write around a dump's statements, with
+    /// `key` as the file's own key.
+    fn dump(key: &str, nl: &str) -> String {
+        let lines = [
+            "--".to_owned(),
+            "-- PostgreSQL database dump".to_owned(),
+            "--".to_owned(),
+            String::new(),
+            format!("\\restrict {key}"),
+            String::new(),
+            "-- Dumped from database version 18.7".to_owned(),
+            "-- Dumped by pg_dump version 18.7".to_owned(),
+            String::new(),
+            "SET statement_timeout = 0;".to_owned(),
+            "COPY public.n (v) FROM stdin;".to_owned(),
+            "\\N".to_owned(),
+            "\\\\unrestrict x".to_owned(),
+            format!("\\\\restrict {key}"),
+            "\\.".to_owned(),
+            String::new(),
+            "--".to_owned(),
+            "-- PostgreSQL database dump complete".to_owned(),
+            "--".to_owned(),
+            String::new(),
+            format!("\\unrestrict {key}"),
+            String::new(),
+        ];
+        lines.iter().map(|l| format!("{l}{nl}")).collect()
+    }
+
+    /// What dbee writes for `file`, read in one piece.
+    fn input(file: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        write_input_from(file, KEY, &mut out, &AtomicBool::new(false)).unwrap();
+        out
+    }
+
+    /// `file` without the lines `left_out` (whole lines, with their line ends), after dbee's
+    /// own first line.
+    fn expected(file: &str, left_out: &[&str]) -> Vec<u8> {
+        let mut rest = file.to_owned();
+        for line in left_out {
+            let at = rest.find(line).unwrap();
+            rest.replace_range(at..at + line.len(), "");
+        }
+        format!("\\restrict {KEY}\n{rest}").into_bytes()
+    }
+
+    /// pg_dump's header `\restrict` and its last `\unrestrict` are left out; the COPY rows that
+    /// look like them (escaped by pg_dump) stay, as does every other byte.
+    #[test]
+    fn a_header_with_the_line_and_its_trailer_are_left_out() {
+        let key = "R7xQ2pLm9TfZ0aBcDeFgHiJkLmNoPqRsTuVwXyZ0123456789abcdefghijklmno";
+        let file = dump(key, "\n");
+        let want = expected(&file, &[&format!("\\restrict {key}\n"), &format!("\\unrestrict {key}\n")]);
+        assert_eq!(String::from_utf8(input(file.as_bytes())).unwrap(), String::from_utf8(want).unwrap());
+    }
+
+    /// A file of a pg_dump older than the `\restrict` release goes to psql as it is.
+    #[test]
+    fn a_header_without_the_line_is_written_whole() {
+        let file = "--\n-- PostgreSQL database dump\n--\n\nSET x = 0;\nCREATE TABLE t (a int);\n\n--\n-- PostgreSQL database dump complete\n--\n\n";
+        assert_eq!(input(file.as_bytes()), expected(file, &[]));
+    }
+
+    /// Only the first line that is neither empty nor a `--` comment can be the header's: a
+    /// `\restrict` after a statement, after a line of spaces, or with a key of other characters
+    /// stays, and psql refuses it. With no header line left out, no trailer is left out either.
+    #[test]
+    fn a_restrict_line_not_first_after_comments_is_kept() {
+        for file in [
+            "SET x = 0;\n\\restrict ABC\nSELECT 1;\n\\unrestrict ABC\n",
+            "--\n  \n\\restrict ABC\n\\unrestrict ABC\n",
+            "-- a\n\\restrict A-B\n\\unrestrict A-B\n",
+            "-- a\n\\restrict \n",
+            "-- a\n \\restrict ABC\n",
+            "-- a\n\\restrict  ABC\n",
+        ] {
+            assert_eq!(input(file.as_bytes()), expected(file, &[]), "{file:?}");
+        }
+    }
+
+    /// A trailer with another key than the header's stays (psql refuses it: wrong key).
+    #[test]
+    fn a_trailer_with_another_key_is_kept() {
+        let file = "--\n\\restrict ABC\nSELECT 1;\n\\unrestrict XYZ\n\n";
+        assert_eq!(input(file.as_bytes()), expected(file, &["\\restrict ABC\n"]));
+    }
+
+    /// The `\unrestrict` that is not the last line but for empty ones stays.
+    #[test]
+    fn a_trailer_followed_by_text_is_kept() {
+        for file in ["--\n\\restrict ABC\n\\unrestrict ABC\n\nSELECT 1;\n", "--\n\\restrict ABC\n\\unrestrict ABC\n \n", "\\restrict ABC\n\\unrestrict ABC\n-- end\n"] {
+            assert_eq!(input(file.as_bytes()), expected(file, &["\\restrict ABC\n"]), "{file:?}");
+        }
+    }
+
+    /// The empty lines after the trailer are written; a trailer without its line end is the
+    /// last line too.
+    #[test]
+    fn the_empty_lines_after_the_trailer_stay() {
+        let file = "\\restrict ABC\nSELECT 1;\n\\unrestrict ABC\n\n\r\n\n";
+        assert_eq!(input(file.as_bytes()), expected(file, &["\\restrict ABC\n", "\\unrestrict ABC\n"]));
+        let file = "\\restrict ABC\nSELECT 1;\n\\unrestrict ABC";
+        assert_eq!(input(file.as_bytes()), expected(file, &["\\restrict ABC\n", "\\unrestrict ABC"]));
+    }
+
+    /// A file of CRLF line ends: both lines are found and left out with their `\r\n`; every
+    /// other line keeps its `\r`.
+    #[test]
+    fn crlf_files() {
+        let file = dump("ABC", "\r\n");
+        let want = expected(&file, &["\\restrict ABC\r\n", "\\unrestrict ABC\r\n"]);
+        assert_eq!(input(file.as_bytes()), want);
+        assert!(input(file.as_bytes()).windows(2).filter(|w| w == b"\r\n").count() > 15);
+    }
+
+    /// A gzip file is written gunzipped, with the same two lines left out; the bytes counted are
+    /// the file's on the disk.
+    #[test]
+    fn a_gz_file() {
+        let file = dump("ABC", "\n");
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gz.write_all(file.as_bytes()).unwrap();
+        let gz = gz.finish().unwrap();
+        let path = crate::secrets::test_base().join(format!("restrict-{}.sql.gz", std::process::id()));
+        std::fs::write(&path, &gz).unwrap();
+        let (mut out, read) = (Vec::new(), AtomicU64::new(0));
+        write_input(&path, KEY, &mut out, &read, &AtomicBool::new(false)).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(out, expected(&file, &["\\restrict ABC\n", "\\unrestrict ABC\n"]));
+        assert_eq!(read.load(Ordering::Relaxed), gz.len() as u64);
+        // A gzip stream cut short is the file's error, not its end.
+        let cut = gz.get(..gz.len() - 12).unwrap();
+        let e = write_input_from(cut, KEY, &mut Vec::new(), &AtomicBool::new(false)).unwrap_err();
+        assert!(matches!(e, InputError::Read(_)), "{e:?}");
+    }
+
+    /// The same output however the file's bytes are cut into pieces.
+    #[test]
+    fn pieces_of_any_size_give_the_same_input() {
+        /// A reader that gives at most `n` bytes per call.
+        struct Trickle<'a>(&'a [u8], usize);
+        impl Read for Trickle<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let n = self.0.len().min(self.1).min(buf.len());
+                let (head, rest) = self.0.split_at(n);
+                buf.get_mut(..n).unwrap().copy_from_slice(head);
+                self.0 = rest;
+                Ok(n)
+            }
+        }
+        for file in [dump("ABC", "\n"), dump("ABC", "\r\n"), "\\restrict ABC\nSELECT 1;\n\\unrestrict ABC".to_owned()] {
+            let whole = input(file.as_bytes());
+            for n in [1, 2, 3, 7, 64] {
+                let mut out = Vec::new();
+                write_input_from(Trickle(file.as_bytes(), n), KEY, &mut out, &AtomicBool::new(false)).unwrap();
+                assert_eq!(out, whole, "{n}: {file:?}");
+            }
+        }
+    }
+
+    /// A line longer than any of the two can be goes out as it is, even when it starts like one.
+    #[test]
+    fn long_lines_are_written_as_they_are() {
+        let long = "A".repeat(5000);
+        let file = format!("-- {long}\n\\restrict {long}\nSELECT '{long}';\n\\unrestrict {long}\n");
+        assert_eq!(input(file.as_bytes()), expected(&file, &[]));
+        let file = format!("-- {long}\n\\restrict ABC\nSELECT '{long}';\n\\unrestrict ABC\n");
+        assert_eq!(input(file.as_bytes()), expected(&file, &["\\restrict ABC\n", "\\unrestrict ABC\n"]));
+    }
+
+    /// A stop ends the writing; a psql that took no more input is the writer's error.
+    #[test]
+    fn a_stop_and_a_closed_input_end_the_writing() {
+        let file = dump("ABC", "\n");
+        let e = write_input_from(file.as_bytes(), KEY, &mut Vec::new(), &AtomicBool::new(true)).unwrap_err();
+        assert!(matches!(e, InputError::Stopped), "{e:?}");
+        struct Closed;
+        impl Write for Closed {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::from(ErrorKind::BrokenPipe))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let e = write_input_from(file.as_bytes(), KEY, &mut Closed, &AtomicBool::new(false)).unwrap_err();
+        assert!(matches!(e, InputError::Write(_)), "{e:?}");
+        let e = write_input(Path::new("/nonexistent/dbee/dump.sql"), KEY, &mut Vec::new(), &AtomicU64::new(0), &AtomicBool::new(false)).unwrap_err();
+        assert!(matches!(e, InputError::Read(_)), "{e:?}");
+    }
+
+    /// Keys are 32 letters and digits, a new one each time.
+    #[test]
+    fn keys_are_new_letters_and_digits() {
+        let (a, b) = (new_key().unwrap(), new_key().unwrap());
+        assert_eq!((a.len(), b.len()), (KEY_LEN, KEY_LEN));
+        assert!(a.bytes().chain(b.bytes()).all(|c| c.is_ascii_alphanumeric()), "{a} {b}");
+        assert_ne!(a, b);
+    }
+}
