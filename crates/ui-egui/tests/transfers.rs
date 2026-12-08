@@ -2095,7 +2095,8 @@ fn plain_sql_runs_in_psql_and_its_owners_are_applied_as_written() {
     let path = exported(&mut ui, "shop.sql");
     let out = std::process::Command::new(gzip).arg("-f").arg(&path).output().unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    import_file(&mut ui, &ui.home.home.join("shop.sql.gz"));
+    let gzipped = ui.home.home.join("shop.sql.gz");
+    import_file(&mut ui, &gzipped);
     let facts = ui.value("dialog-file-facts");
     assert!(facts.as_str().is_some_and(|f| f.starts_with("Plain SQL, gzip-compressed, of dbee from PostgreSQL 14.")), "a .gz is read: {facts}");
     let tool = ui.value("dialog-tool");
