@@ -639,6 +639,40 @@ fn one_key_twice_in_the_file_is_the_same_in_one_batch_or_two() {
     }
 }
 
+/// A key the table holds, twice in one batch of the file, also written in two ways the server
+/// calls equal (`01` and `1`): the rows go as they would one at a time in the file's order. STOP
+/// stops at the first, SKIP keeps the table's row, UPDATE leaves the file's later row; each row
+/// is counted as what it did.
+#[test]
+fn a_held_key_twice_in_one_batch_goes_as_one_row_at_a_time() {
+    let _db = dbee_testkit::require_testdb!();
+    for t in common::engine_targets() {
+        for (first, second) in [("01", "1"), ("1", "01"), ("1", "1")] {
+            let name = format!("{} {first}/{second}", t.name());
+            let (_dir, path) = file("twice.csv", format!("id,code,note\n{first},A1,first\n{second},A1,second\n").as_bytes());
+            for same in ["stop", "skip", "update"] {
+                let (schema, table, _guard) = notes(&t);
+                q(&t, &format!("INSERT INTO {schema}.{table} (id, code, note) VALUES (1, 'A1', 'old')"));
+                let mut s = connected_to(&t);
+                let r = s.run_blocking("table.import", json!({ "schema": schema, "table": table, "path": path, "sameKey": same }), common::T);
+                let note = q(&t, &format!("SELECT note FROM {schema}.{table} WHERE id = 1"));
+                if same == "stop" {
+                    let e = r.expect_err("stop");
+                    assert_eq!((e.code(), e.data()["row"].clone()), ("sameKey", json!(1)), "{name}: {e}");
+                    assert_eq!(note, "old", "{name}");
+                    continue;
+                }
+                let done = r.unwrap_or_else(|e| panic!("{name} {same}: {e} {}", e.data()));
+                let counts = (done["inserted"].clone(), done["skipped"].clone(), done["updated"].clone());
+                let (want, kept) = if same == "skip" { ((0, 2, 0), "old") } else { ((0, 0, 2), "second") };
+                assert_eq!(counts, (json!(want.0), json!(want.1), json!(want.2)), "{name} {same}: {done}");
+                assert_eq!(note, kept, "{name} {same}");
+                assert_eq!(q(&t, &format!("SELECT count(*) FROM {schema}.{table}")), "1", "{name} {same}");
+            }
+        }
+    }
+}
+
 /// A file of more than one batch whose late row fails leaves the table as it was: the batches
 /// before it are not committed.
 #[test]
