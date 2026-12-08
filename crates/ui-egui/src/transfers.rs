@@ -1021,12 +1021,13 @@ mod tests {
     /// export's.
     #[test]
     fn a_finished_database_import_says_what_it_did() {
-        let done = json!({ "database": "shop_new", "warnings": [{ "code": "settingDropped", "message": "SET x was left out." }] });
-        let new = imported(Ok(done)).unwrap();
+        let new = imported(Ok(json!({ "database": "shop_new", "warnings": [] }))).unwrap();
         assert_eq!(new.text.to_string(), "Imported into the new database shop_new.");
-        assert_eq!(new.warnings.len(), 1, "its warning listed");
-        let file = imported(Ok(json!({ "file": "/tmp/shop-import.sqlite" }))).unwrap();
+        assert!(new.warnings.is_empty(), "no warning, none listed");
+        let damaged = json!({ "code": "foreignKeyDamagedInFile", "object": "main.child", "message": "2 row(s) of the file's own tables reference nothing in the file (first: child → parent)." });
+        let file = imported(Ok(json!({ "file": "/tmp/shop-import.sqlite", "warnings": [damaged] }))).unwrap();
         assert_eq!(file.text.to_string(), "Imported into the new file shop-import.sqlite.");
+        assert_eq!(file.warnings.len(), 1, "its warning listed");
     }
 
     /// Tables picked from an archive into a new database: the notice names what the engine left
