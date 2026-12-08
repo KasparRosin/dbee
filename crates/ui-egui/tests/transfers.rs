@@ -1964,11 +1964,13 @@ fn a_database_import_runs_and_says_what_it_imported() {
     assert_eq!(ui.value("notice"), json!("Imported into the new database dbee_2026_12_01."), "the name the file's facts suggested");
 }
 
+/// The import's tool failed for a cause the engine knows (a role the file names is missing): the
+/// notice says the cause and what to do, then that no database was left behind.
 #[test]
 fn a_failed_database_import_says_no_database_was_left_behind() {
     let db = dbee_testkit::require_testdb!();
     let mut ui = on_orders(db);
-    ui.execute("test.fakeTransfer", json!({ "ms": 400, "fail": { "code": "server" } }));
+    ui.execute("test.fakeTransfer", json!({ "ms": 400, "fail": { "code": "toolFailed" } }));
     import_dialog(&mut ui, "shop.sql");
     ui.until("IMPORT on", |ui| enabled(ui, "dialog-ok"));
     ui.click("dialog-ok");
