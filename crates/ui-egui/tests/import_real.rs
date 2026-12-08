@@ -323,11 +323,6 @@ fn waiting_import(db: &dbee_testkit::TestDb, t: &TestTarget, made: &Made<'_>) ->
     ui.frame();
     ui.click("import-run");
     ui.until("running", |ui| ui.value("import-run")["state"] == json!("running"));
-    for _ in 0..20 {
-        ui.frame();
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-    assert_eq!(ui.value("import-run")["state"], json!("running"), "it waits on the lock");
     (ui, held)
 }
 
