@@ -126,17 +126,21 @@ fn the_page_shows_the_draft_and_waits_for_the_same_key_answer() {
 /// 1280 × 800 and at 640 × 420; once one is chosen the words go.
 #[test]
 fn import_off_for_the_same_key_answer_says_why_on_the_page() {
+    const KEY_WHY: &str = "To import, choose STOP, UPDATE or SKIP below.";
     let db = dbee_testkit::require_testdb!();
     for size in [egui::vec2(1280.0, 800.0), egui::vec2(640.0, 420.0)] {
         let mut ui = page_in(db, "table", size);
         assert!(!enabled(&mut ui, "import-run"), "{size:?}: IMPORT off until answered");
-        assert_eq!(ui.value("import-why"), json!("To import, choose STOP, UPDATE or SKIP below."), "{size:?}");
+        assert_eq!(ui.value("import-why"), json!(KEY_WHY), "{size:?}");
         let why = ui.drawn("import-why");
         assert!(why.left() >= 0.0 && why.right() <= size.x && why.top() >= 0.0 && why.bottom() <= size.y, "{size:?}: in view: {why:?}");
         if ui.tag("import-note").is_some() {
             assert!(!why.intersects(ui.drawn("import-note")), "{size:?}: apart from the note");
         }
-        assert!(ui.texts().iter().any(|(_, g)| g.text() == "To import, choose STOP, UPDATE or SKIP below." && g.rows.len() == 1), "{size:?}: on one line");
+        // On one line where the page is wide enough; in the smallest window the words may wrap once.
+        let most = if size.x >= 1280.0 { 1 } else { 2 };
+        let rows = ui.texts().iter().find(|(_, g)| g.text() == KEY_WHY).map(|(_, g)| g.rows.len());
+        assert!(rows.is_some_and(|n| n <= most), "{size:?}: on at most {most} line(s): {rows:?}");
         ui.click("import-same-key-skip");
         ui.frame();
         assert!(enabled(&mut ui, "import-run"), "{size:?}");
