@@ -2124,4 +2124,26 @@ mod job_tests {
         assert_eq!(ended.map_err(|_| "still waits"), Ok(Err(ImportFailed::Cancelled)), "{:?}", conn.ran());
         assert!(conn.ran().iter().any(|s| s.contains("setval")), "{:?}", conn.ran());
     }
+
+    /// A preview sends its rows to PostgreSQL in one INSERT; only when the server refuses it, a
+    /// row at a time under a savepoint each, to name each row it refuses and the column.
+    #[test]
+    fn a_preview_sends_its_rows_in_one_statement_first() {
+        let stop = Arc::new(Stop::default());
+        let (code, note) = (text("code"), text("note"));
+        let rows: Vec<Vec<Option<String>>> = (0..20).map(|i| vec![Some(format!("C{i}")), Some("n".into())]).collect();
+        let inserts = |c: &Script| c.ran().iter().filter(|s| s.starts_with("INSERT")).count();
+        let conn = Script::new(Dialect::Postgres, &stop, |_| Answer::Done);
+        let dyn_conn: Arc<dyn Connection> = conn.clone();
+        let stored = block_on(dbee_transfer::import::preview_on(&dyn_conn, &table(), &[&code, &note], &rows)).unwrap();
+        assert_eq!((inserts(&conn), stored.refused.len()), (1, 0), "{:?}", conn.ran());
+        // The server refuses `C3`: the rows again one at a time, then `C3`'s cells alone.
+        let conn = Script::new(Dialect::Postgres, &stop, |s| {
+            if s.starts_with("INSERT") && s.contains("'C3'") { Answer::Fails(server_error()) } else { Answer::Done }
+        });
+        let dyn_conn: Arc<dyn Connection> = conn.clone();
+        let stored = block_on(dbee_transfer::import::preview_on(&dyn_conn, &table(), &[&code, &note], &rows)).unwrap();
+        assert_eq!(stored.refused.iter().map(|(i, c, _)| (*i, c.clone())).collect::<Vec<_>>(), [(3, Some("code".to_owned()))]);
+        assert_eq!(inserts(&conn), 1 + 20 + 1, "{:?}", conn.ran());
+    }
 }
