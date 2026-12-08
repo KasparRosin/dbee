@@ -16,6 +16,7 @@ use dbee_dump::inspect;
 use serde_json::json;
 
 use super::DatabaseError;
+use super::import::rows_only;
 use super::inspect::{fits, made_by, not_for, read_failed};
 use crate::jobs::Stop;
 use crate::transfers::{TransferError, Warning, WarningCode, blocking, cancelled, db_failed, part_failed};
@@ -116,6 +117,10 @@ async fn into_part(
         Ok::<_, EngineError>((text, facts))
     })
     .await??;
+    // Rows for tables the new file does not have: refused before SQLite runs any of it.
+    if facts.data_only && matches!(facts.kind, inspect::Kind::SqliteSql | inspect::Kind::Sql) {
+        return Err(rows_only(&facts));
+    }
     if !fits(facts.kind, DbKind::Sqlite) {
         return Err(not_for(facts.kind, DbKind::Sqlite));
     }
