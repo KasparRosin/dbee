@@ -519,6 +519,7 @@ fn table_import(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> 
     let progress = Arc::new(dbee_driver::transfer::Progress::new(None, None, None));
     let open = crate::transfers::side::open_side_connection(s, connection, dbee_driver::Purpose::Transfer, Arc::clone(&stop))?;
     let work = import_job(open, ask, Arc::clone(&stop), Arc::clone(&progress));
+    let work = async move { work.await.map_err(|e| with_outcome(e, ROLLED_BACK)) };
     let from = tab.map_or(crate::transfers::TransferFrom::Table(table), crate::transfers::TransferFrom::Tab);
     let then = move |s: &mut Session| {
         // The table has new rows and maybe a moved sequence: the catalog is read again.
@@ -617,7 +618,9 @@ async fn import_job(
 
 /// [`dbee_transfer::import::import_rows`] on `conn` to its end. A stop marks the gate cancelled
 /// and cancels the statement that runs (one waiting for a lock included); the import then rolls
-/// back. Once the gate let the COMMIT start, nothing is sent.
+/// back. A cancel request that reaches the server while no statement runs is lost, so it is sent
+/// again after [`crate::jobs::CANCEL_AGAIN_AFTER`], then every [`crate::jobs::CANCEL_AGAIN_EVERY`],
+/// until the import ends. Once the gate let the COMMIT start, nothing is sent.
 async fn rows_until_ended(
     conn: &Arc<dyn dbee_driver::Connection>,
     plan: &dbee_transfer::import::ImportPlan,
@@ -632,7 +635,12 @@ async fn rows_until_ended(
         () = async {
             stop.stopped().await;
             if gate.cancel() {
-                let _ = canceller.cancel().await;
+                let mut wait = crate::jobs::CANCEL_AGAIN_AFTER;
+                loop {
+                    let _ = canceller.cancel().await;
+                    tokio::time::sleep(wait).await;
+                    wait = crate::jobs::CANCEL_AGAIN_EVERY;
+                }
             }
             std::future::pending::<()>().await
         } => Err(dbee_transfer::import::ImportFailed::Cancelled),
@@ -644,11 +652,12 @@ fn import_failed(ask: &ImportAsk, f: dbee_transfer::import::ImportFailed) -> Eng
     import_failed_of(&ask.table.display(), &ask.path, f, "")
 }
 
-/// An import into `table` from `path` that wrote nothing; `also`, when not empty, is said before
-/// the closing "Nothing was imported.".
+/// An import into `table` from `path` that failed; `also`, when not empty, is said before the
+/// closing "Nothing was imported.". Its data's `outcome` is `unknown` when the COMMIT's answer
+/// was lost, else `rolledBack`.
 fn import_failed_of(table: &str, path: &std::path::Path, f: dbee_transfer::import::ImportFailed, also: &str) -> EngineError {
     use dbee_transfer::import::ImportFailed as F;
-    match f {
+    let e = match f {
         F::Read(e) => file_refused(path, &e),
         F::Value(p) | F::KeyMissing(p) => TransferError::BadValue { row: p.row, line: p.line, column: p.column.clone(), value: String::new() }
             .into_error(format!("Row {}: {}: {}.{also} Nothing was imported.", p.row, p.column, p.message)),
@@ -676,6 +685,35 @@ fn import_failed_of(table: &str, path: &std::path::Path, f: dbee_transfer::impor
         F::Db(e) => db_failed(&e),
         F::NotDropped { first, .. } => import_failed_of(table, path, *first, also),
         F::Cancelled => crate::transfers::cancelled(),
+        F::CommitUnknown(e) => {
+            let base = db_failed(&e);
+            let message = format!(
+                "The connection failed while the import into {table} was committing ({base}): the rows may or may not be stored. Look at {table} before importing again."
+            );
+            with_outcome(EngineError::Db { code: base.code(), message, data: base.data() }, UNKNOWN)
+        }
+    };
+    with_outcome(e, ROLLED_BACK)
+}
+
+/// `outcome` of a failed import: nothing was stored.
+const ROLLED_BACK: &str = "rolledBack";
+/// `outcome` of a failed import: the COMMIT's answer was lost, so the rows may or may not be stored.
+const UNKNOWN: &str = "unknown";
+
+/// `e` with `outcome` in its data, unless the data says one already.
+fn with_outcome(e: EngineError, outcome: &str) -> EngineError {
+    match e {
+        EngineError::Db { code, message, mut data } => {
+            if !data.is_object() {
+                data = json!({});
+            }
+            if let Some(o) = data.as_object_mut() {
+                o.entry("outcome").or_insert_with(|| json!(outcome));
+            }
+            EngineError::Db { code, message, data }
+        }
+        other => other,
     }
 }
 
@@ -730,6 +768,7 @@ fn new_table_import(s: &mut Session, params: &Json) -> Result<Outcome, EngineErr
     let open = crate::transfers::side::open_side_connection(s, connection, dbee_driver::Purpose::Transfer, Arc::clone(&stop))?;
     let catalog: Arc<std::sync::Mutex<Option<dbee_core::Catalog>>> = Arc::default();
     let work = new_table_job(open, ask, Arc::clone(&stop), Arc::clone(&progress), Arc::clone(&catalog));
+    let work = async move { work.await.map_err(|e| with_outcome(e, ROLLED_BACK)) };
     let from = tab.map_or(crate::transfers::TransferFrom::Schema(schema), crate::transfers::TransferFrom::Tab);
     let then = move |s: &mut Session| {
         // The catalog the job read after the table was made is the connection's when the result
@@ -1114,11 +1153,13 @@ fn from_first_part(column: &str) -> String {
 
 /// An import into a new table that failed, as `schema.importNewTable` answers it: the table is
 /// not there (rolled back, or dropped again), unless it could not be dropped, which the message
-/// says and `data.leftTable` (`{schema, name}`) names; `also`, when not empty, is said before the
-/// closing "Nothing was imported.".
+/// says and `data.leftTable` (`{schema, name}`) names. When the COMMIT's answer was lost, the
+/// table and its rows may be there: `data.leftTable` names it too, with `outcome: "unknown"`.
+/// `also`, when not empty, is said before the closing "Nothing was imported.".
 fn new_table_failed(table: &TableRef, path: &std::path::Path, f: dbee_transfer::import::ImportFailed, also: &str) -> EngineError {
     use dbee_transfer::import::ImportFailed as F;
-    match f {
+    let left = json!({ "schema": table.schema, "name": table.name });
+    let e = match f {
         F::SameKey { row, line, key } => {
             let named: serde_json::Map<String, Json> = key.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
             let words: Vec<String> = key.iter().map(|(k, v)| format!("{k} {}", v.as_deref().unwrap_or("NULL"))).collect();
@@ -1133,12 +1174,28 @@ fn new_table_failed(table: &TableRef, path: &std::path::Path, f: dbee_transfer::
                 data = json!({});
             }
             if let Some(o) = data.as_object_mut() {
-                o.insert("leftTable".into(), json!({ "schema": table.schema, "name": table.name }));
+                o.insert("leftTable".into(), left);
             }
             EngineError::Db { code: base.code(), message, data }
         }
+        F::CommitUnknown(e) => {
+            let base = db_failed(&e);
+            let name = table.display();
+            let message = format!(
+                "The connection failed while the import into the new table {name} was committing ({base}): the table and its rows may or may not be stored. Look for {name} before importing again."
+            );
+            let mut data = base.data();
+            if !data.is_object() {
+                data = json!({});
+            }
+            if let Some(o) = data.as_object_mut() {
+                o.insert("leftTable".into(), left);
+            }
+            with_outcome(EngineError::Db { code: base.code(), message, data }, UNKNOWN)
+        }
         other => import_failed_of(&table.display(), path, other, also),
-    }
+    };
+    with_outcome(e, ROLLED_BACK)
 }
 
 /// Opens or focuses the import tab into `into`: `{tab}`.
@@ -1663,5 +1720,272 @@ mod new_table_tests {
         }
         let e = new_table_failed(&table, path, ImportFailed::Cancelled, "");
         assert!(e.data().get("leftTable").is_none(), "{e}");
+    }
+}
+
+#[cfg(test)]
+mod job_tests {
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    use dbee_core::{Catalog, ResultSet};
+    use dbee_driver::{ApplyError, ApplyGate, BoxFuture, Cancel, Connection, DbError, DbFuture, Limits, ServerInfo, TransactionState};
+    use dbee_transfer::import::{ImportFailed, ImportPlan, SameKey};
+
+    use super::*;
+    use crate::jobs::Stop;
+    use crate::turns::tests::Quick;
+
+    /// How [`Script`] answers a statement.
+    enum Answer {
+        /// An empty result.
+        Done,
+        /// This error.
+        Fails(DbError),
+        /// The stop is set as the statement starts. The statement ends `Cancelled` once this many
+        /// cancel requests reached the connection: the ones before are lost, as a server loses a
+        /// request that comes while no statement runs.
+        StopsAfterCancels(usize),
+        /// The stop is set as the statement starts; the statement ends with an empty result once the
+        /// first cancel request came, which therefore stops nothing.
+        StopsThenEnds,
+    }
+
+    /// A connection that runs no SQL: it keeps each statement, answers it as `answer` says, and
+    /// counts the cancel requests sent to it.
+    struct Script {
+        quick: Quick,
+        dialect: Dialect,
+        ran: Mutex<Vec<String>>,
+        stop: Arc<Stop>,
+        answer: fn(&str) -> Answer,
+    }
+
+    impl Script {
+        fn new(dialect: Dialect, stop: &Arc<Stop>, answer: fn(&str) -> Answer) -> Arc<Script> {
+            Arc::new(Script { quick: Quick::default(), dialect, ran: Mutex::default(), stop: Arc::clone(stop), answer })
+        }
+
+        fn ran(&self) -> Vec<String> {
+            self.ran.lock().map(|r| r.clone()).unwrap_or_default()
+        }
+
+        async fn until_cancels(&self, n: usize) {
+            while self.quick.cancels() < n {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+    }
+
+    impl Connection for Script {
+        fn info(&self) -> &ServerInfo {
+            self.quick.info()
+        }
+        fn dialect(&self) -> Dialect {
+            self.dialect
+        }
+        fn is_closed(&self) -> bool {
+            false
+        }
+        fn canceller(&self) -> Arc<dyn Cancel> {
+            self.quick.canceller()
+        }
+        fn run<'a>(&'a self, sql: &'a str, _: Limits) -> DbFuture<'a, ResultSet> {
+            Box::pin(async move {
+                if let Ok(mut ran) = self.ran.lock() {
+                    ran.push(sql.to_owned());
+                }
+                match (self.answer)(sql) {
+                    Answer::Done => Ok(ResultSet::default()),
+                    Answer::Fails(e) => Err(e),
+                    Answer::StopsAfterCancels(n) => {
+                        let _ = self.stop.stop();
+                        self.until_cancels(n).await;
+                        Err(DbError::Cancelled)
+                    }
+                    Answer::StopsThenEnds => {
+                        let _ = self.stop.stop();
+                        self.until_cancels(1).await;
+                        Ok(ResultSet::default())
+                    }
+                }
+            })
+        }
+        fn run_untyped<'a>(&'a self, sql: &'a str, limits: Limits) -> DbFuture<'a, ResultSet> {
+            self.run(sql, limits)
+        }
+        fn scalar_u64<'a>(&'a self, _: &'a str) -> DbFuture<'a, u64> {
+            Box::pin(async { Err(DbError::Other("not in this test".into())) })
+        }
+        fn load_catalog(&self) -> DbFuture<'_, Catalog> {
+            Box::pin(async { Ok(Catalog::default()) })
+        }
+        fn apply<'a>(&'a self, _: &'a [String], _: &'a ApplyGate) -> BoxFuture<'a, Result<u64, ApplyError>> {
+            Box::pin(async { Err(ApplyError { index: 0, error: DbError::Other("not in this test".into()) }) })
+        }
+        fn transaction(&self) -> BoxFuture<'_, TransactionState> {
+            Box::pin(async { TransactionState::Idle })
+        }
+        fn close(&self) -> BoxFuture<'_, ()> {
+            Box::pin(async {})
+        }
+    }
+
+    fn text(name: &str) -> ColumnInfo {
+        ColumnInfo {
+            name: name.into(),
+            type_sql: "text".into(),
+            base_type: "text".into(),
+            class: dbee_core::TypeClass::Text,
+            not_null: false,
+            has_default: false,
+            generated: dbee_core::Generated::No,
+            hidden: false,
+            type_label: String::new(),
+            operators: dbee_core::Operators::Unnamed,
+        }
+    }
+
+    fn table() -> TableRef {
+        TableRef { schema: "app".into(), name: "notes".into() }
+    }
+
+    /// `code,note` with two rows, in a folder of its own kept while the test runs.
+    fn csv() -> (dbee_testkit::TempHome, PathBuf) {
+        let dir = dbee_testkit::temp_home(None, None);
+        let path = dir.home.join("notes.csv");
+        std::fs::write(&path, "code,note\nA1,a\nB2,b\n").unwrap();
+        (dir, path)
+    }
+
+    /// The import of [`csv`] into `app.notes (code, note)`, `code` its key when `keyed`.
+    fn plan(path: &std::path::Path, keyed: bool, create: Option<&str>) -> ImportPlan {
+        ImportPlan {
+            create: create.map(str::to_owned),
+            path: path.to_owned(),
+            kind: FileKind::Csv,
+            delimiter: Some(b','),
+            encoding: Encoding::Utf8,
+            read_as: ReadAs::default(),
+            table: table(),
+            file_columns: vec!["code".into(), "note".into()],
+            refuse_nul: false,
+            columns: vec![(text("code"), 0), (text("note"), 1)],
+            key: if keyed { vec![0] } else { Vec::new() },
+            same_key: if keyed { SameKey::Update } else { SameKey::Stop },
+        }
+    }
+
+    fn block_on<T>(f: impl std::future::Future<Output = T>) -> T {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(f)
+    }
+
+    /// The import of [`csv`] through `table.import`'s job on `conn`.
+    fn job(conn: &Arc<Script>, path: &std::path::Path, stop: &Arc<Stop>) -> Result<Json, EngineError> {
+        let ask = ImportAsk {
+            path: path.to_owned(),
+            file: FileSettings { kind: FileKind::Csv, delimiter: None, decimal: None, dates: None, encoding: None },
+            table: table(),
+            columns: vec![text("code"), text("note")],
+            key: Vec::new(),
+            given: Vec::new(),
+            fold: false,
+            nul_ok: true,
+            same_key: None,
+            scan_bytes: dbee_transfer::import::SCAN_BYTES,
+        };
+        let conn: Arc<dyn Connection> = Arc::clone(conn) as Arc<dyn Connection>;
+        let open = async move { Ok::<_, crate::transfers::side::SideError>(conn) };
+        let progress = Arc::new(dbee_driver::transfer::Progress::new(None, None, None));
+        block_on(import_job(open, ask, Arc::clone(stop), progress))
+    }
+
+    fn server_error() -> DbError {
+        DbError::Server(Box::new(dbee_driver::ServerError {
+            code: "40001".into(),
+            code_label: None,
+            message: "could not serialize access".into(),
+            detail: None,
+            hint: None,
+            position: None,
+            meaning: None,
+        }))
+    }
+
+    /// A COMMIT whose answer was lost may have stored the rows: the failure says so, with
+    /// `outcome: "unknown"`. A COMMIT the server refused, and a statement lost before it, stored
+    /// nothing: `outcome: "rolledBack"`.
+    #[test]
+    fn a_commit_whose_answer_was_lost_says_the_rows_may_be_stored() {
+        let (_dir, path) = csv();
+        let stop = Arc::new(Stop::default());
+        let conn = Script::new(Dialect::Postgres, &stop, |sql| if sql == "COMMIT" { Answer::Fails(DbError::ConnectionLost) } else { Answer::Done });
+        let e = job(&conn, &path, &stop).unwrap_err();
+        assert_eq!(e.data()["outcome"], "unknown", "{e} {}", e.data());
+        assert!(e.to_string().contains("may or may not"), "{e}");
+        assert!(e.to_string().contains("app.notes"), "{e}");
+        assert!(!e.to_string().contains("Nothing was imported"), "{e}");
+        let conn = Script::new(Dialect::Postgres, &stop, |sql| if sql == "COMMIT" { Answer::Fails(server_error()) } else { Answer::Done });
+        let e = job(&conn, &path, &stop).unwrap_err();
+        assert_eq!(e.data()["outcome"], "rolledBack", "{e} {}", e.data());
+        let conn =
+            Script::new(
+                Dialect::Postgres,
+                &stop,
+                |sql| if sql.starts_with("INSERT") { Answer::Fails(DbError::ConnectionLost) } else { Answer::Done },
+            );
+        let e = job(&conn, &path, &stop).unwrap_err();
+        assert_eq!(e.data()["outcome"], "rolledBack", "{e} {}", e.data());
+    }
+
+    /// On MySQL a new table's CREATE commits on its own. When the answer to the rows' COMMIT is
+    /// lost, the table may hold them: it is not dropped, and the failure names it.
+    #[test]
+    fn a_new_table_whose_commit_answer_was_lost_is_kept_and_named() {
+        let (_dir, path) = csv();
+        let stop = Arc::new(Stop::default());
+        let conn = Script::new(Dialect::MySql, &stop, |sql| if sql == "COMMIT" { Answer::Fails(DbError::ConnectionLost) } else { Answer::Done });
+        let dyn_conn: Arc<dyn Connection> = Arc::clone(&conn) as Arc<dyn Connection>;
+        let progress = dbee_driver::transfer::Progress::new(None, None, None);
+        let plan = plan(&path, false, Some("CREATE TABLE `app`.`notes` (`code` text, `note` text)"));
+        let f = block_on(rows_until_ended(&dyn_conn, &plan, &stop, &progress)).unwrap_err();
+        assert!(!conn.ran().iter().any(|s| s.starts_with("DROP")), "{:?}", conn.ran());
+        let e = new_table_failed(&table(), &path, f, "");
+        assert_eq!(e.data()["outcome"], "unknown", "{e} {}", e.data());
+        assert_eq!(e.data()["leftTable"], json!({ "schema": "app", "name": "notes" }), "{e}");
+        assert!(e.to_string().contains("may or may not"), "{e}");
+        assert!(!e.to_string().contains("Nothing was imported"), "{e}");
+    }
+
+    /// A cancel request the server lost (it came while no statement ran) is sent again while the
+    /// import has not ended: an INSERT that waits for a lock is stopped by the next one.
+    #[test]
+    fn a_lost_cancel_request_is_sent_again() {
+        let (_dir, path) = csv();
+        let stop = Arc::new(Stop::default());
+        let conn = Script::new(Dialect::Postgres, &stop, |sql| if sql.starts_with("INSERT") { Answer::StopsAfterCancels(2) } else { Answer::Done });
+        let dyn_conn: Arc<dyn Connection> = Arc::clone(&conn) as Arc<dyn Connection>;
+        let progress = dbee_driver::transfer::Progress::new(None, None, None);
+        let plan = plan(&path, false, None);
+        let ended = block_on(async { tokio::time::timeout(Duration::from_secs(15), rows_until_ended(&dyn_conn, &plan, &stop, &progress)).await });
+        let ended = ended.unwrap_or_else(|_| panic!("the import still waits after 15 s: {:?}", conn.ran()));
+        assert_eq!(ended.unwrap_err(), ImportFailed::Cancelled);
+    }
+
+    /// A stop that comes while the import is between two statements of a batch sends no further
+    /// one: the batch's INSERT does not start.
+    #[test]
+    fn a_stop_between_two_statements_starts_no_other() {
+        let (_dir, path) = csv();
+        let stop = Arc::new(Stop::default());
+        let conn = Script::new(Dialect::Postgres, &stop, |sql| if sql.starts_with("SELECT") { Answer::StopsThenEnds } else { Answer::Done });
+        let dyn_conn: Arc<dyn Connection> = Arc::clone(&conn) as Arc<dyn Connection>;
+        let progress = dbee_driver::transfer::Progress::new(None, None, None);
+        let plan = plan(&path, true, None);
+        let ended = block_on(async { tokio::time::timeout(Duration::from_secs(15), rows_until_ended(&dyn_conn, &plan, &stop, &progress)).await });
+        assert_eq!(ended.map_err(|_| "still waits"), Ok(Err(ImportFailed::Cancelled)));
+        let ran = conn.ran();
+        assert!(ran.iter().any(|s| s.starts_with("SELECT")), "{ran:?}");
+        assert!(!ran.iter().any(|s| s.starts_with("INSERT") || s.starts_with("UPDATE") || s.starts_with("SAVEPOINT")), "{ran:?}");
     }
 }
