@@ -110,6 +110,9 @@ async fn into_part(
         Ok::<_, EngineError>((text, facts))
     })
     .await??;
+    if facts.empty {
+        return Err(super::import::empty_file());
+    }
     if !fits(facts.kind, DbKind::Sqlite) {
         return Err(not_for(facts.kind, DbKind::Sqlite));
     }

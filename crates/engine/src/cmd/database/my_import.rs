@@ -242,9 +242,12 @@ async fn end_and_drop(conn: &dyn Connection, name: &str, user: &str) -> Result<(
 }
 
 /// Whether the file can be imported into a new `kind` database, or why not: a MySQL-family dump
-/// that ends as its tool ends one, or SQL no known tool made; not rows alone, not another
-/// engine's dump.
+/// that ends as its tool ends one, or SQL no known tool made; not an empty file, not rows alone,
+/// not another engine's dump.
 fn check_file(facts: &Inspected, kind: DbKind) -> Result<(), EngineError> {
+    if facts.empty {
+        return Err(super::import::empty_file());
+    }
     if facts.data_only && matches!(facts.kind, Kind::MysqlSql | Kind::MariadbSql | Kind::Sql) {
         return Err(rows_only(facts));
     }
