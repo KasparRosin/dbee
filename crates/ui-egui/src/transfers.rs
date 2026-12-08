@@ -970,10 +970,17 @@ mod tests {
             "The import failed: the file cannot be opened. No database was left behind."
         );
         let role = json!({ "tool": "psql", "firstLine": "psql:<stdin>:12: ERROR:  role \"app_owner\" does not exist", "known": "roleMissing", "object": "app_owner" });
+        assert_eq!(import_failed("toolFailed", "m", role.clone()), "Role app_owner doesn't exist on this server. No database was left behind.");
+        // Keep owners and grants sent on (an archive's): turning it off is what to do.
+        let kept = json!({ "path": "/tmp/shop.dump", "name": "shop_new", "keepOwners": true });
+        let e = EngineError::Db { code: "toolFailed", message: "m".into(), data: role };
         assert_eq!(
-            import_failed("toolFailed", "m", role),
-            "Role app_owner doesn't exist here: turn off Keep owners and grants. No database was left behind."
+            ended("database.import", &kept, &Err(e), "shop", None).flatten().map(|n| n.text.to_string()).as_deref(),
+            Some("Role app_owner doesn't exist here: turn off Keep owners and grants. No database was left behind.")
         );
+        let definer = json!({ "tool": "mysql", "firstLine": "ERROR 1449 (HY000) at line 9: The user specified as a definer ('dev'@'%') does not exist",
+                              "known": "definerMissing", "object": "'dev'@'%'" });
+        assert_eq!(import_failed("toolFailed", "m", definer), "User 'dev'@'%' doesn't exist on this server. No database was left behind.");
         // SQLite's import runs the file itself: the server's words after the file's name.
         let server = json!({ "serverCode": "1", "message": "no such table: orders" });
         assert_eq!(import_failed("server", "m", server), "shop.sql failed: no such table: orders. No database was left behind.");
