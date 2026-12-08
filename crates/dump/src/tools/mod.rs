@@ -25,5 +25,5 @@ pub fn product(family: ToolFamily) -> &'static str {
 pub use env::{Os, OsRelease, ToolEnv};
 pub use hints::{Hint, Repository, install_hint};
 pub use rules::{ArchiveFormat, Misfit, Need, Verdict, choose};
-pub use search::{Found, MAX_CANDIDATES, PROBE_LIMIT, Search, found_major, search};
+pub use search::{Client, Found, MAX_CANDIDATES, PROBE_LIMIT, Search, found_major, search};
 pub use version::{Reported, Version, parse_version_line};

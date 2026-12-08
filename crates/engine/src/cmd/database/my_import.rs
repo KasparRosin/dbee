@@ -236,14 +236,12 @@ async fn into_new(
     conn.close().await;
     progress.bytes.store(std::fs::metadata(&plan.path).map(|m| m.len()).unwrap_or(0), Ordering::Relaxed);
     Ok(json!({
-        "into": "new",
         "database": plan.name,
         "path": plan.path,
         "statements": done.statements,
         "rows": done.rows,
         "warnings": repointed_warning(filter.repointed(), &plan.name, facts.database.as_deref()),
         "tool": Json::Null,
-        "replaced": Json::Null,
     }))
 }
 

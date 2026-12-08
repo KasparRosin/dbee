@@ -52,8 +52,8 @@
 //! `00:01.2`), `status-cancel`, `status-lost`, `status-reconnect`, `status-transaction`; for a
 //! transfer `status-transfer` (value: its whole sentence), `status-transfer-share` (value: `12 of
 //! 48`, `41%`), `status-transfer-object` (value: as written), `status-transfer-step` (value: the
-//! step's code: `committing`, `swapping`, `undoing`, `cleaning`) and `status-stopping`, with
-//! `status-timer` and `status-cancel` (off while it commits, absent while it undoes).
+//! step's code: `committing`, `cleaning`) and `status-stopping`, with `status-timer` and
+//! `status-cancel` (off while it commits).
 
 use std::collections::HashMap;
 use std::path::Path;

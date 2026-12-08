@@ -245,14 +245,10 @@ pub fn scene(ui: &mut Ui, name: &str) {
         }
         "notice-warnings" => {
             let (two, five) = warnings();
-            let replaced = Words::from("Imported ")
-                .name("shop-2026-12-04-1432.dump")
-                .plain(" into ")
-                .name("shop")
-                .plain(": 48 tables and 3 views replaced, 3 foreign keys and the grants kept.");
+            let imported = Words::from("Imported into the new database ").name("shop_2026_12_04").plain(".");
             let toasts = [
                 Toast::success(exported()).action("Open folder").warnings(&two, Some("Details")),
-                Toast::success(replaced).warnings(&five, Some("Details")),
+                Toast::success(imported).warnings(&five, Some("Details")),
             ];
             toast::show(ui.ctx(), &toasts, SLIM_BAR_H);
         }
@@ -295,7 +291,7 @@ pub fn scene(ui: &mut Ui, name: &str) {
     }
 }
 
-/// A result's warnings: two (an export's), and five (a replace's, past the three shown).
+/// A result's warnings: two (an export's), and five (an import's, past the three shown).
 fn warnings() -> (Vec<Words>, Vec<Words>) {
     let two = vec![
         Words::default().name("docs_fts").plain(" keeps no rows, so only its definition is in the file."),
@@ -408,16 +404,16 @@ fn running_rows(ui: &mut Ui) {
     }
 }
 
-/// An import's INTO before a choice: no segment chosen.
-const INTO: [(Option<u8>, &str); 2] = [(Some(0), "New database"), (Some(1), "Replace")];
+/// The import page's same-key choice before a choice: no segment chosen.
+const SAME_KEY: [(Option<u8>, &str); 3] = [(Some(0), "Stop"), (Some(1), "Update"), (Some(2), "Skip")];
 
-/// INTO with nothing chosen; a FROM column with its error edge, closed and focused, with the
+/// The same-key choice with nothing chosen; a FROM column with its error edge, closed and focused, with the
 /// field's error line under it.
 fn small_states(ui: &mut Ui) {
     let focused = Look { focused: true, ..Look::default() };
     ui.spacing_mut().item_spacing.y = SPACE_4;
-    super::input::label(ui, "Into", |_| {});
-    ui.add(Segmented::caps(&mut None, &INTO));
+    super::input::label(ui, "Same key", |_| {});
+    ui.add(Segmented::caps(&mut None, &SAME_KEY));
     ui.add_space(SPACE_16);
     super::input::label(ui, "From", |_| {});
     ui.horizontal(|ui| {
@@ -463,9 +459,9 @@ fn log_boxes(ui: &mut Ui, short: bool) {
     }
 }
 
-/// A transfer in each of its looks: items counted with the object, a share, committing, a swap,
-/// stopping during a swap.
-fn transfers() -> [Activity; 6] {
+/// A transfer in each of its looks: items counted with the object, a share, committing,
+/// cleaning up.
+fn transfers() -> [Activity; 4] {
     let s = Duration::from_millis;
     let t = |share, object: Option<&str>, step, stopping, elapsed| Transfer {
         elapsed: Some(s(elapsed)),
@@ -474,14 +470,11 @@ fn transfers() -> [Activity; 6] {
         step,
         stopping,
         sentence: String::new(),
-        step_hover: String::new(),
     };
     [
         Activity::Exporting(t(Some(Share::Items { done: 12, total: 48 }), Some("public.orders"), None, false, 72_400)),
         Activity::Exporting(t(Some(Share::Part(0.41)), Some("select o.id, c.name from shop.orders o"), None, false, 42_000)),
         Activity::Importing(t(Some(Share::Part(1.0)), None, Some(Step::Committing), false, 130_300)),
-        Activity::Importing(t(Some(Share::Items { done: 48, total: 48 }), None, Some(Step::Swapping), false, 131_000)),
-        Activity::Importing(t(None, None, Some(Step::Undoing), true, 131_400)),
         Activity::Importing(t(Some(Share::Part(1.0)), None, Some(Step::Cleaning), false, 132_100)),
     ]
 }
@@ -1362,7 +1355,7 @@ fn bars(ui: &mut Ui) {
 fn transfer_bars(ui: &mut Ui) {
     section(
         ui,
-        "status/transfer: share, object, timer, CANCEL; 41% and a statement; committing (CANCEL off); swapping tables; STOPPING while undoing; cleaning up; then at 640 wide",
+        "status/transfer: share, object, timer, CANCEL; 41% and a statement; committing (CANCEL off); cleaning up; then at 640 wide",
         SPACE_8,
         |ui| {
             let facts = Facts { address: Some(&PG14), server: Some("PostgreSQL 14.24"), ..Facts::default() };
@@ -2147,7 +2140,7 @@ fn choices(ui: &mut Ui) {
     section(ui, "segmented caps, 2 segments; over a choice not made yet", SPACE_8, |ui| {
         ui.spacing_mut().item_spacing.x = ROW_GAP;
         ui.add(Segmented::caps(&mut 0, &views));
-        ui.add(Segmented::caps(&mut None, &INTO));
+        ui.add(Segmented::caps(&mut None, &SAME_KEY));
     });
     section(ui, "segmented small, 3 and 5 segments", SPACE_8, |ui| {
         ui.spacing_mut().item_spacing.x = ROW_GAP;

@@ -4,13 +4,16 @@
 //! Safety, as this starts programs found on disk:
 //! - only absolute folders are searched (a relative `PATH` entry such as `.` follows whatever
 //!   folder dbee runs in), and a relative pick is ignored;
-//! - a candidate another user could have replaced (writable by others, or in a folder they could
-//!   change: [`not_trusted`]) is listed but never run;
-//! - a candidate is run only with `--version`, with no environment but `LC_ALL=C` (and Windows's
-//!   `SystemRoot`), its own folder as the working folder, no stdin and stderr dropped;
-//! - at most [`MAX_CANDIDATES`] are run, each for at most [`PROBE_LIMIT`], and only the first
-//!   [`LINE_MAX`] bytes of the first line are read; the line is hostile text
-//!   ([`super::parse_version_line`]).
+//! - on Linux, macOS and FreeBSD a candidate another user could have replaced (writable by
+//!   others, or in a folder they could change: [`not_trusted`]) is listed but never run; on
+//!   Windows, where dbee reads no access lists, only the pick and the installers' folders are
+//!   searched ([`sources`]);
+//! - a candidate is run only with `--version` (an import client also once for its help), with no
+//!   environment but `LC_ALL=C` (and Windows's `SystemRoot`), its own folder as the working
+//!   folder, no stdin and stderr dropped;
+//! - at most [`MAX_CANDIDATES`] tools are run (and the client beside each), each run for at most
+//!   [`PROBE_LIMIT`], and only the first [`LINE_MAX`] bytes of the first line are read (of a help,
+//!   [`HELP_MAX`]); what they print is hostile text ([`super::parse_version_line`]).
 
 use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Read};
@@ -35,8 +38,12 @@ pub(crate) const LINE_MAX: usize = 256;
 const GLOB_SCAN: usize = 8192;
 const GLOB_MATCHES: usize = 64;
 
-/// A Postgres set is one folder holding both (`psql` is not needed: dbee runs dump files itself).
+/// A Postgres set is one folder holding both. Its `psql` is looked for beside them
+/// ([`Found::client`]); an export never needs it.
 const PG_SET: [&str; 2] = ["pg_dump", "pg_restore"];
+
+/// The most bytes of a client's help read.
+const HELP_MAX: u64 = 256 * 1024;
 
 /// Where a folder pattern is read from.
 #[derive(Clone, Copy)]
@@ -111,7 +118,42 @@ pub struct Found {
     real: PathBuf,
     /// A Postgres set's `pg_restore`, links resolved, as the search checked it.
     restore: Option<PathBuf>,
+    /// The client that runs a plain dump, found beside the tool.
+    client: Option<Client>,
     suffix: &'static str,
+}
+
+/// The client that runs a plain dump into a database, found beside a dump tool (`psql` beside
+/// `pg_dump`, `mysql` beside `mysqldump`, `mariadb` beside `mariadb-dump`): checked as the tool
+/// is, then run once with `--version` and once for its help.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Client {
+    /// Its name without `.exe`: `psql`, `mysql`, `mariadb`.
+    pub tool: String,
+    /// Its path as named in the dump tool's folder.
+    pub path: PathBuf,
+    /// What its version line says; `None` when it gave none in time or none dbee reads, or was
+    /// not run.
+    pub reported: Option<Reported>,
+    /// Its `--version` passed [`ToolEnv::probe_limit`].
+    pub no_answer: bool,
+    /// Why another user could have replaced it, as [`Found::not_trusted`]: such a client is never
+    /// run, so [`Client::reported`] is `None`.
+    pub not_trusted: Option<String>,
+    /// Its help lists every switch an import gives it to turn its own commands off, by the family
+    /// its version line names: psql's `\restrict`, mysql's `--commands` and `--system-command`,
+    /// mariadb's `--sandbox`.
+    pub has_switch: bool,
+    /// Its real file, links resolved, as the search checked it.
+    real: PathBuf,
+}
+
+impl Client {
+    /// The program an import starts: the real file the search checked, as [`Found::program`] is
+    /// for the dump tool.
+    pub fn program(&self) -> &Path {
+        &self.real
+    }
 }
 
 impl Found {
@@ -132,6 +174,12 @@ impl Found {
     /// as [`Found::program`] is for the set's `pg_dump`. `None` for any other tool.
     pub fn restore_program(&self) -> Option<&Path> {
         self.restore.as_deref()
+    }
+
+    /// The client found beside the tool, whether it may run or not ([`Client::misfit`]); `None`
+    /// when there is none.
+    pub fn client(&self) -> Option<&Client> {
+        self.client.as_ref()
     }
 }
 
@@ -158,10 +206,12 @@ struct Source {
     picked: bool,
 }
 
-/// Lists `family`'s tools in the search order (the pick, `DBEE_TOOLS_PATH`, `PATH`, the OS
-/// folders), running each candidate once for its version. Debian's `pg_wrapper` is passed over
+/// Lists `family`'s tools in the search order ([`sources`]: the pick, `DBEE_TOOLS_PATH`, `PATH`,
+/// the OS folders; on Windows the pick and the OS folders), running each candidate once for its
+/// version. Debian's `pg_wrapper` is passed over
 /// unrun: it answers with the newest installed version, not its own. A file reached twice (by two
-/// folders, or by links) is run once.
+/// folders, or by links) is run once. Beside each tool its import client is looked for and checked
+/// the same way ([`Found::client`]).
 pub fn search(env: &ToolEnv, family: ToolFamily) -> Search {
     if env.flatpak {
         return Search { found: Vec::new(), sandboxed: true };
@@ -209,6 +259,7 @@ pub fn search(env: &ToolEnv, family: ToolFamily) -> Search {
                 not_trusted = plugins_not_trusted(&real);
             }
             let (reported, no_answer) = if not_trusted.is_some() { (None, false) } else { probe(&real, &source.folder, env.probe_limit) };
+            let client = client_name(&name).and_then(|c| client_beside(env, family, &source.folder, &c));
             found.push(Found {
                 tool: name,
                 folder: source.folder.clone(),
@@ -218,6 +269,7 @@ pub fn search(env: &ToolEnv, family: ToolFamily) -> Search {
                 not_trusted,
                 real,
                 restore,
+                client,
                 suffix,
             });
         }
@@ -225,12 +277,75 @@ pub fn search(env: &ToolEnv, family: ToolFamily) -> Search {
     Search { found, sandboxed: false }
 }
 
+/// The client looked for beside the dump tool `tool`: `psql` beside `pg_dump`, `mysql` beside
+/// `mysqldump`, `mariadb` beside `mariadb-dump`; a pick's own ending is kept (`mysql-8.4` beside
+/// `mysqldump-8.4`).
+fn client_name(tool: &str) -> Option<String> {
+    if tool == PG_SET[0] {
+        return Some("psql".to_owned());
+    }
+    tool.strip_prefix("mariadb-dump")
+        .map(|rest| format!("mariadb{rest}"))
+        .or_else(|| tool.strip_prefix("mysqldump").map(|rest| format!("mysql{rest}")))
+}
+
+/// The client `name` in `folder` of a `family` search, when it is there: checked as the dump tool
+/// is (in an isolated run's folders, not writable by others, nor its MySQL-family plugins), then
+/// asked for its version and, when it gave one, for its help ([`switches`]).
+fn client_beside(env: &ToolEnv, family: ToolFamily, folder: &Path, name: &str) -> Option<Client> {
+    let path = folder.join(format!("{name}{}", suffix(env.os)));
+    let real = runnable(&path).filter(|r| confined_in(env, r))?;
+    let mut not_trusted = not_trusted(&real);
+    if family != ToolFamily::Postgres && not_trusted.is_none() {
+        not_trusted = plugins_not_trusted(&real);
+    }
+    let (reported, no_answer) = if not_trusted.is_some() { (None, false) } else { probe(&real, folder, env.probe_limit) };
+    let has_switch = reported.as_ref().is_some_and(|r| {
+        let (args, options) = switches(r.family);
+        ask(&real, folder, env.probe_limit, args, move |out| Some(lists(out, options))).0 == Some(true)
+    });
+    Some(Client { tool: name.to_owned(), path, reported, no_answer, not_trusted, has_switch, real })
+}
+
+/// How a client of `family` is asked for its help, and the switches it must list: those an import
+/// gives it to turn its own commands off. A MySQL-family client reads no option file for it.
+fn switches(family: ToolFamily) -> (&'static [&'static str], &'static [&'static str]) {
+    match family {
+        ToolFamily::Postgres => (&["--help=commands"], &["\\restrict"]),
+        ToolFamily::Mysql => (&["--no-defaults", "--help"], &["--commands", "--system-command"]),
+        ToolFamily::Mariadb => (&["--no-defaults", "--help"], &["--sandbox"]),
+    }
+}
+
+/// Whether the help `out` (its first [`HELP_MAX`] bytes) lists each of `options`: as one of a
+/// line's first two words, alone, before a `,`, or followed by `=` or `[` (`--sandbox`,
+/// `-S, --socket=name`, `\restrict RESTRICT_KEY`), never in a description.
+fn lists(out: impl Read, options: &[&str]) -> bool {
+    let mut text = Vec::new();
+    if out.take(HELP_MAX).read_to_end(&mut text).is_err() {
+        return false;
+    }
+    let text = String::from_utf8_lossy(&text);
+    let named = |word: &str, option: &str| {
+        let word = word.trim_end_matches(',');
+        word == option || word.strip_prefix(option).is_some_and(|rest| rest.starts_with(['=', '[']))
+    };
+    options.iter().all(|&o| text.lines().any(|line| line.split_whitespace().take(2).any(|w| named(w, o))))
+}
+
 /// Whether the real file `real` lies in one of an isolated run's folders ([`ToolEnv::confined`]).
 fn confined_in(env: &ToolEnv, real: &Path) -> bool {
     env.confined.as_ref().is_none_or(|dirs| dirs.iter().any(|d| real.starts_with(d)))
 }
 
-/// The folders in search order, absolute ones only.
+/// The folders in search order, absolute ones only: the pick, `DBEE_TOOLS_PATH`, `PATH`, the OS
+/// folders.
+///
+/// On Windows only the pick and the installers' own folders under `%ProgramFiles%` are searched.
+/// dbee reads no access lists there, so it cannot tell who may change a folder on `PATH` or in
+/// `DBEE_TOOLS_PATH` (a folder made under `C:\` lets every signed-in user change it); the
+/// installers' folders take the rights of `%ProgramFiles%`, where only administrators write, and
+/// the pick is the user's own choice. Nothing is checked about any of them ([`not_trusted`]).
 fn sources(env: &ToolEnv, family: ToolFamily) -> Vec<Source> {
     let suffix = suffix(env.os);
     let mut out = Vec::new();
@@ -245,7 +360,9 @@ fn sources(env: &ToolEnv, family: ToolFamily) -> Vec<Source> {
             out.push(Source { folder: folder.to_path_buf(), only, picked: true });
         }
     }
-    let listed = env.tools_path.iter().chain(&env.path).filter(|f| f.is_absolute()).cloned();
+    let listed: &[PathBuf] = if env.os == Os::Windows { &[] } else { &env.tools_path };
+    let path: &[PathBuf] = if env.os == Os::Windows { &[] } else { &env.path };
+    let listed = listed.iter().chain(path).filter(|f| f.is_absolute()).cloned();
     let os_folders = places(env.os, family).iter().flat_map(|(base, pattern)| {
         let base = match base {
             Base::Root => Some(env.root.as_path()),
@@ -301,10 +418,14 @@ fn runnable(file: &Path) -> Option<PathBuf> {
 /// taken), or a folder above it is writable by others without the sticky bit (anyone could then
 /// rename the folders below). A folder whose metadata cannot be read counts as writable.
 ///
-/// Group-writable files and folders, and their owners, are not checked: a private group (each
-/// user's own, as Ubuntu gives home folders 0775) cannot be told from a shared one without the
-/// group database, and a shared Homebrew is group-writable by design. A member of such a group
-/// can still replace the program; so can anyone on a system without Unix modes.
+/// Owners are not checked: a tool is as trusted as the account that installed it (root, the user,
+/// or the account a shared Homebrew or an unpacked tarball belongs to). Group-writable files and
+/// folders are not checked either: a private group (each user's own, as Ubuntu gives home folders
+/// 0775) cannot be told from a shared one without the group database, and a shared Homebrew is
+/// group-writable by design. A member of such a group can still replace the program.
+///
+/// On Windows nothing is checked here: [`sources`] searches only folders whose writers it need not
+/// judge.
 #[cfg(unix)]
 fn not_trusted(real: &Path) -> Option<String> {
     use std::os::unix::fs::PermissionsExt;
@@ -380,11 +501,25 @@ fn executable(_meta: &std::fs::Metadata) -> bool {
 }
 
 /// Runs `file --version` within `limit` and reads its first line, and whether it passed the
-/// limit. A candidate that does not answer in time is killed; one whose output is held open by a
-/// child of its own leaves only the reading thread waiting, never the caller.
+/// limit.
 fn probe(file: &Path, folder: &Path, limit: Duration) -> (Option<Reported>, bool) {
+    let (line, late) = ask(file, folder, limit, &["--version"], first_line);
+    (line.and_then(|l| parse_version_line(&l)), late)
+}
+
+/// Runs `file` with `args` within `limit` and gives its output to `read`: what `read` made of it,
+/// and whether it passed the limit. A program that does not answer in time is killed; one whose
+/// output is held open by a child of its own leaves only the reading thread waiting, never the
+/// caller.
+fn ask<T: Send + 'static>(
+    file: &Path,
+    folder: &Path,
+    limit: Duration,
+    args: &[&str],
+    read: impl FnOnce(std::process::ChildStdout) -> Option<T> + Send + 'static,
+) -> (Option<T>, bool) {
     let mut command = Command::new(file);
-    command.arg("--version").env_clear().env("LC_ALL", "C").current_dir(folder).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    command.args(args).env_clear().env("LC_ALL", "C").current_dir(folder).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
     // Windows programs need `SystemRoot` to start at all (untested here).
     if let Some(root) = std::env::var_os("SystemRoot").filter(|_| cfg!(windows)) {
         command.env("SystemRoot", root);
@@ -404,11 +539,11 @@ fn probe(file: &Path, folder: &Path, limit: Duration) -> (Option<Reported>, bool
     };
     let limit = limit.saturating_sub(started.elapsed());
     let mut late = false;
-    let line = child.stdout.take().and_then(|stdout| {
+    let answer = child.stdout.take().and_then(|stdout| {
         let (tx, rx) = mpsc::channel();
-        std::thread::Builder::new().name("dbee-tool-version".into()).spawn(move || tx.send(first_line(stdout))).ok()?;
+        std::thread::Builder::new().name("dbee-tool-version".into()).spawn(move || tx.send(read(stdout))).ok()?;
         match rx.recv_timeout(limit) {
-            Ok(line) => line,
+            Ok(answer) => answer,
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 late = true;
                 None
@@ -418,7 +553,7 @@ fn probe(file: &Path, folder: &Path, limit: Duration) -> (Option<Reported>, bool
     });
     let _ = child.kill();
     let _ = child.wait();
-    (line.and_then(|l| parse_version_line(&l)), late)
+    (answer, late)
 }
 
 /// The first line of `out`, when it ends within [`LINE_MAX`] bytes (or the output ends there).

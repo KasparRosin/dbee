@@ -3,7 +3,7 @@
 
 use std::cmp::Reverse;
 
-use super::{Found, ToolFamily, Version, product};
+use super::{Client, Found, ToolFamily, Version, product};
 
 /// A Postgres custom-format archive's format version, from its header (`1.16`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -89,11 +89,15 @@ pub enum Need {
     Export { family: ToolFamily, server: Version },
     /// Exporting a Postgres database as plain SQL: as [`Need::Export`], and a `pg_dump` with the
     /// `\restrict` fix ([`RESTRICT_FIX`]), since a plain file is meant to be run by `psql`. An
-    /// archive needs no such minor: it holds no psql script; the script a restore makes comes from
-    /// the `pg_restore` that reads it, and dbee's own import runs no psql meta-command.
+    /// archive needs no such minor: it holds no psql script, and `pg_restore` reads it. A plain
+    /// file is imported only by a `psql` whose help lists `\restrict` ([`Need::Import`]).
     PgPlainExport { server: Version },
     /// Importing a Postgres custom-format archive: only `pg_restore`, which never connects.
     PgImport { archive: ArchiveFormat },
+    /// Importing a plain dump into a `family` server at `server`: the family's client found beside
+    /// a dump tool ([`Found::client`]), of the server's family, whose help lists the switch that
+    /// turns its own commands off ([`Client::has_switch`]). Its version is the client's own.
+    Import { family: ToolFamily, server: Version },
 }
 
 impl Need {
@@ -104,13 +108,42 @@ impl Need {
             Need::Export { family: ToolFamily::Mysql, .. } => "mysqldump",
             Need::Export { family: ToolFamily::Mariadb, .. } => "mariadb-dump",
             Need::PgImport { .. } => "pg_restore",
+            Need::Import { family: ToolFamily::Postgres, .. } => "psql",
+            Need::Import { family: ToolFamily::Mysql, .. } => "mysql",
+            Need::Import { family: ToolFamily::Mariadb, .. } => "mariadb",
         }
     }
 
+    /// The import of a plain dump into the server this need is for: [`Need::Import`] of its family
+    /// and server version (a [`Need::PgImport`], which names no server, at version 0). An export's
+    /// search, turned to the client: the same folders, and TLS rules read for the client's version.
+    pub fn plain_import(&self) -> Need {
+        match *self {
+            Need::Export { family, server } | Need::Import { family, server } => Need::Import { family, server },
+            Need::PgPlainExport { server } => Need::Import { family: ToolFamily::Postgres, server },
+            Need::PgImport { .. } => Need::Import { family: ToolFamily::Postgres, server: Version { major: 0, minor: 0, patch: 0 } },
+        }
+    }
+
+    /// The version the rules read of `found`: its client's for [`Need::Import`], else its own.
+    pub fn version_of(&self, found: &Found) -> Option<Version> {
+        let reported = match self {
+            Need::Import { .. } => found.client()?.reported.as_ref(),
+            _ => found.reported.as_ref(),
+        };
+        reported.map(|r| r.version)
+    }
+
     /// The lowest version that fits, as the dialog says it: `18` for Postgres, `8.0` for MySQL and
-    /// MariaDB, the first major that reads an archive's format.
+    /// MariaDB, the first major that reads an archive's format. For an import's client, where the
+    /// help decides, the release to install: as a plain export's (Postgres) or an export's
+    /// (MariaDB) of the server's series, the server's major.minor for MySQL, whose first client
+    /// with the switches dbee does not know.
     pub fn at_least(&self) -> String {
         match self {
+            Need::Import { family: ToolFamily::Postgres, server } => Need::PgPlainExport { server: *server }.at_least(),
+            Need::Import { family: ToolFamily::Mariadb, server } => Need::Export { family: ToolFamily::Mariadb, server: *server }.at_least(),
+            Need::Import { family: ToolFamily::Mysql, server } => said(Version { major: server.major, minor: server.minor, patch: 0 }),
             Need::Export { family: ToolFamily::Postgres, server } => server.major.to_string(),
             Need::PgPlainExport { server } => match restrict_fix(server.major) {
                 Some((major, minor)) => format!("{major}.{minor}"),
@@ -142,6 +175,11 @@ pub enum Misfit {
     /// Another user could have replaced it: what is writable by others, as [`Found::not_trusted`]
     /// says it. It was not run, not even for its version.
     NotTrusted(String),
+    /// An import's client (`tool`, as it is named) whose help does not list the switch that turns
+    /// its own commands off: a `family` client too old for it, or one built without it.
+    ClientTooOld { tool: String, family: ToolFamily },
+    /// No import client (`tool`) beside the dump tool.
+    NoClient(String),
 }
 
 impl Misfit {
@@ -154,7 +192,43 @@ impl Misfit {
             Misfit::OlderThan(v) => format!("older than {v}"),
             Misfit::CannotReadArchive(a) => format!("cannot read archive format {}.{}", a.major, a.minor),
             Misfit::NotTrusted(what) => format!("not run: {what}"),
+            Misfit::ClientTooOld { tool, family } => {
+                let releases: Vec<String> = match family {
+                    ToolFamily::Postgres => RESTRICT_FIX.iter().map(|(major, minor)| format!("{major}.{minor}")).collect(),
+                    ToolFamily::Mariadb => MARIADB_CLIENT_FIX.iter().map(|v| said(*v)).collect(),
+                    // The first MySQL client with `--commands` and `--system-command` is not known here.
+                    ToolFamily::Mysql => Vec::new(),
+                };
+                let product = product(*family);
+                let install = match releases.split_last() {
+                    Some((newest, [])) => format!("the {product} client {newest} or newer"),
+                    Some((newest, older)) => format!("the {product} client {newest} or newer (or {})", older.join(", ")),
+                    None => format!("a newer {product} client"),
+                };
+                format!("this {tool} cannot turn off its own commands; install {install}")
+            }
+            Misfit::NoClient(tool) => format!("no {tool} beside it"),
         }
+    }
+}
+
+impl Client {
+    /// Why this client may not run an import into a `family` server, or `None`: not trusted, no
+    /// version, another family's, or without the switch ([`Client::has_switch`]).
+    pub fn misfit(&self, family: ToolFamily) -> Option<Misfit> {
+        if let Some(what) = &self.not_trusted {
+            return Some(Misfit::NotTrusted(what.clone()));
+        }
+        if self.no_answer {
+            return Some(Misfit::NoAnswer);
+        }
+        let Some(r) = &self.reported else {
+            return Some(Misfit::NoVersion);
+        };
+        if r.family != family {
+            return Some(Misfit::WrongFamily { is: r.family, needed: family });
+        }
+        (!self.has_switch).then(|| Misfit::ClientTooOld { tool: self.tool.clone(), family })
     }
 }
 
@@ -173,31 +247,33 @@ pub struct Verdict {
 /// - a Postgres export: the set of the server's own major, else the lowest major above it, never
 ///   the newest; of that major the newest minor;
 /// - a MySQL or MariaDB export: a tool of the server's family at least its major.minor, the newest;
-/// - a Postgres archive's import: the newest `pg_restore` that reads its format.
+/// - a Postgres archive's import: the newest `pg_restore` that reads its format;
+/// - a plain dump's import: the newest client that may run ([`Client::misfit`]).
 ///
 /// Of equal versions the first in search order is taken.
 pub fn choose(found: &[Found], need: &Need) -> Verdict {
     let misfits: Vec<Option<Misfit>> = found.iter().map(|f| misfit(f, need)).collect();
     let fitting = || {
-        found
-            .iter()
-            .zip(&misfits)
-            .enumerate()
-            .filter(|(_, (_, m))| m.is_none())
-            .filter_map(|(i, (f, _))| Some((i, f.picked, f.reported.as_ref()?.version)))
+        found.iter().zip(&misfits).enumerate().filter(|(_, (_, m))| m.is_none()).filter_map(|(i, (f, _))| Some((i, f.picked, need.version_of(f)?)))
     };
     let picked = fitting().find(|(_, picked, _)| *picked);
     let best = match need {
         // The lowest fitting major, and of it the newest minor: a set with fewer fixes never wins
         // over a newer one beside it.
         Need::Export { family: ToolFamily::Postgres, .. } | Need::PgPlainExport { .. } => fitting().min_by_key(|(_, _, v)| (v.major, Reverse(*v))),
-        Need::Export { .. } | Need::PgImport { .. } => fitting().min_by_key(|(_, _, v)| Reverse(*v)),
+        Need::Export { .. } | Need::PgImport { .. } | Need::Import { .. } => fitting().min_by_key(|(_, _, v)| Reverse(*v)),
     };
     let chosen = picked.or(best);
     Verdict { misfits, chosen: chosen.map(|(i, _, _)| i) }
 }
 
 fn misfit(found: &Found, need: &Need) -> Option<Misfit> {
+    if let Need::Import { family, .. } = need {
+        return match found.client() {
+            Some(client) => client.misfit(*family),
+            None => Some(Misfit::NoClient(need.tool().to_owned())),
+        };
+    }
     if let Some(what) = &found.not_trusted {
         return Some(Misfit::NotTrusted(what.clone()));
     }
@@ -210,6 +286,7 @@ fn misfit(found: &Found, need: &Need) -> Option<Misfit> {
     let needed = match need {
         Need::Export { family, .. } => *family,
         Need::PgPlainExport { .. } | Need::PgImport { .. } => ToolFamily::Postgres,
+        Need::Import { family, .. } => *family,
     };
     if r.family != needed {
         return Some(Misfit::WrongFamily { is: r.family, needed });

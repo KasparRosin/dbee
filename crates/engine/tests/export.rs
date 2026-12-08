@@ -956,17 +956,23 @@ fn an_asking_export_changes_nothing_on_disk() {
     assert_eq!(folder.names(), before, "no name added or taken away");
 }
 
-/// A table that fails half-way through several: the files written before it go too (one export,
-/// one outcome), and so does the folder the export made.
+/// The third of five tables fails: the two files written before it are there, whole, and the
+/// error says which files were written and which were not; the files of the tables not written
+/// are as they were. A destination that is a link (here to a file outside the folder) is replaced
+/// by the export's own file when its table is written, and left as it was when it is not: the
+/// linked file is never read or written, and no other name appears in the folder.
+#[cfg(unix)]
 #[test]
-fn export_tables_failure_leaves_no_file() {
+fn the_third_of_five_tables_fails() {
     dbee_testkit::require_testdb!();
     common::for_each_engine(|t, s| {
         let name = t.name();
         let schema = t.schema("scratch");
-        let (a, v, c) = (unique("export_a"), unique("export_v"), unique("export_c"));
+        let (a, b, v, d, e) = (unique("export_a"), unique("export_b"), unique("export_v"), unique("export_d"), unique("export_e"));
         let _a = scratch_table(t, &a, "CREATE TABLE {t} (id INT PRIMARY KEY)");
-        let _c = scratch_table(t, &c, "CREATE TABLE {t} (id INT PRIMARY KEY)");
+        let _b = scratch_table(t, &b, "CREATE TABLE {t} (id INT PRIMARY KEY)");
+        let _d = scratch_table(t, &d, "CREATE TABLE {t} (id INT PRIMARY KEY)");
+        let _e = scratch_table(t, &e, "CREATE TABLE {t} (id INT PRIMARY KEY)");
         let _v = Scratch(t, vec![format!("VIEW IF EXISTS {schema}.{v}")]);
         q(t, &format!("INSERT INTO {schema}.{a} VALUES (1), (2), (3)"));
         // A view whose second row is an error on the server.
@@ -977,27 +983,49 @@ fn export_tables_failure_leaves_no_file() {
         q(t, &format!("CREATE VIEW {schema}.{v} AS {boom}"));
         run(s, "schema.refresh", json!({}));
         let outer = Folder::new();
-        let folder = outer.0.join("made");
-        let e = common::run_err(s, "schema.exportTables", json!({ "schema": schema, "tables": [a, v, c], "folder": folder }));
-        assert_eq!(e.code(), "server", "{name}: {e}");
-        assert!(!folder.exists(), "{name}: the folder it made is gone: {:?}", std::fs::read_dir(&folder).map(|d| d.count()));
-        assert_eq!(outer.names(), Vec::<String>::new(), "{name}");
+        // Into a folder the export makes, failing on its first table: the folder goes.
+        let made = outer.0.join("made");
+        let err = common::run_err(s, "schema.exportTables", json!({ "schema": schema, "tables": [v, a], "folder": made }));
+        assert_eq!(err.code(), "server", "{name}: {err}");
+        assert!(!made.exists(), "{name}: the folder it made is gone: {:?}", std::fs::read_dir(&made).map(|d| d.count()));
         assert_eq!(s.inspect()["transfers"], json!([]));
-        // Into a folder that was there: the folder stays, empty, and a file that was there stays.
+        // Into a folder that is there, replacing what is there.
         let there = outer.0.join("there");
         std::fs::create_dir(&there).unwrap();
-        let kept = there.join(format!("{schema}.{c}.csv"));
-        std::fs::write(&kept, "keep\n").unwrap();
-        let e = common::run_err(s, "schema.exportTables", json!({ "schema": schema, "tables": [a, v, c], "folder": there, "force": true }));
-        assert_eq!(e.code(), "server", "{name}: {e}");
-        let left: Vec<String> = std::fs::read_dir(&there).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
-        assert_eq!(left, [format!("{schema}.{c}.csv")], "{name}");
-        assert_eq!(std::fs::read_to_string(&kept).unwrap(), "keep\n", "{name}");
+        let victim = outer.0.join("victim.txt");
+        std::fs::write(&victim, "not the export's\n").unwrap();
+        let file = |table: &str| there.join(format!("{schema}.{table}.csv"));
+        std::os::unix::fs::symlink(&victim, file(&a)).unwrap();
+        std::fs::write(file(&d), "keep\n").unwrap();
+        std::os::unix::fs::symlink(&victim, file(&e)).unwrap();
+        let tables = [&a, &b, &v, &d, &e];
+        let err = common::run_err(s, "schema.exportTables", json!({ "schema": schema, "tables": tables, "folder": there, "force": true }));
+        assert_eq!(err.code(), "server", "{name}: {err}");
+        let written = json!([{ "table": a, "path": file(&a), "rows": 3 }, { "table": b, "path": file(&b), "rows": 0 }]);
+        assert_eq!(err.data()["written"], written, "{name}: {}", err.data());
+        let not_written: Vec<Json> = [&v, &d, &e].iter().map(|t| json!({ "table": t, "path": file(t) })).collect();
+        assert_eq!(err.data()["notWritten"], json!(not_written), "{name}: {}", err.data());
+        let said = err.to_string();
+        for table in tables {
+            assert!(said.contains(&format!("{schema}.{table}.csv")), "{name}: the message names {table}: {said}");
+        }
+        assert!(std::fs::symlink_metadata(file(&a)).unwrap().file_type().is_file(), "{name}: the link is replaced");
+        assert_eq!(std::fs::read_to_string(file(&a)).unwrap(), "id\n1\n2\n3\n", "{name}");
+        assert_eq!(std::fs::read_to_string(file(&b)).unwrap(), "id\n", "{name}");
+        assert_eq!(std::fs::read_to_string(file(&d)).unwrap(), "keep\n", "{name}");
+        assert_eq!(std::fs::read_link(file(&e)).unwrap(), victim, "{name}: the link of a table not written stays");
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "not the export's\n", "{name}");
+        let mut names: Vec<String> = [&a, &b, &d, &e].iter().map(|t| format!("{schema}.{t}.csv")).collect();
+        names.sort();
+        let mut left: Vec<String> = std::fs::read_dir(&there).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        left.sort();
+        assert_eq!(left, names, "{name}: no other name");
+        assert_eq!(outer.names(), ["there", "victim.txt"], "{name}");
     });
 }
 
 /// Several tables on `mysql80`: progress as tables done of tables in all, the table being written
-/// as the object; a cancel leaves no file, not even the first table's, finished before it.
+/// as the object; a cancel keeps the first table's file, finished before it, and says so.
 #[test]
 fn export_tables_progress_and_cancel() {
     dbee_testkit::require_testdb!();
@@ -1016,13 +1044,18 @@ fn export_tables_progress_and_cancel() {
     assert_eq!(p["object"], json!(format!("scratch.{view}")), "{p}");
     assert_eq!(p["share"], json!(0.5), "{p}");
     assert_eq!(run(&mut s, "export.cancel", json!({})), json!({ "job": job, "sent": true }));
-    assert_eq!(s.wait(job, T).unwrap_err().code(), "cancelled");
-    assert_eq!(folder.names(), Vec::<String>::new(), "no file, not even the finished table's");
+    let e = s.wait(job, T).unwrap_err();
+    assert_eq!(e.code(), "cancelled", "{e}");
+    let first = folder.0.join(format!("scratch.{a}.csv"));
+    assert_eq!(e.data()["written"], json!([{ "table": a, "path": first, "rows": 2 }]), "{}", e.data());
+    assert_eq!(e.data()["notWritten"], json!([{ "table": view, "path": folder.0.join(format!("scratch.{view}.csv")) }]), "{}", e.data());
+    assert_eq!(folder.names(), [format!("scratch.{a}.csv")], "the finished table's file, and no part file");
+    assert_eq!(std::fs::read_to_string(&first).unwrap(), "id\n1\n2\n");
     drop(hold);
     until_statement_gone(&t, &view);
 }
 
-/// Several tables on `mysql80` into a folder the export makes, held on its second table until
+/// Several tables on `mysql80` into a folder the export makes, held on its first table until
 /// `end` stops it: the job's error, then nothing is left, the folder neither.
 fn unfinished_into_a_new_folder(end: impl FnOnce(&mut Session)) -> String {
     let t = mysql80();
@@ -1034,8 +1067,8 @@ fn unfinished_into_a_new_folder(end: impl FnOnce(&mut Session)) -> String {
     let outer = Folder::new();
     let folder = outer.0.join("made");
     let hold = t.hold_lock(&key).unwrap();
-    let job = started(s.execute("schema.exportTables", json!({ "schema": "scratch", "tables": [a, view], "folder": folder })));
-    transfer_until(&mut s, "5,002 rows written", |t| t["rows"] == HELD_ROWS + 2);
+    let job = started(s.execute("schema.exportTables", json!({ "schema": "scratch", "tables": [view, a], "folder": folder })));
+    until_held(&mut s);
     end(&mut s);
     let code = match s.wait(job, T) {
         Ok(v) => format!("answered {v}"),
@@ -1155,11 +1188,11 @@ fn table_export_through_the_sshd_per_family() {
     }
 }
 
-/// Several tables with `force` over files that were there: when a later file cannot be placed (a
-/// file of its name appeared during the export), the files placed before it give their place back
-/// to the user's files, which keep their content.
+/// Several tables with `force` over a file that was there: the first table's file replaces it;
+/// the second table's file, which appeared while the export ran, is never replaced, and the
+/// error says which file was written.
 #[test]
-fn a_failed_move_keeps_the_files_that_were_there() {
+fn a_file_made_during_the_export_is_never_replaced() {
     dbee_testkit::require_testdb!();
     let t = mysql80();
     let (_view_guard, view, key) = held_view(&t);
@@ -1168,60 +1201,22 @@ fn a_failed_move_keeps_the_files_that_were_there() {
     q(&t, &format!("INSERT INTO scratch.{a} VALUES (1), (2)"));
     let mut s = connected(&t);
     let folder = Folder::new();
-    let kept = folder.0.join(format!("scratch.{a}.csv"));
-    std::fs::write(&kept, "keep\n").unwrap();
+    let first = folder.0.join(format!("scratch.{a}.csv"));
+    std::fs::write(&first, "keep\n").unwrap();
     let hold = t.hold_lock(&key).unwrap();
     let job = started(s.execute("schema.exportTables", json!({ "schema": "scratch", "tables": [a, view], "folder": folder.0, "force": true })));
     transfer_until(&mut s, "5,002 rows written", |t| t["rows"] == HELD_ROWS + 2);
-    // The second table's file appears while the export runs: it is never replaced.
     let late = folder.0.join(format!("scratch.{view}.csv"));
     std::fs::write(&late, "theirs\n").unwrap();
     drop(hold);
     let e = s.wait(job, T).unwrap_err();
     assert_eq!(e.code(), "file", "{e}");
-    assert_eq!(std::fs::read_to_string(&kept).unwrap(), "keep\n", "the user's file is back as it was");
+    assert_eq!(e.data()["written"], json!([{ "table": a, "path": first, "rows": 2 }]), "{}", e.data());
+    assert_eq!(std::fs::read_to_string(&first).unwrap(), "id\n1\n2\n", "replaced, as the export was told");
     assert_eq!(std::fs::read_to_string(&late).unwrap(), "theirs\n");
-    let mut names = folder.names();
-    names.sort();
     let mut want = vec![format!("scratch.{a}.csv"), format!("scratch.{view}.csv")];
     want.sort();
-    assert_eq!(names, want, "no part file and no file set aside left");
-    until_statement_gone(&t, &view);
-}
-
-/// The same failure with the held table first: the file of the other table was kept aside but
-/// never replaced when the export failed. It is the user's file, as it was, and no kept-aside
-/// name of the export is left in the folder.
-#[test]
-fn a_failed_move_before_a_file_was_replaced_leaves_no_kept_name() {
-    dbee_testkit::require_testdb!();
-    let t = mysql80();
-    let (_view_guard, view, key) = held_view(&t);
-    let a = unique("export_a");
-    let _a = scratch_table(&t, &a, "CREATE TABLE {t} (id INT PRIMARY KEY)");
-    q(&t, &format!("INSERT INTO scratch.{a} VALUES (1), (2)"));
-    let mut s = connected(&t);
-    let folder = Folder::new();
-    let kept = folder.0.join(format!("scratch.{a}.csv"));
-    std::fs::write(&kept, "keep\n").unwrap();
-    let hold = t.hold_lock(&key).unwrap();
-    let job = started(s.execute("schema.exportTables", json!({ "schema": "scratch", "tables": [view, a], "folder": folder.0, "force": true })));
-    until_held(&mut s);
-    // The held table's file appears while the export runs: it is never replaced, and the export
-    // fails before it reaches the other table's file.
-    let late = folder.0.join(format!("scratch.{view}.csv"));
-    std::fs::write(&late, "theirs\n").unwrap();
-    drop(hold);
-    let e = s.wait(job, T).unwrap_err();
-    assert_eq!(e.code(), "file", "{e}");
-    assert_eq!(e.data().get("keptAside"), None, "{}", e.data());
-    assert_eq!(std::fs::read_to_string(&kept).unwrap(), "keep\n", "the user's file is as it was");
-    assert_eq!(std::fs::read_to_string(&late).unwrap(), "theirs\n");
-    let mut names = folder.names();
-    names.sort();
-    let mut want = vec![format!("scratch.{a}.csv"), format!("scratch.{view}.csv")];
-    want.sort();
-    assert_eq!(names, want, "no part file and no kept-aside name left");
+    assert_eq!(folder.names(), want, "no part file left");
     until_statement_gone(&t, &view);
 }
 
@@ -1337,4 +1332,57 @@ fn a_cr_inside_a_value_survives_the_mysql_client() {
         .unwrap();
     assert!(loaded.status.success(), "{}", String::from_utf8_lossy(&loaded.stderr));
     assert_eq!(q(&t, &format!("SELECT HEX(v), d, f FROM {schema}.{table}")), before, "the file loads back to the same value");
+}
+
+/// PostgreSQL inheritance: a table tab of a parent shows its children's rows too, and its export
+/// (of the tab, or of the table by name) writes what the tab shows. Exported beside other tables,
+/// a parent's file leaves a child's rows to the child's own file, so no row is written twice: a
+/// child not exported stays in its parent's file. A partitioned table keeps every row.
+#[test]
+fn an_inheritance_childs_rows_are_written_once() {
+    dbee_testkit::require_testdb!();
+    for t in [common::pg14_target(), dbee_testkit::target(common::pgnew())] {
+        let name = t.name();
+        let schema = t.schema("scratch");
+        let (parent, kid, grand, whole) = (unique("inh_parent"), unique("inh_kid"), unique("inh_grand"), unique("inh_whole"));
+        let _drop = Scratch(&t, vec![format!("TABLE IF EXISTS {schema}.{parent} CASCADE"), format!("TABLE IF EXISTS {schema}.{whole} CASCADE")]);
+        q(&t, &format!("CREATE TABLE {schema}.{parent} (id INT PRIMARY KEY)"));
+        q(&t, &format!("CREATE TABLE {schema}.{kid} () INHERITS ({schema}.{parent})"));
+        q(&t, &format!("CREATE TABLE {schema}.{grand} () INHERITS ({schema}.{kid})"));
+        q(&t, &format!("CREATE TABLE {schema}.{whole} (id INT) PARTITION BY RANGE (id)"));
+        q(&t, &format!("CREATE TABLE {schema}.{whole}_low PARTITION OF {schema}.{whole} FOR VALUES FROM (0) TO (10)"));
+        q(&t, &format!("CREATE TABLE {schema}.{whole}_high PARTITION OF {schema}.{whole} FOR VALUES FROM (10) TO (100)"));
+        q(&t, &format!("INSERT INTO {schema}.{parent} VALUES (1)"));
+        q(&t, &format!("INSERT INTO {schema}.{kid} VALUES (2)"));
+        q(&t, &format!("INSERT INTO {schema}.{grand} VALUES (3)"));
+        q(&t, &format!("INSERT INTO {schema}.{whole} VALUES (4), (11)"));
+        let mut s = connected(&t);
+        let folder = Folder::new();
+        // The tab, and the table by name: what the tab shows.
+        let first = common::open_table(&mut s, schema, &parent);
+        let (shown, rows) = tab_pages_as_csv(&mut s, first);
+        assert_eq!((shown.as_str(), rows), ("id\n1\n2\n3\n", 3), "{name}: the tab shows the children's rows");
+        let tab_file = folder.0.join("tab.csv");
+        run(&mut s, "table.export", json!({ "path": tab_file }));
+        assert_eq!(std::fs::read_to_string(&tab_file).unwrap(), shown, "{name}: the tab's export");
+        let named = folder.0.join("named.csv");
+        run(&mut s, "table.export", json!({ "schema": schema, "table": parent, "path": named }));
+        assert_eq!(std::fs::read_to_string(&named).unwrap(), shown, "{name}: the table by name");
+        // Several tables: each row in one file.
+        let file = |dir: &Path, table: &str| std::fs::read_to_string(dir.join(format!("{schema}.{table}.csv"))).unwrap();
+        let several = |s: &mut Session, dir: &str, tables: Json| {
+            let dir = folder.0.join(dir);
+            run(s, "schema.exportTables", json!({ "schema": schema, "tables": tables, "folder": dir, "format": "csv" }));
+            dir
+        };
+        let dir = several(&mut s, "pk", json!([parent, kid]));
+        assert_eq!((file(&dir, &parent), file(&dir, &kid)), ("id\n1\n".to_owned(), "id\n2\n3\n".to_owned()), "{name}: parent and child");
+        let dir = several(&mut s, "pgw", json!([parent, grand, whole]));
+        let got = (file(&dir, &parent), file(&dir, &grand), file(&dir, &whole));
+        assert_eq!(
+            got,
+            ("id\n1\n2\n".to_owned(), "id\n3\n".to_owned(), "id\n4\n11\n".to_owned()),
+            "{name}: parent and grandchild, and a partitioned table"
+        );
+    }
 }
