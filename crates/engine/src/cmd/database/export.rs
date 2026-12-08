@@ -1,7 +1,8 @@
 //! `database.export`: on Postgres the server's own `pg_dump`, through the
 //! connection's SSH tunnel by a loopback forward, writing to its standard output, which the job
 //! copies into a [`PartFile`]; on MySQL and MariaDB the family's dump tool through dbee's TLS
-//! bridge ([`super::my_export`]); on SQLite dbee's own dump ([`super::sqlite_export`]).
+//! bridge ([`super::my_export`]); on SQLite a copy of the file by SQLite's own `VACUUM INTO`
+//! ([`super::sqlite_export`]).
 //!
 //! The command checks what it can at once (the target of an isolated run, the destination); the
 //! job finds the tool, decides its TLS, writes the password file, opens the forward, starts the
@@ -17,7 +18,7 @@ use std::time::Duration;
 
 use dbee_config::ConnectionConfig;
 use dbee_driver::transfer::{Progress, Step};
-use dbee_driver::{Connection, DbError, Limits, PartFile, Purpose, TlsState};
+use dbee_driver::{Connection, DbError, Driver, Limits, PartFile, Purpose, TlsState};
 use dbee_dump::command::pg::{PgTarget, connect, forward_accepts};
 use dbee_dump::command::{CommandError, ToolCommand};
 use dbee_dump::export::{
@@ -65,8 +66,8 @@ pub(super) struct Plan {
 pub(super) enum Export {
     Pg(PgExport),
     My(MyExport),
-    /// The picked tables' names, or `None` for every table.
-    Sqlite(Option<Vec<String>>),
+    /// The driver that copies the file ([`Driver::copy_file`]).
+    Sqlite(Arc<dyn Driver>),
 }
 
 /// The server's version from Postgres's `server_version_num` (`180001` is 18.1, `90624` 9.6.24).
@@ -101,9 +102,8 @@ pub(super) fn start(s: &mut Session, plan: Plan) -> Result<Outcome, EngineError>
         Export::Pg(_) => Some(open_side_connection(s, plan.connection, Purpose::Browse, Arc::new(Stop::default()))?),
         // The connection that reads what the account may read, unless only rows are dumped.
         Export::My(ref e) if e.what != What::Data => Some(open_side_connection(s, plan.connection, Purpose::Browse, Arc::new(Stop::default()))?),
-        // The connection the dump reads through.
-        Export::Sqlite(_) => Some(open_side_connection(s, plan.connection, Purpose::Transfer, Arc::clone(&stop))?),
-        Export::My(_) => None,
+        // The copy opens the file itself.
+        Export::My(_) | Export::Sqlite(_) => None,
     };
     let progress = Arc::new(Progress::new(None, None, plan.items));
     let started = Started {
@@ -125,9 +125,9 @@ async fn export(
     progress: &Arc<Progress>,
     control: Option<impl Future<Output = Result<Arc<dyn Connection>, SideError>> + Send + 'static>,
 ) -> Result<Json, Failed> {
-    if let Export::Sqlite(_) = plan.export {
-        let control = control.ok_or_else(|| Failed::from(internal("no connection to read the database through")))?;
-        return super::sqlite_export::run(plan, stop, progress, control).await;
+    if let Export::Sqlite(driver) = &plan.export {
+        let driver = Arc::clone(driver);
+        return super::sqlite_export::run(plan, driver, stop, progress).await;
     }
     let ask = plan.ask.clone().ok_or_else(|| Failed::from(internal("no tool search for this connection")))?;
     // An isolated run reads and writes only inside its own folders: the first allowed one (its
@@ -394,7 +394,7 @@ fn written_file(path: &std::path::Path) -> Result<Copied, String> {
 }
 
 /// An internal error of the export's job.
-fn internal(msg: impl Into<String>) -> EngineError {
+pub(super) fn internal(msg: impl Into<String>) -> EngineError {
     EngineError::Internal { id: "database.export".into(), msg: msg.into() }
 }
 

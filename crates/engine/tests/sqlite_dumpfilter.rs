@@ -1,16 +1,11 @@
-//! The SQLite dump allowlist (`dbee_sql::dumpfilter::sqlite`) on real files: the `sqlite3` shell's
-//! `.dump` and dbee's own export, each of a copy of the seed with an AUTOINCREMENT table, text
-//! with line breaks and control characters, statistics and a user version added. Every
-//! statement passes or is dropped as framing; none is refused. Here because dbee's export needs
-//! the SQLite driver.
+//! The SQLite dump allowlist (`dbee_sql::dumpfilter::sqlite`) on a real file: the `sqlite3`
+//! shell's `.dump` of a copy of the seed with an AUTOINCREMENT table, text with line breaks and
+//! control characters, statistics and a user version added. Every statement passes or is dropped
+//! as framing; none is refused.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Arc;
 
-use dbee_config::{ConnectionConfig, DbKind};
-use dbee_driver::transfer::Progress;
-use dbee_driver::{Connection, Purpose, Target};
 use dbee_sql::Dialect;
 use dbee_sql::dumpfilter::Verdict;
 use dbee_sql::dumpfilter::sqlite::{line, statement};
@@ -82,30 +77,6 @@ fn sqlite3_shell_dump_without_virtual_tables_passes() {
         assert!(text.contains(needed), "the shell's dump has no {needed}");
     }
     for k in check(&file, "sqlite3 .dump") {
-        eprintln!("{k}");
-    }
-}
-
-#[test]
-fn dbees_own_dump_passes() {
-    let sqlite3 = dbee_testkit::require_tool!(dbee_testkit::on_path("sqlite3"), "sqlite3");
-    let mut files = Files(Vec::new());
-    let db = seed_plus(&sqlite3, &mut files);
-    let file = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap().block_on(async {
-        let c = ConnectionConfig { name: "dump".into(), kind: DbKind::Sqlite, file: Some(db.clone()), ..ConnectionConfig::default() };
-        let t = Target { config: &c, password: None, tunnel: None, purpose: Purpose::Transfer, create_file: false, allowed_dirs: None };
-        let drivers = dbee_drivers::all();
-        let conn: Arc<dyn Connection> = drivers.for_kind(DbKind::Sqlite).unwrap().connect(t).await.unwrap();
-        let (out, result) = dbee_transfer::sqlite_db::export(&conn, Vec::new(), Arc::new(Progress::default()), Arc::new(|| false)).await;
-        result.unwrap();
-        out.unwrap()
-    });
-    assert!(complete(Maker::DbeeSqlite, &file), "no trailer");
-    let text = String::from_utf8_lossy(&file);
-    for needed in ["sqlite_sequence", "sqlite_stat1", "PRAGMA user_version", "CREATE TRIGGER"] {
-        assert!(text.contains(needed), "dbee's dump has no {needed}");
-    }
-    for k in check(&file, "dbee's dump") {
         eprintln!("{k}");
     }
 }

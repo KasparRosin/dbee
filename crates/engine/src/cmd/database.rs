@@ -1,4 +1,4 @@
-//! A whole database to a file and back, with the engine's own tools (SQLite: dbee's code):
+//! A whole database to a file and back, with the engine's own tools (SQLite: SQLite itself):
 //! `database.export`, `database.import`, `database.inspectFile`, `database.findTools`,
 //! `database.setTool`. Cancelled through `export.cancel` and `import.cancel`. Also
 //! `connection.openDatabase` (OPEN after an import into a new database), which asks
@@ -27,7 +27,6 @@ use dbee_config::DbKind;
 use dbee_config::settings::{Folder, ToolFamily, load_folder};
 use dbee_core::TableRef;
 use dbee_driver::transfer::Progress;
-use dbee_driver::{ApplyGate, Connection};
 use serde::Serialize;
 use serde_json::json;
 
@@ -499,6 +498,10 @@ fn export(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
     let path = needed_path(s, params, "path")?;
     let c = s.state.connection(Which::Id(id)).ok_or_else(|| super::disabled(super::NOT_CONNECTED))?;
     let kind = c.config.kind;
+    // SQLite copies the whole database file: there is nothing to choose.
+    if kind == DbKind::Sqlite && (what.is_some() || format.is_some() || tables.is_some()) {
+        return Err(bad("a SQLite database exports whole, as a copy of its file: `what`, `tables` and `format` do not apply to it"));
+    }
     if kind != DbKind::Postgres && format == Some("archive") {
         return Err(bad("only a PostgreSQL database exports as an archive; this one exports as plain SQL (`format: \"sql\"`)"));
     }
@@ -511,12 +514,6 @@ fn export(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
         if let Some(t) = tables.iter().flatten().find(|t| t.schema != exported) {
             return Err(bad(format!("{}.{} is not a table of {exported}, the database exported", t.schema, t.name)));
         }
-    }
-    // SQLite: the picked tables are the main database's, the one file the connection opened.
-    if kind == DbKind::Sqlite
-        && let Some(t) = tables.iter().flatten().find(|t| t.schema != "main")
-    {
-        return Err(bad(format!("{}.{} is not a table of this file's database, main", t.schema, t.name)));
     }
     // Postgres: the picked tables are the connection's database's, whose catalog lists them.
     if kind == DbKind::Postgres && tables.is_some() && database.as_deref().is_some_and(|d| d != c.config.database) {
@@ -571,7 +568,7 @@ fn export(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
     let export = match kind {
         DbKind::Postgres => export::Export::Pg(export::pg_export(what, format, tables, keep_owners)),
         DbKind::MySql | DbKind::MariaDb => export::Export::My(export::my_export(what, tables)),
-        DbKind::Sqlite => export::Export::Sqlite(tables.map(|t| t.into_iter().map(|t| t.name).collect())),
+        DbKind::Sqlite => export::Export::Sqlite(super::connection::driver_for(&s.drivers, DbKind::Sqlite)?),
     };
     let plan = export::Plan {
         connection: id,
@@ -632,23 +629,6 @@ fn needs_tool17(s: &Session, id: ConnectionId, tool: Option<&ToolState>) -> Opti
     let from_server =
         || s.state.connection(Which::Id(id)).is_some_and(|c| c.config.kind == DbKind::Postgres && export::pg_version(c.info.version_num).major >= 17);
     from_tool.or_else(|| from_server().then_some(true))
-}
-
-/// `running`, the executor's run, to its end. A stop marks the gate cancelled and, while the run's
-/// statements before `COMMIT` run, asks the server to cancel the one in flight; `running` then ends
-/// as that leaves it.
-async fn ran_until_ended<T>(running: impl Future<Output = T>, stop: &Stop, gate: &ApplyGate, conn: &dyn Connection) -> T {
-    let mut running = std::pin::pin!(running);
-    tokio::select! {
-        biased;
-        ran = &mut running => ran,
-        () = stop.stopped() => {
-            if gate.cancel() && conn.canceller().cancel().await.is_err() {
-                log::info!("a cancel request was not delivered");
-            }
-            running.await
-        }
-    }
 }
 
 /// A database import's transfer for [`crate::transfers::start`] from the dump at `path` (`size`
