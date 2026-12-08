@@ -251,11 +251,18 @@ pub(crate) fn said(draft: &ImportDraft) -> Said {
         more => Some(format!("The file has more than one column named each of {}: choose their columns under FROM.", names(more))),
     };
     let not_utf8 = match draft.encoding {
-        EncodingFound::NotUtf8 { line, .. } => Some(format!("`{file}` isn't UTF-8 (line {line}): choose its encoding.")),
+        EncodingFound::NotUtf8 { line, cut: None, .. } => Some(format!("`{file}` isn't UTF-8 (line {line}): choose its encoding.")),
+        _ => None,
+    };
+    // The file's end cuts a UTF-8 character: no encoding reads it whole.
+    let cut = match draft.encoding {
+        EncodingFound::NotUtf8 { line, cut: Some(_), .. } => {
+            Some(format!("`{file}` ends in the middle of a UTF-8 character (line {line}): it was cut."))
+        }
         _ => None,
     };
     // A file whose header could not be read has no columns to choose from: its encoding first.
-    let note = if let Some(line) = &not_utf8 {
+    let note = if let Some(line) = not_utf8.as_ref().or(cut.as_ref()) {
         Some((line.clone(), true))
     } else if let Some(line) = &twice {
         Some((line.clone(), true))
@@ -304,7 +311,7 @@ pub(crate) fn said(draft: &ImportDraft) -> Said {
     };
     let off = if not_utf8.is_some() {
         Some("Choose the file's encoding.".to_owned())
-    } else if let Some((line, true)) = note.as_ref().filter(|_| twice.is_some() || !draft.needs_value.is_empty()) {
+    } else if let Some((line, true)) = note.as_ref().filter(|_| cut.is_some() || twice.is_some() || !draft.needs_value.is_empty()) {
         Some(line.clone())
     } else if !matched {
         Some("Choose at least one column from the file.".to_owned())
@@ -1001,7 +1008,7 @@ fn read_as_pair(ui: &mut egui::Ui, id: TabId, pair: ReadAs, draft: &ImportDraft,
         ReadAs::Encoding => {
             // Not UTF-8 and nothing chosen yet: no value, the choice waits.
             let now = encoding_param(&draft.encoding);
-            let unread = matches!(draft.encoding, EncodingFound::NotUtf8 { .. });
+            let unread = matches!(draft.encoding, EncodingFound::NotUtf8 { cut: None, .. });
             let word = |e: &str| ENCODING_WORDS.iter().find(|w| w.0 == e).map_or_else(|| e.to_owned(), |w| w.1.to_owned());
             let shown = match (now, unread) {
                 (Some(e), _) => word(e),
