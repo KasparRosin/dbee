@@ -1099,8 +1099,14 @@ fn one_snapshot_on(t: &TestTarget) {
     q(t, &format!("INSERT INTO {schema}.{parent} VALUES (1), (2)"));
     q(t, &format!("INSERT INTO {schema}.{child} VALUES (1, 1), (2, 2)"));
     let waits = if t.is_file() { t.slow_condition_sql(1) } else { t.waits_for_lock_sql(&key) };
+    // MySQL 5.7 makes no view over a derived table, which the wait's condition reads, without a
+    // default database.
+    let in_schema = match common::kind_of(t) {
+        dbee_config::DbKind::MySql | dbee_config::DbKind::MariaDb => format!("USE {schema}; "),
+        _ => String::new(),
+    };
     let _w = Scratch(t, vec![format!("VIEW IF EXISTS {schema}.{wait}")]);
-    q(t, &format!("CREATE VIEW {schema}.{wait} AS SELECT id FROM {schema}.{parent} WHERE {waits}"));
+    q(t, &format!("{in_schema}CREATE VIEW {schema}.{wait} AS SELECT id FROM {schema}.{parent} WHERE {waits}"));
     let mut s = connected(t);
     let folder = Folder::new();
     let hold = (!t.is_file()).then(|| t.hold_lock(&key).unwrap());
@@ -1119,7 +1125,11 @@ fn one_snapshot_on(t: &TestTarget) {
     assert_eq!((parents.as_str(), children.as_str()), ("id\n1\n2\n", "id,parent_id\n1,1\n2,2\n"), "{name}");
 }
 
-/// Several tables are read in one snapshot on every server.
+/// Several tables are read in one snapshot on every server. On MySQL and MariaDB the export's
+/// connection has autocommit off at REPEATABLE READ, so its first read opens a transaction whose
+/// view every later read shares, with or without `START TRANSACTION WITH CONSISTENT SNAPSHOT`:
+/// there the test fails when the tables are read in transactions of their own or at READ
+/// COMMITTED.
 #[test]
 fn several_tables_are_read_in_one_snapshot() {
     dbee_testkit::require_testdb!();
