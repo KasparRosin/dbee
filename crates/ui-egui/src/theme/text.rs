@@ -142,10 +142,7 @@ pub fn one_line(s: &str) -> Cow<'_, str> {
 
 /// [`one_line`] of an owned string, not copied when nothing acts in it.
 fn one_line_owned(s: String) -> String {
-    match one_line(&s) {
-        Cow::Borrowed(_) => s,
-        Cow::Owned(shown) => shown,
-    }
+    if s.chars().any(acts) { one_line(&s).into_owned() } else { s }
 }
 
 /// Whether `c` acts on the text around it instead of being one of its letters.
