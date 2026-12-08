@@ -51,7 +51,6 @@ impl fmt::Display for ConvertError {
 
 impl std::error::Error for ConvertError {}
 
-/// The most of a value a message quotes.
 const QUOTED: usize = 40;
 
 /// `v` for a message: in quotes, cut after [`QUOTED`] characters.
@@ -194,7 +193,6 @@ fn date_at(text: &str, order: DateOrder) -> Option<(u32, u32, u32, usize)> {
 /// count of digits, and the bytes they take.
 fn date_parts(text: &str) -> Option<([(u32, usize); 3], usize)> {
     let b = text.as_bytes();
-    // Up to three numbers separated by one of `.`, `/` and `-`, the same twice.
     let mut parts: Vec<(u32, usize)> = Vec::with_capacity(3);
     let mut i = 0usize;
     let mut sep: Option<u8> = None;

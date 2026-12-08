@@ -6,7 +6,6 @@ use super::Sink;
 use super::read::{Input, RawValue, ReadError, ReadErrorKind, ReadLimits, Taken};
 use crate::cell::{Cell, Column};
 
-/// What separates a CSV record's fields.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Delimiter {
     #[default]
@@ -70,7 +69,6 @@ impl CsvWriter {
         Ok(())
     }
 
-    /// One record.
     pub fn row<S: Sink>(&self, out: &mut S, cells: &[Cell]) -> Result<(), S::Error> {
         self.record(out, cells.iter().map(Option::as_deref))
     }
@@ -188,7 +186,6 @@ impl<R: Read> CsvReader<R> {
         &self.header
     }
 
-    /// The file started with a UTF-8 byte order mark.
     pub fn bom(&self) -> bool {
         self.input.bom()
     }
