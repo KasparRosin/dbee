@@ -57,7 +57,7 @@ use crate::components::segmented::Segmented;
 use crate::components::toast::Kind;
 use crate::components::tooltip::Hint;
 use crate::connections::tilde;
-use crate::database_import::{and_list, count};
+use crate::database_import::count;
 use crate::picker::{self, Answer, Ask, Wanted};
 use crate::theme::size::{BAR_H, BUTTON_GAP, FILTER_BAR_PAD_X, GRID_CELL_PAD_X, GRID_HEADER_GAP, GRID_HEADER_H, ROW_H};
 use crate::theme::{self, Text, Words};
@@ -188,6 +188,15 @@ pub(crate) struct Said {
 /// `a`, `` `a` and `b` ``, `` `a`, `b` and `c` ``.
 fn names(list: &[String]) -> String {
     and_list(&list.iter().map(|n| format!("`{n}`")).collect::<Vec<_>>())
+}
+
+/// `a`, `a and b`, `a, b and c`.
+fn and_list(parts: &[String]) -> String {
+    match parts {
+        [] => String::new(),
+        [one] => one.clone(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
 }
 
 /// A line of the page as drawn: each name in backticks in the data face, the backticks dropped.
