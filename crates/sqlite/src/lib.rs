@@ -26,7 +26,6 @@ pub mod connect;
 pub mod driver;
 mod errors;
 mod query;
-mod schema_check;
 mod stream;
 mod structure;
 mod values;
