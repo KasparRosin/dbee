@@ -33,12 +33,6 @@ pub(super) struct NewFile {
 /// The largest `.sql` file imported here: SQLite reads the text of one from memory.
 const MAX_SQL: u64 = 1 << 30;
 
-/// How every SQLite database file starts.
-const SQLITE_HEADER: [u8; 16] = *b"SQLite format 3\0";
-
-/// How every gzip file starts.
-const GZIP: [u8; 2] = [0x1f, 0x8b];
-
 /// Starts the import job; the command answers `Started` at once.
 pub(super) fn start(s: &mut Session, plan: NewFile) -> Result<Outcome, EngineError> {
     s.browse(Which::Id(plan.connection))?;
@@ -133,9 +127,9 @@ async fn into_part(
 
 /// Whether the file at `path` is a SQLite database: it starts as one does.
 fn is_database(path: &Path) -> std::io::Result<bool> {
-    let mut head = [0u8; SQLITE_HEADER.len()];
+    let mut head = [0u8; inspect::SQLITE_HEADER.len()];
     match std::fs::File::open(path)?.read_exact(&mut head) {
-        Ok(()) => Ok(head == SQLITE_HEADER),
+        Ok(()) => Ok(head == *inspect::SQLITE_HEADER),
         Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(false),
         Err(e) => Err(e),
     }
@@ -160,7 +154,7 @@ fn read_sql(path: &Path) -> Result<String, EngineError> {
     if bytes.len() > limit {
         return Err(too_large());
     }
-    if bytes.starts_with(&GZIP) {
+    if inspect::is_gzip(&bytes) {
         return Err(bad_file(path, "it is compressed (gzip): unpack it first, then import the .sql file"));
     }
     if let Some(at) = bytes.iter().position(|b| *b == 0) {
