@@ -288,6 +288,11 @@ pub(crate) struct View {
     pub quick_refocus: Option<(egui::Id, (Screen, Option<String>))>,
     /// The dialog on screen ([`crate::dialogs`]).
     pub dialog: Option<Dialog>,
+    /// Whether nothing but the notices would take Escape as the last frame ended: no dialog, no
+    /// open list or menu, no field being typed in.
+    pub escape_free: bool,
+    /// The notice one of whose controls had the keyboard as the last frame ended.
+    pub keys_on_notice: Option<Words>,
     /// Notices, oldest first; the newest [`MAX_TOASTS`] show ([`DbeeApp::post`]).
     pub notices: VecDeque<Notice>,
     /// How many notices that stay until closed went unread past [`MAX_KEPT`], since the last time
@@ -337,6 +342,8 @@ impl View {
             quick: QuickSearch::default(),
             quick_refocus: None,
             dialog: None,
+            escape_free: false,
+            keys_on_notice: None,
             tool_search_failed: None,
             sent_database: None,
             sent_import: Vec::new(),
@@ -1446,16 +1453,22 @@ impl DbeeApp {
         quick_search::show(self, ui.ctx());
         dialogs::show(self, ui.ctx());
         self.notices(ui);
+        let ctx = ui.ctx();
+        self.view.escape_free = self.view.dialog.is_none() && !egui::Popup::is_any_open(ctx) && !ctx.text_edit_focused();
     }
 
     /// The newest [`MAX_TOASTS`] notices as toasts, bottom right (above the workspace's status bar
     /// and a table tab's paging bar), the oldest lowest, each for its own time from when it first
-    /// showed ([`Notice::secs`]; the clock stands still while the pointer is on it) or until its
-    /// close is clicked. A click on its action closes it and runs the action's command once.
+    /// showed ([`Notice::secs`]; the clock stands still while the pointer or the keyboard is on
+    /// it) or until its close is clicked. A click on its action closes it and runs the action's
+    /// command once. Escape closes the notice the keyboard was on; with the keyboard on none and
+    /// nothing else to take Escape ([`View::escape_free`]), the newest shown notice that stays.
     /// Tagged `notice`, `notice-2` and `notice-3` with their texts, their closes `notice-close`,
     /// `notice-close-2` and `notice-close-3`, their actions `notice-action`, `notice-action-2` and
     /// `notice-action-3` with their labels.
     fn notices(&mut self, ui: &mut egui::Ui) {
+        // egui lets go of the keyboard as Escape comes in: what had it is what the last frame saw.
+        let (escape_free, keys_were_on) = (self.view.escape_free, self.view.keys_on_notice.take());
         let ctx = ui.ctx().clone();
         let now = ctx.input(|i| i.time);
         // Only the notices shown have a clock; each goes when its own runs out. One under the
@@ -1524,7 +1537,14 @@ impl DbeeApp {
             if let (Some(Some(details)), Some(d)) = (shown.details.get(i), &notice.details) {
                 self.tags.tag_value(details_tag, details, d.label.clone());
             }
-            notice.held = match (r.contains_pointer(), notice.until) {
+            let keys = [Some(close), shown.actions.get(i).and_then(Option::as_ref), shown.details.get(i).and_then(Option::as_ref)]
+                .into_iter()
+                .flatten()
+                .any(egui::Response::has_focus);
+            if keys {
+                self.view.keys_on_notice = Some(notice.text.clone());
+            }
+            notice.held = match (r.contains_pointer() || keys, notice.until) {
                 (true, Some(until)) => Some(notice.held.unwrap_or(until - now)),
                 _ => None,
             };
@@ -1533,7 +1553,16 @@ impl DbeeApp {
             let top = shown.toasts.iter().map(|r| r.rect.top()).fold(f32::INFINITY, f32::min);
             self.waiting_line(&ctx, waiting, top);
         }
-        match shown.act {
+        let act = shown.act.or_else(|| {
+            if !ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                return None;
+            }
+            let shown_notices = || self.view.notices.iter().skip(waiting);
+            let keys = keys_were_on.as_ref().and_then(|text| shown_notices().rposition(|n| &n.text == text));
+            let newest = || escape_free.then(|| shown_notices().rposition(|n| n.secs().is_none())).flatten();
+            keys.or_else(newest).map(|i| (i, Act::Close))
+        });
+        match act {
             Some((i, Act::Close)) => {
                 self.view.notices.remove(waiting + i);
                 ctx.request_repaint();

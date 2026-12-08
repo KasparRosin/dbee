@@ -3,6 +3,8 @@
 //! optional action and a close.
 //! Toasts float without a shadow: their ground is solid. [`show`] stands them over the status
 //! bar, one above the other.
+//! The action, DETAILS and the close take the keyboard in that order (Tab); Enter or Space acts;
+//! the keyboard on one shows as the focus line inside it, in the words' colour.
 
 use std::sync::Arc;
 
@@ -12,7 +14,7 @@ use egui::{
 };
 
 use super::icon::Icon;
-use super::painter;
+use super::{focus, painter};
 use crate::theme::size::{
     RADIUS_CONTROL, RADIUS_FLOAT, TOAST_ACTION_H, TOAST_ACTION_PAD_X, TOAST_CLOSE, TOAST_GAP, TOAST_H, TOAST_MARGIN, TOAST_MAX_W, TOAST_PAD_X,
     TOAST_STACK_GAP, TOAST_WARNING_GAP, TOAST_WARNINGS,
@@ -169,13 +171,11 @@ impl<'a> Toast<'a> {
         let action = action.map(|(label, w)| {
             let r = Rect::from_min_size(pos2(x, y - TOAST_ACTION_H / 2.0), vec2(w, TOAST_ACTION_H));
             x = r.right() + TOAST_GAP;
-            let clicked = ui.interact(r, toast.id.with("action"), Sense::CLICK);
+            let clicked = ui.interact(r, toast.id.with("action"), Sense::click());
             clicked.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), self.action.unwrap_or_default()));
             (r, label, clicked)
         });
         let close_at = pos2(x + Icon::Close.size().x / 2.0, y);
-        let close = ui.interact(Rect::from_center_size(close_at, Vec2::splat(TOAST_CLOSE)), toast.id.with("close"), Sense::CLICK);
-        close.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), "Close"));
         // The warning lines, one under the other, then `and N more` and DETAILS on a line as tall
         // as the action.
         let mut line_y = words_at.y + words.size().y;
@@ -195,12 +195,15 @@ impl<'a> Toast<'a> {
             let at = pos2(words_at.x, mid - g.size().y / 2.0);
             let details = details.map(|(label, w)| {
                 let r = Rect::from_min_size(pos2((at.x + g.size().x).ceil() + TOAST_GAP, mid - TOAST_ACTION_H / 2.0), vec2(w, TOAST_ACTION_H));
-                let clicked = ui.interact(r, toast.id.with("details"), Sense::CLICK);
+                let clicked = ui.interact(r, toast.id.with("details"), Sense::click());
                 clicked.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), self.details.unwrap_or_default()));
                 (r, label, clicked)
             });
             (at, g, details)
         });
+        // The close takes the keyboard last: the action, DETAILS, then the close.
+        let close = ui.interact(Rect::from_center_size(close_at, Vec2::splat(TOAST_CLOSE)), toast.id.with("close"), Sense::click());
+        close.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), "Close"));
         let warned = (!lines.is_empty()).then(|| {
             let block = Rect::from_min_max(pos2(words_at.x, words_at.y + words.size().y + TOAST_WARNING_GAP), pos2(words_at.x + words_w, line_y));
             ui.interact(block, toast.id.with("warnings"), Sense::hover())
@@ -215,23 +218,34 @@ impl<'a> Toast<'a> {
             p.rect_filled(rect, CornerRadius::same(RADIUS_FLOAT), ground);
             icon.paint(&p, icon_at, fg);
             p.galley(words_at, words, fg);
-            let boxed = |r: Rect, label: &Arc<Galley>| {
+            // The keyboard on a control: the 1 px line inside it in the words' colour.
+            let keys = |r: Rect, on: &Response| {
+                if focus::shown(ui, on) {
+                    match self.kind {
+                        Kind::Success => focus::on_ink_line(&p, r),
+                        Kind::Error => focus::on_danger_line(&p, r),
+                    }
+                }
+            };
+            let boxed = |r: Rect, label: &Arc<Galley>, on: &Response| {
                 p.rect_stroke(r, CornerRadius::same(RADIUS_CONTROL), Stroke::new(1.0, fg.gamma_multiply(ACTION_EDGE)), StrokeKind::Inside);
                 p.galley(r.center() - label.size() / 2.0, Arc::clone(label), fg);
+                keys(r, on);
             };
-            if let Some((r, label, _)) = &action {
-                boxed(*r, label);
+            if let Some((r, label, on)) = &action {
+                boxed(*r, label, on);
             }
             for (at, g) in &lines {
                 p.galley(*at, Arc::clone(g), fg);
             }
             if let Some((at, g, details)) = &more {
                 p.galley(*at, Arc::clone(g), fg);
-                if let Some((r, label, _)) = details {
-                    boxed(*r, label);
+                if let Some((r, label, on)) = details {
+                    boxed(*r, label, on);
                 }
             }
             Icon::Close.paint(&p, close_at, fg);
+            keys(close.rect, &close);
         }
         Drawn {
             toast,
