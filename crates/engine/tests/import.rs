@@ -1788,8 +1788,9 @@ fn a_json_column_takes_a_json_files_strings_as_strings() {
 }
 
 /// A file replaced after its preview is not imported as it now is: `table.import` and
-/// `schema.importNewTable` given the preview's `stamp` refuse it with `fileChanged` and write
-/// nothing; previewed again, its new stamp imports it.
+/// `schema.importNewTable` given the preview's `stamp` refuse it with `fileChanged` (`outcome:
+/// "rolledBack"`, as every failure of theirs that stored nothing) and write nothing; previewed
+/// again, its new stamp imports it.
 #[test]
 fn a_file_changed_since_its_preview_is_refused() {
     let _db = dbee_testkit::require_testdb!();
@@ -1809,6 +1810,7 @@ fn a_file_changed_since_its_preview_is_refused() {
     replace(b"code,price\nB2,2\n");
     let e = s.run_blocking("table.import", json!({ "tab": tab, "path": path, "stamp": draft["stamp"] }), common::T).unwrap_err();
     assert_eq!(e.code(), "fileChanged", "{}: {e} {}", t.name(), e.data());
+    assert_eq!(e.data()["outcome"], "rolledBack", "{}: nothing was stored: {}", t.name(), e.data());
     assert_eq!(e.to_string(), "The file changed since it was previewed. Look at it again.");
     assert_eq!(e.data()["path"], json!(path), "{}", e.data());
     assert_eq!(q(&t, &format!("SELECT count(*) FROM {schema}.{table}")), "0", "{}: nothing written", t.name());
@@ -1825,5 +1827,6 @@ fn a_file_changed_since_its_preview_is_refused() {
     let e =
         s.run_blocking("schema.importNewTable", json!({ "tab": tab, "path": path, "table": new, "stamp": draft["stamp"] }), common::T).unwrap_err();
     assert_eq!(e.code(), "fileChanged", "{}: {e} {}", t.name(), e.data());
+    assert_eq!(e.data()["outcome"], "rolledBack", "{}: nothing was stored: {}", t.name(), e.data());
     assert!(!exists(&t, &schema, &new), "{}: no table made", t.name());
 }
