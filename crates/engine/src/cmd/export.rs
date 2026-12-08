@@ -1891,7 +1891,6 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use dbee_core::{Catalog, RelKind, SchemaInfo, TableInfo};
-    use dbee_driver::Connection as _;
 
     use super::*;
     use crate::transfers::{Transfer, TransferKind};
