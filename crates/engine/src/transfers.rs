@@ -189,10 +189,6 @@ pub struct Warning {
 pub enum WarningCode {
     /// A table import without UPDATE on the sequence.
     SequenceNotAdvanced,
-    /// A SQLite export's contentless full-text table.
-    ContentlessFullText,
-    /// MySQL: a routine's grants were not kept.
-    RoutineGrantsNotKept,
     /// Rows of the file's own tables reference nothing among the file's tables: imported as the
     /// file has them (the count in the message, `object` the first table).
     ForeignKeyDamagedInFile,
@@ -223,10 +219,8 @@ pub enum WarningCode {
 }
 
 impl WarningCode {
-    pub const ALL: [WarningCode; 13] = [
+    pub const ALL: [WarningCode; 11] = [
         WarningCode::SequenceNotAdvanced,
-        WarningCode::ContentlessFullText,
-        WarningCode::RoutineGrantsNotKept,
         WarningCode::ForeignKeyDamagedInFile,
         WarningCode::SettingNotCopied,
         WarningCode::SessionSettingsUnknown,
@@ -243,8 +237,6 @@ impl WarningCode {
     pub fn id(self) -> &'static str {
         match self {
             WarningCode::SequenceNotAdvanced => "sequenceNotAdvanced",
-            WarningCode::ContentlessFullText => "contentlessFullText",
-            WarningCode::RoutineGrantsNotKept => "routineGrantsNotKept",
             WarningCode::ForeignKeyDamagedInFile => "foreignKeyDamagedInFile",
             WarningCode::SettingNotCopied => "settingNotCopied",
             WarningCode::SessionSettingsUnknown => "sessionSettingsUnknown",

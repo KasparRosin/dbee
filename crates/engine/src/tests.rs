@@ -1572,8 +1572,6 @@ fn words_warnings_and_step_shapes() {
         codes,
         [
             "sequenceNotAdvanced",
-            "contentlessFullText",
-            "routineGrantsNotKept",
             "foreignKeyDamagedInFile",
             "settingNotCopied",
             "sessionSettingsUnknown",

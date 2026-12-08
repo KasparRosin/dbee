@@ -46,7 +46,7 @@ pub(crate) const SPECS: &[CommandSpec] = &[CommandSpec {
     label: "Fake Transfers (test)",
     menu: &[],
     shortcut: None,
-    params: "{ms? = 3000, rows? = 48210, total?: n | null, items?, object?, step?: \"committing\" | \"cleaning\" | [step] | null, stepMs? = 800, stopStep?: \"cleaning\" | null, stopMs? = 1000, previewMs? = 150, fail?: {code, afterMs?, known?, object?, serverCode?, why?, leftTable?}, warnings?: [\"sequenceNotAdvanced\" | \"contentlessFullText\" | \"routineGrantsNotKept\"], preview?: \"table\" | \"newTable\" | \"notUtf8\" | \"cut\" | \"problems\" | \"needsValue\" | ImportDraft, tools?: \"found\" | \"missing\" | \"sandboxed\" | \"refused\" | \"picked\", facts?: \"plain\" | \"archive\" | \"dataOnly\" | \"compressed\" | \"incomplete\" | \"mismatch\" | \"olderTarget\", dialogs?: {<dialog name>: {<data key>: value}}}",
+    params: "{ms? = 3000, rows? = 48210, total?: n | null, items?, object?, step?: \"committing\" | \"cleaning\" | [step] | null, stepMs? = 800, stopStep?: \"cleaning\" | null, stopMs? = 1000, previewMs? = 150, fail?: {code, afterMs?, known?, object?, serverCode?, why?, leftTable?}, warnings?: [\"sequenceNotAdvanced\"], preview?: \"table\" | \"newTable\" | \"notUtf8\" | \"cut\" | \"problems\" | \"needsValue\" | ImportDraft, tools?: \"found\" | \"missing\" | \"sandboxed\" | \"refused\" | \"picked\", facts?: \"plain\" | \"archive\" | \"dataOnly\" | \"compressed\" | \"incomplete\" | \"mismatch\" | \"olderTarget\", dialogs?: {<dialog name>: {<data key>: value}}}",
     enabled: cmd::always,
     run: arm,
     journal: false,
@@ -1112,8 +1112,6 @@ fn warning(code: WarningCode) -> Warning {
         WarningCode::SequenceNotAdvanced => {
             ("public.prices_id_seq", "The sequence public.prices_id_seq was not moved past the imported ids: this user may not change it.")
         }
-        WarningCode::ContentlessFullText => ("notes_fts", "notes_fts is a contentless full-text table: its text is not in the file."),
-        WarningCode::RoutineGrantsNotKept => ("app_db.refresh_totals", "The grants on app_db.refresh_totals were not kept: grant them again."),
         WarningCode::ForeignKeyDamagedInFile => {
             ("main.child", "2 row(s) of the file's own tables reference nothing in the file (first: child → parent).")
         }
