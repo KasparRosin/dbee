@@ -70,10 +70,12 @@ fn prices_table(db: &dbee_testkit::TestDb, currency: &str) -> common::Scratch {
 
 /// The file of the day: `;` between fields, a decimal comma, day-first dates, and `note`, which no
 /// column of the price list takes; its row of `id` 2 is one the price list holds already.
-const PRICES: &str = "id;product;price;valid_from;note\n1;Coffee;3,50;01.03.2026;house blend\n2;Tea;2,80;15.03.2026;green\n3;Cocoa;3,10;02.04.2026;dark\n";
+const PRICES: &str =
+    "id;product;price;valid_from;note\n1;Coffee;3,50;01.03.2026;house blend\n2;Tea;2,80;15.03.2026;green\n3;Cocoa;3,10;02.04.2026;dark\n";
 
 /// [`PRICES`] with a price in row 2 that is not a number.
-const PROBLEMS: &str = "id;product;price;valid_from;note\n1;Coffee;3,50;01.03.2026;house blend\n2;Tea;2,8x;15.03.2026;green\n3;Cocoa;3,10;02.04.2026;dark\n";
+const PROBLEMS: &str =
+    "id;product;price;valid_from;note\n1;Coffee;3,50;01.03.2026;house blend\n2;Tea;2,8x;15.03.2026;green\n3;Cocoa;3,10;02.04.2026;dark\n";
 
 /// FILE set to `path` and Enter: frames until the draft of that file has been read.
 fn read_file(ui: &mut Ui, path: &std::path::Path) {
@@ -386,7 +388,8 @@ fn a_value_that_cant_be_stored_shows_the_band_and_the_cell() {
 /// the row and the file's line, and no cell is marked.
 #[test]
 fn a_problem_without_a_column_says_its_row_and_line() {
-    const RAGGED: &str = "id;product;price;valid_from;note\n1;Coffee;3,50;01.03.2026;house blend\n2;Tea;2,80;15.03.2026;green;extra\n3;Cocoa;3,10;02.04.2026;dark\n";
+    const RAGGED: &str =
+        "id;product;price;valid_from;note\n1;Coffee;3,50;01.03.2026;house blend\n2;Tea;2,80;15.03.2026;green;extra\n3;Cocoa;3,10;02.04.2026;dark\n";
     let db = dbee_testkit::require_testdb!();
     let made = prices_table(db, DEFAULTED);
     let mut ui = page_on(db, &made.0, RAGGED, SIZE);
@@ -1066,7 +1069,8 @@ fn the_new_table_page_reaches_import_by_tab() {
 /// off with the same ask; its list is the engine's encodings, and a choice reads the file again.
 #[test]
 fn a_file_not_in_utf8_asks_for_its_encoding_and_reads_again_with_it() {
-    const NOT_UTF8: &[u8] = b"id;product;price;valid_from;note\n1;Coffee;3,50;01.03.2026;house blend\n2;Tea;2,80;15.03.2026;gr\xFCn\n3;Cocoa;3,10;02.04.2026;dark\n";
+    const NOT_UTF8: &[u8] =
+        b"id;product;price;valid_from;note\n1;Coffee;3,50;01.03.2026;house blend\n2;Tea;2,80;15.03.2026;gr\xFCn\n3;Cocoa;3,10;02.04.2026;dark\n";
     let db = dbee_testkit::require_testdb!();
     let made = prices_table(db, DEFAULTED);
     let mut ui = page_on(db, &made.0, NOT_UTF8, SIZE);
