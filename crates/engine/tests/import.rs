@@ -529,6 +529,29 @@ fn identity_caught_up_next_insert_succeeds() {
     assert_eq!(q(&t, &format!("SELECT id FROM {schema}.{table} WHERE code = 'next'")), "10");
 }
 
+/// A fed column whose default takes values from a sequence made apart from it (`nextval`, owned
+/// by no column): the import does not move that sequence, and its warning names the column.
+#[test]
+fn a_sequence_the_column_does_not_own_is_named_in_a_warning() {
+    let _db = dbee_testkit::require_testdb!();
+    let t = common::pg14_target();
+    let schema = t.schema("scratch").to_owned();
+    let (table, seq) = (dbee_testkit::unique("imp"), dbee_testkit::unique("seq"));
+    let _guard = Scratch(&t, vec![format!("TABLE IF EXISTS {schema}.{table}"), format!("SEQUENCE IF EXISTS {schema}.{seq}")]);
+    q(&t, &format!("CREATE SEQUENCE {schema}.{seq}"));
+    q(&t, &format!("CREATE TABLE {schema}.{table} (id bigint PRIMARY KEY DEFAULT nextval('{schema}.{seq}'), code text)"));
+    let (_dir, path) = file("s.csv", b"id,code\n5,A1\n9,B2\n");
+    let mut s = connected_to(&t);
+    let done = run(&mut s, "table.import", json!({ "schema": schema, "table": table, "path": path, "sameKey": "stop" }));
+    let warnings = done["warnings"].as_array().cloned().unwrap_or_default();
+    assert_eq!(
+        warnings.iter().map(|w| (w["code"].clone(), w["object"].clone())).collect::<Vec<_>>(),
+        [(json!("sequenceNotAdvanced"), json!("id"))],
+        "{done}"
+    );
+    assert_eq!(q(&t, &format!("SELECT nextval('{schema}.{seq}')")), "1", "the sequence was left where it stood");
+}
+
 #[test]
 fn import_cancel_writes_nothing() {
     let _db = dbee_testkit::require_testdb!();
@@ -623,6 +646,10 @@ fn one_key_twice_in_the_file_is_the_same_in_one_batch_or_two() {
                     "stop" => {
                         let e = r.expect_err("stop");
                         assert_eq!((e.code(), e.data()["row"].clone()), ("sameKey", second_row.clone()), "{name} {apart}: {e} {}", e.data());
+                        // The file holds the key twice: the refusal says so, with both rows and lines.
+                        assert_eq!(e.data()["first"], json!({ "row": 1, "line": 2 }), "{name} {apart}: {e} {}", e.data());
+                        let both = format!("Rows 1 and {second_row} of the file (lines 2 and {})", apart + 3);
+                        assert!(e.to_string().starts_with(&both), "{name} {apart}: {e}");
                         assert_eq!(count, "0", "{name} {apart}");
                     }
                     _ => {

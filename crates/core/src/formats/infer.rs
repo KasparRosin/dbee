@@ -19,7 +19,8 @@ pub enum Kind {
     Timestamp,
     /// Dates with a time, some with a zone (`Z` or an offset after the time).
     TimestampZone,
-    /// JSON objects and arrays.
+    /// A JSON file's values, an object or an array among them (the rest JSON's strings, numbers
+    /// and `true`/`false`).
     Json,
     /// Anything else, and a column with no value but NULL.
     Text,
@@ -34,6 +35,69 @@ pub struct ColumnGuess {
     /// The values that were not NULL, and those that were.
     pub values: u64,
     pub nulls: u64,
+    /// What its numbers ask of a number type (for [`Kind::Decimal`]).
+    pub digits: Digits,
+}
+
+/// What a column's numbers ask of a number type.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Digits {
+    /// The most digits before the point, leading zeros not counted.
+    pub whole: usize,
+    /// The most digits after the point, trailing zeros not counted.
+    pub fraction: usize,
+    /// A number is written with an exponent (`1e308`), or is a word (`NaN`, `Infinity`).
+    pub float: bool,
+    /// A number a double does not keep as written: more digits than a double keeps, or past its
+    /// range.
+    pub past_double: bool,
+}
+
+impl Digits {
+    /// Takes in a number with a point and no grouping, as [`number`] gives it or JSON writes it.
+    fn add(&mut self, n: &str) {
+        let unsigned = n.strip_prefix(['-', '+']).unwrap_or(n);
+        if !unsigned.starts_with(|c: char| c.is_ascii_digit() || c == '.') {
+            self.float = true;
+            return;
+        }
+        match unsigned.split_once(['e', 'E']) {
+            Some(_) => self.float = true,
+            None => {
+                let (whole, fraction) = unsigned.split_once('.').unwrap_or((unsigned, ""));
+                self.whole = self.whole.max(whole.trim_start_matches('0').len());
+                self.fraction = self.fraction.max(fraction.trim_end_matches('0').len());
+            }
+        }
+        if !self.past_double {
+            self.past_double = !kept_by_double(n);
+        }
+    }
+}
+
+/// `n` read as a double and written back as briefly as it reads the same has the same digits at
+/// the same place: a double keeps it as written.
+fn kept_by_double(n: &str) -> bool {
+    let written = significant(n);
+    n.parse::<f64>().is_ok_and(|f| f.is_finite() && written.is_some() && written == significant(&format!("{f:e}")))
+}
+
+/// The significant digits of a number written with digits, a point and an exponent, and the power
+/// of ten of the first of them (`-0.0120e3` → `("12", 1)`); zero is `("", 0)`.
+fn significant(n: &str) -> Option<(String, i64)> {
+    let unsigned = n.strip_prefix(['-', '+']).unwrap_or(n);
+    let (mantissa, exponent) = unsigned.split_once(['e', 'E']).unwrap_or((unsigned, "0"));
+    let exponent: i64 = exponent.parse().ok()?;
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let all = format!("{whole}{fraction}");
+    let from_first = all.trim_start_matches('0');
+    let digits = from_first.trim_end_matches('0');
+    if digits.is_empty() {
+        return Some((String::new(), 0));
+    }
+    let len = |s: &str| i64::try_from(s.len()).unwrap_or(i64::MAX);
+    let leading = len(&all).saturating_sub(len(from_first));
+    Some((digits.to_owned(), len(whole).saturating_sub(leading).saturating_sub(1).saturating_add(exponent)))
 }
 
 /// One column's values seen one at a time ([`Infer::add`]); [`Infer::guess`] says what they are.
@@ -47,7 +111,9 @@ pub struct Infer {
     timestamp: bool,
     /// A timestamp seen has a zone after its time.
     zoned: bool,
+    /// An object or an array seen (only a JSON file has them).
     json: bool,
+    digits: Digits,
     max_chars: usize,
     values: u64,
     nulls: u64,
@@ -63,7 +129,8 @@ impl Infer {
             date: true,
             timestamp: true,
             zoned: false,
-            json: true,
+            json: false,
+            digits: Digits::default(),
             max_chars: 0,
             values: 0,
             nulls: 0,
@@ -95,6 +162,11 @@ impl Infer {
             _ => None,
         };
         self.decimal &= n.is_some();
+        if self.decimal
+            && let Some(n) = n.as_deref()
+        {
+            self.digits.add(n);
+        }
         self.integer &= n.as_deref().is_some_and(|n| n.parse::<i64>().is_ok());
         self.boolean &= matches!(value, RawValue::Bool(_)) || ["true", "false"].iter().any(|w| text.trim().eq_ignore_ascii_case(w));
         let iso = match value {
@@ -104,7 +176,7 @@ impl Infer {
         self.timestamp &= iso.is_some();
         self.zoned |= iso.as_deref().is_some_and(has_zone);
         self.date &= iso.as_deref().is_some_and(|d| d.trim().len() == 10);
-        self.json &= is_json;
+        self.json |= is_json;
     }
 
     pub fn guess(&self) -> ColumnGuess {
@@ -127,7 +199,7 @@ impl Infer {
         } else {
             Kind::Text
         };
-        ColumnGuess { kind, max_chars: self.max_chars, values: self.values, nulls: self.nulls }
+        ColumnGuess { kind, max_chars: self.max_chars, values: self.values, nulls: self.nulls, digits: self.digits }
     }
 }
 
@@ -238,7 +310,18 @@ mod tests {
         for v in texts(&["héllo", "", "a"]) {
             i.add(&v);
         }
-        assert_eq!(i.guess(), ColumnGuess { kind: Kind::Text, max_chars: 5, values: 2, nulls: 1 });
+        assert_eq!(i.guess(), ColumnGuess { kind: Kind::Text, max_chars: 5, values: 2, nulls: 1, digits: Digits::default() });
+    }
+
+    /// A JSON file's column with an object or an array in it is JSON, whatever else it holds: its
+    /// strings, numbers and `true`/`false` are JSON values of the column, not text.
+    #[test]
+    fn a_column_with_an_object_or_an_array_is_json() {
+        let point = ReadAs::default();
+        let doc = [RawValue::Json("{\"a\": 1}".into()), RawValue::Text("text".into()), RawValue::Null, RawValue::Json("[]".into())];
+        assert_eq!(guess(&doc, point), Kind::Json);
+        assert_eq!(guess(&[RawValue::Number("1".into()), RawValue::Json("[1]".into()), RawValue::Bool(true)], point), Kind::Json);
+        assert_eq!(guess(&texts(&["{\"a\": 1}", "[]"]), point), Kind::Text, "a CSV's text is text");
     }
 
     /// A number written with a leading zero or a plus sign (a postal code, an account number, a

@@ -142,6 +142,9 @@ pub struct ImportDraft {
     pub unused: Vec<usize>,
     /// NOT NULL columns without default and without source: IMPORT stays off.
     pub needs_value: Vec<String>,
+    /// Table columns whose name the file has more than once and that the caller gave no `from`:
+    /// by name they take neither column.
+    pub twice_in_file: Vec<String>,
     pub encoding: EncodingFound,
     pub scan: Scan,
     /// The table's key (its primary key, else a NOT NULL unique one); `None`: rows are added.
@@ -583,6 +586,10 @@ async fn import_job(
         return Err(file_refused(&ask.path, e));
     }
     let matching = match_columns(&read.columns, &ask.columns, &ask.given, ask.fold).map_err(|b| mapping_refused(&b))?;
+    if let Some(column) = matching.twice_in_file.first() {
+        let message = format!("The file has more than one column named {column}: give `columns` to say which one {column} takes.");
+        return Err(TransferError::BadMapping { column: column.clone(), why: "ambiguousFileColumn".into() }.into_error(message));
+    }
     if let Some(column) = matching.needs_value.first() {
         let message = format!("{column} needs a value: it is NOT NULL and has no default.");
         return Err(TransferError::BadMapping { column: column.clone(), why: "needsValue".into() }.into_error(message));
@@ -621,7 +628,15 @@ async fn import_job(
     let (counts, warnings) = outcome.map_err(|f| import_failed(&ask, f))?;
     let warnings: Vec<Json> = warnings
         .iter()
-        .map(|c| json!({ "code": "sequenceNotAdvanced", "object": c, "message": format!("The sequence of {c} was not moved past the imported values: this user may not change it.") }))
+        .map(|w| {
+            let c = &w.column;
+            let message = if w.not_owned {
+                format!("The import did not move the sequence that {c}'s default takes values from: {c} does not own it. Move it past the imported values (setval) before rows are added without {c}.")
+            } else {
+                format!("The sequence of {c} was not moved past the imported values: this user may not change it.")
+            };
+            json!({ "code": "sequenceNotAdvanced", "object": c, "message": message })
+        })
         .collect();
     Ok(json!({
         "inserted": counts.inserted,
@@ -643,7 +658,7 @@ async fn rows_until_ended(
     plan: &dbee_transfer::import::ImportPlan,
     stop: &crate::jobs::Stop,
     progress: &dbee_driver::transfer::Progress,
-) -> Result<(dbee_transfer::import::Counts, Vec<String>), dbee_transfer::import::ImportFailed> {
+) -> Result<(dbee_transfer::import::Counts, Vec<dbee_transfer::import::SequenceLeft>), dbee_transfer::import::ImportFailed> {
     let gate = dbee_driver::ApplyGate::default();
     let canceller = conn.canceller();
     let mut run = std::pin::pin!(dbee_transfer::import::import_rows(conn, plan, &gate, progress));
@@ -676,11 +691,20 @@ fn import_failed_of(table: &str, path: &std::path::Path, f: dbee_transfer::impor
         F::Read(e) => file_refused(path, &e),
         F::Value(p) | F::KeyMissing(p) => TransferError::BadValue { row: p.row, line: p.line, column: p.column.clone(), value: String::new() }
             .into_error(format!("Row {}: {}: {}.{also} Nothing was imported.", p.row, p.column, p.message)),
-        F::SameKey { row, line, key } => {
+        F::SameKey { row, line, key, first } => {
             let named: serde_json::Map<String, Json> = key.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
-            let words: Vec<String> = key.iter().map(|(k, v)| format!("{k} {}", v.as_deref().unwrap_or("NULL"))).collect();
-            TransferError::SameKey { row, line: Some(line), key: Json::Object(named) }
-                .into_error(format!("Row {row}: {table} already has a row with {}. Nothing was imported.", words.join(", ")))
+            let words = key.iter().map(|(k, v)| format!("{k} {}", v.as_deref().unwrap_or("NULL"))).collect::<Vec<_>>().join(", ");
+            let e = TransferError::SameKey { row, line: Some(line), key: Json::Object(named) };
+            match first {
+                Some((first_row, first_line)) => with_first_row(
+                    e.into_error(format!(
+                        "Rows {first_row} and {row} of the file (lines {first_line} and {line}) have the same {words}: keep one of them, or choose UPDATE or SKIP. Nothing was imported."
+                    )),
+                    first_row,
+                    first_line,
+                ),
+                None => e.into_error(format!("Row {row}: {table} already has a row with {words}. Nothing was imported.")),
+            }
         }
         F::Server { row, rows, column, error, .. } => {
             let at = match (row, &column) {
@@ -709,6 +733,20 @@ fn import_failed_of(table: &str, path: &std::path::Path, f: dbee_transfer::impor
         }
     };
     with_outcome(e, ROLLED_BACK)
+}
+
+/// `e`, a `sameKey` refusal, with `first: {row, line}` in its data: the file's earlier row of
+/// the key.
+fn with_first_row(e: EngineError, row: u64, line: u64) -> EngineError {
+    match e {
+        EngineError::Db { code, message, mut data } => {
+            if let Some(o) = data.as_object_mut() {
+                o.insert("first".into(), json!({ "row": row, "line": line }));
+            }
+            EngineError::Db { code, message, data }
+        }
+        other => other,
+    }
 }
 
 /// `outcome` of a failed import: nothing was stored.
@@ -948,6 +986,7 @@ fn suggested(d: Dialect, nr: &NewRead) -> (Option<usize>, Vec<String>) {
                 max_chars: 0,
                 values: 0,
                 nulls: 0,
+                digits: Default::default(),
             });
             (g, key == Some(i))
         })
@@ -1181,11 +1220,20 @@ fn new_table_failed(table: &TableRef, path: &std::path::Path, f: dbee_transfer::
     use dbee_transfer::import::ImportFailed as F;
     let left = json!({ "schema": table.schema, "name": table.name });
     let e = match f {
-        F::SameKey { row, line, key } => {
+        F::SameKey { row, line, key, first } => {
             let named: serde_json::Map<String, Json> = key.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
-            let words: Vec<String> = key.iter().map(|(k, v)| format!("{k} {}", v.as_deref().unwrap_or("NULL"))).collect();
-            TransferError::SameKey { row, line: Some(line), key: Json::Object(named) }
-                .into_error(format!("Row {row}: an earlier row has {} too, and a key's values must all differ. No table was made.", words.join(", ")))
+            let words = key.iter().map(|(k, v)| format!("{k} {}", v.as_deref().unwrap_or("NULL"))).collect::<Vec<_>>().join(", ");
+            let e = TransferError::SameKey { row, line: Some(line), key: Json::Object(named) };
+            match first {
+                Some((first_row, first_line)) => with_first_row(
+                    e.into_error(format!(
+                        "Rows {first_row} and {row} of the file (lines {first_line} and {line}) have the same {words}, and a key's values must all differ. No table was made."
+                    )),
+                    first_row,
+                    first_line,
+                ),
+                None => e.into_error(format!("Row {row}: an earlier row has {words} too, and a key's values must all differ. No table was made.")),
+            }
         }
         F::NotDropped { first, error } => {
             let base = new_table_failed(table, path, *first, also);
@@ -1483,6 +1531,7 @@ async fn preview_job(
         applied: matching.applied.iter().map(|(t, f)| Mapping { table: t.clone(), from: *f }).collect(),
         unused: matching.unused,
         needs_value: matching.needs_value,
+        twice_in_file: matching.twice_in_file,
         encoding,
         encodings: encodings(),
         scan: Scan { records: Some(read.records), complete: read.complete && read.error.is_none(), problems },
@@ -2074,5 +2123,27 @@ mod job_tests {
         let ended = block_on(async { tokio::time::timeout(Duration::from_secs(15), rows_until_ended(&dyn_conn, &plan, &stop, &progress)).await });
         assert_eq!(ended.map_err(|_| "still waits"), Ok(Err(ImportFailed::Cancelled)), "{:?}", conn.ran());
         assert!(conn.ran().iter().any(|s| s.contains("setval")), "{:?}", conn.ran());
+    }
+
+    /// A preview sends its rows to PostgreSQL in one INSERT; only when the server refuses it, a
+    /// row at a time under a savepoint each, to name each row it refuses and the column.
+    #[test]
+    fn a_preview_sends_its_rows_in_one_statement_first() {
+        let stop = Arc::new(Stop::default());
+        let (code, note) = (text("code"), text("note"));
+        let rows: Vec<Vec<Option<String>>> = (0..20).map(|i| vec![Some(format!("C{i}")), Some("n".into())]).collect();
+        let inserts = |c: &Script| c.ran().iter().filter(|s| s.starts_with("INSERT")).count();
+        let conn = Script::new(Dialect::Postgres, &stop, |_| Answer::Done);
+        let dyn_conn: Arc<dyn Connection> = conn.clone();
+        let stored = block_on(dbee_transfer::import::preview_on(&dyn_conn, &table(), &[&code, &note], &rows)).unwrap();
+        assert_eq!((inserts(conn.as_ref()), stored.refused.len()), (1, 0), "{:?}", conn.ran());
+        // The server refuses `C3`: the rows again one at a time, then `C3`'s cells alone.
+        let conn = Script::new(Dialect::Postgres, &stop, |s| {
+            if s.starts_with("INSERT") && s.contains("'C3'") { Answer::Fails(server_error()) } else { Answer::Done }
+        });
+        let dyn_conn: Arc<dyn Connection> = conn.clone();
+        let stored = block_on(dbee_transfer::import::preview_on(&dyn_conn, &table(), &[&code, &note], &rows)).unwrap();
+        assert_eq!(stored.refused.iter().map(|(i, c, _)| (*i, c.clone())).collect::<Vec<_>>(), [(3, Some("code".to_owned()))]);
+        assert_eq!(inserts(conn.as_ref()), 1 + 20 + 1, "{:?}", conn.ran());
     }
 }

@@ -26,8 +26,8 @@ use dbee_driver::{Connection, DbError, Limits};
 use dbee_sql::Dialect;
 use dbee_sql::ddl::{NewColumn, name_key, preview_create_new};
 use dbee_sql::insert::{
-    BATCH_BYTES, BATCH_ROWS, ImportSqlError, Row, insert_rows, preselect_keys, preview_create, preview_drop, preview_insert, preview_select,
-    preview_table, seq_name, sequence_catch_up, sequence_privilege, update_rows,
+    BATCH_BYTES, BATCH_ROWS, ImportSqlError, Row, insert_rows, preselect_keys, preview_create, preview_drop, preview_insert, preview_insert_rows,
+    preview_select, preview_table, seq_name, sequence_catch_up, sequence_privilege, update_rows,
 };
 
 /// The most of a file the preview's scan reads to count its records.
@@ -467,7 +467,8 @@ pub enum Source {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Matching {
     /// Every table column, in table order, with the file column of its name (`fold` ignores ASCII
-    /// case), or `None`; a computed column takes none.
+    /// case), or `None`; a computed column takes none, and neither does a column whose name the
+    /// file has more than once.
     pub by_name: Vec<(String, Option<usize>)>,
     /// `by_name` with each of the caller's entries applied.
     pub applied: Vec<(String, Option<usize>)>,
@@ -475,6 +476,8 @@ pub struct Matching {
     pub unused: Vec<usize>,
     /// NOT NULL columns without a default that are not computed and have no source.
     pub needs_value: Vec<String>,
+    /// Table columns whose name the file has more than once and that `given` does not name.
+    pub twice_in_file: Vec<String>,
 }
 
 /// A column the engine computes from an expression: it takes no value.
@@ -482,17 +485,28 @@ fn computed(c: &ColumnInfo) -> bool {
     c.generated == dbee_core::Generated::Expression
 }
 
+/// The `file` columns named as `c` is (`fold` ignores ASCII case); none for a computed column.
+fn named_as(file: &[String], c: &ColumnInfo, fold: bool) -> Vec<usize> {
+    if computed(c) {
+        return Vec::new();
+    }
+    let key = |s: &str| if fold { s.to_ascii_lowercase() } else { s.to_owned() };
+    file.iter().enumerate().filter(|(_, f)| key(f.as_str()) == key(c.name.as_str())).map(|(i, _)| i).collect()
+}
+
 /// Matches `file` columns with the `table`'s: by name, then each of `given` (a table column
 /// and where its values come from) in turn. One file column may feed several table columns.
 pub fn match_columns(file: &[String], table: &[ColumnInfo], given: &[(String, Source)], fold: bool) -> Result<Matching, BadMapping> {
-    let key = |s: &str| if fold { s.to_ascii_lowercase() } else { s.to_owned() };
+    // A name the file has twice matches neither column: which one is the caller's choice.
     let by_name: Vec<(String, Option<usize>)> = table
         .iter()
-        .map(|c| {
-            let from = if computed(c) { None } else { file.iter().position(|f| key(f.as_str()) == key(c.name.as_str())) };
-            (c.name.clone(), from)
+        .map(|c| match named_as(file, c, fold).as_slice() {
+            [i] => (c.name.clone(), Some(*i)),
+            _ => (c.name.clone(), None),
         })
         .collect();
+    let twice_in_file =
+        table.iter().filter(|c| named_as(file, c, fold).len() > 1 && !given.iter().any(|(g, _)| *g == c.name)).map(|c| c.name.clone()).collect();
     let mut applied = by_name.clone();
     let mut named: Vec<&str> = Vec::new();
     for (column, from) in given {
@@ -529,7 +543,7 @@ pub fn match_columns(file: &[String], table: &[ColumnInfo], given: &[(String, So
         .filter(|(c, (_, f))| c.not_null && !c.has_default && !computed(c) && f.is_none())
         .map(|(c, _)| c.name.clone())
         .collect();
-    Ok(Matching { by_name, applied, unused, needs_value })
+    Ok(Matching { by_name, applied, unused, needs_value, twice_in_file })
 }
 
 /// A value of a preview that fails: its record, line, table column and why.
@@ -654,16 +668,30 @@ async fn preview_with(
         let guarded = d == Dialect::Postgres;
         let mut stored = Stored::default();
         let mut refused_at = Vec::new();
+        // Each row's statement; a value no literal holds (a NUL on Postgres) refuses its row here.
+        let mut ready = Vec::new();
         for (i, row) in rows.iter().enumerate() {
-            let seq = u64::try_from(i).unwrap_or(u64::MAX);
-            let insert = match preview_insert(d, schema, seq_column, seq, columns, row) {
-                Ok(s) => s,
+            match preview_insert(d, schema, seq_column, u64::try_from(i).unwrap_or(u64::MAX), columns, row) {
+                Ok(s) => ready.push((i, s)),
                 Err(e) => {
                     stored.refused.push((i, None, e.to_string()));
                     refused_at.push(i);
-                    continue;
                 }
-            };
+            }
+        }
+        // The rows in one statement; only when the server refuses it, a row at a time, to name
+        // each row it refuses. A refused statement stored nothing (on MySQL the table is emptied
+        // first all the same, in case its engine keeps the rows before the refused one).
+        let all: Vec<(u64, &[Option<String>])> =
+            ready.iter().filter_map(|(i, _)| Some((u64::try_from(*i).ok()?, rows.get(*i)?.as_slice()))).collect();
+        let one_go =
+            all.is_empty() || attempt(conn, guarded, preview_insert_rows(d, schema, seq_column, columns, &all).map_err(sql)?, limits).await?.is_ok();
+        if !one_go && d == Dialect::MySql {
+            run(format!("DELETE FROM {}", preview_table(d, schema).map_err(sql)?)).await?;
+        }
+        for (i, insert) in ready.into_iter().filter(|_| !one_go) {
+            let seq = u64::try_from(i).unwrap_or(u64::MAX);
+            let Some(row) = rows.get(i) else { continue };
             if let Err(e) = attempt(conn, guarded, insert, limits).await? {
                 // The cells one at a time, each under a number of its own past the rows': the first
                 // one refused names the column. They are deleted before the rows are read back.
@@ -679,6 +707,7 @@ async fn preview_with(
                 refused_at.push(i);
             }
         }
+        stored.refused.sort_by_key(|r| r.0);
         let temp = preview_table(d, schema).map_err(sql)?;
         let order = d.ident(seq_column).map_err(|e| DbError::Other(e.to_string()))?;
         run(format!("DELETE FROM {temp} WHERE {order} >= {PROBE}")).await?;
@@ -781,6 +810,18 @@ mod tests {
         }
     }
 
+    /// A date the chosen order does not read is refused with its record and line.
+    #[test]
+    fn a_date_the_order_does_not_read_names_its_line() {
+        let mut made = col("made", false, Generated::No);
+        made.class = TypeClass::DateTime;
+        let rows = vec![(1, 2, vec![RawValue::Text("01.02.2026".into())]), (2, 4, vec![RawValue::Text("05/06/26".into())])];
+        let read_as = ReadAs { decimal: dbee_core::formats::convert::Decimal::Point, dates: dbee_core::formats::convert::DateOrder::Dmy };
+        let (values, problems) = converted(&rows, &[(&made, 0)], read_as, false);
+        assert_eq!(values.first(), Some(&vec![Some("2026-02-01".to_owned())]));
+        assert_eq!(problems.iter().map(|p| (p.row, p.line, p.column.as_str())).collect::<Vec<_>>(), [(2, Some(4), "made")], "{problems:?}");
+    }
+
     fn names(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| (*s).to_owned()).collect()
     }
@@ -802,6 +843,23 @@ mod tests {
         assert_eq!(m.unused, vec![0, 1, 2]);
         let m = match_columns(&file, &table, &[("Id".to_string(), Source::Default)], true).unwrap();
         assert_eq!(m.needs_value, vec!["Id".to_string()]);
+    }
+
+    /// A name the file has twice matches neither of its columns by name: which one the table
+    /// column takes is the caller's choice.
+    #[test]
+    fn a_name_the_file_has_twice_matches_neither_column() {
+        let table = [col("id", false, Generated::No), col("note", false, Generated::No)];
+        let file = names(&["id", "note", "Note"]);
+        let m = match_columns(&file, &table, &[], true).unwrap();
+        assert_eq!((m.by_name, m.unused), (vec![("id".into(), Some(0)), ("note".into(), None)], vec![1, 2]));
+        let m = match_columns(&file, &table, &[("note".to_string(), Source::Index(2))], true).unwrap();
+        assert_eq!((m.applied.get(1).cloned(), m.unused), (Some(("note".into(), Some(2))), vec![1]));
+        // Where case counts, `note` and `Note` are two names.
+        let m = match_columns(&file, &table, &[], false).unwrap();
+        assert_eq!(m.by_name.get(1).cloned(), Some(("note".into(), Some(1))));
+        assert!(m.twice_in_file.is_empty());
+        assert_eq!(match_columns(&file, &table, &[], true).unwrap().twice_in_file, ["note"]);
     }
 
     #[test]
@@ -860,6 +918,16 @@ pub struct ImportPlan {
     pub same_key: SameKey,
 }
 
+/// A sequence an import left where it stood, for the warning `sequenceNotAdvanced`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SequenceLeft {
+    /// The fed column the sequence gives values to.
+    pub column: String,
+    /// The column's default takes values from a sequence the column does not own; else the
+    /// session may not move the sequence or read where it stands.
+    pub not_owned: bool,
+}
+
 /// What an import did.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Counts {
@@ -878,8 +946,10 @@ pub enum ImportFailed {
     Value(Problem),
     /// A row with no value in a new table's key column.
     KeyMissing(Problem),
-    /// `SameKey::Stop` met a key the table holds: its record, line and key values.
-    SameKey { row: u64, line: u64, key: Vec<(String, Option<String>)> },
+    /// `SameKey::Stop` met a key the table holds: its record, line and key values, and the record
+    /// and line of the file's earlier row with that key when the file has one (then the table
+    /// holds it from that row).
+    SameKey { row: u64, line: u64, key: Vec<(String, Option<String>)>, first: Option<(u64, u64)> },
     /// The server refused a row: the record and line, the first column whose value fails alone
     /// (`None` when none does), and the server's error. `rows` is the batch's first and last record
     /// when no single row fails alone (a key twice across the batch).
@@ -1070,7 +1140,7 @@ pub async fn import_rows(
     plan: &ImportPlan,
     gate: &ApplyGate,
     progress: &Progress,
-) -> Result<(Counts, Vec<String>), ImportFailed> {
+) -> Result<(Counts, Vec<SequenceLeft>), ImportFailed> {
     let d = conn.dialect();
     let Some(create) = plan.create.as_deref().filter(|_| !d.transactional_ddl()) else {
         return import_into(conn, plan, gate, progress).await;
@@ -1105,7 +1175,7 @@ async fn import_into(
     plan: &ImportPlan,
     gate: &ApplyGate,
     progress: &Progress,
-) -> Result<(Counts, Vec<String>), ImportFailed> {
+) -> Result<(Counts, Vec<SequenceLeft>), ImportFailed> {
     let d = conn.dialect();
     let mut warnings = Vec::new();
     let columns: Vec<&ColumnInfo> = plan.columns.iter().map(|(c, _)| c).collect();
@@ -1116,12 +1186,13 @@ async fn import_into(
     // A new table's columns own no sequence: only its added id does, which takes no value.
     for c in columns.iter().filter(|c| c.class == dbee_core::TypeClass::Number && plan.create.is_none()) {
         if let Some(check) = sequence_privilege(d, &plan.table, c).map_err(sql_failed)? {
-            let may = exec(conn, &check).await.map_err(ImportFailed::Db)?;
-            let may = may.rows.first().and_then(|r| r.first()).and_then(Clone::clone).is_none_or(|v| v == "t" || v == "true");
-            if may {
-                sequences.push(*c);
+            let found = exec(conn, &check).await.map_err(ImportFailed::Db)?;
+            let fact = |i: usize| found.rows.first().and_then(|r| r.get(i)).and_then(Clone::clone).map(|v| v == "t" || v == "true");
+            let (may, not_owned) = (fact(0).unwrap_or(true), fact(1).unwrap_or(false));
+            if not_owned || !may {
+                warnings.push(SequenceLeft { column: c.name.clone(), not_owned });
             } else {
-                warnings.push(c.name.clone());
+                sequences.push(*c);
             }
         }
     }
@@ -1159,7 +1230,7 @@ async fn import_into(
             {
                 let values = &first.2;
                 let key = plan.key.iter().filter_map(|i| Some((columns.get(*i)?.name.clone(), values.get(*i).cloned().flatten()))).collect();
-                return Err(ImportFailed::SameKey { row: first.0, line: first.1, key });
+                return Err(ImportFailed::SameKey { row: first.0, line: first.1, key, first: None });
             }
             let new: Vec<Row> = split.new.iter().filter_map(|i| rows.get(*i).cloned()).collect();
             let mut statements = Vec::new();
@@ -1246,7 +1317,7 @@ async fn import_into(
     .await;
     if let Err(failed) = outcome {
         let stopped = roll_back(conn, gate).await;
-        return Err(if stopped { ImportFailed::Cancelled } else { failed });
+        return Err(if stopped { ImportFailed::Cancelled } else { with_first(plan, failed).await });
     }
     for c in sequences {
         if let Some(catch_up) = sequence_catch_up(d, &plan.table, c).map_err(sql_failed)?
@@ -1267,6 +1338,63 @@ async fn import_into(
         Err(e @ DbError::Server(_)) => Err(ImportFailed::Db(e)),
         Err(e) => Err(ImportFailed::CommitUnknown(e)),
     }
+}
+
+/// `failed`, and when it is STOP meeting a key, the record and line of the file's first row with
+/// that key before it: the file is read again from its start, on a thread of its own.
+async fn with_first(plan: &ImportPlan, failed: ImportFailed) -> ImportFailed {
+    let (row, line, key) = match failed {
+        ImportFailed::SameKey { row, line, key, first: None } => (row, line, key),
+        other => return other,
+    };
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let (again, values) = (plan.clone(), key.iter().map(|(_, v)| v.clone()).collect::<Row>());
+    std::thread::spawn(move || {
+        let _ = tx.send(first_with_key(&again, row, &values));
+    });
+    let first = rx.await.ok().flatten();
+    ImportFailed::SameKey { row, line, key, first }
+}
+
+/// The record and line of the first row of `plan`'s file before record `row` whose key, converted
+/// as the import converts it, is `key`; a number compared by its value (`01` is `1`).
+fn first_with_key(plan: &ImportPlan, row: u64, key: &[Option<String>]) -> Option<(u64, u64)> {
+    let columns: Vec<&(ColumnInfo, usize)> = plan.key.iter().filter_map(|i| plan.columns.get(*i)).collect();
+    let want: Vec<String> = columns.iter().zip(key).map(|((c, _), v)| v.as_deref().map(|v| key_form(c, v))).collect::<Option<_>>()?;
+    let mut records = records(&plan.path, plan.kind, plan.delimiter, plan.encoding, &plan.file_columns).ok()?;
+    while let Ok(Some((r, line, values))) = records.next() {
+        if r >= row {
+            return None;
+        }
+        let k: Option<Vec<String>> = columns
+            .iter()
+            .map(|(c, from)| {
+                let v = convert_from(values.get(*from).unwrap_or(&RawValue::Null), c.class, plan.read_as, plan.kind != FileKind::Csv);
+                v.ok().flatten().map(|v| key_form(c, &v))
+            })
+            .collect();
+        if k.as_ref() == Some(&want) {
+            return Some((r, line));
+        }
+    }
+    None
+}
+
+/// A key value as [`first_with_key`] compares it: a number column's without a `+`, zeros before
+/// it or zeros after its point.
+fn key_form(c: &ColumnInfo, v: &str) -> String {
+    if c.class != dbee_core::TypeClass::Number {
+        return v.to_owned();
+    }
+    let t = v.trim();
+    let (sign, t) = match t.strip_prefix('-') {
+        Some(rest) => ("-", rest),
+        None => ("", t.strip_prefix('+').unwrap_or(t)),
+    };
+    let (whole, fraction) = t.split_once('.').unwrap_or((t, ""));
+    let (whole, fraction) = (whole.trim_start_matches('0'), fraction.trim_end_matches('0'));
+    let whole = if whole.is_empty() { "0" } else { whole };
+    if fraction.is_empty() { format!("{sign}{whole}") } else { format!("{sign}{whole}.{fraction}") }
 }
 
 /// How the rows of one batch go: `existing` (ascending) are the rows whose key the table holds or
@@ -1423,7 +1551,7 @@ async fn row_by_row(conn: &Arc<dyn Connection>, plan: &ImportPlan, batch: &Batch
         let statement = match (there, plan.same_key) {
             (true, SameKey::Stop) => {
                 let key = plan.key.iter().filter_map(|i| Some((columns.get(*i)?.name.clone(), values.get(*i).cloned().flatten()))).collect();
-                return Err(ImportFailed::SameKey { row: *row, line: *line, key });
+                return Err(ImportFailed::SameKey { row: *row, line: *line, key, first: None });
             }
             (true, SameKey::Skip) => {
                 counts.skipped = counts.skipped.saturating_add(1);
