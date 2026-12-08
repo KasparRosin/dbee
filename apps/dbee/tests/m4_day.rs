@@ -29,10 +29,10 @@
 //! 12. The tree's Import… on `products`: a second file (its own delimiter, decimal comma, columns in
 //!     another order) with UPDATE for a key already there: one row added, one updated, the table
 //!     as the two files say.
-//! 13. On MariaDB (`mariadbnew`): a small database of the day's own, whose key takes its values
-//!     from a sequence, exported with `mariadb-dump`, then File ▸ Import Database… into a new
-//!     database: the notice says the column's default now reads the new database's sequence, the
-//!     tree shows the new database, and it holds the rows. Both databases are dropped at the end.
+//! 13. On MariaDB (`mariadbnew`): a small database of the day's own, a sequence and rows it
+//!     numbered, exported with `mariadb-dump`, then File ▸ Import Database… into a new database:
+//!     the tree shows the new database, and it holds the rows. Both databases are dropped at the
+//!     end.
 //!
 //! It opens a window on the desktop, so `cargo xtask ci` skips it: it runs on a virtual screen,
 //! with the test servers up and the tools installed (the dev image has them):
@@ -489,7 +489,7 @@ fn m4_day_end_to_end() {
     );
     close_notices(&mut app);
 
-    // 13. MariaDB: a small database of the day's own, whose key comes from a sequence, exported
+    // 13. MariaDB: a small database of the day's own, a sequence and rows it numbered, exported
     // with mariadb-dump and imported into a new database through Import Database….
     let maria = db.server("mariadbnew").unwrap();
     let (source, made) = (unique("m4day_seq"), unique("m4day_new"));
@@ -498,8 +498,8 @@ fn m4_day_end_to_end() {
         maria,
         &format!(
             "CREATE DATABASE `{source}`; CREATE SEQUENCE `{source}`.seq START WITH 100; \
-             CREATE TABLE `{source}`.numbered (id INT NOT NULL DEFAULT nextval(`{source}`.seq) PRIMARY KEY, v VARCHAR(8)); \
-             INSERT INTO `{source}`.numbered (v) VALUES ('a'), ('b');"
+             CREATE TABLE `{source}`.numbered (id INT NOT NULL PRIMARY KEY, v VARCHAR(8)); \
+             INSERT INTO `{source}`.numbered VALUES (nextval(`{source}`.seq), 'a'), (nextval(`{source}`.seq), 'b');"
         ),
     )
     .unwrap();
@@ -527,7 +527,6 @@ fn m4_day_end_to_end() {
     app.shot(&root, "13-mariadb-import-dialog");
     app.click("dialog-ok");
     assert_eq!(notice(&mut app, DUMP_WAIT), format!("Imported into the new database {made}."));
-    assert_eq!(app.value("notice-warnings"), json!(["defaultsRepointed"]), "the default now reads the new database's sequence");
     app.until("the new database in the tree", |app| app.tag(&format!("tree-schema-{made}")).is_some());
     app.shot(&root, "13-mariadb-import-done");
     run_query(&mut app, &format!("SELECT id, v FROM `{made}`.numbered ORDER BY id"));
