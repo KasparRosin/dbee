@@ -139,6 +139,22 @@ fn a_programmatic_call_never_opens_a_dialog() {
     assert!(dialog(&mut ui).is_null(), "nor does its end");
 }
 
+/// `ui.showOutput` while another dialog shows answers `busy` and leaves that dialog as it is:
+/// the export dialog being filled in is not thrown away.
+#[test]
+fn show_output_leaves_another_open_dialog_alone() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = on_orders(db);
+    export_dialog(&mut ui);
+    let path = ui.home.home.join("kept.csv");
+    type_file(&mut ui, &path);
+    let r = ui.call("engine.execute", json!({ "command": "ui.showOutput", "params": { "title": "Output", "output": "a line" } }));
+    assert_eq!((&r["ok"], &r["code"]), (&json!(false), &json!("busy")), "{r}");
+    ui.frame();
+    assert_eq!(dialog(&mut ui), json!("export"));
+    assert_eq!(ui.value("dialog-file"), json!(path.display().to_string()), "FILE as typed");
+}
+
 /// A real export of the tab's rows, held by a lock on its table: nothing in its first 300 ms,
 /// then EXPORTING with the share of the tab's counted rows, the hover sentence, its timer and
 /// CANCEL, the table bar's EXPORT running with it; once the lock goes it ends, the footer is
