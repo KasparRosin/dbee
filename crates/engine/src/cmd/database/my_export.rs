@@ -17,7 +17,8 @@ use dbee_driver::{Connection, Limits, PartFile};
 use dbee_dump::command::mysql::{FORWARD_ACCEPTS, MyTarget};
 use dbee_dump::command::{ToolCommand, mysql};
 use dbee_dump::export::{
-    MY_GRANT_LINES_MAX, MY_MASKING_POLICIES, MyExport, MyObjects, my_dump_args, my_dump_complete, my_progress_table, my_rights, plugin_dir,
+    MY_GRANT_LINES_MAX, MY_MASKING_POLICIES, MyExport, MyObjects, MyRights, my_dump_args, my_dump_complete, my_progress_table, my_rights,
+    plugin_dir,
 };
 use dbee_dump::secrets::RunDir;
 use dbee_dump::tls::{ToolTls, tls_plan};
@@ -54,13 +55,24 @@ pub(super) async fn run(
     let mut warnings = Vec::new();
     if let Some(conn) = rights {
         let masking = family == ToolFamily::Mysql && version.major >= MY_MASKING_POLICIES;
-        let missing = tokio::select! {
+        let granted = tokio::select! {
             m = left_out(conn, &plan, family, masking) => m,
             () = stop.stopped() => return Err(cancelled().into()),
         };
         // Picked tables: only their triggers (and the policies on them) are dumped with them.
         let picked = !e.tables.is_empty();
-        for (objects, right) in missing.into_iter().filter(|(o, _)| !picked || matches!(o, MyObjects::Triggers | MyObjects::MaskingPolicies)) {
+        // The tables whose triggers the account may read without the database's TRIGGER right.
+        let triggers_of: Vec<String> = granted.triggers_of.into_iter().filter(|t| !picked || e.tables.contains(t)).collect();
+        let asked = granted.missing.into_iter().filter(|(o, _)| !picked || matches!(o, MyObjects::Triggers | MyObjects::MaskingPolicies));
+        for (objects, right) in asked {
+            // The tool dumps those tables' triggers; a warning when it leaves out any other's.
+            if objects == MyObjects::Triggers && !triggers_of.is_empty() {
+                let every = picked && e.tables.iter().all(|t| triggers_of.contains(t));
+                if !every {
+                    warnings.push(triggers_of_warning(&triggers_of, &plan.database));
+                }
+                continue;
+            }
             e.leave_out.push(objects);
             warnings.push(left_out_warning(objects, right, &plan.database));
         }
@@ -140,12 +152,7 @@ pub(super) async fn run(
 /// What `SHOW GRANTS` on `conn` says the account may not read of the plan's database; nothing
 /// when the grants cannot be read or not all of them were (the tool then says what it cannot
 /// read).
-async fn left_out(
-    conn: impl Future<Output = Result<Arc<dyn Connection>, SideError>>,
-    plan: &Plan,
-    family: ToolFamily,
-    masking: bool,
-) -> Vec<(MyObjects, &'static str)> {
+async fn left_out(conn: impl Future<Output = Result<Arc<dyn Connection>, SideError>>, plan: &Plan, family: ToolFamily, masking: bool) -> MyRights {
     let read = async {
         let conn = conn.await.map_err(|e| e.into_db_error())?;
         conn.run("SHOW GRANTS", Limits { max_rows: MY_GRANT_LINES_MAX, max_bytes: 4 * 1024 * 1024 }).await
@@ -154,25 +161,37 @@ async fn left_out(
         // A cut reply cannot tell what the account lacks: the tool tries everything.
         Ok(Ok(rows)) if !rows.complete => {
             log::info!("the account's grants were more than {MY_GRANT_LINES_MAX} lines");
-            Vec::new()
+            MyRights::default()
         }
         Ok(Ok(rows)) => {
             let lines: Vec<String> = rows.rows.into_iter().filter_map(|row| row.into_iter().next().flatten()).collect();
-            my_rights(&lines, &plan.database, family, plan.server, masking).missing
+            my_rights(&lines, &plan.database, family, plan.server, masking)
         }
         Ok(Err(e)) => {
             log::info!("the account's grants could not be read: {e}");
-            Vec::new()
+            MyRights::default()
         }
         Err(_) => {
             log::info!("the account's grants could not be read within {} s", GRANTS_LIMIT.as_secs());
-            Vec::new()
+            MyRights::default()
         }
     }
 }
 
 /// How long reading the account's grants may take.
 const GRANTS_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// The warning for the triggers of all tables but `tables`, the ones the account may read them of.
+fn triggers_of_warning(tables: &[String], database: &str) -> Warning {
+    Warning {
+        code: WarningCode::TriggersLeftOut,
+        object: Some(database.to_owned()),
+        message: format!(
+            "The file holds no triggers of {database}'s tables other than {}: the account lacks the TRIGGER right on the others.",
+            tables.join(", ")
+        ),
+    }
+}
 
 /// The warning for a kind of object left out for want of `right`.
 fn left_out_warning(objects: MyObjects, right: &str, database: &str) -> Warning {

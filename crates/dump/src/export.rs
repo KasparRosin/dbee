@@ -257,6 +257,10 @@ pub enum MyObjects {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MyRights {
     pub missing: Vec<(MyObjects, &'static str)>,
+    /// With triggers in `missing`: the tables of the database whose triggers the account may read
+    /// all the same (it holds `TRIGGER` on those tables alone). The tool dumps their triggers and
+    /// no other table's.
+    pub triggers_of: Vec<String>,
 }
 
 /// At most this many `SHOW GRANTS` lines are read; an account with more has rights dbee does not
@@ -270,65 +274,77 @@ pub const MY_GRANT_LINES_MAX: usize = 10_000;
 ///   the account holds it on);
 /// - routines: MySQL 8.0.20 and newer `SHOW_ROUTINE` or `SELECT` on `*.*`, or `CREATE ROUTINE`,
 ///   `ALTER ROUTINE` or `EXECUTE` on `*.*` or on the database; older MySQL and MariaDB `SELECT` on
-///   `mysql.proc` (MariaDB also `SHOW CREATE ROUTINE`); without it a routine's body reads as
-///   NULL, or the routine not at all.
+///   `mysql.proc` (MariaDB also `SHOW CREATE ROUTINE`); without it the server shows the account
+///   no routine;
+/// - masking policies, when `masking`: `SELECT` on `performance_schema.column_masking_policy`,
+///   which `mysqldump` 26 and newer reads on every MySQL server (without it the tool says so and
+///   goes on without them).
 ///
-/// - masking policies, when `masking` (the tool dumps them): `SELECT` on
-///   `mysql.column_masking_policy` (`mysqldump` stops without it).
-///
-/// `ALL PRIVILEGES` holds every one. What the lines cannot tell is taken as held, so the tool
-/// tries and says itself what it cannot read: an account granted a role (whose rights the lines
-/// do not show), and more lines than [`MY_GRANT_LINES_MAX`].
+/// The lines hold the rights of the account's active roles: MySQL adds them to the account's own
+/// lines, MariaDB lists each role's own. `ALL PRIVILEGES` holds every right. A partial revoke
+/// (`REVOKE … ON db.* FROM …`, MySQL's `partial_revokes`) takes a right off the database it names.
+/// Of one grantee's database rows the server applies one: the row naming the database without a
+/// wildcard when there is one, so a pattern's rights do not add to it. More lines than
+/// [`MY_GRANT_LINES_MAX`] cannot be told: nothing is left out, so the tool tries and says itself
+/// what it cannot read.
 pub fn my_rights(grants: &[String], database: &str, family: crate::tools::ToolFamily, server: crate::tools::Version, masking: bool) -> MyRights {
-    if grants.len() > MY_GRANT_LINES_MAX || grants.iter().any(|g| role_grant(g)) {
+    if grants.len() > MY_GRANT_LINES_MAX {
         return MyRights::default();
     }
-    let held: Vec<(Vec<String>, Scope)> = grants.iter().take(MY_GRANT_LINES_MAX).filter_map(|g| grant_line(g)).collect();
-    let has = |privilege: &str, on_database: bool| {
-        held.iter().any(|(privs, scope)| {
-            let fits = match scope {
-                Scope::Global => true,
-                Scope::Database(pattern) => on_database && like(pattern, database),
-                Scope::Table(..) => false,
-            };
-            fits && privs.iter().any(|p| p == privilege || p == "ALL" || p == "ALL PRIVILEGES")
-        })
-    };
-    let reads_mysql = |of: &str| {
-        held.iter().any(|(privs, scope)| {
-            let fits = match scope {
-                Scope::Global => true,
-                Scope::Database(pattern) => like(pattern, "mysql"),
-                Scope::Table(db, table) => like(db, "mysql") && table == of,
-            };
-            fits && privs.iter().any(|p| p == "SELECT" || p == "ALL" || p == "ALL PRIVILEGES")
-        })
+    let lines: Vec<Grant> = grants.iter().filter_map(|g| grant_line(g)).collect();
+    let has = |privilege: &str, on: Option<&str>| held(&lines, privilege, on);
+    let on_table = |privilege: &str, db: &str, table: &str| {
+        lines.iter().any(|g| !g.revoke && g.names(privilege) && matches!(&g.scope, Scope::Table(d, t) if d == db && t == table))
     };
     let mysql8 = family == crate::tools::ToolFamily::Mysql && (server.major, server.minor, server.patch) >= (8, 0, 20);
     let routines = if mysql8 {
-        has("SHOW_ROUTINE", false) || has("SELECT", false) || ["CREATE ROUTINE", "ALTER ROUTINE", "EXECUTE"].iter().any(|p| has(p, true))
+        has("SHOW_ROUTINE", None) || has("SELECT", None) || ["CREATE ROUTINE", "ALTER ROUTINE", "EXECUTE"].iter().any(|p| has(p, Some(database)))
     } else {
-        reads_mysql("proc") || (family == crate::tools::ToolFamily::Mariadb && has("SHOW CREATE ROUTINE", true))
+        has("SELECT", Some("mysql"))
+            || on_table("SELECT", "mysql", "proc")
+            || (family == crate::tools::ToolFamily::Mariadb && has("SHOW CREATE ROUTINE", Some(database)))
     };
-    let mut missing = Vec::new();
-    if !has("EVENT", true) {
-        missing.push((MyObjects::Events, "EVENT"));
+    let mut rights = MyRights::default();
+    if !has("EVENT", Some(database)) {
+        rights.missing.push((MyObjects::Events, "EVENT"));
     }
     if !routines {
-        missing.push((MyObjects::Routines, if mysql8 { "SHOW_ROUTINE" } else { "SELECT on mysql.proc" }));
+        rights.missing.push((MyObjects::Routines, if mysql8 { "SHOW_ROUTINE" } else { "SELECT on mysql.proc" }));
     }
-    if !has("TRIGGER", true) {
-        missing.push((MyObjects::Triggers, "TRIGGER"));
+    if !has("TRIGGER", Some(database)) {
+        rights.missing.push((MyObjects::Triggers, "TRIGGER"));
+        rights.triggers_of = lines
+            .iter()
+            .filter(|g| !g.revoke && g.names("TRIGGER"))
+            .filter_map(|g| match &g.scope {
+                Scope::Table(d, t) if d == database => Some(t.clone()),
+                _ => None,
+            })
+            .collect();
+        rights.triggers_of.sort();
+        rights.triggers_of.dedup();
     }
-    if masking && !reads_mysql("column_masking_policy") {
-        missing.push((MyObjects::MaskingPolicies, "SELECT on mysql.column_masking_policy"));
+    if masking && !has("SELECT", Some("performance_schema")) && !on_table("SELECT", "performance_schema", "column_masking_policy") {
+        rights.missing.push((MyObjects::MaskingPolicies, "SELECT on performance_schema.column_masking_policy"));
     }
-    MyRights { missing }
+    rights
 }
 
-/// `GRANT <role>[, …] TO …`: a role granted to the account, with no `ON`.
-fn role_grant(line: &str) -> bool {
-    line.trim().strip_prefix("GRANT ").and_then(|rest| rest.split_once(" TO ")).is_some_and(|(roles, _)| !roles.contains(" ON "))
+/// Whether `lines` hold `privilege` on `*.*` or, with `on`, on that database.
+fn held(lines: &[Grant], privilege: &str, on: Option<&str>) -> bool {
+    let Some(db) = on else {
+        return lines.iter().any(|g| !g.revoke && g.scope == Scope::Global && g.names(privilege));
+    };
+    if lines.iter().any(|g| g.revoke && g.names(privilege) && matches!(&g.scope, Scope::Database(name) if name == db)) {
+        return false;
+    }
+    let row = |g: &Grant| !g.revoke && matches!(&g.scope, Scope::Database(p) if like(p, db));
+    let exact_row = |g: &Grant| row(g) && matches!(&g.scope, Scope::Database(p) if exact(p));
+    lines.iter().filter(|g| g.names(privilege)).any(|g| match &g.scope {
+        Scope::Global => !g.revoke,
+        Scope::Database(_) => exact_row(g) || (row(g) && !lines.iter().any(|o| o.grantee == g.grantee && exact_row(o))),
+        Scope::Table(..) => false,
+    })
 }
 
 /// What a grant line is on.
@@ -340,12 +356,34 @@ enum Scope {
     Table(String, String),
 }
 
-/// `GRANT <privileges> ON <object> TO …` as its privileges (upper case) and scope; `None` for a
-/// role's grant, a routine's, a proxy's, or a line dbee does not read.
-fn grant_line(line: &str) -> Option<(Vec<String>, Scope)> {
-    let rest = line.trim().strip_prefix("GRANT ")?;
+/// A `GRANT <privileges> ON <object> TO <grantee>` line, or a partial revoke's
+/// `REVOKE <privileges> ON <database>.* FROM <grantee>`.
+struct Grant {
+    revoke: bool,
+    /// Upper case.
+    privileges: Vec<String>,
+    scope: Scope,
+    /// The account, or one of its roles (MariaDB lists a role's lines under the role's name).
+    grantee: String,
+}
+
+impl Grant {
+    /// Whether the line names `privilege`, or all privileges.
+    fn names(&self, privilege: &str) -> bool {
+        self.privileges.iter().any(|p| p == privilege || p == "ALL" || p == "ALL PRIVILEGES")
+    }
+}
+
+/// A `GRANT` or `REVOKE` line on an object; `None` for a role's grant, a routine's, a proxy's, or
+/// a line dbee does not read.
+fn grant_line(line: &str) -> Option<Grant> {
+    let line = line.trim();
+    let (revoke, rest, to) = match line.strip_prefix("GRANT ") {
+        Some(rest) => (false, rest, " TO "),
+        None => (true, line.strip_prefix("REVOKE ")?, " FROM "),
+    };
     let (privs, rest) = rest.split_once(" ON ")?;
-    let (object, _) = rest.split_once(" TO ")?;
+    let (object, grantee) = rest.split_once(to)?;
     let (db, table) = object_of(object.trim())?;
     let mut list = Vec::new();
     let (mut depth, mut current) = (0u32, String::new());
@@ -359,14 +397,30 @@ fn grant_line(line: &str) -> Option<(Vec<String>, Scope)> {
         }
     }
     list.push(current);
-    let privs = list.into_iter().map(|p| p.trim().to_ascii_uppercase()).filter(|p| !p.is_empty()).collect();
+    let privileges = list.into_iter().map(|p| p.trim().to_ascii_uppercase()).filter(|p| !p.is_empty()).collect();
     let scope = match (db, table) {
         (None, None) => Scope::Global,
         (Some(db), None) => Scope::Database(db),
         (Some(db), Some(table)) => Scope::Table(db, table),
         (None, Some(_)) => return None,
     };
-    Some((privs, scope))
+    let grantee = grantee.split_whitespace().next().unwrap_or_default().to_owned();
+    Some(Grant { revoke, privileges, scope, grantee })
+}
+
+/// Whether a grant's database name holds no wildcard: no `%` or `_` that a `\` does not escape.
+fn exact(pattern: &str) -> bool {
+    let mut chars = pattern.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => {
+                chars.next();
+            }
+            '%' | '_' => return false,
+            _ => {}
+        }
+    }
+    true
 }
 
 /// `*.*`, `` `db`.* `` or `` `db`.`table` `` as its names (`None` for `*`).
@@ -589,7 +643,10 @@ mod tests {
         assert_eq!(missing(&pattern, Mysql, v(8, 0, 40), false), []);
         assert_eq!(missing(&pattern, Mariadb, v(10, 11, 8), false), []);
         let other = ["GRANT EVENT, TRIGGER ON `shopx1`.* TO `u`@`%`", "GRANT TRIGGER ON `shop_1`.`t` TO `u`@`%`"];
-        assert_eq!(my_rights(&grants(&other), "shop_1", Mysql, v(8, 0, 40), false).missing.len(), 3);
+        let other = my_rights(&grants(&other), "shop_1", Mysql, v(8, 0, 40), false);
+        assert_eq!(other.missing.len(), 3);
+        // The TRIGGER right on a table of the database: that table's triggers are read all the same.
+        assert_eq!(other.triggers_of, ["t"]);
         // An unescaped `_` in a grant is any one character, as the server reads it.
         assert_eq!(my_rights(&grants(&["GRANT EVENT ON `shop_1`.* TO `u`@`%`"]), "shopx1", Mysql, v(8, 0, 40), false).missing.len(), 2);
         // Global SELECT or SHOW_ROUTINE shows MySQL 8's routines; a routine's own grant is no right
