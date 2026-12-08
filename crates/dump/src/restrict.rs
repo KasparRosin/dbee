@@ -6,7 +6,10 @@
 //! would lift it, and the file cannot know the key. Then the file's bytes as they are (gunzipped
 //! when they are gzip), with two lines left out: the `\restrict <key>` line pg_dump writes in its
 //! header, which psql would refuse once restricted, and the `\unrestrict <the same key>` line it
-//! writes as its last. Nothing else of the file is read or changed.
+//! writes as its last. For a server older than 17 one more line is left out: `SET
+//! transaction_timeout = 0;` among the settings at the head of the dump, which pg_dump and
+//! pg_restore 17 and newer write whatever the server, and which an older server refuses. Nothing
+//! else of the file is read or changed.
 
 use std::fs::File;
 use std::io::{BufWriter, ErrorKind, Read, Write};
@@ -19,8 +22,14 @@ use crate::inspect::read_full;
 /// The letters and digits of the key dbee restricts psql with.
 pub const KEY_LEN: usize = 32;
 
-/// The longest line that can still be one of the two left out; a longer one is written as it is.
+/// The longest line that can still be one of those left out; a longer one is written as it is.
 const LINE_MAX: usize = 1024;
+
+/// The setting pg_dump and pg_restore 17 and newer write at the head of every dump.
+const TIMEOUT: &[u8] = b"SET transaction_timeout = 0;";
+
+/// The first major of PostgreSQL that knows [`TIMEOUT`]'s setting.
+const TIMEOUT_FROM: u32 = 17;
 
 /// How much of a held `\unrestrict` line and the empty lines after it is kept back; past it, all
 /// of it is written (psql then refuses the line: the run fails, nothing is committed).
@@ -79,7 +88,7 @@ pub fn write_input(path: &Path, key: &str, server_major: u32, out: &mut impl Wri
 
 /// [`write_input`] from the dump's bytes in `r`: a file, or the script `pg_restore` writes of an
 /// archive.
-pub fn write_input_from(mut r: impl Read, key: &str, _server_major: u32, out: &mut impl Write, quit: &AtomicBool) -> Result<(), InputError> {
+pub fn write_input_from(mut r: impl Read, key: &str, server_major: u32, out: &mut impl Write, quit: &AtomicBool) -> Result<(), InputError> {
     let mut magic = [0u8; 2];
     let n = read_full(&mut r, &mut magic).map_err(|e| InputError::Read(e.to_string()))?;
     let magic = magic.get(..n).unwrap_or(&[]);
@@ -88,7 +97,8 @@ pub fn write_input_from(mut r: impl Read, key: &str, _server_major: u32, out: &m
     // psql's input is a pipe: written in pieces, not a line at a time.
     let mut out = BufWriter::with_capacity(CHUNK, out);
     out.write_all(format!("\\restrict {key}\n").as_bytes()).map_err(InputError::Write)?;
-    let lines = Lines { out: &mut out, line: Vec::new(), passing: false, head: true, key: None, held: Vec::new(), held_line: 0 };
+    let settings = server_major < TIMEOUT_FROM;
+    let lines = Lines { out: &mut out, line: Vec::new(), passing: false, head: true, settings, key: None, held: Vec::new(), held_line: 0 };
     let written = copy_lines(&mut source, lines, quit);
     if written.is_err() {
         // What the buffer holds is not written: the input ends here, unfinished.
@@ -114,12 +124,15 @@ fn copy_lines<W: Write>(source: &mut impl Read, mut lines: Lines<'_, W>, quit: &
     lines.finish().map_err(InputError::Write)
 }
 
-/// What a line of the file is, for the two lines left out.
+/// What a line of the file is, for the lines left out.
 enum Line<'a> {
     /// Nothing before its line end (`\n` or `\r\n`).
     Empty,
     /// A `--` comment.
     Comment,
+    /// A setting: `SET …` or `SELECT pg_catalog.set_config(…`; `timeout` when it is the line
+    /// [`TIMEOUT`].
+    Setting { timeout: bool },
     /// `\restrict <key>`, the key letters and digits.
     Restrict(&'a [u8]),
     /// `\unrestrict <key>`.
@@ -128,18 +141,21 @@ enum Line<'a> {
 }
 
 /// What `line` is: a whole line with its line end, or (`whole` false) the first bytes of a line
-/// too long to be either of the two lines left out.
+/// too long to be one of the lines left out.
 fn line_of(line: &[u8], whole: bool) -> Line<'_> {
     if line.starts_with(b"--") {
         return Line::Comment;
     }
+    let setting = line.starts_with(b"SET ") || line.starts_with(b"SELECT pg_catalog.set_config(");
     if !whole {
-        return Line::Other;
+        return if setting { Line::Setting { timeout: false } } else { Line::Other };
     }
     let text = line.strip_suffix(b"\n").unwrap_or(line);
     let text = text.strip_suffix(b"\r").unwrap_or(text);
     if text.is_empty() {
         Line::Empty
+    } else if setting {
+        Line::Setting { timeout: text == TIMEOUT }
     } else if let Some(k) = text.strip_prefix(b"\\restrict ").filter(|k| is_key(k)) {
         Line::Restrict(k)
     } else if let Some(k) = text.strip_prefix(b"\\unrestrict ").filter(|k| is_key(k)) {
@@ -155,7 +171,7 @@ fn is_key(text: &[u8]) -> bool {
 }
 
 /// The file's bytes on their way to psql, line by line: every byte is written as it came but the
-/// two lines left out.
+/// lines left out.
 struct Lines<'w, W: Write> {
     out: &'w mut W,
     /// The current line's bytes so far, while it may still be one of the two.
@@ -164,6 +180,9 @@ struct Lines<'w, W: Write> {
     passing: bool,
     /// Every line so far is empty or a `--` comment: the header's `\restrict` may still come.
     head: bool,
+    /// [`TIMEOUT`] is left out, and every line so far is empty, a `--` comment, a `\restrict`
+    /// line or a setting: it may still come.
+    settings: bool,
     /// The key of the header's `\restrict` line, which was left out.
     key: Option<Vec<u8>>,
     /// The last `\unrestrict <key>` line and the empty lines after it: written once another
@@ -179,11 +198,13 @@ impl<W: Write> Lines<'_, W> {
             let end = bytes.iter().position(|b| *b == b'\n').map(|i| i.saturating_add(1));
             let (part, rest) = bytes.split_at(end.unwrap_or(bytes.len()));
             bytes = rest;
-            // A line that starts with neither `\`, a line end, nor (in the head) `-` is none of
-            // the two lines: it goes out as it comes.
-            let other = |b: &u8| !matches!(b, b'\\' | b'\r' | b'\n') && (!self.head || *b != b'-');
+            // A line that starts with neither `\`, a line end, nor (in a head) `-`, nor (in the
+            // settings) `S` is none of the lines left out: it goes out as it comes.
+            let (head, settings) = (self.head || self.settings, self.settings);
+            let other = |b: &u8| !matches!(b, b'\\' | b'\r' | b'\n') && (!head || *b != b'-') && (!settings || *b != b'S');
             if !self.passing && self.line.is_empty() && part.first().is_some_and(other) {
                 self.head = false;
+                self.settings = false;
                 self.release()?;
                 self.passing = true;
             }
@@ -208,6 +229,16 @@ impl<W: Write> Lines<'_, W> {
     /// A line seen (see [`line_of`] for `whole`): written, held or left out.
     fn end(&mut self, line: &[u8], whole: bool) -> std::io::Result<()> {
         let kind = line_of(line, whole);
+        if self.settings {
+            match kind {
+                Line::Setting { timeout: true } => {
+                    self.head = false;
+                    return Ok(());
+                }
+                Line::Empty | Line::Comment | Line::Setting { .. } | Line::Restrict(_) => {}
+                Line::Unrestrict(_) | Line::Other => self.settings = false,
+            }
+        }
         if self.head {
             match kind {
                 Line::Empty | Line::Comment => return self.out.write_all(line),
@@ -216,7 +247,7 @@ impl<W: Write> Lines<'_, W> {
                     self.key = Some(key.to_vec());
                     return Ok(());
                 }
-                Line::Unrestrict(_) | Line::Other => self.head = false,
+                Line::Unrestrict(_) | Line::Setting { .. } | Line::Other => self.head = false,
             }
         }
         if !self.held.is_empty() && matches!(kind, Line::Empty) && self.held.len().saturating_add(line.len()) <= HELD_MAX {
