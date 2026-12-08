@@ -314,8 +314,11 @@ pub(crate) struct View {
     /// Why Export Database…'s search for the tool could not run, while its dialog shows.
     pub tool_search_failed: Option<String>,
     /// Export Database…'s form while the export it started runs: a `toolMissing` or
-    /// `toolRefused` its job ends with reopens it ([`crate::dialogs::reopened`]).
+    /// `toolRefused` its job ends with keeps it for its notice's REOPEN ([`crate::dialogs::kept`]).
     pub sent_database: Option<(JobId, Box<crate::database_dialogs::DatabaseForm>)>,
+    /// That form, with what the job said, until the dialog opens again on its connection or
+    /// another export starts.
+    pub told_database: Option<Box<crate::database_dialogs::DatabaseForm>>,
     /// Each running query export's job and the result it was started from, as the tab showed
     /// it then: EXPORT ROWS SHOWN offers those rows only.
     pub exported_from: Vec<(JobId, Option<Shown>)>,
@@ -336,6 +339,7 @@ impl View {
             keys_on_notice: None,
             tool_search_failed: None,
             sent_database: None,
+            told_database: None,
             exported_from: Vec::new(),
             imports: std::collections::HashMap::new(),
             notices: VecDeque::new(),
@@ -1115,10 +1119,8 @@ impl DbeeApp {
         if command == "database.inspectFile" && dialogs::inspected(self, &params, job, &result) {
             return;
         }
-        // A database export that found no tool, or was refused one, says so in its dialog.
-        if command == "database.export" && dialogs::reopened(self, job, &result) {
-            return;
-        }
+        // A database export that found no tool, or was refused one, keeps its form for REOPEN.
+        let reopen = if command == "database.export" { dialogs::kept(self, job, &result) } else { None };
         // The pick its dialog's CHANGE or SEARCH AGAIN kept or forgot: the dialog searches again.
         if command == "database.setTool" && dialogs::tool_set(self, job, &result) {
             return;
@@ -1155,6 +1157,9 @@ impl DbeeApp {
                 let kind = |c: ConnectionId| self.session.state().connection(Which::Id(c)).map(|c| c.config.kind);
                 if let Some((on, open)) = open_after(command, &params, &result, kind) {
                     notice = notice.action("Open", "connection.openDatabase", open).on(on);
+                }
+                if let Some((on, reopen)) = reopen.filter(|_| notice.action.is_none()) {
+                    notice = notice.action("Reopen", "database.export", reopen).on(on);
                 }
                 let refresh = refresh_after(command, &params, &result, kind);
                 // EXPORT ROWS SHOWN exports the result the export started from, while the tab
@@ -1338,9 +1343,11 @@ impl DbeeApp {
                     {
                         continue;
                     }
-                    let form = self.database_form(&data);
+                    // The form a late `toolMissing` or `toolRefused` kept comes back as it was.
+                    let kept = self.view.told_database.take().filter(|f| f.connection() == &data["connection"]);
+                    let form = kept.unwrap_or_else(|| Box::new(self.database_form(&data)));
                     self.view.tool_search_failed = None;
-                    self.view.dialog = Some(Dialog::ExportDatabase(Box::new(form)));
+                    self.view.dialog = Some(Dialog::ExportDatabase(form));
                 }
                 dbee_engine::UiRequest::Dialog { name: "importDatabase", data } => {
                     let form = self.import_form(&data);

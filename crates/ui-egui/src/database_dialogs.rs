@@ -21,9 +21,10 @@
 //! a refusal known before the run its two lines. CHOOSE TOOL… beside LOOK AGAIN asks for the folder
 //! the tool is in and sends it to `database.setTool`; a picked tool's line has CHANGE (the same
 //! picker) and SEARCH AGAIN (the pick forgotten); a refused pick is said first. EXPORT is off with the reason on
-//! hover. A run that answers `toolMissing` or `toolRefused`, at once or later as the job's error,
-//! shows the same block in this dialog, reopened with the choices made: the export may look for
-//! its tool only once it runs, so these can come after the dialog has closed.
+//! hover. A run that answers `toolMissing` or `toolRefused` at once shows the same block in this
+//! dialog. The export looks for its tool again once it runs, so these can also come after the
+//! dialog has closed: then the failure notice's REOPEN opens the dialog again with the choices
+//! made and the block; nothing opens unasked.
 //!
 //! The outcome is the export's notice ([`crate::transfers::ended`]).
 //!
