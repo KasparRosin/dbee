@@ -32,7 +32,7 @@ use super::inspect::{dump_incomplete, not_for, read_file};
 use super::{DatabaseError, MadeBy};
 use crate::jobs::Stop;
 use crate::transfers::side::SideConnect;
-use crate::transfers::{Failed, Started, TransferFrom, TransferKind, Warning, WarningCode, Words, db_failed};
+use crate::transfers::{Failed, Warning, WarningCode, Words, db_failed};
 use crate::{ConnectionId, EngineError, Json, Outcome, Session};
 
 /// The longest database name MySQL and MariaDB take, in characters.
@@ -85,16 +85,7 @@ pub(super) fn start(s: &mut Session, plan: NewDatabase) -> Result<Outcome, Engin
     let target = SideConnect::of(s, plan.connection)?.with_database(&plan.name);
     let reconnect = SideConnect::of(s, plan.connection)?;
     let size = std::fs::metadata(&plan.path).ok().map(|m| m.len());
-    let progress = Arc::new(Progress::new(None, size, None));
-    let stop = Arc::new(Stop::default());
-    let t = Started {
-        kind: TransferKind::DatabaseImport,
-        connection: plan.connection,
-        from: TransferFrom::Database(Some(plan.name.clone())),
-        file: Some(plan.path.clone()),
-        stop: Arc::clone(&stop),
-        progress: Arc::clone(&progress),
-    };
+    let (t, stop, progress) = super::import_started(plan.connection, Some(plan.name.clone()), plan.path.clone(), size);
     let work = move |_: crate::JobId| async move { run(plan, [control, target, reconnect], &stop, &progress).await };
     let job = crate::transfers::start(s, "database.import", t, work, |_| {});
     Ok(Outcome::Started(job))

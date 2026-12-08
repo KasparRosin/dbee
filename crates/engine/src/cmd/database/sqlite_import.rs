@@ -21,7 +21,7 @@ use super::MadeBy;
 use super::import::exec_failed;
 use super::inspect::{dump_incomplete, made_by, not_for, read_file};
 use crate::jobs::Stop;
-use crate::transfers::{Started, TransferError, TransferFrom, TransferKind, Warning, WarningCode, cancelled, db_failed};
+use crate::transfers::{TransferError, Warning, WarningCode, cancelled, db_failed};
 use crate::{ConnectionId, EngineError, Json, Outcome, Session, Which};
 
 /// What the command decided, for the job.
@@ -42,16 +42,7 @@ pub(super) fn start(s: &mut Session, plan: NewFile) -> Result<Outcome, EngineErr
     let driver = crate::cmd::connection::driver_for(&s.drivers, DbKind::Sqlite)?;
     let allowed = s.allowed_dirs.clone();
     let size = std::fs::metadata(&plan.path).map(|m| m.len()).ok();
-    let progress = Arc::new(Progress::new(None, size, None));
-    let stop = Arc::new(Stop::default());
-    let t = Started {
-        kind: TransferKind::DatabaseImport,
-        connection: plan.connection,
-        from: TransferFrom::Database(None),
-        file: Some(plan.path.clone()),
-        stop: Arc::clone(&stop),
-        progress: Arc::clone(&progress),
-    };
+    let (t, stop, progress) = super::import_started(plan.connection, None, plan.path.clone(), size);
     let work = move |_: crate::JobId| async move { run(plan, driver, allowed, &stop, &progress).await };
     let job = crate::transfers::start(s, "database.import", t, work, |_| {});
     Ok(Outcome::Started(job))
@@ -144,17 +135,8 @@ async fn into_file(
     }
     let mut filter = SqliteFilter;
     let gate = ApplyGate::default();
-    let mut running = std::pin::pin!(exec::run(Exec { conn: conn.as_ref(), file: &plan.path, maker, filter: &mut filter, progress, gate: &gate }));
-    let ran = tokio::select! {
-        biased;
-        ran = &mut running => ran,
-        () = stop.stopped() => {
-            if gate.cancel() && conn.canceller().cancel().await.is_err() {
-                log::info!("a cancel request was not delivered");
-            }
-            running.await
-        }
-    };
+    let running = exec::run(Exec { conn: conn.as_ref(), file: &plan.path, maker, filter: &mut filter, progress, gate: &gate });
+    let ran = super::ran_until_ended(running, stop, &gate, conn.as_ref()).await;
     let done = match ran {
         Ok(done) => done,
         Err(e) => {

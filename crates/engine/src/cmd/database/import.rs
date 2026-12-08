@@ -34,7 +34,7 @@ use super::{DatabaseError, MadeBy, tools};
 use crate::jobs::Stop;
 use crate::transfers::Failed;
 use crate::transfers::side::SideConnect;
-use crate::transfers::{ServerError, Started, TransferFrom, TransferKind, Warning, WarningCode, Words, cancelled, db_failed};
+use crate::transfers::{ServerError, Warning, WarningCode, Words, cancelled, db_failed};
 use crate::{ConnectionId, EngineError, Json, Outcome, Session};
 
 /// What the command decided, for the job.
@@ -77,16 +77,7 @@ pub(super) fn start(s: &mut Session, plan: NewDatabase) -> Result<Outcome, Engin
     let target = SideConnect::of(s, plan.connection)?.with_database(&plan.name);
     // An archive's bytes are not what the run reads (`pg_restore`'s output is): no total.
     let size = std::fs::metadata(&plan.path).ok().filter(|_| !is_archive(&plan.path)).map(|m| m.len());
-    let progress = Arc::new(Progress::new(None, size, None));
-    let stop = Arc::new(Stop::default());
-    let t = Started {
-        kind: TransferKind::DatabaseImport,
-        connection: plan.connection,
-        from: TransferFrom::Database(Some(plan.name.clone())),
-        file: Some(plan.path.clone()),
-        stop: Arc::clone(&stop),
-        progress: Arc::clone(&progress),
-    };
+    let (t, stop, progress) = super::import_started(plan.connection, Some(plan.name.clone()), plan.path.clone(), size);
     let work = move |_: crate::JobId| async move { run(plan, control, target, &stop, &progress).await };
     let job = crate::transfers::start(s, "database.import", t, work, |_| {});
     Ok(Outcome::Started(job))
