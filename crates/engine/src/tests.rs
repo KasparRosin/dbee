@@ -966,7 +966,7 @@ fn m4_commands_refuse_on_read_only() {
     query_with_result(&mut s);
     assert_eq!(s.enabled("query.export"), Ok(()));
     let mut s = m4_session(true);
-    let e = s.execute("database.import", json!({ "path": "/tmp/x.sql", "into": "new" })).unwrap_err();
+    let e = s.execute("database.import", json!({ "path": "/tmp/x.sql" })).unwrap_err();
     assert_eq!(e, EngineError::Disabled { id: "database.import".into(), why: cmd::READ_ONLY.into() });
     // A connection the settings make read-only counts too.
     let mut s = m4_session(false);
@@ -1299,14 +1299,13 @@ fn close_questions_are_one_function() {
 }
 
 /// The database commands' `data` as the wire carries it: `ToolState` with its `refusal`, each
-/// error code with its `data`, `database.inspectFile`'s facts, `database.import`'s `replaced`, and
-/// the database export's dialog data. What is checked is what a derive can get wrong: renames,
+/// error code with its `data`, `database.inspectFile`'s facts, and the database export's dialog
+/// data. What is checked is what a derive can get wrong: renames,
 /// camelCase, keys absent or null when unknown, cuts.
 #[test]
 fn database_error_data_shapes() {
     use crate::cmd::database::{
-        Cause, DatabaseError, Dependent, DumpKind, DumpSource, FileFacts, ForeignKeyFails, MadeBy, ObjectCounts, Refusal, Replaced, ToolFailed,
-        ToolState, Versions,
+        Cause, DatabaseError, DumpKind, DumpSource, FileFacts, MadeBy, ObjectCounts, Refusal, ToolFailed, ToolState, Versions,
     };
     use crate::transfers::Words;
     let refusal = Refusal {
@@ -1370,32 +1369,6 @@ fn database_error_data_shapes() {
                     "whatToDo": { "code": "useADump", "message": "Use a file a dump tool made." } }),
         ),
         (DatabaseError::DumpIncomplete { made_by: made_by.clone() }, "dumpIncomplete", json!({ "madeBy": { "tool": "pg_dump", "version": "18.7" } })),
-        (
-            DatabaseError::ReplaceRefused {
-                objects: vec![Dependent {
-                    kind: "view".into(),
-                    schema: Some("reports".into()),
-                    name: "daily".into(),
-                    depends_on: "shop.orders".into(),
-                    change: None,
-                }],
-                what_to_do: Words::new("dropFirst", "Export them with the tables, or drop them first."),
-            },
-            "replaceRefused",
-            json!({ "objects": [{ "kind": "view", "schema": "reports", "name": "daily", "dependsOn": "shop.orders" }],
-                    "whatToDo": { "code": "dropFirst", "message": "Export them with the tables, or drop them first." } }),
-        ),
-        (
-            DatabaseError::ForeignKeyFails(ForeignKeyFails {
-                constraint: "invoices_order_id_fkey".into(),
-                table: "public.invoices".into(),
-                references: "public.orders".into(),
-                sample: json!({ "order_id": "42" }),
-            }),
-            "foreignKeyFails",
-            json!({ "constraint": "invoices_order_id_fkey", "table": "public.invoices", "references": "public.orders", "sample": { "order_id": "42" } }),
-        ),
-        (DatabaseError::ReplaceRunning { target: "app-db-1".into() }, "replaceRunning", json!({ "target": "app-db-1" })),
     ];
     for (error, code, data) in cases {
         assert_eq!(error.code(), code);
@@ -1407,7 +1380,7 @@ fn database_error_data_shapes() {
     let object = DatabaseError::ToolFailed(long).into_error("x").data()["object"].as_str().unwrap().to_owned();
     assert_eq!(object.chars().count(), 256);
 
-    // `database.inspectFile`'s facts and `database.import`'s `replaced`.
+    // `database.inspectFile`'s facts.
     let facts = FileFacts {
         kind: DumpKind::PgArchive,
         compressed: false,
@@ -1427,7 +1400,6 @@ fn database_error_data_shapes() {
         tool: None,
         older_target: Some(versions),
         suggested_name: Some("shop_2026_12_04".into()),
-        replaces: None,
     };
     assert_eq!(
         serde_json::to_value(&facts).unwrap(),
@@ -1458,11 +1430,6 @@ fn database_error_data_shapes() {
     ] {
         assert_eq!(serde_json::to_value(kind).unwrap(), json!(name));
     }
-    let replaced = Replaced { objects: ObjectCounts { tables: 48, views: 3, ..Default::default() }, carried_foreign_keys: 3, grants_kept: true };
-    assert_eq!(
-        serde_json::to_value(replaced).unwrap(),
-        json!({ "tables": 48, "views": 3, "routines": 0, "triggers": 0, "events": 0, "carriedForeignKeys": 3, "grantsKept": true })
-    );
 
     // The new dialog-data fields: `needsTool17` (database export) and `differs` (query export).
     let dialog = |s: &mut Session, id: &str| {
@@ -1600,10 +1567,8 @@ fn words_warnings_and_step_shapes() {
             })
         )
     );
-    let e = DatabaseError::ReplaceRefused { objects: Vec::new(), what_to_do: Words::new("dropThem", "Drop them first.") }.into_error("x");
-    assert_eq!(e.data(), json!({ "objects": [], "whatToDo": words("dropThem", "Drop them first.") }));
 
-    // Warnings: `{code, object?, message}`, with the old-damage codes.
+    // Warnings: `{code, object?, message}`.
     let codes: Vec<Json> = WarningCode::ALL.iter().map(|c| serde_json::to_value(c).unwrap()).collect();
     assert_eq!(
         codes,

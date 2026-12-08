@@ -150,7 +150,7 @@ fn file(s: &TestSession, name: &str) -> PathBuf {
 }
 
 fn import(s: &mut TestSession, path: &Path, name: &str) -> Result<Json, EngineError> {
-    s.run_blocking("database.import", json!({ "path": path, "into": "new", "name": name }), T)
+    s.run_blocking("database.import", json!({ "path": path, "name": name }), T)
 }
 
 fn imported(s: &mut TestSession, path: &Path, name: &str) -> Json {
@@ -173,7 +173,6 @@ fn new_database_on_each_mysql_family_server() {
         dump(&tool, tls, server, source, &["--routines", "--events", "--triggers"], &path);
         let before = ours(server);
         let done = imported(&mut s, &path, new);
-        assert_eq!(done["into"], "new", "{}: {done}", server.name);
         assert_eq!(done["database"], json!(new));
         assert_eq!(contents(server, new), contents(server, source), "{}", server.name);
         if server.kind == Kind::MariaDb {
@@ -360,7 +359,7 @@ fn cancel_kills_the_load_connection_and_drops_the_database() {
         let path = file(&s, "slow.sql");
         let body = "CREATE TABLE t (a INT);\nDELIMITER ;;\nCREATE TRIGGER slow BEFORE INSERT ON t FOR EACH ROW SET NEW.a = NEW.a + SLEEP(60) ;;\nDELIMITER ;\nINSERT INTO t VALUES (1);\nINSERT INTO t VALUES (2);\n";
         std::fs::write(&path, mysqldump_file(body)).unwrap();
-        let job = match s.execute("database.import", json!({ "path": path, "into": "new", "name": new })) {
+        let job = match s.execute("database.import", json!({ "path": path, "name": new })) {
             Ok(Outcome::Started(job)) => job,
             other => panic!("not started: {other:?}"),
         };
@@ -491,7 +490,7 @@ fn control_connection_killed_during_the_load_leaves_nothing() {
         let body = "CREATE TABLE t (a INT);\nDELIMITER ;;\nCREATE TRIGGER slow BEFORE INSERT ON t FOR EACH ROW SET NEW.a = NEW.a + SLEEP(3) ;;\nDELIMITER ;\nINSERT INTO t VALUES (1);\nINSERT INTO missing VALUES (2);\n";
         std::fs::write(&path, mysqldump_file(body)).unwrap();
         let before = session_ids(server);
-        let job = match s.execute("database.import", json!({ "path": path, "into": "new", "name": new })) {
+        let job = match s.execute("database.import", json!({ "path": path, "name": new })) {
             Ok(Outcome::Started(job)) => job,
             other => panic!("not started: {other:?}"),
         };

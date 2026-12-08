@@ -217,7 +217,6 @@ const PARAM_HINTS: &[(&str, &[(&str, Hint)])] = &[
         &[
             ("connection", CONNECTION),
             ("path", TRANSFER_PATH),
-            ("into", Hint::OneOf(&["new", "replace", "merge"])),
             ("name", Hint::Text),
             ("file", TRANSFER_PATH),
             ("database", Hint::Text),
@@ -229,7 +228,6 @@ const PARAM_HINTS: &[(&str, &[(&str, Hint)])] = &[
     ("database.inspectFile", &[("path", TRANSFER_PATH), ("connection", CONNECTION)]),
     ("database.findTools", &[("connection", CONNECTION)]),
     ("database.setTool", &[("family", Hint::OneOf(&["postgres", "mysql", "mariadb", "sqlite"])), ("path", TRANSFER_PATH)]),
-    ("database.undoInterrupted", &[("connection", CONNECTION), ("journal", Hint::Text)]),
     ("connection.openDatabase", &[("database", Hint::OneOf(&["shop", "shop_new", "", "🐙", "a\"b"])), ("force", Hint::Bool)]),
 ];
 
@@ -247,7 +245,6 @@ const FAKE_HINTS: &[(&str, &[(&str, Hint)])] = &[(
         ("tools", Hint::OneOf(&["found", "missing", "sandboxed", "refused", "picked", "x"])),
         ("facts", Hint::OneOf(&["plain", "archive", "mismatch", "x"])),
         ("preview", Hint::OneOf(&["table", "newTable", "notUtf8", "x"])),
-        ("leftover", Hint::Text),
     ],
 )];
 #[cfg(not(feature = "fakes"))]
@@ -256,9 +253,8 @@ const FAKE_HINTS: &[(&str, &[(&str, Hint)])] = &[];
 #[cfg(feature = "fakes")]
 fn fake_fail(r: &mut Rng, _: &Session) -> Json {
     json!({
-        "code": r.pick(&["server", "toolFailed", "replaceRefused", "dumpRefused", "nope"]),
+        "code": r.pick(&["server", "toolFailed", "dumpRefused", "nope"]),
         "afterMs": r.below(50),
-        "count": r.below(10),
         "known": r.pick(&["roleMissing", "deadlock", "lockTimeout", "nope"]),
     })
 }
@@ -266,7 +262,7 @@ fn fake_fail(r: &mut Rng, _: &Session) -> Json {
 /// `step`: one, a list taken in order, or an odd one.
 #[cfg(feature = "fakes")]
 fn fake_steps(r: &mut Rng, _: &Session) -> Json {
-    const STEPS: &[&str] = &["committing", "swapping", "undoing", "cleaning", "nope"];
+    const STEPS: &[&str] = &["committing", "cleaning", "nope"];
     if r.below(2) == 0 { json!(r.pick(STEPS)) } else { Json::Array((0..r.below(5)).map(|_| json!(r.pick(STEPS))).collect()) }
 }
 
