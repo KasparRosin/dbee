@@ -748,8 +748,9 @@ fn holding(file: &Path) -> TestSession {
 
 /// An export stopped while another session holds the file locked, so that its copy cannot have
 /// ended before the stop on any disk, by CANCEL or by closing the connection: once the file is let
-/// go, no copy is made, no part file is left and the file it would replace stays as it was. A
-/// cancelled export answers `cancelled`; the result of a connection closed meanwhile is dropped.
+/// go, no copy is made, no part file is left and the file it would replace stays as it was. Both
+/// answer `cancelled`: the close stops the export and waits for its result, which is applied
+/// before the connection closes.
 #[test]
 fn a_stopped_sqlite_export_leaves_no_file() {
     let sqlite3 = require_tool!(dbee_testkit::on_path("sqlite3"), "sqlite3");
@@ -767,13 +768,8 @@ fn a_stopped_sqlite_export_leaves_no_file() {
             s.run_blocking("connection.close", json!({ "force": true }), T).unwrap();
         }
         holder.run_blocking("connection.close", json!({ "force": true }), T).unwrap();
-        let r = s.wait(job, T);
-        if how == "export.cancel" {
-            let e = r.unwrap_err();
-            assert_eq!(e.code(), "cancelled", "{e} {}", e.data());
-        } else {
-            assert_eq!(r.unwrap(), json!({ "ignored": true }), "{how}");
-        }
+        let e = s.wait(job, T).unwrap_err();
+        assert_eq!(e.code(), "cancelled", "{how}: {e} {}", e.data());
         assert_eq!(files(&out), ["held.sqlite"], "{how}: no part file");
         assert_eq!(std::fs::read_to_string(&there).unwrap(), "keep me\n", "{how}");
     }
