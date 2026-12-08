@@ -756,12 +756,12 @@ mod tests {
         let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
         rt.block_on(async {
             let (tx, mut rx) = tokio::sync::mpsc::channel(2);
-            assert!(tx.send(Ok(Read::Batch(Batch { rows: vec![(1, 2, vec![Some("a".into())])] }))).await.is_ok());
+            assert!(tx.send(Ok(ReaderMessage::Batch(Batch { rows: vec![(1, 2, vec![Some("a".into())])] }))).await.is_ok());
             drop(tx);
             assert!(matches!(next_batch(&mut rx).await, Ok(Some(_))));
             assert!(next_batch(&mut rx).await.is_err(), "a reader that stopped was read as the end of the file");
             let (tx, mut rx) = tokio::sync::mpsc::channel(2);
-            assert!(tx.send(Ok(Read::End)).await.is_ok());
+            assert!(tx.send(Ok(ReaderMessage::End)).await.is_ok());
             assert!(matches!(next_batch(&mut rx).await, Ok(None)));
         });
     }
@@ -900,16 +900,16 @@ struct Batch {
     rows: Vec<(u64, u64, Vec<Option<String>>)>,
 }
 
-/// What the file's reader sends: a batch, or the end of the file.
-enum Read {
+/// The file reader's message to the import: a batch, or the end of the file.
+enum ReaderMessage {
     Batch(Batch),
     End,
 }
 
 /// Reads the file on a thread of its own and sends it a batch at a time, at most [`BATCH_ROWS`]
-/// rows and about [`BATCH_BYTES`] of values; the last message is [`Read::End`], or a read or
+/// rows and about [`BATCH_BYTES`] of values; the last message is [`ReaderMessage::End`], or a read or
 /// conversion failure.
-fn batches(plan: &ImportPlan) -> tokio::sync::mpsc::Receiver<Result<Read, ImportFailed>> {
+fn batches(plan: &ImportPlan) -> tokio::sync::mpsc::Receiver<Result<ReaderMessage, ImportFailed>> {
     let (tx, rx) = tokio::sync::mpsc::channel(2);
     let plan = plan.clone();
     std::thread::spawn(move || {
@@ -926,8 +926,8 @@ fn batches(plan: &ImportPlan) -> tokio::sync::mpsc::Receiver<Result<Read, Import
         loop {
             match records.next() {
                 Ok(None) => {
-                    if batch.rows.is_empty() || send(Ok(Read::Batch(batch))) {
-                        send(Ok(Read::End));
+                    if batch.rows.is_empty() || send(Ok(ReaderMessage::Batch(batch))) {
+                        send(Ok(ReaderMessage::End));
                     }
                     return;
                 }
@@ -965,7 +965,7 @@ fn batches(plan: &ImportPlan) -> tokio::sync::mpsc::Receiver<Result<Read, Import
                     }
                     batch.rows.push((row, line, out));
                     if batch.rows.len() >= BATCH_ROWS || bytes >= BATCH_BYTES {
-                        if !send(Ok(Read::Batch(std::mem::replace(&mut batch, Batch { rows: Vec::new() })))) {
+                        if !send(Ok(ReaderMessage::Batch(std::mem::replace(&mut batch, Batch { rows: Vec::new() })))) {
                             return;
                         }
                         bytes = 0;
@@ -979,10 +979,10 @@ fn batches(plan: &ImportPlan) -> tokio::sync::mpsc::Receiver<Result<Read, Import
 
 /// The reader's next batch of the file; `None` at the end of the file, which the reader says. A
 /// reader that stopped without saying it (its thread died) fails the import.
-async fn next_batch(rx: &mut tokio::sync::mpsc::Receiver<Result<Read, ImportFailed>>) -> Result<Option<Batch>, ImportFailed> {
+async fn next_batch(rx: &mut tokio::sync::mpsc::Receiver<Result<ReaderMessage, ImportFailed>>) -> Result<Option<Batch>, ImportFailed> {
     match rx.recv().await {
-        Some(Ok(Read::Batch(b))) => Ok(Some(b)),
-        Some(Ok(Read::End)) => Ok(None),
+        Some(Ok(ReaderMessage::Batch(b))) => Ok(Some(b)),
+        Some(Ok(ReaderMessage::End)) => Ok(None),
         Some(Err(e)) => Err(e),
         None => Err(ImportFailed::Db(DbError::Other("the file was not read to its end: dbee's reader of it stopped".into()))),
     }
