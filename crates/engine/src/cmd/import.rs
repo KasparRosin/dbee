@@ -142,6 +142,9 @@ pub struct ImportDraft {
     pub unused: Vec<usize>,
     /// NOT NULL columns without default and without source: IMPORT stays off.
     pub needs_value: Vec<String>,
+    /// Table columns whose name the file has more than once and that the caller gave no `from`:
+    /// by name they take neither column.
+    pub twice_in_file: Vec<String>,
     pub encoding: EncodingFound,
     pub scan: Scan,
     /// The table's key (its primary key, else a NOT NULL unique one); `None`: rows are added.
@@ -583,6 +586,10 @@ async fn import_job(
         return Err(file_refused(&ask.path, e));
     }
     let matching = match_columns(&read.columns, &ask.columns, &ask.given, ask.fold).map_err(|b| mapping_refused(&b))?;
+    if let Some(column) = matching.twice_in_file.first() {
+        let message = format!("The file has more than one column named {column}: give `columns` to say which one {column} takes.");
+        return Err(TransferError::BadMapping { column: column.clone(), why: "ambiguousFileColumn".into() }.into_error(message));
+    }
     if let Some(column) = matching.needs_value.first() {
         let message = format!("{column} needs a value: it is NOT NULL and has no default.");
         return Err(TransferError::BadMapping { column: column.clone(), why: "needsValue".into() }.into_error(message));
@@ -1484,6 +1491,7 @@ async fn preview_job(
         applied: matching.applied.iter().map(|(t, f)| Mapping { table: t.clone(), from: *f }).collect(),
         unused: matching.unused,
         needs_value: matching.needs_value,
+        twice_in_file: matching.twice_in_file,
         encoding,
         encodings: encodings(),
         scan: Scan { records: Some(read.records), complete: read.complete && read.error.is_none(), problems },

@@ -467,7 +467,8 @@ pub enum Source {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Matching {
     /// Every table column, in table order, with the file column of its name (`fold` ignores ASCII
-    /// case), or `None`; a computed column takes none.
+    /// case), or `None`; a computed column takes none, and neither does a column whose name the
+    /// file has more than once.
     pub by_name: Vec<(String, Option<usize>)>,
     /// `by_name` with each of the caller's entries applied.
     pub applied: Vec<(String, Option<usize>)>,
@@ -475,6 +476,8 @@ pub struct Matching {
     pub unused: Vec<usize>,
     /// NOT NULL columns without a default that are not computed and have no source.
     pub needs_value: Vec<String>,
+    /// Table columns whose name the file has more than once and that `given` does not name.
+    pub twice_in_file: Vec<String>,
 }
 
 /// A column the engine computes from an expression: it takes no value.
@@ -482,16 +485,30 @@ fn computed(c: &ColumnInfo) -> bool {
     c.generated == dbee_core::Generated::Expression
 }
 
+/// The `file` columns named as `c` is (`fold` ignores ASCII case); none for a computed column.
+fn named_as(file: &[String], c: &ColumnInfo, fold: bool) -> Vec<usize> {
+    if computed(c) {
+        return Vec::new();
+    }
+    let key = |s: &str| if fold { s.to_ascii_lowercase() } else { s.to_owned() };
+    file.iter().enumerate().filter(|(_, f)| key(f.as_str()) == key(c.name.as_str())).map(|(i, _)| i).collect()
+}
+
 /// Matches `file` columns with the `table`'s: by name, then each of `given` (a table column
 /// and where its values come from) in turn. One file column may feed several table columns.
 pub fn match_columns(file: &[String], table: &[ColumnInfo], given: &[(String, Source)], fold: bool) -> Result<Matching, BadMapping> {
-    let key = |s: &str| if fold { s.to_ascii_lowercase() } else { s.to_owned() };
+    // A name the file has twice matches neither column: which one is the caller's choice.
     let by_name: Vec<(String, Option<usize>)> = table
         .iter()
-        .map(|c| {
-            let from = if computed(c) { None } else { file.iter().position(|f| key(f.as_str()) == key(c.name.as_str())) };
-            (c.name.clone(), from)
+        .map(|c| match named_as(file, c, fold).as_slice() {
+            [i] => (c.name.clone(), Some(*i)),
+            _ => (c.name.clone(), None),
         })
+        .collect();
+    let twice_in_file = table
+        .iter()
+        .filter(|c| named_as(file, c, fold).len() > 1 && !given.iter().any(|(g, _)| *g == c.name))
+        .map(|c| c.name.clone())
         .collect();
     let mut applied = by_name.clone();
     let mut named: Vec<&str> = Vec::new();
@@ -529,7 +546,7 @@ pub fn match_columns(file: &[String], table: &[ColumnInfo], given: &[(String, So
         .filter(|(c, (_, f))| c.not_null && !c.has_default && !computed(c) && f.is_none())
         .map(|(c, _)| c.name.clone())
         .collect();
-    Ok(Matching { by_name, applied, unused, needs_value })
+    Ok(Matching { by_name, applied, unused, needs_value, twice_in_file })
 }
 
 /// A value of a preview that fails: its record, line, table column and why.
@@ -829,6 +846,8 @@ mod tests {
         // Where case counts, `note` and `Note` are two names.
         let m = match_columns(&file, &table, &[], false).unwrap();
         assert_eq!(m.by_name.get(1).cloned(), Some(("note".into(), Some(1))));
+        assert!(m.twice_in_file.is_empty());
+        assert_eq!(match_columns(&file, &table, &[], true).unwrap().twice_in_file, ["note"]);
     }
 
     #[test]
