@@ -257,7 +257,8 @@ async fn run(plan: NewDatabase, sides: [SideConnect; 2], job: u64, stop: &Stop, 
             });
         }
         if let Err(e) = &fed {
-            return Err(internal(format!("psql ended before it read the whole file: {e}")).into());
+            let failed = internal(format!("psql ended before it read the whole file: {e}"));
+            return Err(Failed(Box::new((failed, Some((shown.clone(), psql.lines.join("\n"), psql.dropped))))));
         }
         Ok(())
     });

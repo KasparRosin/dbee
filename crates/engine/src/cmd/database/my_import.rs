@@ -341,7 +341,8 @@ async fn load(
         Err(e) => Some(e.to_string()),
     };
     if let Some(e) = unread {
-        return Err(super::import::internal(format!("{} ended before it read the whole file: {e}", ended.tool)).into());
+        let failed = super::import::internal(format!("{} ended before it read the whole file: {e}", ended.tool));
+        return Err(Failed(Box::new((failed, Some((shown, ended.lines.join("\n"), ended.dropped))))));
     }
     let note = tls.note.map(|n| Words::new(n.code(), n.sentence(client.ask.need.tool())));
     Ok(json!({
