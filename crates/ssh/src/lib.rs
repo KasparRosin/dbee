@@ -14,8 +14,7 @@ pub mod known_hosts;
 mod peer;
 mod stream;
 
-pub use forward::{Forward, serve};
-pub use peer::Gate;
+pub use forward::Forward;
 pub use stream::TunnelStream;
 
 use std::borrow::Cow;
