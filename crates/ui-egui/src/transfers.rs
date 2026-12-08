@@ -349,7 +349,7 @@ fn import_ended(params: &Json, result: &Result<Json, EngineError>, database: &st
         }
         Err(e) if e.code() == "cancelled" && e.data()["leftDatabase"].is_null() => None,
         Err(e) => {
-            let side = Side::Import { file: &file };
+            let side = Side::Import { file: &file, into_file: params["file"].is_string() };
             let into = params["name"].as_str().unwrap_or(database);
             let data = e.data();
             let text = database_failure(e.code(), &data, &e.to_string(), into, side, params["keepOwners"] == true);
@@ -478,11 +478,11 @@ fn database_failed(e: &EngineError, database: &str, keep_owners: bool, last: Opt
 }
 
 /// What a failed database transfer did, for its words: an export of a database, or an import
-/// of the file named `file` into a new database.
+/// of the file named `file` into a new database (`into_file`: a new SQLite file).
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Side<'a> {
     Export,
-    Import { file: &'a str },
+    Import { file: &'a str, into_file: bool },
 }
 
 impl Side<'_> {
@@ -490,6 +490,8 @@ impl Side<'_> {
     fn tail(self) -> &'static str {
         match self {
             Side::Export => NONE_WRITTEN,
+            // The engine does not name a new SQLite file it could not remove: nothing is said.
+            Side::Import { into_file: true, .. } => "",
             Side::Import { .. } => NONE_LEFT,
         }
     }
@@ -535,7 +537,7 @@ fn database_failure(code: &str, data: &Json, message: &str, database: &str, side
         None => (message, Words::from(side.tail())),
     };
     let file = match side {
-        Side::Import { file } => file,
+        Side::Import { file, .. } => file,
         Side::Export => "",
     };
     match code {
